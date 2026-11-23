@@ -5308,7 +5308,9 @@ impl<T: Transport> Session<T> {
         self.stage(HostStage::Enqueue, start);
         if let (Some(c), Some(starts)) = (self.capture.as_mut(), starts) {
             // Part of an op captured is no op a replay could run.
-            c.failed |= result.is_err();
+            if let Err(e) = &result {
+                c.failed.get_or_insert_with(|| format!("{what}: {e}"));
+            }
             let planned = crate::l1::take_planned();
             c.ops.push(trace::OpRecord {
                 what,
@@ -6296,7 +6298,7 @@ impl<T: Transport> Session<T> {
             units,
             freed: Vec::new(),
             ops: Vec::new(),
-            failed: false,
+            failed: None,
             weight_anchor: None,
             weight_units: 0,
             unit_anchors: Vec::new(),
@@ -6852,11 +6854,11 @@ impl<T: Transport> Session<T> {
             give_back(self, freed);
             return Err(TraceError::Stale.into());
         }
-        if failed {
+        if let Some(why) = failed {
             give_back(self, freed);
-            return Err(TensorError::Shape(
-                "an op failed during the trace capture: nothing was kept".into(),
-            ));
+            return Err(TensorError::Shape(format!(
+                "an op failed during the trace capture ({why}): nothing was kept"
+            )));
         }
         // With a persistent region, every op planned below it: what a replay leaves there
         // survives the op.
@@ -7913,24 +7915,34 @@ impl<T: Transport> Session<T> {
         self.submit_jobs(jobs, RESET_BUDGET)
     }
 
-    /// Copy logical BF16 payloads into an existing allocation, without conversion.
-    /// Parameter-update traces use this to retain the original buffer identity.
+    /// Copy logical BF16 payloads into an existing allocation, without conversion: whole tiles
+    /// as tiles, a ragged edge's padding zero ([`crate::bf16::copy_into`]). Parameter-update
+    /// traces and a batched decode's cache use this to retain the original buffer identity.
+    ///
+    /// A tensor of whole tiles is runs of them (`READ_RUN` / `WRITE_RUN`, which step by its BF16
+    /// slots), a job a run, as [`Session::copy_into`] moves an F32 one: a job a tile moved a 1.7B
+    /// sequence's 2 MiB cache tensor at ~1.7 GB/s (W3, profile `1795293020`).
     pub fn copy_into_bf16(
         &mut self,
         src: &crate::bf16::Bf16Tensor,
         dst: &crate::bf16::Bf16Tensor,
     ) -> Result<(), TensorError> {
-        if [src.rows, src.cols] != [dst.rows, dst.cols] {
-            return Err(TensorError::Shape("BF16 copy_into shapes differ".into()));
+        if [src.rows, src.cols] == [dst.rows, dst.cols]
+            && dst.rows % 32 == 0
+            && dst.cols % 32 == 0
+            && dst.rows > 0
+            && dst.cols > 0
+        {
+            let wide = |t: &crate::bf16::Bf16Tensor| {
+                DramTensor::from_bf16(t.clone(), tensor::Pad::Undefined)
+            };
+            let (s, d) = (wide(src), wide(dst));
+            let units = self.spread_for(tiles_of(&s));
+            let work = tensor::copy_into(&s, &d, units)?;
+            return self.submit_jobs_on(work.jobs, units, RESET_BUDGET);
         }
-        let count = src
-            .rows
-            .checked_mul(src.cols)
-            .ok_or_else(|| TensorError::Shape("BF16 copy_into shape overflow".into()))?;
-        let sources: Vec<_> = (0..count)
-            .map(|i| Some([i / src.cols, i % src.cols]))
-            .collect();
-        self.repack_bf16_padded_into(src, &sources, dst, 0)
+        let jobs = crate::bf16::copy_into(src, dst)?;
+        self.submit_jobs(jobs, RESET_BUDGET)
     }
 
     /// Repack logical source coordinates into a new matrix on the card.
@@ -8817,7 +8829,8 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
-    /// The index of the `[1, cols]` F32 row `a`'s largest element as a `[1, 1]` I32
+    /// The index of the `[1, cols]` F32 row `a`'s largest element as a `[1, 1]` I32, or of each of
+    /// `[rows, cols]`'s (`rows` up to 32, a batched decode step's logits) as `[rows, 1]`
     /// (`crate::sfpu::select`): the first maximum, any NaN above every number (the first NaN),
     /// `-0` and `+0` equal, as `torch.argmax` and burn-tt's argmax choose. Two ops: each unit's
     /// run of tiles to a partial, then one unit's choice among them. A decode step's next token,
@@ -9133,6 +9146,15 @@ impl<T: Transport> Session<T> {
                 [m, k, n],
                 units,
             );
+            self.measure_thin(
+                (a, a_transposed),
+                (b, b_transposed),
+                route,
+                fidelity,
+                budget,
+                [m, k, n],
+                units,
+            );
         }
         let m = if a_transposed { a.cols } else { a.rows };
         // A packed `A` is read as whole tiles of its format.
@@ -9437,9 +9459,11 @@ impl<T: Transport> Session<T> {
     /// Attention for a few query rows a key/value head, as one op on a unit a head
     /// ([`crate::attention::attention_rows`]): bit for bit the batched `Q K^T`, scale and
     /// mask, softmax and `P V` burn-tt composes, with no tensor between them. The result is
-    /// the `[1, items.len() m dv]` row of the heads' rows in order, with its packed twin where
-    /// twins are made ([`Session::set_packed_twins`]): the projection after attention reads it
-    /// with no repack and no packing op. Its padding is undefined.
+    /// `place.out`, each head's rows where `place` puts them: the `[1, items.len() m dv]` row of
+    /// the heads' rows in order ([`crate::attention::Placement::stacked`]), or a batch's context
+    /// with each sequence on its own row. A one-row result has its packed twin where twins are
+    /// made ([`Session::set_packed_twins`]). The projection after attention reads it with no
+    /// repack and no packing op. Its padding is undefined.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_rows(
         &mut self,
@@ -9448,19 +9472,22 @@ impl<T: Transport> Session<T> {
         v: &DramTensor,
         mask: &DramTensor,
         items: &[crate::attention::Item],
+        place: crate::attention::Placement,
         dims: [usize; 4],
         scale: f32,
         route: SrcRoute,
         fidelity: Fidelity,
         budget: u64,
     ) -> Result<DramTensor, TensorError> {
-        let [m, d, l, dv] = dims;
+        let [_, d, l, dv] = dims;
         let work = items.len() * (d / 32 + dv / 32) * l.div_ceil(32);
         let jobs = items.len() * crate::attention::probe_runs(l);
         let units = self.spread_for(work).min(jobs).max(1);
         let unpack_b = self.unpack_transposed_b;
-        let cols = items.len() * m * dv;
-        let twin = self.new_twin(1, cols, tensor::Elem::F32)?;
+        let twin = match place.out {
+            [1, cols] => self.new_twin(1, cols, tensor::Elem::F32)?,
+            _ => None,
+        };
         let work = self.dram_state().and_then(|s| {
             crate::attention::attention_rows(
                 &mut s.alloc,
@@ -9469,6 +9496,7 @@ impl<T: Transport> Session<T> {
                 v,
                 mask,
                 items,
+                place,
                 dims,
                 scale,
                 route,
@@ -10232,6 +10260,128 @@ impl<T: Transport> Session<T> {
         ran.and(released)?;
         times.sort_by(f64::total_cmp);
         Ok(Ok(times[times.len() / 2]))
+    }
+
+    /// Under [`tensor::BlockStream::Measured`] and [`tensor::Reuse::Auto`], time a one-tile-row
+    /// product of several rows ([`tensor::ThinQuestion`], W3's batched decode) unshared and with
+    /// `A` pulled from each of [`tensor::THIN_PULL_HOLDERS`] holders a group, the first time it is
+    /// planned, in [`MEASURE_ROUNDS`] interleaved rounds, and keep the least median for the
+    /// process ([`tensor::thin_measured_choice`]). In a capture only, as
+    /// [`Session::measure_product`]; not on ttsim. A measurement that fails keeps it unshared.
+    #[allow(clippy::too_many_arguments)]
+    fn measure_thin(
+        &mut self,
+        a: (&DramTensor, bool),
+        b: (&DramTensor, bool),
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+        mkn: [usize; 3],
+        units: usize,
+    ) {
+        let Some(q) = tensor::ThinQuestion::of(mkn, [a.1, b.1], route, fidelity, units) else {
+            return;
+        };
+        if self.reuse != tensor::Reuse::Auto
+            || tensor::thin_measured_choice(&q).is_some()
+            || !self.batching
+            || self.is_simulated()
+            || self.capture.as_ref().is_some_and(|c| c.planned)
+        {
+            return;
+        }
+        let candidates: Vec<Option<usize>> = std::iter::once(None)
+            .chain(
+                tensor::THIN_PULL_HOLDERS
+                    .iter()
+                    .filter(|&&h| h < units)
+                    .map(|&h| Some(h)),
+            )
+            .collect();
+        let reuse_of = |h: Option<usize>| match h {
+            None => tensor::Reuse::Off,
+            Some(holders) => tensor::Reuse::Pull {
+                holders,
+                b_holders: None,
+            },
+        };
+        let timed = self.paused(|s| {
+            s.unprofiled(|s| {
+                let recoveries = s.recoveries;
+                let kept = s.reuse;
+                let single = s
+                    .set_operand_reuse(tensor::Reuse::Off)
+                    .and_then(|()| s.replay_time(a, b, route, fidelity, budget, 1));
+                s.set_operand_reuse(kept)?;
+                let copies = match single? {
+                    Ok(us) => {
+                        ((MEASURE_SPAN_US / us).ceil() as usize).clamp(1, MEASURE_COPIES_MOST)
+                    }
+                    Err(cause) => {
+                        return Err(TensorError::Shape(format!("unshared: {cause}")));
+                    }
+                };
+                // Each candidate's times; a candidate that does not capture is left out.
+                let mut times: Vec<(Option<usize>, Vec<f64>)> =
+                    candidates.iter().map(|&c| (c, Vec::new())).collect();
+                for _ in 0..MEASURE_ROUNDS {
+                    for (c, us) in &mut times {
+                        let t = s.time_candidate(
+                            a,
+                            b,
+                            route,
+                            fidelity,
+                            budget,
+                            tensor::BlockStream::Off,
+                            reuse_of(*c),
+                            copies,
+                        )?;
+                        if s.recoveries != recoveries {
+                            return Err(TensorError::Shape(format!(
+                                "{c:?} holders: a tile was reset ({t:?})"
+                            )));
+                        }
+                        match t {
+                            Ok(t) => us.push(t),
+                            Err(cause) => eprintln!(
+                                "TT_MATMUL_BLOCK=measured: one-tile-row {:?} on {units} units: \
+                                 {c:?} holders did not capture, skipped: {cause}",
+                                q.tiles
+                            ),
+                        }
+                    }
+                }
+                let median = |v: &[f64]| {
+                    let mut v = v.to_vec();
+                    v.sort_by(f64::total_cmp);
+                    v[v.len() / 2]
+                };
+                let timed: Vec<(Option<usize>, f64)> = times
+                    .iter()
+                    .filter(|(_, us)| !us.is_empty())
+                    .map(|(c, us)| (*c, median(us)))
+                    .collect();
+                Ok::<_, TensorError>(timed)
+            })
+        });
+        match timed.and_then(|r| r).and_then(|r| r) {
+            Ok(timed) => {
+                let choice = timed
+                    .iter()
+                    .min_by(|x, y| x.1.total_cmp(&y.1))
+                    .and_then(|t| t.0);
+                tensor::note_thin_measured(q, choice, timed);
+            }
+            Err(e) => {
+                // Not silent: the product then runs unshared for the rest of the process.
+                eprintln!(
+                    "TT_MATMUL_BLOCK=measured: one-tile-row {:?} on {units} units not measured \
+                     ({e}); it runs unshared",
+                    q.tiles
+                );
+                tensor::note_thin_measured(q, None, Vec::new());
+            }
+        }
     }
 
     /// Under [`tensor::BlockStream::Measured`], time the candidates of `op(A) @ op(B)`'s question

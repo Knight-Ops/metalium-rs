@@ -619,6 +619,11 @@ pub(crate) struct Plan {
     pub(crate) deal: Option<Vec<u32>>,
     /// How the result is packed ([`matmul()`]): FP32, or BF16 into a BF16 result.
     pub(crate) out: matmul::Out,
+    /// How its units share their reads of `A` (`tile_op::reuse`): a one-tile-row product of
+    /// several rows, its blocks or `K` chunks dealt as unshared ([`crate::tensor::thin_share`]).
+    /// Only where its jobs are the first pushed (`push_jobs` onto an empty list): a shared deal
+    /// names units by job position.
+    pub(crate) share: Option<crate::tile_op::Share>,
 }
 
 impl Plan {
@@ -683,6 +688,14 @@ impl Plan {
         )?;
         op.results[0].layout = crate::tile_op::Layout::Tiles(rc);
         op.ahead = self.busy.clone();
+        if self.share.is_some() {
+            if !jobs.is_empty() {
+                return Err(TensorError::Shape(
+                    "a shared product's jobs come first: its deal names units by position".into(),
+                ));
+            }
+            op.share = self.share.clone();
+        }
         jobs.extend(op.jobs_from(self.units, Overlap::Off, jobs.len())?);
         Ok(())
     }

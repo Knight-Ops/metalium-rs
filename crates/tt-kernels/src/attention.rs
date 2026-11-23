@@ -34,13 +34,59 @@ use crate::sfpu::reduce::{self, ReduceOp};
 use crate::tensor::{block_ref, DramAlloc, DramTensor, Elem, Result, Step};
 use crate::tensor::{TensorError, Work};
 
-/// One key/value head's operands, each the top-left element of its block: `q` of its `[m, d]`
-/// query rows, `k` of its `[l, d]` keys (read transposed), `v` of its `[l, dv]` values.
+/// One key/value head's operands, each the top-left element of its block: `q` of its first query
+/// row (row `r` at `q + r` [`Placement::q_step`]), `k` of its `[l, d]` keys (read transposed), `v`
+/// of its `[l, dv]` values; and `o`, where its first output row goes (row `r` at `o + r`
+/// [`Placement::o_step`]).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Item {
     pub q: [usize; 2],
     pub k: [usize; 2],
     pub v: [usize; 2],
+    pub o: [usize; 2],
+}
+
+/// Where the heads' rows lie and go: query row `r` of an item at `q + r q_step`, its output row
+/// at `o + r o_step`, in a result of `out` (`[rows, cols]`). Each row is read and written as its
+/// own 64-byte face rows, so a row may sit at any row of its tile, and the heads' rows need not
+/// be a block: a batch's queries as RoPE leaves them (sequence `b` on row `b`, head `h` at column
+/// `h d`), and its context where the projection after attention reads it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Placement {
+    pub q_step: [usize; 2],
+    pub o_step: [usize; 2],
+    pub out: [usize; 2],
+}
+
+impl Placement {
+    /// The heads' query rows down their blocks, and their output rows in order along one row:
+    /// item `i`'s row `r` at column `(i m + r) dv` of `[1, heads m dv]` ([`Item::stacked`]).
+    pub fn stacked(heads: usize, m: usize, dv: usize) -> Self {
+        Placement {
+            q_step: [1, 0],
+            o_step: [0, dv],
+            out: [1, heads * m * dv],
+        }
+    }
+}
+
+impl Item {
+    /// Head `i`'s operands with its output rows where [`Placement::stacked`] puts them.
+    pub fn stacked(
+        i: usize,
+        m: usize,
+        dv: usize,
+        q: [usize; 2],
+        k: [usize; 2],
+        v: [usize; 2],
+    ) -> Self {
+        Item {
+            q,
+            k,
+            v,
+            o: [0, i * m * dv],
+        }
+    }
 }
 
 /// Which of a job's seven kernels run ([`probe_stages`]): bit `s` for kernel `s`.
@@ -359,11 +405,16 @@ fn build_kernels(
 
 /// `softmax(scale q_i K_i^T, masked) V_i` for each key/value head `i` of `items`, as one op:
 /// `q_i` is `[m, d]`, `K_i` `[l, d]`, `V_i` `[l, dv]`, `mask` the `[1, l]` positions not
-/// attended (`true`), the same for every row. The result is the `[1, items.len() m dv]` row: the
-/// `[items.len() m, dv]` stack of the heads' rows (as burn-tt's batched `P V` stacks them) in
-/// row-major order, which is the row a projection after attention reads; its padding is
-/// undefined. `twin`, if given (`[items.len() m dv / 32, 32]`), receives the row packed
-/// (`tensor::pack_row`'s layout), as an element-wise op's packed twin.
+/// attended (`true`), the same for every row. The result is `place.out`, each head's output rows
+/// where `place` puts them ([`Placement`]; [`Placement::stacked`] makes the `[1, items.len() m dv]`
+/// row, the `[items.len() m, dv]` stack of the heads' rows in row-major order, which is the row a
+/// projection after attention reads); its padding is undefined. `twin`, if given for a result of
+/// one row (`[cols / 32, 32]`), receives the row packed (`tensor::pack_row`'s layout), as an
+/// element-wise op's packed twin.
+///
+/// The placement moves bytes only: each head's query rows are read into rows `0..m` of its `A`
+/// slots, and its output rows written from rows `0..m` of its result, wherever they lie, so every
+/// placement computes the same bits.
 ///
 /// Refused unless [`fits_as`] holds for every head, and for F32 queries on the TF32 route. The keys
 /// and values are F32, or BF16 (a BF16 KV cache) read as they lie: their products those of the
@@ -377,6 +428,7 @@ pub fn attention_rows(
     v: &DramTensor,
     mask: &DramTensor,
     items: &[Item],
+    place: Placement,
     [m, d, l, dv]: [usize; 4],
     scale: f32,
     route: SrcRoute,
@@ -414,15 +466,41 @@ pub fn attention_rows(
         )));
     }
     let [kt, nt, dvt] = [d / 32, l / 32, dv / 32];
-    let out = DramTensor::alloc(alloc, 1, items.len() * m * dv)?;
+    let row_at =
+        |at: [usize; 2], step: [usize; 2], r: usize| [at[0] + r * step[0], at[1] + r * step[1]];
+    // Every output row inside the result, on whole tiles of columns, and no two overlapping: the
+    // jobs write them concurrently.
+    let [out_rows, out_cols] = place.out;
+    let mut written: Vec<[usize; 2]> = items
+        .iter()
+        .flat_map(|item| (0..m).map(move |r| row_at(item.o, place.o_step, r)))
+        .collect();
+    written.sort_unstable();
+    if let Some([or, oc]) = written
+        .iter()
+        .copied()
+        .find(|&[or, oc]| or >= out_rows || oc % 32 != 0 || oc + dv > out_cols)
+    {
+        return Err(shape_error(format!(
+            "an output row at [{or}, {oc}] of [{out_rows}, {out_cols}]"
+        )));
+    }
+    if let Some(w) = written
+        .windows(2)
+        .find(|w| w[0][0] == w[1][0] && w[0][1] + dv > w[1][1])
+    {
+        return Err(shape_error(format!(
+            "output rows at {:?} and {:?} overlap",
+            w[0], w[1]
+        )));
+    }
+    let out = DramTensor::alloc(alloc, out_rows, out_cols)?;
     if let Some(t) = twin {
-        if (t.rows, t.cols) != (items.len() * m * dvt, 32) {
+        if out_rows != 1 || (t.rows, t.cols) != (out_cols / 32, 32) {
             alloc.free(&out.placement);
             return Err(shape_error(format!(
-                "a twin [{}, {}] for a row of {} tiles",
-                t.rows,
-                t.cols,
-                items.len() * m * dvt
+                "a twin [{}, {}] for a result of [{out_rows}, {out_cols}]",
+                t.rows, t.cols
             )));
         }
     }
@@ -442,19 +520,18 @@ pub fn attention_rows(
                 v: [item.v[0] + run * l, item.v[1]],
                 ..*item
             };
-            let [qr, qc] = item.q;
-            let r0 = qr % 32;
-            if !fits_as([m, d, l, dv], r0, k.elem)
-                || qr + m > q.rows
-                || qc % 32 != 0
-                || qc + d > q.cols
+            // Each query row on its own: any row of its tile.
+            let rows_q: Vec<[usize; 2]> = (0..m).map(|r| row_at(item.q, place.q_step, r)).collect();
+            if !fits_as([m, d, l, dv], 0, k.elem)
+                || rows_q
+                    .iter()
+                    .any(|&[qr, qc]| qr >= q.rows || qc % 32 != 0 || qc + d > q.cols)
             {
                 return Err(shape_error(format!(
-                    "head {i}'s [{m}, {d}] query rows at [{qr}, {qc}] of [{}, {}]",
-                    q.rows, q.cols
+                    "head {i}'s [{m}, {d}] query rows at {:?} (a step of {:?}) of [{}, {}]",
+                    item.q, place.q_step, q.rows, q.cols
                 )));
             }
-            let tile_row = qr - r0;
             let rk = block_ref(k, item.k, [l, d], "a head's keys")?;
             let rv = block_ref(v, item.v, [l, dv], "a head's values")?;
             let steps = kernels([kt, nt, dvt], m, scale, route, fidelity, unpack_b)?;
@@ -462,13 +539,13 @@ pub fn attention_rows(
                 u32::from(a_t) | u32::from(b_t) << 1 | (kk as u32) << 8
             };
             // The head's query rows into rows `0..m` of `A`'s slots, two 64-byte face rows a
-            // row and `K` tile, wherever they sit in `q`'s tile row: every head then computes
-            // only its own rows (a product's output row is its `A` row's alone).
+            // row and `K` tile, wherever they sit in `q`: every head then computes only its own
+            // rows (a product's output row is its `A` row's alone).
             let mut gather = Vec::with_capacity(2 * m * kt + 5);
-            for r in 0..m {
-                let rr = (r0 + r) as u64;
+            for (r, &[qr, qc]) in rows_q.iter().enumerate() {
+                let rr = (qr % 32) as u64;
                 for kk in 0..kt {
-                    let src = q.tile(tile_row / 32, qc / 32 + kk);
+                    let src = q.tile(qr / 32, qc / 32 + kk);
                     for half in 0..2u64 {
                         gather.push([
                             op::READ,
@@ -546,17 +623,19 @@ pub fn attention_rows(
                 rv.encode()[0],
                 rv.encode()[1],
             ]);
-            // Each of the head's rows into its place in the result's row: tile `dvt (i m + r) + j`,
-            // its row 0, two 64-byte face rows a tile; and into the twin, if there is one, as
-            // `tensor::pack_row` lays the row out (tile `kk`'s data row its row `kk`).
+            // Each of the head's rows into its place in the result: row `or`, tile column
+            // `oc / 32 + j`, two 64-byte face rows a tile; and into the twin of a one-row result,
+            // if there is one, as `tensor::pack_row` lays the row out (tile `kk`'s data row its
+            // row `kk`).
             let face_row =
                 |r: u64, half: u64| TILE_DATA + (2 * (r / 16) + half) * 1024 + (r % 16) * 64;
             let mut writes = Vec::with_capacity(4 * m * dvt);
             for r in 0..m {
+                let [or, oc] = row_at(item.o, place.o_step, r);
                 for j in 0..dvt {
-                    let kk = (i * m + r) * dvt + j;
+                    let kk = oc / 32 + j;
                     let src = at.o + j as u64 * TILE_SLOT;
-                    let mut targets = vec![(out.tile(0, kk), 0u64)];
+                    let mut targets = vec![(out.tile(or / 32, kk), (or % 32) as u64)];
                     if let Some(twin) = twin {
                         targets.push((twin.tile(kk / 32, 0), (kk % 32) as u64));
                     }

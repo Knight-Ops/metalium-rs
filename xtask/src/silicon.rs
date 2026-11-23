@@ -400,6 +400,9 @@ pub const SMOKE: &[&str] = &[
     "step271_wide_expand::",
     "step167_smollm2::smollm2_in_f32",
     "step168_smollm2_mixed_precision::",
+    // Batched decode: a batch of sequences decoded together, each bit for bit its own batch-1 run
+    // (roadmap W3, `docs/plans/batched-decode.md` P1).
+    "step277_batched_decode::",
     // ADR 0006, roadmap W1: the performance contract's model gate on its first two prompts
     // (the 1.7B traced under each contract, teacher-forced against HuggingFace).
     "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke",

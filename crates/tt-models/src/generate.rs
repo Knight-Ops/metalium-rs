@@ -337,6 +337,26 @@ pub trait FixedShapeDecoder<B: Backend> {
     /// An empty cache of `max_len` positions, in the model's dtype.
     fn new_cache(&self, max_len: usize, device: &B::Device) -> Self::Cache;
 
+    /// An empty cache of `max_len` positions for each of `batch` sequences, whose [`Self::step`]
+    /// takes a token of each (`[batch, 1]`) at one shared position and gives each one's logits
+    /// (`[batch, vocab]`), each row its own step's alone bit for bit (`crate::batched`,
+    /// `docs/plans/batched-decode.md`). A decoder that steps one sequence at a time refuses a
+    /// batch by name.
+    fn new_batched_cache(
+        &self,
+        max_len: usize,
+        batch: usize,
+        device: &B::Device,
+    ) -> Result<Self::Cache, GenerateError> {
+        if batch == 1 {
+            return Ok(self.new_cache(max_len, device));
+        }
+        Err(GenerateError::Refused(format!(
+            "{} decodes one sequence at a time, not a batch of {batch}",
+            std::any::type_name::<Self>()
+        )))
+    }
+
     /// `tokens` (`[1, c]` ids) from position `start` (`[1]`) on, attending only to the cache's
     /// first `len` positions (`start + c <= len`): the logits `[1, vocab]` of chunk row `last`
     /// (`[1]`), and the cache's new state with the chunk's positions written. Rows of a padded
@@ -344,7 +364,10 @@ pub trait FixedShapeDecoder<B: Backend> {
     /// anything reads them), but none at or past `max_len`: [`Shapes`] keeps a schedule's chunks
     /// inside the cache. As for [`Self::step`], the cost should follow `len`
     /// (`FixedCache::chunk_write_within`), and for rows below `len` the logits must not depend
-    /// on it.
+    /// on it. Over a batched cache ([`Self::new_batched_cache`]), a chunk of each sequence's
+    /// prompt (`[batch, c]`), every one from `start` with its last token at row `last`, and each
+    /// sequence's logits (`[batch, vocab]`), each row its own chunk's alone bit for bit
+    /// (`crate::batched`).
     fn chunk(
         &self,
         tokens: Tensor<B, 2, Int>,
@@ -355,7 +378,9 @@ pub trait FixedShapeDecoder<B: Backend> {
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>);
 
     /// One token (`[1, 1]`) at `position` (`[1]`, below `len`), attending only to the cache's
-    /// first `len` positions: its logits `[1, vocab]` and the new state. A step's cost should
+    /// first `len` positions: its logits `[1, vocab]` and the new state. Over a batched cache
+    /// ([`Self::new_batched_cache`]), a token of each sequence (`[batch, 1]`), each sequence's
+    /// logits (`[batch, vocab]`). A step's cost should
     /// follow `len`, not the cache's length (`FixedCache::step_write_within`); for a position
     /// below `len`, the logits must not depend on `len`.
     fn step(
@@ -593,7 +618,7 @@ impl Shapes {
 
     /// The `(c, len)` pairs a [`TracedGenerator`] captures: each chunk size with each length that
     /// holds it.
-    fn chunk_keys(&self) -> Vec<(usize, usize)> {
+    pub(crate) fn chunk_keys(&self) -> Vec<(usize, usize)> {
         self.chunks
             .iter()
             .flat_map(|&c| {
@@ -617,7 +642,11 @@ impl Shapes {
 
 /// Positions a generation of `steps` tokens after `prompt` writes: the prompt's, and one for each
 /// fed-back token.
-fn check_request(prompt: &[i32], steps: usize, max_len: usize) -> Result<(), GenerateError> {
+pub(crate) fn check_request(
+    prompt: &[i32],
+    steps: usize,
+    max_len: usize,
+) -> Result<(), GenerateError> {
     if prompt.is_empty() || steps == 0 {
         return Err(GenerateError::Refused(format!(
             "a prompt of {} tokens and {steps} steps",
@@ -635,12 +664,12 @@ fn ids<B: Backend>(tokens: &[i32], device: &B::Device) -> Tensor<B, 2, Int> {
     Tensor::from_data(TensorData::new(tokens.to_vec(), [1, tokens.len()]), device)
 }
 
-fn index<B: Backend>(i: usize, device: &B::Device) -> Tensor<B, 1, Int> {
+pub(crate) fn index<B: Backend>(i: usize, device: &B::Device) -> Tensor<B, 1, Int> {
     Tensor::from_data(TensorData::new(vec![i as i32], [1]), device)
 }
 
 /// A chunk's tokens, padded with id 0.
-fn padded(prompt: &[i32], chunk: Chunk) -> Vec<i32> {
+pub(crate) fn padded(prompt: &[i32], chunk: Chunk) -> Vec<i32> {
     let mut t = prompt[chunk.start..chunk.start + chunk.n].to_vec();
     t.resize(chunk.c, 0);
     t
@@ -691,7 +720,7 @@ pub fn generate_fixed<B: Backend, M: FixedShapeDecoder<B>>(
 
 /// Which trace of a [`TracedGenerator`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Key {
+pub(crate) enum Key {
     /// The one-token step attending to this many positions.
     Step(usize),
     /// A chunk of `c` tokens attending to `len` positions.
@@ -726,7 +755,7 @@ impl TracedBackend for Tt {
     }
 }
 
-fn float<B: TracedBackend, const D: usize>(t: Tensor<B, D>) -> TtTensor {
+pub(crate) fn float<B: TracedBackend, const D: usize>(t: Tensor<B, D>) -> TtTensor {
     match t.into_primitive() {
         TensorPrimitive::Float(t) => B::float_native(t),
         TensorPrimitive::QFloat(_) => unreachable!("a quantised tensor is not a step's output"),
@@ -734,14 +763,39 @@ fn float<B: TracedBackend, const D: usize>(t: Tensor<B, D>) -> TtTensor {
 }
 
 /// A trace input made on `B`, resident, as the device tensor the trace reads.
-fn input<B: TracedBackend, const D: usize>(t: &Tensor<B, D, Int>) -> TtTensor {
+pub(crate) fn input<B: TracedBackend, const D: usize>(t: &Tensor<B, D, Int>) -> TtTensor {
     let t = B::int_native(t.clone().into_primitive());
     t.ensure_resident();
     t
 }
 
+/// `capture` run with a chunk's traces reusing their own intermediates' GDDR
+/// (`burn_tt::set_capture_reuse`, `docs/plans/long-context.md` 1.G; `TT_CHUNK_REUSE=0` turns it
+/// off): a long chunk's scores are held a layer at a time, not every layer's, and their L1
+/// residency plans are made over the reused slots (G2), as the steps' are. An engine without it
+/// (a mesh) captures as before, unless `TT_CHUNK_REUSE=1` asked for it.
+pub(crate) fn with_chunk_reuse<T>(
+    device: &TtDevice,
+    capture: impl FnOnce() -> Result<T, GenerateError>,
+) -> Result<T, GenerateError> {
+    let reuse = std::env::var("TT_CHUNK_REUSE").ok();
+    let was = match reuse.as_deref() {
+        Some("0") => None,
+        asked => match burn_tt::set_capture_reuse(*device, true) {
+            Ok(was) => Some(was),
+            Err(TtError::Unsupported { .. }) if asked != Some("1") => None,
+            Err(e) => return Err(e.into()),
+        },
+    };
+    let captured = capture();
+    if let Some(was) = was {
+        burn_tt::set_capture_reuse(*device, was)?;
+    }
+    captured
+}
+
 /// A chunk's three inputs: its tokens, its first position and its last row.
-fn chunk_inputs(tokens: Vec<u32>, chunk: Chunk) -> Vec<InputPayload> {
+pub(crate) fn chunk_inputs(tokens: Vec<u32>, chunk: Chunk) -> Vec<InputPayload> {
     vec![
         InputPayload::Bits(tokens),
         InputPayload::Bits(vec![chunk.start as u32]),
@@ -932,25 +986,9 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
 
         let prefill = caches.len() - 1;
         let cache = &caches[prefill];
-        // A chunk's traces reuse their own intermediates' GDDR (`burn_tt::set_capture_reuse`,
-        // `docs/plans/long-context.md` 1.G; `TT_CHUNK_REUSE=0` turns it off): a long chunk's scores
-        // are held a layer at a time, not every layer's, and their L1 residency plans are made over
-        // the reused slots (G2), as the steps' are.
-        // An engine without it (a mesh) captures as before, unless `TT_CHUNK_REUSE=1` asked for it.
-        let reuse = std::env::var("TT_CHUNK_REUSE").ok();
-        let was = match reuse.as_deref() {
-            Some("0") => None,
-            asked => match burn_tt::set_capture_reuse(*device, true) {
-                Ok(was) => Some(was),
-                Err(TtError::Unsupported { .. }) if asked != Some("1") => None,
-                Err(e) => return Err(e.into()),
-            },
-        };
-        let captured = Self::capture_chunks(model, &shapes, &mut sets[prefill], cache, device);
-        if let Some(was) = was {
-            burn_tt::set_capture_reuse(*device, was)?;
-        }
-        captured?;
+        with_chunk_reuse(device, || {
+            Self::capture_chunks(model, &shapes, &mut sets[prefill], cache, device)
+        })?;
         Ok(Self {
             model,
             shapes,
@@ -1004,6 +1042,12 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
     /// The cache the traces share (the step's, for [`Self::with_private_prefill`]).
     pub fn cache(&self) -> &M::Cache {
         &self.caches[0]
+    }
+
+    /// The state the chunks write, on the card: after [`Self::prefill`], the prompt's cache
+    /// (what `crate::batched::TracedBatch` copies into a sequence's slot).
+    pub fn prefill_state(&self) -> &[TtTensor] {
+        self.sets[self.prefill].state()
     }
 
     /// What the traces cost each unit: the program-cache bytes they hold together (the bound on

@@ -149,13 +149,33 @@ A BF16 `A` is now no slower than an FP32 one at any `m`, so native BF16 arithmet
   - the long prompt's passes: the mask read once a head; 64 jobs at chunks of 64.
 
 ### W3. Batched decode
-- [ ] **Promote [batched-decode.md](../proposals/batched-decode.md) to a plan:**
-  - sequences as the rows of a tile row (8/16/32);
-  - a batch dimension in `FixedShapeDecoder`;
-  - a paged position-major cache and per-sequence row scatter;
-  - per-(sequence, head) attention items.
-- [ ] **First measurement:** the 1.7B at batch 8 and 32, fixed shapes, against batch 1. Kill above 2x batch 1 at batch 32.
-- [ ] **Gate:** each sequence's tokens equal its batch-1 run bit for bit under the same contract; mixed lengths; a swapped-cache negative control.
+The plan is [batched-decode.md](batched-decode.md) (promoted 2026-11-19): its decision rules, prediction and phases. P0 done 2026-11-19 (achievements): the products are 9.34 ms a step at 32 rows against 6.93 at one, at any fidelity, so the contract keeps HiFi4; the batch-32 step is predicted at ~11-13 ms against the 15.4 ms kill.
+- [x] **P1, the kill:** the batch-32 step against 2x batch 1 (15.4 ms) once the ops that fall back at `m` > 1 take `B` rows. First measurement 46.9 ms (2026-11-19); with RoPE and the greedy pick taking `B` rows, **24.0 ms, 1,332 tokens/s, ahead of tt-metal's 1,289** at short context (2026-11-20, achievements). What is left, by the profile:
+  - ~~the products re-reading `A`~~: pulled from holders where measured to gain, **22.5 ms, 1,421 tokens/s**
+    (2026-11-21, achievements; `down` stays unshared, and the products are 12.4 ms against ~10.5 with `A` free);
+  - ~~attention's repacks of `q` and of the context~~ (1.84 ms): each head's rows read and written where they lie
+    (`attention::Placement`), **20.9 ms, 1,530 tokens/s** (2026-11-21, achievements);
+  - ~~RMSNorm's statistic in groups of rows~~: lost, 52 us against 29 (failed-approaches);
+  - **verdict (2026-11-21): rule 1 met**, 20.9 ms against 15.4 (reproduced). What scales per sequence is attention (4.8 ms against
+    0.64 at batch 1); the products are 11.0 against P0's 9.34. Next is the owner's call: attention's per-sequence
+    items (the rule's sequel), or P2-P5 as a throughput path that already beats tt-metal at short context.
+- [ ] **Prefill, end to end** (owner, 2026-11-21: bench prefill with decode). The bench reports end-to-end tokens/s.
+  - [x] ~~the join~~ (48 copies of the batch cache and row scatters a sequence, ~80% of the time): each sequence's
+    block written on the card (`SharedStateTraces::write_state_block`), BF16 copies as runs. The batch-32 prefill
+    6.82 -> **0.78 s**, end to end 252 -> **976 tokens/s** at 32-token prompts (achievements).
+  - [x] ~~several prompts in one chunk~~ (2026-11-23, achievements): a chunk of every prompt a replay (`[B, c]`,
+    each prompt its batch-1 schedule), writing each sequence's block of the batch cache directly; attention is per
+    (sequence, head), so block-diagonal with no mask of its own. Batch 32: prefill 0.78 -> **0.17 s** at 32-token
+    prompts, 1.02 -> 0.41 s at 128; end to end 976 -> **1,375** and 793 -> 1,037 tokens/s (`1795460420`).
+  - [ ] **256-token prompts at batch 32 still prefill one at a time:** a chunk of 32 x 256 rows does not capture (a
+    unit's share of its programs past the program cache), so `BATCHED_CHUNK_ROWS` is 4,096. Next: groups of
+    sequences a chunk (16 x 256), or programs that do not grow with rows (W7). Predicted from the 128-token row:
+    ~1.5 -> ~0.85 s, end to end 563 -> ~680 tokens/s.
+  - [ ] **The batched build takes 44 min at batch 32** (512 positions): each batched chunk key's capture times its
+    products' candidates (W8's box on caching the measured choices across processes).
+  - [ ] then attention, measured at 4K too.
+- [ ] **Gate, mixed lengths** (`step277_batched_decode`, from P2). The shared-position gate passes (2026-11-19, card 0).
+- [ ] **P2-P5 after P1's verdict:** per-sequence positions, a paged pool (if measured worth it), slots, the parity table.
 - [ ] **Later:** bit-exact speculative decode (H12). A draft proposes `k`, the target verifies in one `m = k` step, and greedy acceptance gives plain decode's tokens. Ceiling 2-3x tokens/s.
 
 ### W4. Sampling on the grid
@@ -284,6 +304,7 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
   - `select` on other dimensions;
   - per-element `gather`;
   - `deform_conv2d`'s corner gathers (2^24 refusal).
+- [ ] **BF16 `slice_assign` of whole tile rows moves halfword by halfword** (`repack_many`, a source a datum): 26.6 s a sequence's cache on the 1.7B, where `scatter_nd(Assign)` of the same rows is one `SCATTER_ROWS_BF16` (W3 P1, 2026-11-19). Route whole-tile-row assigns through the row scatter or a tile copy. `Session::copy_into_bf16` had the same cost and copies whole tiles since W3 P1 (`bf16::copy_into`, gate `step90_matrix_eltwise::bf16_copy_into_moves_whole_tiles_and_ragged_edges`).
 - [ ] **Separable `interpolate`** (measure on a real model first); F16 `interpolate` is refused.
 - [ ] **B7 batched readback** (`download_many`, batched `tr_execute`).
 - [ ] **The profile mode:**

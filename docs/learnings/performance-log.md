@@ -12,6 +12,12 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [W3: several prompts in one prefill chunk](#w3-several-prompts-in-one-prefill-chunk-2026-11-23-card-0) | 2026-11-23 | a chunk of every prompt a replay (`[B, c]`), written into each sequence's block of the batch cache: batch 32 prefill 782.8 -> **171.7 ms** at 32-token prompts, 1,016 -> 410.5 at 128; end to end 976 -> **1,375** and 793 -> 1,037 tokens/s; 256-token prompts still one at a time (32 x 256 rows do not capture: programs past a unit's program cache); decode unchanged |
+| [W3: batched prefill and decode at long prompts, end to end](#w3-batched-prefill-and-decode-at-long-prompts-end-to-end-2026-11-21-card-0) | 2026-11-21 | end to end at batch 32 252 / 240 / 213 tokens/s at 32 / 128 / 256-token prompts (decoding 1,530 / 1,288 / 942): the prefill was ~80%, the join, now a block copy: **976 / 793 / 563 tokens/s**, the batch-32 prefill 6.82 -> 0.78 s. Of a sequence's prefill the chunk replay is 18.5 ms; the join (48 copies of the batch cache and row scatters) and its host jobs the rest, growing with the cache (1.87 s at 1,024 tokens, 4,096 positions, against 0.19 s). Batch 8 at 4,096 positions runs out of GDDR in the join |
+| [W3 P1: attention's repacks and RMSNorm's statistic at batch 32](#w3-p1-attentions-repacks-and-rmsnorms-statistic-at-batch-32-2026-11-21-card-0) | 2026-11-21 | batch 32 22.52 -> **20.88 / 20.92 ms** (1,530 tokens/s): attention reads `q` and writes its rows in place (-1.62 ms); RMSNorm's statistic in groups lost (~52 against 29 us) and was deleted; rule 1 met (20.9 > 15.4) |
+| [W3 P1: RoPE and the greedy pick at `B` rows](#w3-p1-rope-and-the-greedy-pick-at-b-rows-2026-11-20-card-0) | 2026-11-20 | 1.7B decode step (performance contract) at batch 32 **46.9 -> 24.0 ms, 1,332 tokens/s** (tt-metal 1,289), batch 8 32.4 -> 18.1; batch 1 unchanged. The first profile's cache-write and head causes corrected: a BF16 halfword repack of the composed RoPE's keys, and the composed pick's index table built every step |
+| [W3 P1: the 1.7B at batch 1, 8, 16 and 32 through today's ops](#w3-p1-the-17b-at-batch-1-8-16-and-32-through-todays-ops-2026-11-19-card-0) | 2026-11-19 | decode step (performance contract) **7.79 / 32.4 / 37.1 / 46.9 ms** at batch 1 / 8 / 16 / 32, 682 tokens/s at 32 (tt-metal 1,289). Each sequence bit for bit its batch-1 run. The batch-32 profile: cache write 9.3 ms, head with the pick 11.4, products 12.9, RoPE ~6, attention 4.8. A BF16 `copy_into` as whole tiles: a batch-8 prefill 889 s -> 1.4 s |
+| [W3 P0: the 1.7B's products at 1, 8, 16 and 32 rows](#w3-p0-the-17bs-products-at-1-8-16-and-32-rows-2026-11-19-card-0) | 2026-11-19 | products a step (BF16 x BFP8): **6.93 / 9.30 / 9.35 / 9.34 ms** at `m` = 1 / 8 / 16 / 32. Fidelity moves nothing at 32 rows (HiFi4 = HiFi2 = LoFi within 0.1%), so the contract stays at HiFi4. The +2.4 ms is one row to more than one (the packed row, prefetch and streamed `K` are `m` = 1 only; `down` 71 -> 136 us), not the batch |
 | [W2: `A` laid by row killed](#w2-a-laid-by-row-killed-the-cards-products-no-faster-its-elementwise-ops-slower-2026-11-19-card-0) | 2026-11-19 | P4 lost: the 1.7B's prefill **+4.8% at 256 tokens, +3.4-6.4% at 512-2,000**, ViT-Tiny +62%, ResNet-18 +43% (ABBA). On the card the products' requests fell 2.6x and they ran +2%: `A`'s requests did not bind them in the model; elementwise ops on tensors laid by row lost 25-27% (a row's tiles on one channel). The vision models lost on the host (no DMA path). Deleted |
 | [W2: default prefill chunks for a cache's length](#w2-default-prefill-chunks-for-a-caches-length-2026-11-19-card-0) | 2026-11-19 | `Shapes::for_cache`: `64,128,256` under 2,048 positions, then powers of two to 1,024 under the scores' cap and half the cache. At 2,048 positions 512 / 1,024 / 2,000-token prompts **-9.0 / -11.5 / -14.1%** (ABBA), short ones within noise. Killed by the 0.5% line under 2,048: a chunk past 256 costs a 256-token prompt ~1% there (more programs restored), for 11-13% at 496-1,000 tokens. A chunk the cache's length loses everywhere. Not for Qwen3.5's row-stepped DeltaNets |
 | [W2: a capture's programs in the program cache](#w2-a-captures-programs-in-the-program-cache-the-capture-clear-kept-packing-killed-2026-11-19-card-0) | 2026-11-19 | a capture begins in a cache cleared of what no trace holds: the bench's second build no longer inherits the first's scattered addresses (an intermittent refusal), and the 1.7B's 128-token prefill **27.71 -> 26.49 ms** (-4.4%, ABBA; 1.85 -> 0.99 MB of programs restored a generation), the rest within 0.25%. Packing a capture's programs lost live (+11.9% at 128 tokens), BestFit and TopDown trade one prompt for another; all three deleted, with the offline replay (faithful only under the recording's own policy). A replay pays ~1.25 ms a MB restored |
@@ -449,6 +455,487 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## W3: several prompts in one prefill chunk (2026-11-23, card 0)
+
+The batched-decode plan's box "several prompts in one chunk" (`docs/plans/batched-decode.md`, Results). A batched chunk
+is `tokens [B, c]` at one start. The products run on `B c` rows. Attention is an item a (sequence, kv head) over each
+sequence's own block of the batch's cache. The cache write scatters each sequence's rows into its block in place.
+Each sequence keeps its batch-1 chunk schedule, so it is bit for bit its batch-1 prefill.
+
+**Conditions.** `TT_GEN_MODEL=smollm2-1.7b-instruct TT_GEN_BATCH=32 cargo xtask bench --device 0 --timeout-secs 7000
+--filter silicon_bench_models::traced_batched_generation`:
+- run `1795460420`, tree `2d657ac` + this change, release, card 0, every tile;
+- the performance contract, 512-position cache, 64 new tokens;
+- the prefill timed both ways in one process, host-timed medians of 9 after 2 warm-ups. One at a time is
+  `TracedBatch::prefill_each`; together is `prefill_tokens`, which reads back only the `B` ids;
+- every pass's first tokens equal across the two ways, and each sequence's tokens and logits bit for bit its batch-1
+  run.
+
+| batch 32 | prefill, one at a time | prefill, together | end to end | decode step |
+|---|--:|--:|--:|--:|
+| 32-token prompts | 782.8 ms | **171.7 ms** | 976 -> **1,375 tokens/s** | 20.91 ms |
+| 128 | 1,016.1 | **410.5** | 793 -> **1,037** | 24.84 |
+| 256 | 1,488.4 | 1,483.5, one at a time (refused) | 563 -> 565 | 34.02 |
+
+- **The row cap is measured.** An earlier build with an 8,192-row cap (`1795456764`) failed in the capture of
+  `Chunk { c: 256, len: 256 }` at batch 32. The `argmax gather`'s programs did not fit a unit's program cache: the
+  capture in progress held 186 KB of 240 KB, and the largest run left was 8.4 KB. 4,096 rows (32 x 128) captured, so
+  `BATCHED_CHUNK_ROWS` is 4,096.
+- **Room:** on one tile (the gate's default before this change), a chunk of 8 sequences of 8 tokens did not fit
+  either. `step277` now runs on every tile.
+- **The capture's error now names the op.** A capture that failed said only "an op failed during the trace capture".
+  It now names the first failing op and its error (`trace::Capture::failed`).
+- **Batch 1 is untouched** (`1795455843`): its prefill is the batch-1 chunks', 24.3 / 31.1 / 46.0 ms. Its decode step
+  through the batched path is 7.970 / 8.236 / 8.729 ms against 7.841 / 8.236 / 8.725 alone in the same process. The
+  32-token median is within its spread (p10 7.780 / 7.766); the batch-1 decode trace is unchanged by construction.
+- **The build is long:** batch 32 took 2,625 s, against ~280 s for batch 1. Each batched chunk key's capture times its
+  products' candidates at 2,048-4,096 rows. A first batch-32 build with batches 8 and 16 behind it ran past the
+  bench's 900 s limit (`1795455843`).
+- **128-token prompts are slower than predicted:** 410 ms against 250-350. 4,096 rows cost 2.4x the 2,048 rows' 172
+  ms. Not profiled yet.
+
+**Batches 8 and 16** (run `1795463246`, same conditions). Prefill one at a time against together, in ms, with end to
+end in tokens/s (before this change in brackets, `1795294000` at 32-token prompts):
+
+| prompts | batch 8 prefill | batch 8 end to end | batch 16 prefill | batch 16 end to end |
+|---|--:|--:|--:|--:|
+| 32 tokens | 195.9 -> **55.2** | **484** (426) | 395.5 -> **92.2** | **856** (683) |
+| 128 | 253.4 -> **96.6** | 433 | 498.5 -> **186.8** | 718 |
+| 256 | 371.1 -> **215.0** | 353 | 743.8 -> **457.1** | 528 |
+
+- **4,096 rows a chunk cost more a row than 2,048:** batch 16 x 256 is 457 ms and batch 32 x 128 is 410 ms, against
+  92 ms for 16 x 64 and 172 ms for 32 x 64. Per row that is ~100-110 us, against ~84 us at 2,048 rows.
+- **The builds:** batch 8 took 1,424 s, batch 16 2,135 s.
+
+## W3: batched prefill and decode at long prompts, end to end (2026-11-21, card 0)
+
+The batched bench (`silicon_bench_models::traced_batched_generation`) gained `TT_GEN_PROMPTS`, `TT_GEN_SAMPLES` and an
+end-to-end row: the batch's `new` tokens each over the prefill and `new - 1` median steps. Performance contract, the
+1.7B, 64 new tokens.
+
+**End to end at batch 32** (from `1795279385`, 512-position cache): 252 / 240 / 213 tokens/s at 32 / 128 / 256-token
+prompts, against 1,530 / 1,288 / 942 decoding. The prefill is 6.82 / 6.96 / 7.49 s of 8.1-9.6 s.
+
+**At a 4,096-position cache** (`1795287137`, 3 samples). Batch 1:
+
+| prompt | decode step | prefill, batched path | `TracedGenerator` prefill (`1795059079`) |
+|---|--:|--:|--:|
+| 1,024 | 18.31 ms | 1,866 ms | 192.6 ms |
+| 2,048 | 23.02 ms | 2,168 ms | 493.2 ms |
+| 4,000 | 23.02 ms | 3,191 ms | 1,522.7 ms |
+
+- 2,048 and 4,000 decode alike because both attend to the 4,096 bucket.
+- **Batch 8 ran out of GDDR** in the join's row scatter (`OutOfMemory` in "checked resident row scatter", 11.6 MB the
+  largest free run): the join scatters into a copy of the batch cache, so it holds the cache twice.
+- Batch 1's build took 2,294 s at 4,096 positions, batch 8's 611 s.
+
+**Where a batched prefill goes** (`--profile`, `TT_GEN_BATCH=1,32 TT_GEN_PROMPTS=32,256 TT_GEN_NEW=8`, run
+`1795290202`; wall times are the profile's, the card's from the stamps). A sequence is a chunk replay, then the join:
+for each of the 48 cache tensors (24 layers' `k` and `v`), a copy of the batch's tensor and a row scatter of the
+sequence's 2 MiB into it.
+
+| per sequence, 512-position cache | batch 1 | batch 32 |
+|---|--:|--:|
+| chunk replay on the card, 32 / 256 tokens | 18.5 / 40.3 ms | 18.5 / 40.3 ms |
+| the join's copies on the card (48) | 48 x 0.09 = 4.3 ms | 48 x 1.34 = 64 ms (64 MiB each, ~50 GB/s) |
+| the join's row scatters on the card (48) | 48 x 0.62 = 30 ms | 48 x 0.62 = 30 ms (2 MiB each, ~3.4 GB/s) |
+| unprofiled wall, 32-token prompt | 141 ms | 213 ms |
+| the rest: host (wall less card) | ~88 ms | ~100 ms |
+
+- **The prefill itself is 13% of a batch-1 short prefill:** the join's copies, scatters and their host jobs are the
+  rest, and grow with the cache, not the prompt (~130 ms at 512 positions, ~1.7 s at 4,096).
+- **What to build** (plan P2, slots): each sequence's chunks write its keys and values into its slot of the batch
+  cache, with no join, which bounds the prefill at its chunk replays (32 x 18.5 = 0.59 s for 32 x 32 tokens, against
+  6.82 s). Then prefill several prompts in one chunk, the products on their rows together.
+
+**The join replaced** (same day). `SharedStateTraces::write_state_block(slot, values)` writes a sequence's block of
+each state tensor on the card and keeps the others. A block of whole tile rows is a tile copy into a row view of the
+state's buffer; a smaller one is the decode's in-place row scatter (gate
+`step199::a_block_of_the_state_is_written_and_the_others_kept`, ttsim and card 0, F32 and BF16, negative control a
+write to another block, each path watched failing with its block at 0). The batch's cache is no longer copied, and no
+longer held twice.
+- **First cut** (`1795292069`): the batch-32 prefill 6.82 -> 3.27 s at 32-token prompts. Profile `1795293020`: the 48
+  copies were 59.6 ms on the card, a job a tile (`bf16::copy_into`), 2 MiB at ~1.7 GB/s.
+- **BF16 copies of whole tiles as runs** (`Session::copy_into_bf16`): `READ_RUN` / `WRITE_RUN`, 128 tiles a job, as
+  the F32 copy (gate `step90::bf16_copy_into_moves_whole_tiles_and_ragged_edges` gains a 64 x 96 case, watched
+  failing with the run's destination its source). Parameter-update traces take the same path; `step12_mnist` passes.
+
+| run `1795294000` (`1795279385` before) | prefill, batch 1 | prefill, batch 32 | end to end, batch 32 |
+|---|--:|--:|--:|
+| 32-token prompts | 141.5 -> **25.5 ms** | 6,818 -> **779 ms** | 252 -> **976 tokens/s** |
+| 128-token prompts | 157.7 -> 41.8 ms | 6,965 -> 1,016 ms | 240 -> 793 tokens/s |
+| 256-token prompts | 173.7 -> 57.4 ms | 7,491 -> 1,497 ms | 213 -> 563 tokens/s |
+
+Decode unchanged (batch 32 20.94 / 24.87 / 34.02 ms; batch 1 7.856 against 7.858 alone). Batch 8 and 16 end to end at
+32-token prompts: 426 and 683 tokens/s. A sequence's prefill is now its batch-1 prefill: 24.3 ms each at batch 32
+against 25.5 ms alone.
+
+**At a 4,096-position cache after the change** (`1795294920`, 3 samples), batch 8:
+
+| prompt | decode step (batch 1, `1795287137`) | prefill, 8 sequences | a sequence (`TracedGenerator`) | end to end |
+|---|--:|--:|--:|--:|
+| 1,024 | 51.1 ms (18.3) | 1.75 s | 218 ms (192.6) | 103 tokens/s |
+| 2,048 | 84.1 ms (23.0) | 4.14 s | 517 ms (493.2) | 54 tokens/s |
+| 4,000 | 84.1 ms (23.0) | 12.33 s | 1,541 ms (1,522.7) | 29 tokens/s |
+
+- A sequence's prefill is its batch-1 prefill plus its block copy (768 MiB at 4,096 positions).
+- **Decode at long context is attention:** at the 4,096 bucket a step reads 6 GiB of cache in 84 ms, ~77 GB/s against
+  the card's 512 (a ~13 ms floor); batch 8 is 3.7x batch 1 there, 2x at short context.
+- Long prompts are prefill-bound end to end: 12.3 s of prefill against 5.3 s of decode at 4,000 tokens.
+- **Batch 16 at 4,096 positions does not fit,** alone too (`1795298068`: `no room in GDDR for 16384 tile slots per
+  channel`, 15.5 MB free on the refusing channel). The batched build's eager warm-up step (one of each length,
+  `TracedBatch::capture_steps`) writes the cache by value, so the batch's 12 GiB cache is held twice while it runs.
+  The warm-up cannot simply go: without it the first captured length is slower (batch 1 9.04 against 7.84 ms, batch
+  32 21.55 against 20.94; the later lengths unchanged; same 279 ops, ~200 MB more read a replay, `1795301338`,
+  profile `1795300615`). Two explanations refuted: one warm-up step over a batched cache of the shortest length (9.03,
+  `1795302011`), and the state made of computed tensors (9.00, `1795302667`). What the warm-up settles is open; the
+  warm-up is kept.
+- A batch's build at 4,096 positions takes ~40 min (2,432 s for batch 8): each `TracedBatch` captures its own batch-1
+  chunk traces.
+
+## W3 P1: attention's repacks and RMSNorm's statistic at batch 32 (2026-11-21, card 0)
+
+SmolLM2-1.7B, the performance contract (BFP8 weights, BF16 activations into the products, a BF16 cache, HiFi4),
+`traced_batched_generation`, the first measurement's conditions (512-position cache, one shared position, host-timed
+medians of 567 steps, each batch first checked token and logit for token against each sequence's batch-1 run).
+
+**The bound, from profile `1795251130`** (each an op of its own, so its span is what removing it saves at most):
+- attention's two repacks, 38 us a layer each:
+  - `q` into items before attention: a sequence's query row is not its tile's first, which a batched product's
+    blocks need, so `operand_blocks` made `q` plain;
+  - the context after it: the stacked result was one row of every head of every sequence (`[1, 32 x 2048]`), and
+    `o` reads `[32, 2048]`;
+  - together **1.84 ms (8%)**;
+- RMSNorm's statistic, one job a tile row, so all 32 rows on one unit: 32 us a norm, **1.53 ms (7%)**.
+
+**The repacks: removed, kept.** `attention::Placement` reads each head's query rows where they lie and writes its
+output rows where its query lay (each row its own 64-byte face rows, at any row of its tile). burn-tt takes it when
+the query is a view covering its buffer once with `d == dv`: a batch's queries as RoPE leaves them, multi-head or
+grouped, whose context is then the projection's `[B, hidden]` rows. Batch 1's layout is unchanged.
+
+| batch | 32-token prompts | 128 | 256 | before (`1795250143`) |
+|--:|--:|--:|--:|--:|
+| 1 | 7.840 / 7.843 (alone 7.813 / 7.798) | 8.236 / 8.297 (8.237 / 8.301) | 8.722 / 8.746 (8.721 / 8.739) | 7.836 / 8.227 / 8.723 |
+| 8 | 15.90 | 17.28 | 19.63 | 17.03 / 18.41 / 20.75 |
+| 16 | 17.56 | 19.70 | 23.56 | 18.93 / 21.02 / 24.90 |
+| 32 | **20.88 / 20.92** | 24.85 | 33.98 | 22.52 / 26.51 / 35.63 |
+
+(Runs `1795278351` / `1795279385`. The first stopped at its 900 s limit after batch 32's short prompts; the
+second ran batch 1 and 32 with `--timeout-secs 2400`.)
+- **Kept:** batch 32 -1.62 ms (7.2%, against 3%), **1,530 tokens/s** (tt-metal 1,289). The prediction was ~20.8.
+- **Rule 3:** batch 1 through the batched path is 7.836-7.864 ms in four runs, and its trace is byte for byte the
+  one before. Its reference alone varies 7.798-7.852, so the gap is +0.35% and +0.58% in the two runs; rule 4
+  asks for both.
+- **The profile** (`--profile`, `TT_GEN_NEW=16`, run `1795280011`):
+  - 21.04 ms a replay on the card, against 23.24;
+  - 279 ops, against 327, and no repack.
+
+**RMSNorm's statistic in groups of rows: lost, deleted.** Each job read only its 4, 8 or 16 rows (two face-row runs
+a tile) into rows `0..n` of its slots and ran the `n`-row programs. It was bit for bit the model on ttsim, a
+misrouted group caught. On card 0 (probe, run `1795279290`), in us:
+
+| `[rows, 2048]` | one job (32) | 16 a job | 8 a job | 4 a job |
+|---|--:|--:|--:|--:|
+| 8, the statistic | **21.6** | 53.1 | 53.0 | 51.7 |
+| 32, the statistic | **29.0** | 55.5 | 53.1 | 51.6 |
+| 32, the norm with its division | **36.2** | 64.1 | 61.6 | 61.6 |
+
+A job's 128 small entries cost ~0.33 us each, more than all the kernel work it saves (failed-approaches).
+
+**The batch-32 step by op class now** (profile `1795280011`, 21.04 ms a replay):
+
+| what | batch 32, ms | batch 1, ms | note |
+|---|--:|--:|---|
+| the products, the head among them | 11.03 | 4.3 | `A` pulled where it gains; `down` unshared |
+| attention | 4.80 | 0.64 | 1,024 items on 120 units, 200 us a layer; 415 MB at 85 GB/s |
+| RoPE and both cache writes | 1.85 | 0.79 | |
+| RMSNorm | 2.56 | 0.82 | the statistic on one unit (1.53), the division and scale on 64 (1.03) |
+| SiLU-mul, the pick, the rest | ~0.8 | | |
+
+Gates:
+- `step209_attention_rows` on ttsim and card 0. New: a batch's queries and context stay in their rows, from 3 to
+  34 sequences, multi-head and grouped. Each output is the composition's bits and each sequence's context its own;
+  from a fresh query, one job for attention and one for the projection, where the stacked layout took three. The
+  test was watched failing with the placement off. A placement's rows land where its items say: two heads swapped
+  are caught, and overlapping rows are refused.
+- `step277_batched_decode`, `step273_bf16_kv_cache` and `step219_residency_decode`: 25 of 25, card 0
+  (`1795278299`).
+
+## W3 P1: the bound on the products' `A` re-reads at batch 32 (2026-11-21, card 0)
+
+At `m` > 1, a one-tile-row product shares nothing:
+- every unit reads all of `A` (`Schedule::Blocks`) once;
+- `down`'s units (`KBlocks`) read it a `K` chunk at a time.
+
+P0's probe paid the same reads, so its 9.34 ms was not an `A`-free bound.
+
+The bound, every product's `A` gathers skipped (`tensor::probe_skip_a_reads`; timing only, the products wrong), tree
+`2d657ac` + W3 P1, release, card 0. The rule was fixed beforehand in
+[batched-decode.md](../plans/batched-decode.md): build a pull of `A` only if the bound saves >= 3% of the batch-32
+step.
+
+**Per product** (`silicon_probe_performance_contract::decode_products`, `TT_CONTRACT_DECODE_SKIP_A=1`, run
+`1795227172`). HiFi4, us; in brackets the GDDR reads, MB of `A` + `B`, from a trace of one:
+
+| `m` = 32 | units | BF16 `A` x BFP8 | without `A` | FP32 `A` x BFP8 | without `A` |
+|---|--:|--:|--:|--:|--:|
+| qkv `[2048, 6144]` | 96 | 63.8 (13.0 + 14.2) | 38.1 | 94.3 (25.6 + 14.2) | 38.2 |
+| o `[2048, 2048]` | 64 | 35.0 (8.7 + 4.7) | 23.4 | 46.9 (17.0 + 4.7) | 24.1 |
+| gate\|up `[2048, 16384]` | 96 | 136.9 (13.0 + 37.7) | 109.4 | 175.1 (25.6 + 37.7) | 109.3 |
+| down `[8192, 2048]` | 64 | 140.1 (34.6 + 18.9) | 96.2 | 210.9 (68.2 + 18.9) | 97.1 |
+| head `[2048, 49152]` | 96 | 313.7 (13.0 + 113.2) | 289.8 | 348.2 (25.6 + 113.2) | 289.5 |
+| **a step (24 layers + head), ms** | | **9.33** | **6.70** | 13.00 | 6.74 |
+
+Context:
+- At `m` = 1 the step's products are 6.95 ms, 6.21 without `A`: the packed row's reads, now its smaller share.
+- The reference contract's operands at `m` = 32 (FP32 `A` x BF16) are 16.64 ms, 9.65 without `A`.
+
+**The batch-32 step** (`traced_batched_generation`, `TT_GEN_BATCH=32`, performance contract, 512 positions, host-timed
+medians of 567 steps):
+
+| prompts | as it is (`1795227266`) | `A`'s gathers skipped (`1795227763`) | `A`'s share |
+|---|--:|--:|--:|
+| 32 | 24.06 | 19.30 | 4.76 ms (19.8%) |
+| 128 | 28.10 | 23.35 | 4.75 |
+| 256 | 37.20 | 32.15 | 5.06 |
+
+Findings:
+- **`A` is two-thirds of the products' extra cost at 32 rows,** and more in the model step (4.8 ms) than in the probe
+  (2.6). Without `A`, a product at 32 rows costs about what it does at one: 6.70 against 6.95 ms of products.
+- **The rule's verdict: build.** 4.76 ms is 19.8% of the step, against the 3% asked.
+- **The prediction was low** (2.5-4.5 ms of the step; ~7.0 ms of products without `A`, measured 6.70).
+- **The model-step bound overstates what sharing `A` can save.**
+  - **The profile** (`--profile`, `TT_GEN_NEW=16`, run `1795230246`, `--timeout-secs 2400`: a profiled run of 64
+    tokens times out at 900 s) shows the products' `A` MB at 0 and `attention/rows` unchanged (5,776 against
+    5,772 us).
+  - **The artifact:** a product that reads no `A` no longer depends on its producer. The barrier pruning then merges
+    it with the op before (`rms_norm + rms_norm + float_matmul`, `tt_silu_mul + float_matmul + float_add`). A real
+    sharing of `A` keeps that dependency.
+  - **The bound that holds** is the per-op sum with the model's operands (`o` from an F32 context): 24 x (25.7 +
+    22.8 + 27.5 + 43.9) + 45.6 us = **~2.9 ms a step** (12%), still past the 3% rule.
+
+**`A` pulled from holders, built and measured: slower at every holder count.**
+- **What was built:** `tile_op::reuse::pull` reaches one-tile-row products of several rows (`tensor::thin_share`).
+  - **The gates hold:** `step244`'s new cases (ttsim: bit for bit, each row its one-row product, a misroute changes
+    it) and the pass's model test (`a_thin_product_s_copies_land_what_its_gathers_read`).
+- **The sweep:** `decode_products`, `TT_CONTRACT_ROWS=32`, `TT_OPERAND_REUSE=pull:h`, HiFi4. Runs `1795230106`
+  (pull:4), `1795230131` (8), `1795230155` (16), `1795230179` (32), `1795230203` (48), against `1795227172`. Products
+  a step, ms:
+
+| `A` x `B` | unshared | pull:4 | pull:8 | pull:16 | pull:32 | pull:48 | `A` skipped |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| BF16 x BFP8 | **9.33** | 17.96 | 14.43 | 13.09 | 12.16 | 12.77 | 6.70 |
+| FP32 x BFP8 | **13.00** | 24.49 | 17.85 | 15.41 | 13.70 | 14.27 | 6.74 |
+
+Every product is slower pulled, with the fewest holders worst. At pull:32, BF16 x BFP8:
+- qkv 63.8 -> 83.6 us; o 35.0 -> 58.0; gate|up 136.9 -> 180.7; down 140.1 -> 169.2; the head 313.7 -> 361.0.
+
+**Why, from the pass's entries (not metered):** a reader's chain is serial.
+- **The holder** credits a reader only after its whole `GATHER` (`A` and `B`) has landed, because `op::CREDIT` waits
+  for the gather's reads.
+- **The reader** waits for that credit, copies `A`, and only then gathers its own `B`.
+
+So a reader takes about the holder's gather, then the copy, then its own `B`: more than its unshared gather of both.
+Fewer holders add their fan-out on top.
+
+**Metered** (`TT_CONTRACT_PIPELINE=1`, `--profile`; runs `1795247986` unshared, `1795248003` pull:32), qkv BF16 x
+BFP8, the mean unit:
+- unshared, it issues its reads for 40 us;
+- pulled, it issues them for 62 us, 26 of it waiting for its holder's credit (39 on the slowest).
+- `down` waits 33 us a unit.
+
+**`A` early** (`Share::early`, only for one-tile-row products):
+- **The holder** gathers `A` alone, credits its readers, then gathers `B` alone.
+- **The reader** gathers its `B` first, then waits, copies `A` and credits it free, in the same list. The push to the
+  kernel waits for the copy's read as for the gather's.
+
+Runs `1795248515` (8), `1795248539` (16), `1795248563` (32), `1795248587` (48), products a step, ms:
+
+| `A` x BFP8 | unshared | early pull:8 | pull:16 | pull:32 | pull:48 |
+|---|--:|--:|--:|--:|--:|
+| BF16 | **9.33** | 11.65 | 10.51 | 9.92 | 11.10 |
+| FP32 | 13.00 | 14.59 | 12.26 | **11.26** | 12.38 |
+
+Per product at pull:32, BF16 x BFP8, us: qkv 63.8 -> 69.9, o 35.0 -> 40.2, gate|up 136.9 -> 135.3, down 140.1 ->
+153.7, head 313.7 -> 340.3. FP32 x BFP8: qkv 94.3 -> 82.5, o 46.9 -> 48.0, gate|up 175.1 -> 150.9, down 210.9 ->
+172.9, head 348.2 -> 352.5.
+
+Metered at pull:32 (`1795248653`):
+- **The credit wait is gone:** qkv's mean unit waits 0 us for its holder's credit; `down`'s 14 us.
+- **The issue time barely moves:** qkv's mean unit issues its reads for 36 us, against 40 us unshared.
+- **So a unit takes in `A`'s bytes at about the same rate from a holder's L1 as from GDDR.** What bounds a unit at 32
+  rows is its own reads, not GDDR's re-reads of `A`. A pull moves the source of the bytes, not their number into
+  each unit.
+
+**Measured per product, kept.**
+- **The measurement:** `Session::measure_thin` times each one-tile-row product with more than one row in its
+  capture, unshared and with 8, 16 and 32 holders, and keeps the fastest (`Reuse::Auto`; the runs print the choices).
+- **What the 1.7B chose at batch 32:**
+  - qkv: pull:32, 71.2 -> 70.4 us;
+  - `o`: pull:32, 52.8 -> 50.4;
+  - gate|up: pull:32, 139.1 -> 134.7;
+  - the head: pull:8, 570.3 -> 549.3;
+  - `down`: unshared (141.6 against 154.0 at 32 holders).
+- **At 8 and 16 rows** the choices differ for `o` and the head.
+
+`traced_batched_generation`, the performance contract, each batch checked bit for bit against each sequence's batch-1
+run. Runs `1795248834` (batch 1 and 32) and `1795250143` (all), step in ms:
+
+| batch | 32-token prompts | 128 | 256 | before (`1795227266` / `1795215641`) |
+|--:|--:|--:|--:|--:|
+| 1 | 7.836 (alone 7.838) | 8.227 (8.253) | 8.723 (8.718) | 7.855 / 8.239 / 8.721 |
+| 8 | 17.03 | 18.41 | 20.75 | 18.11 / 19.48 / 21.82 |
+| 16 | 18.93 | 21.02 | 24.90 | 20.01 / 22.08 / 25.94 |
+| 32 | **22.52** (`1795248834`: 22.52) | 26.51 (26.53) | 35.63 (35.63) | 24.06 / 28.10 / 37.20 |
+
+- **Kept:** batch 32 -1.54 ms (6.4%, against 3%), 1,421 tokens/s. It captures 53% of the ~2.9 ms bound.
+- **The profile** (`--profile`, `TT_GEN_NEW=16`, run `1795251130`):
+  - 23.24 ms a replay on the card, against 24.38;
+  - `float_matmul` 6.81 ms, `A` 406 MB (was 7.49, 635);
+  - `float_matmul + float_add` 5.49 ms, `A` 971 MB (was 5.95, 1,239);
+  - `A` a step 1.39 GB, against 1.89.
+
+Gates:
+- `step244_operand_reuse` 18 of 18 (card 0);
+- `step277_batched_decode` 4 of 4, also with every product pulling (`TT_OPERAND_REUSE=pull:4`; `1795249485`,
+  `1795249530`);
+- `step12_mnist` 8 of 8 (`1795249499`);
+- conformance 3,025 run, no unexpected result.
+
+## W3 P1: RoPE and the greedy pick at `B` rows (2026-11-20, card 0)
+
+`TT_GEN_MODEL=smollm2-1.7b-instruct cargo xtask bench --device 0 --filter
+silicon_bench_models::traced_batched_generation`, run `1795215641` (tree `2d657ac` + W3 P1, release, card 0), the
+conditions of the first measurement below (performance contract, 512-position cache, one shared position, host-timed
+medians of 567 steps, each batch first checked token for token against each sequence's batch-1 run).
+
+| batch | step ms, 32-token prompts | 128 | 256 | tokens/s at 32 | prefill of the batch, 32 tokens |
+|--:|--:|--:|--:|--:|--:|
+| 1 | 7.855 | 8.239 | 8.721 | 127 | 0.14 s |
+| 8 | 18.11 | 19.48 | 21.82 | 442 | 1.33 s |
+| 16 | 20.01 | 22.08 | 25.94 | 800 | 2.88 s |
+| 32 | **24.03** | 28.07 | 37.20 | **1,332** | 6.83 s |
+
+Batch 1 alone (`TracedGenerator`, same process): 7.805 / 8.238 / 8.722 ms (the first measurement's 7.778 / 8.220 /
+8.675). The batch-1 trace is unchanged by construction (`Rope::at` and the one-row pick programs as before).
+
+**The first profile's causes, corrected** (run `1795129853`'s per-op `what`):
+- the cache write's 389 us a layer was `FixedWrite::write`'s reshape of the keys to rows, a "BF16 bit repack" (one
+  copy a halfword, `bf16::repack_tiles`) of the keys the composed RoPE had made head-major. The row scatter itself was
+  never the cost;
+- the head's 8.9 ms ("matmul gather + resident metadata") was the composed pick's `[32, 49152]` column-index table,
+  built by `tensor::metadata` one word a `COPY_WORDS` (44 MB written, seven writes a tile) every step. The product
+  itself reads batch 1's 207 MB, ~585 us at 32 rows by P0's probe (FP32 `A`, BF16 `B`, run `1795119556`).
+
+**The batch-32 step after the change** (`--profile`, `TT_GEN_BATCH=32`, run `1795216613`; 24.38 ms a replay on the
+card; 36.20 ms with RoPE alone changed, run `1795214534`):
+
+| label | ops | ms | GB/s in span | note |
+|---|--:|--:|--:|---|
+| `float_matmul` (the head among them) | 72 | 7.49 | 286 | `A` 635 MB, `B` 1,439 MB |
+| `float_matmul + float_add` | 48 | 5.95 | 316 | `A` 1,239 MB, `B` 566 MB |
+| `attention/rows` | 48 | 5.77 | 85 | 24 `q` repacks ("native repack", 38 us each) and 24 fused attentions (201 us) |
+| `rope/native + rope/native + float_cast + float_scatter_nd + float_scatter_nd` | 24 | 1.73 | | 72 us a layer |
+| `rms_norm`, `rms_norm + rms_norm` | 96 | 2.56 | 8-44 | one job a tile row |
+| `tt_silu_mul` | 24 | 0.49 | | |
+| `argmax/row` | 2 | 0.085 | | was 11.4 ms composed |
+
+Findings:
+- **The products are now the largest item, by their `A` traffic:** 1.87 GB of `A` against 2.0 GB of weights a step;
+  P0's probe summed 9.34 ms for them where the step spends 13.45.
+- **Attention's `q` is repacked:** with RoPE native, `q` is a view of RoPE's `[32, 2048]` rows, and
+  `attention_rows` takes an item's `q` only as a tile-aligned block (0.92 ms a step).
+- **At 256-token prompts the step is 37.2 ms:** attention over the longer bucket.
+
+## W3 P1: the 1.7B at batch 1, 8, 16 and 32 through today's ops (2026-11-19, card 0)
+
+`TT_GEN_MODEL=smollm2-1.7b-instruct cargo xtask bench --device 0 --filter
+silicon_bench_models::traced_batched_generation`, run `1795128679` (tree `2d657ac` + the W3 P1 change, release, card
+0). The performance contract (BFP8 weights, BF16 activations into the products, a BF16 KV cache, HiFi4), a 512-position
+cache, 64 tokens a pass, all sequences at one position, host-timed medians of 567 steps (2 warm-up and 9 timed passes of
+63 steps). Each batch is first checked token for token against each sequence's batch-1 run (4 tokens), and every
+timed pass's tokens against the first's.
+
+| batch | step ms, 32-token prompts | 128 | 256 | tokens/s at 32 | prefill of the batch, 32 tokens | build |
+|--:|--:|--:|--:|--:|--:|--:|
+| 1 | 7.785 | 8.251 | 8.700 | 128 | 0.14 s | 288 s |
+| 8 | 32.42 | 33.77 | 35.94 | 247 | 1.35 s | 106 s |
+| 16 | 37.06 | 39.25 | 42.25 | 432 | 2.90 s | 136 s |
+| 32 | 46.90 | 49.78 | 58.48 | 682 | 7.02 s | 189 s |
+
+Batch 1 alone (`TracedGenerator`, same process): 7.778 / 8.220 / 8.675 ms. The build is the batch-1 generator's
+captures plus the batched steps' (the first build pays the program cache).
+
+**The batch-32 step by Burn op** (`--profile`, `TT_GEN_BATCH=32`, `TT_GEN_NEW=16`, run `1795129853`): 49.18 ms a replay
+on unit 0, 48.23 ms in the spans of 397 of 398 ops (one fused `float_argmax` overflowed its stamps), 4,966 MB read and 297
+MB written a step, 107 GB/s card-wide. The batch-1 step in the same run: 7.52 ms.
+
+| label | ops | ms | GB/s in span | note |
+|---|--:|--:|--:|---|
+| `float_reshape + float_scatter_nd + float_scatter_nd` (K and V writes) | 24 | 9.34 | 18 | 389 us a layer, 101 MB written a step |
+| `float_matmul + float_argmax` (the head) | 1 | 8.89 | 36 | 265 MB |
+| `float_matmul` | 72 | 6.97 | 277 | `A` 623 MB, `B` 1,246 MB |
+| `float_matmul + float_add` | 48 | 5.95 | 310 | `A` 1,239 MB, `B` 566 MB |
+| `attention/rows` | 24 | 4.84 | 93 | 19% control |
+| RoPE: `rope + float_cast` and three mul/add/cat compositions | 23-24 each | 6.35 | 4-64 | `rope + float_cast` 69% barrier |
+| `rms_norm`, `rms_norm + rms_norm` | 96 | 2.56 | 8-44 | one job a tile row |
+| the pick's other `float_argmax` ops | 4 | 2.48 | 6-348 | |
+| `tt_silu_mul` and the rest | | 0.83 | | |
+
+Findings:
+- **The step at `m` > 1 pays a fixed cost:** 1 -> 8 rows +24.6 ms, 8 -> 32 rows +14.5. It is the paths that fall
+  back from the one-row fast paths, not the rows.
+- **The cache write is the largest item.** At batch 1 it is fused with RoPE (33 us a layer); at 32 rows each
+  sequence's row is in its own tile (rows `b * max_len + position`), so the row scatter reads and writes a tile a row.
+  *Corrected 2026-11-20 (above): the cost was the keys' reshape, a BF16 halfword repack, not the scatter.*
+- **The head runs at 36 GB/s with the pick fused in;** the other products stream at ~300. *Corrected 2026-11-20
+  (above): the cost was the composed pick's index table built every step, not the product.*
+- **The products read `A` as much as `B`** (1.86 GB of `A` a step): every unit re-reads the 32 rows. P0's probe summed
+  9.34 ms for all products with the head; here they take 21.8.
+- **The prefill's join:** `Session::copy_into_bf16` (the shared state's write-back) built a halfword list a datum,
+  ~2.4 s a 16 MB cache tensor; it now copies whole tiles and only ragged edge tiles halfword by halfword
+  (`bf16::copy_into`; ttsim and card 0, `step90_matrix_eltwise::bf16_copy_into_moves_whole_tiles_and_ragged_edges`,
+  which fails with a tile written to its neighbour's slot). A 2-layer 1.7B-shaped model's batch-8 prefill 77.1 s ->
+  0.47 s; the 1.7B's at batch 8, 889 s (run `1795123444`) -> 1.35 s. The join writes the state back once a prefill.
+  The BF16 `slice_assign` of whole rows has the same cost and is on the roadmap.
+
+## W3 P0: the 1.7B's products at 1, 8, 16 and 32 rows (2026-11-19, card 0)
+
+P0 of [batched-decode.md](../plans/batched-decode.md): before any batched build, what the 1.7B's products cost at the
+rows a batch of 8, 16 or 32 sequences gives them. `silicon_probe_performance_contract::decode_products`, card 0,
+release, every unit, each op the slope of a trace of 8 copies against one, summed as a step's (24 layers and the head);
+`A` BF16, `B` BFP8 (the performance contract's operands); run `1795119556`, tree `2d657ac`
+(`TT_CONTRACT_ROWS=1,8,16,32`):
+
+| products a step, ms | HiFi4 | HiFi2 | LoFi |
+|---|--:|--:|--:|
+| `m` = 1 | 6.93 | 6.93 | 6.89 |
+| `m` = 8 | 9.30 | 9.33 | 9.26 |
+| `m` = 16 | 9.35 | 9.40 | 9.38 |
+| `m` = 32 | **9.34** | 9.34 | 9.34 |
+| `m` = 32, the reference contract's operands (FP32 `A`, BF16 `B`, HiFi4) | 16.63 | | |
+
+| a layer's product at HiFi4, us | `m` = 1 | `m` = 8 | `m` = 32 |
+|---|--:|--:|--:|
+| qkv `[2048, 6144]` | 58.8 | 65.5 | 63.9 |
+| o `[2048, 2048]` | 31.4 | 34.7 | 34.5 |
+| gate\|up `[2048, 16384]` | 114.1 | 138.0 | 137.3 |
+| down `[8192, 2048]` | 71.5 | 136.7 | 140.2 |
+| head `[2048, 49152]` (once) | 312.1 | 301.1 | 312.2 |
+
+- **Fidelity moves nothing at 32 rows either** (within 0.1%; on 2026-11-10's tree it was 15.3 -> 14.3 -> 14.1 ms).
+  The products are bound by the weights' stream, not the Matrix Unit, at every batch up to 32. Under the plan's rule
+  2 the contract's products stay at HiFi4, and batch 1's bits are not touched.
+- **32 rows cost what 8 do.** All of the +2.4 ms is the step from one row to more than one. A one-row `A` is packed
+  (`tensor::pack_row`), and only then do the weight prefetch and the streamed `K` apply. At `m` > 1, `A` is whole
+  tiles and a long `K` is blocked, with partials through GDDR. `down` (`K` = 8,192) doubles, 71 -> 136 us a layer
+  (1.6 ms of the 2.4).
+- **Against the plan's bound:** the products at batch 32 are 1.35x batch 1's, not 1.53x (10.67 ms, card 1,
+  `1794332034`, an older tree). The batch-32 prediction moves to ~11-13 ms a step (9.3 ms of products, ~0.7 ms of
+  other ops, attention 1-3 ms), against the 15.4 ms kill.
+- **A lever for later** (below the kill, so not built now): a streamed `K` / prefetch for a multi-row `A` would be worth
+  up to ~2.4 ms of a batched step (~20%).
 
 ## W2: `A` laid by row killed: the card's products no faster, its elementwise ops slower (2026-11-19, card 0)
 

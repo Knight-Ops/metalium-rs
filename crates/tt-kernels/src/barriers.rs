@@ -1356,7 +1356,7 @@ mod tests {
             units,
             freed: Vec::new(),
             ops: records,
-            failed: false,
+            failed: None,
             weight_anchor: None,
             weight_units: 0,
             unit_anchors: Vec::new(),

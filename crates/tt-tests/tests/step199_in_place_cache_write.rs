@@ -25,7 +25,7 @@
 //! Watched failing: with `DramRef::current`'s check removed (the stale reads return the new
 //! rows), and with the donation's `written_in_place` removed (the kept transpose is read).
 
-use burn::tensor::{IndexingUpdateOp, Int, Tensor, TensorData, TensorPrimitive};
+use burn::tensor::{s, IndexingUpdateOp, Int, Tensor, TensorData, TensorPrimitive};
 use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, TtBackend, TtDevice, TtTensor};
 use tt_models::generate::{FixedShapeDecoder, Shapes, TracedGenerator};
 use tt_models::kv_cache::CacheLayout;
@@ -520,4 +520,300 @@ fn a_position_major_cache_writes_the_projection_s_row_as_it_is() {
         assert_eq!(head_major.1, position_major.1, "every step's logits");
         assert_eq!(head_major.2, position_major.2, "the generated tokens");
     });
+}
+
+/// `[n, a, b, c]` of `values(seed, ..)` on the card, computed there (no host copy kept), F32.
+fn f32_state(seed: u32, dims: [usize; 4], d: &TtDevice) -> TtTensor {
+    let n = dims.iter().product();
+    let t = Tensor::<TtBackend, 4>::from_data(TensorData::new(values(seed, n), dims), d)
+        .add_scalar(0.0);
+    match t.into_primitive() {
+        TensorPrimitive::Float(t) => {
+            t.ensure_resident();
+            t
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// BF16 bits from `seed`, every pattern but NaNs' and infinities' (ttsim packs no BF16, so a BF16
+/// tensor here is uploaded as bits).
+fn bf16_bits(seed: u32, n: usize) -> Vec<u16> {
+    (0..n)
+        .map(|i| {
+            let b = ((i as u32).wrapping_mul(2_654_435_761).wrapping_add(seed) >> 16) as u16;
+            if b & 0x7f80 == 0x7f80 {
+                b ^ 0x4000
+            } else {
+                b
+            }
+        })
+        .collect()
+}
+
+/// `bits` as a BF16 tensor of `dims` on the card.
+fn bf16_state(bits: Vec<u16>, dims: [usize; 4], d: &TtDevice) -> TtTensor {
+    let mut data = TensorData::new(bits, dims);
+    data.dtype = burn::tensor::DType::BF16;
+    let t = Tensor::<TtBackend, 4>::from_data(data, (d, burn::tensor::DType::BF16)).to_device(d);
+    match t.into_primitive() {
+        TensorPrimitive::Float(t) => {
+            t.ensure_resident();
+            t
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Three blocks of an F32 state of `fd` and a BF16 one of `bd` (each `[3, ..]`), written in turn
+/// through `SharedStateTraces::write_state_block` and read back by a replay of a trace captured
+/// over them before the writes; the refusals on the last set.
+fn blocks_written(fd: [usize; 4], bd: [usize; 4], d: &TtDevice) {
+    use burn::tensor::DType;
+    let (fb, bb): (usize, usize) = (fd[1..].iter().product(), bd[1..].iter().product());
+    let (f, b) = (f32_state(1, fd, d), bf16_state(bf16_bits(5, 3 * bb), bd, d));
+    let mut set = SharedStateTraces::<usize>::new(vec![f.clone(), b.clone()]).unwrap();
+    // A step that reads both states (outputs each, as F32) and writes the F32 one back
+    // unchanged; the BF16 one is handed back as it is.
+    let pp = position(0, d);
+    let (fs, bs) = (f.clone(), b.clone());
+    let out = |t: Tensor<TtBackend, 4>| match t.into_primitive() {
+        TensorPrimitive::Float(t) => t,
+        _ => unreachable!(),
+    };
+    set.capture(0, &[&pp], || {
+        let f = Tensor::<TtBackend, 4>::from_primitive(TensorPrimitive::Float(fs.clone()));
+        let b = Tensor::<TtBackend, 4>::from_primitive(TensorPrimitive::Float(bs.clone()));
+        (
+            vec![out(f.clone().mul_scalar(1.0)), out(b.cast(DType::F32))],
+            vec![out(f.mul_scalar(1.0)), bs.clone()],
+        )
+    })
+    .unwrap();
+    let got = |set: &SharedStateTraces<usize>| {
+        let o = set
+            .get(0)
+            .unwrap()
+            .run(vec![InputPayload::Bits(vec![0])])
+            .unwrap();
+        (bits(&payload(&o, 0)), bits(&payload(&o, 1)))
+    };
+    // What the replays should read: block `k` of each from `seeds[k]`'s whole state.
+    let expect = |seeds: [[u32; 2]; 3]| {
+        let (mut ef, mut eb) = (Vec::new(), Vec::new());
+        for (k, [sf, sb]) in seeds.into_iter().enumerate() {
+            ef.extend_from_slice(&bits(&values(sf, 3 * fb)[k * fb..(k + 1) * fb]));
+            eb.extend(
+                bf16_bits(sb, 3 * bb)[k * bb..(k + 1) * bb]
+                    .iter()
+                    .map(|&h| u32::from(h) << 16),
+            );
+        }
+        (ef, eb)
+    };
+    assert_eq!(
+        got(&set),
+        expect([[1, 5], [1, 5], [1, 5]]),
+        "before the write"
+    );
+
+    // Block `block` of seeds' whole states, as a value of one block.
+    let one = |sf: u32, sb: u32, block: usize| {
+        let f =
+            Tensor::<TtBackend, 4>::from_primitive(TensorPrimitive::Float(f32_state(sf, fd, d)))
+                .slice(s![block..block + 1])
+                .add_scalar(0.0);
+        let bits = bf16_bits(sb, 3 * bb)[block * bb..(block + 1) * bb].to_vec();
+        [out(f), bf16_state(bits, [1, bd[1], bd[2], bd[3]], d)]
+    };
+    set.write_state_block(1, &one(7, 9, 1)).unwrap();
+    assert_eq!(
+        got(&set),
+        expect([[1, 5], [7, 9], [1, 5]]),
+        "block 1 written"
+    );
+
+    // The negative control: block 2 is another block.
+    set.write_state_block(2, &one(11, 13, 2)).unwrap();
+    assert_eq!(
+        got(&set),
+        expect([[1, 5], [7, 9], [11, 13]]),
+        "block 2 written"
+    );
+    assert_ne!(
+        got(&set),
+        expect([[1, 5], [7, 9], [1, 5]]),
+        "a write to block 2 must show"
+    );
+
+    // Refusals, each leaving the state as it was.
+    let [vf, vb] = one(15, 17, 0);
+    assert!(
+        set.write_state_block(3, &[vf.clone(), vb.clone()]).is_err(),
+        "block 3 of 3"
+    );
+    assert!(
+        set.write_state_block(0, std::slice::from_ref(&vf)).is_err(),
+        "one value for two"
+    );
+    assert!(
+        set.write_state_block(0, &[vb.clone(), vf.clone()]).is_err(),
+        "swapped"
+    );
+    let narrow = bf16_state(bf16_bits(19, fb), [1, fd[1], fd[2], fd[3]], d);
+    assert!(
+        set.write_state_block(0, &[narrow, vb]).is_err(),
+        "another dtype"
+    );
+    assert_eq!(
+        got(&set),
+        expect([[1, 5], [7, 9], [11, 13]]),
+        "after the refusals"
+    );
+}
+
+/// A batch's sequence put in its slot (`SharedStateTraces::write_state_block`, W3's batched
+/// prefill): block `index` of each state tensor along its first dimension is overwritten on the
+/// card, and every other block is kept. Checked on an F32 state and a BF16 one (the performance
+/// contract's cache), each read back by a replay of a trace captured over them before the write,
+/// for blocks of whole tile rows (a tile copy into a row view) and of 8 rows (the in-place row
+/// scatter):
+/// - **the block lands:** block 1 is the values, blocks 0 and 2 the state's own, bit for bit;
+/// - **another block is another block** (the negative control): a second write, to block 2,
+///   changes block 2 alone, so a write to the wrong slot would be caught;
+/// - **refused by name:** a block past the state, values too few, swapped or of another dtype.
+///
+/// Watched failing: with the tile copy's view, and with the row scatter's rows, at block 0 whatever
+/// the index ("block 1 written").
+#[test]
+fn a_block_of_the_state_is_written_and_the_others_kept() {
+    with_device(Config::default(), |d| {
+        blocks_written([3, HEADS, LEN, DIM], [3, 2, LEN, 64], &d);
+        blocks_written([3, 1, 8, DIM], [3, 1, 8, 64], &d);
+    });
+}
+
+/// Several prompts' chunks written at once (W3, `FixedCache::chunk_write_within` over a batched
+/// cache): `SEQS` sequences' `c` rows each, every one from one start, each into its own block of
+/// one position-major state tensor, in place in a capture and on replays at other starts. Each
+/// block's rows `start..start + c` are its sequence's values and every other row is kept, bit for
+/// bit against the host, for a chunk of whole tile rows (64, the scatter's tile records) and one of
+/// 8 rows. The negative control: the host's state with two sequences' rows in each other's blocks
+/// differs, so a write to the wrong block is caught.
+#[test]
+fn a_batch_s_chunks_write_each_sequence_s_block_in_place() {
+    use tt_models::kv_cache::FixedCache;
+    const SEQS: usize = 3;
+    const MAX_LEN: usize = 128;
+    const KV: usize = 2;
+    const W: usize = KV * DIM;
+    with_device(Config::default(), |d| {
+        for (c, starts) in [(64usize, [0usize, 64, 32]), (8, [0, 8, 120])] {
+            let layout = CacheLayout::PositionMajor {
+                kv_heads: KV,
+                head_dim: DIM,
+            };
+            let mut cache = FixedCache::<TtBackend>::zeros_batched_in(
+                1,
+                layout,
+                MAX_LEN,
+                SEQS,
+                burn::tensor::DType::F32,
+                &d,
+            );
+            let initial = values(3, SEQS * MAX_LEN * W);
+            let state = float4(
+                Tensor::<TtBackend, 1>::from_data(
+                    TensorData::new(initial.clone(), [initial.len()]),
+                    &d,
+                )
+                .reshape([SEQS, 1, MAX_LEN, W])
+                .add_scalar(0.0),
+            );
+            state.ensure_resident();
+            cache.set_state(vec![tensor4(&state), tensor4(&state).mul_scalar(1.0)]);
+            let k = cache.state()[0].clone();
+            let mut set = SharedStateTraces::<usize>::new(vec![float4(k.clone())]).unwrap();
+            let base = values(4, SEQS * KV * c * DIM);
+            let sp = position(starts[0] as i32, &d);
+            let p = sp.clone();
+            let first = set
+                .capture(0, &[&sp], || {
+                    let start = Tensor::<TtBackend, 1, Int>::from_primitive(p.clone());
+                    let (write, _) = cache.chunk_write_within(start.clone(), c, MAX_LEN);
+                    // Sequence `b`'s new keys, head-major as a layer makes them, from the start
+                    // so each replay writes other values.
+                    let new = Tensor::<TtBackend, 1>::from_data(
+                        TensorData::new(base.clone(), [base.len()]),
+                        &d,
+                    )
+                    .reshape([SEQS, KV, c, DIM])
+                        + start
+                            .float()
+                            .reshape([1, 1, 1, 1])
+                            .expand([SEQS, KV, c, DIM]);
+                    let written = write.write(k.clone(), new);
+                    (
+                        vec![float4(written.clone().mul_scalar(1.0))],
+                        vec![float4(written)],
+                    )
+                })
+                .unwrap();
+            // The host's state: sequence `b`'s row `i`, head `h` at its block's `start + i`.
+            let mut host = initial.clone();
+            let write = |host: &mut [f32], start: usize, swap: bool| {
+                for b in 0..SEQS {
+                    let to = match (swap, b) {
+                        (true, 0) => 1,
+                        (true, 1) => 0,
+                        _ => b,
+                    };
+                    for h in 0..KV {
+                        for i in 0..c {
+                            for x in 0..DIM {
+                                host[(to * MAX_LEN + start + i) * W + h * DIM + x] =
+                                    base[((b * KV + h) * c + i) * DIM + x] + start as f32;
+                            }
+                        }
+                    }
+                }
+            };
+            write(&mut host, starts[0], false);
+            let mut swapped = initial.clone();
+            write(&mut swapped, starts[0], true);
+            let got = payload(&first, 0);
+            assert_eq!(bits(&got), bits(&host), "chunks of {c} at {}", starts[0]);
+            assert_ne!(bits(&got), bits(&swapped), "chunks of {c}: the control");
+            for &start in &starts[1..] {
+                let out = set
+                    .get(0)
+                    .unwrap()
+                    .run(vec![InputPayload::Bits(vec![start as u32])])
+                    .unwrap();
+                write(&mut host, start, false);
+                assert_eq!(
+                    bits(&payload(&out, 0)),
+                    bits(&host),
+                    "chunks of {c} at {start}"
+                );
+            }
+            let ops = whats(&set);
+            assert!(
+                !ops.iter()
+                    .any(|w| *w == "copy list" || *w == "copy_into list"),
+                "chunks of {c}: the write copies the state: {ops:?}"
+            );
+        }
+    });
+}
+
+fn float4(t: Tensor<TtBackend, 4>) -> TtTensor {
+    match t.into_primitive() {
+        TensorPrimitive::Float(t) => t,
+        _ => unreachable!(),
+    }
+}
+
+fn tensor4(t: &TtTensor) -> Tensor<TtBackend, 4> {
+    Tensor::from_primitive(TensorPrimitive::Float(t.clone()))
 }

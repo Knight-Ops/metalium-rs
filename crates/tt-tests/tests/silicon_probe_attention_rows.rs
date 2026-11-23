@@ -93,11 +93,7 @@ fn attention_rows_kernel_by_kernel() {
             let later: Vec<u32> = (0..l).map(|p| u32::from(p + 1 == l)).collect();
             let mask = s.upload_bits(&later, 1, l, Elem::Bool).unwrap();
             let items: Vec<Item> = (0..heads)
-                .map(|h| Item {
-                    q: [h, 0],
-                    k: [0, h * d],
-                    v: [0, h * d],
-                })
+                .map(|h| Item::stacked(h, 1, d, [h, 0], [0, h * d], [0, h * d]))
                 .collect();
             let mut op = |s: &mut Card| {
                 s.attention_rows(
@@ -106,6 +102,7 @@ fn attention_rows_kernel_by_kernel() {
                     &v,
                     &mask,
                     &items,
+                    tt_kernels::attention::Placement::stacked(items.len(), 1, d),
                     [1, d, l, d],
                     0.125,
                     SrcRoute::Tf32FromFp32,
@@ -287,6 +284,7 @@ fn attention_rows_split_in_half() {
                             &v,
                             &mask,
                             items,
+                            tt_kernels::attention::Placement::stacked(items.len(), 1, d),
                             [1, d, len, d],
                             0.125,
                             SrcRoute::Tf32FromFp32,
@@ -303,20 +301,12 @@ fn attention_rows_split_in_half() {
                 us
             };
             let whole: Vec<Item> = (0..heads)
-                .map(|h| Item {
-                    q: [h, 0],
-                    k: [0, h * d],
-                    v: [0, h * d],
-                })
+                .map(|h| Item::stacked(h, 1, d, [h, 0], [0, h * d], [0, h * d]))
                 .collect();
             let halves: Vec<Item> = (0..2 * heads)
                 .map(|j| {
                     let (h, r) = (j % heads, (j / heads) * (l / 2));
-                    Item {
-                        q: [h, 0],
-                        k: [r, h * d],
-                        v: [r, h * d],
-                    }
+                    Item::stacked(j, 1, d, [h, 0], [r, h * d], [r, h * d])
                 })
                 .collect();
             let today = time(&mut s, &whole, l, heads);

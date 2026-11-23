@@ -20,15 +20,22 @@
 //!   unshared one bit for bit with every credit word at zero. Silicon only: ttsim cannot recover
 //!   a tile whose roles stalled inside a kernel (divergence row 16).
 //!
+//! - **One tile row of several rows** (W3's batched decode: `m` sequences a row,
+//!   `tensor::thin_share`): a reader copies `A` once where `K` is whole and a chunk at a time
+//!   where it is blocked; shared is unshared bit for bit, each row is its own one-row product bit
+//!   for bit, BF16 `A` x BFP8 `B` and FP32 x BF16, 5, 8 and 32 rows; a misrouted copy changes it.
+//!
 //! What ttsim cannot show: its NoC requests complete before the next is issued (divergence row
 //! 72), so a copy cannot race its holder's next read there. The pass's own model test
 //! (`tile_op::reuse::tests`) interleaves the units at random and catches a holder that does not
 //! wait for its copies; silicon runs the same products with real concurrency.
 use tt_device::tlb::WindowKind;
 use tt_isa::dm::{credit_word, CREDIT_WORDS};
+use tt_isa::format::TileFormat;
+use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
-use tt_kernels::tensor::{BlockStream, DramTensor, Reuse};
+use tt_kernels::tensor::{BlockStream, DramTensor, Pad, Reuse};
 use tt_kernels::tile_op::reuse;
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
@@ -603,4 +610,238 @@ fn every_tile_h1_product_is_the_unshared_one() {
     }) {
         panic!("{e}");
     }
+}
+
+/// `vals` as an activation in `format` (FP32, or BF16 rounded to nearest even and zero-padded,
+/// as a model's BF16 activations are), and the values it holds.
+fn activation<T: tt_device::Transport>(
+    s: &mut Session<T>,
+    format: TileFormat,
+    vals: &[f32],
+    rows: usize,
+    cols: usize,
+) -> DramTensor {
+    match format {
+        TileFormat::FP32 => s.upload(vals, rows, cols).unwrap(),
+        TileFormat::BF16 => {
+            let bits: Vec<u16> = vals.iter().map(|&v| bf16_bits(v)).collect();
+            DramTensor::from_bf16(s.upload_bf16(&bits, rows, cols).unwrap(), Pad::Zero)
+        }
+        f => panic!("an activation in {f:?}"),
+    }
+}
+
+/// `v` rounded to BF16, nearest even (a NaN kept quiet).
+fn bf16_bits(v: f32) -> u16 {
+    let b = v.to_bits();
+    if v.is_nan() {
+        return ((b >> 16) | 0x40) as u16;
+    }
+    ((b + 0x7fff + ((b >> 16) & 1)) >> 16) as u16
+}
+
+/// `vals` as a weight in `format` (BF16 laid as stored weights are, or BFP8 from finite values).
+fn weight<T: tt_device::Transport>(
+    s: &mut Session<T>,
+    format: TileFormat,
+    vals: &[f32],
+    rows: usize,
+    cols: usize,
+) -> DramTensor {
+    match format {
+        TileFormat::FP32 => s.upload(vals, rows, cols).unwrap(),
+        TileFormat::BF16 => {
+            let bits: Vec<u16> = vals.iter().map(|&v| bf16_bits(v)).collect();
+            s.upload_bf16_weight(&bits, rows, cols).unwrap()
+        }
+        f => {
+            let finite: Vec<f32> = vals
+                .iter()
+                .map(|&v| if v.is_finite() { v } else { 0.0 })
+                .collect();
+            let w = s.upload(&finite, rows, cols).unwrap();
+            let t = s
+                .store_bfp(&w, BfpFormat::of(f).expect("a BFP format"))
+                .unwrap();
+            s.free(w).unwrap();
+            t
+        }
+    }
+}
+
+/// A one-tile-row product of `m` rows (W3's batched decode, `docs/plans/batched-decode.md` P1:
+/// `m` sequences, one a row) on `units`, `K` whole or blocked to `k_block` tiles (`down`'s
+/// `KBlocks`), `A` in `a_format` and `B` in `b_format`, its `A` pulled from `holders` holders
+/// (`tensor::thin_share`). The claims:
+/// - shared, it is the unshared product bit for bit, and something was copied;
+/// - each of the `rows` checked is that row's product alone (`m` = 1, batch 1's path) bit for
+///   bit: a batch keeps every sequence its batch-1 result;
+/// - a trace of it replays as the eager product, and every credit word ends at zero.
+#[allow(clippy::too_many_arguments)]
+fn thin_case(
+    units: usize,
+    [m, k, n]: [usize; 3],
+    k_block: Option<usize>,
+    holders: usize,
+    a_format: TileFormat,
+    b_format: TileFormat,
+    rows: &[usize],
+) {
+    with_session(units, |s| {
+        s.set_matmul_k_block_limit(k_block.and_then(std::num::NonZeroUsize::new));
+        let what = format!(
+            "[{m},{k}]@[{k},{n}] K block {k_block:?} on {units}, {holders} holders, A {a_format:?} \
+             B {b_format:?}"
+        );
+        let av = values(m * k, 1);
+        let a = activation(s, a_format, &av, m, k);
+        let b = weight(s, b_format, &values(k * n, 2), k, n);
+        let (plain, none) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
+        assert_eq!(none, 0, "{what}: unshared copies nothing");
+        let pull = Reuse::Pull {
+            holders,
+            b_holders: None,
+        };
+        let (shared, copies) = product(s, &a, false, &b, false, Fidelity::HiFi4, pull);
+        assert!(copies > 0, "{what}: nothing was shared");
+        same(&plain, &shared, &what);
+        assert!(
+            credit_words(s).iter().all(|w| w.iter().all(|&x| x == 0)),
+            "{what}: a credit word left counted"
+        );
+        for &r in rows {
+            let row = activation(s, a_format, &av[r * k..(r + 1) * k], 1, k);
+            let (alone, _) = product(s, &row, false, &b, false, Fidelity::HiFi4, pull);
+            same(
+                &shared[r * n..(r + 1) * n],
+                &alone,
+                &format!("{what}: row {r} against its one-row product"),
+            );
+            s.free(row).unwrap();
+        }
+        s.set_operand_reuse(pull).unwrap();
+        s.begin_trace().unwrap();
+        let c = s
+            .matmul_dram(
+                &a,
+                false,
+                &b,
+                false,
+                SrcRoute::Tf32FromFp32,
+                Fidelity::HiFi4,
+                BUDGET * 40,
+            )
+            .unwrap();
+        let id = s.end_trace().unwrap();
+        for i in 0..2 {
+            s.replay(id).unwrap();
+            same(
+                &plain,
+                &s.download(&c).unwrap(),
+                &format!("{what}: replay {i}"),
+            );
+        }
+        assert!(
+            credit_words(s).iter().all(|w| w.iter().all(|&x| x == 0)),
+            "{what}: a credit word left counted after the replays"
+        );
+        s.free(c).unwrap();
+        s.release_trace(id).unwrap();
+        s.set_matmul_k_block_limit(None);
+        s.free(a).unwrap();
+        s.free(b).unwrap();
+    });
+}
+
+/// 32 sequences (the performance contract's BF16 `A` x BFP8 `B`), `K` whole: each unit holds `A`
+/// across its columns, a reader copies it once. Rows across both faces and both halves of a
+/// face.
+#[test]
+fn a_thin_product_shares_a_and_keeps_each_row_its_one_row_product() {
+    thin_case(
+        8,
+        [32, 512, 1024],
+        None,
+        3,
+        TileFormat::BF16,
+        TileFormat::BFP8,
+        &[0, 7, 8, 15, 16, 31],
+    );
+}
+
+/// 8 and 5 sequences (`LiveRows`: a product computes 8 rows), FP32 `A` x BF16 `B` (the reference
+/// contract's), ragged in `K` and `N`, with fewer column tiles than units.
+#[test]
+fn a_ragged_thin_product_shares_a_and_keeps_each_row_its_one_row_product() {
+    thin_case(
+        8,
+        [8, 256, 576],
+        None,
+        2,
+        TileFormat::FP32,
+        TileFormat::BF16,
+        &[0, 3, 7],
+    );
+    thin_case(
+        6,
+        [5, 232, 600],
+        None,
+        1,
+        TileFormat::FP32,
+        TileFormat::BF16,
+        &[0, 1, 2, 3, 4],
+    );
+}
+
+/// `K` blocked (`down`'s `KBlocks`, partials through GDDR): `A` a strip a chunk, each holder
+/// waiting for its readers' copies before it gathers the next chunk.
+#[test]
+fn a_thin_product_with_k_blocked_shares_a_bit_for_bit() {
+    thin_case(
+        8,
+        [32, 512, 1024],
+        Some(4),
+        3,
+        TileFormat::BF16,
+        TileFormat::BFP8,
+        &[0, 9, 31],
+    );
+    thin_case(
+        5,
+        [7, 1000, 300],
+        Some(8),
+        2,
+        TileFormat::FP32,
+        TileFormat::BF16,
+        &[0, 6],
+    );
+}
+
+/// The negative control of the one-tile-row products: each copy of `A` read 16 bytes past its
+/// strip changes the product.
+#[test]
+fn a_thin_product_s_misrouted_copy_changes_it() {
+    with_session(8, |s| {
+        let [m, k, n] = [32, 512, 1024];
+        let a = activation(s, TileFormat::BF16, &values(m * k, 1), m, k);
+        let b = weight(s, TileFormat::BFP8, &values(k * n, 2), k, n);
+        let (plain, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
+        let pull = Reuse::Pull {
+            holders: 3,
+            b_holders: None,
+        };
+        reuse::probe_misroute(true);
+        let (wrong, copies) = product(s, &a, false, &b, false, Fidelity::HiFi4, pull);
+        reuse::probe_misroute(false);
+        assert!(copies > 0);
+        assert!(
+            plain
+                .iter()
+                .zip(&wrong)
+                .any(|(x, y)| x.to_bits() != y.to_bits()),
+            "a misrouted copy left the product unchanged"
+        );
+        let (right, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, pull);
+        same(&plain, &right, "after the misroute");
+    });
 }

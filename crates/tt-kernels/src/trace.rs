@@ -363,8 +363,8 @@ pub(crate) struct Capture {
     /// Frees during the capture, deferred to the trace's release.
     pub(crate) freed: Vec<Placement>,
     pub(crate) ops: Vec<OpRecord>,
-    /// An op failed part-way through being captured.
-    pub(crate) failed: bool,
+    /// An op failed part-way through being captured: the first, named, with its error.
+    pub(crate) failed: Option<String>,
     /// The last weight-streaming product's barrier target (relative, as every captured target
     /// is) and each unit's stream length after it: a unit whose stream has not grown since ran
     /// nothing after it, so a list appended to it runs as soon as the product is done
@@ -677,7 +677,7 @@ mod tests {
                     allocs: 0,
                 })
                 .collect(),
-            failed: false,
+            failed: None,
             weight_anchor: None,
             weight_units: 0,
             unit_anchors: Vec::new(),

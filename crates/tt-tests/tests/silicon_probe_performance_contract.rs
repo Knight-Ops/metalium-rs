@@ -16,7 +16,13 @@
 //!   and 32 (tt-metal's `decode_mm.py` rows; W3's first look). Each op is timed as a trace of
 //!   `DECODE_REPS` copies less a trace of one (`tt_tests::bench::trace_slope_us`), and each
 //!   configuration's products summed as a step's (24 layers and the head) and turned into a
-//!   predicted step: `TT_CONTRACT_STEP_MS` (9.90) less the reference row's sum plus its own.
+//!   predicted step: `TT_CONTRACT_STEP_MS` (9.90) less the reference row's sum plus its own. Each
+//!   op's units and GDDR reads (`A`, `B`) are printed from a trace of one; with
+//!   `TT_CONTRACT_DECODE_SKIP_A=1` each op is timed again with `A`'s gathers skipped
+//!   (`tensor::probe_skip_a_reads`, the results wrong) and summed as a step: what sharing `A`
+//!   could save at best (W3 P1, `docs/plans/batched-decode.md`).
+//!   With `TT_CONTRACT_PIPELINE=1` (a `--profile` build) each decode op is also metered as
+//!   [`pipeline`] meters a prefill product.
 //! - **`prefill_products`:** tt-metal's `prefill_mm.py` shapes and H13's 512-row chunk of the 1.7B,
 //!   in TFLOPS, under a shorter list of configurations (`PREFILL_CONFIGS`), and each again with
 //!   `A`'s gathers skipped (`tensor::probe_skip_a_reads`: what `A`'s reads cost) and with every
@@ -427,6 +433,7 @@ fn decode_products() {
     let step_ms: f64 = std::env::var("TT_CONTRACT_STEP_MS").map_or(9.90, |v| {
         v.parse().expect("TT_CONTRACT_STEP_MS: milliseconds")
     });
+    let skip_a = std::env::var("TT_CONTRACT_DECODE_SKIP_A").is_ok_and(|v| v == "1");
     let reference = (TileFormat::FP32, TileFormat::BF16, Fidelity::HiFi4);
     let mut configs = vec![reference];
     for &fa in &a_formats {
@@ -460,6 +467,7 @@ fn decode_products() {
         for &m in &rows {
             // Per configuration: each op's microseconds, in DECODE_SHAPES' order.
             let mut times: Vec<Vec<f64>> = vec![Vec::new(); configs.len()];
+            let mut times_free: Vec<Vec<f64>> = vec![Vec::new(); configs.len()];
             for &(op, k, n) in &DECODE_SHAPES {
                 let (av, bv) = (integers(m * k, 1), integers(k * n, 3));
                 for (c, &(fa, fb, fidelity)) in configs.iter().enumerate() {
@@ -487,6 +495,36 @@ fn decode_products() {
                     );
                     bench(&format!("contract {what}"), "us", us);
                     times[c].push(us);
+                    let (units, [read, read_a, read_b]) =
+                        traced_reads(&mut s, |s| product(s, &a, &b, fidelity));
+                    println!(
+                        "MEASURE contract {what}: {units} units, GDDR read {read:.1} MB (A {read_a:.1}, \
+                         B {read_b:.1})"
+                    );
+                    if std::env::var("TT_CONTRACT_PIPELINE").as_deref() == Ok("1") {
+                        pipeline(&mut s, &what, |s| product(s, &a, &b, fidelity));
+                    }
+                    if skip_a {
+                        // W3 P1's bound: the product with `A`'s gathers skipped (its results
+                        // wrong), what any sharing of `A` could save at best.
+                        Skip::A.set();
+                        let mut outs = Vec::new();
+                        let us = trace_slope_us(&mut s, DECODE_REPS, WARMUPS, SAMPLES, |s| {
+                            outs.push(product(s, &a, &b, fidelity))
+                        });
+                        let (_, [read, read_a, _]) =
+                            traced_reads(&mut s, |s| product(s, &a, &b, fidelity));
+                        Skip::None.set();
+                        for t in outs {
+                            s.free(t).unwrap();
+                        }
+                        println!(
+                            "MEASURE contract {what}, without A's gathers: {us:.1} us, GDDR read \
+                             {read:.1} MB (A {read_a:.1})"
+                        );
+                        bench(&format!("contract {what}, without A's gathers"), "us", us);
+                        times_free[c].push(us);
+                    }
                     for t in [a, b] {
                         s.free(t).unwrap();
                     }
@@ -515,6 +553,19 @@ fn decode_products() {
                     step_ms - reference_ms + ms
                 );
                 bench(&format!("contract {what}, products a step"), "ms", ms);
+                if skip_a {
+                    let free = step(&times_free[c]);
+                    println!(
+                        "MEASURE contract {what}: products {free:.3} ms a step without A's gathers \
+                         ({:.3} ms of A's reads)",
+                        ms - free
+                    );
+                    bench(
+                        &format!("contract {what}, products a step without A's gathers"),
+                        "ms",
+                        free,
+                    );
+                }
             }
         }
         // The accuracy reading: one row, the 1.7B's gate|up and down (each of K's two sizes).

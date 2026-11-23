@@ -573,6 +573,7 @@ fn sim_factory(
             &mut self,
             buffers: [burn_tt::BufferId; 4],
             items: &[tt_kernels::attention::Item],
+            place: tt_kernels::attention::Placement,
             dims: [usize; 4],
             scale: f32,
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
@@ -581,6 +582,7 @@ fn sim_factory(
                 &mut self.session,
                 buffers,
                 items,
+                place,
                 dims,
                 scale,
                 c.route,

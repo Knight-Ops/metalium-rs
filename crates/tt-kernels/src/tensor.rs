@@ -2497,6 +2497,20 @@ pub(crate) fn matmul_dram_prefetching(
         });
     }
     let col_runs = thin_runs([mt, kt, nt], [kc, nc], staging, units);
+    let share = match reads.packed_a {
+        Some(_) => None,
+        None => thin_share(
+            ThinQuestion::of(
+                [m, k, n],
+                [a_transposed, b_transposed],
+                route,
+                fidelity,
+                units,
+            ),
+            reads.reuse,
+            tiles,
+        ),
+    };
     let [mc, nc] = blocks([mt, nt], [mc, nc], units);
     let (ra, rb) = (a.tensor_ref(), b.tensor_ref());
     let c = DramTensor::alloc_elem(alloc, m, n, crate::tile_op::matmul::result_elem(reads.out))?;
@@ -2537,6 +2551,7 @@ pub(crate) fn matmul_dram_prefetching(
         busy: busy.to_vec(),
         deal: deal.map(<[u32]>::to_vec),
         out: reads.out,
+        share,
     };
     let prefetch = &prefetch[..prefetch
         .len()
@@ -2566,6 +2581,119 @@ pub(crate) fn matmul_dram_prefetching(
         return Err(e);
     }
     Ok((Work { out: c, jobs }, prefetching.then_some(spread)))
+}
+
+/// What the session measures of a one-tile-row product of several rows (W3 P1,
+/// `docs/plans/batched-decode.md`): whether its units pull `A` from holders, and from how many
+/// ([`thin_share`]). Each unit reads all of such a product's `A` (its rows are every unit's), so
+/// at 32 rows `A`'s reads cost as much as the weights' (the 1.7B's batch-32 step, `A` made free,
+/// 24.06 -> 19.30 ms, `1795227763`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ThinQuestion {
+    pub m: usize,
+    pub tiles: [usize; 3],
+    pub transposed: [bool; 2],
+    pub route: SrcRoute,
+    pub fidelity: Fidelity,
+    pub units: usize,
+}
+
+impl ThinQuestion {
+    /// `op(A) @ op(B)`, `[m, k, n]`, on `units`: `None` unless it is one tile row of more than
+    /// one row (a one-row `A` is packed: batch 1 never shares) over two or more column tiles and
+    /// units.
+    pub fn of(
+        [m, k, n]: [usize; 3],
+        transposed: [bool; 2],
+        route: SrcRoute,
+        fidelity: Fidelity,
+        units: usize,
+    ) -> Option<Self> {
+        let tiles = [m.div_ceil(32), k.div_ceil(32), n.div_ceil(32)];
+        (tiles[0] == 1 && m > 1 && tiles[2] >= 2 && units >= 2).then_some(Self {
+            m,
+            tiles,
+            transposed,
+            route,
+            fidelity,
+            units,
+        })
+    }
+}
+
+/// The holders a measured one-tile-row product may pull `A` from ([`ThinQuestion`]): each
+/// holder's L1 serves its readers' copies, so with ~96 readers a few holders would each serve
+/// megabytes.
+pub const THIN_PULL_HOLDERS: [usize; 3] = [8, 16, 32];
+
+/// Each candidate a [`ThinQuestion`]'s measurement timed (its holders, `None` unshared) and its
+/// time in us.
+pub type ThinTrials = Vec<(Option<usize>, f64)>;
+
+/// Each [`ThinQuestion`]'s choice (`Some(h)`: `A` pulled from `h` holders a group; `None`:
+/// unshared), and every candidate's time.
+type ThinMeasurements = std::collections::HashMap<ThinQuestion, (Option<usize>, ThinTrials)>;
+
+fn thin_measurements() -> std::sync::MutexGuard<'static, ThinMeasurements> {
+    static MEASURED: std::sync::OnceLock<std::sync::Mutex<ThinMeasurements>> =
+        std::sync::OnceLock::new();
+    MEASURED.get_or_init(Default::default).lock().unwrap()
+}
+
+/// What was measured for `q` in this process: `Some(holders)` (`None` inside: unshared), or
+/// `None` where it was not measured yet.
+pub fn thin_measured_choice(q: &ThinQuestion) -> Option<Option<usize>> {
+    thin_measurements().get(q).map(|m| m.0)
+}
+
+/// What `q`'s measurement timed, each candidate's holders and us, if it was measured.
+pub fn thin_measured_trials(q: &ThinQuestion) -> Option<ThinTrials> {
+    thin_measurements().get(q).map(|m| m.1.clone())
+}
+
+/// Every [`ThinQuestion`] measured in this process: its choice and what was timed.
+pub fn thin_measured() -> Vec<(ThinQuestion, Option<usize>, ThinTrials)> {
+    thin_measurements()
+        .iter()
+        .map(|(q, (c, t))| (*q, *c, t.clone()))
+        .collect()
+}
+
+/// Keep `choice` as `q`'s for the rest of the process, with what was timed.
+pub(crate) fn note_thin_measured(
+    q: ThinQuestion,
+    choice: Option<usize>,
+    timed: Vec<(Option<usize>, f64)>,
+) {
+    thin_measurements().insert(q, (choice, timed));
+}
+
+/// How a one-tile-row product of several rows shares its `A` reads under `reuse`: an explicit
+/// [`Reuse::Pull`] as asked (its holders; `B` is never shared here), [`Reuse::Auto`] what a
+/// measurement chose (`Session`'s, in a capture), nothing otherwise or unmeasured. Bit for bit
+/// either way: a copy lands the bytes a read would, in the same slots.
+pub(crate) fn thin_share(
+    q: Option<ThinQuestion>,
+    reuse: Reuse,
+    tiles: &[(u8, u8)],
+) -> Option<crate::tile_op::Share> {
+    let q = q?;
+    let holders = match reuse {
+        Reuse::Pull { holders, .. } => holders,
+        Reuse::Auto => thin_measured_choice(&q).flatten()?,
+        Reuse::Off | Reuse::Multicast { .. } => return None,
+    };
+    crate::tile_op::reuse::share(
+        Reuse::Pull {
+            holders,
+            b_holders: None,
+        },
+        tiles,
+    )
+    .map(|share| crate::tile_op::Share {
+        early: true,
+        ..share
+    })
 }
 
 /// A one-tile-row product's output columns, one run a job, in the order a
@@ -3732,6 +3860,7 @@ pub(crate) fn matmul_dram_batched_limited(
         busy: Vec::new(),
         deal: None,
         out: crate::matmul::Out::Fp32,
+        share: None,
     };
     let rows = if batch == 1 { m } else { batch * mt * 32 };
     let c = DramTensor::alloc(alloc, rows, n)?;
@@ -5730,25 +5859,32 @@ pub fn rope_blocks(
 /// Most tiles of a row one partial of [`argmax_partials`] reads: its programs are a tile's each.
 pub const ARGMAX_RUN_MAX: usize = 32;
 
-/// Phase 1 of a row's argmax ([`crate::sfpu::select`]): the `[1, cols]` F32 row `a` dealt in runs
-/// of tiles over `units`, each run's best key and its index (the row's own column) in a tile of
-/// the `[1, 32 runs]` result.
+/// Phase 1 of a row's argmax ([`crate::sfpu::select`]): the `[rows, cols]` F32 rows `a` (`rows`
+/// 1..=32, one tile row: a decode step's logits, or a batch's) dealt in runs of tiles over
+/// `units`, each run's best key and its index (the row's own column) for each row, in a tile of
+/// the `[rows, 32 runs]` result. One row takes the one-row programs, more the `*_rows` ones.
 pub fn argmax_partials(alloc: &mut DramAlloc, a: &DramTensor, units: usize) -> Result<Work> {
     use crate::sfpu::{reduce, select};
     a.expect("an argmax", Elem::F32)?;
-    if a.rows != 1 || a.cols == 0 {
+    if !(1..=32).contains(&a.rows) || a.cols == 0 {
         return Err(TensorError::Shape(format!(
-            "an argmax of [{}, {}]: one row",
+            "an argmax of [{}, {}]: one tile row of rows",
             a.rows, a.cols
         )));
     }
+    let rows = a.rows;
     let ct = a.grid()[1];
     let all = runs(ct, units, ARGMAX_RUN_MAX);
-    let out = DramTensor::alloc(alloc, 1, 32 * all.len())?;
+    let out = DramTensor::alloc(alloc, rows, 32 * all.len())?;
     let (ra, ro) = (a.tensor_ref(), out.tensor_ref());
     let mut jobs = Vec::with_capacity(all.len());
-    let body = select::accumulate(a.cols - 1);
-    let fold = select::fold();
+    let (body, fold) = match rows {
+        1 => (select::accumulate(a.cols - 1), select::fold()),
+        _ => (
+            select::accumulate_rows(a.cols - 1, rows),
+            select::fold_rows(rows),
+        ),
+    };
     for (j, run) in all.into_iter().enumerate() {
         let len = run.len();
         let layout = match reduce::plan_layout(1, len) {
@@ -5761,7 +5897,10 @@ pub fn argmax_partials(alloc: &mut DramAlloc, a: &DramTensor, units: usize) -> R
         let (roles, loops) = select::roles(
             &layout,
             len,
-            &select::prologue(32 * run.start),
+            &match rows {
+                1 => select::prologue(32 * run.start),
+                _ => select::prologue_rows(32 * run.start, rows),
+            },
             &body,
             &fold,
         );
@@ -5822,7 +5961,7 @@ pub fn argmax_partials(alloc: &mut DramAlloc, a: &DramTensor, units: usize) -> R
 pub const ARGMAX_FAN_IN: usize = 64;
 
 /// One job of a row's argmax past its partials: `tiles` of `partials` (each a best key in row 0
-/// and its index in row 4) in order, the best kept as [`crate::sfpu::select::combine`] keeps it,
+/// and its index in row 4, or for more rows each row's in its even and odd columns) in order, the best kept as [`crate::sfpu::select::combine`] keeps it,
 /// then `finish`, written to tile `at` of `out`.
 fn argmax_combine_job(
     partials: &DramTensor,
@@ -5834,13 +5973,15 @@ fn argmax_combine_job(
     use crate::sfpu::{reduce, select};
     let (len, pt) = (tiles.len(), partials.grid()[1]);
     let layout = reduce::plan_layout(1, len).map_err(|e| TensorError::Shape(e.to_string()))?;
-    let (roles, loops) = select::roles(
-        &layout,
-        len,
-        &select::choice_prologue(),
-        &select::combine(),
-        finish,
-    );
+    let rows = partials.rows;
+    let (prologue, combine) = match rows {
+        1 => (select::choice_prologue(), select::combine()),
+        _ => (
+            select::choice_prologue_rows(rows),
+            select::combine_rows(rows),
+        ),
+    };
+    let (roles, loops) = select::roles(&layout, len, &prologue, &combine, finish);
     let (rp, ro) = (partials.tensor_ref(), out.tensor_ref());
     let gather = [
         [
@@ -5896,15 +6037,18 @@ fn argmax_combine_job(
 /// every partial would.
 pub fn argmax_fold(alloc: &mut DramAlloc, partials: &DramTensor) -> Result<Work> {
     let pt = partials.grid()[1];
-    if partials.rows != 1 || pt <= ARGMAX_FAN_IN {
+    if !(1..=32).contains(&partials.rows) || pt <= ARGMAX_FAN_IN {
         return Err(TensorError::Shape(format!(
-            "an argmax level over [{}, {}]: one row of more than {ARGMAX_FAN_IN} partials",
+            "an argmax level over [{}, {}]: one tile row of more than {ARGMAX_FAN_IN} partials",
             partials.rows, partials.cols
         )));
     }
     let all = runs(pt, 1, ARGMAX_FAN_IN);
-    let out = DramTensor::alloc(alloc, 1, 32 * all.len())?;
-    let finish = crate::sfpu::select::partial_out();
+    let out = DramTensor::alloc(alloc, partials.rows, 32 * all.len())?;
+    let finish = match partials.rows {
+        1 => crate::sfpu::select::partial_out(),
+        rows => crate::sfpu::select::partial_out_rows(rows),
+    };
     let jobs = all
         .into_iter()
         .enumerate()
@@ -5920,17 +6064,22 @@ pub fn argmax_fold(alloc: &mut DramAlloc, partials: &DramTensor) -> Result<Work>
 }
 
 /// Phase 2 of a row's argmax: one job over the partials' tiles, in order (at most
-/// [`ARGMAX_FAN_IN`]; [`argmax_fold`] makes fewer); the chosen index as an I32 `[1, 1]`.
+/// [`ARGMAX_FAN_IN`]; [`argmax_fold`] makes fewer); each row's chosen index as an I32 `[rows, 1]`.
 pub fn argmax_choose(alloc: &mut DramAlloc, partials: &DramTensor) -> Result<Work> {
     let pt = partials.grid()[1];
-    if partials.rows != 1 || pt == 0 || pt > ARGMAX_FAN_IN {
+    let rows = partials.rows;
+    if !(1..=32).contains(&rows) || pt == 0 || pt > ARGMAX_FAN_IN {
         return Err(TensorError::Shape(format!(
-            "an argmax's choice over [{}, {}]: one row of at most {ARGMAX_FAN_IN} partials",
+            "an argmax's choice over [{}, {}]: one tile row of at most {ARGMAX_FAN_IN} partials",
             partials.rows, partials.cols
         )));
     }
-    let out = DramTensor::alloc_elem(alloc, 1, 1, Elem::I32)?;
-    match argmax_combine_job(partials, 0..pt, &out, 0, &crate::sfpu::select::index_out()) {
+    let out = DramTensor::alloc_elem(alloc, rows, 1, Elem::I32)?;
+    let finish = match rows {
+        1 => crate::sfpu::select::index_out(),
+        _ => crate::sfpu::select::index_out_rows(rows),
+    };
+    match argmax_combine_job(partials, 0..pt, &out, 0, &finish) {
         Ok(job) => Ok(Work {
             out,
             jobs: vec![job],
