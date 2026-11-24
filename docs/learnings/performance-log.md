@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [W3: batched decode attention, several heads a job](#w3-batched-decode-attention-several-heads-a-job-2026-11-24-card-0) | 2026-11-24 | a job of `G` heads, each kernel over every head's tiles, bit for bit; every unit `ceil(heads / units)` heads or one fewer, in the same number of jobs. Batch-32 decode step **20.91 / 24.84 / 34.02 -> 18.96 / 23.26 / 28.96 ms** at 32 / 128 / 256-token prompts (1,687 tokens/s; 1.31x tt-metal at short context, 0.86x at 256); batch 16 -2 to -5%, batch 8 -1 to -3% but +2.0% at 256-token prompts. The probe at 1,024 items: 178 -> 106 us at `l` = 64, 556 -> 484 at 512, where reads are now most of it (A2 next). A capture refused for programs scattered between other traces' is taken again in a cleared cache |
 | [W3: several prompts in one prefill chunk](#w3-several-prompts-in-one-prefill-chunk-2026-11-23-card-0) | 2026-11-23 | a chunk of every prompt a replay (`[B, c]`), written into each sequence's block of the batch cache: batch 32 prefill 782.8 -> **171.7 ms** at 32-token prompts, 1,016 -> 410.5 at 128; end to end 976 -> **1,375** and 793 -> 1,037 tokens/s; 256-token prompts still one at a time (32 x 256 rows do not capture: programs past a unit's program cache); decode unchanged |
 | [W3: batched prefill and decode at long prompts, end to end](#w3-batched-prefill-and-decode-at-long-prompts-end-to-end-2026-11-21-card-0) | 2026-11-21 | end to end at batch 32 252 / 240 / 213 tokens/s at 32 / 128 / 256-token prompts (decoding 1,530 / 1,288 / 942): the prefill was ~80%, the join, now a block copy: **976 / 793 / 563 tokens/s**, the batch-32 prefill 6.82 -> 0.78 s. Of a sequence's prefill the chunk replay is 18.5 ms; the join (48 copies of the batch cache and row scatters) and its host jobs the rest, growing with the cache (1.87 s at 1,024 tokens, 4,096 positions, against 0.19 s). Batch 8 at 4,096 positions runs out of GDDR in the join |
 | [W3 P1: attention's repacks and RMSNorm's statistic at batch 32](#w3-p1-attentions-repacks-and-rmsnorms-statistic-at-batch-32-2026-11-21-card-0) | 2026-11-21 | batch 32 22.52 -> **20.88 / 20.92 ms** (1,530 tokens/s): attention reads `q` and writes its rows in place (-1.62 ms); RMSNorm's statistic in groups lost (~52 against 29 us) and was deleted; rule 1 met (20.9 > 15.4) |
@@ -455,6 +456,161 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## W3: batched decode attention, several heads a job (2026-11-24, card 0)
+
+The batched-decode plan's P1 box "the attention kernel itself" (`docs/plans/batched-decode.md`, Results). At batch 32
+the fused decode attention (`attention::attention_rows`) runs 1,024 items, one (sequence, kv head) each, on 120 units.
+Each item is a job of seven blocks (`qk`, scale and mask, max, `SUB_EXP`, sum, `DIV`, `pv`), each block a gather, a
+kernel and a scatter.
+
+**The meter first (A0).** `silicon_probe_attention_rows::attention_rows_batched`: the 1.7B's shape (32 sequences x 32
+heads, `d` = 64, BF16 keys and values, `Placement` as burn-tt builds it), eager, the 896 KiB arena. Run
+`1795472834` (one head a job):
+
+| one head a job, us | `l` 64 | 128 | 512 |
+|---|--:|--:|--:|
+| whole op (1,024 items) | 178.4 | 224.6 | 555.9 |
+| reads, `qk` and writes only | 139.3 | 192.9 | 502.6 |
+| each other block left out, its own time | 15.6-23.2 | 13.7-24.7 | 10.9-23.1 |
+| 1 / 4 / 8.53 items a unit | 22.1 / 81.4 / 177.8 | 28.1 / 99.2 / 223.4 | 57.2 / 244.4 / 552.2 |
+
+- **At short context each block's time is per item, not per byte:** an item past the first costs ~20 us at `l` = 64.
+  A block left out saves 2-2.7 us an item, about the 3.5 us a block the 2026-10-19 probe measured.
+- **At `l` = 512 it is the reads:** reads, `qk` and writes are 503 of 556 us.
+- Predicted for several heads a job: 60-90 us at `l` = 64 (seven blocks a unit's job, not 7 x 9).
+
+**The change (A1).** A job is `G` heads (`attention::items_per_job`): `ceil(items / units)`, capped by what the data
+arena holds, a list's entries and each kernel's plan. Every kernel runs over all `G` heads' tiles, each head in its own
+slots:
+- `qk` and `pv` take output tiles over the heads;
+- scale and mask, `SUB_EXP` and `DIV` run over `G nt` tiles;
+- the maximum's and the sum's `B` steps a slot a head (`sfpu::kernel::Layout::b_per`);
+- the mask's run of `nt` is read once a job and cycled for each head.
+
+Each head's tiles go through the same programs in the same order, so every bit is kept (ADR 0005). `G` is 1 wherever
+`items <= units`, so batch 1's trace is unchanged. At `d` = 64 BF16 the arena holds `G` = 15 / 9 / 5 / 2 heads at `l` =
+64 / 128 / 256 / 512, and 13 / 8 / 4 / 2 inside a model's capture (800 KiB, under the residency region).
+
+**The deal.** `G` heads a job at first gave `ceil(1,024 / G)` jobs dealt round robin (`tensor::runs`): at Step(256)'s
+`G` = 4 in a capture, 256 jobs on 120 units put three jobs (12 heads) on 16 units, against 9 heads a unit evenly. The
+128-token prompts' decode, all on Step(256), slowed 24.84 -> 25.78 ms (`1795475146`); the profile showed
+Step(256)'s attention at 406.5 us a layer against 370.1 with one head a job (`1795478305` against `1795482373`).
+
+The second deal gave every unit the same number of jobs, `rounds = ceil(heads / (units G))` (`1795486599`,
+`1795489337`, the batch-32 runs below). Equal jobs are not equal heads: at batch 8 (256 heads, Step(512)'s `G` = 2),
+8 units ran 4 heads where 3 would do, and 256-token prompts slowed 19.63 -> 20.91 ms (`1795463246` against
+`1795493360`). The probe at 256 items and `l` = 512 reproduced it, 196 against 160 us with one head a job. At batch
+32, Step(512)'s `G` = 2 put 10 heads on 32 units where 9 would do.
+
+**The deal kept** (`attention::deal`, unit-tested in `deal_tests`):
+- every unit gets `ceil(heads / units)` heads or one fewer, and the same number of jobs (`rounds`, as above);
+- the units that get the extra head are spread over the grid (`(u + 1) r / units > u r / units`), not the first `r`;
+- a unit's share is cut into `rounds` runs (`tensor::runs`), and each unit's run sizes are rotated by `u % rounds`, so
+  a round's large jobs fall on different units;
+- jobs are numbered round by round with consecutive heads, so the session's round robin (job `j` to unit
+  `j % spread`) lands each where it was dealt;
+- at one head a job it is the plain order, so batch 1's trace is unchanged.
+
+The variants measured on the way (the probe, 1,024 items whole op / 256 items, us; runs `1795497280`-`1795498421`,
+the table's first row re-run between variants as the control):
+
+| deal | `l` 64 | 128 | 256 | 512 |
+|---|--:|--:|--:|--:|
+| equal jobs a unit, the first runs larger | 106 / 43 | 148 / 57 | 263 / 86 | 470-480 / 197 |
+| fewest jobs, the extra heads on the first units | 101 / 33 | 146 / 47 | 256 / 77 | 505-513 / 162 |
+| fewest jobs, the extra heads spread | | | | 500 |
+| equal jobs, the extra heads spread | | | 243 | 491-501 |
+| **equal jobs, spread, sizes rotated (kept)** | **105.8 / 42.4** | **149.9 / 55.8** | **242.0 / 84.8** | **484.2 / 157.1** |
+
+None wins everywhere. Which units hold the larger jobs moves the result by ~5% in opposite directions at short and
+long context, and that is not explained. The kept deal was the best net estimate over batch 32's buckets (Step(64)
+and Step(128) for 32-token prompts, Step(256) for 128, Step(512) for 256). Measuring candidate deals in the capture,
+as `Session::measure_thin` does for products, would settle it (a follow-up). The probe's eager arena holds more heads
+a job than a capture at `l` <= 256 (15 / 9 / 5 against 13 / 8 / 4), so its `G` is not the model's there.
+
+**The probe after the change** (A1 against one head a job in the same build; `probe_heads_a_job(1)` caps `G` at 1 in
+the probe; one head a job `1795478228` / `1795478215`, the kept deal `1795498421`):
+
+| us | `l` 64 | 128 | 256 | 512 |
+|---|--:|--:|--:|--:|
+| one head a job | 179.3 | 225.8 | 323.6 | 552.4 |
+| A1, round robin | 105.2 | 148.5 | 263.9 | 519.5 |
+| **A1, the kept deal** | **105.8** | **149.9** | **242.0** | **484.2** |
+| reads, `qk` and writes only (kept deal) | 67.9 | 115.4 | 225.4 | 456.7 |
+
+The prediction at `l` = 64 is missed at its low end (105 against 60-90 us): reads, `qk` and writes alone are 68 us.
+
+**The model.** `TT_GEN_MODEL=smollm2-1.7b-instruct TT_GEN_BATCH=32 cargo xtask bench --device 0 --timeout-secs 5400
+--filter silicon_bench_models::traced_batched_generation`, twice for each deal (the second deal `1795486599`,
+`1795489337`; the kept deal `1795502484`, `1795505252`), and once at `TT_GEN_BATCH=8,16` (`1795498691`):
+- tree `3a1d004` + this change, release, card 0;
+- the performance contract (BFP8 weights, BF16 activations into the products, a BF16 cache, HiFi4), 512-position
+  cache, 64 new tokens;
+- host-timed medians of 9 after 2 warm-ups;
+- each sequence bit for bit its batch-1 run.
+
+| batch 32, decode step | before (`1795460420`) | A1, round robin (`1795475146`) | A1, the second deal | **A1, the kept deal** | change |
+|---|--:|--:|--:|--:|--:|
+| 32-token prompts | 20.91 ms | 18.99 | 18.96 / 18.96 | **18.97 / 18.96** | -9.3% |
+| 128 | 24.84 | 25.78 | 23.26 / 23.32 | **23.24 / 23.28** | -6.4% |
+| 256 | 34.02 | 30.78 | 29.46 / 29.48 | **28.96 / 28.96** | -14.9% |
+
+- **Throughput:** decode 1,687 / 1,376 / 1,105 tokens/s at 32 / 128 / 256-token prompts (52.7 / 43.0 / 34.5 a
+  user); end to end 1,375 -> **1,498**, 1,037 -> 1,090 and 565 -> 619 tokens/s.
+- **Against tt-metal's 24.82 ms:** 1.31x ahead at 32-token prompts, 1.07x at 128, 0.86x at 256 (0.73x before).
+- **Kept:** the rule was 3% (0.63 ms) or more at batch 32, and every prompt length gained at least 1.5 ms. The kept
+  deal against the second: -0.51 ms at 256-token prompts, the rest within 0.05 ms (the probe's estimate was -0.5,
+  -0.3 and +0.1).
+
+| decode step, ms | before (`1795463246`) | the second deal (`1795493360`) | **the kept deal** (`1795498691`) | change |
+|---|--:|--:|--:|--:|
+| batch 8, 32-token prompts | 15.91 | 15.40 | **15.44** | -3.0% |
+| batch 8, 128 | 17.25 | 17.04 | **17.04** | -1.2% |
+| batch 8, 256 | 19.63 | 20.91 | **20.02** | +2.0% |
+| batch 16, 32-token prompts | 17.53 | 16.70 | **16.70** | -4.8% |
+| batch 16, 128 | 19.68 | 19.65 | **19.33** | -1.8% |
+| batch 16, 256 | 23.54 | 23.42 | **23.06** | -2.0% |
+
+- End to end, batch 8: 484 -> 498, 433 -> 438 and 353 -> 347 tokens/s; batch 16: 856 -> 895, 718 -> 729 and
+  528 -> 534.
+- **Batch 8 at 256-token prompts is A1's, not drift:** the same build with `G` capped at 1 (a temporary switch,
+  deleted), ABBA, `TT_GEN_BATCH=8 TT_GEN_PROMPTS=256`: one head a job 19.60 / 19.63 ms (`1795508181`,
+  `1795512676`), the kept deal 20.02 / 20.01 (`1795509688`, `1795511183`), +0.40 ms (+2.0%). The eager probe at
+  that shape (256 items, `l` = 512, `G` = 2 in both) says the opposite, 157.1 against 160.4 us (`1795498421`): a
+  head's 16 us a layer lost in the capture that the probe does not see. Only 16 of 120 units have a third head
+  there, so `G` = 2 saves one job on those 16 and moves the rest; whether the loss is `G` or where the deal puts the
+  heads is not separated. Both are what the deal measured in the capture would choose (the plan's box).
+- **Batch 1:** 7.840 / 8.268 / 8.739 ms at 32 / 128 / 256-token prompts through the batched path, 7.854 / 8.225 /
+  8.739 alone (`1795492970`; `1795492549`: 7.848 / 8.278 / 8.723). Unchanged, as it must be: 32 heads on 120 units
+  is `G` = 1 in the plain order, the trace byte for byte the one before.
+- **Gates:** `step209_attention_rows` (ttsim and card 0), with new grouped cases on one unit and on three (a ragged
+  deal), multi-head and grouped, F32 and NaN-laden masked positions, each bit for bit the composition. Watched failing
+  on ttsim: the maximum's and the sum's `B` held at the job's first head (1,152 of 1,280 outputs differ); two heads
+  reading each other's keys (256). The deal's unit tests (`attention::deal_tests`): each head dealt once, no unit
+  over `ceil(heads / units)`, every unit the same number of jobs of neighbouring heads, the plain order at one head a
+  job. Card 0, with the kept deal: `step209`, `step277_batched_decode`, `step273_bf16_kv_cache`,
+  `step219_residency_decode`, `step12_mnist`, all pass.
+- **Where the time is now** (the eager probe at the kept deal): at `l` = 512, which 256-token prompts replay, reads,
+  `qk` and writes are 457 of 484 us. A unit still reads its next job only after its previous `pv` is packed. That
+  overlap is A2 (the plan's next box), bounded first.
+
+**A capture refused for programs scattered between other traces' programs.** The first A1 batch-32 build failed
+(`1795474286`). The capture of `Chunk { c: 64, len: 64 }`, beside the four step traces, was refused a 13 KB list for
+the argmax gather. Its own programs held 150 KB of the unit's 240 KB, and the 95 KB free lay in runs of at most 11 KB,
+scattered between programs the other traces hold. Attention is not the cause: the 2026-11-23 build with an 8,192-row cap
+(`1795456764`) was refused in the same form, a list too long for the largest free run, before A1 existed. Measured block candidates were skipped for the same reason (`1795474286`,
+`1795486599`).
+
+A capture refused this way now fails as `TraceError::ProgramsScattered` when its programs would fit once other traces'
+programs are evicted. burn-tt then clears every unit's cache of everything but the capture's own programs
+(`Session::clear_unprotected_programs`, `ProgramCache::clear_unprotected`) and captures again. The traces kept put
+their programs back when replayed (`ProgramCache::restore`).
+
+The gate is `program_cache::a_capture_scattered_between_held_programs_fits_once_taken_again_in_a_cleared_cache`,
+with the error's mapping in burn-tt's error tests. The bench's later builds did not hit the refusal, so the retry has
+not yet run on the card. Whether 32 x 256-row chunks (refused on 2026-11-23 at 8,192 rows) capture with it is
+untested.
 
 ## W3: several prompts in one prefill chunk (2026-11-23, card 0)
 

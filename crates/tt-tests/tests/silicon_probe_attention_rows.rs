@@ -210,6 +210,137 @@ fn attention_rows_kernel_by_kernel() {
     }
 }
 
+/// A batch-32 decode step's attention (W3, `docs/plans/batched-decode.md`): 32 sequences of 32 heads
+/// of `head_dim` 64, 1,024 items, the queries as RoPE leaves them (sequence `b` on row `b`, head `h`
+/// at column `h d`) and the context where they lay (`Placement`), the keys and values each
+/// sequence's block of a BF16 `[32 x 512, 2048]` cache, as `traced_batched_generation` runs it. At
+/// each length bucket: the whole op, each kernel left out, the reads with `qk` alone; then a unit's
+/// items against its time (120 / 480 / 1,024 items on every unit: 1 / 4 / ~9 a unit), which splits
+/// what an item costs from what a unit's op costs once.
+#[test]
+#[ignore = "benchmark"]
+fn attention_rows_batched() {
+    use tt_kernels::attention::Placement;
+    use tt_kernels::tensor::Pad;
+    let card = device_index();
+    if let Err(e) = fork_scope(|| {
+        let mut s = Session::open_card(card, tt_firmware_images::ROLES, TileChoice::All)
+            .unwrap_or_else(|e| panic!("{e}"));
+        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+            .unwrap();
+        let (batch, heads, d, max_len) = (32usize, 32usize, 64usize, 512usize);
+        let width = heads * d;
+        let q = s.upload(&floats(1, batch * width), batch, width).unwrap();
+        let bf16 = |s: &mut Card, seed: u64| {
+            let wide = s
+                .upload(
+                    &floats(seed, batch * max_len * width),
+                    batch * max_len,
+                    width,
+                )
+                .unwrap();
+            let narrow = s.bf16_from_f32(&wide).unwrap();
+            s.free(wide).unwrap();
+            DramTensor::from_bf16(narrow, Pad::Zero)
+        };
+        let k = bf16(&mut s, 2);
+        let v = bf16(&mut s, 3);
+        let place = Placement {
+            q_step: [1, 0],
+            o_step: [1, 0],
+            out: [batch, width],
+        };
+        let all: Vec<Item> = (0..batch * heads)
+            .map(|i| {
+                let (b, h) = (i / heads, i % heads);
+                Item {
+                    q: [b, h * d],
+                    k: [b * max_len, h * d],
+                    v: [b * max_len, h * d],
+                    o: [b, h * d],
+                }
+            })
+            .collect();
+        for l in [64usize, 128, 256, 512] {
+            let later: Vec<u32> = (0..l).map(|p| u32::from(p + 1 == l)).collect();
+            let mask = s.upload_bits(&later, 1, l, Elem::Bool).unwrap();
+            let kv_mb = (all.len() * 2 * l * d * 2) as f64 / 1e6;
+            let op = |s: &mut Card, items: &[Item]| {
+                s.attention_rows(
+                    &q,
+                    &k,
+                    &v,
+                    &mask,
+                    items,
+                    place,
+                    [1, d, l, d],
+                    0.125,
+                    SrcRoute::Tf32FromFp32,
+                    Fidelity::HiFi4,
+                    BUDGET,
+                )
+                .unwrap()
+            };
+            let eager = op(&mut s, &all);
+            let want = s.download(&eager).unwrap();
+            s.free(eager).unwrap();
+            let (whole, out) = op_us(&mut s, |s| op(s, &all));
+            let got = s.download(&out).unwrap();
+            s.free(out).unwrap();
+            assert_eq!(
+                got.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "l {l}: the replay is the eager op"
+            );
+            println!(
+                "MEASURE attention-batched l {l}: 1,024 items, whole op {whole:.1} us \
+                 ({kv_mb:.1} MB of keys and values, {:.0} GB/s)",
+                kv_mb * 1e3 / whole
+            );
+            for (n, name) in KERNELS.iter().enumerate().skip(1) {
+                probe_stages(!(1 << n));
+                let (us, out) = op_us(&mut s, |s| op(s, &all));
+                s.free(out).unwrap();
+                println!(
+                    "MEASURE attention-batched l {l}: without {name} {us:.1} us ({:.1} us its own)",
+                    whole - us
+                );
+            }
+            probe_stages(1);
+            let (us, out) = op_us(&mut s, |s| op(s, &all));
+            s.free(out).unwrap();
+            println!("MEASURE attention-batched l {l}: reads, qk and writes only {us:.1} us");
+            probe_stages(u32::MAX);
+            // Batch 1, 4, 8 and 32's items (32 heads a sequence), as many heads a job as fit and
+            // one a job.
+            for n in [32usize, 120, 256, 480, 1024] {
+                for cap in [0usize, 1] {
+                    tt_kernels::attention::probe_heads_a_job(cap);
+                    let (us, out) = op_us(&mut s, |s| op(s, &all[..n]));
+                    s.free(out).unwrap();
+                    let per = if cap == 1 {
+                        "one head a job"
+                    } else {
+                        "heads a job as fit"
+                    };
+                    println!(
+                        "MEASURE attention-batched l {l}: {n} items on every unit, {per} {us:.1} us \
+                         ({:.2} a unit)",
+                        n as f64 / 120.0
+                    );
+                }
+            }
+            tt_kernels::attention::probe_heads_a_job(0);
+            s.free(mask).unwrap();
+        }
+        for t in [q, k, v] {
+            s.free(t).unwrap();
+        }
+    }) {
+        panic!("{e}");
+    }
+}
+
 /// A decode row's RMSNorm as one op (`Session::rms_norm`) against the statistic op and its `DIV`,
 /// at `K` 2048 on 64 units, traced: the time a norm takes each way.
 #[test]

@@ -414,6 +414,17 @@ Detail: [batched-decode.md](../plans/batched-decode.md).
   - **Chosen per product by measurement:** `down` stays unshared.
   - **The bound:** ~2.9 ms with `A` free. Gate `step244_operand_reuse`.
 
+- **P1, attention several heads a job** (2026-11-24, card 0, `1795502484` / `1795505252`, probe `1795498421`,
+  [log](../learnings/performance-log.md#w3-batched-decode-attention-several-heads-a-job-2026-11-24-card-0)):
+  the 1.7B's batch-32 step 20.91 / 24.84 / 34.02 -> **18.96 / 23.26 / 28.96 ms** at 32 / 128 / 256-token prompts
+  (1,687 tokens/s, 1.31x tt-metal's 1,289; 0.86x at 256, 0.73x before), each sequence bit for bit its batch-1 run.
+  A job of `attention_rows` is `G` (sequence, head) items (`attention::items_per_job`), each kernel over all their
+  tiles in their own slots, the mask read once a job; every unit `ceil(items / units)` items or one fewer, in the
+  same number of jobs (`attention::deal`); `G` = 1 at batch 1. The op at 1,024 items 178 -> 106 us at `l` = 64.
+  Batch 16 -2 to -5%; batch 8 -1 to -3%, but +2.0% at 256-token prompts. Gate `step209_attention_rows`, grouped cases (two negative controls
+  watched failing). Also: a capture refused for programs scattered between other traces' is taken again in a cleared
+  program cache (`TraceError::ProgramsScattered`).
+
 ## Prefill and long context
 
 Detail: [prefill-operand-reuse.md](../plans/prefill-operand-reuse.md), [long-context.md](../plans/long-context.md).

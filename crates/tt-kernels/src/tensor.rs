@@ -4748,6 +4748,7 @@ pub(crate) fn sfpu_programs(
     // `B` held once uses the first of its slots.
     let layout = crate::sfpu::kernel::Layout {
         b_once,
+        b_per: None,
         ..crate::sfpu::kernel::Layout::placed(len, operands, l1)
     };
     let (_, math) = crate::sfpu::ops::code_for_rows_as(
@@ -5081,6 +5082,7 @@ pub(crate) fn select_add_rows_jobs(
             a_at,
             b_at: Some(b_at),
             b_once: false,
+            b_per: None,
             c_at: None,
             out_at: o_at,
             sems: planned.sems,
@@ -5264,6 +5266,7 @@ pub fn add_rms_divide(
             a_at,
             b_at: Some(b_at),
             b_once: false,
+            b_per: None,
             c_at: None,
             out_at,
             sems: planned.sems,
@@ -5348,6 +5351,7 @@ pub fn add_rms_divide(
             a_at: s_at,
             b_at: Some(stat_layout.out_at),
             b_once: true,
+            b_per: None,
             c_at: None,
             out_at: q_at,
             sems: planned.sems,
@@ -5543,6 +5547,7 @@ pub fn rms_divide(
             a_at,
             b_at: Some(stat_layout.out_at),
             b_once: true,
+            b_per: None,
             c_at: None,
             out_at: a_at + len as u64 * TILE_SLOT,
             sems: planned.sems,
@@ -5560,6 +5565,7 @@ pub fn rms_divide(
                     a_at: layout.out_at,
                     b_at: Some(layout.out_at + slots),
                     b_once: false,
+                    b_per: None,
                     c_at: None,
                     out_at: layout.out_at + 2 * slots,
                     sems: planned.sems,
@@ -5754,6 +5760,7 @@ pub fn rope_blocks(
             a_at: x_at,
             b_at: Some(c_at),
             b_once: false,
+            b_per: None,
             c_at: None,
             out_at: p_at,
             sems: pb.sems,
@@ -5764,6 +5771,7 @@ pub fn rope_blocks(
             a_at: r_at,
             b_at: Some(s_at),
             b_once: false,
+            b_per: None,
             c_at: Some(p_at),
             out_at: o_at,
             sems: pt.sems,

@@ -159,6 +159,18 @@ The plan is [batched-decode.md](batched-decode.md) (promoted 2026-11-19): its de
   - **verdict (2026-11-21): rule 1 met**, 20.9 ms against 15.4 (reproduced). What scales per sequence is attention (4.8 ms against
     0.64 at batch 1); the products are 11.0 against P0's 9.34. Next is the owner's call: attention's per-sequence
     items (the rule's sequel), or P2-P5 as a throughput path that already beats tt-metal at short context.
+  - ~~attention's items one a job~~: a job of `G` heads, each kernel over all their tiles, every unit
+    `ceil(heads / units)` heads or one fewer; **18.96 / 23.26 / 28.96 ms** at 32 / 128 / 256-token prompts (20.91 /
+    24.84 / 34.02 before), 1,687 tokens/s, 0.86x tt-metal at 256; batch 8 +2.0% at 256-token prompts (2026-11-24,
+    achievements);
+  - [ ] **the deal measured in the capture:** which units hold the larger jobs moves attention ~5%, unexplained
+    ([batched-decode.md](batched-decode.md), P1);
+  - [ ] **A2:** at `l` = 512 the op is its reads (457 of 484 us); read the next job's keys and values ahead, bounded
+    first ([batched-decode.md](batched-decode.md), P1).
+  - [ ] **the attended length:** a 256-token prompt replays Step(512), so at batch 32 attention reads ~1.8x the keys
+    and values its sequences hold (3.2 GB a step against ~1.8 GB). Finer buckets, or a kernel that streams keys and
+    values and stops at each sequence's length (Long context, below: the cap lifted, flash-decode). Its ceiling with
+    A2: attention ~11.6 -> ~4-5 ms of the 29 ms step (estimated, not measured).
 - [ ] **Prefill, end to end** (owner, 2026-11-21: bench prefill with decode). The bench reports end-to-end tokens/s.
   - [x] ~~the join~~ (48 copies of the batch cache and row scatters a sequence, ~80% of the time): each sequence's
     block written on the card (`SharedStateTraces::write_state_block`), BF16 copies as runs. The batch-32 prefill
@@ -275,8 +287,24 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 - [ ] **Gemma 4 E4B (Nemotron-3.5-Bolt) and MOSS-Image traced.**
 - [ ] **Long context** ([long-context.md](long-context.md)):
   - past 32K;
-  - `attention::fits` is L1-bound (head_dim 64: ~864 positions; GQA groups x dv/32 > 32 never fit);
-  - flash-decode, parked under the reference contract and to be revisited under the performance contract ([split-k-and-flash-decode.md](../proposals/split-k-and-flash-decode.md)).
+  - [ ] **the fused decode attention's length cap, lifted bit for bit** (2026-11-24, [long-context.md](long-context.md)
+    Part 3). `attention_rows` holds a head's whole working set in L1, so it stops at **1,344 positions** (head_dim 64,
+    BF16 keys and values; ~1,184 by the same sum in a capture's 800 KiB). Past it attention runs as the composition,
+    scores through GDDR: the 1.7B at batch 1 is 18.89 ms at 2K and 38.67 at 8K against 7.84 at 32 tokens. Of the
+    904 KB at the cap, **58% is the two score buffers and the mask**, FP32 tiles of which a decode head uses one row
+    of 32; keys and values (39%) are all gathered by the first block. A compact score row and streamed keys and
+    values leave the exact softmax ~4 bytes a position (32 KB a head at 8K). No contract change. GQA groups x dv/32 >
+    32 never fit (the row writes);
+  - [ ] **flash-decode, revisited under the performance contract** ([long-context.md](long-context.md) Part 2,
+    [split-k-and-flash-decode.md](../proposals/split-k-and-flash-decode.md)): a head's positions split over units,
+    each run an online softmax, then a combine. It is what uses idle units when items are fewer than units (batch 1:
+    32 heads on 120) and what takes programs that do not grow with length. Since its 2026-10-23 probe (19.7 us a
+    layer at 512 positions, below its stop rule): at batch 32, Step(512)'s attention is 484 us a layer at 277 GB/s,
+    11.6 ms of a 29 ms step (2026-11-24); tt-metal's decode SDPA splits by default. A bit-for-bit split, each run
+    continuing the last's unfolded sum and `pv` chain (`sfpu::reduce::continuation_roles`,
+    `matmul::matmul_items_reloading`), needs an in-op peer wait; the online-softmax split is the performance
+    contract's. Either way batch 1 and batched decode take the same split, so each sequence stays its batch-1 run.
+    The owner's decision; P0 (the composition's time at 2K and 8K, profiled) comes first and serves both items;
   - Qwen3.6/3.8 need DeltaNet with gated output, partial M-RoPE, MoE and 52/89 GB of weights.
 
 ## Burn backend and conformance

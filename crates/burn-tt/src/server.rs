@@ -612,6 +612,13 @@ pub trait Engine {
     fn has_pending_plan(&mut self) -> Result<bool, TtError> {
         Ok(false)
     }
+    /// Evict every unit's programs, those traces hold too, for a capture refused with
+    /// [`TtError::ProgramsScattered`] to be taken again (`Session::clear_unprotected_programs`).
+    fn clear_unprotected_programs(&mut self) -> Result<(), TtError> {
+        Err(TtError::unsupported(
+            "this engine keeps no program cache to clear",
+        ))
+    }
     /// Start capturing a trace that, with residency on, plans the next
     /// (`Session::begin_trace_plan_pass`); otherwise [`Engine::begin_trace`].
     fn begin_trace_plan_pass(&mut self) -> Result<(), TtError> {
@@ -4696,6 +4703,9 @@ impl Engine for KmdEngine {
     }
     fn has_pending_plan(&mut self) -> Result<bool, TtError> {
         Ok(self.session.has_pending_plan())
+    }
+    fn clear_unprotected_programs(&mut self) -> Result<(), TtError> {
+        Ok(self.session.clear_unprotected_programs()?)
     }
     fn run_trace(
         &mut self,

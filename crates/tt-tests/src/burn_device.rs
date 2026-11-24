@@ -747,6 +747,9 @@ fn sim_factory(
         fn has_pending_plan(&mut self) -> Result<bool, TtError> {
             Ok(self.session.has_pending_plan())
         }
+        fn clear_unprotected_programs(&mut self) -> Result<(), TtError> {
+            Ok(self.session.clear_unprotected_programs()?)
+        }
         fn run_trace(
             &mut self,
             trace: u64,

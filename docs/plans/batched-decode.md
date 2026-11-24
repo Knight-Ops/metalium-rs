@@ -225,8 +225,31 @@ Every sequence in flight needs its own cache ([sram-residency-and-multi-card-dec
         29.0 for the one job, the reads' 128 entries a job costing more than the kernel work saved. Deleted, with a
         failed-approaches row naming the one form left (whole-tile reads, programs from a row offset; ~0.6-0.8 ms at
         most);
-    - [ ] the attention kernel itself (4.85 ms, 202 us a layer: 1,024 items on 120 units, each item's seven blocks
-      one after the other with nothing of the next item's read ahead); after the two above, by their profile;
+    - [x] the attention kernel itself (4.85 ms, 202 us a layer: 1,024 items on 120 units, each item's seven blocks
+      one after the other with nothing of the next item's read ahead):
+      - *the meter (A0):* `silicon_probe_attention_rows::attention_rows_batched`, 178 / 225 / 556 us at `l` = 64 /
+        128 / 512, ~20 us an item past the first at 64, ~3 us a block an item; at 512, reads, `qk` and writes are 503
+        of 556 us;
+      - *build (A1):* a job of `G` heads (`attention::items_per_job`), each kernel over all `G` heads' tiles, each
+        head in its own slots, the mask read once a job; every unit `ceil(heads / units)` heads or one fewer, in the
+        same number of jobs (`attention::deal`); `G` = 1 at batch 1;
+      - *keep* only if the batch-32 step falls >= 3% (0.63 ms) and batch 1 moves < 0.5%; *prediction:* 60-90 us a
+        layer at `l` = 64, the step 20.9 -> ~18.2-19.5 ms;
+      - *outcome:* **18.96 / 23.26 / 28.96 ms** at 32 / 128 / 256-token prompts (two runs), against 20.91 / 24.84 /
+        34.02: -9.3 / -6.4 / -14.9%, kept; batch 1 unchanged; 106 us a layer at `l` = 64 (the prediction's low end
+        missed). Round robin over `ceil(1,024 / G)` jobs first lost 3.8% at 128-token prompts (12 heads on 16 units),
+        and equal jobs a unit then lost 6.5% at batch 8's 256-token prompts (4 heads on 8 units); the kept deal caps
+        a unit's heads. Batch 8 at 256-token prompts is still +2.0% (Results);
+    - [ ] **the deal measured in the capture:** which units hold the larger jobs moves the probe by ~5%, in opposite
+      directions at short and long context, unexplained (Results), and batch 8's 256-token prompts lose 0.40 ms
+      to A1 in the model (ABBA against `G` = 1, the same build) where the eager probe shows a 3 us gain. Measure
+      candidate deals, `G` = 1 among them, in the capture, as
+      `Session::measure_thin` does for products, with the capture's own `G` (the eager probe's arena holds more heads
+      a job at `l` <= 256);
+    - [ ] **A2, the next job's keys and values read ahead:** at `l` = 512 reads, `qk` and writes are 457 of 484 us,
+      and a unit reads job `j + 1` only after job `j`'s `pv` is packed. Bound it first: a probe that skips the
+      kernels and keeps the reads (the overlap's ceiling), then the design (job `j + 1`'s gather hung off an earlier
+      block of job `j`, in the arena's other half) and its prediction here before code;
   - [x] **the kill** (rule 1), judged 2026-11-21 after the products' `A`, the repacks and RMSNorm (owner,
     2026-11-21): **the batch-32 step is 20.9 ms against 15.4, so rule 1 is met.** Reproduced (rule 4): 20.88 and
     20.92 ms. The rule's sequel: the profile by op class (Results) names what scales per sequence, attention's
@@ -559,3 +582,42 @@ new tokens, host-timed medians of 9 prefills, both ways in one process:
 - **Batches 8 and 16** (`1795463246`): the prefill together is 55 / 97 / 215 ms at batch 8 and 92 / 187 / 457 ms at
   batch 16, at 32 / 128 / 256-token prompts, against 196 / 253 / 371 and 396 / 499 / 744 one at a time. End to end at
   32-token prompts: 484 tokens/s at batch 8 (426 before) and 856 at batch 16 (683).
+
+### P1: attention, several heads a job (2026-11-24, card 0)
+
+([log](../learnings/performance-log.md#w3-batched-decode-attention-several-heads-a-job-2026-11-24-card-0))
+
+**The design.** A job of `attention_rows` was one item, a (sequence, kv head), through seven blocks. It is now `G`
+items (`attention::items_per_job`), and each block's kernel runs over all `G` items' tiles:
+- each item has its own `q`, `k`, scores, statistics, `v` and output slots;
+- the mask's run of `nt` tiles is read once a job and cycled for each item;
+- the maximum's and the sum's `B` steps one slot an item (`sfpu::kernel::Layout::b_per`).
+
+Each item's tiles go through the same programs in the same order, so the result is the same bits (ADR 0005), and each
+sequence is still its batch-1 run. `G` is `ceil(items / units)`, capped by the data arena (800 KiB in a capture: 13 /
+8 / 4 / 2 at `l` = 64 / 128 / 256 / 512), a list's entries and each kernel's plan. It is 1 at batch 1.
+
+**The deal** (`attention::deal`): every unit runs `ceil(items / units)` items or one fewer, in the same number of jobs
+(`rounds = ceil(ceil(items / units) / G)`); the units with the extra item are spread over the grid, and each unit's
+job sizes are rotated so a round's larger jobs fall on different units.
+
+**The prediction against the measurement** (two runs each; the performance contract, card 0):
+
+| batch 32 | before | predicted | after (`1795502484` / `1795505252`) | change |
+|---|--:|--:|--:|--:|
+| attention a layer, `l` = 64 (eager probe) | 178 us | 60-90 | 106 | -41% |
+| decode step, 32-token prompts | 20.91 ms | 18.2-19.5 | **18.97 / 18.96** | -9.3% |
+| 128 | 24.84 | | **23.24 / 23.28** | -6.4% |
+| 256 | 34.02 | | **28.96 / 28.96** | -14.9% |
+
+Batch 16: -4.8 / -1.8 / -2.0%. Batch 8: -3.0 / -1.2% and **+2.0% at 256-token prompts** (19.63 -> 20.02 ms,
+`1795498691`; confirmed ABBA on one build, 19.60 / 19.63 against 20.02 / 20.01). Batch 1 is unchanged (`G` = 1, the plain order).
+
+- **What the builds taught:** with `ceil(1,024 / G)` jobs dealt round robin, Step(256)'s 256 jobs of 4 put 12 heads
+  on 16 units, and 128-token prompts lost 3.8% (25.78 ms). Equal jobs a unit fixed that, but equal jobs are not
+  equal heads: batch 8's Step(512) put 4 heads on 8 units, +6.5% at 256-token prompts. The kept deal caps a unit's
+  heads. Which units hold the larger jobs still moves the probe by ~5%, in opposite directions at short and long
+  context; that is unexplained, and the deal measured in the capture is the box above.
+- **Against tt-metal's 24.82 ms:** 1.31x ahead at 32-token prompts, 1.07x at 128, 0.86x at 256 (0.73x before).
+- **Left:** at `l` = 512 the op is its reads (A2, above). A capture refused for programs scattered between other
+  traces' is now taken again in a cleared cache (log).

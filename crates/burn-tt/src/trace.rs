@@ -309,14 +309,14 @@ impl TracedInference {
         key: u64,
         mut f: impl FnMut() -> (Vec<TtTensor>, Vec<(TtTensor, TtTensor)>),
     ) -> Result<(Self, Vec<server::OutputPayload>), TtError> {
-        match Self::capture_pass(inputs, state, &mut f, Pass::Cached(key)) {
+        match Self::capture_pass_packed(inputs, state, &mut f, Pass::Cached(key)) {
             Ok(Some(cached)) => return Ok(cached),
             Ok(None) => {}
             Err(e) => {
                 eprintln!("burn-tt: the cached residency plan was refused; planning again: {e}")
             }
         }
-        let (plain, first) = Self::capture_pass(inputs, state, &mut f, Pass::Planning)?
+        let (plain, first) = Self::capture_pass_packed(inputs, state, &mut f, Pass::Planning)?
             .expect("a plan pass always begins");
         if !server::run(plain.device, |e, _| e.has_pending_plan())? {
             return Ok((plain, first));
@@ -326,7 +326,7 @@ impl TracedInference {
         // once filled the program cache of a model on 12 tiles. A refused planned capture is
         // captured plainly again (`f` runs a third time, as it may run twice).
         drop(plain);
-        match Self::capture_pass(inputs, state, &mut f, Pass::Planned(key)) {
+        match Self::capture_pass_packed(inputs, state, &mut f, Pass::Planned(key)) {
             Ok(Some(planned)) => Ok(planned),
             refused => {
                 if let Err(e) = refused {
@@ -334,9 +334,38 @@ impl TracedInference {
                         "burn-tt: the residency-planned capture was refused; capturing plainly: {e}"
                     );
                 }
-                Ok(Self::capture_pass(inputs, state, &mut f, Pass::Plain)?
-                    .expect("a plain capture always begins"))
+                Ok(
+                    Self::capture_pass_packed(inputs, state, &mut f, Pass::Plain)?
+                        .expect("a plain capture always begins"),
+                )
             }
+        }
+    }
+
+    /// [`Self::capture_pass`], taken once more if refused because its programs lay scattered in a
+    /// unit's program cache ([`TtError::ProgramsScattered`]): every unit's cache cleared first,
+    /// so its programs pack from the base; the traces kept put theirs back when replayed. Seen
+    /// building the 1.7B's batch-32 traces: a chunk's capture beside four steps' refused a
+    /// 13 KB list with 95 KB free in runs of at most 11 KB (runs `1795456764`, `1795474286`).
+    fn capture_pass_packed(
+        inputs: &[&TtTensor],
+        state: &[&TtTensor],
+        f: &mut impl FnMut() -> (Vec<TtTensor>, Vec<(TtTensor, TtTensor)>),
+        pass: Pass,
+    ) -> Result<Option<(Self, Vec<server::OutputPayload>)>, TtError> {
+        match Self::capture_pass(inputs, state, &mut *f, pass) {
+            Err(TtError::ProgramsScattered { detail }) => {
+                eprintln!("burn-tt: {detail}; the program caches cleared, capturing again");
+                let device = inputs
+                    .first()
+                    .ok_or_else(|| {
+                        TtError::Device("a trace needs at least one input tensor".into())
+                    })?
+                    .device;
+                server::run(device, |e, _| e.clear_unprotected_programs())?;
+                Self::capture_pass(inputs, state, f, pass)
+            }
+            other => other,
         }
     }
 

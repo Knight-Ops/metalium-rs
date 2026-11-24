@@ -73,6 +73,11 @@ pub enum TraceError {
     /// A planned capture that is not its plan's (`Session::begin_trace_planned`): why. Nothing
     /// was kept; what its run wrote to the state is the plain trace's to restore.
     Planned(String),
+    /// A list's programs did not fit a unit's program cache, though its bytes did: the capture's
+    /// own programs lay scattered where other traces' had been (`why`). Nothing was kept; taken
+    /// again after `Session::clear_unprotected_programs`, its programs pack from
+    /// the cache's base.
+    ProgramsScattered(String),
     /// Captured op `op` (`label`, `what`) planned L1 up to `top` (0: its layout was not planned
     /// while captured, so its need is unknown), past the persistent region's base `base`
     /// (`Session::set_l1_region`).
@@ -112,6 +117,7 @@ impl core::fmt::Display for TraceError {
             ),
             TraceError::Empty => write!(f, "the capture ran no device work"),
             TraceError::Planned(why) => write!(f, "the planned capture is not its plan's: {why}"),
+            TraceError::ProgramsScattered(why) => f.write_str(why),
             TraceError::IntoRegion {
                 op,
                 label,
@@ -365,6 +371,8 @@ pub(crate) struct Capture {
     pub(crate) ops: Vec<OpRecord>,
     /// An op failed part-way through being captured: the first, named, with its error.
     pub(crate) failed: Option<String>,
+    /// That op's programs were refused for scattered room ([`TraceError::ProgramsScattered`]).
+    pub(crate) scattered: bool,
     /// The last weight-streaming product's barrier target (relative, as every captured target
     /// is) and each unit's stream length after it: a unit whose stream has not grown since ran
     /// nothing after it, so a list appended to it runs as soon as the product is done
@@ -678,6 +686,7 @@ mod tests {
                 })
                 .collect(),
             failed: None,
+            scattered: false,
             weight_anchor: None,
             weight_units: 0,
             unit_anchors: Vec::new(),

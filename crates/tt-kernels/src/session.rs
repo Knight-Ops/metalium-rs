@@ -1658,7 +1658,7 @@ fn place_programs<T: Transport>(
         }
     }
     let room = cache.room();
-    Err(PlaceError::Failed(TensorError::Shape(format!(
+    let why = format!(
         "a list's programs do not fit the program cache of the unit at {tile:?}: the list needs \
          {needed} bytes in {} programs; the capture in progress holds {} of its {} bytes, and \
          the largest run it leaves is {} bytes (traces hold {})",
@@ -1667,7 +1667,19 @@ fn place_programs<T: Transport>(
         room.region,
         room.largest,
         room.held
-    ))))
+    );
+    // The bytes fit, but not in one run: the capture's own programs went in between programs
+    // other traces held, evicted since. Taken again in a cache cleared of those, they pack.
+    Err(PlaceError::Failed(
+        if room.protected > 0 && needed <= room.region - room.protected {
+            TraceError::ProgramsScattered(format!(
+                "{why}: the capture's own programs lie scattered where other traces' were"
+            ))
+            .into()
+        } else {
+            TensorError::Shape(why)
+        },
+    ))
 }
 
 /// Why [`place_programs`] placed nothing.
@@ -5309,6 +5321,9 @@ impl<T: Transport> Session<T> {
         if let (Some(c), Some(starts)) = (self.capture.as_mut(), starts) {
             // Part of an op captured is no op a replay could run.
             if let Err(e) = &result {
+                if c.failed.is_none() {
+                    c.scattered = matches!(e, TensorError::Trace(TraceError::ProgramsScattered(_)));
+                }
                 c.failed.get_or_insert_with(|| format!("{what}: {e}"));
             }
             let planned = crate::l1::take_planned();
@@ -6299,6 +6314,7 @@ impl<T: Transport> Session<T> {
             freed: Vec::new(),
             ops: Vec::new(),
             failed: None,
+            scattered: false,
             weight_anchor: None,
             weight_units: 0,
             unit_anchors: Vec::new(),
@@ -6750,6 +6766,7 @@ impl<T: Transport> Session<T> {
             freed,
             mut ops,
             failed,
+            scattered,
             region_base,
             pool,
             ..
@@ -6856,6 +6873,14 @@ impl<T: Transport> Session<T> {
         }
         if let Some(why) = failed {
             give_back(self, freed);
+            if scattered {
+                return Err(TraceError::ProgramsScattered(format!(
+                    "an op failed during the trace capture ({why}): nothing was kept; taken again \
+                     once other traces' programs are evicted (`Session::clear_unprotected_programs`), \
+                     its programs pack"
+                ))
+                .into());
+            }
             return Err(TensorError::Shape(format!(
                 "an op failed during the trace capture ({why}): nothing was kept"
             )));
@@ -9481,8 +9506,10 @@ impl<T: Transport> Session<T> {
     ) -> Result<DramTensor, TensorError> {
         let [_, d, l, dv] = dims;
         let work = items.len() * (d / 32 + dv / 32) * l.div_ceil(32);
-        let jobs = items.len() * crate::attention::probe_runs(l);
-        let units = self.spread_for(work).min(jobs).max(1);
+        // A unit a head at most: past as many heads as units, a unit's heads are one job
+        // (`attention::items_per_job`), so its blocks run once for them all.
+        let heads = items.len() * crate::attention::probe_runs(l);
+        let units = self.spread_for(work).min(heads).max(1);
         let unpack_b = self.unpack_transposed_b;
         let twin = match place.out {
             [1, cols] => self.new_twin(1, cols, tensor::Elem::F32)?,
@@ -9503,10 +9530,14 @@ impl<T: Transport> Session<T> {
                 fidelity,
                 unpack_b,
                 twin.as_ref(),
+                units,
             )
         });
         let out = match work {
-            Ok(work) => self.execute_on(work, units, budget),
+            Ok(work) => {
+                let units = units.min(work.jobs.len());
+                self.execute_on(work, units, budget)
+            }
             Err(e) => Err(e),
         };
         self.keep_twin(&out, twin)?;
@@ -10927,6 +10958,23 @@ impl<T: Transport> Session<T> {
     /// [`Session::set_ttinsn`].
     pub fn ttinsn(&self) -> bool {
         self.ttinsn
+    }
+
+    /// Wait for everything queued, then evict from every unit's program cache all it holds, the
+    /// programs live traces hold too: each trace's replay puts its own back where it names them
+    /// (`ProgramCache::restore`). What a capture refused with [`TraceError::ProgramsScattered`]
+    /// is taken again after, so its programs pack from the cache's base. Refused while a capture
+    /// is open.
+    pub fn clear_unprotected_programs(&mut self) -> Result<(), TensorError> {
+        if self.capture.is_some() {
+            return Err(TraceError::Capturing.into());
+        }
+        self.sync()?;
+        for unit in &mut self.units {
+            unit.programs.unpin_all();
+            unit.programs.clear_unprotected();
+        }
+        Ok(())
     }
 
     /// A gate's tool, never for use: wait for everything queued, then forget every unit's program

@@ -257,6 +257,48 @@ fn attention_rows_are_the_composition_bit_for_bit() {
     });
 }
 
+/// **A unit's heads in one job** (`attention::items_per_job`, W3): with more heads than units,
+/// each kernel runs over every head of its job, each head in its own slots, the mask read once.
+/// On one unit (every head in as few jobs as L1 holds) and on three (a ragged deal), multi-head
+/// and grouped (four query rows a head, three position tiles a head, a column's `B` stepped an
+/// item and the mask's run read again by each), F32 and the batch's NaN-laden masked positions:
+/// bit for bit the composition, which reads no slot of another head's. Watched failing (ttsim,
+/// 5 sequences of 4 heads on one unit): the maximum's and the sum's `B` held at the job's first
+/// head, 1,152 of 1,280 outputs differ; a job's first two heads reading each other's keys, 256.
+#[test]
+fn a_unit_s_heads_in_one_job_are_each_head_s_own() {
+    for tiles in [1usize, 3] {
+        let config = Config {
+            tiles: Some(TileChoice::Count(tiles)),
+            ..Config::default()
+        };
+        with_device(config, |d| {
+            for (batch, shape, seed) in [
+                (5, [4, 4, 64, 64, 40], 61),
+                (3, [8, 2, 64, 96, 70], 67),
+                (2, [2, 2, 128, 128, 100], 71),
+            ] {
+                let b = batch_data(batch, shape, seed);
+                let c = batch_case(&d, &b, 0..batch);
+                let (fused, rows_jobs, composed_jobs) = run(&c, true);
+                assert_eq!(rows_jobs, 1, "{}: attention as one op", c.what);
+                assert_eq!(composed_jobs, 0, "{}: no composed part ran", c.what);
+                let (want, _, composed_off) = run(&c, false);
+                assert!(composed_off > 0, "{}: the composition ran", c.what);
+                let differing = fused.iter().zip(&want).filter(|(a, b)| a != b).count();
+                assert_eq!(
+                    differing,
+                    0,
+                    "{} on {tiles} units: {differing} of {} outputs differ from the composition",
+                    c.what,
+                    want.len()
+                );
+                println!("{} on {tiles} units: {} outputs equal", c.what, want.len());
+            }
+        });
+    }
+}
+
 #[test]
 fn positions_in_another_order_give_other_bits() {
     with_device(config(), |d| {
