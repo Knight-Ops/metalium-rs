@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [W3: A2 bounded, the next job's reads ahead](#w3-a2-bounded-the-next-jobs-reads-ahead-killed-before-building-2026-11-24-card-0) | 2026-11-24 | killed before building: at batch 32's Step(512) the reads alone are 456 of 482 us in a capture's arena (bound 26.4 us a layer, 0.63 ms a step, 2.2%); Step(256) and batch 8 2.2-2.6% (3.7% at batch 8's Step(256)). With every unit reading at once the keys and values move at ~294 GB/s, the slowest unit's reads 1.44x the mean's; a unit's reads and kernels alternate, but other units read meanwhile. Next: attention's read rate and the units' spread, then the attended length |
 | [W3: batched decode attention, several heads a job](#w3-batched-decode-attention-several-heads-a-job-2026-11-24-card-0) | 2026-11-24 | a job of `G` heads, each kernel over every head's tiles, bit for bit; every unit `ceil(heads / units)` heads or one fewer, in the same number of jobs. Batch-32 decode step **20.91 / 24.84 / 34.02 -> 18.96 / 23.26 / 28.96 ms** at 32 / 128 / 256-token prompts (1,687 tokens/s; 1.31x tt-metal at short context, 0.86x at 256); batch 16 -2 to -5%, batch 8 -1 to -3% but +2.0% at 256-token prompts. The probe at 1,024 items: 178 -> 106 us at `l` = 64, 556 -> 484 at 512, where reads are now most of it (A2 next). A capture refused for programs scattered between other traces' is taken again in a cleared cache |
 | [W3: several prompts in one prefill chunk](#w3-several-prompts-in-one-prefill-chunk-2026-11-23-card-0) | 2026-11-23 | a chunk of every prompt a replay (`[B, c]`), written into each sequence's block of the batch cache: batch 32 prefill 782.8 -> **171.7 ms** at 32-token prompts, 1,016 -> 410.5 at 128; end to end 976 -> **1,375** and 793 -> 1,037 tokens/s; 256-token prompts still one at a time (32 x 256 rows do not capture: programs past a unit's program cache); decode unchanged |
 | [W3: batched prefill and decode at long prompts, end to end](#w3-batched-prefill-and-decode-at-long-prompts-end-to-end-2026-11-21-card-0) | 2026-11-21 | end to end at batch 32 252 / 240 / 213 tokens/s at 32 / 128 / 256-token prompts (decoding 1,530 / 1,288 / 942): the prefill was ~80%, the join, now a block copy: **976 / 793 / 563 tokens/s**, the batch-32 prefill 6.82 -> 0.78 s. Of a sequence's prefill the chunk replay is 18.5 ms; the join (48 copies of the batch cache and row scatters) and its host jobs the rest, growing with the cache (1.87 s at 1,024 tokens, 4,096 positions, against 0.19 s). Batch 8 at 4,096 positions runs out of GDDR in the join |
@@ -456,6 +457,65 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## W3: A2 bounded, the next job's reads ahead: killed before building (2026-11-24, card 0)
+
+The batched-decode plan's box A2 (`docs/plans/batched-decode.md`, Results, "P1: A2 bounded"): at batch 32 a unit of
+the fused decode attention reads job `j + 1` only after job `j`'s kernels are packed (each block's gather waits for
+every earlier batch packed, `Release::Packed`, depth 1). Before any design, how much could reading ahead save?
+
+**The probe.** `silicon_probe_attention_rows::attention_rows_read_ahead_bound`: the 1.7B's batch-32 operands
+(`Batch32`, as `attention_rows_batched`), 1,024 and 256 items, `l` = 256 and 512, traced (`op_us`), each variant
+in turn:
+- the whole op (its replay checked bit for bit against the eager run, on the rows its items write);
+- reads and writes beside one small kernel (`attention::probe_stages(1 << 2)`, the maximum; `qk` may now be left
+  out, the reads going with the first kernel kept);
+- kernels and writes with no reads (`attention::probe_skip_gathers`, new; timing only);
+- the regions, batches and slot-reuse waits of each variant's eager run (`DataflowStats`).
+
+`TT_ATTENTION_ARENA=capture` plans the traced ops under a 96 KiB residency region (`Session::set_l1_region`), so
+`G` is a model capture's (2 at `l` = 512, 4 at 256). `TT_ATTENTION_PIPELINE=1` in a `--profile` build meters each
+variant in the pipeline detail; the meter the performance-contract probe printed is now shared
+(`tt_tests::pipeline_meter`).
+
+Tree `b642b83` + the probe, release, card 0, the performance contract's operands (BF16 keys and values, HiFi4):
+
+| us a layer (eager `1795536139` / capture `1795536146`) | whole | reads alone | kernels alone | bound |
+|---|--:|--:|--:|--:|
+| batch 32, `l` 512, eager | 488.5 | 455.9 | 290.1 | 32.6 |
+| batch 32, `l` 512, capture | 482.5 | 456.1 | 288.9 | **26.4** |
+| batch 32, `l` 256, eager | 243.8 | 223.6 | 146.4 | 20.2 |
+| batch 32, `l` 256, capture | 249.1 | 227.6 | 155.9 | **21.5** |
+| batch 8, `l` 512, eager | 156.7 | 136.5 | 99.5 | 20.2 |
+| batch 8, `l` 512, capture | 157.0 | 135.3 | 98.6 | **21.8** |
+| batch 8, `l` 256, eager | 85.8 | 59.9 | 53.4 | 25.9 |
+| batch 8, `l` 256, capture | 85.6 | 59.1 | 53.9 | **26.5** |
+
+- **The bound against the steps** (x 24 layers): batch 32 at 256-token prompts (Step(512)) 0.63 ms of 28.96 (2.2%),
+  at 128 (Step(256)) 0.52 of 23.26 (2.2%); batch 8 0.52 of 20.02 (2.6%) and 0.64 of 17.04 (3.7%).
+- **The kill fired** (fixed before the run, the plan's A2 box): at batch 32's Step(512) the reads alone are within 36
+  us of the whole op. Not built; the design would also have cut `G` (1 against 2 at `l` = 512 with two input sets).
+- **Every variant runs one region a unit** (120 regions), so no job waits for the previous job's writes either: the
+  exploration's reading that a job's large gather starts a new region did not hold.
+
+**The pipeline detail** (`1795536198`, the capture's arena, `l` = 512, us):
+
+| 1,024 items | batches | work | issue | starve | kernel | out_wait |
+|---|--:|--:|--:|--:|--:|--:|
+| whole op, mean unit | 35 | 461 | 173 | 197 | 245 | 20 |
+| whole op, slowest unit | 35 | 508 | 207 | 232 | 258 | 20 |
+| reads alone, mean unit | 5 | 338 | 294 | 310 | 15 | 11 |
+| reads alone, slowest unit | 5 | 475 | **422** | 446 | 15 | 11 |
+| kernels alone, mean unit | 35 | 293 | 2 | 22 | 252 | 20 |
+
+- In the whole op a unit's reads (173 us issuing) and its kernels (245) alternate, T0 starved while B reads. But the
+  card's reads are not idle meanwhile: other units read while one computes, and the reads alone, every unit at once,
+  take 456 us, the whole op's time less 26.
+- **The reads' rate is the bound:** 134 MB of keys and values a layer at ~294 GB/s, against the ~470 GB/s the products
+  stream; and the units are uneven, the slowest issuing for 422 us against the mean's 294 (1.44x).
+- Each head's keys and values lie on two of the eight channels: the cache is `[B max_len, 2,048]` interleaved by
+  tile, tile `(i, j)` on channel `j % 8` (64 tile columns). Whether that, or the units' NoC distance, makes the slow
+  units is not measured; it is the roadmap's next attention box.
 
 ## W3: batched decode attention, several heads a job (2026-11-24, card 0)
 

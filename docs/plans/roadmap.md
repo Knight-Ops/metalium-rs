@@ -165,8 +165,12 @@ The plan is [batched-decode.md](batched-decode.md) (promoted 2026-11-19): its de
     achievements);
   - [ ] **the deal measured in the capture:** which units hold the larger jobs moves attention ~5%, unexplained
     ([batched-decode.md](batched-decode.md), P1);
-  - [ ] **A2:** at `l` = 512 the op is its reads (457 of 484 us); read the next job's keys and values ahead, bounded
-    first ([batched-decode.md](batched-decode.md), P1).
+  - ~~A2, the next job's keys and values read ahead~~: killed at its bound, not built (2026-11-24,
+    failed-approaches): the reads alone are within 26 us of the whole op at Step(512) (456 of 482 us, 0.63 ms a
+    step, 2.2%). With every unit reading at once they run at ~294 GB/s, the slowest unit's 1.44x the mean's;
+  - [ ] **attention's read rate:** 294 GB/s for its keys and values against the ~470 the products stream, and units
+    1.44x apart (each head's keys and values on two of eight channels, `j % 8`). Meter which units are slow and why
+    (channels, NoC distance) before any fix ([batched-decode.md](batched-decode.md), "P1: A2 bounded").
   - [ ] **the attended length:** a 256-token prompt replays Step(512), so at batch 32 attention reads ~1.8x the keys
     and values its sequences hold (3.2 GB a step against ~1.8 GB). Finer buckets, or a kernel that streams keys and
     values and stops at each sequence's length (Long context, below: the cap lifted, flash-decode). Its ceiling with

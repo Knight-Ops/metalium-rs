@@ -246,10 +246,36 @@ Every sequence in flight needs its own cache ([sram-residency-and-multi-card-dec
       candidate deals, `G` = 1 among them, in the capture, as
       `Session::measure_thin` does for products, with the capture's own `G` (the eager probe's arena holds more heads
       a job at `l` <= 256);
-    - [ ] **A2, the next job's keys and values read ahead:** at `l` = 512 reads, `qk` and writes are 457 of 484 us,
+    - [x] **A2, the next job's keys and values read ahead: killed at its bound** (2026-11-24, Results, "P1: A2
+      bounded"; not built). The reads alone are within 26 us of the whole op at batch 32's Step(512) (456 of 482
+      us in a capture's arena, a step bound of 0.63 ms, 2.2%); every bound measured is 2.2-2.6% of its step. The
+      reads are the op: with every unit reading at once they run at ~294 GB/s, the slowest unit's 1.44x the mean's.
+      The box as it was: at `l` = 512 reads, `qk` and writes are 457 of 484 us,
       and a unit reads job `j + 1` only after job `j`'s `pv` is packed. Bound it first: a probe that skips the
       kernels and keeps the reads (the overlap's ceiling), then the design (job `j + 1`'s gather hung off an earlier
       block of job `j`, in the arena's other half) and its prediction here before code;
+      - *what holds the next job back today:* a unit's jobs are one queue of depth-1 blocks
+        (`Session::execution_groups`, attention's kernels `half: None`); each block's gather waits for every earlier
+        batch packed (`RELEASED`, `Release::Packed`) and its capacity-1 reserve, and a job whose gather starts a new
+        region (most do: up to 240 entries against a list's 512) also waits for NC to finish the previous region's
+        writes (`finish_pair`). Nothing of job `j + 1` is read while job `j` computes or writes;
+      - *the meter (P0, fixed 2026-11-24 before the run):* `silicon_probe_attention_rows::attention_rows_read_ahead_bound`,
+        1,024 and 256 items (batch 32 and 8) at `l` = 256 and 512, in the eager arena and a capture's
+        (`TT_ATTENTION_ARENA=capture`, so `G` is the model's): the whole op; the reads and writes beside one small
+        kernel (`probe_stages`, the maximum alone); the kernels and writes with no reads (`probe_skip_gathers`); the
+        regions and batches a unit runs; the pipeline detail with `TT_ATTENTION_PIPELINE=1` in a `--profile` build;
+      - *the bound:* whole less the larger of reads and kernels, a layer, times 24 layers at Step(512) (256-token
+        prompts) and Step(256) (128-token prompts);
+      - *build* only if the bound at batch 32's Step(512) in the capture's arena is >= 3% of the 28.96 ms step
+        (0.87 ms, ~36 us a layer); *kill* if the reads alone are within 36 us of the whole op (the reads are the
+        op: what bounds them is recorded, and the lever moves to the attended length below);
+      - *the design, if built:* `q`, `k` and `v` in two sets, the scores, statistics and output shared, the mask
+        read once a unit; job `j + 1`'s keys and values gathered as a busy prefetch (`record::GATHER_PREFETCH`, B's
+        `pump` issuing them in its waits) from job `j`'s first list, drained by a `WAIT_PREFETCH` in job `j + 1`'s.
+        Its `G` is smaller (1 at `l` = 512 in a capture against 2; 3 at 256 against 4): the trade is priced from
+        the one-head-a-job rows before code;
+      - *outcome:* the kill fired (Results); the design was not built. The probe hooks stay
+        (`probe_skip_gathers`, `probe_stages` without `qk`, `tt_tests::pipeline_meter`);
   - [x] **the kill** (rule 1), judged 2026-11-21 after the products' `A`, the repacks and RMSNorm (owner,
     2026-11-21): **the batch-32 step is 20.9 ms against 15.4, so rule 1 is met.** Reproduced (rule 4): 20.88 and
     20.92 ms. The rule's sequel: the profile by op class (Results) names what scales per sequence, attention's
@@ -621,3 +647,36 @@ Batch 16: -4.8 / -1.8 / -2.0%. Batch 8: -3.0 / -1.2% and **+2.0% at 256-token pr
 - **Against tt-metal's 24.82 ms:** 1.31x ahead at 32-token prompts, 1.07x at 128, 0.86x at 256 (0.73x before).
 - **Left:** at `l` = 512 the op is its reads (A2, above). A capture refused for programs scattered between other
   traces' is now taken again in a cleared cache (log).
+
+### P1: A2 bounded, the next job's reads ahead (2026-11-24, card 0)
+
+([log](../learnings/performance-log.md#w3-a2-bounded-the-next-jobs-reads-ahead-killed-before-building-2026-11-24-card-0))
+
+**The bound** (`silicon_probe_attention_rows::attention_rows_read_ahead_bound`, the performance contract's operands,
+`G` as each arena gives it; runs `1795536139` eager, `1795536146` a capture's arena):
+
+| capture arena, us a layer | whole | reads alone | kernels alone | bound | x 24 against the step |
+|---|--:|--:|--:|--:|--:|
+| batch 32, `l` 512 (256-token prompts) | 482.5 | 456.1 | 288.9 | 26.4 | 0.63 ms, 2.2% of 28.96 |
+| batch 32, `l` 256 (128-token prompts) | 249.1 | 227.6 | 155.9 | 21.5 | 0.52 ms, 2.2% of 23.26 |
+| batch 8, `l` 512 | 157.0 | 135.3 | 98.6 | 21.8 | 0.52 ms, 2.6% of 20.02 |
+| batch 8, `l` 256 | 85.6 | 59.1 | 53.9 | 26.5 | 0.64 ms, 3.7% of 17.04 |
+
+"Reads alone" keeps the reads and writes beside one small kernel (the maximum); "kernels alone" keeps the kernels
+and writes and reads nothing. The eager arena gives the same picture (32.6 / 20.2 / 20.2 / 25.9 us). **The kill
+fired:** at batch 32's Step(512) the reads alone are within 36 us of the whole op. Batch 8's Step(256) clears 3% of
+its step alone (0.64 ms), but batch 32, the parity workload, does not, and the design would cost `G` (1 against 2 at
+`l` = 512 in a capture). Not built.
+
+**Why: the reads are the op, and the units already take turns at them.** The pipeline detail (`1795536198`, a
+`--profile` build, the capture's arena, `l` = 512, 1,024 items):
+- whole op: the mean unit issues reads for 173 us, waits on them (T0 starved) for 197, and runs kernels for 245. Per
+  unit, reads and kernels alternate, but while one unit computes the others read;
+- reads alone, every unit at once: the mean unit issues for 294 us and the slowest for **422**, so the card moves
+  134 MB a layer at ~294 GB/s, and the slowest unit sets the op;
+- one region a unit in every variant (`DataflowStats`): no job waits for the previous job's writes.
+
+**What this leaves for attention at long prompts:** the read rate itself (294 GB/s here, against the ~470 GB/s the
+products stream) and the 1.44x spread between units' reads (each head's keys and values lie on two of the eight
+channels, tile `(i, j)` on channel `j % 8`; whether that or the NoC distance makes the slow units is not measured),
+and the attended length (the box after A2).

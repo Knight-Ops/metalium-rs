@@ -210,24 +210,22 @@ fn attention_rows_kernel_by_kernel() {
     }
 }
 
-/// A batch-32 decode step's attention (W3, `docs/plans/batched-decode.md`): 32 sequences of 32 heads
-/// of `head_dim` 64, 1,024 items, the queries as RoPE leaves them (sequence `b` on row `b`, head `h`
-/// at column `h d`) and the context where they lay (`Placement`), the keys and values each
-/// sequence's block of a BF16 `[32 x 512, 2048]` cache, as `traced_batched_generation` runs it. At
-/// each length bucket: the whole op, each kernel left out, the reads with `qk` alone; then a unit's
-/// items against its time (120 / 480 / 1,024 items on every unit: 1 / 4 / ~9 a unit), which splits
-/// what an item costs from what a unit's op costs once.
-#[test]
-#[ignore = "benchmark"]
-fn attention_rows_batched() {
-    use tt_kernels::attention::Placement;
-    use tt_kernels::tensor::Pad;
-    let card = device_index();
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(card, tt_firmware_images::ROLES, TileChoice::All)
-            .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+/// The 1.7B's batch-32 decode attention operands (`attention_rows_batched`): 32 sequences of 32
+/// heads of `head_dim` 64, the queries as RoPE leaves them, the keys and values each sequence's
+/// block of a BF16 `[32 x 512, 2048]` cache, the context where the queries lay.
+struct Batch32 {
+    d: usize,
+    q: DramTensor,
+    k: DramTensor,
+    v: DramTensor,
+    place: tt_kernels::attention::Placement,
+    all: Vec<Item>,
+}
+
+impl Batch32 {
+    fn upload(s: &mut Card) -> Self {
+        use tt_kernels::attention::Placement;
+        use tt_kernels::tensor::Pad;
         let (batch, heads, d, max_len) = (32usize, 32usize, 64usize, 512usize);
         let width = heads * d;
         let q = s.upload(&floats(1, batch * width), batch, width).unwrap();
@@ -243,8 +241,8 @@ fn attention_rows_batched() {
             s.free(wide).unwrap();
             DramTensor::from_bf16(narrow, Pad::Zero)
         };
-        let k = bf16(&mut s, 2);
-        let v = bf16(&mut s, 3);
+        let k = bf16(s, 2);
+        let v = bf16(s, 3);
         let place = Placement {
             q_step: [1, 0],
             o_step: [1, 0],
@@ -261,6 +259,41 @@ fn attention_rows_batched() {
                 }
             })
             .collect();
+        Batch32 {
+            d,
+            q,
+            k,
+            v,
+            place,
+            all,
+        }
+    }
+}
+
+/// A batch-32 decode step's attention (W3, `docs/plans/batched-decode.md`): 32 sequences of 32 heads
+/// of `head_dim` 64, 1,024 items, the queries as RoPE leaves them (sequence `b` on row `b`, head `h`
+/// at column `h d`) and the context where they lay (`Placement`), the keys and values each
+/// sequence's block of a BF16 `[32 x 512, 2048]` cache, as `traced_batched_generation` runs it. At
+/// each length bucket: the whole op, each kernel left out, the reads with `qk` alone; then a unit's
+/// items against its time (120 / 480 / 1,024 items on every unit: 1 / 4 / ~9 a unit), which splits
+/// what an item costs from what a unit's op costs once.
+#[test]
+#[ignore = "benchmark"]
+fn attention_rows_batched() {
+    let card = device_index();
+    if let Err(e) = fork_scope(|| {
+        let mut s = Session::open_card(card, tt_firmware_images::ROLES, TileChoice::All)
+            .unwrap_or_else(|e| panic!("{e}"));
+        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+            .unwrap();
+        let Batch32 {
+            d,
+            q,
+            k,
+            v,
+            place,
+            all,
+        } = Batch32::upload(&mut s);
         for l in [64usize, 128, 256, 512] {
             let later: Vec<u32> = (0..l).map(|p| u32::from(p + 1 == l)).collect();
             let mask = s.upload_bits(&later, 1, l, Elem::Bool).unwrap();
@@ -331,6 +364,149 @@ fn attention_rows_batched() {
                 }
             }
             tt_kernels::attention::probe_heads_a_job(0);
+            s.free(mask).unwrap();
+        }
+        for t in [q, k, v] {
+            s.free(t).unwrap();
+        }
+    }) {
+        panic!("{e}");
+    }
+}
+
+/// A2's bound (`docs/plans/batched-decode.md`, P1): how much of the batched op a unit could save by
+/// reading its next job's keys and values while its current job's kernels run. For batch 32's and
+/// batch 8's items (1,024 and 256) at each length (`TT_ATTENTION_LENGTHS`, default `256,512`):
+/// - the whole op;
+/// - its reads and writes beside one small kernel (the maximum; `probe_stages`): what the reads
+///   alone take;
+/// - its kernels and writes with no reads (`probe_skip_gathers`): what the kernels alone take;
+/// - the regions (packets) and batches a unit runs (`DataflowStats`), which say how often a job
+///   waits for the previous one's writes as well as its kernels.
+///
+/// The overlap's ceiling is the whole op less the larger of the two. `TT_ATTENTION_ARENA=capture`
+/// plans every traced op in a model capture's arena (96 KiB kept for a residency region), so its
+/// heads a job are the model's. `TT_ATTENTION_PIPELINE=1` (a `--profile` build) also meters each
+/// variant in the profile mode's pipeline detail (`tt_tests::pipeline_meter`).
+#[test]
+#[ignore = "benchmark"]
+fn attention_rows_read_ahead_bound() {
+    use tt_kernels::attention::{probe_skip_gathers, probe_stages};
+    let card = device_index();
+    let lengths: Vec<usize> = std::env::var("TT_ATTENTION_LENGTHS").map_or(vec![256, 512], |v| {
+        v.split(',').map(|x| x.trim().parse().unwrap()).collect()
+    });
+    let capture_arena = std::env::var("TT_ATTENTION_ARENA").is_ok_and(|v| v == "capture");
+    let metered = std::env::var("TT_ATTENTION_PIPELINE").is_ok_and(|v| v == "1");
+    if let Err(e) = fork_scope(|| {
+        let mut s = Session::open_card(card, tt_firmware_images::ROLES, TileChoice::All)
+            .unwrap_or_else(|e| panic!("{e}"));
+        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+            .unwrap();
+        let Batch32 {
+            d,
+            q,
+            k,
+            v,
+            place,
+            all,
+        } = Batch32::upload(&mut s);
+        if capture_arena {
+            s.set_l1_region(96 * 1024);
+        }
+        let arena = if capture_arena {
+            "capture arena"
+        } else {
+            "eager arena"
+        };
+        for &l in &lengths {
+            let later: Vec<u32> = (0..l).map(|p| u32::from(p + 1 == l)).collect();
+            let mask = s.upload_bits(&later, 1, l, Elem::Bool).unwrap();
+            let op = |s: &mut Card, items: &[Item]| {
+                s.attention_rows(
+                    &q,
+                    &k,
+                    &v,
+                    &mask,
+                    items,
+                    place,
+                    [1, d, l, d],
+                    0.125,
+                    SrcRoute::Tf32FromFp32,
+                    Fidelity::HiFi4,
+                    BUDGET,
+                )
+                .unwrap()
+            };
+            for n in [1024usize, 256] {
+                let items = &all[..n];
+                let kv_mb = (n * 2 * l * d * 2) as f64 / 1e6;
+                // The replay keeps the eager op's bits (the variants below do not: timing only).
+                let eager = op(&mut s, items);
+                let want = s.download(&eager).unwrap();
+                s.free(eager).unwrap();
+                let (whole, out) = op_us(&mut s, |s| op(s, items));
+                let got = s.download(&out).unwrap();
+                s.free(out).unwrap();
+                // Only the items' sequences' rows are written (32 heads a sequence); the rest of
+                // the `[32, 2048]` result is undefined.
+                let written = n / 32 * 32 * d;
+                assert_eq!(
+                    got[..written]
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .collect::<Vec<_>>(),
+                    want[..written]
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .collect::<Vec<_>>(),
+                    "l {l}, {n} items: the replay is the eager op"
+                );
+                let variants: [(&str, u32, bool); 3] = [
+                    ("whole op", u32::MAX, false),
+                    ("reads and writes, the maximum alone", 1 << 2, false),
+                    ("kernels and writes, no reads", u32::MAX, true),
+                ];
+                let mut times = [0.0f64; 3];
+                for (t, &(name, stages, skip)) in times.iter_mut().zip(&variants) {
+                    probe_stages(stages);
+                    probe_skip_gathers(skip);
+                    let before = s.dataflow_stats().clone();
+                    let out = op(&mut s, items);
+                    s.free(out).unwrap();
+                    let after = s.dataflow_stats().clone();
+                    let (us, out) = op_us(&mut s, |s| op(s, items));
+                    s.free(out).unwrap();
+                    *t = us;
+                    println!(
+                        "MEASURE attention-ahead l {l} {n} items {arena}: {name} {us:.1} us \
+                         ({:.0} GB/s of keys and values); eager: {} regions, {} batches, {} pack \
+                         waits, {} release waits",
+                        kv_mb * 1e3 / us,
+                        after.regions - before.regions,
+                        after.batches - before.batches,
+                        after.pack_waits - before.pack_waits,
+                        after.release_waits - before.release_waits,
+                    );
+                    if metered {
+                        tt_tests::pipeline_meter::pipeline(
+                            &mut s,
+                            &format!("attention l {l} {n} items {arena} {name}"),
+                            &[],
+                            |s| op(s, items),
+                        );
+                    }
+                }
+                probe_stages(u32::MAX);
+                probe_skip_gathers(false);
+                let [whole_t, reads, kernels] = times;
+                println!(
+                    "MEASURE attention-ahead l {l} {n} items {arena}: bound {:.1} us a layer \
+                     (whole {whole_t:.1}, reads {reads:.1}, kernels {kernels:.1}; the first \
+                     replay of the whole op {whole:.1})",
+                    whole_t - reads.max(kernels),
+                );
+            }
             s.free(mask).unwrap();
         }
         for t in [q, k, v] {

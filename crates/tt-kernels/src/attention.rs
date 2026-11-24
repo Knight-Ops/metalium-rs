@@ -101,10 +101,26 @@ static PROBE_STAGES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 
 /// Run only the kernels whose bit is set in `mask` (`qk`, scale and mask, maximum, `SUB_EXP`,
 /// sum, `DIV`, `pv`: bits 0-6), the reads and writes kept, so a probe can time each: the result
-/// is then wrong. Kernel 0 always runs. For `silicon_probe_attention_rows` only.
+/// is then wrong. The job's reads go with the first kernel kept and its writes with the last, so
+/// `qk` may be left out too (the reads alone beside one small kernel); a mask with none of the
+/// seven keeps `qk`. For `silicon_probe_attention_rows` only.
 #[doc(hidden)]
 pub fn probe_stages(mask: u32) {
-    PROBE_STAGES.store(mask | 1, std::sync::atomic::Ordering::SeqCst);
+    let mask = if mask & 0x7f == 0 { mask | 1 } else { mask };
+    PROBE_STAGES.store(mask, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether every job's reads are left out ([`probe_skip_gathers`]).
+static PROBE_SKIP_GATHERS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Leave out every job's reads (its query rows, keys, mask and values), its kernels and writes
+/// kept, so a probe can time what the reads leave: the kernels run on whatever the slots hold and
+/// **the result is wrong**. For `silicon_probe_attention_rows` only (A2's bound,
+/// `docs/plans/batched-decode.md`).
+#[doc(hidden)]
+pub fn probe_skip_gathers(on: bool) {
+    PROBE_SKIP_GATHERS.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Whether each head's positions run as two halves on two units ([`probe_split`]).
@@ -816,6 +832,9 @@ pub fn attention_rows(
                 rmask.encode()[1],
             ]);
             gather.extend(values);
+            if PROBE_SKIP_GATHERS.load(std::sync::atomic::Ordering::Relaxed) {
+                gather.clear();
+            }
             let stages = PROBE_STAGES.load(std::sync::atomic::Ordering::Relaxed);
             let steps: Vec<&Step> = steps
                 .iter()
