@@ -294,6 +294,20 @@ bytes      = 249521372
 sha256     = "c3bdf94dc67ec69b30ea9fe1fa8340085679cae64d019f7c7e4a9921f1a7f17a"
 on_request = true
 
+# Inkling 2 Mini (Thinking Machines, Apache 2.0): a 24-layer looped mixture-of-experts decoder
+# (`tt_models::inkling`) whose middle 12 layers run three times. Experts are NVFP4 (layers 0-19) and
+# MXFP8 (20-23), dequantised exactly on load; the rest is BF16 and F32. The vision tower shares the
+# file and is not read; the DSpark draft (`mtp.safetensors`) is not pinned. Fetched only by
+# `--model inkling-2-mini` (`on_request`): 19.5 GB.
+[[weights.files]]
+model      = "inkling-2-mini"
+repo       = "thinkingmachines/Inkling-2-Mini"
+revision   = "c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
+file       = "model-00001-of-00001.safetensors"
+bytes      = 19526019168
+sha256     = "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1"
+on_request = true
+
 # The ladder's test inputs: natural photographs, so a top-1 comparison between burn-tt and
 # burn-flex is between real classes and not between near-tied logits of noise. Fetched with the
 # weights (`cargo xtask fetch-weights --model images`) into vendor/weights/images/. COCO val2017

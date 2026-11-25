@@ -253,6 +253,17 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
   - The trace build: 644-1,487 s, host-bound, cause not found.
   - Chunked (WY) prefill: 3.7 s for 256 tokens today. Profiled 2026-11-16 (same log): a 16-token chunk is 216 ms, 58% of it the token-at-a-time recurrence's 3,457 small products and 43 ms barriers; the weight products are 24.5 ms. Bound: 2.4x at chunks of 16 with the recurrence gone, more once chunks can grow past 16.
 - [ ] **Gemma 4 E4B (Nemotron-3.5-Bolt) and MOSS-Image traced.**
+- [ ] **Inkling 2 Mini** ([inkling-2-mini.md](inkling-2-mini.md)), a parallel lane on card 1: a looped
+  mixture-of-experts decoder (24 layers, the middle 12 three times; 128 experts, top 8; NVFP4/MXFP8
+  experts). Correct on burn-flex, then on the card with a dense MoE (every expert computed, unrouted
+  ones weighted zero), measured by op class.
+- [ ] **Mixture of experts, generic** (Inkling 2 Mini first; Qwen3.6/3.8 need it too). Today a MoE
+  model can run only densely: every expert's weights read a token. Next, in order:
+  - device-selected expert reads: a product's `B` read at expert offsets a routing result on the card
+    names, inside a trace, bounds-checked as `SELECT_ROWS` is (`tt_isa::dm::record`, the mover, B's
+    code room: coordinate with W2/W3);
+  - one top-k op on the grid for routing and sampling (W4);
+  - expert parallelism over two cards (W10), after F2's hop latency.
 - [ ] **Long context** ([long-context.md](long-context.md)):
   - past 32K;
   - `attention::fits` is L1-bound (head_dim 64: ~864 positions; GQA groups x dv/32 > 32 never fit);

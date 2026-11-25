@@ -26,6 +26,12 @@ tt-isa.workspace = true
 # (`xtask/src/ship.rs`), so Flex never reaches a shipped dependency graph.
 burn-flex.workspace = true
 
+# Inkling 2 Mini's experts stay packed in the memory-mapped checkpoint (98 GB as F32) and are
+# dequantised when routed to (`inkling::ExpertBank`); rayon dequantises a layer's experts at once.
+memmap2 = "0.9"
+safetensors = "0.7"
+rayon = "1.12"
+
 # Decodes the pinned JPEG test inputs (`cargo xtask fetch-weights` also fetches them). Dev-only
 # like the rest of the crate; the workspace's `image` carries no codecs, so this adds one.
 [dependencies.image]

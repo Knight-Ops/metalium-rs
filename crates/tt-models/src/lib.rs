@@ -5,6 +5,7 @@
 pub mod gemma4;
 pub mod generate;
 pub mod image_input;
+pub mod inkling;
 pub mod kv_cache;
 pub mod llama;
 pub mod load;
