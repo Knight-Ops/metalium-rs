@@ -296,6 +296,11 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
   - per-element `gather`;
   - `deform_conv2d`'s corner gathers (2^24 refusal).
 - [ ] **Separable `interpolate`** (measure on a real model first); F16 `interpolate` is refused.
+- [ ] **Elementwise ops between a head-split view and a plain tensor of the same shape but another
+  stored layout are refused** (found by Inkling 2 Mini, 2026-11-25): `q.reshape([1, t, heads, hd]) *
+  scale.reshape([1, 1, heads, hd])` fails inside `float_mul`'s `view_op` as an unsupported reshape
+  (`[1, 1, 4, 16] -> [1, 64]`); worked around in `tt_models::inkling` by scaling before the split.
+  Teach `view_op` to read the plain operand at the view's strides, or to materialise one.
 - [ ] **B7 batched readback** (`download_many`, batched `tr_execute`).
 - [ ] **The profile mode:**
   - prefill chunks replay too few times to be covered whole (32-46%);

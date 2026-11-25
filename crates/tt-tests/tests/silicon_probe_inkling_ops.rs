@@ -227,3 +227,59 @@ silicon!(softmax_few, {
     }
     probe("softmax_few", &[[1, 1, 3, 5]], f::<Flex>, f::<TtBackend>);
 });
+
+// A row narrowed out of a `[1, 4, 64]` table at an offset that is not a tile's, broadcast over
+// three rows: a convolution's tap times a prompt's inputs.
+silicon!(narrowed_row_broadcast, {
+    fn f<B: Backend>(x: &[Tensor<B, 3>]) -> Tensor<B, 3> {
+        x[0].clone() * x[1].clone().narrow(1, 2, 1)
+    }
+    probe(
+        "narrowed_row_broadcast",
+        &[[1, 3, 64], [1, 4, 64]],
+        f::<Flex>,
+        f::<TtBackend>,
+    );
+});
+
+// The same with the narrowed slice of a matrix taken along its rows, as many rows as the left.
+silicon!(narrowed_rows_times_row, {
+    fn f<B: Backend>(x: &[Tensor<B, 3>]) -> Tensor<B, 3> {
+        x[0].clone().narrow(1, 1, 3) * x[1].clone().narrow(1, 2, 1)
+    }
+    probe(
+        "narrowed_rows_times_row",
+        &[[1, 6, 64], [1, 4, 64]],
+        f::<Flex>,
+        f::<TtBackend>,
+    );
+});
+
+// GDDR free before and after storing an F32 matrix of an expert chunk's shape in BFP4 and
+// dropping the F32 one: does the store give the F32 bytes back? Printed, then checked loosely.
+silicon!(bfp_store_gives_back_its_source, {
+    use burn_tt::storage::{StorageFormat, TensorStorageExt};
+    with_device(Config::default(), |d| {
+        let free = || burn_tt::gddr_free_bytes(d).unwrap();
+        let before = free();
+        let mut kept = Vec::new();
+        for i in 0..4 {
+            let t = Tensor::<TtBackend, 2>::zeros([2304, 36864], &d);
+            let stored = t.with_storage(StorageFormat::Bfp4);
+            let _ = stored.clone().slice([0..1, 0..32]).into_data();
+            kept.push(stored);
+            eprintln!(
+                "after {} stored: free (fullest channel, all) {:?}",
+                i + 1,
+                free()
+            );
+        }
+        let after = free();
+        eprintln!(
+            "before {before:?}, after {after:?}: {} MB each",
+            (before.1 - after.1) / 4 / 1_000_000
+        );
+        drop(kept);
+        eprintln!("dropped: {:?}", free());
+    });
+});

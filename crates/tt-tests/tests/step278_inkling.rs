@@ -1,0 +1,431 @@
+//! Inkling 2 Mini, a looped mixture-of-experts decoder (`tt_models::inkling`), on burn-tt against
+//! burn-flex. The plan is `docs/plans/inkling-2-mini.md`.
+//!
+//! burn-flex is the oracle: `tt-models`' `inkling_host` holds the pretrained model there to
+//! HuggingFace `transformers` (identical top-10, logits within 2.7e-5, the reference's greedy
+//! tokens). On the card the experts are dense matrices, every expert computed and the unrouted ones
+//! weighted zero (`moe_experts`), where the host reads only the routed ones from the bank: the
+//! agreement is also that of the two forms of the MoE.
+//!
+//! - **The toy model** (`inkling::TOY`, random weights): the whole structure (the prelude, the loop's
+//!   three passes and their messages, the block after, sliding and full layers, a prompt past the
+//!   window and the log floor) eagerly on the card, teacher-forced top-1 equal to burn-flex's at
+//!   every position, under `assert_native_model`.
+//!
+//! Model workload: silicon only (`docs/learnings/test-tiers.md`).
+
+mod ladder_support;
+
+use burn_flex::{Flex, FlexDevice};
+use tt_models::inkling::{Inkling, TOY};
+use tt_models::llama::Precision;
+use tt_tests::burn_device::Config;
+
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask silicon --release --device 1 --filter step278_inkling"
+)]
+fn the_toy_model_runs_eagerly_on_the_card_as_on_flex() {
+    let host = Inkling::<Flex>::new(&TOY, &FlexDevice);
+    let prompt = ladder_support::prompt(14, TOY.unpadded_vocab);
+    ladder_support::flex_then_device(
+        Config::default(),
+        Precision::F32,
+        &prompt,
+        6,
+        || host.copied_to::<Flex>(&FlexDevice),
+        |d| host.copied_to(d),
+    );
+}
+
+/// The toy model's traced generation (`TracedGenerator` over `InklingCache`: 24 slots' keys, values
+/// and four convolution states each) is its fixed-shape schedule run eagerly on the card, bit for
+/// bit, and agrees with burn-flex's growing state at every prediction. Prompts that pad a chunk of
+/// 16 by 2 rows and a chunk of 8 by 3, through one generator (a prompt from position 0 forgets the
+/// last one's state).
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask silicon --release --device 1 --filter step278_inkling"
+)]
+fn the_toy_model_traces_as_it_runs_eagerly() {
+    use tt_models::generate::{generate_fixed, EagerDecoder, Shapes};
+    const STEPS: usize = 6;
+    let host = Inkling::<Flex>::new(&TOY, &FlexDevice);
+    let prompts = [
+        ladder_support::prompt(14, TOY.unpadded_vocab),
+        ladder_support::prompt(5, TOY.unpadded_vocab),
+    ];
+    let want: Vec<_> = prompts
+        .iter()
+        .map(|p| host.generate(p, STEPS, Precision::F32, &FlexDevice))
+        .collect();
+    let shapes = Shapes::new(64, &[8, 16]).with_prefixes(&[]);
+    tt_tests::burn_device::with_device(Config::default(), |d| {
+        let model = host.copied_to::<burn_tt::TtBackend>(&d);
+        let t0 = std::time::Instant::now();
+        // A step's ~10,000 ops would otherwise hold every visit's intermediates (a one-row
+        // activation is whole tile rows: the MoE's ~4.7 MB each), more than the card has.
+        burn_tt::set_capture_reuse(d, true).unwrap();
+        let g = ladder_support::traced(&model, &shapes, &d);
+        eprintln!("built in {:.1} s", t0.elapsed().as_secs_f64());
+        for (p, want) in prompts.iter().zip(&want) {
+            let got = ladder_support::generate(&g, p, STEPS);
+            eprintln!(
+                "traced, prompt {}: tokens {:?}, prompt {:.1} ms, then {:.1?} ms",
+                p.len(),
+                got.tokens,
+                got.times[0].as_secs_f64() * 1e3,
+                got.times[1..]
+                    .iter()
+                    .map(|t| t.as_secs_f64() * 1e3)
+                    .collect::<Vec<_>>()
+            );
+            ladder_support::compare(&format!("traced, prompt {}", p.len()), want, &got);
+            let fixed = generate_fixed(&model, p, STEPS, &shapes, &d).unwrap();
+            ladder_support::assert_same(
+                &got,
+                &fixed,
+                &format!(
+                    "prompt {}, traced against its schedule run eagerly",
+                    p.len()
+                ),
+            );
+        }
+    });
+}
+
+/// "What is the capital of France?" in the model's chat template (`tt-models`' `inkling_host`).
+const CHAT: [i32; 20] = [
+    200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 200010, 200000, 200004, 1775, 149884,
+    149876, 151451, 149879, 151194, 30, 200010,
+];
+
+/// The pretrained prelude (its first two layers, then the final mix, norm and head) under the
+/// reference contract on the card (experts F32, dense; the checkpoint's BF16 matrices stored BF16)
+/// against burn-flex (experts from the bank, routed only), eagerly: teacher-forced top-1 equal at
+/// every position. A prelude because the whole model's F32 experts (98 GB) fit neither the card nor
+/// the host.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask fetch-weights --model inkling-2-mini, then cargo xtask silicon --release --device 1 --filter step278_inkling"
+)]
+fn the_pretrained_prelude_runs_on_the_card_as_on_flex() {
+    use tt_models::inkling::INKLING_2_MINI;
+    use tt_models::quant::Format;
+    let cfg = INKLING_2_MINI.prelude(2);
+    let config = Config {
+        tiles: Some(burn_tt::TileChoice::All),
+        ..Config::default()
+    };
+    ladder_support::flex_then_device(
+        config,
+        Precision::F32,
+        &CHAT,
+        6,
+        || Inkling::<Flex>::pretrained(&cfg, &FlexDevice).unwrap().0,
+        |d| {
+            Inkling::<burn_tt::TtBackend>::pretrained(&cfg, d)
+                .unwrap()
+                .0
+                .for_inference(burn_tt::Numerics::Reference, Format::F32)
+        },
+    );
+}
+
+/// The process's resident memory, in GB.
+fn rss_gb() -> f64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<f64>().ok())
+        .map_or(0.0, |kb| kb / 1e6)
+}
+
+/// The whole model on the card as inference runs it, traced, under the performance contract
+/// (`Inkling::pretrained_for_inference`: the experts dense BFP4, the projections BFP8, the
+/// embedding table and the head the checkpoint's BF16, the KV cache BF16, the router F32),
+/// teacher-forced over HuggingFace's prompt set (`tt_models::prompt_sets::inkling_2_mini`: four
+/// chat prompts, 32 greedy tokens each).
+///
+/// BFP4 experts because BFP8's do not fit one card dense: 24 layers' BFP8 experts leave ~611 MB a
+/// channel, and the two BF16 tables need ~232 MB a channel each in runs the stored experts leave
+/// shorter (card 1, 2026-11-25).
+///
+/// **Held: the card computes its model.** Its specification is burn-flex on the same values
+/// (`Inkling::emulating`: the experts rounded to BFP4, the projections to BFP8, as the card holds
+/// them), and the thresholds are the 1.7B's rule (`step269`, the owner's margins, 2026-11-10) with
+/// that model as the baseline: top-1 and top-5 against HuggingFace at least the emulated model's
+/// less 2 points, mean PCC against the emulated model at least 1 less 0.005.
+///
+/// **Recorded: what the format costs.** burn-flex F32 (100% top-1 against HuggingFace) and the
+/// emulated BFP4 model against HuggingFace: BFP4 re-quantises the NVFP4 experts, which is the
+/// format's loss, not the card's (as the 1.7B's BFP4 `gate|up` option is recorded). Decode is timed
+/// as the generator runs it, greedy on the card, a token read back a step.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask fetch-weights --model inkling-2-mini, then cargo xtask silicon --release --device 1 --timeout-secs 7200 --filter step278_inkling"
+)]
+fn the_model_traced_under_the_performance_contract_agrees_with_transformers() {
+    use tt_models::generate::{Shapes, TracedGenerator};
+    use tt_models::inkling::INKLING_2_MINI;
+    use tt_models::prompt_sets::{agreement, inkling_2_mini::CASES, Case};
+    use tt_models::quant::Format;
+
+    // burn-flex, teacher-forced, every position in one pass: F32, then the card's values emulated.
+    let teacher = |model: &Inkling<Flex>| -> Vec<Vec<Vec<f32>>> {
+        CASES
+            .iter()
+            .map(|c: &Case| {
+                let n = c.continuation.len();
+                let mut ids = c.prompt.to_vec();
+                ids.extend_from_slice(&c.continuation[..n - 1]);
+                let t = ids.len();
+                let mut state = model.state(&FlexDevice);
+                let all = model
+                    .logits_all(
+                        burn::tensor::Tensor::from_data(
+                            burn::tensor::TensorData::new(ids, [1, t]),
+                            &FlexDevice,
+                        ),
+                        &mut state,
+                    )
+                    .into_data()
+                    .to_vec::<f32>()
+                    .unwrap();
+                let v = INKLING_2_MINI.unpadded_vocab;
+                (c.prompt.len() - 1..t)
+                    .map(|r| all[r * v..(r + 1) * v].to_vec())
+                    .collect()
+            })
+            .collect()
+    };
+    let (flex, emulated) = tt_ttsim::outside_fork(|| {
+        let (model, _) = Inkling::<Flex>::pretrained(&INKLING_2_MINI, &FlexDevice).unwrap();
+        let flex = teacher(&model);
+        let model = model.emulating(burn_tt::Numerics::Performance, Format::Bfp4);
+        (flex, teacher(&model))
+    });
+    eprintln!(
+        "burn-flex F32 against HuggingFace: {}",
+        agreement(&CASES, &flex, &flex)
+    );
+    let baseline = agreement(&CASES, &emulated, &emulated);
+    eprintln!("burn-flex, BFP4 experts and BFP8 projections emulated, against HuggingFace (the baseline): {baseline}");
+    eprintln!(
+        "  its correlation with burn-flex F32: {}",
+        agreement(&CASES, &emulated, &flex)
+    );
+    eprintln!("after burn-flex: {:.1} GB resident", rss_gb());
+
+    let shapes = Shapes::new(64, &[8]).with_prefixes(&[]);
+    let config = Config {
+        tiles: Some(burn_tt::TileChoice::All),
+        ..Config::default()
+    };
+    {
+        let (label, experts, held) = ("BFP4 experts", Format::Bfp4, true);
+        let (flex, emulated) = (&flex, &emulated);
+        tt_tests::burn_device::with_device(config, |d| {
+            let t0 = std::time::Instant::now();
+            let (model, _) = Inkling::<burn_tt::TtBackend>::pretrained_for_inference(
+                &INKLING_2_MINI,
+                burn_tt::Numerics::Performance,
+                experts,
+                &d,
+            )
+            .unwrap();
+            eprintln!(
+                "{label}: loaded and stored in {:.1} s, {:.1} GB resident",
+                t0.elapsed().as_secs_f64(),
+                rss_gb()
+            );
+            let t0 = std::time::Instant::now();
+            // A step's ~10,000 ops would otherwise hold every visit's intermediates (a one-row
+            // activation is whole tile rows: the MoE's ~4.7 MB each), more than the card has.
+            burn_tt::set_capture_reuse(d, true).unwrap();
+            let g = TracedGenerator::new(&model, &shapes, &d).unwrap();
+            eprintln!(
+                "{label}: traces built in {:.1} s",
+                t0.elapsed().as_secs_f64()
+            );
+            let got: Vec<Vec<Vec<f32>>> = CASES
+                .iter()
+                .map(|c| {
+                    let n = c.continuation.len();
+                    let mut rows = vec![g.prefill(c.prompt).unwrap()];
+                    for i in 0..n - 1 {
+                        rows.push(g.decode(c.continuation[i], c.prompt.len() + i).unwrap());
+                    }
+                    rows
+                })
+                .collect();
+            eprintln!(
+                "{label}: against HuggingFace, PCC against burn-flex F32: {}",
+                agreement(&CASES, &got, flex)
+            );
+            let a = agreement(&CASES, &got, emulated);
+            eprintln!("{label}: against HuggingFace, PCC against the emulated model: {a}");
+            // Greedy decode on the card, a token read back a step.
+            let run = g.generate_tokens(CASES[0].prompt, 32).unwrap();
+            let steps: Vec<f64> = run.times[1..]
+                .iter()
+                .map(|t| t.as_secs_f64() * 1e3)
+                .collect();
+            let mut sorted = steps.clone();
+            sorted.sort_by(f64::total_cmp);
+            eprintln!(
+                "{label}: decode, batch 1, {} steps: median {:.2} ms (min {:.2}, max {:.2}), prompt {:.1} ms",
+                steps.len(),
+                sorted[sorted.len() / 2],
+                sorted[0],
+                sorted[sorted.len() - 1],
+                run.times[0].as_secs_f64() * 1e3
+            );
+            if held {
+                assert!(a.top1 >= baseline.top1 - 0.02, "{label} top-1: {a}");
+                assert!(a.top5 >= baseline.top5 - 0.02, "{label} top-5: {a}");
+                assert!(a.pcc_mean >= 1.0 - 0.005, "{label} PCC: {a}");
+            }
+        });
+    }
+}
+
+/// The whole model's decode under the performance contract, timed: greedy on the card, a token read
+/// back a step, after the chat prompt. Run with the profile mode (`cargo xtask silicon --profile`)
+/// for where a step's time goes by op; `the_model_traced_...` holds its quality.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask silicon --release --device 1 --profile --filter step278_inkling::decode_timed"
+)]
+fn decode_timed() {
+    use tt_models::generate::{Shapes, TracedGenerator};
+    use tt_models::inkling::INKLING_2_MINI;
+    use tt_models::quant::Format;
+    // BFP4: BFP8's dense experts do not fit one card with the rest (`the_model_traced_...`).
+    let experts = match std::env::var("INKLING_EXPERTS").as_deref() {
+        Ok("bfp8") => Format::Bfp8,
+        _ => Format::Bfp4,
+    };
+    let config = Config {
+        tiles: Some(burn_tt::TileChoice::All),
+        ..Config::default()
+    };
+    tt_tests::burn_device::with_device(config, |d| {
+        let (model, _) = Inkling::<burn_tt::TtBackend>::pretrained_for_inference(
+            &INKLING_2_MINI,
+            burn_tt::Numerics::Performance,
+            experts,
+            &d,
+        )
+        .unwrap();
+        let free = || burn_tt::gddr_free_bytes(d).unwrap();
+        eprintln!("loaded: GDDR free (fullest channel, all) {:?}", free());
+        let shapes = Shapes::new(64, &[8]).with_prefixes(&[]);
+        // A step's ~10,000 ops would otherwise hold every visit's intermediates (a one-row
+        // activation is whole tile rows: the MoE's ~4.7 MB each), more than the card has.
+        burn_tt::set_capture_reuse(d, true).unwrap();
+        let g = TracedGenerator::new(&model, &shapes, &d).unwrap();
+        eprintln!("traced: GDDR free {:?}", free());
+        let _ = g.generate_tokens(&CHAT, 4).unwrap();
+        let run = g.generate_tokens(&CHAT, 24).unwrap();
+        let steps: Vec<f64> = run.times[1..]
+            .iter()
+            .map(|t| t.as_secs_f64() * 1e3)
+            .collect();
+        let mut sorted = steps.clone();
+        sorted.sort_by(f64::total_cmp);
+        eprintln!(
+            "{experts:?} experts: decode, batch 1, {} steps: median {:.2} ms (p10 {:.2}, p90 {:.2}); tokens {:?}",
+            steps.len(),
+            sorted[sorted.len() / 2],
+            sorted[sorted.len() / 10],
+            sorted[sorted.len() * 9 / 10],
+            run.tokens
+        );
+    });
+}
+
+/// How much of a unit's program cache a decode step's trace holds as the model grows: the real
+/// widths with random weights (16 experts, a 4,096-token head, so the dense matrices are small), the
+/// prelude's first `n` layers and then the whole model. A trace must fit the cache whole (no trace
+/// segmentation yet, roadmap W8). A probe, printed, not held.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "silicon probe: cargo xtask silicon --release --device 1 --filter step278_inkling::trace_footprint"
+)]
+fn trace_footprint() {
+    use tt_models::generate::{Shapes, TracedGenerator};
+    use tt_models::inkling::{InklingConfig, INKLING_2_MINI};
+    let base = InklingConfig {
+        experts: 16,
+        vocab: 4096,
+        unpadded_vocab: 4000,
+        ..INKLING_2_MINI
+    };
+    let config = Config {
+        tiles: Some(burn_tt::TileChoice::All),
+        ..Config::default()
+    };
+    use tt_models::quant::Format;
+    let perf = burn_tt::Numerics::Performance;
+    let cases: Vec<(&str, InklingConfig, Option<Format>, usize)> = vec![
+        ("16 experts, BFP4, chunk 8", base, Some(Format::Bfp4), 8),
+        ("16 experts, BFP4, chunk 32", base, Some(Format::Bfp4), 32),
+        (
+            "prelude 2, 128 experts, F32",
+            InklingConfig {
+                experts: 128,
+                ..base.prelude(2)
+            },
+            None,
+            8,
+        ),
+        (
+            "prelude 2, 128 experts, BFP4",
+            InklingConfig {
+                experts: 128,
+                ..base.prelude(2)
+            },
+            Some(Format::Bfp4),
+            8,
+        ),
+        (
+            "prelude 2, 16 experts, the 201,024-row head",
+            InklingConfig {
+                vocab: 201024,
+                unpadded_vocab: 200058,
+                ..base.prelude(2)
+            },
+            Some(Format::Bfp4),
+            8,
+        ),
+    ];
+    for (label, cfg, format, chunk) in cases {
+        tt_tests::burn_device::with_device(config, |d| {
+            let model = Inkling::<burn_tt::TtBackend>::new(&cfg, &d);
+            let model = match format {
+                Some(f) => model.with_formats(perf, f),
+                None => model,
+            };
+            let shapes = Shapes::new(64, &[chunk]).with_prefixes(&[]);
+            match TracedGenerator::new(&model, &shapes, &d) {
+                Ok(g) => {
+                    for set in g.footprint().unwrap() {
+                        let (held, size) = set.cache_held_bytes();
+                        eprintln!(
+                            "{label}: program cache {held} of {size} bytes on the fullest unit"
+                        );
+                    }
+                }
+                Err(e) => eprintln!("{label}: the capture failed: {e}"),
+            }
+        });
+    }
+}

@@ -54,26 +54,51 @@ than the host's 62 GB or the card's 32 GB:
 - [x] `crates/tt-models/reference/inkling_reference.py`: the HF model in F32 with experts dequantised
   on use by `transformers`' own op (2 min for two prompts and 16 tokens, 8 threads); prints the
   config, top-10 logits and each visit's hidden state.
-- [ ] `--prompt-set` writes `prompt_sets/inkling_2_mini.rs` (four chat prompts, 32 tokens each).
+- [x] `--prompt-set` writes `prompt_sets/inkling_2_mini.rs` (four chat prompts, `reasoning_effort`
+  `"none"`, 32 greedy tokens each and their top-5 at every position).
 
 ### 2. burn-flex model
 
 - [x] `tt_models::inkling`: config, strict loading (its own loader: `burn-store` refuses the file's
   F8 tensors), exact dequantisation, the eager model with a growing state.
 - [x] MoE through one function, `moe_experts`, the dense form (on the card) and the sparse form
-  (burn-flex, from the bank) one arithmetic: `sum_e (w_e act_e) @ W2_e` over the selected experts in
-  ascending order, a zero-weighted expert adding exact zeros.
-- [x] Gate `inkling_host`: burn-flex reproduces the reference's top-10 (logits within 2.1e-5 and
-  2.7e-5 on a raw and a chat prompt) and its 16-token greedy continuation (2026-11-25; 18.5 min,
-  20 GB resident, the time the experts' dequantisation on use).
+  (burn-flex, from the bank) one sum: `sum_e (w_e act_e) @ W2_e` over the selected experts, a
+  zero-weighted expert adding exact zeros (the dense form one product over every expert, the bank's
+  a product an expert added in ascending order).
+- [x] Gate `inkling_host`: burn-flex reproduces the reference's top-10 (logits within 1.5e-5 and
+  1.9e-5 on a raw and a chat prompt) and its 16-token greedy continuation (2026-11-25; 3.9 min on 4
+  threads, 21 GB resident). The bank's MoE runs expert by expert (each routed expert's tokens
+  through its products, as the reference does); gathering each token's experts into one product
+  copied ~255 MB a token a visit and took 18.5 min.
 
 ### 3. On card 1
 
-- [ ] The fixed-shape cache and steps (`FixedShapeDecoder`): 48 visits' keys, values and four
-  convolution states each; the relative bias by row selects; the sink as an extra softmax term.
-- [ ] Gate `step278_inkling` (silicon only): the prelude and a random full-structure model under the
-  reference contract against burn-flex; the full model under the performance contract (BFP8, then
-  BFP4 experts) against HuggingFace's prompt set (top-1, top-5, PCC).
+- [x] The fixed-shape cache and steps (`FixedShapeDecoder`, `InklingCache`): 48 slots' keys and
+  values and four convolution states each; the relative bias as a row select of a per-pass
+  `[t extent, heads]` table; the sink as a softmax term; the convolutions' carried inputs those that
+  end at a padded chunk's last token. burn-flex: the fixed-shape schedule computes what the growing
+  state does (`inkling::tests`).
+- [x] On the card everything is native (`assert_native_model`); the formulations that needed it:
+  per-head scales applied before the head split (a split view times a plain tensor of another
+  stored layout is refused, roadmap), the attention residual as an attention over the states
+  (batched products, softmax over the last dimension), unit RMS norms as one op
+  (`burn_tt::rms_norm` with a scale of ones), a token's convolution as one product and one sum, and
+  the router's logits F32 (products and an SFPU sum, not the Matrix Unit's TF32 product).
+- [x] **Routing is where two backends part.** The hidden state reaching the router differs between
+  burn-flex and the card by the TF32 products' rounding (~1e-3 relative); where the k-th and the
+  next expert's scores are that close they choose differently, and the outputs part by whole units.
+  A random toy model's crowded sigmoid scores hit that within a few tokens, so the toy model routes
+  every expert (`TOY.top_k == TOY.experts`); the pretrained model is held statistically (top-1 over a
+  prompt set), as any performance-contract model is.
+- [x] Gate `step278_inkling` (silicon only), card 1, 2026-11-25:
+  - the toy model (`TOY`, random, the whole structure) eagerly: teacher-forced top-1 equal to
+    burn-flex at every position, logits within 2.9e-2 of 1.58;
+  - the toy model traced: bit for bit its fixed-shape schedule run eagerly on the card, top-1 equal
+    to burn-flex (prompts padding chunks of 16 and 8), built in 5.1 s, 116 ms a step on one tile;
+  - the pretrained prelude (2 layers) under the reference contract (F32 experts, dense): top-1 equal
+    to burn-flex at every position, logits within 2.1e-2 of 25.5, the free-running tokens identical.
+- [ ] The whole model under the performance contract (BFP8, then BFP4 experts), traced, against
+  HuggingFace's prompt set (top-1, top-5, PCC against burn-flex).
 - [ ] Decode ms/token at batch 1, by op class (`--profile`); scoreboard and log rows.
 - [ ] The report: what the sparse MoE kernel and the fused attention are worth, by measurement.
 
