@@ -258,6 +258,15 @@ G0 can start after K0; G1 waits for K1 and K2.
   `[4,16,4]` 48.6 / 52.6 TFLOPS against `[7,4,9]`'s 76.0 / 91.6. A unit receives twice the strip bytes a FLOP at
   `mb = nb = 4`; a sender's gather (~8 us a strip) and multicast (~6.6 us, ~20 GB/s) run in series against ~9 us of
   its row's kernel; the kernel runs 26% of the pipe. The sender's delivery rate is G1's bound.
+- [x] **The multicast's own rate** (`silicon_probe_multicast_rate`, 2026-11-26): ~0.47 us a request of at most 16 KiB
+  (one stream ~34 GB/s); a column's multicast 25 GB/s a receiver, a row's 13.7 (two rectangles around the non-Tensix
+  columns); settling a strip once ~40% better than a request at a time.
+- [x] **Deep `kq` at large blocks under multicast:** `[7,8,7]` **80.5 / 85.1 TFLOPS** (H1, 10x12), the best HiFi2
+  product (unicast 71.1); LoFi still loses (98.0).
+  ([log](../learnings/performance-log.md#g1-the-multicasts-own-rate-and-deep-kq-blocks-at-large-sides-2026-11-26-card-0))
+- [ ] **Next, the sender's levers** (owner's call): a strip's pieces as one NC entry (the per-request decode); rows
+  that do not straddle the non-Tensix columns (or `A` down columns); the gather of `c + 1` beside the multicast of `c`
+  (W2's (2)).
 - [ ] One sender a rectangle (`tile_op::multicast::push`); an L1-sharded edge where a producer's output layout is its
   consumer's `A` strip. The short-chunk products first (`A` re-read 23-59x).
 - Prerequisites: the senders' supply raised (K0: LoFi multicast loses because the kernel outruns the senders' strips;

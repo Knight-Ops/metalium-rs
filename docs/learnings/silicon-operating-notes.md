@@ -1818,6 +1818,21 @@ BF16 result's ties-even rounding is the SFPU quantize's alone (`bf16::quantize_c
 first, so the pack then moves exact bits. Without it 22-36% of the corpus's results changed (36 of 300 to 2,444
 of 6,700 per op). Not the rounding packer (`Round_10b_mant` and kin), which is unused.
 
+## RISCV NC's L1-to-L1 writes cost a request each; a row's multicast is two (2026-11-26, card 0)
+
+`silicon_probe_multicast_rate` (`Session::probe_multicast`, run `1795721120`, `1795721315`): unit 0 of a 10x12
+rectangle of the grid writes a 128 KiB strip from its `DATA` to other units' through NC (NoC #1), host-timed as the
+difference of two repeat counts, every receiver's copy checked.
+- **A request costs ~0.47 us, whatever its size up to 16 KiB** (`MAX_REQUEST_BYTES`): to one unit 15.3 / 7.6 / 3.8 us
+  a strip in 4 / 8 / 16 KiB requests, unicast or multicast alike; one NC stream tops out near ~34 GB/s.
+- **A multicast's request costs by its rectangles:** down a grid column (9 receivers, `y` contiguous, one rectangle)
+  0.65 us a 16 KiB request, 25 GB/s a receiver (227 delivered); along a grid row (11 receivers) 1.2 us, 13.7 GB/s.
+  A 12-column rectangle spans `x` 1-14 around Blackhole's non-Tensix columns, so a row's receivers are two rectangles
+  (`residency::rectangles` splits at every gap in `x`; a multicast may not cover the gap) and each piece two requests.
+  Which end of the row or column sends does not matter (row 9.55 / 9.60 us a strip, column 5.04 / 5.15).
+- **Settling a strip's acknowledgements once, not a request at a time,** saves ~40% (row 9.6 against 16.2 us a strip):
+  the form a product's sender uses (`dm::MCAST_RUN_ACKS`).
+
 ## Handling silicon runs
 
 Rules that held through the Phase 10 close-out; follow them for any new probe.

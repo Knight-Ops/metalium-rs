@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [G1: the multicast's own rate, and deep-`kq` blocks at large sides](#g1-the-multicasts-own-rate-and-deep-kq-blocks-at-large-sides-2026-11-26-card-0) | 2026-11-26 | NC pays ~0.47 us a request (16 KiB at most): one stream ~34 GB/s; a column's multicast 25 GB/s a receiver, a row's 13.7 (two rectangles around the non-Tensix columns). Multicast at `[7,8,7]` **80.5 / 85.1 TFLOPS** (H1, 10x12), the best HiFi2 product yet (unicast 71.1, `[7,4,9]` multicast 76.0); LoFi still loses (98.0 unicast) |
 | [G1 step 0: single-sender multicast at deep-`kq` blocks](#g1-step-0-single-sender-multicast-at-deep-kq-blocks-2026-11-26-card-0) | 2026-11-26 | H1 on 10x12 `[4,16,4]` **48.6 / 52.6 TFLOPS**, `[2,16,8]` 43.9 / 57.1, against `[7,4,9]`'s 76.0 / 91.6: a deep `kq` does not rescue the senders. The kernel runs 26% of a unit's pipe; a strip (64 tiles) takes its sender ~8 us to gather and ~6.6 us to multicast, in series, against ~9 us of its row's kernel; without any sender's reads 62 |
 | [Deep-`kq` blocks in the measured choice; an unresolved time no longer wins](#deep-kq-blocks-in-the-measured-choice-an-unresolved-time-no-longer-wins-2026-11-26-card-0) | 2026-11-26 | `[8,8,6]`, `[6,8,8]`, `[7,8,7]`, `[8,8,5]` (A pulled) added: `[2048,8192]@[8192,2048]` LoFi 804-822 -> 735 us (-9-11%); the 1.7B's prefill at a 2,048-position cache 43.95 -> 43.45 ms at 256 tokens, 196.43 -> 193.96 at 1,000 (-1.2%, -1.3%; ~0.6-0.8% net of restored programs), decode unchanged. A candidate timed "0.0 us" had won `qkv` at 256 rows (+2.3%): fixed |
 | [H23 bounded: the per-`B`-tile base rewrite](#h23-bounded-the-per-b-tile-base-rewrite-2026-11-26-card-0) | 2026-11-26 | with no base rewrite between a subblock's `B` tiles (wrong by design), gathers skipped: H1 `[4,16,4]` 183.9 / 209.7 -> **219.9 / 256.4 TFLOPS** (+20% / +22%), `[2,16,8]` +21-24%, `[8,4,9]` +11%; T0's words 183k -> 40k, then T1 and T2 set the pace. An address counter stepping `B` is H23's build |
@@ -465,6 +466,37 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## G1: the multicast's own rate, and deep-`kq` blocks at large sides (2026-11-26, card 0)
+
+G1's first two measurements (`docs/plans/kernel-ceiling-and-l2-graph.md` G1).
+
+**1. The multicast's own rate** (`silicon_probe_multicast_rate`, a new dev probe, `Session::probe_multicast`; runs
+`1795721120`, `1795721315`; the facts in
+[silicon-operating-notes](silicon-operating-notes.md#riscv-ncs-l1-to-l1-writes-cost-a-request-each-a-rows-multicast-is-two-2026-11-26-card-0)):
+NC pays ~0.47 us a request whatever its size up to 16 KiB, so one stream tops out near 34 GB/s; a column's multicast
+(one rectangle) runs 25 GB/s a receiver, a row's 13.7, because a 10x12 rectangle's rows straddle the non-Tensix columns
+and every piece goes as two requests. The product's sender (G1 step 0: ~6.6 us a 135 KB strip, ~20 GB/s) sits between
+the two, as a mix of `A` rows and `B` columns would. Settling a strip once (the product's form) is ~40% better than a
+request at a time; the sending end of a row or column does not matter.
+
+**2. Deep `kq` at large blocks under multicast** (H1 on 10x12, block fixed; runs `1795721193`, `1795721213`,
+`1795721233`):
+
+| block | TFLOPS, HiFi2 / LoFi | GDDR read MB | without any sender's reads | every gather skipped |
+|---|--:|--:|--:|--:|
+| `[7,8,7]` | **80.5 / 85.1** | 130 / 98 | 90.3 / 102.0 | 138.8 / 157.2 |
+| `[8,8,6]` (96 units) | 69.8 / 72.9 | 138 / 107 | 82.5 / 90.6 | 120.9 / 137.4 |
+| `[6,8,8]` | 55.1 / 60.8 | 190 / 127 | 71.3 / 79.1 | 98.3 / 109.8 |
+
+Against the unicast default's 71.1 / 98.0 and `[7,4,9]` multicast's 76.0 / 91.6 (K0): `[7,8,7]` is the best HiFi2
+product measured (+13% on unicast), with a deep `kq`; LoFi still loses to unicast. Its reads are 5x fewer than
+unicast's.
+
+**What G1 can build on, by the meter and the probe:** a sender's strip is ~9 pieces, each ~0.5 us of NC's per-request
+cost, twice for a row: an NC entry that issues a strip's pieces as one loop (no decode a piece) would show the NIU's own
+rate; a grid whose rows do not straddle the non-Tensix columns (or `A` sent down columns) halves a row's requests; and a
+sender's gather of strip `c + 1` overlapping its multicast of `c` (W2's (2)) removes the series.
 
 ## G1 step 0: single-sender multicast at deep-`kq` blocks (2026-11-26, card 0)
 
