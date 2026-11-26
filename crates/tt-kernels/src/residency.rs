@@ -2379,6 +2379,268 @@ impl Plan {
     }
 }
 
+/// The reference planner, certified fast enough for the largest recorded captures: its selection
+/// and its first fit as they are, a class's bytes read once, and a fit skipped only where the bytes
+/// live at one op already exceed the budget (a fit puts classes live at one op in disjoint ranges, so
+/// its region is at least their sum; every fit it does make is checked against that bound). The new
+/// planner is held to it where the reference itself takes hours (`docs/plans/residency-scaling.md`).
+#[cfg(test)]
+impl Plan {
+    pub(crate) fn make_rows_certified(
+        g: &Graph,
+        budget: u64,
+        rows: Rows,
+        capable: impl Fn(&Op, &Use) -> bool,
+    ) -> Plan {
+        let period = period(&g.ops.iter().map(|o| &o.signature).collect::<Vec<_>>());
+        let make =
+            |period, leave| Self::make_inner_certified(g, budget, rows, &capable, period, leave);
+        let pinned = make(period, LeaveOut::Longest);
+        let room = |p: &Plan| p.place.contains(&Place::Gddr(Reason::Room));
+        // Pinning costs tensors where a repeat's two live at once, one stays in GDDR, or a class
+        // takes its room in every repeat while the tensors themselves would share it (a layer's
+        // products' outputs beside its residual stream, Phase 3).
+        let costs = period.is_some()
+            && pinned.place.iter().any(|p| {
+                matches!(
+                    p,
+                    Place::Gddr(Reason::OutlivesPeriod | Reason::RepeatInGddr | Reason::Room)
+                )
+            });
+        // The candidates, the first kept on a tie: pinned, then not, each leaving out first what
+        // holds the most region longest, then what spares the least a byte (Phase 4: a mask or a
+        // table every layer reads lives the whole step and spares the most).
+        let mut candidates = vec![(pinned, true)];
+        if costs {
+            candidates.push((make(None, LeaveOut::Longest), false));
+        }
+        if room(&candidates[0].0) {
+            candidates.push((make(period, LeaveOut::LeastSpared), true));
+        }
+        if period.is_some() && candidates.iter().any(|(p, pinned)| !pinned && room(p)) {
+            candidates.push((make(None, LeaveOut::LeastSpared), false));
+        }
+        let spared = |p: &Plan| p.gddr_avoided(g).iter().sum::<u64>();
+        let mut best = 0;
+        for (i, (p, _)) in candidates.iter().enumerate() {
+            if spared(p) > spared(&candidates[best].0) {
+                best = i;
+            }
+        }
+        let (plan, is_pinned) = candidates.swap_remove(best);
+        if is_pinned {
+            plan
+        } else {
+            Plan { period, ..plan }.unpinned()
+        }
+    }
+
+    fn make_inner_certified(
+        g: &Graph,
+        budget: u64,
+        rows: Rows,
+        capable: &impl Fn(&Op, &Use) -> bool,
+        period: Option<Period>,
+        leave: LeaveOut,
+    ) -> Plan {
+        let (neediest, _) = neediest(g);
+        // Each tensor on its own first.
+        let mut reason: Vec<Option<Reason>> = g
+            .tensors
+            .iter()
+            .map(|t| {
+                if !t.internal {
+                    Some(Reason::Output)
+                } else if !t.uses.iter().any(Use::reads) {
+                    Some(Reason::NeverRead)
+                } else if !t.uses[0].writes() {
+                    Some(Reason::ReadFirst)
+                } else if t.uses.iter().any(|u| u.reads() && u.writes()) {
+                    Some(Reason::ReadAndWritten)
+                } else if t.uses.iter().any(|u| !capable(&g.ops[u.op], u))
+                    || t.replicated()
+                        && match rows {
+                            Rows::Gddr => true,
+                            Rows::Multicast => false,
+                            Rows::Held(_) => !t.read_alike(),
+                        }
+                {
+                    Some(Reason::NoPath)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let dropped: BTreeSet<usize> = (0..g.tensors.len())
+            .filter(|&t| {
+                reason[t] == Some(Reason::NeverRead) && g.tensors[t].uses.iter().all(|u| u.plain)
+            })
+            .collect();
+        // Tensors at one place of two layers share an address: the `j`th tensor op `k` touches,
+        // and the `j`th the op a period later does.
+        let n = g.tensors.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        if let Some(per) = period {
+            for k in per.span() {
+                let next = k + per.p;
+                if !per.span().contains(&next) {
+                    continue;
+                }
+                for (&a, &b) in g.ops[k].tensors.iter().zip(&g.ops[next].tensors) {
+                    let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
+                    if ra != rb {
+                        parent[ra.max(rb)] = ra.min(rb);
+                    }
+                }
+            }
+        }
+        let mut classes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for t in 0..n {
+            let r = root(&mut parent, t);
+            classes.entry(r).or_default().push(t);
+        }
+        let mut classes: Vec<Vec<usize>> = classes.into_values().collect();
+        for members in &classes {
+            if members.len() > 1 && members.iter().any(|&t| reason[t].is_some()) {
+                for &t in members {
+                    reason[t].get_or_insert(Reason::RepeatInGddr);
+                }
+            }
+        }
+        // A class's members must live one after another.
+        for members in &classes {
+            let mut spans: Vec<(usize, usize)> = members
+                .iter()
+                .filter(|&&t| reason[t].is_none())
+                .filter_map(|&t| g.tensors[t].lifetime())
+                .collect();
+            spans.sort_unstable();
+            if spans.windows(2).any(|w| w[1].0 <= w[0].1) {
+                for &t in members {
+                    reason[t].get_or_insert(Reason::OutlivesPeriod);
+                }
+            }
+        }
+        classes.retain(|m| reason[m[0]].is_none());
+        // Certified: what the reference computes, with a class's bytes and spared bytes read once
+        // (pure functions of the class), and a fit skipped only where the live-bytes bound proves its
+        // region over the budget -- checked against every fit made.
+        let unit: Vec<u64> = g.tensors.iter().map(Tensor::bytes_a_unit).collect();
+        let gd: Vec<u64> = g
+            .tensors
+            .iter()
+            .map(|t| t.gddr_bytes().iter().sum())
+            .collect();
+        let cb = |m: &Vec<usize>| m.iter().map(|&t| unit[t]).max().unwrap_or(0);
+        let mut live = vec![0u64; g.ops.len().max(1)];
+        let lives = |m: &Vec<usize>| -> Vec<(usize, usize)> {
+            m.iter().filter_map(|&t| g.tensors[t].lifetime()).collect()
+        };
+        for m in &classes {
+            for (a, b) in lives(m) {
+                for o in &mut live[a..=b] {
+                    *o += cb(m);
+                }
+            }
+        }
+        // Place, and drop the costliest class until the rest fit.
+        loop {
+            let bound = live.iter().copied().max().unwrap_or(0);
+            let (offsets, region) = if classes.is_empty() || bound <= budget {
+                let fit = assign_reference(g, &classes);
+                assert!(fit.1 >= bound, "a fit of {} under its bound {bound}", fit.1);
+                fit
+            } else {
+                (Vec::new(), u64::MAX)
+            };
+            if region <= budget || classes.is_empty() {
+                let mut place: Vec<Place> = reason
+                    .iter()
+                    .map(|r| Place::Gddr(r.unwrap_or(Reason::Room)))
+                    .collect();
+                for (c, members) in classes.iter().enumerate() {
+                    let bytes = class_bytes(g, members);
+                    for &t in members {
+                        place[t] = Place::Resident {
+                            class: c,
+                            offset: offsets[c],
+                            bytes,
+                        };
+                    }
+                }
+                let held = match rows {
+                    Rows::Held(h) => place
+                        .iter()
+                        .enumerate()
+                        .filter(|&(t, p)| {
+                            matches!(p, Place::Resident { .. }) && g.tensors[t].replicated()
+                        })
+                        .map(|(t, _)| {
+                            let readers: Vec<usize> = g.tensors[t].read_by().into_keys().collect();
+                            let (holders, of) = holders(&readers, h);
+                            (t, Held { holders, of })
+                        })
+                        .collect(),
+                    _ => BTreeMap::new(),
+                };
+                return Plan {
+                    place,
+                    region,
+                    budget,
+                    neediest,
+                    period,
+                    pinned: true,
+                    held,
+                    dropped,
+                };
+            }
+            let worst = match leave {
+                LeaveOut::Longest => {
+                    let cost = |m: &Vec<usize>| -> u64 {
+                        let life: usize = m
+                            .iter()
+                            .filter_map(|&t| g.tensors[t].lifetime())
+                            .map(|(a, b)| b - a + 1)
+                            .sum();
+                        cb(m) * life as u64
+                    };
+                    let (worst, _) = classes
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|&(i, m)| (cost(m), i))
+                        .expect("not empty");
+                    worst
+                }
+                LeaveOut::LeastSpared => {
+                    // `spared / bytes`, compared across: `spared_a * bytes_b` against the other.
+                    let of = |m: &Vec<usize>| -> (u128, u128) {
+                        let spared: u64 = m.iter().map(|&t| gd[t]).sum();
+                        (spared as u128, cb(m).max(1) as u128)
+                    };
+                    let (worst, _) = classes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, m)| (i, of(m)))
+                        .min_by(|(i, (sa, ba)), (j, (sb, bb))| {
+                            (sa * bb).cmp(&(sb * ba)).then(j.cmp(i))
+                        })
+                        .expect("not empty");
+                    worst
+                }
+            };
+            for (a, b) in lives(&classes[worst]) {
+                for o in &mut live[a..=b] {
+                    *o -= cb(&classes[worst]);
+                }
+            }
+            for &t in &classes[worst] {
+                reason[t] = Some(Reason::Room);
+            }
+            classes.remove(worst);
+        }
+    }
+}
+
 #[cfg(test)]
 /// First fit of `classes` over their members' lifetimes, earliest first: each class's offset, and
 /// the region's bytes.
@@ -2462,6 +2724,16 @@ mod tests {
             let t1 = std::time::Instant::now();
             let checked = plan.check(&g);
             let check_secs = t1.elapsed().as_secs_f64();
+            if std::env::var_os("TT_RESIDENCY_CERTIFY").is_some() {
+                let t2 = std::time::Instant::now();
+                let old = Plan::make_rows_certified(&g, budget, rows, |_, u| u.plain);
+                assert_same_plan(&plan, &old, &path.display().to_string());
+                eprintln!(
+                    "BENCH {}: the certified reference's plan ({:.1} s)",
+                    path.display(),
+                    t2.elapsed().as_secs_f64()
+                );
+            }
             if std::env::var_os("TT_RESIDENCY_COMPARE").is_some() {
                 let old = Plan::make_rows_reference(&g, budget, rows, |_, u| u.plain);
                 assert_same_plan(&plan, &old, &path.display().to_string());
@@ -2617,6 +2889,8 @@ mod tests {
                     let old = Plan::make_rows_reference(&g, budget, rows, capable);
                     let what = format!("seed {seed}, {layers}x{body}, budget {budget}, {rows:?}");
                     assert_same_plan(&new, &old, &what);
+                    let certified = Plan::make_rows_certified(&g, budget, rows, capable);
+                    assert_same_plan(&certified, &old, &format!("{what}: certified"));
                     if new.check(&g).is_ok() {
                         planned += 1;
                     }

@@ -45,9 +45,14 @@ The old planner stays, test-only, as `Plan::make_rows_reference`.
 - [x] 2a. The fix; old against new on random graphs (`the_planner_is_its_reference_plan_for_plan`: 120 graphs x 7
   budgets x 3 row deliveries, field for field; watched failing: the leaving-out order's tie broken the other way, the
   sweep's comparison off by one).
-- [x] 2b. Old against new on every recorded graph the old planner finishes, plan for plan (`TT_RESIDENCY_COMPARE`): the
-  toy Inkling's step (twice), SmolLM2-1.7B's six, Qwen3.5-4B's four. The larger Inkling captures (27,000-39,000 ops) take
-  the old planner hours; their comparison was still running at the end.
+- [x] 2b. Old against new on every recorded graph, plan for plan: against the reference itself (`TT_RESIDENCY_COMPARE`) on
+  the toy Inkling's step (twice), SmolLM2-1.7B's six and Qwen3.5-4B's four; and against the **certified reference**
+  (`TT_RESIDENCY_CERTIFY`, `Plan::make_rows_certified`) on all 16, the Inkling captures of 27,000-39,000 ops among them,
+  which take the reference itself hours (one class left out a quadratic fit: over 35 min on the first before it was
+  stopped). The certified reference is the reference's code -- its selection loop and its first fit as they are -- with
+  a class's bytes read once and a fit skipped only where the bytes live at one op exceed the budget (a lower bound on any
+  fit's region; every fit it makes asserts it); it equals the reference on the random graphs and on the 11 graphs the
+  reference finishes. The certified reference takes 0.1-16.5 s a graph.
 - [x] 3. Gates: the residency gates (`step197`, `step217`, `step219`, `step220`, `step221`, `step222`, `step228`) on ttsim
   and card 1 (28 of 28, `1795722082`); `step278_inkling` with residency on (`1795718387`, `1795722125`) and off
   (`TT_RESIDENCY=0`, `1795722188`); `step12_mnist`'s single-card tests on card 1 (7 of 7, `1795722125`).
@@ -64,8 +69,8 @@ reference, `TT_RESIDENCY_REFERENCE`; each new plan equal to the old, field for f
 | Inkling, toy, decode step (routed) | 12,822 | 12,344 | **675.8 s** (488 + 481 + 8,107 + 7,544 fits) | **0.21 s** (one fit a pass) |
 | SmolLM2-1.7B, 6 captures | 471-748 | 700-789 | 0.55-2.46 s (8.3 s in all) | 0.03-0.10 s (0.43 s) |
 | Qwen3.5-4B, 4 captures | 1,912 / 1,916 / 5,503 / 8,575 | 2,322-8,512 | 18.4 / 20.1 / 198.7 / 530.1 s (in the card's build) | 0.13 / 0.13 / 0.42 / 0.76 s |
-| Inkling, toy, chunks of 8 and 16 (routed) | 27,601 / 38,795 | 27,157 / 38,389 | not finished: over 35 min on the first (old against new still running when this was written) | 1.07 / 2.11 s |
-| Inkling 2 Mini, BFP4, step and chunk of 8 | 12,346 / 27,710 | 14,650 / 30,723 | not run (budget 0: every class left out, one fit each) | 0.43 / 2.09 s |
+| Inkling, toy, chunks of 8 and 16 (routed) | 27,601 / 38,795 | 27,157 / 38,389 | over 35 min on the first (stopped; certified equal) | 1.07 / 2.11 s |
+| Inkling 2 Mini, BFP4, step and chunk of 8 | 12,346 / 27,710 | 14,650 / 30,723 | hours (budget 0: every class left out, a quadratic fit each; certified equal) | 0.43 / 2.09 s |
 
 `Plan::check` takes 0.000-0.029 s on each. The new planner fits once a pass on every recorded graph: the live-bytes
 bound reaches the budget at exactly the count whose fit fits.
