@@ -111,11 +111,12 @@ const CHAT: [i32; 20] = [
     149876, 151451, 149879, 151194, 30, 200010,
 ];
 
-/// The pretrained prelude (its first two layers, then the final mix, norm and head) under the
-/// reference contract on the card (experts F32, dense; the checkpoint's BF16 matrices stored BF16)
-/// against burn-flex (experts from the bank, routed only), eagerly: teacher-forced top-1 equal at
-/// every position. A prelude because the whole model's F32 experts (98 GB) fit neither the card nor
-/// the host.
+/// The pretrained prelude (its first block: five sliding layers and the first full-attention layer,
+/// with its dynamic convolutions; then the final mix, norm and head) under the reference contract on
+/// the card (experts F32, dense, 24.5 GB; the checkpoint's BF16 matrices stored BF16) against
+/// burn-flex (experts from the bank, routed only), eagerly: teacher-forced top-1 equal at every
+/// position. A prelude because the whole model's F32 experts (98 GB) fit neither the card nor the
+/// host.
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),
@@ -124,7 +125,7 @@ const CHAT: [i32; 20] = [
 fn the_pretrained_prelude_runs_on_the_card_as_on_flex() {
     use tt_models::inkling::INKLING_2_MINI;
     use tt_models::quant::Format;
-    let cfg = INKLING_2_MINI.prelude(2);
+    let cfg = INKLING_2_MINI.prelude(6);
     let config = Config {
         tiles: Some(burn_tt::TileChoice::All),
         ..Config::default()
@@ -136,10 +137,14 @@ fn the_pretrained_prelude_runs_on_the_card_as_on_flex() {
         6,
         || Inkling::<Flex>::pretrained(&cfg, &FlexDevice).unwrap().0,
         |d| {
-            Inkling::<burn_tt::TtBackend>::pretrained(&cfg, d)
-                .unwrap()
-                .0
-                .for_inference(burn_tt::Numerics::Reference, Format::F32)
+            Inkling::<burn_tt::TtBackend>::pretrained_for_inference(
+                &cfg,
+                burn_tt::Numerics::Reference,
+                Format::F32,
+                d,
+            )
+            .unwrap()
+            .0
         },
     );
 }
@@ -182,37 +187,9 @@ fn rss_gb() -> f64 {
 fn the_model_traced_under_the_performance_contract_agrees_with_transformers() {
     use tt_models::generate::{Shapes, TracedGenerator};
     use tt_models::inkling::INKLING_2_MINI;
-    use tt_models::prompt_sets::{agreement, inkling_2_mini::CASES, Case};
+    use tt_models::prompt_sets::{agreement, inkling_2_mini::CASES};
     use tt_models::quant::Format;
 
-    // burn-flex, teacher-forced, every position in one pass: F32, then the card's values emulated.
-    let teacher = |model: &Inkling<Flex>| -> Vec<Vec<Vec<f32>>> {
-        CASES
-            .iter()
-            .map(|c: &Case| {
-                let n = c.continuation.len();
-                let mut ids = c.prompt.to_vec();
-                ids.extend_from_slice(&c.continuation[..n - 1]);
-                let t = ids.len();
-                let mut state = model.state(&FlexDevice);
-                let all = model
-                    .logits_all(
-                        burn::tensor::Tensor::from_data(
-                            burn::tensor::TensorData::new(ids, [1, t]),
-                            &FlexDevice,
-                        ),
-                        &mut state,
-                    )
-                    .into_data()
-                    .to_vec::<f32>()
-                    .unwrap();
-                let v = INKLING_2_MINI.unpadded_vocab;
-                (c.prompt.len() - 1..t)
-                    .map(|r| all[r * v..(r + 1) * v].to_vec())
-                    .collect()
-            })
-            .collect()
-    };
     let (flex, emulated) = tt_ttsim::outside_fork(|| {
         let (model, _) = Inkling::<Flex>::pretrained(&INKLING_2_MINI, &FlexDevice).unwrap();
         let flex = teacher(&model);
@@ -444,4 +421,35 @@ fn trace_footprint() {
             }
         });
     }
+}
+
+/// burn-flex's teacher-forced logits over the prompt set: every position of each case in one pass.
+fn teacher(model: &Inkling<Flex>) -> Vec<Vec<Vec<f32>>> {
+    use tt_models::inkling::INKLING_2_MINI;
+    use tt_models::prompt_sets::inkling_2_mini::CASES;
+    CASES
+        .iter()
+        .map(|c| {
+            let n = c.continuation.len();
+            let mut ids = c.prompt.to_vec();
+            ids.extend_from_slice(&c.continuation[..n - 1]);
+            let t = ids.len();
+            let mut state = model.state(&FlexDevice);
+            let all = model
+                .logits_all(
+                    burn::tensor::Tensor::from_data(
+                        burn::tensor::TensorData::new(ids, [1, t]),
+                        &FlexDevice,
+                    ),
+                    &mut state,
+                )
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap();
+            let v = INKLING_2_MINI.unpadded_vocab;
+            (c.prompt.len() - 1..t)
+                .map(|r| all[r * v..(r + 1) * v].to_vec())
+                .collect()
+        })
+        .collect()
 }

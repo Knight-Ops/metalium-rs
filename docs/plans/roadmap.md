@@ -265,8 +265,9 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
     (the chains compute whole 32-row tiles for one row): up to ~70 ms, no new kernel;
   - the fused decode attention with the relative bias, sink and gate: ~20-35 ms;
   - then op count: ~5,600 small ops at ~22 us (~125 ms), as Qwen3.5;
-  - BFP8 experts (BFP4's 8.6 points of top-1 are the format's, not the card's) need host-side
-    packing or two cards.
+  - BFP8 experts (99.22% top-1 emulated, against BFP4's 91.41%) need host-side packing (an upload
+    of packed BFP tiles, `burn_tt::storage` and `Session`: no F32 copy on the card, which fragments
+    GDDR below what 27 GB of experts need) or two cards.
 - [ ] **Mixture of experts, generic** (Inkling 2 Mini first; Qwen3.6/3.8 need it too). Today a MoE
   model can run only densely: every expert's weights read a token. Next, in order:
   - device-selected expert reads: a product's `B` read at expert offsets a routing result on the card

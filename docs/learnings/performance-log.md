@@ -516,8 +516,11 @@ and the profile's `ops.tsv`.
 - One product over a layer's 128 experts: two layers filled a unit's program cache (244 of 246 KB);
   chunks of 32 of one shape share their programs (the whole model's traces fit).
 - BFP8 experts dense: 24 layers' BFP8 experts leave ~611 MB a channel and the two BF16 tables need
-  ~232 MB a channel each, in runs the stored experts leave shorter. Today every stored matrix passes
-  through the card as F32 first.
+  ~232 MB a channel each, in runs the stored experts leave shorter; loaded the other way (tables
+  first, experts staged in chunks of 8, 10.6 MB a channel), the channels fragment to runs of 5.5 MB
+  (2026-11-26). Today every stored matrix passes through the card as F32 first. BFP8 is the format
+  worth fitting: emulated on burn-flex, top-1 99.22% and top-5 100% against HuggingFace (BFP4's
+  91.41%).
 - The step's capture without reuse: every visit's intermediates held (a one-row activation is whole
   32-row tiles, the MoE's ~4.7 MB each) filled GDDR by its 301st op.
 

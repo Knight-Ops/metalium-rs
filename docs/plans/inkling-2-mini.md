@@ -96,8 +96,11 @@ than the host's 62 GB or the card's 32 GB:
     burn-flex at every position, logits within 2.9e-2 of 1.58;
   - the toy model traced: bit for bit its fixed-shape schedule run eagerly on the card, top-1 equal
     to burn-flex (prompts padding chunks of 16 and 8), built in 5.1 s, 116 ms a step on one tile;
-  - the pretrained prelude (2 layers) under the reference contract (F32 experts, dense): top-1 equal
-    to burn-flex at every position, logits within 2.1e-2 of 25.5, the free-running tokens identical.
+  - the pretrained prelude under the reference contract (F32 experts, dense): its first block, five
+    sliding layers and the first full-attention layer (dynamic convolutions, its relative bias): top-1
+    equal to burn-flex at every position (closest margin 0.0084), logits within 0.245 of 24.7, the
+    free-running tokens identical (2026-11-26). The whole model's F32 experts (98 GB) fit neither the
+    card nor the host: the reference contract is the prelude's and the toy model's.
 - [x] The whole model under the performance contract, traced (`step278_inkling::the_model_traced_...`,
   card 1, `1795647097`). **BFP4 experts**: BFP8's do not fit one card dense (~611 MB free a channel
   after them; each BF16 table needs ~232 MB a channel in longer runs). What it took to fit and trace:
@@ -112,6 +115,14 @@ than the host's 62 GB or the card's 32 GB:
   - **Recorded:** what BFP4 costs: the emulated model against burn-flex F32, PCC 0.947 and 8.6
     points of top-1 against HuggingFace (burn-flex F32: 100%). The 1.7B's BFP4 `gate|up` option is
     recorded for the same reason.
+- [ ] **BFP8 experts on the card: blocked, out of this lane's scope.** Their quality, emulated on
+  burn-flex: top-1 **99.22%**, top-5 100% against HuggingFace (BFP4's: 91.41%, 99.22%), so BFP8 is
+  the format worth fitting. They do not fit one card through today's loading, which packs every
+  stored matrix on the card from an F32 copy: experts first, ~611 MB free a channel is left and the
+  tables find no run (2026-11-25); tables and the rest first, the experts staged in chunks of 32
+  (42 MB a channel) and then of 8 (10.6 MB) find none either, the channels left with 551 MB free in
+  runs of at most 5.5 MB (2026-11-26, card 1). The fix is host-side packing (an upload of packed
+  BFP tiles: `burn_tt::storage`, `Session`), which this lane may not touch; or two cards.
 - [x] Decode at batch 1: **312.1 ms a step** host-timed (`1795647097`), 325.5 ms on the card profiled
   (`1795650717`, 394 replays, 6,545 of 6,647 ops stamped). Scoreboard and log rows.
 - [x] `step12_mnist` on card 1: 8 of 8 (its two-chip gate also opened card 0: roadmap, the runner's
