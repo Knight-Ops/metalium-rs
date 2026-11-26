@@ -1569,6 +1569,13 @@ From decode-to-bandwidth.md Phase 10 (F27), `silicon_bench_memory::gddr_readers_
   they took 113-154, and the product is ~20 us faster a layer; at 1 every unit is too slow. Latency-bound reads (few
   tiles a unit, few units) lose ~3% at 2, so only a weight stream's reads use it (`record::GATHER_STREAM`,
   `dm::STREAM_CAP`, default 2; [log](performance-log.md#the-weight-stream-metered-what-is-read-ahead-the-prefetchs-wait-and-each-units-own-time-2026-10-22-card-0)).
+- **The same order holds for the batched decode attention, and evening it does not pay there** (2026-11-24, card 0,
+  [log](performance-log.md#w3-attentions-read-rate-metered-the-mask-read-once-a-unit-2026-11-24-card-0)).
+  - With every unit reading its keys and values at once (120 units, tile requests at cap 8), a unit's issue time
+    falls with its translated row: 408 us at y = 2 to 194 at y = 11. It is flat by column (286-301) and by the
+    channel a unit reads most (284-299).
+  - A lower cap evens them (reads alone 457 -> 416 us at cap 2), but the whole op is no faster (480.6 -> 495.2). Its
+    units alternate reads and kernels, other units read meanwhile, and a lower cap only slows a unit's own reads.
 
 ## A credit between tiles: a NoC atomic after the mover's requests (2026-10-28, ttsim and cards 0 and 1)
 

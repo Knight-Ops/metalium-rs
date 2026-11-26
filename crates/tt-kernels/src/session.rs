@@ -9535,7 +9535,8 @@ impl<T: Transport> Session<T> {
         });
         let out = match work {
             Ok(work) => {
-                let units = units.min(work.jobs.len());
+                // The units its jobs were built for: each unit's first job reads the mask.
+                let units = crate::attention::job_units(units, work.jobs.len());
                 self.execute_on(work, units, budget)
             }
             Err(e) => Err(e),

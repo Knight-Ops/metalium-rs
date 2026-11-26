@@ -592,7 +592,7 @@ fn decode_products() {
 /// `TT_CONTRACT_PIPELINE_UNITS=0,1,12` prints those units' own batches.
 fn pipeline(s: &mut Card, what: &str, op: impl Fn(&mut Card) -> DramTensor) {
     let picked = tt_tests::pipeline_meter::units_named("TT_CONTRACT_PIPELINE_UNITS");
-    tt_tests::pipeline_meter::pipeline(s, what, &picked, op);
+    tt_tests::pipeline_meter::pipeline(s, what, &picked, 0, op);
 }
 
 fn prefill_shapes() -> Vec<[usize; 3]> {

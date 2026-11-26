@@ -424,6 +424,14 @@ Detail: [batched-decode.md](../plans/batched-decode.md).
   Batch 16 -2 to -5%; batch 8 -1 to -3%, but +2.0% at 256-token prompts. Gate `step209_attention_rows`, grouped cases (two negative controls
   watched failing). Also: a capture refused for programs scattered between other traces' is taken again in a cleared
   program cache (`TraceError::ProgramsScattered`).
+- **P1, attention's read rate metered; the mask read once a unit** (2026-11-25, card 0, `1795538581` /
+  `1795541578`, meter `1795537457`, profiles `1795544423` / `1795548659`,
+  [log](../learnings/performance-log.md#w3-attentions-read-rate-metered-the-mask-read-once-a-unit-2026-11-24-card-0)):
+  the 1.7B's batch-32 step at 256-token prompts 28.96 -> **28.47 ms** (-1.7%; 0.87x tt-metal), batch 8 / 16 -1.6 /
+  -1.9% there, batch 1 unchanged, bit for bit. Each unit's first job reads the mask into a slot that no longer moves
+  with `G` (`attention::job_units`, shared with the session's round robin). The meter (`pipeline_meter::ranked_units`,
+  `skew.tsv` by channel) found the readers' 1.47x spread by grid row, not channel. A refused capture's retry no
+  longer inherits the refused capture's failures. Gate `step209`'s `a_unit_s_later_jobs_reuse_its_mask`.
 
 ## Prefill and long context
 

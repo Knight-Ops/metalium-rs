@@ -17,6 +17,7 @@ use std::time::Instant;
 
 use tt_kernels::attention::{probe_stages, Item};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
+use tt_kernels::profile_mode::OpBytes;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem};
 use tt_kernels::trace::TraceId;
@@ -55,6 +56,23 @@ fn replay_us(s: &mut Card, trace: TraceId) -> f64 {
         .collect();
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     v[v.len() / 2]
+}
+
+/// What `op` moves through GDDR, as its capture's records count it (`trace::OpRecord::bytes`):
+/// slots and every list's reads, not the operands' data.
+fn op_bytes(s: &mut Card, op: impl FnOnce(&mut Card) -> DramTensor) -> OpBytes {
+    s.set_count_trace_bytes(true);
+    s.begin_trace().unwrap();
+    let out = op(s);
+    let id = s.end_trace().unwrap();
+    s.set_count_trace_bytes(false);
+    let mut bytes = OpBytes::default();
+    for o in s.trace_ops(id).unwrap() {
+        bytes.add(&o.bytes);
+    }
+    s.release_trace(id).unwrap();
+    s.free(out).unwrap();
+    bytes
 }
 
 fn op_us(s: &mut Card, mut op: impl FnMut(&mut Card) -> DramTensor) -> (f64, DramTensor) {
@@ -387,12 +405,25 @@ fn attention_rows_batched() {
 /// The overlap's ceiling is the whole op less the larger of the two. `TT_ATTENTION_ARENA=capture`
 /// plans every traced op in a model capture's arena (96 KiB kept for a residency region), so its
 /// heads a job are the model's. `TT_ATTENTION_PIPELINE=1` (a `--profile` build) also meters each
-/// variant in the profile mode's pipeline detail (`tt_tests::pipeline_meter`).
+/// variant in the profile mode's pipeline detail (`tt_tests::pipeline_meter`), its units ranked
+/// by their reads' issue time against their grid position and channels.
+///
+/// Attention's read rate (`docs/plans/batched-decode.md`, P1): each variant also reports the
+/// bytes its capture's records read (slots, the mask's runs and the query rows), and the whole op
+/// and the reads alone run again without the mask's reads (`probe_skip_mask`), which bounds what
+/// reading the mask once a job costs. `TT_IN_FLIGHT_CAP` (B's own cap) is swept by process;
+/// `TT_ATTENTION_ITEMS` picks the item counts (default `1024,256`).
 #[test]
 #[ignore = "benchmark"]
 fn attention_rows_read_ahead_bound() {
-    use tt_kernels::attention::{probe_skip_gathers, probe_stages};
+    use tt_kernels::attention::{probe_skip_gathers, probe_skip_mask, probe_stages};
     let card = device_index();
+    let counts: Vec<usize> = std::env::var("TT_ATTENTION_ITEMS").map_or(vec![1024, 256], |v| {
+        v.split(',').map(|x| x.trim().parse().unwrap()).collect()
+    });
+    // B's own reads' cap, as `DataMover` sets it (`TT_IN_FLIGHT_CAP`, a development knob).
+    let cap = std::env::var("TT_IN_FLIGHT_CAP")
+        .unwrap_or_else(|_| tt_isa::dm::TILE_IN_FLIGHT_CAP.to_string());
     let lengths: Vec<usize> = std::env::var("TT_ATTENTION_LENGTHS").map_or(vec![256, 512], |v| {
         v.split(',').map(|x| x.trim().parse().unwrap()).collect()
     });
@@ -438,9 +469,8 @@ fn attention_rows_read_ahead_bound() {
                 )
                 .unwrap()
             };
-            for n in [1024usize, 256] {
+            for &n in &counts {
                 let items = &all[..n];
-                let kv_mb = (n * 2 * l * d * 2) as f64 / 1e6;
                 // The replay keeps the eager op's bits (the variants below do not: timing only).
                 let eager = op(&mut s, items);
                 let want = s.download(&eager).unwrap();
@@ -462,27 +492,45 @@ fn attention_rows_read_ahead_bound() {
                         .collect::<Vec<_>>(),
                     "l {l}, {n} items: the replay is the eager op"
                 );
-                let variants: [(&str, u32, bool); 3] = [
-                    ("whole op", u32::MAX, false),
-                    ("reads and writes, the maximum alone", 1 << 2, false),
-                    ("kernels and writes, no reads", u32::MAX, true),
+                // (name, kernels kept, reads skipped, mask skipped)
+                let variants: [(&str, u32, bool, bool); 5] = [
+                    ("whole op", u32::MAX, false, false),
+                    ("reads and writes, the maximum alone", 1 << 2, false, false),
+                    ("kernels and writes, no reads", u32::MAX, true, false),
+                    ("whole op, no mask", u32::MAX, false, true),
+                    (
+                        "reads and writes, the maximum alone, no mask",
+                        1 << 2,
+                        false,
+                        true,
+                    ),
                 ];
-                let mut times = [0.0f64; 3];
-                for (t, &(name, stages, skip)) in times.iter_mut().zip(&variants) {
+                let mut times = [0.0f64; 5];
+                for (t, &(name, stages, skip, no_mask)) in times.iter_mut().zip(&variants) {
                     probe_stages(stages);
                     probe_skip_gathers(skip);
+                    probe_skip_mask(no_mask);
                     let before = s.dataflow_stats().clone();
                     let out = op(&mut s, items);
                     s.free(out).unwrap();
                     let after = s.dataflow_stats().clone();
+                    let bytes = op_bytes(&mut s, |s| op(s, items));
                     let (us, out) = op_us(&mut s, |s| op(s, items));
                     s.free(out).unwrap();
                     *t = us;
+                    // `b`: the gathers' `B`, the keys and values in their slots; the rest of the
+                    // reads are the mask's runs and the query rows.
+                    let (kv, rest) = (bytes.b, bytes.read - bytes.b);
                     println!(
-                        "MEASURE attention-ahead l {l} {n} items {arena}: {name} {us:.1} us \
-                         ({:.0} GB/s of keys and values); eager: {} regions, {} batches, {} pack \
-                         waits, {} release waits",
-                        kv_mb * 1e3 / us,
+                        "MEASURE attention-ahead l {l} {n} items {arena} cap {cap}: {name} {us:.1} us; \
+                         reads {:.1} MB ({:.1} keys and values, {:.1} mask and queries) in {} \
+                         entries, {:.0} GB/s; eager: {} regions, {} batches, {} pack waits, {} \
+                         release waits",
+                        bytes.read as f64 / 1e6,
+                        kv as f64 / 1e6,
+                        rest as f64 / 1e6,
+                        bytes.reads,
+                        bytes.read as f64 / 1e3 / us,
                         after.regions - before.regions,
                         after.batches - before.batches,
                         after.pack_waits - before.pack_waits,
@@ -491,20 +539,28 @@ fn attention_rows_read_ahead_bound() {
                     if metered {
                         tt_tests::pipeline_meter::pipeline(
                             &mut s,
-                            &format!("attention l {l} {n} items {arena} {name}"),
+                            &format!("attention l {l} {n} items {arena} cap {cap} {name}"),
                             &[],
+                            8,
                             |s| op(s, items),
                         );
                     }
                 }
                 probe_stages(u32::MAX);
                 probe_skip_gathers(false);
-                let [whole_t, reads, kernels] = times;
+                probe_skip_mask(false);
+                let [whole_t, reads, kernels, no_mask, reads_no_mask] = times;
                 println!(
-                    "MEASURE attention-ahead l {l} {n} items {arena}: bound {:.1} us a layer \
-                     (whole {whole_t:.1}, reads {reads:.1}, kernels {kernels:.1}; the first \
+                    "MEASURE attention-ahead l {l} {n} items {arena} cap {cap}: bound {:.1} us a \
+                     layer (whole {whole_t:.1}, reads {reads:.1}, kernels {kernels:.1}; the first \
                      replay of the whole op {whole:.1})",
                     whole_t - reads.max(kernels),
+                );
+                println!(
+                    "MEASURE attention-ahead l {l} {n} items {arena} cap {cap}: the mask's bound \
+                     {:.1} us a layer (whole {whole_t:.1} against {no_mask:.1} without it; reads \
+                     alone {reads:.1} against {reads_no_mask:.1})",
+                    whole_t - no_mask,
                 );
             }
             s.free(mask).unwrap();

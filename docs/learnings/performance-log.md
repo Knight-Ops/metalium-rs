@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [W3: attention's read rate metered; the mask read once a unit](#w3-attentions-read-rate-metered-the-mask-read-once-a-unit-2026-11-24-card-0) | 2026-11-24 | at batch 32's Step(512) the op reads 178.6 MB a layer, not 134: 39.9 MB is the mask, read again by every job. The 1.47x spread of reads alone is by grid row (408 -> 194 us down the rows), not by channel; a lower cap evens the units but not the op (R1a not built). The mask read once a unit: the probe 480.6 -> 437.2 us, but in the model the mask is no GDDR read, so the batch-32 step 28.96 -> **28.47 ms** (-1.7%, under the 3% line, kept by the owner), batches 8 / 16 -1.6 / -1.9% at 256-token prompts, batch 1 unchanged. A refused capture's retry no longer inherits its failures |
 | [W3: A2 bounded, the next job's reads ahead](#w3-a2-bounded-the-next-jobs-reads-ahead-killed-before-building-2026-11-24-card-0) | 2026-11-24 | killed before building: at batch 32's Step(512) the reads alone are 456 of 482 us in a capture's arena (bound 26.4 us a layer, 0.63 ms a step, 2.2%); Step(256) and batch 8 2.2-2.6% (3.7% at batch 8's Step(256)). With every unit reading at once the keys and values move at ~294 GB/s, the slowest unit's reads 1.44x the mean's; a unit's reads and kernels alternate, but other units read meanwhile. Next: attention's read rate and the units' spread, then the attended length |
 | [W3: batched decode attention, several heads a job](#w3-batched-decode-attention-several-heads-a-job-2026-11-24-card-0) | 2026-11-24 | a job of `G` heads, each kernel over every head's tiles, bit for bit; every unit `ceil(heads / units)` heads or one fewer, in the same number of jobs. Batch-32 decode step **20.91 / 24.84 / 34.02 -> 18.96 / 23.26 / 28.96 ms** at 32 / 128 / 256-token prompts (1,687 tokens/s; 1.31x tt-metal at short context, 0.86x at 256); batch 16 -2 to -5%, batch 8 -1 to -3% but +2.0% at 256-token prompts. The probe at 1,024 items: 178 -> 106 us at `l` = 64, 556 -> 484 at 512, where reads are now most of it (A2 next). A capture refused for programs scattered between other traces' is taken again in a cleared cache |
 | [W3: several prompts in one prefill chunk](#w3-several-prompts-in-one-prefill-chunk-2026-11-23-card-0) | 2026-11-23 | a chunk of every prompt a replay (`[B, c]`), written into each sequence's block of the batch cache: batch 32 prefill 782.8 -> **171.7 ms** at 32-token prompts, 1,016 -> 410.5 at 128; end to end 976 -> **1,375** and 793 -> 1,037 tokens/s; 256-token prompts still one at a time (32 x 256 rows do not capture: programs past a unit's program cache); decode unchanged |
@@ -457,6 +458,124 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## W3: attention's read rate metered; the mask read once a unit (2026-11-24, card 0)
+
+The batched-decode plan's box after A2 (`docs/plans/batched-decode.md`, P1, "attention's read rate"; results in
+its Results, "P1: attention's read rate"). A2 left the batched decode attention at batch 32's Step(512) as its reads,
+said to move 134 MB a layer at ~294 GB/s with the slowest unit's reads 1.44x the mean's. The decision rules were
+written before any run.
+
+**The meter.** `silicon_probe_attention_rows::attention_rows_read_ahead_bound`, extended:
+- each variant's bytes as its capture's records count them (`Session::set_count_trace_bytes`, `OpBytes`): the
+  gathers' `B` (keys and values in their slots) apart from the rest (the mask's runs, the query rows);
+- two more variants without the mask's reads (`attention::probe_skip_mask`, timing only), and the mask's bound;
+- B's cap swept by process (`TT_IN_FLIGHT_CAP`), `TT_ATTENTION_ITEMS` to pick the item counts;
+- in the pipeline detail (`TT_ATTENTION_PIPELINE=1`, a `--profile` build) every unit's issue time set against its
+  grid position and its read bytes by channel (`tt_tests::pipeline_meter::ranked_units`); the profile mode's
+  `skew.tsv` gains a unit's span reads by channel (`ch0_mb`..`ch7_mb`, `OpBytes::span_channels`).
+
+Tree `d3d0674` + the meter, release, card 0, the performance contract's operands, a capture's arena.
+
+**The bytes** (batch 32, Step(512), a layer): **178.6 MB**, not 134: 138.4 MB of keys and values in 2,112-byte slots
+and **39.9 MB of the mask**, which every job read again (a `READ_RUN` of 16 FP32 tiles, 66.6 KB a job, 512 jobs at
+`G` = 2), and 0.3 MB of query rows. The whole op moves them at ~372 GB/s, the reads alone at ~391.
+
+**The sweep** (us a layer, batch 32; runs `1795537393` cap 8, `1795537400` cap 2, `1795537408` cap 3,
+`1795537415` cap 4; `1795537354` cap 8 at batches 32 and 8):
+
+| Step(512) | cap 8 | cap 4 | cap 3 | cap 2 |
+|---|--:|--:|--:|--:|
+| whole op | 480.6 | 480.5 | 482.4 | 495.2 |
+| reads alone | 457.0 | 434.1 | 425.8 | 415.8 |
+| whole op, no mask | 431.0 | 437.9 | 443.9 | 455.8 |
+| reads alone, no mask | 373.2 | 346.9 | 337.2 | 327.8 |
+
+At Step(256) the whole op is 249.9 / 253.7 / 257.0 / 265.4 at caps 8 / 4 / 3 / 2, and the mask's bound 8.2 us.
+- **The cap evens the readers but does not speed the op:** the reads alone reach 430 GB/s at cap 2, but in the
+  whole op a unit's reads alternate with its kernels while other units read, and a lower cap only slows a unit's own
+  reads. R1a (attention's gathers as streams) was not built, as fixed beforehand.
+- **The mask's bound** is 49.6 / 54.9 us a layer at Step(512) (two processes), over the 36 us rule: R1b built.
+
+**Which units are slow, and why** (`1795537457`, cap 8, Step(512), 1,024 items):
+- **reads alone: by grid row, nothing else.** Mean issue by translated row y = 2..11: 408, 404, 380, 343, 308, 266,
+  228, 213, 197, 194 us; by column 286-301; by the channel a unit reads most 284-299. The 1.47x spread is the
+  unfair service by position among the readers (operating notes, 2026-10-22), not the channels a head lies on;
+- **whole op: 1.16x, by the deal.** The slowest units are those with 9 heads (kernel 258 us against 231 for 8);
+  rows move it little (165-184 us of issue). Without the mask 1.08x and flat by row, column and channel.
+
+**R1b, the mask read once a unit.** The mask's slot first in the job's arena (`attention::plan_slots`), where it does
+not move with a job's heads, and read only by each unit's first job (`attention::job_units`, which the session's
+round robin now shares). The same bytes in the same slot: bit for bit. The probe (`1795537853`):
+
+| us a layer, cap 8 | before | R1b | change |
+|---|--:|--:|--:|
+| batch 32, Step(512) | 480.6 | **437.2** | -43.4 (-9.0%) |
+| batch 32, Step(256) | 249.9 | 243.8 | -6.1 |
+| batch 8, Step(512) | 157.6 | 150.9 | -6.7 |
+| batch 8, Step(256) | 85.7 | 86.5 | +0.8 |
+
+The bytes at Step(512) 178.6 -> 146.7 MB. The A2 bound reopens a little (whole less reads alone, 45.5 us a layer at
+Step(512)), still under the 3% rule.
+
+**Gates** (card 0): `step209_attention_rows` 7 of 7 (`1795537760`), with the new
+`a_unit_s_later_jobs_reuse_its_mask` (ttsim and silicon; watched failing with the mask's slot after the keys, 1,152
+of 1,280 outputs; its control, the mask unread, 704 / 1,280 differ); `step273_bf16_kv_cache` 4 of 4
+(`1795537769`); `step277_batched_decode` 4 of 4 (`1795537775`); `step12_mnist` 8 of 8. On the final tree:
+`step209_attention_rows` 7 of 7 (`1795660018`, and ttsim), `step269_performance_contract` 2 of 2 and
+`step277_batched_decode` 4 of 4 (`1795660045`).
+
+**In the model** (`traced_batched_generation`, SmolLM2-1.7B, performance contract, BF16 cache, card 0; decode step
+median, ms):
+
+| batch 32 | 32-token prompts | 128 | 256 |
+|---|--:|--:|--:|
+| before (`1795502484`, `1795505252`) | 18.97 / 18.96 | 23.24 / 23.28 | 28.96 / 28.96 |
+| **R1b** (`1795538581`, `1795541578`) | **18.95 / 18.98** | **23.15 / 23.15** | **28.49 / 28.45** |
+| change | 0.0% | -0.5% | **-1.7%** (-0.49 ms) |
+
+**Below the 3% line, and why the probe overstated it.** The probe predicted -1.04 ms (43.4 us a layer). Profiled in
+the model (`--profile`, the same binary, the old every-job read restored by a temporary switch, since deleted):
+
+| batch 32, Step(512), a layer | R1b (`1795544423`) | the mask every job (`1795548659`) |
+|---|--:|--:|
+| attention, us | **505.1** | 518.1 |
+| GDDR reads, the records' count, MB | 138.67 | 138.67 |
+| GDDR reads, the card's count, MB | 139.40 | 139.50 |
+| a replay, ms | 28.50 | 28.82 |
+
+In the model's capture the mask is not read from GDDR: the records count no mask bytes, and reading it every job
+adds 0.09 MB a layer on the card. The probe's mask was a GDDR tensor, 40 MB a layer. So R1b saves 13 us a layer in
+the model (0.31 ms a replay, profiled; -0.47 / -0.51 ms in the two benches), from repeated reads that never reached
+GDDR. Where the model's mask lives (likely the residency plan's L1) was not separated. **Kept by the owner as an
+exception** (2026-11-25): bit for bit, no knob, -1.7% at batch 32's 256-token prompts.
+
+**Batches 8, 16 and 1.** For the A runs the old behaviour was restored in the same binary by temporary switches
+(the mask's slot after the keys, read every job), since deleted.
+
+| decode step, ms | old (`1795652386`) | R1b (`1795630858`, `1795656167`) |
+|---|--:|--:|
+| batch 8, 32-token prompts | 15.70 | 15.69 / 15.45 |
+| batch 8, 128 | 17.12 | 17.06 / 17.03 |
+| batch 8, 256 | 20.02 | **19.72 / 19.70** |
+| batch 16, 32-token prompts | 17.06 | 17.36 / 16.64 |
+| batch 16, 128 | 19.32 | 19.39 / 19.31 |
+| batch 16, 256 | 23.06 | **22.66 / 22.61** |
+
+- **The 32-token rows are not a change:** 64 steps from 32 tokens are half Step(64), half Step(128), and the median
+  falls between the two (p10 15.34-15.35 / 16.59-16.61, p90 15.92-15.94 / 17.40-17.54 in all three runs). Read
+  them by p10 and p90, not the median.
+- **Batch 1**, ABBA (A the old slot order): 7.958 / 7.832 / 7.861 / 7.849 ms at 32-token prompts, 8.245 / 8.230 /
+  8.234 / 8.211 at 128, 8.730 / 8.704 / 8.725 / 8.736 at 256 (`1795634623`, `1795636339`, `1795637890`,
+  `1795639442`): within 0.5%. At `G` = 1 a unit's only job reads the mask, as before.
+
+**The bench's capture retry, fixed.** The first R1b bench (`1795537901`) died in the build: a decode step's capture
+was refused for scattered programs at its argmax (`TtError::ProgramsScattered`), and its retry, in a cleared cache,
+failed at its first in-place cache write with "an earlier device op failed": the refused capture's argmax failure
+stayed the attachment's (`Ids::failed`). `TracedInference::capture_pass_packed` now forgets the failures recorded
+inside the capture it retries, and no earlier one (`Ids::forget_failures_since`, unit test
+`a_refused_capture_s_failures_are_forgotten_and_no_earlier_one`). Seen working: the every-job profile's build
+(`1795548659`) met the same refusal at its argmax, captured again and passed.
 
 ## W3: A2 bounded, the next job's reads ahead: killed before building (2026-11-24, card 0)
 

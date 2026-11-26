@@ -123,6 +123,18 @@ pub fn probe_skip_gathers(on: bool) {
     PROBE_SKIP_GATHERS.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Whether every job's mask read is left out ([`probe_skip_mask`]).
+static PROBE_SKIP_MASK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Leave out every job's read of the mask (its `READ_RUN` of `nt` tiles), everything else kept,
+/// so a probe can time what reading the mask once a job costs: the kernels add whatever the
+/// mask's slots hold and **the result is wrong**. For `silicon_probe_attention_rows` only
+/// (attention's read rate, `docs/plans/batched-decode.md`).
+#[doc(hidden)]
+pub fn probe_skip_mask(on: bool) {
+    PROBE_SKIP_MASK.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Whether each head's positions run as two halves on two units ([`probe_split`]).
 static PROBE_SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -192,7 +204,8 @@ fn slot_at(base: u64, n: usize) -> u64 {
 /// Each head's slots run one after another in each of [`Slots`]' regions: head `i`'s first `q`
 /// tile at `q + i kt` slots, its keys at `k + i kt nt` (`kv_slot`s), its scores at `s + i nt`, its
 /// maximum at `max + i`, its values at `v + i nt dvt`, its output at `o + i dvt`. One head's
-/// layout is the layout of a job of one.
+/// layout is the layout of a job of one. The mask comes first, at the arena's base whatever `g`
+/// is, so a unit's later jobs find it where its first job read it ([`attention_rows`]).
 fn plan_slots(tiles: [usize; 3], g: usize, kv_slot: u64) -> Option<Slots> {
     let [kt, nt, dvt] = tiles;
     let arena = crate::l1::arena();
@@ -205,10 +218,11 @@ fn plan_slots(tiles: [usize; 3], g: usize, kv_slot: u64) -> Option<Slots> {
         at += n as u64 * slot;
         here
     };
+    let mask = take(nt, TILE_SLOT);
     Some(Slots {
         q: take(g * kt, TILE_SLOT),
         k: take(g * kt * nt, kv_slot),
-        mask: take(nt, TILE_SLOT),
+        mask,
         s: take(g * nt, TILE_SLOT),
         t: take(g * nt, TILE_SLOT),
         max: take(g, TILE_SLOT),
@@ -308,6 +322,13 @@ fn deal(heads: usize, units: usize, per_job: usize) -> Vec<Vec<usize>> {
         }
     }
     jobs
+}
+
+/// The units `jobs` jobs of [`attention_rows`] built for `units` run on: job `j` on unit
+/// `j % job_units(units, jobs)` (`Session::enqueue_work`'s round robin). [`attention_rows`] reads
+/// the mask only in each unit's first job, so the session runs its jobs on exactly these.
+pub fn job_units(units: usize, jobs: usize) -> usize {
+    units.min(jobs).max(1)
 }
 
 /// Most heads one job of [`attention_rows`] holds for a problem of these dims (`[m, d, l, dv]`)
@@ -678,8 +699,14 @@ pub fn attention_rows(
         let rmask = mask.tensor_ref();
         let rq = q.tensor_ref().encode();
         let deal = deal(heads.len(), units, per_job);
+        // Job `j` runs on unit `j % spread`, its jobs in order: the first `spread` are each unit's
+        // first, and only they read the mask. A unit's later jobs find it in the same slot (the
+        // arena's base, `plan_slots`), which no job writes: the same bytes in the same place, so
+        // the same bits, and `nt` tiles a unit rather than a job (attention's read rate,
+        // `docs/plans/batched-decode.md`: ~40 MB a layer at batch 32's Step(512)).
+        let spread = job_units(units, deal.len());
         let mut jobs = Vec::with_capacity(deal.len());
-        for job in deal {
+        for (j, job) in deal.into_iter().enumerate() {
             let job_heads: Vec<(usize, Item)> = job.iter().map(|&h| heads[h]).collect();
             let g = job_heads.len();
             let at = plan_slots([kt, nt, dvt], g, route.b_slot())
@@ -815,22 +842,24 @@ pub fn attention_rows(
                     }
                 }
             }
-            // The mask, the same row for every head, once a job: between the keys and the values,
-            // where a job of one head has always read it.
-            gather.extend([
-                [
-                    record::READ_RUN,
-                    0,
-                    nt as u32,
-                    at.mask as u32,
-                    0,
-                    nt as u32,
-                    0,
-                    0,
-                ],
-                rmask.encode()[0],
-                rmask.encode()[1],
-            ]);
+            // The mask, the same row for every head, once a unit: in its first job, between the
+            // keys and the values, where a job of one head has always read it.
+            if j < spread && !PROBE_SKIP_MASK.load(std::sync::atomic::Ordering::Relaxed) {
+                gather.extend([
+                    [
+                        record::READ_RUN,
+                        0,
+                        nt as u32,
+                        at.mask as u32,
+                        0,
+                        nt as u32,
+                        0,
+                        0,
+                    ],
+                    rmask.encode()[0],
+                    rmask.encode()[1],
+                ]);
+            }
             gather.extend(values);
             if PROBE_SKIP_GATHERS.load(std::sync::atomic::Ordering::Relaxed) {
                 gather.clear();

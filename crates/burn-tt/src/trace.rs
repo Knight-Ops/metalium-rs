@@ -353,16 +353,20 @@ impl TracedInference {
         f: &mut impl FnMut() -> (Vec<TtTensor>, Vec<(TtTensor, TtTensor)>),
         pass: Pass,
     ) -> Result<Option<(Self, Vec<server::OutputPayload>)>, TtError> {
+        let device = inputs
+            .first()
+            .ok_or_else(|| TtError::Device("a trace needs at least one input tensor".into()))?
+            .device;
+        // The refused capture's own failures (the op refused, and any after it) are forgotten
+        // with it: the retry takes the whole graph again.
+        let before = server::run(device, |_, ids| ids.first_failure());
         match Self::capture_pass(inputs, state, &mut *f, pass) {
             Err(TtError::ProgramsScattered { detail }) => {
                 eprintln!("burn-tt: {detail}; the program caches cleared, capturing again");
-                let device = inputs
-                    .first()
-                    .ok_or_else(|| {
-                        TtError::Device("a trace needs at least one input tensor".into())
-                    })?
-                    .device;
-                server::run(device, |e, _| e.clear_unprotected_programs())?;
+                server::run(device, move |e, ids| {
+                    ids.forget_failures_since(before);
+                    e.clear_unprotected_programs()
+                })?;
                 Self::capture_pass(inputs, state, f, pass)
             }
             other => other,

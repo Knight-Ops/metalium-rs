@@ -2413,6 +2413,21 @@ impl Ids {
         }
     }
 
+    /// The attachment's first failure, if an op has failed: what
+    /// [`Ids::forget_failures_since`] puts back.
+    pub(crate) fn first_failure(&self) -> Option<Arc<TtError>> {
+        self.failed.clone()
+    }
+
+    /// Forget every failure recorded since `before` was read ([`Ids::first_failure`]). For a
+    /// capture refused whole ([`TtError::ProgramsScattered`]): it kept nothing and its graph is
+    /// taken again, so an op that failed inside it is not the attachment's failure. Kept, it
+    /// failed the retry's first in-place write (the 1.7B's batch-32 step, whose argmax was
+    /// refused after its layers' cache writes: run `1795537901`).
+    pub(crate) fn forget_failures_since(&mut self, before: Option<Arc<TtError>>) {
+        self.failed = before;
+    }
+
     /// The engine's number for the caller's `id`; an error if the op that was
     /// to make it failed (its message), or if this attachment never made it
     /// -- a tensor that outlived an earlier attachment of its device.
@@ -5966,6 +5981,28 @@ pub(crate) fn kmd_mesh_engine(
 #[cfg(test)]
 mod tests {
     use super::refuse_retired_settings;
+
+    /// A refused capture's failures are forgotten back to what the attachment had before it,
+    /// not further: an earlier failure stays.
+    #[test]
+    fn a_refused_capture_s_failures_are_forgotten_and_no_earlier_one() {
+        use super::*;
+        let fail = |what: &str| Arc::new(TtError::Device(what.into()));
+        let mut ids = Ids::default();
+        let before = ids.first_failure();
+        ids.failed = Some(fail("argmax refused"));
+        assert!(ids.healthy().is_err());
+        ids.forget_failures_since(before);
+        assert!(ids.healthy().is_ok());
+
+        ids.failed = Some(fail("an earlier op"));
+        let before = ids.first_failure();
+        ids.forget_failures_since(before);
+        let Err(TtError::EarlierFailure(why)) = ids.healthy() else {
+            panic!("the earlier failure was forgotten");
+        };
+        assert_eq!(why.to_string(), "an earlier op");
+    }
 
     #[test]
     fn arithmetic_mode_is_an_attachment_snapshot_without_per_op_server_queries() {

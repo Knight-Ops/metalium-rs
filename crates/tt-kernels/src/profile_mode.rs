@@ -239,6 +239,11 @@ impl OpBytes {
         out
     }
 
+    /// Of [`Self::span_endpoint`], each channel's bytes over its endpoints.
+    pub fn span_channels(&self) -> [u64; CHANNELS] {
+        self.span_endpoint().map(|ports| ports.iter().sum())
+    }
+
     /// Count `entries` (a list, a stream or a section; `PAIR` headers, credits and control entries
     /// move nothing) into `self`. A record that does not expand is counted as nothing: the capture
     /// validated it, so that does not happen.
@@ -3073,11 +3078,17 @@ impl ProfileReport {
 
     /// Every trace op's units, one line each, tab-separated: each unit's median work (from its last
     /// barrier's release to its arrival at the op's) and wait there, in microseconds, and its work's
-    /// 10th and 90th percentiles over the replays (last, so readers by position are unchanged).
+    /// 10th and 90th percentiles over the replays; then the GDDR bytes it read in the op's span from
+    /// each channel (`ch0_mb`.., [`OpBytes::span_endpoint`]), which say whether a unit's time follows
+    /// the channels it reads. New columns go last, so readers by position are unchanged.
     pub fn skew_tsv(&self, name: &dyn Fn(u64) -> String) -> String {
         let mut out = String::from(
-            "source\tindex\tlabel\twhat\tunit\tsamples\twork_us\twait_us\tspan_mb\tahead_mb\tspan_gbps\tpush_us\tdrain_us\tpush_words\twork_p10_us\twork_p90_us\n",
+            "source\tindex\tlabel\twhat\tunit\tsamples\twork_us\twait_us\tspan_mb\tahead_mb\tspan_gbps\tpush_us\tdrain_us\tpush_words\twork_p10_us\twork_p90_us",
         );
+        for c in 0..CHANNELS {
+            let _ = write!(out, "\tch{c}_mb");
+        }
+        out.push('\n');
         for (&id, t) in &self.traces {
             let source = name(id);
             for (i, (o, units)) in t.ops.iter().zip(t.unit_medians()).enumerate() {
@@ -3085,7 +3096,10 @@ impl ProfileReport {
                     let u = m.unit;
                     let span = o.unit_span_bytes(u);
                     let ahead = o.unit_bytes(u).map_or(0, |b| b.ahead);
-                    let _ = writeln!(
+                    let channels = o
+                        .unit_bytes(u)
+                        .map_or([0; CHANNELS], OpBytes::span_channels);
+                    let _ = write!(
                         out,
                         "{source}\t{i}\t{}\t{}\t{u}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.1}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}",
                         o.label,
@@ -3102,6 +3116,10 @@ impl ProfileReport {
                         self.us(m.work_p10),
                         self.us(m.work_p90),
                     );
+                    for b in channels {
+                        let _ = write!(out, "\t{:.3}", b as f64 / 1e6);
+                    }
+                    out.push('\n');
                 }
             }
         }

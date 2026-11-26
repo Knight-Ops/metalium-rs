@@ -299,6 +299,71 @@ fn a_unit_s_heads_in_one_job_are_each_head_s_own() {
     }
 }
 
+/// **A unit reads the mask once, in its first job, and its later jobs use that read**
+/// (`docs/plans/batched-decode.md`, P1, attention's read rate). With at most three heads a job a
+/// unit runs several jobs, of two or three heads (the mask's slot must not move with them), on
+/// one and on three units. Each fused call follows a fused call with another mask (more positions
+/// masked), so a job that found the previous call's mask in its slot would attend fewer
+/// positions: its bits equal the composition's only if every job found this call's mask.
+///
+/// **Negative control:** the same with every job's mask read dropped (`probe_skip_mask`): the
+/// jobs then find the previous call's mask, and the bits differ. So equal bits above say each
+/// unit's first job read the mask and its later jobs found it (ttsim: 704 of 1,280 differ on one
+/// unit, 1,280 on three). Watched failing with the mask's slot after the keys, where it moves with
+/// a job's heads: 1,152 of 1,280 differ on one unit.
+#[test]
+fn a_unit_s_later_jobs_reuse_its_mask() {
+    use tt_kernels::attention::{probe_heads_a_job, probe_skip_mask};
+    for tiles in [1usize, 3] {
+        let config = Config {
+            tiles: Some(TileChoice::Count(tiles)),
+            ..Config::default()
+        };
+        with_device(config, |d| {
+            let (batch, seed) = (5, 83);
+            let b = batch_data(batch, [4, 4, 64, 64, 40], seed);
+            let c = batch_case(&d, &b, 0..batch);
+            // The previous call's mask: positions past 9 masked, not past 40.
+            let other = batch_data(batch, [4, 4, 64, 64, 9], seed + 10);
+            let o = batch_case(&d, &other, 0..batch);
+            let (want, _, composed) = run(&c, false);
+            assert!(composed > 0, "{}: the composition ran", c.what);
+            probe_heads_a_job(3);
+            let fused = |skip: bool| {
+                let _ = run(&o, true);
+                probe_skip_mask(skip);
+                let (got, rows_jobs, _) = run(&c, true);
+                probe_skip_mask(false);
+                assert_eq!(rows_jobs, 1, "{}: attention as one op", c.what);
+                got.iter().zip(&want).filter(|(a, b)| a != b).count()
+            };
+            let differing = fused(false);
+            let control = fused(true);
+            probe_heads_a_job(0);
+            assert_eq!(
+                differing,
+                0,
+                "{} on {tiles} units, three heads a job: {differing} of {} outputs differ from \
+                 the composition",
+                c.what,
+                want.len()
+            );
+            assert!(
+                control > 0,
+                "{} on {tiles} units: with no job reading the mask the bits did not change: the \
+                 gate cannot see a stale mask",
+                c.what
+            );
+            println!(
+                "{} on {tiles} units, three heads a job: {} outputs equal; {control} differ with \
+                 the mask unread",
+                c.what,
+                want.len()
+            );
+        });
+    }
+}
+
 #[test]
 fn positions_in_another_order_give_other_bits() {
     with_device(config(), |d| {

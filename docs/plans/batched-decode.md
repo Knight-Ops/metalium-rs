@@ -276,6 +276,41 @@ Every sequence in flight needs its own cache ([sram-residency-and-multi-card-dec
         the one-head-a-job rows before code;
       - *outcome:* the kill fired (Results); the design was not built. The probe hooks stay
         (`probe_skip_gathers`, `probe_stages` without `qk`, `tt_tests::pipeline_meter`);
+    - [x] **attention's read rate** (owner, 2026-11-24): at batch 32's Step(512) the op is its reads (A2), at a
+      rate well under the products' and with the slowest unit's reads 1.44x the mean's. Fixed 2026-11-24 before
+      any run:
+      - *what the code says:*
+        - the A2 rate understates the bytes. The keys and values are 2,112-byte BF16 slots, not 2,048 bytes of data.
+          Every job also reads the mask again: `nt` FP32 tiles, 66.6 KB a job at `l` = 512, ~34 MB a layer at a
+          capture's `G` = 2. So ~172 MB move a layer, at ~378 GB/s, not 134 MB at 294;
+        - the keys and values are read at B's own cap of 8, one tile a request: 120 units at 8 is ~120 requests a
+          channel, past the ~32 where the card reads less (operating notes). Units reading together at cap 8 are
+          served by their position among the readers, which cap 2 evened for the products
+          (`GATHER_STREAM`); attention's gathers are not streams;
+        - each head's keys and values sit on two channels (`{2(h % 4), 2(h % 4) + 1}` for the 1.7B), every channel
+          carrying 1/8 of the bytes; the deal's 9 against 8 heads is 1.055x, not 1.44x;
+      - *the meter (R0):* `attention_rows_read_ahead_bound` counts the bytes it moves (slots and the mask's
+        reads), and adds `attention::probe_skip_mask` (timing only). In the pipeline detail every unit's issue time
+        is set against its grid position and its channels' bytes (`tt_tests::pipeline_meter`, the profile mode's
+        `skew.tsv` by channel). Swept at batch 32, `l` = 512 and 256, a capture's arena, whole op and reads alone:
+        `TT_IN_FLIGHT_CAP` 2 / 3 / 4 / 8, the mask skipped, and both; the cap of 3 and the mask skipped also at
+        batch 8;
+      - *build:* R1a, attention's key and value gathers read as streams (`GATHER_STREAM`, BF16's cap of 3), if a
+        cap of 2-4 makes the whole op >= 36 us a layer faster (3% of the step, 0.87 ms). R1b, the mask read once a
+        unit (its slot first in the arena, read only by a unit's first job), if skipping it does. Both, if both do.
+        If the units even out but the op does not speed up, that is recorded, not built;
+      - *keep* each only if the batch-32 step at 256-token prompts falls >= 3% (two runs), batches 8 and 16 move
+        < 0.5% (or are reviewed with the owner) and batch 1 moves < 0.5% (ABBA);
+      - *kill:* neither bound reaches 36 us a layer. What the meter found is recorded, and the lever moves to
+        the attended length. A cache whose head's positions are contiguous on a channel, read as 16 KiB spans, is
+        then a plan of its own (P3's pages);
+      - *prediction:* the mask is ~20% of the bytes and the cap evens the units; the op 482 -> 300-330 us a layer,
+        the step 28.96 -> 25-26 ms;
+      - *outcome* (Results, "P1: attention's read rate"): the mask was 22% of the probe's bytes, and the cap evened
+        the units without speeding the op: R1a not built (failed-approaches). R1b built: the probe 480.6 -> 437.2
+        us, but the model's mask is not a GDDR read, and the batch-32 step fell 1.7% (28.96 -> 28.47 ms), under
+        the 3% line; kept by the owner as an exception (2026-11-25), batches 8 and 16 -1.6 / -1.9% at 256-token
+        prompts, batch 1 unchanged. The 1.44x spread is the readers' service by grid row, not the channels;
   - [x] **the kill** (rule 1), judged 2026-11-21 after the products' `A`, the repacks and RMSNorm (owner,
     2026-11-21): **the batch-32 step is 20.9 ms against 15.4, so rule 1 is met.** Reproduced (rule 4): 20.88 and
     20.92 ms. The rule's sequel: the profile by op class (Results) names what scales per sequence, attention's
@@ -673,10 +708,50 @@ its step alone (0.64 ms), but batch 32, the parity workload, does not, and the d
 - whole op: the mean unit issues reads for 173 us, waits on them (T0 starved) for 197, and runs kernels for 245. Per
   unit, reads and kernels alternate, but while one unit computes the others read;
 - reads alone, every unit at once: the mean unit issues for 294 us and the slowest for **422**, so the card moves
-  134 MB a layer at ~294 GB/s, and the slowest unit sets the op;
+  134 MB a layer at ~294 GB/s, and the slowest unit sets the op. *Corrected 2026-11-24 (the read-rate box below):*
+  the records read 178.6 MB a layer, 138.4 of keys and values in their slots and 39.9 of the mask read again every
+  job, so ~391 GB/s;
 - one region a unit in every variant (`DataflowStats`): no job waits for the previous job's writes.
 
 **What this leaves for attention at long prompts:** the read rate itself (294 GB/s here, against the ~470 GB/s the
 products stream) and the 1.44x spread between units' reads (each head's keys and values lie on two of the eight
 channels, tile `(i, j)` on channel `j % 8`; whether that or the NoC distance makes the slow units is not measured),
 and the attended length (the box after A2).
+
+### P1: attention's read rate (2026-11-24, card 0)
+
+([log](../learnings/performance-log.md#w3-attentions-read-rate-metered-the-mask-read-once-a-unit-2026-11-24-card-0))
+
+**The meter (R0)** (`attention_rows_read_ahead_bound`, extended; a capture's arena, the performance contract's
+operands; `tt_tests::pipeline_meter::ranked_units` for the units). At batch 32's Step(512) a layer reads **178.6 MB**:
+138.4 of keys and values in their 2,112-byte slots, 39.9 of the mask read again by every job, 0.3 of queries.
+
+| Step(512), us a layer | cap 8 | cap 4 | cap 3 | cap 2 |
+|---|--:|--:|--:|--:|
+| whole op | 480.6 | 480.5 | 482.4 | 495.2 |
+| reads alone | 457.0 | 434.1 | 425.8 | 415.8 |
+| whole op, no mask | 431.0 | 437.9 | 443.9 | 455.8 |
+
+- **R1a, a lower cap, not built:** the reads alone gain 41 us at cap 2, the whole op loses 15. A unit's reads
+  alternate with its kernels while other units read, so a lower cap only slows each unit's own reads.
+- **The 1.44x spread is by grid row, not channel:** reads alone, the mean unit's issue falls from 408 us at
+  translated row y = 2 to 194 at y = 11, flat by column (286-301) and by the channel a unit reads most (284-299). In
+  the whole op the spread is 1.16x and it is the deal's (9 heads against 8).
+- **R1b, the mask read once a unit, built:** its bound 49.6 / 54.9 us a layer. The mask's slot first in the arena,
+  read only in each unit's first job (`attention::job_units`, shared with the session's round robin); bit for bit
+  (`step209`'s `a_unit_s_later_jobs_reuse_its_mask`). The probe: 480.6 -> **437.2** us at Step(512), 249.9 -> 243.8
+  at Step(256).
+
+**In the model, below the line:** batch 32 decode step 18.96 / 23.26 / 28.96 -> **18.97 / 23.15 / 28.47 ms** at 32 /
+128 / 256-token prompts (two runs each), **-1.7%** at 256 against the 3% rule. Profiled, attention at Step(512) is
+505.1 us a layer against 518.1 with the mask read every job: in the model's capture the mask is not a GDDR read (the
+card's reads differ by 0.09 MB a layer), so the probe's 40 MB a layer were not the model's. **Kept by the owner as an
+exception** (2026-11-25): bit for bit and without a knob.
+
+**Batches 8, 16 and 1** (the old order and every job's read restored by temporary switches for the A runs,
+since deleted): batch 8 at 256-token prompts 20.02 -> **19.72 / 19.70 ms** (-1.6%), batch 16 23.06 -> **22.66 /
+22.61** (-1.9%); 128-token prompts within 0.5% (`1795652386` against `1795630858`, `1795656167`). The 32-token
+rows are the median of two traces' steps (Step(64) and Step(128), half each), so it lands on either: the old
+order gave 15.70 / 17.06 ms, R1b 15.69 / 17.36 and 15.45 / 16.64, with the same p10 and p90. Batch 1 ABBA within
+0.5% at every prompt (7.85-7.96 / 8.21-8.25 / 8.70-8.74 ms; `1795634623`, `1795636339`, `1795637890`,
+`1795639442`): `G` = 1, so every unit's only job reads the mask, as before.

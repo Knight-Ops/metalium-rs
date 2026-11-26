@@ -11,13 +11,17 @@ use tt_kernels::session::Session;
 use tt_kernels::tensor::DramTensor;
 
 /// Capture `op` once, replay it three times in the pipeline detail and print `MEASURE pipeline
-/// {what} ...` lines; `picked` units' own batches too.
+/// {what} ...` lines; `picked` units' own batches too. With `ranked` > 0 also the units set against
+/// where they sit and what they read ([`ranked_units`]): the `ranked` slowest and fastest by B's
+/// issue time, and the mean issue time by grid row, grid column and the channel a unit reads most.
 pub fn pipeline<T: Transport>(
     s: &mut Session<T>,
     what: &str,
     picked: &[usize],
+    ranked: usize,
     op: impl Fn(&mut Session<T>) -> DramTensor,
 ) {
+    let tiles = s.tiles();
     let options = ProfileOptions {
         detail: Detail::Pipeline,
         ..ProfileOptions::default()
@@ -144,6 +148,30 @@ pub fn pipeline<T: Transport>(
                 }
             }
         }
+        if ranked > 0 {
+            for (k, op) in t.pipe_batches.iter().enumerate() {
+                let Some(info) = t.ops.get(k) else {
+                    continue;
+                };
+                let units: Vec<UnitRead> = op
+                    .iter()
+                    .map(|(u, since, arrive, batches, nc)| {
+                        let tile = tiles.get(*u as usize);
+                        UnitRead {
+                            unit: *u,
+                            at: tile.map_or((0, 0), |t| (t.x(), t.y())),
+                            stats: PipeStats::of(*since, *arrive, batches).with_nc(*nc),
+                            channels: info
+                                .unit_bytes(*u)
+                                .map_or([0; CHANNELS], |b| b.span_channels()),
+                        }
+                    })
+                    .collect();
+                for l in ranked_units(&units, ranked, &us) {
+                    println!("MEASURE pipeline {what} op {k}: {l}");
+                }
+            }
+        }
     }
 }
 
@@ -152,4 +180,130 @@ pub fn units_named(var: &str) -> Vec<usize> {
     std::env::var(var)
         .map(|v| v.split(',').filter_map(|u| u.trim().parse().ok()).collect())
         .unwrap_or_default()
+}
+
+const CHANNELS: usize = tt_isa::dram::CHANNELS as usize;
+
+/// One unit's share of an op beside where it sits and what it read: its translated NoC #0
+/// coordinate, its [`PipeStats`] and the GDDR bytes it read in the op's span by channel.
+#[derive(Clone, Copy, Debug)]
+pub struct UnitRead {
+    pub unit: u16,
+    pub at: (u8, u8),
+    pub stats: PipeStats,
+    pub channels: [u64; CHANNELS],
+}
+
+impl UnitRead {
+    /// The channel it read most from (the lowest on a tie).
+    pub fn busiest(&self) -> usize {
+        (0..CHANNELS)
+            .max_by_key(|&c| (self.channels[c], std::cmp::Reverse(c)))
+            .unwrap_or(0)
+    }
+}
+
+/// Lines that set units' B issue time against where they sit and what they read: the issue time's
+/// spread (slowest over mean), its mean by grid row, by grid column and by the channel a unit
+/// reads most, then the `k` slowest and the `k` fastest units with their coordinate, their other
+/// times and their megabytes by channel. `us` turns cycles into microseconds.
+pub fn ranked_units(units: &[UnitRead], k: usize, us: &dyn Fn(u64) -> f64) -> Vec<String> {
+    let mut out = Vec::new();
+    if units.is_empty() {
+        return out;
+    }
+    let mean =
+        |v: &[&UnitRead]| v.iter().map(|u| us(u.stats.issue)).sum::<f64>() / v.len().max(1) as f64;
+    let all: Vec<&UnitRead> = units.iter().collect();
+    let slowest = all.iter().map(|u| us(u.stats.issue)).fold(0.0f64, f64::max);
+    out.push(format!(
+        "issue over {} units: mean {:.0} us, slowest {:.0} ({:.2}x)",
+        units.len(),
+        mean(&all),
+        slowest,
+        slowest / mean(&all).max(f64::MIN_POSITIVE)
+    ));
+    let grouped = |name: &str, key: &dyn Fn(&UnitRead) -> usize| {
+        let mut groups: std::collections::BTreeMap<usize, Vec<&UnitRead>> = Default::default();
+        for u in units {
+            groups.entry(key(u)).or_default().push(u);
+        }
+        let cells: Vec<String> = groups
+            .iter()
+            .map(|(g, v)| format!("{g}: {:.0} ({})", mean(v), v.len()))
+            .collect();
+        format!("issue by {name}: {}", cells.join(", "))
+    };
+    out.push(grouped("row (y)", &|u| u.at.1 as usize));
+    out.push(grouped("column (x)", &|u| u.at.0 as usize));
+    out.push(grouped("busiest channel", &|u| u.busiest()));
+    let mut ranked: Vec<&UnitRead> = units.iter().collect();
+    ranked.sort_by_key(|u| std::cmp::Reverse(u.stats.issue));
+    let n = ranked.len();
+    let picks = (0..k.min(n)).chain(n.saturating_sub(k).max(k.min(n))..n);
+    for r in picks {
+        let u = ranked[r];
+        let mb: Vec<String> = u
+            .channels
+            .iter()
+            .map(|&b| format!("{:.2}", b as f64 / 1e6))
+            .collect();
+        out.push(format!(
+            "rank {r} unit {} at ({}, {}): issue {:.0} us, starve {:.0}, kernel {:.0}, work {:.0}, \
+             {} batches; MB by channel [{}]",
+            u.unit,
+            u.at.0,
+            u.at.1,
+            us(u.stats.issue),
+            us(u.stats.starve),
+            us(u.stats.kernel),
+            us(u.stats.work),
+            u.stats.batches,
+            mb.join(", ")
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit(unit: u16, at: (u8, u8), issue: u64, busiest: usize) -> UnitRead {
+        let mut channels = [1; CHANNELS];
+        channels[busiest] = 10;
+        UnitRead {
+            unit,
+            at,
+            stats: PipeStats {
+                issue,
+                ..PipeStats::default()
+            },
+            channels,
+        }
+    }
+
+    /// Rows, columns and channels group the units they name; the ranks list the slowest first and
+    /// the fastest last, each unit once even when `k` covers them all.
+    #[test]
+    fn units_are_grouped_and_ranked() {
+        let units = [
+            unit(0, (1, 2), 300, 0),
+            unit(1, (2, 2), 100, 1),
+            unit(2, (1, 3), 200, 0),
+        ];
+        let lines = ranked_units(&units, 1, &|c| c as f64);
+        assert_eq!(
+            lines[0],
+            "issue over 3 units: mean 200 us, slowest 300 (1.50x)"
+        );
+        assert_eq!(lines[1], "issue by row (y): 2: 200 (2), 3: 200 (1)");
+        assert_eq!(lines[2], "issue by column (x): 1: 250 (2), 2: 100 (1)");
+        assert_eq!(lines[3], "issue by busiest channel: 0: 250 (2), 1: 100 (1)");
+        assert!(lines[4].starts_with("rank 0 unit 0 at (1, 2): issue 300 us"));
+        assert!(lines[5].starts_with("rank 2 unit 1 at (2, 2): issue 100 us"));
+        assert_eq!(lines.len(), 6);
+        let all = ranked_units(&units, 5, &|c| c as f64);
+        assert_eq!(all.len(), 4 + 3, "each unit once");
+    }
 }
