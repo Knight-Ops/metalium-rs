@@ -697,7 +697,7 @@ where
             _p: core::marker::PhantomData,
         };
         push.span(push.start(code_len), code_len, &loops[..n]);
-        totals.words = totals.words.wrapping_add(push.pushed);
+        totals.counted(push.pushed);
     }
     let since = totals.pushed(since);
 
@@ -830,7 +830,7 @@ where
         _p: core::marker::PhantomData,
     };
     push.span(push.start(code_len), code_len, &loops[..count as usize]);
-    totals.words = totals.words.wrapping_add(push.pushed);
+    totals.counted(push.pushed);
     let since = totals.pushed(since);
     trace(last_traced, Thread::INDEX, mailbox::trace::PUSHED);
     wait_for_coprocessor();
@@ -894,10 +894,14 @@ where
         crate::dataflow::check()?;
         batches.record(index, 0);
         if Thread::INDEX == 0 {
+            let since = totals.now();
             crate::dataflow::buffer(Stream::Input, Action::Wait, capacity, Endpoint::Unpack, 1)?;
+            totals.waited(since);
         }
         if Thread::INDEX == 2 {
+            let since = totals.now();
             crate::dataflow::buffer(Stream::Output, Action::Reserve, capacity, Endpoint::Pack, 3)?;
+            totals.waited(since);
         }
         batches.record(index, 1);
         let offset = 4 + index as u64 * dataflow::STEP_WORDS as u64;
@@ -919,7 +923,9 @@ where
         // only once all three have retired the one before. After the last,
         // nothing follows in this region: the mover's `KERNEL_WAIT` joins.
         if index + 1 < count {
+            let since = totals.now();
             crate::dataflow::retire_batch(Thread::INDEX, index + 1)?;
+            totals.retired(since);
         } else {
             crate::dataflow::record_batch(Thread::INDEX, count);
         }
@@ -929,13 +935,16 @@ where
 }
 
 /// A run's pushing and its waits for the coprocessor after pushing, in wall-clock
-/// cycles (`mailbox::trace_word::PUSH`): compiled out without the `profile`
-/// feature, and nothing read when the run does not ask for them.
+/// cycles (`mailbox::trace_word::PUSH`), and a streamed run's waits on its stream and its
+/// batches' retirement: compiled out without the `profile` feature, and nothing read when the
+/// run does not ask for them.
 struct Totals {
     on: bool,
     push: u32,
     drain: u32,
     words: u32,
+    wait: u32,
+    retire: u32,
 }
 
 impl Totals {
@@ -945,7 +954,31 @@ impl Totals {
             push: 0,
             drain: 0,
             words: 0,
+            wait: 0,
+            retire: 0,
         }
+    }
+
+    /// Count `words` pushed, if measuring: unmeasured, the total stays zero.
+    #[inline(always)]
+    fn counted(&mut self, words: u32) {
+        if self.on {
+            self.words = self.words.wrapping_add(words);
+        }
+    }
+
+    /// Charge the time since `since` to waiting on the stream (T0's input wait, T2's reserve).
+    #[inline(always)]
+    fn waited(&mut self, since: u32) {
+        let now = self.now();
+        self.wait = self.wait.wrapping_add(now.wrapping_sub(since));
+    }
+
+    /// Charge the time since `since` to retiring a batch with the other roles.
+    #[inline(always)]
+    fn retired(&mut self, since: u32) {
+        let now = self.now();
+        self.retire = self.retire.wrapping_add(now.wrapping_sub(since));
     }
 
     #[inline(always)]
@@ -983,6 +1016,8 @@ impl Totals {
                 l1_write32(mb.push_cycles(), self.push);
                 l1_write32(mb.drain_cycles(), self.drain);
                 l1_write32(mb.push_words(), self.words);
+                l1_write32(mb.role_total(3), self.wait);
+                l1_write32(mb.role_total(4), self.retire);
             }
         }
     }

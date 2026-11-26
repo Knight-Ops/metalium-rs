@@ -2664,8 +2664,8 @@ fn execution_groups(steps: Vec<Step>, cache: u64) -> Vec<Item> {
 /// (`crate::profile_mode::PREFETCH_MARKS`), here though the second may fall under a later op.
 /// `Pipeline` stamps as `Ops` does and one base after a kernel
 /// ([`crate::profile_mode::ProfileOptions::stamps`]), and logs its batch tables in B's batch log:
-/// a header and six words a batch, one input `CB` reserve each, charged to the window at the log's
-/// rate ([`crate::profile_mode::batch_log_cost`]).
+/// a header and the roles' run totals a kernel and six words a batch, one input `CB` reserve each,
+/// charged to the window at the log's rate ([`crate::profile_mode::batch_log_cost`]).
 /// Empty RISCV NC's entry log (`tt_isa::dm::nc_log`) on `tile` and disarm it.
 fn clear_nc_log<T: Transport>(
     dev: &mut Device<T>,
@@ -2739,7 +2739,8 @@ fn op_stamps(uc: &trace::UnitCapture, range: core::ops::Range<usize>) -> [u32; 3
                 log_words += tt_isa::mailbox::BATCH_TIME_WORDS * 2;
             }
             if matches!(head, tt_isa::dm::op::KERNEL | tt_isa::dm::op::KERNEL_WAIT) {
-                log_words += 1;
+                // A record's header and the three roles' run totals.
+                log_words += 1 + 3 * tt_isa::mailbox::ROLE_TOTAL_WORDS;
             }
             use tt_isa::dm::record;
             if head == record::GATHER && entries[i][1] & record::GATHER_PREFETCH != 0 {
@@ -11859,6 +11860,35 @@ impl<T: Transport> Session<T> {
                     times.push(t);
                 }
                 *slot = (count, times);
+            }
+            out.push(roles);
+        }
+        Ok(out)
+    }
+
+    /// Every unit's three roles' totals for their last run (`mailbox::ROLE_TOTAL_WORDS` each:
+    /// push, drain, words, wait, retire; `crate::profile_mode::RoleTotals`), after what is queued.
+    /// A `profile` image's roles keep them where batch tables are kept
+    /// ([`Session::probe_keep_batch_tables`]); otherwise each writes zeros. Dev-facing: the
+    /// kernel meter's ttsim gate.
+    #[doc(hidden)]
+    pub fn probe_role_totals(
+        &mut self,
+    ) -> Result<Vec<[[u32; tt_isa::mailbox::ROLE_TOTAL_WORDS as usize]; 3]>, TensorError> {
+        use tt_isa::mailbox::{role::Mailbox, ROLE_TOTAL_WORDS};
+        self.sync()?;
+        let mut out = Vec::with_capacity(self.units.len());
+        for unit in &self.units {
+            let mut roles = [[0u32; ROLE_TOTAL_WORDS as usize]; 3];
+            if let Some(r) = unit.resident.as_ref() {
+                for (t, totals) in roles.iter_mut().enumerate() {
+                    let mb = Mailbox::of(t as u32);
+                    for (k, w) in totals.iter_mut().enumerate() {
+                        *w = self
+                            .dev
+                            .read32(r.window(), unit.tile, mb.role_total(k as u32))?;
+                    }
+                }
             }
             out.push(roles);
         }

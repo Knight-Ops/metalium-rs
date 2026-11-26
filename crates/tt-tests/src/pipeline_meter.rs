@@ -97,6 +97,28 @@ pub fn pipeline<T: Transport>(
                 us(c.other) / n,
                 us(c.idle) / n,
             );
+            // Each role's pushing a word against the runner's own rate, and its time draining,
+            // waiting on its stream and retiring batches (`RoleTotals`; the kernel meter, plan
+            // K0). `c/w` at or under `PUSH_BOUND_CYCLES_A_WORD` is the role's own feed.
+            let r = &p.roles;
+            if r.any() {
+                let mut roles = format!("MEASURE pipeline {what} {name} roles:");
+                for t in 0..3 {
+                    let cw = r
+                        .cycles_a_word(t)
+                        .map_or("-".to_string(), |c| format!("{c:.2}"));
+                    roles += &format!(
+                        " T{t} {cw} c/w ({:.0} words), push {:.0} us, drain {:.0}, wait {:.0}, \
+                         retire {:.0};",
+                        r.words[t] as f64 / n,
+                        us(r.push[t]) / n,
+                        us(r.drain[t]) / n,
+                        us(r.wait[t]) / n,
+                        us(r.retire[t]) / n,
+                    );
+                }
+                println!("{roles}");
+            }
         };
         for samples in &t.pipes {
             let Some(sample) = samples.first() else {

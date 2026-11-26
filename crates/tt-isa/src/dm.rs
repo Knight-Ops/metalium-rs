@@ -283,13 +283,17 @@ pub const CREDITS_END: u64 = CREDITS + CREDIT_WORDS as u64 * 16;
 /// for the host to read with the stamps (`crate::mailbox::trace::BATCH_BASE` names a record).
 /// Word 0 is the words used after it, which the host zeroes when it reads the log; a record
 /// is a header (its batches, with `trace::BATCH_TRUNCATED` and `trace::BATCH_MISMATCHED`), then
-/// each batch's three T0 clock reads and three T2 reads.
+/// each batch's three T0 clock reads and three T2 reads, then each role's run totals
+/// (`crate::mailbox::ROLE_TOTAL_WORDS` a role, T0, T1, T2).
 pub const BATCH_LOG: u64 = CREDITS_END;
 /// The end of [`BATCH_LOG`]: NC's mailbox.
 pub const BATCH_LOG_END: u64 = nc::MAILBOX_BASE;
 /// Words of [`BATCH_LOG`], its count word included.
 pub const BATCH_LOG_WORDS: u32 = ((BATCH_LOG_END - BATCH_LOG) / 4) as u32;
-const _: () = assert!(BATCH_LOG_WORDS >= 1 + 1 + 6 * crate::mailbox::BATCH_TIMES_MAX);
+const _: () = assert!(
+    BATCH_LOG_WORDS
+        >= 1 + 1 + 6 * crate::mailbox::BATCH_TIMES_MAX + 3 * crate::mailbox::ROLE_TOTAL_WORDS
+);
 
 /// Credit word `i` of [`CREDITS`], alone in its 16 bytes.
 pub const fn credit_word(i: u32) -> u32 {

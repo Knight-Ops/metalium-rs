@@ -878,7 +878,8 @@ fn await_roles(generation: u32) -> Result<(), u32> {
 
 /// After a stamped `ROLES_DONE`: T0's and T2's batch tables (`mailbox::BATCH_TIMES`), if the
 /// kernel was a streamed run that kept them (`mailbox::trace_word::BATCHES`), copied into B's
-/// batch log (`dm::BATCH_LOG`) as one record, and one `BATCH_BASE` stamp naming it; then the
+/// batch log (`dm::BATCH_LOG`) as one record with the three roles' run totals after them
+/// (`mailbox::ROLE_TOTAL_WORDS` each), and one `BATCH_BASE` stamp naming it; then the
 /// tables' counts cleared, so a table is logged once. The roles wrote them before acknowledging,
 /// which [`await_roles`] read through a fence. Only the base goes through the timestamper: a burst
 /// of stamps there came out repeated and lost (`mailbox::trace::BATCH_BASE`). Cold: only the
@@ -886,7 +887,7 @@ fn await_roles(generation: u32) -> Result<(), u32> {
 #[cold]
 #[inline(never)]
 fn stamp_batches() {
-    use tt_isa::mailbox::{trace as ev, BATCH_TIMES_MAX, BATCH_TIME_WORDS};
+    use tt_isa::mailbox::{trace as ev, BATCH_TIMES_MAX, BATCH_TIME_WORDS, ROLE_TOTAL_WORDS};
     let (t0, t2) = (Mailbox::of(0), Mailbox::of(2));
     publish();
     let (n0, n2) = (rd(t0.batch_count()), rd(t2.batch_count()));
@@ -904,7 +905,7 @@ fn stamp_batches() {
     // The host zeroes the used count when it reads the log; this core's reads of it go through a
     // fence (above), past whatever its L0 cache held.
     let used = rd(dm::BATCH_LOG);
-    let words = 1 + 2 * BATCH_TIME_WORDS * n;
+    let words = 1 + 2 * BATCH_TIME_WORDS * n + 3 * ROLE_TOTAL_WORDS;
     if 1 + used + words > dm::BATCH_LOG_WORDS {
         trace(true, ev::BATCH_BASE, ev::BATCH_LOG_FULL);
     } else {
@@ -917,6 +918,13 @@ fn stamp_batches() {
                     wr(at, rd(mb.batch_time(batch, k)));
                     at += 4;
                 }
+            }
+        }
+        for t in 0..3 {
+            let mb = Mailbox::of(t);
+            for k in 0..ROLE_TOTAL_WORDS {
+                wr(at, rd(mb.role_total(k)));
+                at += 4;
             }
         }
         wr(dm::BATCH_LOG, used + words);

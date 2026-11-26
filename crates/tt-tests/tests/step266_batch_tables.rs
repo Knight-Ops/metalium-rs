@@ -14,6 +14,17 @@
 //! - **Only when asked.** With the tables off, a later product leaves them as they were, word for
 //!   word (the negative control).
 //!
+//!
+//! The roles' run totals (`tt_isa::mailbox::ROLE_TOTAL_WORDS`: push, drain, words, wait, retire),
+//! which B appends to a table's log record: the kernel's per-role meter
+//! (`docs/plans/kernel-ceiling-and-l2-graph.md` K0). The claims:
+//! - **Kept beside the tables.** Every role pushed words, retired each batch but the last, and
+//!   (T0, T2) waited on its stream; the math role never waits on a stream.
+//! - **The same time two ways.** A role's stream wait is its table's wait intervals summed (each
+//!   batch's first two reads), less only the clock reads between them; its push, drain, wait and
+//!   retire together fit inside its table's first and last reads.
+//! - **Only when asked.** With the tables off, each role writes zeros (the negative control).
+//!
 //! Only a `profile` image's roles keep the tables, so the gate needs `tt-tests/profile`.
 #![cfg(feature = "profile")]
 
@@ -146,5 +157,55 @@ fn each_batch_is_recorded_once_in_the_protocols_order() {
             "the control must run another count"
         );
         assert_eq!(Some(tables), kept, "tables written though not asked for");
+    });
+}
+
+/// The clock reads a role takes between its table's reads and its totals' (two stores and two
+/// reads of the timestamper), at most, a batch: generous against the few cycles they cost.
+const READS_A_BATCH: u32 = 64;
+
+#[test]
+fn each_roles_totals_agree_with_its_batch_table() {
+    with_session(|s| {
+        product(s, 1024, 32, true);
+        s.probe_keep_batch_tables(true);
+        let (k, n) = (8192, 32);
+        let batches = product(s, k, n, true);
+        assert!(batches >= 2, "a pipeline, not one batch");
+        let tables = s.probe_batch_tables().unwrap();
+        let totals = s.probe_role_totals().unwrap();
+        let [(_, t0), (_, t2)] = &tables[0];
+        let [r0, r1, r2] = totals[0];
+        println!("[1, {k}] @ [{k}, {n}]: {batches} batches; T0 {r0:?}, T1 {r1:?}, T2 {r2:?}");
+        let (push, drain, words, wait, retire) = (0, 1, 2, 3, 4);
+        for (t, r) in [(0, r0), (1, r1), (2, r2)] {
+            assert!(r[push] > 0, "T{t} pushed: {r:?}");
+            assert!(r[retire] > 0, "T{t} retired {} batches: {r:?}", batches - 1);
+        }
+        for (t, r) in [(0, r0), (2, r2)] {
+            assert!(r[words] > 0, "T{t} counted its words: {r:?}");
+        }
+        assert_eq!(r1[wait], 0, "the math role waits on no stream");
+        for (t, r, table) in [(0, r0, t0), (2, r2, t2)] {
+            let waits: u32 = table.iter().map(|b| b[1].wrapping_sub(b[0])).sum();
+            assert!(
+                r[wait] <= waits && waits - r[wait] <= READS_A_BATCH * batches as u32,
+                "T{t}: a wait of {} against its table's {waits}",
+                r[wait]
+            );
+            let first = table.first().unwrap()[0];
+            let last = table.last().unwrap()[2];
+            let busy = r[push] + r[drain] + r[wait] + r[retire];
+            assert!(
+                busy <= last.wrapping_sub(first),
+                "T{t}: {busy} cycles busy in a run of {}",
+                last.wrapping_sub(first)
+            );
+        }
+        // Off: each role writes zeros.
+        s.probe_keep_batch_tables(false);
+        product(s, 8192, 64, true);
+        let off = s.probe_role_totals().unwrap();
+        assert_eq!(off[0], [[0; 5]; 3], "totals kept though not asked for");
     });
 }
