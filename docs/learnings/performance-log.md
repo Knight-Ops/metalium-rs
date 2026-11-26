@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [G1 step 0: single-sender multicast at deep-`kq` blocks](#g1-step-0-single-sender-multicast-at-deep-kq-blocks-2026-11-26-card-0) | 2026-11-26 | H1 on 10x12 `[4,16,4]` **48.6 / 52.6 TFLOPS**, `[2,16,8]` 43.9 / 57.1, against `[7,4,9]`'s 76.0 / 91.6: a deep `kq` does not rescue the senders. The kernel runs 26% of a unit's pipe; a strip (64 tiles) takes its sender ~8 us to gather and ~6.6 us to multicast, in series, against ~9 us of its row's kernel; without any sender's reads 62 |
 | [Deep-`kq` blocks in the measured choice; an unresolved time no longer wins](#deep-kq-blocks-in-the-measured-choice-an-unresolved-time-no-longer-wins-2026-11-26-card-0) | 2026-11-26 | `[8,8,6]`, `[6,8,8]`, `[7,8,7]`, `[8,8,5]` (A pulled) added: `[2048,8192]@[8192,2048]` LoFi 804-822 -> 735 us (-9-11%); the 1.7B's prefill at a 2,048-position cache 43.95 -> 43.45 ms at 256 tokens, 196.43 -> 193.96 at 1,000 (-1.2%, -1.3%; ~0.6-0.8% net of restored programs), decode unchanged. A candidate timed "0.0 us" had won `qkv` at 256 rows (+2.3%): fixed |
 | [H23 bounded: the per-`B`-tile base rewrite](#h23-bounded-the-per-b-tile-base-rewrite-2026-11-26-card-0) | 2026-11-26 | with no base rewrite between a subblock's `B` tiles (wrong by design), gathers skipped: H1 `[4,16,4]` 183.9 / 209.7 -> **219.9 / 256.4 TFLOPS** (+20% / +22%), `[2,16,8]` +21-24%, `[8,4,9]` +11%; T0's words 183k -> 40k, then T1 and T2 set the pace. An address counter stepping `B` is H23's build |
 | [Review K1 bounded: a deeper `kq` lifts the kernel's ceiling, the accumulation does not](#review-k1-bounded-a-deeper-kq-lifts-the-kernels-ceiling-the-accumulation-does-not-2026-11-26-card-0) | 2026-11-26 | with the gathers skipped, today's reload and two FP32 sets: H1 `[4,16,4]` / `[2,16,8]` **183.9 / 209.7 TFLOPS** against `[8,3,9]`'s 111.1 / 121.7, bit for bit; the reload costs ~7% there, so packer L1 accumulation is bounded at +7-8% before its read-modify-write (2-5x a plain pack): below its line. Small blocks re-read their operands: with gathers 21-61 |
@@ -464,6 +465,39 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## G1 step 0: single-sender multicast at deep-`kq` blocks (2026-11-26, card 0)
+
+`docs/plans/kernel-ceiling-and-l2-graph.md` G1: K0 found LoFi multicast losing because the kernel outran its senders;
+a deep `kq` (four chunks a product, not ~21) cuts the handshakes a byte. Does the single sender keep up there?
+
+**Conditions.** `TT_OPERAND_REUSE=mcast TT_CONTRACT_GRID=10x12`, the block fixed (`TT_MATMUL_BLOCK`), BF16 `A`, BF16 `B`
+HiFi2 and BFP8 `B` LoFi, card 0, `profile` image, tree `a46321e`. H1 runs `1795720552` (`[4,16,4]`), `1795720580`
+(`[2,16,8]`): the pipeline meter overflowed (17 jobs a unit do not fit a window), so it was taken on
+`[2048,2048]@[2048,4096]` (four jobs a unit; the same rates): `1795720642`, `1795720656`.
+
+| TFLOPS, HiFi2 / LoFi, H1 | `[4,16,4]` | `[2,16,8]` | K0's multicast `[7,4,9]` / `[7,4,11]` |
+|---|--:|--:|--:|
+| default | **48.6 / 52.6** | 43.9 / 57.1 | 76.0 / 91.6 |
+| without `A`'s traffic | 86.3 / 110.4 | 62.5 / 84.6 | 93.6 / 109.3 |
+| without any sender's reads | 59.0 / 67.2 | 49.1 / 66.1 | 84.2 / 99.4 |
+| every gather skipped | 145.0 / 164.6 | 132.7 / 150.8 | 117.5 / 140.1 |
+
+**The meter** (`[4,16,4]` LoFi, the narrow product, 48.4 TFLOPS): a unit's kernel runs 154 of its 578 us pipe (26%),
+T0 starving 391 and B waiting 416 on credits for strips. The 22 senders gather a strip (64 tiles, ~135 KB) in ~8 us,
+their NC multicasts it in ~6.6 us (~20 GB/s) after waiting on its own B (270 us a sender), and B waits on the other
+operand's strips (352): ~15 us a strip in series, where the row's kernel takes ~9 us of it. `[2,16,8]` is worse (47.3),
+its `B` strips the larger, and without `A`'s traffic gains less (63 against 95).
+
+- **A deep `kq` does not rescue single-sender multicast:** a unit receives `1/mb + 1/nb` tiles a pair (0.5 at
+  `[4,16,4]` against 0.25 at `[7,4,9]`), so the strips' bytes a FLOP double while the handshakes a byte fall. The
+  measured choice's `[7,4,9]` stays the better multicast block.
+- **The bound is a sender's delivery rate:** gather and multicast in series (~9 GB/s a row against ~15 needed), and
+  NC's multicast at ~20 GB/s, well under a NoC link's ~43. Without any sender's reads 62-67 TFLOPS: the exchange
+  itself, not GDDR, caps it.
+- **What G1 needs:** a sender whose gather of strip `c + 1` overlaps its multicast of `c` (W2's deferred (2); at best
+  ~max(8, 6.6) us a strip here), a faster multicast (fewer, larger transactions; its per-strip settle and copy), or
+  fewer strip bytes a FLOP (larger blocks, which L1 limits beside a deep `kq`).
 
 ## Deep-`kq` blocks in the measured choice; an unresolved time no longer wins (2026-11-26, card 0)
 

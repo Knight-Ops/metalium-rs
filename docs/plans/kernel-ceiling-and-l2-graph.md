@@ -94,6 +94,16 @@ shared (G1), and T0's per-`B`-tile base rewrite binds it next (H23).
   ttsim's model of multi-context mode checked; an isolated silicon gate that unpacks four tiles from four contexts
   with the counter and checks each (and a negative control with a context's base wrong); then the kernel. Bit for
   bit; gates `step229`, `step246` on ttsim and card 0. Its model-level gain waits on G1.
+  The gate's cases (owner's review):
+  - **The counter at the reload:** the context counter back at 0 (or the reload's own context named) before a
+    continuing chunk's `UnpackToDst`, so the reload never reads the last column's base.
+  - **The `K` step's update:** all of a subblock's contexts rewritten at a `K` step behind one idle wait already cuts
+    the waits `w`-fold; if that leaves a gap below the bound (220 / 256), double-buffer contexts (unpacker 0 has more
+    than four) so the next step's bases are written while this step's unpack.
+  - **Widths over the contexts:** the first form only for `w` <= the contexts it uses (every subblock today: `w` <= 4);
+    a wider block (`[8,8,6]`, `[2,16,8]`) is several subblocks, each within it.
+  - **Negative controls:** each `B` column's slot holding distinct values; withholding the counter's increment, and
+    withholding its reset at the subblock's end, must each fail deterministically.
 - [x] **The deep-`kq` blocks in the measured choice** (`MEASURED_BLOCKS` + `[8,8,6]`, `[6,8,8]`, `[7,8,7]`,
   `[8,8,5]`, A pulled; default 2026-11-26): `[2048,8192]@[8192,2048]` LoFi -9-11%; the 1.7B's prefill -1.2% / -1.3% at
   256 / 1,000 tokens (~0.6-0.8% net of restores), decode unchanged
@@ -243,6 +253,11 @@ G0 can start after K0; G1 waits for K1 and K2.
   goldens (`tile_op::golden`) unchanged word for word.
 
 ### G1. Pass B: multicast channels and L1-sharded activations between products (roadmap W2's L2 boxes)
+- [x] **Step 0, today's single-sender multicast at deep-`kq` blocks** (2026-11-26,
+  [log](../learnings/performance-log.md#g1-step-0-single-sender-multicast-at-deep-kq-blocks-2026-11-26-card-0)):
+  `[4,16,4]` 48.6 / 52.6 TFLOPS against `[7,4,9]`'s 76.0 / 91.6. A unit receives twice the strip bytes a FLOP at
+  `mb = nb = 4`; a sender's gather (~8 us a strip) and multicast (~6.6 us, ~20 GB/s) run in series against ~9 us of
+  its row's kernel; the kernel runs 26% of the pipe. The sender's delivery rate is G1's bound.
 - [ ] One sender a rectangle (`tile_op::multicast::push`); an L1-sharded edge where a producer's output layout is its
   consumer's `A` strip. The short-chunk products first (`A` re-read 23-59x).
 - Prerequisites: the senders' supply raised (K0: LoFi multicast loses because the kernel outruns the senders' strips;
