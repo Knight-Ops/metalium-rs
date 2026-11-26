@@ -292,7 +292,7 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 
 ## Burn backend and conformance
 
-- [ ] **Planned residency's planner on large captures** (found 2026-11-26, card 1, the Inkling lane;
+- [ ] **Planned residency's planner on large captures** (active: [residency-scaling.md](residency-scaling.md); found 2026-11-26, card 1, the Inkling lane;
   [operating notes](../learnings/silicon-operating-notes.md)): `residency::Plan::make_inner` leaves one class out
   at a time and re-runs the first fit each time (`assign`, quadratic in the classes): 11,075 classes, ~160 ms a
   fit, minutes a capture for a toy Inkling step once every op could be planned. Leave out in batches, or bound

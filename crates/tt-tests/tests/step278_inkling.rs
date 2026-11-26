@@ -192,7 +192,11 @@ fn the_routed_experts_are_the_dense_form_bit_for_bit() {
 /// every gate's limit (card 1, 2026-11-26; `docs/completed-plans/sparse-moe.md`).
 fn traces_on(d: burn_tt::TtDevice) {
     burn_tt::set_capture_reuse(d, true).unwrap();
-    burn_tt::set_residency(d, 0).unwrap();
+    // `TT_INKLING_RESIDENCY` leaves residency planning on (the silicon runner passes the caller's
+    // environment): the on/off comparison, `docs/plans/residency-scaling.md`.
+    if std::env::var_os("TT_INKLING_RESIDENCY").is_none() {
+        burn_tt::set_residency(d, 0).unwrap();
+    }
 }
 
 /// "What is the capital of France?" in the model's chat template (`tt-models`' `inkling_host`).
