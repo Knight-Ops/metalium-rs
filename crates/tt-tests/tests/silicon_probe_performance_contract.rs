@@ -628,6 +628,10 @@ fn prefill(skip_reload: bool) {
     fork_scope(|| {
         // In the child, before its session builds any program.
         tt_kernels::matmul::probe_skip_reload(skip_reload);
+        // `TT_PROBE_ONE_B_COLUMN=1`: H23's bound, no base rewrite between a subblock's `B` tiles.
+        tt_kernels::matmul::probe_one_b_column(
+            std::env::var("TT_PROBE_ONE_B_COLUMN").as_deref() == Ok("1"),
+        );
         let mut s = open();
         conditions(
             if skip_reload {
@@ -687,7 +691,9 @@ fn prefill(skip_reload: bool) {
                     let (units, [read, read_a, read_b]) =
                         traced_reads(&mut s, |s| product_as(s, &a, &b, fidelity, out));
                     Skip::None.set();
-                    if skip == Skip::None && !skip_reload && out == Elem::F32 {
+                    let wrong_by_design =
+                        skip_reload || std::env::var("TT_PROBE_ONE_B_COLUMN").as_deref() == Ok("1");
+                    if skip == Skip::None && !wrong_by_design && out == Elem::F32 {
                         let got = s.download(outs.last().unwrap()).unwrap();
                         check_exact(&what, &got, &a_dec, &b_dec, [m, k, n]);
                     }

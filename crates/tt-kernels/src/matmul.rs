@@ -513,6 +513,25 @@ fn skip_reload() -> bool {
     PROBE_SKIP_RELOAD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A probe only (H23, `docs/plans/kernel-ceiling-and-l2-graph.md`): in the subblocked block kernel
+/// every `B` tile of a subblock's `K` step unpacks the subblock's first column, with no base
+/// rewrite between them (the wait for the unpacker, the add, the settle, the `WRCFG`, the `NOP`
+/// and the stall each further tile takes today). The products are **wrong**; every read stays in
+/// the block's own `B` half. Only the time means anything: the most an address counter stepping
+/// `B`'s tiles could save. Process-wide, set before any product's programs are built (the
+/// program caches do not key on it).
+static PROBE_ONE_B_COLUMN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[doc(hidden)]
+pub fn probe_one_b_column(on: bool) {
+    PROBE_ONE_B_COLUMN.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn one_b_column() -> bool {
+    PROBE_ONE_B_COLUMN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A negative control only (`step241::a_half_whole_srcb_unpack_is_another_product`, roadmap W1):
 /// an order that holds `A` whole in `SrcB` unpacks only its first face row (512 datums) even where
 /// both are live, so `SrcB` rows 32-63 keep whatever they held and the second face row's outputs
@@ -1822,7 +1841,7 @@ pub(crate) fn block_stream_kernel_subblocked(
             let mut step = vec![Item::I(unpack_a_tile)];
             for t in 0..w {
                 step.push(Item::I(unpack_b_tile));
-                if t + 1 < w {
+                if t + 1 < w && !one_b_column() {
                     step.extend(
                         [
                             backend::wait_for_unpacker0(Before::CONFIG).unwrap(),
@@ -4882,7 +4901,21 @@ mod tests {
     fn block_kernel_census() {
         use super::*;
         use std::collections::BTreeMap;
-        let cases: [(&str, [usize; 3], TileFormat, Fidelity); 5] = [
+        let cases: [(&str, [usize; 3], TileFormat, Fidelity); 8] = [
+            // Deep `K` chunks (review K1, H23): where T0 binds again.
+            (
+                "H1 deep HiFi2",
+                [4, 16, 4],
+                TileFormat::BF16,
+                Fidelity::HiFi2,
+            ),
+            ("H1 deep LoFi", [4, 16, 4], TileFormat::BFP8, Fidelity::Lo),
+            (
+                "H1 deep wide",
+                [2, 16, 8],
+                TileFormat::BF16,
+                Fidelity::HiFi2,
+            ),
             ("H1 HiFi2", [8, 3, 9], TileFormat::BF16, Fidelity::HiFi2),
             ("H1 LoFi", [8, 4, 9], TileFormat::BFP8, Fidelity::Lo),
             (
@@ -4933,7 +4966,7 @@ mod tests {
                     top.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
                     let top: Vec<String> = top
                         .iter()
-                        .take(8)
+                        .take(10)
                         .map(|(m, n)| format!("{m} {:.2}", *n as f64 / pairs))
                         .collect();
                     line += &format!(
