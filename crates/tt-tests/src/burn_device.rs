@@ -510,6 +510,20 @@ fn sim_factory(
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             self.buffers.top_k_ids(&mut self.session, a, k)
         }
+        fn matmul_routed(
+            &mut self,
+            a: burn_tt::BufferId,
+            b: burn_tt::BufferId,
+            ids: burn_tt::BufferId,
+            row_k: [usize; 2],
+            block: usize,
+            mode: tt_kernels::tensor::Routed,
+            fidelity: Option<tt_kernels::matmul::Fidelity>,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            let f = fidelity.unwrap_or(self.config.fidelity);
+            self.buffers
+                .matmul_routed(&mut self.session, a, b, ids, row_k, block, mode, f)
+        }
         fn scan(
             &mut self,
             a: burn_tt::BufferId,

@@ -6221,98 +6221,294 @@ impl OpPadding for TopKIds {
     }
 }
 
-/// Most tiles of a row one job of [`top_k_ids`] reads: all of them sit in its L1 at once, and its
-/// unpacker's program is a tile's each (as [`ARGMAX_RUN_MAX`]).
+/// Most tiles of a row one job of [`top_k_ids`] or [`top_k_partials`] reads: all of them sit in its
+/// L1 at once, and its unpacker's program is a tile's each (as [`ARGMAX_RUN_MAX`]).
 pub const TOP_K_RUN_MAX: usize = 32;
 
-/// The indices of each row's `k` largest elements of the F32 `a` (`[rows, cols]`), ascending, as
-/// an I32 `[rows, k]` ([`crate::sfpu::topk`]: argmax's order, the first of equal keys). One job a
-/// group of four rows of a tile row, over the row's tiles (at most [`TOP_K_RUN_MAX`]); each job
-/// writes back only its rows of the result's tile (one 256-byte run of face-rows: `k` is at most
-/// sixteen columns). The result's other datums are undefined.
-pub fn top_k_ids(alloc: &mut DramAlloc, a: &DramTensor, k: usize) -> Result<Work> {
+/// Most partials one job of [`top_k_fold`] or [`top_k_choose`] reads, all in its L1 at once (as
+/// [`ARGMAX_FAN_IN`]): a row of up to `32 TOP_K_RUN_MAX TOP_K_FAN_IN` columns' partials are one
+/// choice; a wider one's fold in levels first.
+pub const TOP_K_FAN_IN: usize = 64;
+
+/// One top-k job: row group `g` of tile row `tr` (which holds `rows` rows) of `input`, its tiles
+/// `tiles`, through `prologue`, `body` a tile and `finish`, written to tile `(tr, at)` of `out`: the
+/// whole tile where the tile row has one row group (four rows or fewer: the residency planner takes
+/// such writes as it takes any op's), otherwise only the group's rows of the left face, and with
+/// `both` of the right too (a partial's indices), each 256 bytes of face-rows.
+#[allow(clippy::too_many_arguments)]
+fn top_k_job(
+    input: &DramTensor,
+    [tr, g, rows]: [usize; 3],
+    tiles: std::ops::Range<usize>,
+    [prologue, body]: [Vec<tt_isa::isa::Instruction>; 2],
+    finish: &crate::code::Code,
+    out: &DramTensor,
+    at: usize,
+    both: bool,
+) -> Result<Job> {
     use crate::sfpu::{reduce, topk};
     use tt_isa::dm::{op, TILE_DATA};
+    let layout =
+        reduce::plan_layout(1, tiles.len()).map_err(|e| TensorError::Shape(e.to_string()))?;
+    let (roles, loops) = topk::roles(&layout, tiles.len(), &prologue, &body, finish);
+    let ict = input.grid()[1];
+    let ri = input.tensor_ref().encode();
+    let gather = vec![
+        [
+            record::READ_RUN,
+            (tr * ict + tiles.start) as u32,
+            tiles.len() as u32,
+            layout.in_at as u32,
+            0,
+            ict as u32,
+            0,
+            0,
+        ],
+        ri[0],
+        ri[1],
+    ];
+    let oct = out.grid()[1];
+    let write = if rows <= 4 {
+        let ro = out.tensor_ref().encode();
+        vec![
+            [
+                record::WRITE_RUN,
+                (tr * oct + at) as u32,
+                1,
+                layout.out_at as u32,
+                0,
+                0,
+                0,
+                0,
+            ],
+            ro[0],
+            ro[1],
+        ]
+    } else {
+        let to = out.tile(tr, at);
+        (0..if both { 2 } else { 1 })
+            .map(|h| {
+                let face_rows =
+                    TILE_DATA + (((4 * g / 16) * 2 + h) * 1024 + (4 * g % 16) * 64) as u64;
+                [
+                    op::WRITE,
+                    to.channel().index() as u32,
+                    (g + h) as u32 % tt_isa::dram::PORTS as u32,
+                    (to.offset() + face_rows) as u32,
+                    (layout.out_at + face_rows) as u32,
+                    256,
+                    0,
+                    0,
+                ]
+            })
+            .collect()
+    };
+    Ok(vec![
+        Step::List {
+            what: "top-k gather",
+            entries: gather,
+        },
+        Step::Kernel {
+            roles: Arc::new(roles),
+            init: layout.init.clone(),
+            mop: Box::new([None; 3]),
+            loops: Arc::new(loops),
+            half: None,
+        },
+        Step::List {
+            what: "top-k write",
+            entries: write,
+        },
+    ])
+}
+
+/// Each tile row's rows and their row groups: `(tile row, group, rows in the tile row)`.
+fn top_k_groups(rows: usize) -> impl Iterator<Item = [usize; 3]> {
+    (0..rows.div_ceil(32)).flat_map(move |tr| {
+        let n = (rows - 32 * tr).min(32);
+        (0..n.div_ceil(4)).map(move |g| [tr, g, n])
+    })
+}
+
+fn top_k_check(a: &DramTensor, k: usize) -> Result<()> {
     a.expect("a top-k", Elem::F32)?;
-    let [rt, ct] = a.grid();
-    if k == 0 || k > topk::MAX_K || k > a.cols {
+    if k == 0 || k > crate::sfpu::topk::MAX_K || k > a.cols {
         return Err(TensorError::Shape(format!(
             "a top-{k} of [{}, {}]: 1 to {} indices, at most the row's",
             a.rows,
             a.cols,
-            topk::MAX_K
+            crate::sfpu::topk::MAX_K
         )));
     }
+    Ok(())
+}
+
+/// The indices of each row's `k` largest elements of the F32 `a` (`[rows, cols]`, at most
+/// [`TOP_K_RUN_MAX`] tiles wide), ascending, as an I32 `[rows, k]` ([`crate::sfpu::topk`]: argmax's
+/// order, the first of equal keys): one job a group of four rows of a tile row, over the row's
+/// tiles. A wider row is [`top_k_partials`], then [`top_k_fold`] levels, then [`top_k_choose`]. The
+/// result's padding is undefined. (Each job of a decode step's row writing only its rows, a traced
+/// MoE's router made the residency planner's capture take minutes, `residency::assign`; its one job
+/// writes the whole tile.)
+pub fn top_k_ids(alloc: &mut DramAlloc, a: &DramTensor, k: usize) -> Result<Work> {
+    use crate::sfpu::topk;
+    top_k_check(a, k)?;
+    let ct = a.grid()[1];
     if ct > TOP_K_RUN_MAX {
         return Err(TensorError::Shape(format!(
-            "a top-{k} of [{}, {}]: rows of at most {} columns (a wider row's partials are not built)",
+            "a top-{k} of [{}, {}] in one op: rows of at most {} columns (wider: partials first)",
             a.rows,
             a.cols,
             32 * TOP_K_RUN_MAX
         )));
     }
-    let layout = reduce::plan_layout(1, ct).map_err(|e| TensorError::Shape(e.to_string()))?;
     let out = DramTensor::alloc_elem(alloc, a.rows, k, Elem::I32)?;
-    let (ra, last) = (a.tensor_ref(), a.cols - 1);
-    let mut jobs = Vec::new();
-    for tr in 0..rt {
-        let rows = (a.rows - 32 * tr).min(32);
-        for g in 0..rows.div_ceil(4) {
-            let (roles, loops) = topk::roles(
-                &layout,
-                ct,
-                &topk::prologue(0, k),
-                &topk::accumulate(g, last, k),
+    let jobs = top_k_groups(a.rows)
+        .map(|[tr, g, n]| {
+            let parts = [topk::prologue(0, k), topk::accumulate(g, a.cols - 1, k)];
+            top_k_job(
+                a,
+                [tr, g, n],
+                0..ct,
+                parts,
                 &topk::finish(g, k),
-            );
-            let gather = [
-                [
-                    record::READ_RUN,
-                    (tr * ct) as u32,
-                    ct as u32,
-                    layout.in_at as u32,
-                    0,
-                    ct as u32,
-                    0,
-                    0,
-                ],
-                ra.encode()[0],
-                ra.encode()[1],
-            ];
-            // Rows `4 g..4 g + 4`: four face-rows of the left face (rows 0-15) or the lower left
-            // (16-31), one run of 256 bytes.
-            let face_rows = TILE_DATA + ((4 * g / 16) * 2 * 1024 + (4 * g % 16) * 64) as u64;
-            let to = out.tile(tr, 0);
-            let write = [
-                op::WRITE,
-                to.channel().index() as u32,
-                g as u32 % tt_isa::dram::PORTS as u32,
-                (to.offset() + face_rows) as u32,
-                (layout.out_at + face_rows) as u32,
-                256,
+                &out,
                 0,
-                0,
-            ];
-            jobs.push(vec![
-                Step::List {
-                    what: "top-k gather",
-                    entries: gather.to_vec(),
-                },
-                Step::Kernel {
-                    roles: Arc::new(roles),
-                    init: layout.init.clone(),
-                    mop: Box::new([None; 3]),
-                    loops: Arc::new(loops),
-                    half: None,
-                },
-                Step::List {
-                    what: "top-k write",
-                    entries: vec![write],
-                },
-            ]);
+                false,
+            )
+        })
+        .collect::<Result<Vec<_>>>();
+    match jobs {
+        Ok(jobs) => Ok(Work { out, jobs }),
+        Err(e) => {
+            alloc.free(&out.placement);
+            Err(e)
         }
     }
-    Ok(Work { out, jobs })
+}
+
+/// A wide row's top-k, its first phase: each row's runs of tiles dealt over `units`
+/// ([`runs`], at most [`TOP_K_RUN_MAX`] a run), each run's `k` best of each row as a partial tile
+/// of the `[rows, 32 runs]` result (keys in columns `0..k`, the row's own indices, as floats, in
+/// `16..16 + k`: [`crate::sfpu::topk::partial_finish`]).
+pub fn top_k_partials(
+    alloc: &mut DramAlloc,
+    a: &DramTensor,
+    k: usize,
+    units: usize,
+) -> Result<Work> {
+    use crate::sfpu::topk;
+    top_k_check(a, k)?;
+    let all = runs(a.grid()[1], units, TOP_K_RUN_MAX);
+    let out = DramTensor::alloc(alloc, a.rows, 32 * all.len())?;
+    let jobs = top_k_groups(a.rows)
+        .flat_map(|[tr, g, n]| {
+            all.iter()
+                .enumerate()
+                .map(move |(j, run)| ([tr, g, n], j, run.clone()))
+        })
+        .map(|(trg, j, run)| {
+            let parts = [
+                topk::prologue(32 * run.start, k),
+                topk::accumulate(trg[1], a.cols - 1, k),
+            ];
+            top_k_job(
+                a,
+                trg,
+                run,
+                parts,
+                &topk::partial_finish(trg[1], k),
+                &out,
+                j,
+                true,
+            )
+        })
+        .collect::<Result<Vec<_>>>();
+    match jobs {
+        Ok(jobs) => Ok(Work { out, jobs }),
+        Err(e) => {
+            alloc.free(&out.placement);
+            Err(e)
+        }
+    }
+}
+
+/// A middle level of a wide row's top-k, for more partials than one choice takes
+/// ([`TOP_K_FAN_IN`]): each row's partials in runs of at most that many, each run's `k` best a
+/// partial again. The order is total and every index the row's own, so the levels choose what one
+/// choice over every partial would.
+pub fn top_k_fold(alloc: &mut DramAlloc, partials: &DramTensor, k: usize) -> Result<Work> {
+    use crate::sfpu::topk;
+    let pt = partials.grid()[1];
+    if pt <= TOP_K_FAN_IN {
+        return Err(TensorError::Shape(format!(
+            "a top-k level over {pt} partials: more than {TOP_K_FAN_IN}"
+        )));
+    }
+    let all = runs(pt, 1, TOP_K_FAN_IN);
+    let out = DramTensor::alloc(alloc, partials.rows, 32 * all.len())?;
+    let jobs = top_k_groups(partials.rows)
+        .flat_map(|trg| {
+            all.iter()
+                .enumerate()
+                .map(move |(j, run)| (trg, j, run.clone()))
+        })
+        .map(|(trg, j, run)| {
+            let parts = [topk::prologue(0, k), topk::accumulate_pairs(trg[1], k)];
+            top_k_job(
+                partials,
+                trg,
+                run,
+                parts,
+                &topk::partial_finish(trg[1], k),
+                &out,
+                j,
+                true,
+            )
+        })
+        .collect::<Result<Vec<_>>>();
+    match jobs {
+        Ok(jobs) => Ok(Work { out, jobs }),
+        Err(e) => {
+            alloc.free(&out.placement);
+            Err(e)
+        }
+    }
+}
+
+/// A wide row's top-k, its choice: each row's partials (at most [`TOP_K_FAN_IN`];
+/// [`top_k_fold`] makes fewer) merged, the `k` chosen indices ascending as an I32 `[rows, k]`.
+pub fn top_k_choose(alloc: &mut DramAlloc, partials: &DramTensor, k: usize) -> Result<Work> {
+    use crate::sfpu::topk;
+    let pt = partials.grid()[1];
+    if pt == 0 || pt > TOP_K_FAN_IN {
+        return Err(TensorError::Shape(format!(
+            "a top-k's choice over {pt} partials: 1 to {TOP_K_FAN_IN}"
+        )));
+    }
+    let out = DramTensor::alloc_elem(alloc, partials.rows, k, Elem::I32)?;
+    let jobs = top_k_groups(partials.rows)
+        .map(|trg| {
+            let parts = [topk::prologue(0, k), topk::accumulate_pairs(trg[1], k)];
+            top_k_job(
+                partials,
+                trg,
+                0..pt,
+                parts,
+                &topk::finish(trg[1], k),
+                &out,
+                0,
+                false,
+            )
+        })
+        .collect::<Result<Vec<_>>>();
+    match jobs {
+        Ok(jobs) => Ok(Work { out, jobs }),
+        Err(e) => {
+            alloc.free(&out.placement);
+            Err(e)
+        }
+    }
 }
 
 /// Inclusive scan down matrix rows. Each column tile is a job, so its

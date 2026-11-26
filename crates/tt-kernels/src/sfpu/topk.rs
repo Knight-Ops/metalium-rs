@@ -75,13 +75,18 @@ fn column_base(o: u32) -> i32 {
 
 /// `L6` = the column of each lane of the group at `o`, as a float, within its tile. Uses `L6` only.
 fn lane_column(p: &mut Program, o: u32) {
-    p.loadi_bits(LReg::L6, 14);
-    p.and(LReg::LANE_X2, LReg::L6, LReg::L6);
+    lane_column_in(p, o, LReg::L6);
+}
+
+/// `r` = the column of each lane of the group at `o`, as a float, within its tile. Uses `r` only.
+fn lane_column_in(p: &mut Program, o: u32, r: LReg) {
+    p.loadi_bits(r, 14);
+    p.and(LReg::LANE_X2, r, r);
     let base = column_base(o);
     if base != 0 {
-        p.iadd_imm(LReg::L6, base, LReg::L6);
+        p.iadd_imm(r, base, r);
     }
-    p.sm32_to_float(LReg::L6, LReg::L6);
+    p.sm32_to_float(r, r);
 }
 
 /// `x` in `L0` as its key: NaN the positive quiet NaN, `-0` `+0`. Uses `L4`, `L5`.
@@ -169,6 +174,95 @@ pub fn accumulate(g: usize, last: usize, k: usize) -> Vec<Instruction> {
     p.add(LReg::L7, LReg::L6, LReg::L7);
     p.store(LReg::L7, Format::Int32, BASE);
     p.finish()
+}
+
+/// Each tile of a later level ([`partial_finish`]'s tiles: a row's `k` best keys in columns `0..k`,
+/// their indices, as floats, in `16..16 + k`): row group `g`'s pairs inserted into the lanes' lists,
+/// as [`accumulate`] inserts a row's values. The same for every tile.
+pub fn accumulate_pairs(g: usize, k: usize) -> Vec<Instruction> {
+    check_k(k);
+    let mut p = Program::with_policy(LoopPolicy::Unrolled);
+    for o in groups(g).into_iter().take(2) {
+        p.load(LReg::L0, Format::Int32, A_ROW + o);
+        p.load(LReg::L6, Format::Int32, A_ROW + o + 16);
+        // Columns past the `k`th hold no pair: the smallest key.
+        lane_column_in(&mut p, o, LReg::L7);
+        p.loadi(LReg::L5, (k - 1) as f32);
+        p.if_(Cond::Less(LReg::L5, LReg::L7), |p| {
+            p.loadi_bits(LReg::L0, NONE)
+        });
+        for s in 0..k {
+            p.load(LReg::L2, Format::Int32, key_at(s));
+            p.load(LReg::L3, Format::Int32, index_at(s));
+            if_better(&mut p, [LReg::L0, LReg::L6], [LReg::L2, LReg::L3], |p| {
+                p.mov(LReg::L2, LReg::L4);
+                p.mov(LReg::L3, LReg::L5);
+                p.mov(LReg::L0, LReg::L2);
+                p.mov(LReg::L6, LReg::L3);
+                p.mov(LReg::L4, LReg::L0);
+                p.mov(LReg::L5, LReg::L6);
+            });
+            p.store(LReg::L2, Format::Int32, key_at(s));
+            p.store(LReg::L3, Format::Int32, index_at(s));
+        }
+    }
+    p.finish()
+}
+
+/// Before the rounds of a partial: a last pair above every pair, the first column next.
+fn partial_rounds_prologue() -> Vec<Instruction> {
+    let mut v = key_rounds_prologue();
+    let mut p = Program::with_policy(LoopPolicy::Unrolled);
+    p.loadi(LReg::L1, 0.0);
+    p.store(LReg::L1, Format::Int32, NEXT);
+    v.extend(p.finish());
+    v
+}
+
+/// One round of a partial: a round by key ([`key_round`]), its pair then written by row group
+/// `g`'s lanes whose column is the next: the key in the left face (columns `0..16`), the index, as
+/// a float, in the right (`16..32`).
+fn partial_round(g: usize, k: usize) -> Vec<Instruction> {
+    let mut v = key_round(k);
+    let mut p = Program::with_policy(LoopPolicy::Unrolled);
+    p.load(LReg::L0, Format::Int32, PREV_KEY);
+    p.load(LReg::L2, Format::Int32, PREV_INDEX);
+    p.load(LReg::L1, Format::Int32, NEXT);
+    p.loadi(LReg::L5, 16.0);
+    for (n, o) in groups(g).into_iter().enumerate() {
+        lane_column(&mut p, o);
+        if n >= 2 {
+            p.sub(LReg::L6, LReg::L5, LReg::L6);
+        }
+        p.sub(LReg::L6, LReg::L1, LReg::L7);
+        let value = if n < 2 { LReg::L0 } else { LReg::L2 };
+        p.if_(Cond::Eq0(LReg::L7), |p| {
+            p.store(value, Format::Int32, OUT_ROW + o)
+        });
+    }
+    p.loadi(LReg::L3, 1.0);
+    p.add(LReg::L1, LReg::L3, LReg::L1);
+    p.store(LReg::L1, Format::Int32, NEXT);
+    v.extend(p.finish());
+    v
+}
+
+/// The math role's finish of a partial (a run of a wide row, or a level over partials) for row
+/// group `g`: `k` rounds by key, each writing its pair ([`partial_round`]), so the output tile holds
+/// the rows' `k` best keys in columns `0..k` and their indices in `16..16 + k`, best first, for a
+/// later level's [`accumulate_pairs`].
+pub fn partial_finish(g: usize, k: usize) -> Code {
+    check_k(k);
+    let ins = partial_round(g, k);
+    let len = ins.len() as u32;
+    Code::plain(partial_rounds_prologue()).then(Code {
+        ins,
+        loops: vec![Loop {
+            start: 0,
+            len,
+            count: k as u32,
+        }],
+    })
 }
 
 /// Before the rounds by key: a last pair above every pair.
@@ -431,6 +525,70 @@ pub fn reference(rows: &[Vec<f32>], k: usize) -> Vec<Vec<usize>> {
     out
 }
 
+/// What the device computes for `rows` (each `n` long, at most 32 rows) dealt in runs of `run`
+/// tiles, as a wide row's jobs run it: each run's partial ([`partial_finish`]); while more than
+/// `fan_in` partials remain, levels that fold them in runs of `fan_in`; then the choice over the
+/// partials ([`accumulate_pairs`], [`finish`]). `rows[r]`'s indices.
+pub fn reference_wide(rows: &[Vec<f32>], k: usize, run: usize, fan_in: usize) -> Vec<Vec<usize>> {
+    use super::interp::Vector;
+    use tt_isa::dm::face_index;
+    let n = rows[0].len();
+    assert!(rows.len() <= 32 && rows.iter().all(|r| r.len() == n));
+    let ct = n.div_ceil(32);
+    let tile = |j: usize| -> Vec<u32> {
+        let mut t = vec![0x7fc0_dead; 1024];
+        for (r, row) in rows.iter().enumerate() {
+            for c in 0..32 {
+                if let Some(&x) = row.get(32 * j + c) {
+                    t[face_index(r, c)] = x.to_bits();
+                }
+            }
+        }
+        t
+    };
+    let mut out = vec![Vec::new(); rows.len()];
+    for g in 0..rows.len().div_ceil(4) {
+        let body = accumulate(g, n - 1, k);
+        let mut partials: Vec<Vec<u32>> = (0..ct)
+            .step_by(run.max(1))
+            .map(|first| {
+                let mut v = Vector::new();
+                v.run(&prologue(32 * first, k)).unwrap();
+                for j in first..(first + run).min(ct) {
+                    v.put_tile(A_ROW as usize, &tile(j));
+                    v.run(&body).unwrap_or_else(|e| panic!("accumulate: {e}"));
+                }
+                v.run(&partial_finish(g, k).expand())
+                    .unwrap_or_else(|e| panic!("partial: {e}"));
+                v.tile(OUT_ROW as usize)
+            })
+            .collect();
+        let pairs = accumulate_pairs(g, k);
+        let combined = |tiles: &[Vec<u32>], finish: &Code| {
+            let mut v = Vector::new();
+            v.run(&prologue(0, k)).unwrap();
+            for t in tiles {
+                v.put_tile(A_ROW as usize, t);
+                v.run(&pairs).unwrap_or_else(|e| panic!("pairs: {e}"));
+            }
+            v.run(&finish.expand())
+                .unwrap_or_else(|e| panic!("finish: {e}"));
+            v.tile(OUT_ROW as usize)
+        };
+        while partials.len() > fan_in.max(2) {
+            partials = partials
+                .chunks(fan_in.max(2))
+                .map(|level| combined(level, &partial_finish(g, k)))
+                .collect();
+        }
+        let t = combined(&partials, &finish(g, k));
+        for (r, ids) in out.iter_mut().enumerate().skip(4 * g).take(4) {
+            *ids = (0..k).map(|c| t[face_index(r, c)] as usize).collect();
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,6 +658,44 @@ mod tests {
                 let got = reference(&many, k);
                 for (r, row) in many.iter().enumerate() {
                     assert_eq!(got[r], host(row, k), "n {n}, k {k}, row {r} of 32");
+                }
+            }
+        }
+    }
+
+    /// Wide rows: partials of runs, levels of folds, the choice: the host's indices, with equal
+    /// values on both sides of a run's and a level's boundary.
+    #[test]
+    fn partials_and_levels_choose_the_host_s_indices() {
+        for (n, run, fan_in) in [
+            (1000usize, 4usize, 64usize),
+            (3000, 7, 3),
+            (4097, 2, 4),
+            (300, 1, 2),
+        ] {
+            for k in [1usize, 5, 16] {
+                let mut all = vec![row(n as u64 + k as u64, n), row(2 * n as u64 + 7, n)];
+                // Equal maxima across the first run's boundary and a level's.
+                let mut across = row(11, n);
+                for &i in &[
+                    32 * run - 1,
+                    32 * run,
+                    (32 * run * fan_in).min(n - 1),
+                    n - 1,
+                ] {
+                    across[i] = 30.0;
+                }
+                all.push(across);
+                all.extend(cases(n).into_iter().take(5));
+                for rows in all.chunks(5) {
+                    let got = reference_wide(rows, k, run, fan_in);
+                    for (r, v) in rows.iter().enumerate() {
+                        assert_eq!(
+                            got[r],
+                            host(v, k),
+                            "n {n}, k {k}, runs of {run}, fan-in {fan_in}, row {r}"
+                        );
+                    }
                 }
             }
         }

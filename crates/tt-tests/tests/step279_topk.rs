@@ -16,6 +16,12 @@
 //! - **One op, natively:** the report charges the call's jobs to `topk/ids`, and nothing is
 //!   downloaded or staged.
 //!
+//! - **Any width** (sampling's vocabularies): a row wider than one job's run is runs of tiles over
+//!   units, each run's `k` best a partial, levels of folds while more partials remain than one choice
+//!   takes, then the choice (`tensor::top_k_partials`, `top_k_fold`, `top_k_choose`). The simulator
+//!   runs widths that make partials (1,100, 4,097 columns) and the narrowest that folds a level
+//!   (65,601); silicon the vocabularies too (151,936, 248,320). Equal maxima at a run's boundary.
+//!
 //! Negative control: the `k`-th best of a row lowered below the `(k + 1)`-th gives the other set.
 
 use burn::tensor::{Int, Tensor, TensorData};
@@ -152,6 +158,49 @@ fn rows_across_row_groups_and_tile_rows_are_each_their_own() {
             assert_native_model(&report);
             for (r, v) in all.iter().enumerate() {
                 assert_eq!(got[r], topk::host(v, k), "[{rows}, {n}] top-{k}: row {r}");
+            }
+        }
+    });
+}
+
+/// Widths past one job's run: partials, a level where there are too many, and the choice.
+fn wide_widths() -> &'static [usize] {
+    if cfg!(feature = "silicon") {
+        &[1100, 4097, 65_601, 151_936, 248_320]
+    } else {
+        &[1100, 4097, 65_601]
+    }
+}
+
+#[test]
+fn a_wide_row_s_top_k_is_the_host_s() {
+    with_device(config(), |d| {
+        for &n in wide_widths() {
+            for (k, rows) in [(1usize, 1usize), (8, 1), (16, 5)] {
+                // Random rows, and rows whose `k` best all lie in one run: the last (ascending) and
+                // the first (descending), so a partial short of `k` is seen.
+                let mut all: Vec<Vec<f32>> =
+                    (0..rows).map(|r| row(n as u64 + r as u64, n)).collect();
+                all.push((0..n).map(|i| i as f32).collect());
+                all.push((0..n).map(|i| -(i as f32)).collect());
+                // Equal maxima at the boundaries a deal over eight units may draw, and the last.
+                for &i in &[1023usize, 1024, 32 * 32 * 64 - 1, 32 * 32 * 64, n - 1] {
+                    if i < n {
+                        all[0][i] = 30.0;
+                    }
+                }
+                let (got, report) = on_card(&d, &all, k);
+                assert_native_model(&report);
+                // The partials' op and the choice's at least: one op is a row within one run.
+                assert!(
+                    report.op("topk/ids").map_or(0, |s| s.jobs) > 1,
+                    "[{}, {n}]: partials, then the choice",
+                    all.len()
+                );
+                for (r, v) in all.iter().enumerate() {
+                    let what = format!("[{}, {n}] top-{k}: row {r}", all.len());
+                    assert_eq!(got[r], topk::host(v, k), "{what}");
+                }
             }
         }
     });

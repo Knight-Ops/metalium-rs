@@ -482,6 +482,21 @@ pub trait Engine {
     fn top_k_ids(&mut self, _a: BufferId, _k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// A routed product: `a` against the blocks of `b` that `ids`' row names
+    /// (`tt_kernels::session::Session::matmul_routed`), at `fidelity` or the engine's own.
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_routed(
+        &mut self,
+        _a: BufferId,
+        _b: BufferId,
+        _ids: BufferId,
+        _row_k: [usize; 2],
+        _block: usize,
+        _mode: tt_kernels::tensor::Routed,
+        _fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// Rows `[first, first + rows)` of `a` as a view: no copy. The caller
     /// keeps `a` alive while the view is.
     fn slice_rows(
@@ -2136,6 +2151,29 @@ impl DramBuffers {
         Ok(self.insert(c))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_routed<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        b: BufferId,
+        ids: BufferId,
+        row_k: [usize; 2],
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Fidelity,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (ta, tb, ti) = (
+            self.get(a)?.clone(),
+            self.get(b)?.clone(),
+            self.get(ids)?.clone(),
+        );
+        let c = s
+            .matmul_routed(&ta, &tb, &ti, row_k, block, mode, fidelity, Elem::F32)
+            .map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
     pub fn scan<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -3611,6 +3649,43 @@ pub(crate) fn top_k_ids(
     )
 }
 
+/// A routed product on the device, without waiting: `a` (`[1, K]` or `[1, k block 32]`) against
+/// the blocks of `b` that row `row` of `ids` names, its first `k` (`Engine::matmul_routed`).
+pub(crate) fn matmul_routed(
+    device: TtDevice,
+    a: BufferId,
+    b: BufferId,
+    ids: BufferId,
+    [row, k]: [usize; 2],
+    block: usize,
+    mode: tt_kernels::tensor::Routed,
+) -> (BufferId, [usize; 2]) {
+    let n = match mode {
+        tt_kernels::tensor::Routed::Columns => k * block * 32,
+        tt_kernels::tensor::Routed::Rows => dims_of(b)[1],
+    };
+    submit(
+        "matmul_routed",
+        device,
+        [1, n],
+        move || format!("routed matmul ({mode:?})"),
+        {
+            let fidelity = crate::matmul_mode::fidelity_override();
+            move |engine, i| {
+                engine.matmul_routed(
+                    i.get(a)?,
+                    i.get(b)?,
+                    i.get(ids)?,
+                    [row, k],
+                    block,
+                    mode,
+                    fidelity,
+                )
+            }
+        },
+    )
+}
+
 /// `softmax(scale x, masked)` over each row of `x` on the device, without waiting
 /// (`Session::softmax_rows`).
 pub(crate) fn softmax_rows(
@@ -4459,6 +4534,20 @@ impl Engine for KmdEngine {
     fn top_k_ids(&mut self, a: BufferId, k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.top_k_ids(&mut self.session, a, k)
+    }
+    fn matmul_routed(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        ids: BufferId,
+        row_k: [usize; 2],
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.matmul_routed(&mut self.session, a, b, ids, row_k, block, mode, f)
     }
     fn scan(
         &mut self,
@@ -5560,6 +5649,29 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     fn top_k_ids(&mut self, a: BufferId, k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
         bufs.top_k_ids(self.fabric.chips[0].session(), a, k)
+    }
+    fn matmul_routed(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        ids: BufferId,
+        row_k: [usize; 2],
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = &mut self.buffers;
+        bufs.matmul_routed(
+            self.fabric.chips[0].session(),
+            a,
+            b,
+            ids,
+            row_k,
+            block,
+            mode,
+            f,
+        )
     }
     fn scan(
         &mut self,

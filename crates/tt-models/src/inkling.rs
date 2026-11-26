@@ -39,9 +39,12 @@
 //! **Experts are not module parameters.** The checkpoint stores them NVFP4 (layers 0-19) and MXFP8
 //! (20-23), 98 GB as F32: an [`ExpertBank`] keeps them packed in the memory-mapped file and
 //! dequantises an expert, exactly as `transformers` does, when it is needed. On the host the MoE
-//! reads the routed experts from the bank (the oracle); on the card a layer's experts are dense
-//! matrices stored in a block floating-point format ([`Inkling::with_dense_experts`]), every expert
-//! computed and the unrouted ones weighted zero, one arithmetic with the bank's ([`moe_experts`]).
+//! reads the routed experts from the bank (the oracle); on the card a layer's experts are three
+//! whole matrices stored in a block floating-point format ([`Inkling::with_dense_experts`]), of
+//! which each token's products read only its routed experts' blocks, chosen on the card
+//! (`burn_tt::top_k_ids`, `burn_tt::matmul_routed`; `docs/plans/sparse-moe.md`): bit for bit the
+//! dense form, every expert computed and the unrouted ones weighted zero, one arithmetic with the
+//! bank's ([`moe_experts`]).
 //!
 //! Text only: the vision tower (`model.visual.*`) is left in the file.
 
@@ -198,13 +201,11 @@ impl InklingConfig {
         Self { layers, ..self }
     }
 
-    /// Experts a [`DenseChunk`] holds: 32 where they divide the experts, else all.
+    /// Experts a [`DenseChunk`] holds: all of them, one matrix a projection a layer, so a routed
+    /// product can read any expert's block of it (`burn_tt::matmul_routed`). (Chunks of 32 kept
+    /// the dense form's programs in a trace's program cache; the trace now runs the routed form.)
     pub fn expert_chunk(&self) -> usize {
-        if self.experts % 32 == 0 {
-            32
-        } else {
-            self.experts
-        }
+        self.experts
     }
 
     pub fn is_full(&self, layer: usize) -> bool {
@@ -490,10 +491,10 @@ pub struct Moe<B: Backend> {
 }
 
 /// A chunk of `n` experts as three dense matrices: `gate` and `up` `[hidden, n expert_ff]`
-/// (expert `i`'s columns `i expert_ff..`), `down` `[n expert_ff, hidden]`. Every chunk of a model
-/// has one shape, so its products share their programs: one product over all 128 of Inkling 2
-/// Mini's experts filled a unit's program cache with two layers (card 1, 2026-11-25), chunks of 16
-/// fit the whole model's step and chunk traces in 180 of its 240 KiB.
+/// (expert `i`'s columns `i expert_ff..`), `down` `[n expert_ff, hidden]`. One chunk holds every
+/// expert ([`InklingConfig::expert_chunk`]): a routed product reads any expert's block of it. Its
+/// dense products are the routed form's reference, eager: one over all 128 of Inkling 2 Mini's
+/// experts in a trace filled a unit's program cache with two layers (card 1, 2026-11-25).
 #[derive(Module, Debug)]
 pub struct DenseChunk<B: Backend> {
     gate: Param<Tensor<B, 2>>,
@@ -1000,9 +1001,9 @@ const INKLING_FILES: (&str, &str) = ("inkling-2-mini", "model-00001-of-00001.saf
 // The MoE.
 
 /// The routing weights `[t, experts]` of `x` (`[t, hidden]`): the top `top_k` experts by
-/// `sigmoid(router) + bias` carry their unbiased scores, normalised and scaled by `route_scale`;
-/// every other expert's weight is zero. The k-th largest is found by a descending sort and every
-/// expert at or above it is chosen, which is `torch.topk`'s choice but for exact ties at the k-th.
+/// `sigmoid(router) + bias` ([`top_k_ids`]) carry their unbiased scores, normalised over the `k`
+/// (in ascending expert order) and scaled by `route_scale`, as `transformers` gathers and
+/// normalises them; every other expert's weight is zero.
 ///
 /// The router's logits are F32, as the reference's (`mlp.gate` is kept in F32 there): on the card
 /// each a column of F32 products summed on the SFPU, not the Matrix Unit's product, whose TF32
@@ -1010,6 +1011,7 @@ const INKLING_FILES: (&str, &str) = ("inkling-2-mini", "model-00001-of-00001.saf
 /// where their scores are that close.
 pub fn route<B: Backend>(cfg: &InklingConfig, moe: &Moe<B>, x: Tensor<B, 2>) -> Tensor<B, 2> {
     let [t, h] = x.dims();
+    let device = x.device();
     let weight = moe.gate.weight.val().cast(DType::F32); // [hidden, experts]
     let x = x.cast(DType::F32);
     let logits = Tensor::cat(
@@ -1020,14 +1022,38 @@ pub fn route<B: Backend>(cfg: &InklingConfig, moe: &Moe<B>, x: Tensor<B, 2>) -> 
     );
     let scores = sigmoid(logits);
     let chosen = scores.clone() + moe.gate_bias.val().cast(DType::F32).unsqueeze::<2>();
-    let kth = chosen
-        .clone()
-        .sort_descending(1)
-        .narrow(1, cfg.top_k - 1, 1);
-    let mask = chosen.greater_equal(kth.expand([t, cfg.experts]));
-    let weights = scores.mask_fill(mask.bool_not(), 0.0);
-    let sum = weights.clone().sum_dim(1).add_scalar(1e-20);
-    (weights / sum).mul_scalar(cfg.route_scale)
+    let ids = top_k_ids(chosen, cfg.top_k);
+    let picked = scores.gather(1, ids.clone());
+    let sum = picked.clone().sum_dim(1).add_scalar(1e-20);
+    let w = (picked / sum).mul_scalar(cfg.route_scale);
+    Tensor::<B, 2>::zeros([t, cfg.experts], (&device, DType::F32)).scatter(
+        1,
+        ids,
+        w,
+        burn::tensor::IndexingUpdateOp::Add,
+    )
+}
+
+/// Each row's `k` largest of `x` (`[t, n]`), their indices ascending (`[t, k]`): on the card one op
+/// (`burn_tt::top_k_ids`: a stable descending sort's first `k`, `-0` equal to `+0`, every NaN above
+/// every number); elsewhere the backend's descending sort's first `k`, sorted (burn-flex's argsort
+/// leaves the order of equal values open).
+pub fn top_k_ids<B: Backend>(x: Tensor<B, 2>, k: usize) -> Tensor<B, 2, Int> {
+    if let Some(ids) = burn_tt::top_k_ids(&x, k) {
+        return ids;
+    }
+    let (_, idx) = x.sort_descending_with_indices(1);
+    idx.narrow(1, 0, k).sort(1)
+}
+
+/// Whether [`moe_experts`] takes the routed form on the card; on unless turned off.
+static ROUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Turn the routed form off (or back on), process-wide: off, the card computes every expert (the
+/// dense form). For gates' comparisons. Dev-facing.
+#[doc(hidden)]
+pub fn set_routed_experts(on: bool) {
+    ROUTED.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// The MoE's output `[t, hidden]` for `x` (`[t, hidden]`, normed) and the routing weights `w`
@@ -1063,6 +1089,13 @@ pub fn moe_experts<B: Backend>(
         };
         a.matmul(weight).cast(DType::F32)
     };
+    // The routed form: each token's products read only its experts' blocks of the whole matrices,
+    // chosen on the card -- the dense form's arithmetic over the chosen blocks, bit for bit.
+    if moe.dense.len() == 1 && ROUTED.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Some(y) = routed_experts(cfg, &moe.dense[0], x.clone(), w.clone(), &act) {
+            return y;
+        }
+    }
     if !moe.dense.is_empty() {
         let n = e / moe.dense.len();
         let mut out: Option<Tensor<B, 2>> = None;
@@ -1120,6 +1153,59 @@ pub fn moe_experts<B: Backend>(
         out = out.select_assign(0, idx, contribution, burn::tensor::IndexingUpdateOp::Add);
     }
     out
+}
+
+/// [`moe_experts`]' routed form on the card, or `None` where the card does not take it: the
+/// experts `w` weights (its `top_k` positive entries, [`route`]'s), found again on the card
+/// ([`top_k_ids`]), and for each token its experts' blocks of `chunk`'s whole matrices read by
+/// routed products (`burn_tt::matmul_routed`): `gate` and `up` `[1, k ff]`, the activation, each
+/// expert's block scaled by its weight, `down` over the `k` blocks in ascending expert order. The
+/// dense form's operations on the chosen experts' columns, so the same bits: its unchosen columns
+/// are computed apart and weighted zero, and their zero rows of `down` add exact zeros to the same
+/// ascending chain.
+fn routed_experts<B: Backend>(
+    cfg: &InklingConfig,
+    chunk: &DenseChunk<B>,
+    x: Tensor<B, 2>,
+    w: Tensor<B, 2>,
+    act: &dyn Fn(Tensor<B, 2>, Tensor<B, 2>) -> Tensor<B, 2>,
+) -> Option<Tensor<B, 2>> {
+    use burn_tt::Routed;
+    let [t, _] = x.dims();
+    let (k, ff) = (cfg.top_k, cfg.expert_ff);
+    if ff % 32 != 0 || x.dtype() != DType::F32 {
+        return None;
+    }
+    let block = ff / 32;
+    let (gate, up, down) = (chunk.gate.val(), chunk.up.val(), chunk.down.val());
+    let ids = burn_tt::top_k_ids(&w, k)?;
+    let picked = w.gather(1, ids.clone());
+    let rows = (0..t)
+        .map(|i| {
+            let xi = if t == 1 {
+                x.clone()
+            } else {
+                x.clone().narrow(0, i, 1)
+            };
+            let g = burn_tt::matmul_routed(&xi, &gate, &ids, [i, k], block, Routed::Columns)?;
+            let u = burn_tt::matmul_routed(&xi, &up, &ids, [i, k], block, Routed::Columns)?;
+            let wi = picked.clone().narrow(0, i, 1);
+            let scaled = act(g, u).reshape([1, k, ff]) * wi.reshape([1, k, 1]).expand([1, k, ff]);
+            burn_tt::matmul_routed(
+                &scaled.reshape([1, k * ff]),
+                &down,
+                &ids,
+                [i, k],
+                block,
+                Routed::Rows,
+            )
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(if t == 1 {
+        rows.into_iter().next().expect("a row")
+    } else {
+        Tensor::cat(rows, 0)
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1942,6 +2028,11 @@ impl<B: Backend> Inkling<B> {
     /// The same model on another backend's `device`: every parameter's values copied (in the
     /// module's visiting order), the bank shared. For a gate that runs one random model on two
     /// backends.
+    /// Layer `layer`'s MoE: its router and experts, for [`route`] and [`moe_experts`].
+    pub fn moe(&self, layer: usize) -> &Moe<B> {
+        &self.layers[layer].mlp
+    }
+
     pub fn copied_to<B2: Backend>(&self, device: &B2::Device) -> Inkling<B2> {
         use burn::module::ModuleVisitor;
         struct Collect(Vec<TensorData>);

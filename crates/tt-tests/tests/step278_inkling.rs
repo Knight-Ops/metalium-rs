@@ -76,7 +76,7 @@ fn the_toy_model_traces_as_it_runs_eagerly() {
         let t0 = std::time::Instant::now();
         // A step's ~10,000 ops would otherwise hold every visit's intermediates (a one-row
         // activation is whole tile rows: the MoE's ~4.7 MB each), more than the card has.
-        burn_tt::set_capture_reuse(d, true).unwrap();
+        traces_on(d);
         let g = ladder_support::traced(&model, &shapes, &d);
         eprintln!("built in {:.1} s", t0.elapsed().as_secs_f64());
         for (p, want) in prompts.iter().zip(&want) {
@@ -103,6 +103,91 @@ fn the_toy_model_traces_as_it_runs_eagerly() {
             );
         }
     });
+}
+
+/// The routed MoE is the dense form bit for bit (`docs/plans/sparse-moe.md` phase 3): each layer's
+/// experts as whole matrices, a token's products reading only its routed experts' blocks
+/// (`burn_tt::top_k_ids`, `burn_tt::matmul_routed`) against every expert computed and the unrouted
+/// ones weighted zero, for one token and for three (one routed product each), with the experts
+/// F32 (reference contract), BFP8 and BFP4 (performance contract). A toy of 16 experts, 2 routed,
+/// two-tile blocks. The routed form ran (its ops in the report) and the dense did not.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask silicon --release --device 1 --filter step278_inkling"
+)]
+fn the_routed_experts_are_the_dense_form_bit_for_bit() {
+    use burn::tensor::{Distribution, Tensor};
+    use tt_models::inkling::{moe_experts, route, set_routed_experts, InklingConfig};
+    use tt_models::quant::Format;
+    let cfg = InklingConfig {
+        experts: 16,
+        top_k: 2,
+        expert_ff: 64,
+        ..TOY
+    };
+    let host = Inkling::<Flex>::new(&cfg, &FlexDevice);
+    tt_tests::burn_device::with_device(Config::default(), |d| {
+        for (numerics, experts) in [
+            (burn_tt::Numerics::Reference, Format::F32),
+            (burn_tt::Numerics::Performance, Format::Bfp8),
+            (burn_tt::Numerics::Performance, Format::Bfp4),
+        ] {
+            let model = host
+                .copied_to::<burn_tt::TtBackend>(&d)
+                .with_formats(numerics, experts);
+            for layer in [0, cfg.layers - 1] {
+                let moe = model.moe(layer);
+                for t in [1usize, 3] {
+                    let what = format!("{experts:?} experts, layer {layer}, {t} tokens");
+                    let x = Tensor::<burn_tt::TtBackend, 2>::random(
+                        [t, cfg.hidden],
+                        Distribution::Normal(0.0, 1.0),
+                        &d,
+                    );
+                    let w = route(&cfg, moe, x.clone());
+                    let bits = |y: Tensor<burn_tt::TtBackend, 2>| -> Vec<u32> {
+                        y.into_data()
+                            .to_vec::<f32>()
+                            .unwrap()
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect()
+                    };
+                    let (routed, report) = burn_tt::with_report(|| {
+                        bits(moe_experts(&cfg, moe, None, x.clone(), w.clone()))
+                    });
+                    let ran = |op: &str| report.op(op).map_or(0, |s| s.jobs);
+                    assert!(
+                        ran("matmul_routed") > 0 && ran("topk/ids") > 0,
+                        "{what}: routed"
+                    );
+                    set_routed_experts(false);
+                    let (dense, report) = burn_tt::with_report(|| {
+                        bits(moe_experts(&cfg, moe, None, x.clone(), w.clone()))
+                    });
+                    set_routed_experts(true);
+                    assert_eq!(
+                        report.op("matmul_routed").map_or(0, |s| s.jobs),
+                        0,
+                        "{what}"
+                    );
+                    assert_eq!(routed, dense, "{what}: routed against dense");
+                }
+            }
+        }
+    });
+}
+
+/// How the model's traces are captured on `d`: reusing their freed tensors' GDDR (a step's ~17,000
+/// ops would otherwise hold every visit's intermediates, a one-row activation whole tile rows), and
+/// without planned L1 residency. Residency never planned this model's captures while its router
+/// sorted (the sort's op takes none), and with the router's top-k on the card its planner meets
+/// ~11,000 tensor classes, ~160 ms a first fit, one left out at a time: minutes a capture, past
+/// every gate's limit (card 1, 2026-11-26; `docs/plans/sparse-moe.md`).
+fn traces_on(d: burn_tt::TtDevice) {
+    burn_tt::set_capture_reuse(d, true).unwrap();
+    burn_tt::set_residency(d, 0).unwrap();
 }
 
 /// "What is the capital of France?" in the model's chat template (`tt-models`' `inkling_host`).
@@ -233,7 +318,7 @@ fn the_model_traced_under_the_performance_contract_agrees_with_transformers() {
             let t0 = std::time::Instant::now();
             // A step's ~10,000 ops would otherwise hold every visit's intermediates (a one-row
             // activation is whole tile rows: the MoE's ~4.7 MB each), more than the card has.
-            burn_tt::set_capture_reuse(d, true).unwrap();
+            traces_on(d);
             let g = TracedGenerator::new(&model, &shapes, &d).unwrap();
             eprintln!(
                 "{label}: traces built in {:.1} s",
@@ -281,6 +366,69 @@ fn the_model_traced_under_the_performance_contract_agrees_with_transformers() {
     }
 }
 
+/// The whole model's routed MoE is its dense form, bit for bit, eagerly and traced
+/// (`docs/plans/sparse-moe.md` phase 3c): the pretrained model with BFP4 experts under the
+/// performance contract, its fixed-shape schedule (a 12-token prompt as a chunk of 8 and one of 4,
+/// then decode steps) run eagerly with each token's products reading only its routed experts' blocks
+/// and with every expert computed, the same logits at every prediction; and the traced generator's
+/// the eager routed schedule's, bit for bit.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask silicon --release --device 1 --timeout-secs 3600 --filter step278_inkling::the_model_s_routed"
+)]
+fn the_model_s_routed_experts_are_its_dense_form_bit_for_bit() {
+    use tt_models::generate::{generate_fixed, Shapes};
+    use tt_models::inkling::{set_routed_experts, INKLING_2_MINI};
+    use tt_models::quant::Format;
+    const STEPS: usize = 3;
+    let config = Config {
+        tiles: Some(burn_tt::TileChoice::All),
+        ..Config::default()
+    };
+    tt_tests::burn_device::with_device(config, |d| {
+        let t0 = std::time::Instant::now();
+        let (model, _) = Inkling::<burn_tt::TtBackend>::pretrained_for_inference(
+            &INKLING_2_MINI,
+            burn_tt::Numerics::Performance,
+            Format::Bfp4,
+            &d,
+        )
+        .unwrap();
+        eprintln!("loaded and stored in {:.1} s", t0.elapsed().as_secs_f64());
+        let shapes = Shapes::new(64, &[8]).with_prefixes(&[]);
+        let prompt = &CHAT[..12];
+        let t0 = std::time::Instant::now();
+        let (routed, report) =
+            burn_tt::with_report(|| generate_fixed(&model, prompt, STEPS, &shapes, &d).unwrap());
+        eprintln!(
+            "routed, eagerly: tokens {:?} in {:.1} s",
+            routed.tokens,
+            t0.elapsed().as_secs_f64()
+        );
+        assert!(
+            report.op("matmul_routed").map_or(0, |s| s.jobs) > 0,
+            "routed"
+        );
+        set_routed_experts(false);
+        let t0 = std::time::Instant::now();
+        let dense = generate_fixed(&model, prompt, STEPS, &shapes, &d).unwrap();
+        set_routed_experts(true);
+        eprintln!(
+            "dense, eagerly: tokens {:?} in {:.1} s",
+            dense.tokens,
+            t0.elapsed().as_secs_f64()
+        );
+        ladder_support::assert_same(&routed, &dense, "routed against dense, eagerly");
+        traces_on(d);
+        let t0 = std::time::Instant::now();
+        let g = ladder_support::traced(&model, &shapes, &d);
+        eprintln!("traces built in {:.1} s", t0.elapsed().as_secs_f64());
+        let traced = ladder_support::generate(&g, prompt, STEPS);
+        ladder_support::assert_same(&traced, &routed, "traced against the eager routed schedule");
+    });
+}
+
 /// The whole model's decode under the performance contract, timed: greedy on the card, a token read
 /// back a step, after the chat prompt. Run with the profile mode (`cargo xtask silicon --profile`)
 /// for where a step's time goes by op; `the_model_traced_...` holds its quality.
@@ -312,7 +460,7 @@ fn decode_timed() {
         let shapes = Shapes::new(64, &[8]).with_prefixes(&[]);
         // A step's ~10,000 ops would otherwise hold every visit's intermediates (a one-row
         // activation is whole tile rows: the MoE's ~4.7 MB each), more than the card has.
-        burn_tt::set_capture_reuse(d, true).unwrap();
+        traces_on(d);
         let g = TracedGenerator::new(&model, &shapes, &d).unwrap();
         eprintln!("traced: GDDR free {:?}", free());
         let _ = g.generate_tokens(&CHAT, 4).unwrap();

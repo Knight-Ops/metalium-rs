@@ -4361,9 +4361,9 @@ pub fn set_argmax_row(on: bool) {
 /// `[rows, k]` I32, chosen on the card as one op (`Session::top_k_ids`): argmax's order (any NaN
 /// above every number, `-0` and `+0` equal, of equal values the first), so they are a stable
 /// descending sort's first `k`, sorted. A mixture-of-experts router's choice, which the routed
-/// products read where it is (`docs/plans/sparse-moe.md`). `None` on another backend, for `k` past
-/// `tt_kernels::sfpu::topk::MAX_K` or a row wider than `32 tt_kernels::tensor::TOP_K_RUN_MAX`
-/// columns: the caller composes it (a descending sort's first `k`, sorted).
+/// products read where it is (`docs/plans/sparse-moe.md`), and sampling's top-k over a vocabulary
+/// (partials over units, then levels, then a choice). `None` on another backend or for `k` past
+/// `tt_kernels::sfpu::topk::MAX_K`: the caller composes it (a descending sort's first `k`, sorted).
 ///
 /// Burn's own `topk` gives values in descending order (`float_topk`), and `topk_with_indices` is a
 /// sort's composition in Burn's tensor API, not a backend method; neither is this contract.
@@ -4383,9 +4383,7 @@ pub fn top_k_ids<B: burn_backend::Backend>(
         return None;
     }
     let [rows, n] = x.dims();
-    let fits = (1..=tt_kernels::sfpu::topk::MAX_K).contains(&k)
-        && k <= n
-        && n <= 32 * tt_kernels::tensor::TOP_K_RUN_MAX;
+    let fits = (1..=tt_kernels::sfpu::topk::MAX_K).contains(&k) && k <= n;
     let x: Tensor<crate::TtBackend, 2> = cast(x.clone())?;
     let TensorPrimitive::Float(t) = x.into_primitive() else {
         return None;
@@ -4406,6 +4404,78 @@ pub fn top_k_ids<B: burn_backend::Backend>(
         DType::I32,
     );
     cast(Tensor::<crate::TtBackend, 2, Int>::from_primitive(ids))
+}
+
+/// A routed product on the card as one op (`Session::matmul_routed`; `docs/plans/sparse-moe.md`):
+/// `a` (one row, F32) against the blocks of the whole matrix `b` (`block` tiles each, columns or
+/// rows, `mode`) that row `row` of `ids` (I32) names, its first `k` -- a mixture-of-experts
+/// layer's `gate`/`up` (`[1, k block 32]`) or `down` (`[1, N]`), reading only the chosen experts'
+/// weights, inside a trace. Bit for bit the dense product over the chosen blocks (the unchosen
+/// ones adding exact zeros). `None` on another backend or a shape it does not take, for the caller
+/// to compose.
+pub fn matmul_routed<B: burn_backend::Backend>(
+    a: &burn_tensor::Tensor<B, 2>,
+    b: &burn_tensor::Tensor<B, 2>,
+    ids: &burn_tensor::Tensor<B, 2, burn_tensor::Int>,
+    [row, k]: [usize; 2],
+    block: usize,
+    mode: tt_kernels::tensor::Routed,
+) -> Option<burn_tensor::Tensor<B, 2>> {
+    use burn_tensor::{Int, Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() || a.dtype() != DType::F32 {
+        return None;
+    }
+    let ([ar, ac], [br, bc], [ir, ic]) = (a.dims(), b.dims(), ids.dims());
+    let fits = ar == 1
+        && row < ir
+        && (1..=ic.min(32)).contains(&k)
+        && block > 0
+        && match mode {
+            tt_kernels::tensor::Routed::Columns => br == ac && bc % (32 * block) == 0,
+            tt_kernels::tensor::Routed::Rows => ac == k * block * 32 && br % (32 * block) == 0,
+        };
+    if !fits {
+        return None;
+    }
+    let a: Tensor<crate::TtBackend, 2> = cast(a.clone())?;
+    let b: Tensor<crate::TtBackend, 2> = cast(b.clone())?;
+    let ids: Tensor<crate::TtBackend, 2, Int> = cast(ids.clone())?;
+    let (TensorPrimitive::Float(ta), TensorPrimitive::Float(tb)) =
+        (a.into_primitive(), b.into_primitive())
+    else {
+        return None;
+    };
+    let ti = ids.into_primitive();
+    if !crate::server::supports_dram(ta.device) {
+        return None;
+    }
+    let device = ta.device;
+    let _op = crate::report::enter("matmul_routed", true);
+    let (da, db, di) = (plain_dram(&ta), tb.to_dram(), plain_dram(&ti));
+    if db.transposed {
+        return None;
+    }
+    let (id, dims) = crate::server::matmul_routed(
+        device,
+        da.buffer.id,
+        db.buffer.id,
+        di.buffer.id,
+        [row, k],
+        block,
+        mode,
+    );
+    crate::report::made(true);
+    let out = device_result(device, id, dims);
+    cast(Tensor::<crate::TtBackend, 2>::from_primitive(
+        TensorPrimitive::Float(out),
+    ))
 }
 
 /// Whether attention for a few query rows a key/value head runs as one op

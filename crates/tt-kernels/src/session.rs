@@ -8938,13 +8938,44 @@ impl<T: Transport> Session<T> {
     /// The indices of each row's `k` largest elements of the F32 `a` (`[rows, cols]`), ascending, as
     /// an I32 `[rows, k]` (`crate::sfpu::topk`): argmax's order (any NaN above every number, `-0` and
     /// `+0` equal, of equal values the first), so the chosen are a stable descending sort's first
-    /// `k`. One op: a job a group of four rows. A mixture-of-experts router's choice, kept on the
-    /// card for the routed products. `k` up to [`crate::sfpu::topk::MAX_K`], rows up to
-    /// [`tensor::TOP_K_RUN_MAX`] tiles wide.
+    /// `k`. A mixture-of-experts router's choice, kept on the card for the routed products, and
+    /// sampling's top-k. Rows of up to [`tensor::TOP_K_RUN_MAX`] tiles are one op (a job a group of
+    /// four rows); a wider row (a vocabulary) is runs of tiles over units, each run's `k` best a
+    /// partial, then levels of folds while more partials remain than one choice takes
+    /// ([`tensor::TOP_K_FAN_IN`]), then the choice, one op each. `k` up to
+    /// [`crate::sfpu::topk::MAX_K`].
     pub fn top_k_ids(&mut self, a: &DramTensor, k: usize) -> Result<DramTensor, TensorError> {
-        let work = tensor::top_k_ids(&mut self.dram_state()?.alloc, a, k)?;
-        let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
-        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        let ct = a.grid()[1];
+        let out = if ct <= tensor::TOP_K_RUN_MAX {
+            let work = tensor::top_k_ids(&mut self.dram_state()?.alloc, a, k)?;
+            let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+            self.execute_on(work, units, RESET_BUDGET)?
+        } else {
+            let units = self.spread_for(ct).clamp(1, ARGMAX_UNITS);
+            let work = tensor::top_k_partials(&mut self.dram_state()?.alloc, a, k, units)?;
+            let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+            let mut partials = self.execute_on(work, units, RESET_BUDGET)?;
+            while partials.grid()[1] > tensor::TOP_K_FAN_IN {
+                let work = self
+                    .dram_state()
+                    .and_then(|d| tensor::top_k_fold(&mut d.alloc, &partials, k));
+                let next = work.and_then(|work| {
+                    let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+                    self.execute_on(work, units, RESET_BUDGET)
+                });
+                self.free(partials)?;
+                partials = next?;
+            }
+            let chosen = self
+                .dram_state()
+                .and_then(|d| tensor::top_k_choose(&mut d.alloc, &partials, k))
+                .and_then(|work| {
+                    let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+                    self.execute_on(work, units, RESET_BUDGET)
+                });
+            self.free(partials)?;
+            chosen?
+        };
         out.set_pad(tensor::OpPadding::produces(&tensor::TopKIds, &[a]));
         Ok(out)
     }
@@ -9590,7 +9621,14 @@ impl<T: Transport> Session<T> {
         if let Some(was) = ring_was {
             crate::l1::set_ring_end(was);
         }
-        crate::l1::note_planned_top(end);
+        // What the jobs' layouts planned (in the arena less the slot), and the slot above them: it
+        // reaches the arena's end, and needs one slot more than the layouts (it is placed from the
+        // arena's end, so an arena ending lower moves it with them).
+        let planned = crate::l1::take_planned();
+        crate::l1::note_planned(crate::l1::Planned {
+            top: planned.top.max(end),
+            need: planned.need + tt_isa::dm::TILE_SLOT,
+        });
         let result = work.and_then(|work| self.execute_on(work, units, RESET_BUDGET));
         self.free(packed)?;
         let out = result?;

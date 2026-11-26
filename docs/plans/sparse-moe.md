@@ -61,7 +61,12 @@ and repeated):
 - [x] 1b. `Session::top_k_ids`, its jobs (`tensor::top_k_ids`: a job a row group of a tile row, each writing back
   only its four rows, one 256-byte run), refusals (`k`, dtype, width) as typed errors, padding declared
   (`tensor::TopKIds`: needs nothing, leaves undefined). Rows up to `32 x TOP_K_RUN_MAX` (1,024) columns.
-- [ ] 1c. Wide rows: partials over units and the choice.
+- [x] 1c. Wide rows: partials over units (`tensor::top_k_partials`: each run's `k` best, keys in columns `0..k`,
+  indices in `16..16 + k`, `topk::partial_finish`), levels of folds past `TOP_K_FAN_IN` (64) partials
+  (`top_k_fold`), the choice (`top_k_choose`; `topk::accumulate_pairs` then the usual finish), each one op; the
+  interpreter's oracle (`reference_wide`) held to the host rule, ties across runs and levels; ttsim widths 1,100,
+  4,097, 65,601 (a level), silicon also 151,936 and 248,320; watched failing (a partial one round short, seen
+  by rows whose `k` best lie in one run).
 - [x] 1d. ttsim gate (`step279_topk`): the host's rule and burn-flex's (away from numeric ties and NaN, where
   burn-flex's `total_cmp` and unstable argsort define another order or none), widths 1-1,000, `k` 1/8/16, rows
   across row groups and tile rows (33), the ids chained into a gather and a reduction (bit for bit); watched
@@ -72,8 +77,10 @@ and repeated):
   `topk_with_indices` is a sort's composition in its tensor API, not a backend method. No Burn method changed, so
   Burn's conformance suite does not reach it.
 - [x] 1f. Silicon on card 1: `step279_topk` 4/4 (`1795702943`, release).
-- [ ] 1g. Inkling's router: `route` from the ids (the weights of the chosen scores, normalised), replacing the sort;
-  the dense form fed the same weights (a scatter of the `k` weights into `[t, experts]`), gated on burn-flex.
+- [x] 1g. Inkling's router: `route` takes the ids (`inkling::top_k_ids`: the native op on the card, a sort's first
+  `k` sorted elsewhere), gathers the chosen scores, normalises them over the `k` (as `transformers` does) and
+  scatters them into `[t, experts]`. The routed form finds the ids again from those weights (the `k` positive
+  ones), so `moe_experts` keeps its signature.
 
 ## Phase 2: the record
 
@@ -134,8 +141,19 @@ barrier analysis takes it as an indexed record (every block its index could name
   blocks; rows: the dense row with zeros elsewhere), FP32/BF16/BFP8/BFP4, interleaved and by column, HiFi4 and Lo,
   ids rows 0/5/17; watched failing (the index's shift dropped: both fail). So a `K` streamed in chunks through L1
   halves is the whole chain's bits, and a zero block's terms are exact. burn-tt's side is with 3b.
-- [ ] 3b. Inkling: whole-matrix expert storage, the routed form, dense and routed sharing one storage.
-- [ ] 3c. Card 1: routed bit for bit against dense (`step278_inkling`), eager, then traced.
+- [x] 3b. Inkling: whole-matrix expert storage (`InklingConfig::expert_chunk` is every expert: one `DenseChunk` a
+  layer; the BFP4 model loads in 251 s, its 1.36 GB F32 staging fitting experts first), the routed form
+  (`burn_tt::matmul_routed`, one token's three products at a time, `moe_experts`' routed path on the card; the
+  dense form behind `inkling::set_routed_experts(false)`). burn-tt: `matmul_routed` (Engine, both engines,
+  the ttsim engine). Residency planning is off for the model's captures (`step278_inkling::traces_on`): it never
+  planned them while the router sorted, and with the top-k on the card its planner takes minutes a capture
+  (`docs/learnings/silicon-operating-notes.md`).
+- [x] 3c. Card 1: routed bit for bit against dense (`step278_inkling`):
+  `the_routed_experts_are_the_dense_form_bit_for_bit` (a toy's layers, F32/BFP8/BFP4, one and three tokens,
+  `1795705232`) and `the_model_s_routed_experts_are_its_dense_form_bit_for_bit` (the pretrained model, BFP4,
+  performance contract: a 12-token prompt in chunks of 8 and 4 and three decode steps, eager routed and dense the
+  same logits at every prediction; the traced generator's the eager routed schedule's, bit for bit; loaded in
+  251 s, traces built in 123 s, `1795708438`). The toy's eager and traced gates pass routed (`1795707...`).
 
 ## Phase 4: measure
 
