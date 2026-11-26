@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Review K1 bounded: a deeper `kq` lifts the kernel's ceiling, the accumulation does not](#review-k1-bounded-a-deeper-kq-lifts-the-kernels-ceiling-the-accumulation-does-not-2026-11-26-card-0) | 2026-11-26 | with the gathers skipped, today's reload and two FP32 sets: H1 `[4,16,4]` / `[2,16,8]` **183.9 / 209.7 TFLOPS** against `[8,3,9]`'s 111.1 / 121.7, bit for bit; the reload costs ~7% there, so packer L1 accumulation is bounded at +7-8% before its read-modify-write (2-5x a plain pack): below its line. Small blocks re-read their operands: with gathers 21-61 |
 | [Review K2: the instruction census; the reload and the packs bind, not the feed](#review-k2-the-instruction-census-the-reload-and-the-packs-bind-not-the-feed-2026-11-26-card-0) | 2026-11-26 | T0's ~15 words a pair are two thirds the reload's configuration switches; skipped with the gathers, the reload's removal lifts the kernel's ceiling **1.28-1.53x** (H1 111.0 / 138.2 -> 170.3 / 177.5 TFLOPS), the default 0-2%. T2's pack loops under the `MOP` cut its words 38% for no time (killed): the packer's FP32 packs a chunk bind next |
 | [Review K0: the GEMM kernel's roles metered; its feed binds](#review-k0-the-gemm-kernels-roles-metered-its-feed-binds-2026-11-26-card-0) | 2026-11-26 | with the gathers skipped (H1 111.0 / 138.2 TFLOPS) T0 pushes ~15 words a K-tile pair (HiFi2; ~11 LoFi) at 5.5-5.9 cycles a word, unchanged by fidelity, and T2 ~11 at 7.7-8.3: each pushes ~90% of the pipe; retiring batches 2-3%, drains ~1%, the reload 0-2%. LoFi multicast (91.6 against 98.0) loses because the kernel outruns its senders' strips (readers wait 987 of 1,546 us on credits) |
 | [Review D0: batch-1 decode at BFP8, what binds now](#review-d0-batch-1-decode-at-bfp8-what-binds-now-2026-11-26-card-0) | 2026-11-26 | the 1.7B's Step(64) 7.66 ms on the card: the products read 2,044 MB at **402 GB/s in their spans** (79% of 512; T0 starved 63-75%, no role's feed binds), within 0.044 ms of their ideal deal; the 152 other ops 2.73 ms for 26 MB, barriers 1.67 ms. The review's "products request-starved at ~50%" is the whole step's average |
@@ -461,6 +462,45 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Review K1 bounded: a deeper `kq` lifts the kernel's ceiling, the accumulation does not (2026-11-26, card 0)
+
+K2 put the kernel's ceiling in its reload (T0) and its FP32 packs a chunk (T2), both once every `kq` `K` tiles. K1's
+packer L1 accumulation would remove the reload and free the second FP32 set for a deeper `kq`; its read-modify-write
+costs 2-5x a plain 128-bit write (`WormholeB0/TensixTile/L1.md`, shared by Blackhole). First, what a deeper `kq` buys
+with neither change (`docs/plans/kernel-ceiling-and-l2-graph.md` K1 step 1).
+
+**Conditions.** H1 `[2048,2048]@[2048,16384]`, BF16 `A`, BF16 `B` HiFi2 and BFP8 `B` LoFi, the block fixed
+(`TT_MATMUL_BLOCK`; operand reuse off), card 0, release, safe image with `profile`, tree `f2045e7`; runs
+`1795711797` (`[8,3,9]`), `1795711821` (`[8,4,9]`), `1795711842` (`[4,8,9]`), `1795711864` (`[6,8,6]`), `1795711885`
+(`[4,16,4]`), `1795711908` (`[2,16,8]`). Every block fits beside both FP32 sets.
+
+| block | `kq` | default | every gather skipped | the reload skipped too | T0 / T2 cycles a word (gathers skipped) |
+|---|--:|--:|--:|--:|---|
+| `[8,3,9]` | 3 | 47.3 / 57.7 | 111.1 / 121.7 | 156.9 / 179.0 | 5.5 / 7.7 |
+| `[8,4,9]` | 4 | 49.2 / 61.1 | 129.1 / 139.7 | 171.3 / 196.2 | 6.6 / 9.3 |
+| `[4,8,9]` | 8 | 35.4 / 50.7 | 156.3 / 176.4 | 181.9 / 209.5 | 10.3 / 14.8 |
+| `[6,8,6]` | 8 | 37.3 / 47.5 | 160.2 / 180.8 | 185.9 / 215.9 | 10.3 / 14.8 |
+| `[4,16,4]` | 16 | 26.7 / 33.9 | **183.9 / 209.7** | 196.6 / 225.8 | 5.1 / 24.3 |
+| `[2,16,8]` | 16 | 21.1 / 31.9 | 183.3 / 209.4 | 198.0 / 227.4 | 5.1 / 24.3 |
+
+(TFLOPS, HiFi2 / LoFi; the defaults are lower than the measured choice's 71 / 98 because a fixed block runs without
+`A` pulled.)
+
+- **A deeper `kq` is the kernel's lever, bit for bit, under either contract:** 111 -> 184 TFLOPS at HiFi2 with today's
+  reload, past every reload-free figure at `kq` 3-4. The reload and the packs fall to once every 16 `K` tiles.
+- **The accumulation's ceiling is small:** at `kq` 16 the reload costs ~7% (183.9 -> 196.6, 209.7 -> 225.8), ~3.7
+  cycles a K-tile pair, while a plain FP32 pack is ~10.6 cycles a pair there (~170 cycles a tile, 1/16 a pair). An
+  accumulating pack 1.35x a plain one already loses; the L1 page's atomic and non-atomic modes are 5x and 2x a write.
+  And its freed set is small at deep `kq` (`[4,16,4]`'s outputs are 66 KB a set): the blocks are limited by `A`'s and
+  `B`'s halves, not the outputs. K1 is below its line (failed-approaches), the isolated pack bench not needed to kill
+  it; it is the bench that would reopen it.
+- **The catch is the reads:** blocks of `mb x nb` <= 16 re-read their operands 2-4x more a pair; with the gathers on
+  they run 21-61 TFLOPS. The deep-`kq` kernel needs its operands shared, not re-read: G1's multicast, whose senders
+  must first keep up (K0).
+- **At `kq` 16 T0 binds again:** ~10.5 words a pair at 4.5-5.1 cycles a word, pushing for the whole pipe at LoFi (T2
+  waits, 24 cycles a word). The census's per-`B`-tile base rewrite (wait, add, settle, `WRCFG`, `NOP`, `STALLWAIT`: six
+  words a tile) is its likely bulk: H23.
 
 ## Review K2: the instruction census; the reload and the packs bind, not the feed (2026-11-26, card 0)
 

@@ -82,7 +82,7 @@ BFP8 weights are the inference default since 2026-11-10, behind the contract swi
 - the one-row path for a BF16 `A`: its decode products at the FP32 `A`'s step (BFP8 `B`, HiFi2: 10.74 -> 6.99 ms of products, FP32 `A` 7.00).
 
 A BF16 `A` is now no slower than an FP32 one at any `m`, so native BF16 arithmetic (below) is what turns it into a gain on a model. Packer L1 accumulation first needs the owner's decision.
-- [ ] **Packer L1 accumulation: below the 3% rule now; kept open (owner, 2026-11-12): judge it again at `m` = 32 (W3) or on the W5 model.**
+- [ ] **Packer L1 accumulation: below the 3% rule now; kept open (owner, 2026-11-12): judge it again at `m` = 32 (W3) or on the W5 model.** Bounded again 2026-11-26 at the kernel's own ceiling (review K1): at a deep `kq` the reload it removes is ~7%, under its read-modify-write cost unless that is within ~1.35x a plain pack; the owner's call stands.
   - Ceiling with a packed `A` whole in `SrcB` (2026-11-10): at most 2.5% of a product, none on the 1.7B's 512-row chunk (`matmul::probe_skip_reload`; [log](../learnings/performance-log.md#w1-a-packed-tile-whole-in-srcb-a-bf16-a-past-the-fp32-as-rate-2026-11-10-card-0)). It was up to 24% only while a packed `A` took faces.
   - Needs a ttsim check of `Pack_L1_Acc` (else an isolated silicon gate and a divergence entry), the partial format stated, and a spec model.
   - Delete `probe_skip_reload` when it lands or is killed.
@@ -292,8 +292,13 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   the reload 0-2%; LoFi multicast loses because the kernel outruns its senders
   ([log](../learnings/performance-log.md#review-k0-the-gemm-kernels-roles-metered-its-feed-binds-2026-11-26-card-0)).
   K2 goes first.
-- [ ] **K1, packer L1 accumulation** (H19; W1's box), next: removes the reload (the ceiling 1.28-1.53x by K2) and
-  frees the second FP32 set for deeper `kq` (fewer packs a pair); bound with one output set, the scatter wait kept.
+- [x] ~~**K1, packer L1 accumulation**~~ (H19): bounded below its line 2026-11-26, not built. A deeper `kq` with today's
+  reload lifts the kernel's ceiling 111 -> 184 / 210 TFLOPS (`[4,16,4]`, bit for bit), where the reload is ~7% and an
+  accumulating pack over 1.35x a plain one loses
+  ([log](../learnings/performance-log.md#review-k1-bounded-a-deeper-kq-lifts-the-kernels-ceiling-the-accumulation-does-not-2026-11-26-card-0)).
+  The W1 box "Packer L1 accumulation" carries this bound to the owner.
+- [ ] **H23, T0's per-`B`-tile base rewrite** (off-roadmap): at `kq` 16 T0 binds again (~10.5 words a pair); a census
+  first.
 - [x] ~~**K2, the MOP and fused `.ttinsn` for T0 and T2**~~ (H20): killed 2026-11-26. The words were the reload's and
   the packs'; the reload skipped lifts the kernel's ceiling 1.28-1.53x, the pack under the `MOP` nothing
   ([log](../learnings/performance-log.md#review-k2-the-instruction-census-the-reload-and-the-packs-bind-not-the-feed-2026-11-26-card-0)).

@@ -189,6 +189,7 @@ are a model.
 | tt-metal's best GEMM, 11x10 (§2.2) | 239.5 | 472 |
 | tt-metal, this shape (the GEMM row) | 122 | 192 |
 | Ours with every gather skipped (the kernel's own ceiling) | 112-130 (34-39%) | 141-144 (21-22%) |
+| Ours with every gather skipped, a deep `kq` (`[4,16,4]`, 2026-11-26, `1795711885`) | 183.9 (55%) | 209.7 (32%) |
 | **Ours, default** | **70.2 (21%)** | **99.2 (15%)** |
 | Ours, 2-D multicast (opt-in, 10x12) | 79.7 (24%) | 96.2 (14.5%) |
 

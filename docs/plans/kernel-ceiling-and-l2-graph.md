@@ -71,10 +71,35 @@ together), then K1; K3 is under its line.**
   `step266::each_roles_totals_agree_with_its_batch_table` (ttsim and card 0); a `profile_mode` unit test.
 
 ### K1. Packer L1 accumulation: the performance contract's partials (roadmap W1's box; H19)
-**Next, reframed by K2.** The reload binds the kernel at its ceiling (skipped: 1.28-1.53x) and T2's FP32 packs bind
+**Bounded below its line 2026-11-26** (step 1, [log](../learnings/performance-log.md#review-k1-bounded-a-deeper-kq-lifts-the-kernels-ceiling-the-accumulation-does-not-2026-11-26-card-0)):
+a deeper `kq` with today's reload and both FP32 sets lifts the ceiling 111 -> **184 / 210 TFLOPS** (`[4,16,4]`, bit for
+bit); there the reload is ~7%, and an accumulating pack over ~1.35x a plain one loses net. Not built; the isolated
+pack bench is its retry condition (failed-approaches). What it found instead: the deep-`kq` kernel needs its operands
+shared (G1), and T0's per-`B`-tile base rewrite binds it next (H23).
+
+*Before the bound* (kept as the reasoning that ordered it): The reload binds the kernel at its ceiling (skipped: 1.28-1.53x) and T2's FP32 packs bind
 after it (~1 / `kq` a pair), so the gain is the reload's removal *and* the deeper `kq` the freed second set allows. It
 pays end to end once the reads are cheaper (the default is read-bound: 0-2%), so its prediction is stated at the
 ceiling and on the multicast product, whose reads are ~10x fewer.
+
+**The read-modify-write can sink it (owner's review, 2026-11-26).** A 128-bit near-memory accumulate takes 5 cycles
+atomic, 2 non-atomic, against 1 for a plain write (`WormholeB0/TensixTile/L1.md`, which Blackhole's page shares,
+"similar, not identical"); Blackhole has one packer with four `Dst` read interfaces (`PACR.md`), and the pack loop
+already enables all four (`ReadIntfSel` 0b1111, four rows a `PACR`). Today an FP32 tile packs in ~170 cycles; at 2-5x
+and `kq` 3 an accumulating pack costs more a pair than the reload it removes, and the freed set buys only ~`kq` + 4 at
+H1's block (~72 KB a `kq` step). So the order is:
+1. [x] **What a deeper `kq` buys with today's reload and two sets** (no new numerics): `[4,8,9]`, `[6,8,6]`, `[4,16,4]`,
+   `[2,16,8]` fit beside both FP32 sets and pack and reload once every 8-16 `K` tiles, at ~1.5x the operand bytes a
+   pair. At the ceiling, with and without the reload (`TT_MATMUL_BLOCK`). If they reach the reload-free ceiling, K1's
+   accumulation has little left to win.
+2. **The accumulating pack's cost in isolation** (an FP32 tile packed with `Pack_L1_Acc` against plainly, alone and
+   beside unpacks and gathers), before any kernel: it decides whether the accumulation can beat the reload at the
+   `kq` the freed set allows.
+3. Then the bound with one set (the scatter wait kept), and the numerics.
+
+**The decision, split (owner's review):** at the ceiling K1 must pass the reload-free 177.5 TFLOPS decisively; with the
+gathers on, it is judged on the blocks its room allows (fewer `A`/`B` bytes a pair), and on the multicast product once
+G1's senders keep up, not killed on the read-bound default alone.
 - [ ] **Bound before building.** A probe, wrong results by design: `probe_skip_reload` and one output set, with the
   candidates the freed ~300 KB admits (`[8,8,9]`, `[12,4,9]`, `[8,6,9]`, deeper `kq`). At the ceiling and with gathers.
   - **The probe keeps the one set's serialization:** T2's first pack of job `N + 1` waits for job `N`'s final scatter
@@ -122,10 +147,14 @@ and T0 waits; the pack's loops under the `MOP` cut T2's words 38% for no time. *
   where the replay took fifteen, the same backend stream (checked with `loops::frontend_stream`; a ttsim gate passed
   bit for bit and failed without the MOP configuration). T2 10.4 -> 6.4 words a pair, the time unchanged: killed.
 - [ ] **H22, the reload's switch by configuration bank** (open): `Config` has two banks, each thread reading the one
-  its `CFG_STATE_ID` names (`BackendConfiguration.md`); with the `Dst` path's unpacker words in bank 1, a reload could
-  switch with one `SETC16` where it now rewrites ~7 words a pair, bit for bit, under either contract. Which bank
-  `UNPACR` reads is unsourced for Blackhole (its page is a stub): ttsim, then an isolated silicon gate, before any
-  kernel.
+  its `CFG_STATE_ID` names (`BackendConfiguration.md`); `UNPACR` reads `Config[StateID]` of the issuing thread
+  (`UNPACR_Regular.md`, the page Blackhole shares, conditioned by architecture inline). With the `Dst` path's unpacker
+  words in bank 1, a reload could switch with one `SETC16` where it now rewrites ~7 words a pair, bit for bit, under
+  either contract: the reference contract keeps the reload (ADR 0006), so H22 is its lever, and the fallback if the
+  accumulating pack is slow. It still holds the second set and caps `kq` and the block: at best the reload-free
+  ceiling. Gate on ttsim, then an isolated silicon gate that flips T0's bank right after an `UNPACR` and checks the
+  unpack is the first bank's (an in-flight read of the new bank was reported for Wormhole's Matrix Unit); if a
+  `STALLWAIT` on the unpacker is needed first, its cost is the hypothesis's.
 - [x] ~~**Fused code for T0 and T2**~~: not built; the words it would push faster are the reload's and the packs'.
 
 ### K3. `retire_batch` a job, not a batch (off-roadmap; H21)
@@ -195,6 +224,10 @@ G0 can start after K0; G1 waits for K1 and K2.
   consumer's `A` strip. The short-chunk products first (`A` re-read 23-59x).
 - Prerequisites: the senders' supply raised (K0: LoFi multicast loses because the kernel outruns the senders' strips;
   roadmap W2's (2), the gather ahead of the strip wait, and cheaper sender reads); multicast re-measured after K1/K2.
+  Every unit of a row gathering a 1/N slice and multicasting it (the owner's review) has a prior against it: two `A`
+  senders a row, by chunk parity or by row halves, lost (57.3 against 61.9 TFLOPS; failed-approaches), since a
+  sender's read rate was not the bound but its serial list (its gather, then its wait for the other operand's strip).
+  A wider split must show that list shortening, by the K0 meter, before it is built.
 - *Bound:* P0's -5.8 / -6.0 ms a 128 / 256-token chunk. *Kill:* under 3% of the chunk, or ViT-Tiny or ResNet-18 0.5%
   slower.
 - **Gates:** `step274`, `step275`, `step229`, the prefill model gates.

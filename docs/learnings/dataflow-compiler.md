@@ -1092,6 +1092,14 @@ performance, ADR 0006) and its predicted gain on the parity workload ([tt-metal-
   - *K2 (2026-11-26):* the reload alone, skipped with the gathers, lifts the kernel's ceiling 1.28-1.53x (H1 111.0 /
     138.2 -> 170.3 / 177.5 TFLOPS, `1795709731`); then T2's FP32 packs bind (an output tile packed each chunk, ~1 /
     `kq` a pair), which deeper `kq` from the freed L1 cuts. The default moves 0-2% while its reads bind (G1).
+  - *Bounded and below its line (2026-11-26, K1 step 1):* a deeper `kq` needs no freed set: H1 `[4,16,4]` reaches 183.9
+    / 209.7 TFLOPS with both FP32 sets and the reload, where the reload costs ~7%; an accumulating pack over ~1.35x a
+    plain one loses net. failed-approaches.
+- **H23 T0's per-`B`-tile base rewrite** (opened 2026-11-26, plan K1). At `kq` 16 the ceiling's bound is T0 again: ~10.5
+  words a K-tile pair at 4.5-5.1 cycles a word. Each `B` tile of a `K` step rewrites the unpacker's base (six words with
+  their waits and `WRCFG`); an address counter stepping `B` would leave one. *Prediction:* none until a census at
+  `[4,16,4]` prices the rewrite's share of T0's words and an uncontended push of them is timed. *Kills it:* the rewrite
+  under a third of T0's words, or T0 not binding once the gathers are on.
 - **H20 The T0 / T2 instruction feed** (opened 2026-11-26; plan K2).
   - *Claim:* at the ceiling, T0 or T2 pushing word by word holds T1; the `MOP` or fused `.ttinsn` for those roles
     lifts it.
