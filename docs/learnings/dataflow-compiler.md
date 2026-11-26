@@ -1079,6 +1079,29 @@ performance, ADR 0006) and its predicted gain on the parity workload ([tt-metal-
     10.95 ms at 32 / 256 tokens, bit for bit; Qwen3.5-4B 0.4% slower (under the 0.5% rule, not yet
     located); the 135M, prefill, ResNet-18 and ViT-Tiny within noise.
 
+- **H19 The L1 that packer accumulation frees** (opened 2026-11-26, the external review;
+  [plan](../plans/kernel-ceiling-and-l2-graph.md) K1). Performance contract only (it reorders the sum, G3).
+  - *Claim:* a block product's two FP32 output sets (599,040 B of `[8,4,9]` BF16 x BFP8's 817,152) are what keep blocks
+    small. One set accumulated by the packer (`Pack_L1_Acc`) removes the reload and frees ~300 KB for larger blocks or
+    deeper `kq`.
+  - *Unlike the 2026-11-10 bound* (at most 2.5%), which skipped the reload but kept both sets with the gathers on.
+  - *Prediction (before measuring):* >= 10% at the no-gathers ceiling, >= 3% of the 1.7B's 512-row chunk's products.
+  - *The bound:* `probe_skip_reload`, one set, the larger candidates, and T2's first pack of a job waiting on the last
+    job's final scatter (the one set's real cost), net of the cost of accumulating in L1 (a bank-contention bench).
+  - *Kills it:* under 3% of the chunk's products.
+- **H20 The T0 / T2 instruction feed** (opened 2026-11-26; plan K2).
+  - *Claim:* at the ceiling, T0 or T2 pushing word by word holds T1; the `MOP` or fused `.ttinsn` for those roles
+    lifts it.
+  - *Prediction:* none until K0's meter: built only if a role's cycles a word sit at the runner's uncontended rate
+    *and* T1 is measured waiting on that role. A full instruction FIFO behind a busy unit is not this hypothesis.
+  - *Kills it:* the meter showing backpressure, not feed; or under 3% of the chunk's products once built.
+- **H21 Retiring a job, not a batch** (opened 2026-11-26; plan K3).
+  - *Claim:* the three roles' lockstep `retire_batch` and the per-batch coprocessor drain cost a measurable share of a
+    batch (~24 us a batch at H1's `[8,4,9]`, derived, not measured).
+  - *Prediction:* none until K0 prices the spin and the drain; built only at >= 3%, and only after H19, which makes a
+    job's configuration batch-invariant.
+  - *Kills it:* the spin and drain under 3% of a batch at the ceiling.
+
 ---
 
 ## 14. Bibliography

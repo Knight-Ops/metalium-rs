@@ -1,0 +1,198 @@
+# The kernel's ceiling, decode's levers and the L2 graph (the external review of 2026-11-26)
+
+**Status:** opened 2026-11-26 (owner: now, ahead of the roadmap's order). Phase 0 done the same day.
+
+An external audit named 12 bottlenecks and an order:
+1. the GEMM inner kernel first (#2);
+2. then the decode levers (#3, #4);
+3. then one architectural step: a pre-lowering tile-dataflow graph, for epilogue fusion and cross-op sharding and
+   multicast (#1, #6).
+
+**Scope (owner, 2026-11-26):** #2, #3/#4, #1/#6. Deferred: #7 (flash prefill attention) and #9 (chunked DeltaNet),
+see "Not in this plan".
+
+**Rules (owner, 2026-11-26): the repo's rules hold.** Each item states its contract, a predicted end-to-end gain and a
+kill line before it is built. Under 3% goes to the backlog unless it unblocks a W item. A default slower by more than
+0.5% does not land. A kill goes to [failed-approaches.md](../learnings/failed-approaches.md) with its code deleted.
+The new hypotheses are H19-H21 in [dataflow-compiler.md](../learnings/dataflow-compiler.md) §13.
+
+Where an item is on the roadmap it says so. Items marked **off-roadmap** were not open work before this review.
+
+## The review checked against the repo
+
+Read before acting on the review's text: several of its claims are dated, or describe work already shipped.
+
+| Claim | Verdict | Evidence |
+|---|---|---|
+| The kernel's ceiling is 112-144 TFLOPS | True: the no-gathers ceiling (H1, HiFi2 112-130, LoFi 141-144). Today's default is gather-bound at 70.2 / 99.2 | [scoreboard](../learnings/performance-scoreboard.md) |
+| FP32 double-buffered partials take 599 KB of 817 KB | 599,040 B is exact for `[8,4,9]` BF16 x BFP8 (two sets of 72 4,160-byte slots). 817 KB is that block's whole footprint; `DATA` is 896 KiB. The second set also guards the previous job's final scatter, so one set is not free | `tile_op/matmul.rs` (`block_stream_requirements`, `block_stream_bytes`, `BlockStreamLayout`) |
+| Packer L1 accumulation was bounded at <= 2.5% | That bound skipped the reload (`probe_skip_reload`) with the gathers on. It kept both FP32 sets, so the L1 it would free, and the larger blocks that L1 admits, were never measured | [failed-approaches](../learnings/failed-approaches.md) "Packer L1 accumulation as a default" |
+| T0 and T2 are fed word by word | True, by a scope decision (the fused-push work targeted T1's push-bound SFPU kernels), not a hardware limit. No T0/T2 push measurement exists at prefill blocks | `tt-firmware/src/corpus.rs` (`push_body`, `run_stream` refuse `Thread::INDEX != 1`); `Session::fuse_programs` |
+| The MOP is off | True: off in every matmul (`allow_mop = false` in `Session::matmul_dram`; the block kernels lower with `false`). Judged only on `tt-mnist` under HiFi4 | [ttsim-divergence](../learnings/ttsim-divergence.md) rows 68, AE |
+| A three-role `retire_batch` and a coprocessor drain every batch | True. Never priced alone. Relaxing it needs a proof of who owns the backend's state | `tt-firmware/src/dataflow.rs` (`retire_batch`); `corpus.rs` |
+| Decode reads 245-262 GB/s | The quoted figure is the F32 era's (2026-10-19), but **the gap stands today**: 1.81 GB of BFP8 weights over 6.93 ms of products is ~261 GB/s, against the owner's 90-95%. Its named bound (reads in flight) was metered on 2026-11-02 under BF16, never under BFP8: D0 | [performance-log](../learnings/performance-log.md) |
+| Streamed `K` and prefetch are off at `m` > 1 (`down` 71 -> 136 us) | True, at batched decode only (`A` is packed only at one row). The deferred W3 lever, up to ~2.4 ms of the batch-32 step | [batched-decode.md](batched-decode.md) P0 |
+| Read the next op's weights during a product's tail | Already the default (F4a.2's read-ahead before the barrier, busy-unit prefetch) | `TT_READ_AHEAD_EARLY`, `TT_BUSY_PREFETCH` |
+| `fast-reads` takes an entry 359 -> 91-175 cycles | True a plain read. It does not reach a `GATHER` or a record, and was never measured on today's contract | roadmap W9 |
+| Barrier pruning | Shipped (`barriers::prune`, default since 2026-10-26). Edge credits were killed at batch 1, marked to revisit for batched decode and prefill | failed-approaches H4 |
+| A new pre-lowering graph | Not new: ADR 0003's L2, the cross-op pass of [dataflow-compiler.md](../learnings/dataflow-compiler.md) §5, and two open W2 boxes | [tt-metal-parity.md](tt-metal-parity.md) §3 |
+| Pass A (matmul epilogues) | Designed as F6.1-F6.3 and killed on the 1.7B only (H10), to be re-bounded a model family. It likely **adds** program-cache pressure: epilogue variants multiply the largest programs | [completed dataflow-compiler plan](../completed-plans/dataflow-compiler.md) F6 |
+| Residency from `TRACE_ARENA` instead of a fixed 96 KiB | The premise does not hold: 96 KiB is a ceiling below the block-narrowing cap (`residency::cap`); `TT_TRACE_ARENA` gained nothing and is on the delete list; one arena end for every trace is deliberate. Not planned: K1's freed L1 raises the cap instead | [planned-l1-residency.md](../completed-plans/planned-l1-residency.md) |
+| `DisTriscCache` must be set while loading looped `REPLAY` code through `.ttinsn` | Unsourced here: the vendored CSR page says only that, clear, adjacent `.ttinsn` instructions may macro-fuse (`BabyRISCV/CSRs.md`). Find the source before code relies on it | K2 |
+
+## Phase K: the GEMM kernel's ceiling (#2)
+
+**Workload:** H1's shapes `[2048,2048]@[2048,16384]` and `[2048,8192]@[8192,2048]`, BF16 x BF16 HiFi2 and BF16 x BFP8
+LoFi, and the 1.7B's 512-row prefill chunk, under the performance contract. Today: ceiling 112-130 / 141-144 TFLOPS,
+default 70.2 / 99.2.
+
+### K0. Meter before any fix (roadmap W2: "stamp T0's pop", "a GEMM TFLOPS gate")
+- [ ] Extend `Detail::Pipeline` (`tt_kernels::profile_mode`), stamps in the firmware's `profile` feature only (ADR
+  0002). A batch, a role:
+  - T0: input wait, push start and end;
+  - T1: push, and the reload's stall (`cleared` / `loaded`);
+  - T2: output reserve, push;
+  - the end of `wait_for_coprocessor`;
+  - the `retire_batch` spin.
+- [ ] **Feed against backpressure.** A push span holds two stalls: the core's own cost a word (K2 fixes it) and a full
+  instruction FIFO behind a busy unpacker, packer or FPU (K2 does not). Each role also records the words it pushed a
+  batch; K0 reports cycles a word against an uncontended baseline (the same program pushed with the coprocessor idle,
+  row AB's method: 2.8-7.6 cycles a word by batching) and T1's waits on T0's and T2's semaphores.
+- [ ] The per-role table at the ceiling (`silicon_probe_performance_contract::prefill_products`, every gather skipped)
+  and by default. It orders K1-K3.
+- [ ] The same stamps on the multicast product (`step274`, `step275`, both fidelities): **why LoFi multicast loses**
+  (96.2 against 99.2; HiFi2 wins 79.7 against 70.2). Credit and ready skew, NoC congestion, or the block it chooses. A
+  faster kernel brings HiFi2 toward LoFi's rate, and the same cause would then cost both. G1 needs this.
+- [ ] The GEMM TFLOPS row beside tt-metal's on the same card (roadmap W2's gate).
+- **Gates:** the firmware lints with and without `profile` and `encoded-guard`; a ttsim gate that the stamps are
+  ordered and complete.
+
+### K1. Packer L1 accumulation: the performance contract's partials (roadmap W1's box; H19)
+- [ ] **Bound before building.** A probe, wrong results by design: `probe_skip_reload` and one output set, with the
+  candidates the freed ~300 KB admits (`[8,8,9]`, `[12,4,9]`, `[8,6,9]`, deeper `kq`). At the ceiling and with gathers.
+  - **The probe keeps the one set's serialization:** T2's first pack of job `N + 1` waits for job `N`'s final scatter
+    (`Written`). Without it the probe takes the freed L1 at no cost and overstates the gain, most on the 512-row chunk's
+    shorter `K` loops.
+  - *Prediction:* >= 10% at the ceiling and >= 3% of the 512-row chunk's products.
+  - *Kill:* under 3% of the chunk's products, net of the read-modify-write's cost below.
+- [ ] **The read-modify-write's cost.** An isolated silicon bench: packs with `Pack_L1_Acc` against plain packs, alone
+  and beside T0's unpacks and B / NC gathers on the same L1 banks. The probe packs plainly and cannot see a bank stall;
+  this is subtracted from its bound.
+- [ ] **Numerics.** A specification model of `Pack_L1_Acc` into an FP32 slot (the packer's adder and its rounding).
+  ttsim's support checked (`THCON_SEC{0,1}_REG{1,8}_Pack_L1_Acc`; the simulator logs `pack_l1_acc: pack_dst_format`);
+  if it refuses, an isolated silicon gate and a divergence row. Signed zeros, subnormals, NaNs, infinities and extremes.
+  The partial format stated, FP32 (ADR 0006). The performance contract only: the reference keeps the reload.
+- [ ] **The one-set hazard, modelled before code** (as `multicast.rs`'s interleaving tests): one set accumulated in
+  place, T2's output reserve waiting on the previous job's final scatter. The model must reproduce the hazard of two
+  sets removed naively (`BlockStreamLayout`'s note) before it passes the new order.
+  - The wait is in T2's reserve before job `N + 1`'s first pack, not at the job's top, so T0 and T1 start the job
+    while job `N` scatters.
+  - Under half-sync T1 runs at most one `Dst` half (<= 4 tiles) ahead of T2: the kernel hides about a subblock of the
+    scatter, not a `K` block. The probe models exactly that.
+- [ ] **The kernel:** a `block_stream_kernel_subblocked` variant whose first chunk packs plainly and whose later
+  chunks pack accumulating: no `UnpackToDst`, no reload switch, no `cleared` / `loaded` stall; one set declared in
+  `block_stream_requirements`; chosen through `burn_tt::Numerics`. `probe_skip_reload` is deleted when it lands or is
+  killed.
+- **Gates:** a ttsim block-product gate against the specification model, with a negative control (a first chunk
+  accumulating double-counts); `step229` (the reference unchanged, bit for bit); `step269` (228 of 232); `step12_mnist`
+  on card 0.
+
+### K2. The instruction feed: the MOP, and fused `.ttinsn` for T0 and T2 (off-roadmap; H20)
+Built only if K0 shows a role's cycles a word at the runner's rate **and** T1 waiting on that role.
+- [ ] **The MOP first** (cheap): allowed in the block kernels, on silicon only; ttsim keeps the `REPLAY` form (row
+  68). Measured at H1 and on the chunk. Gates `step36_mop`, `step37_loops`.
+- [ ] **Fused code for T0 and T2:** lift the roles' refusal and the host's T1-only rule; each role invalidates its own
+  instruction cache; `tt_isa::ttinsn::validate` and its mutation tests extended; `step231_ttinsn_push`. Find the
+  `DisTriscCache` claim's source first. AGENTS.md's "never flag `FUSED` for T0 or T2" changes in the same commit.
+- *Kill:* under 3% of the chunk's products.
+
+### K3. `retire_batch` a job, not a batch (off-roadmap; H21)
+Only if K0 prices it at >= 3%.
+- [ ] With K1 a continuing chunk no longer switches configuration, so a job's configuration is batch-invariant. Prove
+  that ownership, retire once a job, and keep a batch's `wait_for_coprocessor` only where the kernel needs it.
+- [ ] Interleaving model first; then a ttsim gate whose negative control (a role running ahead over a configuration
+  rewrite) is caught.
+
+## Phase D: decode's levers (#3, #4)
+
+### D0. Batch-1 decode at BFP8: what binds now (off-roadmap; the owner's 90-95% target)
+- [ ] The product meter (`Detail::Pipeline`, the method of [decode-bytes-in-flight.md](decode-bytes-in-flight.md))
+  on today's 1.7B batch-1 step, performance contract. A product: effective GB/s, bytes in flight a unit, T0's starve,
+  reads issued against completed, the slowest unit against the mean, and the gaps between consecutive products (drain
+  bubbles at layer boundaries). Also B against NC on a unit sharing channels.
+- [ ] **The question:** BFP8 halved the bytes but the step moved only 9.83 -> 7.51 ms. Are products still bound by
+  reads in flight, or now by a request's or an entry's cost, the unpack, or the gaps between ops?
+- Each fix it suggests is a hypothesis checked first against failed-approaches' decode rows (more tile-sized requests,
+  rate-sized deals, bank-affine placement, the read-ahead cap: all killed). *Kill:* 3% of the 7.84 ms step (0.24 ms).
+- Phase D does not close for batch 1 until D0's verdict is recorded.
+
+### D1. Streamed `K` and prefetch for a multi-row `A` (roadmap W3; batched-decode.md's deferred lever)
+- [ ] `A` packed at `m` <= 32 (one tile row): the conditions in `Session::matmul_dram` (`packs`), the packed-`A`
+  refusal past one row and `stream_k` / prefetch in `tensor.rs`, the idle and busy prefetch in `session.rs`. Each
+  sequence stays bit for bit its batch-1 product.
+- [ ] **Bound first:** `down` at `m` = 32 forced onto the streamed path, eager. *Prediction:* 136.7 -> ~75 us, up to
+  ~2.4 ms of the 18.96 ms batch-32 step. *Kill:* under 3% of that step (0.57 ms), or batch 1 slower by 0.5%.
+- **Gates:** a ttsim gate of the packed multi-row record; `step277_batched_decode`; `step269`.
+
+### D2. The shipped read mode (roadmap W9)
+- [ ] ABBA on card 0 under today's contract: safe, `fast-reads`, `fast-reads` + `encoded-guard`; the 1.7B at batch 1
+  and 32, Qwen3.5-4B decode, a 256-token prefill. Each workload judged on its own (the 1.7B's traces are mostly
+  records and may show ~0; Qwen3.5's 945 small ops may gain), and the default decided on both.
+- [ ] If B's record decoding is a material share of either step, P4 (sealed static records) becomes a box with its own
+  prediction.
+- `fast-reads` and P4 cut B's read entries. The ~3.5 us of control in the per-op floor is D3's.
+- **Gates:** `step172_encoded_reads` and `step173_mover_differential` in both modes.
+
+### D3. The per-op floor (roadmap W9, F16) and edge credits again (H4's revisit)
+- [ ] The profile mode splits a traced op's ~3.5 us of control: descriptor pokes, the `PAIR_CALL` launch, credits,
+  the finish.
+- [ ] `TT_EDGE_CREDITS` (`barriers::credit`) at batch 32 and on Qwen3.5-4B decode (945 non-product ops, 22.3 ms), a new
+  hypothesis with its prediction. If it loses, the knob goes.
+
+## Phase G: the L2 graph (#1, #6)
+
+G0 can start after K0; G1 waits for K1 and K2.
+
+### G0. The L2 graph from the plan capture (off-roadmap scaffolding for W2's L2 boxes; performance-neutral)
+- [ ] `tt_kernels::graph`: nodes are op indices with their `TileOp` description (domain, maps, edge formats, deal);
+  edges from tensor identity by allocation serial. Built from an enriched `OpRecord` during burn-tt's plan pass
+  (`burn_tt::trace`'s two-pass capture).
+- [ ] Decisions applied in the planned capture at `TileOp::jobs_from`, keyed by op index and checked by the op's
+  layout hash. Not patches to words: the capture is also the first run, and blocks are measured live.
+- **Gates:** the graph from a 1.7B decode capture agrees with `residency::Graph::from_capture` (the oracle); the job
+  goldens (`tile_op::golden`) unchanged word for word.
+
+### G1. Pass B: multicast channels and L1-sharded activations between products (roadmap W2's L2 boxes)
+- [ ] One sender a rectangle (`tile_op::multicast::push`); an L1-sharded edge where a producer's output layout is its
+  consumer's `A` strip. The short-chunk products first (`A` re-read 23-59x).
+- Prerequisites: K0's diagnosis of the LoFi multicast loss, fixed or bounded; multicast re-measured after K1/K2.
+- *Bound:* P0's -5.8 / -6.0 ms a 128 / 256-token chunk. *Kill:* under 3% of the chunk, or ViT-Tiny or ResNet-18 0.5%
+  slower.
+- **Gates:** `step274`, `step275`, `step229`, the prefill model gates.
+
+### G2. Pass A: epilogues, bounded a model family first (H10's revisit; roadmap W8)
+- [ ] The F6.0 bound on Qwen3.5-4B decode and prefill, ViT-Tiny and the `tt-mnist` transformer's backward pass,
+  counting the program cache's bytes.
+- [ ] **A shared body and a small epilogue tail,** not a program a combination, so the cache grows with the number of
+  epilogue kinds, not with shapes times kinds. The epilogue runs a `Dst` subblock *inside* the last chunk's loop
+  (between `MVMUL` and the pack), so the tail is a call from T1's loop (a recorded `REPLAY` or a fused call), not an
+  append; only the last chunk's programs vary. First: can T1's runner call a second cached program inside a loop? If
+  not, that firmware change is part of G2's cost. The bound counts the cache's bytes for both forms.
+- [ ] Built (F6.1-F6.3 on the graph's product -> element-wise edges) only where the bound clears 3%; otherwise a kill
+  row a family. If built: `cargo xtask conformance --release`.
+
+## Not in this plan
+- **#7, flash multi-query prefill attention:** roadmap box "Prefill attention" (Models). A fresh 2K/8K prefill profile
+  under the performance contract comes first; the profile that put attention at half a long chunk is from 2026-10-26.
+- **#9, chunked (WY) DeltaNet:** the roadmap's Qwen3.5-4B box. It needs Qwen3.5-4B's model gate (W1) first.
+- **Residency out of `TRACE_ARENA`:** its premise does not hold (the table above).
+
+## Verification, every phase
+- `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings` (and with `tt-tests/silicon`);
+  the affected crates' tests.
+- Firmware: the lints plain, with `encoded-guard` and with `profile`; the encoded-read and differential gates in both
+  read modes when the mover changes.
+- ttsim gates first, each negative control watched failing; then card 0 through `cargo xtask silicon`.
+- Arithmetic or routing: `step12_mnist` and `step269` on card 0.
+- Performance: `cargo xtask bench`, ABBA, medians, warmups, the contract stated; the scoreboard, the log, and a kill
+  in failed-approaches with its code deleted in the same commit.

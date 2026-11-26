@@ -283,6 +283,24 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 - [ ] **Packed BF16 over the mesh** (widened to F32 today).
 - [ ] **Validate on a physical p300.**
 
+## The external review of 2026-11-26 (owner: now, ahead of the order above)
+
+Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2-graph.md). The repo's rules hold
+(prediction and kill first, the 3% and 0.5% rules). Boxes marked **off-roadmap** were not open work before the review.
+- [ ] **K0, the kernel's per-role meter** at the no-gathers ceiling, feed told from backpressure; why LoFi multicast
+  loses; the GEMM TFLOPS row (advances W2's "stamp T0's pop" and its GEMM gate).
+- [ ] **K1, packer L1 accumulation for the L1 it frees** (H19; W1's box): bound with one output set and larger blocks,
+  the scatter wait kept, before building.
+- [ ] **K2, the MOP and fused `.ttinsn` for T0 and T2** (H20; off-roadmap): only if K0 shows a role's feed binding.
+- [ ] **K3, `retire_batch` a job, not a batch** (H21; off-roadmap): only if K0 prices it at 3% or more.
+- [ ] **D0, batch-1 decode re-metered at BFP8** (off-roadmap): ~261 GB/s over the products against the 90-95% target.
+- [ ] **D1, streamed `K` and prefetch for a multi-row `A`** (W3's deferred lever, up to ~2.4 ms of the batch-32 step).
+- [ ] **D2, the shipped read mode** (W9), judged on the 1.7B and on Qwen3.5-4B.
+- [ ] **D3, the per-op floor's control split, and edge credits at batch 32 and on Qwen3.5-4B** (W9 F16; H4's revisit).
+- [ ] **G0, the L2 graph from the plan capture** (off-roadmap scaffolding for W2's L2 boxes; performance-neutral).
+- [ ] **G1, multicast channels and L1-sharded activations between products** (W2's L2 boxes).
+- [ ] **G2, epilogues bounded a model family, a shared body and an epilogue tail** (H10's revisit; W8).
+
 ## Models: what is left beyond W5
 
 - [ ] **Qwen3.5-4B** ([new-architectures.md](new-architectures.md)):
@@ -290,6 +308,10 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
   - Deal evenly only where the uneven deal is not already at the card's read rate: ≤ 0.2 ms; bracket under the 0.5% rule.
   - The trace build: 644-1,487 s, host-bound, cause not found.
   - Chunked (WY) prefill: 3.7 s for 256 tokens today. Profiled 2026-11-16 (same log): a 16-token chunk is 216 ms, 58% of it the token-at-a-time recurrence's 3,457 small products and 43 ms barriers; the weight products are 24.5 ms. Bound: 2.4x at chunks of 16 with the recurrence gone, more once chunks can grow past 16.
+- [ ] **Prefill attention, flash-style over several query rows** (the 2026-11-26 review's #7, deferred by the owner):
+  prefill runs attention as a composition (`qk`, the fused softmax, `pv`). First a 2K / 8K prefill profile under the
+  performance contract: the one that put attention at half a long chunk is from 2026-10-26. An online softmax is the
+  performance contract's.
 - [ ] **Gemma 4 E4B (Nemotron-3.5-Bolt) and MOSS-Image traced.**
 - [ ] **Long context** ([long-context.md](long-context.md)):
   - past 32K;
