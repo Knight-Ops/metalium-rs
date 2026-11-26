@@ -236,6 +236,16 @@ products' reads; no product-read hypothesis is opened.
 - [ ] ABBA on card 0 under today's contract: safe, `fast-reads`, `fast-reads` + `encoded-guard`; the 1.7B at batch 1
   and 32, Qwen3.5-4B decode, a 256-token prefill. Each workload judged on its own (the 1.7B's traces are mostly
   records and may show ~0; Qwen3.5's 945 small ops may gain), and the default decided on both.
+  - *Run* (2026-11-26, owner's go): order safe, `fast-reads`, guard, guard, `fast-reads`, safe on card 0, each pass
+    `traced_generation_stream_ceiling` (`TT_GEN_PROMPTS=32,256`, 512 positions: batch-1 prefill and decode),
+    `traced_batched_generation` (`TT_GEN_BATCH=32 TT_GEN_PROMPTS=32`) and `qwen35_traced_generation` (defaults).
+  - *Prediction, before the run:* the host encodes only plain single-request `READ`s it uploads
+    (`DataMover::upload_form`); a trace's lists and every `GATHER`/record are not encoded, so the images differ on
+    the model paths only in B's own gather path (a gathered tile 181.6 against 214.8 cycles since `c8ec5e5`).
+    Decode at batch 1 and 32 within 0.5% (weight reads are per-column requests and records, not `A` rows); Qwen3.5-4B
+    decode within 1%; the 256-token prefill 1-3% faster under `fast-reads`, since its products are gather-bound. The
+    guard costs ~0 on these paths (it runs per encoded entry). If so, `fast-reads` does not clear the 3% line on any
+    workload, and the default stays safe: the security trade buys too little.
 - [ ] If B's record decoding is a material share of either step, P4 (sealed static records) becomes a box with its own
   prediction.
 - `fast-reads` and P4 cut B's read entries. The ~3.5 us of control in the per-op floor is D3's.
