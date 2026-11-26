@@ -2767,42 +2767,306 @@ pub(crate) fn stream_chunks(
     route: SrcRoute,
     fidelity: Fidelity,
 ) -> Result<(usize, matmul::StreamLayout)> {
-    let a_slots = packed_a_slots(kt);
     for chunks in (MIN_STREAM_CHUNKS..=kt.max(MIN_STREAM_CHUNKS)).step_by(2) {
         let kq = kt.div_ceil(chunks);
         if kt.div_ceil(kq) % 2 != 0 || kq > limit {
             continue;
         }
-        // A measurement: the chunks chosen are noted where they are placed (`tile_op::allocate`).
-        let Ok(layout) =
-            crate::l1::unnoted(|| matmul::k_stream_layout(kq, a_slots, route.b_slot()))
-        else {
-            continue;
-        };
-        let fits = (0..2).all(|c| {
-            let (l, r) = layout.chunk(c, c * kq, kq, route.packed_row_bytes());
-            matmul::k_block_kernel(
-                &l,
-                r,
-                route,
-                fidelity,
-                false,
-                matmul::LiveRows::All,
-                matmul::Out::Fp32,
-            )
-            .iter()
-            .all(|p| {
-                p.len() <= tt_isa::mailbox::PROGRAM_MAX as usize
-                    && p.len() * 4 <= tt_isa::l1::PROGRAM_CACHE.len() as usize / 2
-            })
-        });
-        if fits {
+        if let Some(layout) = stream_chunk_fits(kt, kq, route, fidelity) {
             return Ok((kq, layout));
         }
     }
     Err(TensorError::Shape(format!(
         "no K-streamed matmul of {kt} K tiles fits"
     )))
+}
+
+/// The layout of a `kt`-tile `K` streamed in chunks of `kq` with a packed `A`
+/// ([`stream_chunks`]' test of one chunk size), if it and its programs fit.
+fn stream_chunk_fits(
+    kt: usize,
+    kq: usize,
+    route: SrcRoute,
+    fidelity: Fidelity,
+) -> Option<matmul::StreamLayout> {
+    let a_slots = packed_a_slots(kt);
+    // A measurement: the chunks chosen are noted where they are placed (`tile_op::allocate`).
+    let layout =
+        crate::l1::unnoted(|| matmul::k_stream_layout(kq, a_slots, route.b_slot())).ok()?;
+    let fits = (0..2).all(|c| {
+        let (l, r) = layout.chunk(c, c * kq, kq, route.packed_row_bytes());
+        matmul::k_block_kernel(
+            &l,
+            r,
+            route,
+            fidelity,
+            false,
+            matmul::LiveRows::All,
+            matmul::Out::Fp32,
+        )
+        .iter()
+        .all(|p| {
+            p.len() <= tt_isa::mailbox::PROGRAM_MAX as usize
+                && p.len() * 4 <= tt_isa::l1::PROGRAM_CACHE.len() as usize / 2
+        })
+    });
+    fits.then_some(layout)
+}
+
+/// How [`matmul_routed`]'s index moves its `B` ([`record::GATHER_INDEXED`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Routed {
+    /// `B`'s column blocks: `[1, K] @ [K, experts block]`, the result `[1, k block]`, block `r`
+    /// of it from `B`'s block `ids[r]` (a mixture-of-experts layer's `gate` or `up`).
+    Columns,
+    /// `B`'s row blocks: `[1, k block] @ [experts block, N]`, the result `[1, N]`, `A`'s block
+    /// `r` against `B`'s block `ids[r]` (its `down`).
+    Rows,
+}
+
+/// A routed product's jobs ([`crate::session::Session::matmul_routed`]): `a`, one row, packed as
+/// `packed` ([`pack_row`]); `b` a whole matrix of `experts` blocks of `block` tiles (columns or
+/// rows, `mode`); the blocks `ids[row, 0..k]` (an I32 tensor) chosen on the card. The product is
+/// the plain one over `B`'s first `k` blocks, its column runs (or `K` chunks) cut at the blocks,
+/// each `GATHER` then a [`record::GATHER_INDEXED`] of its block's index, so the card reads the
+/// chosen blocks; each job first reads the index's tile into `idx_slot`, a tile slot no layout of
+/// the job uses (the caller keeps it out of the arena). Each output tile's `K` chain is the plain
+/// product's over the chosen blocks: ascending, through FP32 partials.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn matmul_routed(
+    alloc: &mut DramAlloc,
+    a: &DramTensor,
+    packed: TensorRef,
+    b: &DramTensor,
+    ids: &DramTensor,
+    [row, k]: [usize; 2],
+    block: usize,
+    mode: Routed,
+    route: SrcRoute,
+    fidelity: Fidelity,
+    units: usize,
+    idx_slot: u64,
+    out: matmul::Out,
+) -> Result<Work> {
+    use crate::tile_op::matmul::{Schedule, Side};
+    let edge = |packed: Option<TileFormat>| packed.map_or(Elem::F32, Elem::Packed);
+    a.expect("a routed matmul", edge(route.packed_a()))?;
+    b.expect("a routed matmul", edge(route.packed_b()))?;
+    ids.expect("a routed matmul's indices", Elem::I32)?;
+    let [br, bc] = b.grid();
+    let refuse = |why: String| Err(TensorError::Shape(format!("a routed matmul: {why}")));
+    if a.rows != 1 || a.cols % 32 != 0 || b.rows % 32 != 0 || b.cols % 32 != 0 {
+        return refuse(format!(
+            "[{}, {}] @ [{}, {}]: one row, whole tiles",
+            a.rows, a.cols, b.rows, b.cols
+        ));
+    }
+    if row >= ids.rows || k == 0 || k > ids.cols.min(32) || block == 0 {
+        return refuse(format!(
+            "indices {row}, 0..{k} of [{}, {}] in blocks of {block} tiles",
+            ids.rows, ids.cols
+        ));
+    }
+    let (kt, nt, bound) = match mode {
+        Routed::Columns if b.rows == a.cols && bc % block == 0 => {
+            (a.cols / 32, k * block, bc / block)
+        }
+        Routed::Rows if a.cols == k * block * 32 && br % block == 0 => (k * block, bc, br / block),
+        _ => {
+            return refuse(format!(
+                "{mode:?} of [{}, {}] @ [{}, {}], {k} blocks of {block} tiles",
+                a.rows, a.cols, b.rows, b.cols
+            ))
+        }
+    };
+    if k > bound {
+        return refuse(format!("{k} of {bound} blocks"));
+    }
+    let [m, kk, n] = [1, kt * 32, nt * 32];
+    let (staging, _, [_, kc, nc]) = chunk_plan([m, kk, n], route, fidelity, units, false, None)?;
+    let schedule = match mode {
+        // Each output column's `K` chain is the plain product's whatever the cut: column runs cut
+        // at the blocks, `K` whole where it fits, or one column a job, `K` streamed.
+        Routed::Columns if kc >= kt => {
+            let runs = thin_runs([1, kt, nt], [kc, nc], staging, units).unwrap_or_else(|| {
+                (0..nt)
+                    .step_by(nc.max(1))
+                    .map(|j| j..(j + nc).min(nt))
+                    .collect()
+            });
+            let cut: Vec<std::ops::Range<usize>> = runs
+                .into_iter()
+                .flat_map(|r| {
+                    let mut pieces = Vec::new();
+                    let mut j = r.start;
+                    while j < r.end {
+                        let end = r.end.min((j / block + 1) * block);
+                        pieces.push(j..end);
+                        j = end;
+                    }
+                    pieces
+                })
+                .collect();
+            let width = cut.iter().map(|r| r.len()).max().unwrap_or(1);
+            Schedule::Blocks {
+                block: [1, width],
+                cols: Some(cut),
+                staging,
+                resident_a: false,
+                allow_mop: false,
+            }
+        }
+        Routed::Columns => {
+            let limit = packed_k_block(kt, None, route, fidelity)?;
+            let (kq, _) = stream_chunks(kt, limit, route, fidelity)?;
+            Schedule::Stream { kq, cols: None }
+        }
+        // `K` in chunks that divide a block, so each chunk's gather lies in one: the largest whose
+        // layout and programs fit, an even number of them (a unit's columns alternate halves).
+        Routed::Rows => {
+            let kq = (1..=block)
+                .rev()
+                .filter(|d| block % d == 0 && (kt / d) % 2 == 0)
+                .find(|&d| stream_chunk_fits(kt, d, route, fidelity).is_some())
+                .ok_or_else(|| {
+                    TensorError::Shape(format!(
+                        "a routed matmul: no chunk of a {block}-tile block streams {kt} K tiles"
+                    ))
+                })?;
+            Schedule::Stream { kq, cols: None }
+        }
+    };
+    let mut op = crate::tile_op::matmul(
+        Side {
+            at: a.tensor_ref(),
+            transposed: false,
+            elem: edge(route.packed_a()),
+            live_rows: false,
+        },
+        Side {
+            at: b.tensor_ref(),
+            transposed: false,
+            elem: edge(route.packed_b()),
+            live_rows: false,
+        },
+        [m, kk, n],
+        route,
+        fidelity,
+        false,
+        Some(packed),
+        schedule,
+        out,
+    )?;
+    let c = DramTensor::alloc_elem(alloc, 1, n, crate::tile_op::matmul::result_elem(out))?;
+    op.results[0].layout = crate::tile_op::Layout::Tiles(c.tensor_ref());
+    let jobs = op
+        .jobs_from(units, Overlap::Off, 0)
+        .and_then(|jobs| route_gathers(jobs, ids, [row, block, bound], mode, idx_slot));
+    match jobs {
+        Ok(jobs) => Ok(Work { out: c, jobs }),
+        Err(e) => {
+            alloc.free(&c.placement);
+            Err(e)
+        }
+    }
+}
+
+/// Each of `jobs`' `GATHER`s as a [`record::GATHER_INDEXED`] of the block it reads (`B`'s first
+/// `k` blocks stand for the chosen ones), each job reading the index's tile into `idx_slot` before
+/// its first: see [`matmul_routed`].
+fn route_gathers(
+    mut jobs: Vec<Job>,
+    ids: &DramTensor,
+    [row, block, bound]: [usize; 3],
+    mode: Routed,
+    idx_slot: u64,
+) -> Result<Vec<Job>> {
+    let ct = ids.grid()[1];
+    let refs = ids.tensor_ref().encode();
+    let read = [
+        [
+            record::READ_RUN,
+            ((row / 32) * ct) as u32,
+            1,
+            idx_slot as u32,
+            0,
+            ct as u32,
+            0,
+            0,
+        ],
+        refs[0],
+        refs[1],
+    ];
+    // Row `q` of the slot's tile, read as row 0 of an `idx_at` moved by its place in the face
+    // layout (as `SELECT_ROWS` reads a row of indices).
+    let q = row % 32;
+    let idx_at = idx_slot as u32 + ((q / 16 * 512 + q % 16 * 16) * 4) as u32;
+    let block = block as u32;
+    let wrong = |why: &str| TensorError::Shape(format!("a routed matmul's gather {why}"));
+    for job in &mut jobs {
+        let mut first = true;
+        for step in job.iter_mut() {
+            let entries = match step {
+                Step::List { entries, .. } => entries,
+                Step::Transfer { .. } | Step::Kernel { .. } => continue,
+            };
+            let mut out = Vec::with_capacity(entries.len() + 4);
+            let mut i = 0;
+            while i < entries.len() {
+                let n = record::len(entries[i][0]).max(1);
+                let mut rec = entries[i..(i + n).min(entries.len())].to_vec();
+                i += n;
+                if rec[0][0] != record::GATHER {
+                    out.extend(rec);
+                    continue;
+                }
+                let flags = rec[0][1];
+                if flags & (2 | record::GATHER_B_RESIDENT | record::GATHER_PREFETCH) != 0 {
+                    return Err(wrong("reads a transposed, resident or prefetched B"));
+                }
+                let r = match mode {
+                    Routed::Columns => {
+                        let (j0, cols) = (rec[0][6], rec[0][7]);
+                        if j0 % block + cols > block {
+                            return Err(wrong("crosses a block's columns"));
+                        }
+                        rec[0][6] = j0 % block;
+                        j0 / block
+                    }
+                    Routed::Rows => {
+                        let (at, ct) = (rec[3][2], rec[3][3]);
+                        let tile_row = at / ct;
+                        if tile_row % block + record::gather_kt(flags) > block {
+                            return Err(wrong("crosses a block's rows"));
+                        }
+                        rec[3][2] = (tile_row % block) * ct + at % ct;
+                        tile_row / block
+                    }
+                };
+                if first {
+                    out.extend_from_slice(&read);
+                    first = false;
+                }
+                rec[0][0] = record::GATHER_INDEXED;
+                rec.push([
+                    idx_at,
+                    r,
+                    block,
+                    bound as u32,
+                    match mode {
+                        Routed::Columns => record::GATHER_INDEXED_COLUMNS,
+                        Routed::Rows => record::GATHER_INDEXED_ROWS,
+                    },
+                    0,
+                    0,
+                    0,
+                ]);
+                out.extend(rec);
+            }
+            *entries = out;
+        }
+    }
+    Ok(jobs)
 }
 
 /// Size both first and continuation programs against the resident-cache limit.

@@ -2096,12 +2096,19 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
         }
         record::expand_writes(&rec[..n], |at| rd(at.into()), |e| record_entry(me, usable, e))
     } else {
-        if rec[0][0] == record::SELECT_ROWS {
+        let mut n = n;
+        if matches!(rec[0][0], record::SELECT_ROWS | record::GATHER_INDEXED) {
             // Its indices were read into L1 by entries before it: they have
             // landed, and are visible to this core, before the first is read
             // (as `INDEX_PICK`'s).
             noc::wait(TXN);
             publish();
+        }
+        if rec[0][0] == record::GATHER_INDEXED {
+            // The `GATHER` its index makes, in place: expanded as any other.
+            let g = record::indexed_gather(&rec[..n], &mut |at| rd(at.into()))?;
+            rec[..5].copy_from_slice(&g);
+            n = 5;
         }
         let prefetch = rec[0][0] == record::GATHER && rec[0][1] & record::GATHER_PREFETCH != 0;
         if prefetch {

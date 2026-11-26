@@ -471,6 +471,86 @@ pub const POKE_RUN_MAX: usize = 13;
 /// write's L1 range is checked as any write's is. The host's [`expand`] reads
 /// every index as `0`, so it checks the geometry only.
 pub const SCATTER_ROWS: u32 = 0x1A;
+/// One matmul block's operands with `B` moved by an index already in L1, GDDR -> L1: a
+/// [`GATHER`]'s header, `A` and `B`, then `[idx_at, r, block, bound, mode, 0, 0, 0]`. The mover
+/// reads `v`, index `r` (`0..32`) of the I32 tile at `idx_at` (the datum at `(0, r)`, as
+/// [`SELECT_ROWS`] reads its indices), refuses `v >= bound` ([`super::error::DOMAIN`]) before any
+/// read, and expands the [`GATHER`] with `B` moved by `v` blocks of `block` tiles:
+///
+/// - [`GATHER_INDEXED_COLUMNS`]: `B`'s first column `j0` becomes `v block + j0`. The record's columns
+///   lie in one block (`j0 + cols <= block`), and the moved ones in `B` (`<= B`'s `ct`).
+/// - [`GATHER_INDEXED_ROWS`]: `B`'s first tile (its reference's `first`) moves down `v block`
+///   tile rows. The record's `K` tiles lie in one block (`first / ct + kt <= block`).
+///
+/// A mixture-of-experts layer's routed products (`docs/plans/sparse-moe.md`): `[1, hidden] @
+/// [hidden, experts ff]`'s column blocks, or `[experts ff, hidden]`'s row blocks, at the experts a
+/// top-k on the card chose. Everything else is the [`GATHER`]'s: its flags, checks, reads and L1
+/// slots. `B` is read untransposed, from GDDR, and not by a prefetch (its reads are issued here,
+/// after the index is read): bit 1, [`GATHER_B_RESIDENT`] and [`GATHER_PREFETCH`] are
+/// [`super::error::RANGE`]. As [`SELECT_ROWS`], the host's [`expand`] reads the index as `0`, and
+/// [`expand_reads`] reads it with the caller's reader.
+pub const GATHER_INDEXED: u32 = 0x1B;
+/// [`GATHER_INDEXED`]'s mode: the index moves `B`'s columns.
+pub const GATHER_INDEXED_COLUMNS: u32 = 0;
+/// [`GATHER_INDEXED`]'s mode: the index moves `B`'s tile rows.
+pub const GATHER_INDEXED_ROWS: u32 = 1;
+
+/// [`GATHER_INDEXED`] as the [`GATHER`] its index makes (`index` reads an L1 word), or its
+/// refusal before any read. [`expand`] and [`expand_reads`] resolve one so; [`expand_reads_into`]'s
+/// caller resolves it first (the B mover, in its own copy of the record), so the expansion's code,
+/// every model's gathers among it, is the same with or without it.
+pub fn indexed_gather(
+    rec: &[[u32; 8]],
+    index: &mut impl FnMut(u32) -> u32,
+) -> Result<[[u32; 8]; 5], u32> {
+    if rec.len() != len(GATHER_INDEXED) || rec[0][0] != GATHER_INDEXED {
+        return Err(super::error::OP);
+    }
+    let [idx_at, r, block, bound, mode, w5, w6, w7] = rec[5];
+    if w5 | w6 | w7 != 0 || mode > GATHER_INDEXED_ROWS || r >= 32 {
+        return Err(super::error::RANGE);
+    }
+    if block == 0 || block > MAX_EXTENT || bound == 0 || bound > MAX_EXTENT {
+        return Err(super::error::LENGTH);
+    }
+    let flags = rec[0][1];
+    if flags & (2 | GATHER_B_RESIDENT | GATHER_PREFETCH) != 0 {
+        return Err(super::error::RANGE);
+    }
+    let v = index(idx_at + TILE_DATA as u32 + (r / 16 * 256 + r % 16) * 4);
+    if v >= bound {
+        return Err(super::error::DOMAIN);
+    }
+    // Both at most 2^16: the product fits.
+    let shift = v * block;
+    let mut g = [rec[0], rec[1], rec[2], rec[3], rec[4]];
+    g[0][0] = GATHER;
+    // `B`'s reference: `[n, channels, first, ct, ..]`, its words moved in place so the marks
+    // a reader sets on it stay.
+    let (first, ct) = (g[3][2], g[3][3]);
+    if mode == GATHER_INDEXED_COLUMNS {
+        let (j0, cols) = (g[0][6], g[0][7]);
+        let moved = j0.checked_add(cols).filter(|&end| end <= block);
+        if moved
+            .and_then(|end| end.checked_add(shift))
+            .is_none_or(|end| end > ct)
+        {
+            return Err(super::error::RANGE);
+        }
+        g[0][6] = j0 + shift;
+    } else {
+        let kt = gather_kt(flags);
+        if ct == 0 || (first / ct).checked_add(kt).is_none_or(|end| end > block) {
+            return Err(super::error::RANGE);
+        }
+        g[3][2] = shift
+            .checked_mul(ct)
+            .and_then(|s| s.checked_add(first))
+            .ok_or(super::error::RANGE)?;
+    }
+    Ok(g)
+}
+
 /// [`SCATTER_ROWS`]'s indices are a column, `(r, 0)` of the slot: an `[n, 1]`
 /// index tensor, read where it is with no repack.
 pub const SCATTER_ROWS_COLUMN: u32 = 1 << 1;
@@ -523,7 +603,7 @@ pub const fn poke_run_word(rec: &[[u32; 8]], k: usize) -> u32 {
 /// does)? `None` for a plain entry.
 pub const fn direction(op: u32) -> Option<Direction> {
     match op {
-        GATHER | READ_RUN | FILL_PAD | SELECT_ROWS => Some(Direction::Read),
+        GATHER | GATHER_INDEXED | READ_RUN | FILL_PAD | SELECT_ROWS => Some(Direction::Read),
         SCATTER | WRITE_RUN | PAD_WRITE | SCATTER_ROWS => Some(Direction::Write),
         _ => None,
     }
@@ -546,6 +626,7 @@ pub const MAX_EXTENT: u32 = 1 << 16;
 pub const fn len(op: u32) -> usize {
     match op {
         GATHER => 5,
+        GATHER_INDEXED => 6,
         SCATTER | FILL_PAD | PAD_WRITE | READ_RUN | WRITE_RUN | SELECT_ROWS | SCATTER_ROWS => 3,
         POKE_RUN => 2,
         _ => 1,
@@ -1209,7 +1290,14 @@ fn extent(v: u32) -> Result<u32, u32> {
 /// The host's expansion, for validation: it has no L1, so a [`SELECT_ROWS`]
 /// or [`SCATTER_ROWS`] index reads as `0` (see there).
 pub fn expand(rec: &[[u32; 8]], emit: impl FnMut([u32; 8]) -> Result<(), u32>) -> Result<(), u32> {
-    expand_for::<true, true>(rec, &mut |_| 0, &mut Entries(emit))
+    let mut zero = |_| 0;
+    match rec.first() {
+        Some(h) if h[0] == GATHER_INDEXED => {
+            let g = indexed_gather(rec, &mut zero)?;
+            expand_for::<true, true>(&g, &mut zero, &mut Entries(emit))
+        }
+        _ => expand_for::<true, true>(rec, &mut zero, &mut Entries(emit)),
+    }
 }
 
 /// [`expand`] of the reading records only ([`Direction::Read`]): what RISCV
@@ -1222,11 +1310,18 @@ pub fn expand_reads(
     mut index: impl FnMut(u32) -> u32,
     emit: impl FnMut([u32; 8]) -> Result<(), u32>,
 ) -> Result<(), u32> {
-    expand_for::<true, false>(rec, &mut index, &mut Entries(emit))
+    match rec.first() {
+        Some(h) if h[0] == GATHER_INDEXED => {
+            let g = indexed_gather(rec, &mut index)?;
+            expand_for::<true, false>(&g, &mut index, &mut Entries(emit))
+        }
+        _ => expand_for::<true, false>(rec, &mut index, &mut Entries(emit)),
+    }
 }
 
 /// [`expand_reads`] into a [`Sink`], which may take a gather's whole-tile reads as their words
-/// ([`Sink::read`]) rather than as entries: what RISCV B's firmware calls.
+/// ([`Sink::read`]) rather than as entries: what RISCV B's firmware calls. A [`GATHER_INDEXED`] is
+/// the caller's to resolve first ([`indexed_gather`]); here it is [`super::error::OP`].
 pub fn expand_reads_into(
     rec: &[[u32; 8]],
     mut index: impl FnMut(u32) -> u32,
@@ -1798,6 +1893,7 @@ fn pad<const WRITE: bool>(
 mod tests {
     extern crate std;
     use super::*;
+    use std::vec;
     use std::vec::Vec;
 
     /// The POKEs a record expands to, or the error.
@@ -4098,5 +4194,178 @@ mod tests {
         let unnamed = b_gather(GATHER_B_BF16, 2, 0, 2, &t(2, 2), false);
         assert_eq!(expanded_reads(&named), expanded_reads(&unnamed));
         assert!(expanded_reads(&named).is_ok());
+    }
+
+    /// `gather` (a [`b_gather`]) as a [`GATHER_INDEXED`] of index `r` at [`IDX`] over `block`-tile
+    /// blocks of `bound`, in `mode`.
+    fn indexed(gather: &[[u32; 8]], r: u32, block: u32, bound: u32, mode: u32) -> Vec<[u32; 8]> {
+        let mut rec = gather.to_vec();
+        rec[0][0] = GATHER_INDEXED;
+        rec.push([IDX, r, block, bound, mode, 0, 0, 0]);
+        rec
+    }
+
+    fn reads_with(rec: &[[u32; 8]], ids: &[u32]) -> Result<Vec<[u32; 8]>, u32> {
+        let mut reads = Vec::new();
+        expand_reads(rec, l1_of(ids), |e| {
+            reads.push(e);
+            Ok(())
+        })?;
+        Ok(reads)
+    }
+
+    /// Columns: the reads of a [`GATHER`] whose `j0` is moved by the index's blocks, for each
+    /// index and each place of the record in its block, `B` interleaved and laid by column (read
+    /// by column into L1, in spans).
+    #[test]
+    fn an_indexed_gather_reads_the_chosen_block_s_columns() {
+        let (block, bound) = (3, 5);
+        let interleaved = t(4, block * bound);
+        let laid = by_column(4, block * bound, 2, 0);
+        for b in [interleaved, laid] {
+            for (j0, cols) in [(0, 3), (1, 2), (2, 1), (0, 1)] {
+                let gather = b_gather(0, 2, j0, cols, &b, false);
+                let mut gather_l1 = gather.clone();
+                if b.col_tiles != 0 {
+                    gather_l1[3][4] |= REF_L1_BY_COLUMN;
+                }
+                for r in [0u32, 5, 17, 31] {
+                    for v in 0..bound {
+                        let mut ids = vec![bound - 1; 32];
+                        ids[r as usize] = v;
+                        let rec = indexed(&gather_l1, r, block, bound, GATHER_INDEXED_COLUMNS);
+                        let mut moved = gather_l1.clone();
+                        moved[0][6] = v * block + j0;
+                        assert_eq!(
+                            reads_with(&rec, &ids),
+                            expanded_reads(&moved),
+                            "{b:?}: columns {j0}+{cols}, index {r} = {v}"
+                        );
+                        assert!(!reads_with(&rec, &ids).unwrap().is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rows: the reads of a [`GATHER`] whose `B` starts `v block` tile rows down.
+    #[test]
+    fn an_indexed_gather_reads_the_chosen_block_s_rows() {
+        let (block, bound, ct) = (4, 6, 3);
+        for (k_first, kt) in [(0, 4), (1, 3), (2, 2), (3, 1)] {
+            for b in [t(2, ct), by_column(3, ct, block * bound, 0)] {
+                let mut b = b;
+                b.first = k_first * ct;
+                let gather = b_gather(0, kt, 1, 2, &b, false);
+                for v in 0..bound {
+                    let mut ids = vec![0; 32];
+                    ids[9] = v;
+                    let rec = indexed(&gather, 9, block, bound, GATHER_INDEXED_ROWS);
+                    let mut moved_b = b;
+                    moved_b.first = (v * block + k_first) * ct;
+                    let moved = b_gather(0, kt, 1, 2, &moved_b, false);
+                    assert_eq!(
+                        reads_with(&rec, &ids),
+                        expanded_reads(&moved),
+                        "{b:?}: K from {k_first} for {kt}, index {v}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The host's expansion has no L1: it reads the index as 0, so it checks the geometry.
+    #[test]
+    fn the_host_reads_an_indexed_gather_s_index_as_zero() {
+        let gather = b_gather(0, 2, 1, 2, &t(2, 12), false);
+        let rec = indexed(&gather, 3, 4, 3, GATHER_INDEXED_COLUMNS);
+        let mut first = gather.clone();
+        first[0][6] = 1;
+        let mut host = Vec::new();
+        expand(&rec, |e| {
+            host.push(e);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(Ok(host), expanded_reads(&first));
+    }
+
+    /// Every refusal before any read: an index at or past `bound` (a negative one is a large
+    /// `u32`), a record past its block or its moved block past `B`, a transposed, resident or
+    /// prefetched `B`, an unknown mode, stray words, a zero block or bound.
+    #[test]
+    fn an_indexed_gather_refuses_what_it_should_before_any_read() {
+        use super::super::error::{DOMAIN, LENGTH, RANGE};
+        let (block, bound) = (3, 4);
+        let b = t(2, block * bound);
+        let gather = b_gather(0, 2, 0, 3, &b, false);
+        let ok = indexed(&gather, 2, block, bound, GATHER_INDEXED_COLUMNS);
+        let with = |v: u32| {
+            let mut ids = vec![0; 32];
+            ids[2] = v;
+            ids
+        };
+        let refused = |rec: &[[u32; 8]], ids: &[u32]| {
+            let mut n = 0;
+            let r = expand_reads(rec, l1_of(ids), |_| {
+                n += 1;
+                Ok(())
+            });
+            assert_eq!(n, 0, "nothing read before the refusal");
+            r.unwrap_err()
+        };
+        assert!(reads_with(&ok, &with(bound - 1)).is_ok());
+        assert_eq!(refused(&ok, &with(bound)), DOMAIN);
+        assert_eq!(refused(&ok, &with(u32::MAX)), DOMAIN);
+        assert_eq!(refused(&ok, &with(-5i32 as u32)), DOMAIN);
+        // Past the block: columns 1..4 of a 3-column block; and a block moved past `B`'s columns.
+        let over = indexed(&b_gather(0, 2, 1, 3, &b, false), 2, block, bound, 0);
+        assert_eq!(refused(&over, &with(0)), RANGE);
+        let short = indexed(&b_gather(0, 2, 0, 3, &t(2, 8), false), 2, block, bound, 0);
+        assert!(reads_with(&short, &with(1)).is_ok());
+        assert_eq!(refused(&short, &with(2)), RANGE);
+        // Rows past the block: `K` of 2 from row 2 of a 3-row block.
+        let mut deep = b;
+        deep.first = 2 * deep.ct;
+        let rows = indexed(&b_gather(0, 2, 0, 1, &deep, false), 2, block, bound, 1);
+        assert_eq!(refused(&rows, &with(0)), RANGE);
+        // `B` transposed, resident or prefetched.
+        for flag in [2, GATHER_B_RESIDENT, GATHER_PREFETCH] {
+            let rec = indexed(&b_gather(flag, 2, 0, 3, &b, false), 2, block, bound, 0);
+            assert_eq!(refused(&rec, &with(0)), RANGE, "flag {flag:#x}");
+        }
+        let mut odd = ok.clone();
+        odd[5][4] = 2;
+        assert_eq!(refused(&odd, &with(0)), RANGE);
+        for w in 5..8 {
+            let mut stray = ok.clone();
+            stray[5][w] = 1;
+            assert_eq!(refused(&stray, &with(0)), RANGE, "word {w}");
+        }
+        let mut far = ok.clone();
+        far[5][1] = 32;
+        assert_eq!(refused(&far, &with(0)), RANGE);
+        for (w, v) in [(2, 0), (3, 0), (2, MAX_EXTENT + 1)] {
+            let mut zero = ok.clone();
+            zero[5][w] = v;
+            assert_eq!(refused(&zero, &with(0)), LENGTH, "word {w} = {v}");
+        }
+        assert_eq!(len(GATHER_INDEXED), 6);
+        assert_eq!(direction(GATHER_INDEXED), Some(Direction::Read));
+        // Unresolved, the sink's expansion refuses it: its caller resolves it first.
+        struct Nothing;
+        impl Sink for Nothing {
+            fn entry(&mut self, _: [u32; 8]) -> Result<(), u32> {
+                panic!("nothing is read")
+            }
+        }
+        assert_eq!(
+            expand_reads_into(&ok, l1_of(&with(0)), &mut Nothing),
+            Err(super::super::error::OP)
+        );
+        assert_eq!(
+            expand_writes(&ok, |_| 0, |_| Ok(())),
+            Err(super::super::error::DIRECTION)
+        );
     }
 }

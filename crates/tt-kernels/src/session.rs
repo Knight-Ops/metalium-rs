@@ -4409,6 +4409,90 @@ impl<T: Transport> Session<T> {
         r
     }
 
+    /// A development probe of `record::GATHER_INDEXED` alone (`docs/plans/sparse-moe.md` phase 2),
+    /// the mover's part of a routed product without its kernel: one unit reads `ids`' tile into a
+    /// slot at the top of `DATA`, then one `GATHER_INDEXED` reads `b`'s first tile of block
+    /// `ids[row, r]` (columns or rows, `mode`, blocks of `block` tiles) into the slot below. An id
+    /// at or past `b`'s blocks stops the mover with `DOMAIN` before it reads, which
+    /// [`Session::sync`] reports, the routed product's kernel not left waiting for it.
+    #[doc(hidden)]
+    pub fn probe_gather_indexed(
+        &mut self,
+        b: &DramTensor,
+        ids: &DramTensor,
+        [row, r]: [usize; 2],
+        block: usize,
+        mode: tensor::Routed,
+    ) -> Result<(), TensorError> {
+        use tt_isa::dm::{record, TILE_SLOT};
+        let [br, bc] = b.grid();
+        let bound = match mode {
+            tensor::Routed::Columns => bc / block.max(1),
+            tensor::Routed::Rows => br / block.max(1),
+        };
+        if self.capture.is_some() || block == 0 || bound == 0 || r >= 32 || row >= ids.rows {
+            return Err(TensorError::Shape(format!(
+                "probe_gather_indexed: row {row}, index {r}, blocks of {block} tiles"
+            )));
+        }
+        ids.expect("probe_gather_indexed's ids", tensor::Elem::I32)?;
+        let idx_slot = tt_isa::l1::DATA.end - TILE_SLOT;
+        let b_at = idx_slot - TILE_SLOT;
+        let format = record::gather_b_format(b.format().l1()).ok_or_else(|| {
+            TensorError::Shape(format!(
+                "probe_gather_indexed: no gather reads {:?}",
+                b.format()
+            ))
+        })?;
+        let (ri, rb) = (ids.tensor_ref().encode(), b.tensor_ref().encode());
+        let q = row % 32;
+        let idx_at = idx_slot as u32 + ((q / 16 * 512 + q % 16 * 16) * 4) as u32;
+        let mut entries = vec![
+            [
+                record::READ_RUN,
+                ((row / 32) * ids.grid()[1]) as u32,
+                1,
+                idx_slot as u32,
+                0,
+                ids.grid()[1] as u32,
+                0,
+                0,
+            ],
+            ri[0],
+            ri[1],
+            [
+                record::GATHER_INDEXED,
+                record::GATHER_A_RESIDENT | 1 << 8 | format,
+                b_at as u32,
+                b_at as u32,
+                0,
+                1,
+                0,
+                1,
+            ],
+        ];
+        entries.extend(ri);
+        entries.extend(rb);
+        entries.push([
+            idx_at,
+            r as u32,
+            block as u32,
+            bound as u32,
+            match mode {
+                tensor::Routed::Columns => record::GATHER_INDEXED_COLUMNS,
+                tensor::Routed::Rows => record::GATHER_INDEXED_ROWS,
+            },
+            0,
+            0,
+            0,
+        ]);
+        let job = vec![Step::List {
+            what: "probe gather indexed",
+            entries,
+        }];
+        self.submit_jobs_on(vec![job], 1, RESET_BUDGET)
+    }
+
     /// A development probe (`docs/completed-plans/decode-to-bandwidth.md` Phase 0, the read ceiling): every
     /// tile of `t` read once into L1 on the first `units` units, as one op with its barrier, so it
     /// can be captured and replayed and its time is the card's. `order` deals the tiles as
@@ -9408,6 +9492,109 @@ impl<T: Transport> Session<T> {
             true => tensor::Pad::Undefined,
             false => need.produces(&[a, b]),
         });
+        Ok(out)
+    }
+
+    /// A routed product: `a` (`[1, K]` or `[1, k block 32]`) against the blocks of `b` (a whole
+    /// matrix of `block`-tile column or row blocks, `mode`) that `ids` names on the card, row
+    /// `row`, its first `k` (`tensor::matmul_routed`, `tt_isa::dm::record::GATHER_INDEXED`;
+    /// `docs/plans/sparse-moe.md`): a mixture-of-experts layer's `gate` or `up` (`[1, k block 32]`,
+    /// block `r` from `b`'s block `ids[r]`) or its `down` (`[1, N]`, `a`'s block `r` against `b`'s
+    /// block `ids[r]`), reading only the chosen blocks' weights. Each output tile's `K` chain is
+    /// the plain product's over those blocks, ascending through FP32 partials, so it is the dense
+    /// product's where the unchosen blocks add exact zeros. An index at or past `b`'s blocks stops
+    /// the mover (`DOMAIN`) before it reads. `a`'s row is packed first (`tensor::pack_row`); each
+    /// job reads the indices' tile into a slot kept out of the arena while it is planned.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_routed(
+        &mut self,
+        a: &DramTensor,
+        b: &DramTensor,
+        ids: &DramTensor,
+        [row, k]: [usize; 2],
+        block: usize,
+        mode: tensor::Routed,
+        fidelity: Fidelity,
+        out_elem: tensor::Elem,
+    ) -> Result<DramTensor, TensorError> {
+        let out = match out_elem {
+            tensor::Elem::F32 => crate::matmul::Out::Fp32,
+            tensor::Elem::BF16 => tensor::bf16_result(),
+            other => {
+                return Err(TensorError::Elem {
+                    op: "a routed matmul's result".into(),
+                    got: other,
+                    wants: tensor::Elem::F32,
+                })
+            }
+        };
+        let route = SrcRoute::edges(a.format(), b.format()).ok_or_else(|| {
+            TensorError::Shape(format!(
+                "a routed product of {:?} and {:?} operands: no gather reads them",
+                a.format(),
+                b.format()
+            ))
+        })?;
+        let fidelity = match fidelity {
+            Fidelity::HiFi4 if self.derived_fidelity => route.full_precision(),
+            other => other,
+        };
+        if !matches!(
+            route.packed_a(),
+            None | Some(tt_isa::format::TileFormat::BF16)
+        ) {
+            return Err(TensorError::Shape(format!(
+                "a routed product's `A` is packed as a row: FP32 or BF16, not {:?}",
+                a.format()
+            )));
+        }
+        let (kt, nt) = match mode {
+            tensor::Routed::Columns => (a.cols.div_ceil(32), k * block),
+            tensor::Routed::Rows => (k * block, b.cols.div_ceil(32)),
+        };
+        let units = self
+            .spread_for_product(nt * kt)
+            .min(if route.packed_b().is_some() {
+                self.thin_stream_count_bf16
+            } else {
+                self.thin_stream_count
+            });
+        let units = units.max(1);
+        let packed = self
+            .dram_state()
+            .and_then(|d| tensor::pack_row(&mut d.alloc, a, units))
+            .and_then(|work| self.execute_on(work, units, RESET_BUDGET))?;
+        // The indices' slot: the arena's last tile slot, out of every layout the jobs plan.
+        let end = crate::l1::arena().end;
+        let slot = (end - tt_isa::dm::TILE_SLOT) & !(tt_isa::dram::ALIGN - 1);
+        let arena_was = crate::l1::set_arena_end(slot);
+        let ring_was = (crate::l1::ring_end() > slot).then(|| crate::l1::set_ring_end(Some(slot)));
+        let work = self.dram_state().and_then(|d| {
+            tensor::matmul_routed(
+                &mut d.alloc,
+                a,
+                packed.tensor_ref(),
+                b,
+                ids,
+                [row, k],
+                block,
+                mode,
+                route,
+                fidelity,
+                units,
+                slot,
+                out,
+            )
+        });
+        crate::l1::set_arena_end(arena_was);
+        if let Some(was) = ring_was {
+            crate::l1::set_ring_end(was);
+        }
+        crate::l1::note_planned_top(end);
+        let result = work.and_then(|work| self.execute_on(work, units, RESET_BUDGET));
+        self.free(packed)?;
+        let out = result?;
+        out.set_pad(tensor::Pad::Undefined);
         Ok(out)
     }
 

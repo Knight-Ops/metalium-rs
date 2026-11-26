@@ -160,7 +160,10 @@ fn accesses(entries: &[[u32; 8]], units: &[(u8, u8)], out: &mut Vec<Access>) {
                 out.push(Access::Unknown);
                 return;
             };
-            if matches!(head[0], record::SELECT_ROWS | record::SCATTER_ROWS) {
+            if matches!(
+                head[0],
+                record::SELECT_ROWS | record::SCATTER_ROWS | record::GATHER_INDEXED
+            ) {
                 indexed(rec, out);
             } else if head[0] != record::POKE_RUN
                 && record::expand(rec, |w| {
@@ -180,9 +183,14 @@ fn accesses(entries: &[[u32; 8]], units: &[(u8, u8)], out: &mut Vec<Access>) {
 
 /// A record whose rows come from indices in L1: every row its index could name, as one range a
 /// channel (from its lowest byte to its highest). A row's bytes lie between its tile row's first
-/// and last rows', so those two a tile row are enough to find each channel's extent.
+/// and last rows', so those two a tile row are enough to find each channel's extent. A
+/// `GATHER_INDEXED`'s blocks of `B` lie in order along each channel, so its first and last index's
+/// reads bound every one's.
 fn indexed(rec: &[[u32; 8]], out: &mut Vec<Access>) {
-    let bound = rec[0][3].max(1);
+    let bound = match rec[0][0] {
+        record::GATHER_INDEXED => rec.get(5).map_or(1, |w| w[3]).max(1),
+        _ => rec[0][3].max(1),
+    };
     let mut extent: BTreeMap<u8, (u64, u64, bool)> = BTreeMap::new();
     let mut ok = true;
     let rows = (0..bound.div_ceil(32)).flat_map(|r| [32 * r, (32 * r + 31).min(bound - 1)]);
@@ -198,7 +206,7 @@ fn indexed(rec: &[[u32; 8]], out: &mut Vec<Access>) {
             }
             Ok(())
         };
-        let r = if rec[0][0] == record::SELECT_ROWS {
+        let r = if matches!(rec[0][0], record::SELECT_ROWS | record::GATHER_INDEXED) {
             record::expand_reads(rec, |_| v, &mut emit)
         } else {
             record::expand_writes(rec, |_| v, &mut emit)

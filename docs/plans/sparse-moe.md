@@ -88,17 +88,32 @@ the `GATHER` with `B` moved by `v` blocks:
   the record's `K` tiles must lie in one block.
 
 Everything else is the `GATHER`'s: its checks, its reads (by column or interleaved, a span or tile by tile), its L1
-slots. The host's `expand` reads every index as 0 (geometry), `expand_reads` the L1 reader. Safe read mode only: a
-fast image refuses it as it refuses `SELECT_ROWS`' indices it cannot validate (`encoded` out of scope). Not with
-`GATHER_PREFETCH` (refused); `GATHER_STREAM` as a `GATHER`'s.
+slots. The host's `expand` reads every index as 0 (geometry), `expand_reads` the L1 reader. Both read modes: records
+are never host-encoded (only plain reads outside records are, `DataMover::upload_form`), so a fast image expands it
+on the card as a safe one does. Not with `GATHER_PREFETCH`, a transposed or a resident `B` (refused).
 
-- [ ] 2a. The encoding, its expansion and unit tests: the reads equal a `GATHER` of the moved `B`; refusals (index
-  at and past `bound`, negative, a block overrun, a transposed `B` in rows mode, a prefetch).
-- [ ] 2b. The mover: wait for the index's read and publish it before the record (as `SELECT_ROWS`), the stream cap
-  as a `GATHER`'s. B's room re-measured in every feature set; firmware clippy with and without `profile`.
-- [ ] 2c. ttsim gate with a negative control (an id at `bound` refused, nothing read) before any silicon run;
-  `step172`/`step173` in both read modes.
-- [ ] 2d. Silicon on card 1 (after 2c).
+**As built** (2026-11-26): `record::indexed_gather` resolves the record into the `GATHER` its index makes, outside the
+shared expansion (`expand_for`), whose code -- every model's gathers -- is unchanged: the host's `expand` and
+`expand_reads` resolve it first, and the B mover resolves it in its own copy of the record after waiting for and
+publishing the index (`run_record`, as `SELECT_ROWS`). B's image: +808 bytes safe, +788 in profile+encoded-guard
+(3,168 left); `run_record` keeps the expansion inlined (10,660 bytes against 10,800). Two cheaper forms lost:
+resolving inside `expand_for` by a recursive call (+832 bytes, but the expansion was outlined from `run_record`: the
+layout every model's gathers run in moved) and by a local copy there (+2.5 KB: the compiler outlined `pad`). The
+barrier analysis takes it as an indexed record (every block its index could name, `barriers::indexed`).
+
+- [x] 2a. The encoding, its expansion and unit tests: the reads equal a `GATHER` of the moved `B` (columns and rows,
+  interleaved and by column, every index, rows 0-31 of the index tile); refusals before any read (index at and past
+  `bound`, negative, a block overrun, a moved block past `B`, transposed/resident/prefetched `B`, a stray word, an
+  unknown mode, a zero block); unresolved, the sink's expansion refuses it (`OP`).
+- [x] 2b. The mover: waits for the index's read and publishes it, then resolves the record in place (the stream cap
+  then a `GATHER`'s). B's room re-measured in every feature set (above); firmware clippy in safe, profile, fast-reads,
+  encoded-guard and encoded-guard+profile.
+- [x] 2c. ttsim gate (`step280_routed_matmul`) with a negative control (an id at the block count, `u32::MAX`, or
+  `0x8000_0000`: `DOMAIN`, code 11) on the mover's part alone (`Session::probe_gather_indexed`: in a product its kernel
+  would wait for the refused reads, and on ttsim the tile wedges), before any silicon run; `step172`/`step173`/`step280`
+  in safe, fast-reads and fast-reads+encoded-guard.
+- [x] 2d. Silicon on card 1: `step280` 3/3 and `step279` 4/4 (`1795704795`); `step12_mnist`'s single-card tests 7/7
+  (`1795704816`).
 
 ## Phase 3: the routed form
 
@@ -111,8 +126,14 @@ fast image refuses it as it refuses `SELECT_ROWS`' indices it cannot validate (`
   zero-weighted expert adds exact zeros, so the routed and dense forms agree bit for bit when their `K` chunks of
   `down` fall on expert blocks: the dense `down` takes the same chunking.
 
-- [ ] 3a. Session/burn-tt: the routed product (`burn_tt::matmul_routed(a, b, ids, block, Columns|Rows)`), host gate
-  of its records against the dense product's on the chosen blocks.
+- [x] 3a. `Session::matmul_routed` (`tensor::matmul_routed`): `A` packed as a row, the plain product over `B`'s
+  first `k` blocks (column runs cut at the blocks, `K` whole or streamed; rows: `K` streamed in chunks that divide a
+  block), each `GATHER` then a `GATHER_INDEXED` of its block, each job first reading the ids' tile row into the
+  arena's last tile slot, kept out of every layout while the jobs are planned (`l1::set_arena_end`) and noted as
+  planned (so no read ahead lands on it). Gate `step280`: bit for bit the dense product (columns: the chosen
+  blocks; rows: the dense row with zeros elsewhere), FP32/BF16/BFP8/BFP4, interleaved and by column, HiFi4 and Lo,
+  ids rows 0/5/17; watched failing (the index's shift dropped: both fail). So a `K` streamed in chunks through L1
+  halves is the whole chain's bits, and a zero block's terms are exact. burn-tt's side is with 3b.
 - [ ] 3b. Inkling: whole-matrix expert storage, the routed form, dense and routed sharing one storage.
 - [ ] 3c. Card 1: routed bit for bit against dense (`step278_inkling`), eager, then traced.
 

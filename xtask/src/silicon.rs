@@ -400,6 +400,8 @@ pub const SMOKE: &[&str] = &[
     "step271_wide_expand::",
     // A row's top-k indices as one native op, a MoE router's choice (sparse-moe.md phase 1).
     "step279_topk::",
+    // A routed product: the blocks of a weight the top-k ids name, read by `GATHER_INDEXED` (sparse-moe.md).
+    "step280_routed_matmul::",
     "step167_smollm2::smollm2_in_f32",
     "step168_smollm2_mixed_precision::",
     // ADR 0006, roadmap W1: the performance contract's model gate on its first two prompts
