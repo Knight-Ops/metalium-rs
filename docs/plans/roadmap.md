@@ -312,7 +312,9 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
 - [ ] **D2, the shipped read mode** (W9), judged on the 1.7B and on Qwen3.5-4B.
 - [ ] **D3, the per-op floor's control split, and edge credits at batch 32 and on Qwen3.5-4B** (W9 F16; H4's revisit).
 - [ ] **G0, the L2 graph from the plan capture** (off-roadmap scaffolding for W2's L2 boxes; performance-neutral).
-- [ ] **G1, multicast channels and L1-sharded activations between products** (W2's L2 boxes).
+- [ ] **G1, multicast channels and L1-sharded activations between products** (W2's L2 boxes). 2026-11-26: a strip
+  in one NC entry built (the multicast +50%, products +0-1%); rows off the gap and W2's (2) bounded out; the `A`
+  senders' gathers bind (+9% / +17% without them). `[7,8,7]` multicast 80.7 / 86.1 TFLOPS, the best HiFi2 H1.
 - [ ] **G2, epilogues bounded a model family, a shared body and an epilogue tail** (H10's revisit; W8).
 
 ## Models: what is left beyond W5

@@ -50,7 +50,7 @@ pub fn pipeline<T: Transport>(
             println!(
                 "MEASURE pipeline {what} {name}: {} batches, work {:.0} us, head {:.0}, ring \
                  {:.0}, issue {:.0}, land {:.0}, starve {:.0}, kernel {:.0}, out_wait {:.0}, \
-                 tail {:.0}, pipe {:.0}, ideal {:.0}",
+                 tail {:.0}, pipe {:.0}, ideal {:.0}, packing tail {:.0}",
                 p.batches as f64 / n,
                 us(p.work) / n,
                 us(p.head) / n,
@@ -63,6 +63,7 @@ pub fn pipeline<T: Transport>(
                 us(p.tail) / n,
                 us(p.pipe) / n,
                 us(p.ideal) / n,
+                us(p.packing_tail) / n,
             );
             println!(
                 "MEASURE pipeline {what} {name} B: sent {:.1}, gather {:.0} us, transfer ring {:.0}, \

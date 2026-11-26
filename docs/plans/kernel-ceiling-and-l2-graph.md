@@ -264,9 +264,12 @@ G0 can start after K0; G1 waits for K1 and K2.
 - [x] **Deep `kq` at large blocks under multicast:** `[7,8,7]` **80.5 / 85.1 TFLOPS** (H1, 10x12), the best HiFi2
   product (unicast 71.1); LoFi still loses (98.0).
   ([log](../learnings/performance-log.md#g1-the-multicasts-own-rate-and-deep-kq-blocks-at-large-sides-2026-11-26-card-0))
-- [ ] **Next, the sender's levers** (owner's call): a strip's pieces as one NC entry (the per-request decode); rows
-  that do not straddle the non-Tensix columns (or `A` down columns); the gather of `c + 1` beside the multicast of `c`
-  (W2's (2)).
+- [x] **The sender's levers, in the owner's order** (2026-11-26,
+  [log](../learnings/performance-log.md#g1-levers-1-3-one-entry-a-strip-rows-and-the-gather-ahead-bounded-out-2026-11-26-card-0)):
+  (1) a strip a rectangle in one NC entry, built: the multicast 38.4 / 19.1 GB/s a receiver (column / row), products
+  +0-1%; (2) rows off the gap and (3) W2's (2) bounded under 1% and not built (failed-approaches).
+- [ ] **What binds:** the `A` senders' gathers (~12 us a strip, ~260 cycles a tile read); without them `[7,8,7]`
+  +9% / +17%. Fewer tile reads a strip, or the strip over more senders (owner's call).
 - [ ] One sender a rectangle (`tile_op::multicast::push`); an L1-sharded edge where a producer's output layout is its
   consumer's `A` strip. The short-chunk products first (`A` re-read 23-59x).
 - Prerequisites: the senders' supply raised (K0: LoFi multicast loses because the kernel outruns the senders' strips;

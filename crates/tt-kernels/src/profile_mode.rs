@@ -1058,6 +1058,10 @@ pub struct PipeStats {
     pub nc: NcStats,
     /// The roles' totals over the op's runs on the unit ([`RoleTotals`]).
     pub roles: RoleTotals,
+    /// Each batch's T0 pop to its T2 push, summed: how long a batch's input half outlives its
+    /// consumption while its outputs pack (roadmap W2's (2): a gather guarded by the half's
+    /// consumption, not its packing, would start this much earlier).
+    pub packing_tail: u64,
 }
 
 impl PipeStats {
@@ -1096,6 +1100,7 @@ impl PipeStats {
             s.credit_wait += b.credit_wait;
             s.credit += b.credit;
             s.roles.add(&b.roles);
+            s.packing_tail += b.t2[2].saturating_sub(b.t0[2]);
             if i > 0 {
                 ideal += len(b.read()).max(len(batches[i - 1].kernel()));
             }
@@ -1141,6 +1146,7 @@ impl PipeStats {
         self.credit += o.credit;
         self.nc.add(&o.nc);
         self.roles.add(&o.roles);
+        self.packing_tail += o.packing_tail;
     }
 }
 
@@ -4245,6 +4251,8 @@ mod tests {
                 pipe: 384 - 108,
                 // 62 for batch 0's reads, then max(66, 64), then batch 1's kernel.
                 ideal: 62 + 66 + 64,
+                // Each batch packed 32 after T0 popped it (224 -> 256, 352 -> 384).
+                packing_tail: 32 + 32,
                 ..PipeStats::default()
             }
         );

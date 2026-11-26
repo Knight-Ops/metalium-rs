@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [G1 levers 1-3: one entry a strip; rows and the gather-ahead bounded out](#g1-levers-1-3-one-entry-a-strip-rows-and-the-gather-ahead-bounded-out-2026-11-26-card-0) | 2026-11-26 | a strip a rectangle in one NC entry: a column's multicast 24.9 -> 38.4 GB/s a receiver, a row's 12.8 -> 19.1, products +0-1% (`[7,8,7]` 80.7 / 86.1): the sender's NC was off the critical path. Rows that do not straddle the gap and W2's (2) bounded under 1% (the packing tail ~4 us of a 530 us pipe). The `A` senders' gathers bind (~12 us a strip; without them +9% / +17%) |
 | [G1: the multicast's own rate, and deep-`kq` blocks at large sides](#g1-the-multicasts-own-rate-and-deep-kq-blocks-at-large-sides-2026-11-26-card-0) | 2026-11-26 | NC pays ~0.47 us a request (16 KiB at most): one stream ~34 GB/s; a column's multicast 25 GB/s a receiver, a row's 13.7 (two rectangles around the non-Tensix columns). Multicast at `[7,8,7]` **80.5 / 85.1 TFLOPS** (H1, 10x12), the best HiFi2 product yet (unicast 71.1, `[7,4,9]` multicast 76.0); LoFi still loses (98.0 unicast) |
 | [G1 step 0: single-sender multicast at deep-`kq` blocks](#g1-step-0-single-sender-multicast-at-deep-kq-blocks-2026-11-26-card-0) | 2026-11-26 | H1 on 10x12 `[4,16,4]` **48.6 / 52.6 TFLOPS**, `[2,16,8]` 43.9 / 57.1, against `[7,4,9]`'s 76.0 / 91.6: a deep `kq` does not rescue the senders. The kernel runs 26% of a unit's pipe; a strip (64 tiles) takes its sender ~8 us to gather and ~6.6 us to multicast, in series, against ~9 us of its row's kernel; without any sender's reads 62 |
 | [Deep-`kq` blocks in the measured choice; an unresolved time no longer wins](#deep-kq-blocks-in-the-measured-choice-an-unresolved-time-no-longer-wins-2026-11-26-card-0) | 2026-11-26 | `[8,8,6]`, `[6,8,8]`, `[7,8,7]`, `[8,8,5]` (A pulled) added: `[2048,8192]@[8192,2048]` LoFi 804-822 -> 735 us (-9-11%); the 1.7B's prefill at a 2,048-position cache 43.95 -> 43.45 ms at 256 tokens, 196.43 -> 193.96 at 1,000 (-1.2%, -1.3%; ~0.6-0.8% net of restored programs), decode unchanged. A candidate timed "0.0 us" had won `qkv` at 256 rows (+2.3%): fixed |
@@ -466,6 +467,37 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## G1 levers 1-3: one entry a strip; rows and the gather-ahead bounded out (2026-11-26, card 0)
+
+The owner's order after G1's measurements: (1) a strip in one NC entry, (2) rows that do not straddle the non-Tensix
+columns, (3) the sender's gather of chunk `c + 1` before its wait for chunk `c`'s strips (roadmap W2's (2)).
+
+**1, built (`d54f486`).** A `WRITE_L1_MCAST` moves up to `dm::MCAST_LEN_MAX` (16 requests), decoded and checked once,
+its requests issued back to back; the multicast transform sends a strip a rectangle as one entry. Rate probe
+(`1795722614`, `1795722828`): a column's multicast 24.9 -> **38.4 GB/s** a receiver (a link's ~43), a row's 12.8 ->
+19.1, one unit 34.3 -> 33.8 (one request's worth either way). H1 products on 10x12 (`1795722698`, `1795722717`):
+`[7,8,7]` 80.5 / 85.1 -> **80.7 / 86.1 TFLOPS**; `[7,4,9]` 78.9 / 82.0. Kept: bit for bit (step274 on ttsim and card 0),
+nine times fewer NC entries a strip, NC +256 bytes; but the products moved 0-1%.
+
+**Why, by the meter** (`[7,8,7]` on `[2048,2048]@[2048,4096]`, LoFi, `1795722957`): the slowest sender's B gathers its
+16 strips in 192 us (~12 us a strip, ~260 cycles a tile read) and then waits 219 us for the other operand's strips; its
+NC waits 337 us on that gather and multicasts in 77. Readers wait 277 of 418 us on credits; the kernel runs 40%. A
+sender's NC already multicast strip `c` while its B gathered `c + 1` (the transfer stream is two deep).
+
+**2, bounded out:** rows that do not straddle the gap would shorten only the multicast, which is off the critical
+path; under 1%. Not built.
+
+**3, killed at its first step** (its plan's rule, fixed 2026-11-15: predict the tail times the slowest sender's
+batches, build only above 3%). `PipeStats::packing_tail`, each batch's T0 pop to its T2 push (run `1795723101`): ~4
+us over the slowest sender's 16 batches, of a 530 us pipe: **0.75%**. The guard on "packed" costs almost nothing; what
+stops a gather ahead is that chunk `c - 1`'s half is still the kernel's until about when the wait for `c` ends, and a
+third half (~236 KB at `[7,8,7]`) does not fit beside both FP32 sets.
+
+**What binds instead:** the `A` senders' gathers. Without their GDDR reads `[7,8,7]` reaches 88.0 / 101.1 TFLOPS
+(+9% / +17%), without every sender's 92.5 / 104.8. Their cost is B's per-tile entry (~260 cycles), which `fast-reads`
+does not reach; the levers left are fewer tile reads a strip (a strip's row contiguous on a channel) or the strip split
+over more senders (two a row lost at `[7,4,9]`-era blocks, when the senders' reads were not the bound).
 
 ## G1: the multicast's own rate, and deep-`kq` blocks at large sides (2026-11-26, card 0)
 
