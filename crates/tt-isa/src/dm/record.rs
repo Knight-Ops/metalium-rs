@@ -482,7 +482,7 @@ pub const SCATTER_ROWS: u32 = 0x1A;
 /// - [`GATHER_INDEXED_ROWS`]: `B`'s first tile (its reference's `first`) moves down `v block`
 ///   tile rows. The record's `K` tiles lie in one block (`first / ct + kt <= block`).
 ///
-/// A mixture-of-experts layer's routed products (`docs/plans/sparse-moe.md`): `[1, hidden] @
+/// A mixture-of-experts layer's routed products (`docs/completed-plans/sparse-moe.md`): `[1, hidden] @
 /// [hidden, experts ff]`'s column blocks, or `[experts ff, hidden]`'s row blocks, at the experts a
 /// top-k on the card chose. Everything else is the [`GATHER`]'s: its flags, checks, reads and L1
 /// slots. `B` is read untransposed, from GDDR, and not by a prefetch (its reads are issued here,

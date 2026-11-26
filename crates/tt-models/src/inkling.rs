@@ -42,7 +42,7 @@
 //! reads the routed experts from the bank (the oracle); on the card a layer's experts are three
 //! whole matrices stored in a block floating-point format ([`Inkling::with_dense_experts`]), of
 //! which each token's products read only its routed experts' blocks, chosen on the card
-//! (`burn_tt::top_k_ids`, `burn_tt::matmul_routed`; `docs/plans/sparse-moe.md`): bit for bit the
+//! (`burn_tt::top_k_ids`, `burn_tt::matmul_routed`; `docs/completed-plans/sparse-moe.md`): bit for bit the
 //! dense form, every expert computed and the unrouted ones weighted zero, one arithmetic with the
 //! bank's ([`moe_experts`]).
 //!

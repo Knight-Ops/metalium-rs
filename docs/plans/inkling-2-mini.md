@@ -132,7 +132,7 @@ than the host's 62 GB or the card's 32 GB:
 
 ## The routed MoE (2026-11-26)
 
-The sparse MoE is built ([sparse-moe.md](sparse-moe.md)): the router's top-8 chosen on the card, each token's
+The sparse MoE is built ([sparse-moe.md](../completed-plans/sparse-moe.md)): the router's top-8 chosen on the card, each token's
 expert products reading only its experts' blocks of a layer's whole matrices, bit for bit the dense form.
 **146.3 ms a step** traced (BFP4 experts, `1795710240`), from 312.1; the step on the card 158.6 ms, the MoE 44.1 of it
 (the router 25.9). The table below is the dense form's (2026-11-25); the routed step's is in sparse-moe.md, "Results".

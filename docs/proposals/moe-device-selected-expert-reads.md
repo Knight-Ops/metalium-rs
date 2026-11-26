@@ -1,6 +1,7 @@
 # Device-selected expert reads: a sparse MoE inside a trace
 
-Status: **proposal, unscheduled** (2026-11-25). The next step of the roadmap's generic MoE item, out
+Status: **built** (2026-11-26): [sparse-moe.md](../completed-plans/sparse-moe.md), which records what was built and
+measured. Proposed 2026-11-25: The next step of the roadmap's generic MoE item, out
 of the Inkling 2 Mini lane's scope ([inkling-2-mini.md](../plans/inkling-2-mini.md)): it touches
 `tt_isa::dm::record`, the mover and `Session`, all contended by W2/W3, and B's code room.
 

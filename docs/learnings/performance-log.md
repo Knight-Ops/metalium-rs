@@ -454,7 +454,7 @@ bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
 
 ## Inkling 2 Mini routed: the experts chosen on the card, read alone (2026-11-26, card 1)
 
-[sparse-moe.md](../plans/sparse-moe.md): the router's top `k` ids chosen on the card (`burn_tt::top_k_ids`, one
+[sparse-moe.md](../completed-plans/sparse-moe.md): the router's top `k` ids chosen on the card (`burn_tt::top_k_ids`, one
 op), and each token's expert products reading only those experts' blocks of a layer's whole matrices
 (`burn_tt::matmul_routed`, `record::GATHER_INDEXED`), bit for bit the dense form (`step278_inkling`,
 `1795710623`). Release, card 1 (p150a), every tile, traced (steps attending to 64 positions, chunks of 8), capture

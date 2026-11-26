@@ -1,5 +1,5 @@
 //! The indices of each row's `k` largest elements, in ascending index order, as I32: a
-//! mixture-of-experts router's choice (`docs/plans/sparse-moe.md`, phase 1), and sampling's top-k.
+//! mixture-of-experts router's choice (`docs/completed-plans/sparse-moe.md`, phase 1), and sampling's top-k.
 //!
 //! The order is [`super::select`]'s (argmax's): a total order on `(key, index)` pairs, the key the
 //! value with every NaN the one positive quiet NaN (above `+inf`) and `-0` read as `+0`, and of

@@ -4409,7 +4409,7 @@ impl<T: Transport> Session<T> {
         r
     }
 
-    /// A development probe of `record::GATHER_INDEXED` alone (`docs/plans/sparse-moe.md` phase 2),
+    /// A development probe of `record::GATHER_INDEXED` alone (`docs/completed-plans/sparse-moe.md` phase 2),
     /// the mover's part of a routed product without its kernel: one unit reads `ids`' tile into a
     /// slot at the top of `DATA`, then one `GATHER_INDEXED` reads `b`'s first tile of block
     /// `ids[row, r]` (columns or rows, `mode`, blocks of `block` tiles) into the slot below. An id
@@ -9529,7 +9529,7 @@ impl<T: Transport> Session<T> {
     /// A routed product: `a` (`[1, K]` or `[1, k block 32]`) against the blocks of `b` (a whole
     /// matrix of `block`-tile column or row blocks, `mode`) that `ids` names on the card, row
     /// `row`, its first `k` (`tensor::matmul_routed`, `tt_isa::dm::record::GATHER_INDEXED`;
-    /// `docs/plans/sparse-moe.md`): a mixture-of-experts layer's `gate` or `up` (`[1, k block 32]`,
+    /// `docs/completed-plans/sparse-moe.md`): a mixture-of-experts layer's `gate` or `up` (`[1, k block 32]`,
     /// block `r` from `b`'s block `ids[r]`) or its `down` (`[1, N]`, `a`'s block `r` against `b`'s
     /// block `ids[r]`), reading only the chosen blocks' weights. Each output tile's `K` chain is
     /// the plain product's over those blocks, ascending through FP32 partials, so it is the dense

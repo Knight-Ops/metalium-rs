@@ -1,6 +1,6 @@
 //! A routed product: only the blocks of a weight that indices on the card name are read
 //! (`Session::matmul_routed`, `tensor::matmul_routed`, `tt_isa::dm::record::GATHER_INDEXED`;
-//! `docs/plans/sparse-moe.md` phases 2-3): a mixture-of-experts layer's `gate`/`up` (the chosen
+//! `docs/completed-plans/sparse-moe.md` phases 2-3): a mixture-of-experts layer's `gate`/`up` (the chosen
 //! column blocks of `[K, experts block]`) and its `down` (the chosen row blocks of
 //! `[experts block, N]`), inside the mover, from the router's top-k ids where they lie.
 //!

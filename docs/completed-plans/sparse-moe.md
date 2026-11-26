@@ -1,8 +1,9 @@
 # Sparse MoE: the routed experts only, chosen on the card, inside a trace
 
-Status: **active** (opened 2026-11-26, card 1, branch `inkling-2-mini`). Promoted from the proposal
+Status: **done** (2026-11-26, card 1, branch `inkling-2-mini`; follow-ups in the roadmap's "Mixture of experts,
+generic" item). Promoted from the proposal
 [moe-device-selected-expert-reads.md](../proposals/moe-device-selected-expert-reads.md); the roadmap's
-"Mixture of experts, generic" item. First user: Inkling 2 Mini ([inkling-2-mini.md](inkling-2-mini.md)),
+"Mixture of experts, generic" item. First user: Inkling 2 Mini ([inkling-2-mini.md](../plans/inkling-2-mini.md)),
 whose dense MoE is ~156 ms of a 324 ms step. Generic: Qwen3.6/3.8 need it, and sampling needs the top-k.
 
 Out of scope here (stop and ask): fusers, `attention.rs`, encoded reads (`fast-reads`), two cards, host-side

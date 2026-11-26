@@ -1,4 +1,4 @@
-//! A probe of Inkling's routed MoE in traces (`docs/plans/sparse-moe.md` phase 3): how long the toy
+//! A probe of Inkling's routed MoE in traces (`docs/completed-plans/sparse-moe.md` phase 3): how long the toy
 //! model's traced generator takes to build with prompt chunks of one row, every step routed one token
 //! at a time, with the routed form and with the dense, and what its steps take. Residency planning is
 //! off, as for the model's gates (`step278_inkling::traces_on`); `TT_PROBE_RESIDENCY` leaves it on (its

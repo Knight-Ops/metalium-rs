@@ -4361,7 +4361,7 @@ pub fn set_argmax_row(on: bool) {
 /// `[rows, k]` I32, chosen on the card as one op (`Session::top_k_ids`): argmax's order (any NaN
 /// above every number, `-0` and `+0` equal, of equal values the first), so they are a stable
 /// descending sort's first `k`, sorted. A mixture-of-experts router's choice, which the routed
-/// products read where it is (`docs/plans/sparse-moe.md`), and sampling's top-k over a vocabulary
+/// products read where it is (`docs/completed-plans/sparse-moe.md`), and sampling's top-k over a vocabulary
 /// (partials over units, then levels, then a choice). `None` on another backend or for `k` past
 /// `tt_kernels::sfpu::topk::MAX_K`: the caller composes it (a descending sort's first `k`, sorted).
 ///
@@ -4406,7 +4406,7 @@ pub fn top_k_ids<B: burn_backend::Backend>(
     cast(Tensor::<crate::TtBackend, 2, Int>::from_primitive(ids))
 }
 
-/// A routed product on the card as one op (`Session::matmul_routed`; `docs/plans/sparse-moe.md`):
+/// A routed product on the card as one op (`Session::matmul_routed`; `docs/completed-plans/sparse-moe.md`):
 /// `a` (one row, F32) against the blocks of the whole matrix `b` (`block` tiles each, columns or
 /// rows, `mode`) that row `row` of `ids` (I32) names, its first `k` -- a mixture-of-experts
 /// layer's `gate`/`up` (`[1, k block 32]`) or `down` (`[1, N]`), reading only the chosen experts'

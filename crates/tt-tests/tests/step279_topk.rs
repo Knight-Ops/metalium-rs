@@ -1,5 +1,5 @@
 //! Each row's top-`k` indices as one native op (`Session::top_k_ids`, `tt_kernels::sfpu::topk`,
-//! `burn_tt::top_k_ids`; `docs/plans/sparse-moe.md` phase 1): a mixture-of-experts router's choice,
+//! `burn_tt::top_k_ids`; `docs/completed-plans/sparse-moe.md` phase 1): a mixture-of-experts router's choice,
 //! kept on the card for the routed products, and sampling's top-k.
 //!
 //! The claims, on eight units:

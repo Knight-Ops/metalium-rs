@@ -1837,7 +1837,7 @@ binds the next model this size:
   `lazy_shape()`**: reading `val().dims()` made a 1.85 GB random tensor that the checkpoint's then
   replaced, and its hole fragmented the channels.
 - **Planned L1 residency's planner does not scale to a 17,000-op capture** (host-side, 2026-11-26,
-  `docs/plans/sparse-moe.md`). The toy Inkling's decode capture has ~16,800 tensors; once every op
+  `docs/completed-plans/sparse-moe.md`). The toy Inkling's decode capture has ~16,800 tensors; once every op
   in it could be planned (the router's sort, which takes no residency, replaced by the top-k op),
   `residency::Plan::make_inner` met 11,075 tensor classes needing a 258 KB region against a 98 KB
   budget, and leaves one class out at a time, each time re-running the first fit (`assign`, ~160 ms

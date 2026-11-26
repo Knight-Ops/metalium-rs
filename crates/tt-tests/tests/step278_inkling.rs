@@ -5,7 +5,7 @@
 //! HuggingFace `transformers` (identical top-10, logits within 2.7e-5, the reference's greedy
 //! tokens). On the card a layer's experts are three whole matrices; the router's top-k is chosen on
 //! the card and each token's products read only its experts' blocks (the routed form,
-//! `docs/plans/sparse-moe.md`), bit for bit the dense form (every expert computed, the unrouted ones
+//! `docs/completed-plans/sparse-moe.md`), bit for bit the dense form (every expert computed, the unrouted ones
 //! weighted zero), where the host reads only the routed ones from the bank: the agreement is also
 //! that of the forms of the MoE.
 //!
@@ -110,7 +110,7 @@ fn the_toy_model_traces_as_it_runs_eagerly() {
     });
 }
 
-/// The routed MoE is the dense form bit for bit (`docs/plans/sparse-moe.md` phase 3): each layer's
+/// The routed MoE is the dense form bit for bit (`docs/completed-plans/sparse-moe.md` phase 3): each layer's
 /// experts as whole matrices, a token's products reading only its routed experts' blocks
 /// (`burn_tt::top_k_ids`, `burn_tt::matmul_routed`) against every expert computed and the unrouted
 /// ones weighted zero, for one token and for three (one routed product each), with the experts
@@ -189,7 +189,7 @@ fn the_routed_experts_are_the_dense_form_bit_for_bit() {
 /// without planned L1 residency. Residency never planned this model's captures while its router
 /// sorted (the sort's op takes none), and with the router's top-k on the card its planner meets
 /// ~11,000 tensor classes, ~160 ms a first fit, one left out at a time: minutes a capture, past
-/// every gate's limit (card 1, 2026-11-26; `docs/plans/sparse-moe.md`).
+/// every gate's limit (card 1, 2026-11-26; `docs/completed-plans/sparse-moe.md`).
 fn traces_on(d: burn_tt::TtDevice) {
     burn_tt::set_capture_reuse(d, true).unwrap();
     burn_tt::set_residency(d, 0).unwrap();
@@ -372,7 +372,7 @@ fn the_model_traced_under_the_performance_contract_agrees_with_transformers() {
 }
 
 /// The whole model's routed MoE is its dense form, bit for bit, eagerly and traced
-/// (`docs/plans/sparse-moe.md` phase 3c): the pretrained model with BFP4 experts under the
+/// (`docs/completed-plans/sparse-moe.md` phase 3c): the pretrained model with BFP4 experts under the
 /// performance contract, its fixed-shape schedule (a 12-token prompt as a chunk of 8 and one of 4,
 /// then decode steps) run eagerly with each token's products reading only its routed experts' blocks
 /// and with every expert computed, the same logits at every prediction; and the traced generator's

@@ -161,7 +161,7 @@ A BF16 `A` is now no slower than an FP32 one at any `m`, so native BF16 arithmet
 ### W4. Sampling on the grid
 The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -> 34.1 ms a step (achievements).
 - [ ] **Native top-k / top-p over the grid,** trace-compatible (F7). The current on-card sampler is eager and ~112 ms a token.
-  Top-k ids are built ([sparse-moe.md](sparse-moe.md), 2026-11-26): `Session::top_k_ids`, any width (partials over
+  Top-k ids are built ([sparse-moe.md](../completed-plans/sparse-moe.md), 2026-11-26): `Session::top_k_ids`, any width (partials over
   units, levels, a choice), `k` to 16, the argmax order, trace-compatible; sampling's top-p and the draw are open.
 
 ### W5. An 8B-class model
@@ -273,7 +273,7 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
     `burn_tt::storage` and `Session`: no F32 copy on the card, which fragments GDDR below what the
     traces need beside 27 GB of experts) or two cards.
 - [ ] **Mixture of experts, generic** (Inkling 2 Mini first; Qwen3.6/3.8 need it too).
-  [sparse-moe.md](sparse-moe.md) (2026-11-26, card 1): built and measured --
+  [sparse-moe.md](../completed-plans/sparse-moe.md) (2026-11-26, card 1): built and measured --
   - ~~one top-k op on the grid~~: `Session::top_k_ids` / `burn_tt::top_k_ids`, ids ascending, any width
     (partials, levels, a choice), `k` to 16 (`step279`);
   - ~~device-selected expert reads~~: `record::GATHER_INDEXED` (B +808 bytes; `step280`), and
