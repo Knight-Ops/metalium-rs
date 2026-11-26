@@ -475,8 +475,10 @@ fn credit(me: (u8, u8), at: (u8, u8), addr: u32, value: u32) -> Result<(), u32> 
     Ok(())
 }
 
-/// [`op::WRITE_L1_MCAST`], NC's: once its earlier writes have landed, one multicast of `len` bytes
-/// at `from` to `to` in every tile of `start..=end` through NoC #1, then its acknowledgements
+/// [`op::WRITE_L1_MCAST`], NC's: once its earlier writes have landed, the multicast of `len` bytes
+/// at `from` to `to` in every tile of `start..=end` through NoC #1, as requests of at most
+/// `MAX_REQUEST_BYTES` issued back to back (`dm::MCAST_LEN_MAX` an entry: a strip's whole range is
+/// decoded and checked once, not a request at a time), then their acknowledgements
 /// counted on that NIU's write-ack counter, which nothing else then moves (B never writes through
 /// NoC #1). Refused through NoC #0, whose counter B's barrier release moves, and for a rectangle
 /// holding this tile. One of a run ([`dm::MCAST_RUN_ACKS`]) adds its acknowledgements to the run's
@@ -504,16 +506,32 @@ fn multicast_l1(
     if (start.0..=end.0).contains(&me.0) && (start.1..=end.1).contains(&me.1) {
         return Err(dm::error::RANGE);
     }
-    let regs = registers_to(from, to, len, corners_hi(start, end, Niu::Noc1), w.me1, MCAST_TXN)
-        .map_err(|_| dm::error::ALIGNMENT)?;
+    let hi = corners_hi(start, end, Niu::Noc1);
+    let max = tt_isa::noc::niu::MAX_REQUEST_BYTES;
+    // Every request's registers are checked before the first goes out, so a refusal leaves
+    // nothing half sent.
+    let mut off = 0;
+    while off < len {
+        let piece = (len - off).min(max);
+        registers_to(from + off, to + off, piece, hi, w.me1, MCAST_TXN)
+            .map_err(|_| dm::error::ALIGNMENT)?;
+        off += piece;
+    }
     let acks = (end.0 - start.0 + 1) as u32 * (end.1 - start.1 + 1) as u32;
     let r = mcast_run();
     if r.acks == 0 {
         noc::wait(TXN);
         r.before = noc::wr_acks_on(Niu::Noc1);
     }
-    noc::issue_multicast_on(Niu::Noc1, &regs);
-    r.acks += acks;
+    let mut off = 0;
+    while off < len {
+        let piece = (len - off).min(max);
+        if let Ok(regs) = registers_to(from + off, to + off, piece, hi, w.me1, MCAST_TXN) {
+            noc::issue_multicast_on(Niu::Noc1, &regs);
+            r.acks += acks;
+        }
+        off += piece;
+    }
     if !run {
         settle_multicasts();
     }

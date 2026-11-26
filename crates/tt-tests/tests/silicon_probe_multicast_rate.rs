@@ -29,7 +29,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 
 /// A sender at each end of its row and its column: NC multicasts through NoC #1, which routes
 /// toward lower `x` and `y` on the torus, so receivers on one side of the sender are reached by
-/// wrapping around the ring. The product's form only (16 KiB requests, settled a strip).
+/// wrapping around the ring. The product's form only (a strip an entry, settled a strip).
 #[test]
 #[ignore = "a probe: cargo xtask bench --filter silicon_probe_multicast_rate"]
 fn multicast_rate_by_sender_end() {
@@ -71,7 +71,7 @@ fn multicast_rate_by_sender_end() {
                             sender,
                             &receivers,
                             STRIP,
-                            16384,
+                            STRIP,
                             repeats,
                             ProbeWrites::Multicast { run: true },
                         )
@@ -135,7 +135,12 @@ fn multicast_rate() {
                 receivers.len()
             );
             for (kind, writes) in kinds {
-                for piece in [4096u32, 8192, 16384] {
+                // A whole strip in one entry (`dm::MCAST_LEN_MAX`) for the multicasts.
+                let whole = matches!(writes, ProbeWrites::Multicast { .. });
+                for piece in [4096u32, 8192, 16384, STRIP] {
+                    if piece == STRIP && !whole {
+                        continue;
+                    }
                     let mut us = Vec::new();
                     for _ in 0..SAMPLES {
                         let mut time = |repeats| {

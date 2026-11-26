@@ -4773,7 +4773,10 @@ impl<T: Transport> Session<T> {
                 "sender {sender}, receivers {receivers:?} of {n} units"
             ));
         }
-        let max = tt_isa::noc::niu::MAX_REQUEST_BYTES;
+        let max = match writes {
+            ProbeWrites::Unicast => tt_isa::noc::niu::MAX_REQUEST_BYTES,
+            ProbeWrites::Multicast { .. } => tt_isa::dm::MCAST_LEN_MAX,
+        };
         if piece == 0 || piece > max || piece % 64 != 0 || bytes == 0 || bytes % piece != 0 {
             return refuse(format!(
                 "{bytes} bytes in pieces of {piece} (64-byte multiples to {max})"
@@ -4838,19 +4841,18 @@ impl<T: Transport> Session<T> {
                             // A run's acknowledgements settled at the strip's last request, as a
                             // product's sender settles a strip's (`tile_op::multicast`).
                             let in_run = run && !(last && i + 1 == rects.len());
-                            list.push(match s == e {
-                                true => [op::WRITE_L1, s.0 as u32, s.1 as u32, at, at, piece, 0, 0],
-                                false => [
-                                    op::WRITE_L1_MCAST,
-                                    mcast_corners(s, e),
-                                    0,
-                                    at,
-                                    at,
-                                    piece,
-                                    if in_run { MCAST_RUN_ACKS } else { 0 },
-                                    0,
-                                ],
-                            });
+                            // Every rectangle a multicast, one tile too, as a product's sender
+                            // sends (`tile_op::multicast`).
+                            list.push([
+                                op::WRITE_L1_MCAST,
+                                mcast_corners(s, e),
+                                0,
+                                at,
+                                at,
+                                piece,
+                                if in_run { MCAST_RUN_ACKS } else { 0 },
+                                0,
+                            ]);
                         }
                     }
                 }

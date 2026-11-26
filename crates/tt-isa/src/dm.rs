@@ -221,6 +221,9 @@ pub const TXN_CREDIT_B: u8 = 9;
 pub const TXN_CREDIT_NC: u8 = 10;
 /// Word 6 of an [`op::WRITE_L1_MCAST`]: counted with the run it belongs to, not on its own.
 pub const MCAST_RUN_ACKS: u32 = 1;
+/// The most bytes one [`op::WRITE_L1_MCAST`] moves: NC issues it as requests of at most
+/// `crate::noc::niu::MAX_REQUEST_BYTES` (a multicast product's strip, up to 16 of them).
+pub const MCAST_LEN_MAX: u32 = 16 * crate::noc::niu::MAX_REQUEST_BYTES;
 
 /// [`op::WRITE_L1_MCAST`]'s word 1 for the rectangle `start..=end`.
 pub const fn mcast_corners(start: (u8, u8), end: (u8, u8)) -> u32 {
@@ -535,6 +538,11 @@ pub mod op {
     /// (a count set in other tiles' credit words: `tt_kernels::tile_op::multicast`'s ready
     /// words). The host narrows the rectangle to its session's tiles. NC's only. Only in a list
     /// entry.
+    ///
+    /// `len` may be up to [`super::MCAST_LEN_MAX`]: NC issues it as requests of at most
+    /// `crate::noc::niu::MAX_REQUEST_BYTES`, back to back, each counted with the rest, the range
+    /// checked whole here. A request costs NC ~0.47 us as an entry of its own and far less in the
+    /// loop (`silicon-operating-notes.md`, 2026-11-26), so a strip is one entry a rectangle.
     ///
     /// Word 6 may be [`super::MCAST_RUN_ACKS`]: a multicast so marked that follows another so
     /// marked neither waits for earlier writes nor counts its own acknowledgements before the
@@ -1228,7 +1236,7 @@ impl Entry {
             let (to, from, len) = (w[3], w[4], w[5]);
             let [x0, y0, x1, y1] = w[1].to_le_bytes();
             if len == 0
-                || len > crate::noc::niu::MAX_REQUEST_BYTES
+                || len > MCAST_LEN_MAX
                 || w[2] != 0
                 || w[6] & !MCAST_RUN_ACKS != 0
                 || w[7] != 0
@@ -2053,6 +2061,46 @@ mod tests {
         assert_eq!(mc(0x4_0000, w0, 16), Err(error::ALIGNMENT));
         let past = credit_word(CREDIT_WORDS - 1) + 16;
         assert_eq!(mc(past, past, 16), Err(error::ALIGNMENT));
+    }
+
+    /// A multicast entry may move a strip of up to [`MCAST_LEN_MAX`] bytes (NC issues it as
+    /// requests of at most 16 KiB), its whole range inside the listed window; past either, refused.
+    #[test]
+    fn a_multicast_moves_a_strip_of_requests_in_one_entry() {
+        use super::*;
+        let base = crate::l1::LISTED.base as u32;
+        let mc = |to: u32, from: u32, len: u32| {
+            Entry::decode(
+                0xFF,
+                [
+                    op::WRITE_L1_MCAST,
+                    mcast_corners((1, 2), (7, 2)),
+                    0,
+                    to,
+                    from,
+                    len,
+                    MCAST_RUN_ACKS,
+                    0,
+                ],
+            )
+        };
+        let half = MCAST_LEN_MAX;
+        assert!(matches!(
+            mc(base + half, base, half),
+            Ok(Entry::L1Multicast { len, run: true, .. }) if len == MCAST_LEN_MAX
+        ));
+        assert_eq!(mc(base + 135_168, base, 135_168).map(|_| ()), Ok(()));
+        assert_eq!(
+            mc(base + 2 * half, base, half + 16),
+            Err(error::LENGTH),
+            "past the most an entry moves"
+        );
+        let end = crate::l1::LISTED.end as u32;
+        assert_eq!(
+            mc(end - half + 16, base, half),
+            Err(error::ALIGNMENT),
+            "its range past the listed window"
+        );
     }
 
     #[test]
