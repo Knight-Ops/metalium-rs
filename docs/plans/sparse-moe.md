@@ -1,0 +1,115 @@
+# Sparse MoE: the routed experts only, chosen on the card, inside a trace
+
+Status: **active** (opened 2026-11-26, card 1, branch `inkling-2-mini`). Promoted from the proposal
+[moe-device-selected-expert-reads.md](../proposals/moe-device-selected-expert-reads.md); the roadmap's
+"Mixture of experts, generic" item. First user: Inkling 2 Mini ([inkling-2-mini.md](inkling-2-mini.md)),
+whose dense MoE is ~156 ms of a 324 ms step. Generic: Qwen3.6/3.8 need it, and sampling needs the top-k.
+
+Out of scope here (stop and ask): fusers, `attention.rs`, encoded reads (`fast-reads`), two cards, host-side
+BFP packing, `cargo xtask conformance` (card 0).
+
+## What a routed MoE layer is
+
+For a token `x` (`[1, hidden]`) and its router scores, the layer is
+`sum over the chosen experts e, ascending: (w_e act(x gate_e, x up_e)) @ down_e`. The dense form computes every
+expert and weights the unchosen zero; the routed form reads only the chosen experts' weights:
+
+1. **ids** = the `k` best experts by `score + bias`, as I32 `[t, k]`, ascending (phase 1);
+2. **gate/up**: `[1, hidden] @ [hidden, k ff]` whose `B` column blocks are the chosen experts' blocks of the layer's
+   `[hidden, experts ff]` matrix (phase 2's record, columns);
+3. the activation and the routing weights, elementwise on `[1, k ff]`;
+4. **down**: `[1, k ff] @ [k ff, hidden]` whose `B` row blocks are the chosen experts' blocks of `[experts ff,
+   hidden]` (phase 2's record, rows).
+
+## Phase 0: the plan
+
+- [x] This plan, the roadmap item pointed here.
+- [x] B's code room measured before the record (`cargo xtask fw-size`, 2026-11-26): `dm_b` safe 43,600 of 52,224
+  bytes (8,624 free), fast-reads 7,248 free, encoded-guard 6,936, **profile+encoded-guard 3,956** (the tightest).
+  The record's expansion is `tt-isa` code shared with the host, out of the per-tile loops; its budget is ~1 KB.
+- [x] Roadmap W4 checked: the top-k / top-p item is open and has no owner or branch (2026-11-26).
+
+## Phase 1: top-k on the card
+
+**Contract.** `top_k_ids(x, k)`: for each row of `x` (`[rows, n]`, F32), the column indices of its `k` largest
+values as I32 `[rows, k]`, **in ascending index order**. The order is argmax's (`sfpu::select`): a total order on
+`(key, index)`, every NaN above every number, `-0` equal to `+0`, and of equal keys the smaller index first. So the
+chosen set is the first `k` of a stable descending sort (burn-tt's `sort`, `sfpu::sort`'s contract), and argmax is
+`k = 1`. `k <= 16`, `k <= n`.
+
+*Ties against burn-flex.* burn-flex's `argsort`/`topk_with_indices` sort with `sort_unstable_by`, so the members of
+a tie at the `k`-th place are not defined there; the gate compares against burn-flex where the `k`-th and
+`(k+1)`-th keys differ, and against the stable rule (the host oracle, and burn-tt's own sort) where they tie.
+
+**The kernel** (`tt_kernels::sfpu::topk`), argmax's shape (a reduction kernel's roles, one body a tile, stored once
+and repeated):
+
+- *Accumulate* (each tile of the row): each lane keeps a list of its `k` best `(key, index)` pairs in `Dst`
+  (`SPILL_ROW..`), sorted; the four row-0 groups' values of the tile are inserted in turn (a compare-exchange down
+  the list). One vector carries tile rows `4g..4g + 3`, so a job is a group of four rows (jobs in parallel).
+- *Finish*: `k` rounds over the lanes' lists; round `r` takes the best pair worse than round `r - 1`'s (a total
+  order: no pair is taken twice, no state but the last pair), folded across the eight lanes of a lane row
+  (`rotate_row`), which leaves the `k`-th best, `T`. Then `k` rounds in ascending index: round `r` takes the
+  smallest index among the pairs at or above `T` greater than round `r - 1`'s, and writes it to column `r` of its
+  row (each lane compares its own column with a counter in `Dst`, so every round is the same code, a loop).
+- *Wide rows* (sampling's vocabularies): partials of runs of tiles on many units, each `k` candidates per row
+  (keys in columns `0..k`, indices in `16..16 + k`), then one choice over them, as `argmax_row` folds.
+
+- [ ] 1a. The programs and the interpreter's oracle (`sfpu::interp`), held to the host rule over random rows, ties,
+  NaN, infinities, signed zeros, subnormals, extremes and `k` in 1..=16.
+- [ ] 1b. `Session::top_k_ids` (one unit's run a row group; any `n`), its jobs (`tensor`), refusals (`k`, dtype,
+  shape) as typed errors, padding declared (columns past `n` never chosen).
+- [ ] 1c. Wide rows: partials over units and the choice.
+- [ ] 1d. ttsim gate (`step279_topk`) inside `fork_scope`, watched failing (a wrong round count); a negative
+  control.
+- [ ] 1e. burn-tt: `burn_tt::top_k_ids` (a custom op beside `rms_norm`, `matmul_wide`) and Burn's `float_topk`
+  routed through it where `k <= 16`; residency (no download); a `SMOKE` entry against burn-flex on the card.
+- [ ] 1f. Silicon on card 1.
+- [ ] 1g. Inkling's router: `route` from the ids (the weights of the chosen scores, normalised), replacing the sort;
+  the dense form fed the same weights (a scatter of the `k` weights into `[t, experts]`), gated on burn-flex.
+
+## Phase 2: the record
+
+**`GATHER_INDEXED`** (`tt_isa::dm::record`, a new op, 6 entries): a `GATHER`'s header, `A` and `B`, then
+`[idx_at, r, block, bound, mode, 0, 0, 0]`. The mover reads `v`, index `r` of the I32 tile at `idx_at` (the ids'
+tile row 0, as `SELECT_ROWS` reads its indices), refuses `v >= bound` (`error::DOMAIN`) before any read, and expands
+the `GATHER` with `B` moved by `v` blocks:
+
+- `mode` 0, **columns** (gate/up): `B`'s first column `j0` becomes `v * block + j0`; the record's columns must lie in
+  one block (`j0 + cols <= block`);
+- `mode` 1, **rows** (down): `B`'s first tile row moves by `v * block` (its reference's `first` by `v * block * ct`);
+  the record's `K` tiles must lie in one block.
+
+Everything else is the `GATHER`'s: its checks, its reads (by column or interleaved, a span or tile by tile), its L1
+slots. The host's `expand` reads every index as 0 (geometry), `expand_reads` the L1 reader. Safe read mode only: a
+fast image refuses it as it refuses `SELECT_ROWS`' indices it cannot validate (`encoded` out of scope). Not with
+`GATHER_PREFETCH` (refused); `GATHER_STREAM` as a `GATHER`'s.
+
+- [ ] 2a. The encoding, its expansion and unit tests: the reads equal a `GATHER` of the moved `B`; refusals (index
+  at and past `bound`, negative, a block overrun, a transposed `B` in rows mode, a prefetch).
+- [ ] 2b. The mover: wait for the index's read and publish it before the record (as `SELECT_ROWS`), the stream cap
+  as a `GATHER`'s. B's room re-measured in every feature set; firmware clippy with and without `profile`.
+- [ ] 2c. ttsim gate with a negative control (an id at `bound` refused, nothing read) before any silicon run;
+  `step172`/`step173` in both read modes.
+- [ ] 2d. Silicon on card 1 (after 2c).
+
+## Phase 3: the routed form
+
+`moe_experts` keeps its signature; with the ids on the module's routing result it takes the routed form:
+
+- a product over the layer's **whole** expert matrix (one tensor a matrix a layer, not chunks: the routed product
+  names any expert), with the routed result's column runs cut at expert blocks, each `GATHER` rewritten to
+  `GATHER_INDEXED` (block `r` of the result reads expert `ids[r]`), and the ids' tile read into a slot first;
+- the products' `K` order is ascending in `FP32` partials under every schedule (`tile_op::matmul`), and a
+  zero-weighted expert adds exact zeros, so the routed and dense forms agree bit for bit when their `K` chunks of
+  `down` fall on expert blocks: the dense `down` takes the same chunking.
+
+- [ ] 3a. Session/burn-tt: the routed product (`burn_tt::matmul_routed(a, b, ids, block, Columns|Rows)`), host gate
+  of its records against the dense product's on the chosen blocks.
+- [ ] 3b. Inkling: whole-matrix expert storage, the routed form, dense and routed sharing one storage.
+- [ ] 3c. Card 1: routed bit for bit against dense (`step278_inkling`), eager, then traced.
+
+## Phase 4: measure
+
+- [ ] Traced decode, BFP4 experts, batch 1, `--profile`, against 312.1 ms (`1795647097`); scoreboard and log rows
+  (contract, conditions, run IDs); the plan's op-class table; what fusers and fused attention are now worth.

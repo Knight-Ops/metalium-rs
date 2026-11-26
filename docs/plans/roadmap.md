@@ -161,6 +161,7 @@ A BF16 `A` is now no slower than an FP32 one at any `m`, so native BF16 arithmet
 ### W4. Sampling on the grid
 The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -> 34.1 ms a step (achievements).
 - [ ] **Native top-k / top-p over the grid,** trace-compatible (F7). The current on-card sampler is eager and ~112 ms a token.
+  The top-k ids are being built for the MoE's routing ([sparse-moe.md](sparse-moe.md), phase 1, 2026-11-26).
 
 ### W5. An 8B-class model
 - [ ] **Choose the model.** Llama-3.1-8B-Instruct (tt-metal publishes it; our token gets a 403) or Qwen3.5-9B, which tt-metal runs on one P150 (`models/demos/blackhole/qwen36`), is ungated, and is the family of our Qwen3.5-4B, which tt-metal's path ran unchanged on card 1. Add it to `fetch-weights` as `on_request`; load it through the generic Llama loader (ADR 0001).
@@ -270,11 +271,13 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
     `burn_tt::storage` and `Session`: no F32 copy on the card, which fragments GDDR below what the
     traces need beside 27 GB of experts) or two cards.
 - [ ] **Mixture of experts, generic** (Inkling 2 Mini first; Qwen3.6/3.8 need it too). Today a MoE
-  model can run only densely: every expert's weights read a token. Next, in order:
-  - device-selected expert reads: a product's `B` read at expert offsets a routing result on the card
-    names, inside a trace, bounds-checked as `SELECT_ROWS` is (`tt_isa::dm::record`, the mover, B's
-    code room: coordinate with W2/W3);
-  - one top-k op on the grid for routing and sampling (W4);
+  model can run only densely: every expert's weights read a token. Active plan:
+  [sparse-moe.md](sparse-moe.md) (2026-11-26, card 1), in order:
+  - one top-k op on the grid for routing and sampling (W4's item, built here): ids ascending, I32;
+  - device-selected expert reads: `GATHER_INDEXED`, a product's `B` read at expert offsets the ids on
+    the card name, inside a trace, bounds-checked as `SELECT_ROWS` is (`tt_isa::dm::record`, the mover;
+    B's code room measured first: 3,956 bytes free in the tightest image);
+  - the routed form of `moe_experts`, bit for bit the dense form, then measured;
   - expert parallelism over two cards (W10), after F2's hop latency.
 - [ ] **Long context** ([long-context.md](long-context.md)):
   - past 32K;
