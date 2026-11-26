@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [A gather row in one small loop](#a-gather-row-in-one-small-loop-2026-11-26-card-0) | 2026-11-26 | B reads a gather row's whole tiles in one out-of-line loop with its endpoints looked up once (`record::Sink::row`, `dm::ReadTable`): a `GATHER` tile read 265.9 -> 214.8 cycles (safe), 246.1 -> 181.6 (`fast-reads`). H1 LoFi 98.0 -> 100.0 TFLOPS, the 512-row gate\|up 83.3 -> 88.7, `[7,8,7]` multicast 80.7 / 86.1 -> 82.7 / 89.4; the 1.7B prefill -1.4% / +0.3% / -1.1% at 32 / 256 / 1,000 tokens, decode flat. Landed |
 | [A gather's tile read taken apart: the expansion, not the checks](#a-gathers-tile-read-taken-apart-the-expansion-not-the-checks-2026-11-26-card-0) | 2026-11-26 | a `GATHER` tile read 246 cycles (`fast-reads`; safe 266): its checks ~17, its NIU issue ~76, the record's expansion ~149; a host-encoded per-tile `READ` 99. Sealing records (W9 P4) would remove only the checks (<1% of a product): bounded out; the expansion is the cost |
 | [G1 levers 1-3: one entry a strip; rows and the gather-ahead bounded out](#g1-levers-1-3-one-entry-a-strip-rows-and-the-gather-ahead-bounded-out-2026-11-26-card-0) | 2026-11-26 | a strip a rectangle in one NC entry: a column's multicast 24.9 -> 38.4 GB/s a receiver, a row's 12.8 -> 19.1, products +0-1% (`[7,8,7]` 80.7 / 86.1): the sender's NC was off the critical path. Rows that do not straddle the gap and W2's (2) bounded under 1% (the packing tail ~4 us of a 530 us pipe). The `A` senders' gathers bind (~12 us a strip; without them +9% / +17%) |
 | [G1: the multicast's own rate, and deep-`kq` blocks at large sides](#g1-the-multicasts-own-rate-and-deep-kq-blocks-at-large-sides-2026-11-26-card-0) | 2026-11-26 | NC pays ~0.47 us a request (16 KiB at most): one stream ~34 GB/s; a column's multicast 25 GB/s a receiver, a row's 13.7 (two rectangles around the non-Tensix columns). Multicast at `[7,8,7]` **80.5 / 85.1 TFLOPS** (H1, 10x12), the best HiFi2 product yet (unicast 71.1, `[7,4,9]` multicast 76.0); LoFi still loses (98.0 unicast) |
@@ -468,6 +469,46 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## A gather row in one small loop (2026-11-26, card 0)
+
+The owner chose to tighten the expansion (the ~149 cycles of a tile read that are neither its checks nor its issue).
+A new probe mode, `dm::probe_gather::SKIP_REQUEST`, split it (`fast-reads`): the record's own expansion ~126 cycles,
+building each tile's request ~24. The disassembly put the expansion's cost in `run_record`'s state spilling to the
+stack on every tile. Commit `c8ec5e5`:
+
+- `record::Sink::row` hands a sink a gather row's whole tiles in one call (`A` untransposed: a row of `kt` tiles;
+  `B` untransposed: a row of `cols`); its default is the per-tile reads in order, so the host's expansion is
+  unchanged (`tt-isa`'s 324 tests).
+- `dm::ReadTable` is a `ReadPlan`'s endpoints looked up once, read for read and refusal for refusal the plan's own
+  `read` (`a_read_table_reads_as_its_plan_does`); B caches it a chip and transaction ID.
+- B's `planned_row` is out of line, its state in registers, each tile's request from the table; a refusal still
+  falls back to the checked entry.
+
+| a tile read (2,112 bytes), cycles | safe | `fast-reads` |
+|---|--:|--:|
+| `GATHER`, before (`1795724967` / `1795724989`) | 265.9 | 246.1 |
+| `GATHER`, a row in one loop (`1795725757` / `1795725778`) | **214.8** | **181.6** |
+| a multicast sender's `A`-only strip (cycles a tile) | 304 -> 261 | 288 -> 227 |
+
+Products (performance contract, card 0): H1 `[2048,2048]@[2048,16384]` 70.5 / **100.0** TFLOPS BF16-HiFi2 /
+BF16 x BFP8 LoFi (`1795725862`; LoFi 98.0 on the parent), the 1.7B's 512-row `gate|up` 83.3 -> 88.7; the 2-D
+multicast `[7,8,7]` on 10x12 80.7 / 86.1 -> **82.7 / 89.4** (`1795726139`). Without `A`'s gathers H1 LoFi is still
+126.1: the gather remains the products' bound, now ~100 cycles a tile of loop, request and checks beside the ~76 of
+its issue.
+
+The 1.7B (`traced_generation_stream_ceiling`, 2,048 positions, performance contract, card 0; this commit
+`1795726261` against the parent's `tt-isa`, firmware and memory bench `1795727860`, one run each, medians of 9):
+
+| | 32 tokens | 256 tokens | 1,000 tokens |
+|---|--:|--:|--:|
+| prefill, ms | 18.23 / 18.50 (-1.4%) | 43.75 / 43.62 (+0.3%, inside p10-p90) | 193.85 / 196.07 (-1.1%) |
+| decode step after it, ms | 7.826 / 7.822 | 8.759 / 8.790 | 18.067 / 18.115 |
+
+Under the 3% line end to end, but no workload regresses by 0.5% and the gate set held in both read modes (step172,
+step173, step229, step274 on ttsim and card 0); shipped B +12 bytes. Landed as a cost cut in B's shared gather path
+(every image, safe and `fast-reads`). Decode is flat: its weight reads are per-column `READ`s and block records, not
+`A` rows.
 
 ## A gather's tile read taken apart: the expansion, not the checks (2026-11-26, card 0)
 

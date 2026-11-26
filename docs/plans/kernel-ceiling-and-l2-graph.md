@@ -282,6 +282,11 @@ G0 can start after K0; G1 waits for K1 and K2.
     [log](../learnings/performance-log.md#a-gathers-tile-read-taken-apart-the-expansion-not-the-checks-2026-11-26-card-0)):
     a tile read is 246 cycles, its checks ~17, its issue ~76, the record's expansion ~149; a host-encoded per-tile
     read 99. The expansion is the lever.
+  - [x] **The expansion tightened: a gather row in one small loop** (2026-11-26, owner's choice, `c8ec5e5`,
+    [log](../learnings/performance-log.md#a-gather-row-in-one-small-loop-2026-11-26-card-0)): a tile read 265.9 ->
+    214.8 cycles (safe), 246.1 -> 181.6 (`fast-reads`); H1 LoFi 100.0, the 512-row `gate|up` 88.7, `[7,8,7]`
+    multicast 82.7 / 89.4; the 1.7B prefill -1.1-1.4%, decode flat. Landed. ~100 cycles of loop, request and checks
+    remain beside the ~76 of the issue.
 - [ ] One sender a rectangle (`tile_op::multicast::push`); an L1-sharded edge where a producer's output layout is its
   consumer's `A` strip. The short-chunk products first (`A` re-read 23-59x).
 - Prerequisites: the senders' supply raised (K0: LoFi multicast loses because the kernel outruns the senders' strips;
