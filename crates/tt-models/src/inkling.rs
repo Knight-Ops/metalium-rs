@@ -1002,8 +1002,9 @@ const INKLING_FILES: (&str, &str) = ("inkling-2-mini", "model-00001-of-00001.saf
 
 /// The routing weights `[t, experts]` of `x` (`[t, hidden]`): the top `top_k` experts by
 /// `sigmoid(router) + bias` ([`top_k_ids`]) carry their unbiased scores, normalised over the `k`
-/// (in ascending expert order) and scaled by `route_scale`, as `transformers` gathers and
-/// normalises them; every other expert's weight is zero.
+/// (summed in ascending expert order) and scaled by `route_scale`, as `transformers` gathers and
+/// normalises them; every other expert's weight is zero (an expert tied with the `k`-th at its
+/// biased score would carry its weight too, as `torch.topk` would not; never met).
 ///
 /// The router's logits are F32, as the reference's (`mlp.gate` is kept in F32 there): on the card
 /// each a column of F32 products summed on the SFPU, not the Matrix Unit's product, whose TF32
@@ -1011,7 +1012,6 @@ const INKLING_FILES: (&str, &str) = ("inkling-2-mini", "model-00001-of-00001.saf
 /// where their scores are that close.
 pub fn route<B: Backend>(cfg: &InklingConfig, moe: &Moe<B>, x: Tensor<B, 2>) -> Tensor<B, 2> {
     let [t, h] = x.dims();
-    let device = x.device();
     let weight = moe.gate.weight.val().cast(DType::F32); // [hidden, experts]
     let x = x.cast(DType::F32);
     let logits = Tensor::cat(
@@ -1022,16 +1022,19 @@ pub fn route<B: Backend>(cfg: &InklingConfig, moe: &Moe<B>, x: Tensor<B, 2>) -> 
     );
     let scores = sigmoid(logits);
     let chosen = scores.clone() + moe.gate_bias.val().cast(DType::F32).unsqueeze::<2>();
-    let ids = top_k_ids(chosen, cfg.top_k);
-    let picked = scores.gather(1, ids.clone());
-    let sum = picked.clone().sum_dim(1).add_scalar(1e-20);
-    let w = (picked / sum).mul_scalar(cfg.route_scale);
-    Tensor::<B, 2>::zeros([t, cfg.experts], (&device, DType::F32)).scatter(
-        1,
-        ids,
-        w,
-        burn::tensor::IndexingUpdateOp::Add,
-    )
+    let ids = top_k_ids(chosen.clone(), cfg.top_k);
+    let sum = scores
+        .clone()
+        .gather(1, ids.clone())
+        .sum_dim(1)
+        .add_scalar(1e-20);
+    // The `k`-th chosen biased score: every expert at or above it is a chosen one (exactly the `k`
+    // but for an exact tie there). No scatter: Burn's composes one op an index on the card.
+    let kth = chosen.clone().gather(1, ids).min_dim(1);
+    let out = chosen.lower(kth.expand([t, cfg.experts]));
+    (scores / sum.expand([t, cfg.experts]))
+        .mul_scalar(cfg.route_scale)
+        .mask_fill(out, 0.0)
 }
 
 /// Each row's `k` largest of `x` (`[t, n]`), their indices ascending (`[t, k]`): on the card one op
