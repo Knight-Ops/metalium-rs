@@ -157,5 +157,64 @@ barrier analysis takes it as an indexed record (every block its index could name
 
 ## Phase 4: measure
 
-- [ ] Traced decode, BFP4 experts, batch 1, `--profile`, against 312.1 ms (`1795647097`); scoreboard and log rows
-  (contract, conditions, run IDs); the plan's op-class table; what fusers and fused attention are now worth.
+- [x] Traced decode, BFP4 experts, batch 1, `--profile`, against 312.1 ms (`1795647097`); scoreboard and log rows
+  (contract, conditions, run IDs); the op-class table below; what fusers and fused attention are now worth.
+
+## Results (2026-11-26, card 1)
+
+Inkling 2 Mini, release, card 1 (p150a), every tile, traced (`TracedGenerator`, steps attending to 64 positions,
+prompt chunks of 8, capture reuse on, residency planning off), the performance contract with **BFP4 experts**
+(whole matrices, routed), BFP8 projections, BF16 tables and KV cache, an F32 router.
+
+**Decode, batch 1: 146.3 ms a step** host-timed (median of 23, 146.19-146.28; `1795710240`), from 312.1 dense
+(`1795647097`): **-53%**, the same greedy tokens. On the card 157.3 ms a replay (profile mode, median of 394,
+`1795711095`; 5,529 ops, 158.6 ms of their spans), from 323.7. With the router's scatter still in it the step was
+198.4 ms (`1795708998`): Burn's `scatter` composes one op an index on the card, ~45 ms of 212; the router now
+masks below the `k`-th chosen score instead.
+
+| Op class (the step, on the card) | Ops | ms | % |
+|---|--:|--:|--:|
+| other products (projections, gates, mixes, head) | 1,241 | 26.4 | 16.6 |
+| MoE: router (logits, scores, top-k twice, gathers, normalisation, mask) | 384 | 25.9 | 16.3 |
+| other elementwise and layout | 1,104 | 22.1 | 13.9 |
+| norms and L2 clips | 812 | 18.7 | 11.8 |
+| broadcasts (expand) | 1,006 | 13.7 | 8.7 |
+| MoE: routed expert products (with what fused after them) | 144 | 11.5 | 7.3 |
+| attention core and attention-residual mixes (products, softmax) | 120 | 9.2 | 5.8 |
+| embedding lookup (widens the BF16 table) | 2 | 7.3 | 4.6 |
+| short convolutions | 152 | 6.6 | 4.2 |
+| MoE: activation chain (softcaps, sigmoid, routing weights) | 48 | 5.8 | 3.6 |
+| message gates | 96 | 4.6 | 2.9 |
+| attention: KV cache writes | 96 | 3.0 | 1.9 |
+| concatenations | 180 | 2.9 | 1.9 |
+| MoE: `A` packed as a row | 144 | 0.9 | 0.6 |
+| **step (the stamped ops' spans)** | **5,529** | **158.6** | |
+
+Classes by each fused op's first-named work (`ops.tsv`); the MoE's by label: `matmul_routed`, `topk/ids` and the
+router's gathers, the softcap chain.
+
+**What changed.** The MoE fell from ~190 ms (products 81.6, activation chains 74.2, top-k 20.3, scaling 10.9,
+logits 2.7) to **44.1 ms**: the expert products read only the routed experts (1.77 GB in the 108 unfused products'
+7.2 ms, ~247 GB/s; the dense form read 30.5 GB a step), and the activation chains run `[1, 8 x 1152]`, not
+`[1, 36864]` four times. Predicted (the dense profile): ~156 ms off the step; measured: 165.1 ms off on the card
+(323.7 to 158.6) and 165.8 host-timed, the dense router's sort and scaling (31 ms) gone with it.
+
+**What is left, by measurement:**
+
+- **The router: 25.9 ms**, now the MoE's largest part: two top-k ops a visit (`route`'s, and `moe_experts` finding
+  the ids again from the weights, which its signature carries: ~4 ms), `min_dim` composed by Burn's defaults
+  (argmin, argmax, gathers: 4.0 ms), and ~10 small ops of `[1, 128]`. Passing the ids and their weights to the
+  routed form, and a native `min_dim`, are worth ~8-10 ms; the router's F32 logits (an SFPU sum of `[2304, 128]`
+  products, 2.7 ms) as one product, a little more.
+- **Fusers: up to ~45 ms.** 4,683 of the step's 5,529 ops take under 40 us (median 14.4 us; 83.1 ms in all): the
+  elementwise chains, broadcasts, norms, clips, convolutions and gates (72 ms in the classes above, ~3,300 ops). A
+  fuser that runs each chain as one op keeps one op's floor (~10-15 us) and its arithmetic; folding the chains to a
+  third as many ops bounds ~30-45 ms. (Out of this plan's scope.)
+- **Fused attention: ~12-20 ms**, 8-13% of the step: the composed core and residual mixes (9.2 ms, 120 ops),
+  the KV writes (3.0 ms) and the attention's share of the clips, bias and broadcasts.
+- **The embedding lookup: 7.3 ms** a step (it widens the whole BF16 table; roadmap's burn-tt item).
+- **The routed products** read at ~247 GB/s, half the card's rate: each is small (8 experts' blocks), on few units
+  (`THIN_STREAM` counts); one op for the three products of a token, or more units a product, is the lever after
+  the above. The bandwidth floor with routed BFP4 experts stays ~7 ms.
+
+What a step of this model costs is now op count (as Qwen3.5's), not GDDR.

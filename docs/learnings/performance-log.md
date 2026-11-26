@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini routed](#inkling-2-mini-routed-the-experts-chosen-on-the-card-read-alone-2026-11-26-card-1) | 2026-11-26 | traced, routed MoE (top-k on the card, `GATHER_INDEXED`), BFP4 experts: **146.3 ms a step** at batch 1, from 312.1 dense (-53%); the MoE 44 ms of a 158.6 ms step, the router 25.9 of it; fusers worth up to ~45 ms, fused attention ~12-20; card 1, `1795710240`, `1795711095` |
 | [Inkling 2 Mini on card 1](#inkling-2-mini-on-card-1-traced-a-dense-moe-and-where-its-step-goes-2026-11-25-card-1) | 2026-11-25 | traced, dense MoE, BFP4 experts: **312 ms a step** at batch 1; the experts' products 25%, their activation chains 23%; the sparse MoE worth ~156 ms, the fused attention ~20-35 ms; card 1, `1795647097`, `1795650717` |
 | [W2: `A` laid by row killed](#w2-a-laid-by-row-killed-the-cards-products-no-faster-its-elementwise-ops-slower-2026-11-19-card-0) | 2026-11-19 | P4 lost: the 1.7B's prefill **+4.8% at 256 tokens, +3.4-6.4% at 512-2,000**, ViT-Tiny +62%, ResNet-18 +43% (ABBA). On the card the products' requests fell 2.6x and they ran +2%: `A`'s requests did not bind them in the model; elementwise ops on tensors laid by row lost 25-27% (a row's tiles on one channel). The vision models lost on the host (no DMA path). Deleted |
 | [W2: default prefill chunks for a cache's length](#w2-default-prefill-chunks-for-a-caches-length-2026-11-19-card-0) | 2026-11-19 | `Shapes::for_cache`: `64,128,256` under 2,048 positions, then powers of two to 1,024 under the scores' cap and half the cache. At 2,048 positions 512 / 1,024 / 2,000-token prompts **-9.0 / -11.5 / -14.1%** (ABBA), short ones within noise. Killed by the 0.5% line under 2,048: a chunk past 256 costs a 256-token prompt ~1% there (more programs restored), for 11-13% at 496-1,000 tokens. A chunk the cache's length loses everywhere. Not for Qwen3.5's row-stepped DeltaNets |
@@ -450,6 +451,49 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini routed: the experts chosen on the card, read alone (2026-11-26, card 1)
+
+[sparse-moe.md](../plans/sparse-moe.md): the router's top `k` ids chosen on the card (`burn_tt::top_k_ids`, one
+op), and each token's expert products reading only those experts' blocks of a layer's whole matrices
+(`burn_tt::matmul_routed`, `record::GATHER_INDEXED`), bit for bit the dense form (`step278_inkling`,
+`1795710623`). Release, card 1 (p150a), every tile, traced (steps attending to 64 positions, chunks of 8), capture
+reuse on, residency planning off (it never planned this model: operating notes). The performance contract, **BFP4
+experts**, BFP8 projections, BF16 tables and KV cache, an F32 router.
+
+**Decode, batch 1: 146.3 ms a step** host-timed (median of 23, 146.19-146.28, `1795710240`), from 312.1 with every
+expert computed (`1795647097`): -53%, the same greedy tokens. On the card 157.3 ms a replay (profile mode, median of
+394, `1795711095`; 5,529 ops, 158.6 ms of their spans), from 323.7. Loading 248 s, the traces' build 115-123 s.
+With the router's weights scattered into `[1, 128]` (Burn's `scatter`, which composes one op an index on the card)
+the step was **198.4 ms** (`1795708998`, the scatter's ops ~45 ms of 212 on the card, `1795709401`); the router
+now masks below the `k`-th chosen score.
+
+| Op class (the step, on the card) | Ops | ms | % |
+|---|--:|--:|--:|
+| other products (projections, gates, mixes, head) | 1,241 | 26.4 | 16.6 |
+| MoE: router (logits, scores, top-k twice, gathers, normalisation, mask) | 384 | 25.9 | 16.3 |
+| other elementwise and layout | 1,104 | 22.1 | 13.9 |
+| norms and L2 clips | 812 | 18.7 | 11.8 |
+| broadcasts (expand) | 1,006 | 13.7 | 8.7 |
+| MoE: routed expert products (with what fused after them) | 144 | 11.5 | 7.3 |
+| attention core and attention-residual mixes | 120 | 9.2 | 5.8 |
+| embedding lookup (widens the BF16 table) | 2 | 7.3 | 4.6 |
+| short convolutions | 152 | 6.6 | 4.2 |
+| MoE: activation chain | 48 | 5.8 | 3.6 |
+| message gates | 96 | 4.6 | 2.9 |
+| attention: KV cache writes | 96 | 3.0 | 1.9 |
+| concatenations | 180 | 2.9 | 1.9 |
+| MoE: `A` packed as a row | 144 | 0.9 | 0.6 |
+| **step** | **5,529** | **158.6** | |
+
+The MoE, ~190 ms dense, is **44.1 ms**: the routed products read 1.77 GB in their unfused 7.2 ms (~247 GB/s, half the
+card's rate: small products on few units), where the dense form read 30.5 GB; the activation chains run a token's
+8 experts. The predicted ~156 ms saving measured 165.1 on the card.
+
+**What is worth what now:** the router (25.9 ms: two top-k a visit, `min_dim` composed by Burn's defaults, ~10 small
+ops; ~8-10 ms by passing the ids once and a native `min_dim`); fusers (4,683 of the ops are under 40 us, 83.1 ms;
+the elementwise, broadcast, norm, convolution and gate classes 72 ms in ~3,300 ops: up to ~30-45 ms); the fused
+attention (~12-20 ms); the embedding lookup (7.3 ms). The step is op count now, as Qwen3.5's.
 
 ## Inkling 2 Mini on card 1: traced, a dense MoE, and where its step goes (2026-11-25, card 1)
 

@@ -161,7 +161,8 @@ A BF16 `A` is now no slower than an FP32 one at any `m`, so native BF16 arithmet
 ### W4. Sampling on the grid
 The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -> 34.1 ms a step (achievements).
 - [ ] **Native top-k / top-p over the grid,** trace-compatible (F7). The current on-card sampler is eager and ~112 ms a token.
-  The top-k ids are being built for the MoE's routing ([sparse-moe.md](sparse-moe.md), phase 1, 2026-11-26).
+  Top-k ids are built ([sparse-moe.md](sparse-moe.md), 2026-11-26): `Session::top_k_ids`, any width (partials over
+  units, levels, a choice), `k` to 16, the argmax order, trace-compatible; sampling's top-p and the draw are open.
 
 ### W5. An 8B-class model
 - [ ] **Choose the model.** Llama-3.1-8B-Instruct (tt-metal publishes it; our token gets a 403) or Qwen3.5-9B, which tt-metal runs on one P150 (`models/demos/blackhole/qwen36`), is ungated, and is the family of our Qwen3.5-4B, which tt-metal's path ran unchanged on card 1. Add it to `fetch-weights` as `on_request`; load it through the generic Llama loader (ADR 0001).
@@ -257,28 +258,32 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 - [ ] **Inkling 2 Mini** ([inkling-2-mini.md](inkling-2-mini.md)), a parallel lane on card 1: a looped
   mixture-of-experts decoder (24 layers, the middle 12 three times; 128 experts, top 8; NVFP4/MXFP8
   experts). Correct on burn-flex (identical top-10, logits within 2e-5 of HuggingFace) and on the card,
-  traced, with a dense MoE: **312 ms a step** at batch 1, BFP4 experts, top-1 92.19% against
-  HuggingFace, PCC 0.9997 against its emulated values (2026-11-25, card 1,
-  [log](../learnings/performance-log.md#inkling-2-mini-on-card-1-traced-a-dense-moe-and-where-its-step-goes-2026-11-25-card-1)).
-  Next, by measured worth:
-  - the routed MoE (the generic item below): ~156 ms of the 324 on the card;
-  - meanwhile, a chunk's `[1, 36864]` activations laid as `[32, 1152]` before their elementwise ops
-    (the chains compute whole 32-row tiles for one row): up to ~70 ms, no new kernel;
-  - the fused decode attention with the relative bias, sink and gate: ~20-35 ms;
-  - then op count: ~5,600 small ops at ~22 us (~125 ms), as Qwen3.5;
+  traced: **146.3 ms a step** at batch 1 with the routed MoE (the experts chosen on the card and read
+  alone, bit for bit the dense form), BFP4 experts, from 312 with every expert computed (2026-11-26,
+  card 1, [log](../learnings/performance-log.md#inkling-2-mini-routed-the-experts-chosen-on-the-card-read-alone-2026-11-26-card-1)).
+  Next, by measured worth (the step on the card: 158.6 ms, 5,529 ops):
+  - op count: 4,683 ops under 40 us (83 ms); fusers for the elementwise, norm, convolution and gate
+    chains up to ~30-45 ms (the fuser items below);
+  - the router, 25.9 ms: the ids passed to the routed form once (not found again from the weights) and
+    a native `min_dim` (Burn's default composes argmin, argmax and gathers), ~8-10 ms;
+  - the fused decode attention with the relative bias, sink and gate: ~12-20 ms;
+  - the routed products at ~247 GB/s (small products on few units): one op a token's three, or more units;
   - BFP8 experts run on one card eagerly (top-1 99.22% against HuggingFace, `1795656360`; the
     tables in 64 pieces); traced they need host-side packing (an upload of packed BFP tiles,
     `burn_tt::storage` and `Session`: no F32 copy on the card, which fragments GDDR below what the
     traces need beside 27 GB of experts) or two cards.
-- [ ] **Mixture of experts, generic** (Inkling 2 Mini first; Qwen3.6/3.8 need it too). Today a MoE
-  model can run only densely: every expert's weights read a token. Active plan:
-  [sparse-moe.md](sparse-moe.md) (2026-11-26, card 1), in order:
-  - one top-k op on the grid for routing and sampling (W4's item, built here): ids ascending, I32;
-  - device-selected expert reads: `GATHER_INDEXED`, a product's `B` read at expert offsets the ids on
-    the card name, inside a trace, bounds-checked as `SELECT_ROWS` is (`tt_isa::dm::record`, the mover;
-    B's code room measured first: 3,956 bytes free in the tightest image);
-  - the routed form of `moe_experts`, bit for bit the dense form, then measured;
-  - expert parallelism over two cards (W10), after F2's hop latency.
+- [ ] **Mixture of experts, generic** (Inkling 2 Mini first; Qwen3.6/3.8 need it too).
+  [sparse-moe.md](sparse-moe.md) (2026-11-26, card 1): built and measured --
+  - ~~one top-k op on the grid~~: `Session::top_k_ids` / `burn_tt::top_k_ids`, ids ascending, any width
+    (partials, levels, a choice), `k` to 16 (`step279`);
+  - ~~device-selected expert reads~~: `record::GATHER_INDEXED` (B +808 bytes; `step280`), and
+    `Session::matmul_routed` / `burn_tt::matmul_routed`, bit for bit the dense product;
+  - ~~the routed form of `moe_experts`~~: bit for bit the dense form, eager and traced; Inkling 2 Mini
+    312 -> 146.3 ms a step.
+  Open: Burn's `float_argtopk` (indices in descending value order) routed through the key rounds
+  (needs `cargo xtask conformance`, card 0); a token's three routed products as one op; the ids
+  carried from the router to the products; expert parallelism over two cards (W10), after F2's hop
+  latency.
 - [ ] **Long context** ([long-context.md](long-context.md)):
   - past 32K;
   - `attention::fits` is L1-bound (head_dim 64: ~864 positions; GQA groups x dv/32 > 32 never fit);
@@ -286,6 +291,15 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
   - Qwen3.6/3.8 need DeltaNet with gated output, partial M-RoPE, MoE and 52/89 GB of weights.
 
 ## Burn backend and conformance
+
+- [ ] **Planned residency's planner on large captures** (found 2026-11-26, card 1, the Inkling lane;
+  [operating notes](../learnings/silicon-operating-notes.md)): `residency::Plan::make_inner` leaves one class out
+  at a time and re-runs the first fit each time (`assign`, quadratic in the classes): 11,075 classes, ~160 ms a
+  fit, minutes a capture for a toy Inkling step once every op could be planned. Leave out in batches, or bound
+  the classes. Worth checking against Qwen3.5's unexplained 644-1,487 s trace builds.
+- [ ] **Burn's `scatter` of a few indices composes one op an index on the card** (an Inkling router's 8 weights
+  into `[1, 128]`: ~8 ops and ~1 ms a call, ~45 ms of a 212 ms step; found 2026-11-26): a native
+  `float_scatter_add` for a row of indices.
 
 - [ ] **Fused slicing for `MatmulMode::Accurate`** (19-64x the fast matmul; 127 jobs a `[64,96]@[96,48]`, 64-86% element-wise):
   - a slice SFPU kind;
