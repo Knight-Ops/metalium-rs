@@ -83,6 +83,14 @@ shared (G1), and T0's per-`B`-tile base rewrite binds it next (H23).
 - [x] **Bound** (`probe_one_b_column`, runs `1795712980`-`1795713091`,
   [log](../learnings/performance-log.md#h23-bounded-the-per-b-tile-base-rewrite-2026-11-26-card-0)): the ceiling
   183.9 / 209.7 -> **219.9 / 256.4 TFLOPS** at `[4,16,4]` (+20% / +22%), +11% at `[8,4,9]`. Clears its line.
+- **Parked 2026-11-26 (owner), before its bring-up.** Read against the spec, the context route can only cut the
+  waits to one a `K` step: unpacker 0 has four bases (`Base_address`, `Base_cntx1..3`), so a subblock's <= 4 columns
+  use them all and the next step's bases cannot be written ahead (no second set); the address counters step whole
+  planes of datums, which our slots (a 64-byte header a tile; BFP8's exponents a tile) are not; and the spec's
+  `UNPACR` model marks multi-context use "no known usage, confidence weak" (the per-context fields then own the
+  destination, the `SrcA`/`Dst` choice and `XDim`, so the reload would run through context 0's). Estimated ~+10-15% at
+  the ceiling against the bound's +20-24%, after a multi-day bring-up, and a model's gain waits on the senders (G1).
+  The owner chose the `A` senders' gather first. The design below stands for a retry.
 - [ ] **The build, by unpacker configuration contexts** (owner's review, 2026-11-26): what costs is not the rewrite's
   words but its wait for the unpacker to idle before each `WRCFG`, which serializes the `B` unpacks. `UNPACR`'s
   multi-context mode picks a context a `UNPACR` (a context counter, or a number), each with its own base

@@ -297,8 +297,9 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   accumulating pack over 1.35x a plain one loses
   ([log](../learnings/performance-log.md#review-k1-bounded-a-deeper-kq-lifts-the-kernels-ceiling-the-accumulation-does-not-2026-11-26-card-0)).
   The W1 box "Packer L1 accumulation" carries this bound to the owner.
-- [ ] **H23, T0's per-`B`-tile base rewrite** (off-roadmap): at `kq` 16 T0 binds again (~10.5 words a pair); a census
-  first.
+- [ ] **H23, T0's per-`B`-tile base rewrite** (off-roadmap): bounded +20-24% at the deep-`kq` ceiling; **parked
+  2026-11-26 (owner)** before its bring-up: the context route can only cut the waits to one a `K` step (four contexts),
+  in a spec region marked low-confidence; the `A` senders' gather first.
 - [x] ~~**K2, the MOP and fused `.ttinsn` for T0 and T2**~~ (H20): killed 2026-11-26. The words were the reload's and
   the packs'; the reload skipped lifts the kernel's ceiling 1.28-1.53x, the pack under the `MOP` nothing
   ([log](../learnings/performance-log.md#review-k2-the-instruction-census-the-reload-and-the-packs-bind-not-the-feed-2026-11-26-card-0)).
