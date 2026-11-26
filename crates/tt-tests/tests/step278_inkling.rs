@@ -3,9 +3,11 @@
 //!
 //! burn-flex is the oracle: `tt-models`' `inkling_host` holds the pretrained model there to
 //! HuggingFace `transformers` (identical top-10, logits within 2.7e-5, the reference's greedy
-//! tokens). On the card the experts are dense matrices, every expert computed and the unrouted ones
-//! weighted zero (`moe_experts`), where the host reads only the routed ones from the bank: the
-//! agreement is also that of the two forms of the MoE.
+//! tokens). On the card a layer's experts are three whole matrices; the router's top-k is chosen on
+//! the card and each token's products read only its experts' blocks (the routed form,
+//! `docs/plans/sparse-moe.md`), bit for bit the dense form (every expert computed, the unrouted ones
+//! weighted zero), where the host reads only the routed ones from the bank: the agreement is also
+//! that of the forms of the MoE.
 //!
 //! - **The toy model** (`inkling::TOY`, random weights): the whole structure (the prelude, the loop's
 //!   three passes and their messages, the block after, sliding and full layers, a prompt past the
@@ -17,6 +19,9 @@
 //! - **The whole model, traced, under the performance contract** (BFP4 experts): against
 //!   HuggingFace's prompt set, held to its own emulated values; and its decode timed
 //!   (`decode_timed`, with the profile mode for where a step goes).
+//! - **The routed form is the dense form, bit for bit**: a toy's layers (F32, BFP8, BFP4 experts; one
+//!   token and three) and the pretrained model's schedule (BFP4), eagerly; and its traced generator
+//!   the eager routed schedule's.
 //! - Two probes, printed: `trace_footprint` (the program cache a trace holds as the model grows).
 //!
 //! Measured (card 1, 2026-11-25): `docs/plans/inkling-2-mini.md`, "Results".

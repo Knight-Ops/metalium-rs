@@ -166,8 +166,11 @@ Inkling 2 Mini, release, card 1 (p150a), every tile, traced (`TracedGenerator`, 
 prompt chunks of 8, capture reuse on, residency planning off), the performance contract with **BFP4 experts**
 (whole matrices, routed), BFP8 projections, BF16 tables and KV cache, an F32 router.
 
-**Decode, batch 1: 146.3 ms a step** host-timed (median of 23, 146.19-146.28; `1795710240`), from 312.1 dense
-(`1795647097`): **-53%**, the same greedy tokens. On the card 157.3 ms a replay (profile mode, median of 394,
+**Decode, batch 1: 146.3 ms a step** host-timed (median of 23, 146.19-146.28; `1795710240`; 146.25 of 31 in the
+quality gate's run, `1795711926`), from 312.1 dense (`1795647097`): **-53%**, the same greedy tokens. Quality
+unchanged: top-1 92.19%, top-5 99.22% against HuggingFace, PCC 0.99969 against the emulated model (`1795711926`);
+BFP8 experts eagerly 99.22% / 100%, PCC 0.99928 (`1795711926`); the reference-contract prelude's top-1 burn-flex's
+at every position (`1795711926`). On the card 157.3 ms a replay (profile mode, median of 394,
 `1795711095`; 5,529 ops, 158.6 ms of their spans), from 323.7. With the router's scatter still in it the step was
 198.4 ms (`1795708998`): Burn's `scatter` composes one op an index on the card, ~45 ms of 212; the router now
 masks below the `k`-th chosen score instead.
