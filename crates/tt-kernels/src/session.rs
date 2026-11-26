@@ -10218,15 +10218,31 @@ impl<T: Transport> Session<T> {
         self.block_stream = block;
         let copies = copies.max(1);
         let r = self.set_operand_reuse(reuse).and_then(|()| {
-            let once = match self.replay_time(a, b, route, fidelity, budget, copies)? {
-                Ok(us) => us,
-                Err(cause) => return Ok(Err(cause)),
-            };
-            let twice = match self.replay_time(a, b, route, fidelity, budget, 2 * copies)? {
-                Ok(us) => us,
-                Err(cause) => return Ok(Err(cause)),
-            };
-            Ok(Ok(((twice - once) / copies as f64).max(f64::MIN_POSITIVE)))
+            // A difference that does not resolve (noise made the longer trace no slower) is timed
+            // once more; still unresolved, the candidate is skipped and named, never taken as
+            // infinitely fast (it once won a 1.7B `qkv` at 256 rows, 0.0 us, 2026-11-26).
+            let mut last = (0.0, 0.0);
+            for _ in 0..2 {
+                let once = match self.replay_time(a, b, route, fidelity, budget, copies)? {
+                    Ok(us) => us,
+                    Err(cause) => return Ok(Err(cause)),
+                };
+                let twice = match self.replay_time(a, b, route, fidelity, budget, 2 * copies)? {
+                    Ok(us) => us,
+                    Err(cause) => return Ok(Err(cause)),
+                };
+                if let Some(us) = product_time(once, twice, copies) {
+                    return Ok(Ok(us));
+                }
+                last = (once, twice);
+            }
+            Ok(Err(format!(
+                "its time did not resolve: {} copies {:.1} us, {} copies {:.1} us",
+                copies,
+                last.0,
+                2 * copies,
+                last.1
+            )))
         });
         self.block_stream = kept.0;
         self.set_operand_reuse(kept.1)?;
@@ -11950,8 +11966,30 @@ impl Session<tt_kmd::Kmd> {
     }
 }
 
+/// A product's time from traces of `copies` and `2 copies` of it, us: their difference a copy
+/// ([`Session::time_product`]). `None` where the difference does not resolve one: the longer
+/// trace no slower, or by less than a thousandth of the shorter, which no product of a trace
+/// can be (noise, not a time).
+fn product_time(once: f64, twice: f64, copies: usize) -> Option<f64> {
+    let d = twice - once;
+    (d.is_finite() && d > once * 1e-3).then(|| d / copies.max(1) as f64)
+}
+
 #[cfg(test)]
 mod tests {
+    /// A product's time is the difference of two traces a copy; a difference that does not
+    /// resolve (the longer trace no slower, or barely) is no time at all, never a tiny one that a
+    /// measured choice would take.
+    #[test]
+    fn a_product_time_that_does_not_resolve_is_none() {
+        use super::product_time;
+        assert_eq!(product_time(100.0, 300.0, 2), Some(100.0));
+        assert_eq!(product_time(100.0, 100.0, 1), None);
+        assert_eq!(product_time(100.0, 90.0, 1), None);
+        assert_eq!(product_time(1000.0, 1000.5, 1), None);
+        assert_eq!(product_time(f64::NAN, 10.0, 1), None);
+    }
+
     #[test]
     fn retired_settings_are_refused_by_name() {
         assert!(super::refuse_retired_settings(|_| None).is_ok());

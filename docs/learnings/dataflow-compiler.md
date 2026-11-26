@@ -1100,6 +1100,10 @@ performance, ADR 0006) and its predicted gain on the parity workload ([tt-metal-
   their waits and `WRCFG`); an address counter stepping `B` would leave one. *Prediction:* none until a census at
   `[4,16,4]` prices the rewrite's share of T0's words and an uncontended push of them is timed. *Kills it:* the rewrite
   under a third of T0's words, or T0 not binding once the gathers are on.
+  - *Census and bound (2026-11-26):* ~4.5 of T0's 8.8 words a pair at `[4,16,4]`, and its body overflows the replay
+    buffer. Without it (`probe_one_b_column`) the ceiling is +20-24% at `kq` 16 (`[4,16,4]` 219.9 / 256.4 TFLOPS) and
+    +11% at `[8,4,9]`: **clears its line.** The build: a subblock's `B` tiles stepped by the unpacker's address counter.
+    Its gain in a model waits on G1 (the deep-`kq` blocks re-read their operands).
 - **H20 The T0 / T2 instruction feed** (opened 2026-11-26; plan K2).
   - *Claim:* at the ceiling, T0 or T2 pushing word by word holds T1; the `MOP` or fused `.ttinsn` for those roles
     lifts it.

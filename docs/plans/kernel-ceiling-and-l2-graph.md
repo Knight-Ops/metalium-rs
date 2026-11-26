@@ -77,6 +77,27 @@ bit); there the reload is ~7%, and an accumulating pack over ~1.35x a plain one 
 pack bench is its retry condition (failed-approaches). What it found instead: the deep-`kq` kernel needs its operands
 shared (G1), and T0's per-`B`-tile base rewrite binds it next (H23).
 
+### H23. T0's per-`B`-tile base rewrite (off-roadmap; opened by K1)
+- [x] **Census** (`block_kernel_census`, `[4,16,4]`): T0 8.8 words a K-tile pair on a first chunk, ~4.5 of them each
+  further `B` tile's base rewrite; the step's body overflows the replay buffer, so every `K` step is pushed whole.
+- [x] **Bound** (`probe_one_b_column`, runs `1795712980`-`1795713091`,
+  [log](../learnings/performance-log.md#h23-bounded-the-per-b-tile-base-rewrite-2026-11-26-card-0)): the ceiling
+  183.9 / 209.7 -> **219.9 / 256.4 TFLOPS** at `[4,16,4]` (+20% / +22%), +11% at `[8,4,9]`. Clears its line.
+- [ ] **The build, by unpacker configuration contexts** (owner's review, 2026-11-26): what costs is not the rewrite's
+  words but its wait for the unpacker to idle before each `WRCFG`, which serializes the `B` unpacks. `UNPACR`'s
+  multi-context mode picks a context a `UNPACR` (a context counter, or a number), each with its own base
+  (`THCON_SEC0_REG3_Base_address`, `Base_cntx1..` for unpacker 0, which takes `B` into `SrcA`; unpacker 1 has two;
+  `WormholeB0/.../UNPACR_Regular.md`, the page Blackhole shares). A subblock's <= 4 `B` columns each in a context,
+  written once a subblock, the counter stepping them, an address counter adding the `K` step's slot: no write and no
+  idle wait a tile, `A` kept in `SrcB` (no transpose; LoFi's `SrcB` keeps its 7 mantissa bits), and BFP8 tiles each
+  their own base (their exponents lead each tile, which a counter stepping across tiles may not span). In order:
+  ttsim's model of multi-context mode checked; an isolated silicon gate that unpacks four tiles from four contexts
+  with the counter and checks each (and a negative control with a context's base wrong); then the kernel. Bit for
+  bit; gates `step229`, `step246` on ttsim and card 0. Its model-level gain waits on G1.
+- [ ] **The deep-`kq` blocks in the measured choice** (`MEASURED_BLOCKS` + `[8,8,6]`, `[6,8,8]`, `[7,8,7]`,
+  `[8,8,5]`, A pulled): `[2048,8192]@[8192,2048]` LoFi chooses `[8,8,6]`, 735 against `[6,5,9]`'s 804-822 us
+  (-9-11%, runs `1795707047`, `1795709960`, `1795712587`); the others keep their blocks. The 1.7B end to end first.
+
 *Before the bound* (kept as the reasoning that ordered it): The reload binds the kernel at its ceiling (skipped: 1.28-1.53x) and T2's FP32 packs bind
 after it (~1 / `kq` a pair), so the gain is the reload's removal *and* the deeper `kq` the freed second set allows. It
 pays end to end once the reads are cheaper (the default is read-bound: 0-2%), so its prediction is stated at the

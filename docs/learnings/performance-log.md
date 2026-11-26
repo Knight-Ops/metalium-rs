@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [H23 bounded: the per-`B`-tile base rewrite](#h23-bounded-the-per-b-tile-base-rewrite-2026-11-26-card-0) | 2026-11-26 | with no base rewrite between a subblock's `B` tiles (wrong by design), gathers skipped: H1 `[4,16,4]` 183.9 / 209.7 -> **219.9 / 256.4 TFLOPS** (+20% / +22%), `[2,16,8]` +21-24%, `[8,4,9]` +11%; T0's words 183k -> 40k, then T1 and T2 set the pace. An address counter stepping `B` is H23's build |
 | [Review K1 bounded: a deeper `kq` lifts the kernel's ceiling, the accumulation does not](#review-k1-bounded-a-deeper-kq-lifts-the-kernels-ceiling-the-accumulation-does-not-2026-11-26-card-0) | 2026-11-26 | with the gathers skipped, today's reload and two FP32 sets: H1 `[4,16,4]` / `[2,16,8]` **183.9 / 209.7 TFLOPS** against `[8,3,9]`'s 111.1 / 121.7, bit for bit; the reload costs ~7% there, so packer L1 accumulation is bounded at +7-8% before its read-modify-write (2-5x a plain pack): below its line. Small blocks re-read their operands: with gathers 21-61 |
 | [Review K2: the instruction census; the reload and the packs bind, not the feed](#review-k2-the-instruction-census-the-reload-and-the-packs-bind-not-the-feed-2026-11-26-card-0) | 2026-11-26 | T0's ~15 words a pair are two thirds the reload's configuration switches; skipped with the gathers, the reload's removal lifts the kernel's ceiling **1.28-1.53x** (H1 111.0 / 138.2 -> 170.3 / 177.5 TFLOPS), the default 0-2%. T2's pack loops under the `MOP` cut its words 38% for no time (killed): the packer's FP32 packs a chunk bind next |
 | [Review K0: the GEMM kernel's roles metered; its feed binds](#review-k0-the-gemm-kernels-roles-metered-its-feed-binds-2026-11-26-card-0) | 2026-11-26 | with the gathers skipped (H1 111.0 / 138.2 TFLOPS) T0 pushes ~15 words a K-tile pair (HiFi2; ~11 LoFi) at 5.5-5.9 cycles a word, unchanged by fidelity, and T2 ~11 at 7.7-8.3: each pushes ~90% of the pipe; retiring batches 2-3%, drains ~1%, the reload 0-2%. LoFi multicast (91.6 against 98.0) loses because the kernel outruns its senders' strips (readers wait 987 of 1,546 us on credits) |
@@ -462,6 +463,28 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## H23 bounded: the per-`B`-tile base rewrite (2026-11-26, card 0)
+
+At a deep `kq` the block kernel's ceiling is T0 again (review K1): ~8.8 words a K-tile pair on a first chunk at
+`[4,16,4]` (`matmul::tests::block_kernel_census`), ~4.5 of them each further `B` tile's base rewrite in a `K` step (a
+wait for the unpacker to idle, the add, the settle, the `WRCFG`, a `NOP`, the stall), whose body also overflows the
+32-slot replay buffer so every `K` step is pushed whole. The bound: `matmul::probe_one_b_column` unpacks every `B` tile
+of a subblock's step from its first column with none of that (wrong results by design, reads in the block's own `B`
+half), the same blocks fixed as the K1 sweep, every gather skipped, card 0, `profile` image, tree `8ad69c9`; runs
+`1795712980` (`[4,16,4]`), `1795713040` (`[2,16,8]`), `1795713091` (`[8,4,9]`).
+
+| block | the K1 sweep's ceiling | no rewrite | no rewrite, no reload |
+|---|--:|--:|--:|
+| `[4,16,4]` | 183.9 / 209.7 | **219.9 / 256.4** | 245.7 / 284.3 |
+| `[2,16,8]` | 183.3 / 209.4 | **222.7 / 258.7** | 237.4 / 284.1 |
+| `[8,4,9]` | 129.1 / 139.7 | 143.3 / 154.1 | 197.8 / 220.2 |
+
+(TFLOPS, HiFi2 / LoFi.) T0 pushes 40k words, not 183k, and waits (15.7 cycles a word, its drains 88-115 us: the
+unpacker busy); T1 and T2 then run ~590 / ~500 us of a ~600 / ~520 us pipe. **H23 clears its line by 20-24%** at the
+deep-`kq` blocks: an address counter that steps a subblock's `B` tiles (by column, `count` slots apart; tt-metal's
+matmul unpack steps tiles the same way) would take the ceiling toward ~220 / 256 TFLOPS, bit for bit under either
+contract. Like the deep `kq` itself, it reaches a model only with its operands shared (G1).
 
 ## Review K1 bounded: a deeper `kq` lifts the kernel's ceiling, the accumulation does not (2026-11-26, card 0)
 
