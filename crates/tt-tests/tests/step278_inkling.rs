@@ -453,3 +453,73 @@ fn teacher(model: &Inkling<Flex>) -> Vec<Vec<Vec<f32>>> {
         })
         .collect()
 }
+
+/// The whole model with **BFP8 experts** on the card, eagerly, teacher-forced over HuggingFace's
+/// prompt set (`Inkling::pretrained_for_inference_in_parts`: the experts stored first, then the
+/// embedding table and the head in 64 pieces, ~3.6 MB a channel each, a run the channels still hold
+/// beside 27 GB of BFP8 experts; the whole tables, 232 MB a channel, find none, nor do eight pieces'
+/// 29 MB, nor the traces' 8.6 GB). Held as
+/// the traced BFP4 model is, against burn-flex on its own stored values (the experts rounded to
+/// BFP8): top-1 and top-5 against HuggingFace at least the emulated model's less 2 points, mean PCC
+/// against it at least 1 less 0.005.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask silicon --release --device 1 --timeout-secs 7200 --filter step278_inkling::the_model_with_bfp8"
+)]
+fn the_model_with_bfp8_experts_agrees_with_transformers_eagerly() {
+    use tt_models::generate::EagerDecoder;
+    use tt_models::inkling::INKLING_2_MINI;
+    use tt_models::prompt_sets::{agreement, inkling_2_mini::CASES};
+    use tt_models::quant::Format;
+    let emulated = tt_ttsim::outside_fork(|| {
+        let (model, _) = Inkling::<Flex>::pretrained(&INKLING_2_MINI, &FlexDevice).unwrap();
+        teacher(&model.emulating(burn_tt::Numerics::Performance, Format::Bfp8))
+    });
+    let baseline = agreement(&CASES, &emulated, &emulated);
+    eprintln!(
+        "burn-flex, BFP8 experts and projections emulated, against HuggingFace (the baseline): {baseline}"
+    );
+    let config = Config {
+        tiles: Some(burn_tt::TileChoice::All),
+        ..Config::default()
+    };
+    let emulated = &emulated;
+    tt_tests::burn_device::with_device(config, |d| {
+        let t0 = std::time::Instant::now();
+        let (model, _) = Inkling::<burn_tt::TtBackend>::pretrained_for_inference_in_parts(
+            &INKLING_2_MINI,
+            burn_tt::Numerics::Performance,
+            Format::Bfp8,
+            &d,
+            64,
+        )
+        .unwrap();
+        // Storing runs as it is queued: wait for it, so a failure is named here.
+        let free = burn_tt::gddr_free_bytes(d).unwrap();
+        eprintln!(
+            "BFP8 experts: loaded and stored in {:.1} s; GDDR free (fullest channel, all) {free:?}",
+            t0.elapsed().as_secs_f64()
+        );
+        let got: Vec<Vec<Vec<f32>>> = CASES
+            .iter()
+            .map(|c| {
+                let n = c.continuation.len();
+                let t0 = std::time::Instant::now();
+                let g = model.forced(c.prompt, &c.continuation[..n - 1], Precision::F32, &d);
+                eprintln!(
+                    "{:?}: {} positions in {:.1} s",
+                    c.chat,
+                    g.logits.len(),
+                    t0.elapsed().as_secs_f64()
+                );
+                g.logits
+            })
+            .collect();
+        let a = agreement(&CASES, &got, emulated);
+        eprintln!("BFP8 experts, eager: against HuggingFace, PCC against the emulated model: {a}");
+        assert!(a.top1 >= baseline.top1 - 0.02, "BFP8 top-1: {a}");
+        assert!(a.top5 >= baseline.top5 - 0.02, "BFP8 top-5: {a}");
+        assert!(a.pcc_mean >= 1.0 - 0.005, "BFP8 PCC: {a}");
+    });
+}

@@ -540,6 +540,12 @@ pub struct Inkling<B: Backend> {
     /// The experts, where they are not dense matrices on the module.
     #[module(skip)]
     bank: Option<Arc<ExpertBank>>,
+    /// The embedding table and the head as row and column pieces of one shape (bar the last), where
+    /// [`Inkling::pretrained_for_inference_in_parts`] made them so (each a run a channel holds
+    /// beside 27 GB of BFP8 experts, where the whole table's 232 MB a channel finds none); then
+    /// `embed` and `unembed` are never made on the device.
+    embed_parts: Vec<Param<Tensor<B, 2>>>,
+    unembed_parts: Vec<Param<Tensor<B, 2>>>,
     /// The scales of ones the unit norms take on the card ([`unit`]): not the checkpoint's.
     ones_hidden: Param<Tensor<B, 1>>,
     ones_head: Param<Tensor<B, 1>>,
@@ -1670,14 +1676,26 @@ impl<B: Backend> Inkling<B> {
     /// The logits `[1, unpadded_vocab]` of a normed row `[1, hidden]`, soft-capped.
     fn head(&self, last: Tensor<B, 2>) -> Tensor<B, 2> {
         let cfg = &self.config;
-        let weight = self.unembed.weight.val();
-        let logits = if weight.dtype() == DType::BF16 {
-            // The BF16 table read where it lies, an F32 result (`burn_tt::matmul_wide`).
-            let last = last.cast(DType::F32);
-            burn_tt::matmul_wide(&last, &weight)
-                .unwrap_or_else(|| last.matmul(weight.cast(DType::F32)))
+        let product = |last: Tensor<B, 2>, weight: Tensor<B, 2>| {
+            if weight.dtype() == DType::BF16 {
+                // The BF16 table read where it lies, an F32 result (`burn_tt::matmul_wide`).
+                let last = last.cast(DType::F32);
+                burn_tt::matmul_wide(&last, &weight)
+                    .unwrap_or_else(|| last.matmul(weight.cast(DType::F32)))
+            } else {
+                last.matmul(weight).cast(DType::F32)
+            }
+        };
+        let logits = if self.unembed_parts.is_empty() {
+            product(last, self.unembed.weight.val())
         } else {
-            last.matmul(weight).cast(DType::F32)
+            Tensor::cat(
+                self.unembed_parts
+                    .iter()
+                    .map(|w| product(last.clone(), w.val()))
+                    .collect(),
+                1,
+            )
         };
         let logits = if logits.dims()[1] > cfg.unpadded_vocab {
             logits.narrow(1, 0, cfg.unpadded_vocab)
@@ -1689,8 +1707,42 @@ impl<B: Backend> Inkling<B> {
 
     /// The normed embedding rows of `tokens` (`[1, t]`), F32.
     pub fn embed(&self, tokens: Tensor<B, 2, Int>) -> Tensor<B, 3> {
-        self.embed_norm
-            .forward(self.embed.forward(tokens).cast(DType::F32))
+        if self.embed_parts.is_empty() {
+            return self
+                .embed_norm
+                .forward(self.embed.forward(tokens).cast(DType::F32));
+        }
+        // Each piece's rows of the tokens it holds, the others' masked to zero, summed.
+        let [n, t] = tokens.dims();
+        let ids = tokens.reshape([t]);
+        let mut rows: Option<Tensor<B, 2>> = None;
+        let mut first = 0i64;
+        for part in &self.embed_parts {
+            let w = part.val();
+            let len = w.dims()[0] as i64;
+            let local = ids.clone().sub_scalar(first);
+            let inside = local
+                .clone()
+                .greater_equal_elem(0)
+                .bool_and(local.clone().lower_elem(len));
+            let got = w
+                .select(0, local.clamp(0, len - 1))
+                .cast(DType::F32)
+                .mask_fill(
+                    inside
+                        .bool_not()
+                        .reshape([t, 1])
+                        .expand([t, self.config.hidden]),
+                    0.0,
+                );
+            rows = Some(match rows {
+                None => got,
+                Some(r) => r + got,
+            });
+            first += len;
+        }
+        let x = rows.expect("a piece").reshape([n, t, self.config.hidden]);
+        self.embed_norm.forward(x)
     }
 }
 
@@ -1772,6 +1824,8 @@ impl<B: Backend> Inkling<B> {
                 .then(|| param([2 * config.loop_len(), config.hidden], device)),
             config: *config,
             bank: None,
+            embed_parts: Vec::new(),
+            unembed_parts: Vec::new(),
             ones_hidden: Param::from_tensor(Tensor::ones([config.hidden], device)),
             ones_head: Param::from_tensor(Tensor::ones([config.head_dim], device)),
             numerics: None,
@@ -1802,7 +1856,7 @@ impl<B: Backend> Inkling<B> {
     }
 
     pub fn device(&self) -> B::Device {
-        self.embed.weight.val().device()
+        self.ones_hidden.val().device()
     }
 
     /// The pretrained checkpoint (`cargo xtask fetch-weights --model inkling-2-mini`) with the shape
@@ -1825,14 +1879,62 @@ impl<B: Backend> Inkling<B> {
         bank: ExpertBank,
         bf16_tables: bool,
     ) -> Result<(Self, Loaded), LoadError> {
+        Self::load_in(config, device, path, bank, bf16_tables, 1)
+    }
+
+    /// [`Self::load`] with the tables in `parts` pieces of the vocabulary (1: whole).
+    fn load_in(
+        config: &InklingConfig,
+        device: &B::Device,
+        path: Vec<std::path::PathBuf>,
+        bank: ExpertBank,
+        bf16_tables: bool,
+        parts: usize,
+    ) -> Result<(Self, Loaded), LoadError> {
         let model = Self::skeleton(config, device);
-        let (model, loaded) = load_checkpoint(model, &path[0], config, bf16_tables)?;
+        let (model, loaded, stashed) =
+            load_checkpoint(model, &path[0], config, bf16_tables, parts > 1)?;
         let mut model = model
             .map(&mut ToF32 {
                 keep_tables: bf16_tables,
                 path: Vec::new(),
             })
             .prepared();
+        // The pieces, each `width` rows of the vocabulary (whole tiles), the last the rest.
+        let width = config.vocab.div_ceil(parts).div_ceil(32) * 32;
+        for (name, bits, shape) in stashed {
+            let bf16 = |v: Vec<u32>, shape: [usize; 2]| {
+                let v: Vec<burn::tensor::bf16> = v
+                    .into_iter()
+                    .map(|b| burn::tensor::bf16::from_bits(b as u16))
+                    .collect();
+                Param::from_tensor(Tensor::<B, 2>::from_data(TensorData::new(v, shape), device))
+            };
+            let (r, c) = (shape[0], shape[1]);
+            if name.ends_with(".unembed.weight") {
+                // `[hidden, vocab]`: pieces of columns.
+                model.unembed_parts = (0..c)
+                    .step_by(width)
+                    .map(|j0| {
+                        let w = width.min(c - j0);
+                        let mut v = Vec::with_capacity(r * w);
+                        for i in 0..r {
+                            v.extend_from_slice(&bits[i * c + j0..i * c + j0 + w]);
+                        }
+                        bf16(v, [r, w])
+                    })
+                    .collect();
+            } else {
+                // `[vocab, hidden]`: pieces of rows.
+                model.embed_parts = (0..r)
+                    .step_by(width)
+                    .map(|i0| {
+                        let n = width.min(r - i0);
+                        bf16(bits[i0 * c..(i0 + n) * c].to_vec(), [n, c])
+                    })
+                    .collect();
+            }
+        }
         model.bank = Some(Arc::new(bank));
         Ok((model, loaded))
     }
@@ -1947,6 +2049,30 @@ impl<B: burn_tt::storage::StorageBackend> Inkling<B> {
         Ok((model.storing(numerics, experts), loaded))
     }
 
+    /// [`Self::pretrained_for_inference`] with the embedding table and the head in `parts` pieces:
+    /// what fits BFP8 experts on one card (run eagerly: its traces do not fit beside them). Stored
+    /// first, the experts leave ~611 MB a channel in runs shorter than a whole table's 232 MB.
+    pub fn pretrained_for_inference_in_parts(
+        config: &InklingConfig,
+        numerics: burn_tt::Numerics,
+        experts: Format,
+        device: &B::Device,
+        parts: usize,
+    ) -> Result<(Self, Loaded), LoadError> {
+        let path = weights_files(INKLING_FILES.0, &[INKLING_FILES.1]);
+        let bank = ExpertBank::open(&path[0], config)?;
+        let dense: Vec<Vec<DenseChunk<B>>> = (0..config.layers)
+            .map(|i| dense_layer::<B>(&bank, i, config, experts, device))
+            .collect();
+        let bank_for_load = ExpertBank::open(&path[0], config)?;
+        let (mut model, loaded) = Self::load_in(config, device, path, bank_for_load, true, parts)?;
+        for (l, chunks) in model.layers.iter_mut().zip(dense) {
+            l.mlp.dense = chunks;
+        }
+        model.bank = None;
+        Ok((model.storing(numerics, experts), loaded))
+    }
+
     /// A model whose experts are dense already ([`Self::new`]'s random ones) as
     /// [`Self::for_inference`] makes it: the experts stored in `experts`, the rest in `numerics`'
     /// formats. For probes of the card's model at other shapes.
@@ -1966,7 +2092,14 @@ impl<B: burn_tt::storage::StorageBackend> Inkling<B> {
 
     /// The non-expert matrices put into `numerics`' formats (the experts are already dense).
     fn storing(self, numerics: burn_tt::Numerics, experts: Format) -> Self {
-        let mut model = crate::quant::apply(self, &plan(numerics, experts), &crate::quant::Native);
+        // Tables in pieces: the whole ones are never made, so the plan must not touch them.
+        let plan = if self.embed_parts.is_empty() {
+            plan(numerics, experts)
+        } else {
+            let p = crate::quant::Plan::new().rule("embed.weight", Format::F32);
+            plan_onto(p, numerics, experts)
+        };
+        let mut model = crate::quant::apply(self, &plan, &crate::quant::Native);
         model.numerics = Some(numerics);
         model
     }
@@ -2027,6 +2160,10 @@ struct FromCheckpoint<'a> {
     tensors: &'a safetensors::SafeTensors<'a>,
     /// The embedding table and the head kept in the file's BF16 (logical BF16 tensors).
     bf16_tables: bool,
+    /// The tables' values set aside (BF16 bits, the head transposed) rather than made whole on the
+    /// device: [`Inkling::pretrained_for_inference_in_parts`] makes them pieces.
+    stash_tables: bool,
+    stashed: Vec<(String, Vec<u32>, Vec<usize>)>,
     path: Vec<String>,
     containers: Vec<String>,
     consumed: Vec<String>,
@@ -2107,6 +2244,12 @@ impl<B: Backend> ModuleMapper<B> for FromCheckpoint<'_> {
                 .push(format!("'{name}' is {shape:?}, the module's {want:?}"));
             return param;
         }
+        if table && self.stash_tables {
+            assert!(bf16, "the checkpoint's tables are BF16");
+            self.stashed.push((name.clone(), bits, want));
+            self.consumed.push(name);
+            return param; // never made on the device
+        }
         let data = if bf16 && table && self.bf16_tables {
             let v: Vec<burn::tensor::bf16> = bits
                 .iter()
@@ -2129,12 +2272,14 @@ impl<B: Backend> ModuleMapper<B> for FromCheckpoint<'_> {
 /// parameter the file lacks, a shape that differs, or a tensor of the file nothing reads is an
 /// error, but for the experts (an [`ExpertBank`] reads them), the vision tower and the layers a
 /// prelude drops.
+#[allow(clippy::type_complexity)]
 fn load_checkpoint<B: Backend>(
     model: Inkling<B>,
     path: &Path,
     cfg: &InklingConfig,
     bf16_tables: bool,
-) -> Result<(Inkling<B>, Loaded), LoadError> {
+    stash_tables: bool,
+) -> Result<(Inkling<B>, Loaded, Vec<(String, Vec<u32>, Vec<usize>)>), LoadError> {
     let f = std::fs::File::open(path).map_err(|e| LoadError::Store(e.to_string()))?;
     // SAFETY: the pinned checkpoint is read-only and verified; nothing writes it while mapped.
     let file = unsafe { memmap2::Mmap::map(&f) }.map_err(|e| LoadError::Store(e.to_string()))?;
@@ -2143,6 +2288,8 @@ fn load_checkpoint<B: Backend>(
     let mut mapper = FromCheckpoint {
         tensors: &tensors,
         bf16_tables,
+        stash_tables,
+        stashed: Vec::new(),
         path: Vec::new(),
         containers: Vec::new(),
         consumed: Vec::new(),
@@ -2179,12 +2326,14 @@ fn load_checkpoint<B: Backend>(
         }
     }
     if problems.is_empty() {
+        let stashed = std::mem::take(&mut mapper.stashed);
         Ok((
             model,
             Loaded {
                 applied: consumed.len(),
                 ignored,
             },
+            stashed,
         ))
     } else {
         Err(LoadError::Mismatch(problems))
@@ -2194,6 +2343,15 @@ fn load_checkpoint<B: Backend>(
 /// The formats `numerics` stores the non-expert matrices in ([`Inkling::for_inference`]), its
 /// experts in `experts`.
 fn plan(numerics: burn_tt::Numerics, experts: Format) -> crate::quant::Plan {
+    plan_onto(crate::quant::Plan::new(), numerics, experts)
+}
+
+/// [`plan`]'s rules after `first`'s.
+fn plan_onto(
+    first: crate::quant::Plan,
+    numerics: burn_tt::Numerics,
+    experts: Format,
+) -> crate::quant::Plan {
     let stored = match numerics {
         burn_tt::Numerics::Reference => {
             assert_eq!(
@@ -2213,7 +2371,7 @@ fn plan(numerics: burn_tt::Numerics, experts: Format) -> crate::quant::Plan {
     };
     // The head stays as loaded: the checkpoint's BF16 values as a BF16 table
     // (`pretrained_for_inference`, read with an F32 result) or F32.
-    let mut plan = crate::quant::Plan::new().rule("unembed", Format::F32);
+    let mut plan = first.rule("unembed", Format::F32);
     for m in [
         ".wq_du",
         ".wk_dv",
@@ -2825,6 +2983,30 @@ mod tests {
             let w = worst(a, b);
             assert!(w < 1e-3, "{w}");
         }
+    }
+
+    /// The tables in pieces (the lookup a masked select a piece, summed; the head a product a
+    /// piece, concatenated) compute what the whole tables do.
+    #[test]
+    fn tables_in_pieces_are_the_whole_tables() {
+        let whole = Inkling::<Flex>::new(&TOY, &FlexDevice);
+        let mut parts = whole.copied_to::<Flex>(&FlexDevice);
+        let e = whole.embed.weight.val();
+        let u = whole.unembed.weight.val();
+        parts.embed_parts = (0..3)
+            .map(|i| Param::from_tensor(e.clone().narrow(0, i * 32, 32)))
+            .collect();
+        parts.unembed_parts = (0..3)
+            .map(|i| Param::from_tensor(u.clone().narrow(1, i * 32, 32)))
+            .collect();
+        let prompt: Vec<i32> = vec![3, 40, 77, 89, 0, 63];
+        let mut a = whole.state(&FlexDevice);
+        let mut b = parts.state(&FlexDevice);
+        let w = worst(
+            &logits(&whole, &mut a, &prompt),
+            &logits(&parts, &mut b, &prompt),
+        );
+        assert_eq!(w, 0.0, "{w}");
     }
 
     #[test]

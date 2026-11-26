@@ -115,14 +115,16 @@ than the host's 62 GB or the card's 32 GB:
   - **Recorded:** what BFP4 costs: the emulated model against burn-flex F32, PCC 0.947 and 8.6
     points of top-1 against HuggingFace (burn-flex F32: 100%). The 1.7B's BFP4 `gate|up` option is
     recorded for the same reason.
-- [ ] **BFP8 experts on the card: blocked, out of this lane's scope.** Their quality, emulated on
-  burn-flex: top-1 **99.22%**, top-5 100% against HuggingFace (BFP4's: 91.41%, 99.22%), so BFP8 is
-  the format worth fitting. They do not fit one card through today's loading, which packs every
-  stored matrix on the card from an F32 copy: experts first, ~611 MB free a channel is left and the
-  tables find no run (2026-11-25); tables and the rest first, the experts staged in chunks of 32
-  (42 MB a channel) and then of 8 (10.6 MB) find none either, the channels left with 551 MB free in
-  runs of at most 5.5 MB (2026-11-26, card 1). The fix is host-side packing (an upload of packed
-  BFP tiles: `burn_tt::storage`, `Session`), which this lane may not touch; or two cards.
+- [x] **BFP8 experts on the card, eagerly** (`step278_inkling::the_model_with_bfp8_...`, card 1,
+  2026-11-26, `1795656360`): top-1 **99.22%**, top-5 **100%** against HuggingFace, PCC **0.999243**
+  (least 0.978) against burn-flex on its stored values (whose own agreement is 99.22% / 100%; BFP4's
+  is 91.41% / 99.22%). Eager (~7.3 s a position): the traces' 8.6 GB do not fit beside 27 GB of BFP8
+  experts. What fits them: the experts stored first (`pretrained_for_inference_in_parts`), then the
+  embedding table and the head in 64 pieces (~3.6 MB a channel each). Today's loading packs every
+  stored matrix on the card from an F32 copy, and the channels fragment: the whole tables (232 MB a
+  channel) and eight pieces (29 MB) found no run; loading the tables first, the experts staged in
+  chunks of 32 or 8 found none either (runs of 5.5 MB). Traced BFP8 needs host-side packing (an
+  upload of packed BFP tiles: `burn_tt::storage`, `Session`, out of this lane's scope) or two cards.
 - [x] Decode at batch 1: **312.1 ms a step** host-timed (`1795647097`), 325.5 ms on the card profiled
   (`1795650717`, 394 replays, 6,545 of 6,647 ops stamped). Scoreboard and log rows.
 - [x] `step12_mnist` on card 1: 8 of 8 (its two-chip gate also opened card 0: roadmap, the runner's
