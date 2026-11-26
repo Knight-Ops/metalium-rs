@@ -252,14 +252,16 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 - [ ] **Qwen3.5-4B** ([new-architectures.md](new-architectures.md)):
   - The delta-rule step in fewer ops: ~25 non-product ops a DeltaNet layer, 776 at 16.8 ms a step; tt-metal ~10. Re-measured 2026-11-16 ([log](../learnings/performance-log.md#qwen35-4bs-prefill-and-decode-by-op-class-2026-11-16-card-0)): a step is 35.5 ms on the card, the weight products 13.2 of it at 404 GB/s and the 945 other ops 22.3.
   - Deal evenly only where the uneven deal is not already at the card's read rate: ≤ 0.2 ms; bracket under the 0.5% rule.
-  - The trace build: 644-1,487 s, host-bound, cause not found.
+  - ~~The trace build: 644-1,487 s, host-bound, cause not found~~: the residency planner (767 s of a 905 s build on
+    card 1); 140 s with it scaled ([residency-scaling.md](residency-scaling.md), 2026-11-26).
   - Chunked (WY) prefill: 3.7 s for 256 tokens today. Profiled 2026-11-16 (same log): a 16-token chunk is 216 ms, 58% of it the token-at-a-time recurrence's 3,457 small products and 43 ms barriers; the weight products are 24.5 ms. Bound: 2.4x at chunks of 16 with the recurrence gone, more once chunks can grow past 16.
 - [ ] **Gemma 4 E4B (Nemotron-3.5-Bolt) and MOSS-Image traced.**
 - [ ] **Inkling 2 Mini** ([inkling-2-mini.md](inkling-2-mini.md)), a parallel lane on card 1: a looped
   mixture-of-experts decoder (24 layers, the middle 12 three times; 128 experts, top 8; NVFP4/MXFP8
   experts). Correct on burn-flex (identical top-10, logits within 2e-5 of HuggingFace) and on the card,
-  traced: **146.3 ms a step** at batch 1 with the routed MoE (the experts chosen on the card and read
-  alone, bit for bit the dense form), BFP4 experts, from 312 with every expert computed (2026-11-26,
+  traced: **143.2 ms a step** at batch 1 with the routed MoE (the experts chosen on the card and read
+  alone, bit for bit the dense form) and L1 residency (146.2 without), BFP4 experts, from 312 with every
+  expert computed (2026-11-26,
   card 1, [log](../learnings/performance-log.md#inkling-2-mini-routed-the-experts-chosen-on-the-card-read-alone-2026-11-26-card-1)).
   Next, by measured worth (the step on the card: 158.6 ms, 5,529 ops):
   - op count: 4,683 ops under 40 us (83 ms); fusers for the elementwise, norm, convolution and gate
@@ -292,11 +294,9 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 
 ## Burn backend and conformance
 
-- [ ] **Planned residency's planner on large captures** (active: [residency-scaling.md](residency-scaling.md); found 2026-11-26, card 1, the Inkling lane;
-  [operating notes](../learnings/silicon-operating-notes.md)): `residency::Plan::make_inner` leaves one class out
-  at a time and re-runs the first fit each time (`assign`, quadratic in the classes): 11,075 classes, ~160 ms a
-  fit, minutes a capture for a toy Inkling step once every op could be planned. Leave out in batches, or bound
-  the classes. Worth checking against Qwen3.5's unexplained 644-1,487 s trace builds.
+- [x] ~~**Planned residency's planner on large captures**~~ ([residency-scaling.md](residency-scaling.md), 2026-11-26):
+  the same plans, from minutes to under a second a capture; Qwen3.5-4B's trace build 905 -> 140 s (767 s of it was
+  the planner).
 - [ ] **Burn's `scatter` of a few indices composes one op an index on the card** (an Inkling router's 8 weights
   into `[1, 128]`: ~8 ops and ~1 ms a call, ~45 ms of a 212 ms step; found 2026-11-26): a native
   `float_scatter_add` for a row of indices.

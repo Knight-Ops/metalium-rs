@@ -1843,9 +1843,13 @@ binds the next model this size:
   budget, and leaves one class out at a time, each time re-running the first fit (`assign`, ~160 ms
   at that size, quadratic in the classes): minutes a capture, ~4 a plan, several plans a build. A
   traced build that took 2-4 s with residency off timed out at 300 s with it on. The Inkling gates
-  turn residency off for their captures (`step278_inkling::traces_on`), which is what the model had
-  while its router sorted. Unexplained trace builds of other large captures (Qwen3.5's 644-1,487 s,
-  roadmap) are worth checking against this.
+  turned residency off for their captures (`step278_inkling::traces_on`), which is what the model had
+  while its router sorted (a capture with an op that planned no L1 layout, the sort's, is not planned). Unexplained trace builds of other large captures (Qwen3.5's 644-1,487 s,
+  roadmap) are worth checking against this. **Fixed** (`docs/plans/residency-scaling.md`, 2026-11-26): the
+  leaving-out order sorted once, a live-bytes lower bound skipping the fits that cannot fit, a bucketed first
+  fit; the same plans. The toy capture plans in 0.21 s (675.8 s before); Qwen3.5-4B's build was 767 s of
+  planning in 905 s, now 3.2 s in 140 s. Inkling's captures are planned again, by default: 143.2 ms a step
+  against 146.2 without (card 1).
 
 ## Handling silicon runs
 

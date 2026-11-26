@@ -186,17 +186,11 @@ fn the_routed_experts_are_the_dense_form_bit_for_bit() {
 
 /// How the model's traces are captured on `d`: reusing their freed tensors' GDDR (a step's ~17,000
 /// ops would otherwise hold every visit's intermediates, a one-row activation whole tile rows), and
-/// without planned L1 residency. Residency never planned this model's captures while its router
-/// sorted (the sort's op takes none), and with the router's top-k on the card its planner meets
-/// ~11,000 tensor classes, ~160 ms a first fit, one left out at a time: minutes a capture, past
-/// every gate's limit (card 1, 2026-11-26; `docs/completed-plans/sparse-moe.md`).
+/// planned for L1 residency as every capture is by default: 143.2 ms a step against 146.2 without
+/// (BFP4 experts, routed, card 1, by process ABBA, `docs/plans/residency-scaling.md`), at ~165 s more
+/// of trace build. (Residency was off here while its planner took minutes on these captures.)
 fn traces_on(d: burn_tt::TtDevice) {
     burn_tt::set_capture_reuse(d, true).unwrap();
-    // `TT_INKLING_RESIDENCY` leaves residency planning on (the silicon runner passes the caller's
-    // environment): the on/off comparison, `docs/plans/residency-scaling.md`.
-    if std::env::var_os("TT_INKLING_RESIDENCY").is_none() {
-        burn_tt::set_residency(d, 0).unwrap();
-    }
 }
 
 /// "What is the capital of France?" in the model's chat template (`tt-models`' `inkling_host`).

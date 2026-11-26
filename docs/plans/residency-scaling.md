@@ -47,9 +47,11 @@ The old planner stays, test-only, as `Plan::make_rows_reference`.
   sweep's comparison off by one).
 - [x] 2b. Old against new on every recorded graph, plan for plan (`TT_RESIDENCY_COMPARE`): the toy Inkling's,
   SmolLM2-1.7B's six, Qwen3.5-4B's four.
-- [ ] 3. Gates: the residency gates on ttsim and card 1, `step278_inkling` with residency on and off, `step12_mnist`'s
-  single-card tests on card 1.
-- [ ] 4. Inkling with residency on and off; Qwen3.5-4B's trace build before and after.
+- [x] 3. Gates: the residency gates (`step197`, `step217`, `step219`, `step220`, `step221`, `step222`, `step228`) on ttsim
+  and card 1 (28 of 28, `1795722082`); `step278_inkling` with residency on (`1795718387`, `1795722125`) and off
+  (`TT_RESIDENCY=0`, `1795722188`); `step12_mnist`'s single-card tests on card 1 (7 of 7, `1795722125`).
+- [x] 4. Inkling with residency on and off (ABBA, profiles; on by default now); Qwen3.5-4B's trace build before and
+  after.
 
 ## Results
 
@@ -69,3 +71,44 @@ bound reaches the budget at exactly the count whose fit fits.
 card 1): **905.1 s with the old planner, 767 s of it planning** (four captures: 18.4, 20.1, 198.7, 530.1 s;
 `1795716028`). The roadmap's 644-1,487 s builds were this planner. **With the new planner: 139.6 s, planning 3.2 s**
 (0.21, 0.22, 1.06, 1.72 s; the same tokens and decode steps, `1795717959`): -85%.
+
+**Inkling 2 Mini with residency on and off** (BFP4 experts, routed, traced, batch 1, performance contract; release,
+card 1, every tile, steps attending to 64 positions, chunks of 8, capture reuse on; one process a run, ABBA):
+
+| Residency | Run | Decode, median of 23 (p10-p90) | GDDR free after the traces (fullest channel, all) |
+|---|---|--:|--:|
+| off | `1795719064` | 146.26 ms (146.20-146.31) | 1.148 / 9.29 GB |
+| on | `1795719446` | **143.13 ms** (143.06-143.17) | 1.158 / 9.38 GB |
+| on | `1795719993` | **143.23 ms** (143.18-144.94) | 1.158 / 9.38 GB |
+| off | `1795720545` | 146.23 ms (146.15-146.28) | 1.148 / 9.29 GB |
+
+**Residency on: 143.2 ms a step, -3.1 ms (-2.1%)**, the same tokens; traced bit for bit its eager schedule
+(`step278_inkling::the_model_s_routed_experts_are_its_dense_form_bit_for_bit`, `1795718387`). Its captures plan in
+0.83 s (the step, 12,346 ops) and 4.4 s (the chunk of 8, 27,710 ops); the traces build in 287 s against ~120 s (a planned
+capture runs its step twice). **The default for the model's traces is now on** (`step278_inkling::traces_on` no longer turns
+it off). The toy model: 109 ms a step against ~160.
+
+On the card (profile mode, median of 394 replays): **153.8 ms** a replay with residency (`1795720978`, 5,430 ops, 155.2 ms
+of spans) against 157.3 without (`1795711095`, 5,529 ops, 158.6 ms):
+
+| Op class | Off (ms) | On (ms) | |
+|---|--:|--:|--:|
+| other products (projections, gates, mixes, head) | 26.4 | 30.5 | +4.1 |
+| MoE: router | 25.9 | 25.9 | 0 |
+| other elementwise and layout | 22.1 | 20.9 | -1.2 |
+| norms and L2 clips | 18.7 | 18.1 | -0.6 |
+| broadcasts | 13.7 | 13.7 | 0 |
+| MoE: routed expert products | 11.5 | 13.7 | +2.2 |
+| attention core and residual mixes | 9.2 | 9.2 | 0 |
+| short convolutions | 6.6 | 6.3 | -0.3 |
+| MoE: activation chain, message gates | 10.4 | 2.5 | -7.9 |
+| the rest (KV writes, concatenations, lookup, packing) | 14.1 | 14.1 | 0 |
+| **step (spans)** | **158.6** | **155.2** | **-3.4** |
+
+(Planned, the activation chain's and the message gates' ops are grouped with their neighbours under other labels: 43
+ops where 144 were, so their -7.9 ms is spread over the other classes' changes.) Residency removes 99 ops and the
+small ops' GDDR round trips; the products whose operands it holds resident are slower (+6.3 ms); the step is 3.4 ms
+shorter on the card, 3.1 host-timed.
+
+**Qwen3.5-4B** (`step263`, card 1): the trace build 905.1 s -> **139.6 s**, the same tokens and decode steps
+(`1795716028`, `1795717959`).

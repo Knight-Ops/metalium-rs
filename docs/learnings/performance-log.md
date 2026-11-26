@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Residency's planner scaled; Inkling with residency](#residencys-planner-scaled-and-inkling-2-mini-with-residency-2026-11-26-card-1) | 2026-11-26 | the planner's plans unchanged, from minutes to under a second a capture; Qwen3.5-4B's trace build 905 -> 140 s; Inkling 2 Mini with residency **143.2 ms a step** (146.2 off, ABBA); card 1, `1795717959`, `1795719064`-`1795720545`, `1795720978` |
 | [Inkling 2 Mini routed](#inkling-2-mini-routed-the-experts-chosen-on-the-card-read-alone-2026-11-26-card-1) | 2026-11-26 | traced, routed MoE (top-k on the card, `GATHER_INDEXED`), BFP4 experts: **146.3 ms a step** at batch 1, from 312.1 dense (-53%); the MoE 44 ms of a 158.6 ms step, the router 25.9 of it; fusers worth up to ~45 ms, fused attention ~12-20; card 1, `1795710240`, `1795711095` |
 | [Inkling 2 Mini on card 1](#inkling-2-mini-on-card-1-traced-a-dense-moe-and-where-its-step-goes-2026-11-25-card-1) | 2026-11-25 | traced, dense MoE, BFP4 experts: **312 ms a step** at batch 1; the experts' products 25%, their activation chains 23%; the sparse MoE worth ~156 ms, the fused attention ~20-35 ms; card 1, `1795647097`, `1795650717` |
 | [W2: `A` laid by row killed](#w2-a-laid-by-row-killed-the-cards-products-no-faster-its-elementwise-ops-slower-2026-11-19-card-0) | 2026-11-19 | P4 lost: the 1.7B's prefill **+4.8% at 256 tokens, +3.4-6.4% at 512-2,000**, ViT-Tiny +62%, ResNet-18 +43% (ABBA). On the card the products' requests fell 2.6x and they ran +2%: `A`'s requests did not bind them in the model; elementwise ops on tensors laid by row lost 25-27% (a row's tiles on one channel). The vision models lost on the host (no DMA path). Deleted |
@@ -451,6 +452,27 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Residency's planner scaled, and Inkling 2 Mini with residency (2026-11-26, card 1)
+
+[residency-scaling.md](../plans/residency-scaling.md). The planner (`residency::Plan::make_rows`) now sorts the
+leaving-out order once, skips the fits a live-bytes lower bound rules out, and first-fits through op buckets: the same
+plans, field for field (random graphs and every recorded capture against the old planner, kept test-only).
+
+| Captures (host-only, recorded) | Old | New |
+|---|--:|--:|
+| toy Inkling decode step (12,822 ops) | 675.8 s | 0.21 s |
+| SmolLM2-1.7B, 6 | 8.3 s | 0.43 s |
+| Qwen3.5-4B, 4 (1,916 to 8,575 ops) | 767 s | 1.4 s |
+
+**Qwen3.5-4B's trace build** (`step263`, card 1): 905.1 s (`1795716028`) -> **139.6 s** (`1795717959`): the roadmap's
+"644-1,487 s, cause not found" was this planner.
+
+**Inkling 2 Mini with residency** (BFP4 experts, routed, traced, batch 1, performance contract, card 1, by process ABBA):
+off 146.26 / 146.23 ms (`1795719064`, `1795720545`), on **143.13 / 143.23 ms** (`1795719446`, `1795719993`): -3.1 ms,
+the same tokens, traced bit for bit. On the card 153.8 ms a replay (`1795720978`) against 157.3: 99 ops fewer and the
+elementwise chains faster, the products reading resident operands +6.3 ms. Trace build ~287 s against ~120 s. Now the
+model's default.
 
 ## Inkling 2 Mini routed: the experts chosen on the card, read alone (2026-11-26, card 1)
 

@@ -146,7 +146,8 @@ barrier analysis takes it as an indexed record (every block its index could name
   layer; the BFP4 model loads in 251 s, its 1.36 GB F32 staging fitting experts first), the routed form
   (`burn_tt::matmul_routed`, one token's three products at a time, `moe_experts`' routed path on the card; the
   dense form behind `inkling::set_routed_experts(false)`). burn-tt: `matmul_routed` (Engine, both engines,
-  the ttsim engine). Residency planning is off for the model's captures (`step278_inkling::traces_on`): it never
+  the ttsim engine). Residency planning was off for the model's captures (`step278_inkling::traces_on`; on again
+  since [residency-scaling.md](../plans/residency-scaling.md): 143.2 ms a step): it never
   planned them while the router sorted, and with the top-k on the card its planner takes minutes a capture
   (`docs/learnings/silicon-operating-notes.md`).
 - [x] 3c. Card 1: routed bit for bit against dense (`step278_inkling`):
