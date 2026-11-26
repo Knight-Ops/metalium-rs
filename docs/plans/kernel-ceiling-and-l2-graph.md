@@ -30,7 +30,7 @@ Read before acting on the review's text: several of its claims are dated, or des
 | T0 and T2 are fed word by word | True, by a scope decision (the fused-push work targeted T1's push-bound SFPU kernels), not a hardware limit. No T0/T2 push measurement exists at prefill blocks | `tt-firmware/src/corpus.rs` (`push_body`, `run_stream` refuse `Thread::INDEX != 1`); `Session::fuse_programs` |
 | The MOP is off | True: off in every matmul (`allow_mop = false` in `Session::matmul_dram`; the block kernels lower with `false`). Judged only on `tt-mnist` under HiFi4 | [ttsim-divergence](../learnings/ttsim-divergence.md) rows 68, AE |
 | A three-role `retire_batch` and a coprocessor drain every batch | True. Never priced alone. Relaxing it needs a proof of who owns the backend's state | `tt-firmware/src/dataflow.rs` (`retire_batch`); `corpus.rs` |
-| Decode reads 245-262 GB/s | The quoted figure is the F32 era's (2026-10-19), but **the gap stands today**: 1.81 GB of BFP8 weights over 6.93 ms of products is ~261 GB/s, against the owner's 90-95%. Its named bound (reads in flight) was metered on 2026-11-02 under BF16, never under BFP8: D0 | [performance-log](../learnings/performance-log.md) |
+| Decode reads 245-262 GB/s | The quoted figure is the F32 era's (2026-10-19). **D0 (2026-11-26):** the step reads 265 GB/s on average, but the products read **402 GB/s in their own spans** (~80%), bound by their reads, within 0.044 ms of their ideal deal; the gap is 2.7 ms of small ops and 1.67 ms of barriers | [performance-log](../learnings/performance-log.md#review-d0-batch-1-decode-at-bfp8-what-binds-now-2026-11-26-card-0) |
 | Streamed `K` and prefetch are off at `m` > 1 (`down` 71 -> 136 us) | True, at batched decode only (`A` is packed only at one row). The deferred W3 lever, up to ~2.4 ms of the batch-32 step | [batched-decode.md](batched-decode.md) P0 |
 | Read the next op's weights during a product's tail | Already the default (F4a.2's read-ahead before the barrier, busy-unit prefetch) | `TT_READ_AHEAD_EARLY`, `TT_BUSY_PREFETCH` |
 | `fast-reads` takes an entry 359 -> 91-175 cycles | True a plain read. It does not reach a `GATHER` or a record, and was never measured on today's contract | roadmap W9 |
@@ -116,11 +116,16 @@ Only if K0 prices it at >= 3%.
 ## Phase D: decode's levers (#3, #4)
 
 ### D0. Batch-1 decode at BFP8: what binds now (off-roadmap; the owner's 90-95% target)
-- [ ] The product meter (`Detail::Pipeline`, the method of [decode-bytes-in-flight.md](decode-bytes-in-flight.md))
+**Done 2026-11-26** (run `1795706103`, [log](../learnings/performance-log.md#review-d0-batch-1-decode-at-bfp8-what-binds-now-2026-11-26-card-0)):
+Step(64) is 7.66 ms on the card. The products read 2,044 MB at 402 GB/s in their spans (T0 starved 63-75%, no role's
+feed binding), every class within 0.044 ms a step of its ideal deal; the 152 other ops take 2.73 ms for 26 MB, the
+barriers 1.67 ms. **Verdict:** the batch-1 gap to 90-95% is the small ops' fixed cost and barriers (D3, G2), not the
+products' reads; no product-read hypothesis is opened.
+- [x] The product meter (`Detail::Pipeline`, the method of [decode-bytes-in-flight.md](decode-bytes-in-flight.md))
   on today's 1.7B batch-1 step, performance contract. A product: effective GB/s, bytes in flight a unit, T0's starve,
   reads issued against completed, the slowest unit against the mean, and the gaps between consecutive products (drain
   bubbles at layer boundaries). Also B against NC on a unit sharing channels.
-- [ ] **The question:** BFP8 halved the bytes but the step moved only 9.83 -> 7.51 ms. Are products still bound by
+- [x] **The question:** BFP8 halved the bytes but the step moved only 9.83 -> 7.51 ms. Are products still bound by
   reads in flight, or now by a request's or an entry's cost, the unpack, or the gaps between ops?
 - Each fix it suggests is a hypothesis checked first against failed-approaches' decode rows (more tile-sized requests,
   rate-sized deals, bank-affine placement, the read-ahead cap: all killed). *Kill:* 3% of the 7.84 ms step (0.24 ms).

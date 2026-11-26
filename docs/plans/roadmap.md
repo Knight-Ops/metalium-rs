@@ -293,7 +293,9 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   the scatter wait kept, before building.
 - [ ] **K2, the MOP and fused `.ttinsn` for T0 and T2** (H20; off-roadmap): only if K0 shows a role's feed binding.
 - [ ] **K3, `retire_batch` a job, not a batch** (H21; off-roadmap): only if K0 prices it at 3% or more.
-- [ ] **D0, batch-1 decode re-metered at BFP8** (off-roadmap): ~261 GB/s over the products against the 90-95% target.
+- [x] ~~**D0, batch-1 decode re-metered at BFP8**~~ (2026-11-26): the products read 402 GB/s in their spans, read-bound
+  and at their ideal deal; the step's gap is 2.7 ms of small ops and 1.67 ms of barriers, D3's and G2's
+  ([log](../learnings/performance-log.md#review-d0-batch-1-decode-at-bfp8-what-binds-now-2026-11-26-card-0)).
 - [ ] **D1, streamed `K` and prefetch for a multi-row `A`** (W3's deferred lever, up to ~2.4 ms of the batch-32 step).
 - [ ] **D2, the shipped read mode** (W9), judged on the 1.7B and on Qwen3.5-4B.
 - [ ] **D3, the per-op floor's control split, and edge credits at batch 32 and on Qwen3.5-4B** (W9 F16; H4's revisit).

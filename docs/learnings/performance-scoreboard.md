@@ -144,7 +144,7 @@ assumptions:
 
 | Case | Theoretical | Realistic | Now | Off realistic | What binds now |
 |---|--:|--:|--:|--:|---|
-| Decode, batch 1, ~512 positions (256-token prompt) | 13.8 ms | 25.0 ms | 10.95 ms (2026-11-07, see the decode row) | 0.44x | each product's reads in flight ([log](performance-log.md#a-decode-products-pipeline-metered-from-inside-read-bound-by-its-reads-in-flight-2026-11-02-cards-0-and-1)) |
+| Decode, batch 1, ~512 positions (256-token prompt) | 13.8 ms | 25.0 ms | 10.95 ms (2026-11-07, see the decode row) | 0.44x | the small ops: at BFP8 (2026-11-26) the products read 402 GB/s in their spans, read-bound at their ideal deal, while 152 other ops take 2.7 ms of a 7.66 ms step and barriers 1.67 ([log](performance-log.md#review-d0-batch-1-decode-at-bfp8-what-binds-now-2026-11-26-card-0)); before, each product's reads in flight ([log](performance-log.md#a-decode-products-pipeline-metered-from-inside-read-bound-by-its-reads-in-flight-2026-11-02-cards-0-and-1)) |
 | Decode, batch 1, short context (32-token prompt) | — | — | 9.90 ms (the same runs) | — | the same |
 | Decode, batch 4-32 | 174-1,233 tokens/s | 132-863 tokens/s | not supported (batch 1 only) | — | no batched decode |
 | Prefill, 64 tokens | 13.4 ms | 20.7 ms | ~30 ms (a 32-token prompt, 1,075 tokens/s, `1793549551`) | ~1.4x | a short chunk's products on few units ([log](performance-log.md#a-64-token-prefill-chunk-its-products-on-8-47-units-2026-10-31-card-1)) |

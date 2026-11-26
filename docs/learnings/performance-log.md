@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Review D0: batch-1 decode at BFP8, what binds now](#review-d0-batch-1-decode-at-bfp8-what-binds-now-2026-11-26-card-0) | 2026-11-26 | the 1.7B's Step(64) 7.66 ms on the card: the products read 2,044 MB at **402 GB/s in their spans** (79% of 512; T0 starved 63-75%, no role's feed binds), within 0.044 ms of their ideal deal; the 152 other ops 2.73 ms for 26 MB, barriers 1.67 ms. The review's "products request-starved at ~50%" is the whole step's average |
 | [W3: attention's read rate metered; the mask read once a unit](#w3-attentions-read-rate-metered-the-mask-read-once-a-unit-2026-11-24-card-0) | 2026-11-24 | at batch 32's Step(512) the op reads 178.6 MB a layer, not 134: 39.9 MB is the mask, read again by every job. The 1.47x spread of reads alone is by grid row (408 -> 194 us down the rows), not by channel; a lower cap evens the units but not the op (R1a not built). The mask read once a unit: the probe 480.6 -> 437.2 us, but in the model the mask is no GDDR read, so the batch-32 step 28.96 -> **28.47 ms** (-1.7%, under the 3% line, kept by the owner), batches 8 / 16 -1.6 / -1.9% at 256-token prompts, batch 1 unchanged. A refused capture's retry no longer inherits its failures |
 | [W3: A2 bounded, the next job's reads ahead](#w3-a2-bounded-the-next-jobs-reads-ahead-killed-before-building-2026-11-24-card-0) | 2026-11-24 | killed before building: at batch 32's Step(512) the reads alone are 456 of 482 us in a capture's arena (bound 26.4 us a layer, 0.63 ms a step, 2.2%); Step(256) and batch 8 2.2-2.6% (3.7% at batch 8's Step(256)). With every unit reading at once the keys and values move at ~294 GB/s, the slowest unit's reads 1.44x the mean's; a unit's reads and kernels alternate, but other units read meanwhile. Next: attention's read rate and the units' spread, then the attended length |
 | [W3: batched decode attention, several heads a job](#w3-batched-decode-attention-several-heads-a-job-2026-11-24-card-0) | 2026-11-24 | a job of `G` heads, each kernel over every head's tiles, bit for bit; every unit `ceil(heads / units)` heads or one fewer, in the same number of jobs. Batch-32 decode step **20.91 / 24.84 / 34.02 -> 18.96 / 23.26 / 28.96 ms** at 32 / 128 / 256-token prompts (1,687 tokens/s; 1.31x tt-metal at short context, 0.86x at 256); batch 16 -2 to -5%, batch 8 -1 to -3% but +2.0% at 256-token prompts. The probe at 1,024 items: 178 -> 106 us at `l` = 64, 556 -> 484 at 512, where reads are now most of it (A2 next). A capture refused for programs scattered between other traces' is taken again in a cleared cache |
@@ -458,6 +459,43 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Review D0: batch-1 decode at BFP8, what binds now (2026-11-26, card 0)
+
+The external review's #3 (`docs/plans/kernel-ceiling-and-l2-graph.md` D0): batch-1 decode reads its weights at
+~245-262 GB/s, ~50% of GDDR, so its products are "request-starved". The quoted figure was the F32 era's
+(2026-10-19); the bound named for the products ("reads in flight", 2026-11-02) was metered under BF16 weights, never
+under BFP8.
+
+**Conditions.** Run `1795706103`, tree `ddcc09e` (the K0 meter in the `profile` image), safe image, release, card
+0. The 1.7B under the performance contract (BFP8 weights, BF16 activations into the products, BF16 KV cache),
+`traced_generation_stream_ceiling` with `TT_GEN_PROMPTS=32`, `--profile`, `TT_PROFILE_DETAIL=pipeline`: the decode
+trace Step(64), 352 replays, every op covered. The pipeline detail's stamping slows the host-timed step (113 ms), not
+the on-card spans.
+
+**The step on the card: 7.66 ms a replay** (the covered ops' spans 7.82 ms):
+
+| part | ops | us | MB moved | GB/s | us at 512 GB/s | us over it |
+|---|--:|--:|--:|--:|--:|--:|
+| products | 121 | 5,086 | 2,044 | **402** | 3,992 | 1,094 |
+| everything else | 152 | 2,729 | 26 | 9 | 50 | **2,678** |
+| all | 273 | 7,815 | 2,070 | 265 | 4,043 | 3,772 |
+
+- **The products are not request-starved at ~50%:** 402 GB/s in their own spans, 981 of the weights' 2,033 MB read
+  ahead of their product during other ops (RMSNorm, the residual adds, `silu * up` and RoPE read ahead at 145-380 GB/s
+  in their spans). The ~50% is the whole step's average: 265 GB/s, the small ops' time in the denominator.
+- **They are bound by their reads:** T0 starves 63-75% of a product's pipe; T1 pushes at 132 cycles a word and T2 at
+  155 (backpressure behind the data, not their feed; the K0 roles table); `cargo xtask pipeline-report` puts every
+  class's slowest unit within **0.044 ms a step** of its ideal deal (whole columns). The slowest unit is 1.18-1.53x the
+  mean, as before.
+- **What is left is the small ops:** 152 ops move 26 MB in 2.73 ms, barriers 1.67 ms of the step. By label (us a
+  step): RMSNorm 911 (49 ops), RoPE + cast + the cache's scatters 814 (24), the fused attention 658 (24, 20 GB/s: its
+  kernel at 32 positions), the residual adds 426 (48), `silu * up` 325 (24).
+
+**Verdict (D0):** batch-1 decode's gap to 90-95% of GDDR is not in the products' reads: they run at ~80% of the card
+inside their spans with nothing left to the deal. It is the ~2.7 ms of small ops' fixed cost and their barriers, which
+is D3 (the per-op floor) and fusion's (G2, `kernel-fusion.md`). Product-read schedule work at batch 1 stays closed
+(failed-approaches' decode rows); a hypothesis for the small ops must remove ops or their barriers, not bytes.
 
 ## W3: attention's read rate metered; the mask read once a unit (2026-11-24, card 0)
 
