@@ -8851,6 +8851,20 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// The indices of each row's `k` largest elements of the F32 `a` (`[rows, cols]`), ascending, as
+    /// an I32 `[rows, k]` (`crate::sfpu::topk`): argmax's order (any NaN above every number, `-0` and
+    /// `+0` equal, of equal values the first), so the chosen are a stable descending sort's first
+    /// `k`. One op: a job a group of four rows. A mixture-of-experts router's choice, kept on the
+    /// card for the routed products. `k` up to [`crate::sfpu::topk::MAX_K`], rows up to
+    /// [`tensor::TOP_K_RUN_MAX`] tiles wide.
+    pub fn top_k_ids(&mut self, a: &DramTensor, k: usize) -> Result<DramTensor, TensorError> {
+        let work = tensor::top_k_ids(&mut self.dram_state()?.alloc, a, k)?;
+        let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        out.set_pad(tensor::OpPadding::produces(&tensor::TopKIds, &[a]));
+        Ok(out)
+    }
+
     /// Run a decode row's RMSNorm as one op ([`Session::rms_norm`]); on by default. Off, it is
     /// the statistic op then `DIV`, for gates' and benches' comparisons.
     pub fn set_rms_divide(&mut self, on: bool) {

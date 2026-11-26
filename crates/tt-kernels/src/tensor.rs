@@ -5942,6 +5942,115 @@ pub fn argmax_choose(alloc: &mut DramAlloc, partials: &DramTensor) -> Result<Wor
     }
 }
 
+/// [`top_k_ids`]' padding rules. It reads only each row's first `cols` columns (a column past the
+/// end is the smallest key, never chosen) and computes the padding rows apart from the real ones,
+/// so it needs nothing of the input's padding; its output's padding (columns `k..32`, rows past
+/// the last) is undefined.
+pub struct TopKIds;
+
+impl OpPadding for TopKIds {
+    fn requires(&self, _: usize) -> PadNeed {
+        PadNeed::Any
+    }
+    fn produces(&self, _: &[&DramTensor]) -> Pad {
+        Pad::Undefined
+    }
+}
+
+/// Most tiles of a row one job of [`top_k_ids`] reads: all of them sit in its L1 at once, and its
+/// unpacker's program is a tile's each (as [`ARGMAX_RUN_MAX`]).
+pub const TOP_K_RUN_MAX: usize = 32;
+
+/// The indices of each row's `k` largest elements of the F32 `a` (`[rows, cols]`), ascending, as
+/// an I32 `[rows, k]` ([`crate::sfpu::topk`]: argmax's order, the first of equal keys). One job a
+/// group of four rows of a tile row, over the row's tiles (at most [`TOP_K_RUN_MAX`]); each job
+/// writes back only its rows of the result's tile (one 256-byte run of face-rows: `k` is at most
+/// sixteen columns). The result's other datums are undefined.
+pub fn top_k_ids(alloc: &mut DramAlloc, a: &DramTensor, k: usize) -> Result<Work> {
+    use crate::sfpu::{reduce, topk};
+    use tt_isa::dm::{op, TILE_DATA};
+    a.expect("a top-k", Elem::F32)?;
+    let [rt, ct] = a.grid();
+    if k == 0 || k > topk::MAX_K || k > a.cols {
+        return Err(TensorError::Shape(format!(
+            "a top-{k} of [{}, {}]: 1 to {} indices, at most the row's",
+            a.rows,
+            a.cols,
+            topk::MAX_K
+        )));
+    }
+    if ct > TOP_K_RUN_MAX {
+        return Err(TensorError::Shape(format!(
+            "a top-{k} of [{}, {}]: rows of at most {} columns (a wider row's partials are not built)",
+            a.rows,
+            a.cols,
+            32 * TOP_K_RUN_MAX
+        )));
+    }
+    let layout = reduce::plan_layout(1, ct).map_err(|e| TensorError::Shape(e.to_string()))?;
+    let out = DramTensor::alloc_elem(alloc, a.rows, k, Elem::I32)?;
+    let (ra, last) = (a.tensor_ref(), a.cols - 1);
+    let mut jobs = Vec::new();
+    for tr in 0..rt {
+        let rows = (a.rows - 32 * tr).min(32);
+        for g in 0..rows.div_ceil(4) {
+            let (roles, loops) = topk::roles(
+                &layout,
+                ct,
+                &topk::prologue(0, k),
+                &topk::accumulate(g, last, k),
+                &topk::finish(g, k),
+            );
+            let gather = [
+                [
+                    record::READ_RUN,
+                    (tr * ct) as u32,
+                    ct as u32,
+                    layout.in_at as u32,
+                    0,
+                    ct as u32,
+                    0,
+                    0,
+                ],
+                ra.encode()[0],
+                ra.encode()[1],
+            ];
+            // Rows `4 g..4 g + 4`: four face-rows of the left face (rows 0-15) or the lower left
+            // (16-31), one run of 256 bytes.
+            let face_rows = TILE_DATA + ((4 * g / 16) * 2 * 1024 + (4 * g % 16) * 64) as u64;
+            let to = out.tile(tr, 0);
+            let write = [
+                op::WRITE,
+                to.channel().index() as u32,
+                g as u32 % tt_isa::dram::PORTS as u32,
+                (to.offset() + face_rows) as u32,
+                (layout.out_at + face_rows) as u32,
+                256,
+                0,
+                0,
+            ];
+            jobs.push(vec![
+                Step::List {
+                    what: "top-k gather",
+                    entries: gather.to_vec(),
+                },
+                Step::Kernel {
+                    roles: Arc::new(roles),
+                    init: layout.init.clone(),
+                    mop: Box::new([None; 3]),
+                    loops: Arc::new(loops),
+                    half: None,
+                },
+                Step::List {
+                    what: "top-k write",
+                    entries: vec![write],
+                },
+            ]);
+        }
+    }
+    Ok(Work { out, jobs })
+}
+
 /// Inclusive scan down matrix rows. Each column tile is a job, so its
 /// continuations stay on one unit. A WAIT protects every prior-output reload.
 pub fn sfpu_scan(

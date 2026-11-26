@@ -503,6 +503,13 @@ fn sim_factory(
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             self.buffers.argmax_row(&mut self.session, a)
         }
+        fn top_k_ids(
+            &mut self,
+            a: burn_tt::BufferId,
+            k: usize,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.top_k_ids(&mut self.session, a, k)
+        }
         fn scan(
             &mut self,
             a: burn_tt::BufferId,

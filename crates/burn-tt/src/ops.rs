@@ -4357,6 +4357,57 @@ pub fn set_argmax_row(on: bool) {
     ARGMAX_ROW.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// The indices of each row's `k` largest elements of `x` (`[rows, n]`, F32), **ascending**, as
+/// `[rows, k]` I32, chosen on the card as one op (`Session::top_k_ids`): argmax's order (any NaN
+/// above every number, `-0` and `+0` equal, of equal values the first), so they are a stable
+/// descending sort's first `k`, sorted. A mixture-of-experts router's choice, which the routed
+/// products read where it is (`docs/plans/sparse-moe.md`). `None` on another backend, for `k` past
+/// `tt_kernels::sfpu::topk::MAX_K` or a row wider than `32 tt_kernels::tensor::TOP_K_RUN_MAX`
+/// columns: the caller composes it (a descending sort's first `k`, sorted).
+///
+/// Burn's own `topk` gives values in descending order (`float_topk`), and `topk_with_indices` is a
+/// sort's composition in Burn's tensor API, not a backend method; neither is this contract.
+pub fn top_k_ids<B: burn_backend::Backend>(
+    x: &burn_tensor::Tensor<B, 2>,
+    k: usize,
+) -> Option<burn_tensor::Tensor<B, 2, burn_tensor::Int>> {
+    use burn_tensor::{Int, Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() || x.dtype() != DType::F32 {
+        return None;
+    }
+    let [rows, n] = x.dims();
+    let fits = (1..=tt_kernels::sfpu::topk::MAX_K).contains(&k)
+        && k <= n
+        && n <= 32 * tt_kernels::tensor::TOP_K_RUN_MAX;
+    let x: Tensor<crate::TtBackend, 2> = cast(x.clone())?;
+    let TensorPrimitive::Float(t) = x.into_primitive() else {
+        return None;
+    };
+    if !fits || !t.is_stored_f32() || !crate::server::supports_dram(t.device) {
+        return None;
+    }
+    let device = t.device;
+    let _op = crate::report::enter("topk/ids", true);
+    let d = plain_dram(&t);
+    let (id, dims) = crate::server::top_k_ids(device, d.buffer.id, rows, k);
+    crate::report::made(true);
+    let ids = device_result_shaped(
+        device,
+        id,
+        dims,
+        burn_backend::Shape::new([rows, k]),
+        DType::I32,
+    );
+    cast(Tensor::<crate::TtBackend, 2, Int>::from_primitive(ids))
+}
+
 /// Whether attention for a few query rows a key/value head runs as one op
 /// (`module::attention_rows`, `Session::attention_rows`); on unless turned off.
 static ATTENTION_ROWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);

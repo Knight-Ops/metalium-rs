@@ -477,6 +477,11 @@ pub trait Engine {
     fn argmax_row(&mut self, _a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// The indices of each row's `k` largest elements, ascending, `[rows, k]` I32, left on the
+    /// device (`tt_kernels::session::Session::top_k_ids`).
+    fn top_k_ids(&mut self, _a: BufferId, _k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// Rows `[first, first + rows)` of `a` as a view: no copy. The caller
     /// keeps `a` alive while the view is.
     fn slice_rows(
@@ -2120,6 +2125,17 @@ impl DramBuffers {
         Ok(self.insert(c))
     }
 
+    pub fn top_k_ids<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        k: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let ta = self.get(a)?.clone();
+        let c = s.top_k_ids(&ta, k).map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
     pub fn scan<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -3579,6 +3595,22 @@ pub(crate) fn argmax_row(device: TtDevice, a: BufferId) -> (BufferId, [usize; 2]
     )
 }
 
+/// The indices of each row's `k` largest elements on the device, ascending, without waiting.
+pub(crate) fn top_k_ids(
+    device: TtDevice,
+    a: BufferId,
+    rows: usize,
+    k: usize,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "top_k_ids",
+        device,
+        [rows, k],
+        move || format!("top-{k} ids of {rows} rows"),
+        move |engine, ids| engine.top_k_ids(ids.get(a)?, k),
+    )
+}
+
 /// `softmax(scale x, masked)` over each row of `x` on the device, without waiting
 /// (`Session::softmax_rows`).
 pub(crate) fn softmax_rows(
@@ -4423,6 +4455,10 @@ impl Engine for KmdEngine {
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.argmax_row(&mut self.session, a)
+    }
+    fn top_k_ids(&mut self, a: BufferId, k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.top_k_ids(&mut self.session, a, k)
     }
     fn scan(
         &mut self,
@@ -5520,6 +5556,10 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
         bufs.argmax_row(self.fabric.chips[0].session(), a)
+    }
+    fn top_k_ids(&mut self, a: BufferId, k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.top_k_ids(self.fabric.chips[0].session(), a, k)
     }
     fn scan(
         &mut self,

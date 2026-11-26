@@ -55,16 +55,23 @@ and repeated):
 - *Wide rows* (sampling's vocabularies): partials of runs of tiles on many units, each `k` candidates per row
   (keys in columns `0..k`, indices in `16..16 + k`), then one choice over them, as `argmax_row` folds.
 
-- [ ] 1a. The programs and the interpreter's oracle (`sfpu::interp`), held to the host rule over random rows, ties,
-  NaN, infinities, signed zeros, subnormals, extremes and `k` in 1..=16.
-- [ ] 1b. `Session::top_k_ids` (one unit's run a row group; any `n`), its jobs (`tensor`), refusals (`k`, dtype,
-  shape) as typed errors, padding declared (columns past `n` never chosen).
+- [x] 1a. The programs and the interpreter's oracle (`sfpu::interp`), held to the host rule over random rows, ties,
+  NaN, infinities, signed zeros, subnormals, extremes and `k` in 1..=16 (`sfpu::topk`'s tests; widths 1-200, every
+  row group of a tile row).
+- [x] 1b. `Session::top_k_ids`, its jobs (`tensor::top_k_ids`: a job a row group of a tile row, each writing back
+  only its four rows, one 256-byte run), refusals (`k`, dtype, width) as typed errors, padding declared
+  (`tensor::TopKIds`: needs nothing, leaves undefined). Rows up to `32 x TOP_K_RUN_MAX` (1,024) columns.
 - [ ] 1c. Wide rows: partials over units and the choice.
-- [ ] 1d. ttsim gate (`step279_topk`) inside `fork_scope`, watched failing (a wrong round count); a negative
-  control.
-- [ ] 1e. burn-tt: `burn_tt::top_k_ids` (a custom op beside `rms_norm`, `matmul_wide`) and Burn's `float_topk`
-  routed through it where `k <= 16`; residency (no download); a `SMOKE` entry against burn-flex on the card.
-- [ ] 1f. Silicon on card 1.
+- [x] 1d. ttsim gate (`step279_topk`): the host's rule and burn-flex's (away from numeric ties and NaN, where
+  burn-flex's `total_cmp` and unstable argsort define another order or none), widths 1-1,000, `k` 1/8/16, rows
+  across row groups and tile rows (33), the ids chained into a gather and a reduction (bit for bit); watched
+  failing (the rounds by key one short: every test fails); negative control (the `k`-th best lowered).
+- [x] 1e. burn-tt: `burn_tt::top_k_ids` (a custom op beside `rms_norm`, `matmul_wide`: `None` off `TtBackend`, for
+  the caller to compose); residency (`assert_native_model`: no download, nothing staged); `SMOKE` entry. Burn's
+  `float_topk` is not routed through it: its contract is the values in descending order, and Burn's
+  `topk_with_indices` is a sort's composition in its tensor API, not a backend method. No Burn method changed, so
+  Burn's conformance suite does not reach it.
+- [x] 1f. Silicon on card 1: `step279_topk` 4/4 (`1795702943`, release).
 - [ ] 1g. Inkling's router: `route` from the ids (the weights of the chosen scores, normalised), replacing the sort;
   the dense form fed the same weights (a scatter of the `k` weights into `[t, experts]`), gated on burn-flex.
 
