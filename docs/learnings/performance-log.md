@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [A gather's tile read taken apart: the expansion, not the checks](#a-gathers-tile-read-taken-apart-the-expansion-not-the-checks-2026-11-26-card-0) | 2026-11-26 | a `GATHER` tile read 246 cycles (`fast-reads`; safe 266): its checks ~17, its NIU issue ~76, the record's expansion ~149; a host-encoded per-tile `READ` 99. Sealing records (W9 P4) would remove only the checks (<1% of a product): bounded out; the expansion is the cost |
 | [G1 levers 1-3: one entry a strip; rows and the gather-ahead bounded out](#g1-levers-1-3-one-entry-a-strip-rows-and-the-gather-ahead-bounded-out-2026-11-26-card-0) | 2026-11-26 | a strip a rectangle in one NC entry: a column's multicast 24.9 -> 38.4 GB/s a receiver, a row's 12.8 -> 19.1, products +0-1% (`[7,8,7]` 80.7 / 86.1): the sender's NC was off the critical path. Rows that do not straddle the gap and W2's (2) bounded under 1% (the packing tail ~4 us of a 530 us pipe). The `A` senders' gathers bind (~12 us a strip; without them +9% / +17%) |
 | [G1: the multicast's own rate, and deep-`kq` blocks at large sides](#g1-the-multicasts-own-rate-and-deep-kq-blocks-at-large-sides-2026-11-26-card-0) | 2026-11-26 | NC pays ~0.47 us a request (16 KiB at most): one stream ~34 GB/s; a column's multicast 25 GB/s a receiver, a row's 13.7 (two rectangles around the non-Tensix columns). Multicast at `[7,8,7]` **80.5 / 85.1 TFLOPS** (H1, 10x12), the best HiFi2 product yet (unicast 71.1, `[7,4,9]` multicast 76.0); LoFi still loses (98.0 unicast) |
 | [G1 step 0: single-sender multicast at deep-`kq` blocks](#g1-step-0-single-sender-multicast-at-deep-kq-blocks-2026-11-26-card-0) | 2026-11-26 | H1 on 10x12 `[4,16,4]` **48.6 / 52.6 TFLOPS**, `[2,16,8]` 43.9 / 57.1, against `[7,4,9]`'s 76.0 / 91.6: a deep `kq` does not rescue the senders. The kernel runs 26% of a unit's pipe; a strip (64 tiles) takes its sender ~8 us to gather and ~6.6 us to multicast, in series, against ~9 us of its row's kernel; without any sender's reads 62 |
@@ -467,6 +468,32 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## A gather's tile read taken apart: the expansion, not the checks (2026-11-26, card 0)
+
+G1 found the multicast senders bound by their `A` gathers, and `A`'s gathers bind the default products too (H1 LoFi
+98.0 against 126.1 without them). The owner chose sealed gather records (W9 P4: the host validates a record once, the
+card skips its per-tile checks) and a bound first. `dm::PROBE_GATHER`, a `profile` image's word (compiled out of every
+other image: the shipped ones are byte for byte unchanged), makes B's gather skip each tile read's checks
+(`ReadPlan::read_unchecked`, the NoC-owned endpoint kept: SYS-1419), its issue (nothing read), or both;
+`silicon_bench_memory::mover_gather_rate` times the same records (a sender's strip pair, BF16 `A` 7 x 4 and `B` 4 x 8,
+interleaved) each way, at cap 8. Card 0, runs `1795724967` (safe), `1795724989` (`fast-reads`).
+
+| a tile read (2,112 bytes), cycles | safe | `fast-reads` |
+|---|--:|--:|
+| `GATHER`, as built | 265.6 | 246.2 |
+| without its checks | 261.5 | 228.8 |
+| without its issue | 170.7 | 170.0 |
+| without its checks or issue | **149.4** | **148.8** |
+| the same reads as plain `READ` entries | 467.0 | **99.0** (host-encoded) |
+
+- **The checks are ~17 cycles** (~4 in the safe image, whose issue path differs), **the NIU issue ~76, the record's
+  expansion ~149** (its cursor, address and port arithmetic and the sink's dispatch, with the probe's own call).
+- **Sealing records is bounded out:** it removes the checks, ~7% of a tile read, under 1% of a product. Not built
+  (failed-approaches).
+- **A host-encoded per-tile read costs 99 in all,** 2.5x under a gathered tile: the expansion, not the reads, is what
+  B pays. Encoded reads cannot sit in a trace today (each checksum is bound to a per-start key, the tile, the chip and
+  the op), and a trace holding a request a tile grows by 32 bytes a 2 KiB tile.
 
 ## G1 levers 1-3: one entry a strip; rows and the gather-ahead bounded out (2026-11-26, card 0)
 

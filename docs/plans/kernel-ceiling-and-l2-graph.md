@@ -277,7 +277,11 @@ G0 can start after K0; G1 waits for K1 and K2.
   (1) a strip a rectangle in one NC entry, built: the multicast 38.4 / 19.1 GB/s a receiver (column / row), products
   +0-1%; (2) rows off the gap and (3) W2's (2) bounded under 1% and not built (failed-approaches).
 - [ ] **What binds:** the `A` senders' gathers (~12 us a strip, ~260 cycles a tile read); without them `[7,8,7]`
-  +9% / +17%. Fewer tile reads a strip, or the strip over more senders (owner's call).
+  +9% / +17%. The default products' `A` gathers too (H1 LoFi 98.0 against 126.1 without).
+  - [x] **Sealed gather records, bounded out** (2026-11-26, owner's choice; `dm::PROBE_GATHER`,
+    [log](../learnings/performance-log.md#a-gathers-tile-read-taken-apart-the-expansion-not-the-checks-2026-11-26-card-0)):
+    a tile read is 246 cycles, its checks ~17, its issue ~76, the record's expansion ~149; a host-encoded per-tile
+    read 99. The expansion is the lever.
 - [ ] One sender a rectangle (`tile_op::multicast::push`); an L1-sharded edge where a producer's output layout is its
   consumer's `A` strip. The short-chunk products first (`A` re-read 23-59x).
 - Prerequisites: the senders' supply raised (K0: LoFi multicast loses because the kernel outruns the senders' strips;

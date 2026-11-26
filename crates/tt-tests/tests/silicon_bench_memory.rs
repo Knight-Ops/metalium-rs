@@ -420,6 +420,29 @@ fn mover_gather_rate() {
                     None,
                 );
             }
+            // What a gather's tile read is made of (a `profile` image's probe, `dm::PROBE_GATHER`):
+            // the records again with each tile's checks skipped, its issue skipped (nothing read),
+            // and both; the plain READs beside them for the entry path's cost. At cap 8.
+            one.m.set_in_flight_cap(one.d, &one.w, 8).unwrap();
+            let probe = one.m.mover().at(dm::PROBE_GATHER);
+            use tt_isa::dm::probe_gather::{MAGIC, SKIP_CHECKS, SKIP_ISSUE};
+            for (what, modes) in [
+                ("as built", 0),
+                ("without its checks", SKIP_CHECKS),
+                ("without its issue", SKIP_ISSUE),
+                ("without its checks or issue", SKIP_CHECKS | SKIP_ISSUE),
+            ] {
+                let word = if modes == 0 { 0 } else { MAGIC | modes };
+                one.d.write32(&one.w, t, probe, word).unwrap();
+                let cycles = list_cycles(one.d, &one.w, &mut one.m, &records);
+                report(
+                    &format!("gather rate: a tile read {what}, cycles a {slot}-byte tile"),
+                    "cycles",
+                    "device",
+                    cycles.map(|c| c / reads),
+                );
+            }
+            one.d.write32(&one.w, t, probe, 0).unwrap();
             one.m
                 .set_in_flight_cap(one.d, &one.w, dm::TILE_IN_FLIGHT_CAP)
                 .unwrap();

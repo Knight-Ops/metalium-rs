@@ -579,6 +579,9 @@ struct PlannedReads {
     txn: TxnId,
     plan: dm::ReadPlan,
     batch: Option<noc::ReadBatch>,
+    /// What a `profile` image's gather probe skips (`dm::PROBE_GATHER`): only there.
+    #[cfg(feature = "profile")]
+    probe: u32,
 }
 
 impl PlannedReads {
@@ -603,6 +606,29 @@ impl PlannedReads {
     }
 }
 
+#[cfg(feature = "profile")]
+impl PlannedReads {
+    /// A tile read under the gather probe (`dm::PROBE_GATHER`, a `profile` image's): its request
+    /// made without the checks, or made and not issued, or neither. Out of line, so the probe
+    /// moves nothing in the path it measures.
+    #[cold]
+    #[inline(never)]
+    fn probed(&mut self, channel: u32, port: u32, offset: u32, to: u32, len: u32) -> Result<(), u32> {
+        use dm::probe_gather::{SKIP_CHECKS, SKIP_ISSUE};
+        let r = if self.probe & SKIP_CHECKS != 0 {
+            self.plan.read_unchecked(channel, port, offset, to, len)
+        } else {
+            self.plan.read(channel, port, offset, to, len)?
+        };
+        match r {
+            Some(r) if self.probe & SKIP_ISSUE == 0 => self.issue(r),
+            Some(_) => {}
+            None => return Err(dm::error::RANGE),
+        }
+        Ok(())
+    }
+}
+
 impl record::Sink for PlannedReads {
     /// Out of line: every one of a record's entries but a gather's tile reads comes here, from
     /// some thirty places in the expansion, which inlined copies of it grew by ~5 KiB -- moving
@@ -624,6 +650,10 @@ impl record::Sink for PlannedReads {
 
     #[inline(always)]
     fn read(&mut self, channel: u32, port: u32, offset: u32, to: u32, len: u32) -> Result<(), u32> {
+        #[cfg(feature = "profile")]
+        if self.probe != 0 {
+            return self.probed(channel, port, offset, to, len);
+        }
         match self.plan.read(channel, port, offset, to, len)? {
             Some(r) => {
                 self.issue(r);
@@ -2166,6 +2196,8 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
             txn: read_txn(),
             plan: dm::ReadPlan::new(usable, me, read_txn()),
             batch: None,
+            #[cfg(feature = "profile")]
+            probe: dm::probe_gather::modes(rd(M.at(dm::PROBE_GATHER))),
         };
         let result = record::expand_reads_into(&rec[..n], |at| rd(at.into()), &mut sink);
         sink.end();

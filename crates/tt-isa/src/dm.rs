@@ -243,6 +243,32 @@ pub const BARRIER_RET: u64 = MAILBOX_BASE + 0x80;
 /// Where a credit's atomic increment ([`op::CREDIT`]) returns the word's old value, in the issuing
 /// mover's mailbox ([`Mover::at`]). Nothing reads it.
 pub const CREDIT_RET: u64 = MAILBOX_BASE + 0x84;
+
+/// Host -> RISCV B, a `profile` image's only (compiled out of every other): what a gather's tile
+/// reads skip, as [`probe_gather::MAGIC`] with [`probe_gather::SKIP_CHECKS`] and / or
+/// [`probe_gather::SKIP_ISSUE`]; anything else is ignored. Read at each record's start. A timing
+/// probe of a gather's per-tile cost (`silicon_bench_memory::mover_gather_rate`): with the
+/// issue skipped nothing is read, so a product run under it is wrong.
+pub const PROBE_GATHER: u64 = MAILBOX_BASE + 0x88;
+const _: () = assert!(CREDIT_RET + 4 <= PROBE_GATHER && PROBE_GATHER + 4 <= MAILBOX_BASE + 0x90);
+
+/// [`PROBE_GATHER`]'s word.
+pub mod probe_gather {
+    /// The word's high half when it means anything: a stale word does not.
+    pub const MAGIC: u32 = 0x9A7E_0000;
+    /// Build each tile's request without [`super::ReadPlan::read`]'s checks.
+    pub const SKIP_CHECKS: u32 = 1;
+    /// Make each tile's request but do not issue it.
+    pub const SKIP_ISSUE: u32 = 2;
+    /// The probe's modes, if `word` names them.
+    pub const fn modes(word: u32) -> u32 {
+        if word & 0xFFFF_0000 == MAGIC {
+            word & (SKIP_CHECKS | SKIP_ISSUE)
+        } else {
+            0
+        }
+    }
+}
 const _: () = assert!(CREDIT_RET + 4 <= QUEUE_HEAD);
 /// The word of a wait-only `op::BARRIER` that says how many barriers it stands for: the
 /// profile mode's window counts it as that many arrivals.
@@ -1815,6 +1841,38 @@ impl ReadPlan {
             len,
         }))
     }
+
+    /// [`ReadPlan::read`]'s request without its range and alignment checks: a timing probe's
+    /// ([`PROBE_GATHER`]), for a record the host made. The endpoint is still the one B's NoC
+    /// owns (`DramChannel::port_for`, SYS-1419: a read through the other NoC's endpoint can
+    /// hang); a channel the chip lacks gives `None`.
+    #[inline(always)]
+    pub fn read_unchecked(
+        &self,
+        channel: u32,
+        port: u32,
+        offset: u32,
+        l1: u32,
+        len: u32,
+    ) -> Option<crate::noc::niu::DramRequest> {
+        use crate::noc::niu::{self, Niu};
+        let c = Dram::from_usable_mask(self.usable).channel(channel as u8)?;
+        let at = c.endpoint(Niu::Noc0, c.port_for(Niu::Noc0, port as u8))?;
+        Some(niu::DramRequest {
+            targ: offset,
+            targ_hi: niu::Endpoint {
+                x: at.x(),
+                y: at.y(),
+                addr: 0,
+            }
+            .hi(),
+            ret: l1,
+            ret_hi: self.me_hi,
+            tag: self.tag,
+            ctrl: niu::CMD_RD | niu::RESP_MARKED | niu::STATIC_VC_1,
+            len,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1826,6 +1884,36 @@ mod tests {
     /// request -- word for word, refusal for refusal, over entries at and past every edge the
     /// checks draw (channels the chip lacks, ports, a channel's end, L1's end, congruence,
     /// request size) on chips with channels missing.
+    /// The gather probe's unchecked request ([`ReadPlan::read_unchecked`]) is the checked one
+    /// wherever the checks pass, the port B's NoC owns included (SYS-1419), on chips with
+    /// channels missing; a channel the chip lacks makes none.
+    #[test]
+    fn an_unchecked_read_is_the_checked_one_where_the_checks_pass() {
+        use super::*;
+        let txn = crate::noc::niu::TxnId::new(TXN_B).unwrap();
+        for usable in [0xFFu32, 0b1011_0110] {
+            let plan = ReadPlan::new(usable, (1, 2), txn);
+            for channel in 0..8u32 {
+                for port in 0..3u32 {
+                    let checked = plan.read(channel, port, 0x4000, 0x2_0000, 2112);
+                    let unchecked = plan.read_unchecked(channel, port, 0x4000, 0x2_0000, 2112);
+                    match checked {
+                        Ok(Some(r)) => {
+                            assert_eq!(unchecked, Some(r), "{usable:#x} {channel} {port}")
+                        }
+                        _ => assert_eq!(unchecked, None, "{usable:#x} {channel} {port}"),
+                    }
+                }
+            }
+        }
+        assert_eq!(probe_gather::modes(probe_gather::MAGIC | 3), 3);
+        assert_eq!(
+            probe_gather::modes(0x1234_0003),
+            0,
+            "a stale word means nothing"
+        );
+    }
+
     #[test]
     fn a_read_plan_makes_what_the_general_path_makes() {
         use super::*;
