@@ -297,6 +297,10 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 - [x] ~~**Planned residency's planner on large captures**~~ ([residency-scaling.md](residency-scaling.md), 2026-11-26):
   the same plans, from minutes to under a second a capture; Qwen3.5-4B's trace build 905 -> 140 s (767 s of it was
   the planner).
+- [ ] **Inkling 2 Mini's residency region is 0 bytes** ([residency-scaling.md](residency-scaling.md), 2026-11-26): some
+  products' layouts need the whole arena (`l1_need` = `DATA.end`, `matmul::plan_floor`'s widest block), so the plan holds
+  nothing resident; its captures gain only the dropped writes (3.1 ms). A region needs those products' floor below
+  the arena's end (their block chosen against a smaller arena), measured against what they lose.
 - [ ] **Burn's `scatter` of a few indices composes one op an index on the card** (an Inkling router's 8 weights
   into `[1, 128]`: ~8 ops and ~1 ms a call, ~45 ms of a 212 ms step; found 2026-11-26): a native
   `float_scatter_add` for a row of indices.

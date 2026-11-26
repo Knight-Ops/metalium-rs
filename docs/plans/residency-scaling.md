@@ -1,6 +1,6 @@
 # Residency scaling: the planner on large captures, and what residency is worth for Inkling
 
-Status: **active** (opened 2026-11-26, card 1, branch `residency-scaling`). The roadmap's "Planned residency's planner
+Status: **done** (2026-11-26, card 1, branch `residency-scaling`). The roadmap's "Planned residency's planner
 on large captures" item; found in [sparse-moe.md](../completed-plans/sparse-moe.md) (the operating notes' "Planned L1
 residency's planner does not scale"). The planner is [planned-l1-residency.md](../completed-plans/planned-l1-residency.md)'s.
 
@@ -45,8 +45,9 @@ The old planner stays, test-only, as `Plan::make_rows_reference`.
 - [x] 2a. The fix; old against new on random graphs (`the_planner_is_its_reference_plan_for_plan`: 120 graphs x 7
   budgets x 3 row deliveries, field for field; watched failing: the leaving-out order's tie broken the other way, the
   sweep's comparison off by one).
-- [x] 2b. Old against new on every recorded graph, plan for plan (`TT_RESIDENCY_COMPARE`): the toy Inkling's,
-  SmolLM2-1.7B's six, Qwen3.5-4B's four.
+- [x] 2b. Old against new on every recorded graph the old planner finishes, plan for plan (`TT_RESIDENCY_COMPARE`): the
+  toy Inkling's step (twice), SmolLM2-1.7B's six, Qwen3.5-4B's four. The larger Inkling captures (27,000-39,000 ops) take
+  the old planner hours; their comparison was still running at the end.
 - [x] 3. Gates: the residency gates (`step197`, `step217`, `step219`, `step220`, `step221`, `step222`, `step228`) on ttsim
   and card 1 (28 of 28, `1795722082`); `step278_inkling` with residency on (`1795718387`, `1795722125`) and off
   (`TT_RESIDENCY=0`, `1795722188`); `step12_mnist`'s single-card tests on card 1 (7 of 7, `1795722125`).
@@ -63,6 +64,8 @@ reference, `TT_RESIDENCY_REFERENCE`; each new plan equal to the old, field for f
 | Inkling, toy, decode step (routed) | 12,822 | 12,344 | **675.8 s** (488 + 481 + 8,107 + 7,544 fits) | **0.21 s** (one fit a pass) |
 | SmolLM2-1.7B, 6 captures | 471-748 | 700-789 | 0.55-2.46 s (8.3 s in all) | 0.03-0.10 s (0.43 s) |
 | Qwen3.5-4B, 4 captures | 1,912 / 1,916 / 5,503 / 8,575 | 2,322-8,512 | 18.4 / 20.1 / 198.7 / 530.1 s (in the card's build) | 0.13 / 0.13 / 0.42 / 0.76 s |
+| Inkling, toy, chunks of 8 and 16 (routed) | 27,601 / 38,795 | 27,157 / 38,389 | not finished: over 35 min on the first (old against new still running when this was written) | 1.07 / 2.11 s |
+| Inkling 2 Mini, BFP4, step and chunk of 8 | 12,346 / 27,710 | 14,650 / 30,723 | not run (budget 0: every class left out, one fit each) | 0.43 / 2.09 s |
 
 `Plan::check` takes 0.000-0.029 s on each. The new planner fits once a pass on every recorded graph: the live-bytes
 bound reaches the budget at exactly the count whose fit fits.
@@ -106,9 +109,17 @@ of spans) against 157.3 without (`1795711095`, 5,529 ops, 158.6 ms):
 | **step (spans)** | **158.6** | **155.2** | **-3.4** |
 
 (Planned, the activation chain's and the message gates' ops are grouped with their neighbours under other labels: 43
-ops where 144 were, so their -7.9 ms is spread over the other classes' changes.) Residency removes 99 ops and the
-small ops' GDDR round trips; the products whose operands it holds resident are slower (+6.3 ms); the step is 3.4 ms
-shorter on the card, 3.1 host-timed.
+ops where 144 were, so their -7.9 ms is spread over the other classes' changes.)
+
+**What the plan does for this model: it holds nothing resident.** The budget of both captures' plans is **0**: some
+products' layouts need the whole arena (`l1_need` = `DATA.end`, `matmul gather`, the widest block that fits as
+`matmul::plan_floor` probes it), and the region takes only what is left above every op's need
+([planned-l1-residency.md](../completed-plans/planned-l1-residency.md) 2h). What the planned capture gains is its
+**dropped writes**: 2,502 of the step's 14,650 tensors (3,458 of the chunk's 30,723) are made and never read, every write a
+plain move, and are written nowhere (2g): 99 ops fewer, the elementwise chains faster. The products are slower (+6.3 ms)
+and that is not explained here. Net: 3.4 ms shorter on the card, 3.1 host-timed, so the default is on; holding this
+model's intermediates in L1 needs a region its widest products leave room for (roadmap; what residency plans is
+outside this plan).
 
 **Qwen3.5-4B** (`step263`, card 1): the trace build 905.1 s -> **139.6 s**, the same tokens and decode steps
 (`1795716028`, `1795717959`).

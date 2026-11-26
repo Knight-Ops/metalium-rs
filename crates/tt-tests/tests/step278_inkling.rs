@@ -188,7 +188,9 @@ fn the_routed_experts_are_the_dense_form_bit_for_bit() {
 /// ops would otherwise hold every visit's intermediates, a one-row activation whole tile rows), and
 /// planned for L1 residency as every capture is by default: 143.2 ms a step against 146.2 without
 /// (BFP4 experts, routed, card 1, by process ABBA, `docs/plans/residency-scaling.md`), at ~165 s more
-/// of trace build. (Residency was off here while its planner took minutes on these captures.)
+/// of trace build. The plan holds nothing resident here (its budget is 0: some products' layouts need
+/// the whole arena); the gain is its dropped writes, ~2,500 tensors a step made and never read.
+/// (Residency was off here while its planner took minutes on these captures.)
 fn traces_on(d: burn_tt::TtDevice) {
     burn_tt::set_capture_reuse(d, true).unwrap();
 }

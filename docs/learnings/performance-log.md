@@ -471,8 +471,9 @@ plans, field for field (random graphs and every recorded capture against the old
 **Inkling 2 Mini with residency** (BFP4 experts, routed, traced, batch 1, performance contract, card 1, by process ABBA):
 off 146.26 / 146.23 ms (`1795719064`, `1795720545`), on **143.13 / 143.23 ms** (`1795719446`, `1795719993`): -3.1 ms,
 the same tokens, traced bit for bit. On the card 153.8 ms a replay (`1795720978`) against 157.3: 99 ops fewer and the
-elementwise chains faster, the products reading resident operands +6.3 ms. Trace build ~287 s against ~120 s. Now the
-model's default.
+elementwise chains faster, the products +6.3 ms (unexplained). The plan holds **nothing** resident here (its budget is 0:
+some products' layouts need the whole arena); the gain is the planned capture's **dropped writes** (2,502 tensors of the
+step's 14,650 made and never read). Trace build ~287 s against ~120 s. Now the model's default.
 
 ## Inkling 2 Mini routed: the experts chosen on the card, read alone (2026-11-26, card 1)
 

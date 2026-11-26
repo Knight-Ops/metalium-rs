@@ -2470,12 +2470,13 @@ mod tests {
             let resident = plan.resident().count();
             eprintln!(
                 "BENCH {}: {} ops, {} tensors, budget {budget}: planned in {secs:.3} s; region {}, \
-                 {resident} resident, gddr avoided {:?}, pinned {}, signature {:#x}, check {:?} in \
-                 {check_secs:.3} s",
+                 {resident} resident, {} dropped, gddr avoided {:?}, pinned {}, signature {:#x}, check \
+                 {:?} in {check_secs:.3} s",
                 path.file_name().unwrap().to_string_lossy(),
                 g.ops.len(),
                 g.tensors.len(),
                 plan.region,
+                plan.dropped.len(),
                 plan.gddr_avoided(&g),
                 plan.pinned,
                 plan.signature(&g),
