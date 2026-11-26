@@ -578,6 +578,8 @@ struct PlannedReads {
     usable: u32,
     txn: TxnId,
     plan: dm::ReadPlan,
+    /// The plan's endpoints looked up once a chip and ID ([`read_table`]).
+    table: dm::ReadTable,
     batch: Option<noc::ReadBatch>,
     /// What a `profile` image's gather probe skips (`dm::PROBE_GATHER`): only there.
     #[cfg(feature = "profile")]
@@ -614,7 +616,10 @@ impl PlannedReads {
     #[cold]
     #[inline(never)]
     fn probed(&mut self, channel: u32, port: u32, offset: u32, to: u32, len: u32) -> Result<(), u32> {
-        use dm::probe_gather::{SKIP_CHECKS, SKIP_ISSUE};
+        use dm::probe_gather::{SKIP_CHECKS, SKIP_ISSUE, SKIP_REQUEST};
+        if self.probe & SKIP_REQUEST != 0 {
+            return Ok(());
+        }
         let r = if self.probe & SKIP_CHECKS != 0 {
             self.plan.read_unchecked(channel, port, offset, to, len)
         } else {
@@ -627,6 +632,49 @@ impl PlannedReads {
         }
         Ok(())
     }
+}
+
+/// The read table for `usable`, `me` and `txn` ([`dm::ReadPlan::table`]): made once and kept
+/// while they hold (one chip's usable channels; B's few read IDs), so a record does not look its
+/// endpoints up again.
+fn read_table(usable: u32, me: (u8, u8), txn: TxnId) -> dm::ReadTable {
+    static mut TABLE: Option<(u32, (u8, u8), usize, dm::ReadTable)> = None;
+    // SAFETY: B's own single-threaded state.
+    let cached = unsafe { &mut *core::ptr::addr_of_mut!(TABLE) };
+    match cached {
+        Some((u, m, t, table)) if *u == usable && *m == me && *t == txn.index() => *table,
+        _ => {
+            let table = dm::ReadPlan::new(usable, me, txn).table();
+            *cached = Some((usable, me, txn.index(), table));
+            table
+        }
+    }
+}
+
+/// A gather row's whole tiles ([`record::Sink::row`]) as RISCV B reads them: one small function,
+/// its state in registers, each tile's request made from the read table and issued, the read
+/// path chosen once. The same reads in the same order, refused where the per-tile path refuses.
+#[inline(never)]
+fn planned_row(
+    sink: &mut PlannedReads,
+    cursor: &mut record::Cursor<'_>,
+    count: u32,
+    port0: u32,
+    to: u32,
+    len: u32,
+) -> Result<(), u32> {
+    const PORTS: u32 = tt_isa::dram::PORTS as u32;
+    let mut port = port0 % PORTS;
+    for k in 0..count {
+        let (ch, off) = cursor.next_with_slot(len as u64)?;
+        let at = to + k * len;
+        match sink.table.read(ch, port, off, at, len)? {
+            Some(r) => sink.issue(r),
+            None => record::Sink::entry(sink, [op::READ, ch, port, off, at, len, 0, 0])?,
+        }
+        port = if port + 1 == PORTS { 0 } else { port + 1 };
+    }
+    Ok(())
 }
 
 impl record::Sink for PlannedReads {
@@ -654,7 +702,7 @@ impl record::Sink for PlannedReads {
         if self.probe != 0 {
             return self.probed(channel, port, offset, to, len);
         }
-        match self.plan.read(channel, port, offset, to, len)? {
+        match self.table.read(channel, port, offset, to, len)? {
             Some(r) => {
                 self.issue(r);
                 Ok(())
@@ -663,6 +711,29 @@ impl record::Sink for PlannedReads {
         }
     }
 
+    #[inline(always)]
+    fn row(
+        &mut self,
+        cursor: &mut record::Cursor<'_>,
+        count: u32,
+        port0: u32,
+        to: u32,
+        len: u32,
+    ) -> Result<(), u32> {
+        // The gather probe takes the tiles one at a time, as before the row's own path.
+        #[cfg(feature = "profile")]
+        if self.probe != 0 {
+            const PORTS: u32 = tt_isa::dram::PORTS as u32;
+            let mut port = port0 % PORTS;
+            for k in 0..count {
+                let (ch, off) = cursor.next_with_slot(len as u64)?;
+                record::Sink::read(self, ch, port, off, to + k * len, len)?;
+                port = if port + 1 == PORTS { 0 } else { port + 1 };
+            }
+            return Ok(());
+        }
+        planned_row(self, cursor, count, port0, to, len)
+    }
 }
 
 /// One GDDR read request on NoC #0 under `txn`, made and checked already ([`dm::ReadPlan`]):
@@ -2195,6 +2266,7 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
             usable,
             txn: read_txn(),
             plan: dm::ReadPlan::new(usable, me, read_txn()),
+            table: read_table(usable, me, read_txn()),
             batch: None,
             #[cfg(feature = "profile")]
             probe: dm::probe_gather::modes(rd(M.at(dm::PROBE_GATHER))),

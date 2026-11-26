@@ -425,12 +425,13 @@ fn mover_gather_rate() {
             // and both; the plain READs beside them for the entry path's cost. At cap 8.
             one.m.set_in_flight_cap(one.d, &one.w, 8).unwrap();
             let probe = one.m.mover().at(dm::PROBE_GATHER);
-            use tt_isa::dm::probe_gather::{MAGIC, SKIP_CHECKS, SKIP_ISSUE};
+            use tt_isa::dm::probe_gather::{MAGIC, SKIP_CHECKS, SKIP_ISSUE, SKIP_REQUEST};
             for (what, modes) in [
                 ("as built", 0),
                 ("without its checks", SKIP_CHECKS),
                 ("without its issue", SKIP_ISSUE),
                 ("without its checks or issue", SKIP_CHECKS | SKIP_ISSUE),
+                ("without any request (the expansion alone)", SKIP_REQUEST),
             ] {
                 let word = if modes == 0 { 0 } else { MAGIC | modes };
                 one.d.write32(&one.w, t, probe, word).unwrap();

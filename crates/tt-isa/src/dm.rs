@@ -260,10 +260,12 @@ pub mod probe_gather {
     pub const SKIP_CHECKS: u32 = 1;
     /// Make each tile's request but do not issue it.
     pub const SKIP_ISSUE: u32 = 2;
+    /// Make no request at all: the record's expansion and the sink's call alone.
+    pub const SKIP_REQUEST: u32 = 4;
     /// The probe's modes, if `word` names them.
     pub const fn modes(word: u32) -> u32 {
         if word & 0xFFFF_0000 == MAGIC {
-            word & (SKIP_CHECKS | SKIP_ISSUE)
+            word & (SKIP_CHECKS | SKIP_ISSUE | SKIP_REQUEST)
         } else {
             0
         }
@@ -1842,6 +1844,37 @@ impl ReadPlan {
         }))
     }
 
+    /// The endpoint words of every channel and port this plan reads through
+    /// ([`ReadTable`]): made once, then each read is [`ReadPlan::read`] with its endpoint looked up.
+    pub fn table(&self) -> ReadTable {
+        use crate::noc::niu::{self, Niu};
+        let mut hi = [[0u32; crate::dram::PORTS as usize]; crate::dram::CHANNELS as usize];
+        let dram = Dram::from_usable_mask(self.usable);
+        for (c, ports) in hi.iter_mut().enumerate() {
+            let Some(channel) = dram.channel(c as u8) else {
+                continue;
+            };
+            for (port, word) in ports.iter_mut().enumerate() {
+                if let Some(at) =
+                    channel.endpoint(Niu::Noc0, channel.port_for(Niu::Noc0, port as u8))
+                {
+                    // Never zero: an endpoint's coordinates are not both zero.
+                    *word = niu::Endpoint {
+                        x: at.x(),
+                        y: at.y(),
+                        addr: 0,
+                    }
+                    .hi();
+                }
+            }
+        }
+        ReadTable {
+            hi,
+            ret_hi: self.me_hi,
+            tag: self.tag,
+        }
+    }
+
     /// [`ReadPlan::read`]'s request without its range and alignment checks: a timing probe's
     /// ([`PROBE_GATHER`]), for a record the host made. The endpoint is still the one B's NoC
     /// owns (`DramChannel::port_for`, SYS-1419: a read through the other NoC's endpoint can
@@ -1875,8 +1908,99 @@ impl ReadPlan {
     }
 }
 
+/// A [`ReadPlan`]'s endpoints looked up once ([`ReadPlan::table`]): `hi[channel][port]` the
+/// request's target word through the port B's NoC owns, 0 for a channel the chip lacks. RISCV B
+/// keeps one a chip and makes a gather row's reads from it ([`ReadTable::read`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ReadTable {
+    hi: [[u32; crate::dram::PORTS as usize]; crate::dram::CHANNELS as usize],
+    ret_hi: u32,
+    tag: u32,
+}
+
+impl ReadTable {
+    /// [`ReadPlan::read`], word for word and refusal for refusal, its endpoint from the table.
+    #[inline(always)]
+    pub fn read(
+        &self,
+        channel: u32,
+        port: u32,
+        offset: u32,
+        l1: u32,
+        len: u32,
+    ) -> Result<Option<crate::noc::niu::DramRequest>, u32> {
+        use crate::noc::niu;
+        if len == 0 || len > niu::MAX_REQUEST_BYTES {
+            return Ok(None);
+        }
+        if port >= crate::dram::PORTS as u32 {
+            return Err(error::PORT);
+        }
+        let hi = match self.hi.get(channel as usize) {
+            Some(ports) if offset as u64 + len as u64 <= crate::dram::CHANNEL_BYTES => {
+                ports[port as usize]
+            }
+            _ => return Err(error::RANGE),
+        };
+        if hi == 0 {
+            return Err(error::RANGE);
+        }
+        if (offset ^ l1) as u64 % crate::dram::ALIGN != 0
+            || l1 as u64 + len as u64 > crate::tensix::L1_SIZE
+        {
+            return Err(error::ALIGNMENT);
+        }
+        Ok(Some(niu::DramRequest {
+            targ: offset,
+            targ_hi: hi,
+            ret: l1,
+            ret_hi: self.ret_hi,
+            tag: self.tag,
+            ctrl: niu::CMD_RD | niu::RESP_MARKED | niu::STATIC_VC_1,
+            len,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// A [`ReadTable`]'s read is its plan's ([`ReadPlan::read`]), request for request and refusal
+    /// for refusal, over every channel and port and at every edge of the plan's checks, on chips
+    /// with channels missing.
+    #[test]
+    fn a_read_table_reads_as_its_plan_does() {
+        use super::*;
+        let txn = crate::noc::niu::TxnId::new(TXN_B).unwrap();
+        let end = crate::dram::CHANNEL_BYTES as u32;
+        let l1_end = crate::tensix::L1_SIZE as u32;
+        for usable in [0xFFu32, 0b1011_0110, 0b0000_0001] {
+            let plan = ReadPlan::new(usable, (3, 4), txn);
+            let table = plan.table();
+            for channel in 0..10u32 {
+                for port in 0..4u32 {
+                    for (offset, l1, len) in [
+                        (0x4000, 0x2_0000, 2112),
+                        (0x4000, 0x2_0000, 0),
+                        (0x4000, 0x2_0000, 16384),
+                        (0x4000, 0x2_0000, 16385),
+                        (end - 2112, 0x2_0000, 2112),
+                        (end - 2111, 0x2_0000, 2112),
+                        (0x4010, 0x2_0000, 2112),
+                        (0x4000, l1_end - 2112, 2112),
+                        (0x4000, l1_end - 2111 + 63, 2112),
+                        (u32::MAX - 64, 0x2_0000, 2112),
+                    ] {
+                        assert_eq!(
+                            table.read(channel, port, offset, l1, len),
+                            plan.read(channel, port, offset, l1, len),
+                            "{usable:#x} channel {channel} port {port} {offset:#x} {l1:#x} {len}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     /// [`ReadPlan::request`] is the mover's general path for every read of one request: an entry
     /// decoded ([`Descriptor::decode`]), its port the one B's NoC owns, its move made
