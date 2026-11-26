@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Review K0: the GEMM kernel's roles metered; its feed binds](#review-k0-the-gemm-kernels-roles-metered-its-feed-binds-2026-11-26-card-0) | 2026-11-26 | with the gathers skipped (H1 111.0 / 138.2 TFLOPS) T0 pushes ~15 words a K-tile pair (HiFi2; ~11 LoFi) at 5.5-5.9 cycles a word, unchanged by fidelity, and T2 ~11 at 7.7-8.3: each pushes ~90% of the pipe; retiring batches 2-3%, drains ~1%, the reload 0-2%. LoFi multicast (91.6 against 98.0) loses because the kernel outruns its senders' strips (readers wait 987 of 1,546 us on credits) |
 | [Review D0: batch-1 decode at BFP8, what binds now](#review-d0-batch-1-decode-at-bfp8-what-binds-now-2026-11-26-card-0) | 2026-11-26 | the 1.7B's Step(64) 7.66 ms on the card: the products read 2,044 MB at **402 GB/s in their spans** (79% of 512; T0 starved 63-75%, no role's feed binds), within 0.044 ms of their ideal deal; the 152 other ops 2.73 ms for 26 MB, barriers 1.67 ms. The review's "products request-starved at ~50%" is the whole step's average |
 | [W3: attention's read rate metered; the mask read once a unit](#w3-attentions-read-rate-metered-the-mask-read-once-a-unit-2026-11-24-card-0) | 2026-11-24 | at batch 32's Step(512) the op reads 178.6 MB a layer, not 134: 39.9 MB is the mask, read again by every job. The 1.47x spread of reads alone is by grid row (408 -> 194 us down the rows), not by channel; a lower cap evens the units but not the op (R1a not built). The mask read once a unit: the probe 480.6 -> 437.2 us, but in the model the mask is no GDDR read, so the batch-32 step 28.96 -> **28.47 ms** (-1.7%, under the 3% line, kept by the owner), batches 8 / 16 -1.6 / -1.9% at 256-token prompts, batch 1 unchanged. A refused capture's retry no longer inherits its failures |
 | [W3: A2 bounded, the next job's reads ahead](#w3-a2-bounded-the-next-jobs-reads-ahead-killed-before-building-2026-11-24-card-0) | 2026-11-24 | killed before building: at batch 32's Step(512) the reads alone are 456 of 482 us in a capture's arena (bound 26.4 us a layer, 0.63 ms a step, 2.2%); Step(256) and batch 8 2.2-2.6% (3.7% at batch 8's Step(256)). With every unit reading at once the keys and values move at ~294 GB/s, the slowest unit's reads 1.44x the mean's; a unit's reads and kernels alternate, but other units read meanwhile. Next: attention's read rate and the units' spread, then the attended length |
@@ -459,6 +460,61 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Review K0: the GEMM kernel's roles metered; its feed binds (2026-11-26, card 0)
+
+The external review's #2 (`docs/plans/kernel-ceiling-and-l2-graph.md` K0): which of the roles, the reload, the
+batches' lockstep retirement and drains binds a prefill product once its operands are free. The meter is new
+(`ddcc09e`): each role's run totals (push, drain, words, stream wait, `retire_batch`) in the pipeline detail.
+
+**Conditions.** Tree `7b083e6`, safe image with `profile`, release, card 0, performance contract operands (BF16 `A`;
+BF16 `B` at HiFi2, BFP8 `B` at LoFi). `silicon_probe_performance_contract::prefill_products` with
+`TT_CONTRACT_PIPELINE=1` (the meter on one product, captured, three replays): default `1795707047`, every gather skipped
+(`TT_CONTRACT_PIPELINE_SKIP=all`) `1795707431`, multicast on 10x12 (`TT_OPERAND_REUSE=mcast TT_CONTRACT_GRID=10x12`)
+`1795707799`. The probe's own TFLOPS are timed apart from the meter.
+
+**TFLOPS** (HiFi2 / LoFi):
+
+| shape | default | `A`'s gathers skipped | every gather skipped | the reload skipped |
+|---|--:|--:|--:|--:|
+| H1 `[2048,2048]@[2048,16384]` | 71.1 / 98.0 | 73.7 / 126.1 | 111.0 / 138.2 | 71.4 / 98.2 |
+| `[2048,8192]@[8192,2048]` | 65.8 / 84.3 | 97.1 / 98.7 | 101.3 / 101.3 | 66.8 / 86.0 |
+| the 512-row chunk's `gate\|up`, `[512,2048]@[2048,16384]` | 71.5 / 83.3 | 83.8 / 110.9 | 125.2 / 125.8 | 71.6 / 84.2 |
+| the 512-row chunk's `down`, `[512,8192]@[8192,2048]` (32 / 44 units) | 36.1 / 47.2 | 46.3 / 59.9 | 48.5 / 61.9 | 36.5 / 47.0 |
+
+**The roles with every gather skipped** (the slowest unit; its pipe is its first grant to its last push):
+
+| shape | pipe us | T0 words a K-tile pair | T0 cycles a word | T0 push | T2 cycles a word | T2 push | T1 retire | drains |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| H1 HiFi2 `[8,3,9]` | 1,228 | ~15 | 5.50 | 1,100 us (90%) | 7.72 | 1,134 us | 38 us (3%) | <=16 us |
+| H1 LoFi `[8,4,9]` | 951 | ~11 | 5.88 | 855 us (90%) | 8.25 | 881 us | 28 us (3%) | <=12 us |
+| `[2048,8192]` HiFi2 `[8,4,6]` | 731 | | 6.41 | 650 us (89%) | 9.41 | 680 us | 29 us (4%) | <=17 us |
+| `gate\|up` 512 HiFi2 `[8,4,9]` | 258 | | 6.58 | 239 us (93%) | 9.23 | 246 us | 7 us (3%) | <=4 us |
+| `down` 512 HiFi2 `[4,12,8]` | 345 | | 4.96 | 324 us (94%) | 19.64 | 330 us | 11 us (3%) | <=4 us |
+
+- **The kernel is bound by its instruction feed, not its Matrix Unit.** T0's cycles a word are the same at HiFi2 and
+  LoFi (5.50 / 5.88 on H1, ~5 on `down`), though LoFi has half the math phases: a stall behind the FPU would grow with
+  fidelity. At ~15 words a pair and ~5.5 cycles a word T0 takes ~85 cycles (~63 ns) a K-tile pair, the measured 70.9.
+  The runner pushes 2.8 cycles a word in runs of sixteen and ~7.6 one at a time (`role_push_rate`): a loop body
+  shorter than sixteen words pushes word by word. T1's fused code runs as long as the pipe (its words are not counted);
+  T2 pushes ~11 words a pair at 7.7-9.4 cycles a word, as long again. Both T0 and T2 must be cut: either alone moves
+  the bound to the other.
+- **The batches' lockstep retirement is 2-4% of the pipe** (T1's spin, the longest), the coprocessor drains ~1%, and
+  skipping the reload gains 0-2% with the gathers on: H21 (retire a job) is under its 3% line and not built; the
+  reload's removal (H19) buys words on T0, not time of its own.
+- **With the gathers on** the pipe is the reads': T0 waits 24-27% of it for its data on H1 (`starve`), and `A`'s
+  gathers alone cost LoFi 98.0 against 126.1. A faster kernel raises the ceiling the reads then meet.
+- **LoFi multicast loses because the kernel outruns the senders** (multicast 76.0 / 91.6 against 71.1 / 98.0; LoFi
+  `[7,4,11]`, HiFi2 `[7,4,9]`): the mean reader's B waits 987 of its 1,546 us on credits (strips not yet sent), T0
+  starves 506 us; the senders gather 377-472 us and their NC waits 553-765 us on its own B before each multicast. At
+  HiFi2 the slower kernel hides that supply, so multicast wins there. A faster kernel (K2) will meet the same supply at
+  HiFi2: without any sender's reads multicast reaches 84.2 / 99.4, without `A`'s traffic 93.6 / 109.3.
+
+**Verdict (K0):** K2 (the instruction feed) goes first, for T0 and T2 together; its first step is a census of the
+block kernels' words a pair by class (host-side, no card), to find what MOP/`REPLAY` or fused code can remove. K1
+(packer L1 accumulation) follows: it removes T0's reload words and frees L1 for deeper `kq`, which amortises the per-
+output words. K3 is under its 3% line. G1 must first fix the senders' supply (gather and send-ahead), or a faster
+kernel turns HiFi2 multicast into a loss as well.
 
 ## Review D0: batch-1 decode at BFP8, what binds now (2026-11-26, card 0)
 

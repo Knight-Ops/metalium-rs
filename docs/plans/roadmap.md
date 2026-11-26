@@ -287,12 +287,15 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 
 Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2-graph.md). The repo's rules hold
 (prediction and kill first, the 3% and 0.5% rules). Boxes marked **off-roadmap** were not open work before the review.
-- [ ] **K0, the kernel's per-role meter** at the no-gathers ceiling, feed told from backpressure; why LoFi multicast
-  loses; the GEMM TFLOPS row (advances W2's "stamp T0's pop" and its GEMM gate).
+- [x] ~~**K0, the kernel's per-role meter**~~ (2026-11-26): at the no-gathers ceiling the kernel is bound by T0's and
+  T2's instruction feed (~15 / ~11 words a K-tile pair at 5.5 / 7.7 cycles a word, unchanged by fidelity); retiring 2-4%,
+  the reload 0-2%; LoFi multicast loses because the kernel outruns its senders
+  ([log](../learnings/performance-log.md#review-k0-the-gemm-kernels-roles-metered-its-feed-binds-2026-11-26-card-0)).
+  K2 goes first.
 - [ ] **K1, packer L1 accumulation for the L1 it frees** (H19; W1's box): bound with one output set and larger blocks,
   the scatter wait kept, before building.
 - [ ] **K2, the MOP and fused `.ttinsn` for T0 and T2** (H20; off-roadmap): only if K0 shows a role's feed binding.
-- [ ] **K3, `retire_batch` a job, not a batch** (H21; off-roadmap): only if K0 prices it at 3% or more.
+- [ ] **K3, `retire_batch` a job, not a batch** (H21; off-roadmap): under its line at K0 (2-4%); priced again after K2.
 - [x] ~~**D0, batch-1 decode re-metered at BFP8**~~ (2026-11-26): the products read 402 GB/s in their spans, read-bound
   and at their ideal deal; the step's gap is 2.7 ms of small ops and 1.67 ms of barriers, D3's and G2's
   ([log](../learnings/performance-log.md#review-d0-batch-1-decode-at-bfp8-what-binds-now-2026-11-26-card-0)).

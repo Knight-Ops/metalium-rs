@@ -47,25 +47,28 @@ LoFi, and the 1.7B's 512-row prefill chunk, under the performance contract. Toda
 default 70.2 / 99.2.
 
 ### K0. Meter before any fix (roadmap W2: "stamp T0's pop", "a GEMM TFLOPS gate")
-- [ ] Extend `Detail::Pipeline` (`tt_kernels::profile_mode`), stamps in the firmware's `profile` feature only (ADR
-  0002). A batch, a role:
-  - T0: input wait, push start and end;
-  - T1: push, and the reload's stall (`cleared` / `loaded`);
-  - T2: output reserve, push;
-  - the end of `wait_for_coprocessor`;
-  - the `retire_batch` spin.
-- [ ] **Feed against backpressure.** A push span holds two stalls: the core's own cost a word (K2 fixes it) and a full
-  instruction FIFO behind a busy unpacker, packer or FPU (K2 does not). Each role also records the words it pushed a
-  batch; K0 reports cycles a word against an uncontended baseline (the same program pushed with the coprocessor idle,
-  row AB's method: 2.8-7.6 cycles a word by batching) and T1's waits on T0's and T2's semaphores.
-- [ ] The per-role table at the ceiling (`silicon_probe_performance_contract::prefill_products`, every gather skipped)
-  and by default. It orders K1-K3.
-- [ ] The same stamps on the multicast product (`step274`, `step275`, both fidelities): **why LoFi multicast loses**
-  (96.2 against 99.2; HiFi2 wins 79.7 against 70.2). Credit and ready skew, NoC congestion, or the block it chooses. A
-  faster kernel brings HiFi2 toward LoFi's rate, and the same cause would then cost both. G1 needs this.
-- [ ] The GEMM TFLOPS row beside tt-metal's on the same card (roadmap W2's gate).
-- **Gates:** the firmware lints with and without `profile` and `encoded-guard`; a ttsim gate that the stamps are
-  ordered and complete.
+**Done 2026-11-26** (meter `ddcc09e`; runs `1795707047`, `1795707431`, `1795707799`;
+[log](../learnings/performance-log.md#review-k0-the-gemm-kernels-roles-metered-its-feed-binds-2026-11-26-card-0)).
+**Verdict:** with the gathers skipped (H1 111.0 / 138.2 TFLOPS) the kernel is bound by its **instruction feed**: T0
+pushes ~15 words a K-tile pair (HiFi2; ~11 LoFi) at 5.5-5.9 cycles a word, unchanged by fidelity, and T2 ~11 at
+7.7-9.4; each pushes ~90% of the pipe. Retiring batches is 2-4%, drains ~1%, the reload 0-2%. **Order: K2 (T0 and T2
+together), then K1; K3 is under its line.**
+- [x] Each role's run totals in `Detail::Pipeline` (`profile` images only, ADR 0002): push, drain, words, stream wait
+  (T0's input wait, T2's reserve) and the `retire_batch` spin, carried in B's batch log record
+  (`profile_mode::RoleTotals`). Totals a run, not stamps a batch: six stamps a batch for three roles would overflow a
+  window on a 61-batch product, and back-to-back stamps through the timestamper are lost (`mailbox::trace::BATCH_BASE`).
+  The reload's stall sits inside T1's push (a Tensix semaphore wait), not apart.
+- [x] **Feed against backpressure:** cycles a word with the words counted. In place of an uncontended push of the
+  same program (no such probe yet; K2's census adds one), fidelity told them apart: a stall behind the FPU grows from
+  LoFi to HiFi2, and T0's cycles a word did not move (5.50 / 5.88 on H1). T1's waits on T0 and T2 are not separable
+  from its fused push.
+- [x] The per-role table at the ceiling and by default (the 512-row chunk's `gate|up` and `down` too).
+- [x] **Why LoFi multicast loses** (91.6 against 98.0; HiFi2 wins 76.0 against 71.1): the kernel outruns the senders'
+  strips. The mean reader waits 987 of 1,546 us on credits; the senders gather 377-472 us and their NC waits 553-765 us
+  on its own B. Without any sender's reads multicast reaches 84.2 / 99.4. G1 must raise that supply first.
+- [x] The GEMM TFLOPS rows beside tt-metal's: the scoreboard's H1 table and the probe's `BENCH` lines.
+- **Gates:** the firmware lints (plain, `encoded-guard`, `profile`, `profile` + `fast-reads`);
+  `step266::each_roles_totals_agree_with_its_batch_table` (ttsim and card 0); a `profile_mode` unit test.
 
 ### K1. Packer L1 accumulation: the performance contract's partials (roadmap W1's box; H19)
 - [ ] **Bound before building.** A probe, wrong results by design: `probe_skip_reload` and one output set, with the
@@ -98,7 +101,15 @@ default 70.2 / 99.2.
   on card 0.
 
 ### K2. The instruction feed: the MOP, and fused `.ttinsn` for T0 and T2 (off-roadmap; H20)
-Built only if K0 shows a role's cycles a word at the runner's rate **and** T1 waiting on that role.
+**First, by K0.** T0 and T2 each push for ~90% of the ceiling's pipe; cutting one moves the bound to the other.
+- [ ] **A census before code (host-side):** the block kernels' T0 and T2 words a K-tile pair, by class (unpacks, base
+  writes and settles, reload switches, packs, semaphore and stall waits), from the programs `block_stream_kernel_*`
+  builds for H1's and the chunk's blocks, with each loop body's length (under sixteen words pushes one at a time, ~7.6
+  cycles). Plus an uncontended push rate for those programs (`role_push_rate`'s method). It says which words `REPLAY`,
+  the `MOP` or fused code can remove, and predicts the ceiling: today's ~85 cycles a pair on T0 against the Matrix
+  Unit's 16-32.
+  - *Prediction (to be replaced by the census's):* T0 and T2 at ~2 cycles a word or half the words lift the ceiling
+    >= 1.3x (H1 111 -> >= 145 HiFi2) and the default by what the reads allow.
 - [ ] **The MOP first** (cheap): allowed in the block kernels, on silicon only; ttsim keeps the `REPLAY` form (row
   68). Measured at H1 and on the chunk. Gates `step36_mop`, `step37_loops`.
 - [ ] **Fused code for T0 and T2:** lift the roles' refusal and the host's T1-only rule; each role invalidates its own
@@ -107,7 +118,8 @@ Built only if K0 shows a role's cycles a word at the runner's rate **and** T1 wa
 - *Kill:* under 3% of the chunk's products.
 
 ### K3. `retire_batch` a job, not a batch (off-roadmap; H21)
-Only if K0 prices it at >= 3%.
+**Under its line (K0):** the lockstep spin is 2-4% of the pipe (T1's, the longest) and partly a symptom of the roles'
+feed skew. Not built; priced again after K2.
 - [ ] With K1 a continuing chunk no longer switches configuration, so a job's configuration is batch-invariant. Prove
   that ownership, retire once a job, and keep a batch's `wait_for_coprocessor` only where the kernel needs it.
 - [ ] Interleaving model first; then a ttsim gate whose negative control (a role running ahead over a configuration
@@ -170,7 +182,8 @@ G0 can start after K0; G1 waits for K1 and K2.
 ### G1. Pass B: multicast channels and L1-sharded activations between products (roadmap W2's L2 boxes)
 - [ ] One sender a rectangle (`tile_op::multicast::push`); an L1-sharded edge where a producer's output layout is its
   consumer's `A` strip. The short-chunk products first (`A` re-read 23-59x).
-- Prerequisites: K0's diagnosis of the LoFi multicast loss, fixed or bounded; multicast re-measured after K1/K2.
+- Prerequisites: the senders' supply raised (K0: LoFi multicast loses because the kernel outruns the senders' strips;
+  roadmap W2's (2), the gather ahead of the strip wait, and cheaper sender reads); multicast re-measured after K1/K2.
 - *Bound:* P0's -5.8 / -6.0 ms a 128 / 256-token chunk. *Kill:* under 3% of the chunk, or ViT-Tiny or ResNet-18 0.5%
   slower.
 - **Gates:** `step274`, `step275`, `step229`, the prefill model gates.

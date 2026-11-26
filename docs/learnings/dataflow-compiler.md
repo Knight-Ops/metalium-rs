@@ -1095,12 +1095,16 @@ performance, ADR 0006) and its predicted gain on the parity workload ([tt-metal-
   - *Prediction:* none until K0's meter: built only if a role's cycles a word sit at the runner's uncontended rate
     *and* T1 is measured waiting on that role. A full instruction FIFO behind a busy unit is not this hypothesis.
   - *Kills it:* the meter showing backpressure, not feed; or under 3% of the chunk's products once built.
+  - *K0 (2026-11-26, runs `1795707431` etc.):* **the feed binds.** With the gathers skipped T0 pushes ~15 words a K-tile
+    pair (H1 HiFi2; ~11 LoFi) at 5.5-5.9 cycles a word, unchanged by fidelity, T2 ~11 at 7.7-9.4, each ~90% of the
+    pipe. Next: the census of those words (plan K2).
 - **H21 Retiring a job, not a batch** (opened 2026-11-26; plan K3).
   - *Claim:* the three roles' lockstep `retire_batch` and the per-batch coprocessor drain cost a measurable share of a
     batch (~24 us a batch at H1's `[8,4,9]`, derived, not measured).
   - *Prediction:* none until K0 prices the spin and the drain; built only at >= 3%, and only after H19, which makes a
     job's configuration batch-invariant.
   - *Kills it:* the spin and drain under 3% of a batch at the ceiling.
+  - *K0 (2026-11-26):* the spin 2-4% of the pipe (T1's), drains ~1%: at its line; not built, priced again after H20.
 
 ---
 

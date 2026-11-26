@@ -195,6 +195,11 @@ are a model.
 - **Past the gathers, the kernel binds.** With its operands free it runs a K-tile pair in 55-70 ns a unit against
   the Matrix Unit's 11.9-23.7, which is below tt-metal's delivered rate on this shape. Closing the reads alone reaches
   at most ~112-130 / ~143; tt-metal's 122 / 192 also needs the unpack, push and pack per pair cut.
+- **What binds the kernel is its instruction feed** (the K0 meter, 2026-11-26, runs `1795707047` default 71.1 / 98.0,
+  `1795707431` gathers skipped 111.0 / 138.2, `1795707799` multicast 76.0 / 91.6;
+  [log](performance-log.md#review-k0-the-gemm-kernels-roles-metered-its-feed-binds-2026-11-26-card-0)): with the
+  gathers skipped T0 pushes ~15 words a K-tile pair (HiFi2; ~11 LoFi) at 5.5-5.9 cycles a word, the same at either
+  fidelity, and T2 ~11 at 7.7-8.3; each pushes ~90% of the pipe, while retiring batches takes 2-3% and drains ~1%.
 - **The shape is compute-bound on paper** (a once-read GDDR floor at or above the peak), so the gap to the
   peak is the dataflow and the kernel, not bandwidth.
 
