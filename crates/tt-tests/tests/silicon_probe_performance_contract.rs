@@ -653,8 +653,14 @@ fn prefill(skip_reload: bool) {
                 // A BF16 result (roadmap W1): each output rounded in `Dst`, packed as BF16.
                 let multicast = std::env::var("TT_OPERAND_REUSE")
                     .is_ok_and(|v| v.starts_with("mcast"));
+                // The reload skipped with every gather skipped too: what T0's reload costs the kernel
+                // at its own ceiling (`docs/plans/kernel-ceiling-and-l2-graph.md` K2's census put two
+                // thirds of T0's words a pair in it).
                 let variants: &[(Skip, Elem, &str)] = if skip_reload {
-                    &[(Skip::None, Elem::F32, ", without the reload")]
+                    &[
+                        (Skip::None, Elem::F32, ", without the reload"),
+                        (Skip::All, Elem::F32, ", without the reload or any gathers"),
+                    ]
                 } else if multicast {
                     &[
                         (Skip::None, Elem::F32, ""),
@@ -699,7 +705,7 @@ fn prefill(skip_reload: bool) {
                     );
                     bench(&format!("contract {what}{variant}"), "TFLOPS", tflops);
                 }
-                if !skip_reload && std::env::var("TT_CONTRACT_PIPELINE").as_deref() == Ok("1") {
+                if std::env::var("TT_CONTRACT_PIPELINE").as_deref() == Ok("1") {
                     // `TT_CONTRACT_PIPELINE_SKIP=a|a-senders|senders|all`: the meter on that variant.
                     let skip = match std::env::var("TT_CONTRACT_PIPELINE_SKIP").as_deref() {
                         Err(_) => Skip::None,

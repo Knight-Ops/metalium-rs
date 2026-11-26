@@ -1089,6 +1089,9 @@ performance, ADR 0006) and its predicted gain on the parity workload ([tt-metal-
   - *The bound:* `probe_skip_reload`, one set, the larger candidates, and T2's first pack of a job waiting on the last
     job's final scatter (the one set's real cost), net of the cost of accumulating in L1 (a bank-contention bench).
   - *Kills it:* under 3% of the chunk's products.
+  - *K2 (2026-11-26):* the reload alone, skipped with the gathers, lifts the kernel's ceiling 1.28-1.53x (H1 111.0 /
+    138.2 -> 170.3 / 177.5 TFLOPS, `1795709731`); then T2's FP32 packs bind (an output tile packed each chunk, ~1 /
+    `kq` a pair), which deeper `kq` from the freed L1 cuts. The default moves 0-2% while its reads bind (G1).
 - **H20 The T0 / T2 instruction feed** (opened 2026-11-26; plan K2).
   - *Claim:* at the ceiling, T0 or T2 pushing word by word holds T1; the `MOP` or fused `.ttinsn` for those roles
     lifts it.
@@ -1098,6 +1101,10 @@ performance, ADR 0006) and its predicted gain on the parity workload ([tt-metal-
   - *K0 (2026-11-26, runs `1795707431` etc.):* **the feed binds.** With the gathers skipped T0 pushes ~15 words a K-tile
     pair (H1 HiFi2; ~11 LoFi) at 5.5-5.9 cycles a word, unchanged by fidelity, T2 ~11 at 7.7-9.4, each ~90% of the
     pipe. Next: the census of those words (plan K2).
+  - *Killed (2026-11-26, K2):* the census put T0's words in the reload (~9.8 of 14.7 a pair) and T2's in its packs'
+    replayed loops (5.0 of 10.4). The pack's loops under the `MOP` cut T2's words 38% and moved nothing where the
+    block held (0 to -8%); with the reload skipped T0 waits and T2 runs at the packer's pace. The words were symptoms:
+    the reload and the FP32 packs a chunk bind (H19). failed-approaches.
 - **H21 Retiring a job, not a batch** (opened 2026-11-26; plan K3).
   - *Claim:* the three roles' lockstep `retire_batch` and the per-batch coprocessor drain cost a measurable share of a
     batch (~24 us a batch at H1's `[8,4,9]`, derived, not measured).

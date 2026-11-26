@@ -71,6 +71,10 @@ together), then K1; K3 is under its line.**
   `step266::each_roles_totals_agree_with_its_batch_table` (ttsim and card 0); a `profile_mode` unit test.
 
 ### K1. Packer L1 accumulation: the performance contract's partials (roadmap W1's box; H19)
+**Next, reframed by K2.** The reload binds the kernel at its ceiling (skipped: 1.28-1.53x) and T2's FP32 packs bind
+after it (~1 / `kq` a pair), so the gain is the reload's removal *and* the deeper `kq` the freed second set allows. It
+pays end to end once the reads are cheaper (the default is read-bound: 0-2%), so its prediction is stated at the
+ceiling and on the multicast product, whose reads are ~10x fewer.
 - [ ] **Bound before building.** A probe, wrong results by design: `probe_skip_reload` and one output set, with the
   candidates the freed ~300 KB admits (`[8,8,9]`, `[12,4,9]`, `[8,6,9]`, deeper `kq`). At the ceiling and with gathers.
   - **The probe keeps the one set's serialization:** T2's first pack of job `N + 1` waits for job `N`'s final scatter
@@ -101,21 +105,28 @@ together), then K1; K3 is under its line.**
   on card 0.
 
 ### K2. The instruction feed: the MOP, and fused `.ttinsn` for T0 and T2 (off-roadmap; H20)
-**First, by K0.** T0 and T2 each push for ~90% of the ceiling's pipe; cutting one moves the bound to the other.
-- [ ] **A census before code (host-side):** the block kernels' T0 and T2 words a K-tile pair, by class (unpacks, base
-  writes and settles, reload switches, packs, semaphore and stall waits), from the programs `block_stream_kernel_*`
-  builds for H1's and the chunk's blocks, with each loop body's length (under sixteen words pushes one at a time, ~7.6
-  cycles). Plus an uncontended push rate for those programs (`role_push_rate`'s method). It says which words `REPLAY`,
-  the `MOP` or fused code can remove, and predicts the ceiling: today's ~85 cycles a pair on T0 against the Matrix
-  Unit's 16-32.
-  - *Prediction (to be replaced by the census's):* T0 and T2 at ~2 cycles a word or half the words lift the ceiling
-    >= 1.3x (H1 111 -> >= 145 HiFi2) and the default by what the reads allow.
-- [ ] **The MOP first** (cheap): allowed in the block kernels, on silicon only; ttsim keeps the `REPLAY` form (row
-  68). Measured at H1 and on the chunk. Gates `step36_mop`, `step37_loops`.
-- [ ] **Fused code for T0 and T2:** lift the roles' refusal and the host's T1-only rule; each role invalidates its own
-  instruction cache; `tt_isa::ttinsn::validate` and its mutation tests extended; `step231_ttinsn_push`. Find the
-  `DisTriscCache` claim's source first. AGENTS.md's "never flag `FUSED` for T0 or T2" changes in the same commit.
-- *Kill:* under 3% of the chunk's products.
+**Killed 2026-11-26** ([log](../learnings/performance-log.md#review-k2-the-instruction-census-the-reload-and-the-packs-bind-not-the-feed-2026-11-26-card-0),
+failed-approaches): the words were the reload's (T0) and the packs' (T2). Without the reload the ceiling is 1.28-1.53x
+and T0 waits; the pack's loops under the `MOP` cut T2's words 38% for no time. **K1 goes next, reframed** (below).
+- [x] **A census before code (host-side; `matmul::tests::block_kernel_census`, 2026-11-26):** the subblocked kernel's
+  words pushed a K-tile pair, by mnemonic. H1 HiFi2 `[8,3,9]`, a continuing chunk (20 of its 21): **T0 14.7** (the
+  first chunk 4.9: the other ~9.8 are the reload, `SETDMAREG` 3.8, `WRCFG` 2.9 and `STALLWAIT`s switching unpacker 0's
+  configuration to `Dst` and back, the `UnpackToDst` itself ~0.3); **T2 10.4**, half of it `REPLAY` (5.0): each tile's
+  pack is 15 `PACR`s as a one-instruction loop, replayed a word each; T1 6.3-8.5. K0's ~15 / ~11 words a pair.
+- [x] **The reload removed at the ceiling** (`probe_skip_reload` with every gather skipped, run `1795709731`): H1
+  111.0 / 138.2 -> **170.3 / 177.5 TFLOPS** (1.53x / 1.28x), `[2048,8192]` 101.3 -> 123.7 HiFi2, the 512-row chunk's
+  `gate|up` 125 -> 163-171 and `down` 48.5 / 61.9 -> 54.7 / 64.8. T0 then pushes 75k words, not 270k, and waits (12
+  cycles a word); T2's pack is the bound (~6.8 cycles a word over the pipe). With the gathers on, 0-2%: the default is
+  read-bound until the reads get cheaper (G1), so K1's gain lands with them.
+- [x] **The pack's loops under the `MOP`** (run `1795709960`; probe and plumbing deleted): two words a tile's row loop
+  where the replay took fifteen, the same backend stream (checked with `loops::frontend_stream`; a ttsim gate passed
+  bit for bit and failed without the MOP configuration). T2 10.4 -> 6.4 words a pair, the time unchanged: killed.
+- [ ] **H22, the reload's switch by configuration bank** (open): `Config` has two banks, each thread reading the one
+  its `CFG_STATE_ID` names (`BackendConfiguration.md`); with the `Dst` path's unpacker words in bank 1, a reload could
+  switch with one `SETC16` where it now rewrites ~7 words a pair, bit for bit, under either contract. Which bank
+  `UNPACR` reads is unsourced for Blackhole (its page is a stub): ttsim, then an isolated silicon gate, before any
+  kernel.
+- [x] ~~**Fused code for T0 and T2**~~: not built; the words it would push faster are the reload's and the packs'.
 
 ### K3. `retire_batch` a job, not a batch (off-roadmap; H21)
 **Under its line (K0):** the lockstep spin is 2-4% of the pipe (T1's, the longest) and partly a symptom of the roles'

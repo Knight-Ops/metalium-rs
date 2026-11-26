@@ -292,9 +292,13 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   the reload 0-2%; LoFi multicast loses because the kernel outruns its senders
   ([log](../learnings/performance-log.md#review-k0-the-gemm-kernels-roles-metered-its-feed-binds-2026-11-26-card-0)).
   K2 goes first.
-- [ ] **K1, packer L1 accumulation for the L1 it frees** (H19; W1's box): bound with one output set and larger blocks,
-  the scatter wait kept, before building.
-- [ ] **K2, the MOP and fused `.ttinsn` for T0 and T2** (H20; off-roadmap): only if K0 shows a role's feed binding.
+- [ ] **K1, packer L1 accumulation** (H19; W1's box), next: removes the reload (the ceiling 1.28-1.53x by K2) and
+  frees the second FP32 set for deeper `kq` (fewer packs a pair); bound with one output set, the scatter wait kept.
+- [x] ~~**K2, the MOP and fused `.ttinsn` for T0 and T2**~~ (H20): killed 2026-11-26. The words were the reload's and
+  the packs'; the reload skipped lifts the kernel's ceiling 1.28-1.53x, the pack under the `MOP` nothing
+  ([log](../learnings/performance-log.md#review-k2-the-instruction-census-the-reload-and-the-packs-bind-not-the-feed-2026-11-26-card-0)).
+- [ ] **H22, the reload's switch by configuration bank** (off-roadmap): one `SETC16` for ~7 words a pair, bit for
+  bit; Blackhole's `UNPACR` bank use unsourced: ttsim and an isolated gate first.
 - [ ] **K3, `retire_batch` a job, not a batch** (H21; off-roadmap): under its line at K0 (2-4%); priced again after K2.
 - [x] ~~**D0, batch-1 decode re-metered at BFP8**~~ (2026-11-26): the products read 402 GB/s in their spans, read-bound
   and at their ideal deal; the step's gap is 2.7 ms of small ops and 1.67 ms of barriers, D3's and G2's

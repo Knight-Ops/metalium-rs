@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Review K2: the instruction census; the reload and the packs bind, not the feed](#review-k2-the-instruction-census-the-reload-and-the-packs-bind-not-the-feed-2026-11-26-card-0) | 2026-11-26 | T0's ~15 words a pair are two thirds the reload's configuration switches; skipped with the gathers, the reload's removal lifts the kernel's ceiling **1.28-1.53x** (H1 111.0 / 138.2 -> 170.3 / 177.5 TFLOPS), the default 0-2%. T2's pack loops under the `MOP` cut its words 38% for no time (killed): the packer's FP32 packs a chunk bind next |
 | [Review K0: the GEMM kernel's roles metered; its feed binds](#review-k0-the-gemm-kernels-roles-metered-its-feed-binds-2026-11-26-card-0) | 2026-11-26 | with the gathers skipped (H1 111.0 / 138.2 TFLOPS) T0 pushes ~15 words a K-tile pair (HiFi2; ~11 LoFi) at 5.5-5.9 cycles a word, unchanged by fidelity, and T2 ~11 at 7.7-8.3: each pushes ~90% of the pipe; retiring batches 2-3%, drains ~1%, the reload 0-2%. LoFi multicast (91.6 against 98.0) loses because the kernel outruns its senders' strips (readers wait 987 of 1,546 us on credits) |
 | [Review D0: batch-1 decode at BFP8, what binds now](#review-d0-batch-1-decode-at-bfp8-what-binds-now-2026-11-26-card-0) | 2026-11-26 | the 1.7B's Step(64) 7.66 ms on the card: the products read 2,044 MB at **402 GB/s in their spans** (79% of 512; T0 starved 63-75%, no role's feed binds), within 0.044 ms of their ideal deal; the 152 other ops 2.73 ms for 26 MB, barriers 1.67 ms. The review's "products request-starved at ~50%" is the whole step's average |
 | [W3: attention's read rate metered; the mask read once a unit](#w3-attentions-read-rate-metered-the-mask-read-once-a-unit-2026-11-24-card-0) | 2026-11-24 | at batch 32's Step(512) the op reads 178.6 MB a layer, not 134: 39.9 MB is the mask, read again by every job. The 1.47x spread of reads alone is by grid row (408 -> 194 us down the rows), not by channel; a lower cap evens the units but not the op (R1a not built). The mask read once a unit: the probe 480.6 -> 437.2 us, but in the model the mask is no GDDR read, so the batch-32 step 28.96 -> **28.47 ms** (-1.7%, under the 3% line, kept by the owner), batches 8 / 16 -1.6 / -1.9% at 256-token prompts, batch 1 unchanged. A refused capture's retry no longer inherits its failures |
@@ -460,6 +461,43 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Review K2: the instruction census; the reload and the packs bind, not the feed (2026-11-26, card 0)
+
+K0 found the block kernel's T0 and T2 pushing ~15 and ~11 words a K-tile pair for ~90% of the pipe at its ceiling
+(`docs/plans/kernel-ceiling-and-l2-graph.md` K2). Which words, and whether removing words buys time.
+
+**The census** (host-side, `matmul::tests::block_kernel_census`; words the runner pushes a K-tile pair, a continuing
+chunk, by mnemonic): H1 HiFi2 `[8,3,9]` T0 **14.7** (a first chunk 4.9: the reload's `SETDMAREG` 3.8, `WRCFG` 2.9 and
+`STALLWAIT`s switch unpacker 0's configuration to `Dst` and back for every subblock, ~9.8 words a pair; the
+`UnpackToDst` ~0.3), T1 6.3, T2 **10.4** (5.0 of it `REPLAY`: each tile's 15 `PACR`s a one-instruction loop the replay
+buffer repeats a word each). H1 LoFi `[8,4,9]` T0 11.1, T2 7.8; the 512-row `down` T0 10.8, T2 2.7.
+
+**Two experiments** (release, safe image with `profile`, card 0, performance contract; the meter on the variant with
+every gather skipped):
+
+| TFLOPS, HiFi2 / LoFi | the ceiling (`1795707431`) | the reload skipped (`1795709731`) | the pack under the `MOP` (`1795709960`) | both (`1795709960`) |
+|---|--:|--:|--:|--:|
+| H1 | 111.0 / 138.2 | **170.3 / 177.5** | 129.5* / 143.3 | 171.3 / 177.5 |
+| `[2048,8192]@[8192,2048]` | 101.3 / 101.3 | 123.7 / 107.7 | **93.1** / 101.9 | 130.1 / 108.8 |
+| `gate\|up` at 512 rows | 125.2 / 125.8 | 163.2 / 171.2 | 126.4 / 125.9 | 159.0 / 165.7 |
+| `down` at 512 rows | 48.5 / 61.9 | 54.7 / 64.8 | 48.8 / 55.5* | 55.0 / 66.4 |
+
+\* on another block than the ceiling's (H1 HiFi2 `[8,4,9]` against `[8,3,9]`; `down` LoFi `[4,8,7]` against `[4,8,6]`):
+the probe measures its block choice each process. With the gathers on, the default moves 0-2% in every column (H1
+71.6 / 98.3 with the reload skipped; 70.4 / 97.4 with the `MOP`): it is read-bound.
+
+- **The reload binds the kernel:** skipped, the ceiling is 1.28-1.53x, and T0 pushes 75k words, not 270k, now waiting
+  (12.4 cycles a word). It does not show by default because the reads bind there first; it pays once they are cheaper.
+- **The feed does not:** under the `MOP` T2 pushes 89k words, not 144k, in the same ~723 us at the reload-free ceiling
+  (6.8 -> 11 cycles a word), and where the block held the product was 0 to -8%. T2's time is the packer's: an FP32
+  partial of every output tile packed each `K` chunk, ~1 / `kq` packs a pair (H1 HiFi2: ~5.8k tile packs a unit,
+  ~170 cycles each). **Killed** (failed-approaches), with fused code for T0 and T2, whose words would be the same
+  symptoms; `probe_pack_mop` deleted.
+
+**Verdict (K2):** cut the reload and the packs a pair, not words: K1's packer L1 accumulation removes the reload and
+frees the second FP32 set, whose room buys deeper `kq` (fewer packs a pair); H22 (the reload's switch by configuration
+bank) would remove most of the reload's words under either contract. Both pay end to end only with cheaper reads (G1).
 
 ## Review K0: the GEMM kernel's roles metered; its feed binds (2026-11-26, card 0)
 
