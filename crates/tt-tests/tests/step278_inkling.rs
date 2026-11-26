@@ -10,7 +10,16 @@
 //! - **The toy model** (`inkling::TOY`, random weights): the whole structure (the prelude, the loop's
 //!   three passes and their messages, the block after, sliding and full layers, a prompt past the
 //!   window and the log floor) eagerly on the card, teacher-forced top-1 equal to burn-flex's at
-//!   every position, under `assert_native_model`.
+//!   every position, under `assert_native_model`; and traced, bit for bit its fixed-shape schedule
+//!   run eagerly.
+//! - **The pretrained prelude** under the reference contract (F32 experts): top-1 equal to
+//!   burn-flex's at every position.
+//! - **The whole model, traced, under the performance contract** (BFP4 experts): against
+//!   HuggingFace's prompt set, held to its own emulated values; and its decode timed
+//!   (`decode_timed`, with the profile mode for where a step goes).
+//! - Two probes, printed: `trace_footprint` (the program cache a trace holds as the model grows).
+//!
+//! Measured (card 1, 2026-11-25): `docs/plans/inkling-2-mini.md`, "Results".
 //!
 //! Model workload: silicon only (`docs/learnings/test-tiers.md`).
 
@@ -308,10 +317,7 @@ fn decode_timed() {
     use tt_models::inkling::INKLING_2_MINI;
     use tt_models::quant::Format;
     // BFP4: BFP8's dense experts do not fit one card with the rest (`the_model_traced_...`).
-    let experts = match std::env::var("INKLING_EXPERTS").as_deref() {
-        Ok("bfp8") => Format::Bfp8,
-        _ => Format::Bfp4,
-    };
+    let experts = Format::Bfp4;
     let config = Config {
         tiles: Some(burn_tt::TileChoice::All),
         ..Config::default()
@@ -333,11 +339,21 @@ fn decode_timed() {
         let g = TracedGenerator::new(&model, &shapes, &d).unwrap();
         eprintln!("traced: GDDR free {:?}", free());
         let _ = g.generate_tokens(&CHAT, 4).unwrap();
-        let run = g.generate_tokens(&CHAT, 24).unwrap();
-        let steps: Vec<f64> = run.times[1..]
-            .iter()
-            .map(|t| t.as_secs_f64() * 1e3)
-            .collect();
+        // Runs of 24 tokens (the cache holds 64 positions). In the profile mode (`TT_PROFILE`, which
+        // the silicon runner passes; it passes no other variable of the caller's) seventeen, enough
+        // replays for the profile to stamp every op of the step a window at a time.
+        let runs = if std::env::var_os("TT_PROFILE").is_some() {
+            17
+        } else {
+            1
+        };
+        let mut steps = Vec::new();
+        let mut run = g.generate_tokens(&CHAT, 24).unwrap();
+        steps.extend(run.times[1..].iter().map(|t| t.as_secs_f64() * 1e3));
+        for _ in 1..runs {
+            run = g.generate_tokens(&CHAT, 24).unwrap();
+            steps.extend(run.times[1..].iter().map(|t| t.as_secs_f64() * 1e3));
+        }
         let mut sorted = steps.clone();
         sorted.sort_by(f64::total_cmp);
         eprintln!(

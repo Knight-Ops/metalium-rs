@@ -1,6 +1,7 @@
 # Inkling 2 Mini
 
-Status: **active** (from 2026-11-25), a parallel lane beside the main roadmap (W3). Card 1 only.
+Status: **phases 1-3 done** (2026-11-25, card 1); next steps in the results and the roadmap.
+Started 2026-11-25, a parallel lane beside the main roadmap (W3). Card 1 only.
 
 Thinking Machines' Inkling 2 Mini (`thinkingmachines/Inkling-2-Mini`, Apache 2.0, released
 2026-11-20): a 24-layer looped mixture-of-experts decoder, 26.4B parameters, 3.4B active a pass, 5.4B
@@ -42,9 +43,9 @@ than the host's 62 GB or the card's 32 GB:
 
 - **burn-flex** keeps the experts packed (the memory-mapped file) and dequantises an expert when a
   token is routed to it (`inkling::ExpertBank`): the oracle is sparse.
-- **The card** holds each layer's experts as two dense matrices in BFP8 (26 GB, the performance
-  contract) or BFP4 (14 GB). The reference contract on the card is checked on the prelude (layers
-  0-5, 6 GB of F32 experts) and on a random model of the full structure.
+- **The card** holds each layer's experts dense, in chunks of 32 of one shape: BFP4 (15.3 GB as
+  stored) fits with the rest; BFP8 does not. The reference contract on the card is checked on the
+  prelude (its first two layers, 8 GB of F32 experts) and on a random model of the full structure.
 
 ## Phases
 
@@ -97,10 +98,50 @@ than the host's 62 GB or the card's 32 GB:
     to burn-flex (prompts padding chunks of 16 and 8), built in 5.1 s, 116 ms a step on one tile;
   - the pretrained prelude (2 layers) under the reference contract (F32 experts, dense): top-1 equal
     to burn-flex at every position, logits within 2.1e-2 of 25.5, the free-running tokens identical.
-- [ ] The whole model under the performance contract (BFP8, then BFP4 experts), traced, against
-  HuggingFace's prompt set (top-1, top-5, PCC against burn-flex).
-- [ ] Decode ms/token at batch 1, by op class (`--profile`); scoreboard and log rows.
-- [ ] The report: what the sparse MoE kernel and the fused attention are worth, by measurement.
+- [x] The whole model under the performance contract, traced (`step278_inkling::the_model_traced_...`,
+  card 1, `1795647097`). **BFP4 experts**: BFP8's do not fit one card dense (~611 MB free a channel
+  after them; each BF16 table needs ~232 MB a channel in longer runs). What it took to fit and trace:
+  the dense experts in chunks of 32 of one shape (one product over 128 filled a unit's program cache
+  in two layers), stored before anything else is on the card, every parameter's shape read lazily
+  (no random tensor is made), the tables uploaded as their BF16, capture reuse for the step (without
+  it every visit's intermediates filled GDDR), chunks of 8 rows.
+  - **Held:** the card against burn-flex on its own stored values (`Inkling::emulating`: experts
+    rounded to BFP4, projections to BFP8): top-1 92.19% and top-5 99.22% against HuggingFace, at
+    least the emulated model's (91.41%, 99.22%) less 2 points; PCC **0.999717** (least 0.986)
+    against it, at least 0.995 (the 1.7B's margins, `step269`).
+  - **Recorded:** what BFP4 costs: the emulated model against burn-flex F32, PCC 0.947 and 8.6
+    points of top-1 against HuggingFace (burn-flex F32: 100%). The 1.7B's BFP4 `gate|up` option is
+    recorded for the same reason.
+- [x] Decode at batch 1: **312.1 ms a step** host-timed (`1795647097`), 325.5 ms on the card profiled
+  (`1795650717`, 394 replays, 6,545 of 6,647 ops stamped). Scoreboard and log rows.
+- [x] `step12_mnist` on card 1: 8 of 8 (its two-chip gate also opened card 0: roadmap, the runner's
+  mesh gates).
+
+## Results: where a step goes, and what the next steps are worth
+
+On the card, the step's 323.7 ms by op class (the profile mode, `1795650717`; method in the
+[log](../learnings/performance-log.md#inkling-2-mini-on-card-1-traced-a-dense-moe-and-where-its-step-goes-2026-11-25-card-1)):
+
+| Op class | Ops | ms | % |
+|---|--:|--:|--:|
+| MoE: expert weight products (30.5 GB of BFP4, 374 GB/s) | 385 | 81.6 | 25.2 |
+| MoE: activation chains (one row in whole 32-row tiles) | 192 | 74.2 | 22.9 |
+| MoE: router top-k, routing-weight scaling, router logits | 431 | 33.9 | 10.5 |
+| attention: scores, bias, sink softmax, clips, KV writes | 569 | 21.6 | 6.7 |
+| attention residual mixes, norms, convolutions, message gates | 981 | 30.6 | 9.4 |
+| other products (projections, mixes) | 1,408 | 25.6 | 7.9 |
+| other elementwise and layout ops | 2,576 | 45.0 | 13.9 |
+| head and lookup (the lookup widens the BF16 table, 7.3 ms) | 3 | 11.3 | 3.5 |
+
+- **The sparse MoE is worth ~156 ms** (48% of the step): the routed experts' products read 1.9 GB
+  (~5 ms at the measured rate), and the activation chains and scaling run 1/16 of the width. A step
+  of ~168 ms. Before any kernel, laying a chunk's activations as `[32, 1152]` bounds up to ~70 ms of
+  the chains.
+- **The fused attention is worth ~20-35 ms** (6-11% now; 12-20% after the sparse MoE): the composed
+  core is 21.6 ms, its layout ops some of the 45.
+- **The floor after both is op count**: ~5,600 small ops at ~22 us, ~125 ms, against a bandwidth
+  floor of ~7 ms with routed BFP4 experts. As for Qwen3.5, fewer, fused ops a visit (the residual
+  mixes, the gates, the norms with their neighbours) and per-op cost are the levers past the MoE.
 
 ## Out of scope (next, coordinated with the main lane)
 

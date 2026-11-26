@@ -1811,6 +1811,32 @@ BF16 result's ties-even rounding is the SFPU quantize's alone (`bf16::quantize_c
 first, so the pack then moves exact bits. Without it 22-36% of the corpus's results changed (36 of 300 to 2,444
 of 6,700 per op). Not the rounding packer (`Round_10b_mant` and kin), which is unused.
 
+## A model near the card's capacity: GDDR, the program cache and a capture (2026-11-25, card 1)
+
+What Inkling 2 Mini (26.4B parameters, 128 experts a layer, computed dense) met loading and tracing
+on one p150a ([inkling-2-mini.md](../plans/inkling-2-mini.md)); none of it is a hardware limit, all of it
+binds the next model this size:
+
+- **A stored matrix passes through GDDR as F32 first** (`with_storage` packs on the card), and a
+  channel's free space fragments around what was freed: after a layer's 1.36 GB F32 temporaries and
+  the non-expert weights' conversions, a channel had 668 MB free in runs of at most 125 MB, and the
+  next F32 matrix (170 MB a channel) found no run. Storing the large matrices first, each the same
+  size (the next temporary fits the hole the last left), in smaller pieces (340 MB, not 1.36 GB),
+  and uploading BF16 tables as BF16 (never F32) made the BFP4 model fit. A BF16 table took F32-sized
+  slots here (`[201024, 2304]`: 56,538 slots a channel at ~4.1 KB). Packing on the host would avoid
+  the F32 pass altogether.
+- **A trace's programs must fit a unit's program cache whole** (245,760 bytes), and a product's
+  programs grow with its width: one `[1, 2304] @ [2304, 147456]` product a layer filled it in two
+  layers (244 KB). Products of one shape share their programs across layers: chunks of 32 experts
+  fit the whole 24-layer model's step and chunk traces.
+- **A capture holds every intermediate until it ends** unless capture reuse is on
+  (`burn_tt::set_capture_reuse`), and a one-row decode tensor is whole 32-row tiles: a `[1, 36864]`
+  activation is 4.7 MB. A ~6,600-op step filled GDDR by its 301st op without reuse; with it the
+  step and an 8-row chunk trace hold 8.6 GB.
+- **A lazily initialised `Param` is never made on the card if its shape is read with
+  `lazy_shape()`**: reading `val().dims()` made a 1.85 GB random tensor that the checkpoint's then
+  replaced, and its hole fragmented the channels.
+
 ## Handling silicon runs
 
 Rules that held through the Phase 10 close-out; follow them for any new probe.

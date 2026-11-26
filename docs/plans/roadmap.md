@@ -255,8 +255,18 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 - [ ] **Gemma 4 E4B (Nemotron-3.5-Bolt) and MOSS-Image traced.**
 - [ ] **Inkling 2 Mini** ([inkling-2-mini.md](inkling-2-mini.md)), a parallel lane on card 1: a looped
   mixture-of-experts decoder (24 layers, the middle 12 three times; 128 experts, top 8; NVFP4/MXFP8
-  experts). Correct on burn-flex, then on the card with a dense MoE (every expert computed, unrouted
-  ones weighted zero), measured by op class.
+  experts). Correct on burn-flex (identical top-10, logits within 2e-5 of HuggingFace) and on the card,
+  traced, with a dense MoE: **312 ms a step** at batch 1, BFP4 experts, top-1 92.19% against
+  HuggingFace, PCC 0.9997 against its emulated values (2026-11-25, card 1,
+  [log](../learnings/performance-log.md#inkling-2-mini-on-card-1-traced-a-dense-moe-and-where-its-step-goes-2026-11-25-card-1)).
+  Next, by measured worth:
+  - the routed MoE (the generic item below): ~156 ms of the 324 on the card;
+  - meanwhile, a chunk's `[1, 36864]` activations laid as `[32, 1152]` before their elementwise ops
+    (the chains compute whole 32-row tiles for one row): up to ~70 ms, no new kernel;
+  - the fused decode attention with the relative bias, sink and gate: ~20-35 ms;
+  - then op count: ~5,600 small ops at ~22 us (~125 ms), as Qwen3.5;
+  - BFP8 experts (BFP4's 8.6 points of top-1 are the format's, not the card's) need host-side
+    packing or two cards.
 - [ ] **Mixture of experts, generic** (Inkling 2 Mini first; Qwen3.6/3.8 need it too). Today a MoE
   model can run only densely: every expert's weights read a token. Next, in order:
   - device-selected expert reads: a product's `B` read at expert offsets a routing result on the card
@@ -296,6 +306,14 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
   - per-element `gather`;
   - `deform_conv2d`'s corner gathers (2^24 refusal).
 - [ ] **Separable `interpolate`** (measure on a real model first); F16 `interpolate` is refused.
+- [ ] **A BF16 embedding table's lookup widens the whole table** (found by Inkling 2 Mini,
+  2026-11-25): in Inkling's traced step the lookup op reads 955 MB and writes 1.85 GB, 7.3 ms a step,
+  for a `[201024, 2304]` BF16 table, where Qwen3.5's BF16 lookup reads rows (`SELECT_ROWS_BF16`).
+  Find what takes the widening path.
+- [ ] **`cargo xtask silicon --device N` runs mesh gates on cards `0..chips`**
+  (`with_mesh_device`): `--filter step12_mnist` under `--device 1` opened card 0 for
+  `the_mlp_trains_sharded_over_two_chips_matching_the_golden`. Skip (or refuse) a mesh gate whose
+  cards the selection does not name, as conformance's card-0 binaries are skipped.
 - [ ] **Elementwise ops between a head-split view and a plain tensor of the same shape but another
   stored layout are refused** (found by Inkling 2 Mini, 2026-11-25): `q.reshape([1, t, heads, hd]) *
   scale.reshape([1, 1, heads, hd])` fails inside `float_mul`'s `view_op` as an unsupported reshape

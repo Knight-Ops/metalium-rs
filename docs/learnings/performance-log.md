@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini on card 1](#inkling-2-mini-on-card-1-traced-a-dense-moe-and-where-its-step-goes-2026-11-25-card-1) | 2026-11-25 | traced, dense MoE, BFP4 experts: **312 ms a step** at batch 1; the experts' products 25%, their activation chains 23%; the sparse MoE worth ~156 ms, the fused attention ~20-35 ms; card 1, `1795647097`, `1795650717` |
 | [W2: `A` laid by row killed](#w2-a-laid-by-row-killed-the-cards-products-no-faster-its-elementwise-ops-slower-2026-11-19-card-0) | 2026-11-19 | P4 lost: the 1.7B's prefill **+4.8% at 256 tokens, +3.4-6.4% at 512-2,000**, ViT-Tiny +62%, ResNet-18 +43% (ABBA). On the card the products' requests fell 2.6x and they ran +2%: `A`'s requests did not bind them in the model; elementwise ops on tensors laid by row lost 25-27% (a row's tiles on one channel). The vision models lost on the host (no DMA path). Deleted |
 | [W2: default prefill chunks for a cache's length](#w2-default-prefill-chunks-for-a-caches-length-2026-11-19-card-0) | 2026-11-19 | `Shapes::for_cache`: `64,128,256` under 2,048 positions, then powers of two to 1,024 under the scores' cap and half the cache. At 2,048 positions 512 / 1,024 / 2,000-token prompts **-9.0 / -11.5 / -14.1%** (ABBA), short ones within noise. Killed by the 0.5% line under 2,048: a chunk past 256 costs a 256-token prompt ~1% there (more programs restored), for 11-13% at 496-1,000 tokens. A chunk the cache's length loses everywhere. Not for Qwen3.5's row-stepped DeltaNets |
 | [W2: a capture's programs in the program cache](#w2-a-captures-programs-in-the-program-cache-the-capture-clear-kept-packing-killed-2026-11-19-card-0) | 2026-11-19 | a capture begins in a cache cleared of what no trace holds: the bench's second build no longer inherits the first's scattered addresses (an intermittent refusal), and the 1.7B's 128-token prefill **27.71 -> 26.49 ms** (-4.4%, ABBA; 1.85 -> 0.99 MB of programs restored a generation), the rest within 0.25%. Packing a capture's programs lost live (+11.9% at 128 tokens), BestFit and TopDown trade one prompt for another; all three deleted, with the offline replay (faithful only under the recording's own policy). A replay pays ~1.25 ms a MB restored |
@@ -449,6 +450,76 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini on card 1: traced, a dense MoE, and where its step goes (2026-11-25, card 1)
+
+The Inkling 2 Mini lane ([inkling-2-mini.md](../plans/inkling-2-mini.md)): a 24-layer looped
+mixture-of-experts decoder (48 layer visits a token, 128 experts, top 8), on card 1 with every expert
+computed and the unrouted ones weighted zero (no device-selected expert reads yet). Release, card 1
+(p150a), every tile, traced (`TracedGenerator`, steps attending to 64 positions, chunks of 8), capture
+reuse on.
+
+**Contract and quality.** The performance contract with **BFP4 experts** (dense, in chunks of 32 of
+one shape), BFP8 projections and message gates, the checkpoint's BF16 embedding table and head, a
+BF16 KV cache, an F32 router. Teacher-forced over HuggingFace's prompt set (128 positions,
+`step278_inkling`, run `1795647097`): top-1 **92.19%**, top-5 99.22% against HuggingFace; PCC
+**0.999717** (least 0.986) against burn-flex computing the same stored values (the experts rounded to
+BFP4, the projections to BFP8): the card computes its model. The format costs the rest: burn-flex
+with BFP4-rounded experts gives 91.41% / 99.22% and PCC 0.947 against F32; burn-flex F32 gives 100% /
+100%. BFP8 experts do not fit one card dense (below).
+
+**Decode, batch 1: 312.1 ms a step** host-timed, greedy on the card, a token read back a step
+(median of 31, 311.99-312.28; `1795647097`); 325.5 ms on the card in the profile mode (median of 394
+replays, `1795650717`, 6,545 of the step's 6,647 ops stamped, 323.7 ms of their spans). Loading and
+storing 270 s, the traces' build 217 s; 17.2 GB of GDDR free after loading, 8.6 GB after the
+traces.
+
+| Op class (the step, on the card) | Ops | ms | % |
+|---|--:|--:|--:|
+| MoE: expert weight products (30.5 GB of BFP4 a step, 374 GB/s) | 385 | 81.6 | 25.2 |
+| MoE: activation chains (softcap SwiGLU over `[1, 36864]` a chunk: whole 32-row tiles for one row) | 192 | 74.2 | 22.9 |
+| MoE: router top-k (a sort of 128, the mask) | 192 | 20.3 | 6.3 |
+| MoE: routing-weight scaling | 191 | 10.9 | 3.4 |
+| MoE: router logits (F32 products, an SFPU sum) | 48 | 2.7 | 0.8 |
+| attention: scores, position bias, sink softmax, clips, KV writes | 569 | 21.6 | 6.7 |
+| attention residual mixes | 120 | 9.2 | 2.9 |
+| norms | 596 | 9.2 | 2.8 |
+| short convolutions | 169 | 7.5 | 2.3 |
+| message gates | 96 | 4.7 | 1.4 |
+| other products (projections, mixes) | 1,408 | 25.6 | 7.9 |
+| other elementwise and layout ops | 2,576 | 45.0 | 13.9 |
+| head and lookup (the lookup 7.3 ms: it widens the whole BF16 table a step) | 3 | 11.3 | 3.5 |
+| **step** | **6,545** | **323.7** | |
+
+Classes are by each fused op's label (a fused op is counted where its first-named work is), the
+products by the GDDR they read; the method is in `tt-tests/tests/step278_inkling.rs::decode_timed`
+and the profile's `ops.tsv`.
+
+**What the next steps are worth, by these numbers:**
+
+- **The sparse MoE** (device-selected expert reads,
+  [proposal](../proposals/moe-device-selected-expert-reads.md)): the products read 8 of 128 experts
+  (1.9 GB, ~5 ms at the measured rate), the activation chains and the scaling run 1/16 of the width:
+  **~156 ms** of the 324 (from 166.7 to ~10.4), a step of ~168 ms. Without it, laying a chunk's
+  `[1, 36864]` activations as `[32, 1152]` before its elementwise ops (the chains now compute 32
+  rows of a tile for one) bounds ~70 ms of the activation chains alone, with no new kernel.
+- **The fused decode attention** (relative bias, sink and gate in `tt_kernels::attention`): the
+  attention's composed core is 21.6 ms (569 ops); with its share of the layout ops at most ~20-35 ms,
+  6-11% of today's step, 12-20% of one with the sparse MoE.
+- **What neither touches:** ~5,600 small ops at ~22 us each (norms, mixes, convolutions, gates,
+  projections, layout), ~125 ms: the step's floor after both is op count, as Qwen3.5's (`docs/plans/
+  roadmap.md`), not GDDR. The model's bandwidth floor with routed experts is ~7 ms (BFP4 experts, BFP8
+  rest, at 460 GB/s).
+
+**What did not fit, and why** (each recorded in [inkling-2-mini.md](../plans/inkling-2-mini.md)):
+
+- One product over a layer's 128 experts: two layers filled a unit's program cache (244 of 246 KB);
+  chunks of 32 of one shape share their programs (the whole model's traces fit).
+- BFP8 experts dense: 24 layers' BFP8 experts leave ~611 MB a channel and the two BF16 tables need
+  ~232 MB a channel each, in runs the stored experts leave shorter. Today every stored matrix passes
+  through the card as F32 first.
+- The step's capture without reuse: every visit's intermediates held (a one-row activation is whole
+  32-row tiles, the MoE's ~4.7 MB each) filled GDDR by its 301st op.
 
 ## W2: `A` laid by row killed: the card's products no faster, its elementwise ops slower (2026-11-19, card 0)
 
