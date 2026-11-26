@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Deep-`kq` blocks in the measured choice; an unresolved time no longer wins](#deep-kq-blocks-in-the-measured-choice-an-unresolved-time-no-longer-wins-2026-11-26-card-0) | 2026-11-26 | `[8,8,6]`, `[6,8,8]`, `[7,8,7]`, `[8,8,5]` (A pulled) added: `[2048,8192]@[8192,2048]` LoFi 804-822 -> 735 us (-9-11%); the 1.7B's prefill at a 2,048-position cache 43.95 -> 43.45 ms at 256 tokens, 196.43 -> 193.96 at 1,000 (-1.2%, -1.3%; ~0.6-0.8% net of restored programs), decode unchanged. A candidate timed "0.0 us" had won `qkv` at 256 rows (+2.3%): fixed |
 | [H23 bounded: the per-`B`-tile base rewrite](#h23-bounded-the-per-b-tile-base-rewrite-2026-11-26-card-0) | 2026-11-26 | with no base rewrite between a subblock's `B` tiles (wrong by design), gathers skipped: H1 `[4,16,4]` 183.9 / 209.7 -> **219.9 / 256.4 TFLOPS** (+20% / +22%), `[2,16,8]` +21-24%, `[8,4,9]` +11%; T0's words 183k -> 40k, then T1 and T2 set the pace. An address counter stepping `B` is H23's build |
 | [Review K1 bounded: a deeper `kq` lifts the kernel's ceiling, the accumulation does not](#review-k1-bounded-a-deeper-kq-lifts-the-kernels-ceiling-the-accumulation-does-not-2026-11-26-card-0) | 2026-11-26 | with the gathers skipped, today's reload and two FP32 sets: H1 `[4,16,4]` / `[2,16,8]` **183.9 / 209.7 TFLOPS** against `[8,3,9]`'s 111.1 / 121.7, bit for bit; the reload costs ~7% there, so packer L1 accumulation is bounded at +7-8% before its read-modify-write (2-5x a plain pack): below its line. Small blocks re-read their operands: with gathers 21-61 |
 | [Review K2: the instruction census; the reload and the packs bind, not the feed](#review-k2-the-instruction-census-the-reload-and-the-packs-bind-not-the-feed-2026-11-26-card-0) | 2026-11-26 | T0's ~15 words a pair are two thirds the reload's configuration switches; skipped with the gathers, the reload's removal lifts the kernel's ceiling **1.28-1.53x** (H1 111.0 / 138.2 -> 170.3 / 177.5 TFLOPS), the default 0-2%. T2's pack loops under the `MOP` cut its words 38% for no time (killed): the packer's FP32 packs a chunk bind next |
@@ -463,6 +464,40 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Deep-`kq` blocks in the measured choice; an unresolved time no longer wins (2026-11-26, card 0)
+
+Review K1 found deep `K` chunks the kernel's lever (H1 `[4,16,4]` 184 / 210 TFLOPS with its gathers skipped), but
+small blocks re-read their operands. Deep chunks at large blocks fit beside both FP32 sets and a climb from
+`[8,3,9]` cannot reach them (`[8,5,9]` and deeper do not fit): `[8,8,6]`, `[6,8,8]`, `[7,8,7]`, `[8,8,5]`, each with
+`A` pulled, join `tensor::MEASURED_BLOCKS`.
+
+**The probe** (`silicon_probe_performance_contract::prefill_products`, performance contract, card 0, run
+`1795712587`): `[2048,8192]@[8192,2048]` BF16 x BFP8 LoFi chose `[8,8,6]`, 735 us against `[6,5,9]`'s 804-822 in three
+processes (`1795707047`, `1795709960`; `Auto` ~1,154 in all): **-9 to -11%**, 84.3 -> 92.7 TFLOPS. H1, the 512-row
+chunk's `gate|up` and `down` kept their blocks.
+
+**A bug the first model run found.** `Session::time_candidate` took a product's time as the difference of traces of
+one and two copies, clamped to `f64::MIN_POSITIVE`; where noise made the longer trace no slower the candidate looked
+infinitely fast and won. The 1.7B's `qkv` at 256 rows took `[5,8,8]` at "0.0 us" (a 256-token prompt 2.3% slower,
+`1795713141`; D0's run showed the same). Now an unresolved difference is timed once more, then the candidate is
+skipped and named (`product_time`, unit test `a_product_time_that_does_not_resolve_is_none`).
+
+**The 1.7B end to end** (`traced_generation_stream_ceiling`, performance contract, a 2,048-position cache, default
+chunks 64-1,024, `TT_GEN_PROMPTS=256,1000`, both sides with the fix, tree `f25e27c`; B `1795716663` with the
+candidates, A `1795718322` without; medians of 9):
+
+| | B | A |
+|---|--:|--:|
+| prefill, 256 tokens | **43.45 ms** | 43.95 |
+| prefill, 1,000 tokens | **193.96 ms** | 196.43 |
+| decode after 256 / 1,000 | 8.74 / 18.10 ms | 8.79 / 18.12 |
+| programs restored a generation, 256 / 1,000 | 0.94 / 2.70 MB | 1.11 / 3.39 |
+| first build | 1,294 s | 1,316 |
+
+The 1,024-row `gate|up` takes `[8,8,6]` (828 against `[8,4,9]`'s ~856 us). B restored fewer programs (~0.2 / ~0.9 ms
+at ~1.25 ms a MB), so the candidates' own share is ~0.6-0.8%; nothing slower, decode unchanged. Kept as the default.
+One A/B, not ABBA: the restores' variation between processes is the larger term.
 
 ## H23 bounded: the per-`B`-tile base rewrite (2026-11-26, card 0)
 

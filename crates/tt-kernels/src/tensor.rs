@@ -3269,7 +3269,14 @@ pub fn product_question(
 /// more); the list before reached 79-92% at four of the 18. Two kept from it: the packed formats'
 /// `[6, 4, 12]` (BFP4 and BFP2 were not re-swept) and a 512-row prefill's `[4, 4, 18]`. The
 /// analytical models rank none of these near their top, and the peaks are narrow.
-pub const MEASURED_BLOCKS: [([usize; 3], bool); 12] = [
+pub const MEASURED_BLOCKS: [([usize; 3], bool); 16] = [
+    // Deep `K` chunks at large blocks, beside both FP32 sets (review K1, 2026-11-26): a climb
+    // from `[8,3,9]` cannot reach them (`[8,5,9]` and deeper do not fit). `[2048,8192]@[8192,2048]`
+    // LoFi takes `[8,8,6]`, -9-11%; the 1.7B's 1,024-row `gate|up` too (performance-log.md).
+    ([8, 8, 6], true),
+    ([6, 8, 8], true),
+    ([7, 8, 7], true),
+    ([8, 8, 5], true),
     ([8, 4, 6], true),
     ([8, 2, 9], true),
     ([7, 4, 4], true),

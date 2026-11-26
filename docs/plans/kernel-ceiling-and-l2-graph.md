@@ -94,9 +94,11 @@ shared (G1), and T0's per-`B`-tile base rewrite binds it next (H23).
   ttsim's model of multi-context mode checked; an isolated silicon gate that unpacks four tiles from four contexts
   with the counter and checks each (and a negative control with a context's base wrong); then the kernel. Bit for
   bit; gates `step229`, `step246` on ttsim and card 0. Its model-level gain waits on G1.
-- [ ] **The deep-`kq` blocks in the measured choice** (`MEASURED_BLOCKS` + `[8,8,6]`, `[6,8,8]`, `[7,8,7]`,
-  `[8,8,5]`, A pulled): `[2048,8192]@[8192,2048]` LoFi chooses `[8,8,6]`, 735 against `[6,5,9]`'s 804-822 us
-  (-9-11%, runs `1795707047`, `1795709960`, `1795712587`); the others keep their blocks. The 1.7B end to end first.
+- [x] **The deep-`kq` blocks in the measured choice** (`MEASURED_BLOCKS` + `[8,8,6]`, `[6,8,8]`, `[7,8,7]`,
+  `[8,8,5]`, A pulled; default 2026-11-26): `[2048,8192]@[8192,2048]` LoFi -9-11%; the 1.7B's prefill -1.2% / -1.3% at
+  256 / 1,000 tokens (~0.6-0.8% net of restores), decode unchanged
+  ([log](../learnings/performance-log.md#deep-kq-blocks-in-the-measured-choice-an-unresolved-time-no-longer-wins-2026-11-26-card-0)).
+  On the way: a candidate whose time did not resolve no longer wins (`Session::time_candidate`).
 
 *Before the bound* (kept as the reasoning that ordered it): The reload binds the kernel at its ceiling (skipped: 1.28-1.53x) and T2's FP32 packs bind
 after it (~1 / `kq` a pair), so the gain is the reload's removal *and* the deeper `kq` the freed second set allows. It
