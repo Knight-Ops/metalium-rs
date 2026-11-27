@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: the router found once](#inkling-2-mini-the-router-found-once-2026-11-27-card-1) | 2026-11-27 | the ids found once a visit, handed to the routed experts, no `k`-th threshold; a gather of 8 indices a row one op: **122.5 ms** a step against 139.0 (-16.5 ms, the same tokens); the router 25.9 -> ~8.7 ms; card 1 |
 | [Inkling 2 Mini: a residency region above `DATA`](#inkling-2-mini-a-residency-region-above-data-2026-11-27-card-1) | 2026-11-27 | `DATA`'s top has no room at `K` = 2304, so the region goes above it (the trace arena): **139.0 ms** a step against 143.1; the 1.7B and Qwen3.5-4B unchanged |
 | [Residency's planner scaled; Inkling with residency](#residencys-planner-scaled-and-inkling-2-mini-with-residency-2026-11-26-card-1) | 2026-11-26 | the planner's plans unchanged, from minutes to under a second a capture; Qwen3.5-4B's trace build 905 -> 140 s; Inkling 2 Mini with residency **143.2 ms a step** (146.2 off, ABBA); card 1, `1795717959`, `1795719064`-`1795720545`, `1795720978` |
 | [Inkling 2 Mini routed](#inkling-2-mini-routed-the-experts-chosen-on-the-card-read-alone-2026-11-26-card-1) | 2026-11-26 | traced, routed MoE (top-k on the card, `GATHER_INDEXED`), BFP4 experts: **146.3 ms a step** at batch 1, from 312.1 dense (-53%); the MoE 44 ms of a 158.6 ms step, the router 25.9 of it; fusers worth up to ~45 ms, fused attention ~12-20; card 1, `1795710240`, `1795711095` |
@@ -453,6 +454,30 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: the router found once (2026-11-27, card 1)
+
+[inkling-speed.md](../plans/inkling-speed.md) phase 1. BFP4 experts, routed, traced, batch 1, performance contract;
+release, card 1, every tile, steps attending to 64 positions, chunks of 8, capture reuse on, the residency region above
+`DATA`; one process a run, 23 timed steps a run, medians.
+
+- **Where the router's 25.9 ms went** (`1795775969`, a visit's ops in step order): the top-k twice (the router's and
+  `moe_experts` finding the ids again from the weights, 88 us each), Burn's gather of the chosen scores staged (~116
+  us), `min_dim` composed and the mask below the `k`-th (~156 us), the logits (~91 us): ~539 us a visit, 48 visits.
+- **The ids once** (`tt_models::moe::Routing`, the routed experts reading the router's ids and `[t, k]` weights; no
+  threshold, no mask): **125.6 ms** a step, ABBA B / A / A / B 125.57 / 139.04 / 139.00 / 125.59 (`1795791567`,
+  `1795792135`, `1795792673`, `1795793222`), -13.4 ms, the same 24 greedy tokens; 135.2 ms a replay on the card
+  (`1795793769`, from 150.2), 5,338 ops (from 5,603).
+- **A gather of `k` indices a row as one op** (`Session::pick_columns` past one index a row: each index column copied
+  to a tile of its own, `INDEX_PICK`, copied into its output column; burn-tt's last-dimension `float_gather` takes it):
+  Burn's staged gather of `[1, 128]` by `[1, 8]` was ~110 us, staging the row once an element. **122.5 ms** a step,
+  ABBA 122.50 / 125.59 / 125.53 / 122.51 (`1795796855`, `1795798187`, `1795798713`, `1795799265`), -3.05 ms, the same
+  tokens; 131.7 ms a replay (`1795799810`), 5,314 ops.
+- **The router now** ~181 us a visit, ~8.7 ms a step: the logits' operands (a `[2304, 1]` broadcast and the product,
+  37 us), their F32 sum on 4 units (54 us: Flex's order down a column, a column tile a unit), the top-k with the gather,
+  the sum and the normalisation's broadcasts (67 us), the division (~17 us).
+- **Not built:** a native F32 row-by-matrix product for the logits, at most ~37 us a visit (~1.7 ms, 1.3%), for a new
+  SFPU op.
 
 ## Inkling 2 Mini: a residency region above `DATA` (2026-11-27, card 1)
 

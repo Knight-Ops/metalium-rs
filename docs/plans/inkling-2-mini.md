@@ -136,6 +136,8 @@ The sparse MoE is built ([sparse-moe.md](../completed-plans/sparse-moe.md)): the
 expert products reading only its experts' blocks of a layer's whole matrices, bit for bit the dense form.
 **146.3 ms a step** traced (BFP4 experts, `1795710240`), from 312.1; the step on the card 158.6 ms, the MoE 44.1 of it
 (the router 25.9). The table below is the dense form's (2026-11-25); the routed step's is in sparse-moe.md, "Results".
+The step's gaps after that, measured and taken in turn: [inkling-speed.md](inkling-speed.md) (122.5 ms after the
+router's clean-up, 2026-11-27).
 
 ## Results: where a step goes, and what the next steps are worth
 

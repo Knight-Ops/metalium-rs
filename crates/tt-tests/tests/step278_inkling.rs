@@ -115,7 +115,8 @@ fn the_toy_model_traces_as_it_runs_eagerly() {
 /// (`burn_tt::top_k_ids`, `burn_tt::matmul_routed`) against every expert computed and the unrouted
 /// ones weighted zero, for one token and for three (one routed product each), with the experts
 /// F32 (reference contract), BFP8 and BFP4 (performance contract). A toy of 16 experts, 2 routed,
-/// two-tile blocks. The routed form ran (its ops in the report) and the dense did not.
+/// two-tile blocks. The routed form ran (its ops in the report), reading the router's ids (no top-k
+/// of its own), and the dense did not.
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),
@@ -150,7 +151,7 @@ fn the_routed_experts_are_the_dense_form_bit_for_bit() {
                         Distribution::Normal(0.0, 1.0),
                         &d,
                     );
-                    let w = route(&cfg, moe, x.clone());
+                    let routing = route(&cfg, moe, x.clone());
                     let bits = |y: Tensor<burn_tt::TtBackend, 2>| -> Vec<u32> {
                         y.into_data()
                             .to_vec::<f32>()
@@ -160,16 +161,17 @@ fn the_routed_experts_are_the_dense_form_bit_for_bit() {
                             .collect()
                     };
                     let (routed, report) = burn_tt::with_report(|| {
-                        bits(moe_experts(&cfg, moe, None, x.clone(), w.clone()))
+                        bits(moe_experts(&cfg, moe, None, x.clone(), &routing))
                     });
                     let ran = |op: &str| report.op(op).map_or(0, |s| s.jobs);
+                    // The routed experts read the router's ids: no top-k of their own.
                     assert!(
-                        ran("matmul_routed") > 0 && ran("topk/ids") > 0,
+                        ran("matmul_routed") > 0 && ran("topk/ids") == 0,
                         "{what}: routed"
                     );
                     set_routed_experts(false);
                     let (dense, report) = burn_tt::with_report(|| {
-                        bits(moe_experts(&cfg, moe, None, x.clone(), w.clone()))
+                        bits(moe_experts(&cfg, moe, None, x.clone(), &routing))
                     });
                     set_routed_experts(true);
                     assert_eq!(

@@ -259,8 +259,9 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 - [ ] **Inkling 2 Mini** ([inkling-2-mini.md](inkling-2-mini.md)), a parallel lane on card 1: a looped
   mixture-of-experts decoder (24 layers, the middle 12 three times; 128 experts, top 8; NVFP4/MXFP8
   experts). Correct on burn-flex (identical top-10, logits within 2e-5 of HuggingFace) and on the card,
-  traced: **139.0 ms a step** at batch 1 with the routed MoE (the experts chosen on the card and read
-  alone, bit for bit the dense form) and L1 residency in a 96 KiB region above `DATA` (143.1 with no region, 2026-11-27,
+  traced: **122.5 ms a step** at batch 1 with the routed MoE (the experts chosen on the card once a visit
+  and read alone, bit for bit the dense form; 139.0 before the router's clean-up, [inkling-speed.md](inkling-speed.md))
+  and L1 residency in a 96 KiB region above `DATA` (143.1 with no region, 2026-11-27,
   [residency-region.md](residency-region.md); 146.2 without residency), BFP4 experts, from 312 with every
   expert computed (2026-11-26,
   card 1, [log](../learnings/performance-log.md#inkling-2-mini-routed-the-experts-chosen-on-the-card-read-alone-2026-11-26-card-1)).
@@ -302,6 +303,9 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
   its `K` = 2304 products leave 10,624 bytes of `DATA` and the arena-sized choices less; where `DATA`'s top has too
   little room the region now goes above `DATA` (the trace arena, P3's, its rings kept in `DATA`): 96 KiB, nothing
   narrowed, 143.1 -> **139.0 ms** a step; the 1.7B and Qwen3.5-4B, with room, unchanged.
+- [ ] **Inkling 2 Mini's decode step, its four measured gaps** ([inkling-speed.md](inkling-speed.md), 2026-11-27):
+  the router (done: 139.0 -> **122.5 ms**, the ids found once, a gather of `k` indices a row one op), the routed
+  products' fixed costs, fused attention, fusers.
 - [ ] **Choices sized from the arena by their probe, not their layout** (found 2026-11-27,
   [residency-region.md](residency-region.md) 1a): a `K`-whole product's block is the widest whose probe (`A` unpacked)
   fits, where the kernel runs `A` packed (`K` = 2304: 1,037,952 against ~751 KB), and `pipelining_pays` notes both

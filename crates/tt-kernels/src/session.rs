@@ -8063,24 +8063,31 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
-    /// `input[r, indices[r]]` for every row `r` of `input` (`[rows, cols]`, 32-bit datums;
-    /// `indices` `[rows, 1]` I32), `[rows, 1]`, as one op: each tile row's picks by the mover
-    /// (`op::INDEX_PICK`) from the resident indices, raw datums, no host index. An index outside
-    /// `0..cols` stops the mover with `DOMAIN`. A gather of one index a row along the last
-    /// dimension (cross-entropy's pick of each row's target).
+    /// `input[r, indices[r, j]]` for every row `r` of `input` (`[rows, cols]`, 32-bit datums;
+    /// `indices` `[rows, k]` I32, `k` 1 to `index::PICK_MANY_MAX`), `[rows, k]`, as one op: each
+    /// tile row's picks by the mover (`op::INDEX_PICK`) from the resident indices, raw datums, no
+    /// host index. An index outside `0..cols` stops the mover with `DOMAIN`. A gather of `k`
+    /// indices a row along the last dimension (cross-entropy's pick of each row's target, `k` 1;
+    /// a mixture-of-experts router's scores of its chosen experts). Past one index a row
+    /// (`index::pick_many_jobs`), rows whose picks fit one transfer batch (`index::picks_fit`).
     pub fn pick_columns(
         &mut self,
         input: &DramTensor,
         indices: &DramTensor,
     ) -> Result<DramTensor, TensorError> {
         indices.expect("resident column picks", tensor::Elem::I32)?;
-        if [indices.rows, indices.cols] != [input.rows, 1] || input.rows == 0 || input.cols == 0 {
+        let k = indices.cols;
+        if indices.rows != input.rows
+            || !crate::index::picks_fit(input.rows, input.cols, k)
+            || input.rows == 0
+            || input.cols == 0
+        {
             return Err(TensorError::Shape(format!(
                 "column picks of [{}, {}] by [{}, {}] indices",
                 input.rows, input.cols, indices.rows, indices.cols
             )));
         }
-        let out = DramTensor::alloc_elem(&mut self.dram_state()?.alloc, input.rows, 1, input.elem)?;
+        let out = DramTensor::alloc_elem(&mut self.dram_state()?.alloc, input.rows, k, input.elem)?;
         let mut jobs = Vec::new();
         let made = (0..input.rows).step_by(32).try_for_each(|first| {
             let rows = 32.min(input.rows - first);
@@ -8089,13 +8096,11 @@ impl<T: Transport> Session<T> {
                 indices.rows_view(first, rows)?,
                 out.rows_view(first, rows)?,
             );
-            jobs.extend(crate::index::jobs(
-                &iv.placement,
-                &xv,
-                &ov.placement,
-                [rows, input.cols],
-                4,
-            )?);
+            jobs.extend(if k == 1 {
+                crate::index::jobs(&iv.placement, &xv, &ov.placement, [rows, input.cols], 4)?
+            } else {
+                crate::index::pick_many_jobs(&iv.placement, &xv, &ov.placement, [rows, input.cols])?
+            });
             Ok::<_, TensorError>(())
         });
         let units = self.spread_for(jobs.len());

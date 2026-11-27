@@ -9,6 +9,7 @@ pub mod inkling;
 pub mod kv_cache;
 pub mod llama;
 pub mod load;
+pub mod moe;
 pub mod moss_image;
 pub mod prompt_sets;
 pub mod quant;

@@ -993,18 +993,22 @@ fn mask_fill_native(op: &str, kind: u32, bits: u32, tensor: TtTensor, mask: TtTe
 
 /// General raw resident gather. Static staging covers every legal source;
 /// B reads bounded I32 indices and rejects the domain before indexed copying.
-/// `tensor`'s element at `indices` along its last dimension, one index a row (`indices` is
-/// `tensor`'s shape with a last dimension of 1): every row's pick in one op on the card
+/// `tensor`'s elements at `indices` along its last dimension, `k` indices a row (`indices` is
+/// `tensor`'s shape with a last dimension of `k`): every row's picks in one op on the card
 /// (`Session::pick_columns`), raw datums, the indices resident; an index outside the row is the
-/// mover's `DOMAIN`. Cross-entropy's pick of each row's target. `None` for what it does not take
-/// (another dimension or index shape, packed storage): the caller stages the gather.
+/// mover's `DOMAIN`. Cross-entropy's pick of each row's target (`k` 1), a mixture-of-experts
+/// router's scores of its chosen experts. `None` for what it does not take (another dimension,
+/// more indices a row than one op picks, `tt_kernels::index::picks_fit`; packed storage): the
+/// caller stages the gather.
 fn pick_columns_native(tensor: &TtTensor, indices: &TtTensor) -> Option<TtTensor> {
     let shape = tensor.shape().to_vec();
     let (&cols, lead) = shape.split_last()?;
     let rows: usize = lead.iter().product();
-    let mut picked = shape.clone();
-    *picked.last_mut()? = 1;
-    if indices.shape().to_vec() != picked
+    let picked = indices.shape().to_vec();
+    let k = *picked.last()?;
+    if picked.len() != shape.len()
+        || picked[..picked.len() - 1] != *lead
+        || !tt_kernels::index::picks_fit(rows, cols, k)
         || indices.dtype() != DType::I32
         || tensor.elem().is_none()
         || tensor.device != indices.device
@@ -1020,7 +1024,7 @@ fn pick_columns_native(tensor: &TtTensor, indices: &TtTensor) -> Option<TtTensor
     if !words(&table)
         || !words(&index)
         || [table.buffer.rows, table.buffer.cols] != [rows, cols]
-        || [index.buffer.rows, index.buffer.cols] != [rows, 1]
+        || [index.buffer.rows, index.buffer.cols] != [rows, k]
     {
         return None;
     }
@@ -1048,7 +1052,10 @@ fn scatter_add_columns_native(
     let shape = tensor.shape().to_vec();
     let (&cols, lead) = shape.split_last()?;
     let rows: usize = lead.iter().product();
-    if tensor.dtype() != DType::F32
+    let mut one = shape.clone();
+    *one.last_mut()? = 1;
+    if indices.shape().to_vec() != one
+        || tensor.dtype() != DType::F32
         || value.dtype() != DType::F32
         || value.shape() != indices.shape()
         || tensor.storage_format() != crate::storage::StorageFormat::F32

@@ -3967,18 +3967,19 @@ pub(crate) fn add_rms_norm(
     )
 }
 
-/// Each row's element at its resident index on the device, without waiting: `[rows, 1]`.
+/// Each row's elements at its resident indices (`[rows, k]`) on the device, without waiting:
+/// `[rows, k]`.
 pub(crate) fn pick_columns(
     device: TtDevice,
     input: BufferId,
     indices: BufferId,
 ) -> (BufferId, [usize; 2]) {
-    let rows = dims_of(input)[0];
+    let dims = dims_of(indices);
     submit(
         "pick_columns",
         device,
-        [rows, 1],
-        || "a pick of one column a row".into(),
+        dims,
+        || "a pick of columns a row".into(),
         move |engine, ids| engine.pick_columns(ids.get(input)?, ids.get(indices)?),
     )
 }

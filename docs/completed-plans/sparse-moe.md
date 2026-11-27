@@ -81,7 +81,8 @@ and repeated):
 - [x] 1g. Inkling's router: `route` takes the ids (`inkling::top_k_ids`: the native op on the card, a sort's first
   `k` sorted elsewhere), gathers the chosen scores, normalises them over the `k` (as `transformers` does) and
   scatters them into `[t, experts]`. The routed form finds the ids again from those weights (the `k` positive
-  ones), so `moe_experts` keeps its signature.
+  ones), so `moe_experts` keeps its signature. (Since 2026-11-27 `route` returns the ids and their weights,
+  `tt_models::moe::Routing`, and `moe_experts` takes them: [inkling-speed.md](../plans/inkling-speed.md).)
 
 ## Phase 2: the record
 
@@ -206,7 +207,8 @@ logits 2.7) to **44.1 ms**: the expert products read only the routed experts (1.
 
 **What is left, by measurement:**
 
-- **The router: 25.9 ms**, now the MoE's largest part: two top-k ops a visit (`route`'s, and `moe_experts` finding
+- **The router: 25.9 ms** (2026-11-27: ~8.7 ms, the ids found once and handed to the experts, a gather of `k` indices
+  a row one op; [inkling-speed.md](../plans/inkling-speed.md) phase 1), now the MoE's largest part: two top-k ops a visit (`route`'s, and `moe_experts` finding
   the ids again from the weights, which its signature carries: ~4 ms), `min_dim` composed by Burn's defaults
   (argmin, argmax, gathers: 4.0 ms), and ~10 small ops of `[1, 128]`. Passing the ids and their weights to the
   routed form, and a native `min_dim`, are worth ~8-10 ms; the router's F32 logits (an SFPU sum of `[2304, 128]`
