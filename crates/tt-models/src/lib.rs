@@ -2,6 +2,7 @@
 //!
 //! Dev-only (`xtask/src/ship.rs`): it depends on burn-flex as the host reference.
 
+pub mod attention_sinks;
 pub mod gemma4;
 pub mod generate;
 pub mod image_input;

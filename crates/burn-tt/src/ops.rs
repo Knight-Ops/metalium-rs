@@ -4485,6 +4485,64 @@ pub fn matmul_routed<B: burn_backend::Backend>(
     ))
 }
 
+/// Attention with an additive bias and sink logits, a decode step's rows, as one op on the card
+/// (`module::attention_sinks_rows`, `tt_kernels::attention::Softmax::BiasSink`), bit for bit the
+/// composition a model writes in Burn:
+///
+/// ```text
+/// s = q.matmul(k^T).mul_scalar(scale) + bias;  s = s.mask_fill(mask, -inf)
+/// top = s.max_dim(3).max_pair(sink);  e = (s - top).exp()
+/// (e / (e.sum_dim(3) + (sink - top).exp())).matmul(v)
+/// ```
+///
+/// `q` `[b, h, m, d]` (a key/value head's query rows folded into `m`), `k`/`v` `[b, h, l, d]` /
+/// `[b, h, l, dv]` (F32, or BF16 read as they lie), `mask` `[1, 1, 1, l]` (one row for every query
+/// row), `bias` `[b, h, m, l]`, `sink` `[b, h, m, 1]`. `None` on another backend, with attention as
+/// one op turned off, or where the op does not take the shapes or layouts: the caller composes.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_sinks<B: burn_backend::Backend>(
+    q: &burn_tensor::Tensor<B, 4>,
+    k: &burn_tensor::Tensor<B, 4>,
+    v: &burn_tensor::Tensor<B, 4>,
+    mask: &burn_tensor::Tensor<B, 4, burn_tensor::Bool>,
+    bias: &burn_tensor::Tensor<B, 4>,
+    sink: &burn_tensor::Tensor<B, 4>,
+    scale: f64,
+) -> Option<burn_tensor::Tensor<B, 4>> {
+    use burn_tensor::{Bool, Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>()
+        || !ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return None;
+    }
+    let f = |t: &Tensor<B, 4>| -> Option<TtTensor> {
+        let t: Tensor<crate::TtBackend, 4> = cast(t.clone())?;
+        match t.into_primitive() {
+            TensorPrimitive::Float(x) => Some(x),
+            _ => None,
+        }
+    };
+    let (tq, tk, tv, tb, ts) = (f(q)?, f(k)?, f(v)?, f(bias)?, f(sink)?);
+    let tm: Tensor<crate::TtBackend, 4, Bool> = cast(mask.clone())?;
+    let tm = tm.into_primitive();
+    if !crate::server::supports_dram(tq.device) {
+        return None;
+    }
+    let _op = crate::report::enter("attention/sinks", true);
+    let out = module::attention_sinks_rows(&tq, &tk, &tv, &tm, &tb, &ts, scale)?;
+    crate::report::made(true);
+    cast(Tensor::<crate::TtBackend, 4>::from_primitive(
+        TensorPrimitive::Float(out),
+    ))
+}
+
 /// Whether attention for a few query rows a key/value head runs as one op
 /// (`module::attention_rows`, `Session::attention_rows`); on unless turned off.
 static ATTENTION_ROWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -4873,9 +4931,126 @@ pub mod module {
             items,
             dims,
             scale as f32,
+            None,
         );
         // The heads' rows in row-major order along one row: `[b, heads, m, dv]` viewed over it,
         // so the context's `swap_dims(1, 2).reshape([b, t, heads dv])` is the row itself.
+        let out = device_view(device, id, out_dims, None, DType::F32)
+            .to_dram()
+            .clone();
+        Some(TtTensor::view(
+            crate::views::Strided {
+                src: out,
+                base: [0, 0],
+                strides: vec![[0, qs[1] * m * dv], [0, m * dv], [0, dv], [0, 1]],
+            },
+            Shape::new([qs[0], qs[1], m, dv]),
+            DType::F32,
+            device,
+        ))
+    }
+
+    /// [`attention_rows`] with an additive bias and sink logits (`attention::Softmax::BiasSink`):
+    /// `query` `[b, h, m, d]` (a key/value head's query rows folded into `m`), `key`/`value`
+    /// `[b, h, l, d]`/`[b, h, l, dv]`, `mask` one `[l]` row for every query row, `bias`
+    /// `[b, h, m, l]` and `sink` `[b, h, m, 1]` row for row with the queries. `None` where it does
+    /// not apply.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attention_sinks_rows(
+        query: &TtTensor,
+        key: &TtTensor,
+        value: &TtTensor,
+        mask: &TtTensor,
+        bias: &TtTensor,
+        sink: &TtTensor,
+        scale: f64,
+    ) -> Option<TtTensor> {
+        use tt_kernels::attention::{fits_with, Item, Softmax};
+        use tt_kernels::tensor::Elem;
+        let device = query.device;
+        let kv = match (key.dtype(), value.dtype()) {
+            (DType::F32, DType::F32) => Elem::F32,
+            (DType::BF16, DType::BF16) => Elem::BF16,
+            _ => return None,
+        };
+        if crate::matmul_mode::effective(device) != crate::MatmulMode::Fast
+            || crate::matmul_mode::fidelity_override().is_some()
+            || !crate::server::supports_batched_layout(device)
+            || query.dtype() != DType::F32
+            || bias.dtype() != DType::F32
+            || sink.dtype() != DType::F32
+            || [bias.device, sink.device, mask.device] != [device; 3]
+        {
+            return None;
+        }
+        let (qs, ks, vs, ms) = (
+            query.shape().to_vec(),
+            key.shape().to_vec(),
+            value.shape().to_vec(),
+            mask.shape().to_vec(),
+        );
+        let dims = [qs[2], qs[3], ks[2], vs[3]];
+        let [m, d, l, dv] = dims;
+        let rows = qs[0] * qs[1] * m;
+        if ms.len() != 4
+            || ms[..3].iter().any(|&x| x != 1)
+            || ms[3] != l
+            || bias.shape().to_vec() != [qs[0], qs[1], m, l]
+            || sink.shape().to_vec() != [qs[0], qs[1], m, 1]
+            || !fits_with(dims, 0, kv, Softmax::BiasSink)
+        {
+            return None;
+        }
+        // The queries, bias and sinks as stored, row for row: `[b h m, d]`, `[b h m, l]`, `[b h m, 1]`.
+        let (dq, db, ds) = (plain_dram(query), plain_dram(bias), plain_dram(sink));
+        let words = |x: &crate::tensor::DramRef, cols: usize| {
+            x.buffer.storage == crate::storage::StorageFormat::F32
+                && !x.transposed
+                && [x.buffer.rows, x.buffer.cols] == [rows, cols]
+        };
+        // The sinks a column, or a row (a projection's output, `[1, b h m]`).
+        let sink_row = ds.buffer.storage == crate::storage::StorageFormat::F32
+            && !ds.transposed
+            && [ds.buffer.rows, ds.buffer.cols] == [1, rows];
+        if !words(&dq, d) || !words(&db, l) || !(words(&ds, 1) || sink_row) {
+            return None;
+        }
+        let key_t = float::float_transpose(key.clone());
+        let qk = float::batched_plan(query, &key_t)?;
+        let (vb, value_blocks) = float::operand_blocks(value, &qk.batch)?;
+        if qk.mkn != [m, d, l] || value_blocks.len() != qk.items.len() || qk.a != dq.buffer.id {
+            return None;
+        }
+        let items: Vec<Item> = qk
+            .items
+            .iter()
+            .zip(&value_blocks)
+            .enumerate()
+            .map(|(i, ((bq, bk), bv))| {
+                (!bq.transposed
+                    && bk.transposed
+                    && !bv.transposed
+                    && bq.at == [i * m, 0]
+                    && fits_with(dims, bq.at[0] % 32, kv, Softmax::BiasSink))
+                .then_some(Item {
+                    q: bq.at,
+                    k: bk.at,
+                    v: bv.at,
+                })
+            })
+            .collect::<Option<_>>()?;
+        let mask_dram = plain_dram(mask);
+        if [mask_dram.buffer.rows, mask_dram.buffer.cols] != [1, l] {
+            return None;
+        }
+        let (id, out_dims) = crate::server::attention_rows(
+            device,
+            [qk.a, qk.b, vb, mask_dram.buffer.id],
+            items,
+            dims,
+            scale as f32,
+            Some([db.buffer.id, ds.buffer.id]),
+        );
         let out = device_view(device, id, out_dims, None, DType::F32)
             .to_dram()
             .clone();

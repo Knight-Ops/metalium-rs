@@ -9707,6 +9707,28 @@ impl<T: Transport> Session<T> {
         fidelity: Fidelity,
         budget: u64,
     ) -> Result<DramTensor, TensorError> {
+        self.attention_rows_with(
+            q, k, v, mask, items, dims, scale, route, fidelity, budget, None,
+        )
+    }
+
+    /// [`Session::attention_rows`] with an additive bias and sink logits a query row
+    /// (`attention::Softmax::BiasSink`, `sinks`), or without (`None`, the same op).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_rows_with(
+        &mut self,
+        q: &DramTensor,
+        k: &DramTensor,
+        v: &DramTensor,
+        mask: &DramTensor,
+        items: &[crate::attention::Item],
+        dims: [usize; 4],
+        scale: f32,
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+        sinks: Option<crate::attention::Sinks<'_>>,
+    ) -> Result<DramTensor, TensorError> {
         let [m, d, l, dv] = dims;
         let work = items.len() * (d / 32 + dv / 32) * l.div_ceil(32);
         let jobs = items.len() * crate::attention::probe_runs(l);
@@ -9728,6 +9750,7 @@ impl<T: Transport> Session<T> {
                 fidelity,
                 unpack_b,
                 twin.as_ref(),
+                sinks,
             )
         });
         let out = match work {

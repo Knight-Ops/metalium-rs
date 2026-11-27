@@ -61,7 +61,7 @@ use rayon::prelude::*;
 
 use crate::generate::{eager, EagerDecoder, FixedShapeCache, FixedShapeDecoder, Generation};
 use crate::kv_cache::{CacheLayout, FixedCache, FixedWrite};
-use crate::llama::{project, repeat_kv, Precision};
+use crate::llama::{project, Precision};
 use crate::load::{weights_files, LoadError, Loaded};
 pub use crate::moe::{top_k_ids, Routing};
 use crate::quant::{bfp_round_trip, Format};
@@ -1512,25 +1512,23 @@ impl<B: Backend> Attention<B> {
             .reshape([1, t, hs])
             .swap_dims(1, 2)
             .reshape([1, hs, t, 1]);
-        let groups = hs / kvh;
-        let k = repeat_kv(k.cast(DType::F32), groups);
-        let v = repeat_kv(v.cast(DType::F32), groups);
         let mask = if full {
             &at.full_mask
         } else {
             &at.sliding_mask
         };
-        let scores = q
-            .matmul(k.swap_dims(2, 3))
-            .mul_scalar((hd as f64).powf(-0.5))
-            + bias;
-        let scores = scores.mask_fill(mask.clone().expand([1, hs, t, len]), f32::NEG_INFINITY);
-        // The softmax over the scores and the sink, the sink's column dropped.
-        let top = scores.clone().max_dim(3).max_pair(sink.clone());
-        let e = (scores - top.clone().expand([1, hs, t, len])).exp();
-        let denom = e.clone().sum_dim(3) + (sink - top).exp();
-        let probs = e / denom.expand([1, hs, t, len]);
-        let o = probs.matmul(v).swap_dims(1, 2).reshape([1, t, hs * hd]);
+        // The softmax over the scores and the sink, the sink's column dropped: one op a decode
+        // step on the card (`crate::attention_sinks`), the composition elsewhere.
+        let o = crate::attention_sinks::attention_sinks(
+            q,
+            k,
+            v,
+            mask.clone(),
+            bias,
+            sink,
+            (hd as f64).powf(-0.5),
+        );
+        let o = o.swap_dims(1, 2).reshape([1, t, hs * hd]);
         let gate = sigmoid(project(q_in, &self.gate_attn).cast(DType::F32));
         project(o * gate, &self.wo_ud).cast(DType::F32)
     }

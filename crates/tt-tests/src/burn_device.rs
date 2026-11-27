@@ -596,6 +596,7 @@ fn sim_factory(
             items: &[tt_kernels::attention::Item],
             dims: [usize; 4],
             scale: f32,
+            sinks: Option<[burn_tt::BufferId; 2]>,
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             let c = &self.config;
             self.buffers.attention_rows(
@@ -607,6 +608,7 @@ fn sim_factory(
                 c.route,
                 c.fidelity,
                 c.budget,
+                sinks,
             )
         }
         fn repack(

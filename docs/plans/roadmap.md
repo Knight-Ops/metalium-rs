@@ -259,8 +259,9 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 - [ ] **Inkling 2 Mini** ([inkling-2-mini.md](inkling-2-mini.md)), a parallel lane on card 1: a looped
   mixture-of-experts decoder (24 layers, the middle 12 three times; 128 experts, top 8; NVFP4/MXFP8
   experts). Correct on burn-flex (identical top-10, logits within 2e-5 of HuggingFace) and on the card,
-  traced: **122.5 ms a step** at batch 1 with the routed MoE (the experts chosen on the card once a visit
-  and read alone, bit for bit the dense form; 139.0 before the router's clean-up, [inkling-speed.md](inkling-speed.md))
+  traced: **108.5 ms a step** at batch 1 with the routed MoE (the experts chosen on the card once a visit
+  and read alone, bit for bit the dense form) and attention one op a key/value head (139.0 before the router's
+  clean-up and the attention, [inkling-speed.md](inkling-speed.md))
   and L1 residency in a 96 KiB region above `DATA` (143.1 with no region, 2026-11-27,
   [residency-region.md](residency-region.md); 146.2 without residency), BFP4 experts, from 312 with every
   expert computed (2026-11-26,
@@ -306,7 +307,15 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 - [ ] **Inkling 2 Mini's decode step, its four measured gaps** ([inkling-speed.md](inkling-speed.md), 2026-11-27):
   the router (done: 139.0 -> **122.5 ms**, the ids found once, a gather of `k` indices a row one op), the routed
   products (dropped: bound by their units' BFP4 compute; `gate`+`up` as one op, -1.0 ms, waits on planned residency
-  handling two products' jobs in one op), fused attention, fusers.
+  handling two products' jobs in one op), attention (done: 122.5 -> **108.5 ms**, its bias, mask and sink softmax one
+  op a key/value head, generic), fusers.
+- [ ] **`step278_inkling::the_toy_model_runs_eagerly_on_the_card_as_on_flex` fails in about one process in seven**
+  (found 2026-11-27, card 1, [inkling-speed.md](inkling-speed.md) "A flaky gate"): a teacher-forced top-1 off
+  burn-flex's at a margin under 0.01. Present before this lane's speed work (3 of 10 at `02e6db1`, 1 of 12 at
+  `24d5461`; 12 of 12 passed at `1e327cb`, not conclusive at this rate); with the dense experts (2 of 14) and with the
+  router's top-k by a sort (1 of 14). Within one process the result is bit for bit the same over 12 repeats and
+  after ~1 GB of GDDR filled with NaN, zeros or `1e30` and freed: what varies is a process's, not an op's input in
+  GDDR. Next: what a process brings (L1 left by the last, host hash seeds), an op at a time.
 - [ ] **Choices sized from the arena by their probe, not their layout** (found 2026-11-27,
   [residency-region.md](residency-region.md) 1a): a `K`-whole product's block is the widest whose probe (`A` unpacked)
   fits, where the kernel runs `A` packed (`K` = 2304: 1,037,952 against ~751 KB), and `pipelining_pays` notes both

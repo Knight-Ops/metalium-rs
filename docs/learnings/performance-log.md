@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: attention with a bias and sinks, one op](#inkling-2-mini-attention-with-a-bias-and-sinks-one-op-2026-11-27-card-1) | 2026-11-27 | a key/value head's scores, bias, mask, sink softmax and `P V` on one unit: **108.5 ms** a step against 122.5 (-14.0 ms, the same tokens); the 1.7B and Qwen3.5-4B unchanged; card 1 |
 | [Inkling 2 Mini: the routed products measured](#inkling-2-mini-the-routed-products-measured-2026-11-27-card-1) | 2026-11-27 | the routed products bound by their units' BFP4 compute and their ops' fixed costs; `gate`+`up` as one op -1.0 ms but blocked by planned residency; 120 units slower; phase dropped at 122.5 ms; card 1 |
 | [Inkling 2 Mini: the router found once](#inkling-2-mini-the-router-found-once-2026-11-27-card-1) | 2026-11-27 | the ids found once a visit, handed to the routed experts, no `k`-th threshold; a gather of 8 indices a row one op: **122.5 ms** a step against 139.0 (-16.5 ms, the same tokens); the router 25.9 -> ~8.7 ms; card 1 |
 | [Inkling 2 Mini: a residency region above `DATA`](#inkling-2-mini-a-residency-region-above-data-2026-11-27-card-1) | 2026-11-27 | `DATA`'s top has no room at `K` = 2304, so the region goes above it (the trace arena): **139.0 ms** a step against 143.1; the 1.7B and Qwen3.5-4B unchanged |
@@ -455,6 +456,19 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: attention with a bias and sinks, one op (2026-11-27, card 1)
+
+[inkling-speed.md](../plans/inkling-speed.md) phase 3. Conditions as phase 1's.
+
+- **Before** (`1795799810`): the attention core composed, ~194 us a visit (~9.3 ms a step) in 16 ops: seven
+  broadcasts (~70 us), `max_pair` composed (28 us), the scale, bias, mask, `exp`, sum and division a few each.
+- **One op** (`tt_kernels::attention::Softmax::BiasSink`, `burn_tt::attention_sinks`,
+  `tt_models::attention_sinks`): **108.5 ms** a step, ABBA 108.49 / 122.49 / 122.52 / 108.45 (`1795807020`,
+  `1795808777`, `1795809317`, `1795809880`), -14.0 ms, the same tokens and quality figures; 116.6 ms a replay on the
+  card (`1795810421`), 4,402 ops; attention ~70 us a visit.
+- **SmolLM2-1.7B and Qwen3.5-4B**, whose clamped job was refactored: decode 7.778 / 8.186 / 8.698 ms
+  (`1795812432`) and 33.475 / 34.001 ms (`1795813269`), unchanged.
 
 ## Inkling 2 Mini: the routed products measured (2026-11-27, card 1)
 

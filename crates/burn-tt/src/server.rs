@@ -253,13 +253,15 @@ pub trait Engine {
         Err(unsupported())
     }
     /// Attention for a few query rows a key/value head, as one op
-    /// (`Session::attention_rows`): `[q, k, v, mask]`, each head's blocks in `items`.
+    /// (`Session::attention_rows_with`): `[q, k, v, mask]`, each head's blocks in `items`, and
+    /// `[bias, sink]` where its softmax has them (`attention::Softmax::BiasSink`).
     fn attention_rows(
         &mut self,
         _buffers: [BufferId; 4],
         _items: &[tt_kernels::attention::Item],
         _dims: [usize; 4],
         _scale: f32,
+        _sinks: Option<[BufferId; 2]>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -1582,13 +1584,30 @@ impl DramBuffers {
         route: SrcRoute,
         fidelity: Fidelity,
         budget: u64,
+        sinks: Option<[BufferId; 2]>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (tq, tm) = (self.get(q)?.clone(), self.get(mask)?.clone());
         // BF16 keys and values (a BF16 KV cache) are read as they lie.
         let (tk, tv) = (self.operand(k)?, self.operand(v)?);
+        let extra = match sinks {
+            Some([bias, sink]) => Some((self.get(bias)?.clone(), self.get(sink)?.clone())),
+            None => None,
+        };
         let c = s
-            .attention_rows(
-                &tq, &tk, &tv, &tm, items, dims, scale, route, fidelity, budget,
+            .attention_rows_with(
+                &tq,
+                &tk,
+                &tv,
+                &tm,
+                items,
+                dims,
+                scale,
+                route,
+                fidelity,
+                budget,
+                extra
+                    .as_ref()
+                    .map(|(bias, sink)| tt_kernels::attention::Sinks { bias, sink }),
             )
             .map_err(TtError::from)?;
         Ok(self.insert(c))
@@ -3902,6 +3921,7 @@ pub(crate) fn attention_rows(
     items: Vec<tt_kernels::attention::Item>,
     dims: [usize; 4],
     scale: f32,
+    sinks: Option<[BufferId; 2]>,
 ) -> (BufferId, [usize; 2]) {
     let [m, _, _, dv] = dims;
     submit(
@@ -3916,7 +3936,11 @@ pub(crate) fn attention_rows(
                 ids.get(buffers[2])?,
                 ids.get(buffers[3])?,
             ];
-            engine.attention_rows(buffers, &items, dims, scale)
+            let sinks = match sinks {
+                Some([bias, sink]) => Some([ids.get(bias)?, ids.get(sink)?]),
+                None => None,
+            };
+            engine.attention_rows(buffers, &items, dims, scale, sinks)
         },
     )
 }
@@ -4619,6 +4643,7 @@ impl Engine for KmdEngine {
         items: &[tt_kernels::attention::Item],
         dims: [usize; 4],
         scale: f32,
+        sinks: Option<[BufferId; 2]>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.attention_rows(
@@ -4630,6 +4655,7 @@ impl Engine for KmdEngine {
             self.route,
             self.fidelity,
             self.budget,
+            sinks,
         )
     }
     fn copy_blocks(

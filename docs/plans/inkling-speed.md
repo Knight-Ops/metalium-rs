@@ -166,6 +166,66 @@ that removed fixed costs (2b, -1.0 ms) waits on residency. Of the estimate ("~24
 products read at ~550 GB/s while they read; the half is fixed costs (the barrier's wait for the slowest unit, the
 launch, three packs) and per-unit compute.
 
+## Phase 3: attention
+
+### 3a. Before (`1795799810`, a sliding layer's visit, step entries 119-134)
+
+Inkling's attention core composed: `Q K^T` (11.6 us) and its stacking (6.9), the scale and bias (11.2), the mask's
+broadcast and `mask_fill` (13.4), the row maximum and `max_pair` with the sink (`max_dim`, `lower`, `mask_where`:
+27.7), seven broadcasts of the `[1, h, t, 1]` maximum and denominator (~70), `sub` and `exp` (23.4), the sum and the
+sink's `exp` (21.8), the division (19.8), `P V` (6.7): ~194 us a visit, ~9.3 ms a step, 16 ops; the keys and values
+cast to F32 and repeated for the groups before them.
+
+### 3b. Attention with a bias and sinks, one op
+
+- [x] `tt_kernels::attention::Softmax::BiasSink` (`attention_rows` with `Sinks`): a job a key/value head, its query
+  rows' bias rows and sink logits read as its query rows are (the sinks as a column, or as a projection's row, each
+  word copied into column 0), then on one unit: `Q K^T`, `MUL_SCALAR`, `ADD` the bias, `MASK_FILL`, the row maximum
+  (unclamped), `LT` and `MASK_WHERE` (Burn's `max_pair`), `SUB_EXP`, the sum (unclamped), `SUB_EXP` of the sink,
+  `ADD`, `DIV`, `P V`: each the op the composition runs, on the same values in the same order. Keys and values as they
+  lie (a BF16 cache: the widened values' products, bit for bit). Generic: any model's per-row bias (relative
+  positions, ALiBi) and attention sinks.
+- [x] `burn_tt::attention_sinks` (a custom op beside `matmul_routed`; no Burn method) and
+  `tt_models::attention_sinks::attention_sinks` (the composition, and the op where it applies: a decode step's rows,
+  each key/value head's query rows folded into its job). Inkling's attention calls it.
+- [x] Gate `step281_attention_sinks` (ttsim; card 1 with BF16 keys and values, which ttsim cannot make): bit for bit
+  the composition, multi-head and grouped, `head_dim` 32-128, 1-3 position tiles, F32 and BF16 keys and values, the
+  sinks as a row and a column; masked positions' keys and values NaN and infinite, dominant sinks, `-inf` sinks, a row
+  with every position masked; the op ran (`attention/sinks`). Negative control: the composition without the sink term
+  gives other bits for every head with a finite sink within reach of its maximum. Watched failing: the division by
+  the sum without the sink term fails it. `step209` and `step273` (the clamped job, refactored) still pass.
+- [x] Card 1: `step281`, `step209`, `step273`, `step278`'s toy traced against eager, the prelude against burn-flex,
+  the whole model against HuggingFace (top-1, top-5 and PCC identical to `1795711926`'s) (`1795805872`,
+  `1795807020`).
+- [x] **108.5 ms a step** (ABBA B / A / A / B, A phase 2's tree: 108.49 / 122.49 / 122.52 / 108.45; `1795807020`,
+  `1795808777`, `1795809317`, `1795809880`): **-14.0 ms (-11.5%)**, the same 24 tokens. On the card 116.6 ms a replay
+  (`1795810421`, from 131.7), 4,402 ops (from 5,314); attention ~70 us a visit (a 1-unit 13 us entry and the 8-unit
+  57 us job), ~3.4 ms a step, from ~9.3. Estimated 12-20 ms with the clips, bias and broadcasts around the core; the
+  core alone gave 14.
+- [x] Shared ops: the clamped job (SmolLM2-1.7B's and Qwen3.5-4B's attention) refactored, the same steps. Their gates
+  (`step263`, `step269`) and `step12_mnist`'s single-card tests 7/7 on card 1 (`1795811524`); decode unchanged:
+  SmolLM2-1.7B 7.778 / 8.186 / 8.698 ms at 32 / 128 / 256 tokens (`1795812432`; 7.758-7.797 / 8.188-8.219 /
+  8.659-8.703 before), Qwen3.5-4B 33.475 / 34.001 (`1795813269`; 33.48-33.52 / 33.98-34.04).
+- [x] Static: fmt, clippy (default and `tt-tests/silicon`), the silicon `--no-run` build, both ship checks;
+  `tt-kernels` 366/366, `tt-models`. No Burn method routes differently (`burn_tt::attention_sinks` is a custom op; Burn's
+  `attention` passes no sinks): nothing for conformance.
+
+### 3c. Flash-decode's parking reason, revisited
+
+Parked (2026-10-23) because splitting a head's positions over two units saved 19.7 us a layer at 512 positions and
+cost 0.27 ms at 64-128, and it changes the sum's order. Inkling's step attends 64 positions (2 tiles): a job's
+reads are a few KB, its time the fixed cost of its ~13 kernels, so a split adds an exchange and saves nothing. The
+reason stands for this step; it is the same question for long contexts (the full-attention layers past 512
+positions, where this job also stops fitting L1 and attention falls back to the composition).
+
+## A flaky gate (found on the way, not this lane's)
+
+`step278_inkling::the_toy_model_runs_eagerly_on_the_card_as_on_flex` fails in about one process in seven (a
+teacher-forced top-1 off burn-flex's at a margin under 0.01), with or without this lane's changes: 3 of 10 at
+`02e6db1` (before phase 1), 1 of 12 at `24d5461`, 2 of 14 with the dense experts, 1 of 14 with the router's top-k by
+a sort; 12 of 12 passed at `1e327cb` (inconclusive at this rate). Within one process the logits are the same bits
+over 12 repeats, and after ~1 GB of GDDR filled with NaN, zeros or `1e30` and freed. A roadmap item.
+
 ## Conformance: burn-tt routing changes not yet run through `cargo xtask conformance`
 
 | Phase | Change | Burn methods reached |
