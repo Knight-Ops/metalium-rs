@@ -1702,8 +1702,11 @@ the arena it plans in (`l1::arena`) only through the choices sized from it, and 
   sized from the arena too (1,152 and 51,072 bytes short). `residency::cap` is 0.
 - **A region at `DATA`'s top narrows them** (`TT_RESIDENCY_REGION`): 16 KiB 144.92 ms, 32 KiB 142.95, 64 KiB 140.08,
   96 KiB 139.56, against 143.12 with none: past 32 KiB the residents outweigh the narrower blocks.
-- **The trace arena (P3) puts the region above `DATA`** and narrows nothing: 139.0 ms, ABBA against 143.1. On by
-  default since this note.
+- **The trace arena (P3) puts the region above `DATA`** and narrows nothing: 139.0 ms, ABBA against 143.1, with P3's
+  `B` rings past `DATA` or kept in it alike. Since this note a region with too little room at `DATA`'s top goes there
+  (`Session::plan_of`); the 1.7B and Qwen3.5-4B, with room, keep theirs at `DATA`'s top.
+- **A traced 1.7B's 128-token first token spreads 27.1-28.3 ms from process to process** with the programs a
+  generation restores from GDDR (1.2-2.2 MB): compare prefill across several processes, not one.
 
 ## A profiled run is the ops between two barriers, classed by its first op (2026-11-27, card 1)
 

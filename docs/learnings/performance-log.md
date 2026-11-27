@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: a residency region above `DATA`](#inkling-2-mini-a-residency-region-above-data-2026-11-27-card-1) | 2026-11-27 | `DATA`'s top has no room at `K` = 2304, so the region goes above it (the trace arena): **139.0 ms** a step against 143.1; the 1.7B and Qwen3.5-4B unchanged |
 | [Residency's planner scaled; Inkling with residency](#residencys-planner-scaled-and-inkling-2-mini-with-residency-2026-11-26-card-1) | 2026-11-26 | the planner's plans unchanged, from minutes to under a second a capture; Qwen3.5-4B's trace build 905 -> 140 s; Inkling 2 Mini with residency **143.2 ms a step** (146.2 off, ABBA); card 1, `1795717959`, `1795719064`-`1795720545`, `1795720978` |
 | [Inkling 2 Mini routed](#inkling-2-mini-routed-the-experts-chosen-on-the-card-read-alone-2026-11-26-card-1) | 2026-11-26 | traced, routed MoE (top-k on the card, `GATHER_INDEXED`), BFP4 experts: **146.3 ms a step** at batch 1, from 312.1 dense (-53%); the MoE 44 ms of a 158.6 ms step, the router 25.9 of it; fusers worth up to ~45 ms, fused attention ~12-20; card 1, `1795710240`, `1795711095` |
 | [Inkling 2 Mini on card 1](#inkling-2-mini-on-card-1-traced-a-dense-moe-and-where-its-step-goes-2026-11-25-card-1) | 2026-11-25 | traced, dense MoE, BFP4 experts: **312 ms a step** at batch 1; the experts' products 25%, their activation chains 23%; the sparse MoE worth ~156 ms, the fused attention ~20-35 ms; card 1, `1795647097`, `1795650717` |
@@ -452,6 +453,27 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: a residency region above `DATA` (2026-11-27, card 1)
+
+[residency-region.md](../plans/residency-region.md). BFP4 experts, routed, traced, batch 1, performance contract; release,
+card 1, every tile, steps attending to 64 positions, chunks of 8, capture reuse on; one process a run.
+
+- **Why the region was 0 bytes:** every high need in the captures is a choice sized from the arena: the `K` = 2304
+  products' 2-column blocks (probed with `A` unpacked) leave 10,624 bytes, their pipelined plans none, the embedding
+  cast 1,152, `[1, k, 2304]` products 8,192, the head's soft cap 51,072 (a temporary log, run `1795753539`).
+- **A fixed region at `DATA`'s top** narrows the products past 10,624 bytes: 16 / 32 / 64 / 96 KiB 144.92 / 142.95 /
+  140.08 / 139.56 ms against 143.12 with none (`1795754098`, `1795754652`, `1795755225`, `1795755781`, `1795753539`).
+- **96 KiB above `DATA`** (the trace arena), every layout as without a region: **139.04 / 139.08 ms** against 143.15 /
+  143.12 (ABBA `1795768287`, `1795768818`, `1795769352`, `1795769897`), -4.1 ms, the same tokens; with P3's rings past
+  `DATA` 139.04 / 139.02 against 143.14 / 143.15 (`1795756979`-`1795758605`). On the card 150.2 ms a replay against
+  153.8 (`1795759175`, `1795720978`). Now the default where `DATA`'s top has too little room.
+- **SmolLM2-1.7B and Qwen3.5-4B**, with room at `DATA`'s top, keep it there: decode 7.758 / 8.195 / 8.677 ms (32 / 128 /
+  256 tokens, `1795772908`; 7.775-7.797 / 8.188-8.203 / 8.659-8.695 before, `1795764648`, `1795765455`, `1795772064`) and
+  33.48-33.50 / 33.99 ms (`1795773755`, `1795774025`; 33.48-33.52 / 34.00-34.01 before, `1795767351`, `1795767620`).
+  The 1.7B's 128-token first token spreads 27.06-28.22 ms from process to process with the programs restored.
+- **The products' +6.3 ms with residency on** (2026-11-26) was the profile's runs regrouping as barriers go, not slower
+  products (a product alone 24.0 against 24.4 us a run).
 
 ## Residency's planner scaled, and Inkling 2 Mini with residency (2026-11-26, card 1)
 

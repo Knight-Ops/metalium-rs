@@ -226,6 +226,16 @@ fn residency_rows_from_env() -> crate::residency::Rows {
     }
 }
 
+/// Where a persistent region based at `base` ends: the top of the trace arena for a region above
+/// `DATA` ([`Session::set_trace_arena`]), else the top of `DATA`.
+fn region_top_of(base: u64) -> u64 {
+    if base >= tt_isa::l1::DATA.end {
+        tt_isa::l1::TRACE_ARENA.end
+    } else {
+        tt_isa::l1::DATA.end
+    }
+}
+
 /// `TT_RESIDENCY_REGION=<bytes>`: a region both residency passes keep whole
 /// ([`Session::set_residency_fixed`]).
 fn residency_region_from_env() -> Option<u64> {
@@ -3068,8 +3078,8 @@ impl<T: Transport> Session<T> {
             plans: Default::default(),
             captures: 0,
             l1_writes: Default::default(),
-            // A capture's region above `DATA`, on unless `TT_TRACE_ARENA=0`
-            // (`docs/plans/residency-region.md`).
+            // A region with too little room at `DATA`'s top goes above it, unless
+            // `TT_TRACE_ARENA=0` (`docs/plans/residency-region.md`).
             trace_arena: std::env::var("TT_TRACE_ARENA").map_or(true, |v| v != "0"),
             ttinsn: std::env::var("TT_TTINSN").map_or(true, |v| v != "0"),
             mover_arena: tt_isa::l1::DATA,
@@ -6410,24 +6420,21 @@ impl<T: Transport> Session<T> {
         if self.capture.as_ref().is_some_and(|c| c.reuse) {
             self.dram_state()?.alloc.start_pool();
         }
-        // Its ops plan below the persistent region, if it keeps one. In the trace arena the region
-        // is above `DATA`, and only the products' `B` rings reach past it, up to the region's base
-        // (or, in a plan pass, where the planned capture's will be): every other layout is as it is
-        // outside a capture (`crate::l1::ring_end`).
-        let top = self.region_top();
-        let region_base = region_base.filter(|&b| b < top);
+        // Its ops plan below the persistent region, if it keeps one. A region above `DATA` (in the
+        // trace arena, `Session::set_trace_arena`) narrows nothing: every layout, the products' `B`
+        // rings too, is as it is outside a capture, a plan pass's and its planned capture's alike,
+        // and the movers' lists may name the region (`docs/plans/residency-region.md`).
+        let region_base = region_base.filter(|&b| b < tt_isa::l1::TRACE_ARENA.end);
         if let Some(base) = region_base {
             crate::l1::set_arena_end(base.min(tt_isa::l1::DATA.end));
             if let Some(c) = self.capture.as_mut() {
                 c.region_base = Some(base);
             }
-        }
-        if self.trace_arena {
-            let ring = region_base.unwrap_or(top - self.region_room());
-            crate::l1::set_ring_end(Some(ring.max(crate::l1::arena().end)));
-            if let Err(e) = self.set_mover_arena(tt_isa::l1::TRACE_ARENA) {
-                self.capture = None;
-                return Err(e);
+            if base >= tt_isa::l1::DATA.end {
+                if let Err(e) = self.set_mover_arena(tt_isa::l1::TRACE_ARENA) {
+                    self.capture = None;
+                    return Err(e);
+                }
             }
         }
         Ok(())
@@ -10991,15 +10998,16 @@ impl<T: Transport> Session<T> {
         self.idle_ahead_early = on;
     }
 
-    /// Whether a capture plans into the trace arena (`tt_isa::l1::TRACE_ARENA`: `DATA`, the 88 KiB
-    /// the mailboxes left and the program slots, which a trace's kernels never run from;
-    /// `docs/completed-plans/decode-to-bandwidth.md` Phase 8, P3): on by default, `TT_TRACE_ARENA=0` at open
-    /// turns it off. On, a capture keeps its persistent region at the top of the trace arena, above
-    /// `DATA`, and its products' `B` rings reach up to it; every other layout plans in `DATA` as
-    /// outside a capture, so the bits are the same and the region narrows no op. Off, the region
-    /// is at `DATA`'s top and takes no more than leaves every op's layout (`crate::residency::cap`):
-    /// a model whose products' blocks reach `DATA`'s top (Inkling 2 Mini, `K` = 2304) keeps none
-    /// (`docs/plans/residency-region.md`). Cached residency plans are dropped: they hold each op's layout.
+    /// Whether a residency region with too little room at `DATA`'s top goes above `DATA`, to the
+    /// top of the trace arena (`tt_isa::l1::TRACE_ARENA`: `DATA`, the 88 KiB the mailboxes left and
+    /// the program slots, which a trace's kernels never run from;
+    /// `docs/completed-plans/decode-to-bandwidth.md` Phase 8, P3): on by default, `TT_TRACE_ARENA=0`
+    /// at open turns it off. A region at `DATA`'s top takes no more than leaves every op's layout
+    /// (`crate::residency::cap`), so a model whose products' blocks reach `DATA`'s top (Inkling 2
+    /// Mini, `K` = 2304) kept none; above `DATA` the region narrows no op, every layout planned in
+    /// `DATA` as outside a capture, so the bits are the same. A model with room for the whole
+    /// region at `DATA`'s top keeps it there (`docs/plans/residency-region.md`). Cached residency
+    /// plans are dropped: they hold each op's layout.
     pub fn set_trace_arena(&mut self, on: bool) {
         self.trace_arena = on;
         self.plans.clear();
@@ -11217,7 +11225,7 @@ impl<T: Transport> Session<T> {
                 .iter()
                 .map(|u| (u.tile.x(), u.tile.y()))
                 .collect(),
-            window: base..self.region_top(),
+            window: base..region_top_of(base),
             reads: self.l1_writes.reads.clone(),
         };
         self.set_l1_writes(writes)?;
@@ -11236,26 +11244,37 @@ impl<T: Transport> Session<T> {
         allocs: &[tensor::Placement],
     ) -> Option<std::sync::Arc<crate::residency::Applied>> {
         use crate::residency::{Applied, Graph, Plan};
-        let end = self.region_top();
+        let end = tt_isa::l1::DATA.end;
         // An op that did not plan its layout while captured cannot be shown to stay below a
         // region (`TraceError::IntoRegion`).
         if c.ops.iter().any(|o| o.l1_top == 0) {
             return None;
         }
-        // Where the plan pass's ops planned below: the whole arena, or a region it kept.
-        let kept = c.region_base.unwrap_or(end);
         let g = Graph::from_capture(c, allocs);
         // The region takes at most what leaves every op laid out as here (`cap`), nor more than
         // `residency_region` (`docs/completed-plans/planned-l1-residency.md` 2h). A pass that kept one (an
         // earlier plan's, a fixed one, `TT_L1_REGION`) plans in what it kept, every op already
-        // below it.
-        let budget = if c.region_base.is_some() {
-            end - kept
-        } else {
-            crate::residency::cap(&g, end)
-                .min(self.residency_region)
-                .min(self.region_room())
+        // below it. Where the room at `DATA`'s top is less than `residency_region`, the region goes
+        // above `DATA` instead (the trace arena, `Session::set_trace_arena`), where it narrows
+        // nothing: a model whose products' blocks reach `DATA`'s top keeps one there. A model with
+        // the room keeps its region at `DATA`'s top, its layouts and programs as before (above
+        // `DATA` the 1.7B measured the same, within its prefill's spread from process to process;
+        // `docs/plans/residency-region.md`).
+        let (end, budget) = match c.region_base {
+            Some(kept) => (region_top_of(kept), region_top_of(kept) - kept),
+            None => {
+                let in_data = crate::residency::cap(&g, end).min(self.residency_region);
+                let above = self
+                    .residency_region
+                    .min(tt_isa::l1::TRACE_ARENA.end - tt_isa::l1::DATA.end);
+                if self.trace_arena && in_data < self.residency_region && above > in_data {
+                    (tt_isa::l1::TRACE_ARENA.end, above)
+                } else {
+                    (end, in_data)
+                }
+            }
         };
+        let kept = c.region_base.unwrap_or(end);
         // A row its readers take whole on many units goes as `residency_rows` says: held by a few
         // of them by default, since every producer multicasting it to all of them serializes
         // (`docs/completed-plans/planned-l1-residency.md` 2e, 2f).
@@ -11276,7 +11295,13 @@ impl<T: Transport> Session<T> {
             .probe_planned_region
             .map_or(budget, |r| r.max(plan.region))
             .next_multiple_of(crate::residency::ALIGN);
-        let base = kept.min(end - region.min(end - tt_isa::l1::DATA.base));
+        // Above `DATA`, the region never reaches into it.
+        let floor = if end > tt_isa::l1::DATA.end {
+            tt_isa::l1::DATA.end
+        } else {
+            tt_isa::l1::DATA.base
+        };
+        let base = kept.min(end - region.min(end - floor));
         let shapes = c.ops.iter().map(|o| o.shape).collect();
         let coords = self
             .units
@@ -11328,28 +11353,6 @@ impl<T: Transport> Session<T> {
         }
         self.mover_arena = arena;
         Ok(())
-    }
-
-    /// Where a capture's persistent region ends: the top of `DATA`, or of the trace arena
-    /// ([`Session::set_trace_arena`]).
-    fn region_top(&self) -> u64 {
-        if self.trace_arena {
-            tt_isa::l1::TRACE_ARENA.end
-        } else {
-            tt_isa::l1::DATA.end
-        }
-    }
-
-    /// The most a residency plan's region may take from the top ([`Session::region_top`]): what
-    /// [`Session::set_residency`] allows, and in the trace arena no more than lies above `DATA`,
-    /// so the region never narrows what the ops plan in.
-    fn region_room(&self) -> u64 {
-        if self.trace_arena {
-            self.residency_region
-                .min(tt_isa::l1::TRACE_ARENA.end - tt_isa::l1::DATA.end)
-        } else {
-            self.residency_region
-        }
     }
 
     /// Let every unit's movers write `writes` ([`crate::dm::L1Writes`]), and each started later.

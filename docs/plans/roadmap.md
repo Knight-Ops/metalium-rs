@@ -299,8 +299,9 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
   the same plans, from minutes to under a second a capture; Qwen3.5-4B's trace build 905 -> 140 s (767 s of it was
   the planner).
 - [x] ~~**Inkling 2 Mini's residency region is 0 bytes**~~ ([residency-region.md](residency-region.md), 2026-11-27):
-  its `K` = 2304 products leave 10,624 bytes of `DATA` and the arena-sized choices less; the trace arena (P3), now on by
-  default, keeps the region above `DATA`: 96 KiB, nothing narrowed, 143.1 -> **139.0 ms** a step.
+  its `K` = 2304 products leave 10,624 bytes of `DATA` and the arena-sized choices less; where `DATA`'s top has too
+  little room the region now goes above `DATA` (the trace arena, P3's, its rings kept in `DATA`): 96 KiB, nothing
+  narrowed, 143.1 -> **139.0 ms** a step; the 1.7B and Qwen3.5-4B, with room, unchanged.
 - [ ] **Choices sized from the arena by their probe, not their layout** (found 2026-11-27,
   [residency-region.md](residency-region.md) 1a): a `K`-whole product's block is the widest whose probe (`A` unpacked)
   fits, where the kernel runs `A` packed (`K` = 2304: 1,037,952 against ~751 KB), and `pipelining_pays` notes both
