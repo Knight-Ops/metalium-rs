@@ -9556,28 +9556,6 @@ impl<T: Transport> Session<T> {
         a: &DramTensor,
         b: &DramTensor,
         ids: &DramTensor,
-        row_k: [usize; 2],
-        block: usize,
-        mode: tensor::Routed,
-        fidelity: Fidelity,
-        out_elem: tensor::Elem,
-    ) -> Result<DramTensor, TensorError> {
-        self.matmul_routed_many(a, &[b], ids, row_k, block, mode, fidelity, out_elem)
-    }
-
-    /// [`Session::matmul_routed`] of one `a` against several matrices `bs` of one shape and
-    /// format (a mixture-of-experts layer's `gate` and `up`), as **one op** with **one result**:
-    /// `a`'s row packed once, each product's jobs planned as its own for the same units into its
-    /// columns of the result (`DramTensor::cols_view`), and every job queued together, so a unit
-    /// runs its job of each in turn and the products share one launch and one barrier. The
-    /// result is `[1, n bs.len()]`, the products side by side in `bs`' order, each bit for bit
-    /// its own (its jobs are the single product's).
-    #[allow(clippy::too_many_arguments)]
-    pub fn matmul_routed_many(
-        &mut self,
-        a: &DramTensor,
-        bs: &[&DramTensor],
-        ids: &DramTensor,
         [row, k]: [usize; 2],
         block: usize,
         mode: tensor::Routed,
@@ -9595,16 +9573,6 @@ impl<T: Transport> Session<T> {
                 })
             }
         };
-        let b = *bs
-            .first()
-            .ok_or_else(|| TensorError::Shape("a routed product of no matrices".into()))?;
-        if bs.iter().any(|x| {
-            [x.rows, x.cols] != [b.rows, b.cols] || x.format() != b.format() || x.elem != b.elem
-        }) {
-            return Err(TensorError::Shape(
-                "routed products in one op: every matrix of one shape and format".into(),
-            ));
-        }
         let route = SrcRoute::edges(a.format(), b.format()).ok_or_else(|| {
             TensorError::Shape(format!(
                 "a routed product of {:?} and {:?} operands: no gather reads them",
@@ -9646,52 +9614,22 @@ impl<T: Transport> Session<T> {
         let slot = (end - tt_isa::dm::TILE_SLOT) & !(tt_isa::dram::ALIGN - 1);
         let arena_was = crate::l1::set_arena_end(slot);
         let ring_was = (crate::l1::ring_end() > slot).then(|| crate::l1::set_ring_end(Some(slot)));
-        // One result, each product into its columns of it.
-        let n = match mode {
-            tensor::Routed::Columns => k * block * 32,
-            tensor::Routed::Rows => b.cols,
-        };
-        let whole = self.dram_state().and_then(|d| {
-            DramTensor::alloc_elem(
+        let work = self.dram_state().and_then(|d| {
+            tensor::matmul_routed(
                 &mut d.alloc,
-                1,
-                n * bs.len(),
-                crate::tile_op::matmul::result_elem(out),
+                a,
+                packed.tensor_ref(),
+                b,
+                ids,
+                [row, k],
+                block,
+                mode,
+                route,
+                fidelity,
+                units,
+                slot,
+                out,
             )
-        });
-        let mut jobs = Vec::new();
-        let made = whole.and_then(|whole| {
-            for (j, b) in bs.iter().enumerate() {
-                let made = whole.cols_view(j * n, n).and_then(|into| {
-                    let d = self.dram_state()?;
-                    tensor::matmul_routed(
-                        &mut d.alloc,
-                        a,
-                        packed.tensor_ref(),
-                        b,
-                        ids,
-                        [row, k],
-                        block,
-                        mode,
-                        route,
-                        fidelity,
-                        units,
-                        slot,
-                        out,
-                        Some(&into),
-                    )
-                });
-                match made {
-                    Ok(work) => jobs.extend(work.jobs),
-                    Err(e) => {
-                        if let Ok(d) = self.dram_state() {
-                            d.alloc.free(&whole.placement);
-                        }
-                        return Err(e);
-                    }
-                }
-            }
-            Ok(whole)
         });
         crate::l1::set_arena_end(arena_was);
         if let Some(was) = ring_was {
@@ -9705,23 +9643,11 @@ impl<T: Transport> Session<T> {
             top: planned.top.max(end),
             need: planned.need + tt_isa::dm::TILE_SLOT,
         });
-        // Each product's jobs were built for `units` units; queued one product after another, they
-        // go round the same units in turn.
-        let result = made.and_then(
-            |whole| match self.submit_jobs_on(jobs, units, RESET_BUDGET) {
-                Ok(()) => Ok(whole),
-                Err(e) => {
-                    if let Ok(d) = self.dram_state() {
-                        d.alloc.free(&whole.placement);
-                    }
-                    Err(e)
-                }
-            },
-        );
+        let result = work.and_then(|work| self.execute_on(work, units, RESET_BUDGET));
         self.free(packed)?;
-        let whole = result?;
-        whole.set_pad(tensor::Pad::Undefined);
-        Ok(whole)
+        let out = result?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
     }
 
     /// `op(A_i) @ op(B_i)` for each pair of blocks in `items`, every product
