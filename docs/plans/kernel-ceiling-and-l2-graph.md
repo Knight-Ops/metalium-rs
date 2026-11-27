@@ -233,7 +233,7 @@ products' reads; no product-read hypothesis is opened.
 - **Gates:** a ttsim gate of the packed multi-row record; `step277_batched_decode`; `step269`.
 
 ### D2. The shipped read mode (roadmap W9)
-- [ ] ABBA on card 0 under today's contract: safe, `fast-reads`, `fast-reads` + `encoded-guard`; the 1.7B at batch 1
+- [x] ABBA on card 0 under today's contract: safe, `fast-reads`, `fast-reads` + `encoded-guard`; the 1.7B at batch 1
   and 32, Qwen3.5-4B decode, a 256-token prefill. Each workload judged on its own (the 1.7B's traces are mostly
   records and may show ~0; Qwen3.5's 945 small ops may gain), and the default decided on both.
   - *Run* (2026-11-26, owner's go): order safe, `fast-reads`, guard, guard, `fast-reads`, safe on card 0, each pass
@@ -246,6 +246,18 @@ products' reads; no product-read hypothesis is opened.
     decode within 1%; the 256-token prefill 1-3% faster under `fast-reads`, since its products are gather-bound. The
     guard costs ~0 on these paths (it runs per encoded entry). If so, `fast-reads` does not clear the 3% line on any
     workload, and the default stays safe: the security trade buys too little.
+  - **Verdict (2026-11-27,
+    [log](../learnings/performance-log.md#d2-the-shipped-read-mode-safe-against-fast-reads-against-the-guard-2026-11-27-card-0)):
+    no workload clears 3%. `fast-reads` -1.4% on a 32-token 1.7B prefill, -1.3% on the batch-32 step, -0.8% on
+    Qwen's prefill, ~0 on Qwen's decode, +0.3% on the 1.7B's batch-1 step; the guard costs nothing measurable. **The
+    default stays safe.** `fast-reads` stays an opt-in image (failed-approaches row "`fast-reads` as the shipped
+    default"); whether to delete it is the owner's call, after the encoded-records bound below.
+- [ ] *Open, a bound before any build:* gather records as per-tile encoded reads (a gathered tile 181.6 cycles, an
+  encoded read 99), prefill only. A `profile` probe runs H1 and the 512-row `gate|up` with `A`'s gathers sent as
+  eager per-tile encoded lists. Costs counted: an entry a tile (32 bytes a 2 KiB tile, list room), and a trace-scoped
+  key in place of today's deliberate trace domain. Built only if it predicts 3% of a 1.7B prefill. Also a code read:
+  whether `encoded::guard` covers every check the safe image's decode makes (the NoC0 port rule, SYS-1419,
+  included); if it does, the guard image trusts the host no more than the safe one.
 - [ ] If B's record decoding is a material share of either step, P4 (sealed static records) becomes a box with its own
   prediction.
 - `fast-reads` and P4 cut B's read entries. The ~3.5 us of control in the per-op floor is D3's.

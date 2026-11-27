@@ -248,7 +248,7 @@ The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -
 - [ ] **Mixed-precision leftovers:** BFP under autodiff; half formats against a per-matmul reference.
 
 ### W9. Firmware and dispatch
-- [ ] **Decide the shipped read mode:** safe, or `fast-reads` + `encoded-guard`, measured on the parity workload. Fast-mode P4 (sealed static read records) and P5 (`fast-writes`, sealed `WRITE_RUN`/`SCATTER`).
+- [x] **Decide the shipped read mode:** safe, or `fast-reads` + `encoded-guard`, measured on the parity workload. **Safe stays** (2026-11-27, D2 ABBA on the 1.7B at batch 1 and 32 and Qwen3.5-4B: `fast-reads` at most -1.4%, the 1.7B's batch-1 step +0.3%; [log](../learnings/performance-log.md#d2-the-shipped-read-mode-safe-against-fast-reads-against-the-guard-2026-11-27-card-0)). Open: Fast-mode P4 (sealed static read records) and P5 (`fast-writes`, sealed `WRITE_RUN`/`SCATTER`).
 - [ ] **When W2/W3 need B code past its room:** load cold op families as validated L1 code through T1's `.ttinsn` path, not another diet.
 - [ ] **The replay's start** (~170 us: catch-up and `CALL` are two enqueues). Re-measure; a firmware change if it stands.
 - [ ] **Host restore residue:** 2.2 / 5.5 ms a generation (~55 us a unit restore).
@@ -310,7 +310,7 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   and at their ideal deal; the step's gap is 2.7 ms of small ops and 1.67 ms of barriers, D3's and G2's
   ([log](../learnings/performance-log.md#review-d0-batch-1-decode-at-bfp8-what-binds-now-2026-11-26-card-0)).
 - [ ] **D1, streamed `K` and prefetch for a multi-row `A`** (W3's deferred lever, up to ~2.4 ms of the batch-32 step).
-- [ ] **D2, the shipped read mode** (W9), judged on the 1.7B and on Qwen3.5-4B.
+- [x] **D2, the shipped read mode** (W9), judged on the 1.7B and on Qwen3.5-4B: safe stays (2026-11-27); encoded gather records a bound before any build.
 - [ ] **D3, the per-op floor's control split, and edge credits at batch 32 and on Qwen3.5-4B** (W9 F16; H4's revisit).
 - [ ] **G0, the L2 graph from the plan capture** (off-roadmap scaffolding for W2's L2 boxes; performance-neutral).
 - [ ] **G1, multicast channels and L1-sharded activations between products** (W2's L2 boxes). 2026-11-26: a strip

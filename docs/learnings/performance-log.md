@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [D2: the shipped read mode, safe against `fast-reads` against the guard](#d2-the-shipped-read-mode-safe-against-fast-reads-against-the-guard-2026-11-27-card-0) | 2026-11-27 | ABBA (safe, fast, guard, guard, fast, safe) on the 1.7B at batch 1 and 32 and Qwen3.5-4B: `fast-reads` -1.4% on a 32-token 1.7B prefill, -1.3% on the batch-32 step, -0.8% on Qwen's prefill, +0.3% on the 1.7B's batch-1 step; the guard costs nothing measurable. No workload clears 3%: the default stays safe |
 | [A gather row in one small loop](#a-gather-row-in-one-small-loop-2026-11-26-card-0) | 2026-11-26 | B reads a gather row's whole tiles in one out-of-line loop with its endpoints looked up once (`record::Sink::row`, `dm::ReadTable`): a `GATHER` tile read 265.9 -> 214.8 cycles (safe), 246.1 -> 181.6 (`fast-reads`). H1 LoFi 98.0 -> 100.0 TFLOPS, the 512-row gate\|up 83.3 -> 88.7, `[7,8,7]` multicast 80.7 / 86.1 -> 82.7 / 89.4; the 1.7B prefill -1.4% / +0.3% / -1.1% at 32 / 256 / 1,000 tokens, decode flat. Landed |
 | [A gather's tile read taken apart: the expansion, not the checks](#a-gathers-tile-read-taken-apart-the-expansion-not-the-checks-2026-11-26-card-0) | 2026-11-26 | a `GATHER` tile read 246 cycles (`fast-reads`; safe 266): its checks ~17, its NIU issue ~76, the record's expansion ~149; a host-encoded per-tile `READ` 99. Sealing records (W9 P4) would remove only the checks (<1% of a product): bounded out; the expansion is the cost |
 | [G1 levers 1-3: one entry a strip; rows and the gather-ahead bounded out](#g1-levers-1-3-one-entry-a-strip-rows-and-the-gather-ahead-bounded-out-2026-11-26-card-0) | 2026-11-26 | a strip a rectangle in one NC entry: a column's multicast 24.9 -> 38.4 GB/s a receiver, a row's 12.8 -> 19.1, products +0-1% (`[7,8,7]` 80.7 / 86.1): the sender's NC was off the critical path. Rows that do not straddle the gap and W2's (2) bounded under 1% (the packing tail ~4 us of a 530 us pipe). The `A` senders' gathers bind (~12 us a strip; without them +9% / +17%) |
@@ -469,6 +470,43 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## D2: the shipped read mode, safe against `fast-reads` against the guard (2026-11-27, card 0)
+
+Roadmap W9's open box, the review's D2: is the `fast-reads` image (host-encoded reads, the card checks a checksum) or
+`fast-reads` + `encoded-guard` (the card's semantic check too) worth shipping instead of the safe image? Order safe,
+`fast-reads`, guard, guard, `fast-reads`, safe, at `f9a39e3` (the row loop in every image), card 0, performance
+contract, host-timed medians of 9 after 2 warm-ups. Each pass: `traced_generation_stream_ceiling`
+(`TT_GEN_PROMPTS=32,256`, 512 positions), `traced_batched_generation` (`TT_GEN_MODEL=smollm2-1.7b-instruct
+TT_GEN_BATCH=32 TT_GEN_PROMPTS=32`), `qwen35_traced_generation` (defaults: chunks of 16, 512 positions). Runs, in
+order: `1795730251` `1795730655` `1795733495` (safe), `1795734261` `1795734665` `1795737485` (fast), `1795738238`
+`1795738644` `1795741496` (guard), `1795742231` `1795742634` `1795745260` (guard), `1795745992` `1795746401`
+`1795749016` (fast), `1795749743` `1795750147` `1795752763` (safe). Each cell the two runs' medians.
+
+| ms | safe | `fast-reads` | guard | fast / guard against safe |
+|---|--:|--:|--:|--:|
+| 1.7B prefill, 32 tokens | 18.21 / 18.23 | 17.95 / 17.98 | 17.98 / 17.97 | **-1.4% / -1.4%** |
+| 1.7B prefill, 256 tokens | 43.65 / 43.45 | 43.33 / 43.39 | 43.39 / 43.32 | -0.4% / -0.5% |
+| 1.7B decode step after 32 / 256 | 7.79 / 7.82, 8.68 / 8.71 | 7.82 / 7.85, 8.71 / 8.74 | 7.84 / 7.83, 8.72 / 8.72 | **+0.3% / +0.3%** |
+| 1.7B batch 32, decode step | 18.96 / 18.96 | 18.71 / 18.70 | 18.66 / 18.79 | **-1.3% / -1.3%** |
+| 1.7B batch 32, prefill one at a time / together | 772.1 / 760.9, 199.6 / 199.4 | 767.1 / 749.0, 198.9 / 199.1 | 764.4 / 753.2, 198.8 / 198.9 | -1.1% / -1.0%, -0.3% / -0.3% |
+| Qwen3.5-4B decode step after 32 / 256 | 33.69 / 33.71, 34.17 / 34.19 | 33.72 / 33.71, 34.13 / 34.15 | 33.66 / 33.69, 34.09 / 34.11 | ~0, -0.1% / -0.2% |
+| Qwen3.5-4B prefill, 32 / 256 tokens | 401.5 / 401.9, 3215.8 / 3214.1 | 398.0 / 398.8, 3184.4 / 3191.3 | 399.1 / 397.8, 3190.6 / 3183.2 | -0.8% / -0.8% |
+
+- **No workload clears the 3% line.** The largest gains are 1.3-1.4% (a short 1.7B prefill, the batch-32 step); the
+  1.7B's batch-1 step is 0.3% *slower* in both fast images (all four fast runs above both safe ones; inside the 0.5%
+  line). **The default stays safe;** the security trade (the card trusting a checksum) buys ~1%.
+- **The guard is free on these paths** (within run noise of `fast-reads` everywhere): it runs per encoded entry, and
+  the traces hold none.
+- **Against the prediction** (written before the run, plan D2): batch-1 decode within 0.5% and Qwen's decode within 1%
+  held, and the guard ~0; the batch-32 step gained 1.3% where ~0 was predicted (its per-sequence attention ops send
+  more plain reads outside traces, or B's faster gather in the fast image), and the 256-token prefill gained 0.4%
+  where 1-3% was predicted (its products' `A` gathers are a smaller share of the prefill than of H1).
+- **Why so little:** the host encodes only the plain single-request `READ`s it uploads (`DataMover::upload_form`);
+  a trace's lists and every record are not encoded (an encoded entry inside a trace fails its check by design,
+  `dm::encoded`), so on traced models the images differ only in B's own paths. Encoding gather records as per-tile
+  reads (99 cycles a tile against 181.6) is the only remaining lever in this direction; it is unbounded, prefill-only,
+  and needs a trace-scoped key (the plan's D2 notes).
 
 ## A gather row in one small loop (2026-11-26, card 0)
 
