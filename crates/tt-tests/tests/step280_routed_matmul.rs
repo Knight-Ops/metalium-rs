@@ -13,6 +13,11 @@
 //! - For FP32, BF16, BFP8 and BFP4 weights, interleaved and laid by column (the decode layout), at
 //!   HiFi4 and LoFi (`Fidelity::Lo`); the ids from rows 0, 5 and 17 of an ids tensor (its face-row offsets).
 //!
+//! - **Several in one op** (`Session::matmul_routed_many`, 2026-11-27: a layer's `gate` and `up`, `A`
+//!   packed once, one launch, one result with the products side by side): each product's columns
+//!   (and a `cols_view` of them) its own routed product's, bit for bit, in both modes and every
+//!   format above; matrices of different shapes or formats refused.
+//!
 //! Negative control: an id at the weight's block count, or a negative one, stops the mover with
 //! `DOMAIN` (code 11) before it reads.
 
@@ -248,6 +253,110 @@ fn a_routed_product_s_row_blocks_are_the_dense_product_with_zeros_elsewhere() {
     });
 }
 
+/// Two routed products of one row in one op, each its own product's: `[1, 96] @ [96, 8 blocks of 2
+/// tiles]` (columns) and `[1, 3 blocks] @ [8 blocks of 4 tiles, 256]` (rows), two weights of a
+/// format each.
+#[test]
+fn routed_products_in_one_op_are_each_their_own() {
+    with_session(|s| {
+        let chosen = vec![vec![1u32, 4, 7], vec![0, 2, 3], vec![5, 6, 7]];
+        let di = ids(s, &chosen);
+        for (mode, [kdim, n], block, k) in [
+            (Routed::Columns, [96usize, 8 * 2 * 32], 2usize, 3usize),
+            (Routed::Rows, [8 * 4 * 32, 256], 4, 3),
+        ] {
+            let alen = match mode {
+                Routed::Columns => kdim,
+                Routed::Rows => k * block * 32,
+            };
+            let a = s.upload(&values(5, alen), 1, alen).unwrap();
+            for (format, layout) in formats() {
+                let b0 = weight(s, 3, [kdim, n], format, layout);
+                let b1 = weight(s, 4, [kdim, n], format, layout);
+                for fidelity in [Fidelity::HiFi4, Fidelity::Lo] {
+                    for row in [0usize, 17] {
+                        let what = format!("{mode:?} {format:?} {layout:?} {fidelity:?} row {row}");
+                        let one = |s: &mut Session<_>, b: &DramTensor| {
+                            let c = s
+                                .matmul_routed(
+                                    &a,
+                                    b,
+                                    &di,
+                                    [row, k],
+                                    block,
+                                    mode,
+                                    fidelity,
+                                    Elem::F32,
+                                )
+                                .unwrap();
+                            let v = s.download(&c).unwrap();
+                            s.free(c).unwrap();
+                            v
+                        };
+                        let want = [one(s, &b0), one(s, &b1)];
+                        let both = s
+                            .matmul_routed_many(
+                                &a,
+                                &[&b0, &b1],
+                                &di,
+                                [row, k],
+                                block,
+                                mode,
+                                fidelity,
+                                Elem::F32,
+                            )
+                            .unwrap();
+                        let n = want[0].len();
+                        assert_eq!([both.rows, both.cols], [1, 2 * n], "{what}");
+                        let got = s.download(&both).unwrap();
+                        for j in 0..2 {
+                            assert_eq!(
+                                bits(&got[j * n..(j + 1) * n]),
+                                bits(&want[j]),
+                                "{what}: product {j}"
+                            );
+                            // Its columns as a view read as the product alone.
+                            let v = both.cols_view(j * n, n).unwrap();
+                            assert_eq!(
+                                bits(&s.download(&v).unwrap()),
+                                bits(&want[j]),
+                                "{what}: view {j}"
+                            );
+                        }
+                        s.free(both).unwrap();
+                    }
+                }
+                s.free(b0).unwrap();
+                s.free(b1).unwrap();
+            }
+            s.free(a).unwrap();
+        }
+        // Matrices of another shape or format in one op: refused before anything runs.
+        let a = s.upload(&values(5, 96), 1, 96).unwrap();
+        let b0 = weight(s, 3, [96, 8 * 64], TileFormat::BFP8, Layout::ByColumn);
+        let b1 = weight(s, 4, [96, 8 * 64], TileFormat::BFP4, Layout::ByColumn);
+        let b2 = weight(s, 5, [96, 4 * 64], TileFormat::BFP8, Layout::ByColumn);
+        for other in [&b1, &b2] {
+            let err = s
+                .matmul_routed_many(
+                    &a,
+                    &[&b0, other],
+                    &di,
+                    [0, 3],
+                    2,
+                    Routed::Columns,
+                    Fidelity::HiFi4,
+                    Elem::F32,
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("one shape and format"), "{err}");
+        }
+        for t in [a, b0, b1, b2, di] {
+            s.free(t).unwrap();
+        }
+    });
+}
+
 /// An id at the block count, or negative: `DOMAIN` before a read, on the mover's part of a routed
 /// product alone (`Session::probe_gather_indexed`: the product's kernel would wait for the reads the
 /// refusal leaves out). A valid id first, in both modes, so the refusal is the id's.
@@ -278,4 +387,45 @@ fn an_id_outside_the_weight_s_blocks_is_domain() {
             );
         });
     }
+}
+
+/// Through Burn: `burn_tt::matmul_routed_pair` hands out its one result's halves as views, each
+/// bit for bit `burn_tt::matmul_routed` of its matrix, and an element-wise op reads both views
+/// as it reads the two products (`[1, 64] @ [64, 6 blocks of 2 tiles]`, F32 weights).
+#[test]
+fn the_pair_through_burn_is_the_two_products() {
+    use burn::tensor::{Int, Tensor, TensorData};
+    use burn_tt::TtBackend;
+    tt_tests::burn_device::with_device(tt_tests::burn_device::Config::default(), |d| {
+        let (kdim, block, experts, k) = (64usize, 2usize, 6usize, 3usize);
+        let n = experts * block * 32;
+        let f = |seed: u64, r: usize, c: usize| {
+            Tensor::<TtBackend, 2>::from_data(TensorData::new(values(seed, r * c), [r, c]), &d)
+                .to_device(&d)
+        };
+        let a = f(5, 1, kdim);
+        let (b0, b1) = (f(3, kdim, n), f(4, kdim, n));
+        let ids = Tensor::<TtBackend, 2, Int>::from_data(
+            TensorData::new(vec![0i32, 2, 5, 1, 3, 4], [2, k]),
+            &d,
+        )
+        .add_scalar(0);
+        let data = |t: Tensor<TtBackend, 2>| bits(&t.into_data().to_vec::<f32>().unwrap());
+        for row in [0usize, 1] {
+            let one = |b: &Tensor<TtBackend, 2>| {
+                burn_tt::matmul_routed(&a, b, &ids, [row, k], block, Routed::Columns).unwrap()
+            };
+            let (w0, w1) = (one(&b0), one(&b1));
+            let [g, u] =
+                burn_tt::matmul_routed_pair(&a, [&b0, &b1], &ids, [row, k], block, Routed::Columns)
+                    .expect("the pair");
+            assert_eq!(data(g.clone()), data(w0.clone()), "row {row}: the first");
+            assert_eq!(data(u.clone()), data(w1.clone()), "row {row}: the second");
+            assert_eq!(
+                data(g * u),
+                data(w0 * w1),
+                "row {row}: read by an element-wise op"
+            );
+        }
+    });
 }

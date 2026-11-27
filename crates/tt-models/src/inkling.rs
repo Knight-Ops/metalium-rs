@@ -1149,7 +1149,8 @@ pub fn moe_experts<B: Backend>(
 /// [`moe_experts`]' routed form on the card, or `None` where the card does not take it: for each
 /// token its routed experts' blocks (`routing`'s ids, found once by [`route`]) of `chunk`'s whole
 /// matrices read by
-/// routed products (`burn_tt::matmul_routed`): `gate` and `up` `[1, k ff]`, the activation, each
+/// routed products (`burn_tt::matmul_routed_pair`, `burn_tt::matmul_routed`): `gate` and `up`
+/// `[1, k ff]` in one op, the activation, each
 /// expert's block scaled by its weight, `down` over the `k` blocks in ascending expert order. The
 /// dense form's operations on the chosen experts' columns, so the same bits: its unchosen columns
 /// are computed apart and weighted zero, and their zero rows of `down` add exact zeros to the same
@@ -1177,8 +1178,15 @@ fn routed_experts<B: Backend>(
             } else {
                 x.clone().narrow(0, i, 1)
             };
-            let g = burn_tt::matmul_routed(&xi, &gate, ids, [i, k], block, Routed::Columns)?;
-            let u = burn_tt::matmul_routed(&xi, &up, ids, [i, k], block, Routed::Columns)?;
+            // `gate` and `up` as one op: `x`'s row packed once, one launch, each result its own.
+            let [g, u] = burn_tt::matmul_routed_pair(
+                &xi,
+                [&gate, &up],
+                ids,
+                [i, k],
+                block,
+                Routed::Columns,
+            )?;
             let wi = picked.clone().narrow(0, i, 1);
             let scaled = act(g, u).reshape([1, k, ff]) * wi.reshape([1, k, 1]).expand([1, k, ff]);
             burn_tt::matmul_routed(

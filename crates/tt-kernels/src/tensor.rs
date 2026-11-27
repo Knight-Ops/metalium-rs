@@ -1113,6 +1113,39 @@ impl DramTensor {
         Ok(v)
     }
 
+    /// Columns `[first_col, first_col + cols)` of a tensor of one tile row (at most 32 rows), as a
+    /// view of the same slots: its tiles are a run of the parent's, nothing is copied. `first_col`
+    /// must start a tile column and the view end at one or at this tensor's last column. Freeing
+    /// the view frees nothing; the caller keeps this tensor alive meanwhile.
+    pub fn cols_view(&self, first_col: usize, cols: usize) -> Result<Self> {
+        let end = first_col + cols;
+        if self.rows > 32
+            || first_col % 32 != 0
+            || (end % 32 != 0 && end != self.cols)
+            || end > self.cols
+            || cols == 0
+        {
+            return Err(TensorError::Shape(format!(
+                "columns {first_col}..{end} of [{}, {}] are not whole tile columns of one tile row",
+                self.rows, self.cols
+            )));
+        }
+        let v = DramTensor {
+            rows: self.rows,
+            cols,
+            elem: self.elem,
+            placement: Placement {
+                tiles: cols.div_ceil(32),
+                first: self.placement.first + first_col / 32,
+                owned: false,
+                ..self.placement.clone()
+            },
+            pad: self.pad.clone(),
+        };
+        v.set_pad(self.pad());
+        Ok(v)
+    }
+
     /// Tile `k`'s slot, in tile order (row-major over the grid).
     pub fn slot(&self, k: usize) -> DramRange {
         self.placement.slot(k)
@@ -2831,7 +2864,8 @@ pub enum Routed {
 /// each `GATHER` then a [`record::GATHER_INDEXED`] of its block's index, so the card reads the
 /// chosen blocks; each job first reads the index's tile into `idx_slot`, a tile slot no layout of
 /// the job uses (the caller keeps it out of the arena). Each output tile's `K` chain is the plain
-/// product's over the chosen blocks: ascending, through FP32 partials.
+/// product's over the chosen blocks: ascending, through FP32 partials. The result is a new
+/// tensor, or `into` (a `[1, n]` view of a larger one: [`DramTensor::cols_view`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn matmul_routed(
     alloc: &mut DramAlloc,
@@ -2847,6 +2881,7 @@ pub(crate) fn matmul_routed(
     units: usize,
     idx_slot: u64,
     out: matmul::Out,
+    into: Option<&DramTensor>,
 ) -> Result<Work> {
     use crate::tile_op::matmul::{Schedule, Side};
     let edge = |packed: Option<TileFormat>| packed.map_or(Elem::F32, Elem::Packed);
@@ -2957,7 +2992,17 @@ pub(crate) fn matmul_routed(
         schedule,
         out,
     )?;
-    let c = DramTensor::alloc_elem(alloc, 1, n, crate::tile_op::matmul::result_elem(out))?;
+    let elem = crate::tile_op::matmul::result_elem(out);
+    let c = match into {
+        Some(t) if [t.rows, t.cols] == [1, n] && t.elem == elem => t.clone(),
+        Some(t) => {
+            return refuse(format!(
+                "a result of [1, {n}] {elem:?} into [{}, {}] {:?}",
+                t.rows, t.cols, t.elem
+            ))
+        }
+        None => DramTensor::alloc_elem(alloc, 1, n, elem)?,
+    };
     op.results[0].layout = crate::tile_op::Layout::Tiles(c.tensor_ref());
     let jobs = op
         .jobs_from(units, Overlap::Off, 0)
@@ -2965,7 +3010,9 @@ pub(crate) fn matmul_routed(
     match jobs {
         Ok(jobs) => Ok(Work { out: c, jobs }),
         Err(e) => {
-            alloc.free(&c.placement);
+            if into.is_none() {
+                alloc.free(&c.placement);
+            }
             Err(e)
         }
     }

@@ -497,6 +497,31 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// Routed products of `a` against several matrices as one op with one result, side by side
+    /// (`tt_kernels::session::Session::matmul_routed_many`), at `fidelity` or the engine's own.
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_routed_many(
+        &mut self,
+        _a: BufferId,
+        _bs: &[BufferId],
+        _ids: BufferId,
+        _row_k: [usize; 2],
+        _block: usize,
+        _mode: tt_kernels::tensor::Routed,
+        _fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// Columns `[first, first + cols)` of `a`, a tensor of one tile row, as a view: no copy
+    /// (`DramTensor::cols_view`).
+    fn slice_cols(
+        &mut self,
+        _a: BufferId,
+        _first: usize,
+        _cols: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// Rows `[first, first + rows)` of `a` as a view: no copy. The caller
     /// keeps `a` alive while the view is.
     fn slice_rows(
@@ -2174,6 +2199,40 @@ impl DramBuffers {
         Ok(self.insert(c))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_routed_many<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        bs: &[BufferId],
+        ids: BufferId,
+        row_k: [usize; 2],
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Fidelity,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (ta, ti) = (self.get(a)?.clone(), self.get(ids)?.clone());
+        let tbs = bs
+            .iter()
+            .map(|&b| self.get(b).cloned())
+            .collect::<Result<Vec<_>, _>>()?;
+        let refs: Vec<&tt_kernels::tensor::DramTensor> = tbs.iter().collect();
+        let c = s
+            .matmul_routed_many(&ta, &refs, &ti, row_k, block, mode, fidelity, Elem::F32)
+            .map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    pub fn slice_cols(
+        &mut self,
+        a: BufferId,
+        first: usize,
+        cols: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let v = self.get(a)?.cols_view(first, cols).map_err(TtError::from)?;
+        Ok(self.insert(v))
+    }
+
     pub fn scan<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -3686,6 +3745,66 @@ pub(crate) fn matmul_routed(
     )
 }
 
+/// Routed products of `a` against `bs` as one op on the device, without waiting
+/// (`Engine::matmul_routed_many`): `[1, n bs.len()]`, each product's `[1, n]` as
+/// [`matmul_routed`]'s, side by side.
+pub(crate) fn matmul_routed_many(
+    device: TtDevice,
+    a: BufferId,
+    bs: Vec<BufferId>,
+    ids: BufferId,
+    [row, k]: [usize; 2],
+    block: usize,
+    mode: tt_kernels::tensor::Routed,
+) -> (BufferId, [usize; 2]) {
+    let n = match mode {
+        tt_kernels::tensor::Routed::Columns => k * block * 32,
+        tt_kernels::tensor::Routed::Rows => dims_of(bs[0])[1],
+    };
+    let count = bs.len();
+    submit(
+        "matmul_routed",
+        device,
+        [1, n * count],
+        move || format!("{count} routed matmuls ({mode:?}) in one op"),
+        {
+            let fidelity = crate::matmul_mode::fidelity_override();
+            move |engine, i| {
+                let bs = bs
+                    .iter()
+                    .map(|&b| i.get(b))
+                    .collect::<Result<Vec<_>, _>>()?;
+                engine.matmul_routed_many(
+                    i.get(a)?,
+                    &bs,
+                    i.get(ids)?,
+                    [row, k],
+                    block,
+                    mode,
+                    fidelity,
+                )
+            }
+        },
+    )
+}
+
+/// Columns `[first, first + cols)` of `a` (one tile row) as a view, without waiting.
+pub(crate) fn slice_cols(
+    device: TtDevice,
+    a: BufferId,
+    first: usize,
+    cols: usize,
+) -> (BufferId, [usize; 2]) {
+    let [r, _] = dims_of(a);
+    submit(
+        "slice_cols",
+        device,
+        [r, cols],
+        move || format!("column view {first}..{}", first + cols),
+        move |engine, ids| engine.slice_cols(ids.get(a)?, first, cols),
+    )
+}
+
 /// `softmax(scale x, masked)` over each row of `x` on the device, without waiting
 /// (`Session::softmax_rows`).
 pub(crate) fn softmax_rows(
@@ -4549,6 +4668,29 @@ impl Engine for KmdEngine {
         let f = fidelity.unwrap_or(self.fidelity);
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.matmul_routed(&mut self.session, a, b, ids, row_k, block, mode, f)
+    }
+    fn matmul_routed_many(
+        &mut self,
+        a: BufferId,
+        bs: &[BufferId],
+        ids: BufferId,
+        row_k: [usize; 2],
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.matmul_routed_many(&mut self.session, a, bs, ids, row_k, block, mode, f)
+    }
+    fn slice_cols(
+        &mut self,
+        a: BufferId,
+        first: usize,
+        cols: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.slice_cols(a, first, cols)
     }
     fn scan(
         &mut self,
@@ -5673,6 +5815,38 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
             mode,
             f,
         )
+    }
+    fn matmul_routed_many(
+        &mut self,
+        a: BufferId,
+        bs: &[BufferId],
+        ids: BufferId,
+        row_k: [usize; 2],
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = &mut self.buffers;
+        bufs.matmul_routed_many(
+            self.fabric.chips[0].session(),
+            a,
+            bs,
+            ids,
+            row_k,
+            block,
+            mode,
+            f,
+        )
+    }
+    fn slice_cols(
+        &mut self,
+        a: BufferId,
+        first: usize,
+        cols: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.slice_cols(a, first, cols)
     }
     fn scan(
         &mut self,
