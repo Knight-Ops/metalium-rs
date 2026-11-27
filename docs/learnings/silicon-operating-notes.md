@@ -1692,6 +1692,28 @@ the arena it plans in (`l1::arena`) only through the choices sized from it, and 
   run recorded the packed layout's need (684,352), not the probe's (938,112). `plan_in` now notes its floor on every
   call, without its probes (`matmul::plan_floor`).
 
+## At `K` = 2304 a region at `DATA`'s top leaves no room; the trace arena does (2026-11-27, card 1)
+
+`docs/plans/residency-region.md`. Inkling 2 Mini (hidden 2304, `kt` = 72):
+- **Its `K`-whole products leave 10,624 bytes,** not the 1.7B's 110,464: a block of 2 columns stands while the arena
+  ends at or above `DATA.base + 4160 ((kt + 1)(nc + 1) - 1)` = 1,037,952 (the probe charges `A` unpacked; the kernel runs
+  it packed, ~751 KB). Their pipelined plans' floor is `DATA.end` itself, and `pipelining_pays` notes both stagings'
+  floors, so 768 captured products need the whole arena. The embedding cast's and the head's soft cap's chunks are
+  sized from the arena too (1,152 and 51,072 bytes short). `residency::cap` is 0.
+- **A region at `DATA`'s top narrows them** (`TT_RESIDENCY_REGION`): 16 KiB 144.92 ms, 32 KiB 142.95, 64 KiB 140.08,
+  96 KiB 139.56, against 143.12 with none: past 32 KiB the residents outweigh the narrower blocks.
+- **The trace arena (P3) puts the region above `DATA`** and narrows nothing: 139.0 ms, ABBA against 143.1. On by
+  default since this note.
+
+## A profiled run is the ops between two barriers, classed by its first op (2026-11-27, card 1)
+
+The profile mode stamps what runs between barriers: where barrier pruning (`barriers.rs`) drops a barrier, the ops on
+either side are one entry, labelled with their labels joined by ` + ` (`float_matmul + float_tanh + float_matmul + ...`).
+A table that classes an entry by its first label moves the joined ops' time into that class. Residency's dropped writes
+remove dependencies, so barriers go and runs regroup: on Inkling the products' classes gained 6.3 ms and the activation
+chain's lost 7.9 with residency on, while a product alone took what it took (24.0 against 24.4 us a run, a routed one
+67.9 against 67.7). Compare a change by the runs whose grouping held, or by the step's total.
+
 ## Trace sections: 64-byte alignment, not 32 (2026-10-15, ttsim and cards 0 and 1)
 
 - **What the code checks:** a `PAIR_CALL` entry's decode checks only that each section's offset is a multiple of

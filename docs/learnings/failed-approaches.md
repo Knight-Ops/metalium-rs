@@ -63,7 +63,7 @@ How to add a row:
 | Approach | Result | Why dropped | Retry only if | Evidence |
 |---|---|---|---|---|
 | K-chain handoff between two units (`TT_STREAM_HANDOFF`) | 16.88 -> 17.07 ms | GDDR aggregate-bound. Retired in F4a.3 | No | PL [K chain handed](performance-log.md#a-columns-k-chain-handed-between-two-units-2026-10-22-card-0) |
-| A second job's `B` in a second ring (`TT_PREFETCH_SECOND`, R2) and the trace arena (P1-P3) | 17.18 against 16.77 ms; arena unchanged at 16.78 | Room for `B` does not bind. Retired | No | PL [room for a second job's B](performance-log.md#room-for-a-second-jobs-b-the-trace-arena-and-second-jobs-2026-10-23-card-0) |
+| A second job's `B` in a second ring (`TT_PREFETCH_SECOND`, R2) and the trace arena (P1-P3) | 17.18 against 16.77 ms; arena unchanged at 16.78 | Room for `B` does not bind. The second ring retired. **The trace arena revived 2026-11-27 as the default** for the residency region it moves above `DATA`: Inkling 2 Mini, whose products reach `DATA`'s top, kept no region without it (143.1 -> 139.0 ms) | Second ring: no. Trace arena: done | PL [room for a second job's B](performance-log.md#room-for-a-second-jobs-b-the-trace-arena-and-second-jobs-2026-10-23-card-0); [residency-region.md](../plans/residency-region.md) |
 | Idle units' lists moved early (F4a.2 first form) and pumped early (`TT_IDLE_AHEAD_EARLY`) | 0.6 ms, then 0.24 / 0.17 ms slower | Reverted, then opt-in. Delete the knob | No | PL [F4a.1-F4a.3](performance-log.md#f4a1-f4a3-the-idle-lists-pumped-edge-credits-and-the-three-schedules-2026-10-30-card-1) |
 | H4 / X6, edge credits replacing barriers (`TT_EDGE_CREDITS`) | +0.03 / +0.06 ms on the 1.7B; Qwen3.5 prefill 1.4% faster | H4's kill fired (< 0.3 ms) | **(revisit)** for batched decode and prefill, where barrier skew across 110+ units grows with work per op | PL [F4a.1-F4a.3](performance-log.md#f4a1-f4a3-the-idle-lists-pumped-edge-credits-and-the-three-schedules-2026-10-30-card-1), [edge credits on Qwen3.5](performance-log.md#the-merged-tree-and-edge-credits-on-qwen35-2026-10-31-card-1) |
 | H5, spatial pipelining (F6.4) | Step 0.17-0.23 ms slower | Reads beside the slowest units slow them | No, at batch 1 | DC §13 H5; PL [F6.0](performance-log.md#f60-register-fusion-and-spatial-pipelining-bounded-on-the-card-2026-10-31-card-1) |
@@ -155,7 +155,6 @@ with its code path ([tt-metal-parity.md](../plans/tt-metal-parity.md) W6, the su
 - `TT_BF16_PLANS`
 - `TT_IDLE_AHEAD_EARLY`
 - `TT_STREAM_HANDOFF` and `TT_PREFETCH_SECOND`, if any reader of them remains
-- `TT_TRACE_ARENA`
 - any `TT_PROBE_*` hook whose gate is gone
 
 Check each with `grep -rn` before deleting. `TT_EDGE_CREDITS` and `TT_OPERAND_REUSE=pull` stay until their revisits

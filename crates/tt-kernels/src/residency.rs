@@ -2714,6 +2714,11 @@ mod tests {
         for path in paths {
             let f = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
             let (g, budget, rows) = Graph::read_text(f).unwrap();
+            // What a region of another size would plan (`TT_RESIDENCY_BUDGET=<bytes>`): the graph's
+            // ops as recorded, so its layouts as they were at the recorded budget.
+            let budget = std::env::var("TT_RESIDENCY_BUDGET")
+                .ok()
+                .map_or(budget, |b| b.parse().unwrap());
             let t0 = std::time::Instant::now();
             let plan = if std::env::var_os("TT_RESIDENCY_REFERENCE").is_some() {
                 Plan::make_rows_reference(&g, budget, rows, |_, u| u.plain)

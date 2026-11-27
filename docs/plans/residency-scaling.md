@@ -121,8 +121,9 @@ products' layouts need the whole arena (`l1_need` = `DATA.end`, `matmul gather`,
 `matmul::plan_floor` probes it), and the region takes only what is left above every op's need
 ([planned-l1-residency.md](../completed-plans/planned-l1-residency.md) 2h). What the planned capture gains is its
 **dropped writes**: 2,502 of the step's 14,650 tensors (3,458 of the chunk's 30,723) are made and never read, every write a
-plain move, and are written nowhere (2g): 99 ops fewer, the elementwise chains faster. The products are slower (+6.3 ms)
-and that is not explained here. Net: 3.4 ms shorter on the card, 3.1 host-timed, so the default is on; holding this
+plain move, and are written nowhere (2g): 99 ops fewer, the elementwise chains faster. The products' classes gain 6.3 ms,
+which is the profile's grouping, not the products: the elementwise ops join the runs of the products before them
+([residency-region.md](residency-region.md) 1b). Net: 3.4 ms shorter on the card, 3.1 host-timed, so the default is on; holding this
 model's intermediates in L1 needs a region its widest products leave room for (roadmap; what residency plans is
 outside this plan).
 

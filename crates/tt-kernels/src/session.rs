@@ -3068,7 +3068,9 @@ impl<T: Transport> Session<T> {
             plans: Default::default(),
             captures: 0,
             l1_writes: Default::default(),
-            trace_arena: std::env::var("TT_TRACE_ARENA").is_ok_and(|v| v == "1"),
+            // A capture's region above `DATA`, on unless `TT_TRACE_ARENA=0`
+            // (`docs/plans/residency-region.md`).
+            trace_arena: std::env::var("TT_TRACE_ARENA").map_or(true, |v| v != "0"),
             ttinsn: std::env::var("TT_TTINSN").map_or(true, |v| v != "0"),
             mover_arena: tt_isa::l1::DATA,
             pending_shape: 0,
@@ -10991,10 +10993,13 @@ impl<T: Transport> Session<T> {
 
     /// Whether a capture plans into the trace arena (`tt_isa::l1::TRACE_ARENA`: `DATA`, the 88 KiB
     /// the mailboxes left and the program slots, which a trace's kernels never run from;
-    /// `TT_TRACE_ARENA=1` at open; `docs/completed-plans/decode-to-bandwidth.md` Phase 8, P3). On, a capture
-    /// keeps its persistent region at the top of the trace arena, above `DATA`, and its products'
-    /// `B` rings reach up to it; every other layout plans in `DATA` as outside a capture, so the
-    /// bits are the same. Cached residency plans are dropped: they hold each op's layout.
+    /// `docs/completed-plans/decode-to-bandwidth.md` Phase 8, P3): on by default, `TT_TRACE_ARENA=0` at open
+    /// turns it off. On, a capture keeps its persistent region at the top of the trace arena, above
+    /// `DATA`, and its products' `B` rings reach up to it; every other layout plans in `DATA` as
+    /// outside a capture, so the bits are the same and the region narrows no op. Off, the region
+    /// is at `DATA`'s top and takes no more than leaves every op's layout (`crate::residency::cap`):
+    /// a model whose products' blocks reach `DATA`'s top (Inkling 2 Mini, `K` = 2304) keeps none
+    /// (`docs/plans/residency-region.md`). Cached residency plans are dropped: they hold each op's layout.
     pub fn set_trace_arena(&mut self, on: bool) {
         self.trace_arena = on;
         self.plans.clear();

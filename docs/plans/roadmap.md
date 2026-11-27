@@ -259,8 +259,9 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 - [ ] **Inkling 2 Mini** ([inkling-2-mini.md](inkling-2-mini.md)), a parallel lane on card 1: a looped
   mixture-of-experts decoder (24 layers, the middle 12 three times; 128 experts, top 8; NVFP4/MXFP8
   experts). Correct on burn-flex (identical top-10, logits within 2e-5 of HuggingFace) and on the card,
-  traced: **143.2 ms a step** at batch 1 with the routed MoE (the experts chosen on the card and read
-  alone, bit for bit the dense form) and L1 residency (146.2 without), BFP4 experts, from 312 with every
+  traced: **139.0 ms a step** at batch 1 with the routed MoE (the experts chosen on the card and read
+  alone, bit for bit the dense form) and L1 residency in a 96 KiB region above `DATA` (143.1 with no region, 2026-11-27,
+  [residency-region.md](residency-region.md); 146.2 without residency), BFP4 experts, from 312 with every
   expert computed (2026-11-26,
   card 1, [log](../learnings/performance-log.md#inkling-2-mini-routed-the-experts-chosen-on-the-card-read-alone-2026-11-26-card-1)).
   Next, by measured worth (the step on the card: 158.6 ms, 5,529 ops):
@@ -297,10 +298,14 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 - [x] ~~**Planned residency's planner on large captures**~~ ([residency-scaling.md](residency-scaling.md), 2026-11-26):
   the same plans, from minutes to under a second a capture; Qwen3.5-4B's trace build 905 -> 140 s (767 s of it was
   the planner).
-- [ ] **Inkling 2 Mini's residency region is 0 bytes** ([residency-scaling.md](residency-scaling.md), 2026-11-26): some
-  products' layouts need the whole arena (`l1_need` = `DATA.end`, `matmul::plan_floor`'s widest block), so the plan holds
-  nothing resident; its captures gain only the dropped writes (3.1 ms). A region needs those products' floor below
-  the arena's end (their block chosen against a smaller arena), measured against what they lose.
+- [x] ~~**Inkling 2 Mini's residency region is 0 bytes**~~ ([residency-region.md](residency-region.md), 2026-11-27):
+  its `K` = 2304 products leave 10,624 bytes of `DATA` and the arena-sized choices less; the trace arena (P3), now on by
+  default, keeps the region above `DATA`: 96 KiB, nothing narrowed, 143.1 -> **139.0 ms** a step.
+- [ ] **Choices sized from the arena by their probe, not their layout** (found 2026-11-27,
+  [residency-region.md](residency-region.md) 1a): a `K`-whole product's block is the widest whose probe (`A` unpacked)
+  fits, where the kernel runs `A` packed (`K` = 2304: 1,037,952 against ~751 KB), and `pipelining_pays` notes both
+  stagings' floors. With the region above `DATA` this binds nothing for residency; it still sizes blocks by greed
+  (2h-i: Qwen2.5-1.5B's `gate|up` faster narrowed). Measure a width chosen by time.
 - [ ] **Burn's `scatter` of a few indices composes one op an index on the card** (an Inkling router's 8 weights
   into `[1, 128]`: ~8 ops and ~1 ms a call, ~45 ms of a 212 ms step; found 2026-11-26): a native
   `float_scatter_add` for a row of indices.
