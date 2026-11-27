@@ -305,7 +305,8 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
   narrowed, 143.1 -> **139.0 ms** a step; the 1.7B and Qwen3.5-4B, with room, unchanged.
 - [ ] **Inkling 2 Mini's decode step, its four measured gaps** ([inkling-speed.md](inkling-speed.md), 2026-11-27):
   the router (done: 139.0 -> **122.5 ms**, the ids found once, a gather of `k` indices a row one op), the routed
-  products' fixed costs, fused attention, fusers.
+  products (dropped: bound by their units' BFP4 compute; `gate`+`up` as one op, -1.0 ms, waits on planned residency
+  handling two products' jobs in one op), fused attention, fusers.
 - [ ] **Choices sized from the arena by their probe, not their layout** (found 2026-11-27,
   [residency-region.md](residency-region.md) 1a): a `K`-whole product's block is the widest whose probe (`A` unpacked)
   fits, where the kernel runs `A` packed (`K` = 2304: 1,037,952 against ~751 KB), and `pipelining_pays` notes both

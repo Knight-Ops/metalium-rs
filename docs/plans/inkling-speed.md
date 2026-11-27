@@ -106,6 +106,66 @@ the logits (4.4 ms, 1d) and the top-k with the normalisation (~3.2 ms).
   `tt-models`.
 - [x] Static: fmt, clippy (default and `tt-tests/silicon`), the silicon `--no-run` build, both ship checks.
 
+## Phase 2: the routed products
+
+### 2a. Why ~250 GB/s (`1795799810`, ops; `1795802009`, every entry, `TT_PROFILE_DETAIL=full`)
+
+A visit's routed products (step entries 152-165, after phase 1), each on unit 0:
+
+| Op | Units | us | barrier | kernels | control | data | B read |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| `x` packed as a row (for `gate`) | 72 | ~10 | | | | | |
+| `gate` `[1, 2304] @ 8 x [2304, 1152]` | 96 | 52.3 | 17.7 | 3.3 | 11.2 | 21.6 | 13.3 MB |
+| `x` packed again (for `up`) | 72 | 5.5 | | | | | |
+| `up` | 96 | 51.9 | 15.2 | 3.3 | 10.2 | 25.2 | 13.3 MB |
+| the activation packed as a row (for `down`) | 96 | 8.6 | | | | | |
+| `down` `[1, 9216] @ 8 x [1152, 2304]` | 72 | 68.8 | 16.2 | 2.3 | 9.2 | 40.5 | 13.3 MB |
+| **a visit** | | **~197** (9.5 ms a step) | | | | | 39.8 MB |
+
+The bytes at the card's ~470 GB/s are ~85 us a visit (4.1 ms a step). Where the rest goes, by entry on unit 0
+(`gate`): its two indexed gathers 11.0 us (its 124 KB at ~11 GB/s), waiting for the kernel to free slots 9.6 us and
+for its output 7.4 us, the kernel wait 3.3 us, then **17.1 us at the barrier** for the slowest unit. Across units a
+routed op's work runs ~20 (fastest) to ~33 us (slowest); the math role on the slowest pushes for ~25 us of it at ~185
+cycles a word (it waits on the engine). So a unit is bound by its own unpack and matrix work (~5 GB/s of BFP4 a unit),
+not its reads, and each op pays its fixed costs (a pack, the launch, the barrier's wait for the slowest unit) once:
+three ops and three packs a visit, `x` packed twice. The units: 96 for `gate`/`up`, the BF16 thin-stream count
+(`THIN_STREAM_UNITS_BF16`, swept on the 1.7B's BF16 weights, where reads bind), and 72 for `down` (one output column
+tile a unit: its `K` chain is one unit's).
+
+### 2b. `gate` and `up` as one op: -1.0 ms, blocked by planned residency
+
+- [x] Built (`c4ba976`, reverted in `da70208`): `Session::matmul_routed_many` (`x`'s row packed once, each product's
+  jobs planned as its own for the same units into its columns of one result, `DramTensor::cols_view`; every job
+  queued in one op: one launch, one barrier), `burn_tt::matmul_routed_pair` (two column views of that result; a
+  custom op, no Burn method), Inkling's `gate` and `up` through it. Gate `step280` (ttsim and card 1, `1795803465`):
+  each product's columns its own routed product's, bit for bit, columns and rows, FP32 / BF16 / BFP8 / BFP4, by
+  column and interleaved, HiFi4 and Lo; through Burn the views read by an element-wise op as the products are;
+  matrices of another shape or format refused; watched failing (every product planned from the first matrix).
+- [x] **Measured: 122.50 -> 121.47 ms** a step (`1795804142`, the same tokens; one run, two outputs: the one-result
+  form's bench did not run).
+- [x] **Not kept:** with planned residency on, the toy model's trace reads stale data: `step278_inkling::the_toy_
+  model_traces_as_it_runs_eagerly` fails nondeterministically (logits off by up to 2.19 against a largest of 1.56,
+  `1795803465`, `1795804870`; a prompt that failed in one run passed in the next), with two outputs and with one, and
+  passes with `TT_RESIDENCY=0` (`1795804060`). Two products' jobs in one op have no barrier between them; the
+  residency plan's L1 placement and barrier pruning assume what that breaks. Residency is outside this goal's scope:
+  **an open question for the owner** (failed-approaches.md, "Decode: weight layout, deal and placement").
+
+### 2c. More units: refuted
+
+- [x] `TT_THIN_STREAM_UNITS_BF16=120` with the pair: **123.45 ms** against 121.47 at 96 (`1795803499`,
+  `1795804142`): every BF16/BFP product of the step on 120 units, the projections slower. For the routed products
+  the count cannot help by arithmetic: `gate`/`up` are 288 output column tiles (3 a unit at 96; at 120 the slowest
+  still takes 3), `down` 72 (a column a unit: its `K` chain is one unit's, and splitting it changes its order).
+
+### 2d. Phase 2 against its target
+
+**Dropped** at 122.5 ms. The target, within 10% of the card's read rate for the routed bytes (~94 us a visit), is out
+of reach bit for bit: a unit's BFP4 unpack and matrix work (~5 GB/s a unit; `gate` ~25 us at 3 columns of 72 tiles)
+and `down`'s 72-unit limit put the products' own floor near ~90 us a visit before any fixed cost, and the one lever
+that removed fixed costs (2b, -1.0 ms) waits on residency. Of the estimate ("~247 GB/s, half the card's rate"): the
+products read at ~550 GB/s while they read; the half is fixed costs (the barrier's wait for the slowest unit, the
+launch, three packs) and per-unit compute.
+
 ## Conformance: burn-tt routing changes not yet run through `cargo xtask conformance`
 
 | Phase | Change | Burn methods reached |

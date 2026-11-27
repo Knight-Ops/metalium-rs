@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: the routed products measured](#inkling-2-mini-the-routed-products-measured-2026-11-27-card-1) | 2026-11-27 | the routed products bound by their units' BFP4 compute and their ops' fixed costs; `gate`+`up` as one op -1.0 ms but blocked by planned residency; 120 units slower; phase dropped at 122.5 ms; card 1 |
 | [Inkling 2 Mini: the router found once](#inkling-2-mini-the-router-found-once-2026-11-27-card-1) | 2026-11-27 | the ids found once a visit, handed to the routed experts, no `k`-th threshold; a gather of 8 indices a row one op: **122.5 ms** a step against 139.0 (-16.5 ms, the same tokens); the router 25.9 -> ~8.7 ms; card 1 |
 | [Inkling 2 Mini: a residency region above `DATA`](#inkling-2-mini-a-residency-region-above-data-2026-11-27-card-1) | 2026-11-27 | `DATA`'s top has no room at `K` = 2304, so the region goes above it (the trace arena): **139.0 ms** a step against 143.1; the 1.7B and Qwen3.5-4B unchanged |
 | [Residency's planner scaled; Inkling with residency](#residencys-planner-scaled-and-inkling-2-mini-with-residency-2026-11-26-card-1) | 2026-11-26 | the planner's plans unchanged, from minutes to under a second a capture; Qwen3.5-4B's trace build 905 -> 140 s; Inkling 2 Mini with residency **143.2 ms a step** (146.2 off, ABBA); card 1, `1795717959`, `1795719064`-`1795720545`, `1795720978` |
@@ -454,6 +455,19 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: the routed products measured (2026-11-27, card 1)
+
+[inkling-speed.md](../plans/inkling-speed.md) phase 2. Conditions as phase 1's.
+
+- **A visit's routed products** (after phase 1, `1795799810`): `gate` 52.3 us, `up` 51.9, `down` 68.8 (96, 96 and 72
+  units), three packs of their `A` ~24 us: ~197 us a visit, ~9.5 ms a step, for 39.8 MB (~85 us at 470 GB/s). Every
+  entry on unit 0 (`1795802009`): reads at the card's rate, then the kernel's wait and the barrier's for the slowest
+  unit; the math role pushing at ~185 cycles a word ([operating notes](silicon-operating-notes.md#a-routed-bfp4-product-is-bound-by-its-units-compute-and-its-ops-fixed-costs-2026-11-27-card-1)).
+- **`gate` and `up` as one op** (`x` packed once, one launch, one barrier): **121.47 ms** against 122.50
+  (`1795804142`), bit for bit by `step280`; not kept: planned residency reads stale data in the toy model's trace
+  (`1795803465`, `1795804870`; passes with residency off, `1795804060`). Reverted (`c4ba976`, `da70208`).
+- **120 units** for every BF16/BFP product (`TT_THIN_STREAM_UNITS_BF16`): 123.45 ms (`1795803499`), slower.
 
 ## Inkling 2 Mini: the router found once (2026-11-27, card 1)
 

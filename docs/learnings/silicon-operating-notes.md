@@ -1708,6 +1708,22 @@ the arena it plans in (`l1::arena`) only through the choices sized from it, and 
 - **A traced 1.7B's 128-token first token spreads 27.1-28.3 ms from process to process** with the programs a
   generation restores from GDDR (1.2-2.2 MB): compare prefill across several processes, not one.
 
+## A routed BFP4 product is bound by its units' compute and its op's fixed costs (2026-11-27, card 1)
+
+`docs/plans/inkling-speed.md` phase 2. Inkling 2 Mini's routed expert products (`[1, 2304] @ 8 x [2304, 1152]`,
+BFP4, 96 units, `TT_PROFILE_DETAIL=full`, `1795802009`):
+- **While they read, they read at the card's rate** (~550 GB/s of issued reads), but each takes ~52 us for 13.3 MB:
+  on unit 0 its two indexed gathers take 11 us, then it waits 9.6 us for the kernel to free slots and 7.4 us for its
+  output, then 17 us at the barrier for the slowest unit (units' work ~20 to ~33 us an op).
+- **The math role pushes at ~185 cycles a word** for ~25 us of a slowest unit's ~33: it waits on the engine. A unit
+  unpacks and multiplies ~5 GB/s of BFP4 weights; 96 such units are the card's read rate, so more units cannot help a
+  product whose columns they do not divide (288 column tiles: 3 a unit at 96, and still 3 on the slowest at 120).
+- **Two products' jobs in one op break planned residency.** With `gate`'s and `up`'s jobs queued as one op (no
+  barrier between them), the toy model's residency-planned trace read stale data (logits off by up to 2.19, the
+  failing prompt changing from run to run); with `TT_RESIDENCY=0` it matched its eager schedule. An op's jobs on a
+  unit are, to the plan, one op: what it places in L1 and the barriers it prunes assume the op's reads all precede
+  its writes. Keep such products separate ops until residency models them.
+
 ## A profiled run is the ops between two barriers, classed by its first op (2026-11-27, card 1)
 
 The profile mode stamps what runs between barriers: where barrier pruning (`barriers.rs`) drops a barrier, the ops on
