@@ -218,6 +218,82 @@ reads are a few KB, its time the fixed cost of its ~13 kernels, so a split adds 
 reason stands for this step; it is the same question for long contexts (the full-attention layers past 512
 positions, where this job also stops fitting L1 and attention falls back to the composition).
 
+## Phase 4: fusers
+
+### 4a. Does the traced step run under `Fusion<TtBackend>`? It did not; now it does
+
+The step ran on `TtBackend`: burn-fusion's chain fusers never saw it. Three custom ops (`burn_tt::top_k_ids`,
+`matmul_routed`, `attention_sinks`: no Burn method) had no `Tt` form; `burn_tt::fusion::custom` registers each as a
+custom operation in the fusion stream (its inputs read, its outputs made, the op run on the fused tensors' handles),
+so Inkling's step builds and traces on `Tt` as on `TtBackend`.
+
+- [x] Gates (card 1, `1795815861`): `step278_inkling::the_toy_model_traces_on_fusion_as_on_tt_backend` (the toy
+  traced on `Tt` the same tokens and logits as on `TtBackend`), `the_model_traced_on_fusion_agrees_with_transformers`
+  (top-1, top-5 and PCC identical to `1795711926`'s); `step281`'s fusion-stream test (the custom op among fused ops,
+  bit for bit); `step12_mnist`'s single-card tests 7/7 (`1795820146`).
+- [x] **Measured** (ABBA `Tt` / `TtBackend` in each run: `1795816965`, `1795817480`, `1795818516`, `1795819548`):
+  **101.6 ms** on `Tt` against 108.5 on `TtBackend`, the same 24 tokens. What fuses today, a capture: `tt_sigmoid`
+  2,352, `tt_mul_add` 672, `tt_add_rms_norm_scaled` 448.
+- [x] **Re-attributed** (profiles `1795814691` on `Tt`, 109.9 ms a replay, against `1795810421`, 116.6): the 6.8 ms
+  is not the fusers. It is one entry, the token's embedding: 7,342 us on `TtBackend`, 85 us on `Tt`. On `TtBackend`
+  the generated `embedding` dispatch widened a half-precision table to F32 on every call (`float_compute_input` of
+  the whole `[201024, 2304]` BF16 table: 955 MB read, 1.85 GB written), then selected the row; burn-fusion has no
+  embedding of its own and runs Burn's default (`float_select`), which moves the BF16 rows as they lie
+  (`SELECT_ROWS_BF16`). The fusers that ran are a wash: Burn's `softmax`, which reaches burn-fusion as its default five ops,
+  costs ~0.7 ms more than `TtBackend`'s own (`max_dim + sub + exp + sum_dim + div` against the streamed softmax).
+
+### 4a'. A half-precision embedding moves its rows (generic, `TtBackend`)
+
+- [x] `xtask/src/gen_burn.rs`: `embedding` joins the `storage` ops (a lookup moves rows; it computes nothing), so
+  `TtBackend` runs Burn's default `float_select` on the table as it is stored: a BF16 table's rows as they lie.
+  Regenerated (`gen-burn-ops --check`). Closes the roadmap's "A BF16 embedding table's lookup widens the whole table"
+  (2026-11-25). **A burn-tt routing change: needs `cargo xtask conformance`** (listed below).
+- [x] Gate `step171_select_rows::a_bf16_embedding_moves_its_rows_without_a_cast` (ttsim; card 1, `1795821646`):
+  Burn's `embedding` of a BF16 `[300, 96]` table runs one `select_rows`, no cast, a BF16 result bit for bit the
+  host's rows. Watched failing on the old dispatch (`the table was cast`).
+- [x] **101.0 ms on `TtBackend`** (ABBA B / A / A / B: 101.05 / 108.46 / 108.46 / 101.03; `1795824722`,
+  `1795825771`, `1795826838`, `1795827886`): **-7.4 ms**, the same tokens; 110.6 ms a replay on the card
+  (`1795828937`), the embedding 87 us.
+
+### 4b. An L2 clip, one op (a reduce/norm fuser)
+
+The step's QK-clips (`Inkling2LoopL2Clip`: `x min(t / (|x| + 1e-6), 1)`, `|x|` the L2 norm of a head's row) were nine
+ops each on `Tt` (`clamp_max` as Burn's default composes it, `greater_elem` and `mask_fill`: burn-fusion has no
+`clamp_max` of its own), 288 a step: 96 entries of ~57 us and 48 of
+~84 us (two clips with a product), ~9.5 ms (`1795814691`).
+
+- [x] `tt_kernels::sfpu::norm::Statistic::L2Clip { eps, scale, cap }`: the row statistic's kernel (`sfpu_rms`'s,
+  now `tensor::sfpu_row_statistic`) with the clip's factor as its finish: the sum of squares in the row statistic's
+  order, then `SQRT`, `ADD_SCALAR`, `RECIP`, `MUL_SCALAR`, `GT_S` and `MASK_FILL`'s programs (each the op's own body,
+  on the same values; `ops::greater_fill_in_place`). `Session::l2_clip_factor`, `burn_tt::float_l2_clip` (the factor,
+  then `float_mul`: the product stays the op it was).
+- [x] burn-fusion: `chain::L2_CLIP`, a `ChainFuser` pattern over `x * x`, a last-axis `sum_dim`, `sqrt`, `+ eps`,
+  `recip`, `* t`, `greater_elem(c)`, `mask_fill(c)` and the product with `x` (generic: any model's L2 clip or
+  QK-norm-clip of that form). It runs fused only where the fill is the compared bound and the input applies
+  (`l2_clip_applies`: F32, DRAM, a row the statistic fits), and otherwise runs the ops unfused.
+- [x] Gates: the unit gate `sfpu::norm::the_l2_clip_factor_is_the_composed_ops_bit_for_bit` (the specification's
+  model: the factor's programs against the composed ops' programs, 9 shapes, 4 `(eps, t)` pairs, specials; control:
+  `CLAMP_MAX` differs only on NaN rows; watched failing with the clamp dropped and with `eps` doubled); `chain.rs`'s
+  `an_l2_clip_is_one_match` (and its near misses); `step282_l2_clip` (ttsim; card 1, `1795821646`): bit for bit
+  `TtBackend`'s lowered ops at a decode step's query and key heads, ragged widths, several tile rows, six thresholds,
+  signed zeros, subnormals, NaN and infinity in a row; one `tt_l2_clip` and none of the nine ops; a sum over another
+  axis and a kept factor run unfused and correct; `TtBackend`'s `clamp_max` (`CLAMP_MAX`, a NaN clamped to the
+  bound) gives other bits exactly where the fused factor is a NaN. Watched failing with the kernel's scale x1.5.
+- [x] **94.6 ms on `Tt`** (ABBA B / A / A / B: 94.60 / 101.64 / 101.66 / 94.67, the same runs as 4a'): **-7.0 ms**,
+  the same 24 tokens. On the card 103.4 ms a replay (`1795828937`, from 109.9), 4,199 ops (from 4,277): the clips
+  2.7 ms (192 entries of 14 us) and 1.9 (48 of two clips and a product, 39 us).
+- [x] Card 1 (`1795821646`): `step282`, `step171`, `step195`, `step196`, `step281`, the toy traced on fusion, the
+  model traced against transformers on `TtBackend` and on `Tt` (top-1, top-5, PCC as before), `step263` (Qwen3.5-4B)
+  and `step269` (SmolLM2-1.7B), `step12_mnist`'s single-card tests 7/7: 38/38. Shared decode unchanged: SmolLM2-1.7B
+  7.785 / 8.177 / 8.665 ms (`1795831057`), Qwen3.5-4B 33.467 / 34.011 (`1795831867`).
+- [x] Static: fmt, clippy (default and `tt-tests/silicon`), both ship checks; `tt-kernels` 367/367, `burn-tt`.
+
+**The step now:** 94.6 ms on `Tt`, 101.0 on `TtBackend`, from 139.0. The model runs on either; `Tt` is the faster.
+
+**Under both, each run logs one residency-planned capture refused and captured plainly** ("op N's transfer side
+grows past a batch's room", `Session`'s transfer-side check), the same before and after each phase: the comparisons
+hold. Residency machinery, out of this lane's scope: a roadmap item.
+
 ## A flaky gate (found on the way, not this lane's)
 
 `step278_inkling::the_toy_model_runs_eagerly_on_the_card_as_on_flex` fails in about one process in seven (a
@@ -231,3 +307,5 @@ over 12 repeats, and after ~1 GB of GDDR filled with NaN, zeros or `1e30` and fr
 | Phase | Change | Burn methods reached |
 |---|---|---|
 | 1c | a last-dimension gather with 2-16 indices a row runs one `pick_columns` (was the staged gather); the one-index scatter-add path checks its indices are one a row | `float_gather`, `int_gather`, `bool_gather` (all through `gather_native`, where the storage is 32-bit words), `float_scatter_add` |
+| 4a' | `embedding` is a `storage` op: `TtBackend` runs Burn's default `float_select` on the table as stored (a BF16 or F16 table no longer widened to F32 a call) | `module_embedding` (F32, BF16, F16 tables) |
+| 4a, 4b | fusion only: `Tt` registers custom ops (`top_k_ids`, `matmul_routed`, `attention_sinks`: no Burn method) and the `tt_l2_clip` chain; conformance runs Burn's tests on `TtBackend` (and `--fusion`), where only a test composing the clip's nine ops would reach it | none directly; `--fusion` runs of `sum_dim`, `sqrt`, `recip`, `greater_elem`, `mask_fill` chains |

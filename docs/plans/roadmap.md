@@ -259,7 +259,8 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 - [ ] **Inkling 2 Mini** ([inkling-2-mini.md](inkling-2-mini.md)), a parallel lane on card 1: a looped
   mixture-of-experts decoder (24 layers, the middle 12 three times; 128 experts, top 8; NVFP4/MXFP8
   experts). Correct on burn-flex (identical top-10, logits within 2e-5 of HuggingFace) and on the card,
-  traced: **108.5 ms a step** at batch 1 with the routed MoE (the experts chosen on the card once a visit
+  traced: **94.6 ms a step** at batch 1 on `Fusion<TtBackend>` (101.0 on `TtBackend`; 108.5 before phase 4's fusers and
+  embedding fix) with the routed MoE (the experts chosen on the card once a visit
   and read alone, bit for bit the dense form) and attention one op a key/value head (139.0 before the router's
   clean-up and the attention, [inkling-speed.md](inkling-speed.md))
   and L1 residency in a 96 KiB region above `DATA` (143.1 with no region, 2026-11-27,
@@ -308,7 +309,8 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
   the router (done: 139.0 -> **122.5 ms**, the ids found once, a gather of `k` indices a row one op), the routed
   products (dropped: bound by their units' BFP4 compute; `gate`+`up` as one op, -1.0 ms, waits on planned residency
   handling two products' jobs in one op), attention (done: 122.5 -> **108.5 ms**, its bias, mask and sink softmax one
-  op a key/value head, generic), fusers.
+  op a key/value head, generic), fusers (in progress: the step on `Fusion<TtBackend>`, the QK L2 clips one fused op,
+  101.6 -> **94.6 ms** on `Tt`; `TtBackend` 101.0 with its BF16 embedding no longer widened).
 - [ ] **`step278_inkling::the_toy_model_runs_eagerly_on_the_card_as_on_flex` fails in about one process in seven**
   (found 2026-11-27, card 1, [inkling-speed.md](inkling-speed.md) "A flaky gate"): a teacher-forced top-1 off
   burn-flex's at a margin under 0.01. Present before this lane's speed work (3 of 10 at `02e6db1`, 1 of 12 at
@@ -349,10 +351,14 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
   - per-element `gather`;
   - `deform_conv2d`'s corner gathers (2^24 refusal).
 - [ ] **Separable `interpolate`** (measure on a real model first); F16 `interpolate` is refused.
-- [ ] **A BF16 embedding table's lookup widens the whole table** (found by Inkling 2 Mini,
-  2026-11-25): in Inkling's traced step the lookup op reads 955 MB and writes 1.85 GB, 7.3 ms a step,
-  for a `[201024, 2304]` BF16 table, where Qwen3.5's BF16 lookup reads rows (`SELECT_ROWS_BF16`).
-  Find what takes the widening path.
+- [x] ~~**A BF16 embedding table's lookup widens the whole table**~~ (2026-11-28, [inkling-speed.md](inkling-speed.md)
+  4a'): the generated `embedding` dispatch widened half-precision tables a call; `embedding` is now a `storage` op
+  (Burn's `float_select` on the stored table): Inkling 108.5 -> 101.0 ms a step on `TtBackend`. Needs `cargo xtask
+  conformance` (`module_embedding`).
+- [ ] **Inkling 2 Mini's residency-planned capture is refused** (found 2026-11-28, card 1, [inkling-speed.md](inkling-speed.md)
+  4b): each run logs one capture refused and captured plainly, "op N's transfer side grows past a batch's room"
+  (`Session`'s transfer-side check), on `Tt` and `TtBackend`. Find the op and why its transfer side outgrows the
+  planned batch; then measure the step with that capture planned.
 - [ ] **`cargo xtask silicon --device N` runs mesh gates on cards `0..chips`**
   (`with_mesh_device`): `--filter step12_mnist` under `--device 1` opened card 0 for
   `the_mlp_trains_sharded_over_two_chips_matching_the_golden`. Skip (or refuse) a mesh gate whose

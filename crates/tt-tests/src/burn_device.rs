@@ -471,6 +471,16 @@ fn sim_factory(
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             self.buffers.rms(&mut self.session, a, eps)
         }
+        fn l2_clip_factor(
+            &mut self,
+            a: burn_tt::BufferId,
+            eps: f32,
+            scale: f32,
+            cap: f32,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers
+                .l2_clip_factor(&mut self.session, a, eps, scale, cap)
+        }
         fn softmax_rows(
             &mut self,
             x: burn_tt::BufferId,

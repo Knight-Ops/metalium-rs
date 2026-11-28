@@ -236,3 +236,71 @@ fn the_sink_term_changes_the_bits() {
         );
     });
 }
+
+/// The fallback the fusion stream's executor takes where the op does not apply
+/// (`burn_tt::attention_sinks_folded`, a key/value head's query rows folded) is the model's
+/// composition over its query heads, bit for bit: a product's row is its query row's alone and
+/// the reductions are a row's.
+#[test]
+fn the_folded_composition_is_the_composition_bit_for_bit() {
+    with_device(config(), |d| {
+        for (heads, kv, dim, len, live) in
+            [(6, 2, 64, 64, 50), (24, 8, 128, 64, 64), (4, 4, 32, 32, 9)]
+        {
+            let c = case(&d, heads, kv, dim, len, live, 31, false, false, true);
+            let groups = heads / kv;
+            let fold = |x: Tensor<TtBackend, 4>, cols: usize| x.reshape([1, kv, groups, cols]);
+            let folded = bits(
+                burn_tt::attention_sinks_folded(
+                    fold(c.q.clone(), dim),
+                    c.k.clone(),
+                    c.v.clone(),
+                    c.mask.clone(),
+                    fold(c.bias.clone(), len),
+                    fold(c.sink.clone(), 1),
+                    c.scale,
+                )
+                .reshape([1, heads, 1, dim]),
+            );
+            let (composed, _) = run(&c, false);
+            assert_eq!(folded, composed, "{}", c.what);
+        }
+    });
+}
+
+/// On `burn_tt::Tt` (burn-fusion over `TtBackend`) the op is a custom op in the fusion stream,
+/// run on `TtBackend` where the stream reaches it: bit for bit the composition there.
+#[test]
+fn in_the_fusion_stream_it_is_the_composition_bit_for_bit() {
+    use burn_tt::Tt;
+    with_device(config(), |d| {
+        let c = case(&d, 6, 2, 64, 64, 50, 41, false, true, true);
+        let tt4 = |t: &Tensor<TtBackend, 4>| Tensor::<Tt, 4>::from_data(t.clone().into_data(), &d);
+        let mask = Tensor::<Tt, 4, Bool>::from_data(c.mask.clone().into_data(), &d);
+        let call = || {
+            attention_sinks(
+                tt4(&c.q),
+                tt4(&c.k),
+                tt4(&c.v),
+                mask.clone(),
+                tt4(&c.bias),
+                tt4(&c.sink),
+                c.scale,
+            )
+        };
+        let bits_tt = |t: Tensor<Tt, 4>| -> Vec<u32> {
+            t.into_data()
+                .to_vec::<f32>()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect()
+        };
+        let fused = bits_tt(call());
+        burn_tt::set_attention_rows(false);
+        let composed = bits_tt(call());
+        burn_tt::set_attention_rows(true);
+        assert_eq!(fused, composed);
+        assert_eq!(fused, run(&c, true).0, "and `TtBackend`'s");
+    });
+}

@@ -4939,11 +4939,21 @@ pub fn sfpu_reduce_then(
 /// tile row: the mover reads the row, the kernel sums its squares and takes the statistic, the
 /// mover writes the column. A row longer than one job takes (`sfpu::norm::fits`) is refused.
 pub fn sfpu_rms(alloc: &mut DramAlloc, a: &DramTensor, eps: f32) -> Result<Work> {
+    sfpu_row_statistic(alloc, a, crate::sfpu::norm::Statistic::Rms { eps })
+}
+
+/// [`sfpu_rms`] of any statistic of a row's sum of squares (`crate::sfpu::norm::Statistic`): an
+/// L2 clip's factor as well as RMSNorm's statistic, `[rows, 1]`.
+pub fn sfpu_row_statistic(
+    alloc: &mut DramAlloc,
+    a: &DramTensor,
+    stat: crate::sfpu::norm::Statistic,
+) -> Result<Work> {
     use crate::sfpu::{norm, reduce};
-    a.expect("an RMS statistic", Elem::F32)?;
+    a.expect("a row statistic", Elem::F32)?;
     if !norm::fits(a.cols) {
         return Err(TensorError::Shape(format!(
-            "a row of {} columns does not fit one RMS statistic job",
+            "a row of {} columns does not fit one row statistic job",
             a.cols
         )));
     }
@@ -4956,7 +4966,7 @@ pub fn sfpu_rms(alloc: &mut DramAlloc, a: &DramTensor, eps: f32) -> Result<Work>
     // A tile row's programs run over the row groups its rows occupy: a ragged last tile row (a
     // decode step's one row) has its own.
     let roles_for = |rows: usize| {
-        let (squares, fin) = norm::math(per, valid, eps, rows as u32);
+        let (squares, fin) = norm::math_of(per, valid, stat, rows as u32);
         Arc::new(reduce::roles(&layout, &squares, &fin))
     };
     let whole = (a.rows >= 32).then(|| roles_for(32));

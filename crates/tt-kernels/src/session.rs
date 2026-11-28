@@ -8673,6 +8673,28 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// Each row's L2 clip factor, `min(scale / (sqrt(sum(a a)) + eps), cap)` over its columns,
+    /// `[rows, 1]` (`sfpu::norm::Statistic::L2Clip`): one op, bit for bit the eight `Tt` composes
+    /// it from (`MUL`, the sum over columns, `SQRT`, `ADD_SCALAR`, `RECIP`, `MUL_SCALAR`, `GT_S`,
+    /// `MASK_FILL`). A job a tile row, as [`Session::rms`]'s.
+    pub fn l2_clip_factor(
+        &mut self,
+        a: &DramTensor,
+        eps: f32,
+        scale: f32,
+        cap: f32,
+    ) -> Result<DramTensor, TensorError> {
+        if cap.is_nan() {
+            return Err(TensorError::Shape("an L2 clip's bound is a NaN".into()));
+        }
+        let stat = crate::sfpu::norm::Statistic::L2Clip { eps, scale, cap };
+        let units = self.spread_for(a.grid()[0]);
+        let work = tensor::sfpu_row_statistic(&mut self.dram_state()?.alloc, a, stat)?;
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
     /// `s = a + b` (`kind::ADD`) and [`Session::rms_norm`] of `s` with `gamma`: a residual sum
     /// and the norm after it, `(s, norm)`. For decode rows whose packed rows are kept (twins: an
     /// element-wise op's, a one-row product's, this op's own) one op ([`tensor::add_rms_divide`]):

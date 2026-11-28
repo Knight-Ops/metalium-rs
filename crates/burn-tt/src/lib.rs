@@ -62,9 +62,9 @@ pub use ops::norm::{add_rms_norm_count, rms_norm, rms_norm_count, set_add_rms_no
 pub use ops::rope::{rope, rope_as, rope_count};
 pub use ops::rounded::{attention_wide, matmul_as, matmul_wide, rms_norm_as, silu_mul_as};
 pub use ops::{
-    attention_sinks, matmul_routed, set_accurate_matmul_slicing, set_argmax_row,
-    set_attention_rows, set_exact_matmul_chunk_products, set_softmax_rows, set_softmax_rows_auto,
-    top_k_ids,
+    attention_sinks, attention_sinks_folded, matmul_routed, set_accurate_matmul_slicing,
+    set_argmax_row, set_attention_rows, set_exact_matmul_chunk_products, set_softmax_rows,
+    set_softmax_rows_auto, top_k_ids,
 };
 pub use random::Draw;
 pub use report::{
@@ -97,7 +97,7 @@ pub type Tt = burn_fusion::Fusion<TtBackend>;
 pub use fusion::resolve_int_tensor;
 #[cfg(feature = "fusion")]
 pub use fusion::{
-    fused_add_relu_count, fused_count, fused_relu_count, reset_fusion_counters,
+    fused_add_relu_count, fused_count, fused_counts, fused_relu_count, reset_fusion_counters,
     resolve_float_tensor,
 };
 #[cfg(not(feature = "fusion"))]

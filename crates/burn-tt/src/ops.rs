@@ -2692,6 +2692,53 @@ pub mod float {
         device_op(op, a, Some(b), Some(c))
     }
 
+    /// Whether [`float_l2_clip`] runs on `x`: F32 stored as F32 on a device with GDDR, the
+    /// element-wise ops on the SFPU, a row that fits a job, and a bound that is a number.
+    pub fn l2_clip_applies(x: &TtTensor, cap: f32) -> bool {
+        let shape = x.shape().to_vec();
+        x.dtype() == DType::F32
+            && x.storage_format() == crate::storage::StorageFormat::F32
+            && !shape.is_empty()
+            && !shape.contains(&0)
+            && !cap.is_nan()
+            && x.is_storable()
+            && crate::server::supports_dram(x.device)
+            && !matches!(
+                crate::server::elementwise_mode(x.device),
+                crate::ElementwiseMode::Matrix { .. }
+            )
+            && tt_kernels::sfpu::norm::fits(shape[shape.len() - 1])
+    }
+
+    /// An L2 clip, `x min(scale / (|x| + eps), cap)` with `|x|` the L2 norm over the last
+    /// dimension, as two ops: the factor in one kernel (`tt_kernels::sfpu::norm::Statistic::L2Clip`),
+    /// then `float_mul` by it. Bit for bit `float_mul(x, x)`, `float_sum_dim`, `float_sqrt`,
+    /// `float_add_scalar(eps)`, `float_recip`, `float_mul_scalar(scale)`,
+    /// `float_greater_elem(cap)`, `float_mask_fill(cap)` and `float_mul` on this backend (Burn's
+    /// `clamp_max` as burn-fusion lowers it), where those run as SFPU ops on F32 and a row fits
+    /// one job. `None` where they would not: the caller runs the separate ops.
+    pub fn float_l2_clip(x: &TtTensor, eps: f32, scale: f32, cap: f32) -> Option<TtTensor> {
+        if !l2_clip_applies(x, cap) {
+            return None;
+        }
+        let shape = x.shape().to_vec();
+        let d = plain_dram(x);
+        let (id, dims) = crate::server::l2_clip_factor(x.device, d.buffer.id, eps, scale, cap);
+        let mut at = shape;
+        *at.last_mut()? = 1;
+        let factor = device_result_shaped(
+            x.device,
+            id,
+            dims,
+            burn_backend::Shape::from(at),
+            DType::F32,
+        );
+        Some(<TtBackend as FloatTensorOps<TtBackend>>::float_mul(
+            x.clone(),
+            factor,
+        ))
+    }
+
     /// Burn's `RmsNorm` without its scale, `x / sqrt(mean(x x) + eps)` over the last dimension,
     /// as two ops: the statistic in one kernel (`tt_kernels::sfpu::norm`), then `float_div` by
     /// it. Bit for bit `float_mul(x, x)`, `float_mean_dim`, `float_add_scalar(eps)`, `float_sqrt`
@@ -4386,11 +4433,35 @@ pub fn top_k_ids<B: burn_backend::Backend>(
             .ok()
             .map(|b| *b)
     }
+    let [rows, n] = x.dims();
+    let fits = (1..=tt_kernels::sfpu::topk::MAX_K).contains(&k) && k <= n;
+    // In `Tt`'s fusion stream: one custom op, run on `TtBackend` where the stream reaches it.
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() && x.dtype() == DType::F32 && fits {
+        let x: Tensor<crate::Tt, 2> = cast(x.clone())?;
+        let TensorPrimitive::Float(fx) = x.into_primitive() else {
+            return None;
+        };
+        let out = crate::fusion::custom::register(
+            "burn-tt:top_k_ids",
+            vec![fx],
+            &[(burn_backend::Shape::new([rows, k]), DType::I32)],
+            std::sync::Arc::new(move |desc, h| {
+                let ([x], [out]) = desc.as_fixed::<1, 1>();
+                let x = Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(
+                    h.get_float_tensor::<crate::TtBackend>(x),
+                ));
+                let ids = top_k_ids(&x, k).expect("a top-k the stream took");
+                h.register_int_tensor::<crate::TtBackend>(&out.id, ids.into_primitive());
+            }),
+        );
+        return cast(Tensor::<crate::Tt, 2, Int>::from_primitive(
+            out.into_iter().next()?,
+        ));
+    }
     if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() || x.dtype() != DType::F32 {
         return None;
     }
-    let [rows, n] = x.dims();
-    let fits = (1..=tt_kernels::sfpu::topk::MAX_K).contains(&k) && k <= n;
     let x: Tensor<crate::TtBackend, 2> = cast(x.clone())?;
     let TensorPrimitive::Float(t) = x.into_primitive() else {
         return None;
@@ -4436,9 +4507,6 @@ pub fn matmul_routed<B: burn_backend::Backend>(
             .ok()
             .map(|b| *b)
     }
-    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() || a.dtype() != DType::F32 {
-        return None;
-    }
     let ([ar, ac], [br, bc], [ir, ic]) = (a.dims(), b.dims(), ids.dims());
     let fits = ar == 1
         && row < ir
@@ -4448,6 +4516,51 @@ pub fn matmul_routed<B: burn_backend::Backend>(
             tt_kernels::tensor::Routed::Columns => br == ac && bc % (32 * block) == 0,
             tt_kernels::tensor::Routed::Rows => ac == k * block * 32 && br % (32 * block) == 0,
         };
+    // In `Tt`'s fusion stream: one custom op, run on `TtBackend` where the stream reaches it.
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() && a.dtype() == DType::F32 && fits {
+        let n = match mode {
+            tt_kernels::tensor::Routed::Columns => k * block * 32,
+            tt_kernels::tensor::Routed::Rows => bc,
+        };
+        let a: Tensor<crate::Tt, 2> = cast(a.clone())?;
+        let b: Tensor<crate::Tt, 2> = cast(b.clone())?;
+        let ids: Tensor<crate::Tt, 2, Int> = cast(ids.clone())?;
+        let (TensorPrimitive::Float(fa), TensorPrimitive::Float(fb)) =
+            (a.into_primitive(), b.into_primitive())
+        else {
+            return None;
+        };
+        let out = crate::fusion::custom::register(
+            "burn-tt:matmul_routed",
+            vec![fa, fb, ids.into_primitive()],
+            &[(burn_backend::Shape::new([1, n]), DType::F32)],
+            std::sync::Arc::new(move |desc, h| {
+                let ([a, b, ids], [out]) = desc.as_fixed::<3, 1>();
+                let f =
+                    |t| Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(t));
+                let (a, b) = (
+                    f(h.get_float_tensor::<crate::TtBackend>(a)),
+                    f(h.get_float_tensor::<crate::TtBackend>(b)),
+                );
+                let ids = Tensor::<crate::TtBackend, 2, Int>::from_primitive(
+                    h.get_int_tensor::<crate::TtBackend>(ids),
+                );
+                let y = matmul_routed(&a, &b, &ids, [row, k], block, mode)
+                    .expect("a routed product the stream took");
+                let TensorPrimitive::Float(y) = y.into_primitive() else {
+                    unreachable!("a float product")
+                };
+                h.register_float_tensor::<crate::TtBackend>(&out.id, y);
+            }),
+        );
+        return cast(Tensor::<crate::Tt, 2>::from_primitive(
+            TensorPrimitive::Float(out.into_iter().next()?),
+        ));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() || a.dtype() != DType::F32 {
+        return None;
+    }
     if !fits {
         return None;
     }
@@ -4517,9 +4630,54 @@ pub fn attention_sinks<B: burn_backend::Backend>(
             .ok()
             .map(|b| *b)
     }
-    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>()
-        || !ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed)
-    {
+    if !ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    // In `Tt`'s fusion stream: one custom op, run on `TtBackend` where the stream reaches it: the
+    // op where it takes the layouts it finds, else the same composition over the folded rows.
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        let f = |t: &Tensor<B, 4>| -> Option<burn_fusion::FusionTensor<crate::fusion::TtFusionRuntime>> {
+            let t: Tensor<crate::Tt, 4> = cast(t.clone())?;
+            match t.into_primitive() {
+                TensorPrimitive::Float(x) => Some(x),
+                _ => None,
+            }
+        };
+        let (fq, fk, fv, fb, fs) = (f(q)?, f(k)?, f(v)?, f(bias)?, f(sink)?);
+        let fm: Tensor<crate::Tt, 4, Bool> = cast(mask.clone())?;
+        let out = crate::fusion::custom::register(
+            "burn-tt:attention_sinks",
+            vec![fq, fk, fv, fm.into_primitive(), fb, fs],
+            &[(
+                burn_backend::Shape::new([q.dims()[0], q.dims()[1], q.dims()[2], v.dims()[3]]),
+                DType::F32,
+            )],
+            std::sync::Arc::new(move |desc, h| {
+                let ([q, k, v, mask, bias, sink], [out]) = desc.as_fixed::<6, 1>();
+                type T4 = Tensor<crate::TtBackend, 4>;
+                let mut g = |t| {
+                    T4::from_primitive(TensorPrimitive::Float(
+                        h.get_float_tensor::<crate::TtBackend>(t),
+                    ))
+                };
+                let (q, k, v, bias, sink) = (g(q), g(k), g(v), g(bias), g(sink));
+                let mask = Tensor::<crate::TtBackend, 4, Bool>::from_primitive(
+                    h.get_bool_tensor::<crate::TtBackend>(mask),
+                );
+                let y = attention_sinks(&q, &k, &v, &mask, &bias, &sink, scale)
+                    .unwrap_or_else(|| attention_sinks_folded(q, k, v, mask, bias, sink, scale));
+                let TensorPrimitive::Float(y) = y.into_primitive() else {
+                    unreachable!("a float attention")
+                };
+                h.register_float_tensor::<crate::TtBackend>(&out.id, y);
+            }),
+        );
+        return cast(Tensor::<crate::Tt, 4>::from_primitive(
+            TensorPrimitive::Float(out.into_iter().next()?),
+        ));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
         return None;
     }
     let f = |t: &Tensor<B, 4>| -> Option<TtTensor> {
@@ -4541,6 +4699,30 @@ pub fn attention_sinks<B: burn_backend::Backend>(
     cast(Tensor::<crate::TtBackend, 4>::from_primitive(
         TensorPrimitive::Float(out),
     ))
+}
+
+/// [`attention_sinks`]' composition over its folded rows (`q` `[b, h, m, d]` against `k`/`v`
+/// `[b, h, l, _]`, each key/value head's query rows its own): the same ops a model writes over
+/// its query heads, each row's arithmetic the same (a product's output row is its query row's
+/// alone; the reductions are a row's), the keys and values widened to F32.
+pub fn attention_sinks_folded<B: burn_backend::Backend>(
+    q: burn_tensor::Tensor<B, 4>,
+    k: burn_tensor::Tensor<B, 4>,
+    v: burn_tensor::Tensor<B, 4>,
+    mask: burn_tensor::Tensor<B, 4, burn_tensor::Bool>,
+    bias: burn_tensor::Tensor<B, 4>,
+    sink: burn_tensor::Tensor<B, 4>,
+    scale: f64,
+) -> burn_tensor::Tensor<B, 4> {
+    let [b, h, m, _] = q.dims();
+    let l = k.dims()[2];
+    let (k, v) = (k.cast(DType::F32), v.cast(DType::F32));
+    let scores = q.matmul(k.swap_dims(2, 3)).mul_scalar(scale) + bias;
+    let scores = scores.mask_fill(mask.expand([b, h, m, l]), f32::NEG_INFINITY);
+    let top = scores.clone().max_dim(3).max_pair(sink.clone());
+    let e = (scores - top.clone().expand([b, h, m, l])).exp();
+    let denom = e.clone().sum_dim(3) + (sink - top).exp();
+    (e / denom.expand([b, h, m, l])).matmul(v)
 }
 
 /// Whether attention for a few query rows a key/value head runs as one op

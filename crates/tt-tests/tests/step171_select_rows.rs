@@ -505,6 +505,71 @@ fn select_takes_the_row_select_and_is_the_host_s_indexing() {
     });
 }
 
+/// `module::embedding` of a BF16 table (a model's tables kept BF16, roadmap W1) moves its rows as
+/// they lie through the BF16 row select: no cast of the table (before, `TtBackend`'s dispatch
+/// widened the whole table to F32 a lookup, 1.85 GB a decode step for Inkling's 201k rows;
+/// inkling-speed.md phase 4a), and every BF16 bit -- signed zeros, subnormals, NaN payloads,
+/// infinities -- the host's. Watched failing: with the widening put back, a cast ran.
+#[test]
+fn a_bf16_embedding_moves_its_rows_without_a_cast() {
+    with_device(Config::default(), |d| {
+        let (vocab, cols) = (300usize, 96usize);
+        let halves: Vec<u16> = raw_bits(17, vocab * cols)
+            .into_iter()
+            .map(|b| (b >> 16) as u16)
+            .collect();
+        let table = Tensor::<TtBackend, 2>::from_data(
+            TensorData::new(
+                halves
+                    .iter()
+                    .map(|&h| burn::tensor::bf16::from_bits(h))
+                    .collect::<Vec<_>>(),
+                [vocab, cols],
+            ),
+            (&d, burn::tensor::DType::BF16),
+        );
+        assert_eq!(table.dtype(), burn::tensor::DType::BF16);
+        let ids2: Vec<i32> = vec![299, 0, 7, 7, 131, 32, 1, 298];
+        let ids = Tensor::<TtBackend, 2, Int>::from_data(TensorData::new(ids2.clone(), [2, 4]), &d)
+            .add_scalar(0);
+        let casts = || {
+            ["cast_float", "cast_f16", "cast_bfp", "cast_bf16_storage"]
+                .iter()
+                .map(|k| ran(k))
+                .sum::<u64>()
+        };
+        let (rows_before, casts_before) = (ran("select_rows"), casts());
+        let out = module::embedding(table, ids);
+        assert_eq!(out.dims(), [2, 4, cols]);
+        assert_eq!(out.dtype(), burn::tensor::DType::BF16);
+        assert_eq!(
+            ran("select_rows"),
+            rows_before + 1,
+            "the row select ran once"
+        );
+        assert_eq!(casts(), casts_before, "the table was cast");
+        let got: Vec<u16> = out
+            .into_data()
+            .to_vec::<burn::tensor::bf16>()
+            .unwrap()
+            .into_iter()
+            .map(burn::tensor::bf16::to_bits)
+            .collect();
+        let want: Vec<u16> = ids2
+            .iter()
+            .flat_map(|&i| {
+                halves[i as usize * cols..(i as usize + 1) * cols]
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(got.len(), want.len());
+        if let Some(i) = got.iter().zip(&want).position(|(a, b)| a != b) {
+            panic!("element {i}: {:#06x} for {:#06x}", got[i], want[i]);
+        }
+    });
+}
+
 /// Padding: a selection whose row count is ragged (33 of 64) is followed by a
 /// column sum and a matmul with a row of ones, which read the tile's rows past
 /// the 33rd -- exact on small integers whatever the order, so a nonzero

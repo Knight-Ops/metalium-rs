@@ -2842,6 +2842,25 @@ fn compare_body(p: &mut Program, kind: u32, y_may_be_nan: bool) {
     });
 }
 
+/// `x > cap ? cap : x` in place on the lanes at `Dst` row `at` (one row group): Burn's
+/// `clamp_max(cap)` as burn-fusion lowers it, `GT_S(cap)` then `MASK_FILL(mask, cap)`, each its
+/// op's own instructions on raw bits (`Int32` loads and stores, as both ops move them), so a
+/// NaN stays itself (it is not greater) where `CLAMP_MAX` gives `cap`. Uses every register;
+/// `cap` must not be a NaN (a NaN `GT_S` is settled on the host, every lane false).
+pub(crate) fn greater_fill_in_place(p: &mut Program, cap: f32, at: u32) {
+    assert!(!cap.is_nan(), "a NaN bound compares false everywhere");
+    compare_constants(p);
+    p.loadi_bits(LReg::L1, canonical(cap.to_bits()));
+    p.load(LReg::L0, Format::Int32, at);
+    compare_body(p, kind_sfpu::GT_S, false);
+    // `MASK_FILL`: `x` reloaded raw, the bound where the mask holds.
+    p.load(LReg::L0, Format::Int32, at);
+    p.loadi_bits(LReg::L3, cap.to_bits());
+    p.mov(LReg::L0, LReg::L1);
+    p.if_(Cond::Ne0(LReg::L2), |p| p.mov(LReg::L3, LReg::L1));
+    p.store(LReg::L1, Format::Int32, at);
+}
+
 /// `bits` with a zero of either sign made `+0`: how a scalar meets the
 /// canonical lanes of [`compare_body`].
 fn canonical(bits: u32) -> u32 {

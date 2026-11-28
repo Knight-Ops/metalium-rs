@@ -404,6 +404,8 @@ pub const SMOKE: &[&str] = &[
     "step280_routed_matmul::",
     // Attention with a bias and sinks as one op (inkling-speed.md phase 3).
     "step281_attention_sinks::",
+    // An L2 clip as one op on `Tt` (inkling-speed.md phase 4b).
+    "step282_l2_clip::",
     "step167_smollm2::smollm2_in_f32",
     "step168_smollm2_mixed_precision::",
     // ADR 0006, roadmap W1: the performance contract's model gate on its first two prompts

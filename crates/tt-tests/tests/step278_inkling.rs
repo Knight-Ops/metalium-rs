@@ -110,6 +110,51 @@ fn the_toy_model_traces_as_it_runs_eagerly() {
     });
 }
 
+/// The toy model traced on `burn_tt::Tt` (burn-fusion over `TtBackend`: its fusers, and burn-tt's
+/// custom ops -- the top-k, the routed products, attention with sinks -- in its stream) is its
+/// traced generation on `TtBackend` bit for bit, and its own fixed-shape schedule run eagerly
+/// (`docs/plans/inkling-speed.md` phase 4).
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask silicon --release --device 1 --filter step278_inkling"
+)]
+fn the_toy_model_traces_on_fusion_as_on_tt_backend() {
+    use tt_models::generate::{generate_fixed, Shapes, TracedGenerator};
+    const STEPS: usize = 6;
+    let host = Inkling::<Flex>::new(&TOY, &FlexDevice);
+    let prompts = [
+        ladder_support::prompt(14, TOY.unpadded_vocab),
+        ladder_support::prompt(5, TOY.unpadded_vocab),
+    ];
+    let shapes = Shapes::new(64, &[8, 16]).with_prefixes(&[]);
+    tt_tests::burn_device::with_device(Config::default(), |d| {
+        traces_on(d);
+        let plain = host.copied_to::<burn_tt::TtBackend>(&d);
+        let fused = host.copied_to::<burn_tt::Tt>(&d);
+        let g0 = TracedGenerator::new(&plain, &shapes, &d).unwrap();
+        let g1 = TracedGenerator::new(&fused, &shapes, &d).unwrap();
+        for p in &prompts {
+            let want = g0.generate(p, STEPS).unwrap();
+            let got = g1.generate(p, STEPS).unwrap();
+            ladder_support::assert_same(
+                &got,
+                &want,
+                &format!("prompt {}, Tt against TtBackend", p.len()),
+            );
+            let fixed = generate_fixed(&fused, p, STEPS, &shapes, &d).unwrap();
+            ladder_support::assert_same(
+                &got,
+                &fixed,
+                &format!(
+                    "prompt {}, Tt traced against its schedule run eagerly",
+                    p.len()
+                ),
+            );
+        }
+    });
+}
+
 /// The routed MoE is the dense form bit for bit (`docs/completed-plans/sparse-moe.md` phase 3): each layer's
 /// experts as whole matrices, a token's products reading only its routed experts' blocks
 /// (`burn_tt::top_k_ids`, `burn_tt::matmul_routed`) against every expert computed and the unrouted
@@ -277,6 +322,22 @@ fn rss_gb() -> f64 {
     ignore = "model workload, silicon tier: cargo xtask fetch-weights --model inkling-2-mini, then cargo xtask silicon --release --device 1 --timeout-secs 7200 --filter step278_inkling"
 )]
 fn the_model_traced_under_the_performance_contract_agrees_with_transformers() {
+    model_traced_agrees::<burn_tt::TtBackend>();
+}
+
+/// [`the_model_traced_under_the_performance_contract_agrees_with_transformers`] on `burn_tt::Tt`
+/// (burn-fusion over `TtBackend`: its fusers and burn-tt's custom ops in its stream): the same
+/// agreement (`docs/plans/inkling-speed.md` phase 4).
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask silicon --release --device 1 --filter step278_inkling"
+)]
+fn the_model_traced_on_fusion_agrees_with_transformers() {
+    model_traced_agrees::<burn_tt::Tt>();
+}
+
+fn model_traced_agrees<B: tt_models::generate::TracedBackend>() {
     use tt_models::generate::{Shapes, TracedGenerator};
     use tt_models::inkling::INKLING_2_MINI;
     use tt_models::prompt_sets::{agreement, inkling_2_mini::CASES};
@@ -310,7 +371,7 @@ fn the_model_traced_under_the_performance_contract_agrees_with_transformers() {
         let (flex, emulated) = (&flex, &emulated);
         tt_tests::burn_device::with_device(config, |d| {
             let t0 = std::time::Instant::now();
-            let (model, _) = Inkling::<burn_tt::TtBackend>::pretrained_for_inference(
+            let (model, _) = Inkling::<B>::pretrained_for_inference(
                 &INKLING_2_MINI,
                 burn_tt::Numerics::Performance,
                 experts,
@@ -445,6 +506,21 @@ fn the_model_s_routed_experts_are_its_dense_form_bit_for_bit() {
     ignore = "model workload, silicon tier: cargo xtask silicon --release --device 1 --profile --filter step278_inkling::decode_timed"
 )]
 fn decode_timed() {
+    decode_timed_on::<burn_tt::TtBackend>();
+}
+
+/// [`decode_timed`] on `burn_tt::Tt` (burn-fusion over `TtBackend`), where burn-fusion's fusers
+/// see the step (`docs/plans/inkling-speed.md` phase 4); the step's tokens are `decode_timed`'s.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask silicon --release --device 1 --filter step278_inkling::decode_timed_fusion"
+)]
+fn decode_timed_fusion() {
+    decode_timed_on::<burn_tt::Tt>();
+}
+
+fn decode_timed_on<B: tt_models::generate::TracedBackend>() {
     use tt_models::generate::{Shapes, TracedGenerator};
     use tt_models::inkling::INKLING_2_MINI;
     use tt_models::quant::Format;
@@ -455,7 +531,7 @@ fn decode_timed() {
         ..Config::default()
     };
     tt_tests::burn_device::with_device(config, |d| {
-        let (model, _) = Inkling::<burn_tt::TtBackend>::pretrained_for_inference(
+        let (model, _) = Inkling::<B>::pretrained_for_inference(
             &INKLING_2_MINI,
             burn_tt::Numerics::Performance,
             experts,
@@ -470,6 +546,9 @@ fn decode_timed() {
         traces_on(d);
         let g = TracedGenerator::new(&model, &shapes, &d).unwrap();
         eprintln!("traced: GDDR free {:?}", free());
+        // What burn-fusion's fusers ran while the traces were captured (none on `TtBackend`).
+        let fused = burn_tt::fused_counts();
+        eprintln!("fused while capturing: {fused:?}");
         let _ = g.generate_tokens(&CHAT, 4).unwrap();
         // Runs of 24 tokens (the cache holds 64 positions). In the profile mode (`TT_PROFILE`, which
         // the silicon runner passes; it passes no other variable of the caller's) seventeen, enough
