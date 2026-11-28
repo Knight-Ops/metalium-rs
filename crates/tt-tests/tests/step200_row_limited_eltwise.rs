@@ -5,9 +5,11 @@
 //!
 //! The claims:
 //! - **Same bits.** Each kind the limit applies to (`sfpu::ops::row_limited`: add, subtract,
-//!   multiply, divide, the scalar add and multiply, sigmoid and `silu(gate) * up`) equals the
-//!   specification model's run of its whole-tile program (`sfpu::ops::reference`) at 1, 3, 5 and
-//!   17 rows, widths 2048 and 70 (ragged), plain and with a row and a column broadcast.
+//!   multiply, divide, the scalar add and multiply, sigmoid, `silu` and `silu(gate) * up`; and the long
+//!   lanewise kinds up to `ops::LONG_ROWS` rows, `row_limited_at`: `tanh`, the scalar division,
+//!   `exp`, `sqrt`, the reciprocal, `log`, GELU) equals the specification model's run of its
+//!   whole-tile program (`sfpu::ops::reference`) at 1, 3, 5, 8 and 17 rows (a long kind's 17 its
+//!   whole-tile program), widths 2048 and 70 (ragged), plain and with a row and a column broadcast.
 //! - **Every row used is computed.** Before each op, the same op over a `[32, W]` tensor of NaN
 //!   runs on the same unit: its NaN fills the same L1 slots and every row of `Dst`, so a row
 //!   whose group the programs skip shows as NaN.
@@ -109,13 +111,23 @@ fn row_limited_ops_are_the_models_bit_for_bit_over_primed_l1() {
         (kind::MUL_SCALAR, 0.125, &[Second::None]),
         (kind::ADD_SCALAR, 1e-5, &[Second::None]),
         (kind_sfpu::SIGMOID, 0.0, &[Second::None]),
+        (kind_sfpu::SILU, 0.0, &[Second::None]),
+        // The long lanewise kinds, built for up to `ops::LONG_ROWS` rows.
+        (kind_sfpu::TANH, 0.0, &[Second::None]),
+        (kind_sfpu::DIV_SCALAR, 4.0, &[Second::None]),
+        (kind_sfpu::EXP, 0.0, &[Second::None]),
+        (kind_sfpu::SQRT, 0.0, &[Second::None]),
+        (kind_sfpu::RECIP, 0.0, &[Second::None]),
+        (kind_sfpu::LOG, 0.0, &[Second::None]),
+        (kind_sfpu::GELU, 0.0, &[Second::None]),
     ];
     with_session(|s| {
         for cols in [2048usize, 70] {
             for &(kind, scalar, seconds) in &cases {
-                assert!(ops::row_limited(kind));
+                assert!(ops::row_limited_at(kind, 1));
                 for &second in seconds {
-                    for rows in [1usize, 3, 5, 17] {
+                    for rows in [1usize, 3, 5, 8, 17] {
+                        let limited = ops::row_limited_at(kind, rows as u32);
                         let label = format!("{kind:#x} {second:?} [{rows}, {cols}]");
                         let x = floats((rows * 10_000 + cols) as u64 + kind as u64, rows * cols);
                         let (b_rows, b_cols) = match second {
@@ -148,7 +160,10 @@ fn row_limited_ops_are_the_models_bit_for_bit_over_primed_l1() {
                         });
                         let primed = s.eltwise(op(kind, scalar), &nan, nan_b.as_ref()).unwrap();
                         let got = s.eltwise(op(kind, scalar), &a, b.as_ref()).unwrap();
-                        assert_eq!(got.pad(), Pad::Undefined, "{label}: claim");
+                        // Built for its rows, its padding is whatever `Dst` held.
+                        if limited {
+                            assert_eq!(got.pad(), Pad::Undefined, "{label}: claim");
+                        }
                         let got_v = s.download(&got).unwrap();
                         for (i, (g, w)) in got_v.iter().zip(&want).enumerate() {
                             assert_eq!(

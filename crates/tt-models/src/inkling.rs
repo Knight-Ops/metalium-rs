@@ -1,0 +1,3114 @@
+//! Inkling 2 Mini's text model (Thinking Machines, `thinkingmachines/Inkling-2-Mini`): a 24-layer
+//! **looped mixture-of-experts** decoder. Layers 0-5 run once, layers 6-17 three times with the same
+//! weights (each pass its own keys, values and convolution state), layers 18-23 once: 48 **layer
+//! visits** a token ([`InklingConfig::visits`]). [`INKLING_2_MINI`] is the checkpoint the gates
+//! load; `docs/plans/inkling-2-mini.md` is the plan.
+//!
+//! The reference is HuggingFace `transformers`' `modeling_inkling2_loop.py` (5.24.1). What it does,
+//! which the configuration does not say:
+//!
+//! * **Attention residuals instead of a residual stream.** Layers come in blocks of six. A
+//!   sublayer's input is a softmax mix, with one learned query, over the RMS-normalised **block
+//!   states** (the embedding, each finished block's output) and the running sum of the current
+//!   block ([`attention_residual`]). At a block's first layer the running sum restarts from the
+//!   attention output (no residual add), and the layer's input becomes a block state. The final norm
+//!   reads such a mix too (`output_query`).
+//! * **Messages between passes.** Passes 2 and 3 restart from layer 5's output and read the previous
+//!   pass's last two states (`[h11, h17]`) with four queries a layer (query, key, value and MLP
+//!   inputs), mixed in by rank-64 gates: `(1 - tanh(F z)) x + tanh(G z) m`,
+//!   `z = D [rms(x); rms(m)]` ([`Gate`]).
+//! * **Attention** has no rotary embedding. A learned **relative position bias**: each head's
+//!   L2-clipped `d_rel`-wide state of the query's input times a `[d_rel, extent]` bank of profiles,
+//!   read at the query-key distance, zero at or past the extent ([`RelativeIndex`]). A per-token
+//!   **sink** logit (an extra softmax term with no value), queries L2-clipped after a learned scale,
+//!   keys L2-clipped, values RMS-normalised without a scale, and a sigmoid **output gate** of the
+//!   query's input. Keys and values pass a **short causal convolution** (kernel 4) after their
+//!   projection, `(conv(x) + x) / sqrt(5)`; in the full-attention layers the taps are **dynamic**
+//!   (static plus a per-token, per-head projection of the input) and the scale `1 / 3`, and the
+//!   queries and position states are log-scaled past position `log_floor - 1`. Sliding layers see
+//!   the latest `window` positions, their own included.
+//! * **After** the attention and after the MoE, a short convolution over the hidden width,
+//!   `(conv(x) + x) / sqrt(5)`.
+//! * **The MoE**: top `top_k` of `experts` by `sigmoid(router) + bias`; the weights are the unbiased
+//!   scores of those, normalised and scaled by `route_scale`. An expert is
+//!   `down(softcap(g, 4) sigmoid(g) softcap(u, 25))`, `softcap(x, c) = c tanh(x / c)`. No shared
+//!   expert ([`moe_experts`]).
+//! * **The head** is untied and padded: `unpadded_vocab` of its `vocab` rows are read; the logits are
+//!   soft-capped at `logit_softcap`.
+//!
+//! **Experts are not module parameters.** The checkpoint stores them NVFP4 (layers 0-19) and MXFP8
+//! (20-23), 98 GB as F32: an [`ExpertBank`] keeps them packed in the memory-mapped file and
+//! dequantises an expert, exactly as `transformers` does, when it is needed. On the host the MoE
+//! reads the routed experts from the bank (the oracle); on the card a layer's experts are three
+//! whole matrices stored in a block floating-point format ([`Inkling::with_dense_experts`]), of
+//! which each token's products read only its routed experts' blocks, chosen on the card
+//! (`burn_tt::top_k_ids`, `burn_tt::matmul_routed`; `docs/completed-plans/sparse-moe.md`): bit for bit the
+//! dense form, every expert computed and the unrouted ones weighted zero, one arithmetic with the
+//! bank's ([`moe_experts`]).
+//!
+//! Text only: the vision tower (`model.visual.*`) is left in the file.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use burn::module::{Module, ModuleMapper, Param};
+use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig};
+use burn::tensor::activation::sigmoid;
+use burn::tensor::backend::Backend;
+use burn::tensor::{Bool, DType, Distribution, Int, Tensor, TensorData};
+use rayon::prelude::*;
+
+use crate::generate::{eager, EagerDecoder, FixedShapeCache, FixedShapeDecoder, Generation};
+use crate::kv_cache::{CacheLayout, FixedCache, FixedWrite};
+use crate::llama::{project, Precision};
+use crate::load::{weights_files, LoadError, Loaded};
+pub use crate::moe::{top_k_ids, Routing};
+use crate::quant::{bfp_round_trip, Format};
+
+/// The shape of an Inkling 2 text model.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InklingConfig {
+    pub hidden: usize,
+    pub layers: usize,
+    /// Query heads, key/value heads and their width; the sliding and full layers share them.
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    /// Positions a sliding layer sees, its own included; also its position bias's extent.
+    pub window: usize,
+    /// Every `full_every`th layer (`i + 1` a multiple) attends to every position.
+    pub full_every: usize,
+    /// Each head's position state's width, and the full layers' position bias's extent.
+    pub d_rel: usize,
+    pub rel_extent: usize,
+    /// The full layers' queries and position states are scaled by
+    /// `1 + log_alpha ln(max((position + 1) / log_floor, 1))`.
+    pub log_floor: usize,
+    pub log_alpha: f64,
+    /// The largest L2 norm of a query or key head, and of a position state head.
+    pub qk_clip: f64,
+    pub rel_clip: f64,
+    pub conv_kernel: usize,
+    /// Layers a block of the attention residuals sums.
+    pub block: usize,
+    /// Layers `loop_start..loop_end` run `passes` times.
+    pub loop_start: usize,
+    pub loop_end: usize,
+    pub passes: usize,
+    pub gate_rank: usize,
+    pub experts: usize,
+    pub top_k: usize,
+    pub expert_ff: usize,
+    pub route_scale: f64,
+    pub gate_softcap: f64,
+    pub up_softcap: f64,
+    pub logit_softcap: f64,
+    /// The head's stored rows, and the rows that are tokens.
+    pub vocab: usize,
+    pub unpadded_vocab: usize,
+    pub eps: f64,
+}
+
+/// `thinkingmachines/Inkling-2-Mini`'s `text_config`.
+pub const INKLING_2_MINI: InklingConfig = InklingConfig {
+    hidden: 2304,
+    layers: 24,
+    heads: 24,
+    kv_heads: 8,
+    head_dim: 128,
+    window: 1024,
+    full_every: 6,
+    d_rel: 16,
+    rel_extent: 1024,
+    log_floor: 8192,
+    log_alpha: 0.1,
+    qk_clip: 22.627416997969522,
+    rel_clip: 8.0,
+    conv_kernel: 4,
+    block: 6,
+    loop_start: 6,
+    loop_end: 18,
+    passes: 3,
+    gate_rank: 64,
+    experts: 128,
+    top_k: 8,
+    expert_ff: 1152,
+    route_scale: 8.0,
+    gate_softcap: 4.0,
+    up_softcap: 25.0,
+    logit_softcap: 30.0,
+    vocab: 201024,
+    unpadded_vocab: 200058,
+    eps: 1e-6,
+};
+
+/// The full structure (two blocks of prelude, the loop of two blocks thrice, a block after) at
+/// toy widths, its window and log floor short enough for a short prompt to pass them: a model to test
+/// the code with (random weights, [`Inkling::new`]). Every expert is routed to (`top_k` is
+/// `experts`): a random model's sigmoid scores crowd together, and where two backends' hidden
+/// states differ by a rounding a near-tie at the k-th expert would choose differently, so a gate
+/// comparing them token for token could not hold. The selection is the pretrained model's to show.
+pub const TOY: InklingConfig = InklingConfig {
+    hidden: 64,
+    layers: 24,
+    heads: 4,
+    kv_heads: 2,
+    head_dim: 32,
+    window: 8,
+    full_every: 6,
+    d_rel: 16,
+    rel_extent: 8,
+    log_floor: 12,
+    log_alpha: 0.1,
+    qk_clip: 4.0,
+    rel_clip: 2.0,
+    conv_kernel: 4,
+    block: 6,
+    loop_start: 6,
+    loop_end: 18,
+    passes: 3,
+    gate_rank: 32,
+    experts: 8,
+    top_k: 8,
+    expert_ff: 32,
+    route_scale: 8.0,
+    gate_softcap: 4.0,
+    up_softcap: 25.0,
+    logit_softcap: 30.0,
+    vocab: 96,
+    unpadded_vocab: 90,
+    eps: 1e-6,
+};
+
+/// One run of a layer: its weights, which pass of the loop, and the slot of the keys, values and
+/// convolution states it owns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Visit {
+    pub layer: usize,
+    pub pass: usize,
+    pub slot: usize,
+}
+
+impl InklingConfig {
+    /// The prelude only: the first `layers` layers (at most `loop_start`), then the final mix, norm
+    /// and head. A model of the checkpoint's own computation up to there, for gates that cannot hold
+    /// the whole model's F32 experts.
+    pub fn prelude(self, layers: usize) -> Self {
+        assert!(
+            (1..=self.loop_start).contains(&layers),
+            "a prelude of {layers} layers"
+        );
+        Self { layers, ..self }
+    }
+
+    /// Experts a [`DenseChunk`] holds: all of them, one matrix a projection a layer, so a routed
+    /// product can read any expert's block of it (`burn_tt::matmul_routed`). (Chunks of 32 kept
+    /// the dense form's programs in a trace's program cache; the trace now runs the routed form.)
+    pub fn expert_chunk(&self) -> usize {
+        self.experts
+    }
+
+    pub fn is_full(&self, layer: usize) -> bool {
+        (layer + 1) % self.full_every == 0
+    }
+
+    pub fn is_loop(&self, layer: usize) -> bool {
+        self.loop_end <= self.layers && (self.loop_start..self.loop_end).contains(&layer)
+    }
+
+    fn loop_len(&self) -> usize {
+        if self.loop_end <= self.layers {
+            self.loop_end - self.loop_start
+        } else {
+            0
+        }
+    }
+
+    /// The layer visits in order, each with the slot of its state: a layer's first (or only) pass
+    /// uses slot `layer`, pass `p > 0` of a looped layer slot
+    /// `layers + (p - 1) loop_len + (layer - loop_start)` (`transformers`' cache layer).
+    pub fn visits(&self) -> Vec<Visit> {
+        let mut out = Vec::new();
+        let first = self.layers.min(self.loop_start);
+        for layer in 0..first {
+            out.push(Visit {
+                layer,
+                pass: 0,
+                slot: layer,
+            });
+        }
+        if self.loop_len() > 0 {
+            for pass in 0..self.passes {
+                for layer in self.loop_start..self.loop_end {
+                    let slot = if pass == 0 {
+                        layer
+                    } else {
+                        self.layers + (pass - 1) * self.loop_len() + layer - self.loop_start
+                    };
+                    out.push(Visit { layer, pass, slot });
+                }
+            }
+            for layer in self.loop_end..self.layers {
+                out.push(Visit {
+                    layer,
+                    pass: 0,
+                    slot: layer,
+                });
+            }
+        }
+        out
+    }
+
+    /// Slots of state: one a visit.
+    pub fn slots(&self) -> usize {
+        self.layers + (self.passes - 1) * self.loop_len()
+    }
+
+    fn check(&self) {
+        assert!(self.heads % self.kv_heads == 0, "{self:?}");
+        assert!(
+            self.conv_kernel >= 1 && self.top_k <= self.experts,
+            "{self:?}"
+        );
+        assert!(
+            self.loop_start % self.block == 0 && self.loop_end % self.block == 0,
+            "the loop is whole blocks: {self:?}"
+        );
+        assert!(
+            self.layers <= self.loop_start || self.layers >= self.loop_end,
+            "a model stops before the loop or contains it: {self:?}"
+        );
+        assert!(self.loop_start > 0 && self.passes >= 1, "{self:?}");
+        assert!(self.unpadded_vocab <= self.vocab, "{self:?}");
+    }
+}
+
+fn linear<B: Backend>(inp: usize, out: usize, device: &B::Device) -> Linear<B> {
+    LinearConfig::new(inp, out).with_bias(false).init(device)
+}
+
+fn param<B: Backend, const D: usize>(shape: [usize; D], device: &B::Device) -> Param<Tensor<B, D>> {
+    Param::from_tensor(Tensor::random(
+        shape,
+        Distribution::Normal(0.0, 0.2),
+        device,
+    ))
+}
+
+/// `x rsqrt(mean(x^2) + eps)` over the last dimension, in F32 (`Inkling2LoopUnweightedRMSNorm`).
+fn rms<B: Backend, const D: usize>(x: Tensor<B, D>, eps: f64) -> Tensor<B, D> {
+    let x = x.cast(DType::F32);
+    let mean_square = (x.clone() * x.clone()).mean_dim(D - 1);
+    x * mean_square.add_scalar(eps).sqrt().recip()
+}
+
+/// [`rms`] as one op on the card (`burn_tt::rms_norm` with a scale of ones, `ones` as wide as `x`'s
+/// last dimension), the composition elsewhere.
+fn unit<B: Backend, const D: usize>(
+    x: Tensor<B, D>,
+    ones: &Tensor<B, 1>,
+    eps: f64,
+) -> Tensor<B, D> {
+    let x = x.cast(DType::F32);
+    if let Some(y) = burn_tt::rms_norm(&x, ones, eps) {
+        return y;
+    }
+    rms(x, eps)
+}
+
+/// The scales of ones [`unit`] norms with, made once on the model's device (a step makes no
+/// constant): as wide as the hidden state and as a head ([`Inkling`]'s `ones_*`).
+#[derive(Clone, Debug)]
+pub struct Ones<B: Backend> {
+    hidden: Tensor<B, 1>,
+    head: Tensor<B, 1>,
+}
+
+/// `x min(threshold / (|x| + 1e-6), 1)`, `|x|` the L2 norm over the last dimension
+/// (`Inkling2LoopL2Clip`).
+fn l2_clip<B: Backend, const D: usize>(x: Tensor<B, D>, threshold: f64) -> Tensor<B, D> {
+    let norm = (x.clone() * x.clone()).sum_dim(D - 1).sqrt();
+    x * norm
+        .add_scalar(1e-6)
+        .recip()
+        .mul_scalar(threshold)
+        .clamp_max(1.0)
+}
+
+/// `c tanh(x / c)`.
+fn softcap<B: Backend, const D: usize>(x: Tensor<B, D>, cap: f64) -> Tensor<B, D> {
+    x.div_scalar(cap).tanh().mul_scalar(cap)
+}
+
+/// An RMSNorm with a scale: `weight rms(x)` in F32 (`Inkling2LoopRMSNorm`).
+#[derive(Module, Debug)]
+pub struct Norm<B: Backend> {
+    weight: Param<Tensor<B, 1>>,
+    eps: f64,
+}
+
+impl<B: Backend> Norm<B> {
+    fn new(width: usize, eps: f64, device: &B::Device) -> Self {
+        Self {
+            weight: Param::from_tensor(Tensor::random(
+                [width],
+                Distribution::Normal(1.0, 0.1),
+                device,
+            )),
+            eps,
+        }
+    }
+
+    fn forward<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
+        let scale = self.weight.val().cast(DType::F32);
+        if let Some(y) = burn_tt::rms_norm(&x, &scale, self.eps) {
+            return y;
+        }
+        rms(x, self.eps) * scale.unsqueeze::<D>()
+    }
+}
+
+/// A learned per-head scale before an L2 clip (`q_l2_clip`, `rel_l2_clip`): `[heads, width]`.
+#[derive(Module, Debug)]
+pub struct Scale<B: Backend> {
+    scale: Param<Tensor<B, 2>>,
+}
+
+/// The relative position bias's bank of profiles, `[d_rel, extent]`.
+#[derive(Module, Debug)]
+pub struct RelProj<B: Backend> {
+    proj: Param<Tensor<B, 2>>,
+}
+
+/// A depthwise causal convolution's taps, `[channels, 1, kernel]` (PyTorch `Conv1d`), and once
+/// prepared ([`Inkling::prepared`]) as rows, `[1, kernel, channels]`, row `j` the tap of the window's
+/// `j`th input (the oldest first).
+#[derive(Module, Debug)]
+pub struct Conv<B: Backend> {
+    weight: Param<Tensor<B, 3>>,
+    taps: Option<Param<Tensor<B, 3>>>,
+}
+
+impl<B: Backend> Conv<B> {
+    fn prepare(&mut self) {
+        if self.taps.is_none() {
+            self.taps = Some(Param::from_tensor(taps_of(&self.weight)));
+        }
+    }
+}
+
+/// A `[channels, 1, kernel]` weight's taps as rows, `[1, kernel, channels]`.
+fn taps_of<B: Backend>(weight: &Param<Tensor<B, 3>>) -> Tensor<B, 3> {
+    let w = weight.val().cast(DType::F32);
+    let [c, _, kernel] = w.dims();
+    let rows = w.reshape([c, kernel]).transpose();
+    Tensor::cat(
+        (0..kernel)
+            .map(|j| rows.clone().narrow(0, j, 1).reshape([1, 1, c]))
+            .collect(),
+        1,
+    )
+}
+
+/// A key or value convolution: static taps (sliding layers, `weight`), or static taps by lag
+/// (`static_w`, `[kernel, channels]`, lag 0 the current token) plus a per-token, per-head projection
+/// of the input (`weight_proj`, `[hidden] -> [kv_heads kernel]`) in the full layers.
+#[derive(Module, Debug)]
+pub struct KvConv<B: Backend> {
+    weight: Option<Param<Tensor<B, 3>>>,
+    static_w: Option<Param<Tensor<B, 2>>>,
+    weight_proj: Option<Linear<B>>,
+    /// Prepared: the static taps as rows, `[1, kernel, channels]`, the oldest input's first.
+    taps: Option<Param<Tensor<B, 3>>>,
+    /// Prepared where the taps are dynamic (`weight_proj`): the static taps by head, `[1, kernel,
+    /// kv_heads, head_dim]`, to which a decode row's dynamic taps add as a column a head.
+    heads: Option<Param<Tensor<B, 4>>>,
+}
+
+impl<B: Backend> KvConv<B> {
+    fn prepare(&mut self, kv_heads: usize) {
+        if self.taps.is_some() {
+            return;
+        }
+        let taps = match (&self.weight, &self.static_w) {
+            (Some(w), _) => taps_of(w),
+            (None, Some(s)) => {
+                // `static_w` is by lag (row 0 the current token): reversed into window order.
+                let s = s.val().cast(DType::F32);
+                let [k, c] = s.dims();
+                Tensor::cat(
+                    (0..k)
+                        .map(|j| s.clone().narrow(0, k - 1 - j, 1).reshape([1, 1, c]))
+                        .collect(),
+                    1,
+                )
+            }
+            _ => unreachable!("a convolution has taps"),
+        };
+        if self.weight_proj.is_some() {
+            let [_, k, c] = taps.dims();
+            let heads = taps.clone().reshape([1, k, kv_heads, c / kv_heads]);
+            self.heads = Some(Param::from_tensor(heads));
+        }
+        self.taps = Some(Param::from_tensor(taps));
+    }
+}
+
+#[derive(Module, Debug)]
+pub struct Attention<B: Backend> {
+    wq_du: Linear<B>,
+    wk_dv: Linear<B>,
+    wv_dv: Linear<B>,
+    wo_ud: Linear<B>,
+    /// The output gate's projection of the query's input.
+    gate_attn: Linear<B>,
+    /// The position state's projection, `[hidden] -> [heads d_rel]`.
+    wr_du: Linear<B>,
+    attn_sink_proj: Linear<B>,
+    q_l2_clip: Scale<B>,
+    rel_l2_clip: Scale<B>,
+    rel_logits_proj: RelProj<B>,
+    k_sconv: KvConv<B>,
+    v_sconv: KvConv<B>,
+}
+
+/// A message gate (`controllers.*`): `(1 - tanh(z F)) x + tanh(z G) m`, `z = [rms(x); rms(m)] D`.
+#[derive(Module, Debug)]
+pub struct Gate<B: Backend> {
+    down: Linear<B>,
+    forget: Linear<B>,
+    gain: Linear<B>,
+}
+
+#[derive(Module, Debug)]
+pub struct Controllers<B: Backend> {
+    attn: Gate<B>,
+    k: Gate<B>,
+    v: Gate<B>,
+    mlp: Gate<B>,
+}
+
+/// The MoE's router and, on the card, its experts as dense matrices
+/// ([`Inkling::with_dense_experts`]), in chunks of [`InklingConfig::expert_chunk`] experts.
+#[derive(Module, Debug)]
+pub struct Moe<B: Backend> {
+    gate: Linear<B>,
+    /// The selection bias (`e_score_correction_bias`): it chooses experts, it does not weight them.
+    gate_bias: Param<Tensor<B, 1>>,
+    dense: Vec<DenseChunk<B>>,
+}
+
+/// A chunk of `n` experts as three dense matrices: `gate` and `up` `[hidden, n expert_ff]`
+/// (expert `i`'s columns `i expert_ff..`), `down` `[n expert_ff, hidden]`. One chunk holds every
+/// expert ([`InklingConfig::expert_chunk`]): a routed product reads any expert's block of it. Its
+/// dense products are the routed form's reference, eager: one over all 128 of Inkling 2 Mini's
+/// experts in a trace filled a unit's program cache with two layers (card 1, 2026-11-25).
+#[derive(Module, Debug)]
+pub struct DenseChunk<B: Backend> {
+    gate: Param<Tensor<B, 2>>,
+    up: Param<Tensor<B, 2>>,
+    down: Param<Tensor<B, 2>>,
+}
+
+#[derive(Module, Debug)]
+pub struct Layer<B: Backend> {
+    attn: Attention<B>,
+    /// The sliding layers' input norm.
+    attn_norm: Option<Norm<B>>,
+    /// The full layers' query, key and value input norms.
+    q_input_norm: Option<Norm<B>>,
+    k_input_norm: Option<Norm<B>>,
+    v_input_norm: Option<Norm<B>>,
+    mlp_norm: Norm<B>,
+    attn_sconv: Conv<B>,
+    mlp_sconv: Conv<B>,
+    mlp: Moe<B>,
+    /// The looped layers' message gates.
+    controllers: Option<Controllers<B>>,
+    /// The attention input's query (a sliding layer past the first), or the q, k and v inputs'
+    /// three (a full layer), `[3, hidden]`.
+    attn_query: Option<Param<Tensor<B, 1>>>,
+    attn_queries: Option<Param<Tensor<B, 2>>>,
+    mlp_query: Param<Tensor<B, 1>>,
+}
+
+/// The Inkling 2 text model.
+#[derive(Module, Debug)]
+pub struct Inkling<B: Backend> {
+    embed: Embedding<B>,
+    embed_norm: Norm<B>,
+    layers: Vec<Layer<B>>,
+    norm: Norm<B>,
+    unembed: Linear<B>,
+    output_query: Param<Tensor<B, 1>>,
+    /// Each looped layer's message queries, two rows a layer: `[query, mlp]` and `[key, value]`.
+    message_queries: Option<Param<Tensor<B, 2>>>,
+    message_kv_queries: Option<Param<Tensor<B, 2>>>,
+    #[module(skip)]
+    config: InklingConfig,
+    /// The experts, where they are not dense matrices on the module.
+    #[module(skip)]
+    bank: Option<Arc<ExpertBank>>,
+    /// The embedding table and the head as row and column pieces of one shape (bar the last), where
+    /// [`Inkling::pretrained_for_inference_in_parts`] made them so (each a run a channel holds
+    /// beside 27 GB of BFP8 experts, where the whole table's 232 MB a channel finds none); then
+    /// `embed` and `unembed` are never made on the device.
+    embed_parts: Vec<Param<Tensor<B, 2>>>,
+    unembed_parts: Vec<Param<Tensor<B, 2>>>,
+    /// The scales of ones the unit norms take on the card ([`unit`]): not the checkpoint's.
+    ones_hidden: Param<Tensor<B, 1>>,
+    ones_head: Param<Tensor<B, 1>>,
+    /// The numeric contract the model was made for ([`Inkling::for_inference`]), or `None`.
+    #[module(skip)]
+    numerics: Option<burn_tt::Numerics>,
+}
+
+impl<B: Backend> Layer<B> {
+    fn new(cfg: &InklingConfig, index: usize, device: &B::Device) -> Self {
+        let (h, hd) = (cfg.hidden, cfg.head_dim);
+        let full = cfg.is_full(index);
+        let kv = cfg.kv_heads * hd;
+        let kv_conv = || {
+            if full {
+                KvConv {
+                    weight: None,
+                    static_w: Some(param([cfg.conv_kernel, kv], device)),
+                    weight_proj: Some(linear(h, cfg.kv_heads * cfg.conv_kernel, device)),
+                    taps: None,
+                    heads: None,
+                }
+            } else {
+                KvConv {
+                    weight: Some(param([kv, 1, cfg.conv_kernel], device)),
+                    static_w: None,
+                    weight_proj: None,
+                    taps: None,
+                    heads: None,
+                }
+            }
+        };
+        let extent = if full { cfg.rel_extent } else { cfg.window };
+        let gate = || Gate {
+            down: linear(2 * h, cfg.gate_rank, device),
+            forget: linear(cfg.gate_rank, h, device),
+            gain: linear(cfg.gate_rank, h, device),
+        };
+        let norm = || Norm::new(h, cfg.eps, device);
+        Self {
+            attn: Attention {
+                wq_du: linear(h, cfg.heads * hd, device),
+                wk_dv: linear(h, kv, device),
+                wv_dv: linear(h, kv, device),
+                wo_ud: linear(cfg.heads * hd, h, device),
+                gate_attn: linear(h, cfg.heads * hd, device),
+                wr_du: linear(h, cfg.heads * cfg.d_rel, device),
+                attn_sink_proj: linear(h, cfg.heads, device),
+                q_l2_clip: Scale {
+                    scale: param([cfg.heads, hd], device),
+                },
+                rel_l2_clip: Scale {
+                    scale: param([cfg.heads, cfg.d_rel], device),
+                },
+                rel_logits_proj: RelProj {
+                    proj: param([cfg.d_rel, extent], device),
+                },
+                k_sconv: kv_conv(),
+                v_sconv: kv_conv(),
+            },
+            attn_norm: (!full).then(norm),
+            q_input_norm: full.then(norm),
+            k_input_norm: full.then(norm),
+            v_input_norm: full.then(norm),
+            mlp_norm: norm(),
+            attn_sconv: Conv {
+                weight: param([h, 1, cfg.conv_kernel], device),
+                taps: None,
+            },
+            mlp_sconv: Conv {
+                weight: param([h, 1, cfg.conv_kernel], device),
+                taps: None,
+            },
+            mlp: Moe {
+                gate: linear(h, cfg.experts, device),
+                gate_bias: param([cfg.experts], device),
+                dense: Vec::new(),
+            },
+            controllers: cfg.is_loop(index).then(|| Controllers {
+                attn: gate(),
+                k: gate(),
+                v: gate(),
+                mlp: gate(),
+            }),
+            attn_query: (index > 0 && !full).then(|| param([h], device)),
+            attn_queries: (index > 0 && full).then(|| param([3, h], device)),
+            mlp_query: param([h], device),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The experts.
+
+/// One expert's dequantised weights, each `[in, out]` row-major (a product's `B`): `gate` and `up`
+/// `[hidden, expert_ff]`, `down` `[expert_ff, hidden]`.
+#[derive(Debug)]
+pub struct Expert {
+    pub gate: Vec<f32>,
+    pub up: Vec<f32>,
+    pub down: Vec<f32>,
+}
+
+/// Where a packed expert tensor lies in the file: `[experts, rows, ...]`.
+#[derive(Clone, Debug)]
+enum Packed {
+    /// NVFP4: two E2M1 codes a byte (the even element in the low nibble), an E4M3 scale a 16
+    /// values, and a factor an expert, `amax / denominator`.
+    Nvfp4 {
+        codes: usize,
+        scales: usize,
+        factor: Vec<f32>,
+    },
+    /// MXFP8: E4M3 values, an E8M0 scale (`2^(s - 127)`) a 32.
+    Mxfp8 { values: usize, scales: usize },
+}
+
+#[derive(Clone, Debug)]
+struct PackedLayer {
+    /// `[experts, 2 expert_ff, hidden]`, the gate and up rows interleaved (`g0, u0, g1, ...`).
+    w13: Packed,
+    /// `[experts, hidden, expert_ff]`.
+    w2: Packed,
+}
+
+/// The E2M1 values of the 16 codes.
+const E2M1: [f32; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+
+/// An E4M3 (`float8_e4m3fn`) byte's value: bias 7, no infinities, `S.1111.111` NaN.
+fn e4m3(b: u8) -> f32 {
+    let sign = if b & 0x80 != 0 { -1.0 } else { 1.0 };
+    let e = (b >> 3) & 0xf;
+    let m = (b & 7) as f32;
+    if e == 15 && b & 7 == 7 {
+        return f32::NAN;
+    }
+    if e == 0 {
+        sign * m / 8.0 * 2f32.powi(-6)
+    } else {
+        sign * (1.0 + m / 8.0) * 2f32.powi(e as i32 - 7)
+    }
+}
+
+/// An E8M0 byte's power of two, `2^(s - 127)`, for the exponents a checkpoint's scales use: the
+/// subnormal `2^-127` and the NaN 255 are refused rather than guessed.
+fn e8m0(s: u8) -> f32 {
+    assert!(
+        (1..255).contains(&s),
+        "an MXFP8 scale of {s}: not a normal power of two"
+    );
+    f32::from_bits((s as u32) << 23)
+}
+
+/// The experts of every layer, packed as the checkpoint stores them in the memory-mapped file,
+/// each dequantised when asked for (`transformers`' `Inkling2LoopDequantizeExperts`, value for
+/// value), the most recently used kept. With [`ExpertBank::rounded`], each expert is also put through
+/// a block floating-point format as the card would hold it ([`bfp_round_trip`]): the host
+/// reference of a performance-contract model.
+pub struct ExpertBank {
+    path: std::path::PathBuf,
+    file: memmap2::Mmap,
+    layers: Vec<PackedLayer>,
+    hidden: usize,
+    ff: usize,
+    experts: usize,
+    format: Option<Format>,
+    cache: Mutex<ExpertCache>,
+    capacity: usize,
+}
+
+impl std::fmt::Debug for ExpertBank {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExpertBank")
+            .field("layers", &self.layers.len())
+            .field("experts", &self.experts)
+            .field("format", &self.format)
+            .finish()
+    }
+}
+
+/// Finds the packed experts' tensors in the file, recording what does not match.
+struct Lookup<'a> {
+    tensors: &'a safetensors::SafeTensors<'a>,
+    base: usize,
+    problems: Vec<String>,
+}
+
+impl Lookup<'_> {
+    /// The offset of `name` in the file, if it is a `dtype` tensor of `shape`.
+    fn at(&mut self, name: &str, dtype: safetensors::Dtype, shape: &[usize]) -> Option<usize> {
+        match self.tensors.tensor(name) {
+            Ok(t) if t.dtype() == dtype && t.shape() == shape => {
+                Some(t.data().as_ptr() as usize - self.base)
+            }
+            Ok(t) => {
+                self.problems.push(format!(
+                    "'{name}' is {:?} {:?}, not {dtype:?} {shape:?}",
+                    t.dtype(),
+                    t.shape()
+                ));
+                None
+            }
+            Err(err) => {
+                self.problems.push(format!("'{name}': {err}"));
+                None
+            }
+        }
+    }
+
+    /// The F32 values of `name`, a `[len]` tensor.
+    fn floats(&mut self, name: &str, len: usize) -> Option<Vec<f32>> {
+        self.at(name, safetensors::Dtype::F32, &[len])?;
+        let t = self.tensors.tensor(name).ok()?;
+        Some(
+            t.data()
+                .chunks(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect(),
+        )
+    }
+
+    /// Expert tensor `w` of the layer whose names start `prefix`, `[experts, rows, cols]` as values:
+    /// NVFP4 (`nv`) or MXFP8.
+    fn packed(
+        &mut self,
+        prefix: &str,
+        w: &str,
+        nv: bool,
+        [e, rows, cols]: [usize; 3],
+    ) -> Option<Packed> {
+        let name = format!("{prefix}{w}");
+        if nv {
+            let codes = self.at(&name, safetensors::Dtype::U8, &[e, rows, cols / 2]);
+            let scales = self.at(
+                &format!("{name}_scale"),
+                safetensors::Dtype::F8_E4M3,
+                &[e, rows, cols / 16],
+            );
+            let amax = self.floats(&format!("{name}_amax"), e);
+            let denom = self.floats(&format!("{name}_outer_scale_denominator"), 1);
+            let denom = denom?[0];
+            Some(Packed::Nvfp4 {
+                codes: codes?,
+                scales: scales?,
+                // `amax.float() / denominator.float()`, as the reference divides.
+                factor: amax?.iter().map(|a| a / denom).collect(),
+            })
+        } else {
+            let values = self.at(&name, safetensors::Dtype::F8_E4M3, &[e, rows, cols]);
+            let scales = self.at(
+                &format!("{name}_scale"),
+                safetensors::Dtype::U8,
+                &[e, rows, cols / 32],
+            );
+            Some(Packed::Mxfp8 {
+                values: values?,
+                scales: scales?,
+            })
+        }
+    }
+}
+
+/// The bank's dequantised experts and the order they were made in (the oldest evicted first).
+type ExpertCache = (
+    HashMap<(usize, usize), Arc<Expert>>,
+    VecDeque<(usize, usize)>,
+);
+
+impl ExpertBank {
+    /// The experts of `cfg.layers` layers in the checkpoint at `path`, every shape checked.
+    pub fn open(path: &Path, cfg: &InklingConfig) -> Result<Self, LoadError> {
+        if !path.exists() {
+            return Err(LoadError::NotFetched(path.to_path_buf()));
+        }
+        let f = std::fs::File::open(path).map_err(|e| LoadError::Store(e.to_string()))?;
+        // SAFETY: the pinned checkpoint is read-only and verified; nothing writes it while mapped.
+        let file =
+            unsafe { memmap2::Mmap::map(&f) }.map_err(|e| LoadError::Store(e.to_string()))?;
+        let tensors = safetensors::SafeTensors::deserialize(&file)
+            .map_err(|e| LoadError::Store(e.to_string()))?;
+        let (e, h, ff) = (cfg.experts, cfg.hidden, cfg.expert_ff);
+        let mut find = Lookup {
+            tensors: &tensors,
+            base: file.as_ptr() as usize,
+            problems: Vec::new(),
+        };
+        let mut layers = Vec::new();
+        for layer in 0..cfg.layers {
+            let p = format!("model.llm.layers.{layer}.mlp.experts.");
+            let nv = tensors.tensor(&format!("{p}w13_weight_amax")).is_ok();
+            let w13 = find.packed(&p, "w13_weight", nv, [e, 2 * ff, h]);
+            let w2 = find.packed(&p, "w2_weight", nv, [e, h, ff]);
+            match (w13, w2) {
+                (Some(w13), Some(w2)) => layers.push(PackedLayer { w13, w2 }),
+                _ => find
+                    .problems
+                    .push(format!("layer {layer}'s experts are incomplete")),
+            }
+        }
+        let problems = find.problems;
+        if !problems.is_empty() {
+            return Err(LoadError::Mismatch(problems));
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            file,
+            layers,
+            hidden: h,
+            ff,
+            experts: e,
+            format: None,
+            cache: Mutex::new((HashMap::new(), VecDeque::new())),
+            // 128 experts of 32 MB (F32): 4 GB, a token's top 8 at sixteen layers.
+            capacity: 128,
+        })
+    }
+
+    /// The same experts put through `format` (a block floating-point format) as they are read, as
+    /// the card holds them: the host reference of a model whose experts the card stores so.
+    pub fn rounded(&self, format: Format) -> Self {
+        // A second mapping of the same file: each bank owns its map.
+        let f = std::fs::File::open(&self.path).expect("the checkpoint");
+        // SAFETY: as in `open`.
+        let file = unsafe { memmap2::Mmap::map(&f) }.expect("mapping the checkpoint");
+        Self {
+            path: self.path.clone(),
+            file,
+            layers: self.layers.clone(),
+            hidden: self.hidden,
+            ff: self.ff,
+            experts: self.experts,
+            format: Some(format),
+            cache: Mutex::new((HashMap::new(), VecDeque::new())),
+            capacity: self.capacity,
+        }
+    }
+
+    pub fn format(&self) -> Option<Format> {
+        self.format
+    }
+
+    /// The dequantised rows of `w` (`rows x cols` of expert `expert`), PyTorch's `[out, in]`.
+    fn rows(&self, w: &Packed, expert: usize, rows: usize, cols: usize) -> Vec<f32> {
+        let bytes = &self.file[..];
+        let mut out = vec![0f32; rows * cols];
+        match w {
+            Packed::Nvfp4 {
+                codes,
+                scales,
+                factor,
+            } => {
+                let codes = &bytes[codes + expert * rows * cols / 2..][..rows * cols / 2];
+                let scales = &bytes[scales + expert * rows * cols / 16..][..rows * cols / 16];
+                let factor = factor[expert];
+                for (i, (dst, pair)) in out.chunks_mut(2).zip(codes).enumerate() {
+                    let scale = e4m3(scales[i * 2 / 16]);
+                    dst[0] = (E2M1[(pair & 0xf) as usize] * scale) * factor;
+                    dst[1] = (E2M1[(pair >> 4) as usize] * scale) * factor;
+                }
+            }
+            Packed::Mxfp8 { values, scales } => {
+                let values = &bytes[values + expert * rows * cols..][..rows * cols];
+                let scales = &bytes[scales + expert * rows * cols / 32..][..rows * cols / 32];
+                for (i, (dst, &v)) in out.iter_mut().zip(values).enumerate() {
+                    *dst = e4m3(v) * e8m0(scales[i / 32]);
+                }
+            }
+        }
+        out
+    }
+
+    /// Expert `expert` of layer `layer`, dequantised (and rounded, [`Self::rounded`]).
+    fn dequantise(&self, layer: usize, expert: usize) -> Expert {
+        let (h, ff) = (self.hidden, self.ff);
+        let packed = &self.layers[layer];
+        // w13: `[2 ff, h]`, gate row `f` at `2 f`, up row `f` at `2 f + 1` (`Interleave(dim=1)`).
+        let w13 = self.rows(&packed.w13, expert, 2 * ff, h);
+        let w2 = self.rows(&packed.w2, expert, h, ff);
+        let mut gate = vec![0f32; h * ff];
+        let mut up = vec![0f32; h * ff];
+        for f in 0..ff {
+            for c in 0..h {
+                gate[c * ff + f] = w13[2 * f * h + c];
+                up[c * ff + f] = w13[(2 * f + 1) * h + c];
+            }
+        }
+        let mut down = vec![0f32; ff * h];
+        for r in 0..h {
+            for c in 0..ff {
+                down[c * h + r] = w2[r * ff + c];
+            }
+        }
+        if let Some(format) = self.format {
+            gate = bfp_round_trip(&gate, ff, format);
+            up = bfp_round_trip(&up, ff, format);
+            down = bfp_round_trip(&down, h, format);
+        }
+        Expert { gate, up, down }
+    }
+
+    /// Expert `expert` of layer `layer`, from the cache or dequantised.
+    pub fn expert(&self, layer: usize, expert: usize) -> Arc<Expert> {
+        let key = (layer, expert);
+        if let Some(e) = self.cache.lock().unwrap().0.get(&key) {
+            return e.clone();
+        }
+        let made = Arc::new(self.dequantise(layer, expert));
+        let mut cache = self.cache.lock().unwrap();
+        let (map, order) = &mut *cache;
+        if map.insert(key, made.clone()).is_none() {
+            order.push_back(key);
+        }
+        while order.len() > self.capacity {
+            if let Some(old) = order.pop_front() {
+                map.remove(&old);
+            }
+        }
+        made
+    }
+
+    /// Layer `layer`'s experts `range` as the three dense matrices of a [`DenseChunk`]: `gate` and
+    /// `up` `[hidden, n ff]` and `down` `[n ff, hidden]`, row-major, `n` the range's length.
+    pub fn dense(&self, layer: usize, range: std::ops::Range<usize>) -> [Vec<f32>; 3] {
+        let (h, ff, e) = (self.hidden, self.ff, range.len());
+        let experts: Vec<Expert> = range
+            .into_par_iter()
+            .map(|x| self.dequantise(layer, x))
+            .collect();
+        let mut gate = vec![0f32; h * e * ff];
+        let mut up = vec![0f32; h * e * ff];
+        gate.par_chunks_mut(e * ff)
+            .zip(up.par_chunks_mut(e * ff))
+            .enumerate()
+            .for_each(|(c, (g, u))| {
+                for (x, ex) in experts.iter().enumerate() {
+                    g[x * ff..][..ff].copy_from_slice(&ex.gate[c * ff..][..ff]);
+                    u[x * ff..][..ff].copy_from_slice(&ex.up[c * ff..][..ff]);
+                }
+            });
+        let mut down = Vec::with_capacity(e * ff * h);
+        for ex in &experts {
+            down.extend_from_slice(&ex.down);
+        }
+        [gate, up, down]
+    }
+}
+
+/// The checkpoint: its directory under `vendor/weights/` and its file.
+const INKLING_FILES: (&str, &str) = ("inkling-2-mini", "model-00001-of-00001.safetensors");
+
+// ---------------------------------------------------------------------------------------------
+// The MoE.
+
+/// The routing of `x` (`[t, hidden]`): the top `top_k` experts by `sigmoid(router) + bias`
+/// ([`top_k_ids`], found once), each weighted by its unbiased score normalised over the `k` (summed
+/// in ascending expert order) and scaled by `route_scale`, as `transformers` gathers and normalises
+/// them.
+///
+/// The router's logits are F32, as the reference's (`mlp.gate` is kept in F32 there): on the card
+/// each a column of F32 products summed on the SFPU, not the Matrix Unit's product, whose TF32
+/// operands move a logit by about `2^-11` of its size, enough to swap the k-th expert for the next
+/// where their scores are that close.
+pub fn route<B: Backend>(cfg: &InklingConfig, moe: &Moe<B>, x: Tensor<B, 2>) -> Routing<B> {
+    let [t, h] = x.dims();
+    let k = cfg.top_k;
+    let weight = moe.gate.weight.val().cast(DType::F32); // [hidden, experts]
+    let x = x.cast(DType::F32);
+    let logits = Tensor::cat(
+        (0..t)
+            .map(|i| (x.clone().narrow(0, i, 1).reshape([h, 1]) * weight.clone()).sum_dim(0))
+            .collect(),
+        0,
+    );
+    let scores = sigmoid(logits);
+    let chosen = scores.clone() + moe.gate_bias.val().cast(DType::F32).unsqueeze::<2>();
+    let ids = top_k_ids(chosen, k);
+    let picked = scores.gather(1, ids.clone());
+    let sum = picked.clone().sum_dim(1).add_scalar(1e-20);
+    Routing {
+        ids,
+        weights: (picked / sum).mul_scalar(cfg.route_scale),
+        experts: cfg.experts,
+    }
+}
+
+/// Whether [`moe_experts`] takes the routed form on the card; on unless turned off.
+static ROUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Turn the routed form off (or back on), process-wide: off, the card computes every expert (the
+/// dense form). For gates' comparisons. Dev-facing.
+#[doc(hidden)]
+pub fn set_routed_experts(on: bool) {
+    ROUTED.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The MoE's output `[t, hidden]` for `x` (`[t, hidden]`, normed) and its routing (each token's
+/// experts and their weights, [`route`]'s). One arithmetic for both forms of the experts:
+/// `sum_e (w_e act_e) @ down_e`, `act_e = softcap(x gate_e, 4) sigmoid(x gate_e) softcap(x up_e, 25)`,
+/// the sum the product's over the chosen experts' rows in ascending expert order (a zero-weighted
+/// expert adds exact zeros).
+///
+/// - **Dense** ([`Moe`]'s three matrices, the card): every expert computed, two products of width
+///   `experts expert_ff` and one of depth `experts expert_ff`.
+/// - **From the bank** (the host): expert by expert, each routed expert's tokens through its own
+///   three products, the contributions added in ascending expert order: the same sum, apart from
+///   where its roundings fall. Reads the weights back: for a backend whose tensors are on the host.
+///
+/// The dense form and the bank take the weights as `[t, experts]` ([`Routing::dense`]); the routed
+/// form takes the ids and their weights as they are.
+pub fn moe_experts<B: Backend>(
+    cfg: &InklingConfig,
+    moe: &Moe<B>,
+    bank: Option<(&ExpertBank, usize)>,
+    x: Tensor<B, 2>,
+    routing: &Routing<B>,
+) -> Tensor<B, 2> {
+    let [t, h] = x.dims();
+    let (e, ff) = (cfg.experts, cfg.expert_ff);
+    let act = |g: Tensor<B, 2>, u: Tensor<B, 2>| {
+        softcap(g.clone(), cfg.gate_softcap) * sigmoid(g) * softcap(u, cfg.up_softcap)
+    };
+    let product = |a: Tensor<B, 2>, b: &Param<Tensor<B, 2>>| {
+        let weight = b.val();
+        let wdt = weight.dtype();
+        let a = if a.dtype() == wdt || wdt != DType::BF16 {
+            a
+        } else {
+            a.cast(wdt)
+        };
+        a.matmul(weight).cast(DType::F32)
+    };
+    // The routed form: each token's products read only its experts' blocks of the whole matrices,
+    // chosen on the card -- the dense form's arithmetic over the chosen blocks, bit for bit.
+    if moe.dense.len() == 1 && ROUTED.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Some(y) = routed_experts(cfg, &moe.dense[0], x.clone(), routing, &act) {
+            return y;
+        }
+    }
+    let w = routing.dense();
+    if !moe.dense.is_empty() {
+        let n = e / moe.dense.len();
+        let mut out: Option<Tensor<B, 2>> = None;
+        for (c, chunk) in moe.dense.iter().enumerate() {
+            let a = act(
+                product(x.clone(), &chunk.gate),
+                product(x.clone(), &chunk.up),
+            );
+            let wc = w.clone().narrow(1, c * n, n);
+            let scaled = a.reshape([t, n, ff]) * wc.reshape([t, n, 1]);
+            let y = product(scaled.reshape([t, n * ff]), &chunk.down);
+            out = Some(match out {
+                None => y,
+                Some(o) => o + y,
+            });
+        }
+        return out.expect("a chunk");
+    }
+    let (bank, layer) = bank.expect("the experts: dense on the module, or a bank");
+    let device = x.device();
+    let weights = w.into_data().convert::<f32>().to_vec::<f32>().unwrap();
+    // Every expert a token here is routed to, dequantised at once (each once), in parallel.
+    let mut wanted: Vec<usize> = (0..e)
+        .filter(|&j| (0..t).any(|i| weights[i * e + j] != 0.0))
+        .collect();
+    wanted.sort_unstable();
+    let fetched: HashMap<usize, Arc<Expert>> = wanted
+        .par_iter()
+        .map(|&j| (j, bank.expert(layer, j)))
+        .collect();
+    // Expert by expert, ascending: its tokens' rows through its three products, the result added
+    // to theirs. A token's output is its experts' contributions summed in ascending order.
+    let m = |v: &[f32], r: usize, c: usize| {
+        Tensor::<B, 2>::from_data(TensorData::new(v.to_vec(), [r, c]), &device)
+    };
+    let mut out = Tensor::<B, 2>::zeros([t, h], (&device, DType::F32));
+    for &j in &wanted {
+        let tokens: Vec<i64> = (0..t as i64)
+            .filter(|&i| weights[i as usize * e + j] != 0.0)
+            .collect();
+        let scale: Vec<f32> = tokens
+            .iter()
+            .map(|&i| weights[i as usize * e + j])
+            .collect();
+        let n = tokens.len();
+        let idx = Tensor::<B, 1, Int>::from_data(TensorData::new(tokens, [n]), &device);
+        let ex = &fetched[&j];
+        let xj = x.clone().select(0, idx.clone());
+        let a = act(
+            xj.clone().matmul(m(&ex.gate, h, ff)),
+            xj.matmul(m(&ex.up, h, ff)),
+        );
+        let scaled = a * m(&scale, n, 1);
+        let contribution = scaled.matmul(m(&ex.down, ff, h));
+        out = out.select_assign(0, idx, contribution, burn::tensor::IndexingUpdateOp::Add);
+    }
+    out
+}
+
+/// [`moe_experts`]' routed form on the card, or `None` where the card does not take it: for each
+/// token its routed experts' blocks (`routing`'s ids, found once by [`route`]) of `chunk`'s whole
+/// matrices read by
+/// routed products (`burn_tt::matmul_routed`): `gate` and `up` `[1, k ff]`, the activation, each
+/// expert's block scaled by its weight, `down` over the `k` blocks in ascending expert order. The
+/// dense form's operations on the chosen experts' columns, so the same bits: its unchosen columns
+/// are computed apart and weighted zero, and their zero rows of `down` add exact zeros to the same
+/// ascending chain.
+fn routed_experts<B: Backend>(
+    cfg: &InklingConfig,
+    chunk: &DenseChunk<B>,
+    x: Tensor<B, 2>,
+    routing: &Routing<B>,
+    act: &dyn Fn(Tensor<B, 2>, Tensor<B, 2>) -> Tensor<B, 2>,
+) -> Option<Tensor<B, 2>> {
+    use burn_tt::Routed;
+    let [t, _] = x.dims();
+    let (k, ff) = (routing.k(), cfg.expert_ff);
+    if ff % 32 != 0 || x.dtype() != DType::F32 {
+        return None;
+    }
+    let block = ff / 32;
+    let (gate, up, down) = (chunk.gate.val(), chunk.up.val(), chunk.down.val());
+    let (ids, picked) = (&routing.ids, &routing.weights);
+    let rows = (0..t)
+        .map(|i| {
+            let xi = if t == 1 {
+                x.clone()
+            } else {
+                x.clone().narrow(0, i, 1)
+            };
+            let g = burn_tt::matmul_routed(&xi, &gate, ids, [i, k], block, Routed::Columns)?;
+            let u = burn_tt::matmul_routed(&xi, &up, ids, [i, k], block, Routed::Columns)?;
+            let wi = picked.clone().narrow(0, i, 1);
+            let scaled = act(g, u).reshape([1, k, ff]) * wi.reshape([1, k, 1]);
+            burn_tt::matmul_routed(
+                &scaled.reshape([1, k * ff]),
+                &down,
+                ids,
+                [i, k],
+                block,
+                Routed::Rows,
+            )
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(if t == 1 {
+        rows.into_iter().next().expect("a row")
+    } else {
+        Tensor::cat(rows, 0)
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Attention residuals, messages and convolutions.
+
+/// `transformers`' `Inkling2LoopBlockAttentionResidual`: for each query (`queries`, `[q, hidden]`),
+/// the softmax mix (scaled by `hidden^-0.5`) of `normed`, the states already RMS-normalised (each
+/// `[1, t, hidden]`, [`unit`]), as `[1, t, hidden]` each.
+pub fn attention_residual<B: Backend>(
+    queries: Tensor<B, 2>,
+    normed: &[Tensor<B, 3>],
+) -> Vec<Tensor<B, 3>> {
+    let [nq, h] = queries.dims();
+    let [_, t, _] = normed[0].dims();
+    // `[1, t, n, h]`: the position as the batch, the states as the keys and values, as the
+    // reference's `eager_attention_forward` takes them.
+    let stacked = Tensor::cat(
+        normed
+            .iter()
+            .map(|s| s.clone().reshape([1, t, 1, h]))
+            .collect(),
+        2,
+    );
+    let q = queries.cast(DType::F32).reshape([1, 1, nq, h]);
+    let q = if t == 1 { q } else { q.expand([1, t, nq, h]) };
+    let scores = q
+        .matmul(stacked.clone().swap_dims(2, 3))
+        .mul_scalar((h as f64).powf(-0.5));
+    let mixed = burn::tensor::activation::softmax(scores, 3).matmul(stacked); // [1, t, nq, h]
+    (0..nq)
+        .map(|q| mixed.clone().narrow(2, q, 1).reshape([1, t, h]))
+        .collect()
+}
+
+impl<B: Backend> Gate<B> {
+    /// `(1 - tanh(z F)) x + tanh(z G) m`, `z = [rms(x); rms(m)] D`.
+    fn forward(&self, x: Tensor<B, 3>, m: Tensor<B, 3>, ones: &Ones<B>, eps: f64) -> Tensor<B, 3> {
+        let z = Tensor::cat(
+            vec![
+                unit(x.clone(), &ones.hidden, eps),
+                unit(m.clone(), &ones.hidden, eps),
+            ],
+            2,
+        );
+        let z = project(z, &self.down);
+        let forget = project(z.clone(), &self.forget).tanh();
+        let gain = project(z, &self.gain).tanh();
+        (forget.neg().add_scalar(1.0)) * x + gain * m
+    }
+}
+
+/// A depthwise causal convolution of `x` (`[1, t, c]`) after the `kernel - 1` inputs in `state`
+/// (`[1, kernel - 1, c]`), whose taps are `taps` (`[1, kernel, c]`, row `j` the window's `j`th input,
+/// the oldest first) plus, for each token, `extra(j)` (`[1, t, c]`, the dynamic taps), plus `x`,
+/// divided by `scale`; `state` becomes the last `kernel - 1` inputs (or what `carry` selects of
+/// `[state, x]`'s rows: a padded chunk's). One token's window is one product and one sum.
+fn convolve<B: Backend>(
+    x: Tensor<B, 3>,
+    state: &mut Tensor<B, 3>,
+    taps: Tensor<B, 3>,
+    extra: Option<&dyn Fn(usize) -> Tensor<B, 3>>,
+    scale: f64,
+    carry: Option<&Tensor<B, 1, Int>>,
+) -> Tensor<B, 3> {
+    let [n, t, c] = x.dims();
+    let [_, kernel, _] = taps.dims();
+    let past = kernel - 1;
+    let x = x.cast(DType::F32);
+    let padded = Tensor::cat(vec![state.clone(), x.clone()], 1);
+    *state = match carry {
+        None => padded.clone().narrow(1, t, past),
+        Some(rows) => padded
+            .clone()
+            .reshape([past + t, c])
+            .select(0, rows.clone())
+            .reshape([n, past, c]),
+    };
+    let out = if t == 1 {
+        let taps = match extra {
+            None => taps,
+            Some(extra) => taps + Tensor::cat((0..kernel).map(extra).collect(), 1),
+        };
+        (padded * taps).sum_dim(1)
+    } else {
+        let tap = |j: usize| {
+            let row = taps.clone().narrow(1, j, 1);
+            match extra {
+                None => row,
+                Some(extra) => row + extra(j),
+            }
+        };
+        let mut out = padded.clone().narrow(1, 0, t) * tap(0);
+        for j in 1..kernel {
+            out = out + padded.clone().narrow(1, j, t) * tap(j);
+        }
+        out
+    };
+    (out + x).div_scalar(scale)
+}
+
+impl<B: Backend> Conv<B> {
+    /// `(conv(x) + x) / sqrt(kernel + 1)` (`Inkling2LoopShortConvolution`).
+    fn forward(
+        &self,
+        x: Tensor<B, 3>,
+        state: &mut Tensor<B, 3>,
+        carry: Option<&Tensor<B, 1, Int>>,
+    ) -> Tensor<B, 3> {
+        let taps = self
+            .taps
+            .as_ref()
+            .map_or_else(|| taps_of(&self.weight), |t| t.val());
+        let kernel = taps.dims()[1];
+        convolve(x, state, taps, None, ((kernel + 1) as f64).sqrt(), carry)
+    }
+}
+
+impl<B: Backend> KvConv<B> {
+    /// The key or value convolution of `x` (the projection, `[1, t, kv]`), with `input` (the
+    /// projection's input) for the dynamic taps.
+    fn forward(
+        &self,
+        cfg: &InklingConfig,
+        x: Tensor<B, 3>,
+        input: Tensor<B, 3>,
+        state: &mut Tensor<B, 3>,
+        carry: Option<&Tensor<B, 1, Int>>,
+    ) -> Tensor<B, 3> {
+        let k = cfg.conv_kernel;
+        let prepared = match &self.taps {
+            Some(_) => None,
+            None => {
+                let mut prepared = self.clone();
+                prepared.prepare(cfg.kv_heads);
+                Some(prepared)
+            }
+        };
+        let this = prepared.as_ref().unwrap_or(self);
+        let taps = this.taps.as_ref().expect("prepared").val();
+        let Some(proj) = &self.weight_proj else {
+            return convolve(x, state, taps, None, ((k + 1) as f64).sqrt(), carry);
+        };
+        let [_, t, c] = x.dims();
+        let kh = cfg.kv_heads;
+        let per_head = c / kh;
+        // `dynamic[t, head, lag]`, lag 0 the current token; input `j` of the window is
+        // `kernel - 1 - j` tokens back.
+        let dynamic = project(input, proj).cast(DType::F32).reshape([1, t, kh, k]);
+        let scale = ((2 * k + 1) as f64).sqrt();
+        if t == 1 {
+            // A decode row's taps at once: `dynamic`'s lags in window order (`flip`), a column a
+            // head, added to the static taps by head -- the sums the rows below make, as one op.
+            let heads = this.heads.as_ref().expect("prepared").val();
+            let lags = dynamic.flip([3]).swap_dims(2, 3).reshape([1, k, kh, 1]);
+            let taps = (heads + lags).reshape([1, k, c]);
+            return convolve(x, state, taps, None, scale, carry);
+        }
+        let extra = |j: usize| {
+            dynamic
+                .clone()
+                .narrow(3, k - 1 - j, 1)
+                .expand([1, t, kh, per_head])
+                .reshape([1, t, c])
+        };
+        convolve(x, state, taps, Some(&extra), scale, carry)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Attention.
+
+/// What every attention of one pass shares, made once from its tokens' positions.
+pub struct RelativeIndex<B: Backend> {
+    /// Rows of the per-pass `[t extent, heads]` table each `(query, key)` reads: the query's row
+    /// times `extent`, plus the distance clamped into `0..extent`.
+    index: Tensor<B, 1, Int>,
+    /// `(query, key)` pairs at or past the extent, whose bias is zero: `[1, 1, t, len]`.
+    far: Tensor<B, 4, Bool>,
+    /// Keys a full layer's query must not see (later positions), and a sliding layer's (later, or
+    /// `window` or more back): `[1, 1, t, len]`.
+    full_mask: Tensor<B, 4, Bool>,
+    sliding_mask: Tensor<B, 4, Bool>,
+    /// The full layers' log scale of each query, `[1, t, 1, 1]`; `None` where every position is
+    /// below the floor (the scale is exactly 1).
+    tau: Option<Tensor<B, 4>>,
+    len: usize,
+}
+
+impl<B: Backend> RelativeIndex<B> {
+    /// For queries at `positions` (`[t]`) over the first `len` positions; `below_floor` when every
+    /// position is known to be below `log_floor - 1`.
+    pub fn new(
+        cfg: &InklingConfig,
+        positions: Tensor<B, 1, Int>,
+        len: usize,
+        below_floor: bool,
+    ) -> Self {
+        let [t] = positions.dims();
+        let device = positions.device();
+        assert_eq!(
+            cfg.window, cfg.rel_extent,
+            "one position table extent for both kinds of layer"
+        );
+        let extent = cfg.rel_extent as i64;
+        let keys = Tensor::<B, 1, Int>::arange(0..len as i64, &device);
+        let d = positions.clone().reshape([t, 1]).expand([t, len])
+            - keys.reshape([1, len]).expand([t, len]);
+        let later = d.clone().lower_elem(0);
+        let far = d.clone().greater_equal_elem(extent);
+        let sliding_mask = later
+            .clone()
+            .bool_or(d.clone().greater_equal_elem(cfg.window as i64));
+        let rows = Tensor::<B, 1, Int>::arange(0..t as i64, &device)
+            .mul_scalar(extent)
+            .reshape([t, 1])
+            .expand([t, len]);
+        let index = (d.clamp(0, extent - 1) + rows).reshape([t * len]);
+        let tau = (!below_floor).then(|| {
+            let p = positions
+                .float()
+                .add_scalar(1.0)
+                .div_scalar(cfg.log_floor as f64);
+            p.clamp_min(1.0)
+                .log()
+                .mul_scalar(cfg.log_alpha)
+                .add_scalar(1.0)
+                .reshape([1, t, 1, 1])
+        });
+        Self {
+            index,
+            far: far.reshape([1, 1, t, len]),
+            full_mask: later.reshape([1, 1, t, len]),
+            sliding_mask: sliding_mask.reshape([1, 1, t, len]),
+            tau,
+            len,
+        }
+    }
+}
+
+/// The attention's keys and values: what is attended, given this pass's new ones.
+pub trait KvSlot<B: Backend> {
+    /// Store `k` and `v` (`[1, kv_heads, t, head_dim]`) and return every attended position's,
+    /// `[1, kv_heads, len, head_dim]`.
+    fn store(&mut self, k: Tensor<B, 4>, v: Tensor<B, 4>) -> (Tensor<B, 4>, Tensor<B, 4>);
+}
+
+impl<B: Backend> Attention<B> {
+    /// The attention of a layer: queries, gate, sink and position bias from `q_in`, keys from
+    /// `k_in`, values from `v_in` (each `[1, t, hidden]`, normed).
+    #[allow(clippy::too_many_arguments)]
+    fn forward(
+        &self,
+        cfg: &InklingConfig,
+        full: bool,
+        q_in: Tensor<B, 3>,
+        k_in: Tensor<B, 3>,
+        v_in: Tensor<B, 3>,
+        kv: &mut dyn KvSlot<B>,
+        conv: [&mut Tensor<B, 3>; 2],
+        carry: Option<&Tensor<B, 1, Int>>,
+        at: &RelativeIndex<B>,
+        ones: &Ones<B>,
+    ) -> Tensor<B, 3> {
+        let [_, t, _] = q_in.dims();
+        let (hs, kvh, hd, dr) = (cfg.heads, cfg.kv_heads, cfg.head_dim, cfg.d_rel);
+        let [k_state, v_state] = conv;
+        let log_scaled = |x: Tensor<B, 4>| match (&at.tau, full) {
+            (Some(tau), true) => {
+                let [a, b, c, d] = x.dims();
+                x * tau.clone().expand([a, b, c, d])
+            }
+            _ => x,
+        };
+        // Queries: `[1, heads, t, hd]`, clipped after their learned scale.
+        let q = project(q_in.clone(), &self.wq_du).cast(DType::F32)
+            * self
+                .q_l2_clip
+                .scale
+                .val()
+                .cast(DType::F32)
+                .reshape([1, 1, hs * hd]);
+        let q = l2_clip(q.reshape([1, t, hs, hd]), cfg.qk_clip);
+        let q = log_scaled(q).swap_dims(1, 2);
+        // Keys and values: projected, convolved, then clipped (keys) or normed (values).
+        let kp = project(k_in.clone(), &self.wk_dv);
+        let k = self.k_sconv.forward(cfg, kp, k_in, k_state, carry);
+        let k = l2_clip(k.reshape([1, t, kvh, hd]), cfg.qk_clip).swap_dims(1, 2);
+        let vp = project(v_in.clone(), &self.wv_dv);
+        let v = self.v_sconv.forward(cfg, vp, v_in, v_state, carry);
+        let v = unit(v.reshape([1, t, kvh, hd]), &ones.head, cfg.eps).swap_dims(1, 2);
+        let (k, v) = kv.store(k, v);
+        let len = at.len;
+        // The position bias: each head's state times the profiles, read at each pair's distance.
+        let rs = project(q_in.clone(), &self.wr_du).cast(DType::F32)
+            * self
+                .rel_l2_clip
+                .scale
+                .val()
+                .cast(DType::F32)
+                .reshape([1, 1, hs * dr]);
+        let rs = l2_clip(rs.reshape([1, t, hs, dr]), cfg.rel_clip);
+        let rs = log_scaled(rs).reshape([t * hs, dr]);
+        let proj = self.rel_logits_proj.proj.val().cast(DType::F32);
+        let extent = proj.dims()[1];
+        // `[t, heads, extent]` -> rows `(query, distance)`, a column a head.
+        let table = rs
+            .matmul(proj)
+            .reshape([t, hs, extent])
+            .swap_dims(1, 2)
+            .reshape([t * extent, hs]);
+        let bias = table
+            .select(0, at.index.clone())
+            .reshape([1, t, len, hs])
+            .permute([0, 3, 1, 2])
+            .mask_fill(at.far.clone().expand([1, hs, t, len]), 0.0);
+        let sink = project(q_in.clone(), &self.attn_sink_proj)
+            .cast(DType::F32)
+            .reshape([1, t, hs])
+            .swap_dims(1, 2)
+            .reshape([1, hs, t, 1]);
+        let mask = if full {
+            &at.full_mask
+        } else {
+            &at.sliding_mask
+        };
+        // The softmax over the scores and the sink, the sink's column dropped: one op a decode
+        // step on the card (`crate::attention_sinks`), the composition elsewhere.
+        let o = crate::attention_sinks::attention_sinks(
+            q,
+            k,
+            v,
+            mask.clone(),
+            bias,
+            sink,
+            (hd as f64).powf(-0.5),
+        );
+        let o = o.swap_dims(1, 2).reshape([1, t, hs * hd]);
+        let gate = sigmoid(project(q_in, &self.gate_attn).cast(DType::F32));
+        project(o * gate, &self.wo_ud).cast(DType::F32)
+    }
+}
+
+/// One visit's state: its keys and values (as its [`KvSlot`] keeps them) and four convolution
+/// states (key, value, after the attention, after the MoE), `[1, kernel - 1, channels]`.
+pub struct Convs<B: Backend> {
+    pub k: Tensor<B, 3>,
+    pub v: Tensor<B, 3>,
+    pub attn: Tensor<B, 3>,
+    pub mlp: Tensor<B, 3>,
+}
+
+impl<B: Backend> Convs<B> {
+    fn zeros(cfg: &InklingConfig, device: &B::Device) -> Self {
+        let past = cfg.conv_kernel - 1;
+        let kv = cfg.kv_heads * cfg.head_dim;
+        let z = |c: usize| Tensor::zeros([1, past, c], (device, DType::F32));
+        Self {
+            k: z(kv),
+            v: z(kv),
+            attn: z(cfg.hidden),
+            mlp: z(cfg.hidden),
+        }
+    }
+}
+
+impl<B: Backend> Inkling<B> {
+    /// One layer visit: `x` the running state (`[1, t, hidden]`) and `nx` its RMS-normalised form,
+    /// `blocks` the finished block states (normalised), `messages` the previous pass's four (query,
+    /// key, value, MLP) in passes after the first. Returns the layer's output.
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        &self,
+        layer: usize,
+        x: Tensor<B, 3>,
+        nx: &Tensor<B, 3>,
+        blocks: &[Tensor<B, 3>],
+        messages: Option<&[Tensor<B, 3>; 4]>,
+        kv: &mut dyn KvSlot<B>,
+        convs: &mut Convs<B>,
+        carry: Option<&Tensor<B, 1, Int>>,
+        at: &RelativeIndex<B>,
+    ) -> Tensor<B, 3> {
+        let cfg = &self.config;
+        let l = &self.layers[layer];
+        let full = cfg.is_full(layer);
+        let ones = &self.ones();
+        let eps = cfg.eps;
+        let with = |more: &[&Tensor<B, 3>]| {
+            let mut s = blocks.to_vec();
+            s.extend(more.iter().map(|t| (*t).clone()));
+            s
+        };
+        let gates = l.controllers.as_ref().filter(|_| messages.is_some());
+        let (q_in, k_in, v_in) = if full {
+            let (q, k, v) = match &l.attn_queries {
+                None => (x.clone(), x.clone(), x.clone()),
+                Some(queries) => {
+                    let mut out = attention_residual(queries.val(), &with(&[nx])).into_iter();
+                    let q = out.next().unwrap();
+                    let k = out.next().unwrap();
+                    (q, k, out.next().unwrap())
+                }
+            };
+            let (q, k, v) = match (gates, messages) {
+                (Some(g), Some(m)) => (
+                    g.attn.forward(q, m[0].clone(), ones, eps),
+                    g.k.forward(k, m[1].clone(), ones, eps),
+                    g.v.forward(v, m[2].clone(), ones, eps),
+                ),
+                _ => (q, k, v),
+            };
+            (
+                l.q_input_norm.as_ref().unwrap().forward(q),
+                l.k_input_norm.as_ref().unwrap().forward(k),
+                l.v_input_norm.as_ref().unwrap().forward(v),
+            )
+        } else {
+            let h = match &l.attn_query {
+                None => x.clone(),
+                Some(query) => {
+                    attention_residual(query.val().unsqueeze::<2>(), &with(&[nx])).remove(0)
+                }
+            };
+            let norm = l.attn_norm.as_ref().unwrap();
+            match (gates, messages) {
+                (Some(g), Some(m)) => (
+                    norm.forward(g.attn.forward(h.clone(), m[0].clone(), ones, eps)),
+                    norm.forward(g.k.forward(h.clone(), m[1].clone(), ones, eps)),
+                    norm.forward(g.v.forward(h, m[2].clone(), ones, eps)),
+                ),
+                _ => {
+                    let h = norm.forward(h);
+                    (h.clone(), h.clone(), h)
+                }
+            }
+        };
+        let a = l.attn.forward(
+            cfg,
+            full,
+            q_in,
+            k_in,
+            v_in,
+            kv,
+            [&mut convs.k, &mut convs.v],
+            carry,
+            at,
+            ones,
+        );
+        let a = l.attn_sconv.forward(a, &mut convs.attn, carry);
+        let boundary = layer % cfg.block == 0;
+        let residual = if boundary { a } else { x.cast(DType::F32) + a };
+        let nr = unit(residual.clone(), &ones.hidden, eps);
+        let states = if boundary {
+            with(&[nx, &nr])
+        } else {
+            with(&[&nr])
+        };
+        let m_in = attention_residual(l.mlp_query.val().unsqueeze::<2>(), &states).remove(0);
+        let m_in = match (gates, messages) {
+            (Some(g), Some(m)) => g.mlp.forward(m_in, m[3].clone(), ones, eps),
+            _ => m_in,
+        };
+        let m_in = l.mlp_norm.forward(m_in);
+        let [_, t, h] = m_in.dims();
+        let flat = m_in.reshape([t, h]);
+        let routing = route(cfg, &l.mlp, flat.clone());
+        let bank = self.bank.as_deref().map(|b| (b, layer));
+        let y = moe_experts(cfg, &l.mlp, bank, flat, &routing).reshape([1, t, h]);
+        let y = l.mlp_sconv.forward(y, &mut convs.mlp, carry);
+        residual + y
+    }
+
+    /// Every visit of `x` (embedded, `[1, t, hidden]`), each with its slot's keys, values and
+    /// convolution states, then the final mix and norm: `[1, t, hidden]`. Block states are kept
+    /// RMS-normalised, each normalised once where it is made: every read of one normalises it.
+    fn decode(
+        &self,
+        x: Tensor<B, 3>,
+        kv: &mut [Box<dyn KvSlot<B> + '_>],
+        convs: &mut [Convs<B>],
+        carry: Option<&Tensor<B, 1, Int>>,
+        at: &RelativeIndex<B>,
+    ) -> Tensor<B, 3> {
+        let cfg = &self.config;
+        let ones = &self.ones();
+        let eps = cfg.eps;
+        let norm = |t: &Tensor<B, 3>| unit(t.clone(), &ones.hidden, eps);
+        let mut h = x;
+        let mut blocks: Vec<Tensor<B, 3>> = Vec::new();
+        let mut pre: Option<(Tensor<B, 3>, Vec<Tensor<B, 3>>)> = None;
+        let mut messages_from: Option<Vec<Tensor<B, 3>>> = None;
+        let pre_blocks = cfg.loop_start / cfg.block;
+        for visit in cfg.visits() {
+            let Visit { layer, pass, slot } = visit;
+            if layer == cfg.loop_start && cfg.is_loop(layer) {
+                if pass == 0 {
+                    pre = Some((h.clone(), blocks.clone()));
+                } else {
+                    // The previous pass's block states past its first (`transformers` skips the one
+                    // the pass appended at its first layer) and its output; restart from the
+                    // prelude's state.
+                    let mut from = blocks[pre_blocks + 1..].to_vec();
+                    from.push(norm(&h));
+                    messages_from = Some(from);
+                    let (ph, pb) = pre.clone().expect("the prelude's state");
+                    h = ph;
+                    blocks = pb;
+                }
+            }
+            let messages = match (&messages_from, pass > 0) {
+                (Some(from), true) => {
+                    let i = layer - cfg.loop_start;
+                    let rows = |q: &Option<Param<Tensor<B, 2>>>, r: usize| {
+                        q.as_ref()
+                            .expect("message queries")
+                            .val()
+                            .narrow(0, 2 * i + r, 1)
+                    };
+                    let queries = Tensor::cat(
+                        vec![
+                            rows(&self.message_queries, 0),
+                            rows(&self.message_kv_queries, 0),
+                            rows(&self.message_kv_queries, 1),
+                            rows(&self.message_queries, 1),
+                        ],
+                        0,
+                    );
+                    let m = attention_residual(queries, from);
+                    Some([m[0].clone(), m[1].clone(), m[2].clone(), m[3].clone()])
+                }
+                _ => None,
+            };
+            let nh = norm(&h);
+            let out = self.visit(
+                layer,
+                h,
+                &nh,
+                &blocks,
+                messages.as_ref(),
+                kv[slot].as_mut(),
+                &mut convs[slot],
+                carry,
+                at,
+            );
+            if layer % cfg.block == 0 {
+                blocks.push(nh);
+            }
+            h = out;
+        }
+        let mut states = blocks;
+        states.push(norm(&h));
+        let mixed = attention_residual(self.output_query.val().unsqueeze::<2>(), &states).remove(0);
+        self.norm.forward(mixed)
+    }
+
+    /// The logits `[1, unpadded_vocab]` of a normed row `[1, hidden]`, soft-capped.
+    fn head(&self, last: Tensor<B, 2>) -> Tensor<B, 2> {
+        let cfg = &self.config;
+        let product = |last: Tensor<B, 2>, weight: Tensor<B, 2>| {
+            if weight.dtype() == DType::BF16 {
+                // The BF16 table read where it lies, an F32 result (`burn_tt::matmul_wide`).
+                let last = last.cast(DType::F32);
+                burn_tt::matmul_wide(&last, &weight)
+                    .unwrap_or_else(|| last.matmul(weight.cast(DType::F32)))
+            } else {
+                last.matmul(weight).cast(DType::F32)
+            }
+        };
+        let logits = if self.unembed_parts.is_empty() {
+            product(last, self.unembed.weight.val())
+        } else {
+            Tensor::cat(
+                self.unembed_parts
+                    .iter()
+                    .map(|w| product(last.clone(), w.val()))
+                    .collect(),
+                1,
+            )
+        };
+        let logits = if logits.dims()[1] > cfg.unpadded_vocab {
+            logits.narrow(1, 0, cfg.unpadded_vocab)
+        } else {
+            logits
+        };
+        softcap(logits, cfg.logit_softcap)
+    }
+
+    /// The normed embedding rows of `tokens` (`[1, t]`), F32.
+    pub fn embed(&self, tokens: Tensor<B, 2, Int>) -> Tensor<B, 3> {
+        if self.embed_parts.is_empty() {
+            return self
+                .embed_norm
+                .forward(self.embed.forward(tokens).cast(DType::F32));
+        }
+        // Each piece's rows of the tokens it holds, the others' masked to zero, summed.
+        let [n, t] = tokens.dims();
+        let ids = tokens.reshape([t]);
+        let mut rows: Option<Tensor<B, 2>> = None;
+        let mut first = 0i64;
+        for part in &self.embed_parts {
+            let w = part.val();
+            let len = w.dims()[0] as i64;
+            let local = ids.clone().sub_scalar(first);
+            let inside = local
+                .clone()
+                .greater_equal_elem(0)
+                .bool_and(local.clone().lower_elem(len));
+            let got = w
+                .select(0, local.clamp(0, len - 1))
+                .cast(DType::F32)
+                .mask_fill(
+                    inside
+                        .bool_not()
+                        .reshape([t, 1])
+                        .expand([t, self.config.hidden]),
+                    0.0,
+                );
+            rows = Some(match rows {
+                None => got,
+                Some(r) => r + got,
+            });
+            first += len;
+        }
+        let x = rows.expect("a piece").reshape([n, t, self.config.hidden]);
+        self.embed_norm.forward(x)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Construction and loading.
+
+/// Widens every float parameter to F32 that is not F32 already, but for the tables when
+/// `keep_tables` (the BF16 embedding table and head of [`Inkling::pretrained_for_inference`]).
+struct ToF32 {
+    keep_tables: bool,
+    path: Vec<String>,
+}
+
+impl<B: Backend> ModuleMapper<B> for ToF32 {
+    fn enter_module(&mut self, name: &str, _container: &str) {
+        self.path.push(name.to_string());
+    }
+
+    fn exit_module(&mut self, _name: &str, _container: &str) {
+        self.path.pop();
+    }
+
+    fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
+        let table = matches!(
+            self.path.first().map(String::as_str),
+            Some("embed" | "unembed")
+        );
+        if self.keep_tables && table {
+            return param;
+        }
+        param.map(|t| {
+            if t.dtype() == DType::F32 {
+                t
+            } else {
+                t.cast(DType::F32)
+            }
+        })
+    }
+}
+
+impl<B: Backend> Inkling<B> {
+    /// The architecture `config` describes, with random weights and random dense experts (a model to
+    /// test the code on, not to run).
+    pub fn new(config: &InklingConfig, device: &B::Device) -> Self {
+        let mut model = Self::skeleton(config, device);
+        let (h, e, ff) = (config.hidden, config.experts, config.expert_ff);
+        for l in &mut model.layers {
+            let n = config.expert_chunk();
+            l.mlp.dense = (0..e / n)
+                .map(|_| DenseChunk {
+                    gate: param([h, n * ff], device),
+                    up: param([h, n * ff], device),
+                    down: Param::from_tensor(Tensor::random(
+                        [n * ff, h],
+                        Distribution::Normal(0.0, 0.05),
+                        device,
+                    )),
+                })
+                .collect();
+        }
+        model.prepared()
+    }
+
+    /// The architecture without its experts (a pretrained model's bank holds them).
+    fn skeleton(config: &InklingConfig, device: &B::Device) -> Self {
+        config.check();
+        let looped = config.loop_len() > 0;
+        Self {
+            embed: EmbeddingConfig::new(config.vocab, config.hidden).init(device),
+            embed_norm: Norm::new(config.hidden, config.eps, device),
+            layers: (0..config.layers)
+                .map(|i| Layer::new(config, i, device))
+                .collect(),
+            norm: Norm::new(config.hidden, config.eps, device),
+            unembed: linear(config.hidden, config.vocab, device),
+            output_query: param([config.hidden], device),
+            message_queries: looped.then(|| param([2 * config.loop_len(), config.hidden], device)),
+            message_kv_queries: looped
+                .then(|| param([2 * config.loop_len(), config.hidden], device)),
+            config: *config,
+            bank: None,
+            embed_parts: Vec::new(),
+            unembed_parts: Vec::new(),
+            ones_hidden: Param::from_tensor(Tensor::ones([config.hidden], device)),
+            ones_head: Param::from_tensor(Tensor::ones([config.head_dim], device)),
+            numerics: None,
+        }
+    }
+
+    fn ones(&self) -> Ones<B> {
+        Ones {
+            hidden: self.ones_hidden.val(),
+            head: self.ones_head.val(),
+        }
+    }
+
+    /// The same model with what each step would otherwise make again made once: every
+    /// convolution's taps as rows. A model is made prepared ([`Self::new`], [`Self::pretrained`]).
+    pub fn prepared(mut self) -> Self {
+        for l in &mut self.layers {
+            l.attn_sconv.prepare();
+            l.mlp_sconv.prepare();
+            l.attn.k_sconv.prepare(self.config.kv_heads);
+            l.attn.v_sconv.prepare(self.config.kv_heads);
+        }
+        self
+    }
+
+    pub fn config(&self) -> &InklingConfig {
+        &self.config
+    }
+
+    pub fn device(&self) -> B::Device {
+        self.ones_hidden.val().device()
+    }
+
+    /// The pretrained checkpoint (`cargo xtask fetch-weights --model inkling-2-mini`) with the shape
+    /// `config` gives (the whole model, or a [`InklingConfig::prelude`]), in F32, its experts in an
+    /// [`ExpertBank`]. Every tensor of the file is consumed but the vision tower's and the experts'
+    /// (the bank reads those), and those of layers a prelude drops.
+    pub fn pretrained(
+        config: &InklingConfig,
+        device: &B::Device,
+    ) -> Result<(Self, Loaded), LoadError> {
+        let path = weights_files(INKLING_FILES.0, &[INKLING_FILES.1]);
+        let bank = ExpertBank::open(&path[0], config)?;
+        Self::load(config, device, path, bank, false)
+    }
+
+    fn load(
+        config: &InklingConfig,
+        device: &B::Device,
+        path: Vec<std::path::PathBuf>,
+        bank: ExpertBank,
+        bf16_tables: bool,
+    ) -> Result<(Self, Loaded), LoadError> {
+        Self::load_in(config, device, path, bank, bf16_tables, 1)
+    }
+
+    /// [`Self::load`] with the tables in `parts` pieces of the vocabulary (1: whole).
+    fn load_in(
+        config: &InklingConfig,
+        device: &B::Device,
+        path: Vec<std::path::PathBuf>,
+        bank: ExpertBank,
+        bf16_tables: bool,
+        parts: usize,
+    ) -> Result<(Self, Loaded), LoadError> {
+        let model = Self::skeleton(config, device);
+        let (model, loaded, stashed) =
+            load_checkpoint(model, &path[0], config, bf16_tables, parts > 1)?;
+        let mut model = model
+            .map(&mut ToF32 {
+                keep_tables: bf16_tables,
+                path: Vec::new(),
+            })
+            .prepared();
+        // The pieces, each `width` rows of the vocabulary (whole tiles), the last the rest.
+        let width = config.vocab.div_ceil(parts).div_ceil(32) * 32;
+        for (name, bits, shape) in stashed {
+            let bf16 = |v: Vec<u32>, shape: [usize; 2]| {
+                let v: Vec<burn::tensor::bf16> = v
+                    .into_iter()
+                    .map(|b| burn::tensor::bf16::from_bits(b as u16))
+                    .collect();
+                Param::from_tensor(Tensor::<B, 2>::from_data(TensorData::new(v, shape), device))
+            };
+            let (r, c) = (shape[0], shape[1]);
+            if name.ends_with(".unembed.weight") {
+                // `[hidden, vocab]`: pieces of columns.
+                model.unembed_parts = (0..c)
+                    .step_by(width)
+                    .map(|j0| {
+                        let w = width.min(c - j0);
+                        let mut v = Vec::with_capacity(r * w);
+                        for i in 0..r {
+                            v.extend_from_slice(&bits[i * c + j0..i * c + j0 + w]);
+                        }
+                        bf16(v, [r, w])
+                    })
+                    .collect();
+            } else {
+                // `[vocab, hidden]`: pieces of rows.
+                model.embed_parts = (0..r)
+                    .step_by(width)
+                    .map(|i0| {
+                        let n = width.min(r - i0);
+                        bf16(bits[i0 * c..(i0 + n) * c].to_vec(), [n, c])
+                    })
+                    .collect();
+            }
+        }
+        model.bank = Some(Arc::new(bank));
+        Ok((model, loaded))
+    }
+
+    /// The same model on another backend's `device`: every parameter's values copied (in the
+    /// module's visiting order), the bank shared. For a gate that runs one random model on two
+    /// backends.
+    /// Layer `layer`'s MoE: its router and experts, for [`route`] and [`moe_experts`].
+    pub fn moe(&self, layer: usize) -> &Moe<B> {
+        &self.layers[layer].mlp
+    }
+
+    pub fn copied_to<B2: Backend>(&self, device: &B2::Device) -> Inkling<B2> {
+        use burn::module::ModuleVisitor;
+        struct Collect(Vec<TensorData>);
+        impl<B: Backend> ModuleVisitor<B> for Collect {
+            fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
+                self.0.push(param.val().into_data());
+            }
+        }
+        struct Fill(std::vec::IntoIter<TensorData>);
+        impl<B: Backend> ModuleMapper<B> for Fill {
+            fn map_float<const D: usize>(
+                &mut self,
+                param: Param<Tensor<B, D>>,
+            ) -> Param<Tensor<B, D>> {
+                let data = self.0.next().expect("as many parameters");
+                param.map(|t| {
+                    assert_eq!(t.dims().to_vec(), data.shape.to_vec(), "the same shapes");
+                    Tensor::from_data(data, &t.device())
+                })
+            }
+        }
+        let mut collect = Collect(Vec::new());
+        Module::visit(self, &mut collect);
+        let dense = self.layers.iter().any(|l| !l.mlp.dense.is_empty());
+        let target = if dense {
+            Inkling::<B2>::new(&self.config, device)
+        } else {
+            Inkling::<B2>::skeleton(&self.config, device)
+        };
+        let mut fill = Fill(collect.0.into_iter());
+        let mut out = target.map(&mut fill);
+        assert!(fill.0.next().is_none(), "as many parameters");
+        out.bank = self.bank.clone();
+        out
+    }
+
+    /// The experts' bank, where the module does not hold them dense.
+    pub fn bank(&self) -> Option<&Arc<ExpertBank>> {
+        self.bank.as_ref()
+    }
+
+    /// The same model reading its experts from `bank` (a [`ExpertBank::rounded`] one, say).
+    pub fn with_bank(mut self, bank: Arc<ExpertBank>) -> Self {
+        self.bank = Some(bank);
+        self
+    }
+}
+
+impl<B: Backend> Inkling<B> {
+    /// The host reference of [`Inkling::for_inference`]: the same values in F32, every matrix the
+    /// card would store in a block format rounded as the card holds it (`quant::Emulated`), and
+    /// the bank's experts rounded to `experts` ([`ExpertBank::rounded`]). What the card's model
+    /// is checked against (the KV cache's BF16 rounding is the card's alone).
+    pub fn emulating(self, numerics: burn_tt::Numerics, experts: Format) -> Self {
+        let mut model =
+            crate::quant::apply(self, &plan(numerics, experts), &crate::quant::Emulated);
+        if experts != Format::F32 {
+            let bank = model.bank.as_ref().expect("a bank");
+            model.bank = Some(Arc::new(bank.rounded(experts)));
+        }
+        model
+    }
+}
+
+impl<B: burn_tt::storage::StorageBackend> Inkling<B> {
+    /// The model as inference runs it on the card under the numeric contract `numerics` (ADR 0006),
+    /// its experts dense matrices ([`Self::with_dense_experts`]):
+    ///
+    /// - **Reference**: the experts F32 (an NVFP4 value is not a BF16 one), the checkpoint's BF16
+    ///   matrices stored BF16 (exact), the embedding table BF16.
+    /// - **Performance**: the experts in `experts` (BFP8, or BFP4 the option), the attention's,
+    ///   the message gates' and the head's matrices BFP8, the embedding table BF16, the KV cache
+    ///   BF16 ([`FixedShapeDecoder::new_cache`]).
+    ///
+    /// Under both the router, the sinks, the dynamic taps' projections, the queries and every
+    /// scale stay F32: small, and the routing is the reference's own F32 ([`route`]).
+    pub fn for_inference(self, numerics: burn_tt::Numerics, experts: Format) -> Self {
+        let model = self.with_dense_experts(experts);
+        model.storing(numerics, experts)
+    }
+
+    /// The pretrained checkpoint on `device` as [`Self::for_inference`] makes it, the experts stored
+    /// before anything else is on the card: each layer's F32 matrix (1.36 GB) goes up to be stored
+    /// and the next one fits the hole it leaves. Loading the other weights first (their random
+    /// initialisation then the checkpoint's values, then their formats) leaves holes of every size,
+    /// and a later layer's F32 matrix found no run long enough in a channel (2026-11-25, card 1:
+    /// 668 MB free in the channel, its longest run 125 MB).
+    pub fn pretrained_for_inference(
+        config: &InklingConfig,
+        numerics: burn_tt::Numerics,
+        experts: Format,
+        device: &B::Device,
+    ) -> Result<(Self, Loaded), LoadError> {
+        let path = weights_files(INKLING_FILES.0, &[INKLING_FILES.1]);
+        let bank = ExpertBank::open(&path[0], config)?;
+        let dense: Vec<Vec<DenseChunk<B>>> = (0..config.layers)
+            .map(|i| dense_layer::<B>(&bank, i, config, experts, device))
+            .collect();
+        let bank_for_load = ExpertBank::open(&path[0], config)?;
+        let (mut model, loaded) = Self::load(config, device, path, bank_for_load, true)?;
+        for (l, chunks) in model.layers.iter_mut().zip(dense) {
+            l.mlp.dense = chunks;
+        }
+        model.bank = None;
+        Ok((model.storing(numerics, experts), loaded))
+    }
+
+    /// [`Self::pretrained_for_inference`] with the embedding table and the head in `parts` pieces:
+    /// what fits BFP8 experts on one card (run eagerly: its traces do not fit beside them). Stored
+    /// first, the experts leave ~611 MB a channel in runs shorter than a whole table's 232 MB.
+    pub fn pretrained_for_inference_in_parts(
+        config: &InklingConfig,
+        numerics: burn_tt::Numerics,
+        experts: Format,
+        device: &B::Device,
+        parts: usize,
+    ) -> Result<(Self, Loaded), LoadError> {
+        let path = weights_files(INKLING_FILES.0, &[INKLING_FILES.1]);
+        let bank = ExpertBank::open(&path[0], config)?;
+        let dense: Vec<Vec<DenseChunk<B>>> = (0..config.layers)
+            .map(|i| dense_layer::<B>(&bank, i, config, experts, device))
+            .collect();
+        let bank_for_load = ExpertBank::open(&path[0], config)?;
+        let (mut model, loaded) = Self::load_in(config, device, path, bank_for_load, true, parts)?;
+        for (l, chunks) in model.layers.iter_mut().zip(dense) {
+            l.mlp.dense = chunks;
+        }
+        model.bank = None;
+        Ok((model.storing(numerics, experts), loaded))
+    }
+
+    /// A model whose experts are dense already ([`Self::new`]'s random ones) as
+    /// [`Self::for_inference`] makes it: the experts stored in `experts`, the rest in `numerics`'
+    /// formats. For probes of the card's model at other shapes.
+    pub fn with_formats(mut self, numerics: burn_tt::Numerics, experts: Format) -> Self {
+        use burn_tt::storage::TensorStorageExt;
+        if experts != Format::F32 {
+            for l in &mut self.layers {
+                for c in &mut l.mlp.dense {
+                    for p in [&mut c.gate, &mut c.up, &mut c.down] {
+                        *p = p.clone().map(|t| t.with_storage(experts.storage()));
+                    }
+                }
+            }
+        }
+        self.storing(numerics, experts)
+    }
+
+    /// The non-expert matrices put into `numerics`' formats (the experts are already dense).
+    fn storing(self, numerics: burn_tt::Numerics, experts: Format) -> Self {
+        // Tables in pieces: the whole ones are never made, so the plan must not touch them.
+        let plan = if self.embed_parts.is_empty() {
+            plan(numerics, experts)
+        } else {
+            let p = crate::quant::Plan::new().rule("embed.weight", Format::F32);
+            plan_onto(p, numerics, experts)
+        };
+        let mut model = crate::quant::apply(self, &plan, &crate::quant::Native);
+        model.numerics = Some(numerics);
+        model
+    }
+
+    /// Every layer's experts made dense matrices on the module from the bank, stored in `format`
+    /// (F32, or a block floating-point format the card's products read where it lies): what the
+    /// card computes the MoE with. A layer's three F32 matrices pass through the host one at a time.
+    pub fn with_dense_experts(mut self, format: Format) -> Self {
+        let bank = self.bank.clone().expect("a bank to read the experts from");
+        let device = self.device();
+        let config = self.config;
+        for (i, l) in self.layers.iter_mut().enumerate() {
+            l.mlp.dense = dense_layer::<B>(&bank, i, &config, format, &device);
+        }
+        self.bank = None;
+        self
+    }
+}
+
+/// The checkpoint's name of a parameter at `path` (the module's), and whether the file holds it
+/// transposed (a PyTorch `Linear`'s `[out, in]`).
+fn checkpoint_name(path: &[String], containers: &[String]) -> (String, bool) {
+    let joined = path.join(".");
+    let linear = containers.last().is_some_and(|c| c.ends_with("Linear"));
+    let field = |i: usize| path.get(i).map(String::as_str);
+    let name = match (field(0), field(2)) {
+        (Some("layers"), Some("attn_query" | "attn_queries")) => {
+            let layer: usize = path[1].parse().expect("a layer index");
+            format!("attn_res.attn_queries.{}", layer - 1)
+        }
+        (Some("layers"), Some("mlp_query")) => format!("attn_res.mlp_queries.{}", path[1]),
+        (Some("layers"), Some("mlp")) if field(3) == Some("gate_bias") => {
+            format!("layers.{}.mlp.gate.bias", path[1])
+        }
+        (Some("layers"), Some("controllers")) => {
+            // `controllers.attn.down.weight` is the file's `controllers.attn.down_weight`.
+            format!(
+                "layers.{}.controllers.{}.{}_weight",
+                path[1], path[3], path[4]
+            )
+        }
+        (Some("layers"), Some("attn"))
+            if field(4) == Some("weight_proj") && field(5) == Some("weight") =>
+        {
+            format!("layers.{}.attn.{}.weight_proj", path[1], path[3])
+        }
+        (Some("output_query"), _) => "attn_res.output_query".into(),
+        (Some("message_queries"), _) => "middle_cycle_cross_pass_queries".into(),
+        (Some("message_kv_queries"), _) => "middle_cycle_cross_pass_kv_queries".into(),
+        _ => joined,
+    };
+    (format!("model.llm.{name}"), linear)
+}
+
+/// Fills a module's float parameters from the mapped checkpoint by [`checkpoint_name`], each in the
+/// file's values (BF16 or F32, read as F32), refusing a missing tensor or a shape mismatch.
+struct FromCheckpoint<'a> {
+    tensors: &'a safetensors::SafeTensors<'a>,
+    /// The embedding table and the head kept in the file's BF16 (logical BF16 tensors).
+    bf16_tables: bool,
+    /// The tables' values set aside (BF16 bits, the head transposed) rather than made whole on the
+    /// device: [`Inkling::pretrained_for_inference_in_parts`] makes them pieces.
+    stash_tables: bool,
+    stashed: Vec<(String, Vec<u32>, Vec<usize>)>,
+    path: Vec<String>,
+    containers: Vec<String>,
+    consumed: Vec<String>,
+    problems: Vec<String>,
+}
+
+impl<B: Backend> ModuleMapper<B> for FromCheckpoint<'_> {
+    fn enter_module(&mut self, name: &str, container: &str) {
+        self.path.push(name.to_string());
+        self.containers.push(container.to_string());
+    }
+
+    fn exit_module(&mut self, _name: &str, _container: &str) {
+        self.path.pop();
+        self.containers.pop();
+    }
+
+    fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
+        if self.path.first().is_some_and(|f| f.starts_with("ones_")) {
+            return param; // the unit norms' constants, not the checkpoint's
+        }
+        // The container a field is entered with is the struct that holds it: a `Linear`'s
+        // `weight` is entered with `Struct:Linear`.
+        let (name, transposed) = checkpoint_name(&self.path, &self.containers);
+        let view = match self.tensors.tensor(&name) {
+            Ok(v) => v,
+            Err(_) => {
+                self.problems.push(format!(
+                    "'{}' ({name}) is not in the file",
+                    self.path.join(".")
+                ));
+                return param;
+            }
+        };
+        // The shape without initialising the parameter: a lazy one is never made on the device,
+        // so nothing but the checkpoint's values takes room there.
+        let want = param.lazy_shape().to_vec();
+        let device = param.lazy_device();
+        let table = matches!(
+            name.as_str(),
+            "model.llm.embed.weight" | "model.llm.unembed.weight"
+        );
+        let bf16 = view.dtype() == safetensors::Dtype::BF16;
+        let mut shape = view.shape().to_vec();
+        let transpose = |bits: Vec<u32>, shape: &mut Vec<usize>| -> Vec<u32> {
+            if !(transposed && shape.len() == 2) {
+                return bits;
+            }
+            let (r, c) = (shape[0], shape[1]);
+            let mut t = vec![0u32; r * c];
+            for i in 0..r {
+                for j in 0..c {
+                    t[j * r + i] = bits[i * c + j];
+                }
+            }
+            *shape = vec![c, r];
+            t
+        };
+        let bits: Vec<u32> = match view.dtype() {
+            safetensors::Dtype::BF16 => view
+                .data()
+                .chunks(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]) as u32)
+                .collect(),
+            safetensors::Dtype::F32 => view
+                .data()
+                .chunks(4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect(),
+            other => {
+                self.problems.push(format!("'{name}' is {other:?}"));
+                return param;
+            }
+        };
+        let bits = transpose(bits, &mut shape);
+        if shape != want {
+            self.problems
+                .push(format!("'{name}' is {shape:?}, the module's {want:?}"));
+            return param;
+        }
+        if table && self.stash_tables {
+            assert!(bf16, "the checkpoint's tables are BF16");
+            self.stashed.push((name.clone(), bits, want));
+            self.consumed.push(name);
+            return param; // never made on the device
+        }
+        let data = if bf16 && table && self.bf16_tables {
+            let v: Vec<burn::tensor::bf16> = bits
+                .iter()
+                .map(|&b| burn::tensor::bf16::from_bits(b as u16))
+                .collect();
+            TensorData::new(v, want)
+        } else if bf16 {
+            let v: Vec<f32> = bits.iter().map(|&b| f32::from_bits(b << 16)).collect();
+            TensorData::new(v, want)
+        } else {
+            let v: Vec<f32> = bits.iter().map(|&b| f32::from_bits(b)).collect();
+            TensorData::new(v, want)
+        };
+        self.consumed.push(name);
+        Param::from_tensor(Tensor::from_data(data, &device))
+    }
+}
+
+/// `model` with every float parameter read from the checkpoint at `path` (F32 values), strictly: a
+/// parameter the file lacks, a shape that differs, or a tensor of the file nothing reads is an
+/// error, but for the experts (an [`ExpertBank`] reads them), the vision tower and the layers a
+/// prelude drops.
+#[allow(clippy::type_complexity)]
+fn load_checkpoint<B: Backend>(
+    model: Inkling<B>,
+    path: &Path,
+    cfg: &InklingConfig,
+    bf16_tables: bool,
+    stash_tables: bool,
+) -> Result<(Inkling<B>, Loaded, Vec<(String, Vec<u32>, Vec<usize>)>), LoadError> {
+    let f = std::fs::File::open(path).map_err(|e| LoadError::Store(e.to_string()))?;
+    // SAFETY: the pinned checkpoint is read-only and verified; nothing writes it while mapped.
+    let file = unsafe { memmap2::Mmap::map(&f) }.map_err(|e| LoadError::Store(e.to_string()))?;
+    let tensors = safetensors::SafeTensors::deserialize(&file)
+        .map_err(|e| LoadError::Store(e.to_string()))?;
+    let mut mapper = FromCheckpoint {
+        tensors: &tensors,
+        bf16_tables,
+        stash_tables,
+        stashed: Vec::new(),
+        path: Vec::new(),
+        containers: Vec::new(),
+        consumed: Vec::new(),
+        problems: Vec::new(),
+    };
+    let model = model.map(&mut mapper);
+    let consumed: std::collections::HashSet<&str> =
+        mapper.consumed.iter().map(String::as_str).collect();
+    let mut problems = mapper.problems.clone();
+    let layer_of = |name: &str, prefix: &str| {
+        name.strip_prefix(prefix)
+            .and_then(|rest| rest.split('.').next())
+            .and_then(|i| i.parse::<usize>().ok())
+    };
+    let looped = cfg.loop_len() > 0;
+    let dropped = |name: &str| {
+        layer_of(name, "model.llm.layers.").is_some_and(|i| i >= cfg.layers)
+            || layer_of(name, "model.llm.attn_res.attn_queries.")
+                .is_some_and(|i| i + 1 >= cfg.layers)
+            || layer_of(name, "model.llm.attn_res.mlp_queries.").is_some_and(|i| i >= cfg.layers)
+            || (!looped && name.starts_with("model.llm.middle_cycle_cross_pass_"))
+    };
+    let mut ignored = Vec::new();
+    for name in tensors.names() {
+        if consumed.contains(name) {
+            continue;
+        }
+        if name.starts_with("model.visual.") || name.contains(".mlp.experts.") || dropped(name) {
+            ignored.push(name.to_string());
+        } else {
+            problems.push(format!(
+                "'{name}' is in the file and the model has no such parameter"
+            ));
+        }
+    }
+    if problems.is_empty() {
+        let stashed = std::mem::take(&mut mapper.stashed);
+        Ok((
+            model,
+            Loaded {
+                applied: consumed.len(),
+                ignored,
+            },
+            stashed,
+        ))
+    } else {
+        Err(LoadError::Mismatch(problems))
+    }
+}
+
+/// The formats `numerics` stores the non-expert matrices in ([`Inkling::for_inference`]), its
+/// experts in `experts`.
+fn plan(numerics: burn_tt::Numerics, experts: Format) -> crate::quant::Plan {
+    plan_onto(crate::quant::Plan::new(), numerics, experts)
+}
+
+/// [`plan`]'s rules after `first`'s.
+fn plan_onto(
+    first: crate::quant::Plan,
+    numerics: burn_tt::Numerics,
+    experts: Format,
+) -> crate::quant::Plan {
+    let stored = match numerics {
+        burn_tt::Numerics::Reference => {
+            assert_eq!(
+                experts,
+                Format::F32,
+                "the reference contract's experts are F32"
+            );
+            Format::Bf16Stored
+        }
+        burn_tt::Numerics::Performance => {
+            assert!(
+                matches!(experts, Format::Bfp8 | Format::Bfp4 | Format::Bfp2),
+                "a block format for the experts"
+            );
+            Format::Bfp8
+        }
+    };
+    // The head stays as loaded: the checkpoint's BF16 values as a BF16 table
+    // (`pretrained_for_inference`, read with an F32 result) or F32.
+    let mut plan = first.rule("unembed", Format::F32);
+    for m in [
+        ".wq_du",
+        ".wk_dv",
+        ".wv_dv",
+        ".wo_ud",
+        ".gate_attn",
+        ".wr_du",
+        "controllers",
+    ] {
+        plan = plan.rule(m, stored);
+    }
+    plan.rule("embed.weight", Format::Bf16)
+}
+
+/// Layer `layer`'s experts from `bank` as [`Moe`]'s dense chunks on `device`, stored in `format`:
+/// each matrix passes through the card as F32 once, one at a time.
+fn dense_layer<B: burn_tt::storage::StorageBackend>(
+    bank: &ExpertBank,
+    layer: usize,
+    cfg: &InklingConfig,
+    format: Format,
+    device: &B::Device,
+) -> Vec<DenseChunk<B>> {
+    use burn_tt::storage::TensorStorageExt;
+    let (h, ff, n) = (cfg.hidden, cfg.expert_ff, cfg.expert_chunk());
+    let store = |v: Vec<f32>, r: usize, c: usize| {
+        let t = Tensor::<B, 2>::from_data(TensorData::new(v, [r, c]), device);
+        let t = if format == Format::F32 {
+            t
+        } else {
+            t.with_storage(format.storage())
+        };
+        Param::from_tensor(t)
+    };
+    (0..cfg.experts / n)
+        .map(|c| {
+            let [gate, up, down] = bank.dense(layer, c * n..(c + 1) * n);
+            DenseChunk {
+                gate: store(gate, h, n * ff),
+                up: store(up, h, n * ff),
+                down: store(down, n * ff, h),
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Eager decoding: a state that grows.
+
+/// A visit's keys and values, grown by concatenation.
+struct Grown<B: Backend> {
+    k: Option<Tensor<B, 4>>,
+    v: Option<Tensor<B, 4>>,
+}
+
+impl<B: Backend> KvSlot<B> for Grown<B> {
+    fn store(&mut self, k: Tensor<B, 4>, v: Tensor<B, 4>) -> (Tensor<B, 4>, Tensor<B, 4>) {
+        let grow = |old: &Option<Tensor<B, 4>>, new: Tensor<B, 4>| match old {
+            None => new,
+            Some(old) => Tensor::cat(vec![old.clone(), new], 2),
+        };
+        let k = grow(&self.k, k);
+        let v = grow(&self.v, v);
+        self.k = Some(k.clone());
+        self.v = Some(v.clone());
+        (k, v)
+    }
+}
+
+/// The state of one sequence for eager decoding: each slot's keys, values and convolution states.
+pub struct State<B: Backend> {
+    kv: Vec<Grown<B>>,
+    convs: Vec<Convs<B>>,
+    len: usize,
+}
+
+impl<B: Backend> State<B> {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl<B: Backend> Inkling<B> {
+    pub fn state(&self, device: &B::Device) -> State<B> {
+        let n = self.config.slots();
+        State {
+            kv: (0..n).map(|_| Grown { k: None, v: None }).collect(),
+            convs: (0..n).map(|_| Convs::zeros(&self.config, device)).collect(),
+            len: 0,
+        }
+    }
+
+    /// The final hidden states `[1, t, hidden]` of `tokens` (`[1, t]`), appended to `state`.
+    pub fn hidden(&self, tokens: Tensor<B, 2, Int>, state: &mut State<B>) -> Tensor<B, 3> {
+        let [_, t] = tokens.dims();
+        let device = tokens.device();
+        let start = state.len;
+        let len = start + t;
+        let positions = Tensor::<B, 1, Int>::arange(start as i64..len as i64, &device);
+        let at = RelativeIndex::new(&self.config, positions, len, len <= self.config.log_floor);
+        let x = self.embed(tokens);
+        let mut kv: Vec<Box<dyn KvSlot<B> + '_>> = state
+            .kv
+            .iter_mut()
+            .map(|g| Box::new(GrownRef(g)) as Box<dyn KvSlot<B> + '_>)
+            .collect();
+        let out = self.decode(x, &mut kv, &mut state.convs, None, &at);
+        state.len = len;
+        out
+    }
+
+    /// The logits `[t, unpadded_vocab]` at every one of `tokens` (`[1, t]`), appended to `state`: a
+    /// teacher-forced reference in one pass.
+    pub fn logits_all(&self, tokens: Tensor<B, 2, Int>, state: &mut State<B>) -> Tensor<B, 2> {
+        let [_, t] = tokens.dims();
+        let h = self.config.hidden;
+        let x = self.hidden(tokens, state);
+        self.head(x.reshape([t, h]))
+    }
+
+    /// The logits `[1, unpadded_vocab]` after the last of `tokens` (`[1, t]`), appended to `state`.
+    pub fn forward(&self, tokens: Tensor<B, 2, Int>, state: &mut State<B>) -> Tensor<B, 2> {
+        let [_, t] = tokens.dims();
+        let h = self.config.hidden;
+        let x = self.hidden(tokens, state);
+        self.head(x.narrow(1, t - 1, 1).reshape([1, h]))
+    }
+}
+
+/// A borrowed [`Grown`].
+struct GrownRef<'a, B: Backend>(&'a mut Grown<B>);
+
+impl<B: Backend> KvSlot<B> for GrownRef<'_, B> {
+    fn store(&mut self, k: Tensor<B, 4>, v: Tensor<B, 4>) -> (Tensor<B, 4>, Tensor<B, 4>) {
+        self.0.store(k, v)
+    }
+}
+
+impl<B: Backend> EagerDecoder<B> for Inkling<B> {
+    fn generate(
+        &self,
+        prompt: &[i32],
+        steps: usize,
+        _precision: Precision,
+        device: &B::Device,
+    ) -> Generation {
+        let mut state = self.state(device);
+        eager(prompt, steps, None, device, |ids| {
+            self.forward(ids, &mut state)
+        })
+    }
+
+    fn forced(
+        &self,
+        prompt: &[i32],
+        continuation: &[i32],
+        _precision: Precision,
+        device: &B::Device,
+    ) -> Generation {
+        let mut state = self.state(device);
+        eager(prompt, 0, Some(continuation), device, |ids| {
+            self.forward(ids, &mut state)
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fixed-shape steps: what a trace captures.
+
+/// Inkling's state for fixed-shape steps ([`FixedShapeDecoder`]): a [`FixedCache`] of every
+/// slot's keys and values (a visit a layer of it), and every slot's four convolution states
+/// (`[1, 1, kernel - 1, channels]`: key, value, after the attention, after the MoE).
+#[derive(Clone, Debug)]
+pub struct InklingCache<B: Backend> {
+    kv: FixedCache<B>,
+    /// `[k0, v0, attn0, mlp0, k1, ...]` by slot.
+    convs: Vec<Tensor<B, 4>>,
+    /// `0..max_len`: a chunk's rows, compared with its last.
+    positions: Tensor<B, 1, Int>,
+    max_len: usize,
+}
+
+impl<B: Backend> InklingCache<B> {
+    pub fn kv(&self) -> &FixedCache<B> {
+        &self.kv
+    }
+}
+
+impl<B: Backend> FixedShapeCache<B> for InklingCache<B> {
+    fn max_len(&self) -> usize {
+        self.max_len
+    }
+
+    /// The keys and values, `[k0, v0, ...]` by slot, then the convolution states.
+    fn state(&self) -> Vec<Tensor<B, 4>> {
+        let mut state = self.kv.state();
+        state.extend(self.convs.iter().cloned());
+        state
+    }
+
+    fn set_state(&mut self, mut state: Vec<Tensor<B, 4>>) {
+        let convs = state.split_off(2 * self.kv.layers());
+        assert_eq!(
+            convs.len(),
+            self.convs.len(),
+            "four convolution states a slot"
+        );
+        self.convs = convs;
+        self.kv.set_state(state);
+    }
+}
+
+/// A slot's keys and values in a [`FixedCache`]: the step's written where it writes, every attended
+/// position's read.
+struct FixedSlot<'a, B: Backend> {
+    write: &'a FixedWrite<B>,
+    k: Tensor<B, 4>,
+    v: Tensor<B, 4>,
+}
+
+impl<B: Backend> KvSlot<B> for FixedSlot<'_, B> {
+    fn store(&mut self, k: Tensor<B, 4>, v: Tensor<B, 4>) -> (Tensor<B, 4>, Tensor<B, 4>) {
+        let dtype = self.k.dtype();
+        self.k = self.write.write(self.k.clone(), k.cast(dtype));
+        self.v = self.write.write(self.v.clone(), v.cast(dtype));
+        (
+            self.write.attended(self.k.clone()),
+            self.write.attended(self.v.clone()),
+        )
+    }
+}
+
+impl<B: Backend> Inkling<B> {
+    /// An empty [`InklingCache`] of `max_len` positions, keys and values in `kv`.
+    pub fn cache(&self, max_len: usize, kv: DType, device: &B::Device) -> InklingCache<B> {
+        let cfg = &self.config;
+        assert!(max_len >= cfg.conv_kernel, "a cache of {max_len} positions");
+        let past = cfg.conv_kernel - 1;
+        let kvw = cfg.kv_heads * cfg.head_dim;
+        let convs = (0..cfg.slots())
+            .flat_map(|_| {
+                [kvw, kvw, cfg.hidden, cfg.hidden]
+                    .map(|c| Tensor::zeros([1, 1, past, c], (device, DType::F32)))
+            })
+            .collect();
+        InklingCache {
+            kv: FixedCache::zeros_in(
+                cfg.slots(),
+                CacheLayout::for_heads(cfg.kv_heads, cfg.head_dim),
+                max_len,
+                kv,
+                device,
+            ),
+            convs,
+            positions: Tensor::arange(0..max_len as i64, device),
+            max_len,
+        }
+    }
+
+    /// One fixed-shape pass: the embedded `x` (`[1, t, hidden]`) at `own` positions (`[t]`), its
+    /// keys and values written by `write`, the convolution states carried as `carry` says (a padded
+    /// chunk's) and zeroed where `fresh` (a prompt's first chunk). The logits of row `last` (or the
+    /// step's one), and the new state.
+    #[allow(clippy::too_many_arguments)]
+    fn fixed(
+        &self,
+        x: Tensor<B, 3>,
+        own: Tensor<B, 1, Int>,
+        write: &FixedWrite<B>,
+        len: usize,
+        cache: &InklingCache<B>,
+        carry: Option<Tensor<B, 1, Int>>,
+        fresh: Option<Tensor<B, 1, Int>>,
+        last: Option<Tensor<B, 1, Int>>,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        let cfg = &self.config;
+        let [_, t, hidden] = x.dims();
+        let below_floor = cache.max_len <= cfg.log_floor;
+        let at = RelativeIndex::new(cfg, own, len, below_floor);
+        let kv = cache.kv.state();
+        let mut convs: Vec<Convs<B>> = cache
+            .convs
+            .chunks(4)
+            .map(|c| {
+                let flat = |s: &Tensor<B, 4>| {
+                    let [_, _, p, w] = s.dims();
+                    let s = match &fresh {
+                        // A prompt's first chunk starts from zeros, whatever the state held.
+                        Some(start) => {
+                            let zero = start.clone().equal_elem(0).reshape([1, 1, 1, 1]);
+                            s.clone().mask_fill(zero.expand([1, 1, p, w]), 0.0)
+                        }
+                        None => s.clone(),
+                    };
+                    s.reshape([1, p, w])
+                };
+                Convs {
+                    k: flat(&c[0]),
+                    v: flat(&c[1]),
+                    attn: flat(&c[2]),
+                    mlp: flat(&c[3]),
+                }
+            })
+            .collect();
+        let mut slots: Vec<FixedSlot<'_, B>> = kv
+            .chunks(2)
+            .map(|kv| FixedSlot {
+                write,
+                k: kv[0].clone(),
+                v: kv[1].clone(),
+            })
+            .collect();
+        let out = {
+            let mut boxed: Vec<Box<dyn KvSlot<B> + '_>> = slots
+                .iter_mut()
+                .map(|s| Box::new(SlotRef(s)) as Box<dyn KvSlot<B> + '_>)
+                .collect();
+            self.decode(x, &mut boxed, &mut convs, carry.as_ref(), &at)
+        };
+        let row = match last {
+            None => out.reshape([1, hidden]),
+            Some(last) => out
+                .reshape([t, hidden])
+                .select(0, last)
+                .reshape([1, hidden]),
+        };
+        let mut state = Vec::with_capacity(2 * slots.len() + 4 * convs.len());
+        for s in slots {
+            state.push(s.k);
+            state.push(s.v);
+        }
+        for c in convs {
+            for s in [c.k, c.v, c.attn, c.mlp] {
+                let [_, p, w] = s.dims();
+                state.push(s.reshape([1, 1, p, w]));
+            }
+        }
+        (self.head(row), state)
+    }
+}
+
+/// A borrowed [`FixedSlot`].
+struct SlotRef<'a, 'b, B: Backend>(&'a mut FixedSlot<'b, B>);
+
+impl<B: Backend> KvSlot<B> for SlotRef<'_, '_, B> {
+    fn store(&mut self, k: Tensor<B, 4>, v: Tensor<B, 4>) -> (Tensor<B, 4>, Tensor<B, 4>) {
+        self.0.store(k, v)
+    }
+}
+
+impl<B: Backend> FixedShapeDecoder<B> for Inkling<B> {
+    type Cache = InklingCache<B>;
+
+    fn numerics(&self) -> Option<burn_tt::Numerics> {
+        self.numerics
+    }
+
+    /// A cache whose keys and values are in the contract's dtype: BF16 under the performance
+    /// contract, F32 otherwise.
+    fn new_cache(&self, max_len: usize, device: &B::Device) -> InklingCache<B> {
+        let kv = match self.numerics {
+            Some(burn_tt::Numerics::Performance) => DType::BF16,
+            _ => DType::F32,
+        };
+        self.cache(max_len, kv, device)
+    }
+
+    fn chunk(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        start: Tensor<B, 1, Int>,
+        last: Tensor<B, 1, Int>,
+        len: usize,
+        cache: &InklingCache<B>,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        let [_, c] = tokens.dims();
+        let (write, own) = cache.kv.chunk_write_within(start.clone(), c, len);
+        // The convolutions carry the inputs that end at the prompt's last token: rows
+        // `last + 1 ..= last + kernel - 1` of `[state, chunk]`.
+        let past = self.config.conv_kernel - 1;
+        let carry =
+            cache.positions.clone().narrow(0, 0, past) + last.clone().add_scalar(1).expand([past]);
+        let x = self.embed(tokens);
+        self.fixed(
+            x,
+            own,
+            &write,
+            len,
+            cache,
+            Some(carry),
+            Some(start),
+            Some(last),
+        )
+    }
+
+    fn step(
+        &self,
+        token: Tensor<B, 2, Int>,
+        position: Tensor<B, 1, Int>,
+        len: usize,
+        cache: &InklingCache<B>,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        let write = cache.kv.step_write_within(position.clone(), len);
+        let x = self.embed(token);
+        self.fixed(x, position, &write, len, cache, None, None, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn_flex::{Flex, FlexDevice};
+
+    #[test]
+    fn the_visits_are_the_references_cache_layers() {
+        let v = INKLING_2_MINI.visits();
+        assert_eq!(v.len(), 48);
+        assert_eq!(INKLING_2_MINI.slots(), 48);
+        // The prelude, the loop's first pass, its second and third (slots 24..48), the rest.
+        assert_eq!(
+            v[6],
+            Visit {
+                layer: 6,
+                pass: 0,
+                slot: 6
+            }
+        );
+        assert_eq!(
+            v[18],
+            Visit {
+                layer: 6,
+                pass: 1,
+                slot: 24
+            }
+        );
+        assert_eq!(
+            v[30],
+            Visit {
+                layer: 6,
+                pass: 2,
+                slot: 36
+            }
+        );
+        assert_eq!(
+            v[41],
+            Visit {
+                layer: 17,
+                pass: 2,
+                slot: 47
+            }
+        );
+        assert_eq!(
+            v[42],
+            Visit {
+                layer: 18,
+                pass: 0,
+                slot: 18
+            }
+        );
+        let mut slots: Vec<usize> = v.iter().map(|v| v.slot).collect();
+        slots.sort_unstable();
+        assert_eq!(slots, (0..48).collect::<Vec<_>>());
+        assert_eq!(INKLING_2_MINI.prelude(6).visits().len(), 6);
+        assert!((0..24)
+            .filter(|&i| INKLING_2_MINI.is_full(i))
+            .eq([5, 11, 17, 23]));
+    }
+
+    #[test]
+    fn the_formats_decode_as_the_reference_does() {
+        assert_eq!(e4m3(0x00), 0.0);
+        assert_eq!(e4m3(0x38), 1.0); // e 7, m 0
+        assert_eq!(e4m3(0x7e), 448.0); // the largest
+        assert_eq!(e4m3(0x01), 2f32.powi(-9)); // the smallest subnormal
+        assert_eq!(e4m3(0xb8), -1.0);
+        assert!(e4m3(0x7f).is_nan());
+        assert_eq!(e8m0(127), 1.0);
+        assert_eq!(e8m0(130), 8.0);
+        assert_eq!(e8m0(1), 2f32.powi(-126));
+    }
+
+    fn ids(tokens: &[i32]) -> Tensor<Flex, 2, Int> {
+        Tensor::from_data(
+            TensorData::new(tokens.to_vec(), [1, tokens.len()]),
+            &FlexDevice,
+        )
+    }
+
+    fn logits(model: &Inkling<Flex>, state: &mut State<Flex>, tokens: &[i32]) -> Vec<f32> {
+        model
+            .forward(ids(tokens), state)
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap()
+    }
+
+    fn worst(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0, f32::max)
+    }
+
+    /// A prompt at once and its tokens one at a time leave the same state: what the next token
+    /// predicts agrees, through the loop's three passes, the window (longer than it), the convolutions'
+    /// carried inputs and the log scale (positions past its floor).
+    #[test]
+    fn a_prompt_at_once_leaves_the_state_its_tokens_one_at_a_time_do() {
+        let model = Inkling::<Flex>::new(&TOY, &FlexDevice);
+        let prompt: Vec<i32> = (0..14).map(|i| (i * 7 + 3) % 90).collect();
+        let mut whole = model.state(&FlexDevice);
+        let a = logits(&model, &mut whole, &prompt);
+        let mut steps = model.state(&FlexDevice);
+        let mut b = Vec::new();
+        for &tok in &prompt {
+            b = logits(&model, &mut steps, &[tok]);
+        }
+        assert_eq!(whole.len(), steps.len());
+        let w = worst(&a, &b);
+        assert!(w < 1e-3, "{w}");
+        // And the next token too.
+        let a = logits(&model, &mut whole, &[5]);
+        let b = logits(&model, &mut steps, &[5]);
+        let w = worst(&a, &b);
+        assert!(w < 1e-3, "{w}");
+    }
+
+    /// The MoE's two forms are one arithmetic: dense experts with zero weights, and the chosen
+    /// experts' columns gathered.
+    #[test]
+    fn dense_and_gathered_experts_agree() {
+        let cfg = InklingConfig { top_k: 2, ..TOY };
+        let model = Inkling::<Flex>::new(&cfg, &FlexDevice);
+        let moe = &model.layers[3].mlp;
+        let x: Tensor<Flex, 2> =
+            Tensor::random([5, cfg.hidden], Distribution::Normal(0.0, 1.0), &FlexDevice);
+        let routing = route(&cfg, moe, x.clone());
+        // Exactly top_k chosen a row, weights summing to route_scale.
+        let wv = routing.dense().into_data().to_vec::<f32>().unwrap();
+        for row in wv.chunks(cfg.experts) {
+            assert_eq!(row.iter().filter(|&&v| v != 0.0).count(), cfg.top_k);
+            let s: f32 = row.iter().sum();
+            assert!((s - cfg.route_scale as f32).abs() < 1e-4, "{s}");
+        }
+        let dense = moe_experts(&cfg, moe, None, x.clone(), &routing);
+        // The same experts, gathered per token from host copies of the dense matrices.
+        let (h, e, ff) = (cfg.hidden, cfg.experts, cfg.expert_ff);
+        // The toy model's experts are one chunk.
+        assert_eq!(moe.dense.len(), 1);
+        let host = |p: &Param<Tensor<Flex, 2>>| p.val().into_data().to_vec::<f32>().unwrap();
+        let chunk = &moe.dense[0];
+        let (g, u, d) = (host(&chunk.gate), host(&chunk.up), host(&chunk.down));
+        let mut rows = Vec::new();
+        for (i, row) in wv.chunks(e).enumerate() {
+            let chosen: Vec<usize> = (0..e).filter(|&x| row[x] != 0.0).collect();
+            let k = chosen.len();
+            let pick = |m: &[f32]| {
+                let mut out = vec![0f32; h * k * ff];
+                for c in 0..h {
+                    for (j, &x) in chosen.iter().enumerate() {
+                        out[c * k * ff + j * ff..][..ff]
+                            .copy_from_slice(&m[c * e * ff + x * ff..][..ff]);
+                    }
+                }
+                Tensor::<Flex, 2>::from_data(TensorData::new(out, [h, k * ff]), &FlexDevice)
+            };
+            let mut down = Vec::new();
+            let mut scale = Vec::new();
+            for &x in &chosen {
+                down.extend_from_slice(&d[x * ff * h..][..ff * h]);
+                scale.extend(std::iter::repeat_n(row[x], ff));
+            }
+            let xi = x.clone().narrow(0, i, 1);
+            let gi = xi.clone().matmul(pick(&g));
+            let ui = xi.matmul(pick(&u));
+            let a =
+                softcap(gi.clone(), cfg.gate_softcap) * sigmoid(gi) * softcap(ui, cfg.up_softcap);
+            let a =
+                a * Tensor::<Flex, 2>::from_data(TensorData::new(scale, [1, k * ff]), &FlexDevice);
+            rows.push(a.matmul(Tensor::from_data(
+                TensorData::new(down, [k * ff, h]),
+                &FlexDevice,
+            )));
+        }
+        let gathered = Tensor::cat(rows, 0);
+        let a = dense.into_data().to_vec::<f32>().unwrap();
+        let b = gathered.into_data().to_vec::<f32>().unwrap();
+        let w = worst(&a, &b);
+        assert!(w < 1e-4, "{w}");
+    }
+
+    /// The fixed-shape steps (a prompt in padded chunks, then a token a step over a preallocated
+    /// cache) compute what the growing state does: the padding rows' keys masked, the convolutions'
+    /// carried inputs the prompt's own, positions past the window and the log floor.
+    #[test]
+    fn the_fixed_shape_steps_compute_what_the_growing_state_does() {
+        use crate::generate::{generate_fixed, Shapes};
+        let model = Inkling::<Flex>::new(&TOY, &FlexDevice);
+        let prompt: Vec<i32> = (0..14).map(|i| (i * 7 + 3) % 90).collect();
+        let eager = model.generate(&prompt, 5, Precision::F32, &FlexDevice);
+        let shapes = Shapes::new(32, &[8]);
+        let fixed = generate_fixed(&model, &prompt, 5, &shapes, &FlexDevice).unwrap();
+        assert_eq!(fixed.tokens, eager.tokens);
+        for (a, b) in fixed.logits.iter().zip(&eager.logits) {
+            let w = worst(a, b);
+            assert!(w < 1e-3, "{w}");
+        }
+    }
+
+    /// The tables in pieces (the lookup a masked select a piece, summed; the head a product a
+    /// piece, concatenated) compute what the whole tables do.
+    #[test]
+    fn tables_in_pieces_are_the_whole_tables() {
+        let whole = Inkling::<Flex>::new(&TOY, &FlexDevice);
+        let mut parts = whole.copied_to::<Flex>(&FlexDevice);
+        let e = whole.embed.weight.val();
+        let u = whole.unembed.weight.val();
+        parts.embed_parts = (0..3)
+            .map(|i| Param::from_tensor(e.clone().narrow(0, i * 32, 32)))
+            .collect();
+        parts.unembed_parts = (0..3)
+            .map(|i| Param::from_tensor(u.clone().narrow(1, i * 32, 32)))
+            .collect();
+        let prompt: Vec<i32> = vec![3, 40, 77, 89, 0, 63];
+        let mut a = whole.state(&FlexDevice);
+        let mut b = parts.state(&FlexDevice);
+        let w = worst(
+            &logits(&whole, &mut a, &prompt),
+            &logits(&parts, &mut b, &prompt),
+        );
+        assert_eq!(w, 0.0, "{w}");
+    }
+
+    #[test]
+    fn a_prelude_stops_before_the_loop() {
+        let cfg = TOY.prelude(4);
+        let model = Inkling::<Flex>::new(&cfg, &FlexDevice);
+        let mut s = model.state(&FlexDevice);
+        let l = logits(&model, &mut s, &[1, 2, 3]);
+        assert_eq!(l.len(), cfg.unpadded_vocab);
+        assert!(l.iter().all(|v| v.is_finite() && v.abs() <= 30.0));
+    }
+}

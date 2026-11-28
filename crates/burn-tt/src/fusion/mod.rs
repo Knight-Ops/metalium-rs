@@ -1,6 +1,7 @@
 //! Fusion runtime and backend implementation for Tenstorrent Blackhole.
 
 pub mod chain;
+pub(crate) mod custom;
 pub mod eltwise;
 
 use crate::{TtBackend, TtDevice, TtHandle};
@@ -37,6 +38,18 @@ pub fn fused_count(name: &str) -> usize {
         .as_ref()
         .and_then(|m| m.get(name).copied())
         .unwrap_or(0)
+}
+
+/// Every optimization that has run fused, by name, with its count, sorted by name.
+pub fn fused_counts() -> Vec<(&'static str, usize)> {
+    let mut all: Vec<_> = FUSED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .map(|m| m.iter().map(|(&n, &c)| (n, c)).collect())
+        .unwrap_or_default();
+    all.sort();
+    all
 }
 
 /// Number of times compound `AddRelu` has been executed by the fusion runtime.
@@ -153,6 +166,27 @@ impl NumOperations for TtOptimization {
     }
 }
 
+/// Whether a chain whose scalars held runs as its op: an L2 clip only where its comparison's and
+/// its fill's bounds are one value and the fused factor applies to its input (else its
+/// operations run as themselves, as the stream would have run them). The input is looked at, not
+/// taken.
+fn chain_runs(
+    m: &ChainMatch,
+    bound: &[f64],
+    context: &mut burn_fusion::stream::Context<TtHandle>,
+) -> bool {
+    match m.kind {
+        ChainKind::L2Clip => {
+            let (cap, fill) = (bound[2], bound[3]);
+            let mut x = global(context, &m.inputs[0]);
+            x.status = burn_ir::TensorStatus::ReadOnly;
+            let x = context.handles.get_float_tensor::<TtBackend>(&x);
+            cap.to_bits() == fill.to_bits() && crate::ops::float::l2_clip_applies(&x, cap as f32)
+        }
+        _ => true,
+    }
+}
+
 /// Runs a chain whose scalars held: the operation it composes, on `TtBackend`.
 /// `bound`: the values of its bound scalars ([`ChainMatch::bind`]).
 fn execute_chain(
@@ -243,6 +277,13 @@ fn execute_chain(
                 .register_float_tensor::<TtBackend>(&kept.id, sum);
             normed
         }
+        // The factor in one op, then the product ([`chain_runs`] has checked it applies).
+        ChainKind::L2Clip => {
+            let [eps, scale, cap] = [bound[0], bound[1], bound[2]].map(|v| v as f32);
+            let _op = crate::report::enter(m.kind.name(), true);
+            crate::ops::float::float_l2_clip(&inputs[0], eps, scale, cap)
+                .expect("checked by `chain_runs`")
+        }
         ChainKind::RmsNorm => {
             let x = &inputs[0];
             let eps = bound[0];
@@ -287,10 +328,11 @@ impl Optimization<TtFusionRuntime> for TtOptimization {
                         .get(&burn_fusion::stream::ScalarId { value: id })
                         .copied()
                 });
-                if let Some(bound) = bound {
-                    execute_chain(m, &bound, context, execution);
-                } else {
-                    run_unfused(m.num_ops, context, execution);
+                match bound {
+                    Some(bound) if chain_runs(m, &bound, context) => {
+                        execute_chain(m, &bound, context, execution)
+                    }
+                    _ => run_unfused(m.num_ops, context, execution),
                 }
                 return;
             }
@@ -429,6 +471,7 @@ impl FusionRuntime for TtFusionRuntime {
             Box::new(ChainFuser::new(&chain::MUL_ADD)),
             Box::new(ChainFuser::new(&chain::ADD_RMS_NORM)),
             Box::new(ChainFuser::new(&chain::ADD_RMS_NORM_SCALED)),
+            Box::new(ChainFuser::new(&chain::L2_CLIP)),
         ]
     }
 }

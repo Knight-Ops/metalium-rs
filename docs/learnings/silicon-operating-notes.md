@@ -1519,6 +1519,10 @@ From decode-to-bandwidth.md Phase 10 (F27), `silicon_bench_memory::gddr_readers_
   tile-sized plain reads ~4% (8 a channel 428.6 -> 411.6 GB/s at cap 8, against HEAD's `profile` image the same session,
   `1793140610`, `1793138241`); counting each request's bytes in a `.local` word costs ~1%. Keep profiling work out of
   the loop and in cold functions ([log](performance-log.md#the-cards-gddr-reads-over-a-decode-step-2026-10-27-card-0)).
+- **B's per-record work is paid once a tile row at decode** (2026-11-28): a decode product's gather records are one or
+  two tiles long, so a 120-byte table looked up and copied out of L1 every record (B's L0 data cache is 64 bytes) cost
+  Inkling 2 Mini 0.4 ms a step that the per-tile reads it served had saved; made once in `.local` and read in place, the
+  step was back to its time before ([log](performance-log.md#bs-read-table-read-in-place-the-merges-04-ms-back-2026-11-28-card-1)).
 - **Past ~32 requests in flight a channel the card reads less** (`fast-reads`, 2026-10-28): 8 readers a channel at
   16 KiB, 500-506 GB/s at 8-24 a channel, 467 at 64, 452 at 128; by count, not bytes. **Reading across the chip costs
   ~15 GB/s more:** 120 tiles each on its own half's channels hold ~505 while every tile reads, on all eight ~485-490. With
@@ -1699,6 +1703,47 @@ the arena it plans in (`l1::arena`) only through the choices sized from it, and 
   run recorded the packed layout's need (684,352), not the probe's (938,112). `plan_in` now notes its floor on every
   call, without its probes (`matmul::plan_floor`).
 
+## At `K` = 2304 a region at `DATA`'s top leaves no room; the trace arena does (2026-11-27, card 1)
+
+`docs/plans/residency-region.md`. Inkling 2 Mini (hidden 2304, `kt` = 72):
+- **Its `K`-whole products leave 10,624 bytes,** not the 1.7B's 110,464: a block of 2 columns stands while the arena
+  ends at or above `DATA.base + 4160 ((kt + 1)(nc + 1) - 1)` = 1,037,952 (the probe charges `A` unpacked; the kernel runs
+  it packed, ~751 KB). Their pipelined plans' floor is `DATA.end` itself, and `pipelining_pays` notes both stagings'
+  floors, so 768 captured products need the whole arena. The embedding cast's and the head's soft cap's chunks are
+  sized from the arena too (1,152 and 51,072 bytes short). `residency::cap` is 0.
+- **A region at `DATA`'s top narrows them** (`TT_RESIDENCY_REGION`): 16 KiB 144.92 ms, 32 KiB 142.95, 64 KiB 140.08,
+  96 KiB 139.56, against 143.12 with none: past 32 KiB the residents outweigh the narrower blocks.
+- **The trace arena (P3) puts the region above `DATA`** and narrows nothing: 139.0 ms, ABBA against 143.1, with P3's
+  `B` rings past `DATA` or kept in it alike. Since this note a region with too little room at `DATA`'s top goes there
+  (`Session::plan_of`); the 1.7B and Qwen3.5-4B, with room, keep theirs at `DATA`'s top.
+- **A traced 1.7B's 128-token first token spreads 27.1-28.3 ms from process to process** with the programs a
+  generation restores from GDDR (1.2-2.2 MB): compare prefill across several processes, not one.
+
+## A routed BFP4 product is bound by its units' compute and its op's fixed costs (2026-11-27, card 1)
+
+`docs/plans/inkling-speed.md` phase 2. Inkling 2 Mini's routed expert products (`[1, 2304] @ 8 x [2304, 1152]`,
+BFP4, 96 units, `TT_PROFILE_DETAIL=full`, `1795802009`):
+- **While they read, they read at the card's rate** (~550 GB/s of issued reads), but each takes ~52 us for 13.3 MB:
+  on unit 0 its two indexed gathers take 11 us, then it waits 9.6 us for the kernel to free slots and 7.4 us for its
+  output, then 17 us at the barrier for the slowest unit (units' work ~20 to ~33 us an op).
+- **The math role pushes at ~185 cycles a word** for ~25 us of a slowest unit's ~33: it waits on the engine. A unit
+  unpacks and multiplies ~5 GB/s of BFP4 weights; 96 such units are the card's read rate, so more units cannot help a
+  product whose columns they do not divide (288 column tiles: 3 a unit at 96, and still 3 on the slowest at 120).
+- **Two products' jobs in one op break planned residency.** With `gate`'s and `up`'s jobs queued as one op (no
+  barrier between them), the toy model's residency-planned trace read stale data (logits off by up to 2.19, the
+  failing prompt changing from run to run); with `TT_RESIDENCY=0` it matched its eager schedule. An op's jobs on a
+  unit are, to the plan, one op: what it places in L1 and the barriers it prunes assume the op's reads all precede
+  its writes. Keep such products separate ops until residency models them.
+
+## A profiled run is the ops between two barriers, classed by its first op (2026-11-27, card 1)
+
+The profile mode stamps what runs between barriers: where barrier pruning (`barriers.rs`) drops a barrier, the ops on
+either side are one entry, labelled with their labels joined by ` + ` (`float_matmul + float_tanh + float_matmul + ...`).
+A table that classes an entry by its first label moves the joined ops' time into that class. Residency's dropped writes
+remove dependencies, so barriers go and runs regroup: on Inkling the products' classes gained 6.3 ms and the activation
+chain's lost 7.9 with residency on, while a product alone took what it took (24.0 against 24.4 us a run, a routed one
+67.9 against 67.7). Compare a change by the runs whose grouping held, or by the step's total.
+
 ## Trace sections: 64-byte alignment, not 32 (2026-10-15, ttsim and cards 0 and 1)
 
 - **What the code checks:** a `PAIR_CALL` entry's decode checks only that each section's offset is a multiple of
@@ -1832,6 +1877,46 @@ difference of two repeat counts, every receiver's copy checked.
   Which end of the row or column sends does not matter (row 9.55 / 9.60 us a strip, column 5.04 / 5.15).
 - **Settling a strip's acknowledgements once, not a request at a time,** saves ~40% (row 9.6 against 16.2 us a strip):
   the form a product's sender uses (`dm::MCAST_RUN_ACKS`).
+
+## A model near the card's capacity: GDDR, the program cache and a capture (2026-11-25, card 1)
+
+What Inkling 2 Mini (26.4B parameters, 128 experts a layer, computed dense) met loading and tracing
+on one p150a ([inkling-2-mini.md](../plans/inkling-2-mini.md)); none of it is a hardware limit, all of it
+binds the next model this size:
+
+- **A stored matrix passes through GDDR as F32 first** (`with_storage` packs on the card), and a
+  channel's free space fragments around what was freed: after a layer's 1.36 GB F32 temporaries and
+  the non-expert weights' conversions, a channel had 668 MB free in runs of at most 125 MB, and the
+  next F32 matrix (170 MB a channel) found no run. Storing the large matrices first, each the same
+  size (the next temporary fits the hole the last left), in smaller pieces (340 MB, not 1.36 GB),
+  and uploading BF16 tables as BF16 (never F32) made the BFP4 model fit. A BF16 table took F32-sized
+  slots here (`[201024, 2304]`: 56,538 slots a channel at ~4.1 KB). Packing on the host would avoid
+  the F32 pass altogether.
+- **A trace's programs must fit a unit's program cache whole** (245,760 bytes), and a product's
+  programs grow with its width: one `[1, 2304] @ [2304, 147456]` product a layer filled it in two
+  layers (244 KB). Products of one shape share their programs across layers: chunks of 32 experts
+  fit the whole 24-layer model's step and chunk traces.
+- **A capture holds every intermediate until it ends** unless capture reuse is on
+  (`burn_tt::set_capture_reuse`), and a one-row decode tensor is whole 32-row tiles: a `[1, 36864]`
+  activation is 4.7 MB. A ~6,600-op step filled GDDR by its 301st op without reuse; with it the
+  step and an 8-row chunk trace hold 8.6 GB.
+- **A lazily initialised `Param` is never made on the card if its shape is read with
+  `lazy_shape()`**: reading `val().dims()` made a 1.85 GB random tensor that the checkpoint's then
+  replaced, and its hole fragmented the channels.
+- **Planned L1 residency's planner does not scale to a 17,000-op capture** (host-side, 2026-11-26,
+  `docs/completed-plans/sparse-moe.md`). The toy Inkling's decode capture has ~16,800 tensors; once every op
+  in it could be planned (the router's sort, which takes no residency, replaced by the top-k op),
+  `residency::Plan::make_inner` met 11,075 tensor classes needing a 258 KB region against a 98 KB
+  budget, and leaves one class out at a time, each time re-running the first fit (`assign`, ~160 ms
+  at that size, quadratic in the classes): minutes a capture, ~4 a plan, several plans a build. A
+  traced build that took 2-4 s with residency off timed out at 300 s with it on. The Inkling gates
+  turned residency off for their captures (`step278_inkling::traces_on`), which is what the model had
+  while its router sorted (a capture with an op that planned no L1 layout, the sort's, is not planned). Unexplained trace builds of other large captures (Qwen3.5's 644-1,487 s,
+  roadmap) are worth checking against this. **Fixed** (`docs/plans/residency-scaling.md`, 2026-11-26): the
+  leaving-out order sorted once, a live-bytes lower bound skipping the fits that cannot fit, a bucketed first
+  fit; the same plans. The toy capture plans in 0.21 s (675.8 s before); Qwen3.5-4B's build was 767 s of
+  planning in 905 s, now 3.2 s in 140 s. Inkling's captures are planned again, by default: 143.2 ms a step
+  against 146.2 without (card 1).
 
 ## Handling silicon runs
 

@@ -12,9 +12,20 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [B's read table read in place: the merge's 0.4 ms back](#bs-read-table-read-in-place-the-merges-04-ms-back-2026-11-28-card-1) | 2026-11-28 | the merged tree's +0.40 / +0.41 ms on Inkling 2 Mini bisected to main's `c8ec5e5` (a per-record copy of B's read table out of L1); the table kept in B's local data RAM and read in place: **85.2 / 91.6 ms** again, the gather's tile read 216.6 -> 213.6 cycles; card 1 |
+| [`SILU` on a decode row's rows](#silu-on-a-decode-rows-rows-2026-11-28-card-1) | 2026-11-28 | Qwen3.5-4B's lone `silu` row-limited after the golden's re-bless: -0.14 / -0.16 ms a decode step (-0.4%) |
+| [Inkling 2 Mini: broadcasts left to the kernels](#inkling-2-mini-broadcasts-left-to-the-kernels-2026-11-28-card-1) | 2026-11-28 | the model's `expand` copies (convolution lags, expert and router weights) left to the kernels' column broadcast: **85.2 ms** on `Tt` (from 91.5), 91.6 on `TtBackend` (from 97.9), the same tokens; phase 4 done at 108.5 -> 85.2; card 1 |
+| [Inkling 2 Mini: long lanewise programs built for a decode row](#inkling-2-mini-long-lanewise-programs-built-for-a-decode-row-2026-11-28-card-1) | 2026-11-28 | `tanh`, `exp`, the scalar division and 13 other long SFPU programs built for a tile's rows up to 8: **91.5 ms** on `Tt` (from 94.6), 97.9 on `TtBackend` (from 101.0), the same tokens; the 1.7B and Qwen3.5-4B unchanged; card 1 |
+| [Inkling 2 Mini: on fusion, its embedding, and an L2 clip one op](#inkling-2-mini-on-fusion-its-embedding-and-an-l2-clip-one-op-2026-11-28-card-1) | 2026-11-28 | the step on `Fusion<TtBackend>`; `TtBackend`'s BF16 embedding no longer widened (108.5 -> **101.0 ms**); the QK L2 clips one fused op on `Tt` (101.6 -> **94.6 ms**); the same tokens; the 1.7B and Qwen3.5-4B unchanged; card 1 |
 | [D3b: edge credits at batch 32 and on Qwen3.5-4B, deleted](#d3b-edge-credits-at-batch-32-and-on-qwen35-4b-deleted-2026-11-28-card-0) | 2026-11-28 | fan 8 against off: the 1.7B batch-32 step +1.72 ms (+10%), Qwen3.5-4B decode +0.5%, its prefill -3.3%. Killed on its targets; the knob and `barriers::credit` deleted |
 | [D1: one-tile-row products in streamed blocks](#d1-one-tile-row-products-in-streamed-blocks-2026-11-28-card-0) | 2026-11-28 | one-tile-row products (batched decode) measure blocks `[1, kq, nb]` beside unshared and the pull: the 1.7B batch-32 step 19.01 -> **17.28 ms (-9.1%)**, batch 8 15.67 -> 14.02 (-10.5%), every sequence bit for bit its batch-1 run; batch 1 unchanged by construction. Kept |
+| [Inkling 2 Mini: attention with a bias and sinks, one op](#inkling-2-mini-attention-with-a-bias-and-sinks-one-op-2026-11-27-card-1) | 2026-11-27 | a key/value head's scores, bias, mask, sink softmax and `P V` on one unit: **108.5 ms** a step against 122.5 (-14.0 ms, the same tokens); the 1.7B and Qwen3.5-4B unchanged; card 1 |
+| [Inkling 2 Mini: the routed products measured](#inkling-2-mini-the-routed-products-measured-2026-11-27-card-1) | 2026-11-27 | the routed products bound by their units' BFP4 compute and their ops' fixed costs; `gate`+`up` as one op -1.0 ms but blocked by planned residency; 120 units slower; phase dropped at 122.5 ms; card 1 |
+| [Inkling 2 Mini: the router found once](#inkling-2-mini-the-router-found-once-2026-11-27-card-1) | 2026-11-27 | the ids found once a visit, handed to the routed experts, no `k`-th threshold; a gather of 8 indices a row one op: **122.5 ms** a step against 139.0 (-16.5 ms, the same tokens); the router 25.9 -> ~8.7 ms; card 1 |
+| [Inkling 2 Mini: a residency region above `DATA`](#inkling-2-mini-a-residency-region-above-data-2026-11-27-card-1) | 2026-11-27 | `DATA`'s top has no room at `K` = 2304, so the region goes above it (the trace arena): **139.0 ms** a step against 143.1; the 1.7B and Qwen3.5-4B unchanged |
 | [D2: the shipped read mode, safe against `fast-reads` against the guard](#d2-the-shipped-read-mode-safe-against-fast-reads-against-the-guard-2026-11-27-card-0) | 2026-11-27 | ABBA (safe, fast, guard, guard, fast, safe) on the 1.7B at batch 1 and 32 and Qwen3.5-4B: `fast-reads` -1.4% on a 32-token 1.7B prefill, -1.3% on the batch-32 step, -0.8% on Qwen's prefill, +0.3% on the 1.7B's batch-1 step; the guard costs nothing measurable. No workload clears 3%: the default stays safe |
+| [Residency's planner scaled; Inkling with residency](#residencys-planner-scaled-and-inkling-2-mini-with-residency-2026-11-26-card-1) | 2026-11-26 | the planner's plans unchanged, from minutes to under a second a capture; Qwen3.5-4B's trace build 905 -> 140 s; Inkling 2 Mini with residency **143.2 ms a step** (146.2 off, ABBA); card 1, `1795717959`, `1795719064`-`1795720545`, `1795720978` |
+| [Inkling 2 Mini routed](#inkling-2-mini-routed-the-experts-chosen-on-the-card-read-alone-2026-11-26-card-1) | 2026-11-26 | traced, routed MoE (top-k on the card, `GATHER_INDEXED`), BFP4 experts: **146.3 ms a step** at batch 1, from 312.1 dense (-53%); the MoE 44 ms of a 158.6 ms step, the router 25.9 of it; fusers worth up to ~45 ms, fused attention ~12-20; card 1, `1795710240`, `1795711095` |
 | [A gather row in one small loop](#a-gather-row-in-one-small-loop-2026-11-26-card-0) | 2026-11-26 | B reads a gather row's whole tiles in one out-of-line loop with its endpoints looked up once (`record::Sink::row`, `dm::ReadTable`): a `GATHER` tile read 265.9 -> 214.8 cycles (safe), 246.1 -> 181.6 (`fast-reads`). H1 LoFi 98.0 -> 100.0 TFLOPS, the 512-row gate\|up 83.3 -> 88.7, `[7,8,7]` multicast 80.7 / 86.1 -> 82.7 / 89.4; the 1.7B prefill -1.4% / +0.3% / -1.1% at 32 / 256 / 1,000 tokens, decode flat. Landed |
 | [A gather's tile read taken apart: the expansion, not the checks](#a-gathers-tile-read-taken-apart-the-expansion-not-the-checks-2026-11-26-card-0) | 2026-11-26 | a `GATHER` tile read 246 cycles (`fast-reads`; safe 266): its checks ~17, its NIU issue ~76, the record's expansion ~149; a host-encoded per-tile `READ` 99. Sealing records (W9 P4) would remove only the checks (<1% of a product): bounded out; the expansion is the cost |
 | [G1 levers 1-3: one entry a strip; rows and the gather-ahead bounded out](#g1-levers-1-3-one-entry-a-strip-rows-and-the-gather-ahead-bounded-out-2026-11-26-card-0) | 2026-11-26 | a strip a rectangle in one NC entry: a column's multicast 24.9 -> 38.4 GB/s a receiver, a row's 12.8 -> 19.1, products +0-1% (`[7,8,7]` 80.7 / 86.1): the sender's NC was off the critical path. Rows that do not straddle the gap and W2's (2) bounded under 1% (the packing tail ~4 us of a 530 us pipe). The `A` senders' gathers bind (~12 us a strip; without them +9% / +17%) |
@@ -26,6 +37,7 @@ The chronology is the [Change log](#change-log).
 | [Review K2: the instruction census; the reload and the packs bind, not the feed](#review-k2-the-instruction-census-the-reload-and-the-packs-bind-not-the-feed-2026-11-26-card-0) | 2026-11-26 | T0's ~15 words a pair are two thirds the reload's configuration switches; skipped with the gathers, the reload's removal lifts the kernel's ceiling **1.28-1.53x** (H1 111.0 / 138.2 -> 170.3 / 177.5 TFLOPS), the default 0-2%. T2's pack loops under the `MOP` cut its words 38% for no time (killed): the packer's FP32 packs a chunk bind next |
 | [Review K0: the GEMM kernel's roles metered; its feed binds](#review-k0-the-gemm-kernels-roles-metered-its-feed-binds-2026-11-26-card-0) | 2026-11-26 | with the gathers skipped (H1 111.0 / 138.2 TFLOPS) T0 pushes ~15 words a K-tile pair (HiFi2; ~11 LoFi) at 5.5-5.9 cycles a word, unchanged by fidelity, and T2 ~11 at 7.7-8.3: each pushes ~90% of the pipe; retiring batches 2-3%, drains ~1%, the reload 0-2%. LoFi multicast (91.6 against 98.0) loses because the kernel outruns its senders' strips (readers wait 987 of 1,546 us on credits) |
 | [Review D0: batch-1 decode at BFP8, what binds now](#review-d0-batch-1-decode-at-bfp8-what-binds-now-2026-11-26-card-0) | 2026-11-26 | the 1.7B's Step(64) 7.66 ms on the card: the products read 2,044 MB at **402 GB/s in their spans** (79% of 512; T0 starved 63-75%, no role's feed binds), within 0.044 ms of their ideal deal; the 152 other ops 2.73 ms for 26 MB, barriers 1.67 ms. The review's "products request-starved at ~50%" is the whole step's average |
+| [Inkling 2 Mini on card 1](#inkling-2-mini-on-card-1-traced-a-dense-moe-and-where-its-step-goes-2026-11-25-card-1) | 2026-11-25 | traced, dense MoE, BFP4 experts: **312 ms a step** at batch 1; the experts' products 25%, their activation chains 23%; the sparse MoE worth ~156 ms, the fused attention ~20-35 ms; card 1, `1795647097`, `1795650717` |
 | [W3: attention's read rate metered; the mask read once a unit](#w3-attentions-read-rate-metered-the-mask-read-once-a-unit-2026-11-24-card-0) | 2026-11-24 | at batch 32's Step(512) the op reads 178.6 MB a layer, not 134: 39.9 MB is the mask, read again by every job. The 1.47x spread of reads alone is by grid row (408 -> 194 us down the rows), not by channel; a lower cap evens the units but not the op (R1a not built). The mask read once a unit: the probe 480.6 -> 437.2 us, but in the model the mask is no GDDR read, so the batch-32 step 28.96 -> **28.47 ms** (-1.7%, under the 3% line, kept by the owner), batches 8 / 16 -1.6 / -1.9% at 256-token prompts, batch 1 unchanged. A refused capture's retry no longer inherits its failures |
 | [W3: A2 bounded, the next job's reads ahead](#w3-a2-bounded-the-next-jobs-reads-ahead-killed-before-building-2026-11-24-card-0) | 2026-11-24 | killed before building: at batch 32's Step(512) the reads alone are 456 of 482 us in a capture's arena (bound 26.4 us a layer, 0.63 ms a step, 2.2%); Step(256) and batch 8 2.2-2.6% (3.7% at batch 8's Step(256)). With every unit reading at once the keys and values move at ~294 GB/s, the slowest unit's reads 1.44x the mean's; a unit's reads and kernels alternate, but other units read meanwhile. Next: attention's read rate and the units' spread, then the attended length |
 | [W3: batched decode attention, several heads a job](#w3-batched-decode-attention-several-heads-a-job-2026-11-24-card-0) | 2026-11-24 | a job of `G` heads, each kernel over every head's tiles, bit for bit; every unit `ceil(heads / units)` heads or one fewer, in the same number of jobs. Batch-32 decode step **20.91 / 24.84 / 34.02 -> 18.96 / 23.26 / 28.96 ms** at 32 / 128 / 256-token prompts (1,687 tokens/s; 1.31x tt-metal at short context, 0.86x at 256); batch 16 -2 to -5%, batch 8 -1 to -3% but +2.0% at 256-token prompts. The probe at 1,024 items: 178 -> 106 us at `l` = 64, 556 -> 484 at 512, where reads are now most of it (A2 next). A capture refused for programs scattered between other traces' is taken again in a cleared cache |
@@ -473,6 +485,116 @@ All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
 
+## B's read table read in place: the merge's 0.4 ms back (2026-11-28, card 1)
+
+Release, card 1, the performance contract, traced, batch 1; Inkling 2 Mini `step278_inkling::decode_timed` (both
+backends a run, 23 steps, medians); the merged tree (`inkling-2-mini` with main `c25f94c`).
+
+- **Bisected** (each point the pre-merge tree plus main up to it, one run of both backends; `Tt` / `TtBackend`):
+  before the merge 85.21 / 91.62 (`1795846423`/`1795849542`); through `d0e3088` 85.15 / 91.55 (`1795894908`);
+  through `ba49884` 85.23 / 91.63 (`1795896007`); through `c8ec5e5` (B reads a gather row in one small loop)
+  **85.62 / 92.07** (`1795897043`); the merged tip 85.61 / 92.03 (`1795898084`). `c8ec5e5` alone is the +0.40 /
+  +0.41 ms. Profiled (`1795893797` against `1795850562`): the kernels unchanged, the 96 two-unit streamed products'
+  entries 31.1 -> 32.6 us each, outside their kernels.
+- **The cause:** `c8ec5e5`'s `dm::ReadTable` (the chip's GDDR endpoints, with the reply address and ID) was cached in
+  a 120-byte `static` in L1, keyed by (usable channels, tile, ID). Every `run_record` loaded the key and copied the
+  26-word table into its sink, and a decode product's records are short (a row of `B` is one or two tiles at batch
+  1), so that per-record cost outweighed the per-tile gain. B's L0 data cache is 64 bytes
+  ([riscv-guide-review](riscv-guide-review.md) X2), so the table does not stay there.
+- **The fix:** the table is the endpoints alone (they depend only on the usable channels, which `firmware_main`
+  reads once), built at start in B's local data RAM (`.local`), read in place by reference; the reply address and
+  ID come from the `ReadPlan`, `ReadPlan::read_from(&table, ..)`. Read for read and refusal for refusal
+  `ReadPlan::read` (`a_read_table_reads_as_its_plan_does`, and one table serving every tile and ID of its chip,
+  another chip's refusing its channels: `one_read_table_serves_every_tile_and_id_of_its_chip`). B's safe image
+  192 bytes smaller than at `c8ec5e5`.
+- **Inkling 2 Mini, R / W / R** (R the fix, W `c8ec5e5`'s tree): `Tt` **85.19** / 85.61 / **85.15**, `TtBackend`
+  **91.59** / 92.07 / **91.64** (`1795904760`, `1795905803`, `1795906819`), the same tokens: the 0.4 ms back, to the
+  pre-merge 85.21 / 91.62.
+- **The gather kept** (`silicon_bench_memory::mover_gather_rate`, profile image, ABBA R / W / W / R, `1795909023`,
+  `1795909043`, `1795909045`, `1795909046`): a `GATHER` tile read at cap 8 **213.6** / 216.6 / 216.6 / **213.6**
+  cycles; a multicast sender's `A`-only strip 257.3 / 263.4 / 263.6 / 257.3. The probe's decomposition arms moved
+  both ways (the expansion alone 112 -> 126), so they do not compare across builds; the read as built does.
+- **The others** (R, one run each): the 1.7B 7.763 / 8.221 / 8.671 ms at 32 / 128 / 256-token prompts
+  (`1795907859`, against 7.753 / 8.253 / 8.734 on the merged tree, `1795889195`); Qwen3.5-4B 33.218 / 33.688
+  (`1795908693`, against 33.377 / 33.849, `1795890047`).
+- **Gates** (card 1, `1795903642`, 102 of 102): `step12_mnist`'s single-card tests, `step172`, `step173`, `step229`,
+  `step274`, `step200`, `step194`, `step270`, `step47`, `step281`, `step209`, `step273`, `step219`, `step282`,
+  `step237`, `step171`, the Inkling toy, `step263_qwen35_traced`, the 1.7B smoke. ttsim: `step172`, `step173`,
+  `step229`, `step274` in both read modes.
+- **Lesson:** on B a per-record cost is paid once a tile row at decode; keep per-chip state in `.local`, made once.
+
+## `SILU` on a decode row's rows (2026-11-28, card 1)
+
+[inkling-speed.md](../plans/inkling-speed.md) 4f. Release, card 1, the performance contract, traced, batch 1, 32
+greedy tokens; `qwen35_traced_generation` (32- and 256-token prompts, chunks of 16, steps 64-512, a 512-position
+cache); before the merge of main (`a1a5c8a` plus the change).
+
+- **Who runs a lone `silu` at decode:** not Inkling 2 Mini (its experts' `sigmoid` was already row-limited), not
+  SmolLM2-1.7B (its MLP's fused `tt_silu_mul` already was; profile `1795880884`), but Qwen3.5-4B's DeltaNet
+  convolution, `tt_silu` on `Tt`, 24 a step inside an 11-op entry of ~73 us (profile `1795882847`).
+- **Built for the row's rows** (`SILU` in `sfpu::ops::row_limited`, as `SILU_MUL`): 33.239 / 33.370 / 33.336 /
+  33.193 ms (32-token prompt) and 33.735 / 33.889 / 33.851 / 33.687 (256), ABBA B / A / A / B (`1795883475`,
+  `1795883768`, `1795884063`, `1795884357`): **-0.14 / -0.16 ms, -0.4%**, both B runs below both A runs. The same
+  bits by construction (the unit gate and `step200` against the whole-tile program); the golden's two `SILU`
+  `[1, 2048]` cases re-blessed.
+- **The merged tree** (main `c25f94c`, which carries the W3 attention items, merged as `8567b24`, plus this change),
+  card 1: 68 gates pass (`1795884769`: `step12_mnist`'s single-card tests, `step200`, `step194`, `step270`, `step47`,
+  `step281`, `step209`, `step273`, `step219`, `step282`, `step237`, `step278_inkling`'s three agreement gates,
+  `step263_qwen35_traced`, the 1.7B smoke). Inkling 2 Mini **85.61 ms** on `Tt` and **92.35** on `TtBackend`
+  (`1795888077`, the same tokens), against 85.21 / 91.62 before the merge (`1795846423`/`1795849542`, which agreed
+  to 0.02 ms): +0.40 / +0.72 ms. A re-run of the merged tree gave 85.61 / 92.03 (`1795898084`; the 92.35 was
+  noise), and bisection put the +0.40 / +0.41 in main's `c8ec5e5`, fixed since
+  ([B's read table read in place](#bs-read-table-read-in-place-the-merges-04-ms-back-2026-11-28-card-1)). The 1.7B 7.753 / 8.253 / 8.734 ms at 32 / 128 / 256-token prompts (`1795889195`, against 7.785 /
+  8.177 / 8.665 in `1795831057`); Qwen3.5-4B 33.377 / 33.849 (`1795890047`, against 33.467 / 34.011 in
+  `1795831867`, before this change).
+
+## Inkling 2 Mini: broadcasts left to the kernels (2026-11-28, card 1)
+
+[inkling-speed.md](../plans/inkling-speed.md) phase 4d. Conditions as phase 1's.
+
+- **Before** (`1795840706`): 451 lone `broadcast/expand` entries a step (11.3 us each, row-gather and block-copy
+  lists, no kernel), 5.1 ms: the model's explicit `expand`s (the dynamic key and value convolutions' lags, the
+  experts' and the router's weights).
+- **The same values, no copies**: a decode row's dynamic taps added to the static taps by head as a column broadcast
+  (`Broadcast::Col`), the weights broadcast implicitly: **85.2 ms** on `Tt`, ABBA 85.21 / 91.48 / 91.51 / 85.21, and
+  **91.6** on `TtBackend`, 91.63 / 97.94 / 97.90 / 91.61 (`1795846423`, `1795847436`, `1795848487`, `1795849542`):
+  -6.3 ms each, the same tokens. 93.3 ms a replay on the card (`1795850562`, from 100.2), 3,625 entries (from
+  4,199); lone broadcasts 3.
+- **Phase 4**: 108.5 -> 85.2 ms on `Tt` (-23.3), against an estimate of 30-45 ms; the step 139.0 -> 85.2 over the
+  four phases.
+
+## Inkling 2 Mini: long lanewise programs built for a decode row (2026-11-28, card 1)
+
+[inkling-speed.md](../plans/inkling-speed.md) phase 4c. Conditions as phase 1's.
+
+- **Before** (`1795828937`): the experts' activation chain 47 entries of 106.7 us a step (5.0 ms), kernels 52.6 us,
+  push 66.0; `tanh`, `div_scalar` and the other long lanewise programs ran all four row groups of a one-row tile
+  (`tanh` 4,615 words a tile pushed, 579 for its row).
+- **Built for up to 8 rows** (`sfpu::ops::row_limited_at`, 16 kinds; `SILU` left out, its jobs pinned in a golden):
+  **91.5 ms** on `Tt`, ABBA 91.50 / 94.64 / 94.66 / 91.51, and **97.9** on `TtBackend`, 97.90 / 101.04 / 101.02 /
+  97.93 (`1795836509`, `1795837556`, `1795838596`, `1795839648`): -3.1 ms each, the same tokens. 100.2 ms a replay on
+  the card (`1795840706`, from 103.4): the activation chain 70.3 us (-1.7 ms), the message gates -0.5, the head's
+  softcap -0.4.
+- **SmolLM2-1.7B and Qwen3.5-4B**: decode 7.854 / 8.142 / 8.621 ms (`1795841749`) and 33.336 / 33.827 ms
+  (`1795842560`), unchanged within single runs' spread.
+
+## Inkling 2 Mini: on fusion, its embedding, and an L2 clip one op (2026-11-28, card 1)
+
+[inkling-speed.md](../plans/inkling-speed.md) phase 4. Conditions as phase 1's (performance contract, BFP4 experts
+routed, traced, batch 1, 24 greedy tokens, card 1); each run logs one residency-planned capture refused and captured
+plainly, before and after.
+
+- **On `Tt` (`Fusion<TtBackend>`)**, the custom ops registered in the fusion stream: 101.6 ms against 108.5 on
+  `TtBackend` (`1795816965`-`1795819548`), the same tokens. The difference is the embedding (7,342 us on
+  `TtBackend`, 85 us on `Tt`; profiles `1795810421`, `1795814691`), not the fusers.
+- **`TtBackend`'s embedding**: the generated dispatch widened a BF16 table to F32 a call (955 MB read, 1.85 GB
+  written); as a `storage` op it selects BF16 rows: **101.0 ms**, ABBA 101.05 / 108.46 / 108.46 / 101.03
+  (`1795824722`, `1795825771`, `1795826838`, `1795827886`), -7.4 ms.
+- **The L2 clip one op on `Tt`** (`chain::L2_CLIP`, `Statistic::L2Clip`): **94.6 ms**, ABBA 94.60 / 101.64 / 101.66 /
+  94.67 (the same runs), -7.0 ms; 103.4 ms a replay on the card (`1795828937`, from 109.9), 4,199 ops.
+- **SmolLM2-1.7B and Qwen3.5-4B**: decode 7.785 / 8.177 / 8.665 ms (`1795831057`) and 33.467 / 34.011 ms
+  (`1795831867`), unchanged.
+
 ## D1: one-tile-row products in streamed blocks (2026-11-28, card 0)
 
 The review's D1 ([kernel-ceiling-and-l2-graph.md](../plans/kernel-ceiling-and-l2-graph.md#d1-streamed-k-and-prefetch-for-a-multi-row-a-roadmap-w3-batched-decodemds-deferred-lever)).
@@ -544,6 +666,77 @@ D1 build, performance contract, safe image, host-timed medians of 9 after 2 warm
   firmware's `CREDIT` / `WAIT_CREDIT` stay for multicast strips, and `channel::Graph::check` stays for
   `tile_op::channels`.
 
+## Inkling 2 Mini: attention with a bias and sinks, one op (2026-11-27, card 1)
+
+[inkling-speed.md](../plans/inkling-speed.md) phase 3. Conditions as phase 1's.
+
+- **Before** (`1795799810`): the attention core composed, ~194 us a visit (~9.3 ms a step) in 16 ops: seven
+  broadcasts (~70 us), `max_pair` composed (28 us), the scale, bias, mask, `exp`, sum and division a few each.
+- **One op** (`tt_kernels::attention::Softmax::BiasSink`, `burn_tt::attention_sinks`,
+  `tt_models::attention_sinks`): **108.5 ms** a step, ABBA 108.49 / 122.49 / 122.52 / 108.45 (`1795807020`,
+  `1795808777`, `1795809317`, `1795809880`), -14.0 ms, the same tokens and quality figures; 116.6 ms a replay on the
+  card (`1795810421`), 4,402 ops; attention ~70 us a visit.
+- **SmolLM2-1.7B and Qwen3.5-4B**, whose clamped job was refactored: decode 7.778 / 8.186 / 8.698 ms
+  (`1795812432`) and 33.475 / 34.001 ms (`1795813269`), unchanged.
+
+## Inkling 2 Mini: the routed products measured (2026-11-27, card 1)
+
+[inkling-speed.md](../plans/inkling-speed.md) phase 2. Conditions as phase 1's.
+
+- **A visit's routed products** (after phase 1, `1795799810`): `gate` 52.3 us, `up` 51.9, `down` 68.8 (96, 96 and 72
+  units), three packs of their `A` ~24 us: ~197 us a visit, ~9.5 ms a step, for 39.8 MB (~85 us at 470 GB/s). Every
+  entry on unit 0 (`1795802009`): reads at the card's rate, then the kernel's wait and the barrier's for the slowest
+  unit; the math role pushing at ~185 cycles a word ([operating notes](silicon-operating-notes.md#a-routed-bfp4-product-is-bound-by-its-units-compute-and-its-ops-fixed-costs-2026-11-27-card-1)).
+- **`gate` and `up` as one op** (`x` packed once, one launch, one barrier): **121.47 ms** against 122.50
+  (`1795804142`), bit for bit by `step280`; not kept: planned residency reads stale data in the toy model's trace
+  (`1795803465`, `1795804870`; passes with residency off, `1795804060`). Reverted (`c4ba976`, `da70208`).
+- **120 units** for every BF16/BFP product (`TT_THIN_STREAM_UNITS_BF16`): 123.45 ms (`1795803499`), slower.
+
+## Inkling 2 Mini: the router found once (2026-11-27, card 1)
+
+[inkling-speed.md](../plans/inkling-speed.md) phase 1. BFP4 experts, routed, traced, batch 1, performance contract;
+release, card 1, every tile, steps attending to 64 positions, chunks of 8, capture reuse on, the residency region above
+`DATA`; one process a run, 23 timed steps a run, medians.
+
+- **Where the router's 25.9 ms went** (`1795775969`, a visit's ops in step order): the top-k twice (the router's and
+  `moe_experts` finding the ids again from the weights, 88 us each), Burn's gather of the chosen scores staged (~116
+  us), `min_dim` composed and the mask below the `k`-th (~156 us), the logits (~91 us): ~539 us a visit, 48 visits.
+- **The ids once** (`tt_models::moe::Routing`, the routed experts reading the router's ids and `[t, k]` weights; no
+  threshold, no mask): **125.6 ms** a step, ABBA B / A / A / B 125.57 / 139.04 / 139.00 / 125.59 (`1795791567`,
+  `1795792135`, `1795792673`, `1795793222`), -13.4 ms, the same 24 greedy tokens; 135.2 ms a replay on the card
+  (`1795793769`, from 150.2), 5,338 ops (from 5,603).
+- **A gather of `k` indices a row as one op** (`Session::pick_columns` past one index a row: each index column copied
+  to a tile of its own, `INDEX_PICK`, copied into its output column; burn-tt's last-dimension `float_gather` takes it):
+  Burn's staged gather of `[1, 128]` by `[1, 8]` was ~110 us, staging the row once an element. **122.5 ms** a step,
+  ABBA 122.50 / 125.59 / 125.53 / 122.51 (`1795796855`, `1795798187`, `1795798713`, `1795799265`), -3.05 ms, the same
+  tokens; 131.7 ms a replay (`1795799810`), 5,314 ops.
+- **The router now** ~181 us a visit, ~8.7 ms a step: the logits' operands (a `[2304, 1]` broadcast and the product,
+  37 us), their F32 sum on 4 units (54 us: Flex's order down a column, a column tile a unit), the top-k with the gather,
+  the sum and the normalisation's broadcasts (67 us), the division (~17 us).
+- **Not built:** a native F32 row-by-matrix product for the logits, at most ~37 us a visit (~1.7 ms, 1.3%), for a new
+  SFPU op.
+
+## Inkling 2 Mini: a residency region above `DATA` (2026-11-27, card 1)
+
+[residency-region.md](../plans/residency-region.md). BFP4 experts, routed, traced, batch 1, performance contract; release,
+card 1, every tile, steps attending to 64 positions, chunks of 8, capture reuse on; one process a run.
+
+- **Why the region was 0 bytes:** every high need in the captures is a choice sized from the arena: the `K` = 2304
+  products' 2-column blocks (probed with `A` unpacked) leave 10,624 bytes, their pipelined plans none, the embedding
+  cast 1,152, `[1, k, 2304]` products 8,192, the head's soft cap 51,072 (a temporary log, run `1795753539`).
+- **A fixed region at `DATA`'s top** narrows the products past 10,624 bytes: 16 / 32 / 64 / 96 KiB 144.92 / 142.95 /
+  140.08 / 139.56 ms against 143.12 with none (`1795754098`, `1795754652`, `1795755225`, `1795755781`, `1795753539`).
+- **96 KiB above `DATA`** (the trace arena), every layout as without a region: **139.04 / 139.08 ms** against 143.15 /
+  143.12 (ABBA `1795768287`, `1795768818`, `1795769352`, `1795769897`), -4.1 ms, the same tokens; with P3's rings past
+  `DATA` 139.04 / 139.02 against 143.14 / 143.15 (`1795756979`-`1795758605`). On the card 150.2 ms a replay against
+  153.8 (`1795759175`, `1795720978`). Now the default where `DATA`'s top has too little room.
+- **SmolLM2-1.7B and Qwen3.5-4B**, with room at `DATA`'s top, keep it there: decode 7.758 / 8.195 / 8.677 ms (32 / 128 /
+  256 tokens, `1795772908`; 7.775-7.797 / 8.188-8.203 / 8.659-8.695 before, `1795764648`, `1795765455`, `1795772064`) and
+  33.48-33.50 / 33.99 ms (`1795773755`, `1795774025`; 33.48-33.52 / 34.00-34.01 before, `1795767351`, `1795767620`).
+  The 1.7B's 128-token first token spreads 27.06-28.22 ms from process to process with the programs restored.
+- **The products' +6.3 ms with residency on** (2026-11-26) was the profile's runs regrouping as barriers go, not slower
+  products (a product alone 24.0 against 24.4 us a run).
+
 ## D2: the shipped read mode, safe against `fast-reads` against the guard (2026-11-27, card 0)
 
 Roadmap W9's open box, the review's D2: is the `fast-reads` image (host-encoded reads, the card checks a checksum) or
@@ -580,6 +773,72 @@ order: `1795730251` `1795730655` `1795733495` (safe), `1795734261` `1795734665` 
   `dm::encoded`), so on traced models the images differ only in B's own paths. Encoding gather records as per-tile
   reads (99 cycles a tile against 181.6) is the only remaining lever in this direction; it is unbounded, prefill-only,
   and needs a trace-scoped key (the plan's D2 notes).
+
+## Residency's planner scaled, and Inkling 2 Mini with residency (2026-11-26, card 1)
+
+[residency-scaling.md](../plans/residency-scaling.md). The planner (`residency::Plan::make_rows`) now sorts the
+leaving-out order once, skips the fits a live-bytes lower bound rules out, and first-fits through op buckets: the same
+plans, field for field (random graphs and every recorded capture against the old planner, kept test-only).
+
+| Captures (host-only, recorded) | Old | New |
+|---|--:|--:|
+| toy Inkling decode step (12,822 ops) | 675.8 s | 0.21 s |
+| SmolLM2-1.7B, 6 | 8.3 s | 0.43 s |
+| Qwen3.5-4B, 4 (1,916 to 8,575 ops) | 767 s | 1.4 s |
+
+**Qwen3.5-4B's trace build** (`step263`, card 1): 905.1 s (`1795716028`) -> **139.6 s** (`1795717959`): the roadmap's
+"644-1,487 s, cause not found" was this planner.
+
+**Inkling 2 Mini with residency** (BFP4 experts, routed, traced, batch 1, performance contract, card 1, by process ABBA):
+off 146.26 / 146.23 ms (`1795719064`, `1795720545`), on **143.13 / 143.23 ms** (`1795719446`, `1795719993`): -3.1 ms,
+the same tokens, traced bit for bit. On the card 153.8 ms a replay (`1795720978`) against 157.3: 99 ops fewer and the
+elementwise chains faster, the products' classes +6.3 ms (the activation chain's ops joining the products' runs as barriers go, not slower
+products: [residency-region.md](../plans/residency-region.md) 1b). The plan holds **nothing** resident here (its budget is 0:
+some products' layouts need the whole arena); the gain is the planned capture's **dropped writes** (2,502 tensors of the
+step's 14,650 made and never read). Trace build ~287 s against ~120 s. Now the model's default.
+
+## Inkling 2 Mini routed: the experts chosen on the card, read alone (2026-11-26, card 1)
+
+[sparse-moe.md](../completed-plans/sparse-moe.md): the router's top `k` ids chosen on the card (`burn_tt::top_k_ids`, one
+op), and each token's expert products reading only those experts' blocks of a layer's whole matrices
+(`burn_tt::matmul_routed`, `record::GATHER_INDEXED`), bit for bit the dense form (`step278_inkling`,
+`1795710623`). Release, card 1 (p150a), every tile, traced (steps attending to 64 positions, chunks of 8), capture
+reuse on, residency planning off (it never planned this model: operating notes). The performance contract, **BFP4
+experts**, BFP8 projections, BF16 tables and KV cache, an F32 router.
+
+**Decode, batch 1: 146.3 ms a step** host-timed (median of 23, 146.19-146.28, `1795710240`), from 312.1 with every
+expert computed (`1795647097`): -53%, the same greedy tokens. On the card 157.3 ms a replay (profile mode, median of
+394, `1795711095`; 5,529 ops, 158.6 ms of their spans), from 323.7. Loading 248 s, the traces' build 115-123 s.
+With the router's weights scattered into `[1, 128]` (Burn's `scatter`, which composes one op an index on the card)
+the step was **198.4 ms** (`1795708998`, the scatter's ops ~45 ms of 212 on the card, `1795709401`); the router
+now masks below the `k`-th chosen score.
+
+| Op class (the step, on the card) | Ops | ms | % |
+|---|--:|--:|--:|
+| other products (projections, gates, mixes, head) | 1,241 | 26.4 | 16.6 |
+| MoE: router (logits, scores, top-k twice, gathers, normalisation, mask) | 384 | 25.9 | 16.3 |
+| other elementwise and layout | 1,104 | 22.1 | 13.9 |
+| norms and L2 clips | 812 | 18.7 | 11.8 |
+| broadcasts (expand) | 1,006 | 13.7 | 8.7 |
+| MoE: routed expert products (with what fused after them) | 144 | 11.5 | 7.3 |
+| attention core and attention-residual mixes | 120 | 9.2 | 5.8 |
+| embedding lookup (widens the BF16 table) | 2 | 7.3 | 4.6 |
+| short convolutions | 152 | 6.6 | 4.2 |
+| MoE: activation chain | 48 | 5.8 | 3.6 |
+| message gates | 96 | 4.6 | 2.9 |
+| attention: KV cache writes | 96 | 3.0 | 1.9 |
+| concatenations | 180 | 2.9 | 1.9 |
+| MoE: `A` packed as a row | 144 | 0.9 | 0.6 |
+| **step** | **5,529** | **158.6** | |
+
+The MoE, ~190 ms dense, is **44.1 ms**: the routed products read 1.77 GB in their unfused 7.2 ms (~247 GB/s, half the
+card's rate: small products on few units), where the dense form read 30.5 GB; the activation chains run a token's
+8 experts. The predicted ~156 ms saving measured 165.1 on the card.
+
+**What is worth what now:** the router (25.9 ms: two top-k a visit, `min_dim` composed by Burn's defaults, ~10 small
+ops; ~8-10 ms by passing the ids once and a native `min_dim`); fusers (4,683 of the ops are under 40 us, 83.1 ms;
+the elementwise, broadcast, norm, convolution and gate classes 72 ms in ~3,300 ops: up to ~30-45 ms); the fused
+attention (~12-20 ms); the embedding lookup (7.3 ms). The step is op count now, as Qwen3.5's.
 
 ## A gather row in one small loop (2026-11-26, card 0)
 
@@ -965,6 +1224,81 @@ the on-card spans.
 inside their spans with nothing left to the deal. It is the ~2.7 ms of small ops' fixed cost and their barriers, which
 is D3 (the per-op floor) and fusion's (G2, `kernel-fusion.md`). Product-read schedule work at batch 1 stays closed
 (failed-approaches' decode rows); a hypothesis for the small ops must remove ops or their barriers, not bytes.
+
+## Inkling 2 Mini on card 1: traced, a dense MoE, and where its step goes (2026-11-25, card 1)
+
+The Inkling 2 Mini lane ([inkling-2-mini.md](../plans/inkling-2-mini.md)): a 24-layer looped
+mixture-of-experts decoder (48 layer visits a token, 128 experts, top 8), on card 1 with every expert
+computed and the unrouted ones weighted zero (no device-selected expert reads yet). Release, card 1
+(p150a), every tile, traced (`TracedGenerator`, steps attending to 64 positions, chunks of 8), capture
+reuse on.
+
+**Contract and quality.** The performance contract with **BFP4 experts** (dense, in chunks of 32 of
+one shape), BFP8 projections and message gates, the checkpoint's BF16 embedding table and head, a
+BF16 KV cache, an F32 router. Teacher-forced over HuggingFace's prompt set (128 positions,
+`step278_inkling`, run `1795647097`): top-1 **92.19%**, top-5 99.22% against HuggingFace; PCC
+**0.999717** (least 0.986) against burn-flex computing the same stored values (the experts rounded to
+BFP4, the projections to BFP8): the card computes its model. The format costs the rest: burn-flex
+with BFP4-rounded experts gives 91.41% / 99.22% and PCC 0.947 against F32; burn-flex F32 gives 100% /
+100%. BFP8 experts do not fit one card dense (below).
+
+**Decode, batch 1: 312.1 ms a step** host-timed, greedy on the card, a token read back a step
+(median of 31, 311.99-312.28; `1795647097`); 325.5 ms on the card in the profile mode (median of 394
+replays, `1795650717`, 6,545 of the step's 6,647 ops stamped, 323.7 ms of their spans). Loading and
+storing 270 s, the traces' build 217 s; 17.2 GB of GDDR free after loading, 8.6 GB after the
+traces.
+
+| Op class (the step, on the card) | Ops | ms | % |
+|---|--:|--:|--:|
+| MoE: expert weight products (30.5 GB of BFP4 a step, 374 GB/s) | 385 | 81.6 | 25.2 |
+| MoE: activation chains (softcap SwiGLU over `[1, 36864]` a chunk: whole 32-row tiles for one row) | 192 | 74.2 | 22.9 |
+| MoE: router top-k (a sort of 128, the mask) | 192 | 20.3 | 6.3 |
+| MoE: routing-weight scaling | 191 | 10.9 | 3.4 |
+| MoE: router logits (F32 products, an SFPU sum) | 48 | 2.7 | 0.8 |
+| attention: scores, position bias, sink softmax, clips, KV writes | 569 | 21.6 | 6.7 |
+| attention residual mixes | 120 | 9.2 | 2.9 |
+| norms | 596 | 9.2 | 2.8 |
+| short convolutions | 169 | 7.5 | 2.3 |
+| message gates | 96 | 4.7 | 1.4 |
+| other products (projections, mixes) | 1,408 | 25.6 | 7.9 |
+| other elementwise and layout ops | 2,576 | 45.0 | 13.9 |
+| head and lookup (the lookup 7.3 ms: it widens the whole BF16 table a step) | 3 | 11.3 | 3.5 |
+| **step** | **6,545** | **323.7** | |
+
+Classes are by each fused op's label (a fused op is counted where its first-named work is), the
+products by the GDDR they read; the method is in `tt-tests/tests/step278_inkling.rs::decode_timed`
+and the profile's `ops.tsv`.
+
+**What the next steps are worth, by these numbers:**
+
+- **The sparse MoE** (device-selected expert reads,
+  [proposal](../proposals/moe-device-selected-expert-reads.md)): the products read 8 of 128 experts
+  (1.9 GB, ~5 ms at the measured rate), the activation chains and the scaling run 1/16 of the width:
+  **~156 ms** of the 324 (from 166.7 to ~10.4), a step of ~168 ms. Without it, laying a chunk's
+  `[1, 36864]` activations as `[32, 1152]` before its elementwise ops (the chains now compute 32
+  rows of a tile for one) bounds ~70 ms of the activation chains alone, with no new kernel.
+- **The fused decode attention** (relative bias, sink and gate in `tt_kernels::attention`): the
+  attention's composed core is 21.6 ms (569 ops); with its share of the layout ops at most ~20-35 ms,
+  6-11% of today's step, 12-20% of one with the sparse MoE.
+- **What neither touches:** ~5,600 small ops at ~22 us each (norms, mixes, convolutions, gates,
+  projections, layout), ~125 ms: the step's floor after both is op count, as Qwen3.5's (`docs/plans/
+  roadmap.md`), not GDDR. The model's bandwidth floor with routed experts is ~7 ms (BFP4 experts, BFP8
+  rest, at 460 GB/s).
+
+**What did not fit, and why** (each recorded in [inkling-2-mini.md](../plans/inkling-2-mini.md)):
+
+- One product over a layer's 128 experts: two layers filled a unit's program cache (244 of 246 KB);
+  chunks of 32 of one shape share their programs (the whole model's traces fit).
+- BFP8 experts dense: 24 layers' BFP8 experts leave ~611 MB a channel and the two BF16 tables need
+  ~232 MB a channel each, in runs the stored experts leave shorter; loaded the other way (tables
+  first, experts staged in chunks of 8, 10.6 MB a channel), the channels fragment to runs of 5.5 MB
+  (2026-11-26). Today every stored matrix passes through the card as F32 first. What fits: the
+  experts first, then the tables in 64 pieces (~3.6 MB a channel each), run eagerly (the traces'
+  8.6 GB do not fit): **BFP8 experts on card 1, top-1 99.22%, top-5 100%** against HuggingFace, PCC
+  0.999243 (least 0.978) against its emulated values (`1795656360`, 2026-11-26; ~7.3 s a position
+  eagerly).
+- The step's capture without reuse: every visit's intermediates held (a one-row activation is whole
+  32-row tiles, the MoE's ~4.7 MB each) filled GDDR by its 301st op.
 
 ## W3: attention's read rate metered; the mask read once a unit (2026-11-24, card 0)
 

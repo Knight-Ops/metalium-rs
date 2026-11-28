@@ -933,6 +933,9 @@ pub fn render(
                     "float_select",
                     "float_scatter_add",
                     "float_select_add",
+                    // A lookup moves rows (`float_select`): a BF16 table's as they lie, not the
+                    // whole table widened a call (inkling-speed.md phase 4a).
+                    "embedding",
                 ];
                 let matrix_kind = match m.name.as_str() {
                     "float_add" | "float_add_scalar" => Some("ADD"),

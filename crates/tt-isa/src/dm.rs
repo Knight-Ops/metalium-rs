@@ -1858,35 +1858,55 @@ impl ReadPlan {
         }))
     }
 
-    /// The endpoint words of every channel and port this plan reads through
-    /// ([`ReadTable`]): made once, then each read is [`ReadPlan::read`] with its endpoint looked up.
+    /// The endpoint words of every channel and port this plan reads through ([`ReadTable`],
+    /// its chip's alone): made once, then each read is [`ReadPlan::read_from`].
     pub fn table(&self) -> ReadTable {
-        use crate::noc::niu::{self, Niu};
-        let mut hi = [[0u32; crate::dram::PORTS as usize]; crate::dram::CHANNELS as usize];
-        let dram = Dram::from_usable_mask(self.usable);
-        for (c, ports) in hi.iter_mut().enumerate() {
-            let Some(channel) = dram.channel(c as u8) else {
-                continue;
-            };
-            for (port, word) in ports.iter_mut().enumerate() {
-                if let Some(at) =
-                    channel.endpoint(Niu::Noc0, channel.port_for(Niu::Noc0, port as u8))
-                {
-                    // Never zero: an endpoint's coordinates are not both zero.
-                    *word = niu::Endpoint {
-                        x: at.x(),
-                        y: at.y(),
-                        addr: 0,
-                    }
-                    .hi();
-                }
-            }
+        ReadTable::new(self.usable as u32)
+    }
+
+    /// [`ReadPlan::read`], word for word and refusal for refusal, its endpoint looked up in
+    /// `table`, which is this plan's chip's ([`ReadPlan::table`]; any tile's, any ID's: a table
+    /// holds only the chip's endpoints).
+    #[inline(always)]
+    pub fn read_from(
+        &self,
+        table: &ReadTable,
+        channel: u32,
+        port: u32,
+        offset: u32,
+        l1: u32,
+        len: u32,
+    ) -> Result<Option<crate::noc::niu::DramRequest>, u32> {
+        use crate::noc::niu;
+        if len == 0 || len > niu::MAX_REQUEST_BYTES {
+            return Ok(None);
         }
-        ReadTable {
-            hi,
+        if port >= crate::dram::PORTS as u32 {
+            return Err(error::PORT);
+        }
+        let hi = match table.hi.get(channel as usize) {
+            Some(ports) if offset as u64 + len as u64 <= crate::dram::CHANNEL_BYTES => {
+                ports[port as usize]
+            }
+            _ => return Err(error::RANGE),
+        };
+        if hi == 0 {
+            return Err(error::RANGE);
+        }
+        if (offset ^ l1) as u64 % crate::dram::ALIGN != 0
+            || l1 as u64 + len as u64 > crate::tensix::L1_SIZE
+        {
+            return Err(error::ALIGNMENT);
+        }
+        Ok(Some(niu::DramRequest {
+            targ: offset,
+            targ_hi: hi,
+            ret: l1,
             ret_hi: self.me_hi,
             tag: self.tag,
-        }
+            ctrl: niu::CMD_RD | niu::RESP_MARKED | niu::STATIC_VC_1,
+            len,
+        }))
     }
 
     /// [`ReadPlan::read`]'s request without its range and alignment checks: a timing probe's
@@ -1922,57 +1942,55 @@ impl ReadPlan {
     }
 }
 
-/// A [`ReadPlan`]'s endpoints looked up once ([`ReadPlan::table`]): `hi[channel][port]` the
-/// request's target word through the port B's NoC owns, 0 for a channel the chip lacks. RISCV B
-/// keeps one a chip and makes a gather row's reads from it ([`ReadTable::read`]).
+/// A chip's read endpoints, looked up once ([`ReadTable::new`], [`ReadPlan::table`]):
+/// `hi[channel][port]` the request's target word through the port B's NoC owns, 0 for a channel
+/// the chip lacks. It depends on the chip's usable channels alone, so RISCV B makes one at start
+/// and keeps it in local data RAM, and every record's reads look their endpoints up in it in
+/// place ([`ReadPlan::read_from`]). All zeros is the table of a chip with no channels, which
+/// refuses every read.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ReadTable {
     hi: [[u32; crate::dram::PORTS as usize]; crate::dram::CHANNELS as usize],
-    ret_hi: u32,
-    tag: u32,
+    usable: u32,
 }
 
 impl ReadTable {
-    /// [`ReadPlan::read`], word for word and refusal for refusal, its endpoint from the table.
-    #[inline(always)]
-    pub fn read(
-        &self,
-        channel: u32,
-        port: u32,
-        offset: u32,
-        l1: u32,
-        len: u32,
-    ) -> Result<Option<crate::noc::niu::DramRequest>, u32> {
-        use crate::noc::niu;
-        if len == 0 || len > niu::MAX_REQUEST_BYTES {
-            return Ok(None);
-        }
-        if port >= crate::dram::PORTS as u32 {
-            return Err(error::PORT);
-        }
-        let hi = match self.hi.get(channel as usize) {
-            Some(ports) if offset as u64 + len as u64 <= crate::dram::CHANNEL_BYTES => {
-                ports[port as usize]
+    /// The table of a chip with no usable channels: every read refused.
+    pub const EMPTY: ReadTable = ReadTable {
+        hi: [[0; crate::dram::PORTS as usize]; crate::dram::CHANNELS as usize],
+        usable: 0,
+    };
+
+    /// The endpoints of a chip whose usable channels are `usable`'s bits.
+    pub fn new(usable: u32) -> ReadTable {
+        use crate::noc::niu::{self, Niu};
+        let mut hi = [[0u32; crate::dram::PORTS as usize]; crate::dram::CHANNELS as usize];
+        let dram = Dram::from_usable_mask(usable as u8);
+        for (c, ports) in hi.iter_mut().enumerate() {
+            let Some(channel) = dram.channel(c as u8) else {
+                continue;
+            };
+            for (port, word) in ports.iter_mut().enumerate() {
+                if let Some(at) =
+                    channel.endpoint(Niu::Noc0, channel.port_for(Niu::Noc0, port as u8))
+                {
+                    // Never zero: an endpoint's coordinates are not both zero.
+                    *word = niu::Endpoint {
+                        x: at.x(),
+                        y: at.y(),
+                        addr: 0,
+                    }
+                    .hi();
+                }
             }
-            _ => return Err(error::RANGE),
-        };
-        if hi == 0 {
-            return Err(error::RANGE);
         }
-        if (offset ^ l1) as u64 % crate::dram::ALIGN != 0
-            || l1 as u64 + len as u64 > crate::tensix::L1_SIZE
-        {
-            return Err(error::ALIGNMENT);
-        }
-        Ok(Some(niu::DramRequest {
-            targ: offset,
-            targ_hi: hi,
-            ret: l1,
-            ret_hi: self.ret_hi,
-            tag: self.tag,
-            ctrl: niu::CMD_RD | niu::RESP_MARKED | niu::STATIC_VC_1,
-            len,
-        }))
+        ReadTable { hi, usable }
+    }
+
+    /// The usable channels this table was made for.
+    #[inline(always)]
+    pub fn usable(&self) -> u32 {
+        self.usable
     }
 }
 
@@ -1991,6 +2009,8 @@ mod tests {
         for usable in [0xFFu32, 0b1011_0110, 0b0000_0001] {
             let plan = ReadPlan::new(usable, (3, 4), txn);
             let table = plan.table();
+            assert_eq!(table, ReadTable::new(usable));
+            assert_eq!(table.usable(), usable);
             for channel in 0..10u32 {
                 for port in 0..4u32 {
                     for (offset, l1, len) in [
@@ -2006,13 +2026,55 @@ mod tests {
                         (u32::MAX - 64, 0x2_0000, 2112),
                     ] {
                         assert_eq!(
-                            table.read(channel, port, offset, l1, len),
+                            plan.read_from(&table, channel, port, offset, l1, len),
                             plan.read(channel, port, offset, l1, len),
                             "{usable:#x} channel {channel} port {port} {offset:#x} {l1:#x} {len}"
                         );
                     }
                 }
             }
+        }
+    }
+
+    /// One table serves every tile and every read ID on its chip (RISCV B keeps one): a plan of
+    /// another tile or ID reads from it as that plan reads alone; a table of another chip's
+    /// channels does not; and the empty table, a chip with no channels, refuses every read.
+    #[test]
+    fn one_read_table_serves_every_tile_and_id_of_its_chip() {
+        use super::*;
+        use crate::noc::niu::TxnId;
+        for usable in [0xFFu32, 0b1011_0110] {
+            let table = ReadTable::new(usable);
+            for (me, id) in [
+                ((3, 4), TXN_B),
+                ((1, 2), TXN_B),
+                ((7, 9), TXN_B + 1),
+                ((1, 2), 0),
+            ] {
+                let plan = ReadPlan::new(usable, me, TxnId::new(id).unwrap());
+                for channel in 0..8u32 {
+                    for port in 0..3u32 {
+                        assert_eq!(
+                            plan.read_from(&table, channel, port, 0x4000, 0x2_0000, 2112),
+                            plan.read(channel, port, 0x4000, 0x2_0000, 2112),
+                            "{usable:#x} {me:?} id {id} channel {channel} port {port}"
+                        );
+                    }
+                }
+            }
+        }
+        let plan = ReadPlan::new(0xFF, (3, 4), TxnId::new(TXN_B).unwrap());
+        assert_eq!(
+            plan.read_from(&ReadTable::new(0b0000_0001), 5, 0, 0x4000, 0x2_0000, 2112),
+            Err(error::RANGE),
+            "a channel the table's chip lacks"
+        );
+        assert_eq!(ReadTable::EMPTY, ReadTable::new(0));
+        for channel in 0..8u32 {
+            assert_eq!(
+                plan.read_from(&ReadTable::EMPTY, channel, 0, 0x4000, 0x2_0000, 2112),
+                Err(error::RANGE)
+            );
         }
     }
 

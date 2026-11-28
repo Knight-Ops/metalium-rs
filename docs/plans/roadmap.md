@@ -199,6 +199,8 @@ The plan is [batched-decode.md](batched-decode.md) (promoted 2026-11-19): its de
 ### W4. Sampling on the grid
 The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -> 34.1 ms a step (achievements).
 - [ ] **Native top-k / top-p over the grid,** trace-compatible (F7). The current on-card sampler is eager and ~112 ms a token.
+  Top-k ids are built ([sparse-moe.md](../completed-plans/sparse-moe.md), 2026-11-26): `Session::top_k_ids`, any width (partials over
+  units, levels, a choice), `k` to 16, the argmax order, trace-compatible; sampling's top-p and the draw are open.
 
 ### W5. An 8B-class model
 - [ ] **Choose the model.** Llama-3.1-8B-Instruct (tt-metal publishes it; our token gets a 403) or Qwen3.5-9B, which tt-metal runs on one P150 (`models/demos/blackhole/qwen36`), is ungated, and is the family of our Qwen3.5-4B, which tt-metal's path ran unchanged on card 1. Add it to `fetch-weights` as `on_request`; load it through the generic Llama loader (ADR 0001).
@@ -329,13 +331,49 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
 - [ ] **Qwen3.5-4B** ([new-architectures.md](new-architectures.md)):
   - The delta-rule step in fewer ops: ~25 non-product ops a DeltaNet layer, 776 at 16.8 ms a step; tt-metal ~10. Re-measured 2026-11-16 ([log](../learnings/performance-log.md#qwen35-4bs-prefill-and-decode-by-op-class-2026-11-16-card-0)): a step is 35.5 ms on the card, the weight products 13.2 of it at 404 GB/s and the 945 other ops 22.3.
   - Deal evenly only where the uneven deal is not already at the card's read rate: ≤ 0.2 ms; bracket under the 0.5% rule.
-  - The trace build: 644-1,487 s, host-bound, cause not found.
+  - ~~The trace build: 644-1,487 s, host-bound, cause not found~~: the residency planner (767 s of a 905 s build on
+    card 1); 140 s with it scaled ([residency-scaling.md](residency-scaling.md), 2026-11-26).
   - Chunked (WY) prefill: 3.7 s for 256 tokens today. Profiled 2026-11-16 (same log): a 16-token chunk is 216 ms, 58% of it the token-at-a-time recurrence's 3,457 small products and 43 ms barriers; the weight products are 24.5 ms. Bound: 2.4x at chunks of 16 with the recurrence gone, more once chunks can grow past 16.
 - [ ] **Prefill attention, flash-style over several query rows** (the 2026-11-26 review's #7, deferred by the owner):
   prefill runs attention as a composition (`qk`, the fused softmax, `pv`). First a 2K / 8K prefill profile under the
   performance contract: the one that put attention at half a long chunk is from 2026-10-26. An online softmax is the
   performance contract's.
 - [ ] **Gemma 4 E4B (Nemotron-3.5-Bolt) and MOSS-Image traced.**
+- [ ] **Inkling 2 Mini** ([inkling-2-mini.md](inkling-2-mini.md)), a parallel lane on card 1: a looped
+  mixture-of-experts decoder (24 layers, the middle 12 three times; 128 experts, top 8; NVFP4/MXFP8
+  experts). Correct on burn-flex (identical top-10, logits within 2e-5 of HuggingFace) and on the card,
+  traced: **85.2 ms a step** at batch 1 on `Fusion<TtBackend>` (91.6 on `TtBackend`; 108.5 before phase 4's fusers,
+  embedding fix, row-limited programs and broadcasts left to the kernels) with the routed MoE (the experts chosen on the card once a visit
+  and read alone, bit for bit the dense form) and attention one op a key/value head (139.0 before the router's
+  clean-up and the attention, [inkling-speed.md](inkling-speed.md))
+  and L1 residency in a 96 KiB region above `DATA` (143.1 with no region, 2026-11-27,
+  [residency-region.md](residency-region.md); 146.2 without residency), BFP4 experts, from 312 with every
+  expert computed (2026-11-26,
+  card 1, [log](../learnings/performance-log.md#inkling-2-mini-routed-the-experts-chosen-on-the-card-read-alone-2026-11-26-card-1)).
+  Next, by measured worth (the step on the card: 93.3 ms a replay, 3,625 entries, `1795850562`;
+  [inkling-speed.md](inkling-speed.md) 4e):
+  - the attention residuals as one op (9.3 ms now; ~4-5 ms to gain): `attention::attention_rows` generalised to an
+    unclamped softmax, fewer than 32 keys and values 72 tiles wide over several units;
+  - element-wise chains (the experts' activation 3.1 ms, the message gates 4.4 ms): B13b's generic SFPU chain
+    engine ([kernel-fusion.md](kernel-fusion.md)), ~2-3 ms;
+  - the short convolutions' `cat + mul + sum_dim + add + div_scalar` (4.8 ms) and the router's scores (2.6 ms);
+  - the routed products' `gate`+`up` as one op (-1.0 ms), waiting on planned residency (phase 2);
+  - BFP8 experts run on one card eagerly (top-1 99.22% against HuggingFace, `1795656360`; the
+    tables in 64 pieces); traced they need host-side packing (an upload of packed BFP tiles,
+    `burn_tt::storage` and `Session`: no F32 copy on the card, which fragments GDDR below what the
+    traces need beside 27 GB of experts) or two cards.
+- [ ] **Mixture of experts, generic** (Inkling 2 Mini first; Qwen3.6/3.8 need it too).
+  [sparse-moe.md](../completed-plans/sparse-moe.md) (2026-11-26, card 1): built and measured --
+  - ~~one top-k op on the grid~~: `Session::top_k_ids` / `burn_tt::top_k_ids`, ids ascending, any width
+    (partials, levels, a choice), `k` to 16 (`step279`);
+  - ~~device-selected expert reads~~: `record::GATHER_INDEXED` (B +808 bytes; `step280`), and
+    `Session::matmul_routed` / `burn_tt::matmul_routed`, bit for bit the dense product;
+  - ~~the routed form of `moe_experts`~~: bit for bit the dense form, eager and traced; Inkling 2 Mini
+    312 -> 146.3 ms a step.
+  Open: Burn's `float_argtopk` (indices in descending value order) routed through the key rounds
+  (needs `cargo xtask conformance`, card 0); a token's three routed products as one op; the ids
+  carried from the router to the products; expert parallelism over two cards (W10), after F2's hop
+  latency.
 - [ ] **Long context** ([long-context.md](long-context.md)):
   - past 32K;
   - [ ] **the fused decode attention's length cap, lifted bit for bit** (2026-11-24, [long-context.md](long-context.md)
@@ -359,6 +397,39 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   - Qwen3.6/3.8 need DeltaNet with gated output, partial M-RoPE, MoE and 52/89 GB of weights.
 
 ## Burn backend and conformance
+
+- [x] ~~**Planned residency's planner on large captures**~~ ([residency-scaling.md](residency-scaling.md), 2026-11-26):
+  the same plans, from minutes to under a second a capture; Qwen3.5-4B's trace build 905 -> 140 s (767 s of it was
+  the planner).
+- [x] ~~**Inkling 2 Mini's residency region is 0 bytes**~~ ([residency-region.md](residency-region.md), 2026-11-27):
+  its `K` = 2304 products leave 10,624 bytes of `DATA` and the arena-sized choices less; where `DATA`'s top has too
+  little room the region now goes above `DATA` (the trace arena, P3's, its rings kept in `DATA`): 96 KiB, nothing
+  narrowed, 143.1 -> **139.0 ms** a step; the 1.7B and Qwen3.5-4B, with room, unchanged.
+- [x] **Inkling 2 Mini's decode step, its four measured gaps** ([inkling-speed.md](inkling-speed.md), 2026-11-27 to
+  2026-11-28): **139.0 -> 85.2 ms** on `Tt` (91.6 on `TtBackend`), the same tokens.
+  the router (done: 139.0 -> **122.5 ms**, the ids found once, a gather of `k` indices a row one op), the routed
+  products (dropped: bound by their units' BFP4 compute; `gate`+`up` as one op, -1.0 ms, waits on planned residency
+  handling two products' jobs in one op), attention (done: 122.5 -> **108.5 ms**, its bias, mask and sink softmax one
+  op a key/value head, generic), fusers (done: the step on `Fusion<TtBackend>`, the QK L2 clips one fused op,
+  101.6 -> 94.6 ms on `Tt`; `TtBackend` 101.0 with its BF16 embedding no longer widened; long lanewise SFPU
+  programs built for a decode row's rows, -3.1 ms on each; the model's broadcasts left to the kernels, -6.3 ms on
+  each: **85.2** on `Tt`, 91.6 on `TtBackend`; 108.5 -> 85.2 against an estimate of 30-45 ms, one entry's ~10 us
+  floor the reason). Needs `cargo xtask conformance` for the burn-tt changes listed in the plan (1c, 4a', 4c).
+- [ ] **`step278_inkling::the_toy_model_runs_eagerly_on_the_card_as_on_flex` fails in about one process in seven**
+  (found 2026-11-27, card 1, [inkling-speed.md](inkling-speed.md) "A flaky gate"): a teacher-forced top-1 off
+  burn-flex's at a margin under 0.01. Present before this lane's speed work (3 of 10 at `02e6db1`, 1 of 12 at
+  `24d5461`; 12 of 12 passed at `1e327cb`, not conclusive at this rate); with the dense experts (2 of 14) and with the
+  router's top-k by a sort (1 of 14). Within one process the result is bit for bit the same over 12 repeats and
+  after ~1 GB of GDDR filled with NaN, zeros or `1e30` and freed: what varies is a process's, not an op's input in
+  GDDR. Next: what a process brings (L1 left by the last, host hash seeds), an op at a time.
+- [ ] **Choices sized from the arena by their probe, not their layout** (found 2026-11-27,
+  [residency-region.md](residency-region.md) 1a): a `K`-whole product's block is the widest whose probe (`A` unpacked)
+  fits, where the kernel runs `A` packed (`K` = 2304: 1,037,952 against ~751 KB), and `pipelining_pays` notes both
+  stagings' floors. With the region above `DATA` this binds nothing for residency; it still sizes blocks by greed
+  (2h-i: Qwen2.5-1.5B's `gate|up` faster narrowed). Measure a width chosen by time.
+- [ ] **Burn's `scatter` of a few indices composes one op an index on the card** (an Inkling router's 8 weights
+  into `[1, 128]`: ~8 ops and ~1 ms a call, ~45 ms of a 212 ms step; found 2026-11-26): a native
+  `float_scatter_add` for a row of indices.
 
 - [ ] **Fused slicing for `MatmulMode::Accurate`** (19-64x the fast matmul; 127 jobs a `[64,96]@[96,48]`, 64-86% element-wise):
   - a slice SFPU kind;
@@ -385,6 +456,28 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   - `deform_conv2d`'s corner gathers (2^24 refusal).
 - [ ] **BF16 `slice_assign` of whole tile rows moves halfword by halfword** (`repack_many`, a source a datum): 26.6 s a sequence's cache on the 1.7B, where `scatter_nd(Assign)` of the same rows is one `SCATTER_ROWS_BF16` (W3 P1, 2026-11-19). Route whole-tile-row assigns through the row scatter or a tile copy. `Session::copy_into_bf16` had the same cost and copies whole tiles since W3 P1 (`bf16::copy_into`, gate `step90_matrix_eltwise::bf16_copy_into_moves_whole_tiles_and_ragged_edges`).
 - [ ] **Separable `interpolate`** (measure on a real model first); F16 `interpolate` is refused.
+- [x] ~~**A BF16 embedding table's lookup widens the whole table**~~ (2026-11-28, [inkling-speed.md](inkling-speed.md)
+  4a'): the generated `embedding` dispatch widened half-precision tables a call; `embedding` is now a `storage` op
+  (Burn's `float_select` on the stored table): Inkling 108.5 -> 101.0 ms a step on `TtBackend`. Needs `cargo xtask
+  conformance` (`module_embedding`).
+- [x] **`SILU` alone on a decode row runs all four row groups** (found 2026-11-28, [inkling-speed.md](inkling-speed.md)
+  4c; done 2026-11-28, 4f): `SILU` is `sfpu::ops::row_limited` like `SILU_MUL`, the golden's 2 `SILU` `[1, 2048]`
+  cases re-blessed with the owner's approval (the same bits, gated against the whole-tile program). Qwen3.5-4B's
+  convolution `silu`: -0.14 / -0.16 ms a decode step (-0.4%, ABBA, card 1). Needs `cargo xtask conformance`
+  (`activation::silu`).
+- [ ] **Inkling 2 Mini's residency-planned capture is refused** (found 2026-11-28, card 1, [inkling-speed.md](inkling-speed.md)
+  4b): each run logs one capture refused and captured plainly, "op N's transfer side grows past a batch's room"
+  (`Session`'s transfer-side check), on `Tt` and `TtBackend`. Find the op and why its transfer side outgrows the
+  planned batch; then measure the step with that capture planned.
+- [ ] **`cargo xtask silicon --device N` runs mesh gates on cards `0..chips`**
+  (`with_mesh_device`): `--filter step12_mnist` under `--device 1` opened card 0 for
+  `the_mlp_trains_sharded_over_two_chips_matching_the_golden`. Skip (or refuse) a mesh gate whose
+  cards the selection does not name, as conformance's card-0 binaries are skipped.
+- [ ] **Elementwise ops between a head-split view and a plain tensor of the same shape but another
+  stored layout are refused** (found by Inkling 2 Mini, 2026-11-25): `q.reshape([1, t, heads, hd]) *
+  scale.reshape([1, 1, heads, hd])` fails inside `float_mul`'s `view_op` as an unsupported reshape
+  (`[1, 1, 4, 16] -> [1, 64]`); worked around in `tt_models::inkling` by scaling before the split.
+  Teach `view_op` to read the plain operand at the view's strides, or to materialise one.
 - [ ] **B7 batched readback** (`download_many`, batched `tr_execute`).
 - [ ] **The profile mode:**
   - prefill chunks replay too few times to be covered whole (32-46%);

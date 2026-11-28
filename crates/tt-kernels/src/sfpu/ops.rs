@@ -2842,6 +2842,25 @@ fn compare_body(p: &mut Program, kind: u32, y_may_be_nan: bool) {
     });
 }
 
+/// `x > cap ? cap : x` in place on the lanes at `Dst` row `at` (one row group): Burn's
+/// `clamp_max(cap)` as burn-fusion lowers it, `GT_S(cap)` then `MASK_FILL(mask, cap)`, each its
+/// op's own instructions on raw bits (`Int32` loads and stores, as both ops move them), so a
+/// NaN stays itself (it is not greater) where `CLAMP_MAX` gives `cap`. Uses every register;
+/// `cap` must not be a NaN (a NaN `GT_S` is settled on the host, every lane false).
+pub(crate) fn greater_fill_in_place(p: &mut Program, cap: f32, at: u32) {
+    assert!(!cap.is_nan(), "a NaN bound compares false everywhere");
+    compare_constants(p);
+    p.loadi_bits(LReg::L1, canonical(cap.to_bits()));
+    p.load(LReg::L0, Format::Int32, at);
+    compare_body(p, kind_sfpu::GT_S, false);
+    // `MASK_FILL`: `x` reloaded raw, the bound where the mask holds.
+    p.load(LReg::L0, Format::Int32, at);
+    p.loadi_bits(LReg::L3, cap.to_bits());
+    p.mov(LReg::L0, LReg::L1);
+    p.if_(Cond::Ne0(LReg::L2), |p| p.mov(LReg::L3, LReg::L1));
+    p.store(LReg::L1, Format::Int32, at);
+}
+
 /// `bits` with a zero of either sign made `+0`: how a scalar meets the
 /// canonical lanes of [`compare_body`].
 fn canonical(bits: u32) -> u32 {
@@ -3103,6 +3122,7 @@ pub fn row_limited(kind: u32) -> bool {
             | kind::ADD_SCALAR
             | kind_sfpu::DIV
             | kind_sfpu::SIGMOID
+            | kind_sfpu::SILU
             | kind_sfpu::SILU_MUL
             | kind_sfpu::MUL_ADD
             | kind_sfpu::SCALE_MASK_FILL
@@ -3110,16 +3130,51 @@ pub fn row_limited(kind: u32) -> bool {
     )
 }
 
+/// The lanewise kinds whose whole-tile row loop is too long to replay (each row group's words
+/// pushed again, `crate::code::Loop`), so that built for fewer rows they push a subset of the same
+/// words: a decode step's `[1, W]` `tanh` 579 words a tile, not 4,615. Built for fewer rows, a row
+/// loop is unrolled, so only up to [`LONG_ROWS`] rows (four row groups), where the longest
+/// (`GELU`, ~720 words a group) still fits a program slot
+/// (`long_kinds_limited_fit_a_slot_and_push_less`). `SILU` is [`row_limited`] at any row count,
+/// as `SILU_MUL` is, its program one product shorter.
+const LONG_LANEWISE: [u32; 16] = [
+    kind_sfpu::RECIP,
+    kind_sfpu::DIV_SCALAR,
+    kind_sfpu::EXP,
+    kind_sfpu::LOG,
+    kind_sfpu::SQRT,
+    kind_sfpu::RSQRT,
+    kind_sfpu::LOG1P,
+    kind_sfpu::EXPM1,
+    kind_sfpu::TANH,
+    kind_sfpu::ERF,
+    kind_sfpu::GELU,
+    kind_sfpu::SINH,
+    kind_sfpu::COSH,
+    kind_sfpu::ATANH,
+    kind_sfpu::SIN,
+    kind_sfpu::COS,
+];
+
+/// The most rows a [`LONG_LANEWISE`] kind is built for below a whole tile.
+pub const LONG_ROWS: u32 = 8;
+
+/// Whether `kind`'s program is built for tiles of `rows` rows ([`code_for_rows`]): fewer than 32,
+/// and a [`row_limited`] kind, or a long lanewise one at up to [`LONG_ROWS`] rows.
+pub fn row_limited_at(kind: u32, rows: u32) -> bool {
+    rows < 32 && (row_limited(kind) || (rows <= LONG_ROWS && LONG_LANEWISE.contains(&kind)))
+}
+
 /// [`code_for`] for tiles of which only the first `rows` tensor rows are computed
-/// (`super::with_rows`): the other rows of the output tile are left as `Dst` held them. 32, or a
-/// kind not [`row_limited`], is [`code_for`].
+/// (`super::with_rows`): the other rows of the output tile are left as `Dst` held them. Where
+/// not [`row_limited_at`] (32 rows, other kinds), [`code_for`].
 pub fn code_for_rows(
     kind: u32,
     scalars: [f32; 2],
     bcast: Broadcast,
     rows: u32,
 ) -> Option<(Operands, crate::code::Code)> {
-    if rows >= 32 || !row_limited(kind) {
+    if !row_limited_at(kind, rows) {
         return code_for(kind, scalars, bcast);
     }
     super::with_rows(rows, || code_for(kind, scalars, bcast))
@@ -3144,7 +3199,7 @@ pub fn code_for_rows_as(
             }
         })
     };
-    if rows >= 32 || !row_limited(kind) {
+    if !row_limited_at(kind, rows) {
         build()
     } else {
         super::with_rows(rows, build)
@@ -5815,13 +5870,14 @@ mod row_limited_tests {
             kind::ADD_SCALAR,
             kind_sfpu::DIV,
             kind_sfpu::SIGMOID,
+            kind_sfpu::SILU,
             kind_sfpu::SILU_MUL,
             kind_sfpu::MUL_ADD,
             kind_sfpu::SCALE_MASK_FILL,
             kind_sfpu::SUB_EXP,
         ];
-        for kind in kinds {
-            assert!(row_limited(kind), "{kind:#x}");
+        for kind in kinds.into_iter().chain(LONG_LANEWISE) {
+            assert!(row_limited_at(kind, 1), "{kind:#x}");
             let mut checked = 0;
             for bcast in [Broadcast::None, Broadcast::Row, Broadcast::Col] {
                 let scalars = [0.75, 0.0];
@@ -5831,6 +5887,12 @@ mod row_limited_tests {
                 let full = run(&full.expand(), operands);
                 checked += 1;
                 for rows in [1u32, 2, 3, 4, 5, 8, 15, 16, 17, 20, 31] {
+                    if !row_limited_at(kind, rows) {
+                        // A long kind past `LONG_ROWS`: the whole-tile program.
+                        let (_, whole) = code_for_rows(kind, scalars, bcast, rows).unwrap();
+                        assert_eq!(run(&whole.expand(), operands), full, "{kind:#x} {rows}");
+                        continue;
+                    }
                     let (o, limited) = code_for_rows(kind, scalars, bcast, rows).unwrap();
                     assert_eq!(o, operands);
                     let limited = limited.expand();
@@ -5859,6 +5921,33 @@ mod row_limited_tests {
         }
     }
 
+    /// Each long lanewise kind built for 1 to `LONG_ROWS` rows pushes fewer words than its
+    /// whole-tile program and fits a program slot as a kernel's math role; at 9 rows it is the
+    /// whole-tile program.
+    #[test]
+    fn long_kinds_limited_fit_a_slot_and_push_less() {
+        let layout = super::super::kernel::plan_layout(4, Operands::Unary).unwrap();
+        for kind in LONG_LANEWISE {
+            let (o, full) = code_for(kind, [0.75, 0.0], Broadcast::None).unwrap();
+            assert_eq!(o, Operands::Unary, "{kind:#x}");
+            assert!(!full.loops.is_empty(), "{kind:#x}: its row loop replays");
+            for rows in 1..=LONG_ROWS {
+                let (_, limited) = code_for_rows(kind, [0.75, 0.0], Broadcast::None, rows).unwrap();
+                assert!(
+                    limited.expand().len() < full.expand().len(),
+                    "{kind:#x} at {rows} rows pushes more"
+                );
+                let (roles, _) = super::super::kernel::roles_code(&layout, o, &limited);
+                assert!(
+                    roles[1].len() <= tt_isa::mailbox::PROGRAM_MAX as usize,
+                    "{kind:#x} at {rows} rows: {} words",
+                    roles[1].len()
+                );
+            }
+            assert!(!row_limited_at(kind, LONG_ROWS + 1), "{kind:#x}");
+        }
+    }
+
     /// A kind not on the list, and 32 rows, are the whole-tile program.
     #[test]
     fn other_kinds_and_whole_tiles_are_unchanged() {
@@ -5871,15 +5960,18 @@ mod row_limited_tests {
             .1
             .expand();
         assert_eq!(whole.len(), at32.len());
-        let exp = code_for(kind_sfpu::EXP, [0.0; 2], Broadcast::None)
-            .unwrap()
-            .1
-            .expand();
-        let exp1 = code_for_rows(kind_sfpu::EXP, [0.0; 2], Broadcast::None, 1)
-            .unwrap()
-            .1
-            .expand();
-        assert_eq!(exp.len(), exp1.len());
+        // A lanewise kind on neither list (`ASINH`), and a long one past `LONG_ROWS`.
+        for (kind, rows) in [(kind_sfpu::ASINH, 1), (kind_sfpu::EXP, LONG_ROWS + 1)] {
+            let whole = code_for(kind, [0.0; 2], Broadcast::None)
+                .unwrap()
+                .1
+                .expand();
+            let limited = code_for_rows(kind, [0.0; 2], Broadcast::None, rows)
+                .unwrap()
+                .1
+                .expand();
+            assert_eq!(whole.len(), limited.len(), "{kind:#x} at {rows} rows");
+        }
         let add1 = code_for_rows(kind::ADD, [0.0; 2], Broadcast::None, 1)
             .unwrap()
             .1
