@@ -331,7 +331,8 @@ pub(crate) fn expand(alloc: &mut DramAlloc, input: &BfpTensor) -> Result<Work> {
         jobs.push(job);
     }
     out.set_pad(Pad::Zero);
-    Ok(Work { out, jobs })
+    let desc = crate::graph::OpDesc::placed("bfp expand", [&input.placement], [&out.placement]);
+    Ok(Work { out, jobs, desc })
 }
 
 pub(crate) fn copy_into(src: &BfpTensor, dst: &BfpTensor) -> Result<Vec<Job>> {

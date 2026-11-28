@@ -421,7 +421,9 @@ impl<T: Transport> Session<T> {
             ]);
         }
         out.set_pad(Pad::Undefined);
-        if let Err(e) = self.submit_jobs(jobs, crate::session::RESET_BUDGET) {
+        // Each job gathers its (unwritten) output tile before it writes it: `out` is read too.
+        let desc = crate::graph::OpDesc::new("random", [&out], [&out]);
+        if let Err(e) = self.submit_jobs(jobs, desc, crate::session::RESET_BUDGET) {
             self.dram_alloc()?.free(&out.placement);
             return Err(e);
         }

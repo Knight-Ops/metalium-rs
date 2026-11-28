@@ -581,7 +581,8 @@ pub(crate) fn expand(
         }
     };
     out.set_pad(Pad::Undefined);
-    Ok(Work { out, jobs })
+    let desc = crate::graph::OpDesc::placed("fp16 widen", [&input.placement], [&out.placement]);
+    Ok(Work { out, jobs, desc })
 }
 
 const RESET_BUDGET: u64 = crate::session::RESET_BUDGET;
@@ -605,7 +606,13 @@ impl<T: Transport> crate::session::Session<T> {
 
     fn fp16_narrow(&mut self, input: &DramTensor, narrowing: Narrowing) -> Result<Fp16Tensor> {
         let (out, jobs, staged) = compress(self.dram_alloc()?, input, narrowing)?;
-        let submitted = self.submit_jobs(jobs, RESET_BUDGET);
+        let mut desc =
+            crate::graph::OpDesc::placed("fp16 narrow", [&input.placement], [&out.placement]);
+        if let Some(staged) = &staged {
+            // Integer narrowing's first stage writes the staging tensor, its second reads it.
+            desc = desc.writing(staged).reading(staged);
+        }
+        let submitted = self.submit_jobs(jobs, desc, RESET_BUDGET);
         if let Some(staged) = staged {
             // Freed after the jobs that read it; the scheduler defers the free.
             let _ = self.free(staged);
@@ -629,8 +636,8 @@ impl<T: Transport> crate::session::Session<T> {
         input: &Fp16Tensor,
         widening: Widening,
     ) -> Result<DramTensor> {
-        let Work { out, jobs } = expand(self.dram_alloc()?, input, widening)?;
-        if let Err(error) = self.submit_jobs(jobs, RESET_BUDGET) {
+        let Work { out, jobs, desc } = expand(self.dram_alloc()?, input, widening)?;
+        if let Err(error) = self.submit_jobs(jobs, desc, RESET_BUDGET) {
             self.dram_alloc()?.free(&out.placement);
             return Err(error);
         }

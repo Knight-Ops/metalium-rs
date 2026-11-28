@@ -490,6 +490,15 @@ fn tiles_of(t: &DramTensor) -> usize {
     r * c
 }
 
+/// What [`tensor::fill_pad`] of `t` touches: its edge tiles read, filled and written back in
+/// place; nothing when it has no ragged edge (no jobs).
+fn fill_pad_desc(t: &DramTensor) -> crate::graph::OpDesc {
+    match t.rows % 32 != 0 || t.cols % 32 != 0 {
+        true => crate::graph::OpDesc::new("fill_pad", [t], [t]),
+        false => crate::graph::OpDesc::new("fill_pad", [], []),
+    }
+}
+
 /// Which of this chip's Tensix tiles a session computes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileChoice {
@@ -951,6 +960,8 @@ pub struct Session<T: Transport> {
     /// The plan the last plain capture made, for a planned capture of the same graph to apply
     /// ([`Session::begin_trace_planned`]).
     last_plan: Option<std::sync::Arc<crate::residency::Applied>>,
+    /// The L2 graph of the last plan pass ([`crate::graph`], G0): what later passes decide over.
+    last_graph: Option<std::sync::Arc<crate::graph::Graph>>,
     /// Plans whose planned captures were their plans', by the key their callers gave
     /// ([`Session::begin_trace_cached`]).
     plans: std::collections::HashMap<u64, std::sync::Arc<crate::residency::Applied>>,
@@ -3081,6 +3092,7 @@ impl<T: Transport> Session<T> {
             residency_rows: residency_rows_from_env(),
             residency_drop: std::env::var("TT_RESIDENCY_DROP").map_or(true, |v| v != "0"),
             last_plan: None,
+            last_graph: None,
             plans: Default::default(),
             captures: 0,
             l1_writes: Default::default(),
@@ -3712,7 +3724,9 @@ impl<T: Transport> Session<T> {
             return Ok(out.as_bf16().expect("a BF16 result"));
         }
         let (out, jobs) = crate::bf16::compress(&mut self.dram_state()?.alloc, input, layout)?;
-        if let Err(error) = self.submit_jobs(jobs, RESET_BUDGET) {
+        let desc =
+            crate::graph::OpDesc::placed("bf16 compress", [&input.placement], [&out.placement]);
+        if let Err(error) = self.submit_jobs(jobs, desc, RESET_BUDGET) {
             self.dram_state()?.alloc.free(&out.placement);
             return Err(error);
         }
@@ -3879,13 +3893,12 @@ impl<T: Transport> Session<T> {
         input.expect("BFP conversion", tensor::Elem::F32)?;
         let repaired = self.meet(input, tensor::PadNeed::Zero)?;
         let result = (|| {
-            let (out, jobs) = crate::bfp::compress(
-                &mut self.dram_state()?.alloc,
-                repaired.as_ref().unwrap_or(input),
-                format,
-                layout,
-            )?;
-            if let Err(error) = self.submit_jobs(jobs, RESET_BUDGET) {
+            let source = repaired.as_ref().unwrap_or(input);
+            let (out, jobs) =
+                crate::bfp::compress(&mut self.dram_state()?.alloc, source, format, layout)?;
+            let desc =
+                crate::graph::OpDesc::placed("bfp compress", [&source.placement], [&out.placement]);
+            if let Err(error) = self.submit_jobs(jobs, desc, RESET_BUDGET) {
                 self.dram_state()?.alloc.free(&out.placement);
                 return Err(error);
             }
@@ -3949,8 +3962,9 @@ impl<T: Transport> Session<T> {
         sources: &[[usize; 2]],
         dims: [usize; 2],
     ) -> Result<crate::bf16::Bf16Tensor, TensorError> {
-        let (out, jobs) = crate::bf16::repack(&mut self.dram_state()?.alloc, input, sources, dims)?;
-        if let Err(error) = self.submit_jobs(jobs, RESET_BUDGET) {
+        let (out, jobs, desc) =
+            crate::bf16::repack(&mut self.dram_state()?.alloc, input, sources, dims)?;
+        if let Err(error) = self.submit_jobs(jobs, desc, RESET_BUDGET) {
             self.dram_state()?.alloc.free(&out.placement);
             return Err(error);
         }
@@ -3964,14 +3978,14 @@ impl<T: Transport> Session<T> {
         dims: [usize; 2],
         padding: u16,
     ) -> Result<crate::bf16::Bf16Tensor, TensorError> {
-        let (out, jobs) = crate::bf16::repack_padded(
+        let (out, jobs, desc) = crate::bf16::repack_padded(
             &mut self.dram_state()?.alloc,
             input,
             sources,
             dims,
             padding,
         )?;
-        if let Err(error) = self.submit_jobs(jobs, RESET_BUDGET) {
+        if let Err(error) = self.submit_jobs(jobs, desc, RESET_BUDGET) {
             self.dram_state()?.alloc.free(&out.placement);
             return Err(error);
         }
@@ -3985,8 +3999,8 @@ impl<T: Transport> Session<T> {
         output: &crate::bf16::Bf16Tensor,
         padding: u16,
     ) -> Result<(), TensorError> {
-        let jobs = crate::bf16::repack_padded_into(input, sources, output, padding)?;
-        self.submit_jobs(jobs, RESET_BUDGET)
+        let (jobs, desc) = crate::bf16::repack_padded_into(input, sources, output, padding)?;
+        self.submit_jobs(jobs, desc, RESET_BUDGET)
     }
 
     /// General BF16 FPU windows, grouped into sixteen columns and continued
@@ -4332,7 +4346,9 @@ impl<T: Transport> Session<T> {
             let jobs =
                 tensor::row_major_dma_jobs(t.tensor_ref(), [t.rows, t.cols], true, base, units);
             self.staging_busy = true;
-            self.submit_jobs_on(jobs, units, RESET_BUDGET)?;
+            // From host memory, which is no tensor: `t` is only written.
+            let desc = crate::graph::OpDesc::new("upload", [], [t]);
+            self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
             return Ok(Some(()));
         }
         let slot = tt_isa::dm::TILE_SLOT as usize;
@@ -4347,7 +4363,9 @@ impl<T: Transport> Session<T> {
             let units = self.spread_for(n);
             let jobs = tensor::host_dma_jobs(t.tensor_ref(), first..first + n, true, base, units);
             self.staging_busy = true;
-            self.submit_jobs_on(jobs, units, RESET_BUDGET)?;
+            // From host memory, which is no tensor: `t` is only written.
+            let desc = crate::graph::OpDesc::new("upload", [], [t]);
+            self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
         }
         Ok(Some(()))
     }
@@ -4420,7 +4438,8 @@ impl<T: Transport> Session<T> {
             })
             .collect();
         self.unbarriered = true;
-        let r = self.submit_jobs_on(jobs, units.end, RESET_BUDGET);
+        let desc = crate::graph::OpDesc::new("probe prefetch", [t], []);
+        let r = self.submit_jobs_on(jobs, desc, units.end, RESET_BUDGET);
         self.unbarriered = false;
         r
     }
@@ -4512,7 +4531,8 @@ impl<T: Transport> Session<T> {
                 }]
             });
         }
-        self.submit_jobs_on(jobs, units, RESET_BUDGET)?;
+        let desc = crate::graph::OpDesc::new("probe stream", [t], []);
+        self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
         Ok(last)
     }
 
@@ -4662,7 +4682,12 @@ impl<T: Transport> Session<T> {
                 Some(k) => transfer("probe row writes", producer(k, u)),
             })
             .collect();
-        self.submit_jobs_on(jobs, producers.end, RESET_BUDGET)?;
+        // Through GDDR, the twin is written; the L1 schemes move the row between units' L1 only.
+        let desc = match scheme {
+            RowScheme::Gddr => crate::graph::OpDesc::new("probe row writes", [], [twin]),
+            _ => crate::graph::OpDesc::new("probe row writes", [], []),
+        };
+        self.submit_jobs_on(jobs, desc, producers.end, RESET_BUDGET)?;
         // The relay: the gatherer multicasts the row whole, a request at a time, to the others.
         if scheme == RowScheme::Relay {
             let g = held[0];
@@ -4688,7 +4713,9 @@ impl<T: Transport> Session<T> {
                     false => Vec::new(),
                 })
                 .collect();
-            self.submit_jobs_on(jobs, g + 1, RESET_BUDGET)?;
+            // L1 to L1 only: no GDDR tensor.
+            let desc = crate::graph::OpDesc::new("probe row relay", [], []);
+            self.submit_jobs_on(jobs, desc, g + 1, RESET_BUDGET)?;
         }
         let reader = |u: usize| -> Vec<[u32; 8]> {
             if scheme == RowScheme::Gddr {
@@ -4732,7 +4759,12 @@ impl<T: Transport> Session<T> {
                 false => Vec::new(),
             })
             .collect();
-        self.submit_jobs_on(jobs, readers.end, RESET_BUDGET)?;
+        // Through GDDR, the twin is read; the L1 schemes read the holders' L1 only.
+        let desc = match scheme {
+            RowScheme::Gddr => crate::graph::OpDesc::new("probe row reads", [twin], []),
+            _ => crate::graph::OpDesc::new("probe row reads", [], []),
+        };
+        self.submit_jobs_on(jobs, desc, readers.end, RESET_BUDGET)?;
         Ok(RowLayout {
             src,
             region,
@@ -4866,7 +4898,9 @@ impl<T: Transport> Session<T> {
             .map(|u| if u == sender { job.clone() } else { Vec::new() })
             .collect();
         let t0 = std::time::Instant::now();
-        self.submit_dma(jobs, sender + 1)?;
+        // L1 to L1 only: no GDDR tensor.
+        let desc = crate::graph::OpDesc::new("probe multicast", [], []);
+        self.submit_dma(jobs, desc, sender + 1)?;
         let took = t0.elapsed();
         for &r in receivers {
             let unit = &self.units[r];
@@ -4887,9 +4921,14 @@ impl<T: Transport> Session<T> {
 
     /// Run a transfer's jobs to their end, without a barrier (nothing is
     /// queued behind them before the sync).
-    fn submit_dma(&mut self, jobs: Vec<tensor::Job>, units: usize) -> Result<(), TensorError> {
+    fn submit_dma(
+        &mut self,
+        jobs: Vec<tensor::Job>,
+        desc: crate::graph::OpDesc,
+        units: usize,
+    ) -> Result<(), TensorError> {
         self.unbarriered = true;
-        let r = self.submit_jobs_on(jobs, units, RESET_BUDGET);
+        let r = self.submit_jobs_on(jobs, desc, units, RESET_BUDGET);
         self.unbarriered = false;
         r?;
         self.sync()
@@ -4925,7 +4964,8 @@ impl<T: Transport> Session<T> {
             let units = self.spread_for(tiles).min(tiles.div_ceil(96));
             let jobs =
                 tensor::row_major_dma_jobs(t.tensor_ref(), [t.rows, t.cols], false, base, units);
-            self.submit_dma(jobs, units)?;
+            // Into host memory, which is no tensor: `t` is only read.
+            self.submit_dma(jobs, crate::graph::OpDesc::new("download", [t], []), units)?;
             let host = self.staging().expect("checked above");
             // SAFETY: `out` is `rows * cols` plain f32s, whose bytes any
             // pattern is.
@@ -4941,7 +4981,8 @@ impl<T: Transport> Session<T> {
             let base = self.staging().expect("checked above").noc_address();
             let units = self.spread_for(n);
             let jobs = tensor::host_dma_jobs(t.tensor_ref(), first..first + n, false, base, units);
-            self.submit_dma(jobs, units)?;
+            // Into host memory, which is no tensor: `t` is only read.
+            self.submit_dma(jobs, crate::graph::OpDesc::new("download", [t], []), units)?;
             let host = self.staging().expect("checked above");
             // Detilized straight out of the pinned memory the card wrote.
             host.with_bytes(&mut |buf| {
@@ -5435,6 +5476,7 @@ impl<T: Transport> Session<T> {
     fn enqueue_work(
         &mut self,
         jobs: Vec<tensor::Job>,
+        desc: crate::graph::OpDesc,
         units: usize,
         budget: u64,
     ) -> Result<(), TensorError> {
@@ -5476,7 +5518,11 @@ impl<T: Transport> Session<T> {
                 shape: std::mem::take(&mut self.pending_shape),
                 allocs: std::mem::take(&mut self.pending_allocs),
                 writes_unread: Vec::new(),
+                desc: std::sync::Arc::new(desc),
             });
+            if c.planned {
+                crate::graph::op_queued(c.ops.len());
+            }
             // An idle unit's `PREFETCH` list, queued with the product behind a wait for its
             // anchor, moves on to just before the unit's arrival at its anchor product's barrier
             // where that is the entry before the wait ([`early_start`]): a pumped prefetch, read
@@ -6464,6 +6510,7 @@ impl<T: Transport> Session<T> {
         if let Some(background) = probing_background() {
             if let Err(e) = self.push_probe_background(background) {
                 self.capture = None;
+                crate::graph::leave_planned();
                 return Err(e);
             }
         }
@@ -6489,6 +6536,7 @@ impl<T: Transport> Session<T> {
             crate::l1::set_ring_end(Some(ring.max(crate::l1::arena().end)));
             if let Err(e) = self.set_mover_arena(tt_isa::l1::TRACE_ARENA) {
                 self.capture = None;
+                crate::graph::leave_planned();
                 return Err(e);
             }
         }
@@ -6742,6 +6790,7 @@ impl<T: Transport> Session<T> {
     }
 
     fn end_trace_inner(&mut self) -> Result<TraceId, TensorError> {
+        crate::graph::leave_planned();
         let Some(mut capture) = self.capture.take() else {
             return Err(TraceError::NotCapturing.into());
         };
@@ -6791,6 +6840,36 @@ impl<T: Transport> Session<T> {
         // With residency on, the plan reported is the one made below, which the capture applies.
         if crate::residency::probing() && self.residency_region == 0 {
             crate::residency::probe(&capture, &allocs);
+        }
+        // The L2 graph (G0): a plan pass's, kept for the passes that decide over it; with
+        // `graph::probe` on, every unplanned capture's, beside the residency graph of the same
+        // capture (the oracle). A planned capture's moves are rewritten into L1, which the oracle
+        // does not read.
+        let checking = crate::graph::checking();
+        // A capture that failed is refused below: its ops are not what a replay would run.
+        if !capture.planned
+            && capture.failed.is_none()
+            && (capture.plan_pass || crate::graph::probing() || checking)
+        {
+            let g = crate::graph::Graph::from_records(&capture.ops, &allocs);
+            if crate::graph::probing() || checking {
+                let oracle = crate::residency::Graph::from_capture_by_owner(&capture, &allocs);
+                if checking {
+                    if let Err(d) = crate::graph::check_against(&g, &oracle) {
+                        let path = crate::graph::dump("probe", &g, &d);
+                        panic!(
+                            "TT_PROBE_L2_GRAPH: the graph disagrees ({}):\n{d}",
+                            path.display()
+                        );
+                    }
+                }
+                if crate::graph::probing() {
+                    crate::graph::keep(g.clone(), oracle);
+                }
+            }
+            if capture.plan_pass {
+                self.last_graph = Some(std::sync::Arc::new(g));
+            }
         }
         // A planned capture is its plan's or refused; a plain one, with residency on, plans the
         // next ([`Session::begin_trace_planned`]).
@@ -7971,7 +8050,9 @@ impl<T: Transport> Session<T> {
             }
         };
         out.set_pad(tensor::Pad::Zero);
-        self.execute(tensor::Work { out, jobs }, RESET_BUDGET)
+        let desc =
+            crate::graph::OpDesc::placed("xmov", source.map(|s| &s.placement), [&out.placement]);
+        self.execute(tensor::Work { out, jobs, desc }, RESET_BUDGET)
     }
 
     /// Copy raw BF16 storage bits through Tensix, with physically zero padding.
@@ -8004,9 +8085,14 @@ impl<T: Transport> Session<T> {
                 .alloc
                 .alloc_slots(tiles, tt_isa::dm::BF16_TILE_SLOT)?,
         };
+        let desc = crate::graph::OpDesc::placed(
+            "bf16 xmov",
+            source.map(|s| &s.placement),
+            [&out.placement],
+        );
         let result =
             crate::local_movement::jobs(source.map(|s| &s.placement), &out.placement, dims, 2)
-                .and_then(|jobs| self.submit_jobs(jobs, RESET_BUDGET));
+                .and_then(|jobs| self.submit_jobs(jobs, desc, RESET_BUDGET));
         if let Err(error) = result {
             self.dram_state()?.alloc.free(&out.placement);
             return Err(error);
@@ -8052,7 +8138,7 @@ impl<T: Transport> Session<T> {
         self.drop_twin(dst)?;
         let units = self.spread_for(tiles_of(src));
         let work = tensor::copy_into(src, dst, units)?;
-        self.submit_jobs_on(work.jobs, units, RESET_BUDGET)?;
+        self.submit_jobs_on(work.jobs, work.desc, units, RESET_BUDGET)?;
         dst.set_pad(if src.pad() == tensor::Pad::Zero {
             tensor::Pad::Zero
         } else {
@@ -8068,7 +8154,9 @@ impl<T: Transport> Session<T> {
         dst: &crate::bfp::BfpTensor,
     ) -> Result<(), TensorError> {
         let jobs = crate::bfp::copy_into(src, dst)?;
-        self.submit_jobs(jobs, RESET_BUDGET)
+        let desc =
+            crate::graph::OpDesc::placed("bfp copy_into", [&src.placement], [&dst.placement]);
+        self.submit_jobs(jobs, desc, RESET_BUDGET)
     }
 
     /// Copy logical BF16 payloads into an existing allocation, without conversion: whole tiles
@@ -8095,10 +8183,10 @@ impl<T: Transport> Session<T> {
             let (s, d) = (wide(src), wide(dst));
             let units = self.spread_for(tiles_of(&s));
             let work = tensor::copy_into(&s, &d, units)?;
-            return self.submit_jobs_on(work.jobs, units, RESET_BUDGET);
+            return self.submit_jobs_on(work.jobs, work.desc, units, RESET_BUDGET);
         }
-        let jobs = crate::bf16::copy_into(src, dst)?;
-        self.submit_jobs(jobs, RESET_BUDGET)
+        let (jobs, desc) = crate::bf16::copy_into(src, dst)?;
+        self.submit_jobs(jobs, desc, RESET_BUDGET)
     }
 
     /// Repack logical source coordinates into a new matrix on the card.
@@ -8130,8 +8218,8 @@ impl<T: Transport> Session<T> {
 
     /// Initialize physically packed BF16 zeros using replayable native fills.
     pub fn zeros_bf16(&mut self, dims: [usize; 2]) -> Result<crate::bf16::Bf16Tensor, TensorError> {
-        let (out, jobs) = crate::bf16::zeros(&mut self.dram_state()?.alloc, dims)?;
-        if let Err(error) = self.submit_jobs(jobs, RESET_BUDGET) {
+        let (out, jobs, desc) = crate::bf16::zeros(&mut self.dram_state()?.alloc, dims)?;
+        if let Err(error) = self.submit_jobs(jobs, desc, RESET_BUDGET) {
             self.dram_state()?.alloc.free(&out.placement);
             return Err(error);
         }
@@ -8174,7 +8262,13 @@ impl<T: Transport> Session<T> {
             Ok::<_, TensorError>(())
         });
         let units = self.spread_for(jobs.len());
-        if let Err(error) = made.and_then(|()| self.submit_jobs_on(jobs, units, RESET_BUDGET)) {
+        let mut desc = crate::graph::OpDesc::new("pick_columns", [input, indices], [&out]);
+        if input.cols > 32 {
+            // A tile column after a row's first reloads the output tile the one before wrote.
+            desc = desc.reading(&out);
+        }
+        if let Err(error) = made.and_then(|()| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET))
+        {
             self.dram_state()?.alloc.free(&out.placement);
             return Err(error);
         }
@@ -8189,6 +8283,11 @@ impl<T: Transport> Session<T> {
         indices: &DramTensor,
     ) -> Result<DramTensor, TensorError> {
         let out = DramTensor::alloc_elem(&mut self.dram_state()?.alloc, input.rows, 1, input.elem)?;
+        let mut desc = crate::graph::OpDesc::new("gather_indexed", [input, indices], [&out]);
+        if input.cols > 32 {
+            // A tile column after the first reloads the output tile the one before wrote.
+            desc = desc.reading(&out);
+        }
         let result = crate::index::jobs(
             &input.placement,
             indices,
@@ -8196,7 +8295,7 @@ impl<T: Transport> Session<T> {
             [input.rows, input.cols],
             4,
         )
-        .and_then(|jobs| self.submit_jobs(jobs, RESET_BUDGET));
+        .and_then(|jobs| self.submit_jobs(jobs, desc, RESET_BUDGET));
         if let Err(error) = result {
             self.dram_state()?.alloc.free(&out.placement);
             return Err(error);
@@ -8222,8 +8321,9 @@ impl<T: Transport> Session<T> {
             table.cols,
             table.elem,
         )?;
+        let desc = crate::graph::OpDesc::new("select_rows", [table, indices], [&out]);
         let result = crate::index::select_rows_jobs(table, indices, &out, units)
-            .and_then(|jobs| self.submit_jobs_on(jobs, units, RESET_BUDGET));
+            .and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET));
         if let Err(error) = result {
             self.dram_state()?.alloc.free(&out.placement);
             return Err(error);
@@ -8267,7 +8367,10 @@ impl<T: Transport> Session<T> {
                 .rows_view(0, table.rows)
                 .and_then(|rows| self.copy_into(table, &rows))
                 .and_then(|()| crate::index::zero_tile_row_jobs(&out, table.rows / 32))
-                .and_then(|jobs| self.submit_jobs(jobs, RESET_BUDGET));
+                .and_then(|jobs| {
+                    let desc = crate::graph::OpDesc::new("zero tile row", [], [&out]);
+                    self.submit_jobs(jobs, desc, RESET_BUDGET)
+                });
             if let Err(e) = copied {
                 let _ = self.free(out);
                 return Err(e);
@@ -8297,8 +8400,9 @@ impl<T: Transport> Session<T> {
                     used.elem,
                 )?;
                 let bound = table.rows + usize::from(zero_row);
+                let desc = crate::graph::OpDesc::new("select_taps", [used, indices], [&out]);
                 let result = crate::index::select_taps_jobs(used, indices, bound, &out, units)
-                    .and_then(|jobs| self.submit_jobs_on(jobs, units, RESET_BUDGET));
+                    .and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET));
                 if let Err(error) = result {
                     self.dram_state()?.alloc.free(&out.placement);
                     return Err(error);
@@ -8334,6 +8438,15 @@ impl<T: Transport> Session<T> {
                 .alloc
                 .alloc_slots(input.rows.div_ceil(32), tt_isa::dm::BF16_TILE_SLOT)?,
         };
+        let mut desc = crate::graph::OpDesc::placed(
+            "gather_indexed bf16",
+            [&input.placement, &indices.placement],
+            [&out.placement],
+        );
+        if input.cols > 32 {
+            // A tile column after the first reloads the output tile the one before wrote.
+            desc.reads.push(crate::graph::TensorId::of(&out.placement));
+        }
         let result = crate::index::jobs(
             &input.placement,
             indices,
@@ -8341,7 +8454,7 @@ impl<T: Transport> Session<T> {
             [input.rows, input.cols],
             2,
         )
-        .and_then(|jobs| self.submit_jobs(jobs, RESET_BUDGET));
+        .and_then(|jobs| self.submit_jobs(jobs, desc, RESET_BUDGET));
         if let Err(error) = result {
             self.dram_state()?.alloc.free(&out.placement);
             return Err(error);
@@ -8355,9 +8468,9 @@ impl<T: Transport> Session<T> {
         sources: &[(usize, [usize; 2])],
         dims: [usize; 2],
     ) -> Result<crate::bf16::Bf16Tensor, TensorError> {
-        let (out, jobs) =
+        let (out, jobs, desc) =
             crate::bf16::repack_many(&mut self.dram_state()?.alloc, inputs, sources, dims)?;
-        if let Err(error) = self.submit_jobs(jobs, RESET_BUDGET) {
+        if let Err(error) = self.submit_jobs(jobs, desc, RESET_BUDGET) {
             self.dram_state()?.alloc.free(&out.placement);
             return Err(error);
         }
@@ -8426,7 +8539,9 @@ impl<T: Transport> Session<T> {
         self.drop_twin(dst)?;
         let units = self.spread_for(tiles_of(src));
         let jobs = tensor::write_rows(dst, src, rows, units)?;
-        self.submit_jobs_on(jobs, units, RESET_BUDGET)?;
+        // In place, but `dst`'s rows are only written: the rest of it is not moved.
+        let desc = crate::graph::OpDesc::new("write_rows", [src], [dst]);
+        self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
         if src.pad() != tensor::Pad::Zero {
             dst.set_pad(tensor::Pad::Undefined);
         }
@@ -8482,7 +8597,9 @@ impl<T: Transport> Session<T> {
         let tiles = values.dims[0].div_ceil(32) * values.dims[1].div_ceil(32);
         let units = self.spread_for(crate::index::scatter_rows_work(dst, n, tiles));
         let jobs = crate::index::scatter_rows_jobs(dst, indices, values, column, units)?;
-        self.submit_jobs_on(jobs, units, RESET_BUDGET)?;
+        // In place, but `dst`'s rows are only written (`record::SCATTER_ROWS`), never read.
+        let desc = crate::graph::OpDesc::new("scatter_rows", [indices, values.tensor], [dst]);
+        self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
         if values.tensor.pad() != tensor::Pad::Zero {
             dst.set_pad(tensor::Pad::Undefined);
         }
@@ -8539,8 +8656,14 @@ impl<T: Transport> Session<T> {
         let bits: Vec<u32> = (0..n as u32).collect();
         let positions = self.metadata(&bits, [n, 1], tensor::Elem::I32)?;
         let units = self.spread_for(t.grid()[1]);
+        // `out` in place: each row selected, added to and written back.
+        let desc = crate::graph::OpDesc::new(
+            "select_add_rows",
+            [&out, &column, &positions, value],
+            [&out],
+        );
         let done = tensor::select_add_rows_jobs(&out, &column, &positions, value, units)
-            .and_then(|jobs| self.submit_jobs_on(jobs, units, RESET_BUDGET));
+            .and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET));
         self.free(column)?;
         self.free(positions)?;
         if let Err(e) = done {
@@ -9089,13 +9212,15 @@ impl<T: Transport> Session<T> {
             // A write in place like any other: a packed twin is dropped.
             self.drop_twin(t)?;
             let jobs = tensor::fill_pad(t, 0.0, units)?;
-            self.submit_jobs_on(jobs, units, RESET_BUDGET)?;
+            let desc = fill_pad_desc(t);
+            self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
             t.set_pad(Pad::Zero);
             return Ok(None);
         }
         let copy = self.copy(t)?;
         let jobs = tensor::fill_pad(&copy, 0.0, units)?;
-        if let Err(e) = self.submit_jobs_on(jobs, units, RESET_BUDGET) {
+        let desc = fill_pad_desc(&copy);
+        if let Err(e) = self.submit_jobs_on(jobs, desc, units, RESET_BUDGET) {
             let _ = self.free(copy);
             return Err(e);
         }
@@ -9356,7 +9481,8 @@ impl<T: Transport> Session<T> {
         } else {
             None
         };
-        let packed_a = packed.as_ref().or(twin.as_ref()).map(|p| p.tensor_ref());
+        let packed_a = packed.as_ref().or(twin.as_ref());
+        let packed_row = packed_a.is_some();
         let stream_k = self.streamed_k;
         let stream_prefetch = self.stream_prefetch;
         let prefetch_units = [self.prefetch_units, self.stream_prefetch_units];
@@ -9519,6 +9645,9 @@ impl<T: Transport> Session<T> {
                 self.stage(HostStage::Build, built);
                 if let Some(twin) = &out_twin {
                     twinned = tensor::twin_one_row_scatters(&mut work.jobs, &work.out, twin);
+                    if twinned {
+                        work.desc = work.desc.writing(twin);
+                    }
                 }
                 self.prefetch_anchor = match dealt {
                     Some(_) => anchors,
@@ -9567,7 +9696,7 @@ impl<T: Transport> Session<T> {
         let dirty = (off_k[0] && a.pad() != tensor::Pad::Zero)
             || (off_k[1] && b.pad() != tensor::Pad::Zero)
             || thin
-            || packed_a.is_some();
+            || packed_row;
         out.set_pad(match dirty {
             true => tensor::Pad::Undefined,
             false => need.produces(&[a, b]),
@@ -9973,8 +10102,8 @@ impl<T: Transport> Session<T> {
         units: usize,
         budget: u64,
     ) -> Result<DramTensor, TensorError> {
-        let tensor::Work { out, jobs } = work;
-        if let Err(error) = self.submit_jobs_on(jobs, units, budget) {
+        let tensor::Work { out, jobs, desc } = work;
+        if let Err(error) = self.submit_jobs_on(jobs, desc, units, budget) {
             if let Ok(dram) = self.dram_state() {
                 dram.alloc.free(&out.placement);
             }
@@ -9983,21 +10112,25 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// Queue an op's `jobs`, which `desc` says what they are (the L2 graph's node,
+    /// [`crate::graph`]).
     pub(crate) fn submit_jobs(
         &mut self,
         jobs: Vec<tensor::Job>,
+        desc: crate::graph::OpDesc,
         budget: u64,
     ) -> Result<(), TensorError> {
         // Jobs built without a unit count, and with no output to size them by: as many
         // units as the spread gives that many jobs' work.
         let units = self.spread_for(jobs.len());
-        self.submit_jobs_on(jobs, units, budget)
+        self.submit_jobs_on(jobs, desc, units, budget)
     }
 
     /// [`Session::submit_jobs`] for jobs built for `units` units.
     fn submit_jobs_on(
         &mut self,
         jobs: Vec<tensor::Job>,
+        desc: crate::graph::OpDesc,
         units: usize,
         budget: u64,
     ) -> Result<(), TensorError> {
@@ -10016,12 +10149,12 @@ impl<T: Transport> Session<T> {
             if let Some(p) = self.profiler.as_mut() {
                 p.expect_eager(label, what);
             }
-            let result = self.submit_jobs_inner(jobs, units, budget);
+            let result = self.submit_jobs_inner(jobs, desc, units, budget);
             self.profile_collect();
             return result;
         }
         if self.batching {
-            return self.submit_jobs_inner(jobs, units, budget);
+            return self.submit_jobs_inner(jobs, desc, units, budget);
         }
         let what = jobs
             .iter()
@@ -10031,16 +10164,17 @@ impl<T: Transport> Session<T> {
                 Step::Kernel { .. } => None,
             })
             .unwrap_or("control kernel");
-        tensor::stats::timed(what, || self.submit_jobs_inner(jobs, units, budget))
+        tensor::stats::timed(what, || self.submit_jobs_inner(jobs, desc, units, budget))
     }
 
     fn submit_jobs_inner(
         &mut self,
         jobs: Vec<tensor::Job>,
+        desc: crate::graph::OpDesc,
         units: usize,
         budget: u64,
     ) -> Result<(), TensorError> {
-        let queued = self.enqueue_work(jobs, units, budget);
+        let queued = self.enqueue_work(jobs, desc, units, budget);
         let synced = match &queued {
             Ok(()) if self.profiling.is_some() || !self.batching => self.sync(),
             Ok(()) => Ok(()),
@@ -11342,11 +11476,17 @@ impl<T: Transport> Session<T> {
             reads: self.l1_writes.reads.clone(),
         };
         self.set_l1_writes(writes)?;
+        crate::graph::enter_planned(applied.decisions.clone());
         let c = self.capture.as_mut().expect("begun above");
         c.applied = Some(applied);
         c.planned = true;
         c.plan_key = key;
         Ok(true)
+    }
+
+    /// The L2 graph of the last plan pass ([`crate::graph`], G0), if one ran.
+    pub fn last_graph(&self) -> Option<std::sync::Arc<crate::graph::Graph>> {
+        self.last_graph.clone()
     }
 
     /// The residency plan of capture `c`, ending, with `allocs` its tensors: every whole-move use

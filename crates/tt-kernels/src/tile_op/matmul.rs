@@ -160,6 +160,9 @@ pub fn matmul(
         out: ([m, n], out_elem),
         ahead: Vec::new(),
         share: None,
+        // The caller declares the product's tensors (`matmul::Plan::push_jobs`'s callers).
+        reads: Vec::new(),
+        writes: Vec::new(),
     })
 }
 
@@ -637,7 +640,7 @@ impl Plan {
         jobs: &mut Vec<Job>,
         [ra, rb, rc]: [TensorRef; 3],
         [a_transposed, b_transposed]: [bool; 2],
-    ) -> Result<()> {
+    ) -> Result<crate::graph::TileDesc> {
         use crate::tile_op::matmul::{Schedule, Side};
         let [mt, kt, nt] = self.tiles;
         let schedule = if self.stream_k {
@@ -696,8 +699,9 @@ impl Plan {
             }
             op.share = self.share.clone();
         }
-        jobs.extend(op.jobs_from(self.units, Overlap::Off, jobs.len())?);
-        Ok(())
+        let (more, tile) = op.jobs_described(self.units, Overlap::Off, jobs.len())?;
+        jobs.extend(more);
+        Ok(tile)
     }
 }
 
@@ -713,7 +717,8 @@ impl Plan {
     /// with nothing on the unit between the two (the session takes as prefetching only units
     /// idle since their anchor product; a streamed job's third chunk refills the first half only
     /// after the first chunk's kernel, as unprefetched), so each output column is its
-    /// unprefetched self, bit for bit.
+    /// unprefetched self, bit for bit. Returns the tile ops its jobs were built from, one a
+    /// [`Plan::push_jobs`] it made.
     pub(crate) fn push_prefetched_jobs(
         &self,
         jobs: &mut Vec<Job>,
@@ -721,7 +726,8 @@ impl Plan {
         transposed: [bool; 2],
         prefetch: &[usize],
         spread: usize,
-    ) -> Result<()> {
+    ) -> Result<Vec<crate::graph::TileDesc>> {
+        let mut tiles = Vec::new();
         let [_, kt, nt] = self.tiles;
         let nc = if self.stream_k { 1 } else { self.block[1] };
         // The gathers each prefetched job reads ahead: a streamed column's first two chunks.
@@ -742,7 +748,7 @@ impl Plan {
             let mut one = Vec::new();
             if !runs.is_empty() {
                 let u = deal[d];
-                Plan {
+                let tile = Plan {
                     units: 1,
                     col_runs: Some(runs.clone()),
                     busy: match u < self.units {
@@ -752,6 +758,7 @@ impl Plan {
                     ..self.clone()
                 }
                 .push_jobs(&mut one, refs, transposed)?;
+                tiles.push(tile);
             }
             per_unit.push(one);
         }
@@ -765,7 +772,7 @@ impl Plan {
                         .map(|j| j..(j + nc).min(rest))
                         .collect()
                 });
-            Plan {
+            let tile = Plan {
                 col_runs: Some(
                     runs.into_iter()
                         .map(|r| r.start + firsts..r.end + firsts)
@@ -774,6 +781,7 @@ impl Plan {
                 ..self.clone()
             }
             .push_jobs(&mut regular, refs, transposed)?;
+            tiles.push(tile);
         }
         let mut early = Vec::new();
         for j0 in (0..firsts).step_by(nc) {
@@ -785,7 +793,7 @@ impl Plan {
                 ..self.clone()
             };
             let mut one = Vec::new();
-            plan.push_jobs(&mut one, refs, transposed)?;
+            tiles.push(plan.push_jobs(&mut one, refs, transposed)?);
             let mut job = one.pop().expect("a job a block");
             // Pumped (`GATHER_PREFETCH`, the job's first gather waiting for them): B issues them in
             // its wait loops, so the list may run before the unit's arrival at its anchor's
@@ -823,7 +831,7 @@ impl Plan {
             }
             laid.resize(laid.len().div_ceil(spread).max(1) * spread, Vec::new());
             jobs.extend(laid);
-            return Ok(());
+            return Ok(tiles);
         }
         let units = self.units.max(1);
         let rounds = regular.len().div_ceil(units).max(1);
@@ -835,6 +843,6 @@ impl Plan {
             laid[u] = job;
         }
         jobs.extend(laid);
-        Ok(())
+        Ok(tiles)
     }
 }

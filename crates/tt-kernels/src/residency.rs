@@ -431,6 +431,34 @@ impl Graph {
     /// The graph of capture `c`, ending: `allocs` are the tensors allocated during it, in order
     /// ([`crate::tensor::DramAlloc::take_log`]).
     pub(crate) fn from_capture(c: &Capture, allocs: &[Placement]) -> Graph {
+        Self::from_capture_as(c, allocs, false)
+    }
+
+    /// [`Graph::from_capture`] with each list read ahead charged to the op it reads for
+    /// ([`crate::trace::OpRecord::ahead`]), not to the op whose entries it was moved among (an idle
+    /// unit's `PREFETCH` list moved before its anchor's barrier, `Session::set_idle_ahead_early`): an
+    /// op's own tensors, as the L2 graph names them ([`crate::graph::check_against`]) and the profile
+    /// mode counts their bytes. The residency plan keeps the stream's order ([`Graph::from_capture`]).
+    pub(crate) fn from_capture_by_owner(c: &Capture, allocs: &[Placement]) -> Graph {
+        Self::from_capture_as(c, allocs, true)
+    }
+
+    fn from_capture_as(c: &Capture, allocs: &[Placement], by_owner: bool) -> Graph {
+        // Lists read ahead that lie outside their op's entries: (op, unit, range).
+        let moved: Vec<(usize, usize, std::ops::Range<usize>)> = c
+            .ops
+            .iter()
+            .enumerate()
+            .flat_map(|(k, op)| {
+                op.ahead
+                    .iter()
+                    .filter(|(u, r)| {
+                        let own = &op.entries[*u];
+                        !(own.start <= r.start && r.end <= own.end)
+                    })
+                    .map(move |(u, r)| (k, *u, r.clone()))
+            })
+            .collect();
         // Grown op by op: with reuse, a later tensor takes an earlier one's slots.
         let mut index = Index::default();
         let mut tensors: Vec<Tensor> = allocs
@@ -454,7 +482,35 @@ impl Graph {
             let mut uses: BTreeMap<usize, Use> = BTreeMap::new();
             let mut order: Vec<usize> = Vec::new();
             let mut external = [0u64; 2];
-            for (u, (uc, range)) in c.units.iter().zip(&rec.entries).enumerate() {
+            for (u, (uc, own)) in c.units.iter().zip(&rec.entries).enumerate() {
+                // What unit `u` ran for op `k`: its entries, less what other ops' lists moved
+                // among them, and its own lists moved elsewhere (by owner); or its entries.
+                let ranges: Vec<std::ops::Range<usize>> = if by_owner {
+                    let mut holes: Vec<&std::ops::Range<usize>> = moved
+                        .iter()
+                        .filter(|(j, v, r)| {
+                            *j != k && *v == u && own.start <= r.start && r.end <= own.end
+                        })
+                        .map(|(.., r)| r)
+                        .collect();
+                    holes.sort_by_key(|r| r.start);
+                    let mut out = Vec::new();
+                    let mut from = own.start;
+                    for r in holes {
+                        out.push(from..r.start);
+                        from = r.end;
+                    }
+                    out.push(from..own.end);
+                    out.extend(
+                        moved
+                            .iter()
+                            .filter(|(j, v, _)| *j == k && *v == u)
+                            .map(|(.., r)| r.clone()),
+                    );
+                    out
+                } else {
+                    vec![own.clone()]
+                };
                 let mut access = |w: [u32; 8], whole: bool| {
                     let write = match w[0] {
                         op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL => false,
@@ -484,22 +540,25 @@ impl Graph {
                         None => external[usize::from(write)] += len,
                     }
                 };
-                let stream = &uc.stream[range.clone()];
-                let mut i = 0;
-                while i < stream.len() {
-                    if stream[i][0] == op::PAIR_CALL {
-                        if let Some(p) = uc.pair_calls.iter().position(|&at| at == range.start + i)
-                        {
-                            for section in uc.pending_sections.iter().skip(2 * p).take(2) {
-                                unattributed += walk(section, &mut access);
+                for range in ranges {
+                    let stream = &uc.stream[range.clone()];
+                    let mut i = 0;
+                    while i < stream.len() {
+                        if stream[i][0] == op::PAIR_CALL {
+                            if let Some(p) =
+                                uc.pair_calls.iter().position(|&at| at == range.start + i)
+                            {
+                                for section in uc.pending_sections.iter().skip(2 * p).take(2) {
+                                    unattributed += walk(section, &mut access);
+                                }
                             }
+                            i += 1;
+                            continue;
                         }
-                        i += 1;
-                        continue;
+                        let n = record::len(stream[i][0]).max(1);
+                        unattributed += walk(&stream[i..(i + n).min(stream.len())], &mut access);
+                        i += n;
                     }
-                    let n = record::len(stream[i][0]).max(1);
-                    unattributed += walk(&stream[i..(i + n).min(stream.len())], &mut access);
-                    i += n;
                 }
             }
             for (t, use_) in uses {
@@ -1296,6 +1355,9 @@ pub struct Applied {
     /// The (op, unit) lists that move a resident or dropped tensor in the plan pass, made when
     /// first asked ([`Applied::touches`]; forgotten when the plan changes).
     touched: std::sync::OnceLock<BTreeSet<(usize, usize)>>,
+    /// What the L2 graph's passes decided for the planned capture's tile ops
+    /// ([`crate::graph::Decisions`]): none yet (G0).
+    pub decisions: std::sync::Arc<crate::graph::Decisions>,
 }
 
 impl Applied {
@@ -1340,6 +1402,7 @@ impl Applied {
             coords,
             holds,
             touched: Default::default(),
+            decisions: Default::default(),
         })
     }
 

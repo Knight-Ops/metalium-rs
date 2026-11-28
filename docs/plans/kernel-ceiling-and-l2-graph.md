@@ -454,13 +454,28 @@ row, chosen by measurement beside today's `Blocks` / `KBlocks` and the pull, and
 G0 can start after K0; G1 waits for K1 and K2.
 
 ### G0. The L2 graph from the plan capture (off-roadmap scaffolding for W2's L2 boxes; performance-neutral)
-- [ ] `tt_kernels::graph`: nodes are op indices with their `TileOp` description (domain, maps, edge formats, deal);
-  edges from tensor identity by allocation serial. Built from an enriched `OpRecord` during burn-tt's plan pass
-  (`burn_tt::trace`'s two-pass capture).
-- [ ] Decisions applied in the planned capture at `TileOp::jobs_from`, keyed by op index and checked by the op's
-  layout hash. Not patches to words: the capture is also the first run, and blocks are measured live.
-- **Gates:** the graph from a 1.7B decode capture agrees with `residency::Graph::from_capture` (the oracle); the job
-  goldens (`tile_op::golden`) unchanged word for word.
+- [x] `tt_kernels::graph` (2026-11-28): nodes are op indices with their `graph::OpDesc` (a name, every tensor the op
+  reads and writes, and the `TileDesc` of each tile op it was built from: domain, maps, edge formats, deal); edges
+  from tensor identity by allocation serial (`TensorId`, a placement's serial, shared by its views; the capture's
+  allocation log numbers its own tensors). Every op's record carries its description, **mandatory**: `Work::desc`
+  and `Session::submit_jobs(jobs, desc, ..)` take one, so an op without one does not compile. Opaque ops (not yet
+  TileOps) declare their tensors at the builder; one updated in place is in both lists; persistent buffers (caches,
+  tables, scratch, partials) are declared too. A tile op that combines its partials through its results in GDDR
+  reads them back (`TileDesc::reloads_results`). Built as every unplanned capture ends where wanted: a plan pass's
+  kept (`Session::last_graph`), `graph::probe` for gates, `TT_PROBE_L2_GRAPH=1` to check a whole suite's captures.
+- [x] Decisions (`graph::Decisions`), keyed by (op index, tile op within it) and held to the tile op's
+  `TileDesc::layout_hash` from the plan pass, travel with the plan (`residency::Applied::decisions`) and are looked
+  up as a planned capture lowers each tile op (`TileOp::jobs_described`, which `jobs_from` goes through); a moved
+  layout refuses the planned capture (`TraceError::Planned`), as a refused plan does today. G0 makes none: the first
+  kind comes with G1. Not patches to words: the capture is also the first run, and blocks are measured live.
+- **Gates:** `step283_l2_graph`: on ttsim an element-wise chain over reused slots (its edges the dataflow) and a
+  decoder layer's op families agree with the oracle, a plan pass keeps its graph, and the negative controls (a read
+  or a write dropped) disagree naming the op; on silicon every capture of the 1.7B's traced generator (performance
+  contract; 226 captures, 4,807 ops) and of Qwen3.5-4B's first four layers (481 captures, 5,598 ops) agrees (card 0,
+  `1795889299`, with `step172`, `step173` and `step12_mnist`'s single-card gates). The oracle is the residency graph with each list read
+  ahead charged to its own op (`residency::Graph::from_capture_by_owner`), as the profile mode counts it: positional,
+  a moved `PREFETCH` list's weights are the holder's. Under `TT_PROBE_L2_GRAPH=1` all 86 ttsim test files that
+  capture pass. The job goldens (`tile_op::golden`) pass unchanged, word for word.
 
 ### G1. Pass B: multicast channels and L1-sharded activations between products (roadmap W2's L2 boxes)
 - [x] **Step 0, today's single-sender multicast at deep-`kq` blocks** (2026-11-26,

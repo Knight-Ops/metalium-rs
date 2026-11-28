@@ -282,6 +282,7 @@ fn build(
     let mut scatter = vec![[record::WRITE_RUN, 0, 1, layout.out_at as u32, 0, 0, 0, 0]];
     scatter.extend(out.tensor_ref().encode());
     Ok(Work {
+        desc: crate::graph::OpDesc::placed("fpu pool", [placement], [&out.placement]),
         out,
         jobs: vec![vec![
             Step::List {
@@ -411,6 +412,7 @@ pub(crate) fn transpose_block(
     let mut scatter = vec![[record::WRITE_RUN, 0, 1, layout.out_at as u32, 0, 0, 0, 0]];
     scatter.extend(out.tensor_ref().encode());
     Ok(Work {
+        desc: crate::graph::OpDesc::new("src transpose", [input], [&out]),
         out,
         jobs: vec![vec![
             Step::List {

@@ -1112,6 +1112,7 @@ mod tests {
                 shape: 0,
                 allocs: 0,
                 writes_unread: Vec::new(),
+                desc: std::sync::Arc::new(crate::graph::OpDesc::test()),
             });
         }
         let total = ops.len() as u32;

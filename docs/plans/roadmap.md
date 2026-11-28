@@ -324,7 +324,10 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
 - [ ] *Backlog:* prefetch of a streamed block's first `B` chunks (D1's second step). Its ceiling is what D1's bound
   left: 2.28 - 1.72 = ~0.56 ms, ~3.3% of the 17.2 ms batch-32 step, of which prefetch hides only the first chunks'
   latency. Retry when a batch-32 profile shows block-start waits over 3% of the step.
-- [ ] **G0, the L2 graph from the plan capture** (off-roadmap scaffolding for W2's L2 boxes; performance-neutral).
+- [x] **G0, the L2 graph from the plan capture** (off-roadmap scaffolding for W2's L2 boxes; performance-neutral).
+  2026-11-28: `tt_kernels::graph`, every captured op's description mandatory, checked op by op against the residency
+  graph (`step283_l2_graph`, ttsim and card 0 `1795889299`: the 1.7B's 226 captures and Qwen3.5-4B's 481; all 86 capturing ttsim test files under `TT_PROBE_L2_GRAPH=1`);
+  decisions keyed by op and tile op, held to the plan pass's layout hash. G1 and G2 decide over it.
 - [ ] **G1, multicast channels and L1-sharded activations between products** (W2's L2 boxes). 2026-11-26: a strip
   in one NC entry built (the multicast +50%, products +0-1%); rows off the gap and W2's (2) bounded out; the `A`
   senders' gathers bind (+9% / +17% without them). `[7,8,7]` multicast 80.7 / 86.1 TFLOPS, the best HiFi2 H1.

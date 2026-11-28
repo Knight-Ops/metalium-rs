@@ -207,6 +207,9 @@ pub struct OpRecord {
     /// could leave the critical path (F3, `crate::barriers::Analysis::unread`). Set as the capture
     /// ends, in the profile mode only; empty otherwise.
     pub writes_unread: Vec<(u16, [u16; 2])>,
+    /// What it is: a tile op's description or an opaque op's tensors (the L2 graph's node,
+    /// [`crate::graph`]). Every captured op has one: its submission takes it.
+    pub desc: std::sync::Arc<crate::graph::OpDesc>,
 }
 
 /// What a stored stream is made of: how many entries it holds, how many of those
@@ -642,6 +645,7 @@ mod tests {
                     shape: 0,
                     allocs: 0,
                     writes_unread: Vec::new(),
+                    desc: std::sync::Arc::new(crate::graph::OpDesc::test()),
                 })
                 .collect(),
             failed: None,
