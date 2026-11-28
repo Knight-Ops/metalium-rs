@@ -81,6 +81,13 @@ fn run(
         .collect()
 }
 
+// Both tests compare f32 bits. Enabling the FP16 target feature changes LLVM's
+// FP codegen by a few ULP, so this bit-exact CPU oracle only holds in a build
+// without it. The ordinary x86-64 CI lane has no such feature enabled.
+#[cfg_attr(
+    target_feature = "fp16",
+    ignore = "bit-exact F32 oracle needs FP16 codegen disabled"
+)]
 #[test]
 fn a_batched_chunk_is_each_sequences_chunk_alone() {
     for (what, cfg) in [
@@ -136,6 +143,10 @@ fn a_batched_chunk_is_each_sequences_chunk_alone() {
 
 /// The control: a sequence's prompt given another's row in the batched chunk changes its logits
 /// and its block, so the test tells the rows apart.
+#[cfg_attr(
+    target_feature = "fp16",
+    ignore = "bit-exact F32 oracle needs FP16 codegen disabled"
+)]
 #[test]
 fn a_sequence_given_anothers_rows_leaves_its_own_chunk() {
     let cfg = config(2, false);
