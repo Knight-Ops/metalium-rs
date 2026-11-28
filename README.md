@@ -40,7 +40,9 @@ cargo test                # builds the riscv32im firmware and runs the validatio
 The firmware is built by `crates/tt-firmware-images/build.rs` as part of any
 build that depends on it. `rust-toolchain.toml` requests the
 `riscv32im-unknown-none-elf` target and the `llvm-tools` component it needs.
-`cargo xtask` with no arguments prints every task.
+`cargo xtask` with no arguments prints every task. On aarch64 hosts add
+`RUSTFLAGS="-C target-feature=+fp16"` — a Burn dependency needs it, and the
+stable name matters ([test tiers](docs/learnings/test-tiers.md#burn-flex-on-every-core)).
 
 ### Test tiers
 
