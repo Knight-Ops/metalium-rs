@@ -259,21 +259,22 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 - [ ] **Inkling 2 Mini** ([inkling-2-mini.md](inkling-2-mini.md)), a parallel lane on card 1: a looped
   mixture-of-experts decoder (24 layers, the middle 12 three times; 128 experts, top 8; NVFP4/MXFP8
   experts). Correct on burn-flex (identical top-10, logits within 2e-5 of HuggingFace) and on the card,
-  traced: **91.5 ms a step** at batch 1 on `Fusion<TtBackend>` (97.9 on `TtBackend`; 108.5 before phase 4's fusers,
-  embedding fix and row-limited programs) with the routed MoE (the experts chosen on the card once a visit
+  traced: **85.2 ms a step** at batch 1 on `Fusion<TtBackend>` (91.6 on `TtBackend`; 108.5 before phase 4's fusers,
+  embedding fix, row-limited programs and broadcasts left to the kernels) with the routed MoE (the experts chosen on the card once a visit
   and read alone, bit for bit the dense form) and attention one op a key/value head (139.0 before the router's
   clean-up and the attention, [inkling-speed.md](inkling-speed.md))
   and L1 residency in a 96 KiB region above `DATA` (143.1 with no region, 2026-11-27,
   [residency-region.md](residency-region.md); 146.2 without residency), BFP4 experts, from 312 with every
   expert computed (2026-11-26,
   card 1, [log](../learnings/performance-log.md#inkling-2-mini-routed-the-experts-chosen-on-the-card-read-alone-2026-11-26-card-1)).
-  Next, by measured worth (the step on the card: 158.6 ms, 5,529 ops):
-  - op count: 4,683 ops under 40 us (83 ms); fusers for the elementwise, norm, convolution and gate
-    chains up to ~30-45 ms (the fuser items below);
-  - the router, 25.9 ms: the ids passed to the routed form once (not found again from the weights) and
-    a native `min_dim` (Burn's default composes argmin, argmax and gathers), ~8-10 ms;
-  - the fused decode attention with the relative bias, sink and gate: ~12-20 ms;
-  - the routed products at ~247 GB/s (small products on few units): one op a token's three, or more units;
+  Next, by measured worth (the step on the card: 93.3 ms a replay, 3,625 entries, `1795850562`;
+  [inkling-speed.md](inkling-speed.md) 4e):
+  - the attention residuals as one op (9.3 ms now; ~4-5 ms to gain): `attention::attention_rows` generalised to an
+    unclamped softmax, fewer than 32 keys and values 72 tiles wide over several units;
+  - element-wise chains (the experts' activation 3.1 ms, the message gates 4.4 ms): B13b's generic SFPU chain
+    engine ([kernel-fusion.md](kernel-fusion.md)), ~2-3 ms;
+  - the short convolutions' `cat + mul + sum_dim + add + div_scalar` (4.8 ms) and the router's scores (2.6 ms);
+  - the routed products' `gate`+`up` as one op (-1.0 ms), waiting on planned residency (phase 2);
   - BFP8 experts run on one card eagerly (top-1 99.22% against HuggingFace, `1795656360`; the
     tables in 64 pieces); traced they need host-side packing (an upload of packed BFP tiles,
     `burn_tt::storage` and `Session`: no F32 copy on the card, which fragments GDDR below what the
@@ -305,13 +306,16 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
   its `K` = 2304 products leave 10,624 bytes of `DATA` and the arena-sized choices less; where `DATA`'s top has too
   little room the region now goes above `DATA` (the trace arena, P3's, its rings kept in `DATA`): 96 KiB, nothing
   narrowed, 143.1 -> **139.0 ms** a step; the 1.7B and Qwen3.5-4B, with room, unchanged.
-- [ ] **Inkling 2 Mini's decode step, its four measured gaps** ([inkling-speed.md](inkling-speed.md), 2026-11-27):
+- [x] **Inkling 2 Mini's decode step, its four measured gaps** ([inkling-speed.md](inkling-speed.md), 2026-11-27 to
+  2026-11-28): **139.0 -> 85.2 ms** on `Tt` (91.6 on `TtBackend`), the same tokens.
   the router (done: 139.0 -> **122.5 ms**, the ids found once, a gather of `k` indices a row one op), the routed
   products (dropped: bound by their units' BFP4 compute; `gate`+`up` as one op, -1.0 ms, waits on planned residency
   handling two products' jobs in one op), attention (done: 122.5 -> **108.5 ms**, its bias, mask and sink softmax one
-  op a key/value head, generic), fusers (in progress: the step on `Fusion<TtBackend>`, the QK L2 clips one fused op,
-  101.6 -> **94.6 ms** on `Tt`; `TtBackend` 101.0 with its BF16 embedding no longer widened; long lanewise SFPU
-  programs built for a decode row's rows, -3.1 ms on each: **91.5** on `Tt`, 97.9 on `TtBackend`).
+  op a key/value head, generic), fusers (done: the step on `Fusion<TtBackend>`, the QK L2 clips one fused op,
+  101.6 -> 94.6 ms on `Tt`; `TtBackend` 101.0 with its BF16 embedding no longer widened; long lanewise SFPU
+  programs built for a decode row's rows, -3.1 ms on each; the model's broadcasts left to the kernels, -6.3 ms on
+  each: **85.2** on `Tt`, 91.6 on `TtBackend`; 108.5 -> 85.2 against an estimate of 30-45 ms, one entry's ~10 us
+  floor the reason). Needs `cargo xtask conformance` for the burn-tt changes listed in the plan (1c, 4a', 4c).
 - [ ] **`step278_inkling::the_toy_model_runs_eagerly_on_the_card_as_on_flex` fails in about one process in seven**
   (found 2026-11-27, card 1, [inkling-speed.md](inkling-speed.md) "A flaky gate"): a teacher-forced top-1 off
   burn-flex's at a margin under 0.01. Present before this lane's speed work (3 of 10 at `02e6db1`, 1 of 12 at

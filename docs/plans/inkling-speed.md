@@ -1,6 +1,7 @@
 # Inkling 2 Mini: the decode step's four measured gaps
 
-Status: **in progress** (2026-11-27, card 1, branch `inkling-2-mini`).
+Status: **done** (2026-11-27 to 2026-11-28, card 1, branch `inkling-2-mini`): **139.0 -> 85.2 ms a step** on `Tt`
+(91.6 on `TtBackend`), the same tokens. Phase 1 -16.5 ms, phase 2 dropped, phase 3 -14.0, phase 4 -23.3 (see 4e).
 
 Inkling 2 Mini's traced decode step, batch 1, the performance contract (BFP4 experts routed, BFP8 projections, BF16
 tables and KV cache, an F32 router): **139.0 ms** host-timed (`1795774871`, `1795775412`; 150.2 ms a replay on the
@@ -325,7 +326,69 @@ unrolled over 31 rows some do not fit a program slot (GELU 11,491 words, past `P
   against 33.467 / 34.011).
 - [x] Static: fmt, clippy (default and `tt-tests/silicon`), both ship checks; `tt-kernels` 368/368.
 
-**The step now:** 91.5 ms on `Tt`, 97.9 on `TtBackend`, from 139.0. The model runs on either; `Tt` is the faster.
+### 4d. Broadcasts the kernels take, not copies (the model's composition, the same values)
+
+After 4c, 451 entries a step were a lone `broadcast/expand` (11.3 us each, no kernel: row-gather and block-copy
+lists), 5.1 ms, and more rode inside other entries (`1795840706`). They were the model's own `expand`s, each a copy:
+the full-attention layers' dynamic key and value convolutions (each lag a narrow, an expand to a head's 128 columns
+and a reshape, then a `cat`: ~29 jobs a decode call, 96 calls a step), the routed experts' weights
+(`* wi.reshape([1, k, 1]).expand(..)`) and the router's normalisation (`/ sum.expand(..)`). `TtBackend`'s binary
+kernels already broadcast a column (`sfpu::ops::Broadcast::Col`, `[rows, 1]` against `[rows, cols]`, any rank as its
+stored matrix), and Burn hands a binary op its broadcast operand as it is.
+
+Not a fuser: no op is fused or added, and a fuser could not see this one (the lags' expands meet their add through
+a reshape that merges the heads and a `cat`). The model computes the same values with fewer copies:
+
+- [x] `KvConv`: a decode row's taps at once, `heads + dynamic.flip([3]).swap_dims(2, 3).reshape([1, k, kh, 1])`, the
+  static taps held by head (`[1, k, kh, head_dim]`, prepared once beside the rows), then one reshape back: the same
+  sums (each tap plus its head's dynamic lag) as the cat of expanded lags, 4 jobs a call. A prompt (`t > 1`) keeps
+  the per-lag form. The routed and the dense experts' weights and the router's normalisation broadcast implicitly.
+- [x] Checked on ttsim (`Tt`, the decode shapes): the old and the new compositions give the same bits, and the
+  implicit broadcasts the expanded ones (a scratch probe, not kept: it compares two compositions of one model, which the
+  card gates below hold too). burn-flex: `tt-models`' Inkling tests, among them the prompt at once against its tokens one
+  at a time.
+- [x] Card 1 (`1795843662`): the toy traced against eager and on fusion against `TtBackend`, the routed experts
+  against the dense form (toy and pretrained), the pretrained prelude against burn-flex, the model traced against
+  transformers on `TtBackend` and on `Tt` (top-1, top-5, PCC as before), `step12_mnist`'s single-card tests 7/7:
+  14/14. No shared op changed (SmolLM2 and Qwen3.5 untouched).
+- [x] **85.2 ms on `Tt`, 91.6 on `TtBackend`** (ABBA B / A / A / B, A = `3137c10`: `Tt` 85.21 / 91.48 / 91.51 / 85.21,
+  `TtBackend` 91.63 / 97.94 / 97.90 / 91.61; `1795846423`, `1795847436`, `1795848487`, `1795849542`): **-6.3 ms** on
+  each, the same 24 tokens. On the card 93.3 ms a replay (`1795850562`, from 100.2), 3,625 entries (from 4,199): the
+  lone broadcasts 451 -> 3 (-5.1 ms), and the entries that held one each lost it.
+
+### 4e. Phase 4 against its estimate
+
+**108.5 -> 85.2 ms on `Tt` (-23.3 ms, -21.5%); 108.5 -> 91.6 on `TtBackend` (-16.9)**, the same tokens throughout.
+Estimated 30-45 ms (4,683 ops under 40 us, 83 ms). By part:
+
+| Part | What | ms a step |
+|---|---|---|
+| 4a | the step on `Fusion<TtBackend>` (custom ops registered in the stream) | 0 by itself (its 6.9 ms against `TtBackend` was 4a') |
+| 4a' | `TtBackend`'s BF16 embedding no longer widened a call (a `storage` op) | -7.4 (`TtBackend`; `Tt` already had it) |
+| 4b | the QK L2 clips one fused op (`chain::L2_CLIP`, a reduce/norm fuser) | -7.0 (`Tt`) |
+| 4c | long lanewise SFPU programs built for a decode row's rows (`row_limited_at`) | -3.1 (both) |
+| 4d | the model's broadcasts left to the kernels, not copied | -6.3 (both) |
+
+Of the parts, one is a fuser (4b, 7.0 ms). The estimate's premise, that fusing small ops removes most of their time,
+holds only in part: an entry's floor is ~10 us (barrier, launch, gather and scatter lists; the median entry is 15.6
+us), so fusing `n` ops into one saves at most `n - 1` floors, and an entry's reads stay. What is left
+(`1795850562`, 93.3 ms a replay, 3,625 entries, 3,046 under 40 us for 52.2 ms):
+
+- the attention residuals (`softmax(q S^T h^-1/2) S` over a few states, `h` = 2304): 120 entries of 77 us, 9.3 ms. One
+  entry (`TT_PROFILE_DETAIL=full`, `1795802009`): `S`'s rows gathered transposed 18 us, the second product's padding
+  filled 11 us, kernels 10 us, gaps 13 us. `TtBackend`'s native softmax gives 71 us: a softmax fuser alone is ~0.7 ms.
+  The whole mix as one op is ~4-5 ms; it needs `attention::attention_rows` generalised (an unclamped softmax,
+  fewer than 32 keys, values 72 tiles wide over several units): a roadmap item;
+- element-wise chains: the experts' activation (48 x 64 us, 3.1 ms), the message gates (84 x 52 us, 4.4 ms, two
+  products inside); B13b's generic SFPU chain engine would take ~2-3 ms of them (a fused chain keeps one entry's
+  floor and its reads): a roadmap item, not built here;
+- the short convolutions' `cat + mul + sum_dim + add + div_scalar` (151 x 32 us, 4.8 ms) and the router's scores
+  (`sum_dim + sigmoid + add`, 48 x 54 us, 2.6 ms);
+- products: lone `float_matmul` entries 14.6 ms (the head 3.8 ms at 390 GB/s; the rest ~17 us each, mostly the wait
+  on the op before), the routed products 7.4 ms (phase 2's floor).
+
+**The step now:** 85.2 ms on `Tt`, 91.6 on `TtBackend`, from 139.0 (-38.7%). The model runs on either; `Tt` is the
+faster.
 
 **Under both, each run logs one residency-planned capture refused and captured plainly** ("op N's transfer side
 grows past a batch's room", `Session`'s transfer-side check), the same before and after each phase: the comparisons
@@ -347,3 +410,5 @@ over 12 repeats, and after ~1 GB of GDDR filled with NaN, zeros or `1e30` and fr
 | 4a' | `embedding` is a `storage` op: `TtBackend` runs Burn's default `float_select` on the table as stored (a BF16 or F16 table no longer widened to F32 a call) | `module_embedding` (F32, BF16, F16 tables) |
 | 4a, 4b | fusion only: `Tt` registers custom ops (`top_k_ids`, `matmul_routed`, `attention_sinks`: no Burn method) and the `tt_l2_clip` chain; conformance runs Burn's tests on `TtBackend` (and `--fusion`), where only a test composing the clip's nine ops would reach it | none directly; `--fusion` runs of `sum_dim`, `sqrt`, `recip`, `greater_elem`, `mask_fill` chains |
 | 4c | `TtBackend`'s long lanewise ops (`exp`, `log`, `sqrt`, `recip`, `tanh`, the scalar division, GELU, `erf`, `sin`, `cos` and the others in `row_limited_at`) on a tile with 8 rows or fewer run only those rows; the padding is `Undefined` | `float_exp`, `float_log`, `float_sqrt`, `float_recip`, `float_tanh`, `float_div_scalar`, `float_log1p`, `float_erf`, `float_sin`, `float_cos`, `activation::gelu` and the others on small tensors |
+
+4d changes no burn-tt routing (`tt-models`' Inkling composition only): nothing for conformance.

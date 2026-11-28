@@ -421,10 +421,13 @@ pub struct KvConv<B: Backend> {
     weight_proj: Option<Linear<B>>,
     /// Prepared: the static taps as rows, `[1, kernel, channels]`, the oldest input's first.
     taps: Option<Param<Tensor<B, 3>>>,
+    /// Prepared where the taps are dynamic (`weight_proj`): the static taps by head, `[1, kernel,
+    /// kv_heads, head_dim]`, to which a decode row's dynamic taps add as a column a head.
+    heads: Option<Param<Tensor<B, 4>>>,
 }
 
 impl<B: Backend> KvConv<B> {
-    fn prepare(&mut self) {
+    fn prepare(&mut self, kv_heads: usize) {
         if self.taps.is_some() {
             return;
         }
@@ -443,6 +446,11 @@ impl<B: Backend> KvConv<B> {
             }
             _ => unreachable!("a convolution has taps"),
         };
+        if self.weight_proj.is_some() {
+            let [_, k, c] = taps.dims();
+            let heads = taps.clone().reshape([1, k, kv_heads, c / kv_heads]);
+            self.heads = Some(Param::from_tensor(heads));
+        }
         self.taps = Some(Param::from_tensor(taps));
     }
 }
@@ -568,6 +576,7 @@ impl<B: Backend> Layer<B> {
                     static_w: Some(param([cfg.conv_kernel, kv], device)),
                     weight_proj: Some(linear(h, cfg.kv_heads * cfg.conv_kernel, device)),
                     taps: None,
+                    heads: None,
                 }
             } else {
                 KvConv {
@@ -575,6 +584,7 @@ impl<B: Backend> Layer<B> {
                     static_w: None,
                     weight_proj: None,
                     taps: None,
+                    heads: None,
                 }
             }
         };
@@ -1028,7 +1038,7 @@ pub fn route<B: Backend>(cfg: &InklingConfig, moe: &Moe<B>, x: Tensor<B, 2>) -> 
     let sum = picked.clone().sum_dim(1).add_scalar(1e-20);
     Routing {
         ids,
-        weights: (picked / sum.expand([t, k])).mul_scalar(cfg.route_scale),
+        weights: (picked / sum).mul_scalar(cfg.route_scale),
         experts: cfg.experts,
     }
 }
@@ -1096,7 +1106,7 @@ pub fn moe_experts<B: Backend>(
                 product(x.clone(), &chunk.up),
             );
             let wc = w.clone().narrow(1, c * n, n);
-            let scaled = a.reshape([t, n, ff]) * wc.reshape([t, n, 1]).expand([t, n, ff]);
+            let scaled = a.reshape([t, n, ff]) * wc.reshape([t, n, 1]);
             let y = product(scaled.reshape([t, n * ff]), &chunk.down);
             out = Some(match out {
                 None => y,
@@ -1180,7 +1190,7 @@ fn routed_experts<B: Backend>(
             let g = burn_tt::matmul_routed(&xi, &gate, ids, [i, k], block, Routed::Columns)?;
             let u = burn_tt::matmul_routed(&xi, &up, ids, [i, k], block, Routed::Columns)?;
             let wi = picked.clone().narrow(0, i, 1);
-            let scaled = act(g, u).reshape([1, k, ff]) * wi.reshape([1, k, 1]).expand([1, k, ff]);
+            let scaled = act(g, u).reshape([1, k, ff]) * wi.reshape([1, k, 1]);
             burn_tt::matmul_routed(
                 &scaled.reshape([1, k * ff]),
                 &down,
@@ -1325,14 +1335,16 @@ impl<B: Backend> KvConv<B> {
         carry: Option<&Tensor<B, 1, Int>>,
     ) -> Tensor<B, 3> {
         let k = cfg.conv_kernel;
-        let taps = match &self.taps {
-            Some(t) => t.val(),
+        let prepared = match &self.taps {
+            Some(_) => None,
             None => {
                 let mut prepared = self.clone();
-                prepared.prepare();
-                prepared.taps.unwrap().val()
+                prepared.prepare(cfg.kv_heads);
+                Some(prepared)
             }
         };
+        let this = prepared.as_ref().unwrap_or(self);
+        let taps = this.taps.as_ref().expect("prepared").val();
         let Some(proj) = &self.weight_proj else {
             return convolve(x, state, taps, None, ((k + 1) as f64).sqrt(), carry);
         };
@@ -1342,6 +1354,15 @@ impl<B: Backend> KvConv<B> {
         // `dynamic[t, head, lag]`, lag 0 the current token; input `j` of the window is
         // `kernel - 1 - j` tokens back.
         let dynamic = project(input, proj).cast(DType::F32).reshape([1, t, kh, k]);
+        let scale = ((2 * k + 1) as f64).sqrt();
+        if t == 1 {
+            // A decode row's taps at once: `dynamic`'s lags in window order (`flip`), a column a
+            // head, added to the static taps by head -- the sums the rows below make, as one op.
+            let heads = this.heads.as_ref().expect("prepared").val();
+            let lags = dynamic.flip([3]).swap_dims(2, 3).reshape([1, k, kh, 1]);
+            let taps = (heads + lags).reshape([1, k, c]);
+            return convolve(x, state, taps, None, scale, carry);
+        }
         let extra = |j: usize| {
             dynamic
                 .clone()
@@ -1349,14 +1370,7 @@ impl<B: Backend> KvConv<B> {
                 .expand([1, t, kh, per_head])
                 .reshape([1, t, c])
         };
-        convolve(
-            x,
-            state,
-            taps,
-            Some(&extra),
-            ((2 * k + 1) as f64).sqrt(),
-            carry,
-        )
+        convolve(x, state, taps, Some(&extra), scale, carry)
     }
 }
 
@@ -1919,8 +1933,8 @@ impl<B: Backend> Inkling<B> {
         for l in &mut self.layers {
             l.attn_sconv.prepare();
             l.mlp_sconv.prepare();
-            l.attn.k_sconv.prepare();
-            l.attn.v_sconv.prepare();
+            l.attn.k_sconv.prepare(self.config.kv_heads);
+            l.attn.v_sconv.prepare(self.config.kv_heads);
         }
         self
     }

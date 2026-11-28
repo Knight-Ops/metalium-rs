@@ -264,3 +264,8 @@ To guarantee safety and peak efficiency without human intervention, the Burn fus
   model's profile on both backends before crediting the fusers with a difference.
 - A fuser that would compute what the unfused ops do only for some inputs (dtype, storage, shape) decides before
   running and otherwise runs the ops unfused (`fusion::chain_runs`): no fallback composition of its own.
+- **A model's explicit `expand` is a copy on the card; Burn's implicit broadcast is not.** `x * w.expand(shape)`
+  materialises the broadcast (row-gather or block-copy lists, ~11 us an entry, no kernel), where `x * w` hands
+  `TtBackend`'s binary op the `[rows, 1]` or `[1, cols]` operand its kernels broadcast (`sfpu::ops::Broadcast`). No
+  fuser recovers an expand that meets its consumer through a reshape or a `cat`: write the broadcast as the op's
+  operand. Inkling 2 Mini: 451 such copies a step, 6.3 ms of 91.5 (`docs/plans/inkling-speed.md` 4d).

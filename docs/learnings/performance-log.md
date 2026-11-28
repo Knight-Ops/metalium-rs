@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: broadcasts left to the kernels](#inkling-2-mini-broadcasts-left-to-the-kernels-2026-11-28-card-1) | 2026-11-28 | the model's `expand` copies (convolution lags, expert and router weights) left to the kernels' column broadcast: **85.2 ms** on `Tt` (from 91.5), 91.6 on `TtBackend` (from 97.9), the same tokens; phase 4 done at 108.5 -> 85.2; card 1 |
 | [Inkling 2 Mini: long lanewise programs built for a decode row](#inkling-2-mini-long-lanewise-programs-built-for-a-decode-row-2026-11-28-card-1) | 2026-11-28 | `tanh`, `exp`, the scalar division and 13 other long SFPU programs built for a tile's rows up to 8: **91.5 ms** on `Tt` (from 94.6), 97.9 on `TtBackend` (from 101.0), the same tokens; the 1.7B and Qwen3.5-4B unchanged; card 1 |
 | [Inkling 2 Mini: on fusion, its embedding, and an L2 clip one op](#inkling-2-mini-on-fusion-its-embedding-and-an-l2-clip-one-op-2026-11-28-card-1) | 2026-11-28 | the step on `Fusion<TtBackend>`; `TtBackend`'s BF16 embedding no longer widened (108.5 -> **101.0 ms**); the QK L2 clips one fused op on `Tt` (101.6 -> **94.6 ms**); the same tokens; the 1.7B and Qwen3.5-4B unchanged; card 1 |
 | [Inkling 2 Mini: attention with a bias and sinks, one op](#inkling-2-mini-attention-with-a-bias-and-sinks-one-op-2026-11-27-card-1) | 2026-11-27 | a key/value head's scores, bias, mask, sink softmax and `P V` on one unit: **108.5 ms** a step against 122.5 (-14.0 ms, the same tokens); the 1.7B and Qwen3.5-4B unchanged; card 1 |
@@ -458,6 +459,21 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: broadcasts left to the kernels (2026-11-28, card 1)
+
+[inkling-speed.md](../plans/inkling-speed.md) phase 4d. Conditions as phase 1's.
+
+- **Before** (`1795840706`): 451 lone `broadcast/expand` entries a step (11.3 us each, row-gather and block-copy
+  lists, no kernel), 5.1 ms: the model's explicit `expand`s (the dynamic key and value convolutions' lags, the
+  experts' and the router's weights).
+- **The same values, no copies**: a decode row's dynamic taps added to the static taps by head as a column broadcast
+  (`Broadcast::Col`), the weights broadcast implicitly: **85.2 ms** on `Tt`, ABBA 85.21 / 91.48 / 91.51 / 85.21, and
+  **91.6** on `TtBackend`, 91.63 / 97.94 / 97.90 / 91.61 (`1795846423`, `1795847436`, `1795848487`, `1795849542`):
+  -6.3 ms each, the same tokens. 93.3 ms a replay on the card (`1795850562`, from 100.2), 3,625 entries (from
+  4,199); lone broadcasts 3.
+- **Phase 4**: 108.5 -> 85.2 ms on `Tt` (-23.3), against an estimate of 30-45 ms; the step 139.0 -> 85.2 over the
+  four phases.
 
 ## Inkling 2 Mini: long lanewise programs built for a decode row (2026-11-28, card 1)
 
