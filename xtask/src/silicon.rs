@@ -147,8 +147,7 @@ const LONG: &[(&str, u64)] = &[
 ];
 
 pub const SMOKE: &[&str] = &[
-    // The B mover's read mode, whichever way the firmware was built: the safe image's
-    // refusals, or with `--feature fast-reads` the encoded reads' (step172).
+    // The retired host-encoded read is refused as an unknown op (step172).
     "step172_encoded_reads::",
     "step173_mover_differential::",
     "step19_eltwise::",
@@ -568,9 +567,7 @@ usage: cargo xtask silicon [options]
   --timeout-secs N      per-test wall-clock limit (default 120; the few gates listed
                         in `LONG` get at least theirs unless this is given)
   --feature NAME        also build `tt-tests` with this feature (repeatable): the opt-in
-                        experiment `ttinsn-experiment`, or the B mover's read mode,
-                        `fast-reads` (host-encoded reads) or `encoded-guard` (and the card's
-                        guard); the default is the safe mode
+                        experiment `ttinsn-experiment`
   --release             build the suite optimised; every timing worth quoting
                         comes from this, since the dev build is not a baseline
   --profile             run each test in burn-tt's profile mode (`TT_PROFILE`): where the

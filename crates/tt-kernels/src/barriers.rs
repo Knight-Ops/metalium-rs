@@ -9,8 +9,7 @@
 //!
 //! - **GDDR**, byte ranges a channel: a plain or expanded `READ`, `READ_TRANSPOSED`,
 //!   `READ_BROADCAST_COL` or `WRITE`. A record whose rows the card picks from indices in L1
-//!   (`SELECT_ROWS`, `SCATTER_ROWS`) touches every row its index could name. A read the host
-//!   cannot place (`READ_ENCODED`) reads all of GDDR.
+//!   (`SELECT_ROWS`, `SCATTER_ROWS`) touches every row its index could name.
 //! - **Another tile's L1**: `WRITE_L1`, `WRITE_L1_MCAST` (each of the session's units in its
 //!   rectangle) and `READ_L1`, the planned residency's moves.
 //! - **Anything else** that is not one of the mover's tile-local entries (a host transfer, an op
@@ -51,8 +50,6 @@ enum Access {
         hi: u64,
         write: bool,
     },
-    /// Reads all of GDDR (a read the host cannot place).
-    AllGddr,
     /// Anything: a dependency on every unit both ways.
     Unknown,
 }
@@ -143,7 +140,6 @@ fn access(w: [u32; 8], units: &[(u8, u8)], out: &mut Vec<Access>) {
                 }
             }
         }
-        op::READ_ENCODED => out.push(Access::AllGddr),
         h if local(h) => {}
         _ => out.push(Access::Unknown),
     }
@@ -475,7 +471,7 @@ pub(crate) fn others_touch_l1(
             hi,
             ..
         } => usize::from(v) == u && lo < ring.end && ring.start < hi,
-        Access::Range { .. } | Access::AllGddr => false,
+        Access::Range { .. } => false,
         Access::Unknown => true,
     })
 }
@@ -553,10 +549,9 @@ pub(crate) fn analyse(c: &Capture, coords: &[(u8, u8)]) -> Analysis {
     }
     // The latest op each unit ran so far: what "everything" means for an unplaced move.
     let mut latest: BTreeMap<u16, u32> = BTreeMap::new();
-    // The ops since an unplaced move or an all-GDDR read, which every later write must follow.
+    // The ops since an unplaced move, which every later access must follow.
     let mut deps_all: Vec<BTreeMap<u16, BTreeMap<u16, u32>>> = Vec::with_capacity(feet.len());
     let mut last_unknown: Option<BTreeMap<u16, u32>> = None;
-    let mut gddr_readers_all: BTreeMap<u16, u32> = BTreeMap::new();
     for (k, per) in feet.iter().enumerate() {
         let k32 = k as u32;
         let mut op_deps: BTreeMap<u16, BTreeMap<u16, u32>> = BTreeMap::new();
@@ -581,13 +576,9 @@ pub(crate) fn analyse(c: &Capture, coords: &[(u8, u8)]) -> Analysis {
                         hi,
                         write,
                     } => {
-                        if write && matches!(space, Space::Gddr(_)) && !gddr_readers_all.is_empty()
-                        {
-                            add(&mut d, &gddr_readers_all.clone());
-                        }
                         memory.touch(space, lo..hi, write, (u, k32), &mut d, false);
                     }
-                    Access::AllGddr | Access::Unknown => {
+                    Access::Unknown => {
                         add(&mut d, &latest.clone());
                     }
                 }
@@ -611,9 +602,6 @@ pub(crate) fn analyse(c: &Capture, coords: &[(u8, u8)]) -> Analysis {
                 let mut all = latest.clone();
                 all.insert(u, k32);
                 last_unknown = Some(all);
-            }
-            if accs.iter().any(|a| matches!(a, Access::AllGddr)) {
-                gddr_readers_all.insert(u, k32);
             }
         }
         for &u in per.keys() {
@@ -657,19 +645,18 @@ pub(crate) fn analyse(c: &Capture, coords: &[(u8, u8)]) -> Analysis {
 }
 
 /// Per op `k`, per unit `u` it ran on: whether op `k + 1` touches (reads or writes, on any unit)
-/// none of what op `k` wrote on `u`. A move that cannot be placed touches everything, and an
-/// all-GDDR read every channel; the last op has no next op here, so is `false`.
+/// none of what op `k` wrote on `u`. A move that cannot be placed touches everything; the last op
+/// has no next op here, so is `false`.
 fn unread(feet: &[BTreeMap<u16, Vec<Access>>]) -> Vec<BTreeMap<u16, bool>> {
     // Op `k + 1`'s footprint, merged: per space, disjoint ranges by start.
     let touched = |per: &BTreeMap<u16, Vec<Access>>| {
         let mut spaces: HashMap<Space, Vec<(u64, u64)>> = HashMap::new();
-        let (mut all_gddr, mut anything) = (false, false);
+        let mut anything = false;
         for a in per.values().flatten() {
             match *a {
                 Access::Range { space, lo, hi, .. } => {
                     spaces.entry(space).or_default().push((lo, hi))
                 }
-                Access::AllGddr => all_gddr = true,
                 Access::Unknown => anything = true,
             }
         }
@@ -684,13 +671,13 @@ fn unread(feet: &[BTreeMap<u16, Vec<Access>>]) -> Vec<BTreeMap<u16, bool>> {
             }
             *ranges = merged;
         }
-        (spaces, all_gddr, anything)
+        (spaces, anything)
     };
     let mut out = Vec::with_capacity(feet.len());
     for (k, per) in feet.iter().enumerate() {
         let next = feet.get(k + 1).map(touched);
         let free = |accs: &[Access]| -> bool {
-            let Some((spaces, all_gddr, anything)) = &next else {
+            let Some((spaces, anything)) = &next else {
                 return false;
             };
             if *anything {
@@ -706,9 +693,6 @@ fn unread(feet: &[BTreeMap<u16, Vec<Access>>]) -> Vec<BTreeMap<u16, bool>> {
                     if !write {
                         return true;
                     }
-                    if *all_gddr && matches!(space, Space::Gddr(_)) {
-                        return false;
-                    }
                     let Some(ranges) = spaces.get(&space) else {
                         return true;
                     };
@@ -716,7 +700,6 @@ fn unread(feet: &[BTreeMap<u16, Vec<Access>>]) -> Vec<BTreeMap<u16, bool>> {
                     let i = ranges.partition_point(|&(_, end)| end <= lo);
                     ranges.get(i).is_none_or(|&(start, _)| start >= hi)
                 }
-                Access::AllGddr => true,
                 Access::Unknown => false,
             })
         };

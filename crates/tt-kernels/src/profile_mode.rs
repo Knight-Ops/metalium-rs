@@ -330,11 +330,6 @@ impl OpBytes {
                 }
                 e[5] as u64
             }
-            op::READ_ENCODED => {
-                self.read += e[7] as u64;
-                self.reads += 1;
-                e[7] as u64
-            }
             op::WRITE => {
                 self.write += e[5] as u64;
                 self.writes += 1;

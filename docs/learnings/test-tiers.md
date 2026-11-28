@@ -33,7 +33,7 @@ Which harness a gate runs on, and why. This was audited on 2026-10-29: every fil
 ## What moved off ttsim (2026-10-29)
 
 **Model workloads that ran under plain `cargo test`.** The nightly CI ran them twice, plain
-and with `fast-reads`:
+and with `fast-reads` (deleted 2026-11-28):
 
 | Gate | Workload |
 |---|---|

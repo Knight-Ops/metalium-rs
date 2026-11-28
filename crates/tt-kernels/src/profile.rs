@@ -215,7 +215,6 @@ pub fn op_name(op: u32) -> &'static str {
         op::READ_L1 => "read L1",
         op::WRITE_L1 => "write L1",
         op::WRITE_L1_MCAST => "write L1 multicast",
-        op::READ_ENCODED => "read encoded",
         record::GATHER => "gather",
         record::SCATTER => "scatter",
         record::FILL_PAD => "fill pad",

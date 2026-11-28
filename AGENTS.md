@@ -97,8 +97,6 @@ Firmware changes also need the separate workspace lint:
 ```bash
 cargo clippy --manifest-path crates/tt-firmware/Cargo.toml \
   --target riscv32im-unknown-none-elf --bins --lib -- -D warnings
-cargo clippy --manifest-path crates/tt-firmware/Cargo.toml \
-  --target riscv32im-unknown-none-elf --bins --lib --features encoded-guard -- -D warnings
 ```
 
 **Profiling is a mode, and a build feature.** `TT_PROFILE=<dir>` (or `cargo xtask bench|silicon --profile`) records
@@ -108,12 +106,9 @@ feature (`tt-tests/profile`, `burn-tt/profile`; `--profile` adds it): without it
 SmolLM2-135M decode step when compiled in), and profiling is refused by name. Do not write per-benchmark profiling;
 extend the mode. A firmware change is linted with and without `--features profile`.
 
-The mover has two read modes (`fast-reads`, see below); a change to `mover.rs` or `tt_isa::dm::encoded`
-is run through the encoded-read gate and the differential gate in both: `cargo test -p tt-tests --test
-step172_encoded_reads --test step173_mover_differential` and the same with `--features tt-tests/fast-reads` (and
-`tt-tests/encoded-guard`). An encoded read's checksum is bound to a per-start key, the tile, the chip and the op
-(`encoded::Context`); the host's `validate` also runs the independent `guard`; `enqueue_checked` validates every
-`READ_ENCODED`, and only the `#[doc(hidden)] enqueue_raw` sends an entry unchecked (for gates that forge one).
+A change to `mover.rs` is run through the mover's read gates: `cargo test -p tt-tests --test
+step172_encoded_reads --test step173_mover_differential`. Only the `#[doc(hidden)] enqueue_raw` sends a list
+unchecked (for gates that forge an entry).
 
 Arithmetic, routing or execution-order changes also need the training regression, on card 0:
 
@@ -220,15 +215,10 @@ Wormhole-only documentation does not establish Blackhole behavior or encoding.
 
 Use checked APIs and `Session` bring-up. Discover each chip's grids from ARC
 before tile access; never probe surviving coordinates or copy ttsim's full grid
-onto silicon. Harvested-tile accesses can hang the NoC and reboot the host. The B mover is built in one of two
-read modes, chosen at build time by the firmware feature `fast-reads` (off by default; `cargo xtask
-silicon --feature fast-reads`). The default **safe** image decodes and checks every read on the card
-and refuses `READ_ENCODED` as an unknown op. A **fast** image runs host-encoded reads (`dm::encoded`):
-validated in full on the host (`encoded::validate`), integrity-checked on the card (`encoded::verify`,
-a checksum), and with `encoded-guard` also semantically guarded on the card (`encoded::guard`). The
-image reports its mode in `dm::CAPS`, which the host reads; never queue an encoded entry that did not
-pass `validate` (`enqueue_checked` validates them; only the doc-hidden `enqueue_raw` sends one unchecked), and never
-send a hand-made one to silicon whose refusal you have not checked on ttsim.
+onto silicon. Harvested-tile accesses can hang the NoC and reboot the host. The B mover decodes and checks every
+read on the card; host-encoded reads (`fast-reads`) were deleted on 2026-11-28 (failed-approaches), and
+their op (`op::RETIRED_READ_ENCODED`) is refused everywhere. Never send a hand-made entry to silicon
+whose refusal you have not checked on ttsim.
 Keep one `Device` per chip because power policy is chip-wide. Local data RAM
 cannot answer NoC accesses while its owning core is in reset.
 

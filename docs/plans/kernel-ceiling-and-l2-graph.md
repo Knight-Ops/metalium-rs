@@ -323,16 +323,17 @@ row, chosen by measurement beside today's `Blocks` / `KBlocks` and the pull, and
     Qwen's prefill, ~0 on Qwen's decode, +0.3% on the 1.7B's batch-1 step; the guard costs nothing measurable. **The
     default stays safe.** `fast-reads` stays an opt-in image (failed-approaches row "`fast-reads` as the shipped
     default"); whether to delete it is the owner's call, after the encoded-records bound below.
-- [ ] *Open, a bound before any build:* gather records as per-tile encoded reads (a gathered tile 181.6 cycles, an
+- [x] ~~*Open, a bound before any build:* gather records as per-tile encoded reads~~ (closed 2026-11-28: `fast-reads`
+  deleted by the owner, the bound not run; failed-approaches holds the retry condition) (a gathered tile 181.6 cycles, an
   encoded read 99), prefill only. A `profile` probe runs H1 and the 512-row `gate|up` with `A`'s gathers sent as
   eager per-tile encoded lists. Costs counted: an entry a tile (32 bytes a 2 KiB tile, list room), and a trace-scoped
   key in place of today's deliberate trace domain. Built only if it predicts 3% of a 1.7B prefill. Also a code read:
   whether `encoded::guard` covers every check the safe image's decode makes (the NoC0 port rule, SYS-1419,
   included); if it does, the guard image trusts the host no more than the safe one.
-- [ ] If B's record decoding is a material share of either step, P4 (sealed static records) becomes a box with its own
-  prediction.
+- [x] ~~If B's record decoding is a material share of either step, P4 (sealed static records) becomes a box with its own
+  prediction.~~ Closed with `fast-reads` (2026-11-28).
 - `fast-reads` and P4 cut B's read entries. The ~3.5 us of control in the per-op floor is D3's.
-- **Gates:** `step172_encoded_reads` and `step173_mover_differential` in both modes.
+- **Gates:** `step172_encoded_reads` and `step173_mover_differential` (one mode since 2026-11-28).
 
 ### D3. The per-op floor (roadmap W9, F16) and edge credits again (H4's revisit)
 - [x] The profile mode splits a traced op's control (2026-11-27, card 0, performance contract, safe image, Pipeline

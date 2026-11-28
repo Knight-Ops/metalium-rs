@@ -405,8 +405,6 @@ fn walk(entries: &[[u32; 8]], f: &mut impl FnMut([u32; 8], bool)) -> u64 {
                 })
                 .is_ok();
             unread += u64::from(!ok);
-        } else if head == op::READ_ENCODED {
-            unread += 1;
         } else {
             f(entries[i], plain(None, entries[i]));
         }
