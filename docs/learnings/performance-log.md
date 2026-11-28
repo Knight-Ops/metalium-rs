@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [`SILU` on a decode row's rows](#silu-on-a-decode-rows-rows-2026-11-28-card-1) | 2026-11-28 | Qwen3.5-4B's lone `silu` row-limited after the golden's re-bless: -0.14 / -0.16 ms a decode step (-0.4%) |
 | [Inkling 2 Mini: broadcasts left to the kernels](#inkling-2-mini-broadcasts-left-to-the-kernels-2026-11-28-card-1) | 2026-11-28 | the model's `expand` copies (convolution lags, expert and router weights) left to the kernels' column broadcast: **85.2 ms** on `Tt` (from 91.5), 91.6 on `TtBackend` (from 97.9), the same tokens; phase 4 done at 108.5 -> 85.2; card 1 |
 | [Inkling 2 Mini: long lanewise programs built for a decode row](#inkling-2-mini-long-lanewise-programs-built-for-a-decode-row-2026-11-28-card-1) | 2026-11-28 | `tanh`, `exp`, the scalar division and 13 other long SFPU programs built for a tile's rows up to 8: **91.5 ms** on `Tt` (from 94.6), 97.9 on `TtBackend` (from 101.0), the same tokens; the 1.7B and Qwen3.5-4B unchanged; card 1 |
 | [Inkling 2 Mini: on fusion, its embedding, and an L2 clip one op](#inkling-2-mini-on-fusion-its-embedding-and-an-l2-clip-one-op-2026-11-28-card-1) | 2026-11-28 | the step on `Fusion<TtBackend>`; `TtBackend`'s BF16 embedding no longer widened (108.5 -> **101.0 ms**); the QK L2 clips one fused op on `Tt` (101.6 -> **94.6 ms**); the same tokens; the 1.7B and Qwen3.5-4B unchanged; card 1 |
@@ -482,6 +483,30 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## `SILU` on a decode row's rows (2026-11-28, card 1)
+
+[inkling-speed.md](../plans/inkling-speed.md) 4f. Release, card 1, the performance contract, traced, batch 1, 32
+greedy tokens; `qwen35_traced_generation` (32- and 256-token prompts, chunks of 16, steps 64-512, a 512-position
+cache); before the merge of main (`a1a5c8a` plus the change).
+
+- **Who runs a lone `silu` at decode:** not Inkling 2 Mini (its experts' `sigmoid` was already row-limited), not
+  SmolLM2-1.7B (its MLP's fused `tt_silu_mul` already was; profile `1795880884`), but Qwen3.5-4B's DeltaNet
+  convolution, `tt_silu` on `Tt`, 24 a step inside an 11-op entry of ~73 us (profile `1795882847`).
+- **Built for the row's rows** (`SILU` in `sfpu::ops::row_limited`, as `SILU_MUL`): 33.239 / 33.370 / 33.336 /
+  33.193 ms (32-token prompt) and 33.735 / 33.889 / 33.851 / 33.687 (256), ABBA B / A / A / B (`1795883475`,
+  `1795883768`, `1795884063`, `1795884357`): **-0.14 / -0.16 ms, -0.4%**, both B runs below both A runs. The same
+  bits by construction (the unit gate and `step200` against the whole-tile program); the golden's two `SILU`
+  `[1, 2048]` cases re-blessed.
+- **The merged tree** (main `c25f94c`, which carries the W3 attention items, merged as `8567b24`, plus this change),
+  card 1: 68 gates pass (`1795884769`: `step12_mnist`'s single-card tests, `step200`, `step194`, `step270`, `step47`,
+  `step281`, `step209`, `step273`, `step219`, `step282`, `step237`, `step278_inkling`'s three agreement gates,
+  `step263_qwen35_traced`, the 1.7B smoke). Inkling 2 Mini **85.61 ms** on `Tt` and **92.35** on `TtBackend`
+  (`1795888077`, the same tokens), against 85.21 / 91.62 before the merge (`1795846423`/`1795849542`, which agreed
+  to 0.02 ms): **+0.40 / +0.72 ms, not attributed** (Inkling runs no lone `silu`; one of main's changes, not yet
+  measured apart). The 1.7B 7.753 / 8.253 / 8.734 ms at 32 / 128 / 256-token prompts (`1795889195`, against 7.785 /
+  8.177 / 8.665 in `1795831057`); Qwen3.5-4B 33.377 / 33.849 (`1795890047`, against 33.467 / 34.011 in
+  `1795831867`, before this change).
 
 ## Inkling 2 Mini: broadcasts left to the kernels (2026-11-28, card 1)
 

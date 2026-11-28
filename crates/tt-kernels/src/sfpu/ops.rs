@@ -3122,6 +3122,7 @@ pub fn row_limited(kind: u32) -> bool {
             | kind::ADD_SCALAR
             | kind_sfpu::DIV
             | kind_sfpu::SIGMOID
+            | kind_sfpu::SILU
             | kind_sfpu::SILU_MUL
             | kind_sfpu::MUL_ADD
             | kind_sfpu::SCALE_MASK_FILL
@@ -3134,9 +3135,8 @@ pub fn row_limited(kind: u32) -> bool {
 /// words: a decode step's `[1, W]` `tanh` 579 words a tile, not 4,615. Built for fewer rows, a row
 /// loop is unrolled, so only up to [`LONG_ROWS`] rows (four row groups), where the longest
 /// (`GELU`, ~720 words a group) still fits a program slot
-/// (`long_kinds_limited_fit_a_slot_and_push_less`). `SILU` qualifies too but is left out: its
-/// `[1, 2048]` jobs are pinned in `golden/jobs_eltwise.txt`, and changing them is a re-bless
-/// (`docs/plans/inkling-speed.md` 4c).
+/// (`long_kinds_limited_fit_a_slot_and_push_less`). `SILU` is [`row_limited`] at any row count,
+/// as `SILU_MUL` is, its program one product shorter.
 const LONG_LANEWISE: [u32; 16] = [
     kind_sfpu::RECIP,
     kind_sfpu::DIV_SCALAR,
@@ -5870,6 +5870,7 @@ mod row_limited_tests {
             kind::ADD_SCALAR,
             kind_sfpu::DIV,
             kind_sfpu::SIGMOID,
+            kind_sfpu::SILU,
             kind_sfpu::SILU_MUL,
             kind_sfpu::MUL_ADD,
             kind_sfpu::SCALE_MASK_FILL,

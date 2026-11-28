@@ -460,11 +460,11 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   4a'): the generated `embedding` dispatch widened half-precision tables a call; `embedding` is now a `storage` op
   (Burn's `float_select` on the stored table): Inkling 108.5 -> 101.0 ms a step on `TtBackend`. Needs `cargo xtask
   conformance` (`module_embedding`).
-- [ ] **`SILU` alone on a decode row runs all four row groups** (found 2026-11-28, [inkling-speed.md](inkling-speed.md)
-  4c): it qualifies for `sfpu::ops::row_limited_at`'s long kinds like `tanh` and `exp`, but its `[1, 2048]` jobs are
-  pinned in `crates/tt-kernels/golden/jobs_eltwise.txt`; adding it changes 2 of the 400 pinned cases, a deliberate
-  re-bless (`TT_BLESS=1`) for whoever owns the golden. A lone `silu` at decode (a gate without its `* up` fused) would
-  push ~1/4 of its words.
+- [x] **`SILU` alone on a decode row runs all four row groups** (found 2026-11-28, [inkling-speed.md](inkling-speed.md)
+  4c; done 2026-11-28, 4f): `SILU` is `sfpu::ops::row_limited` like `SILU_MUL`, the golden's 2 `SILU` `[1, 2048]`
+  cases re-blessed with the owner's approval (the same bits, gated against the whole-tile program). Qwen3.5-4B's
+  convolution `silu`: -0.14 / -0.16 ms a decode step (-0.4%, ABBA, card 1). Needs `cargo xtask conformance`
+  (`activation::silu`).
 - [ ] **Inkling 2 Mini's residency-planned capture is refused** (found 2026-11-28, card 1, [inkling-speed.md](inkling-speed.md)
   4b): each run logs one capture refused and captured plainly, "op N's transfer side grows past a batch's room"
   (`Session`'s transfer-side check), on `Tt` and `TtBackend`. Find the op and why its transfer side outgrows the

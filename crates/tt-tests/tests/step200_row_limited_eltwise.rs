@@ -5,7 +5,7 @@
 //!
 //! The claims:
 //! - **Same bits.** Each kind the limit applies to (`sfpu::ops::row_limited`: add, subtract,
-//!   multiply, divide, the scalar add and multiply, sigmoid and `silu(gate) * up`; and the long
+//!   multiply, divide, the scalar add and multiply, sigmoid, `silu` and `silu(gate) * up`; and the long
 //!   lanewise kinds up to `ops::LONG_ROWS` rows, `row_limited_at`: `tanh`, the scalar division,
 //!   `exp`, `sqrt`, the reciprocal, `log`, GELU) equals the specification model's run of its
 //!   whole-tile program (`sfpu::ops::reference`) at 1, 3, 5, 8 and 17 rows (a long kind's 17 its
@@ -111,6 +111,7 @@ fn row_limited_ops_are_the_models_bit_for_bit_over_primed_l1() {
         (kind::MUL_SCALAR, 0.125, &[Second::None]),
         (kind::ADD_SCALAR, 1e-5, &[Second::None]),
         (kind_sfpu::SIGMOID, 0.0, &[Second::None]),
+        (kind_sfpu::SILU, 0.0, &[Second::None]),
         // The long lanewise kinds, built for up to `ops::LONG_ROWS` rows.
         (kind_sfpu::TANH, 0.0, &[Second::None]),
         (kind_sfpu::DIV_SCALAR, 4.0, &[Second::None]),

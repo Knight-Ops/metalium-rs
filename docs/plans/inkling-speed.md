@@ -303,9 +303,9 @@ unrolled over 31 rows some do not fit a program slot (GELU 11,491 words, past `P
   `ATANH`, `SIN`, `COS`) up to `LONG_ROWS` = 8 rows, where every one fits a slot. `code_for_rows`,
   `code_for_rows_as` and `tensor::eltwise_rows` (which sets the output's padding `Undefined`) use it. Each program
   is the kind's own body over the rows it computes: the same bits on those rows.
-- [x] `SILU` qualifies but is left out: its `[1, 2048]` jobs are pinned in `golden/jobs_eltwise.txt`
-  (`tile_op::golden::eltwise_jobs_are_pinned`, 2 of its 400 cases), and changing them is a re-bless, which this lane
-  may not do. Inkling has no lone `silu`; a roadmap note.
+- [x] `SILU` qualified but was left out here: its `[1, 2048]` jobs are pinned in `golden/jobs_eltwise.txt`
+  (`tile_op::golden::eltwise_jobs_are_pinned`, 2 of its 400 cases). Inkling has no lone `silu`. It joined after the
+  owner approved the re-bless (4f).
 - [x] Gates: `row_limited_programs_keep_the_computed_rows` (the specification's model: each limited program's
   computed rows equal the whole-tile program's, for every row count it is built for; above it, the whole tile
   equal) and `long_kinds_limited_fit_a_slot_and_push_less` (rows 1-8: fewer words than the whole tile, within
@@ -402,6 +402,28 @@ teacher-forced top-1 off burn-flex's at a margin under 0.01), with or without th
 a sort; 12 of 12 passed at `1e327cb` (inconclusive at this rate). Within one process the logits are the same bits
 over 12 repeats, and after ~1 GB of GDDR filled with NaN, zeros or `1e30` and freed. A roadmap item.
 
+### 4f. `SILU` on a decode row's rows (after the re-bless; Qwen3.5-4B, not Inkling)
+
+Approved by the owner on the condition that the output stays what it was. Inkling has no lone `silu` (its experts'
+activation is `softcap(g) sigmoid(g) softcap(u)`, `sigmoid` already row-limited), and SmolLM2-1.7B's MLP runs the fused
+`tt_silu_mul` (already row-limited; its profile `1795880884` has no lone `silu`). Qwen3.5-4B has one: its DeltaNet's
+convolution ends in `silu`, `tt_silu` on `Tt` (24 a step, `1795882847`).
+
+- [x] `SILU` is `sfpu::ops::row_limited` at any row count below 32, as `SILU_MUL` (its program and one product more) already
+  was: not a long kind, so not capped at `LONG_ROWS`.
+- [x] The same output: `row_limited_programs_keep_the_computed_rows` (the specification's model, every row count and
+  broadcast, the row past the last group not computed) and `step200_row_limited_eltwise` (`silu` at 1, 3, 5, 8, 17
+  rows, widths 2048 and 70, NaN-primed; ttsim) hold the limited program to the whole-tile one bit for bit.
+- [x] The re-bless (`TT_BLESS=1 cargo test -p tt-kernels --lib eltwise_jobs_are_pinned`): unblessed, only
+  `eltwise_jobs_are_pinned` failed; blessed, only the two `SILU` `[1, 2048]` cases changed, their jobs' kernel words
+  (the same outputs, placements and job counts; the L1 notes unchanged).
+- [x] **Qwen3.5-4B -0.14 / -0.16 ms a decode step** (32- / 256-token prompts; ABBA B / A / A / B, A = `a1a5c8a`:
+  33.239 / 33.370 / 33.336 / 33.193 and 33.735 / 33.889 / 33.851 / 33.687 ms; `1795883475`, `1795883768`,
+  `1795884063`, `1795884357`): -0.4%, both B runs below both A runs.
+- [x] Card 1 and the merged tree (main `c25f94c`): 68 gates pass, `1795884769`; Inkling 2 Mini 85.61 / 92.35 ms on
+  `Tt` / `TtBackend` after the merge (`1795888077`), +0.40 / +0.72 against 85.21 / 91.62 before it, not attributed
+  ([log](../learnings/performance-log.md#silu-on-a-decode-rows-rows-2026-11-28-card-1)).
+
 ## Conformance: burn-tt routing changes not yet run through `cargo xtask conformance`
 
 | Phase | Change | Burn methods reached |
@@ -410,5 +432,6 @@ over 12 repeats, and after ~1 GB of GDDR filled with NaN, zeros or `1e30` and fr
 | 4a' | `embedding` is a `storage` op: `TtBackend` runs Burn's default `float_select` on the table as stored (a BF16 or F16 table no longer widened to F32 a call) | `module_embedding` (F32, BF16, F16 tables) |
 | 4a, 4b | fusion only: `Tt` registers custom ops (`top_k_ids`, `matmul_routed`, `attention_sinks`: no Burn method) and the `tt_l2_clip` chain; conformance runs Burn's tests on `TtBackend` (and `--fusion`), where only a test composing the clip's nine ops would reach it | none directly; `--fusion` runs of `sum_dim`, `sqrt`, `recip`, `greater_elem`, `mask_fill` chains |
 | 4c | `TtBackend`'s long lanewise ops (`exp`, `log`, `sqrt`, `recip`, `tanh`, the scalar division, GELU, `erf`, `sin`, `cos` and the others in `row_limited_at`) on a tile with 8 rows or fewer run only those rows; the padding is `Undefined` | `float_exp`, `float_log`, `float_sqrt`, `float_recip`, `float_tanh`, `float_div_scalar`, `float_log1p`, `float_erf`, `float_sin`, `float_cos`, `activation::gelu` and the others on small tensors |
+| 4f | `TtBackend`'s `silu` on a tile with fewer than 32 rows runs only those rows; the padding is `Undefined` | `activation::silu` (`float_silu` where routed) on small tensors |
 
 4d changes no burn-tt routing (`tt-models`' Inkling composition only): nothing for conformance.
