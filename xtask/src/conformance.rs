@@ -71,20 +71,38 @@ usage: cargo xtask conformance [options]
                         triaged by hand
   --list                print the selection and exit";
 
+/// Which backend a conformance run drives. One lane, so the combinations the
+/// flags used to allow (silicon and reference-flex together) are unrepresentable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    /// burn-tt on ttsim, the default.
+    Sim,
+    /// burn-tt on a card.
+    Silicon,
+    /// burn-flex on the host, as the reference oracle.
+    ReferenceFlex,
+}
+
+/// The matmul accumulation contract a conformance run uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Matmul {
+    Default,
+    Exact,
+    Accurate,
+}
+
 struct Opts {
     suites: Vec<String>,
     filters: Vec<String>,
     fusion: bool,
-    exact: bool,
-    accurate: bool,
+    matmul: Matmul,
     jobs: usize,
     timeout: Duration,
     strict: bool,
     release: bool,
     update: bool,
     list_only: bool,
-    silicon: bool,
-    reference_flex: bool,
+    lane: Lane,
 }
 
 /// Test binaries that need the BF16 narrowing (PACR mode `0x105`), which ttsim refuses
@@ -97,18 +115,20 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         suites: Vec::new(),
         filters: Vec::new(),
         fusion: false,
-        exact: false,
-        accurate: false,
+        matmul: Matmul::Default,
         jobs: std::thread::available_parallelism().map_or(4, |n| n.get()),
         timeout: Duration::from_secs(120),
         strict: false,
         release: false,
         update: false,
         list_only: false,
-        silicon: false,
-        reference_flex: false,
+        lane: Lane::Sim,
     };
     let (mut jobs_given, mut timeout_given) = (false, false);
+    // Kept as raw flags until the checks below, so an invalid pair is refused
+    // with the same message and in the same order as before.
+    let (mut silicon, mut reference_flex) = (false, false);
+    let (mut exact, mut accurate) = (false, false);
     let mut args = args;
     while let Some(a) = args.next() {
         let mut value = |name: &str| {
@@ -133,11 +153,11 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Opts, String> {
                     Duration::from_secs(number("--timeout-secs", value("--timeout-secs")?)? as u64);
                 timeout_given = true;
             }
-            "--silicon" => o.silicon = true,
-            "--reference-flex" => o.reference_flex = true,
+            "--silicon" => silicon = true,
+            "--reference-flex" => reference_flex = true,
             "--fusion" => o.fusion = true,
-            "--exact" => o.exact = true,
-            "--accurate" => o.accurate = true,
+            "--exact" => exact = true,
+            "--accurate" => accurate = true,
             "--strict" => o.strict = true,
             "--release" => o.release = true,
             "--update" => o.update = true,
@@ -146,22 +166,22 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Opts, String> {
             other => return Err(format!("unknown option `{other}`\n\n{USAGE}")),
         }
     }
-    if o.exact && o.accurate {
+    if exact && accurate {
         return Err(format!(
             "`--exact` and `--accurate` are two matmul modes: choose one\n\n{USAGE}"
         ));
     }
-    if o.silicon && o.reference_flex {
+    if silicon && reference_flex {
         return Err(format!(
             "`--silicon` runs burn-tt on the card and `--reference-flex` runs burn-flex on the host: choose one\n\n{USAGE}"
         ));
     }
-    if o.reference_flex && (o.fusion || o.exact || o.accurate || o.update) {
+    if reference_flex && (o.fusion || exact || accurate || o.update) {
         return Err(format!(
             "`--reference-flex` takes no burn-tt profile and keeps no list: not with `--fusion`, `--exact`, `--accurate` or `--update`\n\n{USAGE}"
         ));
     }
-    if o.silicon {
+    if silicon {
         if jobs_given && o.jobs != 1 {
             return Err(format!(
                 "`--silicon` runs one test at a time: the card lock refuses a second process\n\n{USAGE}"
@@ -172,6 +192,20 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Opts, String> {
             o.timeout = Duration::from_secs(600);
         }
     }
+    o.matmul = if exact {
+        Matmul::Exact
+    } else if accurate {
+        Matmul::Accurate
+    } else {
+        Matmul::Default
+    };
+    o.lane = if silicon {
+        Lane::Silicon
+    } else if reference_flex {
+        Lane::ReferenceFlex
+    } else {
+        Lane::Sim
+    };
     Ok(o)
 }
 
@@ -195,13 +229,25 @@ struct Group {
     tests: BTreeSet<String>,
 }
 
-fn expected_path(silicon: bool, fusion: bool, exact: bool, accurate: bool) -> PathBuf {
+fn expected_path(o: &Opts) -> PathBuf {
     let name = format!(
         "expected-failures{}{}{}{}.toml",
-        if silicon { "-silicon" } else { "" },
-        if fusion { "-fusion" } else { "" },
-        if exact { "-exact" } else { "" },
-        if accurate { "-accurate" } else { "" }
+        if o.lane == Lane::Silicon {
+            "-silicon"
+        } else {
+            ""
+        },
+        if o.fusion { "-fusion" } else { "" },
+        if o.matmul == Matmul::Exact {
+            "-exact"
+        } else {
+            ""
+        },
+        if o.matmul == Matmul::Accurate {
+            "-accurate"
+        } else {
+            ""
+        }
     );
     workspace_root()
         .join("crates/burn-tt-conformance")
@@ -214,6 +260,14 @@ fn expected_path(silicon: bool, fusion: bool, exact: bool, accurate: bool) -> Pa
 /// `category`, a `reason` and a `tests` array of strings), for the reason the rest
 /// of xtask is dependency-free. Anything else is an error, so a typo cannot
 /// quietly drop an entry.
+/// Where a line of the hand-parsed file is read: outside a group's `tests`
+/// array, or inside it, where every line is a quoted name until `]`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineState {
+    Table,
+    Tests,
+}
+
 fn read_expected(path: &Path) -> Result<Vec<Group>, String> {
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
@@ -222,15 +276,15 @@ fn read_expected(path: &Path) -> Result<Vec<Group>, String> {
     };
     let bad = |n: usize, what: &str| format!("{}:{}: {what}", path.display(), n + 1);
     let mut groups: Vec<Group> = Vec::new();
-    let mut in_tests = false;
+    let mut state = LineState::Table;
     for (n, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if in_tests {
+        if state == LineState::Tests {
             if line == "]" {
-                in_tests = false;
+                state = LineState::Table;
                 continue;
             }
             let name = unquote(line.trim_end_matches(','))
@@ -270,11 +324,11 @@ fn read_expected(path: &Path) -> Result<Vec<Group>, String> {
             "reason" => {
                 group.reason = unquote(value).ok_or_else(|| bad(n, "expected a quoted string"))?
             }
-            "tests" if value == "[" => in_tests = true,
+            "tests" if value == "[" => state = LineState::Tests,
             _ => return Err(bad(n, &format!("unexpected `{key}`"))),
         }
     }
-    if in_tests {
+    if state == LineState::Tests {
         return Err(format!("{}: unterminated `tests` array", path.display()));
     }
     for g in &groups {
@@ -397,10 +451,10 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         ));
     }
     let sim = format!("vendor/{}", pin::ttsim_single_chip_filename());
-    if !o.silicon && !o.reference_flex && !root.join(&sim).exists() {
+    if o.lane == Lane::Sim && !root.join(&sim).exists() {
         return Err(format!("{sim} is missing: run `cargo xtask fetch-ttsim`."));
     }
-    if !o.silicon && !o.reference_flex {
+    if o.lane == Lane::Sim {
         if let Some(s) = o
             .suites
             .iter()
@@ -414,12 +468,10 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         }
     }
 
-    let mut features = vec![if o.silicon {
-        "burn-tt-conformance/silicon"
-    } else if o.reference_flex {
-        "burn-tt-conformance/reference-flex"
-    } else {
-        "burn-tt-conformance/run"
+    let mut features = vec![match o.lane {
+        Lane::Silicon => "burn-tt-conformance/silicon",
+        Lane::ReferenceFlex => "burn-tt-conformance/reference-flex",
+        Lane::Sim => "burn-tt-conformance/run",
     }];
     if o.fusion {
         features.push("burn-tt-conformance/fusion");
@@ -435,8 +487,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         .filter(|b| o.suites.is_empty() || o.suites.contains(&b.name))
         // The default selection is the ttsim lane: the BF16 binaries wait for silicon.
         .filter(|b| {
-            o.silicon
-                || o.reference_flex
+            o.lane != Lane::Sim
                 || !o.suites.is_empty()
                 || !SILICON_ONLY_SUITES.contains(&b.name.as_str())
         })
@@ -473,10 +524,10 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     }
 
     // Preflight only now: `--list` above never touches a card.
-    if o.silicon {
+    if o.lane == Lane::Silicon {
         preflight(&[0])?;
     }
-    let expected_file = expected_path(o.silicon, o.fusion, o.exact, o.accurate);
+    let expected_file = expected_path(&o);
     let mut groups = read_expected(&expected_file)?;
     let reasons: BTreeMap<String, (String, String)> = groups
         .iter()
@@ -499,7 +550,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
 
     // The silicon lane keeps the runner's log, fsync'd per line: a line not on disk when
     // the host dies was never written. Its stamp is the run ID the docs cite.
-    let log = if o.silicon {
+    let log = if o.lane == Lane::Silicon {
         let silicon_dir = root.join("target/silicon");
         fs::create_dir_all(&silicon_dir).map_err(|e| format!("{}: {e}", silicon_dir.display()))?;
         let path = silicon_dir.join(format!("{stamp}.log"));
@@ -520,8 +571,16 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     let lane = format!(
         "{}{}{}",
         features.join("+").replace('/', "_"),
-        if o.exact { "+exact" } else { "" },
-        if o.accurate { "+accurate" } else { "" }
+        if o.matmul == Matmul::Exact {
+            "+exact"
+        } else {
+            ""
+        },
+        if o.matmul == Matmul::Accurate {
+            "+accurate"
+        } else {
+            ""
+        }
     );
     let times_path = root
         .join("target/conformance")
@@ -533,7 +592,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     let elapsed = started.elapsed();
     write_times(&times_path, &ran);
 
-    if o.reference_flex {
+    if o.lane == Lane::ReferenceFlex {
         let failed: Vec<&Ran> = ran.iter().filter(|r| r.verdict != Verdict::Pass).collect();
         let mut summary = format!(
             "burn-flex reference: {} run, {} passed, {} failed\n",
@@ -549,7 +608,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         println!("summary: {}", dir.join("summary.txt").display());
         return Ok(());
     }
-    if o.silicon {
+    if o.lane == Lane::Silicon {
         println!("silicon run {stamp}");
     }
 
@@ -725,10 +784,10 @@ fn run_all(
     if o.strict {
         env.push(("TT_STRICT", "1".into()));
     }
-    if o.exact {
+    if o.matmul == Matmul::Exact {
         env.push(("TT_EXACT_MATMUL", "1".into()));
     }
-    if o.accurate {
+    if o.matmul == Matmul::Accurate {
         env.push(("TT_ACCURATE_MATMUL", "1".into()));
     }
     // One test per CPU already: burn-flex's rayon pool in each would make that N x N threads.
@@ -791,4 +850,64 @@ fn run_all(
         println!("{s}");
     }
     ran
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_args(args: &[&str]) -> Result<Opts, String> {
+        parse(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn incompatible_flags_are_refused_as_before() {
+        for args in [
+            vec!["--exact", "--accurate"],
+            vec!["--silicon", "--reference-flex"],
+            vec!["--reference-flex", "--fusion"],
+            vec!["--reference-flex", "--update"],
+            vec!["--silicon", "--jobs", "2"],
+        ] {
+            assert!(parse_args(&args).is_err(), "{args:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn flags_select_one_lane_and_one_matmul() {
+        let o = parse_args(&["--silicon", "--exact", "--fusion"]).unwrap();
+        assert_eq!(o.lane, Lane::Silicon);
+        assert_eq!(o.matmul, Matmul::Exact);
+        assert!(o.fusion);
+        assert_eq!(o.jobs, 1);
+        assert_eq!(o.timeout, Duration::from_secs(600));
+
+        let o = parse_args(&["--reference-flex"]).unwrap();
+        assert_eq!(o.lane, Lane::ReferenceFlex);
+        assert_eq!(o.matmul, Matmul::Default);
+
+        let o = parse_args(&[]).unwrap();
+        assert_eq!(o.lane, Lane::Sim);
+        assert_eq!(o.matmul, Matmul::Default);
+        assert_eq!(o.timeout, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn expected_file_names_keep_every_suffix() {
+        let name = |args: &[&str]| {
+            expected_path(&parse_args(args).unwrap())
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(name(&[]), "expected-failures.toml");
+        assert_eq!(
+            name(&["--silicon", "--fusion"]),
+            "expected-failures-silicon-fusion.toml"
+        );
+        assert_eq!(name(&["--exact"]), "expected-failures-exact.toml");
+        assert_eq!(name(&["--accurate"]), "expected-failures-accurate.toml");
+    }
 }
