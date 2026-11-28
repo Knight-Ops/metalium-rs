@@ -384,9 +384,6 @@ pub const SMOKE: &[&str] = &[
     // F5: `Dst` subblocks under half-sync (the default product kernel) are the one-tile kernel
     // bit for bit, every format and model shape; clearing both halves or overlapping them fails.
     "step246_dst_subblocks::",
-    // F4a.1: kept barriers lowered to per-edge credits (opt-in); sparse ops and a SmolLM2-135M
-    // decode replay bit for bit, a dropped edge and an unbalanced credit refused.
-    "step265_edge_credits::",
     // Roadmap 2b, Phase C1: weights laid by column (the default for stored weights); one-row
     // products read by column and blocks a tile at a time, bit for bit against interleaved,
     // eager and replayed; the weight holds what was stored; its channels rotated give other bits.

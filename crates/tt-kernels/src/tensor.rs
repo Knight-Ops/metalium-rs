@@ -2445,13 +2445,30 @@ pub(crate) fn matmul_dram_prefetching(
             route,
             fidelity,
         );
+        // A one-tile-row product measured to stream `K` in blocks (review D1), `A` unshared.
+        let thin_block = match reads.block_stream {
+            BlockStream::Measured => ThinQuestion::of(
+                [m, k, n],
+                [a_transposed, b_transposed],
+                route,
+                fidelity,
+                units,
+            )
+            .and_then(|q| thin_measured_choice(&q).flatten()),
+            _ => None,
+        }
+        .and_then(|c| match c {
+            ThinChoice::Block(block) => Some(block),
+            ThinChoice::Pull(_) => None,
+        });
         // A measured product runs its winner where it fits; one not measured yet, `Auto`'s.
-        let (mode, reuse) = match (reads.block_stream, measured_choice(&question)) {
-            (BlockStream::Measured, Some(Some(c))) if measured_fits(&question, c.block) => {
+        let (mode, reuse) = match (thin_block, reads.block_stream, measured_choice(&question)) {
+            (Some(block), _, _) => (BlockStream::Fixed(block), Reuse::Off),
+            (None, BlockStream::Measured, Some(Some(c))) if measured_fits(&question, c.block) => {
                 (BlockStream::Fixed(c.block), c.reuse)
             }
-            (BlockStream::Measured, Some(None)) => (BlockStream::Off, reads.reuse),
-            (mode, _) => (mode, reads.reuse),
+            (None, BlockStream::Measured, Some(None)) => (BlockStream::Off, reads.reuse),
+            (None, mode, _) => (mode, reads.reuse),
         };
         if let Some((_, layout)) = block_stream_plan(
             mode,
@@ -2585,7 +2602,7 @@ pub(crate) fn matmul_dram_prefetching(
 
 /// What the session measures of a one-tile-row product of several rows (W3 P1,
 /// `docs/plans/batched-decode.md`): whether its units pull `A` from holders, and from how many
-/// ([`thin_share`]). Each unit reads all of such a product's `A` (its rows are every unit's), so
+/// ([`thin_share`]), or stream `K` in one-tile-row blocks ([`ThinChoice::Block`], review D1). Each unit reads all of such a product's `A` (its rows are every unit's), so
 /// at 32 rows `A`'s reads cost as much as the weights' (the 1.7B's batch-32 step, `A` made free,
 /// 24.06 -> 19.30 ms, `1795227763`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2626,13 +2643,35 @@ impl ThinQuestion {
 /// megabytes.
 pub const THIN_PULL_HOLDERS: [usize; 3] = [8, 16, 32];
 
-/// Each candidate a [`ThinQuestion`]'s measurement timed (its holders, `None` unshared) and its
-/// time in us.
-pub type ThinTrials = Vec<(Option<usize>, f64)>;
+/// The one-tile-row blocks a measured [`ThinQuestion`] also times, `[1, kq, nb]`
+/// ([`BlockStream::Fixed`] at one tile row): `K` streamed `kq` tiles a chunk with its partials in
+/// L1, and `nb` output columns a job, so each `A` chunk read serves `nb` columns (review D1's
+/// bound, `1795801332`-`1795801529`: at 32 rows `down` 140.8 -> 83.0 us at `[1, 32, 2]`, `qkv`
+/// 69.2 -> 49.2 at `[1, 32, 4]`).
+pub const THIN_BLOCKS: [[usize; 3]; 6] = [
+    [1, 16, 2],
+    [1, 32, 2],
+    [1, 64, 2],
+    [1, 16, 4],
+    [1, 32, 4],
+    [1, 64, 4],
+];
 
-/// Each [`ThinQuestion`]'s choice (`Some(h)`: `A` pulled from `h` holders a group; `None`:
-/// unshared), and every candidate's time.
-type ThinMeasurements = std::collections::HashMap<ThinQuestion, (Option<usize>, ThinTrials)>;
+/// How a measured one-tile-row product of several rows runs, other than unshared: `A` pulled
+/// from holders, or `K` streamed in one-tile-row blocks (`A` unshared). Bit for bit either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ThinChoice {
+    /// `A` pulled from this many holders a group ([`thin_share`]).
+    Pull(usize),
+    /// [`BlockStream::Fixed`] with this `[1, kq, nb]` ([`THIN_BLOCKS`]).
+    Block([usize; 3]),
+}
+
+/// Each candidate a [`ThinQuestion`]'s measurement timed (`None` unshared) and its time in us.
+pub type ThinTrials = Vec<(Option<ThinChoice>, f64)>;
+
+/// Each [`ThinQuestion`]'s choice (`None`: unshared), and every candidate's time.
+type ThinMeasurements = std::collections::HashMap<ThinQuestion, (Option<ThinChoice>, ThinTrials)>;
 
 fn thin_measurements() -> std::sync::MutexGuard<'static, ThinMeasurements> {
     static MEASURED: std::sync::OnceLock<std::sync::Mutex<ThinMeasurements>> =
@@ -2640,9 +2679,9 @@ fn thin_measurements() -> std::sync::MutexGuard<'static, ThinMeasurements> {
     MEASURED.get_or_init(Default::default).lock().unwrap()
 }
 
-/// What was measured for `q` in this process: `Some(holders)` (`None` inside: unshared), or
+/// What was measured for `q` in this process: `Some(choice)` (`None` inside: unshared), or
 /// `None` where it was not measured yet.
-pub fn thin_measured_choice(q: &ThinQuestion) -> Option<Option<usize>> {
+pub fn thin_measured_choice(q: &ThinQuestion) -> Option<Option<ThinChoice>> {
     thin_measurements().get(q).map(|m| m.0)
 }
 
@@ -2652,7 +2691,7 @@ pub fn thin_measured_trials(q: &ThinQuestion) -> Option<ThinTrials> {
 }
 
 /// Every [`ThinQuestion`] measured in this process: its choice and what was timed.
-pub fn thin_measured() -> Vec<(ThinQuestion, Option<usize>, ThinTrials)> {
+pub fn thin_measured() -> Vec<(ThinQuestion, Option<ThinChoice>, ThinTrials)> {
     thin_measurements()
         .iter()
         .map(|(q, (c, t))| (*q, *c, t.clone()))
@@ -2660,17 +2699,14 @@ pub fn thin_measured() -> Vec<(ThinQuestion, Option<usize>, ThinTrials)> {
 }
 
 /// Keep `choice` as `q`'s for the rest of the process, with what was timed.
-pub(crate) fn note_thin_measured(
-    q: ThinQuestion,
-    choice: Option<usize>,
-    timed: Vec<(Option<usize>, f64)>,
-) {
+pub(crate) fn note_thin_measured(q: ThinQuestion, choice: Option<ThinChoice>, timed: ThinTrials) {
     thin_measurements().insert(q, (choice, timed));
 }
 
 /// How a one-tile-row product of several rows shares its `A` reads under `reuse`: an explicit
 /// [`Reuse::Pull`] as asked (its holders; `B` is never shared here), [`Reuse::Auto`] what a
-/// measurement chose (`Session`'s, in a capture), nothing otherwise or unmeasured. Bit for bit
+/// measurement chose (`Session`'s, in a capture; a [`ThinChoice::Block`] reads `A` unshared),
+/// nothing otherwise or unmeasured. Bit for bit
 /// either way: a copy lands the bytes a read would, in the same slots.
 pub(crate) fn thin_share(
     q: Option<ThinQuestion>,
@@ -2680,7 +2716,10 @@ pub(crate) fn thin_share(
     let q = q?;
     let holders = match reuse {
         Reuse::Pull { holders, .. } => holders,
-        Reuse::Auto => thin_measured_choice(&q).flatten()?,
+        Reuse::Auto => match thin_measured_choice(&q).flatten()? {
+            ThinChoice::Pull(holders) => holders,
+            ThinChoice::Block(_) => return None,
+        },
         Reuse::Off | Reuse::Multicast { .. } => return None,
     };
     crate::tile_op::reuse::share(
@@ -3513,7 +3552,10 @@ pub(crate) fn block_stream_plan(
         BlockStream::Measured => BlockStream::Auto,
         m => m,
     };
-    if mode == BlockStream::Off || mt < 2 || kt < 2 {
+    // One tile row (a batch's decode, W3) only as a gate or a sweep asks (`Fixed`): `Auto`'s model
+    // was fitted to products of several (review D1, `docs/plans/kernel-ceiling-and-l2-graph.md`).
+    let one_row = mt == 1 && matches!(mode, BlockStream::Fixed(_));
+    if mode == BlockStream::Off || (mt < 2 && !one_row) || kt < 2 {
         return None;
     }
     type Key = (BlockStream, [usize; 3], usize, u64, SrcRoute, Fidelity, u64);
@@ -9301,18 +9343,33 @@ mod block_stream_tests {
         assert_eq!(read_tiles, (col_blocks * mt + row_blocks * nt) * kt);
     }
 
+    /// Off, a `K` of one tile, and one tile row unless a block is asked for (`Auto`'s model was
+    /// fitted to several rows) take the other paths; one tile row in a `Fixed` block streams
+    /// (review D1).
     #[test]
     fn off_and_a_single_row_take_the_other_paths() {
+        let blocked = |work: &Work| {
+            work.jobs.iter().flatten().any(|s| {
+                matches!(
+                    s,
+                    Step::List { what, .. } if what.starts_with("blocked")
+                )
+            })
+        };
         for (mkn, mode) in [
             ([256, 512, 512], BlockStream::Off),
-            ([1, 512, 512], BlockStream::Fixed([4, 4, 4])),
+            ([1, 512, 512], BlockStream::Auto),
+            ([32, 512, 512], BlockStream::Auto),
             ([256, 32, 512], BlockStream::Fixed([4, 4, 4])),
         ] {
-            let work = work(mkn, 8, mode);
-            assert!(work.jobs.iter().flatten().all(|s| !matches!(
-                s,
-                Step::List { what, .. } if what.starts_with("blocked")
-            )));
+            assert!(!blocked(&work(mkn, 8, mode)), "{mkn:?} {mode:?}");
+        }
+        for m in [1, 17, 32] {
+            let mkn = [m, 512, 512];
+            assert!(
+                blocked(&work(mkn, 8, BlockStream::Fixed([1, 4, 2]))),
+                "{mkn:?}: one tile row in an asked-for block streams"
+            );
         }
     }
 

@@ -139,8 +139,27 @@ pub struct OpTime {
     pub barrier: u64,
     /// In `KERNEL_WAIT`: waiting for the op's kernels to retire.
     pub kernels: u64,
-    /// In `LAUNCH`, `KERNEL`, `CB` and `POKE` entries.
+    /// In `LAUNCH`, `KERNEL`, `CB`, `POKE` and `POKE_RUN` entries: the sum of [`OpTime::poke`],
+    /// [`OpTime::launch`] and [`OpTime::cb`].
     pub control: u64,
+    /// Of `control`: writing role descriptors (`POKE` entries, `POKE_RUN` records).
+    pub poke: u64,
+    /// Of `control`: posting a generation to the roles (`LAUNCH`, `KERNEL`).
+    pub launch: u64,
+    /// Of `control`: the pair's stream credits (`CB` entries).
+    pub cb: u64,
+    /// B starting a pair: its checks of NC, the pair's dataflow initialized, the writer section
+    /// posted (`tt_isa::dm::trace_mode::PAIR_START`). Replays, [`Detail::Ops`] and `Pipeline`.
+    pub pair_start: u64,
+    /// B patching a landed trace chunk and counting its progress
+    /// (`tt_isa::dm::trace_mode::PATCH`). Replays, [`Detail::Ops`] and `Pipeline`.
+    pub patch: u64,
+    /// B issuing the next pair's first reader chunk ahead (`tt_isa::dm::trace_mode::READ_AHEAD`).
+    /// Replays, [`Detail::Ops`] and `Pipeline`.
+    pub read_ahead: u64,
+    /// In `WAIT_CREDIT` and `CREDIT` entries ([`Detail::Pipeline`] only: multicast
+    /// strips' frees and waits).
+    pub credit: u64,
     /// B fetching the trace from GDDR: a chunk of its stream or of a `PAIR_CALL`'s reader section,
     /// read and waited for (`tt_isa::dm::trace_mode::FETCH`). Replays, [`Detail::Ops`] only.
     pub fetch: u64,
@@ -165,6 +184,11 @@ pub struct OpTime {
     /// near ~3.3 cycles a word is the runner's own rate: the kernel is bound by its pushing;
     /// far more, the pushes stalled on a full FIFO behind the backend or a semaphore.
     pub words: u64,
+    /// Stamps the attribution dropped, a count: a begin whose kind was still open (the timestamper
+    /// repeats or drops stamps written back to back, `tt_isa::mailbox::trace::BATCH_BASE`; no
+    /// phase nests in itself, so the open one lost its end) or an end with nothing open. Not a
+    /// share of the span.
+    pub unmatched: u64,
 }
 
 /// The most cycles a word an op's pushing may take and still count as bound by the pushing
@@ -327,8 +351,16 @@ impl OpTime {
             // `Full` stamps every `WAIT` as itself: moving data, not a prefetch's own stamp.
             data += std::mem::take(&mut self.prefetch);
         }
-        let known =
-            self.barrier + self.kernels + self.control + self.fetch + self.writer + self.prefetch;
+        let known = self.barrier
+            + self.kernels
+            + self.control
+            + self.fetch
+            + self.writer
+            + self.prefetch
+            + self.pair_start
+            + self.patch
+            + self.read_ahead
+            + self.credit;
         match detail {
             Detail::Ops | Detail::Pipeline => self.data = self.span.saturating_sub(known),
             Detail::Full => {
@@ -352,25 +384,59 @@ impl Classes {
     fn see(&mut self, event: Event, t: u64) {
         match event {
             Event::Entry {
-                begin: true, op, ..
-            } => self.open.push((op, t)),
+                begin: true,
+                op,
+                arg,
+            } => {
+                // No phase nests in itself: an open one of the kind lost its end, or this begin
+                // is the timestamper's repeat of it. The later begin is kept.
+                let begin = op | arg << 8;
+                if let Some(at) = self.open.iter().position(|&(o, _)| o == begin) {
+                    self.open.remove(at);
+                    self.time.unmatched += 1;
+                }
+                self.open.push((begin, t));
+            }
             Event::Entry {
                 begin: false,
-                op: end,
-                ..
+                op,
+                arg,
             } => {
+                // An entry's detail, op and argument: a phase B stamps as a pseudo-entry
+                // (`tt_isa::dm::trace_mode`) shares its op with another told apart by its argument.
+                let end = op | arg << 8;
                 if let Some(at) = self.open.iter().rposition(|&(o, _)| o == end) {
                     let (_, t0) = self.open.remove(at);
                     let d = t.saturating_sub(t0);
+                    use tt_isa::dm::trace_mode as m;
                     match end {
-                        op::BARRIER => self.time.barrier += d,
-                        op::KERNEL_WAIT => self.time.kernels += d,
-                        op::LAUNCH | op::KERNEL | op::CB | op::POKE => self.time.control += d,
-                        tt_isa::dm::trace_mode::FETCH => self.time.fetch += d,
-                        tt_isa::dm::trace_mode::WRITER_WAIT => self.time.writer += d,
-                        tt_isa::dm::trace_mode::PREFETCH_WAIT => self.time.prefetch += d,
-                        _ => self.data += d,
+                        m::FETCH => self.time.fetch += d,
+                        m::WRITER_WAIT => self.time.writer += d,
+                        m::PREFETCH_WAIT => self.time.prefetch += d,
+                        m::PAIR_START => self.time.pair_start += d,
+                        m::PATCH => self.time.patch += d,
+                        m::READ_AHEAD => self.time.read_ahead += d,
+                        _ => match op {
+                            op::BARRIER => self.time.barrier += d,
+                            op::KERNEL_WAIT => self.time.kernels += d,
+                            op::POKE | tt_isa::dm::record::POKE_RUN => {
+                                self.time.poke += d;
+                                self.time.control += d;
+                            }
+                            op::LAUNCH | op::KERNEL => {
+                                self.time.launch += d;
+                                self.time.control += d;
+                            }
+                            op::CB => {
+                                self.time.cb += d;
+                                self.time.control += d;
+                            }
+                            op::WAIT_CREDIT | op::CREDIT => self.time.credit += d,
+                            _ => self.data += d,
+                        },
                     }
+                } else {
+                    self.time.unmatched += 1;
                 }
             }
             Event::RolePush { what, amount } => match what {
@@ -2221,6 +2287,13 @@ impl TraceSamples {
                         barrier: m(|t| t.barrier),
                         kernels: m(|t| t.kernels),
                         control: m(|t| t.control),
+                        poke: m(|t| t.poke),
+                        launch: m(|t| t.launch),
+                        cb: m(|t| t.cb),
+                        pair_start: m(|t| t.pair_start),
+                        patch: m(|t| t.patch),
+                        read_ahead: m(|t| t.read_ahead),
+                        credit: m(|t| t.credit),
                         fetch: m(|t| t.fetch),
                         writer: m(|t| t.writer),
                         prefetch: m(|t| t.prefetch),
@@ -2229,6 +2302,7 @@ impl TraceSamples {
                         push: m(|t| t.push),
                         drain: m(|t| t.drain),
                         words: m(|t| t.words),
+                        unmatched: m(|t| t.unmatched),
                     }
                 })
             })
@@ -2307,6 +2381,13 @@ impl Total {
         self.time.barrier += t.barrier;
         self.time.kernels += t.kernels;
         self.time.control += t.control;
+        self.time.poke += t.poke;
+        self.time.launch += t.launch;
+        self.time.cb += t.cb;
+        self.time.pair_start += t.pair_start;
+        self.time.patch += t.patch;
+        self.time.read_ahead += t.read_ahead;
+        self.time.credit += t.credit;
         self.time.fetch += t.fetch;
         self.time.writer += t.writer;
         self.time.prefetch += t.prefetch;
@@ -2314,6 +2395,7 @@ impl Total {
         self.time.other += t.other;
         self.time.push += t.push;
         self.time.drain += t.drain;
+        self.time.unmatched += t.unmatched;
         self.time.words += t.words;
     }
 }
@@ -2886,6 +2968,71 @@ impl ProfileReport {
     /// mean. B's columns (ring, issue, land) and the roles' (starve, kernel, out wait) run at once
     /// on different cores, so a row does not sum to 100%. *What-if saves* is the slowest unit's
     /// pipe less its batches perfectly overlapped ([`PipeStats::ideal`]), a share of its work.
+    /// The per-op floor: a replay's time by phase, the products (ops that gathered a `B` operand)
+    /// apart from the other ops, and the median other op's phases. What is not data, kernels or a
+    /// barrier is the mover's control: descriptors, launches, stream credits, a pair's start, a
+    /// chunk's patch, reads issued ahead, the trace's fetches and the wait for the writer.
+    fn floor_table(&self, out: &mut String, t: &TraceSamples, medians: &[Option<OpTime>]) {
+        let covered: Vec<(&OpInfo, &OpTime)> = t
+            .ops
+            .iter()
+            .zip(medians)
+            .filter_map(|(o, m)| m.as_ref().map(|m| (o, m)))
+            .collect();
+        let (products, rest): (Vec<_>, Vec<_>) = covered.iter().partition(|(o, _)| o.bytes.b > 0);
+        if rest.is_empty() {
+            return;
+        }
+        type Phase = (&'static str, fn(&OpTime) -> u64);
+        let phases: [Phase; 15] = [
+            ("descriptors (`POKE`, `POKE_RUN`)", |m| m.poke),
+            ("launch (`LAUNCH`, `KERNEL`)", |m| m.launch),
+            ("stream credits (`CB`)", |m| m.cb),
+            ("pair start", |m| m.pair_start),
+            ("chunk patch", |m| m.patch),
+            ("read ahead issued", |m| m.read_ahead),
+            ("trace fetch", |m| m.fetch),
+            ("writer wait", |m| m.writer),
+            ("strip credits", |m| m.credit),
+            ("prefetch wait", |m| m.prefetch),
+            ("kernels' wait", |m| m.kernels),
+            ("barrier", |m| m.barrier),
+            ("data", |m| m.data),
+            ("other", |m| m.other),
+            ("span", |m| m.span),
+        ];
+        let sum = |ops: &[&(&OpInfo, &OpTime)], f: fn(&OpTime) -> u64| -> u64 {
+            ops.iter().map(|(_, m)| f(m)).sum()
+        };
+        let mid = |ops: &[&(&OpInfo, &OpTime)], f: fn(&OpTime) -> u64| -> u64 {
+            median(ops.iter().map(|(_, m)| f(m)).collect())
+        };
+        let _ = writeln!(
+            out,
+            "\nThe per-op floor (unit 0's stamps; a replay's us, and the median other op's):\n\n\
+             | phase | products ({}), us | other ops ({}), us | an other op's median, us |\n\
+             |---|--:|--:|--:|",
+            products.len(),
+            rest.len()
+        );
+        for (name, f) in phases {
+            let _ = writeln!(
+                out,
+                "| {name} | {:.1} | {:.1} | {:.2} |",
+                self.us(sum(&products, f)),
+                self.us(sum(&rest, f)),
+                self.us(mid(&rest, f)),
+            );
+        }
+        let dropped = sum(&products, |m| m.unmatched) + sum(&rest, |m| m.unmatched);
+        let _ = writeln!(
+            out,
+            "\nStamps dropped as unmatched, a replay's median an op summed: {dropped} (a begin whose \
+             kind was still open, or an end with nothing open: the timestamper repeats or loses \
+             stamps written back to back)."
+        );
+    }
+
     fn pipeline_table(&self, out: &mut String, t: &TraceSamples) {
         if t.pipes.iter().all(Vec::is_empty) {
             return;
@@ -3580,6 +3727,7 @@ impl ProfileReport {
             );
             self.label_table(&mut out, &rows, "ops");
             self.bytes_tables(&mut out, t, &medians);
+            self.floor_table(&mut out, t, &medians);
             self.reads_table(&mut out, t, &medians);
             self.tails_table(&mut out, t, &medians);
             self.skew_table(&mut out, t);
@@ -3622,7 +3770,7 @@ impl ProfileReport {
     /// (medians over their samples). Microseconds.
     pub fn tsv(&self, name: &dyn Fn(u64) -> String) -> String {
         let mut out = String::from(
-            "source\tindex\tlabel\twhat\tunits\tsamples\tspan_us\tbarrier_us\tkernels_us\tcontrol_us\tdata_us\tother_us\tread_bytes\twrite_bytes\treads\twrites\ta_bytes\tb_bytes\tgbps\tfetch_us\twriter_us\tahead_bytes\tprefetch_us\tpush_us\tdrain_us\tpush_words\tcard_read_bytes\tcard_read_gbps\n",
+            "source\tindex\tlabel\twhat\tunits\tsamples\tspan_us\tbarrier_us\tkernels_us\tcontrol_us\tdata_us\tother_us\tread_bytes\twrite_bytes\treads\twrites\ta_bytes\tb_bytes\tgbps\tfetch_us\twriter_us\tahead_bytes\tprefetch_us\tpush_us\tdrain_us\tpush_words\tcard_read_bytes\tcard_read_gbps\tpoke_us\tlaunch_us\tcb_us\tpair_start_us\tpatch_us\tread_ahead_us\tcredit_us\n",
         );
         let none = OpBytes::default();
         // The math role's totals: an eager op's on its longest unit, a trace op's on its slowest.
@@ -3640,7 +3788,7 @@ impl ProfileReport {
             };
             let _ = writeln!(
                 out,
-                "{source}\t{i}\t{}\t{}\t{}\t{n}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\t{issued}\t{issued_gbps}",
+                "{source}\t{i}\t{}\t{}\t{}\t{n}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\t{issued}\t{issued_gbps}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}",
                 o.0,
                 o.1,
                 o.2,
@@ -3664,6 +3812,13 @@ impl ProfileReport {
                 self.us(push),
                 self.us(drain),
                 words,
+                self.us(t.poke),
+                self.us(t.launch),
+                self.us(t.cb),
+                self.us(t.pair_start),
+                self.us(t.patch),
+                self.us(t.read_ahead),
+                self.us(t.credit),
             );
         };
         for (i, s) in self.eager.iter().enumerate() {
@@ -3873,6 +4028,83 @@ mod tests {
             assert_eq!((o.control, o.kernels, o.barrier), (2, 30, 9));
             assert_eq!(o.data, 50 - 2 - 30 - 9, "the rest is data in Ops detail");
         }
+    }
+
+    /// The per-op floor: each control phase B stamps lands in its own class, a pseudo-entry told
+    /// from another of the same op by its argument (`FETCH`, `PATCH` and `READ_AHEAD` are all
+    /// `CALL`; `PAIR_START` and `WRITER_WAIT` both `PAIR_CALL`), and the rest is data.
+    #[test]
+    fn each_control_phase_of_a_pair_lands_in_its_own_class() {
+        use tt_isa::dm::{entry_detail, record, trace_mode as m};
+        let cb = entry_detail(&[op::CB, 0, 1, 0, 0, 0, 0, 0]);
+        let wait_credit = entry_detail(&[op::WAIT_CREDIT, 0, 0, 0, 0, 0, 0, 0]);
+        let mut v = vec![e(ev::LIST_BEGIN, 1, 0)];
+        let phases: [(u32, u64); 13] = [
+            (m::FETCH, 3),
+            (m::PATCH, 5),
+            (m::READ_AHEAD, 7),
+            (m::PAIR_START, 11),
+            (record::POKE_RUN, 13),
+            (op::POKE, 1),
+            (op::LAUNCH, 17),
+            (cb, 19),
+            (wait_credit, 23),
+            (op::KERNEL_WAIT, 29),
+            (m::READ_AHEAD, 2),
+            (m::WRITER_WAIT, 31),
+            (op::BARRIER, 37),
+        ];
+        let mut t = 0;
+        for (detail, d) in phases {
+            t += 1;
+            v.extend(entry(detail, t, t + d));
+            t += d;
+        }
+        v.push(e(ev::LIST_END, 1, t + 1));
+        let ops = attribute_replay(&v, 0, Detail::Pipeline);
+        assert_eq!(ops.len(), 1);
+        let o = ops[0];
+        assert_eq!(
+            (o.fetch, o.patch, o.read_ahead, o.pair_start, o.writer),
+            (3, 5, 7 + 2, 11, 31)
+        );
+        assert_eq!((o.poke, o.launch, o.cb, o.credit), (13 + 1, 17, 19, 23));
+        assert_eq!(o.control, o.poke + o.launch + o.cb);
+        assert_eq!((o.kernels, o.barrier), (29, 37));
+        let stamped: u64 = phases.iter().map(|&(_, d)| d).sum();
+        assert_eq!(o.span, t);
+        assert_eq!(
+            o.data,
+            t - stamped,
+            "data is the gaps between stamped phases"
+        );
+    }
+
+    #[test]
+    fn a_repeated_or_lost_stamp_never_stretches_a_phase() {
+        // The timestamper repeats a begin written back to back, and later loses one: the
+        // repeat must not stay open for the next chunk's end to close (a patch longer than its
+        // op, Qwen3.5-4B's profile `1795800039`).
+        use tt_isa::dm::trace_mode as m;
+        let v = vec![
+            e(ev::LIST_BEGIN, 1, 0),
+            e(ev::ENTRY_BEGIN, m::PATCH, 10),
+            e(ev::ENTRY_BEGIN, m::PATCH, 12),
+            e(ev::ENTRY_END, m::PATCH, 15),
+            // The next chunk's patch: its begin lost.
+            e(ev::ENTRY_END, m::PATCH, 25),
+            e(ev::ENTRY_BEGIN, op::BARRIER, 30),
+            e(ev::ENTRY_END, op::BARRIER, 31),
+            e(ev::LIST_END, 1, 32),
+        ];
+        let ops = attribute_replay(&v, 0, Detail::Ops);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].patch, 3, "the repeat's end only");
+        assert_eq!(
+            ops[0].unmatched, 2,
+            "the repeat and the end without a begin"
+        );
+        assert!(ops[0].patch <= ops[0].span);
     }
 
     #[test]

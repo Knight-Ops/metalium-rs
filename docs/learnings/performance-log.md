@@ -12,6 +12,8 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [D3b: edge credits at batch 32 and on Qwen3.5-4B, deleted](#d3b-edge-credits-at-batch-32-and-on-qwen35-4b-deleted-2026-11-28-card-0) | 2026-11-28 | fan 8 against off: the 1.7B batch-32 step +1.72 ms (+10%), Qwen3.5-4B decode +0.5%, its prefill -3.3%. Killed on its targets; the knob and `barriers::credit` deleted |
+| [D1: one-tile-row products in streamed blocks](#d1-one-tile-row-products-in-streamed-blocks-2026-11-28-card-0) | 2026-11-28 | one-tile-row products (batched decode) measure blocks `[1, kq, nb]` beside unshared and the pull: the 1.7B batch-32 step 19.01 -> **17.28 ms (-9.1%)**, batch 8 15.67 -> 14.02 (-10.5%), every sequence bit for bit its batch-1 run; batch 1 unchanged by construction. Kept |
 | [D2: the shipped read mode, safe against `fast-reads` against the guard](#d2-the-shipped-read-mode-safe-against-fast-reads-against-the-guard-2026-11-27-card-0) | 2026-11-27 | ABBA (safe, fast, guard, guard, fast, safe) on the 1.7B at batch 1 and 32 and Qwen3.5-4B: `fast-reads` -1.4% on a 32-token 1.7B prefill, -1.3% on the batch-32 step, -0.8% on Qwen's prefill, +0.3% on the 1.7B's batch-1 step; the guard costs nothing measurable. No workload clears 3%: the default stays safe |
 | [A gather row in one small loop](#a-gather-row-in-one-small-loop-2026-11-26-card-0) | 2026-11-26 | B reads a gather row's whole tiles in one out-of-line loop with its endpoints looked up once (`record::Sink::row`, `dm::ReadTable`): a `GATHER` tile read 265.9 -> 214.8 cycles (safe), 246.1 -> 181.6 (`fast-reads`). H1 LoFi 98.0 -> 100.0 TFLOPS, the 512-row gate\|up 83.3 -> 88.7, `[7,8,7]` multicast 80.7 / 86.1 -> 82.7 / 89.4; the 1.7B prefill -1.4% / +0.3% / -1.1% at 32 / 256 / 1,000 tokens, decode flat. Landed |
 | [A gather's tile read taken apart: the expansion, not the checks](#a-gathers-tile-read-taken-apart-the-expansion-not-the-checks-2026-11-26-card-0) | 2026-11-26 | a `GATHER` tile read 246 cycles (`fast-reads`; safe 266): its checks ~17, its NIU issue ~76, the record's expansion ~149; a host-encoded per-tile `READ` 99. Sealing records (W9 P4) would remove only the checks (<1% of a product): bounded out; the expansion is the cost |
@@ -470,6 +472,77 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## D1: one-tile-row products in streamed blocks (2026-11-28, card 0)
+
+The review's D1 ([kernel-ceiling-and-l2-graph.md](../plans/kernel-ceiling-and-l2-graph.md#d1-streamed-k-and-prefetch-for-a-multi-row-a-roadmap-w3-batched-decodemds-deferred-lever)).
+A product with one tile row of `A` and 2-32 live rows (batched decode) shared nothing or pulled `A` from holders.
+Every unit read all of `A`. Its measured choice (`Session::measure_thin`, in the capture) now also times blocks
+`[1, kq, nb]` (`tensor::THIN_BLOCKS`: `kq` 16 / 32 / 64, `nb` 2 / 4). One chunk of `A` then serves `nb` columns, so
+fewer units read it. Each product keeps the fastest, all bit for bit (ADR 0005). Before the build, the bound was
+2.28 ms a batch-32 step.
+
+ABBA, performance contract, safe image, `traced_batched_generation` (`TT_GEN_MODEL=smollm2-1.7b-instruct
+TT_GEN_BATCH=8,32 TT_GEN_PROMPTS=32`, 64 tokens), host-timed medians of 9 after 2 warm-ups. A is the checkout
+without D1 and B the worktree with it, both at `4091d75` + the D3a meter. Runs: A `1795808642`, B `1795812723`,
+B `1795816873`, A `1795820987`; batch 1 (`traced_generation_stream_ceiling`, `TT_GEN_PROMPTS=32`) A `1795825169`,
+B `1795825572`, B `1795841171`, A `1795841561`.
+
+| | A1 | B1 | B2 | A2 | B against A |
+|---|--:|--:|--:|--:|--:|
+| batch 32 decode step, ms | 19.021 | 17.373 | 17.196 | 18.995 | **-1.72 ms (-9.1%)** |
+| batch 32 end to end, tokens/s | 1,465 | 1,583 | 1,596 | 1,473 | +8.2% |
+| batch 8 decode step, ms | 15.858 | 14.322 | 13.718 | 15.472 | **-1.65 ms (-10.5%)** |
+| batch 8 end to end, tokens/s | 486 | 535 | 557 | 497 | +11% |
+| batch 32 prefill one at a time / together, ms | 778.8 / 199.4 | 771.0 / 199.4 | 766.1 / 199.6 | 768.7 / 193.8 | ~0 |
+| batch 1 decode step, ms | 7.819 | 7.861 | 7.804 | 7.780 | +0.4% |
+
+- **The means agree with the medians** (32 / decode tokens/s): batch 32 19.02 / 19.00 -> 17.37 / 17.20 ms, batch 8
+  15.86 / 15.47 -> 14.32 / 13.72. So the medians did not land on different traces' steps (Step(64) and Step(128)
+  share a 32-token prompt's decode).
+- **The measured choices** (B2, the same at both batches): `o` (`[1, 64, 64]` tiles) 51.7 -> 29.0 us at
+  `[1, 32, 2]`; `qkv` (`[1, 64, 192]`) 71.8 -> 49.0 at `[1, 32, 4]`; `down` (`[1, 256, 64]`) 139.0 -> 82.5 at
+  `[1, 32, 2]`; `gate|up` (`[1, 64, 512]`) 142.0 -> 127.9 at `[1, 32, 4]`. The head (`[1, 64, 1536]`) keeps the pull
+  at batch 32 (536.7 us) and is unshared at batch 8, since its blocks lose (703-890 us).
+- **Against the prediction** (written before the run): batch 32 at 17.2-17.9 ms held. Batch 8's -0.3 to -0.8 ms
+  missed by 2x on the good side. The prediction scaled by `A`'s live rows, but `A` is one whole tile row at 8 rows
+  as at 32, so a block saves the same reads.
+- **Batch 1 cannot change.** A `ThinQuestion` needs `m` > 1, and the B runs logged no measurement. +0.4% is inside
+  the 0.5% line. D3b's off arms on the B build (below) agree: 17.16 / 17.13 ms, prefill together 199.4 / 199.6. Batch 32's prefill together at 193.8 ms in A2 is an outlier of the A build
+  itself: A1 gave 199.4 and D2's safe runs 199.6 / 199.4. Those products have more than one tile row, so they never
+  reach the choice.
+- **Gates** (card 0): `step244` (20), `step229` (8), `step277` (6, two wide cases with `K` = 1,024 and `ff` =
+  2,816), `step269` (2), `step12_mnist` single-card (7). Every batched sequence is checked by the bench bit for bit
+  against its batch-1 run.
+
+## D3b: edge credits at batch 32 and on Qwen3.5-4B, deleted (2026-11-28, card 0)
+
+H4's revisit, the review's D3b ([plan](../plans/kernel-ceiling-and-l2-graph.md#d3-the-per-op-floor-roadmap-w9-f16-and-edge-credits-again-h4s-revisit)).
+Kept barriers were lowered to per-producer credits at fan 8 (`TT_EDGE_CREDITS=8`). ABBA off, fan 8, fan 8, off, on the
+D1 build, performance contract, safe image, host-timed medians of 9 after 2 warm-ups. Runs: Qwen3.5-4B
+(`qwen35_traced_generation`, defaults) `1795825995` `1795826751` `1795827649` `1795828536`; the 1.7B at batch 32
+(`traced_batched_generation`, 32-token prompts) `1795829296` `1795832205` `1795835296` `1795838252`.
+
+| ms | off | fan 8 | fan 8 | off | fan 8 against off |
+|---|--:|--:|--:|--:|--:|
+| 1.7B batch 32, decode step (mean, from decode tokens/s) | 17.16 | 18.92 | 18.84 | 17.13 | **+1.72 (+10%)** |
+| Qwen3.5-4B decode step after 32 / 256 | 33.68 / 34.16 | 33.84 / 34.31 | 33.90 / 34.33 | 33.70 / 34.14 | +0.5% / +0.5% |
+| Qwen3.5-4B prefill, 32 / 256 tokens | 395.6 / 3,165 | 382.9 / 3,062 | 382.9 / 3,062 | 396.5 / 3,168 | **-3.3% / -3.3%** |
+| 1.7B batch 32, prefill together | 199.4 | 210.1 | 197.2 | 199.6 | noise |
+
+- **Batch 32's median is not the measure.** A 32-token prompt's 64 steps are half Step(64) and half Step(128).
+  The median lands on either trace (p10 ~17.1, p90 ~18.9 in all four arms), so the row is the mean from decode
+  tokens/s (1,864 / 1,868 off, 1,691 / 1,698 at fan 8). Fan 8 lowered 122 of 272 kept barriers in a Step trace:
+  20,900 credits and 7,700 waits a replay.
+- **Against the prediction** (written before the run): batch 32 within +-0.3 ms and Qwen decode at 0 to -1.0 ms.
+  Both missed on the bad side. The ceiling counted barrier time saved, not what a consumer's waits for eight
+  producers' credits cost.
+- **Qwen's prefill gained 3.3%**: its chunks are thousands of tiny per-token products, where a barrier's skew is most
+  of an op. The owner chose deletion over a prefill-only rule. That rule is the retry condition, only if chunked (WY)
+  prefill is not built (failed-approaches, H4).
+- **Deleted:** the knob, `barriers::credit` and its count, `Capture::insert_entries`, and gate `step265`. The
+  firmware's `CREDIT` / `WAIT_CREDIT` stay for multicast strips, and `channel::Graph::check` stays for
+  `tile_op::channels`.
 
 ## D2: the shipped read mode, safe against `fast-reads` against the guard (2026-11-27, card 0)
 

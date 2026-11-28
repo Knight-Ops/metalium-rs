@@ -377,6 +377,9 @@ step, 24 layers and the head:
   other ops, 1-3 of attention), ~2,500-2,900 tokens/s. The kill (15.4 ms) is unchanged.
 - **A later lever:** a streamed `K` and prefetch for a multi-row `A`, up to ~2.4 ms of a batched step. It is not
   needed for the kill, so it is judged after P1 under the 3% rule.
+  *Judged 2026-11-28 (the review's D1):* one-tile-row blocks in the measured choice, batch 32 19.01 -> 17.28 ms
+  (-9.1%), batch 8 -10.5%, bit for bit ([log](../learnings/performance-log.md#d1-one-tile-row-products-in-streamed-blocks-2026-11-28-card-0)).
+  Prefetch of a block's first `B` chunks is not built.
 
 ### P1: the first measurement, `B` rows through today's ops (2026-11-19, card 0)
 
@@ -755,3 +758,12 @@ rows are the median of two traces' steps (Step(64) and Step(128), half each), so
 order gave 15.70 / 17.06 ms, R1b 15.69 / 17.36 and 15.45 / 16.64, with the same p10 and p90. Batch 1 ABBA within
 0.5% at every prompt (7.85-7.96 / 8.21-8.25 / 8.70-8.74 ms; `1795634623`, `1795636339`, `1795637890`,
 `1795639442`): `G` = 1, so every unit's only job reads the mask, as before.
+
+### P1: the batch-32 step by phase (2026-11-27, card 0)
+
+The first barrier share at batch 32, from the review plan's D3a meter ([kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2-graph.md#d3-the-per-op-floor-roadmap-w9-f16-and-edge-credits-again-h4s-revisit)).
+Performance contract, safe image, 32-token prompts, Step(64), profile `1795795856` (on the card 19.14 ms a profiled
+step; 18.96 unprofiled). The products take **14.04 ms**, other ops 5.35, and barriers **1.46 ms (7.6%)** of the
+step against batch 1's 1.68 of 7.86 (21%). The products' rows grow the step and the barriers do not. Other ops by
+phase: writer wait 1.13 ms, kernels' wait 1.36, barrier 0.62, data 1.39. This profile predates the meter's fix for
+repeated stamps, so its control phases are not quoted. Its barrier, writer and kernel phases were stamped before.

@@ -310,8 +310,14 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   and at their ideal deal; the step's gap is 2.7 ms of small ops and 1.67 ms of barriers, D3's and G2's
   ([log](../learnings/performance-log.md#review-d0-batch-1-decode-at-bfp8-what-binds-now-2026-11-26-card-0)).
 - [ ] **D1, streamed `K` and prefetch for a multi-row `A`** (W3's deferred lever, up to ~2.4 ms of the batch-32 step).
+  2026-11-28: one-tile-row blocks in the measured choice, batch 32 19.01 -> 17.28 ms (-9.1%), batch 8 -10.5%, bit for
+  bit ([log](../learnings/performance-log.md#d1-one-tile-row-products-in-streamed-blocks-2026-11-28-card-0)); batch 1
+  +0.4% (inside 0.5%). Landed. Left open: prefetch of a block's first `B` chunks, a second step, unbounded.
 - [x] **D2, the shipped read mode** (W9), judged on the 1.7B and on Qwen3.5-4B: safe stays (2026-11-27); encoded gather records a bound before any build.
 - [ ] **D3, the per-op floor's control split, and edge credits at batch 32 and on Qwen3.5-4B** (W9 F16; H4's revisit).
+  2026-11-27: split. The mover's control is 5% of a step over five phases, none a 3% lever (F1, F2 backlog; F3, the
+  writer's drain, needs a bound); barriers are 17-21% at batch 1 and on Qwen, 7.6% at batch 32. 2026-11-28: edge
+  credits at fan 8 lost (batch 32 +10%, Qwen decode +0.5%; Qwen prefill -3.3%), deleted. Left open: F3's bound.
 - [ ] **G0, the L2 graph from the plan capture** (off-roadmap scaffolding for W2's L2 boxes; performance-neutral).
 - [ ] **G1, multicast channels and L1-sharded activations between products** (W2's L2 boxes). 2026-11-26: a strip
   in one NC entry built (the multicast +50%, products +0-1%); rows off the gap and W2's (2) bounded out; the `A`
@@ -444,7 +450,7 @@ Not open work. Each has its record and retry condition in [failed-approaches.md]
 - layer sub-traces;
 - the balanced and rate-sized deals;
 - bank-affine placement;
-- edge credits and spatial pipelining at batch 1;
+- edge credits (deleted 2026-11-28: batched decode +10%, Qwen decode +0.5%) and spatial pipelining at batch 1;
 - register epilogues on the 1.7B;
 - `opt-level = 2`;
 - weights resident in L1.

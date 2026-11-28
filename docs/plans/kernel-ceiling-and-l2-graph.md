@@ -225,12 +225,83 @@ products' reads; no product-read hypothesis is opened.
 - Phase D does not close for batch 1 until D0's verdict is recorded.
 
 ### D1. Streamed `K` and prefetch for a multi-row `A` (roadmap W3; batched-decode.md's deferred lever)
-- [ ] `A` packed at `m` <= 32 (one tile row): the conditions in `Session::matmul_dram` (`packs`), the packed-`A`
-  refusal past one row and `stream_k` / prefetch in `tensor.rs`, the idle and busy prefetch in `session.rs`. Each
-  sequence stays bit for bit its batch-1 product.
-- [ ] **Bound first:** `down` at `m` = 32 forced onto the streamed path, eager. *Prediction:* 136.7 -> ~75 us, up to
-  ~2.4 ms of the 18.96 ms batch-32 step. *Kill:* under 3% of that step (0.57 ms), or batch 1 slower by 0.5%.
-- **Gates:** a ttsim gate of the packed multi-row record; `step277_batched_decode`; `step269`.
+**Re-read 2026-11-27, before building.** Packing cannot carry past one row: `matmul::packed_a_pairs` points each
+pair at a packed row, so only `SrcB`'s row 0 is real, and at 17-32 rows `A`'s tile row is already whole tiles (`down`:
+512 KB a unit, over 1 MiB as a packed ring). What D1 needs exists already: `Schedule::BlockStream`, `[mb, kq, nb]`
+blocks, `K` streamed in chunks with its partials in L1 halves and `A` read a chunk at a time, refused only below two
+tile rows (`tensor::block_stream_plan`). With `mb` = 1 it is the tile-row stream. So D1 is that schedule at one tile
+row, chosen by measurement beside today's `Blocks` / `KBlocks` and the pull, and every option is bit for bit.
+- **What the ~2.4 ms is:** P0's products at `m` = 1 against `m` = 32 (6.93 against 9.34 ms), which includes `A` at 32x
+  the bytes. `down` (64 units, unshared) is 140 us, 96 with `A`'s reads skipped, 71.5 at `m` = 1: the structure
+  (partials through GDDR, no prefetch) is at most ~25 us a layer (~0.6 ms a step), and `A`'s reads are ~44 us.
+- [x] **The schedule at one tile row, as a probe** (`BlockStream::Fixed` only; `Auto`'s model was fitted to
+  several rows): `step244`'s `a_thin_product_in_streamed_blocks_keeps_each_row_its_one_row_product` and its ragged
+  twin on ttsim. At 32, 17, 8 and 2 rows, BF16 x BFP8 and FP32 x BF16, `K` whole and blocked, each product is today's
+  bit for bit and each row its one-row (packed, streamed) product bit for bit; a trace replays it. The negative
+  control (chunks accumulated last first) changes it, which also shows the blocked path ran.
+- [x] **Bound first** (`decode_products`, `TT_CONTRACT_ROWS=32`, BF16 x BFP8 HiFi4, `TT_MATMUL_BLOCK=1,kq,nb` over
+  `kq` 16 / 32 / 64 and `nb` 1 / 2 / 4, with and without `A` skipped, and with `A` pulled from 8 holders).
+  - *Prediction, written before the run:* `down` 140 -> 85-100 us: no partials through GDDR, and `nb` = 2 halves
+    `A`'s reads (32 jobs, 16 MB against 34.6). The other products within +-5% (their `K` is whole today; a blocked
+    stream only adds chunk reloads). The step -0.9 to -1.3 ms (5-7% of 18.96).
+  - *Kill:* the bound (the best block per product, summed over a step) under 3% of the step (0.57 ms).
+  - **Result (2026-11-27, card 0, safe image, runs `1795801332`-`1795801564`): clears, 2.28 ms a step (12%).**
+    Each product at 32 rows, today's choice against its best block (us; `A`'s GDDR MB in brackets):
+
+    | product | today | `[1,32,1]` | `[1,32,2]` | `[1,32,4]` | `[1,16,2]` | `[1,64,2]` | best | saved |
+    |---|--:|--:|--:|--:|--:|--:|---|--:|
+    | `qkv` | 69.2 (4.3, pulled) | 92.8 | 61.5 | **49.2** (6.5) | 62.4 | 64.1 | `[1,32,4]`, 48 units | 20.0 |
+    | `o` | 34.4 (8.7) | 29.2 | **23.8** (4.3) | 29.1 | 28.6 | 23.9 | `[1,32,2]`, 32 units | 10.6 |
+    | `gate\|up` | 134.2 (4.3, pulled) | 249.6 | 166.6 | **127.7** (17.3) | 168.6 | 177.7 | `[1,32,4]` | 6.5 |
+    | `down` | 140.8 (34.6) | 121.8 | **83.0** (17.3) | 91.9 | 103.7 | 84.9 | `[1,32,2]`, 32 units | 57.8 |
+    | `head` | **312.9** (13.0, pulled) | 745.4 | 495.7 | 373.4 | 503.6 | 529.3 | today's | 0 |
+
+    94.9 us a layer, 2.28 ms over 24 layers. The prediction had the mechanism half right: `down` 140.8 -> 83.0 is
+    inside 85-100's reach, but the other products were not flat. `nb` >= 2 is what wins: one `A` chunk read serves
+    `nb` columns, which halves or quarters `A`'s bytes **and** the units reading it, and `qkv` at `[1,32,4]` beats
+    today's pull. `nb` = 1 (the partials kept in L1, `A` unshared) loses everywhere but `down` and `o`, so the
+    partials' GDDR round trip was not the loss. Pulling `A` into a block (`pull:8`) gains nothing (`down` 133 us):
+    the pull is a separate choice. Isolated products, `A`'s reads in the span: the step will keep less, since a
+    replay already overlaps some of `A`'s reads.
+- [x] If it clears (it did): the one-tile-row blocks join the measured choice (`Session::measure_thin` and `BlockQuestion`
+  at `mt` = 1), weighed against the pull; prefetch of a streamed block's first `B` chunks is a second step, bounded
+  apart. Batch 1 is untouched (a packed `A` never reaches the blocked path); the 0.5% rule is checked anyway.
+  - *Built:* `tensor::ThinChoice` (`Pull(holders)` or `Block([1, kq, nb])`) is a `ThinQuestion`'s measured choice;
+    `measure_thin` times unshared, pull:8/16/32 and each of `THIN_BLOCKS` (`kq` 16/32/64 x `nb` 2/4) that fits; a
+    product measured to a block plans `BlockStream::Fixed` with `A` unshared. Only in a capture, as today's measured
+    choices; eager products and ttsim unchanged.
+  - *Prediction, written before the ABBA (A today, B with the blocks; batch 8 and 32, 32-token prompts, card 0):* the
+    batch-32 step 18.96 -> 17.2-17.9 ms (-1.0 to -1.8 ms, 5-9%): the bound's 2.28 ms less what a replay already
+    overlaps of `A`'s reads. Batch 8 -0.3 to -0.8 ms (`A`'s live rows are a quarter of the bytes). Batch 1 within
+    0.5% (no `ThinQuestion` at one row). Every sequence bit for bit its batch-1 run's, as the bench checks.
+  - *Keep:* batch 32 at least 3% faster, nothing slower by more than 0.5%. *Kill:* otherwise; `ThinChoice::Block`,
+    `THIN_BLOCKS` and the `Fixed` one-row opening go, with a failed-approaches row.
+  - *Gates* (card 0, the worktree build, 2026-11-27): `step244` 20 of 20 (the two streamed-block cases among
+    them), `step229` 8 of 8, `step277` 6 of 6 (the two wide cases, `K` = 1,024 and `ff` = 2,816, among them),
+    `step269` 2 of 2, `step12_mnist`'s single-card tests 7 of 7; `cargo xtask conformance --release` 3,025 run, 0
+    unexpected (the choice is a capture's, so eager Burn products never reach it).
+  - *ABBA* (2026-11-27/28, card 0, performance contract, safe image, 32-token prompts, 64 tokens; A `1795808642`,
+    B `1795812723`, B `1795816873`, A `1795820987`; batch 1 A `1795825169`, B `1795825572`, B `1795841171`, A
+    `1795841561`), decode step, ms:
+
+    | | A1 | B1 | B2 | A2 | B against A |
+    |---|--:|--:|--:|--:|--:|
+    | batch 32 | 19.021 | 17.373 | 17.196 | 18.995 | **-1.72 ms (-9.1%)** |
+    | batch 8 | 15.858 | 14.322 | 13.718 | 15.472 | **-1.65 ms (-10.5%)** |
+    | batch 1 | 7.819 | 7.861 | 7.804 | 7.780 | +0.4% |
+
+    Batch 32 lands in the prediction (17.2-17.9). Batch 8 beat its prediction by 2x. The prediction scaled the gain
+    by `A`'s live rows, but `A` is a whole tile row at 8 rows too, so each product's block saves at batch 8 what it
+    saves at 32. The measured choices are the same at both batches: `o` and `down` `[1, 32, 2]`, `qkv` and `gate|up`
+    `[1, 32, 4]`, the head the pull at batch 32 and unshared at batch 8. End to end, batch 32 went
+    1,465 / 1,473 -> 1,583 / 1,596 tokens/s and batch 8 486 / 497 -> 535 / 557. Prefill one at a time is unchanged.
+    Batch 32's prefill together reads 199.4 / 199.4 / 199.6 / 193.8 (A1 B1 B2 A2). Its products have more than one
+    tile row, so they never reach the new choice, and the A build alone spans 3%. Batch 1 cannot change: a
+    `ThinQuestion` needs `m` > 1, and its B runs logged no measurement; +0.4% is inside the 0.5% line. D3b's two
+    off arms, on the B build, agree: batch 32 17.16 / 17.13 ms, prefill together 199.4 / 199.6. **Kept: landed
+    2026-11-28.** Prefetch of a streamed block's first `B` chunks is not built (a second step, unbounded).
+- **Gates:** the ttsim gates above, on card 0 too; `step277_batched_decode` with a `K` >= 1,024 case;
+  `step229`; `step269`; `step12_mnist`; `cargo xtask conformance --release`.
 
 ### D2. The shipped read mode (roadmap W9)
 - [x] ABBA on card 0 under today's contract: safe, `fast-reads`, `fast-reads` + `encoded-guard`; the 1.7B at batch 1
@@ -264,10 +335,89 @@ products' reads; no product-read hypothesis is opened.
 - **Gates:** `step172_encoded_reads` and `step173_mover_differential` in both modes.
 
 ### D3. The per-op floor (roadmap W9, F16) and edge credits again (H4's revisit)
-- [ ] The profile mode splits a traced op's ~3.5 us of control: descriptor pokes, the `PAIR_CALL` launch, credits,
-  the finish.
-- [ ] `TT_EDGE_CREDITS` (`barriers::credit`) at batch 32 and on Qwen3.5-4B decode (945 non-product ops, 22.3 ms), a new
+- [x] The profile mode splits a traced op's control (2026-11-27, card 0, performance contract, safe image, Pipeline
+  detail; 1.7B batch 1 Step(64) `1795805153`, Qwen3.5-4B Step(512) `1795806049`, 685 of its 1,080 ops covered).
+  The firmware stamps the pair start, the chunk patch and the read-ahead issue (`profile` images only), `POKE_RUN`
+  is stamped, and `summary.md` has a "per-op floor" table. The timestamper repeats or loses stamps written back to back.
+  The host now replaces a begin of a kind still open and counts what it drops: 755 stamps a batch-1 replay and 2,016
+  a Qwen replay. So each control phase below is a lower bound; a dropped stamp's time falls into `data`. One replay,
+  unit 0's clock, products and other ops together, ms:
+
+  | phase | 1.7B batch 1 | % of 7.86 | Qwen Step(512) | % of 21.38 | the median other op, batch 1, us |
+  |---|--:|--:|--:|--:|--:|
+  | descriptors (`POKE`, `POKE_RUN`) | 0.05 | 0.6 | 0.07 | 0.3 | 0.00 |
+  | launch (`LAUNCH`, `KERNEL`) | 0.15 | 1.9 | 0.31 | 1.5 | 0.34 |
+  | pair start | 0.06 | 0.7 | 0.16 | 0.8 | 0.15 |
+  | chunk patch | 0.09 | 1.1 | 0.30 | 1.4 | 0.22 |
+  | trace fetch | 0.10 | 1.2 | 0.24 | 1.1 | 0.15 |
+  | **the mover's control, these five** | **0.43** | **5.5** | **1.09** | **5.1** | **0.86** |
+  | read ahead issued | 0.26 | 3.3 | 0.86 | 4.0 | 0.75 |
+  | writer wait | 0.39 | 5.0 | 1.01 | 4.7 | 2.18 |
+  | stream credits (`CB`) | 1.23 | 15.6 | 2.38 | 11.1 | 1.92 |
+  | kernels' wait | 0.73 | 9.3 | 1.57 | 7.4 | 1.82 |
+  | barrier | 1.68 | 21.4 | 3.61 | 16.9 | 2.35 |
+  | data | 3.06 | 38.9 | 10.71 | 50.1 | 6.94 |
+
+  **Verdict:** the "~3.5 us of control" a small op is 0.86 us of the mover's control plus 0.75 of read-ahead issue.
+  The rest of a median op's 17.5 us is waiting: on the writer, the kernels and the barrier. The mover's control is
+  5% of either step, spread over five phases of 0.6-1.9% each. No one lever reaches 3%. The floor is the barriers
+  (17-21%: D3b below, G2) and the kernels' wait (7-9%: fusion, roadmap W2). The hypotheses, none built:
+  - **F1, the mover's control in one pass** (pair start folded into the previous op's finish, chunks patched at
+    capture as P4's sealed records, one launch an op). *Prediction:* at most half of the five: batch 1 -0.2 ms
+    (2.7%), Qwen decode ~-0.85 ms of 34.1 (2.5%, the five scaled from 685 to 1,080 ops). *Under 3% on both:
+    backlog* (roadmap W9/F16). Retry if a profile shows the five over 6% of a step.
+  - **F2, read ahead issued in slices** between the op's own reads, not before them. *Ceiling:* the whole phase,
+    3.3% / 4.0%, and only if the reads it issues cost nothing. They do not: they are the prefetch that hides the
+    next products' weights. *Prediction:* under 1.5%: *backlog.*
+  - **F3, the writer's drain off the critical path** (an op finishes when its reader and kernels are done; the
+    next op's barrier waits for the writes only where it reads them). *Ceiling:* the writer wait of ops whose next op
+    on that unit reads none of their output. That needs a bound from `skew.tsv` and the residency graph before any
+    prediction. The whole phase is 5.0% / 4.7% (batch 32: 1.13 ms of other ops, 5.9%, `1795795856`).
+    *Box:* [ ] the bound; built only if it is >= 3% of a step.
+- [x] `TT_EDGE_CREDITS` (`barriers::credit`) at batch 32 and on Qwen3.5-4B decode (945 non-product ops, 22.3 ms), a new
   hypothesis with its prediction. If it loses, the knob goes.
+  - *Count first* (`TT_EDGE_CREDITS_COUNT=1,2,4,8`: `barriers::lowered_at`, the choice alone, the capture unchanged;
+    runs `1795801609`, `1795802385`, card 0). Barriers a fan would lower, of those kept, a decode step's capture:
+
+    | capture | kept | fan 1 | fan 2 | fan 4 | fan 8 |
+    |---|--:|--:|--:|--:|--:|
+    | 1.7B batch 32, `Step` (380 ops) | 272 | 25-48 | 25-48 | 26-49 | 51-122 |
+    | Qwen3.5-4B decode, `Step` (1,805 ops) | 1,081 | 57-81 | 112-136 | 402-449 | 548-595 |
+
+    At batch 32 up to fan 4 lowers what batch 1 lowered (48 of 272, which measured +0.03/+0.06 ms): a batched step's
+    products have the same producers a consumer, so the extra rows do not thin the graph. Fan 8 lowers up to 45%.
+  - *Prediction, written before the ABBA:* the ceiling is the lowered share of the step's barrier time, taken whole
+    (an upper bound: a credit still waits for its own producers, and batch 1's lowered barriers saved nothing).
+    Batch 32: 45% of 1.46 ms = 0.66 ms (profile `1795795856`), just over the 0.57 ms line. Qwen decode: 53% of ~5.7 ms
+    (3.64 ms over 685 of 1,080 ops covered, `1795800039`) = ~3.0 ms, over the 1.0 ms line. Neither is killed by its
+    ceiling, so both get an ABBA at fan 8. Expected: batch 32 within +-0.3 ms (the same barriers as batch 1 up to fan
+    4; fan 8's extra ones sit between products whose waits are their own producers'); Qwen decode 0 to -1.0 ms (fan 4
+    measured unchanged on 2026-10-31; fan 8 lowers a third more). Under 3% on both -> the knob goes (plan D3b step 5).
+  - *ABBA* (2026-11-28, card 0, the D1 build, performance contract, safe image; off, fan 8, fan 8, off).
+    `qwen35_traced_generation` (defaults) `1795825995`, `1795826751`, `1795827649`, `1795828536`;
+    `traced_batched_generation` (batch 32, 32-token prompts) `1795829296`, `1795832205`, `1795835296`, `1795838252`.
+    Medians of each run, ms:
+
+    | | off | fan 8 | fan 8 | off | fan 8 against off |
+    |---|--:|--:|--:|--:|--:|
+    | 1.7B batch 32, decode step (the mean from decode tokens/s) | 17.16 | 18.92 | 18.84 | 17.13 | **+1.72 ms (+10%)** |
+    | Qwen3.5-4B decode step after 32 / 256 | 33.68 / 34.16 | 33.84 / 34.31 | 33.90 / 34.33 | 33.70 / 34.14 | **+0.5% / +0.5%** |
+    | Qwen3.5-4B prefill, 32 / 256 tokens | 395.6 / 3,165 | 382.9 / 3,062 | 382.9 / 3,062 | 396.5 / 3,168 | -3.3% / -3.3% |
+    | 1.7B batch 32 prefill together | 199.4 | 210.1 | 197.2 | 199.6 | noise |
+
+    At batch 32 the step's median sits where its two traces' steps meet (p10 ~17.1, p90 ~18.9 in every arm). The
+    median moved from one to the other, so the row is the mean, 32 / decode tokens/s (1,864 / 1,868 off,
+    1,691 / 1,698 at fan 8). Fan 8 lowered 122 of 272 kept barriers in a Step trace: 20,900 credits and 7,700
+    waits a replay.
+  - **Verdict: killed** on its targets. Both predictions missed on the bad side: batch 32 was expected within
+    +-0.3 ms and Qwen decode at 0 to -1.0 ms. The ceiling counted the barrier time saved and not the credits' own
+    cost. At batch 32 a consumer's waits for up to eight producers' credits cost more than the barrier did. Qwen's
+    prefill gained 3.3%: thousands of tiny per-token products a chunk, where a barrier's skew is most of an op. The
+    owner chose deletion over a prefill-only rule (2026-11-28). Deleted: `TT_EDGE_CREDITS`, `set_edge_credits` /
+    `last_edge_credits`, `barriers::credit`, `Credited`, `EDGE_WORDS`, `lowered_at`, the two mutation probes,
+    `lowered_barriers`, `Capture::insert_entries`, `step265` and its SMOKE entry. `channel::Graph::check` stays
+    (`tile_op::channels` checks every op's channels with it). So do the firmware's `CREDIT` and `WAIT_CREDIT`
+    (multicast strips). Failed-approaches' H4 row holds the retry condition.
 
 ## Phase G: the L2 graph (#1, #6)
 

@@ -432,6 +432,14 @@ Detail: [batched-decode.md](../plans/batched-decode.md).
   with `G` (`attention::job_units`, shared with the session's round robin). The meter (`pipeline_meter::ranked_units`,
   `skew.tsv` by channel) found the readers' 1.47x spread by grid row, not channel. A refused capture's retry no
   longer inherits the refused capture's failures. Gate `step209`'s `a_unit_s_later_jobs_reuse_its_mask`.
+- **D1, one-tile-row products in streamed blocks** (2026-11-28, card 0, `1795812723` / `1795816873` against
+  `1795808642` / `1795820987`,
+  [log](../learnings/performance-log.md#d1-one-tile-row-products-in-streamed-blocks-2026-11-28-card-0)): the
+  1.7B's batch-32 step 19.01 -> **17.28 ms, 1,842-1,861 tokens/s** (1.43x tt-metal's 1,289), batch 8 15.67 -> 14.02
+  ms (-10.5%), each sequence bit for bit its batch-1 run. A product with one tile row of `A` and 2-32 live rows
+  measures blocks `[1, kq, nb]` (`tensor::THIN_BLOCKS`, `tensor::ThinChoice`) beside unshared and the pull, so one
+  chunk of `A` serves `nb` columns; `down` 139 -> 82.5 us, `o` 52 -> 29. Gates `step244` (streamed-block cases),
+  `step277` (a wide Llama, `K` = 1,024).
 
 ## Prefill and long context
 

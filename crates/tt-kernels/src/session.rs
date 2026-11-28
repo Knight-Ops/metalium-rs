@@ -865,11 +865,6 @@ pub struct Session<T: Transport> {
     barrier_prune: bool,
     /// What the last capture's pruning did ([`Session::last_barrier_prune`]).
     last_prune: Option<Result<crate::barriers::Pruned, String>>,
-    /// [`Session::set_edge_credits`]: the most producers a consumer of a lowered barrier waits for,
-    /// and consumers a producer credits; `None` off.
-    edge_credits: Option<usize>,
-    /// What the last capture's edge credits did ([`Session::last_edge_credits`]).
-    last_credits: Option<Result<crate::barriers::Credited, String>>,
     /// [`Session::set_follow_runs`].
     follow_runs: bool,
     /// The last element-wise op's output in a capture, its tiles and the units its runs went to:
@@ -2668,9 +2663,10 @@ fn execution_groups(steps: Vec<Step>, cache: u64) -> Vec<Item> {
 /// [`crate::profile_mode::Detail::Ops`], `Full` and `Pipeline`: three a stamped entry (its begin and end and a
 /// `KICK` or `ROLES_DONE` inside), and for a `PAIR_CALL`, its reader section's entries (B runs them;
 /// NC, which runs the writer's, does not stamp). B also stamps each fetch of a chunk of the stream
-/// or of a reader section, its wait for its writer and each prefetch `WAIT`
-/// (`tt_isa::dm::trace_mode::FETCH`, `WRITER_WAIT`, `PREFETCH_WAIT`): two events each, and `range`
-/// may touch one chunk more than it fills. A prefetch `GATHER` adds its two `READ_BYTES` marks
+/// or of a reader section and the chunk's patch, an outer chunk's read ahead, a pair's start, its
+/// read ahead and its wait for its writer, and each prefetch `WAIT`
+/// (`tt_isa::dm::trace_mode::FETCH`, `PATCH`, `READ_AHEAD`, `PAIR_START`, `WRITER_WAIT`,
+/// `PREFETCH_WAIT`): two events each, and `range` may touch one chunk more than it fills. A prefetch `GATHER` adds its two `READ_BYTES` marks
 /// (`crate::profile_mode::PREFETCH_MARKS`), here though the second may fall under a later op.
 /// `Pipeline` stamps as `Ops` does and one base after a kernel
 /// ([`crate::profile_mode::ProfileOptions::stamps`]), and logs its batch tables in B's batch log:
@@ -2762,16 +2758,19 @@ fn op_stamps(uc: &trace::UnitCapture, range: core::ops::Range<usize>) -> [u32; 3
         }
     };
     let chunks = |n: usize| 2 * n.div_ceil(tt_isa::dm::TRACE_CHUNK_ENTRIES as usize) as u32;
-    let fetches = chunks(range.len()) + 2;
+    // A stream chunk's fetch, patch and read ahead.
+    let fetches = 3 * (chunks(range.len()) + 2);
     let mut waits = 0;
     let mut i = range.start;
     while i < range.end.min(uc.stream.len()) {
         let head = uc.stream[i][0];
         if head == tt_isa::dm::op::PAIR_CALL {
-            waits += 2;
+            // Its start, its read ahead and its wait for its writer.
+            waits += 6;
             if let Some(k) = uc.pair_calls.iter().position(|&at| at == i) {
                 if let Some(reader) = uc.pending_sections.get(2 * k) {
-                    waits += chunks(reader.len());
+                    // Each reader chunk's fetch and patch.
+                    waits += 2 * chunks(reader.len());
                     add(reader);
                 }
                 if let Some(writer) = uc.pending_sections.get(2 * k + 1) {
@@ -3008,12 +3007,6 @@ impl<T: Transport> Session<T> {
             // `TT_BARRIER_PRUNE=0`: a capture keeps every barrier.
             barrier_prune: std::env::var("TT_BARRIER_PRUNE").map_or(true, |v| v != "0"),
             last_prune: None,
-            // `TT_EDGE_CREDITS=<fan>` turns it on (`docs/completed-plans/dataflow-compiler.md` F4a.1).
-            edge_credits: std::env::var("TT_EDGE_CREDITS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .filter(|&f: &usize| f > 0),
-            last_credits: None,
             // `TT_FOLLOW_RUNS=1`: an element-wise op follows its operand's runs.
             follow_runs: std::env::var("TT_FOLLOW_RUNS").is_ok_and(|v| v == "1"),
             last_runs: None,
@@ -5177,25 +5170,6 @@ impl<T: Transport> Session<T> {
         self.last_prune.clone()
     }
 
-    /// Lower a capture's kept barriers to per-edge credits where a channel expresses them (off by
-    /// default; `TT_EDGE_CREDITS=<fan>` at open; `docs/completed-plans/dataflow-compiler.md` F4a.1, H4): a
-    /// barrier whose next run's units each wait for at most `fan` producers, each crediting at most
-    /// `fan` units ([`crate::barriers::credit`]). `None` keeps every barrier the data needs. Only
-    /// where barriers are pruned ([`Session::set_barrier_prune`]); the capture's own run keeps them.
-    /// Not faster at fan 4 (a 1.7B step's 48 product -> residual-add barriers, a credit a unit):
-    /// 10.98 / 12.14 -> 11.03 / 12.20 ms at 32 / 256 tokens on card 1 (ABBA `1793347800`-
-    /// `1793349018`); a product's consumers wait for its slowest unit either way.
-    pub fn set_edge_credits(&mut self, fan: Option<usize>) {
-        self.edge_credits = fan.filter(|&f| f > 0);
-    }
-
-    /// What the last capture's edge credits did: `None` off or where nothing was pruned, `Err`
-    /// where a check refused them (the trace then keeps its barriers).
-    #[doc(hidden)]
-    pub fn last_edge_credits(&self) -> Option<Result<crate::barriers::Credited, String>> {
-        self.last_credits.clone()
-    }
-
     /// Wait at a barrier for unit 0's release rather than by polling its counter (on by
     /// default; `dm::op::BARRIER` word 6): unit 0 waits on the counter in its own L1, then
     /// multicasts each target it arrives at to every other unit's `dm::BARRIER_RELEASE`, and each
@@ -6864,19 +6838,8 @@ impl<T: Transport> Session<T> {
         let barriers = (prune || crate::barriers::probe_dir().is_some())
             .then(|| crate::barriers::analyse(&capture, &coords));
         self.last_prune = None;
-        self.last_credits = None;
         if let (true, Some(a)) = (prune, &barriers) {
-            let mut keep = crate::barriers::keep_from(a);
-            // Kept barriers lowered to credits where they gain (F4a.1): checked before the
-            // capture changes, and on a refusal the barriers stay.
-            if let Some(fan) = self.edge_credits {
-                let mut lowered = keep.clone();
-                let credited = crate::barriers::credit(&mut capture, a, &mut lowered, &coords, fan);
-                if credited.is_ok() {
-                    keep = lowered;
-                }
-                self.last_credits = Some(credited);
-            }
+            let keep = crate::barriers::keep_from(a);
             if keep.iter().any(|&k| !k) {
                 self.last_prune = Some(crate::barriers::prune(&mut capture, &keep));
             }
@@ -10466,8 +10429,9 @@ impl<T: Transport> Session<T> {
     }
 
     /// Under [`tensor::BlockStream::Measured`] and [`tensor::Reuse::Auto`], time a one-tile-row
-    /// product of several rows ([`tensor::ThinQuestion`], W3's batched decode) unshared and with
-    /// `A` pulled from each of [`tensor::THIN_PULL_HOLDERS`] holders a group, the first time it is
+    /// product of several rows ([`tensor::ThinQuestion`], W3's batched decode) unshared, with
+    /// `A` pulled from each of [`tensor::THIN_PULL_HOLDERS`] holders a group, and with `K`
+    /// streamed in each of [`tensor::THIN_BLOCKS`] that fits (review D1), the first time it is
     /// planned, in [`MEASURE_ROUNDS`] interleaved rounds, and keep the least median for the
     /// process ([`tensor::thin_measured_choice`]). In a capture only, as
     /// [`Session::measure_product`]; not on ttsim. A measurement that fails keeps it unshared.
@@ -10493,20 +10457,45 @@ impl<T: Transport> Session<T> {
         {
             return;
         }
-        let candidates: Vec<Option<usize>> = std::iter::once(None)
+        // Unshared, `A` pulled, and `K` streamed in one-tile-row blocks where one fits (review
+        // D1): a block that does not would time the unshared product again.
+        let fits = |block: [usize; 3]| {
+            tensor::block_stream_choice(
+                tensor::BlockStream::Fixed(block),
+                q.tiles,
+                units,
+                f64::INFINITY,
+                route,
+                fidelity,
+            )
+            .is_some()
+        };
+        let candidates: Vec<Option<tensor::ThinChoice>> = std::iter::once(None)
             .chain(
                 tensor::THIN_PULL_HOLDERS
                     .iter()
                     .filter(|&&h| h < units)
-                    .map(|&h| Some(h)),
+                    .map(|&h| Some(tensor::ThinChoice::Pull(h))),
+            )
+            .chain(
+                tensor::THIN_BLOCKS
+                    .iter()
+                    .filter(|&&b| fits(b))
+                    .map(|&b| Some(tensor::ThinChoice::Block(b))),
             )
             .collect();
-        let reuse_of = |h: Option<usize>| match h {
-            None => tensor::Reuse::Off,
-            Some(holders) => tensor::Reuse::Pull {
-                holders,
-                b_holders: None,
-            },
+        let mode_of = |c: Option<tensor::ThinChoice>| match c {
+            None => (tensor::BlockStream::Off, tensor::Reuse::Off),
+            Some(tensor::ThinChoice::Pull(holders)) => (
+                tensor::BlockStream::Off,
+                tensor::Reuse::Pull {
+                    holders,
+                    b_holders: None,
+                },
+            ),
+            Some(tensor::ThinChoice::Block(block)) => {
+                (tensor::BlockStream::Fixed(block), tensor::Reuse::Off)
+            }
         };
         let timed = self.paused(|s| {
             s.unprofiled(|s| {
@@ -10525,30 +10514,23 @@ impl<T: Transport> Session<T> {
                     }
                 };
                 // Each candidate's times; a candidate that does not capture is left out.
-                let mut times: Vec<(Option<usize>, Vec<f64>)> =
+                let mut times: Vec<(Option<tensor::ThinChoice>, Vec<f64>)> =
                     candidates.iter().map(|&c| (c, Vec::new())).collect();
                 for _ in 0..MEASURE_ROUNDS {
                     for (c, us) in &mut times {
-                        let t = s.time_candidate(
-                            a,
-                            b,
-                            route,
-                            fidelity,
-                            budget,
-                            tensor::BlockStream::Off,
-                            reuse_of(*c),
-                            copies,
-                        )?;
+                        let (block, reuse) = mode_of(*c);
+                        let t =
+                            s.time_candidate(a, b, route, fidelity, budget, block, reuse, copies)?;
                         if s.recoveries != recoveries {
                             return Err(TensorError::Shape(format!(
-                                "{c:?} holders: a tile was reset ({t:?})"
+                                "{c:?}: a tile was reset ({t:?})"
                             )));
                         }
                         match t {
                             Ok(t) => us.push(t),
                             Err(cause) => eprintln!(
                                 "TT_MATMUL_BLOCK=measured: one-tile-row {:?} on {units} units: \
-                                 {c:?} holders did not capture, skipped: {cause}",
+                                 {c:?} did not capture, skipped: {cause}",
                                 q.tiles
                             ),
                         }
@@ -10559,7 +10541,7 @@ impl<T: Transport> Session<T> {
                     v.sort_by(f64::total_cmp);
                     v[v.len() / 2]
                 };
-                let timed: Vec<(Option<usize>, f64)> = times
+                let timed: tensor::ThinTrials = times
                     .iter()
                     .filter(|(_, us)| !us.is_empty())
                     .map(|(c, us)| (*c, median(us)))

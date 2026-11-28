@@ -104,6 +104,19 @@ pub mod trace_mode {
     /// land. `OPS` stamps no `WAIT` as itself, so there the stamp is the prefetch's; `FULL` stamps
     /// every `WAIT`, and the host counts those as data.
     pub const PREFETCH_WAIT: u32 = super::op::WAIT;
+    /// What B stamps, in `OPS` mode, as an entry headed by `PAIR_CALL` with argument 1
+    /// ([`super::entry_arg`]) around a pair's start: its checks of NC's state, the pair's
+    /// dataflow initialized, and the writer section posted to NC. [`WRITER_WAIT`] is the same op
+    /// with argument 0; no `PAIR_CALL` entry is stamped as itself.
+    pub const PAIR_START: u32 = super::op::PAIR_CALL | 1 << 8;
+    /// What B stamps, in `OPS` mode, as an entry headed by `CALL` with argument 1 around a trace
+    /// chunk's patch pass once it has landed (a replay's generation and barrier bases added),
+    /// and the chunk's progress word. [`FETCH`] is the same op with argument 0.
+    pub const PATCH: u32 = super::op::CALL | 1 << 8;
+    /// What B stamps, in `OPS` mode, as an entry headed by `CALL` with argument 2 around issuing
+    /// the next pair's first reader chunk ahead of it (the mover's `fetch_ahead`): after an outer
+    /// chunk's patch, and after a pair's reader section, before its wait for its writer.
+    pub const READ_AHEAD: u32 = super::op::CALL | 2 << 8;
 
     /// The bits of [`super::TRACE`] that hold the mode (`FULL`, `LISTS`, `OPS`); the bits above
     /// are flags, read by B alone.
@@ -128,6 +141,7 @@ pub mod trace_mode {
                 | super::op::KERNEL
                 | super::op::CB
                 | super::op::POKE
+                | super::record::POKE_RUN
         )
     }
 

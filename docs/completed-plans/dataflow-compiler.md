@@ -531,7 +531,8 @@ If the bound fires the kill, H4 is refuted, the three schedules below stay opt-i
   barrier is the cheaper lowering of an all-to-all edge (design reference §7). Stored streams only, as `prune`.
   - [x] **Built, opt-in, not faster** (2026-10-30, card 1, lane A2;
     [log](../learnings/performance-log.md#f4a1-f4a3-the-idle-lists-pumped-edge-credits-and-the-three-schedules-2026-10-30-card-1)).
-    - `barriers::credit` (`Session::set_edge_credits`, `TT_EDGE_CREDITS=<fan>`), at the prune point: a kept barrier whose
+    - (Deleted 2026-11-28 after H4's revisit: [failed-approaches](../learnings/failed-approaches.md), H4.)
+      `barriers::credit` (`Session::set_edge_credits`, `TT_EDGE_CREDITS=<fan>`), at the prune point: a kept barrier whose
       next run's units each depend on at most `fan` producers, each crediting at most `fan`, becomes credits. A producer
       `op::CREDIT`s each consumer's op-level word (`tt_isa::dm::credit_word` 6 and 7, past `tile_op::reuse`'s six) where
       its arrival was; a consumer `op::WAIT_CREDIT`s for its count before its first op of the run, then credits its word

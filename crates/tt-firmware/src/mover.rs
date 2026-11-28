@@ -2037,6 +2037,11 @@ fn pair_call(
     _capacity: u16,
     generation_base: u32,
 ) -> Result<(), u32> {
+    use tt_isa::mailbox::trace as ev;
+    // The pair's start, stamped as `PAIR_START`; a start that fails leaves its stamp open, which
+    // the host drops with the op. Without `STAMPS` nothing is read for it.
+    let stamped = STAMPS && stamps_waits();
+    trace(stamped, ev::ENTRY_BEGIN, dm::trace_mode::PAIR_START);
     let sequence = begin_pair()?;
     let peer = dm::Mover::NC;
     wr(peer.at(dm::OP), op::CALL);
@@ -2046,6 +2051,7 @@ fn pair_call(
     publish();
     wr(peer.at(dm::SEQ), sequence);
     publish();
+    trace(stamped, ev::ENTRY_END, dm::trace_mode::PAIR_START);
     let result = call(
         me,
         usable,
@@ -2057,7 +2063,10 @@ fn pair_call(
     );
     // The next pair's first reader chunk, read while B waits for this one's writer.
     if result.is_ok() {
+        let stamped = STAMPS && stamps_waits();
+        trace(stamped, ev::ENTRY_BEGIN, dm::trace_mode::READ_AHEAD);
         fetch_ahead(me, usable, Some(reader[1]));
+        trace(stamped, ev::ENTRY_END, dm::trace_mode::READ_AHEAD);
     }
     finish_pair(sequence, result)
 }
@@ -2425,6 +2434,7 @@ fn call_chunks(
         trace(stamped, ev::ENTRY_END, dm::trace_mode::FETCH);
         // The chunk is in L1, written by the NoC past the L0 cache.
         publish();
+        trace(stamped, ev::ENTRY_BEGIN, dm::trace_mode::PATCH);
         let mut i = 0u32;
         while i < n {
             let a = chunk + i as u64 * dm::ENTRY_BYTES;
@@ -2444,11 +2454,14 @@ fn call_chunks(
             return Err(dm::error::LENGTH);
         }
         publish();
+        trace(stamped, ev::ENTRY_END, dm::trace_mode::PATCH);
         // An outer chunk: its first pair's first reader chunk read ahead now.
         let outer = !IS_NC && !unsafe { PAIR_ACTIVE };
         if outer {
             unsafe { OUTER = Some((chunk, n)) };
+            trace(stamped, ev::ENTRY_BEGIN, dm::trace_mode::READ_AHEAD);
             fetch_ahead(me, usable, None);
+            trace(stamped, ev::ENTRY_END, dm::trace_mode::READ_AHEAD);
         }
         let previous = unsafe { CALL_BASE };
         unsafe {

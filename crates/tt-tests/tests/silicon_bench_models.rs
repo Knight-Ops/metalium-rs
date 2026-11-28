@@ -1120,10 +1120,10 @@ fn traced_batched_generation() {
                 Stats::of([ms(t0.elapsed())]),
             );
             // What each one-tile-row product's measurement chose (`A` pulled from how many
-            // holders, or unshared), with every candidate's time.
+            // holders, `K` streamed in which block, or unshared), with every candidate's time.
             for (q, choice, timed) in tt_kernels::tensor::thin_measured() {
                 println!(
-                    "MEASURE one-tile-row product m={} {:?} on {} units: holders {choice:?} of {}",
+                    "MEASURE one-tile-row product m={} {:?} on {} units: {choice:?} of {}",
                     q.m,
                     q.tiles,
                     q.units,

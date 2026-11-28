@@ -185,9 +185,35 @@ fn a_long_trace_is_covered_window_by_window() {
                 assert!(sum(|m| m.fetch) > 0, "the replay's fetches are stamped");
                 assert!(sum(|m| m.writer) > 0, "B's waits for NC are stamped");
                 assert_eq!(sum(|m| m.prefetch), 0, "a plain `WAIT` is no prefetch's");
+                // The per-op floor: a pair's start, a chunk's patch and the reads issued ahead
+                // are stamped apart from the data, and `control` is its three parts.
+                eprintln!(
+                    "pair start {} patch {} read ahead {} poke {} launch {} cb {} cycles",
+                    sum(|m| m.pair_start),
+                    sum(|m| m.patch),
+                    sum(|m| m.read_ahead),
+                    sum(|m| m.poke),
+                    sum(|m| m.launch),
+                    sum(|m| m.cb)
+                );
+                assert!(sum(|m| m.pair_start) > 0, "a pair's start is stamped");
+                assert!(sum(|m| m.patch) > 0, "a chunk's patch is stamped");
+                assert!(sum(|m| m.read_ahead) > 0, "reads issued ahead are stamped");
+                assert!(p.summary().contains("The per-op floor"), "the floor table");
                 for m in &medians {
+                    assert_eq!(m.control, m.poke + m.launch + m.cb);
+                    // No two phases overlap: what is stamped fits the span.
                     assert!(
-                        m.barrier + m.kernels + m.control + m.fetch + m.writer + m.prefetch
+                        m.barrier
+                            + m.kernels
+                            + m.control
+                            + m.fetch
+                            + m.writer
+                            + m.prefetch
+                            + m.pair_start
+                            + m.patch
+                            + m.read_ahead
+                            + m.credit
                             <= m.span
                     );
                 }

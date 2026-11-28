@@ -11,7 +11,9 @@
 //!   weights, BF16 activations into the products, a BF16 cache).
 //! - **The driver is not one model's shape:** it is checked on multi-head attention,
 //!   grouped-query 4:1, head widths 32 and 128, untied heads and ragged widths and vocabularies
-//!   (`step187`'s synthetic Llamas), at 8 and 32 sequences.
+//!   (`step187`'s synthetic Llamas), at 8 and 32 sequences; and a wide one (`K` 1,024 and 2,816),
+//!   whose one-tile-row products may stream `K` in blocks (review D1), at 32: as measured, and
+//!   with every product in `[1, 32, 2]` blocks.
 //! - **One batch serves several requests:** a shorter batch after a longer one never reads what
 //!   the longer one left.
 //! - **The prompts are prefilled together** (several prompts in one chunk, W3): a chunk of every
@@ -292,5 +294,66 @@ fn a_batched_step_attending_to_too_few_positions_diverges() {
         for (s, (short, right)) in short.iter().zip(&right).enumerate() {
             assert_ne!(bits(short), bits(right), "sequence {s}");
         }
+    });
+}
+
+/// Review D1 (`docs/plans/kernel-ceiling-and-l2-graph.md`): a Llama wide enough (`K` 1,024 and
+/// 2,816) for a one-tile-row product's `K` to stream in blocks, under the performance contract.
+fn wide_config() -> LlamaConfig {
+    LlamaConfig {
+        hidden: 1024,
+        heads: 8,
+        kv_heads: 2,
+        head_dim: 128,
+        ff: 2816,
+        vocab: 100,
+        layers: 2,
+        rope_theta: 10_000.0,
+        eps: 1e-5,
+        tied_head: true,
+    }
+}
+
+/// The wide Llama at 32 sequences, each sequence its batch-1 run's, whichever candidate each
+/// one-tile-row product's measurement chose (unshared, `A` pulled, or `K` streamed in a block;
+/// printed).
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask silicon --release --filter step277_batched_decode"
+)]
+fn a_wide_llama_decodes_in_a_batch_as_alone_whatever_was_measured() {
+    with_device(grid(), |d| {
+        let model = Llama::<TtBackend>::new(&wide_config(), &d)
+            .for_inference(burn_tt::Numerics::Performance, Default::default());
+        check(&model, "wide (performance contract, measured)", 32, &d);
+        for (q, choice, timed) in tt_kernels::tensor::thin_measured() {
+            println!(
+                "one-tile-row product m={} {:?} on {} units: {choice:?} of {timed:?}",
+                q.m, q.tiles, q.units
+            );
+        }
+    });
+}
+
+/// The same with every product's `K` streamed in `[1, 32, 2]` blocks
+/// (`TT_MATMUL_BLOCK=1,32,2`, read when the session opens): each step's one-tile-row products
+/// take the blocked path whether or not a measurement would.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask silicon --release --filter step277_batched_decode"
+)]
+fn a_wide_llama_in_streamed_blocks_decodes_in_a_batch_as_alone() {
+    std::env::set_var("TT_MATMUL_BLOCK", "1,32,2");
+    with_device(grid(), |d| {
+        let model = Llama::<TtBackend>::new(&wide_config(), &d)
+            .for_inference(burn_tt::Numerics::Performance, Default::default());
+        check(
+            &model,
+            "wide (performance contract, blocks [1, 32, 2])",
+            32,
+            &d,
+        );
     });
 }

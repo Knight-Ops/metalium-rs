@@ -845,3 +845,136 @@ fn a_thin_product_s_misrouted_copy_changes_it() {
         same(&plain, &right, "after the misroute");
     });
 }
+
+/// A one-tile-row product of `m` rows run as 2-D blocks of one tile row, `K` streamed in chunks
+/// with its partials in L1 (`tensor::BlockStream::Fixed`, `block` = `[1, kq, nb]`: review D1,
+/// `docs/plans/kernel-ceiling-and-l2-graph.md`), against the paths it runs today (`Blocks`, or
+/// `KBlocks` with `K` blocked to `k_block`). The claims:
+/// - it is today's product bit for bit;
+/// - each of the `rows` checked is that row's product alone (`m` = 1: the packed row, streamed)
+///   bit for bit, so a batch keeps every sequence its batch-1 result;
+/// - a trace of it replays as the eager product;
+/// - the negative control: its chunks accumulated last first change it, which also shows the
+///   blocked path ran (the probe reaches no other schedule).
+#[allow(clippy::too_many_arguments)]
+fn thin_block_case(
+    units: usize,
+    [m, k, n]: [usize; 3],
+    block: [usize; 3],
+    k_block: Option<usize>,
+    a_format: TileFormat,
+    b_format: TileFormat,
+    rows: &[usize],
+) {
+    with_session(units, |s| {
+        let what = format!(
+            "[{m},{k}]@[{k},{n}] as {block:?} on {units} (today's K block {k_block:?}), \
+             A {a_format:?} B {b_format:?}"
+        );
+        let av = values(m * k, 3);
+        let a = activation(s, a_format, &av, m, k);
+        let b = weight(s, b_format, &values(k * n, 4), k, n);
+        s.set_block_stream(BlockStream::Off);
+        s.set_matmul_k_block_limit(k_block.and_then(std::num::NonZeroUsize::new));
+        let (today, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
+        s.set_matmul_k_block_limit(None);
+        s.set_block_stream(BlockStream::Fixed(block));
+        let (blocked, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
+        same(&today, &blocked, &what);
+        tt_kernels::tensor::probe_reverse_chunks(true);
+        let (reversed, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
+        tt_kernels::tensor::probe_reverse_chunks(false);
+        assert!(
+            today
+                .iter()
+                .zip(&reversed)
+                .any(|(x, y)| x.to_bits() != y.to_bits()),
+            "{what}: chunks accumulated last first left the product unchanged (not blocked?)"
+        );
+        for &r in rows {
+            let row = activation(s, a_format, &av[r * k..(r + 1) * k], 1, k);
+            let (alone, _) = product(s, &row, false, &b, false, Fidelity::HiFi4, Reuse::Off);
+            same(
+                &blocked[r * n..(r + 1) * n],
+                &alone,
+                &format!("{what}: row {r} against its one-row product"),
+            );
+            s.free(row).unwrap();
+        }
+        s.begin_trace().unwrap();
+        let c = s
+            .matmul_dram(
+                &a,
+                false,
+                &b,
+                false,
+                SrcRoute::Tf32FromFp32,
+                Fidelity::HiFi4,
+                BUDGET * 40,
+            )
+            .unwrap();
+        let id = s.end_trace().unwrap();
+        for i in 0..2 {
+            s.replay(id).unwrap();
+            same(
+                &today,
+                &s.download(&c).unwrap(),
+                &format!("{what}: replay {i}"),
+            );
+        }
+        s.free(c).unwrap();
+        s.release_trace(id).unwrap();
+        s.set_block_stream(BlockStream::Off);
+        s.free(a).unwrap();
+        s.free(b).unwrap();
+    });
+}
+
+/// 32 and 17 sequences, BF16 `A` x BFP8 `B` (the performance contract's), `K` long enough that
+/// one row is packed and streamed (`K` = 1,280, 40 tiles): blocks of one and of three columns,
+/// against `K` whole and `K` blocked (`down`'s `KBlocks`).
+#[test]
+fn a_thin_product_in_streamed_blocks_keeps_each_row_its_one_row_product() {
+    thin_block_case(
+        4,
+        [32, 1280, 192],
+        [1, 10, 1],
+        None,
+        TileFormat::BF16,
+        TileFormat::BFP8,
+        &[0, 7, 8, 15, 16, 31],
+    );
+    thin_block_case(
+        4,
+        [17, 1280, 192],
+        [1, 4, 3],
+        Some(10),
+        TileFormat::BF16,
+        TileFormat::BFP8,
+        &[0, 16],
+    );
+}
+
+/// 8 and 2 sequences (`LiveRows`), FP32 `A` x BF16 `B` (the reference contract's), ragged in `K`
+/// and `N`.
+#[test]
+fn a_ragged_thin_product_in_streamed_blocks_keeps_each_row_its_one_row_product() {
+    thin_block_case(
+        3,
+        [8, 1100, 100],
+        [1, 7, 2],
+        Some(5),
+        TileFormat::FP32,
+        TileFormat::BF16,
+        &[0, 3, 7],
+    );
+    thin_block_case(
+        3,
+        [2, 1100, 100],
+        [1, 7, 1],
+        None,
+        TileFormat::FP32,
+        TileFormat::BF16,
+        &[0, 1],
+    );
+}
