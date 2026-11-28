@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [B's read table read in place: the merge's 0.4 ms back](#bs-read-table-read-in-place-the-merges-04-ms-back-2026-11-28-card-1) | 2026-11-28 | the merged tree's +0.40 / +0.41 ms on Inkling 2 Mini bisected to main's `c8ec5e5` (a per-record copy of B's read table out of L1); the table kept in B's local data RAM and read in place: **85.2 / 91.6 ms** again, the gather's tile read 216.6 -> 213.6 cycles; card 1 |
 | [`SILU` on a decode row's rows](#silu-on-a-decode-rows-rows-2026-11-28-card-1) | 2026-11-28 | Qwen3.5-4B's lone `silu` row-limited after the golden's re-bless: -0.14 / -0.16 ms a decode step (-0.4%) |
 | [Inkling 2 Mini: broadcasts left to the kernels](#inkling-2-mini-broadcasts-left-to-the-kernels-2026-11-28-card-1) | 2026-11-28 | the model's `expand` copies (convolution lags, expert and router weights) left to the kernels' column broadcast: **85.2 ms** on `Tt` (from 91.5), 91.6 on `TtBackend` (from 97.9), the same tokens; phase 4 done at 108.5 -> 85.2; card 1 |
 | [Inkling 2 Mini: long lanewise programs built for a decode row](#inkling-2-mini-long-lanewise-programs-built-for-a-decode-row-2026-11-28-card-1) | 2026-11-28 | `tanh`, `exp`, the scalar division and 13 other long SFPU programs built for a tile's rows up to 8: **91.5 ms** on `Tt` (from 94.6), 97.9 on `TtBackend` (from 101.0), the same tokens; the 1.7B and Qwen3.5-4B unchanged; card 1 |
@@ -484,6 +485,44 @@ All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
 
+## B's read table read in place: the merge's 0.4 ms back (2026-11-28, card 1)
+
+Release, card 1, the performance contract, traced, batch 1; Inkling 2 Mini `step278_inkling::decode_timed` (both
+backends a run, 23 steps, medians); the merged tree (`inkling-2-mini` with main `c25f94c`).
+
+- **Bisected** (each point the pre-merge tree plus main up to it, one run of both backends; `Tt` / `TtBackend`):
+  before the merge 85.21 / 91.62 (`1795846423`/`1795849542`); through `d0e3088` 85.15 / 91.55 (`1795894908`);
+  through `ba49884` 85.23 / 91.63 (`1795896007`); through `c8ec5e5` (B reads a gather row in one small loop)
+  **85.62 / 92.07** (`1795897043`); the merged tip 85.61 / 92.03 (`1795898084`). `c8ec5e5` alone is the +0.40 /
+  +0.41 ms. Profiled (`1795893797` against `1795850562`): the kernels unchanged, the 96 two-unit streamed products'
+  entries 31.1 -> 32.6 us each, outside their kernels.
+- **The cause:** `c8ec5e5`'s `dm::ReadTable` (the chip's GDDR endpoints, with the reply address and ID) was cached in
+  a 120-byte `static` in L1, keyed by (usable channels, tile, ID). Every `run_record` loaded the key and copied the
+  26-word table into its sink, and a decode product's records are short (a row of `B` is one or two tiles at batch
+  1), so that per-record cost outweighed the per-tile gain. B's L0 data cache is 64 bytes
+  ([riscv-guide-review](riscv-guide-review.md) X2), so the table does not stay there.
+- **The fix:** the table is the endpoints alone (they depend only on the usable channels, which `firmware_main`
+  reads once), built at start in B's local data RAM (`.local`), read in place by reference; the reply address and
+  ID come from the `ReadPlan`, `ReadPlan::read_from(&table, ..)`. Read for read and refusal for refusal
+  `ReadPlan::read` (`a_read_table_reads_as_its_plan_does`, and one table serving every tile and ID of its chip,
+  another chip's refusing its channels: `one_read_table_serves_every_tile_and_id_of_its_chip`). B's safe image
+  192 bytes smaller than at `c8ec5e5`.
+- **Inkling 2 Mini, R / W / R** (R the fix, W `c8ec5e5`'s tree): `Tt` **85.19** / 85.61 / **85.15**, `TtBackend`
+  **91.59** / 92.07 / **91.64** (`1795904760`, `1795905803`, `1795906819`), the same tokens: the 0.4 ms back, to the
+  pre-merge 85.21 / 91.62.
+- **The gather kept** (`silicon_bench_memory::mover_gather_rate`, profile image, ABBA R / W / W / R, `1795909023`,
+  `1795909043`, `1795909045`, `1795909046`): a `GATHER` tile read at cap 8 **213.6** / 216.6 / 216.6 / **213.6**
+  cycles; a multicast sender's `A`-only strip 257.3 / 263.4 / 263.6 / 257.3. The probe's decomposition arms moved
+  both ways (the expansion alone 112 -> 126), so they do not compare across builds; the read as built does.
+- **The others** (R, one run each): the 1.7B 7.763 / 8.221 / 8.671 ms at 32 / 128 / 256-token prompts
+  (`1795907859`, against 7.753 / 8.253 / 8.734 on the merged tree, `1795889195`); Qwen3.5-4B 33.218 / 33.688
+  (`1795908693`, against 33.377 / 33.849, `1795890047`).
+- **Gates** (card 1, `1795903642`, 102 of 102): `step12_mnist`'s single-card tests, `step172`, `step173`, `step229`,
+  `step274`, `step200`, `step194`, `step270`, `step47`, `step281`, `step209`, `step273`, `step219`, `step282`,
+  `step237`, `step171`, the Inkling toy, `step263_qwen35_traced`, the 1.7B smoke. ttsim: `step172`, `step173`,
+  `step229`, `step274` in both read modes.
+- **Lesson:** on B a per-record cost is paid once a tile row at decode; keep per-chip state in `.local`, made once.
+
 ## `SILU` on a decode row's rows (2026-11-28, card 1)
 
 [inkling-speed.md](../plans/inkling-speed.md) 4f. Release, card 1, the performance contract, traced, batch 1, 32
@@ -503,8 +542,9 @@ cache); before the merge of main (`a1a5c8a` plus the change).
   `step281`, `step209`, `step273`, `step219`, `step282`, `step237`, `step278_inkling`'s three agreement gates,
   `step263_qwen35_traced`, the 1.7B smoke). Inkling 2 Mini **85.61 ms** on `Tt` and **92.35** on `TtBackend`
   (`1795888077`, the same tokens), against 85.21 / 91.62 before the merge (`1795846423`/`1795849542`, which agreed
-  to 0.02 ms): **+0.40 / +0.72 ms, not attributed** (Inkling runs no lone `silu`; one of main's changes, not yet
-  measured apart). The 1.7B 7.753 / 8.253 / 8.734 ms at 32 / 128 / 256-token prompts (`1795889195`, against 7.785 /
+  to 0.02 ms): +0.40 / +0.72 ms. A re-run of the merged tree gave 85.61 / 92.03 (`1795898084`; the 92.35 was
+  noise), and bisection put the +0.40 / +0.41 in main's `c8ec5e5`, fixed since
+  ([B's read table read in place](#bs-read-table-read-in-place-the-merges-04-ms-back-2026-11-28-card-1)). The 1.7B 7.753 / 8.253 / 8.734 ms at 32 / 128 / 256-token prompts (`1795889195`, against 7.785 /
   8.177 / 8.665 in `1795831057`); Qwen3.5-4B 33.377 / 33.849 (`1795890047`, against 33.467 / 34.011 in
   `1795831867`, before this change).
 

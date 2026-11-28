@@ -421,8 +421,13 @@ convolution ends in `silu`, `tt_silu` on `Tt` (24 a step, `1795882847`).
   33.239 / 33.370 / 33.336 / 33.193 and 33.735 / 33.889 / 33.851 / 33.687 ms; `1795883475`, `1795883768`,
   `1795884063`, `1795884357`): -0.4%, both B runs below both A runs.
 - [x] Card 1 and the merged tree (main `c25f94c`): 68 gates pass, `1795884769`; Inkling 2 Mini 85.61 / 92.35 ms on
-  `Tt` / `TtBackend` after the merge (`1795888077`), +0.40 / +0.72 against 85.21 / 91.62 before it, not attributed
-  ([log](../learnings/performance-log.md#silu-on-a-decode-rows-rows-2026-11-28-card-1)).
+  `Tt` / `TtBackend` after the merge (`1795888077`; 85.61 / 92.03 again, `1795898084`), +0.40 / +0.41 against 85.21 /
+  91.62 before it ([log](../learnings/performance-log.md#silu-on-a-decode-rows-rows-2026-11-28-card-1)).
+- [x] **The merge's +0.4 ms, bisected and fixed:** main's `c8ec5e5` copied B's read table out of L1 every record; the
+  table now lives in B's local data RAM, made once and read in place. Inkling 85.19 / 85.15 on `Tt`, 91.59 / 91.64 on
+  `TtBackend` (`1795904760`, `1795906819`, against 85.61 / 92.07 at `c8ec5e5`, `1795905803`), the gather's tile read
+  213.6 cycles (216.6 at `c8ec5e5`), 102 gates on card 1
+  ([log](../learnings/performance-log.md#bs-read-table-read-in-place-the-merges-04-ms-back-2026-11-28-card-1)).
 
 ## Conformance: burn-tt routing changes not yet run through `cargo xtask conformance`
 

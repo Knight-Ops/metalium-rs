@@ -1519,6 +1519,10 @@ From decode-to-bandwidth.md Phase 10 (F27), `silicon_bench_memory::gddr_readers_
   tile-sized plain reads ~4% (8 a channel 428.6 -> 411.6 GB/s at cap 8, against HEAD's `profile` image the same session,
   `1793140610`, `1793138241`); counting each request's bytes in a `.local` word costs ~1%. Keep profiling work out of
   the loop and in cold functions ([log](performance-log.md#the-cards-gddr-reads-over-a-decode-step-2026-10-27-card-0)).
+- **B's per-record work is paid once a tile row at decode** (2026-11-28): a decode product's gather records are one or
+  two tiles long, so a 120-byte table looked up and copied out of L1 every record (B's L0 data cache is 64 bytes) cost
+  Inkling 2 Mini 0.4 ms a step that the per-tile reads it served had saved; made once in `.local` and read in place, the
+  step was back to its time before ([log](performance-log.md#bs-read-table-read-in-place-the-merges-04-ms-back-2026-11-28-card-1)).
 - **Past ~32 requests in flight a channel the card reads less** (`fast-reads`, 2026-10-28): 8 readers a channel at
   16 KiB, 500-506 GB/s at 8-24 a channel, 467 at 64, 452 at 128; by count, not bytes. **Reading across the chip costs
   ~15 GB/s more:** 120 tiles each on its own half's channels hold ~505 while every tile reads, on all eight ~485-490. With
