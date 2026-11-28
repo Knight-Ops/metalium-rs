@@ -4378,8 +4378,29 @@ pub fn set_attention_rows(on: bool) {
     ATTENTION_ROWS.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Which rows take attention's softmax as one op. Stored as its `u8`
+/// discriminant so the process-wide knob stays a lock-free atomic; the values
+/// are the ones `TT_SOFTMAX_ROWS` has always used.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SoftmaxRows {
+    Off = 0,
+    On = 1,
+    Auto = 2,
+}
+
+impl SoftmaxRows {
+    fn from_stored(v: u8) -> Self {
+        match v {
+            0 => Self::Off,
+            1 => Self::On,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// When attention's scale, mask and softmax run as one op over each row of the scores
-/// (`module::softmax_rows`, `Session::softmax_rows`): [`SOFTMAX_ROWS_AUTO`] by default, on rows
+/// (`module::softmax_rows`, `Session::softmax_rows`): `Auto` by default, on rows
 /// too long for one reduction run, where the composition's maximum and sum each stream the row
 /// through GDDR again on a unit a tile row (`tensor::reduce_chunked`); `TT_SOFTMAX_ROWS=1` on
 /// every row it takes, `0` never. On short rows the composition's own reductions read each row
@@ -4387,15 +4408,13 @@ pub fn set_attention_rows(on: bool) {
 /// "Long-prompt softmax passes").
 static SOFTMAX_ROWS: std::sync::LazyLock<std::sync::atomic::AtomicU8> =
     std::sync::LazyLock::new(|| {
-        std::sync::atomic::AtomicU8::new(match std::env::var("TT_SOFTMAX_ROWS").as_deref() {
-            Ok("1") => SOFTMAX_ROWS_ON,
-            Ok("0") => SOFTMAX_ROWS_OFF,
-            _ => SOFTMAX_ROWS_AUTO,
-        })
+        let when = match std::env::var("TT_SOFTMAX_ROWS").as_deref() {
+            Ok("1") => SoftmaxRows::On,
+            Ok("0") => SoftmaxRows::Off,
+            _ => SoftmaxRows::Auto,
+        };
+        std::sync::atomic::AtomicU8::new(when as u8)
     });
-const SOFTMAX_ROWS_OFF: u8 = 0;
-const SOFTMAX_ROWS_ON: u8 = 1;
-const SOFTMAX_ROWS_AUTO: u8 = 2;
 
 /// Turn attention's softmax as one op on for every row it takes (`true`) or off (`false`),
 /// process-wide: off, the scale and mask, the maximum, `SUB_EXP`, the sum and `DIV` run as their
@@ -4403,18 +4422,18 @@ const SOFTMAX_ROWS_AUTO: u8 = 2;
 /// Dev-facing.
 #[doc(hidden)]
 pub fn set_softmax_rows(on: bool) {
-    let v = if on {
-        SOFTMAX_ROWS_ON
+    let when = if on {
+        SoftmaxRows::On
     } else {
-        SOFTMAX_ROWS_OFF
+        SoftmaxRows::Off
     };
-    SOFTMAX_ROWS.store(v, std::sync::atomic::Ordering::SeqCst);
+    SOFTMAX_ROWS.store(when as u8, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Attention's softmax as one op on long rows only, the default ([`SOFTMAX_ROWS`]). Dev-facing.
 #[doc(hidden)]
 pub fn set_softmax_rows_auto() {
-    SOFTMAX_ROWS.store(SOFTMAX_ROWS_AUTO, std::sync::atomic::Ordering::SeqCst);
+    SOFTMAX_ROWS.store(SoftmaxRows::Auto as u8, std::sync::atomic::Ordering::SeqCst);
 }
 pub use exact_matmul::set_chunk_products as set_exact_matmul_chunk_products;
 mod index;
@@ -4885,8 +4904,9 @@ pub mod module {
     /// scores and a `Bool` mask, whole tiles, SFPU element-wise ops (not the matrix mode).
     fn softmax_rows(scores: &TtTensor, mask: &TtTensor, scale: f64) -> Option<TtTensor> {
         let device = scores.device;
-        let when = SOFTMAX_ROWS.load(std::sync::atomic::Ordering::Relaxed);
-        if when == SOFTMAX_ROWS_OFF
+        let when =
+            SoftmaxRows::from_stored(SOFTMAX_ROWS.load(std::sync::atomic::Ordering::Relaxed));
+        if when == SoftmaxRows::Off
             || !scores.is_storable()
             || !mask.is_storable()
             || scores.elem() != Some(Elem::F32)
@@ -4914,7 +4934,7 @@ pub mod module {
         }
         // Auto: only where the composition's clamped reductions would not run as one pass.
         let clamp = (kind_sfpu::CLAMP_MIN, (-f32::MAX).to_bits());
-        if when == SOFTMAX_ROWS_AUTO
+        if when == SoftmaxRows::Auto
             && tt_kernels::tensor::reduce_then_fits(
                 tt_kernels::sfpu::reduce::ReduceOp::Max,
                 tt_kernels::sfpu::reduce::Axis::Cols,
@@ -6498,5 +6518,21 @@ pub mod transaction {
             }
             Ok(data)
         }
+    }
+}
+
+#[cfg(test)]
+mod softmax_rows_tests {
+    use super::SoftmaxRows;
+
+    #[test]
+    fn softmax_rows_stored_values_keep_the_env_contract() {
+        assert_eq!(SoftmaxRows::Off as u8, 0);
+        assert_eq!(SoftmaxRows::On as u8, 1);
+        assert_eq!(SoftmaxRows::Auto as u8, 2);
+        assert_eq!(SoftmaxRows::from_stored(0), SoftmaxRows::Off);
+        assert_eq!(SoftmaxRows::from_stored(1), SoftmaxRows::On);
+        assert_eq!(SoftmaxRows::from_stored(2), SoftmaxRows::Auto);
+        assert_eq!(SoftmaxRows::from_stored(u8::MAX), SoftmaxRows::Auto);
     }
 }
