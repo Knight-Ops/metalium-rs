@@ -374,6 +374,16 @@ row, chosen by measurement beside today's `Blocks` / `KBlocks` and the pull, and
     on that unit reads none of their output. That needs a bound from `skew.tsv` and the residency graph before any
     prediction. The whole phase is 5.0% / 4.7% (batch 32: 1.13 ms of other ops, 5.9%, `1795795856`).
     *Box:* [ ] the bound; built only if it is >= 3% of a step.
+    - *The meter* (2026-11-28, the profile mode): the capture's barrier analysis says, per op and unit, whether
+      the next op touches (reads or overwrites, on any unit, its own too) none of what that unit wrote
+      (`barriers::Analysis::unread`, `OpRecord::writes_unread`, summed over the ops a run merges). `skew.tsv` gains
+      each unit's `writer_us` and `unread_ops` / `ops`; `summary.md`'s per-op floor gains F3's ceiling on unit 0
+      and on each op's last unit to arrive (the barrier's tail), as an upper bound (an op's whole writer wait where
+      any op merged into it leaves its writes alone) and pro rata.
+    - *Prediction, written before the runs:* a decode step is a chain (norm, `qkv`, rope, attention, `o`, add,
+      ...) whose one-row activations every unit of the next op reads whole, so almost every op's writes are read
+      by the next. The upper bound under 1% of the step at batch 1 and on Qwen3.5-4B decode, under 1.5% at
+      batch 32. *Kill:* under 3% on all three; F3 then goes to failed-approaches, bounded and not built.
 - [x] `TT_EDGE_CREDITS` (`barriers::credit`) at batch 32 and on Qwen3.5-4B decode (945 non-product ops, 22.3 ms), a new
   hypothesis with its prediction. If it loses, the knob goes.
   - *Count first* (`TT_EDGE_CREDITS_COUNT=1,2,4,8`: `barriers::lowered_at`, the choice alone, the capture unchanged;

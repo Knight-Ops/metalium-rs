@@ -245,6 +245,11 @@ pub struct Analysis {
     pub classes: Vec<Class>,
     /// Moves that could not be placed (each a dependency on everything).
     pub unknown: u64,
+    /// Per op `k`, per unit `u` it ran on: whether op `k + 1`, on any unit (`u` too), touches
+    /// nothing that op `k` wrote on `u` ([`unread`]). Where it does not, `u`'s writer need not
+    /// drain before the next op starts: what F3 (the writer's drain off the critical path,
+    /// `docs/plans/kernel-ceiling-and-l2-graph.md` D3) could save. The last op's is `false`.
+    pub unread: Vec<BTreeMap<u16, bool>>,
 }
 
 impl Analysis {
@@ -262,9 +267,10 @@ impl Analysis {
     }
 
     /// One line an op: index, label, what, units, the class of the barrier before it, and each
-    /// unit's dependencies (`u<-p:j,p:j`).
+    /// unit's dependencies (`u<-p:j,p:j`), then whether the next op touches none of what each unit
+    /// wrote (`u:1`, [`Analysis::unread`]).
     pub fn tsv(&self) -> String {
-        let mut out = String::from("index\tlabel\twhat\tunits\tbefore\tdeps\n");
+        let mut out = String::from("index\tlabel\twhat\tunits\tbefore\tdeps\tunread\n");
         for (k, ((label, what, units), deps)) in self.ops.iter().zip(&self.deps).enumerate() {
             let class = match k.checked_sub(1).map(|i| self.classes[i]) {
                 None => "-",
@@ -280,11 +286,19 @@ impl Analysis {
                     format!("{u}<-{}", d.join(","))
                 })
                 .collect();
+            let unread: Vec<String> = self
+                .unread
+                .get(k)
+                .into_iter()
+                .flatten()
+                .map(|(u, &free)| format!("{u}:{}", free as u8))
+                .collect();
             let _ = writeln!(
                 out,
-                "{k}\t{label}\t{what}\t{}\t{class}\t{}",
+                "{k}\t{label}\t{what}\t{}\t{class}\t{}\t{}",
                 units.join(","),
-                deps.join(" ")
+                deps.join(" "),
+                unread.join(",")
             );
         }
         out
@@ -632,12 +646,83 @@ pub(crate) fn analyse(c: &Capture, coords: &[(u8, u8)]) -> Analysis {
         classes.push(if full { Class::Full } else { Class::Sparse });
         start = k as u32;
     }
+    let unread = unread(&feet);
     Analysis {
         ops,
         deps: deps_all,
         classes,
         unknown,
+        unread,
     }
+}
+
+/// Per op `k`, per unit `u` it ran on: whether op `k + 1` touches (reads or writes, on any unit)
+/// none of what op `k` wrote on `u`. A move that cannot be placed touches everything, and an
+/// all-GDDR read every channel; the last op has no next op here, so is `false`.
+fn unread(feet: &[BTreeMap<u16, Vec<Access>>]) -> Vec<BTreeMap<u16, bool>> {
+    // Op `k + 1`'s footprint, merged: per space, disjoint ranges by start.
+    let touched = |per: &BTreeMap<u16, Vec<Access>>| {
+        let mut spaces: HashMap<Space, Vec<(u64, u64)>> = HashMap::new();
+        let (mut all_gddr, mut anything) = (false, false);
+        for a in per.values().flatten() {
+            match *a {
+                Access::Range { space, lo, hi, .. } => {
+                    spaces.entry(space).or_default().push((lo, hi))
+                }
+                Access::AllGddr => all_gddr = true,
+                Access::Unknown => anything = true,
+            }
+        }
+        for ranges in spaces.values_mut() {
+            ranges.sort_unstable();
+            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+            for &(lo, hi) in ranges.iter() {
+                match merged.last_mut() {
+                    Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+                    _ => merged.push((lo, hi)),
+                }
+            }
+            *ranges = merged;
+        }
+        (spaces, all_gddr, anything)
+    };
+    let mut out = Vec::with_capacity(feet.len());
+    for (k, per) in feet.iter().enumerate() {
+        let next = feet.get(k + 1).map(touched);
+        let free = |accs: &[Access]| -> bool {
+            let Some((spaces, all_gddr, anything)) = &next else {
+                return false;
+            };
+            if *anything {
+                return false;
+            }
+            accs.iter().all(|a| match *a {
+                Access::Range {
+                    space,
+                    lo,
+                    hi,
+                    write,
+                } => {
+                    if !write {
+                        return true;
+                    }
+                    if *all_gddr && matches!(space, Space::Gddr(_)) {
+                        return false;
+                    }
+                    let Some(ranges) = spaces.get(&space) else {
+                        return true;
+                    };
+                    // The first range ending past `lo`: overlaps if it starts before `hi`.
+                    let i = ranges.partition_point(|&(_, end)| end <= lo);
+                    ranges.get(i).is_none_or(|&(start, _)| start >= hi)
+                }
+                Access::AllGddr => true,
+                Access::Unknown => false,
+            })
+        };
+        out.push(per.iter().map(|(&u, accs)| (u, free(accs))).collect());
+    }
+    out
 }
 
 static PROBE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
@@ -955,6 +1040,15 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
             m.l1_top = m.l1_top.max(o.l1_top);
             m.l1_need = m.l1_need.max(o.l1_need);
             m.allocs = m.allocs.max(o.allocs);
+            for (u, [free, of]) in o.writes_unread {
+                match m.writes_unread.iter_mut().find(|(v, _)| *v == u) {
+                    Some((_, c)) => {
+                        c[0] += free;
+                        c[1] += of;
+                    }
+                    None => m.writes_unread.push((u, [free, of])),
+                }
+            }
         } else {
             merged.push(o);
         }
@@ -1034,6 +1128,7 @@ mod tests {
                 l1_need: 0,
                 shape: 0,
                 allocs: 0,
+                writes_unread: Vec::new(),
             });
         }
         let total = ops.len() as u32;
@@ -1081,6 +1176,57 @@ mod tests {
 
     fn l1(op: u32, unit: u8, at: u32) -> [u32; 8] {
         [op, u32::from(unit) + 1, 2, at, 0x1000, 64, 0, 0]
+    }
+
+    /// F3's footprint: a unit's writes are unread when the next op, on any unit (its own too),
+    /// neither reads nor overwrites them; a move that cannot be placed touches everything, and the
+    /// last op has no next op.
+    #[test]
+    fn an_ops_writes_are_unread_only_where_the_next_op_touches_none_of_them() {
+        let unknown = [0xEE, 0, 0, 0, 0, 0, 0, 0];
+        let c = capture(
+            4,
+            &[
+                vec![
+                    Some(vec![write(0)]),      // read back on its own unit
+                    Some(vec![write(0x1000)]), // ends where the next read starts
+                    Some(vec![write(0x2000)]), // overwritten in part
+                    Some(vec![read(0x2000)]),  // writes nothing
+                ],
+                vec![
+                    Some(vec![read(0)]),
+                    Some(vec![read(0x1040)]),
+                    Some(vec![write(0x2020)]),
+                    None,
+                ],
+                vec![Some(vec![unknown]), None, None, None],
+                vec![Some(vec![local()]), None, None, None],
+            ],
+        );
+        let a = analyse(&c, &coords(4));
+        let got: Vec<Vec<(u16, bool)>> = a
+            .unread
+            .iter()
+            .map(|m| m.iter().map(|(&u, &f)| (u, f)).collect())
+            .collect();
+        assert_eq!(
+            got,
+            [
+                vec![(0, false), (1, true), (2, false), (3, true)],
+                // The next op cannot be placed: it may touch anything.
+                vec![(0, false), (1, false), (2, false)],
+                // Its own move cannot be placed.
+                vec![(0, false)],
+                // The last op.
+                vec![(0, false)],
+            ]
+        );
+        assert!(a
+            .tsv()
+            .lines()
+            .nth(1)
+            .unwrap()
+            .ends_with("\t0:0,1:1,2:0,3:1"));
     }
 
     #[test]
@@ -1411,6 +1557,10 @@ mod tests {
         assert_eq!(a.classes, [Class::Unneeded, Class::Full, Class::Unneeded]);
         let keep = keep_from(&a);
         assert_eq!(keep, [false, true, false, true]);
+        // As the session sets them in the profile mode (F3): one op each.
+        for (o, unread) in c.ops.iter_mut().zip(&a.unread) {
+            o.writes_unread = unread.iter().map(|(&u, &f)| (u, [f as u16, 1])).collect();
+        }
         let p = prune(&mut c, &keep).unwrap();
         assert_eq!(p.ops, [4, 2]);
         // Run 0 (ops 0-1): units 0 and 1 arrive, target 2; run 1 (ops 2-3): units 0 and 2, 4.
@@ -1424,6 +1574,10 @@ mod tests {
         // The ops: two, each unit's range its entries.
         assert_eq!(c.ops.len(), 2);
         assert_eq!(c.ops[0].label, "l + l");
+        // A run's unread writes are its ops' summed: unit 0's write in op 0 ends where op 1's
+        // read starts; unit 1's are read by ops 1 and 2; op 2 writes nothing and op 3 is last.
+        assert_eq!(c.ops[0].writes_unread, [(0, [1, 1]), (1, [0, 2])]);
+        assert_eq!(c.ops[1].writes_unread, [(0, [1, 1]), (2, [0, 1])]);
         for (u, uc) in c.units.iter().enumerate() {
             let covered: usize = c.ops.iter().map(|o| o.entries[u].len()).sum();
             let trailing = uc.stream.len() - c.ops.iter().map(|o| o.entries[u].end).max().unwrap();

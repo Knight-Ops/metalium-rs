@@ -5475,6 +5475,7 @@ impl<T: Transport> Session<T> {
                 l1_need: planned.need,
                 shape: std::mem::take(&mut self.pending_shape),
                 allocs: std::mem::take(&mut self.pending_allocs),
+                writes_unread: Vec::new(),
             });
             // An idle unit's `PREFETCH` list, queued with the product behind a wait for its
             // anchor, moves on to just before the unit's arrival at its anchor product's barrier
@@ -6835,8 +6836,19 @@ impl<T: Transport> Session<T> {
             .iter()
             .map(|u| (u.tile.x(), u.tile.y()))
             .collect();
-        let barriers = (prune || crate::barriers::probe_dir().is_some())
+        let profiled = self.profiler.is_some();
+        let barriers = (prune || profiled || crate::barriers::probe_dir().is_some())
             .then(|| crate::barriers::analyse(&capture, &coords));
+        // In the profile mode, which writes the next op leaves alone (F3's ceiling): set before
+        // pruning, which sums them over the ops it merges.
+        if let (true, Some(a)) = (profiled, &barriers) {
+            for (op, unread) in capture.ops.iter_mut().zip(&a.unread) {
+                op.writes_unread = unread
+                    .iter()
+                    .map(|(&u, &free)| (u, [free as u16, 1]))
+                    .collect();
+            }
+        }
         self.last_prune = None;
         if let (true, Some(a)) = (prune, &barriers) {
             let keep = crate::barriers::keep_from(a);
@@ -7459,6 +7471,7 @@ impl<T: Transport> Session<T> {
                         .count(),
                     bytes: o.bytes,
                     unit_bytes: o.unit_bytes.clone(),
+                    writes_unread: o.writes_unread.clone(),
                 })
                 .collect();
             let stamps = ops.iter().map(|o| o.stamps[detail]).collect();
