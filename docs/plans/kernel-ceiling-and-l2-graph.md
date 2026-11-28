@@ -374,7 +374,7 @@ row, chosen by measurement beside today's `Blocks` / `KBlocks` and the pull, and
     next op's barrier waits for the writes only where it reads them). *Ceiling:* the writer wait of ops whose next op
     on that unit reads none of their output. That needs a bound from `skew.tsv` and the residency graph before any
     prediction. The whole phase is 5.0% / 4.7% (batch 32: 1.13 ms of other ops, 5.9%, `1795795856`).
-    *Box:* [ ] the bound; built only if it is >= 3% of a step.
+    *Box:* [x] the bound (2026-11-28): **killed for decode**, under 3% on all three; not built.
     - *The meter* (2026-11-28, the profile mode): the capture's barrier analysis says, per op and unit, whether
       the next op touches (reads or overwrites, on any unit, its own too) none of what that unit wrote
       (`barriers::Analysis::unread`, `OpRecord::writes_unread`, summed over the ops a run merges). `skew.tsv` gains
@@ -385,6 +385,25 @@ row, chosen by measurement beside today's `Blocks` / `KBlocks` and the pull, and
       ...) whose one-row activations every unit of the next op reads whole, so almost every op's writes are read
       by the next. The upper bound under 1% of the step at batch 1 and on Qwen3.5-4B decode, under 1.5% at
       batch 32. *Kill:* under 3% on all three; F3 then goes to failed-approaches, bounded and not built.
+    - *Runs* (2026-11-28, card 0, performance contract, safe image, `TT_PROFILE_DETAIL=pipeline`, `cargo xtask
+      bench --profile`): `traced_generation_stream_ceiling` (`TT_GEN_PROMPTS=32`) `1795884839`,
+      `traced_batched_generation` (`TT_GEN_BATCH=32 TT_GEN_PROMPTS=32`) `1795885871`, `qwen35_traced_generation`
+      `1795887300`. Every covered op's footprint known. F3's ceiling, % of the covered span, upper bound / pro rata:
+
+      | trace | ops | unit 0 | last to arrive |
+      |---|--:|--:|--:|
+      | 1.7B batch 1, `Step(64)` | 273 | 0.8% / 0.6% | 1.1% / 0.9% |
+      | 1.7B batched run, `Step(64)` / `Step(128)` | 405 / 407 | 1.2% / 0.7%, 1.2% / 0.8% | 1.6% / 1.1%, 1.5% / 1.0% |
+      | Qwen3.5-4B decode, `Step(64)` / `Step(512)` | 1,082 / 1,080 | 1.9% / 0.9% | 2.2% / 1.1% |
+      | 1.7B prefill, `Chunk { c: 64 }` | 64 | 2.6% / 1.9% | 3.4% / 2.6% |
+      | Qwen3.5-4B prefill, `Chunk { c: 16, len: 512 }` | 1,080 | 4.7% / 3.5% | 5.3% / 2.9% |
+
+    - **Verdict: killed for decode.** The prediction held at batch 1 and in direction elsewhere (batch 32 and Qwen
+      decode over the predicted 1.5% / 1% as an upper bound, under it pro rata). Only 9-27% of decode ops
+      precede a next op that leaves any of their writes alone. Qwen's 16-token prefill chunk clears 3% as an upper bound:
+      the same thousands of tiny per-token products a chunk where edge credits won 3.3% (D3b). Its retry condition
+      is the chunked WY prefill's, which removes most of those products (failed-approaches row "F3").
+      [log](../learnings/performance-log.md#f3-the-writers-drain-bounded-2026-11-28-card-0)
 - [x] `TT_EDGE_CREDITS` (`barriers::credit`) at batch 32 and on Qwen3.5-4B decode (945 non-product ops, 22.3 ms), a new
   hypothesis with its prediction. If it loses, the knob goes.
   - *Count first* (`TT_EDGE_CREDITS_COUNT=1,2,4,8`: `barriers::lowered_at`, the choice alone, the capture unchanged;
