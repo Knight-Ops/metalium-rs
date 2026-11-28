@@ -16,10 +16,18 @@
 //!    [`index_out`] writes the index as an I32 at `(0, 0)`.
 //!
 //! Only tile row 0 is a row; the other rows of each tile are computed and never read.
+//!
+//! **Up to 32 rows at once** (`[rows, cols]`, a batched decode step's logits): the `*_rows`
+//! programs run the same steps over every group of four tensor rows a tile holds
+//! ([`reduce::row_offsets`](super::reduce::row_offsets)). A load holds four rows of eight columns
+//! and the fold rotates within a lane row, so no value moves between rows: each row's choice is the
+//! one-row programs' over it. A partial keeps row `r`'s key in its even columns and its index in its
+//! odd ones (`(r, 0)` and `(r, 1)`), and the choice writes row `r`'s I32 index at `(r, 0)`. The
+//! one-row programs are left as they were.
 
 use tt_isa::isa::Instruction;
 
-use super::kernel::{A_ROW, C_ROW, OUT_ROW};
+use super::kernel::{A_ROW, B_ROW, C_ROW, OUT_ROW};
 use super::{Cond, Format, LReg, LoopPolicy, Program};
 
 /// `Dst` offsets of tile row 0's four groups of eight columns: even and odd columns of faces 0
@@ -32,11 +40,28 @@ const BASE: u32 = C_ROW + 4;
 /// The smallest key in sign-magnitude order: a column past the row's end, and the start.
 const NONE: u32 = 0xffff_ffff;
 
-/// The column of each lane of row 0 at `ROW0[g]`, past the even/odd and face split.
-fn column_base(g: usize) -> i32 {
-    let o = ROW0[g];
-    i32::from(o & 2 != 0) + if o >= 16 { 16 } else { 0 }
+/// The column of each lane of the group at `Dst` offset `o` (of a tile's first), past the
+/// even/odd and face split.
+fn column_base(o: u32) -> i32 {
+    i32::from(o & 2 != 0) + if o & 16 != 0 { 16 } else { 0 }
 }
+
+/// The `Dst` offsets of tensor rows `4g..4g + 4`: their even and odd columns of the left face,
+/// then of the right (`ROW0` for `g = 0`).
+fn group(g: u32) -> [u32; 4] {
+    let b = g / 4 * 32 + g % 4 * 4;
+    [b, b + 2, b + 16, b + 18]
+}
+
+/// The groups of four rows that hold a tile's first `rows` (1..=32).
+fn groups(rows: usize) -> impl Iterator<Item = [u32; 4]> {
+    assert!((1..=32).contains(&rows), "{rows} rows of a tile");
+    (0..rows.div_ceil(4) as u32).map(group)
+}
+
+/// Where the `*_rows` phase 1 keeps the next tile's first column: a tile the roles leave (their
+/// one input is unpacked at `A_ROW`), since every group of `C_ROW` holds an index.
+const ROWS_BASE: u32 = B_ROW;
 
 /// `x` in `L0` as its key: NaN the positive quiet NaN, `-0` `+0`. Uses `L4`, `L5`.
 fn canonical(p: &mut Program) {
@@ -78,19 +103,30 @@ pub fn prologue(start: usize) -> Vec<Instruction> {
 /// Phase 1, each tile: the running key in `OUT_ROW + o` and index in `C_ROW + o`, over a row
 /// whose last column is `last`. The same for every tile of every run.
 pub fn accumulate(last: usize) -> Vec<Instruction> {
+    accumulate_over(&ROW0, BASE, last)
+}
+
+/// [`accumulate`] over a tile's first `rows` (1..=32) tensor rows, each its own row's.
+pub fn accumulate_rows(last: usize, rows: usize) -> Vec<Instruction> {
+    let offsets: Vec<u32> = groups(rows).flatten().collect();
+    accumulate_over(&offsets, ROWS_BASE, last)
+}
+
+/// Phase 1's tile at the groups `offsets`, the tile's first column at `base`.
+fn accumulate_over(offsets: &[u32], base_at: u32, last: usize) -> Vec<Instruction> {
     let mut p = Program::with_policy(LoopPolicy::Unrolled);
-    for (g, &o) in ROW0.iter().enumerate() {
+    for &o in offsets {
         p.load(LReg::L0, Format::Int32, A_ROW + o);
         canonical(&mut p);
         // The column: `2 (lane & 7)` plus the group's base, as a float, plus the tile's first.
         p.loadi_bits(LReg::L6, 14);
         p.and(LReg::LANE_X2, LReg::L6, LReg::L6);
-        let base = column_base(g);
+        let base = column_base(o);
         if base != 0 {
             p.iadd_imm(LReg::L6, base, LReg::L6);
         }
         p.sm32_to_float(LReg::L6, LReg::L6);
-        p.load(LReg::L7, Format::Int32, BASE);
+        p.load(LReg::L7, Format::Int32, base_at);
         p.add(LReg::L6, LReg::L7, LReg::L6);
         // Past the row's end: the smallest key, which never wins.
         p.loadi(LReg::L7, last as f32);
@@ -103,10 +139,10 @@ pub fn accumulate(last: usize) -> Vec<Instruction> {
         p.store(LReg::L2, Format::Int32, OUT_ROW + o);
         p.store(LReg::L3, Format::Int32, C_ROW + o);
     }
-    p.load(LReg::L7, Format::Int32, BASE);
+    p.load(LReg::L7, Format::Int32, base_at);
     p.loadi(LReg::L6, 32.0);
     p.add(LReg::L7, LReg::L6, LReg::L7);
-    p.store(LReg::L7, Format::Int32, BASE);
+    p.store(LReg::L7, Format::Int32, base_at);
     p.finish()
 }
 
@@ -178,6 +214,98 @@ pub fn index_out() -> Vec<Instruction> {
     p.loadi_bits(LReg::L4, 0x4b00_0000);
     p.isub_from(LReg::L2, LReg::L4);
     p.store(LReg::L4, Format::Int32, OUT_ROW);
+    p.finish()
+}
+
+/// [`prologue`] for a tile's first `rows` (1..=32) tensor rows.
+pub fn prologue_rows(start: usize, rows: usize) -> Vec<Instruction> {
+    let mut p = Program::with_policy(LoopPolicy::Unrolled);
+    p.loadi_bits(LReg::L0, NONE);
+    p.loadi_bits(LReg::L1, 0);
+    for o in groups(rows).flatten() {
+        p.store(LReg::L0, Format::Int32, OUT_ROW + o);
+        p.store(LReg::L1, Format::Int32, C_ROW + o);
+    }
+    p.loadi(LReg::L1, start as f32);
+    p.store(LReg::L1, Format::Int32, ROWS_BASE);
+    p.finish()
+}
+
+/// [`fold`] for a tile's first `rows` (1..=32) tensor rows: each row's best of the run's 32
+/// columns, its key in the row's even columns and its index in its odd ones.
+pub fn fold_rows(rows: usize) -> Vec<Instruction> {
+    let mut p = Program::with_policy(LoopPolicy::Unrolled);
+    for [o, rest @ ..] in groups(rows) {
+        p.load(LReg::L0, Format::Int32, OUT_ROW + o);
+        p.load(LReg::L1, Format::Int32, C_ROW + o);
+        for r in rest {
+            p.load(LReg::L2, Format::Int32, OUT_ROW + r);
+            p.load(LReg::L3, Format::Int32, C_ROW + r);
+            take_better(&mut p, [LReg::L0, LReg::L1], [LReg::L2, LReg::L3]);
+        }
+        // Across the eight lanes of each lane row (a tensor row): each meets the other seven.
+        p.mov(LReg::L0, LReg::L2);
+        p.mov(LReg::L1, LReg::L3);
+        for _ in 0..7 {
+            p.rotate_row(LReg::L2, LReg::L2);
+            p.rotate_row(LReg::L3, LReg::L3);
+            take_better(&mut p, [LReg::L0, LReg::L1], [LReg::L2, LReg::L3]);
+        }
+        p.store(LReg::L0, Format::Int32, OUT_ROW + o);
+        p.store(LReg::L1, Format::Int32, OUT_ROW + o + 2);
+    }
+    p.finish()
+}
+
+/// [`choice_prologue`] for `rows` (1..=32) rows of partials.
+pub fn choice_prologue_rows(rows: usize) -> Vec<Instruction> {
+    let mut p = Program::with_policy(LoopPolicy::Unrolled);
+    p.loadi_bits(LReg::L0, NONE);
+    p.loadi_bits(LReg::L1, 0);
+    for [o, ..] in groups(rows) {
+        p.store(LReg::L0, Format::Int32, OUT_ROW + o);
+        p.store(LReg::L1, Format::Int32, C_ROW + o);
+    }
+    p.finish()
+}
+
+/// [`combine`] for `rows` (1..=32) rows of partials, each row's against its own running best.
+pub fn combine_rows(rows: usize) -> Vec<Instruction> {
+    let mut p = Program::with_policy(LoopPolicy::Unrolled);
+    for [o, ..] in groups(rows) {
+        p.load(LReg::L0, Format::Int32, A_ROW + o);
+        p.load(LReg::L1, Format::Int32, A_ROW + o + 2);
+        p.load(LReg::L2, Format::Int32, OUT_ROW + o);
+        p.load(LReg::L3, Format::Int32, C_ROW + o);
+        take_better(&mut p, [LReg::L2, LReg::L3], [LReg::L0, LReg::L1]);
+        p.store(LReg::L2, Format::Int32, OUT_ROW + o);
+        p.store(LReg::L3, Format::Int32, C_ROW + o);
+    }
+    p.finish()
+}
+
+/// [`partial_out`] for `rows` (1..=32) rows: each row's best as a partial again, as
+/// [`fold_rows`] leaves them.
+pub fn partial_out_rows(rows: usize) -> Vec<Instruction> {
+    let mut p = Program::with_policy(LoopPolicy::Unrolled);
+    for [o, ..] in groups(rows) {
+        p.load(LReg::L1, Format::Int32, C_ROW + o);
+        p.store(LReg::L1, Format::Int32, OUT_ROW + o + 2);
+    }
+    p.finish()
+}
+
+/// [`index_out`] for `rows` (1..=32) rows: row `r`'s index as an I32 at `(r, 0)`.
+pub fn index_out_rows(rows: usize) -> Vec<Instruction> {
+    let mut p = Program::with_policy(LoopPolicy::Unrolled);
+    for [o, ..] in groups(rows) {
+        p.load(LReg::L0, Format::Fp32, C_ROW + o);
+        p.loadi(LReg::L3, 8_388_608.0);
+        p.add(LReg::L0, LReg::L3, LReg::L2);
+        p.loadi_bits(LReg::L4, 0x4b00_0000);
+        p.isub_from(LReg::L2, LReg::L4);
+        p.store(LReg::L4, Format::Int32, OUT_ROW + o);
+    }
     p.finish()
 }
 
@@ -309,6 +437,58 @@ pub fn reference(row: &[f32], run: usize, fan_in: usize) -> usize {
     combined(&partials, &index_out())[face_index(0, 0)] as usize
 }
 
+/// [`reference`] for `rows` of equal width at once, through the `*_rows` programs: each row's
+/// chosen index. The tiles' rows past `rows.len()` hold NaN, which a row's choice never sees.
+pub fn reference_rows(rows: &[Vec<f32>], run: usize, fan_in: usize) -> Vec<usize> {
+    use super::interp::Vector;
+    use tt_isa::dm::face_index;
+    let (r, n) = (rows.len(), rows[0].len());
+    let ct = n.div_ceil(32);
+    let tile = |j: usize| -> Vec<u32> {
+        let mut t = vec![0x7fc0_dead; 1024];
+        for (i, row) in rows.iter().enumerate() {
+            for c in 0..32 {
+                if let Some(&x) = row.get(32 * j + c) {
+                    t[face_index(i, c)] = x.to_bits();
+                }
+            }
+        }
+        t
+    };
+    let body = accumulate_rows(n - 1, r);
+    let mut partials = Vec::new();
+    for first in (0..ct).step_by(run.max(1)) {
+        let len = run.min(ct - first);
+        let mut v = Vector::new();
+        v.run(&prologue_rows(32 * first, r)).unwrap();
+        for k in 0..len {
+            v.put_tile(A_ROW as usize, &tile(first + k));
+            v.run(&body).unwrap_or_else(|e| panic!("accumulate: {e}"));
+        }
+        v.run(&fold_rows(r)).unwrap_or_else(|e| panic!("fold: {e}"));
+        partials.push(v.tile(OUT_ROW as usize));
+    }
+    let combined = |tiles: &[Vec<u32>], finish: &[Instruction]| {
+        let mut v = Vector::new();
+        v.run(&choice_prologue_rows(r)).unwrap();
+        for t in tiles {
+            v.put_tile(A_ROW as usize, t);
+            v.run(&combine_rows(r))
+                .unwrap_or_else(|e| panic!("combine: {e}"));
+        }
+        v.run(finish).unwrap_or_else(|e| panic!("finish: {e}"));
+        v.tile(OUT_ROW as usize)
+    };
+    while partials.len() > fan_in.max(2) {
+        partials = partials
+            .chunks(fan_in.max(2))
+            .map(|level| combined(level, &partial_out_rows(r)))
+            .collect();
+    }
+    let out = combined(&partials, &index_out_rows(r));
+    (0..r).map(|i| out[face_index(i, 0)] as usize).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,6 +503,56 @@ mod tests {
                 ((s >> 40) as f32 / (1u64 << 24) as f32) * 40.0 - 20.0
             })
             .collect()
+    }
+
+    #[test]
+    fn the_row_programs_choose_each_row_s_host_index() {
+        // Each row a different case (ties, NaN, signed zeros, subnormals, a row shifted from the
+        // one before), so a choice taken from another row, or a row's value seen by another, is
+        // a wrong index.
+        for (n, run, fan_in) in [
+            (100usize, 1usize, 64usize),
+            (3000, 7, 64),
+            (3000, 1, 4),
+            (49152, 13, 64),
+        ] {
+            for r in [2usize, 5, 32] {
+                let rows: Vec<Vec<f32>> = (0..r)
+                    .map(|i| {
+                        let mut v = row((n * 31 + i) as u64, n);
+                        match i % 6 {
+                            1 => {
+                                for &k in &[n / 3, n / 2, n - 1] {
+                                    v[k] = 25.0;
+                                }
+                            }
+                            2 => {
+                                v[n / 4] = f32::INFINITY;
+                                v[n / 2] = -f32::NAN;
+                                v[n - 1] = f32::NAN;
+                            }
+                            3 => {
+                                v = vec![-1.0; n];
+                                v[(n / 3 + i) % n] = -0.0;
+                                v[n / 2] = 0.0;
+                            }
+                            4 => {
+                                v = vec![-f32::MAX; n];
+                                v[(n / 5 + i) % n] = f32::from_bits(1);
+                            }
+                            _ => v[(i * 37) % n] = 30.0,
+                        }
+                        v
+                    })
+                    .collect();
+                let want: Vec<usize> = rows.iter().map(|v| host(v)).collect();
+                assert_eq!(
+                    reference_rows(&rows, run, fan_in),
+                    want,
+                    "{r} rows of {n}, runs of {run}, {fan_in} partials a choice"
+                );
+            }
+        }
     }
 
     #[test]

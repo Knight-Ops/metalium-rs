@@ -259,6 +259,7 @@ pub trait Engine {
         &mut self,
         _buffers: [BufferId; 4],
         _items: &[tt_kernels::attention::Item],
+        _place: tt_kernels::attention::Placement,
         _dims: [usize; 4],
         _scale: f32,
         _sinks: Option<[BufferId; 2]>,
@@ -643,6 +644,13 @@ pub trait Engine {
     /// (`Session::has_pending_plan`).
     fn has_pending_plan(&mut self) -> Result<bool, TtError> {
         Ok(false)
+    }
+    /// Evict every unit's programs, those traces hold too, for a capture refused with
+    /// [`TtError::ProgramsScattered`] to be taken again (`Session::clear_unprotected_programs`).
+    fn clear_unprotected_programs(&mut self) -> Result<(), TtError> {
+        Err(TtError::unsupported(
+            "this engine keeps no program cache to clear",
+        ))
     }
     /// Start capturing a trace that, with residency on, plans the next
     /// (`Session::begin_trace_plan_pass`); otherwise [`Engine::begin_trace`].
@@ -1590,6 +1598,7 @@ impl DramBuffers {
         s: &mut Session<T>,
         [q, k, v, mask]: [BufferId; 4],
         items: &[tt_kernels::attention::Item],
+        place: tt_kernels::attention::Placement,
         dims: [usize; 4],
         scale: f32,
         route: SrcRoute,
@@ -1611,6 +1620,7 @@ impl DramBuffers {
                 &tv,
                 &tm,
                 items,
+                place,
                 dims,
                 scale,
                 route,
@@ -2501,6 +2511,21 @@ impl Ids {
             Some(why) => Err(TtError::EarlierFailure(why.clone())),
             None => Ok(()),
         }
+    }
+
+    /// The attachment's first failure, if an op has failed: what
+    /// [`Ids::forget_failures_since`] puts back.
+    pub(crate) fn first_failure(&self) -> Option<Arc<TtError>> {
+        self.failed.clone()
+    }
+
+    /// Forget every failure recorded since `before` was read ([`Ids::first_failure`]). For a
+    /// capture refused whole ([`TtError::ProgramsScattered`]): it kept nothing and its graph is
+    /// taken again, so an op that failed inside it is not the attachment's failure. Kept, it
+    /// failed the retry's first in-place write (the 1.7B's batch-32 step, whose argmax was
+    /// refused after its layers' cache writes: run `1795537901`).
+    pub(crate) fn forget_failures_since(&mut self, before: Option<Arc<TtError>>) {
+        self.failed = before;
     }
 
     /// The engine's number for the caller's `id`; an error if the op that was
@@ -3667,12 +3692,13 @@ pub(crate) fn reduce_then(
 
 /// RMSNorm's statistic on the device, without waiting: each row's `sqrt(mean(a a) + eps)`,
 /// `[rows, 1]`. The caller has checked the row fits one job (`tt_kernels::sfpu::norm::fits`).
-/// The index of a row's largest element on the device, without waiting.
-pub(crate) fn argmax_row(device: TtDevice, a: BufferId) -> (BufferId, [usize; 2]) {
+/// The index of each of `rows` rows' largest element on the device (`[rows, 1]`, `rows` up to
+/// 32), without waiting.
+pub(crate) fn argmax_row(device: TtDevice, a: BufferId, rows: usize) -> (BufferId, [usize; 2]) {
     submit(
         "argmax_row",
         device,
-        [1, 1],
+        [rows, 1],
         || "argmax row".into(),
         move |engine, ids| engine.argmax_row(ids.get(a)?),
     )
@@ -3958,20 +3984,20 @@ pub(crate) fn matmul_dram_batched(
 }
 
 /// Attention for a few query rows a key/value head as one op on the device
-/// (`Session::attention_rows`), without waiting: `[q, k, v, mask]`.
+/// (`Session::attention_rows`), without waiting: `[q, k, v, mask]`, the result `place.out`.
 pub(crate) fn attention_rows(
     device: TtDevice,
     buffers: [BufferId; 4],
     items: Vec<tt_kernels::attention::Item>,
+    place: tt_kernels::attention::Placement,
     dims: [usize; 4],
     scale: f32,
     sinks: Option<[BufferId; 2]>,
 ) -> (BufferId, [usize; 2]) {
-    let [m, _, _, dv] = dims;
     submit(
         "attention_rows",
         device,
-        [1, items.len() * m * dv],
+        place.out,
         || "attention rows".into(),
         move |engine, ids| {
             let buffers = [
@@ -3984,7 +4010,7 @@ pub(crate) fn attention_rows(
                 Some([bias, sink]) => Some([ids.get(bias)?, ids.get(sink)?]),
                 None => None,
             };
-            engine.attention_rows(buffers, &items, dims, scale, sinks)
+            engine.attention_rows(buffers, &items, place, dims, scale, sinks)
         },
     )
 }
@@ -4695,6 +4721,7 @@ impl Engine for KmdEngine {
         &mut self,
         buffers: [BufferId; 4],
         items: &[tt_kernels::attention::Item],
+        place: tt_kernels::attention::Placement,
         dims: [usize; 4],
         scale: f32,
         sinks: Option<[BufferId; 2]>,
@@ -4704,6 +4731,7 @@ impl Engine for KmdEngine {
             &mut self.session,
             buffers,
             items,
+            place,
             dims,
             scale,
             self.route,
@@ -4897,6 +4925,9 @@ impl Engine for KmdEngine {
     }
     fn has_pending_plan(&mut self) -> Result<bool, TtError> {
         Ok(self.session.has_pending_plan())
+    }
+    fn clear_unprotected_programs(&mut self) -> Result<(), TtError> {
+        Ok(self.session.clear_unprotected_programs()?)
     }
     fn run_trace(
         &mut self,
@@ -5097,6 +5128,28 @@ pub(crate) fn write_generation(id: BufferId) -> u64 {
         .as_ref()
         .and_then(|g| g.get(&id).copied())
         .unwrap_or(0)
+}
+
+/// `table` with `values`' row `i` written at its row `indices[i]` (an `[n, 1]` I32 column), in
+/// place (`Session::scatter_rows_into`), by the owner of a traced set's state outside any capture
+/// (`trace::SharedStateTraces::write_state_block`, a block of rows that is not whole tile rows).
+/// The state's handles stay valid, as after [`copy_into`]: no write generation is bumped, and
+/// what the host kept from `table` is dropped ([`written_in_place`]).
+pub(crate) fn write_state_rows(
+    device: TtDevice,
+    table: BufferId,
+    indices: BufferId,
+    values: BlockArg,
+) -> Result<(), TtError> {
+    written_in_place(table);
+    run(device, move |engine, ids| {
+        ids.healthy()?;
+        let values = BlockArg {
+            id: ids.get(values.id)?,
+            ..values
+        };
+        engine.scatter_rows_into(ids.get(table)?, ids.get(indices)?, values, true)
+    })
 }
 
 /// `table` with `values`' row `i` written at its row `indices[i]`, in place
@@ -6172,6 +6225,28 @@ pub(crate) fn kmd_mesh_engine(
 #[cfg(test)]
 mod tests {
     use super::refuse_retired_settings;
+
+    /// A refused capture's failures are forgotten back to what the attachment had before it,
+    /// not further: an earlier failure stays.
+    #[test]
+    fn a_refused_capture_s_failures_are_forgotten_and_no_earlier_one() {
+        use super::*;
+        let fail = |what: &str| Arc::new(TtError::Device(what.into()));
+        let mut ids = Ids::default();
+        let before = ids.first_failure();
+        ids.failed = Some(fail("argmax refused"));
+        assert!(ids.healthy().is_err());
+        ids.forget_failures_since(before);
+        assert!(ids.healthy().is_ok());
+
+        ids.failed = Some(fail("an earlier op"));
+        let before = ids.first_failure();
+        ids.forget_failures_since(before);
+        let Err(TtError::EarlierFailure(why)) = ids.healthy() else {
+            panic!("the earlier failure was forgotten");
+        };
+        assert_eq!(why.to_string(), "an earlier op");
+    }
 
     #[test]
     fn arithmetic_mode_is_an_attachment_snapshot_without_per_op_server_queries() {

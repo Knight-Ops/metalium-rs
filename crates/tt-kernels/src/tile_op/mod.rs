@@ -343,6 +343,10 @@ pub struct Share {
     /// Shared by multicast over the units' grid instead of pulled, `(A, B)`
     /// ([`crate::tensor::Reuse::Multicast`], [`multicast`]); `None`: pulled ([`reuse`]).
     pub multicast: Option<(bool, bool)>,
+    /// Pulled with `A` early ([`reuse::pull`]): a holder gathers `A` alone and credits its
+    /// readers before it gathers `B`, and a reader gathers its `B` before it waits for and copies
+    /// `A`. Only where `B` is not shared (a one-tile-row product, `tensor::thin_share`).
+    pub early: bool,
 }
 
 impl TileOp {
@@ -437,7 +441,7 @@ impl TileOp {
         if let (Some(shared), Some(share)) = (&deal.shared, &self.share) {
             match share.multicast {
                 Some(_) => multicast::push(&mut jobs, units, first, shared, &share.tiles)?,
-                None => reuse::pull(&mut jobs, units, first, shared, &share.tiles)?,
+                None => reuse::pull(&mut jobs, units, first, shared, &share.tiles, share.early)?,
             }
         }
         // The streams are as deep as the session will make them: two where a job's kernels are

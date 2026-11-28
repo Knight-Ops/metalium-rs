@@ -395,6 +395,45 @@ pub(crate) fn zeros(
     }
 }
 
+/// `src`'s bits copied into `dst`, an existing allocation of the same shape (whose identity a
+/// trace may hold). A whole tile is one read and one write of its payload; a ragged edge tile is
+/// the repack's halfword copy, its padding zero. Either way every output tile is what
+/// [`repack_padded_into`] with every element's own coordinates writes, at a tile's two transfers
+/// instead of a list a halfword (a 1.7B batch's KV cache is 8,192 tiles a tensor).
+pub(crate) fn copy_into(src: &Bf16Tensor, dst: &Bf16Tensor) -> Result<Vec<Job>> {
+    use crate::tensor::TransferBatch;
+    let (rows, cols) = (dst.rows, dst.cols);
+    if [src.rows, src.cols] != [rows, cols] || rows == 0 || cols == 0 {
+        return Err(TensorError::Shape("BF16 copy_into shapes differ".into()));
+    }
+    let mut req = crate::l1::Requirements::new(1);
+    let buf = req.scratch("BF16 tile copy", TILE_SLOT, 64, 0..1);
+    let buf = req
+        .plan(crate::l1::arena())
+        .map_err(|e| TensorError::Shape(e.to_string()))?
+        .addr(buf);
+    let ct = cols.div_ceil(32);
+    let whole = |tile: usize| (tile / ct + 1) * 32 <= rows && (tile % ct + 1) * 32 <= cols;
+    let edges: Vec<usize> = (0..dst.tile_count()).filter(|&t| !whole(t)).collect();
+    let mut edge_jobs =
+        repack_tiles(&[src], &|i| Some((0, [i / cols, i % cols])), dst, 0, &edges)?.into_iter();
+    Ok((0..dst.tile_count())
+        .map(|tile| {
+            if !whole(tile) {
+                return edge_jobs.next().expect("a job an edge tile");
+            }
+            vec![Step::Transfer {
+                what: "BF16 tile copy",
+                depth: 1,
+                batches: vec![TransferBatch {
+                    read: vec![transfer(src.slot(tile), true, buf, TILE_SLOT as u32)],
+                    write: vec![transfer(dst.slot(tile), false, buf, 2048)],
+                }],
+            }]
+        })
+        .collect())
+}
+
 fn repack_many_into(
     inputs: &[&Bf16Tensor],
     sources: &[Option<(usize, [usize; 2])>],
@@ -402,8 +441,6 @@ fn repack_many_into(
     padding: u16,
 ) -> Result<Vec<Job>> {
     let (rows, cols) = (output.rows, output.cols);
-    use crate::tensor::TransferBatch;
-    use tt_isa::dm::face_index;
     if rows == 0
         || cols == 0
         || rows.checked_mul(cols) != Some(sources.len())
@@ -414,6 +451,22 @@ fn repack_many_into(
     {
         return Err(TensorError::Shape("invalid BF16 repack mapping".into()));
     }
+    let tiles: Vec<usize> = (0..output.tile_count()).collect();
+    repack_tiles(inputs, &|i| sources[i], output, padding, &tiles)
+}
+
+/// The halfword repack of `output`'s `tiles` (a job each, in that order): element `i` (row-major
+/// over `output`) from `source(i)`, padding where `None`. The mapping is already checked.
+fn repack_tiles(
+    inputs: &[&Bf16Tensor],
+    source: &dyn Fn(usize) -> Option<(usize, [usize; 2])>,
+    output: &Bf16Tensor,
+    padding: u16,
+    tiles: &[usize],
+) -> Result<Vec<Job>> {
+    let (rows, cols) = (output.rows, output.cols);
+    use crate::tensor::TransferBatch;
+    use tt_isa::dm::face_index;
     let mut req = crate::l1::Requirements::new(1);
     let src = req.scratch("BF16 repack source", TILE_SLOT, 64, 0..1);
     let dst = req.scratch("BF16 repack output", TILE_SLOT, 64, 0..1);
@@ -425,12 +478,12 @@ fn repack_many_into(
     let constant = layout.addr(constant);
     let ct = cols.div_ceil(32);
     let mut jobs = Vec::new();
-    for tile in 0..output.tile_count() {
+    for &tile in tiles {
         let mut by_tile = std::collections::BTreeMap::<(usize, usize), Vec<(usize, usize)>>::new();
         for r in 0..32.min(rows - tile / ct * 32) {
             for c in 0..32.min(cols - tile % ct * 32) {
                 let Some((source, [sr, sc])) =
-                    sources[(tile / ct * 32 + r) * cols + tile % ct * 32 + c]
+                    source((tile / ct * 32 + r) * cols + tile % ct * 32 + c)
                 else {
                     continue;
                 };
@@ -531,6 +584,55 @@ mod tests {
                 "{i}"
             );
         }
+    }
+
+    /// A copy moves a whole tile as one read and one payload write, and only a ragged edge
+    /// tile through the halfword repack; the edge jobs are the repack's own for those tiles.
+    #[test]
+    fn copy_into_moves_whole_tiles_whole() {
+        use crate::tensor::{Step, TransferBatch};
+        let mut alloc = crate::tensor::DramAlloc::new(&tt_isa::dram::Dram::FULL);
+        let (src, _) = super::zeros(&mut alloc, [65, 70]).unwrap();
+        let (dst, _) = super::zeros(&mut alloc, [65, 70]).unwrap();
+        let batches = |job: &crate::tensor::Job| -> Vec<TransferBatch> {
+            match &job[..] {
+                [Step::Transfer { batches, .. }] => batches.clone(),
+                other => panic!("not one transfer step: {other:?}"),
+            }
+        };
+        let jobs = super::copy_into(&src, &dst).unwrap();
+        let sources: Vec<_> = (0..65 * 70).map(|i| Some([i / 70, i % 70])).collect();
+        let repack = super::repack_padded_into(&src, &sources, &dst, 0).unwrap();
+        assert_eq!(jobs.len(), 3 * 3);
+        for (tile, (job, repacked)) in jobs.iter().zip(&repack).enumerate() {
+            let whole = tile / 3 < 2 && tile % 3 < 2;
+            if whole {
+                let b = batches(job);
+                assert_eq!(b.len(), 1, "tile {tile}");
+                assert_eq!([b[0].read.len(), b[0].write.len()], [1, 1], "tile {tile}");
+                assert_eq!(
+                    b[0].read[0][3],
+                    src.slot(tile).offset() as u32,
+                    "tile {tile}"
+                );
+                assert_eq!(
+                    b[0].write[0][3],
+                    (dst.slot(tile).offset() + tt_isa::dm::TILE_DATA) as u32,
+                    "tile {tile}"
+                );
+            } else {
+                let pairs = |b: Vec<TransferBatch>| -> Vec<_> {
+                    b.into_iter().map(|b| (b.read, b.write)).collect()
+                };
+                assert_eq!(
+                    pairs(batches(job)),
+                    pairs(batches(repacked)),
+                    "edge tile {tile}"
+                );
+            }
+        }
+        let (other, _) = super::zeros(&mut alloc, [64, 70]).unwrap();
+        assert!(super::copy_into(&src, &other).is_err(), "shapes differ");
     }
 
     /// The quantize as loop items is the quantize: the backend receives the same stream,

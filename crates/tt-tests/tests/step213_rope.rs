@@ -12,6 +12,14 @@
 //! - **One op where `q` and `k` are a projection's views** (`burn_tt::rope_count`, which also
 //!   sees `Tt`'s fusion stream, run off the caller's thread); a plain `[1, heads, t, d]` (heads as
 //!   rows, whose tables would need a row broadcast) composes, the same bits.
+//! - **A batch of sequences** (`[n, heads, 1, d]` from an `[n, 1, width]` projection, a batched
+//!   decode step's): with one table row a sequence (`Rope::each`, `[n, 1, 1, d]`, each sequence at
+//!   its own position) one op, bit for bit the composition, so no sequence takes another's row;
+//!   with one row for every sequence (`Rope::at`, `[1, 1, 1, d]`, a row broadcast) it composes,
+//!   the same bits.
+//! - **A batch of prompts' chunks** (`[n, heads, t, d]` from an `[n, t, width]` projection, a
+//!   chunk of several prompts at one start, W3): one `[1, 1, t, d]` table for every sequence, the
+//!   same bits as the composition; one op where `t` is whole tile rows.
 //! - **Natively:** nothing staged or computed on the host (`TtBackend`'s report).
 //!
 //! Negative control: the tables swapped give other bits.
@@ -56,9 +64,9 @@ fn composed<B: Backend>(x: Tensor<B, 4>, cos: Tensor<B, 4>, sin: Tensor<B, 4>) -
     x * cos + Tensor::cat(vec![x2, x1], 3) * sin
 }
 
-/// The rope tables at `t` positions from `start`, as `Llama` selects them.
+/// The rope tables at `t` positions from 5, as `Llama` selects them.
 fn tables<B: Backend>(t: usize, d: usize, device: &B::Device) -> (Tensor<B, 4>, Tensor<B, 4>) {
-    let table = Rope::<B>::table(64, d, 10_000.0, burn::tensor::DType::F32, device);
+    let table = Rope::<B>::table(128, d, 10_000.0, burn::tensor::DType::F32, device);
     let at = Tensor::<B, 1, Int>::from_data(
         TensorData::new((5..5 + t as i32).collect::<Vec<_>>(), [t]),
         device,
@@ -130,15 +138,110 @@ fn cases<B: Backend>(device: &B::Device) {
     }
 }
 
+/// A batched decode step's `q` and `k`: `n` sequences' rows of one projection, each sequence at
+/// its own position (distinct, so a table row applied to the wrong sequence changes bits).
+fn batched_cases<B: Backend>(device: &B::Device) {
+    for d in [64usize, 128] {
+        for n in [5usize, 32] {
+            let (h, kv) = (9usize, 3usize);
+            let width = (h + 2 * kv) * d;
+            let row = Tensor::<B, 3>::from_data(
+                TensorData::new(values((d + n) as u64, n * width), [n, 1, width]),
+                device,
+            );
+            let _ = (row.clone() * 1.0).sum().into_data();
+            let table = Rope::<B>::table(64, d, 10_000.0, burn::tensor::DType::F32, device);
+            let positions = Tensor::<B, 1, Int>::from_data(
+                TensorData::new((0..n as i32).map(|b| (b * 7 + 3) % 64).collect(), [n]),
+                device,
+            );
+            let (cos, sin) = table.each(positions).tables();
+            assert_eq!(cos.dims(), [n, 1, 1, d]);
+            let what = |x: &str| format!("{x}, head_dim {d}, {n} sequences, {h} heads over {kv}");
+            check(
+                &what("q of a batch, a row a sequence"),
+                heads(&row, 0, h, d),
+                cos.clone(),
+                sin.clone(),
+                true,
+            );
+            check(
+                &what("k of a batch, a row a sequence"),
+                heads(&row, h * d, kv, d),
+                cos,
+                sin,
+                true,
+            );
+            // One position's row for every sequence: a row broadcast, composed.
+            let (cos, sin) = table
+                .at(Tensor::<B, 1, Int>::from_data(
+                    TensorData::new(vec![9], [1]),
+                    device,
+                ))
+                .tables();
+            check(
+                &what("k of a batch, one row for all"),
+                heads(&row, h * d, kv, d),
+                cos,
+                sin,
+                false,
+            );
+        }
+    }
+}
+
+/// A batched prefill chunk's `q` and `k`: `n` prompts' `t` rows each of one projection, every
+/// sequence at the same positions, so one `[1, 1, t, d]` table serves them all.
+fn batched_chunk_cases<B: Backend>(device: &B::Device) {
+    for d in [64usize, 128] {
+        for (n, t, native) in [(3usize, 64usize, true), (5, 4, false)] {
+            let (h, kv) = (9usize, 3usize);
+            let width = (h + 2 * kv) * d;
+            let row = Tensor::<B, 3>::from_data(
+                TensorData::new(values((d + n + t) as u64, n * t * width), [n, t, width]),
+                device,
+            );
+            let _ = (row.clone() * 1.0).sum().into_data();
+            let (cos, sin) = tables::<B>(t, d, device);
+            assert_eq!(cos.dims(), [1, 1, t, d]);
+            let what = |x: &str| {
+                format!("{x}, head_dim {d}, {n} sequences of {t} rows, {h} heads over {kv}")
+            };
+            check(
+                &what("q of a batch's chunks"),
+                heads(&row, 0, h, d),
+                cos.clone(),
+                sin.clone(),
+                native,
+            );
+            check(
+                &what("k of a batch's chunks"),
+                heads(&row, h * d, kv, d),
+                cos,
+                sin,
+                native,
+            );
+        }
+    }
+}
+
 #[test]
 fn rope_is_the_composition_bit_for_bit_on_tt_backend() {
     with_device(Config::default(), |d| {
-        let ((), report) = burn_tt::with_report(|| cases::<TtBackend>(&d));
+        let ((), report) = burn_tt::with_report(|| {
+            cases::<TtBackend>(&d);
+            batched_cases::<TtBackend>(&d);
+            batched_chunk_cases::<TtBackend>(&d)
+        });
         assert_native_model(&report);
     });
 }
 
 #[test]
 fn rope_is_the_composition_bit_for_bit_on_tt() {
-    with_device(Config::default(), |d| cases::<Tt>(&d));
+    with_device(Config::default(), |d| {
+        cases::<Tt>(&d);
+        batched_cases::<Tt>(&d);
+        batched_chunk_cases::<Tt>(&d)
+    });
 }

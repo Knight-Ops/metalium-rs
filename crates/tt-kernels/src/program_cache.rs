@@ -106,6 +106,7 @@ pub enum Event {
     UnprotectAll,
     UnpinAll,
     ClearUnheld,
+    ClearUnprotected,
     Clear,
     /// A program resident when logging began, as it was: the state the log starts from, least
     /// recently used first (the order eviction takes them in).
@@ -152,6 +153,7 @@ impl Event {
             Event::UnprotectAll => "unprotect_all".into(),
             Event::UnpinAll => "unpin_all".into(),
             Event::ClearUnheld => "clear_unheld".into(),
+            Event::ClearUnprotected => "clear_unprotected".into(),
             Event::Clear => "clear".into(),
             Event::Resident {
                 hash,
@@ -211,6 +213,7 @@ impl Event {
             "unprotect_all" => Event::UnprotectAll,
             "unpin_all" => Event::UnpinAll,
             "clear_unheld" => Event::ClearUnheld,
+            "clear_unprotected" => Event::ClearUnprotected,
             "clear" => Event::Clear,
             "resident" => Event::Resident {
                 hash: n(1)?,
@@ -702,6 +705,17 @@ impl ProgramCache {
         }
     }
 
+    /// Evict everything nothing in flight runs and the capture in progress does not protect,
+    /// programs traces hold too (a replay restores them, `Session::replay`): what a capture
+    /// refused by its own programs scattered between others' ([`Room::largest`]) is taken again
+    /// in, so first fit packs its programs from the region's base.
+    pub fn clear_unprotected(&mut self) {
+        self.note(|_| Event::ClearUnprotected);
+        while let Some(i) = self.resident.iter().position(|r| !r.pinned && !r.protected) {
+            self.evict(i);
+        }
+    }
+
     /// [`ProgramCache::clear`], over `region` from now on: a gate's smaller cache. Its counters go
     /// on (a trace's holds and restore stamp name the cache's earlier life, so it restores).
     pub fn resize(&mut self, region: Region) {
@@ -966,6 +980,69 @@ mod tests {
         c.clear_unheld();
         assert!(matches!(c.place(&[1, 2, 3]), Ok(Placed::Hit(at)) if at == a));
         assert!(!c.hold(b), "the unheld program was evicted");
+    }
+
+    /// A capture whose programs went in between another trace's is refused a program its bytes
+    /// would fit once the other's are evicted: its own are scattered. Taken again after
+    /// [`ProgramCache::clear_unprotected`], its programs pack from the base and the program fits;
+    /// the other trace's still restore where they name, evicting the new one's.
+    #[test]
+    fn a_capture_scattered_between_held_programs_fits_once_taken_again_in_a_cleared_cache() {
+        let mut c = ProgramCache::new(region(0x1000));
+        let held: Vec<Arc<[u32]>> = (0..8).map(|t| prog(t, 64).into()).collect();
+        let capture: Vec<Arc<[u32]>> = (8..16).map(|t| prog(t, 64).into()).collect();
+        let wide: Arc<[u32]> = prog(99, 256).into();
+        let take = |c: &mut ProgramCache, programs: &[Arc<[u32]>]| -> Vec<u64> {
+            programs
+                .iter()
+                .map(|p| match c.place_hashed(p, hash(p)) {
+                    Ok(Placed::Upload(at)) => at,
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        // The other trace's programs and the capture's, alternating over the region.
+        let mut held_at = Vec::new();
+        for (h, p) in held.iter().zip(&capture) {
+            held_at.extend(take(&mut c, std::slice::from_ref(h)));
+            let at = take(&mut c, std::slice::from_ref(p))[0];
+            c.protect(at);
+        }
+        for &at in &held_at {
+            assert!(c.hold(at));
+        }
+        c.unpin_all();
+        assert!(matches!(
+            c.place_hashed_evicting(&wide, hash(&wide), true),
+            Err(CacheError::Full { .. })
+        ));
+        let room = c.room();
+        assert_eq!((room.protected, room.largest), (2048, 256));
+        assert!(room.region - room.protected >= wide.len() as u64 * 4);
+        // The refused capture ends; taken again in a cleared cache.
+        c.unprotect_all();
+        c.unpin_all();
+        c.clear_unprotected();
+        assert_eq!(c.resident_bytes(), 0, "held programs are evicted too");
+        let again = take(&mut c, &capture);
+        assert_eq!(
+            again,
+            (0..8).map(|i| 0x14_1000 + i * 256).collect::<Vec<_>>()
+        );
+        for &at in &again {
+            c.protect(at);
+        }
+        assert!(matches!(
+            c.place_hashed_evicting(&wide, hash(&wide), true),
+            Ok(Placed::Upload(_))
+        ));
+        // The other trace's replay puts its first program back where it names it.
+        c.unprotect_all();
+        c.unpin_all();
+        assert_eq!(
+            c.restore(&held[0], hash(&held[0]), held_at[0], true),
+            Ok(Placed::Upload(held_at[0]))
+        );
     }
 
     #[test]

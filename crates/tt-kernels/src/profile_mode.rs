@@ -139,8 +139,27 @@ pub struct OpTime {
     pub barrier: u64,
     /// In `KERNEL_WAIT`: waiting for the op's kernels to retire.
     pub kernels: u64,
-    /// In `LAUNCH`, `KERNEL`, `CB` and `POKE` entries.
+    /// In `LAUNCH`, `KERNEL`, `CB`, `POKE` and `POKE_RUN` entries: the sum of [`OpTime::poke`],
+    /// [`OpTime::launch`] and [`OpTime::cb`].
     pub control: u64,
+    /// Of `control`: writing role descriptors (`POKE` entries, `POKE_RUN` records).
+    pub poke: u64,
+    /// Of `control`: posting a generation to the roles (`LAUNCH`, `KERNEL`).
+    pub launch: u64,
+    /// Of `control`: the pair's stream credits (`CB` entries).
+    pub cb: u64,
+    /// B starting a pair: its checks of NC, the pair's dataflow initialized, the writer section
+    /// posted (`tt_isa::dm::trace_mode::PAIR_START`). Replays, [`Detail::Ops`] and `Pipeline`.
+    pub pair_start: u64,
+    /// B patching a landed trace chunk and counting its progress
+    /// (`tt_isa::dm::trace_mode::PATCH`). Replays, [`Detail::Ops`] and `Pipeline`.
+    pub patch: u64,
+    /// B issuing the next pair's first reader chunk ahead (`tt_isa::dm::trace_mode::READ_AHEAD`).
+    /// Replays, [`Detail::Ops`] and `Pipeline`.
+    pub read_ahead: u64,
+    /// In `WAIT_CREDIT` and `CREDIT` entries ([`Detail::Pipeline`] only: multicast
+    /// strips' frees and waits).
+    pub credit: u64,
     /// B fetching the trace from GDDR: a chunk of its stream or of a `PAIR_CALL`'s reader section,
     /// read and waited for (`tt_isa::dm::trace_mode::FETCH`). Replays, [`Detail::Ops`] only.
     pub fetch: u64,
@@ -165,6 +184,11 @@ pub struct OpTime {
     /// near ~3.3 cycles a word is the runner's own rate: the kernel is bound by its pushing;
     /// far more, the pushes stalled on a full FIFO behind the backend or a semaphore.
     pub words: u64,
+    /// Stamps the attribution dropped, a count: a begin whose kind was still open (the timestamper
+    /// repeats or drops stamps written back to back, `tt_isa::mailbox::trace::BATCH_BASE`; no
+    /// phase nests in itself, so the open one lost its end) or an end with nothing open. Not a
+    /// share of the span.
+    pub unmatched: u64,
 }
 
 /// The most cycles a word an op's pushing may take and still count as bound by the pushing
@@ -237,6 +261,11 @@ impl OpBytes {
             }
         }
         out
+    }
+
+    /// Of [`Self::span_endpoint`], each channel's bytes over its endpoints.
+    pub fn span_channels(&self) -> [u64; CHANNELS] {
+        self.span_endpoint().map(|ports| ports.iter().sum())
     }
 
     /// Count `entries` (a list, a stream or a section; `PAIR` headers, credits and control entries
@@ -322,8 +351,16 @@ impl OpTime {
             // `Full` stamps every `WAIT` as itself: moving data, not a prefetch's own stamp.
             data += std::mem::take(&mut self.prefetch);
         }
-        let known =
-            self.barrier + self.kernels + self.control + self.fetch + self.writer + self.prefetch;
+        let known = self.barrier
+            + self.kernels
+            + self.control
+            + self.fetch
+            + self.writer
+            + self.prefetch
+            + self.pair_start
+            + self.patch
+            + self.read_ahead
+            + self.credit;
         match detail {
             Detail::Ops | Detail::Pipeline => self.data = self.span.saturating_sub(known),
             Detail::Full => {
@@ -347,25 +384,59 @@ impl Classes {
     fn see(&mut self, event: Event, t: u64) {
         match event {
             Event::Entry {
-                begin: true, op, ..
-            } => self.open.push((op, t)),
+                begin: true,
+                op,
+                arg,
+            } => {
+                // No phase nests in itself: an open one of the kind lost its end, or this begin
+                // is the timestamper's repeat of it. The later begin is kept.
+                let begin = op | arg << 8;
+                if let Some(at) = self.open.iter().position(|&(o, _)| o == begin) {
+                    self.open.remove(at);
+                    self.time.unmatched += 1;
+                }
+                self.open.push((begin, t));
+            }
             Event::Entry {
                 begin: false,
-                op: end,
-                ..
+                op,
+                arg,
             } => {
+                // An entry's detail, op and argument: a phase B stamps as a pseudo-entry
+                // (`tt_isa::dm::trace_mode`) shares its op with another told apart by its argument.
+                let end = op | arg << 8;
                 if let Some(at) = self.open.iter().rposition(|&(o, _)| o == end) {
                     let (_, t0) = self.open.remove(at);
                     let d = t.saturating_sub(t0);
+                    use tt_isa::dm::trace_mode as m;
                     match end {
-                        op::BARRIER => self.time.barrier += d,
-                        op::KERNEL_WAIT => self.time.kernels += d,
-                        op::LAUNCH | op::KERNEL | op::CB | op::POKE => self.time.control += d,
-                        tt_isa::dm::trace_mode::FETCH => self.time.fetch += d,
-                        tt_isa::dm::trace_mode::WRITER_WAIT => self.time.writer += d,
-                        tt_isa::dm::trace_mode::PREFETCH_WAIT => self.time.prefetch += d,
-                        _ => self.data += d,
+                        m::FETCH => self.time.fetch += d,
+                        m::WRITER_WAIT => self.time.writer += d,
+                        m::PREFETCH_WAIT => self.time.prefetch += d,
+                        m::PAIR_START => self.time.pair_start += d,
+                        m::PATCH => self.time.patch += d,
+                        m::READ_AHEAD => self.time.read_ahead += d,
+                        _ => match op {
+                            op::BARRIER => self.time.barrier += d,
+                            op::KERNEL_WAIT => self.time.kernels += d,
+                            op::POKE | tt_isa::dm::record::POKE_RUN => {
+                                self.time.poke += d;
+                                self.time.control += d;
+                            }
+                            op::LAUNCH | op::KERNEL => {
+                                self.time.launch += d;
+                                self.time.control += d;
+                            }
+                            op::CB => {
+                                self.time.cb += d;
+                                self.time.control += d;
+                            }
+                            op::WAIT_CREDIT | op::CREDIT => self.time.credit += d,
+                            _ => self.data += d,
+                        },
                     }
+                } else {
+                    self.time.unmatched += 1;
                 }
             }
             Event::RolePush { what, amount } => match what {
@@ -803,6 +874,65 @@ pub struct Batch {
     pub credit_wait: u64,
     /// B's credits (`CREDIT`) inside the batch, in cycles: a reader freeing its half for a sender.
     pub credit: u64,
+    /// The run's role totals, on its last batch only ([`RoleTotals`]); zero on the others.
+    pub roles: RoleTotals,
+}
+
+/// One streamed run's totals for each role, T0, T1 and T2 (`tt_isa::mailbox::ROLE_TOTAL_WORDS`,
+/// from B's batch log record), in cycles, to within 64. What tells a role's feed from the
+/// backpressure on it: its pushing a word ([`RoleTotals::cycles_a_word`]) near the runner's own
+/// rate ([`PUSH_BOUND_CYCLES_A_WORD`]) is the core's cost a word, which fused code or the `MOP`
+/// would cut; far above it, the pushes stalled on a full instruction FIFO behind a busy unit or a
+/// semaphore, which they would not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RoleTotals {
+    /// Pushing instruction words.
+    pub push: [u64; 3],
+    /// After pushing, waiting for the coprocessor to retire them (each batch's drain).
+    pub drain: [u64; 3],
+    /// The words pushed (fused code's not counted).
+    pub words: [u64; 3],
+    /// Waiting on the stream before a batch: T0's input wait, T2's output reserve; T1's is 0.
+    pub wait: [u64; 3],
+    /// Retiring each batch in lockstep with the other roles (`retire_batch`).
+    pub retire: [u64; 3],
+}
+
+impl RoleTotals {
+    /// From a record's tail: [`tt_isa::mailbox::ROLE_TOTAL_WORDS`] a role, T0's first.
+    pub fn from_words(v: &[u64]) -> Self {
+        let n = tt_isa::mailbox::ROLE_TOTAL_WORDS as usize;
+        let mut r = Self::default();
+        for t in 0..3 {
+            let at = |k: usize| v.get(n * t + k).copied().unwrap_or(0);
+            r.push[t] = at(0);
+            r.drain[t] = at(1);
+            r.words[t] = at(2);
+            r.wait[t] = at(3);
+            r.retire[t] = at(4);
+        }
+        r
+    }
+
+    pub fn add(&mut self, o: &RoleTotals) {
+        for t in 0..3 {
+            self.push[t] += o.push[t];
+            self.drain[t] += o.drain[t];
+            self.words[t] += o.words[t];
+            self.wait[t] += o.wait[t];
+            self.retire[t] += o.retire[t];
+        }
+    }
+
+    /// Role `t`'s pushing a word, cycles; `None` if it pushed nothing counted.
+    pub fn cycles_a_word(&self, t: usize) -> Option<f64> {
+        (self.words[t] > 0).then(|| self.push[t] as f64 / self.words[t] as f64)
+    }
+
+    /// Whether any role measured anything (an image or a run that kept no totals has none).
+    pub fn any(&self) -> bool {
+        *self != Self::default()
+    }
 }
 
 impl Batch {
@@ -992,6 +1122,12 @@ pub struct PipeStats {
     pub credit: u64,
     /// The unit's NC on the op ([`NcStats`]), when its log was kept.
     pub nc: NcStats,
+    /// The roles' totals over the op's runs on the unit ([`RoleTotals`]).
+    pub roles: RoleTotals,
+    /// Each batch's T0 pop to its T2 push, summed: how long a batch's input half outlives its
+    /// consumption while its outputs pack (roadmap W2's (2): a gather guarded by the half's
+    /// consumption, not its packing, would start this much earlier).
+    pub packing_tail: u64,
 }
 
 impl PipeStats {
@@ -1029,6 +1165,8 @@ impl PipeStats {
             }
             s.credit_wait += b.credit_wait;
             s.credit += b.credit;
+            s.roles.add(&b.roles);
+            s.packing_tail += b.t2[2].saturating_sub(b.t0[2]);
             if i > 0 {
                 ideal += len(b.read()).max(len(batches[i - 1].kernel()));
             }
@@ -1073,6 +1211,8 @@ impl PipeStats {
         self.credit_wait += o.credit_wait;
         self.credit += o.credit;
         self.nc.add(&o.nc);
+        self.roles.add(&o.roles);
+        self.packing_tail += o.packing_tail;
     }
 }
 
@@ -1155,8 +1295,8 @@ pub fn splice_batch_log(events: Vec<TraceEvent>, log: &[u32]) -> Vec<TraceEvent>
             continue;
         };
         let n = (header & (ev::BATCH_TRUNCATED - 1)) as usize;
-        let Some(times) = log.get(record + 1..record + 1 + 2 * BATCH_TIME_WORDS as usize * n)
-        else {
+        let end = record + 1 + 2 * BATCH_TIME_WORDS as usize * n;
+        let Some(times) = log.get(record + 1..end) else {
             out.push(e);
             continue;
         };
@@ -1169,8 +1309,24 @@ pub fn splice_batch_log(events: Vec<TraceEvent>, log: &[u32]) -> Vec<TraceEvent>
             token: ev::token_with(ev::MOVER, ev::BATCH_TIME, 0),
             cycles: e.cycles.saturating_sub(u64::from(low.wrapping_sub(t))),
         }));
+        // The roles' run totals after the times, at the base's time.
+        let totals = 3 * tt_isa::mailbox::ROLE_TOTAL_WORDS as usize;
+        if let Some(totals) = log.get(end..end + totals) {
+            out.extend(totals.iter().map(|&v| TraceEvent {
+                token: ev::token_with(ev::MOVER, ev::BATCH_TOTAL, total_detail(v)),
+                cycles: e.cycles,
+            }));
+        }
     }
     out
+}
+
+/// A run total's [`tt_isa::mailbox::trace::BATCH_TOTAL`] detail: in units of
+/// `1 << PUSH_UNIT_SHIFT`, rounded, saturated.
+fn total_detail(v: u32) -> u32 {
+    use tt_isa::mailbox::trace as ev;
+    let half = 1u64 << (ev::PUSH_UNIT_SHIFT - 1);
+    ((u64::from(v) + half) >> ev::PUSH_UNIT_SHIFT).min(u64::from(ev::DETAIL_MAX)) as u32
 }
 
 /// The host's half of RISCV NC's entry log (`tt_isa::dm::nc_log`): unit `u`'s stamps since its
@@ -1328,6 +1484,9 @@ pub fn unit_pipes(
     let mut nc_lost = 0u64;
     // A table being read: its batches, why it cannot be used (if it cannot), and its times so far.
     let mut table: Option<(usize, Option<usize>, Vec<u64>)> = None;
+    // The run totals after a table's times: the index in `batches` of its pair's last batch, if
+    // the pair was told, and the totals so far.
+    let mut totals: Option<(Option<usize>, Vec<u64>)> = None;
     let mut pairs = Vec::new();
     let mut open = None;
     for &(event, t) in &stamps[start..] {
@@ -1406,11 +1565,24 @@ pub fn unit_pipes(
                 drops += 1;
             }
             Event::BatchRepeat => out.repeats += 1,
+            Event::BatchTotal { amount } => {
+                let Some((_, v)) = totals.as_mut() else {
+                    continue;
+                };
+                v.push(amount);
+                if v.len() == 3 * tt_isa::mailbox::ROLE_TOTAL_WORDS as usize {
+                    let (at, v) = totals.take().expect("just matched");
+                    if let Some(b) = at.and_then(|i| batches.get_mut(i)) {
+                        b.roles = RoleTotals::from_words(&v);
+                    }
+                }
+            }
             Event::BatchTable {
                 batches: n,
                 truncated,
                 mismatched,
             } => {
+                totals = None;
                 if table.take().is_some() {
                     out.dropped[5] += 1;
                     drops += 1;
@@ -1464,9 +1636,11 @@ pub fn unit_pipes(
                     if let Some(why) = why {
                         out.dropped[why] += 1;
                         drops += 1;
+                        totals = Some((None, Vec::new()));
                     } else {
                         out.told += 1;
                         batches.extend(pair);
+                        totals = Some((batches.len().checked_sub(1), Vec::new()));
                     }
                     credits.clear();
                     inside.clear();
@@ -1477,6 +1651,7 @@ pub fn unit_pipes(
                 op: op::BARRIER,
                 ..
             } => {
+                totals = None;
                 let logged = NcStats::of(&std::mem::take(&mut nc), std::mem::take(&mut nc_lost));
                 open = Some((
                     t,
@@ -2112,6 +2287,13 @@ impl TraceSamples {
                         barrier: m(|t| t.barrier),
                         kernels: m(|t| t.kernels),
                         control: m(|t| t.control),
+                        poke: m(|t| t.poke),
+                        launch: m(|t| t.launch),
+                        cb: m(|t| t.cb),
+                        pair_start: m(|t| t.pair_start),
+                        patch: m(|t| t.patch),
+                        read_ahead: m(|t| t.read_ahead),
+                        credit: m(|t| t.credit),
                         fetch: m(|t| t.fetch),
                         writer: m(|t| t.writer),
                         prefetch: m(|t| t.prefetch),
@@ -2120,6 +2302,7 @@ impl TraceSamples {
                         push: m(|t| t.push),
                         drain: m(|t| t.drain),
                         words: m(|t| t.words),
+                        unmatched: m(|t| t.unmatched),
                     }
                 })
             })
@@ -2198,6 +2381,13 @@ impl Total {
         self.time.barrier += t.barrier;
         self.time.kernels += t.kernels;
         self.time.control += t.control;
+        self.time.poke += t.poke;
+        self.time.launch += t.launch;
+        self.time.cb += t.cb;
+        self.time.pair_start += t.pair_start;
+        self.time.patch += t.patch;
+        self.time.read_ahead += t.read_ahead;
+        self.time.credit += t.credit;
         self.time.fetch += t.fetch;
         self.time.writer += t.writer;
         self.time.prefetch += t.prefetch;
@@ -2205,6 +2395,7 @@ impl Total {
         self.time.other += t.other;
         self.time.push += t.push;
         self.time.drain += t.drain;
+        self.time.unmatched += t.unmatched;
         self.time.words += t.words;
     }
 }
@@ -2777,6 +2968,71 @@ impl ProfileReport {
     /// mean. B's columns (ring, issue, land) and the roles' (starve, kernel, out wait) run at once
     /// on different cores, so a row does not sum to 100%. *What-if saves* is the slowest unit's
     /// pipe less its batches perfectly overlapped ([`PipeStats::ideal`]), a share of its work.
+    /// The per-op floor: a replay's time by phase, the products (ops that gathered a `B` operand)
+    /// apart from the other ops, and the median other op's phases. What is not data, kernels or a
+    /// barrier is the mover's control: descriptors, launches, stream credits, a pair's start, a
+    /// chunk's patch, reads issued ahead, the trace's fetches and the wait for the writer.
+    fn floor_table(&self, out: &mut String, t: &TraceSamples, medians: &[Option<OpTime>]) {
+        let covered: Vec<(&OpInfo, &OpTime)> = t
+            .ops
+            .iter()
+            .zip(medians)
+            .filter_map(|(o, m)| m.as_ref().map(|m| (o, m)))
+            .collect();
+        let (products, rest): (Vec<_>, Vec<_>) = covered.iter().partition(|(o, _)| o.bytes.b > 0);
+        if rest.is_empty() {
+            return;
+        }
+        type Phase = (&'static str, fn(&OpTime) -> u64);
+        let phases: [Phase; 15] = [
+            ("descriptors (`POKE`, `POKE_RUN`)", |m| m.poke),
+            ("launch (`LAUNCH`, `KERNEL`)", |m| m.launch),
+            ("stream credits (`CB`)", |m| m.cb),
+            ("pair start", |m| m.pair_start),
+            ("chunk patch", |m| m.patch),
+            ("read ahead issued", |m| m.read_ahead),
+            ("trace fetch", |m| m.fetch),
+            ("writer wait", |m| m.writer),
+            ("strip credits", |m| m.credit),
+            ("prefetch wait", |m| m.prefetch),
+            ("kernels' wait", |m| m.kernels),
+            ("barrier", |m| m.barrier),
+            ("data", |m| m.data),
+            ("other", |m| m.other),
+            ("span", |m| m.span),
+        ];
+        let sum = |ops: &[&(&OpInfo, &OpTime)], f: fn(&OpTime) -> u64| -> u64 {
+            ops.iter().map(|(_, m)| f(m)).sum()
+        };
+        let mid = |ops: &[&(&OpInfo, &OpTime)], f: fn(&OpTime) -> u64| -> u64 {
+            median(ops.iter().map(|(_, m)| f(m)).collect())
+        };
+        let _ = writeln!(
+            out,
+            "\nThe per-op floor (unit 0's stamps; a replay's us, and the median other op's):\n\n\
+             | phase | products ({}), us | other ops ({}), us | an other op's median, us |\n\
+             |---|--:|--:|--:|",
+            products.len(),
+            rest.len()
+        );
+        for (name, f) in phases {
+            let _ = writeln!(
+                out,
+                "| {name} | {:.1} | {:.1} | {:.2} |",
+                self.us(sum(&products, f)),
+                self.us(sum(&rest, f)),
+                self.us(mid(&rest, f)),
+            );
+        }
+        let dropped = sum(&products, |m| m.unmatched) + sum(&rest, |m| m.unmatched);
+        let _ = writeln!(
+            out,
+            "\nStamps dropped as unmatched, a replay's median an op summed: {dropped} (a begin whose \
+             kind was still open, or an end with nothing open: the timestamper repeats or loses \
+             stamps written back to back)."
+        );
+    }
+
     fn pipeline_table(&self, out: &mut String, t: &TraceSamples) {
         if t.pipes.iter().all(Vec::is_empty) {
             return;
@@ -2891,6 +3147,57 @@ impl ProfileReport {
             .map(|(l, r)| (*l, r.samples, r.units, &r.sum, r.sender_units, &r.senders))
             .collect();
         self.sender_table(out, &senders);
+        let roles: Vec<(&str, u64, &PipeStats)> =
+            rows.iter().map(|(l, r)| (*l, r.units, &r.sum)).collect();
+        self.roles_table(out, &roles);
+    }
+
+    /// The roles in each label's streamed kernels, summed over its units ([`RoleTotals`]): each
+    /// role's pushing a word and its shares of the units' pipe (first grant to last push) spent
+    /// pushing, draining, waiting on its stream and retiring batches. A role's pushing a word at
+    /// or under [`PUSH_BOUND_CYCLES_A_WORD`] (marked `*`) runs at the core's own rate: its feed
+    /// binds it. Far above, its pushes stalled behind a busy unit or a semaphore.
+    fn roles_table(&self, out: &mut String, rows: &[(&str, u64, &PipeStats)]) {
+        if rows.iter().all(|(_, _, m)| !m.roles.any()) {
+            return;
+        }
+        let _ = writeln!(
+            out,
+            "\nThe roles in the streamed kernels (`Detail::Pipeline`, summed over units): each \
+             role's cycles a pushed word (`*` at or under {PUSH_BOUND_CYCLES_A_WORD}: its feed \
+             binds) and its shares of the pipe pushing, draining, waiting on its stream and \
+             retiring batches.\n\n\
+             | label | pipe us a unit | T0 c/w | T0 push | T0 drain | T0 wait | T0 retire | \
+             T1 c/w | T1 push | T1 drain | T1 retire | T2 c/w | T2 push | T2 drain | T2 wait | \
+             T2 retire |\n|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|"
+        );
+        let share = |part: u64, whole: u64| 100.0 * part as f64 / whole.max(1) as f64;
+        for (label, units, m) in rows.iter().filter(|(_, _, m)| m.roles.any()) {
+            let r = &m.roles;
+            let cw = |t: usize| match r.cycles_a_word(t) {
+                Some(c) if c <= PUSH_BOUND_CYCLES_A_WORD => format!("{c:.2}*"),
+                Some(c) => format!("{c:.2}"),
+                None => "-".to_string(),
+            };
+            let mut line = format!(
+                "| {label} | {:.1} |",
+                self.us(m.pipe) / (*units).max(1) as f64
+            );
+            for t in 0..3 {
+                let _ = write!(
+                    line,
+                    " {} | {:.0}% | {:.0}% |",
+                    cw(t),
+                    share(r.push[t], m.pipe),
+                    share(r.drain[t], m.pipe)
+                );
+                if t != 1 {
+                    let _ = write!(line, " {:.0}% |", share(r.wait[t], m.pipe));
+                }
+                let _ = write!(line, " {:.0}% |", share(r.retire[t], m.pipe));
+            }
+            let _ = writeln!(out, "{line}");
+        }
     }
 
     /// [`Detail::Pipeline`]'s units that send strips on (`tile_op::multicast`), and every unit's NC
@@ -3032,8 +3339,15 @@ impl ProfileReport {
             "source\tindex\tlabel\twhat\tunit\tbatch\twork_us\treserve_us\tgranted_us\tissued_us\t\
              landed_us\tt0_wait_us\tt0_ready_us\tt0_pop_us\tt2_wait_us\tt2_reserved_us\tt2_push_us\t\
              transfer_reserve_us\ttransfer_granted_us\ttransfer_push_us\ttransfer_landed_us\t\
-             credit_wait_us\tcredit_us\n",
+             credit_wait_us\tcredit_us",
         );
+        // The run's role totals, on its last batch's line (`RoleTotals`), zero on the others.
+        for t in 0..3 {
+            for what in ["push_us", "drain_us", "words", "wait_us", "retire_us"] {
+                let _ = write!(out, "\tt{t}_{what}");
+            }
+        }
+        out.push('\n');
         for (&id, t) in &self.traces {
             let source = name(id);
             for (i, (o, units)) in t.ops.iter().zip(&t.pipe_batches).enumerate() {
@@ -3063,6 +3377,18 @@ impl ProfileReport {
                             self.us(x.credit_wait),
                             self.us(x.credit)
                         );
+                        let r = &x.roles;
+                        for t in 0..3 {
+                            let _ = write!(
+                                out,
+                                "\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}",
+                                self.us(r.push[t]),
+                                self.us(r.drain[t]),
+                                r.words[t],
+                                self.us(r.wait[t]),
+                                self.us(r.retire[t])
+                            );
+                        }
                         out.push('\n');
                     }
                 }
@@ -3073,11 +3399,17 @@ impl ProfileReport {
 
     /// Every trace op's units, one line each, tab-separated: each unit's median work (from its last
     /// barrier's release to its arrival at the op's) and wait there, in microseconds, and its work's
-    /// 10th and 90th percentiles over the replays (last, so readers by position are unchanged).
+    /// 10th and 90th percentiles over the replays; then the GDDR bytes it read in the op's span from
+    /// each channel (`ch0_mb`.., [`OpBytes::span_endpoint`]), which say whether a unit's time follows
+    /// the channels it reads. New columns go last, so readers by position are unchanged.
     pub fn skew_tsv(&self, name: &dyn Fn(u64) -> String) -> String {
         let mut out = String::from(
-            "source\tindex\tlabel\twhat\tunit\tsamples\twork_us\twait_us\tspan_mb\tahead_mb\tspan_gbps\tpush_us\tdrain_us\tpush_words\twork_p10_us\twork_p90_us\n",
+            "source\tindex\tlabel\twhat\tunit\tsamples\twork_us\twait_us\tspan_mb\tahead_mb\tspan_gbps\tpush_us\tdrain_us\tpush_words\twork_p10_us\twork_p90_us",
         );
+        for c in 0..CHANNELS {
+            let _ = write!(out, "\tch{c}_mb");
+        }
+        out.push('\n');
         for (&id, t) in &self.traces {
             let source = name(id);
             for (i, (o, units)) in t.ops.iter().zip(t.unit_medians()).enumerate() {
@@ -3085,7 +3417,10 @@ impl ProfileReport {
                     let u = m.unit;
                     let span = o.unit_span_bytes(u);
                     let ahead = o.unit_bytes(u).map_or(0, |b| b.ahead);
-                    let _ = writeln!(
+                    let channels = o
+                        .unit_bytes(u)
+                        .map_or([0; CHANNELS], OpBytes::span_channels);
+                    let _ = write!(
                         out,
                         "{source}\t{i}\t{}\t{}\t{u}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.1}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}",
                         o.label,
@@ -3102,6 +3437,10 @@ impl ProfileReport {
                         self.us(m.work_p10),
                         self.us(m.work_p90),
                     );
+                    for b in channels {
+                        let _ = write!(out, "\t{:.3}", b as f64 / 1e6);
+                    }
+                    out.push('\n');
                 }
             }
         }
@@ -3388,6 +3727,7 @@ impl ProfileReport {
             );
             self.label_table(&mut out, &rows, "ops");
             self.bytes_tables(&mut out, t, &medians);
+            self.floor_table(&mut out, t, &medians);
             self.reads_table(&mut out, t, &medians);
             self.tails_table(&mut out, t, &medians);
             self.skew_table(&mut out, t);
@@ -3430,7 +3770,7 @@ impl ProfileReport {
     /// (medians over their samples). Microseconds.
     pub fn tsv(&self, name: &dyn Fn(u64) -> String) -> String {
         let mut out = String::from(
-            "source\tindex\tlabel\twhat\tunits\tsamples\tspan_us\tbarrier_us\tkernels_us\tcontrol_us\tdata_us\tother_us\tread_bytes\twrite_bytes\treads\twrites\ta_bytes\tb_bytes\tgbps\tfetch_us\twriter_us\tahead_bytes\tprefetch_us\tpush_us\tdrain_us\tpush_words\tcard_read_bytes\tcard_read_gbps\n",
+            "source\tindex\tlabel\twhat\tunits\tsamples\tspan_us\tbarrier_us\tkernels_us\tcontrol_us\tdata_us\tother_us\tread_bytes\twrite_bytes\treads\twrites\ta_bytes\tb_bytes\tgbps\tfetch_us\twriter_us\tahead_bytes\tprefetch_us\tpush_us\tdrain_us\tpush_words\tcard_read_bytes\tcard_read_gbps\tpoke_us\tlaunch_us\tcb_us\tpair_start_us\tpatch_us\tread_ahead_us\tcredit_us\n",
         );
         let none = OpBytes::default();
         // The math role's totals: an eager op's on its longest unit, a trace op's on its slowest.
@@ -3448,7 +3788,7 @@ impl ProfileReport {
             };
             let _ = writeln!(
                 out,
-                "{source}\t{i}\t{}\t{}\t{}\t{n}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\t{issued}\t{issued_gbps}",
+                "{source}\t{i}\t{}\t{}\t{}\t{n}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\t{issued}\t{issued_gbps}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}",
                 o.0,
                 o.1,
                 o.2,
@@ -3472,6 +3812,13 @@ impl ProfileReport {
                 self.us(push),
                 self.us(drain),
                 words,
+                self.us(t.poke),
+                self.us(t.launch),
+                self.us(t.cb),
+                self.us(t.pair_start),
+                self.us(t.patch),
+                self.us(t.read_ahead),
+                self.us(t.credit),
             );
         };
         for (i, s) in self.eager.iter().enumerate() {
@@ -3681,6 +4028,83 @@ mod tests {
             assert_eq!((o.control, o.kernels, o.barrier), (2, 30, 9));
             assert_eq!(o.data, 50 - 2 - 30 - 9, "the rest is data in Ops detail");
         }
+    }
+
+    /// The per-op floor: each control phase B stamps lands in its own class, a pseudo-entry told
+    /// from another of the same op by its argument (`FETCH`, `PATCH` and `READ_AHEAD` are all
+    /// `CALL`; `PAIR_START` and `WRITER_WAIT` both `PAIR_CALL`), and the rest is data.
+    #[test]
+    fn each_control_phase_of_a_pair_lands_in_its_own_class() {
+        use tt_isa::dm::{entry_detail, record, trace_mode as m};
+        let cb = entry_detail(&[op::CB, 0, 1, 0, 0, 0, 0, 0]);
+        let wait_credit = entry_detail(&[op::WAIT_CREDIT, 0, 0, 0, 0, 0, 0, 0]);
+        let mut v = vec![e(ev::LIST_BEGIN, 1, 0)];
+        let phases: [(u32, u64); 13] = [
+            (m::FETCH, 3),
+            (m::PATCH, 5),
+            (m::READ_AHEAD, 7),
+            (m::PAIR_START, 11),
+            (record::POKE_RUN, 13),
+            (op::POKE, 1),
+            (op::LAUNCH, 17),
+            (cb, 19),
+            (wait_credit, 23),
+            (op::KERNEL_WAIT, 29),
+            (m::READ_AHEAD, 2),
+            (m::WRITER_WAIT, 31),
+            (op::BARRIER, 37),
+        ];
+        let mut t = 0;
+        for (detail, d) in phases {
+            t += 1;
+            v.extend(entry(detail, t, t + d));
+            t += d;
+        }
+        v.push(e(ev::LIST_END, 1, t + 1));
+        let ops = attribute_replay(&v, 0, Detail::Pipeline);
+        assert_eq!(ops.len(), 1);
+        let o = ops[0];
+        assert_eq!(
+            (o.fetch, o.patch, o.read_ahead, o.pair_start, o.writer),
+            (3, 5, 7 + 2, 11, 31)
+        );
+        assert_eq!((o.poke, o.launch, o.cb, o.credit), (13 + 1, 17, 19, 23));
+        assert_eq!(o.control, o.poke + o.launch + o.cb);
+        assert_eq!((o.kernels, o.barrier), (29, 37));
+        let stamped: u64 = phases.iter().map(|&(_, d)| d).sum();
+        assert_eq!(o.span, t);
+        assert_eq!(
+            o.data,
+            t - stamped,
+            "data is the gaps between stamped phases"
+        );
+    }
+
+    #[test]
+    fn a_repeated_or_lost_stamp_never_stretches_a_phase() {
+        // The timestamper repeats a begin written back to back, and later loses one: the
+        // repeat must not stay open for the next chunk's end to close (a patch longer than its
+        // op, Qwen3.5-4B's profile `1795800039`).
+        use tt_isa::dm::trace_mode as m;
+        let v = vec![
+            e(ev::LIST_BEGIN, 1, 0),
+            e(ev::ENTRY_BEGIN, m::PATCH, 10),
+            e(ev::ENTRY_BEGIN, m::PATCH, 12),
+            e(ev::ENTRY_END, m::PATCH, 15),
+            // The next chunk's patch: its begin lost.
+            e(ev::ENTRY_END, m::PATCH, 25),
+            e(ev::ENTRY_BEGIN, op::BARRIER, 30),
+            e(ev::ENTRY_END, op::BARRIER, 31),
+            e(ev::LIST_END, 1, 32),
+        ];
+        let ops = attribute_replay(&v, 0, Detail::Ops);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].patch, 3, "the repeat's end only");
+        assert_eq!(
+            ops[0].unmatched, 2,
+            "the repeat and the end without a begin"
+        );
+        assert!(ops[0].patch <= ops[0].span);
     }
 
     #[test]
@@ -4059,9 +4483,73 @@ mod tests {
                 pipe: 384 - 108,
                 // 62 for batch 0's reads, then max(66, 64), then batch 1's kernel.
                 ideal: 62 + 66 + 64,
+                // Each batch packed 32 after T0 popped it (224 -> 256, 352 -> 384).
+                packing_tail: 32 + 32,
                 ..PipeStats::default()
             }
         );
+    }
+
+    /// A record's role totals (`mailbox::ROLE_TOTAL_WORDS` a role, after the times) come out as
+    /// `BATCH_TOTAL`s at the base's time, rounded to the unit; `unit_pipes` puts them on the told
+    /// pair's last batch, and the op's stats sum them. A record without them (the log ended) adds
+    /// none, and totals after a dropped table, or short of a role's, go nowhere.
+    #[test]
+    fn a_runs_role_totals_ride_with_its_last_batch() {
+        // In units of 64, five a role (push, drain, words, wait, retire): T0, T1 (no words
+        // counted: fused code), T2.
+        let units: [u32; 15] = [5, 2, 1, 1, 3, 12, 1, 0, 0, 3, 2, 1, 1, 6, 3];
+        let mut log = vec![1u32, 50, 80, 90, 60, 95, 99];
+        log.extend(units.iter().map(|&u| (u << 6).saturating_sub(31))); // rounds back to `u`
+        let base = 1000u64;
+        let out = splice_batch_log(vec![e(ev::BATCH_BASE, 0, base)], &log);
+        let totals: Vec<TraceEvent> = units.iter().map(|&u| e(ev::BATCH_TOTAL, u, base)).collect();
+        assert_eq!(out[7..], totals[..]);
+        assert_eq!(
+            Event::decode(out[7].token),
+            Event::BatchTotal { amount: 5 << 6 }
+        );
+        // A record without them adds none.
+        assert_eq!(
+            splice_batch_log(vec![e(ev::BATCH_BASE, 0, base)], &log[..7]).len(),
+            7
+        );
+
+        let seq = [UnitBarrier {
+            arrival_of: Some(0),
+            counts: 1,
+        }];
+        let with = |units: &[u32], times: &[u64]| {
+            let mut v = pair_of_two(2, times);
+            let at = v
+                .iter()
+                .rposition(|x| ev::split(x.token).1 == ev::BATCH_TIME)
+                .unwrap();
+            for (i, &u) in units.iter().enumerate() {
+                v.insert(at + 1 + i, e(ev::BATCH_TOTAL, u, 416));
+            }
+            unit_pipes(&v, &seq, 0, 0).unwrap()
+        };
+        let found = with(&units, &ROLE_TIMES);
+        let batches = &found.ops[0].3;
+        let want = RoleTotals::from_words(&units.map(|u| u64::from(u) << 6));
+        assert_eq!(batches[0].roles, RoleTotals::default());
+        assert_eq!(batches[1].roles, want);
+        assert_eq!(want.push, [5 << 6, 12 << 6, 2 << 6]);
+        assert_eq!(want.retire, [3 << 6, 3 << 6, 3 << 6]);
+        let p = PipeStats::of(100, 430, batches);
+        assert_eq!(p.roles, want);
+        assert_eq!(p.roles.cycles_a_word(0), Some(5.0));
+        assert_eq!(p.roles.cycles_a_word(1), None, "T1 counted no words");
+        assert_eq!(p.roles.cycles_a_word(2), Some(2.0));
+        // Short of a role's: nothing attached.
+        let short = with(&units[..14], &ROLE_TIMES);
+        assert!(short.ops[0].3.iter().all(|b| !b.roles.any()));
+        // After a table that is dropped (its times out of the protocol's order): nowhere.
+        let mut bad = ROLE_TIMES;
+        bad.swap(1, 2);
+        let dropped = with(&units, &bad);
+        assert!(dropped.ops.is_empty() && dropped.told == 0);
     }
 
     /// The host puts each logged table in place of its base: the header as a `BATCH_TABLE`, each

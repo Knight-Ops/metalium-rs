@@ -70,8 +70,10 @@ pub mod trace_word {
     pub const RUNS: u32 = 1;
     /// Total the run's pushing and its waits for the coprocessor into
     /// [`super::PUSH_CYCLES`] and [`super::DRAIN_CYCLES`], for the data mover to
-    /// stamp at the kernel's end (`super::trace::ROLE_PUSH`). Set for the math
-    /// role by the profile mode.
+    /// stamp at the kernel's end (`super::trace::ROLE_PUSH`), and a streamed run's waits on its
+    /// stream and its batches' retirement ([`super::WAIT_CYCLES`], [`super::RETIRE_CYCLES`]).
+    /// Set for the math role by the profile mode, and for all three where they keep batch tables
+    /// ([`BATCHES`]), whose log record carries every role's totals.
     pub const PUSH: u32 = 2;
     /// Record each batch of a streamed run in [`super::BATCH_TIMES`], for the data mover
     /// to log at the kernel's end (`super::trace::BATCH_BASE`). Acted on by T0 and T2;
@@ -158,8 +160,21 @@ pub const DRAIN_CYCLES: u64 = MAILBOX_BASE + 0x84;
 /// a full instruction FIFO (the backend, or a semaphore it waits on, set the pace). Fused code's
 /// words are not counted.
 pub const PUSH_WORDS: u64 = MAILBOX_BASE + 0x88;
+/// Wall-clock cycles the last streamed run waited on its stream before each batch's push (T0's
+/// input wait, T2's output reserve; 0 for the math role), as [`PUSH_CYCLES`].
+pub const WAIT_CYCLES: u64 = MAILBOX_BASE + 0x8C;
+/// Wall-clock cycles the last streamed run spent retiring its batches with the other two roles
+/// (the runner's lockstep `retire_batch`), as [`PUSH_CYCLES`]: what a batch costs for the roles
+/// sharing configuration and semaphores.
+pub const RETIRE_CYCLES: u64 = MAILBOX_BASE + 0x90;
+/// A role's run totals, in order from [`PUSH_CYCLES`]: push, drain, words, wait, retire
+/// (`role::Mailbox::role_total`). RISCV B appends each role's to a batch log record
+/// (`crate::dm::BATCH_LOG`).
+pub const ROLE_TOTAL_WORDS: u32 = 5;
 const _: () = assert!(PUSH_CYCLES >= MAILBOX_BASE + MAILBOX_SIZE);
-const _: () = assert!(PUSH_WORDS + 4 <= MAILBOX_BASE + guard::OFFSET);
+const _: () = assert!(DRAIN_CYCLES == PUSH_CYCLES + 4 && PUSH_WORDS == PUSH_CYCLES + 8);
+const _: () = assert!(WAIT_CYCLES == PUSH_CYCLES + 12 && RETIRE_CYCLES == PUSH_CYCLES + 16);
+const _: () = assert!(PUSH_CYCLES + 4 * ROLE_TOTAL_WORDS as u64 <= MAILBOX_BASE + guard::OFFSET);
 
 /// A streamed run's batch table, written by a `profile` image's T0 and T2 runners when their
 /// [`TRACE`] has [`trace_word::BATCHES`], before they acknowledge; the data mover copies it into
@@ -328,6 +343,10 @@ pub mod trace {
     /// The host's, never stamped: NC's entry log lost this many records (it was full), after its
     /// last [`NC_RECORD`].
     pub const NC_LOST: u32 = 32;
+    /// The host's, never stamped: one role's run total from a batch log record's tail, after its
+    /// [`BATCH_TIME`]s: T0's [`super::ROLE_TOTAL_WORDS`], then T1's, then T2's, each in units of
+    /// `1 << PUSH_UNIT_SHIFT`, rounded, saturated at [`DETAIL_MAX`].
+    pub const BATCH_TOTAL: u32 = 33;
     /// A batch log record's header flag: the run had more batches than the record holds.
     pub const BATCH_TRUNCATED: u32 = 1 << 15;
     /// A batch log record's header flag: T0's and T2's batch counts differ.
@@ -560,6 +579,11 @@ pub mod role {
         }
         pub const fn push_words(self) -> u64 {
             self.base + (super::PUSH_WORDS - super::MAILBOX_BASE)
+        }
+        /// Run total `k` (0..[`super::ROLE_TOTAL_WORDS`]): push, drain, words, wait, retire.
+        pub const fn role_total(self, k: u32) -> u64 {
+            assert!(k < super::ROLE_TOTAL_WORDS);
+            self.push_cycles() + 4 * k as u64
         }
         /// [`super::BATCH_TIMES`]'s count word.
         pub const fn batch_count(self) -> u64 {

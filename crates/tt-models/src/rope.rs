@@ -119,6 +119,27 @@ impl<B: Backend> Rope<B> {
         }
     }
 
+    /// The rows of a [`Rope::table`] at `positions` (`[n]`, on the device), one a sequence:
+    /// `[n, 1, 1, head_dim]`, sequence `b`'s at `positions[b]`, for `x` of `[n, heads, 1,
+    /// head_dim]` (a batched decode step, `docs/plans/batched-decode.md`). Each row is
+    /// [`Rope::at`]'s for its position. Laid out as `x`'s heads are, sequence `b`'s table is `x`'s
+    /// row `b`, so the backend's native op takes the batch (`burn_tt::rope`) where one row
+    /// broadcast down `n` would be composed.
+    pub fn each(&self, positions: Tensor<B, 1, Int>) -> Self {
+        let [_, _, max_len, d] = self.cos.dims();
+        let [n] = positions.dims();
+        let row = |t: &Tensor<B, 4>| {
+            t.clone()
+                .reshape([max_len, d])
+                .select(0, positions.clone())
+                .reshape([n, 1, 1, d])
+        };
+        Self {
+            cos: row(&self.cos),
+            sin: row(&self.sin),
+        }
+    }
+
     /// The tables, `cos` and `sin` (`sin`'s first half negated).
     pub fn tables(&self) -> (Tensor<B, 4>, Tensor<B, 4>) {
         (self.cos.clone(), self.sin.clone())

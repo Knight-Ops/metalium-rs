@@ -791,7 +791,9 @@ impl TensorRef {
 /// divide's 6-33 (`BabyRISCV/README.md:51`). The mover's gathers and
 /// scatters walk rows. (Before the firmware could divide, the software
 /// division this replaced was most of a gathered tile's cost, checklist 9.14.)
-struct Cursor<'a> {
+/// A walk along a tensor's tiles in their storage order ([`TensorRef`]'s channels in turn, a
+/// slot further each round): what a gather's row steps ([`Sink::row`]).
+pub struct Cursor<'a> {
     x: &'a TensorRef,
     slot: u32,
     c: u32,
@@ -816,8 +818,9 @@ impl Cursor<'_> {
         self.next_with_slot(TILE_SLOT)
     }
 
+    /// The next tile's channel and offset, tiles `stride` bytes apart in a channel.
     #[inline(always)]
-    fn next_with_slot(&mut self, stride: u64) -> Result<(u32, u32), u32> {
+    pub fn next_with_slot(&mut self, stride: u64) -> Result<(u32, u32), u32> {
         let c = self.c as usize;
         let offset = (self.x.base[c] as u64) + self.slot as u64 * stride;
         let offset = u32::try_from(offset).map_err(|_| super::error::RANGE)?;
@@ -1353,6 +1356,28 @@ pub trait Sink {
     fn read(&mut self, channel: u32, port: u32, offset: u32, to: u32, len: u32) -> Result<(), u32> {
         self.entry([op::READ, channel, port, offset, to, len, 0, 0])
     }
+
+    /// `count` whole tiles of a tensor's row from `cursor`, `len` bytes each, tile `k` into
+    /// `to + k len` through port `(port0 + k) % PORTS`: by default each a [`Sink::read`], in
+    /// order. A sink may read the row its own way (RISCV B's, one call a row), making the same
+    /// reads in the same order and refusing where these would.
+    #[inline(always)]
+    fn row(
+        &mut self,
+        cursor: &mut Cursor<'_>,
+        count: u32,
+        port0: u32,
+        to: u32,
+        len: u32,
+    ) -> Result<(), u32> {
+        let mut port = port0 % PORTS;
+        for k in 0..count {
+            let (ch, off) = cursor.next_with_slot(len as u64)?;
+            self.read(ch, port, off, to + k * len, len)?;
+            port = if port + 1 == PORTS { 0 } else { port + 1 };
+        }
+        Ok(())
+    }
 }
 
 /// A closure that takes every entry, a gather's reads among them.
@@ -1461,6 +1486,12 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                     Some(a.cursor(i0 + i, 0)?)
                 };
                 let r = if i + 1 == rows { thin } else { 0 };
+                // A whole row of whole tiles (a packed `A`'s, or an FP32 one not thin): one call.
+                if let Some(c) = row.as_mut().filter(|_| a_slot != TILE_SLOT || r == 0) {
+                    let to = a_at + i * kt * a_slot as u32;
+                    sink.row(c, kt, (i0 + i) % PORTS, to, a_slot as u32)?;
+                    continue;
+                }
                 for kk in 0..kt {
                     let to = a_at + (i * kt + kk) * a_slot as u32;
                     match row.as_mut() {
@@ -1500,6 +1531,12 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             }
             for kk in (0..kt).filter(|_| !b_resident) {
                 let mut row = if b_t { None } else { Some(b.cursor(kk, j0)?) };
+                // An untransposed row of whole tiles: one call.
+                if let Some(r) = row.as_mut() {
+                    let to = b_at + kk * cols * b_slot as u32;
+                    sink.row(r, cols, (kk + j0) % PORTS, to, b_slot as u32)?;
+                    continue;
+                }
                 for j in 0..cols {
                     let to = b_at + (kk * cols + j) * b_slot as u32;
                     let port = (kk + j0 + j) % PORTS;

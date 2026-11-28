@@ -79,7 +79,7 @@ The 1.7B BF16 decode is bit for bit the F32 step (the checkpoint is BF16 widened
 
 1. **Batch 1 only.** A step reads every weight once whatever the batch, so batching is the largest throughput
    knob (the roofline's "realistic" batch 4-32 is 132-863 tokens/s against about 80 today). Design only:
-   [batched-decode.md](../proposals/batched-decode.md).
+   [batched-decode.md](../plans/batched-decode.md).
 2. **No serving layer.** No tokenizer, chat template, scheduler, continuous batching, paged or prefix cache, API.
 3. **Narrow model coverage.** Only Llama-style GQA with plain RoPE. No QKV bias, RoPE scaling, sliding window, MoE
    or linear attention; no Llama-3, Mistral or Qwen checkpoint has run.
@@ -658,7 +658,7 @@ links this section. Priorities are our judgement. Sections 4.x have the evidence
   (`rope.py`), sliding window (`model_config.py:2917-3042`) and MoE, and list what each needs in `tt-models`
   (`rope_theta` is one float today; `bias: None`). The first candidate is Llama-3.2-1B or Qwen2.5-1.5B.
 - **F17. Batching, paged KV and serving.** Their pattern: batch 32, paged cache, page table, prefix cache,
-  per-batch sampling trace, vLLM plugin. Reconcile with [batched-decode.md](../proposals/batched-decode.md) and
+  per-batch sampling trace, vLLM plugin. Reconcile with [batched-decode.md](../plans/batched-decode.md) and
   add their KV-capacity ceiling (every request needs its own KV on every dense-layer device).
 
 ### Hardware, drivers and safety

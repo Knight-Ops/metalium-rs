@@ -744,11 +744,17 @@ impl<N: NocId> Resident<N> {
         self.profiling && self.profile_roles
     }
 
-    /// Role `thread`'s `mailbox::TRACE` word: its runs stamped if `runs`, and the
-    /// math role's push totals in a profile that asks for them.
+    /// Role `thread`'s `mailbox::TRACE` word: its runs stamped if `runs`; the math role's push
+    /// totals in a profile that asks for them; and, where batch tables are kept, every role's run
+    /// totals, which B appends to the tables' log record (the kernel's per-role meter).
     fn trace_word(&self, thread: usize, runs: bool) -> u32 {
-        let push = self.profiling && self.profile_push && thread == 1;
-        let batches = (self.profiling && self.profile_batches || self.batch_tables) && thread != 1;
+        let tables = self.profiling && self.profile_batches || self.batch_tables;
+        let batches = tables && thread != 1;
+        let push = if thread == 1 {
+            self.profiling && self.profile_push || self.batch_tables
+        } else {
+            batches
+        };
         (if runs { mailbox::trace_word::RUNS } else { 0 })
             | if push { mailbox::trace_word::PUSH } else { 0 }
             | if batches {
@@ -1276,7 +1282,6 @@ impl<N: NocId> Resident<N> {
     /// Write role `thread`'s descriptor and program; with `go`, also move its
     /// generation so it runs. With `program_at`, the program is already in the
     /// program cache there: the descriptor names it, and no fixed slot is written.
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn stage<T: Transport>(
         &self,

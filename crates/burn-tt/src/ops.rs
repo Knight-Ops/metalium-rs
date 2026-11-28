@@ -2413,17 +2413,19 @@ pub mod float {
                 format_args!("{}, dim={dim}, out_dtype={out_dtype:?}", context(&tensor)),
             );
         }
-        // One row along its last dimension (a decode step's logits): one native op
-        // (`Session::argmax_row`), the same choice as the composition below. An argmin is
-        // the argmax of the negation, which keeps both the ties and the NaNs where they were.
+        // Up to a tile row of rows along their last dimension (a decode step's logits, or a
+        // batch's, `[n <= 32, vocab]`): one native op (`Session::argmax_row`), each row's choice
+        // the composition's below. An argmin is the argmax of the negation, which keeps both the
+        // ties and the NaNs where they were.
         let row =
-            (shape.len() == 1 || (shape.len() == 2 && shape[0] == 1)) && dim + 1 == shape.len();
+            (shape.len() == 1 || (shape.len() == 2 && shape[0] <= 32)) && dim + 1 == shape.len();
         if row && ARGMAX_ROW.load(std::sync::atomic::Ordering::Relaxed) {
             let device = tensor.device;
             let tensor = if minimum { float_neg(tensor) } else { tensor };
             let _part = crate::report::part("argmax/row");
             let d = plain_dram(&tensor);
-            let (id, dims) = crate::server::argmax_row(device, d.buffer.id);
+            let rows = if shape.len() == 2 { shape[0] } else { 1 };
+            let (id, dims) = crate::server::argmax_row(device, d.buffer.id, rows);
             let mut output = shape;
             output[dim] = 1;
             return device_result_shaped(
@@ -3060,6 +3062,21 @@ pub mod float {
     /// [`batched_matmul`]'s plan for `lhs @ rhs`, or `None` where it takes
     /// another path.
     pub(crate) fn batched_plan(lhs: &TtTensor, rhs: &TtTensor) -> Option<BatchedPlan> {
+        let (mkn, batch) = batched_dims(lhs, rhs)?;
+        let (a, ba) = operand_blocks(lhs, &batch)?;
+        let (b, bb) = operand_blocks(rhs, &batch)?;
+        Some(BatchedPlan {
+            a,
+            b,
+            items: ba.into_iter().zip(bb).collect(),
+            mkn,
+            batch,
+        })
+    }
+
+    /// `[m, k, n]` and the broadcast batch dimensions of [`batched_plan`]'s `lhs @ rhs`, where
+    /// it takes them (the operands' dtypes and shapes), before any operand is laid out.
+    pub(crate) fn batched_dims(lhs: &TtTensor, rhs: &TtTensor) -> Option<([usize; 3], Vec<usize>)> {
         let device = lhs.device;
         let (ls, rs) = (lhs.shape().to_vec(), rhs.shape().to_vec());
         let rank = ls.len().max(rs.len());
@@ -3089,15 +3106,7 @@ pub mod float {
             .zip(&lb)
             .map(|(&a, &b)| (a == b || a == 1 || b == 1).then_some(a.max(b)))
             .collect::<Option<_>>()?;
-        let (a, ba) = operand_blocks(lhs, &batch)?;
-        let (b, bb) = operand_blocks(rhs, &batch)?;
-        Some(BatchedPlan {
-            a,
-            b,
-            items: ba.into_iter().zip(bb).collect(),
-            mkn: [m, k, n],
-            batch,
-        })
+        Some(([m, k, n], batch))
     }
 
     /// The buffer a batched matmul reads `t` from, and `t`'s block for each
@@ -5085,32 +5094,85 @@ pub mod module {
             return None;
         }
         let key_t = float::float_transpose(key.clone());
+        let mask_dram = plain_dram(mask);
+        if [mask_dram.buffer.rows, mask_dram.buffer.cols] != [1, l] {
+            return None;
+        }
+        let (mkn, batch) = float::batched_dims(query, &key_t)?;
+        if mkn != [m, d, l] {
+            return None;
+        }
+        // The queries read where they lie and the context written where they lay, where that is
+        // a layout of its own: a batch's queries as RoPE leaves them, sequence `b` on row `b`,
+        // whose context is then the projection's rows. Neither is repacked.
+        if let Some((qv, rows)) = placed_rows(query, &batch, [m, d], dv) {
+            if !fits(dims, 0) {
+                return None;
+            }
+            let (kb, key_blocks) = float::operand_blocks(&key_t, &batch)?;
+            let (vb, value_blocks) = float::operand_blocks(value, &batch)?;
+            let items: Vec<Item> = rows
+                .origins
+                .iter()
+                .zip(key_blocks.iter().zip(&value_blocks))
+                .map(|(&q, (bk, bv))| {
+                    (bk.transposed && !bv.transposed).then_some(Item {
+                        q,
+                        k: bk.at,
+                        v: bv.at,
+                        o: q,
+                    })
+                })
+                .collect::<Option<_>>()?;
+            let place = tt_kernels::attention::Placement {
+                q_step: rows.step,
+                o_step: rows.step,
+                out: [qv.src.buffer.rows, qv.src.buffer.cols],
+            };
+            let (id, out_dims) = crate::server::attention_rows(
+                device,
+                [qv.src.buffer.id, kb, vb, mask_dram.buffer.id],
+                items,
+                place,
+                dims,
+                scale as f32,
+                None,
+            );
+            let out = device_view(device, id, out_dims, None, DType::F32)
+                .to_dram()
+                .clone();
+            return Some(TtTensor::view(
+                crate::views::Strided {
+                    src: out,
+                    base: qv.base,
+                    strides: qv.strides,
+                },
+                Shape::new([qs[0], qs[1], m, dv]),
+                DType::F32,
+                device,
+            ));
+        }
         let qk = float::batched_plan(query, &key_t)?;
         let (vb, value_blocks) = float::operand_blocks(value, &qk.batch)?;
-        if qk.mkn != [m, d, l] || value_blocks.len() != qk.items.len() {
+        if value_blocks.len() != qk.items.len() {
             return None;
         }
         let items: Vec<Item> = qk
             .items
             .iter()
             .zip(&value_blocks)
-            .map(|((bq, bk), bv)| {
+            .enumerate()
+            .map(|(i, ((bq, bk), bv))| {
                 (!bq.transposed && bk.transposed && !bv.transposed && fits(dims, bq.at[0] % 32))
-                    .then_some(Item {
-                        q: bq.at,
-                        k: bk.at,
-                        v: bv.at,
-                    })
+                    .then_some(Item::stacked(i, m, dv, bq.at, bk.at, bv.at))
             })
             .collect::<Option<_>>()?;
-        let mask_dram = plain_dram(mask);
-        if [mask_dram.buffer.rows, mask_dram.buffer.cols] != [1, l] {
-            return None;
-        }
+        let place = tt_kernels::attention::Placement::stacked(items.len(), m, dv);
         let (id, out_dims) = crate::server::attention_rows(
             device,
             [qk.a, qk.b, vb, mask_dram.buffer.id],
             items,
+            place,
             dims,
             scale as f32,
             None,
@@ -5147,7 +5209,7 @@ pub mod module {
         sink: &TtTensor,
         scale: f64,
     ) -> Option<TtTensor> {
-        use tt_kernels::attention::{fits_with, Item, Softmax};
+        use tt_kernels::attention::{fits_with, Item, Placement, Softmax};
         use tt_kernels::tensor::Elem;
         let device = query.device;
         let kv = match (key.dtype(), value.dtype()) {
@@ -5214,11 +5276,7 @@ pub mod module {
                     && !bv.transposed
                     && bq.at == [i * m, 0]
                     && fits_with(dims, bq.at[0] % 32, kv, Softmax::BiasSink))
-                .then_some(Item {
-                    q: bq.at,
-                    k: bk.at,
-                    v: bv.at,
-                })
+                .then_some(Item::stacked(i, m, dv, bq.at, bk.at, bv.at))
             })
             .collect::<Option<_>>()?;
         let mask_dram = plain_dram(mask);
@@ -5229,6 +5287,7 @@ pub mod module {
             device,
             [qk.a, qk.b, vb, mask_dram.buffer.id],
             items,
+            Placement::stacked(qk.items.len(), m, dv),
             dims,
             scale as f32,
             Some([db.buffer.id, ds.buffer.id]),
@@ -5246,6 +5305,59 @@ pub mod module {
             DType::F32,
             device,
         ))
+    }
+
+    /// Where [`attention_rows`] reads each head's query rows: the first row of each index of
+    /// `batch` and the step from one row to the next.
+    struct PlacedRows {
+        origins: Vec<[usize; 2]>,
+        step: [usize; 2],
+    }
+
+    /// `query` (`[b, heads, m, d]`, F32) as rows of its buffer read where they lie, and its view,
+    /// where the context can be laid out as the queries are (`d == dv`): each row whole tiles of
+    /// columns at any row, and the rows covering the buffer once, so the context written there
+    /// is a whole matrix of the buffer's shape with no element left unwritten and no two heads'
+    /// rows on one place (no batch dimension broadcast). `None` otherwise: the heads' blocks are
+    /// then made plain and stacked (`batched_plan`).
+    fn placed_rows(
+        query: &TtTensor,
+        batch: &[usize],
+        [m, d]: [usize; 2],
+        dv: usize,
+    ) -> Option<(crate::views::Strided, PlacedRows)> {
+        let shape = query.shape().to_vec();
+        if d != dv || !query.is_stored_f32() || shape.len() != 4 || batch.len() != 2 {
+            return None;
+        }
+        let v = query.as_strided()?;
+        if v.strides[3] != [0, 1] || (0..2).any(|k| shape[k] != batch[k]) {
+            return None;
+        }
+        let [rows, cols] = [v.src.buffer.rows, v.src.buffer.cols];
+        let step = if m == 1 { [1, 0] } else { v.strides[2] };
+        let origins: Vec<[usize; 2]> = (0..batch[0] * batch[1])
+            .map(|flat| {
+                let [b0, b1] = [flat / batch[1], flat % batch[1]];
+                [
+                    v.base[0] + b0 * v.strides[0][0] + b1 * v.strides[1][0],
+                    v.base[1] + b0 * v.strides[0][1] + b1 * v.strides[1][1],
+                ]
+            })
+            .collect();
+        let mut at: Vec<[usize; 2]> = origins
+            .iter()
+            .flat_map(|o| (0..m).map(move |r| [o[0] + r * step[0], o[1] + r * step[1]]))
+            .collect();
+        at.sort_unstable();
+        let whole = at.len() * d == rows * cols
+            && at
+                .iter()
+                .all(|&[r, c]| r < rows && c % 32 == 0 && c + d <= cols)
+            && at
+                .windows(2)
+                .all(|w| w[0][0] != w[1][0] || w[0][1] + d <= w[1][1]);
+        whole.then_some((v, PlacedRows { origins, step }))
     }
 
     /// `softmax(scale scores, masked)` over the last dimension as one op

@@ -1125,8 +1125,9 @@ mod tests {
     #[test]
     fn a_traces_worth_of_runs_checks_in_linear_time() {
         use Endpoint::*;
-        // `barriers::credit`'s shape: each of 120 units' 1,000 runs a process, in order on its unit,
-        // and a credit from each run to the next unit's next run. Checked by scanning every edge
+        // The shape of a trace's runs as per-edge credits (H4's edge credits, since deleted): each of
+        // 120 units' 1,000 runs a process, in order on its unit, and a credit from each run to the
+        // next unit's next run. Checked by scanning every edge
         // for every process this took hours (Qwen3.5's prefill chunk).
         let (units, runs) = (120, 1000);
         let id = |u: usize, r: usize| u * runs + r;

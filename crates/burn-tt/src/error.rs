@@ -64,6 +64,10 @@ pub enum TtError {
     },
     /// A wait that found an earlier asynchronous op had failed.
     EarlierFailure(Arc<TtError>),
+    /// A capture refused because its programs lay scattered in a unit's program cache where other
+    /// traces' had been, though their bytes fit (`TraceError::ProgramsScattered`): nothing was
+    /// kept, and taken again once the cache is cleared it packs (`TracedInference`'s captures do).
+    ProgramsScattered { detail: String },
 }
 
 impl TtError {
@@ -111,6 +115,7 @@ impl std::fmt::Display for TtError {
                 write!(f, "{asked} tiles asked for, the chip has {have}")
             }
             TtError::Timeout { detail } => write!(f, "{detail}"),
+            TtError::ProgramsScattered { detail } => f.write_str(detail),
             TtError::OutOfMemory {
                 slots,
                 free,
@@ -225,6 +230,9 @@ impl From<TensorError> for TtError {
             TensorError::Transport(t) => t.into(),
             TensorError::Mover(m) => m.into(),
             TensorError::Run(r) => r.into(),
+            TensorError::Trace(tt_kernels::trace::TraceError::ProgramsScattered(detail)) => {
+                TtError::ProgramsScattered { detail }
+            }
             other => TtError::Device(other.to_string()),
         }
     }
@@ -327,6 +335,10 @@ mod tests {
         );
         let wrapped: TtError = TensorError::Run(RunError::Queued("x".into())).into();
         assert_eq!(wrapped, TtError::Device("x".into()));
+        // A capture refused for scattered programs stays typed: its caller takes it again.
+        let scattered: TtError =
+            TensorError::Trace(tt_kernels::trace::TraceError::ProgramsScattered("x".into())).into();
+        assert_eq!(scattered, TtError::ProgramsScattered { detail: "x".into() });
     }
 
     #[test]

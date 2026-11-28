@@ -151,6 +151,12 @@ pub struct Layout {
     /// `B` is one slot, read for every tile: a `[rows, 1]` column that every tile of a row
     /// broadcasts ([`Operands::ColBroadcast`]), held in L1 once (`crate::attention`).
     pub b_once: bool,
+    /// The tiles are runs of `per` tiles, one an item (`crate::attention`'s jobs of several
+    /// heads), each with its own `B`: with [`Layout::b_once`], an item's one slot (tile `n`'s
+    /// `B` is slot `n / per`, a column held once an item); otherwise one run of `per` slots that
+    /// every item reads in turn (slot `n % per`, the mask row every head shares). `None`, or a
+    /// `per` of the whole run, is the run's `B` as `b_once` alone says.
+    pub b_per: Option<usize>,
     /// The third operand's, for a ternary op.
     pub c_at: Option<u64>,
     /// The packer's output slots: datums at `TILE_DATA` past each slot's start.
@@ -226,6 +232,7 @@ impl Layout {
             a_at: l1.addr("sfpu A slots"),
             b_at: (operands != Operands::Unary).then(|| l1.addr("sfpu B slots")),
             b_once: false,
+            b_per: None,
             c_at: (operands == Operands::Ternary).then(|| l1.addr("sfpu C slots")),
             out_at: l1.addr("sfpu output slots"),
             sems: SfpuSemaphores {
@@ -417,6 +424,11 @@ const CHUNK_GPR: u32 = 40;
 const CHUNK_STRIDE_GPR: u32 = 41;
 const NO_STEP_GPR: u32 = 42;
 
+/// [`Layout::b_per`] where it changes anything: runs shorter than the whole.
+fn b_per(layout: &Layout) -> Option<usize> {
+    layout.b_per.filter(|&p| p > 0 && p < layout.tiles)
+}
+
 /// The roles with every tile's unpack and pack the same words, its addresses
 /// stepped in GPRs a slot a tile, the tile's block stored once and repeated
 /// (`crate::code::Loop`): a program's size is one tile's, whatever the run's
@@ -438,6 +450,12 @@ fn roles_looped(
     if tiles < 2 {
         return None;
     }
+    // Runs of `per` tiles, an item's `B` each ([`Layout::b_per`]): the tile's block repeats
+    // `per` times inside a block that first moves `B` to the next item's, repeated an item.
+    let per = b_per(layout);
+    if per.is_some_and(|p| tiles as usize % p != 0) {
+        return None;
+    }
     let s = layout.sems;
     let stride = crate::datapath::tile_base_units(TILE_SLOT);
     debug_assert_eq!(stride as u64 * 16, TILE_SLOT);
@@ -457,8 +475,9 @@ fn roles_looped(
     let step = Some(UNPACK_STRIDE_GPR);
     // `B` held once is read from one slot: never stepped.
     let b_step = if layout.b_once { None } else { step };
+    // Moved a slot on at each item's start, when an item has one slot of its own.
     let b_start = |b: u64| {
-        if layout.b_once {
+        if layout.b_once && per.is_none() {
             base(b)
         } else {
             back(base(b))
@@ -479,6 +498,24 @@ fn roles_looped(
         }
         (Operands::Unary, _) => {}
         _ => panic!("{operands:?} with no B slots"),
+    }
+    let item_block = unpack.len() as u32;
+    if per.is_some() {
+        unpack.push(backend::wait_for_unpacker0(Before::CONFIG).unwrap());
+        match (operands, layout.b_at) {
+            // `step38_gpr_add`, as a tile's base steps.
+            (Operands::Binary | Operands::ColBroadcast, Some(_)) if layout.b_once => unpack.push(
+                tt_isa::isa::generated::encode::adddmareg(B_GPR, UNPACK_STRIDE_GPR, B_GPR).unwrap(),
+            ),
+            (Operands::Binary | Operands::ColBroadcast, Some(b)) => {
+                set(&mut unpack, B_GPR, back(base(b)))
+            }
+            (Operands::RowBroadcast, Some(b)) => {
+                set(&mut unpack, B_GPR, back(base(b)));
+                set(&mut unpack, B_FACE1_GPR, back(base(b + 4 * 256)));
+            }
+            _ => return None,
+        }
     }
     let unpack_block = unpack.len() as u32;
     if bf16 {
@@ -542,11 +579,18 @@ fn roles_looped(
     if !bf16 {
         unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
     }
-    let unpack_loop = Loop {
+    let mut unpack_loops = vec![Loop {
         start: unpack_block,
         len: unpack.len() as u32 - unpack_block,
-        count: tiles,
-    };
+        count: per.map_or(tiles, |p| p as u32),
+    }];
+    if let Some(p) = per {
+        unpack_loops.push(Loop {
+            start: item_block,
+            len: unpack.len() as u32 - item_block,
+            count: tiles / p as u32,
+        });
+    }
 
     let mut m = math_prelude(bf16);
     let block = m.len() as u32;
@@ -604,7 +648,7 @@ fn roles_looped(
     unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
     pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
     let code = [unpack, m, pack];
-    let loops = [vec![unpack_loop], math_loops, vec![pack_loop]];
+    let loops = [unpack_loops, math_loops, vec![pack_loop]];
     let fits = (0..3).all(|t| crate::code::check(&loops[t], code[t].len() as u32).is_ok());
     fits.then_some((code, loops))
 }
@@ -621,7 +665,16 @@ fn roles_unrolled(
     use crate::code::Loop;
     let s = layout.sems;
     let slot = |base: u64, n: usize| base + n as u64 * TILE_SLOT;
-    let b_slot = |base: u64, n: usize| slot(base, if layout.b_once { 0 } else { n });
+    let per = b_per(layout);
+    // Tile `n`'s `B` slot ([`Layout::b_per`]); a row broadcast steps a tile whatever `b_once`
+    // says.
+    let b_index = |n: usize, once: bool| match (once, per) {
+        (true, Some(p)) => n / p,
+        (true, None) => 0,
+        (false, Some(p)) => n % p,
+        (false, None) => n,
+    };
+    let b_slot = |base: u64, n: usize| slot(base, b_index(n, layout.b_once));
     let bf16 = formats.bf16_in;
 
     let mut unpack = unpack_prelude(layout, bf16);
@@ -669,7 +722,7 @@ fn roles_unrolled(
                 for (face, first) in [(0, 0), (1, 256)] {
                     for r in 0..4 {
                         unpack.extend(unpack_datums_to_dst(
-                            slot(b, n),
+                            slot(b, b_index(n, false)),
                             first,
                             16,
                             B_ROW + 4 * face + r,
@@ -808,6 +861,127 @@ mod tests {
             }
             assert!(
                 sizes.windows(2).all(|w| w[0] == w[1]),
+                "{operands:?}: stored words by run length {sizes:?}"
+            );
+        }
+    }
+
+    /// Runs of items each with its own `B` ([`Layout::b_per`]): the looped and unrolled roles
+    /// unpack and pack what each item's run alone would, in turn -- an item's column its own one
+    /// slot, a shared row's run of slots read again by every item -- and the looped roles' stored
+    /// size does not grow with the items. **Negative control:** the same runs with `B` as
+    /// `b_once` alone says (every item reading the first item's column, or a row stepped past its
+    /// run) unpack from other addresses.
+    #[test]
+    fn items_read_their_own_b() {
+        let math = crate::code::Code::plain(vec![tt_isa::sfpu::nop(); 3]);
+        let expand = |ins: &[Instruction], ls: &[crate::code::Loop]| {
+            crate::code::Code {
+                ins: ins.to_vec(),
+                loops: ls.to_vec(),
+            }
+            .expand()
+        };
+        let bf16 = Formats {
+            bf16_in: true,
+            out: Out::Bf16AsFp32,
+        };
+        let cases = [
+            (Operands::ColBroadcast, true, Formats::FP32),
+            (Operands::ColBroadcast, true, bf16),
+            (Operands::Binary, true, Formats::FP32),
+            (Operands::Binary, false, Formats::FP32),
+            (Operands::RowBroadcast, false, Formats::FP32),
+        ];
+        for (operands, b_once, formats) in cases {
+            if formats.bf16_in && widened_rows(operands).is_none() {
+                continue;
+            }
+            let mut sizes = Vec::new();
+            for (per, items) in [(1, 2), (2, 2), (2, 9), (4, 3), (16, 2), (3, 5)] {
+                let tiles = per * items;
+                let mut layout = plan_layout(tiles, operands).unwrap();
+                layout.b_once = b_once;
+                layout.b_per = Some(per);
+                let what = format!("{operands:?} b_once {b_once} {formats:?}, {items} x {per}");
+                // Each item alone, its slots where the run puts them.
+                let mut want: Vec<_> = Vec::new();
+                for g in 0..items {
+                    let a_by = (g * per) as u64 * TILE_SLOT;
+                    let b_by = match (operands, b_once) {
+                        (Operands::RowBroadcast, _) | (_, false) => 0,
+                        (_, true) => g as u64 * TILE_SLOT,
+                    };
+                    let alone = Layout {
+                        tiles: per,
+                        a_at: layout.a_at + a_by,
+                        b_at: layout.b_at.map(|b| b + b_by),
+                        out_at: layout.out_at + a_by,
+                        b_per: None,
+                        ..layout.clone()
+                    };
+                    let (code, loops) = roles_unrolled(&alone, operands, &math, false, formats);
+                    want.push(std::array::from_fn::<_, 3, _>(|t| {
+                        evaluate(&expand(&code[t], &loops[t])).0
+                    }));
+                }
+                let (unrolled, unrolled_loops) =
+                    roles_unrolled(&layout, operands, &math, false, formats);
+                let looped = roles_looped(&layout, operands, &math, false, formats);
+                if tiles >= 2 {
+                    assert!(looped.is_some(), "{what}: a loop counts it");
+                }
+                for t in [0, 2] {
+                    let want: Vec<_> = want.iter().flat_map(|w| w[t].clone()).collect();
+                    let got = evaluate(&expand(&unrolled[t], &unrolled_loops[t])).0;
+                    assert_eq!(got, want, "{what}: unrolled role {t}, each item alone");
+                    if let Some((code, loops)) = &looped {
+                        let got = evaluate(&expand(&code[t], &loops[t])).0;
+                        assert_eq!(got.len(), want.len(), "{what}: looped role {t}");
+                        for (n, (x, y)) in got.iter().zip(&want).enumerate() {
+                            for (addr, v) in y {
+                                assert_eq!(
+                                    x.get(addr),
+                                    Some(v),
+                                    "{what}: looped role {t}, transfer {n}, word {addr}"
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some((code, loops)) = &looped {
+                    if items == 2 {
+                        sizes.push((
+                            per,
+                            std::array::from_fn::<_, 3, _>(|t| {
+                                crate::code::Code {
+                                    ins: code[t].clone(),
+                                    loops: loops[t].clone(),
+                                }
+                                .stored()
+                                .unwrap()
+                                .0
+                                .len()
+                            }),
+                        ));
+                    }
+                }
+                // The control: `B` as `b_once` alone says.
+                if items > 1 {
+                    let plain = Layout {
+                        b_per: None,
+                        ..layout.clone()
+                    };
+                    let (code, loops) = roles_unrolled(&plain, operands, &math, false, formats);
+                    let got = evaluate(&expand(&code[0], &loops[0])).0;
+                    let want: Vec<_> = want.iter().flat_map(|w| w[0].clone()).collect();
+                    assert_ne!(got, want, "{what}: the control reads the same B");
+                }
+            }
+            // Past one tile an item, a looped run's stored size is an item's, whatever `per`.
+            let multi: Vec<_> = sizes.iter().filter(|(p, _)| *p > 1).map(|s| s.1).collect();
+            assert!(
+                multi.windows(2).all(|w| w[0] == w[1]),
                 "{operands:?}: stored words by run length {sizes:?}"
             );
         }

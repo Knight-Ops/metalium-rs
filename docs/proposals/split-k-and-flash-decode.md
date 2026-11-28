@@ -120,7 +120,7 @@ These are estimates from the numbers above, to be replaced by the probe's.
   planned-l1-residency 2f) for variant A. That is **~55-65 us** a layer.
 - **The step:** ~35-45 us a layer x 24 = **~0.8-1.1 ms at `Step(512)`**, ~0.2-0.3 ms at `Step(128)`, ~0 at `Step(64)`.
   It grows with the context (a 2,048-position cache reads 4x the bytes a layer), and it is the same work batched decode
-  needs for a long sequence ([batched-decode.md](batched-decode.md), "Order change").
+  needs for a long sequence ([batched-decode.md](../plans/batched-decode.md), "Order change").
 
 ### What to build, in order
 

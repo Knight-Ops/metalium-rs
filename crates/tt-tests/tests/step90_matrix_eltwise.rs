@@ -698,6 +698,51 @@ fn ragged_views_and_matmul_consumers_preserve_the_parent() {
     );
 }
 
+/// `copy_into_bf16` over whole tiles and ragged edges (65 x 70: four whole tiles, five edges, a
+/// tile's copy and the halfword repack), and over a tensor of whole tiles (64 x 96: runs of
+/// tiles, `READ_RUN` / `WRITE_RUN` stepping its BF16 slots): every element's bits land where they
+/// were in the destination's own buffer, and the source is kept. Each element distinct, with
+/// signed zeros, NaN payloads, infinities and subnormals among them, so a whole tile written to
+/// the wrong slot, or a halfword to the wrong place, fails; a destination of another shape is
+/// refused.
+#[test]
+fn bf16_copy_into_moves_whole_tiles_and_ragged_edges() {
+    for (rows, cols) in [(65, 70), (64, 96)] {
+        bf16_copy_into_of(rows, cols);
+    }
+}
+
+fn bf16_copy_into_of(rows: usize, cols: usize) {
+    let special = [
+        0x0000u16, 0x8000, 0x7fc1, 0xffc3, 0x7f80, 0xff80, 0x0001, 0x8001,
+    ];
+    let bits: Vec<u16> = (0..rows * cols)
+        .map(|i| {
+            if i % 97 < special.len() {
+                special[i % 97]
+            } else {
+                0x3c00 + (i as u16 % 0x3000)
+            }
+        })
+        .collect();
+    for tiles in [1, 2] {
+        with_session(tiles, |s| {
+            let dst = s
+                .upload_bf16(&vec![0x1234; rows * cols], rows, cols)
+                .unwrap();
+            let src = s.upload_bf16(&bits, rows, cols).unwrap();
+            s.copy_into_bf16(&src, &dst).unwrap();
+            assert_eq!(s.download_bf16(&dst).unwrap(), bits, "the copy");
+            assert_eq!(s.download_bf16(&src).unwrap(), bits, "the source kept");
+            let other = s.upload_bf16(&vec![0; 32 * cols], 32, cols).unwrap();
+            assert!(s.copy_into_bf16(&src, &other).is_err(), "shapes differ");
+            for t in [src, dst, other] {
+                s.free_bf16(t).unwrap();
+            }
+        });
+    }
+}
+
 #[test]
 fn packed_changed_input_trace_and_deferred_frees() {
     use tt_kernels::matrix_eltwise::MatrixEltwiseOp as Op;

@@ -1569,6 +1569,13 @@ From decode-to-bandwidth.md Phase 10 (F27), `silicon_bench_memory::gddr_readers_
   they took 113-154, and the product is ~20 us faster a layer; at 1 every unit is too slow. Latency-bound reads (few
   tiles a unit, few units) lose ~3% at 2, so only a weight stream's reads use it (`record::GATHER_STREAM`,
   `dm::STREAM_CAP`, default 2; [log](performance-log.md#the-weight-stream-metered-what-is-read-ahead-the-prefetchs-wait-and-each-units-own-time-2026-10-22-card-0)).
+- **The same order holds for the batched decode attention, and evening it does not pay there** (2026-11-24, card 0,
+  [log](performance-log.md#w3-attentions-read-rate-metered-the-mask-read-once-a-unit-2026-11-24-card-0)).
+  - With every unit reading its keys and values at once (120 units, tile requests at cap 8), a unit's issue time
+    falls with its translated row: 408 us at y = 2 to 194 at y = 11. It is flat by column (286-301) and by the
+    channel a unit reads most (284-299).
+  - A lower cap evens them (reads alone 457 -> 416 us at cap 2), but the whole op is no faster (480.6 -> 495.2). Its
+    units alternate reads and kernels, other units read meanwhile, and a lower cap only slows a unit's own reads.
 
 ## A credit between tiles: a NoC atomic after the mover's requests (2026-10-28, ttsim and cards 0 and 1)
 
@@ -1851,6 +1858,21 @@ payloads, ties) none differed from `bits >> 16` (`step270_native_bf16`, the `Out
 BF16 result's ties-even rounding is the SFPU quantize's alone (`bf16::quantize_code`), which zeroes the low half
 first, so the pack then moves exact bits. Without it 22-36% of the corpus's results changed (36 of 300 to 2,444
 of 6,700 per op). Not the rounding packer (`Round_10b_mant` and kin), which is unused.
+
+## RISCV NC's L1-to-L1 writes cost a request each; a row's multicast is two (2026-11-26, card 0)
+
+`silicon_probe_multicast_rate` (`Session::probe_multicast`, run `1795721120`, `1795721315`): unit 0 of a 10x12
+rectangle of the grid writes a 128 KiB strip from its `DATA` to other units' through NC (NoC #1), host-timed as the
+difference of two repeat counts, every receiver's copy checked.
+- **A request costs ~0.47 us, whatever its size up to 16 KiB** (`MAX_REQUEST_BYTES`): to one unit 15.3 / 7.6 / 3.8 us
+  a strip in 4 / 8 / 16 KiB requests, unicast or multicast alike; one NC stream tops out near ~34 GB/s.
+- **A multicast's request costs by its rectangles:** down a grid column (9 receivers, `y` contiguous, one rectangle)
+  0.65 us a 16 KiB request, 25 GB/s a receiver (227 delivered); along a grid row (11 receivers) 1.2 us, 13.7 GB/s.
+  A 12-column rectangle spans `x` 1-14 around Blackhole's non-Tensix columns, so a row's receivers are two rectangles
+  (`residency::rectangles` splits at every gap in `x`; a multicast may not cover the gap) and each piece two requests.
+  Which end of the row or column sends does not matter (row 9.55 / 9.60 us a strip, column 5.04 / 5.15).
+- **Settling a strip's acknowledgements once, not a request at a time,** saves ~40% (row 9.6 against 16.2 us a strip):
+  the form a product's sender uses (`dm::MCAST_RUN_ACKS`).
 
 ## A model near the card's capacity: GDDR, the program cache and a capture (2026-11-25, card 1)
 

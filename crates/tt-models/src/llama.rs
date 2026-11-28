@@ -554,6 +554,11 @@ impl<B: Backend> LlamaCache<B> {
     pub fn kv(&self) -> &FixedCache<B> {
         &self.kv
     }
+
+    /// The sequences the cache holds ([`Llama::fixed_batched_cache_as`]).
+    pub fn batch(&self) -> usize {
+        self.kv.batch()
+    }
 }
 
 impl<B: Backend> FixedShapeCache<B> for LlamaCache<B> {
@@ -889,6 +894,35 @@ impl<B: Backend> Llama<B> {
         kv: DType,
         device: &B::Device,
     ) -> LlamaCache<B> {
+        self.fixed_batched_cache_in_as(max_len, 1, layout, dtype, kv, device)
+    }
+
+    /// An empty [`LlamaCache`] for `max_len` positions of each of `batch` sequences, decoded
+    /// together, a step at one shared position ([`Self::fixed_step_within`]); the keys and
+    /// values in `kv`, the rotary table in `dtype`.
+    pub fn fixed_batched_cache_as(
+        &self,
+        max_len: usize,
+        batch: usize,
+        dtype: DType,
+        kv: DType,
+        device: &B::Device,
+    ) -> LlamaCache<B> {
+        let cfg = &self.config;
+        let layout = CacheLayout::for_heads(cfg.kv_heads, cfg.head_dim);
+        self.fixed_batched_cache_in_as(max_len, batch, layout, dtype, kv, device)
+    }
+
+    /// [`Self::fixed_batched_cache_as`] laid out as `layout` says.
+    pub fn fixed_batched_cache_in_as(
+        &self,
+        max_len: usize,
+        batch: usize,
+        layout: CacheLayout,
+        dtype: DType,
+        kv: DType,
+        device: &B::Device,
+    ) -> LlamaCache<B> {
         let cfg = &self.config;
         assert_eq!(
             layout.heads(),
@@ -896,7 +930,7 @@ impl<B: Backend> Llama<B> {
             "a layout of the model's key/value heads"
         );
         LlamaCache {
-            kv: FixedCache::zeros_in(cfg.layers, layout, max_len, kv, device),
+            kv: FixedCache::zeros_batched_in(cfg.layers, layout, max_len, batch, kv, device),
             rope: Rope::table(max_len, cfg.head_dim, cfg.rope_theta, dtype, device),
         }
     }
@@ -931,6 +965,11 @@ impl<B: Backend> Llama<B> {
 
     /// [`Self::fixed_step`] attending only to the cache's first `len` positions (`position` below
     /// `len`): the same logits, at a cost that follows `len` (`FixedCache::step_write_within`).
+    ///
+    /// Over a batched cache (`n` sequences, [`Self::fixed_batched_cache_as`]), `x` is `[n, 1,
+    /// hidden]`, a token of each sequence, every one at `position`, and the logits are `[n,
+    /// vocab]`: each sequence's row bit for bit its own step's alone, since every op keeps a row
+    /// to itself and attention reads each sequence's own block (`docs/plans/batched-decode.md`).
     pub fn fixed_step_within(
         &self,
         mut x: Tensor<B, 3>,
@@ -939,12 +978,22 @@ impl<B: Backend> Llama<B> {
         cache: &LlamaCache<B>,
         dtype: DType,
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
-        assert_eq!(x.dims(), [1, 1, self.config.hidden], "one token a step");
+        let n = cache.batch();
+        assert_eq!(
+            x.dims(),
+            [n, 1, self.config.hidden],
+            "one token a sequence a step"
+        );
         if x.dtype() != dtype {
             x = x.cast(dtype);
         }
         let write = cache.kv.step_write_within(position.clone(), len);
-        let rope = cache.rope.at(position);
+        // A batch's tables one row a sequence (`Rope::each`), as its keys' rows are, so RoPE is
+        // one native op that writes the keys as rows the cache write takes in place.
+        let rope = match n {
+            1 => cache.rope.at(position),
+            _ => cache.rope.each(position.expand([n])),
+        };
         let (x, state) = self.layers_fixed(x, &rope, cache, &write);
         (self.head(x, 1), state)
     }
@@ -985,6 +1034,13 @@ impl<B: Backend> Llama<B> {
     /// [`Self::fixed_chunk`] attending only to the cache's first `len` positions (every row of
     /// the chunk below `len`): the same logits, at a cost that follows `len`
     /// (`FixedCache::chunk_write_within`).
+    ///
+    /// Over a batched cache (`n` sequences, [`Self::fixed_batched_cache_as`]), `x` is `[n, c,
+    /// hidden]`, a chunk of each sequence's prompt, every one from `start` with its last token at
+    /// row `last`, and the logits are `[n, vocab]`: several prompts in one chunk (W3), the
+    /// products on all their rows together. Each sequence's row is bit for bit its own chunk's
+    /// alone, since every op keeps a row to itself and attention reads each sequence's own block
+    /// (an item a sequence and head), so no sequence sees another's keys.
     pub fn fixed_chunk_within(
         &self,
         mut x: Tensor<B, 3>,
@@ -998,19 +1054,34 @@ impl<B: Backend> Llama<B> {
         let hidden = self.config.hidden;
         let max_len = cache.max_len();
         assert!(
-            n == 1 && h == hidden && c <= len && len <= max_len,
-            "a chunk of {c} tokens attending to {len} of {max_len} positions"
+            n == cache.batch() && h == hidden && c <= len && len <= max_len,
+            "a chunk of {c} tokens of {n} sequences attending to {len} of {max_len} positions \
+             of a cache of {}",
+            cache.batch()
         );
         if x.dtype() != dtype {
             x = x.cast(dtype);
         }
         let (write, own) = cache.kv.chunk_write_within(start, c, len);
+        // Every sequence at the same positions: one `[1, 1, c, d]` table for all of them.
         let rope = cache.rope.at(own.clamp_max(max_len as i64 - 1));
         let (x, state) = self.layers_fixed(x, &rope, cache, &write);
-        let row = normed(&self.norm, x)
-            .reshape([c, hidden])
-            .select(0, last)
-            .reshape([1, hidden]);
+        let row = match n {
+            1 => normed(&self.norm, x)
+                .reshape([c, hidden])
+                .select(0, last)
+                .reshape([1, hidden]),
+            // Row `last` of each sequence's chunk: rows `b c + last` of the `[n c, hidden]` rows,
+            // a select of rows as batch 1's (a select along another dimension is staged).
+            _ => {
+                let rows = Tensor::<B, 1, Int>::arange(0..n as i64, &last.device())
+                    .mul_scalar(c as i64)
+                    + last.expand([n]);
+                normed(&self.norm, x)
+                    .reshape([n * c, hidden])
+                    .select(0, rows)
+            }
+        };
         (self.project_out(row), state)
     }
 
@@ -1051,16 +1122,17 @@ impl<B: Backend> Llama<B> {
         (x, state)
     }
 
-    /// The logits `[1, vocab]` of the last of `t` positions of `x`.
+    /// The logits `[n, vocab]` of the last of `t` positions of each of `x`'s `n` sequences.
     fn head(&self, x: Tensor<B, 3>, t: usize) -> Tensor<B, 2> {
         let hidden = self.config.hidden;
+        let n = x.dims()[0];
         let last = normed(&self.norm, x)
-            .slice([0..1, t - 1..t, 0..hidden])
-            .reshape([1, hidden]);
+            .slice([0..n, t - 1..t, 0..hidden])
+            .reshape([n, hidden]);
         self.project_out(last)
     }
 
-    /// The logits `[1, vocab]` of a normed hidden row `[1, hidden]`.
+    /// The logits `[n, vocab]` of normed hidden rows `[n, hidden]`.
     fn project_out(&self, last: Tensor<B, 2>) -> Tensor<B, 2> {
         if let Some(head) = &self.lm_head {
             let weight = head.weight.val().dtype();
@@ -1101,6 +1173,21 @@ impl<B: Backend> FixedShapeDecoder<B> for Llama<B> {
     /// A cache in the contract's dtype ([`Llama::kv_dtype`]), its rotary table in the stream's.
     fn new_cache(&self, max_len: usize, device: &B::Device) -> LlamaCache<B> {
         self.fixed_cache_as(max_len, self.stream_dtype(), self.kv_dtype(), device)
+    }
+
+    fn new_batched_cache(
+        &self,
+        max_len: usize,
+        batch: usize,
+        device: &B::Device,
+    ) -> Result<LlamaCache<B>, crate::generate::GenerateError> {
+        Ok(self.fixed_batched_cache_as(
+            max_len,
+            batch,
+            self.stream_dtype(),
+            self.kv_dtype(),
+            device,
+        ))
     }
 
     fn chunk(

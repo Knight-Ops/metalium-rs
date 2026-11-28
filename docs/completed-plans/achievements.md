@@ -375,10 +375,99 @@ The header of the roadmap also cites `1794024534`-`1794025528` for the 9.90 ms. 
   (`step211`, widths to 262,144). Qwen3.5-4B decode 54.71 -> **34.10 ms** (0.90x tt-metal's 38.0 on the card); the
   1.7B unchanged.
 
+### Batched decode (W3)
+
+Detail: [batched-decode.md](../plans/batched-decode.md).
+
+- **P0, the products at batch rows, bounded** (2026-11-19, card 0, `1795119556`,
+  [log](../learnings/performance-log.md#w3-p0-the-17bs-products-at-1-8-16-and-32-rows-2026-11-19-card-0)): the 1.7B's
+  products, BF16 x BFP8, are 6.93 / 9.30 / 9.35 / 9.34 ms a step at `m` = 1 / 8 / 16 / 32. They stay bound by the
+  weights' stream up to 32 rows, at every fidelity (HiFi4, HiFi2 and LoFi within 0.1%), so the contract keeps HiFi4.
+  The +2.4 ms over batch 1 is the one-row paths (packed row, prefetch, streamed `K`), not the batch.
+- **P1, the first measurement: `B` sequences decoded together, bit for bit each alone** (2026-11-19, card 0,
+  `1795128679`, profile `1795129853`,
+  [log](../learnings/performance-log.md#w3-p1-the-17b-at-batch-1-8-16-and-32-through-todays-ops-2026-11-19-card-0)):
+  `tt_models::batched::TracedBatch` decodes up to 32 sequences at one position as the rows of one step, each
+  sequence's tokens and logits bit for bit its batch-1 run under either contract (`step277_batched_decode`, with a
+  swapped-slot and a too-short-step negative control). The 1.7B under the performance contract, through today's ops:
+  7.79 / 32.4 / 37.1 / **46.9 ms** a step at batch 1 / 8 / 16 / 32, **682 tokens/s** at 32 (tt-metal 1,289); batch 1
+  through the batched path is `TracedGenerator`'s step (+0.1%). The profile ranks what falls back at `m` > 1: the
+  cache write a row a sequence (9.3 ms), the head with the pick (11.4), the products' `A` re-reads, RoPE (~6),
+  attention (4.8). On the way, a BF16 `copy_into` moves whole tiles (it went halfword by halfword: a 1.7B batch-8
+  prefill 889 s -> 1.4 s).
+- **P1, RoPE and the greedy pick at `B` rows: batch 32 passes tt-metal at short context** (2026-11-20, card 0,
+  `1795215641`, profile `1795216613`,
+  [log](../learnings/performance-log.md#w3-p1-rope-and-the-greedy-pick-at-b-rows-2026-11-20-card-0)): the 1.7B's
+  batch-32 step 46.9 -> **24.0 ms, 1,332 tokens/s** (tt-metal 24.82 ms, 1,289), batch 8 32.4 -> 18.1 ms, each
+  sequence still bit for bit its batch-1 run and batch 1 unchanged. RoPE's tables one row a sequence (`Rope::each`)
+  make it one native op whose keys the cache write takes in place (it was a composition plus a halfword repack, 15.6
+  ms a step); the greedy pick over up to 32 rows is one native op (`select::*_rows`; the composition built a
+  `[32, 49152]` index table word by word every step, 11.4 ms). Gates `step213_rope`, `step211_argmax_row`.
+- **P1, the products' `A` pulled from holders at batch rows** (2026-11-21, card 0, `1795250143`, profile
+  `1795251130`,
+  [log](../learnings/performance-log.md#w3-p1-the-bound-on-the-products-a-re-reads-at-batch-32-2026-11-21-card-0)):
+  the 1.7B's batch-32 step 24.06 -> **22.52 ms, 1,421 tokens/s**, batch 8 18.11 -> 17.03 ms, each sequence bit for
+  bit its batch-1 run, batch 1 unchanged.
+  - **Before:** at `m` > 1 every unit read all of a one-tile-row product's `A`, 1.89 GB a step.
+  - **Now:** the units pull it from 8-32 holders (`tensor::thin_share`). A holder reads `A` first and credits its
+    readers; a reader reads its own `B` meanwhile.
+  - **Chosen per product by measurement:** `down` stays unshared.
+  - **The bound:** ~2.9 ms with `A` free. Gate `step244_operand_reuse`.
+
+- **P1, attention several heads a job** (2026-11-24, card 0, `1795502484` / `1795505252`, probe `1795498421`,
+  [log](../learnings/performance-log.md#w3-batched-decode-attention-several-heads-a-job-2026-11-24-card-0)):
+  the 1.7B's batch-32 step 20.91 / 24.84 / 34.02 -> **18.96 / 23.26 / 28.96 ms** at 32 / 128 / 256-token prompts
+  (1,687 tokens/s, 1.31x tt-metal's 1,289; 0.86x at 256, 0.73x before), each sequence bit for bit its batch-1 run.
+  A job of `attention_rows` is `G` (sequence, head) items (`attention::items_per_job`), each kernel over all their
+  tiles in their own slots, the mask read once a job; every unit `ceil(items / units)` items or one fewer, in the
+  same number of jobs (`attention::deal`); `G` = 1 at batch 1. The op at 1,024 items 178 -> 106 us at `l` = 64.
+  Batch 16 -2 to -5%; batch 8 -1 to -3%, but +2.0% at 256-token prompts. Gate `step209_attention_rows`, grouped cases (two negative controls
+  watched failing). Also: a capture refused for programs scattered between other traces' is taken again in a cleared
+  program cache (`TraceError::ProgramsScattered`).
+- **P1, attention's read rate metered; the mask read once a unit** (2026-11-25, card 0, `1795538581` /
+  `1795541578`, meter `1795537457`, profiles `1795544423` / `1795548659`,
+  [log](../learnings/performance-log.md#w3-attentions-read-rate-metered-the-mask-read-once-a-unit-2026-11-24-card-0)):
+  the 1.7B's batch-32 step at 256-token prompts 28.96 -> **28.47 ms** (-1.7%; 0.87x tt-metal), batch 8 / 16 -1.6 /
+  -1.9% there, batch 1 unchanged, bit for bit. Each unit's first job reads the mask into a slot that no longer moves
+  with `G` (`attention::job_units`, shared with the session's round robin). The meter (`pipeline_meter::ranked_units`,
+  `skew.tsv` by channel) found the readers' 1.47x spread by grid row, not channel. A refused capture's retry no
+  longer inherits the refused capture's failures. Gate `step209`'s `a_unit_s_later_jobs_reuse_its_mask`.
+- **D1, one-tile-row products in streamed blocks** (2026-11-28, card 0, `1795812723` / `1795816873` against
+  `1795808642` / `1795820987`,
+  [log](../learnings/performance-log.md#d1-one-tile-row-products-in-streamed-blocks-2026-11-28-card-0)): the
+  1.7B's batch-32 step 19.01 -> **17.28 ms, 1,842-1,861 tokens/s** (1.43x tt-metal's 1,289), batch 8 15.67 -> 14.02
+  ms (-10.5%), each sequence bit for bit its batch-1 run. A product with one tile row of `A` and 2-32 live rows
+  measures blocks `[1, kq, nb]` (`tensor::THIN_BLOCKS`, `tensor::ThinChoice`) beside unshared and the pull, so one
+  chunk of `A` serves `nb` columns; `down` 139 -> 82.5 us, `o` 52 -> 29. Gates `step244` (streamed-block cases),
+  `step277` (a wide Llama, `K` = 1,024).
+
 ## Prefill and long context
 
 Detail: [prefill-operand-reuse.md](../plans/prefill-operand-reuse.md), [long-context.md](../plans/long-context.md).
 
+- **P1, attention's queries and context in their rows at batch rows** (2026-11-21, card 0, `1795278351` /
+  `1795279385`, profile `1795280011`,
+  [log](../learnings/performance-log.md#w3-p1-attentions-repacks-and-rmsnorms-statistic-at-batch-32-2026-11-21-card-0)):
+  the 1.7B's batch-32 step 22.52 -> **20.9 ms, 1,530 tokens/s** (1.19x tt-metal's 1,289), batch 8 17.03 -> 15.90 ms,
+  each sequence bit for bit its batch-1 run. `attention::Placement` reads each head's query rows where RoPE leaves
+  them and writes its output rows where its query lay, so neither `q` nor the context is repacked (48 ops a step
+  gone); grouped models' batch-1 queries are no longer repacked either. Gate `step209_attention_rows`, batch cases.
+  W3's rule 1 was then judged: met (20.9 ms against 15.4).
+- **Batched prefill without the join** (2026-11-21, card 0, `1795294000`, profiles `1795290202` / `1795293020`,
+  [log](../learnings/performance-log.md#w3-batched-prefill-and-decode-at-long-prompts-end-to-end-2026-11-21-card-0)):
+  measured end to end, the batch-32 generation spent ~80% in prefill, almost all of it joining each sequence's cache
+  into a copy of the batch's. `SharedStateTraces::write_state_block` writes a sequence's block on the card instead, and
+  BF16 copies of whole tiles run as `READ_RUN` / `WRITE_RUN`: the batch-32 prefill 6.82 -> **0.78 s**, end to end
+  252 -> **976 tokens/s** at 32-token prompts (793 / 563 at 128 / 256), each sequence bit for bit its batch-1 run, and
+  the batch's cache no longer held twice. Gates `step199` (block writes, F32 and BF16) and `step90` (BF16 runs).
+- **Several prompts in one prefill chunk** (2026-11-23, card 0, `1795460420`,
+  [log](../learnings/performance-log.md#w3-several-prompts-in-one-prefill-chunk-2026-11-23-card-0)): a batch's
+  prompts prefilled together, a chunk of every prompt a replay (`[B, c]`), each sequence's keys and values scattered
+  into its own block of the batch's cache, attention an item a (sequence, head) so block-diagonal by construction.
+  Batch 32: prefill 0.78 -> **0.17 s** at 32-token prompts and 1.02 -> 0.41 s at 128; end to end 976 -> **1,375
+  tokens/s** and 793 -> 1,037; each sequence bit for bit its batch-1 run under both contracts. Gates `step277`
+  (prefill cases, on every tile), `step213` (a chunk table over a batch), `step199` (a batch's chunks in place),
+  burn-flex `llama_batched_chunk_host`.
 - **Prefill traced in chunks** (2026-10-15, `Llama::step_chunk`, gate `step185`): 256 tokens in 79 ms against
   burn-flex's 1,040; then 73.1 ms (3,500 tokens/s)
   ([log](../learnings/performance-log.md#smollm2-prefill-chunk-size-2026-10-15-cards-0-and-1)).
