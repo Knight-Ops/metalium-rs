@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: long lanewise programs built for a decode row](#inkling-2-mini-long-lanewise-programs-built-for-a-decode-row-2026-11-28-card-1) | 2026-11-28 | `tanh`, `exp`, the scalar division and 13 other long SFPU programs built for a tile's rows up to 8: **91.5 ms** on `Tt` (from 94.6), 97.9 on `TtBackend` (from 101.0), the same tokens; the 1.7B and Qwen3.5-4B unchanged; card 1 |
 | [Inkling 2 Mini: on fusion, its embedding, and an L2 clip one op](#inkling-2-mini-on-fusion-its-embedding-and-an-l2-clip-one-op-2026-11-28-card-1) | 2026-11-28 | the step on `Fusion<TtBackend>`; `TtBackend`'s BF16 embedding no longer widened (108.5 -> **101.0 ms**); the QK L2 clips one fused op on `Tt` (101.6 -> **94.6 ms**); the same tokens; the 1.7B and Qwen3.5-4B unchanged; card 1 |
 | [Inkling 2 Mini: attention with a bias and sinks, one op](#inkling-2-mini-attention-with-a-bias-and-sinks-one-op-2026-11-27-card-1) | 2026-11-27 | a key/value head's scores, bias, mask, sink softmax and `P V` on one unit: **108.5 ms** a step against 122.5 (-14.0 ms, the same tokens); the 1.7B and Qwen3.5-4B unchanged; card 1 |
 | [Inkling 2 Mini: the routed products measured](#inkling-2-mini-the-routed-products-measured-2026-11-27-card-1) | 2026-11-27 | the routed products bound by their units' BFP4 compute and their ops' fixed costs; `gate`+`up` as one op -1.0 ms but blocked by planned residency; 120 units slower; phase dropped at 122.5 ms; card 1 |
@@ -457,6 +458,21 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: long lanewise programs built for a decode row (2026-11-28, card 1)
+
+[inkling-speed.md](../plans/inkling-speed.md) phase 4c. Conditions as phase 1's.
+
+- **Before** (`1795828937`): the experts' activation chain 47 entries of 106.7 us a step (5.0 ms), kernels 52.6 us,
+  push 66.0; `tanh`, `div_scalar` and the other long lanewise programs ran all four row groups of a one-row tile
+  (`tanh` 4,615 words a tile pushed, 579 for its row).
+- **Built for up to 8 rows** (`sfpu::ops::row_limited_at`, 16 kinds; `SILU` left out, its jobs pinned in a golden):
+  **91.5 ms** on `Tt`, ABBA 91.50 / 94.64 / 94.66 / 91.51, and **97.9** on `TtBackend`, 97.90 / 101.04 / 101.02 /
+  97.93 (`1795836509`, `1795837556`, `1795838596`, `1795839648`): -3.1 ms each, the same tokens. 100.2 ms a replay on
+  the card (`1795840706`, from 103.4): the activation chain 70.3 us (-1.7 ms), the message gates -0.5, the head's
+  softcap -0.4.
+- **SmolLM2-1.7B and Qwen3.5-4B**: decode 7.854 / 8.142 / 8.621 ms (`1795841749`) and 33.336 / 33.827 ms
+  (`1795842560`), unchanged within single runs' spread.
 
 ## Inkling 2 Mini: on fusion, its embedding, and an L2 clip one op (2026-11-28, card 1)
 

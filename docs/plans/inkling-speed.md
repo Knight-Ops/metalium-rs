@@ -288,7 +288,44 @@ ops each on `Tt` (`clamp_max` as Burn's default composes it, `greater_elem` and 
   7.785 / 8.177 / 8.665 ms (`1795831057`), Qwen3.5-4B 33.467 / 34.011 (`1795831867`).
 - [x] Static: fmt, clippy (default and `tt-tests/silicon`), both ship checks; `tt-kernels` 367/367, `burn-tt`.
 
-**The step now:** 94.6 ms on `Tt`, 101.0 on `TtBackend`, from 139.0. The model runs on either; `Tt` is the faster.
+### 4c. Long lanewise programs built for a decode row's rows (`TtBackend`, generic)
+
+After 4b the experts' activation chain (`div_scalar`, `tanh`, `mul_scalar`, `sigmoid`, `mul`, again `div_scalar`,
+`tanh`, `mul_scalar`, `mul`: two softcaps and the routing weights) was 47 entries of 106.7 us a step, 5.0 ms
+(`1795828937`): kernels 52.6 us, push 66.0. A decode row is one row of a tile, but `tanh`, `div_scalar` and the other
+long lanewise programs ran all four 8-row groups: `tanh` pushes 4,615 words a tile, 579 for its one row. The short
+kinds were already built for their rows (`sfpu::ops::row_limited`, `step200`); the long ones were not, because
+unrolled over 31 rows some do not fit a program slot (GELU 11,491 words, past `PROGRAM_MAX`'s 8,192).
+
+- [x] `sfpu::ops::row_limited_at(kind, rows)`: the short kinds below 32 rows as before, and 16 long lanewise kinds
+  (`RECIP`, `DIV_SCALAR`, `EXP`, `LOG`, `SQRT`, `RSQRT`, `LOG1P`, `EXPM1`, `TANH`, `ERF`, `GELU`, `SINH`, `COSH`,
+  `ATANH`, `SIN`, `COS`) up to `LONG_ROWS` = 8 rows, where every one fits a slot. `code_for_rows`,
+  `code_for_rows_as` and `tensor::eltwise_rows` (which sets the output's padding `Undefined`) use it. Each program
+  is the kind's own body over the rows it computes: the same bits on those rows.
+- [x] `SILU` qualifies but is left out: its `[1, 2048]` jobs are pinned in `golden/jobs_eltwise.txt`
+  (`tile_op::golden::eltwise_jobs_are_pinned`, 2 of its 400 cases), and changing them is a re-bless, which this lane
+  may not do. Inkling has no lone `silu`; a roadmap note.
+- [x] Gates: `row_limited_programs_keep_the_computed_rows` (the specification's model: each limited program's
+  computed rows equal the whole-tile program's, for every row count it is built for; above it, the whole tile
+  equal) and `long_kinds_limited_fit_a_slot_and_push_less` (rows 1-8: fewer words than the whole tile, within
+  `PROGRAM_MAX`; not limited at 9). Watched failing with the last row group dropped for the long kinds (`RECIP`,
+  1 row, datum (0, 17)). `step200_row_limited_eltwise` with `tanh`, `div_scalar`, `exp`, `sqrt`, `recip`, `log` and
+  GELU at 1, 3, 5, 8 and 17 rows, widths 2048 and 70, over NaN-primed L1 and `Dst`, against the model (ttsim; card 1,
+  `1795833438`); watched failing with the long kinds built for a row fewer (`tanh` `[5, 2048]`, datum (4, 0): NaN).
+- [x] **91.5 ms on `Tt`, 97.9 on `TtBackend`** (ABBA B / A / A / B, A = `c4fccda`: `Tt` 91.50 / 94.64 / 94.66 / 91.51,
+  `TtBackend` 97.90 / 101.04 / 101.02 / 97.93; `1795836509`, `1795837556`, `1795838596`, `1795839648`): **-3.1 ms**
+  on each, the same 24 tokens. On the card 100.2 ms a replay (`1795840706`, from 103.4), the same 4,199 ops: the
+  activation chain 106.7 -> 70.3 us (kernels 52.6 -> 20.6, push 66.0 -> 29.6), -1.7 ms; the message gates' chain
+  58.9 -> 52.5 us, -0.5 ms; the head's softcap (`div_scalar + tanh`) 664 -> 262 us, -0.4 ms; the rest from the
+  convolutions' and residual softmaxes' `div_scalar` and `exp`.
+- [x] Card 1 (`1795833438`): `step200`, `step196`, `step230`, `step282`, the toy traced on fusion, the model traced
+  against transformers on `TtBackend` and on `Tt`, `step263` (Qwen3.5-4B), `step269` (SmolLM2-1.7B), `step12_mnist`'s
+  single-card tests 7/7: 24/24. Shared decode: SmolLM2-1.7B 7.854 / 8.142 / 8.621 ms (`1795841749`, against 7.785 /
+  8.177 / 8.665: +0.9%, -0.4%, -0.5%, single runs, within their spread), Qwen3.5-4B 33.336 / 33.827 (`1795842560`,
+  against 33.467 / 34.011).
+- [x] Static: fmt, clippy (default and `tt-tests/silicon`), both ship checks; `tt-kernels` 368/368.
+
+**The step now:** 91.5 ms on `Tt`, 97.9 on `TtBackend`, from 139.0. The model runs on either; `Tt` is the faster.
 
 **Under both, each run logs one residency-planned capture refused and captured plainly** ("op N's transfer side
 grows past a batch's room", `Session`'s transfer-side check), the same before and after each phase: the comparisons
@@ -309,3 +346,4 @@ over 12 repeats, and after ~1 GB of GDDR filled with NaN, zeros or `1e30` and fr
 | 1c | a last-dimension gather with 2-16 indices a row runs one `pick_columns` (was the staged gather); the one-index scatter-add path checks its indices are one a row | `float_gather`, `int_gather`, `bool_gather` (all through `gather_native`, where the storage is 32-bit words), `float_scatter_add` |
 | 4a' | `embedding` is a `storage` op: `TtBackend` runs Burn's default `float_select` on the table as stored (a BF16 or F16 table no longer widened to F32 a call) | `module_embedding` (F32, BF16, F16 tables) |
 | 4a, 4b | fusion only: `Tt` registers custom ops (`top_k_ids`, `matmul_routed`, `attention_sinks`: no Burn method) and the `tt_l2_clip` chain; conformance runs Burn's tests on `TtBackend` (and `--fusion`), where only a test composing the clip's nine ops would reach it | none directly; `--fusion` runs of `sum_dim`, `sqrt`, `recip`, `greater_elem`, `mask_fill` chains |
+| 4c | `TtBackend`'s long lanewise ops (`exp`, `log`, `sqrt`, `recip`, `tanh`, the scalar division, GELU, `erf`, `sin`, `cos` and the others in `row_limited_at`) on a tile with 8 rows or fewer run only those rows; the padding is `Undefined` | `float_exp`, `float_log`, `float_sqrt`, `float_recip`, `float_tanh`, `float_div_scalar`, `float_log1p`, `float_erf`, `float_sin`, `float_cos`, `activation::gelu` and the others on small tensors |

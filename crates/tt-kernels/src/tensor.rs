@@ -4437,10 +4437,10 @@ impl<'a> BlockOperand<'a> {
 
 /// The rows of each tile an element-wise op on a tensor of `rows` rows computes
 /// ([`crate::sfpu::ops::code_for_rows`]): a single tile row's own rows (a decode step's `[1, W]`
-/// activation is one of 32) for a [`crate::sfpu::ops::row_limited`] kind, else 32. Below 32 the
+/// activation is one of 32) where [`crate::sfpu::ops::row_limited_at`], else 32. Below 32 the
 /// output's padding rows are whatever `Dst` held: `Pad::Undefined`.
 pub fn eltwise_rows(kind: u32, rows: usize) -> u32 {
-    if rows < 32 && crate::sfpu::ops::row_limited(kind) {
+    if rows < 32 && crate::sfpu::ops::row_limited_at(kind, rows as u32) {
         rows as u32
     } else {
         32

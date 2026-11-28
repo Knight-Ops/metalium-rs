@@ -684,7 +684,7 @@ fn per_kind_push_table() {
             let Some((operands, code)) = ops::code_for_rows(kind, [0.5, 2.0], bcast, rows) else {
                 continue;
             };
-            if rows < 32 && !ops::row_limited(kind) {
+            if rows < 32 && !ops::row_limited_at(kind, rows) {
                 continue;
             }
             let words = |c: &Code| c.expand().iter().map(|i| i.word()).collect::<Vec<u32>>();

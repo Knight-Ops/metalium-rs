@@ -259,8 +259,8 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 - [ ] **Inkling 2 Mini** ([inkling-2-mini.md](inkling-2-mini.md)), a parallel lane on card 1: a looped
   mixture-of-experts decoder (24 layers, the middle 12 three times; 128 experts, top 8; NVFP4/MXFP8
   experts). Correct on burn-flex (identical top-10, logits within 2e-5 of HuggingFace) and on the card,
-  traced: **94.6 ms a step** at batch 1 on `Fusion<TtBackend>` (101.0 on `TtBackend`; 108.5 before phase 4's fusers and
-  embedding fix) with the routed MoE (the experts chosen on the card once a visit
+  traced: **91.5 ms a step** at batch 1 on `Fusion<TtBackend>` (97.9 on `TtBackend`; 108.5 before phase 4's fusers,
+  embedding fix and row-limited programs) with the routed MoE (the experts chosen on the card once a visit
   and read alone, bit for bit the dense form) and attention one op a key/value head (139.0 before the router's
   clean-up and the attention, [inkling-speed.md](inkling-speed.md))
   and L1 residency in a 96 KiB region above `DATA` (143.1 with no region, 2026-11-27,
@@ -310,7 +310,8 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
   products (dropped: bound by their units' BFP4 compute; `gate`+`up` as one op, -1.0 ms, waits on planned residency
   handling two products' jobs in one op), attention (done: 122.5 -> **108.5 ms**, its bias, mask and sink softmax one
   op a key/value head, generic), fusers (in progress: the step on `Fusion<TtBackend>`, the QK L2 clips one fused op,
-  101.6 -> **94.6 ms** on `Tt`; `TtBackend` 101.0 with its BF16 embedding no longer widened).
+  101.6 -> **94.6 ms** on `Tt`; `TtBackend` 101.0 with its BF16 embedding no longer widened; long lanewise SFPU
+  programs built for a decode row's rows, -3.1 ms on each: **91.5** on `Tt`, 97.9 on `TtBackend`).
 - [ ] **`step278_inkling::the_toy_model_runs_eagerly_on_the_card_as_on_flex` fails in about one process in seven**
   (found 2026-11-27, card 1, [inkling-speed.md](inkling-speed.md) "A flaky gate"): a teacher-forced top-1 off
   burn-flex's at a margin under 0.01. Present before this lane's speed work (3 of 10 at `02e6db1`, 1 of 12 at
@@ -355,6 +356,11 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
   4a'): the generated `embedding` dispatch widened half-precision tables a call; `embedding` is now a `storage` op
   (Burn's `float_select` on the stored table): Inkling 108.5 -> 101.0 ms a step on `TtBackend`. Needs `cargo xtask
   conformance` (`module_embedding`).
+- [ ] **`SILU` alone on a decode row runs all four row groups** (found 2026-11-28, [inkling-speed.md](inkling-speed.md)
+  4c): it qualifies for `sfpu::ops::row_limited_at`'s long kinds like `tanh` and `exp`, but its `[1, 2048]` jobs are
+  pinned in `crates/tt-kernels/golden/jobs_eltwise.txt`; adding it changes 2 of the 400 pinned cases, a deliberate
+  re-bless (`TT_BLESS=1`) for whoever owns the golden. A lone `silu` at decode (a gate without its `* up` fused) would
+  push ~1/4 of its words.
 - [ ] **Inkling 2 Mini's residency-planned capture is refused** (found 2026-11-28, card 1, [inkling-speed.md](inkling-speed.md)
   4b): each run logs one capture refused and captured plainly, "op N's transfer side grows past a batch's room"
   (`Session`'s transfer-side check), on `Tt` and `TtBackend`. Find the op and why its transfer side outgrows the
