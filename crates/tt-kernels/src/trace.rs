@@ -73,6 +73,11 @@ pub enum TraceError {
     /// A planned capture that is not its plan's (`Session::begin_trace_planned`): why. Nothing
     /// was kept; what its run wrote to the state is the plain trace's to restore.
     Planned(String),
+    /// A list's programs did not fit a unit's program cache, though its bytes did: the capture's
+    /// own programs lay scattered where other traces' had been (`why`). Nothing was kept; taken
+    /// again after `Session::clear_unprotected_programs`, its programs pack from
+    /// the cache's base.
+    ProgramsScattered(String),
     /// Captured op `op` (`label`, `what`) planned L1 up to `top` (0: its layout was not planned
     /// while captured, so its need is unknown), past the persistent region's base `base`
     /// (`Session::set_l1_region`).
@@ -112,6 +117,7 @@ impl core::fmt::Display for TraceError {
             ),
             TraceError::Empty => write!(f, "the capture ran no device work"),
             TraceError::Planned(why) => write!(f, "the planned capture is not its plan's: {why}"),
+            TraceError::ProgramsScattered(why) => f.write_str(why),
             TraceError::IntoRegion {
                 op,
                 label,
@@ -363,8 +369,10 @@ pub(crate) struct Capture {
     /// Frees during the capture, deferred to the trace's release.
     pub(crate) freed: Vec<Placement>,
     pub(crate) ops: Vec<OpRecord>,
-    /// An op failed part-way through being captured.
-    pub(crate) failed: bool,
+    /// An op failed part-way through being captured: the first, named, with its error.
+    pub(crate) failed: Option<String>,
+    /// That op's programs were refused for scattered room ([`TraceError::ProgramsScattered`]).
+    pub(crate) scattered: bool,
     /// The last weight-streaming product's barrier target (relative, as every captured target
     /// is) and each unit's stream length after it: a unit whose stream has not grown since ran
     /// nothing after it, so a list appended to it runs as soon as the product is done
@@ -501,53 +509,6 @@ impl Capture {
     }
 }
 
-impl Capture {
-    /// Insert `entries` into unit `u`'s stream at `at`, held by op `owner`: inside its range on `u`
-    /// (`at` from its start to its end), which grows by them. Every other range, `PAIR_CALL`
-    /// position and list read ahead at or past `at` follows its entries; a range around `at` grows.
-    /// For the edge credits ([`crate::barriers::credit`]): a producer's credits just before its
-    /// arrival, a consumer's wait at its op's start.
-    pub(crate) fn insert_entries(
-        &mut self,
-        u: usize,
-        at: usize,
-        owner: usize,
-        entries: &[[u32; 8]],
-    ) {
-        let n = entries.len();
-        let held = &self.ops[owner].entries[u];
-        assert!(
-            held.start <= at && at <= held.end,
-            "an insertion outside its op's range"
-        );
-        if n == 0 {
-            return;
-        }
-        let uc = &mut self.units[u];
-        uc.stream.splice(at..at, entries.iter().copied());
-        for p in uc.pair_calls.iter_mut() {
-            if *p >= at {
-                *p += n;
-            }
-        }
-        for (k, op) in self.ops.iter_mut().enumerate() {
-            let r = &mut op.entries[u];
-            if k == owner {
-                r.end += n;
-            } else if r.start > at || (r.start == at && r.start < r.end) {
-                *r = r.start + n..r.end + n;
-            } else if r.end > at {
-                r.end += n;
-            }
-        }
-        for (v, r) in self.ops.iter_mut().flat_map(|op| op.ahead.iter_mut()) {
-            if *v == u && r.start >= at {
-                *r = r.start + n..r.end + n;
-            }
-        }
-    }
-}
-
 /// One unit's share of a finished trace.
 pub(crate) struct UnitTrace {
     /// Its stream in GDDR, its sections after it in the same region, and where
@@ -677,7 +638,8 @@ mod tests {
                     allocs: 0,
                 })
                 .collect(),
-            failed: false,
+            failed: None,
+            scattered: false,
             weight_anchor: None,
             weight_units: 0,
             unit_anchors: Vec::new(),

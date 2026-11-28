@@ -1021,6 +1021,272 @@ fn traced_generation() {
     });
 }
 
+/// Batched decode (roadmap W3, `docs/plans/batched-decode.md` P1): `TT_GEN_MODEL` decoding a
+/// batch of sequences together (`tt_models::batched::TracedBatch`), every one at one shared
+/// position, at each batch of `TT_GEN_BATCH` (`1,8,16,32`), after each of [`GEN_PROMPTS`].
+///
+/// What is timed: a step of the batch, host-timed, each sequence's next token chosen on the card
+/// and only the `n` ids read back (`TracedBatch::decode_tokens`). It is reported as ms a step, as
+/// tokens/s (the batch's), and as tokens/s a user (one sequence's); and end to end, the prefill with the
+/// steps, as tokens/s. The prefill is timed both ways, a median of the passes each: the prompts
+/// together (a chunk of every prompt a replay, W3), which the end-to-end row takes, and one at a
+/// time (the batch-1 chunks, each cache then written into its block). Beside it, in the same
+/// process, batch 1 alone through `TracedGenerator::generate_tokens`, as [`traced_generation`]
+/// times it.
+///
+/// Validated outside the timing:
+/// - every sequence's first tokens and logits equal its own batch-1 run, bit for bit;
+/// - every timed pass chooses the same tokens.
+///
+/// The contract is [`bench_contract`]'s, the cache `TT_GEN_MAX_LEN` (512), `TT_GEN_NEW` tokens a
+/// pass (64), prompts of `TT_GEN_PROMPTS` tokens ([`GEN_PROMPTS`]), `TT_GEN_SAMPLES` timed passes
+/// ([`SAMPLES`]). Each sequence's prompt is different.
+///
+/// `TT_PROBE_A=skip` makes it a probe, **timing only**: every product's `A` gathers are skipped
+/// ([`tt_kernels::tensor::probe_skip_a_reads`], set before the captures), so the products are
+/// wrong and nothing is validated. The step with `A`'s reads made free: what sharing `A` could
+/// save at best (W3 P1).
+#[test]
+#[ignore = "a benchmark: cargo xtask bench --filter silicon_bench_models"]
+fn traced_batched_generation() {
+    use tt_models::batched::TracedBatch;
+    use tt_models::generate::Shapes;
+    let env = |key: &str, default: usize| -> usize {
+        std::env::var(key)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let max_len = env("TT_GEN_MAX_LEN", 512);
+    let new = env("TT_GEN_NEW", 64);
+    let name = std::env::var("TT_GEN_MODEL").unwrap_or_else(|_| "smollm2-135m".into());
+    let config = match name.as_str() {
+        "smollm2-135m" => SMOLLM2_135M,
+        "smollm2-1.7b-instruct" => SMOLLM2_1_7B_INSTRUCT,
+        other => panic!("TT_GEN_MODEL={other}: smollm2-135m or smollm2-1.7b-instruct"),
+    };
+    let batches: Vec<usize> = std::env::var("TT_GEN_BATCH")
+        .unwrap_or_else(|_| "1,8,16,32".into())
+        .split(',')
+        .map(|b| {
+            b.trim()
+                .parse()
+                .expect("TT_GEN_BATCH: a list of batch sizes")
+        })
+        .collect();
+    let skip_a = match std::env::var("TT_PROBE_A").as_deref() {
+        Err(_) => false,
+        Ok("skip") => true,
+        Ok(v) => panic!("TT_PROBE_A={v}: skip, or unset"),
+    };
+    // Long prompts (W3: decode at 4K and 8K positions, where each step reads every sequence's
+    // cache): `TT_GEN_PROMPTS`, and fewer passes with `TT_GEN_SAMPLES`.
+    let lengths: Vec<usize> = std::env::var("TT_GEN_PROMPTS").map_or(GEN_PROMPTS.to_vec(), |v| {
+        v.split(',')
+            .map(|n| n.trim().parse().expect("TT_GEN_PROMPTS: a list of lengths"))
+            .collect()
+    });
+    let samples = env("TT_GEN_SAMPLES", SAMPLES);
+    assert!(
+        lengths.iter().all(|&l| l + new <= max_len),
+        "TT_GEN_PROMPTS: a prompt and its {new} tokens past TT_GEN_MAX_LEN ({max_len})"
+    );
+    let probe = if skip_a {
+        ", A's gathers skipped (timing only)"
+    } else {
+        ""
+    };
+    // Sequence `s`'s prompt: [`gen_prompt`]'s ids shifted by the sequence.
+    let prompt = |s: usize, len: usize| -> Vec<i32> {
+        gen_prompt(len, config.vocab)
+            .into_iter()
+            .map(|t| ((t as usize + 101 * s) % config.vocab) as i32)
+            .collect()
+    };
+    with_device(bench_config(), |d| {
+        conditions(card());
+        let (m, _) = Llama::<burn_tt::Tt>::pretrained(&config, &name, Precision::F32, &d).unwrap();
+        let m = bench_model(m, true);
+        let shapes = Shapes::for_cache(max_len);
+        tt_kernels::tensor::probe_skip_a_reads(skip_a);
+        for &batch in &batches {
+            let t0 = Instant::now();
+            let b = TracedBatch::<_, burn_tt::Tt>::new(&m, &shapes, batch, &d).unwrap();
+            let key = format!("{name} batched generation, batch {batch}{probe}");
+            report(
+                &format!("{key}, build ({max_len}-position cache)"),
+                "ms",
+                "host",
+                Stats::of([ms(t0.elapsed())]),
+            );
+            // What each one-tile-row product's measurement chose (`A` pulled from how many
+            // holders, `K` streamed in which block, or unshared), with every candidate's time.
+            for (q, choice, timed) in tt_kernels::tensor::thin_measured() {
+                println!(
+                    "MEASURE one-tile-row product m={} {:?} on {} units: {choice:?} of {}",
+                    q.m,
+                    q.tiles,
+                    q.units,
+                    timed
+                        .iter()
+                        .map(|(h, us)| format!("{h:?} {us:.1} us"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            // Validation: each sequence's first tokens and logits are its batch-1 run's.
+            let len = lengths[0];
+            let prompts: Vec<Vec<i32>> = (0..batch).map(|s| prompt(s, len)).collect();
+            let refs: Vec<&[i32]> = prompts.iter().map(Vec::as_slice).collect();
+            let got = b.generate(&refs, 4).unwrap();
+            for (s, p) in prompts.iter().enumerate().filter(|_| !skip_a) {
+                let alone = b.single().generate(p, 4).unwrap();
+                assert_eq!(
+                    got[s].tokens, alone.tokens,
+                    "batch {batch}, sequence {s}: tokens"
+                );
+                for (i, (x, y)) in got[s].logits.iter().zip(&alone.logits).enumerate() {
+                    assert!(
+                        x.iter().zip(y).all(|(a, c)| a.to_bits() == c.to_bits()),
+                        "batch {batch}, sequence {s}: logits {i}"
+                    );
+                }
+            }
+            for &len in &lengths {
+                let prompts: Vec<Vec<i32>> = (0..batch).map(|s| prompt(s, len)).collect();
+                let refs: Vec<&[i32]> = prompts.iter().map(Vec::as_slice).collect();
+                // The prefill, both ways, each the same first tokens: one prompt at a time
+                // through the batch-1 chunks, each cache then written into its block (before W3's
+                // several prompts in one chunk), then together, a chunk of every prompt a replay
+                // (`TracedBatch::prefill_tokens`, only the `n` ids read back), which the decode
+                // then follows.
+                let argmax = |l: &Vec<f32>| {
+                    (0..l.len())
+                        .max_by(|&x, &y| l[x].total_cmp(&l[y]).then(y.cmp(&x)))
+                        .unwrap() as i32
+                };
+                let mut each = Vec::new();
+                let mut first: Option<Vec<i32>> = None;
+                for pass in 0..WARMUPS + samples {
+                    let t0 = Instant::now();
+                    let ids: Vec<i32> = b.prefill_each(&refs).unwrap().iter().map(argmax).collect();
+                    if pass >= WARMUPS {
+                        each.push(t0.elapsed());
+                    }
+                    match &first {
+                        None => first = Some(ids),
+                        Some(f) if !skip_a => {
+                            assert_eq!(f, &ids, "batch {batch}: a prefill's tokens")
+                        }
+                        Some(_) => {}
+                    }
+                }
+                let mut together = Vec::new();
+                for pass in 0..WARMUPS + samples {
+                    let t0 = Instant::now();
+                    let ids = b.prefill_tokens(&refs).unwrap();
+                    if pass >= WARMUPS {
+                        together.push(t0.elapsed());
+                    }
+                    if !skip_a {
+                        assert_eq!(
+                            first.as_ref(),
+                            Some(&ids),
+                            "batch {batch}: the prompts together, against one at a time"
+                        );
+                    }
+                }
+                let first = first.expect("a prefill");
+                let prefill = median_ms(&together);
+                // Each pass decodes the same positions from the same first tokens: the cache rows
+                // it reads are its own.
+                let mut chosen: Option<Vec<Vec<i32>>> = None;
+                let mut steps = Vec::new();
+                for pass in 0..WARMUPS + samples {
+                    let mut next = first.clone();
+                    let mut tokens = vec![next.clone()];
+                    for step in 0..new - 1 {
+                        let t0 = Instant::now();
+                        next = b.decode_tokens(&next, len + step).unwrap();
+                        if pass >= WARMUPS {
+                            steps.push(t0.elapsed());
+                        }
+                        tokens.push(next.clone());
+                    }
+                    match &chosen {
+                        None => chosen = Some(tokens),
+                        Some(c) if !skip_a => {
+                            assert_eq!(c, &tokens, "batch {batch}: a pass's tokens")
+                        }
+                        Some(_) => {}
+                    }
+                }
+                let step = median_ms(&steps);
+                let at = format!("{key}, {len}-token prompts, {new} tokens");
+                report(
+                    &format!("{at}, decode step, traced"),
+                    "ms",
+                    "host",
+                    Stats::of(steps.iter().map(|&t| ms(t))),
+                );
+                report(
+                    &format!("{at}, decode, traced"),
+                    "tokens/s",
+                    "host",
+                    Stats::of([batch as f64 * 1e3 / step]),
+                );
+                report(
+                    &format!("{at}, decode a user, traced"),
+                    "tokens/s",
+                    "host",
+                    Stats::of([1e3 / step]),
+                );
+                report(
+                    &format!("{at}, prefill, one at a time"),
+                    "ms",
+                    "host",
+                    Stats::of(each.iter().map(|&t| ms(t))),
+                );
+                let how = if b.prefills_together(len) {
+                    "together"
+                } else {
+                    "together refused: one at a time"
+                };
+                report(
+                    &format!("{at}, prefill, {how}"),
+                    "ms",
+                    "host",
+                    Stats::of(together.iter().map(|&t| ms(t))),
+                );
+                // End to end: the batch's `new` tokens each, the first from the prefill and the
+                // rest from `new - 1` median steps.
+                report(
+                    &format!("{at}, end to end (prefill and decode)"),
+                    "tokens/s",
+                    "host",
+                    Stats::of([(batch * new) as f64 * 1e3 / (prefill + (new - 1) as f64 * step)]),
+                );
+                if batch == 1 {
+                    // Batch 1 alone, as `traced_generation` times it, in this process.
+                    let mut alone = Vec::new();
+                    for pass in 0..WARMUPS + samples {
+                        let g = b.single().generate_tokens(&prompts[0], new).unwrap();
+                        if pass >= WARMUPS {
+                            alone.extend_from_slice(&g.times[1..]);
+                        }
+                    }
+                    report(
+                        &format!("{name} batched generation, batch 1 alone (TracedGenerator){probe}, {len}-token prompts, {new} tokens, decode step, traced"),
+                        "ms",
+                        "host",
+                        Stats::of(alone.iter().map(|&t| ms(t))),
+                    );
+                }
+            }
+        }
+    });
+}
+
 /// The prompt lengths [`traced_generation`] times.
 const GEN_PROMPTS: [usize; 3] = [32, 128, 256];
 

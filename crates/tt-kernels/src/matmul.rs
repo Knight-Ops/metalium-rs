@@ -513,6 +513,25 @@ fn skip_reload() -> bool {
     PROBE_SKIP_RELOAD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A probe only (H23, `docs/plans/kernel-ceiling-and-l2-graph.md`): in the subblocked block kernel
+/// every `B` tile of a subblock's `K` step unpacks the subblock's first column, with no base
+/// rewrite between them (the wait for the unpacker, the add, the settle, the `WRCFG`, the `NOP`
+/// and the stall each further tile takes today). The products are **wrong**; every read stays in
+/// the block's own `B` half. Only the time means anything: the most an address counter stepping
+/// `B`'s tiles could save. Process-wide, set before any product's programs are built (the
+/// program caches do not key on it).
+static PROBE_ONE_B_COLUMN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[doc(hidden)]
+pub fn probe_one_b_column(on: bool) {
+    PROBE_ONE_B_COLUMN.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn one_b_column() -> bool {
+    PROBE_ONE_B_COLUMN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A negative control only (`step241::a_half_whole_srcb_unpack_is_another_product`, roadmap W1):
 /// an order that holds `A` whole in `SrcB` unpacks only its first face row (512 datums) even where
 /// both are live, so `SrcB` rows 32-63 keep whatever they held and the second face row's outputs
@@ -1822,7 +1841,7 @@ pub(crate) fn block_stream_kernel_subblocked(
             let mut step = vec![Item::I(unpack_a_tile)];
             for t in 0..w {
                 step.push(Item::I(unpack_b_tile));
-                if t + 1 < w {
+                if t + 1 < w && !one_b_column() {
                     step.extend(
                         [
                             backend::wait_for_unpacker0(Before::CONFIG).unwrap(),
@@ -4873,6 +4892,96 @@ pub(crate) mod order;
 
 #[cfg(test)]
 mod tests {
+    /// The block kernels' instruction census (`docs/plans/kernel-ceiling-and-l2-graph.md` K2): for
+    /// the blocks the prefill probe chooses, each role's words the runner pushes a K-tile pair,
+    /// by mnemonic, for a first chunk and a continuing one. K0 found the kernel bound by T0's and
+    /// T2's pushing (~15 and ~11 words a pair at H1); this says which words they are. Prints with
+    /// `--nocapture`.
+    #[test]
+    fn block_kernel_census() {
+        use super::*;
+        use std::collections::BTreeMap;
+        let cases: [(&str, [usize; 3], TileFormat, Fidelity); 8] = [
+            // Deep `K` chunks (review K1, H23): where T0 binds again.
+            (
+                "H1 deep HiFi2",
+                [4, 16, 4],
+                TileFormat::BF16,
+                Fidelity::HiFi2,
+            ),
+            ("H1 deep LoFi", [4, 16, 4], TileFormat::BFP8, Fidelity::Lo),
+            (
+                "H1 deep wide",
+                [2, 16, 8],
+                TileFormat::BF16,
+                Fidelity::HiFi2,
+            ),
+            ("H1 HiFi2", [8, 3, 9], TileFormat::BF16, Fidelity::HiFi2),
+            ("H1 LoFi", [8, 4, 9], TileFormat::BFP8, Fidelity::Lo),
+            (
+                "[2048,8192] HiFi2",
+                [8, 4, 6],
+                TileFormat::BF16,
+                Fidelity::HiFi2,
+            ),
+            (
+                "512 down HiFi2",
+                [4, 12, 8],
+                TileFormat::BF16,
+                Fidelity::HiFi2,
+            ),
+            ("512 down LoFi", [4, 8, 6], TileFormat::BFP8, Fidelity::Lo),
+        ];
+        for (what, tiles, b, fidelity) in cases {
+            let route = SrcRoute::edges(TileFormat::BF16, b).unwrap();
+            let mut layout = block_stream_layout(tiles, route.slots()).unwrap();
+            layout.b_by_column = true;
+            let pairs = (tiles[0] * tiles[1] * tiles[2]) as f64;
+            let plan = dst_row_plan(tiles[2]).expect("subblocks by default");
+            for c in [0, 1] {
+                let (roles, loops) = block_stream_kernel_subblocked(
+                    &layout,
+                    c,
+                    tiles,
+                    route,
+                    fidelity,
+                    false,
+                    LiveRows::All,
+                    &plan,
+                    Out::Fp32,
+                )
+                .expect("the subblocked kernel builds");
+                let mut line = format!("{what} {tiles:?} chunk {c}:");
+                for t in 0..3 {
+                    let code = crate::code::Code {
+                        ins: roles[t].clone(),
+                        loops: loops[t].clone(),
+                    };
+                    let pushed = code.expand();
+                    let mut by: BTreeMap<&str, usize> = BTreeMap::new();
+                    for i in &pushed {
+                        *by.entry(i.def().mnemonic()).or_default() += 1;
+                    }
+                    let mut top: Vec<_> = by.into_iter().collect();
+                    top.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+                    let top: Vec<String> = top
+                        .iter()
+                        .take(10)
+                        .map(|(m, n)| format!("{m} {:.2}", *n as f64 / pairs))
+                        .collect();
+                    line += &format!(
+                        "\n  T{t}: {} words stored, {} pushed, {:.2} a pair: {}",
+                        roles[t].len(),
+                        pushed.len(),
+                        pushed.len() as f64 / pairs,
+                        top.join(", ")
+                    );
+                }
+                println!("{line}");
+            }
+        }
+    }
+
     /// [`PairOrder::Auto`] holds both tiles whole exactly where each operand's unpack is measured
     /// whole ([`TileFormat::whole_tile_unpack`]): the routes P4 licensed as before, a packed
     /// BFP weight beside TF32 since H7, and a BF16 or BFP `A` in `SrcB` since roadmap W1; FP32 cut

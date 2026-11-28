@@ -19,8 +19,14 @@
 //!   sides of a level's boundary: the first. The simulator runs the narrowest row that folds
 //!   (65,601 columns, one level); silicon the vocabularies too.
 //!
+//! - **A batch's rows at once** (W3, `docs/plans/batched-decode.md`): `[n, cols]` for `n` up to 32
+//!   (one tile row) is one op too, each row's index its own row's choice, the composition's and
+//!   the host's: 2, 5 and 32 rows, each row a different one of the cases above, and rows wide
+//!   enough to fold in levels.
+//!
 //! Negative controls: the same rows with the first maximum moved by one give the other index; the
-//! larger of two values on either side of a level's boundary, swapped, gives the other index.
+//! larger of two values on either side of a level's boundary, swapped, gives the other index; two
+//! rows of a batch swapped give each other's indices.
 
 use burn::tensor::{Int, Tensor, TensorData};
 use burn_tt::{TileChoice, TtBackend};
@@ -186,6 +192,109 @@ fn the_larger_across_a_level_s_boundary_is_the_other_index() {
             v[b] = after;
             let x = Tensor::<TtBackend, 2>::from_data(TensorData::new(v, [1, n]), &d);
             assert_eq!(chosen(x.argmax(1)) as usize, want, "{before} | {after}");
+        }
+    });
+}
+
+/// `n` rows of `cols`, row `i` the `i % 6`-th of [`cases`] (each a different hard case), with the
+/// random ones' maxima moved so no two rows choose alike by chance.
+fn batch(n: usize, cols: usize) -> Vec<Vec<f32>> {
+    let all = cases(cols);
+    (0..n)
+        .map(|i| {
+            let mut v = all[i % all.len()].1.clone();
+            if i % all.len() == 0 {
+                v[(i * 37 + 5) % cols] = 35.0;
+            }
+            v
+        })
+        .collect()
+}
+
+fn indices(t: Tensor<TtBackend, 2, Int>) -> Vec<usize> {
+    t.try_into_data()
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .to_vec::<i32>()
+        .unwrap()
+        .into_iter()
+        .map(|i| i as usize)
+        .collect()
+}
+
+fn batched(rows: &[Vec<f32>], d: &burn_tt::TtDevice) -> Tensor<TtBackend, 2> {
+    let (n, cols) = (rows.len(), rows[0].len());
+    Tensor::from_data(TensorData::new(rows.concat(), [n, cols]), d)
+}
+
+#[test]
+fn a_batch_s_argmax_is_each_row_s() {
+    with_device(config(), |d| {
+        for cols in [100usize, 3000, 4096] {
+            for n in [2usize, 5, 32] {
+                let rows = batch(n, cols);
+                let x = batched(&rows, &d);
+                let want: Vec<usize> = rows.iter().map(|v| select::host(v)).collect();
+                let wants_min: Vec<usize> = rows
+                    .iter()
+                    .map(|v| select::host(&v.iter().map(|x| -x).collect::<Vec<_>>()))
+                    .collect();
+                for (op, want) in [("argmax", &want), ("argmin", &wants_min)] {
+                    let run = |native: bool| {
+                        burn_tt::set_argmax_row(native);
+                        let call = || match op {
+                            "argmax" => x.clone().argmax(1),
+                            _ => x.clone().argmin(1),
+                        };
+                        let got = burn_tt::with_report(|| indices(call()));
+                        burn_tt::set_argmax_row(true);
+                        got
+                    };
+                    let (native, report) = run(true);
+                    assert_native_model(&report);
+                    assert!(
+                        report.op("argmax/row").map_or(0, |s| s.jobs) > 0,
+                        "[{n}, {cols}]: {op} ran as the native op"
+                    );
+                    let (composed, _) = run(false);
+                    assert_eq!(&native, want, "[{n}, {cols}]: {op}, the host's");
+                    assert_eq!(native, composed, "[{n}, {cols}]: {op}, the composition's");
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn a_batch_s_rows_swapped_give_each_other_s_index() {
+    with_device(config(), |d| {
+        let mut rows = batch(5, 3000);
+        let before = indices(batched(&rows, &d).argmax(1));
+        assert_ne!(before[0], before[2], "rows 0 and 2 choose apart");
+        rows.swap(0, 2);
+        let after = indices(batched(&rows, &d).argmax(1));
+        assert_eq!((after[0], after[2]), (before[2], before[0]));
+        assert_eq!(
+            (after[1], after[3], after[4]),
+            (before[1], before[3], before[4])
+        );
+    });
+}
+
+#[test]
+fn a_wide_batch_s_argmax_is_one_op_through_levels() {
+    with_device(config(), |d| {
+        let shapes: &[(usize, usize)] = if cfg!(feature = "silicon") {
+            &[(5, 65_601), (32, 49_152), (32, 151_936)]
+        } else {
+            &[(5, 65_601)]
+        };
+        for &(n, cols) in shapes {
+            let rows = batch(n, cols);
+            let (got, report) = burn_tt::with_report(|| indices(batched(&rows, &d).argmax(1)));
+            assert_native_model(&report);
+            assert!(report.op("argmax/row").map_or(0, |s| s.jobs) > 0);
+            let want: Vec<usize> = rows.iter().map(|v| select::host(v)).collect();
+            assert_eq!(got, want, "[{n}, {cols}]");
         }
     });
 }

@@ -13,6 +13,8 @@ pub mod flash_oracle;
 pub mod harness;
 pub mod matrix_unit;
 pub mod mnist;
+#[cfg(feature = "silicon")]
+pub mod pipeline_meter;
 #[cfg(not(feature = "silicon"))]
 pub mod topology;
 

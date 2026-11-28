@@ -5,7 +5,7 @@ on Cerebras" (2026-10-22, Kimi K3 as the worked example) against this stack. Not
 yet. It records:
 - one idea rejected with its arithmetic: weights resident in L1;
 - one candidate batch-1 lever: exact tensor parallelism across the two cards;
-- two notes for [batched-decode.md](batched-decode.md): pipelined micro-batches, and KV capacity as the concurrency
+- two notes for [batched-decode.md](../plans/batched-decode.md): pipelined micro-batches, and KV capacity as the concurrency
   ceiling.
 
 Roadmap: Track 3, multi-chip ([roadmap.md](../plans/roadmap.md#w10-multi-chip-after-w1-w3)).
@@ -131,7 +131,7 @@ compares two candidates.
   - It doubles throughput under load.
   - It needs no change to the bit-for-bit argument: each sequence runs the single-card program.
 - **How they relate:**
-  - [batched-decode.md](batched-decode.md) adds rows that share one weight stream;
+  - [batched-decode.md](../plans/batched-decode.md) adds rows that share one weight stream;
   - pipelining adds cards that each stream less;
   - tensor parallelism shortens a token.
 
@@ -139,6 +139,6 @@ compares two candidates.
 
 - Cerebras, "How we deploy trillion-parameter frontier models on Cerebras", 2026-10-22,
   https://www.cerebras.ai/blog/how-we-deploy-trillion-parameter-frontier-models-on-cerebras
-- [batched-decode.md](batched-decode.md): KV capacity and the per-user-speed metric, added from this review.
+- [batched-decode.md](../plans/batched-decode.md): KV capacity and the per-user-speed metric, added from this review.
 - [decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md), [planned-l1-residency.md](../completed-plans/planned-l1-residency.md):
   the single-card floor and the L1 budget used above.

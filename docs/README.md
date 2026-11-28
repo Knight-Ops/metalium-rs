@@ -9,7 +9,6 @@ flowchart TD
     subgraph Tier3["Tier 3: docs/proposals/ (RFCs & Design Notes)"]
         P1["x280-on-card-dispatch.md<br/><i>(Proposed, unscheduled)</i>"]
         P2["future-fusion-features.md<br/><i>(FlashAttention, Sharded L1, NoC stream)</i>"]
-        P3["batched-decode.md<br/><i>(tile-row batches, paged position-major cache)</i>"]
         P4["sram-residency-and-multi-card-decode.md<br/><i>(L1 weights rejected, exact 2-card TP)</i>"]
     end
 
@@ -22,7 +21,7 @@ flowchart TD
         PL6["burn-native-cutover.md (Native Cutover Record)"]
         PL7["traced-execution.md (Unified Inference & Training)"]
         PL8["kernel-fusion.md (B12 & B13a-c Burn Fusion)"]
-        PL11["decode-bytes-in-flight.md, prefill-operand-reuse.md, long-context.md, new-architectures.md (LLM performance and models)"]
+        PL11["decode-bytes-in-flight.md, prefill-operand-reuse.md, batched-decode.md, long-context.md, new-architectures.md (LLM performance and models)"]
     end
 
     subgraph Tier1["Tier 1: docs/learnings/ (Ground Truth & Learnings)"]
@@ -93,6 +92,7 @@ Actionable technical specifications, interface contracts, and execution checklis
   - [`decode-bytes-in-flight.md`](plans/decode-bytes-in-flight.md): the batch-1 decode plan still open (a decode product is bound by its reads in flight; weights laid by column; the even deal). The earlier decode plans are archived in `completed-plans/`.
   - [`prefill-operand-reuse.md`](plans/prefill-operand-reuse.md): prefill products' operand reuse (P5, each operand out of GDDR once; now [`tt-metal-parity.md`](plans/tt-metal-parity.md) W2).
   - [`new-architectures.md`](plans/new-architectures.md): Qwen3.5-4B, Nemotron-3.5-Bolt (Gemma 4 E4B) and MOSS-Image.
+  - [`batched-decode.md`](plans/batched-decode.md): roadmap W3, batched decode laid out on Blackhole's tiles (sequences as the rows of a tile row, batches of 8/16/32; a paged position-major cache and slots after the first measurement).
   - [`long-context.md`](plans/long-context.md): real model context lengths (8K on the 1.7B, 32K synthetic): traces whose programs do not grow with length, prefill that costs the prompt not the cache, and flash-decode past the fused attention op's L1 limit.
 
 ### 3. `docs/proposals/` — Feature Proposals & RFCs
@@ -102,7 +102,6 @@ Unscheduled design proposals and exploratory RFCs evaluating trade-offs before i
   - [`x280-on-card-dispatch.md`](proposals/x280-on-card-dispatch.md): RFC proposing use of on-card SiFive X280 RISC-V cores for on-card host orchestration.
   - [`future-fusion-features.md`](proposals/future-fusion-features.md): RFCs for advanced fusion: Tiled Online Softmax FlashAttention, sharded multi-core L1 mesh tensor residency, and inter-core NoC streaming.
   - [`split-k-and-flash-decode.md`](proposals/split-k-and-flash-decode.md): the two order-changing decode levers, for a decision: flash-decode (attention's positions split across units; ~0.8-1.1 ms of a 1.7B step at 512 positions, recommended opt-in as variant A) and split-K (~0.2 ms by the handoff's measurement, parked).
-  - [`batched-decode.md`](proposals/batched-decode.md): batched decode laid out on Blackhole's tiles (sequences as the rows of a tile row, batches of 8/16/32, a paged position-major cache, per-sequence attention items, on-card sampling); unscheduled behind batch-1 speed.
   - [`sram-residency-and-multi-card-decode.md`](proposals/sram-residency-and-multi-card-decode.md): Cerebras' weight-resident wafer pipeline against Blackhole. Weights resident in L1 are rejected with the arithmetic. Exact tensor parallelism across two cards (`N`-split products, all-gather, bit for bit) is a candidate batch-1 lever, gated on measuring an Ethernet hop. Pipelined micro-batches are noted for batched decode.
 
 ### Completed plans: `docs/completed-plans/`

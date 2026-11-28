@@ -104,6 +104,19 @@ pub mod trace_mode {
     /// land. `OPS` stamps no `WAIT` as itself, so there the stamp is the prefetch's; `FULL` stamps
     /// every `WAIT`, and the host counts those as data.
     pub const PREFETCH_WAIT: u32 = super::op::WAIT;
+    /// What B stamps, in `OPS` mode, as an entry headed by `PAIR_CALL` with argument 1
+    /// ([`super::entry_arg`]) around a pair's start: its checks of NC's state, the pair's
+    /// dataflow initialized, and the writer section posted to NC. [`WRITER_WAIT`] is the same op
+    /// with argument 0; no `PAIR_CALL` entry is stamped as itself.
+    pub const PAIR_START: u32 = super::op::PAIR_CALL | 1 << 8;
+    /// What B stamps, in `OPS` mode, as an entry headed by `CALL` with argument 1 around a trace
+    /// chunk's patch pass once it has landed (a replay's generation and barrier bases added),
+    /// and the chunk's progress word. [`FETCH`] is the same op with argument 0.
+    pub const PATCH: u32 = super::op::CALL | 1 << 8;
+    /// What B stamps, in `OPS` mode, as an entry headed by `CALL` with argument 2 around issuing
+    /// the next pair's first reader chunk ahead of it (the mover's `fetch_ahead`): after an outer
+    /// chunk's patch, and after a pair's reader section, before its wait for its writer.
+    pub const READ_AHEAD: u32 = super::op::CALL | 2 << 8;
 
     /// The bits of [`super::TRACE`] that hold the mode (`FULL`, `LISTS`, `OPS`); the bits above
     /// are flags, read by B alone.
@@ -128,6 +141,7 @@ pub mod trace_mode {
                 | super::op::KERNEL
                 | super::op::CB
                 | super::op::POKE
+                | super::record::POKE_RUN
         )
     }
 
@@ -221,6 +235,9 @@ pub const TXN_CREDIT_B: u8 = 9;
 pub const TXN_CREDIT_NC: u8 = 10;
 /// Word 6 of an [`op::WRITE_L1_MCAST`]: counted with the run it belongs to, not on its own.
 pub const MCAST_RUN_ACKS: u32 = 1;
+/// The most bytes one [`op::WRITE_L1_MCAST`] moves: NC issues it as requests of at most
+/// `crate::noc::niu::MAX_REQUEST_BYTES` (a multicast product's strip, up to 16 of them).
+pub const MCAST_LEN_MAX: u32 = 16 * crate::noc::niu::MAX_REQUEST_BYTES;
 
 /// [`op::WRITE_L1_MCAST`]'s word 1 for the rectangle `start..=end`.
 pub const fn mcast_corners(start: (u8, u8), end: (u8, u8)) -> u32 {
@@ -240,6 +257,34 @@ pub const BARRIER_RET: u64 = MAILBOX_BASE + 0x80;
 /// Where a credit's atomic increment ([`op::CREDIT`]) returns the word's old value, in the issuing
 /// mover's mailbox ([`Mover::at`]). Nothing reads it.
 pub const CREDIT_RET: u64 = MAILBOX_BASE + 0x84;
+
+/// Host -> RISCV B, a `profile` image's only (compiled out of every other): what a gather's tile
+/// reads skip, as [`probe_gather::MAGIC`] with [`probe_gather::SKIP_CHECKS`] and / or
+/// [`probe_gather::SKIP_ISSUE`]; anything else is ignored. Read at each record's start. A timing
+/// probe of a gather's per-tile cost (`silicon_bench_memory::mover_gather_rate`): with the
+/// issue skipped nothing is read, so a product run under it is wrong.
+pub const PROBE_GATHER: u64 = MAILBOX_BASE + 0x88;
+const _: () = assert!(CREDIT_RET + 4 <= PROBE_GATHER && PROBE_GATHER + 4 <= MAILBOX_BASE + 0x90);
+
+/// [`PROBE_GATHER`]'s word.
+pub mod probe_gather {
+    /// The word's high half when it means anything: a stale word does not.
+    pub const MAGIC: u32 = 0x9A7E_0000;
+    /// Build each tile's request without [`super::ReadPlan::read`]'s checks.
+    pub const SKIP_CHECKS: u32 = 1;
+    /// Make each tile's request but do not issue it.
+    pub const SKIP_ISSUE: u32 = 2;
+    /// Make no request at all: the record's expansion and the sink's call alone.
+    pub const SKIP_REQUEST: u32 = 4;
+    /// The probe's modes, if `word` names them.
+    pub const fn modes(word: u32) -> u32 {
+        if word & 0xFFFF_0000 == MAGIC {
+            word & (SKIP_CHECKS | SKIP_ISSUE | SKIP_REQUEST)
+        } else {
+            0
+        }
+    }
+}
 const _: () = assert!(CREDIT_RET + 4 <= QUEUE_HEAD);
 /// The word of a wait-only `op::BARRIER` that says how many barriers it stands for: the
 /// profile mode's window counts it as that many arrivals.
@@ -283,13 +328,17 @@ pub const CREDITS_END: u64 = CREDITS + CREDIT_WORDS as u64 * 16;
 /// for the host to read with the stamps (`crate::mailbox::trace::BATCH_BASE` names a record).
 /// Word 0 is the words used after it, which the host zeroes when it reads the log; a record
 /// is a header (its batches, with `trace::BATCH_TRUNCATED` and `trace::BATCH_MISMATCHED`), then
-/// each batch's three T0 clock reads and three T2 reads.
+/// each batch's three T0 clock reads and three T2 reads, then each role's run totals
+/// (`crate::mailbox::ROLE_TOTAL_WORDS` a role, T0, T1, T2).
 pub const BATCH_LOG: u64 = CREDITS_END;
 /// The end of [`BATCH_LOG`]: NC's mailbox.
 pub const BATCH_LOG_END: u64 = nc::MAILBOX_BASE;
 /// Words of [`BATCH_LOG`], its count word included.
 pub const BATCH_LOG_WORDS: u32 = ((BATCH_LOG_END - BATCH_LOG) / 4) as u32;
-const _: () = assert!(BATCH_LOG_WORDS >= 1 + 1 + 6 * crate::mailbox::BATCH_TIMES_MAX);
+const _: () = assert!(
+    BATCH_LOG_WORDS
+        >= 1 + 1 + 6 * crate::mailbox::BATCH_TIMES_MAX + 3 * crate::mailbox::ROLE_TOTAL_WORDS
+);
 
 /// Credit word `i` of [`CREDITS`], alone in its 16 bytes.
 pub const fn credit_word(i: u32) -> u32 {
@@ -531,6 +580,11 @@ pub mod op {
     /// (a count set in other tiles' credit words: `tt_kernels::tile_op::multicast`'s ready
     /// words). The host narrows the rectangle to its session's tiles. NC's only. Only in a list
     /// entry.
+    ///
+    /// `len` may be up to [`super::MCAST_LEN_MAX`]: NC issues it as requests of at most
+    /// `crate::noc::niu::MAX_REQUEST_BYTES`, back to back, each counted with the rest, the range
+    /// checked whole here. A request costs NC ~0.47 us as an entry of its own and far less in the
+    /// loop (`silicon-operating-notes.md`, 2026-11-26), so a strip is one entry a rectangle.
     ///
     /// Word 6 may be [`super::MCAST_RUN_ACKS`]: a multicast so marked that follows another so
     /// marked neither waits for earlier writes nor counts its own acknowledgements before the
@@ -1224,7 +1278,7 @@ impl Entry {
             let (to, from, len) = (w[3], w[4], w[5]);
             let [x0, y0, x1, y1] = w[1].to_le_bytes();
             if len == 0
-                || len > crate::noc::niu::MAX_REQUEST_BYTES
+                || len > MCAST_LEN_MAX
                 || w[2] != 0
                 || w[6] & !MCAST_RUN_ACKS != 0
                 || w[7] != 0
@@ -1803,10 +1857,164 @@ impl ReadPlan {
             len,
         }))
     }
+
+    /// The endpoint words of every channel and port this plan reads through
+    /// ([`ReadTable`]): made once, then each read is [`ReadPlan::read`] with its endpoint looked up.
+    pub fn table(&self) -> ReadTable {
+        use crate::noc::niu::{self, Niu};
+        let mut hi = [[0u32; crate::dram::PORTS as usize]; crate::dram::CHANNELS as usize];
+        let dram = Dram::from_usable_mask(self.usable);
+        for (c, ports) in hi.iter_mut().enumerate() {
+            let Some(channel) = dram.channel(c as u8) else {
+                continue;
+            };
+            for (port, word) in ports.iter_mut().enumerate() {
+                if let Some(at) =
+                    channel.endpoint(Niu::Noc0, channel.port_for(Niu::Noc0, port as u8))
+                {
+                    // Never zero: an endpoint's coordinates are not both zero.
+                    *word = niu::Endpoint {
+                        x: at.x(),
+                        y: at.y(),
+                        addr: 0,
+                    }
+                    .hi();
+                }
+            }
+        }
+        ReadTable {
+            hi,
+            ret_hi: self.me_hi,
+            tag: self.tag,
+        }
+    }
+
+    /// [`ReadPlan::read`]'s request without its range and alignment checks: a timing probe's
+    /// ([`PROBE_GATHER`]), for a record the host made. The endpoint is still the one B's NoC
+    /// owns (`DramChannel::port_for`, SYS-1419: a read through the other NoC's endpoint can
+    /// hang); a channel the chip lacks gives `None`.
+    #[inline(always)]
+    pub fn read_unchecked(
+        &self,
+        channel: u32,
+        port: u32,
+        offset: u32,
+        l1: u32,
+        len: u32,
+    ) -> Option<crate::noc::niu::DramRequest> {
+        use crate::noc::niu::{self, Niu};
+        let c = Dram::from_usable_mask(self.usable).channel(channel as u8)?;
+        let at = c.endpoint(Niu::Noc0, c.port_for(Niu::Noc0, port as u8))?;
+        Some(niu::DramRequest {
+            targ: offset,
+            targ_hi: niu::Endpoint {
+                x: at.x(),
+                y: at.y(),
+                addr: 0,
+            }
+            .hi(),
+            ret: l1,
+            ret_hi: self.me_hi,
+            tag: self.tag,
+            ctrl: niu::CMD_RD | niu::RESP_MARKED | niu::STATIC_VC_1,
+            len,
+        })
+    }
+}
+
+/// A [`ReadPlan`]'s endpoints looked up once ([`ReadPlan::table`]): `hi[channel][port]` the
+/// request's target word through the port B's NoC owns, 0 for a channel the chip lacks. RISCV B
+/// keeps one a chip and makes a gather row's reads from it ([`ReadTable::read`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ReadTable {
+    hi: [[u32; crate::dram::PORTS as usize]; crate::dram::CHANNELS as usize],
+    ret_hi: u32,
+    tag: u32,
+}
+
+impl ReadTable {
+    /// [`ReadPlan::read`], word for word and refusal for refusal, its endpoint from the table.
+    #[inline(always)]
+    pub fn read(
+        &self,
+        channel: u32,
+        port: u32,
+        offset: u32,
+        l1: u32,
+        len: u32,
+    ) -> Result<Option<crate::noc::niu::DramRequest>, u32> {
+        use crate::noc::niu;
+        if len == 0 || len > niu::MAX_REQUEST_BYTES {
+            return Ok(None);
+        }
+        if port >= crate::dram::PORTS as u32 {
+            return Err(error::PORT);
+        }
+        let hi = match self.hi.get(channel as usize) {
+            Some(ports) if offset as u64 + len as u64 <= crate::dram::CHANNEL_BYTES => {
+                ports[port as usize]
+            }
+            _ => return Err(error::RANGE),
+        };
+        if hi == 0 {
+            return Err(error::RANGE);
+        }
+        if (offset ^ l1) as u64 % crate::dram::ALIGN != 0
+            || l1 as u64 + len as u64 > crate::tensix::L1_SIZE
+        {
+            return Err(error::ALIGNMENT);
+        }
+        Ok(Some(niu::DramRequest {
+            targ: offset,
+            targ_hi: hi,
+            ret: l1,
+            ret_hi: self.ret_hi,
+            tag: self.tag,
+            ctrl: niu::CMD_RD | niu::RESP_MARKED | niu::STATIC_VC_1,
+            len,
+        }))
+    }
 }
 
 #[cfg(test)]
 mod tests {
+
+    /// A [`ReadTable`]'s read is its plan's ([`ReadPlan::read`]), request for request and refusal
+    /// for refusal, over every channel and port and at every edge of the plan's checks, on chips
+    /// with channels missing.
+    #[test]
+    fn a_read_table_reads_as_its_plan_does() {
+        use super::*;
+        let txn = crate::noc::niu::TxnId::new(TXN_B).unwrap();
+        let end = crate::dram::CHANNEL_BYTES as u32;
+        let l1_end = crate::tensix::L1_SIZE as u32;
+        for usable in [0xFFu32, 0b1011_0110, 0b0000_0001] {
+            let plan = ReadPlan::new(usable, (3, 4), txn);
+            let table = plan.table();
+            for channel in 0..10u32 {
+                for port in 0..4u32 {
+                    for (offset, l1, len) in [
+                        (0x4000, 0x2_0000, 2112),
+                        (0x4000, 0x2_0000, 0),
+                        (0x4000, 0x2_0000, 16384),
+                        (0x4000, 0x2_0000, 16385),
+                        (end - 2112, 0x2_0000, 2112),
+                        (end - 2111, 0x2_0000, 2112),
+                        (0x4010, 0x2_0000, 2112),
+                        (0x4000, l1_end - 2112, 2112),
+                        (0x4000, l1_end - 2111 + 63, 2112),
+                        (u32::MAX - 64, 0x2_0000, 2112),
+                    ] {
+                        assert_eq!(
+                            table.read(channel, port, offset, l1, len),
+                            plan.read(channel, port, offset, l1, len),
+                            "{usable:#x} channel {channel} port {port} {offset:#x} {l1:#x} {len}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     /// [`ReadPlan::request`] is the mover's general path for every read of one request: an entry
     /// decoded ([`Descriptor::decode`]), its port the one B's NoC owns, its move made
@@ -1814,6 +2022,36 @@ mod tests {
     /// request -- word for word, refusal for refusal, over entries at and past every edge the
     /// checks draw (channels the chip lacks, ports, a channel's end, L1's end, congruence,
     /// request size) on chips with channels missing.
+    /// The gather probe's unchecked request ([`ReadPlan::read_unchecked`]) is the checked one
+    /// wherever the checks pass, the port B's NoC owns included (SYS-1419), on chips with
+    /// channels missing; a channel the chip lacks makes none.
+    #[test]
+    fn an_unchecked_read_is_the_checked_one_where_the_checks_pass() {
+        use super::*;
+        let txn = crate::noc::niu::TxnId::new(TXN_B).unwrap();
+        for usable in [0xFFu32, 0b1011_0110] {
+            let plan = ReadPlan::new(usable, (1, 2), txn);
+            for channel in 0..8u32 {
+                for port in 0..3u32 {
+                    let checked = plan.read(channel, port, 0x4000, 0x2_0000, 2112);
+                    let unchecked = plan.read_unchecked(channel, port, 0x4000, 0x2_0000, 2112);
+                    match checked {
+                        Ok(Some(r)) => {
+                            assert_eq!(unchecked, Some(r), "{usable:#x} {channel} {port}")
+                        }
+                        _ => assert_eq!(unchecked, None, "{usable:#x} {channel} {port}"),
+                    }
+                }
+            }
+        }
+        assert_eq!(probe_gather::modes(probe_gather::MAGIC | 3), 3);
+        assert_eq!(
+            probe_gather::modes(0x1234_0003),
+            0,
+            "a stale word means nothing"
+        );
+    }
+
     #[test]
     fn a_read_plan_makes_what_the_general_path_makes() {
         use super::*;
@@ -2049,6 +2287,46 @@ mod tests {
         assert_eq!(mc(0x4_0000, w0, 16), Err(error::ALIGNMENT));
         let past = credit_word(CREDIT_WORDS - 1) + 16;
         assert_eq!(mc(past, past, 16), Err(error::ALIGNMENT));
+    }
+
+    /// A multicast entry may move a strip of up to [`MCAST_LEN_MAX`] bytes (NC issues it as
+    /// requests of at most 16 KiB), its whole range inside the listed window; past either, refused.
+    #[test]
+    fn a_multicast_moves_a_strip_of_requests_in_one_entry() {
+        use super::*;
+        let base = crate::l1::LISTED.base as u32;
+        let mc = |to: u32, from: u32, len: u32| {
+            Entry::decode(
+                0xFF,
+                [
+                    op::WRITE_L1_MCAST,
+                    mcast_corners((1, 2), (7, 2)),
+                    0,
+                    to,
+                    from,
+                    len,
+                    MCAST_RUN_ACKS,
+                    0,
+                ],
+            )
+        };
+        let half = MCAST_LEN_MAX;
+        assert!(matches!(
+            mc(base + half, base, half),
+            Ok(Entry::L1Multicast { len, run: true, .. }) if len == MCAST_LEN_MAX
+        ));
+        assert_eq!(mc(base + 135_168, base, 135_168).map(|_| ()), Ok(()));
+        assert_eq!(
+            mc(base + 2 * half, base, half + 16),
+            Err(error::LENGTH),
+            "past the most an entry moves"
+        );
+        let end = crate::l1::LISTED.end as u32;
+        assert_eq!(
+            mc(end - half + 16, base, half),
+            Err(error::ALIGNMENT),
+            "its range past the listed window"
+        );
     }
 
     #[test]

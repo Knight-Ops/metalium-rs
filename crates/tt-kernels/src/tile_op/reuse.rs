@@ -120,6 +120,7 @@ pub fn share(reuse: Reuse, tiles: &[(u8, u8)]) -> Option<Share> {
         b_holders,
         tiles: tiles.into(),
         multicast,
+        early: false,
     })
 }
 
@@ -262,10 +263,14 @@ pub(super) fn gathers(
 }
 
 /// What the pass adds around one gather: entries before its record and after it, and the
-/// operands the record no longer reads (its resident flags).
+/// operands the record no longer reads (its resident flags). With `lead`, a copy of the record
+/// with those resident flags added comes first, then `mid`, then the record: a holder that
+/// gathers `A` alone and credits its readers before it gathers `B` ([`pull`]'s `early`).
 #[derive(Default)]
 pub(super) struct Edit {
     pub(super) before: Vec<[u32; 8]>,
+    pub(super) lead: Option<u32>,
+    pub(super) mid: Vec<[u32; 8]>,
     pub(super) after: Vec<[u32; 8]>,
     pub(super) resident: u32,
 }
@@ -275,15 +280,29 @@ pub(super) struct Edit {
 /// of the second where the deal has column groups. `tiles` names each unit's tile. Refused where
 /// a reader's strips are not its holder's, in order, or a holder's strips land in more than two
 /// slot ranges.
+///
+/// `early` (only with `A` shared alone): a holder gathers its strip of `A` alone, credits its
+/// readers, and only then gathers its `B`; a reader gathers its `B` first, then waits for its
+/// holder, copies `A` and credits it free, all in the same list. The list's end (the push to the
+/// kernel) waits for the copy's read as for the gather's, so the kernel still finds `A` in
+/// place; a reader's `B` reads overlap its holder's `A`, where otherwise a reader waits for its
+/// holder's whole gather before it reads anything (W3 P1, the pipeline meter: 26 of a reader's
+/// 62 us issuing qkv's reads).
 pub fn pull(
     jobs: &mut [Job],
     units: usize,
     first: usize,
     shared: &Shared,
     tiles: &[(u8, u8)],
+    early: bool,
 ) -> Result<()> {
     let units = units.max(1);
     let b_shared = shared.b_holder_of.iter().any(Option::is_some);
+    if early && b_shared {
+        return Err(TensorError::Shape(
+            "operand reuse: `A` early only where `B` is not shared".into(),
+        ));
+    }
     if tiles.len() < units
         || shared.holder_of.len() < units
         || (b_shared && shared.b_holder_of.len() < units)
@@ -304,6 +323,7 @@ pub fn pull(
         &shared.holder_of,
         tiles,
         Operand::A,
+        early,
         &mut edits,
         &mut totals,
     )?;
@@ -315,6 +335,7 @@ pub fn pull(
             &shared.b_holder_of,
             tiles,
             Operand::B,
+            false,
             &mut edits,
             &mut totals,
         )?;
@@ -330,8 +351,19 @@ pub(super) fn apply(jobs: &mut [Job], edits: HashMap<(usize, usize, usize), Edit
             unreachable!("a gather is in a list");
         };
         let mut record: Vec<[u32; 8]> = entries[at..at + GATHER_ENTRIES].to_vec();
+        let lead = edit.lead.map(|flags| {
+            let mut lead = record.clone();
+            lead[0][1] |= flags;
+            lead
+        });
         record[0][1] |= edit.resident;
-        let replacement = edit.before.into_iter().chain(record).chain(edit.after);
+        let replacement = edit
+            .before
+            .into_iter()
+            .chain(lead.into_iter().flatten())
+            .chain(edit.mid)
+            .chain(record)
+            .chain(edit.after);
         entries.splice(at..at + GATHER_ENTRIES, replacement);
     }
 }
@@ -440,9 +472,15 @@ fn plan(
     holder_of: &[Option<usize>],
     tiles: &[(u8, u8)],
     operand: Operand,
+    early: bool,
     edits: &mut HashMap<(usize, usize, usize), Edit>,
     totals: &mut [[u32; WORDS]],
 ) -> Result<()> {
+    // The operand a split holder gather leaves to its second record.
+    let other = match operand {
+        Operand::A => Operand::B,
+        Operand::B => Operand::A,
+    };
     let (ready, freed_words) = operand.words();
     let gathers = gathers(jobs, units, first, operand)?;
     let (readers, paired) = pair(&gathers, holder_of, operand)?;
@@ -480,9 +518,19 @@ fn plan(
                     0,
                 ]);
             }
+            if early && !readers[h][i].is_empty() {
+                // `A` alone first, its readers credited, then the record reads `B` alone.
+                edit.lead = Some(other.resident());
+                edit.resident |= operand.resident();
+            }
             for &r in &readers[h][i] {
                 let (x, y) = tiles[r];
-                edit.after.push([
+                let credits = if early {
+                    &mut edit.mid
+                } else {
+                    &mut edit.after
+                };
+                credits.push([
                     op::CREDIT,
                     x as u32,
                     y as u32,
@@ -511,7 +559,12 @@ fn plan(
                 let edit = edits.entry((g.job, g.step, g.at)).or_default();
                 let last = n + 1 == gathers[r].len()
                     && OVERWAIT.load(std::sync::atomic::Ordering::Relaxed);
-                edit.before.push([
+                let copy = if early {
+                    &mut edit.after
+                } else {
+                    &mut edit.before
+                };
+                copy.push([
                     op::WAIT_CREDIT,
                     credit_word(ready),
                     n as u32 + 1 + u32::from(last),
@@ -525,7 +578,7 @@ fn plan(
                 let skew = 16 * u32::from(operand.misrouted());
                 for off in (0..g.bytes).step_by(max as usize) {
                     let at = g.slots + off;
-                    edit.before.push([
+                    copy.push([
                         op::READ_L1,
                         hx as u32,
                         hy as u32,
@@ -536,7 +589,7 @@ fn plan(
                         0,
                     ]);
                 }
-                edit.before.push([
+                copy.push([
                     op::CREDIT,
                     hx as u32,
                     hy as u32,
@@ -689,6 +742,181 @@ mod tests {
         (work.jobs, tiles)
     }
 
+    /// A one-tile-row product of `m` rows (W3's batched decode), `[m, k, n]` on `units` as the
+    /// session plans it unshared (`K` whole, or blocked to `k_block` tiles: `KBlocks`), its units
+    /// sharing `A` with `reuse` (`tensor::thin_share`): the work.
+    fn thin_product(
+        [m, k, n]: [usize; 3],
+        units: usize,
+        k_block: Option<usize>,
+        reuse: Reuse,
+    ) -> (Vec<tensor::Job>, Vec<(u8, u8)>) {
+        let mut alloc = DramAlloc::new(&Dram::FULL);
+        let a = DramTensor::alloc_elem(&mut alloc, m, k, Elem::F32).unwrap();
+        let b = DramTensor::alloc_elem(&mut alloc, k, n, Elem::F32).unwrap();
+        let tiles: Vec<(u8, u8)> = (0..units)
+            .map(|u| (1 + (u % 7) as u8, 2 + (u / 7) as u8))
+            .collect();
+        let reads = Reads {
+            thin: true,
+            resident_a: true,
+            unpack_b: true,
+            packed_a: None,
+            stream_k: true,
+            stream_prefetch: true,
+            prefetch_units: [crate::session::PREFETCH_UNITS; 2],
+            block_stream: BlockStream::Off,
+            reuse,
+            out: crate::matmul::Out::Fp32,
+        };
+        let (work, ..) = tensor::matmul_dram_prefetching(
+            &mut alloc,
+            &a,
+            false,
+            &b,
+            false,
+            SrcRoute::Tf32FromFp32,
+            Fidelity::HiFi4,
+            units,
+            false,
+            false,
+            k_block.and_then(std::num::NonZeroUsize::new),
+            reads,
+            &[],
+            units,
+            &[],
+            &tiles,
+            None,
+        )
+        .unwrap();
+        (work.jobs, tiles)
+    }
+
+    /// One-tile-row products (shape, units, `K` block, holders): the 1.7B's at 32 rows
+    /// (`down`'s `K` blocked as the plan blocks it), and small ones, ragged, `K` whole (`A` held
+    /// across a unit's blocks) and blocked (`A` a strip a chunk).
+    #[allow(clippy::type_complexity)]
+    const THIN_CASES: [([usize; 3], usize, Option<usize>, usize); 9] = [
+        ([32, 2048, 6144], 96, None, 16),
+        ([32, 2048, 2048], 64, None, 8),
+        ([32, 8192, 2048], 64, None, 8),
+        ([32, 2048, 49152], 96, None, 32),
+        ([8, 256, 576], 8, None, 2),
+        ([5, 232, 600], 6, None, 1),
+        ([32, 512, 1024], 8, Some(4), 3),
+        ([7, 1000, 300], 5, Some(8), 2),
+        ([32, 512, 160], 8, Some(4), 2),
+    ];
+
+    /// [`copies_land_what_the_gathers_read_under_any_interleaving`] for one-tile-row products:
+    /// the same kernels, `A` copied by every reader, and every interleaving lands what the
+    /// gathers would have read.
+    #[test]
+    fn a_thin_product_s_copies_land_what_its_gathers_read() {
+        for (shape, units, k_block, holders) in THIN_CASES {
+            let (plain, _) = thin_product(shape, units, k_block, Reuse::Off);
+            let reuse = Reuse::Pull {
+                holders,
+                b_holders: None,
+            };
+            let (shared, tiles) = thin_product(shape, units, k_block, reuse);
+            let kernels = |jobs: &[tensor::Job]| {
+                let mut k: Vec<_> = jobs
+                    .iter()
+                    .flatten()
+                    .filter_map(|s| match s {
+                        Step::Kernel { roles, half, .. } => Some((roles.clone(), *half)),
+                        _ => None,
+                    })
+                    .collect();
+                k.sort_by_cached_key(|x| format!("{x:?}"));
+                k
+            };
+            assert_eq!(kernels(&plain), kernels(&shared), "{shape:?}");
+            let copies = |jobs: &[tensor::Job]| {
+                jobs.iter()
+                    .flatten()
+                    .filter_map(|s| match s {
+                        Step::List { entries, .. } => Some(entries),
+                        _ => None,
+                    })
+                    .flatten()
+                    .filter(|e| e[0] == op::READ_L1)
+                    .count()
+            };
+            assert_eq!(copies(&plain), 0, "{shape:?}: unshared copies nothing");
+            assert!(copies(&shared) > 0, "{shape:?}: nothing is shared");
+            // Every unit that reads `A` from GDDR unshared either holds or copies it shared, and
+            // only the holders read it: at most `holders` a group of one.
+            let reads_a = |jobs: &[tensor::Job]| {
+                let mut readers = std::collections::BTreeSet::new();
+                for (j, job) in jobs.iter().enumerate() {
+                    for s in job {
+                        if let Step::List { entries, .. } = s {
+                            if entries.iter().any(|e| {
+                                e[0] == record::GATHER && e[1] & record::GATHER_A_RESIDENT == 0
+                            }) {
+                                readers.insert(j % units);
+                            }
+                        }
+                    }
+                }
+                readers
+            };
+            let (before, after) = (reads_a(&plain), reads_a(&shared));
+            assert!(
+                after.len() <= holders && after.is_subset(&before),
+                "{shape:?}: {after:?}"
+            );
+            // `A` early: a reader's copies follow its gather of `B`; a holder that credits reads
+            // `A` alone (`B` resident) first, then `B` alone.
+            for entries in shared.iter().flatten().filter_map(|s| match s {
+                Step::List { entries, .. } => Some(entries),
+                _ => None,
+            }) {
+                let at = |op: u32| entries.iter().position(|e| e[0] == op);
+                if let Some(copy) = at(op::READ_L1) {
+                    assert!(at(record::GATHER).is_some_and(|g| g < copy), "{shape:?}");
+                }
+                // A holder's credits are each +1 (the last list's return to zero is not one).
+                if entries
+                    .iter()
+                    .any(|e| e[0] == op::CREDIT && e[3] == credit_word(super::READY) && e[4] == 1)
+                {
+                    let gathers: Vec<u32> = entries
+                        .iter()
+                        .filter(|e| e[0] == record::GATHER)
+                        .map(|e| e[1] & (record::GATHER_A_RESIDENT | record::GATHER_B_RESIDENT))
+                        .collect();
+                    assert_eq!(
+                        gathers,
+                        [record::GATHER_B_RESIDENT, record::GATHER_A_RESIDENT],
+                        "{shape:?}: a holder's split gather"
+                    );
+                }
+            }
+            let seeds = if units > 16 { 2 } else { 64 };
+            for seed in 0..seeds {
+                run(&shared, &tiles, seed).unwrap_or_else(|e| panic!("{shape:?} seed {seed}: {e}"));
+            }
+        }
+    }
+
+    /// The negative control for one-tile-row products: with `K` blocked, a holder that gathers
+    /// its next chunk of `A` without waiting for its readers' copies lets some interleaving copy
+    /// a later chunk.
+    #[test]
+    fn a_thin_holder_that_does_not_wait_for_its_copies_is_caught() {
+        let reuse = Reuse::Pull {
+            holders: 2,
+            b_holders: None,
+        };
+        caught_without_waits(
+            thin_product([32, 512, 1024], 8, Some(4), reuse),
+            super::FREED,
+        );
+    }
+
     /// The strip of `operand` a `GATHER` at `e[at..]` reads: its flags, slots, first tile,
     /// extent and tensor reference.
     fn strip(e: &[[u32; 8]], at: usize, operand: Operand) -> Vec<u32> {
@@ -700,12 +928,16 @@ mod tests {
         s
     }
 
+    /// The end of a list in [`run`]'s programs: where its kernel would read what it gathered.
+    const LIST_END: u32 = u32::MAX;
+
     /// Run every unit's lists as one program each, interleaved at random by `seed`: credits add
     /// to their tile's words, a credit wait holds its unit until its word reaches the target, a
     /// gather fills each operand's slots with its strip (each 16 KiB piece apart), and a
     /// copy takes the holder's pieces as they are when it runs. Each gather the pass made
-    /// resident must find, in every piece, the strip it would have read; nothing may stall; every
-    /// word ends at zero.
+    /// resident must find, in every piece, the strip it would have read, by its list's end (the
+    /// push to the kernel, which waits for the list's reads); nothing may stall; every word ends
+    /// at zero.
     fn run(jobs: &[tensor::Job], tiles: &[(u8, u8)], seed: u64) -> Result<(), String> {
         let units = tiles.len();
         let programs: Vec<Vec<[u32; 8]>> = (0..units)
@@ -715,13 +947,17 @@ mod tests {
                     .filter(|(j, _)| j % units == u)
                     .flat_map(|(_, job)| job.iter())
                     .filter_map(|s| match s {
-                        Step::List { entries, .. } => Some(entries.clone()),
+                        Step::List { entries, .. } => {
+                            Some(entries.iter().copied().chain([[LIST_END; 8]]))
+                        }
                         _ => None,
                     })
                     .flatten()
                     .collect()
             })
             .collect();
+        // Per unit, what its list's resident gathers must find by its end: (slot, strip).
+        let mut expected: Vec<Vec<(u32, Vec<u32>, Operand)>> = vec![Vec::new(); units];
         let unit_of = |x: u32, y: u32| {
             tiles
                 .iter()
@@ -785,11 +1021,18 @@ mod tests {
                         for off in (0..bytes).step_by(piece as usize) {
                             if flags & operand.resident() == 0 {
                                 slots[u].insert(at + off, s.clone());
-                            } else if slots[u].get(&(at + off)) != Some(&s) {
-                                return Err(format!(
-                                    "unit {u}: a copied strip of {operand:?} is not the one it reads"
-                                ));
+                            } else {
+                                expected[u].push((at + off, s.clone(), operand));
                             }
+                        }
+                    }
+                }
+                LIST_END => {
+                    for (at, s, operand) in std::mem::take(&mut expected[u]) {
+                        if slots[u].get(&at) != Some(&s) {
+                            return Err(format!(
+                                "unit {u}: a copied strip of {operand:?} is not the one it reads"
+                            ));
                         }
                     }
                 }
@@ -797,6 +1040,7 @@ mod tests {
             }
             pc[u] += match e[0] {
                 record::GATHER => GATHER_ENTRIES,
+                LIST_END => 1,
                 h => record::len(h).max(1),
             };
         }

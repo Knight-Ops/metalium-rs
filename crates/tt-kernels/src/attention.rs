@@ -17,9 +17,16 @@
 //!   whole-tile `SUB_EXP` and `DIV`, ~8 us a score tile (`silicon_probe_attention_rows`).
 //!
 //! A job is seven blocks on its unit, each a gather list, a kernel and a scatter list
-//! (`tensor::Step`): the first reads the head's query rows, keys, mask and values; the next
+//! (`tensor::Step`): the first reads the heads' query rows, keys, mask and values; the next
 //! five read nothing (their operands are the previous kernel's outputs, which the roles'
-//! retirement between batches orders); the last writes the head's rows of the output.
+//! retirement between batches orders); the last writes the heads' rows of the output.
+//!
+//! A job runs one head or several ([`items_per_job`]): with more heads than units (a batch's
+//! sequences), each kernel runs over every head of its job, each head's tiles in its own slots,
+//! so a unit pays a block's launch, credits and its reads' wait once for its heads rather than
+//! once a head. Each head's tiles go through the same programs, in the same order, as alone: a
+//! job of several heads computes each head's bits. The mask, the same row for every head, is
+//! read once a job.
 
 use std::sync::Arc;
 
@@ -34,13 +41,59 @@ use crate::sfpu::reduce::{self, ReduceOp};
 use crate::tensor::{block_ref, DramAlloc, DramTensor, Elem, Result, Step};
 use crate::tensor::{TensorError, Work};
 
-/// One key/value head's operands, each the top-left element of its block: `q` of its `[m, d]`
-/// query rows, `k` of its `[l, d]` keys (read transposed), `v` of its `[l, dv]` values.
+/// One key/value head's operands, each the top-left element of its block: `q` of its first query
+/// row (row `r` at `q + r` [`Placement::q_step`]), `k` of its `[l, d]` keys (read transposed), `v`
+/// of its `[l, dv]` values; and `o`, where its first output row goes (row `r` at `o + r`
+/// [`Placement::o_step`]).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Item {
     pub q: [usize; 2],
     pub k: [usize; 2],
     pub v: [usize; 2],
+    pub o: [usize; 2],
+}
+
+/// Where the heads' rows lie and go: query row `r` of an item at `q + r q_step`, its output row
+/// at `o + r o_step`, in a result of `out` (`[rows, cols]`). Each row is read and written as its
+/// own 64-byte face rows, so a row may sit at any row of its tile, and the heads' rows need not
+/// be a block: a batch's queries as RoPE leaves them (sequence `b` on row `b`, head `h` at column
+/// `h d`), and its context where the projection after attention reads it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Placement {
+    pub q_step: [usize; 2],
+    pub o_step: [usize; 2],
+    pub out: [usize; 2],
+}
+
+impl Placement {
+    /// The heads' query rows down their blocks, and their output rows in order along one row:
+    /// item `i`'s row `r` at column `(i m + r) dv` of `[1, heads m dv]` ([`Item::stacked`]).
+    pub fn stacked(heads: usize, m: usize, dv: usize) -> Self {
+        Placement {
+            q_step: [1, 0],
+            o_step: [0, dv],
+            out: [1, heads * m * dv],
+        }
+    }
+}
+
+impl Item {
+    /// Head `i`'s operands with its output rows where [`Placement::stacked`] puts them.
+    pub fn stacked(
+        i: usize,
+        m: usize,
+        dv: usize,
+        q: [usize; 2],
+        k: [usize; 2],
+        v: [usize; 2],
+    ) -> Self {
+        Item {
+            q,
+            k,
+            v,
+            o: [0, i * m * dv],
+        }
+    }
 }
 
 /// Which of a job's seven kernels run ([`probe_stages`]): bit `s` for kernel `s`.
@@ -48,10 +101,38 @@ static PROBE_STAGES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 
 /// Run only the kernels whose bit is set in `mask` (`qk`, scale and mask, maximum, `SUB_EXP`,
 /// sum, `DIV`, `pv`: bits 0-6), the reads and writes kept, so a probe can time each: the result
-/// is then wrong. Kernel 0 always runs. For `silicon_probe_attention_rows` only.
+/// is then wrong. The job's reads go with the first kernel kept and its writes with the last, so
+/// `qk` may be left out too (the reads alone beside one small kernel); a mask with none of the
+/// seven keeps `qk`. For `silicon_probe_attention_rows` only.
 #[doc(hidden)]
 pub fn probe_stages(mask: u32) {
-    PROBE_STAGES.store(mask | 1, std::sync::atomic::Ordering::SeqCst);
+    let mask = if mask & 0x7f == 0 { mask | 1 } else { mask };
+    PROBE_STAGES.store(mask, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether every job's reads are left out ([`probe_skip_gathers`]).
+static PROBE_SKIP_GATHERS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Leave out every job's reads (its query rows, keys, mask and values), its kernels and writes
+/// kept, so a probe can time what the reads leave: the kernels run on whatever the slots hold and
+/// **the result is wrong**. For `silicon_probe_attention_rows` only (A2's bound,
+/// `docs/plans/batched-decode.md`).
+#[doc(hidden)]
+pub fn probe_skip_gathers(on: bool) {
+    PROBE_SKIP_GATHERS.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether every job's mask read is left out ([`probe_skip_mask`]).
+static PROBE_SKIP_MASK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Leave out every job's read of the mask (its `READ_RUN` of `nt` tiles), everything else kept,
+/// so a probe can time what reading the mask once a job costs: the kernels add whatever the
+/// mask's slots hold and **the result is wrong**. For `silicon_probe_attention_rows` only
+/// (attention's read rate, `docs/plans/batched-decode.md`).
+#[doc(hidden)]
+pub fn probe_skip_mask(on: bool) {
+    PROBE_SKIP_MASK.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Whether each head's positions run as two halves on two units ([`probe_split`]).
@@ -65,6 +146,17 @@ static PROBE_SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 #[doc(hidden)]
 pub fn probe_split(on: bool) {
     PROBE_SPLIT.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Most heads a job of [`attention_rows`] runs ([`probe_heads_a_job`]); 0 for no cap.
+static PROBE_HEADS_A_JOB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Run at most `cap` heads a job (0: as many as [`items_per_job`] holds), the deal unchanged
+/// otherwise, so a probe can time one head a job against several in one process. The result
+/// keeps its bits. For `silicon_probe_attention_rows` only.
+#[doc(hidden)]
+pub fn probe_heads_a_job(cap: usize) {
+    PROBE_HEADS_A_JOB.store(cap, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// How many jobs a head runs as under [`probe_split`]: 2 for an even number of position tiles.
@@ -96,21 +188,28 @@ struct Slots {
     o: u64,
 }
 
-/// The L1 bytes a job of `[kt, nt, dvt]` tiles takes: `q`'s tile row, the keys, the mask, two
-/// score buffers, the maximum and the sum, the values and the output, the keys and values at
-/// `kv_slot` bytes a tile (their format's slot: half an FP32 tile's for BF16), the rest FP32.
-fn bytes_needed([kt, nt, dvt]: [usize; 3], kv_slot: u64) -> u64 {
-    (kt + nt + 2 * nt + 2 + dvt) as u64 * TILE_SLOT + (kt * nt + nt * dvt) as u64 * kv_slot
+/// The L1 bytes a job of `g` heads of `[kt, nt, dvt]` tiles takes: each head's `q` tile row,
+/// keys, two score buffers, maximum and sum, values and output, and the one mask; the keys and
+/// values at `kv_slot` bytes a tile (their format's slot: half an FP32 tile's for BF16), the rest
+/// FP32.
+fn bytes_needed([kt, nt, dvt]: [usize; 3], g: usize, kv_slot: u64) -> u64 {
+    (g * (kt + 2 * nt + 2 + dvt) + nt) as u64 * TILE_SLOT
+        + (g * (kt * nt + nt * dvt)) as u64 * kv_slot
 }
 
 fn slot_at(base: u64, n: usize) -> u64 {
     base + n as u64 * TILE_SLOT
 }
 
-fn plan_slots(tiles: [usize; 3], kv_slot: u64) -> Option<Slots> {
+/// Each head's slots run one after another in each of [`Slots`]' regions: head `i`'s first `q`
+/// tile at `q + i kt` slots, its keys at `k + i kt nt` (`kv_slot`s), its scores at `s + i nt`, its
+/// maximum at `max + i`, its values at `v + i nt dvt`, its output at `o + i dvt`. One head's
+/// layout is the layout of a job of one. The mask comes first, at the arena's base whatever `g`
+/// is, so a unit's later jobs find it where its first job read it ([`attention_rows`]).
+fn plan_slots(tiles: [usize; 3], g: usize, kv_slot: u64) -> Option<Slots> {
     let [kt, nt, dvt] = tiles;
     let arena = crate::l1::arena();
-    if bytes_needed(tiles, kv_slot) > arena.len() {
+    if g == 0 || bytes_needed(tiles, g, kv_slot) > arena.len() {
         return None;
     }
     let mut at = arena.base;
@@ -119,16 +218,17 @@ fn plan_slots(tiles: [usize; 3], kv_slot: u64) -> Option<Slots> {
         at += n as u64 * slot;
         here
     };
+    let mask = take(nt, TILE_SLOT);
     Some(Slots {
-        q: take(kt, TILE_SLOT),
-        k: take(kt * nt, kv_slot),
-        mask: take(nt, TILE_SLOT),
-        s: take(nt, TILE_SLOT),
-        t: take(nt, TILE_SLOT),
-        max: take(1, TILE_SLOT),
-        sum: take(1, TILE_SLOT),
-        v: take(nt * dvt, kv_slot),
-        o: take(dvt, TILE_SLOT),
+        q: take(g * kt, TILE_SLOT),
+        k: take(g * kt * nt, kv_slot),
+        mask,
+        s: take(g * nt, TILE_SLOT),
+        t: take(g * nt, TILE_SLOT),
+        max: take(g, TILE_SLOT),
+        sum: take(g, TILE_SLOT),
+        v: take(g * nt * dvt, kv_slot),
+        o: take(g * dvt, TILE_SLOT),
     })
 }
 
@@ -167,15 +267,103 @@ pub fn fits_as([m, d, l, dv]: [usize; 4], r0: usize, kv: Elem) -> bool {
         && l > 0
         && dv > 0
         && 4 * m * tiles[2] <= MAX_ROW_WRITES
-        && plan_slots(tiles, route.b_slot()).is_some()
+        && plan_slots(tiles, 1, route.b_slot()).is_some()
         && reduce::plan_layout(1, tiles[1]).is_ok()
 }
 
-/// The kernels of a job, memoised: they name only L1 addresses, so every head of every step
-/// with the same tiles, rows and scale shares them.
+/// Most entries a job's first block may gather: well inside a list (`tt_isa::dm::LIST_MAX`),
+/// beside its credits and the blocks grouped with it.
+const MAX_GATHER: usize = 240;
+
+/// The entries a job of `g` heads of `[m, d]` query rows gathers: each head's query face rows,
+/// its keys' and its values' records, and the mask's run once.
+fn gather_entries(g: usize, m: usize, kt: usize) -> usize {
+    g * (2 * m * kt + 10) + 3
+}
+
+/// `heads` dealt in jobs of at most `per_job`, listed so that job `j` runs on unit `j % units`
+/// (the session's round robin over `min(units, heads)` units). Every unit runs the same number
+/// of jobs and at most `ceil(heads / units)` heads; the units with a head more are spread over
+/// the grid, each unit's job sizes are rotated so a round mixes them, and the heads are laid out
+/// round by round, unit by unit, so a job's heads and a round's are neighbours.
+///
+/// Measured (`silicon_probe_attention_rows::attention_rows_batched`, the 1.7B's batch-32 op):
+/// counting jobs alone (`ceil(heads / per_job)` dealt round robin) put 4 heads where 3 would do
+/// (256 heads at 512 positions: 196 against 160 us) and 10 where 9 would; every share on the
+/// first units and in its fewest jobs ran 512 positions at 505-513 us against this deal's 485
+/// and 256 at 256 against 244-250, though 64 positions at 101 against 106.
+fn deal(heads: usize, units: usize, per_job: usize) -> Vec<Vec<usize>> {
+    if per_job <= 1 {
+        // Head `j` on unit `j % units`, as one head a job always ran.
+        return (0..heads).map(|h| vec![h]).collect();
+    }
+    let units = units.min(heads).max(1);
+    let (q, r) = (heads / units, heads % units);
+    // No more than any share (`q >= 1`, `per_job >= 2`), so every unit has exactly this many jobs
+    // and the round robin stays aligned whichever units hold a head more.
+    let rounds = heads.div_ceil(units).div_ceil(per_job);
+    let sizes: Vec<Vec<usize>> = (0..units)
+        .map(|u| {
+            let share = q + usize::from((u + 1) * r / units > u * r / units);
+            let mut sizes: Vec<usize> = crate::tensor::runs(share, rounds, per_job)
+                .into_iter()
+                .map(|run| run.len())
+                .collect();
+            sizes.rotate_left(u % rounds);
+            sizes
+        })
+        .collect();
+    let mut next = 0;
+    let mut jobs = Vec::with_capacity(units * rounds);
+    for t in 0..rounds {
+        for unit in &sizes {
+            jobs.push((next..next + unit[t]).collect());
+            next += unit[t];
+        }
+    }
+    jobs
+}
+
+/// The units `jobs` jobs of [`attention_rows`] built for `units` run on: job `j` on unit
+/// `j % job_units(units, jobs)` (`Session::enqueue_work`'s round robin). [`attention_rows`] reads
+/// the mask only in each unit's first job, so the session runs its jobs on exactly these.
+pub fn job_units(units: usize, jobs: usize) -> usize {
+    units.min(jobs).max(1)
+}
+
+/// Most heads one job of [`attention_rows`] holds for a problem of these dims (`[m, d, l, dv]`)
+/// with keys and values of `kv`: every head's slots in the data arena, the job's gather and its
+/// row writes each inside one list, and each kernel's plan placed. 1 where no more fit (as
+/// [`fits_as`] decides one); 0 where [`fits_as`] refuses one.
+pub fn items_per_job([m, d, l, dv]: [usize; 4], kv: Elem) -> usize {
+    let Some(route) = kv_route(kv) else {
+        return 0;
+    };
+    if !fits_as([m, d, l, dv], 0, kv) {
+        return 0;
+    }
+    let [kt, nt, dvt] = [d / 32, l / 32, dv / 32];
+    let fits = |g: usize| {
+        4 * m * dvt * g <= MAX_ROW_WRITES
+            && gather_entries(g, m, kt) <= MAX_GATHER
+            && plan_slots([kt, nt, dvt], g, route.b_slot()).is_some()
+            && reduce::plan_layout(g, nt).is_ok()
+            && sk::plan_layout(g * nt, sk::Operands::Binary).is_ok()
+            && matmul::plan_layout_in([1, kt, g * nt], L1Format::Fp32, Staging::Slots).is_ok()
+            && matmul::plan_layout_in([1, nt, g * dvt], L1Format::Fp32, Staging::Slots).is_ok()
+    };
+    (1..=MAX_ROW_WRITES)
+        .take_while(|&g| fits(g))
+        .last()
+        .unwrap_or(1)
+}
+
+/// The kernels of a job of `g` heads, memoised: they name only L1 addresses, so every job of
+/// every step with the same tiles, heads, rows and scale shares them.
 #[allow(clippy::too_many_arguments)]
 fn kernels(
     tiles: [usize; 3],
+    g: usize,
     rows: usize,
     scale: f32,
     route: SrcRoute,
@@ -184,13 +372,14 @@ fn kernels(
 ) -> Result<Arc<Vec<Step>>> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    type Key = ([usize; 3], usize, u32, SrcRoute, Fidelity, bool, u64);
+    type Key = ([usize; 3], usize, usize, u32, SrcRoute, Fidelity, bool, u64);
     // Each job's steps with what their plans reached and needed, noted again on every hit
     // (`crate::l1::note_planned`); by the arena's end too, where they were planned.
     type Built = (Arc<Vec<Step>>, crate::l1::Planned);
     static MEMO: OnceLock<Mutex<HashMap<Key, Built>>> = OnceLock::new();
     let key = (
         tiles,
+        g,
         rows,
         scale.to_bits(),
         route,
@@ -204,7 +393,7 @@ fn kernels(
         return Ok(k.clone());
     }
     let before = crate::l1::take_planned();
-    let built = build_kernels(tiles, rows, scale, route, fidelity, unpack_b);
+    let built = build_kernels(tiles, g, rows, scale, route, fidelity, unpack_b);
     let p = crate::l1::take_planned();
     crate::l1::note_planned(before);
     crate::l1::note_planned(p);
@@ -219,8 +408,10 @@ fn shape_error(what: impl std::fmt::Display) -> TensorError {
     TensorError::Shape(format!("attention rows: {what}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_kernels(
     [kt, nt, dvt]: [usize; 3],
+    g: usize,
     rows: usize,
     scale: f32,
     route: SrcRoute,
@@ -228,14 +419,14 @@ fn build_kernels(
     unpack_b: bool,
 ) -> Result<Vec<Step>> {
     let kv_slot = route.b_slot();
-    let at =
-        plan_slots([kt, nt, dvt], kv_slot).ok_or_else(|| shape_error("the job does not fit L1"))?;
+    let at = plan_slots([kt, nt, dvt], g, kv_slot)
+        .ok_or_else(|| shape_error("the job does not fit L1"))?;
     // The job's slots, up to its last: what the op reaches in `DATA` (`trace::OpRecord::l1_top`).
     // Its products' and reductions' own layouts note far less, and a busy unit's weight prefetch
     // lands above the highest top the ops before its product noted (`Session::busy_start`): left
     // out, a 1.7B step at 512 positions read `B` over its own `K` and `V` slots and chose other
     // tokens (found 2026-10-26, `silicon_bench_models::traced_generation`, 256-token prompt).
-    crate::l1::note_planned_top(crate::l1::arena().base + bytes_needed([kt, nt, dvt], kv_slot));
+    crate::l1::note_planned_top(crate::l1::arena().base + bytes_needed([kt, nt, dvt], g, kv_slot));
     let fmts = route.src_formats();
     let live = LiveRows::for_rows(rows);
     let slot = |base: u64, n: usize| base + n as u64 * TILE_SLOT;
@@ -260,27 +451,32 @@ fn build_kernels(
             half: None,
         })
     };
-    // `S = q K^T`: output tile `j` accumulates `K` tile `kk` of `q`'s row with key tile
-    // `(kk, j)` of `K^T`, as `record::GATHER` lays them.
-    let qk = (0..nt)
-        .map(|j| OutputTile {
-            pairs: (0..kt)
-                .map(|kk| (slot(at.q, kk), kv(at.k, kk * nt + j)))
-                .collect(),
-            out: slot(at.s, j) + TILE_DATA,
+    // `S = q K^T`: head `i`'s output tile `j` accumulates `K` tile `kk` of its `q` row with its
+    // key tile `(kk, j)` of `K^T`, as `record::GATHER` lays them.
+    let qk = (0..g)
+        .flat_map(|i| {
+            (0..nt).map(move |j| OutputTile {
+                pairs: (0..kt)
+                    .map(|kk| (slot(at.q, i * kt + kk), kv(at.k, i * kt * nt + kk * nt + j)))
+                    .collect(),
+                out: slot(at.s, i * nt + j) + TILE_DATA,
+            })
         })
         .collect();
-    let qk = matmul_step(qk, [1, kt, nt], unpack_b)?;
+    let qk = matmul_step(qk, [1, kt, g * nt], unpack_b)?;
+    // Over every head's `nt` scores in turn: a column (the maximum, the sum) one slot a head, the
+    // mask's run of `nt` the same for each.
     let sfpu_step = |kind: u32, scalars: [f32; 2], bcast: Broadcast, a: u64, b: u64, out: u64| {
         let (operands, code) =
             crate::sfpu::ops::code_for_rows(kind, scalars, bcast, rows as u32)
                 .ok_or_else(|| shape_error(format!("no program for kind {kind:#x}")))?;
-        let planned = sk::plan_layout(nt, operands).map_err(shape_error)?;
+        let planned = sk::plan_layout(g * nt, operands).map_err(shape_error)?;
         let layout = sk::Layout {
-            tiles: nt,
+            tiles: g * nt,
             a_at: a,
             b_at: Some(b),
             b_once: bcast == Broadcast::Col,
+            b_per: Some(nt),
             c_at: None,
             out_at: out,
             sems: planned.sems,
@@ -295,8 +491,9 @@ fn build_kernels(
             half: None,
         })
     };
+    // A head's `nt` scores into its own output slot.
     let reduce_step = |op: ReduceOp, clamp: f32, input: u64, out: u64| {
-        let planned = reduce::plan_layout(1, nt).map_err(shape_error)?;
+        let planned = reduce::plan_layout(g, nt).map_err(shape_error)?;
         let layout = reduce::Layout {
             in_at: input,
             out_at: out,
@@ -343,27 +540,42 @@ fn build_kernels(
         at.sum,
         at.t,
     )?;
-    // `O = P V`: `P` is the division's output, `K` tile `kk` of output tile `j` value tile
-    // `(kk, j)`.
-    let pv = (0..dvt)
-        .map(|j| OutputTile {
-            pairs: (0..nt)
-                .map(|kk| (slot(at.t, kk), kv(at.v, kk * dvt + j)))
-                .collect(),
-            out: slot(at.o, j) + TILE_DATA,
+    // `O = P V`: `P` is the division's output, `K` tile `kk` of head `i`'s output tile `j` its
+    // value tile `(kk, j)`.
+    let pv = (0..g)
+        .flat_map(|i| {
+            (0..dvt).map(move |j| OutputTile {
+                pairs: (0..nt)
+                    .map(|kk| {
+                        (
+                            slot(at.t, i * nt + kk),
+                            kv(at.v, i * nt * dvt + kk * dvt + j),
+                        )
+                    })
+                    .collect(),
+                out: slot(at.o, i * dvt + j) + TILE_DATA,
+            })
         })
         .collect();
-    let pv = matmul_step(pv, [1, nt, dvt], false)?;
+    let pv = matmul_step(pv, [1, nt, g * dvt], false)?;
     Ok(vec![qk, scale_mask, max, sub_exp, sum, div, pv])
 }
 
 /// `softmax(scale q_i K_i^T, masked) V_i` for each key/value head `i` of `items`, as one op:
 /// `q_i` is `[m, d]`, `K_i` `[l, d]`, `V_i` `[l, dv]`, `mask` the `[1, l]` positions not
-/// attended (`true`), the same for every row. The result is the `[1, items.len() m dv]` row: the
-/// `[items.len() m, dv]` stack of the heads' rows (as burn-tt's batched `P V` stacks them) in
-/// row-major order, which is the row a projection after attention reads; its padding is
-/// undefined. `twin`, if given (`[items.len() m dv / 32, 32]`), receives the row packed
-/// (`tensor::pack_row`'s layout), as an element-wise op's packed twin.
+/// attended (`true`), the same for every row. The result is `place.out`, each head's output rows
+/// where `place` puts them ([`Placement`]; [`Placement::stacked`] makes the `[1, items.len() m dv]`
+/// row, the `[items.len() m, dv]` stack of the heads' rows in row-major order, which is the row a
+/// projection after attention reads); its padding is undefined. `twin`, if given for a result of
+/// one row (`[cols / 32, 32]`), receives the row packed (`tensor::pack_row`'s layout), as an
+/// element-wise op's packed twin.
+///
+/// The placement moves bytes only: each head's query rows are read into rows `0..m` of its `A`
+/// slots, and its output rows written from rows `0..m` of its result, wherever they lie, so every
+/// placement computes the same bits.
+///
+/// The heads are dealt in jobs for `units` units: one job a unit, each of up to
+/// [`items_per_job`] heads in order, more jobs where a unit's heads would not fit one.
 ///
 /// Refused unless [`fits_as`] holds for every head, and for F32 queries on the TF32 route. The keys
 /// and values are F32, or BF16 (a BF16 KV cache) read as they lie: their products those of the
@@ -377,12 +589,14 @@ pub fn attention_rows(
     v: &DramTensor,
     mask: &DramTensor,
     items: &[Item],
+    place: Placement,
     [m, d, l, dv]: [usize; 4],
     scale: f32,
     route: SrcRoute,
     fidelity: Fidelity,
     unpack_b: bool,
     twin: Option<&DramTensor>,
+    units: usize,
 ) -> Result<Work> {
     q.expect("attention rows' queries", Elem::F32)?;
     v.expect("attention rows' values", k.elem)?;
@@ -414,160 +628,138 @@ pub fn attention_rows(
         )));
     }
     let [kt, nt, dvt] = [d / 32, l / 32, dv / 32];
-    let out = DramTensor::alloc(alloc, 1, items.len() * m * dv)?;
+    let row_at =
+        |at: [usize; 2], step: [usize; 2], r: usize| [at[0] + r * step[0], at[1] + r * step[1]];
+    // Every output row inside the result, on whole tiles of columns, and no two overlapping: the
+    // jobs write them concurrently.
+    let [out_rows, out_cols] = place.out;
+    let mut written: Vec<[usize; 2]> = items
+        .iter()
+        .flat_map(|item| (0..m).map(move |r| row_at(item.o, place.o_step, r)))
+        .collect();
+    written.sort_unstable();
+    if let Some([or, oc]) = written
+        .iter()
+        .copied()
+        .find(|&[or, oc]| or >= out_rows || oc % 32 != 0 || oc + dv > out_cols)
+    {
+        return Err(shape_error(format!(
+            "an output row at [{or}, {oc}] of [{out_rows}, {out_cols}]"
+        )));
+    }
+    if let Some(w) = written
+        .windows(2)
+        .find(|w| w[0][0] == w[1][0] && w[0][1] + dv > w[1][1])
+    {
+        return Err(shape_error(format!(
+            "output rows at {:?} and {:?} overlap",
+            w[0], w[1]
+        )));
+    }
+    let out = DramTensor::alloc(alloc, out_rows, out_cols)?;
     if let Some(t) = twin {
-        if (t.rows, t.cols) != (items.len() * m * dvt, 32) {
+        if out_rows != 1 || (t.rows, t.cols) != (out_cols / 32, 32) {
             alloc.free(&out.placement);
             return Err(shape_error(format!(
-                "a twin [{}, {}] for a row of {} tiles",
-                t.rows,
-                t.cols,
-                items.len() * m * dvt
+                "a twin [{}, {}] for a result of [{out_rows}, {out_cols}]",
+                t.rows, t.cols
             )));
         }
     }
     let runs = probe_runs(l);
     let (l, nt) = (l / runs, nt / runs);
+    // Each run of positions (`probe_split`) of each head, dealt in jobs of up to `per_job` heads:
+    // one a unit while there is a head for each, more if a unit's would not fit one job.
+    let heads: Vec<(usize, Item)> = (0..runs)
+        .flat_map(|run| {
+            items.iter().enumerate().map(move |(i, item)| {
+                (
+                    i,
+                    Item {
+                        k: [item.k[0] + run * l, item.k[1]],
+                        v: [item.v[0] + run * l, item.v[1]],
+                        ..*item
+                    },
+                )
+            })
+        })
+        .collect();
+    let per_job = if runs > 1 {
+        1
+    } else {
+        let cap = PROBE_HEADS_A_JOB.load(std::sync::atomic::Ordering::Relaxed);
+        let fits = items_per_job([m, d, l, dv], k.elem).max(1);
+        if cap == 0 {
+            fits
+        } else {
+            fits.min(cap)
+        }
+    };
     let result = (|| {
-        let at = plan_slots([kt, nt, dvt], route.b_slot())
-            .ok_or_else(|| shape_error("the job does not fit L1"))?;
         let rmask = mask.tensor_ref();
         let rq = q.tensor_ref().encode();
-        let mut jobs = Vec::with_capacity(runs * items.len());
-        for (run, (i, item)) in
-            (0..runs).flat_map(|run| items.iter().enumerate().map(move |e| (run, e)))
-        {
-            let item = &Item {
-                k: [item.k[0] + run * l, item.k[1]],
-                v: [item.v[0] + run * l, item.v[1]],
-                ..*item
-            };
-            let [qr, qc] = item.q;
-            let r0 = qr % 32;
-            if !fits_as([m, d, l, dv], r0, k.elem)
-                || qr + m > q.rows
-                || qc % 32 != 0
-                || qc + d > q.cols
-            {
-                return Err(shape_error(format!(
-                    "head {i}'s [{m}, {d}] query rows at [{qr}, {qc}] of [{}, {}]",
-                    q.rows, q.cols
-                )));
-            }
-            let tile_row = qr - r0;
-            let rk = block_ref(k, item.k, [l, d], "a head's keys")?;
-            let rv = block_ref(v, item.v, [l, dv], "a head's values")?;
-            let steps = kernels([kt, nt, dvt], m, scale, route, fidelity, unpack_b)?;
+        let deal = deal(heads.len(), units, per_job);
+        // Job `j` runs on unit `j % spread`, its jobs in order: the first `spread` are each unit's
+        // first, and only they read the mask. A unit's later jobs find it in the same slot (the
+        // arena's base, `plan_slots`), which no job writes: the same bytes in the same place, so
+        // the same bits, and `nt` tiles a unit rather than a job (attention's read rate,
+        // `docs/plans/batched-decode.md`: ~40 MB a layer at batch 32's Step(512)).
+        let spread = job_units(units, deal.len());
+        let mut jobs = Vec::with_capacity(deal.len());
+        for (j, job) in deal.into_iter().enumerate() {
+            let job_heads: Vec<(usize, Item)> = job.iter().map(|&h| heads[h]).collect();
+            let g = job_heads.len();
+            let at = plan_slots([kt, nt, dvt], g, route.b_slot())
+                .ok_or_else(|| shape_error("the job does not fit L1"))?;
+            let steps = kernels([kt, nt, dvt], g, m, scale, route, fidelity, unpack_b)?;
             let gather_flags = |a_t: bool, b_t: bool, kk: usize| {
                 u32::from(a_t) | u32::from(b_t) << 1 | (kk as u32) << 8
             };
-            // The head's query rows into rows `0..m` of `A`'s slots, two 64-byte face rows a
-            // row and `K` tile, wherever they sit in `q`'s tile row: every head then computes
-            // only its own rows (a product's output row is its `A` row's alone).
-            let mut gather = Vec::with_capacity(2 * m * kt + 5);
-            for r in 0..m {
-                let rr = (r0 + r) as u64;
-                for kk in 0..kt {
-                    let src = q.tile(tile_row / 32, qc / 32 + kk);
-                    for half in 0..2u64 {
-                        gather.push([
-                            op::READ,
-                            src.channel().index() as u32,
-                            ((r + kk) % tt_isa::dram::PORTS as usize) as u32,
-                            (src.offset()
-                                + TILE_DATA
-                                + (2 * (rr / 16) + half) * 1024
-                                + (rr % 16) * 64) as u32,
-                            (slot_at(at.q, kk)
-                                + TILE_DATA
-                                + (2 * (r as u64 / 16) + half) * 1024
-                                + (r as u64 % 16) * 64) as u32,
-                            64,
-                            0,
-                            0,
-                        ]);
-                    }
+            let mut gather = Vec::with_capacity(gather_entries(g, m, kt));
+            let mut values = Vec::with_capacity(5 * g);
+            let mut writes = Vec::with_capacity(4 * m * dvt * g);
+            for (p, &(i, item)) in job_heads.iter().enumerate() {
+                // Each query row on its own: any row of its tile.
+                let rows_q: Vec<[usize; 2]> =
+                    (0..m).map(|r| row_at(item.q, place.q_step, r)).collect();
+                if !fits_as([m, d, l, dv], 0, k.elem)
+                    || rows_q
+                        .iter()
+                        .any(|&[qr, qc]| qr >= q.rows || qc % 32 != 0 || qc + d > q.cols)
+                {
+                    return Err(shape_error(format!(
+                        "head {i}'s [{m}, {d}] query rows at {:?} (a step of {:?}) of [{}, {}]",
+                        item.q, place.q_step, q.rows, q.cols
+                    )));
                 }
-            }
-            // The keys: `B` of the first product, its `A` already in L1.
-            gather.extend([
-                [
-                    record::GATHER,
-                    gather_flags(false, true, kt)
-                        | record::GATHER_A_RESIDENT
-                        | b_format
-                        | if unpack_b {
-                            record::GATHER_B_UNPACK_TRANSPOSE
-                        } else {
-                            0
-                        },
-                    at.q as u32,
-                    at.k as u32,
-                    0,
-                    1,
-                    0,
-                    nt as u32,
-                ],
-                // `A` is resident, so its reference is not read; it is the queries' (FP32), which
-                // agrees with `A`'s slot where the keys' (BF16) would not.
-                rq[0],
-                rq[1],
-                rk.encode()[0],
-                rk.encode()[1],
-            ]);
-            gather.extend([
-                [
-                    record::READ_RUN,
-                    0,
-                    nt as u32,
-                    at.mask as u32,
-                    0,
-                    nt as u32,
-                    0,
-                    0,
-                ],
-                rmask.encode()[0],
-                rmask.encode()[1],
-            ]);
-            // The values: `B` of the last product, its `A` (`P`) already in L1.
-            gather.extend([
-                [
-                    record::GATHER,
-                    gather_flags(false, false, nt) | record::GATHER_A_RESIDENT | b_format,
-                    at.t as u32,
-                    at.v as u32,
-                    0,
-                    1,
-                    0,
-                    dvt as u32,
-                ],
-                rq[0],
-                rq[1],
-                rv.encode()[0],
-                rv.encode()[1],
-            ]);
-            // Each of the head's rows into its place in the result's row: tile `dvt (i m + r) + j`,
-            // its row 0, two 64-byte face rows a tile; and into the twin, if there is one, as
-            // `tensor::pack_row` lays the row out (tile `kk`'s data row its row `kk`).
-            let face_row =
-                |r: u64, half: u64| TILE_DATA + (2 * (r / 16) + half) * 1024 + (r % 16) * 64;
-            let mut writes = Vec::with_capacity(4 * m * dvt);
-            for r in 0..m {
-                for j in 0..dvt {
-                    let kk = (i * m + r) * dvt + j;
-                    let src = at.o + j as u64 * TILE_SLOT;
-                    let mut targets = vec![(out.tile(0, kk), 0u64)];
-                    if let Some(twin) = twin {
-                        targets.push((twin.tile(kk / 32, 0), (kk % 32) as u64));
-                    }
-                    for (dst, dr) in targets {
+                let rk = block_ref(k, item.k, [l, d], "a head's keys")?;
+                let rv = block_ref(v, item.v, [l, dv], "a head's values")?;
+                let q_at = slot_at(at.q, p * kt);
+                let k_at = at.k + (p * kt * nt) as u64 * route.b_slot();
+                let t_at = slot_at(at.t, p * nt);
+                let v_at = at.v + (p * nt * dvt) as u64 * route.b_slot();
+                let o_at = slot_at(at.o, p * dvt);
+                // The head's query rows into rows `0..m` of its `A` slots, two 64-byte face rows
+                // a row and `K` tile, wherever they sit in `q`: every head then computes only its
+                // own rows (a product's output row is its `A` row's alone).
+                for (r, &[qr, qc]) in rows_q.iter().enumerate() {
+                    let rr = (qr % 32) as u64;
+                    for kk in 0..kt {
+                        let src = q.tile(qr / 32, qc / 32 + kk);
                         for half in 0..2u64 {
-                            writes.push([
-                                op::WRITE,
-                                dst.channel().index() as u32,
-                                0,
-                                (dst.offset() + face_row(dr, half)) as u32,
-                                (src + face_row(r as u64, half)) as u32,
+                            gather.push([
+                                op::READ,
+                                src.channel().index() as u32,
+                                ((r + kk) % tt_isa::dram::PORTS as usize) as u32,
+                                (src.offset()
+                                    + TILE_DATA
+                                    + (2 * (rr / 16) + half) * 1024
+                                    + (rr % 16) * 64) as u32,
+                                (q_at
+                                    + kk as u64 * TILE_SLOT
+                                    + TILE_DATA
+                                    + (2 * (r as u64 / 16) + half) * 1024
+                                    + (r as u64 % 16) * 64) as u32,
                                 64,
                                 0,
                                 0,
@@ -575,6 +767,102 @@ pub fn attention_rows(
                         }
                     }
                 }
+                // The keys: `B` of the first product, its `A` already in L1.
+                gather.extend([
+                    [
+                        record::GATHER,
+                        gather_flags(false, true, kt)
+                            | record::GATHER_A_RESIDENT
+                            | b_format
+                            | if unpack_b {
+                                record::GATHER_B_UNPACK_TRANSPOSE
+                            } else {
+                                0
+                            },
+                        q_at as u32,
+                        k_at as u32,
+                        0,
+                        1,
+                        0,
+                        nt as u32,
+                    ],
+                    // `A` is resident, so its reference is not read; it is the queries' (FP32),
+                    // which agrees with `A`'s slot where the keys' (BF16) would not.
+                    rq[0],
+                    rq[1],
+                    rk.encode()[0],
+                    rk.encode()[1],
+                ]);
+                // The values: `B` of the last product, its `A` (`P`) already in L1.
+                values.extend([
+                    [
+                        record::GATHER,
+                        gather_flags(false, false, nt) | record::GATHER_A_RESIDENT | b_format,
+                        t_at as u32,
+                        v_at as u32,
+                        0,
+                        1,
+                        0,
+                        dvt as u32,
+                    ],
+                    rq[0],
+                    rq[1],
+                    rv.encode()[0],
+                    rv.encode()[1],
+                ]);
+                // Each of the head's rows into its place in the result: row `or`, tile column
+                // `oc / 32 + j`, two 64-byte face rows a tile; and into the twin of a one-row
+                // result, if there is one, as `tensor::pack_row` lays the row out (tile `kk`'s
+                // data row its row `kk`).
+                let face_row =
+                    |r: u64, half: u64| TILE_DATA + (2 * (r / 16) + half) * 1024 + (r % 16) * 64;
+                for r in 0..m {
+                    let [or, oc] = row_at(item.o, place.o_step, r);
+                    for j in 0..dvt {
+                        let kk = oc / 32 + j;
+                        let src = o_at + j as u64 * TILE_SLOT;
+                        let mut targets = vec![(out.tile(or / 32, kk), (or % 32) as u64)];
+                        if let Some(twin) = twin {
+                            targets.push((twin.tile(kk / 32, 0), (kk % 32) as u64));
+                        }
+                        for (dst, dr) in targets {
+                            for half in 0..2u64 {
+                                writes.push([
+                                    op::WRITE,
+                                    dst.channel().index() as u32,
+                                    0,
+                                    (dst.offset() + face_row(dr, half)) as u32,
+                                    (src + face_row(r as u64, half)) as u32,
+                                    64,
+                                    0,
+                                    0,
+                                ]);
+                            }
+                        }
+                    }
+                }
+            }
+            // The mask, the same row for every head, once a unit: in its first job, between the
+            // keys and the values, where a job of one head has always read it.
+            if j < spread && !PROBE_SKIP_MASK.load(std::sync::atomic::Ordering::Relaxed) {
+                gather.extend([
+                    [
+                        record::READ_RUN,
+                        0,
+                        nt as u32,
+                        at.mask as u32,
+                        0,
+                        nt as u32,
+                        0,
+                        0,
+                    ],
+                    rmask.encode()[0],
+                    rmask.encode()[1],
+                ]);
+            }
+            gather.extend(values);
+            if PROBE_SKIP_GATHERS.load(std::sync::atomic::Ordering::Relaxed) {
+                gather.clear();
             }
             let stages = PROBE_STAGES.load(std::sync::atomic::Ordering::Relaxed);
             let steps: Vec<&Step> = steps
@@ -615,5 +903,76 @@ pub fn attention_rows(
             alloc.free(&out.placement);
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod deal_tests {
+    use super::deal;
+
+    /// Each unit's heads as the session's round robin gives them jobs.
+    fn per_unit(heads: usize, units: usize, per_job: usize) -> Vec<Vec<usize>> {
+        let jobs = deal(heads, units, per_job);
+        let spread = units.min(jobs.len()).max(1);
+        let mut got = vec![Vec::new(); spread];
+        for (j, job) in jobs.iter().enumerate() {
+            assert!(!job.is_empty() && job.len() <= per_job, "job {j}: {job:?}");
+            got[j % spread].extend(job);
+        }
+        got
+    }
+
+    #[test]
+    fn no_unit_runs_more_than_its_even_share() {
+        for heads in [
+            1usize, 31, 32, 119, 120, 121, 205, 256, 480, 512, 1000, 1024,
+        ] {
+            for per_job in 1..=16 {
+                let got = per_unit(heads, 120, per_job);
+                let mut all: Vec<usize> = got.iter().flatten().copied().collect();
+                all.sort_unstable();
+                assert_eq!(
+                    all,
+                    (0..heads).collect::<Vec<_>>(),
+                    "{heads} heads, {per_job}"
+                );
+                let most = got.iter().map(Vec::len).max().unwrap();
+                assert_eq!(most, heads.div_ceil(120), "{heads} heads, {per_job} a job");
+            }
+        }
+    }
+
+    #[test]
+    fn every_unit_runs_as_many_jobs_and_a_job_s_heads_are_neighbours() {
+        for (heads, per_job) in [
+            (256usize, 2usize),
+            (1024, 2),
+            (1024, 4),
+            (1024, 8),
+            (1024, 13),
+        ] {
+            let jobs = deal(heads, 120, per_job);
+            assert_eq!(
+                jobs.len() % 120,
+                0,
+                "{heads} heads, {per_job} a job: whole rounds"
+            );
+            for job in &jobs {
+                assert!(job.windows(2).all(|w| w[1] == w[0] + 1), "{job:?}");
+            }
+        }
+        // Batch 8 at 512 positions: 16 units with 3 heads, spread, not the first 16.
+        let got = per_unit(256, 120, 2);
+        let three: Vec<usize> = (0..120).filter(|&u| got[u].len() == 3).collect();
+        assert_eq!(three.len(), 16);
+        assert!(three.windows(2).all(|w| w[1] - w[0] >= 7), "{three:?}");
+    }
+
+    #[test]
+    fn one_head_a_job_keeps_the_old_order() {
+        assert_eq!(
+            deal(250, 120, 1),
+            (0..250).map(|h| vec![h]).collect::<Vec<_>>()
+        );
     }
 }

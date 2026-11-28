@@ -71,6 +71,10 @@ pub enum Event {
     /// word `record` of its batch log (`tt_isa::mailbox::trace::BATCH_BASE`), or, `log_full`, did
     /// not. The host replaces it with the record ([`crate::profile_mode::splice_batch_log`]).
     BatchBase { record: u32, log_full: bool },
+    /// The host's, after a batch table's times: one role's run total (`ev::BATCH_TOTAL`), five a
+    /// role in `tt_isa::mailbox::ROLE_TOTAL_WORDS`' order, T0's, T1's, then T2's; `amount` a
+    /// multiple of 64.
+    BatchTotal { amount: u64 },
     /// The host's, in place of an [`Event::BatchBase`]: its record's header, `batches` with
     /// `truncated` if the run had more and `mismatched` if the two roles counted different
     /// numbers (`tt_isa::mailbox::trace::BATCH_TABLE`). Its [`Event::BatchTime`]s follow.
@@ -151,6 +155,9 @@ impl Event {
                 mismatched: detail & ev::BATCH_MISMATCHED != 0,
             },
             (ev::MOVER, ev::BATCH_TIME) => Event::BatchTime,
+            (ev::MOVER, ev::BATCH_TOTAL) => Event::BatchTotal {
+                amount: (detail as u64) << ev::PUSH_UNIT_SHIFT,
+            },
             (ev::MOVER, ev::NC_RECORD) => Event::NcRecord { tag: detail },
             (ev::MOVER, ev::NC_LOST) => Event::NcLost { records: detail },
             (ev::MOVER, ev::BATCH_REPEAT) => Event::BatchRepeat,
@@ -354,6 +361,7 @@ impl UnitProfile {
                 | Event::BatchBase { .. }
                 | Event::BatchTable { .. }
                 | Event::BatchTime
+                | Event::BatchTotal { .. }
                 | Event::BatchRepeat
                 | Event::NcRecord { .. }
                 | Event::NcLost { .. } => {}

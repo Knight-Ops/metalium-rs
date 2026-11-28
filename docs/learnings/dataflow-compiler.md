@@ -431,7 +431,7 @@ Tiling, distribution, fusion, reuse, channels and formats come from the passes.
 | D2 | Partials across K chunks | Packer L1 accumulation | Reload into FP32 `Dst` | **Decided: reload** under the default contract (L1 accumulation changes rounding, G3). L1 accumulation stays available as a named contract |
 | D3 | Decode weight readers | DRAM-sharded, one reader beside each bank | Interleaved `READ_RUN` stream | **Decided 2026-10-27: no gain** at equal entry sizes: 8 readers a channel equal today's deal; with reads 5× cheaper the step moves only 10.82 → 10.60 ms (F27, [log](performance-log.md#f27-probed-bank-local-reads-and-what-does-not-bind-a-decode-product-2026-10-27-card-0)). **Re-opened 2026-10-31 (§15):** it was decided only at 2 KiB entries. tt-metal's form stores weights per bank and reads 16 KB pages, with 2-3 readers a bank (88-90%). H11's bound (`1793463838`): the deal itself reads ~499 GB/s on 96 units, evenly, so stays decided for 96-unit products; open only for 64-unit ones |
 | D4 | Layout search | Greedy (tt-mlir, after removing a solver) | Global solver | **Provisional: greedy** [PUB]. Revisit only on a measured loss |
-| D5 | Operand reuse in products | 2D multicast matmul | A few holders pulled by `READ_L1`; or GDDR re-reads with larger blocks | **Decided 2026-10-29: `A` pulled from a few holders** (1.33-1.44x with an FP32 `B` at three prefill shapes, bit for bit, F4b.1). `B` pulled loses (a holder's L1 fan-out; its credits' round trips do not bind). Multicast deferred, not refuted: on a 12-wide grid `B` down columns caps H1 at ~24.2 TFLOPS (96 units) and `A` along rows at ~1.17x; revisit when a shape's block rows suit the grid or after F5. Equal row groups leave `units % groups` units idle; other work on them needs F4a's channels in place of the op's closing barrier. For a packed `B` the block, not reads, binds (H1 1.7x at `[6,4,12]` with `A` pulled), shape-dependent. **F4b.2 (2026-10-29): the block and the pull are measured together, the default** (`BlockStream::Measured`, `Reuse::Auto`, H9): 1.02-2.25x `Auto` a product, H1 through Burn 19.2 -> 29.2 TFLOPS, `A` pulled in 37 of 50 cases of every format once the block is right; eager products run `Auto`'s block, unshared |
+| D5 | Operand reuse in products | 2D multicast matmul | A few holders pulled by `READ_L1`; or GDDR re-reads with larger blocks | **Decided 2026-10-29: `A` pulled from a few holders** (1.33-1.44x with an FP32 `B` at three prefill shapes, bit for bit, F4b.1). `B` pulled loses (a holder's L1 fan-out; its credits' round trips do not bind). Multicast deferred, not refuted: on a 12-wide grid `B` down columns caps H1 at ~24.2 TFLOPS (96 units) and `A` along rows at ~1.17x; revisit when a shape's block rows suit the grid or after F5. Equal row groups leave `units % groups` units idle; other work on them needs F4a's channels in place of the op's closing barrier. For a packed `B` the block, not reads, binds (H1 1.7x at `[6,4,12]` with `A` pulled), shape-dependent. **F4b.2 (2026-10-29): the block and the pull are measured together, the default** (`BlockStream::Measured`, `Reuse::Auto`, H9): 1.02-2.25x `Auto` a product, H1 through Burn 19.2 -> 29.2 TFLOPS, `A` pulled in 37 of 50 cases of every format once the block is right; eager products run `Auto`'s block, unshared **W3 P1 (2026-11-21): one-tile-row products of several rows (batched decode) pull `A` too**, `A` early (the holder gathers `A` alone and credits first, the reader gathers its `B` first; the original order lost at every holder count), holders measured per product (8/16/32 or unshared): the 1.7B's batch-32 step 24.06 -> 22.52 ms; a unit takes in `A` from a holder's L1 at about its GDDR rate, so it pays where `A` is a large share of a unit's bytes ([log](performance-log.md#w3-p1-the-bound-on-the-products-a-re-reads-at-batch-32-2026-11-21-card-0)) |
 | D6 | Credit granularity | A page (often a tile) | A compute-sized batch (ours) | **Open.** Decided per channel class by the cost model once H4 measures sync cost against overlap. Sync cost measured (H8, 2026-10-28): a cross-core handoff ~1.8 us, a two-unit barrier ~2.6 us |
 | D7 | Replicating rows to many readers | Multicast | Sharded rows | **Decided: sharded.** Replicated rows by contended multicast took 43.9 ms a step against 20.92 (roadmap, residency 2e/2f) |
 | D8 | `Dst` width | BF16 `Dst`, 8 tiles a half, often the default | FP32 `Dst`, 4 a half | **Decided: FP32** in the default contract (S2). 16-bit is an opt-in contract |
@@ -1078,6 +1078,52 @@ performance, ADR 0006) and its predicted gain on the parity workload ([tt-metal-
     `TT_EVEN_DEAL=0` off. Card 1 (`1794024329`-`1794029804`): the 1.7B 10.14 / 11.18 -> 9.90 /
     10.95 ms at 32 / 256 tokens, bit for bit; Qwen3.5-4B 0.4% slower (under the 0.5% rule, not yet
     located); the 135M, prefill, ResNet-18 and ViT-Tiny within noise.
+
+- **H19 The L1 that packer accumulation frees** (opened 2026-11-26, the external review;
+  [plan](../plans/kernel-ceiling-and-l2-graph.md) K1). Performance contract only (it reorders the sum, G3).
+  - *Claim:* a block product's two FP32 output sets (599,040 B of `[8,4,9]` BF16 x BFP8's 817,152) are what keep blocks
+    small. One set accumulated by the packer (`Pack_L1_Acc`) removes the reload and frees ~300 KB for larger blocks or
+    deeper `kq`.
+  - *Unlike the 2026-11-10 bound* (at most 2.5%), which skipped the reload but kept both sets with the gathers on.
+  - *Prediction (before measuring):* >= 10% at the no-gathers ceiling, >= 3% of the 1.7B's 512-row chunk's products.
+  - *The bound:* `probe_skip_reload`, one set, the larger candidates, and T2's first pack of a job waiting on the last
+    job's final scatter (the one set's real cost), net of the cost of accumulating in L1 (a bank-contention bench).
+  - *Kills it:* under 3% of the chunk's products.
+  - *K2 (2026-11-26):* the reload alone, skipped with the gathers, lifts the kernel's ceiling 1.28-1.53x (H1 111.0 /
+    138.2 -> 170.3 / 177.5 TFLOPS, `1795709731`); then T2's FP32 packs bind (an output tile packed each chunk, ~1 /
+    `kq` a pair), which deeper `kq` from the freed L1 cuts. The default moves 0-2% while its reads bind (G1).
+  - *Bounded and below its line (2026-11-26, K1 step 1):* a deeper `kq` needs no freed set: H1 `[4,16,4]` reaches 183.9
+    / 209.7 TFLOPS with both FP32 sets and the reload, where the reload costs ~7%; an accumulating pack over ~1.35x a
+    plain one loses net. failed-approaches.
+- **H23 T0's per-`B`-tile base rewrite** (opened 2026-11-26, plan K1). At `kq` 16 the ceiling's bound is T0 again: ~10.5
+  words a K-tile pair at 4.5-5.1 cycles a word. Each `B` tile of a `K` step rewrites the unpacker's base (six words with
+  their waits and `WRCFG`); an address counter stepping `B` would leave one. *Prediction:* none until a census at
+  `[4,16,4]` prices the rewrite's share of T0's words and an uncontended push of them is timed. *Kills it:* the rewrite
+  under a third of T0's words, or T0 not binding once the gathers are on.
+  - *Census and bound (2026-11-26):* ~4.5 of T0's 8.8 words a pair at `[4,16,4]`, and its body overflows the replay
+    buffer. Without it (`probe_one_b_column`) the ceiling is +20-24% at `kq` 16 (`[4,16,4]` 219.9 / 256.4 TFLOPS) and
+    +11% at `[8,4,9]`: **clears its line.** The build: a subblock's `B` tiles stepped by the unpacker's address counter.
+    Its gain in a model waits on G1 (the deep-`kq` blocks re-read their operands).
+- **H20 The T0 / T2 instruction feed** (opened 2026-11-26; plan K2).
+  - *Claim:* at the ceiling, T0 or T2 pushing word by word holds T1; the `MOP` or fused `.ttinsn` for those roles
+    lifts it.
+  - *Prediction:* none until K0's meter: built only if a role's cycles a word sit at the runner's uncontended rate
+    *and* T1 is measured waiting on that role. A full instruction FIFO behind a busy unit is not this hypothesis.
+  - *Kills it:* the meter showing backpressure, not feed; or under 3% of the chunk's products once built.
+  - *K0 (2026-11-26, runs `1795707431` etc.):* **the feed binds.** With the gathers skipped T0 pushes ~15 words a K-tile
+    pair (H1 HiFi2; ~11 LoFi) at 5.5-5.9 cycles a word, unchanged by fidelity, T2 ~11 at 7.7-9.4, each ~90% of the
+    pipe. Next: the census of those words (plan K2).
+  - *Killed (2026-11-26, K2):* the census put T0's words in the reload (~9.8 of 14.7 a pair) and T2's in its packs'
+    replayed loops (5.0 of 10.4). The pack's loops under the `MOP` cut T2's words 38% and moved nothing where the
+    block held (0 to -8%); with the reload skipped T0 waits and T2 runs at the packer's pace. The words were symptoms:
+    the reload and the FP32 packs a chunk bind (H19). failed-approaches.
+- **H21 Retiring a job, not a batch** (opened 2026-11-26; plan K3).
+  - *Claim:* the three roles' lockstep `retire_batch` and the per-batch coprocessor drain cost a measurable share of a
+    batch (~24 us a batch at H1's `[8,4,9]`, derived, not measured).
+  - *Prediction:* none until K0 prices the spin and the drain; built only at >= 3%, and only after H19, which makes a
+    job's configuration batch-invariant.
+  - *Kills it:* the spin and drain under 3% of a batch at the ceiling.
+  - *K0 (2026-11-26):* the spin 2-4% of the pipe (T1's), drains ~1%: at its line; not built, priced again after H20.
 
 ---
 

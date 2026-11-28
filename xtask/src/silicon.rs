@@ -384,9 +384,6 @@ pub const SMOKE: &[&str] = &[
     // F5: `Dst` subblocks under half-sync (the default product kernel) are the one-tile kernel
     // bit for bit, every format and model shape; clearing both halves or overlapping them fails.
     "step246_dst_subblocks::",
-    // F4a.1: kept barriers lowered to per-edge credits (opt-in); sparse ops and a SmolLM2-135M
-    // decode replay bit for bit, a dropped edge and an unbalanced credit refused.
-    "step265_edge_credits::",
     // Roadmap 2b, Phase C1: weights laid by column (the default for stored weights); one-row
     // products read by column and blocks a tile at a time, bit for bit against interleaved,
     // eager and replayed; the weight holds what was stored; its channels rotated give other bits.
@@ -400,6 +397,9 @@ pub const SMOKE: &[&str] = &[
     "step271_wide_expand::",
     "step167_smollm2::smollm2_in_f32",
     "step168_smollm2_mixed_precision::",
+    // Batched decode: a batch of sequences decoded together, each bit for bit its own batch-1 run
+    // (roadmap W3, `docs/plans/batched-decode.md` P1).
+    "step277_batched_decode::",
     // ADR 0006, roadmap W1: the performance contract's model gate on its first two prompts
     // (the 1.7B traced under each contract, teacher-forced against HuggingFace).
     "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke",

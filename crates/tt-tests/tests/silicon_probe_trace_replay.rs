@@ -340,6 +340,7 @@ fn account(
             | Event::BatchBase { .. }
             | Event::BatchTable { .. }
             | Event::BatchTime
+            | Event::BatchTotal { .. }
             | Event::BatchRepeat
             | Event::NcRecord { .. }
             | Event::NcLost { .. }

@@ -334,7 +334,7 @@ They run in this order; W1-W4 can overlap.
 
 ### W3. Batched decode
 
-- **What:** promote [batched-decode.md](../proposals/batched-decode.md) to a plan:
+- **What** (the plan: [batched-decode.md](batched-decode.md), promoted 2026-11-19):
   - sequences as the rows of a tile row (batches of 8/16/32);
   - a paged position-major KV cache;
   - per-sequence attention items;

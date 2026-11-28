@@ -181,7 +181,9 @@ pub fn push(
     // token, and every chunk of theirs has a writer prefix, empty or not (module doc).
     let mut senders = vec![false; units];
     let mut totals = vec![[0u32; WORDS]; units];
-    let max = tt_isa::noc::niu::MAX_REQUEST_BYTES;
+    // A strip a rectangle in one entry (NC issues its 16 KiB requests back to back): an entry
+    // a request cost NC ~0.47 us each (`silicon-operating-notes.md`, 2026-11-26).
+    let max = dm::MCAST_LEN_MAX;
     for (operand, holder_of) in [
         (Operand::A, &shared.holder_of),
         (Operand::B, &shared.b_holder_of),

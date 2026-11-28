@@ -475,8 +475,10 @@ fn credit(me: (u8, u8), at: (u8, u8), addr: u32, value: u32) -> Result<(), u32> 
     Ok(())
 }
 
-/// [`op::WRITE_L1_MCAST`], NC's: once its earlier writes have landed, one multicast of `len` bytes
-/// at `from` to `to` in every tile of `start..=end` through NoC #1, then its acknowledgements
+/// [`op::WRITE_L1_MCAST`], NC's: once its earlier writes have landed, the multicast of `len` bytes
+/// at `from` to `to` in every tile of `start..=end` through NoC #1, as requests of at most
+/// `MAX_REQUEST_BYTES` issued back to back (`dm::MCAST_LEN_MAX` an entry: a strip's whole range is
+/// decoded and checked once, not a request at a time), then their acknowledgements
 /// counted on that NIU's write-ack counter, which nothing else then moves (B never writes through
 /// NoC #1). Refused through NoC #0, whose counter B's barrier release moves, and for a rectangle
 /// holding this tile. One of a run ([`dm::MCAST_RUN_ACKS`]) adds its acknowledgements to the run's
@@ -504,16 +506,32 @@ fn multicast_l1(
     if (start.0..=end.0).contains(&me.0) && (start.1..=end.1).contains(&me.1) {
         return Err(dm::error::RANGE);
     }
-    let regs = registers_to(from, to, len, corners_hi(start, end, Niu::Noc1), w.me1, MCAST_TXN)
-        .map_err(|_| dm::error::ALIGNMENT)?;
+    let hi = corners_hi(start, end, Niu::Noc1);
+    let max = tt_isa::noc::niu::MAX_REQUEST_BYTES;
+    // Every request's registers are checked before the first goes out, so a refusal leaves
+    // nothing half sent.
+    let mut off = 0;
+    while off < len {
+        let piece = (len - off).min(max);
+        registers_to(from + off, to + off, piece, hi, w.me1, MCAST_TXN)
+            .map_err(|_| dm::error::ALIGNMENT)?;
+        off += piece;
+    }
     let acks = (end.0 - start.0 + 1) as u32 * (end.1 - start.1 + 1) as u32;
     let r = mcast_run();
     if r.acks == 0 {
         noc::wait(TXN);
         r.before = noc::wr_acks_on(Niu::Noc1);
     }
-    noc::issue_multicast_on(Niu::Noc1, &regs);
-    r.acks += acks;
+    let mut off = 0;
+    while off < len {
+        let piece = (len - off).min(max);
+        if let Ok(regs) = registers_to(from + off, to + off, piece, hi, w.me1, MCAST_TXN) {
+            noc::issue_multicast_on(Niu::Noc1, &regs);
+            r.acks += acks;
+        }
+        off += piece;
+    }
     if !run {
         settle_multicasts();
     }
@@ -560,7 +578,12 @@ struct PlannedReads {
     usable: u32,
     txn: TxnId,
     plan: dm::ReadPlan,
+    /// The plan's endpoints looked up once a chip and ID ([`read_table`]).
+    table: dm::ReadTable,
     batch: Option<noc::ReadBatch>,
+    /// What a `profile` image's gather probe skips (`dm::PROBE_GATHER`): only there.
+    #[cfg(feature = "profile")]
+    probe: u32,
 }
 
 impl PlannedReads {
@@ -585,6 +608,75 @@ impl PlannedReads {
     }
 }
 
+#[cfg(feature = "profile")]
+impl PlannedReads {
+    /// A tile read under the gather probe (`dm::PROBE_GATHER`, a `profile` image's): its request
+    /// made without the checks, or made and not issued, or neither. Out of line, so the probe
+    /// moves nothing in the path it measures.
+    #[cold]
+    #[inline(never)]
+    fn probed(&mut self, channel: u32, port: u32, offset: u32, to: u32, len: u32) -> Result<(), u32> {
+        use dm::probe_gather::{SKIP_CHECKS, SKIP_ISSUE, SKIP_REQUEST};
+        if self.probe & SKIP_REQUEST != 0 {
+            return Ok(());
+        }
+        let r = if self.probe & SKIP_CHECKS != 0 {
+            self.plan.read_unchecked(channel, port, offset, to, len)
+        } else {
+            self.plan.read(channel, port, offset, to, len)?
+        };
+        match r {
+            Some(r) if self.probe & SKIP_ISSUE == 0 => self.issue(r),
+            Some(_) => {}
+            None => return Err(dm::error::RANGE),
+        }
+        Ok(())
+    }
+}
+
+/// The read table for `usable`, `me` and `txn` ([`dm::ReadPlan::table`]): made once and kept
+/// while they hold (one chip's usable channels; B's few read IDs), so a record does not look its
+/// endpoints up again.
+fn read_table(usable: u32, me: (u8, u8), txn: TxnId) -> dm::ReadTable {
+    static mut TABLE: Option<(u32, (u8, u8), usize, dm::ReadTable)> = None;
+    // SAFETY: B's own single-threaded state.
+    let cached = unsafe { &mut *core::ptr::addr_of_mut!(TABLE) };
+    match cached {
+        Some((u, m, t, table)) if *u == usable && *m == me && *t == txn.index() => *table,
+        _ => {
+            let table = dm::ReadPlan::new(usable, me, txn).table();
+            *cached = Some((usable, me, txn.index(), table));
+            table
+        }
+    }
+}
+
+/// A gather row's whole tiles ([`record::Sink::row`]) as RISCV B reads them: one small function,
+/// its state in registers, each tile's request made from the read table and issued, the read
+/// path chosen once. The same reads in the same order, refused where the per-tile path refuses.
+#[inline(never)]
+fn planned_row(
+    sink: &mut PlannedReads,
+    cursor: &mut record::Cursor<'_>,
+    count: u32,
+    port0: u32,
+    to: u32,
+    len: u32,
+) -> Result<(), u32> {
+    const PORTS: u32 = tt_isa::dram::PORTS as u32;
+    let mut port = port0 % PORTS;
+    for k in 0..count {
+        let (ch, off) = cursor.next_with_slot(len as u64)?;
+        let at = to + k * len;
+        match sink.table.read(ch, port, off, at, len)? {
+            Some(r) => sink.issue(r),
+            None => record::Sink::entry(sink, [op::READ, ch, port, off, at, len, 0, 0])?,
+        }
+        port = if port + 1 == PORTS { 0 } else { port + 1 };
+    }
+    Ok(())
+}
+
 impl record::Sink for PlannedReads {
     /// Out of line: every one of a record's entries but a gather's tile reads comes here, from
     /// some thirty places in the expansion, which inlined copies of it grew by ~5 KiB -- moving
@@ -606,7 +698,11 @@ impl record::Sink for PlannedReads {
 
     #[inline(always)]
     fn read(&mut self, channel: u32, port: u32, offset: u32, to: u32, len: u32) -> Result<(), u32> {
-        match self.plan.read(channel, port, offset, to, len)? {
+        #[cfg(feature = "profile")]
+        if self.probe != 0 {
+            return self.probed(channel, port, offset, to, len);
+        }
+        match self.table.read(channel, port, offset, to, len)? {
             Some(r) => {
                 self.issue(r);
                 Ok(())
@@ -615,6 +711,29 @@ impl record::Sink for PlannedReads {
         }
     }
 
+    #[inline(always)]
+    fn row(
+        &mut self,
+        cursor: &mut record::Cursor<'_>,
+        count: u32,
+        port0: u32,
+        to: u32,
+        len: u32,
+    ) -> Result<(), u32> {
+        // The gather probe takes the tiles one at a time, as before the row's own path.
+        #[cfg(feature = "profile")]
+        if self.probe != 0 {
+            const PORTS: u32 = tt_isa::dram::PORTS as u32;
+            let mut port = port0 % PORTS;
+            for k in 0..count {
+                let (ch, off) = cursor.next_with_slot(len as u64)?;
+                record::Sink::read(self, ch, port, off, to + k * len, len)?;
+                port = if port + 1 == PORTS { 0 } else { port + 1 };
+            }
+            return Ok(());
+        }
+        planned_row(self, cursor, count, port0, to, len)
+    }
 }
 
 /// One GDDR read request on NoC #0 under `txn`, made and checked already ([`dm::ReadPlan`]):
@@ -878,7 +997,8 @@ fn await_roles(generation: u32) -> Result<(), u32> {
 
 /// After a stamped `ROLES_DONE`: T0's and T2's batch tables (`mailbox::BATCH_TIMES`), if the
 /// kernel was a streamed run that kept them (`mailbox::trace_word::BATCHES`), copied into B's
-/// batch log (`dm::BATCH_LOG`) as one record, and one `BATCH_BASE` stamp naming it; then the
+/// batch log (`dm::BATCH_LOG`) as one record with the three roles' run totals after them
+/// (`mailbox::ROLE_TOTAL_WORDS` each), and one `BATCH_BASE` stamp naming it; then the
 /// tables' counts cleared, so a table is logged once. The roles wrote them before acknowledging,
 /// which [`await_roles`] read through a fence. Only the base goes through the timestamper: a burst
 /// of stamps there came out repeated and lost (`mailbox::trace::BATCH_BASE`). Cold: only the
@@ -886,7 +1006,7 @@ fn await_roles(generation: u32) -> Result<(), u32> {
 #[cold]
 #[inline(never)]
 fn stamp_batches() {
-    use tt_isa::mailbox::{trace as ev, BATCH_TIMES_MAX, BATCH_TIME_WORDS};
+    use tt_isa::mailbox::{trace as ev, BATCH_TIMES_MAX, BATCH_TIME_WORDS, ROLE_TOTAL_WORDS};
     let (t0, t2) = (Mailbox::of(0), Mailbox::of(2));
     publish();
     let (n0, n2) = (rd(t0.batch_count()), rd(t2.batch_count()));
@@ -904,7 +1024,7 @@ fn stamp_batches() {
     // The host zeroes the used count when it reads the log; this core's reads of it go through a
     // fence (above), past whatever its L0 cache held.
     let used = rd(dm::BATCH_LOG);
-    let words = 1 + 2 * BATCH_TIME_WORDS * n;
+    let words = 1 + 2 * BATCH_TIME_WORDS * n + 3 * ROLE_TOTAL_WORDS;
     if 1 + used + words > dm::BATCH_LOG_WORDS {
         trace(true, ev::BATCH_BASE, ev::BATCH_LOG_FULL);
     } else {
@@ -917,6 +1037,13 @@ fn stamp_batches() {
                     wr(at, rd(mb.batch_time(batch, k)));
                     at += 4;
                 }
+            }
+        }
+        for t in 0..3 {
+            let mb = Mailbox::of(t);
+            for k in 0..ROLE_TOTAL_WORDS {
+                wr(at, rd(mb.role_total(k)));
+                at += 4;
             }
         }
         wr(dm::BATCH_LOG, used + words);
@@ -1910,6 +2037,11 @@ fn pair_call(
     _capacity: u16,
     generation_base: u32,
 ) -> Result<(), u32> {
+    use tt_isa::mailbox::trace as ev;
+    // The pair's start, stamped as `PAIR_START`; a start that fails leaves its stamp open, which
+    // the host drops with the op. Without `STAMPS` nothing is read for it.
+    let stamped = STAMPS && stamps_waits();
+    trace(stamped, ev::ENTRY_BEGIN, dm::trace_mode::PAIR_START);
     let sequence = begin_pair()?;
     let peer = dm::Mover::NC;
     wr(peer.at(dm::OP), op::CALL);
@@ -1919,6 +2051,7 @@ fn pair_call(
     publish();
     wr(peer.at(dm::SEQ), sequence);
     publish();
+    trace(stamped, ev::ENTRY_END, dm::trace_mode::PAIR_START);
     let result = call(
         me,
         usable,
@@ -1930,7 +2063,10 @@ fn pair_call(
     );
     // The next pair's first reader chunk, read while B waits for this one's writer.
     if result.is_ok() {
+        let stamped = STAMPS && stamps_waits();
+        trace(stamped, ev::ENTRY_BEGIN, dm::trace_mode::READ_AHEAD);
         fetch_ahead(me, usable, Some(reader[1]));
+        trace(stamped, ev::ENTRY_END, dm::trace_mode::READ_AHEAD);
     }
     finish_pair(sequence, result)
 }
@@ -2139,7 +2275,10 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
             usable,
             txn: read_txn(),
             plan: dm::ReadPlan::new(usable, me, read_txn()),
+            table: read_table(usable, me, read_txn()),
             batch: None,
+            #[cfg(feature = "profile")]
+            probe: dm::probe_gather::modes(rd(M.at(dm::PROBE_GATHER))),
         };
         let result = record::expand_reads_into(&rec[..n], |at| rd(at.into()), &mut sink);
         sink.end();
@@ -2295,6 +2434,7 @@ fn call_chunks(
         trace(stamped, ev::ENTRY_END, dm::trace_mode::FETCH);
         // The chunk is in L1, written by the NoC past the L0 cache.
         publish();
+        trace(stamped, ev::ENTRY_BEGIN, dm::trace_mode::PATCH);
         let mut i = 0u32;
         while i < n {
             let a = chunk + i as u64 * dm::ENTRY_BYTES;
@@ -2314,11 +2454,14 @@ fn call_chunks(
             return Err(dm::error::LENGTH);
         }
         publish();
+        trace(stamped, ev::ENTRY_END, dm::trace_mode::PATCH);
         // An outer chunk: its first pair's first reader chunk read ahead now.
         let outer = !IS_NC && !unsafe { PAIR_ACTIVE };
         if outer {
             unsafe { OUTER = Some((chunk, n)) };
+            trace(stamped, ev::ENTRY_BEGIN, dm::trace_mode::READ_AHEAD);
             fetch_ahead(me, usable, None);
+            trace(stamped, ev::ENTRY_END, dm::trace_mode::READ_AHEAD);
         }
         let previous = unsafe { CALL_BASE };
         unsafe {
