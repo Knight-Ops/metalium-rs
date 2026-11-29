@@ -987,17 +987,15 @@ impl<N: NocId> DataMover<N> {
 
     /// Read how far the queue has got, forgetting the lists that finished;
     /// a failed list is reported, with its number.
+    ///
+    /// `QUEUE_DONE` first, and the error word only while a list is left: the mover counts a list
+    /// done only once it has succeeded, and stops at one that fails, so a queue done through its
+    /// last list has nothing to report. One uncached read a unit for a drained queue, where it was
+    /// two (and three more in [`DataMover::wait_for`]): a sync is a read a unit
+    /// (`docs/plans/replay-start.md` on `w9-replay-start`, "The sync").
     pub fn refresh<T: Transport>(&mut self, d: &mut Device<T>, w: &Window) -> Result<u32> {
         if self.in_flight.is_empty() {
             return Ok(self.head);
-        }
-        let error = d.read32(w, self.tile, self.mover.at(dm::QUEUE_ERROR))?;
-        if error != dm::error::NONE {
-            let at = d.read32(w, self.tile, self.mover.at(dm::QUEUE_ERROR_AT))?;
-            return Err(DmError::Queued {
-                list: at,
-                code: error,
-            });
         }
         let done = d.read32(w, self.tile, self.mover.at(dm::QUEUE_DONE))?;
         while let Some(&(number, _, _)) = self.in_flight.front() {
@@ -1005,6 +1003,16 @@ impl<N: NocId> DataMover<N> {
                 self.in_flight.pop_front();
             } else {
                 break;
+            }
+        }
+        if !self.in_flight.is_empty() {
+            let error = d.read32(w, self.tile, self.mover.at(dm::QUEUE_ERROR))?;
+            if error != dm::error::NONE {
+                let at = d.read32(w, self.tile, self.mover.at(dm::QUEUE_ERROR_AT))?;
+                return Err(DmError::Queued {
+                    list: at,
+                    code: error,
+                });
             }
         }
         Ok(done)
@@ -1020,7 +1028,12 @@ impl<N: NocId> DataMover<N> {
         number: u32,
     ) -> Result<()> {
         let simulated = d.transport().is_simulated();
-        let (mut last, mut since, mut ticks) = (self.refresh(d, w)?, Instant::now(), 0u64);
+        let first = self.refresh(d, w)?;
+        // Done already, as a sync finds most queues: no more reads.
+        if (first.wrapping_sub(number) as i32) >= 0 {
+            return Ok(());
+        }
+        let (mut last, mut since, mut ticks) = (first, Instant::now(), 0u64);
         let mut trace_progress = d.read32(w, self.tile, self.mover.at(dm::TRACE_PROGRESS))?;
         loop {
             let done = self.refresh(d, w)?;
