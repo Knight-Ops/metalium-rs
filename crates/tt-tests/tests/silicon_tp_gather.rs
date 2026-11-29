@@ -14,7 +14,10 @@ use tt_device::tlb::WindowKind;
 use tt_kernels::mesh::Mesh;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::Elem;
-use tt_tests::tp::{a_traced_chain_of_gathers_replays, split_gathered_is_the_whole_product, Split};
+use tt_tests::tp::{
+    a_traced_chain_of_gathers_replays, a_traced_chain_of_gathers_replays_lagged,
+    split_gathered_is_the_whole_product, Split,
+};
 use tt_ttsim::fork_scope;
 
 fn with_mesh(f: impl FnOnce(&mut Mesh<tt_kmd::Kmd>)) {
@@ -79,6 +82,29 @@ fn a_traced_chain_of_gathers_into_views_replays() {
                     out,
                 },
             );
+        }
+    });
+}
+
+/// The chain with each card in turn held back before each replay (a long product on it): the
+/// exchange's barriers kept (`tt_kernels::barriers`; run `1795981347` failed without them).
+#[test]
+fn a_traced_chain_with_a_card_behind_replays() {
+    with_mesh(|mesh| {
+        for lag in [0usize, 1] {
+            for (packed, out) in [(false, Elem::F32), (true, Elem::BF16)] {
+                a_traced_chain_of_gathers_replays_lagged(
+                    mesh,
+                    Split {
+                        m: 1,
+                        k: 2048,
+                        n: 2048,
+                        packed,
+                        out,
+                    },
+                    Some(lag),
+                );
+            }
         }
     });
 }

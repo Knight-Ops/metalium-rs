@@ -307,6 +307,18 @@ pub fn a_traced_chain_of_gathers_replays<T: Transport>(mesh: &mut Mesh<T>, sp: S
 where
     Session<T>: Send,
 {
+    a_traced_chain_of_gathers_replays_lagged(mesh, sp, None)
+}
+
+/// [`a_traced_chain_of_gathers_replays`] with card `lag` (if any) given a long product to run
+/// before each replay, so the other card's replay runs ahead of it by that product's time.
+pub fn a_traced_chain_of_gathers_replays_lagged<T: Transport>(
+    mesh: &mut Mesh<T>,
+    sp: Split,
+    lag: Option<usize>,
+) where
+    Session<T>: Send,
+{
     const LAYERS: usize = 3;
     assert_eq!(sp.k, sp.n, "a chain's products are square");
     let Split { m, k, n, .. } = sp;
@@ -390,14 +402,44 @@ where
         for c in 0..2 {
             mesh.card(c).write(&xf[c], &x).unwrap();
         }
+        let delay = lag.map(|c| {
+            let s = mesh.card(c);
+            let a = s.upload(&fractions(7, 64 * 1024), 64, 1024).unwrap();
+            let b = s.upload(&fractions(8, 1024 * 256), 1024, 256).unwrap();
+            let p = s
+                .matmul_dram(&a, false, &b, false, ROUTE, Fidelity::HiFi4, BUDGET)
+                .unwrap();
+            (c, [a, b, p])
+        });
         mesh.replay(&trace).unwrap();
         mesh.sync().unwrap();
+        if let Some((c, ts)) = delay {
+            for t in ts {
+                mesh.card(c).free(t).unwrap();
+            }
+        }
+        let mut failures = Vec::new();
         for l in 0..LAYERS {
             for c in 0..2 {
                 let got = read(mesh.card(c), &gathers[l].whole[c]);
-                assert_eq!(got, want[l], "{what}, round {round}, layer {l}, card {c}");
+                let wrong: Vec<usize> = (0..got.len()).filter(|&i| got[i] != want[l][i]).collect();
+                if wrong.is_empty() {
+                    continue;
+                }
+                failures.push(format!(
+                    "{what}, round {round}, layer {l}, card {c}: {} of {} datums differ, in \
+                     tile columns {:?}",
+                    wrong.len(),
+                    got.len(),
+                    {
+                        let mut t: Vec<usize> = wrong.iter().map(|i| i % n / 32).collect();
+                        t.dedup();
+                        t
+                    }
+                ));
             }
         }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
     mesh.release(trace).unwrap();
 }

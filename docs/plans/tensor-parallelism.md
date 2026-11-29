@@ -256,7 +256,26 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
      (cards 0 and 1, every tile): `o`-sized `[1, 2048] @ [2048, 2048]`, `[1, 2048] @ [2048, 8192]` and `[32, 512] @
      [512, 320]`, each with F32 operands, BF16 `A` + BFP8 `B`, and BF16 `A` + BFP8 `B` + **BF16 result** (the
      performance contract; ttsim cannot pack BF16); the traced chain at `[1, 2048]`, F32 and the performance contract.
-     **Silicon pending.**
+     **Silicon (`61279f3`, cards 0 and 1, coordinator):** `step299_column_views` 4 of 4 on card 0 (the BF16 results
+     too); `split_products_gathered_into_views_are_the_whole_product` passed (every shape and form);
+     **`a_traced_chain_of_gathers_into_views_replays` failed (run `1795981347`)**: the second replay's layer 1 on
+     card 0 wholly wrong, layer 0 right.
+   - [x] **Found and fixed (2026-11-29): the capture's barrier pruning dropped the exchange's barriers.**
+     `tt_kernels::barriers` (decode-small-ops S5) reads each captured op's moves to keep only the barriers data
+     needs; it read the exchange op (`CREDIT` of `BELL`, `WAIT_CREDIT` / `CREDIT` of `ARRIVED`, unit 0) as touching
+     unit 0's own L1 alone, so in a replay the barrier before it (the bell rang before the product's other units had
+     written what the E1 sends) and after it (the next op read the gathered row before it had come) were gone. The
+     capture's own run keeps every barrier, which is why eager gates, the capture and luckier replays passed. ttsim
+     reproduces it on 12 tiles a card (a product's units leave some out): both cards' received halves stale in the
+     tiles of four channels, from the second replay. **Fix:** a `CREDIT` or `WAIT_CREDIT` of the mesh's bell or
+     arrival word is a dependency on every unit both ways (`barriers::crosses_cards`). Gates:
+     `step291::a_traced_chain_of_gathers_keeps_its_barriers_with_a_card_behind` (12 tiles; in step, and each card
+     held back by a long product before each replay; **negative control** `barriers::probe_mesh_words_local` (the
+     old classification) fails it) and the unit test `a_mesh_exchange_keeps_the_barriers_on_both_sides`; step291
+     15 of 15, step235 (pruning) 3 of 3, step299 4 of 4. Silicon twin adds
+     `silicon_tp_gather::a_traced_chain_with_a_card_behind_replays`. **Every traced mesh exchange was exposed,
+     the data-parallel lane's included** (its traces' replays may have read gradients before they came); they get
+     the fix from `tt-kernels/src/barriers.rs` alone.
   - **A rule for step 3, found building step 2: an exchange's tensors outlive the next exchange.** A card passes
     exchange `i` once the other card's half has arrived, not once its own send has been read, and the other card
     sends exchange `i + 1` once it passed `i`, possibly while this card's consumers of exchange `i`'s destination

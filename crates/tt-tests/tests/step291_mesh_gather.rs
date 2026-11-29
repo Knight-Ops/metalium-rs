@@ -39,6 +39,10 @@ const TILES: usize = 4;
 type S<'a> = Session<LibTtsim<'a>>;
 
 fn with_mesh(f: impl FnOnce(&mut Mesh<LibTtsim<'_>>)) {
+    with_mesh_on(TILES, f)
+}
+
+fn with_mesh_on(tiles: usize, f: impl FnOnce(&mut Mesh<LibTtsim<'_>>)) {
     if let Err(e) = fork_scope(|| {
         let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
         let sessions: Vec<S<'_>> = sim
@@ -49,7 +53,7 @@ fn with_mesh(f: impl FnOnce(&mut Mesh<LibTtsim<'_>>)) {
                 let mut s = Session::open(
                     dev,
                     tt_firmware_images::ROLES,
-                    TileChoice::Count(TILES),
+                    TileChoice::Count(tiles),
                     |_, _| Ok(None),
                 )
                 .unwrap();
@@ -748,4 +752,43 @@ fn a_traced_chain_of_gathers_into_views_replays() {
             );
         }
     });
+}
+
+/// The traced chain on more units a card (12: a product's units then leave some out, so the
+/// capture's barrier pruning has barriers to drop), each card in turn running behind the other (a
+/// long product on it before each replay), and in step. Silicon's twin failed at its second replay
+/// (`silicon_tp_gather`, run `1795981347`): the barrier analysis (`tt_kernels::barriers`) read the
+/// exchange op as touching unit 0's L1 alone and pruned the barriers on both sides of it, so the
+/// bell rang before the product's other units had written what it sends, and the next product
+/// read the gathered row before it had come. The mesh's bell and arrival words now order against
+/// every unit.
+///
+/// **Negative control:** with those words analysed as unit-local again
+/// (`barriers::probe_mesh_words_local`), the second replay's gathered rows differ.
+#[test]
+fn a_traced_chain_of_gathers_keeps_its_barriers_with_a_card_behind() {
+    use tt_kernels::tensor::Elem;
+    use tt_tests::tp::{a_traced_chain_of_gathers_replays_lagged, Split};
+    let sp = Split {
+        m: 1,
+        k: 1024,
+        n: 1024,
+        packed: false,
+        out: Elem::F32,
+    };
+    for lag in [None, Some(0), Some(1)] {
+        with_mesh_on(12, |mesh| {
+            a_traced_chain_of_gathers_replays_lagged(mesh, sp, lag);
+        });
+    }
+    let unordered = std::panic::catch_unwind(|| {
+        with_mesh_on(12, |mesh| {
+            tt_kernels::barriers::probe_mesh_words_local(true);
+            a_traced_chain_of_gathers_replays_lagged(mesh, sp, None);
+        })
+    });
+    assert!(
+        unordered.is_err(),
+        "the exchange's barriers pruned, and the chain still matched: the gate cannot see it"
+    );
 }
