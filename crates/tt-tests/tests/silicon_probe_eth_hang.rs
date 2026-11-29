@@ -20,13 +20,13 @@
 //! * `e0_noc_activity`: no traffic; every Ethernet tile's NIU sampled for a
 //!   second with E1 parked, then idle in its loop. Counters that move are
 //!   another core's -- E0's base firmware -- on the NIU E1 uses.
-//! * `one_link`: one lane (stage 1 passed this).
+//! * `one_link_noc0` (and `_noc1`): one lane (stage 1 passed this).
 //! * `two_links_no_noc`: two lanes from staging to landing buffers: the links
 //!   and E1s only, no NoC request for data.
 //! * `two_links_own_tiles`: two lanes, each its own Tensix tiles.
-//! * `two_links_shared_tiles`: two lanes into the same two tiles (the
+//! * `two_links_shared_tiles_noc0` (and `_noc1`): two lanes into the same two tiles (the
 //!   striped run that hung).
-//! * `exchange_tensix_bells` / `exchange_local_bells`: the two-card exchange
+//! * `exchange_tensix_bells_noc0` (and `_noc1`) / `exchange_local_bells`: the two-card exchange
 //!   with its doorbells Tensix credit words read over the NoC and added to by
 //!   NoC atomics (the runs that lost an addition), against each sender's own
 //!   doorbell added to by the other link's E1 (`Signal::Ethernet`).
@@ -319,7 +319,7 @@ fn run_on(niu: Niu, f: impl Fn(&mut Pair<'_>) -> Vec<(Link, Ends)>, what: &str) 
 
 #[test]
 #[ignore = "probe"]
-fn one_link() {
+fn one_link_noc0() {
     run(
         |p| {
             let (ta, tb) = (tile(p.a, 3, 4), tile(p.b, 4, 4));
@@ -370,7 +370,7 @@ fn two_links_own_tiles() {
 
 #[test]
 #[ignore = "probe"]
-fn two_links_shared_tiles() {
+fn two_links_shared_tiles_noc0() {
     run(
         |p| {
             let (ta, tb) = (tile(p.a, 3, 4), tile(p.b, 4, 4));
@@ -596,7 +596,7 @@ fn exchange(p: &mut Pair<'_>, tensix_bells: bool) {
 
 #[test]
 #[ignore = "probe"]
-fn exchange_tensix_bells() {
+fn exchange_tensix_bells_noc0() {
     pair(|p| exchange(p, true));
 }
 
@@ -606,7 +606,7 @@ fn exchange_local_bells() {
     pair(|p| exchange(p, false));
 }
 
-/// [`two_links_shared_tiles`] with every E1 on NoC #1 (H1's decisive test:
+/// [`two_links_shared_tiles_noc0`] with every E1 on NoC #1 (H1's decisive test:
 /// nothing on base firmware's NoC #0).
 #[test]
 #[ignore = "probe"]
@@ -631,14 +631,14 @@ fn two_links_shared_tiles_noc1() {
     );
 }
 
-/// [`exchange_tensix_bells`] with every E1 on NoC #1.
+/// [`exchange_tensix_bells_noc0`] with every E1 on NoC #1.
 #[test]
 #[ignore = "probe"]
 fn exchange_tensix_bells_noc1() {
     pair_on(Niu::Noc1, |p| exchange(p, true));
 }
 
-/// [`one_link`] with both E1s on NoC #1: the first thing to run with E1 off
+/// [`one_link_noc0`] with both E1s on NoC #1: the first thing to run with E1 off
 /// NoC #0 on silicon (Tensix reads and writes, local doorbells, no atomics).
 #[test]
 #[ignore = "probe"]

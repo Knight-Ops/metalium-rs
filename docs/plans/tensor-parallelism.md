@@ -346,7 +346,7 @@ coexists with it the way tt-metal does.
 three fresh starts a process, `--device all` two processes, repeated):
 1. `e0_noc_activity`: no traffic; both NIUs of every link tile sampled for 3 s, E1 parked then idle. Counters or
    initiator-0 requests that move on NoC #0 are base firmware's; NoC #1 should not move.
-2. NoC #0, the failure reproduced with every wait bounded: `two_links_shared_tiles`, `exchange_tensix_bells` -- a stall
+2. NoC #0, the failure reproduced with every wait bounded: `two_links_shared_tiles_noc0`, `exchange_tensix_bells_noc0` -- a stall
    now names its wait (`error`, `PHASE`, the NIUs, the link).
 3. NoC #1, the same sequences: `one_link_noc1` first (sanity), then `two_links_shared_tiles_noc1`,
    `exchange_tensix_bells_noc1`, many processes over. **H1 predicts no stall and no anomaly.**
@@ -383,7 +383,11 @@ KiB) and sixteen (64 KiB).
 With a row's face rows (~2 KiB) instead of whole tiles, and the doorbell in E1's own L1 (a mover `CREDIT` to an
 Ethernet coordinate), lower. The decomposition says which parts are real.
 
-**The levers, in the review's order** (after the hang; [review §5 "Speed gaps"](../learnings/tt-metal-ethernet-review.md)):
+**The levers, in the review's order** (after the hang; [review §5 "Speed gaps"](../learnings/tt-metal-ethernet-review.md)).
+S1 and S3 are not built until [zero-copy.md](../proposals/zero-copy.md) lands (owner, 2026-11-29): one general
+zero-copy mechanism -- a producer writes once into consumer-owned slots, credits for flow control, persistent buffers,
+no staging -- extending today's channels and credits, of which E1's slots will be one case. `exchange_many` is the one
+S1 piece built ahead, for the data-parallel lane.
 - **S1, card-side orchestration:** persistent destination tensors (`Mesh::exchange_into`, built), semaphore waits in
   place of barriers, the exchange folded into its producer and consumer ops rather than an op of its own; and
   **several tensors in one exchange** (`Mesh::exchange_many` / `exchange_many_into`, built 2026-11-29 for the
