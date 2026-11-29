@@ -435,6 +435,14 @@ Ethernet coordinate), lower. The decomposition says which parts are real.
   unissued half until the list's deadline. `Mesh` now issues both cards before either syncs (`Session::defer_sync`,
   `finish_deferred`). Gate `an_exchange_between_unbatched_sessions_issues_both_halves_first` (batching off is the
   same sync, and ttsim refuses the profile mode; fails with the deferral removed). Silicon: rerun `--profile`.
+- [x] **One kept thread, not a thread a replay** (`98f9547`, `mesh.rs` only, on `2fa2a06`): a spawned thread cost
+  ~0.07-0.1 ms a replay (`1795972743`: the mesh bench's issue 5.3 -> 104 us; the transformer's step 4.20 -> 4.41 ms;
+  MNIST 2.58 -> 2.44 ms, its issue 0.435 -> 0.318). Card 1's half of `Mesh::each_card` now runs on the mesh's own
+  worker, started on first use on silicon, fed through a channel; a guard waits for the job's end on every path out
+  (the scoped-thread pattern with a kept thread). Unit tests `mesh::worker` (both halves meet at a barrier on one kept
+  thread over 1,000 calls; a panic in either half raised after both end). **Predicted:** the mesh bench's issue back
+  to ~5-10 us; the transformer <= 4.20 ms; MNIST toward ~2.2 ms. The DP lane can route its per-card input writes and
+  output reads through `Mesh::each_card` too.
 - [x] **Both cards' replays issued at once** (`2fa2a06`, standalone on `aef418b`'s queue mode): the data-parallel
   lane's MNIST replay issue (0.435 ms at `f4aa420`) is each card's trace start, a few uncached writes a unit (~1.8 us,
   120 units a card), card 0's then card 1's on one thread, so card 1 started ~0.22 ms late. `Mesh::replay` now runs
@@ -501,7 +509,16 @@ pending).**
   page fixed, 2,304 KiB GDDR -> GDDR in 209.9 us (11.2 GB/s). `Mesh` on the ring (`1795971979`) lost to queue mode
   (7.17 / 11.68 against 3.12 / 7.70 us; its replay issue 0.7-1.1 ms; the `[1, 2048]` chain's descriptors did not
   fit), so **`Mesh` is back on queue mode** with its lists loaded once a trace (`aef418b`).
-- [ ] **The meter before any kill** (`silicon_bench_eth_ring::ring_meter`): per-page stamps at both ends (pickup,
+- [x] **The meter (`1795972756`): H-a refuted, the sender's loop is the bound.** No landing stall; trusting order
+  no faster; pickups ~0.5-0.8 us apart whatever the page size with the queue never busy: ~3 loop passes a page of
+  ~0.35 us (one fill a pass, data and record on separate passes, every configuration and descriptor word re-read
+  from L1 each pass, a fence a stamp). **Fixed:** tables cached while a side is idle (the host loads only then), each
+  page's descriptor read once into its slot's cache, every eligible fill a pass, up to four queue commands a pass,
+  stamps without a fence (step298 6 of 6; the early-refill mutation still fails the pull test). **Predicted:** 8 x 16
+  KiB 8.4 -> ~3.5-4.5 us (~30-37 GB/s), 16 x 8 KiB 14.2 -> ~4.5-5.5, 2,304 KiB GDDR pull 210 -> ~70-90 us; **push**
+  (`ring_push_throughput`, a Tensix NC writing the TX slots, E1 reading nothing: the zero-copy mode) ~40-45 GB/s,
+  2,304 KiB in ~55-65 us. The kill decision waits on both against ~30 GB/s.
+- [x] (superseded by the row above) **The meter before any kill** (`silicon_bench_eth_ring::ring_meter`): per-page stamps at both ends (pickup,
   reads done, data and record issued, ack seen; record seen, landed, written out, ack issued), the receiver's
   landing-watermark stalls and the sender's busy-queue passes, and the watermark against trusting the TX queue's
   order (a probe, bit for bit every run). Hypotheses, in order: (H-a) the watermark (`OUTSTANDING_WR_CNT` zero)

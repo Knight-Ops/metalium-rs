@@ -597,6 +597,19 @@ the time, so host-timed rows may be noisier (p10-p90 spreads were under 0.01 us)
     11.681 us (worse than queue mode's 3.12 / 7.70), folded 3.179 / 7.751, op alone 1.233, host issue 685 / 1,119 us
     a replay. **`Mesh` went back to queue mode**; the ring stays for its diagnosis (`ring_meter`: per-page stamps at
     both ends, the landing watermark's and TX queue's stall counts, and the watermark's A/B).
+  - **At `81facad`** (threads; the ring metered): `1795972743`, `traced_exchange_decomposed` passed, but a thread
+    spawned a replay **regressed** it: host issue 104.4 / 87.4 us a replay (5.3 / 5.4), exchange 3.80 / 8.30 us
+    (3.12 / 7.70), folded 3.64 / 8.33, op alone 1.52, wait 265.3 / 709.6. The data-parallel lane at `c5ba8ec`
+    (`2fa2a06`): MNIST `--ethernet` **2.44 ms** a step (2.58), issue 0.318 ms (0.435), write 0.172, wait 1.571;
+    transformer 4.41 ms (4.20), issue 0.131 (0.058): ~0.07-0.1 ms a spawned thread. Replaced by one kept thread
+    (`98f9547`). `1795972756`, `ring_meter`: **H-a refuted** -- no landing stall in any case, each page landed ~0.07
+    us after its record, and trusting the TX queue's order ran no faster (8.32 against 8.36 us, 9.15 against 9.18
+    GB/s), bit for bit. The sender's per-page stamps advance ~1.07 us a 16-KiB page and ~0.8 a 8-KiB one, pickups
+    ~0.5-0.8 us apart whatever the size, the queue never busy: **the sender's loop bound the pages**, ~3 passes a
+    page (one fill a pass, data and record on separate passes) of ~0.35 us each (every configuration and
+    descriptor word re-read from L1 a pass, a fence a stamp). Fixed (next row's commit): tables cached while a side
+    is idle, a page's descriptor read once into its slot's cache, every eligible fill a pass, up to four queue
+    commands a pass, stamps without a fence.
 
 - **What it means:** an exchange of a decode row's half (4-16 KiB) costs 2.5-3.0 us on the E1s, against the 15-us kill
   line and tt-metal's ~5-us all-gather. The doorbell read and the signal's atomic add ~1 us to a hop. The per-byte

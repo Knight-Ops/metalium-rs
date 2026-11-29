@@ -593,7 +593,7 @@ fn reached(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) >= 0
 }
 
-/// The ring's geometry, checked.
+/// The ring's geometry, checked: set by the host before E1 starts, read once.
 #[derive(Copy, Clone)]
 struct Geometry {
     depth: u32,
@@ -620,30 +620,50 @@ fn in_descriptors(at: u32, n: u32, size: u64) -> bool {
     at % 16 == 0 && at >= ring::DESCRIPTORS.start && end <= ring::DESCRIPTORS.end
 }
 
-/// An entry's words: first piece, pieces, len, signal word, signal address,
-/// the entry at `table` (`TX_ENTRY_AT` or `RX_ENTRY_AT`) for `page`. Its
-/// pieces are checked against `pieces_n` here, so a caller's loop over them
-/// stays in the region.
-fn ring_entry(table: u32, len: u32, base: u32, page: u32, pieces_n: u32) -> (u32, [u32; 5]) {
-    if len > ring::MAX_ENTRIES || !in_descriptors(table, len, ring::ENTRY_BYTES) {
+/// One side's tables, read while the side is idle (the host loads them only
+/// then: `Mover::load_ring`), so a page costs no read of them. `len` zero:
+/// the side is off.
+#[derive(Copy, Clone, Default)]
+struct Tables {
+    len: u32,
+    base: u32,
+    entries: u32,
+    pieces: u64,
+    pieces_n: u32,
+}
+
+/// A side's tables from its words, `LEN` first: the host writes it last.
+fn tables(len_at: u64, base_at: u64, entry_at: u64, piece_at: u64, piece_n: u64) -> Tables {
+    let len = rd(len_at);
+    if len == 0 {
+        return Tables::default();
+    }
+    let (entries, pieces, pieces_n) = (rd(entry_at), rd(piece_at), rd(piece_n));
+    if len > ring::MAX_ENTRIES
+        || !in_descriptors(entries, len, ring::ENTRY_BYTES)
+        || !in_descriptors(pieces, pieces_n, ring::PIECE_BYTES)
+    {
         fail(mover::error::RING);
     }
-    let i = page.wrapping_sub(base) % len;
-    let at = u64::from(table) + u64::from(i) * ring::ENTRY_BYTES;
+    Tables {
+        len,
+        base: rd(base_at),
+        entries,
+        pieces: u64::from(pieces),
+        pieces_n,
+    }
+}
+
+/// Page `page`'s entry: its index and `[first piece, pieces, len, signal
+/// word, signal address]`, its pieces checked inside the table.
+fn entry_of(t: &Tables, page: u32) -> (u32, [u32; 5]) {
+    let i = page.wrapping_sub(t.base) % t.len;
+    let at = u64::from(t.entries) + u64::from(i) * ring::ENTRY_BYTES;
     let w = [rd(at), rd(at + 4), rd(at + 8), rd(at + 12), rd(at + 16)];
-    if w[1] > ring::MAX_PAGE_PIECES || w[0].checked_add(w[1]).is_none_or(|e| e > pieces_n) {
+    if w[1] > ring::MAX_PAGE_PIECES || w[0].checked_add(w[1]).is_none_or(|e| e > t.pieces_n) {
         fail(mover::error::RING);
     }
     (i, w)
-}
-
-/// A side's pieces table, checked whole.
-fn piece_table(at: u64, n: u64) -> u64 {
-    let (a, k) = (rd(at), rd(n));
-    if !in_descriptors(a, k, ring::PIECE_BYTES) {
-        fail(mover::error::RING);
-    }
-    u64::from(a)
 }
 
 /// A page's or a piece's bytes in its slot: nonzero whole 16-byte units.
@@ -653,54 +673,94 @@ fn check_in_slot(off: u32, len: u32, slot: u32) {
     }
 }
 
-/// The sender's state: the next page to fill, to send, and the partner's
-/// pages written out (its acknowledgement), with a record owed.
+/// Note a step: the breadcrumb (no fence: the loop's top publishes), and the
+/// trace ring if the pass found tracing on.
+fn stamp(tracing: bool, event: u32, seq: u32) {
+    wr(queue::PHASE, event);
+    if tracing {
+        let n = rd(mover::TRACE_COUNT);
+        if n < mover::TRACE_EVENTS {
+            let at = mover::TRACE_RING + n as u64 * mover::TRACE_RECORD_BYTES;
+            wr(at, event);
+            wr(at + 4, seq);
+            wr(at + 8, cycles());
+            wr(at + 12, 0);
+            wr(mover::TRACE_COUNT, n + 1);
+        }
+    }
+}
+
+/// The sender's state: its tables and producer, the next page to fill, to
+/// send, the partner's pages written out (its acknowledgement), a record
+/// owed, the bytes of page `sent` already on the queue, and each slot's
+/// page as its fill read it (`[entry, len]`).
 struct Tx {
+    tables: Tables,
+    local_bell: bool,
+    freed: u32,
+    freed_addr: u32,
     fill: u32,
     sent: u32,
     acked: u32,
     record: bool,
-    /// Bytes of page `sent` already on the queue.
     off: u32,
+    page: [[u32; 2]; ring::MAX_DEPTH as usize],
 }
 
-/// The receiver's state: records seen, pages landed (their data in L1),
-/// write-outs issued, pages done, and the last count acknowledged.
+/// The receiver's state: its tables, records seen, pages landed (their data
+/// in L1), write-outs issued, pages done, the last count acknowledged, and
+/// each slot's page as its record's check read it (`[first piece, pieces,
+/// signal word, signal address]`).
 struct Rx {
+    tables: Tables,
+    landing_wait: bool,
     seen: u32,
     landed: u32,
     issued: u32,
     done: u32,
     ack_sent: u32,
+    page: [[u32; 4]; ring::MAX_DEPTH as usize],
 }
 
 fn slot_of(base: u64, g: Geometry, page: u32) -> u64 {
     base + u64::from(page % g.depth) * u64::from(g.slot)
 }
 
-/// The doorbell: [`ring::READY`], or a remote Tensix word (`queue::DOORBELL_X`
-/// not `NO_TILE`), read only when a page waits for it.
-fn ring_ready(me: Nic) -> u32 {
-    if rd(queue::DOORBELL_X) == mover::NO_TILE {
-        return rd(ring::READY);
-    }
-    doorbell(me)
+fn record_of(base: u64, g: Geometry, page: u32) -> u64 {
+    base + u64::from(page % g.depth) * ring::RECORD_BYTES
 }
 
-/// The sender's step: take the partner's acknowledgement (freeing slots and,
-/// if asked, crediting the producer), begin the next fill if its slot is
-/// free and its doorbell has rung.
-fn tx_fill(me: Nic, g: Geometry, t: &mut Tx) {
+/// The sender's tables and producer, re-read while it is idle.
+fn tx_refresh(t: &mut Tx) {
+    if t.fill != t.acked || t.record || t.off != 0 {
+        return;
+    }
+    t.tables = tables(
+        ring::TX_LEN,
+        ring::TX_BASE,
+        ring::TX_ENTRY_AT,
+        ring::TX_PIECE_AT,
+        ring::TX_PIECE_N,
+    );
+    t.local_bell = rd(queue::DOORBELL_X) == mover::NO_TILE;
+    t.freed = rd(ring::TX_FREED_XY);
+    t.freed_addr = rd(ring::TX_FREED_ADDR);
+}
+
+/// The sender's fills: take the partner's acknowledgement (freeing slots and,
+/// if asked, crediting the producer), then begin every fill whose slot is
+/// free and whose doorbell has rung (pulled pages' reads under their own IDs,
+/// at most `READ_TXNS` pages ahead of the queue).
+fn tx_fill(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) {
     let acked = rd(ring::TX_ACKED);
     if acked != t.acked {
-        trace(event::ACK_SEEN, acked);
-        let fx = rd(ring::TX_FREED_XY);
-        if fx & 0xFF != mover::NO_TILE {
+        stamp(tracing, event::ACK_SEEN, acked);
+        if t.freed & 0xFF != mover::NO_TILE {
             let cmd = Command::AtomicIncrement {
                 to: Endpoint {
-                    x: (fx & 0xFF) as u8,
-                    y: ((fx >> 8) & 0xFF) as u8,
-                    addr: rd(ring::TX_FREED_ADDR),
+                    x: (t.freed & 0xFF) as u8,
+                    y: ((t.freed >> 8) & 0xFF) as u8,
+                    addr: t.freed_addr,
                 },
                 value: acked.wrapping_sub(t.acked),
                 ret_local: queue::ATOMIC_RETURN as u32,
@@ -710,88 +770,88 @@ fn tx_fill(me: Nic, g: Geometry, t: &mut Tx) {
         }
         t.acked = acked;
     }
-    let len = rd(ring::TX_LEN);
-    if len == 0 {
+    tx_refresh(t);
+    if t.tables.len == 0 {
         return;
     }
-    let f = t.fill;
-    // Its slot free (TX and the partner's RX alike), and for a pull no more
-    // reads in flight than IDs to tell them apart.
-    if f.wrapping_sub(t.acked) >= g.depth || f.wrapping_sub(t.sent) >= ring::READ_TXNS {
-        return;
-    }
-    if !reached(ring_ready(me), f.wrapping_add(1)) {
-        return;
-    }
-    let (_, e) = ring_entry(
-        rd(ring::TX_ENTRY_AT),
-        len,
-        rd(ring::TX_BASE),
-        f,
-        rd(ring::TX_PIECE_N),
-    );
-    check_in_slot(0, e[2], g.slot);
-    trace(event::SEND_PICKUP, f.wrapping_add(1));
-    let slot = slot_of(ring::TX_SLOTS, g, f);
-    let id = txn(u32::from(ring::READ_TXN_BASE) + f % ring::READ_TXNS);
-    let table = piece_table(ring::TX_PIECE_AT, ring::TX_PIECE_N);
-    for p in 0..e[1] {
-        let at = table + u64::from(e[0] + p) * ring::PIECE_BYTES;
-        let (xy, addr, off, plen) = (rd(at), rd(at + 4), rd(at + 8), rd(at + 12));
-        check_in_slot(off, plen, e[2]);
-        if addr % 16 != 0 {
-            fail(mover::error::ALIGNMENT);
+    let mut ready: Option<u32> = None;
+    let start = t.fill;
+    loop {
+        let f = t.fill;
+        // Its slot free (TX and the partner's RX alike), and no more pages
+        // read ahead than IDs to tell them apart.
+        if f.wrapping_sub(t.acked) >= g.depth || f.wrapping_sub(t.sent) >= ring::READ_TXNS {
+            break;
         }
-        let mut done = 0;
-        while done < plen {
-            let n = (plen - done).min(MAX_REQUEST_BYTES);
-            let cmd = Command::Read {
-                from: Endpoint {
-                    x: (xy & 0xFF) as u8,
-                    y: ((xy >> 8) & 0xFF) as u8,
-                    addr: addr + done,
-                },
-                to_local: (slot + u64::from(off + done)) as u32,
-                len: n,
-            };
-            issue_as(me, &cmd, id);
-            done += n;
+        let bell = match ready {
+            Some(r) => r,
+            None => {
+                let r = if t.local_bell {
+                    rd(ring::READY)
+                } else {
+                    doorbell(me)
+                };
+                ready = Some(r);
+                r
+            }
+        };
+        if !reached(bell, f.wrapping_add(1)) {
+            break;
         }
+        let (i, e) = entry_of(&t.tables, f);
+        check_in_slot(0, e[2], g.slot);
+        stamp(tracing, event::SEND_PICKUP, f.wrapping_add(1));
+        t.page[(f % g.depth) as usize] = [i, e[2]];
+        let slot = slot_of(ring::TX_SLOTS, g, f);
+        let id = txn(u32::from(ring::READ_TXN_BASE) + f % ring::READ_TXNS);
+        for p in 0..e[1] {
+            let at = t.tables.pieces + u64::from(e[0] + p) * ring::PIECE_BYTES;
+            let (xy, addr, off, plen) = (rd(at), rd(at + 4), rd(at + 8), rd(at + 12));
+            check_in_slot(off, plen, e[2]);
+            if addr % 16 != 0 {
+                fail(mover::error::ALIGNMENT);
+            }
+            let mut done = 0;
+            while done < plen {
+                let n = (plen - done).min(MAX_REQUEST_BYTES);
+                let cmd = Command::Read {
+                    from: Endpoint {
+                        x: (xy & 0xFF) as u8,
+                        y: ((xy >> 8) & 0xFF) as u8,
+                        addr: addr + done,
+                    },
+                    to_local: (slot + u64::from(off + done)) as u32,
+                    len: n,
+                };
+                issue_as(me, &cmd, id);
+                done += n;
+            }
+        }
+        t.fill = f.wrapping_add(1);
     }
-    t.fill = f.wrapping_add(1);
-    wr(ring::TX_FILLED, t.fill);
+    if t.fill != start {
+        wr(ring::TX_FILLED, t.fill);
+    }
 }
 
-/// The sender's next command on the queue, if its page is filled: the data
-/// into the partner's RX slot, then (a later pass) its record.
-fn tx_send(me: Nic, g: Geometry, t: &mut Tx) -> bool {
+/// The sender's next command on the queue, if it has one: a record owed,
+/// else the next chunk of the next filled page (its reads landed), whose
+/// last chunk stages its record.
+fn tx_send(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) -> bool {
     let s = t.sent;
     if t.record {
-        let at = slot_of(
-            ring::TX_RECORDS,
-            Geometry {
-                depth: g.depth,
-                slot: ring::RECORD_BYTES as u32,
-            },
-            s,
+        txq_send(
+            record_of(ring::TX_RECORDS, g, s),
+            record_of(ring::RX_RECORDS, g, s),
+            ring::RECORD_BYTES as u32,
         );
-        let to = slot_of(
-            ring::RX_RECORDS,
-            Geometry {
-                depth: g.depth,
-                slot: ring::RECORD_BYTES as u32,
-            },
-            s,
-        );
-        txq_send(at, to, ring::RECORD_BYTES as u32);
         t.record = false;
         t.sent = s.wrapping_add(1);
         wr(ring::TX_SENT, t.sent);
-        trace(event::RECORD_SENT, t.sent);
+        stamp(tracing, event::RECORD_SENT, t.sent);
         return true;
     }
-    let len = rd(ring::TX_LEN);
-    if s == t.fill || len == 0 {
+    if s == t.fill {
         return false;
     }
     // A pushed page's slot is the producer's to fill (its own wait on its
@@ -801,65 +861,61 @@ fn tx_send(me: Nic, g: Geometry, t: &mut Tx) -> bool {
         if noc::outstanding(me.niu, id) != 0 {
             return false;
         }
+        stamp(tracing, event::NOC_IN_DONE, s.wrapping_add(1));
     }
-    let (i, e) = ring_entry(
-        rd(ring::TX_ENTRY_AT),
-        len,
-        rd(ring::TX_BASE),
-        s,
-        rd(ring::TX_PIECE_N),
-    );
-    check_in_slot(0, e[2], g.slot);
-    if t.off == 0 {
-        trace(event::NOC_IN_DONE, s.wrapping_add(1));
-    }
-    // A slot over one TT-link command goes as several, one a pass.
+    let [i, len] = t.page[(s % g.depth) as usize];
     let rx = slot_of(ring::RX_SLOTS, g, s);
-    let n = (e[2] - t.off).min(mover::TT_LINK_CHUNK);
+    let n = (len - t.off).min(mover::TT_LINK_CHUNK);
     txq_send(
         slot_of(ring::TX_SLOTS, g, s) + u64::from(t.off),
         rx + u64::from(t.off),
         n,
     );
     t.off += n;
-    if t.off < e[2] {
+    if t.off < len {
         return true;
     }
     t.off = 0;
-    trace(event::DATA_SENT, s.wrapping_add(1));
+    stamp(tracing, event::DATA_SENT, s.wrapping_add(1));
     // The slot's record stage: its last record (page s - depth) arrived, as
     // the slot's acknowledgement says.
-    let at = slot_of(
-        ring::TX_RECORDS,
-        Geometry {
-            depth: g.depth,
-            slot: ring::RECORD_BYTES as u32,
-        },
-        s,
-    );
+    let at = record_of(ring::TX_RECORDS, g, s);
     let seq = s.wrapping_add(1);
-    for (k, v) in [seq, e[2], i, rx as u32, 0, 0, 0, seq].iter().enumerate() {
+    for (k, v) in [seq, len, i, rx as u32, 0, 0, 0, seq].iter().enumerate() {
         wr(at + k as u64 * 4, *v);
     }
+    // In L1 before the queue reads it.
     publish();
     t.record = true;
     true
 }
 
-/// The receiver's step: records seen in order (each checked against the
-/// slot and entry it should name), the landing watermark, write-outs issued
-/// under each slot's ID, and pages completed in order (signals after).
-fn rx_step(me: Nic, g: Geometry, r: &mut Rx) {
-    let len = rd(ring::RX_LEN);
-    if len == 0 {
+/// The receiver's tables, re-read while it is idle.
+fn rx_refresh(r: &mut Rx) {
+    if r.seen != r.done || r.ack_sent != r.done {
         return;
     }
-    let rec = Geometry {
-        depth: g.depth,
-        slot: ring::RECORD_BYTES as u32,
-    };
+    r.tables = tables(
+        ring::RX_LEN,
+        ring::RX_BASE,
+        ring::RX_ENTRY_AT,
+        ring::RX_PIECE_AT,
+        ring::RX_PIECE_N,
+    );
+    r.landing_wait = rd(mover::LANDING_WAIT) != 0;
+}
+
+/// The receiver's step: records seen in order (each checked against the
+/// slot and entry it should name, its entry read once), the landing
+/// watermark, write-outs issued under each slot's ID, and pages completed in
+/// order (signals after).
+fn rx_step(me: Nic, g: Geometry, r: &mut Rx, tracing: bool) {
+    rx_refresh(r);
+    if r.tables.len == 0 {
+        return;
+    }
     loop {
-        let at = slot_of(ring::RX_RECORDS, rec, r.seen);
+        let at = record_of(ring::RX_RECORDS, g, r.seen);
         let (w0, w7) = (rd(at), rd(at + 28));
         let seq = r.seen.wrapping_add(1);
         if w0 != w7 || w0 != seq {
@@ -870,29 +926,24 @@ fn rx_step(me: Nic, g: Geometry, r: &mut Rx) {
             }
             break;
         }
-        let (i, _) = ring_entry(
-            rd(ring::RX_ENTRY_AT),
-            len,
-            rd(ring::RX_BASE),
-            r.seen,
-            rd(ring::RX_PIECE_N),
-        );
+        let (i, e) = entry_of(&r.tables, r.seen);
         if rd(at + 8) != i || u64::from(rd(at + 12)) != slot_of(ring::RX_SLOTS, g, r.seen) {
             fail(mover::error::RING_ORDER);
         }
         check_in_slot(0, rd(at + 4), g.slot);
-        trace(event::RECORD_SEEN, seq);
+        r.page[(r.seen % g.depth) as usize] = [e[0], e[1], e[3], e[4]];
+        stamp(tracing, event::RECORD_SEEN, seq);
         r.seen = seq;
         wr(ring::RX_SEEN, r.seen);
     }
     // Everything accepted before the records just seen is in L1 once the RX
     // queue has no write outstanding (`mover::LANDING_WAIT`).
     if r.landed != r.seen {
-        let committed = rd(mover::LANDING_WAIT) == 0
+        let committed = !r.landing_wait
             || rd(eth::rxq_base(eth::DATA_QUEUE) + eth::rxq::OUTSTANDING_WR_CNT) == 0;
         if committed {
             r.landed = r.seen;
-            trace(event::LANDED, r.landed);
+            stamp(tracing, event::LANDED, r.landed);
         } else {
             wr(
                 ring::RX_LAND_STALLS,
@@ -901,18 +952,11 @@ fn rx_step(me: Nic, g: Geometry, r: &mut Rx) {
         }
     }
     while r.issued != r.landed && r.issued.wrapping_sub(r.done) < ring::MAX_DEPTH {
-        let (_, e) = ring_entry(
-            rd(ring::RX_ENTRY_AT),
-            len,
-            rd(ring::RX_BASE),
-            r.issued,
-            rd(ring::RX_PIECE_N),
-        );
+        let [first, pieces, _, _] = r.page[(r.issued % g.depth) as usize];
         let slot = slot_of(ring::RX_SLOTS, g, r.issued);
         let id = txn(u32::from(ring::WRITE_TXN_BASE) + r.issued % ring::MAX_DEPTH);
-        let table = piece_table(ring::RX_PIECE_AT, ring::RX_PIECE_N);
-        for p in 0..e[1] {
-            let at = table + u64::from(e[0] + p) * ring::PIECE_BYTES;
+        for p in 0..pieces {
+            let at = r.tables.pieces + u64::from(first + p) * ring::PIECE_BYTES;
             let (off, plen, xy, addr) = (rd(at), rd(at + 4), rd(at + 8), rd(at + 12));
             check_in_slot(off, plen, g.slot);
             if addr % 16 != 0 {
@@ -936,28 +980,25 @@ fn rx_step(me: Nic, g: Geometry, r: &mut Rx) {
         }
         r.issued = r.issued.wrapping_add(1);
     }
+    let start = r.done;
     while r.done != r.issued {
         let id = txn(u32::from(ring::WRITE_TXN_BASE) + r.done % ring::MAX_DEPTH);
         if noc::outstanding(me.niu, id) != 0 {
             break;
         }
-        let (_, e) = ring_entry(
-            rd(ring::RX_ENTRY_AT),
-            len,
-            rd(ring::RX_BASE),
-            r.done,
-            rd(ring::RX_PIECE_N),
-        );
+        let [_, _, word, addr] = r.page[(r.done % g.depth) as usize];
         r.done = r.done.wrapping_add(1);
-        trace(event::NOC_OUT_DONE, r.done);
+        stamp(tracing, event::NOC_OUT_DONE, r.done);
         // After its writes (and every earlier page's) are acknowledged.
-        signal(me, e[3], e[4]);
+        signal(me, word, addr);
+    }
+    if r.done != start {
         wr(ring::RX_DONE, r.done);
     }
 }
 
 /// The receiver's acknowledgement, if it owes one: its pages done.
-fn rx_ack(r: &mut Rx) -> bool {
+fn rx_ack(r: &mut Rx, tracing: bool) -> bool {
     if r.ack_sent == r.done {
         return false;
     }
@@ -965,7 +1006,7 @@ fn rx_ack(r: &mut Rx) -> bool {
     publish();
     txq_send(ring::ACK_STAGE, ring::TX_ACKED, 16);
     r.ack_sent = r.done;
-    trace(event::ACK_SENT, r.done);
+    stamp(tracing, event::ACK_SENT, r.done);
     true
 }
 
@@ -977,24 +1018,39 @@ fn ring_quiesce(me: Nic) {
     txq_idle();
 }
 
+/// Queue commands a loop pass at most: the queue latches one at a time, so
+/// a pass that finds it free gives it what is owed (a record, an
+/// acknowledgement, the next chunk) until it is busy (the meter, run
+/// `1795972756`: one command a pass held a page to ~3 passes, ~1 us).
+const COMMANDS_A_PASS: u32 = 4;
+
 fn ring_main(me: Nic) -> ! {
+    let g = geometry();
+    let sent = rd(ring::TX_SENT);
     let mut t = Tx {
-        fill: rd(ring::TX_FILLED),
-        sent: rd(ring::TX_SENT),
+        tables: Tables::default(),
+        local_bell: true,
+        freed: mover::NO_TILE,
+        freed_addr: 0,
+        // A fill begun but not sent by an earlier start is begun again.
+        fill: sent,
+        sent,
         acked: rd(ring::TX_ACKED),
         record: false,
         off: 0,
+        page: [[0; 2]; ring::MAX_DEPTH as usize],
     };
     let done = rd(ring::RX_DONE);
     let mut r = Rx {
+        tables: Tables::default(),
+        landing_wait: true,
         seen: done,
         landed: done,
         issued: done,
         done,
         ack_sent: done,
+        page: [[0; 4]; ring::MAX_DEPTH as usize],
     };
-    // A fill begun but not sent by an earlier start is begun again.
-    t.fill = t.sent;
     let mut beat: u32 = 0;
     loop {
         beat = beat.wrapping_add(1);
@@ -1012,24 +1068,28 @@ fn ring_main(me: Nic) -> ! {
                 publish();
             }
         }
-        let g = geometry();
-        tx_fill(me, g, &mut t);
-        rx_step(me, g, &mut r);
-        // One queue command a pass: the sender's record first (it frees the
-        // receiver), then an acknowledgement owed, then the next data.
-        if txq_free() {
-            if !tx_send_record_first(me, g, &mut t) && !rx_ack(&mut r) {
-                tx_send(me, g, &mut t);
+        let tracing = rd(mover::TRACE) != 0;
+        tx_fill(me, g, &mut t, tracing);
+        rx_step(me, g, &mut r, tracing);
+        // The sender's record first (it frees the receiver), then an
+        // acknowledgement owed, then the next data.
+        let mut busy = false;
+        for _ in 0..COMMANDS_A_PASS {
+            if !txq_free() {
+                busy = true;
+                break;
             }
-        } else if t.record || t.sent != t.fill || r.ack_sent != r.done {
+            let gave = (t.record && tx_send(me, g, &mut t, tracing))
+                || rx_ack(&mut r, tracing)
+                || tx_send(me, g, &mut t, tracing);
+            if !gave {
+                break;
+            }
+        }
+        if busy && (t.record || t.sent != t.fill || r.ack_sent != r.done) {
             wr(ring::TX_QUEUE_BUSY, rd(ring::TX_QUEUE_BUSY).wrapping_add(1));
         }
     }
-}
-
-/// A record owed goes before anything else on the queue.
-fn tx_send_record_first(me: Nic, g: Geometry, t: &mut Tx) -> bool {
-    t.record && tx_send(me, g, t)
 }
 
 #[no_mangle]

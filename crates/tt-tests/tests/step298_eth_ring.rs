@@ -277,6 +277,11 @@ fn a_tensix_producer_pushes_pages_through_a_ring_of_depth_two() {
         m.wait_word(b, wb, link(0).b, sink, u64::from(SINK), PAGES)
             .unwrap();
         assert!(read(b, wb, dst, u64::from(DST), bytes) == data);
+        // Every slot credited back to the producer: E1 credits as it sees
+        // each acknowledgement, which may be after the host saw the last.
+        m.wait_word(a, wa, link(0).a, p, u64::from(freed), PAGES)
+            .unwrap();
+        a.tick(100_000);
         assert_eq!(a.read32(wa, p, u64::from(freed)).unwrap(), PAGES);
         nc.stop(a, wa).unwrap();
         // A producer that credits a page before all its bytes are written.

@@ -466,3 +466,141 @@ fn ring_meter() {
         }
     });
 }
+
+/// Push mode (Z0 d's producer, the zero-copy design's mode): a Tensix NC on
+/// card 0 writes each page into the sending E1's TX slot and credits its
+/// doorbell (`channel::Ring::eth`: `WRITE_L1` at the tile's translated
+/// coordinate on NoC #1, `CREDIT` of `ring::READY`, waiting on a `freed` word
+/// E1 credits as slots come back); E1 reads nothing. Pages are sent from a
+/// 512-KiB source cycled, into a 512-KiB destination cycled (so the last
+/// lap is checked bit for bit). Timed on the sending E1's counter, first
+/// pickup to the last acknowledgement, against the pull path
+/// (`ring_throughput`, `ring_meter`).
+#[test]
+#[ignore = "benchmark"]
+fn ring_push_throughput() {
+    use tt_isa::dm::Mover as DmMover;
+    use tt_kernels::channel::Ring;
+    use tt_kernels::dm::{DataMover, EthWrites, WriteNoc};
+    two_cards(|s| {
+        let (p, dst) = (tile(s.a, 3, 4), tile(s.b, 3, 4));
+        const SRC: u32 = 0x4_0000;
+        const LAP: u32 = 512 << 10;
+        let freed = tt_isa::dm::credit_word(5);
+        let data = pattern(LAP as usize, 0x2977);
+        s.a.write_fenced(&s.wa, p, u64::from(SRC), &data).unwrap();
+        let dram = s.a.dram_grid(&s.wa).unwrap();
+        let mut nc = DataMover::start_on(
+            s.a,
+            &s.wa,
+            p,
+            &dram,
+            DmMover::NC,
+            tt_firmware_images::DM_NC.1,
+        )
+        .unwrap();
+        nc.set_write_noc(s.a, &s.wa, WriteNoc::Noc1).unwrap();
+        nc.set_eth_writes(EthWrites::of(&[s.link.a]).unwrap())
+            .unwrap();
+        for (depth, slot, pages) in [
+            (8u32, 16384u32, 8u32),
+            (8, 16384, 32),
+            (8, 8192, 64),
+            (4, 32768, 16),
+            (8, 16384, 144),
+        ] {
+            let g = RingGeometry {
+                depth,
+                slot_bytes: slot,
+            };
+            // Pages a lap: the list's length, so page k is entry k % lap,
+            // read from source slot k % lap and written to destination slot
+            // k % lap.
+            let per_lap = (LAP / slot).min(pages);
+            s.a.write_fenced(&s.wa, p, u64::from(freed), &[0; 16])
+                .unwrap();
+            let mut m = Mover::start_ring(
+                s.a,
+                &s.wa,
+                s.b,
+                &s.wb,
+                s.link,
+                tt_firmware_images::ETH_E1,
+                g,
+            )
+            .unwrap();
+            // One lap of pages, each written out to its place in the lap.
+            let lap: Vec<RingPage> = (0..per_lap)
+                .map(|k| RingPage {
+                    fill: Fill::Pushed,
+                    len: slot,
+                    out: vec![(0, slot, Dest::Tensix(dst, 0x4_0000 + k * slot))],
+                    signal: Signal::None,
+                })
+                .collect();
+            m.load_ring(
+                s.a,
+                &s.wa,
+                s.b,
+                &s.wb,
+                Dir::AToB,
+                Doorbell::Ready,
+                Some((p, freed)),
+                &lap,
+            )
+            .unwrap();
+            let r = Ring::eth((p.x(), p.y()), s.link.a, g, freed).unwrap();
+            let (mut host, mut e1) = (Vec::new(), Vec::new());
+            let mut done = 0u32;
+            for run in 0..RUNS as u32 {
+                s.b.write_fenced(
+                    &s.wb,
+                    dst,
+                    0x4_0000,
+                    &vec![0xEE; LAP.min(pages * slot) as usize],
+                )
+                .unwrap();
+                let mut list = Vec::new();
+                for k in done..done + pages {
+                    list.extend(r.send(k, SRC + (k % per_lap) * slot).unwrap());
+                }
+                m.set_trace(s.a, &s.wa, s.link.a, true).unwrap();
+                let t0 = Instant::now();
+                let mut last = 0;
+                for chunk in list.chunks(480) {
+                    last = nc.enqueue(s.a, &s.wa, chunk).unwrap();
+                }
+                nc.wait_for(s.a, &s.wa, last).unwrap();
+                m.wait_ring(s.a, &s.wa, s.b, &s.wb, Dir::AToB, done + pages)
+                    .unwrap_or_else(|e| panic!("push, {pages} x {slot} B, run {run}: {e}"));
+                host.push(t0.elapsed().as_secs_f64() * 1e6);
+                let t = m.take_trace(s.a, &s.wa, s.link.a).unwrap();
+                m.set_trace(s.a, &s.wa, s.link.a, false).unwrap();
+                e1.extend(sender_span(&t, done + 1, done + pages));
+                done += pages;
+                let n = (LAP.min(pages * slot)) as usize;
+                let mut got = vec![0u8; n];
+                s.b.read(&s.wb, dst, 0x4_0000, &mut got).unwrap();
+                assert!(
+                    got == data[..n],
+                    "push, {pages} x {slot} B, run {run}: differs"
+                );
+            }
+            let total = f64::from(pages * slot);
+            let key = format!(
+                "Z1 ring, pushed by a Tensix NC, {} KiB in {pages} pages of {} KiB, depth {depth}",
+                pages * slot / 1024,
+                slot / 1024
+            );
+            report(&format!("{key}, host"), "us", "host", Stats::of(host));
+            report_rate(
+                &format!("{key}, E1 pickup to last ack"),
+                "E1 counter",
+                total,
+                Stats::of(e1),
+                None,
+            );
+        }
+        nc.stop(s.a, &s.wa).unwrap();
+    });
+}
