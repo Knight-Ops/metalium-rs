@@ -270,19 +270,20 @@ Design decisions of 2026-10-14 stand:
 
 The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 
-- [ ] **F2: one Ethernet hop** with the E1 movers, 4-16 KiB, no host. The go/no-go for tensor parallelism (kill ~20 us; tt-metal's all-gather ~5 us). F13: the QSFP topology.
-- [ ] **Per-card sessions on every tile, with a spread** (a `Fabric` opens one tile per chip today).
-- [ ] **Fast card-to-card `to_device` over Ethernet** (a host round trip today).
-- [ ] **Tensor placement:** one card, replicated, split.
+- **Tensor parallelism lane** (branch `tp-mesh`): [tensor-parallelism.md](tensor-parallelism.md) has the contract, the prediction (the 1.7B 7.66 -> ~6.3 ms a step, bit for bit) and the kill criteria; the boxes below marked T1-T4 are its phases.
+- [ ] **F2: one Ethernet hop** with the E1 movers, 4-16 KiB, no host (T1). The go/no-go for tensor parallelism (kill: a device-driven exchange above 15 us; tt-metal's all-gather ~5 us). F13: the QSFP topology.
+- [ ] **Per-card sessions on every tile, with a spread** (a `Fabric` opens one tile per chip today; T2).
+- [ ] **Fast card-to-card `to_device` over Ethernet** (a host round trip today; T1's queue mode, T3).
+- [ ] **Tensor placement:** one card, replicated, split (T4).
 - [ ] **Per-card submission;** cross-card send/wait entries in trace streams.
-- [ ] **Tensor parallelism** for models past one card (`N`-split products and all-gather; [sram-residency-and-multi-card-decode.md](../proposals/sram-residency-and-multi-card-decode.md)). Qwen3.8-27B is local.
+- [ ] **Tensor parallelism** for models past one card (`N`-split products and all-gather; [tensor-parallelism.md](tensor-parallelism.md) T4-T5): the 1.7B's decode first, then Inkling 2 Mini by experts. Qwen3.8-27B is local, out of scope for now.
 - [ ] **Data-parallel training,** B14 `DistributedBackend`: a host all-reduce (the oracle), then the Ethernet ring.
 - [ ] **Pipelining** over card-to-card `to_device`; micro-batching later.
 - [ ] **9.11:** a device-resident mesh with chips concurrent, and `copy_into` on the mesh.
 - [ ] **Mesh training traces** (mesh inference traces work, step147).
 - [ ] **Ethernet pipelining:** both 800G links reach 27 GB/s (27% of the ceiling).
 - [ ] **The two-card accuracy gap** (0.9195 against 0.9196 after step 32).
-- [ ] **Packed BF16 over the mesh** (widened to F32 today).
+- [ ] **Packed BF16 over the mesh** (widened to F32 today; T4).
 - [ ] **Validate on a physical p300.**
 
 ## The external review of 2026-11-26 (owner: now, ahead of the order above)

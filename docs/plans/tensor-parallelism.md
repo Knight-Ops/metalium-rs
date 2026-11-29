@@ -1,0 +1,189 @@
+# Tensor parallelism across two cards
+
+Status: **T0 (this plan) written 2026-11-29; T1 (F2's probe) in progress.** Lane: branch `tp-mesh`. Roadmap W10.
+Tests of this lane are numbered `step290`-`step299` (other lanes are below 290).
+
+Two cabled p150a cards. Targets, in order (owner, 2026-11-29):
+1. **SmolLM2-1.7B batch-1 decode split across both cards** (the latency use).
+2. **Inkling 2 Mini across both cards** (the capacity use: its 27 GB of BFP8 experts cannot run traced on one card).
+
+Qwen3.8-27B is out of scope for now.
+
+## The contract
+
+- **Bit for bit with one card, under whichever contract the step runs** (performance or reference, ADR 0006). A split
+  step makes the same tokens and the same logits, bit for bit, as the single-card step of the same contract.
+- How (decided in [sram-residency-and-multi-card-decode.md](../proposals/sram-residency-and-multi-card-decode.md),
+  "Candidate: exact tensor parallelism", and `git show 3e4cefd:docs/plans/roadmap.md` "Track 3"):
+  - **Products split along `N`, never `K`.** Each output element is accumulated whole on one card, in its single-card
+    `K` order.
+  - **Joins are all-gathers: copies, no adds.** An all-reduce of `K`-split partials would reorder the sums.
+  - **Attention is split by head.** Card `c` holds its heads' `q`, `k`, `v` columns and their KV cache.
+  - **Small ops are replicated** (RMSNorm, the residual adds, RoPE, the embedding lookup) on the gathered row.
+  - **The head** is split by vocabulary rows: each card scores its half and takes its half's greedy pick; the two
+    candidates are gathered and compared in the single-card pick's order (the lower id wins a tie, as the one-card pick
+    does). Sampling (top-k/top-p) gathers the logits first.
+- The gate is the single-card step itself (bit for bit), and burn-flex at model scale where AGENTS.md asks for it.
+
+## The prediction (big-bet rule)
+
+From the latest measurement of the step, D0 ([log](../learnings/performance-log.md#review-d0-batch-1-decode-at-bfp8-what-binds-now-2026-11-26-card-0),
+run `1795706103`, card 0): the 1.7B's Step(64) under the performance contract (BFP8 weights, BF16 activations into the
+products, a BF16 KV cache) is **7.66 ms on the card**:
+
+| part | ops | us | MB |
+|---|--:|--:|--:|
+| products | 121 | 5,086 | 2,044 |
+| everything else (152 small ops, their barriers) | 152 | 2,729 | 26 |
+
+The weights a step, BFP8 (1,088 B a 1,024-value tile), by class, and what one card holds of each after the split:
+
+| class | `K` x `N` | MB a step | share | columns, one card -> per card |
+|---|---|--:|--:|---|
+| `qkv` | 2048 x 6144 | 321 | 16.8% | 192 -> 96 |
+| `o` | 2048 x 2048 | 107 | 5.6% | 64 -> 32 |
+| `gate\|up` | 2048 x 16384 | 856 | 44.7% | 512 -> 256 |
+| `down` | 8192 x 2048 | 428 | 22.4% | 64 -> 32 |
+| head (the BF16 tied table) | 2048 x 49152 | 201 | 10.5% | 1536 -> 768 |
+
+**The products.** A product deals whole columns to units (each column's sum on one unit), so a product with fewer
+columns than units does not get faster when its columns halve unless the unit's read rate, not the column count, binds.
+Two bounds:
+- **A, every product halves:** 5,086 / 2 = **2.54 ms** a card.
+- **B, `o` and `down` gain nothing** (32 columns a card, one a unit either way; 28% of the bytes): 5,086 x (0.28 +
+  0.72 / 2) = **3.26 ms** a card.
+
+**The small ops** stay **2.73 ms**: they are replicated, and the by-head ones (the fused attention, RoPE, the cache's
+scatters) already run a head a unit in parallel, so half the heads is not half the time. Their bytes are 26 MB.
+
+**The gathers.** Four a layer (attention's context `[1, 1024]` a card, `o`'s columns `[1, 1024]`, `silu(gate) * up`'s
+`[1, 4096]`, `down`'s `[1, 1024]`), 96 a step, plus the head's candidates: **97 a step**, each on the critical path of
+both cards. Each card sends 2-8 KiB of BF16 row (64-256 KiB as whole 32-row tiles: see T3's row form). Today's
+measured device costs ([log](../learnings/performance-log.md#ethernet-and-800g)): a Tensix -> Tensix transfer through
+the E1 movers is 1.37 us fixed plus 23 GB/s a byte, i.e. ~1.5 us at 4 KiB and ~2.1 us at 16 KiB; host posting makes it
+6.47 us in a stream, which is why the transfer must be device-driven. With a doorbell poll, the signal to the consumer,
+and the extra barrier (one unit's wait), a gather is predicted **g = 5-8 us** on the critical path.
+
+**The step a card** = products + small ops + 97 g:
+
+| case | products | small ops | gathers | step | vs 7.66 ms |
+|---|--:|--:|--:|--:|--:|
+| A, g = 5 us | 2.54 | 2.73 | 0.49 | **5.76 ms** | 1.33x |
+| central (A/B midpoint, g = 6.5 us) | 2.90 | 2.73 | 0.63 | **6.26 ms** | 1.22x |
+| B, g = 8 us | 3.26 | 2.73 | 0.78 | **6.77 ms** | 1.13x |
+
+**Predicted: ~6.3 ms a step (~160 tokens/s), between 5.8 and 6.8,** under the performance contract, bit for bit with
+the single-card step. Break-even g is 17 us under bound B and 24.5 us under A. The proposal's older figure (16.8 ->
+10-12 ms) assumed the F32 step; at BFP8 the stream is a smaller share and the small ops a larger one, so the gain is
+smaller. The small ops (2.73 ms, replicated) cap tensor parallelism at batch 1 near 1.4x on two cards; fusion (G2)
+shrinks them on both cards alike.
+
+**Kill criteria (the latency use):**
+1. **F2:** a device-driven two-card exchange of 4-16 KiB, Tensix L1 signal to Tensix L1 wait, median over warm runs,
+   **above 15 us** (bound B's step at 15 us is 7.45 ms, under the 3% rule) kills the latency use before any model work.
+   The proposal's ~20 us hop and tt-metal's ~5 us all-gather bracket it.
+2. **T4:** the 1.7B's split step on silicon not at least 3% faster than the single-card step it is bit for bit with
+   (7.66 -> 7.43 ms or better, the same day, the same build) stops the latency use there.
+
+**The capacity use stands either way.** Inkling 2 Mini's BFP8 experts (27 GB) do not fit one card beside its traces;
+the same foundation (per-card sessions on every tile, device-driven transfers, placement) is what puts half the
+experts on each card. Foundation work is not wasted if the latency use dies.
+
+## The card-to-card primitive (the API the data-parallel lane consumes)
+
+`tt_kernels::link` keeps the host-posted `Mover::send`. The new path is **queue mode** in the E1 image
+(`tt-firmware/src/bin/eth_e1.rs`, layout `tt_isa::eth::mover::queue`):
+
+- **A transfer list in E1's L1**, loaded by the host once (for a trace, at capture): entry `n` is source
+  `(x, y, addr)` on the sending card (a Tensix tile's L1 or a GDDR endpoint), destination `(x, y, addr)` on the other
+  card, `len`, and a **signal** `(x, y, addr)` on the receiving card.
+- **A doorbell:** a word E1 reads, either its own mailbox word or a word in a Tensix tile's L1 (a credit word,
+  `tt_isa::dm::CREDITS`) that the producing card's movers bump with an ordinary `dm::op::CREDIT` entry. E1 starts
+  transfer `n` (1-based, entry `(n - 1) % len`) once the doorbell has reached `n` (compared modulo 2^32).
+- **On arrival** the receiving E1 writes the data, waits for the NoC's acknowledgement, and adds one to the signal word
+  by a NoC atomic increment. The consumer waits on it with `dm::op::WAIT_CREDIT`, or another E1 uses it as its
+  doorbell.
+- **No host in the loop**, no new Tensix mover op: the producer's `CREDIT` and the consumer's `WAIT_CREDIT` already
+  exist and can be recorded in a trace.
+
+What the data-parallel lane gets (`tt_kernels::link`): a `Queue` over one link direction, built from
+`Transfer { src, dst, len, signal }` entries (sources and destinations named as `Source`/`Dest`: a GDDR `DramRange` or
+a Tensix L1 address), started with `Mover::start_queue`, rung by the host (`Queue::ring`) or by a device credit, and
+waited on by the host (`Queue::wait_arrived`) or by a device `WAIT_CREDIT`. An all-gather between two per-card
+sessions is two queues (one a link direction, two links between the cards) whose entries copy each card's half into
+the other's slot of the same tensor. An all-reduce in the data-parallel lane's fixed order is built from the same
+transfers plus each card's own add; that order is the DP lane's to define (its contract is not bit for bit with one
+card).
+
+## Phases
+
+Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh gate; silicon gates are compiled with
+`--no-run` in this lane and run when the owner grants card time.
+
+### T1. F2: one hop and a two-card exchange, device-driven
+- [ ] Queue mode in the E1 image and `tt_isa::eth::mover::queue`; the host API in `tt_kernels::link`.
+- [ ] `step290_eth_queue` (ttsim, dual chip): a list delivered in order, Tensix and GDDR endpoints, the signal counted
+  once a transfer; an E1-only ping-pong of N round trips with no host write after the first ring; a two-card exchange
+  (each card's half into the other's slot, both directions on separate links). **Negative controls:** a transfer whose
+  doorbell is never rung does not move (the destination keeps its sentinel, the signal stays 0); a wrong signal
+  address is refused by the host before the list is loaded.
+- [ ] `silicon_bench_eth_hop` (silicon, cards 0 and 1, `--no-run` here): the hop's latency at 4, 8, 16, 64 KiB as half
+  an E1-only ping-pong's round trip (host-timed over 1,000 round trips, and by E1's cycle counter); a two-card exchange
+  likewise; and the same exchange with each card's Tensix rung doorbell and Tensix wait. Checked bit for bit after
+  every timed run. **Records:** scoreboard row, performance-log entry. **Decides kill criterion 1.**
+
+### T2. Per-card sessions on every tile
+- [ ] `Fabric` opens each card's session on every surviving tile (`TileChoice::All`), keeping the relay tile out of
+  the session's units (`Fabric` today: one compute tile a chip, `TileChoice::Exactly`).
+- [ ] `tt_tests::burn_device::with_mesh_device` opens the cards the run selected (`--device`), not `0..chips`.
+- [ ] Gate: `step291_mesh_sessions` (ttsim dual chip): both sessions on their grids, a product on each card bit for bit
+  with one card's.
+
+### T3. A gather between per-card sessions, in a trace
+- [ ] `Fabric::all_gather` (eager): each card's half of a tensor into the other's slot of the same tensor, by queue
+  transfers rung by the host; then by a `CREDIT` entry after the producer's barrier and a `WAIT_CREDIT` before the
+  consumer's.
+- [ ] The row form: a decode row's halves sent as their face rows, not whole 32-row tiles (2 KiB, not 64 KiB, a
+  `[1, 1024]` BF16 half).
+- [ ] Mesh traces with the gathers inside each card's trace (no `Step::Transfer` returning to the host).
+- [ ] Gate: `step292_mesh_gather` (ttsim dual chip): an `N`-split product, its gather and a replicated op, eager and
+  traced, bit for bit with one card's; **negative control:** a gather whose doorbell is withheld leaves the consumer's
+  wait unsatisfied (cancelled by the abort word, reported, never hung).
+
+### T4. The 1.7B's decode split
+- [ ] Tensor placement in `burn-tt` (`topology.rs`): one card, replicated, split along a dimension.
+- [ ] The decode step split: products by `N`, attention by head (each card its heads' KV cache), small ops replicated,
+  the head by vocabulary half with the candidates gathered.
+- [ ] Packed BF16/BFP over the mesh (widened to F32 in `Topology::Cards` today).
+- [ ] Gate: `silicon_tp_decode` (silicon only, cards 0 and 1, a `SMOKE` entry): tokens and logits bit for bit with the
+  single-card step of the same contract; burn-flex at model scale.
+- [ ] Measure: the split step against the single-card step, same build, same day. **Decides kill criterion 2.**
+
+### T5. Inkling 2 Mini on two cards (plan only until T1-T3 land)
+See "Inkling 2 Mini" below.
+
+## Inkling 2 Mini across two cards (expert parallelism)
+
+Developed on branch `inkling-2-mini` by another lane ([inkling-2-mini.md](inkling-2-mini.md),
+[inkling-speed.md](inkling-speed.md)); this lane does not edit those files.
+
+- **Why two cards:** BFP8 experts (27 GB) do not fit one card beside the 8.6 GB of traces; BFP4 experts fit but cost
+  quality (top-1 92.19% against HuggingFace).
+- **Experts split by id:** experts 0-63 on card 0, 64-127 on card 1, each card's GDDR holding half (13.5 GB). The rest
+  (attention, projections, router, message gates, norms) replicated, or its products split by `N` as in the 1.7B.
+- **Bit for bit with one card:** each card computes the routed experts it holds (0-8 of a token's 8); the per-expert
+  outputs, not their sum, are gathered, and both cards sum them in the single-card `moe_experts` order. A gather of at
+  most 8 rows of the hidden width a visit (~37 KB at F32), 48 visits a token.
+- **Load:** a token whose 8 experts all fall on one card gains no time; the capacity use holds regardless.
+- **Coordination:** the routed products (`Session::matmul_routed`) and the ids carried from the router are that lane's;
+  this lane adds the per-card expert placement and the gather once T1-T3 land.
+
+## Open questions
+
+- Are `o` and `down` (32 columns a card) bound by column count or by a unit's read rate? Decides bound A or B; measured
+  in T4. A `K` chain handed between two units (opt-in, slower on one card at the time,
+  [log](../learnings/performance-log.md#a-columns-k-chain-handed-between-two-units-2026-10-22-card-0)) is the lever if B.
+- Doorbell placement: E1 reading a Tensix credit word over the NoC (no mover change; T1) against a mover `CREDIT` into
+  E1's own L1 (a coordinate check in the B/NC images). Measured in T1's third probe before deciding.
+- Per-card submission (each card's trace replayed without the host between them) is T3's mesh trace; one server thread
+  still drives both cards in `burn-tt`.
