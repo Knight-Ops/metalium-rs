@@ -289,6 +289,7 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
   - [x] After the TP list fix (owner, `f4aa420`): MNIST 2.58 ms per 128 images (**1.00x** one card), the transformer 4.20 per 8 (**1.79x**, its prediction). MNIST's remaining host share is its traces' unit starts (2 x 120 `CALL`s a step at ~1.8 us, W9's "replay's start") and the cards issued in turn; levers: one write to start a trace's units (W9; MNIST ~1.2x), both cards issued concurrently (TP; with it ~1.5x).
   - [x] Both cards issued at once (`2fa2a06`, `c5ba8ec`): MNIST 2.44 ms (~1.06x one card), the transformer 4.41 (worse than 4.20: a thread spawned per `Mesh::each_card` call). Next: a persistent card-1 thread in `Mesh` (TP), the replay-start fan-out (W9 lane).
   - [x] Card 1 on a kept worker (`98f9547`, `3215cf9`): `step296` 5/5 on silicon; MNIST 2.26 ms per 128 images (~1.14x one card), the transformer 4.25 per 8 (~1.78x). Next: W9's card-side replay start (in progress; MNIST ~2.0 ms, ~1.3x predicted).
+  - [ ] **W9's sync fix** (`w9-sync-read` `9f816f9`, a cheaper completion poll; the card-side start lost on the pair and is killed): in the W9 lane's test merge, DP MNIST over Ethernet 1.74-1.80 ms (~1.3x a one card itself faster, 1.14-1.15). Merge here once its 1.7B ABBA clears; re-time.
 - [ ] **Pipelining** over card-to-card `to_device`; micro-batching later.
 - [ ] **9.11:** a device-resident mesh with chips concurrent, and `copy_into` on the mesh.
 - [ ] **Mesh training traces** (mesh inference traces work, step147).

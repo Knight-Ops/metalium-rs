@@ -482,6 +482,17 @@ last unit no longer ~0.1 ms behind, **~2.0 ms a step, ~1.3x one card**. MNIST's 
 work, the exchange ~0.25 (Z-#3, parked) and the fold ~0.1; the write (0.16 a card, host tilize and staging, now
 overlapped between the cards) is the next host share.
 
+**Lever 1 killed; the W9 sync fix instead** (2026-11-29, the coordinator's report of the W9 lane; nothing merged here yet):
+- The card-side replay start ("go": one write unit 0 fans out) **lost on the pair, +15% / +26%**, and is being killed
+  by the W9 lane: lever 1 as designed is dead (its row is the W9 lane's to write in failed-approaches).
+- What W9 keeps is a **cheaper completion poll** (`dm.rs`: refresh / wait_for; no firmware), branch `w9-sync-read` at
+  `9f816f9`, off main. One card: traced MNIST 1.31-1.34 -> **1.14-1.15 ms** (-13%), 784-128-10 -16%. Merged with
+  `3215cf9` in the W9 lane's test merge, **DP MNIST over Ethernet 1.74-1.80 ms** a step (from 2.26) and the
+  transformer 4.20-4.23. Against the faster one card (1.14-1.15 per 64): **~1.27-1.32x** for MNIST (128 / 1.77 against
+  64 / 1.145), the transformer unchanged in ratio until its one-card time is re-measured.
+- To merge here once its 1.7B ABBA clears the 0.5% rule (W9 lane, running), then re-time (`--ethernet` MNIST and
+  transformer, and one card for the ratio).
+
 **Levers, in order of size** (none the DP lane's to build; asked of the owners):
 1. **Start a trace's units without a `CALL` a unit** (W9, "The replay's start"; tt-kernels / firmware): one write that
    unit 0 fans out over the NoC. Saves ~0.4 ms a MNIST step here (~0.2 on one card): MNIST ~2.15 ms, **~1.2x**.
