@@ -449,6 +449,13 @@ cost, which one card pays too (~0.22 ms of its 1.29 ms MNIST step), paid twice i
 payloads). The two cards' throughput only equals one card's because the host's share of the step (writes, unit
 starts, round trips: ~1 ms) is paid once a card and serially.
 
+**Lever 2 taken** (2026-11-29): `tp-mesh`'s `2fa2a06` cherry-picked (`Mesh::replay` issues both cards' replays at once,
+card 1's on a second thread on silicon, through `Mesh::each_card`; `Session` is `Send`), and the pair's per-card input
+writes and output reads go through `Mesh::each_card` too (`mesh_pair`'s `PairOps::replay`). `step296` 5 of 5 on ttsim
+(where `each_card` runs card 0 then card 1: ttsim is not reentrant), `step291_mesh_gather` 12 of 12, `step293`,
+`step295`. Predicted for MNIST: issue 0.435 -> ~0.24 ms, write 0.175 -> ~0.09, card 1's late start gone from the
+wait: **step ~2.1-2.2 ms (~1.2x one card)**.
+
 **Levers, in order of size** (none the DP lane's to build; asked of the owners):
 1. **Start a trace's units without a `CALL` a unit** (W9, "The replay's start"; tt-kernels / firmware): one write that
    unit 0 fans out over the NoC. Saves ~0.4 ms a MNIST step here (~0.2 on one card): MNIST ~2.15 ms, **~1.2x**.

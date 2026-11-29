@@ -81,6 +81,27 @@ struct Pair<T: Bus> {
     next: u64,
 }
 
+/// The two engines' buffers, handed to `Mesh::each_card`'s two threads: each touches only its
+/// own card's.
+#[derive(Clone, Copy)]
+struct Buffers([*mut Option<DramBuffers>; 2]);
+
+// SAFETY: card `c`'s call reaches only `self.0[c]`, and the two calls are the only users while
+// the pair's thread waits for them (`Mesh::each_card`).
+unsafe impl Send for Buffers {}
+unsafe impl Sync for Buffers {}
+
+impl Buffers {
+    /// # Safety
+    ///
+    /// No other reference to card `c`'s buffers may be live.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn card(&self, c: usize) -> Result<&mut DramBuffers, TtError> {
+        unsafe { (*self.0[c]).as_mut() }
+            .ok_or_else(|| TtError::unsupported("a mesh card without resident buffers"))
+    }
+}
+
 /// One card of a pair: what a [`CardEngine`] holds as its session.
 pub struct MeshCard<T: Bus> {
     pair: *mut Pair<T>,
@@ -109,7 +130,7 @@ impl<T: Bus> DerefMut for MeshCard<T> {
     }
 }
 
-impl<T: Bus> SessionSlot for MeshCard<T> {
+impl<T: Bus + Send> SessionSlot for MeshCard<T> {
     fn mesh_pair(&mut self) -> Option<&mut dyn PairOps> {
         Some(self)
     }
@@ -128,7 +149,7 @@ impl<T: Bus> Pair<T> {
     }
 }
 
-impl<T: Bus> PairOps for MeshCard<T> {
+impl<T: Bus + Send> PairOps for MeshCard<T> {
     fn card(&self) -> usize {
         self.card
     }
@@ -191,14 +212,19 @@ impl<T: Bus> PairOps for MeshCard<T> {
             .get(&trace)
             .ok_or_else(|| TtError::Device(format!("no pair trace {trace}")))?;
         pair.mesh.sync().map_err(mesh_err)?;
-        let t0 = Instant::now();
-        let mut write = [std::time::Duration::ZERO; 2];
-        for c in 0..2 {
+        // Each card's inputs written and outputs read on its own thread where the transports
+        // allow it (`Mesh::each_card`): the two cards' host work at once. Each call touches
+        // only its own card's buffers.
+        let buffers = Buffers(pair.buffers);
+        let writes = pair.mesh.each_card(|c, s| {
             let w = Instant::now();
-            let b = pair.buffers(c)?;
-            b.write_trace_inputs(pair.mesh.card(c), inputs[c])?;
-            write[c] = w.elapsed();
-        }
+            // SAFETY: card `c`'s buffers only, while the pair's thread waits in `each_card`.
+            let b = unsafe { buffers.card(c) }?;
+            b.write_trace_inputs(s, inputs[c])?;
+            Ok::<_, TtError>(w.elapsed())
+        });
+        let [w0, w1] = writes;
+        let write = [w0?, w1?];
         let t1 = Instant::now();
         pair.mesh.replay(t).map_err(mesh_err)?;
         let issue = t1.elapsed();
@@ -206,19 +232,20 @@ impl<T: Bus> PairOps for MeshCard<T> {
         pair.mesh.sync().map_err(mesh_err)?;
         let wait = t2.elapsed();
         let replay = t1.elapsed();
-        let mut runs: Vec<GenericTraceRun> = Vec::with_capacity(2);
-        for c in 0..2 {
+        let reads = pair.mesh.each_card(|c, s| {
             let r = Instant::now();
-            let b = pair.buffers(c)?;
-            let out = b.read_trace_outputs(pair.mesh.card(c), outputs[c])?;
-            runs.push(GenericTraceRun {
+            // SAFETY: as above.
+            let b = unsafe { buffers.card(c) }?;
+            let out = b.read_trace_outputs(s, outputs[c])?;
+            Ok::<_, TtError>(GenericTraceRun {
                 outputs: out,
                 write: write[c],
                 replay,
                 read: r.elapsed(),
-            });
-        }
-        let _ = t0;
+            })
+        });
+        let [r0, r1] = reads;
+        let runs = vec![r0?, r1?];
         let [a, b]: [GenericTraceRun; 2] = runs.try_into().map_err(|_| unreachable!()).unwrap();
         Ok(PairRun {
             runs: [a, b],
@@ -262,7 +289,7 @@ impl Default for PairConfig {
 /// Serve `serves` (card 0's device, then card 1's; from [`crate::attach_together`]) on two
 /// sessions joined by `links` into a mesh (`Mesh::new`: GDDR enabled on both, card 0 at each
 /// link's `a` end, `e1_image` the `eth_e1` mover), until both devices are detached.
-pub fn serve_pair<T: Bus>(
+pub fn serve_pair<T: Bus + Send>(
     serves: Vec<Serve>,
     sessions: [Session<T>; 2],
     links: [Link; 2],
