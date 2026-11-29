@@ -563,6 +563,11 @@ the whole step one trace a card (`tt_mnist::dp::TracedDpMesh`).
   against the transformer's 16 (one-card profiles), ~1.8 us a unit (`CALL` over the BAR), two cards in turn: W9's
   "replay's start".
 
+- **Both cards issued at once** (`2fa2a06` cherry-picked, per-card writes and reads through `Mesh::each_card`; owner,
+  `c5ba8ec`): MNIST **2.44 ms** per 128 images (52,546/s, ~1.06x one card), issue 0.318, wait 1.571, write 0.172; the
+  transformer **4.41 ms** per 8 (1,815/s, worse than 4.20), issue 0.131. A thread spawned per `each_card` call (three a
+  step, ~0.07-0.1 ms in all) costs the transformer more than the overlap saves it; a persistent worker (TP lane) next.
+
 ## F2: an Ethernet hop and a two-card exchange, device-driven (2026-11-29, cards 0 and 1)
 
 Roadmap W10, `docs/plans/tensor-parallelism.md` T1. The E1 movers' queue mode: lists loaded once, each transfer started

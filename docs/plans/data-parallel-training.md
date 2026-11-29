@@ -456,6 +456,16 @@ writes and output reads go through `Mesh::each_card` too (`mesh_pair`'s `PairOps
 `step295`. Predicted for MNIST: issue 0.435 -> ~0.24 ms, write 0.175 -> ~0.09, card 1's late start gone from the
 wait: **step ~2.1-2.2 ms (~1.2x one card)**.
 
+**Measured at `c5ba8ec`** (owner, clean checkout, cards reset): MNIST **2.44 ms** per 128 images (52,546/s, **~1.06x**
+one card; was 2.58): rank 0 write 0.172, replay 1.889 = issue **0.318** (was 0.435) + wait 1.571, read 0.014. The
+transformer **4.41 ms** per 8 (1,815/s; **worse** than 4.20): write 0.030, issue **0.131** (was 0.058), wait 3.916.
+The second thread is spawned on every call of `Mesh::each_card`, three times a step here (inputs, the replay's start,
+outputs), ~0.03 ms each: ~0.07-0.1 ms a step, which costs the transformer (whose issue was already small) more than
+it saves and eats part of MNIST's gain. The write, per card, did not shrink (0.17 ms for MNIST's 200 KB a card): run
+at once, the two cards' writes now overlap, but each is bound by its own host tilize and staging. Next (TP lane): a
+persistent worker thread in `Mesh` for card 1, to merge when named. Lever 1 (one write that unit 0 fans out to start
+a trace's units) has its own lane since 2026-11-29 (owner-approved, W9).
+
 **Levers, in order of size** (none the DP lane's to build; asked of the owners):
 1. **Start a trace's units without a `CALL` a unit** (W9, "The replay's start"; tt-kernels / firmware): one write that
    unit 0 fans out over the NoC. Saves ~0.4 ms a MNIST step here (~0.2 on one card): MNIST ~2.15 ms, **~1.2x**.
