@@ -285,6 +285,30 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
     destinations a gather site), and the trace's last gather's tensors to the next step's first. And a replay must
     not start on one card while the other still runs the last one's tail unless no slot of that tail is a
     destination of the first exchange (the decode loop reads its token each step, which syncs both).
+  - **Step 3's design (2026-11-29, not built), from the burn-tt survey.** The model runs on `Tt` (burn-fusion over
+    `TtBackend`); every op reaches an `Engine` method on 2-D `BufferId`s, views (`views.rs`) materialised by
+    `copy_blocks` / `repack`; `KmdEngine`'s methods are one-line forwards to `DramBuffers` with a `&mut Session`.
+    The perf contract's decode cannot run on ttsim (BF16 packs), so the engine is gated op by op on ttsim (F32,
+    BFP8 `B`) and as a model on silicon only.
+    - `TpEngine<T>` in `burn-tt` (`tp.rs`), over `Mesh` and a `DramBuffers` a card. A buffer is `Rep([id; 2])`
+      or `Parts` (a weight's per-card column parts, each a segment's share: `place_split(id, dim, &segments)`,
+      a new `Engine` method, a no-op on one card). **v1:** every op replicated on both cards (the same inputs,
+      the same ops, the same bits); a product of a `Rep` `A` (at most 32 rows) and a `Parts` `B` writes each part
+      into its view of a whole-width tensor on both cards and gathers it at once (`exchange_many_into`), the
+      result `Rep`; a large `Rep` `B` (the tied head) is split by views of it, no weight moved. A `Parts` buffer
+      read by any other op is refused by name. **v2** (after v1's step is measured): splits that stay split
+      (`silu(gate) * up` on alike splits, column slices within a segment, by-head blocks of RoPE, the cache and
+      attention), gathered only where an op needs the whole.
+    - **Cross-card reuse rules** (beyond the barrier fix above, which orders an exchange against its own card's
+      ops): a card passes exchange `i` once the other's half arrived; the other card sends `i + 1` once it passed
+      `i`. So (a) a gather destination must never take slots freed after the previous exchange was enqueued (a
+      session's own temporaries are freed inside ops, out of the engine's sight): destinations come from an
+      engine-owned pool never given back to the allocator, and a pooled tensor freed (by Burn) after exchange
+      `f` is a destination again only from exchange `f + 2`; (b) a sent tensor stays allocated until the next
+      exchange is enqueued; (c) in a trace the same rules hold cyclically across the replay boundary, checked at
+      `end_trace`, refused by name where a destination of the trace's first exchange is in use after its last.
+      A ttsim negative control: the second exchange into a destination whose reader the other card has not
+      reached (a card held back, as `step291`'s gate does).
   - **Fused weights split by segment, not by halves of the whole:** `qkv` (`[q | k | v]`) and `gate|up` split in
     halves give card 0 all of `q` and card 1 all of `v`; card `c` must hold `[q_c | k_c | v_c]` (its heads of each)
     and `[gate_c | up_c]`. The loader's call names the fused segments' widths (`place_split(param, dim,
