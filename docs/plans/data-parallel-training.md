@@ -379,6 +379,43 @@ starting card 1 first or together), measured by the new issue / wait split befor
   matters more), and both with `TT_PROFILE_DETAIL=full` (data entries timed one by one), which may time the copies
   apart from the SGD in their list.
 
+## The meter's runs (2026-11-29, owner's, at `c60e0eb`, cards reset before and between)
+
+| Run (Ethernet, bucketed, one trace a card) | Step | Throughput | Per rank: write / replay (issue + wait) / read |
+|---|---|---|---|
+| MNIST | 2.83 ms / 128 | 45,220 images/s | 0.153 and 0.144 / 2.360 (**issue 0.759** + **wait 1.601**) / 0.012 and 0.010 |
+| Transformer | 4.51 ms / 8 | 1,775 sequences/s | 0.025 and 0.019 / 4.253 (issue 0.314 + wait 3.940) |
+
+- **The issue is 0.76 ms on MNIST, 0.31 on the transformer**: `Mesh::replay` reloads both senders' lists over the BAR
+  every replay (MNIST's ~18-24 transfers a direction, with their pieces; the transformer's fewer, larger-grained
+  ones), then starts card 0's trace and card 1's, one after the other. It grows with the list, so it is the largest
+  part of the ~0.57 ms "fixed" the two-model fit found, and for MNIST more than the exchange's own ~0.25. It is
+  the TP lane's (`mesh.rs`): **load the lists once into E1 and reuse them** (a replay's transfers are the capture's,
+  in order), or start the traces before the reload of the other sender, each card's list reloaded only as its sends
+  are rung. With the lists resident, MNIST's step predicts ~2.83 - 0.76 + ~0.05 (start both) = **~2.1 ms, ~1.3x one
+  card**; the transformer ~4.2 ms, ~1.8x.
+- **The wait is 1.60 ms on MNIST**: the backward pass, the exchange, the fold and SGD on the cards, and card 0's wait
+  for card 1's later start. The TP lane's decomposition (`1795968174`): the exchange op alone is 1.15 us, E1's path per
+  exchange 2.9 us (4 KiB) / 7.5 us (64 KiB), but a traced exchange is 10.5 / 39.3 us: ~0.5 us a KiB unaccounted on the
+  Tensix side, which over MNIST's 2.30 MB is ~1.1 ms if it holds at this size. That, not the wire, is the likely
+  largest part of the wait past one card's ~1.2 ms of work, and is the TP lane's to find.
+- **The pair's profile panicked** (`TT_PROFILE=target/profile/dp_eth`): the first capture's exchange failed on card 0
+  ("queued list 15846, `mesh exchange`, on tile (1, 2) failed at op 0x0: descriptor 15847 did not finish"), as the TP
+  lane's profiled mesh bench did: the profile firmware and `Mesh` do not work together yet (TP lane). The second
+  message ("a host-run kernel during a trace capture") was a consequence on the DP side: the panic left both cards
+  capturing (the step panicked inside `PairTrace::capture`), so the profile's read at detach was refused. **Fixed**:
+  `PairTrace::capture` ends and releases the capture if its step panics; gate
+  `step296_dp_ethernet::a_capture_that_panics_leaves_neither_card_capturing` (ttsim: after a step panics inside its
+  capture both cards read back and a new capture replays; fails with the fix disabled).
+- **Z-#5's profiles** (card 0, `TT_PROFILE_DETAIL=full`): the transformer's directory was populated (16:07, the same
+  minute as MNIST's): it is written when the device detaches at the end of the run, so an early look finds it empty.
+  MNIST: in the update list (100.7 us a replay: twelve SGD ops and six `copy_into` lists), the copies' run reads are
+  ~22.9 us on unit 0 (24 `READ_RUN`s; the SGD ops read by gathers), **1.7% of the 1.36 ms step, 2.8% of the card's 831
+  us replay**. The transformer's update and copies fall outside its profile's stamp windows (51 ops, 47 covered, 12
+  replays overflowed, 1.8 ms of a 3.9 ms profiled replay in no covered span): not measurable from it; its 19 copies of
+  167 KB estimated 0.5-1.6% of the step. **Verdict: killed** under the 3% rule (MNIST measured, the transformer
+  estimated); row in failed-approaches. No code was built.
+
 ## Stage 3: from the zero-copy proposal (queued; measure first)
 
 The TP lane's proposal (`docs/proposals/zero-copy.md` on `tp-mesh`, read-only here) ranks two training items.
@@ -409,7 +446,7 @@ other two held until their measurements say they clear 3%.
       (same model, same contract, medians), or if the bucketed exchange is already under 3% of the step (the first
       measurement: the breakdown's exchange time on silicon, bucketed). Depends on the slotted ring in E1 (the TP
       lane's Z1).
-- [ ] **Z-#5, training parameters updated in place** (proposal item 5): the optimizer's update writes each
+- [x] **Killed** (2026-11-29, below and failed-approaches "Training"). **Z-#5, training parameters updated in place** (proposal item 5): the optimizer's update writes each
       parameter's own buffer (donated, as the KV cache's write is), instead of a new tensor and one `copy_into` a
       parameter a step (`burn-tt/src/trace.rs:1211-1228`, `TracedTrainingStep`; and the same pairs in
       `TracedInference::capture_training` and `PairTrace`, which DP's traces use). Bit for bit (same arithmetic,

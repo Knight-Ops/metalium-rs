@@ -549,6 +549,14 @@ the whole step one trace a card (`tt_mnist::dp::TracedDpMesh`).
   (101.5 us of an 831.5 us replay); by bytes ~29 us, 2.1% of the 1.36 ms step. The transformer's profile directory
   was empty. Not decided.
 
+- **Metered** (owner, `c60e0eb`): MNIST 2.83 ms a step (45,220 images/s); a replay 2.360 = **issue 0.759** (both
+  senders' lists reloaded over the BAR, both traces started, one after the other) + **wait 1.601**. The transformer
+  4.51 ms (1,775/s): issue 0.314 + wait 3.940. The issue, which grows with the transfer lists, is most of the "fixed"
+  cost; the TP lane's decomposition (`1795968174`) leaves ~0.5 us a KiB on the Tensix side of a traced exchange
+  unaccounted, the likely largest part of the wait past one card's work.
+- **Z-#5 killed:** MNIST's six copies' run reads ~22.9 us a replay, 1.7% of the step (`TT_PROFILE_DETAIL=full`); the
+  transformer's update fell outside its profile's stamp windows (estimated 0.5-1.6%).
+
 ## F2: an Ethernet hop and a two-card exchange, device-driven (2026-11-29, cards 0 and 1)
 
 Roadmap W10, `docs/plans/tensor-parallelism.md` T1. The E1 movers' queue mode: lists loaded once, each transfer started

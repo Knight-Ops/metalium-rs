@@ -164,6 +164,12 @@ How to add a row:
 | `record::GATHER_INDEXED` resolved inside the shared record expansion (`expand_for`): by a recursive call, or into a local copy before the one body | The recursive form (+832 B in B's image) outlined the expansion from `dm_b::run_record` (10,800 -> 1,736 B there): the layout every model's gathers run in moved, which the C1 layout work measured at 2-3% a model. The local copy kept it inlined but cost +2.5 KB (the compiler then outlined `pad`) | Resolved outside the expansion instead: the B mover resolves the record in its own copy after waiting for the index, the host's `expand`/`expand_reads` before they expand; +808 B, `run_record` 10,660 B, the gathers' code unchanged | No | [sparse-moe.md](../completed-plans/sparse-moe.md), phase 2 |
 | Gathering each token's experts into one product on the host (Inkling's burn-flex oracle) | 18.5 min for the host gate; ~255 MB copied a token a visit | Expert by expert (each routed expert's tokens through its products) is the reference's order and 3.9 min | No | [inkling-2-mini.md](../plans/inkling-2-mini.md) |
 
+## Training
+
+| Approach | Measured | Why dropped | Retry only if | Evidence |
+|---|---|---|---|---|
+| Training parameters updated in place instead of one `copy_into` a parameter a step (zero-copy proposal item 5, K8; never built) | MNIST 784-512-256-10, card 0, `TT_PROFILE_DETAIL=full`: the six copies' run reads ~22.9 us a replay (unit 0), in one list with SGD (100.7 us); 1.7% of the 1.36 ms step, 2.8% of the 831 us card replay. The transformer's update ops fell outside the profile's stamp windows (4 of 51 ops uncovered); 19 small copies estimated 0.5-1.6% of its 3.77 ms step | Under the proposal's 3% kill on the step | A model whose parameters are a large share of a step's bytes (full fine-tuning of an LLM, where the update is GDDR-bound), or a copy that the profile shows over 3% | [data-parallel-training.md](../plans/data-parallel-training.md) Stage 3, PL "Data-parallel training over the cards' Ethernet" |
+
 ## Knobs to delete
 
 These opt-in switches belong to rows above and are still read by the code as of 2026-11-09. Each should be removed

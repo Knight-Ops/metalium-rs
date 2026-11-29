@@ -434,3 +434,48 @@ fn a_data_parallel_step_over_ethernet_is_the_host_staged_one() {
         );
     });
 }
+
+/// A capture whose step panics inside it (an op or an exchange failing mid-capture, as the
+/// profile firmware's exchange did on silicon, run of 2026-11-29) leaves neither card capturing:
+/// both cards then read a tensor back, and a new capture opens and replays.
+#[test]
+fn a_capture_that_panics_leaves_neither_card_capturing() {
+    use burn_tt::mesh_pair::PairTrace;
+    with_mesh_pair(Config::default(), |d| {
+        let ins: [Vec<TtTensor>; 2] = [0, 1].map(|c| {
+            let t = part(&normals(64, 200 + c as u64), [2, 32], &d[c]);
+            t.ensure_resident();
+            vec![t]
+        });
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            PairTrace::capture(d, [&ins[0], &ins[1]], || {
+                let _ = exchange([&ins[0][0], &ins[1][0]]).unwrap();
+                panic!("a step failing inside its capture");
+            })
+        }));
+        assert!(failed.is_err(), "the step panicked");
+        // Reads are refused while a session captures: these would fail if a card still did.
+        for (c, t) in ins.iter().enumerate() {
+            assert_eq!(
+                read(t[0].clone()).len(),
+                64,
+                "card {c} reads back after the panic"
+            );
+        }
+        let (trace, _) = PairTrace::capture(d, [&ins[0], &ins[1]], || {
+            let [a, b] = exchange([&ins[0][0], &ins[1][0]]).unwrap();
+            ([vec![a], vec![b]], Vec::new())
+        })
+        .unwrap_or_else(|e| panic!("a capture after the panicked one: {e}"));
+        let x = [normals(64, 300), normals(64, 301)];
+        let run = trace
+            .run([
+                vec![InputPayload::F32(x[0].clone())],
+                vec![InputPayload::F32(x[1].clone())],
+            ])
+            .unwrap();
+        let got = |c: usize| run.runs[c].outputs[0].as_f32().unwrap().to_vec();
+        assert_eq!(bits(&got(0)), bits(&x[1]), "card 0 replayed card 1's input");
+        assert_eq!(bits(&got(1)), bits(&x[0]), "card 1 replayed card 0's input");
+    });
+}

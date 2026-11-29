@@ -707,7 +707,28 @@ impl PairTrace {
                     .end_trace()
             })?
         };
+        // If `f` panics (an op or an exchange failed inside the capture), the capture is ended
+        // and released on the way out, so neither card is left capturing: a later read (the
+        // profile mode's at detach, any download) is refused while a session captures.
+        struct Unwind([TtDevice; 2]);
+        impl Drop for Unwind {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let devices = self.0;
+                    let _ = server::try_run(devices[1], |_, _| ());
+                    let _ = server::try_run(devices[0], |e, _| {
+                        if let Some(p) = e.mesh_pair() {
+                            if let Ok(t) = p.end_trace() {
+                                p.release(t);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        let unwind = Unwind(devices);
         let (outs, updates) = f();
+        drop(unwind);
         let mut held = Vec::new();
         for (new, state) in updates {
             if new.device != state.device {
