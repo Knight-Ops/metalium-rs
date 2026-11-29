@@ -2125,9 +2125,14 @@ fn traced_generation_stream_ceiling() {
                 if nc_waits {
                     report_nc_waits(&burn_tt::probe_nc_waits(d).unwrap(), len, new);
                 }
+                // Not under the free-op probe: a freed norm's tail is storage no op writes, so its
+                // tokens can change from one generation to the next (timing only).
                 match &first {
                     None => first = Some(out.tokens.clone()),
-                    Some(t) => assert_eq!(&out.tokens, t, "{len}-token prompt, generation {i}"),
+                    Some(t) if free_ops.is_empty() => {
+                        assert_eq!(&out.tokens, t, "{len}-token prompt, generation {i}")
+                    }
+                    Some(_) => {}
                 }
                 if i >= WARMUPS {
                     prefill.push(ms(out.times[0]));
@@ -2374,4 +2379,54 @@ fn qwen35_traced_generation_in<B: tt_models::generate::TracedBackend>(suffix: &s
         }
         probe_free_ops_report(suffix);
     });
+}
+
+/// Inkling 2 Mini's decode step on `Tt` (performance contract, BFP4 experts, every tile), as
+/// `step278_inkling`'s gate times it but with no agreement asserted, so that
+/// [`probe_free_ops`] (`TT_PROBE_FREE_OPS`) can leave ops out (review G2.0). Traces built as the
+/// gate builds them (`Shapes::new(64, &[8])`, capture reuse on); then `TT_GEN_SAMPLES` greedy
+/// runs (default 3) of 32 tokens from its first prompt, every step past each run's first timed.
+#[test]
+#[ignore = "a benchmark: cargo xtask bench --filter silicon_bench_models"]
+fn inkling_traced_generation() {
+    use tt_models::generate::{Shapes, TracedGenerator};
+    use tt_models::inkling::{Inkling, INKLING_2_MINI};
+    use tt_models::prompt_sets::inkling_2_mini::CASES;
+    use tt_models::quant::Format;
+    let samples: usize = std::env::var("TT_GEN_SAMPLES").map_or(3, |v| v.parse().unwrap());
+    let free = probe_free_ops();
+    with_device(bench_config(), |d| {
+        conditions(card());
+        let (model, _) = Inkling::<burn_tt::Tt>::pretrained_for_inference(
+            &INKLING_2_MINI,
+            burn_tt::Numerics::Performance,
+            Format::Bfp4,
+            &d,
+        )
+        .unwrap();
+        burn_tt::set_capture_reuse(d, true).unwrap();
+        let name = format!("inkling-2-mini, BFP4 experts{free}");
+        let t0 = Instant::now();
+        let g =
+            TracedGenerator::new(&model, &Shapes::new(64, &[8]).with_prefixes(&[]), &d).unwrap();
+        report(
+            &format!("{name}, build"),
+            "ms",
+            "host",
+            Stats::of(vec![t0.elapsed().as_secs_f64() * 1e3]),
+        );
+        let mut steps = Vec::new();
+        for _ in 0..samples {
+            let run = g.generate_tokens(CASES[0].prompt, 32).unwrap();
+            steps.extend(run.times[1..].iter().map(|t| t.as_secs_f64() * 1e3));
+        }
+        report(
+            &format!("{name}, decode step, traced"),
+            "ms",
+            "host",
+            Stats::of(steps),
+        );
+        probe_free_ops_report(&free);
+    });
+    probe_free_ops_done();
 }

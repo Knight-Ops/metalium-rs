@@ -12,7 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
-| [G2.0: small-op families bounded by the free-op probe](#g20-small-op-families-bounded-by-the-free-op-probe-2026-11-29-card-0) | 2026-11-29 | `TT_PROBE_FREE_OPS` (generic free-op bound): 1.7B batch 1 adds -3.5 to -4.2%, +`silu_mul` -4.6%; batch 32 adds -2.2%, +`silu_mul` -6.4%; Qwen3.5-4B (residency off) element-wise -14.5%, `float_mul` -5.2%; the built add+norm +0.6% on reference (deleted); card 0 |
+| [G2.0: small-op families bounded by the free-op probe](#g20-small-op-families-bounded-by-the-free-op-probe-2026-11-29-card-0) | 2026-11-29 | `TT_PROBE_FREE_OPS` (generic free-op bound): 1.7B batch 1 adds -3.5 to -4.2%, +`silu_mul` -4.6%; batch 32 adds -2.2%, +`silu_mul` -6.4%; Qwen3.5-4B (residency off) element-wise -14.5%, `float_mul` -5.2%, adds / subs / `silu_mul` alone -3.2 / -2.6 / -2.9%; prefill `norm_tail` -7.8% (128 tokens), -5.3% (256); Inkling 2 Mini element-wise -22.1%, `float_tanh` -2.3%; the built add+norm +0.6% on reference (deleted); card 0 |
 | [F3: the writer's drain bounded](#f3-the-writers-drain-bounded-2026-11-28-card-0) | 2026-11-28 | which writes the next op leaves alone, per op and unit (the profile mode's new F3 ceiling): decode 0.8-2.2% of a step as an upper bound, 0.6-1.1% pro rata, on the 1.7B at batch 1 and 32 and Qwen3.5-4B; Qwen's 16-token prefill chunk 4.7-5.3% / 2.9-3.5%. Killed for decode, not built |
 | [B's read table read in place: the merge's 0.4 ms back](#bs-read-table-read-in-place-the-merges-04-ms-back-2026-11-28-card-1) | 2026-11-28 | the merged tree's +0.40 / +0.41 ms on Inkling 2 Mini bisected to main's `c8ec5e5` (a per-record copy of B's read table out of L1); the table kept in B's local data RAM and read in place: **85.2 / 91.6 ms** again, the gather's tile read 216.6 -> 213.6 cycles; card 1 |
 | [`SILU` on a decode row's rows](#silu-on-a-decode-rows-rows-2026-11-28-card-1) | 2026-11-28 | Qwen3.5-4B's lone `silu` row-limited after the golden's re-bless: -0.14 / -0.16 ms a decode step (-0.4%) |
@@ -518,6 +518,24 @@ its planned capture writes a zero-length attention-rows entry (code 5, `17959262
 | | `float_sub` | `1795963492` / `1795964125` | 33.986 / 34.008 | −0.91 (−2.6%) |
 | | `tt_silu_mul` | `1795963701` / `1795963912` | 33.840 / 33.961 | −1.00 (−2.9%) |
 
+**Prefill's `norm_tail`** (the probe's one label inside an op: an RMSNorm of more than one row runs its statistic and
+leaves out its `DIV` and gamma `MUL`, `tt_kernels::session::probe_norm_tail`; the 1.7B,
+`traced_generation_stream_ceiling`, host-timed prefill of one prompt):
+
+| prompt | off | `norm_tail` freed | vs off |
+|---|---|---|--:|
+| 128 tokens | `1795968457` / `1795969685`: 26.104 / 25.888 | `1795968870` / `1795969278`: 23.987 / 23.960 | −2.02 (−7.8%) |
+| 256 tokens | `1795970099` / `1795971314`: 43.222 / 43.242 | `1795970506` / `1795970911`: 40.811 / 41.041 | −2.31 (−5.3%) |
+
+The tail costs about 41-47 us a norm at either length: its ops' floors, not its bytes.
+
+**Inkling 2 Mini** (`silicon_bench_models::inkling_traced_generation`, new; `Tt`, BFP4 experts, card 0, decode-step
+medians): off `1795972929` / `1795975365`, 85.429 / 85.335 ms. Freed `float_add, float_sub, float_mul, float_tanh,
+float_neg, float_mul_scalar, float_div_scalar, float_add_scalar, float_sub_scalar, tt_sigmoid` (34,397 ops a run):
+`1795973483` / `1795974948`, 66.561 / 66.519, **−18.84 ms (−22.1%)**. Freed `float_tanh` (4,711): `1795973920` /
+`1795974432`, 83.400 / 83.391, −1.99 ms (−2.3%). The labels reach past the three chains predicted (6-12 ms) to the
+model's other element-wise ops.
+
 **Against the predictions** (written before the runs):
 - The 1.7B batch 1 arms fall inside theirs.
 - At batch 32, the adds fall inside (0.15-0.35 ms) but `silu_mul` misses: 0.71 ms by difference, because its
@@ -529,7 +547,9 @@ its planned capture writes a zero-length attention-rows entry (code 5, `17959262
 - The built add+norm keeps nothing of its 0.16 ms bound (`TT_ADD_RMS_NORM`, deleted: failed-approaches).
 
 **Verdict:** `tt_silu_mul` goes to G2.1 first (−4.1% at batch 32, −2.9% on Qwen); Qwen's adds and subs only as links
-of the DeltaNet chains. `float_add` alone does not, being under 3%
+of the DeltaNet chains. Prefill's `norm_tail` clears too (128 tokens inside its 1.5-2.5 ms prediction, 256 just
+under its 2.5-4.5), but its planned two-op build keeps about half, ~1 ms: borderline. Inkling's element-wise ops bound 22% of its step,
+the largest G2.1 target; `float_tanh` alone is under 3%. `float_add` alone does not, being under 3%
 at batch 32 and only borderline at batch 1. The batch-32 build took 1,617-1,838 s, shorter in the arms that free more
 ops.
 

@@ -12,6 +12,11 @@
 //! - **Negative control:** with only `float_mul` named, `x + y` runs (its bits are the sum's) and
 //!   nothing is counted.
 //! - **Index labels are refused by name** (a garbage index addresses out of bounds).
+//! - **`norm_tail`, inside the norm's op:** `burn_tt::rms_norm_as` of two rows keeps its statistic
+//!   and leaves out the division and the scale (counted once, the result's shape and dtype). A
+//!   decode row's norm runs, bit for bit. An F32 result (ttsim does not pack the BF16 one's
+//!   rounding, `pack_fmt_conv_mode` 0x105); the probe is the same for both. Negative control: with `float_add` named instead, the
+//!   two-row norm runs bit for bit and nothing is counted.
 
 use burn::tensor::{DType, Tensor, TensorData};
 use burn_tt::TtBackend;
@@ -123,4 +128,37 @@ fn index_labels_are_refused() {
         assert!(refused.is_err(), "{label} was accepted");
     }
     burn_tt::probe_free(&[]);
+}
+
+#[test]
+fn norm_tail_leaves_out_only_a_prefill_norm_s_tail() {
+    with_device(Config::default(), |d| {
+        let gamma = Tensor::<burn_tt::Tt, 1>::from_data(TensorData::new(data(7, 64), [64]), &d);
+        let norm = |rows: usize| {
+            let x = Tensor::<burn_tt::Tt, 3>::from_data(
+                TensorData::new(data(8, rows * 64), [1, rows, 64]),
+                &d,
+            );
+            burn_tt::rms_norm_as(&x, &gamma, 1e-5, DType::F32).expect("the norm on the device")
+        };
+        burn_tt::probe_free(&[]);
+        let (two, one) = (bits(norm(2)), bits(norm(1)));
+
+        burn_tt::probe_free(&["float_add"]);
+        assert_eq!(bits(norm(2)), two, "the norm with float_add named");
+        assert_eq!(burn_tt::probe_free_count(), 0, "nothing left out");
+
+        burn_tt::probe_free(&["norm_tail"]);
+        let left = norm(2);
+        assert_eq!(
+            (left.dims(), left.dtype()),
+            ([1, 2, 64], DType::F32),
+            "the stand-in's shape and dtype"
+        );
+        let _ = bits(left);
+        assert_eq!(burn_tt::probe_free_count(), 1, "the two-row tail left out");
+        assert_eq!(bits(norm(1)), one, "a decode row's norm runs");
+        assert_eq!(burn_tt::probe_free_count(), 1, "only the two-row tail");
+        burn_tt::probe_free(&[]);
+    });
 }

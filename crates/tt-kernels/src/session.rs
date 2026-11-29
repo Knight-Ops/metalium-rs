@@ -258,6 +258,27 @@ fn probing_background() -> Option<ProbeBackground> {
     *PROBE_BACKGROUND.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+static PROBE_NORM_TAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static NORM_TAILS_FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The free-op probe's `norm_tail` (review G2.0, `docs/plans/kernel-ceiling-and-l2-graph.md`):
+/// with it on, an RMSNorm of more than one row ([`Session::rms_norm_as`]'s three ops) runs its
+/// statistic and leaves out the division and the scale's product. Its result is storage of the
+/// result's shape and element type that no op writes. That bounds what folding the tail into one
+/// op (or into the statistic) can save. **Timing only: the result's values are garbage.** Resets
+/// the count. Process-wide; dev-facing (`burn_tt::probe_free(&["norm_tail"])`).
+#[doc(hidden)]
+pub fn probe_norm_tail(on: bool) {
+    PROBE_NORM_TAIL.store(on, std::sync::atomic::Ordering::SeqCst);
+    NORM_TAILS_FREED.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// How many norms' tails [`probe_norm_tail`] has left out since it was last set.
+#[doc(hidden)]
+pub fn probe_norm_tail_count() -> u64 {
+    NORM_TAILS_FREED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static PROBE_ROW_MISROUTE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -9030,6 +9051,13 @@ impl<T: Transport> Session<T> {
             && div.in_mode(self.math).kind == div.kind;
         if !fused {
             let stat = self.rms(a, eps)?;
+            if a.rows > 1 && PROBE_NORM_TAIL.load(std::sync::atomic::Ordering::Relaxed) {
+                self.free(stat)?;
+                let left = self.empty(a.rows, a.cols, out)?;
+                left.set_pad(tensor::Pad::Undefined);
+                NORM_TAILS_FREED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(left);
+            }
             // The division is the last op without a scale: it then makes `out`.
             let quotient = if gamma.is_some() { None } else { Some(out) };
             let normed = self.eltwise3_as(div, a, Some(&stat), None, quotient);

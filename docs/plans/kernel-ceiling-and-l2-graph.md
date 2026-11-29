@@ -640,6 +640,55 @@ building any.
       32 (−4.1%) and sits just under on Qwen (−2.9%), so it is G2.1's first chain. Its built gain still has to be
       predicted before it is built, and a built fusion keeps less than freeing. The adds and subs pay only as links
       of the DeltaNet chains they sit in.
+- **Prefill's `norm_tail`** (`burn_tt::probe_free(&["norm_tail"])`, `tt_kernels::session::probe_norm_tail`; gate
+  `step284`, its negative control the decode row's norm left out too): an RMSNorm of more than one row keeps its
+  statistic, and its column `DIV` and gamma `MUL` are left out, the result storage no op writes.
+  - Prediction, before the runs (the 1.7B, `traced_generation_stream_ceiling`, host-timed prefill of one prompt;
+    the 2026-11-16 profile put the norm's three ops at 3.1 ms of a 29.6 ms 128-token chunk): the 128-token prefill
+    1.5-2.5 ms faster (5-8%), the 256-token one 2.5-4.5 ms. Clears 3% at both.
+  - **Measured** (card 0, performance contract, ABBA, host-timed prefill medians; 2,205 tails a run, 49 a pass):
+
+    | prompt | off | `norm_tail` freed | vs off |
+    |---|---|---|--:|
+    | 128 tokens | `1795968457` / `1795969685`: 26.104 / 25.888 | `1795968870` / `1795969278`: 23.987 / 23.960 | **−2.02 ms (−7.8%)** |
+    | 256 tokens | `1795970099` / `1795971314`: 43.222 / 43.242 | `1795970506` / `1795970911`: 40.811 / 41.041 | **−2.31 ms (−5.3%)** |
+
+    - 128 tokens falls inside its prediction; 256 falls just under (2.31 against 2.5-4.5 ms).
+    - **The tail costs its ops' floors, not its bytes:** 41 us a norm at 128 rows and 47 at 256, for twice the
+      rows. So a built form keeps what it removes in ops. The two-op form G2.1 plans (the statistic, then one chain
+      op for `DIV` + gamma `MUL`) removes one of the tail's two ops, so about half: ~1.0 ms at 128 tokens (3.9%),
+      ~1.2 ms at 256 (2.7%). Borderline at 128, under at 256. One op (W7's `sfpu_rms` port, with the tail inside)
+      would keep most of it.
+    - The decode step is unchanged in every arm (8.19-8.74 ms): the probe frees only norms of more than one row.
+    - **Verdict:** the bound clears 3% at both lengths. Its two-op build is borderline, so it goes to G2.1 behind
+      `silu_mul`, with its gain predicted before it is built.
+- **Inkling 2 Mini** (`silicon_bench_models::inkling_traced_generation`, new: `step278`'s timing without its
+  agreement asserts; `Tt`, BFP4 experts, card 0; 85.2 ms on card 1, 3% = 2.6 ms). Its chains share labels (the
+  experts' `softcap(g, 4) sigmoid(g) softcap(u, 25)` and the message gates' `(1 - tanh(zF)) x + tanh(zG) m` both use
+  `float_tanh` and `float_mul`), so they are bounded together and by their common op, not one family at a time.
+  - Prediction, before the runs: every element-wise label of the chains freed (`float_add, float_sub, float_mul,
+    float_tanh, float_neg, float_mul_scalar, float_div_scalar, float_add_scalar, float_sub_scalar, tt_sigmoid`)
+    6-12 ms (7-14%), against 12.3 ms of the chains' entries (3.1 + 4.4 + 4.8, inkling-speed.md 4e; the convolutions'
+    `cat` and `sum_dim` stay). `float_tanh` alone 1.5-3 ms. Both clear 3%; G2.1's chain fuser would keep about
+    half of the first (Inkling's `n - 1` floors).
+  - **Measured** (card 0, ABBA, host-timed decode-step medians, 3 x 31 steps a run):
+
+    | arm | runs | step (ms) | vs off |
+    |---|---|--:|--:|
+    | off | `1795972929` / `1795975365` | 85.429 / 85.335 | |
+    | the ten labels freed (34,397 ops a run) | `1795973483` / `1795974948` | 66.561 / 66.519 | **−18.84 ms (−22.1%)** |
+    | `float_tanh` freed (4,711) | `1795973920` / `1795974432` | 83.400 / 83.391 | −1.99 ms (−2.3%) |
+
+    - The step with nothing freed is the lane's own 85.2 ms (card 1), here on card 0.
+    - **The ten labels miss high** (6-12 ms predicted): the labels reach past the three chains. `float_mul` and
+      `float_add` are also the model's other lone element-wise ops (the residual adds, the routing weights'
+      scaling, the convolutions' `mul` and `add`). So 18.8 ms bounds Inkling's whole element-wise traffic, not
+      the three chains alone: 22% of the step, in line with the 52.2 ms its 3,046 entries under 40 us take.
+    - `float_tanh` alone is inside its prediction and under 3%: no op is worth fusing alone.
+    - The build is faster in the freed arm (161-162 against 273-285 s), as at the 1.7B's batch 32: a host cost a
+      recorded op.
+    - **Verdict:** Inkling is G2.1's largest target. A chain fuser over its element-wise ops keeps at most what
+      it removes in floors. Its prediction starts from the `n - 1` rule over the chains' measured op counts.
 - **Decision:**
   - a family whose free bound is under 3% on every workload gets a failed-approaches row (H10's revisit, per family);
   - one that clears gets a built-gain prediction (a built fusion keeps less than freeing: `TT_ADD_RMS_NORM`), then

@@ -12,6 +12,9 @@
 //! model, and the step runs as if those ops were fused away for nothing: an upper bound on what any
 //! fusion of them can save. **Timing only: every value downstream is wrong.**
 //!
+//! `norm_tail` is the one label inside an op: an RMSNorm of more than one row (prefill's three ops)
+//! runs its statistic, and its division and scale are left out (`tt_kernels::session::probe_norm_tail`).
+//!
 //! Ops that make or feed indices are refused by name: a garbage index addresses out of bounds.
 //! Process-wide; dev-facing; never set by a shipped path.
 
@@ -29,6 +32,10 @@ static FREED: AtomicU64 = AtomicU64::new(0);
 /// in place (a consumer sees a shared handle).
 type StandIns = Vec<(TtDevice, burn_backend::Shape, DType, TtTensor)>;
 static STAND_INS: Mutex<StandIns> = Mutex::new(Vec::new());
+
+/// Not a Burn op's label: an RMSNorm of more than one row keeps its statistic and leaves out the
+/// division and the scale's product, inside the norm's op (`tt_kernels::session::probe_norm_tail`).
+const NORM_TAIL: &str = "norm_tail";
 
 /// Labels a free op may never carry: their results are, or become, indices.
 const REFUSED: [&str; 8] = [
@@ -57,12 +64,13 @@ pub fn probe_free(labels: &[&'static str]) {
     *FREE.write().unwrap_or_else(|p| p.into_inner()) = labels.to_vec();
     ON.store(!labels.is_empty(), Ordering::SeqCst);
     FREED.store(0, Ordering::SeqCst);
+    tt_kernels::session::probe_norm_tail(labels.contains(&NORM_TAIL));
 }
 
-/// How many ops the probe has left out since it was last set.
+/// How many ops the probe has left out since it was last set (a norm's tail counts as one).
 #[doc(hidden)]
 pub fn probe_free_count() -> u64 {
-    FREED.load(Ordering::Relaxed)
+    FREED.load(Ordering::Relaxed) + tt_kernels::session::probe_norm_tail_count()
 }
 
 /// What a left-out op returns in place of its result of `shape` and `dtype`, or `None` where the
