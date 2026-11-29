@@ -470,13 +470,37 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
      in v1; a block one tile column off runs whole, gathered first, bit for bit); mutation (every card's block
      at its block's first column) fails it; the traced chain and the tied head now gather when read; step292
      7 of 7, step291 15 of 15.
-     **Next (not built): attention by head.** `qkv` held split reaches RoPE (`rope_blocks`, by head), the
-     cache's writes (`scatter_rows_into` / `assign_rows`) and `attention_rows` as blocks of each card's heads;
-     each needs a split form as `split_eltwise` is for element-wise ops (the heads a card holds are contiguous
-     columns of each segment, `deal`), and the KV cache a placement of its own: each card's heads only, half
-     the GDDR (the scaling win), which the whole-width-with-valid-columns form here does not give. Then the
-     head's pick on halves (argmax on each card's vocabulary half, the (value, index) pairs exchanged, ties to
-     the lower id).
+     **Silicon (`4a316d0`, cards 0 and 1, coordinator):** `silicon_tp_gather` 3 of 3; `silicon_tp_decode` 2 of 2,
+     every logit row bit for bit one card's (484 s; v1 at `7925d8e` 598 s, the same tokens, burn-flex top-1 17 of 17,
+     the doubled-half control biting); the withheld gather reported 3.0 s after the park. **Bench pending:** ABBA A /
+     V1 / V2 / V2 / V1 / A (`traced_generation_stream_ceiling`, `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`; V1 =
+     `TT_TOPOLOGY=tp:0,1 TT_TP_GATHER=at-once`, V2 = `TT_TOPOLOGY=tp:0,1`), predicted ~7.56 / ~6.9 / ~6.0 ms.
+  9. **v2 part 2: attention by head (design 2026-11-29, before building).** Today `qkv`'s split result is gathered
+     whole when RoPE reads it: F32 `[1, 6144]`, 96 tiles a card (384 KiB) a layer. By head, nothing of `qkv` is
+     gathered: RoPE, the cast of `v`, the cache's writes and attention run on each card's heads, and the first gather
+     is attention's context as `o`'s `A`, F32 `[1, 2048]`, 32 tiles a card (128 KiB).
+     - **Prediction (big-bet rule):** at ~22 GB/s plus ~3 us a gather, 384 KiB is ~20.5 us and 128 KiB ~9 us: **-11.5
+       us a layer, ~-0.28 ms a step** (-0.2 to -0.35) against part 1, under the performance contract, bit for bit one
+       card's. RoPE and attention on half the heads gain ~nothing (a head a unit already, 32 heads under 120 units).
+       **GDDR:** the KV cache halves a card (the 1.7B at 2,048 positions: 400 -> 200 MB a card; an 8B's 32 layers of 8
+       KV heads of 128: 268 -> 134 MB), which is what scales a model or a context past one card.
+     - **Kill:** the split step not at least 0.14 ms (half the prediction, ~1.9%) faster than part 1's in an ABBA the
+       same day: the by-head forms (RoPE, cast, attention, the batched products) are deleted and a failed-approaches
+       row added; the cache's placement by heads stays only if the capacity use wants it (a separate decision).
+     - **Placement by heads.** `deal` rounds each segment's half up to a tile column; by head it rounds up to a
+       *unit* a segment: `q`'s `groups * head_dim` (a key/value head's query heads stay with it), `k`'s and `v`'s
+       `head_dim` (`Engine::place_split` takes `(width, unit)` segments; `burn_tt::tp::place_split` keeps units of
+       32). The KV cache (position-major `[max_len, kv_heads * head_dim]` a layer) is placed by heads when it is made
+       (`FixedCache`, a model-generic call: each card holds its heads' columns only, a narrow tensor: half the GDDR).
+     - **Split forms** (each where its operands are split alike, else gathered first, bit for bit either way):
+       RoPE (`Session::rope_into`, each card's heads into its columns of a destination), the cast of `v` (an
+       element-wise op into a destination), the cache's writes (`scatter_rows_into` / `scatter_rows` on each card's
+       part with its columns of the row), decode attention (`Session::attention_rows_into`: each card the items
+       whose `k`/`v` blocks are in its part, rebased; the context held split, gathered as `o`'s `A`). A prompt
+       chunk's composed attention (batched `Q K^T`, `softmax_rows`, batched `P V`, the context's copy) runs each
+       product on both cards with every item, an item whose block is the other card's pointed at a block of its own
+       part (its rows garbage): a result valid in each card's items' rows, never gathered; the context's copy
+       makes it a column split again. Any other reader of the cache or of such a result is refused by name.
 - **Staged silicon order (mechanism first):** the column-view and view-exchange gates' silicon twins on cards 0 and 1,
   then `silicon_tp_decode`, then the bench; from the clean bench checkout.
 - Then T5 (Inkling's expert split), as "Inkling 2 Mini across two cards" below.
