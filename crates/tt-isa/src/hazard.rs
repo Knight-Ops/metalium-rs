@@ -316,6 +316,36 @@ fn missed_by_stalling(mnemonic: &str) -> bool {
     )
 }
 
+/// A semaphore handover: `SEMWAIT` holds a mask until `SEMGET`, which arms it
+/// until the first data consumer must hold it.
+enum SemHandoff {
+    Idle,
+    Waited(u32),
+    Armed(u32),
+}
+
+impl SemHandoff {
+    fn wait(&mut self, mask: u32) {
+        *self = Self::Waited(mask);
+    }
+
+    fn get(&mut self) {
+        *self = match *self {
+            Self::Waited(mask) => Self::Armed(mask),
+            _ => Self::Idle,
+        };
+    }
+
+    fn consume(&mut self) -> Option<u32> {
+        if let Self::Armed(mask) = *self {
+            *self = Self::Idle;
+            Some(mask)
+        } else {
+            None
+        }
+    }
+}
+
 /// Check `stream` and report every finding through `found`. `closed`: the stream
 /// is a whole role program, so it must leave nothing in flight.
 pub fn check(
@@ -328,8 +358,8 @@ pub fn check(
     let mut protected = [!0u32; Unit::COUNT];
     // Instructions issued since each unit last had work issued.
     let mut gap = [u32::MAX; Unit::COUNT];
-    let mut last_semwait: Option<u32> = None;
-    let mut armed_take: Option<u32> = None;
+    let mut handoff = SemHandoff::Idle;
+    // Effects that apply only to the next instruction.
     let mut after_mad = false;
     let mut after_shiftmask = false;
     let mut n = 0usize;
@@ -402,7 +432,7 @@ pub fn check(
             Class::Unpack | Class::Pack | Class::Matrix | Class::Sfpu
         ) && name != "SFPNOP"
         {
-            if let Some(mask) = armed_take.take() {
+            if let Some(mask) = handoff.consume() {
                 if mask & held == 0 {
                     flag(Kind::TakeNotHeld, None);
                 }
@@ -473,8 +503,8 @@ pub fn check(
                     });
                 }
             }
-            "SEMWAIT" => last_semwait = Some(masks(i).0),
-            "SEMGET" => armed_take = last_semwait.take(),
+            "SEMWAIT" => handoff.wait(masks(i).0),
+            "SEMGET" => handoff.get(),
             _ => {}
         }
         after_mad = class == Class::Sfpu && missed_by_stalling(name);
