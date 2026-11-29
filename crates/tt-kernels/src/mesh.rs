@@ -133,6 +133,121 @@ pub struct Mesh<T: Transport> {
     loaded: [Option<u64>; 2],
     /// The next [`MeshTrace`] number.
     next_trace: u64,
+    /// The thread that runs card 1's half of [`Mesh::each_card`], started
+    /// on its first use on silicon and kept for the mesh's life: a thread
+    /// spawned a call cost ~0.07-0.1 ms (run `1795972743`).
+    worker: Option<Worker>,
+}
+
+/// A job for [`Worker`]: card 1's half of one [`Mesh::each_card`], its
+/// borrows' lifetimes erased (see there).
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+/// One persistent thread that runs jobs one at a time and reports each one's
+/// end (a panic included) on `done`.
+struct Worker {
+    jobs: Option<std::sync::mpsc::Sender<Job>>,
+    done: std::sync::mpsc::Receiver<std::thread::Result<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Worker {
+    fn spawn() -> Worker {
+        let (jobs, rx) = std::sync::mpsc::channel::<Job>();
+        let (tx, done) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("mesh card 1".into())
+            .spawn(move || {
+                for job in rx {
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    if tx.send(r).is_err() {
+                        return;
+                    }
+                }
+            })
+            .expect("the mesh's card-1 thread");
+        Worker {
+            jobs: Some(jobs),
+            done,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Worker {
+    /// `f(0, a)` on this thread and `f(1, b)` on the worker, at once; both
+    /// results, in order. A panic in either half is raised here once both
+    /// have ended.
+    fn both<A: Send, R: Send>(
+        &self,
+        a: &mut A,
+        b: &mut A,
+        f: &(impl Fn(usize, &mut A) -> R + Sync),
+    ) -> [R; 2] {
+        let mut r1: Option<R> = None;
+        let r0 = {
+            let slot = &mut r1;
+            let job: Box<dyn FnOnce() + Send + '_> = Box::new(move || *slot = Some(f(1, b)));
+            // SAFETY: the job borrows `b`, `r1` and `f` for this call only.
+            // `joined` waits, on every path out of this block (a panic in the
+            // first half included, through its `Drop`), until the worker has
+            // run the job and dropped it, so no borrow outlives what it
+            // borrows; and nothing else touches them meanwhile (the first
+            // half borrows `a` only). The scoped-thread pattern, with a thread
+            // kept instead of spawned a call.
+            let job: Job = unsafe { std::mem::transmute(job) };
+            let jobs = self.jobs.as_ref().expect("a live worker");
+            jobs.send(job).expect("the mesh's card-1 thread");
+            let mut joined = Joined {
+                done: &self.done,
+                finished: false,
+            };
+            let r0 = f(0, a);
+            if let Err(panic) = joined.wait() {
+                std::panic::resume_unwind(panic);
+            }
+            r0
+        };
+        [r0, r1.expect("the second half ran")]
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // Closing the channel ends the thread's loop.
+        self.jobs.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Waits, when dropped, for the job a [`Worker`] was sent: what makes the
+/// job's borrows sound, on every path out of [`Mesh::each_card`] (a panic in
+/// card 0's half included).
+struct Joined<'a> {
+    done: &'a std::sync::mpsc::Receiver<std::thread::Result<()>>,
+    /// The job's end has been received.
+    finished: bool,
+}
+
+impl Joined<'_> {
+    /// The job's end, once: a panic in it, or the thread gone, as `Err`.
+    fn wait(&mut self) -> std::thread::Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        self.done
+            .recv()
+            .unwrap_or_else(|_| Err(Box::new("the mesh's card-1 thread is gone")))
+    }
+}
+
+impl Drop for Joined<'_> {
+    fn drop(&mut self) {
+        let _ = self.wait();
+    }
 }
 
 /// The link direction card `s` sends in.
@@ -217,6 +332,7 @@ impl<T: Transport> Mesh<T> {
             fold: None,
             loaded: [None, None],
             next_trace: 0,
+            worker: None,
         })
     }
 
@@ -608,12 +724,13 @@ where
     }
 
     /// `f` on both cards' sessions at once, card 0's on this thread and card
-    /// 1's on another, where the transports allow it (silicon: two devices,
-    /// each its own file); one after the other, card 0 first, on a simulator
-    /// (ttsim is one process-wide library and is not reentrant). Each
-    /// card's result, in card order. For the host's per-card work around a
-    /// replay that need not wait for the other card: its start, a trace's
-    /// inputs written, its outputs read.
+    /// 1's on the mesh's own second thread (started once, kept), where the
+    /// transports allow it (silicon: two devices, each its own file); one
+    /// after the other, card 0 first, on a simulator (ttsim is one
+    /// process-wide library and is not reentrant). Each card's result, in
+    /// card order; a panic in either half is raised here once both ended.
+    /// For the host's per-card work around a replay that need not wait for
+    /// the other card: its start, a trace's inputs written, its outputs read.
     pub fn each_card<R: Send>(&mut self, f: impl Fn(usize, &mut Session<T>) -> R + Sync) -> [R; 2] {
         let simulated = self
             .cards
@@ -624,11 +741,8 @@ where
             let r0 = f(0, &mut c0.session);
             return [r0, f(1, &mut c1.session)];
         }
-        std::thread::scope(|scope| {
-            let other = scope.spawn(|| f(1, &mut c1.session));
-            let r0 = f(0, &mut c0.session);
-            [r0, other.join().expect("card 1's thread panicked")]
-        })
+        let worker = self.worker.get_or_insert_with(Worker::spawn);
+        worker.both(&mut c0.session, &mut c1.session, &f)
     }
 }
 
@@ -860,4 +974,52 @@ fn exchange_entries(words: NocCoord<Noc0>, k_out: u32, k_in: u32) -> Vec<[u32; 8
         ]);
     }
     entries
+}
+
+#[cfg(test)]
+mod worker {
+    use super::Worker;
+
+    #[test]
+    fn both_halves_run_at_once_on_one_kept_thread() {
+        let w = Worker::spawn();
+        let (mut a, mut b) = (vec![0u32], vec![0u32]);
+        // Each half waits for the other: run one after the other, this
+        // would never return.
+        let meet = std::sync::Barrier::new(2);
+        let ids = w.both(&mut a, &mut b, &|c, v: &mut Vec<u32>| {
+            meet.wait();
+            v.push(c as u32);
+            std::thread::current().id()
+        });
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!((a, b), (vec![0, 0], vec![0, 1]));
+        // The same thread every call.
+        for _ in 0..1000 {
+            let again = w.both(&mut 0u32, &mut 0u32, &|_, _| std::thread::current().id());
+            assert_eq!(again[1], ids[1]);
+        }
+    }
+
+    #[test]
+    fn a_panic_in_either_half_is_raised_after_both_end() {
+        let w = Worker::spawn();
+        for bad in [0usize, 1] {
+            let ended = std::sync::atomic::AtomicU32::new(0);
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                w.both(&mut (), &mut (), &|c, _| {
+                    if c == bad {
+                        panic!("half {c}");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })
+            }));
+            assert!(r.is_err(), "half {bad}'s panic");
+            // The other half had finished before the panic left `both`.
+            assert_eq!(ended.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+        // The worker survives a panic in its half.
+        assert_eq!(w.both(&mut 1u8, &mut 2u8, &|_, v| *v), [1, 2]);
+    }
 }
