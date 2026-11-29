@@ -2071,11 +2071,10 @@ Z0 (d) of `docs/proposals/zero-copy.md`, gate `step297_eth_push` (runs `17959719
   only, NoC #1 only, writes not alternating; each refusal was checked on ttsim before the run, and the 13 raw
   refusals held on silicon with nothing written.
 
-- **Hazard, open (2026-11-29): a stream of NoC atomics into an Ethernet tile's L1 that no ring consumes stalls an NC
-  for good.** One NC writing 16 KiB into an E1's TX slots and crediting its `ring::READY` after every page never
-  finished its list, twice: E1 held in reset (`1795977270`) and E1 live in ring mode with nothing loaded
-  (`1795977504`); cards reset after each. The same credits into a loaded, consuming ring passed thousands of times
-  (`ring_push_throughput`), and a few into a parked E1 passed (`step297`); ttsim finishes both streams. tt-metal never
-  NoC-atomics an ERISC's L1: its workers credit the router's stream registers by inline writes. Until the mechanism is
-  known (`silicon_bench_eth_ring::credit_probe_*`, each factor alone), **credit an Ethernet tile only while its E1 runs
-  a loaded ring that consumes the credits**, and never in a stream nobody drains.
+- **Credits into an Ethernet tile's L1 are safe; the two "hangs" were a bench deadlock (2026-11-29).** Isolated, every
+  stream passed (`credit_probe_*` at `b88c5e5`: 200 credits alone 140 us; 200 x (16-KiB write, credit) 270 us; the same
+  credits into a Tensix word 277 us), E1 live and consuming nothing. The stalls of `1795977270` and `1795977504` were
+  each the first list too long for one enqueue (513 entries: a credit a page) **behind a start gate**: the mover's list
+  ring holds 512 entries, so the host's second chunk waited for the gated first list to finish, which waited for the
+  gate the host opens after enqueueing. **A list held at a gate, with whatever is queued behind it, must fit the
+  mover's 512-entry ring** (`tt_isa::dm::LIST_MAX`); the bench asserts it now.

@@ -661,6 +661,11 @@ the time, so host-timed rows may be noisier (p10-p90 spreads were under 0.01 us)
     `TimedOut { seq: 85, done: 84 }`; ttsim finishes the same stream (step298
     `an_unconsumed_credit_stream_into_a_live_e1_finishes`). `e1_read_rate`: GDDR in 8 channels a page **8.8 GB/s**
     (worse than 4's 15.4: smaller pieces): pulling GDDR on NoC #1 is a dead end.
+  - **Credit probes at `b88c5e5`:** credits alone into a live idle E1 140.3 / 139.4 us for 200 (both processes);
+    writes into E1 with each credit into a Tensix word 276.6 / 276.8; writes then credits into E1 (the "failing
+    pattern") **passed**, 270.2 us; the paced variant failed fast on a bench bug (600 entries, past a list's 512:
+    `Invalid(LENGTH)`). So no hardware hazard: both earlier stalls were a bench deadlock (a gated list needing two
+    enqueues, the 512-entry ring full behind the gate; operating notes).
 
 - **What it means:** an exchange of a decode row's half (4-16 KiB) costs 2.5-3.0 us on the E1s, against the 15-us kill
   line and tt-metal's ~5-us all-gather. The doorbell read and the signal's atomic add ~1 us to a hop. The per-byte

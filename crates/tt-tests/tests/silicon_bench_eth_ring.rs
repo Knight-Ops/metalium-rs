@@ -961,7 +961,11 @@ fn nc_write_rate() {
             })
             .collect();
         let _ = tile(s.a, peer.0, peer.1);
-        const WRITES: u32 = 256;
+        // Pages a list: a gated list (and anything queued behind it) must fit
+        // the mover's 512-entry ring, or the host's enqueue waits for room only
+        // the gate's opening frees -- the deadlock `1795977270` and `-504` hit
+        // on their first two-chunk list (a credit a page: 513 entries).
+        let writes = |credit: bool| if credit { 200u32 } else { 256 };
         // (what, producers, into E1, credit a page)
         // The credit cases last: the one that failed before.
         for (what, producers, eth, credit) in [
@@ -987,7 +991,7 @@ fn nc_write_rate() {
                     let mut l = vec![[op::WAIT_CREDIT, gate, 0, 0, 0, 0, 0, 0]];
                     // Each producer its own 32 KiB of the slots, cycled.
                     let base = ring::TX_SLOTS as u32 + p as u32 * 0x8000;
-                    for k in 0..WRITES {
+                    for k in 0..writes(credit) {
                         let to = base + (k % 2) * 16384;
                         l.push(if eth {
                             [
@@ -1039,11 +1043,11 @@ fn nc_write_rate() {
                 for (nc, l) in ncs.iter_mut().zip(&lists) {
                     let mut l = l.clone();
                     l[0][2] = run + 1;
-                    let mut n = 0;
-                    for chunk in l.chunks(480) {
-                        n = nc.enqueue(s.a, &s.wa, chunk).unwrap();
-                    }
-                    last.push(n);
+                    assert!(
+                        l.len() <= tt_isa::dm::LIST_MAX as usize,
+                        "a gated list fits the ring"
+                    );
+                    last.push(nc.enqueue(s.a, &s.wa, &l).unwrap());
                 }
                 let t0 = Instant::now();
                 for &(x, y) in tiles.iter().take(producers) {
@@ -1056,9 +1060,12 @@ fn nc_write_rate() {
                 us.push(t0.elapsed().as_secs_f64() * 1e6);
             }
             report_rate(
-                &format!("Z1 push's writes alone: {what}, {producers} x {WRITES} x 16 KiB"),
+                &format!(
+                    "Z1 push's writes alone: {what}, {producers} x {} x 16 KiB",
+                    writes(credit)
+                ),
                 "host",
-                f64::from(WRITES * 16384) * producers as f64,
+                f64::from(writes(credit) * 16384) * producers as f64,
                 Stats::of(us),
                 None,
             );
@@ -1071,7 +1078,7 @@ fn nc_write_rate() {
 
 /// The credit stream that never finished on silicon (`1795977270` with E1
 /// parked, `1795977504` with E1 live and nothing loaded; ttsim finishes both:
-/// step297/step298 `..._finishes`), taken apart. One NC, one list of 200
+/// step297/step298 `..._finishes`), taken apart. One NC, one list of 160
 /// pages, E1 live in ring mode and consuming nothing; each probe its own test
 /// (one hang must not hide the others). On a timeout only the NC's own tile is
 /// read (never the Ethernet tile, which may not answer): its last credit's
@@ -1130,7 +1137,9 @@ fn credit_probe(what: &str, writes: bool, credit_tensix: bool, paced: bool) {
         })
         .unwrap();
         let mut list = Vec::new();
-        for k in 0..200u32 {
+        // 160 pages: a list fits the mover's 512 entries even paced (3 a
+        // page); `b88c5e5`'s 200 paced did not (`Invalid(LENGTH)`).
+        for k in 0..160u32 {
             if paced {
                 // Met at once (the word holds 1): the push bench's per-page
                 // wait on its `freed` word, without the waiting.
@@ -1152,7 +1161,7 @@ fn credit_probe(what: &str, writes: bool, credit_tensix: bool, paced: bool) {
         match nc.wait_for(s.a, &s.wa, n) {
             Ok(()) => {
                 println!(
-                    "MEASURE credit probe: {what}: 200 pages in {:.1} us",
+                    "MEASURE credit probe: {what}: 160 pages in {:.1} us",
                     t0.elapsed().as_secs_f64() * 1e6
                 );
                 nc.stop(s.a, &s.wa).unwrap();
