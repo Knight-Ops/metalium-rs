@@ -131,6 +131,10 @@ const LONG: &[(&str, u64)] = &[
         "step294_dp_mnist::training_over_ethernet_is_the_host_staged_run",
         600,
     ),
+    (
+        "step294_dp_mnist::resident_batches_train_as_the_written_ones",
+        600,
+    ),
     // 2,138 s on card 0, 1,472 of it burn-flex's 8,192-position reference (`1792941361`).
     (
         "step188_smollm2_1_7b::the_native_context_agrees_with_flex",

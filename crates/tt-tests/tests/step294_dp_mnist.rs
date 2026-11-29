@@ -501,6 +501,18 @@ fn train_dp_traced(
     devices: &[TtDevice],
     ethernet: bool,
 ) -> (Vec<f32>, Vec<Vec<u32>>) {
+    train_dp_traced_from(split, init, devices, ethernet, false)
+}
+
+/// [`train_dp_traced`]; with `resident`, each card's batches selected on the card from the
+/// training set kept there (`burn_tt::resident`), a replay writing row indices.
+fn train_dp_traced_from(
+    split: &Split,
+    init: &Init,
+    devices: &[TtDevice],
+    ethernet: bool,
+    resident: bool,
+) -> (Vec<f32>, Vec<Vec<u32>>) {
     use burn::tensor::TensorPrimitive;
     use burn_tt::InputPayload;
     use tt_mnist::dp::TracedDp;
@@ -517,10 +529,41 @@ fn train_dp_traced(
                 .collect::<Vec<i32>>(),
         )
     };
+    let sets: Vec<burn_tt::resident::ResidentSet> = match resident {
+        true => devices
+            .iter()
+            .map(|d| {
+                let labels: Vec<i32> = split.labels[..SAMPLES]
+                    .iter()
+                    .map(|&l| i32::from(l))
+                    .collect();
+                burn_tt::resident::ResidentSet::upload(
+                    d,
+                    vec![
+                        TensorData::new(
+                            split.images[..SAMPLES * PIXELS].to_vec(),
+                            [SAMPLES, PIXELS],
+                        ),
+                        TensorData::new(labels, [SAMPLES]),
+                    ],
+                    64 << 20,
+                )
+                .unwrap_or_else(|e| panic!("{e}"))
+            })
+            .collect(),
+        false => Vec::new(),
+    };
+    let idx_rows = |from: usize, r: usize| -> Vec<u32> {
+        let at = from + r * SHARD;
+        (at..at + SHARD).map(|i| i as u32).collect()
+    };
     let inputs: Vec<Vec<burn_tt::TtTensor>> = devices
         .iter()
         .enumerate()
         .map(|(r, d)| {
+            if resident {
+                return vec![sets[r].indices(&idx_rows(0, r)).unwrap().into_primitive()];
+            }
             let (x, y) = rows(0, r);
             let x = tt_mnist::trace::primitive_float(Tensor::<Ad, 2>::from_data(
                 TensorData::new(x, [SHARD, PIXELS]),
@@ -537,10 +580,27 @@ fn train_dp_traced(
         .collect();
     let weights_of: Box<dyn Fn() -> Vec<Vec<u32>>>;
     let loss = |m: &Mlp<Ad>, ins: &[burn_tt::TtTensor]| {
-        let x = Tensor::<Ad, 2>::from_inner(Tensor::from_primitive(TensorPrimitive::Float(
-            ins[0].clone(),
-        )));
-        let y = Tensor::<Ad, 1, Int>::from_inner(Tensor::from_primitive(ins[1].clone()));
+        let (x, y) = if resident {
+            let idx = Tensor::<TtBackend, 1, Int>::from_primitive(ins[0].clone());
+            let r = devices
+                .iter()
+                .position(|d| *d == idx.device())
+                .expect("a rank's device");
+            let mut cols = sets[r].batch(&idx).into_iter();
+            let x = cols.next().and_then(|c| c.float()).unwrap();
+            let y = cols.next().and_then(|c| c.int()).unwrap().reshape([SHARD]);
+            (
+                Tensor::<Ad, 2>::from_inner(x),
+                Tensor::<Ad, 1, Int>::from_inner(y),
+            )
+        } else {
+            (
+                Tensor::<Ad, 2>::from_inner(Tensor::from_primitive(TensorPrimitive::Float(
+                    ins[0].clone(),
+                ))),
+                Tensor::<Ad, 1, Int>::from_inner(Tensor::from_primitive(ins[1].clone())),
+            )
+        };
         CrossEntropyLossConfig::new()
             .init(&x.device())
             .forward(m.forward(x), y)
@@ -584,6 +644,9 @@ fn train_dp_traced(
             }
             let batches = (0..RANKS)
                 .map(|r| {
+                    if resident {
+                        return vec![InputPayload::Bits(idx_rows(from, r))];
+                    }
                     let (x, y) = rows(from, r);
                     vec![
                         InputPayload::F32(x),
@@ -733,5 +796,31 @@ fn training_over_ethernet_is_the_host_staged_run() {
             "the loss must fall: {:?}",
             eth.losses
         );
+    });
+}
+
+/// Stage 4 at model scale: the traced data-parallel MNIST run reading its batches from the training
+/// set kept on each card (`burn_tt::resident`, a replay writing row indices) is the run with its
+/// batches written, bit for bit, every step's loss and both replicas' weights: host-staged (two
+/// traces a card) and over Ethernet (one trace a card).
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload on two cards, silicon tier: cargo xtask silicon --release --device 0 --filter step294_dp_mnist"
+)]
+fn resident_batches_train_as_the_written_ones() {
+    let split = mnist::load(true);
+    let init = init();
+    with_devices(Config::default(), RANKS, |devices: &[TtDevice]| {
+        let written = train_dp_traced_from(&split, &init, devices, false, false);
+        let resident = train_dp_traced_from(&split, &init, devices, false, true);
+        assert_eq!(bits(&resident.0), bits(&written.0), "host-staged: losses");
+        assert_eq!(resident.1, written.1, "host-staged: weights");
+    });
+    tt_tests::burn_device::with_mesh_pair(Config::default(), |d: [TtDevice; 2]| {
+        let written = train_dp_traced_from(&split, &init, &d, true, false);
+        let resident = train_dp_traced_from(&split, &init, &d, true, true);
+        assert_eq!(bits(&resident.0), bits(&written.0), "Ethernet: losses");
+        assert_eq!(resident.1, written.1, "Ethernet: weights");
     });
 }

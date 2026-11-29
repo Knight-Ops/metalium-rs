@@ -93,6 +93,13 @@ step the index tensor is the trace's input: a replay writes `batch` indices (256
   expected ones; the budget refuses a set before uploading it. Silicon (both cards): `step294` gains the traced MNIST run
   with `--resident-data`'s path against the written-batch run, bit for bit, single card and data-parallel.
 
+**Built** (2026-11-29, ttsim only so far): `burn_tt::resident::ResidentSet` (`upload` with a byte budget, `indices`,
+`batch`, `check`); gate `step300_resident_batch` 3 of 3 on ttsim (rows bit for bit; in a trace each replay reads its
+own indices' rows, the targets reshaped on the card; another step's indices read that step's rows; over budget refused
+with nothing uploaded). Consumer: `tt-mnist --resident-data` (opt-in, budget 512 MiB) for traced training on one card
+and `--data-parallel` (host-staged and `--ethernet`). Silicon gate (not run):
+`step294_dp_mnist::resident_batches_train_as_the_written_ones`, both transports, bit for bit the written batches.
+
 ## The design decisions this builds on
 
 From `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3" (2026-10-14), restated in roadmap W10:
