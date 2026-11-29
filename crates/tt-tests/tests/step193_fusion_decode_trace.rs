@@ -223,8 +223,6 @@ fn a_decoder_on_tt_captures_and_replays_as_eagerly() {
 )]
 fn tt_and_tt_backend_compared() {
     with_device(Config::default(), |d| {
-        // A residual sum and its norm through the merged call (opt-in), compared bit for bit.
-        burn_tt::set_add_rms_norm(true);
         for (what, config) in configs() {
             let reference = Llama::<TtBackend>::new(&config, &d);
             let native = traced_run(&reference, &format!("TtBackend, {what}"), &d);
@@ -239,17 +237,17 @@ fn tt_and_tt_backend_compared() {
             }
             // Each SiLU and its `* up` one fused op on `Tt`, and each RMSNorm one op with its
             // scale on both (`burn_tt::rms_norm`, a custom operation in `Tt`'s stream): no
-            // `mean_dim` and no product by the scale on either. On `Tt` a norm after a residual
-            // sum is matched with the sum (`tt_add_rms_norm_scaled`).
+            // `mean_dim` and no product by the scale on either.
             assert_eq!(
                 (calls(&on_tt, "tt_silu_mul"), calls(&on_tt, "sigmoid")),
                 (calls(&native, "sigmoid"), 0),
                 "{what}: every silu(gate) * up fused"
             );
             assert!(calls(&native, "rms_norm") > 0, "{what}: TtBackend's norms");
-            assert!(
-                calls(&on_tt, "tt_add_rms_norm_scaled") > 0,
-                "{what}: residual sums matched with their norms"
+            assert_eq!(
+                calls(&on_tt, "rms_norm"),
+                calls(&native, "rms_norm"),
+                "{what}: Tt's norms are TtBackend's"
             );
             assert_eq!(
                 (

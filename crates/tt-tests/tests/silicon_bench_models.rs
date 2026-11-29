@@ -1091,10 +1091,11 @@ fn traced_batched_generation() {
         lengths.iter().all(|&l| l + new <= max_len),
         "TT_GEN_PROMPTS: a prompt and its {new} tokens past TT_GEN_MAX_LEN ({max_len})"
     );
+    let free = probe_free_ops();
     let probe = if skip_a {
-        ", A's gathers skipped (timing only)"
+        format!(", A's gathers skipped (timing only){free}")
     } else {
-        ""
+        free.clone()
     };
     // Sequence `s`'s prompt: [`gen_prompt`]'s ids shifted by the sequence.
     let prompt = |s: usize, len: usize| -> Vec<i32> {
@@ -1284,7 +1285,9 @@ fn traced_batched_generation() {
                 }
             }
         }
+        probe_free_ops_report(&free);
     });
+    probe_free_ops_done();
 }
 
 /// The prompt lengths [`traced_generation`] times.
@@ -1345,6 +1348,44 @@ fn weight_storage_probe() -> Option<Option<tt_models::quant::Format>> {
         "f32" => None,
         other => panic!("TT_WEIGHT_STORAGE={other}: bf16, bfp8, bfp4, bfp2 or f32"),
     })
+}
+
+/// `TT_PROBE_FREE_OPS` (comma-separated Burn op labels, the profile mode's: `float_add`,
+/// `tt_silu_mul`, `float_cast`, ...): every element-wise op charged to one of them is left out, its
+/// result one of its operands or a stand-in ([`burn_tt::probe_free`]): a fusion family's bound, the
+/// step as if those ops were fused away for nothing (review G2.0,
+/// `docs/plans/kernel-ceiling-and-l2-graph.md`). **Timing only.** Returns the tag to add to a run's
+/// name ("" when unset).
+fn probe_free_ops() -> String {
+    let labels: Vec<&'static str> = std::env::var("TT_PROBE_FREE_OPS").map_or(Vec::new(), |v| {
+        v.split(',')
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|l| &*Box::leak(l.to_string().into_boxed_str()))
+            .collect()
+    });
+    burn_tt::probe_free(&labels);
+    if labels.is_empty() {
+        String::new()
+    } else {
+        format!(", {} free (timing only)", labels.join("+"))
+    }
+}
+
+/// How many ops [`probe_free_ops`] left out; called where the run's work ran (inside
+/// `with_device`'s fork, whose count the parent never sees).
+fn probe_free_ops_report(tag: &str) {
+    if tag.contains(" free (timing only)") {
+        println!(
+            "PROBE FREE{tag}: {} ops left out",
+            burn_tt::probe_free_count()
+        );
+    }
+}
+
+/// The probe off.
+fn probe_free_ops_done() {
+    burn_tt::probe_free(&[]);
 }
 
 /// The numeric contract a model bench runs under (ADR 0006): `TT_NUMERICS` (`reference` or
@@ -1796,9 +1837,10 @@ fn traced_generation_on<B: tt_models::generate::TracedBackend>(
 /// With `TT_PROBE_ATTENTION_SPLIT=1`, each head's attention runs as two halves of its positions on
 /// two units with no exchange ([`tt_kernels::attention::probe_split`]; flash-decode's P0, timing only).
 ///
-/// With `TT_PROBE_FREE` (`adds`, `silu_mul` or `adds,silu_mul`), the model leaves those ops out
-/// ([`tt_models::llama::probe_free_consumers`]): the step with them made free, H10's bound
-/// (`docs/completed-plans/dataflow-compiler.md` F6.0). Timing only.
+/// With `TT_PROBE_FREE_OPS` (comma-separated Burn op labels, e.g. `float_add,tt_silu_mul`), those
+/// element-wise ops are left out, for any model ([`probe_free_ops`]): the step with them made free,
+/// a fusion family's bound (H10, `docs/completed-plans/dataflow-compiler.md` F6.0; review G2.0).
+/// Timing only.
 ///
 /// With `TT_PROBE_UNORDER` (comma-separated op labels, e.g. `tt_silu_mul`), captures drop the
 /// barriers on either side of those ops ([`tt_kernels::barriers::probe_unorder`]): each unit runs
@@ -1930,19 +1972,6 @@ fn traced_generation_stream_ceiling() {
     probe_space_report(true);
     let split = std::env::var("TT_PROBE_ATTENTION_SPLIT").is_ok_and(|v| v == "1");
     tt_kernels::attention::probe_split(split);
-    let dropped: Vec<String> = std::env::var("TT_PROBE_FREE").map_or(Vec::new(), |v| {
-        v.split(',').map(|l| l.trim().to_string()).collect()
-    });
-    if let Some(other) = dropped
-        .iter()
-        .find(|l| !["adds", "silu_mul"].contains(&l.as_str()))
-    {
-        panic!("TT_PROBE_FREE={other}: adds, silu_mul or both");
-    }
-    tt_models::llama::probe_free_consumers(
-        dropped.iter().any(|l| l == "adds"),
-        dropped.iter().any(|l| l == "silu_mul"),
-    );
     // The labels outlive the run: the probe holds them process-wide.
     let unordered: Vec<&'static str> = std::env::var("TT_PROBE_UNORDER").map_or(Vec::new(), |v| {
         v.split(',')
@@ -1950,8 +1979,15 @@ fn traced_generation_stream_ceiling() {
             .collect()
     });
     tt_kernels::barriers::probe_unorder(&unordered);
-    let mut dropped = dropped;
-    dropped.extend(unordered.iter().map(|l| format!("{l} unordered")));
+    let free_ops = probe_free_ops();
+    let mut dropped: Vec<String> = unordered.iter().map(|l| format!("{l} unordered")).collect();
+    if let Ok(ops) = std::env::var("TT_PROBE_FREE_OPS") {
+        dropped.extend(
+            ops.split(',')
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty()),
+        );
+    }
     let tag = if dropped.is_empty() {
         mode.clone()
     } else {
@@ -2154,6 +2190,7 @@ fn traced_generation_stream_ceiling() {
                 100.0 * ahead as f64 / (moved + ahead).max(1) as f64
             );
         }
+        probe_free_ops_report(&free_ops);
     });
     tt_kernels::tensor::probe_contiguous_b(None);
     tt_kernels::tensor::probe_deal(None);
@@ -2163,7 +2200,7 @@ fn traced_generation_stream_ceiling() {
     tt_kernels::tensor::probe_skip_batched_b_reads(false);
     probe_background_stream(None);
     probe_space_report(false);
-    tt_models::llama::probe_free_consumers(false, false);
+    probe_free_ops_done();
     tt_kernels::barriers::probe_unorder(&[]);
     tt_kernels::residency::probe_residency_plan(false);
 }
@@ -2192,6 +2229,13 @@ fn qwen35_traced_generation() {
 }
 
 fn qwen35_traced_generation_on<B: tt_models::generate::TracedBackend>(suffix: &str) {
+    let free = probe_free_ops();
+    let suffix = &format!("{suffix}{free}");
+    qwen35_traced_generation_in::<B>(suffix);
+    probe_free_ops_done();
+}
+
+fn qwen35_traced_generation_in<B: tt_models::generate::TracedBackend>(suffix: &str) {
     use tt_models::generate::{generate_fixed, Shapes, TracedGenerator};
     use tt_models::qwen35::{Qwen35, QWEN3_5_4B};
     let env = |key: &str, default: &str| std::env::var(key).unwrap_or_else(|_| default.into());
@@ -2328,5 +2372,6 @@ fn qwen35_traced_generation_on<B: tt_models::generate::TracedBackend>(suffix: &s
                 Stats::of([step_bytes / step_ms / 1e6]),
             );
         }
+        probe_free_ops_report(suffix);
     });
 }

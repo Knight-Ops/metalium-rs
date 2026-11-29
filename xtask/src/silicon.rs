@@ -127,16 +127,18 @@ const LONG: &[(&str, u64)] = &[
     // 116-135 s on card 0 (`1793030672`, `1793123716`): about the default, so it timed out at
     // 120.16 s in a run that otherwise passed (`1793216912`).
     ("step188_smollm2_1_7b::device_agrees_with_flex", 240),
-    // The performance contract's model gate: 357 s on card 0 for all eight prompts
-    // (`1794287910`), 287 s for the smoke run's two (`1794287596`), burn-flex's F32 run and three
-    // traced 1.7B builds each.
+    // The performance contract's model gate: burn-flex's F32 run and six traced 1.7B builds (three
+    // until F32 activations, the untied head and the F32 KV cache were added). The smoke run's two
+    // prompts: 678 s on card 0 (`1795961753`; it timed out at the old 500 s, `1795961127`). All
+    // eight prompts: 357 s with three builds (`1794287910`), not re-measured with six; its limit
+    // scales the smoke run's by the same ratio.
     (
         "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_under_each_contract",
-        660,
+        1400,
     ),
     (
         "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke",
-        500,
+        1150,
     ),
     // G0's model-scale gate: the 1.7B's traced build (~10 min on card 0, `1795884839`'s first build
     // 635 s) and Qwen3.5-4B's first four layers, each capture's graph checked against its oracle.

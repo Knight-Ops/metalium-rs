@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [G2.0: small-op families bounded by the free-op probe](#g20-small-op-families-bounded-by-the-free-op-probe-2026-11-29-card-0) | 2026-11-29 | `TT_PROBE_FREE_OPS` (generic free-op bound): 1.7B batch 1 adds -3.5 to -4.2%, +`silu_mul` -4.6%; batch 32 adds -2.2%, +`silu_mul` -6.4%; Qwen3.5-4B (residency off) element-wise -14.5%, `float_mul` -5.2%; the built add+norm +0.6% on reference (deleted); card 0 |
 | [F3: the writer's drain bounded](#f3-the-writers-drain-bounded-2026-11-28-card-0) | 2026-11-28 | which writes the next op leaves alone, per op and unit (the profile mode's new F3 ceiling): decode 0.8-2.2% of a step as an upper bound, 0.6-1.1% pro rata, on the 1.7B at batch 1 and 32 and Qwen3.5-4B; Qwen's 16-token prefill chunk 4.7-5.3% / 2.9-3.5%. Killed for decode, not built |
 | [B's read table read in place: the merge's 0.4 ms back](#bs-read-table-read-in-place-the-merges-04-ms-back-2026-11-28-card-1) | 2026-11-28 | the merged tree's +0.40 / +0.41 ms on Inkling 2 Mini bisected to main's `c8ec5e5` (a per-record copy of B's read table out of L1); the table kept in B's local data RAM and read in place: **85.2 / 91.6 ms** again, the gather's tile read 216.6 -> 213.6 cycles; card 1 |
 | [`SILU` on a decode row's rows](#silu-on-a-decode-rows-rows-2026-11-28-card-1) | 2026-11-28 | Qwen3.5-4B's lone `silu` row-limited after the golden's re-bless: -0.14 / -0.16 ms a decode step (-0.4%) |
@@ -485,6 +486,52 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## G2.0: small-op families bounded by the free-op probe (2026-11-29, card 0)
+
+The review's G2.0 ([plan](../plans/kernel-ceiling-and-l2-graph.md#g20-fusion-bounded-a-family-at-a-time-epilogues-and-small-op-chains-owner-2026-11-29-before-g1))
+bounds each fusion family before any is built. **The meter:** `burn_tt::probe_free` / `TT_PROBE_FREE_OPS=<labels>`
+(dev-only, timing only). An outermost Burn op with a named label is not run. Its result is its last operand of the
+same shape, dtype and device, else a zero stand-in. Index labels are refused. Gate: `step284_probe_free`. It
+replaces F6.0's 1.7B-only hook (`TT_PROBE_FREE=adds`), which it reproduced within noise (7.489 against
+7.459-7.531 ms).
+
+**Runs:** card 0, ABBA, host-timed decode-step medians. Every arm is performance contract unless marked
+reference. Qwen3.5-4B runs with `TT_RESIDENCY=0` in every arm: with `tt_silu_mul` or the top-level `float_add` freed,
+its planned capture writes a zero-length attention-rows entry (code 5, `1795926274`), a G1.2 item.
+
+| workload | arm | runs | step (ms) | vs off |
+|---|---|---|--:|--:|
+| 1.7B batch 1 (`traced_generation_stream_ceiling`) | off | `1795911762` / `1795913847` | 7.774 / 7.812 | |
+| | `float_add` | `1795912242` / `1795913450` / `1795914744` | 7.508 / 7.531 / 7.459 | −0.27 to −0.33 (−3.5 to −4.2%) |
+| | `float_add,tt_silu_mul` | `1795912681` / `1795913066` | 7.426 / 7.439 | −0.36 (−4.6%) |
+| 1.7B batch 1, reference | off | `1795915145` / `1795917236` | 9.781 / 9.807 | |
+| | `TT_ADD_RMS_NORM=1` (built) | `1795915555` / `1795916767` | 9.855 / 9.857 | +0.06 (+0.6%) |
+| | `float_add` | `1795915966` / `1795916363` | 9.618 / 9.656 | −0.16 (−1.6%) |
+| 1.7B batch 32 (`traced_batched_generation`) | off | `1795927989` / `1795937070` | 17.126 / 17.087 | |
+| | `float_add` | `1795929937` / `1795935245` | 16.723 / 16.740 | −0.38 (−2.2%) |
+| | `float_add,tt_silu_mul` | `1795931771` / `1795933508` | 16.041 / 15.999 | −1.09 (−6.4%) |
+| Qwen3.5-4B (`qwen35_traced_generation`) | off | `1795926781` / `1795927780` | 34.921 / 34.935 | |
+| | `float_add,float_mul,float_sub,tt_silu_mul` | `1795926991` / `1795927587` | 29.825 / 29.887 | −5.07 (−14.5%) |
+| | `float_mul` | `1795927184` / `1795927385` | 33.096 / 33.098 | −1.83 (−5.2%) |
+| Qwen3.5-4B, the split (off `1795963082` / `1795964627`: 34.911 / 34.898) | `float_add` | `1795963288` / `1795964403` | 33.809 / 33.792 | −1.10 (−3.2%) |
+| | `float_sub` | `1795963492` / `1795964125` | 33.986 / 34.008 | −0.91 (−2.6%) |
+| | `tt_silu_mul` | `1795963701` / `1795963912` | 33.840 / 33.961 | −1.00 (−2.9%) |
+
+**Against the predictions** (written before the runs):
+- The 1.7B batch 1 arms fall inside theirs.
+- At batch 32, the adds fall inside (0.15-0.35 ms) but `silu_mul` misses: 0.71 ms by difference, because its
+  operand is four times an add's bytes, and at 32 rows bytes, not the floor, set a small op's cost.
+- Qwen misses 3-8x high (0.6-1.5 ms). `float_mul`'s count includes the muls inside the DeltaNet chains.
+- Qwen's split: the adds and subs fall inside theirs (0.6-1.2 and 0.8-1.8 ms); `silu_mul` misses high (1.0 ms against
+  0.4-0.8 for 32 ops of 433 us of spans: freeing it also frees `down`'s wait). The three add up to 3.01 ms of the
+  3.24 freed together.
+- The built add+norm keeps nothing of its 0.16 ms bound (`TT_ADD_RMS_NORM`, deleted: failed-approaches).
+
+**Verdict:** `tt_silu_mul` goes to G2.1 first (−4.1% at batch 32, −2.9% on Qwen); Qwen's adds and subs only as links
+of the DeltaNet chains. `float_add` alone does not, being under 3%
+at batch 32 and only borderline at batch 1. The batch-32 build took 1,617-1,838 s, shorter in the arms that free more
+ops.
 
 ## F3: the writer's drain bounded (2026-11-28, card 0)
 

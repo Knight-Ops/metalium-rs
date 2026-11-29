@@ -475,17 +475,6 @@ pub trait Engine {
         self.free(out);
         narrow
     }
-    /// `s = a + b` and `s`'s RMSNorm times `gamma` if given, `(s, norm)`, left on the device
-    /// (`tt_kernels::session::Session::add_rms_norm`).
-    fn add_rms_norm(
-        &mut self,
-        _a: BufferId,
-        _b: BufferId,
-        _gamma: Option<BufferId>,
-        _eps: f32,
-    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
-        Err(unsupported())
-    }
     /// The index of a `[1, cols]` row's largest element, `[1, 1]` I32, left on the device
     /// (`tt_kernels::session::Session::argmax_row`).
     fn argmax_row(&mut self, _a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
@@ -2166,25 +2155,6 @@ impl DramBuffers {
         Ok(self.insert_any(c))
     }
 
-    pub fn add_rms_norm<T: tt_device::Transport>(
-        &mut self,
-        s: &mut Session<T>,
-        a: BufferId,
-        b: BufferId,
-        gamma: Option<BufferId>,
-        eps: f32,
-    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
-        let (ta, tb) = (self.get(a)?.clone(), self.get(b)?.clone());
-        let tg = match gamma {
-            Some(g) => Some(self.get(g)?.clone()),
-            None => None,
-        };
-        let (sum, out) = s
-            .add_rms_norm(&ta, &tb, tg.as_ref(), eps)
-            .map_err(TtError::from)?;
-        Ok([self.insert(sum), self.insert(out)])
-    }
-
     pub fn argmax_row<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -3112,59 +3082,6 @@ fn submit(
     (id, dims)
 }
 
-/// [`submit`] for an op that makes two buffers: both named now, `dims` their shapes; a failure
-/// fails both.
-fn submit_pair(
-    kind: &'static str,
-    device: TtDevice,
-    dims: [[usize; 2]; 2],
-    what: impl FnOnce() -> String + Send + 'static,
-    op: impl FnOnce(&mut dyn Engine, &Ids) -> Result<[(BufferId, [usize; 2]); 2], TtError>
-        + Send
-        + 'static,
-) -> [(BufferId, [usize; 2]); 2] {
-    let ids = dims.map(name);
-    crate::traffic::timed(kind, || {
-        send(
-            device,
-            Box::new(move |engine, map| {
-                let made = op(engine, map).and_then(|made| {
-                    if made.iter().zip(&dims).all(|((_, got), want)| got == want) {
-                        Ok(made.map(|(e, _)| e))
-                    } else {
-                        for (e, _) in made {
-                            engine.free(e);
-                        }
-                        Err(TtError::Device(format!(
-                            "made {:?} where {dims:?} was expected",
-                            made.map(|(_, got)| got)
-                        )))
-                    }
-                });
-                match made {
-                    Ok(made) => {
-                        for (id, e) in ids.into_iter().zip(made) {
-                            map.map.insert(id, Ok(e));
-                        }
-                    }
-                    Err(e) => {
-                        let why = Arc::new(TtError::Op {
-                            what: what(),
-                            device,
-                            cause: Arc::new(e),
-                        });
-                        map.failed.get_or_insert_with(|| why.clone());
-                        for id in ids {
-                            map.map.insert(id, Err(why.clone()));
-                        }
-                    }
-                }
-            }),
-        )
-    });
-    [(ids[0], dims[0]), (ids[1], dims[1])]
-}
-
 /// `A[m, k] @ B[k, n]` on `device`, panicking on a device error.
 pub(crate) fn matmul(device: TtDevice, a: &[f32], b: &[f32], mkn: [usize; 3]) -> Vec<f32> {
     crate::report::staged(mkn);
@@ -4037,30 +3954,6 @@ pub(crate) fn gather_rows(
     )
 }
 
-/// A residual sum and its RMSNorm on the device, `(s, norm)`, without waiting: both `a`'s shape.
-pub(crate) fn add_rms_norm(
-    device: TtDevice,
-    a: BufferId,
-    b: BufferId,
-    gamma: Option<BufferId>,
-    eps: f32,
-) -> [(BufferId, [usize; 2]); 2] {
-    let dims = dims_of(a);
-    submit_pair(
-        "add_rms_norm",
-        device,
-        [dims, dims],
-        move || format!("eps {eps:e}, scaled {}", gamma.is_some()),
-        move |engine, ids| {
-            let gamma = match gamma {
-                Some(g) => Some(ids.get(g)?),
-                None => None,
-            };
-            engine.add_rms_norm(ids.get(a)?, ids.get(b)?, gamma, eps)
-        },
-    )
-}
-
 /// Each row's elements at its resident indices (`[rows, k]`) on the device, without waiting:
 /// `[rows, k]`.
 pub(crate) fn pick_columns(
@@ -4621,16 +4514,6 @@ impl Engine for KmdEngine {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         let out = if bf16 { Elem::BF16 } else { Elem::F32 };
         bufs.rms_norm_as(&mut self.session, a, gamma, eps, out)
-    }
-    fn add_rms_norm(
-        &mut self,
-        a: BufferId,
-        b: BufferId,
-        gamma: Option<BufferId>,
-        eps: f32,
-    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.add_rms_norm(&mut self.session, a, b, gamma, eps)
     }
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
@@ -5775,16 +5658,6 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
         bufs.rms_norm(self.fabric.chips[0].session(), a, gamma, eps)
-    }
-    fn add_rms_norm(
-        &mut self,
-        a: BufferId,
-        b: BufferId,
-        gamma: Option<BufferId>,
-        eps: f32,
-    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
-        let bufs = &mut self.buffers;
-        bufs.add_rms_norm(self.fabric.chips[0].session(), a, b, gamma, eps)
     }
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;

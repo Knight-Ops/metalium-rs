@@ -516,6 +516,135 @@ G0 can start after K0; G1 waits for K1 and K2.
   slower.
 - **Gates:** `step274`, `step275`, `step229`, the prefill model gates.
 
+### G2.0. Fusion bounded a family at a time, epilogues and small-op chains (owner, 2026-11-29: before G1)
+Phase D left decode's non-product time as barriers (21.4% / 16.9%) and kernel waits (9.3% / 7.4%) over 152 / 945
+small ops. Matmul epilogues are one fusion family among several, so G2 bounds every family by one meter before
+building any.
+- **The meter:** `burn_tt::probe_free` / `TT_PROBE_FREE_OPS=<labels>` (`silicon_bench_models`' three decode
+  benches). This is F6.0's free-consumer bound made generic: any model, keyed by the profile's Burn op labels.
+  - An element-wise op (`ops::device_op_as`) or a cast charged to a named label is not run. Its result is the last
+    operand of its shape and dtype (`x + y` gives `y`), else a zero stand-in made once a process.
+  - Index-making labels are refused by name.
+  - Timing only.
+- **Cross-check:** `TT_PROBE_FREE_OPS=float_add` against F6.0's model hook `TT_PROBE_FREE=adds` on the 1.7B
+  (the same 48 adds). They must agree within noise, then the hook goes.
+- **The census it starts from** (2026-11-28 profiles):
+  - the 1.7B batch 1, `Step(64)` (`1795884839`, 7,861 us of spans):
+    - `float_add`: 48 ops, 430.8 us, 9.0 us each, 25% barrier;
+    - `tt_silu_mul`: 24 ops, 327.5 us, 32% barrier;
+    - `rms_norm`: 49 ops, 919.4 us;
+    - RoPE + cast + scatters: one pruned op a layer, 822.6 us;
+    - the products' own barriers: 1,155 us.
+  - Qwen3.5-4B `Step(512)` (`1795887300`): the DeltaNet chains already run as pruned ops of up to 11 labels (24 x
+    90 us). Freeing their labels bounds the kernels and control inside an op, not barriers. Its lone ops include
+    `float_add` (64, 571 us), `float_mul` (32, 656 us) and `tt_silu_mul` (32, 433 us).
+- **Prediction, written before the runs** (card 0, performance contract, safe image, ABBA, host-timed decode step;
+  3% = 0.24 ms on the 1.7B, ~1.0 ms on Qwen):
+  - 1.7B batch 1:
+    - `float_add` 0.13-0.30 ms: F6.0 kept ~31% of the adds' spans, now under half the prefetch bytes; the spans'
+      0.43 ms is the ceiling.
+    - `tt_silu_mul` 0.02-0.15 ms.
+    - Both 0.15-0.40 ms.
+
+    So adds alone are at most borderline, and the pair may clear 3%.
+  - Qwen3.5-4B decode: `float_add,float_mul,float_sub,tt_silu_mul` 0.6-1.5 ms (1.7-4%).
+  - 1.7B batch 32 (17.20 ms, 3% = 0.52 ms), added before its runs: `float_add` 0.15-0.35 ms and
+    `float_add,tt_silu_mul` 0.25-0.55 ms. The adds are one tile row each at batch 32, so they cost about what
+    they cost at batch 1, while the step is 2.2x longer. Under 3% likely.
+- **Results so far** (card 0, `TT_GEN_PROMPTS=32`, `traced_generation_stream_ceiling`, host-timed decode step
+  medians):
+
+  | arm | runs | step (ms) | vs off |
+  |---|---|--:|--:|
+  | performance, off | `1795911762` / `1795913847` | 7.774 / 7.812 | |
+  | performance, `float_add` freed | `1795912242` / `1795913450` / `1795914744` | 7.508 / 7.531 / 7.459 | −0.27 to −0.33 ms (−3.5 to −4.2%) |
+  | performance, F6.0's hook `TT_PROBE_FREE=adds` | `1795914349` | 7.489 | −0.30 ms |
+  | performance, `float_add,tt_silu_mul` freed | `1795912681` / `1795913066` | 7.426 / 7.439 | −0.36 ms (−4.6%) |
+  | reference, off | `1795915145` / `1795917236` | 9.781 / 9.807 | |
+  | reference, `TT_ADD_RMS_NORM=1` (built add+norm) | `1795915555` / `1795916767` | 9.855 / 9.857 | +0.06 ms (+0.6%) |
+  | reference, `float_add` freed | `1795915966` / `1795916363` | 9.618 / 9.656 | −0.16 ms (−1.6%) |
+
+  - Every number falls inside its prediction. The generic probe reproduces the hook within noise, leaving out 3,120
+    adds a run (65 passes of 48). So the hook is deleted (`tt_models::llama::probe_free_consumers`).
+  - The adds' bound clears 3% on the performance contract, but only just (0.27-0.33 ms against 0.24).
+  - **The one built form keeps nothing.** On the reference contract (the only one where `TT_ADD_RMS_NORM`'s
+    `ADD_RMS_NORM_SCALED` pattern matches: it sees `burn_tt::rms_norm`, not `rms_norm_as`), freeing the adds
+    bounds the gain at 0.16 ms, and building add+norm as one op costs 0.06 ms.
+  - A built add fusion therefore has to beat the 1-of-2-floors rule by more than the fused op's own slowdown.
+    G2.1's prediction for an add family starts from "keeps under half the bound", which is under 3%.
+- **What Qwen3.5-4B taught the probe (2026-11-29):**
+  - **It frees only an op Burn called.** The first Qwen runs also freed the `float_add` inside `rope` (Qwen's
+    64-of-256 rotary half takes `rope_composed`, not the one-op form). A fusion family is a set of the graph's
+    ops, and an inner op's result is laid out for its caller's consumer.
+    - Fix: `report::outermost`.
+    - Gate: `step284`'s RoPE case, with a 32-wide head. Its negative control, the innermost label, fails.
+    - The 1.7B's numbers above stand: its RoPE is the one-op form, and its count is exactly the 48 residual adds
+      a pass.
+  - **With `tt_silu_mul` or the top-level `float_add` freed, Qwen's planned-residency capture breaks.** The
+    capture fails at its first full-attention layer: `attention rows ... descriptor refused before submission
+    (code 5)`, `dm::error::LENGTH`, a zero-byte entry.
+    - This happens with every freed result an operand (no stand-ins: `1795926274`), and it passes with
+      `TT_RESIDENCY=0` (`1795926426`).
+    - `float_mul` and `float_sub` freed pass with residency on (`1795924288`, `1795924539`).
+    - So a graph where a product reads another op's operand directly (here `down` reading `up`'s view of the
+      `gate|up` split) gets a plan that writes a zero-length entry for a later op.
+    - Not chased here. It is G1.2's territory (teaching the planned-capture checks about changed op lists). Its
+      first step is a toy capture of that shape on ttsim.
+  - **So Qwen's bound runs with `TT_RESIDENCY=0` in every arm,** off included. That makes it a bound for a step
+    without planned residency.
+- **Results, Qwen3.5-4B and the 1.7B at batch 32** (card 0, performance contract, ABBA, host-timed decode step
+  medians):
+
+  | arm | runs | step (ms) | vs off |
+  |---|---|--:|--:|
+  | Qwen3.5-4B (`qwen35_traced_generation`, `TT_RESIDENCY=0`), off | `1795926781` / `1795927780` | 34.921 / 34.935 | |
+  | Qwen, `float_add,float_mul,float_sub,tt_silu_mul` freed (10,482 ops a run) | `1795926991` / `1795927587` | 29.825 / 29.887 | **−5.07 ms (−14.5%)** |
+  | Qwen, `float_mul` freed (4,626 ops a run) | `1795927184` / `1795927385` | 33.096 / 33.098 | −1.83 ms (−5.2%) |
+  | 1.7B batch 32 (`traced_batched_generation`, 32-token prompts), off | `1795927989` / `1795937070` | 17.126 / 17.087 | |
+  | 1.7B batch 32, `float_add` freed (3,456 ops a run) | `1795929937` / `1795935245` | 16.723 / 16.740 | −0.38 ms (−2.2%) |
+  | 1.7B batch 32, `float_add,tt_silu_mul` freed (5,184 ops a run) | `1795931771` / `1795933508` | 16.041 / 15.999 | **−1.09 ms (−6.4%)** |
+
+  - **Qwen missed its prediction 3-8x high** (0.6-1.5 ms predicted). `float_mul`'s count is more than its 32 lone
+    muls a pass can account for, so the bound includes the muls Burn calls inside the DeltaNet chains (the ones the
+    profile shows as pruned ops). Adds, subs and `silu_mul` together are the other 3.2 ms. Their split is the next
+    Qwen run.
+  - **At batch 32 the adds stay under 3%, and `silu_mul` clears on its own:** by difference it is 0.71 ms (4.1%),
+    against the 0.10-0.20 ms the prediction implied. The prediction treated it as one tile row, like an add. But
+    its operand is the `[32, 2 x 8192]` `gate|up` result, four times an add's bytes. At batch 32, small
+    element-wise ops cost their bytes, not their floor.
+  - **Build time:** the batch-32 build took 1,617-1,838 s, with the arms that free more ops building faster (off
+    1,827 / 1,838 s, adds 1,714 / 1,706 s, adds + `silu_mul` 1,618 / 1,617 s). That is a host cost a recorded op,
+    not the planner (residency-scaling.md). The bench needs `--timeout-secs` above its 900 s default at batch 32.
+  - **Where the families stand:**
+    - `tt_silu_mul` clears at batch 32 and is inside Qwen's 3.2 ms. It goes to G2.1.
+    - `float_add` clears only at the 1.7B batch 1 (3.5-4.2%) and is under 3% at batch 32. Its built form keeps
+      under half the bound (`TT_ADD_RMS_NORM`). So it is not built alone, only as a link in a chain that clears.
+    - Qwen's element-wise families clear together; its split decides G2.1's first chain there.
+  - **Qwen's split, predicted before its runs** (the same conditions, each label freed alone; the 3.24 ms of adds,
+    subs and `silu_mul` together need not add up): `tt_silu_mul` 0.4-0.8 ms (32 lone ops, 433 us of spans);
+    `float_add` 0.6-1.2 ms (64 lone ops, 571 us, plus the adds inside the DeltaNet chains); `float_sub` 0.8-1.8 ms
+    (the remainder, all inside the chains). Each over 3% (1.0 ms) only at its top.
+  - **Qwen's split, measured** (off `1795963082` / `1795964627`, 34.911 / 34.898 ms):
+
+    | freed | runs | step (ms) | vs off |
+    |---|---|--:|--:|
+    | `float_add` (3,296 ops a run) | `1795963288` / `1795964403` | 33.809 / 33.792 | −1.10 ms (−3.2%) |
+    | `float_sub` (1,776) | `1795963492` / `1795964125` | 33.986 / 34.008 | −0.91 ms (−2.6%) |
+    | `tt_silu_mul` (784: the 32 lone ops a pass) | `1795963701` / `1795963912` | 33.840 / 33.961 | −0.95 to −1.07 ms (−2.9%) |
+
+    - The three add up to 3.01 ms, against 3.24 ms freed together: the families are nearly independent.
+    - The adds and subs fall inside their predictions. `silu_mul` misses high: 1.0 ms for 32 ops whose spans are
+      433 us. Freeing one also frees `down`'s wait on it, so a fused `silu_mul` keeps at most its own span plus
+      that wait.
+    - **No single family is a clear 3% on Qwen.** Each sits at the line. `tt_silu_mul` clears on the 1.7B at batch
+      32 (−4.1%) and sits just under on Qwen (−2.9%), so it is G2.1's first chain. Its built gain still has to be
+      predicted before it is built, and a built fusion keeps less than freeing. The adds and subs pay only as links
+      of the DeltaNet chains they sit in.
+- **Decision:**
+  - a family whose free bound is under 3% on every workload gets a failed-approaches row (H10's revisit, per family);
+  - one that clears gets a built-gain prediction (a built fusion keeps less than freeing: `TT_ADD_RMS_NORM`), then
+    `tile_op::chain` emitted by a burn-fusion DAG fuser (the owner's choice).
+
 ### G2. Pass A: epilogues, bounded a model family first (H10's revisit; roadmap W8)
 - [ ] The F6.0 bound on Qwen3.5-4B decode and prefill, ViT-Tiny and the `tt-mnist` transformer's backward pass,
   counting the program cache's bytes.

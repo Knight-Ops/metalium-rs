@@ -262,15 +262,14 @@ fn the_scaled_norm_is_one_op_and_the_module_bit_for_bit() {
     });
 }
 
-/// A residual sum and the norm after it on `Tt` (decode-to-bandwidth Phase 7): `s = x + h W`
-/// then `burn_tt::rms_norm(s)`, and `s` then Burn's composition up to the scale, at decode rows of
-/// 2048 and 576 (the second below the packed rows' width: the two ops). Each matches its chain
-/// (`tt_add_rms_norm_scaled`, `tt_add_rms_norm`), the sum is read afterwards, and both the sum and
-/// the norm are `TtBackend`'s bit for bit, through the native call (one op at 2048, where `x`
-/// (an element-wise result) and `h W` (a one-row product's) keep packed rows; the session's two
-/// at 576). Control: the norm of `x` alone differs.
+/// A residual sum and the norm after it on `Tt`: `s = x + h W` then `burn_tt::rms_norm(s)`, and
+/// `s` then Burn's composition up to the scale (the norm one operation into the `Add`'s block,
+/// `chain::MAX_LEAD`), at decode rows of 2048 and 576. The sum is read afterwards, and both the
+/// sum and the norm are `TtBackend`'s bit for bit; the composition is still one `tt_rms_norm`.
+/// Control: the norm of `x` alone differs. (The sum and the norm as one op, `TT_ADD_RMS_NORM`,
+/// lost and was deleted: failed-approaches.)
 #[test]
-fn a_residual_sum_and_its_norm_are_one_op_on_tt() {
+fn a_residual_sum_and_its_norm_on_tt_are_tt_backend_s() {
     fn run<B: Backend<Device = TtDevice>>(
         width: usize,
         scaled: bool,
@@ -290,8 +289,6 @@ fn a_residual_sum_and_its_norm_are_one_op_on_tt() {
         (bits(n), bits(s))
     }
     with_device(Config::default(), |d| {
-        // Opt-in (slower on silicon): on for this gate, whose process is its own fork.
-        burn_tt::set_add_rms_norm(true);
         for (width, scaled, specials) in [2048, 576]
             .into_iter()
             .flat_map(|w| [(w, true), (w, false)])
@@ -301,21 +298,16 @@ fn a_residual_sum_and_its_norm_are_one_op_on_tt() {
                 let what = format!("width {width}, scaled {scaled}, specials {specials}");
                 let want = run::<TtBackend>(width, scaled, specials, &d);
                 burn_tt::reset_fusion_counters();
-                let before = burn_tt::add_rms_norm_count();
                 let got = run::<Tt>(width, scaled, specials, &d);
                 assert_bits(&format!("{what}: the norm"), &got.0, &want.0);
                 assert_bits(&format!("{what}: the sum"), &got.1, &want.1);
-                let chain = if scaled {
-                    "tt_add_rms_norm_scaled"
-                } else {
-                    "tt_add_rms_norm"
-                };
-                assert_eq!(burn_tt::fused_count(chain), 1, "{what}: {chain} matched");
-                assert_eq!(
-                    burn_tt::add_rms_norm_count() - before,
-                    1,
-                    "{what}: the native call"
-                );
+                if !scaled {
+                    assert_eq!(
+                        burn_tt::fused_count("tt_rms_norm"),
+                        1,
+                        "{what}: the norm one op"
+                    );
+                }
             }
         }
         let x = tensor::<Tt, 3>(&values(2048, 3, false), [1, 1, 2048], &d).mul_scalar(1.0);
