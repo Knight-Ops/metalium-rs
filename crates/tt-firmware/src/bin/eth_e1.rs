@@ -712,6 +712,8 @@ struct Tx {
     /// whether its end is written.
     span: [u32; 2],
     span_ended: bool,
+    /// `ring::PROBE_DATA_ONLY`.
+    data_only: bool,
 }
 
 /// The receiver's state: its tables, records seen, pages landed (their data
@@ -752,6 +754,7 @@ fn tx_refresh(t: &mut Tx) {
     t.local_bell = rd(queue::DOORBELL_X) == mover::NO_TILE;
     t.freed = rd(ring::TX_FREED_XY);
     t.freed_addr = rd(ring::TX_FREED_ADDR);
+    t.data_only = rd(ring::PROBE_DATA_ONLY) != 0;
     let span = [rd(ring::SPAN_FROM), rd(ring::SPAN_TO)];
     if span != t.span {
         t.span = span;
@@ -764,7 +767,11 @@ fn tx_refresh(t: &mut Tx) {
 /// free and whose doorbell has rung (pulled pages' reads under their own IDs,
 /// at most `READ_TXNS` pages ahead of the queue).
 fn tx_fill(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) {
-    let acked = rd(ring::TX_ACKED);
+    let acked = if t.data_only {
+        t.acked
+    } else {
+        rd(ring::TX_ACKED)
+    };
     if acked != t.acked {
         if !t.span_ended && t.span[1] != 0 && reached(acked, t.span[1]) {
             wr(ring::SPAN_END, cycles());
@@ -878,7 +885,11 @@ fn tx_send(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) -> bool {
         // pushed page's slot is the producer's to fill, its own wait on its
         // `freed` word), in contiguous slots (no wrap), every one but the
         // last whole: one data range and one record for all of them.
-        let room = g.depth - s % g.depth;
+        // At most half the ring (its acknowledgement then overlaps the other
+        // half's sending) and one TT-link command (a page past one goes
+        // alone): a batch of the whole ring stalled each lap for the ack's
+        // round trip (stage 1 at `69e1955`: 32 KiB x 4 fell 37.5 -> 28 GB/s).
+        let room = (g.depth - s % g.depth).min((g.depth / 2).max(1));
         let (mut n, mut bytes) = (0u32, 0u32);
         while n < room && s.wrapping_add(n) != t.fill {
             let k = s.wrapping_add(n);
@@ -887,6 +898,9 @@ fn tx_send(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) -> bool {
                 break;
             }
             let len = t.page[(k % g.depth) as usize][1];
+            if n > 0 && n * g.slot + len > mover::TT_LINK_CHUNK {
+                break;
+            }
             n += 1;
             bytes = (n - 1) * g.slot + len;
             if len != g.slot {
@@ -917,6 +931,17 @@ fn tx_send(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) -> bool {
     let [i, _] = t.page[(s % g.depth) as usize];
     let len = t.page[(last % g.depth) as usize][1];
     stamp(tracing, event::DATA_SENT, s.wrapping_add(n));
+    if t.data_only {
+        // The probe: no record, the slots free at once.
+        t.sent = s.wrapping_add(n);
+        t.acked = t.sent;
+        wr(ring::TX_SENT, t.sent);
+        if !t.span_ended && t.span[1] != 0 && reached(t.sent, t.span[1]) {
+            wr(ring::SPAN_END, cycles());
+            t.span_ended = true;
+        }
+        return true;
+    }
     // The slot's record stage: its last record (a batch from page s - depth
     // or earlier) arrived, as the slot's acknowledgement says.
     let at = record_of(ring::TX_RECORDS, g, s);
@@ -1002,7 +1027,7 @@ fn rx_step(me: Nic, g: Geometry, r: &mut Rx, tracing: bool) {
     while r.issued != r.landed && r.issued.wrapping_sub(r.done) < ring::MAX_DEPTH {
         let [first, pieces, _, _] = r.page[(r.issued % g.depth) as usize];
         let slot = slot_of(ring::RX_SLOTS, g, r.issued);
-        let id = txn(u32::from(ring::WRITE_TXN_BASE) + r.issued % ring::MAX_DEPTH);
+        let id = txn(u32::from(ring::WRITE_TXN_BASE) + r.issued % ring::WRITE_TXNS);
         for p in 0..pieces {
             let at = r.tables.pieces + u64::from(first + p) * ring::PIECE_BYTES;
             let (off, plen, xy, addr) = (rd(at), rd(at + 4), rd(at + 8), rd(at + 12));
@@ -1030,7 +1055,7 @@ fn rx_step(me: Nic, g: Geometry, r: &mut Rx, tracing: bool) {
     }
     let start = r.done;
     while r.done != r.issued {
-        let id = txn(u32::from(ring::WRITE_TXN_BASE) + r.done % ring::MAX_DEPTH);
+        let id = txn(u32::from(ring::WRITE_TXN_BASE) + r.done % ring::WRITE_TXNS);
         if noc::outstanding(me.niu, id) != 0 {
             break;
         }
@@ -1091,6 +1116,7 @@ fn ring_main(me: Nic) -> ! {
         bytes: 0,
         span: [0, 0],
         span_ended: true,
+        data_only: false,
     };
     let done = rd(ring::RX_DONE);
     let mut r = Rx {

@@ -518,12 +518,20 @@ fn ring_push_throughput() {
         nc.set_write_noc(s.a, &s.wa, WriteNoc::Noc1).unwrap();
         nc.set_eth_writes(EthWrites::of(&[s.link.a]).unwrap())
             .unwrap();
-        for (depth, slot, pages) in [
-            (8u32, 16384u32, 8u32),
-            (8, 16384, 32),
-            (8, 8192, 64),
-            (4, 32768, 16),
-            (8, 16384, 144),
+        // `batch`: pages a producer credit (`Ring::send_batch`, stage 2); 1 is
+        // a credit a page, each paying the T7 wait for its writes.
+        for (depth, slot, pages, batch) in [
+            (8u32, 16384u32, 8u32, 1u32),
+            (8, 16384, 8, 4),
+            (8, 16384, 32, 1),
+            (8, 16384, 32, 4),
+            (8, 8192, 64, 1),
+            (16, 8192, 64, 8),
+            (32, 4096, 64, 16),
+            (4, 32768, 16, 1),
+            (4, 32768, 16, 2),
+            (8, 16384, 144, 1),
+            (8, 16384, 144, 4),
         ] {
             let g = RingGeometry {
                 depth,
@@ -577,8 +585,8 @@ fn ring_push_throughput() {
                 )
                 .unwrap();
                 let mut list = Vec::new();
-                for k in done..done + pages {
-                    list.extend(r.send(k, SRC + (k % per_lap) * slot).unwrap());
+                for k in (done..done + pages).step_by(batch as usize) {
+                    list.extend(r.send_batch(k, batch, SRC + (k % per_lap) * slot).unwrap());
                 }
                 let c = s.link.a.coord();
                 for (addr, v) in [
@@ -621,7 +629,7 @@ fn ring_push_throughput() {
             }
             let total = f64::from(pages * slot);
             let key = format!(
-                "Z1 ring, pushed by a Tensix NC, {} KiB in {pages} pages of {} KiB, depth {depth}",
+                "Z1 ring, pushed by a Tensix NC, {} KiB in {pages} pages of {} KiB, depth {depth}, {batch} a credit",
                 pages * slot / 1024,
                 slot / 1024
             );
@@ -648,76 +656,122 @@ fn ring_push_throughput() {
 #[test]
 #[ignore = "benchmark"]
 fn ring_l1_to_l1() {
+    use tt_isa::eth::mover::ring;
     two_cards(|s| {
-        for (depth, slot) in [(8u32, 16384u32), (8, 8192), (4, 32768), (8, 4096)] {
+        for (depth, slot) in [
+            (32u32, 4096u32),
+            (16, 8192),
+            (8, 16384),
+            (4, 32768),
+            (8, 4096),
+            (8, 8192),
+        ] {
             let g = RingGeometry {
                 depth,
                 slot_bytes: slot,
             };
             const PAGES: u32 = 64;
-            let mut m = Mover::start_ring(
-                s.a,
-                &s.wa,
-                s.b,
-                &s.wb,
-                s.link,
-                tt_firmware_images::ETH_E1,
-                g,
-            )
-            .unwrap();
-            s.a.eth_write_fenced(
-                &s.wa,
-                s.link.a,
-                tt_isa::eth::mover::ring::TX_SLOTS,
-                &pattern((depth * slot) as usize, slot),
-            )
-            .unwrap();
-            let lap: Vec<RingPage> = (0..depth)
-                .map(|_| RingPage {
-                    fill: Fill::Pushed,
-                    len: slot,
-                    out: Vec::new(),
-                    signal: Signal::None,
-                })
-                .collect();
-            m.load_ring(
-                s.a,
-                &s.wa,
-                s.b,
-                &s.wb,
-                Dir::AToB,
-                Doorbell::Ready,
-                None,
-                &lap,
-            )
-            .unwrap();
-            let (mut e1, mut busy) = (Vec::new(), Vec::new());
-            let mut done = 0;
-            for _ in 0..RUNS {
-                let b0 = Mover::ring_state(s.a, &s.wa, s.link.a).unwrap().queue_busy;
-                let (_, e) = run(s, &m, done, PAGES);
-                done += PAGES;
-                e1.extend(e);
-                let b1 = Mover::ring_state(s.a, &s.wa, s.link.a).unwrap().queue_busy;
-                busy.push(f64::from(b1.wrapping_sub(b0)));
+            for data_only in [false, true] {
+                let mut m = Mover::start_ring(
+                    s.a,
+                    &s.wa,
+                    s.b,
+                    &s.wb,
+                    s.link,
+                    tt_firmware_images::ETH_E1,
+                    g,
+                )
+                .unwrap();
+                s.a.eth_write_fenced(
+                    &s.wa,
+                    s.link.a,
+                    ring::TX_SLOTS,
+                    &pattern((depth * slot) as usize, slot),
+                )
+                .unwrap();
+                let lap: Vec<RingPage> = (0..depth)
+                    .map(|_| RingPage {
+                        fill: Fill::Pushed,
+                        len: slot,
+                        out: Vec::new(),
+                        signal: Signal::None,
+                    })
+                    .collect();
+                m.load_ring(
+                    s.a,
+                    &s.wa,
+                    s.b,
+                    &s.wb,
+                    Dir::AToB,
+                    Doorbell::Ready,
+                    None,
+                    &lap,
+                )
+                .unwrap();
+                let c = s.link.a.coord();
+                s.a.write32(&s.wa, c, ring::PROBE_DATA_ONLY, u32::from(data_only))
+                    .unwrap();
+                let (mut e1, mut busy) = (Vec::new(), Vec::new());
+                let mut done = 0;
+                for _ in 0..RUNS {
+                    let b0 = Mover::ring_state(s.a, &s.wa, s.link.a).unwrap().queue_busy;
+                    if data_only {
+                        // No receiver in the loop: the span ends at the last
+                        // data sent.
+                        for (addr, v) in [
+                            (ring::SPAN_START, 0),
+                            (ring::SPAN_END, 0),
+                            (ring::SPAN_FROM, done + 1),
+                            (ring::SPAN_TO, done + PAGES),
+                        ] {
+                            s.a.write32(&s.wa, c, addr, v).unwrap();
+                        }
+                        let _ = s.a.read32(&s.wa, c, ring::SPAN_TO).unwrap();
+                        m.ring_ready(s.a, &s.wa, Dir::AToB, done + PAGES).unwrap();
+                        let t0 = Instant::now();
+                        let end = loop {
+                            let e = s.a.read32(&s.wa, c, ring::SPAN_END).unwrap();
+                            if e != 0 {
+                                break e;
+                            }
+                            assert!(t0.elapsed() < Duration::from_secs(2), "the probe stalled");
+                        };
+                        let start = s.a.read32(&s.wa, c, ring::SPAN_START).unwrap();
+                        e1.push(f64::from(end.wrapping_sub(start)) / E1_MHZ);
+                    } else {
+                        let (_, e) = run(s, &m, done, PAGES);
+                        e1.extend(e);
+                    }
+                    done += PAGES;
+                    let b1 = Mover::ring_state(s.a, &s.wa, s.link.a).unwrap().queue_busy;
+                    busy.push(f64::from(b1.wrapping_sub(b0)));
+                }
+                let key = format!(
+                    "Z1 ring, E1 L1 -> E1 L1, {PAGES} pages of {} KiB, depth {depth}{}",
+                    slot / 1024,
+                    if data_only {
+                        ", data only (probe: no records, no acks)"
+                    } else {
+                        ""
+                    }
+                );
+                report_rate(
+                    &format!("{key}, E1 span"),
+                    "E1 counter",
+                    f64::from(PAGES * slot),
+                    Stats::of(e1),
+                    None,
+                );
+                report(
+                    &format!("{key}, sender passes with the queue busy"),
+                    "passes",
+                    "E1 count",
+                    Stats::of(busy),
+                );
+                // The probe leaves the receiver behind: park both ends.
+                tt_kernels::link::park_quiesced(s.a, &s.wa, s.link.a).unwrap();
+                tt_kernels::link::park_quiesced(s.b, &s.wb, s.link.b).unwrap();
             }
-            let key = format!(
-                "Z1 ring, E1 L1 -> E1 L1, {PAGES} pages of {} KiB, depth {depth}",
-                slot / 1024
-            );
-            report_rate(
-                &format!("{key}, E1 pickup to last ack"),
-                "E1 counter",
-                f64::from(PAGES * slot),
-                Stats::of(e1),
-                None,
-            );
-            report(
-                &format!("{key}, sender passes with the queue busy"),
-                "passes",
-                "E1 count",
-                Stats::of(busy),
-            );
         }
     });
 }

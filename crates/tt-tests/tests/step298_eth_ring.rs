@@ -133,6 +133,8 @@ fn pulled_pages_arrive_in_order_and_a_loaded_list_serves_every_run() {
             (8, 4096),
             (8, 16384),
             (4, 32768),
+            (32, 4096),
+            (16, 8192),
         ] {
             let g = RingGeometry {
                 depth,
@@ -403,7 +405,7 @@ fn the_host_refuses_malformed_pages_and_a_busy_reload() {
             link(0),
             tt_firmware_images::ETH_E1,
             RingGeometry {
-                depth: 9,
+                depth: 33,
                 slot_bytes: 4096
             }
         )
@@ -457,5 +459,81 @@ fn the_host_refuses_malformed_pages_and_a_busy_reload() {
         m.wait_ring(a, wa, b, wb, Dir::AToB, 2).unwrap();
         m.load_ring(a, wa, b, wb, Dir::AToB, Doorbell::Ready, None, &good)
             .unwrap();
+    });
+}
+
+/// Push in batches (`Ring::send_batch`, Z1 stage 2): the producer writes
+/// several pages and credits E1's doorbell once for them all (a credit's T7
+/// wait for its writes is paid once a batch); E1 sends them as one batch
+/// under one record where they are contiguous. Twelve pages through depth 4
+/// in batches of 2 and 4, bit for bit, the producer's `freed` count exact.
+#[test]
+fn a_tensix_producer_pushes_pages_in_batches() {
+    in_two_chips(|a, wa, b, wb| {
+        let (producer, dst, sink) = ((3u8, 4u8), tensix(6, 7), tensix(2, 3));
+        let g = RingGeometry {
+            depth: 4,
+            slot_bytes: 4096,
+        };
+        const PAGES: u32 = 12;
+        let freed = tt_isa::dm::credit_word(5);
+        let bytes = (PAGES * g.slot_bytes) as usize;
+        let data = pattern(bytes, 0x2988);
+        let p = tensix(producer.0, producer.1);
+        a.write_fenced(wa, p, u64::from(SRC), &data).unwrap();
+        a.write_fenced(wa, p, u64::from(freed), &[0; 16]).unwrap();
+        b.write_fenced(wb, dst, u64::from(DST), &vec![0xEE; bytes])
+            .unwrap();
+        b.write_fenced(wb, sink, u64::from(SINK), &[0; 16]).unwrap();
+        let mut m =
+            Mover::start_ring(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1, g).unwrap();
+        let pages: Vec<RingPage> = (0..PAGES)
+            .map(|k| RingPage {
+                fill: Fill::Pushed,
+                len: g.slot_bytes,
+                out: vec![(0, g.slot_bytes, Dest::Tensix(dst, DST + k * g.slot_bytes))],
+                signal: if k + 1 == PAGES {
+                    Signal::Tensix(sink, SINK)
+                } else {
+                    Signal::None
+                },
+            })
+            .collect();
+        m.load_ring(
+            a,
+            wa,
+            b,
+            wb,
+            Dir::AToB,
+            Doorbell::Ready,
+            Some((p, freed)),
+            &pages,
+        )
+        .unwrap();
+        let r = Ring::eth(producer, link(0).a, g, freed).unwrap();
+        let mut list = Vec::new();
+        let mut k = 0;
+        for n in [2u32, 2, 4, 2, 2] {
+            list.extend(r.send_batch(k, n, SRC + k * g.slot_bytes).unwrap());
+            k += n;
+        }
+        assert_eq!(k, PAGES);
+        r.check_send(&list).unwrap();
+        let dram = a.dram_grid(wa).unwrap();
+        let mut nc =
+            DataMover::start_on(a, wa, p, &dram, DmMover::NC, tt_firmware_images::DM_NC.1).unwrap();
+        nc.set_write_noc(a, wa, WriteNoc::Noc1).unwrap();
+        nc.set_eth_writes(EthWrites::of(&[link(0).a]).unwrap())
+            .unwrap();
+        nc.run_list(a, wa, &list).unwrap();
+        m.wait_ring(a, wa, b, wb, Dir::AToB, PAGES).unwrap();
+        m.wait_word(b, wb, link(0).b, sink, u64::from(SINK), 1)
+            .unwrap();
+        assert!(read(b, wb, dst, u64::from(DST), bytes) == data);
+        m.wait_word(a, wa, link(0).a, p, u64::from(freed), PAGES)
+            .unwrap();
+        a.tick(100_000);
+        assert_eq!(a.read32(wa, p, u64::from(freed)).unwrap(), PAGES);
+        nc.stop(a, wa).unwrap();
     });
 }

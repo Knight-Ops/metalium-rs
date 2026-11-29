@@ -387,6 +387,33 @@ impl Ring {
         Ok(out)
     }
 
+    /// [`Ring::send`] for pages `first..first + n` of a one-consumer ring at once, page `first + j`
+    /// from `from + j * page_bytes`: one wait for the last page's slot to be freed, every page's
+    /// writes, then **one** credit of `n` (`dm::op::CREDIT` waits for every write's
+    /// acknowledgement before its atomic, T7, so a credit a page cost the producer that wait a page:
+    /// Z1's push, `docs/plans/tensor-parallelism.md`). `n` at most the depth.
+    pub fn send_batch(&self, first: u32, n: u32, from: u32) -> Result<Vec<[u32; 8]>, ChannelError> {
+        self.validate()?;
+        if self.consumers.len() != 1 || n == 0 || n > self.depth as u32 {
+            return Err(ChannelError::Invalid(
+                "a batch is 1..=depth pages of a one-consumer ring".into(),
+            ));
+        }
+        let last = first + n - 1;
+        let mut out = Vec::new();
+        if last >= self.depth as u32 {
+            out.push(Self::wait_entry(self.freed, last + 1 - self.depth as u32));
+        }
+        for j in 0..n {
+            let mut page = self.send(first + j, from + j * self.page_bytes)?;
+            // Each page's own wait and credit go: the batch has one of each.
+            page.retain(|e| e[0] != tt_isa::dm::op::WAIT_CREDIT && e[0] != tt_isa::dm::op::CREDIT);
+            out.extend(page);
+        }
+        out.push(Self::credit_entry(self.consumers[0], self.received, n));
+        Ok(out)
+    }
+
     /// A consumer's wait for page `page`.
     pub fn receive(&self, page: u32) -> [u32; 8] {
         Self::wait_entry(self.received, page + 1)
@@ -445,6 +472,11 @@ impl Ring {
         let mut written = 0u64;
         // Pages freed by every consumer, as far as the producer has waited.
         let mut freed = 0u32;
+        // One consumer only: bytes written into the pages after `page` (`ahead[j]` is page
+        // `page + 1 + j`'s), each into a slot already freed, for a credit of several pages
+        // ([`Ring::send_batch`]).
+        let single = consumers == 1;
+        let mut ahead: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
         for (entry, e) in entries.iter().enumerate() {
             let target = match (e[0], self.slots) {
                 (op::WRITE, Slots::Gddr { channel, .. }) if e[1] == channel => {
@@ -469,6 +501,17 @@ impl Ring {
                     return Err(ChannelError::OutsideSlot { page, entry });
                 }
                 if index != page % depth {
+                    // One consumer: a later page's slot, already freed, written ahead of a credit
+                    // for several pages.
+                    let k = (index + depth - page % depth) % depth;
+                    if single && credited == 0 && page + k < freed + depth {
+                        let j = (k - 1) as usize;
+                        if ahead.len() <= j {
+                            ahead.resize(j + 1, 0);
+                        }
+                        ahead[j] += len;
+                        continue;
+                    }
                     // The slot of an earlier page, credited already: unless its consumers freed
                     // it, they may be reading it.
                     let back = (page % depth + depth - index) % depth;
@@ -505,11 +548,32 @@ impl Ring {
                             entry,
                         });
                     }
+                    if single && e[4] > 1 {
+                        // A credit for several pages: each of the next ones whole too.
+                        for j in 0..(e[4] - 1) as usize {
+                            let bytes = ahead.get(j).copied().unwrap_or(0);
+                            if bytes < self.page_bytes as u64 {
+                                return Err(ChannelError::Unwritten {
+                                    page: page + 1 + j as u32,
+                                    written: bytes,
+                                    bytes: self.page_bytes as u64,
+                                    entry,
+                                });
+                            }
+                        }
+                        page += e[4];
+                        written = 0;
+                        for _ in 0..e[4] - 1 {
+                            ahead.pop_front();
+                        }
+                        written += ahead.pop_front().unwrap_or(0);
+                        continue;
+                    }
                     credited += e[4];
                     if credited >= consumers {
                         page += 1;
                         credited = 0;
-                        written = 0;
+                        written = ahead.pop_front().unwrap_or(0);
                     }
                 }
                 _ => {}
@@ -943,6 +1007,44 @@ mod tests {
             [op::READ, 2, 1, gddr.slot(3), 0x4_0000, 16384]
         );
         assert!(rings()[0].fetch(0, 0x4_0000).is_err());
+    }
+
+    /// A one-consumer ring's pages sent in batches ([`Ring::send_batch`]): one wait, every page's
+    /// writes, one credit of the batch. Admitted mixed with single pages; a batch with a later
+    /// page's request missing, or without its wait, is refused; a broadcast ring takes no batch.
+    #[test]
+    fn a_batch_of_pages_is_one_wait_and_one_credit() {
+        use tt_isa::dm::op;
+        let from = tt_isa::l1::DATA.base as u32 + 0x2_0000;
+        for r in [&rings()[0], &rings()[2]] {
+            let mut list = r.send(0, from).unwrap();
+            list.extend(r.send_batch(1, 2, from).unwrap());
+            list.extend(r.send_batch(3, 2, from).unwrap());
+            list.extend(r.send(5, from).unwrap());
+            r.check_send(&list).unwrap();
+            let batch = r.send_batch(3, 2, from).unwrap();
+            assert_eq!(batch.iter().filter(|e| e[0] == op::CREDIT).count(), 1);
+            assert_eq!(batch.iter().filter(|e| e[0] == op::WAIT_CREDIT).count(), 1);
+            assert_eq!(batch.last().unwrap()[4], 2);
+            // A later page's request missing: refused by that page.
+            let mut short = r.send_batch(0, 2, from).unwrap();
+            let second = short
+                .iter()
+                .rposition(|e| e[0] == op::WRITE_L1 || e[0] == op::WRITE)
+                .unwrap();
+            short.remove(second);
+            assert!(matches!(
+                r.check_send(&short),
+                Err(ChannelError::Unwritten { page: 1, .. })
+            ));
+            // A batch into slots not yet freed: its wait dropped.
+            let mut eager = list.clone();
+            let wait = eager.iter().position(|e| e[0] == op::WAIT_CREDIT).unwrap();
+            eager.remove(wait);
+            assert!(r.check_send(&eager).is_err());
+        }
+        assert!(rings()[1].send_batch(0, 2, from).is_err());
+        assert!(rings()[0].send_batch(0, 3, from).is_err());
     }
 
     /// The planted faults the protocol check exists for: each one, in each kind of ring, is

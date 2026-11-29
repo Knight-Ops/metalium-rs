@@ -526,7 +526,28 @@ pending).**
   - Gates: step298 6 of 6 (a mutation reading every record as one page fails four), step297 4, step290 16.
   - **Predicted:** 4 / 8 KiB pages 9.7 / 19.4 -> >= 30 GB/s (batches of 16 KiB or more); 16-32 KiB ~38-40 GB/s
     (unstamped); pull and push gain where pages queue up behind each other.
-- [ ] Stage 2, push: credit once per several pages and/or several producer NCs (the T7 write-ack before `CREDIT` is
+- [x] **Stage 1 measured (`69e1955`):** 4 / 8 KiB pages 13.6 / 23.6 GB/s (from 9.7 / 19.4), 16 KiB 36.6 (38.1), 32 KiB x 4
+  **28.0 (37.5): a regression.** A batch could be the whole ring and is acknowledged whole, so each lap waited out the
+  acknowledgement's round trip with nothing to send; small slots held too few bytes (8 x 4 KiB = 32 KiB, ~0.7 us of
+  wire) to cover that round trip (~1.5 us).
+- [ ] **Stage 1b** (built, ttsim-gated; silicon pending): **a batch is at most half the ring and one 16-KiB TT-link
+  command** (a page past one goes alone: 16-32 KiB pages are sent as at `3df7e3d`); **up to 32 slots** (write IDs
+  shared by slots 8 apart: pages complete in order), so 4 KiB x 32 or 8 KiB x 16 keep 128 KiB in flight; and a
+  **data-only probe** (`ring::PROBE_DATA_ONLY`: no records, slots freed at once) for the wire-and-loop floor
+  beside each geometry. step298 7 of 7 (depths 16 and 32 added). **Predicted** (`ring_l1_to_l1`): 4 KiB x 32 and 8 KiB
+  x 16 >= 30 GB/s (batches of 16 KiB, half the ring in flight across the round trip); 16 KiB x 8 and 32 KiB x 4 back
+  to ~38 (no page size under `3df7e3d`); 4 / 8 KiB x 8 bounded by bytes in flight (~19-24); the probe ~42-46 GB/s at
+  16-32 KiB (wire + loop), the record and ack costing the difference.
+- [ ] **Stage 2, push in batches** (built, ttsim-gated; silicon pending): `channel::Ring::send_batch` (one wait for the
+  last slot, every page's writes, **one** `CREDIT` of `n`: the T7 wait for the writes is paid once a batch) and
+  `check_send` for one-consumer rings (a write into a later, already freed slot counts toward that page; a credit of
+  `n` completes `n` whole pages; unit test `a_batch_of_pages_is_one_wait_and_one_credit`, existing fault tests
+  unchanged); gate `step298::a_tensix_producer_pushes_pages_in_batches` (12 pages through depth 4 in batches of 2 and
+  4, bit for bit, `freed` exact). `ring_push_throughput` runs each geometry at one credit a page and at half the ring
+  a credit. **Predicted:** a page's push cost ~1 us -> ~0.3-0.4 us at 16 KiB in batches of 4 (~35 GB/s), 2,304 KiB
+  152 -> ~65-75 us.
+- [ ] Stage 2', several producer NCs, only if batches fall short. Stage 3, pull: several pages' NoC #1 reads in flight
+  without waiting between requests. (the T7 write-ack before `CREDIT` is
   the producer's bound). Stage 3, pull: several pages' NoC #1 reads in flight without waiting between requests.
   Then the ring's per-replay reload, descriptor capacity, and `Mesh` on the ring, which must beat queue mode's 3.1 /
   7.7 us exchange before it becomes the default.

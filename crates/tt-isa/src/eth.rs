@@ -834,20 +834,30 @@ pub mod mover {
         pub const SPAN_TO: u64 = M + 0x30C;
         pub const SPAN_START: u64 = M + 0x310;
         pub const SPAN_END: u64 = M + 0x314;
+        /// A probe (nonzero): the sender sends data only, no record, its
+        /// slots free at once; `SPAN_TO` then ends at the last data sent.
+        /// The wire-and-loop floor beside which records and acks are timed
+        /// (`silicon_bench_eth_ring::ring_l1_to_l1`); never with a receiver
+        /// that must see the pages.
+        pub const PROBE_DATA_ONLY: u64 = M + 0x318;
         /// Each slot's outgoing record, [`MAX_DEPTH`] of [`RECORD_BYTES`],
         /// rewritten only once the slot is free (the record arrived).
         pub const TX_RECORDS: u64 = M + 0x400;
         /// Each slot's incoming record.
-        pub const RX_RECORDS: u64 = M + 0x500;
+        pub const RX_RECORDS: u64 = M + 0x800;
         /// The end of the words the host zeroes before E1 starts.
-        pub const END: u64 = M + 0x600;
+        pub const END: u64 = M + 0xC00;
         pub const RECORD_BYTES: u64 = 32;
-        /// Slots each way: one write transaction ID each on the receiver
-        /// ([`WRITE_TXN_BASE`]..), so a slot's completion is its own.
-        pub const MAX_DEPTH: u32 = 8;
-        /// Write-out IDs `WRITE_TXN_BASE + k % 8`; fill reads
-        /// `READ_TXN_BASE + k % READ_TXNS` (ID 1 is the image's other work).
+        /// Slots each way: 32, so small pages keep ~128 KiB in flight across
+        /// an acknowledgement's round trip (`1795976350`: 8 x 4 KiB held
+        /// 32 KiB, ~0.7 us of wire against a ~1.5-us round trip).
+        pub const MAX_DEPTH: u32 = 32;
+        /// Write-out IDs `WRITE_TXN_BASE + k % WRITE_TXNS`, shared by slots
+        /// `WRITE_TXNS` apart (pages complete in order, so a page waits at
+        /// most for a later one's writes too); fill reads `READ_TXN_BASE + k
+        /// % READ_TXNS` (ID 1 is the image's other work).
         pub const WRITE_TXN_BASE: u8 = 2;
+        pub const WRITE_TXNS: u32 = 8;
         pub const READ_TXN_BASE: u8 = 10;
         pub const READ_TXNS: u32 = 4;
         /// The largest slot: a quarter of the slots' room. A slot past one
@@ -891,8 +901,8 @@ pub mod mover {
         assert!(ring::RX_SLOTS + ring::SLOTS_BYTES <= TRACE_RING);
         assert!(ring::DESCRIPTORS.start >= TRACE_RING + TRACE_EVENTS as u64 * TRACE_RECORD_BYTES);
         assert!(ring::DESCRIPTORS.end <= super::BUFFERS.end);
-        assert!(ring::SPAN_END + 4 <= ring::TX_RECORDS);
-        assert!(ring::WRITE_TXN_BASE as u32 + ring::MAX_DEPTH <= ring::READ_TXN_BASE as u32);
+        assert!(ring::PROBE_DATA_ONLY + 4 <= ring::TX_RECORDS);
+        assert!(ring::WRITE_TXN_BASE as u32 + ring::WRITE_TXNS <= ring::READ_TXN_BASE as u32);
         assert!(ring::READ_TXN_BASE as u32 + ring::READ_TXNS <= 16);
         assert!(queue::LEN >= ACK_STAGE + 16);
         assert!(queue::END <= super::BUFFERS.start);

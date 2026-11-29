@@ -629,6 +629,13 @@ the time, so host-timed rows may be noisier (p10-p90 spreads were under 0.01 us)
     (busy 65 passes); but 8 KiB 27.09 us (19.35 GB/s) and 4 KiB 26.98 us (9.72 GB/s): 64 pages ~27 us whatever their
     size, **a ~0.42-us floor a page** in the protocol and the loop (with the trace ring's stamps on, ~6 a page). By
     the plan's rule the ring survives (>= ~35 GB/s at 16-32 KiB); the floor is the next work.
+  - **Stage 1 at `69e1955`** (batches under one record; stamp-free spans), all four benches passed: `ring_l1_to_l1` 4
+    KiB **13.63 GB/s** (19.23 us for 64 pages; was 9.72), 8 KiB **23.62** (was 19.35), 16 KiB 36.59 (was 38.05; queue
+    busy 4 passes), **32 KiB at depth 4 28.01 (was 37.52; busy 160)**. Pull and push unchanged (8 x 16 KiB 7.03 us;
+    2,304 KiB 175.6 / 151.9 us). **Why:** a batch could be the whole ring, and the receiver acknowledges a batch only
+    whole, so the sender sent a lap and waited out the acknowledgement's round trip (~1.5 us) with nothing to send:
+    at 32 KiB x 4 a lap was 128 KiB under one record; at 4 KiB the 8 slots held only 32 KiB (~0.7 us of wire) against
+    that round trip, ~2.4 us a lap, the ~0.3 us a page measured.
 
 - **What it means:** an exchange of a decode row's half (4-16 KiB) costs 2.5-3.0 us on the E1s, against the 15-us kill
   line and tt-metal's ~5-us all-gather. The doorbell read and the signal's atomic add ~1 us to a hop. The per-byte
