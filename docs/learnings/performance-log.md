@@ -236,6 +236,7 @@ the top). Use each section's own date, and this table for the chronology.
 
 | Date | Run | Change | Scoreboard effect |
 |---|---|---|---|
+| 2026-11-29 | `tt-mnist` at `9704020` (cards 0 and 1) | The batch from a resident set (`--resident-data`): one card 1.05 ms (-4.5%), data-parallel over Ethernet 1.62 ms (-9%), ~1.29x. [Section](#data-parallel-training-over-the-cards-ethernet-2026-11-29-cards-0-and-1). | Data-parallel row updated. |
 | 2026-11-29 | `tt-mnist` at `05835e6` (cards 0 and 1) | Data-parallel over Ethernet with the W9 sync fix: MNIST 1.82 ms per 128 images (~1.23x one card's 1.12), the transformer 4.25 per 8 (~1.76x one card's 3.73). [Section](#data-parallel-training-over-the-cards-ethernet-2026-11-29-cards-0-and-1). | Data-parallel row updated. |
 | 2026-11-29 | `1795967663`, `1795967676`, `tt-mnist` (cards 0 and 1) | Data-parallel over Ethernet, bucketed, one trace a card: MNIST 2.92 ms per 128 images, the transformer 4.45 per 8. [Section](#data-parallel-training-over-the-cards-ethernet-2026-11-29-cards-0-and-1). | Data-parallel row updated. |
 | 2026-11-29 | `1795962490`, `1795962504`, `tt-mnist` (cards 0 and 1) | Data-parallel training, host-staged all-reduce, two traces a card: MNIST 3.97 ms per 128 images (one card 1.34 per 64), the transformer 4.77 per 8 sequences (3.76 per 4). [Section](#data-parallel-training-on-two-cards-host-staged-2026-11-29-cards-0-and-1). | Data-parallel rows added. |
@@ -579,6 +580,10 @@ the whole step one trace a card (`tt_mnist::dp::TracedDpMesh`).
   twelve-tile barrier gates) and `step294`'s Ethernet test pass. MNIST **1.82 ms** per 128 images (~70,200/s; issue 0.244,
   wait 1.149, write 0.168) against one card's **1.12** per 64 (~57,100/s): **~1.23x**. The transformer **4.25** per 8
   (1,883/s) against **3.73**: **~1.76x**.
+
+- **The batch from a resident set** (`burn_tt::resident`, `tt-mnist --resident-data`; owner, `9704020`): one card 1.10 ->
+  **1.05 ms** (-4.5%); data-parallel over Ethernet 1.77 / 1.82 -> **1.62 / 1.63 ms** (-9%; the write 0.17 -> 0.013), the
+  same losses; two cards against one, both resident, **~1.29x**. `step300` 3/3 and `step294`'s resident test pass.
 
 ## F2: an Ethernet hop and a two-card exchange, device-driven (2026-11-29, cards 0 and 1)
 

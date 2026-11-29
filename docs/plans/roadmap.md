@@ -290,7 +290,7 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
   - [x] Both cards issued at once (`2fa2a06`, `c5ba8ec`): MNIST 2.44 ms (~1.06x one card), the transformer 4.41 (worse than 4.20: a thread spawned per `Mesh::each_card` call). Next: a persistent card-1 thread in `Mesh` (TP), the replay-start fan-out (W9 lane).
   - [x] Card 1 on a kept worker (`98f9547`, `3215cf9`): `step296` 5/5 on silicon; MNIST 2.26 ms per 128 images (~1.14x one card), the transformer 4.25 per 8 (~1.78x). Next: W9's card-side replay start (in progress; MNIST ~2.0 ms, ~1.3x predicted).
   - [x] **W9's sync fix** merged (`26b7ee3`); at `05835e6`: `step296` 7/7 and `step294`'s Ethernet test on silicon; MNIST 1.82 ms per 128 images (**~1.23x** one card's 1.12), the transformer 4.25 per 8 (**~1.76x** one card's 3.73). Status and next steps: the plan's "Status for the owner".
-  - [ ] **The batch from a resident dataset** (a row select at a step index instead of 200 KB written a card a step): MNIST ~1.35x predicted.
+  - [x] **The batch from a resident dataset** (`burn_tt::resident`, general; `tt-mnist --resident-data`, opt-in), 2026-11-29: `step300` 3/3, `step294`'s resident test on silicon; one card 1.10 -> 1.05 ms, data-parallel over Ethernet 1.77-1.82 -> 1.62 ms (~1.29x one card).
 - [ ] **Pipelining** over card-to-card `to_device`; micro-batching later.
 - [ ] **9.11:** a device-resident mesh with chips concurrent, and `copy_into` on the mesh.
 - [ ] **Mesh training traces** (mesh inference traces work, step147).

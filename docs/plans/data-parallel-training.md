@@ -100,6 +100,14 @@ with nothing uploaded). Consumer: `tt-mnist --resident-data` (opt-in, budget 512
 and `--data-parallel` (host-staged and `--ethernet`). Silicon gate (not run):
 `step294_dp_mnist::resident_batches_train_as_the_written_ones`, both transports, bit for bit the written batches.
 
+**Measured on silicon** (owner, `9704020`, clean checkout, cards reset): `step300_resident_batch` **3/3** (card 0);
+`step294_dp_mnist::resident_batches_train_as_the_written_ones` **pass** (cards 0 and 1). One card: written 1.10 ms a
+step against **1.05 with `--resident-data` (-4.5%)**, the same loss trajectory (2.3095 -> 0.3457) and 89.63%.
+Data-parallel over Ethernet, two pairs: written **1.77 / 1.82 ms** (write 0.169 / 0.174, issue 0.248 / 0.255, wait
+1.153 / 1.153) against resident **1.62 / 1.63** (write 0.013 / 0.013, issue 0.268 / 0.272, wait 1.151 / 1.157):
+**-9%**, past the 3% kill; the same losses (2.3095 -> 0.3840). Both resident, two cards against one: **~1.29x**, inside
+the prediction (1.27-1.31x). **Kept**; still opt-in (`--resident-data`), as the scaling rule asks.
+
 ## The design decisions this builds on
 
 From `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3" (2026-10-14), restated in roadmap W10:
