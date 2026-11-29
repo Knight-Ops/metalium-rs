@@ -571,7 +571,19 @@ pending).**
   (from queue mode's ~0.26 ms and the pull ring's 179); a decode-size exchange (4-64 KiB) gains little over queue
   mode's 3.1 / 7.7 us (E1's period) and must not lose. Kill: the 4-producer push under 30 GB/s, or the DP step under
   3% better.
-- [ ] Next, in order: `nc_write_rate` rerun (several producers' aggregate into one E1); a unicast `WRITE_L1` of several
+- [x] **`1795977504`: several producers do not scale past ~30 GB/s into one E1** (1 / 2 / 4 NCs: 21.2 / 26.2 / 29.3 GB/s
+  combined), under the wire's 39-47; its inbound *read* data reached 71 GB/s, so it is the tile's write path (cause
+  not established). GDDR pulled in 8 channels a page: 8.8 GB/s (worse than 4's 15.4). The credit-a-page stream hung
+  again, E1 live and consuming nothing (silicon only; operating notes, "Hazard"); probes
+  `credit_probe_{credits_only, writes_then_tensix_credits, writes_then_credits, writes_then_credits_paced}`
+  separate its factors, each reading only the NC's tile after a stall (its last credit's returned count).
+- [ ] **Striping the push over both links (bound, 2026-11-29):** each card has two E1s; with its producers split
+  between them, a card's sends take 2 x ~29 GB/s of NoC #1 writes in (each E1 then also receives the other card's
+  half on its link and writes it out at ~62 GB/s). Bound: **~50-58 GB/s a direction**, 2,304 KiB in ~40-50 us plus
+  ~3-5 us fixed, against the push ring's single-E1 ~30 and queue mode's ~0.26 ms. If the credit hazard is the atomics
+  themselves, the doorbell becomes each producer's own written count (a 16-byte `WRITE_L1` of a sequence word E1
+  sums), as tt-metal avoids atomics into ERISC L1.
+- [ ] Next, in order: the credit probes; then the push ring striped over both links with 2-4 producers an E1; a unicast `WRITE_L1` of several
   requests an entry (as `WRITE_L1_MCAST` already loops), which would lift one NC past ~21 GB/s (a mover change: its
   read gates); then the push ring with 4 producers (`ring_push_throughput` extended); then `Mesh` on it.
 - [x] (measured above) **The ends, measured before more change** (built, ttsim-gated; silicon pending):

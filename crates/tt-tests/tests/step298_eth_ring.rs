@@ -577,3 +577,46 @@ fn the_read_probe_reads_pages_and_sends_nothing() {
             .all(|&v| v == 0xEE));
     });
 }
+
+/// `nc_write_rate`'s credit stream (`1795977504`: it never finished on silicon
+/// with E1 live in ring mode and nothing loaded): one NC writing 16 KiB into
+/// the TX slots and crediting the doorbell after every page, 240 pages, no
+/// consumer. On ttsim it finishes, every credit counted.
+#[test]
+fn an_unconsumed_credit_stream_into_a_live_e1_finishes() {
+    in_two_chips(|a, wa, b, wb| {
+        let p = tensix(3, 4);
+        let _m = Mover::start_ring(
+            a,
+            wa,
+            b,
+            wb,
+            link(0),
+            tt_firmware_images::ETH_E1,
+            RingGeometry {
+                depth: 8,
+                slot_bytes: 16384,
+            },
+        )
+        .unwrap();
+        a.write_fenced(wa, p, u64::from(SRC), &pattern(16384, 0x298))
+            .unwrap();
+        let (x, y) = link(0).a.translated().unwrap();
+        let (x, y) = (u32::from(x), u32::from(y));
+        let mut list = Vec::new();
+        for k in 0..240u32 {
+            let to = ring::TX_SLOTS as u32 + (k % 2) * 16384;
+            list.push([tt_isa::dm::op::WRITE_L1, x, y, to, SRC, 16384, 0, 0]);
+            list.push([tt_isa::dm::op::CREDIT, x, y, ring::READY as u32, 1, 0, 0, 0]);
+        }
+        let dram = a.dram_grid(wa).unwrap();
+        let mut nc =
+            DataMover::start_on(a, wa, p, &dram, DmMover::NC, tt_firmware_images::DM_NC.1).unwrap();
+        nc.set_write_noc(a, wa, WriteNoc::Noc1).unwrap();
+        nc.set_eth_writes(EthWrites::of(&[link(0).a]).unwrap())
+            .unwrap();
+        nc.run_list(a, wa, &list).unwrap();
+        assert_eq!(a.read32(wa, link(0).a.coord(), ring::READY).unwrap(), 240);
+        nc.stop(a, wa).unwrap();
+    });
+}

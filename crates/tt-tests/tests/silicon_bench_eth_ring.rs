@@ -1068,3 +1068,148 @@ fn nc_write_rate() {
         }
     });
 }
+
+/// The credit stream that never finished on silicon (`1795977270` with E1
+/// parked, `1795977504` with E1 live and nothing loaded; ttsim finishes both:
+/// step297/step298 `..._finishes`), taken apart. One NC, one list of 200
+/// pages, E1 live in ring mode and consuming nothing; each probe its own test
+/// (one hang must not hide the others). On a timeout only the NC's own tile is
+/// read (never the Ethernet tile, which may not answer): its last credit's
+/// returned old value (`dm::CREDIT_RET`), i.e. how many credits completed.
+fn credit_probe(what: &str, writes: bool, credit_tensix: bool, paced: bool) {
+    use tt_isa::dm::{op, Mover as DmMover};
+    use tt_isa::eth::mover::ring;
+    use tt_kernels::dm::{DataMover, EthWrites, L1Writes, WriteNoc};
+    two_cards(|s| {
+        let _live = Mover::start_ring(
+            s.a,
+            &s.wa,
+            s.b,
+            &s.wb,
+            s.link,
+            tt_firmware_images::ETH_E1,
+            RingGeometry {
+                depth: 8,
+                slot_bytes: 16384,
+            },
+        )
+        .unwrap();
+        let (ex, ey) = s.link.a.translated().unwrap();
+        let (ex, ey) = (u32::from(ex), u32::from(ey));
+        let p = tile(s.a, 3, 4);
+        let word = tile(s.a, 4, 4);
+        let dram = s.a.dram_grid(&s.wa).unwrap();
+        s.a.write_fenced(&s.wa, p, 0x4_0000, &pattern(16384, 0x77))
+            .unwrap();
+        let (local, target) = (tt_isa::dm::credit_word(6), tt_isa::dm::credit_word(5));
+        s.a.write_fenced(
+            &s.wa,
+            p,
+            u64::from(local),
+            &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        )
+        .unwrap();
+        s.a.write_fenced(&s.wa, word, u64::from(target), &[0; 16])
+            .unwrap();
+        let mut nc = DataMover::start_on(
+            s.a,
+            &s.wa,
+            p,
+            &dram,
+            DmMover::NC,
+            tt_firmware_images::DM_NC.1,
+        )
+        .unwrap();
+        nc.set_write_noc(s.a, &s.wa, WriteNoc::Noc1).unwrap();
+        nc.set_eth_writes(EthWrites::of(&[s.link.a]).unwrap())
+            .unwrap();
+        nc.set_l1_writes(L1Writes {
+            tiles: vec![(4, 4)],
+            window: 0x8_0000..0xA_0000,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut list = Vec::new();
+        for k in 0..200u32 {
+            if paced {
+                // Met at once (the word holds 1): the push bench's per-page
+                // wait on its `freed` word, without the waiting.
+                list.push([op::WAIT_CREDIT, local, 1, 0, 0, 0, 0, 0]);
+            }
+            if writes {
+                let to = ring::TX_SLOTS as u32 + (k % 2) * 16384;
+                list.push([op::WRITE_L1, ex, ey, to, 0x4_0000, 16384, 0, 0]);
+            }
+            list.push(if credit_tensix {
+                [op::CREDIT, 4, 4, target, 1, 0, 0, 0]
+            } else {
+                [op::CREDIT, ex, ey, ring::READY as u32, 1, 0, 0, 0]
+            });
+        }
+        println!("MEASURE credit probe: starting {what}");
+        let t0 = Instant::now();
+        let n = nc.enqueue(s.a, &s.wa, &list).unwrap();
+        match nc.wait_for(s.a, &s.wa, n) {
+            Ok(()) => {
+                println!(
+                    "MEASURE credit probe: {what}: 200 pages in {:.1} us",
+                    t0.elapsed().as_secs_f64() * 1e6
+                );
+                nc.stop(s.a, &s.wa).unwrap();
+            }
+            Err(e) => {
+                let at = DmMover::NC.at(tt_isa::dm::CREDIT_RET) & !15;
+                let mut ret = [0u8; 16];
+                s.a.read(&s.wa, p, at, &mut ret).unwrap();
+                let words: Vec<u32> = ret
+                    .chunks_exact(4)
+                    .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+                    .collect();
+                panic!(
+                    "credit probe {what}: {e}; the NC's last credit returned {words:?} \
+                     (the old value: the credits completed before the stall); \
+                     reset both cards before more Ethernet use"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn credit_probe_credits_only() {
+    credit_probe("credits only into a live idle E1", false, false, false);
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn credit_probe_writes_then_tensix_credits() {
+    credit_probe(
+        "16-KiB writes into E1, each credit into a Tensix word",
+        true,
+        true,
+        false,
+    );
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn credit_probe_writes_then_credits() {
+    credit_probe(
+        "16-KiB writes into E1, each credit into E1 (the failing pattern)",
+        true,
+        false,
+        false,
+    );
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn credit_probe_writes_then_credits_paced() {
+    credit_probe(
+        "16-KiB writes into E1, each credit into E1, a met wait between pages",
+        true,
+        false,
+        true,
+    );
+}

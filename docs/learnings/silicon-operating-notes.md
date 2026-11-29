@@ -2070,3 +2070,12 @@ Z0 (d) of `docs/proposals/zero-copy.md`, gate `step297_eth_push` (runs `17959719
   byte**, a bystander tile untouched, no hang. The card's decode admits only the E1 ring's TX slots and doorbell, NC
   only, NoC #1 only, writes not alternating; each refusal was checked on ttsim before the run, and the 13 raw
   refusals held on silicon with nothing written.
+
+- **Hazard, open (2026-11-29): a stream of NoC atomics into an Ethernet tile's L1 that no ring consumes stalls an NC
+  for good.** One NC writing 16 KiB into an E1's TX slots and crediting its `ring::READY` after every page never
+  finished its list, twice: E1 held in reset (`1795977270`) and E1 live in ring mode with nothing loaded
+  (`1795977504`); cards reset after each. The same credits into a loaded, consuming ring passed thousands of times
+  (`ring_push_throughput`), and a few into a parked E1 passed (`step297`); ttsim finishes both streams. tt-metal never
+  NoC-atomics an ERISC's L1: its workers credit the router's stream registers by inline writes. Until the mechanism is
+  known (`silicon_bench_eth_ring::credit_probe_*`, each factor alone), **credit an Ethernet tile only while its E1 runs
+  a loaded ring that consumes the credits**, and never in a stream nobody drains.

@@ -654,6 +654,13 @@ the time, so host-timed rows may be noisier (p10-p90 spreads were under 0.01 us)
     (after the reset): from one Tensix L1, 1 x 16 KiB 0.539 us (30.4 GB/s), 64 x 16 KiB 29.09 us (**36.1 GB/s**); from
     GDDR (4 x 4 KiB a page, 4 channels), 1 page 1.289 us (12.7), 64 pages 68.05 us (**15.4 GB/s**): the pull from GDDR
     is bound by NoC #1's GDDR reads (one port a channel; the known NoC #1 read collapse).
+  - `1795977504` (`85c0cea`), `nc_write_rate`: one NC into a Tensix L1 21.22 GB/s, into E1's slots 21.22; **two NCs
+    into one E1 26.15 combined, four 29.32**: an E1's L1 takes NoC #1 writes from Tensix at ~30 GB/s, under the wire's
+    39-47 (its inbound *read* data reached 71 GB/s, `1795967599`, so the cap is the write path, not the tile's link;
+    cause not established). Then the credit-a-page case hung again with E1 **live** (ring mode, nothing loaded),
+    `TimedOut { seq: 85, done: 84 }`; ttsim finishes the same stream (step298
+    `an_unconsumed_credit_stream_into_a_live_e1_finishes`). `e1_read_rate`: GDDR in 8 channels a page **8.8 GB/s**
+    (worse than 4's 15.4: smaller pieces): pulling GDDR on NoC #1 is a dead end.
 
 - **What it means:** an exchange of a decode row's half (4-16 KiB) costs 2.5-3.0 us on the E1s, against the 15-us kill
   line and tt-metal's ~5-us all-gather. The doorbell read and the signal's atomic add ~1 us to a hop. The per-byte
