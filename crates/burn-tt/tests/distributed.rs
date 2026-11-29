@@ -7,7 +7,7 @@
 //!
 //! Not claimed: anything about a card's arithmetic. The engine below adds and multiplies in IEEE
 //! F32 on the host, so these are tests of what moves where and in what order; the card's own
-//! fold is gated on the simulator (`tt-tests` `step290_dp_all_reduce`) and on silicon.
+//! fold is gated on the simulator (`tt-tests` `step293_dp_all_reduce`) and on silicon.
 
 use std::collections::HashMap;
 
@@ -201,6 +201,35 @@ fn bad_inputs_are_refused_before_anything_moves() {
     .into_primitive();
     let dtype = msg(all_reduce(vec![part(&[1.0; 4], &d0), ints], ReduceOp::Sum));
     assert!(dtype.contains("only F32"), "{dtype}");
+}
+
+/// The collective's own transfers are charged to a hand-written op in burn-tt's report, so a
+/// gate that holds a model to native execution (every op `hand_written`, as
+/// `tt_tests::burn_device::assert_native_model` and `step294_dp_mnist` check) passes. Before, the
+/// uploads were "(outside an op)", an entry no op claims, and `step294_dp_mnist` (then
+/// `step291_dp_mnist`) failed on the cards for that alone (run `1795961060`).
+#[test]
+fn the_all_reduce_is_one_hand_written_op_in_the_report() {
+    let (d0, _g0) = card(370);
+    let (d1, _g1) = card(371);
+    let a = part(&[1.0, 2.0, 3.0, 4.0], &d0);
+    let b = part(&[10.0, 20.0, 30.0, 40.0], &d1);
+    let (out, report) = burn_tt::with_report(|| all_reduce(vec![a, b], ReduceOp::Mean).unwrap());
+    drop(out);
+    for op in &report.0 {
+        assert!(
+            op.hand_written,
+            "{} in the report is not hand-written:\n{report}",
+            op.op
+        );
+    }
+    let row = report
+        .op(burn_tt::distributed::REPORT_OP)
+        .unwrap_or_else(|| panic!("no {} row:\n{report}", burn_tt::distributed::REPORT_OP));
+    assert_eq!(
+        row.uploads, 2,
+        "one upload a card, of the other card's part:\n{report}"
+    );
 }
 
 /// A transport that returns too few parts is caught, not folded.

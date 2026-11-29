@@ -116,15 +116,15 @@ const LONG: &[(&str, u64)] = &[
     // Data-parallel training on cards 0 and 1 (docs/plans/data-parallel-training.md): not yet run;
     // generous until measured, so a slow first run is not killed holding both cards.
     (
-        "step291_dp_mnist::the_mlp_trains_data_parallel_on_two_cards",
+        "step294_dp_mnist::the_mlp_trains_data_parallel_on_two_cards",
         600,
     ),
     (
-        "step291_dp_mnist::the_traced_data_parallel_run_is_the_eager_one",
+        "step294_dp_mnist::the_traced_data_parallel_run_is_the_eager_one",
         600,
     ),
     (
-        "step291_dp_mnist::the_transformer_trains_data_parallel_traced_as_eager",
+        "step294_dp_mnist::the_transformer_trains_data_parallel_traced_as_eager",
         600,
     ),
     // 2,138 s on card 0, 1,472 of it burn-flex's 8,192-position reference (`1792941361`).
@@ -442,9 +442,9 @@ pub const SMOKE: &[&str] = &[
     // Data-parallel training (docs/plans/data-parallel-training.md): the all-reduce across cards 0
     // and 1, the MNIST MLP and the small transformer trained on both, each a replica, eager and
     // traced (two cards, as the mesh gates).
-    "step290_dp_all_reduce::",
-    "step291_dp_mnist::",
-    "step292_dp_traced::",
+    "step293_dp_all_reduce::",
+    "step294_dp_mnist::",
+    "step295_dp_traced::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",
     "step174_trace_footprint::",

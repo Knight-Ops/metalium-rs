@@ -4,14 +4,14 @@
 //! (`docs/plans/data-parallel-training.md`, Phase 2).
 //!
 //! A model workload: silicon only, both cards, which the gate opens itself (`cargo xtask silicon
-//! --release --device 0 --filter step291_dp_mnist`), never on the simulator (`docs/learnings/test-tiers.md`).
+//! --release --device 0 --filter step294_dp_mnist`), never on the simulator (`docs/learnings/test-tiers.md`).
 //!
 //! What is claimed:
 //!
 //! * **The all-reduce is the host's fold of the cards' own gradients, bit for bit**, at every step
 //!   of the reduced run, for every parameter, on both cards (the contract's oracle: rank order,
 //!   `fl(1/2)`, IEEE on normals; a subnormal gradient element is compared against the card's
-//!   flush, as `step290` measured it).
+//!   flush, as `step293` measured it).
 //! * **The run is deterministic** (a second run gives the same loss bits and final weights) and
 //!   **the replicas stay identical**.
 //! * **Step 0 is within a derived bound of one card's** ([`step0_bound`]): one card summing the
@@ -260,7 +260,7 @@ fn dp_logits0<B: Backend>(split: &Split, init: &Init, devices: &[B::Device]) -> 
 }
 
 /// The host fold of the contract: rank order, then `fl(1/n)`; an element whose IEEE result is
-/// subnormal is what the card's flush leaves, a zero of that sign (`step290`).
+/// subnormal is what the card's flush leaves, a zero of that sign (`step293`).
 fn host_mean(parts: &[Vec<f32>]) -> Vec<f32> {
     let scale = 1.0f32 / parts.len() as f32;
     let flush = |x: f32| {
@@ -369,7 +369,7 @@ fn mean(v: &[f32]) -> f32 {
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),
-    ignore = "model workload on two cards, silicon tier: cargo xtask silicon --release --device 0 --filter step291_dp_mnist"
+    ignore = "model workload on two cards, silicon tier: cargo xtask silicon --release --device 0 --filter step294_dp_mnist"
 )]
 fn the_mlp_trains_data_parallel_on_two_cards() {
     let split = mnist::load(true);
@@ -567,11 +567,11 @@ fn train_dp_traced(split: &Split, init: &Init, devices: &[TtDevice]) -> (Vec<f32
 
 /// Phase 3 at model scale: the traced data-parallel run (two traces a card, the host-staged
 /// all-reduce between them) is the eager one bit for bit: every step's loss, and both
-/// replicas' final weights. `step292_dp_traced` is the same claim on one layer on the simulator.
+/// replicas' final weights. `step295_dp_traced` is the same claim on one layer on the simulator.
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),
-    ignore = "model workload on two cards, silicon tier: cargo xtask silicon --release --device 0 --filter step291_dp_mnist"
+    ignore = "model workload on two cards, silicon tier: cargo xtask silicon --release --device 0 --filter step294_dp_mnist"
 )]
 fn the_traced_data_parallel_run_is_the_eager_one() {
     let split = mnist::load(true);
@@ -605,7 +605,7 @@ fn the_traced_data_parallel_run_is_the_eager_one() {
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),
-    ignore = "model workload on two cards, silicon tier: cargo xtask silicon --release --device 0 --filter step291_dp_mnist"
+    ignore = "model workload on two cards, silicon tier: cargo xtask silicon --release --device 0 --filter step294_dp_mnist"
 )]
 fn the_transformer_trains_data_parallel_traced_as_eager() {
     use tt_mnist::transformer as tf;

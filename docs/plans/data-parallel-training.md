@@ -42,7 +42,7 @@ What the oracle checks: the host downloads each card's pre-reduction part and fo
 order with the same op semantics. On ordinary normals, burn-tt's F32 add and multiply equal IEEE
 (burn-op-notes, D4), so the host fold in IEEE F32 is the oracle bit for bit. Subnormals, signed
 zeros, NaN and infinities follow burn-tt's `float_add` (subnormals flushed), so for those the oracle
-is the same fold run op by op on one card (`step290`).
+is the same fold run op by op on one card (`step293`).
 
 **Two cards make the order moot:** IEEE addition is commutative, so `p0 + p1 == p1 + p0` bit for bit,
 and every all-reduce algorithm over two ranks (ring, tree, centralized) gives the same bits. Order
@@ -50,7 +50,7 @@ starts to matter at three ranks, which the ttsim gate covers on the four-chip bu
 
 **Not bit-identical to one card.** A global batch of `B` split into `n` shards of `B / n` sums each
 weight gradient's `B` per-row terms as `n` partial sums then a fold, where one card sums them in one
-pass. The difference is bounded beside the gate (`step291`, "the derived bound").
+pass. The difference is bounded beside the gate (`step294`, "the derived bound").
 
 ## The seam: transport
 
@@ -175,11 +175,12 @@ can already pay. The ring is the performance path.
       two threads.
 - [x] `burn_tt::Serve::serve_together`: several devices served by one engine thread, so ttsim's
       multi-chip builds (one process-wide simulator) can serve one `TtDevice` a chip.
-- [x] Gate `step290_dp_all_reduce` (ttsim, op level): two chips (`bh_x2`) and three ranks on four
+- [x] Gate `step293_dp_all_reduce` (ttsim, op level): two chips (`bh_x2`) and three ranks on four
       (`bh_x4`); bit-exact against the host's IEEE fold on normals and against the same fold op by op
       on one card for specials. Negative controls: the reversed order on three ranks differs in
       bits for chosen operands (and the gate's oracle sees it), Mean against Sum, a corrupting
-      transport is caught. **Passes** (2026-11-29, 4 tests). Measured there: the cards' add flushes
+      transport is caught. **Passes** on ttsim (2026-11-29, 4 tests) and **on cards 0 and 1** (2026-11-29,
+      owner's run `1795961031`: 3 of 3, the three-rank test being simulator-only), one gate tile a card. Measured there: the cards' add flushes
       subnormal operands and results to a zero of the same sign (`2^-149 + 2^-149` is `+0`,
       `MIN_POSITIVE + (-MIN_POSITIVE / 2)` is `MIN_POSITIVE`), and `inf + -inf` is `+NaN`
       (`0x7fc00000`, the host's `-NaN`); every normal case equals the host's IEEE fold.
@@ -190,14 +191,23 @@ can already pay. The ring is the performance path.
 - [x] `tt-mnist --data-parallel 0,1` (eager); `tt-mnist/tests/dp_flex.rs` checks the plumbing on burn-flex
       (it found that `replicate` must initialise Burn's lazy parameters before forking, or each replica
       draws its own).
-- [x] Gate `step291_dp_mnist::the_mlp_trains_data_parallel_on_two_cards` (silicon only, both cards;
+- [x] Gate `step294_dp_mnist::the_mlp_trains_data_parallel_on_two_cards` (silicon only, both cards;
       SMOKE): the 784-128-10 MLP, 32 rows a card a step (a global batch of 64, so one card's run is the
       comparison), 32 steps: each step's reduced gradients equal the host fold of both cards' own
       (with the measured flush); two runs identical; replicas identical; step 0 against one card
       within the derived bound (`step0_bound`: the Matrix Unit's group rule, the same eight-row
       groups, the `dY` rows exactly twice one card's; precondition checked, each card's logits one
       card's rows bit for bit); the loss falls by step12's factor, which the burn-flex DP oracle also
-      meets. Compiled with `--no-run`; **not run** (needs cards). The gate's own logic run on
+      meets. **First run on the cards failed in 1.9 s** (owner's run `1795961060`): "unsupported method
+      was called: (outside an op)". Not the arithmetic: the gate holds the run to hand-written ops in
+      burn-tt's report, and the all-reduce's uploads ran outside every op, so the report charged them
+      to its `(outside an op)` row, which no op claims (`hand_written: false`). Nothing silicon-only:
+      this gate is a model workload and had run nowhere else, and `step293` did not look at the
+      report. Fixed: `all_reduce_with` is one hand-written op, `dp_all_reduce`
+      (`burn_tt::distributed::REPORT_OP`), on the calling thread and on each download thread.
+      Caught off the cards now by `burn-tt/tests/distributed.rs::the_all_reduce_is_one_hand_written_op_in_the_report`
+      (fails without the fix with the same message) and by `step293`'s two-card test. Re-run
+      pending; the gate's other two tests did not run (the runner stops at the first failure). The gate's own logic run on
       burn-flex alone (a scratch copy, 2026-11-29): the oracle descends (2.31 to a last-epoch mean of
       0.41), its audits equal the host fold, its logits rows are one run's, and its step-0 difference
       is at most 0.057 of the bound (Flex sums in its own order, so this checks the arithmetic of the
@@ -211,11 +221,12 @@ can already pay. The ring is the performance path.
       step: replay A on every card at once (a thread a card), then B likewise. Both are captured with
       `TracedInference::capture_training` (new): no transpose or relayout derived from a parameter is
       kept, since B's replays write the parameters A reads.
-- [x] Gate `step292_dp_traced` (ttsim `bh_x2`, one `Linear`, three steps: a mechanism gate): every
+- [x] Gate `step295_dp_traced` (ttsim `bh_x2`, one `Linear`, three steps: a mechanism gate): every
       step's loss on both ranks and both replicas' final weights equal the eager data-parallel run
-      bit for bit; negative control, rank 0 alone ends elsewhere. **Passes** (2026-11-29).
+      bit for bit; negative control, rank 0 alone ends elsewhere. **Passes** on ttsim (2026-11-29) and
+      **on cards 0 and 1** (owner's run `1795961046`, 1 of 1), one gate tile a card.
 - [x] `tt-mnist --data-parallel 0,1` traced by default (`--eager` opts out), and
-      `step291_dp_mnist::the_traced_data_parallel_run_is_the_eager_one` (silicon only). **Not run.**
+      `step294_dp_mnist::the_traced_data_parallel_run_is_the_eager_one` (silicon only). **Not run.**
 - Found: a parameter a trace updates in place keeps its initial host copy, so `into_data` on it
   returns the initial weights (`TtTensor::download_device` reads the card). Gates read trained
   traced weights from the card; the host-staged all-gather reads a buffer written in place from the
@@ -225,7 +236,7 @@ can already pay. The ring is the performance path.
 ### Phase 4: the transformer
 - [x] `tt-mnist --model transformer --data-parallel 0,1` (traced by default, `--eager`), with the
       burn-flex data-parallel oracle beside it (`tt_mnist::transformer::{train_dp, train_dp_traced}`),
-      and `step291_dp_mnist::the_transformer_trains_data_parallel_traced_as_eager` (silicon only:
+      and `step294_dp_mnist::the_transformer_trains_data_parallel_traced_as_eager` (silicon only:
       traced equals eager bit for bit over 12 steps, the loss falls as burn-flex's DP run's does,
       4.44 -> 4.10 there). **Not run.**
 ### Phase 5: LLM fine-tuning, data-parallel (plan; depends on W8)
@@ -253,7 +264,7 @@ it first. What DP then needs, in order:
       ~1 s up host-staged, so it needs the Ethernet ring (6.8 GB at ~48 GB/s, ~0.14 s a direction,
       both directions at once) and the memory (weights, gradients and AdamW moments in F32: 27 GB of
       32) is W8's question before it is DP's.
-- Gates: a DP LoRA step against one card's step within the derived bound (step291's derivation
+- Gates: a DP LoRA step against one card's step within the derived bound (step294's derivation
   generalises: the batch's rows split across cards, each sum reassociated once), traced against eager
   bit for bit, and a silicon-only fine-tuning run whose loss falls as the burn-flex DP oracle's does.
 
@@ -279,21 +290,29 @@ beside them). F32 experts are 98 GB.
   BFP4 and frozen, one card first, then DP; or (b) defer Inkling training to after expert
   parallelism. Nothing is built until the owner chooses.
 
+**The gates' tiles.** On silicon `with_devices` attaches each card as `with_device` attaches one
+(`tt_tests::burn_device::attach_engine`): the gate tile `(3, 4)` unless the gate's `Config::tiles`
+or `TT_TILES` says otherwise, as every Burn gate does (step12's golden is single-tile). Intended for
+the gates: the claims (bit-exact folds, determinism, traced against eager, the step-0 bound) do not
+depend on the tile count, since splitting by output blocks keeps `K` whole. `tt-mnist
+--data-parallel` uses every tile of each card (`TileChoice::All`), as one-card `tt-mnist` does; the
+timings come from it, not from the gates.
+
 ## Commands
 
 ```bash
 cargo test -p burn-tt --test distributed
 cargo test -p burn-tt --features distributed --test distributed
-flock <lock> nice -n 19 cargo test -p tt-tests --test step290_dp_all_reduce
-flock <lock> nice -n 19 cargo test -p tt-tests --test step292_dp_traced
+flock <lock> nice -n 19 cargo test -p tt-tests --test step293_dp_all_reduce
+flock <lock> nice -n 19 cargo test -p tt-tests --test step295_dp_traced
 cargo test -p tt-mnist --test dp_flex
-cargo test -p tt-tests --features silicon --test step290_dp_all_reduce --test step291_dp_mnist \
-  --test step292_dp_traced --no-run
+cargo test -p tt-tests --features silicon --test step293_dp_all_reduce --test step294_dp_mnist \
+  --test step295_dp_traced --no-run
 # silicon (owner-approved card time). The gates open cards 0 and 1 themselves (`with_devices`), as
 # the mesh gates do, so `--device 0` runs each once; `--device all` would run each twice.
-cargo xtask silicon --release --device 0 --filter step290_dp_all_reduce
-cargo xtask silicon --release --device 0 --filter step292_dp_traced
-cargo xtask silicon --release --device 0 --filter step291_dp_mnist
+cargo xtask silicon --release --device 0 --filter step293_dp_all_reduce
+cargo xtask silicon --release --device 0 --filter step295_dp_traced
+cargo xtask silicon --release --device 0 --filter step294_dp_mnist
 cargo run --release -p tt-mnist -- --data-parallel 0,1 --steps 300 --host
 cargo run --release -p tt-mnist -- --data-parallel 0,1 --steps 300 --eager
 cargo run --release -p tt-mnist -- --card 0 --steps 300          # one card, the baseline

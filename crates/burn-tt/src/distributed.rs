@@ -15,7 +15,7 @@
 //! the same op, so every card holds the same bits, run after run. On ordinary normals burn-tt's
 //! F32 add and multiply are IEEE's, so a host fold in the same order is the oracle bit for bit;
 //! for subnormals, signed zeros, NaN and infinities the oracle is the same fold op by op on one
-//! card (`tt-tests` `step290_dp_all_reduce`). With two ranks the order is moot: IEEE addition
+//! card (`tt-tests` `step293_dp_all_reduce`). With two ranks the order is moot: IEEE addition
 //! commutes, so every all-reduce algorithm over two cards gives the same bits.
 //!
 //! **The seam.** An all-reduce is a [`Transport`]'s all-gather (every part on every card, bit
@@ -41,6 +41,9 @@ use burn_backend::{DType, Scalar, TensorMetadata};
 use crate::error::TtError;
 use crate::host::HostBuffer;
 use crate::{TtBackend, TtTensor};
+
+/// The all-reduce's row in `burn_tt::report`.
+pub const REPORT_OP: &str = "dp_all_reduce";
 
 /// How the parts are combined.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -76,7 +79,14 @@ impl Transport for HostStaged {
         let hosts: Vec<HostBuffer> = std::thread::scope(|s| {
             let pending: Vec<_> = parts
                 .iter()
-                .map(|p| s.spawn(move || current_host(p)))
+                .map(|p| {
+                    s.spawn(move || {
+                        // The report is per thread: the download is charged to the collective
+                        // on this thread (and in the process-wide table).
+                        let _op = crate::report::enter(REPORT_OP, true);
+                        current_host(p)
+                    })
+                })
                 .collect();
             pending
                 .into_iter()
@@ -143,6 +153,10 @@ pub fn all_reduce_with(
     parts: Vec<TtTensor>,
     op: ReduceOp,
 ) -> Result<Vec<TtTensor>, TtError> {
+    // Its transfers are the collective's, not a caller's own: charged to it in the report
+    // (`burn_tt::report`), where a gate holding a model to native execution sees a hand-written
+    // op rather than work "(outside an op)".
+    let _op = crate::report::enter(REPORT_OP, true);
     check(&parts)?;
     let n = parts.len();
     if n == 1 {

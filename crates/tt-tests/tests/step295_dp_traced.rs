@@ -4,7 +4,7 @@
 //!
 //! A mechanism gate, so one `Linear` layer and three steps, on two chips: the simulator's `bh_x2`
 //! build (every chip served by its one thread), or cards 0 and 1. The model-scale traced run is
-//! silicon-only (`tt-mnist --data-parallel`, step291's successor).
+//! silicon-only (`tt-mnist --data-parallel`, step294's successor).
 //!
 //! What is claimed: every step's loss on each rank, and the final weights of both replicas, equal
 //! the eager data-parallel run's (`tt_mnist::dp::step` with the cards' all-reduce) bit for bit, and

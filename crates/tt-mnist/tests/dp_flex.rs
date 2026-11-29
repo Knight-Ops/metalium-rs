@@ -1,7 +1,7 @@
 //! `tt_mnist::dp`'s plumbing on burn-flex (no card): the replicas share `ParamId`s and bits,
 //! `all_reduce_grads` gives every replica the rank-order mean of the replicas' own gradients for
 //! every parameter, and a data-parallel step leaves the replicas identical. The cards' all-reduce
-//! itself is gated in `tt-tests` (`step290_dp_all_reduce`, `step291_dp_mnist`).
+//! itself is gated in `tt-tests` (`step293_dp_all_reduce`, `step294_dp_mnist`).
 
 use burn::backend::Autodiff;
 use burn::module::{Module, Param};

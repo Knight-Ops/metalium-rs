@@ -2627,7 +2627,7 @@ impl Serve {
     /// Serve several devices on this one thread, each `Serve` on its own engine, until every
     /// one is detached: how one hardware owner that cannot leave its thread -- the simulator, a
     /// process-wide singleton presenting several chips -- serves a [`TtDevice`] a chip, so a
-    /// gate can hold two Burn devices at once (data-parallel collectives, `step290`).
+    /// gate can hold two Burn devices at once (data-parallel collectives, `step293`).
     ///
     /// Each device's jobs run in the order they were sent; different devices' jobs interleave
     /// in the order they arrive. A job that panics ends its own device's service, as in

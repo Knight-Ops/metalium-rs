@@ -15,6 +15,8 @@
 //! * **Rank order is the order given** (three ranks, given out of chip order), with operands that
 //!   tell the orders apart: the reversed fold differs in bits, so a wrong order would fail here.
 //!
+//! Its transfers are charged to one hand-written op in burn-tt's report.
+//!
 //! Negative controls: Mean and Sum differ where they must; a transport that corrupts one bit of
 //! one part in transit is caught by the same comparison; the order operands above.
 
@@ -110,7 +112,16 @@ fn two_cards_get_the_host_fold_bit_for_bit() {
                     .zip(&values)
                     .map(|(d, v)| part(v, shape, d))
                     .collect();
-                let out = all_reduce(parts, op).unwrap();
+                let (out, report) = burn_tt::with_report(|| all_reduce(parts, op).unwrap());
+                // One hand-written op in the report, nothing "(outside an op)": what a model
+                // gate holding the run to native execution checks (`step294_dp_mnist`).
+                for s in &report.0 {
+                    assert!(s.hand_written, "{} is not hand-written:\n{report}", s.op);
+                }
+                assert!(
+                    report.op(burn_tt::distributed::REPORT_OP).is_some(),
+                    "{report}"
+                );
                 let want = host_fold(&values, op);
                 for (d, t) in devices.iter().zip(out) {
                     assert_eq!(device_of(&t), *d);
