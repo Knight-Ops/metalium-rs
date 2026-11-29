@@ -597,6 +597,10 @@ pending).**
   alternate batches of 2, 12 pages bit for bit, both freed counts exact; withholding producer 1's credits stops the
   ring at its first page with producer 0's later batch behind it, `RingStalled`). A one-consumer `Ring::check_send`
   does not model alternating producers: each producer's list is built by `send_batch`, unchecked across producers.
+- [x] **`1795978440`:** one producer 18.81 GB/s on the E1's span (4 a credit); two producers stopped at once with
+  `RING`: E1 read a half-written producer configuration mid-load (silicon only). Fixed and gated (step298
+  `a_half_written_producer_configuration_is_not_read`; the old read fails it); failures now print the code's name and
+  both ends' mailboxes.
 - [ ] **Bench `ring_push_producers`** (2,304 KiB, 16-KiB pages, 4 a credit, gated start): one E1 with 1 / 2 / 4
   producers, and both links' E1s with 2 producers each. **Predicted:** one E1 ~21 / ~26 / ~29 GB/s (its write-in
   cap); both links ~45-55 GB/s, 2,304 KiB in ~45-55 us (from 127 us). Kill for the striped push: under 40 GB/s.

@@ -58,7 +58,11 @@ impl std::fmt::Display for LinkError {
             LinkError::Transport(e) => write!(f, "{e}"),
             LinkError::NoLink(why) => write!(f, "no link: {why}"),
             LinkError::Invalid(why) => write!(f, "refused: {why}"),
-            LinkError::Mover { code } => write!(f, "the E1 mover gave up with code {code}"),
+            LinkError::Mover { code } => write!(
+                f,
+                "the E1 mover gave up with code {code} ({})",
+                mover::error::name(*code)
+            ),
             LinkError::TimedOut { seq, acked } => {
                 write!(
                     f,
@@ -990,11 +994,13 @@ impl Mover {
             (mover::queue::DOORBELL_X, bx),
             (mover::queue::DOORBELL_Y, by),
             (mover::queue::DOORBELL_ADDR, baddr),
+            // `BATCH` before `PRODUCERS`: E1 reads them only once `TX_LEN`
+            // (written last) is set, and a half-written pair is never valid.
+            (r::BATCH, batch),
             (
                 r::PRODUCERS,
                 if several { producers.len() as u32 } else { 0 },
             ),
-            (r::BATCH, batch),
             (r::TX_BASE, sent),
         ] {
             ds.write32(ws, ct, addr, v)?;

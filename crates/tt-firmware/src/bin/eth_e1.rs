@@ -754,6 +754,12 @@ fn tx_refresh(t: &mut Tx) {
         ring::TX_PIECE_AT,
         ring::TX_PIECE_N,
     );
+    // The rest only once the host has loaded a list: it writes `TX_LEN` last,
+    // so with `TX_LEN` zero these words may be half-written (silicon run
+    // `1795978440`: `PRODUCERS` set before `BATCH`, read between, `RING`).
+    if t.tables.len == 0 {
+        return;
+    }
     t.local_bell = rd(queue::DOORBELL_X) == mover::NO_TILE;
     t.producers = rd(ring::PRODUCERS);
     t.pages_a_batch = rd(ring::BATCH);

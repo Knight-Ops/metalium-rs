@@ -1392,8 +1392,18 @@ fn ring_push_producers() {
                     nc.release_held(held[k]);
                 }
                 for (li, m) in movers.iter().enumerate() {
-                    m.wait_ring(&mut *a, &wa, &mut *b, &wb, Dir::AToB, done + pages_a_link)
-                        .unwrap_or_else(|e| panic!("{what}, run {run}, link {li}: {e}"));
+                    if let Err(e) =
+                        m.wait_ring(&mut *a, &wa, &mut *b, &wb, Dir::AToB, done + pages_a_link)
+                    {
+                        // Both ends' mailboxes: the code's name, the phase, every count.
+                        let l = links[li];
+                        let (sa, ra) = (Mover::state(a, &wa, l.a), Mover::ring_state(a, &wa, l.a));
+                        let (sb, rb) = (Mover::state(b, &wb, l.b), Mover::ring_state(b, &wb, l.b));
+                        panic!(
+                            "{what}, run {run}, link {li}: {e}\n  sender {sa:?}\n  sender ring {ra:?}\n  \
+                             receiver {sb:?}\n  receiver ring {rb:?}"
+                        );
+                    }
                 }
                 host.push(t0.elapsed().as_secs_f64() * 1e6);
                 let mut worst = 0f64;

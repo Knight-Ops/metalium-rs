@@ -732,3 +732,44 @@ fn several_producers_push_one_ring_each_on_its_own_doorbell() {
         });
     }
 }
+
+/// A producer configuration half written while no list is loaded (`PRODUCERS`
+/// 2, `BATCH` still 0, `TX_LEN` 0) is not read: E1 waits for the list. On
+/// silicon E1 runs between the host's writes, and it read exactly this pair
+/// mid-load and stopped with `RING` (`1795978440`); on ttsim E1 runs only when
+/// ticked, so the gate stages the half-written state and ticks through it.
+/// Then the whole load runs.
+#[test]
+fn a_half_written_producer_configuration_is_not_read() {
+    in_two_chips(|a, wa, b, wb| {
+        let (src, dst, sink) = (tensix(3, 4), tensix(6, 7), tensix(2, 3));
+        let g = RingGeometry {
+            depth: 4,
+            slot_bytes: 4096,
+        };
+        let mut m =
+            Mover::start_ring(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1, g).unwrap();
+        let c = link(0).a.coord();
+        a.write32(wa, c, ring::PRODUCERS, 2).unwrap();
+        a.write32(wa, c, ring::BATCH, 0).unwrap();
+        a.tick(300_000);
+        assert_eq!(Mover::ring_state(a, wa, link(0).a).unwrap().error, 0);
+        let data = pattern(4 * 4096, 0x2911);
+        a.write_fenced(wa, src, u64::from(SRC), &data).unwrap();
+        b.write_fenced(wb, sink, u64::from(SINK), &[0; 16]).unwrap();
+        m.load_ring(
+            a,
+            wa,
+            b,
+            wb,
+            Dir::AToB,
+            Doorbell::Ready,
+            None,
+            &tensix_pages(4, 4096, src, dst, sink),
+        )
+        .unwrap();
+        m.ring_ready(a, wa, Dir::AToB, 4).unwrap();
+        m.wait_ring(a, wa, b, wb, Dir::AToB, 4).unwrap();
+        assert!(read(b, wb, dst, u64::from(DST), 4 * 4096) == data);
+    });
+}

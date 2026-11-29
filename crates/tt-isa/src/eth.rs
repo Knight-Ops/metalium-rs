@@ -596,6 +596,25 @@ pub mod mover {
         /// Ring mode: a configuration or descriptor out of range (depth,
         /// slot size, list length, a page or piece past its slot).
         pub const RING: u32 = 10;
+
+        /// An `ERROR` code's name, for reports (`mover::event` codes share
+        /// some numbers: this names `ERROR` words only).
+        pub const fn name(code: u32) -> &'static str {
+            match code {
+                0 => "none",
+                LENGTH => "LENGTH",
+                ALIGNMENT => "ALIGNMENT",
+                LANDING => "LANDING",
+                SIGNAL => "SIGNAL",
+                NOC => "NOC",
+                NOC_CMD => "NOC_CMD",
+                LINK => "LINK",
+                NOC_INHERITED => "NOC_INHERITED",
+                RING_ORDER => "RING_ORDER",
+                RING => "RING",
+                _ => "unknown",
+            }
+        }
     }
 
     /// Record word 5: the receiver's signal once the data is written
