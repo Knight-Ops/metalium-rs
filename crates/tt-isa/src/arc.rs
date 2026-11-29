@@ -136,6 +136,15 @@ pub mod tag {
     pub const VCORE: u16 = 6;
     /// AI clock in MHz (UMD `TelemetryTag::AICLK`).
     pub const AICLK: u16 = 14;
+    /// Firmware versions (UMD Blackhole `TelemetryTag`; tt-metal
+    /// `tools/triage/firmware_versions.py` reads the same five): the Ethernet
+    /// base firmware, the DM application firmware, the flash bundle, and CM
+    /// firmware. tt-metal's two-ERISC mode needs Ethernet firmware >= 1.7.0
+    /// (`tt_metal/llrt/firmware_capability.cpp:29`).
+    pub const ETH_FW_VERSION: u16 = 24;
+    pub const DM_APP_FW_VERSION: u16 = 26;
+    pub const FLASH_BUNDLE_VERSION: u16 = 28;
+    pub const CM_FW_VERSION: u16 = 29;
     /// Bitmask of *enabled* Tensix columns.
     ///
     /// Enabled rather than harvested, so a firmware that does not publish the tag

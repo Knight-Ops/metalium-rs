@@ -80,6 +80,22 @@ fn local(head: u32) -> bool {
     ) || head == record::POKE_RUN
 }
 
+/// Does `w` signal or wait for the other card ([`crate::mesh::BELL`], [`crate::mesh::ARRIVED`])?
+fn crosses_cards(w: [u32; 8]) -> bool {
+    if MESH_WORDS_LOCAL.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let mesh = [
+        tt_isa::dm::credit_word(crate::mesh::BELL),
+        tt_isa::dm::credit_word(crate::mesh::ARRIVED),
+    ];
+    match w[0] {
+        op::CREDIT => mesh.contains(&w[3]),
+        op::WAIT_CREDIT => mesh.contains(&w[1]),
+        _ => false,
+    }
+}
+
 /// The footprint of one plain (or expanded) move `w` by a unit, `units` the session's coordinates.
 fn access(w: [u32; 8], units: &[(u8, u8)], out: &mut Vec<Access>) {
     let unit_at = |x: u32, y: u32| {
@@ -88,6 +104,16 @@ fn access(w: [u32; 8], units: &[(u8, u8)], out: &mut Vec<Access>) {
             .position(|&(ux, uy)| (ux as u32, uy as u32) == (x, y))
             .map(|u| u as u16)
     };
+    // The mesh's exchange (`crate::mesh`): a `CREDIT` of its bell lets the card's E1 read the
+    // sent tensors, and a `WAIT_CREDIT` (or `CREDIT`) of its arrival word stands for the other
+    // card's E1 having written the received ones -- GDDR moves no entry here names. Both order
+    // against every unit, both ways: pruned, the bell rang before the other units had written
+    // what it sends, and the op after read before the data had come (`silicon_tp_gather`, run
+    // `1795981347`; `step291`'s `a_traced_chain_of_gathers_replays_with_a_card_behind`).
+    if crosses_cards(w) {
+        out.push(Access::Unknown);
+        return;
+    }
     match w[0] {
         op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL | op::WRITE => {
             let (lo, len) = (u64::from(w[3]), u64::from(w[5]));
@@ -757,6 +783,16 @@ pub(crate) fn keep_from(a: &Analysis) -> Vec<bool> {
         .collect()
 }
 
+static MESH_WORDS_LOCAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control: the mesh's bell and arrival words analysed as the unit's own L1, as
+/// before run `1795981347`, so the barriers on either side of an exchange op are pruned like any
+/// other's. **The results are wrong.** Process-wide; never for real work.
+#[doc(hidden)]
+pub fn probe_mesh_words_local(on: bool) {
+    MESH_WORDS_LOCAL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 static UNORDERED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 
 /// A timing bound (`docs/completed-plans/dataflow-compiler.md` F6.4, H5): the barriers on either side of
@@ -1280,6 +1316,49 @@ mod tests {
     /// The classes of a capture of two or three ops.
     fn classes(n: usize, ops: &[Vec<Option<Vec<[u32; 8]>>>]) -> Vec<Class> {
         analyse(&capture(n, ops), &coords(n)).classes
+    }
+
+    /// The mesh's exchange op on unit 0 (`crate::mesh`): its bell lets the E1 read what the
+    /// other units wrote, and its arrival wait stands for what the other card's E1 wrote, so the
+    /// barriers on both sides are kept; analysed as unit 0's own L1 they were pruned (run
+    /// `1795981347`).
+    #[test]
+    fn a_mesh_exchange_keeps_the_barriers_on_both_sides() {
+        use Class::*;
+        let x = 0x40_0000;
+        let (bell, arrived) = (
+            tt_isa::dm::credit_word(crate::mesh::BELL),
+            tt_isa::dm::credit_word(crate::mesh::ARRIVED),
+        );
+        let (cx, cy) = (coords(2)[0].0 as u32, coords(2)[0].1 as u32);
+        let exchange = vec![
+            [op::CREDIT, cx, cy, bell, 1, 0, 0, 0],
+            [op::WAIT_CREDIT, arrived, 1, 0, 0, 0, 0, 0],
+            [op::CREDIT, cx, cy, arrived, 1u32.wrapping_neg(), 0, 0, 0],
+        ];
+        // A product on unit 1, the exchange on unit 0, a reader on unit 1.
+        assert_eq!(
+            classes(
+                2,
+                &[
+                    vec![None, Some(vec![write(x)])],
+                    vec![Some(exchange.clone()), None],
+                    vec![None, Some(vec![read(x + 0x1000)])],
+                ]
+            ),
+            [Full, Full]
+        );
+        probe_mesh_words_local(true);
+        let pruned = classes(
+            2,
+            &[
+                vec![None, Some(vec![write(x)])],
+                vec![Some(exchange), None],
+                vec![None, Some(vec![read(x + 0x1000)])],
+            ],
+        );
+        probe_mesh_words_local(false);
+        assert_eq!(pruned, [Unneeded, Unneeded], "the control");
     }
 
     #[test]

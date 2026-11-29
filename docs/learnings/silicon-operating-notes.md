@@ -1993,3 +1993,67 @@ hang after "Opening subset of mmio devices" (the first attempt, killed by its 50
   "transfer 206 was not acknowledged (last acknowledged: 205)" (`1794522227`); every `--device all` rerun then failed
   at "transfer 1". `tt-smi -r 0000:01:00.0 0000:02:00.0`, and step147 passed 6 of 6 with the same build. The link can
   drop with no tt-metal involved; the remedy is the same.
+
+## E1 starting card-to-card transfers itself (2026-11-29, cards 0 and 1)
+
+The E1 image's queue mode (`tt_isa::eth::mover::queue`, `docs/plans/tensor-parallelism.md` T1), runs `1795960778` and
+`1795960810`:
+
+- **E1 reads a Tensix credit word over the NoC** (16 bytes into its own L1, then a `fence` before reading it), polling
+  it once a loop pass while its queue is loaded, and **adds to another tile's credit word by NoC atomic increment**
+  (response-marked, waited for before the acknowledgement goes): both worked on silicon, ~1 us more an exchange round
+  than a hop with E1's own doorbell. Over 100,000 transfers ran with them in the passing processes.
+- **Several NoC requests in flight from E1** (a 64 KiB transfer: four 16 KiB reads, then one wait; four writes on the
+  far side): worked. Vectored transfers (many pieces, a wait every 64 requests) are not yet run on silicon.
+- **E1 is store and forward: ~22 GB/s a byte** for Tensix -> Tensix (20.5 GB/s GDDR -> GDDR), the NoC-in, wire and
+  NoC-out stages in series, against the wire's 48-51.
+- **Never write, from the host, a word that an E1 or a mover adds to while an addition may be in flight.** A posted
+  write lands whenever it lands and overwrites any atomic add before it: `silicon_bench_eth_hop`'s `exchange` set
+  card 1's credit word to 1 just after ringing card 0, card 0's first half (one hop, ~1.4 us) added to it first in
+  one process of four, and the chain stopped one round short (run `1795962449`; ttsim negative control
+  `step290_eth_queue::a_host_write_after_an_arrival_loses_it_and_stops_the_chain`). Set such words before anything
+  can add to them, fenced, and never again; `Mover::load_queue` accepts a doorbell already rung.
+- **Lost additions and a hung E1, open** (`docs/plans/tensor-parallelism.md`, "E1 hangs and lost additions"). With the
+  host race fixed, an acknowledged NoC atomic addition from E1 to a Tensix credit word still went uncounted, mid-run
+  (`1795962800`, the first process, 8 KiB; `1795960810`, 64 KiB), and an E1 stopped in its receive with its heartbeat
+  frozen and no error (`1795962852`, two links each carrying 64 KiB halves into the same two Tensix tiles; no atomics
+  there). Each time two Ethernet tiles of one chip were issuing NoC requests at once; the serialized ping-pongs never
+  failed. Ethernet cores give no `pc`: the E1 image keeps a breadcrumb (`queue::PHASE`), bounds every NoC wait
+  (`error::NOC`) and checks each signal's returned old value; `Mover::niu` reads the tile's NIU from outside.
+  **After an E1 hangs, reset both cards before other Ethernet use:** a request that never completed may hold the NIU's
+  counter, which a restarted E1 inherits. A test whose child panics leaves `Mover`'s E1s running (a `Mover` owns no
+  device): the next `Mover::start` parks and restarts each, and the benches now park every E1 before they panic;
+  `Mesh` parks its E1s on drop.
+- **E1 must not use NoC #0 on Blackhole: confirmed 2026-11-29** (tt-metal's rule, `active_erisc.cc:239-244`,
+  `erisc_datamover_builder.hpp:250-253`; [tt-metal-ethernet-review.md](tt-metal-ethernet-review.md) H1;
+  `silicon_probe_eth_hang`, cards 0 and 1):
+  - **Base firmware uses NoC #0 all the time** (`1795964913`, after a reset): with E1 parked and with it idle, NIU #0's
+    counters moved on every Ethernet tile of both cards (counters 2-5 and 14 up 120 over 3 s, in 15 of 16 samples);
+    NIU #1's never moved.
+  - **On NoC #0, E1 broke** (`1795965023`, `-26`, `-29`: 3 of 3 runs of `two_links_shared_tiles_noc0`, 4 KiB, ~8,700
+    transfers in): card 0's X 13 end stopped with `error::NOC` in phase `LANDED` (6), one request still outstanding on
+    NIU #0's transaction ID 1 forever (`noc_stuck` 1, `outstanding[1]` 1), the initiator idle, the link healthy. A
+    request E1 issued on NoC #0 never completed. The earlier lost atomic additions and the frozen E1 are this.
+  - **On NoC #1, clean:** 40 of 40 processes back to back (`1795965201`-`1795965347`, the same two-link shared-tile
+    stress and the exchange through Tensix credit words), no error, no receiver anomaly.
+  - **And NoC #0 took a link down:** in `1795965092`, after `one_link_noc0` on the second process, card 0's X 3 read
+    `rx_link_up` 0 with its whole live-status block zeroed (base firmware's state gone), and X 3 stayed down through
+    ten more processes until `tt-smi -r`. Consistent with our requests garbling base firmware's own on the shared NIU.
+  - **So:** every E1 user starts on NoC #1 (`Mover::start`, `Mesh::new`, the Phase 8 `shard::Fabric` and
+    `Topology::Cards` through them); `Mover::start_on(.., Niu::Noc0)` is refused on silicon by name, and only the
+    probe's `_noc0` negative controls reach it (`Mover::start_noc0_negative_control`). Reset both cards after one.
+    Base firmware stays: it owns link training and retraining, and tt-metal never replaces it.
+  - **NoC #1 costs a hop nothing here:** `one_link_noc0` and `one_link_noc1` 2.97 / 2.96 us a round trip at 4 KiB, 8.49
+    both at 64 KiB (`1795965092`).
+- **Our cards' firmware (roadmap F18, 2026-11-29, both cards the same):** Ethernet 1.12.2 (ARC tag 24 `0x10c02` and every
+  link tile's boot-results `eth_fw_ver`, `major << 16 | minor << 8 | patch`, agree), so tt-metal's two-ERISC mode
+  (>= 1.7.0) is open to us; flash bundle 19.14.0 (tag 28 `0x130e0000`, `major << 24 | minor << 16`), DM app 0.30.0
+  (tag 26 `0x1e0000`), CM 0.36.0 (tag 29 `0x240000`). The probes print them on their conditions line.
+- **`link_flap_count` in base firmware's live status is not a fault signal as far as we can tell:** it counts from
+  boot (a reset took it from ~10,000 to ~200), rises while idle and under traffic, on either NoC, at rates that differ by
+  link (+3 to +11 a test), with `rx_link_up` 1 and no retrain throughout; nothing in tt-metal reads it. Retrains,
+  uncorrected codewords, TXQ2 resends and RXQ2 drops stayed 0 in every run.
+- **A link can be down when a test starts** (base firmware's, after a fault): Ethernet tests now wait up to 10 s for
+  both links (`tt_tests::bench::wait_for_links`) and then say to reset the cards, instead of failing their setup.
+- **No `pc` for Ethernet cores, and ttsim does not model their NIU counters:** a host read of an Ethernet tile's
+  `NIU_BASE + 0x20C` or `+ 0x210` ends a ttsim process (divergence row 106); on silicon the host reads them.
