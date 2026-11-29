@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Data-parallel training on two cards, host-staged](#data-parallel-training-on-two-cards-host-staged-2026-11-29-cards-0-and-1) | 2026-11-29 | W10 B14: `tt-mnist --data-parallel 0,1`; MNIST 3.97 ms per 128 images (0.68x one card's throughput, predicted 1.1x: K3 fires), the transformer 4.77 per 8 sequences (1.58x); gates bit for bit |
 | [B's read table read in place: the merge's 0.4 ms back](#bs-read-table-read-in-place-the-merges-04-ms-back-2026-11-28-card-1) | 2026-11-28 | the merged tree's +0.40 / +0.41 ms on Inkling 2 Mini bisected to main's `c8ec5e5` (a per-record copy of B's read table out of L1); the table kept in B's local data RAM and read in place: **85.2 / 91.6 ms** again, the gather's tile read 216.6 -> 213.6 cycles; card 1 |
 | [`SILU` on a decode row's rows](#silu-on-a-decode-rows-rows-2026-11-28-card-1) | 2026-11-28 | Qwen3.5-4B's lone `silu` row-limited after the golden's re-bless: -0.14 / -0.16 ms a decode step (-0.4%) |
 | [Inkling 2 Mini: broadcasts left to the kernels](#inkling-2-mini-broadcasts-left-to-the-kernels-2026-11-28-card-1) | 2026-11-28 | the model's `expand` copies (convolution lags, expert and router weights) left to the kernels' column broadcast: **85.2 ms** on `Tt` (from 91.5), 91.6 on `TtBackend` (from 97.9), the same tokens; phase 4 done at 108.5 -> 85.2; card 1 |
@@ -232,6 +233,7 @@ the top). Use each section's own date, and this table for the chronology.
 
 | Date | Run | Change | Scoreboard effect |
 |---|---|---|---|
+| 2026-11-29 | `1795962490`, `1795962504`, `tt-mnist` (cards 0 and 1) | Data-parallel training, host-staged all-reduce, two traces a card: MNIST 3.97 ms per 128 images (one card 1.34 per 64), the transformer 4.77 per 8 sequences (3.76 per 4). [Section](#data-parallel-training-on-two-cards-host-staged-2026-11-29-cards-0-and-1). | Data-parallel rows added. |
 | 2026-11-09 | card 0, `tt-mnist` | Every tile and traced training the defaults; eager `work:64:4`, captured on every unit. MNIST 1.31 ms a step traced, the transformer 3.75, both under burn-flex. [Section](#training-on-every-tile-traced-by-default-2026-11-09-card-0). | Training rows replaced. |
 | 2026-11-09 | card 1, `qwen35-4b-demo.summary.log` | tt-metal `qwen36` on our Qwen3.5-4B weights: 38.0 ms on the card, 44-46 host-timed. [Section](#tt-metal-on-the-same-card-qwen35-4b-2026-11-09-card-1). | Qwen3.5-4B row in the parity table. |
 | 2026-11-09 | ttnn-1794195777, `crates/tt-tests/bench/ttnn_parity/results-2026-11-09` | tt-metal v0.77 on card 1, same model and shapes (roadmap W0, F1): SmolLM2-1.7B batch 1 10.55 / 11.3 / 12.24 ms (performance / all-BF16 / accuracy) against our 9.90; batch 32 24.82 ms, 1,289 tokens/s; prefill GEMMs 122-315 TFLOPS against our 11-31. [Section](#tt-metal-on-the-same-card-smollm2-17b-and-its-products-2026-11-09-card-1). | New parity table in the scoreboard. |
@@ -484,6 +486,33 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Data-parallel training on two cards, host-staged (2026-11-29, cards 0 and 1)
+
+Roadmap W10 (B14), [data-parallel-training.md](../plans/data-parallel-training.md). Release, `tt-mnist`,
+every tile of each card, a step after the first; the owner's runs, the host quiet but for ttsim work. A
+replica a card, 64 images (4 sequences) a card a step, the gradients all-reduced in card order:
+downloaded, written to the other card, folded there (`burn_tt::distributed`), as two traces a card
+(`tt_mnist::dp::TracedDp`: forward and backward; then the fold and SGD).
+
+| Run | One card | Two cards | Throughput |
+|---|---|---|---|
+| MNIST 784-512-256-10 traced | 1.34 ms / 64 images, first step 7.52 s | 3.97 ms / 128, first step 8.05 s | 0.68x (predicted ~1.1x) |
+| MNIST eager | 1.55-1.81 (2026-11-09) | 5.67 ms / 128 | |
+| Transformer traced | 3.76 ms / 4 sequences (burn-flex 4.22) | 4.77 ms / 8 (burn-flex DP 8.34) | 1.58x (predicted ~1.7x) |
+
+- **Gates** (one gate tile a card): `step294_dp_mnist` 3/3 (`1795962490`), `step293_dp_all_reduce` 3/3 and
+  `step295_dp_traced` 1/1 (`1795962504`): every step's all-reduce the host fold bit for bit, runs and
+  replicas identical, traced = eager for the MLP and the transformer, step 0 within 0.048 of the derived
+  bound of one card's. Accuracy after 300 steps: 89.58% (two cards) against 89.63% (one).
+- **The miss** (K3 fires): 2.63 ms over one card's step where 0.83 ms of all-gather was predicted. From the
+  two models (2.63 ms over with 2.14 MB of gradients, 1.01 ms with 0.17 MB): ~0.82 ms a MB and ~0.87 ms
+  fixed, i.e. ~2.4 GB/s a direction a card for the gradients against the 5.6-6.6 GB/s of one card's 4 MB
+  transfers that the prediction used. Inferred, not metered: `tt-mnist` now prints each step's
+  breakdown (each card's backward write / replay / read, update write / replay, the host's staging,
+  the trace I/O bytes), which the next run on the cards splits it by.
+- **Not in `tensor_traffic`:** a trace's input writes and output reads, so the DP runs' "MB down" omit the
+  all-reduce (also true of one-card traced training's batch and loss).
 
 ## B's read table read in place: the merge's 0.4 ms back (2026-11-28, card 1)
 

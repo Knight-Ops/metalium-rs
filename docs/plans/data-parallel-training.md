@@ -1,8 +1,8 @@
 # Data-parallel training
 
 Status: **in progress** (lane started 2026-11-29, branch `dp-training`). Roadmap W10 "Data-parallel
-training" (B14) and the DP half of W8 (LLM fine-tuning). No card has run any of it yet: everything
-below that is not marked measured is a prediction.
+training" (B14) and the DP half of W8 (LLM fine-tuning). Phases 1-4 pass on cards 0 and 1 (2026-11-29,
+"Measured" below); the predictions table is kept as written before the runs.
 
 Targets in order (owner, 2026-11-29): `tt-mnist` data-parallel on the two cabled p150a cards (its MLP,
 then its small transformer), then LLM fine-tuning, then Inkling 2 Mini (plan only; scope to be
@@ -150,6 +150,79 @@ Host-staged all-gather a card (both cards at once): download ~0.38 ms + upload ~
 So host-staged DP is the oracle and the plumbing, not the speed-up on MNIST: its gradients are large
 against its compute. The transformer (small gradients, more compute a byte) is where host staging
 can already pay. The ring is the performance path.
+
+## Measured on cards 0 and 1 (2026-11-29, owner's runs)
+
+Gates, release, one gate tile a card: `step294_dp_mnist` **3/3** (`1795962490`: the MLP gate 1.97 s,
+MLP traced = eager 1.89 s, transformer traced = eager 5.48 s); `step293_dp_all_reduce` 3/3 and
+`step295_dp_traced` 1/1 (`1795962504`). Step 0, two cards against one, worst `|diff| / bound`:
+`l1.weight` 0.048, `l1.bias` 0.001, `l2.weight` 0.020, `l2.bias` 0.000 (on burn-flex alone the gate's
+arithmetic gave 0.057). The specials on silicon are ttsim's bit for bit (subnormals flushed to a signed
+zero, `inf + -inf` = `0x7fc00000`): no divergence.
+
+Timings, `tt-mnist` release, every tile, a step after the first (host quiet but for ttsim work):
+
+| Run | One card (card 0) | Two cards, host-staged | Throughput | Predicted |
+|---|---|---|---|---|
+| MNIST 784-512-256-10, traced, 64 images a card | 1.34 ms / 64 (~47,760 images/s), first step 7.52 s | **3.97 ms / 128** (32,255 images/s), first step 8.05 s | **0.68x** | ~2.4 ms, ~1.1x |
+| MNIST, eager | (1.55-1.81, scoreboard) | 5.67 ms / 128 (22,568 images/s) | ~0.5x of one card traced | ~4.4 ms |
+| Transformer, traced, 4 sequences a card | 3.76 ms / 4 (1,064 sequences/s); burn-flex 4.22 | **4.77 ms / 8** (1,677 sequences/s); burn-flex DP 8.34 | **1.58x** | ~4.5 ms, ~1.7x |
+
+Quality: MNIST two cards 2.3095 -> 0.3840, 89.58% test accuracy after 300 steps (38,400 images), one
+card -> 0.3457, 89.63% (19,200 images); the transformer's DP loss 4.4355 -> 3.5215 on the cards, 3.5199
+on the burn-flex DP oracle.
+
+**Against the kill criteria.** K1 holds (every step's all-reduce the host fold bit for bit, runs and
+replicas identical, traced = eager for both models). K2 holds (step 0 at most 0.048 of the bound). **K3
+fires**: the step costs 2.63 ms more than one card's (3.97 against 1.34) where the all-gather was
+predicted at 0.83; meter before anything else (below). K4 holds: the transformer's 1.58x clears 1.3x, so
+host-staged DP already pays where gradients are small against compute. DP stays opt-in; no default
+changes.
+
+**Where MNIST's 2.6 ms go (inferred, not yet metered).** Two models give two points: the DP step's excess
+over one card's is 2.63 ms with 2.14 MB of gradients in 6 tensors (MNIST) and 1.01 ms with 0.17 MB in 19
+(the transformer). A line through them: **~0.82 ms a MB** and **~0.87 ms fixed** a step. So:
+- *The bytes, ~1.75 ms of MNIST's 2.63:* each card reads its 2.14 MB back and has the other's written,
+  the two cards at once: ~2.4 GB/s a direction a card, where the prediction took 5.6-6.6 GB/s from
+  one-card 4 MB transfers. The cards' DMA runs 20-27 GB/s; what bounds these is the host's side (the
+  tilize and detilize, the page touches of each step's fresh buffers), and two cards at once share the
+  host's 12 cores, each transfer spreading over up to 16 threads.
+- *Fixed, ~0.87 ms:* the second replay a card (its start ~0.17 ms and two more syncs), four thread
+  spawns a step (~0.12 ms, measured on this host), the per-transfer costs (13 transfers a card a step for
+  MNIST, ~40 for the transformer, ~10 us each), the host staging (the gradients were copied once for
+  each peer: ~0.13 ms for MNIST's two 2.14 MB copies measured on this host; now moved, not copied).
+- Not the fold: it is on the cards, inside the update trace, ~12 element-wise ops over 2.14 MB.
+
+**The meter, added off the cards:** `TracedDp::step` returns each rank's backward write / replay / read
+and update write / replay as its server thread timed them, the host staging, and the bytes read and
+written (`DpStepTiming`); `tt-mnist` prints their means (`DpBreakdown`) after a traced DP run, MLP or
+transformer. The traces are named for the profile mode ("dp backward, rank r", "dp update, rank r").
+
+**The PCIe counter.** `burn_tt::tensor_traffic` counts tensors moved outside traces (`server::upload` /
+`download`); a trace's input writes and output reads go to the engine directly (`run_generic_trace`) and
+are not counted, for one-card traced training too. So the transformer's "0.00 MB down, 23.2 KB a step up"
+is the one-time uploads (model, replicas, capture inputs) spread over 50 steps; the all-reduce's
+~0.33 MB a step each way (0.17 MB a card) is not in it. The breakdown prints the trace I/O bytes. Counting
+trace I/O in `tensor_traffic` would change what one-card traced gates assert: left for the owner.
+
+**Next on the cards (owner's time):**
+1. `cargo run --release -p tt-mnist -- --data-parallel 0,1 --steps 300` and `--model transformer
+   --data-parallel 0,1 --steps 50`: the breakdown splits the 2.6 ms into the backward read, the update
+   write, the replays and the host's share, per card.
+2. `cargo run --release -p tt-mnist -- --data-parallel 0,1 --steps 300 --hidden 128` (0.41 MB of
+   gradients): a third point on the bytes-against-time line.
+3. One card's transfer rate at these sizes alone against two cards at once (is it contention?):
+   `cargo xtask silicon --release --device 0 --include-ignored --filter
+   silicon_bench_host_dma::session_transfers` (1, 8 and 32 tiles; 64x784 to 8192x1024), then compare the
+   breakdown's read and write times a byte.
+4. With the profile build, the device side of each named replay: `TT_PROFILE=target/profile/dp cargo run
+   --release -p tt-mnist --features burn-tt/profile -- --data-parallel 0,1 --steps 100` (a profiled
+   build's steps are slower; not a timing).
+
+**What would cut it, once metered** (not built): exchange the gradients as their stored tiles (both cards
+lay a buffer out alike, so no detilize on the way down nor tilize on the way up); one flat bucket a step
+instead of a transfer a tensor; one trace a card once the Ethernet primitive can wait inside a trace; and
+the ring, which takes the bytes off PCIe (2.14 MB at ~48 GB/s is ~0.05 ms).
 
 ## Kill criteria
 

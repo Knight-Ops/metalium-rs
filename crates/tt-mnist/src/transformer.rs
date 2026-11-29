@@ -317,6 +317,7 @@ pub fn train_dp_traced(
         .map_err(|e| format!("capturing the data-parallel transformer step: {e}"))?;
     run.losses.push(first[0]);
     run.times.push(t0.elapsed());
+    let mut breakdown = crate::dp::DpBreakdown::default();
     for step in 1..steps {
         let batches = (0..n)
             .map(|r| {
@@ -331,8 +332,10 @@ pub fn train_dp_traced(
         let timing = traced
             .step(batches)
             .map_err(|e| format!("replaying data-parallel transformer step {step}: {e}"))?;
+        breakdown.add(&timing, t.elapsed());
         run.losses.push(timing.losses[0]);
         run.times.push(t.elapsed());
     }
+    println!("{breakdown}");
     Ok(run)
 }

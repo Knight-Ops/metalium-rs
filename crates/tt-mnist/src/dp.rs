@@ -256,6 +256,26 @@ pub struct DpStepTiming {
     /// The update replays on every card at once, the peers' gradients written into them (the
     /// all-gather's second half), the fold and the optimizer step.
     pub update: std::time::Duration,
+    /// Between the two: the host taking each rank's gradients for its peers' update traces.
+    pub stage: std::time::Duration,
+    /// Each rank's backward replay as its server thread timed it: the batch written, the
+    /// replay to its end, the loss and gradients read back (`GenericTraceRun`).
+    pub backward_parts: Vec<[std::time::Duration; 3]>,
+    /// Each rank's update replay likewise: the peers' gradients written, the replay (with the
+    /// fold and the optimizer), nothing read.
+    pub update_parts: Vec<[std::time::Duration; 3]>,
+    /// Bytes read back from every card this step (losses and gradients) and written to them
+    /// (batches and peers' gradients). Trace inputs and outputs are not counted by
+    /// `burn_tt::tensor_traffic`, which counts tensors moved outside traces.
+    pub down_bytes: u64,
+    pub up_bytes: u64,
+}
+
+fn payload_bytes(p: &burn_tt::InputPayload) -> u64 {
+    match p {
+        burn_tt::InputPayload::F32(v) => 4 * v.len() as u64,
+        burn_tt::InputPayload::Bits(v) => 4 * v.len() as u64,
+    }
 }
 
 /// A data-parallel training step as two traces a card (`docs/plans/data-parallel-training.md`,
@@ -316,6 +336,8 @@ impl<M: AutodiffModule<Ad>> TracedDp<M> {
                 outs.extend(grads_in_order(m, grads));
                 (outs, Vec::new())
             })?;
+            // Named for the profile mode's report (`TT_PROFILE`).
+            t.set_name(format!("dp backward, rank {}", a.len()));
             a.push(t);
             first.push(outs);
         }
@@ -370,6 +392,7 @@ impl<M: AutodiffModule<Ad>> TracedDp<M> {
                     crate::trace::collect_parameter_updates(m, &next),
                 )
             })?;
+            t.set_name(format!("dp update, rank {r}"));
             b.push(t);
         }
         Ok((
@@ -396,6 +419,7 @@ impl<M: AutodiffModule<Ad>> TracedDp<M> {
                 batches.len()
             )));
         }
+        let batch_bytes: u64 = batches.iter().flatten().map(payload_bytes).sum();
         let t0 = std::time::Instant::now();
         let runs: Vec<burn_tt::GenericTraceRun> = std::thread::scope(|s| {
             let handles: Vec<_> = self
@@ -410,26 +434,54 @@ impl<M: AutodiffModule<Ad>> TracedDp<M> {
                 .collect::<Result<_, _>>()
         })?;
         let backward = t0.elapsed();
-        let f32s = |q: usize, i: usize| {
-            runs[q].outputs[i]
-                .as_f32()
-                .ok_or_else(|| TtError::Device(format!("rank {q}'s output {i} is not F32")))
-        };
-        let losses = (0..n)
-            .map(|q| f32s(q, 0).map(|v| v.first().copied().unwrap_or(f32::NAN)))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut writes = Vec::with_capacity(n);
-        for r in 0..n {
-            let mut ins = Vec::with_capacity((n - 1) * self.grads);
+        let t_stage = std::time::Instant::now();
+        let backward_parts = runs.iter().map(|r| [r.write, r.replay, r.read]).collect();
+        // Each rank's outputs, the loss first; each gradient goes to every other rank, moved to
+        // the last of them rather than copied (with two cards, never copied).
+        let mut outs: Vec<Vec<Option<Vec<f32>>>> = runs
+            .into_iter()
+            .enumerate()
+            .map(|(q, r)| {
+                r.outputs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, o)| match o {
+                        burn_tt::OutputPayload::F32(v) => Ok(Some(v)),
+                        _ => Err(TtError::Device(format!("rank {q}'s output {i} is not F32"))),
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<_, _>>()?;
+        let down_bytes = outs
+            .iter()
+            .flatten()
+            .map(|v| 4 * v.as_ref().map_or(0, Vec::len) as u64)
+            .sum();
+        let losses = outs
+            .iter()
+            .map(|o| {
+                o[0].as_ref()
+                    .and_then(|v| v.first().copied())
+                    .unwrap_or(f32::NAN)
+            })
+            .collect();
+        let mut writes: Vec<Vec<InputPayload>> = (0..n)
+            .map(|_| Vec::with_capacity((n - 1) * self.grads))
+            .collect();
+        for (r, ins) in writes.iter_mut().enumerate() {
             for q in (0..n).filter(|&q| q != r) {
+                let last = (0..n).rev().find(|&d| d != q) == Some(r);
                 for p in 0..self.grads {
-                    ins.push(InputPayload::F32(f32s(q, 1 + p)?.to_vec()));
+                    let slot = &mut outs[q][1 + p];
+                    let v = if last { slot.take() } else { slot.clone() };
+                    ins.push(InputPayload::F32(v.expect("taken by its last rank only")));
                 }
             }
-            writes.push(ins);
         }
+        let up_bytes = batch_bytes + writes.iter().flatten().map(payload_bytes).sum::<u64>();
+        let stage = t_stage.elapsed();
         let t1 = std::time::Instant::now();
-        std::thread::scope(|s| {
+        let update_parts = std::thread::scope(|s| {
             let handles: Vec<_> = self
                 .b
                 .iter()
@@ -441,14 +493,100 @@ impl<M: AutodiffModule<Ad>> TracedDp<M> {
                 .map(|h| {
                     h.join()
                         .expect("a rank's update replay panicked")
-                        .map(|_| ())
+                        .map(|r| [r.write, r.replay, r.read])
                 })
-                .collect::<Result<Vec<()>, _>>()
+                .collect::<Result<Vec<_>, _>>()
         })?;
         Ok(DpStepTiming {
             losses,
             backward,
             update: t1.elapsed(),
+            stage,
+            backward_parts,
+            update_parts,
+            down_bytes,
+            up_bytes,
         })
+    }
+}
+
+/// Where a traced data-parallel step's time goes, summed over steps ([`DpBreakdown::add`]) and
+/// printed as means a step: the meter for the plan's K3 (`docs/plans/data-parallel-training.md`).
+#[derive(Clone, Debug, Default)]
+pub struct DpBreakdown {
+    steps: u32,
+    wall: std::time::Duration,
+    backward: std::time::Duration,
+    stage: std::time::Duration,
+    update: std::time::Duration,
+    backward_parts: Vec<[std::time::Duration; 3]>,
+    update_parts: Vec<[std::time::Duration; 3]>,
+    down: u64,
+    up: u64,
+}
+
+impl DpBreakdown {
+    /// Count one step that took `wall` on the host, end to end.
+    pub fn add(&mut self, t: &DpStepTiming, wall: std::time::Duration) {
+        let sum = |acc: &mut Vec<[std::time::Duration; 3]>, parts: &[[std::time::Duration; 3]]| {
+            acc.resize(parts.len(), Default::default());
+            for (a, p) in acc.iter_mut().zip(parts) {
+                for i in 0..3 {
+                    a[i] += p[i];
+                }
+            }
+        };
+        self.steps += 1;
+        self.wall += wall;
+        self.backward += t.backward;
+        self.stage += t.stage;
+        self.update += t.update;
+        sum(&mut self.backward_parts, &t.backward_parts);
+        sum(&mut self.update_parts, &t.update_parts);
+        self.down += t.down_bytes;
+        self.up += t.up_bytes;
+    }
+}
+
+impl core::fmt::Display for DpBreakdown {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let n = self.steps.max(1);
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3 / f64::from(n);
+        writeln!(
+            f,
+            "  data-parallel step, mean of {} replayed steps (ms):",
+            self.steps
+        )?;
+        writeln!(
+            f,
+            "    host wall {:.3} = backward replays {:.3} + host staging {:.3} + update replays {:.3} + rest {:.3}",
+            ms(self.wall),
+            ms(self.backward),
+            ms(self.stage),
+            ms(self.update),
+            ms(self.wall.saturating_sub(self.backward + self.stage + self.update))
+        )?;
+        for (r, (a, b)) in self
+            .backward_parts
+            .iter()
+            .zip(&self.update_parts)
+            .enumerate()
+        {
+            writeln!(
+                f,
+                "    rank {r}: backward write {:.3} replay {:.3} read {:.3}; update write {:.3} replay {:.3}",
+                ms(a[0]),
+                ms(a[1]),
+                ms(a[2]),
+                ms(b[0]),
+                ms(b[1])
+            )?;
+        }
+        write!(
+            f,
+            "    trace I/O a step: {:.2} MB read back, {:.2} MB written (not in tensor_traffic)",
+            self.down as f64 / 1e6 / f64::from(n),
+            self.up as f64 / 1e6 / f64::from(n)
+        )
     }
 }

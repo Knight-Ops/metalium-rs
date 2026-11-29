@@ -571,6 +571,7 @@ fn train_dp_traced(
     report(0, first_losses[0]);
     let mut losses = vec![(0, first_losses[0])];
     let mut step = 1;
+    let mut breakdown = tt_mnist::dp::DpBreakdown::default();
     'epochs: for _ in 0..epochs {
         for from in (0..samples).step_by(per_step) {
             if step >= max_steps {
@@ -588,9 +589,11 @@ fn train_dp_traced(
                     ]
                 })
                 .collect();
+            let started = Instant::now();
             let t = traced
                 .step(batches)
                 .unwrap_or_else(|e| panic!("replaying data-parallel step {step}: {e}"));
+            breakdown.add(&t, started.elapsed());
             if step % 100 == 0 || step + 1 == max_steps {
                 report(step, t.losses[0]);
                 losses.push((step, t.losses[0]));
@@ -599,6 +602,7 @@ fn train_dp_traced(
         }
     }
     let train_time = t0.elapsed();
+    println!("{breakdown}");
 
     let model = traced.replicas[0].clone().valid();
     let device = &devices[0];
