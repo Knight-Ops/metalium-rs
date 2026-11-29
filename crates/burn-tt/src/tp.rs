@@ -1,0 +1,1630 @@
+//! Tensor parallelism: one Burn device computing on two cards (`docs/plans/tensor-parallelism.md`
+//! T4), an [`Engine`] over a [`Mesh`] of two sessions.
+//!
+//! **What a buffer is.** Every buffer the engine names is either *replicated* -- the same bits on
+//! both cards, each card's copy in its own [`DramBuffers`] -- or a weight's *parts*: the columns of
+//! a `[K, N]` matrix dealt over the cards by [`Engine::place_split`], each segment of a fused
+//! matrix (`q | k | v`, `gate | up`) split on its own, so each card holds its share of every
+//! segment and nothing whole.
+//!
+//! **What runs where (v1).** Every op runs on both cards on the same replicated inputs: the same
+//! ops on the same bits make the same bits, so a replicated buffer stays one value. A product of
+//! a replicated `A` (at most 32 rows: a decode row, or a chunk's) and a split `B` runs each card's
+//! columns into its view of one whole-width tensor on that card ([`DramTensor::cols_view`],
+//! `Session::matmul_dram_into`) and one exchange sends each card's columns into the same view on
+//! the other ([`Mesh::exchange_many_into`]): the product, whole and replicated, with no join op,
+//! bit for bit one card's (each output column's `K` sum whole on one unit in its single-card
+//! order). A large transposed replicated `B` (a tied table read as the head) is dealt the same way
+//! by row views of it: no weight moves. Any other op that reads a split buffer is refused by name.
+//!
+//! **Where gathers land: the cross-card rules.** A card passes exchange `i` once the other card's
+//! half has arrived; the other card sends `i + 1` as soon as it has passed `i`, while this card
+//! may still run ops issued after `i`. So:
+//! - a gather's destination never takes slots another tensor used: destinations are runs of
+//!   tiles of one tensor a card and element reserved when the engine starts ([`Reserve`]), never
+//!   handed to the session's allocator (whose own temporaries are freed inside ops, out of the
+//!   engine's sight);
+//! - a destination freed (by Burn) after exchange `f` is a destination again only from exchange
+//!   `f + 2`: by then its readers, issued before the free, ran before this card reached `f + 1`,
+//!   and its own columns, sent at or before `f`, were read before the other card reached `f + 1`;
+//! - a trace's destinations are its own until it is released, and a replay starts and ends with
+//!   both cards idle, so no replay meets another's or an eager op's exchange.
+//!
+//! A destination the rules cannot give (the reserve full of runs not yet free again) is refused by
+//! name, never taken.
+
+// `c` names a card: it indexes the mesh and each card's buffers alike.
+#![allow(clippy::needless_range_loop)]
+
+use std::collections::HashMap;
+
+use tt_device::Transport;
+use tt_kernels::matmul::{Fidelity, SrcRoute};
+use tt_kernels::mesh::{Mesh, MeshTrace};
+use tt_kernels::session::{BatchedLayout, Session};
+use tt_kernels::tensor::{Block, BlockMove, DramTensor, Elem, Layout};
+
+use crate::error::TtError;
+use crate::server::{
+    BlockArg, BufferId, DramBuffers, Engine, GenericTraceRun, InputPayload, OutputKind,
+    OutputPayload, PowArg, SortedBuffers, TraceRun,
+};
+use crate::{ElementwiseMode, MatmulMode};
+
+/// Tiles a card's gather reserve holds, of each element (F32, BF16), unless `TT_TP_RESERVE_TILES`
+/// says otherwise: 8,192 F32 tiles are ~33 MB a card.
+pub const RESERVE_TILES: usize = 8192;
+
+/// The narrowest transposed replicated `B` a product deals over the cards by row views (a tied
+/// table read as the head): narrower ones run on both cards whole.
+pub const TRANSPOSED_SPLIT_MIN: usize = 4096;
+
+static WHOLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REUSE_AT_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Run every product on both cards whole, a split weight's too (its parts gathered first is not
+/// built: a split weight is then refused): the single card's step on each card, the reference a
+/// split product is compared with. Process-wide; for gates.
+#[doc(hidden)]
+pub fn probe_whole_products(on: bool) {
+    WHOLE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A negative control: a freed gather destination is free again at once, not two exchanges on
+/// (module docs). **The results can be wrong.** Process-wide; never for real work.
+#[doc(hidden)]
+pub fn probe_reuse_at_once(on: bool) {
+    REUSE_AT_ONCE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// One of a split weight's parts on one card: its columns `col0..col0 + cols` of the whole.
+#[derive(Clone, Copy, Debug)]
+struct Part {
+    id: BufferId,
+    col0: usize,
+    cols: usize,
+}
+
+/// A weight dealt over the cards ([`Engine::place_split`]).
+#[derive(Clone, Debug)]
+struct Parts {
+    rows: usize,
+    cols: usize,
+    cards: [Vec<Part>; 2],
+}
+
+#[derive(Clone, Debug)]
+enum Placed {
+    /// The same bits on both cards: card `c`'s buffer.
+    Rep([BufferId; 2]),
+    Parts(Parts),
+}
+
+/// Card `c`'s columns of a split of `widths` (segments side by side): `(first column, width)` a
+/// segment. Card 0 takes each segment's first half, rounded up to a tile column; card 1 the rest.
+pub fn deal(widths: &[usize], c: usize) -> Vec<(usize, usize)> {
+    let mut at = 0;
+    let mut out = Vec::new();
+    for &w in widths {
+        let h = (w / 2).div_ceil(32) * 32;
+        let h = h.min(w);
+        let (first, width) = if c == 0 { (at, h) } else { (at + h, w - h) };
+        if width > 0 {
+            out.push((first, width));
+        }
+        at += w;
+    }
+    out
+}
+
+/// Who may take a free run of a reserve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owner {
+    /// Eager work.
+    Eager,
+    /// Capture (then trace) `k`: its slots are fixed in the trace until it is released.
+    Trace(u64),
+}
+
+/// A free run of tiles of a reserve.
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    t0: usize,
+    n: usize,
+    /// The first exchange count at which it may be a destination again.
+    ready: u64,
+    owner: Owner,
+}
+
+/// One element's gather destinations: a `[1, tiles * 32]` tensor a card, never freed, whose runs
+/// of tiles are handed out by the cross-card rules (module docs).
+struct Reserve {
+    elem: Elem,
+    tiles: usize,
+    free: Vec<Run>,
+}
+
+impl Reserve {
+    /// A run of `n` tiles for `owner` at exchange count `now`.
+    fn take(&mut self, n: usize, now: u64, owner: Owner) -> Option<(usize, Owner)> {
+        let i = self.free.iter().position(|r| {
+            r.n >= n && r.ready <= now && (r.owner == owner || r.owner == Owner::Eager)
+        })?;
+        let r = self.free[i];
+        if r.n == n {
+            self.free.remove(i);
+        } else {
+            self.free[i].t0 += n;
+            self.free[i].n -= n;
+        }
+        // An eager run a capture takes is the capture's from now on.
+        Some((r.t0, owner))
+    }
+
+    fn give(&mut self, t0: usize, n: usize, ready: u64, owner: Owner) {
+        self.free.push(Run {
+            t0,
+            n,
+            ready,
+            owner,
+        });
+        self.merge();
+    }
+
+    /// Adjacent free runs of one owner and one readiness made one (a run's readiness is never
+    /// raised to its neighbour's: the whole reserve would wait for its last freed run).
+    fn merge(&mut self) {
+        self.free.sort_by_key(|r| r.t0);
+        let mut merged: Vec<Run> = Vec::new();
+        for r in self.free.drain(..) {
+            match merged.last_mut() {
+                Some(m) if m.t0 + m.n == r.t0 && m.owner == r.owner && m.ready == r.ready => {
+                    m.n += r.n;
+                }
+                _ => merged.push(r),
+            }
+        }
+        self.free = merged;
+    }
+
+    fn free_tiles(&self, now: u64) -> (usize, usize) {
+        let ready = self
+            .free
+            .iter()
+            .filter(|r| r.ready <= now)
+            .map(|r| r.n)
+            .sum();
+        (ready, self.free.iter().map(|r| r.n).sum())
+    }
+}
+
+/// A gather's destination: a run of a reserve.
+#[derive(Clone, Copy, Debug)]
+struct Gather {
+    reserve: usize,
+    t0: usize,
+    n: usize,
+    owner: Owner,
+}
+
+/// Each buffer id of one card, for an op's arguments.
+struct Map<'a> {
+    placed: &'a HashMap<BufferId, Placed>,
+    card: usize,
+    op: &'static str,
+}
+
+impl Map<'_> {
+    fn id(&self, id: BufferId) -> Result<BufferId, TtError> {
+        match self.placed.get(&id) {
+            Some(Placed::Rep(ids)) => Ok(ids[self.card]),
+            Some(Placed::Parts(p)) => Err(TtError::unsupported(format!(
+                "{}: a weight split over the cards ([{}, {}], `place_split`) is read only by a \
+                 product of a replicated row of at most 32 rows, not by {}",
+                "tensor parallelism", p.rows, p.cols, self.op
+            ))),
+            None => Err(TtError::Device(format!("no device buffer {id}"))),
+        }
+    }
+    fn opt(&self, id: Option<BufferId>) -> Result<Option<BufferId>, TtError> {
+        id.map(|i| self.id(i)).transpose()
+    }
+    fn blk(&self, a: BlockArg) -> Result<BlockArg, TtError> {
+        Ok(BlockArg {
+            id: self.id(a.id)?,
+            ..a
+        })
+    }
+    fn oblk(&self, a: Option<BlockArg>) -> Result<Option<BlockArg>, TtError> {
+        a.map(|b| self.blk(b)).transpose()
+    }
+    fn ids(&self, ids: &[BufferId]) -> Result<Vec<BufferId>, TtError> {
+        ids.iter().map(|&i| self.id(i)).collect()
+    }
+    fn pow(&self, p: PowArg) -> Result<PowArg, TtError> {
+        Ok(match p {
+            PowArg::Tensor(i) => PowArg::Tensor(self.id(i)?),
+            PowArg::Int(i) => PowArg::Int(self.id(i)?),
+            PowArg::Scalar(s) => PowArg::Scalar(s),
+        })
+    }
+}
+
+/// The engine (module docs).
+pub struct TpEngine<T: Transport> {
+    mesh: Mesh<T>,
+    bufs: [DramBuffers; 2],
+    route: SrcRoute,
+    fidelity: Fidelity,
+    budget: u64,
+    placed: HashMap<BufferId, Placed>,
+    next: BufferId,
+    reserves: Vec<Reserve>,
+    /// Each reserve's tensor on each card, never freed.
+    parents: Vec<[DramTensor; 2]>,
+    gathers: HashMap<BufferId, Gather>,
+    /// The math mode both sessions run in.
+    mode: tt_kernels::sfpu::approx::MathMode,
+    /// Exchanges enqueued so far, eager and captured.
+    exchanges: u64,
+    /// The capture open, by its number.
+    capturing: Option<u64>,
+    next_capture: u64,
+    traces: HashMap<u64, MeshTrace>,
+}
+
+impl<T: Transport> TpEngine<T>
+where
+    Session<T>: Send,
+{
+    /// Over `mesh` (both sessions with GDDR enabled), with a gather reserve of `reserve_tiles`
+    /// tiles of each element a card.
+    pub fn new(
+        mut mesh: Mesh<T>,
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+        reserve_tiles: usize,
+    ) -> Result<Self, TtError> {
+        let mut reserves = Vec::new();
+        let mut all_parents = Vec::new();
+        for elem in [Elem::F32, Elem::BF16] {
+            let mut parents = Vec::new();
+            for c in 0..2 {
+                parents.push(
+                    mesh.card(c)
+                        .empty(1, reserve_tiles * 32, elem)
+                        .map_err(TtError::from)?,
+                );
+            }
+            all_parents.push(parents.try_into().map_err(|_| unreachable!()).unwrap());
+            reserves.push(Reserve {
+                elem,
+                tiles: reserve_tiles,
+                free: vec![Run {
+                    t0: 0,
+                    n: reserve_tiles,
+                    ready: 0,
+                    owner: Owner::Eager,
+                }],
+            });
+        }
+        mesh.sync()?;
+        Ok(TpEngine {
+            mesh,
+            bufs: [DramBuffers::default(), DramBuffers::default()],
+            route,
+            fidelity,
+            budget,
+            placed: HashMap::new(),
+            next: 0,
+            reserves,
+            parents: all_parents,
+            gathers: HashMap::new(),
+            mode: Default::default(),
+            exchanges: 0,
+            capturing: None,
+            next_capture: 0,
+            traces: HashMap::new(),
+        })
+    }
+
+    /// The mesh underneath: its cards' sessions.
+    pub fn mesh(&mut self) -> &mut Mesh<T> {
+        &mut self.mesh
+    }
+
+    /// Exchanges enqueued so far.
+    pub fn exchanges(&self) -> u64 {
+        self.exchanges
+    }
+
+    fn name(&mut self, p: Placed) -> BufferId {
+        self.next += 1;
+        self.placed.insert(self.next, p);
+        self.next
+    }
+
+    /// `f` on both cards, each with its own ids (refusing a split buffer by `op`'s name).
+    fn each<R>(
+        &mut self,
+        op: &'static str,
+        mut f: impl FnMut(&mut DramBuffers, &mut Session<T>, &Map<'_>) -> Result<R, TtError>,
+    ) -> Result<[R; 2], TtError> {
+        let Self {
+            placed, bufs, mesh, ..
+        } = self;
+        let m0 = Map {
+            placed,
+            card: 0,
+            op,
+        };
+        let r0 = f(&mut bufs[0], mesh.card(0), &m0)?;
+        let m1 = Map {
+            placed,
+            card: 1,
+            op,
+        };
+        let r1 = f(&mut bufs[1], mesh.card(1), &m1)?;
+        Ok([r0, r1])
+    }
+
+    /// Both cards' results of one op, one replicated buffer.
+    fn rep(&mut self, r: [(BufferId, [usize; 2]); 2]) -> Result<(BufferId, [usize; 2]), TtError> {
+        if r[0].1 != r[1].1 {
+            return Err(TtError::Device(format!(
+                "tensor parallelism: the cards made [{}, {}] and [{}, {}] of one op",
+                r[0].1[0], r[0].1[1], r[1].1[0], r[1].1[1]
+            )));
+        }
+        let id = self.name(Placed::Rep([r[0].0, r[1].0]));
+        Ok((id, r[0].1))
+    }
+
+    /// An op replicated on both cards.
+    fn rep_op(
+        &mut self,
+        op: &'static str,
+        f: impl FnMut(
+            &mut DramBuffers,
+            &mut Session<T>,
+            &Map<'_>,
+        ) -> Result<(BufferId, [usize; 2]), TtError>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let r = self.each(op, f)?;
+        self.rep(r)
+    }
+
+    fn rep_ids(&self, id: BufferId) -> Result<[BufferId; 2], TtError> {
+        match self.placed.get(&id) {
+            Some(Placed::Rep(ids)) => Ok(*ids),
+            Some(Placed::Parts(_)) => Err(TtError::unsupported(
+                "tensor parallelism: a weight split over the cards (`place_split`) cannot be read \
+                 back whole",
+            )),
+            None => Err(TtError::Device(format!("no device buffer {id}"))),
+        }
+    }
+
+    /// A unary op on a buffer that may be split: each part on its card (a split weight cast to
+    /// its stored format), else replicated.
+    fn per_part(
+        &mut self,
+        op: &'static str,
+        id: BufferId,
+        mut f: impl FnMut(
+            &mut DramBuffers,
+            &mut Session<T>,
+            BufferId,
+        ) -> Result<(BufferId, [usize; 2]), TtError>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let Some(Placed::Parts(p)) = self.placed.get(&id).cloned() else {
+            return self.rep_op(op, |b, s, m| f(b, s, m.id(id)?));
+        };
+        let mut cards: [Vec<Part>; 2] = Default::default();
+        for c in 0..2 {
+            for part in &p.cards[c] {
+                let (pid, dims) = f(&mut self.bufs[c], self.mesh.card(c), part.id)?;
+                if dims != [p.rows, part.cols] {
+                    return Err(TtError::Device(format!(
+                        "tensor parallelism: {op} of a [{}, {}] part made [{}, {}]",
+                        p.rows, part.cols, dims[0], dims[1]
+                    )));
+                }
+                cards[c].push(Part { id: pid, ..*part });
+            }
+        }
+        let dims = [p.rows, p.cols];
+        let id = self.name(Placed::Parts(Parts {
+            rows: p.rows,
+            cols: p.cols,
+            cards,
+        }));
+        Ok((id, dims))
+    }
+
+    /// A gather destination `[rows, cols]` of `elem` on both cards (module docs' rules), named.
+    fn destination(
+        &mut self,
+        rows: usize,
+        cols: usize,
+        elem: Elem,
+    ) -> Result<(BufferId, [DramTensor; 2]), TtError> {
+        let Some(r) = self.reserves.iter().position(|r| r.elem == elem) else {
+            return Err(TtError::unsupported(format!(
+                "tensor parallelism: a {elem:?} product split over the cards (F32 and BF16 only)"
+            )));
+        };
+        let n = cols.div_ceil(32);
+        let owner = match self.capturing {
+            Some(k) => Owner::Trace(k),
+            None => Owner::Eager,
+        };
+        let now = self.exchanges;
+        let reserve = &mut self.reserves[r];
+        let Some((t0, owner)) = reserve.take(n, now, owner) else {
+            let (ready, all) = reserve.free_tiles(now);
+            return Err(TtError::Device(format!(
+                "tensor parallelism: no gather destination of {n} {elem:?} tiles: {ready} of the \
+                 reserve's {} tiles are free for exchange {} ({all} free in all; a destination is \
+                 free again two exchanges after it is freed, and a trace's are its own until it \
+                 is released); raise TT_TP_RESERVE_TILES",
+                reserve.tiles,
+                now + 1
+            )));
+        };
+        let mut views = Vec::new();
+        let mut ids = [0; 2];
+        for c in 0..2 {
+            let v = self.parents[r][c]
+                .run_view(t0 * 32, rows, cols)
+                .map_err(TtError::from)?;
+            ids[c] = self.bufs[c].insert_any(v.clone()).0;
+            views.push(v);
+        }
+        let id = self.name(Placed::Rep(ids));
+        self.gathers.insert(
+            id,
+            Gather {
+                reserve: r,
+                t0,
+                n,
+                owner,
+            },
+        );
+        Ok((id, views.try_into().map_err(|_| unreachable!()).unwrap()))
+    }
+
+    /// Both cards idle: every reserve run freed so far may be a destination again (outside a
+    /// capture, whose replays will not sync where its own run did).
+    fn idle(&mut self) -> Result<(), TtError> {
+        self.mesh.sync()?;
+        if self.capturing.is_none() {
+            for r in &mut self.reserves {
+                for run in &mut r.free {
+                    run.ready = 0;
+                }
+                r.merge();
+            }
+        }
+        Ok(())
+    }
+
+    /// `op(A) @ op(B)` with a result of `out`: split over the cards where `B` is (module docs),
+    /// else on both cards whole.
+    fn product(
+        &mut self,
+        a: BufferId,
+        ta: bool,
+        b: BufferId,
+        tb: bool,
+        fidelity: Fidelity,
+        out: Elem,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (route, budget) = (self.route, self.budget);
+        let a_ids = self.rep_ids(a).map_err(|_| {
+            TtError::unsupported(
+                "tensor parallelism: a product's `A` split over the cards (only `B` is dealt)",
+            )
+        })?;
+        let ta0 = self.bufs[0].operand(a_ids[0])?;
+        let m = if ta { ta0.cols } else { ta0.rows };
+        // Each card's `B` parts: (its tensor, first output column, width).
+        let mut dealt: [Vec<(DramTensor, usize, usize)>; 2] = Default::default();
+        let n;
+        match self.placed.get(&b).cloned() {
+            Some(Placed::Parts(p)) => {
+                if tb {
+                    return Err(TtError::unsupported(
+                        "tensor parallelism: a split weight read transposed",
+                    ));
+                }
+                if m > 32 {
+                    return Err(TtError::unsupported(format!(
+                        "tensor parallelism: a split weight's product of {m} rows (at most 32: a \
+                         decode row or a chunk's)"
+                    )));
+                }
+                n = p.cols;
+                for c in 0..2 {
+                    for part in &p.cards[c] {
+                        dealt[c].push((self.bufs[c].operand(part.id)?, part.col0, part.cols));
+                    }
+                }
+            }
+            Some(Placed::Rep(b_ids)) => {
+                let tb0 = self.bufs[0].operand(b_ids[0])?;
+                let (rows_b, cols_b) = (tb0.rows, tb0.cols);
+                let wide = tb
+                    && rows_b >= TRANSPOSED_SPLIT_MIN
+                    && !WHOLE.load(std::sync::atomic::Ordering::Relaxed);
+                if !(wide && m <= 32 && tb0.placement.layout() == Layout::Interleaved) {
+                    let r = self.each("float_matmul", |bf, s, mp| {
+                        bf.matmul_as(
+                            s,
+                            mp.id(a)?,
+                            ta,
+                            mp.id(b)?,
+                            tb,
+                            route,
+                            fidelity,
+                            budget,
+                            out,
+                        )
+                    })?;
+                    return self.rep(r);
+                }
+                // The transposed table's rows are the product's columns: each card's rows as a
+                // view, no weight moved.
+                n = rows_b;
+                let _ = cols_b;
+                for c in 0..2 {
+                    let whole = self.bufs[c].operand(b_ids[c])?;
+                    for (r0, w) in deal(&[rows_b], c) {
+                        dealt[c].push((whole.rows_view(r0, w).map_err(TtError::from)?, r0, w));
+                    }
+                }
+            }
+            None => return Err(TtError::Device(format!("no device buffer {b}"))),
+        }
+        let (id, whole) = self.destination(m, n, out)?;
+        let result = (|| -> Result<(), TtError> {
+            for c in 0..2 {
+                let a_c = self.bufs[c].operand(a_ids[c])?;
+                for (bt, col0, w) in &dealt[c] {
+                    let route = match (a_c.elem, bt.elem) {
+                        (Elem::Packed(_), _) | (_, Elem::Packed(_)) => SrcRoute::Tf32FromFp32,
+                        _ => route,
+                    };
+                    let view = whole[c].cols_view(*col0, *w).map_err(TtError::from)?;
+                    self.mesh
+                        .card(c)
+                        .matmul_dram_into(&a_c, ta, bt, tb, route, fidelity, budget, &view)
+                        .map_err(TtError::from)?;
+                }
+            }
+            // Card `c`'s columns from its tensor into the same columns of the other's.
+            let views = |c: usize, of: usize| -> Result<Vec<DramTensor>, TtError> {
+                dealt[of]
+                    .iter()
+                    .map(|(_, col0, w)| whole[c].cols_view(*col0, *w).map_err(TtError::from))
+                    .collect()
+            };
+            let (sent0, sent1) = (views(0, 0)?, views(1, 1)?);
+            let (into0, into1) = (views(0, 1)?, views(1, 0)?);
+            let s0: Vec<&DramTensor> = sent0.iter().collect();
+            let s1: Vec<&DramTensor> = sent1.iter().collect();
+            let i0: Vec<&DramTensor> = into0.iter().collect();
+            let i1: Vec<&DramTensor> = into1.iter().collect();
+            self.mesh.exchange_many_into([&s0, &s1], [&i0, &i1])?;
+            self.exchanges += 1;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            self.free(id);
+            return Err(e);
+        }
+        Ok((id, [m, n]))
+    }
+}
+
+impl<T: Transport> Engine for TpEngine<T>
+where
+    Session<T>: Send,
+{
+    fn matmul_mode(&self) -> MatmulMode {
+        MatmulMode::Fast
+    }
+    fn elementwise_mode(&self) -> ElementwiseMode {
+        ElementwiseMode::Sfpu
+    }
+    fn supports_dram(&self) -> bool {
+        true
+    }
+    fn supports_batched_layout(&self) -> bool {
+        true
+    }
+    fn math_mode(&self) -> tt_kernels::sfpu::approx::MathMode {
+        self.mode
+    }
+    fn set_math_mode(&mut self, mode: tt_kernels::sfpu::approx::MathMode) -> Result<(), TtError> {
+        self.mode = mode;
+        for c in 0..2 {
+            self.mesh.card(c).set_math_mode(mode);
+        }
+        Ok(())
+    }
+    fn matmul(&mut self, a: &[f32], b: &[f32], mkn: [usize; 3]) -> Result<Vec<f32>, TtError> {
+        let (route, fidelity, budget) = (self.route, self.fidelity, self.budget);
+        Ok(self
+            .mesh
+            .card(0)
+            .matmul(a, b, mkn, route, fidelity, budget)?)
+    }
+
+    fn place_split(&mut self, id: BufferId, dim: usize, segments: &[usize]) -> Result<(), TtError> {
+        if dim != 1 {
+            return Err(TtError::unsupported(format!(
+                "tensor parallelism: a weight split along dimension {dim} (its columns, 1, only)"
+            )));
+        }
+        let ids = match self.placed.get(&id) {
+            Some(Placed::Rep(ids)) => *ids,
+            Some(Placed::Parts(_)) => {
+                return Err(TtError::Device(format!(
+                    "tensor parallelism: buffer {id} is split already"
+                )))
+            }
+            None => return Err(TtError::Device(format!("no device buffer {id}"))),
+        };
+        let [rows, cols] = {
+            let t = self.bufs[0].operand(ids[0])?;
+            [t.rows, t.cols]
+        };
+        if segments.iter().sum::<usize>() != cols || segments.contains(&0) {
+            return Err(TtError::Device(format!(
+                "tensor parallelism: segments {segments:?} do not make the weight's {cols} columns"
+            )));
+        }
+        let mut cards: [Vec<Part>; 2] = Default::default();
+        for c in 0..2 {
+            for (col0, w) in deal(segments, c) {
+                let mv = BlockMove {
+                    from: [0, col0],
+                    to: [0, 0],
+                    extent: [rows, w],
+                    transposed: false,
+                };
+                let (pid, _) =
+                    self.bufs[c].copy_blocks(self.mesh.card(c), ids[c], &[mv], [rows, w])?;
+                cards[c].push(Part {
+                    id: pid,
+                    col0,
+                    cols: w,
+                });
+            }
+        }
+        for c in 0..2 {
+            self.bufs[c].free(self.mesh.card(c), ids[c]);
+        }
+        self.placed
+            .insert(id, Placed::Parts(Parts { rows, cols, cards }));
+        Ok(())
+    }
+
+    fn upload(&mut self, v: &[f32], rows: usize, cols: usize) -> Result<BufferId, TtError> {
+        let r = self.each("upload", |b, s, _| {
+            b.upload(s, v, rows, cols).map(|i| (i, [rows, cols]))
+        })?;
+        Ok(self.rep(r)?.0)
+    }
+    fn metadata(
+        &mut self,
+        bits: &[u32],
+        dims: [usize; 2],
+        elem: Elem,
+    ) -> Result<BufferId, TtError> {
+        let r = self.each("upload", |b, s, _| {
+            b.metadata(s, bits, dims, elem).map(|i| (i, dims))
+        })?;
+        Ok(self.rep(r)?.0)
+    }
+    fn upload_bf16(&mut self, bits: &[u16], rows: usize, cols: usize) -> Result<BufferId, TtError> {
+        let r = self.each("upload", |b, s, _| {
+            b.upload_bf16(s, bits, rows, cols)
+                .map(|i| (i, [rows, cols]))
+        })?;
+        Ok(self.rep(r)?.0)
+    }
+    fn upload_bits(
+        &mut self,
+        v: &[u32],
+        rows: usize,
+        cols: usize,
+        elem: Elem,
+    ) -> Result<BufferId, TtError> {
+        let r = self.each("upload", |b, s, _| {
+            b.upload_bits(s, v, rows, cols, elem)
+                .map(|i| (i, [rows, cols]))
+        })?;
+        Ok(self.rep(r)?.0)
+    }
+    fn download(&mut self, id: BufferId) -> Result<Vec<f32>, TtError> {
+        let ids = self.rep_ids(id)?;
+        self.bufs[0].download(self.mesh.card(0), ids[0])
+    }
+    fn download_bits(&mut self, id: BufferId) -> Result<Vec<u32>, TtError> {
+        let ids = self.rep_ids(id)?;
+        self.bufs[0].download_bits(self.mesh.card(0), ids[0])
+    }
+    fn download_bf16(&mut self, id: BufferId) -> Result<Vec<u16>, TtError> {
+        let ids = self.rep_ids(id)?;
+        self.bufs[0].download_bf16(self.mesh.card(0), ids[0])
+    }
+    fn free(&mut self, id: BufferId) {
+        let Some(p) = self.placed.remove(&id) else {
+            return;
+        };
+        let card_ids: Vec<(usize, BufferId)> = match &p {
+            Placed::Rep(ids) => vec![(0, ids[0]), (1, ids[1])],
+            Placed::Parts(parts) => (0..2)
+                .flat_map(|c| parts.cards[c].iter().map(move |part| (c, part.id)))
+                .collect(),
+        };
+        for (c, i) in card_ids {
+            self.bufs[c].free(self.mesh.card(c), i);
+        }
+        if let Some(g) = self.gathers.remove(&id) {
+            // Free for exchange `exchanges + 2` on (module docs); a trace's stays its own.
+            let owner = match g.owner {
+                Owner::Trace(k) if self.traces.contains_key(&k) || self.capturing == Some(k) => {
+                    Owner::Trace(k)
+                }
+                _ => Owner::Eager,
+            };
+            let ready = match REUSE_AT_ONCE.load(std::sync::atomic::Ordering::Relaxed) {
+                true => self.exchanges,
+                false => self.exchanges + 1,
+            };
+            self.reserves[g.reserve].give(g.t0, g.n, ready, owner);
+        }
+    }
+
+    fn pool_bf16(
+        &mut self,
+        a: BufferId,
+        windows: &[Vec<[usize; 2]>],
+        divisors: &[usize],
+        dims: [usize; 2],
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("pool", |b, s, m| {
+            b.pool_bf16(s, m.id(a)?, windows, divisors, dims)
+        })
+    }
+    fn cast_float(&mut self, id: BufferId, bf16: bool) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.per_part("cast", id, |b, s, i| b.cast_float(s, i, bf16))
+    }
+    fn cast_block(&mut self, a: BlockArg, bf16: bool) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("cast", |b, s, m| b.cast_block(s, m.blk(a)?, bf16))
+    }
+    fn cast_bfp(
+        &mut self,
+        id: BufferId,
+        format: Option<tt_kernels::bfp::BfpFormat>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.per_part("cast", id, |b, s, i| b.cast_bfp(s, i, format))
+    }
+    fn cast_bf16_storage(
+        &mut self,
+        id: BufferId,
+        store: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.per_part("cast", id, |b, s, i| b.cast_bf16_storage(s, i, store))
+    }
+    fn cast_f16(&mut self, id: BufferId, to_f16: bool) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("cast", |b, s, m| b.cast_f16(s, m.id(id)?, to_f16))
+    }
+
+    fn matmul_dram(
+        &mut self,
+        a: BufferId,
+        ta: bool,
+        b: BufferId,
+        tb: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.product(a, ta, b, tb, self.fidelity, Elem::F32)
+    }
+    fn matmul_dram_bf16(
+        &mut self,
+        a: BufferId,
+        ta: bool,
+        b: BufferId,
+        tb: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.product(a, ta, b, tb, self.fidelity, Elem::BF16)
+    }
+    fn matmul_dram_at(
+        &mut self,
+        a: BufferId,
+        ta: bool,
+        b: BufferId,
+        tb: bool,
+        fidelity: Fidelity,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.product(a, ta, b, tb, fidelity, Elem::F32)
+    }
+    fn matmul_dram_batched_at(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        items: &[(Block, Block)],
+        mkn: [usize; 3],
+        fidelity: Fidelity,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (route, budget) = (self.route, self.budget);
+        self.rep_op("float_matmul", |bf, s, m| {
+            bf.matmul_batched(
+                s,
+                m.id(a)?,
+                m.id(b)?,
+                items,
+                mkn,
+                route,
+                fidelity,
+                budget,
+                BatchedLayout::STACKED,
+            )
+        })
+    }
+    fn matmul_dram_batched(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        items: &[(Block, Block)],
+        mkn: [usize; 3],
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let fidelity = self.fidelity;
+        self.matmul_dram_batched_at(a, b, items, mkn, fidelity)
+    }
+    fn matmul_dram_batched_layout(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        items: &[(Block, Block)],
+        mkn: [usize; 3],
+        layout: BatchedLayout,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (route, fidelity, budget) = (self.route, self.fidelity, self.budget);
+        self.rep_op("float_matmul", |bf, s, m| {
+            bf.matmul_batched(
+                s,
+                m.id(a)?,
+                m.id(b)?,
+                items,
+                mkn,
+                route,
+                fidelity,
+                budget,
+                layout,
+            )
+        })
+    }
+    fn matmul_routed(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        ids: BufferId,
+        row_k: [usize; 2],
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        self.rep_op("matmul_routed", |bf, s, m| {
+            bf.matmul_routed(s, m.id(a)?, m.id(b)?, m.id(ids)?, row_k, block, mode, f)
+        })
+    }
+
+    fn eltwise(
+        &mut self,
+        kind: u32,
+        scalar: f32,
+        a: BufferId,
+        b: Option<BufferId>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("eltwise", |bf, s, m| {
+            bf.eltwise(s, kind, scalar, m.id(a)?, m.opt(b)?)
+        })
+    }
+    fn eltwise_op(
+        &mut self,
+        op: tt_kernels::tensor::Eltwise,
+        a: BufferId,
+        b: Option<BufferId>,
+        c: Option<BufferId>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("eltwise", |bf, s, m| {
+            bf.eltwise_op(s, op, m.id(a)?, m.opt(b)?, m.opt(c)?)
+        })
+    }
+    fn eltwise_blocks(
+        &mut self,
+        op: tt_kernels::tensor::Eltwise,
+        a: BlockArg,
+        b: Option<BlockArg>,
+        c: Option<BlockArg>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("eltwise", |bf, s, m| {
+            bf.eltwise_blocks(s, op, m.blk(a)?, m.oblk(b)?, m.oblk(c)?)
+        })
+    }
+    fn eltwise_op_as(
+        &mut self,
+        op: tt_kernels::tensor::Eltwise,
+        a: BufferId,
+        b: Option<BufferId>,
+        c: Option<BufferId>,
+        bf16: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("eltwise", |bf, s, m| {
+            bf.eltwise_op_as(
+                s,
+                op,
+                m.id(a)?,
+                m.opt(b)?,
+                m.opt(c)?,
+                bf16.then_some(Elem::BF16),
+            )
+        })
+    }
+    fn eltwise_blocks_as(
+        &mut self,
+        op: tt_kernels::tensor::Eltwise,
+        a: BlockArg,
+        b: Option<BlockArg>,
+        c: Option<BlockArg>,
+        bf16: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("eltwise", |bf, s, m| {
+            bf.eltwise_blocks_as(
+                s,
+                op,
+                m.blk(a)?,
+                m.oblk(b)?,
+                m.oblk(c)?,
+                bf16.then_some(Elem::BF16),
+            )
+        })
+    }
+    fn rope_blocks(
+        &mut self,
+        x: BlockArg,
+        cos: BlockArg,
+        sin: BlockArg,
+        head: usize,
+        bf16: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("rope", |bf, s, m| {
+            bf.rope_blocks(s, m.blk(x)?, m.blk(cos)?, m.blk(sin)?, head, bf16)
+        })
+    }
+    fn pow(&mut self, x: BufferId, y: PowArg) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("pow", |bf, s, m| bf.pow(s, m.id(x)?, m.pow(y)?))
+    }
+    fn sum_rows(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("sum", |bf, s, m| bf.sum_rows(s, m.id(a)?))
+    }
+    fn reduce(
+        &mut self,
+        a: BufferId,
+        op: tt_kernels::sfpu::reduce::ReduceOp,
+        axis: tt_kernels::sfpu::reduce::Axis,
+        then: tt_kernels::tensor::ReduceThen,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("reduce", |bf, s, m| bf.reduce(s, m.id(a)?, op, axis, then))
+    }
+    fn rms(&mut self, a: BufferId, eps: f32) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("rms", |bf, s, m| bf.rms(s, m.id(a)?, eps))
+    }
+    fn l2_clip_factor(
+        &mut self,
+        a: BufferId,
+        eps: f32,
+        scale: f32,
+        cap: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("l2_clip_factor", |bf, s, m| {
+            bf.l2_clip_factor(s, m.id(a)?, eps, scale, cap)
+        })
+    }
+    fn softmax_rows(
+        &mut self,
+        x: BufferId,
+        mask: BufferId,
+        scale: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("softmax", |bf, s, m| {
+            bf.softmax_rows(s, m.id(x)?, m.id(mask)?, scale)
+        })
+    }
+    fn rms_norm(
+        &mut self,
+        a: BufferId,
+        gamma: Option<BufferId>,
+        eps: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("rms_norm", |bf, s, m| {
+            bf.rms_norm(s, m.id(a)?, m.opt(gamma)?, eps)
+        })
+    }
+    fn rms_norm_as(
+        &mut self,
+        a: BufferId,
+        gamma: Option<BufferId>,
+        eps: f32,
+        bf16: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let out = if bf16 { Elem::BF16 } else { Elem::F32 };
+        self.rep_op("rms_norm", |bf, s, m| {
+            bf.rms_norm_as(s, m.id(a)?, m.opt(gamma)?, eps, out)
+        })
+    }
+    fn add_rms_norm(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        gamma: Option<BufferId>,
+        eps: f32,
+    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
+        let [r0, r1] = self.each("add_rms_norm", |bf, s, m| {
+            bf.add_rms_norm(s, m.id(a)?, m.id(b)?, m.opt(gamma)?, eps)
+        })?;
+        Ok([self.rep([r0[0], r1[0]])?, self.rep([r0[1], r1[1]])?])
+    }
+    fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("argmax", |bf, s, m| bf.argmax_row(s, m.id(a)?))
+    }
+    fn top_k_ids(&mut self, a: BufferId, k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("top_k", |bf, s, m| bf.top_k_ids(s, m.id(a)?, k))
+    }
+    fn scan(
+        &mut self,
+        a: BufferId,
+        op: tt_kernels::sfpu::scan::ScanOp,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("scan", |bf, s, m| bf.scan(s, m.id(a)?, op))
+    }
+    fn slice_rows(
+        &mut self,
+        a: BufferId,
+        first: usize,
+        rows: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("slice", |bf, _, m| bf.slice_rows(m.id(a)?, first, rows))
+    }
+    fn attention_rows(
+        &mut self,
+        buffers: [BufferId; 4],
+        items: &[tt_kernels::attention::Item],
+        place: tt_kernels::attention::Placement,
+        dims: [usize; 4],
+        scale: f32,
+        sinks: Option<[BufferId; 2]>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (route, fidelity, budget) = (self.route, self.fidelity, self.budget);
+        self.rep_op("attention", |bf, s, m| {
+            let b = [
+                m.id(buffers[0])?,
+                m.id(buffers[1])?,
+                m.id(buffers[2])?,
+                m.id(buffers[3])?,
+            ];
+            let k = match sinks {
+                Some([x, y]) => Some([m.id(x)?, m.id(y)?]),
+                None => None,
+            };
+            bf.attention_rows(s, b, items, place, dims, scale, route, fidelity, budget, k)
+        })
+    }
+    fn copy_blocks(
+        &mut self,
+        a: BufferId,
+        moves: &[BlockMove],
+        dims: [usize; 2],
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("copy", |bf, s, m| bf.copy_blocks(s, m.id(a)?, moves, dims))
+    }
+    fn repack(
+        &mut self,
+        a: BufferId,
+        sources: &[[usize; 2]],
+        dims: [usize; 2],
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("repack", |bf, s, m| bf.repack(s, m.id(a)?, sources, dims))
+    }
+    fn zeros_dram(
+        &mut self,
+        dims: [usize; 2],
+        elem: Elem,
+        bf16: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("zeros", |bf, s, _| bf.zeros(s, dims, elem, bf16))
+    }
+    fn gather_indexed(
+        &mut self,
+        input: BufferId,
+        indices: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("gather", |bf, s, m| {
+            bf.gather_indexed(s, m.id(input)?, m.id(indices)?)
+        })
+    }
+    fn select_rows(
+        &mut self,
+        table: BufferId,
+        indices: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("select", |bf, s, m| {
+            bf.select_rows(s, m.id(table)?, m.id(indices)?)
+        })
+    }
+    fn select_taps(
+        &mut self,
+        table: BufferId,
+        indices: BufferId,
+        zero_row: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("select", |bf, s, m| {
+            bf.select_taps(s, m.id(table)?, m.id(indices)?, zero_row)
+        })
+    }
+    fn repack_many(
+        &mut self,
+        inputs: &[BufferId],
+        sources: &[(usize, [usize; 2])],
+        dims: [usize; 2],
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("repack", |bf, s, m| {
+            bf.repack_many(s, &m.ids(inputs)?, sources, dims)
+        })
+    }
+    fn gather_rows(
+        &mut self,
+        sources: &[BufferId],
+        rows: &[(usize, usize)],
+        cols: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("gather", |bf, s, m| {
+            bf.gather_rows(s, &m.ids(sources)?, rows, cols)
+        })
+    }
+    fn rows_add(
+        &mut self,
+        t: BufferId,
+        indices: &[usize],
+        value: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("rows_add", |bf, s, m| {
+            bf.rows_add(s, m.id(t)?, indices, m.id(value)?)
+        })
+    }
+    fn select_add_rows(
+        &mut self,
+        t: BufferId,
+        indices: BufferId,
+        value: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("select_add", |bf, s, m| {
+            bf.select_add_rows(s, m.id(t)?, m.id(indices)?, m.id(value)?)
+        })
+    }
+    fn pick_columns(
+        &mut self,
+        input: BufferId,
+        indices: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("pick", |bf, s, m| {
+            bf.pick_columns(s, m.id(input)?, m.id(indices)?)
+        })
+    }
+    fn assign_rows(
+        &mut self,
+        t: BufferId,
+        value: BufferId,
+        rows: &[(usize, usize)],
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("assign", |bf, s, m| {
+            bf.assign_rows(s, m.id(t)?, m.id(value)?, rows)
+        })
+    }
+    fn scatter_rows(
+        &mut self,
+        table: BufferId,
+        indices: BufferId,
+        values: BufferId,
+        column: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("scatter", |bf, s, m| {
+            bf.scatter_rows(s, m.id(table)?, m.id(indices)?, m.id(values)?, column)
+        })
+    }
+    fn scatter_rows_into(
+        &mut self,
+        table: BufferId,
+        indices: BufferId,
+        values: BlockArg,
+        column: bool,
+    ) -> Result<(), TtError> {
+        self.each("scatter", |bf, s, m| {
+            bf.scatter_rows_into(s, m.id(table)?, m.id(indices)?, m.blk(values)?, column)
+        })?;
+        Ok(())
+    }
+    fn copy_into(&mut self, src: BufferId, dst: BufferId) -> Result<(), TtError> {
+        self.each("copy", |bf, s, m| bf.copy_into(s, m.id(src)?, m.id(dst)?))?;
+        Ok(())
+    }
+    fn sort_planes(
+        &mut self,
+        a: BufferId,
+        spec: tt_kernels::sfpu::sort::Spec,
+    ) -> Result<SortedBuffers, TtError> {
+        let [r0, r1] = self.each("sort", |bf, s, m| bf.sort_planes(s, m.id(a)?, spec))?;
+        let keys = self.rep([r0.keys, r1.keys])?;
+        let indices = match (r0.indices, r1.indices) {
+            (Some(x), Some(y)) => Some(self.rep([x, y])?),
+            _ => None,
+        };
+        Ok(SortedBuffers { keys, indices })
+    }
+    fn random_dram(
+        &mut self,
+        dims: [usize; 2],
+        draw: crate::random::Draw,
+        base: u64,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("random", |bf, s, _| bf.random(s, dims, draw, base))
+    }
+
+    fn device_traffic(&mut self) -> Option<tt_device::Traffic> {
+        Some(self.mesh.card(0).device().traffic())
+    }
+    fn set_op_label(&mut self, label: &'static str) {
+        for c in 0..2 {
+            self.mesh.card(c).set_op_label(label);
+        }
+    }
+    fn gddr_free_bytes(&mut self) -> Result<(u64, u64), TtError> {
+        self.mesh.card(0).sync().map_err(TtError::from)?;
+        self.mesh
+            .card(0)
+            .dram_free_bytes_by_channel()
+            .ok_or_else(|| TtError::Device("no GDDR attached".into()))
+    }
+    fn set_capture_reuse(&mut self, on: bool) -> Result<bool, TtError> {
+        let was = self.mesh.card(0).capture_reuse();
+        for c in 0..2 {
+            self.mesh.card(c).set_capture_reuse(on);
+        }
+        Ok(was)
+    }
+
+    fn begin_trace(&mut self) -> Result<(), TtError> {
+        if self.capturing.is_some() {
+            return Err(TtError::Device(
+                "tensor parallelism: a capture is open".into(),
+            ));
+        }
+        self.idle()?;
+        self.mesh.begin_trace()?;
+        self.next_capture += 1;
+        self.capturing = Some(self.next_capture);
+        Ok(())
+    }
+    fn begin_trace_plan_pass(&mut self) -> Result<(), TtError> {
+        self.begin_trace()
+    }
+    fn end_trace(&mut self) -> Result<u64, TtError> {
+        let k = self
+            .capturing
+            .ok_or_else(|| TtError::Device("tensor parallelism: no capture is open".into()))?;
+        let t = self.mesh.end_trace();
+        self.capturing = None;
+        let t = t?;
+        self.traces.insert(k, t);
+        Ok(k)
+    }
+    fn run_trace(
+        &mut self,
+        trace: u64,
+        input: BufferId,
+        values: &[f32],
+        output: BufferId,
+    ) -> Result<TraceRun, TtError> {
+        let run = self.run_generic_trace(
+            trace,
+            &[(input, InputPayload::F32(values.to_vec()))],
+            &[(output, OutputKind::F32)],
+        )?;
+        let output = match run.outputs.into_iter().next() {
+            Some(OutputPayload::F32(v)) => v,
+            _ => {
+                return Err(TtError::Device(
+                    "tensor parallelism: no trace output".into(),
+                ))
+            }
+        };
+        Ok(TraceRun {
+            output,
+            write: run.write,
+            replay: run.replay,
+            read: run.read,
+        })
+    }
+    fn run_generic_trace(
+        &mut self,
+        trace: u64,
+        inputs: &[(BufferId, InputPayload)],
+        outputs: &[(BufferId, OutputKind)],
+    ) -> Result<GenericTraceRun, TtError> {
+        use std::time::Instant;
+        if !self.traces.contains_key(&trace) {
+            return Err(TtError::Device(format!("no trace {trace}")));
+        }
+        // A replay starts and ends with both cards idle (module docs).
+        self.idle()?;
+        let t0 = Instant::now();
+        for c in 0..2 {
+            let mapped: Vec<(BufferId, InputPayload)> = inputs
+                .iter()
+                .map(|(i, p)| Ok((self.rep_ids(*i)?[c], p.clone())))
+                .collect::<Result<_, TtError>>()?;
+            self.bufs[c].write_trace_inputs(self.mesh.card(c), &mapped)?;
+        }
+        let t1 = Instant::now();
+        let t = self.traces.get(&trace).expect("checked above");
+        self.mesh.replay(t)?;
+        self.idle()?;
+        let t2 = Instant::now();
+        let mapped: Vec<(BufferId, OutputKind)> = outputs
+            .iter()
+            .map(|(i, k)| Ok((self.rep_ids(*i)?[0], *k)))
+            .collect::<Result<_, TtError>>()?;
+        let outputs = self.bufs[0].read_trace_outputs(self.mesh.card(0), &mapped)?;
+        Ok(GenericTraceRun {
+            outputs,
+            write: t1 - t0,
+            replay: t2 - t1,
+            read: t2.elapsed(),
+        })
+    }
+    fn release_trace(&mut self, trace: u64) {
+        if let Some(t) = self.traces.remove(&trace) {
+            let _ = self.idle();
+            let _ = self.mesh.release(t);
+        }
+        for r in &mut self.reserves {
+            for run in &mut r.free {
+                if run.owner == Owner::Trace(trace) {
+                    run.owner = Owner::Eager;
+                }
+            }
+            r.merge();
+        }
+        for g in self.gathers.values_mut() {
+            if g.owner == Owner::Trace(trace) {
+                g.owner = Owner::Eager;
+            }
+        }
+    }
+    fn trace_ops(&mut self, trace: u64) -> Result<Vec<tt_kernels::trace::OpRecord>, TtError> {
+        let t = self
+            .traces
+            .get(&trace)
+            .ok_or_else(|| TtError::Device(format!("no trace {trace}")))?;
+        let id = t.traces()[0];
+        Ok(self
+            .mesh
+            .card(0)
+            .trace_ops(id)
+            .map_err(TtError::from)?
+            .to_vec())
+    }
+}
+
+/// The silicon tensor-parallel engine on `cards` (card 0 first): a session on every tile of each,
+/// configured as every silicon engine is (`server::configure_session`), both links found (waiting
+/// up to 10 s for them to come up), the E1 mover started on both ends, and a gather reserve of
+/// `TT_TP_RESERVE_TILES` tiles ([`RESERVE_TILES`]) of each element a card.
+pub(crate) fn kmd_tp_engine(
+    cards: [u16; 2],
+    route: SrcRoute,
+    fidelity: Fidelity,
+) -> impl FnOnce(crate::server::Serve) -> Result<(), TtError> + Send + 'static {
+    use tt_device::tlb::WindowKind;
+    move |serve| {
+        let mut sessions = Vec::new();
+        for card in cards {
+            let mut s = Session::open_card(
+                card,
+                tt_firmware_images::ROLES,
+                tt_kernels::session::TileChoice::All,
+            )
+            .map_err(|e| crate::error::open_error(card, e))?;
+            s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+                .map_err(TtError::from)?;
+            crate::server::configure_session(&mut s)?;
+            s.set_spread(crate::server::EAGER_SPREAD);
+            s.set_capture_spread(Some(tt_kernels::session::Spread::All));
+            sessions.push(s);
+        }
+        let links = {
+            let [a, b] = &mut sessions[..] else {
+                unreachable!()
+            };
+            let (da, db) = (a.device(), b.device());
+            let wa = da.alloc_window(WindowKind::TwoMib).map_err(TtError::from)?;
+            let wb = db.alloc_window(WindowKind::TwoMib).map_err(TtError::from)?;
+            let (ga, gb) = (
+                da.ethernet_grid(&wa).map_err(TtError::from)?,
+                db.ethernet_grid(&wb).map_err(TtError::from)?,
+            );
+            let started = std::time::Instant::now();
+            loop {
+                let found = tt_kernels::link::discover(da, &wa, &ga, db, &wb, &gb)
+                    .map_err(TtError::from)?;
+                if found.len() >= 2 {
+                    break [found[0], found[1]];
+                }
+                if started.elapsed() > std::time::Duration::from_secs(10) {
+                    return Err(TtError::Device(format!(
+                        "tensor parallelism: {} of 2 links between cards {} and {} up after 10 s \
+                         (a link that stays down needs a card reset, `tt-smi -r`)",
+                        found.len(),
+                        cards[0],
+                        cards[1]
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        };
+        let sessions: [Session<tt_kmd::Kmd>; 2] =
+            sessions.try_into().map_err(|_| unreachable!()).unwrap();
+        let mesh = Mesh::new(sessions, links, tt_firmware_images::ETH_E1)?;
+        let tiles = match std::env::var("TT_TP_RESERVE_TILES") {
+            Err(_) => RESERVE_TILES,
+            Ok(v) => v.parse().map_err(|_| {
+                TtError::Device(format!("TT_TP_RESERVE_TILES={v}: expected a tile count"))
+            })?,
+        };
+        let mut engine = TpEngine::new(mesh, route, fidelity, 400_000, tiles)?;
+        serve.serve(&mut engine);
+        Ok(())
+    }
+}
+
+/// Deal `weight` (a `[K, N]` linear weight, as Burn's `Linear` keeps it) over a tensor-parallel
+/// device's cards along `dim` (1, its columns: the outputs), `segments` the widths of the matrices
+/// fused side by side in it (`[q, k, v]`; `[gate, up]`; `[N]` for one), each split on its own
+/// (`docs/plans/tensor-parallelism.md` T4): what a model's loader calls on each projection, the
+/// same call for any model. On one card it does nothing. A weight that is not a plain device or
+/// host matrix (a view, a transposed one) is refused by name.
+pub fn place_split<B: burn_backend::Backend>(
+    weight: &burn_tensor::Tensor<B, 2>,
+    dim: usize,
+    segments: &[usize],
+) -> Result<(), TtError> {
+    use burn_tensor::TensorPrimitive;
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, X: 'static>(x: F) -> Option<X> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<X>()
+            .ok()
+            .map(|b| *b)
+    }
+    let t: crate::TtTensor = if TypeId::of::<B>() == TypeId::of::<crate::TtBackend>() {
+        let w: burn_tensor::Tensor<crate::TtBackend, 2> =
+            cast(weight.clone()).expect("checked above");
+        match w.into_primitive() {
+            TensorPrimitive::Float(t) => t,
+            TensorPrimitive::QFloat(_) => {
+                return Err(TtError::unsupported(
+                    "tensor parallelism: a quantized weight split over the cards",
+                ))
+            }
+        }
+    } else {
+        #[cfg(feature = "fusion")]
+        if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+            let w: burn_tensor::Tensor<crate::Tt, 2> = cast(weight.clone()).expect("checked above");
+            match w.into_primitive() {
+                TensorPrimitive::Float(t) => crate::fusion::resolve_float_tensor(&t),
+                TensorPrimitive::QFloat(_) => {
+                    return Err(TtError::unsupported(
+                        "tensor parallelism: a quantized weight split over the cards",
+                    ))
+                }
+            }
+        } else {
+            return Ok(());
+        }
+        #[cfg(not(feature = "fusion"))]
+        return Ok(());
+    };
+    if t.is_view() || t.is_transposed() {
+        return Err(TtError::unsupported(
+            "tensor parallelism: a weight split over the cards must be a plain matrix, not a view",
+        ));
+    }
+    let d = t.to_dram();
+    crate::server::place_split(t.device, d.buffer.id, dim, segments.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segments_are_dealt_whole_tile_columns_first() {
+        // `q | k | v` of 2048 each: card 0 the first half of each.
+        assert_eq!(
+            deal(&[2048, 2048, 2048], 0),
+            [(0, 1024), (2048, 1024), (4096, 1024)]
+        );
+        assert_eq!(
+            deal(&[2048, 2048, 2048], 1),
+            [(1024, 1024), (3072, 1024), (5120, 1024)]
+        );
+        // A ragged segment: card 0 rounds up to a tile column.
+        assert_eq!(deal(&[100], 0), [(0, 64)]);
+        assert_eq!(deal(&[100], 1), [(64, 36)]);
+        // Too narrow to share: card 0 alone.
+        assert_eq!(deal(&[20], 0), [(0, 20)]);
+        assert!(deal(&[20], 1).is_empty());
+    }
+
+    fn reserve(tiles: usize) -> Reserve {
+        Reserve {
+            elem: Elem::F32,
+            tiles,
+            free: vec![Run {
+                t0: 0,
+                n: tiles,
+                ready: 0,
+                owner: Owner::Eager,
+            }],
+        }
+    }
+
+    #[test]
+    fn a_freed_destination_waits_two_exchanges() {
+        let mut r = reserve(4);
+        let (a, _) = r.take(4, 0, Owner::Eager).unwrap();
+        assert_eq!(a, 0);
+        // Freed after exchange 3: free again for exchange 5, not 4.
+        r.give(0, 4, 4, Owner::Eager);
+        assert!(r.take(4, 3, Owner::Eager).is_none(), "the next exchange");
+        assert!(r.take(4, 4, Owner::Eager).is_some(), "the one after");
+    }
+
+    #[test]
+    fn a_freed_run_holds_back_only_itself() {
+        let mut r = reserve(8);
+        r.take(2, 0, Owner::Eager).unwrap();
+        r.give(0, 2, 5, Owner::Eager);
+        assert_eq!(r.take(6, 1, Owner::Eager).map(|x| x.0), Some(2));
+    }
+
+    #[test]
+    fn a_traces_runs_are_its_own() {
+        let mut r = reserve(4);
+        let (t0, owner) = r.take(2, 0, Owner::Trace(1)).unwrap();
+        assert_eq!(owner, Owner::Trace(1));
+        r.give(t0, 2, 0, Owner::Trace(1));
+        // Eager work takes the other two tiles, never the trace's.
+        assert_eq!(r.take(2, 9, Owner::Eager).map(|x| x.0), Some(2));
+        assert!(r.take(2, 9, Owner::Eager).is_none());
+        assert!(r.take(2, 9, Owner::Trace(2)).is_none(), "another trace's");
+        assert!(r.take(2, 9, Owner::Trace(1)).is_some());
+    }
+}

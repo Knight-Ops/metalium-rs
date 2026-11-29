@@ -172,6 +172,18 @@ pub trait Engine {
     }
     /// Forget one.
     fn free(&mut self, _id: BufferId) {}
+    /// Place weight `id` (`[K, N]`) split along `dim` over a tensor-parallel device's cards
+    /// (`docs/plans/tensor-parallelism.md` T4): `segments`, the widths of the matrices fused along
+    /// `dim` (`[q, k, v]`, `[gate, up]`, or the whole), each dealt over the cards. One card holds
+    /// everything: nothing to do.
+    fn place_split(
+        &mut self,
+        _id: BufferId,
+        _dim: usize,
+        _segments: &[usize],
+    ) -> Result<(), TtError> {
+        Ok(())
+    }
     /// `op(A) @ op(B)`, each operand transposed if asked and in its own storage format (F32,
     /// BF16, BFP: one product for every pair, `Session::matmul_dram`), result left on the device as
     /// F32, as `(id, [rows, cols])`.
@@ -1106,7 +1118,10 @@ impl DramBuffers {
         Ok(self.insert(out))
     }
 
-    fn insert_bf16(&mut self, t: tt_kernels::bf16::Bf16Tensor) -> (BufferId, [usize; 2]) {
+    pub(crate) fn insert_bf16(
+        &mut self,
+        t: tt_kernels::bf16::Bf16Tensor,
+    ) -> (BufferId, [usize; 2]) {
         let dims = [t.rows, t.cols];
         self.next += 1;
         self.bf16.insert(self.next, t);
@@ -1564,7 +1579,10 @@ impl DramBuffers {
     }
 
     /// `t` under a new id: a BF16 tensor among the BF16 buffers, every other in the live map.
-    fn insert_any(&mut self, t: tt_kernels::tensor::DramTensor) -> (BufferId, [usize; 2]) {
+    pub(crate) fn insert_any(
+        &mut self,
+        t: tt_kernels::tensor::DramTensor,
+    ) -> (BufferId, [usize; 2]) {
         match t.as_bf16() {
             Some(bf16) => self.insert_bf16(bf16),
             None => self.insert(t),
@@ -2328,7 +2346,7 @@ impl DramBuffers {
         Ok(self.insert(v))
     }
 
-    fn insert(&mut self, t: tt_kernels::tensor::DramTensor) -> (BufferId, [usize; 2]) {
+    pub(crate) fn insert(&mut self, t: tt_kernels::tensor::DramTensor) -> (BufferId, [usize; 2]) {
         let dims = [t.rows, t.cols];
         self.next += 1;
         self.live.insert(self.next, t);
@@ -2344,7 +2362,7 @@ impl DramBuffers {
         self.live.is_empty() && self.bf16.is_empty()
     }
 
-    fn get(&self, id: BufferId) -> Result<&tt_kernels::tensor::DramTensor, TtError> {
+    pub(crate) fn get(&self, id: BufferId) -> Result<&tt_kernels::tensor::DramTensor, TtError> {
         self.live
             .get(&id)
             .ok_or_else(|| TtError::Device(format!("no device buffer {id}")))
@@ -2352,7 +2370,7 @@ impl DramBuffers {
 
     /// A product's operand: a buffer of the live map, or a BF16 one as a packed tensor (the same
     /// allocation; its padding unknown, which the product repairs where `K` reaches it).
-    fn operand(&self, id: BufferId) -> Result<tt_kernels::tensor::DramTensor, TtError> {
+    pub(crate) fn operand(&self, id: BufferId) -> Result<tt_kernels::tensor::DramTensor, TtError> {
         if let Some(t) = self.bf16.get(&id) {
             return Ok(tt_kernels::tensor::DramTensor::from_bf16(
                 t.clone(),
@@ -5156,6 +5174,19 @@ pub(crate) fn write_state_rows(
 /// (`Session::scatter_rows_into`), for a buffer the open capture owns as its state
 /// ([`donate`]). Returns the generation of `table`'s contents after the write: handles made
 /// before it are refused from then on ([`crate::tensor::DramRef::current`]).
+/// [`Engine::place_split`] for buffer `id`, waited for.
+pub(crate) fn place_split(
+    device: TtDevice,
+    id: BufferId,
+    dim: usize,
+    segments: Vec<usize>,
+) -> Result<(), TtError> {
+    try_run(device, move |engine, ids| {
+        ids.healthy()?;
+        engine.place_split(ids.get(id)?, dim, &segments)
+    })?
+}
+
 pub(crate) fn scatter_rows_into(
     device: TtDevice,
     table: BufferId,
@@ -5279,6 +5310,72 @@ fn refuse_retired_settings(get: impl Fn(&str) -> Option<String>) -> Result<(), T
 
 /// A factory that opens `/dev/tenstorrent/{device.chip}` as a [`Session`] computing on
 /// `tile` through `route` at `fidelity`, with an immutable arithmetic selection.
+/// A card's session as every engine on silicon runs it: the environment's settings applied
+/// (`TT_PIPELINE`, `TT_SPREAD`, `TT_HOST_DMA`, `TT_TILIZE`; retired ones refused by name).
+pub(crate) fn configure_session<T: tt_device::Transport>(
+    session: &mut Session<T>,
+) -> Result<(), TtError> {
+    // `TT_ELTWISE` once chose between the SFPU and the data mover's FP32
+    // unit; the mover does no arithmetic now. Refused rather than ignored,
+    // so a script that still sets it learns why it no longer does anything.
+    if let Ok(v) = std::env::var("TT_ELTWISE") {
+        return Err(TtError::Device(format!(
+            "TT_ELTWISE={v}: element-wise ops always run on the SFPU now; unset it"
+        )));
+    }
+    // `TT_PIPELINE=0`: matmuls, element-wise ops and reductions run their
+    // blocks and runs one after another rather than overlapping one's
+    // moves with the next one's compute (`Session::set_pipeline`); the
+    // bits are the same either way.
+    match std::env::var("TT_PIPELINE").as_deref() {
+        Err(_) | Ok("1") => {}
+        Ok("0") => session.set_pipeline(false),
+        Ok(v) => return Err(TtError::Device(format!("TT_PIPELINE={v}: expected 0 or 1"))),
+    }
+    // How many of the session's tiles each op runs on (`Session::set_spread`). By default
+    // an eager op one tile for each 64 of its work, at least 4 ([`EAGER_SPREAD`]), and a
+    // captured op every tile (`Session::set_capture_spread`): a fresh op pays the host for
+    // each tile it runs on, a replayed one does not. `TT_SPREAD` sets both: `all`, a count,
+    // or `work:<share>[:<min>]` (`min` 1 if not given). The bits are the same.
+    session.set_spread(EAGER_SPREAD);
+    session.set_capture_spread(Some(tt_kernels::session::Spread::All));
+    if let Ok(v) = std::env::var("TT_SPREAD") {
+        match parse_spread(&v) {
+            Some(spread) => {
+                session.set_spread(spread);
+                session.set_capture_spread(None);
+            }
+            None => {
+                return Err(TtError::Device(format!(
+                    "TT_SPREAD={v}: expected `all`, a tile count, or `work:<share>[:<min>]`"
+                )))
+            }
+        }
+    }
+    // `TT_HOST_DMA=0`: tensors cross PCIe by the host's own stores and
+    // loads through a BAR, not the card's DMA through pinned host memory
+    // (`Session::set_host_dma`).
+    match std::env::var("TT_HOST_DMA").as_deref() {
+        Err(_) | Ok("1") => {}
+        Ok("0") => session.set_host_dma(false),
+        Ok(v) => return Err(TtError::Device(format!("TT_HOST_DMA={v}: expected 0 or 1"))),
+    }
+    // `TT_TILIZE=card`: tensors take the tile layout on the card's movers
+    // rather than the host's cores (`Session::set_tilize`); `host`, the
+    // default, is faster on every size card 0 measured.
+    match std::env::var("TT_TILIZE").as_deref() {
+        Err(_) | Ok("host") => {}
+        Ok("card") => session.set_tilize(tt_kernels::session::Tilize::Card),
+        Ok(v) => {
+            return Err(TtError::Device(format!(
+                "TT_TILIZE={v}: expected host or card"
+            )))
+        }
+    }
+    refuse_retired_settings(|variable| std::env::var(variable).ok())?;
+    Ok(())
+}
+
 pub(crate) fn kmd_engine_with_elementwise(
     device: TtDevice,
     tile: TileChoice,
@@ -5295,64 +5392,7 @@ pub(crate) fn kmd_engine_with_elementwise(
         session
             .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .map_err(TtError::from)?;
-        // `TT_ELTWISE` once chose between the SFPU and the data mover's FP32
-        // unit; the mover does no arithmetic now. Refused rather than ignored,
-        // so a script that still sets it learns why it no longer does anything.
-        if let Ok(v) = std::env::var("TT_ELTWISE") {
-            return Err(TtError::Device(format!(
-                "TT_ELTWISE={v}: element-wise ops always run on the SFPU now; unset it"
-            )));
-        }
-        // `TT_PIPELINE=0`: matmuls, element-wise ops and reductions run their
-        // blocks and runs one after another rather than overlapping one's
-        // moves with the next one's compute (`Session::set_pipeline`); the
-        // bits are the same either way.
-        match std::env::var("TT_PIPELINE").as_deref() {
-            Err(_) | Ok("1") => {}
-            Ok("0") => session.set_pipeline(false),
-            Ok(v) => return Err(TtError::Device(format!("TT_PIPELINE={v}: expected 0 or 1"))),
-        }
-        // How many of the session's tiles each op runs on (`Session::set_spread`). By default
-        // an eager op one tile for each 64 of its work, at least 4 ([`EAGER_SPREAD`]), and a
-        // captured op every tile (`Session::set_capture_spread`): a fresh op pays the host for
-        // each tile it runs on, a replayed one does not. `TT_SPREAD` sets both: `all`, a count,
-        // or `work:<share>[:<min>]` (`min` 1 if not given). The bits are the same.
-        session.set_spread(EAGER_SPREAD);
-        session.set_capture_spread(Some(tt_kernels::session::Spread::All));
-        if let Ok(v) = std::env::var("TT_SPREAD") {
-            match parse_spread(&v) {
-                Some(spread) => {
-                    session.set_spread(spread);
-                    session.set_capture_spread(None);
-                }
-                None => {
-                    return Err(TtError::Device(format!(
-                        "TT_SPREAD={v}: expected `all`, a tile count, or `work:<share>[:<min>]`"
-                    )))
-                }
-            }
-        }
-        // `TT_HOST_DMA=0`: tensors cross PCIe by the host's own stores and
-        // loads through a BAR, not the card's DMA through pinned host memory
-        // (`Session::set_host_dma`).
-        match std::env::var("TT_HOST_DMA").as_deref() {
-            Err(_) | Ok("1") => {}
-            Ok("0") => session.set_host_dma(false),
-            Ok(v) => return Err(TtError::Device(format!("TT_HOST_DMA={v}: expected 0 or 1"))),
-        }
-        // `TT_TILIZE=card`: tensors take the tile layout on the card's movers
-        // rather than the host's cores (`Session::set_tilize`); `host`, the
-        // default, is faster on every size card 0 measured.
-        match std::env::var("TT_TILIZE").as_deref() {
-            Err(_) | Ok("host") => {}
-            Ok("card") => session.set_tilize(tt_kernels::session::Tilize::Card),
-            Ok(v) => {
-                return Err(TtError::Device(format!(
-                    "TT_TILIZE={v}: expected host or card"
-                )))
-            }
-        }
-        refuse_retired_settings(|variable| std::env::var(variable).ok())?;
+        configure_session(&mut session)?;
         // `TT_PROFILE=<path>`: a device-side profile of everything this
         // attachment runs, written as Chrome trace JSON when it detaches
         // (`tt_kernels::profile`). `{chip}` in the path becomes the card.

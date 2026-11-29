@@ -963,6 +963,10 @@ fn main() {
             };
             format!("/dev/tenstorrent/{card}, {tiles}, tensors resident in GDDR6")
         }
+        Topology::TensorParallel { cards } => format!(
+            "/dev/tenstorrent/{{{},{}}}, tensor parallel over Ethernet",
+            cards[0], cards[1]
+        ),
         Topology::Cards { cards, .. } => format!(
             "/dev/tenstorrent/{{{}}}, matmuls sharded across the cards over Ethernet",
             cards

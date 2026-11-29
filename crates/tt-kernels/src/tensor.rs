@@ -1169,6 +1169,44 @@ impl DramTensor {
         Ok(v)
     }
 
+    /// `[rows, cols]` (`rows` at most 32) over this one-tile-row tensor's consecutive tiles from
+    /// tile column `first_col / 32`: a column view ([`DramTensor::cols_view`]) of any width and
+    /// height its tiles hold, ragged last column included. A tensor-parallel engine's gather
+    /// destinations are such views of one reserved tensor a card (`burn_tt::tp`). Its claim is
+    /// [`Pad::Undefined`], and its parent's drops to it, as for `cols_view`.
+    pub fn run_view(&self, first_col: usize, rows: usize, cols: usize) -> Result<Self> {
+        let [rt, ct] = self.grid();
+        if rt != 1
+            || !(1..=32).contains(&rows)
+            || first_col % 32 != 0
+            || cols == 0
+            || first_col / 32 + cols.div_ceil(32) > ct
+        {
+            return Err(TensorError::Shape(format!(
+                "a [{rows}, {cols}] run of tiles from column {first_col} of [{}, {}]",
+                self.rows, self.cols
+            )));
+        }
+        if self.placement.by_column.is_some() {
+            return Err(TensorError::Shape(
+                "a run of tiles of a tensor laid by column: its tiles are named by its own grid"
+                    .into(),
+            ));
+        }
+        let v = DramTensor {
+            rows,
+            cols,
+            elem: self.elem,
+            placement: self
+                .placement
+                .borrowed_tiles(first_col / 32, cols.div_ceil(32)),
+            pad: std::cell::Cell::new(Pad::Undefined),
+        };
+        v.set_pad(Pad::Undefined);
+        self.set_pad(Pad::Undefined);
+        Ok(v)
+    }
+
     /// This tensor's slots under a second name that owns none of them: freeing it frees nothing
     /// (an op's result written into a tensor the caller holds).
     pub(crate) fn alias(&self) -> Self {

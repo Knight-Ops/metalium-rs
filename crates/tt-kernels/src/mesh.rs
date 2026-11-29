@@ -754,6 +754,13 @@ where
     }
 }
 
+impl MeshTrace {
+    /// Each card's session trace: `[card 0's, card 1's]`.
+    pub fn traces(&self) -> [TraceId; 2] {
+        self.traces
+    }
+}
+
 impl<T: Transport> Mesh<T> {
     /// Release a mesh trace's session traces.
     pub fn release(&mut self, t: MeshTrace) -> Result<()> {
