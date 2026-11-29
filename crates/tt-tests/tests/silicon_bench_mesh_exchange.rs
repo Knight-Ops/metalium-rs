@@ -256,11 +256,28 @@ fn traced_exchange_decomposed() {
                 mesh.sync().unwrap();
             }
             let mut us = Vec::new();
+            // The host's issue (each sender's list, loaded once a trace since
+            // run 1795968174, then both cards' replays started) apart from the
+            // wait for both cards and both senders, each a whole replay.
+            let (mut issue, mut wait) = (Vec::new(), Vec::new());
             for _ in 0..RUNS {
                 let t0 = Instant::now();
                 mesh.replay(&trace).unwrap();
+                let t1 = Instant::now();
                 mesh.sync().unwrap();
                 us.push(t0.elapsed().as_secs_f64() * 1e6 / CHAIN as f64);
+                issue.push((t1 - t0).as_secs_f64() * 1e6);
+                wait.push(t1.elapsed().as_secs_f64() * 1e6);
+            }
+            for (what, v) in [("issue", issue), ("wait", wait)] {
+                report(
+                    &format!(
+                        "F2 mesh decomposed: a replay of {CHAIN} exchanges into preallocated tensors, F32 [1, {cols}], the host's {what}"
+                    ),
+                    "us",
+                    "host",
+                    Stats::of(v),
+                );
             }
             // One more replay with every E1's trace ring on: each exchange's
             // stages on the E1s' own counters, in the profile's replays.

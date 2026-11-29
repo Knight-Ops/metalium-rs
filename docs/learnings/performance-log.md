@@ -554,6 +554,28 @@ the time, so host-timed rows may be noisier (p10-p90 spreads were under 0.01 us)
     alone" trace captured nothing (`Session::empty` is host-only, no op), so the exchange has no allocation op and its
     ~33 us is the exchange op and the E1 path. Fixed (`Mesh::null_exchange`, the op alone; ttsim gate
     `the_decomposition_benchs_traces_capture_and_replay`).
+  - `1795968174`, `traced_exchange_decomposed` (Z0 a, tree `223007b`, unprofiled), both processes passed: the exchange
+    op alone (no transfer, both cards) **1.15 us**; a chain into preallocated tensors **10.48 us** an exchange at F32
+    `[1, 32]` (4 KiB of tiles) and **39.27 us** at `[1, 512]` (64 KiB); folded into one op a card (Z0 b) 10.40 /
+    39.24, no gain. E1 counters at 4 / 64 KiB: pickup -> pieces read 0.55 / 2.27, -> data sent 0.07 / 0.63, -> record
+    0.11, record -> acknowledgement 1.61 / 3.90; receiver landed 0.05, pieces written 0.46 / 2.05, signal 0.49; the
+    chain's **period pickup to pickup 2.88 / 7.47 us**. **Diagnosis (2026-11-29, from the code and these numbers):** the
+    host time a replay is `Mesh::replay`'s reload of both senders' lists, written word by word over the uncached BAR
+    (`eth_write_fenced`, not the write-combining path, which takes Tensix L1 only), before either card's trace starts:
+    96 entries and one 32-byte piece a tile, ~1,536 words a replay at 4 KiB and ~26,112 at 64 KiB. Fitting the
+    unexplained time a replay (96 x (10.48 - 2.88) = 730 us; 96 x (39.27 - 7.47) = 3,053 us) as fixed + per word gives
+    **~95 ns a word** and ~585 us fixed (replay start, the senders' settle, both syncs): the "~2 GB/s with the payload"
+    is the pieces' count, not Tensix work. The data-parallel lane's meter agrees (MNIST's replay issue 0.76 ms of a
+    2.83-ms step, `c60e0eb`). Fixed: a sender's list is loaded once a trace (`Mesh::replay`; ttsim gate
+    `replays_reuse_each_senders_list_and_reload_only_on_a_change`, its mutation fails it). Predicted on rerun: the
+    replay's issue time falls by ~0.15 / 2.5 ms (both lists), the chain to **~8.9 / ~13.6 us** an exchange (period +
+    the fixed share); the bench now reports issue and wait apart.
+  - `1795968219`, the same with `--profile`: **failed** on card 0 (`queued list 398, trace ... did not finish`), as
+    the data-parallel lane's profiled mesh exchange did. Cause: the profile mode syncs every op and replay at once
+    (`Session::replay`, `submit_jobs_on`), so card 0 waited for data that card 1's not yet issued half would send,
+    until the list's deadline; batching off did the same. Fixed: `Mesh` issues both cards' halves before either syncs
+    (`Session::defer_sync` / `finish_deferred`; ttsim gate `an_exchange_between_unbatched_sessions_issues_both_halves_first`,
+    which fails with the deferral removed).
 
 - **What it means:** an exchange of a decode row's half (4-16 KiB) costs 2.5-3.0 us on the E1s, against the 15-us kill
   line and tt-metal's ~5-us all-gather. The doorbell read and the signal's atomic add ~1 us to a hop. The per-byte

@@ -416,6 +416,25 @@ Ethernet coordinate), lower. The decomposition says which parts are real.
   wait. A probe of the exchange path's floor, not an API (only unit 0 waits). Gate
   `step291_mesh_gather::a_folded_chain_of_exchanges_keeps_its_order`; timed by `traced_exchange_decomposed`
   ("folded into one op a card"). **Kill for item 1's shape: over 10 us a gather.** Run pending.
+- [x] **(a)/(b) measured, `1795968174`** (unprofiled, both processes): the op alone **1.15 us**; the chain into
+  preallocated tensors **10.48 / 39.27 us** at 4 / 64 KiB of tiles, folded 10.40 / 39.24 (**(b)'s kill does not apply:
+  the op is not where the time is**); the E1 chain's period **2.88 / 7.47 us**. The rest (~7.6 / ~31.8 us an exchange,
+  growing ~0.5 us a KiB) was **the host reloading both senders' lists over the uncached BAR every replay** (~95 ns a
+  word; one 32-byte piece a tile), before either trace started: not Tensix work. Fixed 2026-11-29 (below); rerun
+  predicted at ~8.9 / ~13.6 us an exchange, the bench reporting the replay's issue and wait apart.
+- [x] **Persistent sender lists** (2026-11-29): `Mesh::replay` loads a sender's list only when it holds another
+  trace's (or an eager exchange's) transfers; a list holding one replay's transfers, loaded with its first entry at
+  the sender's next transfer (`queue::BASE`), lines up with every later replay. The sender is still settled (one
+  read). The data-parallel lane gets it by merging (MNIST: ~0.76 ms of its 2.83-ms step was this reload). Gate
+  `step291_mesh_gather::replays_reuse_each_senders_list_and_reload_only_on_a_change` (two traces of different
+  lengths and an eager exchange interleaved, each replay moving fresh values; a mutation that keeps any loaded list
+  fails it). Eager exchanges still load per exchange, word by word (a write-combining path into E1's customer L1
+  would cut that ~10x; not built: ttsim cannot vouch for it, and Z1's rings remove the per-exchange list).
+- [x] **The profile mode with a mesh** (`1795968219` failed on card 0, as did the data-parallel lane's profiled
+  exchange): the profile mode (and batching off) syncs each op and replay at once, so card 0 waited for card 1's
+  unissued half until the list's deadline. `Mesh` now issues both cards before either syncs (`Session::defer_sync`,
+  `finish_deferred`). Gate `an_exchange_between_unbatched_sessions_issues_both_halves_first` (batching off is the
+  same sync, and ttsim refuses the profile mode; fails with the deferral removed). Silicon: rerun `--profile`.
 - [x] (c) an E1 NoC #1 read's rate (`1795967599`): Tensix -> TX stage 1.835 us at 128 KiB (~71 GB/s), RX -> Tensix
   2.099 us (~62 GB/s); GDDR hop 1.65 / 2.26 us at 4 / 16 KiB (`1795967565`). A read is not the bound; the serial stages
   are.
