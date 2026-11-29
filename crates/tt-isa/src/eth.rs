@@ -859,7 +859,7 @@ pub mod mover {
         pub const WRITE_TXN_BASE: u8 = 2;
         pub const WRITE_TXNS: u32 = 8;
         pub const READ_TXN_BASE: u8 = 10;
-        pub const READ_TXNS: u32 = 4;
+        pub const READ_TXNS: u32 = 6;
         /// The largest slot: a quarter of the slots' room. A slot past one
         /// TT-link command (`TT_LINK_CHUNK`) goes as several, one a loop pass.
         pub const SLOT_MAX: u32 = 0x8000;

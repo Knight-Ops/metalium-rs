@@ -546,8 +546,11 @@ pending).**
   4, bit for bit, `freed` exact). `ring_push_throughput` runs each geometry at one credit a page and at half the ring
   a credit. **Predicted:** a page's push cost ~1 us -> ~0.3-0.4 us at 16 KiB in batches of 4 (~35 GB/s), 2,304 KiB
   152 -> ~65-75 us.
-- [ ] Stage 2', several producer NCs, only if batches fall short. Stage 3, pull: several pages' NoC #1 reads in flight
-  without waiting between requests. (the T7 write-ack before `CREDIT` is
+- [ ] Stage 2', several producer NCs, only if batches fall short.
+- [ ] **Stage 3, pull** (started): fills now run up to six pages ahead of the queue (`ring::READ_TXNS` 4 -> 6, read IDs
+  10-15), so more 16-KiB reads are in flight. The in-flight caps are not the bound (E1's are the maximum). What else
+  holds a pull (1.22 us a 16-KiB page through GDDR against 0.45 E1 to E1) waits on stage 1b's stamp-free numbers:
+  the per-page read issue (~0.3 us apart in the stamped meter) or NoC #1's GDDR reads (one port a channel). (the T7 write-ack before `CREDIT` is
   the producer's bound). Stage 3, pull: several pages' NoC #1 reads in flight without waiting between requests.
   Then the ring's per-replay reload, descriptor capacity, and `Mesh` on the ring, which must beat queue mode's 3.1 /
   7.7 us exchange before it becomes the default.
