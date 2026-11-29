@@ -466,3 +466,134 @@ fn the_mlp_trains_data_parallel_on_two_cards() {
         assert_ne!(tt, &host.losses[0], "the steps must have run on the cards");
     });
 }
+
+/// Every parameter's bits, read from the card: a parameter the traces update in place keeps
+/// its initial host copy, which `into_data` would return.
+fn weights_on_card(model: &Mlp<Autodiff<TtBackend>>) -> Vec<u32> {
+    let read = |t: Tensor<TtBackend, 2>| {
+        bits(
+            &t.into_primitive()
+                .tensor()
+                .download_device()
+                .to_vec::<f32>()
+                .unwrap(),
+        )
+    };
+    let mut v = Vec::new();
+    for l in [&model.l1, &model.l2] {
+        v.extend(read(l.weight.val().inner()));
+        v.extend(read(
+            l.bias.as_ref().unwrap().val().inner().unsqueeze_dim(0),
+        ));
+    }
+    v
+}
+
+/// [`train_dp`] as `tt_mnist::dp::TracedDp` (two traces a card): rank 0's losses and each
+/// replica's final weights.
+fn train_dp_traced(split: &Split, init: &Init, devices: &[TtDevice]) -> (Vec<f32>, Vec<Vec<u32>>) {
+    use burn::tensor::TensorPrimitive;
+    use burn_tt::InputPayload;
+    use tt_mnist::dp::TracedDp;
+    type Ad = Autodiff<TtBackend>;
+    let replicas = dp::replicate(Mlp::<Ad>::new(init, &devices[0]), devices);
+    let mut optims: Vec<_> = devices.iter().map(|_| SgdConfig::new().init()).collect();
+    let rows = |from: usize, r: usize| {
+        let at = from + r * SHARD;
+        (
+            split.images[at * PIXELS..(at + SHARD) * PIXELS].to_vec(),
+            split.labels[at..at + SHARD]
+                .iter()
+                .map(|&l| i32::from(l))
+                .collect::<Vec<i32>>(),
+        )
+    };
+    let inputs: Vec<Vec<burn_tt::TtTensor>> = devices
+        .iter()
+        .enumerate()
+        .map(|(r, d)| {
+            let (x, y) = rows(0, r);
+            let x = tt_mnist::trace::primitive_float(Tensor::<Ad, 2>::from_data(
+                TensorData::new(x, [SHARD, PIXELS]),
+                d,
+            ));
+            let y = tt_mnist::trace::primitive_int(Tensor::<Ad, 1, Int>::from_data(
+                TensorData::new(y, [SHARD]),
+                d,
+            ));
+            x.ensure_resident();
+            y.ensure_resident();
+            vec![x, y]
+        })
+        .collect();
+    let (traced, first) = TracedDp::capture(replicas, &mut optims, LR, &inputs, |m, ins| {
+        let x = Tensor::<Ad, 2>::from_inner(Tensor::from_primitive(TensorPrimitive::Float(
+            ins[0].clone(),
+        )));
+        let y = Tensor::<Ad, 1, Int>::from_inner(Tensor::from_primitive(ins[1].clone()));
+        CrossEntropyLossConfig::new()
+            .init(&x.device())
+            .forward(m.forward(x), y)
+    })
+    .unwrap_or_else(|e| panic!("capturing the data-parallel step: {e}"));
+    let mut losses = vec![first[0]];
+    let mut step = 0;
+    for _ in 0..EPOCHS {
+        for from in (0..SAMPLES).step_by(RANKS * SHARD) {
+            step += 1;
+            if step == 1 {
+                continue; // step 0, captured
+            }
+            let batches = (0..RANKS)
+                .map(|r| {
+                    let (x, y) = rows(from, r);
+                    vec![
+                        InputPayload::F32(x),
+                        InputPayload::Bits(y.into_iter().map(|v| v as u32).collect()),
+                    ]
+                })
+                .collect();
+            let t = traced
+                .step(batches)
+                .unwrap_or_else(|e| panic!("replaying data-parallel step {step}: {e}"));
+            losses.push(t.losses[0]);
+        }
+    }
+    (
+        losses,
+        traced.replicas.iter().map(weights_on_card).collect(),
+    )
+}
+
+/// Phase 3 at model scale: the traced data-parallel run (two traces a card, the host-staged
+/// all-reduce between them) is the eager one bit for bit: every step's loss, and both
+/// replicas' final weights. `step292_dp_traced` is the same claim on one layer on the simulator.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload on two cards, silicon tier: cargo xtask silicon --release --device all --filter step291_dp_mnist"
+)]
+fn the_traced_data_parallel_run_is_the_eager_one() {
+    let split = mnist::load(true);
+    let init = init();
+    with_devices(Config::default(), RANKS, |devices: &[TtDevice]| {
+        let eager = train_dp::<Autodiff<TtBackend>, _>(&split, &init, devices, &TtReducer, false);
+        let t0 = std::time::Instant::now();
+        let (losses, weights) = train_dp_traced(&split, &init, devices);
+        println!(
+            "MEASURE traced data-parallel reduced run, {} steps incl. the capture: {:.2?}",
+            losses.len(),
+            t0.elapsed()
+        );
+        assert_eq!(
+            bits(&losses),
+            bits(&eager.losses[0]),
+            "rank 0's losses, traced against eager"
+        );
+        assert_eq!(weights[0], weights[1], "the traced replicas diverged");
+        assert_eq!(
+            weights[0], eager.weights[0],
+            "weights, traced against eager"
+        );
+    });
+}

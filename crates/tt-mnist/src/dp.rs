@@ -201,3 +201,254 @@ where
         .collect();
     (replicas, losses)
 }
+
+/// Every float parameter's gradient in `grads`, in `model`'s visiting order, as the card's
+/// tensors. A parameter with no gradient panics: a data-parallel step reduces them all.
+fn grads_in_order<B: AutodiffBackend<InnerBackend = TtBackend>, M: AutodiffModule<B>>(
+    model: &M,
+    mut grads: GradientsParams,
+) -> Vec<burn_tt::TtTensor> {
+    struct Take<'a>(&'a mut GradientsParams, Vec<burn_tt::TtTensor>);
+    impl<B: AutodiffBackend<InnerBackend = TtBackend>> ModuleVisitor<B> for Take<'_> {
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
+            let g = self
+                .0
+                .remove::<TtBackend, D>(param.id)
+                .unwrap_or_else(|| panic!("no gradient for parameter {}", param.id));
+            self.1.push(g.into_primitive().tensor());
+        }
+    }
+    let mut take = Take(&mut grads, Vec::new());
+    model.visit(&mut take);
+    take.1
+}
+
+/// `grads` (one a parameter, in `model`'s visiting order) as a `GradientsParams`.
+fn grads_from_order<B: AutodiffBackend<InnerBackend = TtBackend>, M: AutodiffModule<B>>(
+    model: &M,
+    grads: Vec<burn_tt::TtTensor>,
+) -> GradientsParams {
+    struct Give<I>(I, GradientsParams);
+    impl<B: AutodiffBackend<InnerBackend = TtBackend>, I: Iterator<Item = burn_tt::TtTensor>>
+        ModuleVisitor<B> for Give<I>
+    {
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
+            let g = self.0.next().expect("a gradient a parameter");
+            self.1.register::<TtBackend, D>(
+                param.id,
+                Tensor::from_primitive(TensorPrimitive::Float(g)),
+            );
+        }
+    }
+    let mut give = Give(grads.into_iter(), GradientsParams::new());
+    model.visit(&mut give);
+    give.1
+}
+
+/// What one traced data-parallel step took, wall clock on the host.
+#[derive(Clone, Debug, Default)]
+pub struct DpStepTiming {
+    /// Each rank's loss.
+    pub losses: Vec<f32>,
+    /// The forward and backward replays on every card at once, their batches written and
+    /// their losses and gradients read back (the all-gather's first half).
+    pub backward: std::time::Duration,
+    /// The update replays on every card at once, the peers' gradients written into them (the
+    /// all-gather's second half), the fold and the optimizer step.
+    pub update: std::time::Duration,
+}
+
+/// A data-parallel training step as two traces a card (`docs/plans/data-parallel-training.md`,
+/// Phase 3): **A**, the forward and backward pass, whose outputs are the loss and every
+/// parameter's gradient (in the module's visiting order); and **B**, which folds every rank's
+/// gradient in rank order ([`burn_tt::distributed::fold`]: the eager all-reduce's own ops), then
+/// runs the optimizer and writes the parameters in place. B's inputs are the peers' gradients; it
+/// reads its own card's where A left them. A step replays A on every card at once, reads back
+/// the gradients, writes each card's peers' into its B and replays B on every card at once:
+/// the host-staged all-reduce, with no op built on the host.
+///
+/// The replicas' parameters are written in place by B's replays: `replicas` holds the trained
+/// models throughout.
+pub struct TracedDp<M> {
+    a: Vec<burn_tt::TracedInference>,
+    b: Vec<burn_tt::TracedInference>,
+    grads: usize,
+    /// One model a rank, its parameters the traces' state.
+    pub replicas: Vec<M>,
+}
+
+type Ad = burn::backend::Autodiff<TtBackend>;
+
+impl<M: AutodiffModule<Ad>> TracedDp<M> {
+    /// Capture both traces on every rank, which runs step 0. `inputs[r]` are rank `r`'s batch
+    /// tensors on its card (each owning its buffer: every later step writes it), and
+    /// `loss(model, inputs)` builds that rank's loss from them. Returns step 0's loss a rank.
+    pub fn capture<O: Optimizer<M, Ad>>(
+        replicas: Vec<M>,
+        optims: &mut [O],
+        lr: f64,
+        inputs: &[Vec<burn_tt::TtTensor>],
+        loss: impl Fn(&M, &[burn_tt::TtTensor]) -> Tensor<Ad, 1>,
+    ) -> Result<(Self, Vec<f32>), burn_tt::TtError> {
+        use burn::tensor::ops::FloatTensorOps;
+        use burn::tensor::TensorData;
+        use burn_tt::distributed::fold;
+        use burn_tt::{OutputPayload, TracedInference, TtError};
+        let n = replicas.len();
+        if inputs.len() != n || optims.len() != n {
+            return Err(TtError::Device(format!(
+                "{n} replicas, {} batches and {} optimizers: one of each a rank",
+                inputs.len(),
+                optims.len()
+            )));
+        }
+        for m in &replicas {
+            crate::trace::ensure_resident(m);
+        }
+        let mut a = Vec::with_capacity(n);
+        let mut first: Vec<Vec<OutputPayload>> = Vec::with_capacity(n);
+        for (m, ins) in replicas.iter().zip(inputs) {
+            let refs: Vec<&burn_tt::TtTensor> = ins.iter().collect();
+            let (t, outs) = TracedInference::capture_training(&refs, || {
+                let l = loss(m, ins);
+                let grads = GradientsParams::from_grads(l.backward(), m);
+                let mut outs = vec![crate::trace::primitive_float(l)];
+                outs.extend(grads_in_order(m, grads));
+                (outs, Vec::new())
+            })?;
+            a.push(t);
+            first.push(outs);
+        }
+        let grads = first[0].len() - 1;
+        let losses = first
+            .iter()
+            .map(|o| {
+                o[0].as_f32()
+                    .and_then(|v| v.first().copied())
+                    .unwrap_or(f32::NAN)
+            })
+            .collect();
+        let mut b = Vec::with_capacity(n);
+        for (r, (m, o)) in replicas.iter().zip(optims.iter_mut()).enumerate() {
+            let device =
+                &<TtBackend as FloatTensorOps<TtBackend>>::float_device(&a[r].output_tensor(0)?);
+            let own: Vec<burn_tt::TtTensor> = (0..grads)
+                .map(|p| a[r].output_tensor(1 + p))
+                .collect::<Result<_, _>>()?;
+            // Rank `q`'s gradient `p` for every `q != r`, on this card: B's inputs, in that order.
+            let mut peers = Vec::with_capacity((n - 1) * grads);
+            for (q, out) in first.iter().enumerate().filter(|(q, _)| *q != r) {
+                for (p, g) in own.iter().enumerate() {
+                    let values = out[1 + p].as_f32().ok_or_else(|| {
+                        TtError::Device(format!("rank {q}'s gradient {p} is not F32"))
+                    })?;
+                    let t = <TtBackend as FloatTensorOps<TtBackend>>::float_from_data(
+                        TensorData::new(values.to_vec(), burn::tensor::TensorMetadata::shape(g)),
+                        device,
+                    );
+                    t.ensure_resident();
+                    peers.push(t);
+                }
+            }
+            let refs: Vec<&burn_tt::TtTensor> = peers.iter().collect();
+            let (t, _) = TracedInference::capture_training(&refs, || {
+                let reduced = (0..grads)
+                    .map(|p| {
+                        let parts = (0..n)
+                            .map(|q| match q.cmp(&r) {
+                                core::cmp::Ordering::Equal => own[p].clone(),
+                                core::cmp::Ordering::Less => peers[q * grads + p].clone(),
+                                core::cmp::Ordering::Greater => peers[(q - 1) * grads + p].clone(),
+                            })
+                            .collect();
+                        fold(parts, ReduceOp::Mean)
+                    })
+                    .collect();
+                let next = o.step(lr, m.clone(), grads_from_order(m, reduced));
+                (
+                    Vec::new(),
+                    crate::trace::collect_parameter_updates(m, &next),
+                )
+            })?;
+            b.push(t);
+        }
+        Ok((
+            TracedDp {
+                a,
+                b,
+                grads,
+                replicas,
+            },
+            losses,
+        ))
+    }
+
+    /// One step: rank `r`'s batch is `batches[r]` (one payload a trace input, as captured).
+    pub fn step(
+        &self,
+        batches: Vec<Vec<burn_tt::InputPayload>>,
+    ) -> Result<DpStepTiming, burn_tt::TtError> {
+        use burn_tt::{InputPayload, TtError};
+        let n = self.a.len();
+        if batches.len() != n {
+            return Err(TtError::Device(format!(
+                "{n} ranks, {} batches",
+                batches.len()
+            )));
+        }
+        let t0 = std::time::Instant::now();
+        let runs: Vec<burn_tt::GenericTraceRun> = std::thread::scope(|s| {
+            let handles: Vec<_> = self
+                .a
+                .iter()
+                .zip(batches)
+                .map(|(t, b)| s.spawn(move || t.run_timed(b)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("a rank's backward replay panicked"))
+                .collect::<Result<_, _>>()
+        })?;
+        let backward = t0.elapsed();
+        let f32s = |q: usize, i: usize| {
+            runs[q].outputs[i]
+                .as_f32()
+                .ok_or_else(|| TtError::Device(format!("rank {q}'s output {i} is not F32")))
+        };
+        let losses = (0..n)
+            .map(|q| f32s(q, 0).map(|v| v.first().copied().unwrap_or(f32::NAN)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut writes = Vec::with_capacity(n);
+        for r in 0..n {
+            let mut ins = Vec::with_capacity((n - 1) * self.grads);
+            for q in (0..n).filter(|&q| q != r) {
+                for p in 0..self.grads {
+                    ins.push(InputPayload::F32(f32s(q, 1 + p)?.to_vec()));
+                }
+            }
+            writes.push(ins);
+        }
+        let t1 = std::time::Instant::now();
+        std::thread::scope(|s| {
+            let handles: Vec<_> = self
+                .b
+                .iter()
+                .zip(writes)
+                .map(|(t, w)| s.spawn(move || t.run_timed(w)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .expect("a rank's update replay panicked")
+                        .map(|_| ())
+                })
+                .collect::<Result<Vec<()>, _>>()
+        })?;
+        Ok(DpStepTiming {
+            losses,
+            backward,
+            update: t1.elapsed(),
+        })
+    }
+}

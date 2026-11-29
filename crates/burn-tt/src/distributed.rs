@@ -76,7 +76,7 @@ impl Transport for HostStaged {
         let hosts: Vec<HostBuffer> = std::thread::scope(|s| {
             let pending: Vec<_> = parts
                 .iter()
-                .map(|p| s.spawn(move || p.try_host().cloned()))
+                .map(|p| s.spawn(move || current_host(p)))
                 .collect();
             pending
                 .into_iter()
@@ -105,6 +105,17 @@ impl Transport for HostStaged {
                     .collect()
             })
             .collect())
+    }
+}
+
+/// `p`'s data as it is now. A host copy kept from before its buffer was written in place (a
+/// trace's output, a parameter a replay updated) is stale, so such a tensor is read from the card.
+fn current_host(p: &TtTensor) -> Result<HostBuffer, TtError> {
+    match p.dram() {
+        Some(d) if crate::server::is_written_in_place(d.buffer.root().id) => {
+            Ok(HostBuffer::from_data(p.download_device()))
+        }
+        _ => p.try_host().cloned(),
     }
 }
 
@@ -154,24 +165,31 @@ pub fn all_reduce_with(
             transport.name()
         )));
     }
-    let scale = 1.0f32 / n as f32;
-    Ok(gathered
-        .into_iter()
-        .map(|row| {
-            let mut row = row.into_iter();
-            let mut acc = row.next().expect("n > 1 parts");
-            for p in row {
-                acc = <TtBackend as FloatTensorOps<TtBackend>>::float_add(acc, p);
-            }
-            match op {
-                ReduceOp::Sum => acc,
-                ReduceOp::Mean => <TtBackend as FloatTensorOps<TtBackend>>::float_mul_scalar(
-                    acc,
-                    Scalar::Float(f64::from(scale)),
-                ),
-            }
-        })
-        .collect())
+    Ok(gathered.into_iter().map(|row| fold(row, op)).collect())
+}
+
+/// The contract's arithmetic on one card: `parts` (rank order, all on one device, at least one)
+/// added left to right with `float_add`, then for [`ReduceOp::Mean`] multiplied by `fl(1/n)`.
+/// What [`all_reduce_with`] computes on each card after its all-gather, and what a traced step
+/// captures to compute the same bits (`tt_mnist::dp::TracedDp`).
+///
+/// # Panics
+///
+/// With no parts.
+pub fn fold(parts: Vec<TtTensor>, op: ReduceOp) -> TtTensor {
+    let n = parts.len();
+    let mut parts = parts.into_iter();
+    let mut acc = parts.next().expect("a fold of at least one part");
+    for p in parts {
+        acc = <TtBackend as FloatTensorOps<TtBackend>>::float_add(acc, p);
+    }
+    match op {
+        ReduceOp::Mean if n > 1 => <TtBackend as FloatTensorOps<TtBackend>>::float_mul_scalar(
+            acc,
+            Scalar::Float(f64::from(1.0f32 / n as f32)),
+        ),
+        _ => acc,
+    }
 }
 
 fn check(parts: &[TtTensor]) -> Result<(), TtError> {

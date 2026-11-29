@@ -241,6 +241,9 @@ pub struct TracedInference {
 enum Pass {
     /// A plain capture (`Session::begin_trace`).
     Plain,
+    /// A plain capture of a training step's part ([`TracedInference::capture_training`]):
+    /// nothing derived from a buffer is kept, since the replays write the parameters.
+    Training,
     /// A plain capture that plans the next (`Session::begin_trace_plan_pass`).
     Planning,
     /// One that applies that plan, kept under the key if it holds
@@ -272,6 +275,19 @@ impl TracedInference {
         f: impl FnOnce() -> (Vec<TtTensor>, Vec<(TtTensor, TtTensor)>),
     ) -> Result<(Self, Vec<server::OutputPayload>), TtError> {
         Self::capture_donating(inputs, &[], f)
+    }
+
+    /// [`TracedInference::capture_with_state`] of part of a training step whose replays write
+    /// the parameters in place, here or in another trace (a data-parallel step's backward pass
+    /// and, after the all-reduce, its update): captured as [`TracedTrainingStep`] captures, so no
+    /// copy derived from a parameter (a kept transpose, a convolution's relaid weights) is kept
+    /// and read stale by a later replay.
+    pub fn capture_training(
+        inputs: &[&TtTensor],
+        f: impl FnOnce() -> (Vec<TtTensor>, Vec<(TtTensor, TtTensor)>),
+    ) -> Result<(Self, Vec<server::OutputPayload>), TtError> {
+        Self::capture_pass(inputs, &[], f, Pass::Training)
+            .map(|c| c.expect("a training capture always begins"))
     }
 
     /// [`TracedInference::capture_with_state`] of a step whose state is named before it runs:
@@ -447,9 +463,9 @@ impl TracedInference {
                 }
             }
             Pass::Planning => server::run(device, |e, _| e.begin_trace_plan_pass())?,
-            Pass::Plain => server::run(device, |e, _| e.begin_trace())?,
+            Pass::Plain | Pass::Training => server::run(device, |e, _| e.begin_trace())?,
         }
-        let mut guard = Capturing::new(device, false);
+        let mut guard = Capturing::new(device, pass == Pass::Training);
         // A graph is captured under one contract (ADR 0006): `f` may not switch to another.
         let contract = crate::numerics::Capture::open(numerics);
         let (outs, updates) = f();

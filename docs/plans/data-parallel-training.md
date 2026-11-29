@@ -191,10 +191,22 @@ can already pay. The ring is the performance path.
       `--no-run`; **not run** (needs cards).
 
 ### Phase 3: traced DP steps
-- [ ] Two traces a card: A = forward + backward, the loss and gradients its outputs (downloaded:
-      the all-gather's first half); B = the fold and the optimizer, the peer gradients its inputs
-      (written: the second half), the own gradients read where A left them, parameters written in
-      place. Host per step: replay A on both cards (two threads), replay B with the peers' parts.
+- [x] Two traces a card (`tt_mnist::dp::TracedDp`): A = forward + backward, the loss and gradients its
+      outputs (downloaded: the all-gather's first half); B = the fold (`burn_tt::distributed::fold`,
+      the eager all-reduce's own ops) and the optimizer, the peer gradients its inputs (written: the
+      second half), the own gradients read where A left them, parameters written in place. Host per
+      step: replay A on every card at once (a thread a card), then B likewise. Both are captured with
+      `TracedInference::capture_training` (new): no transpose or relayout derived from a parameter is
+      kept, since B's replays write the parameters A reads.
+- [x] Gate `step292_dp_traced` (ttsim `bh_x2`, one `Linear`, three steps: a mechanism gate): every
+      step's loss on both ranks and both replicas' final weights equal the eager data-parallel run
+      bit for bit; negative control, rank 0 alone ends elsewhere. **Passes** (2026-11-29).
+- [x] `tt-mnist --data-parallel 0,1` traced by default (`--eager` opts out), and
+      `step291_dp_mnist::the_traced_data_parallel_run_is_the_eager_one` (silicon only). **Not run.**
+- Found: a parameter a trace updates in place keeps its initial host copy, so `into_data` on it
+  returns the initial weights (`TtTensor::download_device` reads the card). Gates read trained
+  traced weights from the card; the host-staged all-gather reads a buffer written in place from the
+  card too.
 - [ ] With the Ethernet primitive: one trace a card, send/wait entries between A's end and B's fold.
 
 ### Phase 4: the transformer, then LLM fine-tuning (plan)
