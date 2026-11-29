@@ -316,7 +316,14 @@ fn send_vectored(me: Nic, seq: u32, t: &Transfer) {
         let at = queue::PIECES + u64::from(first + i) * queue::PIECE_BYTES;
         let (src, off, len, dst) = piece(at);
         check_piece(off, len, data, src.2, dst.2);
-        noc_issue(me, src, mover::TX_STAGE + u64::from(off), len, true, &mut in_flight);
+        noc_issue(
+            me,
+            src,
+            mover::TX_STAGE + u64::from(off),
+            len,
+            true,
+            &mut in_flight,
+        );
         let to = mover::TX_STAGE + u64::from(data) + u64::from(i) * queue::PIECE_BYTES;
         for w in 0..queue::PIECE_BYTES / 4 {
             wr(to + w * 4, rd(at + w * 4));
@@ -327,7 +334,16 @@ fn send_vectored(me: Nic, seq: u32, t: &Transfer) {
     let total = data + n * queue::PIECE_BYTES as u32;
     tt_link(mover::TX_STAGE, mover::RX_LAND, total);
     trace(event::DATA_SENT, seq);
-    let record = [seq, total, queue::VECTORED, n, data, t.signal.0, t.signal.1, seq];
+    let record = [
+        seq,
+        total,
+        queue::VECTORED,
+        n,
+        data,
+        t.signal.0,
+        t.signal.1,
+        seq,
+    ];
     finish_send(seq, &record);
 }
 
@@ -343,7 +359,14 @@ fn receive_vectored(me: Nic, seq: u32, total: u32) {
         let at = mover::RX_LAND + u64::from(data) + u64::from(i) * queue::PIECE_BYTES;
         let (src, off, len, dst) = piece(at);
         check_piece(off, len, data, src.2, dst.2);
-        noc_issue(me, dst, mover::RX_LAND + u64::from(off), len, false, &mut in_flight);
+        noc_issue(
+            me,
+            dst,
+            mover::RX_LAND + u64::from(off),
+            len,
+            false,
+            &mut in_flight,
+        );
     }
     drain(me);
     trace(event::NOC_OUT_DONE, seq);
@@ -368,7 +391,9 @@ fn send(me: Nic, seq: u32, t: &Transfer) {
     }
     tt_link(mover::TX_STAGE, mover::RX_LAND, len);
     trace(event::DATA_SENT, seq);
-    let record = [seq, len, t.dst.0, t.dst.1, t.dst.2, t.signal.0, t.signal.1, seq];
+    let record = [
+        seq, len, t.dst.0, t.dst.1, t.dst.2, t.signal.0, t.signal.1, seq,
+    ];
     finish_send(seq, &record);
 }
 
@@ -589,15 +614,36 @@ fn geometry() -> Geometry {
     Geometry { depth, slot }
 }
 
-/// An entry's words: first piece, pieces, len, signal word, signal address.
-fn ring_entry(table: u64, len: u32, base: u32, page: u32) -> (u32, [u32; 5]) {
-    if len > ring::MAX_ENTRIES {
+/// Whether `[at, at + n * size)` lies in the descriptors' region.
+fn in_descriptors(at: u32, n: u32, size: u64) -> bool {
+    let (at, end) = (u64::from(at), u64::from(at) + u64::from(n) * size);
+    at % 16 == 0 && at >= ring::DESCRIPTORS.start && end <= ring::DESCRIPTORS.end
+}
+
+/// An entry's words: first piece, pieces, len, signal word, signal address,
+/// the entry at `table` (`TX_ENTRY_AT` or `RX_ENTRY_AT`) for `page`. Its
+/// pieces are checked against `pieces_n` here, so a caller's loop over them
+/// stays in the region.
+fn ring_entry(table: u32, len: u32, base: u32, page: u32, pieces_n: u32) -> (u32, [u32; 5]) {
+    if len > ring::MAX_ENTRIES || !in_descriptors(table, len, ring::ENTRY_BYTES) {
         fail(mover::error::RING);
     }
     let i = page.wrapping_sub(base) % len;
-    let at = table + u64::from(i) * ring::ENTRY_BYTES;
+    let at = u64::from(table) + u64::from(i) * ring::ENTRY_BYTES;
     let w = [rd(at), rd(at + 4), rd(at + 8), rd(at + 12), rd(at + 16)];
+    if w[1] > ring::MAX_PAGE_PIECES || w[0].checked_add(w[1]).is_none_or(|e| e > pieces_n) {
+        fail(mover::error::RING);
+    }
     (i, w)
+}
+
+/// A side's pieces table, checked whole.
+fn piece_table(at: u64, n: u64) -> u64 {
+    let (a, k) = (rd(at), rd(n));
+    if !in_descriptors(a, k, ring::PIECE_BYTES) {
+        fail(mover::error::RING);
+    }
+    u64::from(a)
 }
 
 /// A page's or a piece's bytes in its slot: nonzero whole 16-byte units.
@@ -614,6 +660,8 @@ struct Tx {
     sent: u32,
     acked: u32,
     record: bool,
+    /// Bytes of page `sent` already on the queue.
+    off: u32,
 }
 
 /// The receiver's state: records seen, pages landed (their data in L1),
@@ -675,16 +723,20 @@ fn tx_fill(me: Nic, g: Geometry, t: &mut Tx) {
     if !reached(ring_ready(me), f.wrapping_add(1)) {
         return;
     }
-    let (_, e) = ring_entry(ring::TX_ENTRIES, len, rd(ring::TX_BASE), f);
+    let (_, e) = ring_entry(
+        rd(ring::TX_ENTRY_AT),
+        len,
+        rd(ring::TX_BASE),
+        f,
+        rd(ring::TX_PIECE_N),
+    );
     check_in_slot(0, e[2], g.slot);
     trace(event::SEND_PICKUP, f.wrapping_add(1));
     let slot = slot_of(ring::TX_SLOTS, g, f);
     let id = txn(u32::from(ring::READ_TXN_BASE) + f % ring::READ_TXNS);
-    if e[1] > ring::MAX_PAGE_PIECES || e[0].checked_add(e[1]).is_none_or(|end| end > ring::MAX_PIECES) {
-        fail(mover::error::RING);
-    }
+    let table = piece_table(ring::TX_PIECE_AT, ring::TX_PIECE_N);
     for p in 0..e[1] {
-        let at = ring::TX_PIECES + u64::from(e[0] + p) * ring::PIECE_BYTES;
+        let at = table + u64::from(e[0] + p) * ring::PIECE_BYTES;
         let (xy, addr, off, plen) = (rd(at), rd(at + 4), rd(at + 8), rd(at + 12));
         check_in_slot(off, plen, e[2]);
         if addr % 16 != 0 {
@@ -715,8 +767,22 @@ fn tx_fill(me: Nic, g: Geometry, t: &mut Tx) {
 fn tx_send(me: Nic, g: Geometry, t: &mut Tx) -> bool {
     let s = t.sent;
     if t.record {
-        let at = slot_of(ring::TX_RECORDS, Geometry { depth: g.depth, slot: ring::RECORD_BYTES as u32 }, s);
-        let to = slot_of(ring::RX_RECORDS, Geometry { depth: g.depth, slot: ring::RECORD_BYTES as u32 }, s);
+        let at = slot_of(
+            ring::TX_RECORDS,
+            Geometry {
+                depth: g.depth,
+                slot: ring::RECORD_BYTES as u32,
+            },
+            s,
+        );
+        let to = slot_of(
+            ring::RX_RECORDS,
+            Geometry {
+                depth: g.depth,
+                slot: ring::RECORD_BYTES as u32,
+            },
+            s,
+        );
         txq_send(at, to, ring::RECORD_BYTES as u32);
         t.record = false;
         t.sent = s.wrapping_add(1);
@@ -730,19 +796,47 @@ fn tx_send(me: Nic, g: Geometry, t: &mut Tx) -> bool {
     }
     // A pushed page's slot is the producer's to fill (its own wait on its
     // `freed` word); a pulled page's reads must have landed.
-    let id = txn(u32::from(ring::READ_TXN_BASE) + s % ring::READ_TXNS);
-    if noc::outstanding(me.niu, id) != 0 {
-        return false;
+    if t.off == 0 {
+        let id = txn(u32::from(ring::READ_TXN_BASE) + s % ring::READ_TXNS);
+        if noc::outstanding(me.niu, id) != 0 {
+            return false;
+        }
     }
-    let (i, e) = ring_entry(ring::TX_ENTRIES, len, rd(ring::TX_BASE), s);
+    let (i, e) = ring_entry(
+        rd(ring::TX_ENTRY_AT),
+        len,
+        rd(ring::TX_BASE),
+        s,
+        rd(ring::TX_PIECE_N),
+    );
     check_in_slot(0, e[2], g.slot);
-    trace(event::NOC_IN_DONE, s.wrapping_add(1));
+    if t.off == 0 {
+        trace(event::NOC_IN_DONE, s.wrapping_add(1));
+    }
+    // A slot over one TT-link command goes as several, one a pass.
     let rx = slot_of(ring::RX_SLOTS, g, s);
-    txq_send(slot_of(ring::TX_SLOTS, g, s), rx, e[2]);
+    let n = (e[2] - t.off).min(mover::TT_LINK_CHUNK);
+    txq_send(
+        slot_of(ring::TX_SLOTS, g, s) + u64::from(t.off),
+        rx + u64::from(t.off),
+        n,
+    );
+    t.off += n;
+    if t.off < e[2] {
+        return true;
+    }
+    t.off = 0;
     trace(event::DATA_SENT, s.wrapping_add(1));
     // The slot's record stage: its last record (page s - depth) arrived, as
     // the slot's acknowledgement says.
-    let at = slot_of(ring::TX_RECORDS, Geometry { depth: g.depth, slot: ring::RECORD_BYTES as u32 }, s);
+    let at = slot_of(
+        ring::TX_RECORDS,
+        Geometry {
+            depth: g.depth,
+            slot: ring::RECORD_BYTES as u32,
+        },
+        s,
+    );
     let seq = s.wrapping_add(1);
     for (k, v) in [seq, e[2], i, rx as u32, 0, 0, 0, seq].iter().enumerate() {
         wr(at + k as u64 * 4, *v);
@@ -760,7 +854,10 @@ fn rx_step(me: Nic, g: Geometry, r: &mut Rx) {
     if len == 0 {
         return;
     }
-    let rec = Geometry { depth: g.depth, slot: ring::RECORD_BYTES as u32 };
+    let rec = Geometry {
+        depth: g.depth,
+        slot: ring::RECORD_BYTES as u32,
+    };
     loop {
         let at = slot_of(ring::RX_RECORDS, rec, r.seen);
         let (w0, w7) = (rd(at), rd(at + 28));
@@ -773,7 +870,13 @@ fn rx_step(me: Nic, g: Geometry, r: &mut Rx) {
             }
             break;
         }
-        let (i, _) = ring_entry(ring::RX_ENTRIES, len, rd(ring::RX_BASE), r.seen);
+        let (i, _) = ring_entry(
+            rd(ring::RX_ENTRY_AT),
+            len,
+            rd(ring::RX_BASE),
+            r.seen,
+            rd(ring::RX_PIECE_N),
+        );
         if rd(at + 8) != i || u64::from(rd(at + 12)) != slot_of(ring::RX_SLOTS, g, r.seen) {
             fail(mover::error::RING_ORDER);
         }
@@ -793,14 +896,18 @@ fn rx_step(me: Nic, g: Geometry, r: &mut Rx) {
         }
     }
     while r.issued != r.landed && r.issued.wrapping_sub(r.done) < ring::MAX_DEPTH {
-        let (_, e) = ring_entry(ring::RX_ENTRIES, len, rd(ring::RX_BASE), r.issued);
+        let (_, e) = ring_entry(
+            rd(ring::RX_ENTRY_AT),
+            len,
+            rd(ring::RX_BASE),
+            r.issued,
+            rd(ring::RX_PIECE_N),
+        );
         let slot = slot_of(ring::RX_SLOTS, g, r.issued);
         let id = txn(u32::from(ring::WRITE_TXN_BASE) + r.issued % ring::MAX_DEPTH);
-        if e[1] > ring::MAX_PAGE_PIECES || e[0].checked_add(e[1]).is_none_or(|end| end > ring::MAX_PIECES) {
-            fail(mover::error::RING);
-        }
+        let table = piece_table(ring::RX_PIECE_AT, ring::RX_PIECE_N);
         for p in 0..e[1] {
-            let at = ring::RX_PIECES + u64::from(e[0] + p) * ring::PIECE_BYTES;
+            let at = table + u64::from(e[0] + p) * ring::PIECE_BYTES;
             let (off, plen, xy, addr) = (rd(at), rd(at + 4), rd(at + 8), rd(at + 12));
             check_in_slot(off, plen, g.slot);
             if addr % 16 != 0 {
@@ -829,7 +936,13 @@ fn rx_step(me: Nic, g: Geometry, r: &mut Rx) {
         if noc::outstanding(me.niu, id) != 0 {
             break;
         }
-        let (_, e) = ring_entry(ring::RX_ENTRIES, len, rd(ring::RX_BASE), r.done);
+        let (_, e) = ring_entry(
+            rd(ring::RX_ENTRY_AT),
+            len,
+            rd(ring::RX_BASE),
+            r.done,
+            rd(ring::RX_PIECE_N),
+        );
         r.done = r.done.wrapping_add(1);
         trace(event::NOC_OUT_DONE, r.done);
         // After its writes (and every earlier page's) are acknowledged.
@@ -865,6 +978,7 @@ fn ring_main(me: Nic) -> ! {
         sent: rd(ring::TX_SENT),
         acked: rd(ring::TX_ACKED),
         record: false,
+        off: 0,
     };
     let done = rd(ring::RX_DONE);
     let mut r = Rx {

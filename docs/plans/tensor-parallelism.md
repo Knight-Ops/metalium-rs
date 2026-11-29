@@ -459,10 +459,12 @@ Ethernet coordinate), lower. The decomposition says which parts are real.
 
 **Z1 of [zero-copy.md](../proposals/zero-copy.md): the slotted ring in E1 (2026-11-29, built and gated on ttsim; silicon
 pending).**
-- [x] `tt_isa::eth::mover::ring`: `depth` (1-8) slots of up to 16 KiB each way (TX `0x20000`, RX `0x40000`, 128 KiB
-  each), per-slot 32-byte records, one acknowledgement count, the doorbell `READY` (the one word a Tensix may credit),
-  descriptors (256 entries, 1,280 pieces each side, 64 a page) where queue mode's list was; error codes `RING_ORDER`,
-  `RING`. The modes do not mix in one start (`ring::MODE`).
+- [x] `tt_isa::eth::mover::ring`: `depth` (1-8) slots of up to 32 KiB each way (TX `0x20000`, RX `0x40000`, 128 KiB
+  each; a slot past one 16-KiB TT-link command goes as several, one a loop pass), per-slot 32-byte records, one
+  acknowledgement count, the doorbell `READY` (the one word a Tensix may credit), descriptors placed by the host in
+  one 48-KiB region where queue mode's list was (the TX side from its start, the RX side down from its end, refused
+  where they would meet; 64 pieces and 128 NoC requests a page); error codes `RING_ORDER`, `RING`. The modes do not
+  mix in one start (`ring::MODE`).
 - [x] **Sender** (`eth_e1` `tx_fill` / `tx_send`): page `k` begins once `READY` reaches `k + 1` and its slot is free (the
   partner's count past `k - depth`); a pulled page's pieces are read over NoC #1 under read ID `10 + k % 4` (up to four
   fills in flight) while earlier pages are on the wire; a pushed page's slot is the producer's (`channel::Ring::eth`,
@@ -491,8 +493,13 @@ pending).**
   64 KiB (today 2.88 / 7.47: the next page no longer waits for the last one's 1.6-us ack), **2.25 MB in ~55-70 us**
   (today ~0.26 ms through GDDR pieces). **Kill:** a slope under 30 GB/s at 64-128 KiB, a 4-KiB page over today's 1.48-us
   hop, a gather over 6 us once `Mesh` runs on it, or the data-parallel step under 3% better.
-- [ ] `Mesh` on the ring (its public API unchanged): the exchange's pieces as pulled pages, its lists loaded once a
-  trace (already so for queue mode, `aef418b`), the doorbell pushed by NC once the exchange op credits from NC.
+- [x] **`Mesh` on the ring** (2026-11-29; public API unchanged, `new_on` now refuses NoC #0): an exchange's tile-slot
+  ranges (merged per channel, as before) as pulled pages of up to 32 KiB (`mesh::RING`: depth 4 x 32 KiB, so a
+  96-exchange `[1, 2048]` trace's 768 pages fit the tables), the last page signalling `ARRIVED` once; each card's op
+  rings its sender by its pages and waits for one signal; settles are ring waits; lists loaded once a trace. Gate
+  `step291_mesh_gather` 11 of 11 on the ring; a mutation dropping one page's write-out fails all four positive tests
+  run. The doorbell is still the Tensix `BELL` word E1 reads (the exchange op runs on B, whose credits go out on NoC
+  #0; pushing it into `READY` needs the op's credit on NC: Z2).
 
 **The levers, in the review's order** (after the hang; [review §5 "Speed gaps"](../learnings/tt-metal-ethernet-review.md)).
 S1 and S3 are not built until [zero-copy.md](../proposals/zero-copy.md) lands (owner, 2026-11-29): one general

@@ -805,6 +805,15 @@ pub mod mover {
         pub const ACK_STAGE: u64 = M + 0x2D0;
         /// Nonzero: ring mode. Read once at start.
         pub const MODE: u64 = M + 0x2E0;
+        /// Where the host placed each side's tables in [`DESCRIPTORS`] (the
+        /// TX side from its start, the RX side down from its end), and each
+        /// side's pieces: read with the entries, bounds-checked by E1.
+        pub const TX_ENTRY_AT: u64 = M + 0x2E4;
+        pub const TX_PIECE_AT: u64 = M + 0x2E8;
+        pub const TX_PIECE_N: u64 = M + 0x2EC;
+        pub const RX_ENTRY_AT: u64 = M + 0x2F0;
+        pub const RX_PIECE_AT: u64 = M + 0x2F4;
+        pub const RX_PIECE_N: u64 = M + 0x2F8;
         /// Each slot's outgoing record, [`MAX_DEPTH`] of [`RECORD_BYTES`],
         /// rewritten only once the slot is free (the record arrived).
         pub const TX_RECORDS: u64 = M + 0x400;
@@ -821,27 +830,30 @@ pub mod mover {
         pub const WRITE_TXN_BASE: u8 = 2;
         pub const READ_TXN_BASE: u8 = 10;
         pub const READ_TXNS: u32 = 4;
-        /// The largest slot: one NoC request, one TT-link command.
-        pub const SLOT_MAX: u32 = 0x4000;
+        /// The largest slot: a quarter of the slots' room. A slot past one
+        /// TT-link command (`TT_LINK_CHUNK`) goes as several, one a loop pass.
+        pub const SLOT_MAX: u32 = 0x8000;
+        /// NoC requests a page's pieces may take each side: they share one
+        /// ID, whose outstanding counter is 8 bits.
+        pub const MAX_PAGE_REQUESTS: u32 = 128;
         /// The TX slots, the region a Tensix may write
         /// ([`super::super::tensix_may_write`]), and the RX slots.
         pub const TX_SLOTS: u64 = 0x2_0000;
         pub const RX_SLOTS: u64 = 0x4_0000;
         pub const SLOTS_BYTES: u64 = 0x2_0000;
-        /// Descriptors, in queue mode's list and pieces (the modes do not
-        /// mix in one start): entries of [`ENTRY_BYTES`], `[first piece,
+        /// Descriptors, where queue mode keeps its list and pieces (the
+        /// modes do not mix in one start), placed by the host
+        /// ([`TX_ENTRY_AT`]..): entries of [`ENTRY_BYTES`], `[first piece,
         /// pieces, len, signal xy | SIGNAL_VALID (RX only), signal address
         /// (RX only), 0, 0, 0]`; pieces of [`PIECE_BYTES`], TX `[src xy, src
         /// addr, slot offset, len]` (no pieces: a pushed page), RX `[slot
-        /// offset, len, dst xy, dst addr]`.
-        pub const TX_ENTRIES: u64 = 0x6_4000;
-        pub const RX_ENTRIES: u64 = 0x6_5000;
+        /// offset, len, dst xy, dst addr]`. 48 KiB: one side alone holds
+        /// e.g. 384 pages and 2,304 pieces (a 96-exchange trace).
+        pub const DESCRIPTORS: core::ops::Range<u64> = 0x6_4000..0x7_0000;
         pub const ENTRY_BYTES: u64 = 32;
-        pub const MAX_ENTRIES: u32 = ((RX_ENTRIES - TX_ENTRIES) / ENTRY_BYTES) as u32;
-        pub const TX_PIECES: u64 = 0x6_6000;
-        pub const RX_PIECES: u64 = 0x6_B000;
         pub const PIECE_BYTES: u64 = 16;
-        pub const MAX_PIECES: u32 = ((RX_PIECES - TX_PIECES) / PIECE_BYTES) as u32;
+        /// The most entries one side's list may hold.
+        pub const MAX_ENTRIES: u32 = ((DESCRIPTORS.end - DESCRIPTORS.start) / ENTRY_BYTES) as u32;
         /// Pieces a page: its requests share one ID, whose counter is 8 bits.
         pub const MAX_PAGE_PIECES: u32 = 64;
     }
@@ -857,11 +869,9 @@ pub mod mover {
         assert!(ring::RX_RECORDS + ring::MAX_DEPTH as u64 * ring::RECORD_BYTES <= ring::END);
         assert!(ring::TX_SLOTS + ring::SLOTS_BYTES <= ring::RX_SLOTS);
         assert!(ring::RX_SLOTS + ring::SLOTS_BYTES <= TRACE_RING);
-        assert!(ring::TX_ENTRIES >= TRACE_RING + TRACE_EVENTS as u64 * TRACE_RECORD_BYTES);
-        assert!(ring::RX_ENTRIES + ring::MAX_ENTRIES as u64 * ring::ENTRY_BYTES <= ring::TX_PIECES);
-        assert!(
-            ring::RX_PIECES + ring::MAX_PIECES as u64 * ring::PIECE_BYTES <= super::BUFFERS.end
-        );
+        assert!(ring::DESCRIPTORS.start >= TRACE_RING + TRACE_EVENTS as u64 * TRACE_RECORD_BYTES);
+        assert!(ring::DESCRIPTORS.end <= super::BUFFERS.end);
+        assert!(ring::RX_PIECE_N + 4 <= ring::TX_RECORDS);
         assert!(ring::WRITE_TXN_BASE as u32 + ring::MAX_DEPTH <= ring::READ_TXN_BASE as u32);
         assert!(ring::READ_TXN_BASE as u32 + ring::READ_TXNS <= 16);
         assert!(queue::LEN >= ACK_STAGE + 16);

@@ -359,7 +359,7 @@ impl RingGeometry {
             || u64::from(self.depth) * u64::from(self.slot_bytes) > r
         {
             return Err(LinkError::Invalid(
-                "a ring is 1..=8 slots of 64-byte multiples up to 16 KiB, 128 KiB at most",
+                "a ring is 1..=8 slots of 64-byte multiples up to 32 KiB, 128 KiB at most",
             ));
         }
         Ok(())
@@ -729,7 +729,22 @@ impl Mover {
         let (mut tx_entries, mut rx_entries) = (Vec::new(), Vec::new());
         let (mut tx_pieces, mut rx_pieces) = (Vec::new(), Vec::new());
         let (mut ntx, mut nrx) = (0u32, 0u32);
+        let requests = |lens: &mut dyn Iterator<Item = u32>| -> u32 {
+            lens.map(|l| l.div_ceil(tt_isa::noc::niu::MAX_REQUEST_BYTES))
+                .sum()
+        };
         for p in pages {
+            let pulled = match &p.fill {
+                Fill::Pieces(ps) => requests(&mut ps.iter().map(|x| x.2)),
+                Fill::Pushed => 0,
+            };
+            if pulled > r::MAX_PAGE_REQUESTS
+                || requests(&mut p.out.iter().map(|x| x.1)) > r::MAX_PAGE_REQUESTS
+            {
+                return Err(LinkError::Invalid(
+                    "a page's pieces take over 128 NoC requests",
+                ));
+            }
             if p.len == 0 || p.len % 16 != 0 || p.len > g.slot_bytes {
                 return Err(LinkError::Invalid(
                     "a page is whole 16-byte units, at most a slot",
@@ -803,8 +818,19 @@ impl Mover {
                 word(&mut rx_entries, v);
             }
         }
-        if ntx > r::MAX_PIECES || nrx > r::MAX_PIECES {
-            return Err(LinkError::Invalid("more pieces than ring::MAX_PIECES"));
+        // Each side's tables in the descriptors' region: the TX side from its
+        // start, the RX side down from its end, refused where they would meet
+        // the other direction's on the same E1.
+        let region = r::DESCRIPTORS;
+        let tx_entry_at = region.start;
+        let tx_piece_at = tx_entry_at + tx_entries.len() as u64;
+        let tx_end = tx_piece_at + tx_pieces.len() as u64;
+        let rx_piece_at = region.end - rx_pieces.len() as u64;
+        let rx_entry_at = rx_piece_at - rx_entries.len() as u64;
+        if tx_end > region.end || rx_entry_at < region.start {
+            return Err(LinkError::Invalid(
+                "the pages' descriptors exceed ring::DESCRIPTORS",
+            ));
         }
         let (fx, faddr) = match freed {
             None => (mover::NO_TILE, 0),
@@ -844,12 +870,36 @@ impl Mover {
                 ));
             }
         }
+        // The other direction's tables on the same E1s, if loaded.
+        if dr.read32(wr, cr, r::TX_LEN)? != 0 {
+            let end = u64::from(dr.read32(wr, cr, r::TX_PIECE_AT)?)
+                + u64::from(dr.read32(wr, cr, r::TX_PIECE_N)?) * r::PIECE_BYTES;
+            if end > rx_entry_at {
+                return Err(LinkError::Invalid(
+                    "the receiver's descriptors would meet its own ring's",
+                ));
+            }
+        }
+        if ds.read32(ws, ct, r::RX_LEN)? != 0
+            && u64::from(ds.read32(ws, ct, r::RX_ENTRY_AT)?) < tx_end
+        {
+            return Err(LinkError::Invalid(
+                "the sender's descriptors would meet its partner ring's",
+            ));
+        }
         // The receiver first, so no record finds it without its entries.
         dr.write32(wr, cr, r::RX_LEN, 0)?;
         let _ = dr.read32(wr, cr, r::RX_LEN)?;
-        dr.eth_write_fenced(wr, rx, r::RX_ENTRIES, &rx_entries)?;
+        dr.eth_write_fenced(wr, rx, rx_entry_at, &rx_entries)?;
         if !rx_pieces.is_empty() {
-            dr.eth_write_fenced(wr, rx, r::RX_PIECES, &rx_pieces)?;
+            dr.eth_write_fenced(wr, rx, rx_piece_at, &rx_pieces)?;
+        }
+        for (addr, v) in [
+            (r::RX_ENTRY_AT, rx_entry_at as u32),
+            (r::RX_PIECE_AT, rx_piece_at as u32),
+            (r::RX_PIECE_N, nrx),
+        ] {
+            dr.write32(wr, cr, addr, v)?;
         }
         dr.write32(wr, cr, r::RX_BASE, sent)?;
         let _ = dr.read32(wr, cr, r::RX_BASE)?;
@@ -857,11 +907,14 @@ impl Mover {
         let _ = dr.read32(wr, cr, r::RX_LEN)?;
         ds.write32(ws, ct, r::TX_LEN, 0)?;
         let _ = ds.read32(ws, ct, r::TX_LEN)?;
-        ds.eth_write_fenced(ws, tx, r::TX_ENTRIES, &tx_entries)?;
+        ds.eth_write_fenced(ws, tx, tx_entry_at, &tx_entries)?;
         if !tx_pieces.is_empty() {
-            ds.eth_write_fenced(ws, tx, r::TX_PIECES, &tx_pieces)?;
+            ds.eth_write_fenced(ws, tx, tx_piece_at, &tx_pieces)?;
         }
         for (addr, v) in [
+            (r::TX_ENTRY_AT, tx_entry_at as u32),
+            (r::TX_PIECE_AT, tx_piece_at as u32),
+            (r::TX_PIECE_N, ntx),
             (mover::queue::DOORBELL_X, bx),
             (mover::queue::DOORBELL_Y, by),
             (mover::queue::DOORBELL_ADDR, baddr),

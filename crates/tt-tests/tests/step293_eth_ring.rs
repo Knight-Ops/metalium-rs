@@ -4,7 +4,7 @@
 //!
 //! The claims:
 //! - **Pages arrive in order, bit for bit**, at depths 1, 2 and 8 and slots of
-//!   4 and 16 KiB, each pulled by E1 from a Tensix tile in two pieces and
+//!   4, 16 and 32 KiB (a slot over one TT-link command), each pulled by E1 from a Tensix tile in two pieces and
 //!   written out in two (in the other order), the last page signalling once;
 //!   then again, the list **not reloaded**, with new data: page `k` of the
 //!   second run is entry `k % len`.
@@ -127,7 +127,13 @@ fn tensix_pages(
 fn pulled_pages_arrive_in_order_and_a_loaded_list_serves_every_run() {
     in_two_chips(|a, wa, b, wb| {
         let (src, dst, sink) = (tensix(3, 4), tensix(6, 7), tensix(2, 3));
-        for (depth, slot) in [(1u32, 4096u32), (2, 16384), (8, 4096), (8, 16384)] {
+        for (depth, slot) in [
+            (1u32, 4096u32),
+            (2, 16384),
+            (8, 4096),
+            (8, 16384),
+            (4, 32768),
+        ] {
             let g = RingGeometry {
                 depth,
                 slot_bytes: slot,
