@@ -380,17 +380,22 @@ code on both ERISCs: E0's yields cooperatively to base firmware (`risc_context_s
 **The per-byte slope, ~22 GB/s:** the store-and-forward stages in series (above). Lever: pipeline a transfer's
 chunks (~2.2x a byte for large transfers).
 
-**The mesh's exchange, 38.7 us at 64 KiB of tiles** against the E1s' 5.2 us. Its parts, as built:
-- an **allocation op** on each card for the new tensor (`Session::empty`: a device op, every exchange);
-- the **exchange op** on unit 0 (`CREDIT`, `WAIT_CREDIT`, `CREDIT`) and its barrier, in the trace;
+**The mesh's exchange, 39.2 us at 64 KiB of tiles on NoC #1** (`1795967612`; 38.7 on NoC #0) against the E1s' 5.4
+us. Its parts, as built (corrected 2026-11-29: `Session::empty` is host-only, so no allocation op is in it):
+- the **exchange op** on unit 0 (`CREDIT`, `WAIT_CREDIT`, `CREDIT`) and its barrier, in the trace, each card;
 - the **E1's doorbell read** over the NoC (once a loop pass) and the **transfer**: vectored pieces from eight GDDR
   channels, 64 KiB of whole tiles for 2 KiB of row, then pieces scattered on the far card;
 - the replay's start, spread over 96 exchanges (~170 us a replay, ~1.8 us an exchange: roadmap W0).
 
-Per byte, `[1, 512]` -> `[1, 2048]` adds 20.6 us for 192 KiB: **9.3 GB/s through GDDR pieces**, against 22 GB/s
-Tensix to Tensix. Fixed: ~31 us an exchange. **`silicon_bench_mesh_exchange::traced_exchange_decomposed`** measures
-the allocation op alone (a trace of 96) and the chain into preallocated tensors (`Mesh::exchange_into`) at one tile (4
-KiB) and sixteen (64 KiB).
+Per byte, `[1, 512]` -> `[1, 2048]` adds 21.7 us for 192 KiB: **~9 GB/s through GDDR pieces**, against 22 GB/s
+Tensix to Tensix. Fixed: ~32 us an exchange. **`silicon_bench_mesh_exchange::traced_exchange_decomposed`** measures
+the exchange op alone (`Mesh::null_exchange`: its entries met at once, no transfer), the chain into preallocated
+tensors (`Mesh::exchange_into`) at one tile and sixteen, and each exchange's stages on the E1 counters.
+
+**The E1 path itself, measured (`1795967599`, Z0 c):** the wire runs at 95-99% of the link (staged to landed, 0.85 us
+fixed); a NoC #1 read of a Tensix source is ~71 GB/s and the NoC #1 write out ~62 GB/s at 128 KiB; Tensix to Tensix is
+44-45% of the link because the stages run one after another. Pull from Tensix is not the problem; the serial stages
+are (Z1).
 
 **The floor for a split decode step's gather, estimated:** the E1 round at 4 KiB (2.5 us) + the exchange op in a trace
 (the per-op control cost, ~4 us traced, roadmap W0's F16) + a share of the replay start: **~7-10 us**, under 15 us.
@@ -402,11 +407,14 @@ Ethernet coordinate), lower. The decomposition says which parts are real.
   with every E1's trace ring on (`Mesh::set_e1_trace` / `take_e1_traces`) and reports each exchange's stages on the E1
   counters (pieces read, wire, record, acknowledgement; landed, pieces written, signal; the chain's period between
   pickups), and with `TT_PROFILE` set (`cargo xtask bench --profile`) runs the same replays in the profile mode and
-  writes each card's summary and per-op table. Run pending.
+  writes each card's summary and per-op table. Its first run (`1795967612`) failed before measuring on a
+  capture of allocations alone (host-only, no op); replaced by the exchange op alone (`Mesh::null_exchange`), the path
+  gated on ttsim. Rerun pending.
 - [ ] (b) the cheap prototype (the exchange's three entries appended to the neighbouring ops' unit-0 lists): next; it
   needs a session hook that appends entries to the last captured op instead of a new op.
-- [x] (c) an E1 NoC #1 read's rate: on NoC #1 by default now, `silicon_bench_eth::mover_breakdown` stamps a Tensix
-  source's pieces-in step (128 KiB) and `silicon_bench_eth_hop::gddr_hop` the GDDR one. Run pending.
+- [x] (c) an E1 NoC #1 read's rate (`1795967599`): Tensix -> TX stage 1.835 us at 128 KiB (~71 GB/s), RX -> Tensix
+  2.099 us (~62 GB/s); GDDR hop 1.65 / 2.26 us at 4 / 16 KiB (`1795967565`). A read is not the bound; the serial stages
+  are.
 - [ ] (d) a Tensix NC `WRITE_L1` / `CREDIT` into an Ethernet tile's L1 on NoC #1: needs the mover's Tensix-only
   coordinate checks (`dm.rs`, the B and NC images) lifted for enabled Ethernet tiles, a mover change with its read gates
   (`step172`, `step173`); after (a)-(c).

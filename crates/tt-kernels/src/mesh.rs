@@ -504,6 +504,41 @@ impl<T: Transport> Mesh<T> {
         Ok(())
     }
 
+    /// The exchange's op with no transfer, on each card (Z0 of
+    /// `docs/proposals/zero-copy.md`): the same three entries on unit 0,
+    /// `CREDIT` [`ARRIVED`] by one, `WAIT_CREDIT` for it, `CREDIT` it back
+    /// down, so the wait is met at once and no E1 is involved. A trace of
+    /// these times the op and its barrier alone.
+    #[doc(hidden)]
+    pub fn null_exchange(&mut self) -> Result<()> {
+        for c in 0..2 {
+            let card = &mut self.cards[c];
+            let (x, y) = (card.words.x() as u32, card.words.y() as u32);
+            let arrived = tt_isa::dm::credit_word(ARRIVED);
+            let entries = vec![
+                [tt_isa::dm::op::CREDIT, x, y, arrived, 1, 0, 0, 0],
+                [tt_isa::dm::op::WAIT_CREDIT, arrived, 1, 0, 0, 0, 0, 0],
+                [
+                    tt_isa::dm::op::CREDIT,
+                    x,
+                    y,
+                    arrived,
+                    1u32.wrapping_neg(),
+                    0,
+                    0,
+                    0,
+                ],
+            ];
+            card.session
+                .submit_jobs_on_first(vec![vec![Step::List {
+                    what: "mesh exchange, no transfer",
+                    entries,
+                }]])
+                .map_err(on(c))?;
+        }
+        Ok(())
+    }
+
     /// Start (`on`) or stop recording at every E1 of the mesh (`mover::TRACE`,
     /// each E1's own cycle counter). Only between exchanges: call
     /// [`Mesh::settle`] first. Silicon-only (ttsim does not model the counter).

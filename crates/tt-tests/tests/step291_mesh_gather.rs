@@ -463,3 +463,43 @@ fn several_tensors_go_in_one_exchange() {
             .is_err());
     });
 }
+
+/// `silicon_bench_mesh_exchange::traced_exchange_decomposed`'s path end to end
+/// on ttsim (its first version failed on silicon, run `1795967612`, capturing
+/// allocations that record no op): a trace of exchange ops with no transfer
+/// (`Mesh::null_exchange`), which must capture something and leave each card's
+/// arrival word where it was, then the preallocated chain in a trace.
+#[test]
+fn the_decomposition_benchs_traces_capture_and_replay() {
+    use tt_kernels::tensor::Elem;
+    with_mesh(|mesh| {
+        mesh.sync().unwrap();
+        mesh.begin_trace().unwrap();
+        for _ in 0..6 {
+            mesh.null_exchange().unwrap();
+        }
+        let ops = mesh.end_trace().unwrap();
+        for _ in 0..3 {
+            mesh.replay(&ops).unwrap();
+            mesh.sync().unwrap();
+        }
+        mesh.release(ops).unwrap();
+        // The arrival words are back at zero: a real exchange still works.
+        let x = [fractions(70, 32), fractions(71, 32)];
+        let t: Vec<DramTensor> = (0..2)
+            .map(|c| mesh.card(c).upload(&x[c], 1, 32).unwrap())
+            .collect();
+        let o: Vec<DramTensor> = (0..2)
+            .map(|c| mesh.card(c).empty(1, 32, Elem::F32).unwrap())
+            .collect();
+        mesh.exchange_into([&t[0], &t[1]], [&o[0], &o[1]]).unwrap();
+        mesh.sync().unwrap();
+        for c in 0..2 {
+            assert_eq!(
+                bits(&mesh.card(c).download(&o[c]).unwrap()),
+                bits(&x[1 - c]),
+                "card {c}"
+            );
+        }
+    });
+}
