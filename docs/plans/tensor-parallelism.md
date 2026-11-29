@@ -3,7 +3,7 @@
 Status (2026-11-29): **T0-T3 built** (E1 queue mode and vectored transfers, `tt_kernels::mesh`), gated on ttsim and
 measured on silicon; the mesh's exchange is queue mode at 3.1 / 7.7 us (4 / 64 KiB). **T4 started:** steps 1-2 (column
 views, products into them, exchanges on views) built and ttsim-gated, silicon twins pending; next, step 3 (placement in
-`burn-tt`). Lane: branch `tp-mesh`. Roadmap W10. Tests of this lane are numbered `step290`-`step291` and
+`burn-tt`). Lane: branch `tp-mesh`. Roadmap W10. Tests of this lane are numbered `step290`-`step292` and
 `step297`-`step299` (the data-parallel lane holds `step293`-`step296`) (other lanes are below 290), and `silicon_tp_*`.
 
 ## The goal (owner, 2026-11-29, reframed)
@@ -316,6 +316,29 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
     columns.
   - **The performance contract's activations are BF16 (`Bf16Tensor` in `burn-tt`):** the view and the product into
     it work on `Elem::BF16` `DramTensor`s (`DramTensor::from_bf16`); the engine needs the same through its BF16 store.
+  3. [x] **v1 built 2026-11-29** (`burn_tt::tp`, `02fdeb0` and after): `TpEngine` over `Mesh`, a `DramBuffers` a card;
+     buffers replicated or `Parts`; `Engine::place_split(id, dim, &segments)` (a no-op on one card;
+     `burn_tt::tp::place_split` for loaders, `Llama::place_split` called by `for_inference` between fusing and
+     storing); a product of a replicated row (<= 32 rows) and a split weight into column views of a reserved
+     whole-width tensor, gathered in one `exchange_many_into`; a transposed replicated table >= 4,096 rows (a
+     tied head) dealt by row views (interleaved only: a table laid by column runs whole on both cards); every other
+     op replicated. Refused by name: a split weight read by any other op, downloaded, split twice, read
+     transposed or by > 32 rows; a gather the reserve cannot place. **The cross-card rules, enforced:**
+     destinations are runs of a per-card reserve (`TT_TP_RESERVE_TILES`, 8,192 tiles of F32 and of BF16) never
+     handed to the allocator; a freed run is a destination again only two exchanges on; a capture's runs are its
+     trace's until released; a replay starts and ends with both cards idle. `Topology::TensorParallel`
+     (`TT_TOPOLOGY=tp:0,1`), `tp::kmd_tp_engine` (both links found, sessions as every silicon engine's:
+     `server::configure_session`). Gate `step292_tp_engine` (ttsim dual chip, 5 of 5): split products bit for bit
+     the replicated weight's and the host's (1, 7, 32 rows; ragged segments; BFP8 parts); the tied head by row
+     views against the whole product; the refusals; a traced chain replayed with new inputs; the two-exchange rule,
+     **negative control** `tp::probe_reuse_at_once` with card 0 held by a long-`K` product (the consumer then reads
+     card 1's next gather). Not in v1: planned L1 residency (refused unless 0), the profile mode, prefill chunks over
+     32 rows.
+     **v1's prediction:** products 2.90 ms (central), small ops 2.73 replicated, 97 gathers of whole `qkv`,
+     `o`, `gate|up`, `down` rows and the logits: `qkv` and `gate|up` halves are 96 and 256 BF16 tiles (~200 /
+     540 KB), `o` and `down` 32 (~68 KB); at queue mode's ~22 GB/s slope plus ~3 us that is ~12 / ~27 / ~6 us, ~51
+     us a layer, ~1.25 ms a step: **~6.9-7.3 ms against 7.66**, at kill criterion 2's line. v2 removes the two big
+     gathers (`silu(gate) * up` on alike splits, attention by head): back to ~6.0-6.3.
   3. Placement in `burn-tt` (`topology.rs`, beside `Topology::Cards`): a tensor's handle names per-card buffers and
      a placement (one card / replicated / `Split { dim, parts }`); a model-generic loader call
      (`burn_tt::place_split(param, dim)`); a tensor-parallel engine over `Mesh` routing by placement (product with
@@ -325,6 +348,11 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
   4. The decode step: products by `N`, attention by head (each card its heads' KV cache), small ops replicated, the
      head by vocabulary half, logits gathered, greedy pick on both cards (ties to the lower id). Captured as a mesh
      trace (`Mesh::begin_trace`): its exchanges' pieces must fit one loaded list (queue mode: 1,024 pieces).
+  5. [x] built (silicon pending): `silicon_tp_decode` (SMOKE entry, LONG 900 s): the 1.7B, performance
+     contract, chat prompt (chunks of 32) and 16 greedy steps on cards 0 and 1 against card 0 alone, every logit
+     row bit for bit; burn-flex F32's top-1 for the prompt, the teacher-forced agreement reported; controls
+     `tp::probe_perturb_next_split` (card 1's half of the first split weight scaled by `1 + 2^-8`: the logits
+     differ) and `a_withheld_gather_is_reported_not_hung` (`tp::probe_park_receiver_at(40)`).
   5. Gate `silicon_tp_decode` (silicon only, cards 0 and 1; `#[cfg_attr(not(feature = "silicon"), ignore = "model
      workload, ...")]`; a `SMOKE` entry in `xtask/src/silicon.rs`): tokens and logits bit for bit against the
      single-card step of the same contract, burn-flex at model scale (AGENTS.md); negative control: one exchange

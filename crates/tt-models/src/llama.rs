@@ -673,6 +673,47 @@ impl<B: Backend> Llama<B> {
         self
     }
 
+    /// Each projection dealt over a tensor-parallel device's cards (`burn_tt::tp::place_split`,
+    /// `docs/plans/tensor-parallelism.md` T4): a fused `q|k|v` and `gate|up` by their segments
+    /// (each card its share of each), the unfused projections, `o` and `down` whole, an untied
+    /// head by vocabulary. On one card it does nothing. Call it after [`Llama::fused`] and before
+    /// a [`crate::quant`] plan stores the weights, which then stores each card's parts. The
+    /// embedding table stays on both cards (its lookup reads any row); a tied head reading it is
+    /// dealt by the engine itself. Model-generic: it names `Linear`s and their fused widths.
+    pub fn place_split(self) -> Result<Self, burn_tt::TtError> {
+        let split =
+            |l: &Linear<B>, widths: &[usize]| burn_tt::tp::place_split(&l.weight.val(), 1, widths);
+        let c = self.config;
+        let (q, kv) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
+        for layer in &self.layers {
+            let a = &layer.self_attn;
+            match &a.qkv {
+                Some(qkv) => split(qkv, &[q, kv, kv])?,
+                None => {
+                    for (p, w) in [(&a.q_proj, q), (&a.k_proj, kv), (&a.v_proj, kv)] {
+                        split(part(p), &[w])?;
+                    }
+                }
+            }
+            split(&a.o_proj, &[c.hidden])?;
+            let m = &layer.mlp;
+            match &m.gate_up {
+                Some(gu) => split(gu, &[c.ff, c.ff])?,
+                None => {
+                    split(part(&m.gate_proj), &[c.ff])?;
+                    split(part(&m.up_proj), &[c.ff])?;
+                }
+            }
+            split(&m.down_proj, &[c.hidden])?;
+        }
+        // A head of its own; a tied table's transpose (`Llama::untied`) is the table, dealt by the
+        // engine as it is read.
+        if let (Some(head), false) = (&self.lm_head, c.tied_head) {
+            split(head, &[c.vocab])?;
+        }
+        Ok(self)
+    }
+
     /// The same model with a tied output head made a projection of its own: the embedding table,
     /// transposed, as `lm_head`'s weight (the same values; a lookup still reads the table). A
     /// model whose head is its own already is returned as it is. What lets the head be stored in
@@ -1342,12 +1383,17 @@ impl<B: burn_tt::storage::StorageBackend> Llama<B> {
         options: crate::quant::WeightOptions,
     ) -> Self {
         let stream = self.stream_dtype();
+        // On a tensor-parallel device each projection is dealt over the cards before it is
+        // stored (nothing on one card).
         let model = self.fused();
         let model = if options.untied_head {
             model.untied()
         } else {
             model
         };
+        let model = model
+            .place_split()
+            .unwrap_or_else(|e| panic!("dealing the projections over the cards: {e}"));
         let mut model = crate::quant::apply(
             model,
             &crate::quant::Plan::for_numerics(numerics, options),

@@ -138,6 +138,18 @@ const LONG: &[(&str, u64)] = &[
         "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke",
         500,
     ),
+    // Tensor parallelism's model gate (cards 0 and 1): two 1.7B loads and traced builds, one a
+    // card and one over both, the control's third, and burn-flex's teacher-forced F32 run. Not
+    // measured yet; budgeted as `step269`'s full gate. The withheld gather waits out the mesh's
+    // deadline before it is reported.
+    (
+        "silicon_tp_decode::the_split_decode_is_one_cards_bit_for_bit",
+        900,
+    ),
+    (
+        "silicon_tp_decode::a_withheld_gather_is_reported_not_hung",
+        600,
+    ),
     // 383 s on card 0 (`1793550834`), beside a bench on card 1: it timed out at the default 120 s,
     // and its child, still holding the card, failed the next gate's attach (`1793550535`).
     (
@@ -411,6 +423,9 @@ pub const SMOKE: &[&str] = &[
     // ADR 0006, roadmap W1: the performance contract's model gate on its first two prompts
     // (the 1.7B traced under each contract, teacher-forced against HuggingFace).
     "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke",
+    // Tensor parallelism (`docs/plans/tensor-parallelism.md` T4): the 1.7B's decode over cards 0
+    // and 1, bit for bit card 0 alone (it opens both cards whatever `--device` says).
+    "silicon_tp_decode::the_split_decode_is_one_cards_bit_for_bit",
     "step165_resnet18::",
     "step166_vit_tiny::",
     "step170_checkpoint_round_trip::",

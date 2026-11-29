@@ -1,0 +1,144 @@
+//! T4 step 5 of `docs/plans/tensor-parallelism.md`: SmolLM2-1.7B under the performance contract
+//! (BFP8 weights, BF16 activations into the products, a BF16 KV cache; ADR 0006), traced, on two
+//! cards (`Topology::TensorParallel`, `burn_tt::tp::TpEngine`: its projections dealt over the cards
+//! by `Llama::place_split`, every product split along `N` and gathered, everything else
+//! replicated) against the same model on card 0 alone.
+//!
+//! The claims, on silicon (cards 0 and 1, every tile):
+//! * **bit for bit one card**: the chat prompt's prefill (chunks of 32) and `STEPS` greedy decode
+//!   steps, every logit row equal, bit for bit, to card 0's alone, so the tokens too;
+//! * **burn-flex at model scale**: the prompt's next token is burn-flex's (F32) top-1, and the
+//!   teacher-forced top-1 agreement over the generation is reported;
+//! * **negative controls**: card 1's half of one weight scaled by `1 + 2^-8`
+//!   (`tp::probe_perturb_next_split`) changes the logits; a gather withheld (card 1's receiving E1
+//!   parked before exchange 40, `tp::probe_park_receiver_at`) is reported as an error, not hung.
+//!
+//! Model workloads never run on the simulator (`docs/learnings/test-tiers.md`): ignored there, and
+//! its routine run is `SMOKE`'s (`xtask/src/silicon.rs`).
+//!
+//! `cargo xtask silicon --release --device 0 --filter silicon_tp_decode` (opens cards 0 and 1)
+
+mod ladder_support;
+
+use burn_tt::{TtConfig, TtDevice};
+use ladder_support::{argmax, bits};
+use tt_models::generate::{Shapes, TracedGenerator};
+use tt_models::llama::{Llama, Precision, SMOLLM2_1_7B_INSTRUCT};
+
+/// "What is the capital of France?" in the model's chat template (`step188`'s).
+const CHAT: [i32; 37] = [
+    1, 9690, 198, 2683, 359, 253, 5356, 5646, 11173, 3365, 3511, 308, 34519, 28, 7018, 411, 407,
+    19712, 8182, 2, 198, 1, 4093, 198, 1780, 314, 260, 3575, 282, 4649, 47, 2, 198, 1, 520, 9531,
+    198,
+];
+const STEPS: usize = 16;
+
+type B = burn_tt::Tt;
+
+/// The prompt's prefill and `STEPS` greedy steps on the device `config` attaches as card 0's
+/// device: each prediction's logits, and the tokens.
+fn generation(config: TtConfig) -> Result<(Vec<Vec<f32>>, Vec<i32>), String> {
+    let d = TtDevice::new(0);
+    let _guard = burn_tt::attach_with(d, config).map_err(|e| e.to_string())?;
+    let (model, _) =
+        Llama::<B>::smollm2_1_7b_instruct(SMOLLM2_1_7B_INSTRUCT.layers, Precision::F32, &d)
+            .map_err(|e| e.to_string())?;
+    let model = model.for_inference(burn_tt::Numerics::Performance, Default::default());
+    let shapes = Shapes::new(128, &[32]);
+    let g = TracedGenerator::<_, B>::new(&model, &shapes, &d).map_err(|e| e.to_string())?;
+    let mut rows = vec![g.prefill(&CHAT).map_err(|e| e.to_string())?];
+    let mut tokens = Vec::new();
+    for i in 0..STEPS {
+        let t = argmax(rows.last().unwrap()) as i32;
+        tokens.push(t);
+        rows.push(g.decode(t, CHAT.len() + i).map_err(|e| e.to_string())?);
+    }
+    Ok((rows, tokens))
+}
+
+fn one_card() -> TtConfig {
+    TtConfig::default().topology(burn_tt::Topology::single(0))
+}
+
+fn two_cards() -> TtConfig {
+    TtConfig::default().topology(burn_tt::Topology::TensorParallel { cards: [0, 1] })
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights, then cargo \
+              xtask silicon --release --filter silicon_tp_decode"
+)]
+fn the_split_decode_is_one_cards_bit_for_bit() {
+    if let Err(e) = tt_ttsim::fork_scope(|| {
+        let (one, tokens) = generation(one_card()).unwrap();
+        let (two, split_tokens) = generation(two_cards()).unwrap();
+        assert_eq!(split_tokens, tokens, "the greedy tokens");
+        for (i, (a, b)) in two.iter().zip(&one).enumerate() {
+            assert_eq!(bits(a), bits(b), "prediction {i}: the logits");
+        }
+        println!("MEASURE tp decode: {STEPS} steps bit for bit one card, tokens {tokens:?}");
+
+        // burn-flex at model scale, teacher-forced over the same tokens.
+        let (flex, _) = Llama::<burn_flex::Flex>::smollm2_1_7b_instruct(
+            SMOLLM2_1_7B_INSTRUCT.layers,
+            Precision::F32,
+            &burn_flex::FlexDevice,
+        )
+        .unwrap();
+        let forced = flex.forced(&CHAT, &tokens, Precision::F32, &burn_flex::FlexDevice);
+        assert_eq!(
+            argmax(&forced.logits[0]),
+            argmax(&two[0]),
+            "the prompt's next token against burn-flex"
+        );
+        let agree = forced
+            .logits
+            .iter()
+            .zip(&two)
+            .filter(|(f, t)| argmax(f) == argmax(t))
+            .count();
+        println!(
+            "MEASURE tp decode against burn-flex F32: top-1 equal at {agree} of {} positions \
+             (performance contract)",
+            forced.logits.len().min(two.len())
+        );
+
+        // Negative control: one card's half of one weight corrupted.
+        burn_tt::tp::probe_perturb_next_split();
+        let (bad, _) = generation(two_cards()).unwrap();
+        assert_ne!(bits(&bad[0]), bits(&one[0]), "a corrupted half went unseen");
+    }) {
+        panic!("{e}");
+    }
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights, then cargo \
+              xtask silicon --release --filter silicon_tp_decode"
+)]
+fn a_withheld_gather_is_reported_not_hung() {
+    if let Err(e) = tt_ttsim::fork_scope(|| {
+        burn_tt::tp::probe_park_receiver_at(40);
+        let started = std::time::Instant::now();
+        let got = std::panic::catch_unwind(|| generation(two_cards()));
+        let failed = match got {
+            Ok(Ok(_)) => false,
+            Ok(Err(e)) => {
+                println!("MEASURE tp withheld gather: reported: {e}");
+                true
+            }
+            Err(_) => true,
+        };
+        assert!(failed, "a gather that never arrived went unreported");
+        println!(
+            "MEASURE tp withheld gather: reported after {:?}",
+            started.elapsed()
+        );
+    }) {
+        panic!("{e}");
+    }
+}

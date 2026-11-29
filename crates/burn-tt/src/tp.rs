@@ -77,6 +77,24 @@ pub fn probe_reuse_at_once(on: bool) {
     REUSE_AT_ONCE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static PERTURB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PARK_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A negative control: the next weight dealt over the cards has card 1's first part scaled by
+/// `1 + 2^-8` -- one card's half of it corrupted. Once; process-wide; never for real work.
+#[doc(hidden)]
+pub fn probe_perturb_next_split() {
+    PERTURB.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A negative control: card 1's receiving E1 parked just before exchange `n` (counted from the
+/// engine's start; 0 off), so that gather never arrives: the wait must be reported, not hung.
+/// Process-wide; never for real work.
+#[doc(hidden)]
+pub fn probe_park_receiver_at(n: u64) {
+    PARK_AT.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// One of a split weight's parts on one card: its columns `col0..col0 + cols` of the whole.
 #[derive(Clone, Copy, Debug)]
 struct Part {
@@ -616,6 +634,9 @@ where
             let s1: Vec<&DramTensor> = sent1.iter().collect();
             let i0: Vec<&DramTensor> = into0.iter().collect();
             let i1: Vec<&DramTensor> = into1.iter().collect();
+            if PARK_AT.load(std::sync::atomic::Ordering::Relaxed) == self.exchanges + 1 {
+                self.mesh.park_receiver(1)?;
+            }
             self.mesh.exchange_many_into([&s0, &s1], [&i0, &i1])?;
             self.exchanges += 1;
             Ok(())
@@ -706,6 +727,19 @@ where
         }
         for c in 0..2 {
             self.bufs[c].free(self.mesh.card(c), ids[c]);
+        }
+        if PERTURB.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            if let Some(part) = cards[1].first_mut() {
+                let (scaled, _) = self.bufs[1].eltwise(
+                    self.mesh.card(1),
+                    tt_kernels::kind::MUL_SCALAR,
+                    1.0 + 1.0 / 256.0,
+                    part.id,
+                    None,
+                )?;
+                self.bufs[1].free(self.mesh.card(1), part.id);
+                part.id = scaled;
+            }
         }
         self.placed
             .insert(id, Placed::Parts(Parts { rows, cols, cards }));
@@ -1307,6 +1341,74 @@ where
             self.mesh.card(c).set_capture_reuse(on);
         }
         Ok(was)
+    }
+
+    fn set_count_trace_bytes(&mut self, on: bool) -> Result<(), TtError> {
+        for c in 0..2 {
+            self.mesh.card(c).set_count_trace_bytes(on);
+        }
+        Ok(())
+    }
+    fn set_residency(&mut self, bytes: u64) -> Result<(), TtError> {
+        if bytes != 0 {
+            return Err(TtError::unsupported(
+                "tensor parallelism: planned L1 residency (each card would plan its own)",
+            ));
+        }
+        for c in 0..2 {
+            self.mesh.card(c).set_residency(0);
+        }
+        Ok(())
+    }
+    fn set_l1_region(&mut self, bytes: u64) -> Result<(), TtError> {
+        for c in 0..2 {
+            self.mesh.card(c).set_l1_region(bytes);
+        }
+        Ok(())
+    }
+    fn clear_unprotected_programs(&mut self) -> Result<(), TtError> {
+        for c in 0..2 {
+            self.mesh.card(c).clear_unprotected_programs()?;
+        }
+        Ok(())
+    }
+    fn probe_captures(&mut self) -> Result<u64, TtError> {
+        Ok(self.mesh.card(0).probe_captures())
+    }
+    fn probe_nc_waits(&mut self) -> Result<Vec<[u32; 8]>, TtError> {
+        Ok(self.mesh.card(0).probe_nc_waits()?)
+    }
+    fn probe_restored_bytes(&mut self) -> Result<(u64, u64), TtError> {
+        let s = self.mesh.card(0);
+        Ok((s.restored_bytes(), s.mover_restored_bytes()))
+    }
+    fn host_stage_times(&mut self) -> Result<Vec<(String, f64, u64, u64)>, TtError> {
+        Ok(self
+            .mesh
+            .card(0)
+            .host_times()
+            .stages
+            .iter()
+            .map(|(stage, t)| {
+                (
+                    format!("{stage:?}"),
+                    t.time.as_secs_f64() * 1e3,
+                    t.count,
+                    t.traffic.write_calls,
+                )
+            })
+            .collect())
+    }
+    fn trace_footprint(
+        &mut self,
+        trace: u64,
+    ) -> Result<Vec<Option<tt_kernels::trace::UnitFootprint>>, TtError> {
+        let t = self
+            .traces
+            .get(&trace)
+            .ok_or_else(|| TtError::Device(format!("no trace {trace}")))?;
+        let id = t.traces()[0];
+        self.mesh.card(0).trace_footprint(id).map_err(TtError::from)
     }
 
     fn begin_trace(&mut self) -> Result<(), TtError> {
