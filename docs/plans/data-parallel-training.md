@@ -416,6 +416,14 @@ starting card 1 first or together), measured by the new issue / wait split befor
   167 KB estimated 0.5-1.6% of the step. **Verdict: killed** under the 3% rule (MNIST measured, the transformer
   estimated); row in failed-approaches. No code was built.
 
+**TP fix merged** (`tp-mesh` at `aef418b`, merged here as `162b5c6`): a sender's list is loaded once a trace and
+reloaded only when it holds another trace's or an eager exchange's transfers (the ~7.6 / 31.8 us an exchange was
+`Mesh::replay` rewriting both lists word by word over the uncached BAR, ~95 ns a word); both cards are issued before
+either syncs (`Session::defer_sync` / `finish_deferred`), which also fixes the profile mode's deadlock with the mesh.
+`step296` re-passes on ttsim (5 of 5), and `step291_mesh_gather` (11), `step293`, `step295`. Prediction for the next
+run: the issue falls from 0.76 / 0.31 ms to ~0.05 (two trace starts), MNIST **~2.1 ms (~1.3x one card)**, the
+transformer **~4.2 ms (~1.8x)**; the pair profile now runs and splits the wait.
+
 ## Stage 3: from the zero-copy proposal (queued; measure first)
 
 The TP lane's proposal (`docs/proposals/zero-copy.md` on `tp-mesh`, read-only here) ranks two training items.
