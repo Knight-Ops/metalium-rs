@@ -461,15 +461,35 @@ fn what_the_host_refuses_before_a_list_is_loaded() {
             m.load_queue(a, wa, Dir::AToB, Doorbell::Ready, &[ok], 0),
             Err(LinkError::Invalid(_))
         ));
-        // ... and so is one whose new doorbell is already ahead.
+        // A doorbell already rung when its list loads sends from it at once:
+        // how a chain whose doorbells are its arrival words starts.
         let mut m2 = Mover::start(a, wa, b, wb, link(1), tt_firmware_images::ETH_E1).unwrap();
-        let bell = tensix(4, 5);
-        a.write_fenced(wa, bell, u64::from(CREDIT), &5u32.to_le_bytes())
+        let (bell, sink) = (tensix(4, 5), tensix(2, 3));
+        a.write_fenced(wa, bell, u64::from(CREDIT), &2u32.to_le_bytes())
             .unwrap();
-        assert!(matches!(
-            m2.load_queue(a, wa, Dir::AToB, Doorbell::Tensix(bell, CREDIT), &[ok], 0),
-            Err(LinkError::Invalid(_))
-        ));
+        b.write_fenced(wb, sink, u64::from(CREDIT), &[0; 16])
+            .unwrap();
+        let signalled = Transfer {
+            signal: Signal::Tensix(sink, CREDIT),
+            ..ok
+        };
+        m2.load_queue(
+            a,
+            wa,
+            Dir::AToB,
+            Doorbell::Tensix(bell, CREDIT),
+            &[signalled],
+            0,
+        )
+        .unwrap();
+        m2.wait_word(b, wb, link(1).b, sink, u64::from(CREDIT), 2)
+            .unwrap();
+        a.tick(300_000);
+        assert_eq!(
+            m2.queue_issued(a, wa, Dir::AToB).unwrap(),
+            2,
+            "two rung, two sent"
+        );
     });
 }
 
@@ -625,26 +645,167 @@ fn a_vectored_entry_gathers_pieces_into_one_send_and_scatters_them() {
     });
 }
 
+/// How an exchange chain's first round is rung (`silicon_bench_eth_hop`'s
+/// `exchange`). Each card's credit word is both its sender's doorbell and the
+/// arrival word for the other card's halves.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum Start {
+    /// Both words set to 1, fenced, before either queue is loaded; never
+    /// written by the host again. The fix.
+    Preset,
+    /// Run `1795962449`'s order, with its race made certain: the queues
+    /// loaded at 0, card 0 rung by a host write, and card 1's host write of 1
+    /// landing after card 0's first half has arrived and added to it.
+    LateHostWrite,
+}
+
+/// The bench's exchange chain at `len` bytes a half: `chains` chains of
+/// `rounds`, fresh movers on both links. Returns each card's final word, or
+/// the first wait that timed out (with the words then).
+#[allow(clippy::too_many_arguments)]
+fn exchange_chain(
+    a: &mut Dev<'_>,
+    wa: &Window,
+    b: &mut Dev<'_>,
+    wb: &Window,
+    len: u32,
+    rounds: u32,
+    chains: u32,
+    start: Start,
+) -> Result<[u32; 2], (String, [u32; 2])> {
+    let (ta, tb) = (tensix(3, 4), tensix(4, 4));
+    const DST: u32 = 0x10_0000;
+    let (out, home) = (link(0), link(1));
+    let (h0, h1) = (
+        pattern(len as usize, len as u8 ^ 1),
+        pattern(len as usize, len as u8 ^ 2),
+    );
+    a.write_fenced(wa, ta, u64::from(DST), &h0).unwrap();
+    a.write_fenced(wa, ta, u64::from(DST + len), &vec![0xEE; len as usize])
+        .unwrap();
+    b.write_fenced(wb, tb, u64::from(DST), &vec![0xEE; len as usize])
+        .unwrap();
+    b.write_fenced(wb, tb, u64::from(DST + len), &h1).unwrap();
+    let first = u32::from(start == Start::Preset);
+    let mut unit = [0u8; 16];
+    unit[..4].copy_from_slice(&first.to_le_bytes());
+    a.write_fenced(wa, ta, u64::from(CREDIT), &unit).unwrap();
+    b.write_fenced(wb, tb, u64::from(CREDIT), &unit).unwrap();
+    let mut mo = Mover::start(a, wa, b, wb, out, tt_firmware_images::ETH_E1).unwrap();
+    let mut mh = Mover::start(a, wa, b, wb, home, tt_firmware_images::ETH_E1).unwrap();
+    mo.load_queue(
+        a,
+        wa,
+        Dir::AToB,
+        Doorbell::Tensix(ta, CREDIT),
+        &[Transfer {
+            src: Source::Tensix(ta, DST),
+            dst: Dest::Tensix(tb, DST),
+            len,
+            signal: Signal::Tensix(tb, CREDIT),
+        }],
+        1,
+    )
+    .unwrap();
+    mh.load_queue(
+        b,
+        wb,
+        Dir::BToA,
+        Doorbell::Tensix(tb, CREDIT),
+        &[Transfer {
+            src: Source::Tensix(tb, DST + len),
+            dst: Dest::Tensix(ta, DST + len),
+            len,
+            signal: Signal::Tensix(ta, CREDIT),
+        }],
+        1,
+    )
+    .unwrap();
+    if start == Start::LateHostWrite {
+        a.write32(wa, ta, u64::from(CREDIT), 1).unwrap();
+        let _ = a.read32(wa, ta, u64::from(CREDIT)).unwrap();
+        // Card 0's first half lands and adds to card 1's word ...
+        mo.wait_word(b, wb, out.b, tb, u64::from(CREDIT), 1)
+            .unwrap();
+        // ... before the host's write of card 1's round 1 does.
+        b.write32(wb, tb, u64::from(CREDIT), 1).unwrap();
+    }
+    let words = |a: &mut Dev<'_>, b: &mut Dev<'_>| {
+        [
+            a.read32(wa, ta, u64::from(CREDIT)).unwrap(),
+            b.read32(wb, tb, u64::from(CREDIT)).unwrap(),
+        ]
+    };
+    let mut done = 0u32;
+    for chain in 0..chains {
+        let to = done + rounds;
+        mh.set_queue_limit(b, wb, Dir::BToA, to).unwrap();
+        mo.set_queue_limit(a, wa, Dir::AToB, to).unwrap();
+        if let Err(e) = mo.wait_word(a, wa, home.a, ta, u64::from(CREDIT), to + 1) {
+            return Err((format!("chain {chain}, card 0: {e}"), words(a, b)));
+        }
+        if let Err(e) = mh.wait_word(b, wb, out.b, tb, u64::from(CREDIT), to + 1) {
+            return Err((format!("chain {chain}, card 1: {e}"), words(a, b)));
+        }
+        done = to;
+    }
+    let whole: Vec<u8> = h0.iter().chain(&h1).copied().collect();
+    assert_eq!(
+        read(a, wa, ta, u64::from(DST), 2 * len as usize),
+        whole,
+        "{len} B, card 0"
+    );
+    assert_eq!(
+        read(b, wb, tb, u64::from(DST), 2 * len as usize),
+        whole,
+        "{len} B, card 1"
+    );
+    a.tick(300_000);
+    let n = done;
+    let (s_out, r_out) = (
+        Mover::state(a, wa, out.a).unwrap(),
+        Mover::state(b, wb, out.b).unwrap(),
+    );
+    let (r_home, s_home) = (
+        Mover::state(a, wa, home.a).unwrap(),
+        Mover::state(b, wb, home.b).unwrap(),
+    );
+    for (who, st) in [("out sender", s_out), ("home sender", s_home)] {
+        assert_eq!(
+            (st.error, st.issued, st.sent, st.acked),
+            (0, n, n, n),
+            "{len} B, {who}: {st:?}"
+        );
+    }
+    for (who, st) in [("out receiver", r_out), ("home receiver", r_home)] {
+        assert_eq!(
+            (st.error, st.received, st.signalled),
+            (0, n, n),
+            "{len} B, {who}: {st:?}"
+        );
+    }
+    let w = words(a, b);
+    for l in [out, home] {
+        a.park_e1(wa, l.a).unwrap();
+        b.park_e1(wb, l.b).unwrap();
+    }
+    Ok(w)
+}
+
 /// Stage 2 of F2's silicon run in one process, the way `silicon_bench_eth_hop`
-/// drives it: a two-link ping-pong, then the exchange chain at 4, 8, 16 and
-/// 64 KiB, fresh movers for each size, each card's arrivals its next round's
-/// doorbell, the host raising both limits a chain at a time. Run
-/// `1795960810`'s second `exchange` stalled on silicon in its 64 KiB chain
-/// (card 0's arrivals stuck at 5,932 of 6,001); this is the protocol with no
-/// silicon timing, over enough rounds that a missing ring, a lost signal or a
-/// limit off by one would stop it. Every end's state is checked at the end:
-/// no error, every send acknowledged, one signal a transfer.
+/// drives it now: a two-link ping-pong, then the exchange chain at 4, 8, 16 and
+/// 64 KiB, fresh movers for each size, both credit words preset before the
+/// queues load. Every end's state is checked after each size (no error, every
+/// send acknowledged, one signal a transfer) and each word ends one ahead of
+/// the rounds.
 #[test]
 fn the_benchs_exchange_sequence_runs_to_the_end_at_every_size() {
-    use tt_kernels::link::EndState;
     in_two_chips(|a, wa, b, wb| {
-        let (ta, tb) = (tensix(3, 4), tensix(4, 4));
-        const DST: u32 = 0x10_0000;
         const ROUNDS: u32 = 60;
-        const CHAINS: u32 = 3;
+        let (ta, tb) = (tensix(3, 4), tensix(4, 4));
         let (out, home) = (link(0), link(1));
-        // The two-link ping-pong first, as the bench ran it.
         {
+            const DST: u32 = 0x10_0000;
             let data = pattern(4096, 9);
             a.write_fenced(wa, ta, 0x8_0000, &data).unwrap();
             let mut mo = Mover::start(a, wa, b, wb, out, tt_firmware_images::ETH_E1).unwrap();
@@ -687,103 +848,31 @@ fn the_benchs_exchange_sequence_runs_to_the_end_at_every_size() {
             }
         }
         for len in [4u32 << 10, 8 << 10, 16 << 10, 64 << 10] {
-            let (h0, h1) = (
-                pattern(len as usize, len as u8 ^ 1),
-                pattern(len as usize, len as u8 ^ 2),
-            );
-            a.write_fenced(wa, ta, u64::from(DST), &h0).unwrap();
-            a.write_fenced(wa, ta, u64::from(DST + len), &vec![0xEE; len as usize])
-                .unwrap();
-            b.write_fenced(wb, tb, u64::from(DST), &vec![0xEE; len as usize])
-                .unwrap();
-            b.write_fenced(wb, tb, u64::from(DST + len), &h1).unwrap();
-            a.write_fenced(wa, ta, u64::from(CREDIT), &[0; 16]).unwrap();
-            b.write_fenced(wb, tb, u64::from(CREDIT), &[0; 16]).unwrap();
-            let mut mo = Mover::start(a, wa, b, wb, out, tt_firmware_images::ETH_E1).unwrap();
-            let mut mh = Mover::start(a, wa, b, wb, home, tt_firmware_images::ETH_E1).unwrap();
-            mo.load_queue(
-                a,
-                wa,
-                Dir::AToB,
-                Doorbell::Tensix(ta, CREDIT),
-                &[Transfer {
-                    src: Source::Tensix(ta, DST),
-                    dst: Dest::Tensix(tb, DST),
-                    len,
-                    signal: Signal::Tensix(tb, CREDIT),
-                }],
-                1,
-            )
-            .unwrap();
-            mh.load_queue(
-                b,
-                wb,
-                Dir::BToA,
-                Doorbell::Tensix(tb, CREDIT),
-                &[Transfer {
-                    src: Source::Tensix(tb, DST + len),
-                    dst: Dest::Tensix(ta, DST + len),
-                    len,
-                    signal: Signal::Tensix(ta, CREDIT),
-                }],
-                1,
-            )
-            .unwrap();
-            let mut done = 0u32;
-            for chain in 0..CHAINS {
-                let to = done + ROUNDS;
-                mh.set_queue_limit(b, wb, Dir::BToA, to).unwrap();
-                mo.set_queue_limit(a, wa, Dir::AToB, to).unwrap();
-                if chain == 0 {
-                    a.write32(wa, ta, u64::from(CREDIT), 1).unwrap();
-                    let _ = a.read32(wa, ta, u64::from(CREDIT)).unwrap();
-                    b.write32(wb, tb, u64::from(CREDIT), 1).unwrap();
-                }
-                mo.wait_word(a, wa, home.a, ta, u64::from(CREDIT), to + 1)
-                    .unwrap_or_else(|e| panic!("{len} B, chain {chain}, card 0: {e}"));
-                mh.wait_word(b, wb, out.b, tb, u64::from(CREDIT), to + 1)
-                    .unwrap_or_else(|e| panic!("{len} B, chain {chain}, card 1: {e}"));
-                done = to;
-            }
-            let whole: Vec<u8> = h0.iter().chain(&h1).copied().collect();
+            let w = exchange_chain(a, wa, b, wb, len, ROUNDS, 3, Start::Preset)
+                .unwrap_or_else(|(e, w)| panic!("{len} B: {e}, words {w:?}"));
             assert_eq!(
-                read(a, wa, ta, u64::from(DST), 2 * len as usize),
-                whole,
-                "{len} B, card 0"
+                w,
+                [3 * ROUNDS + 1; 2],
+                "{len} B: each word one ahead of the rounds"
             );
-            assert_eq!(
-                read(b, wb, tb, u64::from(DST), 2 * len as usize),
-                whole,
-                "{len} B, card 1"
-            );
-            a.tick(300_000);
-            let n = done;
-            let ends: [(EndState, EndState); 2] = [out, home].map(|l| {
-                (
-                    Mover::state(a, wa, l.a).unwrap(),
-                    Mover::state(b, wb, l.b).unwrap(),
-                )
-            });
-            let (s_out, r_out) = ends[0];
-            let (r_home, s_home) = ends[1];
-            for (who, st) in [("out sender", s_out), ("home sender", s_home)] {
-                assert_eq!(
-                    (st.error, st.issued, st.sent, st.acked),
-                    (0, n, n, n),
-                    "{len} B, {who}: {st:?}"
-                );
+        }
+    });
+}
+
+/// Negative control for run `1795962449`'s stall: a host write of a credit
+/// word that an E1 has already added to overwrites the addition, and the chain
+/// stops with that card's word one short -- the silicon dump's state exactly
+/// (card 1's word 1,000 of 1,001, every end idle at its limit, no error).
+#[test]
+fn a_host_write_after_an_arrival_loses_it_and_stops_the_chain() {
+    in_two_chips(|a, wa, b, wb| {
+        const ROUNDS: u32 = 20;
+        match exchange_chain(a, wa, b, wb, 4096, ROUNDS, 1, Start::LateHostWrite) {
+            Err((why, words)) => {
+                assert!(why.contains("card 1"), "{why}");
+                assert_eq!(words, [ROUNDS + 1, ROUNDS], "card 1's word one short");
             }
-            for (who, st) in [("out receiver", r_out), ("home receiver", r_home)] {
-                assert_eq!(
-                    (st.error, st.received, st.signalled),
-                    (0, n, n),
-                    "{len} B, {who}: {st:?}"
-                );
-            }
-            for l in [out, home] {
-                a.park_e1(wa, l.a).unwrap();
-                b.park_e1(wb, l.b).unwrap();
-            }
+            Ok(w) => panic!("the late write lost nothing: words {w:?}"),
         }
     });
 }

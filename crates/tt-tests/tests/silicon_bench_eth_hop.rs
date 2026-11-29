@@ -105,12 +105,16 @@ impl Pair<'_> {
         self.b.park_e1(&self.wb, l.b).unwrap();
     }
 
-    fn zero_credit(&mut self) {
+    /// Both cards' credit words (and the rest of their 16-byte units) to
+    /// `v`, fenced: only while no E1 can add to them.
+    fn set_credit(&mut self, v: u32) {
+        let mut unit = [0u8; 16];
+        unit[..4].copy_from_slice(&v.to_le_bytes());
         self.a
-            .write_fenced(&self.wa, self.ta, u64::from(CREDIT), &[0; 16])
+            .write_fenced(&self.wa, self.ta, u64::from(CREDIT), &unit)
             .unwrap();
         self.b
-            .write_fenced(&self.wb, self.tb, u64::from(CREDIT), &[0; 16])
+            .write_fenced(&self.wb, self.tb, u64::from(CREDIT), &unit)
             .unwrap();
     }
 }
@@ -118,8 +122,8 @@ impl Pair<'_> {
 /// A wait that failed: every end of `links` read twice, 20 ms apart (a
 /// heartbeat that moved is an end still running its loop), with both cards'
 /// credit words; then every E1 of `links` parked, so the child leaves no
-/// mover running; then the panic. Run `1795960810`'s `exchange` stalled with
-/// only one end's `ERROR` checked: a failed sender reads as a timeout.
+/// mover running; then the panic. Added after run `1795960810`'s `exchange` stalled with
+/// only one end's `ERROR` checked; it named run `1795962449`'s cause.
 fn stalled(p: &mut Pair<'_>, links: &[Link], what: &str, e: LinkError) -> ! {
     for sample in 0..2 {
         for l in links {
@@ -409,10 +413,15 @@ fn exchange() {
                 .unwrap();
             p.b.write_fenced(&p.wb, tb, u64::from(DST + len), &h1)
                 .unwrap();
-            p.zero_credit();
+            // Each card's arrival word is its own next round's doorbell, so
+            // both start one ahead -- round 1 is rung on both cards -- and are
+            // set, fenced, before either queue is loaded. Never written by the
+            // host after: a posted write landing after the other card's first
+            // arrival overwrites that addition, and the chain stops one short
+            // (run `1795962449`: card 1's word 1,000 of 1,001).
+            p.set_credit(1);
             let mut mo = p.start(out);
             let mut mh = p.start(home);
-            // Each card's arrival word is its own next round's doorbell.
             mo.load_queue(
                 p.a,
                 &p.wa,
@@ -441,8 +450,8 @@ fn exchange() {
                 1,
             )
             .unwrap();
-            // Round 1 is rung by the host on both cards (the producers'
-            // credits); every later round by the other card's arrival.
+            // Round 1 went as each queue loaded; every later round is rung
+            // by the other card's arrival.
             let mut us = Vec::new();
             let mut done = 0u32;
             for chain in 0..=CHAINS {
@@ -450,14 +459,6 @@ fn exchange() {
                 mh.set_queue_limit(p.b, &p.wb, Dir::BToA, to).unwrap();
                 let t0 = Instant::now();
                 mo.set_queue_limit(p.a, &p.wa, Dir::AToB, to).unwrap();
-                if chain == 0 {
-                    // Both doorbells start one ahead of the arrivals.
-                    // Card 0's ring lands before card 1's can make card 0
-                    // an arrival (a posted write could overwrite it).
-                    p.a.write32(&p.wa, ta, u64::from(CREDIT), 1).unwrap();
-                    let _ = p.a.read32(&p.wa, ta, u64::from(CREDIT)).unwrap();
-                    p.b.write32(&p.wb, tb, u64::from(CREDIT), 1).unwrap();
-                }
                 if let Err(e) = mo.wait_word(p.a, &p.wa, home.a, ta, u64::from(CREDIT), to + 1) {
                     stalled(
                         p,

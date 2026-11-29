@@ -1,8 +1,8 @@
 # Tensor parallelism across two cards
 
 Status (2026-11-29): **T0 written; T1 built, gated on ttsim and measured on silicon (stages 1-2: an exchange of 4-16 KiB
-is 2.5-3.0 us, under kill criterion 1 at the E1 level; one stall in stage 2 open); stage 3 (the mesh bench, the final
-verdict) waiting; T2 and T3's eager and traced exchange built and gated on ttsim (`tt_kernels::mesh`).** T4 not started. Lane: branch `tp-mesh`. Roadmap W10.
+is 2.5-3.0 us, under kill criterion 1 at the E1 level; one stall in stage 2: the bench's start, fixed); stage 3 (the mesh bench, the final
+verdict) waiting; the stall in stage 2's second process was the bench's own start (fixed); T2 and T3's eager and traced exchange built and gated on ttsim (`tt_kernels::mesh`).** T4 not started. Lane: branch `tp-mesh`. Roadmap W10.
 Tests of this lane are numbered `step290`-`step299` (other lanes are below 290).
 
 Two cabled p150a cards. Targets, in order (owner, 2026-11-29):
@@ -152,24 +152,29 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
   and about tt-metal's all-gather (~5 us). The doorbell read over the NoC and the signal's atomic cost ~1 us over a
   plain hop. What it does not include -- the exchange op's `CREDIT` / `WAIT_CREDIT` and its barrier on each card --
   is stage 3's (`silicon_bench_mesh_exchange`), which gives the final verdict.
-- [ ] **The stage-2 stall** (`1795960810`, second process, `exchange` at 64 KiB): card 0's arrival word stopped at 5,932
-  of 6,001 in the sixth chain, after 3 x 8,000 rounds at 4-16 KiB and 5,931 at 64 KiB had passed in the same process,
-  and after the first process's whole `exchange` (8,000 rounds a size) had passed. Not located: the wait read only one
-  end's `ERROR`, so a failed sender or the other card's receiver would show as this timeout. What is ruled out:
-  - **a protocol deadlock**: `step290_eth_queue::the_benchs_exchange_sequence_runs_to_the_end_at_every_size` runs the
-    bench's sequence on ttsim (a two-link ping-pong, then the exchange at all four sizes, fresh movers each) and
-    checks every end afterwards (no error, every send acknowledged, one signal a transfer);
-  - **state left by the previous process**: each size restarts both links' movers (the mailbox zeroed to
-    `queue::END`, the list rewritten) and zeroes the credit words, and the first three sizes passed in that process;
-    a leftover would stop the first chain, not the 5,932nd round of the fourth size.
-
-  Still open: a silicon-only loss (a TT-link retransmit, a signal's atomic, a landing count that does not drain within
-  `LANDING`'s bound -- that one sets `ERROR` on the unchecked receiver), or the base firmware on E0 using the link at
-  this rate (~400,000 transfers/s over two links). The bench now dumps every end's mailbox (`Mover::state`) twice, 20 ms
-  apart, with both credit words, and parks every E1 before it panics, so a recurrence names the end that stopped. **The
-  panicked child of `1795960810` left all four E1s running** (queue mode, card 0's E1 reading tile (3, 4)'s credit
-  word over the NoC) and tiles (3, 4) / (4, 4) unscrubbed: harmless to the next run, whose `Mover::start` parks and
-  restarts each E1 and whose harness scrubs the tiles. `Mesh` parks its E1s on drop, which an unwinding panic runs.
+- [x] **The stage-2 stall, rerun `1795962449`: found, a bug in the bench's start, fixed 2026-11-29.** The rerun's first
+  process passed again (exchange 2.460 / 2.632 / 2.999 / 5.208 us); its second stalled at **4 KiB**, chain 0, and the
+  new dump named it: all four E1s running, no error, both senders at their limit (sent = acknowledged = issued = 1,000),
+  both receivers at 1,000 received and signalled, card 0's word 1,001, **card 1's 1,000 of 1,001**. Each card's credit
+  word is both its sender's doorbell and the arrival word for the other card's halves. The bench started round 1 by
+  host writes *after* loading both queues: card 0's word (fenced), then card 1's, posted. Card 0's E1 sees its word,
+  sends, and its half's atomic add can reach card 1's word before the host's posted write of 1 does, which then
+  overwrites 2 with 1: card 1's sender is one round short from then on, and the chain stops one short at its limit.
+  A race of one hop (~1.4 us at 4 KiB) against a PCIe read and a posted write, decided by microseconds: it passed in
+  three processes and lost in one; nothing the first process left behind enters it (each size zeroes the words and
+  restarts the movers). Not silicon-only and not a lost packet.
+  - **Fix:** both words set to 1, fenced, before either queue is loaded; the host never writes them again.
+    `Mover::load_queue` now accepts a doorbell already past what the end has sent (it sends from the new list at once),
+    which it refused before. `Mesh` was not affected: it zeroes its words before any queue is loaded and never writes
+    them again.
+  - **Gates:** `step290_eth_queue::the_benchs_exchange_sequence_runs_to_the_end_at_every_size` (the bench's sequence in
+    the fixed order, every end checked, each word one ahead of the rounds) and its **negative control**
+    `a_host_write_after_an_arrival_loses_it_and_stops_the_chain` (the old order with the race made certain: the chain
+    stops with card 1's word one short, `[21, 20]`, the silicon dump's state); `step290` 11 of 11.
+  - **The first stall (`1795960810`, 64 KiB) does not match this cause:** it stopped mid-run (chain 5, round 5,932) on
+    card 0's wait, while this race acts only at chain 0 and leaves card 1 short, failing card 1's wait in chain 0 --
+    which that run, with the same waits, would have reported. It is still open; the dump and the parks stay in the
+    bench to name it if it recurs.
 - [ ] `silicon_bench_mesh_exchange` (silicon, cards 0 and 1, sessions on every tile; written and compiled, **not run**;
   its chain checked on ttsim by `step291_mesh_gather::a_trace_of_chained_exchanges_replays`): a trace of 96 chained
   `Mesh::exchange`s of a decode row's halves (F32 `[1, 512]` and `[1, 2048]`, the bytes of BF16 `[1, 1024]` and

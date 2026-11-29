@@ -514,10 +514,14 @@ impl Mover {
     /// list starts after: its first entry goes once the doorbell passes it.
     ///
     /// Never after a host-posted send in that direction. A list may be
-    /// reloaded only while the end is idle -- its doorbell, old and new, not
-    /// ahead of what it has sent -- so nothing pending is dropped or sent from
-    /// the wrong list. Every entry is checked here, so the mover is never
-    /// handed one it would refuse. Nothing moves until the doorbell rings.
+    /// reloaded only while the end is idle -- its old doorbell not ahead of
+    /// what it has sent -- so nothing pending is dropped or sent from the wrong
+    /// list. A new doorbell already past it sends from the new list at once:
+    /// that is how a chain whose doorbells are also its arrival words starts
+    /// (set each word, then load), since a host write to a word an E1 adds to
+    /// can overwrite an addition in flight (`silicon_bench_eth_hop`'s
+    /// `exchange`, run `1795962449`). Every entry is checked here, so the mover
+    /// is never handed one it would refuse.
     pub fn load_queue<T: Transport>(
         &mut self,
         d: &mut Device<T>,
@@ -638,13 +642,6 @@ impl Mover {
             }
             d.write32(w, c, mover::queue::LEN, 0)?;
             let _ = d.read32(w, c, mover::queue::LEN)?;
-        }
-        if let Doorbell::Tensix(at, addr) = doorbell {
-            if ahead(d.read32(w, at, u64::from(addr))?) {
-                return Err(LinkError::Invalid(
-                    "the new doorbell is already past what this end has sent",
-                ));
-            }
         }
         d.eth_write_fenced(w, tile, mover::queue::LIST, &bytes)?;
         if !pieces.is_empty() {
