@@ -562,3 +562,167 @@ fn replay_per_op_cost() {
         .unwrap_or_else(|e| panic!("{e}"));
     }
 }
+
+/// One replay's start, host-timed: `replay` alone (the issue), its sync, and the host stages of
+/// the issue (`HostStage::Replay*`) with their PCIe writes.
+struct Start {
+    issue_us: f64,
+    sync_us: f64,
+    check_us: f64,
+    catch_up_us: f64,
+    call_us: f64,
+    writes: u64,
+}
+
+fn start_once(s: &mut Card, t: TraceId) -> Start {
+    use tt_kernels::session::HostStage;
+    s.reset_host_times();
+    let t0 = Instant::now();
+    s.replay(t).unwrap();
+    let t1 = Instant::now();
+    s.sync().unwrap();
+    let t2 = Instant::now();
+    let h = s.host_times();
+    let stage = |st: HostStage| {
+        h.stages
+            .iter()
+            .find(|(x, _)| *x == st)
+            .map(|(_, v)| *v)
+            .unwrap()
+    };
+    let us = |st| stage(st).time.as_secs_f64() * 1e6;
+    Start {
+        issue_us: (t1 - t0).as_secs_f64() * 1e6,
+        sync_us: (t2 - t1).as_secs_f64() * 1e6,
+        check_us: us(HostStage::ReplayCheck),
+        catch_up_us: us(HostStage::ReplayCatchUp),
+        call_us: us(HostStage::ReplayCall),
+        writes: stage(HostStage::Replay).traffic.write_calls,
+    }
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// The replay's start against the units a trace runs on (roadmap W9, `docs/plans/replay-start.md`):
+/// a trace of one `relu` of a tile a unit, replayed back to back (no catch-up), and replayed right
+/// after a trace on two units, unsynced (every other unit catches up), each timed as its issue (`Session::replay`
+/// returning), the host stages inside it, and its sync. With firmware that stamps
+/// (`--feature profile`), one profiled replay places each unit's first stamp of its `CALL` on the
+/// host's time line: when the last unit started after the first (the start's skew on the card)
+/// and after the issue began. `SWEEP_TILES` (default `1,16,64,all`) picks the session sizes.
+///
+/// `cargo xtask bench --device 0 --filter silicon_probe_trace_replay::replay_start`
+#[test]
+#[ignore = "benchmark"]
+fn replay_start() {
+    use tt_kernels::session::Spread;
+    let card = device_index();
+    let sizes: Vec<String> = std::env::var("SWEEP_TILES")
+        .unwrap_or_else(|_| "1,16,64,all".into())
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .collect();
+    let reps = 31;
+    for size in sizes {
+        fork_scope(|| {
+            let choice = match size.as_str() {
+                "all" => TileChoice::All,
+                n => TileChoice::Count(n.parse().unwrap()),
+            };
+            let mut s = Session::open_card(card, tt_firmware_images::ROLES, choice)
+                .unwrap_or_else(|e| panic!("{e}"));
+            s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+                .unwrap();
+            let tiles = s.tiles().len();
+            s.set_spread(Spread::All);
+            let wide = chain_of(&mut s, 1, 32 * tiles, false);
+            s.set_spread(Spread::Fixed(2));
+            let pair = chain_of(&mut s, 1, 64, false);
+            s.set_spread(Spread::All);
+            for _ in 0..5 {
+                s.replay(wide).unwrap();
+                s.sync().unwrap();
+            }
+            for (case, before) in [("back to back", false), ("after a 2-unit trace", true)] {
+                let mut runs = Vec::with_capacity(reps);
+                for _ in 0..reps {
+                    // Not synced: the other units catch up on the pair's barriers.
+                    if before && tiles > 2 {
+                        s.replay(pair).unwrap();
+                    }
+                    runs.push(start_once(&mut s, wide));
+                }
+                let m = |f: fn(&Start) -> f64| median(runs.iter().map(f).collect());
+                let writes = runs[runs.len() / 2].writes;
+                println!(
+                    "MEASURE replay-start {case}, {tiles} units: issue {:.1} us ({:.2} us a unit; \
+                     check {:.1}, catch-up {:.1}, CALLs {:.1}; {writes} PCIe writes), sync {:.1} us",
+                    m(|r| r.issue_us),
+                    m(|r| r.issue_us) / tiles as f64,
+                    m(|r| r.check_us),
+                    m(|r| r.catch_up_us),
+                    m(|r| r.call_us),
+                    m(|r| r.sync_us),
+                );
+                for (what, f) in [
+                    ("issue", (|r: &Start| r.issue_us) as fn(&Start) -> f64),
+                    ("sync", |r: &Start| r.sync_us),
+                ] {
+                    tt_tests::bench::report(
+                        &format!("replay start, {case}, {what}, {tiles} units"),
+                        "us",
+                        "host",
+                        tt_tests::bench::Stats::of(runs.iter().map(f)),
+                    );
+                }
+            }
+            #[cfg(feature = "profile")]
+            start_skew(&mut s, wide, tiles);
+            s.release_trace(pair).unwrap();
+            s.release_trace(wide).unwrap();
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+/// One profiled replay of `t`: each unit's first `LIST_BEGIN` (its `CALL`'s scope) on the host's
+/// time line, against when `replay` was called.
+#[cfg(feature = "profile")]
+fn start_skew(s: &mut Card, t: TraceId, tiles: usize) {
+    s.set_profile_roles(false);
+    s.profile_start().unwrap();
+    let called = Instant::now();
+    s.replay(t).unwrap();
+    let issued = called.elapsed().as_secs_f64() * 1e6;
+    s.sync().unwrap();
+    let p = s.profile_stop().unwrap();
+    let mut starts: Vec<f64> = p
+        .units
+        .iter()
+        .filter_map(|u| {
+            let e = u
+                .events
+                .iter()
+                .find(|e| matches!(Event::decode(e.token), Event::List { begin: true, .. }))?;
+            let us = (e.cycles as f64 - u.counter_at_start as f64) / p.ticks_per_us;
+            let at = u.host_at_start.duration_since(called).as_secs_f64() * 1e6
+                - called.duration_since(u.host_at_start).as_secs_f64() * 1e6;
+            Some(at + us)
+        })
+        .collect();
+    starts.sort_by(f64::total_cmp);
+    let (Some(first), Some(last)) = (starts.first(), starts.last()) else {
+        println!("MEASURE replay-start skew, {tiles} units: no CALL stamped");
+        return;
+    };
+    println!(
+        "MEASURE replay-start skew, {tiles} units ({} stamped): issue {issued:.1} us; first unit \
+         started {first:.1} us after the call, the last {last:.1} (skew {:.1} us, median unit {:.1})",
+        starts.len(),
+        last - first,
+        starts[starts.len() / 2],
+    );
+}

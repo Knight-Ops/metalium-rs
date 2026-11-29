@@ -1306,10 +1306,19 @@ pub enum HostStage {
     RestoreDrain,
     /// The part of [`HostStage::Restore`] spent queueing the B movers' copies.
     RestoreQueue,
+    /// The whole of starting a replay ([`Session::replay`]), up to its return: what follows.
+    Replay,
+    /// A replay's units' movers checked and their programs' residency checked (restores
+    /// themselves are [`HostStage::Restore`]).
+    ReplayCheck,
+    /// A replay's catch-ups: a wait-only barrier list on each unit that sat out barriers.
+    ReplayCatchUp,
+    /// A replay's start on its units: each unit's `CALL` written to its mover.
+    ReplayCall,
 }
 
 impl HostStage {
-    pub const ALL: [HostStage; 14] = [
+    pub const ALL: [HostStage; 18] = [
         HostStage::Enqueue,
         HostStage::Segments,
         HostStage::Ensure,
@@ -1324,6 +1333,10 @@ impl HostStage {
         HostStage::Restore,
         HostStage::RestoreDrain,
         HostStage::RestoreQueue,
+        HostStage::Replay,
+        HostStage::ReplayCheck,
+        HostStage::ReplayCatchUp,
+        HostStage::ReplayCall,
     ];
 }
 
@@ -7384,6 +7397,13 @@ impl<T: Transport> Session<T> {
     /// (`tt_isa::dm::op::CALL`), queued like any op. Between replays,
     /// [`Session::write`] puts new values into the tensors it reads.
     pub fn replay(&mut self, id: TraceId) -> Result<(), TensorError> {
+        let start = self.mark();
+        let r = self.replay_inner(id);
+        self.stage(HostStage::Replay, start);
+        r
+    }
+
+    fn replay_inner(&mut self, id: TraceId) -> Result<(), TensorError> {
         if self.capture.is_some() {
             return Err(TraceError::Capturing.into());
         }
@@ -7395,6 +7415,7 @@ impl<T: Transport> Session<T> {
         }
         // A mover stopped since (a failed list) starts here, which moves the
         // epoch on as well.
+        let check = self.mark();
         for u in 0..self.units.len() {
             self.ensure_unit(u)?;
         }
@@ -7419,12 +7440,16 @@ impl<T: Transport> Session<T> {
                 self.restore_programs(u, id)?;
             }
         }
+        self.stage(HostStage::ReplayCheck, check);
         // Every unit that runs the trace starts after the ops before it.
+        let catch_up = self.mark();
         for (u, call) in calls.iter().enumerate() {
             if call.is_some() {
                 self.catch_up(u)?;
             }
         }
+        self.stage(HostStage::ReplayCatchUp, catch_up);
+        let start_calls = self.mark();
         // The profile mode stamps a window of the trace's ops on every unit.
         let window = match self.profiler.is_some() {
             true => Some(self.profile_window(id)),
@@ -7469,6 +7494,7 @@ impl<T: Transport> Session<T> {
             // the host.
             r.forget_tile_state();
         }
+        self.stage(HostStage::ReplayCall, start_calls);
         // The arrivals the capture counted: each captured barrier's units.
         self.barriers = self.barriers.wrapping_add(barriers);
         if barriers > 0 {

@@ -13,6 +13,8 @@ The chronology is the [Change log](#change-log).
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [G2.0: small-op families bounded by the free-op probe](#g20-small-op-families-bounded-by-the-free-op-probe-2026-11-29-card-0) | 2026-11-29 | `TT_PROBE_FREE_OPS` (generic free-op bound): 1.7B batch 1 adds -3.5 to -4.2%, +`silu_mul` -4.6%; batch 32 adds -2.2%, +`silu_mul` -6.4%; Qwen3.5-4B (residency off) element-wise -14.5%, `float_mul` -5.2%, adds / subs / `silu_mul` alone -3.2 / -2.6 / -2.9%; prefill `norm_tail` -7.8% (128 tokens), -5.3% (256); Inkling 2 Mini element-wise -22.1%, `float_tanh` -2.3%; the built add+norm +0.6% on reference (deleted); card 0 |
+| [W9: the card's go and the sync's read on silicon](#w9-the-cards-go-and-the-syncs-read-on-silicon-2026-11-29-card-0) | 2026-11-29 | the go: issue 100 -> 10 us at 120 units, but flat on one card's training step and +15% / +26% on the DP pair: killed. The sync's read: MNIST training 1.31-1.34 -> 1.14-1.15 ms (-13%), 784-128-10 -16%, DP MNIST 2.26 -> 1.74-1.80, the 1.7B batch-1 decode -3.2% |
+| [W9: a replay's start and its sync, metered](#w9-a-replays-start-and-its-sync-metered-2026-11-29-card-0) | 2026-11-29 | the issue ~0.85 us a unit (107 us at 120 units, 97% the `CALL` stores) and the card's start skew the same; the sync 2.8 us a unit (341 us at 120), five uncached reads a drained queue. Start by the card's go and a read a unit built; silicon pending |
 | [A sync, a read a unit](#a-sync-a-read-a-unit-2026-11-29-card-0) | 2026-11-29 | a drained queue's poll one uncached read, not five: MNIST training 1.31-1.34 -> 1.14-1.15 ms a step (-13%), 784-128-10 1.11-1.12 -> 0.91-0.96 (-16%), the transformer flat, the 1.7B batch-1 decode 7.81-7.82 -> 7.54-7.58 ms (-3.2%) |
 | [F3: the writer's drain bounded](#f3-the-writers-drain-bounded-2026-11-28-card-0) | 2026-11-28 | which writes the next op leaves alone, per op and unit (the profile mode's new F3 ceiling): decode 0.8-2.2% of a step as an upper bound, 0.6-1.1% pro rata, on the 1.7B at batch 1 and 32 and Qwen3.5-4B; Qwen's 16-token prefill chunk 4.7-5.3% / 2.9-3.5%. Killed for decode, not built |
 | [B's read table read in place: the merge's 0.4 ms back](#bs-read-table-read-in-place-the-merges-04-ms-back-2026-11-28-card-1) | 2026-11-28 | the merged tree's +0.40 / +0.41 ms on Inkling 2 Mini bisected to main's `c8ec5e5` (a per-record copy of B's read table out of L1); the table kept in B's local data RAM and read in place: **85.2 / 91.6 ms** again, the gather's tile read 216.6 -> 213.6 cycles; card 1 |
@@ -592,6 +594,95 @@ pro rata:
   upper bound. Edge credits won 3.3% there too (D3b).
 
 **Verdict: killed for decode, not built** (failed-approaches row "F3"). D3, and with it Phase D, is closed.
+
+## W9: a replay's start and its sync, metered (2026-11-29, card 0)
+
+Roadmap W9, "The replay's start"; plan [replay-start.md](../plans/replay-start.md). `w9-replay-start` at `fb04df3`,
+release, card 0 (cards reset first; the coordinating session ran them). `silicon_probe_trace_replay::replay_start`: a
+one-`relu` trace a tile a unit, 31 replays a case, medians. Runs `1795976190` (unprofiled) and `1795976201`
+(`--feature profile`, which adds the skew).
+
+| Units | Issue (`Session::replay`) | a unit | `CALL` stores (`ReplayCall`) | PCIe writes | Sync after it | Start skew on the card (profile build) |
+|---|--:|--:|--:|--:|--:|--:|
+| 1 | 1.1 us | 1.1 | 0.8 | 3 | 13.3 us | 0 (first unit 3.6 us after the call) |
+| 16 | 12.8 | 0.80 | 12.2 | 48 | 52.9 | 20.0 |
+| 64 | 54.1 | 0.85 | 52.4 | 192 | 183.7 | 88.0 |
+| 120 | **107.3** | 0.89 | **104.2 (97%)** | 360 | **341.0** | **180.7** (issue 185.8 in that build) |
+
+- **The issue is the stores:** three a unit (the entry, its slot, the head), ~0.29 us each; the checks 2.5 us and the
+  catch-ups 0.3 at 120 units. The DP lane's inferred 1.8 us a unit was twice this.
+- **The card starts the units one by one as their stores land:** the last unit starts at the end of the issue, so the
+  issue is also the trace's start skew on the card, and a traced step's first barrier waits for it.
+- **The sync grows 2.8 us a unit, and it is the host's completion poll:** a drained queue cost five uncached reads
+  (`DataMover::refresh` read the error word and `QUEUE_DONE`, `wait_for` then read `TRACE_PROGRESS` and refreshed
+  again), ~0.56 us each. Neither the start (absorbed in the issue) nor the end barrier (13.3 us on one unit, op
+  included) grows with the units.
+- **The "after a 2-unit trace" case measured no catch-up:** it synced between the traces, and a sync marks every unit
+  caught up. Since corrected (unsynced) in the bench.
+- **Built from it** (silicon pending): the poll reads `QUEUE_DONE` alone for a drained queue (a read a unit, not five);
+  and a replay's units started by the card's go: start records in pinned host memory and one `START_GO` on unit 0's
+  B, multicast to the others, each B reading its own record (`docs/plans/replay-start.md` Phase 2). Predicted at 120
+  units: issue ~10-15 us, skew ~3-5 us, sync ~80 us.
+
+## W9: the card's go and the sync's read on silicon (2026-11-29, card 0)
+
+`w9-replay-start` `62970fd`, release, card 0, the owner's runs. **Correctness:** `step283_replay_go`, `step208`, `step39`,
+`step172`, `step173` 17 of 17 (`1795978827`); `step12_mnist`'s single-card tests 7 of 7 (`1795978856`); `step188`'s
+`traced_generation_equals_the_eager_one` (`1795978870`); smoke 840 of 841 (`1795979110`), the miss
+`step168_smollm2_mixed_precision::f16_weights` timing out at 120.41 s, which passes at 120.01 s without this change (a
+gate at the default limit: given 240 s in `LONG`).
+
+**The meter, the go against `CALL`s** (`1795980527`; issue / sync, us):
+
+| Units | Back to back, go | Back to back, `CALL`s | After an unsynced 2-unit trace, go | ... `CALL`s |
+|---|--:|--:|--:|--:|
+| 16 | 2.9 / 27.7 | 13.0 / 27.6 | 16.9 / 27.6 (catch-ups 14.2) | 23.9 / 27.6 (10.9) |
+| 64 | 5.8 / 74.9 | 51.9 / 70.2 | 69.9 / 75.8 (64.2) | 101.1 / 70.6 (49.1) |
+| 120 | **10.0 / 130.4** (6 PCIe writes) | 100.4 / 121.6 (360) | 134.3 / 131.2 (124.3; 478 writes) | 200.3 / 121.9 (95.9; 714) |
+
+- **The go's sync is ~9 us longer because the issue no longer hides the card's run.** With `CALL`s the early units run
+  their trace while the host is still writing the late ones' (100 us), so the sync finds them done; with the go the
+  issue returns after 10 us and the sync waits for the whole run, plus the go's own latency (unit 0's list, the
+  release's multicast, each unit's 32-byte read of its record from host memory). Replay and sync together: **140.4
+  against 222.0 us at 120 units, 80.7 against 122.1 at 64.**
+- **The go's catch-ups cost 4 stores a unit, the `CALL` path's 3** (124.3 against 95.9 us, 478 = 6 + 118 x 4 writes):
+  a catch-up is the first list a unit gets after a start by the card, so it also writes `dm::START_SLOT` into the
+  start's slot. Unsynced after another trace, catch-ups dominate the issue (Phase 1 would fold them into the records).
+- **The sync's read:** with a read a drained queue, the sync after a one-`relu` replay at 120 units is 121.6 us (was
+  341.0, `1795976190`), ~0.9 us a unit.
+
+**`bench_training`, card 0, ms a step** (ABBA):
+
+| Step | `main` | W9 | W9, `TT_REPLAY_GO=0` | W9, go |
+|---|--:|--:|--:|--:|
+| MNIST, the default | 1.31, 1.34 | 1.15, 1.14 | 1.13, 1.10 | 1.14, 1.13 |
+| MNIST 784-128-10 | 1.12, 1.11 | 0.91, 0.96 | 0.94, 0.93 | 0.97, 0.93 |
+| The transformer | 3.75, 3.76 | 3.73, 3.74 | 3.74, 3.74 | 3.75, 3.73 |
+
+Runs: `main` `1795981006`, `1795981215`; W9 `1795981069`, `1795981142`; the go's own ABBA `1795980636`, `1795980710`,
+`1795980781`, `1795980849`. **The sync's read is the win (-13% / -16%); the go gains nothing on one card.** Every
+burn-tt traced run syncs before its inputs' write and after the replay (`burn_tt::server::run_trace`,
+`run_generic_trace`), so the go's ~80 us at 120 units is the only difference left; the step does not show it.
+Next: the sync's read alone against `main` on the 1.7B decode (the 0.5% rule), and the go on the two-card DP step
+(where card 1's start is on the critical path) before its kill.
+
+**The go on the DP pair, and its kill** (owner's runs, cards 0 and 1, `w9-dp-measure` `6c3a58b` = `62970fd` merged into
+dp-training `3215cf9`, `tt-mnist --data-parallel 0,1 --ethernet`, ABBA, A `TT_REPLAY_GO=0`, B the go; `cargo run`, no
+run IDs):
+
+| Step | A (`CALL`s) | B (the go) | |
+|---|--:|--:|--:|
+| MNIST, ms | 1.74 / 1.80 (issue 0.265 / 0.240, wait 1.136 / 1.153) | 2.04 / 2.03 (issue 0.383 / 0.356, wait 1.246 / 1.229) | **+15%** |
+| The transformer, ms | 4.23 / 4.20 (issue 0.076 / 0.072) | 5.33 / 5.33 (issue **1.159 / 1.138**) | **+26%** |
+
+The go loses on the pair too, its issue 15x on the transformer (not isolated). **Killed and deleted** (failed-approaches,
+"Firmware"); B's profile room back to 1,180 bytes. **The sync's read on the pair:** arm A is dp-training with the read
+and without the go: DP MNIST **1.74-1.80 ms against 2.26** at `3215cf9` (-20 to -23%).
+
+**The 1.7B decode at batch 1, the 0.5% rule** (card 0, `traced_generation_stream_ceiling`, the performance contract,
+32-token prompt; ABBA, A `main` `2051b59` `1795982118` / `1795983278`, B `w9-sync-read` `9f816f9` `1795982513` /
+`1795982895`): decode step **7.809 / 7.823 -> 7.578 / 7.542 ms (-3.2%)**; 32-token prefill 18.236 / 18.222 -> 18.008 /
+17.985 ms (-1.3%). It clears the rule and gains.
 
 ## A sync, a read a unit (2026-11-29, card 0)
 
