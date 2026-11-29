@@ -502,6 +502,22 @@ overlapped between the cards) is the next host share.
 3. The exchange's remaining ~0.25 ms (Z-#3; the TP ring missed its kill line, so it stays parked): ~0.15 ms more.
 The transformer is at its prediction (1.79x); its host share is small (16 units a card).
 
+**The exchange's barriers** (2026-11-29): `tp-mesh`'s `ed52c4b` cherry-picked (its `barriers.rs` change only, as
+`e3cfef1`; its TP-lane tests left on `tp-mesh`). Before it, a trace's barrier pruning took the exchange op's bell and
+arrival words for unit 0's own L1, so a replay (not the capture's own run) dropped the barriers on both sides of every
+exchange: the sender could be rung before every unit had written the sent tensor, and the next op could read the
+received tensor before it arrived. The silicon DP gates passed regardless. Why, measured on ttsim at twelve tiles a
+card: the DP step's fold reads the card's own gradient as well as the received one, so the own gradient's producer keeps
+a barrier after the exchange whatever the exchange's words are taken for, and the step's replays matched with the
+fix undone (`probe_mesh_words_local`). That is structure, not a guarantee. New gates in `step296` (7 of 7 on ttsim):
+- `traced_dp_keeps_its_barriers_at_twelve_tiles_with_a_card_behind`: the traced DP step (a `[256, 384]` `Linear`,
+  gradients over the twelve units) equals the eager host-staged steps bit for bit over four replays, with neither card
+  held back, card 0 and card 1 held back (a product queued on it before the replay).
+- `a_pair_trace_keeps_the_exchange_barriers_at_twelve_tiles`: through burn-tt's `PairTrace`, a product over twelve units,
+  its exchange and a consumer reading only the received tensor; each card reads the other's product bit for bit,
+  with and without a card held back. **Negative control** (ttsim only): with the fix undone, round 1 already reads
+  wrong.
+
 ## Stage 3: from the zero-copy proposal (queued; measure first)
 
 The TP lane's proposal (`docs/proposals/zero-copy.md` on `tp-mesh`, read-only here) ranks two training items.

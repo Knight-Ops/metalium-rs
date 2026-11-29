@@ -479,3 +479,252 @@ fn a_capture_that_panics_leaves_neither_card_capturing() {
         assert_eq!(bits(&got(1)), bits(&x[0]), "card 1 replayed card 0's input");
     });
 }
+
+/// The exchange's barriers survive a replay (`tt_kernels::barriers`, fixed in `tp-mesh`'s
+/// `ed52c4b`): at twelve tiles a card, with gradients that span them, the traced step's replays
+/// equal the eager host-staged steps bit for bit, with neither card held back, card 0 held back
+/// and card 1 held back (a product queued on it before the replay). Before the fix a replay could
+/// ring the sender before every unit had written the gradient, and fold the peer's gradient before
+/// it arrived; the capture's own run kept every barrier, so only replays were wrong.
+///
+/// No negative control here: with the exchange's words analysed as unit-local again
+/// (`barriers::probe_mesh_words_local`) this step still matched (ttsim, 2026-11-29). Its fold
+/// reads the card's own gradient as well as the received one, and that dependency on the
+/// gradient's producer keeps the barrier after the exchange whatever the exchange's words are
+/// classified as. The mechanism gate below, whose consumer reads only the received tensor, is the
+/// one that sees the bug.
+#[test]
+fn traced_dp_keeps_its_barriers_at_twelve_tiles_with_a_card_behind() {
+    const W_IN: usize = 256;
+    const W_OUT: usize = 384;
+    const ROUNDS: usize = 4;
+    let wide = |device: &TtDevice| -> Lin<Ad> {
+        let mut s = 0xbeef;
+        let w: Vec<f32> = (0..W_IN * W_OUT).map(|_| unit(&mut s) * 0.0625).collect();
+        let b: Vec<f32> = (0..W_OUT).map(|_| unit(&mut s) * 0.0625).collect();
+        Lin {
+            l: Linear {
+                weight: Param::from_tensor(Tensor::from_data(
+                    TensorData::new(w, [W_IN, W_OUT]),
+                    device,
+                )),
+                bias: Some(Param::from_tensor(Tensor::from_data(
+                    TensorData::new(b, [W_OUT]),
+                    device,
+                ))),
+            },
+        }
+    };
+    let rows = |step: usize, r: usize| -> (Vec<f32>, Vec<i32>) {
+        let mut s = (step * 11 + r * 17 + 3) as u64;
+        let x = (0..ROWS * W_IN).map(|_| unit(&mut s)).collect();
+        let y = (0..ROWS)
+            .map(|i| ((i * 7 + step * 5 + r) % W_OUT) as i32)
+            .collect();
+        (x, y)
+    };
+    let batch_t = |step: usize, r: usize, dev: &TtDevice| {
+        let (x, y) = rows(step, r);
+        (
+            Tensor::<Ad, 2>::from_data(TensorData::new(x, [ROWS, W_IN]), dev),
+            Tensor::<Ad, 1, Int>::from_data(TensorData::new(y, [ROWS]), dev),
+        )
+    };
+    // Eager, host-staged: the reference, every round's losses on both ranks.
+    let eager = |d: [TtDevice; 2]| -> Vec<Vec<u32>> {
+        let mut replicas = dp::replicate(wide(&d[0]), &d);
+        let mut optims = vec![SgdConfig::new().init(), SgdConfig::new().init()];
+        let mut losses = Vec::new();
+        for step in 0..=ROUNDS {
+            let (next, l) = dp::step(
+                replicas,
+                &mut optims,
+                LR,
+                &TtReducer,
+                ReduceOp::Mean,
+                |m, r| {
+                    let (x, y) = batch_t(step, r, &d[r]);
+                    loss_of(m, x, y)
+                },
+            );
+            replicas = next;
+            losses.push(
+                l.into_iter()
+                    .map(|l| l.into_scalar().elem::<f32>().to_bits())
+                    .collect(),
+            );
+        }
+        losses
+    };
+    // Traced over Ethernet, `lag` naming a card held back before each replay.
+    let traced = |d: [TtDevice; 2], lag: Option<usize>| -> Vec<Vec<u32>> {
+        let replicas = dp::replicate(wide(&d[0]), &d);
+        let mut optims = vec![SgdConfig::new().init(), SgdConfig::new().init()];
+        let inputs: Vec<Vec<TtTensor>> = d
+            .iter()
+            .enumerate()
+            .map(|(r, dev)| {
+                let (x, y) = batch_t(0, r, dev);
+                let x = tt_mnist::trace::primitive_float(x);
+                let y = tt_mnist::trace::primitive_int(y);
+                x.ensure_resident();
+                y.ensure_resident();
+                vec![x, y]
+            })
+            .collect();
+        let (t, first) = TracedDpMesh::capture(d, replicas, &mut optims, LR, &inputs, |m, ins| {
+            let x = Tensor::<Ad, 2>::from_inner(Tensor::from_primitive(TensorPrimitive::Float(
+                ins[0].clone(),
+            )));
+            let y = Tensor::<Ad, 1, Int>::from_inner(Tensor::from_primitive(ins[1].clone()));
+            loss_of(m, x, y)
+        })
+        .unwrap_or_else(|e| panic!("capturing at twelve tiles: {e}"));
+        let mut losses = vec![first.iter().map(|l| l.to_bits()).collect::<Vec<_>>()];
+        for step in 1..=ROUNDS {
+            // A product queued on the lagging card, unsynced: its trace starts behind the other's.
+            let held = lag.map(|c| {
+                let a = Tensor::<TtBackend, 2>::from_data(
+                    TensorData::new(normals(64 * 1024, 7), [64, 1024]),
+                    &d[c],
+                );
+                let b = Tensor::<TtBackend, 2>::from_data(
+                    TensorData::new(normals(1024 * 256, 8), [1024, 256]),
+                    &d[c],
+                );
+                a.matmul(b)
+            });
+            let batches = (0..2)
+                .map(|r| {
+                    let (x, y) = rows(step, r);
+                    vec![
+                        InputPayload::F32(x),
+                        InputPayload::Bits(y.into_iter().map(|v| v as u32).collect()),
+                    ]
+                })
+                .collect();
+            let s = t
+                .step(batches)
+                .unwrap_or_else(|e| panic!("replay {step}, lag {lag:?}: {e}"));
+            drop(held);
+            losses.push(s.losses.iter().map(|l| l.to_bits()).collect());
+        }
+        losses
+    };
+    let twelve = Config {
+        tiles: Some(burn_tt::TileChoice::Count(12)),
+        ..Config::default()
+    };
+    for lag in [None, Some(0), Some(1)] {
+        with_mesh_pair(twelve, |d| {
+            let want = eager(d);
+            assert_eq!(traced(d, lag), want, "traced at twelve tiles, lag {lag:?}");
+        });
+    }
+}
+
+/// The pair trace's exchange keeps its barriers (`tt_kernels::barriers`, `tp-mesh`'s `ed52c4b`) at
+/// twelve tiles a card: a product over the twelve units, its result exchanged, and a consumer that
+/// reads only the received tensor, captured as one trace a card through burn-tt
+/// (`mesh_pair::PairTrace`), replayed with new inputs and either card held back. Each card's
+/// consumer reads the other card's product bit for bit (the same product run eagerly there).
+///
+/// **Negative control** (simulator only): with the exchange's words analysed as unit-local again
+/// (`barriers::probe_mesh_words_local`), a replay reads a stale or partial product (ttsim,
+/// 2026-11-29: round 1, neither card held back, card 0's read wrong).
+#[test]
+fn a_pair_trace_keeps_the_exchange_barriers_at_twelve_tiles() {
+    use burn_tt::mesh_pair::PairTrace;
+    const M: usize = 32;
+    const K: usize = 1024;
+    const N: usize = 1024;
+    const ROUNDS: u64 = 3;
+    let twelve = Config {
+        tiles: Some(burn_tt::TileChoice::Count(12)),
+        ..Config::default()
+    };
+    let t2 = |v: Vec<f32>, shape: [usize; 2], dev: &TtDevice| -> Tensor<TtBackend, 2> {
+        Tensor::<TtBackend, 2>::from_data(TensorData::new(v, shape), dev).to_device(dev)
+    };
+    let run = |d: [TtDevice; 2], lag: Option<usize>| {
+        let w: [Tensor<TtBackend, 2>; 2] =
+            [0, 1].map(|c| t2(normals(K * N, 500 + c as u64), [K, N], &d[c]));
+        let x: [TtTensor; 2] = [0, 1].map(|c| {
+            let t = t2(normals(M * K, 600 + c as u64), [M, K], &d[c])
+                .into_primitive()
+                .tensor();
+            t.ensure_resident();
+            t
+        });
+        let as_t = |t: &TtTensor| {
+            Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(t.clone()))
+        };
+        let (trace, _) = PairTrace::capture(d, [&x[0..1], &x[1..2]], || {
+            let g: Vec<TtTensor> = (0..2)
+                .map(|c| as_t(&x[c]).matmul(w[c].clone()).into_primitive().tensor())
+                .collect();
+            let [r0, r1] = exchange([&g[0], &g[1]]).unwrap();
+            let out = [r0, r1].map(|r| as_t(&r).mul_scalar(1.0).into_primitive().tensor());
+            let [o0, o1] = out;
+            ([vec![o0], vec![o1]], Vec::new())
+        })
+        .unwrap_or_else(|e| panic!("capturing at twelve tiles: {e}"));
+        for round in 1..=ROUNDS {
+            let xs: [Vec<f32>; 2] = [0, 1].map(|c| normals(M * K, 700 + 10 * round + c as u64));
+            // Each card's product run eagerly there: what the other card must read.
+            let want: Vec<Vec<u32>> = (0..2)
+                .map(|c| {
+                    bits(
+                        &t2(xs[c].clone(), [M, K], &d[c])
+                            .matmul(w[c].clone())
+                            .into_data()
+                            .to_vec::<f32>()
+                            .unwrap(),
+                    )
+                })
+                .collect();
+            let held = lag.map(|c| {
+                t2(normals(64 * 1024, 7), [64, 1024], &d[c]).matmul(t2(
+                    normals(1024 * 256, 8),
+                    [1024, 256],
+                    &d[c],
+                ))
+            });
+            let r = trace
+                .run([
+                    vec![InputPayload::F32(xs[0].clone())],
+                    vec![InputPayload::F32(xs[1].clone())],
+                ])
+                .unwrap_or_else(|e| panic!("replay {round}, lag {lag:?}: {e}"));
+            drop(held);
+            for c in 0..2 {
+                let got = bits(r.runs[c].outputs[0].as_f32().unwrap());
+                assert_eq!(
+                    got,
+                    want[1 - c],
+                    "round {round}, lag {lag:?}: card {c} read card {}'s product",
+                    1 - c
+                );
+            }
+        }
+    };
+    for lag in [None, Some(0), Some(1)] {
+        with_mesh_pair(twelve, |d| run(d, lag));
+    }
+    // The negative control replays a trace known to read too early: on the simulator only.
+    if cfg!(feature = "silicon") {
+        return;
+    }
+    let unordered = std::panic::catch_unwind(|| {
+        with_mesh_pair(twelve, |d| {
+            tt_kernels::barriers::probe_mesh_words_local(true);
+            for lag in [None, Some(0), Some(1)] {
+                run(d, lag);
+            }
+        })
+    });
+    assert!(
+        unordered.is_err(),
+        "the exchange's barriers pruned, and every replay still matched: the gate cannot see it"
+    );
+}
