@@ -20,18 +20,21 @@
 //! **Where gathers land: the cross-card rules.** A card passes exchange `i` once the other card's
 //! half has arrived; the other card sends `i + 1` as soon as it has passed `i`, while this card
 //! may still run ops issued after `i`. So:
-//! - a gather's destination never takes slots another tensor used: destinations are runs of
-//!   tiles of one tensor a card and element reserved when the engine starts ([`Reserve`]), never
-//!   handed to the session's allocator (whose own temporaries are freed inside ops, out of the
-//!   engine's sight);
+//! - a gather's destination never takes slots another tensor used: destinations are runs of tiles
+//!   of chunks of one tensor a card and element, never handed back to the session's allocator
+//!   (whose own temporaries are freed inside ops, out of the engine's sight), grown as the work
+//!   needs them with both cards idle first (no reader of the new slots outstanding) and from the
+//!   allocator's free space, never a capture's pool;
 //! - a destination freed (by Burn) after exchange `f` is a destination again only from exchange
 //!   `f + 2`: by then its readers, issued before the free, ran before this card reached `f + 1`,
 //!   and its own columns, sent at or before `f`, were read before the other card reached `f + 1`;
-//! - a trace's destinations are its own until it is released, and a replay starts and ends with
-//!   both cards idle, so no replay meets another's or an eager op's exchange.
+//! - a trace's destinations are its own until it is released (its outputs are held past its
+//!   replays, so another trace may not reuse their slots), and a replay starts and ends with both
+//!   cards idle, so no replay meets another's or an eager op's exchange.
 //!
-//! A destination the rules cannot give (the reserve full of runs not yet free again) is refused by
-//! name, never taken.
+//! So the reserve is the eager work's runs plus each kept trace's, each bounded by its gathers in
+//! flight and its held outputs: it scales with the model and the traces kept, not a fixed size. A
+//! reserve that cannot grow (GDDR full) is refused by name.
 
 // `c` names a card: it indexes the mesh and each card's buffers alike.
 #![allow(clippy::needless_range_loop)]
@@ -51,9 +54,10 @@ use crate::server::{
 };
 use crate::{ElementwiseMode, MatmulMode};
 
-/// Tiles a card's gather reserve holds, of each element (F32, BF16), unless `TT_TP_RESERVE_TILES`
-/// says otherwise: 8,192 F32 tiles are ~33 MB a card.
-pub const RESERVE_TILES: usize = 8192;
+/// Tiles a card's gather reserve grows by at least, of each element (F32, BF16), unless
+/// `TT_TP_RESERVE_TILES` says otherwise: 1,024 F32 tiles are ~4 MB a card. It grows by a gather's
+/// own size where that is more.
+pub const RESERVE_TILES: usize = 1024;
 
 /// The narrowest transposed replicated `B` a product deals over the cards by row views (a tied
 /// table read as the head): narrower ones run on both cards whole.
@@ -138,13 +142,17 @@ pub fn deal(widths: &[usize], c: usize) -> Vec<(usize, usize)> {
 /// Who may take a free run of a reserve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Owner {
-    /// Eager work.
+    /// Eager work, or a capture (which then keeps it).
     Eager,
-    /// Capture (then trace) `k`: its slots are fixed in the trace until it is released.
+    /// Capture (then trace) `k` alone, until it is released: its replays write it. Not shared
+    /// between traces: a trace's outputs are held past its replays, and another trace's replay
+    /// reusing their slots as a temporary would overwrite them. So the reserve is the eager
+    /// work's plus each kept trace's own, each bounded by its gathers in flight (a run is free
+    /// again two exchanges on) and its outputs.
     Trace(u64),
 }
 
-/// A free run of tiles of a reserve.
+/// A free run of tiles of a reserve, `t0` counted over its chunks end to end.
 #[derive(Clone, Copy, Debug)]
 struct Run {
     t0: usize,
@@ -154,19 +162,58 @@ struct Run {
     owner: Owner,
 }
 
-/// One element's gather destinations: a `[1, tiles * 32]` tensor a card, never freed, whose runs
-/// of tiles are handed out by the cross-card rules (module docs).
+/// One element's gather destinations: chunks of `[1, tiles * 32]` a card, never freed, grown as
+/// the work needs them (a full sync of both cards first: the new slots have no reader on
+/// either), whose runs of tiles are handed out by the cross-card rules (module docs).
 struct Reserve {
     elem: Elem,
-    tiles: usize,
+    /// Each chunk's first tile and tiles.
+    chunks: Vec<(usize, usize)>,
     free: Vec<Run>,
 }
 
 impl Reserve {
-    /// A run of `n` tiles for `owner` at exchange count `now`.
-    fn take(&mut self, n: usize, now: u64, owner: Owner) -> Option<(usize, Owner)> {
+    fn new(elem: Elem) -> Self {
+        Reserve {
+            elem,
+            chunks: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+
+    fn tiles(&self) -> usize {
+        self.chunks.iter().map(|c| c.1).sum()
+    }
+
+    /// The chunk tile `t` is in, and its place there.
+    fn chunk_of(&self, t: usize) -> (usize, usize) {
+        let i = self
+            .chunks
+            .iter()
+            .position(|&(s, n)| (s..s + n).contains(&t))
+            .expect("a tile of the reserve");
+        (i, t - self.chunks[i].0)
+    }
+
+    fn grow(&mut self, tiles: usize) -> usize {
+        let start = self.tiles();
+        self.chunks.push((start, tiles));
+        self.free.push(Run {
+            t0: start,
+            n: tiles,
+            ready: 0,
+            owner: Owner::Eager,
+        });
+        self.merge();
+        self.chunks.len() - 1
+    }
+
+    /// A run of `n` tiles at exchange count `now`, for eager work or capture `capture`.
+    fn take(&mut self, n: usize, now: u64, capture: Option<u64>) -> Option<usize> {
         let i = self.free.iter().position(|r| {
-            r.n >= n && r.ready <= now && (r.owner == owner || r.owner == Owner::Eager)
+            r.n >= n
+                && r.ready <= now
+                && (r.owner == Owner::Eager || capture.is_some_and(|k| r.owner == Owner::Trace(k)))
         })?;
         let r = self.free[i];
         if r.n == n {
@@ -175,8 +222,7 @@ impl Reserve {
             self.free[i].t0 += n;
             self.free[i].n -= n;
         }
-        // An eager run a capture takes is the capture's from now on.
-        Some((r.t0, owner))
+        Some(r.t0)
     }
 
     fn give(&mut self, t0: usize, n: usize, ready: u64, owner: Owner) {
@@ -189,30 +235,25 @@ impl Reserve {
         self.merge();
     }
 
-    /// Adjacent free runs of one owner and one readiness made one (a run's readiness is never
-    /// raised to its neighbour's: the whole reserve would wait for its last freed run).
+    /// Adjacent free runs of one chunk, one owner and one readiness made one (a run's readiness is
+    /// never raised to its neighbour's: the whole reserve would wait for its last freed run).
     fn merge(&mut self) {
         self.free.sort_by_key(|r| r.t0);
         let mut merged: Vec<Run> = Vec::new();
-        for r in self.free.drain(..) {
+        for r in std::mem::take(&mut self.free) {
             match merged.last_mut() {
-                Some(m) if m.t0 + m.n == r.t0 && m.owner == r.owner && m.ready == r.ready => {
+                Some(m)
+                    if m.t0 + m.n == r.t0
+                        && m.owner == r.owner
+                        && m.ready == r.ready
+                        && self.chunk_of(m.t0).0 == self.chunk_of(r.t0).0 =>
+                {
                     m.n += r.n;
                 }
                 _ => merged.push(r),
             }
         }
         self.free = merged;
-    }
-
-    fn free_tiles(&self, now: u64) -> (usize, usize) {
-        let ready = self
-            .free
-            .iter()
-            .filter(|r| r.ready <= now)
-            .map(|r| r.n)
-            .sum();
-        (ready, self.free.iter().map(|r| r.n).sum())
     }
 }
 
@@ -222,7 +263,8 @@ struct Gather {
     reserve: usize,
     t0: usize,
     n: usize,
-    owner: Owner,
+    /// Made in capture `k`: trace `k`'s, which its replays write.
+    trace: Option<u64>,
 }
 
 /// Each buffer id of one card, for an op's arguments.
@@ -278,8 +320,10 @@ pub struct TpEngine<T: Transport> {
     placed: HashMap<BufferId, Placed>,
     next: BufferId,
     reserves: Vec<Reserve>,
-    /// Each reserve's tensor on each card, never freed.
-    parents: Vec<[DramTensor; 2]>,
+    /// Each reserve's chunks on each card, never freed.
+    parents: Vec<Vec<[DramTensor; 2]>>,
+    /// Tiles a reserve grows by at least.
+    step: usize,
     gathers: HashMap<BufferId, Gather>,
     /// The math mode both sessions run in.
     mode: tt_kernels::sfpu::approx::MathMode,
@@ -295,8 +339,8 @@ impl<T: Transport> TpEngine<T>
 where
     Session<T>: Send,
 {
-    /// Over `mesh` (both sessions with GDDR enabled), with a gather reserve of `reserve_tiles`
-    /// tiles of each element a card.
+    /// Over `mesh` (both sessions with GDDR enabled), its gather reserve growing by
+    /// `reserve_tiles` tiles at least.
     pub fn new(
         mut mesh: Mesh<T>,
         route: SrcRoute,
@@ -304,29 +348,7 @@ where
         budget: u64,
         reserve_tiles: usize,
     ) -> Result<Self, TtError> {
-        let mut reserves = Vec::new();
-        let mut all_parents = Vec::new();
-        for elem in [Elem::F32, Elem::BF16] {
-            let mut parents = Vec::new();
-            for c in 0..2 {
-                parents.push(
-                    mesh.card(c)
-                        .empty(1, reserve_tiles * 32, elem)
-                        .map_err(TtError::from)?,
-                );
-            }
-            all_parents.push(parents.try_into().map_err(|_| unreachable!()).unwrap());
-            reserves.push(Reserve {
-                elem,
-                tiles: reserve_tiles,
-                free: vec![Run {
-                    t0: 0,
-                    n: reserve_tiles,
-                    ready: 0,
-                    owner: Owner::Eager,
-                }],
-            });
-        }
+        let reserves = vec![Reserve::new(Elem::F32), Reserve::new(Elem::BF16)];
         mesh.sync()?;
         Ok(TpEngine {
             mesh,
@@ -337,7 +359,8 @@ where
             placed: HashMap::new(),
             next: 0,
             reserves,
-            parents: all_parents,
+            parents: vec![Vec::new(), Vec::new()],
+            step: reserve_tiles,
             gathers: HashMap::new(),
             mode: Default::default(),
             exchanges: 0,
@@ -474,28 +497,44 @@ where
             )));
         };
         let n = cols.div_ceil(32);
-        let owner = match self.capturing {
-            Some(k) => Owner::Trace(k),
-            None => Owner::Eager,
-        };
+        let capture = self.capturing;
         let now = self.exchanges;
-        let reserve = &mut self.reserves[r];
-        let Some((t0, owner)) = reserve.take(n, now, owner) else {
-            let (ready, all) = reserve.free_tiles(now);
-            return Err(TtError::Device(format!(
-                "tensor parallelism: no gather destination of {n} {elem:?} tiles: {ready} of the \
-                 reserve's {} tiles are free for exchange {} ({all} free in all; a destination is \
-                 free again two exchanges after it is freed, and a trace's are its own until it \
-                 is released); raise TT_TP_RESERVE_TILES",
-                reserve.tiles,
-                now + 1
-            )));
+        let t0 = match self.reserves[r].take(n, now, capture) {
+            Some(t0) => t0,
+            None => {
+                // Grown: both cards idle first, so no reader of the new slots is outstanding on
+                // either, and from the allocator's free space, never a capture's pool.
+                self.mesh.sync()?;
+                let tiles = n.max(self.step);
+                let mut chunk = Vec::new();
+                for c in 0..2 {
+                    let t = self
+                        .mesh
+                        .card(c)
+                        .empty_outside_pool(1, tiles * 32, elem)
+                        .map_err(|e| {
+                            TtError::Device(format!(
+                                "tensor parallelism: the gather reserve could not grow by {tiles} \
+                                 {elem:?} tiles ({} now, a destination free again two exchanges \
+                                 after it is freed): {e}",
+                                self.reserves[r].tiles()
+                            ))
+                        })?;
+                    chunk.push(t);
+                }
+                self.reserves[r].grow(tiles);
+                self.parents[r].push(chunk.try_into().map_err(|_| unreachable!()).unwrap());
+                self.reserves[r]
+                    .take(n, now, capture)
+                    .expect("a chunk of at least the run")
+            }
         };
+        let (chunk, at) = self.reserves[r].chunk_of(t0);
         let mut views = Vec::new();
         let mut ids = [0; 2];
         for c in 0..2 {
-            let v = self.parents[r][c]
-                .run_view(t0 * 32, rows, cols)
+            let v = self.parents[r][chunk][c]
+                .run_view(at * 32, rows, cols)
                 .map_err(TtError::from)?;
             ids[c] = self.bufs[c].insert_any(v.clone()).0;
             views.push(v);
@@ -507,7 +546,7 @@ where
                 reserve: r,
                 t0,
                 n,
-                owner,
+                trace: capture,
             },
         );
         Ok((id, views.try_into().map_err(|_| unreachable!()).unwrap()))
@@ -809,9 +848,9 @@ where
             self.bufs[c].free(self.mesh.card(c), i);
         }
         if let Some(g) = self.gathers.remove(&id) {
-            // Free for exchange `exchanges + 2` on (module docs); a trace's stays its own.
-            let owner = match g.owner {
-                Owner::Trace(k) if self.traces.contains_key(&k) || self.capturing == Some(k) => {
+            // Free for exchange `exchanges + 2` on (module docs); a kept trace's stays its own.
+            let owner = match g.trace {
+                Some(k) if self.traces.contains_key(&k) || self.capturing == Some(k) => {
                     Owner::Trace(k)
                 }
                 _ => Owner::Eager,
@@ -1514,8 +1553,8 @@ where
             r.merge();
         }
         for g in self.gathers.values_mut() {
-            if g.owner == Owner::Trace(trace) {
-                g.owner = Owner::Eager;
+            if g.trace == Some(trace) {
+                g.trace = None;
             }
         }
     }
@@ -1536,8 +1575,8 @@ where
 
 /// The silicon tensor-parallel engine on `cards` (card 0 first): a session on every tile of each,
 /// configured as every silicon engine is (`server::configure_session`), both links found (waiting
-/// up to 10 s for them to come up), the E1 mover started on both ends, and a gather reserve of
-/// `TT_TP_RESERVE_TILES` tiles ([`RESERVE_TILES`]) of each element a card.
+/// up to 10 s for them to come up), the E1 mover started on both ends, and a gather reserve
+/// growing by `TT_TP_RESERVE_TILES` tiles ([`RESERVE_TILES`]) at least.
 pub(crate) fn kmd_tp_engine(
     cards: [u16; 2],
     route: SrcRoute,
@@ -1686,47 +1725,54 @@ mod tests {
     }
 
     fn reserve(tiles: usize) -> Reserve {
-        Reserve {
-            elem: Elem::F32,
-            tiles,
-            free: vec![Run {
-                t0: 0,
-                n: tiles,
-                ready: 0,
-                owner: Owner::Eager,
-            }],
-        }
+        let mut r = Reserve::new(Elem::F32);
+        r.grow(tiles);
+        r
     }
 
     #[test]
     fn a_freed_destination_waits_two_exchanges() {
         let mut r = reserve(4);
-        let (a, _) = r.take(4, 0, Owner::Eager).unwrap();
-        assert_eq!(a, 0);
+        assert_eq!(r.take(4, 0, None), Some(0));
         // Freed after exchange 3: free again for exchange 5, not 4.
         r.give(0, 4, 4, Owner::Eager);
-        assert!(r.take(4, 3, Owner::Eager).is_none(), "the next exchange");
-        assert!(r.take(4, 4, Owner::Eager).is_some(), "the one after");
+        assert!(r.take(4, 3, None).is_none(), "the next exchange");
+        assert!(r.take(4, 4, None).is_some(), "the one after");
     }
 
     #[test]
     fn a_freed_run_holds_back_only_itself() {
         let mut r = reserve(8);
-        r.take(2, 0, Owner::Eager).unwrap();
+        r.take(2, 0, None).unwrap();
         r.give(0, 2, 5, Owner::Eager);
-        assert_eq!(r.take(6, 1, Owner::Eager).map(|x| x.0), Some(2));
+        assert_eq!(r.take(6, 1, None), Some(2));
     }
 
     #[test]
     fn a_traces_runs_are_its_own() {
         let mut r = reserve(4);
-        let (t0, owner) = r.take(2, 0, Owner::Trace(1)).unwrap();
-        assert_eq!(owner, Owner::Trace(1));
+        let t0 = r.take(2, 0, Some(1)).unwrap();
         r.give(t0, 2, 0, Owner::Trace(1));
-        // Eager work takes the other two tiles, never the trace's.
-        assert_eq!(r.take(2, 9, Owner::Eager).map(|x| x.0), Some(2));
-        assert!(r.take(2, 9, Owner::Eager).is_none());
-        assert!(r.take(2, 9, Owner::Trace(2)).is_none(), "another trace's");
-        assert!(r.take(2, 9, Owner::Trace(1)).is_some());
+        // Eager work takes the other two tiles, never the trace's; nor does another capture.
+        assert!(
+            r.take(4, 9, Some(1)).is_none(),
+            "two runs of two owners stay two"
+        );
+        assert_eq!(r.take(2, 9, None), Some(2));
+        assert!(r.take(2, 9, None).is_none());
+        assert!(r.take(2, 9, Some(2)).is_none(), "another trace's");
+        assert_eq!(r.take(2, 9, Some(1)), Some(0));
+    }
+
+    #[test]
+    fn runs_never_span_chunks() {
+        let mut r = reserve(2);
+        r.grow(2);
+        assert_eq!(r.chunks, [(0, 2), (2, 2)]);
+        assert!(
+            r.take(3, 0, None).is_none(),
+            "two chunks of two are not three tiles"
+        );
+        assert_eq!(r.chunk_of(3), (1, 1));
     }
 }

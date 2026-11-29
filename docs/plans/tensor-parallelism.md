@@ -348,6 +348,21 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
   4. The decode step: products by `N`, attention by head (each card its heads' KV cache), small ops replicated, the
      head by vocabulary half, logits gathered, greedy pick on both cards (ties to the lower id). Captured as a mesh
      trace (`Mesh::begin_trace`): its exchanges' pieces must fit one loaded list (queue mode: 1,024 pieces).
+     **Silicon (`e228f32`, cards 0 and 1, coordinator):** `silicon_tp_gather` 3 of 3 (traced chain 4.00 s, a card
+     behind 4.51 s, split products 5.10 s): the barrier fix holds. `silicon_tp_decode` (run `1795983709`): the
+     withheld gather **was reported, but after 83.7 s**, through Burn's `into_data` panic; the decode gate **was
+     refused by name in a capture** (the `Chunk(32)` beside the two step traces): "no gather destination of 1536
+     F32 tiles: 5056 of the reserve's 8192 tiles are free..." -- the chunk's `[32, 49152]` F32 logits gather (6 MiB)
+     beside two kept traces' runs exhausted the fixed reserve.
+   - [x] **Fixed (2026-11-29):** (1) the reserve is no fixed size: chunks grown as the work needs them
+     (`TT_TP_RESERVE_TILES`, default 1,024 tiles, is the step; a gather's own size where more), both cards idle
+     first and from the allocator's free space, never a capture's pool (`Session::empty_outside_pool`): eager
+     work's runs plus each kept trace's own, each bounded by its gathers in flight and its held outputs. Traces do
+     not share runs: a trace's outputs are held past its replays, and another trace's temporary in their slots
+     would overwrite them. (2) `Session::sync` stops at the first unit that fails (the rest are reset anyway):
+     waiting out each of 120 units' 1-s deadline in turn was the 84 s. (3) `generate::try_read` names a failed
+     read (`try_into_data`), and the control prints the error it caught. step292 5 of 5 (a gather wider than the
+     step grows the reserve; the traced chain grows it inside its capture), step291 15 of 15.
   5. [x] built (silicon pending): `silicon_tp_decode` (SMOKE entry, LONG 900 s): the 1.7B, performance
      contract, chat prompt (chunks of 32) and 16 greedy steps on cards 0 and 1 against card 0 alone, every logit
      row bit for bit; burn-flex F32's top-1 for the prompt, the teacher-forced agreement reported; controls

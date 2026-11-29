@@ -3732,6 +3732,21 @@ impl<T: Transport> Session<T> {
         DramTensor::alloc_elem(&mut self.dram_state()?.alloc, rows, cols, elem)
     }
 
+    /// [`Session::empty`] from the allocator's free space, never a capture's pool of slots its
+    /// earlier ops freed (whose readers a replay runs unsynced): a tensor-parallel engine's
+    /// gather reserve, written by the other card's E1 (`burn_tt::tp`). Allocated in a capture,
+    /// it stays allocated past the trace's release until freed.
+    pub fn empty_outside_pool(
+        &mut self,
+        rows: usize,
+        cols: usize,
+        elem: tensor::Elem,
+    ) -> Result<DramTensor, TensorError> {
+        self.dram_state()?
+            .alloc
+            .uploading(|a| DramTensor::alloc_elem(a, rows, cols, elem))
+    }
+
     /// Convert resident F32 data to physically packed BF16 using ties-even.
     /// NaNs are quieted; BF16 subnormals become signed zero.
     pub fn bf16_from_f32(
@@ -5162,7 +5177,11 @@ impl<T: Transport> Session<T> {
         let mut first: Option<TensorError> = None;
         for u in 0..self.units.len() {
             if let Err(e) = self.drain_unit(u) {
+                // The others wait behind it, or are reset below all the same: waiting out each
+                // one's deadline in turn reported a withheld mesh gather after 84 s on 120 units
+                // (run `1795983709`).
                 first.get_or_insert(e);
+                break;
             }
         }
         if let Some(e) = first {

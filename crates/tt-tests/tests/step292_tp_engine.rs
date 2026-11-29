@@ -10,8 +10,8 @@
 //! * a transposed replicated table read as a head is dealt by row views, bit for bit the whole
 //!   product;
 //! * a split weight is read by a product alone: any other op, a download, a second split, a
-//!   transposed read and a product of more than 32 rows are refused by name; so is a gather the
-//!   reserve cannot place;
+//!   transposed read and a product of more than 32 rows are refused by name; a gather wider than
+//!   the reserve's step grows it;
 //! * products over split weights in a trace (a chain through an element-wise op) replay with new
 //!   inputs as fresh runs;
 //! * the cross-card rule: a freed destination is not a destination again before two more
@@ -202,11 +202,12 @@ fn a_split_weight_is_read_by_a_product_alone() {
         );
         let tall = e.upload(&fractions(23, 33 * k), 33, k).unwrap();
         assert!(e.matmul_dram(tall, false, w, false).is_err(), "33 rows");
-        // A gather the reserve (16 tiles) cannot place.
+        // A gather wider than the reserve's step (16 tiles) grows it.
         let wide = e.upload(&fractions(24, k * 1024), k, 1024).unwrap();
         e.place_split(wide, 1, &[1024]).unwrap();
-        let err = e.matmul_dram(x, false, wide, false).unwrap_err();
-        assert!(err.to_string().contains("no gather destination"), "{err}");
+        let (g, dims) = e.matmul_dram(x, false, wide, false).unwrap();
+        assert_eq!(dims, [1, 1024]);
+        e.download(g).unwrap();
         // The engine still works after the refusals.
         let (c, _) = e.matmul_dram(x, false, w, false).unwrap();
         e.download(c).unwrap();

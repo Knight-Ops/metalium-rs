@@ -246,12 +246,18 @@ pub struct Tokens {
 }
 
 pub(crate) fn read<B: Backend>(logits: Tensor<B, 2>) -> Vec<f32> {
+    try_read(logits).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// [`read`], a device's failure (a gather that never came, say) returned by name.
+pub(crate) fn try_read<B: Backend>(logits: Tensor<B, 2>) -> Result<Vec<f32>, GenerateError> {
     // BF16 logits widen exactly; F32 ones are unchanged.
-    logits
-        .into_data()
-        .convert::<f32>()
+    let data = logits
+        .try_into_data()
+        .map_err(|e| GenerateError::Refused(format!("reading the logits back: {e:?}")))?;
+    data.convert::<f32>()
         .to_vec::<f32>()
-        .expect("F32 logits")
+        .map_err(|e| GenerateError::Refused(format!("the logits came back as {e:?}")))
 }
 
 /// A decoder's cache: state tensors that a step reads and returns anew.
@@ -702,7 +708,7 @@ pub fn generate_fixed<B: Backend, M: FixedShapeDecoder<B>>(
             cache.set_state(state);
             logits = Some(l);
         }
-        Ok::<_, GenerateError>(read(logits.expect("a chunk")))
+        try_read(logits.expect("a chunk"))
     })?;
     out.decode(steps, |token, step| {
         let position = prompt.len() + step;
@@ -713,7 +719,7 @@ pub fn generate_fixed<B: Backend, M: FixedShapeDecoder<B>>(
             &cache,
         );
         cache.set_state(state);
-        Ok::<_, GenerateError>(read(l))
+        try_read(l)
     })?;
     Ok(out)
 }

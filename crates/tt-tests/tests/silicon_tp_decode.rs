@@ -131,7 +131,15 @@ fn a_withheld_gather_is_reported_not_hung() {
                 println!("MEASURE tp withheld gather: reported: {e}");
                 true
             }
-            Err(_) => true,
+            Err(panic) => {
+                let why = panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_default();
+                println!("MEASURE tp withheld gather: raised: {why}");
+                true
+            }
         };
         assert!(failed, "a gather that never arrived went unreported");
         println!(
