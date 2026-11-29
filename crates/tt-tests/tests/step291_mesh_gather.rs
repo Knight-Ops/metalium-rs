@@ -389,3 +389,77 @@ fn a_traced_chain_into_preallocated_buffers_replays() {
             .is_err());
     });
 }
+
+/// `Mesh::exchange_many`: several tensors of different shapes each way in one
+/// exchange (one op a card on the summed counts), eager and in a trace replayed
+/// with new values; each arrives bit for bit in order. A count mismatch is
+/// refused.
+#[test]
+fn several_tensors_go_in_one_exchange() {
+    use tt_kernels::tensor::Elem;
+    with_mesh(|mesh| {
+        let shapes = [(32usize, 64usize), (1, 512), (64, 96)];
+        let vals = |seed: u64| -> Vec<Vec<f32>> {
+            shapes
+                .iter()
+                .enumerate()
+                .map(|(i, &(r, c))| fractions(seed + i as u64, r * c))
+                .collect()
+        };
+        let mut held: Vec<Vec<DramTensor>> = Vec::new();
+        for c in 0..2 {
+            let v = vals(60 + 10 * c as u64);
+            held.push(
+                shapes
+                    .iter()
+                    .zip(&v)
+                    .map(|(&(r, cc), x)| mesh.card(c).upload(x, r, cc).unwrap())
+                    .collect(),
+            );
+        }
+        let refs: [Vec<&DramTensor>; 2] = [held[0].iter().collect(), held[1].iter().collect()];
+        let got = mesh.exchange_many([&refs[0], &refs[1]]).unwrap();
+        for c in 0..2 {
+            let want = vals(60 + 10 * (1 - c) as u64);
+            for (i, (t, w)) in got[c].iter().zip(&want).enumerate() {
+                assert_eq!(
+                    bits(&mesh.card(c).download(t).unwrap()),
+                    bits(w),
+                    "card {c}, tensor {i}"
+                );
+            }
+        }
+        // Traced, replayed with new values written into the sent tensors.
+        mesh.sync().unwrap();
+        mesh.begin_trace().unwrap();
+        let into: [Vec<&DramTensor>; 2] = [got[0].iter().collect(), got[1].iter().collect()];
+        mesh.exchange_many_into([&refs[0], &refs[1]], [&into[0], &into[1]])
+            .unwrap();
+        let trace = mesh.end_trace().unwrap();
+        for round in 0..2u64 {
+            for c in 0..2 {
+                for (t, x) in held[c].iter().zip(vals(100 + 10 * c as u64 + round)) {
+                    mesh.card(c).write(t, &x).unwrap();
+                }
+            }
+            mesh.replay(&trace).unwrap();
+            mesh.sync().unwrap();
+            for c in 0..2 {
+                let want = vals(100 + 10 * (1 - c) as u64 + round);
+                for (i, (t, w)) in got[c].iter().zip(&want).enumerate() {
+                    assert_eq!(
+                        bits(&mesh.card(c).download(t).unwrap()),
+                        bits(w),
+                        "round {round}, card {c}, tensor {i}"
+                    );
+                }
+            }
+        }
+        mesh.release(trace).unwrap();
+        let extra = mesh.card(0).empty(1, 32, Elem::F32).unwrap();
+        let short: Vec<&DramTensor> = vec![&extra];
+        assert!(mesh
+            .exchange_many_into([&refs[0], &refs[1]], [&short, &into[1]])
+            .is_err());
+    });
+}

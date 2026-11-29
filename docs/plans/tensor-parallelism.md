@@ -2,7 +2,8 @@
 
 Status (2026-11-29): **T0-T3 built** (E1 queue mode and vectored transfers, `tt_kernels::mesh`), gated on ttsim and
 measured on silicon. Open, in the owner's order: **(1) why E1s hang** and an atomic addition is lost under concurrent
-two-link traffic (below, "E1 hangs and lost additions": diagnostics in the image, a probe of one factor at a time);
+two-link traffic (below, "E1 hangs and lost additions": the leading cause E1 sharing base firmware's NoC #0; an E1
+image on NoC #1, bounded waits, a quiesce handshake and the experiments built, silicon runs pending);
 **(2) why the transfer is slow** (an exchange as the mesh pays it, 38.7 us at 64 KiB against 5.2 us on the E1s; ~22
 GB/s a byte against the wire's ~49). T4 on hold. Lane: branch `tp-mesh`. Roadmap W10. Tests of this lane are numbered
 `step290`-`step299` (other lanes are below 290).
@@ -308,26 +309,57 @@ of RISCV `pc`s"). So the image says where it is:
   request, read by the host while E1 is stopped. Dumped by every stalled wait in `silicon_bench_eth_hop` and
   `silicon_probe_eth_hang`.
 
-**Hypotheses, and the experiment for each** (`silicon_probe_eth_hang`, each test one factor; 50,000 round trips a lane,
-4 and 64 KiB, three fresh starts):
-1. **E0's base firmware uses the NIU E1 does** (initiator 0, or transaction ID 1): a collision would garble one of E1's
-   requests -- an atomic sent elsewhere (a lost addition, acknowledged) or a request that never completes (a hang).
-   It would also explain why heavy E1 NoC use (queue mode) shows it and the host-posted mover did not.
-   **`e0_noc_activity`**: no traffic, every Ethernet tile's NIU sampled 100 times over a second with E1 parked, then
-   idle. Any counter or initiator register that moves is another core's. If E0 is active there: move E1's requests
-   to an initiator and an ID E0 does not touch, and rerun the stress tests.
-2. **Two Ethernet tiles' requests into one Tensix tile at once** (a NoC or NIU hazard at the target):
-   **`two_links_shared_tiles`** (the hung run's shape) against **`two_links_own_tiles`** (each link its own tiles).
-3. **The links and E1s alone** (TT-link, the landing check, E0's link maintenance), no NoC request for data:
-   **`two_links_no_noc`** (staging buffer to landing buffer on both links at once).
-4. **Atomics into Tensix L1 and remote doorbell reads** (the lost additions): **`exchange_tensix_bells`** against
-   **`exchange_local_bells`** (each sender's doorbell its own word, added to by the other link's E1; no Tensix word,
-   no remote read). Both now wait on E1's own counters, so the host reads no word an E1 adds to.
-5. **Back-to-back processes against one:** `--device all` runs each test twice, back to back; each test repeats
-   three times in its process with fresh movers.
-- A dump names the phase (where in the loop), the stuck count (which wait), the anomaly (which addition), and the NIU
-  (whose requests). **If an E1 hangs, reset both cards before any other Ethernet use**: its NIU may hold a request
-  that never completes, which a restarted E1's first wait would inherit (the counter is the NIU's, not the core's).
+**The leading cause, H1, from tt-metal's own source** ([tt-metal-ethernet-review.md](../learnings/tt-metal-ethernet-review.md)
+§4-§5, checked by the coordinator): on Blackhole, base firmware on E0 uses NoC #0 "concurrently", "occasionally",
+"periodically ... for link health" (`active_erisc.cc:239-244`, `:298-305`; `erisc.h:29`), and tt-metal forces any user
+ERISC onto NoC #1 (`erisc_datamover_builder.hpp:250-253`: "Base firmware may occasionally use noc0, so fabric on
+'erisc0' is forced onto noc1"). E0 and E1 share an NIU's command-buffer numbers. **Our E1 issued everything on NoC #0's
+initiator 0.** A base-firmware request between our register writes and our `CMD_CTRL` sends our request elsewhere (an
+acknowledged atomic that never reaches its word) or leaves a count that never drains (a frozen loop in an unbounded
+wait). It fits the rarity ("occasionally") and the trigger (queue mode made E1 a heavy NoC user). The old Phase 8
+fabric (`link::Mover` host-posted, `shard::Fabric`, `Topology::Cards` / `MeshEngine`) runs the same image on NoC #0
+too. **Base firmware stays** (owner): it owns link training and retraining, and tt-metal never replaces it either; E1
+coexists with it the way tt-metal does.
+
+**Built for the experiments (2026-11-29, gated on ttsim):**
+- **E1 on NoC #1** as a start-time choice (`queue::NOC`, `Mover::start_on(.., Niu::Noc1)`, `Mesh::new_on`): every
+  request through NIU #1 with its own coordinate from the NIU (`noc::me`); Tensix tiles by their translated
+  coordinates (the same on both NoCs); GDDR only through each channel's NoC #1 port (`DramChannel::endpoint` hands out
+  no other: SYS-1419); `Signal::Ethernet` refused (an Ethernet tile's NoC #1 coordinate is not established). Gates:
+  `step290_eth_queue::the_exchange_runs_on_noc1` (4 and 64 KiB, every end, each word one ahead) and
+  `gddr_pieces_move_on_noc1`.
+- **Every E1 wait bounded, each with its own code:** `error::NOC` (a request's count never drained,
+  `queue::NOC_STUCK`), `NOC_CMD` (the initiator never free), `LINK` (TXQ2 never idle; and BH-55: `CMD` read before every
+  `STATUS` read, tt-metal `tunneling.h:73-82`), `NOC_INHERITED` (at start, a count left on the NIU by an earlier
+  image). With `queue::PHASE` a stall names its wait and its step.
+- **A quiesce handshake before every park (H4):** `link::park_quiesced` asks (`queue::QUIESCE`), E1 acknowledges at its
+  loop's top, where nothing is in flight (`QUIESCED`), and only then is it held in reset; every bench, `Mover::start`
+  and `Mesh`'s drop park this way. Gate: `a_running_e1_quiesces_before_it_is_parked` (its negative control, an
+  already-parked E1, caught the first version reading a stale acknowledgement).
+- **The outside view in every dump:** both NIUs (`Mover::niu`, `niu1`) and base firmware's link health
+  (`Mover::link_health`: retrains, flaps, resends, drops, the PCS status `0xFFB9_800C`, TXQ2's registers; H2, H3), all
+  host reads, silicon-only (ttsim models neither, divergence row 106).
+- **Firmware versions** (roadmap F18): ARC tags `ETH_FW_VERSION` 24, `DM_APP_FW` 26, `FLASH_BUNDLE` 28, `CM_FW` 29, and
+  each link tile's boot-results `eth_fw_ver`, on every probe's conditions line.
+
+**The experiments, staged** (`silicon_probe_eth_hang`; each test one factor, 50,000 round trips a lane at 4 and 64 KiB,
+three fresh starts a process, `--device all` two processes, repeated):
+1. `e0_noc_activity`: no traffic; both NIUs of every link tile sampled for 3 s, E1 parked then idle. Counters or
+   initiator-0 requests that move on NoC #0 are base firmware's; NoC #1 should not move.
+2. NoC #0, the failure reproduced with every wait bounded: `two_links_shared_tiles`, `exchange_tensix_bells` -- a stall
+   now names its wait (`error`, `PHASE`, the NIUs, the link).
+3. NoC #1, the same sequences: `one_link_noc1` first (sanity), then `two_links_shared_tiles_noc1`,
+   `exchange_tensix_bells_noc1`, many processes over. **H1 predicts no stall and no anomaly.**
+4. Factors, if a stall remains on NoC #1: `two_links_no_noc` (links and E1s only), `two_links_own_tiles` against
+   shared, `exchange_local_bells` (no Tensix atomic, no remote doorbell).
+
+**If an E1 hangs, reset both cards before other Ethernet use** (`~/tt-smi-6.4.1-ubuntu-24.04 -r`): a request that
+never completed may hold the NIU's count, which a restarted E1 would inherit (now reported as `NOC_INHERITED`).
+
+**Later, once NoC #1 is clean and the slotted path exists: tt-metal's two-ERISC mode** (its Blackhole default). User
+code on both ERISCs: E0's yields cooperatively to base firmware (`risc_context_switch`, syncing NoC #0's counters;
+`erisc.h:20-58`, `active_erisc.cc:78-104`), E1 stays on NoC #1. Needs Ethernet firmware >= 1.7.0
+(`firmware_capability.cpp:29`): the probe's conditions line reads ours.
 
 ## Transfer speed (second priority, 2026-11-29)
 
@@ -350,6 +382,22 @@ KiB) and sixteen (64 KiB).
 (the per-op control cost, ~4 us traced, roadmap W0's F16) + a share of the replay start: **~7-10 us**, under 15 us.
 With a row's face rows (~2 KiB) instead of whole tiles, and the doorbell in E1's own L1 (a mover `CREDIT` to an
 Ethernet coordinate), lower. The decomposition says which parts are real.
+
+**The levers, in the review's order** (after the hang; [review §5 "Speed gaps"](../learnings/tt-metal-ethernet-review.md)):
+- **S1, card-side orchestration:** persistent destination tensors (`Mesh::exchange_into`, built), semaphore waits in
+  place of barriers, the exchange folded into its producer and consumer ops rather than an op of its own; and
+  **several tensors in one exchange** (`Mesh::exchange_many` / `exchange_many_into`, built 2026-11-29 for the
+  data-parallel lane: every tensor's slots in as few vectored transfers as fit, one `CREDIT` and one `WAIT_CREDIT` on
+  the summed counts; gate `step291_mesh_gather::several_tensors_go_in_one_exchange`). DP's transformer does 19
+  gradient exchanges a step and MNIST 6, each paying the ~32-us fixed cost today; one exchange a step pays it once.
+- **S2, fewer bytes:** BF16/BFP8 slots, or a decode row's face rows, not F32 whole tiles (64 KiB for 2 KiB of row).
+- **S3, slotted pipelining with E1 writing, not reading:** producers (Tensix) push their tiles into slots in E1's L1;
+  E1 only sends and, on the far side, writes out; several slots in flight each way. NoC #1 reads collapse onto one
+  link (this repo's NoC-ownership notes), so the design has E1 write over NoC #1, never read payloads: **measure an E1
+  NoC #1 read's rate before relying on one** (`one_link_noc1` reads a Tensix payload a hop: its time against
+  `one_link`'s is the first figure).
+- **S4, the receive side's round trips** (record, landing check, acknowledgement a transfer).
+- **S5, TXQ accept-ahead** (`DATA_PACKET_ACCEPT_AHEAD`, tt-metal 32).
 
 ## Inkling 2 Mini across two cards (expert parallelism)
 

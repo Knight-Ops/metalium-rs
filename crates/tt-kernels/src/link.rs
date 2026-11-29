@@ -14,6 +14,7 @@ use tt_device::core_control::CYCLES_PER_POLL;
 use tt_device::{Device, Transport, TransportError, Window};
 use tt_isa::eth::{mover, EthTile, Ethernet};
 use tt_isa::mailbox::status;
+use tt_isa::noc::niu::Niu;
 use tt_isa::noc::{Noc0, NocCoord};
 
 /// Why a link operation did not complete.
@@ -279,6 +280,30 @@ pub struct NiuState {
     pub initiator0: [u32; 4],
 }
 
+/// Base firmware's view of an Ethernet tile's link, and its TX queue 2 (the
+/// one E1 sends on), read from outside ([`Mover::link_health`]):
+/// tt-metal-ethernet-review H2 (retrains, flaps) and H3 (a TX command that
+/// never ends). Field offsets from tt-metal's Blackhole `eth_fw_api.h`
+/// (`eth_live_status_t` at `BOOT_RESULTS + 512` = `0x7CE00`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkHealth {
+    pub retrain_count: u32,
+    pub rx_link_up: u32,
+    pub link_flap_count: u32,
+    pub link_poll_alive_count: u32,
+    /// Low words of the cumulative counters: received frames dropped,
+    /// corrected and uncorrected codewords, TXQ2 resends, RXQ2 drops.
+    pub frames_rxd_dropped: u32,
+    pub corr_cw: u32,
+    pub uncorr_cw: u32,
+    pub txq2_resend: u32,
+    pub rxq2_drop: u32,
+    /// The PCS status register (`0xFFB9_800C`, `is_link_up`'s).
+    pub pcs_status: u32,
+    /// TXQ2's first sixteen registers (`CTRL`, `CMD`, `STATUS`, ...).
+    pub txq2: [u32; 16],
+}
+
 /// The mover running on both ends of a link.
 pub struct Mover {
     link: Link,
@@ -286,41 +311,46 @@ pub struct Mover {
     /// Whether each direction's end has a queue loaded (queue mode and
     /// host-posted sends do not mix in one start).
     queued: [bool; 2],
+    /// The NoC both ends issue on (`mover::queue::NOC`).
+    niu: Niu,
     deadline: Duration,
 }
 
 /// `(x, y, addr)` of a send's source on the sending chip, as the mover takes it.
-fn source_words(src: Source, len: u32) -> Result<(u32, u32, u32)> {
+fn source_words(src: Source, len: u32, niu: Niu) -> Result<(u32, u32, u32)> {
     Ok(match src {
         Source::Tensix(c, addr) => (c.x() as u32, c.y() as u32, addr),
         Source::Dram(range) => {
             if range.len() != u64::from(len) || range.offset() % 64 != 0 {
                 return Err(LinkError::Invalid("DRAM source length/alignment"));
             }
-            dram_words(range)
+            dram_words(range, niu)
         }
         Source::Staged => (mover::NO_TILE, 0, 0),
     })
 }
 
 /// `(x, y, addr)` of a send's destination on the receiving chip.
-fn dest_words(dst: Dest, len: u32) -> Result<(u32, u32, u32)> {
+fn dest_words(dst: Dest, len: u32, niu: Niu) -> Result<(u32, u32, u32)> {
     Ok(match dst {
         Dest::Tensix(c, addr) => (c.x() as u32, c.y() as u32, addr),
         Dest::Dram(range) => {
             if range.len() != u64::from(len) {
                 return Err(LinkError::Invalid("DRAM destination length"));
             }
-            dram_words(range)
+            dram_words(range, niu)
         }
         Dest::Landed => (mover::NO_TILE, 0, 0),
     })
 }
 
-fn dram_words(range: tt_isa::dram::DramRange) -> (u32, u32, u32) {
+/// A GDDR range's endpoint for E1 on `niu`: only a port `niu` owns
+/// (`DramChannel::endpoint` refuses the others: one endpoint fed by both NoCs is
+/// the SYS-1419 hang), so on NoC #1 the channel's one NoC #1 port.
+fn dram_words(range: tt_isa::dram::DramRange, niu: Niu) -> (u32, u32, u32) {
     let c = (0..tt_isa::dram::PORTS)
-        .find_map(|port| range.channel().endpoint(tt_isa::noc::niu::Niu::Noc0, port))
-        .expect("NoC0 DRAM endpoint");
+        .find_map(|port| range.channel().endpoint(niu, port))
+        .expect("an endpoint the NoC owns");
     (c.x() as u32, c.y() as u32, range.offset() as u32)
 }
 
@@ -352,12 +382,17 @@ fn check_credit_word(c: NocCoord<Noc0>, addr: u32) -> Result<()> {
 }
 
 /// Record words 5 and 6 for `signal`.
-fn signal_words(signal: Signal) -> Result<(u32, u32)> {
+fn signal_words(signal: Signal, niu: Niu) -> Result<(u32, u32)> {
     Ok(match signal {
         Signal::None => (0, 0),
         Signal::Tensix(c, addr) => {
             check_credit_word(c, addr)?;
             (mover::signal_word(c.x(), c.y()), addr)
+        }
+        Signal::Ethernet(_) if niu == Niu::Noc1 => {
+            return Err(LinkError::Invalid(
+                "an Ethernet tile's NoC #1 coordinate is not established: Signal::Ethernet is NoC #0 only",
+            ))
         }
         Signal::Ethernet(t) => {
             let c = t.coord();
@@ -374,8 +409,14 @@ fn signal_words(signal: Signal) -> Result<(u32, u32)> {
 /// or sequence number from a previous run cannot be mistaken for a new one.
 const MAILBOX_SPAN: usize = (mover::queue::END - tt_isa::eth::MAILBOX_BASE) as usize;
 
-fn start_end<T: Transport>(d: &mut Device<T>, w: &Window, t: EthTile, image: &[u8]) -> Result<()> {
-    d.park_e1(w, t)?;
+fn start_end<T: Transport>(
+    d: &mut Device<T>,
+    w: &Window,
+    t: EthTile,
+    image: &[u8],
+    niu: Niu,
+) -> Result<()> {
+    park_quiesced(d, w, t)?;
     let mut mb = vec![0u8; MAILBOX_SPAN];
     let put = |mb: &mut Vec<u8>, addr: u64, v: u32| {
         let i = (addr - tt_isa::eth::MAILBOX_BASE) as usize;
@@ -389,6 +430,7 @@ fn start_end<T: Transport>(d: &mut Device<T>, w: &Window, t: EthTile, image: &[u
         mover::LANDING_WAIT,
         u32::from(!d.transport().is_simulated()),
     );
+    put(&mut mb, mover::queue::NOC, u32::from(niu == Niu::Noc1));
     d.eth_write(w, t, tt_isa::eth::MAILBOX_BASE, &mb)?;
     d.load_and_start_e1(w, t, image)?;
     match d.wait_for_e1_status(w, t, 400_000, |s| s == status::RUNNING)? {
@@ -397,8 +439,43 @@ fn start_end<T: Transport>(d: &mut Device<T>, w: &Window, t: EthTile, image: &[u
     }
 }
 
+/// Hold E1 at `t` in reset with no NoC request in flight: ask its loop to
+/// quiesce (`mover::queue::QUIESCE`), wait (bounded) for its acknowledgement,
+/// then park it. Returns whether it acknowledged: an E1 already parked, or
+/// running an image without the handshake, does not, and is parked anyway --
+/// as before, which is what risked a request across the reset.
+pub fn park_quiesced<T: Transport>(d: &mut Device<T>, w: &Window, t: EthTile) -> Result<bool> {
+    let c = t.coord();
+    // An earlier acknowledgement stays in L1: clear it (and land the clear)
+    // before asking, or a parked E1 would seem to answer.
+    d.write32(w, c, mover::queue::QUIESCED, 0)?;
+    let _ = d.read32(w, c, mover::queue::QUIESCED)?;
+    d.write32(w, c, mover::queue::QUIESCE, 1)?;
+    let simulated = d.transport().is_simulated();
+    let started = Instant::now();
+    let mut ticks = 0u64;
+    let acked = loop {
+        if d.read32(w, c, mover::queue::QUIESCED)? != 0 {
+            break true;
+        }
+        let expired = if simulated {
+            ticks > 200_000
+        } else {
+            started.elapsed() > Duration::from_millis(5)
+        };
+        if expired {
+            break false;
+        }
+        d.tick(CYCLES_PER_POLL);
+        ticks += CYCLES_PER_POLL as u64;
+    };
+    d.park_e1(w, t)?;
+    Ok(acked)
+}
+
 impl Mover {
-    /// Start `image` (the `eth_e1` mover) on E1 at both ends of `link`.
+    /// Start `image` (the `eth_e1` mover) on E1 at both ends of `link`,
+    /// issuing on NoC #0 ([`Mover::start_on`]).
     #[allow(clippy::too_many_arguments)]
     pub fn start<T: Transport, U: Transport>(
         a: &mut Device<T>,
@@ -408,12 +485,31 @@ impl Mover {
         link: Link,
         image: &[u8],
     ) -> Result<Self> {
-        start_end(a, wa, link.a, image)?;
-        start_end(b, wb, link.b, image)?;
+        Self::start_on(a, wa, b, wb, link, image, Niu::Noc0)
+    }
+
+    /// [`Mover::start`], both ends issuing every NoC request on `niu`. On
+    /// Blackhole base firmware on E0 uses NoC #0 at the same time, so a user
+    /// E1 belongs on NoC #1 (`docs/learnings/tt-metal-ethernet-review.md` H1);
+    /// there, GDDR is reached only through each channel's NoC #1 port, and
+    /// [`Signal::Ethernet`] is refused.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_on<T: Transport, U: Transport>(
+        a: &mut Device<T>,
+        wa: &Window,
+        b: &mut Device<U>,
+        wb: &Window,
+        link: Link,
+        image: &[u8],
+        niu: Niu,
+    ) -> Result<Self> {
+        start_end(a, wa, link.a, image, niu)?;
+        start_end(b, wb, link.b, image, niu)?;
         Ok(Mover {
             link,
             seq: [0, 0],
             queued: [false, false],
+            niu,
             deadline: Duration::from_secs(2),
         })
     }
@@ -512,8 +608,8 @@ impl Mover {
                 "this end runs a queue: host-posted sends do not mix with it",
             ));
         }
-        let (sx, sy, sa) = source_words(src, len)?;
-        let (dx, dy, da) = dest_words(dst, len)?;
+        let (sx, sy, sa) = source_words(src, len, self.niu)?;
+        let (dx, dy, da) = dest_words(dst, len, self.niu)?;
         check_lengths(len, sa, da)?;
         self.seq[i] = self.seq[i].wrapping_add(1).max(1);
         let seq = self.seq[i];
@@ -589,10 +685,10 @@ impl Mover {
         for e in list {
             let words = match e {
                 Entry::One(t) => {
-                    let (sx, sy, sa) = source_words(t.src, t.len)?;
-                    let (dx, dy, da) = dest_words(t.dst, t.len)?;
+                    let (sx, sy, sa) = source_words(t.src, t.len, self.niu)?;
+                    let (dx, dy, da) = dest_words(t.dst, t.len, self.niu)?;
                     check_lengths(t.len, sa, da)?;
-                    let (sig, sig_addr) = signal_words(t.signal)?;
+                    let (sig, sig_addr) = signal_words(t.signal, self.niu)?;
                     [
                         mover::queue::xy(sx as u8, sy as u8),
                         sa,
@@ -621,8 +717,8 @@ impl Mover {
                                 "a piece names the staging or landing buffer",
                             ));
                         }
-                        let (sx, sy, sa) = source_words(p.src, p.len)?;
-                        let (dx, dy, da) = dest_words(p.dst, p.len)?;
+                        let (sx, sy, sa) = source_words(p.src, p.len, self.niu)?;
+                        let (dx, dy, da) = dest_words(p.dst, p.len, self.niu)?;
                         check_lengths(p.len, sa, da)?;
                         for v in [
                             mover::queue::xy(sx as u8, sy as u8),
@@ -641,7 +737,7 @@ impl Mover {
                     if n_pieces > mover::queue::PIECES_MAX {
                         return Err(LinkError::Invalid("more pieces than queue::PIECES_MAX"));
                     }
-                    let (sig, sig_addr) = signal_words(*signal)?;
+                    let (sig, sig_addr) = signal_words(*signal, self.niu)?;
                     let v = mover::queue::xy(mover::queue::VECTORED as u8, 0);
                     [v, first, v, ps.len() as u32, data, sig, sig_addr, 0]
                 }
@@ -802,7 +898,21 @@ impl Mover {
     /// read-only counters and of initiator registers; never a write. Refused on
     /// ttsim, which does not model them.
     pub fn niu<T: Transport>(d: &mut Device<T>, w: &Window, tile: EthTile) -> Result<NiuState> {
-        use tt_isa::noc::niu::{initiator, NOC0_BASE};
+        Self::niu_at(d, w, tile, tt_isa::noc::niu::NOC0_BASE)
+    }
+
+    /// `tile`'s NoC #1 interface, as [`Mover::niu`] reads NoC #0's.
+    pub fn niu1<T: Transport>(d: &mut Device<T>, w: &Window, tile: EthTile) -> Result<NiuState> {
+        Self::niu_at(d, w, tile, tt_isa::noc::niu::NOC1_BASE)
+    }
+
+    fn niu_at<T: Transport>(
+        d: &mut Device<T>,
+        w: &Window,
+        tile: EthTile,
+        base: u64,
+    ) -> Result<NiuState> {
+        use tt_isa::noc::niu::initiator;
         if d.transport().is_simulated() {
             return Err(LinkError::Invalid(
                 "ttsim does not model an Ethernet tile's NIU counters and ends the process on a \
@@ -812,15 +922,12 @@ impl Mover {
         let c = tile.coord();
         let mut s = NiuState::default();
         for i in 0..16u64 {
-            s.counters[i as usize] = d.read32(w, c, NOC0_BASE + 0x200 + i * 4)?;
-            s.outstanding[i as usize] = d.read32(w, c, NOC0_BASE + 0x240 + i * 4)? as u8;
+            s.counters[i as usize] = d.read32(w, c, base + 0x200 + i * 4)?;
+            s.outstanding[i as usize] = d.read32(w, c, base + 0x240 + i * 4)? as u8;
         }
         for k in 0..4u64 {
-            s.cmd_ctrl[k as usize] = d.read32(
-                w,
-                c,
-                NOC0_BASE + k * initiator::STRIDE + initiator::CMD_CTRL,
-            )?;
+            s.cmd_ctrl[k as usize] =
+                d.read32(w, c, base + k * initiator::STRIDE + initiator::CMD_CTRL)?;
         }
         for (i, off) in [
             initiator::TARG_ADDR_LO,
@@ -831,9 +938,45 @@ impl Mover {
         .into_iter()
         .enumerate()
         {
-            s.initiator0[i] = d.read32(w, c, NOC0_BASE + off)?;
+            s.initiator0[i] = d.read32(w, c, base + off)?;
         }
         Ok(s)
+    }
+
+    /// `tile`'s link health ([`LinkHealth`]): host reads of base firmware's
+    /// L1 and of Ethernet registers, never a write. Silicon-only (ttsim models
+    /// neither).
+    pub fn link_health<T: Transport>(
+        d: &mut Device<T>,
+        w: &Window,
+        tile: EthTile,
+    ) -> Result<LinkHealth> {
+        if d.transport().is_simulated() {
+            return Err(LinkError::Invalid(
+                "ttsim does not model base firmware's link status: silicon-only",
+            ));
+        }
+        const LIVE: u64 = tt_isa::eth::BOOT_RESULTS + 512;
+        let c = tile.coord();
+        let mut r = |addr: u64| d.read32(w, c, addr);
+        let word = |i: u64| LIVE + 4 * i;
+        let mut h = LinkHealth {
+            retrain_count: r(word(0))?,
+            rx_link_up: r(word(1))?,
+            link_flap_count: r(word(2))?,
+            link_poll_alive_count: r(word(3))?,
+            frames_rxd_dropped: r(word(26))?,
+            corr_cw: r(word(36))?,
+            uncorr_cw: r(word(38))?,
+            txq2_resend: r(word(44))?,
+            rxq2_drop: r(word(50))?,
+            pcs_status: r(0xFFB9_800C)?,
+            txq2: [0; 16],
+        };
+        for i in 0..16u64 {
+            h.txq2[i as usize] = r(tt_isa::eth::txq_base(tt_isa::eth::DATA_QUEUE) + 4 * i)?;
+        }
+        Ok(h)
     }
 
     /// `end`'s mailbox words ([`EndState`]), on the chip `d` opens. Reads only.

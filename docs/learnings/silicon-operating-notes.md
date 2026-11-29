@@ -2024,5 +2024,11 @@ The E1 image's queue mode (`tt_isa::eth::mover::queue`, `docs/plans/tensor-paral
   counter, which a restarted E1 inherits. A test whose child panics leaves `Mover`'s E1s running (a `Mover` owns no
   device): the next `Mover::start` parks and restarts each, and the benches now park every E1 before they panic;
   `Mesh` parks its E1s on drop.
+- **E1 must not use NoC #0 on Blackhole** (tt-metal's rule, `active_erisc.cc:239-244`, `erisc_datamover_builder.hpp:250-253`;
+  [tt-metal-ethernet-review.md](tt-metal-ethernet-review.md) H1): base firmware on E0 uses it concurrently for link
+  health, with the same command-buffer numbers. Our `eth_e1` image used NoC #0 for everything, in the old Phase 8
+  fabric too (`link::Mover`, `shard::Fabric`, `Topology::Cards`). The image can now run on NoC #1
+  (`Mover::start_on`); its silicon confirmation is pending (`silicon_probe_eth_hang`). Base firmware stays: it owns
+  link training.
 - **No `pc` for Ethernet cores, and ttsim does not model their NIU counters:** a host read of an Ethernet tile's
   `NIU_BASE + 0x20C` or `+ 0x210` ends a ttsim process (divergence row 106); on silicon the host reads them.

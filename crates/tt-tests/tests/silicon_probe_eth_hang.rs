@@ -42,6 +42,7 @@ use std::time::{Duration, Instant};
 use tt_device::tlb::WindowKind;
 use tt_device::Window;
 use tt_isa::eth::{mover, EthTile};
+use tt_isa::noc::niu::Niu;
 use tt_isa::noc::{Noc0, NocCoord};
 use tt_kernels::link::{
     discover, Dest, Dir, Doorbell, Link, LinkError, Mover, Signal, Source, Transfer,
@@ -63,9 +64,15 @@ struct Pair<'a> {
     wa: Window,
     wb: Window,
     links: Vec<Link>,
+    /// The NoC every E1 of this test issues on.
+    niu: Niu,
 }
 
 fn pair(f: impl FnOnce(&mut Pair<'_>)) {
+    pair_on(Niu::Noc0, f)
+}
+
+fn pair_on(niu: Niu, f: impl FnOnce(&mut Pair<'_>)) {
     with_cards(|a, b| {
         let wa = a.alloc_window(WindowKind::TwoMib).unwrap();
         let wb = b.alloc_window(WindowKind::TwoMib).unwrap();
@@ -85,27 +92,48 @@ fn pair(f: impl FnOnce(&mut Pair<'_>)) {
             wa,
             wb,
             links,
+            niu,
         };
+        println!("MEASURE E1s on {niu:?}");
+        for (card, d, w) in [(0, &mut *p.a, &p.wa), (1, &mut *p.b, &p.wb)] {
+            println!(
+                "MEASURE firmware card {card}: {}",
+                firmware_versions(d, w, &p.links, card)
+            );
+        }
+        p.health("before");
         f(&mut p);
+        p.health("after");
     });
 }
 
 impl Pair<'_> {
+    /// Every linked tile's link health (retrains, flaps, resends, drops).
+    fn health(&mut self, when: &str) {
+        for l in self.links.clone() {
+            let a = Mover::link_health(self.a, &self.wa, l.a);
+            let b = Mover::link_health(self.b, &self.wb, l.b);
+            println!("MEASURE link health {when}, card 0 X {}: {a:?}", l.a.x());
+            println!("MEASURE link health {when}, card 1 X {}: {b:?}", l.b.x());
+        }
+    }
+
     fn start(&mut self, l: Link) -> Mover {
-        Mover::start(
+        Mover::start_on(
             self.a,
             &self.wa,
             self.b,
             &self.wb,
             l,
             tt_firmware_images::ETH_E1,
+            self.niu,
         )
         .unwrap()
     }
 
     fn park(&mut self, l: Link) {
-        self.a.park_e1(&self.wa, l.a).unwrap();
-        self.b.park_e1(&self.wb, l.b).unwrap();
+        tt_kernels::link::park_quiesced(self.a, &self.wa, l.a).unwrap();
+        tt_kernels::link::park_quiesced(self.b, &self.wb, l.b).unwrap();
     }
 
     /// Every end of `links`: mailbox and NIU, twice 20 ms apart, then the
@@ -120,13 +148,18 @@ impl Pair<'_> {
                         (&mut *self.b, &self.wb)
                     };
                     let st = Mover::state(d, w, end);
-                    let niu = Mover::niu(d, w, end);
+                    let niu = (Mover::niu(d, w, end), Mover::niu1(d, w, end));
+                    let health = Mover::link_health(d, w, end);
+                    println!(
+                        "MEASURE dump {what}, sample {sample}, card {card} X {} link: {health:?}",
+                        end.x()
+                    );
                     println!(
                         "MEASURE dump {what}, sample {sample}, card {card} X {}: {st:?}",
                         end.x()
                     );
                     println!(
-                        "MEASURE dump {what}, sample {sample}, card {card} X {} NIU: {niu:?}",
+                        "MEASURE dump {what}, sample {sample}, card {card} X {} NIU #0, #1: {niu:?}",
                         end.x()
                     );
                 }
@@ -272,7 +305,11 @@ fn lanes(p: &mut Pair<'_>, lanes: &[(Link, Ends)], len: u32, what: &str) {
 }
 
 fn run(f: impl Fn(&mut Pair<'_>) -> Vec<(Link, Ends)>, what: &str) {
-    pair(|p| {
+    run_on(Niu::Noc0, f, what)
+}
+
+fn run_on(niu: Niu, f: impl Fn(&mut Pair<'_>) -> Vec<(Link, Ends)>, what: &str) {
+    pair_on(niu, |p| {
         let l = f(p);
         for len in SIZES {
             lanes(p, &l, len, what);
@@ -354,7 +391,8 @@ fn two_links_shared_tiles() {
 }
 
 /// No traffic: every Ethernet tile's NIU, E1 parked and then idle in its
-/// loop (started with nothing to send), sampled 100 times over a second. A
+/// loop (started with nothing to send), each NIU sampled 300 times over 3 s
+/// (base firmware's link check runs once a second). A
 /// counter that moves is another core's request on that NIU.
 #[test]
 #[ignore = "probe"]
@@ -388,32 +426,44 @@ fn sample_niu(p: &mut Pair<'_>, card: usize, end: EthTile, running: bool) {
     } else {
         (&mut *p.b, &p.wb)
     };
-    let first = Mover::niu(d, w, end).unwrap();
-    let mut changed = [0u32; 16];
-    let mut outstanding_seen = [0u8; 16];
-    let mut last = first;
-    for _ in 0..100 {
-        std::thread::sleep(Duration::from_millis(10));
-        let s = Mover::niu(d, w, end).unwrap();
-        for i in 0..16 {
-            if s.counters[i] != last.counters[i] {
-                changed[i] += 1;
+    for noc in [0, 1] {
+        let read = |d: &mut Dev<'_>| {
+            if noc == 0 {
+                Mover::niu(d, w, end).unwrap()
+            } else {
+                Mover::niu1(d, w, end).unwrap()
             }
-            outstanding_seen[i] = outstanding_seen[i].max(s.outstanding[i]);
+        };
+        let first = read(d);
+        let mut changed = [0u32; 16];
+        let mut outstanding_seen = [0u8; 16];
+        let mut initiator0_seen = vec![first.initiator0];
+        let mut last = first;
+        for _ in 0..300 {
+            std::thread::sleep(Duration::from_millis(10));
+            let s = read(d);
+            if !initiator0_seen.contains(&s.initiator0) {
+                initiator0_seen.push(s.initiator0);
+            }
+            for i in 0..16 {
+                if s.counters[i] != last.counters[i] {
+                    changed[i] += 1;
+                }
+                outstanding_seen[i] = outstanding_seen[i].max(s.outstanding[i]);
+            }
+            last = s;
         }
-        last = s;
-    }
-    let deltas: Vec<u32> = (0..16)
-        .map(|i| last.counters[i].wrapping_sub(first.counters[i]))
-        .collect();
-    println!(
-        "MEASURE NIU card {card} X {} E1 {}: counter deltas over 1 s {deltas:?}, samples that moved {changed:?}, \
-         most outstanding by ID {outstanding_seen:?}, initiator 0 {:?}, cmd_ctrl {:?}",
+        let deltas: Vec<u32> = (0..16)
+            .map(|i| last.counters[i].wrapping_sub(first.counters[i]))
+            .collect();
+        println!(
+        "MEASURE NIU #{noc} card {card} X {} E1 {}: counter deltas over 3 s {deltas:?}, samples that moved {changed:?}, \
+         most outstanding by ID {outstanding_seen:?}, initiator 0's distinct requests {initiator0_seen:?}, cmd_ctrl {:?}",
         end.x(),
         if running { "idle in its loop" } else { "parked" },
-        last.initiator0,
         last.cmd_ctrl
     );
+    }
 }
 
 /// The two-card exchange (`silicon_bench_eth_hop::exchange`'s), its
@@ -554,4 +604,85 @@ fn exchange_tensix_bells() {
 #[ignore = "probe"]
 fn exchange_local_bells() {
     pair(|p| exchange(p, false));
+}
+
+/// [`two_links_shared_tiles`] with every E1 on NoC #1 (H1's decisive test:
+/// nothing on base firmware's NoC #0).
+#[test]
+#[ignore = "probe"]
+fn two_links_shared_tiles_noc1() {
+    run_on(
+        Niu::Noc1,
+        |p| {
+            let (ta, tb) = (tile(p.a, 3, 4), tile(p.b, 4, 4));
+            vec![
+                (p.links[0], Ends::Tensix { ta, tb, off: 0 }),
+                (
+                    p.links[1],
+                    Ends::Tensix {
+                        ta,
+                        tb,
+                        off: 64 << 10,
+                    },
+                ),
+            ]
+        },
+        "two links, shared tiles, NoC #1",
+    );
+}
+
+/// [`exchange_tensix_bells`] with every E1 on NoC #1.
+#[test]
+#[ignore = "probe"]
+fn exchange_tensix_bells_noc1() {
+    pair_on(Niu::Noc1, |p| exchange(p, true));
+}
+
+/// [`one_link`] with both E1s on NoC #1: the first thing to run with E1 off
+/// NoC #0 on silicon (Tensix reads and writes, local doorbells, no atomics).
+#[test]
+#[ignore = "probe"]
+fn one_link_noc1() {
+    run_on(
+        Niu::Noc1,
+        |p| {
+            let (ta, tb) = (tile(p.a, 3, 4), tile(p.b, 4, 4));
+            vec![(p.links[0], Ends::Tensix { ta, tb, off: 0 })]
+        },
+        "one link, NoC #1",
+    );
+}
+
+/// The card's firmware versions (roadmap F18), from ARC telemetry and, for the
+/// Ethernet firmware, each linked tile's boot results too (`eth_fw_ver`, word
+/// 239: `patch | minor << 8 | major << 16`), so the two sources check each
+/// other.
+fn firmware_versions(d: &mut Dev<'_>, w: &Window, links: &[Link], card: usize) -> String {
+    use tt_device::telemetry::TelemetryTable;
+    use tt_isa::arc::tag;
+    let table = TelemetryTable::read(d, w).unwrap();
+    let mut out = String::new();
+    for (name, t) in [
+        ("ETH_FW", tag::ETH_FW_VERSION),
+        ("DM_APP_FW", tag::DM_APP_FW_VERSION),
+        ("FLASH_BUNDLE", tag::FLASH_BUNDLE_VERSION),
+        ("CM_FW", tag::CM_FW_VERSION),
+    ] {
+        let v = table.read_tag(d, w, t).unwrap();
+        out += &format!("{name} {v:#x?}; ");
+    }
+    for l in links {
+        let e = if card == 0 { l.a } else { l.b };
+        let v = d
+            .read32(w, e.coord(), tt_isa::eth::BOOT_RESULTS + 239 * 4)
+            .unwrap();
+        out += &format!(
+            "X {} boot eth_fw_ver {}.{}.{} ({v:#x}); ",
+            e.x(),
+            (v >> 16) & 0xFF,
+            (v >> 8) & 0xFF,
+            v & 0xFF
+        );
+    }
+    out
 }

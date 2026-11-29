@@ -101,8 +101,8 @@ impl Pair<'_> {
     }
 
     fn park(&mut self, l: Link) {
-        self.a.park_e1(&self.wa, l.a).unwrap();
-        self.b.park_e1(&self.wb, l.b).unwrap();
+        tt_kernels::link::park_quiesced(self.a, &self.wa, l.a).unwrap();
+        tt_kernels::link::park_quiesced(self.b, &self.wb, l.b).unwrap();
     }
 
     /// Both cards' credit words (and the rest of their 16-byte units) to

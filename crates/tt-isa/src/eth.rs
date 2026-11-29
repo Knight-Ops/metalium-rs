@@ -495,6 +495,16 @@ pub mod mover {
         /// A NoC wait outlasted its bound ([`super::queue::NOC_STUCK`] holds
         /// what was still outstanding, [`super::queue::PHASE`] the step).
         pub const NOC: u32 = 5;
+        /// The NoC request initiator stayed busy (`NOC_CMD_CTRL` bit 0) past
+        /// its bound: a request never taken.
+        pub const NOC_CMD: u32 = 6;
+        /// The TX queue stayed busy (`STATUS.cmd_ongoing`) past its bound: the
+        /// link not taking a command (a retrain, a link down).
+        pub const LINK: u32 = 7;
+        /// At start, E1's transaction ID already had requests outstanding on
+        /// its NIU, left by an earlier image held in reset mid-request
+        /// ([`super::queue::NOC_STUCK`] holds the count).
+        pub const NOC_INHERITED: u32 = 8;
     }
 
     /// Record word 5: the receiver's signal once the data is written
@@ -577,8 +587,20 @@ pub mod mover {
         /// The first anomaly: the previous old value and the one returned.
         pub const ANOMALY_PREV: u64 = M + 0x260;
         pub const ANOMALY_OLD: u64 = M + 0x264;
+        /// Which NoC E1 issues every request on, set by the host before E1
+        /// starts: 0 NoC #0, 1 NoC #1. Base firmware on E0 uses NoC #0
+        /// concurrently on Blackhole (tt-metal `active_erisc.cc:239-244`,
+        /// `erisc_datamover_builder.hpp:250-253`), so a user E1 belongs on
+        /// NoC #1 (`docs/learnings/tt-metal-ethernet-review.md` H1).
+        pub const NOC: u64 = M + 0x268;
+        /// Nonzero: finish the step in hand, issue no more requests, set
+        /// [`QUIESCED`] and keep only the heartbeat. The host asks before it
+        /// holds E1 in reset, so no request is ever in flight across a reset
+        /// (the NIU's outstanding count is the NIU's, not the core's).
+        pub const QUIESCE: u64 = M + 0x26C;
+        pub const QUIESCED: u64 = M + 0x270;
         /// The end of the words the host zeroes at start.
-        pub const END: u64 = M + 0x270;
+        pub const END: u64 = M + 0x280;
 
         /// The list: [`MAX`] entries of [`ENTRY_BYTES`], after the trace ring.
         pub const LIST: u64 = 0x6_4000;
