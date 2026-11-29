@@ -210,7 +210,11 @@ can already pay. The ring is the performance path.
 - [ ] With the Ethernet primitive: one trace a card, send/wait entries between A's end and B's fold.
 
 ### Phase 4: the transformer, then LLM fine-tuning (plan)
-- [ ] `tt-mnist --model transformer --data-parallel 0,1`, same gates as step291.
+- [x] `tt-mnist --model transformer --data-parallel 0,1` (traced by default, `--eager`), with the
+      burn-flex data-parallel oracle beside it (`tt_mnist::transformer::{train_dp, train_dp_traced}`),
+      and `step291_dp_mnist::the_transformer_trains_data_parallel_traced_as_eager` (silicon only:
+      traced equals eager bit for bit over 12 steps, the loss falls as burn-flex's DP run's does,
+      4.44 -> 4.10 there). **Not run.**
 - [ ] W8 LoRA/SFT on the generic Llama loader, DP over two cards: only the adapters' gradients are
       reduced (a 1.7B with rank-16 adapters on q,k,v,o: ~12 MB F32 a step), so host staging costs
       ~4 ms against a step of hundreds of ms; full fine-tuning (3.4 GB of F32 gradients for 1.7B)

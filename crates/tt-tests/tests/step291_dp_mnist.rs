@@ -597,3 +597,57 @@ fn the_traced_data_parallel_run_is_the_eager_one() {
         );
     });
 }
+
+/// Phase 4's first gate: `tt-mnist`'s small transformer trained data-parallel on two cards, traced
+/// and eager, every step's loss bit for bit the same (a step's loss reads the weights every
+/// earlier step's all-reduce and update wrote); and the loss falls as the burn-flex
+/// data-parallel oracle's does.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload on two cards, silicon tier: cargo xtask silicon --release --device all --filter step291_dp_mnist"
+)]
+fn the_transformer_trains_data_parallel_traced_as_eager() {
+    use tt_mnist::transformer as tf;
+    const STEPS: usize = 12;
+    let weights = tf::init(59);
+    let host = outside_fork(|| {
+        tf::train_dp::<Autodiff<Flex>, _>(&weights, STEPS, &[FlexDevice; RANKS], &Fold)
+    });
+    let falls = |l: &[f32]| l[STEPS - 1] < l[0];
+    assert!(
+        falls(&host.losses),
+        "the setup itself must train on burn-flex: {:?}",
+        host.losses
+    );
+    with_devices(Config::default(), RANKS, |devices: &[TtDevice]| {
+        let eager = tf::train_dp::<Autodiff<TtBackend>, _>(&weights, STEPS, devices, &TtReducer);
+        let traced =
+            tf::train_dp_traced(&weights, STEPS, devices).unwrap_or_else(|e| panic!("{e}"));
+        for (i, ((e, t), h)) in eager
+            .losses
+            .iter()
+            .zip(&traced.losses)
+            .zip(&host.losses)
+            .enumerate()
+        {
+            eprintln!("step {i:2}: eager {e:.6}  traced {t:.6}  burn-flex {h:.6}");
+        }
+        assert_eq!(
+            bits(&traced.losses),
+            bits(&eager.losses),
+            "traced against eager"
+        );
+        assert!(
+            falls(&eager.losses),
+            "the loss must fall: {:?}",
+            eager.losses
+        );
+        let ms = |r: &tf::Run| r.steady().map_or(f64::NAN, |d| d.as_secs_f64() * 1e3);
+        println!(
+            "MEASURE transformer data-parallel on two cards: eager {:.2} ms/step, traced {:.2} (debug builds are not timings)",
+            ms(&eager),
+            ms(&traced)
+        );
+    });
+}

@@ -1315,10 +1315,10 @@ fn args() -> Result<Args, String> {
         return Err("--bf16 currently requires MNIST execution on one card".into());
     }
     if a.data_parallel.is_some() {
-        if a.bf16 || a.transformer || a.infer || a.fusion {
+        if a.bf16 || a.infer || a.fusion || a.cnn {
             return Err(
-                "--data-parallel trains MNIST in F32 for now: no --bf16, --model transformer, \
-                 --infer or --fusion"
+                "--data-parallel trains the MLP or the transformer in F32 for now: no --bf16, \
+                 --infer, --fusion or --model cnn"
                     .into(),
             );
         }
@@ -1579,6 +1579,9 @@ fn transformer_benchmark(a: &Args) {
         tf::LR
     );
     let weights = tf::init(59);
+    if let Some(cards) = &a.data_parallel {
+        return transformer_data_parallel(a, cards, &weights, steps);
+    }
     let device = TtDevice::new(0);
     if let Err(e) = burn_tt::init(device, TtConfig::default().topology(a.topology.clone())) {
         eprintln!("could not open the card: {e}");
@@ -1627,4 +1630,72 @@ fn transformer_benchmark(a: &Args) {
     );
     println!("\nburn-tt per op, whole run (tt: native implementation; unsupported: required method without an implementation):");
     print!("{report}");
+}
+
+/// `--model transformer --data-parallel 0,1`: a replica on each card, rank `r` training step
+/// `s * n + r`'s batch, against one card's time a step and the burn-flex data-parallel oracle.
+fn transformer_data_parallel(
+    a: &Args,
+    cards: &[u16],
+    weights: &[burn::tensor::TensorData],
+    steps: usize,
+) {
+    use tt_mnist::transformer as tf;
+    let devices: Vec<TtDevice> = cards.iter().map(|&c| TtDevice::new(c)).collect();
+    for (&card, &device) in cards.iter().zip(&devices) {
+        let topology = match &a.topology {
+            Topology::Single { tile, .. } => Topology::Single { card, tile: *tile },
+            Topology::Cards { .. } => unreachable!("refused by args()"),
+        };
+        if let Err(e) = burn_tt::init(device, TtConfig::default().topology(topology)) {
+            eprintln!("could not open card {card}: {e}");
+            std::process::exit(1);
+        }
+    }
+    let n = cards.len();
+    println!(
+        "data-parallel over cards {cards:?}: {} sequences a card a step ({} a step), {}:",
+        tf::BATCH,
+        n * tf::BATCH,
+        if a.train_trace { "traced" } else { "eager" }
+    );
+    let before = burn_tt::tensor_traffic();
+    let card = if a.train_trace {
+        tf::train_dp_traced(weights, steps, &devices)
+            .unwrap_or_else(|e| panic!("traced data-parallel transformer training failed: {e}"))
+    } else {
+        tf::train_dp::<Autodiff<TtBackend>, _>(weights, steps, &devices, &tt_mnist::dp::TtReducer)
+    };
+    let moved = burn_tt::tensor_traffic() - before;
+    for d in devices {
+        let _ = detach(d);
+    }
+    let host = tf::train_dp::<Autodiff<Flex>, _>(
+        weights,
+        steps,
+        &vec![FlexDevice; n],
+        &tt_mnist::dp::Fold,
+    );
+    let ms = |d: Option<Duration>| d.map_or(f64::NAN, |d| d.as_secs_f64() * 1e3);
+    let (c, h) = (ms(card.steady()), ms(host.steady()));
+    println!("\n{steps} data-parallel steps, time per step after the first:");
+    println!(
+        "  burn-tt ({n} cards)   {c:8.2} ms/step   first step {:.2} ms   {:.0} sequences/s",
+        ms(card.times.first().copied()),
+        (n * tf::BATCH) as f64 / (c / 1e3)
+    );
+    println!("  burn-flex (host)    {h:8.2} ms/step (the same data-parallel steps)");
+    println!(
+        "  loss (rank 0)       cards {:.4} -> {:.4}, burn-flex {:.4} -> {:.4}",
+        card.losses[0],
+        card.losses[steps - 1],
+        host.losses[0],
+        host.losses[steps - 1]
+    );
+    println!(
+        "  tensor data over PCIe   {:.2} MB up, {:.2} MB down ({:.1} KB a step)",
+        moved.uploaded as f64 / 1e6,
+        moved.downloaded as f64 / 1e6,
+        (moved.uploaded + moved.downloaded) as f64 / 1e3 / steps as f64
+    );
 }
