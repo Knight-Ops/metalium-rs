@@ -258,6 +258,27 @@ fn probing_background() -> Option<ProbeBackground> {
     *PROBE_BACKGROUND.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+static PROBE_NORM_TAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static NORM_TAILS_FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The free-op probe's `norm_tail` (review G2.0, `docs/plans/kernel-ceiling-and-l2-graph.md`):
+/// with it on, an RMSNorm of more than one row ([`Session::rms_norm_as`]'s three ops) runs its
+/// statistic and leaves out the division and the scale's product. Its result is storage of the
+/// result's shape and element type that no op writes. That bounds what folding the tail into one
+/// op (or into the statistic) can save. **Timing only: the result's values are garbage.** Resets
+/// the count. Process-wide; dev-facing (`burn_tt::probe_free(&["norm_tail"])`).
+#[doc(hidden)]
+pub fn probe_norm_tail(on: bool) {
+    PROBE_NORM_TAIL.store(on, std::sync::atomic::Ordering::SeqCst);
+    NORM_TAILS_FREED.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// How many norms' tails [`probe_norm_tail`] has left out since it was last set.
+#[doc(hidden)]
+pub fn probe_norm_tail_count() -> u64 {
+    NORM_TAILS_FREED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static PROBE_ROW_MISROUTE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -9014,104 +9035,6 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
-    /// `s = a + b` (`kind::ADD`) and [`Session::rms_norm`] of `s` with `gamma`: a residual sum
-    /// and the norm after it, `(s, norm)`. For decode rows whose packed rows are kept (twins: an
-    /// element-wise op's, a one-row product's, this op's own) one op ([`tensor::add_rms_divide`]):
-    /// every unit adds the packed rows for the statistic and its own tiles for the rest, so the
-    /// sum and the norm take one barrier, not two. Bit for bit the `ADD` and the norm, which run
-    /// as two ops elsewhere.
-    pub fn add_rms_norm(
-        &mut self,
-        a: &DramTensor,
-        b: &DramTensor,
-        gamma: Option<&DramTensor>,
-        eps: f32,
-    ) -> Result<(DramTensor, DramTensor), TensorError> {
-        let add = tensor::Eltwise {
-            kind: crate::kind::ADD,
-            scalar: 0.0,
-            scalar2: 0.0,
-        };
-        let exact = |kind: u32| {
-            let op = tensor::Eltwise {
-                kind,
-                scalar: 0.0,
-                scalar2: 0.0,
-            };
-            op.in_mode(self.math).kind == kind
-        };
-        let kt = a.cols / 32;
-        let packed = match (self.packed_twin(a), self.packed_twin(b)) {
-            (Some(pa), Some(pb)) => Some((pa.clone(), pb.clone())),
-            _ => None,
-        };
-        let fused = self.rms_divide
-            && self.packed_rms
-            && a.rows == 1
-            && (b.rows, b.cols) == (a.rows, a.cols)
-            && a.cols % 32 == 0
-            && kt >= PACKED_A_K_TILES
-            && a.elem == tensor::Elem::F32
-            && b.elem == tensor::Elem::F32
-            && [
-                crate::sfpu::ops::kind_sfpu::DIV,
-                crate::kind::ADD,
-                crate::kind::MUL,
-            ]
-            .into_iter()
-            .all(exact);
-        let Some((pa, pb)) = packed.filter(|_| fused) else {
-            let sum = self.eltwise(add, a, Some(b))?;
-            return match self.rms_norm(&sum, gamma, eps) {
-                Ok(out) => Ok((sum, out)),
-                Err(e) => {
-                    self.free(sum)?;
-                    Err(e)
-                }
-            };
-        };
-        let units = self
-            .spread_for(tiles_of(a))
-            .min(kt.div_ceil(RMS_DIVIDE_TILES))
-            .max(1);
-        let sum_twin = self.new_twin(1, a.cols, tensor::Elem::F32)?;
-        let out_twin = self.new_twin(1, a.cols, tensor::Elem::F32)?;
-        let made = self.dram_state().and_then(|d| {
-            tensor::add_rms_divide(
-                &mut d.alloc,
-                [a, b],
-                [&pa, &pb],
-                gamma,
-                eps,
-                units,
-                [sum_twin.as_ref(), out_twin.as_ref()],
-            )
-        });
-        let (out, sum) = match made {
-            Ok((work, sum)) => (self.execute_on(work, units, RESET_BUDGET), Ok(sum)),
-            Err(e) => (Err(e), Err(TensorError::Shape("no residual norm".into()))),
-        };
-        self.keep_twin(&out, out_twin)?;
-        self.keep_twin(&sum, sum_twin)?;
-        let (out, sum) = match (out, sum) {
-            (Ok(out), Ok(sum)) => (out, sum),
-            (Err(e), sum) => {
-                if let Ok(sum) = sum {
-                    self.free(sum)?;
-                }
-                return Err(e);
-            }
-            (Ok(out), Err(e)) => {
-                self.free(out)?;
-                return Err(e);
-            }
-        };
-        self.last_runs = Some((out.placement.clone(), tiles_of(&out), units));
-        sum.set_pad(tensor::Pad::Undefined);
-        out.set_pad(tensor::Pad::Undefined);
-        Ok((sum, out))
-    }
-
     /// `a / sqrt(mean(a a) + eps)` over each row, RMSNorm up to its scale: bit for bit
     /// [`Session::rms`] then `kind_sfpu::DIV` by its column. A decode row with a packed row
     /// ([`Session::set_packed_rms`]) runs as one op ([`tensor::rms_divide`]): every unit computes
@@ -9154,6 +9077,13 @@ impl<T: Transport> Session<T> {
             && div.in_mode(self.math).kind == div.kind;
         if !fused {
             let stat = self.rms(a, eps)?;
+            if a.rows > 1 && PROBE_NORM_TAIL.load(std::sync::atomic::Ordering::Relaxed) {
+                self.free(stat)?;
+                let left = self.empty(a.rows, a.cols, out)?;
+                left.set_pad(tensor::Pad::Undefined);
+                NORM_TAILS_FREED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(left);
+            }
             // The division is the last op without a scale: it then makes `out`.
             let quotient = if gamma.is_some() { None } else { Some(out) };
             let normed = self.eltwise3_as(div, a, Some(&stat), None, quotient);

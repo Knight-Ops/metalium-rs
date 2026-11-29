@@ -384,6 +384,9 @@ pub(crate) fn cast_native(tensor: TtTensor, dtype: DType) -> TtTensor {
     if let Some(cast) = cast_view_in_place(&tensor, dtype) {
         return cast;
     }
+    if let Some(t) = crate::probe::freed(&[], &tensor.shape(), dtype, tensor.device) {
+        return t;
+    }
     let source = tensor.to_dram();
     let (id, dims) = crate::server::cast_float(
         tensor.device,
@@ -1497,6 +1500,15 @@ fn slice_assign_native(
     device_result_shaped(tensor.device, id, dims, shape.into(), tensor.dtype())
 }
 
+/// A stand-in for [`crate::probe`]: a zero tensor of `shape` and `dtype` on the card.
+pub(crate) fn stand_in(
+    shape: burn_backend::Shape,
+    device: &TtDevice,
+    dtype: DType,
+) -> Option<TtTensor> {
+    native_zeros(shape, device, dtype)
+}
+
 fn native_zeros(shape: burn_backend::Shape, device: &TtDevice, dtype: DType) -> Option<TtTensor> {
     if !crate::server::attachable(*device) || !crate::server::supports_dram(*device) {
         return None;
@@ -1791,6 +1803,18 @@ pub(crate) fn device_op_as(
     // F32 alone and every operand is BF16 -- the op is then its widened op rounded once
     // (`Session::eltwise3`), the composition below bit for bit -- else widened and narrowed.
     let operands = || [Some(a), b, c].into_iter().flatten();
+    // The free-op probe (`crate::probe`) before any path the op could take: a kind that keeps its
+    // element type, its result the operands' broadcast shape in the asked-for (or `a`'s) dtype.
+    if sig.inputs.first() == Some(&sig.out) {
+        let shape = operands().try_fold(a.shape().to_vec(), |s, t| broadcast_shape(&s, &t.shape()));
+        if let Some(shape) = shape {
+            let all: Vec<&TtTensor> = operands().collect();
+            let dtype = out.unwrap_or(a.dtype());
+            if let Some(t) = crate::probe::freed(&all, &shape.into(), dtype, device) {
+                return Some(t);
+            }
+        }
+    }
     let bf16 = operands().any(|t| t.dtype() == DType::BF16);
     let rounded = match out {
         None => false,
@@ -1866,15 +1890,6 @@ pub(crate) fn device_op_as(
         }
         _ => return None,
     };
-    let (da, db, dc) = (plain_dram(a), b.map(plain_dram), c.map(plain_dram));
-    let (id, dims) = crate::server::eltwise_op_as(
-        device,
-        op,
-        da.buffer.id,
-        db.as_ref().map(|d| d.buffer.id),
-        dc.as_ref().map(|d| d.buffer.id),
-        rounded,
-    );
     // The input's own dtype where the element type is kept (a bool's store
     // among them), else the output's.
     let dtype = if rounded {
@@ -1889,6 +1904,15 @@ pub(crate) fn device_op_as(
             Elem::Packed(_) => unreachable!("no element-wise op makes a stored packed weight"),
         }
     };
+    let (da, db, dc) = (plain_dram(a), b.map(plain_dram), c.map(plain_dram));
+    let (id, dims) = crate::server::eltwise_op_as(
+        device,
+        op,
+        da.buffer.id,
+        db.as_ref().map(|d| d.buffer.id),
+        dc.as_ref().map(|d| d.buffer.id),
+        rounded,
+    );
     Some(device_result_shaped(device, id, dims, a.shape(), dtype))
 }
 

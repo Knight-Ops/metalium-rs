@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [G2.0: small-op families bounded by the free-op probe](#g20-small-op-families-bounded-by-the-free-op-probe-2026-11-29-card-0) | 2026-11-29 | `TT_PROBE_FREE_OPS` (generic free-op bound): 1.7B batch 1 adds -3.5 to -4.2%, +`silu_mul` -4.6%; batch 32 adds -2.2%, +`silu_mul` -6.4%; Qwen3.5-4B (residency off) element-wise -14.5%, `float_mul` -5.2%, adds / subs / `silu_mul` alone -3.2 / -2.6 / -2.9%; prefill `norm_tail` -7.8% (128 tokens), -5.3% (256); Inkling 2 Mini element-wise -22.1%, `float_tanh` -2.3%; the built add+norm +0.6% on reference (deleted); card 0 |
 | [W9: the card's go and the sync's read on silicon](#w9-the-cards-go-and-the-syncs-read-on-silicon-2026-11-29-card-0) | 2026-11-29 | the go: issue 100 -> 10 us at 120 units, but flat on one card's training step and +15% / +26% on the DP pair: killed. The sync's read: MNIST training 1.31-1.34 -> 1.14-1.15 ms (-13%), 784-128-10 -16%, DP MNIST 2.26 -> 1.74-1.80, the 1.7B batch-1 decode -3.2% |
 | [W9: a replay's start and its sync, metered](#w9-a-replays-start-and-its-sync-metered-2026-11-29-card-0) | 2026-11-29 | the issue ~0.85 us a unit (107 us at 120 units, 97% the `CALL` stores) and the card's start skew the same; the sync 2.8 us a unit (341 us at 120), five uncached reads a drained queue. Start by the card's go and a read a unit built; silicon pending |
 | [A sync, a read a unit](#a-sync-a-read-a-unit-2026-11-29-card-0) | 2026-11-29 | a drained queue's poll one uncached read, not five: MNIST training 1.31-1.34 -> 1.14-1.15 ms a step (-13%), 784-128-10 1.11-1.12 -> 0.91-0.96 (-16%), the transformer flat, the 1.7B batch-1 decode 7.81-7.82 -> 7.54-7.58 ms (-3.2%) |
@@ -489,6 +490,72 @@ All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
 
+## G2.0: small-op families bounded by the free-op probe (2026-11-29, card 0)
+
+The review's G2.0 ([plan](../plans/kernel-ceiling-and-l2-graph.md#g20-fusion-bounded-a-family-at-a-time-epilogues-and-small-op-chains-owner-2026-11-29-before-g1))
+bounds each fusion family before any is built. **The meter:** `burn_tt::probe_free` / `TT_PROBE_FREE_OPS=<labels>`
+(dev-only, timing only). An outermost Burn op with a named label is not run. Its result is its last operand of the
+same shape, dtype and device, else a zero stand-in. Index labels are refused. Gate: `step284_probe_free`. It
+replaces F6.0's 1.7B-only hook (`TT_PROBE_FREE=adds`), which it reproduced within noise (7.489 against
+7.459-7.531 ms).
+
+**Runs:** card 0, ABBA, host-timed decode-step medians. Every arm is performance contract unless marked
+reference. Qwen3.5-4B runs with `TT_RESIDENCY=0` in every arm: with `tt_silu_mul` or the top-level `float_add` freed,
+its planned capture writes a zero-length attention-rows entry (code 5, `1795926274`), a G1.2 item.
+
+| workload | arm | runs | step (ms) | vs off |
+|---|---|---|--:|--:|
+| 1.7B batch 1 (`traced_generation_stream_ceiling`) | off | `1795911762` / `1795913847` | 7.774 / 7.812 | |
+| | `float_add` | `1795912242` / `1795913450` / `1795914744` | 7.508 / 7.531 / 7.459 | −0.27 to −0.33 (−3.5 to −4.2%) |
+| | `float_add,tt_silu_mul` | `1795912681` / `1795913066` | 7.426 / 7.439 | −0.36 (−4.6%) |
+| 1.7B batch 1, reference | off | `1795915145` / `1795917236` | 9.781 / 9.807 | |
+| | `TT_ADD_RMS_NORM=1` (built) | `1795915555` / `1795916767` | 9.855 / 9.857 | +0.06 (+0.6%) |
+| | `float_add` | `1795915966` / `1795916363` | 9.618 / 9.656 | −0.16 (−1.6%) |
+| 1.7B batch 32 (`traced_batched_generation`) | off | `1795927989` / `1795937070` | 17.126 / 17.087 | |
+| | `float_add` | `1795929937` / `1795935245` | 16.723 / 16.740 | −0.38 (−2.2%) |
+| | `float_add,tt_silu_mul` | `1795931771` / `1795933508` | 16.041 / 15.999 | −1.09 (−6.4%) |
+| Qwen3.5-4B (`qwen35_traced_generation`) | off | `1795926781` / `1795927780` | 34.921 / 34.935 | |
+| | `float_add,float_mul,float_sub,tt_silu_mul` | `1795926991` / `1795927587` | 29.825 / 29.887 | −5.07 (−14.5%) |
+| | `float_mul` | `1795927184` / `1795927385` | 33.096 / 33.098 | −1.83 (−5.2%) |
+| Qwen3.5-4B, the split (off `1795963082` / `1795964627`: 34.911 / 34.898) | `float_add` | `1795963288` / `1795964403` | 33.809 / 33.792 | −1.10 (−3.2%) |
+| | `float_sub` | `1795963492` / `1795964125` | 33.986 / 34.008 | −0.91 (−2.6%) |
+| | `tt_silu_mul` | `1795963701` / `1795963912` | 33.840 / 33.961 | −1.00 (−2.9%) |
+
+**Prefill's `norm_tail`** (the probe's one label inside an op: an RMSNorm of more than one row runs its statistic and
+leaves out its `DIV` and gamma `MUL`, `tt_kernels::session::probe_norm_tail`; the 1.7B,
+`traced_generation_stream_ceiling`, host-timed prefill of one prompt):
+
+| prompt | off | `norm_tail` freed | vs off |
+|---|---|---|--:|
+| 128 tokens | `1795968457` / `1795969685`: 26.104 / 25.888 | `1795968870` / `1795969278`: 23.987 / 23.960 | −2.02 (−7.8%) |
+| 256 tokens | `1795970099` / `1795971314`: 43.222 / 43.242 | `1795970506` / `1795970911`: 40.811 / 41.041 | −2.31 (−5.3%) |
+
+The tail costs about 41-47 us a norm at either length: its ops' floors, not its bytes.
+
+**Inkling 2 Mini** (`silicon_bench_models::inkling_traced_generation`, new; `Tt`, BFP4 experts, card 0, decode-step
+medians): off `1795972929` / `1795975365`, 85.429 / 85.335 ms. Freed `float_add, float_sub, float_mul, float_tanh,
+float_neg, float_mul_scalar, float_div_scalar, float_add_scalar, float_sub_scalar, tt_sigmoid` (34,397 ops a run):
+`1795973483` / `1795974948`, 66.561 / 66.519, **−18.84 ms (−22.1%)**. Freed `float_tanh` (4,711): `1795973920` /
+`1795974432`, 83.400 / 83.391, −1.99 ms (−2.3%). The labels reach past the three chains predicted (6-12 ms) to the
+model's other element-wise ops.
+
+**Against the predictions** (written before the runs):
+- The 1.7B batch 1 arms fall inside theirs.
+- At batch 32, the adds fall inside (0.15-0.35 ms) but `silu_mul` misses: 0.71 ms by difference, because its
+  operand is four times an add's bytes, and at 32 rows bytes, not the floor, set a small op's cost.
+- Qwen misses 3-8x high (0.6-1.5 ms). `float_mul`'s count includes the muls inside the DeltaNet chains.
+- Qwen's split: the adds and subs fall inside theirs (0.6-1.2 and 0.8-1.8 ms); `silu_mul` misses high (1.0 ms against
+  0.4-0.8 for 32 ops of 433 us of spans: freeing it also frees `down`'s wait). The three add up to 3.01 ms of the
+  3.24 freed together.
+- The built add+norm keeps nothing of its 0.16 ms bound (`TT_ADD_RMS_NORM`, deleted: failed-approaches).
+
+**Verdict:** `tt_silu_mul` goes to G2.1 first (−4.1% at batch 32, −2.9% on Qwen); Qwen's adds and subs only as links
+of the DeltaNet chains. Prefill's `norm_tail` clears too (128 tokens inside its 1.5-2.5 ms prediction, 256 just
+under its 2.5-4.5), but its planned two-op build keeps about half, ~1 ms: borderline. Inkling's element-wise ops bound 22% of its step,
+the largest G2.1 target; `float_tanh` alone is under 3%. `float_add` alone does not, being under 3%
+at batch 32 and only borderline at batch 1. The batch-32 build took 1,617-1,838 s, shorter in the arms that free more
+ops.
+
 ## F3: the writer's drain bounded (2026-11-28, card 0)
 
 The review's D3 left F3 open ([plan](../plans/kernel-ceiling-and-l2-graph.md#d3-the-per-op-floor-roadmap-w9-f16-and-edge-credits-again-h4s-revisit)):
@@ -527,6 +594,7 @@ pro rata:
   upper bound. Edge credits won 3.3% there too (D3b).
 
 **Verdict: killed for decode, not built** (failed-approaches row "F3"). D3, and with it Phase D, is closed.
+
 ## W9: a replay's start and its sync, metered (2026-11-29, card 0)
 
 Roadmap W9, "The replay's start"; plan [replay-start.md](../plans/replay-start.md). `w9-replay-start` at `fb04df3`,

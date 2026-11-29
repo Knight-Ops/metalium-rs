@@ -80,7 +80,7 @@ How to add a row:
 | Approach | Result | Why dropped | Retry only if | Evidence |
 |---|---|---|---|---|
 | H10, register epilogues (a residual add into `Dst`, B13c) | Bound 0.10-0.18 ms against a 0.3 ms kill | Killed on the 1.7B | Under ADR 0001 the kill does not carry to other architectures: re-bound per model family, and in training, where the epilogue also removes a backward pass's bytes | PL [F6.0](performance-log.md#f60-register-fusion-and-spatial-pipelining-bounded-on-the-card-2026-10-31-card-1); DC §13 H10 |
-| Residual add + RMSNorm as one op (`TT_ADD_RMS_NORM`) | 11.18 -> 11.26 ms | Slower: every unit needs the whole sum; a removed small op is worth ~2.5 us | Delete the knob | PL [RMSNorm's scale in its op](performance-log.md#the-tt-mnist-regression-found-and-rmsnorms-scale-in-its-op-2026-10-27-cards-0-and-1) |
+| Residual add + RMSNorm as one op (`TT_ADD_RMS_NORM`) | 11.18 -> 11.26 ms; re-measured 2026-11-29 (1.7B decode, reference contract, card 0): 9.794 -> 9.856 ms (`1795915555` / `1795916767`), while freeing the same adds outright bounds the gain at -0.16 ms (`1795915966` / `1795916363`; [G2.0](../plans/kernel-ceiling-and-l2-graph.md)) | Slower: every unit needs the whole sum; a removed small op is worth ~2.5 us. **Deleted 2026-11-29** (the knob, `Session::add_rms_norm`, `tensor::add_rms_divide` and the `ADD_RMS_NORM` chains) | A built add+norm keeps more than half its free bound (G2.1: the sum as one link of a chain that clears) | PL [RMSNorm's scale in its op](performance-log.md#the-tt-mnist-regression-found-and-rmsnorms-scale-in-its-op-2026-10-27-cards-0-and-1) |
 | Following an operand's runs (`TT_FOLLOW_RUNS`) | 11.63 ms | The scale on half the units cost what the barriers saved | Delete the knob | R@2026-11-08 |
 | RMS statistic reading rows thin | Read 19.15 -> 21.01 us; step unchanged | A row costs per read, not per byte | No | R@2026-11-08 |
 | RMSNorm that also divided (first form) | 640 us a norm | Too slow. Replaced by the one-op RMSNorm | No | R@2026-11-08 |
@@ -169,7 +169,6 @@ How to add a row:
 
 These opt-in switches belong to rows above and are still read by the code as of 2026-11-09. Each should be removed
 with its code path ([tt-metal-parity.md](../plans/tt-metal-parity.md) W6, the sunset rule):
-- `TT_ADD_RMS_NORM`
 - `TT_FOLLOW_RUNS`
 - `TT_SOFTMAX_ROWS`
 - `TT_BF16_PLANS`

@@ -334,6 +334,18 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   in one NC entry built (the multicast +50%, products +0-1%); rows off the gap and W2's (2) bounded out; the `A`
   senders' gathers bind (+9% / +17% without them). `[7,8,7]` multicast 80.7 / 86.1 TFLOPS, the best HiFi2 H1.
 - [ ] **G2, epilogues bounded a model family, a shared body and an epilogue tail** (H10's revisit; W8).
+  - [x] G2.0 so far (2026-11-29, card 0, performance contract; [log](../learnings/performance-log.md#g20-small-op-families-bounded-by-the-free-op-probe-2026-11-29-card-0)):
+    the generic free-op probe (`TT_PROBE_FREE_OPS`) bounds `tt_silu_mul` over 3% at batch 32 (0.71 ms) and Qwen3.5-4B's
+    element-wise families at 5.07 ms (-14.5%, residency off). `float_add` alone stays under 3% at batch 32;
+    `TT_ADD_RMS_NORM` deleted.
+  - [x] Qwen's split: adds −3.2%, subs −2.6%, `silu_mul` −2.9% (each at the line; 3.01 of the 3.24 ms together).
+  - [x] Prefill `norm_tail` (the norm's `DIV` + gamma `MUL` freed): −2.02 ms (−7.8%) at 128 tokens, −2.31 (−5.3%)
+    at 256; a two-op build keeps ~half.
+  - [x] Inkling 2 Mini: its element-wise labels together −18.84 ms (−22.1%), `float_tanh` alone −2.3%.
+  - [ ] The planned-residency
+    zero-length entry with freed ops (G1.2).
+  - [ ] G2.1: `tile_op::chain` and a burn-fusion DAG fuser, `silu_mul` first, then Inkling's chains and prefill's
+    norm tail, each with its built gain predicted first.
 
 ## Models: what is left beyond W5
 
