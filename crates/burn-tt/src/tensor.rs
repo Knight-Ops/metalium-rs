@@ -255,6 +255,52 @@ impl TtTensor {
         }
     }
 
+    /// A tensor of `shape` and `dtype` on `device` whose data is not there yet: a collective's
+    /// result handed out before the collective completes ([`crate::distributed`]). It has
+    /// neither a host nor a device copy until [`TtTensor::fulfil`] gives it one; reading it
+    /// before then panics.
+    #[cfg(feature = "distributed")]
+    pub(crate) fn pending(shape: Shape, dtype: DType, device: TtDevice) -> Self {
+        crate::report::made(true);
+        TtTensor {
+            cell: Arc::new(Cell {
+                host: OnceLock::new(),
+                dram: Arc::new(OnceLock::new()),
+                strided: None,
+                shape,
+                dtype,
+                derived: Default::default(),
+            }),
+            device,
+        }
+    }
+
+    /// Give a [`TtTensor::pending`] tensor `from`'s device copy: every clone of it, wherever
+    /// it was stored, now reads `from`'s data. `from` must have its shape, dtype and device.
+    #[cfg(feature = "distributed")]
+    pub(crate) fn fulfil(&self, from: &TtTensor) -> Result<(), TtError> {
+        if from.device != self.device
+            || from.cell.shape != self.cell.shape
+            || from.cell.dtype != self.cell.dtype
+        {
+            return Err(TtError::Device(format!(
+                "a collective's result ({:?} {:?} on {}) does not fit its pending tensor \
+                 ({:?} {:?} on {})",
+                from.cell.shape.to_vec(),
+                from.cell.dtype,
+                from.device,
+                self.cell.shape.to_vec(),
+                self.cell.dtype,
+                self.device
+            )));
+        }
+        let dram = from.to_dram().clone();
+        self.cell
+            .dram
+            .set(dram)
+            .map_err(|_| TtError::Device("a pending tensor was fulfilled twice".into()))
+    }
+
     /// The tensor `make` derives from this one, made once and kept beside it
     /// under `key` (which names what `make` does): a parameter's relayout,
     /// reused by every forward pass. Not kept -- made each time -- while the

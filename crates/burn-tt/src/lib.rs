@@ -32,6 +32,7 @@
 //! an op on a device nobody attached panic at once. The device path is never
 //! silently replaced by the host one.
 
+pub mod distributed;
 mod error;
 #[cfg(feature = "fusion")]
 pub mod fusion;
@@ -72,9 +73,9 @@ pub use report::{
     strictly, with_report, OpStat, Report, ServerStat,
 };
 pub use server::{
-    attach, device_traffic, mesh_execution, AttachGuard, BlockArg, BufferId, DramBuffers, Elem,
-    Engine, GenericTraceRun, InputPayload, KmdEngine, MeshEngine, OutputKind, OutputPayload,
-    PowArg, Serve, SortedBuffers, TraceRun,
+    attach, attach_together, device_traffic, mesh_execution, AttachGuard, BlockArg, BufferId,
+    DramBuffers, Elem, Engine, GenericTraceRun, InputPayload, KmdEngine, MeshEngine, OutputKind,
+    OutputPayload, PowArg, Serve, SortedBuffers, TraceRun,
 };
 #[cfg(feature = "fusion")]
 pub use tensor::TtHandle;

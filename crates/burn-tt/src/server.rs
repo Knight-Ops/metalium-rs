@@ -2623,6 +2623,47 @@ impl Serve {
             let _ = guarded(&self.poison, self.device, || job(engine, &mut ids));
         }
     }
+
+    /// Serve several devices on this one thread, each `Serve` on its own engine, until every
+    /// one is detached: how one hardware owner that cannot leave its thread -- the simulator, a
+    /// process-wide singleton presenting several chips -- serves a [`TtDevice`] a chip, so a
+    /// gate can hold two Burn devices at once (data-parallel collectives, `step290`).
+    ///
+    /// Each device's jobs run in the order they were sent; different devices' jobs interleave
+    /// in the order they arrive. A job that panics ends its own device's service, as in
+    /// [`Serve::serve`], not the others'.
+    pub fn serve_together<'a>(served: Vec<(Serve, &'a mut (dyn Engine + 'a))>) {
+        let (tx, rx) = mpsc::channel::<(usize, Job)>();
+        let mut forwarders = Vec::with_capacity(served.len());
+        let mut engines = Vec::with_capacity(served.len());
+        for (i, (serve, engine)) in served.into_iter().enumerate() {
+            let _ = serve.ready.send(Ok((
+                engine.elementwise_mode(),
+                engine.matmul_mode(),
+                engine.supports_exact_matmul(),
+            )));
+            let (jobs, tx) = (serve.jobs, tx.clone());
+            forwarders.push(std::thread::spawn(move || {
+                while let Ok(job) = jobs.recv() {
+                    if tx.send((i, job)).is_err() {
+                        break;
+                    }
+                }
+            }));
+            engines.push((engine, Ids::default(), serve.poison, serve.device));
+        }
+        drop(tx);
+        while let Ok((i, job)) = rx.recv() {
+            let (engine, ids, poison, device) = &mut engines[i];
+            if poison.get().is_some() {
+                continue;
+            }
+            let _ = guarded(poison, *device, || job(&mut **engine, ids));
+        }
+        for f in forwarders {
+            let _ = f.join();
+        }
+    }
 }
 
 struct Attached {
@@ -2829,6 +2870,9 @@ pub(crate) fn detach(device: TtDevice) -> Result<(), TtError> {
 pub struct AttachGuard {
     device: TtDevice,
     thread: Option<JoinHandle<()>>,
+    /// The server thread of devices attached together ([`attach_together`]): joined by the
+    /// last of their guards to go.
+    shared: Option<Arc<Mutex<Option<JoinHandle<()>>>>>,
     epoch: u32,
 }
 
@@ -2838,6 +2882,7 @@ impl Drop for AttachGuard {
             // Made before a fork: the thread is the parent's, and there is
             // nothing here to join or detach.
             std::mem::forget(self.thread.take());
+            std::mem::forget(self.shared.take());
             return;
         }
         // Removing the sender closes the queue; the server's `recv` fails and
@@ -2846,7 +2891,132 @@ impl Drop for AttachGuard {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        // `Arc::into_inner` is `Some` for exactly one guard: the last.
+        if let Some(t) = self
+            .shared
+            .take()
+            .and_then(Arc::into_inner)
+            .and_then(|m| m.into_inner().unwrap_or_else(|p| p.into_inner()))
+        {
+            let _ = t.join();
+        }
     }
+}
+
+/// Attach several devices served by **one** server thread, which runs `factory` with a
+/// [`Serve`] a device, in `devices`' order (it calls [`Serve::serve_together`], or serves them
+/// some other way). For hardware that cannot leave the thread that opened it and presents
+/// several chips: the simulator's multi-chip builds, so a gate can hold a `TtDevice` a chip.
+/// Each device is detached by its own guard; the thread is joined when the last one goes.
+///
+/// Refused, attaching none, if any device is already attached.
+pub fn attach_together<F>(devices: &[TtDevice], factory: F) -> Result<Vec<AttachGuard>, TtError>
+where
+    F: FnOnce(Vec<Serve>) -> Result<(), TtError> + Send + 'static,
+{
+    note_forks();
+    let epoch = FORKS.load(Ordering::SeqCst);
+    let mut serves = Vec::with_capacity(devices.len());
+    let mut readies = Vec::with_capacity(devices.len());
+    let refused = with_attached(|a| {
+        if let Some(d) = devices.iter().find(|d| a.get(d).is_some_and(|x| x.live())) {
+            return Some(TtError::AlreadyAttached {
+                device: *d,
+                auto: a[d].auto(),
+            });
+        }
+        if let Some((_, d)) = devices
+            .iter()
+            .enumerate()
+            .find(|(i, d)| devices[..*i].contains(d))
+        {
+            return Some(TtError::Device(format!("{d} is named twice")));
+        }
+        for &device in devices {
+            let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let poison = Poison::default();
+            a.insert(
+                device,
+                Attached {
+                    jobs: jobs_tx,
+                    elementwise: ElementwiseMode::Sfpu,
+                    matmul: MatmulMode::Fast,
+                    exact_matmul_ok: true,
+                    numerics: crate::Numerics::Reference,
+                    poison: poison.clone(),
+                    ready: false,
+                    config: None,
+                    epoch,
+                    supports_dram: Arc::default(),
+                    supports_layout: Arc::default(),
+                    serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+                },
+            );
+            serves.push(Serve {
+                ready: ready_tx,
+                jobs: jobs_rx,
+                device,
+                poison,
+            });
+            readies.push(ready_rx);
+        }
+        None
+    });
+    if let Some(e) = refused {
+        return Err(e);
+    }
+    let failed: Vec<_> = serves.iter().map(|s| s.ready.clone()).collect();
+    let spawned = std::thread::Builder::new()
+        .name(format!("burn-tt {}", devices.len()))
+        .spawn(move || {
+            let e = match factory(serves) {
+                Ok(()) => TtError::Device("the engine factory returned without serving".into()),
+                Err(e) => e,
+            };
+            for f in failed {
+                let _ = f.send(Err(e.clone()));
+            }
+        });
+    let thread = match spawned {
+        Ok(t) => t,
+        Err(e) => {
+            with_attached(|a| devices.iter().for_each(|d| drop(a.remove(d))));
+            return Err(TtError::Device(format!(
+                "could not start the server thread: {e}"
+            )));
+        }
+    };
+    let shared = Arc::new(Mutex::new(Some(thread)));
+    let guards: Vec<AttachGuard> = devices
+        .iter()
+        .map(|&device| AttachGuard {
+            device,
+            thread: None,
+            shared: Some(shared.clone()),
+            epoch,
+        })
+        .collect();
+    drop(shared);
+    for (&device, ready) in devices.iter().zip(readies) {
+        match ready.recv() {
+            Ok(Ok((mode, matmul, exact_ok))) => with_attached(|a| {
+                let d = a.get_mut(&device).expect("reserved attachment");
+                d.elementwise = mode;
+                d.matmul = matmul;
+                d.exact_matmul_ok = exact_ok;
+                d.ready = true;
+            }),
+            // The guards detach every device and join the thread.
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(TtError::Device(
+                    "the server thread died before serving".into(),
+                ))
+            }
+        }
+    }
+    Ok(guards)
 }
 
 /// Attach `device`: start its server thread and run `factory` on it.
@@ -2946,6 +3116,7 @@ where
     let guard = AttachGuard {
         device,
         thread: Some(thread),
+        shared: None,
         epoch,
     };
     match ready_rx.recv() {
