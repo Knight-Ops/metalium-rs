@@ -26,7 +26,7 @@
 //! * `two_links_own_tiles`: two lanes, each its own Tensix tiles.
 //! * `two_links_shared_tiles_noc0` (and `_noc1`): two lanes into the same two tiles (the
 //!   striped run that hung).
-//! * `exchange_tensix_bells_noc0` (and `_noc1`) / `exchange_local_bells`: the two-card exchange
+//! * `exchange_tensix_bells_noc0` (and `_noc1`) / `exchange_local_bells_noc0`: the two-card exchange
 //!   with its doorbells Tensix credit words read over the NoC and added to by
 //!   NoC atomics (the runs that lost an addition), against each sender's own
 //!   doorbell added to by the other link's E1 (`Signal::Ethernet`).
@@ -44,9 +44,7 @@ use tt_device::Window;
 use tt_isa::eth::{mover, EthTile};
 use tt_isa::noc::niu::Niu;
 use tt_isa::noc::{Noc0, NocCoord};
-use tt_kernels::link::{
-    discover, Dest, Dir, Doorbell, Link, LinkError, Mover, Signal, Source, Transfer,
-};
+use tt_kernels::link::{Dest, Dir, Doorbell, Link, LinkError, Mover, Signal, Source, Transfer};
 use tt_tests::bench::{pattern, with_cards};
 use tt_tests::harness::{tile, Dev};
 
@@ -69,16 +67,14 @@ struct Pair<'a> {
 }
 
 fn pair(f: impl FnOnce(&mut Pair<'_>)) {
-    pair_on(Niu::Noc0, f)
+    pair_on(Niu::Noc1, f)
 }
 
 fn pair_on(niu: Niu, f: impl FnOnce(&mut Pair<'_>)) {
     with_cards(|a, b| {
         let wa = a.alloc_window(WindowKind::TwoMib).unwrap();
         let wb = b.alloc_window(WindowKind::TwoMib).unwrap();
-        let (ga, gb) = (a.ethernet_grid(&wa).unwrap(), b.ethernet_grid(&wb).unwrap());
-        let links = discover(a, &wa, &ga, b, &wb, &gb).unwrap();
-        assert!(links.len() >= 2, "both links up: {links:?}");
+        let links = tt_tests::bench::wait_for_links(a, &wa, b, &wb, 2, Duration::from_secs(10));
         println!(
             "MEASURE links: X {} <-> X {}, X {} <-> X {}",
             links[0].a.x(),
@@ -118,7 +114,20 @@ impl Pair<'_> {
         }
     }
 
+    /// On NoC #0 only through the named negative-control door: the `_noc0`
+    /// tests reproduce H1's failure on purpose.
     fn start(&mut self, l: Link) -> Mover {
+        if self.niu == Niu::Noc0 {
+            return Mover::start_noc0_negative_control(
+                self.a,
+                &self.wa,
+                self.b,
+                &self.wb,
+                l,
+                tt_firmware_images::ETH_E1,
+            )
+            .unwrap();
+        }
         Mover::start_on(
             self.a,
             &self.wa,
@@ -305,7 +314,7 @@ fn lanes(p: &mut Pair<'_>, lanes: &[(Link, Ends)], len: u32, what: &str) {
 }
 
 fn run(f: impl Fn(&mut Pair<'_>) -> Vec<(Link, Ends)>, what: &str) {
-    run_on(Niu::Noc0, f, what)
+    run_on(Niu::Noc1, f, what)
 }
 
 fn run_on(niu: Niu, f: impl Fn(&mut Pair<'_>) -> Vec<(Link, Ends)>, what: &str) {
@@ -320,7 +329,8 @@ fn run_on(niu: Niu, f: impl Fn(&mut Pair<'_>) -> Vec<(Link, Ends)>, what: &str) 
 #[test]
 #[ignore = "probe"]
 fn one_link_noc0() {
-    run(
+    run_on(
+        Niu::Noc0,
         |p| {
             let (ta, tb) = (tile(p.a, 3, 4), tile(p.b, 4, 4));
             vec![(p.links[0], Ends::Tensix { ta, tb, off: 0 })]
@@ -371,7 +381,8 @@ fn two_links_own_tiles() {
 #[test]
 #[ignore = "probe"]
 fn two_links_shared_tiles_noc0() {
-    run(
+    run_on(
+        Niu::Noc0,
         |p| {
             let (ta, tb) = (tile(p.a, 3, 4), tile(p.b, 4, 4));
             vec![
@@ -597,13 +608,15 @@ fn exchange(p: &mut Pair<'_>, tensix_bells: bool) {
 #[test]
 #[ignore = "probe"]
 fn exchange_tensix_bells_noc0() {
-    pair(|p| exchange(p, true));
+    pair_on(Niu::Noc0, |p| exchange(p, true));
 }
 
 #[test]
 #[ignore = "probe"]
-fn exchange_local_bells() {
-    pair(|p| exchange(p, false));
+fn exchange_local_bells_noc0() {
+    // `Signal::Ethernet` is NoC #0 only (an Ethernet tile's NoC #1
+    // coordinate is not established): a factor test of H1's era.
+    pair_on(Niu::Noc0, |p| exchange(p, false));
 }
 
 /// [`two_links_shared_tiles_noc0`] with every E1 on NoC #1 (H1's decisive test:

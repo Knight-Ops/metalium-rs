@@ -130,11 +130,11 @@ impl<T: Transport> Mesh<T> {
     /// `e1_image` (the `eth_e1` mover) on both ends of both, and zero each
     /// card's mesh words.
     pub fn new(sessions: [Session<T>; 2], links: [Link; 2], e1_image: &[u8]) -> Result<Self> {
-        Self::new_on(sessions, links, e1_image, tt_isa::noc::niu::Niu::Noc0)
+        Self::new_on(sessions, links, e1_image, tt_isa::noc::niu::Niu::Noc1)
     }
 
     /// [`Mesh::new`], the E1s issuing every NoC request on `niu`
-    /// (`Mover::start_on`: NoC #1 keeps them off base firmware's NoC #0).
+    /// (`Mover::start_on`: NoC #1, the default; NoC #0 is refused on silicon).
     pub fn new_on(
         sessions: [Session<T>; 2],
         links: [Link; 2],
@@ -502,6 +502,35 @@ impl<T: Transport> Mesh<T> {
             .park_e1(&c.window, end)
             .map_err(LinkError::from)?;
         Ok(())
+    }
+
+    /// Start (`on`) or stop recording at every E1 of the mesh (`mover::TRACE`,
+    /// each E1's own cycle counter). Only between exchanges: call
+    /// [`Mesh::settle`] first. Silicon-only (ttsim does not model the counter).
+    pub fn set_e1_trace(&mut self, on: bool) -> Result<()> {
+        for s in 0..2 {
+            let link = self.movers[s].link();
+            for (card, end) in [(0usize, link.a), (1, link.b)] {
+                let c = &mut self.cards[card];
+                self.movers[s].set_trace(c.session.device(), &c.window, end, on)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What every E1 recorded since [`Mesh::set_e1_trace`]: `[s][0]` card `s`'s
+    /// sending end, `[s][1]` the other card's receiving end of the same link.
+    pub fn take_e1_traces(&mut self) -> Result<[[Vec<crate::link::EthEvent>; 2]; 2]> {
+        let mut out: [[Vec<crate::link::EthEvent>; 2]; 2] = Default::default();
+        for s in 0..2 {
+            let link = self.movers[s].link();
+            for (card, end) in [(0usize, link.a), (1, link.b)] {
+                let c = &mut self.cards[card];
+                let t = self.movers[s].take_trace(c.session.device(), &c.window, end)?;
+                out[s][usize::from(card != s)] = t;
+            }
+        }
+        Ok(out)
     }
 
     /// Wait for both cards' ops and both senders.

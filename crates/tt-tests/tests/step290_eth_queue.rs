@@ -249,7 +249,8 @@ fn an_e1_ping_pong_needs_no_host_after_the_first_ring() {
 }
 
 /// The same chain over both links, each E1 only sending or only receiving:
-/// card 0's arrivals ring the other link's E1 on card 1 (`Signal::Ethernet`).
+/// card 0's arrivals ring the other link's E1 on card 1 (`Signal::Ethernet`,
+/// NoC #0 only: ttsim runs no base firmware, so NoC #0 is allowed here).
 #[test]
 fn a_ping_pong_over_both_links() {
     in_two_chips(|a, wa, b, wb| {
@@ -259,8 +260,10 @@ fn a_ping_pong_over_both_links() {
         let data = pattern(LEN, 0x71);
         a.write_fenced(wa, ta, 0x8_0000, &data).unwrap();
         a.write_fenced(wa, ta, 0x9_0000, &vec![0xEE; LEN]).unwrap();
-        let mut out = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
-        let mut home = Mover::start(a, wa, b, wb, link(1), tt_firmware_images::ETH_E1).unwrap();
+        let mut out =
+            Mover::start_on(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1, Niu::Noc0).unwrap();
+        let mut home =
+            Mover::start_on(a, wa, b, wb, link(1), tt_firmware_images::ETH_E1, Niu::Noc0).unwrap();
         out.load_queue(
             a,
             wa,
@@ -819,8 +822,10 @@ fn the_benchs_exchange_sequence_runs_to_the_end_at_every_size() {
             const DST: u32 = 0x10_0000;
             let data = pattern(4096, 9);
             a.write_fenced(wa, ta, 0x8_0000, &data).unwrap();
-            let mut mo = Mover::start(a, wa, b, wb, out, tt_firmware_images::ETH_E1).unwrap();
-            let mut mh = Mover::start(a, wa, b, wb, home, tt_firmware_images::ETH_E1).unwrap();
+            let mut mo =
+                Mover::start_on(a, wa, b, wb, out, tt_firmware_images::ETH_E1, Niu::Noc0).unwrap();
+            let mut mh =
+                Mover::start_on(a, wa, b, wb, home, tt_firmware_images::ETH_E1, Niu::Noc0).unwrap();
             mh.load_queue(
                 b,
                 wb,
@@ -859,7 +864,7 @@ fn the_benchs_exchange_sequence_runs_to_the_end_at_every_size() {
             }
         }
         for len in [4u32 << 10, 8 << 10, 16 << 10, 64 << 10] {
-            let w = exchange_chain(a, wa, b, wb, len, ROUNDS, 3, Start::Preset, Niu::Noc0)
+            let w = exchange_chain(a, wa, b, wb, len, ROUNDS, 3, Start::Preset, Niu::Noc1)
                 .unwrap_or_else(|(e, w)| panic!("{len} B: {e}, words {w:?}"));
             assert_eq!(
                 w,

@@ -16,7 +16,7 @@
 //!   ringing its own doorbell on arrival (`Signal::PartnerReady`); each E1
 //!   both sends and receives.
 //! * `ping_pong_two_links`: out on one link, back on the other, each arrival
-//!   ringing the other link's E1 (`Signal::Ethernet`): each E1 only sends or
+//!   ringing the other link's sender through a Tensix credit word: each E1 only sends or
 //!   only receives.
 //! * `exchange`: both cards send their half at once, each on its own link,
 //!   rung through a Tensix credit word E1 reads over the NoC and signalled
@@ -34,9 +34,7 @@ use tt_device::tlb::WindowKind;
 use tt_device::Window;
 use tt_isa::eth::mover::{self, event as ev};
 use tt_isa::noc::{Noc0, NocCoord};
-use tt_kernels::link::{
-    discover, Dest, Dir, Doorbell, Link, LinkError, Mover, Signal, Source, Transfer,
-};
+use tt_kernels::link::{Dest, Dir, Doorbell, Link, LinkError, Mover, Signal, Source, Transfer};
 use tt_tests::bench::{pattern, report, with_cards, Conditions, Stats};
 use tt_tests::harness::{tile, Dev};
 
@@ -70,8 +68,8 @@ fn pair(f: impl FnOnce(&mut Pair<'_>)) {
         Conditions::measure(a, 0, tt_tests::harness::tensix_tile()).print();
         let wa = a.alloc_window(WindowKind::TwoMib).unwrap();
         let wb = b.alloc_window(WindowKind::TwoMib).unwrap();
-        let (ga, gb) = (a.ethernet_grid(&wa).unwrap(), b.ethernet_grid(&wb).unwrap());
-        let links = discover(a, &wa, &ga, b, &wb, &gb).unwrap();
+        let links =
+            tt_tests::bench::wait_for_links(a, &wa, b, &wb, 2, std::time::Duration::from_secs(10));
         println!("MEASURE {} links between the cards", links.len());
         let (ta, tb) = (tile(a, 3, 4), tile(b, 4, 4));
         let mut p = Pair {
@@ -326,18 +324,30 @@ fn ping_pong_two_links() {
             p.a.write_fenced(&p.wa, p.ta, u64::from(DST), &vec![0xEE; len as usize])
                 .unwrap();
             let (ta, tb) = (p.ta, p.tb);
+            // Each link's sender rung by a Tensix credit word the other link
+            // adds to (E1 on NoC #1: `Signal::Ethernet` is NoC #0 only): card
+            // 0's set to 1, card 1's to 0, fenced, before either queue loads.
+            p.a.write_fenced(
+                &p.wa,
+                ta,
+                u64::from(CREDIT),
+                &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            )
+            .unwrap();
+            p.b.write_fenced(&p.wb, tb, u64::from(CREDIT), &[0; 16])
+                .unwrap();
             let mut mo = p.start(out);
             let mut mh = p.start(home);
             mh.load_queue(
                 p.b,
                 &p.wb,
                 Dir::BToA,
-                Doorbell::Ready,
+                Doorbell::Tensix(tb, CREDIT),
                 &[Transfer {
                     src: Source::Tensix(tb, DST),
                     dst: Dest::Tensix(ta, DST),
                     len,
-                    signal: Signal::Ethernet(out.a),
+                    signal: Signal::Tensix(ta, CREDIT),
                 }],
                 1,
             )
@@ -346,18 +356,19 @@ fn ping_pong_two_links() {
                 p.a,
                 &p.wa,
                 Dir::AToB,
-                Doorbell::Ready,
+                Doorbell::Tensix(ta, CREDIT),
                 &[Transfer {
                     src: Source::Tensix(ta, SRC),
                     dst: Dest::Tensix(tb, DST),
                     len,
-                    signal: Signal::Ethernet(home.b),
+                    signal: Signal::Tensix(tb, CREDIT),
                 }],
                 1,
             )
             .unwrap();
-            // `chains` raises card 1's limit through the mover whose card-1
-            // end sends: here `home`'s.
+            // Card 0 sent its first as its queue loaded; every later one is
+            // rung by the return. The host waits on card 0's receiver's own
+            // count, never on a word an E1 adds to.
             let mut us = Vec::new();
             let mut done = 0u32;
             for chain in 0..=CHAINS {
@@ -366,16 +377,13 @@ fn ping_pong_two_links() {
                 let _ = p.b.read32(&p.wb, home.b.coord(), mover::queue::LIMIT);
                 let t0 = Instant::now();
                 mo.set_queue_limit(p.a, &p.wa, Dir::AToB, to).unwrap();
-                if chain == 0 {
-                    mo.ring(p.a, &p.wa, Dir::AToB, 1).unwrap();
-                }
                 if let Err(e) = mo.wait_word(
                     p.a,
                     &p.wa,
-                    out.a,
-                    out.a.coord(),
-                    mover::queue::READY,
-                    to + 1,
+                    home.a,
+                    home.a.coord(),
+                    mover::queue::SIGNALLED,
+                    to,
                 ) {
                     stalled(p, &[out, home], &format!("two links {} KiB", len >> 10), e);
                 }
