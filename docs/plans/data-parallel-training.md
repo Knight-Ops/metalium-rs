@@ -66,6 +66,33 @@ parameter updates (zero-copy item 5): killed at 1.7% of MNIST's step (failed-app
 4. **Inkling 2 Mini**: waits on the owner's scope choice (Phase 6: LoRA of its attention with a frozen BFP4 base, one
    card then DP; or after expert parallelism).
 
+## Stage 4: the batch from a resident dataset (owner's go, 2026-11-29)
+
+A general burn-tt facility, not a tt-mnist shortcut (MNIST is the example): **`burn_tt::resident::ResidentSet`**, a
+dataset's columns (inputs, targets; any rank-2 F32 or I32 table, a column a tensor of `[N, w]`) uploaded once to a
+device, and a batch selected **on the card** from a 1-D I32 index tensor with Burn's own `select` along dim 0 (native:
+`Session::select_rows`, reading only the rows it returns; a trace replays the indices it finds, step171). In a traced
+step the index tensor is the trace's input: a replay writes `batch` indices (256 B for 64 rows) instead of the batch
+(200 KB for MNIST). Any Burn training loop uses it the same way: `set.batch(&indices)` inside its step.
+
+- **Defaults must scale:** opt-in (a caller builds a `ResidentSet`; `tt-mnist --resident-data`), and bounded: its
+  constructor takes a byte budget and refuses a set over it, and refuses one over half the device's free GDDR, before
+  anything is uploaded. Nothing grows GDDR with the dataset by default.
+- **Contract:** bit for bit the host-written batch (a select copies rows). F32 and I32 columns; BF16 tables select too
+  (step171) but are not taken here yet.
+- **Prediction** (cards 0 and 1, every tile, `05835e6` baseline): one card's MNIST step 1.12 -> **~1.08-1.10 ms** (its
+  0.045 ms batch write becomes ~0.01 of index write plus ~0.02 of on-card select); MNIST data-parallel over Ethernet 1.82
+  -> **~1.67-1.72 ms** (each card's 0.168 ms write, host tilize of 200 KB, becomes ~0.01 + ~0.02 of select), so **~1.27-1.31x**
+  one card (my earlier ~1.35x held the one card fixed; it gains too). The transformer: nothing (its batch is 1 KB).
+- **Kill:** an A/B at one commit (`--resident-data` against written batches) giving the data-parallel MNIST step under 3%
+  better (< 0.055 ms): the facility stays as a tested API but no consumer defaults to it, and the row goes to
+  failed-approaches. Correctness is a gate, not a kill: bit for bit against host-written batches.
+- **Gates:** `step300_resident_batch` (ttsim, op level): the selected batch of a float and an int column equals the host's
+  rows bit for bit; captured in a trace with the index tensor its input, every replay's batch equals the host's rows for
+  that step's indices; **negative control:** a replay given the wrong step's indices returns that step's rows, not the
+  expected ones; the budget refuses a set before uploading it. Silicon (both cards): `step294` gains the traced MNIST run
+  with `--resident-data`'s path against the written-batch run, bit for bit, single card and data-parallel.
+
 ## The design decisions this builds on
 
 From `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3" (2026-10-14), restated in roadmap W10:
