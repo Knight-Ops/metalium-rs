@@ -176,10 +176,32 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
   `CREDIT` into E1's own L1 (a coordinate check in the B/NC images) in F2's third bench.
 
 ### T4. The 1.7B's decode split
+Design (2026-11-29, not built; after F2's silicon numbers):
+- **Placement in `burn-tt`.** A tensor's handle names per-card buffers and a placement: one card, replicated, or split
+  along a dimension (`Split { dim, parts }`, each part a `DramTensor` in its card's session). A tensor-parallel engine
+  (`burn-tt` `server.rs`, beside `MeshEngine`, over `tt_kernels::mesh::Mesh`) routes each op by its operands'
+  placements. Weights are placed when the model is loaded, never uploaded whole to both cards first (capacity): an
+  explicit call the model's loader makes (`burn_tt::place_split(param, dim)`), model-generic (it names `Linear`
+  outputs, not SmolLM2's layers).
+- **Routing.** A product with `A` replicated and `B` split along `N` runs on both cards and leaves its output split
+  along its last dim; elementwise ops over operands split alike stay split and local (`silu(gate) * up`); reshapes that
+  keep a split dim whole per card (`[1, H D] -> [H, D]` by head) stay split, so RoPE, the KV cache's append and the
+  fused attention run on each card's heads with no exchange. An op that needs a split operand whole (a product's `A`,
+  RMSNorm, the residual add) gathers it first: an exchange, the halves joined.
+- **No join op.** A decode row is one tile row, so a column range of `[B <= 32, N]` is a run of consecutive tile
+  slots: a view with a first-tile offset, as `DramTensor::rows_view` is for rows. A split product writes its half
+  into its view of a whole-width tensor on its card, and the exchange sends that view's slots into the same view on
+  the other card. The gathered tensor is the whole-width one; nothing concatenates.
+- **The head.** Split by vocabulary rows (its product's `N`); the logits' halves gathered (96 KiB F32 a card) and the
+  single-card greedy pick run on both cards: bit for bit, ties to the lower id as one card.
+- **Traces.** The decode step captured as a mesh trace (`Mesh::begin_trace`); its 97 exchanges' pieces must fit one
+  loaded list (1,024 pieces: ~8 a row half today).
 - [ ] Tensor placement in `burn-tt` (`topology.rs`): one card, replicated, split along a dimension.
+- [ ] Column views of one-tile-row tensors; products writing into them.
 - [ ] The decode step split: products by `N`, attention by head (each card its heads' KV cache), small ops replicated,
-  the head by vocabulary half with the candidates gathered.
-- [ ] Packed BF16/BFP over the mesh (widened to F32 in `Topology::Cards` today).
+  the head by vocabulary half with the logits gathered.
+- [ ] Packed BF16/BFP over the mesh (widened to F32 in `Topology::Cards` today; `Mesh::exchange` copies slots of any
+  format).
 - [ ] Gate: `silicon_tp_decode` (silicon only, cards 0 and 1, a `SMOKE` entry): tokens and logits bit for bit with the
   single-card step of the same contract; burn-flex at model scale.
 - [ ] Measure: the split step against the single-card step, same build, same day. **Decides kill criterion 2.**
@@ -200,8 +222,13 @@ Developed on branch `inkling-2-mini` by another lane ([inkling-2-mini.md](inklin
   outputs, not their sum, are gathered, and both cards sum them in the single-card `moe_experts` order. A gather of at
   most 8 rows of the hidden width a visit (~37 KB at F32), 48 visits a token.
 - **Load:** a token whose 8 experts all fall on one card gains no time; the capacity use holds regardless.
+- **What each card runs:** `Session::matmul_routed` over its own experts only: the token's ids remapped to the card's
+  local expert slots, ids it does not hold skipped (a routed product that takes an id range or a mask: the Inkling
+  lane's code, asked for through this plan). The per-expert outputs land in fixed slots of a `[8, hidden]` tensor on
+  each card, zero where the other card computes; an exchange of each card's rows (the vectored entry takes any rows'
+  slots) gives both cards all 8, and the weighted sum runs replicated in the single-card order.
 - **Coordination:** the routed products (`Session::matmul_routed`) and the ids carried from the router are that lane's;
-  this lane adds the per-card expert placement and the gather once T1-T3 land.
+  this lane adds the per-card expert placement and the gather once T4's placement lands.
 
 ## Open questions
 
