@@ -438,9 +438,24 @@ Ethernet coordinate), lower. The decomposition says which parts are real.
 - [x] (c) an E1 NoC #1 read's rate (`1795967599`): Tensix -> TX stage 1.835 us at 128 KiB (~71 GB/s), RX -> Tensix
   2.099 us (~62 GB/s); GDDR hop 1.65 / 2.26 us at 4 / 16 KiB (`1795967565`). A read is not the bound; the serial stages
   are.
-- [ ] (d) a Tensix NC `WRITE_L1` / `CREDIT` into an Ethernet tile's L1 on NoC #1: needs the mover's Tensix-only
-  coordinate checks (`dm.rs`, the B and NC images) lifted for enabled Ethernet tiles, a mover change with its read gates
-  (`step172`, `step173`); after (a)-(c).
+- [x] (d) **built and gated on ttsim, 2026-11-29; silicon pending.** A Tensix NC `WRITE_L1` / `CREDIT` into an enabled
+  Ethernet tile's L1 on NoC #1.
+  - **The coordinate:** an Ethernet tile is named on either NoC by its *translated* coordinate, `(20 + rank, 25)`
+    with the enabled endpoints in index order (`EthTile::translated`; `NoC/Coordinates.md`'s `Y = 25` diagrams, which
+    show exactly our cards' mask; divergence row 59's silicon reads at E12 and E13). The raw row-1 coordinate is NoC
+    #0's only (`Y < 2` keeps raw `X`, which runs the other way on NoC #1). ttsim's NIU #0 and #1 both read it on all
+    twelve; E12 and E13, which ttsim keeps unharvested, have none.
+  - **What is admitted:** the card's decode takes an Ethernet coordinate only for `WRITE_L1` into the ring's TX slots
+    (`eth::tensix_may_write`, `0x20000..0x40000`) and `CREDIT` of the ring's doorbell (`eth::tensix_may_credit`,
+    `ring::READY`); NC runs them only on NoC #1 with writes not alternating (`error::DIRECTION` otherwise, B always).
+    The host also needs the tile named (`DataMover::set_eth_writes`, `EthWrites::of`, enabled tiles with a translated
+    coordinate) and NC's writes on NoC #1. `READ_L1` and multicasts of an Ethernet tile stay refused. A PAIR packet's
+    writer section is checked against B's state, so Ethernet entries there are refused until Z2 needs them.
+  - **Gate `step292_eth_push`** (ttsim 4 of 4; runs on silicon too): each tile's `NOC_ID_LOGICAL` on both NIUs equals
+    its translated coordinate (reads only); NC's writes of 64 B-16 KiB at three skews into two tiles' TX slots and a
+    credit of each doorbell land byte for byte, a third tile untouched; the host's refusals; and 13 raw entries the
+    card refuses with nothing written (NoC #0, alternating, B, RX slots, mailbox, firmware L1, past the slots, another
+    word, `(19, 25)`, `(x, 24)`, a read). Mover gates `step172`, `step173`, `step218`, `step242` pass.
 
 **The levers, in the review's order** (after the hang; [review §5 "Speed gaps"](../learnings/tt-metal-ethernet-review.md)).
 S1 and S3 are not built until [zero-copy.md](../proposals/zero-copy.md) lands (owner, 2026-11-29): one general

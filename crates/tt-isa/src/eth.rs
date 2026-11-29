@@ -144,6 +144,26 @@ pub const fn is_customer_l1(addr: u64, len: u64) -> bool {
     true
 }
 
+/// Whether a Tensix NC may write `[addr, addr + len)` of an Ethernet tile's L1
+/// (`dm::op::WRITE_L1` at its translated coordinate, on NoC #1): the ring's TX
+/// slots ([`mover::ring::TX_SLOTS`]) only, which its E1 sends from and never
+/// writes while a page may be in them. What the card checks; the host also
+/// checks that the tile is enabled and runs the ring (`tt_kernels::dm::EthWrites`).
+pub const fn tensix_may_write(addr: u64, len: u64) -> bool {
+    let (start, end) = (
+        mover::ring::TX_SLOTS,
+        mover::ring::TX_SLOTS + mover::ring::SLOTS_BYTES,
+    );
+    len > 0 && addr >= start && addr <= end && len <= end - addr
+}
+
+/// Whether a Tensix may credit the word at `addr` of an Ethernet tile's L1
+/// (`dm::op::CREDIT`, on NoC #1): the ring's doorbell ([`mover::ring::READY`])
+/// alone.
+pub const fn tensix_may_credit(addr: u64) -> bool {
+    addr == mover::ring::READY
+}
+
 /// Where our E1 image lives and runs from.
 pub const E1_IMAGE: u64 = 0x1_0000;
 /// Largest E1 image: up to the mailbox.
@@ -273,7 +293,21 @@ impl Ethernet {
     /// The tile at raw `(x, 1)`, if this chip has one there. The only way to
     /// obtain an [`EthTile`], so a harvested tile cannot be named.
     pub fn tile(&self, x: u8) -> Option<EthTile> {
-        self.contains(x).then_some(EthTile { x })
+        let i = ENDPOINT_X.iter().position(|&e| e == x)?;
+        if self.enabled & (1 << i) == 0 {
+            return None;
+        }
+        // Translation numbers the enabled tiles in endpoint order from X 20
+        // (`NoC/Coordinates.md`, the `Y = 25` diagrams: with E5 and E8
+        // harvested, E12 and E13 at 30 and 31, as `NOC_ID_LOGICAL` reads on
+        // both cards, divergence row 59). Twelve columns: past them, none.
+        let rank = (self.enabled & ((1u16 << i) - 1)).count_ones() as u8;
+        let span = crate::noc::grid::ETHERNET_TRANSLATED_X;
+        let translated = span.start().checked_add(rank).filter(|t| t <= span.end());
+        Some(EthTile {
+            x,
+            translated: translated.unwrap_or(0),
+        })
     }
 }
 
@@ -281,6 +315,8 @@ impl Ethernet {
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct EthTile {
     x: u8,
+    /// Its translated X ([`EthTile::translated`]), or 0 for none.
+    translated: u8,
 }
 
 impl EthTile {
@@ -295,6 +331,22 @@ impl EthTile {
     pub fn coord(self) -> crate::noc::NocCoord<crate::noc::Noc0> {
         crate::noc::NocCoord::new(self.x, crate::noc::grid::ETHERNET_ROW)
             .expect("row 1 and X <= 16 are in range")
+    }
+
+    /// The coordinate a Tensix tile names it by on **either** NoC: its
+    /// translated one (`crate::noc::grid::is_ethernet_translated`). The raw
+    /// row-1 coordinate is NoC #0's only (`NoC/Coordinates.md`: `Y < 2` keeps
+    /// raw `X`, and NoC #1's raw `X` runs the other way), so a Tensix NC
+    /// writing on NoC #1 needs this one. `None` for an endpoint past the
+    /// twelve translated columns (ttsim's unharvested chip has fourteen: E12
+    /// and E13 have none there, divergence row 59). `EthTile`s come from
+    /// [`Ethernet::tile`], so this is what E1 reads in `NOC_ID_LOGICAL`.
+    pub const fn translated(self) -> Option<(u8, u8)> {
+        if self.translated == 0 {
+            None
+        } else {
+            Some((self.translated, crate::noc::grid::ETHERNET_TRANSLATED_ROW))
+        }
     }
 }
 
@@ -340,6 +392,30 @@ mod tests {
         assert!(!g.contains(5) && !g.contains(14));
         assert_eq!(g.tiles().count(), 12);
         assert!(Ethernet::from_enabled_mask(0x4000).is_none());
+    }
+
+    #[test]
+    fn translated_columns_follow_endpoint_order_past_the_harvested() {
+        // The cards' mask: E5 (raw X 14) and E8 (raw X 5) harvested.
+        let g = Ethernet::from_enabled_mask(0x3edf).unwrap();
+        let t = |x: u8| g.tile(x).unwrap().translated().unwrap();
+        // E0..E4, then E6 at 25: the documented example, which is this mask.
+        assert_eq!(t(1), (20, 25));
+        assert_eq!(t(16), (21, 25));
+        assert_eq!(t(3), (24, 25)); // E4: link X 3
+        assert_eq!(t(4), (25, 25)); // E6
+        assert_eq!(t(13), (26, 25)); // E7: link X 13
+        assert_eq!(t(7), (30, 25)); // E12, measured (divergence row 59)
+        assert_eq!(t(10), (31, 25)); // E13, measured
+                                     // ttsim's: fourteen enabled, the last two untranslated.
+        let f = Ethernet::FULL;
+        assert_eq!(f.tile(2).unwrap().translated(), Some((22, 25)));
+        assert_eq!(f.tile(7).unwrap().translated(), None);
+        assert_eq!(f.tile(10).unwrap().translated(), None);
+        for x in g.tiles() {
+            let (tx, ty) = g.tile(x).unwrap().translated().unwrap();
+            assert!(crate::noc::grid::is_ethernet_translated(tx, ty));
+        }
     }
 
     #[test]
@@ -505,6 +581,14 @@ pub mod mover {
         /// its NIU, left by an earlier image held in reset mid-request
         /// ([`super::queue::NOC_STUCK`] holds the count).
         pub const NOC_INHERITED: u32 = 8;
+        /// Ring mode: a record that is not the page its slot expects (a
+        /// record for another page whole in the slot, or one naming another
+        /// RX slot or TX entry than the receiver's own): a page reordered,
+        /// misplaced, or lists that do not match.
+        pub const RING_ORDER: u32 = 9;
+        /// Ring mode: a configuration or descriptor out of range (depth,
+        /// slot size, list length, a page or piece past its slot).
+        pub const RING: u32 = 10;
     }
 
     /// Record word 5: the receiver's signal once the data is written
@@ -659,9 +743,127 @@ pub mod mover {
         }
     }
 
+    /// Ring mode (`docs/proposals/zero-copy.md` Z1): `channel::Ring`'s slots
+    /// in E1's L1, pipelined. A **TX ring** sends pages `k = 0, 1, ...` from
+    /// [`ring::TX_SLOTS`] slot `k % depth`; its partner's **RX ring** lands
+    /// them in [`ring::RX_SLOTS`] slot `k % depth` and writes each out to its
+    /// destinations. Several slots are in flight each way: the sender fills
+    /// slot `k + 1` (its own NoC #1 reads, or a producer's pushed writes)
+    /// while slot `k` is on the wire, and the receiver writes slot `k` out
+    /// under its own transaction ID while slot `k + 1` arrives.
+    ///
+    /// - **Page `k` may go** once [`ring::READY`] has reached `k + 1`
+    ///   (modulo 2^32): a producer's `dm::op::CREDIT` after it wrote the
+    ///   slot (push), or a doorbell for pages E1 reads itself (pull).
+    /// - **Its descriptor** is TX entry `(k - TX_BASE) % TX_LEN` on the
+    ///   sender and RX entry `(k - RX_BASE) % RX_LEN` on the receiver, both
+    ///   loaded by the host while the ring is idle, once a trace.
+    /// - **The record** ([`ring::RECORD_BYTES`]) follows the data on the same
+    ///   TX queue into [`ring::RX_RECORDS`] slot `k % depth`: `[seq = k + 1,
+    ///   len, TX entry, RX slot address, 0, 0, 0, seq]`. The receiver checks
+    ///   that the slot address and its own entry are the ones it expects
+    ///   ([`error::RING_ORDER`]).
+    /// - **Acks** are one count, the pages the receiver has written out,
+    ///   TT-link-written into the sender's [`ring::TX_ACKED`]: it frees TX
+    ///   slot and RX slot `k % depth` together once it passes `k`. A count
+    ///   cannot go stale under the TX queue's re-sends, which may re-read the
+    ///   stage after it changed: any value it carries is true.
+    /// - **Signals:** an RX entry may name a Tensix credit word that E1
+    ///   increments once the page's writes are acknowledged and every
+    ///   earlier page's are (pages complete in order); the TX ring may name
+    ///   its producer's `freed` word, incremented as slots free.
+    pub mod ring {
+        use super::M;
+
+        /// The sender's doorbell: pages that may go. The only word a Tensix
+        /// may credit in an Ethernet tile ([`super::super::tensix_may_credit`]).
+        pub const READY: u64 = M + 0x280;
+        /// The partner's pages written out, TT-link-written by it.
+        pub const TX_ACKED: u64 = M + 0x290;
+        /// Host-set configuration, read by E1 every loop pass while
+        /// [`TX_LEN`] (or [`RX_LEN`]) is zero, and once it is not.
+        pub const DEPTH: u64 = M + 0x2A0;
+        /// Bytes a slot: a multiple of 16, at most [`SLOT_MAX`], and `DEPTH *
+        /// SLOT_BYTES` at most [`SLOTS_BYTES`]. The same on both ends.
+        pub const SLOT_BYTES: u64 = M + 0x2A4;
+        /// TX entries loaded; zero, no TX ring.
+        pub const TX_LEN: u64 = M + 0x2A8;
+        pub const TX_BASE: u64 = M + 0x2AC;
+        /// The producer's `freed` credit word, `xy` ([`super::queue::xy`]) or
+        /// [`super::NO_TILE`], and its address.
+        pub const TX_FREED_XY: u64 = M + 0x2B0;
+        pub const TX_FREED_ADDR: u64 = M + 0x2B4;
+        pub const RX_LEN: u64 = M + 0x2B8;
+        pub const RX_BASE: u64 = M + 0x2BC;
+        /// Progress, written by E1: pages whose fill began, pages sent
+        /// (record included), records seen, pages written out.
+        pub const TX_FILLED: u64 = M + 0x2C0;
+        pub const TX_SENT: u64 = M + 0x2C4;
+        pub const RX_SEEN: u64 = M + 0x2C8;
+        pub const RX_DONE: u64 = M + 0x2CC;
+        /// The acknowledgement's stage (16 bytes).
+        pub const ACK_STAGE: u64 = M + 0x2D0;
+        /// Nonzero: ring mode. Read once at start.
+        pub const MODE: u64 = M + 0x2E0;
+        /// Each slot's outgoing record, [`MAX_DEPTH`] of [`RECORD_BYTES`],
+        /// rewritten only once the slot is free (the record arrived).
+        pub const TX_RECORDS: u64 = M + 0x400;
+        /// Each slot's incoming record.
+        pub const RX_RECORDS: u64 = M + 0x500;
+        /// The end of the words the host zeroes before E1 starts.
+        pub const END: u64 = M + 0x600;
+        pub const RECORD_BYTES: u64 = 32;
+        /// Slots each way: one write transaction ID each on the receiver
+        /// ([`WRITE_TXN_BASE`]..), so a slot's completion is its own.
+        pub const MAX_DEPTH: u32 = 8;
+        /// Write-out IDs `WRITE_TXN_BASE + k % 8`; fill reads
+        /// `READ_TXN_BASE + k % READ_TXNS` (ID 1 is the image's other work).
+        pub const WRITE_TXN_BASE: u8 = 2;
+        pub const READ_TXN_BASE: u8 = 10;
+        pub const READ_TXNS: u32 = 4;
+        /// The largest slot: one NoC request, one TT-link command.
+        pub const SLOT_MAX: u32 = 0x4000;
+        /// The TX slots, the region a Tensix may write
+        /// ([`super::super::tensix_may_write`]), and the RX slots.
+        pub const TX_SLOTS: u64 = 0x2_0000;
+        pub const RX_SLOTS: u64 = 0x4_0000;
+        pub const SLOTS_BYTES: u64 = 0x2_0000;
+        /// Descriptors, in queue mode's list and pieces (the modes do not
+        /// mix in one start): entries of [`ENTRY_BYTES`], `[first piece,
+        /// pieces, len, signal xy | SIGNAL_VALID (RX only), signal address
+        /// (RX only), 0, 0, 0]`; pieces of [`PIECE_BYTES`], TX `[src xy, src
+        /// addr, slot offset, len]` (no pieces: a pushed page), RX `[slot
+        /// offset, len, dst xy, dst addr]`.
+        pub const TX_ENTRIES: u64 = 0x6_4000;
+        pub const RX_ENTRIES: u64 = 0x6_5000;
+        pub const ENTRY_BYTES: u64 = 32;
+        pub const MAX_ENTRIES: u32 = ((RX_ENTRIES - TX_ENTRIES) / ENTRY_BYTES) as u32;
+        pub const TX_PIECES: u64 = 0x6_6000;
+        pub const RX_PIECES: u64 = 0x6_B000;
+        pub const PIECE_BYTES: u64 = 16;
+        pub const MAX_PIECES: u32 = ((RX_PIECES - TX_PIECES) / PIECE_BYTES) as u32;
+        /// Pieces a page: its requests share one ID, whose counter is 8 bits.
+        pub const MAX_PAGE_PIECES: u32 = 64;
+    }
+
     // The layout stays inside the mailbox page and the customer buffers, and
     // every TT-link address is 16-byte aligned -- checked at compile time.
     const _: () = {
+        assert!(ring::READY >= queue::END && ring::END <= super::BUFFERS.start);
+        assert!(ring::TX_ACKED % 16 == 0 && ring::ACK_STAGE % 16 == 0 && ring::READY % 16 == 0);
+        assert!(ring::TX_RECORDS % 16 == 0 && ring::RX_RECORDS % 16 == 0);
+        assert!(ring::TX_RECORDS >= ring::MODE + 4);
+        assert!(ring::TX_RECORDS + ring::MAX_DEPTH as u64 * ring::RECORD_BYTES <= ring::RX_RECORDS);
+        assert!(ring::RX_RECORDS + ring::MAX_DEPTH as u64 * ring::RECORD_BYTES <= ring::END);
+        assert!(ring::TX_SLOTS + ring::SLOTS_BYTES <= ring::RX_SLOTS);
+        assert!(ring::RX_SLOTS + ring::SLOTS_BYTES <= TRACE_RING);
+        assert!(ring::TX_ENTRIES >= TRACE_RING + TRACE_EVENTS as u64 * TRACE_RECORD_BYTES);
+        assert!(ring::RX_ENTRIES + ring::MAX_ENTRIES as u64 * ring::ENTRY_BYTES <= ring::TX_PIECES);
+        assert!(
+            ring::RX_PIECES + ring::MAX_PIECES as u64 * ring::PIECE_BYTES <= super::BUFFERS.end
+        );
+        assert!(ring::WRITE_TXN_BASE as u32 + ring::MAX_DEPTH <= ring::READ_TXN_BASE as u32);
+        assert!(ring::READ_TXN_BASE as u32 + ring::READ_TXNS <= 16);
         assert!(queue::LEN >= ACK_STAGE + 16);
         assert!(queue::END <= super::BUFFERS.start);
         assert!(queue::ATOMIC_RETURN % 16 == 0 && queue::POLL % 16 == 0);

@@ -560,6 +560,10 @@ pub mod op {
     /// `(x, y)` a coordinate a Tensix tile could have (`crate::noc::grid::is_tensix_geometry`),
     /// which is all the card can check: the host narrows it to the tiles of its session that read
     /// what is written, and every one of them exists (`docs/completed-plans/planned-l1-residency.md`).
+    /// **Or an Ethernet tile's translated coordinate** (`crate::noc::grid::is_ethernet_translated`),
+    /// writing into its E1 ring's TX slots (`crate::eth::tensix_may_write`), which NC runs only on
+    /// NoC #1 with its writes not alternating (else [`super::error::DIRECTION`]): E1 is on NoC #1,
+    /// and base firmware on E0 uses NoC #0 (`docs/proposals/zero-copy.md` Z0 d).
     /// Response-marked, so the drain at a list's end waits for it: a unit's writes have landed
     /// before it reports done and arrives at its barrier. NC's only. Only in a list entry.
     pub const WRITE_L1: u32 = 0x24;
@@ -613,7 +617,8 @@ pub mod op {
     /// [`super::TXN_CREDIT_NC`]), returning the old value to its [`super::CREDIT_RET`]. `addr` a
     /// word inside `crate::l1::LISTED` or [`super::CREDITS`] ([`super::credit_addr`]); `(x, y)` a coordinate a Tensix tile could have
     /// (`crate::noc::grid::is_tensix_geometry`), narrowed by the host to its session's tiles; `value`
-    /// not zero. Prefetch reads ([`super::TXN_PREFETCH`]) are not waited for. Both movers. Only in a
+    /// not zero. Or an Ethernet tile's translated coordinate and its ring's doorbell
+    /// (`crate::eth::tensix_may_credit`), NC's on NoC #1 only, as [`WRITE_L1`]'s. Prefetch reads ([`super::TXN_PREFETCH`]) are not waited for. Both movers. Only in a
     /// list entry.
     pub const CREDIT: u32 = 0x4D;
     /// Wait for credits: `[WAIT_CREDIT, addr, target, 0, ...]`. Polls the word at `addr` in this
@@ -1327,6 +1332,20 @@ impl Entry {
             if value == 0 {
                 return Err(error::LENGTH);
             }
+            if x <= 0x3f && y <= 0x3f && crate::noc::grid::is_ethernet_translated(x as u8, y as u8)
+            {
+                // An Ethernet tile's ring doorbell, its one creditable word
+                // (`crate::eth::tensix_may_credit`); only NC on NoC #1 sends it.
+                if !crate::eth::tensix_may_credit(addr as u64) {
+                    return Err(error::ALIGNMENT);
+                }
+                return Ok(Entry::Credit {
+                    x: x as u8,
+                    y: y as u8,
+                    addr,
+                    value,
+                });
+            }
             if x > 0x3f || y > 0x3f || !crate::noc::grid::is_tensix_geometry(x as u8, y as u8) {
                 return Err(error::RANGE);
             }
@@ -1355,6 +1374,27 @@ impl Entry {
             let (x, y, to, from, len) = (w[1], w[2], w[3], w[4], w[5]);
             if len == 0 || len > crate::noc::niu::MAX_REQUEST_BYTES || w[6] != 0 || w[7] != 0 {
                 return Err(error::LENGTH);
+            }
+            if w[0] == op::WRITE_L1
+                && x <= 0x3f
+                && y <= 0x3f
+                && crate::noc::grid::is_ethernet_translated(x as u8, y as u8)
+            {
+                // Into an Ethernet tile's ring TX slots only
+                // (`crate::eth::tensix_may_write`); only NC on NoC #1 sends it.
+                if from % 16 != to % 16
+                    || !crate::l1::LISTED.contains(from as u64, len as u64)
+                    || !crate::eth::tensix_may_write(to as u64, len as u64)
+                {
+                    return Err(error::ALIGNMENT);
+                }
+                return Ok(Entry::L1Write {
+                    x: x as u8,
+                    y: y as u8,
+                    to,
+                    from,
+                    len,
+                });
             }
             if x > 0x3f || y > 0x3f || !crate::noc::grid::is_tensix_geometry(x as u8, y as u8) {
                 return Err(error::RANGE);

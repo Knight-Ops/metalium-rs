@@ -268,6 +268,12 @@ pub struct DataMover<N: NocId> {
     /// Where this mover's [`op::WRITE_L1`] entries may write ([`DataMover::set_l1_writes`]): none
     /// until the session says.
     l1_writes: L1Writes,
+    /// The Ethernet tiles this mover's [`op::WRITE_L1`] and [`op::CREDIT`] entries may reach
+    /// ([`DataMover::set_eth_writes`]): none until a ring names them.
+    eth_writes: EthWrites,
+    /// The NIU its writes go out on, as last set ([`DataMover::set_write_noc`]): an Ethernet
+    /// tile is written only on NoC #1.
+    write_noc: std::cell::Cell<WriteNoc>,
     /// What this mover's lists may name in L1, as the host checks them: `tt_isa::l1::DATA`, or
     /// `tt_isa::l1::TRACE_ARENA` while a capture plans into it ([`DataMover::set_arena`]).
     arena: tt_isa::l1::Region,
@@ -421,6 +427,8 @@ impl<N: NocId> DataMover<N> {
             encode_reads: caps & dm::caps::FAST_READS != 0,
             context: encoded::Context::new(dram.usable_mask() as u32, (tile.x(), tile.y()), key),
             l1_writes: L1Writes::default(),
+            eth_writes: EthWrites::default(),
+            write_noc: std::cell::Cell::new(WriteNoc::Noc0),
             arena: tt_isa::l1::DATA,
             deadline: Duration::from_secs(1),
         })
@@ -448,6 +456,19 @@ impl<N: NocId> DataMover<N> {
             return Err(DmError::Invalid(dm::error::RANGE));
         }
         self.l1_writes = writes;
+        Ok(())
+    }
+
+    /// Let this mover's [`op::WRITE_L1`] and [`op::CREDIT`] entries reach the Ethernet tiles of
+    /// `writes` (into their ring's TX slots and doorbell, which the card's decode checks:
+    /// `tt_isa::eth::tensix_may_write`, `tensix_may_credit`). NC's only, and only while its writes
+    /// go out on NoC #1 ([`DataMover::set_write_noc`]), checked as each list is: E1 is on NoC #1,
+    /// and base firmware on E0 uses NoC #0. Host state only.
+    pub fn set_eth_writes(&mut self, writes: EthWrites) -> Result<()> {
+        if self.mover != dm::Mover::NC && !writes.tiles.is_empty() {
+            return Err(DmError::Invalid(dm::error::DIRECTION));
+        }
+        self.eth_writes = writes;
         Ok(())
     }
 
@@ -644,6 +665,7 @@ impl<N: NocId> DataMover<N> {
             WriteNoc::Alternate => dm::write_noc::ALTERNATE,
         };
         d.write32(w, self.tile, self.mover.at(dm::WRITE_NOC), word)?;
+        self.write_noc.set(noc);
         Ok(())
     }
 
@@ -806,7 +828,20 @@ impl<N: NocId> DataMover<N> {
                 )?;
             } else if n == 1 {
                 decode_contained(self.arena, usable, entries[i]).map_err(DmError::Invalid)?;
-                if matches!(
+                let e = entries[i];
+                let ethernet = matches!(e[0], op::WRITE_L1 | op::CREDIT)
+                    && u8::try_from(e[1])
+                        .ok()
+                        .zip(u8::try_from(e[2]).ok())
+                        .is_some_and(|(x, y)| tt_isa::noc::grid::is_ethernet_translated(x, y));
+                if ethernet {
+                    if mover != dm::Mover::NC || self.write_noc.get() != WriteNoc::Noc1 {
+                        return Err(DmError::Invalid(dm::error::DIRECTION));
+                    }
+                    if !self.eth_writes.tiles.contains(&(e[1] as u8, e[2] as u8)) {
+                        return Err(DmError::Invalid(dm::error::RANGE));
+                    }
+                } else if matches!(
                     entries[i][0],
                     op::WRITE_L1 | op::WRITE_L1_MCAST | op::READ_L1 | op::CREDIT
                 ) && !self.l1_writes.admits(entries[i])
@@ -1173,6 +1208,26 @@ impl<N: NocId> DataMover<N> {
     pub fn stop<T: Transport>(self, d: &mut Device<T>, w: &Window) -> Result<()> {
         d.set_core_reset(w, self.tile, self.mover.core, true)?;
         Ok(())
+    }
+}
+
+/// The Ethernet tiles a mover may write and credit ([`DataMover::set_eth_writes`]): each by
+/// its translated coordinate (`tt_isa::eth::EthTile::translated`), which only an enabled tile
+/// of this chip's ARC set has, and only those whose E1 runs a ring. What in them is the card's
+/// decode (the ring's TX slots and doorbell).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EthWrites {
+    pub tiles: Vec<(u8, u8)>,
+}
+
+impl EthWrites {
+    /// The translated coordinates of `tiles`; `None` if one has none (ttsim's E12 and E13).
+    pub fn of(tiles: &[tt_isa::eth::EthTile]) -> Option<Self> {
+        let tiles = tiles
+            .iter()
+            .map(|t| t.translated())
+            .collect::<Option<Vec<_>>>()?;
+        Some(EthWrites { tiles })
     }
 }
 

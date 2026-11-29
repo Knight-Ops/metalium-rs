@@ -428,6 +428,7 @@ fn issue_write(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
 #[inline(never)]
 fn issue_l1_write(me: (u8, u8), at: (u8, u8), to: u32, from: u32, len: u32) -> Result<(), u32> {
     use tt_isa::noc::niu::Endpoint;
+    ethernet_on_noc1(at)?;
     let w = *writes();
     let (niu, me) = match w.niu {
         Niu::Noc1 => (Niu::Noc1, w.me1),
@@ -445,6 +446,22 @@ fn issue_l1_write(me: (u8, u8), at: (u8, u8), to: u32, from: u32, len: u32) -> R
     noc::issue(niu, &cmd, me, TXN).map_err(|_| dm::error::ALIGNMENT)
 }
 
+/// An Ethernet tile (its translated coordinate, which the decode admits only
+/// into its ring) is written and credited by NC alone, on NoC #1 alone, with
+/// its writes not alternating: E1 issues on NoC #1, and base firmware on E0
+/// uses NoC #0 (`docs/proposals/zero-copy.md` Z0 d). Anything else is
+/// [`dm::error::DIRECTION`], before any request.
+#[inline(always)]
+fn ethernet_on_noc1(at: (u8, u8)) -> Result<(), u32> {
+    if tt_isa::noc::grid::is_ethernet_translated(at.0, at.1) {
+        let w = *writes();
+        if !IS_NC || w.niu != Niu::Noc1 || w.alternate {
+            return Err(dm::error::DIRECTION);
+        }
+    }
+    Ok(())
+}
+
 /// [`op::CREDIT`]: once every request this mover has issued under its own ID has completed (a
 /// multicast run is already counted: it ends before any other entry), one full-width atomic
 /// increment of the word at `addr` in the L1 of `at`, then a wait for its response. A write
@@ -455,6 +472,7 @@ fn issue_l1_write(me: (u8, u8), at: (u8, u8), to: u32, from: u32, len: u32) -> R
 #[inline(never)]
 fn credit(me: (u8, u8), at: (u8, u8), addr: u32, value: u32) -> Result<(), u32> {
     use tt_isa::noc::niu::Endpoint;
+    ethernet_on_noc1(at)?;
     noc::wait(TXN);
     publish();
     let (niu, me) = match (IS_NC, writes().niu) {
