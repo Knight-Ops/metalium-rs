@@ -9,7 +9,7 @@
 #![no_main]
 
 use tt_firmware::{cycles, l1_read32, l1_write32, mailbox_word, noc, publish};
-use tt_isa::eth::{self, mover, mover::event, mover::queue};
+use tt_isa::eth::{self, mover, mover::event, mover::queue, mover::ring};
 use tt_isa::mailbox::offset;
 use tt_isa::noc::niu::{Command, Endpoint, Niu, TxnId, MAX_REQUEST_BYTES};
 
@@ -499,6 +499,416 @@ fn receive(me: Nic, seq: u32) {
     trace(event::ACK_SENT, seq);
 }
 
+// ---------------------------------------------------------------------------
+// Ring mode (`tt_isa::eth::mover::ring`, `docs/proposals/zero-copy.md` Z1).
+// ---------------------------------------------------------------------------
+
+/// Whether TXQ `DATA_QUEUE` would take a command now (BH-55: `CMD` read
+/// before `STATUS`). Never waits: the ring's loop does other work meanwhile.
+fn txq_free() -> bool {
+    let q = eth::txq_base(eth::DATA_QUEUE);
+    let _ = rd(q + eth::txq::CMD);
+    rd(q + eth::txq::STATUS) & eth::txq::STATUS_CMD_ONGOING == 0
+}
+
+/// One TT-link L1 write of at most `TT_LINK_CHUNK` bytes, the queue free.
+fn txq_send(src: u64, dst: u64, len: u32) {
+    let q = eth::txq_base(eth::DATA_QUEUE);
+    let cmd = match eth::TxCommand::L1Write.word(eth::DATA_QUEUE) {
+        Some(c) => c,
+        None => unreachable!(),
+    };
+    wr(q + eth::txq::TRANSFER_START_ADDR, src as u32);
+    wr(q + eth::txq::TRANSFER_SIZE_BYTES, len);
+    wr(q + eth::txq::DEST_ADDR, dst as u32);
+    wr(q + eth::txq::CMD, cmd);
+    let _ = rd(q + eth::txq::CMD);
+}
+
+fn txn(id: u32) -> TxnId {
+    match TxnId::new(id as u8) {
+        Some(t) => t,
+        None => fail(mover::error::RING),
+    }
+}
+
+/// Issue `cmd` under `id`, after waiting (bounded) for the initiator.
+fn issue_as(n: Nic, cmd: &Command, id: TxnId) {
+    let ctrl = n.niu.base() + tt_isa::noc::niu::initiator::CMD_CTRL;
+    let mut polls = 0u32;
+    while rd(ctrl) & 1 != 0 {
+        polls += 1;
+        if polls > WAIT_POLLS {
+            fail(mover::error::NOC_CMD);
+        }
+    }
+    if noc::issue(n.niu, cmd, n.me, id).is_err() {
+        fail(mover::error::ALIGNMENT);
+    }
+}
+
+/// Wait (bounded) for every request under `id`.
+fn drain_id(n: Nic, id: TxnId) {
+    let mut polls = 0u32;
+    loop {
+        let left = noc::outstanding(n.niu, id);
+        if left == 0 {
+            return;
+        }
+        polls += 1;
+        if polls > WAIT_POLLS {
+            wr(queue::NOC_STUCK, u32::from(left));
+            fail(mover::error::NOC);
+        }
+    }
+}
+
+/// `a` has reached `b`, modulo 2^32.
+fn reached(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) >= 0
+}
+
+/// The ring's geometry, checked.
+#[derive(Copy, Clone)]
+struct Geometry {
+    depth: u32,
+    slot: u32,
+}
+
+fn geometry() -> Geometry {
+    let (depth, slot) = (rd(ring::DEPTH), rd(ring::SLOT_BYTES));
+    if depth == 0
+        || depth > ring::MAX_DEPTH
+        || slot == 0
+        || slot % 16 != 0
+        || slot > ring::SLOT_MAX
+        || u64::from(depth) * u64::from(slot) > ring::SLOTS_BYTES
+    {
+        fail(mover::error::RING);
+    }
+    Geometry { depth, slot }
+}
+
+/// An entry's words: first piece, pieces, len, signal word, signal address.
+fn ring_entry(table: u64, len: u32, base: u32, page: u32) -> (u32, [u32; 5]) {
+    if len > ring::MAX_ENTRIES {
+        fail(mover::error::RING);
+    }
+    let i = page.wrapping_sub(base) % len;
+    let at = table + u64::from(i) * ring::ENTRY_BYTES;
+    let w = [rd(at), rd(at + 4), rd(at + 8), rd(at + 12), rd(at + 16)];
+    (i, w)
+}
+
+/// A page's or a piece's bytes in its slot: nonzero whole 16-byte units.
+fn check_in_slot(off: u32, len: u32, slot: u32) {
+    if len == 0 || len % 16 != 0 || off % 16 != 0 || off.checked_add(len).is_none_or(|e| e > slot) {
+        fail(mover::error::RING);
+    }
+}
+
+/// The sender's state: the next page to fill, to send, and the partner's
+/// pages written out (its acknowledgement), with a record owed.
+struct Tx {
+    fill: u32,
+    sent: u32,
+    acked: u32,
+    record: bool,
+}
+
+/// The receiver's state: records seen, pages landed (their data in L1),
+/// write-outs issued, pages done, and the last count acknowledged.
+struct Rx {
+    seen: u32,
+    landed: u32,
+    issued: u32,
+    done: u32,
+    ack_sent: u32,
+}
+
+fn slot_of(base: u64, g: Geometry, page: u32) -> u64 {
+    base + u64::from(page % g.depth) * u64::from(g.slot)
+}
+
+/// The doorbell: [`ring::READY`], or a remote Tensix word (`queue::DOORBELL_X`
+/// not `NO_TILE`), read only when a page waits for it.
+fn ring_ready(me: Nic) -> u32 {
+    if rd(queue::DOORBELL_X) == mover::NO_TILE {
+        return rd(ring::READY);
+    }
+    doorbell(me)
+}
+
+/// The sender's step: take the partner's acknowledgement (freeing slots and,
+/// if asked, crediting the producer), begin the next fill if its slot is
+/// free and its doorbell has rung.
+fn tx_fill(me: Nic, g: Geometry, t: &mut Tx) {
+    let acked = rd(ring::TX_ACKED);
+    if acked != t.acked {
+        trace(event::ACK_SEEN, acked);
+        let fx = rd(ring::TX_FREED_XY);
+        if fx & 0xFF != mover::NO_TILE {
+            let cmd = Command::AtomicIncrement {
+                to: Endpoint {
+                    x: (fx & 0xFF) as u8,
+                    y: ((fx >> 8) & 0xFF) as u8,
+                    addr: rd(ring::TX_FREED_ADDR),
+                },
+                value: acked.wrapping_sub(t.acked),
+                ret_local: queue::ATOMIC_RETURN as u32,
+            };
+            issue(me, &cmd, mover::error::SIGNAL);
+            drain(me);
+        }
+        t.acked = acked;
+    }
+    let len = rd(ring::TX_LEN);
+    if len == 0 {
+        return;
+    }
+    let f = t.fill;
+    // Its slot free (TX and the partner's RX alike), and for a pull no more
+    // reads in flight than IDs to tell them apart.
+    if f.wrapping_sub(t.acked) >= g.depth || f.wrapping_sub(t.sent) >= ring::READ_TXNS {
+        return;
+    }
+    if !reached(ring_ready(me), f.wrapping_add(1)) {
+        return;
+    }
+    let (_, e) = ring_entry(ring::TX_ENTRIES, len, rd(ring::TX_BASE), f);
+    check_in_slot(0, e[2], g.slot);
+    trace(event::SEND_PICKUP, f.wrapping_add(1));
+    let slot = slot_of(ring::TX_SLOTS, g, f);
+    let id = txn(u32::from(ring::READ_TXN_BASE) + f % ring::READ_TXNS);
+    if e[1] > ring::MAX_PAGE_PIECES || e[0].checked_add(e[1]).is_none_or(|end| end > ring::MAX_PIECES) {
+        fail(mover::error::RING);
+    }
+    for p in 0..e[1] {
+        let at = ring::TX_PIECES + u64::from(e[0] + p) * ring::PIECE_BYTES;
+        let (xy, addr, off, plen) = (rd(at), rd(at + 4), rd(at + 8), rd(at + 12));
+        check_in_slot(off, plen, e[2]);
+        if addr % 16 != 0 {
+            fail(mover::error::ALIGNMENT);
+        }
+        let mut done = 0;
+        while done < plen {
+            let n = (plen - done).min(MAX_REQUEST_BYTES);
+            let cmd = Command::Read {
+                from: Endpoint {
+                    x: (xy & 0xFF) as u8,
+                    y: ((xy >> 8) & 0xFF) as u8,
+                    addr: addr + done,
+                },
+                to_local: (slot + u64::from(off + done)) as u32,
+                len: n,
+            };
+            issue_as(me, &cmd, id);
+            done += n;
+        }
+    }
+    t.fill = f.wrapping_add(1);
+    wr(ring::TX_FILLED, t.fill);
+}
+
+/// The sender's next command on the queue, if its page is filled: the data
+/// into the partner's RX slot, then (a later pass) its record.
+fn tx_send(me: Nic, g: Geometry, t: &mut Tx) -> bool {
+    let s = t.sent;
+    if t.record {
+        let at = slot_of(ring::TX_RECORDS, Geometry { depth: g.depth, slot: ring::RECORD_BYTES as u32 }, s);
+        let to = slot_of(ring::RX_RECORDS, Geometry { depth: g.depth, slot: ring::RECORD_BYTES as u32 }, s);
+        txq_send(at, to, ring::RECORD_BYTES as u32);
+        t.record = false;
+        t.sent = s.wrapping_add(1);
+        wr(ring::TX_SENT, t.sent);
+        trace(event::RECORD_SENT, t.sent);
+        return true;
+    }
+    let len = rd(ring::TX_LEN);
+    if s == t.fill || len == 0 {
+        return false;
+    }
+    // A pushed page's slot is the producer's to fill (its own wait on its
+    // `freed` word); a pulled page's reads must have landed.
+    let id = txn(u32::from(ring::READ_TXN_BASE) + s % ring::READ_TXNS);
+    if noc::outstanding(me.niu, id) != 0 {
+        return false;
+    }
+    let (i, e) = ring_entry(ring::TX_ENTRIES, len, rd(ring::TX_BASE), s);
+    check_in_slot(0, e[2], g.slot);
+    trace(event::NOC_IN_DONE, s.wrapping_add(1));
+    let rx = slot_of(ring::RX_SLOTS, g, s);
+    txq_send(slot_of(ring::TX_SLOTS, g, s), rx, e[2]);
+    trace(event::DATA_SENT, s.wrapping_add(1));
+    // The slot's record stage: its last record (page s - depth) arrived, as
+    // the slot's acknowledgement says.
+    let at = slot_of(ring::TX_RECORDS, Geometry { depth: g.depth, slot: ring::RECORD_BYTES as u32 }, s);
+    let seq = s.wrapping_add(1);
+    for (k, v) in [seq, e[2], i, rx as u32, 0, 0, 0, seq].iter().enumerate() {
+        wr(at + k as u64 * 4, *v);
+    }
+    publish();
+    t.record = true;
+    true
+}
+
+/// The receiver's step: records seen in order (each checked against the
+/// slot and entry it should name), the landing watermark, write-outs issued
+/// under each slot's ID, and pages completed in order (signals after).
+fn rx_step(me: Nic, g: Geometry, r: &mut Rx) {
+    let len = rd(ring::RX_LEN);
+    if len == 0 {
+        return;
+    }
+    let rec = Geometry { depth: g.depth, slot: ring::RECORD_BYTES as u32 };
+    loop {
+        let at = slot_of(ring::RX_RECORDS, rec, r.seen);
+        let (w0, w7) = (rd(at), rd(at + 28));
+        let seq = r.seen.wrapping_add(1);
+        if w0 != w7 || w0 != seq {
+            // A whole record for any page but this one or the slot's last
+            // (or none yet) is out of order.
+            if w0 == w7 && w0 != 0 && w0 != seq.wrapping_sub(g.depth) {
+                fail(mover::error::RING_ORDER);
+            }
+            break;
+        }
+        let (i, _) = ring_entry(ring::RX_ENTRIES, len, rd(ring::RX_BASE), r.seen);
+        if rd(at + 8) != i || u64::from(rd(at + 12)) != slot_of(ring::RX_SLOTS, g, r.seen) {
+            fail(mover::error::RING_ORDER);
+        }
+        check_in_slot(0, rd(at + 4), g.slot);
+        trace(event::RECORD_SEEN, seq);
+        r.seen = seq;
+        wr(ring::RX_SEEN, r.seen);
+    }
+    // Everything accepted before the records just seen is in L1 once the RX
+    // queue has no write outstanding (`mover::LANDING_WAIT`).
+    if r.landed != r.seen {
+        let committed = rd(mover::LANDING_WAIT) == 0
+            || rd(eth::rxq_base(eth::DATA_QUEUE) + eth::rxq::OUTSTANDING_WR_CNT) == 0;
+        if committed {
+            r.landed = r.seen;
+            trace(event::LANDED, r.landed);
+        }
+    }
+    while r.issued != r.landed && r.issued.wrapping_sub(r.done) < ring::MAX_DEPTH {
+        let (_, e) = ring_entry(ring::RX_ENTRIES, len, rd(ring::RX_BASE), r.issued);
+        let slot = slot_of(ring::RX_SLOTS, g, r.issued);
+        let id = txn(u32::from(ring::WRITE_TXN_BASE) + r.issued % ring::MAX_DEPTH);
+        if e[1] > ring::MAX_PAGE_PIECES || e[0].checked_add(e[1]).is_none_or(|end| end > ring::MAX_PIECES) {
+            fail(mover::error::RING);
+        }
+        for p in 0..e[1] {
+            let at = ring::RX_PIECES + u64::from(e[0] + p) * ring::PIECE_BYTES;
+            let (off, plen, xy, addr) = (rd(at), rd(at + 4), rd(at + 8), rd(at + 12));
+            check_in_slot(off, plen, g.slot);
+            if addr % 16 != 0 {
+                fail(mover::error::ALIGNMENT);
+            }
+            let mut done = 0;
+            while done < plen {
+                let n = (plen - done).min(MAX_REQUEST_BYTES);
+                let cmd = Command::Write {
+                    from_local: (slot + u64::from(off + done)) as u32,
+                    to: Endpoint {
+                        x: (xy & 0xFF) as u8,
+                        y: ((xy >> 8) & 0xFF) as u8,
+                        addr: addr + done,
+                    },
+                    len: n,
+                };
+                issue_as(me, &cmd, id);
+                done += n;
+            }
+        }
+        r.issued = r.issued.wrapping_add(1);
+    }
+    while r.done != r.issued {
+        let id = txn(u32::from(ring::WRITE_TXN_BASE) + r.done % ring::MAX_DEPTH);
+        if noc::outstanding(me.niu, id) != 0 {
+            break;
+        }
+        let (_, e) = ring_entry(ring::RX_ENTRIES, len, rd(ring::RX_BASE), r.done);
+        r.done = r.done.wrapping_add(1);
+        trace(event::NOC_OUT_DONE, r.done);
+        // After its writes (and every earlier page's) are acknowledged.
+        signal(me, e[3], e[4]);
+        wr(ring::RX_DONE, r.done);
+    }
+}
+
+/// The receiver's acknowledgement, if it owes one: its pages done.
+fn rx_ack(r: &mut Rx) -> bool {
+    if r.ack_sent == r.done {
+        return false;
+    }
+    wr(ring::ACK_STAGE, r.done);
+    publish();
+    txq_send(ring::ACK_STAGE, ring::TX_ACKED, 16);
+    r.ack_sent = r.done;
+    trace(event::ACK_SENT, r.done);
+    true
+}
+
+/// Wait (bounded) for every ring request and the queue: nothing in flight.
+fn ring_quiesce(me: Nic) {
+    for id in u32::from(ring::WRITE_TXN_BASE)..u32::from(ring::READ_TXN_BASE) + ring::READ_TXNS {
+        drain_id(me, txn(id));
+    }
+    txq_idle();
+}
+
+fn ring_main(me: Nic) -> ! {
+    let mut t = Tx {
+        fill: rd(ring::TX_FILLED),
+        sent: rd(ring::TX_SENT),
+        acked: rd(ring::TX_ACKED),
+        record: false,
+    };
+    let done = rd(ring::RX_DONE);
+    let mut r = Rx {
+        seen: done,
+        landed: done,
+        issued: done,
+        done,
+        ack_sent: done,
+    };
+    // A fill begun but not sent by an earlier start is begun again.
+    t.fill = t.sent;
+    let mut beat: u32 = 0;
+    loop {
+        beat = beat.wrapping_add(1);
+        wr(mailbox_word(offset::HEARTBEAT), beat);
+        wr(queue::PHASE, 0);
+        // Every poll below goes through a fence (MemoryOrdering.md:59).
+        publish();
+        if rd(queue::QUIESCE) != 0 {
+            ring_quiesce(me);
+            wr(queue::QUIESCED, 1);
+            publish();
+            loop {
+                beat = beat.wrapping_add(1);
+                wr(mailbox_word(offset::HEARTBEAT), beat);
+                publish();
+            }
+        }
+        let g = geometry();
+        tx_fill(me, g, &mut t);
+        rx_step(me, g, &mut r);
+        // One queue command a pass: the sender's record first (it frees the
+        // receiver), then an acknowledgement owed, then the next data.
+        if txq_free() && !tx_send_record_first(me, g, &mut t) && !rx_ack(&mut r) {
+            tx_send(me, g, &mut t);
+        }
+    }
+}
+
+/// A record owed goes before anything else on the queue.
+fn tx_send_record_first(me: Nic, g: Geometry, t: &mut Tx) -> bool {
+    t.record && tx_send(me, g, t)
+}
+
 #[no_mangle]
 pub extern "Rust" fn firmware_main() -> ! {
     // NoC #1 when the host asks: base firmware on E0 uses NoC #0 at the same
@@ -517,6 +927,9 @@ pub extern "Rust" fn firmware_main() -> ! {
     // A count left on this NIU by an earlier image held in reset mid-request
     // would make every wait here wrong: wait for it to drain, or say so.
     drain_or(me, mover::error::NOC_INHERITED);
+    if rd(ring::MODE) != 0 {
+        ring_main(me);
+    }
     let (mut posted, mut received) = (rd(mover::SENT), rd(mover::RECEIVED));
     let mut beat: u32 = 0;
     loop {

@@ -457,6 +457,43 @@ Ethernet coordinate), lower. The decomposition says which parts are real.
     card refuses with nothing written (NoC #0, alternating, B, RX slots, mailbox, firmware L1, past the slots, another
     word, `(19, 25)`, `(x, 24)`, a read). Mover gates `step172`, `step173`, `step218`, `step242` pass.
 
+**Z1 of [zero-copy.md](../proposals/zero-copy.md): the slotted ring in E1 (2026-11-29, built and gated on ttsim; silicon
+pending).**
+- [x] `tt_isa::eth::mover::ring`: `depth` (1-8) slots of up to 16 KiB each way (TX `0x20000`, RX `0x40000`, 128 KiB
+  each), per-slot 32-byte records, one acknowledgement count, the doorbell `READY` (the one word a Tensix may credit),
+  descriptors (256 entries, 1,280 pieces each side, 64 a page) where queue mode's list was; error codes `RING_ORDER`,
+  `RING`. The modes do not mix in one start (`ring::MODE`).
+- [x] **Sender** (`eth_e1` `tx_fill` / `tx_send`): page `k` begins once `READY` reaches `k + 1` and its slot is free (the
+  partner's count past `k - depth`); a pulled page's pieces are read over NoC #1 under read ID `10 + k % 4` (up to four
+  fills in flight) while earlier pages are on the wire; a pushed page's slot is the producer's (`channel::Ring::eth`,
+  `Ring::send` unchanged: `WRITE_L1` into the TX slot, `CREDIT` of `READY`, waits on a `freed` word E1 credits as
+  slots free). Data then the record on the same TX queue, one queue command a loop pass, never a blocking wait.
+- [x] **Receiver** (`rx_step`): records seen in order and each checked (its seq, its RX slot address, its TX entry
+  against the receiver's own, else `RING_ORDER`); a **landing watermark** (records seen before a read of
+  `OUTSTANDING_WR_CNT` that is zero are in L1: no wait per record, unlike tt-metal which trusts order alone);
+  write-outs issued under write ID `2 + k % 8` without waiting; pages completed in order (each one's ID drained), a
+  page's signal after its writes; one acknowledgement count, coalesced, frees TX and RX slot together.
+  **One level of acks, not two:** depth x slot (128 KiB) covers the fill + wire + write-out + ack round trip (~1.3 us
+  at 16 KiB against 2.7 us of wire for 128 KiB), so a first-level ack would free nothing the sender waits for. A count
+  cannot go stale under a TX re-send (any value it carries is true).
+- [x] **Persistent descriptors:** `Mover::load_ring` loads both ends' entries once, while idle; page `k` is entry
+  `(k - BASE) % len` on both, so a list holding one replay's pages serves every replay unloaded.
+- [x] Gate `step293_eth_ring` (ttsim dual chip, 6 of 6): pages in order bit for bit at depths 1 / 2 / 8 and 4 / 16 KiB
+  slots, a list reused for a second run; GDDR to GDDR, four channels a page; a Tensix NC pushing seven pages through
+  depth 2 (`Ring::eth`, `check_send`, `freed` counted); negatives -- a withheld doorbell credit is `RingStalled`
+  naming the doorbell and the page goes once credited; three forged records (another page's, the wrong slot, the
+  wrong entry) each `RING_ORDER`; the host refuses malformed pages and a busy reload (it caught `load_ring` reading
+  queue mode's doorbell). Firmware mutation: a sender that refills a slot before its ack fails the pull and push
+  tests. step290 (16), step291 (11), step292 (4) unchanged.
+- [ ] Silicon: `silicon_bench_eth_ring::ring_small` (bit for bit, 200 runs), then `ring_throughput` against
+  `mover_breakdown`. **Prediction:** a slope of **35-45 GB/s** a byte (today 22 Tensix -> Tensix, ~9 through GDDR
+  pieces), a 4-KiB page **~1.6-2.0 us** doorbell to acknowledgement, the E1 chain period **~1.8-2.2 / ~3.5 us** at 4 /
+  64 KiB (today 2.88 / 7.47: the next page no longer waits for the last one's 1.6-us ack), **2.25 MB in ~55-70 us**
+  (today ~0.26 ms through GDDR pieces). **Kill:** a slope under 30 GB/s at 64-128 KiB, a 4-KiB page over today's 1.48-us
+  hop, a gather over 6 us once `Mesh` runs on it, or the data-parallel step under 3% better.
+- [ ] `Mesh` on the ring (its public API unchanged): the exchange's pieces as pulled pages, its lists loaded once a
+  trace (already so for queue mode, `aef418b`), the doorbell pushed by NC once the exchange op credits from NC.
+
 **The levers, in the review's order** (after the hang; [review §5 "Speed gaps"](../learnings/tt-metal-ethernet-review.md)).
 S1 and S3 are not built until [zero-copy.md](../proposals/zero-copy.md) lands (owner, 2026-11-29): one general
 zero-copy mechanism -- a producer writes once into consumer-owned slots, credits for flow control, persistent buffers,

@@ -36,6 +36,14 @@ pub enum LinkError {
     },
     /// E1 did not reach its prologue.
     NotStarted,
+    /// A ring did not write out the pages waited for within the deadline:
+    /// both ends' counts, the sender's first ([`Mover::wait_ring`]). A
+    /// doorbell short of the page (`ready`) is a credit never given.
+    RingStalled {
+        want: u32,
+        sender: RingState,
+        receiver: RingState,
+    },
 }
 
 impl From<TransportError> for LinkError {
@@ -58,6 +66,21 @@ impl std::fmt::Display for LinkError {
                 )
             }
             LinkError::NotStarted => write!(f, "E1 did not start"),
+            LinkError::RingStalled {
+                want,
+                sender,
+                receiver,
+            } => {
+                let why = if (sender.ready.wrapping_sub(*want) as i32) < 0 {
+                    "its doorbell was not credited that far"
+                } else {
+                    "the pages did not move"
+                };
+                write!(
+                    f,
+                    "the ring did not write out {want} pages: {why} (sender {sender:?}, receiver {receiver:?})"
+                )
+            }
         }
     }
 }
@@ -314,6 +337,69 @@ pub struct Mover {
     /// The NoC both ends issue on (`mover::queue::NOC`).
     niu: Niu,
     deadline: Duration,
+    /// Ring mode's geometry, the same at both ends ([`Mover::start_ring`]).
+    ring: Option<RingGeometry>,
+}
+
+/// A ring's slots ([`mover::ring`]): `depth` slots of `slot_bytes` each way.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct RingGeometry {
+    pub depth: u32,
+    pub slot_bytes: u32,
+}
+
+impl RingGeometry {
+    fn check(self) -> Result<()> {
+        let r = mover::ring::SLOTS_BYTES;
+        if self.depth == 0
+            || self.depth > mover::ring::MAX_DEPTH
+            || self.slot_bytes == 0
+            || self.slot_bytes % 64 != 0
+            || self.slot_bytes > mover::ring::SLOT_MAX
+            || u64::from(self.depth) * u64::from(self.slot_bytes) > r
+        {
+            return Err(LinkError::Invalid(
+                "a ring is 1..=8 slots of 64-byte multiples up to 16 KiB, 128 KiB at most",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Where a ring page's bytes come from on the sending chip.
+#[derive(Clone, Debug)]
+pub enum Fill {
+    /// A producer writes the slot itself (a Tensix NC's `WRITE_L1` at the
+    /// tile's translated coordinate, `crate::channel::Ring::eth`) and credits
+    /// [`mover::ring::READY`]: E1 reads nothing.
+    Pushed,
+    /// E1 reads each `(source, offset in the slot, len)` into the slot over
+    /// NoC #1 once the doorbell lets the page go.
+    Pieces(Vec<(Source, u32, u32)>),
+}
+
+/// One page of a ring ([`Mover::load_ring`]): `len` bytes from the slot's
+/// start go over the wire; on arrival each `(offset, len, dest)` of `out` is
+/// written out (none: the page stays in the RX slot), then `signal`.
+#[derive(Clone, Debug)]
+pub struct RingPage {
+    pub fill: Fill,
+    pub len: u32,
+    pub out: Vec<(u32, u32, Dest)>,
+    pub signal: Signal,
+}
+
+/// Ring mode's counts at one end ([`Mover::ring_state`]).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RingState {
+    pub error: u32,
+    pub ready: u32,
+    pub filled: u32,
+    pub sent: u32,
+    pub acked: u32,
+    pub seen: u32,
+    pub done: u32,
+    pub phase: u32,
 }
 
 /// `(x, y, addr)` of a send's source on the sending chip, as the mover takes it.
@@ -407,7 +493,7 @@ fn signal_words(signal: Signal, niu: Niu) -> Result<(u32, u32)> {
 
 /// The bytes of the mover's mailbox the host zeroes before start, so a record
 /// or sequence number from a previous run cannot be mistaken for a new one.
-const MAILBOX_SPAN: usize = (mover::queue::END - tt_isa::eth::MAILBOX_BASE) as usize;
+const MAILBOX_SPAN: usize = (mover::ring::END - tt_isa::eth::MAILBOX_BASE) as usize;
 
 fn start_end<T: Transport>(
     d: &mut Device<T>,
@@ -415,6 +501,7 @@ fn start_end<T: Transport>(
     t: EthTile,
     image: &[u8],
     niu: Niu,
+    ring: Option<RingGeometry>,
 ) -> Result<()> {
     park_quiesced(d, w, t)?;
     let mut mb = vec![0u8; MAILBOX_SPAN];
@@ -431,6 +518,13 @@ fn start_end<T: Transport>(
         u32::from(!d.transport().is_simulated()),
     );
     put(&mut mb, mover::queue::NOC, u32::from(niu == Niu::Noc1));
+    if let Some(g) = ring {
+        put(&mut mb, mover::ring::MODE, 1);
+        put(&mut mb, mover::ring::DEPTH, g.depth);
+        put(&mut mb, mover::ring::SLOT_BYTES, g.slot_bytes);
+        put(&mut mb, mover::queue::DOORBELL_X, mover::NO_TILE);
+        put(&mut mb, mover::ring::TX_FREED_XY, mover::NO_TILE);
+    }
     d.eth_write(w, t, tt_isa::eth::MAILBOX_BASE, &mb)?;
     d.load_and_start_e1(w, t, image)?;
     match d.wait_for_e1_status(w, t, 400_000, |s| s == status::RUNNING)? {
@@ -546,19 +640,329 @@ impl Mover {
         image: &[u8],
         niu: Niu,
     ) -> Result<Self> {
-        start_end(a, wa, link.a, image, niu)?;
-        start_end(b, wb, link.b, image, niu)?;
+        start_end(a, wa, link.a, image, niu, None)?;
+        start_end(b, wb, link.b, image, niu, None)?;
         Ok(Mover {
             link,
             seq: [0, 0],
             queued: [false, false],
             niu,
             deadline: Duration::from_secs(2),
+            ring: None,
         })
     }
 
     pub fn link(&self) -> Link {
         self.link
+    }
+
+    /// Start `image` on E1 at both ends of `link` in **ring mode**
+    /// ([`mover::ring`]), every NoC request on NoC #1, with `geometry`'s
+    /// slots each way and every count at zero. Pages are loaded with
+    /// [`Mover::load_ring`]. Queue mode and host-posted sends are off.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_ring<T: Transport, U: Transport>(
+        a: &mut Device<T>,
+        wa: &Window,
+        b: &mut Device<U>,
+        wb: &Window,
+        link: Link,
+        image: &[u8],
+        geometry: RingGeometry,
+    ) -> Result<Self> {
+        geometry.check()?;
+        start_end(a, wa, link.a, image, Niu::Noc1, Some(geometry))?;
+        start_end(b, wb, link.b, image, Niu::Noc1, Some(geometry))?;
+        Ok(Mover {
+            link,
+            seq: [0, 0],
+            queued: [true, true],
+            niu: Niu::Noc1,
+            deadline: Duration::from_secs(2),
+            ring: Some(geometry),
+        })
+    }
+
+    /// The ring's geometry, if this mover runs one.
+    pub fn ring_geometry(&self) -> Option<RingGeometry> {
+        self.ring
+    }
+
+    /// Load `pages` into `dir`'s ring: the sender's TX entries on chip `s`
+    /// (`ds`), the receiver's RX entries on the other (`dr`). The ring's next
+    /// page is the list's first, and page `k` after it is entry `k % len`,
+    /// so a list that holds one replay's pages serves every replay unloaded.
+    /// Page `k` goes once `doorbell` reaches `k + 1`. With `freed`, the
+    /// sender increments that Tensix credit word on chip `s` by one for each
+    /// slot the receiver frees: a pushing producer's `channel::Ring::freed`.
+    ///
+    /// Only while the ring is idle: every page filled has been sent and
+    /// written out, and the doorbell is not ahead of them. Every page and
+    /// piece is checked here, so E1 is never handed one it would refuse.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_ring<T: Transport, U: Transport>(
+        &mut self,
+        ds: &mut Device<T>,
+        ws: &Window,
+        dr: &mut Device<U>,
+        wr: &Window,
+        dir: Dir,
+        doorbell: Doorbell,
+        freed: Option<(NocCoord<Noc0>, u32)>,
+        pages: &[RingPage],
+    ) -> Result<u32> {
+        use mover::ring as r;
+        let g = self
+            .ring
+            .ok_or(LinkError::Invalid("this mover runs no ring"))?;
+        let (tx, _) = self.end(dir);
+        let rx = match dir {
+            Dir::AToB => self.link.b,
+            Dir::BToA => self.link.a,
+        };
+        if pages.is_empty() || pages.len() > r::MAX_ENTRIES as usize {
+            return Err(LinkError::Invalid(
+                "a ring holds 1..=ring::MAX_ENTRIES pages",
+            ));
+        }
+        let word = |v: &mut Vec<u8>, w: u32| v.extend_from_slice(&w.to_le_bytes());
+        let (mut tx_entries, mut rx_entries) = (Vec::new(), Vec::new());
+        let (mut tx_pieces, mut rx_pieces) = (Vec::new(), Vec::new());
+        let (mut ntx, mut nrx) = (0u32, 0u32);
+        for p in pages {
+            if p.len == 0 || p.len % 16 != 0 || p.len > g.slot_bytes {
+                return Err(LinkError::Invalid(
+                    "a page is whole 16-byte units, at most a slot",
+                ));
+            }
+            let in_page = |off: u32, len: u32| {
+                len > 0
+                    && len % 16 == 0
+                    && off % 16 == 0
+                    && off.checked_add(len).is_some_and(|e| e <= p.len)
+            };
+            let first = ntx;
+            if let Fill::Pieces(ps) = &p.fill {
+                if ps.is_empty() || ps.len() > r::MAX_PAGE_PIECES as usize {
+                    return Err(LinkError::Invalid("a pulled page has 1..=64 pieces"));
+                }
+                for &(src, off, len) in ps {
+                    if !in_page(off, len) {
+                        return Err(LinkError::Invalid("a piece outside its page"));
+                    }
+                    if let Source::Dram(range) = src {
+                        if range.offset() % 64 != u64::from(off % 64) {
+                            return Err(LinkError::Invalid(
+                                "a GDDR piece's offset is congruent with its slot offset mod 64",
+                            ));
+                        }
+                    }
+                    if matches!(src, Source::Staged) {
+                        return Err(LinkError::Invalid(
+                            "a ring piece reads a Tensix tile or GDDR",
+                        ));
+                    }
+                    let (sx, sy, sa) = source_words(src, len, self.niu)?;
+                    check_lengths(len, sa, 0)?;
+                    for v in [mover::queue::xy(sx as u8, sy as u8), sa, off, len] {
+                        word(&mut tx_pieces, v);
+                    }
+                    ntx += 1;
+                }
+            }
+            let n = ntx - first;
+            for v in [first, n, p.len, 0, 0, 0, 0, 0] {
+                word(&mut tx_entries, v);
+            }
+            let first = nrx;
+            if p.out.len() > r::MAX_PAGE_PIECES as usize {
+                return Err(LinkError::Invalid(
+                    "a page is written out in at most 64 pieces",
+                ));
+            }
+            for &(off, len, dst) in &p.out {
+                if !in_page(off, len) || matches!(dst, Dest::Landed) {
+                    return Err(LinkError::Invalid(
+                        "a write-out outside its page, or to no place",
+                    ));
+                }
+                let (dx, dy, da) = dest_words(dst, len, self.niu)?;
+                check_lengths(len, 0, da)?;
+                for v in [off, len, mover::queue::xy(dx as u8, dy as u8), da] {
+                    word(&mut rx_pieces, v);
+                }
+                nrx += 1;
+            }
+            let (sig, sig_addr) = signal_words(p.signal, self.niu)?;
+            if matches!(p.signal, Signal::PartnerReady | Signal::Ethernet(_)) {
+                return Err(LinkError::Invalid(
+                    "a ring page signals a Tensix credit word or nothing",
+                ));
+            }
+            for v in [first, nrx - first, p.len, sig, sig_addr, 0, 0, 0] {
+                word(&mut rx_entries, v);
+            }
+        }
+        if ntx > r::MAX_PIECES || nrx > r::MAX_PIECES {
+            return Err(LinkError::Invalid("more pieces than ring::MAX_PIECES"));
+        }
+        let (fx, faddr) = match freed {
+            None => (mover::NO_TILE, 0),
+            Some((c, addr)) => {
+                check_credit_word(c, addr)?;
+                (mover::queue::xy(c.x(), c.y()), addr)
+            }
+        };
+        let (bx, by, baddr) = match doorbell {
+            Doorbell::Ready => (mover::NO_TILE, 0, 0),
+            Doorbell::Tensix(c, addr) => {
+                check_credit_word(c, addr)?;
+                (c.x() as u32, c.y() as u32, addr)
+            }
+        };
+        // Idle: everything filled is sent and written out.
+        let (ct, cr) = (tx.coord(), rx.coord());
+        let sent = ds.read32(ws, ct, r::TX_SENT)?;
+        let filled = ds.read32(ws, ct, r::TX_FILLED)?;
+        let done = dr.read32(wr, cr, r::RX_DONE)?;
+        let acked = ds.read32(ws, ct, r::TX_ACKED)?;
+        if filled != sent || done != sent || acked != sent {
+            return Err(LinkError::Invalid(
+                "the ring is not idle: reload only when it is",
+            ));
+        }
+        if ds.read32(ws, ct, r::TX_LEN)? != 0 {
+            // The ring's own doorbell is `ring::READY`, not the queue's.
+            let old = if ds.read32(ws, ct, mover::queue::DOORBELL_X)? == mover::NO_TILE {
+                ds.read32(ws, ct, r::READY)?
+            } else {
+                self.doorbell_value(ds, ws, ct)?
+            };
+            if (old.wrapping_sub(sent) as i32) > 0 {
+                return Err(LinkError::Invalid(
+                    "the ring's doorbell is ahead of what it sent",
+                ));
+            }
+        }
+        // The receiver first, so no record finds it without its entries.
+        dr.write32(wr, cr, r::RX_LEN, 0)?;
+        let _ = dr.read32(wr, cr, r::RX_LEN)?;
+        dr.eth_write_fenced(wr, rx, r::RX_ENTRIES, &rx_entries)?;
+        if !rx_pieces.is_empty() {
+            dr.eth_write_fenced(wr, rx, r::RX_PIECES, &rx_pieces)?;
+        }
+        dr.write32(wr, cr, r::RX_BASE, sent)?;
+        let _ = dr.read32(wr, cr, r::RX_BASE)?;
+        dr.write32(wr, cr, r::RX_LEN, pages.len() as u32)?;
+        let _ = dr.read32(wr, cr, r::RX_LEN)?;
+        ds.write32(ws, ct, r::TX_LEN, 0)?;
+        let _ = ds.read32(ws, ct, r::TX_LEN)?;
+        ds.eth_write_fenced(ws, tx, r::TX_ENTRIES, &tx_entries)?;
+        if !tx_pieces.is_empty() {
+            ds.eth_write_fenced(ws, tx, r::TX_PIECES, &tx_pieces)?;
+        }
+        for (addr, v) in [
+            (mover::queue::DOORBELL_X, bx),
+            (mover::queue::DOORBELL_Y, by),
+            (mover::queue::DOORBELL_ADDR, baddr),
+            (r::TX_FREED_XY, fx),
+            (r::TX_FREED_ADDR, faddr),
+            (r::TX_BASE, sent),
+        ] {
+            ds.write32(ws, ct, addr, v)?;
+        }
+        let _ = ds.read32(ws, ct, r::TX_BASE)?;
+        ds.write32(ws, ct, r::TX_LEN, pages.len() as u32)?;
+        let _ = ds.read32(ws, ct, r::TX_LEN)?;
+        Ok(sent)
+    }
+
+    /// Set the sending end's ring doorbell ([`mover::ring::READY`]) to `count`
+    /// ([`Doorbell::Ready`]): pages before `count` may go.
+    pub fn ring_ready<T: Transport>(
+        &self,
+        d: &mut Device<T>,
+        w: &Window,
+        dir: Dir,
+        count: u32,
+    ) -> Result<()> {
+        let c = self.end(dir).0.coord();
+        d.write32(w, c, mover::ring::READY, count)?;
+        Ok(())
+    }
+
+    /// Wait until `dir`'s receiver has written out `pages` pages (its
+    /// `RX_DONE`, modulo 2^32) and the sender has their acknowledgement (the
+    /// ring settled: its slots free, a reload allowed), reporting a mover
+    /// error at either end, and [`LinkError::RingStalled`] with both ends'
+    /// counts past the deadline.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wait_ring<T: Transport, U: Transport>(
+        &self,
+        ds: &mut Device<T>,
+        ws: &Window,
+        dr: &mut Device<U>,
+        wr: &Window,
+        dir: Dir,
+        pages: u32,
+    ) -> Result<()> {
+        let (tx, _) = self.end(dir);
+        let rx = match dir {
+            Dir::AToB => self.link.b,
+            Dir::BToA => self.link.a,
+        };
+        let started = Instant::now();
+        let simulated = ds.transport().is_simulated();
+        let mut ticks = 0u64;
+        loop {
+            let r = Self::ring_state(dr, wr, rx)?;
+            let s = Self::ring_state(ds, ws, tx)?;
+            let at = |v: u32| (v.wrapping_sub(pages) as i32) >= 0;
+            if at(r.done) && at(s.acked) {
+                return Ok(());
+            }
+            for code in [s.error, r.error] {
+                if code != 0 {
+                    return Err(LinkError::Mover { code });
+                }
+            }
+            let expired = if simulated {
+                ticks > 2_000_000
+            } else {
+                started.elapsed() > self.deadline
+            };
+            if expired {
+                return Err(LinkError::RingStalled {
+                    want: pages,
+                    sender: s,
+                    receiver: r,
+                });
+            }
+            ds.tick(CYCLES_PER_POLL / 2);
+            dr.tick(CYCLES_PER_POLL / 2);
+            ticks += CYCLES_PER_POLL as u64;
+        }
+    }
+
+    /// `end`'s ring counts ([`RingState`]). Reads only.
+    pub fn ring_state<T: Transport>(
+        d: &mut Device<T>,
+        w: &Window,
+        end: EthTile,
+    ) -> Result<RingState> {
+        use mover::ring as r;
+        let c = end.coord();
+        let mut q = |addr: u64| d.read32(w, c, addr);
+        Ok(RingState {
+            error: q(mover::ERROR)?,
+            ready: q(r::READY)?,
+            filled: q(r::TX_FILLED)?,
+            sent: q(r::TX_SENT)?,
+            acked: q(r::TX_ACKED)?,
+            seen: q(r::RX_SEEN)?,
+            done: q(r::RX_DONE)?,
+            phase: q(mover::queue::PHASE)?,
+        })
     }
 
     fn end(&self, dir: Dir) -> (EthTile, usize) {

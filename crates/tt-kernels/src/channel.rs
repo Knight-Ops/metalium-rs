@@ -248,6 +248,32 @@ impl std::error::Error for ChannelError {}
 const MAX_REQUEST: u32 = tt_isa::noc::niu::MAX_REQUEST_BYTES;
 
 impl Ring {
+    /// A ring whose consumer is an Ethernet tile's E1 (`tt_isa::eth::mover::ring`,
+    /// `docs/proposals/zero-copy.md` Z1): `producer`'s NC writes page `k` into the tile's TX slot
+    /// `k % depth` (at its translated coordinate, on NoC #1: `DataMover::set_eth_writes`) and
+    /// credits its doorbell, `ring::READY`; E1 sends the slot over the link and, once the far end
+    /// has written it out, credits `freed` on the producer by one. The same protocol as any
+    /// [`Slots::L1`] ring, so [`Ring::send`] and [`Ring::check_send`] serve it unchanged. `None`
+    /// for a tile with no translated coordinate.
+    pub fn eth(
+        producer: (u8, u8),
+        tile: tt_isa::eth::EthTile,
+        geometry: crate::link::RingGeometry,
+        freed: u32,
+    ) -> Option<Ring> {
+        Some(Ring {
+            producer,
+            consumers: vec![tile.translated()?],
+            depth: geometry.depth as u16,
+            page_bytes: geometry.slot_bytes,
+            slots: Slots::L1 {
+                base: tt_isa::eth::mover::ring::TX_SLOTS as u32,
+            },
+            received: tt_isa::eth::mover::ring::READY as u32,
+            freed,
+        })
+    }
+
     fn validate(&self) -> Result<(), ChannelError> {
         let invalid = |why: &str| Err(ChannelError::Invalid(why.into()));
         if self.consumers.is_empty() || self.depth == 0 || self.depth > MAX_DEPTH {
