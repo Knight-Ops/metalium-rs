@@ -219,6 +219,23 @@ trace I/O in `tensor_traffic` would change what one-card traced gates assert: le
    --release -p tt-mnist --features burn-tt/profile -- --data-parallel 0,1 --steps 100` (a profiled
    build's steps are slower; not a timing).
 
+**Metered on the cards (2026-11-29, owner's runs; means a replayed step, per rank, ms):**
+
+| Run | Step | Backward write / replay / read | Host staging | Update write / replay | Trace I/O a step (both cards) |
+|---|---|---|---|---|---|
+| MNIST 784-512-256-10 | 3.38 (37,883 images/s) | 0.05 / 1.04 / **0.77** | 0.002 | **0.54** / 0.61 | 4.29 MB read, 4.69 written |
+| MNIST `--hidden 128` | 2.10 (60,938 images/s) | - / 0.92 / 0.20 | - | 0.10 / 0.47 | 0.81 / 1.22 MB |
+| Transformer | 4.76 | - / 3.41 / 0.34 | - | 0.17 / 0.50 | 0.33 / 0.34 MB |
+
+One card alone (`silicon_bench_host_dma::session_transfers`, card 0, run `1795962943`, the host-tilize
+path): 64x784 4.6 GB/s both ways; 1024x1024 8.0 up / 5.5 down; 8192x1024 9.6 / 6.7 (the card-tilize path
+~1.1-1.3). So MNIST's gradients move at **~2.8 GB/s down and ~4.3 up a card with both cards at once**
+(2.14 MB in 0.77 and 0.54 ms) against 5.5-8 GB/s for one card alone: the two cards' transfers contend for
+the host, as inferred. The transformer's 0.17 MB a card take 0.34 ms to read back: 19 transfers, ~18 us
+each, per-transfer cost rather than bytes. The update replay (0.47-0.61 ms) is its start, its syncs, the
+fold (2 ops a gradient) and SGD; the second replay a step is ~0.6 ms that one trace a card would fold into
+the first. The host's own staging is nothing (0.002 ms, the gradients moved, not copied).
+
 **What would cut it, once metered** (not built): exchange the gradients as their stored tiles (both cards
 lay a buffer out alike, so no detilize on the way down nor tilize on the way up); one flat bucket a step
 instead of a transfer a tensor; one trace a card once the Ethernet primitive can wait inside a trace; and

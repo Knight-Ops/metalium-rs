@@ -513,6 +513,14 @@ downloaded, written to the other card, folded there (`burn_tt::distributed`), as
   the trace I/O bytes), which the next run on the cards splits it by.
 - **Not in `tensor_traffic`:** a trace's input writes and output reads, so the DP runs' "MB down" omit the
   all-reduce (also true of one-card traced training's batch and loss).
+- **Metered** (the breakdown `tt-mnist` prints; owner's runs): MNIST 3.38 ms a step this run (37,883 images/s);
+  per rank backward write 0.05, replay 1.04, read **0.77**; update write **0.54**, replay 0.61; host staging
+  0.002; 4.29 MB read and 4.69 MB written a step. `--hidden 128`: 2.10 ms (60,938 images/s), read 0.20, write
+  0.10, update replay 0.47. The transformer 4.76: backward replay 3.41, read 0.34, update write 0.17, replay
+  0.50. One card alone at these sizes (`silicon_bench_host_dma::session_transfers`, `1795962943`, host-tilize
+  path): 64x784 4.6 GB/s both ways, 4 MB 8.0 up / 5.5 down, 32 MB 9.6 / 6.7. **The gradients move at ~2.8 GB/s
+  down and ~4.3 up a card with both cards at once**: the two cards contend for the host. Next: the all-reduce
+  over the cards' Ethernet (`tt_kernels::mesh`), plan "Stage 2".
 
 ## B's read table read in place: the merge's 0.4 ms back (2026-11-28, card 1)
 
