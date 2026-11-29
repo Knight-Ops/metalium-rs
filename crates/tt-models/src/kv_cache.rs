@@ -15,6 +15,11 @@
 //! head_dim]`. [`FixedWrite::write`] and [`FixedWrite::attended`] take and give the head-major
 //! form either way, so a decoder does not depend on the layout.
 //!
+//! On a tensor-parallel device (`burn_tt::tp`) a position-major cache is placed by heads when it
+//! is made (`burn_tt::tp::place_heads`): each card holds its key/value heads' columns only, half
+//! the cache a card, and the cache's writes and attention run on each card's heads. A model's
+//! projections are dealt alike (`Llama::place_split`). On one card nothing changes.
+//!
 //! A step's position (or a chunk's start) is a tensor. A step's keys and values are written at
 //! the rows that tensor names (`scatter_nd` with `Assign`: one row a head, not the whole cache),
 //! and a chunk's `c` at the `c` rows from its start the same way, so neither costs the cache's
@@ -177,10 +182,20 @@ impl<B: Backend> FixedCache<B> {
         let blocks = (batch > 1).then(|| {
             Tensor::arange(0..layout.blocks(batch) as i64, device).mul_scalar(max_len as i64)
         });
+        let state: Vec<Tensor<B, 4>> = (0..2 * layers)
+            .map(|_| Tensor::zeros(shape, (device, dtype)))
+            .collect();
+        // On a tensor-parallel device each card holds its key/value heads' columns only: half the
+        // cache a card (`burn_tt::tp::place_heads`; nothing on one card or another backend). A
+        // head-major cache's heads are rows, not columns: it stays whole.
+        if let CacheLayout::PositionMajor { head_dim, .. } = layout {
+            for t in &state {
+                burn_tt::tp::place_heads(t, head_dim)
+                    .unwrap_or_else(|e| panic!("the KV cache placed by heads: {e}"));
+            }
+        }
         Self {
-            state: (0..2 * layers)
-                .map(|_| Tensor::zeros(shape, (device, dtype)))
-                .collect(),
+            state,
             max_len,
             layout,
             positions: Tensor::arange(0..max_len as i64, device),

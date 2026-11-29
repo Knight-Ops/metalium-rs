@@ -6007,6 +6007,24 @@ pub fn rope_blocks(
     units: usize,
     out: Elem,
 ) -> Result<Work> {
+    rope_blocks_into(alloc, x, cos, sin, head, units, out, None)
+}
+
+/// [`rope_blocks`] with its result written into `into` where given (a tensor the caller holds or
+/// a column view of one, `DramTensor::cols_view`), of `x`'s block's dims and the element `out`:
+/// tensor parallelism's RoPE on each card's heads into its columns of a whole-width tensor
+/// (`docs/plans/tensor-parallelism.md` T4 v2). The work's `out` then owns none of `into`'s slots.
+#[allow(clippy::too_many_arguments)]
+pub fn rope_blocks_into(
+    alloc: &mut DramAlloc,
+    x: BlockOperand<'_>,
+    cos: BlockOperand<'_>,
+    sin: BlockOperand<'_>,
+    head: usize,
+    units: usize,
+    out: Elem,
+    into: Option<&DramTensor>,
+) -> Result<Work> {
     use crate::sfpu::kernel::{self as sk, Formats, Operands};
     use crate::sfpu::ops::{code_for_rows, code_for_rows_as, kind_sfpu, Broadcast};
     let last = match out {
@@ -6055,7 +6073,19 @@ pub fn rope_blocks(
     .ok_or_else(|| TensorError::Shape("no MUL_ADD program".into()))?;
     // A run's slots: `x`, `cos`, `rotate(x)`, `sin`, the product and the result.
     let group = (((crate::l1::arena().len() / TILE_SLOT) as usize) / 6).min(64);
-    let out = DramTensor::alloc_elem(alloc, rows, cols, result_elem(kind_sfpu::MUL_ADD, last))?;
+    let elem = result_elem(kind_sfpu::MUL_ADD, last);
+    let out = match into {
+        Some(t) => {
+            if [t.rows, t.cols] != [rows, cols] || t.elem != elem {
+                return Err(TensorError::Shape(format!(
+                    "RoPE's [{rows}, {cols}] {elem:?} result into a [{}, {}] {:?} tensor",
+                    t.rows, t.cols, t.elem
+                )));
+            }
+            t.alias()
+        }
+        None => DramTensor::alloc_elem(alloc, rows, cols, elem)?,
+    };
     let ro = out.tensor_ref();
     let mut jobs = Vec::new();
     for run in runs(rt * ct, units, group) {
@@ -7483,11 +7513,39 @@ pub fn copy_blocks(
     alloc: &mut DramAlloc,
     t: &DramTensor,
     moves: &[BlockMove],
-    [rows, cols]: [usize; 2],
+    dims: [usize; 2],
     units: usize,
 ) -> Result<Work> {
+    copy_blocks_with(alloc, t, moves, dims, units, None, false)
+}
+
+/// [`copy_blocks`] into `into` where given (a tensor the caller holds or a column view of one, of
+/// `dims` and `t`'s type), and with `partial`, blocks that need not cover the output: the tiles
+/// no block names are left as they are (unwritten in a new tensor). Tensor parallelism's copy of
+/// each card's blocks of a tensor whose cards hold different parts of it
+/// (`docs/plans/tensor-parallelism.md` T4 v2). No tile is written twice either way.
+pub fn copy_blocks_with(
+    alloc: &mut DramAlloc,
+    t: &DramTensor,
+    moves: &[BlockMove],
+    [rows, cols]: [usize; 2],
+    units: usize,
+    into: Option<&DramTensor>,
+    partial: bool,
+) -> Result<Work> {
     let group = arena_group(128);
-    let out = DramTensor::alloc_elem(alloc, rows, cols, t.elem)?;
+    let out = match into {
+        Some(x) => {
+            if [x.rows, x.cols] != [rows, cols] || x.elem != t.elem {
+                return Err(TensorError::Shape(format!(
+                    "a block copy's [{rows}, {cols}] {:?} result into a [{}, {}] {:?} tensor",
+                    t.elem, x.rows, x.cols, x.elem
+                )));
+            }
+            x.alias()
+        }
+        None => DramTensor::alloc_elem(alloc, rows, cols, t.elem)?,
+    };
     let checked = (|| {
         let [ort, oct] = out.grid();
         let mut covered = vec![false; ort * oct];
@@ -7512,7 +7570,7 @@ pub fn copy_blocks(
             }
             refs.push((rs, ro, m.extent, m.transposed));
         }
-        if let Some(n) = covered.iter().position(|c| !c) {
+        if let Some(n) = covered.iter().position(|c| !c).filter(|_| !partial) {
             return Err(TensorError::Shape(format!(
                 "a block copy leaves output tile ({}, {}) unwritten",
                 n / oct,

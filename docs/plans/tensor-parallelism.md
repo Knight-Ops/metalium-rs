@@ -475,7 +475,7 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
      the doubled-half control biting); the withheld gather reported 3.0 s after the park. **Bench pending:** ABBA A /
      V1 / V2 / V2 / V1 / A (`traced_generation_stream_ceiling`, `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`; V1 =
      `TT_TOPOLOGY=tp:0,1 TT_TP_GATHER=at-once`, V2 = `TT_TOPOLOGY=tp:0,1`), predicted ~7.56 / ~6.9 / ~6.0 ms.
-  9. **v2 part 2: attention by head (design 2026-11-29, before building).** Today `qkv`'s split result is gathered
+  9. [x] **v2 part 2: attention by head (design 2026-11-29, before building; built 2026-11-29, below).** Today `qkv`'s split result is gathered
      whole when RoPE reads it: F32 `[1, 6144]`, 96 tiles a card (384 KiB) a layer. By head, nothing of `qkv` is
      gathered: RoPE, the cast of `v`, the cache's writes and attention run on each card's heads, and the first gather
      is attention's context as `o`'s `A`, F32 `[1, 2048]`, 32 tiles a card (128 KiB).
@@ -501,6 +501,55 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
        product on both cards with every item, an item whose block is the other card's pointed at a block of its own
        part (its rows garbage): a result valid in each card's items' rows, never gathered; the context's copy
        makes it a column split again. Any other reader of the cache or of such a result is refused by name.
+     - **Built (2026-11-29), ttsim-gated, silicon unrun.** *Placement:* `Engine::place_split(id, dim,
+       &[(width, unit)])` (a unit whole tile columns, a multiple of 32, a segment a whole number of them;
+       the rest refused by name: `tp::check_units`; `tp::deal_units`), `burn_tt::tp::place_split` keeps
+       units of 32, `place_split_units` for loaders; `Llama::place_split` deals `q` by `groups head_dim`
+       and `k`/`v` by `head_dim` (tile columns where `head_dim` is not whole tiles). `Engine::place_heads`
+       / `burn_tt::tp::place_heads(tensor, head_dim)`, called by `FixedCache::zeros_batched_in` for a
+       position-major cache (model-generic; nothing on one card, under `at-once`, or for a single head):
+       each card a narrow `[positions, its heads' columns]` tensor (`TpEngine::probe_parts`). *Split
+       forms* (each `None`, so gathered first, where not split alike): RoPE (`Session::rope_into`,
+       `tensor::rope_blocks_into`), the cast of a block (`Session::cast_block_into`, `v` to a BF16
+       cache), a block copy of a split result or of rows a card (`Session::copy_blocks_partial`,
+       `tensor::copy_blocks_with`: moves cut where the cards' columns meet; a decode step's `v`
+       copied out of `qkv` eagerly, the chunk's context), the cache's writes (`scatter_rows_into`,
+       and the copying `scatter_rows` as a copy of each part then its rows; the values replicated or
+       split with each card's part's columns its own, else gathered first), decode attention
+       (`Session::attention_rows_into`, `attention::attention_rows_into`: each card the items whose
+       keys and values are in its parts, rebased; the context `Pending`, its columns the union of
+       its items' outputs; more than 32 output rows, sinks, an item straddling or split between the
+       cards, and two cards' output columns meeting refused by name), a prompt chunk's batched
+       products over the cache (every item on both cards, the other card's re-pointed at the
+       part's first columns; `Placed::Rows`, a card's own items' rows valid, never gathered),
+       `softmax_rows` over rows a card (row by row on each card), and the context's copy out of
+       them (a column split again). `copy_into` between caches placed alike (a capture's
+       write-back, `SharedStateTraces::write_state`). Refused by name: any other reader of the
+       cache (download, element-wise, reduction, `slice_rows`, so `write_state_block`'s tile-row
+       path and batched generation's) or of rows a card (`repack` too: a chunk not whole tiles).
+       `at-once` places no cache by heads and runs no split form.
+       *Gates* (`step292`, ttsim dual chip, 13 of 13): `decode_attention_by_head_is_one_cards_bit_for_bit`
+       (8 heads/8 KV, 8/4 (GQA), 6/3 (odd KV count) of 64, a position-major cache of 64: three eager
+       steps and a trace's capture plus three replays with new inputs, every output bit for bit the
+       same layer replicated; one exchange a step, the context; each card's cache part its heads'
+       columns); `a_prompt_chunks_attention_by_head_is_one_cards_bit_for_bit` (a 32-token chunk's
+       composed attention then two decode steps, the three shapes; one gather a chunk, two with GQA,
+       where `q` copied a head a block of 32 rows is more than one tile row and is gathered first);
+       `rope_by_heads_stays_split` (1 and 32 rows, bit for bit one card's and the host's on integers,
+       no exchange; heads that straddle the cards' columns gathered first);
+       `a_bf16_cache_by_heads_is_one_cards_bit_for_bit` (BF16 rows written in place and copying,
+       attention over them); `at_once_keeps_every_split_form_off`; `a_cache_by_heads_is_read_by_its_ops_alone`
+       (download, element-wise, reduction, row slice of the cache and an element-wise op and a
+       download of a chunk's rows refused by name; a head of 48 refused; a decode step after).
+       **Negative control:** `tp::probe_heads_at_part_start` (every card's heads rebased to its part's
+       first column) fails the decode and chunk gates. Unit test `tp::tests::segments_are_dealt_whole_units_first`.
+       step291 15 of 15, step299 4 of 4.
+     - **Open:** silicon: `silicon_tp_decode` (now with the cache by heads, BF16 RoPE and cast by heads,
+       which ttsim cannot pack) and `silicon_tp_gather` on cards 0 and 1; then the ABBA against part 1
+       (kill above). The chunk's GQA query copy (more than one tile row) gathers `q` (prefill only);
+       a split form into rows a card would remove it. Decode attention that does not fit one op (the
+       composition over a long cache, its context a `repack`) and batched generation's
+       `write_state_block` are refused by name with a cache by heads. No performance claim yet.
   10. **The meter of E1's small-request rate (built 2026-11-29, silicon pending):**
      `silicon_bench_eth_hop::ping_pong_pieces`, a one-link ping-pong of 32, 128 and 256 strided pieces of 32 and 64
      bytes (a decode row's face rows in BF16 and F32; one vectored entry each way) against one transfer of the same

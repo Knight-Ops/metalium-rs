@@ -19,8 +19,18 @@
 //!   held back by a long product, card 1's next gather lands in the slots card 0's consumer has
 //!   yet to read, and the consumer's result is wrong.
 //!
+//! * attention by head (T4 v2 part 2): a layer whose `qkv` is dealt by heads and whose KV cache
+//!   is placed by heads (`place_heads`, half its columns a card) runs RoPE, the cache's writes
+//!   and decode attention on each card's heads, eager and traced, multi-head, grouped-query and
+//!   an odd count of key/value heads, every output bit for bit one card's, gathering only the
+//!   context; a prompt chunk's composed attention over it likewise; RoPE by heads is the host's
+//!   too (integers). **Negative controls:** every card's heads rebased to its part's start
+//!   (`tp::probe_heads_at_part_start`) fails the decode and chunk gates; the cache read by any
+//!   other op, a chunk's rows a card read by any other op, and a head not whole tiles are refused
+//!   by name. v1 (`at-once`) keeps every split form off.
+//!
 //! The performance contract's BF16 results cannot run here (ttsim packs no BF16): its gate is
-//! silicon's (`silicon_tp_decode`).
+//! silicon's (`silicon_tp_decode`). A BF16 cache by heads is gated here with BF16 rows uploaded.
 
 #![cfg(not(feature = "silicon"))]
 
@@ -78,6 +88,11 @@ fn with_engine(tiles: usize, reserve: usize, f: impl FnOnce(&mut E<'_>)) {
     }
 }
 
+/// Segments dealt by tile columns.
+fn tiles(widths: &[usize]) -> Vec<(usize, usize)> {
+    widths.iter().map(|&w| (w, 32)).collect()
+}
+
 fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
@@ -87,7 +102,7 @@ fn weight(e: &mut E<'_>, w: &[f32], k: usize, segments: &[usize]) -> (BufferId, 
     let n: usize = segments.iter().sum();
     let rep = e.upload(w, k, n).unwrap();
     let split = e.upload(w, k, n).unwrap();
-    e.place_split(split, 1, segments).unwrap();
+    e.place_split(split, 1, &tiles(segments)).unwrap();
     (rep, split)
 }
 
@@ -352,7 +367,7 @@ fn a_split_weight_is_read_by_a_product_alone() {
     with_engine(4, 16, |e| {
         let (k, n) = (64, 128);
         let w = e.upload(&fractions(20, k * n), k, n).unwrap();
-        e.place_split(w, 1, &[n]).unwrap();
+        e.place_split(w, 1, &[(n, 32)]).unwrap();
         let named = |r: Result<(BufferId, [usize; 2]), burn_tt::TtError>, what: &str| {
             let err = r.err().unwrap_or_else(|| panic!("{what}: not refused"));
             assert!(
@@ -366,13 +381,16 @@ fn a_split_weight_is_read_by_a_product_alone() {
         );
         named(e.sum_rows(w), "a reduction");
         assert!(e.download(w).is_err(), "a download");
-        assert!(e.place_split(w, 1, &[n]).is_err(), "a second split");
+        assert!(e.place_split(w, 1, &[(n, 32)]).is_err(), "a second split");
         let other = e.upload(&fractions(21, k * n), k, n).unwrap();
         assert!(
-            e.place_split(other, 1, &[64, 32]).is_err(),
+            e.place_split(other, 1, &[(64, 32), (32, 32)]).is_err(),
             "segments short of the columns"
         );
-        assert!(e.place_split(other, 0, &[k]).is_err(), "along the rows");
+        assert!(
+            e.place_split(other, 0, &[(k, 32)]).is_err(),
+            "along the rows"
+        );
         let x = e.upload(&fractions(22, k), 1, k).unwrap();
         named(e.matmul_dram(w, false, x, false), "a split `A`");
         assert!(
@@ -383,7 +401,7 @@ fn a_split_weight_is_read_by_a_product_alone() {
         assert!(e.matmul_dram(tall, false, w, false).is_err(), "33 rows");
         // A gather wider than the reserve's step (16 tiles) grows it.
         let wide = e.upload(&fractions(24, k * 1024), k, 1024).unwrap();
-        e.place_split(wide, 1, &[1024]).unwrap();
+        e.place_split(wide, 1, &[(1024, 32)]).unwrap();
         let (g, dims) = e.matmul_dram(x, false, wide, false).unwrap();
         assert_eq!(dims, [1, 1024]);
         e.download(g).unwrap();
@@ -401,7 +419,7 @@ fn traced_split_products_replay_as_fresh_runs() {
         let mut split = Vec::new();
         for w in &ws {
             let id = e.upload(w, k, n).unwrap();
-            e.place_split(id, 1, &[512, 512]).unwrap();
+            e.place_split(id, 1, &[(512, 32), (512, 32)]).unwrap();
             split.push(id);
         }
         let x = e.upload(&integers(32, k), 1, k).unwrap();
@@ -449,7 +467,7 @@ fn traced_split_products_replay_as_fresh_runs() {
 fn consumer_reads_intact(e: &mut E<'_>) -> bool {
     let (k, n) = (1024, 512);
     let w = e.upload(&integers(50, k * n), k, n).unwrap();
-    e.place_split(w, 1, &[n]).unwrap();
+    e.place_split(w, 1, &[(n, 32)]).unwrap();
     let (a1, a2) = (integers(51, k), integers(52, k));
     let x1 = e.upload(&a1, 1, k).unwrap();
     let x2 = e.upload(&a2, 1, k).unwrap();
@@ -507,4 +525,788 @@ fn a_freed_destination_waits_two_exchanges() {
         control.is_err(),
         "a destination reused at once was read intact: the staging does not race"
     );
+}
+
+// ---- v2 part 2: attention by head (`docs/plans/tensor-parallelism.md` T4 item 9) ----
+
+use burn_tt::BlockArg;
+use tt_kernels::attention::{Item, Placement};
+use tt_kernels::tensor::{Block, BlockMove, Elem};
+
+/// A Llama-like attention layer's shapes: `heads` query heads of `hd`, `kv` key/value heads
+/// (`heads / kv` query heads a group), over a position-major cache of `len` positions.
+#[derive(Clone, Copy, Debug)]
+struct Attn {
+    hidden: usize,
+    heads: usize,
+    kv: usize,
+    hd: usize,
+    len: usize,
+}
+
+impl Attn {
+    fn groups(&self) -> usize {
+        self.heads / self.kv
+    }
+    fn qw(&self) -> usize {
+        self.heads * self.hd
+    }
+    fn kvw(&self) -> usize {
+        self.kv * self.hd
+    }
+    fn width(&self) -> usize {
+        self.qw() + 2 * self.kvw()
+    }
+}
+
+/// The layer's weights: `qkv` and `o`, replicated (one card's) or dealt by heads.
+#[derive(Clone, Copy)]
+struct Layer {
+    qkv: BufferId,
+    o: BufferId,
+    cache: [BufferId; 2],
+}
+
+/// The layer uploaded, replicated (`split` false: every op whole on both cards, one card's
+/// chain) or placed by heads: `qkv` by `(q, groups hd)`, `(k, hd)`, `(v, hd)`, `o` by tile
+/// columns, the cache by heads (`place_heads`).
+fn layer(e: &mut E<'_>, a: Attn, split: bool) -> Layer {
+    let wq = fractions(60, a.hidden * a.width());
+    let wo = fractions(61, a.qw() * a.hidden);
+    let qkv = e.upload(&wq, a.hidden, a.width()).unwrap();
+    let o = e.upload(&wo, a.qw(), a.hidden).unwrap();
+    let zeros = vec![0.0f32; a.len * a.kvw()];
+    let cache = [0, 1].map(|_| e.upload(&zeros, a.len, a.kvw()).unwrap());
+    if split {
+        let g = a.groups() * a.hd;
+        e.place_split(qkv, 1, &[(a.qw(), g), (a.kvw(), a.hd), (a.kvw(), a.hd)])
+            .unwrap();
+        e.place_split(o, 1, &[(a.hidden, 32)]).unwrap();
+        for c in cache {
+            e.place_heads(c, a.hd).unwrap();
+        }
+    }
+    Layer { qkv, o, cache }
+}
+
+fn whole(id: BufferId, dims: [usize; 2]) -> BlockArg {
+    BlockArg {
+        id,
+        at: [0, 0],
+        dims,
+    }
+}
+
+/// One step's inputs: `x` `[t, hidden]`, the rows written (`[t, 1]` I32), the mask (`[t, len]`
+/// Bool: a position later than the row's own), and the rotary tables of `q` and `k` (`[t, width]`
+/// each, a head's table row repeated over the heads, as burn-tt lays them).
+struct Inputs {
+    x: BufferId,
+    rows: BufferId,
+    mask: BufferId,
+    tables: [BufferId; 4],
+}
+
+fn inputs_data(a: Attn, t: usize, start: usize, seed: u64) -> Vec<(Vec<u32>, [usize; 2])> {
+    let x = fractions(seed, t * a.hidden);
+    let rows: Vec<u32> = (0..t).map(|i| (start + i) as u32).collect();
+    let mask: Vec<u32> = (0..t)
+        .flat_map(|i| (0..a.len).map(move |p| u32::from(p > start + i)))
+        .collect();
+    // A table row a position: `cos` and `sin` of made-up frequencies, `sin`'s first half negated.
+    let table = |w: usize, sin: bool| -> Vec<u32> {
+        (0..t)
+            .flat_map(|i| {
+                (0..w).map(move |j| {
+                    let d = j % a.hd;
+                    let f = ((start + i) as f32 + 1.0) / (1.0 + (d % (a.hd / 2)) as f32);
+                    let v = match sin {
+                        false => f.cos(),
+                        true if d < a.hd / 2 => -f.sin(),
+                        true => f.sin(),
+                    };
+                    v.to_bits()
+                })
+            })
+            .collect()
+    };
+    vec![
+        (bits(&x), [t, a.hidden]),
+        (rows, [t, 1]),
+        (mask, [t, a.len]),
+        (table(a.qw(), false), [t, a.qw()]),
+        (table(a.qw(), true), [t, a.qw()]),
+        (table(a.kvw(), false), [t, a.kvw()]),
+        (table(a.kvw(), true), [t, a.kvw()]),
+    ]
+}
+
+fn upload_inputs(e: &mut E<'_>, a: Attn, t: usize, start: usize, seed: u64) -> Inputs {
+    let d = inputs_data(a, t, start, seed);
+    let elems = [
+        Elem::F32,
+        Elem::I32,
+        Elem::Bool,
+        Elem::F32,
+        Elem::F32,
+        Elem::F32,
+        Elem::F32,
+    ];
+    let ids: Vec<BufferId> = d
+        .iter()
+        .zip(elems)
+        .map(|((v, [r, c]), el)| e.upload_bits(v, *r, *c, el).unwrap())
+        .collect();
+    Inputs {
+        x: ids[0],
+        rows: ids[1],
+        mask: ids[2],
+        tables: [ids[3], ids[4], ids[5], ids[6]],
+    }
+}
+
+fn free_inputs(e: &mut E<'_>, i: &Inputs) {
+    for b in [i.x, i.rows, i.mask].into_iter().chain(i.tables) {
+        e.free(b);
+    }
+}
+
+/// A decode step of the layer as burn-tt's Llama issues it (`Layer::forward` over a
+/// position-major `FixedCache`): `qkv`; RoPE of `q` and of `k`; the cache's writes, of `k`'s
+/// RoPE and of `v`'s columns of `qkv`, in place (`in_place`: a traced step's state) or into new
+/// caches (eager, `v` first copied out of the row as a view is); one-op attention
+/// (`attention_rows`, each key/value head's query rows folded, the context where the queries
+/// lay); `o`. Returns `o`'s result.
+fn decode(e: &mut E<'_>, a: Attn, l: &mut Layer, i: &Inputs, in_place: bool) -> BufferId {
+    let (qw, kvw, hd, g) = (a.qw(), a.kvw(), a.hd, a.groups());
+    let (y, _) = e.matmul_dram(i.x, false, l.qkv, false).unwrap();
+    let block = |at: usize, w: usize| BlockArg {
+        id: y,
+        at: [0, at],
+        dims: [1, w],
+    };
+    let [cq, sq, ck, sk] = i.tables;
+    let (q, _) = e
+        .rope_blocks(
+            block(0, qw),
+            whole(cq, [1, qw]),
+            whole(sq, [1, qw]),
+            hd,
+            false,
+        )
+        .unwrap();
+    let (k, _) = e
+        .rope_blocks(
+            block(qw, kvw),
+            whole(ck, [1, kvw]),
+            whole(sk, [1, kvw]),
+            hd,
+            false,
+        )
+        .unwrap();
+    if in_place {
+        e.scatter_rows_into(l.cache[0], i.rows, whole(k, [1, kvw]), true)
+            .unwrap();
+        e.scatter_rows_into(l.cache[1], i.rows, block(qw + kvw, kvw), true)
+            .unwrap();
+    } else {
+        let mv = BlockMove {
+            from: [0, qw + kvw],
+            to: [0, 0],
+            extent: [1, kvw],
+            transposed: false,
+        };
+        let (v, _) = e.copy_blocks(y, &[mv], [1, kvw]).unwrap();
+        let (nk, _) = e.scatter_rows(l.cache[0], i.rows, k, true).unwrap();
+        let (nv, _) = e.scatter_rows(l.cache[1], i.rows, v, true).unwrap();
+        for b in [l.cache[0], l.cache[1], v] {
+            e.free(b);
+        }
+        l.cache = [nk, nv];
+    }
+    let items: Vec<Item> = (0..a.kv)
+        .map(|h| Item {
+            q: [0, h * g * hd],
+            k: [0, h * hd],
+            v: [0, h * hd],
+            o: [0, h * g * hd],
+        })
+        .collect();
+    let place = Placement {
+        q_step: [0, hd],
+        o_step: [0, hd],
+        out: [1, qw],
+    };
+    let (ctx, _) = e
+        .attention_rows(
+            [q, l.cache[0], l.cache[1], i.mask],
+            &items,
+            place,
+            [g, hd, a.len, hd],
+            0.125,
+            None,
+        )
+        .unwrap();
+    let (out, _) = e.matmul_dram(ctx, false, l.o, false).unwrap();
+    for b in [y, q, k, ctx] {
+        e.free(b);
+    }
+    out
+}
+
+const SHAPES: [Attn; 3] = [
+    // Multi-head: four key/value heads a card.
+    Attn {
+        hidden: 256,
+        heads: 8,
+        kv: 8,
+        hd: 64,
+        len: 64,
+    },
+    // Grouped-query: two query heads a key/value head.
+    Attn {
+        hidden: 256,
+        heads: 8,
+        kv: 4,
+        hd: 64,
+        len: 64,
+    },
+    // An odd count of key/value heads: two on card 0, one on card 1.
+    Attn {
+        hidden: 256,
+        heads: 6,
+        kv: 3,
+        hd: 64,
+        len: 64,
+    },
+];
+
+/// Decode steps of a layer whose cache is placed by heads, eager then traced (replayed with new
+/// inputs), each output bit for bit one card's (the same layer replicated: every op whole), with
+/// no gather of `qkv`: a step gathers once before `o`'s product (the context) and the cache holds
+/// half its columns a card. Returns whether every step matched (the mutation's control asks).
+fn decode_by_head_matches(e: &mut E<'_>, a: Attn) -> bool {
+    let mut split = layer(e, a, true);
+    let mut one = layer(e, a, false);
+    let what = format!("{a:?}");
+    // The cache's own GDDR: each card its heads' columns, `len` rows.
+    for c in split.cache {
+        let parts = e.probe_parts(c).expect("the cache placed by heads");
+        let first = a.kv.div_ceil(2) * a.hd;
+        assert_eq!(
+            parts[0],
+            [(0, first, [a.len, first])],
+            "{what}: card 0's heads"
+        );
+        assert_eq!(
+            parts[1],
+            [(first, a.kvw() - first, [a.len, a.kvw() - first])],
+            "{what}: card 1's heads"
+        );
+    }
+    let mut same = true;
+    let check = |e: &mut E<'_>, got: BufferId, want: BufferId| {
+        let (g, w) = (e.download(got).unwrap(), e.download(want).unwrap());
+        bits(&g) == bits(&w)
+    };
+    // Eager steps at positions 0..3.
+    for p in 0..3 {
+        let i = upload_inputs(e, a, 1, p, 70 + p as u64);
+        let before = e.exchanges();
+        let got = decode(e, a, &mut split, &i, false);
+        assert_eq!(
+            e.exchanges() - before,
+            1,
+            "{what}: an eager step gathers the context alone (no `qkv`, no cache)"
+        );
+        let want = decode(e, a, &mut one, &i, false);
+        same &= check(e, got, want);
+        for b in [got, want] {
+            e.free(b);
+        }
+        free_inputs(e, &i);
+    }
+    // A traced step: the capture's own run at position 3, then replays at 4..7 with new inputs.
+    let i = upload_inputs(e, a, 1, 3, 73);
+    e.begin_trace().unwrap();
+    let before = e.exchanges();
+    let got = decode(e, a, &mut split, &i, true);
+    assert_eq!(e.exchanges() - before, 1, "{what}: a traced step's gathers");
+    let want = decode(e, a, &mut one, &i, true);
+    let trace = e.end_trace().unwrap();
+    same &= check(e, got, want);
+    for p in 4..7 {
+        let d = inputs_data(a, 1, p, 70 + p as u64);
+        let ids = [
+            i.x,
+            i.rows,
+            i.mask,
+            i.tables[0],
+            i.tables[1],
+            i.tables[2],
+            i.tables[3],
+        ];
+        let inputs: Vec<(BufferId, InputPayload)> = ids
+            .iter()
+            .zip(d)
+            .map(|(&id, (v, _))| (id, InputPayload::Bits(v)))
+            .collect();
+        let run = e
+            .run_generic_trace(
+                trace,
+                &inputs,
+                &[(got, OutputKind::F32), (want, OutputKind::F32)],
+            )
+            .unwrap();
+        let outs: Vec<Vec<u32>> = run
+            .outputs
+            .into_iter()
+            .map(|o| match o {
+                OutputPayload::F32(v) => bits(&v),
+                _ => panic!("F32 outputs"),
+            })
+            .collect();
+        same &= outs[0] == outs[1];
+    }
+    e.release_trace(trace);
+    same
+}
+
+/// Attention by head (T4 v2 part 2), decode: the cache placed by heads, RoPE, the cache's writes
+/// and one-op attention on each card's heads; multi-head, grouped-query and an odd count of
+/// key/value heads; eager and traced; every output bit for bit one card's. **Negative control**
+/// (`tp::probe_heads_at_part_start`, every card's heads rebased to its part's first column):
+/// the outputs differ.
+#[test]
+fn decode_attention_by_head_is_one_cards_bit_for_bit() {
+    for a in SHAPES {
+        with_engine(12, 1024, |e| {
+            assert!(decode_by_head_matches(e, a), "{a:?}: not one card's");
+        });
+    }
+    with_engine(12, 1024, |e| {
+        burn_tt::tp::probe_heads_at_part_start(true);
+        let matched = decode_by_head_matches(e, SHAPES[0]);
+        burn_tt::tp::probe_heads_at_part_start(false);
+        assert!(!matched, "every head read at its part's start went unseen");
+    });
+}
+
+/// A prompt chunk of `t` (32) tokens from position `start` as burn-tt's Llama composes its
+/// attention over a `FixedCache` (a mask a row: no one-op attention): `qkv`; RoPE; the cache's
+/// writes (eager: new caches); `Q K^T` as one batched product over the cache (each key/value
+/// head's query rows: `q`'s own columns for one query head a group, else `q` copied a head a
+/// block first); `softmax_rows` with the chunk's mask; `P V`; the context's copy back to a row a
+/// token (`copy_blocks`); `o`. Returns `o`'s result.
+fn chunk(e: &mut E<'_>, a: Attn, l: &mut Layer, i: &Inputs, t: usize) -> BufferId {
+    let (qw, kvw, hd, g) = (a.qw(), a.kvw(), a.hd, a.groups());
+    let (y, _) = e.matmul_dram(i.x, false, l.qkv, false).unwrap();
+    let block = |at: usize, w: usize| BlockArg {
+        id: y,
+        at: [0, at],
+        dims: [t, w],
+    };
+    let [cq, sq, ck, sk] = i.tables;
+    let (q, _) = e
+        .rope_blocks(
+            block(0, qw),
+            whole(cq, [t, qw]),
+            whole(sq, [t, qw]),
+            hd,
+            false,
+        )
+        .unwrap();
+    let (k, _) = e
+        .rope_blocks(
+            block(qw, kvw),
+            whole(ck, [t, kvw]),
+            whole(sk, [t, kvw]),
+            hd,
+            false,
+        )
+        .unwrap();
+    let mv = BlockMove {
+        from: [0, qw + kvw],
+        to: [0, 0],
+        extent: [t, kvw],
+        transposed: false,
+    };
+    let (v, _) = e.copy_blocks(y, &[mv], [t, kvw]).unwrap();
+    let (nk, _) = e.scatter_rows(l.cache[0], i.rows, k, true).unwrap();
+    let (nv, _) = e.scatter_rows(l.cache[1], i.rows, v, true).unwrap();
+    for b in [l.cache[0], l.cache[1], v] {
+        e.free(b);
+    }
+    l.cache = [nk, nv];
+    let m = g * t;
+    // The queries a key/value head reads: `q`'s columns where one query head a group, else the
+    // query heads copied a head a block of `t` rows.
+    let (qa, qat): (BufferId, Box<dyn Fn(usize) -> [usize; 2]>) = match g {
+        1 => (q, Box::new(move |h| [0, h * hd])),
+        _ => {
+            let moves: Vec<BlockMove> = (0..a.heads)
+                .map(|j| BlockMove {
+                    from: [0, j * hd],
+                    to: [j * t, 0],
+                    extent: [t, hd],
+                    transposed: false,
+                })
+                .collect();
+            let (qs, _) = e.copy_blocks(q, &moves, [a.heads * t, hd]).unwrap();
+            (qs, Box::new(move |h| [h * m, 0]))
+        }
+    };
+    let blk = |at, transposed| Block { at, transposed };
+    let qk: Vec<(Block, Block)> = (0..a.kv)
+        .map(|h| (blk(qat(h), false), blk([0, h * hd], true)))
+        .collect();
+    let (scores, _) = e
+        .matmul_dram_batched(qa, l.cache[0], &qk, [m, hd, a.len])
+        .unwrap();
+    let (p, _) = e.softmax_rows(scores, i.mask, 0.125).unwrap();
+    let pv: Vec<(Block, Block)> = (0..a.kv)
+        .map(|h| (blk([h * m, 0], false), blk([0, h * hd], false)))
+        .collect();
+    let (o, _) = e
+        .matmul_dram_batched(p, l.cache[1], &pv, [m, a.len, hd])
+        .unwrap();
+    // Query head `j`'s rows are `o`'s rows `j t..`: back to a row a token.
+    let moves: Vec<BlockMove> = (0..a.heads)
+        .map(|j| BlockMove {
+            from: [j * t, 0],
+            to: [0, j * hd],
+            extent: [t, hd],
+            transposed: false,
+        })
+        .collect();
+    let (ctx, _) = e.copy_blocks(o, &moves, [t, qw]).unwrap();
+    let (out, _) = e.matmul_dram(ctx, false, l.o, false).unwrap();
+    for b in [y, q, k, scores, p, o, ctx] {
+        e.free(b);
+    }
+    if g > 1 {
+        e.free(qa);
+    }
+    out
+}
+
+/// A prompt chunk's composed attention over a cache placed by heads, then decode steps over what
+/// it wrote: every output bit for bit one card's; the chunk gathers only its context (one query
+/// head a group) or its queries too (grouped: `q` copied a head a block, more than one tile row).
+fn chunk_by_head_matches(e: &mut E<'_>, a: Attn) -> bool {
+    let t = 32;
+    let mut split = layer(e, a, true);
+    let mut one = layer(e, a, false);
+    let i = upload_inputs(e, a, t, 0, 80);
+    let before = e.exchanges();
+    let got = chunk(e, a, &mut split, &i, t);
+    let gathers = e.exchanges() - before;
+    assert_eq!(
+        gathers,
+        if a.groups() == 1 { 1 } else { 2 },
+        "{a:?}: a chunk's gathers"
+    );
+    let want = chunk(e, a, &mut one, &i, t);
+    free_inputs(e, &i);
+    let mut same = bits(&e.download(got).unwrap()) == bits(&e.download(want).unwrap());
+    for p in t..t + 2 {
+        let i = upload_inputs(e, a, 1, p, 90 + p as u64);
+        let got = decode(e, a, &mut split, &i, false);
+        let want = decode(e, a, &mut one, &i, false);
+        same &= bits(&e.download(got).unwrap()) == bits(&e.download(want).unwrap());
+        free_inputs(e, &i);
+    }
+    same
+}
+
+/// Attention by head (T4 v2 part 2), a prompt chunk: its batched products run every item on both
+/// cards (an item whose cache block is the other card's pointed at this card's part, its rows
+/// garbage here), the scores and probabilities held as each card's rows (never gathered), the
+/// context's copy a column split again; then decode steps; multi-head, grouped-query and an odd
+/// count of key/value heads, every output bit for bit one card's. **Negative control**
+/// (`tp::probe_heads_at_part_start`): the outputs differ.
+#[test]
+fn a_prompt_chunks_attention_by_head_is_one_cards_bit_for_bit() {
+    for a in SHAPES {
+        with_engine(12, 1024, |e| {
+            assert!(chunk_by_head_matches(e, a), "{a:?}: not one card's");
+        });
+    }
+    with_engine(12, 1024, |e| {
+        burn_tt::tp::probe_heads_at_part_start(true);
+        let matched = chunk_by_head_matches(e, SHAPES[0]);
+        burn_tt::tp::probe_heads_at_part_start(false);
+        assert!(!matched, "every head read at its part's start went unseen");
+    });
+}
+
+/// A cache placed by heads is read only by its writes, attention and a chunk's batched products:
+/// anything else (a download, an element-wise op, a reduction, a row slice) is refused by name,
+/// not wrong and not hung; so are a chunk's rows a card (never gathered) read by any other op, a
+/// head not a whole number of tiles, and attention with sinks over it. The engine works after.
+#[test]
+fn a_cache_by_heads_is_read_by_its_ops_alone() {
+    with_engine(12, 1024, |e| {
+        let a = SHAPES[0];
+        let mut l = layer(e, a, true);
+        let named = |r: Result<(BufferId, [usize; 2]), burn_tt::TtError>, what: &str, by: &str| {
+            let err = r.err().unwrap_or_else(|| panic!("{what}: not refused"));
+            assert!(err.to_string().contains(by), "{what}: {err}");
+        };
+        let cache = l.cache[0];
+        let by = "split over the cards";
+        assert!(
+            e.download(cache).unwrap_err().to_string().contains(by),
+            "a download"
+        );
+        named(
+            e.eltwise(tt_kernels::kind::ADD_SCALAR, 1.0, cache, None),
+            "an element-wise op",
+            by,
+        );
+        named(e.sum_rows(cache), "a reduction", by);
+        named(e.slice_rows(cache, 0, 32), "a row slice", by);
+        // A head of 48 columns cannot be dealt by heads.
+        let odd = e.upload(&vec![0.0; 64 * 96], 64, 96).unwrap();
+        assert!(
+            e.place_heads(odd, 48)
+                .unwrap_err()
+                .to_string()
+                .contains("units of 48"),
+            "a head of 48 columns"
+        );
+        // A chunk's scores, each card's rows: read by an element-wise op.
+        let t = 32;
+        let i = upload_inputs(e, a, t, 0, 81);
+        let (y, _) = e.matmul_dram(i.x, false, l.qkv, false).unwrap();
+        let qk: Vec<(Block, Block)> = (0..a.kv)
+            .map(|h| {
+                (
+                    Block {
+                        at: [0, h * a.hd],
+                        transposed: false,
+                    },
+                    Block {
+                        at: [0, h * a.hd],
+                        transposed: true,
+                    },
+                )
+            })
+            .collect();
+        let (scores, _) = e
+            .matmul_dram_batched(y, l.cache[0], &qk, [t, a.hd, a.len])
+            .unwrap();
+        named(
+            e.eltwise(tt_kernels::kind::ADD_SCALAR, 1.0, scores, None),
+            "a chunk's rows a card",
+            "rows of attention by head",
+        );
+        assert!(e.download(scores).is_err(), "a chunk's rows downloaded");
+        // The engine still works: a decode step over the cache.
+        let i1 = upload_inputs(e, a, 1, 0, 82);
+        let out = decode(e, a, &mut l, &i1, false);
+        e.download(out).unwrap();
+        for b in [y, scores, out, odd] {
+            e.free(b);
+        }
+        free_inputs(e, &i);
+        free_inputs(e, &i1);
+    });
+}
+
+/// `x cos + rotate(x) sin` on the host, `x` `[rows, cols]` in heads of `hd` (each head's halves
+/// swapped): exact for small integers.
+fn host_rope(x: &[f32], cos: &[f32], sin: &[f32], cols: usize, hd: usize) -> Vec<f32> {
+    (0..x.len())
+        .map(|f| {
+            let (r, c) = (f / cols, f % cols);
+            let (h, j) = (c / hd, c % hd);
+            let rot = x[r * cols + h * hd + (j + hd / 2) % hd];
+            x[f] * cos[f] + rot * sin[f]
+        })
+        .collect()
+}
+
+/// RoPE on the `q` and `k` blocks of a `qkv` product dealt by heads runs on each card's heads
+/// into a split result, no exchange until it is read: bit for bit one card's and the host's
+/// (integers, so every product and sum exact), 1 and 32 rows, grouped-query and an odd count of
+/// key/value heads. A block whose cards' columns are not whole heads (six heads of 64 read as
+/// two of 192) runs whole, gathered first: still bit for bit.
+#[test]
+fn rope_by_heads_stays_split() {
+    with_engine(12, 1024, |e| {
+        for a in [SHAPES[1], SHAPES[2]] {
+            for m in [1usize, 32] {
+                let (k, n) = (a.hidden, a.width());
+                let (xs, ws) = (integers(100, m * k), integers(101, k * n));
+                let x = e.upload(&xs, m, k).unwrap();
+                let rep = e.upload(&ws, k, n).unwrap();
+                let split = e.upload(&ws, k, n).unwrap();
+                let g = a.groups() * a.hd;
+                e.place_split(split, 1, &[(a.qw(), g), (a.kvw(), a.hd), (a.kvw(), a.hd)])
+                    .unwrap();
+                let y_host = host_matmul(&xs, &ws, m, k, n);
+                for (at, w) in [(0, a.qw()), (a.qw(), a.kvw())] {
+                    let what = format!("{a:?}, {m} rows, columns {at}..{}", at + w);
+                    let (cos, sin) = (integers(102, m * w), integers(103, m * w));
+                    let (tc, ts) = (e.upload(&cos, m, w).unwrap(), e.upload(&sin, m, w).unwrap());
+                    let run = |e: &mut E<'_>, b: BufferId, head: usize| {
+                        let (y, _) = e.matmul_dram(x, false, b, false).unwrap();
+                        let x0 = e.exchanges();
+                        let blk = BlockArg {
+                            id: y,
+                            at: [0, at],
+                            dims: [m, w],
+                        };
+                        let (r, _) = e
+                            .rope_blocks(blk, whole(tc, [m, w]), whole(ts, [m, w]), head, false)
+                            .unwrap();
+                        let gathered = e.exchanges() - x0;
+                        let out = e.download(r).unwrap();
+                        for b in [y, r] {
+                            e.free(b);
+                        }
+                        (out, gathered)
+                    };
+                    let (got, gathered) = run(e, split, a.hd);
+                    assert_eq!(gathered, 0, "{what}: RoPE by heads gathered");
+                    let (want, _) = run(e, rep, a.hd);
+                    assert_eq!(bits(&got), bits(&want), "{what}: against one card");
+                    let ys = tt_tests::tp::cols(&y_host, n, at, w);
+                    assert_eq!(
+                        bits(&got),
+                        bits(&host_rope(&ys, &cos, &sin, w, a.hd)),
+                        "{what}: against the host"
+                    );
+                    // Read in heads of three: card 0's columns (two groups of two heads) end
+                    // inside a head.
+                    if a.kv % 2 == 1 && at == 0 {
+                        let (whole_run, gathered) = run(e, split, 3 * a.hd);
+                        assert_eq!(gathered, 1, "{what}: not whole heads, gathered first");
+                        let (want, _) = run(e, rep, 3 * a.hd);
+                        assert_eq!(bits(&whole_run), bits(&want), "{what}: gathered first");
+                    }
+                    for b in [tc, ts] {
+                        e.free(b);
+                    }
+                }
+                for b in [x, rep, split] {
+                    e.free(b);
+                }
+            }
+        }
+    });
+}
+
+/// v1 (`TT_TP_GATHER=at-once`, `tp::probe_gather_at_once`) keeps its behavior: the cache is not
+/// placed by heads, every split form is off, `qkv` gathered at its product; still bit for bit.
+#[test]
+fn at_once_keeps_every_split_form_off() {
+    with_engine(12, 1024, |e| {
+        burn_tt::tp::probe_gather_at_once(true);
+        let a = SHAPES[1];
+        let mut split = layer(e, a, true);
+        let mut one = layer(e, a, false);
+        assert!(
+            e.probe_parts(split.cache[0]).is_none(),
+            "v1 placed the cache by heads"
+        );
+        for p in 0..2 {
+            let i = upload_inputs(e, a, 1, p, 110 + p as u64);
+            let before = e.exchanges();
+            let got = decode(e, a, &mut split, &i, false);
+            assert_eq!(e.exchanges() - before, 2, "v1: `qkv` and `o` at once");
+            let want = decode(e, a, &mut one, &i, false);
+            assert_eq!(
+                bits(&e.download(got).unwrap()),
+                bits(&e.download(want).unwrap()),
+                "v1 step {p}"
+            );
+            free_inputs(e, &i);
+        }
+        burn_tt::tp::probe_gather_at_once(false);
+    });
+}
+
+/// A BF16 cache placed by heads (the performance contract's, half its columns a card): rows of
+/// BF16 keys and values written by head, in place and into new caches, and decode attention over
+/// it by head, bit for bit one card's. The keys and values are uploaded BF16 here: their making
+/// on the card (RoPE's and the cast's BF16 results, `Session::rope_into` and
+/// `Session::cast_block_into` into BF16) packs BF16, which ttsim refuses; `silicon_tp_decode`
+/// runs them.
+#[test]
+fn a_bf16_cache_by_heads_is_one_cards_bit_for_bit() {
+    with_engine(12, 1024, |e| {
+        let a = SHAPES[1];
+        let (qw, kvw, hd, g) = (a.qw(), a.kvw(), a.hd, a.groups());
+        let bf16 =
+            |v: Vec<f32>| -> Vec<u16> { v.iter().map(|x| (x.to_bits() >> 16) as u16).collect() };
+        let caches = |e: &mut E<'_>, split: bool| -> [BufferId; 2] {
+            [120u64, 121].map(|s| {
+                let c = e
+                    .upload_bf16(&bf16(fractions(s, a.len * kvw)), a.len, kvw)
+                    .unwrap();
+                if split {
+                    e.place_heads(c, hd).unwrap();
+                }
+                c
+            })
+        };
+        let mut sides = [caches(e, true), caches(e, false)];
+        let parts = e.probe_parts(sides[0][0]).expect("placed by heads");
+        assert_eq!(parts[0][0].2, [a.len, kvw / 2], "card 0's half");
+        let items: Vec<Item> = (0..a.kv)
+            .map(|h| Item {
+                q: [0, h * g * hd],
+                k: [0, h * hd],
+                v: [0, h * hd],
+                o: [0, h * g * hd],
+            })
+            .collect();
+        let place = Placement {
+            q_step: [0, hd],
+            o_step: [0, hd],
+            out: [1, qw],
+        };
+        let qs = e.upload(&fractions(122, qw), 1, qw).unwrap();
+        for p in 0..3usize {
+            let i = upload_inputs(e, a, 1, p, 130 + p as u64);
+            let kv: [BufferId; 2] = [140u64, 141].map(|s| {
+                e.upload_bf16(&bf16(fractions(s + p as u64, kvw)), 1, kvw)
+                    .unwrap()
+            });
+            let mut outs = Vec::new();
+            for side in &mut sides {
+                if p == 1 {
+                    for (c, v) in side.iter().zip(kv) {
+                        e.scatter_rows_into(*c, i.rows, whole(v, [1, kvw]), true)
+                            .unwrap();
+                    }
+                } else {
+                    for (c, v) in side.iter_mut().zip(kv) {
+                        let (n, _) = e.scatter_rows(*c, i.rows, v, true).unwrap();
+                        e.free(*c);
+                        *c = n;
+                    }
+                }
+                let (ctx, _) = e
+                    .attention_rows(
+                        [qs, side[0], side[1], i.mask],
+                        &items,
+                        place,
+                        [g, hd, a.len, hd],
+                        0.125,
+                        None,
+                    )
+                    .unwrap();
+                outs.push(bits(&e.download(ctx).unwrap()));
+                e.free(ctx);
+            }
+            assert_eq!(outs[0], outs[1], "BF16 step {p}");
+            for b in kv {
+                e.free(b);
+            }
+            free_inputs(e, &i);
+        }
+    });
 }

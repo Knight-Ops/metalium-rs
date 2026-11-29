@@ -768,6 +768,50 @@ pub fn attention_rows(
     units: usize,
     sinks: Option<Sinks<'_>>,
 ) -> Result<Work> {
+    attention_rows_into(
+        alloc,
+        q,
+        k,
+        v,
+        mask,
+        items,
+        place,
+        [m, d, l, dv],
+        scale,
+        route,
+        fidelity,
+        unpack_b,
+        twin,
+        units,
+        sinks,
+        None,
+    )
+}
+
+/// [`attention_rows`] with its result written into `into` where given (a tensor the caller holds,
+/// of `place.out`'s dims, F32): only the items' output rows are written, the rest of `into` left
+/// as it is. Tensor parallelism runs each card's key/value heads into its columns of one
+/// whole-width context this way (`docs/plans/tensor-parallelism.md` T4 v2). The work's `out` then
+/// owns none of `into`'s slots; no twin is made.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_rows_into(
+    alloc: &mut DramAlloc,
+    q: &DramTensor,
+    k: &DramTensor,
+    v: &DramTensor,
+    mask: &DramTensor,
+    items: &[Item],
+    place: Placement,
+    [m, d, l, dv]: [usize; 4],
+    scale: f32,
+    route: SrcRoute,
+    fidelity: Fidelity,
+    unpack_b: bool,
+    twin: Option<&DramTensor>,
+    units: usize,
+    sinks: Option<Sinks<'_>>,
+    into: Option<&DramTensor>,
+) -> Result<Work> {
     q.expect("attention rows' queries", Elem::F32)?;
     let softmax = match sinks {
         None => Softmax::Clamped,
@@ -850,7 +894,22 @@ pub fn attention_rows(
             w[0], w[1]
         )));
     }
-    let out = DramTensor::alloc(alloc, out_rows, out_cols)?;
+    let out = match into {
+        Some(t) => {
+            if [t.rows, t.cols] != [out_rows, out_cols] || t.elem != Elem::F32 || twin.is_some() {
+                return Err(shape_error(format!(
+                    "attention rows' [{out_rows}, {out_cols}] F32 result into a [{}, {}] {:?} \
+                     tensor{}",
+                    t.rows,
+                    t.cols,
+                    t.elem,
+                    if twin.is_some() { " with a twin" } else { "" }
+                )));
+            }
+            t.alias()
+        }
+        None => DramTensor::alloc(alloc, out_rows, out_cols)?,
+    };
     if let Some(t) = twin {
         if out_rows != 1 || (t.rows, t.cols) != (out_cols / 32, 32) {
             alloc.free(&out.placement);

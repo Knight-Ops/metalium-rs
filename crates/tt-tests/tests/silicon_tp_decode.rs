@@ -1,8 +1,9 @@
 //! T4 step 5 of `docs/plans/tensor-parallelism.md`: SmolLM2-1.7B under the performance contract
 //! (BFP8 weights, BF16 activations into the products, a BF16 KV cache; ADR 0006), traced, on two
 //! cards (`Topology::TensorParallel`, `burn_tt::tp::TpEngine`: its projections dealt over the cards
-//! by `Llama::place_split`, every product split along `N` and gathered, everything else
-//! replicated) against the same model on card 0 alone.
+//! by `Llama::place_split`, `q|k|v` by heads, every product split along `N` and held split until
+//! read whole; the KV cache placed by heads, RoPE, `v`'s cast, the cache's writes and attention on
+//! each card's heads; everything else replicated) against the same model on card 0 alone.
 //!
 //! The claims, on silicon (cards 0 and 1, every tile):
 //! * **bit for bit one card**: the chat prompt's prefill (chunks of 32) and `STEPS` greedy decode

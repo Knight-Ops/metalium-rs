@@ -17,6 +17,24 @@
 //! order). A large transposed replicated `B` (a tied table read as the head) is dealt the same way
 //! by row views of it: no weight moves. Any other op that reads a split buffer is refused by name.
 //!
+//! **What stays split (v2).** A split product's result is held split (each card's columns of a
+//! whole-width tensor) and gathered only where an op reads it whole. Element-wise ops on alike
+//! splits (`silu(gate) * up`) stay split. **Attention by head** (part 2): `q`, `k` and `v` dealt
+//! by heads (`place_split`'s units: a key/value head's query heads, a head) and the KV cache
+//! placed by heads when it is made ([`place_heads`]: each card holds its heads' columns only, a
+//! narrow tensor, half the GDDR), RoPE (`Session::rope_into`), the cast of `v` to the cache's type
+//! (`Session::cast_block_into`), a block copy of a split result, the cache's row writes (in place
+//! and copying, each card its part's columns of the row) and decode attention
+//! (`Session::attention_rows_into`: each card its heads, the context held split) run on each
+//! card's heads with no exchange: a decode layer's first gather is the context, as `o`'s `A`. A
+//! prompt chunk's composed attention runs each batched product over the cache on both cards with
+//! every item (an item whose cache block is the other card's pointed at this card's part, its
+//! rows garbage here), the scores and probabilities held as each card's valid rows ([`Rows`],
+//! never gathered), `softmax_rows` row by row, and the context's block copy a column split again.
+//! Operands not split alike run whole, gathered first, bit for bit either way; a cache placed by
+//! heads read by any other op is refused by name. `TT_TP_GATHER=at-once` (v1) turns every split
+//! form off and places no cache by heads.
+//!
 //! **Where gathers land: the cross-card rules.** A card passes exchange `i` once the other card's
 //! half has arrived; the other card sends `i + 1` as soon as it has passed `i`, while this card
 //! may still run ops issued after `i`. So:
@@ -45,7 +63,7 @@ use tt_device::Transport;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::mesh::{Mesh, MeshTrace};
 use tt_kernels::session::{BatchedLayout, Session};
-use tt_kernels::tensor::{Block, BlockMove, DramTensor, Elem, Layout};
+use tt_kernels::tensor::{Block, BlockMove, BlockOperand, DramTensor, Elem, Layout};
 
 use crate::error::TtError;
 use crate::server::{
@@ -112,6 +130,12 @@ pub fn probe_parked_at() -> Option<std::time::Instant> {
     *PARKED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `(first column, columns, [rows, cols] of its own tensor)` of a part ([`TpEngine::probe_parts`]).
+pub type PartDims = (usize, usize, [usize; 2]);
+
+/// Each card's column (or row) ranges, `(first, count)`.
+type CardCols = [Vec<(usize, usize)>; 2];
+
 /// One of a split weight's parts on one card: its columns `col0..col0 + cols` of the whole.
 #[derive(Clone, Copy, Debug)]
 struct Part {
@@ -138,15 +162,49 @@ struct Pending {
     cols: [Vec<(usize, usize)>; 2],
 }
 
+/// A result valid in some of its rows a card (v2 part 2, attention by head): a prompt chunk's
+/// batched products over a KV cache placed by heads run every item on both cards, an item whose
+/// block is the other card's pointed at a block of its own part, so card `c`'s buffer (the whole
+/// tensor) holds the result in its rows `rows[c]` alone (its own items'), the rest garbage. Never
+/// gathered: read only by `softmax_rows` (row by row), a batched product and the context's copy
+/// (`copy_blocks`), which makes it a column split again; anything else is refused by name.
+#[derive(Clone, Debug)]
+struct Rows {
+    ids: [BufferId; 2],
+    rows: [Vec<(usize, usize)>; 2],
+}
+
 #[derive(Clone, Debug)]
 enum Placed {
     /// The same bits on both cards: card `c`'s buffer.
     Rep([BufferId; 2]),
+    /// Columns dealt over the cards: a weight's (`place_split`), or a KV cache's by heads
+    /// (`place_heads`, one part a card).
     Parts(Parts),
     Pending(Pending),
+    Rows(Rows),
 }
 
 static AT_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HEADS_AT_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control for attention by head: every card's heads rebased to its part's first
+/// column (each card's items all read its first head's keys and values, in decode attention and a
+/// chunk's batched products). **The results are wrong** wherever a card holds more than one
+/// head. Process-wide; never for real work.
+#[doc(hidden)]
+pub fn probe_heads_at_part_start(on: bool) {
+    HEADS_AT_START.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Where a card's block at column `c0` of a tensor placed by heads lies in its part (`col0` its
+/// first column): `c0 - col0`, or `0` under [`probe_heads_at_part_start`].
+fn rebased(c0: usize, col0: usize) -> usize {
+    match HEADS_AT_START.load(std::sync::atomic::Ordering::Relaxed) {
+        true => 0,
+        false => c0 - col0,
+    }
+}
 
 /// v1: every split result gathered at once, by the op that made it, whoever reads it. Off (the
 /// default), a split result is gathered only when an op reads it whole (v2). Process-wide; set
@@ -159,10 +217,18 @@ pub fn probe_gather_at_once(on: bool) {
 /// Card `c`'s columns of a split of `widths` (segments side by side): `(first column, width)` a
 /// segment. Card 0 takes each segment's first half, rounded up to a tile column; card 1 the rest.
 pub fn deal(widths: &[usize], c: usize) -> Vec<(usize, usize)> {
+    let units: Vec<(usize, usize)> = widths.iter().map(|&w| (w, 32)).collect();
+    deal_units(&units, c)
+}
+
+/// [`deal`] of `(width, unit)` segments: card 0 takes each segment's first half rounded up to a
+/// whole `unit` (a tile column, 32; a head's width, so a head stays on one card), card 1 the rest.
+/// Units are checked by [`check_units`].
+pub fn deal_units(segments: &[(usize, usize)], c: usize) -> Vec<(usize, usize)> {
     let mut at = 0;
     let mut out = Vec::new();
-    for &w in widths {
-        let h = (w / 2).div_ceil(32) * 32;
+    for &(w, unit) in segments {
+        let h = (w / 2).div_ceil(unit) * unit;
         let h = h.min(w);
         let (first, width) = if c == 0 { (at, h) } else { (at + h, w - h) };
         if width > 0 {
@@ -171,6 +237,60 @@ pub fn deal(widths: &[usize], c: usize) -> Vec<(usize, usize)> {
         at += w;
     }
     out
+}
+
+/// Segments a split deals: each a whole number of its unit, the unit whole tile columns (a
+/// multiple of 32: a tile column, or a head of a multiple of 32 columns). Anything else is refused
+/// by name: a head narrower than a tile, or not a whole number of tiles, would put two cards'
+/// columns in one tile.
+pub fn check_units(segments: &[(usize, usize)]) -> Result<(), TtError> {
+    for &(w, unit) in segments {
+        if unit == 0 || unit % 32 != 0 {
+            return Err(TtError::unsupported(format!(
+                "tensor parallelism: columns dealt in units of {unit} (a unit is whole tile \
+                 columns, a multiple of 32: a head of {unit} columns cannot be split by heads)"
+            )));
+        }
+        if w == 0 || (unit != 32 && w % unit != 0) {
+            return Err(TtError::unsupported(format!(
+                "tensor parallelism: a segment of {w} columns is not a whole number of its units \
+                 of {unit}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the column (or row) ranges `ranges` cover `lo..lo + w`.
+fn covers(ranges: &[(usize, usize)], lo: usize, w: usize) -> bool {
+    let mut r = ranges.to_vec();
+    r.sort_unstable();
+    let (mut at, end) = (lo, lo + w);
+    for (s, n) in r {
+        if s <= at && s + n > at {
+            at = s + n;
+        }
+    }
+    at >= end
+}
+
+/// Ranges sorted and adjacent or overlapping ones made one.
+fn merged(mut v: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    v.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (s, n) in v {
+        match out.last_mut() {
+            Some((ls, ln)) if *ls + *ln >= s => *ln = (*ln).max(s + n - *ls),
+            _ => out.push((s, n)),
+        }
+    }
+    out
+}
+
+/// Whether any range of `a` meets one of `b`.
+fn meet(a: &[(usize, usize)], b: &[(usize, usize)]) -> bool {
+    a.iter()
+        .any(|&(s, n)| b.iter().any(|&(t, m)| s < t + m && t < s + n))
 }
 
 /// Who may take a free run of a reserve.
@@ -322,9 +442,17 @@ impl Map<'_> {
                 )))
             }
             Some(Placed::Parts(p)) => Err(TtError::unsupported(format!(
-                "{}: a weight split over the cards ([{}, {}], `place_split`) is read only by a \
-                 product of a replicated row of at most 32 rows, not by {}",
+                "{}: a tensor split over the cards by columns ([{}, {}]: a weight by \
+                 `place_split`, read only by a product of a replicated row of at most 32 rows; \
+                 a KV cache by `place_heads`, read only by its writes, attention and a prompt \
+                 chunk's batched products), not by {}",
                 "tensor parallelism", p.rows, p.cols, self.op
+            ))),
+            Some(Placed::Rows(_)) => Err(TtError::unsupported(format!(
+                "tensor parallelism: buffer {id} holds each card's rows of attention by head over \
+                 a KV cache placed by heads (read only by `softmax_rows`, a batched product over \
+                 the cache and the context's block copy), not by {}",
+                self.op
             ))),
             None => Err(TtError::Device(format!("no device buffer {id}"))),
         }
@@ -431,6 +559,24 @@ where
     /// Exchanges enqueued so far.
     pub fn exchanges(&self) -> u64 {
         self.exchanges
+    }
+
+    /// A tensor split over the cards by columns (`place_split`, `place_heads`): each card's parts,
+    /// `(first column, columns, [rows, cols] of the part's own tensor)`. `None` for any other.
+    /// What a gate reads to see a cache placed by heads hold half the columns a card.
+    #[doc(hidden)]
+    pub fn probe_parts(&self, id: BufferId) -> Option<[Vec<PartDims>; 2]> {
+        let Some(Placed::Parts(p)) = self.placed.get(&id) else {
+            return None;
+        };
+        let mut out: [Vec<PartDims>; 2] = Default::default();
+        for c in 0..2 {
+            for part in &p.cards[c] {
+                let t = self.bufs[c].operand(part.id).ok()?;
+                out[c].push((part.col0, part.cols, [t.rows, t.cols]));
+            }
+        }
+        Some(out)
     }
 
     fn name(&mut self, p: Placed) -> BufferId {
@@ -567,9 +713,13 @@ where
                 "tensor parallelism: buffer {id} is split (gather it first)"
             ))),
             Some(Placed::Parts(_)) => Err(TtError::unsupported(
-                "tensor parallelism: a weight split over the cards (`place_split`) cannot be read \
-                 back whole",
+                "tensor parallelism: a tensor split over the cards by columns (a weight by \
+                 `place_split`, a KV cache by `place_heads`) cannot be read back whole",
             )),
+            Some(Placed::Rows(_)) => Err(TtError::unsupported(format!(
+                "tensor parallelism: buffer {id} holds each card's rows of attention by head \
+                 (never gathered) and cannot be read back whole"
+            ))),
             None => Err(TtError::Device(format!("no device buffer {id}"))),
         }
     }
@@ -808,6 +958,701 @@ where
         Ok(Some((id, [rows, width])))
     }
 
+    /// The one part a card of a tensor placed by columns in one segment (a KV cache placed by
+    /// heads, `place_heads`): `None` for anything else.
+    fn one_part(&self, id: BufferId) -> Option<[Part; 2]> {
+        match self.placed.get(&id) {
+            Some(Placed::Parts(p)) if p.cards.iter().all(|c| c.len() == 1) => {
+                Some([p.cards[0][0], p.cards[1][0]])
+            }
+            _ => None,
+        }
+    }
+
+    /// Each card's columns of a split result inside block `x` of it, relative to the block's
+    /// first column, each starting on a whole `unit` of the block and a whole number of them (or
+    /// ending at the block's edge), the two cards' together the whole block. `None` otherwise.
+    fn block_cols(&self, x: BlockArg, unit: usize) -> Option<(Pending, CardCols)> {
+        let Some(Placed::Pending(p)) = self.placed.get(&x.id) else {
+            return None;
+        };
+        let (lo, hi) = (x.at[1], x.at[1] + x.dims[1]);
+        if x.at[1] % 32 != 0 {
+            return None;
+        }
+        let mut cols: [Vec<(usize, usize)>; 2] = Default::default();
+        for c in 0..2 {
+            for &(c0, w) in &p.cols[c] {
+                if c0 + w <= lo || c0 >= hi {
+                    continue;
+                }
+                if c0 < lo || c0 + w > hi {
+                    return None;
+                }
+                let o = c0 - lo;
+                if o % unit != 0 || !(w % unit == 0 || o + w == x.dims[1]) {
+                    return None;
+                }
+                cols[c].push((o, w));
+            }
+        }
+        let covered: usize = cols.iter().flatten().map(|&(_, w)| w).sum();
+        (covered == x.dims[1]).then(|| (p.clone(), cols))
+    }
+
+    /// A split result made from block `x` of a split result, each card's columns into its
+    /// columns of a new destination of `out` (`f` writes one card's columns `(o, w)` of the block
+    /// into the view it is given), with no exchange: the result is held split. `None` where `x` is
+    /// not split by whole `unit`s ([`TpEngine::block_cols`]) or v1 gathers at once: the op then
+    /// runs whole.
+    fn split_block(
+        &mut self,
+        x: BlockArg,
+        unit: usize,
+        out: Elem,
+        mut f: impl FnMut(
+            &mut Session<T>,
+            &DramBuffers,
+            usize,
+            &DramTensor,
+            (usize, usize),
+            &DramTensor,
+        ) -> Result<(), TtError>,
+    ) -> Result<Option<(BufferId, [usize; 2])>, TtError> {
+        if AT_ONCE.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let Some((px, cols)) = self.block_cols(x, unit) else {
+            return Ok(None);
+        };
+        let [rows, width] = x.dims;
+        let (id, whole) = self.destination(rows, width, out)?;
+        let result = (|| -> Result<(), TtError> {
+            for c in 0..2 {
+                let tx = self.bufs[c].operand(px.ids[c])?;
+                for &(o, w) in &cols[c] {
+                    let view = whole[c].cols_view(o, w).map_err(TtError::from)?;
+                    f(self.mesh.card(c), &self.bufs[c], c, &tx, (o, w), &view)?;
+                }
+            }
+            let ids = self.rep_ids(id)?;
+            self.placed
+                .insert(id, Placed::Pending(Pending { ids, cols }));
+            Ok(())
+        })();
+        if let Err(e) = result {
+            self.free(id);
+            return Err(e);
+        }
+        Ok(Some((id, [rows, width])))
+    }
+
+    /// RoPE on a block of a split result whose cards' columns are whole heads: each card's heads
+    /// into its columns of a new split result (`Session::rope_into`), no exchange (T4 v2).
+    fn split_rope(
+        &mut self,
+        x: BlockArg,
+        cos: BlockArg,
+        sin: BlockArg,
+        head: usize,
+        bf16: bool,
+    ) -> Result<Option<(BufferId, [usize; 2])>, TtError> {
+        let tables = match (self.placed.get(&cos.id), self.placed.get(&sin.id)) {
+            (Some(Placed::Rep(a)), Some(Placed::Rep(b))) => [*a, *b],
+            _ => return Ok(None),
+        };
+        let out = if bf16 { Elem::BF16 } else { Elem::F32 };
+        let rows = x.dims[0];
+        self.split_block(x, head, out, |s, bufs, c, tx, (o, w), view| {
+            let (tc, ts) = (bufs.operand(tables[0][c])?, bufs.operand(tables[1][c])?);
+            let blk = |t, b: BlockArg| BlockOperand {
+                tensor: t,
+                at: [b.at[0], b.at[1] + o],
+                dims: [rows, w],
+            };
+            s.rope_into(blk(tx, x), blk(&tc, cos), blk(&ts, sin), head, view)
+                .map_err(TtError::from)
+        })
+    }
+
+    /// A block of a split result cast (a value head's columns to a BF16 cache's type): each
+    /// card's columns into its columns of a new split result (`Session::cast_block_into`).
+    fn split_cast(
+        &mut self,
+        a: BlockArg,
+        bf16: bool,
+    ) -> Result<Option<(BufferId, [usize; 2])>, TtError> {
+        let out = if bf16 { Elem::BF16 } else { Elem::F32 };
+        let rows = a.dims[0];
+        self.split_block(a, 32, out, |s, _, _, ta, (o, w), view| {
+            let block = BlockOperand {
+                tensor: ta,
+                at: [a.at[0], a.at[1] + o],
+                dims: [rows, w],
+            };
+            s.cast_block_into(block, view).map_err(TtError::from)
+        })
+    }
+
+    /// Card `c`'s block of the values a write of a state placed by heads reads: its part's
+    /// columns of `values`. A split `values` whose cards do not hold their parts' columns is
+    /// gathered first; a weight's parts or a chunk's rows are refused by name.
+    fn write_values(
+        &mut self,
+        values: BlockArg,
+        parts: &[Part; 2],
+        cols: usize,
+    ) -> Result<[(DramTensor, BlockArg); 2], TtError> {
+        if values.dims[1] != cols {
+            return Err(TtError::Device(format!(
+                "tensor parallelism: [{}, {}] values for a state of {cols} columns",
+                values.dims[0], values.dims[1]
+            )));
+        }
+        if let Some(Placed::Pending(p)) = self.placed.get(&values.id) {
+            let held = (0..2).all(|c| {
+                let lo = values.at[1];
+                let rel: Vec<(usize, usize)> = p.cols[c]
+                    .iter()
+                    .filter(|&&(c0, w)| c0 + w > lo)
+                    .map(|&(c0, w)| {
+                        let s = c0.max(lo);
+                        (s - lo, c0 + w - s)
+                    })
+                    .collect();
+                covers(&rel, parts[c].col0, parts[c].cols)
+            });
+            if !held {
+                self.gather(values.id)?;
+            }
+        }
+        let ids = match self.placed.get(&values.id) {
+            Some(Placed::Rep(ids)) | Some(Placed::Pending(Pending { ids, .. })) => *ids,
+            _ => self.rep_ids_mapped(values.id, "a write of a state placed by heads")?,
+        };
+        let mut out = Vec::new();
+        for c in 0..2 {
+            let t = self.bufs[c].operand(ids[c])?;
+            out.push((
+                t,
+                BlockArg {
+                    id: ids[c],
+                    at: [values.at[0], values.at[1] + parts[c].col0],
+                    dims: [values.dims[0], parts[c].cols],
+                },
+            ));
+        }
+        Ok(out.try_into().map_err(|_| unreachable!()).unwrap())
+    }
+
+    /// A row write of a state placed by heads (a KV cache's), each card its part's columns of
+    /// `values`: in place (`into`), or into a copy of each part, a new state placed alike.
+    fn write_heads(
+        &mut self,
+        table: BufferId,
+        parts: [Part; 2],
+        indices: BufferId,
+        values: BlockArg,
+        column: bool,
+        into: bool,
+    ) -> Result<Option<(BufferId, [usize; 2])>, TtError> {
+        let Some(Placed::Parts(p)) = self.placed.get(&table).cloned() else {
+            unreachable!("a state placed by heads")
+        };
+        let idx = self.rep_ids_mapped(indices, "a write of a state placed by heads")?;
+        let blocks = self.write_values(values, &parts, p.cols)?;
+        let mut made: [Vec<Part>; 2] = Default::default();
+        let result = (|| -> Result<(), TtError> {
+            for c in 0..2 {
+                let (tv, b) = &blocks[c];
+                let ti = self.bufs[c].get(idx[c])?.clone();
+                let part = self.bufs[c].operand(parts[c].id)?;
+                let block = BlockOperand {
+                    tensor: tv,
+                    at: b.at,
+                    dims: b.dims,
+                };
+                let s = self.mesh.card(c);
+                if into {
+                    s.scatter_rows_into_block(&part, &ti, block, column)
+                        .map_err(TtError::from)?;
+                } else {
+                    let copy = s.copy(&part).map_err(TtError::from)?;
+                    if let Err(e) = s.scatter_rows_into_block(&copy, &ti, block, column) {
+                        let _ = s.free(copy);
+                        return Err(e.into());
+                    }
+                    let (id, _) = self.bufs[c].insert_any(copy);
+                    made[c].push(Part { id, ..parts[c] });
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            for c in 0..2 {
+                for part in &made[c] {
+                    self.bufs[c].free(self.mesh.card(c), part.id);
+                }
+            }
+            return Err(e);
+        }
+        if into {
+            return Ok(None);
+        }
+        let dims = [p.rows, p.cols];
+        let id = self.name(Placed::Parts(Parts {
+            rows: p.rows,
+            cols: p.cols,
+            cards: made,
+        }));
+        Ok(Some((id, dims)))
+    }
+
+    /// `id` replicated on both cards (a split result gathered first), else refused by `op`'s name.
+    fn rep_ids_mapped(&mut self, id: BufferId, op: &'static str) -> Result<[BufferId; 2], TtError> {
+        self.gather(id)?;
+        let m = std::cell::RefCell::new(Vec::new());
+        let map = |c| Map {
+            placed: &self.placed,
+            card: c,
+            op,
+            missing: &m,
+        };
+        Ok([map(0).id(id)?, map(1).id(id)?])
+    }
+
+    /// Decode attention over keys and values placed by heads (T4 v2): each card runs the items
+    /// whose keys and values lie in its parts (their columns rebased to the parts), its query rows
+    /// from its own columns of a split query (else the query gathered first) or a replicated one,
+    /// into its columns of one destination of `place.out` (at most 32 rows): the context held
+    /// split, gathered when read whole (the `o` product's `A`). An item whose keys and values are
+    /// on different cards, or whose block straddles them, two cards' output columns meeting, a
+    /// result of more than 32 rows and sinks are refused by name.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_heads(
+        &mut self,
+        [q, _, _, mask]: [BufferId; 4],
+        kp: [Part; 2],
+        vp: [Part; 2],
+        items: &[tt_kernels::attention::Item],
+        place: tt_kernels::attention::Placement,
+        dims: [usize; 4],
+        scale: f32,
+        sinks: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        use tt_kernels::attention::Item;
+        let refuse = |why: String| {
+            Err(TtError::unsupported(format!(
+                "tensor parallelism: attention over keys and values placed by heads: {why}"
+            )))
+        };
+        if sinks {
+            return refuse("with a bias and sinks (not built)".into());
+        }
+        let [m, d, _, dv] = dims;
+        let [out_rows, out_cols] = place.out;
+        if out_rows > 32 {
+            return refuse(format!(
+                "a result of {out_rows} rows (at most 32: a column split is one tile row)"
+            ));
+        }
+        let inside = |p: &Part, c0: usize, w: usize| c0 >= p.col0 && c0 + w <= p.col0 + p.cols;
+        let mut mine: [Vec<Item>; 2] = Default::default();
+        let mut outs: [Vec<(usize, usize)>; 2] = Default::default();
+        let row =
+            |at: [usize; 2], step: [usize; 2], r: usize| [at[0] + r * step[0], at[1] + r * step[1]];
+        for it in items {
+            let Some(c) = (0..2).find(|&c| inside(&kp[c], it.k[1], d)) else {
+                return refuse(format!(
+                    "a head's keys at column {} straddle the cards",
+                    it.k[1]
+                ));
+            };
+            if !inside(&vp[c], it.v[1], dv) {
+                return refuse(format!(
+                    "a head's keys (column {}) and values (column {}) on different cards",
+                    it.k[1], it.v[1]
+                ));
+            }
+            mine[c].push(Item {
+                k: [it.k[0], rebased(it.k[1], kp[c].col0)],
+                v: [it.v[0], rebased(it.v[1], vp[c].col0)],
+                ..*it
+            });
+            for r in 0..m {
+                outs[c].push((row(it.o, place.o_step, r)[1], dv));
+            }
+        }
+        let outs = outs.map(merged);
+        if meet(&outs[0], &outs[1]) {
+            return refuse("the two cards' heads write the same output columns".into());
+        }
+        // The query: replicated, or split with each card's items' rows in its own columns.
+        if let Some(Placed::Pending(p)) = self.placed.get(&q) {
+            let held = (0..2).all(|c| {
+                mine[c]
+                    .iter()
+                    .all(|it| (0..m).all(|r| covers(&p.cols[c], row(it.q, place.q_step, r)[1], d)))
+            });
+            if !held {
+                self.gather(q)?;
+            }
+        }
+        let qs = match self.placed.get(&q) {
+            Some(Placed::Rep(ids)) | Some(Placed::Pending(Pending { ids, .. })) => *ids,
+            _ => self.rep_ids_mapped(q, "attention's queries")?,
+        };
+        let masks = self.rep_ids_mapped(mask, "attention's mask")?;
+        let (route, fidelity, budget) = (self.route, self.fidelity, self.budget);
+        let (id, whole) = self.destination(out_rows, out_cols, Elem::F32)?;
+        let result = (|| -> Result<(), TtError> {
+            for c in 0..2 {
+                if mine[c].is_empty() {
+                    continue;
+                }
+                let b = &self.bufs[c];
+                let (tq, tm) = (b.get(qs[c])?.clone(), b.get(masks[c])?.clone());
+                let (tk, tv) = (b.operand(kp[c].id)?, b.operand(vp[c].id)?);
+                self.mesh
+                    .card(c)
+                    .attention_rows_into(
+                        &tq, &tk, &tv, &tm, &mine[c], place, dims, scale, route, fidelity, budget,
+                        &whole[c],
+                    )
+                    .map_err(TtError::from)?;
+            }
+            let ids = self.rep_ids(id)?;
+            self.placed
+                .insert(id, Placed::Pending(Pending { ids, cols: outs }));
+            Ok(())
+        })();
+        if let Err(e) = result {
+            self.free(id);
+            return Err(e);
+        }
+        Ok((id, place.out))
+    }
+
+    /// A batched product whose `B` is placed by heads (a prompt chunk's `Q K^T` or `P V` over a
+    /// KV cache, T4 v2): every item on both cards, so every output keeps its rows, an item whose
+    /// `B` block is the other card's pointed at the same rows of this card's part (its output
+    /// rows garbage here); each card's own items' rows valid. `A` replicated, held split with
+    /// each item's block in its card's columns (else gathered first), or valid rows a card with
+    /// each item's block in its card's rows. The result is never gathered ([`Rows`]).
+    #[allow(clippy::too_many_arguments)]
+    fn batched_heads(
+        &mut self,
+        a: BufferId,
+        bp: [Part; 2],
+        items: &[(Block, Block)],
+        mkn: [usize; 3],
+        fidelity: Fidelity,
+        layout: BatchedLayout,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let refuse = |why: String| {
+            Err(TtError::unsupported(format!(
+                "tensor parallelism: a batched product over a tensor placed by heads: {why}"
+            )))
+        };
+        let [m, k, n] = mkn;
+        let inside = |p: &Part, c0: usize, w: usize| c0 >= p.col0 && c0 + w <= p.col0 + p.cols;
+        let a_extent = |x: &Block| if x.transposed { [k, m] } else { [m, k] };
+        let mut card_of = Vec::with_capacity(items.len());
+        for (_, bb) in items {
+            let w = if bb.transposed { k } else { n };
+            let Some(c) = (0..2).find(|&c| inside(&bp[c], bb.at[1], w)) else {
+                return refuse(format!(
+                    "a block at column {} straddles the cards",
+                    bb.at[1]
+                ));
+            };
+            if (0..2).any(|o| bp[o].cols < w) {
+                return refuse(format!(
+                    "a block of {w} columns is wider than a card's part"
+                ));
+            }
+            card_of.push(c);
+        }
+        // `A`'s blocks where their items run.
+        if let Some(Placed::Pending(p)) = self.placed.get(&a) {
+            let held = items.iter().zip(&card_of).all(|((ba, _), &c)| {
+                let [_, w] = a_extent(ba);
+                covers(&p.cols[c], ba.at[1], w)
+            });
+            if !held {
+                self.gather(a)?;
+            }
+        }
+        let a_ids = match self.placed.get(&a) {
+            Some(Placed::Rep(ids)) | Some(Placed::Pending(Pending { ids, .. })) => *ids,
+            Some(Placed::Rows(r)) => {
+                for ((ba, _), &c) in items.iter().zip(&card_of) {
+                    let [h, _] = a_extent(ba);
+                    if !covers(&r.rows[c], ba.at[0], h) {
+                        return refuse(format!(
+                            "a left block at row {} is not among its card's rows",
+                            ba.at[0]
+                        ));
+                    }
+                }
+                r.ids
+            }
+            _ => self.rep_ids_mapped(a, "a batched product over a cache placed by heads")?,
+        };
+        let mt = m.div_ceil(32);
+        let rows_of = |i: usize| match layout.stacked {
+            true => (i * m, m),
+            false => (i * mt * 32, mt * 32),
+        };
+        let (route, budget) = (self.route, self.budget);
+        let mut made: [Option<(BufferId, [usize; 2])>; 2] = [None, None];
+        let result = (|| -> Result<(), TtError> {
+            for c in 0..2 {
+                let mine: Vec<(Block, Block)> = items
+                    .iter()
+                    .zip(&card_of)
+                    .map(|(&(ba, bb), &o)| {
+                        let at = match o == c {
+                            true => [bb.at[0], rebased(bb.at[1], bp[c].col0)],
+                            false => [bb.at[0], 0],
+                        };
+                        (ba, Block { at, ..bb })
+                    })
+                    .collect();
+                made[c] = Some(self.bufs[c].matmul_batched(
+                    self.mesh.card(c),
+                    a_ids[c],
+                    bp[c].id,
+                    &mine,
+                    mkn,
+                    route,
+                    fidelity,
+                    budget,
+                    layout,
+                )?);
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            for c in 0..2 {
+                if let Some((id, _)) = made[c] {
+                    self.bufs[c].free(self.mesh.card(c), id);
+                }
+            }
+            return Err(e);
+        }
+        let [(i0, d0), (i1, d1)] = made.map(|x| x.expect("made above"));
+        if d0 != d1 {
+            return Err(TtError::Device(format!(
+                "tensor parallelism: the cards made {d0:?} and {d1:?} of one batched product"
+            )));
+        }
+        let mut rows: [Vec<(usize, usize)>; 2] = Default::default();
+        for (i, &c) in card_of.iter().enumerate() {
+            rows[c].push(rows_of(i));
+        }
+        let id = self.name(Placed::Rows(Rows {
+            ids: [i0, i1],
+            rows: rows.map(merged),
+        }));
+        Ok((id, d0))
+    }
+
+    /// The scale, mask and softmax of each row of a chunk's rows a card ([`Rows`]): each card
+    /// runs the whole tensor (row by row, so its rows are its own), the result valid in the same
+    /// rows.
+    fn softmax_heads(
+        &mut self,
+        x: BufferId,
+        mask: BufferId,
+        scale: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let Some(Placed::Rows(r)) = self.placed.get(&x).cloned() else {
+            unreachable!("rows a card")
+        };
+        let masks = self.rep_ids_mapped(mask, "softmax's mask")?;
+        let mut made = Vec::new();
+        for c in 0..2 {
+            match self.bufs[c].softmax_rows(self.mesh.card(c), r.ids[c], masks[c], scale) {
+                Ok(m) => made.push(m),
+                Err(e) => {
+                    for (c, (id, _)) in made.into_iter().enumerate() {
+                        self.bufs[c].free(self.mesh.card(c), id);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let dims = made[0].1;
+        let id = self.name(Placed::Rows(Rows {
+            ids: [made[0].0, made[1].0],
+            rows: r.rows,
+        }));
+        Ok((id, dims))
+    }
+
+    /// A block copy of a tensor whose cards hold different parts of it into a tensor of at most
+    /// 32 rows, each card the moves whose source it holds, into its columns of one destination,
+    /// held split (`Session::copy_blocks_partial`), no exchange: the context's copy out of a
+    /// prompt chunk's rows a card ([`Rows`]), which makes it a column split again, and a block
+    /// of a split result (a value head's columns, a decode step's cache write). `None` where a
+    /// split result's move is not wholly one card's columns, the result is more than 32 rows, or
+    /// the two cards would write the same columns: it is then gathered first. For rows a card,
+    /// which are never gathered, those are refused by name.
+    fn split_copy(
+        &mut self,
+        a: BufferId,
+        moves: &[BlockMove],
+        dims: [usize; 2],
+    ) -> Result<Option<(BufferId, [usize; 2])>, TtError> {
+        // Each card's valid ranges of the source, along its rows (rows a card) or its columns
+        // (a split result).
+        let (ids, held, axis) = match self.placed.get(&a).cloned() {
+            Some(Placed::Rows(r)) => (r.ids, r.rows, 0),
+            Some(Placed::Pending(p)) => {
+                if AT_ONCE.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                (p.ids, p.cols, 1)
+            }
+            _ => return Ok(None),
+        };
+        let rows_a_card = axis == 0;
+        let refuse = |why: String| -> Result<Option<(BufferId, [usize; 2])>, TtError> {
+            match rows_a_card {
+                true => Err(TtError::unsupported(format!(
+                    "tensor parallelism: a block copy of attention's rows by head: {why}"
+                ))),
+                false => Ok(None),
+            }
+        };
+        if dims[0] > 32 {
+            return refuse(format!(
+                "a result of {} rows (at most 32: a column split is one tile row)",
+                dims[0]
+            ));
+        }
+        let mut mine: [Vec<BlockMove>; 2] = Default::default();
+        let mut cols: [Vec<(usize, usize)>; 2] = Default::default();
+        for mv in moves {
+            // A move's source span along the axis, cut where the cards' ranges meet: each piece
+            // whole tiles of one card's (a block of a split result over both cards' columns).
+            let src_extent = if mv.transposed {
+                [mv.extent[1], mv.extent[0]]
+            } else {
+                mv.extent
+            };
+            let (start, end) = (mv.from[axis], mv.from[axis] + src_extent[axis]);
+            let mut at = start;
+            while at < end {
+                let Some((c, stop)) = (0..2).find_map(|c| {
+                    held[c]
+                        .iter()
+                        .find(|&&(s0, n)| s0 <= at && at < s0 + n)
+                        .map(|&(s0, n)| (c, (s0 + n).min(end)))
+                }) else {
+                    return refuse(format!(
+                        "a block from [{}, {}] reaches what neither card holds",
+                        mv.from[0], mv.from[1]
+                    ));
+                };
+                let whole_move = at == start && stop == end;
+                if !whole_move
+                    && (mv.transposed || at % 32 != 0 || !((stop - at) % 32 == 0 || stop == end))
+                {
+                    return refuse(format!(
+                        "a block from [{}, {}] is not whole tiles of one card's",
+                        mv.from[0], mv.from[1]
+                    ));
+                }
+                let mut piece = *mv;
+                if !whole_move {
+                    piece.from[axis] = at;
+                    piece.to[axis] += at - start;
+                    piece.extent[axis] = stop - at;
+                }
+                mine[c].push(piece);
+                cols[c].push((piece.to[1], piece.extent[1]));
+                at = stop;
+            }
+        }
+        let cols = cols.map(merged);
+        if meet(&cols[0], &cols[1]) {
+            return refuse("the two cards' blocks write the same columns".into());
+        }
+        let elem = self.bufs[0].operand(ids[0])?.elem;
+        let (id, whole) = self.destination(dims[0], dims[1], elem)?;
+        let result = (|| -> Result<(), TtError> {
+            for c in 0..2 {
+                if mine[c].is_empty() {
+                    continue;
+                }
+                let t = self.bufs[c].operand(ids[c])?;
+                self.mesh
+                    .card(c)
+                    .copy_blocks_partial(&t, &mine[c], dims, Some(&whole[c]))
+                    .map_err(TtError::from)?;
+            }
+            let ids = self.rep_ids(id)?;
+            self.placed
+                .insert(id, Placed::Pending(Pending { ids, cols }));
+            Ok(())
+        })();
+        if let Err(e) = result {
+            self.free(id);
+            return Err(e);
+        }
+        Ok(Some((id, dims)))
+    }
+
+    /// `id`'s columns dealt over the cards by `segments` (`(width, unit)`, checked), each card's
+    /// parts copied out of its replicated buffer, which is freed.
+    fn place_parts(&mut self, id: BufferId, segments: &[(usize, usize)]) -> Result<(), TtError> {
+        self.gather(id)?;
+        let ids = match self.placed.get(&id) {
+            Some(Placed::Rep(ids)) => *ids,
+            Some(_) => {
+                return Err(TtError::Device(format!(
+                    "tensor parallelism: buffer {id} is split already"
+                )))
+            }
+            None => return Err(TtError::Device(format!("no device buffer {id}"))),
+        };
+        let [rows, cols] = {
+            let t = self.bufs[0].operand(ids[0])?;
+            [t.rows, t.cols]
+        };
+        if segments.iter().map(|s| s.0).sum::<usize>() != cols {
+            return Err(TtError::Device(format!(
+                "tensor parallelism: segments {segments:?} do not make the tensor's {cols} columns"
+            )));
+        }
+        let mut cards: [Vec<Part>; 2] = Default::default();
+        for c in 0..2 {
+            for (col0, w) in deal_units(segments, c) {
+                let mv = BlockMove {
+                    from: [0, col0],
+                    to: [0, 0],
+                    extent: [rows, w],
+                    transposed: false,
+                };
+                let (pid, _) =
+                    self.bufs[c].copy_blocks(self.mesh.card(c), ids[c], &[mv], [rows, w])?;
+                cards[c].push(Part {
+                    id: pid,
+                    col0,
+                    cols: w,
+                });
+            }
+        }
+        for c in 0..2 {
+            self.bufs[c].free(self.mesh.card(c), ids[c]);
+        }
+        self.placed
+            .insert(id, Placed::Parts(Parts { rows, cols, cards }));
+        Ok(())
+    }
+
     /// `op(A) @ op(B)` with a result of `out`: split over the cards where `B` is (module docs),
     /// else on both cards whole.
     fn product(
@@ -885,6 +1730,12 @@ where
                 }
             }
             Some(Placed::Pending(_)) => unreachable!("gathered above"),
+            Some(Placed::Rows(_)) => {
+                return Err(TtError::unsupported(format!(
+                    "tensor parallelism: buffer {b} holds each card's rows of attention by head, \
+                     not a product's `B`"
+                )))
+            }
             None => return Err(TtError::Device(format!("no device buffer {b}"))),
         }
         let (id, whole) = self.destination(m, n, out)?;
@@ -955,54 +1806,30 @@ where
             .matmul(a, b, mkn, route, fidelity, budget)?)
     }
 
-    fn place_split(&mut self, id: BufferId, dim: usize, segments: &[usize]) -> Result<(), TtError> {
+    fn place_split(
+        &mut self,
+        id: BufferId,
+        dim: usize,
+        segments: &[(usize, usize)],
+    ) -> Result<(), TtError> {
         if dim != 1 {
             return Err(TtError::unsupported(format!(
                 "tensor parallelism: a weight split along dimension {dim} (its columns, 1, only)"
             )));
         }
-        self.gather(id)?;
-        let ids = match self.placed.get(&id) {
-            Some(Placed::Rep(ids)) => *ids,
-            Some(Placed::Parts(_)) | Some(Placed::Pending(_)) => {
-                return Err(TtError::Device(format!(
-                    "tensor parallelism: buffer {id} is split already"
-                )))
-            }
-            None => return Err(TtError::Device(format!("no device buffer {id}"))),
+        check_units(segments)?;
+        // v1 deals by tile columns: its products are gathered at once, whoever reads them.
+        let segments: Vec<(usize, usize)> = match AT_ONCE.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            true => segments.iter().map(|&(w, _)| (w, 32)).collect(),
+            false => segments.to_vec(),
         };
-        let [rows, cols] = {
-            let t = self.bufs[0].operand(ids[0])?;
-            [t.rows, t.cols]
-        };
-        if segments.iter().sum::<usize>() != cols || segments.contains(&0) {
-            return Err(TtError::Device(format!(
-                "tensor parallelism: segments {segments:?} do not make the weight's {cols} columns"
-            )));
-        }
-        let mut cards: [Vec<Part>; 2] = Default::default();
-        for c in 0..2 {
-            for (col0, w) in deal(segments, c) {
-                let mv = BlockMove {
-                    from: [0, col0],
-                    to: [0, 0],
-                    extent: [rows, w],
-                    transposed: false,
-                };
-                let (pid, _) =
-                    self.bufs[c].copy_blocks(self.mesh.card(c), ids[c], &[mv], [rows, w])?;
-                cards[c].push(Part {
-                    id: pid,
-                    col0,
-                    cols: w,
-                });
-            }
-        }
-        for c in 0..2 {
-            self.bufs[c].free(self.mesh.card(c), ids[c]);
-        }
+        self.place_parts(id, &segments)?;
         if PERTURB.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            if let Some(part) = cards[1].first_mut() {
+            let Some(Placed::Parts(p)) = self.placed.get_mut(&id) else {
+                unreachable!("placed above")
+            };
+            if let Some(part) = p.cards[1].first_mut() {
                 let (scaled, _) = self.bufs[1].eltwise(
                     self.mesh.card(1),
                     tt_kernels::kind::MUL_SCALAR,
@@ -1014,9 +1841,30 @@ where
                 part.id = scaled;
             }
         }
-        self.placed
-            .insert(id, Placed::Parts(Parts { rows, cols, cards }));
         Ok(())
+    }
+
+    fn place_heads(&mut self, id: BufferId, unit: usize) -> Result<(), TtError> {
+        // v1 keeps every split form off: a cache by heads would need them.
+        if AT_ONCE.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        let cols = match self.placed.get(&id) {
+            Some(Placed::Rep(ids)) => self.bufs[0].operand(ids[0])?.cols,
+            Some(_) => {
+                return Err(TtError::Device(format!(
+                    "tensor parallelism: buffer {id} is split already"
+                )))
+            }
+            None => return Err(TtError::Device(format!("no device buffer {id}"))),
+        };
+        let segment = [(cols, unit)];
+        check_units(&segment)?;
+        // One head: nothing to share, the state stays on both cards whole.
+        if (0..2).any(|c| deal_units(&segment, c).is_empty()) {
+            return Ok(());
+        }
+        self.place_parts(id, &segment)
     }
 
     fn upload(&mut self, v: &[f32], rows: usize, cols: usize) -> Result<BufferId, TtError> {
@@ -1073,7 +1921,9 @@ where
             return;
         };
         let card_ids: Vec<(usize, BufferId)> = match &p {
-            Placed::Rep(ids) | Placed::Pending(Pending { ids, .. }) => {
+            Placed::Rep(ids)
+            | Placed::Pending(Pending { ids, .. })
+            | Placed::Rows(Rows { ids, .. }) => {
                 vec![(0, ids[0]), (1, ids[1])]
             }
             Placed::Parts(parts) => (0..2)
@@ -1114,6 +1964,9 @@ where
         self.per_part("cast", id, |b, s, i| b.cast_float(s, i, bf16))
     }
     fn cast_block(&mut self, a: BlockArg, bf16: bool) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let Some(r) = self.split_cast(a, bf16)? {
+            return Ok(r);
+        }
         self.rep_op("cast", |b, s, m| b.cast_block(s, m.blk(a)?, bf16))
     }
     fn cast_bfp(
@@ -1170,6 +2023,9 @@ where
         mkn: [usize; 3],
         fidelity: Fidelity,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let Some(bp) = self.one_part(b) {
+            return self.batched_heads(a, bp, items, mkn, fidelity, BatchedLayout::STACKED);
+        }
         let (route, budget) = (self.route, self.budget);
         self.rep_op("float_matmul", |bf, s, m| {
             bf.matmul_batched(
@@ -1204,6 +2060,9 @@ where
         layout: BatchedLayout,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (route, fidelity, budget) = (self.route, self.fidelity, self.budget);
+        if let Some(bp) = self.one_part(b) {
+            return self.batched_heads(a, bp, items, mkn, fidelity, layout);
+        }
         self.rep_op("float_matmul", |bf, s, m| {
             bf.matmul_batched(
                 s,
@@ -1339,6 +2198,9 @@ where
         head: usize,
         bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let Some(r) = self.split_rope(x, cos, sin, head, bf16)? {
+            return Ok(r);
+        }
         self.rep_op("rope", |bf, s, m| {
             bf.rope_blocks(s, m.blk(x)?, m.blk(cos)?, m.blk(sin)?, head, bf16)
         })
@@ -1378,6 +2240,9 @@ where
         mask: BufferId,
         scale: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if matches!(self.placed.get(&x), Some(Placed::Rows(_))) {
+            return self.softmax_heads(x, mask, scale);
+        }
         self.rep_op("softmax", |bf, s, m| {
             bf.softmax_rows(s, m.id(x)?, m.id(mask)?, scale)
         })
@@ -1435,6 +2300,18 @@ where
         sinks: Option<[BufferId; 2]>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (route, fidelity, budget) = (self.route, self.fidelity, self.budget);
+        if let (Some(kp), Some(vp)) = (self.one_part(buffers[1]), self.one_part(buffers[2])) {
+            return self.attention_heads(
+                buffers,
+                kp,
+                vp,
+                items,
+                place,
+                dims,
+                scale,
+                sinks.is_some(),
+            );
+        }
         self.rep_op("attention", |bf, s, m| {
             let b = [
                 m.id(buffers[0])?,
@@ -1455,6 +2332,9 @@ where
         moves: &[BlockMove],
         dims: [usize; 2],
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let Some(r) = self.split_copy(a, moves, dims)? {
+            return Ok(r);
+        }
         self.rep_op("copy", |bf, s, m| bf.copy_blocks(s, m.id(a)?, moves, dims))
     }
     fn repack(
@@ -1567,6 +2447,26 @@ where
         values: BufferId,
         column: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let Some(parts) = self.one_part(table) {
+            let whole = match self.placed.get(&values) {
+                Some(Placed::Rep(ids)) | Some(Placed::Pending(Pending { ids, .. })) => {
+                    let t = self.bufs[0].operand(ids[0])?;
+                    [t.rows, t.cols]
+                }
+                _ => {
+                    let ids = self.rep_ids_mapped(values, "scatter")?;
+                    let t = self.bufs[0].operand(ids[0])?;
+                    [t.rows, t.cols]
+                }
+            };
+            let block = BlockArg {
+                id: values,
+                at: [0, 0],
+                dims: whole,
+            };
+            let made = self.write_heads(table, parts, indices, block, column, false)?;
+            return Ok(made.expect("a copy"));
+        }
         self.rep_op("scatter", |bf, s, m| {
             bf.scatter_rows(s, m.id(table)?, m.id(indices)?, m.id(values)?, column)
         })
@@ -1578,12 +2478,28 @@ where
         values: BlockArg,
         column: bool,
     ) -> Result<(), TtError> {
+        if let Some(parts) = self.one_part(table) {
+            self.write_heads(table, parts, indices, values, column, true)?;
+            return Ok(());
+        }
         self.each("scatter", |bf, s, m| {
             bf.scatter_rows_into(s, m.id(table)?, m.id(indices)?, m.blk(values)?, column)
         })?;
         Ok(())
     }
     fn copy_into(&mut self, src: BufferId, dst: BufferId) -> Result<(), TtError> {
+        // A state placed by heads written back over one placed alike: each card its part.
+        if let (Some(sp), Some(dp)) = (self.one_part(src), self.one_part(dst)) {
+            if (0..2).any(|c| (sp[c].col0, sp[c].cols) != (dp[c].col0, dp[c].cols)) {
+                return Err(TtError::unsupported(
+                    "tensor parallelism: a copy between tensors placed by heads differently",
+                ));
+            }
+            for c in 0..2 {
+                self.bufs[c].copy_into(self.mesh.card(c), sp[c].id, dp[c].id)?;
+            }
+            return Ok(());
+        }
         self.each("copy", |bf, s, m| bf.copy_into(s, m.id(src)?, m.id(dst)?))?;
         Ok(())
     }
@@ -1903,50 +2819,29 @@ pub(crate) fn kmd_tp_engine(
 
 /// Deal `weight` (a `[K, N]` linear weight, as Burn's `Linear` keeps it) over a tensor-parallel
 /// device's cards along `dim` (1, its columns: the outputs), `segments` the widths of the matrices
-/// fused side by side in it (`[q, k, v]`; `[gate, up]`; `[N]` for one), each split on its own
-/// (`docs/plans/tensor-parallelism.md` T4): what a model's loader calls on each projection, the
-/// same call for any model. On one card it does nothing. A weight that is not a plain device or
-/// host matrix (a view, a transposed one) is refused by name.
+/// fused side by side in it (`[q, k, v]`; `[gate, up]`; `[N]` for one), each split on its own,
+/// in whole tile columns (`docs/plans/tensor-parallelism.md` T4): what a model's loader calls on
+/// each projection, the same call for any model. On one card it does nothing. A weight that is
+/// not a plain device or host matrix (a view, a transposed one) is refused by name.
 pub fn place_split<B: burn_backend::Backend>(
     weight: &burn_tensor::Tensor<B, 2>,
     dim: usize,
     segments: &[usize],
 ) -> Result<(), TtError> {
-    use burn_tensor::TensorPrimitive;
-    use std::any::{Any, TypeId};
-    fn cast<F: 'static, X: 'static>(x: F) -> Option<X> {
-        (Box::new(x) as Box<dyn Any>)
-            .downcast::<X>()
-            .ok()
-            .map(|b| *b)
-    }
-    let t: crate::TtTensor = if TypeId::of::<B>() == TypeId::of::<crate::TtBackend>() {
-        let w: burn_tensor::Tensor<crate::TtBackend, 2> =
-            cast(weight.clone()).expect("checked above");
-        match w.into_primitive() {
-            TensorPrimitive::Float(t) => t,
-            TensorPrimitive::QFloat(_) => {
-                return Err(TtError::unsupported(
-                    "tensor parallelism: a quantized weight split over the cards",
-                ))
-            }
-        }
-    } else {
-        #[cfg(feature = "fusion")]
-        if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
-            let w: burn_tensor::Tensor<crate::Tt, 2> = cast(weight.clone()).expect("checked above");
-            match w.into_primitive() {
-                TensorPrimitive::Float(t) => crate::fusion::resolve_float_tensor(&t),
-                TensorPrimitive::QFloat(_) => {
-                    return Err(TtError::unsupported(
-                        "tensor parallelism: a quantized weight split over the cards",
-                    ))
-                }
-            }
-        } else {
-            return Ok(());
-        }
-        #[cfg(not(feature = "fusion"))]
+    let units: Vec<(usize, usize)> = segments.iter().map(|&w| (w, 32)).collect();
+    place_split_units(weight, dim, &units)
+}
+
+/// [`place_split`] with each segment dealt in whole `units` (`(width, unit)`): a projection whose
+/// outputs are heads (`q` by a key/value head's query heads, `groups head_dim`; `k` and `v` by
+/// `head_dim`), so each card holds whole heads and attention runs by head with no exchange
+/// (T4 v2). A unit is whole tile columns (a multiple of 32); others are refused by name.
+pub fn place_split_units<B: burn_backend::Backend>(
+    weight: &burn_tensor::Tensor<B, 2>,
+    dim: usize,
+    segments: &[(usize, usize)],
+) -> Result<(), TtError> {
+    let Some(t) = primitive(weight)? else {
         return Ok(());
     };
     if t.is_view() || t.is_transposed() {
@@ -1956,6 +2851,63 @@ pub fn place_split<B: burn_backend::Backend>(
     }
     let d = t.to_dram();
     crate::server::place_split(t.device, d.buffer.id, dim, segments.to_vec())
+}
+
+/// Place a model's state `tensor` (a position-major KV cache, `[.., positions, kv_heads
+/// head_dim]`, its matrix `[positions, kv_heads head_dim]`) by heads over a tensor-parallel
+/// device's cards: each card holds only its key/value heads' columns (`unit`, a head's
+/// `head_dim`, a multiple of 32), a tensor of half the columns, so half the GDDR (T4 v2). The
+/// state is then written and read by head (its row writes, decode attention, a prompt chunk's
+/// batched products), each card its heads; any other reader is refused by name. A model-generic
+/// call a cache makes when it is made; on one card, or under `TT_TP_GATHER=at-once` (v1), it does
+/// nothing, and a single head stays whole on both cards.
+pub fn place_heads<B: burn_backend::Backend, const D: usize>(
+    tensor: &burn_tensor::Tensor<B, D>,
+    unit: usize,
+) -> Result<(), TtError> {
+    let Some(t) = primitive(tensor)? else {
+        return Ok(());
+    };
+    if t.is_view() || t.is_transposed() {
+        return Err(TtError::unsupported(
+            "tensor parallelism: a state placed by heads must own its buffer, not be a view",
+        ));
+    }
+    let d = t.to_dram();
+    crate::server::place_heads(t.device, d.buffer.id, unit)
+}
+
+/// `tensor`'s burn-tt primitive, `None` on another backend.
+fn primitive<B: burn_backend::Backend, const D: usize>(
+    tensor: &burn_tensor::Tensor<B, D>,
+) -> Result<Option<crate::TtTensor>, TtError> {
+    use burn_tensor::TensorPrimitive;
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, X: 'static>(x: F) -> Option<X> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<X>()
+            .ok()
+            .map(|b| *b)
+    }
+    let quantized =
+        || TtError::unsupported("tensor parallelism: a quantized tensor split over the cards");
+    if TypeId::of::<B>() == TypeId::of::<crate::TtBackend>() {
+        let w: burn_tensor::Tensor<crate::TtBackend, D> =
+            cast(tensor.clone()).expect("checked above");
+        return match w.into_primitive() {
+            TensorPrimitive::Float(t) => Ok(Some(t)),
+            TensorPrimitive::QFloat(_) => Err(quantized()),
+        };
+    }
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        let w: burn_tensor::Tensor<crate::Tt, D> = cast(tensor.clone()).expect("checked above");
+        return match w.into_primitive() {
+            TensorPrimitive::Float(t) => Ok(Some(crate::fusion::resolve_float_tensor(&t))),
+            TensorPrimitive::QFloat(_) => Err(quantized()),
+        };
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -1979,6 +2931,30 @@ mod tests {
         // Too narrow to share: card 0 alone.
         assert_eq!(deal(&[20], 0), [(0, 20)]);
         assert!(deal(&[20], 1).is_empty());
+    }
+
+    #[test]
+    fn segments_are_dealt_whole_units_first() {
+        // `q | k | v` by heads: 3 key/value heads of 64, 2 query heads each.
+        let by_heads = [(384, 128), (192, 64), (192, 64)];
+        check_units(&by_heads).unwrap();
+        assert_eq!(deal_units(&by_heads, 0), [(0, 256), (384, 128), (576, 128)]);
+        assert_eq!(deal_units(&by_heads, 1), [(256, 128), (512, 64), (704, 64)]);
+        // Units of 32 are `deal`'s.
+        assert_eq!(deal_units(&[(100, 32)], 0), deal(&[100], 0));
+        // A head narrower than a tile, or a segment not a whole number of heads: refused.
+        assert!(check_units(&[(96, 48)]).is_err());
+        assert!(check_units(&[(96, 64)]).is_err());
+        assert!(check_units(&[(0, 32)]).is_err());
+        // Ranges.
+        assert!(covers(&[(0, 64), (64, 32)], 32, 64));
+        assert!(!covers(&[(0, 64), (96, 32)], 32, 96));
+        assert_eq!(
+            merged(vec![(64, 32), (0, 64), (128, 32)]),
+            [(0, 96), (128, 32)]
+        );
+        assert!(meet(&[(0, 64)], &[(32, 64)]));
+        assert!(!meet(&[(0, 64)], &[(64, 64)]));
     }
 
     fn reserve(tiles: usize) -> Reserve {

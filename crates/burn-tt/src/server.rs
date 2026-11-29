@@ -179,15 +179,23 @@ pub trait Engine {
     /// Forget one.
     fn free(&mut self, _id: BufferId) {}
     /// Place weight `id` (`[K, N]`) split along `dim` over a tensor-parallel device's cards
-    /// (`docs/plans/tensor-parallelism.md` T4): `segments`, the widths of the matrices fused along
-    /// `dim` (`[q, k, v]`, `[gate, up]`, or the whole), each dealt over the cards. One card holds
-    /// everything: nothing to do.
+    /// (`docs/plans/tensor-parallelism.md` T4): `segments`, `(width, unit)` of the matrices fused
+    /// along `dim` (`[q, k, v]`, `[gate, up]`, or the whole), each dealt over the cards in whole
+    /// units (32, a tile column; a head's or a key/value head's query heads' width, so that a
+    /// head's columns stay on one card). One card holds everything: nothing to do.
     fn place_split(
         &mut self,
         _id: BufferId,
         _dim: usize,
-        _segments: &[usize],
+        _segments: &[(usize, usize)],
     ) -> Result<(), TtError> {
+        Ok(())
+    }
+    /// Place a model's state `id` (a KV cache's `[positions, kv_heads head_dim]` matrix) by its
+    /// columns' `unit`s (a key/value head's `head_dim`) over a tensor-parallel device's cards:
+    /// each card holds its heads' columns only (`docs/plans/tensor-parallelism.md` T4 v2). One
+    /// card holds everything: nothing to do.
+    fn place_heads(&mut self, _id: BufferId, _unit: usize) -> Result<(), TtError> {
         Ok(())
     }
     /// `op(A) @ op(B)`, each operand transposed if asked and in its own storage format (F32,
@@ -5289,11 +5297,19 @@ pub(crate) fn place_split(
     device: TtDevice,
     id: BufferId,
     dim: usize,
-    segments: Vec<usize>,
+    segments: Vec<(usize, usize)>,
 ) -> Result<(), TtError> {
     try_run(device, move |engine, ids| {
         ids.healthy()?;
         engine.place_split(ids.get(id)?, dim, &segments)
+    })?
+}
+
+/// [`Engine::place_heads`] for buffer `id`, waited for.
+pub(crate) fn place_heads(device: TtDevice, id: BufferId, unit: usize) -> Result<(), TtError> {
+    try_run(device, move |engine, ids| {
+        ids.healthy()?;
+        engine.place_heads(ids.get(id)?, unit)
     })?
 }
 

@@ -8785,6 +8785,43 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// [`Session::copy_blocks`] of blocks that need not cover the output
+    /// ([`tensor::copy_blocks_with`]), into `into` where given (a tensor the caller holds or a
+    /// column view of one; nothing of it is freed on an error), else into a new `dims` tensor
+    /// whose tiles no block names are unwritten. The same moves as [`Session::copy_blocks`]'s,
+    /// so the same bits where they write. Tensor parallelism's copy of the blocks a card holds
+    /// (`docs/plans/tensor-parallelism.md` T4 v2). The result's padding is undefined.
+    pub fn copy_blocks_partial(
+        &mut self,
+        t: &DramTensor,
+        moves: &[tensor::BlockMove],
+        dims: [usize; 2],
+        into: Option<&DramTensor>,
+    ) -> Result<Option<DramTensor>, TensorError> {
+        if let Some(x) = into {
+            self.drop_twin(x)?;
+        }
+        let units = self.spread_for(dims[0].div_ceil(32) * dims[1].div_ceil(32));
+        let work = tensor::copy_blocks_with(
+            &mut self.dram_state()?.alloc,
+            t,
+            moves,
+            dims,
+            units,
+            into,
+            true,
+        )?;
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(match into {
+            Some(x) => {
+                x.set_pad(tensor::Pad::Undefined);
+                None
+            }
+            None => Some(out),
+        })
+    }
+
     /// Rows of `sources` gathered into a new tensor ([`tensor::gather_rows`]):
     /// an embedding's lookup on the card. Its padding is zero only where every
     /// source's is and the rows fill whole tiles.
@@ -9324,6 +9361,57 @@ impl<T: Transport> Session<T> {
         let out = self.execute_on(work, units, RESET_BUDGET)?;
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
+    }
+
+    /// [`Session::rope_as`] written into `into` (a column view of a tensor the caller holds,
+    /// `DramTensor::cols_view`), of `x`'s block's dims, its element the result's: tensor
+    /// parallelism's RoPE on each card's heads, into its columns of a whole-width tensor that an
+    /// exchange completes (`docs/plans/tensor-parallelism.md` T4 v2). The same jobs as
+    /// [`Session::rope_as`]'s, so the same bits; any twin of `into`'s allocation is dropped, and
+    /// nothing of `into` is freed on an error.
+    pub fn rope_into(
+        &mut self,
+        x: tensor::BlockOperand<'_>,
+        cos: tensor::BlockOperand<'_>,
+        sin: tensor::BlockOperand<'_>,
+        head: usize,
+        into: &DramTensor,
+    ) -> Result<(), TensorError> {
+        self.drop_twin(into)?;
+        let tiles = x.dims[0].div_ceil(32) * x.dims[1].div_ceil(32);
+        let units = self.spread_for(tiles);
+        let work = tensor::rope_blocks_into(
+            &mut self.dram_state()?.alloc,
+            x,
+            cos,
+            sin,
+            head,
+            units,
+            into.elem,
+            Some(into),
+        )?;
+        // The work's `out` is an alias of `into`: freeing it on an error frees nothing.
+        self.execute_on(work, units, RESET_BUDGET)?;
+        into.set_pad(tensor::Pad::Undefined);
+        Ok(())
+    }
+
+    /// [`Session::cast_block`] written into `into` (a column view of a tensor the caller holds),
+    /// of the block's dims, its element `into`'s: tensor parallelism's cast of each card's
+    /// columns (a value head's, to a BF16 cache's type) into its columns of a whole-width tensor.
+    /// The same jobs, so the same bits; nothing of `into` is freed on an error.
+    pub fn cast_block_into(
+        &mut self,
+        block: tensor::BlockOperand<'_>,
+        into: &DramTensor,
+    ) -> Result<(), TensorError> {
+        self.drop_twin(into)?;
+        let units = self.spread_for(block.dims[0].div_ceil(32) * block.dims[1].div_ceil(32));
+        let overlap = self.overlap();
+        let mut op = crate::tile_op::cast(block, into.elem)?;
+        let work = op.build_into(&mut self.dram_state()?.alloc, units, overlap, Some(into))?;
+        self.execute_on(work, units, RESET_BUDGET)?;
+        Ok(())
     }
 
     /// The index of the `[1, cols]` F32 row `a`'s largest element as a `[1, 1]` I32, or of each of
@@ -10272,6 +10360,59 @@ impl<T: Transport> Session<T> {
         let out = out?;
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
+    }
+
+    /// [`Session::attention_rows`] written into `into` (a tensor the caller holds, of
+    /// `place.out`'s dims, F32): only the items' output rows are written, the rest left as it is
+    /// (`attention::attention_rows_into`). Tensor parallelism runs each card's key/value heads,
+    /// over its part of a cache placed by heads, into its columns of one whole-width context,
+    /// which an exchange completes (`docs/plans/tensor-parallelism.md` T4 v2). The same jobs as
+    /// [`Session::attention_rows`]'s for these items, so the same bits; no twin is made, any
+    /// twin of `into`'s allocation is dropped, and nothing of `into` is freed on an error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_rows_into(
+        &mut self,
+        q: &DramTensor,
+        k: &DramTensor,
+        v: &DramTensor,
+        mask: &DramTensor,
+        items: &[crate::attention::Item],
+        place: crate::attention::Placement,
+        dims: [usize; 4],
+        scale: f32,
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+        into: &DramTensor,
+    ) -> Result<(), TensorError> {
+        self.drop_twin(into)?;
+        let [_, d, l, dv] = dims;
+        let work = items.len() * (d / 32 + dv / 32) * l.div_ceil(32);
+        let heads = items.len() * crate::attention::probe_runs(l);
+        let units = self.spread_for(work).min(heads).max(1);
+        let unpack_b = self.unpack_transposed_b;
+        let work = crate::attention::attention_rows_into(
+            &mut self.dram_state()?.alloc,
+            q,
+            k,
+            v,
+            mask,
+            items,
+            place,
+            dims,
+            scale,
+            route,
+            fidelity,
+            unpack_b,
+            None,
+            units,
+            None,
+            Some(into),
+        )?;
+        let units = crate::attention::job_units(units, work.jobs.len());
+        self.execute_on(work, units, budget)?;
+        into.set_pad(tensor::Pad::Undefined);
+        Ok(())
     }
 
     /// [`Session::matmul_dram_batched`] with the left operand, the output, or

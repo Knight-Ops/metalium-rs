@@ -643,18 +643,32 @@ impl<B: Backend> Llama<B> {
     /// a [`crate::quant`] plan stores the weights, which then stores each card's parts. The
     /// embedding table stays on both cards (its lookup reads any row); a tied head reading it is
     /// dealt by the engine itself. Model-generic: it names `Linear`s and their fused widths.
+    ///
+    /// `q`, `k` and `v` are dealt by heads (T4 v2, attention by head): `k` and `v` in whole
+    /// `head_dim`s and `q` in whole groups of a key/value head's query heads (`groups head_dim`),
+    /// so each card holds whole key/value heads and their query heads, as the cache placed by
+    /// heads ([`FixedCache`]) does: RoPE, the cache's writes and attention then run on each card's
+    /// heads with no exchange. Where `head_dim` is not whole tiles, by tile columns.
     pub fn place_split(self) -> Result<Self, burn_tt::TtError> {
         let split =
             |l: &Linear<B>, widths: &[usize]| burn_tt::tp::place_split(&l.weight.val(), 1, widths);
+        let by = |l: &Linear<B>, segments: &[(usize, usize)]| {
+            burn_tt::tp::place_split_units(&l.weight.val(), 1, segments)
+        };
         let c = self.config;
         let (q, kv) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
+        let (qu, ku) = match c.head_dim % 32 {
+            0 => (c.groups() * c.head_dim, c.head_dim),
+            _ => (32, 32),
+        };
         for layer in &self.layers {
             let a = &layer.self_attn;
             match &a.qkv {
-                Some(qkv) => split(qkv, &[q, kv, kv])?,
+                Some(qkv) => by(qkv, &[(q, qu), (kv, ku), (kv, ku)])?,
                 None => {
-                    for (p, w) in [(&a.q_proj, q), (&a.k_proj, kv), (&a.v_proj, kv)] {
-                        split(part(p), &[w])?;
+                    for (p, w, u) in [(&a.q_proj, q, qu), (&a.k_proj, kv, ku), (&a.v_proj, kv, ku)]
+                    {
+                        by(part(p), &[(w, u)])?;
                     }
                 }
             }
