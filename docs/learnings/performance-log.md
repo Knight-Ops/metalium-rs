@@ -557,6 +557,12 @@ the whole step one trace a card (`tt_mnist::dp::TracedDpMesh`).
 - **Z-#5 killed:** MNIST's six copies' run reads ~22.9 us a replay, 1.7% of the step (`TT_PROFILE_DETAIL=full`); the
   transformer's update fell outside its profile's stamp windows (estimated 0.5-1.6%).
 
+- **After the TP list fix** (`aef418b`; owner, `f4aa420`): MNIST **2.58 ms** per 128 images (49,552/s, **1.00x** one
+  card's 1.29 ms per 64), issue 0.435, wait 1.604, write 0.175; the transformer **4.20 ms** per 8 (1,903/s, **1.79x**),
+  issue 0.058. The lists are no longer reloaded; MNIST's issue is its traces' unit starts: up to 120 units a card
+  against the transformer's 16 (one-card profiles), ~1.8 us a unit (`CALL` over the BAR), two cards in turn: W9's
+  "replay's start".
+
 ## F2: an Ethernet hop and a two-card exchange, device-driven (2026-11-29, cards 0 and 1)
 
 Roadmap W10, `docs/plans/tensor-parallelism.md` T1. The E1 movers' queue mode: lists loaded once, each transfer started

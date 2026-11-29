@@ -424,6 +424,40 @@ either syncs (`Session::defer_sync` / `finish_deferred`), which also fixes the p
 run: the issue falls from 0.76 / 0.31 ms to ~0.05 (two trace starts), MNIST **~2.1 ms (~1.3x one card)**, the
 transformer **~4.2 ms (~1.8x)**; the pair profile now runs and splits the wait.
 
+**After the TP list fix** (owner's runs at `f4aa420`, cards reset first; `tp-mesh` held at `aef418b`, its ring
+`0e23e41` having missed its kill line):
+
+| Run (Ethernet, bucketed, one trace a card) | Step | Throughput | Against one card | Rank 0: write / issue / wait / read | Predicted |
+|---|---|---|---|---|---|
+| MNIST | **2.58 ms / 128** | 49,552 images/s | **1.00x** (one card 1.29 ms / 64) | 0.175 / **0.435** / 1.604 / 0.013 | ~2.1 ms, ~1.3x |
+| Transformer | **4.20 ms / 8** | 1,903 sequences/s | **1.79x** (one card 3.77) | 0.025 / 0.058 / 3.941 / - | ~4.2 ms, ~1.8x |
+
+**MNIST's 0.435 ms issue is not a list reload.** The transformer's issue fell to 0.058 with the same code, and the
+lists are reloaded only for another trace or an eager exchange, neither of which a DP step has. What is left in
+`Mesh::replay` is each card's `Session::replay`: per unit the trace runs on, a programs check, a catch-up check and a
+`CALL` entry written to the unit's mover ring over the uncached BAR, card 0's units then card 1's, on the pair's one
+thread. The one-card profiles (`target/profile/train`, `train_tf`, card 0) give the units: **MNIST's trace runs on up
+to 120 units** (its ops on 64, 100 and 120), **the transformer's on at most 16** (4-8 mostly); neither puts programs
+back (0 bytes restored) and neither has lists queued before a replay. So the issue is **2 x 120 = 240 unit starts for
+MNIST and 2 x 16 = 32 for the transformer, ~1.8 us each in both** (0.435 / 240, 0.058 / 32): W9's "replay's start"
+cost, which one card pays too (~0.22 ms of its 1.29 ms MNIST step), paid twice in a row here. Card 1's trace starts
+~0.22 ms after card 0's, and card 0's first wait for an exchange includes it.
+
+**MNIST's step, accounted** (2.58 ms): the batch writes 0.175 (both cards in turn, one thread), the issue 0.435, the wait
+1.604 (each card's own work ~1.05, as one card's 1.29 less its write and issue; the exchange ~0.25; the fold ~0.1; card
+1's later start ~0.2), the read 0.013, and ~0.35 of host round trips and staging between (the pair's jobs, the batch
+payloads). The two cards' throughput only equals one card's because the host's share of the step (writes, unit
+starts, round trips: ~1 ms) is paid once a card and serially.
+
+**Levers, in order of size** (none the DP lane's to build; asked of the owners):
+1. **Start a trace's units without a `CALL` a unit** (W9, "The replay's start"; tt-kernels / firmware): one write that
+   unit 0 fans out over the NoC. Saves ~0.4 ms a MNIST step here (~0.2 on one card): MNIST ~2.15 ms, **~1.2x**.
+2. **Issue the two cards concurrently** (`Mesh::replay`'s `on_both`, and the inputs' writes, from two threads, TP
+   lane): the serial halves overlap (~0.22 issue + ~0.09 writes) and card 1 no longer starts late (~0.2 of the wait):
+   with 1., MNIST **~1.7 ms, ~1.5x**; alone, ~2.1 ms, ~1.23x.
+3. The exchange's remaining ~0.25 ms (Z-#3; the TP ring missed its kill line, so it stays parked): ~0.15 ms more.
+The transformer is at its prediction (1.79x); its host share is small (16 units a card).
+
 ## Stage 3: from the zero-copy proposal (queued; measure first)
 
 The TP lane's proposal (`docs/proposals/zero-copy.md` on `tp-mesh`, read-only here) ranks two training items.
