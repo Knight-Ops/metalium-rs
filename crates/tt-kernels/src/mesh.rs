@@ -552,7 +552,12 @@ impl<T: Transport> Mesh<T> {
             id,
         })
     }
+}
 
+impl<T: Transport> Mesh<T>
+where
+    Session<T>: Send,
+{
     /// Run a mesh trace again: both cards' traces replayed, each sender's list
     /// holding the capture's transfers. The replayed ops ring and wait for
     /// the same counts the capture's did.
@@ -566,6 +571,12 @@ impl<T: Transport> Mesh<T> {
     /// before either card started (run `1795968174`: ~24 us of a 39.3-us
     /// exchange at `[1, 512]`, ~0.76 ms of MNIST's data-parallel step).
     /// The sender is still settled first (its last replay's sources read).
+    ///
+    /// **Both cards' replays are issued at once** ([`Mesh::each_card`]): a
+    /// replay's start is a few uncached writes a unit (~1.8 us; 120 units a
+    /// card), so issued one card after the other, card 1 started ~0.22 ms
+    /// after card 0 and every exchange waited for it (the data-parallel
+    /// lane's meter, MNIST's 0.435-ms replay issue).
     pub fn replay(&mut self, t: &MeshTrace) -> Result<()> {
         for s in 0..2 {
             if t.captured.lists[s].is_empty() {
@@ -578,14 +589,50 @@ impl<T: Transport> Mesh<T> {
                 self.loaded[s] = Some(t.id);
             }
         }
-        self.on_both(|m, c| {
-            m.cards[c].session.replay(t.traces[c]).map_err(on(c))?;
+        for c in &mut self.cards {
+            c.session.defer_sync(true);
+        }
+        let traces = t.traces;
+        let issued = self.each_card(|c, s| s.replay(traces[c]));
+        let mut first = Ok(());
+        for (c, (card, r)) in self.cards.iter_mut().zip(issued).enumerate() {
+            card.session.defer_sync(false);
+            let finished = card.session.finish_deferred();
+            if first.is_ok() {
+                first = r.and(finished).map_err(on(c));
+            }
             let sent = t.captured.lists[c].len() as u32;
-            m.cards[c].rung = m.cards[c].rung.wrapping_add(sent);
-            Ok(())
-        })
+            card.rung = card.rung.wrapping_add(sent);
+        }
+        first
     }
 
+    /// `f` on both cards' sessions at once, card 0's on this thread and card
+    /// 1's on another, where the transports allow it (silicon: two devices,
+    /// each its own file); one after the other, card 0 first, on a simulator
+    /// (ttsim is one process-wide library and is not reentrant). Each
+    /// card's result, in card order. For the host's per-card work around a
+    /// replay that need not wait for the other card: its start, a trace's
+    /// inputs written, its outputs read.
+    pub fn each_card<R: Send>(&mut self, f: impl Fn(usize, &mut Session<T>) -> R + Sync) -> [R; 2] {
+        let simulated = self
+            .cards
+            .iter_mut()
+            .any(|c| c.session.device().transport().is_simulated());
+        let [c0, c1] = &mut self.cards;
+        if simulated {
+            let r0 = f(0, &mut c0.session);
+            return [r0, f(1, &mut c1.session)];
+        }
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| f(1, &mut c1.session));
+            let r0 = f(0, &mut c0.session);
+            [r0, other.join().expect("card 1's thread panicked")]
+        })
+    }
+}
+
+impl<T: Transport> Mesh<T> {
     /// Release a mesh trace's session traces.
     pub fn release(&mut self, t: MeshTrace) -> Result<()> {
         for l in &mut self.loaded {
