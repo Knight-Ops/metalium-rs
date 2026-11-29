@@ -307,3 +307,36 @@ fn a_withheld_half_is_reported_not_hung() {
         let _ = got;
     });
 }
+
+/// `silicon_bench_mesh_exchange`'s chain, short: a trace of exchanges, each
+/// sending what the last received (every one waits for the one before on
+/// both cards), replayed; an even number of swaps returns each card its own
+/// row. Rows of 2,048 need more than one transfer's worth each.
+#[test]
+fn a_trace_of_chained_exchanges_replays() {
+    with_mesh(|mesh| {
+        const CHAIN: usize = 6;
+        for cols in [512usize, 2048] {
+            let x = [fractions(40, cols), fractions(41, cols)];
+            let start: Vec<DramTensor> = (0..2)
+                .map(|c| mesh.card(c).upload(&x[c], 1, cols).unwrap())
+                .collect();
+            mesh.sync().unwrap();
+            mesh.begin_trace().unwrap();
+            let mut cur = [start[0].clone(), start[1].clone()];
+            for _ in 0..CHAIN {
+                cur = mesh.exchange([&cur[0], &cur[1]]).unwrap();
+            }
+            let trace = mesh.end_trace().unwrap();
+            for _ in 0..3 {
+                mesh.replay(&trace).unwrap();
+                mesh.sync().unwrap();
+            }
+            for c in 0..2 {
+                let got = mesh.card(c).download(&cur[c]).unwrap();
+                assert_eq!(bits(&got), bits(&x[c]), "[1, {cols}], card {c}");
+            }
+            mesh.release(trace).unwrap();
+        }
+    });
+}

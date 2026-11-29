@@ -184,6 +184,52 @@ pub struct Transfer {
     pub signal: Signal,
 }
 
+/// One piece of a vectored entry ([`Entry::Pieces`]): GDDR or Tensix L1 on
+/// each side (never the staging or landing buffer).
+#[derive(Copy, Clone, Debug)]
+pub struct Piece {
+    pub src: Source,
+    pub dst: Dest,
+    pub len: u32,
+}
+
+/// An entry of a queue: one transfer, or many pieces gathered into one send
+/// and scattered on arrival, with one acknowledgement and one signal
+/// (`mover::queue::VECTORED`).
+#[derive(Clone, Debug)]
+pub enum Entry {
+    One(Transfer),
+    Pieces { pieces: Vec<Piece>, signal: Signal },
+}
+
+impl From<Transfer> for Entry {
+    fn from(t: Transfer) -> Self {
+        Entry::One(t)
+    }
+}
+
+/// The stage offsets of `pieces`, in order, each 16-aligned and, for a GDDR
+/// source, congruent with it mod 64; and the bytes the data takes.
+fn stage_offsets(pieces: &[Piece]) -> (Vec<u32>, u32) {
+    let mut at = 0u32;
+    let mut offs = Vec::with_capacity(pieces.len());
+    for p in pieces {
+        let mut off = at.next_multiple_of(16);
+        if let Source::Dram(r) = p.src {
+            let want = (r.offset() % 64) as u32;
+            off += (want + 64 - off % 64) % 64;
+        }
+        offs.push(off);
+        at = off + p.len;
+    }
+    (offs, at.next_multiple_of(16))
+}
+
+/// The bytes a vectored entry stages: its data and its pieces.
+pub fn vectored_bytes(pieces: &[Piece]) -> u64 {
+    u64::from(stage_offsets(pieces).1) + pieces.len() as u64 * mover::queue::PIECE_BYTES
+}
+
 /// The mover running on both ends of a link.
 pub struct Mover {
     link: Link,
@@ -459,6 +505,22 @@ impl Mover {
         list: &[Transfer],
         limit: u32,
     ) -> Result<u32> {
+        let entries: Vec<Entry> = list.iter().map(|&t| Entry::One(t)).collect();
+        self.load_entries(d, w, dir, doorbell, &entries, limit)
+    }
+
+    /// [`Mover::load_queue`] for a list that may hold vectored entries
+    /// ([`Entry::Pieces`]), whose pieces are laid from the first of
+    /// `mover::queue::PIECES`.
+    pub fn load_entries<T: Transport>(
+        &mut self,
+        d: &mut Device<T>,
+        w: &Window,
+        dir: Dir,
+        doorbell: Doorbell,
+        list: &[Entry],
+        limit: u32,
+    ) -> Result<u32> {
         let (tile, i) = self.end(dir);
         if self.seq[i] != 0 {
             return Err(LinkError::Invalid(
@@ -469,21 +531,69 @@ impl Mover {
             return Err(LinkError::Invalid("a queue holds 1..=queue::MAX transfers"));
         }
         let mut bytes = Vec::with_capacity(list.len() * mover::queue::ENTRY_BYTES as usize);
-        for t in list {
-            let (sx, sy, sa) = source_words(t.src, t.len)?;
-            let (dx, dy, da) = dest_words(t.dst, t.len)?;
-            check_lengths(t.len, sa, da)?;
-            let (sig, sig_addr) = signal_words(t.signal)?;
-            for v in [
-                mover::queue::xy(sx as u8, sy as u8),
-                sa,
-                mover::queue::xy(dx as u8, dy as u8),
-                da,
-                t.len,
-                sig,
-                sig_addr,
-                0,
-            ] {
+        let mut pieces: Vec<u8> = Vec::new();
+        let mut n_pieces = 0u32;
+        for e in list {
+            let words = match e {
+                Entry::One(t) => {
+                    let (sx, sy, sa) = source_words(t.src, t.len)?;
+                    let (dx, dy, da) = dest_words(t.dst, t.len)?;
+                    check_lengths(t.len, sa, da)?;
+                    let (sig, sig_addr) = signal_words(t.signal)?;
+                    [
+                        mover::queue::xy(sx as u8, sy as u8),
+                        sa,
+                        mover::queue::xy(dx as u8, dy as u8),
+                        da,
+                        t.len,
+                        sig,
+                        sig_addr,
+                        0,
+                    ]
+                }
+                Entry::Pieces { pieces: ps, signal } => {
+                    if ps.is_empty() {
+                        return Err(LinkError::Invalid("a vectored entry with no pieces"));
+                    }
+                    if vectored_bytes(ps) > u64::from(mover::MAX_LEN) {
+                        return Err(LinkError::Invalid(
+                            "a vectored entry's data and pieces exceed one transfer",
+                        ));
+                    }
+                    let (offs, data) = stage_offsets(ps);
+                    let first = n_pieces;
+                    for (p, off) in ps.iter().zip(offs) {
+                        if matches!(p.src, Source::Staged) || matches!(p.dst, Dest::Landed) {
+                            return Err(LinkError::Invalid(
+                                "a piece names the staging or landing buffer",
+                            ));
+                        }
+                        let (sx, sy, sa) = source_words(p.src, p.len)?;
+                        let (dx, dy, da) = dest_words(p.dst, p.len)?;
+                        check_lengths(p.len, sa, da)?;
+                        for v in [
+                            mover::queue::xy(sx as u8, sy as u8),
+                            sa,
+                            off,
+                            p.len,
+                            mover::queue::xy(dx as u8, dy as u8),
+                            da,
+                            0,
+                            0,
+                        ] {
+                            pieces.extend_from_slice(&v.to_le_bytes());
+                        }
+                        n_pieces += 1;
+                    }
+                    if n_pieces > mover::queue::PIECES_MAX {
+                        return Err(LinkError::Invalid("more pieces than queue::PIECES_MAX"));
+                    }
+                    let (sig, sig_addr) = signal_words(*signal)?;
+                    let v = mover::queue::xy(mover::queue::VECTORED as u8, 0);
+                    [v, first, v, ps.len() as u32, data, sig, sig_addr, 0]
+                }
+            };
+            for v in words {
                 bytes.extend_from_slice(&v.to_le_bytes());
             }
         }
@@ -515,6 +625,9 @@ impl Mover {
             }
         }
         d.eth_write_fenced(w, tile, mover::queue::LIST, &bytes)?;
+        if !pieces.is_empty() {
+            d.eth_write_fenced(w, tile, mover::queue::PIECES, &pieces)?;
+        }
         for (addr, v) in [
             (mover::queue::DOORBELL_X, bx),
             (mover::queue::DOORBELL_Y, by),

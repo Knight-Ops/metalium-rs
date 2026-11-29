@@ -134,10 +134,16 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
   (each card's half into the other's slot, both directions on separate links). **Negative controls:** a transfer whose
   doorbell is never rung does not move (the destination keeps its sentinel, the signal stays 0); a wrong signal
   address is refused by the host before the list is loaded.
-- [ ] `silicon_bench_eth_hop` (silicon, cards 0 and 1; written and compiled, **not run**; in `cargo xtask bench`'s default list): the hop's latency at 4, 8, 16, 64 KiB as half
-  an E1-only ping-pong's round trip (host-timed over 1,000 round trips, and by E1's cycle counter); a two-card exchange
-  likewise; and the same exchange with each card's Tensix rung doorbell and Tensix wait. Checked bit for bit after
-  every timed run. **Records:** scoreboard row, performance-log entry. **Decides kill criterion 1.**
+- [ ] `silicon_bench_eth_hop` (silicon, cards 0 and 1; written and compiled, **not run**; in `cargo xtask bench`'s
+  default list): the hop's latency at 4, 8, 16, 64 KiB as half an E1-only ping-pong's round trip (host-timed over
+  1,000 round trips, and by card 0's E1 counter), over one link and over both; a two-card exchange chain rung and
+  signalled through Tensix credit words; GDDR to GDDR. Checked bit for bit after every timed chain.
+- [ ] `silicon_bench_mesh_exchange` (silicon, cards 0 and 1, sessions on every tile; written and compiled, **not run**;
+  its chain checked on ttsim by `step291_mesh_gather::a_trace_of_chained_exchanges_replays`): a trace of 96 chained
+  `Mesh::exchange`s of a decode row's halves (F32 `[1, 512]` and `[1, 2048]`, the bytes of BF16 `[1, 1024]` and
+  `[1, 4096]` as whole tiles), host-timed a replay over 96: **`g`, an exchange on the critical path as the split step
+  pays it (ops, barriers, vectored transfers). Decides kill criterion 1.** Also the eager exchange (enqueue and sync).
+  **Records:** scoreboard row, performance-log entry.
 
 ### T2. Per-card sessions on every tile
 - [x] `tt_kernels::mesh::Mesh`: two sessions, each opened by the caller on the tiles it chooses (`TileChoice::All` for
@@ -154,15 +160,18 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
   `tile_op::reuse`'s; the session's linked-op check skips `ARRIVED`. A sent tensor may be freed after `Mesh::settle`.
 - [x] Mesh traces with the exchanges inside each card's trace: `Mesh::begin_trace` / `end_trace` / `replay`; a replay
   reloads each sender's list with the capture's transfers, in order. No `Step::Transfer` returns to the host.
-- [x] Gate: `step291_mesh_gather` (ttsim dual chip, 4 of 4, 2026-11-29): an `N`-split product exchanged is bit for bit
+- [x] Gate: `step291_mesh_gather` (ttsim dual chip, 5 of 5, 2026-11-29): an `N`-split product exchanged is bit for bit
   the single card's (fractions, `K` = 256) and the host's exact product (integers); an op after the exchange reads the
   received half with no host wait between; a trace of products, exchange and consumer replays three new inputs as
   fresh runs; **negative control:** card 1's receiving E1 parked, card 1's sync is reported failed (the wait cancelled
   at the deadline), not hung. A mutation dropping one transfer an exchange fails all three positive tests.
 - [ ] The row form: a decode row's halves sent as their face rows, not whole 32-row tiles (2 KiB, not 64 KiB, a
   `[1, 1024]` BF16 half).
-- [ ] Each transfer waits for the previous one's acknowledgement (one landing buffer): a tensor of many uncoalesced
-  tiles pays a round trip a tile. Two landing halves, or tensors laid so a half is one range, before T4's timing.
+- [x] **Vectored entries** (`queue::VECTORED`, `link::Entry::Pieces`): a tensor's slots in many channels gathered into
+  one send, scattered on arrival, one acknowledgement and one signal; `Mesh::exchange` merges each channel's slots into
+  one piece. A decode row's half is one transfer (`step290`'s vectored gate: GDDR pieces in four channels and a Tensix
+  piece, nothing before the ring, one signal). Limits: 512 entries and 1,024 pieces a loaded list (a trace's
+  exchanges together), 128 KiB a transfer.
 - [ ] The E1 reads its doorbell over the NoC (one read a loop pass while a queue is loaded): measure against a mover
   `CREDIT` into E1's own L1 (a coordinate check in the B/NC images) in F2's third bench.
 

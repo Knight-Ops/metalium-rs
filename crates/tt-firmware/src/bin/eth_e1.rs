@@ -158,7 +158,135 @@ fn entry(i: u32) -> Transfer {
     }
 }
 
+/// The NIU's outstanding count is 8 bits wide, so a long vectored transfer
+/// waits after every `BATCH_REQUESTS` requests.
+const BATCH_REQUESTS: u32 = 64;
+
+/// Issue one NoC copy of `len` bytes between `tile` and local L1, in 16 KiB
+/// requests, without waiting for it, but never with more than
+/// [`BATCH_REQUESTS`] outstanding (`in_flight`: requests since the last wait).
+fn noc_issue(
+    me: (u8, u8),
+    tile: (u8, u8, u32),
+    local: u64,
+    len: u32,
+    into_local: bool,
+    in_flight: &mut u32,
+) {
+    let mut done = 0u32;
+    while done < len {
+        let n = (len - done).min(MAX_REQUEST_BYTES);
+        let remote = Endpoint {
+            x: tile.0,
+            y: tile.1,
+            addr: tile.2 + done,
+        };
+        let l = (local + done as u64) as u32;
+        let cmd = if into_local {
+            Command::Read {
+                from: remote,
+                to_local: l,
+                len: n,
+            }
+        } else {
+            Command::Write {
+                from_local: l,
+                to: remote,
+                len: n,
+            }
+        };
+        if noc::issue(Niu::Noc0, &cmd, me, TXN).is_err() {
+            fail(mover::error::ALIGNMENT);
+        }
+        *in_flight += 1;
+        if *in_flight >= BATCH_REQUESTS {
+            noc::wait(TXN);
+            *in_flight = 0;
+        }
+        done += n;
+    }
+}
+
+/// One piece of a vectored entry: `(src (x, y, addr), stage_off, len, dst
+/// (x, y, addr))`, its words read from `at`.
+#[allow(clippy::type_complexity)]
+fn piece(at: u64) -> ((u8, u8, u32), u32, u32, (u8, u8, u32)) {
+    let xy = |w: u32| ((w & 0xFF) as u8, ((w >> 8) & 0xFF) as u8);
+    let (sx, sy) = xy(rd(at + queue::PIECE_SRC_XY));
+    let (dx, dy) = xy(rd(at + queue::PIECE_DST_XY));
+    (
+        (sx, sy, rd(at + queue::PIECE_SRC_ADDR)),
+        rd(at + queue::PIECE_STAGE_OFF),
+        rd(at + queue::PIECE_LEN),
+        (dx, dy, rd(at + queue::PIECE_DST_ADDR)),
+    )
+}
+
+/// The checks every piece passes before any of its bytes move.
+fn check_piece(off: u32, len: u32, room: u32, src: u32, dst: u32) {
+    if len == 0 || len % 16 != 0 || off % 16 != 0 || off.checked_add(len).is_none_or(|e| e > room) {
+        fail(mover::error::LENGTH);
+    }
+    if src % 16 != 0 || dst % 16 != 0 {
+        fail(mover::error::ALIGNMENT);
+    }
+}
+
+/// A vectored entry's send: every piece read into the stage at its offset,
+/// the pieces appended after `data` bytes, one TT-link transfer of it all.
+fn send_vectored(me: (u8, u8), seq: u32, t: &Transfer) {
+    trace(event::SEND_PICKUP, seq);
+    let (first, n, data) = (t.src.2, t.dst.2, t.len);
+    let table = u64::from(n) * queue::PIECE_BYTES;
+    if n == 0
+        || first.checked_add(n).is_none_or(|e| e > queue::PIECES_MAX)
+        || data % 16 != 0
+        || u64::from(data) + table > u64::from(mover::MAX_LEN)
+    {
+        fail(mover::error::LENGTH);
+    }
+    let mut in_flight = 0;
+    for i in 0..n {
+        let at = queue::PIECES + u64::from(first + i) * queue::PIECE_BYTES;
+        let (src, off, len, dst) = piece(at);
+        check_piece(off, len, data, src.2, dst.2);
+        noc_issue(me, src, mover::TX_STAGE + u64::from(off), len, true, &mut in_flight);
+        let to = mover::TX_STAGE + u64::from(data) + u64::from(i) * queue::PIECE_BYTES;
+        for w in 0..queue::PIECE_BYTES / 4 {
+            wr(to + w * 4, rd(at + w * 4));
+        }
+    }
+    noc::wait(TXN);
+    trace(event::NOC_IN_DONE, seq);
+    let total = data + n * queue::PIECE_BYTES as u32;
+    tt_link(mover::TX_STAGE, mover::RX_LAND, total);
+    trace(event::DATA_SENT, seq);
+    let record = [seq, total, queue::VECTORED, n, data, t.signal.0, t.signal.1, seq];
+    finish_send(seq, &record);
+}
+
+/// A vectored record's receive: every piece written from the landing buffer
+/// to its destination.
+fn receive_vectored(me: (u8, u8), seq: u32, total: u32) {
+    let (n, data) = (rd(mover::INBOX + 12), rd(mover::INBOX + 16));
+    if u64::from(data) + u64::from(n) * queue::PIECE_BYTES != u64::from(total) {
+        fail(mover::error::LENGTH);
+    }
+    let mut in_flight = 0;
+    for i in 0..n {
+        let at = mover::RX_LAND + u64::from(data) + u64::from(i) * queue::PIECE_BYTES;
+        let (src, off, len, dst) = piece(at);
+        check_piece(off, len, data, src.2, dst.2);
+        noc_issue(me, dst, mover::RX_LAND + u64::from(off), len, false, &mut in_flight);
+    }
+    noc::wait(TXN);
+    trace(event::NOC_OUT_DONE, seq);
+}
+
 fn send(me: (u8, u8), seq: u32, t: &Transfer) {
+    if t.src.0 == queue::VECTORED {
+        return send_vectored(me, seq, t);
+    }
     trace(event::SEND_PICKUP, seq);
     let len = t.len;
     if len == 0 || len % 16 != 0 || len > mover::MAX_LEN {
@@ -175,6 +303,11 @@ fn send(me: (u8, u8), seq: u32, t: &Transfer) {
     tt_link(mover::TX_STAGE, mover::RX_LAND, len);
     trace(event::DATA_SENT, seq);
     let record = [seq, len, t.dst.0, t.dst.1, t.dst.2, t.signal.0, t.signal.1, seq];
+    finish_send(seq, &record);
+}
+
+/// Send `record` after its data, and publish the send.
+fn finish_send(seq: u32, record: &[u32; 8]) {
     for (i, w) in record.iter().enumerate() {
         wr(mover::RECORD_STAGE + i as u64 * 4, *w);
     }
@@ -268,7 +401,9 @@ fn receive(me: (u8, u8), seq: u32) {
         rd(mover::INBOX + 12),
         rd(mover::INBOX + 16),
     );
-    if dx != mover::NO_TILE {
+    if dx == queue::VECTORED {
+        receive_vectored(me, seq, len);
+    } else if dx != mover::NO_TILE {
         if da % 16 != 0 {
             fail(mover::error::ALIGNMENT);
         }

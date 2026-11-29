@@ -33,7 +33,7 @@
 use tt_device::{Transport, Window};
 use tt_isa::noc::{Noc0, NocCoord};
 
-use crate::link::{Dest, Dir, Doorbell, Link, LinkError, Mover, Signal, Source, Transfer};
+use crate::link::{Dest, Dir, Doorbell, Entry, Link, LinkError, Mover, Piece, Signal, Source};
 use crate::session::Session;
 use crate::tensor::{DramTensor, Step, TensorError};
 use crate::trace::TraceId;
@@ -96,7 +96,7 @@ struct Card<T: Transport> {
 /// card's ops ring and wait for.
 #[derive(Clone, Default)]
 struct Captured {
-    lists: [Vec<Transfer>; 2],
+    lists: [Vec<Entry>; 2],
 }
 
 /// A mesh trace: each card's session trace and the transfers its replay
@@ -225,7 +225,7 @@ impl<T: Transport> Mesh<T> {
     pub fn exchange(&mut self, sent: [&DramTensor; 2]) -> Result<[DramTensor; 2]> {
         // Card r receives card s = 1 - r's.
         let mut out: Vec<DramTensor> = Vec::new();
-        let mut lists: [Vec<Transfer>; 2] = Default::default();
+        let mut lists: [Vec<Entry>; 2] = Default::default();
         for r in 0..2 {
             let s = 1 - r;
             let t = sent[s];
@@ -255,7 +255,7 @@ impl<T: Transport> Mesh<T> {
 
     /// Load each sender's list (once it is idle) and enqueue each card's
     /// ring-and-wait op for `lists` (card `s`'s sends in `lists[s]`).
-    fn run_exchange(&mut self, lists: &[Vec<Transfer>; 2]) -> Result<()> {
+    fn run_exchange(&mut self, lists: &[Vec<Entry>; 2]) -> Result<()> {
         for (s, list) in lists.iter().enumerate() {
             if !list.is_empty() {
                 self.load(s, list)?;
@@ -268,10 +268,10 @@ impl<T: Transport> Mesh<T> {
         Ok(())
     }
 
-    fn load(&mut self, s: usize, list: &[Transfer]) -> Result<()> {
+    fn load(&mut self, s: usize, list: &[Entry]) -> Result<()> {
         self.settle_sender(s)?;
         let (c, m) = (&mut self.cards[s], &mut self.movers[s]);
-        let issued = m.load_queue(
+        let issued = m.load_entries(
             c.session.device(),
             &c.window,
             dir(s),
@@ -405,21 +405,23 @@ impl<T: Transport> Mesh<T> {
     }
 }
 
-/// The transfers that copy `t`'s tile slots into `o`'s, coalesced where both
-/// sides' consecutive slots are adjacent in one channel (up to one transfer's
-/// `MAX_LEN`), each signalling the receiving card's [`ARRIVED`] word.
-fn transfers(t: &DramTensor, o: &DramTensor, words: NocCoord<Noc0>) -> Vec<Transfer> {
+/// The transfers that copy `t`'s tile slots into `o`'s: each slot merged into
+/// an earlier range that it extends on both sides (interleaved tensors of one
+/// layout: a channel's slots, one range), then
+/// gathered as pieces into vectored entries of up to one transfer each, each
+/// signalling the receiving card's [`ARRIVED`] word once.
+fn transfers(t: &DramTensor, o: &DramTensor, words: NocCoord<Noc0>) -> Vec<Entry> {
     let mut ranges: Vec<(tt_isa::dram::DramRange, tt_isa::dram::DramRange)> = Vec::new();
     let [rt, ct] = t.grid();
     for r in 0..rt {
         for c in 0..ct {
             let (src, dst) = (t.tile(r, c), o.tile(r, c));
-            if let Some((a, b)) = ranges.last_mut().filter(|(a, b)| {
+            if let Some((a, b)) = ranges.iter_mut().rev().find(|(a, b)| {
                 a.channel() == src.channel()
                     && b.channel() == dst.channel()
                     && a.offset() + a.len() == src.offset()
                     && b.offset() + b.len() == dst.offset()
-                    && a.len() + src.len() <= u64::from(tt_isa::eth::mover::MAX_LEN)
+                    && a.len() + src.len() <= u64::from(tt_isa::eth::mover::MAX_LEN) / 2
             }) {
                 *a = a
                     .channel()
@@ -435,13 +437,26 @@ fn transfers(t: &DramTensor, o: &DramTensor, words: NocCoord<Noc0>) -> Vec<Trans
         }
     }
     let signal = Signal::Tensix(words, tt_isa::dm::credit_word(ARRIVED));
-    ranges
-        .into_iter()
-        .map(|(src, dst)| Transfer {
+    let mut entries = Vec::new();
+    let mut pieces: Vec<Piece> = Vec::new();
+    for (src, dst) in ranges {
+        let p = Piece {
             src: Source::Dram(src),
             dst: Dest::Dram(dst),
             len: src.len() as u32,
-            signal,
-        })
-        .collect()
+        };
+        pieces.push(p);
+        if crate::link::vectored_bytes(&pieces) > u64::from(tt_isa::eth::mover::MAX_LEN) {
+            pieces.pop();
+            entries.push(Entry::Pieces {
+                pieces: std::mem::take(&mut pieces),
+                signal,
+            });
+            pieces.push(p);
+        }
+    }
+    if !pieces.is_empty() {
+        entries.push(Entry::Pieces { pieces, signal });
+    }
+    entries
 }

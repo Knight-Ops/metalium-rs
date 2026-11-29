@@ -561,7 +561,34 @@ pub mod mover {
         /// The list: [`MAX`] entries of [`ENTRY_BYTES`], after the trace ring.
         pub const LIST: u64 = 0x6_4000;
         pub const ENTRY_BYTES: u64 = 32;
-        pub const MAX: u32 = ((crate::eth::BUFFERS.end - LIST) / ENTRY_BYTES) as u32;
+        pub const MAX: u32 = ((PIECES - LIST) / ENTRY_BYTES) as u32;
+
+        /// A **vectored** entry (`src_xy` and `dst_xy` both [`VECTORED`]):
+        /// `src_addr` is its first piece in [`PIECES`], `dst_addr` its piece
+        /// count, `len` the bytes of the stage its data takes. The sender
+        /// NoC-reads every piece into its stage offset, all in flight at
+        /// once, appends the pieces themselves after the data, and sends the
+        /// whole stage as one transfer; the receiver writes each piece from
+        /// its offset in the landing buffer to its destination, all in flight
+        /// at once, then signals. One transfer, one acknowledgement, for a
+        /// tensor whose tiles lie in many channels.
+        pub const VECTORED: u32 = 0xFE;
+        /// The pieces vectored entries name: [`PIECES_MAX`] of
+        /// [`PIECE_BYTES`], each `[src_xy, src_addr, stage_off, len, dst_xy,
+        /// dst_addr, 0, 0]`. `stage_off` is the piece's offset in the stage
+        /// (and in the partner's landing buffer), which the host sets
+        /// congruent with `src_addr` mod 64 (a GDDR read's rule) and
+        /// 16-aligned; `len` a nonzero multiple of 16.
+        pub const PIECES: u64 = 0x6_8000;
+        pub const PIECE_BYTES: u64 = 32;
+        pub const PIECES_MAX: u32 = ((crate::eth::BUFFERS.end - PIECES) / PIECE_BYTES) as u32;
+        /// Byte offsets of a piece's words.
+        pub const PIECE_SRC_XY: u64 = 0;
+        pub const PIECE_SRC_ADDR: u64 = 4;
+        pub const PIECE_STAGE_OFF: u64 = 8;
+        pub const PIECE_LEN: u64 = 12;
+        pub const PIECE_DST_XY: u64 = 16;
+        pub const PIECE_DST_ADDR: u64 = 20;
 
         /// Byte offsets of an entry's words: `[src_xy, src_addr, dst_xy,
         /// dst_addr, len, signal, signal_addr, 0]`. An `xy` is [`xy`];
@@ -595,7 +622,10 @@ pub mod mover {
         assert!(queue::END <= super::BUFFERS.start);
         assert!(queue::ATOMIC_RETURN % 16 == 0 && queue::POLL % 16 == 0);
         assert!(queue::LIST >= TRACE_RING + TRACE_EVENTS as u64 * TRACE_RECORD_BYTES);
-        assert!(queue::LIST + queue::MAX as u64 * queue::ENTRY_BYTES <= super::BUFFERS.end);
+        assert!(queue::LIST + queue::MAX as u64 * queue::ENTRY_BYTES <= queue::PIECES);
+        assert!(
+            queue::PIECES + queue::PIECES_MAX as u64 * queue::PIECE_BYTES <= super::BUFFERS.end
+        );
         assert!(ACK_STAGE + 16 <= super::BUFFERS.start);
         assert!(RX_LAND + MAX_LEN as u64 <= super::BUFFERS.end);
         assert!(TX_STAGE + MAX_LEN as u64 <= RX_LAND);

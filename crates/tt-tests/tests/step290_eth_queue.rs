@@ -525,3 +525,102 @@ fn a_reloaded_list_starts_at_its_first_entry_and_the_count_runs_on() {
         assert_eq!(read(b, wb, dst, 0x9_0000 + 3 * LEN as u64, LEN), data[3]);
     });
 }
+
+/// A vectored entry: pieces from several GDDR channels and a Tensix tile,
+/// gathered into one send and scattered to as many places on the other card,
+/// with one signal after all of them. The pieces' sources start at offsets
+/// that are not one another's congruence mod 64, so the stage offsets must be
+/// placed for each.
+#[test]
+fn a_vectored_entry_gathers_pieces_into_one_send_and_scatters_them() {
+    use tt_kernels::link::{Entry, Piece};
+    in_two_chips(|a, wa, b, wb| {
+        let (t_src, t_dst, sink) = (tensix(3, 4), tensix(6, 7), tensix(2, 3));
+        let (ga, gb) = (a.dram_grid(wa).unwrap(), b.dram_grid(wb).unwrap());
+        // (source channel, source offset, length, destination channel, destination offset)
+        let plan: [(u8, u64, u32, u8, u64); 4] = [
+            (0, 0x10_0000, 4096, 7, 0x30_0040),
+            (3, 0x10_0040, 2048, 2, 0x30_0000),
+            (5, 0x10_1000, 1024, 5, 0x31_0000),
+            (6, 0x10_00C0, 64, 0, 0x30_0400),
+        ];
+        let mut pieces = Vec::new();
+        let mut want = Vec::new();
+        for (i, &(sc, so, len, dc, dof)) in plan.iter().enumerate() {
+            let src = ga.channel(sc).unwrap().range(so, u64::from(len)).unwrap();
+            let dst = gb.channel(dc).unwrap().range(dof, u64::from(len)).unwrap();
+            let data = pattern(len as usize, 0x60 + i as u8);
+            a.dram_write(wa, src, &data).unwrap();
+            b.dram_write(wb, dst, &vec![0xEE; len as usize]).unwrap();
+            pieces.push(Piece {
+                src: Source::Dram(src),
+                dst: Dest::Dram(dst),
+                len,
+            });
+            want.push((dst, data));
+        }
+        let tdata = pattern(512, 0x7F);
+        a.write_fenced(wa, t_src, 0x8_0010, &tdata).unwrap();
+        b.write_fenced(wb, t_dst, 0x9_0020, &vec![0xEE; 512])
+            .unwrap();
+        pieces.push(Piece {
+            src: Source::Tensix(t_src, 0x8_0010),
+            dst: Dest::Tensix(t_dst, 0x9_0020),
+            len: 512,
+        });
+        b.write_fenced(wb, sink, u64::from(CREDIT), &[0; 16])
+            .unwrap();
+        let mut m = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
+        let entries = [Entry::Pieces {
+            pieces,
+            signal: Signal::Tensix(sink, CREDIT),
+        }];
+        m.load_entries(a, wa, Dir::AToB, Doorbell::Ready, &entries, 0)
+            .unwrap();
+        a.tick(300_000);
+        for (dst, data) in &want {
+            let mut got = vec![0u8; data.len()];
+            b.dram_read(wb, *dst, &mut got).unwrap();
+            assert!(got.iter().all(|&v| v == 0xEE), "moved before the ring");
+        }
+        m.ring(a, wa, Dir::AToB, 1).unwrap();
+        m.wait_word(b, wb, link(0).b, sink, u64::from(CREDIT), 1)
+            .unwrap();
+        for (i, (dst, data)) in want.iter().enumerate() {
+            let mut got = vec![0u8; data.len()];
+            b.dram_read(wb, *dst, &mut got).unwrap();
+            assert!(&got == data, "piece {i}");
+        }
+        assert_eq!(read(b, wb, t_dst, 0x9_0020, 512), tdata, "the Tensix piece");
+        a.tick(300_000);
+        assert_eq!(
+            b.read32(wb, sink, u64::from(CREDIT)).unwrap(),
+            1,
+            "one signal"
+        );
+        assert_eq!(m.queue_issued(a, wa, Dir::AToB).unwrap(), 1, "one transfer");
+        // Refused: more than one transfer's worth, and an empty entry.
+        let big: Vec<Piece> = (0..40)
+            .map(|i| Piece {
+                src: Source::Tensix(t_src, 0x8_0000 + i * 4096),
+                dst: Dest::Tensix(t_dst, 0x8_0000 + i * 4096),
+                len: 4096,
+            })
+            .collect();
+        for e in [
+            Entry::Pieces {
+                pieces: big,
+                signal: Signal::None,
+            },
+            Entry::Pieces {
+                pieces: vec![],
+                signal: Signal::None,
+            },
+        ] {
+            assert!(matches!(
+                m.load_entries(a, wa, Dir::AToB, Doorbell::Ready, &[e], 0),
+                Err(LinkError::Invalid(_))
+            ));
+        }
+    });
+}
