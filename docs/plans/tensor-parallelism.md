@@ -512,7 +512,25 @@ pending).**
   page fixed, 2,304 KiB GDDR -> GDDR in 209.9 us (11.2 GB/s). `Mesh` on the ring (`1795971979`) lost to queue mode
   (7.17 / 11.68 against 3.12 / 7.70 us; its replay issue 0.7-1.1 ms; the `[1, 2048]` chain's descriptors did not
   fit), so **`Mesh` is back on queue mode** with its lists loaded once a trace (`aef418b`).
-- [ ] **The kill decision (2026-11-29).** After the loop rewrite (`1795976112`-`136`): pull 18.7 GB/s at 8 x 16
+- [x] **The decisive check (`1795976350`): the ring survives.** E1 L1 -> E1 L1 at 16 / 32 KiB pages: 38.05 / 37.52
+  GB/s; 8 / 4 KiB: 19.35 / 9.72 GB/s -- 64 pages ~27 us whatever their size, a ~0.42-us floor a page.
+- [ ] **Stage 1, the per-page floor** (built, ttsim-gated; silicon pending). Two causes: the meter's own stamps (~7 L1
+  accesses each, ~6 a page, on in every timed run) and one record and one data command a page. Now:
+  - **Batches:** the filled pages from the next to send whose reads have landed, in contiguous slots, all but the last
+    whole, go as one data range (in 16-KiB commands) and **one record** carrying the page count; the receiver takes
+    the count (each page's entry still read and checked; a count past the slots' end is `RING`), treats a whole record
+    older than the one it waits for as stale and a newer one as `RING_ORDER`.
+  - **A stamp-free span:** `ring::SPAN_FROM` / `SPAN_TO` (set by the host while idle) and `SPAN_START` / `SPAN_END`
+    (E1's counter at that pickup and that acknowledgement); every timed run now uses it, the trace ring only for the
+    per-page tables.
+  - Gates: step298 6 of 6 (a mutation reading every record as one page fails four), step297 4, step290 16.
+  - **Predicted:** 4 / 8 KiB pages 9.7 / 19.4 -> >= 30 GB/s (batches of 16 KiB or more); 16-32 KiB ~38-40 GB/s
+    (unstamped); pull and push gain where pages queue up behind each other.
+- [ ] Stage 2, push: credit once per several pages and/or several producer NCs (the T7 write-ack before `CREDIT` is
+  the producer's bound). Stage 3, pull: several pages' NoC #1 reads in flight without waiting between requests.
+  Then the ring's per-replay reload, descriptor capacity, and `Mesh` on the ring, which must beat queue mode's 3.1 /
+  7.7 us exchange before it becomes the default.
+- [x] (decided by the check above) **The kill decision (2026-11-29).** After the loop rewrite (`1795976112`-`136`): pull 18.7 GB/s at 8 x 16
   KiB, 13.1 GB/s for 2,304 KiB through GDDR; push 13.9-23.2 GB/s, 15.5 for 2,304 KiB; both under 30 (the predictions
   missed by ~2.5x). The sender alone sends 8 x 16 KiB in ~3.3 us (~39 GB/s); the losses are at the ends: a pull's
   NoC #1 reads issue ~0.3 us apart and sends wait behind them; a push's single producer NC pays ~1 us a page (its

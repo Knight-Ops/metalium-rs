@@ -705,6 +705,13 @@ struct Tx {
     record: bool,
     off: u32,
     page: [[u32; 2]; ring::MAX_DEPTH as usize],
+    /// The pages and bytes of the batch on the queue (from `sent`).
+    batch: u32,
+    bytes: u32,
+    /// The stamp-free span's marks (`ring::SPAN_FROM`, `SPAN_TO`), and
+    /// whether its end is written.
+    span: [u32; 2],
+    span_ended: bool,
 }
 
 /// The receiver's state: its tables, records seen, pages landed (their data
@@ -745,6 +752,11 @@ fn tx_refresh(t: &mut Tx) {
     t.local_bell = rd(queue::DOORBELL_X) == mover::NO_TILE;
     t.freed = rd(ring::TX_FREED_XY);
     t.freed_addr = rd(ring::TX_FREED_ADDR);
+    let span = [rd(ring::SPAN_FROM), rd(ring::SPAN_TO)];
+    if span != t.span {
+        t.span = span;
+        t.span_ended = false;
+    }
 }
 
 /// The sender's fills: take the partner's acknowledgement (freeing slots and,
@@ -754,6 +766,10 @@ fn tx_refresh(t: &mut Tx) {
 fn tx_fill(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) {
     let acked = rd(ring::TX_ACKED);
     if acked != t.acked {
+        if !t.span_ended && t.span[1] != 0 && reached(acked, t.span[1]) {
+            wr(ring::SPAN_END, cycles());
+            t.span_ended = true;
+        }
         stamp(tracing, event::ACK_SEEN, acked);
         if t.freed & 0xFF != mover::NO_TILE {
             let cmd = Command::AtomicIncrement {
@@ -800,6 +816,9 @@ fn tx_fill(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) {
         }
         let (i, e) = entry_of(&t.tables, f);
         check_in_slot(0, e[2], g.slot);
+        if f.wrapping_add(1) == t.span[0] {
+            wr(ring::SPAN_START, cycles());
+        }
         stamp(tracing, event::SEND_PICKUP, f.wrapping_add(1));
         t.page[(f % g.depth) as usize] = [i, e[2]];
         let slot = slot_of(ring::TX_SLOTS, g, f);
@@ -846,7 +865,7 @@ fn tx_send(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) -> bool {
             ring::RECORD_BYTES as u32,
         );
         t.record = false;
-        t.sent = s.wrapping_add(1);
+        t.sent = s.wrapping_add(t.batch);
         wr(ring::TX_SENT, t.sent);
         stamp(tracing, event::RECORD_SENT, t.sent);
         return true;
@@ -854,34 +873,55 @@ fn tx_send(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) -> bool {
     if s == t.fill {
         return false;
     }
-    // A pushed page's slot is the producer's to fill (its own wait on its
-    // `freed` word); a pulled page's reads must have landed.
     if t.off == 0 {
-        let id = txn(u32::from(ring::READ_TXN_BASE) + s % ring::READ_TXNS);
-        if noc::outstanding(me.niu, id) != 0 {
+        // A batch: the filled pages from `s` whose reads have landed (a
+        // pushed page's slot is the producer's to fill, its own wait on its
+        // `freed` word), in contiguous slots (no wrap), every one but the
+        // last whole: one data range and one record for all of them.
+        let room = g.depth - s % g.depth;
+        let (mut n, mut bytes) = (0u32, 0u32);
+        while n < room && s.wrapping_add(n) != t.fill {
+            let k = s.wrapping_add(n);
+            let id = txn(u32::from(ring::READ_TXN_BASE) + k % ring::READ_TXNS);
+            if noc::outstanding(me.niu, id) != 0 {
+                break;
+            }
+            let len = t.page[(k % g.depth) as usize][1];
+            n += 1;
+            bytes = (n - 1) * g.slot + len;
+            if len != g.slot {
+                break;
+            }
+        }
+        if n == 0 {
             return false;
         }
-        stamp(tracing, event::NOC_IN_DONE, s.wrapping_add(1));
+        t.batch = n;
+        t.bytes = bytes;
+        stamp(tracing, event::NOC_IN_DONE, s.wrapping_add(n));
     }
-    let [i, len] = t.page[(s % g.depth) as usize];
     let rx = slot_of(ring::RX_SLOTS, g, s);
-    let n = (len - t.off).min(mover::TT_LINK_CHUNK);
+    let chunk = (t.bytes - t.off).min(mover::TT_LINK_CHUNK);
     txq_send(
         slot_of(ring::TX_SLOTS, g, s) + u64::from(t.off),
         rx + u64::from(t.off),
-        n,
+        chunk,
     );
-    t.off += n;
-    if t.off < len {
+    t.off += chunk;
+    if t.off < t.bytes {
         return true;
     }
     t.off = 0;
-    stamp(tracing, event::DATA_SENT, s.wrapping_add(1));
-    // The slot's record stage: its last record (page s - depth) arrived, as
-    // the slot's acknowledgement says.
+    let n = t.batch;
+    let last = s.wrapping_add(n - 1);
+    let [i, _] = t.page[(s % g.depth) as usize];
+    let len = t.page[(last % g.depth) as usize][1];
+    stamp(tracing, event::DATA_SENT, s.wrapping_add(n));
+    // The slot's record stage: its last record (a batch from page s - depth
+    // or earlier) arrived, as the slot's acknowledgement says.
     let at = record_of(ring::TX_RECORDS, g, s);
     let seq = s.wrapping_add(1);
-    for (k, v) in [seq, len, i, rx as u32, 0, 0, 0, seq].iter().enumerate() {
+    for (k, v) in [seq, len, i, rx as u32, n, 0, 0, seq].iter().enumerate() {
         wr(at + k as u64 * 4, *v);
     }
     // In L1 before the queue reads it.
@@ -919,21 +959,29 @@ fn rx_step(me: Nic, g: Geometry, r: &mut Rx, tracing: bool) {
         let (w0, w7) = (rd(at), rd(at + 28));
         let seq = r.seen.wrapping_add(1);
         if w0 != w7 || w0 != seq {
-            // A whole record for any page but this one or the slot's last
-            // (or none yet) is out of order.
-            if w0 == w7 && w0 != 0 && w0 != seq.wrapping_sub(g.depth) {
+            // A whole record from a later page than this one is out of
+            // order; an earlier one (the slot's last batch, or none) waits.
+            if w0 == w7 && w0 != 0 && (w0.wrapping_sub(seq) as i32) > 0 {
                 fail(mover::error::RING_ORDER);
             }
             break;
         }
-        let (i, e) = entry_of(&r.tables, r.seen);
+        let (i, _) = entry_of(&r.tables, r.seen);
         if rd(at + 8) != i || u64::from(rd(at + 12)) != slot_of(ring::RX_SLOTS, g, r.seen) {
             fail(mover::error::RING_ORDER);
         }
+        let n = rd(at + 16);
+        if n == 0 || n > g.depth - r.seen % g.depth {
+            fail(mover::error::RING);
+        }
         check_in_slot(0, rd(at + 4), g.slot);
-        r.page[(r.seen % g.depth) as usize] = [e[0], e[1], e[3], e[4]];
-        stamp(tracing, event::RECORD_SEEN, seq);
-        r.seen = seq;
+        for k in 0..n {
+            let page = r.seen.wrapping_add(k);
+            let (_, e) = entry_of(&r.tables, page);
+            r.page[(page % g.depth) as usize] = [e[0], e[1], e[3], e[4]];
+        }
+        r.seen = r.seen.wrapping_add(n);
+        stamp(tracing, event::RECORD_SEEN, r.seen);
         wr(ring::RX_SEEN, r.seen);
     }
     // Everything accepted before the records just seen is in L1 once the RX
@@ -1039,6 +1087,10 @@ fn ring_main(me: Nic) -> ! {
         record: false,
         off: 0,
         page: [[0; 2]; ring::MAX_DEPTH as usize],
+        batch: 0,
+        bytes: 0,
+        span: [0, 0],
+        span_ended: true,
     };
     let done = rd(ring::RX_DONE);
     let mut r = Rx {

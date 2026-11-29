@@ -99,15 +99,31 @@ fn two_cards(f: impl FnOnce(&mut Setup<'_>)) {
 /// Ring `n` more pages (from `done`), wait, and return host us and the
 /// sender's counter span.
 fn run(s: &mut Setup<'_>, m: &Mover, done: u32, n: u32) -> (f64, Option<f64>) {
-    m.set_trace(s.a, &s.wa, s.link.a, true).unwrap();
+    // The span on the sender's counter with no stamps (`ring::SPAN_*`): the
+    // trace ring's ~7 L1 accesses a stamp, ~6 stamps a page, were in what
+    // `1795976122` and `-350` measured.
+    use tt_isa::eth::mover::ring;
+    let c = s.link.a.coord();
+    for (addr, v) in [
+        (ring::SPAN_START, 0),
+        (ring::SPAN_END, 0),
+        (ring::SPAN_FROM, done + 1),
+        (ring::SPAN_TO, done + n),
+    ] {
+        s.a.write32(&s.wa, c, addr, v).unwrap();
+    }
+    let _ = s.a.read32(&s.wa, c, ring::SPAN_TO).unwrap();
     let t0 = Instant::now();
     m.ring_ready(s.a, &s.wa, Dir::AToB, done + n).unwrap();
     m.wait_ring(s.a, &s.wa, s.b, &s.wb, Dir::AToB, done + n)
         .unwrap_or_else(|e| panic!("{e}"));
     let host = t0.elapsed().as_secs_f64() * 1e6;
-    let t = m.take_trace(s.a, &s.wa, s.link.a).unwrap();
-    m.set_trace(s.a, &s.wa, s.link.a, false).unwrap();
-    (host, sender_span(&t, done + 1, done + n))
+    let (a, b) = (
+        s.a.read32(&s.wa, c, ring::SPAN_START).unwrap(),
+        s.a.read32(&s.wa, c, ring::SPAN_END).unwrap(),
+    );
+    let span = (a != 0 && b != 0).then(|| f64::from(b.wrapping_sub(a)) / E1_MHZ);
+    (host, span)
 }
 
 #[test]
@@ -564,7 +580,18 @@ fn ring_push_throughput() {
                 for k in done..done + pages {
                     list.extend(r.send(k, SRC + (k % per_lap) * slot).unwrap());
                 }
-                m.set_trace(s.a, &s.wa, s.link.a, true).unwrap();
+                let c = s.link.a.coord();
+                for (addr, v) in [
+                    (tt_isa::eth::mover::ring::SPAN_START, 0),
+                    (tt_isa::eth::mover::ring::SPAN_END, 0),
+                    (tt_isa::eth::mover::ring::SPAN_FROM, done + 1),
+                    (tt_isa::eth::mover::ring::SPAN_TO, done + pages),
+                ] {
+                    s.a.write32(&s.wa, c, addr, v).unwrap();
+                }
+                let _ =
+                    s.a.read32(&s.wa, c, tt_isa::eth::mover::ring::SPAN_TO)
+                        .unwrap();
                 let t0 = Instant::now();
                 let mut last = 0;
                 for chunk in list.chunks(480) {
@@ -574,9 +601,15 @@ fn ring_push_throughput() {
                 m.wait_ring(s.a, &s.wa, s.b, &s.wb, Dir::AToB, done + pages)
                     .unwrap_or_else(|e| panic!("push, {pages} x {slot} B, run {run}: {e}"));
                 host.push(t0.elapsed().as_secs_f64() * 1e6);
-                let t = m.take_trace(s.a, &s.wa, s.link.a).unwrap();
-                m.set_trace(s.a, &s.wa, s.link.a, false).unwrap();
-                e1.extend(sender_span(&t, done + 1, done + pages));
+                let (a0, b0) = (
+                    s.a.read32(&s.wa, c, tt_isa::eth::mover::ring::SPAN_START)
+                        .unwrap(),
+                    s.a.read32(&s.wa, c, tt_isa::eth::mover::ring::SPAN_END)
+                        .unwrap(),
+                );
+                if a0 != 0 && b0 != 0 {
+                    e1.push(f64::from(b0.wrapping_sub(a0)) / E1_MHZ);
+                }
                 done += pages;
                 let n = (LAP.min(pages * slot)) as usize;
                 let mut got = vec![0u8; n];

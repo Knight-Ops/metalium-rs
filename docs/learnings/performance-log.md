@@ -624,6 +624,11 @@ the time, so host-timed rows may be noisier (p10-p90 spreads were under 0.01 us)
     and sends wait behind them, and a push's producer pays ~1 us a page (its writes' acknowledgements before each
     credit, T7, one NC). Neither mode reaches 30 GB/s end to end. The decisive check, the slot protocol alone (E1 L1
     -> E1 L1, `ring_l1_to_l1`), is next.
+  - `1795976350`, `ring_l1_to_l1` at `3df7e3d` (the slot protocol alone: no Tensix, host-filled slots, no write-out, 64
+    pages): **16 KiB pages at depth 8 27.56 us, 38.05 GB/s** (queue never busy); 32 KiB at depth 4 55.90 us, 37.52 GB/s
+    (busy 65 passes); but 8 KiB 27.09 us (19.35 GB/s) and 4 KiB 26.98 us (9.72 GB/s): 64 pages ~27 us whatever their
+    size, **a ~0.42-us floor a page** in the protocol and the loop (with the trace ring's stamps on, ~6 a page). By
+    the plan's rule the ring survives (>= ~35 GB/s at 16-32 KiB); the floor is the next work.
 
 - **What it means:** an exchange of a decode row's half (4-16 KiB) costs 2.5-3.0 us on the E1s, against the 15-us kill
   line and tt-metal's ~5-us all-gather. The doorbell read and the signal's atomic add ~1 us to a hop. The per-byte

@@ -760,8 +760,12 @@ pub mod mover {
     ///   loaded by the host while the ring is idle, once a trace.
     /// - **The record** ([`ring::RECORD_BYTES`]) follows the data on the same
     ///   TX queue into [`ring::RX_RECORDS`] slot `k % depth`: `[seq = k + 1,
-    ///   len, TX entry, RX slot address, 0, 0, 0, seq]`. The receiver checks
-    ///   that the slot address and its own entry are the ones it expects
+    ///   last page's len, TX entry, RX slot address, pages, 0, 0, seq]`. One
+    ///   record (and one data range) covers `pages` consecutive pages in
+    ///   contiguous slots, every one but the last whole: a batch. The
+    ///   receiver checks that the slot address and its own entry are the
+    ///   ones it expects, and takes a whole record older than the one it
+    ///   waits for as stale and a newer one as out of order
     ///   ([`error::RING_ORDER`]).
     /// - **Acks** are one count, the pages the receiver has written out,
     ///   TT-link-written into the sender's [`ring::TX_ACKED`]: it frees TX
@@ -821,6 +825,15 @@ pub mod mover {
         /// the sender had a command to give the TX queue and found it busy.
         pub const RX_LAND_STALLS: u64 = M + 0x300;
         pub const TX_QUEUE_BUSY: u64 = M + 0x304;
+        /// A span on E1's own counter with no stamps (the trace ring's cost
+        /// would be in what it measures): the host sets `SPAN_FROM`, the
+        /// sequence (page + 1) whose pickup starts it, and `SPAN_TO`, the
+        /// acknowledgement count that ends it, while the ring is idle; E1
+        /// writes the cycle counter at each into `SPAN_START` / `SPAN_END`.
+        pub const SPAN_FROM: u64 = M + 0x308;
+        pub const SPAN_TO: u64 = M + 0x30C;
+        pub const SPAN_START: u64 = M + 0x310;
+        pub const SPAN_END: u64 = M + 0x314;
         /// Each slot's outgoing record, [`MAX_DEPTH`] of [`RECORD_BYTES`],
         /// rewritten only once the slot is free (the record arrived).
         pub const TX_RECORDS: u64 = M + 0x400;
@@ -878,7 +891,7 @@ pub mod mover {
         assert!(ring::RX_SLOTS + ring::SLOTS_BYTES <= TRACE_RING);
         assert!(ring::DESCRIPTORS.start >= TRACE_RING + TRACE_EVENTS as u64 * TRACE_RECORD_BYTES);
         assert!(ring::DESCRIPTORS.end <= super::BUFFERS.end);
-        assert!(ring::TX_QUEUE_BUSY + 4 <= ring::TX_RECORDS);
+        assert!(ring::SPAN_END + 4 <= ring::TX_RECORDS);
         assert!(ring::WRITE_TXN_BASE as u32 + ring::MAX_DEPTH <= ring::READ_TXN_BASE as u32);
         assert!(ring::READ_TXN_BASE as u32 + ring::READ_TXNS <= 16);
         assert!(queue::LEN >= ACK_STAGE + 16);
