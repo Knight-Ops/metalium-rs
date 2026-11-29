@@ -6216,6 +6216,19 @@ pub const ARGMAX_RUN_MAX: usize = 32;
 /// `units`, each run's best key and its index (the row's own column) for each row, in a tile of
 /// the `[rows, 32 runs]` result. One row takes the one-row programs, more the `*_rows` ones.
 pub fn argmax_partials(alloc: &mut DramAlloc, a: &DramTensor, units: usize) -> Result<Work> {
+    argmax_partials_from(alloc, a, units, 0)
+}
+
+/// [`argmax_partials`] of `a` read as columns `first..first + cols` of a wider row: each index
+/// counted from `first`, so it is the wider row's own column (tensor parallelism's argmax of one
+/// card's columns, `a` a column view of them). The partials combine with any other part's of the
+/// row as one row's would: the order is total (the key, then the smaller index).
+pub fn argmax_partials_from(
+    alloc: &mut DramAlloc,
+    a: &DramTensor,
+    units: usize,
+    first: usize,
+) -> Result<Work> {
     use crate::sfpu::{reduce, select};
     a.expect("an argmax", Elem::F32)?;
     if !(1..=32).contains(&a.rows) || a.cols == 0 {
@@ -6230,12 +6243,10 @@ pub fn argmax_partials(alloc: &mut DramAlloc, a: &DramTensor, units: usize) -> R
     let out = DramTensor::alloc(alloc, rows, 32 * all.len())?;
     let (ra, ro) = (a.tensor_ref(), out.tensor_ref());
     let mut jobs = Vec::with_capacity(all.len());
+    let last = first + a.cols - 1;
     let (body, fold) = match rows {
-        1 => (select::accumulate(a.cols - 1), select::fold()),
-        _ => (
-            select::accumulate_rows(a.cols - 1, rows),
-            select::fold_rows(rows),
-        ),
+        1 => (select::accumulate(last), select::fold()),
+        _ => (select::accumulate_rows(last, rows), select::fold_rows(rows)),
     };
     for (j, run) in all.into_iter().enumerate() {
         let len = run.len();
@@ -6250,8 +6261,8 @@ pub fn argmax_partials(alloc: &mut DramAlloc, a: &DramTensor, units: usize) -> R
             &layout,
             len,
             &match rows {
-                1 => select::prologue(32 * run.start),
-                _ => select::prologue_rows(32 * run.start, rows),
+                1 => select::prologue(first + 32 * run.start),
+                _ => select::prologue_rows(first + 32 * run.start, rows),
             },
             &body,
             &fold,
@@ -6418,6 +6429,38 @@ pub fn argmax_fold(alloc: &mut DramAlloc, partials: &DramTensor) -> Result<Work>
             Err(e)
         }
     }
+}
+
+/// A row's partials (at most [`ARGMAX_FAN_IN`]) chosen among as one partial again, written to
+/// tile `at` of `into` (an F32 tensor of the partials' rows the caller holds): one part of a row
+/// split over cards, whose parts' partials, side by side, [`argmax_choose`] chooses among. The
+/// work's `out` is an alias of `into`.
+pub fn argmax_partial_into(partials: &DramTensor, into: &DramTensor, at: usize) -> Result<Work> {
+    let pt = partials.grid()[1];
+    let rows = partials.rows;
+    if !(1..=32).contains(&rows) || pt == 0 || pt > ARGMAX_FAN_IN {
+        return Err(TensorError::Shape(format!(
+            "an argmax's partial over [{}, {}]: one tile row of at most {ARGMAX_FAN_IN} partials",
+            partials.rows, partials.cols
+        )));
+    }
+    into.expect("an argmax's partials", Elem::F32)?;
+    if into.rows != rows || at >= into.grid()[1] {
+        return Err(TensorError::Shape(format!(
+            "an argmax's partial of {rows} rows into tile {at} of [{}, {}]",
+            into.rows, into.cols
+        )));
+    }
+    let finish = match rows {
+        1 => crate::sfpu::select::partial_out(),
+        _ => crate::sfpu::select::partial_out_rows(rows),
+    };
+    let job = argmax_combine_job(partials, 0..pt, into, at, &finish)?;
+    Ok(Work {
+        desc: crate::graph::OpDesc::new("argmax_partial", [partials], [into]),
+        out: into.clone(),
+        jobs: vec![job],
+    })
 }
 
 /// Phase 2 of a row's argmax: one job over the partials' tiles, in order (at most

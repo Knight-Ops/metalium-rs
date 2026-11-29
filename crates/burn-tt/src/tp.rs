@@ -32,8 +32,12 @@
 //! rows garbage here), the scores and probabilities held as each card's valid rows ([`Rows`],
 //! never gathered), `softmax_rows` row by row, and the context's block copy a column split again.
 //! Operands not split alike run whole, gathered first, bit for bit either way; a cache placed by
-//! heads read by any other op is refused by name. `TT_TP_GATHER=at-once` (v1) turns every split
-//! form off and places no cache by heads.
+//! heads read by any other op is refused by name. **The greedy pick on a split row** (part 3, a
+//! tied head's logits): each card's argmax over its columns as one partial (the row's own
+//! indices), one small exchange of those, and the argmax's own choice over both on both cards,
+//! the single card's id bit for bit; a trace's split results stay split past its capture, split
+//! again after each replay, so a greedy step gathers no logits. `TT_TP_GATHER=at-once` (v1)
+//! turns every split form off and places no cache by heads.
 //!
 //! **Where gathers land: the cross-card rules.** A card passes exchange `i` once the other card's
 //! half has arrived; the other card sends `i + 1` as soon as it has passed `i`, while this card
@@ -186,6 +190,16 @@ enum Placed {
 }
 
 static AT_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PICK_LOCAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control for the greedy pick on a split row ([`TpEngine`]'s `argmax_row`): each
+/// card's argmax counts its indices from its own first column, not the row's. **The ids are
+/// wrong** wherever card 1's best wins, and a tie across the halves can go to card 1.
+/// Process-wide; never for real work.
+#[doc(hidden)]
+pub fn probe_split_pick_local(on: bool) {
+    PICK_LOCAL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 static HEADS_AT_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A negative control for attention by head: every card's heads rebased to its part's first
@@ -504,6 +518,9 @@ pub struct TpEngine<T: Transport> {
     capturing: Option<u64>,
     next_capture: u64,
     traces: HashMap<u64, MeshTrace>,
+    /// Each trace's results left split at its capture's end: each replay rewrites each card's
+    /// columns of them, so they are split again after it.
+    split_outputs: HashMap<u64, Vec<(BufferId, Pending)>>,
 }
 
 impl<T: Transport> TpEngine<T>
@@ -548,6 +565,7 @@ where
             capturing: None,
             next_capture: 0,
             traces: HashMap::new(),
+            split_outputs: HashMap::new(),
         })
     }
 
@@ -577,6 +595,41 @@ where
             }
         }
         Some(out)
+    }
+
+    /// `values` (`[rows, cols]` F32) held split as a tied head's product leaves its logits:
+    /// each card its [`deal`] columns, the other card's columns of its tensor a NaN (which every
+    /// argmax ranks first), so an op that reads past its card's columns is seen. For gates of
+    /// the split forms' readers; the result is gathered when read whole, as any other.
+    #[doc(hidden)]
+    pub fn probe_split_row(
+        &mut self,
+        values: &[f32],
+        rows: usize,
+        cols: usize,
+    ) -> Result<BufferId, TtError> {
+        assert_eq!(values.len(), rows * cols, "a [{rows}, {cols}] row");
+        let (id, _) = self.destination(rows, cols, Elem::F32)?;
+        let ids = self.rep_ids(id)?;
+        let split = [deal(&[cols], 0), deal(&[cols], 1)];
+        for c in 0..2 {
+            let mut bits = vec![f32::NAN.to_bits(); rows * cols];
+            for r in 0..rows {
+                for &(c0, w) in &split[c] {
+                    for j in c0..c0 + w {
+                        bits[r * cols + j] = values[r * cols + j].to_bits();
+                    }
+                }
+            }
+            let card = self.mesh.card(c);
+            let src = self.bufs[c].upload_bits(card, &bits, rows, cols, Elem::F32)?;
+            let copied = self.bufs[c].copy_into(self.mesh.card(c), src, ids[c]);
+            self.bufs[c].free(self.mesh.card(c), src);
+            copied?;
+        }
+        self.placed
+            .insert(id, Placed::Pending(Pending { ids, cols: split }));
+        Ok(id)
     }
 
     fn name(&mut self, p: Placed) -> BufferId {
@@ -658,8 +711,9 @@ where
         Ok(())
     }
 
-    /// Every split result gathered (in the order they were made): before a capture opens or
-    /// closes, so that no trace reads a result its replays do not complete.
+    /// Every split result gathered (in the order they were made): before a capture opens, so
+    /// that no trace reads a result its replays do not complete. A capture's own split results
+    /// stay split past its end, split again after each replay (`end_trace`).
     fn gather_all(&mut self) -> Result<(), TtError> {
         let mut pending: Vec<BufferId> = self
             .placed
@@ -1770,6 +1824,62 @@ where
         }
         Ok((id, [m, n]))
     }
+
+    /// The greedy pick on a row held split (T4 item 11; a tied head's logits): each card's
+    /// argmax over its own columns as one partial of `tt_kernels::sfpu::select` (its best key
+    /// and that key's index, counted as the row's own column), in its tile of a reserve
+    /// destination; one exchange of those tiles; then on both cards the argmax's own choice over
+    /// every part's partial. The order is total (the key, then the smaller index), so the id is
+    /// the single card's `argmax_row` bit for bit (the first maximum, the first NaN, `-0` and
+    /// `+0` equal) and the same on both cards: replicated, I32 `[rows, 1]`. `None` for a row not
+    /// held split, not F32, of more than 32 rows or with a card holding none of it, or under v1:
+    /// it then runs whole, gathered first.
+    fn split_argmax(&mut self, a: BufferId) -> Result<Option<(BufferId, [usize; 2])>, TtError> {
+        if AT_ONCE.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let Some(Placed::Pending(p)) = self.placed.get(&a).cloned() else {
+            return Ok(None);
+        };
+        let whole = [
+            self.bufs[0].operand(p.ids[0])?,
+            self.bufs[1].operand(p.ids[1])?,
+        ];
+        let rows = whole[0].rows;
+        if whole[0].elem != Elem::F32
+            || !(1..=32).contains(&rows)
+            || p.cols.iter().any(|c| c.is_empty())
+        {
+            return Ok(None);
+        }
+        // A tile a part: card 0's parts' partials first, then card 1's.
+        let n = [p.cols[0].len(), p.cols[1].len()];
+        let (id, into) = self.destination(rows, 32 * (n[0] + n[1]), Elem::F32)?;
+        let local = PICK_LOCAL.load(std::sync::atomic::Ordering::Relaxed);
+        let result = (|| -> Result<(BufferId, [usize; 2]), TtError> {
+            for c in 0..2 {
+                let at0 = if c == 0 { 0 } else { n[0] };
+                for (k, &(col0, w)) in p.cols[c].iter().enumerate() {
+                    let view = whole[c].cols_view(col0, w).map_err(TtError::from)?;
+                    let first = if local { 0 } else { col0 };
+                    self.mesh
+                        .card(c)
+                        .argmax_partial_into(&view, first, &into[c], at0 + k)
+                        .map_err(TtError::from)?;
+                }
+            }
+            let ids = self.rep_ids(id)?;
+            let cols = [vec![(0, 32 * n[0])], vec![(32 * n[0], 32 * n[1])]];
+            self.placed
+                .insert(id, Placed::Pending(Pending { ids, cols }));
+            self.gather(id)?;
+            let r = self.each("argmax", |bf, s, m| bf.argmax_of_partials(s, m.id(id)?))?;
+            self.rep(r)
+        })();
+        // Its readers are issued; free again two exchanges on (module docs).
+        self.free(id);
+        result.map(Some)
+    }
 }
 
 impl<T: Transport> Engine for TpEngine<T>
@@ -2270,6 +2380,9 @@ where
         })
     }
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let Some(r) = self.split_argmax(a)? {
+            return Ok(r);
+        }
         self.rep_op("argmax", |bf, s, m| bf.argmax_row(s, m.id(a)?))
     }
     fn top_k_ids(&mut self, a: BufferId, k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
@@ -2636,16 +2749,22 @@ where
         let k = self
             .capturing
             .ok_or_else(|| TtError::Device("tensor parallelism: no capture is open".into()))?;
-        // No trace leaves a result split: its replays would not complete it for a reader after.
-        let gathered = self.gather_all();
+        // A result left split stays split (a decode step's logits, which its greedy pick reads
+        // split): each replay rewrites each card's columns of it, so it is split again after
+        // each (`run_generic_trace`) and gathered only when an op reads it whole.
+        let split: Vec<(BufferId, Pending)> = self
+            .placed
+            .iter()
+            .filter_map(|(&id, p)| match p {
+                Placed::Pending(p) => Some((id, p.clone())),
+                _ => None,
+            })
+            .collect();
         let t = self.mesh.end_trace();
-        if let Err(e) = gathered {
-            self.capturing = None;
-            return Err(e);
-        }
         self.capturing = None;
         let t = t?;
         self.traces.insert(k, t);
+        self.split_outputs.insert(k, split);
         Ok(k)
     }
     fn run_trace(
@@ -2699,10 +2818,21 @@ where
         let t = self.traces.get(&trace).expect("checked above");
         self.mesh.replay(t)?;
         self.idle()?;
+        // The trace's split results hold this replay's columns a card: split again.
+        for (id, p) in self.split_outputs.get(&trace).cloned().unwrap_or_default() {
+            match self.placed.get(&id) {
+                Some(Placed::Rep(ids)) | Some(Placed::Pending(Pending { ids, .. }))
+                    if *ids == p.ids =>
+                {
+                    self.placed.insert(id, Placed::Pending(p));
+                }
+                _ => {}
+            }
+        }
         let t2 = Instant::now();
         let mapped: Vec<(BufferId, OutputKind)> = outputs
             .iter()
-            .map(|(i, k)| Ok((self.rep_ids(*i)?[0], *k)))
+            .map(|(i, k)| Ok((self.whole_ids(*i)?[0], *k)))
             .collect::<Result<_, TtError>>()?;
         let outputs = self.bufs[0].read_trace_outputs(self.mesh.card(0), &mapped)?;
         Ok(GenericTraceRun {
@@ -2713,6 +2843,7 @@ where
         })
     }
     fn release_trace(&mut self, trace: u64) {
+        self.split_outputs.remove(&trace);
         if let Some(t) = self.traces.remove(&trace) {
             let _ = self.idle();
             let _ = self.mesh.release(t);

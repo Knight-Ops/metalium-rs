@@ -2197,6 +2197,19 @@ impl DramBuffers {
         Ok(self.insert(c))
     }
 
+    /// The choice among a row's argmax partials side by side
+    /// (`tt_kernels::session::Session::argmax_of_partials`): tensor parallelism's greedy pick
+    /// over each card's part of a row.
+    pub fn argmax_of_partials<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        partials: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let tp = self.get(partials)?.clone();
+        let c = s.argmax_of_partials(&tp).map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
     pub fn top_k_ids<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,

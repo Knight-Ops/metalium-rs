@@ -9423,22 +9423,95 @@ impl<T: Transport> Session<T> {
     /// wider than 65,536 columns), they fold in levels first ([`tensor::argmax_fold`]), one op a
     /// level, so a wide vocabulary's row is never cut into parts.
     pub fn argmax_row(&mut self, a: &DramTensor) -> Result<DramTensor, TensorError> {
+        let partials = self.argmax_levels(a, 0)?;
+        self.argmax_choose(partials)
+    }
+
+    /// One part of a row's argmax split over cards (tensor parallelism's greedy pick on
+    /// vocabulary halves, `docs/plans/tensor-parallelism.md` T4 item 11): `a` (F32 `[rows <= 32,
+    /// cols]`, a column view of this card's columns) read as columns `first..first + cols` of the
+    /// row, its best key and that key's index (the row's own column) written as one partial of
+    /// [`crate::sfpu::select`] to tile `at` of `into` (an F32 tensor of `a`'s rows the caller
+    /// holds). [`Session::argmax_of_partials`] over every part's partial, side by side, is the
+    /// whole row's [`Session::argmax_row`] bit for bit: the order is total (the key, then the
+    /// smaller index), so the levels it is chosen in do not matter. The same jobs as
+    /// `argmax_row`'s up to the last; any twin of `into`'s allocation is dropped, and nothing of
+    /// `into` is freed on an error.
+    pub fn argmax_partial_into(
+        &mut self,
+        a: &DramTensor,
+        first: usize,
+        into: &DramTensor,
+        at: usize,
+    ) -> Result<(), TensorError> {
+        self.drop_twin(into)?;
+        let partials = self.argmax_levels(a, first)?;
+        // Submitted, not executed: nothing of `into` is freed on an error.
+        let done = tensor::argmax_partial_into(&partials, into, at)
+            .and_then(|w| self.submit_jobs_on(w.jobs, w.desc, 1, RESET_BUDGET));
+        self.free(partials)?;
+        done?;
+        into.set_pad(tensor::Pad::Undefined);
+        Ok(())
+    }
+
+    /// The index of each row's best among `partials` (`[rows, 32 n]` F32, `n` partials of
+    /// [`crate::sfpu::select`] side by side: [`Session::argmax_partial_into`]'s), as
+    /// [`Session::argmax_row`] chooses among its own: an I32 `[rows, 1]`. `partials` is read,
+    /// not freed.
+    pub fn argmax_of_partials(&mut self, partials: &DramTensor) -> Result<DramTensor, TensorError> {
+        partials.expect("an argmax's partials", tensor::Elem::F32)?;
+        if partials.cols % 32 != 0 {
+            return Err(TensorError::Shape(format!(
+                "an argmax's partials [{}, {}]: whole tiles, one a partial",
+                partials.rows, partials.cols
+            )));
+        }
+        let mut level = None;
+        while level.as_ref().unwrap_or(partials).grid()[1] > tensor::ARGMAX_FAN_IN {
+            let next = self.argmax_fold(level.as_ref().unwrap_or(partials));
+            if let Some(l) = level.take() {
+                self.free(l)?;
+            }
+            level = Some(next?);
+        }
+        let chosen = self
+            .dram_state()
+            .and_then(|d| tensor::argmax_choose(&mut d.alloc, level.as_ref().unwrap_or(partials)))
+            .and_then(|work| self.execute_on(work, 1, RESET_BUDGET));
+        if let Some(l) = level {
+            self.free(l)?;
+        }
+        let out = chosen?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
+    /// One level of a row's argmax past its partials ([`tensor::argmax_fold`]).
+    fn argmax_fold(&mut self, partials: &DramTensor) -> Result<DramTensor, TensorError> {
+        let work = tensor::argmax_fold(&mut self.dram_state()?.alloc, partials)?;
+        let jobs = work.jobs.len();
+        let units = self.spread_for(jobs).clamp(1, ARGMAX_UNITS.min(jobs));
+        self.execute_on(work, units, RESET_BUDGET)
+    }
+
+    /// `a`'s partials (indices counted from `first`), folded in levels to at most
+    /// [`tensor::ARGMAX_FAN_IN`].
+    fn argmax_levels(&mut self, a: &DramTensor, first: usize) -> Result<DramTensor, TensorError> {
         let ct = a.grid()[1];
         let units = self.spread_for(ct).clamp(1, ARGMAX_UNITS);
-        let work = tensor::argmax_partials(&mut self.dram_state()?.alloc, a, units)?;
+        let work = tensor::argmax_partials_from(&mut self.dram_state()?.alloc, a, units, first)?;
         let mut partials = self.execute_on(work, units, RESET_BUDGET)?;
         while partials.grid()[1] > tensor::ARGMAX_FAN_IN {
-            let work = self
-                .dram_state()
-                .and_then(|d| tensor::argmax_fold(&mut d.alloc, &partials));
-            let next = work.and_then(|work| {
-                let jobs = work.jobs.len();
-                let units = self.spread_for(jobs).clamp(1, ARGMAX_UNITS.min(jobs));
-                self.execute_on(work, units, RESET_BUDGET)
-            });
+            let next = self.argmax_fold(&partials);
             self.free(partials)?;
             partials = next?;
         }
+        Ok(partials)
+    }
+
+    /// The choice among `partials` (at most [`tensor::ARGMAX_FAN_IN`]), which it frees.
+    fn argmax_choose(&mut self, partials: DramTensor) -> Result<DramTensor, TensorError> {
         let chosen = self
             .dram_state()
             .and_then(|d| tensor::argmax_choose(&mut d.alloc, &partials))

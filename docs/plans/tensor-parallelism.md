@@ -558,6 +558,44 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
      **Prediction:** ~40-80 ns a piece (a NoC read and a write a piece, E1's loop at 1.35 GHz). **Decides the row
      form:** at or under ~47 ns a 32-byte piece it beats whole tiles for a `[1, 4096]` BF16 half and is built; above
      it, strided pieces are not built (failed-approaches row), and the dense row packed by the producer is weighed.
+  11. [x] **v2 part 3: the greedy pick on vocabulary halves (design 2026-11-29, before building; built below).** The tied head
+     leaves the logits `[1, vocab]` F32 held split; `argmax_row` reads them whole, so the step gathers the 1.7B's
+     ~3 MiB a card (49,152 columns). Split: each card's argmax over its own columns as one *partial* of
+     `crate::sfpu::select` (best key and its index, the index counted from the card's first column, so the row's
+     own), written into its tile of a two-tile reserve destination; one exchange of that tile a card; then on both
+     cards the argmax's own choice over the two partials: the same order (key, then the smaller index), so the
+     single card's id bit for bit (ties to the lower id, the first NaN, `-0` = `+0`) and the same on both cards,
+     replicated I32 `[1, 1]`, no host round trip. Logits not held split (v1 `at-once`, a gathered head, more than 32
+     rows) take the old path. **Traces:** a decode step's trace outputs its logits and its token; `end_trace`
+     gathered every split result, so the pick saved nothing there. A trace's split outputs are now left split and
+     re-split after each replay (the replay rewrites each card's columns only), gathered only when read
+     (`decode`/`prefill` reading logits, a sampler's ops), so greedy `generate_tokens` gathers no logits.
+     - **Prediction (from item 7):** -0.17 ms a step (the F32 logits' 3 MiB in ~25 transfers at ~22 GB/s) replaced
+       by one 4 KiB exchange a card (~3-5 us) plus two small ops a card (the choice over two partials).
+     - **Kill:** less than 0.08 ms faster than part 2 in an ABBA the same day, or the pick not bit for bit one
+       card's: deleted, with a failed-approaches row.
+     - **Built (2026-11-29), ttsim-gated, silicon unrun.** No new kernel: `tensor::argmax_partials_from` (the
+       partials' indices counted from a first column), `tensor::argmax_partial_into` (a row's partials chosen
+       among as one partial into a given tile), `Session::argmax_partial_into` / `argmax_of_partials`
+       (`argmax_row` now composes the same pieces, its jobs unchanged; step211 7 of 7). `TpEngine::argmax_row` on a
+       row held split (`split_argmax`; F32, at most 32 rows, any column ranges a card): a partial a range into a
+       reserve destination of one F32 tile a range, one exchange, the choice on both cards; else the old path.
+       `end_trace` no longer gathers: a capture's split results stay split, split again after each replay
+       (`split_outputs`), gathered when read (`run_generic_trace`'s outputs, any op). *Gates* (`step292`, 16 of
+       16): `the_greedy_pick_on_a_split_row_is_one_cards_bit_for_bit` (`probe_split_row`: each card its columns,
+       the other's NaN; 25 crafted and random rows at 4,209 (ragged) and 4,096 columns, one row and 13 at once,
+       and a half past one choice's partials (131,239 columns): the single card's id, which is the host's; one
+       exchange, the row still split after); `the_greedy_pick_on_a_tied_heads_logits_is_one_cards_in_a_trace`
+       (a ragged tied head: eager, one exchange with the logits freed; captured with one exchange, four replays
+       with new inputs, the id one card's, the logits gathered only in rounds that read them and this replay's;
+       `at-once` the old path). **Negative control** `tp::probe_split_pick_local` (each card counting from its
+       own first column) fails the cross-half tie, card 1's best and a NaN in card 1 alone. step291 15 of 15,
+       step299 4 of 4.
+     - **What a step saves:** greedy `generate_tokens` (the bench's `traced_generation_stream_ceiling`) reads the
+       token alone, so its step gathers no logits (the 3 MiB a card): one 4 KiB exchange instead. A replay whose
+       logits are read (`decode`, `prefill`, a sampler) gathers them after the replay, eagerly (before: inside the
+       trace), plus a reload of the trace's list. **Open:** `silicon_tp_decode` and the ABBA against part 2 (kill above); no
+       performance claim yet.
 - **Staged silicon order (mechanism first):** the column-view and view-exchange gates' silicon twins on cards 0 and 1,
   then `silicon_tp_decode`, then the bench; from the clean bench checkout.
 - Then T5 (Inkling's expert split), as "Inkling 2 Mini across two cards" below.

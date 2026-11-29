@@ -29,6 +29,15 @@
 //!   other op, a chunk's rows a card read by any other op, and a head not whole tiles are refused
 //!   by name. v1 (`at-once`) keeps every split form off.
 //!
+//! * the greedy pick on a row held split (T4 item 11, a tied head's logits): each card's argmax
+//!   of its columns as one partial, one small exchange, the choice over both on both cards: the
+//!   single card's id bit for bit over crafted rows (ties across and within the halves, NaN in
+//!   either, both or a whole half, `-0`/`+0`, infinities, all `-inf`, ragged, a tile row of rows,
+//!   a half past one choice's partials) and random ones, with the other card's columns poisoned;
+//!   eager and in a trace replayed with new inputs, one exchange and no logits gather unless the
+//!   logits are read. **Negative control** (`tp::probe_split_pick_local`, each card counting from
+//!   its own first column) fails the cross-half tie and card 1's best.
+//!
 //! The performance contract's BF16 results cannot run here (ttsim packs no BF16): its gate is
 //! silicon's (`silicon_tp_decode`). A BF16 cache by heads is gated here with BF16 rows uploaded.
 
@@ -1309,4 +1318,298 @@ fn a_bf16_cache_by_heads_is_one_cards_bit_for_bit() {
             free_inputs(e, &i);
         }
     });
+}
+
+/// The greedy pick's crafted rows over `cols` columns (`h` card 0's, `burn_tt::tp::deal`'s):
+/// `(what, row)`.
+fn pick_rows(cols: usize, h: usize, seed: u64) -> Vec<(&'static str, Vec<f32>)> {
+    let base = |s: u64| -> Vec<f32> { fractions(s, cols).iter().map(|v| v - 4.0).collect() };
+    let with = |s: u64, at: &[(usize, f32)]| {
+        let mut r = base(s);
+        for &(i, v) in at {
+            r[i] = v;
+        }
+        r
+    };
+    let (nan, inf) = (f32::NAN, f32::INFINITY);
+    let last = cols - 1;
+    let mut rows = vec![
+        (
+            "a tie across the halves",
+            with(seed, &[(100, 5.0), (h + 900, 5.0)]),
+        ),
+        // Card 1's local index of its tie (5) is below card 0's (h - 112).
+        (
+            "a tie across the halves, card 1's local index lower",
+            with(seed + 1, &[(h - 112, 5.0), (h + 5, 5.0)]),
+        ),
+        (
+            "a tie within card 0",
+            with(seed + 2, &[(20, 6.0), (10, 6.0)]),
+        ),
+        (
+            "a tie within card 1",
+            with(seed + 3, &[(h + 300, 7.0), (h + 200, 7.0)]),
+        ),
+        (
+            "the best in card 1",
+            with(seed + 4, &[(h + 17, 9.0), (3, 8.0)]),
+        ),
+        (
+            "NaN in both halves",
+            with(seed + 5, &[(h - 1, nan), (h, nan)]),
+        ),
+        (
+            "NaN in card 1 alone",
+            with(seed + 6, &[(h + 40, nan), (0, inf)]),
+        ),
+        (
+            "NaN in card 0 alone",
+            with(seed + 7, &[(h - 40, nan), (h, inf)]),
+        ),
+        (
+            "-0 before +0 across the halves",
+            with(seed + 8, &[(h - 64, -0.0), (h + 1, 0.0)]),
+        ),
+        (
+            "+0 before -0 in card 1",
+            with(seed + 9, &[(h + 70, 0.0), (h + 90, -0.0)]),
+        ),
+        (
+            "+inf in both halves",
+            with(seed + 10, &[(h + 2, inf), (h - 2, inf)]),
+        ),
+        ("all -inf", vec![-inf; cols]),
+        (
+            "the best in the last column",
+            with(seed + 11, &[(last, 3.0)]),
+        ),
+        (
+            "the best in card 1's first column",
+            with(seed + 12, &[(h, 3.0)]),
+        ),
+    ];
+    let mut all_nan_1 = base(seed + 13);
+    all_nan_1[h..].iter_mut().for_each(|v| *v = nan);
+    rows.push(("card 1's half all NaN", all_nan_1.clone()));
+    all_nan_1[500] = nan;
+    rows.push(("card 1's half all NaN, a NaN in card 0", all_nan_1));
+    let mut all_nan_0 = base(seed + 14);
+    all_nan_0[..h].iter_mut().for_each(|v| *v = nan);
+    rows.push(("card 0's half all NaN", all_nan_0));
+    for s in 0..4 {
+        rows.push(("random fractions", fractions(seed + 20 + s, cols)));
+        rows.push(("random integers (ties)", integers(seed + 30 + s, cols)));
+    }
+    rows
+}
+
+/// The id the single card's `argmax_row` chooses over `row` (replicated, whole on each card).
+fn one_cards_pick(e: &mut E<'_>, rows: &[f32], n: usize, cols: usize) -> Vec<u32> {
+    let rep = e.upload(rows, n, cols).unwrap();
+    let (id, _) = e.argmax_row(rep).unwrap();
+    let got = e.download_bits(id).unwrap();
+    e.free(id);
+    e.free(rep);
+    got
+}
+
+/// Every crafted row picked split ([`burn_tt::tp::TpEngine::probe_split_row`]: the other card's
+/// columns NaN), against the single card's argmax and the host's: the mismatches, named.
+fn split_pick_mismatches(e: &mut E<'_>, cols: usize, rows_at_once: usize) -> Vec<String> {
+    let h = burn_tt::tp::deal(&[cols], 1)[0].0;
+    let cases = pick_rows(cols, h, 70);
+    let mut bad = Vec::new();
+    for group in cases.chunks(rows_at_once) {
+        let n = group.len();
+        let flat: Vec<f32> = group.iter().flat_map(|(_, r)| r.iter().copied()).collect();
+        let split = e.probe_split_row(&flat, n, cols).unwrap();
+        let before = e.exchanges();
+        let (id, dims) = e.argmax_row(split).unwrap();
+        assert_eq!(dims, [n, 1]);
+        assert_eq!(e.exchanges(), before + 1, "one small exchange");
+        let got = e.download_bits(id).unwrap();
+        e.free(id);
+        // Still split after the pick (gathered now, when read whole): the pick read it split.
+        assert_eq!(bits(&e.download(split).unwrap()), bits(&flat));
+        assert_eq!(e.exchanges(), before + 2, "the row gathered only when read");
+        e.free(split);
+        let one = one_cards_pick(e, &flat, n, cols);
+        for (r, (what, row)) in group.iter().enumerate() {
+            let host = tt_kernels::sfpu::select::host(row) as u32;
+            assert_eq!(
+                one[r], host,
+                "{cols} columns, {what}: the single card is the host's"
+            );
+            if got[r] != one[r] {
+                bad.push(format!(
+                    "{cols} columns, {n} rows, {what}: split {} against one card's {}",
+                    got[r], one[r]
+                ));
+            }
+        }
+    }
+    bad
+}
+
+#[test]
+fn the_greedy_pick_on_a_split_row_is_one_cards_bit_for_bit() {
+    with_engine(12, 64, |e| {
+        let mut bad = Vec::new();
+        // Ragged (card 1's last tile part filled), whole tiles, a tile row of rows at once.
+        for (cols, at_once) in [(4209, 1), (4096, 1), (4209, 13)] {
+            bad.extend(split_pick_mismatches(e, cols, at_once));
+        }
+        // A half wider than one choice's partials (65,536 columns): its partials fold in levels.
+        let cols = 2 * 65_536 + 32 * 5 + 7;
+        let h = burn_tt::tp::deal(&[cols], 1)[0].0;
+        for (what, row) in pick_rows(cols, h, 90).into_iter().step_by(3) {
+            let split = e.probe_split_row(&row, 1, cols).unwrap();
+            let before = e.exchanges();
+            let (id, _) = e.argmax_row(split).unwrap();
+            let got = e.download_bits(id).unwrap()[0];
+            e.free(id);
+            e.free(split);
+            assert_eq!(
+                e.exchanges(),
+                before + 1,
+                "{what}: the pick's exchange alone"
+            );
+            let host = tt_kernels::sfpu::select::host(&row) as u32;
+            if got != host {
+                bad.push(format!(
+                    "{cols} columns, {what}: split {got} against {host}"
+                ));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    });
+}
+
+#[test]
+fn a_split_pick_counting_from_each_cards_first_column_fails() {
+    with_engine(12, 64, |e| {
+        burn_tt::tp::probe_split_pick_local(true);
+        let bad = split_pick_mismatches(e, 4209, 1);
+        burn_tt::tp::probe_split_pick_local(false);
+        for must in [
+            "a tie across the halves, card 1's local index lower",
+            "the best in card 1",
+            "NaN in card 1 alone",
+        ] {
+            assert!(
+                bad.iter().any(|b| b.contains(&format!(", {must}: split "))),
+                "the negative control missed `{must}`: {bad:#?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn the_greedy_pick_on_a_tied_heads_logits_is_one_cards_in_a_trace() {
+    with_engine(12, 64, |e| {
+        // A ragged vocabulary: card 1's last tile part filled.
+        let (v, h) = (burn_tt::tp::TRANSPOSED_SPLIT_MIN + 96 + 17, 64);
+        let table = e.upload(&fractions(80, v * h), v, h).unwrap();
+        let one_card = |e: &mut E<'_>, x| one_cards_head(e, x, table);
+        // Eager, the logits freed after the pick: one small exchange and no logits gather.
+        let x = e.upload(&fractions(81, h), 1, h).unwrap();
+        let before = e.exchanges();
+        let (c, _) = e.matmul_dram(x, false, table, true).unwrap();
+        let (id, dims) = e.argmax_row(c).unwrap();
+        assert_eq!(dims, [1, 1]);
+        assert_eq!(e.exchanges(), before + 1, "the pick's exchange alone");
+        let split = e.download(c).unwrap();
+        assert_eq!(
+            e.exchanges(),
+            before + 2,
+            "the logits still split after the pick"
+        );
+        e.free(c);
+        let got = e.download_bits(id).unwrap()[0];
+        e.free(id);
+        let (want, logits) = one_card(e, x);
+        assert_eq!(got, want, "eager: one card's id");
+        assert_eq!(bits(&split), bits(&logits), "eager: one card's logits");
+        assert_eq!(want as usize, tt_kernels::sfpu::select::host(&logits));
+
+        // In a trace: the logits an output, left split; the capture's one exchange the pick's.
+        let before = e.exchanges();
+        e.begin_trace().unwrap();
+        let (c, _) = e.matmul_dram(x, false, table, true).unwrap();
+        let (id, _) = e.argmax_row(c).unwrap();
+        let trace = e.end_trace().unwrap();
+        assert_eq!(e.exchanges(), before + 1, "the capture gathers no logits");
+        for round in 0..4u64 {
+            let a = fractions(90 + round, h);
+            // Rounds 0 and 2 read the logits (gathered after the replay), 1 and 3 the id alone.
+            let read_logits = round % 2 == 0;
+            let mut outputs = vec![(id, OutputKind::Bits)];
+            if read_logits {
+                outputs.push((c, OutputKind::F32));
+            }
+            let before = e.exchanges();
+            let run = e
+                .run_generic_trace(trace, &[(x, InputPayload::F32(a.clone()))], &outputs)
+                .unwrap();
+            assert_eq!(
+                e.exchanges(),
+                before + u64::from(read_logits),
+                "round {round}: the logits gathered only when read"
+            );
+            let got = match &run.outputs[0] {
+                OutputPayload::Bits(b) => b[0],
+                _ => panic!("the id's bits"),
+            };
+            let xr = e.upload(&a, 1, h).unwrap();
+            let (want, logits) = one_card(e, xr);
+            e.free(xr);
+            assert_eq!(got, want, "round {round}: one card's id");
+            if read_logits {
+                let OutputPayload::F32(l) = &run.outputs[1] else {
+                    panic!("F32 logits")
+                };
+                assert_eq!(
+                    bits(l),
+                    bits(&logits),
+                    "round {round}: this replay's logits"
+                );
+            } else {
+                // Read after the replay, eagerly: this replay's, not the last gathered; split
+                // until then (the pick in the trace read them split).
+                let before = e.exchanges();
+                assert_eq!(
+                    bits(&e.download(c).unwrap()),
+                    bits(&logits),
+                    "round {round}: the logits read eagerly after the replay"
+                );
+                assert_eq!(e.exchanges(), before + 1, "round {round}: split until read");
+            }
+        }
+        e.release_trace(trace);
+
+        // v1 gathers at the product; the pick then runs whole, as before.
+        burn_tt::tp::probe_gather_at_once(true);
+        let before = e.exchanges();
+        let (c, _) = e.matmul_dram(x, false, table, true).unwrap();
+        let (id, _) = e.argmax_row(c).unwrap();
+        burn_tt::tp::probe_gather_at_once(false);
+        assert_eq!(e.exchanges(), before + 1, "v1: the product's gather alone");
+        // `x` holds the last replay's input.
+        assert_eq!(e.download_bits(id).unwrap()[0], one_card(e, x).0);
+    });
+}
+
+/// The single card's pick over a tied head's logits `x @ table^T` (the product whole on each
+/// card), and the logits.
+fn one_cards_head(e: &mut E<'_>, x: BufferId, table: BufferId) -> (u32, Vec<f32>) {
+    burn_tt::tp::probe_whole_products(true);
+    let (w, _) = e.matmul_dram(x, false, table, true).unwrap();
+    burn_tt::tp::probe_whole_products(false);
+    let (id, _) = e.argmax_row(w).unwrap();
+    let got = e.download_bits(id).unwrap()[0];
+    let logits = e.download(w).unwrap();
+    e.free(id);
+    e.free(w);
+    (got, logits)
 }
