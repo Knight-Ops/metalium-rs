@@ -490,8 +490,8 @@ overlapped between the cards) is the next host share.
   `3215cf9` in the W9 lane's test merge, **DP MNIST over Ethernet 1.74-1.80 ms** a step (from 2.26) and the
   transformer 4.20-4.23. Against the faster one card (1.14-1.15 per 64): **~1.27-1.32x** for MNIST (128 / 1.77 against
   64 / 1.145), the transformer unchanged in ratio until its one-card time is re-measured.
-- To merge here once its 1.7B ABBA clears the 0.5% rule (W9 lane, running), then re-time (`--ethernet` MNIST and
-  transformer, and one card for the ratio).
+- **Merged** (2026-11-29, as `26b7ee3`) after its 1.7B ABBA cleared (decode -3.2%, prefill -1.3%, card 0);
+  `step296` 7 of 7, `step295`, `step293`, `step291_mesh_gather` 12 of 12, `step148` on ttsim. Re-timing pending.
 
 **Levers, in order of size** (none the DP lane's to build; asked of the owners):
 1. **Start a trace's units without a `CALL` a unit** (W9, "The replay's start"; tt-kernels / firmware): one write that
