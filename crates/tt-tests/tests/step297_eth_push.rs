@@ -398,3 +398,33 @@ fn the_tile_refuses_an_ethernet_entry_by_itself() {
         }
     });
 }
+
+/// `silicon_bench_eth_ring::nc_write_rate`'s list that did not finish on silicon
+/// (`1795977270`: one NC writing 16 KiB into an Ethernet tile's TX slots and
+/// crediting its doorbell after every page, 240 pages in one list, the E1 held
+/// in reset): on ttsim it finishes, every credit counted.
+#[test]
+fn a_long_list_of_writes_and_credits_into_a_parked_e1_finishes() {
+    in_device(|d| {
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        let g = ethernet(d, &w);
+        let [a, _, _] = targets(&g);
+        prepare(d, &w, &[a]);
+        let mut nc = start(d, &w, Mover::NC);
+        nc.set_write_noc(d, &w, WriteNoc::Noc1).unwrap();
+        nc.set_eth_writes(EthWrites::of(&[a]).unwrap()).unwrap();
+        let gate = nc.tile();
+        d.l1_write(&w, gate, SRC as u64, &pattern(16384, 0x297))
+            .unwrap();
+        let (x, y) = xy(a);
+        let mut list = Vec::new();
+        for k in 0..240u32 {
+            let to = ring::TX_SLOTS as u32 + (k % 2) * 16384;
+            list.push([op::WRITE_L1, x, y, to, SRC, 16384, 0, 0]);
+            list.push([op::CREDIT, x, y, ring::READY as u32, 1, 0, 0, 0]);
+        }
+        nc.run_list(d, &w, &list).unwrap();
+        assert_eq!(ready(d, &w, a), 240);
+        nc.stop(d, &w).unwrap();
+    });
+}

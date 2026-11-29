@@ -645,6 +645,15 @@ the time, so host-timed rows may be noisier (p10-p90 spreads were under 0.01 us)
     151.96 -> 127.15 us** (predicted 65-75): the producer NC is the bound. Pull: 8 x 16 KiB 7.22 us, GDDR 2,304 KiB
     178.95 us. **`027f4ab` (fills six pages ahead) made the pull worse** (7.65 us; 2,304 KiB 207.5 us): reverted, a
     failed-approaches row.
+  - **The ends metered at `167bbff`:** `1795977270`, `nc_write_rate`: one NC into a Tensix L1 198.4 us for 256 x 16 KiB,
+    **21.14 GB/s**; into E1's TX slots 199.1 us, **21.07 GB/s**: one NC writes ~21 GB/s whatever the target, its
+    cost an entry (~0.47 us an entry of its own, silicon-operating-notes 2026-11-26, plus the request), not E1's
+    ingress. Then the third case (a `CREDIT` of a **parked** E1's doorbell after every page; list 43 of the NC) never
+    finished (`TimedOut`, bounded; cards reset): silicon-only (ttsim finishes the same list), where every push bench
+    crediting a running E1 passed; the bench now credits a live E1 only and runs those cases last. `e1_read_rate`
+    (after the reset): from one Tensix L1, 1 x 16 KiB 0.539 us (30.4 GB/s), 64 x 16 KiB 29.09 us (**36.1 GB/s**); from
+    GDDR (4 x 4 KiB a page, 4 channels), 1 page 1.289 us (12.7), 64 pages 68.05 us (**15.4 GB/s**): the pull from GDDR
+    is bound by NoC #1's GDDR reads (one port a channel; the known NoC #1 read collapse).
 
 - **What it means:** an exchange of a decode row's half (4-16 KiB) costs 2.5-3.0 us on the E1s, against the 15-us kill
   line and tt-metal's ~5-us all-gather. The doorbell read and the signal's atomic add ~1 us to a hop. The per-byte

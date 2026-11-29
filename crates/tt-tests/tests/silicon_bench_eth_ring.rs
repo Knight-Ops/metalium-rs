@@ -794,18 +794,25 @@ fn e1_read_rate() {
             depth: 8,
             slot_bytes: 16384,
         };
-        for gddr in [false, true] {
+        // Channels a page from GDDR: 0 is one Tensix tile's L1 instead; 8
+        // bounds spreading a page wider (NoC #1 has one GDDR port a channel).
+        for channels in [0u32, 4, 8] {
+            let gddr = channels != 0;
             let lap: Vec<RingPage> = (0..8u32)
                 .map(|k| RingPage {
                     fill: Fill::Pieces(if gddr {
-                        (0..4u32)
+                        let piece = 16384 / channels;
+                        (0..channels)
                             .map(|i| {
                                 let r = ga
                                     .channel(((k + i) % 8) as u8)
                                     .unwrap()
-                                    .range(AT + u64::from(k * 4 + i) * 4096, 4096)
+                                    .range(
+                                        AT + u64::from(k * channels + i) * 4096,
+                                        u64::from(piece),
+                                    )
                                     .unwrap();
-                                (Source::Dram(r), i * 4096, 4096)
+                                (Source::Dram(r), i * piece, piece)
                             })
                             .collect()
                     } else {
@@ -872,9 +879,9 @@ fn e1_read_rate() {
                     &format!(
                         "Z1 E1 NoC #1 reads alone, {pages} x 16 KiB from {}, up to {} pages in flight",
                         if gddr {
-                            "GDDR (4 x 4 KiB a page, 4 channels)"
+                            format!("GDDR ({channels} pieces a page in {channels} channels)")
                         } else {
-                            "one Tensix L1"
+                            "one Tensix L1".to_string()
                         },
                         ring::READ_TXNS
                     ),
@@ -904,7 +911,24 @@ fn nc_write_rate() {
     use tt_isa::eth::mover::ring;
     use tt_kernels::dm::{DataMover, EthWrites, L1Writes, WriteNoc};
     two_cards(|s| {
-        tt_kernels::link::park_quiesced(s.a, &s.wa, s.link.a).unwrap();
+        // E1 live in ring mode with nothing loaded (it ignores its slots and
+        // doorbell): `1795977270`'s list crediting a *parked* E1 after every
+        // page never finished on silicon (ttsim finishes it: step297
+        // `a_long_list_of_writes_and_credits_into_a_parked_e1_finishes`),
+        // where every push bench crediting a running E1 passed.
+        let _live = Mover::start_ring(
+            s.a,
+            &s.wa,
+            s.b,
+            &s.wb,
+            s.link,
+            tt_firmware_images::ETH_E1,
+            RingGeometry {
+                depth: 8,
+                slot_bytes: 16384,
+            },
+        )
+        .unwrap();
         let (ex, ey) = s.link.a.translated().unwrap();
         let dram = s.a.dram_grid(&s.wa).unwrap();
         let tiles = [(3u8, 4u8), (4, 4), (5, 4), (6, 4)];
@@ -939,12 +963,13 @@ fn nc_write_rate() {
         let _ = tile(s.a, peer.0, peer.1);
         const WRITES: u32 = 256;
         // (what, producers, into E1, credit a page)
+        // The credit cases last: the one that failed before.
         for (what, producers, eth, credit) in [
             ("one NC into a Tensix L1 (baseline)", 1usize, false, false),
             ("one NC into E1's TX slots", 1, true, false),
-            ("one NC into E1's TX slots, a CREDIT a page", 1, true, true),
             ("two NCs into one E1's TX slots", 2, true, false),
             ("four NCs into one E1's TX slots", 4, true, false),
+            ("one NC into E1's TX slots, a CREDIT a page", 1, true, true),
             (
                 "four NCs into one E1's TX slots, a CREDIT a page",
                 4,
@@ -952,6 +977,7 @@ fn nc_write_rate() {
                 true,
             ),
         ] {
+            println!("MEASURE nc_write_rate: starting {what}");
             let gate = tt_isa::dm::credit_word(6);
             let lists: Vec<Vec<[u32; 8]>> = (0..producers)
                 .map(|p| {

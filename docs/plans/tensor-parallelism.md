@@ -553,7 +553,28 @@ pending).**
   queue-mode exchange (3.1 / 7.7 us) stays the default.
 - [x] ~~Stage 3's first step, fills six pages ahead~~ (`027f4ab`): slower everywhere (pull 7.22 -> 7.65 us, 2,304 KiB
   179 -> 207.5 us); reverted, failed-approaches row.
-- [ ] **The ends, measured before more change** (built, ttsim-gated; silicon pending):
+- [x] **The ends, measured (`1795977270`):** one NC writes ~21 GB/s into a Tensix L1 and into E1's slots alike (its
+  cost an entry, not E1); E1's NoC #1 reads run 36.1 GB/s from a Tensix L1 and **15.4 GB/s from GDDR** (NoC #1's one
+  GDDR port a channel). The run's credit-a-page case into a *parked* E1 never finished on silicon (ttsim finishes it,
+  step297 `a_long_list_of_writes_and_credits_into_a_parked_e1_finishes`): **credit only a live E1** (every push run
+  did); the bench now keeps E1 live and runs the credit cases last.
+- [ ] **The design conclusion (2026-11-29): push, from several producers; never pull from GDDR on NoC #1.** A card's
+  sources are GDDR tile slots (`Mesh`'s exchanges, DP's gradients). They are read where reads are fast, by B on NoC
+  #0 (two ports a channel), into a producer's L1, and pushed by that unit's NC into the E1's TX slots on NoC #1, one
+  batch credit a few pages (`Ring::send_batch`), **several units at once**, each its own pages (alternate slots: page
+  `k` from unit `k % units`), since one NC writes only ~21 GB/s. That is the zero-copy design's own shape (each
+  producing unit pushes its output) and tt-metal's (workers write the ERISC's slots). The receiving E1 writes out on
+  NoC #1 (measured ~62 GB/s) as now. **`Mesh`'s exchange rethought around it:** its op becomes a `Step::Transfer` on
+  `units` units (B reads a page's tile slots from GDDR, NC writes them into the E1 slot the page owns and credits once
+  a batch), replacing the E1's GDDR pulls and the remote doorbell read; the arrival wait stays. **Predicted:** with 4
+  producers at ~21 GB/s each the push is bound by the wire (~39-47 GB/s at 16-32 KiB pages): 2,304 KiB in ~55-65 us
+  (from queue mode's ~0.26 ms and the pull ring's 179); a decode-size exchange (4-64 KiB) gains little over queue
+  mode's 3.1 / 7.7 us (E1's period) and must not lose. Kill: the 4-producer push under 30 GB/s, or the DP step under
+  3% better.
+- [ ] Next, in order: `nc_write_rate` rerun (several producers' aggregate into one E1); a unicast `WRITE_L1` of several
+  requests an entry (as `WRITE_L1_MCAST` already loops), which would lift one NC past ~21 GB/s (a mover change: its
+  read gates); then the push ring with 4 producers (`ring_push_throughput` extended); then `Mesh` on it.
+- [x] (measured above) **The ends, measured before more change** (built, ttsim-gated; silicon pending):
   - `silicon_bench_eth_ring::nc_write_rate`: 1, 2 and 4 Tensix NCs writing 256 x 16 KiB each into one E1's TX slots
     at once, against one NC into a Tensix L1, and with a `CREDIT` a page; lists held at a start gate (an enqueue's BAR
     writes would be in the time). **Predicted:** one NC into a Tensix L1 ~70-75 GB/s (the log's 74.9), into E1's L1
