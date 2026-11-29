@@ -405,11 +405,19 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
      is 64 of a tile's 2,048 bytes). v1 moves ~20 MiB a 1.7B step each way, ~0.9 ms at ~22 GB/s, and the F32
      logits 3 MiB more; v2 ~10.5 MiB. v2's prediction counts those bytes, and moving only the valid
      rows is the lever after it (a strided piece, or the product packing its row into a dense run).
-  5. [x] built (silicon pending): `silicon_tp_decode` (SMOKE entry, LONG 900 s): the 1.7B, performance
-     contract, chat prompt (chunks of 32) and 16 greedy steps on cards 0 and 1 against card 0 alone, every logit
-     row bit for bit; burn-flex F32's top-1 for the prompt, the teacher-forced agreement reported; controls
-     `tp::probe_perturb_next_split` (card 1's half of the first split weight scaled by `1 + 2^-8`: the logits
-     differ) and `a_withheld_gather_is_reported_not_hung` (`tp::probe_park_receiver_at(40)`).
+  5. [x] **v1 bit for bit on silicon** (`a99b897`, cards 0 and 1, run `1795986110`): `silicon_tp_decode` (SMOKE
+     entry, LONG 900 s): the 1.7B, performance contract, chat prompt (chunks of 32) and 16 greedy steps on cards
+     0 and 1 against card 0 alone: **every logit row bit for bit**, tokens `[504, 3575, 282, 4649, 314, 7042, 30,
+     2, 198, 2, 1, 9690, 198, 2, 198, 1]`; burn-flex F32's top-1 equal at **17 of 17** positions. The withheld
+     gather (4 layers, parked at exchange 10) **reported 3.06 s after the park** (30.5 s with the load).
+     `silicon_tp_gather` 3 of 3 on the new E1 image (3.95 / 4.65 / 5.10 s).
+     **The corrupted-half control failed to bite:** `tp::probe_perturb_next_split` scaled card 1's first part by
+     `1 + 2^-8` while it was F32, and the model then stores it BFP8 (dealt, then cast): the change rounded away in
+     the 7-bit mantissas, the first logits row unchanged. **Fixed:** the part is doubled, a power of two, which
+     survives every stored format (a BFP8 block's shared exponent moves by one, its mantissas unchanged). ttsim
+     gate `step292::a_corrupted_half_changes_the_product_in_every_stored_format`: card 1's first part's columns
+     exactly doubled and every other column bit for bit, stored F32 and stored BFP8 after it is dealt; step292 6
+     of 6. Silicon rerun of the control pending.
   5. Gate `silicon_tp_decode` (silicon only, cards 0 and 1; `#[cfg_attr(not(feature = "silicon"), ignore = "model
      workload, ...")]`; a `SMOKE` entry in `xtask/src/silicon.rs`): tokens and logits bit for bit against the
      single-card step of the same contract, burn-flex at model scale (AGENTS.md); negative control: one exchange

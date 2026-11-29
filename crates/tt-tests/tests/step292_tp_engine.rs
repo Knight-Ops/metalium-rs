@@ -145,6 +145,46 @@ fn split_products_are_the_replicated_product() {
     });
 }
 
+/// `silicon_tp_decode`'s negative control in small: card 1's half of a dealt weight corrupted
+/// (`tp::probe_perturb_next_split`) changes the product, stored F32 and stored BFP8 after it is
+/// dealt (a model's order: dealt, then cast), and only the columns of card 1's first part.
+#[test]
+fn a_corrupted_half_changes_the_product_in_every_stored_format() {
+    with_engine(12, 1024, |e| {
+        let (m, k, segments) = (1usize, 256usize, vec![128usize, 64, 64]);
+        let n: usize = segments.iter().sum();
+        let (a, w) = (fractions(5, m * k), fractions(6, k * n));
+        let x = e.upload(&a, m, k).unwrap();
+        let (rep, good) = weight(e, &w, k, &segments);
+        burn_tt::tp::probe_perturb_next_split();
+        let (_, bad) = weight(e, &w, k, &segments);
+        let fmt = Some(tt_kernels::bfp::BfpFormat::Bfp8);
+        let (good8, _) = e.cast_bfp(good, fmt).unwrap();
+        let (bad8, _) = e.cast_bfp(bad, fmt).unwrap();
+        // Card 1's first part: the second half of the first segment.
+        let (c0, cw) = burn_tt::tp::deal(&segments, 1)[0];
+        let card1: Vec<usize> = (c0..c0 + cw).collect();
+        for (what, good, bad) in [("F32", good, bad), ("BFP8", good8, bad8)] {
+            let (g, b) = (product(e, x, good), product(e, x, bad));
+            for j in 0..n {
+                if card1.contains(&j) {
+                    assert_eq!(b[j], 2.0 * g[j], "{what}: column {j} doubled");
+                } else {
+                    assert_eq!(
+                        b[j].to_bits(),
+                        g[j].to_bits(),
+                        "{what}: column {j} untouched"
+                    );
+                }
+            }
+            assert_ne!(bits(&b), bits(&g), "{what}: the corruption seen");
+        }
+        for b in [x, rep, good, bad, good8, bad8] {
+            e.free(b);
+        }
+    });
+}
+
 #[test]
 fn a_tied_head_is_dealt_by_row_views() {
     with_engine(12, 1024, |e| {

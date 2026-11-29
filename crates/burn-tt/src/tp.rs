@@ -84,8 +84,11 @@ pub fn probe_reuse_at_once(on: bool) {
 static PERTURB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PARK_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// A negative control: the next weight dealt over the cards has card 1's first part scaled by
-/// `1 + 2^-8` -- one card's half of it corrupted. Once; process-wide; never for real work.
+/// A negative control: the next weight dealt over the cards has card 1's first part doubled --
+/// one card's half of it corrupted. A power of two, so the corruption survives whatever format the
+/// part is stored in after it is dealt (a BFP8 block's shared exponent moves by one, its
+/// mantissas unchanged): `1 + 2^-8` rounded away in BFP8's 7-bit mantissas, and silicon's
+/// control saw nothing (run `1795986110`). Once; process-wide; never for real work.
 #[doc(hidden)]
 pub fn probe_perturb_next_split() {
     PERTURB.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -783,7 +786,7 @@ where
                 let (scaled, _) = self.bufs[1].eltwise(
                     self.mesh.card(1),
                     tt_kernels::kind::MUL_SCALAR,
-                    1.0 + 1.0 / 256.0,
+                    2.0,
                     part.id,
                     None,
                 )?;
