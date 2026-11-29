@@ -424,6 +424,31 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
      withheld (`Mesh::park_receiver`) is reported, not hung, and a corrupted half changes the tokens.
   6. Bench: the split step against the single-card step, same build, same day (`cargo xtask bench`). Decides kill
      criterion 2.
+     **v1's bench (staged 2026-11-29):** `silicon_bench_models::traced_generation_stream_ceiling` runs over both
+     cards unchanged with `TT_TOPOLOGY=tp:0,1` (`for_inference` deals the projections); `TT_GEN_CHUNKS=32` on both
+     sides (v1 refuses products over 32 rows), `TT_GEN_PROMPTS=32`, ABBA, one build. **v1's prediction (before the
+     run):** products 2.90 ms (the A/B midpoint), small ops ~2.6 (replicated; the single card's step is now
+     7.54-7.58), gathers ~1.43 ms (a layer: `qkv` 192 KiB ~12 us, `o` 64 KiB ~6, `gate|up` 512 KiB ~28, `down`
+     ~6, at ~22 GB/s and ~3 us fixed; the F32 logits' 3 MiB in 25 transfers ~0.18 ms) = **~6.9 ms (6.5-7.4)
+     against ~7.56, central -9%**.
+  7. **v2's parts, weighed by predicted gain (1.7B, 2026-11-29).** A gather's cost is mostly its bytes (whole
+     32-row tiles for one row) at ~22 GB/s plus ~3 us; v1 and v2 both gather four times a layer, so v2 gains
+     only bytes and the small ops it halves:
+
+     | part | what it removes | predicted a step |
+     |---|---|--:|
+     | `silu(gate) * up` on alike splits | `gate\|up`'s 512 KiB gather becomes `silu*up`'s 256 KiB; `silu_mul` on half | **-0.29 to -0.35 ms** |
+     | attention by head, each card its heads' KV cache | `qkv`'s 192 KiB becomes the context's 64 KiB; half the cache a card (scales) | -0.14 ms |
+     | the head's pick on halves | the F32 logits' 3 MiB become a (value, index) pair a card | -0.17 ms |
+     | the row form (valid rows only) | bytes: an upper bound of -1.1 ms on v1, -0.6 on v2 | **unknown: needs a meter** |
+
+     The row form through E1 (a strided piece: a tile's row is two 32-64-byte runs, one a face pair) is a NoC
+     request per run on each side: a `[1, 4096]` half is 256 requests against ~12 us of whole tiles, so it breaks
+     even at ~47 ns a request, which nobody has measured; packing the row dense at the producer avoids the
+     requests but makes the consumer read a row form. **Order:** `silu * up` first (the largest certain gain),
+     then attention by head (the KV cache halved a card is the scaling win), then the head's pick; the row form
+     after a meter of E1's small-request rate (measure before building). Striping a gather over both links
+     (above) halves the byte time whichever is built.
 - **Staged silicon order (mechanism first):** the column-view and view-exchange gates' silicon twins on cards 0 and 1,
   then `silicon_tp_decode`, then the bench; from the clean bench checkout.
 - Then T5 (Inkling's expert split), as "Inkling 2 Mini across two cards" below.
