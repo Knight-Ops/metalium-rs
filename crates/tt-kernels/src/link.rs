@@ -475,7 +475,7 @@ pub fn park_quiesced<T: Transport>(d: &mut Device<T>, w: &Window, t: EthTile) ->
 
 impl Mover {
     /// Start `image` (the `eth_e1` mover) on E1 at both ends of `link`,
-    /// issuing on NoC #0 ([`Mover::start_on`]).
+    /// issuing every NoC request on NoC #1 ([`Mover::start_on`]).
     #[allow(clippy::too_many_arguments)]
     pub fn start<T: Transport, U: Transport>(
         a: &mut Device<T>,
@@ -485,16 +485,59 @@ impl Mover {
         link: Link,
         image: &[u8],
     ) -> Result<Self> {
-        Self::start_on(a, wa, b, wb, link, image, Niu::Noc0)
+        Self::start_on(a, wa, b, wb, link, image, Niu::Noc1)
     }
 
-    /// [`Mover::start`], both ends issuing every NoC request on `niu`. On
-    /// Blackhole base firmware on E0 uses NoC #0 at the same time, so a user
-    /// E1 belongs on NoC #1 (`docs/learnings/tt-metal-ethernet-review.md` H1);
-    /// there, GDDR is reached only through each channel's NoC #1 port, and
-    /// [`Signal::Ethernet`] is refused.
+    /// [`Mover::start`], both ends issuing every NoC request on `niu`.
+    ///
+    /// **NoC #1 on silicon, always.** Base firmware on E0 uses NoC #0
+    /// continuously, through the same command-buffer numbers (tt-metal
+    /// `active_erisc.cc:239-244`; this repo's `silicon_probe_eth_hang`, runs
+    /// `1795964913`-`1795965347`): an E1 on NoC #0 had a request never
+    /// complete in 3 of 3 runs and lost atomic additions, and one run took a
+    /// link's base firmware down with it; on NoC #1, 40 of 40 processes clean.
+    /// So `Niu::Noc0` is refused on silicon by name; ttsim, which runs no base
+    /// firmware, keeps it for the gates of [`Signal::Ethernet`] (NoC #0 only:
+    /// an Ethernet tile's NoC #1 coordinate is not established). On NoC #1,
+    /// GDDR is reached only through each channel's NoC #1 port.
     #[allow(clippy::too_many_arguments)]
     pub fn start_on<T: Transport, U: Transport>(
+        a: &mut Device<T>,
+        wa: &Window,
+        b: &mut Device<U>,
+        wb: &Window,
+        link: Link,
+        image: &[u8],
+        niu: Niu,
+    ) -> Result<Self> {
+        if niu == Niu::Noc0 && !(a.transport().is_simulated() && b.transport().is_simulated()) {
+            return Err(LinkError::Invalid(
+                "E1 on NoC #0 collides with base firmware on E0 (tensor-parallelism.md, H1): \
+                 silicon E1s issue on NoC #1 only",
+            ));
+        }
+        Self::start_unchecked(a, wa, b, wb, link, image, niu)
+    }
+
+    /// [`Mover::start_on`] without the NoC #0 refusal: **only**
+    /// `silicon_probe_eth_hang`'s named negative controls, which reproduce
+    /// H1's failure on purpose. Anything else on NoC #0 on silicon risks a
+    /// hung E1 and a base firmware that drops its link (reset the cards after).
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_noc0_negative_control<T: Transport, U: Transport>(
+        a: &mut Device<T>,
+        wa: &Window,
+        b: &mut Device<U>,
+        wb: &Window,
+        link: Link,
+        image: &[u8],
+    ) -> Result<Self> {
+        Self::start_unchecked(a, wa, b, wb, link, image, Niu::Noc0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_unchecked<T: Transport, U: Transport>(
         a: &mut Device<T>,
         wa: &Window,
         b: &mut Device<U>,

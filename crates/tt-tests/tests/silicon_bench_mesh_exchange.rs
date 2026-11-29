@@ -23,7 +23,6 @@
 use std::time::Instant;
 
 use tt_device::tlb::WindowKind;
-use tt_kernels::link::discover;
 use tt_kernels::mesh::Mesh;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem};
@@ -54,13 +53,8 @@ fn with_mesh(f: impl FnOnce(&mut Mesh<tt_kmd::Kmd>)) {
             let (da, db) = (a.device(), b.device());
             let wa = da.alloc_window(WindowKind::TwoMib).unwrap();
             let wb = db.alloc_window(WindowKind::TwoMib).unwrap();
-            let (ga, gb) = (
-                da.ethernet_grid(&wa).unwrap(),
-                db.ethernet_grid(&wb).unwrap(),
-            );
-            discover(da, &wa, &ga, db, &wb, &gb).unwrap()
+            tt_tests::bench::wait_for_links(da, &wa, db, &wb, 2, std::time::Duration::from_secs(10))
         };
-        assert!(links.len() >= 2, "both links up: {links:?}");
         let sessions: [Session<tt_kmd::Kmd>; 2] = sessions.try_into().ok().unwrap();
         let mut mesh =
             Mesh::new(sessions, [links[0], links[1]], tt_firmware_images::ETH_E1).unwrap();
@@ -252,6 +246,14 @@ fn traced_exchange_decomposed() {
             }
             let trace = mesh.end_trace().unwrap();
             mesh.sync().unwrap();
+            let profiling = std::env::var_os("TT_PROFILE");
+            if profiling.is_some() {
+                for c in 0..2 {
+                    mesh.card(c)
+                        .profile_mode(Some(tt_kernels::profile_mode::ProfileOptions::default()))
+                        .unwrap();
+                }
+            }
             for _ in 0..WARMUPS {
                 mesh.replay(&trace).unwrap();
                 mesh.sync().unwrap();
@@ -262,6 +264,30 @@ fn traced_exchange_decomposed() {
                 mesh.replay(&trace).unwrap();
                 mesh.sync().unwrap();
                 us.push(t0.elapsed().as_secs_f64() * 1e6 / CHAIN as f64);
+            }
+            // One more replay with every E1's trace ring on: each exchange's
+            // stages on the E1s' own counters, in the profile's replays.
+            mesh.settle().unwrap();
+            mesh.set_e1_trace(true).unwrap();
+            mesh.replay(&trace).unwrap();
+            mesh.sync().unwrap();
+            let rings = mesh.take_e1_traces().unwrap();
+            mesh.set_e1_trace(false).unwrap();
+            e1_stages(&rings, cols);
+            if let Some(dir) = &profiling {
+                for c in 0..2 {
+                    let report = mesh.card(c).profile_mode(None).unwrap().unwrap();
+                    let name = |id: u64| format!("exchange chain, trace {id}");
+                    let base = std::path::Path::new(dir).join(format!("mesh-card{c}-cols{cols}"));
+                    std::fs::create_dir_all(dir).unwrap();
+                    std::fs::write(base.with_extension("summary.txt"), report.summary(&name))
+                        .unwrap();
+                    std::fs::write(base.with_extension("ops.tsv"), report.tsv(&name)).unwrap();
+                    println!(
+                        "MEASURE profile card {c}, [1, {cols}]:\n{}",
+                        report.summary(&name)
+                    );
+                }
             }
             for c in 0..2 {
                 let got = mesh.card(c).download(&bufs[c][0]).unwrap();
@@ -284,4 +310,87 @@ fn traced_exchange_decomposed() {
             mesh.release(trace).unwrap();
         }
     });
+}
+
+/// E1's counter rate on these cards (`silicon_bench_eth_hop`, runs
+/// `1795960778`: 1,349.8-1,350.0 MHz).
+const E1_MHZ: f64 = 1350.0;
+
+/// Each exchange's stages on the E1s' own counters, medians over the chain:
+/// the sender's pickup -> pieces read -> data on the wire -> record sent ->
+/// acknowledgement seen, the receiver's record seen -> landed -> pieces written
+/// -> acknowledgement sent (its signal between), and the period between one
+/// exchange's pickup and the next's on each sender (the chain's critical path
+/// on the E1).
+fn e1_stages(rings: &[[Vec<tt_kernels::link::EthEvent>; 2]; 2], cols: usize) {
+    use tt_isa::eth::mover::event as ev;
+    let at = |t: &[tt_kernels::link::EthEvent], e: u32, seq: u32| {
+        t.iter()
+            .find(|x| x.event == e && x.seq == seq)
+            .map(|x| x.cycles)
+    };
+    for (s, ends) in rings.iter().enumerate() {
+        let (tx, rx) = (&ends[0], &ends[1]);
+        let seqs: Vec<u32> = tx
+            .iter()
+            .filter(|e| e.event == ev::SEND_PICKUP)
+            .map(|e| e.seq)
+            .collect();
+        let span = |t: &[tt_kernels::link::EthEvent], a: u32, b: u32| -> Vec<f64> {
+            seqs.iter()
+                .filter_map(|&q| Some(f64::from(at(t, b, q)?.wrapping_sub(at(t, a, q)?)) / E1_MHZ))
+                .collect()
+        };
+        let picks: Vec<u32> = tx
+            .iter()
+            .filter(|e| e.event == ev::SEND_PICKUP)
+            .map(|e| e.cycles)
+            .collect();
+        let period: Vec<f64> = picks
+            .windows(2)
+            .map(|w| f64::from(w[1].wrapping_sub(w[0])) / E1_MHZ)
+            .collect();
+        for (what, st) in [
+            (
+                "sender: pickup -> pieces read",
+                span(tx, ev::SEND_PICKUP, ev::NOC_IN_DONE),
+            ),
+            (
+                "sender: pieces read -> data sent",
+                span(tx, ev::NOC_IN_DONE, ev::DATA_SENT),
+            ),
+            (
+                "sender: data sent -> record sent",
+                span(tx, ev::DATA_SENT, ev::RECORD_SENT),
+            ),
+            (
+                "sender: record sent -> ack seen",
+                span(tx, ev::RECORD_SENT, ev::ACK_SEEN),
+            ),
+            (
+                "receiver: record seen -> landed",
+                span(rx, ev::RECORD_SEEN, ev::LANDED),
+            ),
+            (
+                "receiver: landed -> pieces written",
+                span(rx, ev::LANDED, ev::NOC_OUT_DONE),
+            ),
+            (
+                "receiver: pieces written -> ack sent (signal)",
+                span(rx, ev::NOC_OUT_DONE, ev::ACK_SENT),
+            ),
+            (
+                "sender: pickup to the next pickup (the chain's period)",
+                period,
+            ),
+        ] {
+            let key =
+                format!("F2 mesh decomposed, E1 counter, card {s} sends, F32 [1, {cols}]: {what}");
+            if st.is_empty() {
+                println!("MEASURE {key}: not recorded");
+            } else {
+                report(&key, "us", "E1 counter", Stats::of(st));
+            }
+        }
+    }
 }

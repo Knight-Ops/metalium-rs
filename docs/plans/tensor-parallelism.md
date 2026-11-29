@@ -1,12 +1,11 @@
 # Tensor parallelism across two cards
 
 Status (2026-11-29): **T0-T3 built** (E1 queue mode and vectored transfers, `tt_kernels::mesh`), gated on ttsim and
-measured on silicon. Open, in the owner's order: **(1) why E1s hang** and an atomic addition is lost under concurrent
-two-link traffic (below, "E1 hangs and lost additions": the leading cause E1 sharing base firmware's NoC #0; an E1
-image on NoC #1, bounded waits, a quiesce handshake and the experiments built, silicon runs pending);
-**(2) why the transfer is slow** (an exchange as the mesh pays it, 38.7 us at 64 KiB against 5.2 us on the E1s; ~22
-GB/s a byte against the wire's ~49). T4 on hold. Lane: branch `tp-mesh`. Roadmap W10. Tests of this lane are numbered
-`step290`-`step299` (other lanes are below 290).
+measured on silicon. **The E1 hangs are found and fixed:** E1 shared base firmware's NoC #0 (H1, confirmed on silicon);
+every E1 user is on NoC #1 since, 40 of 40 stress processes clean. Next: **Z0 of
+[zero-copy.md](../proposals/zero-copy.md)**, the exchange's ~33-us card-side overhead taken apart, then its Z1 (a slotted
+ring in E1). T4 on hold. Lane: branch `tp-mesh`. Roadmap W10. Tests of this lane are numbered `step290`-`step299`
+(other lanes are below 290).
 
 ## The goal (owner, 2026-11-29, reframed)
 
@@ -309,7 +308,22 @@ of RISCV `pc`s"). So the image says where it is:
   request, read by the host while E1 is stopped. Dumped by every stalled wait in `silicon_bench_eth_hop` and
   `silicon_probe_eth_hang`.
 
-**The leading cause, H1, from tt-metal's own source** ([tt-metal-ethernet-review.md](../learnings/tt-metal-ethernet-review.md)
+**Confirmed 2026-11-29 (H1), `silicon_probe_eth_hang`, cards 0 and 1, run by the coordinator:**
+- `e0_noc_activity` (`1795964913`, after a reset): NIU #0's counters move on every Ethernet tile of both cards with E1
+  parked and idle (counters 2-5 and 14 up 120 in 3 s, 15 of 16 samples); NIU #1's never move. Base firmware uses NoC #0
+  continuously.
+- NoC #0 with every wait bounded (`1795965023`, `-26`, `-29`): **3 of 3 runs stopped**, `two_links_shared_tiles_noc0`
+  at 4 KiB after ~8,700 transfers, card 0's X 13 end `error::NOC` in phase `LANDED`, one request on NIU #0's
+  transaction ID 1 outstanding forever, the initiator idle, the link healthy: a request E1 issued never completed.
+- NoC #1 (`1795965201`-`1795965347`, after a reset): **40 of 40 processes passed** (`two_links_shared_tiles_noc1`,
+  `exchange_tensix_bells_noc1`, 20 back to back), no error, no receiver anomaly. The exchange 2.66 us at 4 KiB, 5.41 at
+  64 KiB. A hop costs the same on either NoC (`1795965092`: 2.97 / 2.96 us a round trip at 4 KiB, 8.49 at 64 KiB).
+- NoC #0 also took a link's base firmware down (`1795965092`, card 0's X 3: live status zeroed, down until a reset).
+- **Done:** every E1 user starts on NoC #1 (`Mover::start`, `Mesh::new`, and so `shard::Fabric` and `Topology::Cards`);
+  `Niu::Noc0` is refused on silicon by name, reachable only through the probe's negative-control door; Ethernet tests
+  wait up to 10 s for both links. Failed-approaches row added.
+
+**The cause, from tt-metal's own source** ([tt-metal-ethernet-review.md](../learnings/tt-metal-ethernet-review.md)
 §4-§5, checked by the coordinator): on Blackhole, base firmware on E0 uses NoC #0 "concurrently", "occasionally",
 "periodically ... for link health" (`active_erisc.cc:239-244`, `:298-305`; `erisc.h:29`), and tt-metal forces any user
 ERISC onto NoC #1 (`erisc_datamover_builder.hpp:250-253`: "Base firmware may occasionally use noc0, so fabric on
@@ -322,7 +336,7 @@ too. **Base firmware stays** (owner): it owns link training and retraining, and 
 coexists with it the way tt-metal does.
 
 **Built for the experiments (2026-11-29, gated on ttsim):**
-- **E1 on NoC #1** as a start-time choice (`queue::NOC`, `Mover::start_on(.., Niu::Noc1)`, `Mesh::new_on`): every
+- **E1 on NoC #1**, the default since H1's confirmation (`queue::NOC`, `Mover::start`, `Mesh::new`): every
   request through NIU #1 with its own coordinate from the NIU (`noc::me`); Tensix tiles by their translated
   coordinates (the same on both NoCs); GDDR only through each channel's NoC #1 port (`DramChannel::endpoint` hands out
   no other: SYS-1419); `Signal::Ethernet` refused (an Ethernet tile's NoC #1 coordinate is not established). Gates:
@@ -382,6 +396,20 @@ KiB) and sixteen (64 KiB).
 (the per-op control cost, ~4 us traced, roadmap W0's F16) + a share of the replay start: **~7-10 us**, under 15 us.
 With a row's face rows (~2 KiB) instead of whole tiles, and the doorbell in E1's own L1 (a mover `CREDIT` to an
 Ethernet coordinate), lower. The decomposition says which parts are real.
+
+**Z0 of [zero-copy.md](../proposals/zero-copy.md), measure before building (2026-11-29):**
+- [x] (a) built: `silicon_bench_mesh_exchange::traced_exchange_decomposed` now also replays each preallocated chain once
+  with every E1's trace ring on (`Mesh::set_e1_trace` / `take_e1_traces`) and reports each exchange's stages on the E1
+  counters (pieces read, wire, record, acknowledgement; landed, pieces written, signal; the chain's period between
+  pickups), and with `TT_PROFILE` set (`cargo xtask bench --profile`) runs the same replays in the profile mode and
+  writes each card's summary and per-op table. Run pending.
+- [ ] (b) the cheap prototype (the exchange's three entries appended to the neighbouring ops' unit-0 lists): next; it
+  needs a session hook that appends entries to the last captured op instead of a new op.
+- [x] (c) an E1 NoC #1 read's rate: on NoC #1 by default now, `silicon_bench_eth::mover_breakdown` stamps a Tensix
+  source's pieces-in step (128 KiB) and `silicon_bench_eth_hop::gddr_hop` the GDDR one. Run pending.
+- [ ] (d) a Tensix NC `WRITE_L1` / `CREDIT` into an Ethernet tile's L1 on NoC #1: needs the mover's Tensix-only
+  coordinate checks (`dm.rs`, the B and NC images) lifted for enabled Ethernet tiles, a mover change with its read gates
+  (`step172`, `step173`); after (a)-(c).
 
 **The levers, in the review's order** (after the hang; [review §5 "Speed gaps"](../learnings/tt-metal-ethernet-review.md)).
 S1 and S3 are not built until [zero-copy.md](../proposals/zero-copy.md) lands (owner, 2026-11-29): one general
