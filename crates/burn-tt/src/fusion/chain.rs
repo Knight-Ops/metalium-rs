@@ -18,7 +18,6 @@ use burn_ir::{
     OperationIr, ReduceDimOpIr, ScalarIr, ScalarOpIr, TensorId, TensorIr, TensorStatus, UnaryOpIr,
 };
 
-use crate::ops::norm::{fused_eps, FUSED_ID};
 use serde::{Deserialize, Serialize};
 
 use super::TtOptimization;
@@ -68,9 +67,6 @@ pub(crate) enum Step {
     Mul(Arg, Arg),
     Add(Arg, Arg),
     Div(Arg, Arg),
-    /// `burn_tt::rms_norm`'s custom operation (`x`, `gamma`): RMSNorm with its scale, `eps`
-    /// bound from the operation's id.
-    ScaledNorm(Arg, Arg),
 }
 
 /// What a complete match computes.
@@ -86,11 +82,6 @@ pub enum ChainKind {
     RmsNorm,
     /// `a b + c d`, both products dying in the sum (RoPE's `x cos + rotate(x) sin`).
     MulAdd,
-    /// `s = a + b` and Burn's `RmsNorm` of `s` up to its scale, `s` kept: a residual sum and the
-    /// norm after it.
-    AddRmsNorm,
-    /// `s = a + b` and `burn_tt::rms_norm(s, gamma)`, `s` kept.
-    AddRmsNormScaled,
     /// `x min(t / (|x| + eps), cap)`, `|x|` the L2 norm over the last dimension: an L2 clip.
     L2Clip,
 }
@@ -104,8 +95,6 @@ impl ChainKind {
             ChainKind::SiluMul => "tt_silu_mul",
             ChainKind::RmsNorm => "tt_rms_norm",
             ChainKind::MulAdd => "tt_mul_add",
-            ChainKind::AddRmsNorm => "tt_add_rms_norm",
-            ChainKind::AddRmsNormScaled => "tt_add_rms_norm_scaled",
             ChainKind::L2Clip => "tt_l2_clip",
         }
     }
@@ -176,33 +165,6 @@ pub(crate) const MUL_ADD: Pattern = Pattern {
     ],
     ends: &[(3, ChainKind::MulAdd)],
     keep: &[],
-};
-
-/// A residual sum and Burn's `RmsNorm` of it up to its scale ([`RMS_NORM`] reading the sum),
-/// the sum kept for the next residual: one op (`Session::add_rms_norm`) where the sum and the
-/// norm were two. Any pre-norm model's `x + f(x)` then norm.
-pub(crate) const ADD_RMS_NORM: Pattern = Pattern {
-    steps: &[
-        Step::Add(Arg::Input(0), Arg::Input(1)),
-        Step::Mul(Arg::Chain, Arg::Chain),
-        Step::MeanLast,
-        Step::AddScalar(Expect::Bind),
-        Step::Sqrt,
-        Step::Div(Arg::Step(0), Arg::Chain),
-    ],
-    ends: &[(6, ChainKind::AddRmsNorm)],
-    keep: &[0],
-};
-
-/// A residual sum and `burn_tt::rms_norm` of it (the norm with its scale, a model's call), the
-/// sum kept.
-pub(crate) const ADD_RMS_NORM_SCALED: Pattern = Pattern {
-    steps: &[
-        Step::Add(Arg::Input(0), Arg::Input(1)),
-        Step::ScaledNorm(Arg::Chain, Arg::Input(2)),
-    ],
-    ends: &[(2, ChainKind::AddRmsNormScaled)],
-    keep: &[0],
 };
 
 /// An L2 clip as Burn composes it on `Tt`: `x * (sum(x x) over the last dimension).sqrt()
@@ -499,20 +461,6 @@ impl ChainFuser {
                     return false;
                 }
                 out
-            }
-            (Step::ScaledNorm(x, gamma), OperationIr::Custom(desc))
-                if desc.id.starts_with(FUSED_ID)
-                    && desc.inputs.len() == 2
-                    && desc.outputs.len() == 1 =>
-            {
-                let Some(eps) = fused_eps(&desc.id) else {
-                    return false;
-                };
-                if !p.read(x, &desc.inputs[0]) || !p.read(gamma, &desc.inputs[1]) {
-                    return false;
-                }
-                p.scalars.push((ScalarRef::Value(eps as f64), Expect::Bind));
-                &desc.outputs[0]
             }
             _ => return false,
         };

@@ -641,16 +641,6 @@ fn sim_chips_factory(
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             self.buffers.rms_norm(&mut self.session, a, gamma, eps)
         }
-        fn add_rms_norm(
-            &mut self,
-            a: burn_tt::BufferId,
-            b: burn_tt::BufferId,
-            gamma: Option<burn_tt::BufferId>,
-            eps: f32,
-        ) -> Result<[(burn_tt::BufferId, [usize; 2]); 2], TtError> {
-            self.buffers
-                .add_rms_norm(&mut self.session, a, b, gamma, eps)
-        }
         fn argmax_row(
             &mut self,
             a: burn_tt::BufferId,

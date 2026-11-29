@@ -12,6 +12,9 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [G2.0: small-op families bounded by the free-op probe](#g20-small-op-families-bounded-by-the-free-op-probe-2026-11-29-card-0) | 2026-11-29 | `TT_PROBE_FREE_OPS` (generic free-op bound): 1.7B batch 1 adds -3.5 to -4.2%, +`silu_mul` -4.6%; batch 32 adds -2.2%, +`silu_mul` -6.4%; Qwen3.5-4B (residency off) element-wise -14.5%, `float_mul` -5.2%, adds / subs / `silu_mul` alone -3.2 / -2.6 / -2.9%; prefill `norm_tail` -7.8% (128 tokens), -5.3% (256); Inkling 2 Mini element-wise -22.1%, `float_tanh` -2.3%; the built add+norm +0.6% on reference (deleted); card 0 |
+| [W9: the card's go and the sync's read on silicon](#w9-the-cards-go-and-the-syncs-read-on-silicon-2026-11-29-card-0) | 2026-11-29 | the go: issue 100 -> 10 us at 120 units, but flat on one card's training step and +15% / +26% on the DP pair: killed. The sync's read: MNIST training 1.31-1.34 -> 1.14-1.15 ms (-13%), 784-128-10 -16%, DP MNIST 2.26 -> 1.74-1.80, the 1.7B batch-1 decode -3.2% |
+| [W9: a replay's start and its sync, metered](#w9-a-replays-start-and-its-sync-metered-2026-11-29-card-0) | 2026-11-29 | the issue ~0.85 us a unit (107 us at 120 units, 97% the `CALL` stores) and the card's start skew the same; the sync 2.8 us a unit (341 us at 120), five uncached reads a drained queue. Start by the card's go and a read a unit built; silicon pending |
 | [A sync, a read a unit](#a-sync-a-read-a-unit-2026-11-29-card-0) | 2026-11-29 | a drained queue's poll one uncached read, not five: MNIST training 1.31-1.34 -> 1.14-1.15 ms a step (-13%), 784-128-10 1.11-1.12 -> 0.91-0.96 (-16%), the transformer flat, the 1.7B batch-1 decode 7.81-7.82 -> 7.54-7.58 ms (-3.2%) |
 | [F3: the writer's drain bounded](#f3-the-writers-drain-bounded-2026-11-28-card-0) | 2026-11-28 | which writes the next op leaves alone, per op and unit (the profile mode's new F3 ceiling): decode 0.8-2.2% of a step as an upper bound, 0.6-1.1% pro rata, on the 1.7B at batch 1 and 32 and Qwen3.5-4B; Qwen's 16-token prefill chunk 4.7-5.3% / 2.9-3.5%. Killed for decode, not built |
 | [Data-parallel training over the cards' Ethernet](#data-parallel-training-over-the-cards-ethernet-2026-11-29-cards-0-and-1) | 2026-11-29 | MNIST 2.92 ms per 128 images over Ethernet (0.93x one card; host-staged 0.80x; predicted ~1.5x), the transformer 4.45 per 8 (1.70x); bit for bit the host-staged runs |
@@ -494,6 +497,72 @@ All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
 
+## G2.0: small-op families bounded by the free-op probe (2026-11-29, card 0)
+
+The review's G2.0 ([plan](../plans/kernel-ceiling-and-l2-graph.md#g20-fusion-bounded-a-family-at-a-time-epilogues-and-small-op-chains-owner-2026-11-29-before-g1))
+bounds each fusion family before any is built. **The meter:** `burn_tt::probe_free` / `TT_PROBE_FREE_OPS=<labels>`
+(dev-only, timing only). An outermost Burn op with a named label is not run. Its result is its last operand of the
+same shape, dtype and device, else a zero stand-in. Index labels are refused. Gate: `step284_probe_free`. It
+replaces F6.0's 1.7B-only hook (`TT_PROBE_FREE=adds`), which it reproduced within noise (7.489 against
+7.459-7.531 ms).
+
+**Runs:** card 0, ABBA, host-timed decode-step medians. Every arm is performance contract unless marked
+reference. Qwen3.5-4B runs with `TT_RESIDENCY=0` in every arm: with `tt_silu_mul` or the top-level `float_add` freed,
+its planned capture writes a zero-length attention-rows entry (code 5, `1795926274`), a G1.2 item.
+
+| workload | arm | runs | step (ms) | vs off |
+|---|---|---|--:|--:|
+| 1.7B batch 1 (`traced_generation_stream_ceiling`) | off | `1795911762` / `1795913847` | 7.774 / 7.812 | |
+| | `float_add` | `1795912242` / `1795913450` / `1795914744` | 7.508 / 7.531 / 7.459 | −0.27 to −0.33 (−3.5 to −4.2%) |
+| | `float_add,tt_silu_mul` | `1795912681` / `1795913066` | 7.426 / 7.439 | −0.36 (−4.6%) |
+| 1.7B batch 1, reference | off | `1795915145` / `1795917236` | 9.781 / 9.807 | |
+| | `TT_ADD_RMS_NORM=1` (built) | `1795915555` / `1795916767` | 9.855 / 9.857 | +0.06 (+0.6%) |
+| | `float_add` | `1795915966` / `1795916363` | 9.618 / 9.656 | −0.16 (−1.6%) |
+| 1.7B batch 32 (`traced_batched_generation`) | off | `1795927989` / `1795937070` | 17.126 / 17.087 | |
+| | `float_add` | `1795929937` / `1795935245` | 16.723 / 16.740 | −0.38 (−2.2%) |
+| | `float_add,tt_silu_mul` | `1795931771` / `1795933508` | 16.041 / 15.999 | −1.09 (−6.4%) |
+| Qwen3.5-4B (`qwen35_traced_generation`) | off | `1795926781` / `1795927780` | 34.921 / 34.935 | |
+| | `float_add,float_mul,float_sub,tt_silu_mul` | `1795926991` / `1795927587` | 29.825 / 29.887 | −5.07 (−14.5%) |
+| | `float_mul` | `1795927184` / `1795927385` | 33.096 / 33.098 | −1.83 (−5.2%) |
+| Qwen3.5-4B, the split (off `1795963082` / `1795964627`: 34.911 / 34.898) | `float_add` | `1795963288` / `1795964403` | 33.809 / 33.792 | −1.10 (−3.2%) |
+| | `float_sub` | `1795963492` / `1795964125` | 33.986 / 34.008 | −0.91 (−2.6%) |
+| | `tt_silu_mul` | `1795963701` / `1795963912` | 33.840 / 33.961 | −1.00 (−2.9%) |
+
+**Prefill's `norm_tail`** (the probe's one label inside an op: an RMSNorm of more than one row runs its statistic and
+leaves out its `DIV` and gamma `MUL`, `tt_kernels::session::probe_norm_tail`; the 1.7B,
+`traced_generation_stream_ceiling`, host-timed prefill of one prompt):
+
+| prompt | off | `norm_tail` freed | vs off |
+|---|---|---|--:|
+| 128 tokens | `1795968457` / `1795969685`: 26.104 / 25.888 | `1795968870` / `1795969278`: 23.987 / 23.960 | −2.02 (−7.8%) |
+| 256 tokens | `1795970099` / `1795971314`: 43.222 / 43.242 | `1795970506` / `1795970911`: 40.811 / 41.041 | −2.31 (−5.3%) |
+
+The tail costs about 41-47 us a norm at either length: its ops' floors, not its bytes.
+
+**Inkling 2 Mini** (`silicon_bench_models::inkling_traced_generation`, new; `Tt`, BFP4 experts, card 0, decode-step
+medians): off `1795972929` / `1795975365`, 85.429 / 85.335 ms. Freed `float_add, float_sub, float_mul, float_tanh,
+float_neg, float_mul_scalar, float_div_scalar, float_add_scalar, float_sub_scalar, tt_sigmoid` (34,397 ops a run):
+`1795973483` / `1795974948`, 66.561 / 66.519, **−18.84 ms (−22.1%)**. Freed `float_tanh` (4,711): `1795973920` /
+`1795974432`, 83.400 / 83.391, −1.99 ms (−2.3%). The labels reach past the three chains predicted (6-12 ms) to the
+model's other element-wise ops.
+
+**Against the predictions** (written before the runs):
+- The 1.7B batch 1 arms fall inside theirs.
+- At batch 32, the adds fall inside (0.15-0.35 ms) but `silu_mul` misses: 0.71 ms by difference, because its
+  operand is four times an add's bytes, and at 32 rows bytes, not the floor, set a small op's cost.
+- Qwen misses 3-8x high (0.6-1.5 ms). `float_mul`'s count includes the muls inside the DeltaNet chains.
+- Qwen's split: the adds and subs fall inside theirs (0.6-1.2 and 0.8-1.8 ms); `silu_mul` misses high (1.0 ms against
+  0.4-0.8 for 32 ops of 433 us of spans: freeing it also frees `down`'s wait). The three add up to 3.01 ms of the
+  3.24 freed together.
+- The built add+norm keeps nothing of its 0.16 ms bound (`TT_ADD_RMS_NORM`, deleted: failed-approaches).
+
+**Verdict:** `tt_silu_mul` goes to G2.1 first (−4.1% at batch 32, −2.9% on Qwen); Qwen's adds and subs only as links
+of the DeltaNet chains. Prefill's `norm_tail` clears too (128 tokens inside its 1.5-2.5 ms prediction, 256 just
+under its 2.5-4.5), but its planned two-op build keeps about half, ~1 ms: borderline. Inkling's element-wise ops bound 22% of its step,
+the largest G2.1 target; `float_tanh` alone is under 3%. `float_add` alone does not, being under 3%
+at batch 32 and only borderline at batch 1. The batch-32 build took 1,617-1,838 s, shorter in the arms that free more
+ops.
+
 ## F3: the writer's drain bounded (2026-11-28, card 0)
 
 The review's D3 left F3 open ([plan](../plans/kernel-ceiling-and-l2-graph.md#d3-the-per-op-floor-roadmap-w9-f16-and-edge-credits-again-h4s-revisit)):
@@ -724,6 +793,96 @@ the time, so host-timed rows may be noisier (p10-p90 spreads were under 0.01 us)
 cargo xtask bench --release --device all --filter silicon_eth_clock --filter silicon_bench_eth_hop::ping_pong_one_link
 cargo xtask bench --release --device all --filter silicon_bench_eth_hop::exchange --filter silicon_bench_eth_hop::ping_pong_two_links --filter silicon_bench_eth_hop::gddr_hop
 ```
+
+## W9: a replay's start and its sync, metered (2026-11-29, card 0)
+
+Roadmap W9, "The replay's start"; plan [replay-start.md](../plans/replay-start.md). `w9-replay-start` at `fb04df3`,
+release, card 0 (cards reset first; the coordinating session ran them). `silicon_probe_trace_replay::replay_start`: a
+one-`relu` trace a tile a unit, 31 replays a case, medians. Runs `1795976190` (unprofiled) and `1795976201`
+(`--feature profile`, which adds the skew).
+
+| Units | Issue (`Session::replay`) | a unit | `CALL` stores (`ReplayCall`) | PCIe writes | Sync after it | Start skew on the card (profile build) |
+|---|--:|--:|--:|--:|--:|--:|
+| 1 | 1.1 us | 1.1 | 0.8 | 3 | 13.3 us | 0 (first unit 3.6 us after the call) |
+| 16 | 12.8 | 0.80 | 12.2 | 48 | 52.9 | 20.0 |
+| 64 | 54.1 | 0.85 | 52.4 | 192 | 183.7 | 88.0 |
+| 120 | **107.3** | 0.89 | **104.2 (97%)** | 360 | **341.0** | **180.7** (issue 185.8 in that build) |
+
+- **The issue is the stores:** three a unit (the entry, its slot, the head), ~0.29 us each; the checks 2.5 us and the
+  catch-ups 0.3 at 120 units. The DP lane's inferred 1.8 us a unit was twice this.
+- **The card starts the units one by one as their stores land:** the last unit starts at the end of the issue, so the
+  issue is also the trace's start skew on the card, and a traced step's first barrier waits for it.
+- **The sync grows 2.8 us a unit, and it is the host's completion poll:** a drained queue cost five uncached reads
+  (`DataMover::refresh` read the error word and `QUEUE_DONE`, `wait_for` then read `TRACE_PROGRESS` and refreshed
+  again), ~0.56 us each. Neither the start (absorbed in the issue) nor the end barrier (13.3 us on one unit, op
+  included) grows with the units.
+- **The "after a 2-unit trace" case measured no catch-up:** it synced between the traces, and a sync marks every unit
+  caught up. Since corrected (unsynced) in the bench.
+- **Built from it** (silicon pending): the poll reads `QUEUE_DONE` alone for a drained queue (a read a unit, not five);
+  and a replay's units started by the card's go: start records in pinned host memory and one `START_GO` on unit 0's
+  B, multicast to the others, each B reading its own record (`docs/plans/replay-start.md` Phase 2). Predicted at 120
+  units: issue ~10-15 us, skew ~3-5 us, sync ~80 us.
+
+## W9: the card's go and the sync's read on silicon (2026-11-29, card 0)
+
+`w9-replay-start` `62970fd`, release, card 0, the owner's runs. **Correctness:** `step283_replay_go`, `step208`, `step39`,
+`step172`, `step173` 17 of 17 (`1795978827`); `step12_mnist`'s single-card tests 7 of 7 (`1795978856`); `step188`'s
+`traced_generation_equals_the_eager_one` (`1795978870`); smoke 840 of 841 (`1795979110`), the miss
+`step168_smollm2_mixed_precision::f16_weights` timing out at 120.41 s, which passes at 120.01 s without this change (a
+gate at the default limit: given 240 s in `LONG`).
+
+**The meter, the go against `CALL`s** (`1795980527`; issue / sync, us):
+
+| Units | Back to back, go | Back to back, `CALL`s | After an unsynced 2-unit trace, go | ... `CALL`s |
+|---|--:|--:|--:|--:|
+| 16 | 2.9 / 27.7 | 13.0 / 27.6 | 16.9 / 27.6 (catch-ups 14.2) | 23.9 / 27.6 (10.9) |
+| 64 | 5.8 / 74.9 | 51.9 / 70.2 | 69.9 / 75.8 (64.2) | 101.1 / 70.6 (49.1) |
+| 120 | **10.0 / 130.4** (6 PCIe writes) | 100.4 / 121.6 (360) | 134.3 / 131.2 (124.3; 478 writes) | 200.3 / 121.9 (95.9; 714) |
+
+- **The go's sync is ~9 us longer because the issue no longer hides the card's run.** With `CALL`s the early units run
+  their trace while the host is still writing the late ones' (100 us), so the sync finds them done; with the go the
+  issue returns after 10 us and the sync waits for the whole run, plus the go's own latency (unit 0's list, the
+  release's multicast, each unit's 32-byte read of its record from host memory). Replay and sync together: **140.4
+  against 222.0 us at 120 units, 80.7 against 122.1 at 64.**
+- **The go's catch-ups cost 4 stores a unit, the `CALL` path's 3** (124.3 against 95.9 us, 478 = 6 + 118 x 4 writes):
+  a catch-up is the first list a unit gets after a start by the card, so it also writes `dm::START_SLOT` into the
+  start's slot. Unsynced after another trace, catch-ups dominate the issue (Phase 1 would fold them into the records).
+- **The sync's read:** with a read a drained queue, the sync after a one-`relu` replay at 120 units is 121.6 us (was
+  341.0, `1795976190`), ~0.9 us a unit.
+
+**`bench_training`, card 0, ms a step** (ABBA):
+
+| Step | `main` | W9 | W9, `TT_REPLAY_GO=0` | W9, go |
+|---|--:|--:|--:|--:|
+| MNIST, the default | 1.31, 1.34 | 1.15, 1.14 | 1.13, 1.10 | 1.14, 1.13 |
+| MNIST 784-128-10 | 1.12, 1.11 | 0.91, 0.96 | 0.94, 0.93 | 0.97, 0.93 |
+| The transformer | 3.75, 3.76 | 3.73, 3.74 | 3.74, 3.74 | 3.75, 3.73 |
+
+Runs: `main` `1795981006`, `1795981215`; W9 `1795981069`, `1795981142`; the go's own ABBA `1795980636`, `1795980710`,
+`1795980781`, `1795980849`. **The sync's read is the win (-13% / -16%); the go gains nothing on one card.** Every
+burn-tt traced run syncs before its inputs' write and after the replay (`burn_tt::server::run_trace`,
+`run_generic_trace`), so the go's ~80 us at 120 units is the only difference left; the step does not show it.
+Next: the sync's read alone against `main` on the 1.7B decode (the 0.5% rule), and the go on the two-card DP step
+(where card 1's start is on the critical path) before its kill.
+
+**The go on the DP pair, and its kill** (owner's runs, cards 0 and 1, `w9-dp-measure` `6c3a58b` = `62970fd` merged into
+dp-training `3215cf9`, `tt-mnist --data-parallel 0,1 --ethernet`, ABBA, A `TT_REPLAY_GO=0`, B the go; `cargo run`, no
+run IDs):
+
+| Step | A (`CALL`s) | B (the go) | |
+|---|--:|--:|--:|
+| MNIST, ms | 1.74 / 1.80 (issue 0.265 / 0.240, wait 1.136 / 1.153) | 2.04 / 2.03 (issue 0.383 / 0.356, wait 1.246 / 1.229) | **+15%** |
+| The transformer, ms | 4.23 / 4.20 (issue 0.076 / 0.072) | 5.33 / 5.33 (issue **1.159 / 1.138**) | **+26%** |
+
+The go loses on the pair too, its issue 15x on the transformer (not isolated). **Killed and deleted** (failed-approaches,
+"Firmware"); B's profile room back to 1,180 bytes. **The sync's read on the pair:** arm A is dp-training with the read
+and without the go: DP MNIST **1.74-1.80 ms against 2.26** at `3215cf9` (-20 to -23%).
+
+**The 1.7B decode at batch 1, the 0.5% rule** (card 0, `traced_generation_stream_ceiling`, the performance contract,
+32-token prompt; ABBA, A `main` `2051b59` `1795982118` / `1795983278`, B `w9-sync-read` `9f816f9` `1795982513` /
+`1795982895`): decode step **7.809 / 7.823 -> 7.578 / 7.542 ms (-3.2%)**; 32-token prefill 18.236 / 18.222 -> 18.008 /
+17.985 ms (-1.3%). It clears the rule and gains.
+
 ## A sync, a read a unit (2026-11-29, card 0)
 
 Roadmap W9 (`w9-replay-start`, `docs/plans/replay-start.md` there). `silicon_probe_trace_replay::replay_start` (runs

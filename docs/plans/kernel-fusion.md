@@ -272,7 +272,9 @@ not reach. The design below stands for a workload whose consumers do not hide un
     chain's `ScaledNorm` step, `eps` from its id). The first chains with **a second output**: a `Pattern`'s `keep` names
     steps whose results outlive the match (here the sum, the next residual's input), registered beside the result
     (`ChainMatch::kept`). Bit for bit; slower on silicon, so off ([decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md)
-    Phase 7).
+    Phase 7). **Deleted 2026-11-29** with its one-op kernel: G2.0's free probe bounded the reference adds at 0.16 ms
+    and the built form measured +0.06 ms (failed-approaches). `keep` / `ChainMatch::kept` stay, unused, for G2.1's
+    chain fuser (a residual sum kept beside the chain that reads it).
   - **Limit:** rows of up to 128 tiles (4096 columns); longer rows run the separate ops.
   - **Row-limited** (2026-10-16): a tile row of fewer than 32 rows runs only the row groups they occupy
     (`sfpu::reduce::row_offsets`); a decode row's kernel 14.95 -> 5.58 us (`step196`, decode-small-ops.md S3).

@@ -253,7 +253,7 @@ The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -
 - [x] **Decide the shipped read mode:** safe, or `fast-reads` + `encoded-guard`, measured on the parity workload. **Safe stays** (2026-11-27, D2 ABBA on the 1.7B at batch 1 and 32 and Qwen3.5-4B: `fast-reads` at most -1.4%, the 1.7B's batch-1 step +0.3%; [log](../learnings/performance-log.md#d2-the-shipped-read-mode-safe-against-fast-reads-against-the-guard-2026-11-27-card-0)). **`fast-reads` deleted 2026-11-28** (owner), with `encoded-guard`, `dm::encoded` and the fast-mode P4 (sealed static read records) and P5 (`fast-writes`); the safe image byte-identical before and after ([failed-approaches](../learnings/failed-approaches.md)).
 - [ ] **Reclaim B's mailbox bytes the encoded reads left** (`dm::RESERVED_ENDPOINTS`, 512 bytes, and the word at `MAILBOX_BASE + 0xF0`): kept as holes on deletion so no fixed region moved.
 - [ ] **When W2/W3 need B code past its room:** load cold op families as validated L1 code through T1's `.ttinsn` path, not another diet.
-- [ ] **The replay's start** (~170 us: catch-up and `CALL` are two enqueues). Re-measure; a firmware change if it stands.
+- [x] **The replay's start** (2026-11-29, [replay-start.md](replay-start.md)): metered (card 0, `1795976190`): 0.89 us a unit-start, 107 us at 120 units, 97% `CALL` stores; the sync after it 2.8 us a unit, five uncached reads a drained queue. **The sync's read landed** (one read a drained queue): MNIST training 1.31-1.34 -> 1.14-1.15 ms (-13%), DP MNIST 2.26 -> 1.74-1.80 ms, the 1.7B batch-1 decode 7.81-7.82 -> 7.54-7.58 ms (-3.2%). **The card's go killed** (issue 100 -> 10 us, but flat on one card and +15% / +26% on the DP pair; failed-approaches). Left: catch-ups in the start (Phase 1), no consumer while burn-tt syncs before every replay.
 - [ ] **Host restore residue:** 2.2 / 5.5 ms a generation (~55 us a unit restore).
 - [ ] **F16, the per-op control cost:** ~4.1 against tt-metal's 1.29 us traced.
 - [ ] **F6:** `SFPLOADMACRO` replay for exp/recip.
@@ -348,6 +348,18 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   in one NC entry built (the multicast +50%, products +0-1%); rows off the gap and W2's (2) bounded out; the `A`
   senders' gathers bind (+9% / +17% without them). `[7,8,7]` multicast 80.7 / 86.1 TFLOPS, the best HiFi2 H1.
 - [ ] **G2, epilogues bounded a model family, a shared body and an epilogue tail** (H10's revisit; W8).
+  - [x] G2.0 so far (2026-11-29, card 0, performance contract; [log](../learnings/performance-log.md#g20-small-op-families-bounded-by-the-free-op-probe-2026-11-29-card-0)):
+    the generic free-op probe (`TT_PROBE_FREE_OPS`) bounds `tt_silu_mul` over 3% at batch 32 (0.71 ms) and Qwen3.5-4B's
+    element-wise families at 5.07 ms (-14.5%, residency off). `float_add` alone stays under 3% at batch 32;
+    `TT_ADD_RMS_NORM` deleted.
+  - [x] Qwen's split: adds −3.2%, subs −2.6%, `silu_mul` −2.9% (each at the line; 3.01 of the 3.24 ms together).
+  - [x] Prefill `norm_tail` (the norm's `DIV` + gamma `MUL` freed): −2.02 ms (−7.8%) at 128 tokens, −2.31 (−5.3%)
+    at 256; a two-op build keeps ~half.
+  - [x] Inkling 2 Mini: its element-wise labels together −18.84 ms (−22.1%), `float_tanh` alone −2.3%.
+  - [ ] The planned-residency
+    zero-length entry with freed ops (G1.2).
+  - [ ] G2.1: `tile_op::chain` and a burn-fusion DAG fuser, `silu_mul` first, then Inkling's chains and prefill's
+    norm tail, each with its built gain predicted first.
 
 ## Models: what is left beyond W5
 

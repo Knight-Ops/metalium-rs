@@ -9,17 +9,6 @@ use burn_backend::DType;
 use super::*;
 use crate::TtTensor;
 
-/// Residual sums run with their norm as one native call since the process started
-/// ([`add_rms_norm_count`]).
-static RESIDUAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// How many residual sums have run with the norm after them as one native call in this process
-/// (the fuser's match on `Tt`). Dev-facing.
-#[doc(hidden)]
-pub fn add_rms_norm_count() -> u64 {
-    RESIDUAL.load(std::sync::atomic::Ordering::SeqCst)
-}
-
 /// Norms scaled inside the norm's op since the process started ([`rms_norm_count`]).
 static NATIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -87,74 +76,7 @@ pub(crate) fn rms_norm_native_as(
     ))
 }
 
-/// `s = a + b` and `s / sqrt(mean(s s) + eps)` (times `gamma`, `[cols]`, if given) for single rows
-/// `a` and `b` of one shape (F32), `(s, norm)`, as one call (`Session::add_rms_norm`: one op where
-/// both rows keep their packed rows, else the `ADD` and the norm), bit for bit `float_add` then
-/// the norm. `None` where the norm alone would not run natively ([`rms_norm_native`]'s
-/// conditions): the caller runs the operations.
-pub(crate) fn add_rms_norm_native(
-    a: &TtTensor,
-    b: &TtTensor,
-    gamma: Option<&TtTensor>,
-    eps: f32,
-) -> Option<(TtTensor, TtTensor)> {
-    let shape = a.shape().to_vec();
-    let cols = *shape.last()?;
-    if !residual_on()
-        || b.shape().to_vec() != shape
-        || b.dtype() != DType::F32
-        || b.storage_format() != crate::storage::StorageFormat::F32
-        || b.device != a.device
-        || !b.is_storable()
-        || !norm_takes(a, cols)
-    {
-        return None;
-    }
-    let g = match gamma {
-        Some(g) => {
-            if g.dtype() != DType::F32
-                || g.storage_format() != crate::storage::StorageFormat::F32
-                || g.shape().num_elements() != cols
-                || g.device != a.device
-                || !g.is_storable()
-            {
-                return None;
-            }
-            let g = plain_dram(g);
-            if [g.buffer.rows, g.buffer.cols] != [1, cols] {
-                return None;
-            }
-            Some(g)
-        }
-        None => None,
-    };
-    let (da, db) = (plain_dram(a), plain_dram(b));
-    let [(s, sd), (n, nd)] = crate::server::add_rms_norm(
-        a.device,
-        da.buffer.id,
-        db.buffer.id,
-        g.as_ref().map(|g| g.buffer.id),
-        eps,
-    );
-    RESIDUAL.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let shaped = |id, dims| {
-        device_result_shaped(
-            a.device,
-            id,
-            dims,
-            burn_backend::Shape::from(shape.clone()),
-            DType::F32,
-        )
-    };
-    Some((shaped(s, sd), shaped(n, nd)))
-}
-
-/// Whether `x` is a single F32 row of `cols` the norm runs natively on.
-fn norm_takes(x: &TtTensor, cols: usize) -> bool {
-    norm_takes_rows(x, cols, false)
-}
-
-/// [`norm_takes`], any number of rows where `rows_any`.
+/// Whether `x` is F32 rows of `cols` the norm runs natively on: a single row unless `rows_any`.
 fn norm_takes_rows(x: &TtTensor, cols: usize, rows_any: bool) -> bool {
     let shape = x.shape().to_vec();
     x.dtype() == DType::F32
@@ -264,38 +186,10 @@ fn scaled_on() -> bool {
     *ON.get_or_init(|| std::env::var("TT_RMS_NORM_SCALED").as_deref() != Ok("0"))
 }
 
-/// Whether [`add_rms_norm_native`] takes a residual sum and its norm: off by default
-/// (`TT_ADD_RMS_NORM=1` or [`set_add_rms_norm`] turns it on). Bit for bit either way, but slower
-/// on card 0 (2026-10-27): the 1.7B's step 11.18 -> 11.26 ms, the 135M's 6.86 -> 6.94, the merged
-/// job's five kernels on the norm's units costing more than the barrier it saves.
-static RESIDUAL_ON: std::sync::LazyLock<std::sync::atomic::AtomicBool> =
-    std::sync::LazyLock::new(|| {
-        std::sync::atomic::AtomicBool::new(std::env::var("TT_ADD_RMS_NORM").as_deref() == Ok("1"))
-    });
-
-fn residual_on() -> bool {
-    RESIDUAL_ON.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-/// Turn a residual sum and the norm after it as one op on or off, process-wide (off by default;
-/// [`RESIDUAL_ON`]). For gates' and benches' comparisons. Dev-facing.
-#[doc(hidden)]
-pub fn set_add_rms_norm(on: bool) {
-    RESIDUAL_ON.store(on, std::sync::atomic::Ordering::SeqCst);
-}
-
 /// The custom operation's id on `Tt`: `eps`'s bits ride in it, since a custom operation's IR
-/// holds only tensors (and a fuser reading the stream finds them there).
+/// holds only tensors.
 #[cfg(feature = "fusion")]
 pub(crate) const FUSED_ID: &str = "tt_rms_norm_scaled";
-
-/// `eps` from a [`FUSED_ID`] custom operation's id (`tt_rms_norm_scaled:<bits>`), `None` for any
-/// other id: what a fuser matching the operation binds.
-#[cfg(feature = "fusion")]
-pub(crate) fn fused_eps(id: &str) -> Option<f32> {
-    let bits = id.strip_prefix(FUSED_ID)?.strip_prefix(':')?;
-    u32::from_str_radix(bits, 16).ok().map(f32::from_bits)
-}
 
 #[cfg(feature = "fusion")]
 pub(crate) mod fused {
