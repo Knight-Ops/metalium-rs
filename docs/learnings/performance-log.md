@@ -236,6 +236,7 @@ the top). Use each section's own date, and this table for the chronology.
 
 | Date | Run | Change | Scoreboard effect |
 |---|---|---|---|
+| 2026-11-29 | `tt-mnist` at `05835e6` (cards 0 and 1) | Data-parallel over Ethernet with the W9 sync fix: MNIST 1.82 ms per 128 images (~1.23x one card's 1.12), the transformer 4.25 per 8 (~1.76x one card's 3.73). [Section](#data-parallel-training-over-the-cards-ethernet-2026-11-29-cards-0-and-1). | Data-parallel row updated. |
 | 2026-11-29 | `1795967663`, `1795967676`, `tt-mnist` (cards 0 and 1) | Data-parallel over Ethernet, bucketed, one trace a card: MNIST 2.92 ms per 128 images, the transformer 4.45 per 8. [Section](#data-parallel-training-over-the-cards-ethernet-2026-11-29-cards-0-and-1). | Data-parallel row updated. |
 | 2026-11-29 | `1795962490`, `1795962504`, `tt-mnist` (cards 0 and 1) | Data-parallel training, host-staged all-reduce, two traces a card: MNIST 3.97 ms per 128 images (one card 1.34 per 64), the transformer 4.77 per 8 sequences (3.76 per 4). [Section](#data-parallel-training-on-two-cards-host-staged-2026-11-29-cards-0-and-1). | Data-parallel rows added. |
 | 2026-11-09 | card 0, `tt-mnist` | Every tile and traced training the defaults; eager `work:64:4`, captured on every unit. MNIST 1.31 ms a step traced, the transformer 3.75, both under burn-flex. [Section](#training-on-every-tile-traced-by-default-2026-11-09-card-0). | Training rows replaced. |
@@ -573,6 +574,11 @@ the whole step one trace a card (`tt_mnist::dp::TracedDpMesh`).
   images (56,596/s, **~1.14x** one card), issue 0.259, wait 1.577, write 0.162; the transformer **4.25 ms** per 8
   (1,883/s, ~1.78x), issue 0.073. MNIST's issue is now the replay start (W9 lane: 107 us of host issue at 120 units on
   card 0, 97% the per-unit `CALL` writes; a card-side start in progress).
+
+- **With the W9 sync fix** (`9f816f9` merged; owner, `05835e6`, clean checkout, cards reset): `step296` 7/7 (both
+  twelve-tile barrier gates) and `step294`'s Ethernet test pass. MNIST **1.82 ms** per 128 images (~70,200/s; issue 0.244,
+  wait 1.149, write 0.168) against one card's **1.12** per 64 (~57,100/s): **~1.23x**. The transformer **4.25** per 8
+  (1,883/s) against **3.73**: **~1.76x**.
 
 ## F2: an Ethernet hop and a two-card exchange, device-driven (2026-11-29, cards 0 and 1)
 

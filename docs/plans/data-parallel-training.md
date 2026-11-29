@@ -1,12 +1,68 @@
 # Data-parallel training
 
 Status: **in progress** (lane started 2026-11-29, branch `dp-training`). Roadmap W10 "Data-parallel
-training" (B14) and the DP half of W8 (LLM fine-tuning). Phases 1-4 pass on cards 0 and 1 (2026-11-29,
-"Measured" below); the predictions table is kept as written before the runs.
+training" (B14) and the DP half of W8 (LLM fine-tuning). See "Status for the owner" just below; the predictions
+table further down is kept as written before the runs.
 
 Targets in order (owner, 2026-11-29): `tt-mnist` data-parallel on the two cabled p150a cards (its MLP,
 then its small transformer), then LLM fine-tuning, then Inkling 2 Mini (plan only; scope to be
 confirmed with the owner before any build).
+
+## Status for the owner (2026-11-29, at `05835e6`)
+
+**What data-parallel training delivers now.** Two p150a cards, each a Burn device with a replica, the gradients
+all-reduced in a fixed order over the cards' Ethernet (`tt-mnist --data-parallel 0,1 --ethernet`; the TP lane's
+`tt_kernels::mesh`, E1 on NoC #1), the whole step one trace a card:
+
+| Model (every tile, a step after the first) | One card | Two cards over Ethernet | Throughput |
+|---|---|---|---|
+| MNIST 784-512-256-10, 64 images a card | 1.12 ms / 64 (~57,100 images/s) | **1.82 ms / 128** (~70,200 images/s) | **~1.23x** |
+| Transformer (tt-mnist's), 4 sequences a card | 3.73 ms / 4 | **4.25 ms / 8** (1,883 sequences/s) | **~1.76x** |
+
+Host-staged (the oracle transport) is slower: 3.40 / 4.75 ms (0.80x / 1.58x, before the W9 sync fix). The results are
+**bit for bit** the host-staged all-reduce's, which is bit for bit the host's IEEE fold of the cards' own gradients in
+rank order (on normals; specials follow the cards' add, which flushes subnormals).
+
+**Verified on silicon** (cards 0 and 1, the owner's runs): `step293_dp_all_reduce` 3/3 (host-staged all-reduce bit for
+bit the host fold, specials, a corrupting transport caught); `step295_dp_traced` 1/1 (traced = eager); `step294_dp_mnist`
+4/4 over the session's runs (the MLP: every step's all-reduce = the host fold, deterministic, replicas identical, step 0
+within the derived bound of one card at <= 0.048 of it; traced = eager for the MLP and the transformer; over Ethernet,
+one trace a card = the host-staged eager run, both models); `step296_dp_ethernet` 7/7 at `05835e6` (the exchange is a
+copy, bucketed too; the all-reduce over Ethernet = the host fold; the traced step = the host-staged one; a panicked
+capture leaves no card capturing; at twelve tiles a card, the exchange's barriers hold with either card held back).
+Accuracy: 89.58% after 300 MNIST steps on two cards (128 images a step) against 89.63% on one (64).
+
+**Not verified on silicon:** three ranks (no third card; `step293`'s rank-order gate runs on ttsim's four-chip build
+only); Burn's own `DistributedBackend` path (`burn-autodiff/distributed`, plain and through `Fusion<TtBackend>`: host
+engine tests only, since Burn's feature cannot be built beside `Autodiff<Flex>` in this workspace); BF16 gradients
+(refused for now); the CNN under `--data-parallel` (refused); the barrier gate's negative control (ttsim only, by
+design).
+
+**Where MNIST's 1.82 ms go** (rank 0's breakdown): the batch write 0.168 (host tilize and staging of 200 KB a card, the
+two cards at once), the replay's issue 0.244 (a `CALL` written to each of the trace's 120 units a card over the BAR,
+~1.8 us each, the two cards at once), the wait 1.149 (each card's own work ~0.85, the gradient exchange ~0.25 at the
+mover's ~9.5 GB/s with its read, send and write serial, and the fold), the loss read 0.012, and ~0.25 of host round trips.
+The write and the issue are host-side, ~0.4 ms of the step; one card pays its own share of both too, so the two-card
+step's host share is what keeps MNIST at ~1.23x. The transformer's traces run on 16 units and its batch is small, so its
+host share is ~0.1 ms and it scales ~1.76x.
+
+**Parked or killed:** the pipelined gradient ring (zero-copy item 3, Z-#3): alive by its first measurement (the exchange
+~0.25 ms, over 3% of the step) but parked, since the TP lane's ring missed its own kill line on silicon. The card-side
+replay start (W9's "go", one write unit 0 fans out): lost on the pair (+15% / +26%), killed by the W9 lane. In-place
+parameter updates (zero-copy item 5): killed at 1.7% of MNIST's step (failed-approaches, "Training").
+
+**What I would do next, in order:**
+1. **The batch from a resident dataset**: upload the training set once per card and have the traced step read its batch
+   by a row select (`Session::select_rows`, step171) at a step index the host writes (a few bytes), instead of writing
+   200 KB a card a step. Removes most of the 0.17 ms write (one card gains its ~0.05 too): MNIST ~1.65 ms, **~1.35x**
+   predicted. DP-lane work, a gate on ttsim (the select bit for bit the written batch), then silicon.
+2. **The exchange's ~0.25 ms**: wait for the TP lane's next ring attempt (Z-#3), or exchange the first layer's gradients
+   (the largest, ready last in the backward pass) in their own bucket so the rest go while it is computed; measure the
+   split on the cards before building more.
+3. **LLM fine-tuning, data-parallel**: waits on W8's single-card LoRA on the generic Llama loader (not started). Then the
+   adapters' 18-25 MB a step over Ethernet (~1-2 ms at today's exchange rate) beside a step of hundreds of ms.
+4. **Inkling 2 Mini**: waits on the owner's scope choice (Phase 6: LoRA of its attention with a frozen BFP4 base, one
+   card then DP; or after expert parallelism).
 
 ## The design decisions this builds on
 
@@ -492,6 +548,11 @@ overlapped between the cards) is the next host share.
   64 / 1.145), the transformer unchanged in ratio until its one-card time is re-measured.
 - **Merged** (2026-11-29, as `26b7ee3`) after its 1.7B ABBA cleared (decode -3.2%, prefill -1.3%, card 0);
   `step296` 7 of 7, `step295`, `step293`, `step291_mesh_gather` 12 of 12, `step148` on ttsim. Re-timing pending.
+
+**Measured at `05835e6`** (owner, clean checkout, cards reset; the W9 sync fix merged): `step296` 7/7 and `step294`'s
+Ethernet test pass on silicon. MNIST **1.82 ms** per 128 images (~70,200/s; rank 0 write 0.168, replay 1.393 = issue
+0.244 + wait 1.149, read 0.012) against one card's **1.12** per 64 (~57,100/s): **~1.23x**. The transformer **4.25 ms**
+per 8 (1,883/s; issue 0.082, wait 3.871) against one card's **3.73**: **~1.76x**.
 
 **Levers, in order of size** (none the DP lane's to build; asked of the owners):
 1. **Start a trace's units without a `CALL` a unit** (W9, "The replay's start"; tt-kernels / firmware): one write that
