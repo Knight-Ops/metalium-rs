@@ -270,25 +270,26 @@ Design decisions of 2026-10-14 stand:
 
 The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 
-- [ ] **F2: one Ethernet hop** with the E1 movers, 4-16 KiB, no host. The go/no-go for tensor parallelism (kill ~20 us; tt-metal's all-gather ~5 us). F13: the QSFP topology.
-- [ ] **Per-card sessions on every tile, with a spread** (a `Fabric` opens one tile per chip today).
-- [ ] **Fast card-to-card `to_device` over Ethernet** (a host round trip today).
-- [ ] **Tensor placement:** one card, replicated, split.
+- **Tensor parallelism lane** (branch `tp-mesh`): [tensor-parallelism.md](tensor-parallelism.md) has the contract, the prediction (the 1.7B 7.66 -> ~6.3 ms a step, bit for bit) and the kill criteria; the boxes below marked T1-T4 are its phases. T1-T3 built and gated on ttsim 2026-11-29 (E1 queue mode, vectored transfers, `tt_kernels::mesh`); F2's silicon benches wait for card time.
+- [ ] **F2: one Ethernet hop** with the E1 movers, 4-16 KiB, no host (T1). The go/no-go for tensor parallelism (kill: a device-driven exchange above 15 us; tt-metal's all-gather ~5 us). F13: the QSFP topology.
+- [ ] **Per-card sessions on every tile, with a spread** (a `Fabric` opens one tile per chip today; T2).
+- [ ] **Fast card-to-card `to_device` over Ethernet** (a host round trip today; T1's queue mode, T3).
+- [ ] **Tensor placement:** one card, replicated, split (T4).
 - [ ] **Per-card submission;** cross-card send/wait entries in trace streams.
-- [ ] **Tensor parallelism** for models past one card (`N`-split products and all-gather; [sram-residency-and-multi-card-decode.md](../proposals/sram-residency-and-multi-card-decode.md)). Qwen3.8-27B is local.
+- [ ] **Tensor parallelism** for models past one card (`N`-split products and all-gather; [tensor-parallelism.md](tensor-parallelism.md) T4-T5): the 1.7B's decode first, then Inkling 2 Mini by experts. Qwen3.8-27B is local, out of scope for now.
 - [ ] **Data-parallel training,** B14 `DistributedBackend`: a host all-reduce (the oracle), then the Ethernet ring. Plan, contract, predictions and gates: [data-parallel-training.md](data-parallel-training.md).
   - [x] The fixed-order all-reduce (`burn_tt::distributed`, host-staged behind a `Transport` seam; the fold on the cards) and `DistributedBackend for TtBackend` (feature `distributed`, composing with `Fusion<TtBackend>`), 2026-11-29: `burn-tt/tests/distributed.rs`, `step293_dp_all_reduce` (ttsim `bh_x2`/`bh_x4`) pass.
   - [x] `tt-mnist --data-parallel 0,1` (MLP and transformer; traced by default as two traces a card, `--eager`), `tt_mnist::dp` with the burn-flex DP oracle; `step295_dp_traced` (ttsim: traced equals eager bit for bit) passes.
   - [x] On cards 0 and 1 (owner, 2026-11-29): `step293_dp_all_reduce` 3/3 (`1795961031`) and `step295_dp_traced` 1/1 (`1795961046`) pass. `step294_dp_mnist`'s first test failed (`1795961060`) on the gate's report check, the all-reduce's uploads charged "(outside an op)"; fixed (`dp_all_reduce` is a hand-written op) with an off-card check.
   - [x] `step294_dp_mnist` 3/3 on cards 0 and 1 (`1795962490`); `tt-mnist`: MNIST 3.97 ms per 128 images (0.68x one card's throughput, predicted 1.1x: K3, metering next), the transformer 4.77 per 8 sequences (1.58x).
-  - [ ] **Meter MNIST's 2.6 ms over one card's step** (K3 fired): the breakdown `tt-mnist --data-parallel` now prints, a third gradient size (`--hidden 128`), one card's transfer rate alone; then tile-form exchange (no tilize/detilize) and one bucket a step.
+  - [x] **MNIST's 2.6 ms over one card's step metered** (K3 fired): the gradients move at ~2.8 GB/s down and ~4.3 up a card with both cards at once, against 5.5-8 alone (the host is contended).
   - [ ] The Ethernet transport on the TP lane's card-to-card primitive (what DP needs from it: the plan's "The seam"), then one trace a card.
 - [ ] **Pipelining** over card-to-card `to_device`; micro-batching later.
 - [ ] **9.11:** a device-resident mesh with chips concurrent, and `copy_into` on the mesh.
 - [ ] **Mesh training traces** (mesh inference traces work, step147).
 - [ ] **Ethernet pipelining:** both 800G links reach 27 GB/s (27% of the ceiling).
 - [ ] **The two-card accuracy gap** (0.9195 against 0.9196 after step 32).
-- [ ] **Packed BF16 over the mesh** (widened to F32 today).
+- [ ] **Packed BF16 over the mesh** (widened to F32 today; T4).
 - [ ] **Validate on a physical p300.**
 
 ## The external review of 2026-11-26 (owner: now, ahead of the order above)

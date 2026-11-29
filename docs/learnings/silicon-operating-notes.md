@@ -1993,3 +1993,28 @@ hang after "Opening subset of mmio devices" (the first attempt, killed by its 50
   "transfer 206 was not acknowledged (last acknowledged: 205)" (`1794522227`); every `--device all` rerun then failed
   at "transfer 1". `tt-smi -r 0000:01:00.0 0000:02:00.0`, and step147 passed 6 of 6 with the same build. The link can
   drop with no tt-metal involved; the remedy is the same.
+
+## E1 starting card-to-card transfers itself (2026-11-29, cards 0 and 1)
+
+The E1 image's queue mode (`tt_isa::eth::mover::queue`, `docs/plans/tensor-parallelism.md` T1), runs `1795960778` and
+`1795960810`:
+
+- **E1 reads a Tensix credit word over the NoC** (16 bytes into its own L1, then a `fence` before reading it), polling
+  it once a loop pass while its queue is loaded, and **adds to another tile's credit word by NoC atomic increment**
+  (response-marked, waited for before the acknowledgement goes): both worked on silicon, ~1 us more an exchange round
+  than a hop with E1's own doorbell. Over 100,000 transfers ran with them in the passing processes.
+- **Several NoC requests in flight from E1** (a 64 KiB transfer: four 16 KiB reads, then one wait; four writes on the
+  far side): worked. Vectored transfers (many pieces, a wait every 64 requests) are not yet run on silicon.
+- **E1 is store and forward: ~22 GB/s a byte** for Tensix -> Tensix (20.5 GB/s GDDR -> GDDR), the NoC-in, wire and
+  NoC-out stages in series, against the wire's 48-51.
+- **Never write, from the host, a word that an E1 or a mover adds to while an addition may be in flight.** A posted
+  write lands whenever it lands and overwrites any atomic add before it: `silicon_bench_eth_hop`'s `exchange` set
+  card 1's credit word to 1 just after ringing card 0, card 0's first half (one hop, ~1.4 us) added to it first in
+  one process of four, and the chain stopped one round short (run `1795962449`; ttsim negative control
+  `step290_eth_queue::a_host_write_after_an_arrival_loses_it_and_stops_the_chain`). Set such words before anything
+  can add to them, fenced, and never again; `Mover::load_queue` accepts a doorbell already rung.
+- **One stall still unexplained** (`1795960810`, `exchange` at 64 KiB, two links, ~400,000 transfers a second): card
+  0's word stopped at round 5,932 of a chain, mid-run, which the race above cannot do. Benches dump every end
+  (`Mover::state`) and park every E1 before they panic, so a recurrence names the end that stopped. A child that panics
+  otherwise leaves `Mover`'s E1s running (a `Mover` owns no device): the next `Mover::start` parks and restarts each,
+  but until then a queue-mode E1 keeps reading its doorbell over the NoC. `Mesh` parks its E1s on drop.

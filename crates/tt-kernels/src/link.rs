@@ -146,16 +146,206 @@ pub enum Dir {
     BToA,
 }
 
+/// What a queue transfer's receiver adds one to once the data is written
+/// ([`mover::queue`]).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Signal {
+    None,
+    /// A credit word (`tt_isa::dm::credit_addr`) in a Tensix tile's L1 on the
+    /// receiving chip, by a NoC atomic increment: what a consumer's
+    /// `dm::op::WAIT_CREDIT` waits on.
+    Tensix(NocCoord<Noc0>, u32),
+    /// The doorbell ([`mover::queue::READY`]) of another Ethernet tile's E1
+    /// on the receiving chip: a chain of queues with nothing else in the loop.
+    Ethernet(EthTile),
+    /// The receiving E1's own doorbell.
+    PartnerReady,
+}
+
+/// What a queue's sends wait for ([`mover::queue`]).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Doorbell {
+    /// The sending E1's own [`mover::queue::READY`], rung by the host
+    /// ([`Mover::ring`]) or by a [`Signal::PartnerReady`] or
+    /// [`Signal::Ethernet`].
+    Ready,
+    /// A credit word in a Tensix tile's L1 on the sending chip, which E1
+    /// reads over the NoC: rung by the producing card's movers
+    /// (`dm::op::CREDIT`), with no host in the loop.
+    Tensix(NocCoord<Noc0>, u32),
+}
+
+/// One entry of a queue.
+#[derive(Copy, Clone, Debug)]
+pub struct Transfer {
+    pub src: Source,
+    pub dst: Dest,
+    pub len: u32,
+    pub signal: Signal,
+}
+
+/// One piece of a vectored entry ([`Entry::Pieces`]): GDDR or Tensix L1 on
+/// each side (never the staging or landing buffer).
+#[derive(Copy, Clone, Debug)]
+pub struct Piece {
+    pub src: Source,
+    pub dst: Dest,
+    pub len: u32,
+}
+
+/// An entry of a queue: one transfer, or many pieces gathered into one send
+/// and scattered on arrival, with one acknowledgement and one signal
+/// (`mover::queue::VECTORED`).
+#[derive(Clone, Debug)]
+pub enum Entry {
+    One(Transfer),
+    Pieces { pieces: Vec<Piece>, signal: Signal },
+}
+
+impl From<Transfer> for Entry {
+    fn from(t: Transfer) -> Self {
+        Entry::One(t)
+    }
+}
+
+/// The stage offsets of `pieces`, in order, each 16-aligned and, for a GDDR
+/// source, congruent with it mod 64; and the bytes the data takes.
+fn stage_offsets(pieces: &[Piece]) -> (Vec<u32>, u32) {
+    let mut at = 0u32;
+    let mut offs = Vec::with_capacity(pieces.len());
+    for p in pieces {
+        let mut off = at.next_multiple_of(16);
+        if let Source::Dram(r) = p.src {
+            let want = (r.offset() % 64) as u32;
+            off += (want + 64 - off % 64) % 64;
+        }
+        offs.push(off);
+        at = off + p.len;
+    }
+    (offs, at.next_multiple_of(16))
+}
+
+/// The bytes a vectored entry stages: its data and its pieces.
+pub fn vectored_bytes(pieces: &[Piece]) -> u64 {
+    u64::from(stage_offsets(pieces).1) + pieces.len() as u64 * mover::queue::PIECE_BYTES
+}
+
+/// What one end of a mover reports in its mailbox, read in one go: for
+/// telling which end of a stalled exchange stopped, and why
+/// ([`Mover::state`]).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct EndState {
+    /// The loop's counter: two reads apart that differ, the end is running.
+    pub heartbeat: u32,
+    pub error: u32,
+    pub sent: u32,
+    pub acked: u32,
+    /// The last acknowledgement word the partner wrote.
+    pub ack_word: u32,
+    pub received: u32,
+    /// Words 0 and 7 of the last record that landed (equal once it is whole).
+    pub inbox: [u32; 2],
+    pub queue_len: u32,
+    pub issued: u32,
+    pub limit: u32,
+    pub ready: u32,
+    pub signalled: u32,
+}
+
 /// The mover running on both ends of a link.
 pub struct Mover {
     link: Link,
     seq: [u32; 2],
+    /// Whether each direction's end has a queue loaded (queue mode and
+    /// host-posted sends do not mix in one start).
+    queued: [bool; 2],
     deadline: Duration,
+}
+
+/// `(x, y, addr)` of a send's source on the sending chip, as the mover takes it.
+fn source_words(src: Source, len: u32) -> Result<(u32, u32, u32)> {
+    Ok(match src {
+        Source::Tensix(c, addr) => (c.x() as u32, c.y() as u32, addr),
+        Source::Dram(range) => {
+            if range.len() != u64::from(len) || range.offset() % 64 != 0 {
+                return Err(LinkError::Invalid("DRAM source length/alignment"));
+            }
+            dram_words(range)
+        }
+        Source::Staged => (mover::NO_TILE, 0, 0),
+    })
+}
+
+/// `(x, y, addr)` of a send's destination on the receiving chip.
+fn dest_words(dst: Dest, len: u32) -> Result<(u32, u32, u32)> {
+    Ok(match dst {
+        Dest::Tensix(c, addr) => (c.x() as u32, c.y() as u32, addr),
+        Dest::Dram(range) => {
+            if range.len() != u64::from(len) {
+                return Err(LinkError::Invalid("DRAM destination length"));
+            }
+            dram_words(range)
+        }
+        Dest::Landed => (mover::NO_TILE, 0, 0),
+    })
+}
+
+fn dram_words(range: tt_isa::dram::DramRange) -> (u32, u32, u32) {
+    let c = (0..tt_isa::dram::PORTS)
+        .find_map(|port| range.channel().endpoint(tt_isa::noc::niu::Niu::Noc0, port))
+        .expect("NoC0 DRAM endpoint");
+    (c.x() as u32, c.y() as u32, range.offset() as u32)
+}
+
+fn check_lengths(len: u32, sa: u32, da: u32) -> Result<()> {
+    if len == 0 || len % 16 != 0 || len > mover::MAX_LEN {
+        return Err(LinkError::Invalid(
+            "length must be a nonzero multiple of 16, at most MAX_LEN",
+        ));
+    }
+    if sa % 16 != 0 || da % 16 != 0 {
+        return Err(LinkError::Invalid(
+            "Tensix addresses must be 16-byte aligned",
+        ));
+    }
+    Ok(())
+}
+
+/// A credit word in a Tensix tile, as `dm::op::CREDIT` and `WAIT_CREDIT` take it.
+fn check_credit_word(c: NocCoord<Noc0>, addr: u32) -> Result<()> {
+    if !tt_isa::noc::grid::is_tensix_geometry(c.x(), c.y()) {
+        return Err(LinkError::Invalid("not a Tensix tile's coordinate"));
+    }
+    if !tt_isa::dm::credit_addr(addr) {
+        return Err(LinkError::Invalid(
+            "not a credit word (tt_isa::dm::credit_addr)",
+        ));
+    }
+    Ok(())
+}
+
+/// Record words 5 and 6 for `signal`.
+fn signal_words(signal: Signal) -> Result<(u32, u32)> {
+    Ok(match signal {
+        Signal::None => (0, 0),
+        Signal::Tensix(c, addr) => {
+            check_credit_word(c, addr)?;
+            (mover::signal_word(c.x(), c.y()), addr)
+        }
+        Signal::Ethernet(t) => {
+            let c = t.coord();
+            (mover::signal_word(c.x(), c.y()), mover::queue::READY as u32)
+        }
+        Signal::PartnerReady => (
+            mover::SIGNAL_VALID | mover::SIGNAL_SELF,
+            mover::queue::READY as u32,
+        ),
+    })
 }
 
 /// The bytes of the mover's mailbox the host zeroes before start, so a record
 /// or sequence number from a previous run cannot be mistaken for a new one.
-const MAILBOX_SPAN: usize = (mover::ACK_STAGE + 16 - tt_isa::eth::MAILBOX_BASE) as usize;
+const MAILBOX_SPAN: usize = (mover::queue::END - tt_isa::eth::MAILBOX_BASE) as usize;
 
 fn start_end<T: Transport>(d: &mut Device<T>, w: &Window, t: EthTile, image: &[u8]) -> Result<()> {
     d.park_e1(w, t)?;
@@ -196,6 +386,7 @@ impl Mover {
         Ok(Mover {
             link,
             seq: [0, 0],
+            queued: [false, false],
             deadline: Duration::from_secs(2),
         })
     }
@@ -288,43 +479,15 @@ impl Mover {
         dst: Dest,
         len: u32,
     ) -> Result<u32> {
-        if len == 0 || len % 16 != 0 || len > mover::MAX_LEN {
-            return Err(LinkError::Invalid(
-                "length must be a nonzero multiple of 16, at most MAX_LEN",
-            ));
-        }
         let (tile, i) = self.end(dir);
-        let (sx, sy, sa) = match src {
-            Source::Tensix(c, addr) => (c.x() as u32, c.y() as u32, addr),
-            Source::Dram(range) => {
-                if range.len() != u64::from(len) || range.offset() % 64 != 0 {
-                    return Err(LinkError::Invalid("DRAM source length/alignment"));
-                }
-                let c = (0..tt_isa::dram::PORTS)
-                    .find_map(|port| range.channel().endpoint(tt_isa::noc::niu::Niu::Noc0, port))
-                    .expect("NoC0 DRAM endpoint");
-                (c.x() as u32, c.y() as u32, range.offset() as u32)
-            }
-            Source::Staged => (mover::NO_TILE, 0, 0),
-        };
-        let (dx, dy, da) = match dst {
-            Dest::Tensix(c, addr) => (c.x() as u32, c.y() as u32, addr),
-            Dest::Dram(range) => {
-                if range.len() != u64::from(len) {
-                    return Err(LinkError::Invalid("DRAM destination length"));
-                }
-                let c = (0..tt_isa::dram::PORTS)
-                    .find_map(|port| range.channel().endpoint(tt_isa::noc::niu::Niu::Noc0, port))
-                    .expect("NoC0 DRAM endpoint");
-                (c.x() as u32, c.y() as u32, range.offset() as u32)
-            }
-            Dest::Landed => (mover::NO_TILE, 0, 0),
-        };
-        if sa % 16 != 0 || da % 16 != 0 {
+        if self.queued[i] {
             return Err(LinkError::Invalid(
-                "Tensix addresses must be 16-byte aligned",
+                "this end runs a queue: host-posted sends do not mix with it",
             ));
         }
+        let (sx, sy, sa) = source_words(src, len)?;
+        let (dx, dy, da) = dest_words(dst, len)?;
+        check_lengths(len, sa, da)?;
         self.seq[i] = self.seq[i].wrapping_add(1).max(1);
         let seq = self.seq[i];
         let c = tile.coord();
@@ -341,6 +504,280 @@ impl Mover {
             d.write32(w, c, addr, v)?;
         }
         Ok(seq)
+    }
+
+    /// Load `list` into the sending end of `dir` and turn queue mode on
+    /// ([`mover::queue`]): the next transfer this end sends is the list's
+    /// first entry, and transfer `n` goes once `doorbell` reaches `n` and every
+    /// earlier send is acknowledged. `limit`, when nonzero, is the last
+    /// transfer to send. Returns [`mover::queue::ISSUED`], the count the
+    /// list starts after: its first entry goes once the doorbell passes it.
+    ///
+    /// Never after a host-posted send in that direction. A list may be
+    /// reloaded only while the end is idle -- its old doorbell not ahead of
+    /// what it has sent -- so nothing pending is dropped or sent from the wrong
+    /// list. A new doorbell already past it sends from the new list at once:
+    /// that is how a chain whose doorbells are also its arrival words starts
+    /// (set each word, then load), since a host write to a word an E1 adds to
+    /// can overwrite an addition in flight (`silicon_bench_eth_hop`'s
+    /// `exchange`, run `1795962449`). Every entry is checked here, so the mover
+    /// is never handed one it would refuse.
+    pub fn load_queue<T: Transport>(
+        &mut self,
+        d: &mut Device<T>,
+        w: &Window,
+        dir: Dir,
+        doorbell: Doorbell,
+        list: &[Transfer],
+        limit: u32,
+    ) -> Result<u32> {
+        let entries: Vec<Entry> = list.iter().map(|&t| Entry::One(t)).collect();
+        self.load_entries(d, w, dir, doorbell, &entries, limit)
+    }
+
+    /// [`Mover::load_queue`] for a list that may hold vectored entries
+    /// ([`Entry::Pieces`]), whose pieces are laid from the first of
+    /// `mover::queue::PIECES`.
+    pub fn load_entries<T: Transport>(
+        &mut self,
+        d: &mut Device<T>,
+        w: &Window,
+        dir: Dir,
+        doorbell: Doorbell,
+        list: &[Entry],
+        limit: u32,
+    ) -> Result<u32> {
+        let (tile, i) = self.end(dir);
+        if self.seq[i] != 0 {
+            return Err(LinkError::Invalid(
+                "a queue never follows a host-posted send in its direction",
+            ));
+        }
+        if list.is_empty() || list.len() > mover::queue::MAX as usize {
+            return Err(LinkError::Invalid("a queue holds 1..=queue::MAX transfers"));
+        }
+        let mut bytes = Vec::with_capacity(list.len() * mover::queue::ENTRY_BYTES as usize);
+        let mut pieces: Vec<u8> = Vec::new();
+        let mut n_pieces = 0u32;
+        for e in list {
+            let words = match e {
+                Entry::One(t) => {
+                    let (sx, sy, sa) = source_words(t.src, t.len)?;
+                    let (dx, dy, da) = dest_words(t.dst, t.len)?;
+                    check_lengths(t.len, sa, da)?;
+                    let (sig, sig_addr) = signal_words(t.signal)?;
+                    [
+                        mover::queue::xy(sx as u8, sy as u8),
+                        sa,
+                        mover::queue::xy(dx as u8, dy as u8),
+                        da,
+                        t.len,
+                        sig,
+                        sig_addr,
+                        0,
+                    ]
+                }
+                Entry::Pieces { pieces: ps, signal } => {
+                    if ps.is_empty() {
+                        return Err(LinkError::Invalid("a vectored entry with no pieces"));
+                    }
+                    if vectored_bytes(ps) > u64::from(mover::MAX_LEN) {
+                        return Err(LinkError::Invalid(
+                            "a vectored entry's data and pieces exceed one transfer",
+                        ));
+                    }
+                    let (offs, data) = stage_offsets(ps);
+                    let first = n_pieces;
+                    for (p, off) in ps.iter().zip(offs) {
+                        if matches!(p.src, Source::Staged) || matches!(p.dst, Dest::Landed) {
+                            return Err(LinkError::Invalid(
+                                "a piece names the staging or landing buffer",
+                            ));
+                        }
+                        let (sx, sy, sa) = source_words(p.src, p.len)?;
+                        let (dx, dy, da) = dest_words(p.dst, p.len)?;
+                        check_lengths(p.len, sa, da)?;
+                        for v in [
+                            mover::queue::xy(sx as u8, sy as u8),
+                            sa,
+                            off,
+                            p.len,
+                            mover::queue::xy(dx as u8, dy as u8),
+                            da,
+                            0,
+                            0,
+                        ] {
+                            pieces.extend_from_slice(&v.to_le_bytes());
+                        }
+                        n_pieces += 1;
+                    }
+                    if n_pieces > mover::queue::PIECES_MAX {
+                        return Err(LinkError::Invalid("more pieces than queue::PIECES_MAX"));
+                    }
+                    let (sig, sig_addr) = signal_words(*signal)?;
+                    let v = mover::queue::xy(mover::queue::VECTORED as u8, 0);
+                    [v, first, v, ps.len() as u32, data, sig, sig_addr, 0]
+                }
+            };
+            for v in words {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let (bx, by, baddr) = match doorbell {
+            Doorbell::Ready => (mover::NO_TILE, 0, 0),
+            Doorbell::Tensix(c, addr) => {
+                check_credit_word(c, addr)?;
+                (c.x() as u32, c.y() as u32, addr)
+            }
+        };
+        let c = tile.coord();
+        let issued = d.read32(w, c, mover::queue::ISSUED)?;
+        let ahead = |v: u32| (v.wrapping_sub(issued) as i32) > 0;
+        if self.queued[i] {
+            let old = self.doorbell_value(d, w, c)?;
+            if ahead(old) {
+                return Err(LinkError::Invalid(
+                    "the queue still has transfers to send: reload only when idle",
+                ));
+            }
+            d.write32(w, c, mover::queue::LEN, 0)?;
+            let _ = d.read32(w, c, mover::queue::LEN)?;
+        }
+        d.eth_write_fenced(w, tile, mover::queue::LIST, &bytes)?;
+        if !pieces.is_empty() {
+            d.eth_write_fenced(w, tile, mover::queue::PIECES, &pieces)?;
+        }
+        for (addr, v) in [
+            (mover::queue::DOORBELL_X, bx),
+            (mover::queue::DOORBELL_Y, by),
+            (mover::queue::DOORBELL_ADDR, baddr),
+            (mover::queue::LIMIT, limit),
+            (mover::queue::READY, issued),
+            (mover::queue::BASE, issued),
+        ] {
+            d.write32(w, c, addr, v)?;
+        }
+        // Posted: every word above must have landed before E1 sees `LEN`.
+        let _ = d.read32(w, c, mover::queue::BASE)?;
+        d.write32(w, c, mover::queue::LEN, list.len() as u32)?;
+        let _ = d.read32(w, c, mover::queue::LEN)?;
+        self.queued[i] = true;
+        Ok(issued)
+    }
+
+    /// The doorbell an end's queue is configured with, read now.
+    fn doorbell_value<T: Transport>(
+        &self,
+        d: &mut Device<T>,
+        w: &Window,
+        c: NocCoord<Noc0>,
+    ) -> Result<u32> {
+        let x = d.read32(w, c, mover::queue::DOORBELL_X)?;
+        if x == mover::NO_TILE {
+            return Ok(d.read32(w, c, mover::queue::READY)?);
+        }
+        let y = d.read32(w, c, mover::queue::DOORBELL_Y)?;
+        let addr = d.read32(w, c, mover::queue::DOORBELL_ADDR)?;
+        let at = NocCoord::<Noc0>::new(x as u8, y as u8)
+            .ok_or(LinkError::Invalid("the configured doorbell's coordinate"))?;
+        Ok(d.read32(w, at, u64::from(addr))?)
+    }
+
+    /// Set the sending end's local doorbell ([`Doorbell::Ready`]) to `count`:
+    /// transfers up to `count` may go.
+    pub fn ring<T: Transport>(
+        &self,
+        d: &mut Device<T>,
+        w: &Window,
+        dir: Dir,
+        count: u32,
+    ) -> Result<()> {
+        let c = self.end(dir).0.coord();
+        d.write32(w, c, mover::queue::READY, count)?;
+        Ok(())
+    }
+
+    /// Move the sending end's bound ([`mover::queue::LIMIT`]).
+    pub fn set_queue_limit<T: Transport>(
+        &self,
+        d: &mut Device<T>,
+        w: &Window,
+        dir: Dir,
+        limit: u32,
+    ) -> Result<()> {
+        let c = self.end(dir).0.coord();
+        d.write32(w, c, mover::queue::LIMIT, limit)?;
+        Ok(())
+    }
+
+    /// Transfers the sending end of `dir` has sent from its queue.
+    pub fn queue_issued<T: Transport>(
+        &self,
+        d: &mut Device<T>,
+        w: &Window,
+        dir: Dir,
+    ) -> Result<u32> {
+        Ok(d.read32(w, self.end(dir).0.coord(), mover::queue::ISSUED)?)
+    }
+
+    /// Wait until the word at `addr` in `end`'s L1 or mailbox (on the chip `d`
+    /// opens) reaches `target`, compared modulo 2^32, reporting a mover error
+    /// at `end` rather than waiting past the deadline.
+    pub fn wait_word<T: Transport>(
+        &self,
+        d: &mut Device<T>,
+        w: &Window,
+        end: EthTile,
+        at: NocCoord<Noc0>,
+        addr: u64,
+        target: u32,
+    ) -> Result<u32> {
+        let started = Instant::now();
+        let simulated = d.transport().is_simulated();
+        let mut ticks = 0u64;
+        loop {
+            let v = d.read32(w, at, addr)?;
+            if (v.wrapping_sub(target) as i32) >= 0 {
+                return Ok(v);
+            }
+            let code = d.read32(w, end.coord(), mover::ERROR)?;
+            if code != 0 {
+                return Err(LinkError::Mover { code });
+            }
+            let expired = if simulated {
+                ticks > 20_000_000
+            } else {
+                started.elapsed() > self.deadline
+            };
+            if expired {
+                return Err(LinkError::TimedOut {
+                    seq: target,
+                    acked: v,
+                });
+            }
+            d.tick(CYCLES_PER_POLL);
+            ticks += CYCLES_PER_POLL as u64;
+        }
+    }
+
+    /// `end`'s mailbox words ([`EndState`]), on the chip `d` opens. Reads only.
+    pub fn state<T: Transport>(d: &mut Device<T>, w: &Window, end: EthTile) -> Result<EndState> {
+        let c = end.coord();
+        let mut r = |addr: u64| d.read32(w, c, addr);
+        Ok(EndState {
+            heartbeat: r(tt_isa::eth::MAILBOX_BASE + tt_isa::mailbox::offset::HEARTBEAT)?,
+            error: r(mover::ERROR)?,
+            sent: r(mover::SENT)?,
+            acked: r(mover::ACKED)?,
+            ack_word: r(mover::ACK)?,
+            received: r(mover::RECEIVED)?,
+            inbox: [r(mover::INBOX)?, r(mover::INBOX + 28)?],
+            queue_len: r(mover::queue::LEN)?,
+            issued: r(mover::queue::ISSUED)?,
+            limit: r(mover::queue::LIMIT)?,
+            ready: r(mover::queue::READY)?,
+            signalled: r(mover::queue::SIGNALLED)?,
+        })
     }
 
     /// Start or stop recording at `end` ([`mover::TRACE`]), emptying its

@@ -65,6 +65,8 @@ rows were refreshed in run `1791060908`; these bypass the streaming executor.
 | GDDR6 reads + writes, card, 120 tiles (writes on NoC #1) | 403 GB/s | 79% | 512 GB/s |
 | Ethernet wire, one link (per-byte slope) | 48–51 GB/s | ~97% | hold |
 | 800G, both links streaming | 27.0 GB/s | 27% | 100 GB/s |
+| Ethernet hop, device-driven (E1 queue mode), Tensix L1 -> Tensix L1, 4 / 16 / 64 KiB (`silicon_bench_eth_hop`, cards 0 and 1, host-timed over 1,000 round trips) | **1.41 / 1.96 / 4.16 us** (`1795960778`, 2026-11-29; [log](performance-log.md#f2-an-ethernet-hop-and-a-two-card-exchange-device-driven-2026-11-29-cards-0-and-1)); 22 GB/s a byte (store and forward) | — | chunks pipelined in E1 for large transfers (~2.2x a byte) |
+| Two-card exchange round, 4 / 8 / 16 / 64 KiB a half, rung and signalled through Tensix credit words (`silicon_bench_eth_hop::exchange`) | **2.46 / 2.63 / 3.00 / 5.20 us** (`1795960810`, 2026-11-29); kill criterion 1 (15 us) passed at the E1 level (`1795962449` the same: 2.46 / 2.63 / 3.00 / 5.21); its stalls: the bench's start (fixed) and one at 64 KiB still open | — | stage 3, the exchange as a split step pays it |
 | Empty kernel, B → T0–T2 → B (device) | 566 cycles (0.42 µs) | — | lower |
 | Cross-core credit handoff, two units, 64 B page (`silicon_bench_channel_credit`, card 1, host, H8) | **1.81 µs** (`1793200301`, 2026-10-28) | two-unit barrier 2.66 µs polled / 2.59 released: 0.70x | per page or batch until H4 measures overlap (D6) |
 | Device busy, 16 queued 32×256×32 matmuls | 12.6% of wall | — | ~100% |

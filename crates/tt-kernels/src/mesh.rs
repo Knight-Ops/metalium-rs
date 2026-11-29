@@ -1,0 +1,476 @@
+//! Two cards as one tensor-parallel mesh: a session on each card, on as many
+//! tiles as the caller opened it with (every tile, for a model), joined by
+//! card-to-card transfers the devices start themselves
+//! (`docs/plans/tensor-parallelism.md`, T2 and T3).
+//!
+//! **What joins the cards.** Each direction has its own Ethernet link and its
+//! E1 mover in queue mode ([`crate::link`], `tt_isa::eth::mover::queue`): card
+//! 0 sends on `links[0]`, card 1 on `links[1]`, so each E1 only sends or only
+//! receives. An exchange ([`Mesh::exchange`]) loads each sender's list with the
+//! tiles of its card's tensor and the other card's slots for them, then
+//! enqueues one op on each card (unit 0, a list of three entries):
+//!
+//! 1. `CREDIT` the card's doorbell word by the number of transfers it sends: the
+//!    op follows the producer's barrier, so its tensor is in GDDR; E1 reads the
+//!    word over the NoC and sends;
+//! 2. `WAIT_CREDIT` on the card's arrival word for the transfers it receives:
+//!    the other card's E1 adds one by a NoC atomic after each transfer's data;
+//! 3. `CREDIT` the arrival word back down by the same count, so every exchange
+//!    (and every replay of a trace of them) waits for its own counts.
+//!
+//! The op's barrier then orders every later op on the card after the data.
+//! The host loads lists and enqueues; it moves no tensor data and waits for no
+//! transfer. A trace captures the ops; its replay reloads each sender's list
+//! with the capture's transfers, in order ([`Mesh::replay`]).
+//!
+//! **Bit for bit.** A transfer copies tile slots; nothing is added. A product
+//! split along `N` and joined by an exchange is the single card's product.
+//!
+//! **Words.** Each card's unit 0 holds the two words, credit words
+//! [`BELL`] and [`ARRIVED`] (`tt_isa::dm::credit_word`), above the ones the
+//! session's ops use (`tile_op::reuse`, 0-5).
+
+use tt_device::{Transport, Window};
+use tt_isa::noc::{Noc0, NocCoord};
+
+use crate::link::{Dest, Dir, Doorbell, Entry, Link, LinkError, Mover, Piece, Signal, Source};
+use crate::session::Session;
+use crate::tensor::{DramTensor, Step, TensorError};
+use crate::trace::TraceId;
+
+/// Unit 0's credit word its card's sends are rung by.
+pub const BELL: u32 = 6;
+/// Unit 0's credit word the other card's transfers are counted in.
+pub const ARRIVED: u32 = 7;
+const _: () = assert!(BELL > crate::tile_op::reuse::FREED_B[1]);
+const _: () = assert!(ARRIVED > crate::tile_op::reuse::FREED_B[1]);
+const _: () = assert!(BELL < tt_isa::dm::CREDIT_WORDS && ARRIVED < tt_isa::dm::CREDIT_WORDS);
+
+/// Why a mesh operation failed.
+#[derive(Debug)]
+pub enum MeshError {
+    Link(LinkError),
+    Tensor {
+        card: usize,
+        error: TensorError,
+    },
+    /// A request this mesh refuses (`why`).
+    Refused(String),
+}
+
+impl From<LinkError> for MeshError {
+    fn from(e: LinkError) -> Self {
+        MeshError::Link(e)
+    }
+}
+
+impl std::fmt::Display for MeshError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MeshError::Link(e) => write!(f, "{e}"),
+            MeshError::Tensor { card, error } => write!(f, "card {card}: {error}"),
+            MeshError::Refused(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+impl std::error::Error for MeshError {}
+
+pub type Result<T> = std::result::Result<T, MeshError>;
+
+fn on(card: usize) -> impl Fn(TensorError) -> MeshError {
+    move |error| MeshError::Tensor { card, error }
+}
+
+struct Card<T: Transport> {
+    session: Session<T>,
+    window: Window,
+    /// Unit 0's tile: where [`BELL`] and [`ARRIVED`] are.
+    words: NocCoord<Noc0>,
+    /// The doorbell count this card's ops ring it to, once every op enqueued
+    /// so far has run: what its sender's `ISSUED` reaches when it is idle.
+    rung: u32,
+}
+
+/// One direction's transfers recorded during a capture, with the counts each
+/// card's ops ring and wait for.
+#[derive(Clone, Default)]
+struct Captured {
+    lists: [Vec<Entry>; 2],
+}
+
+/// A mesh trace: each card's session trace and the transfers its replay
+/// sends, in order.
+pub struct MeshTrace {
+    traces: [TraceId; 2],
+    captured: Captured,
+}
+
+/// Two cards, a session on each, and a link each way.
+pub struct Mesh<T: Transport> {
+    cards: [Card<T>; 2],
+    /// `movers[s]` carries card `s`'s sends: `links[0]` `a` -> `b`, `links[1]`
+    /// `b` -> `a` (card 0 at each link's `a` end).
+    movers: [Mover; 2],
+    capture: Option<Captured>,
+}
+
+/// The link direction card `s` sends in.
+fn dir(s: usize) -> Dir {
+    if s == 0 {
+        Dir::AToB
+    } else {
+        Dir::BToA
+    }
+}
+
+impl<T: Transport> Mesh<T> {
+    /// Join two sessions with GDDR enabled (`Session::enable_dram`), card 0's
+    /// and card 1's, over two links with card 0 at each one's `a` end: start
+    /// `e1_image` (the `eth_e1` mover) on both ends of both, and zero each
+    /// card's mesh words.
+    pub fn new(sessions: [Session<T>; 2], links: [Link; 2], e1_image: &[u8]) -> Result<Self> {
+        if links[0].a == links[1].a || links[0].b == links[1].b {
+            return Err(MeshError::Refused(
+                "the two directions need two different links".into(),
+            ));
+        }
+        let [mut s0, mut s1] = sessions;
+        let w0 = s0
+            .device()
+            .alloc_window(tt_device::tlb::WindowKind::TwoMib)
+            .map_err(LinkError::from)?;
+        let w1 = s1
+            .device()
+            .alloc_window(tt_device::tlb::WindowKind::TwoMib)
+            .map_err(LinkError::from)?;
+        let mut movers = Vec::new();
+        for l in links {
+            movers.push(Mover::start(
+                s0.device(),
+                &w0,
+                s1.device(),
+                &w1,
+                l,
+                e1_image,
+            )?);
+        }
+        let movers: [Mover; 2] = movers.try_into().map_err(|_| unreachable!()).unwrap();
+        let mut cards = [(s0, w0), (s1, w1)].map(|(session, window)| {
+            let words = session.tile();
+            Card {
+                session,
+                window,
+                words,
+                rung: 0,
+            }
+        });
+        for c in &mut cards {
+            for w in [BELL, ARRIVED] {
+                c.session
+                    .device()
+                    .write_fenced(
+                        &c.window,
+                        c.words,
+                        u64::from(tt_isa::dm::credit_word(w)),
+                        &[0; 16],
+                    )
+                    .map_err(LinkError::from)?;
+            }
+        }
+        Ok(Mesh {
+            cards,
+            movers,
+            capture: None,
+        })
+    }
+
+    /// Card `i`'s session.
+    pub fn card(&mut self, i: usize) -> &mut Session<T> {
+        &mut self.cards[i].session
+    }
+
+    /// Wait until card `s`'s sender has sent everything its ops have rung
+    /// (its E1 has read every source), so its list may be reloaded and the
+    /// sources freed.
+    fn settle_sender(&mut self, s: usize) -> Result<()> {
+        let (c, m) = (&mut self.cards[s], &self.movers[s]);
+        let link = m.link();
+        let end = if s == 0 { link.a } else { link.b };
+        m.wait_word(
+            c.session.device(),
+            &c.window,
+            end,
+            end.coord(),
+            tt_isa::eth::mover::queue::ISSUED,
+            c.rung,
+        )?;
+        Ok(())
+    }
+
+    /// Wait until both senders have sent everything rung so far: then every
+    /// tensor an exchange sent may be freed. ([`Session::sync`] on a card
+    /// waits for its ops, which wait for what it receives, not for what it
+    /// sent.)
+    pub fn settle(&mut self) -> Result<()> {
+        self.settle_sender(0)?;
+        self.settle_sender(1)
+    }
+
+    /// Each card's `sent[c]` into a new tensor of its shape on the other card:
+    /// returns `[on card 0 (card 1's), on card 1 (card 0's)]`. Device-driven
+    /// and asynchronous: the ops that follow on each card run after the data
+    /// is there. A sent tensor may be freed only after [`Mesh::settle`] (or a
+    /// later exchange, which settles first).
+    pub fn exchange(&mut self, sent: [&DramTensor; 2]) -> Result<[DramTensor; 2]> {
+        // Card r receives card s = 1 - r's.
+        let mut out: Vec<DramTensor> = Vec::new();
+        let mut lists: [Vec<Entry>; 2] = Default::default();
+        for r in 0..2 {
+            let s = 1 - r;
+            let t = sent[s];
+            let o = self.cards[r]
+                .session
+                .empty(t.rows, t.cols, t.elem)
+                .map_err(on(r))?;
+            lists[s] = transfers(t, &o, self.cards[r].words);
+            o.set_pad(t.pad());
+            out.push(o);
+        }
+        let result = self.run_exchange(&lists);
+        if let Err(e) = result {
+            for (r, o) in out.into_iter().enumerate() {
+                let _ = self.cards[r].session.free(o);
+            }
+            return Err(e);
+        }
+        if let Some(c) = self.capture.as_mut() {
+            for (to, from) in c.lists.iter_mut().zip(&lists) {
+                to.extend_from_slice(from);
+            }
+        }
+        let [o0, o1]: [DramTensor; 2] = out.try_into().map_err(|_| unreachable!()).unwrap();
+        Ok([o0, o1])
+    }
+
+    /// Load each sender's list (once it is idle) and enqueue each card's
+    /// ring-and-wait op for `lists` (card `s`'s sends in `lists[s]`).
+    fn run_exchange(&mut self, lists: &[Vec<Entry>; 2]) -> Result<()> {
+        for (s, list) in lists.iter().enumerate() {
+            if !list.is_empty() {
+                self.load(s, list)?;
+            }
+        }
+        for c in 0..2 {
+            let (k_out, k_in) = (lists[c].len() as u32, lists[1 - c].len() as u32);
+            self.ring_and_wait(c, k_out, k_in)?;
+        }
+        Ok(())
+    }
+
+    fn load(&mut self, s: usize, list: &[Entry]) -> Result<()> {
+        self.settle_sender(s)?;
+        let (c, m) = (&mut self.cards[s], &mut self.movers[s]);
+        let issued = m.load_entries(
+            c.session.device(),
+            &c.window,
+            dir(s),
+            Doorbell::Tensix(c.words, tt_isa::dm::credit_word(BELL)),
+            list,
+            0,
+        )?;
+        if issued != c.rung {
+            return Err(MeshError::Refused(format!(
+                "card {s}'s sender has sent {issued} transfers, its ops rang {}",
+                c.rung
+            )));
+        }
+        Ok(())
+    }
+
+    /// Card `c`'s op: ring its sender by `k_out`, wait for `k_in` arrivals and
+    /// take them back off the count.
+    fn ring_and_wait(&mut self, c: usize, k_out: u32, k_in: u32) -> Result<()> {
+        let card = &mut self.cards[c];
+        let (x, y) = (card.words.x() as u32, card.words.y() as u32);
+        let (bell, arrived) = (
+            tt_isa::dm::credit_word(BELL),
+            tt_isa::dm::credit_word(ARRIVED),
+        );
+        let mut entries = Vec::new();
+        if k_out > 0 {
+            entries.push([tt_isa::dm::op::CREDIT, x, y, bell, k_out, 0, 0, 0]);
+        }
+        if k_in > 0 {
+            entries.push([tt_isa::dm::op::WAIT_CREDIT, arrived, k_in, 0, 0, 0, 0, 0]);
+            entries.push([
+                tt_isa::dm::op::CREDIT,
+                x,
+                y,
+                arrived,
+                k_in.wrapping_neg(),
+                0,
+                0,
+                0,
+            ]);
+        }
+        if entries.is_empty() {
+            return Ok(());
+        }
+        card.session
+            .submit_jobs_on_first(vec![vec![Step::List {
+                what: "mesh exchange",
+                entries,
+            }]])
+            .map_err(on(c))?;
+        card.rung = card.rung.wrapping_add(k_out);
+        Ok(())
+    }
+
+    /// Open a capture on both cards: the ops and exchanges until
+    /// [`Mesh::end_trace`] run now and are recorded.
+    pub fn begin_trace(&mut self) -> Result<()> {
+        if self.capture.is_some() {
+            return Err(MeshError::Refused("a mesh capture is open".into()));
+        }
+        for c in 0..2 {
+            self.cards[c].session.begin_trace().map_err(on(c))?;
+        }
+        self.capture = Some(Captured::default());
+        Ok(())
+    }
+
+    /// Close the capture.
+    pub fn end_trace(&mut self) -> Result<MeshTrace> {
+        let captured = self
+            .capture
+            .take()
+            .ok_or_else(|| MeshError::Refused("no mesh capture is open".into()))?;
+        let mut traces = Vec::new();
+        for c in 0..2 {
+            traces.push(self.cards[c].session.end_trace().map_err(on(c))?);
+        }
+        let traces: [TraceId; 2] = traces.try_into().map_err(|_| unreachable!()).unwrap();
+        Ok(MeshTrace { traces, captured })
+    }
+
+    /// Run a mesh trace again: each sender's list reloaded with the capture's
+    /// transfers once it is idle, then both cards' traces replayed. The
+    /// replayed ops ring and wait for the same counts the capture's did.
+    pub fn replay(&mut self, t: &MeshTrace) -> Result<()> {
+        for s in 0..2 {
+            if !t.captured.lists[s].is_empty() {
+                self.load(s, &t.captured.lists[s])?;
+            }
+        }
+        for c in 0..2 {
+            self.cards[c].session.replay(t.traces[c]).map_err(on(c))?;
+            let sent = t.captured.lists[c].len() as u32;
+            self.cards[c].rung = self.cards[c].rung.wrapping_add(sent);
+        }
+        Ok(())
+    }
+
+    /// Release a mesh trace's session traces.
+    pub fn release(&mut self, t: MeshTrace) -> Result<()> {
+        for c in 0..2 {
+            self.cards[c]
+                .session
+                .release_trace(t.traces[c])
+                .map_err(on(c))?;
+        }
+        Ok(())
+    }
+
+    /// Hold card `r`'s receiving E1 in reset: nothing sent to card `r` lands
+    /// (a negative control's broken link). The mesh cannot exchange again.
+    #[doc(hidden)]
+    pub fn park_receiver(&mut self, r: usize) -> Result<()> {
+        let link = self.movers[1 - r].link();
+        let end = if r == 0 { link.a } else { link.b };
+        let c = &mut self.cards[r];
+        c.session
+            .device()
+            .park_e1(&c.window, end)
+            .map_err(LinkError::from)?;
+        Ok(())
+    }
+
+    /// Wait for both cards' ops and both senders.
+    pub fn sync(&mut self) -> Result<()> {
+        for c in 0..2 {
+            self.cards[c].session.sync().map_err(on(c))?;
+        }
+        self.settle()
+    }
+}
+
+/// The transfers that copy `t`'s tile slots into `o`'s: each slot merged into
+/// an earlier range that it extends on both sides (interleaved tensors of one
+/// layout: a channel's slots, one range), then
+/// gathered as pieces into vectored entries of up to one transfer each, each
+/// signalling the receiving card's [`ARRIVED`] word once.
+fn transfers(t: &DramTensor, o: &DramTensor, words: NocCoord<Noc0>) -> Vec<Entry> {
+    let mut ranges: Vec<(tt_isa::dram::DramRange, tt_isa::dram::DramRange)> = Vec::new();
+    let [rt, ct] = t.grid();
+    for r in 0..rt {
+        for c in 0..ct {
+            let (src, dst) = (t.tile(r, c), o.tile(r, c));
+            if let Some((a, b)) = ranges.iter_mut().rev().find(|(a, b)| {
+                a.channel() == src.channel()
+                    && b.channel() == dst.channel()
+                    && a.offset() + a.len() == src.offset()
+                    && b.offset() + b.len() == dst.offset()
+                    && a.len() + src.len() <= u64::from(tt_isa::eth::mover::MAX_LEN) / 2
+            }) {
+                *a = a
+                    .channel()
+                    .range(a.offset(), a.len() + src.len())
+                    .expect("adjacent source slots");
+                *b = b
+                    .channel()
+                    .range(b.offset(), b.len() + dst.len())
+                    .expect("adjacent destination slots");
+            } else {
+                ranges.push((src, dst));
+            }
+        }
+    }
+    let signal = Signal::Tensix(words, tt_isa::dm::credit_word(ARRIVED));
+    let mut entries = Vec::new();
+    let mut pieces: Vec<Piece> = Vec::new();
+    for (src, dst) in ranges {
+        let p = Piece {
+            src: Source::Dram(src),
+            dst: Dest::Dram(dst),
+            len: src.len() as u32,
+        };
+        pieces.push(p);
+        if crate::link::vectored_bytes(&pieces) > u64::from(tt_isa::eth::mover::MAX_LEN) {
+            pieces.pop();
+            entries.push(Entry::Pieces {
+                pieces: std::mem::take(&mut pieces),
+                signal,
+            });
+            pieces.push(p);
+        }
+    }
+    if !pieces.is_empty() {
+        entries.push(Entry::Pieces { pieces, signal });
+    }
+    entries
+}
+
+impl<T: Transport> Drop for Mesh<T> {
+    /// Park every E1 the mesh started, before the sessions close: a queue
+    /// left loaded would go on reading its doorbell over the NoC.
+    fn drop(&mut self) {
+        for m in &self.movers {
+            let l = m.link();
+            for (card, tile) in [(0, l.a), (1, l.b)] {
+                let c = &mut self.cards[card];
+                let _ = c.session.device().park_e1(&c.window, tile);
+            }
+        }
+    }
+}

@@ -13,6 +13,7 @@ The chronology is the [Change log](#change-log).
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Data-parallel training on two cards, host-staged](#data-parallel-training-on-two-cards-host-staged-2026-11-29-cards-0-and-1) | 2026-11-29 | W10 B14: `tt-mnist --data-parallel 0,1`; MNIST 3.97 ms per 128 images (0.68x one card's throughput, predicted 1.1x: K3 fires), the transformer 4.77 per 8 sequences (1.58x); gates bit for bit |
+| [F2: an Ethernet hop and a two-card exchange, device-driven](#f2-an-ethernet-hop-and-a-two-card-exchange-device-driven-2026-11-29-cards-0-and-1) | 2026-11-29 | E1 queue mode, no host a transfer: a hop 1.41 / 1.58 / 1.96 / 4.16 us at 4 / 8 / 16 / 64 KiB, an exchange round through Tensix credit words **2.46 / 2.63 / 3.00 / 5.20 us**: kill criterion 1 passed at the E1 level (15 us); 22 GB/s a byte (store and forward); one stall the bench's own start (`1795962449`, fixed), one at 64 KiB mid-run still open |
 | [B's read table read in place: the merge's 0.4 ms back](#bs-read-table-read-in-place-the-merges-04-ms-back-2026-11-28-card-1) | 2026-11-28 | the merged tree's +0.40 / +0.41 ms on Inkling 2 Mini bisected to main's `c8ec5e5` (a per-record copy of B's read table out of L1); the table kept in B's local data RAM and read in place: **85.2 / 91.6 ms** again, the gather's tile read 216.6 -> 213.6 cycles; card 1 |
 | [`SILU` on a decode row's rows](#silu-on-a-decode-rows-rows-2026-11-28-card-1) | 2026-11-28 | Qwen3.5-4B's lone `silu` row-limited after the golden's re-bless: -0.14 / -0.16 ms a decode step (-0.4%) |
 | [Inkling 2 Mini: broadcasts left to the kernels](#inkling-2-mini-broadcasts-left-to-the-kernels-2026-11-28-card-1) | 2026-11-28 | the model's `expand` copies (convolution lags, expert and router weights) left to the kernels' column broadcast: **85.2 ms** on `Tt` (from 91.5), 91.6 on `TtBackend` (from 97.9), the same tokens; phase 4 done at 108.5 -> 85.2; card 1 |
@@ -521,6 +522,48 @@ downloaded, written to the other card, folded there (`burn_tt::distributed`), as
   path): 64x784 4.6 GB/s both ways, 4 MB 8.0 up / 5.5 down, 32 MB 9.6 / 6.7. **The gradients move at ~2.8 GB/s
   down and ~4.3 up a card with both cards at once**: the two cards contend for the host. Next: the all-reduce
   over the cards' Ethernet (`tt_kernels::mesh`), plan "Stage 2".
+## F2: an Ethernet hop and a two-card exchange, device-driven (2026-11-29, cards 0 and 1)
+
+Roadmap W10, `docs/plans/tensor-parallelism.md` T1. The E1 movers' queue mode: lists loaded once, each transfer started
+by a doorbell (E1's own word, or a Tensix credit word E1 reads over the NoC) with no host write, the receiver signalling
+by a NoC atomic. **Conditions:** tree `6b23252`, release, cards 0 and 1 (two p150a, two links), AICLK 1350 MHz, E1
+counter 1350 MHz, GDDR 16000 MT/s x 8; run by the owner; the host was building and running ttsim for another agent at
+the time, so host-timed rows may be noisier (p10-p90 spreads were under 0.01 us). Each row: the median of 7 chains of
+1,000 round trips (or rounds) after a warm-up chain, host-timed from one ring to the last arrival, checked bit for bit.
+
+- **Stage 1, run `1795960778`** (`silicon_eth_clock`, `silicon_bench_eth_hop::ping_pong_one_link`; both processes passed):
+
+  | one link, Tensix L1 -> Tensix L1, a hop (half a round trip) | 4 KiB | 8 KiB | 16 KiB | 64 KiB |
+  |---|--:|--:|--:|--:|
+  | host | 1.406 us | 1.583 | 1.961 | 4.163 |
+  | card 0's E1 counter (99 consecutive round trips) | 1.472 | 1.649 | 2.021 | 4.224 |
+
+- **Stage 2, run `1795960810`**, first process (passed):
+
+  | | 4 KiB | 8 KiB | 16 KiB | 64 KiB |
+  |---|--:|--:|--:|--:|
+  | hop over two links (out on one, back on the other) | 1.555 us | 1.738 | 2.102 | 4.310 |
+  | hop, one link, GDDR -> GDDR | 1.654 | | 2.254 | |
+  | **exchange round**: both cards send a half at once, each on its link, rung through a Tensix credit word read over the NoC, signalled into the other card's | **2.458** | **2.631** | **2.998** | **5.199** |
+
+  Second process: `exchange` stalled in its 64 KiB chain after 4 / 8 / 16 KiB passed with the same numbers (card 0's
+  arrival word 5,932 of 6,001; `TimedOut { seq: 6001, acked: 5932 }`): mid-run, still unexplained.
+
+- **Stage 2's exchange rerun, run `1795962449`** (tree `c39b0cb`, the bench with every end dumped on a stall): first
+  process passed, 2.460 / 2.632 / 2.999 / 5.208 us at 4 / 8 / 16 / 64 KiB. The second stalled at 4 KiB, chain 0, card
+  1's credit word 1,000 of 1,001 with every end idle at its limit and no error: the bench's own start (a host write of
+  card 1's word landing after card 0's first half had added to it), fixed in `tensor-parallelism.md` T1. Not a
+  silicon fault.
+
+- **What it means:** an exchange of a decode row's half (4-16 KiB) costs 2.5-3.0 us on the E1s, against the 15-us kill
+  line and tt-metal's ~5-us all-gather. The doorbell read and the signal's atomic add ~1 us to a hop. The per-byte
+  slope is 22.3 GB/s (4 -> 64 KiB), the store-and-forward stages in series (NoC in 74, wire ~49, NoC out 70 GB/s ->
+  20.8), not the wire. The op and barrier a split step adds to each exchange are stage 3's (`silicon_bench_mesh_exchange`).
+
+```
+cargo xtask bench --release --device all --filter silicon_eth_clock --filter silicon_bench_eth_hop::ping_pong_one_link
+cargo xtask bench --release --device all --filter silicon_bench_eth_hop::exchange --filter silicon_bench_eth_hop::ping_pong_two_links --filter silicon_bench_eth_hop::gddr_hop
+```
 
 ## B's read table read in place: the merge's 0.4 ms back (2026-11-28, card 1)
 
