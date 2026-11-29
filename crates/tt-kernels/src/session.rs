@@ -8362,8 +8362,9 @@ impl<T: Transport> Session<T> {
         });
         let units = self.spread_for(jobs.len());
         let mut desc = crate::graph::OpDesc::new("pick_columns", [input, indices], [&out]);
-        if input.cols > 32 {
-            // A tile column after a row's first reloads the output tile the one before wrote.
+        if k == 1 && input.cols > 32 {
+            // One index a row: a tile column after a row's first reloads the output tile the one
+            // before wrote. Several (`index::pick_many_jobs`) write each output tile once.
             desc = desc.reading(&out);
         }
         if let Err(error) = made.and_then(|()| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET))
