@@ -435,6 +435,9 @@ Ethernet coordinate), lower. The decomposition says which parts are real.
   unissued half until the list's deadline. `Mesh` now issues both cards before either syncs (`Session::defer_sync`,
   `finish_deferred`). Gate `an_exchange_between_unbatched_sessions_issues_both_halves_first` (batching off is the
   same sync, and ttsim refuses the profile mode; fails with the deferral removed). Silicon: rerun `--profile`.
+- [x] **Measured (`1795975987`; DP `3215cf9`):** the mesh bench's issue 33.6 / 26.9 us a replay (a handoff ~20-30 us
+  on a one-unit trace); **MNIST DP 2.26 ms a step (~1.14x one card), transformer 4.25 ms (~1.78x)**. Open, low
+  priority: skip the worker for a trivial half, or a spinning handoff.
 - [x] **One kept thread, not a thread a replay** (`98f9547`, `mesh.rs` only, on `2fa2a06`): a spawned thread cost
   ~0.07-0.1 ms a replay (`1795972743`: the mesh bench's issue 5.3 -> 104 us; the transformer's step 4.20 -> 4.41 ms;
   MNIST 2.58 -> 2.44 ms, its issue 0.435 -> 0.318). Card 1's half of `Mesh::each_card` now runs on the mesh's own
@@ -509,6 +512,16 @@ pending).**
   page fixed, 2,304 KiB GDDR -> GDDR in 209.9 us (11.2 GB/s). `Mesh` on the ring (`1795971979`) lost to queue mode
   (7.17 / 11.68 against 3.12 / 7.70 us; its replay issue 0.7-1.1 ms; the `[1, 2048]` chain's descriptors did not
   fit), so **`Mesh` is back on queue mode** with its lists loaded once a trace (`aef418b`).
+- [ ] **The kill decision (2026-11-29).** After the loop rewrite (`1795976112`-`136`): pull 18.7 GB/s at 8 x 16
+  KiB, 13.1 GB/s for 2,304 KiB through GDDR; push 13.9-23.2 GB/s, 15.5 for 2,304 KiB; both under 30 (the predictions
+  missed by ~2.5x). The sender alone sends 8 x 16 KiB in ~3.3 us (~39 GB/s); the losses are at the ends: a pull's
+  NoC #1 reads issue ~0.3 us apart and sends wait behind them; a push's single producer NC pays ~1 us a page (its
+  writes acknowledged before each credit). **Decisive check:** `ring_l1_to_l1` (E1 L1 -> E1 L1, no Tensix, 64 pages
+  of 4-32 KiB). **Rule, stated before the run:** under 30 GB/s at 16-32 KiB pages, the slot protocol itself caps it:
+  record the kill (failed-approaches), delete the ring path, keep queue mode (and Z0 d only if a consumer uses it).
+  At or over ~35 GB/s, the protocol is sound and the ends are the work: pull reads issued without waiting for the
+  initiator a request (several pages' reads in flight on more than one command buffer), and push credited once per
+  several pages or by several producers; neither is built until the check says so.
 - [x] **The meter (`1795972756`): H-a refuted, the sender's loop is the bound.** No landing stall; trusting order
   no faster; pickups ~0.5-0.8 us apart whatever the page size with the queue never busy: ~3 loop passes a page of
   ~0.35 us (one fill a pass, data and record on separate passes, every configuration and descriptor word re-read

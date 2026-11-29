@@ -610,6 +610,20 @@ the time, so host-timed rows may be noisier (p10-p90 spreads were under 0.01 us)
     descriptor word re-read from L1 a pass, a fence a stamp). Fixed (next row's commit): tables cached while a side
     is idle, a page's descriptor read once into its slot's cache, every eligible fill a pass, up to four queue
     commands a pass, stamps without a fence.
+  - **At `98f9547` / `085e32a`:** `1795975987`, the kept worker: host issue **33.6 / 26.9 us** a 96-exchange replay (104 /
+    87 a spawned thread; 5.3 single-threaded on this one-unit trace: a handoff costs ~20-30 us), exchange 3.26 / 7.85
+    us, folded 3.23 / 7.84, op alone 1.22. The data-parallel lane at `3215cf9` (`98f9547` picked): `step296` 5 of 5,
+    **MNIST `--ethernet` 2.26 ms** a step, 56,596 images/s (~1.14x one card; issue 0.259, wait 1.577, write 0.162),
+    **transformer 4.25 ms**, 1,883 sequences/s (~1.78x; issue 0.073). The ring's loop rewrite (`1795976112` meter,
+    `-122` throughput, `-136` push, all passed bit for bit): pull 8 x 16 KiB 7.03 us (18.7 GB/s; trusting order 7.15),
+    16 x 8 KiB 11.57 (11.3); 4 / 16 / 64 KiB 1.92 / 2.57 / 4.77 us; GDDR 64 KiB 9.29, **2,304 KiB 180.7 us (13.1
+    GB/s)** against 70-90 predicted; **push** (a Tensix NC writing the TX slots, first run) 8 x 16 KiB 9.44 us (13.9
+    GB/s), 32 x 16 KiB 34.6 (15.1), 64 x 8 KiB 61.6 (8.5), 16 x 32 KiB at depth 4 22.6 (**23.2 GB/s**, the best),
+    **2,304 KiB 152.1 us (15.5 GB/s)** against 55-65 predicted. The meter's tables: the sender now puts 8 x 16 KiB on
+    the wire in ~3.3 us (~39 GB/s); the losses are at the ends -- a pull's 16-KiB NoC #1 reads issue ~0.3 us apart
+    and sends wait behind them, and a push's producer pays ~1 us a page (its writes' acknowledgements before each
+    credit, T7, one NC). Neither mode reaches 30 GB/s end to end. The decisive check, the slot protocol alone (E1 L1
+    -> E1 L1, `ring_l1_to_l1`), is next.
 
 - **What it means:** an exchange of a decode row's half (4-16 KiB) costs 2.5-3.0 us on the E1s, against the 15-us kill
   line and tt-metal's ~5-us all-gather. The doorbell read and the signal's atomic add ~1 us to a hop. The per-byte

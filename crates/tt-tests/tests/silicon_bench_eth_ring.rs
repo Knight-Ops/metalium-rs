@@ -604,3 +604,87 @@ fn ring_push_throughput() {
         nc.stop(s.a, &s.wa).unwrap();
     });
 }
+
+/// The slot protocol alone (the kill's decisive check): E1 L1 -> E1 L1, no
+/// Tensix at either end -- pages pushed with no producer (the TX slots
+/// filled once by the host), the doorbell rung for the whole run at once,
+/// nothing written out (each page left in its RX slot). What is left is
+/// the wire, the record and the acknowledgement a page, and the loop:
+/// against `mover_breakdown`'s staged -> landed at 95-99% of the link
+/// (`1795967599`) and tt-metal's ~38 GB/s at 4 KiB packets (review §2.1).
+#[test]
+#[ignore = "benchmark"]
+fn ring_l1_to_l1() {
+    two_cards(|s| {
+        for (depth, slot) in [(8u32, 16384u32), (8, 8192), (4, 32768), (8, 4096)] {
+            let g = RingGeometry {
+                depth,
+                slot_bytes: slot,
+            };
+            const PAGES: u32 = 64;
+            let mut m = Mover::start_ring(
+                s.a,
+                &s.wa,
+                s.b,
+                &s.wb,
+                s.link,
+                tt_firmware_images::ETH_E1,
+                g,
+            )
+            .unwrap();
+            s.a.eth_write_fenced(
+                &s.wa,
+                s.link.a,
+                tt_isa::eth::mover::ring::TX_SLOTS,
+                &pattern((depth * slot) as usize, slot),
+            )
+            .unwrap();
+            let lap: Vec<RingPage> = (0..depth)
+                .map(|_| RingPage {
+                    fill: Fill::Pushed,
+                    len: slot,
+                    out: Vec::new(),
+                    signal: Signal::None,
+                })
+                .collect();
+            m.load_ring(
+                s.a,
+                &s.wa,
+                s.b,
+                &s.wb,
+                Dir::AToB,
+                Doorbell::Ready,
+                None,
+                &lap,
+            )
+            .unwrap();
+            let (mut e1, mut busy) = (Vec::new(), Vec::new());
+            let mut done = 0;
+            for _ in 0..RUNS {
+                let b0 = Mover::ring_state(s.a, &s.wa, s.link.a).unwrap().queue_busy;
+                let (_, e) = run(s, &m, done, PAGES);
+                done += PAGES;
+                e1.extend(e);
+                let b1 = Mover::ring_state(s.a, &s.wa, s.link.a).unwrap().queue_busy;
+                busy.push(f64::from(b1.wrapping_sub(b0)));
+            }
+            let key = format!(
+                "Z1 ring, E1 L1 -> E1 L1, {PAGES} pages of {} KiB, depth {depth}",
+                slot / 1024
+            );
+            report_rate(
+                &format!("{key}, E1 pickup to last ack"),
+                "E1 counter",
+                f64::from(PAGES * slot),
+                Stats::of(e1),
+                None,
+            );
+            report(
+                &format!("{key}, sender passes with the queue busy"),
+                "passes",
+                "E1 count",
+                Stats::of(busy),
+            );
+        }
+    });
+}
