@@ -248,7 +248,7 @@ so Inkling's step builds and traces on `Tt` as on `TtBackend`.
 - [x] `xtask/src/gen_burn.rs`: `embedding` joins the `storage` ops (a lookup moves rows; it computes nothing), so
   `TtBackend` runs Burn's default `float_select` on the table as it is stored: a BF16 table's rows as they lie.
   Regenerated (`gen-burn-ops --check`). Closes the roadmap's "A BF16 embedding table's lookup widens the whole table"
-  (2026-11-25). **A burn-tt routing change: needs `cargo xtask conformance`** (listed below).
+  (2026-11-25). **A burn-tt routing change: run through `cargo xtask conformance`** (ttsim, 2026-11-29; the BF16 table only on silicon, see below).
 - [x] Gate `step171_select_rows::a_bf16_embedding_moves_its_rows_without_a_cast` (ttsim; card 1, `1795821646`):
   Burn's `embedding` of a BF16 `[300, 96]` table runs one `select_rows`, no cast, a BF16 result bit for bit the
   host's rows. Watched failing on the old dispatch (`the table was cast`).
