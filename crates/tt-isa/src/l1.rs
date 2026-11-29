@@ -229,9 +229,9 @@ pub const FIXED: [Region; 16] = {
         batch_times("role 2 batch times", Mailbox::of(2)),
         mailbox_dump("role 2 dump", Mailbox::of(2)),
         Region {
-            name: "B mover mailbox and read endpoints",
+            name: "B mover mailbox and its reserved bytes",
             base: dm::MAILBOX_BASE,
-            end: dm::encoded::ENDPOINTS + dm::encoded::ENDPOINT_WORDS as u64 * 4,
+            end: dm::RESERVED_ENDPOINTS_END,
         },
         Region {
             name: "op-level credit words",

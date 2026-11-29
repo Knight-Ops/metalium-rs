@@ -426,8 +426,8 @@ They run in this order; W1-W4 can overlap.
 - **What:**
   - Keep the interpreters.
   - When W2 or W3 needs B code past its room, load cold op families as validated L1 code through T1's `.ttinsn` path, not another diet.
-  - Decide the shipped read mode: `fast-reads` + `encoded-guard`, or safe, measured on the parity workload.
-- **Gate:** the encoded-read gate and the mover differential gate in both modes (AGENTS.md).
+  - ~~Decide the shipped read mode~~: safe (D2, 2026-11-27); `fast-reads` deleted 2026-11-28.
+- **Gate:** the mover's read gates (`step172`, `step173`; AGENTS.md).
 
 ### W10. Multi-card (after W1-W3)
 

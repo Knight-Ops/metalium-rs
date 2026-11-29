@@ -330,11 +330,6 @@ impl OpBytes {
                 }
                 e[5] as u64
             }
-            op::READ_ENCODED => {
-                self.read += e[7] as u64;
-                self.reads += 1;
-                e[7] as u64
-            }
             op::WRITE => {
                 self.write += e[5] as u64;
                 self.writes += 1;
@@ -613,20 +608,34 @@ pub fn unit_times(
     let mut open = None;
     // The math role's totals since the last barrier: the work before the next arrival.
     let mut totals = [0u64; 3];
+    // B's waits for its writer since the last barrier, and one still open. A begin of a wait
+    // still open is the timestamper's repeat, or its end was lost: the later one is kept.
+    let (mut writer, mut writing) = (0u64, None);
+    use tt_isa::dm::trace_mode as m;
     for &(event, t) in &stamps[start..] {
         match event {
             Event::Entry {
                 begin: true,
                 op: op::BARRIER,
                 ..
-            } => open = Some((t, std::mem::take(&mut totals))),
+            } => {
+                writing = None;
+                open = Some((t, std::mem::take(&mut totals), std::mem::take(&mut writer)))
+            }
             Event::Entry {
                 begin: false,
                 op: op::BARRIER,
                 ..
             } => {
-                let (arrive, totals) = open.take()?;
-                pairs.push((arrive, t, totals));
+                let (arrive, totals, writer) = open.take()?;
+                pairs.push((arrive, t, totals, writer));
+            }
+            Event::Entry { begin, op, arg } if op | arg << 8 == m::WRITER_WAIT => {
+                match (begin, writing.take()) {
+                    (true, _) => writing = Some(t),
+                    (false, Some(t0)) => writer += t.saturating_sub(t0),
+                    (false, None) => {}
+                }
             }
             Event::RolePush { what, amount } => totals[what as usize] += amount,
             _ => {}
@@ -638,7 +647,7 @@ pub fn unit_times(
     let mut count = 0u32;
     for b in seq {
         if hi == 0 || (lo <= count && count < hi) {
-            let (arrive, release, [push, drain, words]) = pairs.next()?;
+            let (arrive, release, [push, drain, words], writer) = pairs.next()?;
             if let (Some(k), Some(s)) = (b.arrival_of, since) {
                 out.push((
                     k as usize,
@@ -649,6 +658,7 @@ pub fn unit_times(
                         push,
                         drain,
                         words,
+                        writer,
                     },
                 ));
             }
@@ -1713,9 +1723,21 @@ pub struct OpInfo {
     pub bytes: OpBytes,
     /// What `bytes` is made of, unit by unit (`trace::OpRecord::unit_bytes`).
     pub unit_bytes: Vec<(u16, OpBytes)>,
+    /// Per unit: `[ops whose writes the next op does not touch, ops]`, over the ops merged into it
+    /// (`trace::OpRecord::writes_unread`). Empty where unknown.
+    pub writes_unread: Vec<(u16, [u16; 2])>,
 }
 
 impl OpInfo {
+    /// Of the ops merged into it, `[those whose writes on unit u the next op does not touch, all]`
+    /// ([`OpInfo::writes_unread`]), if known.
+    pub fn writes_unread(&self, u: u16) -> Option<[u16; 2]> {
+        self.writes_unread
+            .iter()
+            .find(|(v, _)| *v == u)
+            .map(|&(_, c)| c)
+    }
+
     /// What unit `u` moved of it, if anything.
     pub fn unit_bytes(&self, u: u16) -> Option<&OpBytes> {
         self.unit_bytes
@@ -1756,6 +1778,9 @@ pub struct UnitTime {
     pub drain: u64,
     /// The words the math role pushed ([`OpTime::words`]).
     pub words: u64,
+    /// Of `work`, B's waits for its writer to drain (`tt_isa::dm::trace_mode::WRITER_WAIT`,
+    /// [`OpTime::writer`] on this unit): stamped in [`Detail::Ops`] and [`Detail::Pipeline`].
+    pub writer: u64,
 }
 
 /// One unit's medians on one op over the replays that stamped it ([`TraceSamples::unit_medians`]).
@@ -1771,6 +1796,7 @@ pub struct UnitMedian {
     pub push: u64,
     pub drain: u64,
     pub words: u64,
+    pub writer: u64,
     pub samples: usize,
 }
 
@@ -2332,6 +2358,7 @@ impl TraceSamples {
                             push: m(|t| t.push),
                             drain: m(|t| t.drain),
                             words: m(|t| t.words),
+                            writer: m(|t| t.writer),
                             samples: ts.len(),
                         }
                     })
@@ -3031,6 +3058,75 @@ impl ProfileReport {
              kind was still open, or an end with nothing open: the timestamper repeats or loses \
              stamps written back to back)."
         );
+        self.f3_lines(out, t, medians);
+    }
+
+    /// F3's ceiling (`docs/plans/kernel-ceiling-and-l2-graph.md` D3): the writer waits that the
+    /// next op need not wait for, since it touches none of what they drain
+    /// ([`OpInfo::writes_unread`]). Told on unit 0 and on each op's last unit to arrive at its
+    /// barrier (the least wait there: the barrier's tail), each as an upper bound (the whole wait
+    /// of an op any of whose merged ops leaves its writes alone) and pro rata (the wait times the
+    /// share of its merged ops that do), against the covered ops' span.
+    fn f3_lines(&self, out: &mut String, t: &TraceSamples, medians: &[Option<OpTime>]) {
+        if t.ops.iter().all(|o| o.writes_unread.is_empty()) {
+            return;
+        }
+        let units = t.unit_medians();
+        let (mut span, mut ops, mut known) = (0u64, 0usize, 0usize);
+        // [all, upper, pro rata] on unit 0, then on the last unit.
+        let mut zero = [0f64; 3];
+        let mut last = [0f64; 3];
+        let mut free_ops = [0usize; 2];
+        let add = |acc: &mut [f64; 3], writer: u64, c: Option<[u16; 2]>, n: &mut usize| {
+            let w = writer as f64;
+            acc[0] += w;
+            if let Some([free, of]) = c.filter(|c| c[1] > 0) {
+                if free > 0 {
+                    acc[1] += w;
+                    *n += 1;
+                }
+                acc[2] += w * free as f64 / of as f64;
+            }
+        };
+        for (k, (o, m)) in t.ops.iter().zip(medians).enumerate() {
+            let Some(m) = m else { continue };
+            ops += 1;
+            span += m.span;
+            known += !o.writes_unread.is_empty() as usize;
+            add(&mut zero, m.writer, o.writes_unread(0), &mut free_ops[0]);
+            if let Some(l) = units.get(k).and_then(|us| us.iter().min_by_key(|u| u.wait)) {
+                add(
+                    &mut last,
+                    l.writer,
+                    o.writes_unread(l.unit),
+                    &mut free_ops[1],
+                );
+            }
+        }
+        let ms = |c: f64| self.us(c as u64) / 1e3;
+        let pct = |c: f64| 100.0 * c / span.max(1) as f64;
+        let _ = writeln!(
+            out,
+            "\nF3, the writer's drain off the critical path: the writer waits the next op need not \
+             wait for ({known} of {ops} covered ops' footprints known; the covered span {:.3} ms):\n\n\
+             | unit | writer wait, ms | ops whose next leaves a write alone | ceiling, ms (%) | pro rata, ms (%) |\n\
+             |---|--:|--:|--:|--:|",
+            ms(span as f64),
+        );
+        for (name, acc, n) in [
+            ("0", zero, free_ops[0]),
+            ("last to arrive", last, free_ops[1]),
+        ] {
+            let _ = writeln!(
+                out,
+                "| {name} | {:.3} | {n} | {:.3} ({:.1}%) | {:.3} ({:.1}%) |",
+                ms(acc[0]),
+                ms(acc[1]),
+                pct(acc[1]),
+                ms(acc[2]),
+                pct(acc[2]),
+            );
+        }
     }
 
     fn pipeline_table(&self, out: &mut String, t: &TraceSamples) {
@@ -3401,7 +3497,10 @@ impl ProfileReport {
     /// barrier's release to its arrival at the op's) and wait there, in microseconds, and its work's
     /// 10th and 90th percentiles over the replays; then the GDDR bytes it read in the op's span from
     /// each channel (`ch0_mb`.., [`OpBytes::span_endpoint`]), which say whether a unit's time follows
-    /// the channels it reads. New columns go last, so readers by position are unchanged.
+    /// the channels it reads; then its median wait for its writer (`writer_us`) and, of the ops
+    /// merged into it, those whose writes on the unit the next op does not touch (`unread_ops` of
+    /// `ops`, [`OpInfo::writes_unread`]; empty where unknown). New columns go last, so readers by
+    /// position are unchanged.
     pub fn skew_tsv(&self, name: &dyn Fn(u64) -> String) -> String {
         let mut out = String::from(
             "source\tindex\tlabel\twhat\tunit\tsamples\twork_us\twait_us\tspan_mb\tahead_mb\tspan_gbps\tpush_us\tdrain_us\tpush_words\twork_p10_us\twork_p90_us",
@@ -3409,7 +3508,7 @@ impl ProfileReport {
         for c in 0..CHANNELS {
             let _ = write!(out, "\tch{c}_mb");
         }
-        out.push('\n');
+        out.push_str("\twriter_us\tunread_ops\tops\n");
         for (&id, t) in &self.traces {
             let source = name(id);
             for (i, (o, units)) in t.ops.iter().zip(t.unit_medians()).enumerate() {
@@ -3439,6 +3538,13 @@ impl ProfileReport {
                     );
                     for b in channels {
                         let _ = write!(out, "\t{:.3}", b as f64 / 1e6);
+                    }
+                    let _ = write!(out, "\t{:.3}", self.us(m.writer));
+                    match o.writes_unread(u) {
+                        Some([free, of]) => {
+                            let _ = write!(out, "\t{free}\t{of}");
+                        }
+                        None => out.push_str("\t\t"),
                     }
                     out.push('\n');
                 }
@@ -4707,6 +4813,7 @@ mod tests {
             push: 0,
             drain: 0,
             words: 0,
+            writer: 0,
         };
         assert_eq!(
             unit_times(&v, &sat_out(), 5, 0, 0),
@@ -4729,6 +4836,22 @@ mod tests {
         );
         // Stamps that do not line up with the stream are refused, not misattributed.
         assert_eq!(unit_times(&w, &sat_out(), 5, 1, 5), None, "one stamp short");
+        // B's waits for its writer go to the op whose arrival they precede (F3), and a begin
+        // repeated by the timestamper counts from the later one.
+        use tt_isa::dm::trace_mode::WRITER_WAIT;
+        let mut y = vec![e(ev::LIST_BEGIN, 1, 100)];
+        y.extend(entry(WRITER_WAIT, 120, 127));
+        y.extend(entry(op::BARRIER, 130, 150)); // arrives at 0
+        y.extend(entry(op::BARRIER, 200, 201)); // waits for 1 and 2
+        y.push(e(ev::ENTRY_BEGIN, WRITER_WAIT, 240));
+        y.extend(entry(WRITER_WAIT, 250, 255));
+        y.extend(entry(op::BARRIER, 260, 300)); // arrives at 3
+        y.extend(entry(op::BARRIER, 400, 401)); // waits for 4
+        let writer = |w, (k, t): (usize, UnitTime)| (k, UnitTime { writer: w, ..t });
+        assert_eq!(
+            unit_times(&y, &sat_out(), 5, 0, 0),
+            Some(vec![writer(7, (0, t(30, 20))), writer(5, (3, t(59, 40)))])
+        );
         assert_eq!(unit_times(&x, &sat_out(), 5, 2, 5), None, "one stamp over");
     }
 
@@ -4742,6 +4865,7 @@ mod tests {
             push: 0,
             drain: 0,
             words: 0,
+            writer: 0,
         });
         let mut t = TraceSamples {
             units: vec![replays.to_vec()],
@@ -4918,6 +5042,7 @@ mod tests {
                         units: 1,
                         bytes: OpBytes::default(),
                         unit_bytes: Vec::new(),
+                        writes_unread: Vec::new(),
                     })
                     .collect(),
                 vec![9; n],
@@ -4952,6 +5077,76 @@ mod tests {
         assert!(replays >= n * 9 / WINDOW_EVENTS as usize);
     }
 
+    /// F3's ceiling: the writer waits whose writes the next op leaves alone, whole where any
+    /// merged op does (the upper bound) and by the share that do (pro rata), on unit 0 and on the
+    /// unit that arrives last (the least wait at the barrier).
+    #[test]
+    fn f3s_ceiling_counts_the_writer_waits_the_next_op_need_not_wait_for() {
+        let info = |unread: Vec<(u16, [u16; 2])>| OpInfo {
+            label: "x",
+            what: "y",
+            units: 2,
+            bytes: OpBytes::default(),
+            unit_bytes: Vec::new(),
+            writes_unread: unread,
+        };
+        let unit = |unit, wait, writer| UnitTime {
+            unit,
+            work: 0,
+            wait,
+            push: 0,
+            drain: 0,
+            words: 0,
+            writer,
+        };
+        let t = TraceSamples {
+            ops: vec![
+                // Unit 0: one of two merged ops leaves its writes alone; unit 1 arrives last.
+                info(vec![(0, [1, 2]), (1, [0, 1])]),
+                // Unit 0 arrives last; both leave theirs alone.
+                info(vec![(0, [1, 1]), (1, [1, 1])]),
+            ],
+            units: vec![
+                vec![unit(0, 50, 40), unit(1, 0, 30)],
+                vec![unit(0, 0, 20), unit(1, 9, 10)],
+            ],
+            ..TraceSamples::default()
+        };
+        let time = |writer| OpTime {
+            span: 500,
+            writer,
+            ..OpTime::default()
+        };
+        let report = ProfileReport {
+            ticks_per_us: 1.0,
+            ..Default::default()
+        };
+        let mut out = String::new();
+        report.f3_lines(&mut out, &t, &[Some(time(40)), Some(time(20))]);
+        // Unit 0: 60 us in all, 40 + 20 an upper bound, 20 + 20 pro rata, of 1,000.
+        assert!(
+            out.contains("| 0 | 0.060 | 2 | 0.060 (6.0%) | 0.040 (4.0%) |"),
+            "{out}"
+        );
+        // The last unit: op 0's is unit 1 (30, none left alone), op 1's unit 0 (20, all).
+        assert!(
+            out.contains("| last to arrive | 0.050 | 1 | 0.020 (2.0%) | 0.020 (2.0%) |"),
+            "{out}"
+        );
+        assert!(
+            out.contains("2 of 2 covered ops' footprints known"),
+            "{out}"
+        );
+        // Unknown footprints: no lines.
+        let mut none = String::new();
+        let blind = TraceSamples {
+            ops: vec![info(Vec::new())],
+            ..TraceSamples::default()
+        };
+        report.f3_lines(&mut none, &blind, &[Some(time(40))]);
+        assert!(none.is_empty());
+    }
+
     /// A profiler that knows trace 7: three ops of nine stamps, ending in barriers on unit 0.
     fn three_ops() -> Profiler {
         let mut p = Profiler::new(ProfileOptions::default(), 0);
@@ -4964,6 +5159,7 @@ mod tests {
                         units: 2,
                         bytes: OpBytes::default(),
                         unit_bytes: Vec::new(),
+                        writes_unread: Vec::new(),
                     })
                     .collect(),
                 vec![9; 3],

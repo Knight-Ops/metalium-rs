@@ -138,6 +138,16 @@ const LONG: &[(&str, u64)] = &[
         "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke",
         500,
     ),
+    // G0's model-scale gate: the 1.7B's traced build (~10 min on card 0, `1795884839`'s first build
+    // 635 s) and Qwen3.5-4B's first four layers, each capture's graph checked against its oracle.
+    (
+        "step283_l2_graph::models::the_1_7b_s_captures_agree_with_the_oracle",
+        1200,
+    ),
+    (
+        "step283_l2_graph::models::qwen3_5_s_first_layers_captures_agree_with_the_oracle",
+        1200,
+    ),
     // 383 s on card 0 (`1793550834`), beside a bench on card 1: it timed out at the default 120 s,
     // and its child, still holding the card, failed the next gate's attach (`1793550535`).
     (
@@ -147,8 +157,7 @@ const LONG: &[(&str, u64)] = &[
 ];
 
 pub const SMOKE: &[&str] = &[
-    // The B mover's read mode, whichever way the firmware was built: the safe image's
-    // refusals, or with `--feature fast-reads` the encoded reads' (step172).
+    // The retired host-encoded read is refused as an unknown op (step172).
     "step172_encoded_reads::",
     "step173_mover_differential::",
     "step19_eltwise::",
@@ -411,6 +420,11 @@ pub const SMOKE: &[&str] = &[
     // ADR 0006, roadmap W1: the performance contract's model gate on its first two prompts
     // (the 1.7B traced under each contract, teacher-forced against HuggingFace).
     "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke",
+    // G0 (`docs/plans/kernel-ceiling-and-l2-graph.md` Phase G): the L2 graph agrees with the
+    // residency graph, op by op, for single ops and for the 1.7B's traced captures.
+    "step283_l2_graph::an_",
+    "step283_l2_graph::a_",
+    "step283_l2_graph::models::the_1_7b_s_captures_agree_with_the_oracle",
     "step165_resnet18::",
     "step166_vit_tiny::",
     "step170_checkpoint_round_trip::",
@@ -576,9 +590,7 @@ usage: cargo xtask silicon [options]
   --timeout-secs N      per-test wall-clock limit (default 120; the few gates listed
                         in `LONG` get at least theirs unless this is given)
   --feature NAME        also build `tt-tests` with this feature (repeatable): the opt-in
-                        experiment `ttinsn-experiment`, or the B mover's read mode,
-                        `fast-reads` (host-encoded reads) or `encoded-guard` (and the card's
-                        guard); the default is the safe mode
+                        experiment `ttinsn-experiment`
   --release             build the suite optimised; every timing worth quoting
                         comes from this, since the dev build is not a baseline
   --profile             run each test in burn-tt's profile mode (`TT_PROFILE`): where the

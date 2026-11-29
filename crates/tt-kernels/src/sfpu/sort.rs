@@ -822,7 +822,15 @@ impl<T: Transport> Session<T> {
         if let Some(i) = &indices {
             i.set_pad(Pad::Undefined);
         }
-        if let Err(e) = self.submit_jobs(jobs, crate::session::RESET_BUDGET) {
+        let results: Vec<&DramTensor> = std::iter::once(&keys).chain(&indices).collect();
+        let mut desc = crate::graph::OpDesc::new("sort", [planes], results.iter().copied());
+        // A pass past the local ones reads back what an earlier pass wrote.
+        if schedule.iter().any(|p| !matches!(p, Pass::Local { .. })) {
+            for t in &results {
+                desc = desc.reading(t);
+            }
+        }
+        if let Err(e) = self.submit_jobs(jobs, desc, crate::session::RESET_BUDGET) {
             let alloc = self.dram_alloc()?;
             alloc.free(&keys.placement);
             if let Some(i) = &indices {

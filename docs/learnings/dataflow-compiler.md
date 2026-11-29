@@ -251,6 +251,10 @@ Process { role: Reader | Compute | Writer, cores: CoreSet, program }
 Channel { producer: Process, consumers: [Process], depth, page: TileFormat × tiles,
           kind: Local(CB) | Remote(credit) | Broadcast(multicast) | Gddr }
 ```
+*Built so far (G0, 2026-11-28):* `tt_kernels::graph`, the op level of L2: a capture's ops with their `OpDesc` (each
+tile op's domain, maps, formats and deal) and producer-consumer edges by allocation serial, checked against the
+residency graph; decisions keyed by op and held to a layout hash. Processes and channels are G1's.
+
 A channel has one producer and N consumers. Broadcast lowers to multicast, and distribute, join and link are channel operations, as in MLIR-AIE's `objectFifo` [PUB]. The existing in-core streams (`Input`, `Output`, `Transfer` in `tt_isa::dataflow`) are the single-core case. **The movement program is first-class, readable IR**: Buda's undocumented overlay was a black box [PUB].
 
 **L3, the existing machine form.** `Step`/`Job`/`Work`, mover records, `code::Code` and `loops`, `l1::Requirements`, credits and semaphores, and the word-keyed program cache. The compiler emits these. It does not replace them.

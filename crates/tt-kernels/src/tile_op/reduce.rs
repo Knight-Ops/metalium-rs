@@ -87,6 +87,8 @@ pub fn reduce(a: &DramTensor, op: ReduceOp, axis: Axis, then: ReduceThen) -> Res
         ahead: Vec::new(),
         share: None,
         out: (dims, op.elem()),
+        reads: vec![crate::graph::TensorId::of_tensor(a)],
+        writes: Vec::new(),
     })
 }
 

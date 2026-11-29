@@ -485,7 +485,8 @@ pub(crate) fn build(
             },
         ]);
     }
-    Ok(Work { out, jobs })
+    let desc = crate::graph::OpDesc::placed("matrix eltwise", [a, b], [&out.placement]);
+    Ok(Work { out, jobs, desc })
 }
 
 #[cfg(test)]

@@ -349,133 +349,8 @@ fn bare_loop_against_interpreter() {
     });
 }
 
-/// `encoded_entries_against_plain_entries` (a `fast-reads` build; `cargo xtask bench --feature
-/// fast-reads`): the same 256 one-channel reads as lists of plain
-/// `READ` entries and as host-encoded ones (`DataMover::set_encode_reads`), timed two ways
-/// by the host clock:
-/// - **fresh**: `submit_list` then `wait`, as a caller pays it, with the list's upload;
-/// - **resident**: the list uploaded once, then started again by writing the mailbox's
-///   sequence word alone, so no upload is in the time. Less an empty list's time, that is
-///   the card's time per entry to within the host's poll.
-///
-/// Every resident repetition is preceded by a poisoned window and followed by a byte-for-byte
-/// comparison with what the reads must have written.
-#[cfg(feature = "fast-reads")]
-#[test]
-#[ignore = "benchmark"]
-fn encoded_entries_against_plain_entries() {
-    on_card(|d| {
-        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
-        let w4 = d.alloc_window(WindowKind::FourGib).unwrap();
-        let dram = d.dram_grid(&w).unwrap();
-        let t = tt_tests::harness::tensix_tile();
-        let chans: Vec<_> = dram.channels().collect();
-        let base = 64u64 << 20;
-        let data = pattern(TOTAL as usize, 7);
-        d.dram_write(&w4, chans[0].range(base, TOTAL as u64).unwrap(), &data)
-            .unwrap();
-        let (_, image, _) = tt_firmware_images::DM_B;
-        let empty_list = [[op::WAIT, 0, 0, 0, 0, 0, 0, 0]];
-        for len in [64u32, 4096] {
-            let reads: Vec<[u32; 8]> = (0..ENTRIES)
-                .map(|i| {
-                    [
-                        op::READ,
-                        chans[0].index() as u32,
-                        0,
-                        (base as u32) + i * len,
-                        L1 + (i * len) % L1_SPAN,
-                        len,
-                        0,
-                        0,
-                    ]
-                })
-                .collect();
-            let mut expected = vec![0xA5u8; L1_SPAN as usize];
-            for i in 0..ENTRIES {
-                let (from, to) = ((i * len) as usize, ((i * len) % L1_SPAN) as usize);
-                expected[to..to + len as usize].copy_from_slice(&data[from..from + len as usize]);
-            }
-            for encode in [false, true] {
-                let name = if encode { "encoded" } else { "plain" };
-                let mut m = DataMover::start(d, &w, t, &dram, image).unwrap();
-                m.set_encode_reads(encode).unwrap();
-                let mover = m.mover();
-
-                // Fresh lists: what a caller pays, upload included.
-                let mut fresh = |d: &mut Dev<'_>, l: &[[u32; 8]]| {
-                    let t0 = Instant::now();
-                    m.submit_list(d, &w, l).unwrap();
-                    m.wait(d, &w).unwrap();
-                    t0.elapsed()
-                };
-                let empty = median((0..REPS).map(|_| fresh(d, &empty_list)).collect());
-                fresh(d, &reads);
-                let samples: Vec<f64> = (0..REPS)
-                    .map(|_| {
-                        let dt = fresh(d, &reads).saturating_sub(empty);
-                        dt.as_secs_f64() * 1e6 * CYCLES_PER_US / ENTRIES as f64
-                    })
-                    .collect();
-                report(
-                    &format!("{name} {len} B read, fresh list: per entry"),
-                    "cycles",
-                    "host",
-                    Stats::of(samples),
-                );
-
-                // Resident lists: started again with the sequence word alone.
-                let rerun = |d: &mut Dev<'_>| {
-                    let seq = d
-                        .read32(&w, t, mover.at(dm::SEQ))
-                        .unwrap()
-                        .wrapping_add(1)
-                        .max(1);
-                    let t0 = Instant::now();
-                    d.write32(&w, t, mover.at(dm::SEQ), seq).unwrap();
-                    while d.read32(&w, t, mover.at(dm::DONE)).unwrap() != seq {
-                        assert!(
-                            t0.elapsed() < Duration::from_secs(5),
-                            "the mover did not finish"
-                        );
-                    }
-                    t0.elapsed()
-                };
-                m.submit_list(d, &w, &empty_list).unwrap();
-                m.wait(d, &w).unwrap();
-                rerun(d);
-                let empty = median((0..REPS).map(|_| rerun(d)).collect());
-                m.submit_list(d, &w, &reads).unwrap();
-                m.wait(d, &w).unwrap();
-                rerun(d);
-                let samples: Vec<f64> = (0..REPS)
-                    .map(|_| {
-                        d.l1_write(&w, t, L1 as u64, &vec![0xA5u8; L1_SPAN as usize])
-                            .unwrap();
-                        let dt = rerun(d).saturating_sub(empty);
-                        let mut back = vec![0u8; L1_SPAN as usize];
-                        d.l1_read(&w, t, L1 as u64, &mut back).unwrap();
-                        assert!(back == expected, "{name} {len} B reads did not land");
-                        dt.as_secs_f64() * 1e6 * CYCLES_PER_US / ENTRIES as f64
-                    })
-                    .collect();
-                report(
-                    &format!("{name} {len} B read, resident list: per entry"),
-                    "cycles",
-                    "host",
-                    Stats::of(samples),
-                );
-                // The list the card ran is the form under test.
-                let first = d.read32(&w, t, mover.list).unwrap();
-                assert_eq!(first, if encode { op::READ_ENCODED } else { op::READ });
-                m.stop(d, &w).unwrap();
-            }
-        }
-    });
-}
-
-/// `records_against_entries`: what a gathered tile costs the B mover as a plain `READ` entry, as an encoded
-/// one (a `fast-reads` build) and as a tile of a `READ_RUN` record (32 tiles an entry group), all resident
+/// `records_against_entries`: what a gathered tile costs the B mover as a plain `READ` entry and as a
+/// tile of a `READ_RUN` record (32 tiles an entry group), all resident
 /// lists rerun from the sequence word with no upload, device cycles by the host clock less an empty list's
 /// time, per tile, for N = 64, 256 and 448 tiles of a tensor spread over the eight channels. This is the
 /// gate for sealing static records (`docs/plans`: the saving per record tile decides it). Every repetition
@@ -559,16 +434,8 @@ fn records_against_entries() {
         };
         let (_, image, _) = tt_firmware_images::DM_B;
         let empty_list = [[op::WAIT, 0, 0, 0, 0, 0, 0, 0]];
-        let mut variants: Vec<(&str, bool, bool)> = vec![("plain READ", false, false)];
-        // (name, encode, records)
-        {
-            let probe = DataMover::start(d, &w, t, &dram, image).unwrap();
-            if probe.fast_reads() {
-                variants.push(("encoded READ", true, false));
-            }
-            probe.stop(d, &w).unwrap();
-        }
-        variants.push(("READ_RUN record", false, true));
+        // (name, records)
+        let variants = [("plain READ", false), ("READ_RUN record", true)];
         for n in [64u32, 256, 448] {
             // What the window holds after the run: slot s the last tile numbered s mod 64.
             let mut expected = vec![0xA5u8; window];
@@ -576,10 +443,9 @@ fn records_against_entries() {
                 let at = ((k % 64) * SLOT) as usize;
                 expected[at..at + SLOT as usize].copy_from_slice(tile(k));
             }
-            for &(name, encode, as_records) in &variants {
+            for &(name, as_records) in &variants {
                 let list = if as_records { records(n) } else { plain(n) };
                 let mut m = DataMover::start(d, &w, t, &dram, image).unwrap();
-                m.set_encode_reads(encode).unwrap_or_default();
                 let mover = m.mover();
                 m.submit_list(d, &w, &empty_list).unwrap();
                 m.wait(d, &w).unwrap();
@@ -616,10 +482,10 @@ fn records_against_entries() {
                     .collect();
                 // The list the card ran is the form under test.
                 let first = d.read32(&w, t, mover.list).unwrap();
-                let want = match (as_records, encode) {
-                    (true, _) => record::READ_RUN,
-                    (false, true) => op::READ_ENCODED,
-                    (false, false) => op::READ,
+                let want = if as_records {
+                    record::READ_RUN
+                } else {
+                    op::READ
                 };
                 assert_eq!(first, want, "{name}: the form the card ran");
                 report(
@@ -640,7 +506,7 @@ fn records_against_entries() {
 /// resident lists rerun from the sequence word, device cycles by the host clock less an empty list's time, and
 /// every repetition's landed bytes compared with the source: the channel pattern (one channel, or the
 /// aggregate's eight in turn), the mover traced (`dm::TRACE`, the timestamper's events around every entry, as
-/// every `gddr_aggregate` run is) or not, and plain or host-encoded entries (a `fast-reads` build).
+/// every `gddr_aggregate` run is) or not.
 #[test]
 #[ignore = "benchmark"]
 fn what_bounds_one_tiles_read_rate() {
@@ -693,79 +559,68 @@ fn what_bounds_one_tiles_read_rate() {
                     .copy_from_slice(&data[c][off as usize..off as usize + LEN as usize]);
             }
             for traced in [false, true] {
-                for encode in [false, true] {
-                    let mut m = DataMover::start(d, &w, t, &dram, image).unwrap();
-                    if encode && !m.fast_reads() {
-                        m.stop(d, &w).unwrap();
-                        continue;
+                let mut m = DataMover::start(d, &w, t, &dram, image).unwrap();
+                let mover = m.mover();
+                d.write32(&w, t, mover.at(dm::TRACE), u32::from(traced))
+                    .unwrap();
+                let arm = |d: &mut Dev<'_>| {
+                    if traced {
+                        d.configure_trace(&w, t, TRACE_BUFFER, TRACE_BUFFER_BYTES)
+                            .unwrap();
                     }
-                    m.set_encode_reads(encode).unwrap();
-                    let mover = m.mover();
-                    d.write32(&w, t, mover.at(dm::TRACE), u32::from(traced))
-                        .unwrap();
-                    let arm = |d: &mut Dev<'_>| {
-                        if traced {
-                            d.configure_trace(&w, t, TRACE_BUFFER, TRACE_BUFFER_BYTES)
-                                .unwrap();
-                        }
-                    };
-                    let rerun = |d: &mut Dev<'_>| {
-                        arm(d);
-                        let seq = d
-                            .read32(&w, t, mover.at(dm::SEQ))
-                            .unwrap()
-                            .wrapping_add(1)
-                            .max(1);
-                        let t0 = Instant::now();
-                        d.write32(&w, t, mover.at(dm::SEQ), seq).unwrap();
-                        while d.read32(&w, t, mover.at(dm::DONE)).unwrap() != seq {
-                            assert!(
-                                t0.elapsed() < Duration::from_secs(5),
-                                "the mover did not finish"
-                            );
-                        }
-                        t0.elapsed()
-                    };
-                    m.submit_list(d, &w, &empty_list).unwrap();
-                    m.wait(d, &w).unwrap();
-                    rerun(d);
-                    let empty = median((0..REPS).map(|_| rerun(d)).collect());
+                };
+                let rerun = |d: &mut Dev<'_>| {
                     arm(d);
-                    m.submit_list(d, &w, &reads).unwrap();
-                    m.wait(d, &w).unwrap();
-                    rerun(d);
-                    let mut gbps = Vec::new();
-                    let samples: Vec<f64> = (0..REPS)
-                        .map(|_| {
-                            d.l1_write(&w, t, L1 as u64, &vec![0xA5u8; L1_SPAN as usize])
-                                .unwrap();
-                            let dt = rerun(d).saturating_sub(empty);
-                            let mut back = vec![0u8; L1_SPAN as usize];
-                            d.l1_read(&w, t, L1 as u64, &mut back).unwrap();
-                            assert!(back == expected, "{pname}: the reads did not land");
-                            gbps.push((ENTRIES * LEN) as f64 / dt.as_secs_f64() / 1e9);
-                            dt.as_secs_f64() * 1e6 * CYCLES_PER_US / ENTRIES as f64
-                        })
-                        .collect();
-                    let label = format!(
-                        "{pname}, {}, {}",
-                        if traced { "traced" } else { "untraced" },
-                        if encode { "encoded" } else { "plain" }
-                    );
-                    report(
-                        &format!("4 KiB reads, {label}: per entry"),
-                        "cycles",
-                        "host",
-                        Stats::of(samples),
-                    );
-                    report(
-                        &format!("4 KiB reads, {label}: rate"),
-                        "GB/s",
-                        "host",
-                        Stats::of(gbps),
-                    );
-                    m.stop(d, &w).unwrap();
-                }
+                    let seq = d
+                        .read32(&w, t, mover.at(dm::SEQ))
+                        .unwrap()
+                        .wrapping_add(1)
+                        .max(1);
+                    let t0 = Instant::now();
+                    d.write32(&w, t, mover.at(dm::SEQ), seq).unwrap();
+                    while d.read32(&w, t, mover.at(dm::DONE)).unwrap() != seq {
+                        assert!(
+                            t0.elapsed() < Duration::from_secs(5),
+                            "the mover did not finish"
+                        );
+                    }
+                    t0.elapsed()
+                };
+                m.submit_list(d, &w, &empty_list).unwrap();
+                m.wait(d, &w).unwrap();
+                rerun(d);
+                let empty = median((0..REPS).map(|_| rerun(d)).collect());
+                arm(d);
+                m.submit_list(d, &w, &reads).unwrap();
+                m.wait(d, &w).unwrap();
+                rerun(d);
+                let mut gbps = Vec::new();
+                let samples: Vec<f64> = (0..REPS)
+                    .map(|_| {
+                        d.l1_write(&w, t, L1 as u64, &vec![0xA5u8; L1_SPAN as usize])
+                            .unwrap();
+                        let dt = rerun(d).saturating_sub(empty);
+                        let mut back = vec![0u8; L1_SPAN as usize];
+                        d.l1_read(&w, t, L1 as u64, &mut back).unwrap();
+                        assert!(back == expected, "{pname}: the reads did not land");
+                        gbps.push((ENTRIES * LEN) as f64 / dt.as_secs_f64() / 1e9);
+                        dt.as_secs_f64() * 1e6 * CYCLES_PER_US / ENTRIES as f64
+                    })
+                    .collect();
+                let label = format!("{pname}, {}", if traced { "traced" } else { "untraced" });
+                report(
+                    &format!("4 KiB reads, {label}: per entry"),
+                    "cycles",
+                    "host",
+                    Stats::of(samples),
+                );
+                report(
+                    &format!("4 KiB reads, {label}: rate"),
+                    "GB/s",
+                    "host",
+                    Stats::of(gbps),
+                );
+                m.stop(d, &w).unwrap();
             }
         }
     });

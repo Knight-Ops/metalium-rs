@@ -40,6 +40,5 @@ in `rust-toolchain.toml`).
 
 ## Features
 
-`fast-reads` and `encoded-guard` build the B mover that runs host-encoded reads (see `tt-firmware`); `FAST_READS` says which
-this build is, and the mover reports the same in `dm::CAPS`, which a host reads. Default: the safe image. `ttinsn-experiment`
-adds the `.ttinsn` experiment image.
+`profile` builds images that can stamp their work for the profile mode. `ttinsn-experiment` adds the `.ttinsn` experiment
+image. (`fast-reads` and `encoded-guard`, the B mover that ran host-encoded reads, were deleted on 2026-11-28.)

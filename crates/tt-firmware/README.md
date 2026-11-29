@@ -74,7 +74,5 @@ cargo clippy --manifest-path crates/tt-firmware/Cargo.toml \
 
 | Feature | What it does |
 |---|---|
-| (none) | The default "safe" images: the B mover decodes and checks every read itself and refuses `READ_ENCODED`. |
-| `fast-reads` | The B mover runs host-encoded reads (`tt_isa::dm::encoded`), verifying their checksum; the host validates them in full. Reported to the host in `dm::CAPS`. |
-| `encoded-guard` | With `fast-reads`: also `encoded::guard`, an independent semantic check of each encoded read (~40 cycles). |
+| (none) | The shipped images: the B mover decodes and checks every read itself. The retired host-encoded read (`op::RETIRED_READ_ENCODED`) is an unknown op; `fast-reads` and `encoded-guard`, which ran it, were deleted on 2026-11-28 (`docs/learnings/failed-approaches.md`). |
 | `ttinsn-experiment` | The `.ttinsn` push-fusion experiment image (`docs/completed-plans/ttinsn-push-experiment.md`). |

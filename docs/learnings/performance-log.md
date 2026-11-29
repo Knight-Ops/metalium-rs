@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [F3: the writer's drain bounded](#f3-the-writers-drain-bounded-2026-11-28-card-0) | 2026-11-28 | which writes the next op leaves alone, per op and unit (the profile mode's new F3 ceiling): decode 0.8-2.2% of a step as an upper bound, 0.6-1.1% pro rata, on the 1.7B at batch 1 and 32 and Qwen3.5-4B; Qwen's 16-token prefill chunk 4.7-5.3% / 2.9-3.5%. Killed for decode, not built |
 | [B's read table read in place: the merge's 0.4 ms back](#bs-read-table-read-in-place-the-merges-04-ms-back-2026-11-28-card-1) | 2026-11-28 | the merged tree's +0.40 / +0.41 ms on Inkling 2 Mini bisected to main's `c8ec5e5` (a per-record copy of B's read table out of L1); the table kept in B's local data RAM and read in place: **85.2 / 91.6 ms** again, the gather's tile read 216.6 -> 213.6 cycles; card 1 |
 | [`SILU` on a decode row's rows](#silu-on-a-decode-rows-rows-2026-11-28-card-1) | 2026-11-28 | Qwen3.5-4B's lone `silu` row-limited after the golden's re-bless: -0.14 / -0.16 ms a decode step (-0.4%) |
 | [Inkling 2 Mini: broadcasts left to the kernels](#inkling-2-mini-broadcasts-left-to-the-kernels-2026-11-28-card-1) | 2026-11-28 | the model's `expand` copies (convolution lags, expert and router weights) left to the kernels' column broadcast: **85.2 ms** on `Tt` (from 91.5), 91.6 on `TtBackend` (from 97.9), the same tokens; phase 4 done at 108.5 -> 85.2; card 1 |
@@ -484,6 +485,45 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## F3: the writer's drain bounded (2026-11-28, card 0)
+
+The review's D3 left F3 open ([plan](../plans/kernel-ceiling-and-l2-graph.md#d3-the-per-op-floor-roadmap-w9-f16-and-edge-credits-again-h4s-revisit)):
+an op would finish when its reader and kernels are done, and the next op's barrier would wait for its writes only
+where it reads them. The writer-wait phase is 5.0% / 4.7% / 5.9% of a step (D3a), so its whole was over the line.
+
+**The meter** (the profile mode, `210427f`): the capture's barrier analysis says, per op and unit, whether the next
+op, on any unit (its own too), reads or overwrites none of what that unit wrote (`barriers::Analysis::unread`,
+`OpRecord::writes_unread`, summed over the ops a pruned run merges); each unit's B stamps its waits for its writer
+(`WRITER_WAIT`) and `skew.tsv` gains `writer_us`, `unread_ops` and `ops`. `summary.md`'s per-op floor gains F3's
+ceiling on unit 0 and on each op's last unit to arrive: the upper bound is an op's whole writer wait where any op
+merged into it leaves its writes alone; pro rata, the wait times that share.
+
+**Prediction** (written before the runs): a decode step is a chain whose one-row activations every unit of the next
+op reads, so the upper bound under 1% at batch 1 and on Qwen3.5-4B decode, under 1.5% at batch 32.
+
+**Runs:** card 0, performance contract, safe image, `TT_PROFILE_DETAIL=pipeline`: `traced_generation_stream_ceiling`
+(`TT_GEN_PROMPTS=32`) `1795884839`, `traced_batched_generation` (`TT_GEN_BATCH=32 TT_GEN_PROMPTS=32`) `1795885871`,
+`qwen35_traced_generation` `1795887300`. Every covered op's footprint was known. % of the covered span, upper bound /
+pro rata:
+
+| trace | ops | writer wait, unit 0, ms | unit 0 | last to arrive |
+|---|--:|--:|--:|--:|
+| 1.7B batch 1, `Step(64)` | 273 | 0.394 | 0.8% / 0.6% | 1.1% / 0.9% |
+| 1.7B batch 1, `Step(128)` | 274 | 0.409 | 0.9% / 0.7% | 1.2% / 1.0% |
+| 1.7B batched run, `Step(64)` / `Step(128)` | 405 / 407 | 0.601 / 0.610 | 1.2% / 0.7%, 1.2% / 0.8% | 1.6% / 1.1%, 1.5% / 1.0% |
+| Qwen3.5-4B decode, `Step(64)` / `Step(512)` | 1,082 / 1,080 | 1.619 / 1.621 | 1.9% / 0.9% | 2.2% / 1.1% |
+| 1.7B prefill, `Chunk { c: 64, len: 64 }` | 64 | 0.120 | 2.6% / 1.9% | 3.4% / 2.6% |
+| Qwen3.5-4B prefill, `Chunk { c: 16, len: 512 }` | 1,080 | 3.649 | 4.7% / 3.5% | 5.3% / 2.9% |
+
+- **Few writes are left alone.** Of a decode step's ops, 9-27% precede a next op that leaves some of their writes alone
+  (28 of 273 ops at batch 1 on unit 0, 284 of 1,080 on Qwen decode): the decode chain reads what it just wrote.
+- **Against the prediction:** batch 1 held (0.8% on unit 0); batch 32 and Qwen decode came out over the predicted
+  1.5% / 1% as an upper bound (1.6%, 2.2%), under them pro rata.
+- **Prefill is where it is larger:** Qwen's 16-token chunk, thousands of tiny per-token products, 4.7-5.3% as an
+  upper bound. Edge credits won 3.3% there too (D3b).
+
+**Verdict: killed for decode, not built** (failed-approaches row "F3"). D3, and with it Phase D, is closed.
 
 ## B's read table read in place: the merge's 0.4 ms back (2026-11-28, card 1)
 
