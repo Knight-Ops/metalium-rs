@@ -491,7 +491,9 @@ fn train_dp<B: AutodiffBackend, R: tt_mnist::dp::Reducer<B::InnerBackend>>(
 
 /// [`train_dp`] as `tt_mnist::dp::TracedDp`: step 0 captured on every card, the steps after it
 /// replayed, each card's batch written into its forward and backward trace and the peers'
-/// gradients into its update trace.
+/// gradients into its update trace. With `ethernet`, `tt_mnist::dp::TracedDpMesh` instead: one
+/// trace a card, the gradients exchanged over the cards' Ethernet inside it.
+#[allow(clippy::too_many_arguments)]
 fn train_dp_traced(
     train: &Split,
     test: &Split,
@@ -499,10 +501,11 @@ fn train_dp_traced(
     epochs: usize,
     max_steps: usize,
     devices: &[TtDevice],
+    ethernet: bool,
     report: impl Fn(usize, f32),
 ) -> Run {
     use burn_tt::InputPayload;
-    use tt_mnist::dp::{self, TracedDp};
+    use tt_mnist::dp::{self, TracedDp, TracedDpMesh};
     use tt_mnist::trace::{primitive_float, primitive_int};
     type Ad = Autodiff<TtBackend>;
     let n = devices.len();
@@ -547,25 +550,32 @@ fn train_dp_traced(
     let calls = burn_tt::device_time();
 
     let t0 = Instant::now();
-    let (traced, first_losses) = TracedDp::capture(
-        replicas,
-        &mut optims,
-        LR,
-        &inputs,
-        |m: &Classifier<Ad>, ins| {
-            let device =
-                Tensor::<Ad, 1, Int>::from_inner(Tensor::from_primitive(ins[1].clone())).device();
-            let r = devices
-                .iter()
-                .position(|d| *d == device)
-                .expect("a rank's device");
-            let x = Tensor::<Ad, 2>::from_inner(Tensor::from_primitive(
-                burn::tensor::TensorPrimitive::Float(ins[0].clone()),
-            ));
-            let y = Tensor::<Ad, 1, Int>::from_inner(Tensor::from_primitive(ins[1].clone()));
-            loss_fns[r].forward(m.forward(x.cast(init.dtype)).cast(FloatDType::F32), y)
-        },
-    )
+    let loss = |m: &Classifier<Ad>, ins: &[burn_tt::TtTensor]| {
+        let device =
+            Tensor::<Ad, 1, Int>::from_inner(Tensor::from_primitive(ins[1].clone())).device();
+        let r = devices
+            .iter()
+            .position(|d| *d == device)
+            .expect("a rank's device");
+        let x = Tensor::<Ad, 2>::from_inner(Tensor::from_primitive(
+            burn::tensor::TensorPrimitive::Float(ins[0].clone()),
+        ));
+        let y = Tensor::<Ad, 1, Int>::from_inner(Tensor::from_primitive(ins[1].clone()));
+        loss_fns[r].forward(m.forward(x.cast(init.dtype)).cast(FloatDType::F32), y)
+    };
+    /// Two traces a card, the all-reduce host-staged between them; or one, over Ethernet.
+    enum Traced<M> {
+        Two(TracedDp<M>),
+        One(TracedDpMesh<M>),
+    }
+    let (traced, first_losses) = if ethernet {
+        let pair = [devices[0], devices[1]];
+        TracedDpMesh::capture(pair, replicas, &mut optims, LR, &inputs, loss)
+            .map(|(t, l)| (Traced::One(t), l))
+    } else {
+        TracedDp::capture(replicas, &mut optims, LR, &inputs, loss)
+            .map(|(t, l)| (Traced::Two(t), l))
+    }
     .unwrap_or_else(|e| panic!("capturing the data-parallel step: {e}"));
     let first = t0.elapsed();
     report(0, first_losses[0]);
@@ -590,9 +600,11 @@ fn train_dp_traced(
                 })
                 .collect();
             let started = Instant::now();
-            let t = traced
-                .step(batches)
-                .unwrap_or_else(|e| panic!("replaying data-parallel step {step}: {e}"));
+            let t = match &traced {
+                Traced::Two(t) => t.step(batches),
+                Traced::One(t) => t.step(batches),
+            }
+            .unwrap_or_else(|e| panic!("replaying data-parallel step {step}: {e}"));
             breakdown.add(&t, started.elapsed());
             if step % 100 == 0 || step + 1 == max_steps {
                 report(step, t.losses[0]);
@@ -604,7 +616,11 @@ fn train_dp_traced(
     let train_time = t0.elapsed();
     println!("{breakdown}");
 
-    let model = traced.replicas[0].clone().valid();
+    let model = match &traced {
+        Traced::Two(t) => t.replicas[0].clone(),
+        Traced::One(t) => t.replicas[0].clone(),
+    }
+    .valid();
     let device = &devices[0];
     let mut right = 0usize;
     let eval_batch = if init.cnn.is_some() { BATCH } else { 1000 };
@@ -644,33 +660,69 @@ fn train_dp_traced(
 
 /// `--data-parallel 0,1`: [`train_dp`] on the cards, and with `--host` the same steps on
 /// burn-flex (the oracle: same shards, same fold order).
-fn data_parallel(a: &Args, cards: &[u16], train: &Split, test: &Split, init: &Init) {
+/// Open `cards` for data-parallel training: each on its own, or with `--ethernet` the two as
+/// a mesh pair (`burn_tt::mesh_pair`), whose guards detach them.
+fn open_cards(a: &Args, cards: &[u16]) -> (Vec<TtDevice>, Vec<burn_tt::AttachGuard>) {
     let devices: Vec<TtDevice> = cards.iter().map(|&c| TtDevice::new(c)).collect();
+    let tile = match &a.topology {
+        Topology::Single { tile, .. } => *tile,
+        Topology::Cards { .. } => unreachable!("refused by args()"),
+    };
+    if a.ethernet {
+        let pair = [devices[0], devices[1]];
+        let guards =
+            burn_tt::mesh_pair::attach_kmd(pair, tile, burn_tt::mesh_pair::PairConfig::default())
+                .unwrap_or_else(|e| {
+                    eprintln!("could not open cards {cards:?} as a mesh pair: {e}");
+                    std::process::exit(1);
+                });
+        return (devices, guards);
+    }
     for (&card, &device) in cards.iter().zip(&devices) {
-        let topology = match &a.topology {
-            Topology::Single { tile, .. } => Topology::Single { card, tile: *tile },
-            Topology::Cards { .. } => unreachable!("refused by args()"),
-        };
+        let topology = Topology::Single { card, tile };
         if let Err(e) = burn_tt::init(device, TtConfig::default().topology(topology)) {
             eprintln!("could not open card {card}: {e}");
             std::process::exit(1);
         }
     }
+    (devices, Vec::new())
+}
+
+fn data_parallel(a: &Args, cards: &[u16], train: &Split, test: &Split, init: &Init) {
+    let (devices, guards) = open_cards(a, cards);
     let n = cards.len();
     println!(
         "data-parallel over cards {cards:?}: a replica on each, {BATCH} images a card a step \
-         ({} a step), gradients averaged in card order (host-staged all-reduce), {}:",
+         ({} a step), gradients averaged in card order ({} all-reduce), {}:",
         n * BATCH,
-        if a.train_trace {
-            "traced (two traces a card; step 0 captured)"
+        if a.ethernet {
+            "Ethernet"
         } else {
-            "eager"
+            "host-staged"
+        },
+        match (a.train_trace, a.ethernet) {
+            (true, true) => "traced (one trace a card; step 0 captured)",
+            (true, false) => "traced (two traces a card; step 0 captured)",
+            _ => "eager",
         }
     );
     let before = burn_tt::tensor_traffic();
     let report = |step: usize, loss: f32| println!("  step {step:>5}   loss {loss:.4}");
     let card = if a.train_trace {
-        train_dp_traced(train, test, init, a.epochs, a.steps, &devices, report)
+        train_dp_traced(
+            train, test, init, a.epochs, a.steps, &devices, a.ethernet, report,
+        )
+    } else if a.ethernet {
+        train_dp::<Autodiff<TtBackend>, _>(
+            train,
+            test,
+            init,
+            a.epochs,
+            a.steps,
+            &devices,
+            &tt_mnist::dp::EthReducer,
+            report,
+        )
     } else {
         train_dp::<Autodiff<TtBackend>, _>(
             train,
@@ -687,6 +739,7 @@ fn data_parallel(a: &Args, cards: &[u16], train: &Split, test: &Split, init: &In
     for d in devices {
         let _ = detach(d);
     }
+    drop(guards);
     println!("\non the cards:");
     card.print_steps();
     println!(
@@ -1158,6 +1211,9 @@ struct Args {
     hidden: Vec<usize>,
     /// `--data-parallel 0,1`: one replica a card, each its own batch, gradients all-reduced.
     data_parallel: Option<Vec<u16>>,
+    /// `--ethernet`: with `--data-parallel`, the all-reduce over the cards' Ethernet
+    /// (`burn_tt::mesh_pair`), and traced as one trace a card.
+    ethernet: bool,
 }
 
 const USAGE: &str = "\
@@ -1183,6 +1239,9 @@ usage: tt-mnist [--card N | --cards 0,1 | --data-parallel 0,1] [--tiles T] [--ep
                 batch of 64, gradients averaged across the cards in card order (host-staged
                 all-reduce, burn_tt::distributed); traced (two traces a card) unless --eager.
                 With --host, the same data-parallel steps on burn-flex
+  --ethernet    with --data-parallel on two cards: the all-reduce over the cards' Ethernet
+                (each gradient copied card to card as its tiles, no host), and traced as one
+                trace a card
   --infer       benchmark inference alone: no training, the forward pass over
                 the test set (untrained weights), so it profiles on its own
                 (`TT_PROFILE`)
@@ -1215,6 +1274,7 @@ fn args() -> Result<Args, String> {
         fusion: false,
         hidden: vec![512, 256],
         data_parallel: None,
+        ethernet: false,
     };
     let mut tiles = None;
     let mut train_trace = None;
@@ -1263,6 +1323,7 @@ fn args() -> Result<Args, String> {
                 }
                 a.data_parallel = Some(cards);
             }
+            "--ethernet" => a.ethernet = true,
             "--train-trace" => train_trace = Some(true),
             "--eager" => train_trace = Some(false),
             "--fusion" => a.fusion = true,
@@ -1331,6 +1392,9 @@ fn args() -> Result<Args, String> {
         }
         // Traced unless `--eager`, as on one card.
         a.train_trace = train_trace.unwrap_or(true);
+    }
+    if a.ethernet && a.data_parallel.as_ref().map(Vec::len) != Some(2) {
+        return Err("--ethernet joins the two cards --data-parallel names (e.g. 0,1)".into());
     }
     Ok(a)
 }
@@ -1645,28 +1709,25 @@ fn transformer_data_parallel(
     steps: usize,
 ) {
     use tt_mnist::transformer as tf;
-    let devices: Vec<TtDevice> = cards.iter().map(|&c| TtDevice::new(c)).collect();
-    for (&card, &device) in cards.iter().zip(&devices) {
-        let topology = match &a.topology {
-            Topology::Single { tile, .. } => Topology::Single { card, tile: *tile },
-            Topology::Cards { .. } => unreachable!("refused by args()"),
-        };
-        if let Err(e) = burn_tt::init(device, TtConfig::default().topology(topology)) {
-            eprintln!("could not open card {card}: {e}");
-            std::process::exit(1);
-        }
-    }
+    let (devices, guards) = open_cards(a, cards);
     let n = cards.len();
     println!(
         "data-parallel over cards {cards:?}: {} sequences a card a step ({} a step), {}:",
         tf::BATCH,
         n * tf::BATCH,
-        if a.train_trace { "traced" } else { "eager" }
+        match (a.train_trace, a.ethernet) {
+            (true, true) => "traced, one trace a card, the all-reduce over Ethernet",
+            (true, false) => "traced, two traces a card, the all-reduce host-staged",
+            (false, true) => "eager, the all-reduce over Ethernet",
+            (false, false) => "eager, the all-reduce host-staged",
+        }
     );
     let before = burn_tt::tensor_traffic();
     let card = if a.train_trace {
-        tf::train_dp_traced(weights, steps, &devices)
+        tf::train_dp_traced(weights, steps, &devices, a.ethernet)
             .unwrap_or_else(|e| panic!("traced data-parallel transformer training failed: {e}"))
+    } else if a.ethernet {
+        tf::train_dp::<Autodiff<TtBackend>, _>(weights, steps, &devices, &tt_mnist::dp::EthReducer)
     } else {
         tf::train_dp::<Autodiff<TtBackend>, _>(weights, steps, &devices, &tt_mnist::dp::TtReducer)
     };
@@ -1674,6 +1735,7 @@ fn transformer_data_parallel(
     for d in devices {
         let _ = detach(d);
     }
+    drop(guards);
     let host = tf::train_dp::<Autodiff<Flex>, _>(
         weights,
         steps,

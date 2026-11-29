@@ -39,6 +39,7 @@ pub mod fusion;
 mod generated;
 mod host;
 mod matmul_mode;
+pub mod mesh_pair;
 mod numerics;
 mod ops;
 pub mod profile;
@@ -74,8 +75,8 @@ pub use report::{
 };
 pub use server::{
     attach, attach_together, device_traffic, mesh_execution, AttachGuard, BlockArg, BufferId,
-    DramBuffers, Elem, Engine, GenericTraceRun, InputPayload, KmdEngine, MeshEngine, OutputKind,
-    OutputPayload, PowArg, Serve, SortedBuffers, TraceRun,
+    CardEngine, DramBuffers, Elem, Engine, GenericTraceRun, InputPayload, KmdEngine, MeshEngine,
+    OutputKind, OutputPayload, PowArg, Serve, SessionBox, SessionSlot, SortedBuffers, TraceRun,
 };
 #[cfg(feature = "fusion")]
 pub use tensor::TtHandle;

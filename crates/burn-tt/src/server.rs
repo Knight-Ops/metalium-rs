@@ -43,6 +43,12 @@ pub trait Engine {
     fn elementwise_mode(&self) -> ElementwiseMode {
         ElementwiseMode::Sfpu
     }
+    /// The two-card mesh this engine's card is one of (`crate::mesh_pair`): what a
+    /// data-parallel exchange over the cards' Ethernet reaches through. `None` for a card on
+    /// its own.
+    fn mesh_pair(&mut self) -> Option<&mut dyn crate::mesh_pair::PairOps> {
+        None
+    }
     /// How matmuls accumulate on this engine, fixed for its attachment: the
     /// fast FPU path unless the engine was built for exact F32.
     fn matmul_mode(&self) -> MatmulMode {
@@ -2328,7 +2334,7 @@ impl DramBuffers {
         Ok(self.insert(v))
     }
 
-    fn insert(&mut self, t: tt_kernels::tensor::DramTensor) -> (BufferId, [usize; 2]) {
+    pub(crate) fn insert(&mut self, t: tt_kernels::tensor::DramTensor) -> (BufferId, [usize; 2]) {
         let dims = [t.rows, t.cols];
         self.next += 1;
         self.live.insert(self.next, t);
@@ -2344,7 +2350,7 @@ impl DramBuffers {
         self.live.is_empty() && self.bf16.is_empty()
     }
 
-    fn get(&self, id: BufferId) -> Result<&tt_kernels::tensor::DramTensor, TtError> {
+    pub(crate) fn get(&self, id: BufferId) -> Result<&tt_kernels::tensor::DramTensor, TtError> {
         self.live
             .get(&id)
             .ok_or_else(|| TtError::Device(format!("no device buffer {id}")))
@@ -2528,6 +2534,12 @@ impl Ids {
         self.failed = before;
     }
 
+    /// Record that the caller's `id` is the engine's buffer `engine` (`crate::mesh_pair`, whose
+    /// exchange makes buffers on both cards of a pair in one job).
+    pub(crate) fn bind(&mut self, id: BufferId, engine: BufferId) {
+        self.map.insert(id, Ok(engine));
+    }
+
     /// The engine's number for the caller's `id`; an error if the op that was
     /// to make it failed (its message), or if this attachment never made it
     /// -- a tensor that outlived an earlier attachment of its device.
@@ -2555,6 +2567,11 @@ fn dims_of(id: BufferId) -> [usize; 2] {
         .get_or_insert_with(HashMap::new)
         .get(&id)
         .unwrap_or_else(|| panic!("buffer {id} has no recorded shape"))
+}
+
+/// A new caller-side buffer number of shape `dims` ([`name`]), for `crate::mesh_pair`.
+pub(crate) fn name_buffer(dims: [usize; 2]) -> BufferId {
+    name(dims)
 }
 
 fn name(dims: [usize; 2]) -> BufferId {
@@ -4441,8 +4458,10 @@ pub(crate) fn repack_many(
 // --- Silicon ------------------------------------------------------------------
 
 /// The silicon engine: a [`Session`] on `/dev/tenstorrent/N`.
-pub struct KmdEngine {
-    pub session: Session<tt_kmd::Kmd>,
+pub struct CardEngine<S> {
+    /// The card's session: owned ([`SessionBox`], [`KmdEngine`]), or one card of a two-card
+    /// mesh shared by two engines served on one thread (`crate::mesh_pair`).
+    pub session: S,
     pub route: SrcRoute,
     pub fidelity: Fidelity,
     /// Per-role budget for each run; on silicon, a floor of one second applies
@@ -4454,7 +4473,37 @@ pub struct KmdEngine {
     pub matmul: MatmulMode,
 }
 
-impl KmdEngine {
+/// The silicon engine: one card's session, owned.
+pub type KmdEngine = CardEngine<SessionBox<tt_kmd::Kmd>>;
+
+/// A session a [`CardEngine`] owns.
+pub struct SessionBox<T: tt_device::Transport>(pub Session<T>);
+
+impl<T: tt_device::Transport> std::ops::Deref for SessionBox<T> {
+    type Target = Session<T>;
+    fn deref(&self) -> &Session<T> {
+        &self.0
+    }
+}
+
+impl<T: tt_device::Transport> std::ops::DerefMut for SessionBox<T> {
+    fn deref_mut(&mut self) -> &mut Session<T> {
+        &mut self.0
+    }
+}
+
+/// What a [`CardEngine`]'s session can do beyond its card: by default nothing (an owned
+/// session); one card of a mesh pair reaches the pair (`crate::mesh_pair`).
+pub trait SessionSlot {
+    /// The two-card mesh this session is one card of, if any.
+    fn mesh_pair(&mut self) -> Option<&mut dyn crate::mesh_pair::PairOps> {
+        None
+    }
+}
+
+impl<T: tt_device::Transport> SessionSlot for SessionBox<T> {}
+
+impl<S> CardEngine<S> {
     /// Consuming builder for a factory, before Serve attaches this engine.
     pub fn with_elementwise_mode(mut self, mode: ElementwiseMode) -> Result<Self, TtError> {
         if let Some(buffers) = self.buffers.take() {
@@ -4468,7 +4517,14 @@ impl KmdEngine {
     }
 }
 
-impl Engine for KmdEngine {
+impl<S, T> Engine for CardEngine<S>
+where
+    T: tt_device::Transport,
+    S: std::ops::DerefMut<Target = Session<T>> + SessionSlot,
+{
+    fn mesh_pair(&mut self) -> Option<&mut dyn crate::mesh_pair::PairOps> {
+        self.session.mesh_pair()
+    }
     fn matmul_mode(&self) -> MatmulMode {
         self.matmul
     }
@@ -4492,7 +4548,7 @@ impl Engine for KmdEngine {
         dims: [usize; 2],
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers.as_mut().ok_or_else(unsupported)?.pool_bf16(
-            &mut self.session,
+            &mut *self.session,
             a,
             windows,
             divisors,
@@ -4501,7 +4557,7 @@ impl Engine for KmdEngine {
     }
     fn upload_bf16(&mut self, bits: &[u16], rows: usize, cols: usize) -> Result<BufferId, TtError> {
         self.buffers.as_mut().ok_or_else(unsupported)?.upload_bf16(
-            &mut self.session,
+            &mut *self.session,
             bits,
             rows,
             cols,
@@ -4511,19 +4567,19 @@ impl Engine for KmdEngine {
         self.buffers
             .as_mut()
             .ok_or_else(unsupported)?
-            .download_bf16(&mut self.session, id)
+            .download_bf16(&mut *self.session, id)
     }
     fn cast_float(&mut self, id: BufferId, bf16: bool) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers
             .as_mut()
             .ok_or_else(unsupported)?
-            .cast_float(&mut self.session, id, bf16)
+            .cast_float(&mut *self.session, id, bf16)
     }
     fn cast_block(&mut self, a: BlockArg, bf16: bool) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers
             .as_mut()
             .ok_or_else(unsupported)?
-            .cast_block(&mut self.session, a, bf16)
+            .cast_block(&mut *self.session, a, bf16)
     }
     fn cast_bfp(
         &mut self,
@@ -4533,7 +4589,7 @@ impl Engine for KmdEngine {
         self.buffers
             .as_mut()
             .ok_or_else(unsupported)?
-            .cast_bfp(&mut self.session, id, format)
+            .cast_bfp(&mut *self.session, id, format)
     }
     fn cast_bf16_storage(
         &mut self,
@@ -4543,7 +4599,7 @@ impl Engine for KmdEngine {
         self.buffers
             .as_mut()
             .ok_or_else(unsupported)?
-            .cast_bf16_storage(&mut self.session, id, store)
+            .cast_bf16_storage(&mut *self.session, id, store)
     }
     fn matmul(&mut self, a: &[f32], b: &[f32], mkn: [usize; 3]) -> Result<Vec<f32>, TtError> {
         Ok(self
@@ -4555,7 +4611,7 @@ impl Engine for KmdEngine {
     }
     fn upload(&mut self, v: &[f32], rows: usize, cols: usize) -> Result<BufferId, TtError> {
         let b = self.buffers.as_mut().ok_or_else(unsupported)?;
-        b.upload(&mut self.session, v, rows, cols)
+        b.upload(&mut *self.session, v, rows, cols)
     }
     fn metadata(
         &mut self,
@@ -4564,11 +4620,11 @@ impl Engine for KmdEngine {
         elem: Elem,
     ) -> Result<BufferId, TtError> {
         let b = self.buffers.as_mut().ok_or_else(unsupported)?;
-        b.metadata(&mut self.session, bits, dims, elem)
+        b.metadata(&mut *self.session, bits, dims, elem)
     }
     fn download(&mut self, id: BufferId) -> Result<Vec<f32>, TtError> {
         let b = self.buffers.as_mut().ok_or_else(unsupported)?;
-        b.download(&mut self.session, id)
+        b.download(&mut *self.session, id)
     }
     fn upload_bits(
         &mut self,
@@ -4578,15 +4634,15 @@ impl Engine for KmdEngine {
         elem: Elem,
     ) -> Result<BufferId, TtError> {
         let b = self.buffers.as_mut().ok_or_else(unsupported)?;
-        b.upload_bits(&mut self.session, v, rows, cols, elem)
+        b.upload_bits(&mut *self.session, v, rows, cols, elem)
     }
     fn download_bits(&mut self, id: BufferId) -> Result<Vec<u32>, TtError> {
         let b = self.buffers.as_mut().ok_or_else(unsupported)?;
-        b.download_bits(&mut self.session, id)
+        b.download_bits(&mut *self.session, id)
     }
     fn free(&mut self, id: BufferId) {
         if let Some(b) = self.buffers.as_mut() {
-            b.free(&mut self.session, id);
+            b.free(&mut *self.session, id);
         }
     }
     fn matmul_dram(
@@ -4598,7 +4654,7 @@ impl Engine for KmdEngine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.matmul(
-            &mut self.session,
+            &mut *self.session,
             a,
             ta,
             b,
@@ -4617,7 +4673,7 @@ impl Engine for KmdEngine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.matmul_as(
-            &mut self.session,
+            &mut *self.session,
             a,
             ta,
             b,
@@ -4638,7 +4694,7 @@ impl Engine for KmdEngine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.matmul(
-            &mut self.session,
+            &mut *self.session,
             a,
             ta,
             b,
@@ -4658,7 +4714,7 @@ impl Engine for KmdEngine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.matmul_batched(
-            &mut self.session,
+            &mut *self.session,
             a,
             b,
             items,
@@ -4677,7 +4733,7 @@ impl Engine for KmdEngine {
         b: Option<BufferId>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.eltwise(&mut self.session, kind, scalar, a, b)
+        bufs.eltwise(&mut *self.session, kind, scalar, a, b)
     }
     fn eltwise_op(
         &mut self,
@@ -4687,7 +4743,7 @@ impl Engine for KmdEngine {
         c: Option<BufferId>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.eltwise_op(&mut self.session, op, a, b, c)
+        bufs.eltwise_op(&mut *self.session, op, a, b, c)
     }
     fn eltwise_blocks(
         &mut self,
@@ -4697,7 +4753,7 @@ impl Engine for KmdEngine {
         c: Option<BlockArg>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.eltwise_blocks(&mut self.session, op, a, b, c)
+        bufs.eltwise_blocks(&mut *self.session, op, a, b, c)
     }
     fn eltwise_op_as(
         &mut self,
@@ -4708,7 +4764,7 @@ impl Engine for KmdEngine {
         bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.eltwise_op_as(&mut self.session, op, a, b, c, bf16.then_some(Elem::BF16))
+        bufs.eltwise_op_as(&mut *self.session, op, a, b, c, bf16.then_some(Elem::BF16))
     }
     fn eltwise_blocks_as(
         &mut self,
@@ -4719,7 +4775,7 @@ impl Engine for KmdEngine {
         bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.eltwise_blocks_as(&mut self.session, op, a, b, c, bf16.then_some(Elem::BF16))
+        bufs.eltwise_blocks_as(&mut *self.session, op, a, b, c, bf16.then_some(Elem::BF16))
     }
     fn rope_blocks(
         &mut self,
@@ -4730,15 +4786,15 @@ impl Engine for KmdEngine {
         bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.rope_blocks(&mut self.session, x, cos, sin, head, bf16)
+        bufs.rope_blocks(&mut *self.session, x, cos, sin, head, bf16)
     }
     fn pow(&mut self, x: BufferId, y: PowArg) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.pow(&mut self.session, x, y)
+        bufs.pow(&mut *self.session, x, y)
     }
     fn sum_rows(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.sum_rows(&mut self.session, a)
+        bufs.sum_rows(&mut *self.session, a)
     }
     fn reduce(
         &mut self,
@@ -4748,11 +4804,11 @@ impl Engine for KmdEngine {
         then: tt_kernels::tensor::ReduceThen,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.reduce(&mut self.session, a, op, axis, then)
+        bufs.reduce(&mut *self.session, a, op, axis, then)
     }
     fn rms(&mut self, a: BufferId, eps: f32) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.rms(&mut self.session, a, eps)
+        bufs.rms(&mut *self.session, a, eps)
     }
     fn l2_clip_factor(
         &mut self,
@@ -4762,7 +4818,7 @@ impl Engine for KmdEngine {
         cap: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.l2_clip_factor(&mut self.session, a, eps, scale, cap)
+        bufs.l2_clip_factor(&mut *self.session, a, eps, scale, cap)
     }
     fn softmax_rows(
         &mut self,
@@ -4771,7 +4827,7 @@ impl Engine for KmdEngine {
         scale: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.softmax_rows(&mut self.session, x, mask, scale)
+        bufs.softmax_rows(&mut *self.session, x, mask, scale)
     }
     fn rms_norm(
         &mut self,
@@ -4780,7 +4836,7 @@ impl Engine for KmdEngine {
         eps: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.rms_norm(&mut self.session, a, gamma, eps)
+        bufs.rms_norm(&mut *self.session, a, gamma, eps)
     }
     fn rms_norm_as(
         &mut self,
@@ -4791,7 +4847,7 @@ impl Engine for KmdEngine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         let out = if bf16 { Elem::BF16 } else { Elem::F32 };
-        bufs.rms_norm_as(&mut self.session, a, gamma, eps, out)
+        bufs.rms_norm_as(&mut *self.session, a, gamma, eps, out)
     }
     fn add_rms_norm(
         &mut self,
@@ -4801,15 +4857,15 @@ impl Engine for KmdEngine {
         eps: f32,
     ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.add_rms_norm(&mut self.session, a, b, gamma, eps)
+        bufs.add_rms_norm(&mut *self.session, a, b, gamma, eps)
     }
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.argmax_row(&mut self.session, a)
+        bufs.argmax_row(&mut *self.session, a)
     }
     fn top_k_ids(&mut self, a: BufferId, k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.top_k_ids(&mut self.session, a, k)
+        bufs.top_k_ids(&mut *self.session, a, k)
     }
     fn matmul_routed(
         &mut self,
@@ -4823,7 +4879,7 @@ impl Engine for KmdEngine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let f = fidelity.unwrap_or(self.fidelity);
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.matmul_routed(&mut self.session, a, b, ids, row_k, block, mode, f)
+        bufs.matmul_routed(&mut *self.session, a, b, ids, row_k, block, mode, f)
     }
     fn scan(
         &mut self,
@@ -4833,7 +4889,7 @@ impl Engine for KmdEngine {
         self.buffers
             .as_mut()
             .ok_or_else(unsupported)?
-            .scan(&mut self.session, a, op)
+            .scan(&mut *self.session, a, op)
     }
     fn slice_rows(
         &mut self,
@@ -4853,7 +4909,7 @@ impl Engine for KmdEngine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.matmul_batched(
-            &mut self.session,
+            &mut *self.session,
             a,
             b,
             items,
@@ -4877,7 +4933,7 @@ impl Engine for KmdEngine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.matmul_batched(
-            &mut self.session,
+            &mut *self.session,
             a,
             b,
             items,
@@ -4899,7 +4955,7 @@ impl Engine for KmdEngine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.attention_rows(
-            &mut self.session,
+            &mut *self.session,
             buffers,
             items,
             place,
@@ -4918,7 +4974,7 @@ impl Engine for KmdEngine {
         dims: [usize; 2],
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.copy_blocks(&mut self.session, a, moves, dims)
+        bufs.copy_blocks(&mut *self.session, a, moves, dims)
     }
     fn repack(
         &mut self,
@@ -4927,7 +4983,7 @@ impl Engine for KmdEngine {
         dims: [usize; 2],
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.repack(&mut self.session, a, sources, dims)
+        bufs.repack(&mut *self.session, a, sources, dims)
     }
     fn zeros_dram(
         &mut self,
@@ -4938,7 +4994,7 @@ impl Engine for KmdEngine {
         self.buffers
             .as_mut()
             .ok_or_else(unsupported)?
-            .zeros(&mut self.session, dims, elem, bf16)
+            .zeros(&mut *self.session, dims, elem, bf16)
     }
     fn gather_indexed(
         &mut self,
@@ -4948,7 +5004,7 @@ impl Engine for KmdEngine {
         self.buffers
             .as_mut()
             .ok_or_else(unsupported)?
-            .gather_indexed(&mut self.session, input, indices)
+            .gather_indexed(&mut *self.session, input, indices)
     }
     fn select_rows(
         &mut self,
@@ -4956,7 +5012,7 @@ impl Engine for KmdEngine {
         indices: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers.as_mut().ok_or_else(unsupported)?.select_rows(
-            &mut self.session,
+            &mut *self.session,
             table,
             indices,
         )
@@ -4968,7 +5024,7 @@ impl Engine for KmdEngine {
         zero_row: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers.as_mut().ok_or_else(unsupported)?.select_taps(
-            &mut self.session,
+            &mut *self.session,
             table,
             indices,
             zero_row,
@@ -4981,7 +5037,7 @@ impl Engine for KmdEngine {
         dims: [usize; 2],
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.repack_many(&mut self.session, inputs, sources, dims)
+        bufs.repack_many(&mut *self.session, inputs, sources, dims)
     }
     fn gather_rows(
         &mut self,
@@ -4990,7 +5046,7 @@ impl Engine for KmdEngine {
         cols: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.gather_rows(&mut self.session, sources, rows, cols)
+        bufs.gather_rows(&mut *self.session, sources, rows, cols)
     }
     fn rows_add(
         &mut self,
@@ -4999,7 +5055,7 @@ impl Engine for KmdEngine {
         value: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.rows_add(&mut self.session, t, indices, value)
+        bufs.rows_add(&mut *self.session, t, indices, value)
     }
     fn select_add_rows(
         &mut self,
@@ -5008,7 +5064,7 @@ impl Engine for KmdEngine {
         value: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.select_add_rows(&mut self.session, t, indices, value)
+        bufs.select_add_rows(&mut *self.session, t, indices, value)
     }
     fn pick_columns(
         &mut self,
@@ -5016,7 +5072,7 @@ impl Engine for KmdEngine {
         indices: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.pick_columns(&mut self.session, input, indices)
+        bufs.pick_columns(&mut *self.session, input, indices)
     }
     fn assign_rows(
         &mut self,
@@ -5025,7 +5081,7 @@ impl Engine for KmdEngine {
         rows: &[(usize, usize)],
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.assign_rows(&mut self.session, t, value, rows)
+        bufs.assign_rows(&mut *self.session, t, value, rows)
     }
     fn scatter_rows(
         &mut self,
@@ -5035,7 +5091,7 @@ impl Engine for KmdEngine {
         column: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.scatter_rows(&mut self.session, table, indices, values, column)
+        bufs.scatter_rows(&mut *self.session, table, indices, values, column)
     }
     fn scatter_rows_into(
         &mut self,
@@ -5045,30 +5101,30 @@ impl Engine for KmdEngine {
         column: bool,
     ) -> Result<(), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.scatter_rows_into(&mut self.session, table, indices, values, column)
+        bufs.scatter_rows_into(&mut *self.session, table, indices, values, column)
     }
     fn device_traffic(&mut self) -> Option<tt_device::Traffic> {
         Some(self.session.device().traffic())
     }
     fn begin_trace(&mut self) -> Result<(), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.begin_trace(&mut self.session)
+        bufs.begin_trace(&mut *self.session)
     }
     fn end_trace(&mut self) -> Result<u64, TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.end_trace(&mut self.session)
+        bufs.end_trace(&mut *self.session)
     }
     fn begin_trace_planned(&mut self, key: u64) -> Result<bool, TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.begin_trace_planned(&mut self.session, key)
+        bufs.begin_trace_planned(&mut *self.session, key)
     }
     fn begin_trace_cached(&mut self, key: u64) -> Result<bool, TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.begin_trace_cached(&mut self.session, key)
+        bufs.begin_trace_cached(&mut *self.session, key)
     }
     fn begin_trace_plan_pass(&mut self) -> Result<(), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.begin_trace_plan_pass(&mut self.session)
+        bufs.begin_trace_plan_pass(&mut *self.session)
     }
     fn set_residency(&mut self, bytes: u64) -> Result<(), TtError> {
         self.session.set_residency(bytes);
@@ -5108,11 +5164,11 @@ impl Engine for KmdEngine {
         output: BufferId,
     ) -> Result<TraceRun, TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.run_trace(&mut self.session, trace, input, values, output)
+        bufs.run_trace(&mut *self.session, trace, input, values, output)
     }
     fn release_trace(&mut self, trace: u64) {
         if let Some(b) = self.buffers.as_mut() {
-            b.release_trace(&mut self.session, trace);
+            b.release_trace(&mut *self.session, trace);
         }
     }
     fn set_op_label(&mut self, label: &'static str) {
@@ -5120,14 +5176,14 @@ impl Engine for KmdEngine {
     }
     fn trace_ops(&mut self, trace: u64) -> Result<Vec<tt_kernels::trace::OpRecord>, TtError> {
         let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
-        bufs.trace_ops(&self.session, trace)
+        bufs.trace_ops(&*self.session, trace)
     }
     fn trace_footprint(
         &mut self,
         trace: u64,
     ) -> Result<Vec<Option<tt_kernels::trace::UnitFootprint>>, TtError> {
         let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
-        bufs.trace_footprint(&self.session, trace)
+        bufs.trace_footprint(&*self.session, trace)
     }
     fn set_trace_name(&mut self, trace: u64, name: String) {
         if let Some(b) = self.buffers.as_mut() {
@@ -5139,11 +5195,11 @@ impl Engine for KmdEngine {
         options: Option<tt_kernels::profile_mode::ProfileOptions>,
     ) -> Result<Option<crate::profile::Profile>, TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.profile_mode(&mut self.session, options)
+        bufs.profile_mode(&mut *self.session, options)
     }
     fn profile_report(&mut self) -> Result<Option<crate::profile::Profile>, TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.profile_report(&mut self.session)
+        bufs.profile_report(&mut *self.session)
     }
     fn set_profile_buffer(&mut self, bytes: Option<u64>) -> Result<(), TtError> {
         self.session
@@ -5192,11 +5248,11 @@ impl Engine for KmdEngine {
         outputs: &[(BufferId, OutputKind)],
     ) -> Result<(GenericTraceRun, tt_kernels::profile::DeviceProfile), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.profile_generic_trace(&mut self.session, trace, inputs, outputs)
+        bufs.profile_generic_trace(&mut *self.session, trace, inputs, outputs)
     }
     fn copy_into(&mut self, src: BufferId, dst: BufferId) -> Result<(), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.copy_into(&mut self.session, src, dst)
+        bufs.copy_into(&mut *self.session, src, dst)
     }
     fn run_generic_trace(
         &mut self,
@@ -5205,7 +5261,7 @@ impl Engine for KmdEngine {
         outputs: &[(BufferId, OutputKind)],
     ) -> Result<GenericTraceRun, TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.run_generic_trace(&mut self.session, trace, inputs, outputs)
+        bufs.run_generic_trace(&mut *self.session, trace, inputs, outputs)
     }
 
     fn sort_planes(
@@ -5214,7 +5270,7 @@ impl Engine for KmdEngine {
         spec: tt_kernels::sfpu::sort::Spec,
     ) -> Result<SortedBuffers, TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.sort_planes(&mut self.session, a, spec)
+        bufs.sort_planes(&mut *self.session, a, spec)
     }
 
     fn random_dram(
@@ -5226,14 +5282,14 @@ impl Engine for KmdEngine {
         self.buffers
             .as_mut()
             .ok_or_else(unsupported)?
-            .random(&mut self.session, dims, draw, base)
+            .random(&mut *self.session, dims, draw, base)
     }
 
     fn cast_f16(&mut self, id: BufferId, to_f16: bool) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers
             .as_mut()
             .ok_or_else(unsupported)?
-            .cast_f16(&mut self.session, id, to_f16)
+            .cast_f16(&mut *self.session, id, to_f16)
     }
 }
 
@@ -5545,7 +5601,7 @@ pub(crate) fn kmd_engine_with_elementwise(
                 .map_err(|e| TtError::Device(format!("TT_PROFILE: {e}")))?;
         }
         let mut engine = KmdEngine {
-            session,
+            session: SessionBox(session),
             route,
             fidelity,
             budget: 400_000,

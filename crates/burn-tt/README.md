@@ -95,6 +95,7 @@ ADC path is slower than native repack.
 | `tensor_traffic`, `device_traffic`, `record_transfers` | PCIe traffic accounting. |
 | `distributed::{all_reduce, all_reduce_with, fold, ReduceOp, Transport, HostStaged}` | Data-parallel training's fixed-order all-reduce across cards: rank order, each card folding every part with `float_add` (Mean: times `fl(1/n)`), the host only moving bytes (`HostStaged`; the Ethernet ring later, behind `Transport`). [Plan and contract](../../docs/plans/data-parallel-training.md). |
 | feature `distributed` | Burn's `DistributedBackend` for `TtBackend` (and `Fusion<TtBackend>`): Burn's autodiff gradient sync, a device a thread. Off by default: Burn's autodiff `distributed` feature requires every autodiff backend in the build to implement the trait, which burn-flex does not. |
+| `mesh_pair::{attach_kmd, serve_pair, exchange, Ethernet, PairTrace}` | Two cards joined by their Ethernet (`tt_kernels::mesh::Mesh`), each its own `TtDevice` (a `CardEngine` on its card of the mesh, both served by one thread): data-parallel training's all-reduce with no host (`Ethernet`, a `distributed::Transport`: tile slots copied card to card), and one trace a card with the exchanges inside (`PairTrace`). |
 | `attach_together(devices, factory)`, `Serve::serve_together` | Several devices served by one engine thread: the simulator's multi-chip builds holding a `TtDevice` a chip. |
 
 ## Explicit matrix elementwise mode

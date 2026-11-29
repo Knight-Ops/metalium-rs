@@ -283,7 +283,7 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
   - [x] On cards 0 and 1 (owner, 2026-11-29): `step293_dp_all_reduce` 3/3 (`1795961031`) and `step295_dp_traced` 1/1 (`1795961046`) pass. `step294_dp_mnist`'s first test failed (`1795961060`) on the gate's report check, the all-reduce's uploads charged "(outside an op)"; fixed (`dp_all_reduce` is a hand-written op) with an off-card check.
   - [x] `step294_dp_mnist` 3/3 on cards 0 and 1 (`1795962490`); `tt-mnist`: MNIST 3.97 ms per 128 images (0.68x one card's throughput, predicted 1.1x: K3, metering next), the transformer 4.77 per 8 sequences (1.58x).
   - [x] **MNIST's 2.6 ms over one card's step metered** (K3 fired): the gradients move at ~2.8 GB/s down and ~4.3 up a card with both cards at once, against 5.5-8 alone (the host is contended).
-  - [ ] The Ethernet transport on the TP lane's card-to-card primitive (what DP needs from it: the plan's "The seam"), then one trace a card.
+  - [x] The Ethernet transport on the TP lane's `tt_kernels::mesh` (`burn_tt::mesh_pair`: gradients exchanged as their tiles, the fold on each card; `PairTrace`, one trace a card; `tt-mnist --data-parallel 0,1 --ethernet`), 2026-11-29: `step296_dp_ethernet` passes on ttsim `bh_x2` (bit for bit the host fold and the host-staged run). Predicted MNIST ~1.35-1.5x one card, the transformer ~1.7x (~1.95x with one exchange a step: needs `Mesh::exchange` of several tensors). Silicon pending.
 - [ ] **Pipelining** over card-to-card `to_device`; micro-batching later.
 - [ ] **9.11:** a device-resident mesh with chips concurrent, and `copy_into` on the mesh.
 - [ ] **Mesh training traces** (mesh inference traces work, step147).

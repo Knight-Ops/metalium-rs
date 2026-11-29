@@ -590,3 +590,137 @@ impl core::fmt::Display for DpBreakdown {
         )
     }
 }
+
+/// The cards' all-reduce over their Ethernet (`burn_tt::mesh_pair::Ethernet`): the two ranks
+/// must be the two cards of a mesh pair. The same fold as [`TtReducer`], so the same bits.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EthReducer;
+
+impl Reducer<TtBackend> for EthReducer {
+    fn all_reduce<const D: usize>(
+        &self,
+        parts: Vec<Tensor<TtBackend, D>>,
+        op: ReduceOp,
+    ) -> Vec<Tensor<TtBackend, D>> {
+        let prims = parts
+            .into_iter()
+            .map(|t| t.into_primitive().tensor())
+            .collect();
+        burn_tt::distributed::all_reduce_with(&burn_tt::mesh_pair::Ethernet, prims, op)
+            .unwrap_or_else(|e| panic!("all-reduce of the gradients over Ethernet: {e}"))
+            .into_iter()
+            .map(|t| Tensor::from_primitive(TensorPrimitive::Float(t)))
+            .collect()
+    }
+}
+
+/// A data-parallel training step on a mesh pair as **one trace a card**
+/// (`burn_tt::mesh_pair::PairTrace`; `docs/plans/data-parallel-training.md`, Stage 2): each
+/// card's forward and backward pass, every gradient exchanged with the other card over their
+/// Ethernet and folded in rank order (`burn_tt::distributed::fold`, the contract), the optimizer,
+/// the parameters written in place. A step writes each card's batch, replays both cards'
+/// traces together and reads each card's loss: nothing else crosses PCIe.
+pub struct TracedDpMesh<M> {
+    trace: burn_tt::mesh_pair::PairTrace,
+    /// One model a card, its parameters the trace's state.
+    pub replicas: Vec<M>,
+}
+
+impl<M: AutodiffModule<Ad>> TracedDpMesh<M> {
+    /// Capture on the pair `devices` (card 0's, card 1's), which runs step 0: as
+    /// [`TracedDp::capture`]. Returns step 0's loss a card.
+    pub fn capture<O: Optimizer<M, Ad>>(
+        devices: [burn_tt::TtDevice; 2],
+        replicas: Vec<M>,
+        optims: &mut [O],
+        lr: f64,
+        inputs: &[Vec<burn_tt::TtTensor>],
+        loss: impl Fn(&M, &[burn_tt::TtTensor]) -> Tensor<Ad, 1>,
+    ) -> Result<(Self, Vec<f32>), burn_tt::TtError> {
+        use burn_tt::distributed::{fold, Transport};
+        use burn_tt::mesh_pair::{Ethernet, PairTrace};
+        use burn_tt::{OutputPayload, TtError};
+        if replicas.len() != 2 || inputs.len() != 2 || optims.len() != 2 {
+            return Err(TtError::Device(
+                "a mesh pair trains two replicas, a batch and an optimizer each".into(),
+            ));
+        }
+        for m in &replicas {
+            crate::trace::ensure_resident(m);
+        }
+        let (trace, first) = PairTrace::capture(devices, [&inputs[0], &inputs[1]], || {
+            let mut losses = Vec::with_capacity(2);
+            let mut grads = Vec::with_capacity(2);
+            for (m, ins) in replicas.iter().zip(inputs) {
+                let l = loss(m, ins);
+                grads.push(grads_in_order(
+                    m,
+                    GradientsParams::from_grads(l.backward(), m),
+                ));
+                losses.push(crate::trace::primitive_float(l));
+            }
+            let (g1, g0) = (grads.pop().expect("two"), grads.pop().expect("two"));
+            let mut reduced: [Vec<burn_tt::TtTensor>; 2] = Default::default();
+            for (a, b) in g0.into_iter().zip(g1) {
+                let gathered = Ethernet
+                    .all_gather(&[a, b])
+                    .unwrap_or_else(|e| panic!("exchanging the gradients: {e}"));
+                for (r, parts) in gathered.into_iter().enumerate() {
+                    reduced[r].push(fold(parts, ReduceOp::Mean));
+                }
+            }
+            let mut updates = Vec::new();
+            for ((m, o), g) in replicas.iter().zip(optims.iter_mut()).zip(reduced) {
+                let next = o.step(lr, m.clone(), grads_from_order(m, g));
+                updates.extend(crate::trace::collect_parameter_updates(m, &next));
+            }
+            let l1 = losses.pop().expect("two");
+            let l0 = losses.pop().expect("two");
+            ([vec![l0], vec![l1]], updates)
+        })?;
+        let loss_of = |o: &[OutputPayload]| {
+            o.first()
+                .and_then(|p| p.as_f32())
+                .and_then(|v| v.first().copied())
+                .unwrap_or(f32::NAN)
+        };
+        let losses = vec![loss_of(&first[0]), loss_of(&first[1])];
+        Ok((TracedDpMesh { trace, replicas }, losses))
+    }
+
+    /// One step: card `c`'s batch is `batches[c]` (a payload a trace input, as captured).
+    /// Each card's loss, and where the time went (both cards replay together, so `backward`
+    /// holds the whole replay and `update` is zero).
+    pub fn step(
+        &self,
+        batches: Vec<Vec<burn_tt::InputPayload>>,
+    ) -> Result<DpStepTiming, burn_tt::TtError> {
+        let [b0, b1]: [Vec<burn_tt::InputPayload>; 2] = batches
+            .try_into()
+            .map_err(|_| burn_tt::TtError::Device("two batches, one a card".into()))?;
+        let up_bytes = b0.iter().chain(&b1).map(payload_bytes).sum();
+        let t0 = std::time::Instant::now();
+        let runs = self.trace.run([b0, b1])?;
+        let backward = t0.elapsed();
+        let losses = runs
+            .iter()
+            .map(|r| {
+                r.outputs
+                    .first()
+                    .and_then(|p| p.as_f32())
+                    .and_then(|v| v.first().copied())
+                    .unwrap_or(f32::NAN)
+            })
+            .collect();
+        Ok(DpStepTiming {
+            losses,
+            backward,
+            update: std::time::Duration::ZERO,
+            stage: std::time::Duration::ZERO,
+            backward_parts: runs.iter().map(|r| [r.write, r.replay, r.read]).collect(),
+            update_parts: vec![Default::default(); 2],
+            down_bytes: 8,
+            up_bytes,
+        })
+    }
+}

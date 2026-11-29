@@ -152,6 +152,96 @@ pub fn with_devices(config: Config, chips: usize, f: impl FnOnce(&[TtDevice])) {
     }
 }
 
+/// Two Burn devices, `TtDevice`s 0 and 1, as the two cards of a mesh pair
+/// (`burn_tt::mesh_pair`): joined by their Ethernet, so `burn_tt::mesh_pair::Ethernet` and
+/// `PairTrace` work between them. On the simulator the `bh_x2` build (its two links), each chip
+/// on the gate tile (or `config.tiles`); on silicon cards 0 and 1, their links discovered.
+#[track_caller]
+pub fn with_mesh_pair(config: Config, f: impl FnOnce([TtDevice; 2])) {
+    if let Err(e) = tt_ttsim::fork_scope(|| {
+        let devices = [TtDevice::new(0), TtDevice::new(1)];
+        let _guards = attach_mesh_pair(devices, config)
+            .unwrap_or_else(|e| panic!("could not attach a mesh pair: {e}"));
+        f(devices);
+    }) {
+        panic!("{e}");
+    }
+}
+
+fn pair_config(config: Config) -> burn_tt::mesh_pair::PairConfig {
+    burn_tt::mesh_pair::PairConfig {
+        route: config.route,
+        fidelity: config.fidelity,
+        budget: config.budget,
+        matmul: config.matmul_mode(),
+        elementwise: config.elementwise,
+    }
+}
+
+#[cfg(not(feature = "silicon"))]
+fn attach_mesh_pair(
+    devices: [TtDevice; 2],
+    config: Config,
+) -> Result<Vec<burn_tt::AttachGuard>, burn_tt::TtError> {
+    use burn_tt::TtError;
+    use tt_device::Device;
+    burn_tt::attach_together(&devices, move |serves| {
+        let err = |e: &dyn std::fmt::Display| TtError::Device(e.to_string());
+        let mut sim =
+            tt_ttsim::Simulator::open_path(tt_ttsim::x2_lib_path()).map_err(|e| err(&e))?;
+        let t = crate::harness::tensix_tile();
+        let tiles = config
+            .tiles
+            .unwrap_or(tt_kernels::session::TileChoice::Exactly(t.x(), t.y()));
+        let mut sessions = Vec::with_capacity(2);
+        for transport in sim.transports().into_iter().take(2) {
+            let dev = Device::open(transport).map_err(|e| err(&e))?;
+            let mut s = tt_kernels::session::Session::open(
+                dev,
+                tt_firmware_images::ROLES,
+                tiles,
+                |_, _| Ok(None),
+            )
+            .map_err(|e| err(&e))?;
+            s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+                .map_err(|e| err(&e))?;
+            sessions.push(s);
+        }
+        let sessions: [_; 2] = sessions
+            .try_into()
+            .map_err(|_| TtError::Device("the bh_x2 build has two chips".into()))?;
+        let tile = |x| {
+            tt_isa::eth::Ethernet::FULL
+                .tile(x)
+                .expect("an Ethernet tile")
+        };
+        // The `bh_x2` build's two links, card 0 at each one's `a` end (`step291_mesh_gather`).
+        let links = [(2u8, 12u8), (15, 5)].map(|(a, b)| tt_kernels::link::Link {
+            a: tile(a),
+            b: tile(b),
+        });
+        burn_tt::mesh_pair::serve_pair(
+            serves,
+            sessions,
+            links,
+            tt_firmware_images::ETH_E1,
+            pair_config(config),
+        )
+    })
+}
+
+#[cfg(feature = "silicon")]
+fn attach_mesh_pair(
+    devices: [TtDevice; 2],
+    config: Config,
+) -> Result<Vec<burn_tt::AttachGuard>, burn_tt::TtError> {
+    let (x, y) = crate::backend::GATE_TILE;
+    let tiles = config
+        .tiles
+        .unwrap_or(tt_kernels::session::TileChoice::Exactly(x, y));
+    burn_tt::mesh_pair::attach_kmd(devices, tiles, pair_config(config))
+}
+
 #[cfg(not(feature = "silicon"))]
 fn attach_devices(
     devices: &[TtDevice],

@@ -127,6 +127,10 @@ const LONG: &[(&str, u64)] = &[
         "step294_dp_mnist::the_transformer_trains_data_parallel_traced_as_eager",
         600,
     ),
+    (
+        "step294_dp_mnist::training_over_ethernet_is_the_host_staged_run",
+        600,
+    ),
     // 2,138 s on card 0, 1,472 of it burn-flex's 8,192-position reference (`1792941361`).
     (
         "step188_smollm2_1_7b::the_native_context_agrees_with_flex",
@@ -445,6 +449,8 @@ pub const SMOKE: &[&str] = &[
     "step293_dp_all_reduce::",
     "step294_dp_mnist::",
     "step295_dp_traced::",
+    // ... and over the cards' Ethernet, one trace a card (`burn_tt::mesh_pair`).
+    "step296_dp_ethernet::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",
     "step174_trace_footprint::",

@@ -241,6 +241,66 @@ lay a buffer out alike, so no detilize on the way down nor tilize on the way up)
 instead of a transfer a tensor; one trace a card once the Ethernet primitive can wait inside a trace; and
 the ring, which takes the bytes off PCIe (2.14 MB at ~48 GB/s is ~0.05 ms).
 
+## Stage 2: the all-reduce over the cards' Ethernet (built 2026-11-29; ttsim only)
+
+The owner's direction after the meter: take the all-reduce off the host. Built on the tensor-parallel
+lane's `tt_kernels::mesh::Mesh` (`tp-mesh`, merged into `dp-training` at `21cf252`; no TP-owned file
+edited, conflicts only in the two shared docs).
+
+- **`burn_tt::mesh_pair`** (new): a mesh owns both cards' sessions, so both `TtDevice`s are served by
+  one thread (`attach_together`, `Serve::serve_together`). Each device is a `CardEngine` (the silicon
+  engine, `KmdEngine`, made generic over where its session lives: `KmdEngine` is
+  `CardEngine<SessionBox<Kmd>>`, unchanged) whose session is its card of the mesh (`MeshCard`).
+  `Engine::mesh_pair` (default `None`) lets a job reach the pair.
+- **`mesh_pair::exchange` / `Ethernet`** (a `distributed::Transport`): each card's gradient copied to
+  the other as its stored tile slots (`Mesh::exchange`: device-driven, ordered after each card's earlier
+  ops), no detilize, no tilize, no PCIe; then the contract's fold on each card. Same bits as the
+  host fold (K1) and as `HostStaged`. A transposed view is made plain first (a multiply by one, which
+  flushes a subnormal as the fold's add does anyway). Outside a trace the exchange settles its senders
+  before returning (the sent buffer may then be freed): a host wait, eager only.
+- **`mesh_pair::PairTrace`**: both cards' work and their exchanges captured as one trace a card
+  (`Mesh::begin_trace` / `end_trace` / `replay`), inputs written and outputs read per card around one
+  replay of both. **`tt_mnist::dp::TracedDpMesh`**: the data-parallel step as one trace a card (forward,
+  backward, one exchange a gradient, the fold, SGD, parameters in place): a step writes each card's
+  batch, replays both, reads each card's loss. **`tt_mnist::dp::EthReducer`** for eager steps.
+- **`tt-mnist --data-parallel 0,1 --ethernet`** (MLP and `--model transformer`; traced = one trace a
+  card, `--eager` the eager steps over Ethernet).
+- **Gate `step296_dp_ethernet`** (ttsim `bh_x2`, 3 of 3, 2026-11-29; on silicon cards 0 and 1, SMOKE):
+  the exchange copies each card's tensor to the other bit for bit (shapes `[1, 10]` to `[784, 128]`);
+  the all-reduce over Ethernet is the host fold and the host-staged transport's bits (Sum, Mean, a
+  transposed part; one hand-written op in the report); a `Linear` trained three steps eager over
+  Ethernet and as one trace a card equals the host-staged run, every loss and both replicas' weights.
+  Mutation: an all-gather returning each card's own part instead of the received one fails both
+  all-reduce tests. **`step294_dp_mnist::training_over_ethernet_is_the_host_staged_run`** (silicon only,
+  not run): the MLP (32 steps) and the transformer (12) over Ethernet, one trace a card, bit for bit the
+  host-staged eager runs.
+
+**Prediction** (cards 0 and 1, every tile, a step after the first). Inputs: the meter's two-trace
+breakdown (above) and the TP lane's stage 3 (`1795962825`): a traced exchange of 64 / 256 KiB of tiles
+38.7 / 59.3 us, so ~32 us fixed and ~9.5 GB/s a direction over the slope (one link a direction; the
+coordinator's ~22 GB/s for one link's wire is the optimistic per-byte cost). The update trace's
+0.47-0.61 ms is its replay start (~0.17), its syncs and the fold and SGD; one trace a card keeps only
+the latter (~0.3-0.45).
+
+| Model | Tiles exchanged a card | Exchanges | Exchange time | Step (one trace a card) | Throughput vs one card | Host-staged (measured) |
+|---|---|---|---|---|---|---|
+| MNIST 784-512-256-10 | 561 (2.30 MB padded) | 6 | 6 x 32 + 2.30 MB at 9.5-22 GB/s = **0.30-0.43 ms** | 0.05 + 1.04 + 0.30-0.43 + 0.35-0.45 + ~0.05 = **~1.8-2.0 ms / 128** | **~1.35-1.5x** | 3.38-3.97 ms, 0.68-0.79x |
+| Transformer | ~64 (256 KiB) | 19 | 19 x 32 + 0.01-0.03 = **~0.63 ms** | 3.41 + 0.63 + 0.35 + ~0.05 = **~4.4 ms / 8** | **~1.7x** | 4.76 ms, 1.58x |
+| Transformer, one exchange a step (bucketed) | ~64 | 1 | ~0.05 ms | **~3.85 ms / 8** | **~1.95x** | |
+| MNIST, bucketed | 561 | 1 | 0.14-0.27 ms | **~1.6-1.8 ms / 128** | **~1.5-1.65x** | |
+
+**Bucketing** needs one exchange of several tensors a card (one ring-and-wait op for all of a step's
+gradients): `Mesh::exchange` takes one tensor a card, and its fixed ~32 us an exchange is the transformer's
+largest cost (19 exchanges). Asked of the TP lane: `Mesh::exchange_many([&[&DramTensor]; 2])` (the lists
+concatenated, one `CREDIT` / `WAIT_CREDIT` with the summed counts). Packing the gradients into one buffer
+on the card instead would cost a copy op a gradient each way.
+
+**Risks carried from the TP lane:** an E1 stopped on silicon during a striping bench (card 1, heartbeat
+frozen) and the raw exchange bench loses one credit-word increment; the mesh's own path passed 4 of 4.
+A lost arrival would hang the card's `WAIT_CREDIT` until the session's deadline (TP's negative control:
+reported, not hung). Kill: if `step296` on silicon fails or hangs, the Ethernet transport stays off by
+default (it is opt-in, `--ethernet`) and host staging remains.
+
 ## Kill criteria
 
 - **K1 (correctness):** any bit difference between a card's reduced gradient and the host fold of

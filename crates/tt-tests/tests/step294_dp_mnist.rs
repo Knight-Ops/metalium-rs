@@ -489,9 +489,18 @@ fn weights_on_card(model: &Mlp<Autodiff<TtBackend>>) -> Vec<u32> {
     v
 }
 
-/// [`train_dp`] as `tt_mnist::dp::TracedDp` (two traces a card): rank 0's losses and each
-/// replica's final weights.
-fn train_dp_traced(split: &Split, init: &Init, devices: &[TtDevice]) -> (Vec<f32>, Vec<Vec<u32>>) {
+/// A traced step's replay: each card's batch in, rank 0's loss out.
+type Replay = Box<dyn Fn(Vec<Vec<burn_tt::InputPayload>>) -> f32>;
+
+/// [`train_dp`] as `tt_mnist::dp::TracedDp` (two traces a card), or with `ethernet` as
+/// `tt_mnist::dp::TracedDpMesh` (one trace a card, the exchange over Ethernet inside it): rank
+/// 0's losses and each replica's final weights.
+fn train_dp_traced(
+    split: &Split,
+    init: &Init,
+    devices: &[TtDevice],
+    ethernet: bool,
+) -> (Vec<f32>, Vec<Vec<u32>>) {
     use burn::tensor::TensorPrimitive;
     use burn_tt::InputPayload;
     use tt_mnist::dp::TracedDp;
@@ -526,7 +535,8 @@ fn train_dp_traced(split: &Split, init: &Init, devices: &[TtDevice]) -> (Vec<f32
             vec![x, y]
         })
         .collect();
-    let (traced, first) = TracedDp::capture(replicas, &mut optims, LR, &inputs, |m, ins| {
+    let weights_of: Box<dyn Fn() -> Vec<Vec<u32>>>;
+    let loss = |m: &Mlp<Ad>, ins: &[burn_tt::TtTensor]| {
         let x = Tensor::<Ad, 2>::from_inner(Tensor::from_primitive(TensorPrimitive::Float(
             ins[0].clone(),
         )));
@@ -534,8 +544,36 @@ fn train_dp_traced(split: &Split, init: &Init, devices: &[TtDevice]) -> (Vec<f32
         CrossEntropyLossConfig::new()
             .init(&x.device())
             .forward(m.forward(x), y)
-    })
-    .unwrap_or_else(|e| panic!("capturing the data-parallel step: {e}"));
+    };
+    let (traced, first): (Replay, Vec<f32>) = if ethernet {
+        let (t, l) = tt_mnist::dp::TracedDpMesh::capture(
+            [devices[0], devices[1]],
+            replicas,
+            &mut optims,
+            LR,
+            &inputs,
+            loss,
+        )
+        .unwrap_or_else(|e| panic!("capturing the data-parallel step over Ethernet: {e}"));
+        let t = std::rc::Rc::new(t);
+        let w = t.clone();
+        weights_of = Box::new(move || w.replicas.iter().map(weights_on_card).collect());
+        (
+            Box::new(move |b| t.step(b).unwrap_or_else(|e| panic!("replay: {e}")).losses[0]),
+            l,
+        )
+    } else {
+        let (t, l) = TracedDp::capture(replicas, &mut optims, LR, &inputs, loss)
+            .unwrap_or_else(|e| panic!("capturing the data-parallel step: {e}"));
+        let t = std::rc::Rc::new(t);
+        let w = t.clone();
+        weights_of = Box::new(move || w.replicas.iter().map(weights_on_card).collect());
+        (
+            Box::new(move |b| t.step(b).unwrap_or_else(|e| panic!("replay: {e}")).losses[0]),
+            l,
+        )
+    };
+
     let mut losses = vec![first[0]];
     let mut step = 0;
     for _ in 0..EPOCHS {
@@ -553,16 +591,10 @@ fn train_dp_traced(split: &Split, init: &Init, devices: &[TtDevice]) -> (Vec<f32
                     ]
                 })
                 .collect();
-            let t = traced
-                .step(batches)
-                .unwrap_or_else(|e| panic!("replaying data-parallel step {step}: {e}"));
-            losses.push(t.losses[0]);
+            losses.push(traced(batches));
         }
     }
-    (
-        losses,
-        traced.replicas.iter().map(weights_on_card).collect(),
-    )
+    (losses, weights_of())
 }
 
 /// Phase 3 at model scale: the traced data-parallel run (two traces a card, the host-staged
@@ -579,7 +611,7 @@ fn the_traced_data_parallel_run_is_the_eager_one() {
     with_devices(Config::default(), RANKS, |devices: &[TtDevice]| {
         let eager = train_dp::<Autodiff<TtBackend>, _>(&split, &init, devices, &TtReducer, false);
         let t0 = std::time::Instant::now();
-        let (losses, weights) = train_dp_traced(&split, &init, devices);
+        let (losses, weights) = train_dp_traced(&split, &init, devices, false);
         println!(
             "MEASURE traced data-parallel reduced run, {} steps incl. the capture: {:.2?}",
             losses.len(),
@@ -623,7 +655,7 @@ fn the_transformer_trains_data_parallel_traced_as_eager() {
     with_devices(Config::default(), RANKS, |devices: &[TtDevice]| {
         let eager = tf::train_dp::<Autodiff<TtBackend>, _>(&weights, STEPS, devices, &TtReducer);
         let traced =
-            tf::train_dp_traced(&weights, STEPS, devices).unwrap_or_else(|e| panic!("{e}"));
+            tf::train_dp_traced(&weights, STEPS, devices, false).unwrap_or_else(|e| panic!("{e}"));
         for (i, ((e, t), h)) in eager
             .losses
             .iter()
@@ -648,6 +680,58 @@ fn the_transformer_trains_data_parallel_traced_as_eager() {
             "MEASURE transformer data-parallel on two cards: eager {:.2} ms/step, traced {:.2} (debug builds are not timings)",
             ms(&eager),
             ms(&traced)
+        );
+    });
+}
+
+/// Stage 2 at model scale: the MNIST MLP trained over the cards' Ethernet as one trace a card
+/// (`tt_mnist::dp::TracedDpMesh`) is the host-staged eager run bit for bit, every step's loss and
+/// both replicas' weights; and the transformer likewise over 12 steps.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload on two cards, silicon tier: cargo xtask silicon --release --device 0 --filter step294_dp_mnist"
+)]
+fn training_over_ethernet_is_the_host_staged_run() {
+    use tt_mnist::transformer as tf;
+    let split = mnist::load(true);
+    let init = init();
+    tt_tests::burn_device::with_mesh_pair(Config::default(), |d: [TtDevice; 2]| {
+        let eager = train_dp::<Autodiff<TtBackend>, _>(&split, &init, &d, &TtReducer, false);
+        let t0 = std::time::Instant::now();
+        let (losses, weights) = train_dp_traced(&split, &init, &d, true);
+        println!(
+            "MEASURE MLP over Ethernet, one trace a card, {} steps incl. the capture: {:.2?}",
+            losses.len(),
+            t0.elapsed()
+        );
+        assert_eq!(
+            bits(&losses),
+            bits(&eager.losses[0]),
+            "MLP losses, Ethernet against host-staged"
+        );
+        assert_eq!(
+            weights[0], weights[1],
+            "the replicas diverged over Ethernet"
+        );
+        assert_eq!(
+            weights[0], eager.weights[0],
+            "MLP weights, Ethernet against host-staged"
+        );
+
+        const STEPS: usize = 12;
+        let w = tf::init(59);
+        let staged = tf::train_dp::<Autodiff<TtBackend>, _>(&w, STEPS, &d, &TtReducer);
+        let eth = tf::train_dp_traced(&w, STEPS, &d, true).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            bits(&eth.losses),
+            bits(&staged.losses),
+            "transformer, Ethernet against host-staged"
+        );
+        assert!(
+            eth.losses[STEPS - 1] < eth.losses[0],
+            "the loss must fall: {:?}",
+            eth.losses
         );
     });
 }

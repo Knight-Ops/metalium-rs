@@ -278,6 +278,7 @@ pub fn train_dp_traced(
     weights: &[TensorData],
     steps: usize,
     devices: &[burn_tt::TtDevice],
+    ethernet: bool,
 ) -> Result<Run, String> {
     use crate::trace::primitive_int;
     use burn::backend::Autodiff;
@@ -305,16 +306,27 @@ pub fn train_dp_traced(
         })
         .collect();
     let t0 = Instant::now();
-    let (traced, first) =
-        crate::dp::TracedDp::capture(replicas, &mut optims, LR, &inputs, |m, ins| {
-            let x = Tensor::<Ad, 2, Int>::from_inner(Tensor::from_primitive(ins[0].clone()));
-            let y = Tensor::<Ad, 1, Int>::from_inner(Tensor::from_primitive(ins[1].clone()));
-            let device = x.device();
-            CrossEntropyLossConfig::new()
-                .init(&device)
-                .forward(m.forward(x), y)
-        })
-        .map_err(|e| format!("capturing the data-parallel transformer step: {e}"))?;
+    let loss = |m: &TinyTransformer<Ad>, ins: &[burn_tt::TtTensor]| {
+        let x = Tensor::<Ad, 2, Int>::from_inner(Tensor::from_primitive(ins[0].clone()));
+        let y = Tensor::<Ad, 1, Int>::from_inner(Tensor::from_primitive(ins[1].clone()));
+        let device = x.device();
+        CrossEntropyLossConfig::new()
+            .init(&device)
+            .forward(m.forward(x), y)
+    };
+    enum Traced<M> {
+        Two(crate::dp::TracedDp<M>),
+        One(crate::dp::TracedDpMesh<M>),
+    }
+    let (traced, first) = if ethernet {
+        let pair = [devices[0], devices[1]];
+        crate::dp::TracedDpMesh::capture(pair, replicas, &mut optims, LR, &inputs, loss)
+            .map(|(t, l)| (Traced::One(t), l))
+    } else {
+        crate::dp::TracedDp::capture(replicas, &mut optims, LR, &inputs, loss)
+            .map(|(t, l)| (Traced::Two(t), l))
+    }
+    .map_err(|e| format!("capturing the data-parallel transformer step: {e}"))?;
     run.losses.push(first[0]);
     run.times.push(t0.elapsed());
     let mut breakdown = crate::dp::DpBreakdown::default();
@@ -329,9 +341,11 @@ pub fn train_dp_traced(
             })
             .collect();
         let t = Instant::now();
-        let timing = traced
-            .step(batches)
-            .map_err(|e| format!("replaying data-parallel transformer step {step}: {e}"))?;
+        let timing = match &traced {
+            Traced::Two(t) => t.step(batches),
+            Traced::One(t) => t.step(batches),
+        }
+        .map_err(|e| format!("replaying data-parallel transformer step {step}: {e}"))?;
         breakdown.add(&timing, t.elapsed());
         run.losses.push(timing.losses[0]);
         run.times.push(t.elapsed());

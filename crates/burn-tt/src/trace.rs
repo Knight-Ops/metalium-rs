@@ -38,9 +38,9 @@ pub struct Trace {
 
 /// Ends a capture that did not end normally (an op's panic in `f`), so the
 /// session is not left capturing.
-struct Capturing {
+pub(crate) struct Capturing {
     device: TtDevice,
-    open: bool,
+    pub(crate) open: bool,
     /// A training step's capture ([`TracedTrainingStep`]), counted in
     /// [`TRAINING`].
     training: bool,
@@ -64,7 +64,7 @@ pub(crate) fn capturing_training(device: TtDevice) -> bool {
 }
 
 impl Capturing {
-    fn new(device: TtDevice, training: bool) -> Self {
+    pub(crate) fn new(device: TtDevice, training: bool) -> Self {
         if training {
             TRAINING
                 .lock()
