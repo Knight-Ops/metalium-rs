@@ -1090,7 +1090,7 @@ pub struct Session<T: Transport> {
     /// Whatever keeps each unit's crash-cleanup write registered beyond the
     /// first (on silicon, one driver file descriptor per tile: the driver keeps
     /// one cleanup write per descriptor).
-    _cleanup: Vec<Box<dyn std::any::Any>>,
+    _cleanup: Vec<Box<dyn std::any::Any + Send>>,
 }
 
 /// One tile a session computes on.
@@ -2964,8 +2964,10 @@ impl<T: Transport> Session<T> {
         mut register_cleanup: impl FnMut(
             &mut T,
             NocCoord<Noc0>,
-        )
-            -> Result<Option<Box<dyn std::any::Any>>, TransportError>,
+        ) -> Result<
+            Option<Box<dyn std::any::Any + Send>>,
+            TransportError,
+        >,
     ) -> Result<Self, SessionError> {
         refuse_retired_settings(|variable| std::env::var(variable).ok())?;
         let grid = tensix_grid(&mut dev)?;

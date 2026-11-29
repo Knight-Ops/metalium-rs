@@ -20,7 +20,7 @@
 // `c` names a card: it indexes the mesh and each card's tensors alike.
 #![allow(clippy::needless_range_loop)]
 
-use tt_device::Device;
+use tt_device::{Device, Transport};
 use tt_isa::eth::Ethernet;
 use tt_kernels::link::Link;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
@@ -663,6 +663,27 @@ fn an_exchange_between_unbatched_sessions_issues_both_halves_first() {
         for c in 0..2 {
             let back = mesh.card(c).download(&got[c]).unwrap();
             assert_eq!(bits(&back), bits(&x[1 - c]), "card {c}");
+        }
+    });
+}
+
+/// `Mesh::each_card`: both cards' work, results in card order (on ttsim one
+/// after the other: the library is not reentrant; on silicon two threads, as
+/// `Mesh::replay` issues both cards' replays). Each card's session answers for
+/// its own device, and a replay issued this way runs on both (the replay
+/// tests above go through it).
+#[test]
+fn each_card_runs_on_both_cards_in_card_order() {
+    with_mesh(|mesh| {
+        let got = mesh.each_card(|c, s| (c, s.tile(), s.device().transport().is_simulated()));
+        assert_eq!(got[0].0, 0);
+        assert_eq!(got[1].0, 1);
+        assert!(got[0].2 && got[1].2);
+        let x = [fractions(95, 64), fractions(96, 64)];
+        let ups = mesh.each_card(|c, s| s.upload(&x[c], 1, 64).unwrap());
+        for c in 0..2 {
+            let back = mesh.card(c).download(&ups[c]).unwrap();
+            assert_eq!(bits(&back), bits(&x[c]), "card {c}");
         }
     });
 }
