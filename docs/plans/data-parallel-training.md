@@ -289,10 +289,11 @@ flock <lock> nice -n 19 cargo test -p tt-tests --test step292_dp_traced
 cargo test -p tt-mnist --test dp_flex
 cargo test -p tt-tests --features silicon --test step290_dp_all_reduce --test step291_dp_mnist \
   --test step292_dp_traced --no-run
-# silicon (owner-approved card time, both cards):
-cargo xtask silicon --release --device all --filter step290_dp_all_reduce
-cargo xtask silicon --release --device all --filter step292_dp_traced
-cargo xtask silicon --release --device all --filter step291_dp_mnist
+# silicon (owner-approved card time). The gates open cards 0 and 1 themselves (`with_devices`), as
+# the mesh gates do, so `--device 0` runs each once; `--device all` would run each twice.
+cargo xtask silicon --release --device 0 --filter step290_dp_all_reduce
+cargo xtask silicon --release --device 0 --filter step292_dp_traced
+cargo xtask silicon --release --device 0 --filter step291_dp_mnist
 cargo run --release -p tt-mnist -- --data-parallel 0,1 --steps 300 --host
 cargo run --release -p tt-mnist -- --data-parallel 0,1 --steps 300 --eager
 cargo run --release -p tt-mnist -- --card 0 --steps 300          # one card, the baseline

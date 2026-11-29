@@ -113,6 +113,20 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Opts, String> {
 /// Gates that need longer than the default limit, by `binary::test`, with the least time each
 /// is given unless `--timeout-secs` says otherwise: about 1.7x its last measured run.
 const LONG: &[(&str, u64)] = &[
+    // Data-parallel training on cards 0 and 1 (docs/plans/data-parallel-training.md): not yet run;
+    // generous until measured, so a slow first run is not killed holding both cards.
+    (
+        "step291_dp_mnist::the_mlp_trains_data_parallel_on_two_cards",
+        600,
+    ),
+    (
+        "step291_dp_mnist::the_traced_data_parallel_run_is_the_eager_one",
+        600,
+    ),
+    (
+        "step291_dp_mnist::the_transformer_trains_data_parallel_traced_as_eager",
+        600,
+    ),
     // 2,138 s on card 0, 1,472 of it burn-flex's 8,192-position reference (`1792941361`).
     (
         "step188_smollm2_1_7b::the_native_context_agrees_with_flex",

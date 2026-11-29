@@ -3,8 +3,8 @@
 //! `burn_tt::distributed::all_reduce` (host-staged), through `tt_mnist::dp`
 //! (`docs/plans/data-parallel-training.md`, Phase 2).
 //!
-//! A model workload: silicon only, both cards (`cargo xtask silicon --release --device all
-//! --filter step291_dp_mnist`), never on the simulator (`docs/learnings/test-tiers.md`).
+//! A model workload: silicon only, both cards, which the gate opens itself (`cargo xtask silicon
+//! --release --device 0 --filter step291_dp_mnist`), never on the simulator (`docs/learnings/test-tiers.md`).
 //!
 //! What is claimed:
 //!
@@ -369,7 +369,7 @@ fn mean(v: &[f32]) -> f32 {
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),
-    ignore = "model workload on two cards, silicon tier: cargo xtask silicon --release --device all --filter step291_dp_mnist"
+    ignore = "model workload on two cards, silicon tier: cargo xtask silicon --release --device 0 --filter step291_dp_mnist"
 )]
 fn the_mlp_trains_data_parallel_on_two_cards() {
     let split = mnist::load(true);
@@ -571,7 +571,7 @@ fn train_dp_traced(split: &Split, init: &Init, devices: &[TtDevice]) -> (Vec<f32
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),
-    ignore = "model workload on two cards, silicon tier: cargo xtask silicon --release --device all --filter step291_dp_mnist"
+    ignore = "model workload on two cards, silicon tier: cargo xtask silicon --release --device 0 --filter step291_dp_mnist"
 )]
 fn the_traced_data_parallel_run_is_the_eager_one() {
     let split = mnist::load(true);
@@ -605,7 +605,7 @@ fn the_traced_data_parallel_run_is_the_eager_one() {
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),
-    ignore = "model workload on two cards, silicon tier: cargo xtask silicon --release --device all --filter step291_dp_mnist"
+    ignore = "model workload on two cards, silicon tier: cargo xtask silicon --release --device 0 --filter step291_dp_mnist"
 )]
 fn the_transformer_trains_data_parallel_traced_as_eager() {
     use tt_mnist::transformer as tf;
