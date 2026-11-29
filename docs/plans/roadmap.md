@@ -250,7 +250,8 @@ The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -
 - [ ] **Mixed-precision leftovers:** BFP under autodiff; half formats against a per-matmul reference.
 
 ### W9. Firmware and dispatch
-- [x] **Decide the shipped read mode:** safe, or `fast-reads` + `encoded-guard`, measured on the parity workload. **Safe stays** (2026-11-27, D2 ABBA on the 1.7B at batch 1 and 32 and Qwen3.5-4B: `fast-reads` at most -1.4%, the 1.7B's batch-1 step +0.3%; [log](../learnings/performance-log.md#d2-the-shipped-read-mode-safe-against-fast-reads-against-the-guard-2026-11-27-card-0)). Open: Fast-mode P4 (sealed static read records) and P5 (`fast-writes`, sealed `WRITE_RUN`/`SCATTER`).
+- [x] **Decide the shipped read mode:** safe, or `fast-reads` + `encoded-guard`, measured on the parity workload. **Safe stays** (2026-11-27, D2 ABBA on the 1.7B at batch 1 and 32 and Qwen3.5-4B: `fast-reads` at most -1.4%, the 1.7B's batch-1 step +0.3%; [log](../learnings/performance-log.md#d2-the-shipped-read-mode-safe-against-fast-reads-against-the-guard-2026-11-27-card-0)). **`fast-reads` deleted 2026-11-28** (owner), with `encoded-guard`, `dm::encoded` and the fast-mode P4 (sealed static read records) and P5 (`fast-writes`); the safe image byte-identical before and after ([failed-approaches](../learnings/failed-approaches.md)).
+- [ ] **Reclaim B's mailbox bytes the encoded reads left** (`dm::RESERVED_ENDPOINTS`, 512 bytes, and the word at `MAILBOX_BASE + 0xF0`): kept as holes on deletion so no fixed region moved.
 - [ ] **When W2/W3 need B code past its room:** load cold op families as validated L1 code through T1's `.ttinsn` path, not another diet.
 - [ ] **The replay's start** (~170 us: catch-up and `CALL` are two enqueues). Re-measure; a firmware change if it stands.
 - [ ] **Host restore residue:** 2.2 / 5.5 ms a generation (~55 us a unit restore).
@@ -312,16 +313,24 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
 - [x] ~~**D0, batch-1 decode re-metered at BFP8**~~ (2026-11-26): the products read 402 GB/s in their spans, read-bound
   and at their ideal deal; the step's gap is 2.7 ms of small ops and 1.67 ms of barriers, D3's and G2's
   ([log](../learnings/performance-log.md#review-d0-batch-1-decode-at-bfp8-what-binds-now-2026-11-26-card-0)).
-- [ ] **D1, streamed `K` and prefetch for a multi-row `A`** (W3's deferred lever, up to ~2.4 ms of the batch-32 step).
+- [x] **D1, streamed `K` and prefetch for a multi-row `A`** (W3's deferred lever, up to ~2.4 ms of the batch-32 step).
   2026-11-28: one-tile-row blocks in the measured choice, batch 32 19.01 -> 17.28 ms (-9.1%), batch 8 -10.5%, bit for
   bit ([log](../learnings/performance-log.md#d1-one-tile-row-products-in-streamed-blocks-2026-11-28-card-0)); batch 1
-  +0.4% (inside 0.5%). Landed. Left open: prefetch of a block's first `B` chunks, a second step, unbounded.
-- [x] **D2, the shipped read mode** (W9), judged on the 1.7B and on Qwen3.5-4B: safe stays (2026-11-27); encoded gather records a bound before any build.
-- [ ] **D3, the per-op floor's control split, and edge credits at batch 32 and on Qwen3.5-4B** (W9 F16; H4's revisit).
+  +0.4% (inside 0.5%). Landed. Prefetch of a block's first `B` chunks moved to the backlog (below).
+- [x] **D2, the shipped read mode** (W9), judged on the 1.7B and on Qwen3.5-4B: safe stays (2026-11-27); `fast-reads` deleted 2026-11-28 (owner), and with it the encoded-gather-records bound.
+- [x] **D3, the per-op floor's control split, and edge credits at batch 32 and on Qwen3.5-4B** (W9 F16; H4's revisit).
   2026-11-27: split. The mover's control is 5% of a step over five phases, none a 3% lever (F1, F2 backlog; F3, the
   writer's drain, needs a bound); barriers are 17-21% at batch 1 and on Qwen, 7.6% at batch 32. 2026-11-28: edge
-  credits at fan 8 lost (batch 32 +10%, Qwen decode +0.5%; Qwen prefill -3.3%), deleted. Left open: F3's bound.
-- [ ] **G0, the L2 graph from the plan capture** (off-roadmap scaffolding for W2's L2 boxes; performance-neutral).
+  credits at fan 8 lost (batch 32 +10%, Qwen decode +0.5%; Qwen prefill -3.3%), deleted. 2026-11-28: F3 bounded
+  under 3% of every decode step (0.8-2.2% upper bound; Qwen's 16-token prefill chunk 4.7-5.3%), killed for decode
+  ([log](../learnings/performance-log.md#f3-the-writers-drain-bounded-2026-11-28-card-0)). **Phase D is closed.**
+- [ ] *Backlog:* prefetch of a streamed block's first `B` chunks (D1's second step). Its ceiling is what D1's bound
+  left: 2.28 - 1.72 = ~0.56 ms, ~3.3% of the 17.2 ms batch-32 step, of which prefetch hides only the first chunks'
+  latency. Retry when a batch-32 profile shows block-start waits over 3% of the step.
+- [x] **G0, the L2 graph from the plan capture** (off-roadmap scaffolding for W2's L2 boxes; performance-neutral).
+  2026-11-28: `tt_kernels::graph`, every captured op's description mandatory, checked op by op against the residency
+  graph (`step283_l2_graph`, ttsim and card 0 `1795889299`: the 1.7B's 226 captures and Qwen3.5-4B's 481; all 86 capturing ttsim test files under `TT_PROBE_L2_GRAPH=1`);
+  decisions keyed by op and tile op, held to the plan pass's layout hash. G1 and G2 decide over it.
 - [ ] **G1, multicast channels and L1-sharded activations between products** (W2's L2 boxes). 2026-11-26: a strip
   in one NC entry built (the multicast +50%, products +0-1%); rows off the gap and W2's (2) bounded out; the `A`
   senders' gathers bind (+9% / +17% without them). `[7,8,7]` multicast 80.7 / 86.1 TFLOPS, the best HiFi2 H1.
@@ -515,7 +524,7 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
 
 ## Developer loop and repository hygiene
 
-- [ ] **One target directory a feature set** (`CARGO_TARGET_DIR` per `--profile` / `fast-reads` / `encoded-guard` in `xtask/src/silicon.rs`): ~2 min rebuilds today.
+- [ ] **One target directory a feature set** (`CARGO_TARGET_DIR` per `--profile` / `--feature` in `xtask/src/silicon.rs`): ~2 min rebuilds today.
 - [ ] **Weights loaded once a session** (a 1.7B reload costs 60-90 s a run).
 - [ ] **One command a change:** pick and run the affected gates on card 0, ttsim spikes first.
 - [ ] **A single-card silicon filter must not open the other card:** two-chip tests (`with_mesh_device`) open cards `0..chips` whatever `--device` says ([tt-metal-parity.md](tt-metal-parity.md) §6, issue 12).

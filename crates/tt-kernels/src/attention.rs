@@ -1165,7 +1165,15 @@ pub fn attention_rows(
         Ok(jobs)
     })();
     match result {
-        Ok(jobs) => Ok(Work { out, jobs }),
+        Ok(jobs) => Ok(Work {
+            desc: crate::graph::OpDesc::new(
+                "attention_rows",
+                [q, k, v, mask],
+                [&out].into_iter().chain(twin),
+            ),
+            out,
+            jobs,
+        }),
         Err(e) => {
             alloc.free(&out.placement);
             Err(e)

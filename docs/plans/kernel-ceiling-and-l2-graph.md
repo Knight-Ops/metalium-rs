@@ -323,16 +323,17 @@ row, chosen by measurement beside today's `Blocks` / `KBlocks` and the pull, and
     Qwen's prefill, ~0 on Qwen's decode, +0.3% on the 1.7B's batch-1 step; the guard costs nothing measurable. **The
     default stays safe.** `fast-reads` stays an opt-in image (failed-approaches row "`fast-reads` as the shipped
     default"); whether to delete it is the owner's call, after the encoded-records bound below.
-- [ ] *Open, a bound before any build:* gather records as per-tile encoded reads (a gathered tile 181.6 cycles, an
+- [x] ~~*Open, a bound before any build:* gather records as per-tile encoded reads~~ (closed 2026-11-28: `fast-reads`
+  deleted by the owner, the bound not run; failed-approaches holds the retry condition) (a gathered tile 181.6 cycles, an
   encoded read 99), prefill only. A `profile` probe runs H1 and the 512-row `gate|up` with `A`'s gathers sent as
   eager per-tile encoded lists. Costs counted: an entry a tile (32 bytes a 2 KiB tile, list room), and a trace-scoped
   key in place of today's deliberate trace domain. Built only if it predicts 3% of a 1.7B prefill. Also a code read:
   whether `encoded::guard` covers every check the safe image's decode makes (the NoC0 port rule, SYS-1419,
   included); if it does, the guard image trusts the host no more than the safe one.
-- [ ] If B's record decoding is a material share of either step, P4 (sealed static records) becomes a box with its own
-  prediction.
+- [x] ~~If B's record decoding is a material share of either step, P4 (sealed static records) becomes a box with its own
+  prediction.~~ Closed with `fast-reads` (2026-11-28).
 - `fast-reads` and P4 cut B's read entries. The ~3.5 us of control in the per-op floor is D3's.
-- **Gates:** `step172_encoded_reads` and `step173_mover_differential` in both modes.
+- **Gates:** `step172_encoded_reads` and `step173_mover_differential` (one mode since 2026-11-28).
 
 ### D3. The per-op floor (roadmap W9, F16) and edge credits again (H4's revisit)
 - [x] The profile mode splits a traced op's control (2026-11-27, card 0, performance contract, safe image, Pipeline
@@ -373,7 +374,36 @@ row, chosen by measurement beside today's `Blocks` / `KBlocks` and the pull, and
     next op's barrier waits for the writes only where it reads them). *Ceiling:* the writer wait of ops whose next op
     on that unit reads none of their output. That needs a bound from `skew.tsv` and the residency graph before any
     prediction. The whole phase is 5.0% / 4.7% (batch 32: 1.13 ms of other ops, 5.9%, `1795795856`).
-    *Box:* [ ] the bound; built only if it is >= 3% of a step.
+    *Box:* [x] the bound (2026-11-28): **killed for decode**, under 3% on all three; not built.
+    - *The meter* (2026-11-28, the profile mode): the capture's barrier analysis says, per op and unit, whether
+      the next op touches (reads or overwrites, on any unit, its own too) none of what that unit wrote
+      (`barriers::Analysis::unread`, `OpRecord::writes_unread`, summed over the ops a run merges). `skew.tsv` gains
+      each unit's `writer_us` and `unread_ops` / `ops`; `summary.md`'s per-op floor gains F3's ceiling on unit 0
+      and on each op's last unit to arrive (the barrier's tail), as an upper bound (an op's whole writer wait where
+      any op merged into it leaves its writes alone) and pro rata.
+    - *Prediction, written before the runs:* a decode step is a chain (norm, `qkv`, rope, attention, `o`, add,
+      ...) whose one-row activations every unit of the next op reads whole, so almost every op's writes are read
+      by the next. The upper bound under 1% of the step at batch 1 and on Qwen3.5-4B decode, under 1.5% at
+      batch 32. *Kill:* under 3% on all three; F3 then goes to failed-approaches, bounded and not built.
+    - *Runs* (2026-11-28, card 0, performance contract, safe image, `TT_PROFILE_DETAIL=pipeline`, `cargo xtask
+      bench --profile`): `traced_generation_stream_ceiling` (`TT_GEN_PROMPTS=32`) `1795884839`,
+      `traced_batched_generation` (`TT_GEN_BATCH=32 TT_GEN_PROMPTS=32`) `1795885871`, `qwen35_traced_generation`
+      `1795887300`. Every covered op's footprint known. F3's ceiling, % of the covered span, upper bound / pro rata:
+
+      | trace | ops | unit 0 | last to arrive |
+      |---|--:|--:|--:|
+      | 1.7B batch 1, `Step(64)` | 273 | 0.8% / 0.6% | 1.1% / 0.9% |
+      | 1.7B batched run, `Step(64)` / `Step(128)` | 405 / 407 | 1.2% / 0.7%, 1.2% / 0.8% | 1.6% / 1.1%, 1.5% / 1.0% |
+      | Qwen3.5-4B decode, `Step(64)` / `Step(512)` | 1,082 / 1,080 | 1.9% / 0.9% | 2.2% / 1.1% |
+      | 1.7B prefill, `Chunk { c: 64 }` | 64 | 2.6% / 1.9% | 3.4% / 2.6% |
+      | Qwen3.5-4B prefill, `Chunk { c: 16, len: 512 }` | 1,080 | 4.7% / 3.5% | 5.3% / 2.9% |
+
+    - **Verdict: killed for decode.** The prediction held at batch 1 and in direction elsewhere (batch 32 and Qwen
+      decode over the predicted 1.5% / 1% as an upper bound, under it pro rata). Only 9-27% of decode ops
+      precede a next op that leaves any of their writes alone. Qwen's 16-token prefill chunk clears 3% as an upper bound:
+      the same thousands of tiny per-token products a chunk where edge credits won 3.3% (D3b). Its retry condition
+      is the chunked WY prefill's, which removes most of those products (failed-approaches row "F3").
+      [log](../learnings/performance-log.md#f3-the-writers-drain-bounded-2026-11-28-card-0)
 - [x] `TT_EDGE_CREDITS` (`barriers::credit`) at batch 32 and on Qwen3.5-4B decode (945 non-product ops, 22.3 ms), a new
   hypothesis with its prediction. If it loses, the knob goes.
   - *Count first* (`TT_EDGE_CREDITS_COUNT=1,2,4,8`: `barriers::lowered_at`, the choice alone, the capture unchanged;
@@ -424,13 +454,28 @@ row, chosen by measurement beside today's `Blocks` / `KBlocks` and the pull, and
 G0 can start after K0; G1 waits for K1 and K2.
 
 ### G0. The L2 graph from the plan capture (off-roadmap scaffolding for W2's L2 boxes; performance-neutral)
-- [ ] `tt_kernels::graph`: nodes are op indices with their `TileOp` description (domain, maps, edge formats, deal);
-  edges from tensor identity by allocation serial. Built from an enriched `OpRecord` during burn-tt's plan pass
-  (`burn_tt::trace`'s two-pass capture).
-- [ ] Decisions applied in the planned capture at `TileOp::jobs_from`, keyed by op index and checked by the op's
-  layout hash. Not patches to words: the capture is also the first run, and blocks are measured live.
-- **Gates:** the graph from a 1.7B decode capture agrees with `residency::Graph::from_capture` (the oracle); the job
-  goldens (`tile_op::golden`) unchanged word for word.
+- [x] `tt_kernels::graph` (2026-11-28): nodes are op indices with their `graph::OpDesc` (a name, every tensor the op
+  reads and writes, and the `TileDesc` of each tile op it was built from: domain, maps, edge formats, deal); edges
+  from tensor identity by allocation serial (`TensorId`, a placement's serial, shared by its views; the capture's
+  allocation log numbers its own tensors). Every op's record carries its description, **mandatory**: `Work::desc`
+  and `Session::submit_jobs(jobs, desc, ..)` take one, so an op without one does not compile. Opaque ops (not yet
+  TileOps) declare their tensors at the builder; one updated in place is in both lists; persistent buffers (caches,
+  tables, scratch, partials) are declared too. A tile op that combines its partials through its results in GDDR
+  reads them back (`TileDesc::reloads_results`). Built as every unplanned capture ends where wanted: a plan pass's
+  kept (`Session::last_graph`), `graph::probe` for gates, `TT_PROBE_L2_GRAPH=1` to check a whole suite's captures.
+- [x] Decisions (`graph::Decisions`), keyed by (op index, tile op within it) and held to the tile op's
+  `TileDesc::layout_hash` from the plan pass, travel with the plan (`residency::Applied::decisions`) and are looked
+  up as a planned capture lowers each tile op (`TileOp::jobs_described`, which `jobs_from` goes through); a moved
+  layout refuses the planned capture (`TraceError::Planned`), as a refused plan does today. G0 makes none: the first
+  kind comes with G1. Not patches to words: the capture is also the first run, and blocks are measured live.
+- **Gates:** `step283_l2_graph`: on ttsim an element-wise chain over reused slots (its edges the dataflow) and a
+  decoder layer's op families agree with the oracle, a plan pass keeps its graph, and the negative controls (a read
+  or a write dropped) disagree naming the op; on silicon every capture of the 1.7B's traced generator (performance
+  contract; 226 captures, 4,807 ops) and of Qwen3.5-4B's first four layers (481 captures, 5,598 ops) agrees (card 0,
+  `1795889299`, with `step172`, `step173` and `step12_mnist`'s single-card gates). The oracle is the residency graph with each list read
+  ahead charged to its own op (`residency::Graph::from_capture_by_owner`), as the profile mode counts it: positional,
+  a moved `PREFETCH` list's weights are the holder's. Under `TT_PROBE_L2_GRAPH=1` all 86 ttsim test files that
+  capture pass. The job goldens (`tile_op::golden`) pass unchanged, word for word.
 
 ### G1. Pass B: multicast channels and L1-sharded activations between products (roadmap W2's L2 boxes)
 - [x] **Step 0, today's single-sender multicast at deep-`kq` blocks** (2026-11-26,

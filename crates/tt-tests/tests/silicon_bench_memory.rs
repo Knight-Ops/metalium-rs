@@ -1290,7 +1290,7 @@ fn agg_run(d: &mut Dev<'_>, f: &mut Fleet, n: usize, mix: Mix, shape: Shape) -> 
                         let (src, event) = ev::split(e.token);
                         src == ev::MOVER
                             && event == ev::ENTRY_END
-                            && matches!(ev::detail(e.token), op::READ | op::READ_ENCODED)
+                            && ev::detail(e.token) == op::READ
                     })
                     .map(|e| (e.cycles as i64 - f.offset[i], shape.len as u64)),
             );
@@ -1830,8 +1830,7 @@ fn adj_check(d: &mut Dev<'_>, f: &mut Fleet, shape: Shape) {
 ///
 /// `ADJ_FORMATS=bf16,ff1` picks formats, `ADJ_ENTRY=page|stream` one entry
 /// shape (default both), `ADJ_CAPS=8,32,0` the in-flight caps (0 is the
-/// mover's maximum, 128). Run the default build and `--feature fast-reads`:
-/// one safe-mode tile reads 16 KiB packets at ~58 GB/s, under the 61 GB/s a
+/// mover's maximum, 128). One tile reads 16 KiB packets at ~58 GB/s, under the 61 GB/s a
 /// bank must supply.
 #[test]
 #[ignore = "benchmark"]

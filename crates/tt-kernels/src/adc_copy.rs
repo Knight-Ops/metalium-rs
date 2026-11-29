@@ -269,7 +269,8 @@ pub(crate) fn build(
             ]
         })
         .collect();
-    Ok(Work { out, jobs })
+    let desc = crate::graph::OpDesc::new("adc rectangle", [source], [&out]);
+    Ok(Work { out, jobs, desc })
 }
 
 #[cfg(test)]
@@ -527,7 +528,8 @@ pub(crate) fn build_planes(
             },
         ]);
     }
-    Ok(Work { out, jobs })
+    let desc = crate::graph::OpDesc::new("adc planes", [source], [&out]);
+    Ok(Work { out, jobs, desc })
 }
 
 #[cfg(test)]

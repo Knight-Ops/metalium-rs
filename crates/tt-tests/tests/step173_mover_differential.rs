@@ -1,21 +1,19 @@
-//! Differential gate for B's read modes: a list of reads lands exactly what a host `memcpy`
-//! from a mirror of the DRAM says, in the default (safe) build, and in a `fast-reads` build with
-//! the host sending plain entries and with it sending host-encoded ones.
+//! Differential gate for B's reads: a list of reads lands exactly what a host `memcpy` from a
+//! mirror of the DRAM says. (Until 2026-11-28 it also ran host-encoded reads, the deleted
+//! `fast-reads` mode.)
 //!
-//! `step172` holds the encoded entry's own properties (what is refused, and by whom). This holds
-//! the property that matters to everything above it: whichever way a read travels, the bytes in L1
-//! are the bytes of the oracle. Seeded random lists of reads of mixed sizes (one request, and
-//! several), on every channel and port, with `WAIT`s between, into disjoint destinations; the
-//! window is poisoned before every list and compared whole afterwards.
+//! This holds the property that matters to everything above the mover: the bytes in L1 are the
+//! bytes of the oracle. Seeded random lists of reads of mixed sizes (one request, and several), on
+//! every channel and port, with `WAIT`s between, into disjoint destinations; the window is poisoned
+//! before every list and compared whole afterwards.
 //!
-//! **Negative control** (fast builds): an encoded entry whose destination is moved by 64 bytes, its
-//! checksum made good, is another valid read: nothing on the host (`validate`) or the card (checksum,
-//! guard) can call it wrong, because only the oracle knows where it was meant to land. It lands the
-//! bytes 64 late, and the comparison used above must report that as a mismatch, or it would not
-//! catch a mover that reads or writes the wrong place.
+//! **Negative control:** a read whose destination is moved by 64 bytes is another valid read:
+//! nothing on the host or the card can call it wrong, because only the oracle knows where it was
+//! meant to land. It lands the bytes 64 late, and the comparison used above must report that as a
+//! mismatch, or it would not catch a mover that reads or writes the wrong place.
 //!
-//! `cargo test -p tt-tests --test step173_mover_differential`, and with `--features
-//! tt-tests/fast-reads` and `tt-tests/encoded-guard`; on silicon through `cargo xtask silicon`.
+//! `cargo test -p tt-tests --test step173_mover_differential`; on silicon through `cargo xtask
+//! silicon`.
 
 use tt_device::tlb::WindowKind;
 use tt_device::Window;
@@ -143,37 +141,26 @@ fn every_way_a_read_travels_lands_the_oracles_bytes() {
         let w4 = d.alloc_window(WindowKind::FourGib).unwrap();
         let mirror = fill_dram(d, &w, &w4);
         let mut m = start(d, &w);
-        // The modes this build has: a safe one has only plain entries.
-        let modes: &[bool] = if m.fast_reads() {
-            &[false, true]
-        } else {
-            &[false]
-        };
         let mut reads = 0;
-        for &encode in modes {
-            m.set_encode_reads(encode).unwrap();
-            let mut r = Rng(0x173);
-            for i in 0..LISTS {
-                let (list, want) = random_list(&mut r, &mirror);
-                let got = run(d, &w, &mut m, &list);
-                assert!(
-                    first_difference(&got, &want).is_none(),
-                    "list {i}, encoded reads {encode}: first difference at byte {:?}",
-                    first_difference(&got, &want)
-                );
-                reads += list.iter().filter(|e| e[0] == op::READ).count();
-            }
+        let mut r = Rng(0x173);
+        for i in 0..LISTS {
+            let (list, want) = random_list(&mut r, &mirror);
+            let got = run(d, &w, &mut m, &list);
+            assert!(
+                first_difference(&got, &want).is_none(),
+                "list {i}: first difference at byte {:?}",
+                first_difference(&got, &want)
+            );
+            reads += list.iter().filter(|e| e[0] == op::READ).count();
         }
-        assert!(reads > 200 * modes.len(), "{reads} reads");
+        assert!(reads > 200, "{reads} reads");
         m.stop(d, &w).unwrap();
     });
 }
 
 /// The comparison has teeth: see the module docs.
-#[cfg(feature = "fast-reads")]
 #[test]
 fn a_consistent_but_wrong_entry_is_a_mismatch() {
-    use tt_isa::dm::encoded;
     in_device(|d| {
         let w = d.alloc_window(WindowKind::TwoMib).unwrap();
         let w4 = d.alloc_window(WindowKind::FourGib).unwrap();
@@ -186,20 +173,16 @@ fn a_consistent_but_wrong_entry_is_a_mismatch() {
             v[..4096].copy_from_slice(&mirror[3][0x1000..0x2000]);
             v
         };
-        // The control: the entry as the host makes it lands the oracle's bytes.
+        // The control: the entry as meant lands the oracle's bytes.
         assert!(first_difference(&run(d, &w, &mut m, &[plain]), &want).is_none());
-        let good = encoded::encode(m.encode_context(), plain).unwrap().unwrap();
-        // The same, destination moved by 64 bytes, checksum made good. It is another valid read
-        // (a congruent destination inside L1), so neither `validate` nor the guard can call it
-        // wrong: only the oracle knows where it was meant to land. The queue's trusting entry
-        // point takes it, and the card runs it.
-        let mut wrong = good;
-        wrong[3] += 64;
-        wrong[encoded::CHECK_WORD] =
-            encoded::check_with(&wrong, m.encode_context().seed(op::READ_ENCODED));
+        // The same, destination moved by 64 bytes. It is another valid read (an aligned
+        // destination inside L1), so the host's check passes it and the card runs it: only the
+        // oracle knows where it was meant to land.
+        let mut wrong = plain;
+        wrong[4] += 64;
         d.l1_write(&w, t, L1_AT as u64, &vec![POISON; WINDOW])
             .unwrap();
-        let n = m.enqueue_checked(d, &w, &[wrong]).unwrap();
+        let n = m.enqueue(d, &w, &[wrong]).unwrap();
         m.wait_for(d, &w, n).unwrap();
         let mut back = vec![0u8; WINDOW];
         d.l1_read(&w, t, L1_AT as u64, &mut back).unwrap();

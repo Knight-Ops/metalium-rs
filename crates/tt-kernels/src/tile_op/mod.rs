@@ -41,6 +41,14 @@ pub(crate) use matmul::matmul;
 pub use reduce::reduce;
 pub use sfpu::{cast, eltwise, eltwise_as};
 
+/// Apply a decision of the L2 graph's passes ([`crate::graph::Decision`]). G0 has none to apply.
+fn apply(d: crate::graph::Decision) {
+    match d {
+        #[cfg(test)]
+        crate::graph::Decision::Mark => {}
+    }
+}
+
 #[cfg(test)]
 mod golden;
 
@@ -328,6 +336,11 @@ pub struct TileOp {
     /// GDDR, the others copy it from a holder's L1 ([`distribute::Shared`], [`reuse`]). `None`:
     /// each unit reads its own.
     pub share: Option<Share>,
+    /// The tensors its operands are blocks of, and what it writes besides its result (a packed
+    /// twin): what the L2 graph's node names ([`crate::graph::OpDesc`]). The result is added
+    /// where it is placed ([`TileOp::build`]); a product's are its caller's to declare.
+    pub reads: Vec<crate::graph::TensorId>,
+    pub writes: Vec<crate::graph::TensorId>,
 }
 
 /// How an op's units share their reads ([`TileOp::share`]).
@@ -433,13 +446,39 @@ impl TileOp {
         if let Some(first) = self.results.first_mut() {
             first.layout = Layout::Tiles(out.tensor_ref());
         }
-        let built = self.jobs(units, overlap);
+        let built = self.jobs_described(units, overlap, 0);
         match built {
-            Ok(jobs) => Ok(Work { out, jobs }),
+            Ok((jobs, tile)) => {
+                let mut writes = self.writes.clone();
+                writes.push(crate::graph::TensorId::of_tensor(&out));
+                let desc = crate::graph::OpDesc {
+                    name: "tile op",
+                    reads: self.reads.clone(),
+                    writes,
+                    tiles: Vec::new(),
+                }
+                .with_tile(tile);
+                Ok(Work { out, jobs, desc })
+            }
             Err(e) => {
                 alloc.free(&out.placement);
                 Err(e)
             }
+        }
+    }
+
+    /// The op as the L2 graph describes it, dealt as `deal` ([`crate::graph::TileDesc`]).
+    pub fn describe(&self, deal: &distribute::Deal) -> crate::graph::TileDesc {
+        let edge = |a: &Access| crate::graph::EdgeDesc {
+            map: a.map,
+            format: a.format(),
+            live_rows: a.live_rows,
+        };
+        crate::graph::TileDesc {
+            domain: self.domain.clone(),
+            operands: self.operands.iter().map(edge).collect(),
+            results: self.results.iter().map(edge).collect(),
+            deal: deal.clone(),
         }
     }
 
@@ -450,6 +489,27 @@ impl TileOp {
         self.jobs_from(units, overlap, 0)
     }
 
+    /// [`TileOp::jobs_from`], and the op as it was dealt ([`TileOp::describe`]).
+    pub fn jobs_described(
+        &self,
+        units: usize,
+        overlap: Overlap,
+        first: usize,
+    ) -> Result<(Vec<crate::tensor::Job>, crate::graph::TileDesc)> {
+        self.check()?;
+        let deal = distribute::deal(self, units, overlap)?;
+        let tile = self.describe(&deal);
+        // In a planned capture, what the L2 graph's passes decided for this tile op, held to its
+        // layout in the plan pass (`crate::graph::Decisions`): a moved layout refuses the capture.
+        let decided = crate::graph::decision_for(tile.layout_hash())
+            .map_err(|e| TensorError::Trace(crate::trace::TraceError::Planned(e.to_string())))?;
+        if let Some(d) = decided {
+            apply(d);
+        }
+        let jobs = self.lower_dealt(&deal, units, first)?;
+        Ok((jobs, tile))
+    }
+
     /// [`TileOp::jobs`], the first job the `first`-th of its work: job `j` runs on unit
     /// `j % units`, so a unit's runs and halves continue from the jobs before.
     pub fn jobs_from(
@@ -458,10 +518,19 @@ impl TileOp {
         overlap: Overlap,
         first: usize,
     ) -> Result<Vec<crate::tensor::Job>> {
-        self.check()?;
-        let deal = distribute::deal(self, units, overlap)?;
-        let depth = channels::check(self, &deal)?;
-        let mut jobs = lower::jobs(self, &deal, units, first)?;
+        self.jobs_described(units, overlap, first)
+            .map(|(jobs, _)| jobs)
+    }
+
+    /// Lower the op as `deal` dealt it.
+    fn lower_dealt(
+        &self,
+        deal: &distribute::Deal,
+        units: usize,
+        first: usize,
+    ) -> Result<Vec<crate::tensor::Job>> {
+        let depth = channels::check(self, deal)?;
+        let mut jobs = lower::jobs(self, deal, units, first)?;
         if let (Some(shared), Some(share)) = (&deal.shared, &self.share) {
             match share.multicast {
                 Some(_) => multicast::push(&mut jobs, units, first, shared, &share.tiles)?,

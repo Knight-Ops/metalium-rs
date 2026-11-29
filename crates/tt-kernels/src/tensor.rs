@@ -289,6 +289,27 @@ impl Placement {
         self.serial == other.serial
     }
 
+    /// The allocation's serial, shared by its views ([`crate::graph::TensorId`]).
+    pub(crate) fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// A placement known only by its serial, for the graph's unit tests.
+    #[cfg(test)]
+    pub(crate) fn with_serial(serial: u64) -> Placement {
+        Placement {
+            channels: Vec::new(),
+            base: Vec::new(),
+            slots: 0,
+            slot_bytes: 0,
+            tiles: 0,
+            first: 0,
+            by_column: None,
+            owned: true,
+            serial,
+        }
+    }
+
     /// The whole of a one-channel placement's slots ([`DramAlloc::alloc_on`]).
     pub(crate) fn region(&self) -> Option<DramRange> {
         match self.channels[..] {
@@ -1696,6 +1717,8 @@ pub type Job = Vec<Step>;
 pub struct Work {
     pub out: DramTensor,
     pub jobs: Vec<Job>,
+    /// What the op is, for the L2 graph ([`crate::graph`]): every op says.
+    pub desc: crate::graph::OpDesc,
 }
 
 /// `0..len` in contiguous runs: one per unit while there is an item for each,
@@ -2110,7 +2133,7 @@ pub fn probe_unnamed_slot(t: Option<&DramTensor>) {
 
 /// How a GDDR matmul reads `A` ([`matmul_dram_limited`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Reads {
+pub(crate) struct Reads<'a> {
     /// `A`'s last tile row is read as only its [`thin_rows`] (off, whole tiles: the output's
     /// padding rows are then what `A`'s held).
     pub thin: bool,
@@ -2122,7 +2145,9 @@ pub(crate) struct Reads {
     pub unpack_b: bool,
     /// `A` (one row) as [`pack_row`] laid it out, `[K / 32, 32]`: each block reads its
     /// `K / 1024` tiles instead of a thin read a `K` tile (`tile_op::matmul::Plan::packed_a`).
-    pub packed_a: Option<TensorRef>,
+    /// The tensor, not only its reference: the product reads it, and not `A`, from GDDR, which
+    /// its description says ([`crate::graph::OpDesc`]).
+    pub packed_a: Option<&'a DramTensor>,
     /// With `packed_a`, each output column's `K` in chunks the mover reads while the kernel
     /// computes the chunk before (`tile_op::matmul::Schedule::Stream`).
     pub stream_k: bool,
@@ -2405,7 +2430,8 @@ pub fn pack_row(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result<W
         })
         .collect();
     out.set_pad(Pad::Undefined);
-    Ok(Work { out, jobs })
+    let desc = crate::graph::OpDesc::new("pack_row", [t], [&out]);
+    Ok(Work { out, jobs, desc })
 }
 
 /// [`matmul_dram`] with `K` blocked to at most `max_k_tiles`, reading `A` as `reads` says.
@@ -2422,7 +2448,7 @@ pub(crate) fn matmul_dram_limited(
     allow_mop: bool,
     pipeline: bool,
     max_k_tiles: Option<std::num::NonZeroUsize>,
-    reads: Reads,
+    reads: Reads<'_>,
 ) -> Result<Work> {
     matmul_dram_prefetching(
         alloc,
@@ -2478,7 +2504,7 @@ pub(crate) fn matmul_dram_prefetching(
     allow_mop: bool,
     pipeline: bool,
     max_k_tiles: Option<std::num::NonZeroUsize>,
-    reads: Reads,
+    reads: Reads<'_>,
     prefetch: &[usize],
     spread: usize,
     busy: &[Option<u64>],
@@ -2659,7 +2685,12 @@ pub(crate) fn matmul_dram_prefetching_into(
                 reads.out,
             )?;
             op.share = crate::tile_op::reuse::share(reuse, tiles);
-            let work = op.build_into(alloc, units, Overlap::Off, into)?;
+            op.reads = vec![
+                crate::graph::TensorId::of_tensor(a),
+                crate::graph::TensorId::of_tensor(b),
+            ];
+            let mut work = op.build_into(alloc, units, Overlap::Off, into)?;
+            work.desc.name = "matmul";
             return Ok((work, None));
         }
     }
@@ -2722,7 +2753,7 @@ pub(crate) fn matmul_dram_prefetching_into(
         resident_a: reads.resident_a && staging == Staging::Slots,
         col_runs,
         unpack_b: reads.unpack_b && route.unpacks_transposed_b(),
-        packed_a: reads.packed_a,
+        packed_a: reads.packed_a.map(DramTensor::tensor_ref),
         // Only where `K` would be blocked: a whole `K` is one batch a column, and each chunk
         // batch's own reload, pack and retire (~3 us a chunk, profile `1792358552`) cost a unit
         // of several columns more than the compute they hide.
@@ -2758,12 +2789,25 @@ pub(crate) fn matmul_dram_prefetching_into(
         )
     } else {
         plan.push_jobs(&mut jobs, [ra, rb, rc], [a_transposed, b_transposed])
+            .map(|tile| vec![tile])
     };
-    if let Err(e) = pushed {
-        alloc.free(&c.placement);
-        return Err(e);
-    }
-    Ok((Work { out: c, jobs }, prefetching.then_some(spread)))
+    let tiles = match pushed {
+        Ok(tiles) => tiles,
+        Err(e) => {
+            alloc.free(&c.placement);
+            return Err(e);
+        }
+    };
+    // A packed `A` is read from its packed row, and `A` itself not at all
+    // (`record::GATHER_A_RESIDENT`).
+    let a_read = reads.packed_a.unwrap_or(a);
+    // Under `PROBE_SKIP_WEIGHTS` a product with a packed `A` gathers nothing: it reads no `B`.
+    let b_read = (reads.packed_a.is_none() || !probing_skip_weights()).then_some(b);
+    let desc = tiles.into_iter().fold(
+        crate::graph::OpDesc::new("matmul", std::iter::once(a_read).chain(b_read), [&c]),
+        crate::graph::OpDesc::with_tile,
+    );
+    Ok((Work { out: c, jobs, desc }, prefetching.then_some(spread)))
 }
 
 /// What the session measures of a one-tile-row product of several rows (W3 P1,
@@ -3169,7 +3213,7 @@ pub enum Routed {
 pub(crate) fn matmul_routed(
     alloc: &mut DramAlloc,
     a: &DramTensor,
-    packed: TensorRef,
+    packed: &DramTensor,
     b: &DramTensor,
     ids: &DramTensor,
     [row, k]: [usize; 2],
@@ -3286,17 +3330,25 @@ pub(crate) fn matmul_routed(
         route,
         fidelity,
         false,
-        Some(packed),
+        Some(packed.tensor_ref()),
         schedule,
         out,
     )?;
     let c = DramTensor::alloc_elem(alloc, 1, n, crate::tile_op::matmul::result_elem(out))?;
     op.results[0].layout = crate::tile_op::Layout::Tiles(c.tensor_ref());
     let jobs = op
-        .jobs_from(units, Overlap::Off, 0)
-        .and_then(|jobs| route_gathers(jobs, ids, [row, block, bound], mode, idx_slot));
+        .jobs_described(units, Overlap::Off, 0)
+        .and_then(|(jobs, tile)| {
+            let jobs = route_gathers(jobs, ids, [row, block, bound], mode, idx_slot)?;
+            Ok((jobs, tile))
+        });
     match jobs {
-        Ok(jobs) => Ok(Work { out: c, jobs }),
+        // `A` is read from its packed row, and itself not at all; each job reads its index tile.
+        Ok((jobs, tile)) => {
+            let desc =
+                crate::graph::OpDesc::new("routed matmul", [packed, b, ids], [&c]).with_tile(tile);
+            Ok(Work { out: c, jobs, desc })
+        }
         Err(e) => {
             alloc.free(&c.placement);
             Err(e)
@@ -4279,7 +4331,7 @@ pub(crate) fn matmul_dram_batched_limited(
         {
             let rows = if batch == 1 { m } else { batch * mt * 32 };
             let c = DramTensor::alloc(alloc, rows, n)?;
-            let mut jobs = Vec::new();
+            let (mut jobs, mut tiles) = (Vec::new(), Vec::new());
             for (i, (ra, rb, [ta, tb])) in refs.into_iter().enumerate() {
                 let mut rc = c.tensor_ref();
                 rc.first += (i * mt * nt) as u32;
@@ -4305,17 +4357,24 @@ pub(crate) fn matmul_dram_batched_limited(
                 )
                 .and_then(|mut op| {
                     op.results[0].layout = crate::tile_op::Layout::Tiles(rc);
-                    op.jobs(per_item, Overlap::Off)
+                    op.jobs_described(per_item, Overlap::Off, 0)
                 });
                 match built {
-                    Ok(j) => jobs.extend(j),
+                    Ok((j, tile)) => {
+                        jobs.extend(j);
+                        tiles.push(tile);
+                    }
                     Err(e) => {
                         alloc.free(&c.placement);
                         return Err(e);
                     }
                 }
             }
-            return Ok(Work { out: c, jobs });
+            let desc = tiles.into_iter().fold(
+                crate::graph::OpDesc::new("batched matmul", [a, b], [&c]),
+                crate::graph::OpDesc::with_tile,
+            );
+            return Ok(Work { out: c, jobs, desc });
         }
     }
     let plan = crate::tile_op::matmul::Plan {
@@ -4344,15 +4403,19 @@ pub(crate) fn matmul_dram_batched_limited(
     let rows = if batch == 1 { m } else { batch * mt * 32 };
     let c = DramTensor::alloc(alloc, rows, n)?;
     let mut jobs = Vec::new();
+    let mut desc = crate::graph::OpDesc::new("batched matmul", [a, b], [&c]);
     for (i, (ra, rb, t)) in refs.into_iter().enumerate() {
         let mut rc = c.tensor_ref();
         rc.first += (i * mt * nt) as u32;
-        if let Err(e) = plan.push_jobs(&mut jobs, [ra, rb, rc], t) {
-            alloc.free(&c.placement);
-            return Err(e);
+        match plan.push_jobs(&mut jobs, [ra, rb, rc], t) {
+            Ok(tile) => desc = desc.with_tile(tile),
+            Err(e) => {
+                alloc.free(&c.placement);
+                return Err(e);
+            }
         }
     }
-    Ok(Work { out: c, jobs })
+    Ok(Work { out: c, jobs, desc })
 }
 
 /// Held by a host test while it changes or depends on a process-wide switch
@@ -4914,7 +4977,8 @@ fn sfpu_divide(
         ]);
     }
     out.set_pad(Pad::Undefined);
-    Ok(Work { out, jobs })
+    let desc = crate::graph::OpDesc::new("integer divide", [a].into_iter().chain(b), [&out]);
+    Ok(Work { out, jobs, desc })
 }
 
 pub(crate) type SfpuPrograms = (
@@ -4946,6 +5010,7 @@ pub(crate) fn metadata(
     let (dst, constant) = (plan.addr(dst), plan.addr(constant));
     let out = DramTensor::alloc_elem(alloc, rows, cols, elem)?;
     let mut jobs = Vec::new();
+    let mut rereads = false;
     let ct = cols.div_ceil(32);
     for tile in 0..out.placement.tiles() {
         let mut positions = Vec::new();
@@ -5040,6 +5105,7 @@ pub(crate) fn metadata(
                 ]],
             });
         }
+        rereads |= batches.len() > 1;
         jobs.push(vec![Step::Transfer {
             what: "resident metadata",
             depth: 1,
@@ -5047,7 +5113,12 @@ pub(crate) fn metadata(
         }]);
     }
     out.set_pad(Pad::Zero);
-    Ok(Work { out, jobs })
+    let desc = match rereads {
+        // A tile of more than one batch reads back what the batch before wrote.
+        true => crate::graph::OpDesc::new("metadata", [&out], [&out]),
+        false => crate::graph::OpDesc::new("metadata", [], [&out]),
+    };
+    Ok(Work { out, jobs, desc })
 }
 
 #[cfg(test)]
@@ -5391,7 +5462,8 @@ pub fn sfpu_row_statistic(
             ]
         })
         .collect();
-    Ok(Work { out, jobs })
+    let desc = crate::graph::OpDesc::new("rms", [a], [&out]);
+    Ok(Work { out, jobs, desc })
 }
 
 /// [`sfpu_rms`] of one row of `cols` columns (whole tiles) from its packed layout (`packed`,
@@ -5454,7 +5526,8 @@ pub fn sfpu_rms_packed(
             entries: scatter.to_vec(),
         },
     ]];
-    Ok(Work { out, jobs })
+    let desc = crate::graph::OpDesc::new("rms_packed", [packed], [&out]);
+    Ok(Work { out, jobs, desc })
 }
 
 /// One semaphore initialisation for every kernel of `job`, where their plans agree on each
@@ -5899,7 +5972,12 @@ pub fn add_rms_divide(
         jobs.push(job);
         share_semaphore_init(jobs.last_mut().expect("just pushed"));
     }
-    Ok((Work { out, jobs }, sum))
+    let desc = crate::graph::OpDesc::new(
+        "add_rms_divide",
+        [a, b, pa, pb].into_iter().chain(gamma),
+        [&out, &sum].into_iter().chain(twins.into_iter().flatten()),
+    );
+    Ok((Work { out, jobs, desc }, sum))
 }
 
 /// `a / sqrt(mean(a a) + eps)` for a decode row `a` (`[1, K]`) whose packed row (`[K / 32, 32]`,
@@ -6163,7 +6241,12 @@ pub fn rms_divide(
         jobs.push(job);
         share_semaphore_init(jobs.last_mut().expect("just pushed"));
     }
-    Ok(Work { out, jobs })
+    let desc = crate::graph::OpDesc::new(
+        "rms_divide",
+        [packed, a].into_iter().chain(gamma),
+        [&out].into_iter().chain(twin),
+    );
+    Ok(Work { out, jobs, desc })
 }
 
 /// Rotary position embedding in the rotate-half layout, as one op: `x cos + rotate(x) sin` over
@@ -6350,7 +6433,8 @@ pub fn rope_blocks(
         share_semaphore_init(&mut job);
         jobs.push(job);
     }
-    Ok(Work { out, jobs })
+    let desc = crate::graph::OpDesc::new("rope", [x.tensor, cos.tensor, sin.tensor], [&out]);
+    Ok(Work { out, jobs, desc })
 }
 
 /// Most tiles of a row one partial of [`argmax_partials`] reads: its programs are a tile's each.
@@ -6448,7 +6532,8 @@ pub fn argmax_partials(alloc: &mut DramAlloc, a: &DramTensor, units: usize) -> R
             },
         ]);
     }
-    Ok(Work { out, jobs })
+    let desc = crate::graph::OpDesc::new("argmax_partials", [a], [&out]);
+    Ok(Work { out, jobs, desc })
 }
 
 /// Most partials one job of [`argmax_fold`] or [`argmax_choose`] reads: all of them sit in its L1
@@ -6552,7 +6637,11 @@ pub fn argmax_fold(alloc: &mut DramAlloc, partials: &DramTensor) -> Result<Work>
         .map(|(j, run)| argmax_combine_job(partials, run, &out, j, &finish))
         .collect::<Result<Vec<_>>>();
     match jobs {
-        Ok(jobs) => Ok(Work { out, jobs }),
+        Ok(jobs) => Ok(Work {
+            desc: crate::graph::OpDesc::new("argmax_fold", [partials], [&out]),
+            out,
+            jobs,
+        }),
         Err(e) => {
             alloc.free(&out.placement);
             Err(e)
@@ -6578,6 +6667,7 @@ pub fn argmax_choose(alloc: &mut DramAlloc, partials: &DramTensor) -> Result<Wor
     };
     match argmax_combine_job(partials, 0..pt, &out, 0, &finish) {
         Ok(job) => Ok(Work {
+            desc: crate::graph::OpDesc::new("argmax_choose", [partials], [&out]),
             out,
             jobs: vec![job],
         }),
@@ -6761,7 +6851,10 @@ pub fn top_k_ids(alloc: &mut DramAlloc, a: &DramTensor, k: usize) -> Result<Work
         })
         .collect::<Result<Vec<_>>>();
     match jobs {
-        Ok(jobs) => Ok(Work { out, jobs }),
+        Ok(jobs) => {
+            let desc = crate::graph::OpDesc::new("top-k ids", [a], [&out]);
+            Ok(Work { out, jobs, desc })
+        }
         Err(e) => {
             alloc.free(&out.placement);
             Err(e)
@@ -6807,7 +6900,10 @@ pub fn top_k_partials(
         })
         .collect::<Result<Vec<_>>>();
     match jobs {
-        Ok(jobs) => Ok(Work { out, jobs }),
+        Ok(jobs) => {
+            let desc = crate::graph::OpDesc::new("top-k partials", [a], [&out]);
+            Ok(Work { out, jobs, desc })
+        }
         Err(e) => {
             alloc.free(&out.placement);
             Err(e)
@@ -6850,7 +6946,10 @@ pub fn top_k_fold(alloc: &mut DramAlloc, partials: &DramTensor, k: usize) -> Res
         })
         .collect::<Result<Vec<_>>>();
     match jobs {
-        Ok(jobs) => Ok(Work { out, jobs }),
+        Ok(jobs) => {
+            let desc = crate::graph::OpDesc::new("top-k fold", [partials], [&out]);
+            Ok(Work { out, jobs, desc })
+        }
         Err(e) => {
             alloc.free(&out.placement);
             Err(e)
@@ -6885,7 +6984,10 @@ pub fn top_k_choose(alloc: &mut DramAlloc, partials: &DramTensor, k: usize) -> R
         })
         .collect::<Result<Vec<_>>>();
     match jobs {
-        Ok(jobs) => Ok(Work { out, jobs }),
+        Ok(jobs) => {
+            let desc = crate::graph::OpDesc::new("top-k choose", [partials], [&out]);
+            Ok(Work { out, jobs, desc })
+        }
         Err(e) => {
             alloc.free(&out.placement);
             Err(e)
@@ -6972,7 +7074,12 @@ pub fn sfpu_scan(
         }
         jobs.push(steps);
     }
-    Ok(Work { out, jobs })
+    let mut desc = crate::graph::OpDesc::new("scan", [a], [&out]);
+    if rt > 1 {
+        // Each tile row after the first reloads the row before it.
+        desc = desc.reading(&out);
+    }
+    Ok(Work { out, jobs, desc })
 }
 
 pub(crate) type ReducePrograms = (
@@ -7275,7 +7382,12 @@ pub fn sum_rows(
         }
         jobs.push(steps);
     }
-    Ok(Work { out, jobs })
+    let mut desc = crate::graph::OpDesc::new("sum_rows", [a], [&out]);
+    if rt > ROW_CHUNK {
+        // Each chunk after the first reloads the sums the last wrote.
+        desc = desc.reading(&out);
+    }
+    Ok(Work { out, jobs, desc })
 }
 
 /// Most output tiles one chunk of a long sum over rows may take: by the
@@ -7549,7 +7661,8 @@ pub fn copy(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result<Work>
             }]
         })
         .collect();
-    Ok(Work { out, jobs })
+    let desc = crate::graph::OpDesc::new("copy", [t], [&out]);
+    Ok(Work { out, jobs, desc })
 }
 
 /// Copy `src`, bit for bit, into an existing allocated tensor `dst`.
@@ -7596,9 +7709,11 @@ pub fn copy_into(src: &DramTensor, dst: &DramTensor, units: usize) -> Result<Wor
             }]
         })
         .collect();
+    // `dst` is written, never read: every tile of it whole.
     Ok(Work {
         out: dst.clone(),
         jobs,
+        desc: crate::graph::OpDesc::new("copy_into", [src], [dst]),
     })
 }
 
@@ -7716,7 +7831,8 @@ pub fn copy_blocks(
             }]);
         }
     }
-    Ok(Work { out, jobs })
+    let desc = crate::graph::OpDesc::new("copy_blocks", [t], [&out]);
+    Ok(Work { out, jobs, desc })
 }
 
 /// Repack logical elements on the card, preserving every bit. `sources`
@@ -7774,6 +7890,7 @@ pub fn repack_many(
     let out = DramTensor::alloc_elem(alloc, rows, cols, t.elem)?;
     let [rt, ct] = out.grid();
     let mut jobs = Vec::new();
+    let mut rereads = false;
     for i in 0..rt {
         for j in 0..ct {
             let mut tiles =
@@ -7788,6 +7905,7 @@ pub fn repack_many(
                 }
             }
             let range = out.tile(i, j);
+            // Read where a batch follows another: it reloads the tile the one before wrote.
             let read_prior = [
                 op::READ,
                 range.channel().index() as u32,
@@ -7856,6 +7974,7 @@ pub fn repack_many(
                     }
                     if reads.is_empty() && !batches.is_empty() {
                         reads.push(read_prior);
+                        rereads = true;
                     }
                     let slot = input + (reads.len() as u64) * TILE_SLOT;
                     // Only the 64-byte span of the slot that holds the part's words (a decode row's
@@ -7903,11 +8022,27 @@ pub fn repack_many(
             }]);
         }
     }
-    Ok(Work { out, jobs })
+    // The inputs a source names, each once.
+    let used: std::collections::BTreeSet<usize> = sources.iter().map(|&(i, _)| i).collect();
+    let mut desc = crate::graph::OpDesc::new("repack", used.into_iter().map(|i| inputs[i]), [&out]);
+    if rereads {
+        desc = desc.reading(&out);
+    }
+    Ok(Work { out, jobs, desc })
 }
 
 /// [`gather_rows`]'s source for a row it leaves as its slot held it (nothing read).
 pub const GATHER_HOLE: usize = usize::MAX;
+
+/// The `sources` a row gather's `rows` read from, each once (a [`GATHER_HOLE`] reads none).
+fn row_sources<'a>(sources: &[&'a DramTensor], rows: &[(usize, usize)]) -> Vec<&'a DramTensor> {
+    let used: std::collections::BTreeSet<usize> = rows
+        .iter()
+        .map(|&(k, _)| k)
+        .filter(|&k| k != GATHER_HOLE)
+        .collect();
+    used.into_iter().map(|k| sources[k]).collect()
+}
 
 /// The fewest rows a unit takes when [`gather_rows`] deals rows, not tiles: each unit in an op
 /// costs it a barrier arrival.
@@ -8024,7 +8159,8 @@ pub fn gather_rows(
                 }]
             })
             .collect();
-        return Ok(Work { out, jobs });
+        let desc = crate::graph::OpDesc::new("gather_rows", row_sources(sources, rows), [&out]);
+        return Ok(Work { out, jobs, desc });
     }
     // Output tiles go in batches of `PER_BATCH`: its 64 face-row reads a tile
     // must fit a packet's side, and two batches alternate halves of the
@@ -8086,7 +8222,8 @@ pub fn gather_rows(
             batches,
         }]);
     }
-    Ok(Work { out, jobs })
+    let desc = crate::graph::OpDesc::new("gather_rows", row_sources(sources, rows), [&out]);
+    Ok(Work { out, jobs, desc })
 }
 
 /// Rows of `src` written over rows of `dst` in place: `dst` row `d` becomes
@@ -9029,7 +9166,7 @@ mod tests {
                     thin: true,
                     resident_a: true,
                     unpack_b: false,
-                    packed_a: Some(p.tensor_ref()),
+                    packed_a: Some(&p),
                     stream_k: false,
                     stream_prefetch: false,
                     prefetch_units: [usize::MAX; 2],
@@ -9263,7 +9400,7 @@ mod tests {
                         thin: true,
                         resident_a: true,
                         unpack_b: false,
-                        packed_a: packed.then(|| p.tensor_ref()),
+                        packed_a: packed.then_some(&p),
                         stream_k: false,
                         stream_prefetch: false,
                         prefetch_units: [usize::MAX; 2],
@@ -9355,7 +9492,7 @@ mod tests {
                         thin: false,
                         resident_a: true,
                         unpack_b: false,
-                        packed_a: packed.then(|| p.tensor_ref()),
+                        packed_a: packed.then_some(&p),
                         stream_k: false,
                         stream_prefetch: false,
                         prefetch_units: [usize::MAX; 2],
@@ -9438,7 +9575,7 @@ mod tests {
                     thin: true,
                     resident_a: true,
                     unpack_b: false,
-                    packed_a: Some(p.tensor_ref()),
+                    packed_a: Some(&p),
                     stream_k: false,
                     stream_prefetch: false,
                     prefetch_units: [usize::MAX; 2],
@@ -9530,7 +9667,7 @@ mod tests {
                     thin: true,
                     resident_a: true,
                     unpack_b: false,
-                    packed_a: Some(p.tensor_ref()),
+                    packed_a: Some(&p),
                     stream_k: true,
                     stream_prefetch: false,
                     prefetch_units: [usize::MAX; 2],
@@ -9611,7 +9748,7 @@ mod tests {
                         thin: true,
                         resident_a: true,
                         unpack_b: false,
-                        packed_a: Some(p.tensor_ref()),
+                        packed_a: Some(&p),
                         stream_k: true,
                         stream_prefetch: on,
                         prefetch_units: [usize::MAX, 40],
@@ -9928,7 +10065,8 @@ mod reference {
                 ]);
             }
         }
-        Ok(Work { out: c, jobs })
+        let desc = crate::graph::OpDesc::new("matmul", [a, b], [&c]);
+        Ok(Work { out: c, jobs, desc })
     }
 }
 
@@ -9991,7 +10129,7 @@ mod overlap_tests {
 mod block_stream_tests {
     use super::*;
 
-    fn reads(mode: BlockStream) -> Reads {
+    fn reads(mode: BlockStream) -> Reads<'static> {
         Reads {
             thin: true,
             resident_a: true,

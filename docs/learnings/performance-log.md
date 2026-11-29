@@ -13,6 +13,8 @@ The chronology is the [Change log](#change-log).
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [F2: an Ethernet hop and a two-card exchange, device-driven](#f2-an-ethernet-hop-and-a-two-card-exchange-device-driven-2026-11-29-cards-0-and-1) | 2026-11-29 | E1 queue mode, no host a transfer: a hop 1.41 / 1.58 / 1.96 / 4.16 us at 4 / 8 / 16 / 64 KiB, an exchange round through Tensix credit words **2.46 / 2.63 / 3.00 / 5.20 us**: kill criterion 1 passed at the E1 level (15 us); 22 GB/s a byte (store and forward); the bench's start fixed (`1795962449`); lost additions and a hung E1 were E1 on base firmware's NoC #0 (H1, confirmed; on NoC #1 40 of 40 clean, exchange 2.66 / 5.41 us); the mesh's traced exchange 38.72 us at 64 KiB (`1795962825`) |
+| [A sync, a read a unit](#a-sync-a-read-a-unit-2026-11-29-card-0) | 2026-11-29 | a drained queue's poll one uncached read, not five: MNIST training 1.31-1.34 -> 1.14-1.15 ms a step (-13%), 784-128-10 1.11-1.12 -> 0.91-0.96 (-16%), the transformer flat, the 1.7B batch-1 decode 7.81-7.82 -> 7.54-7.58 ms (-3.2%) |
+| [F3: the writer's drain bounded](#f3-the-writers-drain-bounded-2026-11-28-card-0) | 2026-11-28 | which writes the next op leaves alone, per op and unit (the profile mode's new F3 ceiling): decode 0.8-2.2% of a step as an upper bound, 0.6-1.1% pro rata, on the 1.7B at batch 1 and 32 and Qwen3.5-4B; Qwen's 16-token prefill chunk 4.7-5.3% / 2.9-3.5%. Killed for decode, not built |
 | [B's read table read in place: the merge's 0.4 ms back](#bs-read-table-read-in-place-the-merges-04-ms-back-2026-11-28-card-1) | 2026-11-28 | the merged tree's +0.40 / +0.41 ms on Inkling 2 Mini bisected to main's `c8ec5e5` (a per-record copy of B's read table out of L1); the table kept in B's local data RAM and read in place: **85.2 / 91.6 ms** again, the gather's tile read 216.6 -> 213.6 cycles; card 1 |
 | [`SILU` on a decode row's rows](#silu-on-a-decode-rows-rows-2026-11-28-card-1) | 2026-11-28 | Qwen3.5-4B's lone `silu` row-limited after the golden's re-bless: -0.14 / -0.16 ms a decode step (-0.4%) |
 | [Inkling 2 Mini: broadcasts left to the kernels](#inkling-2-mini-broadcasts-left-to-the-kernels-2026-11-28-card-1) | 2026-11-28 | the model's `expand` copies (convolution lags, expert and router weights) left to the kernels' column broadcast: **85.2 ms** on `Tt` (from 91.5), 91.6 on `TtBackend` (from 97.9), the same tokens; phase 4 done at 108.5 -> 85.2; card 1 |
@@ -692,6 +694,69 @@ the time, so host-timed rows may be noisier (p10-p90 spreads were under 0.01 us)
 cargo xtask bench --release --device all --filter silicon_eth_clock --filter silicon_bench_eth_hop::ping_pong_one_link
 cargo xtask bench --release --device all --filter silicon_bench_eth_hop::exchange --filter silicon_bench_eth_hop::ping_pong_two_links --filter silicon_bench_eth_hop::gddr_hop
 ```
+
+## F3: the writer's drain bounded (2026-11-28, card 0)
+
+The review's D3 left F3 open ([plan](../plans/kernel-ceiling-and-l2-graph.md#d3-the-per-op-floor-roadmap-w9-f16-and-edge-credits-again-h4s-revisit)):
+an op would finish when its reader and kernels are done, and the next op's barrier would wait for its writes only
+where it reads them. The writer-wait phase is 5.0% / 4.7% / 5.9% of a step (D3a), so its whole was over the line.
+
+**The meter** (the profile mode, `210427f`): the capture's barrier analysis says, per op and unit, whether the next
+op, on any unit (its own too), reads or overwrites none of what that unit wrote (`barriers::Analysis::unread`,
+`OpRecord::writes_unread`, summed over the ops a pruned run merges); each unit's B stamps its waits for its writer
+(`WRITER_WAIT`) and `skew.tsv` gains `writer_us`, `unread_ops` and `ops`. `summary.md`'s per-op floor gains F3's
+ceiling on unit 0 and on each op's last unit to arrive: the upper bound is an op's whole writer wait where any op
+merged into it leaves its writes alone; pro rata, the wait times that share.
+
+**Prediction** (written before the runs): a decode step is a chain whose one-row activations every unit of the next
+op reads, so the upper bound under 1% at batch 1 and on Qwen3.5-4B decode, under 1.5% at batch 32.
+
+**Runs:** card 0, performance contract, safe image, `TT_PROFILE_DETAIL=pipeline`: `traced_generation_stream_ceiling`
+(`TT_GEN_PROMPTS=32`) `1795884839`, `traced_batched_generation` (`TT_GEN_BATCH=32 TT_GEN_PROMPTS=32`) `1795885871`,
+`qwen35_traced_generation` `1795887300`. Every covered op's footprint was known. % of the covered span, upper bound /
+pro rata:
+
+| trace | ops | writer wait, unit 0, ms | unit 0 | last to arrive |
+|---|--:|--:|--:|--:|
+| 1.7B batch 1, `Step(64)` | 273 | 0.394 | 0.8% / 0.6% | 1.1% / 0.9% |
+| 1.7B batch 1, `Step(128)` | 274 | 0.409 | 0.9% / 0.7% | 1.2% / 1.0% |
+| 1.7B batched run, `Step(64)` / `Step(128)` | 405 / 407 | 0.601 / 0.610 | 1.2% / 0.7%, 1.2% / 0.8% | 1.6% / 1.1%, 1.5% / 1.0% |
+| Qwen3.5-4B decode, `Step(64)` / `Step(512)` | 1,082 / 1,080 | 1.619 / 1.621 | 1.9% / 0.9% | 2.2% / 1.1% |
+| 1.7B prefill, `Chunk { c: 64, len: 64 }` | 64 | 0.120 | 2.6% / 1.9% | 3.4% / 2.6% |
+| Qwen3.5-4B prefill, `Chunk { c: 16, len: 512 }` | 1,080 | 3.649 | 4.7% / 3.5% | 5.3% / 2.9% |
+
+- **Few writes are left alone.** Of a decode step's ops, 9-27% precede a next op that leaves some of their writes alone
+  (28 of 273 ops at batch 1 on unit 0, 284 of 1,080 on Qwen decode): the decode chain reads what it just wrote.
+- **Against the prediction:** batch 1 held (0.8% on unit 0); batch 32 and Qwen decode came out over the predicted
+  1.5% / 1% as an upper bound (1.6%, 2.2%), under them pro rata.
+- **Prefill is where it is larger:** Qwen's 16-token chunk, thousands of tiny per-token products, 4.7-5.3% as an
+  upper bound. Edge credits won 3.3% there too (D3b).
+
+**Verdict: killed for decode, not built** (failed-approaches row "F3"). D3, and with it Phase D, is closed.
+## A sync, a read a unit (2026-11-29, card 0)
+
+Roadmap W9 (`w9-replay-start`, `docs/plans/replay-start.md` there). `silicon_probe_trace_replay::replay_start` (runs
+`1795976190`, `1795976201`) found a sync after a replay growing **2.8 us a unit** (341 us at 120 units for a one-`relu`
+trace): the host's completion poll. A drained queue cost five uncached reads, ~0.56 us each: `DataMover::refresh` read
+`QUEUE_ERROR` then `QUEUE_DONE`, and `wait_for` read `TRACE_PROGRESS` and refreshed again before its first test. Now
+`refresh` reads `QUEUE_DONE` first and the error word only while a list is left (the mover counts a list done only
+once it has succeeded, and stops at one that fails), and `wait_for` returns on its first refresh: one read a drained
+queue. Host-only; no firmware.
+
+ABBA on card 0, `bench_training`, ms a step, `main` against `w9-replay-start` `62970fd` (which also starts replays by
+the card's go; the go alone, `TT_REPLAY_GO=0` against the default in one build, was flat: `1795980636`, `1795980710`,
+`1795980781`, `1795980849`), runs `1795981006` (main), `1795981069`, `1795981142` (W9), `1795981215` (main):
+
+| Step | main | W9 | |
+|---|--:|--:|--:|
+| MNIST, the default (784-512-256-10) | 1.31, 1.34 | 1.15, 1.14 | **-13%** |
+| MNIST 784-128-10 | 1.12, 1.11 | 0.91, 0.96 | **-16%** |
+| The transformer | 3.75, 3.76 | 3.73, 3.74 | flat |
+
+**The 1.7B decode at batch 1, the 0.5% rule** (card 0, `traced_generation_stream_ceiling`, the performance contract,
+32-token prompt; ABBA, A `main` `2051b59` `1795982118` / `1795983278`, B `w9-sync-read` `9f816f9` `1795982513` /
+`1795982895`): decode step **7.809 / 7.823 -> 7.578 / 7.542 ms (-3.2%)**; 32-token prefill 18.236 / 18.222 -> 18.008 /
+17.985 ms (-1.3%). It clears the rule and gains.
 
 ## B's read table read in place: the merge's 0.4 ms back (2026-11-28, card 1)
 

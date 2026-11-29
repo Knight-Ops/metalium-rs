@@ -4,7 +4,7 @@
 // Protocol and layout are `tt_isa::dm`, which the host shares.
 
 use tt_firmware::{l1_read32, l1_write32, mailbox_word, noc, publish};
-use tt_isa::dm::{self, encoded, op, record, Descriptor, Entry, Transform};
+use tt_isa::dm::{self, op, record, Descriptor, Entry, Transform};
 use tt_isa::mailbox::role::Mailbox;
 use tt_isa::mailbox::{offset, status};
 use tt_isa::noc::niu::{Command, DramMove, Niu, TxnId};
@@ -1277,16 +1277,6 @@ fn run(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
     Ok(())
 }
 
-/// Whether this image runs host-encoded reads ([`op::READ_ENCODED`]): the `fast-reads`
-/// feature, B only. Without it (the default, "safe" mode) the card decodes and checks
-/// every read itself, and a `READ_ENCODED` entry is an unknown op that reaches no NIU
-/// (`error::OP`). A const, so a safe image carries none of the code below.
-const FAST_READS: bool = cfg!(feature = "fast-reads") && !IS_NC;
-
-/// Whether, besides the checksum, each encoded read is run through [`encoded::guard`]:
-/// the `encoded-guard` feature (about 50 cycles an entry).
-const ENCODED_GUARD: bool = FAST_READS && cfg!(feature = "encoded-guard");
-
 /// Whether this image can stamp its work at all (the `profile` feature): without it every stamp,
 /// and every read of [`dm::TRACE`], is compiled out.
 const STAMPS: bool = cfg!(feature = "profile");
@@ -1389,83 +1379,13 @@ fn nc_log(tag: u32) {
 }
 
 /// What this image tells the host it can do ([`dm::CAPS`]).
-const CAPS: u32 = dm::caps::VALID
-    | if FAST_READS { dm::caps::FAST_READS } else { 0 }
-    | if ENCODED_GUARD { dm::caps::GUARD } else { 0 }
-    | if STAMPS { dm::caps::STAMPS } else { 0 };
-
-/// `op::READ_ENCODED`: one GDDR read the host validated and encoded
-/// (`tt_isa::dm::encoded`). The card verifies the entry's checksum -- damage in
-/// transit, an overwritten list, or an entry the encoder did not make -- and issues it
-/// as `issue_via` issues the words of a decoded one, with the tag and control word a B
-/// read always has. With `encoded-guard` it also runs the semantic guard first.
-#[link_section = ".text.hot"]
-#[inline(never)]
-fn read_encoded(me: (u8, u8), e: [u32; 8]) -> Result<(), u32> {
-    reader_only()?;
-    if !encoded::verify_with(&e, unsafe { ENCODE_SEED }) {
-        return Err(dm::error::ENCODED);
-    }
-    if ENCODED_GUARD {
-        let bit = |hi: u32| rd(M.at(encoded::ENDPOINTS) + (hi as u64 / 32) * 4) >> (hi % 32) & 1 != 0;
-        if !encoded::guard(&e, encoded::endpoint_hi(me.0, me.1), bit) {
-            return Err(dm::error::ENCODED);
-        }
-    }
-    if noc::read_fast() {
-        noc::room_for_read(TXN);
-        noc::issue_read(e[1], e[2], e[3], e[4], encoded::TAG, encoded::CTRL, e[7], TXN);
-    } else {
-        noc::issue_dram_on::<false>(e[1], e[2], e[3], e[4], encoded::TAG, encoded::CTRL, e[7], TXN);
-    }
-    Ok(())
-}
-
-/// A run of host-encoded reads from the ring at `base`, at most `max` entries, stopping at the first
-/// entry that is not one: `(entries issued, error code or 0)`. [`read_encoded`] for each, as a loop of
-/// its own: the seed, the guard's tile word and the issue's state stay in registers for the run, one
-/// `CMD_CTRL` read-back fences the run ([`noc::ReadBatch`]), and no entry is copied through an array.
-/// Entries before a bad one are issued, as they would be one at a time; the run is always ended, so
-/// they are counted. For the fast read path only, untraced.
-#[link_section = ".text.hot"]
-#[inline(never)]
-fn run_encoded_reads(me: (u8, u8), base: u64, max: u32) -> (u32, u32) {
-    let seed = unsafe { ENCODE_SEED };
-    let me_hi = encoded::endpoint_hi(me.0, me.1);
-    let mut batch = noc::ReadBatch::begin(TXN);
-    let mut k = 0u32;
-    let mut code = 0;
-    while k < max {
-        let e = entry_at(base + k as u64 * dm::ENTRY_BYTES);
-        if e[0] != op::READ_ENCODED {
-            break;
-        }
-        if !encoded::verify_with(&e, seed) {
-            code = dm::error::ENCODED;
-            break;
-        }
-        if ENCODED_GUARD {
-            let bit = |hi: u32| rd(M.at(encoded::ENDPOINTS) + (hi as u64 / 32) * 4) >> (hi % 32) & 1 != 0;
-            if !encoded::guard(&e, me_hi, bit) {
-                code = dm::error::ENCODED;
-                break;
-            }
-        }
-        batch.issue(e[1], e[2], e[3], e[4], encoded::TAG, encoded::CTRL, e[7]);
-        k += 1;
-    }
-    batch.end();
-    (k, code)
-}
+const CAPS: u32 = dm::caps::VALID | if STAMPS { dm::caps::STAMPS } else { 0 };
 
 /// Run one list entry: plain entries are issued without waiting; a transposed
 /// read waits for its own tile before rearranging it; a kernel or a wait entry
 /// first waits for everything before it.
 #[link_section = ".text.hot"]
 fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
-    if FAST_READS && w[0] == op::READ_ENCODED {
-        return read_encoded(me, w);
-    }
     match Entry::decode(usable, w)? {
         Entry::IndexPick { indices, source, output, bound, first, rows, bytes } => {
             reader_only()?;
@@ -1912,37 +1832,6 @@ fn run_list_at(me: (u8, u8), usable: u32, first: u32, count: u32) -> Result<(), 
 const IS_CALL: u32 = u32::MAX;
 
 static mut CALL_BASE: u32 = 0;
-/// The seed of an encoded read's checksum (`encoded::context_seed`): this mover's key, tile,
-/// chip and op, set once at boot; [`TRACE_SEED`] while a trace replays, so an encoded read
-/// inside a trace fails its check.
-static mut ENCODE_SEED: u32 = 0;
-/// [`ENCODE_SEED`] in a trace's domain (`encoded::TRACE_DOMAIN`), set once at boot.
-static mut TRACE_SEED: u32 = 0;
-
-/// Enter a trace's domain of [`ENCODE_SEED`] (a safe image has none), returning the seed to
-/// restore ([`leave_trace_domain`]). Set, not toggled: a call inside a call (a pair's reader
-/// section, a layer body's chunks) is in the trace's domain too.
-#[inline(always)]
-fn enter_trace_domain() -> u32 {
-    if FAST_READS {
-        unsafe {
-            let saved = ENCODE_SEED;
-            ENCODE_SEED = TRACE_SEED;
-            saved
-        }
-    } else {
-        0
-    }
-}
-
-#[inline(always)]
-fn leave_trace_domain(saved: u32) {
-    if FAST_READS {
-        unsafe {
-            ENCODE_SEED = saved;
-        }
-    }
-}
 static mut PAIR_ACTIVE: bool = false;
 static mut TRACE_DEPTH: u32 = 0;
 /// `BARRIER` entries the outermost traced list has run (`dm::TRACE_WINDOW`), and that list's window.
@@ -2137,7 +2026,7 @@ fn run_entries(me: (u8, u8), usable: u32, base: u64, count: u32) -> Result<(), u
             // (`dm::TRACE_WINDOW`) only the ops within it.
             let entry_traced = traced
                 && head[0] != op::PAIR_CALL
-                && !(mode == dm::trace_mode::LISTS && (head[0] == op::READ || head[0] == op::READ_ENCODED))
+                && !(mode == dm::trace_mode::LISTS && head[0] == op::READ)
                 && (mode != dm::trace_mode::OPS || dm::trace_mode::ops_stamped_with(head[0], credits))
                 && in_window();
             trace(entry_traced, ev::ENTRY_BEGIN, dm::entry_detail(&head));
@@ -2151,25 +2040,7 @@ fn run_entries(me: (u8, u8), usable: u32, base: u64, count: u32) -> Result<(), u
                 nc_log(dm::nc_log::tag_for(&head));
             }
             if n == 1 {
-                // A run of host-encoded reads is one loop (`run_encoded_reads`), untraced, on the
-                // fast read path; past it, each goes straight to its issue, past `exec`'s
-                // prologue and decode (`exec` also takes it, for the other callers).
-                if FAST_READS && !entry_traced && head[0] == op::READ_ENCODED && noc::read_fast() {
-                    let (done, code) =
-                        run_encoded_reads(me, base + i * dm::ENTRY_BYTES, (count as u64 - i) as u32);
-                    if code != 0 {
-                        wr(M.mailbox + offset::RESULT, head[0]);
-                        return Err(code);
-                    }
-                    i += done as u64;
-                    continue;
-                }
-                let r = if FAST_READS && head[0] == op::READ_ENCODED {
-                    read_encoded(me, head)
-                } else {
-                    exec(me, usable, head)
-                };
-                if let Err(code) = r {
+                if let Err(code) = exec(me, usable, head) {
                     wr(M.mailbox + offset::RESULT, head[0]);
                     return Err(code);
                 }
@@ -2501,12 +2372,10 @@ fn call_chunks(
         unsafe {
             CALL_BASE = generation_base;
         }
-        let saved = enter_trace_domain();
         let result = run_entries(me, usable, chunk, n);
         if outer {
             unsafe { OUTER = None };
         }
-        leave_trace_domain(saved);
         unsafe {
             CALL_BASE = previous;
         }
@@ -2535,13 +2404,6 @@ pub extern "Rust" fn firmware_main() -> ! {
         };
     }
     let usable = rd(M.at(dm::USABLE));
-    if FAST_READS {
-        unsafe {
-            ENCODE_SEED =
-                encoded::context_seed(rd(M.at(dm::ENCODE_KEY)), me, usable, op::READ_ENCODED);
-            TRACE_SEED = ENCODE_SEED ^ encoded::TRACE_DOMAIN;
-        }
-    }
     let mut beat: u32 = 0;
     noc::set_clock(wall_clock);
     // Nothing is in flight yet: the prefetch ID's cap, once (`set_cap` resets its room).

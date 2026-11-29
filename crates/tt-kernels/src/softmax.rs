@@ -504,7 +504,10 @@ pub fn softmax_rows(
         }
         jobs.push(steps);
     }
-    Ok(Work { out, jobs })
+    // The passes after the first read back what the first wrote to `out` (the masked, scaled
+    // scores), in place.
+    let desc = crate::graph::OpDesc::new("softmax_rows", [x, mask, &out], [&out]);
+    Ok(Work { out, jobs, desc })
 }
 
 #[cfg(test)]

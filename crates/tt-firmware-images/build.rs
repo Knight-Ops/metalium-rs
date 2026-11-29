@@ -72,13 +72,6 @@ fn main() {
     if experiment {
         features.push("ttinsn-experiment");
     }
-    // The mover's read mode is chosen here, at build time (`tt-firmware`'s features).
-    if std::env::var_os("CARGO_FEATURE_FAST_READS").is_some() {
-        features.push("fast-reads");
-    }
-    if std::env::var_os("CARGO_FEATURE_ENCODED_GUARD").is_some() {
-        features.push("encoded-guard");
-    }
     // Stamping is compiled in only for profiling (`tt-firmware`'s `profile`).
     if std::env::var_os("CARGO_FEATURE_PROFILE").is_some() {
         features.push("profile");

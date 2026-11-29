@@ -202,6 +202,14 @@ pub struct OpRecord {
     /// GDDR (`Session::set_capture_reuse`), an address is the latest of these that holds it
     /// (`crate::residency::Index`).
     pub allocs: usize,
+    /// Per unit that ran a share of it: `[ops whose writes on that unit the next op does not
+    /// touch, ops]`, over the ops merged into it (`crate::barriers::prune`). What a writer's drain
+    /// could leave the critical path (F3, `crate::barriers::Analysis::unread`). Set as the capture
+    /// ends, in the profile mode only; empty otherwise.
+    pub writes_unread: Vec<(u16, [u16; 2])>,
+    /// What it is: a tile op's description or an opaque op's tensors (the L2 graph's node,
+    /// [`crate::graph`]). Every captured op has one: its submission takes it.
+    pub desc: std::sync::Arc<crate::graph::OpDesc>,
 }
 
 /// What a stored stream is made of: how many entries it holds, how many of those
@@ -636,6 +644,8 @@ mod tests {
                     l1_need: 0,
                     shape: 0,
                     allocs: 0,
+                    writes_unread: Vec::new(),
+                    desc: std::sync::Arc::new(crate::graph::OpDesc::test()),
                 })
                 .collect(),
             failed: None,

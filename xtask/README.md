@@ -24,7 +24,7 @@ and dependency-free: it shells out to `curl`, `sha256sum`, `rustfmt` and `cargo`
 | `silicon [options]` | The silicon suite, one test per process. |
 | `conformance [options]` | Burn's own backend tests against `burn-tt` on ttsim, one test per process, compared with `crates/burn-tt-conformance/expected-failures.toml`; `--exact` runs the second profile, with exact matmul accumulation (`expected-failures-exact.toml`). See that crate's README. |
 | `bench [options]` | The firmware benchmarks on silicon, collected into `target/silicon/bench/`. |
-| `fw-size [--set <name>]... [--symbols] [--top <n>]` | Builds `crates/tt-firmware` in every shipped feature set (safe, `fast-reads`, `encoded-guard`, each with `profile`) into `target/fw-size/` and prints each loaded image's bytes, slot and room (`dm_b`, `dm_nc`, `role_t0..2`), then the B mover's hot-path functions by address. The span comes from `sections.x`'s `__image_base`/`__image_limit` and `__bss_end`. Quote it for any firmware change: sizes move by tens of bytes with unrelated changes. |
+| `fw-size [--set <name>]... [--symbols] [--top <n>]` | Builds `crates/tt-firmware` in every shipped feature set (safe and `profile`) into `target/fw-size/` and prints each loaded image's bytes, slot and room (`dm_b`, `dm_nc`, `role_t0..2`), then the B mover's hot-path functions by address. The span comes from `sections.x`'s `__image_base`/`__image_limit` and `__bss_end`. Quote it for any firmware change: sizes move by tens of bytes with unrelated changes. |
 
 `--check` fails if the committed file is stale instead of rewriting it. CI runs all
 three generators with `--check`. All pins are in `PINS.toml`.
@@ -41,7 +41,7 @@ directly, one test per process, single-threaded.
 | `--smoke` | Adds the current `SMOKE` filters in `src/silicon.rs`, including native model regressions and step91–96 PRNG/BFP conversion, packed-product, propagation and mixed-training gates. |
 | `--include-ignored` | Also run `#[ignore]` probes. |
 | `--keep-going` | Do not stop at the first failure. |
-| `--feature NAME` | Also build `tt-tests` with this feature (repeatable). For opt-in experiments such as `ttinsn-experiment`, and for the B mover's read mode: `fast-reads` (host-encoded reads, checksum on the card) or `encoded-guard` (plus the semantic guard). The default is the safe mode. |
+| `--feature NAME` | Also build `tt-tests` with this feature (repeatable), for opt-in experiments such as `ttinsn-experiment`. |
 | `--timeout-secs N` | Per-test wall-clock limit (default 120). The gates in `LONG` (`src/silicon.rs`), such as the 1.7B at its native context, get at least their own limit unless this is given. |
 | `--release` | Optimised build. Quote timings only from this. |
 | `--list` | Print the selection without touching a card. |

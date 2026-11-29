@@ -19,7 +19,6 @@
 
 use crate::dram::{Dram, DramRange};
 
-pub mod encoded;
 pub mod record;
 
 /// The mover's mailbox: the page after the three role mailboxes
@@ -308,9 +307,16 @@ const _: () = assert!(BARRIER_RELEASE % 16 == BARRIER_RELEASE_STAGE % 16);
 pub const BARRIER_RECTS: u64 = MAILBOX_BASE + 0x120;
 /// Most rectangles at [`BARRIER_RECTS`]: `noc::multicast::full_grid_except`'s.
 pub const BARRIER_RECTS_MAX: u32 = 8;
-const _: () = assert!(BARRIER_RECTS + 4 + BARRIER_RECTS_MAX as u64 * 8 <= encoded::ENDPOINTS);
+const _: () = assert!(BARRIER_RECTS + 4 + BARRIER_RECTS_MAX as u64 * 8 <= RESERVED_ENDPOINTS);
+/// Reserved: 512 bytes of B's mailbox page that held the endpoint bitmap of the host-encoded reads'
+/// card-side guard, retired on 2026-11-28 with the fast read mode (`fast-reads`,
+/// `docs/learnings/failed-approaches.md`). Left in place so that nothing after it moves; free for
+/// a new use.
+pub const RESERVED_ENDPOINTS: u64 = MAILBOX_BASE + 0x200;
+/// The end of [`RESERVED_ENDPOINTS`].
+pub const RESERVED_ENDPOINTS_END: u64 = RESERVED_ENDPOINTS + 0x200;
 /// The tile's op-level credit words ([`op::CREDIT`], [`op::WAIT_CREDIT`]): [`CREDIT_WORDS`] words,
-/// each alone in its 16 bytes ([`credit_word`]), past B's mover mailbox and its read endpoints, in
+/// each alone in its 16 bytes ([`credit_word`]), past B's mover mailbox and its reserved bytes, in
 /// L1 no arena or capture plans into. An op's own L1 is overwritten by other ops' tiles between
 /// two ops that hand data across tiles, so a count kept there would have to be zeroed as the op
 /// starts, which races with a peer that credits early. These words stay put: the host zeroes them
@@ -345,7 +351,7 @@ pub const fn credit_word(i: u32) -> u32 {
     assert!(i < CREDIT_WORDS);
     (CREDITS + i as u64 * 16) as u32
 }
-const _: () = assert!(encoded::ENDPOINTS + encoded::ENDPOINT_WORDS as u64 * 4 <= CREDITS);
+const _: () = assert!(RESERVED_ENDPOINTS_END <= CREDITS);
 const _: () = assert!(CREDITS_END <= nc::MAILBOX_BASE);
 /// Whether a credit's or a credit wait's word may be at `addr`: a word of
 /// [`crate::l1::LISTED`] (a channel's, in its op's L1) or of [`CREDITS`].
@@ -406,19 +412,16 @@ const _: () = assert!(TRACE_PROGRESS + 4 <= READ_FAST);
 pub const CAPS: u64 = MAILBOX_BASE + 0xEC;
 const _: () = assert!(READ_FAST + 4 <= CAPS);
 
-/// Host -> mover: the key the checksum of a host-encoded read is bound to
-/// ([`encoded::context_seed`]), written before the image starts and read once at boot.
-/// A fresh random word each start, so an encoded entry left in L1 by an earlier run, or
-/// made for another mover, fails the card's check. Ignored by an image without `fast-reads`.
-pub const ENCODE_KEY: u64 = MAILBOX_BASE + 0xF0;
-const _: () = assert!(CAPS + 4 <= ENCODE_KEY);
+// `MAILBOX_BASE + 0xF0` is reserved: the key of the host-encoded reads' checksum, retired on
+// 2026-11-28 with the fast read mode (`fast-reads`). Nothing writes or reads it.
+const _: () = assert!(CAPS + 4 <= MAILBOX_BASE + 0xF0);
 /// Host -> mover: which ops of a list are stamped while [`TRACE`] is on, `lo | hi << 16`: only the entries
 /// run while `lo <= barriers < hi`, `barriers` counting the `BARRIER` entries the outermost list has run
 /// so far (each op of a multi-unit list ends in one, so it is the op's index). `hi == 0` stamps every
 /// entry. A replay too long for the stamp buffer is profiled a window at a time over successive replays
 /// (`tt_kernels::profile`). Read at the start of each outermost list.
 pub const TRACE_WINDOW: u64 = MAILBOX_BASE + 0xF4;
-const _: () = assert!(ENCODE_KEY + 4 <= TRACE_WINDOW);
+const _: () = assert!(MAILBOX_BASE + 0xF0 + 4 <= TRACE_WINDOW);
 /// Host -> RISCV B: [`TXN_PREFETCH`]'s in-flight cap, applied as each list starts (nothing is then
 /// in flight on it: the last list's end drained it); 0 is [`TILE_IN_FLIGHT_CAP`]. Prefetch reads
 /// share GDDR with the ops they run under, whose latency-bound reads queue behind them
@@ -470,13 +473,8 @@ const _: () = assert!(PREFETCH_CAP + 4 <= MAILBOX_BASE + 0x100);
 pub mod caps {
     /// The word has been written (every image sets it, so zero means "not yet").
     pub const VALID: u32 = 1 << 31;
-    /// The image runs host-encoded reads ([`super::op::READ_ENCODED`]): built with the
-    /// `fast-reads` feature. Without it the card decodes and checks every read
-    /// itself and refuses `READ_ENCODED` as an unknown op.
-    pub const FAST_READS: u32 = 1 << 0;
-    /// With `FAST_READS`, the image also runs [`super::encoded::guard`] on each
-    /// encoded read (the `encoded-guard` feature), not only its checksum.
-    pub const GUARD: u32 = 1 << 1;
+    // Bits 0 and 1 are retired, never to be reused: the fast read mode (`fast-reads`, host-encoded
+    // reads) and its card-side guard (`encoded-guard`), deleted on 2026-11-28.
     /// The image stamps its work through the tile's timestamper when [`super::TRACE`] asks (the
     /// `profile` feature). Without it the stamping code is not in the image at all, so a run that
     /// does not profile pays nothing for it, and the host refuses to profile.
@@ -542,13 +540,11 @@ pub mod op {
     /// datum_bytes]`. Source holds a 32-column chunk beginning at `first`.
     /// Indices outside `0..bound` report DOMAIN before any indexed access.
     pub const INDEX_PICK: u32 = 0x49;
-    /// B issues one GDDR read the host already encoded ([`super::encoded`]):
-    /// `[READ_ENCODED, TARG, TARG_HI, RET, RET_HI, CHECK, 0, LEN]`, at most
-    /// `MAX_REQUEST_BYTES` of it. The card verifies `CHECK` (an integrity word the host's
-    /// encoder computes over the others), not the move: the host validated that
-    /// ([`super::encoded::validate`]). Only an image built with `fast-reads` runs it
-    /// ([`super::caps::FAST_READS`]); B only.
-    pub const READ_ENCODED: u32 = 0x4A;
+    /// Retired: `READ_ENCODED`, a GDDR read the host encoded and the card trusted on a checksum,
+    /// deleted on 2026-11-28 with the fast read mode (`fast-reads`,
+    /// `docs/learnings/failed-approaches.md`). Never reused: every image refuses it as an unknown
+    /// op, which `step172_encoded_reads` holds.
+    pub const RETIRED_READ_ENCODED: u32 = 0x4A;
     /// L1 -> DRAM.
     pub const WRITE: u32 = 2;
     /// L1 -> another Tensix tile's L1: `[WRITE_L1, x, y, to, from, len, 0, 0]`, [`WRITE`]'s
@@ -1734,10 +1730,8 @@ pub mod error {
     pub const DIRECTION: u32 = 10;
     /// A native arithmetic operation rejected a logical input (division by zero).
     pub const DOMAIN: u32 = 11;
-    /// A host-encoded read ([`super::op::READ_ENCODED`]) failed the card's checksum
-    /// (or, with `encoded-guard`, its guard, [`super::encoded::guard`]): not what the
-    /// host's encoder makes, or damaged on the way.
-    pub const ENCODED: u32 = 12;
+    // 12 is retired, never to be reused: a host-encoded read that failed the card's checksum
+    // (`ENCODED`), deleted on 2026-11-28 with the fast read mode.
     /// A tensor reference in a layout its record does not read: a weight laid by column
     /// ([`super::record::REF_BY_COLUMN`]) anywhere but a [`super::record::GATHER`], or a reader's
     /// L1 order by column ([`super::record::REF_L1_BY_COLUMN`]) on what cannot take it.
