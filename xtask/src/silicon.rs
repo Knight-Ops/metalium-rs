@@ -127,6 +127,9 @@ const LONG: &[(&str, u64)] = &[
     // 116-135 s on card 0 (`1793030672`, `1793123716`): about the default, so it timed out at
     // 120.16 s in a run that otherwise passed (`1793216912`).
     ("step188_smollm2_1_7b::device_agrees_with_flex", 240),
+    // 120.01 s passing on card 0 (a tp-mesh checkout, 2026-11-29) and a timeout at 120.41 s in a
+    // smoke run that otherwise passed (`1795979110`, `w9-replay-start` `62970fd`): at the default.
+    ("step168_smollm2_mixed_precision::f16_weights", 240),
     // The performance contract's model gate: 357 s on card 0 for all eight prompts
     // (`1794287910`), 287 s for the smoke run's two (`1794287596`), burn-flex's F32 run and three
     // traced 1.7B builds each.
