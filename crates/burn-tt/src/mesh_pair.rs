@@ -34,6 +34,17 @@ use crate::server::{
 };
 use crate::{ElementwiseMode, Fidelity, MatmulMode, SrcRoute, TtDevice, TtTensor};
 
+/// One replay of a [`PairTrace`]: each card's run (its inputs written, its outputs read; `replay`
+/// the whole of both cards'), and the replay split in two on the host: `issue`, the senders'
+/// lists reloaded and both cards' traces started (`Mesh::replay`), and `wait`, both cards' work
+/// and both senders waited for (`Mesh::sync`).
+#[derive(Clone, Debug)]
+pub struct PairRun {
+    pub runs: [GenericTraceRun; 2],
+    pub issue: std::time::Duration,
+    pub wait: std::time::Duration,
+}
+
 /// What a job on either card of a pair can ask of the pair. Buffers are the engines' numbers.
 pub trait PairOps {
     /// Which card of the mesh this engine is: 0 or 1.
@@ -57,7 +68,7 @@ pub trait PairOps {
         trace: u64,
         inputs: [&[(BufferId, InputPayload)]; 2],
         outputs: [&[(BufferId, OutputKind)]; 2],
-    ) -> Result<[GenericTraceRun; 2], TtError>;
+    ) -> Result<PairRun, TtError>;
     /// Release a trace.
     fn release(&mut self, trace: u64);
 }
@@ -172,7 +183,7 @@ impl<T: Bus> PairOps for MeshCard<T> {
         trace: u64,
         inputs: [&[(BufferId, InputPayload)]; 2],
         outputs: [&[(BufferId, OutputKind)]; 2],
-    ) -> Result<[GenericTraceRun; 2], TtError> {
+    ) -> Result<PairRun, TtError> {
         use std::time::Instant;
         let pair = self.pair();
         let t = pair
@@ -190,7 +201,10 @@ impl<T: Bus> PairOps for MeshCard<T> {
         }
         let t1 = Instant::now();
         pair.mesh.replay(t).map_err(mesh_err)?;
+        let issue = t1.elapsed();
+        let t2 = Instant::now();
         pair.mesh.sync().map_err(mesh_err)?;
+        let wait = t2.elapsed();
         let replay = t1.elapsed();
         let mut runs: Vec<GenericTraceRun> = Vec::with_capacity(2);
         for c in 0..2 {
@@ -206,7 +220,11 @@ impl<T: Bus> PairOps for MeshCard<T> {
         }
         let _ = t0;
         let [a, b]: [GenericTraceRun; 2] = runs.try_into().map_err(|_| unreachable!()).unwrap();
-        Ok([a, b])
+        Ok(PairRun {
+            runs: [a, b],
+            issue,
+            wait,
+        })
     }
 
     fn release(&mut self, trace: u64) {
@@ -286,6 +304,15 @@ pub fn serve_pair<T: Bus>(
         &mut engines[0].buffers as *mut _,
         &mut engines[1].buffers as *mut _,
     ];
+    // `TT_PROFILE=<dir>`: the profile mode on both cards (as a card on its own,
+    // `crate::profile`), written to `<dir>/card<N>/` (N the mesh's card) when the pair detaches.
+    let profile_dir = std::env::var_os("TT_PROFILE").map(std::path::PathBuf::from);
+    if profile_dir.is_some() {
+        for e in &mut engines {
+            e.profile_mode(Some(crate::profile::options_from_env()))
+                .map_err(|e| TtError::Device(format!("TT_PROFILE: {e}")))?;
+        }
+    }
     Serve::serve_together(
         serves
             .into_iter()
@@ -293,6 +320,19 @@ pub fn serve_pair<T: Bus>(
             .map(|(s, e)| (s, e as &mut dyn Engine))
             .collect(),
     );
+    if let Some(dir) = profile_dir {
+        for (card, e) in engines.iter_mut().enumerate() {
+            let dir = dir.join(format!("card{card}"));
+            match e.profile_mode(None) {
+                Ok(Some(profile)) => match profile.write(&dir) {
+                    Ok(()) => eprintln!("burn-tt: profile written to {}", dir.display()),
+                    Err(e) => eprintln!("burn-tt: TT_PROFILE: {e}"),
+                },
+                Ok(None) => {}
+                Err(e) => eprintln!("burn-tt: TT_PROFILE: {e}"),
+            }
+        }
+    }
     // The engines (and their buffers) go before the mesh, which parks its movers.
     drop(engines);
     drop(pair);
@@ -749,7 +789,7 @@ impl PairTrace {
 
     /// Replay with card `c`'s inputs written from `inputs[c]` (one payload a trace input, in
     /// order): each card's outputs, and where its time went.
-    pub fn run(&self, inputs: [Vec<InputPayload>; 2]) -> Result<[GenericTraceRun; 2], TtError> {
+    pub fn run(&self, inputs: [Vec<InputPayload>; 2]) -> Result<PairRun, TtError> {
         for (c, (given, wanted)) in inputs.iter().zip(&self.inputs).enumerate() {
             if given.len() != wanted.len() {
                 return Err(TtError::Device(format!(

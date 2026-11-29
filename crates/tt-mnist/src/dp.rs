@@ -572,15 +572,29 @@ impl core::fmt::Display for DpBreakdown {
             .zip(&self.update_parts)
             .enumerate()
         {
-            writeln!(
-                f,
-                "    rank {r}: backward write {:.3} replay {:.3} read {:.3}; update write {:.3} replay {:.3}",
-                ms(a[0]),
-                ms(a[1]),
-                ms(a[2]),
-                ms(b[0]),
-                ms(b[1])
-            )?;
+            if self.update.is_zero() {
+                // One trace a card: both cards replay together.
+                writeln!(
+                    f,
+                    "    rank {r}: write {:.3}, replay {:.3} (issue {:.3}: lists reloaded and both \
+                     traces started; wait {:.3}), read {:.3}",
+                    ms(a[0]),
+                    ms(a[1]),
+                    ms(b[0]),
+                    ms(b[1]),
+                    ms(a[2])
+                )?;
+            } else {
+                writeln!(
+                    f,
+                    "    rank {r}: backward write {:.3} replay {:.3} read {:.3}; update write {:.3} replay {:.3}",
+                    ms(a[0]),
+                    ms(a[1]),
+                    ms(a[2]),
+                    ms(b[0]),
+                    ms(b[1])
+                )?;
+            }
         }
         write!(
             f,
@@ -736,8 +750,9 @@ impl<M: AutodiffModule<Ad>> TracedDpMesh<M> {
             .map_err(|_| burn_tt::TtError::Device("two batches, one a card".into()))?;
         let up_bytes = b0.iter().chain(&b1).map(payload_bytes).sum();
         let t0 = std::time::Instant::now();
-        let runs = self.trace.run([b0, b1])?;
+        let run = self.trace.run([b0, b1])?;
         let backward = t0.elapsed();
+        let runs = &run.runs;
         let losses = runs
             .iter()
             .map(|r| {
@@ -754,7 +769,9 @@ impl<M: AutodiffModule<Ad>> TracedDpMesh<M> {
             update: std::time::Duration::ZERO,
             stage: std::time::Duration::ZERO,
             backward_parts: runs.iter().map(|r| [r.write, r.replay, r.read]).collect(),
-            update_parts: vec![Default::default(); 2],
+            // One trace a card: the replay's host side split, issue (lists reloaded, both
+            // traces started) and wait (both cards and senders done), in the update columns.
+            update_parts: vec![[run.issue, run.wait, std::time::Duration::ZERO]; 2],
             down_bytes: 8,
             up_bytes,
         })

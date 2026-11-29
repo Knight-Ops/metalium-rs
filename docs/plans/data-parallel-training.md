@@ -305,6 +305,80 @@ A lost arrival would hang the card's `WAIT_CREDIT` until the session's deadline 
 reported, not hung). Kill: if `step296` on silicon fails or hangs, the Ethernet transport stays off by
 default (it is opt-in, `--ethernet`) and host staging remains.
 
+## Measured over Ethernet (2026-11-29, owner's runs at `5d40530`, cards reset first)
+
+Gates: `step296_dp_ethernet` **4/4** (`1795967663`); `step294_dp_mnist::training_over_ethernet_is_the_host_staged_run`
+**pass**, 6.03 s (`1795967676`): the MLP (32 steps) and the transformer (12), bucketed, one trace a card, bit for bit
+the host-staged eager runs. K1 holds over Ethernet.
+
+| Run (every tile, a step after the first) | Step | Throughput | Against one card | Predicted |
+|---|---|---|---|---|
+| MNIST, one card | 1.36 ms / 64 | ~47,060 images/s | 1x | |
+| MNIST, host-staged (two traces a card) | 3.40 ms / 128 | 37,649 | 0.80x | |
+| **MNIST, Ethernet, bucketed, one trace a card** | **2.92 ms / 128** | **43,887** | **0.93x** | ~1.6-1.8 ms, ~1.5-1.65x |
+| Transformer, one card | 3.77 ms / 4 | ~1,061 sequences/s | 1x | |
+| Transformer, host-staged | 4.75 ms / 8 | 1,685 | 1.58x | |
+| **Transformer, Ethernet** | **4.45 ms / 8** | **1,799** | **1.70x** | ~3.85 ms, ~1.95x |
+
+MNIST's breakdown over Ethernet (rank 0): host wall 2.834 = one replay 2.833: write 0.170 (both cards' batches,
+one after the other on the pair's one thread), replay **2.352**, read 0.012. Loss 0.3840 and 89.58% after 300 steps
+(the host-staged run's). Ethernet beats host staging on both models; both miss their predictions.
+
+**The miss is K3's question again** (a prediction off by more than the kill's margin: measure before fixing).
+What the numbers already say, from the two models (step's excess over one card's: MNIST 1.56 ms with 2.30 MB of
+padded gradient tiles a card, the transformer 0.68 ms with ~0.25 MB): a line through them gives **~0.43 ms a MB**
+(~2.3 GB/s) and **~0.57 ms fixed** a step. Neither matches the exchange as measured alone, so the exchange is not the
+whole of it:
+
+- **The exchange, from its own measurements.** `exchange_many` merges each tensor's slots into one range a channel,
+  at most 64 KiB (`MAX_LEN / 2`), and packs ranges as pieces into vectored transfers of at most 128 KiB
+  (`tt_isa::eth::mover::MAX_LEN`): MNIST's 561 tiles (6 tensors over 8 channels: at least 48 ranges) make **about
+  18-24 transfers a direction**, ~2 pieces each. The TP lane's mover breakdown (`1795967599`) has a Tensix -> Tensix
+  transfer at 1.56 us fixed plus ~45% of the link's rate, its read, send and write stages serial; the stage-3
+  exchange of tiles in GDDR is 38.7 / 59.3 us at 64 / 256 KiB (`1795962825`): **~9.5 GB/s** over the slope, ~32 us
+  fixed an exchange. So 2.30 MB takes **~0.24-0.28 ms** a direction, not the 0.1 ms the wire's 22 GB/s gave the
+  prediction: a 128 KiB transfer is ~6 us on the wire and about as long again to read and to write, one after the
+  other. The two directions use different links and different E1s (card 0 sends on link 0, card 1 on link 1; each
+  card's sender and receiver are two E1s), so they do not share one link's E1 work.
+- **The pair's one thread** (not the exchange): the batch writes go card after card (0.170 against 0.045 a card in
+  parallel threads), `Mesh::replay` reloads both senders' lists over the BAR and starts card 0's trace, then card
+  1's, so card 1 starts a replay start (~170 us, W9) after card 0 and card 0's `WAIT_CREDIT` waits for it; and the
+  replay is bracketed by `Mesh::sync` on both cards. These are fixed costs a step, the same for both models: the
+  ~0.57 ms fixed.
+- **The fold and its copies on the cards**: two element-wise ops a gradient (add, scale), and a copy of a gradient
+  that a product left transposed (`plain`); GDDR-bound, ~0.05-0.1 ms for MNIST.
+
+So the inferred split of MNIST's 1.56 ms: ~0.25 exchange bytes, ~0.57 fixed (thread, skew, syncs, reloads),
+~0.1 fold and copies, and **~0.6 ms unexplained**. The transformer's 0.68 ms is almost all fixed. **Metered next**
+(built off the cards): `PairTrace::run` now splits the replay into **issue** (lists reloaded, both traces
+started) and **wait** (both cards and senders done), which `tt-mnist` prints; and `TT_PROFILE=<dir>` now works for a
+mesh pair (profile mode on both cards, written to `<dir>/card0` and `card1`): each card's spans, the exchange's
+ring-and-wait op among them, show the skew between the cards and the exchange's own time on the card.
+
+**Z1 (the slotted ring, TP lane) predicts**, for the exchange alone: the stages pipelined (transfer k+1 read while
+k is sent and k-1 written) take 2.30 MB to the wire's rate, ~22 GB/s on one link a direction (the proposal's
+35-45 GB/s needs both links one way, which a symmetric exchange cannot use): **~0.10 ms against ~0.25**, saving
+~0.15 ms, **~5% of MNIST's 2.92 ms step**; with each gradient's doorbell riding its producing op, the first layers'
+gradients cross while the rest of the backward pass runs, hiding up to the whole remaining ~0.1 ms (~3%). **Nothing
+on the transformer** (bytes ~0.03 ms). Z1 does not touch the ~0.57 ms fixed, which is the pair's structure: the
+next lever for both models is issuing both cards' replays at once (two threads, or the TP lane's `Mesh::replay`
+starting card 1 first or together), measured by the new issue / wait split before it is built.
+
+**Z-#5 (training parameters in place): the kill measurement** (card 0, owner's profiles):
+- **MNIST** (`target/profile/train/chip0`, 100 steps, 784-512-256-10): a replay is 831.5 us on the card (median of
+  99; the host-timed step without the profile build is 1.36 ms). The six `copy_into`s are captured in one list
+  with the twelve SGD ops (`float_mul_scalar` + `float_sub` x6 + `(outside an op)` x6: 101.5 us, 12.1% of the
+  replay; GDDR 9.3 MB read, 6.9 MB written), so the profile cannot time them apart. By bytes: the copies read and
+  write 2.30 MB each of that list's 9.3 / 6.9 MB, **~28% of it, ~29 us: 3.5% of the card's replay, 2.1% of the
+  1.36 ms step**; bounded above by the whole list, 101.5 us (7.5% of the step).
+- **Transformer** (`target/profile/train_tf/chip0`): **the directory is empty**; no profile was written. Needs a
+  re-run.
+- **Verdict: not decided.** Against the step as a user times it (the rule's "of the step"), MNIST's estimate is
+  2.1%, under 3%: on MNIST alone the item would be killed; against the card's replay it is 3.5%. The estimate rests
+  on bytes, not on spans. Wanted: the transformer's profile (19 copies of small tensors, where a copy's fixed cost
+  matters more), and both with `TT_PROFILE_DETAIL=full` (data entries timed one by one), which may time the copies
+  apart from the SGD in their list.
+
 ## Stage 3: from the zero-copy proposal (queued; measure first)
 
 The TP lane's proposal (`docs/proposals/zero-copy.md` on `tp-mesh`, read-only here) ranks two training items.
@@ -325,7 +399,9 @@ other two held until their measurements say they clear 3%.
       traced step, per gradient and bucketed, equals the host-staged run. Mutation (the bucketed list rotated on
       one card) fails both bucketed tests. Predicted (Stage 2's table): MNIST ~1.6-1.8 ms a step, the transformer
       ~3.85. **Silicon pending** (`step296`, the `step294` Ethernet test, the `--ethernet` timings).
-- [ ] **Z-#3, gradients over a pipelined ring, overlapped with the backward pass** (proposal item 3). Each gradient's
+- [ ] **Z-#3, gradients over a pipelined ring, overlapped with the backward pass** (proposal item 3). **Alive**
+      (2026-11-29): the bucketed exchange is ~0.25 ms of MNIST's 2.92 ms step (~8.5%, over 3%); Z1 predicts ~5%
+      plus up to ~3% from overlap on MNIST, nothing on the transformer. Waits for the TP lane's Z1. Each gradient's
       doorbell rides its producing op's barrier, so the exchange of the first layers' gradients overlaps the rest of
       the backward pass; slots pipelined towards the wire's rate (35-45 GB/s est., against 9.5-22 for today's
       exchange). Proposal's estimate: MNIST ~1.45-1.65 ms (5-12% over bucketed); the transformer gains nothing past
