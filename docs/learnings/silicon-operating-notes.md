@@ -1993,3 +1993,22 @@ hang after "Opening subset of mmio devices" (the first attempt, killed by its 50
   "transfer 206 was not acknowledged (last acknowledged: 205)" (`1794522227`); every `--device all` rerun then failed
   at "transfer 1". `tt-smi -r 0000:01:00.0 0000:02:00.0`, and step147 passed 6 of 6 with the same build. The link can
   drop with no tt-metal involved; the remedy is the same.
+
+## E1 starting card-to-card transfers itself (2026-11-29, cards 0 and 1)
+
+The E1 image's queue mode (`tt_isa::eth::mover::queue`, `docs/plans/tensor-parallelism.md` T1), runs `1795960778` and
+`1795960810`:
+
+- **E1 reads a Tensix credit word over the NoC** (16 bytes into its own L1, then a `fence` before reading it), polling
+  it once a loop pass while its queue is loaded, and **adds to another tile's credit word by NoC atomic increment**
+  (response-marked, waited for before the acknowledgement goes): both worked on silicon, ~1 us more an exchange round
+  than a hop with E1's own doorbell. Over 100,000 transfers ran with them in the passing processes.
+- **Several NoC requests in flight from E1** (a 64 KiB transfer: four 16 KiB reads, then one wait; four writes on the
+  far side): worked. Vectored transfers (many pieces, a wait every 64 requests) are not yet run on silicon.
+- **E1 is store and forward: ~22 GB/s a byte** for Tensix -> Tensix (20.5 GB/s GDDR -> GDDR), the NoC-in, wire and
+  NoC-out stages in series, against the wire's 48-51.
+- **A stall in a second back-to-back process** (`1795960810`, `exchange` at 64 KiB, two links, ~400,000 transfers a
+  second): one direction stopped after 5,931 rounds; not reproduced on ttsim, cause not located. A test whose child
+  panics leaves `Mover`'s E1s running (a `Mover` owns no device, so nothing parks them): the next `Mover::start` parks
+  and restarts each, but until then a queue-mode E1 keeps reading its doorbell over the NoC. Benches now park every
+  E1 before panicking; `Mesh` parks its E1s on drop.

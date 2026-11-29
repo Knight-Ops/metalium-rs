@@ -230,6 +230,28 @@ pub fn vectored_bytes(pieces: &[Piece]) -> u64 {
     u64::from(stage_offsets(pieces).1) + pieces.len() as u64 * mover::queue::PIECE_BYTES
 }
 
+/// What one end of a mover reports in its mailbox, read in one go: for
+/// telling which end of a stalled exchange stopped, and why
+/// ([`Mover::state`]).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct EndState {
+    /// The loop's counter: two reads apart that differ, the end is running.
+    pub heartbeat: u32,
+    pub error: u32,
+    pub sent: u32,
+    pub acked: u32,
+    /// The last acknowledgement word the partner wrote.
+    pub ack_word: u32,
+    pub received: u32,
+    /// Words 0 and 7 of the last record that landed (equal once it is whole).
+    pub inbox: [u32; 2],
+    pub queue_len: u32,
+    pub issued: u32,
+    pub limit: u32,
+    pub ready: u32,
+    pub signalled: u32,
+}
+
 /// The mover running on both ends of a link.
 pub struct Mover {
     link: Link,
@@ -739,6 +761,26 @@ impl Mover {
             d.tick(CYCLES_PER_POLL);
             ticks += CYCLES_PER_POLL as u64;
         }
+    }
+
+    /// `end`'s mailbox words ([`EndState`]), on the chip `d` opens. Reads only.
+    pub fn state<T: Transport>(d: &mut Device<T>, w: &Window, end: EthTile) -> Result<EndState> {
+        let c = end.coord();
+        let mut r = |addr: u64| d.read32(w, c, addr);
+        Ok(EndState {
+            heartbeat: r(tt_isa::eth::MAILBOX_BASE + tt_isa::mailbox::offset::HEARTBEAT)?,
+            error: r(mover::ERROR)?,
+            sent: r(mover::SENT)?,
+            acked: r(mover::ACKED)?,
+            ack_word: r(mover::ACK)?,
+            received: r(mover::RECEIVED)?,
+            inbox: [r(mover::INBOX)?, r(mover::INBOX + 28)?],
+            queue_len: r(mover::queue::LEN)?,
+            issued: r(mover::queue::ISSUED)?,
+            limit: r(mover::queue::LIMIT)?,
+            ready: r(mover::queue::READY)?,
+            signalled: r(mover::queue::SIGNALLED)?,
+        })
     }
 
     /// Start or stop recording at `end` ([`mover::TRACE`]), emptying its

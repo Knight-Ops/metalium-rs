@@ -1,7 +1,8 @@
 # Tensor parallelism across two cards
 
-Status (2026-11-29): **T0 written; T1 built and gated on ttsim, its silicon bench (F2, the go/no-go) waiting for card
-time; T2 and T3's eager and traced exchange built and gated on ttsim (`tt_kernels::mesh`).** T4 not started. Lane: branch `tp-mesh`. Roadmap W10.
+Status (2026-11-29): **T0 written; T1 built, gated on ttsim and measured on silicon (stages 1-2: an exchange of 4-16 KiB
+is 2.5-3.0 us, under kill criterion 1 at the E1 level; one stall in stage 2 open); stage 3 (the mesh bench, the final
+verdict) waiting; T2 and T3's eager and traced exchange built and gated on ttsim (`tt_kernels::mesh`).** T4 not started. Lane: branch `tp-mesh`. Roadmap W10.
 Tests of this lane are numbered `step290`-`step299` (other lanes are below 290).
 
 Two cabled p150a cards. Targets, in order (owner, 2026-11-29):
@@ -134,10 +135,41 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
   (each card's half into the other's slot, both directions on separate links). **Negative controls:** a transfer whose
   doorbell is never rung does not move (the destination keeps its sentinel, the signal stays 0); a wrong signal
   address is refused by the host before the list is loaded.
-- [ ] `silicon_bench_eth_hop` (silicon, cards 0 and 1; written and compiled, **not run**; in `cargo xtask bench`'s
-  default list): the hop's latency at 4, 8, 16, 64 KiB as half an E1-only ping-pong's round trip (host-timed over
-  1,000 round trips, and by card 0's E1 counter), over one link and over both; a two-card exchange chain rung and
-  signalled through Tensix credit words; GDDR to GDDR. Checked bit for bit after every timed chain.
+- [x] `silicon_bench_eth_hop` (silicon, cards 0 and 1, run by the owner 2026-11-29; release, AICLK 1350 MHz, E1 counter
+  1350 MHz; the host shared with another agent's ttsim builds, so host-timed rows may be noisier): **stage 1, run
+  `1795960778`, passed** (both processes); **stage 2, run `1795960810`: its first process passed** (exchange,
+  two links, GDDR), **its second process stalled** in `exchange`'s 64 KiB chain (below). Medians of 7 chains of
+  1,000 round trips, host-timed; checked bit for bit:
+
+  | | 4 KiB | 8 KiB | 16 KiB | 64 KiB |
+  |---|--:|--:|--:|--:|
+  | hop, one link, Tensix -> Tensix (host / E1 counter) | 1.41 / 1.47 us | 1.58 / 1.65 | 1.96 / 2.02 | 4.16 / 4.22 |
+  | hop, two links (each E1 sends or receives only) | 1.56 | 1.74 | 2.10 | 4.31 |
+  | hop, one link, GDDR -> GDDR | 1.65 | | 2.25 | |
+  | **exchange round, two cards, two links, rung and signalled through Tensix credit words** | **2.46** | **2.63** | **3.00** | **5.20** |
+
+  **Kill criterion 1 at the E1 level: passed** -- an exchange of 4-16 KiB is 2.5-3.0 us, a fifth of the 15-us line
+  and about tt-metal's all-gather (~5 us). The doorbell read over the NoC and the signal's atomic cost ~1 us over a
+  plain hop. What it does not include -- the exchange op's `CREDIT` / `WAIT_CREDIT` and its barrier on each card --
+  is stage 3's (`silicon_bench_mesh_exchange`), which gives the final verdict.
+- [ ] **The stage-2 stall** (`1795960810`, second process, `exchange` at 64 KiB): card 0's arrival word stopped at 5,932
+  of 6,001 in the sixth chain, after 3 x 8,000 rounds at 4-16 KiB and 5,931 at 64 KiB had passed in the same process,
+  and after the first process's whole `exchange` (8,000 rounds a size) had passed. Not located: the wait read only one
+  end's `ERROR`, so a failed sender or the other card's receiver would show as this timeout. What is ruled out:
+  - **a protocol deadlock**: `step290_eth_queue::the_benchs_exchange_sequence_runs_to_the_end_at_every_size` runs the
+    bench's sequence on ttsim (a two-link ping-pong, then the exchange at all four sizes, fresh movers each) and
+    checks every end afterwards (no error, every send acknowledged, one signal a transfer);
+  - **state left by the previous process**: each size restarts both links' movers (the mailbox zeroed to
+    `queue::END`, the list rewritten) and zeroes the credit words, and the first three sizes passed in that process;
+    a leftover would stop the first chain, not the 5,932nd round of the fourth size.
+
+  Still open: a silicon-only loss (a TT-link retransmit, a signal's atomic, a landing count that does not drain within
+  `LANDING`'s bound -- that one sets `ERROR` on the unchecked receiver), or the base firmware on E0 using the link at
+  this rate (~400,000 transfers/s over two links). The bench now dumps every end's mailbox (`Mover::state`) twice, 20 ms
+  apart, with both credit words, and parks every E1 before it panics, so a recurrence names the end that stopped. **The
+  panicked child of `1795960810` left all four E1s running** (queue mode, card 0's E1 reading tile (3, 4)'s credit
+  word over the NoC) and tiles (3, 4) / (4, 4) unscrubbed: harmless to the next run, whose `Mover::start` parks and
+  restarts each E1 and whose harness scrubs the tiles. `Mesh` parks its E1s on drop, which an unwinding panic runs.
 - [ ] `silicon_bench_mesh_exchange` (silicon, cards 0 and 1, sessions on every tile; written and compiled, **not run**;
   its chain checked on ttsim by `step291_mesh_gather::a_trace_of_chained_exchanges_replays`): a trace of 96 chained
   `Mesh::exchange`s of a decode row's halves (F32 `[1, 512]` and `[1, 2048]`, the bytes of BF16 `[1, 1024]` and
@@ -208,6 +240,37 @@ Design (2026-11-29, not built; after F2's silicon numbers):
 
 ### T5. Inkling 2 Mini on two cards (plan only until T1-T3 land)
 See "Inkling 2 Mini" below.
+
+## The per-byte slope, and striping over both links (2026-11-29, from stages 1 and 2)
+
+**Why ~22 GB/s a byte, not the wire's 48-51.** Stage 1's hop rises 1.41 -> 4.16 us from 4 to 64 KiB: 22.3 GB/s (the
+same 16 -> 64 KiB; GDDR to GDDR 20.5). E1 is store and forward, one core: a transfer's bytes are read into its stage
+over the NoC, then sent, then landed and written out over the other card's NoC, each stage done before the next
+starts. Their measured rates ([log](../learnings/performance-log.md#ethernet-and-800g): NoC in 128 KiB in 1.76 us, 74
+GB/s; the wire 48-51; NoC out 1.88 us, 70) in series give 1 / (1/74 + 1/49 + 1/70) = **20.8 GB/s**: the slope is the
+three stages added, not a request size or an in-flight cap (the reads are 16 KiB requests, all issued before one
+wait), and not Tensix L1 against GDDR (20.5 against 22.3). The fixed part, ~1.2 us a hop, is the record, the landing
+check, the acknowledgement and the loop.
+
+- **The lever for large transfers: pipeline a transfer's chunks** (read chunk `k + 1` while chunk `k` is on the wire
+  and the partner writes out `k - 1`), towards the slowest stage, the wire: ~2.2x a byte. It needs the landing buffer
+  in at least two halves and a record a chunk. Every large use gains: the data-parallel lane's gradient exchange
+  (2 MB: ~94 us a direction now, ~43 pipelined), prefill activations, Inkling's per-expert outputs.
+- **Striping a direction over both links** halves each link's bytes. Bounded from stage 1 (hop = 1.23 us + bytes /
+  22.3 GB/s; a striped transfer is the slower half plus a second signal to wait for):
+  - decode gathers: 4 KiB 1.41 -> ~1.32 us, 16 KiB 1.96 -> ~1.60: at most 0.4 us x 97 gathers = **0.04 ms a step
+    (0.6%)**, under the 3% rule. Not built for decode.
+  - an exchange (both directions at once, which every gather and all-reduce is) already uses both links, one a
+    direction; striped, each E1 would both send and land, and one core does both stages of both directions in turn: the
+    same bytes through each core, **no gain** for a symmetric exchange.
+  - one-way bulk (a pipeline's activations card 0 -> card 1): ~2x a byte (2 MB: ~94 -> ~47 us; ~21 with chunks
+    pipelined as well).
+  - Costs: two lists to reload a transfer, two signals to wait for (one word counting to two: the same op), and a
+    sender's E1 busier on both links.
+  - `silicon_bench_eth_hop::ping_pong_striped` measures it (8, 32 and 128 KiB, one link against both).
+- **Would stage 2 or 3 show the slope?** Stage 2's exchange does (3.00 -> 5.20 us, 16 -> 64 KiB: 22.3 GB/s); stage
+  3's mesh bench does for GDDR pieces in vectored transfers (`[1, 512]` against `[1, 2048]` F32: 64 against 256 KiB a
+  card, the latter two transfers).
 
 ## Inkling 2 Mini across two cards (expert parallelism)
 

@@ -624,3 +624,184 @@ fn a_vectored_entry_gathers_pieces_into_one_send_and_scatters_them() {
         }
     });
 }
+
+/// Stage 2 of F2's silicon run in one process, the way `silicon_bench_eth_hop`
+/// drives it: a two-link ping-pong, then the exchange chain at 4, 8, 16 and
+/// 64 KiB, fresh movers for each size, each card's arrivals its next round's
+/// doorbell, the host raising both limits a chain at a time. Run
+/// `1795960810`'s second `exchange` stalled on silicon in its 64 KiB chain
+/// (card 0's arrivals stuck at 5,932 of 6,001); this is the protocol with no
+/// silicon timing, over enough rounds that a missing ring, a lost signal or a
+/// limit off by one would stop it. Every end's state is checked at the end:
+/// no error, every send acknowledged, one signal a transfer.
+#[test]
+fn the_benchs_exchange_sequence_runs_to_the_end_at_every_size() {
+    use tt_kernels::link::EndState;
+    in_two_chips(|a, wa, b, wb| {
+        let (ta, tb) = (tensix(3, 4), tensix(4, 4));
+        const DST: u32 = 0x10_0000;
+        const ROUNDS: u32 = 60;
+        const CHAINS: u32 = 3;
+        let (out, home) = (link(0), link(1));
+        // The two-link ping-pong first, as the bench ran it.
+        {
+            let data = pattern(4096, 9);
+            a.write_fenced(wa, ta, 0x8_0000, &data).unwrap();
+            let mut mo = Mover::start(a, wa, b, wb, out, tt_firmware_images::ETH_E1).unwrap();
+            let mut mh = Mover::start(a, wa, b, wb, home, tt_firmware_images::ETH_E1).unwrap();
+            mh.load_queue(
+                b,
+                wb,
+                Dir::BToA,
+                Doorbell::Ready,
+                &[Transfer {
+                    src: Source::Tensix(tb, DST),
+                    dst: Dest::Tensix(ta, DST),
+                    len: 4096,
+                    signal: Signal::Ethernet(out.a),
+                }],
+                ROUNDS,
+            )
+            .unwrap();
+            mo.load_queue(
+                a,
+                wa,
+                Dir::AToB,
+                Doorbell::Ready,
+                &[Transfer {
+                    src: Source::Tensix(ta, 0x8_0000),
+                    dst: Dest::Tensix(tb, DST),
+                    len: 4096,
+                    signal: Signal::Ethernet(home.b),
+                }],
+                ROUNDS,
+            )
+            .unwrap();
+            mo.ring(a, wa, Dir::AToB, 1).unwrap();
+            mo.wait_word(a, wa, out.a, out.a.coord(), mover::queue::READY, ROUNDS + 1)
+                .unwrap();
+            assert_eq!(read(a, wa, ta, u64::from(DST), 4096), data);
+            for l in [out, home] {
+                a.park_e1(wa, l.a).unwrap();
+                b.park_e1(wb, l.b).unwrap();
+            }
+        }
+        for len in [4u32 << 10, 8 << 10, 16 << 10, 64 << 10] {
+            let (h0, h1) = (
+                pattern(len as usize, len as u8 ^ 1),
+                pattern(len as usize, len as u8 ^ 2),
+            );
+            a.write_fenced(wa, ta, u64::from(DST), &h0).unwrap();
+            a.write_fenced(wa, ta, u64::from(DST + len), &vec![0xEE; len as usize])
+                .unwrap();
+            b.write_fenced(wb, tb, u64::from(DST), &vec![0xEE; len as usize])
+                .unwrap();
+            b.write_fenced(wb, tb, u64::from(DST + len), &h1).unwrap();
+            a.write_fenced(wa, ta, u64::from(CREDIT), &[0; 16]).unwrap();
+            b.write_fenced(wb, tb, u64::from(CREDIT), &[0; 16]).unwrap();
+            let mut mo = Mover::start(a, wa, b, wb, out, tt_firmware_images::ETH_E1).unwrap();
+            let mut mh = Mover::start(a, wa, b, wb, home, tt_firmware_images::ETH_E1).unwrap();
+            mo.load_queue(
+                a,
+                wa,
+                Dir::AToB,
+                Doorbell::Tensix(ta, CREDIT),
+                &[Transfer {
+                    src: Source::Tensix(ta, DST),
+                    dst: Dest::Tensix(tb, DST),
+                    len,
+                    signal: Signal::Tensix(tb, CREDIT),
+                }],
+                1,
+            )
+            .unwrap();
+            mh.load_queue(
+                b,
+                wb,
+                Dir::BToA,
+                Doorbell::Tensix(tb, CREDIT),
+                &[Transfer {
+                    src: Source::Tensix(tb, DST + len),
+                    dst: Dest::Tensix(ta, DST + len),
+                    len,
+                    signal: Signal::Tensix(ta, CREDIT),
+                }],
+                1,
+            )
+            .unwrap();
+            let mut done = 0u32;
+            for chain in 0..CHAINS {
+                let to = done + ROUNDS;
+                mh.set_queue_limit(b, wb, Dir::BToA, to).unwrap();
+                mo.set_queue_limit(a, wa, Dir::AToB, to).unwrap();
+                if chain == 0 {
+                    a.write32(wa, ta, u64::from(CREDIT), 1).unwrap();
+                    let _ = a.read32(wa, ta, u64::from(CREDIT)).unwrap();
+                    b.write32(wb, tb, u64::from(CREDIT), 1).unwrap();
+                }
+                mo.wait_word(a, wa, home.a, ta, u64::from(CREDIT), to + 1)
+                    .unwrap_or_else(|e| panic!("{len} B, chain {chain}, card 0: {e}"));
+                mh.wait_word(b, wb, out.b, tb, u64::from(CREDIT), to + 1)
+                    .unwrap_or_else(|e| panic!("{len} B, chain {chain}, card 1: {e}"));
+                done = to;
+            }
+            let whole: Vec<u8> = h0.iter().chain(&h1).copied().collect();
+            assert_eq!(
+                read(a, wa, ta, u64::from(DST), 2 * len as usize),
+                whole,
+                "{len} B, card 0"
+            );
+            assert_eq!(
+                read(b, wb, tb, u64::from(DST), 2 * len as usize),
+                whole,
+                "{len} B, card 1"
+            );
+            a.tick(300_000);
+            let n = done;
+            let ends: [(EndState, EndState); 2] = [out, home].map(|l| {
+                (
+                    Mover::state(a, wa, l.a).unwrap(),
+                    Mover::state(b, wb, l.b).unwrap(),
+                )
+            });
+            let (s_out, r_out) = ends[0];
+            let (r_home, s_home) = ends[1];
+            for (who, st) in [("out sender", s_out), ("home sender", s_home)] {
+                assert_eq!(
+                    (st.error, st.issued, st.sent, st.acked),
+                    (0, n, n, n),
+                    "{len} B, {who}: {st:?}"
+                );
+            }
+            for (who, st) in [("out receiver", r_out), ("home receiver", r_home)] {
+                assert_eq!(
+                    (st.error, st.received, st.signalled),
+                    (0, n, n),
+                    "{len} B, {who}: {st:?}"
+                );
+            }
+            for l in [out, home] {
+                a.park_e1(wa, l.a).unwrap();
+                b.park_e1(wb, l.b).unwrap();
+            }
+        }
+    });
+}
+
+/// `Mover::state` tells a running end from a parked one: a running end's
+/// heartbeat moves between two reads, a parked end's does not.
+#[test]
+fn an_ends_state_tells_running_from_parked() {
+    in_two_chips(|a, wa, b, wb| {
+        let l = link(0);
+        let _m = Mover::start(a, wa, b, wb, l, tt_firmware_images::ETH_E1).unwrap();
+        let beat = |a: &mut Dev<'_>| Mover::state(a, wa, l.a).unwrap().heartbeat;
+        let h0 = beat(a);
+        a.tick(100_000);
+        assert_ne!(beat(a), h0, "a running end's heartbeat moves");
+        a.park_e1(wa, l.a).unwrap();
+        let h1 = beat(a);
+        a.tick(100_000);
+        assert_eq!(beat(a), h1, "a parked end's heartbeat stands");
+    });
+}

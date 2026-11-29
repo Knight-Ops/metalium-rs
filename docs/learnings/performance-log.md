@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [F2: an Ethernet hop and a two-card exchange, device-driven](#f2-an-ethernet-hop-and-a-two-card-exchange-device-driven-2026-11-29-cards-0-and-1) | 2026-11-29 | E1 queue mode, no host a transfer: a hop 1.41 / 1.58 / 1.96 / 4.16 us at 4 / 8 / 16 / 64 KiB, an exchange round through Tensix credit words **2.46 / 2.63 / 3.00 / 5.20 us**: kill criterion 1 passed at the E1 level (15 us); 22 GB/s a byte (store and forward); one stall in a second process at 64 KiB, open |
 | [B's read table read in place: the merge's 0.4 ms back](#bs-read-table-read-in-place-the-merges-04-ms-back-2026-11-28-card-1) | 2026-11-28 | the merged tree's +0.40 / +0.41 ms on Inkling 2 Mini bisected to main's `c8ec5e5` (a per-record copy of B's read table out of L1); the table kept in B's local data RAM and read in place: **85.2 / 91.6 ms** again, the gather's tile read 216.6 -> 213.6 cycles; card 1 |
 | [`SILU` on a decode row's rows](#silu-on-a-decode-rows-rows-2026-11-28-card-1) | 2026-11-28 | Qwen3.5-4B's lone `silu` row-limited after the golden's re-bless: -0.14 / -0.16 ms a decode step (-0.4%) |
 | [Inkling 2 Mini: broadcasts left to the kernels](#inkling-2-mini-broadcasts-left-to-the-kernels-2026-11-28-card-1) | 2026-11-28 | the model's `expand` copies (convolution lags, expert and router weights) left to the kernels' column broadcast: **85.2 ms** on `Tt` (from 91.5), 91.6 on `TtBackend` (from 97.9), the same tokens; phase 4 done at 108.5 -> 85.2; card 1 |
@@ -484,6 +485,44 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## F2: an Ethernet hop and a two-card exchange, device-driven (2026-11-29, cards 0 and 1)
+
+Roadmap W10, `docs/plans/tensor-parallelism.md` T1. The E1 movers' queue mode: lists loaded once, each transfer started
+by a doorbell (E1's own word, or a Tensix credit word E1 reads over the NoC) with no host write, the receiver signalling
+by a NoC atomic. **Conditions:** tree `6b23252`, release, cards 0 and 1 (two p150a, two links), AICLK 1350 MHz, E1
+counter 1350 MHz, GDDR 16000 MT/s x 8; run by the owner; the host was building and running ttsim for another agent at
+the time, so host-timed rows may be noisier (p10-p90 spreads were under 0.01 us). Each row: the median of 7 chains of
+1,000 round trips (or rounds) after a warm-up chain, host-timed from one ring to the last arrival, checked bit for bit.
+
+- **Stage 1, run `1795960778`** (`silicon_eth_clock`, `silicon_bench_eth_hop::ping_pong_one_link`; both processes passed):
+
+  | one link, Tensix L1 -> Tensix L1, a hop (half a round trip) | 4 KiB | 8 KiB | 16 KiB | 64 KiB |
+  |---|--:|--:|--:|--:|
+  | host | 1.406 us | 1.583 | 1.961 | 4.163 |
+  | card 0's E1 counter (99 consecutive round trips) | 1.472 | 1.649 | 2.021 | 4.224 |
+
+- **Stage 2, run `1795960810`**, first process (passed):
+
+  | | 4 KiB | 8 KiB | 16 KiB | 64 KiB |
+  |---|--:|--:|--:|--:|
+  | hop over two links (out on one, back on the other) | 1.555 us | 1.738 | 2.102 | 4.310 |
+  | hop, one link, GDDR -> GDDR | 1.654 | | 2.254 | |
+  | **exchange round**: both cards send a half at once, each on its link, rung through a Tensix credit word read over the NoC, signalled into the other card's | **2.458** | **2.631** | **2.998** | **5.199** |
+
+  Second process: `exchange` stalled in its 64 KiB chain after 4 / 8 / 16 KiB passed with the same numbers (card 0's
+  arrival word 5,932 of 6,001; `TimedOut { seq: 6001, acked: 5932 }`). Not located (the plan's T1 entry lists what
+  is ruled out); the bench now dumps every end's state on a stall.
+
+- **What it means:** an exchange of a decode row's half (4-16 KiB) costs 2.5-3.0 us on the E1s, against the 15-us kill
+  line and tt-metal's ~5-us all-gather. The doorbell read and the signal's atomic add ~1 us to a hop. The per-byte
+  slope is 22.3 GB/s (4 -> 64 KiB), the store-and-forward stages in series (NoC in 74, wire ~49, NoC out 70 GB/s ->
+  20.8), not the wire. The op and barrier a split step adds to each exchange are stage 3's (`silicon_bench_mesh_exchange`).
+
+```
+cargo xtask bench --release --device all --filter silicon_eth_clock --filter silicon_bench_eth_hop::ping_pong_one_link
+cargo xtask bench --release --device all --filter silicon_bench_eth_hop::exchange --filter silicon_bench_eth_hop::ping_pong_two_links --filter silicon_bench_eth_hop::gddr_hop
+```
 
 ## B's read table read in place: the merge's 0.4 ms back (2026-11-28, card 1)
 

@@ -34,7 +34,9 @@ use tt_device::tlb::WindowKind;
 use tt_device::Window;
 use tt_isa::eth::mover::{self, event as ev};
 use tt_isa::noc::{Noc0, NocCoord};
-use tt_kernels::link::{discover, Dest, Dir, Doorbell, Link, Mover, Signal, Source, Transfer};
+use tt_kernels::link::{
+    discover, Dest, Dir, Doorbell, Link, LinkError, Mover, Signal, Source, Transfer,
+};
 use tt_tests::bench::{pattern, report, with_cards, Conditions, Stats};
 use tt_tests::harness::{tile, Dev};
 
@@ -113,6 +115,40 @@ impl Pair<'_> {
     }
 }
 
+/// A wait that failed: every end of `links` read twice, 20 ms apart (a
+/// heartbeat that moved is an end still running its loop), with both cards'
+/// credit words; then every E1 of `links` parked, so the child leaves no
+/// mover running; then the panic. Run `1795960810`'s `exchange` stalled with
+/// only one end's `ERROR` checked: a failed sender reads as a timeout.
+fn stalled(p: &mut Pair<'_>, links: &[Link], what: &str, e: LinkError) -> ! {
+    for sample in 0..2 {
+        for l in links {
+            let a = Mover::state(p.a, &p.wa, l.a);
+            let b = Mover::state(p.b, &p.wb, l.b);
+            println!(
+                "MEASURE stall {what}, sample {sample}, link X {} <-> X {}: card 0 end {a:?}",
+                l.a.x(),
+                l.b.x()
+            );
+            println!(
+                "MEASURE stall {what}, sample {sample}, link X {} <-> X {}: card 1 end {b:?}",
+                l.a.x(),
+                l.b.x()
+            );
+        }
+        let ca = p.a.read32(&p.wa, p.ta, u64::from(CREDIT));
+        let cb = p.b.read32(&p.wb, p.tb, u64::from(CREDIT));
+        println!(
+            "MEASURE stall {what}, sample {sample}: credit words card 0 {ca:?}, card 1 {cb:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    for l in links {
+        p.park(*l);
+    }
+    panic!("{what}: {e}");
+}
+
 /// Run chains of round trips on a started pair of queues whose card-0 end is
 /// rung by `READY` at `at` and bounded by `LIMIT` at `ends` (both senders):
 /// the host raises both limits by `ROUND_TRIPS`, rings card 0 once if it has
@@ -137,8 +173,14 @@ fn chains(
             m.ring(p.a, &p.wa, a_end.0, 1).unwrap();
         }
         // Card 0's doorbell: its ring plus one a return.
-        m.wait_word(p.a, &p.wa, a_end.1.a, bell.0, bell.1, to + 1)
-            .unwrap();
+        if let Err(e) = m.wait_word(p.a, &p.wa, a_end.1.a, bell.0, bell.1, to + 1) {
+            let links = if a_end.1 == b_end.1 {
+                vec![a_end.1]
+            } else {
+                vec![a_end.1, b_end.1]
+            };
+            stalled(p, &links, "a ping-pong chain", e);
+        }
         let t = t0.elapsed();
         if chain > 0 {
             us.push(t.as_secs_f64() * 1e6 / f64::from(ROUND_TRIPS));
@@ -242,8 +284,9 @@ fn traced_hops(p: &mut Pair<'_>, m: &Mover, l: Link) -> Stats {
         let _ = p.b.read32(&p.wb, l.b.coord(), mover::queue::LIMIT).unwrap();
         m.set_queue_limit(p.a, &p.wa, Dir::AToB, to).unwrap();
         let h = Instant::now();
-        m.wait_word(p.a, &p.wa, l.a, l.a.coord(), mover::queue::READY, to + 1)
-            .unwrap();
+        if let Err(e) = m.wait_word(p.a, &p.wa, l.a, l.a.coord(), mover::queue::READY, to + 1) {
+            stalled(p, &[l], "the E1-counter chain", e);
+        }
         h
     };
     let h0 = run(p, issued + 1);
@@ -322,15 +365,16 @@ fn ping_pong_two_links() {
                 if chain == 0 {
                     mo.ring(p.a, &p.wa, Dir::AToB, 1).unwrap();
                 }
-                mo.wait_word(
+                if let Err(e) = mo.wait_word(
                     p.a,
                     &p.wa,
                     out.a,
                     out.a.coord(),
                     mover::queue::READY,
                     to + 1,
-                )
-                .unwrap();
+                ) {
+                    stalled(p, &[out, home], &format!("two links {} KiB", len >> 10), e);
+                }
                 if chain > 0 {
                     us.push(t0.elapsed().as_secs_f64() * 1e6 / f64::from(ROUND_TRIPS));
                 }
@@ -414,10 +458,22 @@ fn exchange() {
                     let _ = p.a.read32(&p.wa, ta, u64::from(CREDIT)).unwrap();
                     p.b.write32(&p.wb, tb, u64::from(CREDIT), 1).unwrap();
                 }
-                mo.wait_word(p.a, &p.wa, home.a, ta, u64::from(CREDIT), to + 1)
-                    .unwrap();
-                mh.wait_word(p.b, &p.wb, out.b, tb, u64::from(CREDIT), to + 1)
-                    .unwrap();
+                if let Err(e) = mo.wait_word(p.a, &p.wa, home.a, ta, u64::from(CREDIT), to + 1) {
+                    stalled(
+                        p,
+                        &[out, home],
+                        &format!("exchange {} KiB, card 0", len >> 10),
+                        e,
+                    );
+                }
+                if let Err(e) = mh.wait_word(p.b, &p.wb, out.b, tb, u64::from(CREDIT), to + 1) {
+                    stalled(
+                        p,
+                        &[out, home],
+                        &format!("exchange {} KiB, card 1", len >> 10),
+                        e,
+                    );
+                }
                 if chain > 0 {
                     us.push(t0.elapsed().as_secs_f64() * 1e6 / f64::from(ROUND_TRIPS));
                 }
@@ -512,6 +568,111 @@ fn gddr_hop() {
             assert!(got == data, "GDDR round trip");
             hop_report("F2 hop, one link, GDDR -> GDDR", len, rtt);
             p.park(l);
+        }
+    });
+}
+
+/// Striping one direction over both links: a round trip of `total` bytes on
+/// one link, against the same bytes as two halves, one a link, each link's
+/// ping-pong running concurrently (each its own E1 pair). Host-timed over
+/// `ROUND_TRIPS` round trips. The striped round is the slower link's: the
+/// cross-link wait (a consumer waiting for two signals) is not in it.
+/// (`tensor-parallelism.md`, "Striping over both links".)
+#[test]
+#[ignore = "benchmark"]
+fn ping_pong_striped() {
+    pair(|p| {
+        assert!(p.links.len() >= 2, "both links up");
+        let links = [p.links[0], p.links[1]];
+        for total in [8u32 << 10, 32 << 10, 128 << 10] {
+            for striped in [false, true] {
+                let used: &[Link] = if striped { &links } else { &links[..1] };
+                let part = total / used.len() as u32;
+                let data = pattern(total as usize, total ^ 0x33);
+                p.a.write(&p.wa, p.ta, u64::from(SRC), &data).unwrap();
+                p.a.write_fenced(&p.wa, p.ta, u64::from(DST), &vec![0xEE; total as usize])
+                    .unwrap();
+                let (ta, tb) = (p.ta, p.tb);
+                let mut movers = Vec::new();
+                for (i, &l) in used.iter().enumerate() {
+                    let off = i as u32 * part;
+                    let mut m = p.start(l);
+                    m.load_queue(
+                        p.b,
+                        &p.wb,
+                        Dir::BToA,
+                        Doorbell::Ready,
+                        &[Transfer {
+                            src: Source::Tensix(tb, DST + off),
+                            dst: Dest::Tensix(ta, DST + off),
+                            len: part,
+                            signal: Signal::PartnerReady,
+                        }],
+                        1,
+                    )
+                    .unwrap();
+                    m.load_queue(
+                        p.a,
+                        &p.wa,
+                        Dir::AToB,
+                        Doorbell::Ready,
+                        &[Transfer {
+                            src: Source::Tensix(ta, SRC + off),
+                            dst: Dest::Tensix(tb, DST + off),
+                            len: part,
+                            signal: Signal::PartnerReady,
+                        }],
+                        1,
+                    )
+                    .unwrap();
+                    movers.push((m, l));
+                }
+                let mut us = Vec::new();
+                let mut done = 0u32;
+                for chain in 0..=CHAINS {
+                    let to = done + ROUND_TRIPS;
+                    for (m, _) in &movers {
+                        m.set_queue_limit(p.b, &p.wb, Dir::BToA, to).unwrap();
+                    }
+                    let _ = p.b.read32(&p.wb, used[0].b.coord(), mover::queue::LIMIT);
+                    let t0 = Instant::now();
+                    for (m, _) in &movers {
+                        m.set_queue_limit(p.a, &p.wa, Dir::AToB, to).unwrap();
+                        if chain == 0 {
+                            m.ring(p.a, &p.wa, Dir::AToB, 1).unwrap();
+                        }
+                    }
+                    for (m, l) in &movers {
+                        if let Err(e) =
+                            m.wait_word(p.a, &p.wa, l.a, l.a.coord(), mover::queue::READY, to + 1)
+                        {
+                            stalled(p, used, "striped ping-pong", e);
+                        }
+                    }
+                    if chain > 0 {
+                        us.push(t0.elapsed().as_secs_f64() * 1e6 / f64::from(ROUND_TRIPS));
+                    }
+                    done = to;
+                }
+                check(
+                    p,
+                    total,
+                    &data,
+                    if striped { "striped" } else { "one link" },
+                );
+                hop_report(
+                    if striped {
+                        "F2 hop, striped over two links, Tensix -> Tensix"
+                    } else {
+                        "F2 hop, one link (striping's baseline), Tensix -> Tensix"
+                    },
+                    total,
+                    us,
+                );
+                for &l in used {
+                    p.park(l);
+                }
+            }
         }
     });
 }
