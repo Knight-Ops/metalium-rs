@@ -466,6 +466,11 @@ at once, the two cards' writes now overlap, but each is bound by its own host ti
 persistent worker thread in `Mesh` for card 1, to merge when named. Lever 1 (one write that unit 0 fans out to start
 a trace's units) has its own lane since 2026-11-29 (owner-approved, W9).
 
+**The kept worker** (2026-11-29): `tp-mesh`'s `98f9547` cherry-picked (card 1's half of `Mesh::each_card` on one worker
+thread that lives as long as the mesh, no spawn a call; a panic in either half raised after both end). No change to the
+pair's calls. `step296` 5 of 5 on ttsim, `step291_mesh_gather` 12 of 12, `step293`, `step295`. Predicted (TP): the
+transformer at or under 4.20 ms, MNIST towards ~2.2 ms.
+
 **Levers, in order of size** (none the DP lane's to build; asked of the owners):
 1. **Start a trace's units without a `CALL` a unit** (W9, "The replay's start"; tt-kernels / firmware): one write that
    unit 0 fans out over the NoC. Saves ~0.4 ms a MNIST step here (~0.2 on one card): MNIST ~2.15 ms, **~1.2x**.
