@@ -128,11 +128,32 @@ struct Parts {
     cards: [Vec<Part>; 2],
 }
 
+/// A result held split (v2, `docs/plans/tensor-parallelism.md` T4): card `c`'s buffer is a
+/// whole-width tensor of which only its columns `cols[c]` hold the result yet. One exchange of
+/// those columns ([`TpEngine::gather`]) makes it replicated, done when an op reads it whole; an
+/// element-wise op on alike splits runs on each card's columns and stays split.
+#[derive(Clone, Debug)]
+struct Pending {
+    ids: [BufferId; 2],
+    cols: [Vec<(usize, usize)>; 2],
+}
+
 #[derive(Clone, Debug)]
 enum Placed {
     /// The same bits on both cards: card `c`'s buffer.
     Rep([BufferId; 2]),
     Parts(Parts),
+    Pending(Pending),
+}
+
+static AT_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// v1: every split result gathered at once, by the op that made it, whoever reads it. Off (the
+/// default), a split result is gathered only when an op reads it whole (v2). Process-wide; set
+/// by `TT_TP_GATHER=at-once` when an engine starts, for the ABBA against v2.
+#[doc(hidden)]
+pub fn probe_gather_at_once(on: bool) {
+    AT_ONCE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Card `c`'s columns of a split of `widths` (segments side by side): `(first column, width)` a
@@ -285,12 +306,21 @@ struct Map<'a> {
     placed: &'a HashMap<BufferId, Placed>,
     card: usize,
     op: &'static str,
+    /// Split results the op asked for whole: gathered, and the op run again ([`TpEngine::each`]).
+    missing: &'a std::cell::RefCell<Vec<BufferId>>,
 }
 
 impl Map<'_> {
     fn id(&self, id: BufferId) -> Result<BufferId, TtError> {
         match self.placed.get(&id) {
             Some(Placed::Rep(ids)) => Ok(ids[self.card]),
+            Some(Placed::Pending(_)) => {
+                self.missing.borrow_mut().push(id);
+                Err(TtError::Device(format!(
+                    "tensor parallelism: buffer {id} is split (gathered before {})",
+                    self.op
+                )))
+            }
             Some(Placed::Parts(p)) => Err(TtError::unsupported(format!(
                 "{}: a weight split over the cards ([{}, {}], `place_split`) is read only by a \
                  product of a replicated row of at most 32 rows, not by {}",
@@ -362,6 +392,16 @@ where
         reserve_tiles: usize,
     ) -> Result<Self, TtError> {
         let reserves = vec![Reserve::new(Elem::F32), Reserve::new(Elem::BF16)];
+        match std::env::var("TT_TP_GATHER").as_deref() {
+            Ok("at-once") => probe_gather_at_once(true),
+            Ok("lazy") => probe_gather_at_once(false),
+            Ok(other) => {
+                return Err(TtError::Device(format!(
+                    "TT_TP_GATHER={other}: `lazy` (the default) or `at-once` (v1)"
+                )))
+            }
+            Err(_) => {}
+        }
         mesh.sync()?;
         Ok(TpEngine {
             mesh,
@@ -405,22 +445,93 @@ where
         op: &'static str,
         mut f: impl FnMut(&mut DramBuffers, &mut Session<T>, &Map<'_>) -> Result<R, TtError>,
     ) -> Result<[R; 2], TtError> {
-        let Self {
-            placed, bufs, mesh, ..
-        } = self;
-        let m0 = Map {
-            placed,
-            card: 0,
-            op,
+        // A split result read whole is gathered first, and the op run again: ids are mapped as
+        // arguments, before an op does any work.
+        loop {
+            let missing = std::cell::RefCell::new(Vec::new());
+            let Self {
+                placed, bufs, mesh, ..
+            } = self;
+            let m0 = Map {
+                placed,
+                card: 0,
+                op,
+                missing: &missing,
+            };
+            let r0 = f(&mut bufs[0], mesh.card(0), &m0);
+            let missing = missing.into_inner();
+            if !missing.is_empty() {
+                for id in missing {
+                    self.gather(id)?;
+                }
+                continue;
+            }
+            let r0 = r0?;
+            let none = std::cell::RefCell::new(Vec::new());
+            let m1 = Map {
+                placed,
+                card: 1,
+                op,
+                missing: &none,
+            };
+            let r1 = f(&mut bufs[1], mesh.card(1), &m1)?;
+            return Ok([r0, r1]);
+        }
+    }
+
+    /// A split result made whole on both cards: each card's columns sent into the same columns
+    /// of the other's tensor, one exchange. Nothing for any other buffer.
+    fn gather(&mut self, id: BufferId) -> Result<(), TtError> {
+        let Some(Placed::Pending(p)) = self.placed.get(&id).cloned() else {
+            return Ok(());
         };
-        let r0 = f(&mut bufs[0], mesh.card(0), &m0)?;
-        let m1 = Map {
-            placed,
-            card: 1,
-            op,
+        let whole = [
+            self.bufs[0].operand(p.ids[0])?,
+            self.bufs[1].operand(p.ids[1])?,
+        ];
+        // Card `c`'s columns from its tensor into the same columns of the other's.
+        let views = |c: usize, of: usize| -> Result<Vec<DramTensor>, TtError> {
+            p.cols[of]
+                .iter()
+                .map(|&(col0, w)| whole[c].cols_view(col0, w).map_err(TtError::from))
+                .collect()
         };
-        let r1 = f(&mut bufs[1], mesh.card(1), &m1)?;
-        Ok([r0, r1])
+        let (sent0, sent1) = (views(0, 0)?, views(1, 1)?);
+        let (into0, into1) = (views(0, 1)?, views(1, 0)?);
+        let s0: Vec<&DramTensor> = sent0.iter().collect();
+        let s1: Vec<&DramTensor> = sent1.iter().collect();
+        let i0: Vec<&DramTensor> = into0.iter().collect();
+        let i1: Vec<&DramTensor> = into1.iter().collect();
+        if PARK_AT.load(std::sync::atomic::Ordering::Relaxed) == self.exchanges + 1 {
+            self.mesh.park_receiver(1)?;
+            *PARKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+        }
+        self.mesh.exchange_many_into([&s0, &s1], [&i0, &i1])?;
+        self.exchanges += 1;
+        self.placed.insert(id, Placed::Rep(p.ids));
+        Ok(())
+    }
+
+    /// Every split result gathered (in the order they were made): before a capture opens or
+    /// closes, so that no trace reads a result its replays do not complete.
+    fn gather_all(&mut self) -> Result<(), TtError> {
+        let mut pending: Vec<BufferId> = self
+            .placed
+            .iter()
+            .filter(|(_, p)| matches!(p, Placed::Pending(_)))
+            .map(|(&id, _)| id)
+            .collect();
+        pending.sort_unstable();
+        for id in pending {
+            self.gather(id)?;
+        }
+        Ok(())
+    }
+
+    /// [`TpEngine::rep_ids`], a split result gathered first.
+    fn whole_ids(&mut self, id: BufferId) -> Result<[BufferId; 2], TtError> {
+        self.gather(id)?;
+        self.rep_ids(id)
     }
 
     /// Both cards' results of one op, one replicated buffer.
@@ -452,6 +563,9 @@ where
     fn rep_ids(&self, id: BufferId) -> Result<[BufferId; 2], TtError> {
         match self.placed.get(&id) {
             Some(Placed::Rep(ids)) => Ok(*ids),
+            Some(Placed::Pending(_)) => Err(TtError::Device(format!(
+                "tensor parallelism: buffer {id} is split (gather it first)"
+            ))),
             Some(Placed::Parts(_)) => Err(TtError::unsupported(
                 "tensor parallelism: a weight split over the cards (`place_split`) cannot be read \
                  back whole",
@@ -580,6 +694,120 @@ where
         Ok(())
     }
 
+    /// An element-wise op on blocks of split results held alike (each card's columns at the same
+    /// places in each block, the blocks of one shape): run on each card's columns into a new split
+    /// result, no exchange (v2: `silu(gate) * up` on a split `gate|up`). `None` where the operands
+    /// are not split alike, or v1 gathers at once: the op then runs whole (each gathers first).
+    fn split_eltwise(
+        &mut self,
+        op: tt_kernels::tensor::Eltwise,
+        a: BlockArg,
+        b: Option<BlockArg>,
+        bf16: bool,
+    ) -> Result<Option<(BufferId, [usize; 2])>, TtError> {
+        if AT_ONCE.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let pending = |id: BufferId| match self.placed.get(&id) {
+            Some(Placed::Pending(p)) => Some(p.clone()),
+            _ => None,
+        };
+        let Some(pa) = pending(a.id) else {
+            return Ok(None);
+        };
+        let pb = match b {
+            Some(b) => match pending(b.id) {
+                Some(p) if b.dims == a.dims && b.at[0] == a.at[0] => Some((b, p)),
+                _ => return Ok(None),
+            },
+            None => None,
+        };
+        // Each card's columns inside a block, relative to its first column; `None` unless every
+        // one lies wholly inside it.
+        let inside = |p: &Pending, x: BlockArg, c: usize| -> Option<Vec<(usize, usize)>> {
+            let (lo, hi) = (x.at[1], x.at[1] + x.dims[1]);
+            let mut out = Vec::new();
+            for &(c0, w) in &p.cols[c] {
+                if c0 + w <= lo || c0 >= hi {
+                    continue;
+                }
+                if c0 < lo || c0 + w > hi {
+                    return None;
+                }
+                out.push((c0 - lo, w));
+            }
+            Some(out)
+        };
+        let mut cols: [Vec<(usize, usize)>; 2] = Default::default();
+        for c in 0..2 {
+            let Some(ca) = inside(&pa, a, c) else {
+                return Ok(None);
+            };
+            if let Some((b, pb)) = &pb {
+                if inside(pb, *b, c).as_ref() != Some(&ca) {
+                    return Ok(None);
+                }
+            }
+            cols[c] = ca;
+        }
+        let covered: usize = cols.iter().flatten().map(|&(_, w)| w).sum();
+        if covered != a.dims[1] {
+            return Ok(None);
+        }
+        let elem_of = |id: BufferId| self.bufs[0].operand(id).map(|t| t.elem);
+        let f32_in = elem_of(pa.ids[0])? == Elem::F32
+            && pb
+                .as_ref()
+                .map_or(Ok(true), |(_, p)| elem_of(p.ids[0]).map(|e| e == Elem::F32))?;
+        let out = match (bf16, f32_in) {
+            (true, _) => Elem::BF16,
+            (false, true) => Elem::F32,
+            (false, false) => return Ok(None),
+        };
+        let [rows, width] = a.dims;
+        let (id, whole) = self.destination(rows, width, out)?;
+        let result = (|| -> Result<(), TtError> {
+            use tt_kernels::tensor::BlockOperand;
+            for c in 0..2 {
+                let ta = self.bufs[c].operand(pa.ids[c])?;
+                let tb = pb
+                    .as_ref()
+                    .map(|(_, p)| self.bufs[c].operand(p.ids[c]))
+                    .transpose()?;
+                for &(o, w) in &cols[c] {
+                    let view = whole[c].cols_view(o, w).map_err(TtError::from)?;
+                    fn block(
+                        t: &DramTensor,
+                        x: BlockArg,
+                        o: usize,
+                        dims: [usize; 2],
+                    ) -> BlockOperand<'_> {
+                        BlockOperand {
+                            tensor: t,
+                            at: [x.at[0], x.at[1] + o],
+                            dims,
+                        }
+                    }
+                    let block = |t, x| block(t, x, o, [rows, w]);
+                    let bo = tb.as_ref().zip(pb.as_ref()).map(|(t, (x, _))| block(t, *x));
+                    self.mesh
+                        .card(c)
+                        .eltwise_blocks_into(op, block(&ta, a), bo, None, &view)
+                        .map_err(TtError::from)?;
+                }
+            }
+            let ids = self.rep_ids(id)?;
+            self.placed
+                .insert(id, Placed::Pending(Pending { ids, cols }));
+            Ok(())
+        })();
+        if let Err(e) = result {
+            self.free(id);
+            return Err(e);
+        }
+        Ok(Some((id, [rows, width])))
+    }
+
     /// `op(A) @ op(B)` with a result of `out`: split over the cards where `B` is (module docs),
     /// else on both cards whole.
     fn product(
@@ -592,7 +820,7 @@ where
         out: Elem,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (route, budget) = (self.route, self.budget);
-        let a_ids = self.rep_ids(a).map_err(|_| {
+        let a_ids = self.whole_ids(a).map_err(|_| {
             TtError::unsupported(
                 "tensor parallelism: a product's `A` split over the cards (only `B` is dealt)",
             )
@@ -602,6 +830,7 @@ where
         // Each card's `B` parts: (its tensor, first output column, width).
         let mut dealt: [Vec<(DramTensor, usize, usize)>; 2] = Default::default();
         let n;
+        self.gather(b)?;
         match self.placed.get(&b).cloned() {
             Some(Placed::Parts(p)) => {
                 if tb {
@@ -655,6 +884,7 @@ where
                     }
                 }
             }
+            Some(Placed::Pending(_)) => unreachable!("gathered above"),
             None => return Err(TtError::Device(format!("no device buffer {b}"))),
         }
         let (id, whole) = self.destination(m, n, out)?;
@@ -673,25 +903,14 @@ where
                         .map_err(TtError::from)?;
                 }
             }
-            // Card `c`'s columns from its tensor into the same columns of the other's.
-            let views = |c: usize, of: usize| -> Result<Vec<DramTensor>, TtError> {
-                dealt[of]
-                    .iter()
-                    .map(|(_, col0, w)| whole[c].cols_view(*col0, *w).map_err(TtError::from))
-                    .collect()
-            };
-            let (sent0, sent1) = (views(0, 0)?, views(1, 1)?);
-            let (into0, into1) = (views(0, 1)?, views(1, 0)?);
-            let s0: Vec<&DramTensor> = sent0.iter().collect();
-            let s1: Vec<&DramTensor> = sent1.iter().collect();
-            let i0: Vec<&DramTensor> = into0.iter().collect();
-            let i1: Vec<&DramTensor> = into1.iter().collect();
-            if PARK_AT.load(std::sync::atomic::Ordering::Relaxed) == self.exchanges + 1 {
-                self.mesh.park_receiver(1)?;
-                *PARKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+            // Held split: gathered when an op reads it whole (v2), or now (v1).
+            let ids = self.rep_ids(id)?;
+            let cols = [0, 1].map(|c| dealt[c].iter().map(|(_, c0, w)| (*c0, *w)).collect());
+            self.placed
+                .insert(id, Placed::Pending(Pending { ids, cols }));
+            if AT_ONCE.load(std::sync::atomic::Ordering::Relaxed) {
+                self.gather(id)?;
             }
-            self.mesh.exchange_many_into([&s0, &s1], [&i0, &i1])?;
-            self.exchanges += 1;
             Ok(())
         })();
         if let Err(e) = result {
@@ -742,9 +961,10 @@ where
                 "tensor parallelism: a weight split along dimension {dim} (its columns, 1, only)"
             )));
         }
+        self.gather(id)?;
         let ids = match self.placed.get(&id) {
             Some(Placed::Rep(ids)) => *ids,
-            Some(Placed::Parts(_)) => {
+            Some(Placed::Parts(_)) | Some(Placed::Pending(_)) => {
                 return Err(TtError::Device(format!(
                     "tensor parallelism: buffer {id} is split already"
                 )))
@@ -837,15 +1057,15 @@ where
         Ok(self.rep(r)?.0)
     }
     fn download(&mut self, id: BufferId) -> Result<Vec<f32>, TtError> {
-        let ids = self.rep_ids(id)?;
+        let ids = self.whole_ids(id)?;
         self.bufs[0].download(self.mesh.card(0), ids[0])
     }
     fn download_bits(&mut self, id: BufferId) -> Result<Vec<u32>, TtError> {
-        let ids = self.rep_ids(id)?;
+        let ids = self.whole_ids(id)?;
         self.bufs[0].download_bits(self.mesh.card(0), ids[0])
     }
     fn download_bf16(&mut self, id: BufferId) -> Result<Vec<u16>, TtError> {
-        let ids = self.rep_ids(id)?;
+        let ids = self.whole_ids(id)?;
         self.bufs[0].download_bf16(self.mesh.card(0), ids[0])
     }
     fn free(&mut self, id: BufferId) {
@@ -853,7 +1073,9 @@ where
             return;
         };
         let card_ids: Vec<(usize, BufferId)> = match &p {
-            Placed::Rep(ids) => vec![(0, ids[0]), (1, ids[1])],
+            Placed::Rep(ids) | Placed::Pending(Pending { ids, .. }) => {
+                vec![(0, ids[0]), (1, ids[1])]
+            }
             Placed::Parts(parts) => (0..2)
                 .flat_map(|c| parts.cards[c].iter().map(move |part| (c, part.id)))
                 .collect(),
@@ -1053,6 +1275,27 @@ where
         c: Option<BufferId>,
         bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if c.is_none() {
+            let whole = |id: BufferId| -> Result<Option<BlockArg>, TtError> {
+                match self.placed.get(&id) {
+                    Some(Placed::Pending(p)) => {
+                        let t = self.bufs[0].operand(p.ids[0])?;
+                        Ok(Some(BlockArg {
+                            id,
+                            at: [0, 0],
+                            dims: [t.rows, t.cols],
+                        }))
+                    }
+                    _ => Ok(None),
+                }
+            };
+            let (ba, bb) = (whole(a)?, b.map(whole).transpose()?);
+            if let (Some(ba), true) = (ba, b.is_none() || bb.flatten().is_some()) {
+                if let Some(r) = self.split_eltwise(op, ba, bb.flatten(), bf16)? {
+                    return Ok(r);
+                }
+            }
+        }
         self.rep_op("eltwise", |bf, s, m| {
             bf.eltwise_op_as(
                 s,
@@ -1072,6 +1315,11 @@ where
         c: Option<BlockArg>,
         bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if c.is_none() {
+            if let Some(r) = self.split_eltwise(op, a, b, bf16)? {
+                return Ok(r);
+            }
+        }
         self.rep_op("eltwise", |bf, s, m| {
             bf.eltwise_blocks_as(
                 s,
@@ -1470,6 +1718,7 @@ where
                 "tensor parallelism: a capture is open".into(),
             ));
         }
+        self.gather_all()?;
         self.idle()?;
         self.mesh.begin_trace()?;
         self.next_capture += 1;
@@ -1483,7 +1732,13 @@ where
         let k = self
             .capturing
             .ok_or_else(|| TtError::Device("tensor parallelism: no capture is open".into()))?;
+        // No trace leaves a result split: its replays would not complete it for a reader after.
+        let gathered = self.gather_all();
         let t = self.mesh.end_trace();
+        if let Err(e) = gathered {
+            self.capturing = None;
+            return Err(e);
+        }
         self.capturing = None;
         let t = t?;
         self.traces.insert(k, t);

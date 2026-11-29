@@ -449,6 +449,34 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
      then attention by head (the KV cache halved a card is the scaling win), then the head's pick; the row form
      after a meter of E1's small-request rate (measure before building). Striping a gather over both links
      (above) halves the byte time whichever is built.
+  8. [x] **v2 part 1 built (2026-11-29): results held split, gathered when read whole; `silu * up` on alike
+     splits.** `burn_tt::tp`: a split product's result is `Placed::Pending` (each card's columns of its whole-width
+     tensor), gathered (one exchange, `TpEngine::gather`) only when an op reads it whole: an op's ids are mapped
+     before it does any work, so `each` gathers what it was refused and runs the op again; a product's `A` and
+     `B`, downloads and `place_split` gather first; a capture gathers everything at its start and end, so no
+     trace leaves a result its replays would not complete. An element-wise op (`eltwise_blocks_as`,
+     `eltwise_op_as`, no third operand) on blocks of split results whose cards' columns lie at the same places
+     in each block runs on each card's columns into a new split result
+     (`Session::eltwise_blocks_into`, a view of a reserve run) with no exchange; `silu(gate) * up` on the split
+     `gate|up` is one. Anything else gathers first, still bit for bit. The model's `gate|up` product is F32 (its
+     `silu_mul_as` rounds once to BF16), so v1 gathered 256 F32 tiles a card (1 MiB) a layer there; v2 gathers
+     `silu * up`'s 128 BF16 tiles (256 KiB) as `down`'s `A`: **~-0.9 ms a step predicted at ~22 GB/s**
+     (24 x ~37 us), more than the table above assumed. **v1 kept behind it:** `TT_TP_GATHER=at-once`
+     (`tp::probe_gather_at_once`) gathers at the product, as before; delete it, and its row in
+     failed-approaches if v2 loses, once v2 measures better. **The reuse rule holds for lazy gathers**: a
+     destination is allocated (and the rule counted) at the product, and its gather comes then or later.
+     Gates (ttsim): `step292::silu_times_up_on_alike_splits_stays_split` (the chain `gate|up`, `silu * up`,
+     `down` bit for bit one card's, eager, in both modes: no exchange until `down`'s `A` in v2, the product's own
+     in v1; a block one tile column off runs whole, gathered first, bit for bit); mutation (every card's block
+     at its block's first column) fails it; the traced chain and the tied head now gather when read; step292
+     7 of 7, step291 15 of 15.
+     **Next (not built): attention by head.** `qkv` held split reaches RoPE (`rope_blocks`, by head), the
+     cache's writes (`scatter_rows_into` / `assign_rows`) and `attention_rows` as blocks of each card's heads;
+     each needs a split form as `split_eltwise` is for element-wise ops (the heads a card holds are contiguous
+     columns of each segment, `deal`), and the KV cache a placement of its own: each card's heads only, half
+     the GDDR (the scaling win), which the whole-width-with-valid-columns form here does not give. Then the
+     head's pick on halves (argmax on each card's vocabulary half, the (value, index) pairs exchanged, ties to
+     the lower id).
 - **Staged silicon order (mechanism first):** the column-view and view-exchange gates' silicon twins on cards 0 and 1,
   then `silicon_tp_decode`, then the bench; from the clean bench checkout.
 - Then T5 (Inkling's expert split), as "Inkling 2 Mini across two cards" below.

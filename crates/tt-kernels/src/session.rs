@@ -8150,6 +8150,54 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// [`Session::eltwise_blocks_as`] writing into `into` (a view of a tensor the caller holds,
+    /// `DramTensor::cols_view`), of `a`'s block's dims and the result's element type: tensor
+    /// parallelism's element-wise op on each card's columns of a whole-width tensor, which an
+    /// exchange then completes with no join (`docs/plans/tensor-parallelism.md` T4 v2). Any twin
+    /// of `into`'s allocation is dropped.
+    pub fn eltwise_blocks_into(
+        &mut self,
+        op: tensor::Eltwise,
+        a: tensor::BlockOperand<'_>,
+        b: Option<tensor::BlockOperand<'_>>,
+        c: Option<tensor::BlockOperand<'_>>,
+        into: &DramTensor,
+    ) -> Result<(), TensorError> {
+        use tensor::OpPadding;
+        self.drop_twin(into)?;
+        let op = op.in_mode(self.math);
+        let tiles = |x: &tensor::BlockOperand<'_>| x.dims[0].div_ceil(32) * x.dims[1].div_ceil(32);
+        let units = self.spread_for(tiles(&a).max(b.as_ref().map_or(0, tiles)));
+        let overlap = self.overlap();
+        let shapes: Vec<DramTensor> = [Some(a), b, c]
+            .into_iter()
+            .flatten()
+            .map(|x| x.shape_only())
+            .collect();
+        let (kind, _) = tensor::broadcast_of(op, &shapes[0], b.is_some().then(|| &shapes[1]))?;
+        let out = (into.elem == tensor::Elem::BF16).then_some(tensor::Elem::BF16);
+        let alloc = &mut self.dram_state()?.alloc;
+        let work = match crate::tile_op::eltwise_as(op, a, b, c, None, out).and_then(|o| {
+            o.map(|mut o| o.build_into(alloc, units, overlap, Some(into)))
+                .transpose()
+        }) {
+            Ok(Some(work)) => work,
+            other => {
+                other?;
+                return Err(TensorError::Shape(format!(
+                    "element-wise {:#x} on blocks: no SFPU program computes it",
+                    op.kind
+                )));
+            }
+        };
+        self.execute_on(work, units, RESET_BUDGET)?;
+        into.set_pad(match tensor::eltwise_rows(kind, a.dims[0]) {
+            32 => op.produces(&shapes.iter().collect::<Vec<_>>()),
+            _ => tensor::Pad::Undefined,
+        });
+        Ok(())
+    }
+
     /// `x^y` as `powf` (S4, 10.2d): `e^(y ln|x|)` and the special values, one
     /// SFPU op (`POW`, `POW_S`, `POW_I`); within `sfpu::ops::pow_bound`. `y`
     /// the same shape as `x`, a scalar, or an `I32` tensor (`as f32` in the

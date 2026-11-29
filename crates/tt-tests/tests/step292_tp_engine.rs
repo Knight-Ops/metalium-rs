@@ -185,6 +185,139 @@ fn a_corrupted_half_changes_the_product_in_every_stored_format() {
     });
 }
 
+/// v2's first part (`docs/plans/tensor-parallelism.md` T4 step 7): `silu(gate) * up` on a split
+/// `gate|up` product runs on each card's columns and stays split, so the chain gathers
+/// `silu * up`'s columns once (the next product's `A`), never `gate|up`'s; every result bit for
+/// bit one card's, eager and traced. v1 (`probe_gather_at_once`) gathers at the product. A block
+/// not split alike (one tile column off) runs whole: gathered first, still bit for bit.
+#[test]
+fn silu_times_up_on_alike_splits_stays_split() {
+    use burn_tt::BlockArg;
+    use tt_kernels::sfpu::ops::kind_sfpu;
+    with_engine(12, 1024, |e| {
+        let (m, k, ff) = (1usize, 256usize, 192usize);
+        let silu_mul = tt_kernels::tensor::Eltwise {
+            kind: kind_sfpu::SILU_MUL,
+            scalar: 0.0,
+            scalar2: 0.0,
+        };
+        let (a, w1, w2) = (
+            fractions(7, m * k),
+            fractions(8, k * 2 * ff),
+            fractions(9, ff * k),
+        );
+        let x = e.upload(&a, m, k).unwrap();
+        let (gu_rep, gu) = weight(e, &w1, k, &[ff, ff]);
+        let (down_rep, down) = weight(e, &w2, ff, &[k]);
+        let blocks = |id: BufferId, shift: usize| {
+            (
+                BlockArg {
+                    id,
+                    at: [0, shift],
+                    dims: [m, ff],
+                },
+                BlockArg {
+                    id,
+                    at: [0, ff + shift],
+                    dims: [m, ff - shift.min(ff)],
+                },
+            )
+        };
+        // One card's chain.
+        let one = |e: &mut E<'_>, gu: BufferId, down: BufferId| {
+            let (y, _) = e.matmul_dram(x, false, gu, false).unwrap();
+            let (g, u) = blocks(y, 0);
+            let (h, _) = e
+                .eltwise_blocks_as(silu_mul, g, Some(u), None, false)
+                .unwrap();
+            let (z, _) = e.matmul_dram(h, false, down, false).unwrap();
+            let out = (e.download(h).unwrap(), e.download(z).unwrap());
+            for b in [y, h, z] {
+                e.free(b);
+            }
+            out
+        };
+        let want = one(e, gu_rep, down_rep);
+        for at_once in [false, true] {
+            burn_tt::tp::probe_gather_at_once(at_once);
+            let x0 = e.exchanges();
+            let (y, _) = e.matmul_dram(x, false, gu, false).unwrap();
+            assert_eq!(
+                e.exchanges() - x0,
+                u64::from(at_once),
+                "at once {at_once}: gate|up"
+            );
+            let (g, u) = blocks(y, 0);
+            let (h, _) = e
+                .eltwise_blocks_as(silu_mul, g, Some(u), None, false)
+                .unwrap();
+            assert_eq!(
+                e.exchanges() - x0,
+                u64::from(at_once),
+                "at once {at_once}: silu * up"
+            );
+            let (z, _) = e.matmul_dram(h, false, down, false).unwrap();
+            // v2: `silu * up` gathered as the product's `A`; `down`'s own at its read.
+            let (got_h, got_z) = (e.download(h).unwrap(), e.download(z).unwrap());
+            assert_eq!(
+                e.exchanges() - x0,
+                2,
+                "at once {at_once}: two gathers either way"
+            );
+            assert_eq!(bits(&got_h), bits(&want.0), "at once {at_once}: silu * up");
+            assert_eq!(bits(&got_z), bits(&want.1), "at once {at_once}: down");
+            for b in [y, h, z] {
+                e.free(b);
+            }
+        }
+        burn_tt::tp::probe_gather_at_once(false);
+        // Not alike: the blocks a tile column on, so each card's columns straddle them.
+        let (y, _) = e.matmul_dram(x, false, gu, false).unwrap();
+        let (yr, _) = e.matmul_dram(x, false, gu_rep, false).unwrap();
+        let (g, u) = (
+            BlockArg {
+                id: y,
+                at: [0, 32],
+                dims: [m, ff],
+            },
+            BlockArg {
+                id: y,
+                at: [0, ff + 32],
+                dims: [m, ff - 32],
+            },
+        );
+        let g = BlockArg {
+            dims: [m, ff - 32],
+            ..g
+        };
+        let x0 = e.exchanges();
+        let (h, _) = e
+            .eltwise_blocks_as(silu_mul, g, Some(u), None, false)
+            .unwrap();
+        assert_eq!(
+            e.exchanges() - x0,
+            1,
+            "a block not split alike is gathered first"
+        );
+        let (hr, _) = e
+            .eltwise_blocks_as(
+                silu_mul,
+                BlockArg { id: yr, ..g },
+                Some(BlockArg { id: yr, ..u }),
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            bits(&e.download(h).unwrap()),
+            bits(&e.download(hr).unwrap())
+        );
+        for b in [x, gu_rep, gu, down_rep, down, y, yr, h, hr] {
+            e.free(b);
+        }
+    });
+}
+
 #[test]
 fn a_tied_head_is_dealt_by_row_views() {
     with_engine(12, 1024, |e| {
@@ -194,8 +327,14 @@ fn a_tied_head_is_dealt_by_row_views() {
         let before = e.exchanges();
         let (c, dims) = e.matmul_dram(x, false, table, true).unwrap();
         assert_eq!(dims, [1, v]);
-        assert_eq!(e.exchanges(), before + 1, "the head was dealt and gathered");
+        // Held split (v2) until it is read whole.
+        assert_eq!(
+            e.exchanges(),
+            before,
+            "the head was dealt, not yet gathered"
+        );
         let got = e.download(c).unwrap();
+        assert_eq!(e.exchanges(), before + 1, "gathered when read");
         burn_tt::tp::probe_whole_products(true);
         let (w, _) = e.matmul_dram(x, false, table, true).unwrap();
         burn_tt::tp::probe_whole_products(false);
@@ -350,11 +489,16 @@ fn consumer_reads_intact(e: &mut E<'_>) -> bool {
 
 #[test]
 fn a_freed_destination_waits_two_exchanges() {
+    // Gathered at once (v1), so the next gather follows its consumer closely: the hazard the rule
+    // guards. Held split (v2) a gather comes later still, never earlier, than its destination's
+    // allocation, which the rule is counted from, so the rule covers it too.
     with_engine(12, 1024, |e| {
+        burn_tt::tp::probe_gather_at_once(true);
         assert!(consumer_reads_intact(e), "with the rule");
     });
     let control = std::panic::catch_unwind(|| {
         with_engine(12, 1024, |e| {
+            burn_tt::tp::probe_gather_at_once(true);
             burn_tt::tp::probe_reuse_at_once(true);
             assert!(consumer_reads_intact(e), "reused at once");
         })
