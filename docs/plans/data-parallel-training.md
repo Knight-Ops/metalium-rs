@@ -305,6 +305,39 @@ A lost arrival would hang the card's `WAIT_CREDIT` until the session's deadline 
 reported, not hung). Kill: if `step296` on silicon fails or hangs, the Ethernet transport stays off by
 default (it is opt-in, `--ethernet`) and host staging remains.
 
+## Stage 3: from the zero-copy proposal (queued; measure first)
+
+The TP lane's proposal (`docs/proposals/zero-copy.md` on `tp-mesh`, read-only here) ranks two training items.
+Owner's order (2026-11-29): bucketing over `exchange_many` first, once the NoC #1 commit is merged here; the
+other two held until their measurements say they clear 3%.
+
+- **H1 confirmed (TP lane, silicon):** E1 on NoC #0 collided with Blackhole's base firmware on E0 (a NoC #0
+  request never completed; 3 stalls in 3), and E1 on NoC #1 passed 40 of 40 with no anomaly at the same speed.
+  NoC #1 becomes the default on `tp-mesh`; the Ethernet runs here (`step296`, the `step294` Ethernet test, the
+  `--ethernet` timings) follow its merge.
+- [ ] **Bucketing (first; after the NoC #1 merge).** One `Mesh::exchange_many` a step (`tp-mesh` `a728c1d`):
+      every gradient of a card in one exchange, one `CREDIT` / `WAIT_CREDIT` on the summed counts, instead of one
+      exchange a gradient. Gate: `step296` extended (bucketed equals per-gradient and the host fold, bit for bit).
+      Predicted (Stage 2's table): MNIST ~1.6-1.8 ms a step, the transformer ~3.85. Measured by the breakdown's
+      exchange time.
+- [ ] **Z-#3, gradients over a pipelined ring, overlapped with the backward pass** (proposal item 3). Each gradient's
+      doorbell rides its producing op's barrier, so the exchange of the first layers' gradients overlaps the rest of
+      the backward pass; slots pipelined towards the wire's rate (35-45 GB/s est., against 9.5-22 for today's
+      exchange). Proposal's estimate: MNIST ~1.45-1.65 ms (5-12% over bucketed); the transformer gains nothing past
+      bucketing (fixed-cost bound). **Kill:** if the ring is not **3% better than one `exchange_many` a step**
+      (same model, same contract, medians), or if the bucketed exchange is already under 3% of the step (the first
+      measurement: the breakdown's exchange time on silicon, bucketed). Depends on the slotted ring in E1 (the TP
+      lane's Z1).
+- [ ] **Z-#5, training parameters updated in place** (proposal item 5): the optimizer's update writes each
+      parameter's own buffer (donated, as the KV cache's write is), instead of a new tensor and one `copy_into` a
+      parameter a step (`burn-tt/src/trace.rs:1211-1228`, `TracedTrainingStep`; and the same pairs in
+      `TracedInference::capture_training` and `PairTrace`, which DP's traces use). Bit for bit (same arithmetic,
+      another destination). Estimated 2-5% of a 1.31 / 3.75 ms step (6 / 19 copies at ~5-10 us each), on one card
+      and in each DP rank. **Kill:** the profiled `copy_into` spans summed **under 3% of the step**. First
+      measurement (no build): `TT_PROFILE` on `bench_training` (MNIST, transformer), the summed `copy_into` spans
+      against the step. Risk: aliasing in the trace's buffer lifetimes, the class `server::donate` solved for the
+      cache.
+
 ## Kill criteria
 
 - **K1 (correctness):** any bit difference between a card's reduced gradient and the host fold of
