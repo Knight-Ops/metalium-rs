@@ -589,7 +589,31 @@ pending).**
   is refused, `DmError::RingFull { need, ring: 512, held }`, never left waiting; a held list must fit now. Gate
   `step297::a_list_behind_a_held_list_that_does_not_fit_is_refused_by_name` (a mutation removing the refusal times out
   instead). The benches' gates use it.
-- [ ] **Several producers on one ring, each its own doorbell** (built, ttsim-gated; silicon pending; not for safety:
+- [x] **Killed (`77c88f5` run): several producers on one ring, and the striped push.** One E1 with 1 / 2 / 4 producers
+  19.08 / 11.16 / 6.43 GB/s; both links with 2 each 16.53 (kill line 40). The ring's 128 KiB of slots hold two 4-page
+  batches: one producer overlaps writing with sending; several each hold one batch, write at once and wait out the
+  send and acknowledgement together. Failed-approaches row (retry only with more slot space a producer: a
+  one-direction link giving the sender the idle RX region too); `ring::PRODUCERS` and its code deleted. Kept: the
+  single-producer ring, push (Z0 d), batched credits, `enqueue_held`, and the ring's words read only with a list
+  loaded.
+- [x] **The TP transport, as it stands (2026-11-29), for the owner:**
+  - **`Mesh`'s exchange is queue mode,** lists loaded once a trace, both cards issued at once on a kept thread:
+    **3.1 / 7.7 us an exchange** at 4 / 64 KiB of tiles (`1795975987`: 3.26 / 7.85), the E1's own period; kill
+    criterion 1 (15 us) and the zero-copy 6-us bar met at 4 KiB. The data-parallel lane's MNIST step 2.26 ms (~1.14x
+    one card), transformer 4.25 ms (~1.78x).
+  - **The ring's wire protocol is good:** 39-47 GB/s E1 to E1 at 16-32 KiB pages (`dfab01a`), records batched.
+  - **Its ends are the bound, ~19-21 GB/s an E1:** one producer NC writes ~21 GB/s (its cost an entry), an E1 takes
+    ~29 GB/s of writes in, and E1's NoC #1 reads from GDDR run ~15 GB/s (pull is a dead end). Push from one producer
+    reaches 19 GB/s (2,304 KiB in ~122 us, against queue mode's ~0.26 ms through GDDR pieces).
+  - **Not the default, no consumer yet:** the ring would pay for bulk transfers (DP gradients: ~0.14 ms of MNIST's
+    2.26-ms step, ~6%) once `Mesh` has a transfer op (B reading GDDR on NoC #0, NC pushing), not for decode gathers.
+- [ ] **Recommendation: tensor parallelism itself next (T4), on queue mode.** A split 1.7B decode step pays ~97 gathers
+  of 4-16 KiB; at queue mode's ~3.1-3.5 us each that is ~0.3-0.35 ms on a step whose halves are 2.90 + 2.73 ms, a
+  predicted **~5.9-6.0 ms against one card's 7.66 (~1.28x)**, kill criterion 2 the measured step. The ring cannot
+  help it (a 4-KiB page costs ~1.9 us on the ring against the E1's 2.9-us period: < 0.1 ms a step, ~1%). Then
+  Inkling's expert split (per-expert outputs, ~37 KB a visit, 48 a token: also small, queue mode). More transport
+  work (the DP transfer op on the single-producer ring, ~6% of MNIST's step) is the data-parallel lane's choice.
+- [x] (superseded) **Several producers on one ring, each its own doorbell** (built, ttsim-gated; silicon pending; not for safety:
   atomics into E1 L1 are fine): pages in batches of `b`, batch `j` from producer `j % P` (`ring::PRODUCERS`,
   `BATCH`); producer `p` credits `ring::ready_word(p)` once a batch; E1 lets page `k` go once that word covers `p`'s
   pages through `k`, and credits every producer's `freed` word (`ring::freed_word`) as slots free
@@ -601,7 +625,7 @@ pending).**
   `RING`: E1 read a half-written producer configuration mid-load (silicon only). Fixed and gated (step298
   `a_half_written_producer_configuration_is_not_read`; the old read fails it); failures now print the code's name and
   both ends' mailboxes.
-- [ ] **Bench `ring_push_producers`** (2,304 KiB, 16-KiB pages, 4 a credit, gated start): one E1 with 1 / 2 / 4
+- [x] (measured, killed above) **Bench `ring_push_producers`** (2,304 KiB, 16-KiB pages, 4 a credit, gated start): one E1 with 1 / 2 / 4
   producers, and both links' E1s with 2 producers each. **Predicted:** one E1 ~21 / ~26 / ~29 GB/s (its write-in
   cap); both links ~45-55 GB/s, 2,304 KiB in ~45-55 us (from 127 us). Kill for the striped push: under 40 GB/s.
 - [ ] Next, in order: the credit probes; then the push ring striped over both links with 2-4 producers an E1; a unicast `WRITE_L1` of several

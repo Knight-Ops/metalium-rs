@@ -676,6 +676,12 @@ the time, so host-timed rows may be noisier (p10-p90 spreads were under 0.01 us)
     left 0; on silicon E1 ran between the two writes (ttsim only runs E1 when ticked). Fixed: E1 reads them only
     once `TX_LEN` (written last) is set, the host writes `BATCH` first, and step298
     `a_half_written_producer_configuration_is_not_read` stages that state (fails with the old read).
+  - **At `77c88f5`, all passed:** `ring_push_producers` (2,304 KiB, 16-KiB pages, 4 a credit; host from the gate | the
+    slowest E1's span): one E1 with 1 producer 217.88 | **123.65 us (19.08 GB/s)**, 2 producers 316.51 | 211.40 (11.16),
+    4 producers 468.87 | 367.12 (6.43); both links' E1s with 2 each 399.01 | 142.72 (16.53). `ring_push_throughput`
+    unchanged (2,304 KiB 152.04 / 122.14 us at 1 / 4 a credit). More producers slow the ring: its 128 KiB of slots hold
+    two batches, so several producers each hold one, write at once (sharing E1's write-in) and wait for the send and
+    acknowledgement together. **Several producers a ring killed** (failed-approaches), its code deleted.
 
 - **What it means:** an exchange of a decode row's half (4-16 KiB) costs 2.5-3.0 us on the E1s, against the 15-us kill
   line and tt-metal's ~5-us all-gather. The doorbell read and the signal's atomic add ~1 us to a hop. The per-byte

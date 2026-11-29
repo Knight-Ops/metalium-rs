@@ -720,52 +720,7 @@ impl Mover {
         freed: Option<(NocCoord<Noc0>, u32)>,
         pages: &[RingPage],
     ) -> Result<u32> {
-        let producers: Vec<(NocCoord<Noc0>, u32)> = freed.into_iter().collect();
-        self.load_ring_with(ds, ws, dr, wr, dir, doorbell, &producers, 0, pages)
-    }
-
-    /// [`Mover::load_ring`] for **several producers** pushing one ring
-    /// (`mover::ring::PRODUCERS`): pages in batches of `batch`, batch `j`
-    /// (counted from this load) from producer `j % producers.len()`, which
-    /// credits its own doorbell (`mover::ring::ready_word(p)`) by its pages
-    /// and waits on its own `freed` word (`producers[p]`, every one credited
-    /// as slots free). Each producer's doorbell starts at zero here. One
-    /// doorbell shared by producers crediting out of order would let a page
-    /// go before its own producer wrote it. Credit once a batch, not once a
-    /// page: a credit waits for its writes' acknowledgements (T7), which
-    /// halved one producer's rate (`nc_write_rate` at `5d5c2bf`, 21.1 -> 10.2 GB/s).
-    #[allow(clippy::too_many_arguments)]
-    pub fn load_ring_producers<T: Transport, U: Transport>(
-        &mut self,
-        ds: &mut Device<T>,
-        ws: &Window,
-        dr: &mut Device<U>,
-        wr: &Window,
-        dir: Dir,
-        producers: &[(NocCoord<Noc0>, u32)],
-        batch: u32,
-        pages: &[RingPage],
-    ) -> Result<u32> {
-        if producers.len() < 2
-            || producers.len() > mover::ring::MAX_PRODUCERS as usize
-            || batch == 0
-            || pages.len() % (batch as usize * producers.len()) != 0
-        {
-            return Err(LinkError::Invalid(
-                "2..=4 producers, batches of at least a page, and whole rounds of batches in the list",
-            ));
-        }
-        self.load_ring_with(
-            ds,
-            ws,
-            dr,
-            wr,
-            dir,
-            Doorbell::Ready,
-            producers,
-            batch,
-            pages,
-        )
+        self.load_ring_with(ds, ws, dr, wr, dir, doorbell, freed, pages)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -777,8 +732,7 @@ impl Mover {
         wr: &Window,
         dir: Dir,
         doorbell: Doorbell,
-        producers: &[(NocCoord<Noc0>, u32)],
-        batch: u32,
+        freed: Option<(NocCoord<Noc0>, u32)>,
         pages: &[RingPage],
     ) -> Result<u32> {
         use mover::ring as r;
@@ -902,19 +856,13 @@ impl Mover {
                 "the pages' descriptors exceed ring::DESCRIPTORS",
             ));
         }
-        let mut freed_words = Vec::new();
-        for p in 0..r::MAX_PRODUCERS {
-            let (xy, addr) = match producers.get(p as usize) {
-                None => (mover::NO_TILE, 0),
-                Some(&(c, addr)) => {
-                    check_credit_word(c, addr)?;
-                    (mover::queue::xy(c.x(), c.y()), addr)
-                }
-            };
-            freed_words.push((r::freed_word(p), xy));
-            freed_words.push((r::freed_word(p) + 4, addr));
-        }
-        let several = producers.len() > 1;
+        let (fx, faddr) = match freed {
+            None => (mover::NO_TILE, 0),
+            Some((c, addr)) => {
+                check_credit_word(c, addr)?;
+                (mover::queue::xy(c.x(), c.y()), addr)
+            }
+        };
         let (bx, by, baddr) = match doorbell {
             Doorbell::Ready => (mover::NO_TILE, 0, 0),
             Doorbell::Tensix(c, addr) => {
@@ -994,26 +942,11 @@ impl Mover {
             (mover::queue::DOORBELL_X, bx),
             (mover::queue::DOORBELL_Y, by),
             (mover::queue::DOORBELL_ADDR, baddr),
-            // `BATCH` before `PRODUCERS`: E1 reads them only once `TX_LEN`
-            // (written last) is set, and a half-written pair is never valid.
-            (r::BATCH, batch),
-            (
-                r::PRODUCERS,
-                if several { producers.len() as u32 } else { 0 },
-            ),
+            (r::TX_FREED_XY, fx),
+            (r::TX_FREED_ADDR, faddr),
             (r::TX_BASE, sent),
         ] {
             ds.write32(ws, ct, addr, v)?;
-        }
-        for (addr, v) in freed_words {
-            ds.write32(ws, ct, addr, v)?;
-        }
-        // Several producers' doorbells count each one's pages from this load
-        // (the ring is idle: nothing credits them now).
-        if several {
-            for p in 0..r::MAX_PRODUCERS {
-                ds.write32(ws, ct, r::ready_word(p), 0)?;
-            }
         }
         let _ = ds.read32(ws, ct, r::TX_BASE)?;
         ds.write32(ws, ct, r::TX_LEN, pages.len() as u32)?;

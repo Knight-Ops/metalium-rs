@@ -3,8 +3,9 @@
 Status (2026-11-29, `tp-mesh`): **Z0 done; Z1's ring built and measured.** Z0 (d), a Tensix NC writing and crediting
 an Ethernet tile's L1 on NoC #1, passed on silicon (`step297_eth_push`). The E1 ring's wire protocol runs 39-47 GB/s at
 16-32 KiB pages (`1795976350`-`dfab01a`); its ends are the work: one NC pushes ~21 GB/s, and E1's NoC #1 reads from GDDR
-only ~15 GB/s. So data leaves GDDR on NoC #0 (B) and is **pushed by several producers** into E1's slots on NoC #1, never
-pulled by E1 from GDDR; `Mesh` stays on queue mode (its exchange 3.1 / 7.7 us since its lists load once a trace) until
+only ~15 GB/s, and several producers into one ring were slower, not faster (its slots too few to hold their batches;
+killed). So data leaves GDDR on NoC #0 (B) and is pushed by one producer a ring into E1's slots on NoC #1, never pulled
+by E1 from GDDR (~19 GB/s an E1); `Mesh` stays on queue mode (its exchange 3.1 / 7.7 us since its lists load once a trace) until
 the push ring beats it ([tensor-parallelism.md](../plans/tensor-parallelism.md), Z1). The original status line follows.
 
 Original status: **proposal, not built.** A viability study and a design. Nothing here was run on a card; every number is

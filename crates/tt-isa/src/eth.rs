@@ -158,17 +158,10 @@ pub const fn tensix_may_write(addr: u64, len: u64) -> bool {
 }
 
 /// Whether a Tensix may credit the word at `addr` of an Ethernet tile's L1
-/// (`dm::op::CREDIT`, on NoC #1): the ring's doorbells, one a producer
-/// ([`mover::ring::ready_word`]), alone.
+/// (`dm::op::CREDIT`, on NoC #1): the ring's doorbell ([`mover::ring::READY`])
+/// alone.
 pub const fn tensix_may_credit(addr: u64) -> bool {
-    let mut p = 0;
-    while p < mover::ring::MAX_PRODUCERS {
-        if addr == mover::ring::ready_word(p) {
-            return true;
-        }
-        p += 1;
-    }
-    false
+    addr == mover::ring::READY
 }
 
 /// Where our E1 image lives and runs from.
@@ -869,35 +862,6 @@ pub mod mover {
         /// (`silicon_bench_eth_ring::ring_l1_to_l1`); never with a receiver
         /// that must see the pages.
         pub const PROBE_DATA_ONLY: u64 = M + 0x318;
-        /// Several producers (`PRODUCERS` > 1, at most [`MAX_PRODUCERS`]):
-        /// pages in batches of `BATCH`, batch `j` (counted from the list's
-        /// load) from producer `j % PRODUCERS`, each crediting its own
-        /// doorbell ([`ready_word`]); E1 lets a page go once its producer's
-        /// doorbell covers that producer's pages through it, and credits every
-        /// producer's `freed` word ([`freed_word`]) as slots free. One
-        /// doorbell shared by producers crediting out of order would let a page
-        /// go before its producer wrote it.
-        pub const PRODUCERS: u64 = M + 0x31C;
-        pub const BATCH: u64 = M + 0x320;
-        pub const MAX_PRODUCERS: u32 = 4;
-        /// Producer `p`'s doorbell: [`READY`] for 0, then one 16-byte unit
-        /// each from `M + 0x330`.
-        pub const fn ready_word(p: u32) -> u64 {
-            if p == 0 {
-                READY
-            } else {
-                M + 0x330 + (p as u64 - 1) * 16
-            }
-        }
-        /// Producer `p`'s `freed` word, `[xy, addr]`: [`TX_FREED_XY`] for 0,
-        /// then pairs from `M + 0x360`.
-        pub const fn freed_word(p: u32) -> u64 {
-            if p == 0 {
-                TX_FREED_XY
-            } else {
-                M + 0x360 + (p as u64 - 1) * 8
-            }
-        }
         /// Each slot's outgoing record, [`MAX_DEPTH`] of [`RECORD_BYTES`],
         /// rewritten only once the slot is free (the record arrived).
         pub const TX_RECORDS: u64 = M + 0x400;
@@ -959,9 +923,7 @@ pub mod mover {
         assert!(ring::RX_SLOTS + ring::SLOTS_BYTES <= TRACE_RING);
         assert!(ring::DESCRIPTORS.start >= TRACE_RING + TRACE_EVENTS as u64 * TRACE_RECORD_BYTES);
         assert!(ring::DESCRIPTORS.end <= super::BUFFERS.end);
-        assert!(ring::BATCH + 4 <= ring::ready_word(1));
-        assert!(ring::ready_word(ring::MAX_PRODUCERS - 1) + 16 <= ring::freed_word(1));
-        assert!(ring::freed_word(ring::MAX_PRODUCERS - 1) + 8 <= ring::TX_RECORDS);
+        assert!(ring::PROBE_DATA_ONLY + 4 <= ring::TX_RECORDS);
         assert!(ring::WRITE_TXN_BASE as u32 + ring::WRITE_TXNS <= ring::READ_TXN_BASE as u32);
         assert!(ring::READ_TXN_BASE as u32 + ring::READ_TXNS <= 16);
         assert!(queue::LEN >= ACK_STAGE + 16);
