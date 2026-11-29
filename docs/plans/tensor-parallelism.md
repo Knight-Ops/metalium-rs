@@ -501,6 +501,14 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
        product on both cards with every item, an item whose block is the other card's pointed at a block of its own
        part (its rows garbage): a result valid in each card's items' rows, never gathered; the context's copy
        makes it a column split again. Any other reader of the cache or of such a result is refused by name.
+  10. **The meter of E1's small-request rate (built 2026-11-29, silicon pending):**
+     `silicon_bench_eth_hop::ping_pong_pieces`, a one-link ping-pong of 32, 128 and 256 strided pieces of 32 and 64
+     bytes (a decode row's face rows in BF16 and F32; one vectored entry each way) against one transfer of the same
+     bytes; it prints each hop, the cost a piece over the transfer, and the slope over the piece count. ttsim twin
+     `step290::a_ping_pong_of_strided_pieces_round_trips` (the chain, every piece back and every gap untouched).
+     **Prediction:** ~40-80 ns a piece (a NoC read and a write a piece, E1's loop at 1.35 GHz). **Decides the row
+     form:** at or under ~47 ns a 32-byte piece it beats whole tiles for a `[1, 4096]` BF16 half and is built; above
+     it, strided pieces are not built (failed-approaches row), and the dense row packed by the producer is weighed.
 - **Staged silicon order (mechanism first):** the column-view and view-exchange gates' silicon twins on cards 0 and 1,
   then `silicon_tp_decode`, then the bench; from the clean bench checkout.
 - Then T5 (Inkling's expert split), as "Inkling 2 Mini across two cards" below.

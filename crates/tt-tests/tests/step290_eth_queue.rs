@@ -248,6 +248,87 @@ fn an_e1_ping_pong_needs_no_host_after_the_first_ring() {
     });
 }
 
+/// The small-request meter's chain (`silicon_bench_eth_hop::ping_pong_pieces`): a ping-pong
+/// whose transfers are 32-byte pieces 1 KiB apart (one vectored entry each way, signalled
+/// `PartnerReady`) runs `N` round trips with no host write after the first ring, every piece
+/// back where it started and every gap between the pieces untouched.
+#[test]
+fn a_ping_pong_of_strided_pieces_round_trips() {
+    use tt_kernels::link::{Entry, Piece};
+    in_two_chips(|a, wa, b, wb| {
+        const N: u32 = 4;
+        const PIECES: u32 = 64;
+        const LEN: u32 = 32;
+        const STRIDE: u32 = 1024;
+        let span = (PIECES * STRIDE) as usize;
+        let (ta, tb) = (tensix(3, 4), tensix(6, 7));
+        let data = pattern(span, 0x5A);
+        a.write_fenced(wa, ta, 0x8_0000, &data).unwrap();
+        a.write_fenced(wa, ta, 0x10_0000, &vec![0xEE; span])
+            .unwrap();
+        b.write_fenced(wb, tb, 0x10_0000, &vec![0xEE; span])
+            .unwrap();
+        let entry = |src: (NocCoord<Noc0>, u32), dst: (NocCoord<Noc0>, u32)| Entry::Pieces {
+            pieces: (0..PIECES)
+                .map(|i| Piece {
+                    src: Source::Tensix(src.0, src.1 + i * STRIDE),
+                    dst: Dest::Tensix(dst.0, dst.1 + i * STRIDE),
+                    len: LEN,
+                })
+                .collect(),
+            signal: Signal::PartnerReady,
+        };
+        let mut m = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
+        m.load_entries(
+            b,
+            wb,
+            Dir::BToA,
+            Doorbell::Ready,
+            &[entry((tb, 0x10_0000), (ta, 0x10_0000))],
+            N,
+        )
+        .unwrap();
+        m.load_entries(
+            a,
+            wa,
+            Dir::AToB,
+            Doorbell::Ready,
+            &[entry((ta, 0x8_0000), (tb, 0x10_0000))],
+            N,
+        )
+        .unwrap();
+        m.ring(a, wa, Dir::AToB, 1).unwrap();
+        let ready = m
+            .wait_word(
+                a,
+                wa,
+                link(0).a,
+                link(0).a.coord(),
+                mover::queue::READY,
+                N + 1,
+            )
+            .unwrap();
+        a.tick(300_000);
+        assert_eq!(ready, N + 1);
+        assert_eq!(m.queue_issued(b, wb, Dir::BToA).unwrap(), N);
+        let got = read(a, wa, ta, 0x10_0000, span);
+        for i in 0..PIECES as usize {
+            let at = i * STRIDE as usize;
+            assert_eq!(
+                got[at..at + LEN as usize],
+                data[at..at + LEN as usize],
+                "piece {i}"
+            );
+            assert!(
+                got[at + LEN as usize..at + STRIDE as usize]
+                    .iter()
+                    .all(|&v| v == 0xEE),
+                "the gap after piece {i} written"
+            );
+        }
+    });
+}
+
 /// The same chain over both links, each E1 only sending or only receiving:
 /// card 0's arrivals ring the other link's E1 on card 1 (`Signal::Ethernet`,
 /// NoC #0 only: ttsim runs no base firmware, so NoC #0 is allowed here).
