@@ -97,6 +97,16 @@ pub fn probe_perturb_next_split() {
 #[doc(hidden)]
 pub fn probe_park_receiver_at(n: u64) {
     PARK_AT.store(n, std::sync::atomic::Ordering::Relaxed);
+    *PARKED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+static PARKED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// When [`probe_park_receiver_at`]'s receiver was parked, if it has been: how long the withheld
+/// gather took to be reported is measured from here, not from the model's load.
+#[doc(hidden)]
+pub fn probe_parked_at() -> Option<std::time::Instant> {
+    *PARKED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// One of a split weight's parts on one card: its columns `col0..col0 + cols` of the whole.
@@ -675,6 +685,7 @@ where
             let i1: Vec<&DramTensor> = into1.iter().collect();
             if PARK_AT.load(std::sync::atomic::Ordering::Relaxed) == self.exchanges + 1 {
                 self.mesh.park_receiver(1)?;
+                *PARKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
             }
             self.mesh.exchange_many_into([&s0, &s1], [&i0, &i1])?;
             self.exchanges += 1;

@@ -649,6 +649,75 @@ fn a_vectored_entry_gathers_pieces_into_one_send_and_scatters_them() {
     });
 }
 
+/// A list's entries and pieces share one region (`queue::fits`): one entry of
+/// 1,600 pieces, more than the old piece table's 1,024, moves every piece;
+/// a list whose pieces would run past the region is refused before it loads
+/// (a mesh trace's exchanges, `docs/plans/tensor-parallelism.md` T4).
+#[test]
+fn a_list_of_many_pieces_runs_and_one_past_the_region_is_refused() {
+    use tt_isa::eth::mover::queue;
+    use tt_kernels::link::{Entry, Piece};
+    in_two_chips(|a, wa, b, wb| {
+        let sink = tensix(2, 3);
+        let (ga, gb) = (a.dram_grid(wa).unwrap(), b.dram_grid(wb).unwrap());
+        const N: u64 = 1600;
+        assert!(N > 1024 && N <= u64::from(queue::PIECES_MAX));
+        // Piece `i`: 64 bytes at `i * 128` of the source, packed at `i * 64` of the destination.
+        let src = ga.channel(1).unwrap().range(0x20_0000, N * 128).unwrap();
+        let dst = gb.channel(6).unwrap().range(0x40_0000, N * 64).unwrap();
+        let data = pattern((N * 128) as usize, 0x31);
+        a.dram_write(wa, src, &data).unwrap();
+        b.dram_write(wb, dst, &vec![0xEE; (N * 64) as usize])
+            .unwrap();
+        let pieces: Vec<Piece> = (0..N)
+            .map(|i| Piece {
+                src: Source::Dram(src.channel().range(src.offset() + i * 128, 64).unwrap()),
+                dst: Dest::Dram(dst.channel().range(dst.offset() + i * 64, 64).unwrap()),
+                len: 64,
+            })
+            .collect();
+        b.write_fenced(wb, sink, u64::from(CREDIT), &[0; 16])
+            .unwrap();
+        let mut m = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
+        // Two entries of these pieces are past the region: refused, nothing loaded.
+        let two = [
+            Entry::Pieces {
+                pieces: pieces.clone(),
+                signal: Signal::None,
+            },
+            Entry::Pieces {
+                pieces: pieces.clone(),
+                signal: Signal::None,
+            },
+        ];
+        assert!(!queue::fits(2, 2 * N as u32));
+        let refused = m.load_entries(a, wa, Dir::AToB, Doorbell::Ready, &two, 0);
+        assert!(
+            matches!(&refused, Err(LinkError::Invalid(why)) if why.contains("descriptors")),
+            "{refused:?}"
+        );
+        let one = [Entry::Pieces {
+            pieces,
+            signal: Signal::Tensix(sink, CREDIT),
+        }];
+        m.load_entries(a, wa, Dir::AToB, Doorbell::Ready, &one, 0)
+            .unwrap();
+        m.ring(a, wa, Dir::AToB, 1).unwrap();
+        m.wait_word(b, wb, link(0).b, sink, u64::from(CREDIT), 1)
+            .unwrap();
+        let mut got = vec![0u8; (N * 64) as usize];
+        b.dram_read(wb, dst, &mut got).unwrap();
+        for i in 0..N as usize {
+            assert_eq!(
+                got[i * 64..(i + 1) * 64],
+                data[i * 128..i * 128 + 64],
+                "piece {i}"
+            );
+        }
+        assert_eq!(m.queue_issued(a, wa, Dir::AToB).unwrap(), 1, "one transfer");
+    });
+}
+
 /// How an exchange chain's first round is rung (`silicon_bench_eth_hop`'s
 /// `exchange`). Each card's credit word is both its sender's doorbell and the
 /// arrival word for the other card's halves.

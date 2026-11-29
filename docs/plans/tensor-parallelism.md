@@ -363,6 +363,48 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
      waiting out each of 120 units' 1-s deadline in turn was the 84 s. (3) `generate::try_read` names a failed
      read (`try_into_data`), and the control prints the error it caught. step292 5 of 5 (a gather wider than the
      step grows the reserve; the traced chain grows it inside its capture), step291 15 of 15.
+   - **Silicon (`97e8b43`, cards 0 and 1, run `1795984701`):** the reserve grew and the capture got past it;
+     the decode gate was then **refused by name: "more pieces than queue::PIECES_MAX"**: a trace's exchanges
+     outgrew one loaded list (1,024 pieces of 32 bytes, 512 entries). The withheld gather was reported after
+     80.2 s, but the gate timed it from before the model's load: the 80 s were the load and the first capture
+     (`download 803 ... an earlier device op failed`: the failure was found by an op's own sync).
+   - [x] **Fixed (2026-11-29): one descriptor region, compact pieces, full transfers; the bound stated.**
+     (1) A piece is 16 bytes (`queue::piece_words`: both `xy` in one word, offset and length in units of 16 in
+     another), and entries and pieces share E1's 48 KiB from `queue::LIST` (`0x64000..0x70000`): the host puts
+     the pieces after the entries and names where (`queue::PIECES_AT`); `queue::fits(entries, pieces)` is the
+     one test, `32 * entries + 16 * pieces <= 49,152` (`PIECES_MAX` 3,070 with one entry, `MAX` 1,536 entries
+     with none). (2) `mesh::pack` fills each transfer to `MAX_LEN` (a channel's run cut at a multiple of 64
+     bytes where it crosses one, never below 2 KiB): `slot_ranges` no longer caps a run at half a transfer, so
+     the 1.7B's 3-MiB F32 logits half is 25 transfers, not 48 (each a fixed cost) and ~33 pieces. (3) A capture
+     whose exchanges would outgrow one list is **refused by name at the exchange that would**, before it is
+     issued (`Mesh::run_exchange`: entries, pieces and the region named). (4) The control times from the park
+     (`tp::probe_parked_at`), on the first 4 layers, parked at exchange 10, and asserts the report within 10 s.
+     Gates (ttsim): `step290::a_list_of_many_pieces_runs_and_one_past_the_region_is_refused` (one entry of
+     1,600 pieces, more than the old table, every piece moved; two of them refused before loading), the unit
+     test `mesh::packing` (every byte once, in order; full transfers), step290 17 of 17, step291 15 of 15,
+     step292 5 of 5, step299 4 of 4; firmware linted with and without `profile`.
+     **The bound, a trace's list a sender** (bytes = `32 * entries + 16 * pieces`; entries scale with the bytes
+     gathered, `MAX_LEN` each; pieces with the views a gather has, up to 8 a view, one a channel, plus a cut a
+     transfer; `scratchpad` model of `pack`, F32 logits, BF16 activations, 8 channels):
+
+     | model | v1 (every product gathered) | v2 (`silu * up` and attention by head) |
+     |---|---|---|
+     | SmolLM2-1.7B (24 layers) | 241 entries, 1,496 pieces: 30.9 KiB, **64%** | 169, 848: 18.5 KiB, **39%** |
+     | Llama-3-8B (32) | 511, 2,182: 50.1 KiB, 104% (refused) | 383, 1,286: 32.1 KiB, 67% |
+     | Qwen3-8B (36) | 543, 2,422: 54.8 KiB, 114% (refused) | 435, 1,450: 36.2 KiB, 76% |
+     | 14B class (48, 5,120) | 150% | 98% |
+     | 32B class (64, 5,120) | 241% | 153% (refused) |
+
+     So the 1.7B fits either way, and an 8B fits as v2 (v1 is the stepping stone). Past ~14B, or v1 at 8B, the
+     region is the limit, and the scaling step is **the list in GDDR**: the host writes a trace's entries and
+     pieces once, to the sending card's GDDR, and E1 reads entry `n + 1`'s block while it waits for the doorbell
+     after sending `n` (off the critical path when the next exchange is more than a GDDR read away, every decode
+     gather), so the capacity is the GDDR's. Not built: no target model needs it yet. Prefill chunks (32 rows,
+     one tile row) need the same list as a decode step; batch 32 too.
+     **What the counts show for speed:** a decode row's gather moves whole tiles, 32 rows for 1 (BF16: the row
+     is 64 of a tile's 2,048 bytes). v1 moves ~20 MiB a 1.7B step each way, ~0.9 ms at ~22 GB/s, and the F32
+     logits 3 MiB more; v2 ~10.5 MiB. v2's prediction counts those bytes, and moving only the valid
+     rows is the lever after it (a strided piece, or the product packing its row into a dense run).
   5. [x] built (silicon pending): `silicon_tp_decode` (SMOKE entry, LONG 900 s): the 1.7B, performance
      contract, chat prompt (chunks of 32) and 16 greedy steps on cards 0 and 1 against card 0 alone, every logit
      row bit for bit; burn-flex F32's top-1 for the prompt, the teacher-forced agreement reported; controls

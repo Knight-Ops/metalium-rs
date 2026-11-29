@@ -520,6 +520,23 @@ impl<T: Transport> Mesh<T> {
     /// Load each sender's list (once it is idle) and enqueue each card's
     /// ring-and-wait op for `lists` (card `s`'s sends in `lists[s]`).
     fn run_exchange(&mut self, lists: &[Vec<Entry>; 2], descs: [OpDesc; 2]) -> Result<()> {
+        if let Some(c) = self.capture.as_ref() {
+            for (s, (held, new)) in c.lists.iter().zip(lists).enumerate() {
+                let (entries, pieces) = list_size(held.iter().chain(new));
+                if !tt_isa::eth::mover::queue::fits(entries.max(1), pieces) {
+                    return Err(MeshError::Refused(format!(
+                        "a mesh trace's exchanges outgrow one loaded list: card {s}'s sender \
+                         would hold {entries} entries and {pieces} pieces, past what its \
+                         descriptors hold ({} bytes: {} each an entry, {} a piece; \
+                         tt_isa::eth::mover::queue::fits). Capture fewer exchanges a trace",
+                        tt_isa::eth::mover::queue::DESCRIPTORS_END
+                            - tt_isa::eth::mover::queue::LIST,
+                        tt_isa::eth::mover::queue::ENTRY_BYTES,
+                        tt_isa::eth::mover::queue::PIECE_BYTES,
+                    )));
+                }
+            }
+        }
         if let Some(f) = self.fold.as_mut() {
             for c in 0..2 {
                 let (k_out, k_in) = (lists[c].len() as u32, lists[1 - c].len() as u32);
@@ -903,7 +920,8 @@ fn transfers(t: &DramTensor, o: &DramTensor, words: NocCoord<Noc0>) -> Vec<Entry
     pack(slot_ranges(t, o), words)
 }
 
-/// `t`'s slots and `o`'s, merged into ranges each slot extends on both sides.
+/// `t`'s slots and `o`'s, merged into ranges each slot extends on both sides
+/// (of any length: [`pack`] cuts them to its transfers).
 fn slot_ranges(
     t: &DramTensor,
     o: &DramTensor,
@@ -918,7 +936,6 @@ fn slot_ranges(
                     && b.channel() == dst.channel()
                     && a.offset() + a.len() == src.offset()
                     && b.offset() + b.len() == dst.offset()
-                    && a.len() + src.len() <= u64::from(tt_isa::eth::mover::MAX_LEN) / 2
             }) {
                 *a = a
                     .channel()
@@ -936,29 +953,73 @@ fn slot_ranges(
     ranges
 }
 
-/// Ranges as pieces of vectored entries of up to one transfer each, each
-/// signalling the receiving card's [`ARRIVED`] word once.
+/// A list's entries and the pieces its vectored entries name.
+fn list_size<'a>(list: impl Iterator<Item = &'a Entry>) -> (u32, u32) {
+    list.fold((0, 0), |(e, p), x| match x {
+        Entry::One(_) => (e + 1, p),
+        Entry::Pieces { pieces, .. } => (e + 1, p + pieces.len() as u32),
+    })
+}
+
+/// The least a range is cut to fill the rest of a transfer: a shorter tail
+/// starts the next transfer instead (a piece costs a descriptor and a request).
+const CUT_MIN: u64 = 2048;
+
+/// Ranges as pieces of vectored entries, each filled to one transfer
+/// (`mover::MAX_LEN`, its data and its pieces), a range cut at a multiple of
+/// 64 bytes where it does not fit whole; each entry signals the receiving
+/// card's [`ARRIVED`] word once. Full transfers: fewer of them, each one fixed
+/// cost, and pieces only where a range crosses one.
 fn pack(
     ranges: Vec<(tt_isa::dram::DramRange, tt_isa::dram::DramRange)>,
     words: NocCoord<Noc0>,
 ) -> Vec<Entry> {
+    use crate::link::vectored_bytes;
+    let max = u64::from(tt_isa::eth::mover::MAX_LEN);
     let signal = Signal::Tensix(words, tt_isa::dm::credit_word(ARRIVED));
+    let piece =
+        |src: tt_isa::dram::DramRange, dst: tt_isa::dram::DramRange, at: u64, len: u64| Piece {
+            src: Source::Dram(src.channel().range(src.offset() + at, len).expect("inside")),
+            dst: Dest::Dram(dst.channel().range(dst.offset() + at, len).expect("inside")),
+            len: len as u32,
+        };
     let mut entries = Vec::new();
     let mut pieces: Vec<Piece> = Vec::new();
     for (src, dst) in ranges {
-        let p = Piece {
-            src: Source::Dram(src),
-            dst: Dest::Dram(dst),
-            len: src.len() as u32,
-        };
-        pieces.push(p);
-        if crate::link::vectored_bytes(&pieces) > u64::from(tt_isa::eth::mover::MAX_LEN) {
-            pieces.pop();
+        let mut at = 0u64;
+        while at < src.len() {
+            let rest = src.len() - at;
+            // The most of the rest this entry takes: all of it, or a cut.
+            let room = max
+                .saturating_sub(vectored_bytes(&pieces) + tt_isa::eth::mover::queue::PIECE_BYTES);
+            let mut take = if rest <= room { rest } else { room / 64 * 64 };
+            loop {
+                pieces.push(piece(src, dst, at, take));
+                let fits = vectored_bytes(&pieces) <= max;
+                pieces.pop();
+                if fits || take < 64 {
+                    break;
+                }
+                take = (take - 64) / 64 * 64;
+            }
+            let fits = take > 0 && {
+                pieces.push(piece(src, dst, at, take));
+                let ok = vectored_bytes(&pieces) <= max;
+                pieces.pop();
+                ok
+            };
+            if fits && (take == rest || take >= CUT_MIN || pieces.is_empty()) {
+                pieces.push(piece(src, dst, at, take));
+                at += take;
+                if take == rest {
+                    continue;
+                }
+            }
+            assert!(!pieces.is_empty(), "a piece always fits an empty transfer");
             entries.push(Entry::Pieces {
                 pieces: std::mem::take(&mut pieces),
                 signal,
             });
-            pieces.push(p);
         }
     }
     if !pieces.is_empty() {
@@ -1054,5 +1115,79 @@ mod worker {
         }
         // The worker survives a panic in its half.
         assert_eq!(w.both(&mut 1u8, &mut 2u8, &|_, v| *v), [1, 2]);
+    }
+}
+
+#[cfg(test)]
+mod packing {
+    use super::{list_size, pack, Entry, Source};
+    use tt_isa::dram::{Dram, DramRange};
+    use tt_isa::eth::mover::{queue, MAX_LEN};
+    use tt_isa::noc::{Noc0, NocCoord};
+
+    /// Each of the eight channels' run of `per` bytes, source and destination alike.
+    fn runs(per: u64) -> Vec<(DramRange, DramRange)> {
+        let dram = Dram::from_usable_mask(0xFF);
+        dram.channels()
+            .map(|c| {
+                (
+                    c.range(0x1000, per).unwrap(),
+                    c.range(0x80_0000, per).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn check(entries: &[Entry], want: &[(DramRange, DramRange)]) {
+        // Every byte once, in order, each transfer within one.
+        let mut got: Vec<(u8, u64, u64)> = Vec::new();
+        for e in entries {
+            let Entry::Pieces { pieces, .. } = e else {
+                panic!("vectored entries only")
+            };
+            assert!(crate::link::vectored_bytes(pieces) <= u64::from(MAX_LEN));
+            for p in pieces {
+                let Source::Dram(r) = p.src else { panic!() };
+                match got.last_mut() {
+                    Some((c, at, len)) if *c == r.channel().index() && *at + *len == r.offset() => {
+                        *len += r.len()
+                    }
+                    _ => got.push((r.channel().index(), r.offset(), r.len())),
+                }
+            }
+        }
+        let want: Vec<(u8, u64, u64)> = want
+            .iter()
+            .map(|(s, _)| (s.channel().index(), s.offset(), s.len()))
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn transfers_are_filled_and_ranges_cut_only_across_them() {
+        let words = NocCoord::<Noc0>::new(1, 2).unwrap();
+        // A decode row's half of a gate|up product: 8 runs of 16 BF16 tiles (32 KiB).
+        let small = runs(16 * 2048);
+        let e = pack(small.clone(), words);
+        check(&e, &small);
+        assert_eq!(e.len(), 3, "256 KiB in three transfers");
+        assert!(list_size(e.iter()).1 <= 8 + 2, "a cut a transfer at most");
+        // The 1.7B's F32 logits half: 8 runs of 96 tiles (384 KiB), past one transfer each.
+        let big = runs(96 * 4096);
+        let e = pack(big.clone(), words);
+        check(&e, &big);
+        let (entries, pieces) = list_size(e.iter());
+        assert_eq!(entries, 25, "3 MiB in 25 transfers of 128 KiB");
+        assert!(pieces <= 8 + entries, "{pieces} pieces");
+        // Each transfer but the last is nearly full.
+        for x in &e[..e.len() - 1] {
+            let Entry::Pieces { pieces, .. } = x else {
+                panic!()
+            };
+            assert!(
+                crate::link::vectored_bytes(pieces) + 2048 + queue::PIECE_BYTES
+                    > u64::from(MAX_LEN)
+            );
+        }
     }
 }

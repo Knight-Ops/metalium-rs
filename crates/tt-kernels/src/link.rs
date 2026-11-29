@@ -1186,7 +1186,7 @@ impl Mover {
 
     /// [`Mover::load_queue`] for a list that may hold vectored entries
     /// ([`Entry::Pieces`]), whose pieces are laid from the first of
-    /// `mover::queue::PIECES`.
+    /// `mover::queue::PIECES_AT`, right after the entries (`mover::queue::fits`).
     pub fn load_entries<T: Transport>(
         &mut self,
         d: &mut Device<T>,
@@ -1246,22 +1246,17 @@ impl Mover {
                         let (sx, sy, sa) = source_words(p.src, p.len, self.niu)?;
                         let (dx, dy, da) = dest_words(p.dst, p.len, self.niu)?;
                         check_lengths(p.len, sa, da)?;
-                        for v in [
+                        for v in mover::queue::piece_words(
                             mover::queue::xy(sx as u8, sy as u8),
                             sa,
-                            off,
-                            p.len,
                             mover::queue::xy(dx as u8, dy as u8),
                             da,
-                            0,
-                            0,
-                        ] {
+                            off,
+                            p.len,
+                        ) {
                             pieces.extend_from_slice(&v.to_le_bytes());
                         }
                         n_pieces += 1;
-                    }
-                    if n_pieces > mover::queue::PIECES_MAX {
-                        return Err(LinkError::Invalid("more pieces than queue::PIECES_MAX"));
                     }
                     let (sig, sig_addr) = signal_words(*signal, self.niu)?;
                     let v = mover::queue::xy(mover::queue::VECTORED as u8, 0);
@@ -1271,6 +1266,11 @@ impl Mover {
             for v in words {
                 bytes.extend_from_slice(&v.to_le_bytes());
             }
+        }
+        if !mover::queue::fits(list.len() as u32, n_pieces) {
+            return Err(LinkError::Invalid(
+                "a queue's entries and pieces exceed its descriptors (queue::fits)",
+            ));
         }
         let (bx, by, baddr) = match doorbell {
             Doorbell::Ready => (mover::NO_TILE, 0, 0),
@@ -1303,11 +1303,11 @@ impl Mover {
                 issued
             }
         };
+        let pieces_at = mover::queue::pieces_at(list.len() as u32);
+        bytes.extend_from_slice(&pieces);
         d.eth_write_fenced(w, tile, mover::queue::LIST, &bytes)?;
-        if !pieces.is_empty() {
-            d.eth_write_fenced(w, tile, mover::queue::PIECES, &pieces)?;
-        }
         for (addr, v) in [
+            (mover::queue::PIECES_AT, pieces_at as u32),
             (mover::queue::DOORBELL_X, bx),
             (mover::queue::DOORBELL_Y, by),
             (mover::queue::DOORBELL_ADDR, baddr),

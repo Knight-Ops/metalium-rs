@@ -274,18 +274,18 @@ fn noc_issue(
 }
 
 /// One piece of a vectored entry: `(src (x, y, addr), stage_off, len, dst
-/// (x, y, addr))`, its words read from `at`.
+/// (x, y, addr))`, its words ([`queue::piece_words`]) read from `at`.
 #[allow(clippy::type_complexity)]
 fn piece(at: u64) -> ((u8, u8, u32), u32, u32, (u8, u8, u32)) {
+    let (sxy, sa, off, len, dxy, da) = queue::piece_of([
+        rd(at + queue::PIECE_XY),
+        rd(at + queue::PIECE_SRC_ADDR),
+        rd(at + queue::PIECE_DST_ADDR),
+        rd(at + queue::PIECE_SPAN),
+    ]);
     let xy = |w: u32| ((w & 0xFF) as u8, ((w >> 8) & 0xFF) as u8);
-    let (sx, sy) = xy(rd(at + queue::PIECE_SRC_XY));
-    let (dx, dy) = xy(rd(at + queue::PIECE_DST_XY));
-    (
-        (sx, sy, rd(at + queue::PIECE_SRC_ADDR)),
-        rd(at + queue::PIECE_STAGE_OFF),
-        rd(at + queue::PIECE_LEN),
-        (dx, dy, rd(at + queue::PIECE_DST_ADDR)),
-    )
+    let ((sx, sy), (dx, dy)) = (xy(sxy), xy(dxy));
+    ((sx, sy, sa), off, len, (dx, dy, da))
 }
 
 /// The checks every piece passes before any of its bytes move.
@@ -304,8 +304,14 @@ fn send_vectored(me: Nic, seq: u32, t: &Transfer) {
     trace(event::SEND_PICKUP, seq);
     let (first, n, data) = (t.src.2, t.dst.2, t.len);
     let table = u64::from(n) * queue::PIECE_BYTES;
+    // The pieces lie after the list's entries ([`queue::PIECES_AT`], set by
+    // the host with the list), inside the descriptors' region.
+    let base = u64::from(rd(queue::PIECES_AT));
+    let len = u64::from(rd(queue::LEN));
     if n == 0
-        || first.checked_add(n).is_none_or(|e| e > queue::PIECES_MAX)
+        || base % 16 != 0
+        || base < queue::pieces_at(len as u32)
+        || base + (u64::from(first) + u64::from(n)) * queue::PIECE_BYTES > queue::DESCRIPTORS_END
         || data % 16 != 0
         || u64::from(data) + table > u64::from(mover::MAX_LEN)
     {
@@ -313,7 +319,7 @@ fn send_vectored(me: Nic, seq: u32, t: &Transfer) {
     }
     let mut in_flight = 0;
     for i in 0..n {
-        let at = queue::PIECES + u64::from(first + i) * queue::PIECE_BYTES;
+        let at = base + u64::from(first + i) * queue::PIECE_BYTES;
         let (src, off, len, dst) = piece(at);
         check_piece(off, len, data, src.2, dst.2);
         noc_issue(

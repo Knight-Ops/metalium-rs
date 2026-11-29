@@ -11,7 +11,8 @@
 //!   teacher-forced top-1 agreement over the generation is reported;
 //! * **negative controls**: card 1's half of one weight scaled by `1 + 2^-8`
 //!   (`tp::probe_perturb_next_split`) changes the logits; a gather withheld (card 1's receiving E1
-//!   parked before exchange 40, `tp::probe_park_receiver_at`) is reported as an error, not hung.
+//!   parked before exchange 10 of a four-layer model, `tp::probe_park_receiver_at`) is reported as
+//!   an error within 10 s of the park, not hung.
 //!
 //! Model workloads never run on the simulator (`docs/learnings/test-tiers.md`): ignored there, and
 //! its routine run is `SMOKE`'s (`xtask/src/silicon.rs`).
@@ -38,11 +39,15 @@ type B = burn_tt::Tt;
 /// The prompt's prefill and `STEPS` greedy steps on the device `config` attaches as card 0's
 /// device: each prediction's logits, and the tokens.
 fn generation(config: TtConfig) -> Result<(Vec<Vec<f32>>, Vec<i32>), String> {
+    generation_of(config, SMOLLM2_1_7B_INSTRUCT.layers)
+}
+
+/// [`generation`] with the model's first `layers` layers.
+fn generation_of(config: TtConfig, layers: usize) -> Result<(Vec<Vec<f32>>, Vec<i32>), String> {
     let d = TtDevice::new(0);
     let _guard = burn_tt::attach_with(d, config).map_err(|e| e.to_string())?;
     let (model, _) =
-        Llama::<B>::smollm2_1_7b_instruct(SMOLLM2_1_7B_INSTRUCT.layers, Precision::F32, &d)
-            .map_err(|e| e.to_string())?;
+        Llama::<B>::smollm2_1_7b_instruct(layers, Precision::F32, &d).map_err(|e| e.to_string())?;
     let model = model.for_inference(burn_tt::Numerics::Performance, Default::default());
     let shapes = Shapes::new(128, &[32]);
     let g = TracedGenerator::<_, B>::new(&model, &shapes, &d).map_err(|e| e.to_string())?;
@@ -122,9 +127,12 @@ fn the_split_decode_is_one_cards_bit_for_bit() {
 )]
 fn a_withheld_gather_is_reported_not_hung() {
     if let Err(e) = tt_ttsim::fork_scope(|| {
-        burn_tt::tp::probe_park_receiver_at(40);
+        // Four layers (four gathers a layer and the logits'): exchange 10 is the third layer's
+        // `gate|up` in the first capture. The time that counts is from the park to the report,
+        // not the load before it (run `1795984701`'s 80 s were mostly the whole model's load).
+        burn_tt::tp::probe_park_receiver_at(10);
         let started = std::time::Instant::now();
-        let got = std::panic::catch_unwind(|| generation(two_cards()));
+        let got = std::panic::catch_unwind(|| generation_of(two_cards(), 4));
         let failed = match got {
             Ok(Ok(_)) => false,
             Ok(Err(e)) => {
@@ -142,9 +150,17 @@ fn a_withheld_gather_is_reported_not_hung() {
             }
         };
         assert!(failed, "a gather that never arrived went unreported");
+        let parked = burn_tt::tp::probe_parked_at().expect("the receiver was parked");
+        let after = parked.elapsed();
         println!(
-            "MEASURE tp withheld gather: reported after {:?}",
+            "MEASURE tp withheld gather: reported {after:?} after the park ({:?} in all, the \
+             load included)",
             started.elapsed()
+        );
+        // One mover deadline (1 s) a card, the recovery of its units and the teardown.
+        assert!(
+            after < std::time::Duration::from_secs(10),
+            "the withheld gather took {after:?} to be reported"
         );
     }) {
         panic!("{e}");

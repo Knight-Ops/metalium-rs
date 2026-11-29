@@ -705,37 +705,87 @@ pub mod mover {
         /// The end of the words the host zeroes at start.
         pub const END: u64 = M + 0x280;
 
-        /// The list: [`MAX`] entries of [`ENTRY_BYTES`], after the trace ring.
+        /// Where the host placed piece 0 of the loaded list ([`PIECES_MAX`]).
+        pub const PIECES_AT: u64 = M + 0x274;
+
+        /// The list's descriptors, after the trace ring: [`LIST`] holds the
+        /// entries, [`ENTRY_BYTES`] each, and the pieces their vectored
+        /// entries name follow them, from [`PIECES_AT`] ([`PIECE_BYTES`]
+        /// each), to the end of the region. One region for both, so a list
+        /// of few large transfers and one of many small ones each use all of
+        /// it ([`fits`]).
         pub const LIST: u64 = 0x6_4000;
+        pub const DESCRIPTORS_END: u64 = crate::eth::BUFFERS.end;
         pub const ENTRY_BYTES: u64 = 32;
-        pub const MAX: u32 = ((PIECES - LIST) / ENTRY_BYTES) as u32;
+        /// The most entries a list holds (with no pieces).
+        pub const MAX: u32 = ((DESCRIPTORS_END - LIST) / ENTRY_BYTES) as u32;
 
         /// A **vectored** entry (`src_xy` and `dst_xy` both [`VECTORED`]):
-        /// `src_addr` is its first piece in [`PIECES`], `dst_addr` its piece
-        /// count, `len` the bytes of the stage its data takes. The sender
-        /// NoC-reads every piece into its stage offset, all in flight at
-        /// once, appends the pieces themselves after the data, and sends the
-        /// whole stage as one transfer; the receiver writes each piece from
-        /// its offset in the landing buffer to its destination, all in flight
-        /// at once, then signals. One transfer, one acknowledgement, for a
-        /// tensor whose tiles lie in many channels.
+        /// `src_addr` is its first piece (counted from [`PIECES_AT`]),
+        /// `dst_addr` its piece count, `len` the bytes of the stage its data
+        /// takes. The sender NoC-reads every piece into its stage offset, all
+        /// in flight at once, appends the pieces themselves after the data,
+        /// and sends the whole stage as one transfer; the receiver writes each
+        /// piece from its offset in the landing buffer to its destination, all
+        /// in flight at once, then signals. One transfer, one acknowledgement,
+        /// for a tensor whose tiles lie in many channels.
         pub const VECTORED: u32 = 0xFE;
-        /// The pieces vectored entries name: [`PIECES_MAX`] of
-        /// [`PIECE_BYTES`], each `[src_xy, src_addr, stage_off, len, dst_xy,
-        /// dst_addr, 0, 0]`. `stage_off` is the piece's offset in the stage
-        /// (and in the partner's landing buffer), which the host sets
-        /// congruent with `src_addr` mod 64 (a GDDR read's rule) and
-        /// 16-aligned; `len` a nonzero multiple of 16.
-        pub const PIECES: u64 = 0x6_8000;
-        pub const PIECE_BYTES: u64 = 32;
-        pub const PIECES_MAX: u32 = ((crate::eth::BUFFERS.end - PIECES) / PIECE_BYTES) as u32;
+        /// A piece, 16 bytes: `[src_xy | dst_xy << 16, src_addr, dst_addr,
+        /// stage_off / 16 | (len / 16) << 16]`. `stage_off` is the piece's
+        /// offset in the stage (and in the partner's landing buffer), which
+        /// the host sets congruent with `src_addr` mod 64 (a GDDR read's rule)
+        /// and 16-aligned; `len` a nonzero multiple of 16, at most
+        /// [`super::MAX_LEN`] (so both fit 16 bits in units of 16).
+        pub const PIECE_BYTES: u64 = 16;
+        /// The most pieces a list holds (with one entry).
+        pub const PIECES_MAX: u32 = ((DESCRIPTORS_END - LIST - ENTRY_BYTES) / PIECE_BYTES) as u32;
         /// Byte offsets of a piece's words.
-        pub const PIECE_SRC_XY: u64 = 0;
+        pub const PIECE_XY: u64 = 0;
         pub const PIECE_SRC_ADDR: u64 = 4;
-        pub const PIECE_STAGE_OFF: u64 = 8;
-        pub const PIECE_LEN: u64 = 12;
-        pub const PIECE_DST_XY: u64 = 16;
-        pub const PIECE_DST_ADDR: u64 = 20;
+        pub const PIECE_DST_ADDR: u64 = 8;
+        pub const PIECE_SPAN: u64 = 12;
+
+        /// A piece's words.
+        pub const fn piece_words(
+            src_xy: u32,
+            src_addr: u32,
+            dst_xy: u32,
+            dst_addr: u32,
+            stage_off: u32,
+            len: u32,
+        ) -> [u32; 4] {
+            [
+                (src_xy & 0xFFFF) | (dst_xy & 0xFFFF) << 16,
+                src_addr,
+                dst_addr,
+                (stage_off / 16) | (len / 16) << 16,
+            ]
+        }
+
+        /// A piece's `(src_xy, src_addr, stage_off, len, dst_xy, dst_addr)`
+        /// from its words ([`piece_words`]).
+        pub const fn piece_of(w: [u32; 4]) -> (u32, u32, u32, u32, u32, u32) {
+            (
+                w[0] & 0xFFFF,
+                w[1],
+                (w[3] & 0xFFFF) * 16,
+                (w[3] >> 16) * 16,
+                w[0] >> 16,
+                w[2],
+            )
+        }
+
+        /// Where a list of `entries` entries puts its pieces: right after
+        /// them, 16-aligned.
+        pub const fn pieces_at(entries: u32) -> u64 {
+            LIST + entries as u64 * ENTRY_BYTES
+        }
+
+        /// Whether a list of `entries` entries and `pieces` pieces fits the
+        /// region.
+        pub const fn fits(entries: u32, pieces: u32) -> bool {
+            entries >= 1 && pieces_at(entries) + pieces as u64 * PIECE_BYTES <= DESCRIPTORS_END
+        }
 
         /// Byte offsets of an entry's words: `[src_xy, src_addr, dst_xy,
         /// dst_addr, len, signal, signal_addr, 0]`. An `xy` is [`xy`];
@@ -930,10 +980,13 @@ pub mod mover {
         assert!(queue::END <= super::BUFFERS.start);
         assert!(queue::ATOMIC_RETURN % 16 == 0 && queue::POLL % 16 == 0);
         assert!(queue::LIST >= TRACE_RING + TRACE_EVENTS as u64 * TRACE_RECORD_BYTES);
-        assert!(queue::LIST + queue::MAX as u64 * queue::ENTRY_BYTES <= queue::PIECES);
-        assert!(
-            queue::PIECES + queue::PIECES_MAX as u64 * queue::PIECE_BYTES <= super::BUFFERS.end
-        );
+        assert!(queue::LIST + queue::MAX as u64 * queue::ENTRY_BYTES <= queue::DESCRIPTORS_END);
+        assert!(queue::DESCRIPTORS_END <= super::BUFFERS.end);
+        assert!(queue::fits(1, queue::PIECES_MAX) && !queue::fits(1, queue::PIECES_MAX + 1));
+        assert!(queue::LIST % 16 == 0 && queue::ENTRY_BYTES % 16 == 0);
+        assert!(queue::PIECES_AT + 4 <= queue::END && queue::PIECES_AT >= queue::QUIESCED + 4);
+        // A piece's span fits its 16-bit fields in units of 16 bytes.
+        assert!(MAX_LEN / 16 <= 0xFFFF);
         assert!(ACK_STAGE + 16 <= super::BUFFERS.start);
         assert!(RX_LAND + MAX_LEN as u64 <= super::BUFFERS.end);
         assert!(TX_STAGE + MAX_LEN as u64 <= RX_LAND);
