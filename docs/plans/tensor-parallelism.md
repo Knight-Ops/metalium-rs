@@ -220,6 +220,39 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
   `CREDIT` into E1's own L1 (a coordinate check in the B/NC images) in F2's third bench.
 
 ### T4. The 1.7B's decode split
+**Go (coordinator, 2026-11-29): started on queue mode; hand-off state for a fresh agent.** Nothing of T4 is built yet.
+- **Prediction (before building):** the split step ~2.90 + 2.73 ms halves + ~97 gathers at queue mode's ~3.1-3.5 us
+  (`1795975987`) = **~5.9-6.0 ms against one card's 7.66 ms, ~1.28x**. **Kill criterion 2:** the measured split step
+  not faster than the single-card step by 3% (same build, same day, performance contract stated), or a gather over
+  15 us in the trace.
+- **The transport it uses, as built:** `tt_kernels::mesh::Mesh` (queue mode; `exchange_into` / `exchange_many_into`
+  into persistent tensors, lists loaded once a trace, both cards issued at once, `Mesh::each_card` for per-card host
+  work; gates `step291_mesh_gather`, 12 of 12). The ring (`tt_isa::eth::mover::ring`) is not needed for decode.
+- **Order of work, each gated before the next:**
+  1. Column views in `tt-kernels`: `DramTensor::cols_view(c0, cols)` on a one-tile-row tensor (a run of tile slots
+     with a first-tile offset, as `rows_view`); a split product writing its `N` half into the view of a whole-width
+     tensor (ttsim gate, bit for bit against the whole product; padding claims of the parent untouched, AGENTS.md).
+  2. `Mesh::exchange_into` on views (the halves' slots into the same view on the other card), ttsim gate in
+     `step291` (an `N`-split product gathered into one whole-width tensor, no join op).
+  3. Placement in `burn-tt` (`topology.rs`, beside `Topology::Cards`): a tensor's handle names per-card buffers and
+     a placement (one card / replicated / `Split { dim, parts }`); a model-generic loader call
+     (`burn_tt::place_split(param, dim)`); a tensor-parallel engine over `Mesh` routing by placement (product with
+     `A` replicated and `B` split by `N` -> output split; elementwise on alike splits local; head-keeping reshapes
+     local; RMSNorm / residual / a product's `A` gather first). Conformance must still match
+     `expected-failures.toml` (one-card routing untouched).
+  4. The decode step: products by `N`, attention by head (each card its heads' KV cache), small ops replicated, the
+     head by vocabulary half, logits gathered, greedy pick on both cards (ties to the lower id). Captured as a mesh
+     trace (`Mesh::begin_trace`): its exchanges' pieces must fit one loaded list (queue mode: 1,024 pieces).
+  5. Gate `silicon_tp_decode` (silicon only, cards 0 and 1; `#[cfg_attr(not(feature = "silicon"), ignore = "model
+     workload, ...")]`; a `SMOKE` entry in `xtask/src/silicon.rs`): tokens and logits bit for bit against the
+     single-card step of the same contract, burn-flex at model scale (AGENTS.md); negative control: one exchange
+     withheld (`Mesh::park_receiver`) is reported, not hung, and a corrupted half changes the tokens.
+  6. Bench: the split step against the single-card step, same build, same day (`cargo xtask bench`). Decides kill
+     criterion 2.
+- **Staged silicon order (mechanism first):** the column-view and view-exchange gates' silicon twins on cards 0 and 1,
+  then `silicon_tp_decode`, then the bench; from the clean bench checkout.
+- Then T5 (Inkling's expert split), as "Inkling 2 Mini across two cards" below.
+
 Design (2026-11-29, not built; after F2's silicon numbers):
 - **Placement in `burn-tt`.** A tensor's handle names per-card buffers and a placement: one card, replicated, or split
   along a dimension (`Split { dim, parts }`, each part a `DramTensor` in its card's session). A tensor-parallel engine
