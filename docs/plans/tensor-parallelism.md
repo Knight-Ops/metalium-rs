@@ -582,10 +582,24 @@ pending).**
   between them, a card's sends take 2 x ~29 GB/s of NoC #1 writes in (each E1 then also receives the other card's
   half on its link and writes it out at ~62 GB/s). Bound: **~50-58 GB/s a direction**, 2,304 KiB in ~40-50 us plus
   ~3-5 us fixed, against the push ring's single-E1 ~30 and queue mode's ~0.26 ms.
-- [ ] **Several producers on one ring need a doorbell each** (not for safety: atomics into E1 L1 are fine): one shared
-  `READY` counted by producers crediting out of order would let a page go before its own producer wrote it. Design:
-  pages in batches of `b`, batch `j` from producer `j % P`; producer `p` credits its own `READY[p]`; E1 lets page `k`
-  go once `READY[p]` covers `p`'s pages through `k`; E1 credits every producer's `freed` word as slots free.
+- [x] **`5d5c2bf`:** a `CREDIT` a page halves a producer (21.1 -> 10.2 GB/s; four 29.5 -> 16.9 combined): credits go once
+  a batch.
+- [x] **The gated-list deadlock refused by the API** (2026-11-29): `DataMover::enqueue_held` queues a list whose
+  completion the host must enable (a start gate); until `release_held`, any enqueue that would wait for room behind it
+  is refused, `DmError::RingFull { need, ring: 512, held }`, never left waiting; a held list must fit now. Gate
+  `step297::a_list_behind_a_held_list_that_does_not_fit_is_refused_by_name` (a mutation removing the refusal times out
+  instead). The benches' gates use it.
+- [ ] **Several producers on one ring, each its own doorbell** (built, ttsim-gated; silicon pending; not for safety:
+  atomics into E1 L1 are fine): pages in batches of `b`, batch `j` from producer `j % P` (`ring::PRODUCERS`,
+  `BATCH`); producer `p` credits `ring::ready_word(p)` once a batch; E1 lets page `k` go once that word covers `p`'s
+  pages through `k`, and credits every producer's `freed` word (`ring::freed_word`) as slots free
+  (`Mover::load_ring_producers`). Gate `step298::several_producers_push_one_ring_each_on_its_own_doorbell` (two NCs,
+  alternate batches of 2, 12 pages bit for bit, both freed counts exact; withholding producer 1's credits stops the
+  ring at its first page with producer 0's later batch behind it, `RingStalled`). A one-consumer `Ring::check_send`
+  does not model alternating producers: each producer's list is built by `send_batch`, unchecked across producers.
+- [ ] **Bench `ring_push_producers`** (2,304 KiB, 16-KiB pages, 4 a credit, gated start): one E1 with 1 / 2 / 4
+  producers, and both links' E1s with 2 producers each. **Predicted:** one E1 ~21 / ~26 / ~29 GB/s (its write-in
+  cap); both links ~45-55 GB/s, 2,304 KiB in ~45-55 us (from 127 us). Kill for the striped push: under 40 GB/s.
 - [ ] Next, in order: the credit probes; then the push ring striped over both links with 2-4 producers an E1; a unicast `WRITE_L1` of several
   requests an entry (as `WRITE_L1_MCAST` already loops), which would lift one NC past ~21 GB/s (a mover change: its
   read gates); then the push ring with 4 producers (`ring_push_throughput` extended); then `Mesh` on it.

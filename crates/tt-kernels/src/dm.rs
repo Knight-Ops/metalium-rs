@@ -48,6 +48,17 @@ pub enum DmError {
     /// default "safe" image, which decodes and checks every read itself): the image's
     /// `dm::CAPS` lacks `FAST_READS`. Build the firmware with `fast-reads`.
     FastReadsNotBuilt,
+    /// The mover's list ring (`ring` entries, `tt_isa::dm::LIST_MAX`, and its
+    /// `tt_isa::dm::QUEUE_LEN` slots) has no room for `need` more entries
+    /// unless list `held` finishes first, and `held` waits for the host
+    /// ([`DataMover::enqueue_held`]: a gate the host opens after queueing):
+    /// waiting would never end. Queue less, or open the gate
+    /// ([`DataMover::release_held`]) first.
+    RingFull {
+        need: u32,
+        ring: u32,
+        held: u32,
+    },
 }
 
 impl From<TransportError> for DmError {
@@ -75,6 +86,12 @@ impl std::fmt::Display for DmError {
                     "queued list {list} failed (code {code}); the queue has stopped"
                 )
             }
+            DmError::RingFull { need, ring, held } => write!(
+                f,
+                "the mover's {ring}-entry list ring has no room for {need} more entries until \
+                 list {held} finishes, and list {held} waits for the host (a gate not yet \
+                 opened): queue less, or open the gate first"
+            ),
             DmError::FastReadsNotBuilt => write!(
                 f,
                 "this data mover image was built without host-encoded reads \
@@ -268,6 +285,9 @@ pub struct DataMover<N: NocId> {
     /// Where this mover's [`op::WRITE_L1`] entries may write ([`DataMover::set_l1_writes`]): none
     /// until the session says.
     l1_writes: L1Writes,
+    /// Lists queued whose completion the host must enable ([`DataMover::enqueue_held`]) and
+    /// has not yet ([`DataMover::release_held`]).
+    held: Vec<u32>,
     /// The Ethernet tiles this mover's [`op::WRITE_L1`] and [`op::CREDIT`] entries may reach
     /// ([`DataMover::set_eth_writes`]): none until a ring names them.
     eth_writes: EthWrites,
@@ -427,6 +447,7 @@ impl<N: NocId> DataMover<N> {
             encode_reads: caps & dm::caps::FAST_READS != 0,
             context: encoded::Context::new(dram.usable_mask() as u32, (tile.x(), tile.y()), key),
             l1_writes: L1Writes::default(),
+            held: Vec::new(),
             eth_writes: EthWrites::default(),
             write_noc: std::cell::Cell::new(WriteNoc::Noc0),
             arena: tt_isa::l1::DATA,
@@ -881,6 +902,48 @@ impl<N: NocId> DataMover<N> {
         self.enqueue_checked(d, w, entries)
     }
 
+    /// [`DataMover::enqueue`] for a list whose completion **the host** must enable -- one held at
+    /// a gate (`op::WAIT_CREDIT` on a word the host sets once everything is queued) or any other
+    /// wait only the host ends. It must fit the ring now, with nothing to wait for; and until
+    /// [`DataMover::release_held`], an enqueue that would have to wait for room is refused
+    /// ([`DmError::RingFull`]) rather than left waiting for a list that cannot finish (two gated
+    /// benches deadlocked so: a 513-entry list in two chunks behind the 512-entry ring,
+    /// `docs/learnings/silicon-operating-notes.md`).
+    pub fn enqueue_held<T: Transport>(
+        &mut self,
+        d: &mut Device<T>,
+        w: &Window,
+        entries: &[[u32; 8]],
+    ) -> Result<u32> {
+        self.check(entries)?;
+        let n = entries.len() as u32;
+        let fits = |m: &Self| m.room(n).is_some() && m.in_flight.len() < dm::QUEUE_LEN as usize;
+        if !fits(self) {
+            self.refresh(d, w)?;
+        }
+        if !fits(self) {
+            return Err(DmError::RingFull {
+                need: n,
+                ring: dm::LIST_MAX,
+                held: self
+                    .held
+                    .first()
+                    .copied()
+                    .or(self.in_flight.front().map(|f| f.0))
+                    .unwrap_or(0),
+            });
+        }
+        let list = self.enqueue_checked(d, w, entries)?;
+        self.held.push(list);
+        Ok(list)
+    }
+
+    /// The host has enabled list `list` ([`DataMover::enqueue_held`]): its gate is open, and an
+    /// enqueue may wait for it again.
+    pub fn release_held(&mut self, list: u32) {
+        self.held.retain(|&h| h != list);
+    }
+
     /// Check `entries` as [`DataMover::enqueue`] will before it writes them:
     /// the same decode, so a caller that times the check apart from the queue
     /// ([`DataMover::enqueue_checked`]) refuses exactly what `enqueue` would.
@@ -984,7 +1047,17 @@ impl<N: NocId> DataMover<N> {
                 refreshed = true;
                 continue;
             }
-            // Full: wait for the oldest list, which frees its slot and entries.
+            // Full: wait for the oldest list, which frees its slot and entries -- unless a
+            // list the host must enable is still queued: then the wait would never end.
+            self.held
+                .retain(|h| self.in_flight.iter().any(|f| f.0 == *h));
+            if let Some(&held) = self.held.first() {
+                return Err(DmError::RingFull {
+                    need: n,
+                    ring: dm::LIST_MAX,
+                    held,
+                });
+            }
             let oldest = self
                 .in_flight
                 .front()

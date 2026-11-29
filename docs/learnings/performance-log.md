@@ -666,6 +666,9 @@ the time, so host-timed rows may be noisier (p10-p90 spreads were under 0.01 us)
     pattern") **passed**, 270.2 us; the paced variant failed fast on a bench bug (600 entries, past a list's 512:
     `Invalid(LENGTH)`). So no hardware hazard: both earlier stalls were a bench deadlock (a gated list needing two
     enqueues, the 512-entry ring full behind the gate; operating notes).
+  - **`5d5c2bf`, all passed:** `nc_write_rate` one NC into a Tensix L1 21.30 GB/s, into E1 21.13; two NCs 26.09 combined,
+    four 29.46; **one NC with a `CREDIT` a page 10.23 GB/s; four, a credit a page, 16.85 combined** (a credit waits
+    for its page's write acknowledgements: batch them); the paced credit probe 160 pages in 287.4 us.
 
 - **What it means:** an exchange of a decode row's half (4-16 KiB) costs 2.5-3.0 us on the E1s, against the 15-us kill
   line and tt-metal's ~5-us all-gather. The doorbell read and the signal's atomic add ~1 us to a hop. The per-byte

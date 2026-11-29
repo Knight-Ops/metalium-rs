@@ -620,3 +620,115 @@ fn an_unconsumed_credit_stream_into_a_live_e1_finishes() {
         nc.stop(a, wa).unwrap();
     });
 }
+
+/// Several producers on one ring (`Mover::load_ring_producers`): two NCs push
+/// alternate batches of 2 pages, each crediting its own doorbell
+/// (`ring::ready_word(p)`) once a batch and waiting on its own `freed` word,
+/// which E1 credits for every producer. Twelve pages bit for bit, both freed
+/// counts exact. Negative control: producer 1's credits withheld, the ring
+/// stops at its first page (page 2) and producer 0's later batch waits behind
+/// it, named by `RingStalled`.
+#[test]
+fn several_producers_push_one_ring_each_on_its_own_doorbell() {
+    for withhold in [false, true] {
+        in_two_chips(|a, wa, b, wb| {
+            let (dst, sink) = (tensix(6, 7), tensix(2, 3));
+            let tiles = [(3u8, 4u8), (4, 4)];
+            let g = RingGeometry {
+                depth: 8,
+                slot_bytes: 4096,
+            };
+            const PAGES: u32 = 12;
+            const BATCH: u32 = 2;
+            let freed = tt_isa::dm::credit_word(5);
+            let bytes = (PAGES * g.slot_bytes) as usize;
+            let data = pattern(bytes, 0x2999);
+            for &(x, y) in &tiles {
+                a.write_fenced(wa, tensix(x, y), u64::from(SRC), &data)
+                    .unwrap();
+                a.write_fenced(wa, tensix(x, y), u64::from(freed), &[0; 16])
+                    .unwrap();
+            }
+            b.write_fenced(wb, dst, u64::from(DST), &vec![0xEE; bytes])
+                .unwrap();
+            b.write_fenced(wb, sink, u64::from(SINK), &[0; 16]).unwrap();
+            let mut m =
+                Mover::start_ring(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1, g).unwrap();
+            let pages: Vec<RingPage> = (0..PAGES)
+                .map(|k| RingPage {
+                    fill: Fill::Pushed,
+                    len: g.slot_bytes,
+                    out: vec![(0, g.slot_bytes, Dest::Tensix(dst, DST + k * g.slot_bytes))],
+                    signal: if k + 1 == PAGES {
+                        Signal::Tensix(sink, SINK)
+                    } else {
+                        Signal::None
+                    },
+                })
+                .collect();
+            let producers: Vec<_> = tiles.iter().map(|&(x, y)| (tensix(x, y), freed)).collect();
+            m.load_ring_producers(a, wa, b, wb, Dir::AToB, &producers, BATCH, &pages)
+                .unwrap();
+            let dram = a.dram_grid(wa).unwrap();
+            let mut ncs = Vec::new();
+            for (p, &(x, y)) in tiles.iter().enumerate() {
+                let mut r = Ring::eth((x, y), link(0).a, g, freed).unwrap();
+                r.received = ring::ready_word(p as u32) as u32;
+                let mut list = Vec::new();
+                for j in (0..PAGES / BATCH).filter(|j| *j as usize % tiles.len() == p) {
+                    let first = j * BATCH;
+                    let mut batch = r
+                        .send_batch(first, BATCH, SRC + first * g.slot_bytes)
+                        .unwrap();
+                    if withhold && p == 1 {
+                        batch.retain(|e| e[0] != tt_isa::dm::op::CREDIT);
+                    }
+                    list.extend(batch);
+                }
+                let mut nc = DataMover::start_on(
+                    a,
+                    wa,
+                    tensix(x, y),
+                    &dram,
+                    DmMover::NC,
+                    tt_firmware_images::DM_NC.1,
+                )
+                .unwrap();
+                nc.set_write_noc(a, wa, WriteNoc::Noc1).unwrap();
+                nc.set_eth_writes(EthWrites::of(&[link(0).a]).unwrap())
+                    .unwrap();
+                let n = nc.enqueue(a, wa, &list).unwrap();
+                ncs.push((nc, n));
+            }
+            if withhold {
+                match m.wait_ring(a, wa, b, wb, Dir::AToB, PAGES) {
+                    Err(LinkError::RingStalled {
+                        sender, receiver, ..
+                    }) => {
+                        assert_eq!((sender.sent, receiver.done), (2, 2), "stopped at page 2");
+                    }
+                    other => panic!("producer 1's credits withheld: {other:?}"),
+                }
+                let got = read(b, wb, dst, u64::from(DST), bytes);
+                let two = 2 * g.slot_bytes as usize;
+                assert!(got[..two] == data[..two]);
+                assert!(got[two..].iter().all(|&v| v == 0xEE));
+                return;
+            }
+            for (nc, n) in &mut ncs {
+                nc.wait_for(a, wa, *n).unwrap();
+            }
+            m.wait_ring(a, wa, b, wb, Dir::AToB, PAGES).unwrap();
+            m.wait_word(b, wb, link(0).b, sink, u64::from(SINK), 1)
+                .unwrap();
+            assert!(read(b, wb, dst, u64::from(DST), bytes) == data);
+            for &(x, y) in &tiles {
+                m.wait_word(a, wa, link(0).a, tensix(x, y), u64::from(freed), PAGES)
+                    .unwrap();
+            }
+            for (nc, _) in ncs {
+                nc.stop(a, wa).unwrap();
+            }
+        });
+    }
+}

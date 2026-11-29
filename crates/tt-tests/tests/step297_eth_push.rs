@@ -428,3 +428,55 @@ fn a_long_list_of_writes_and_credits_into_a_parked_e1_finishes() {
         nc.stop(d, &w).unwrap();
     });
 }
+
+/// A list the host must enable (`DataMover::enqueue_held`: held at a gate the
+/// host opens after queueing) and a list queued behind it that does not fit
+/// the mover's 512-entry ring: refused by name (`DmError::RingFull`), not left
+/// waiting for a list that cannot finish (the deadlock two silicon benches hit,
+/// `1795977270`, `-504`). Once the gate is open (`release_held`), the same list
+/// queues and both finish.
+#[test]
+fn a_list_behind_a_held_list_that_does_not_fit_is_refused_by_name() {
+    in_device(|d| {
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        let mut nc = start(d, &w, Mover::NC);
+        let gate = nc.tile();
+        let word = dm::credit_word(6);
+        d.write_fenced(&w, gate, u64::from(word), &[0; 16]).unwrap();
+        // 400 entries held at the gate (credits of a local word: no peer).
+        let mut held = vec![[op::WAIT_CREDIT, word, 1, 0, 0, 0, 0, 0]];
+        let me = (gate.x() as u32, gate.y() as u32);
+        nc.set_l1_writes(tt_kernels::dm::L1Writes {
+            tiles: vec![(gate.x(), gate.y())],
+            ..Default::default()
+        })
+        .unwrap();
+        let count = dm::credit_word(5);
+        d.write_fenced(&w, gate, u64::from(count), &[0; 16])
+            .unwrap();
+        for _ in 0..399 {
+            held.push([op::CREDIT, me.0, me.1, count, 1, 0, 0, 0]);
+        }
+        let n = nc.enqueue_held(d, &w, &held).unwrap();
+        // 200 more do not fit beside it: refused, naming the ring and the list.
+        let more = vec![[op::CREDIT, me.0, me.1, count, 1, 0, 0, 0]; 200];
+        match nc.enqueue(d, &w, &more) {
+            Err(DmError::RingFull { need, ring, held }) => {
+                assert_eq!((need, ring, held), (200, dm::LIST_MAX, n));
+            }
+            other => panic!("queued behind a held list: {other:?}"),
+        }
+        // A second held list that does not fit is refused the same way.
+        assert!(matches!(
+            nc.enqueue_held(d, &w, &more),
+            Err(DmError::RingFull { .. })
+        ));
+        // The gate opened, the same list queues (waiting for room) and both finish.
+        d.write32(&w, gate, u64::from(word), 1).unwrap();
+        nc.release_held(n);
+        let m = nc.enqueue(d, &w, &more).unwrap();
+        nc.wait_for(d, &w, m).unwrap();
+        assert_eq!(d.read32(&w, gate, u64::from(count)).unwrap(), 599);
+        nc.stop(d, &w).unwrap();
+    });
+}

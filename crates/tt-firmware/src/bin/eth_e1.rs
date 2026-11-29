@@ -697,8 +697,11 @@ fn stamp(tracing: bool, event: u32, seq: u32) {
 struct Tx {
     tables: Tables,
     local_bell: bool,
-    freed: u32,
-    freed_addr: u32,
+    /// Producers (`ring::PRODUCERS`, 0 or 1: one, on `READY` or the remote
+    /// doorbell) and pages a batch, and each producer's `freed` word.
+    producers: u32,
+    pages_a_batch: u32,
+    freed: [[u32; 2]; ring::MAX_PRODUCERS as usize],
     fill: u32,
     sent: u32,
     acked: u32,
@@ -752,8 +755,17 @@ fn tx_refresh(t: &mut Tx) {
         ring::TX_PIECE_N,
     );
     t.local_bell = rd(queue::DOORBELL_X) == mover::NO_TILE;
-    t.freed = rd(ring::TX_FREED_XY);
-    t.freed_addr = rd(ring::TX_FREED_ADDR);
+    t.producers = rd(ring::PRODUCERS);
+    t.pages_a_batch = rd(ring::BATCH);
+    if t.producers > ring::MAX_PRODUCERS
+        || (t.producers > 1 && (t.pages_a_batch == 0 || !t.local_bell))
+    {
+        fail(mover::error::RING);
+    }
+    for p in 0..ring::MAX_PRODUCERS {
+        let at = ring::freed_word(p);
+        t.freed[p as usize] = [rd(at), rd(at + 4)];
+    }
     t.probe = rd(ring::PROBE_DATA_ONLY);
     let span = [rd(ring::SPAN_FROM), rd(ring::SPAN_TO)];
     if span != t.span {
@@ -778,26 +790,30 @@ fn tx_fill(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) {
             t.span_ended = true;
         }
         stamp(tracing, event::ACK_SEEN, acked);
-        if t.freed & 0xFF != mover::NO_TILE {
+        for p in 0..t.producers.max(1) {
+            let [xy, addr] = t.freed[p as usize];
+            if xy & 0xFF == mover::NO_TILE {
+                continue;
+            }
             let cmd = Command::AtomicIncrement {
                 to: Endpoint {
-                    x: (t.freed & 0xFF) as u8,
-                    y: ((t.freed >> 8) & 0xFF) as u8,
-                    addr: t.freed_addr,
+                    x: (xy & 0xFF) as u8,
+                    y: ((xy >> 8) & 0xFF) as u8,
+                    addr,
                 },
                 value: acked.wrapping_sub(t.acked),
                 ret_local: queue::ATOMIC_RETURN as u32,
             };
             issue(me, &cmd, mover::error::SIGNAL);
-            drain(me);
         }
+        drain(me);
         t.acked = acked;
     }
     tx_refresh(t);
     if t.tables.len == 0 {
         return;
     }
-    let mut ready: Option<u32> = None;
+    let mut ready: [Option<u32>; ring::MAX_PRODUCERS as usize] = [None; ring::MAX_PRODUCERS as usize];
     let start = t.fill;
     loop {
         let f = t.fill;
@@ -806,19 +822,32 @@ fn tx_fill(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) {
         if f.wrapping_sub(t.acked) >= g.depth || f.wrapping_sub(t.sent) >= ring::READ_TXNS {
             break;
         }
-        let bell = match ready {
+        // Its producer's doorbell, and the count that covers page `f`: one
+        // producer's is the page count; of several, producer `p`'s own pages
+        // through `f`, counted from the list's load.
+        let (p, need) = if t.producers > 1 {
+            let k = f.wrapping_sub(t.tables.base);
+            let b = t.pages_a_batch;
+            let j = k / b;
+            (j % t.producers, (j / t.producers) * b + k % b + 1)
+        } else {
+            (0, f.wrapping_add(1))
+        };
+        let bell = match ready[p as usize] {
             Some(r) => r,
             None => {
-                let r = if t.local_bell {
+                let r = if t.producers > 1 {
+                    rd(ring::ready_word(p))
+                } else if t.local_bell {
                     rd(ring::READY)
                 } else {
                     doorbell(me)
                 };
-                ready = Some(r);
+                ready[p as usize] = Some(r);
                 r
             }
         };
-        if !reached(bell, f.wrapping_add(1)) {
+        if !reached(bell, need) {
             break;
         }
         let (i, e) = entry_of(&t.tables, f);
@@ -1114,8 +1143,9 @@ fn ring_main(me: Nic) -> ! {
     let mut t = Tx {
         tables: Tables::default(),
         local_bell: true,
-        freed: mover::NO_TILE,
-        freed_addr: 0,
+        producers: 0,
+        pages_a_batch: 0,
+        freed: [[mover::NO_TILE, 0]; ring::MAX_PRODUCERS as usize],
         // A fill begun but not sent by an earlier start is begun again.
         fill: sent,
         sent,
