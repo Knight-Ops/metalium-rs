@@ -99,11 +99,23 @@ struct Captured {
     lists: [Vec<Entry>; 2],
 }
 
+/// Exchanges folded together: each sender's transfers and each card's
+/// entries, in order, and what each card's entries ring.
+#[derive(Default)]
+struct Fold {
+    lists: [Vec<Entry>; 2],
+    entries: [Vec<[u32; 8]>; 2],
+    k_out: [u32; 2],
+}
+
 /// A mesh trace: each card's session trace and the transfers its replay
 /// sends, in order.
 pub struct MeshTrace {
     traces: [TraceId; 2],
     captured: Captured,
+    /// This mesh's number for it: which trace's transfers a sender's list holds
+    /// ([`Mesh::replay`] reloads a list only when it holds another's).
+    id: u64,
 }
 
 /// Two cards, a session on each, and a link each way.
@@ -113,6 +125,14 @@ pub struct Mesh<T: Transport> {
     /// `b` -> `a` (card 0 at each link's `a` end).
     movers: [Mover; 2],
     capture: Option<Captured>,
+    /// Exchanges being folded into one op a card ([`Mesh::fold_begin`]).
+    fold: Option<Fold>,
+    /// Which mesh trace's transfers each sender's list holds, loaded when the
+    /// sender was idle, so that its entries line up with every replay's
+    /// transfers (`queue::BASE`): `None` after any other load.
+    loaded: [Option<u64>; 2],
+    /// The next [`MeshTrace`] number.
+    next_trace: u64,
 }
 
 /// The link direction card `s` sends in.
@@ -194,6 +214,9 @@ impl<T: Transport> Mesh<T> {
             cards,
             movers,
             capture: None,
+            fold: None,
+            loaded: [None, None],
+            next_trace: 0,
         })
     }
 
@@ -364,19 +387,57 @@ impl<T: Transport> Mesh<T> {
     /// Load each sender's list (once it is idle) and enqueue each card's
     /// ring-and-wait op for `lists` (card `s`'s sends in `lists[s]`).
     fn run_exchange(&mut self, lists: &[Vec<Entry>; 2]) -> Result<()> {
+        if let Some(f) = self.fold.as_mut() {
+            for c in 0..2 {
+                let (k_out, k_in) = (lists[c].len() as u32, lists[1 - c].len() as u32);
+                f.lists[c].extend_from_slice(&lists[c]);
+                let words = self.cards[c].words;
+                f.entries[c].extend(exchange_entries(words, k_out, k_in));
+                f.k_out[c] += k_out;
+            }
+            return Ok(());
+        }
         for (s, list) in lists.iter().enumerate() {
             if !list.is_empty() {
                 self.load(s, list)?;
             }
         }
-        for c in 0..2 {
+        self.on_both(|m, c| {
             let (k_out, k_in) = (lists[c].len() as u32, lists[1 - c].len() as u32);
-            self.ring_and_wait(c, k_out, k_in)?;
+            m.ring_and_wait(c, k_out, k_in)
+        })
+    }
+
+    /// Run `f` for card 0, then card 1, with any sync either card's session
+    /// would make at once (the profile mode, batching off) held until both
+    /// have issued: each card's half of an exchange waits for the other
+    /// card's data, so a card that synced before the other issued would wait
+    /// out its deadline (`Session::defer_sync`).
+    fn on_both(&mut self, mut f: impl FnMut(&mut Self, usize) -> Result<()>) -> Result<()> {
+        for c in &mut self.cards {
+            c.session.defer_sync(true);
         }
-        Ok(())
+        let mut issued = Ok(());
+        for c in 0..2 {
+            issued = f(self, c);
+            if issued.is_err() {
+                break;
+            }
+        }
+        let mut finished = Ok(());
+        for (i, c) in self.cards.iter_mut().enumerate() {
+            c.session.defer_sync(false);
+            if let Err(e) = c.session.finish_deferred() {
+                if finished.is_ok() {
+                    finished = Err(MeshError::Tensor { card: i, error: e });
+                }
+            }
+        }
+        issued.and(finished)
     }
 
     fn load(&mut self, s: usize, list: &[Entry]) -> Result<()> {
+        self.loaded[s] = None;
         self.settle_sender(s)?;
         let (c, m) = (&mut self.cards[s], &mut self.movers[s]);
         let issued = m.load_entries(
@@ -400,28 +461,7 @@ impl<T: Transport> Mesh<T> {
     /// take them back off the count.
     fn ring_and_wait(&mut self, c: usize, k_out: u32, k_in: u32) -> Result<()> {
         let card = &mut self.cards[c];
-        let (x, y) = (card.words.x() as u32, card.words.y() as u32);
-        let (bell, arrived) = (
-            tt_isa::dm::credit_word(BELL),
-            tt_isa::dm::credit_word(ARRIVED),
-        );
-        let mut entries = Vec::new();
-        if k_out > 0 {
-            entries.push([tt_isa::dm::op::CREDIT, x, y, bell, k_out, 0, 0, 0]);
-        }
-        if k_in > 0 {
-            entries.push([tt_isa::dm::op::WAIT_CREDIT, arrived, k_in, 0, 0, 0, 0, 0]);
-            entries.push([
-                tt_isa::dm::op::CREDIT,
-                x,
-                y,
-                arrived,
-                k_in.wrapping_neg(),
-                0,
-                0,
-                0,
-            ]);
-        }
+        let entries = exchange_entries(card.words, k_out, k_in);
         if entries.is_empty() {
             return Ok(());
         }
@@ -433,6 +473,51 @@ impl<T: Transport> Mesh<T> {
             .map_err(on(c))?;
         card.rung = card.rung.wrapping_add(k_out);
         Ok(())
+    }
+
+    /// Fold the exchanges until [`Mesh::fold_end`] into one op a card (Z0's
+    /// cheap prototype, `docs/proposals/zero-copy.md`): each exchange's
+    /// transfers and entries are kept, in order, and `fold_end` loads each
+    /// sender's list once and submits one list a card with every exchange's
+    /// entries -- no op and no barrier an exchange. Exchange `i + 1`'s ring
+    /// follows exchange `i`'s wait on each card, so a chain keeps its order;
+    /// only unit 0 waits, so the ops between folded exchanges must not be
+    /// enqueued meanwhile (a probe of the exchange path's floor, not an API).
+    #[doc(hidden)]
+    pub fn fold_begin(&mut self) -> Result<()> {
+        if self.fold.is_some() {
+            return Err(MeshError::Refused("already folding".into()));
+        }
+        self.fold = Some(Fold::default());
+        Ok(())
+    }
+
+    /// See [`Mesh::fold_begin`].
+    #[doc(hidden)]
+    pub fn fold_end(&mut self) -> Result<()> {
+        let f = self
+            .fold
+            .take()
+            .ok_or_else(|| MeshError::Refused("not folding".into()))?;
+        for (s, list) in f.lists.iter().enumerate() {
+            if !list.is_empty() {
+                self.load(s, list)?;
+            }
+        }
+        self.on_both(|m, c| {
+            if f.entries[c].is_empty() {
+                return Ok(());
+            }
+            let card = &mut m.cards[c];
+            card.session
+                .submit_jobs_on_first(vec![vec![Step::List {
+                    what: "mesh exchanges, folded",
+                    entries: f.entries[c].clone(),
+                }]])
+                .map_err(on(c))?;
+            card.rung = card.rung.wrapping_add(f.k_out[c]);
+            Ok(())
+        })
     }
 
     /// Open a capture on both cards: the ops and exchanges until
@@ -459,28 +544,55 @@ impl<T: Transport> Mesh<T> {
             traces.push(self.cards[c].session.end_trace().map_err(on(c))?);
         }
         let traces: [TraceId; 2] = traces.try_into().map_err(|_| unreachable!()).unwrap();
-        Ok(MeshTrace { traces, captured })
+        let id = self.next_trace;
+        self.next_trace += 1;
+        Ok(MeshTrace {
+            traces,
+            captured,
+            id,
+        })
     }
 
-    /// Run a mesh trace again: each sender's list reloaded with the capture's
-    /// transfers once it is idle, then both cards' traces replayed. The
-    /// replayed ops ring and wait for the same counts the capture's did.
+    /// Run a mesh trace again: both cards' traces replayed, each sender's list
+    /// holding the capture's transfers. The replayed ops ring and wait for
+    /// the same counts the capture's did.
+    ///
+    /// **A sender's list is loaded once a trace, not once a replay.** It is
+    /// loaded (once its sender is idle) only when it holds something else: a
+    /// list holding exactly one replay's transfers, loaded with its first
+    /// entry at the sender's next transfer (`queue::BASE`), lines up with
+    /// every later replay of the same trace, each of which sends all of it.
+    /// Rewriting it every replay cost the host ~95 ns a word over the BAR
+    /// before either card started (run `1795968174`: ~24 us of a 39.3-us
+    /// exchange at `[1, 512]`, ~0.76 ms of MNIST's data-parallel step).
+    /// The sender is still settled first (its last replay's sources read).
     pub fn replay(&mut self, t: &MeshTrace) -> Result<()> {
         for s in 0..2 {
-            if !t.captured.lists[s].is_empty() {
+            if t.captured.lists[s].is_empty() {
+                continue;
+            }
+            if self.loaded[s] == Some(t.id) {
+                self.settle_sender(s)?;
+            } else {
                 self.load(s, &t.captured.lists[s])?;
+                self.loaded[s] = Some(t.id);
             }
         }
-        for c in 0..2 {
-            self.cards[c].session.replay(t.traces[c]).map_err(on(c))?;
+        self.on_both(|m, c| {
+            m.cards[c].session.replay(t.traces[c]).map_err(on(c))?;
             let sent = t.captured.lists[c].len() as u32;
-            self.cards[c].rung = self.cards[c].rung.wrapping_add(sent);
-        }
-        Ok(())
+            m.cards[c].rung = m.cards[c].rung.wrapping_add(sent);
+            Ok(())
+        })
     }
 
     /// Release a mesh trace's session traces.
     pub fn release(&mut self, t: MeshTrace) -> Result<()> {
+        for l in &mut self.loaded {
+            if *l == Some(t.id) {
+                *l = None;
+            }
+        }
         for c in 0..2 {
             self.cards[c]
                 .session
@@ -501,6 +613,42 @@ impl<T: Transport> Mesh<T> {
             .device()
             .park_e1(&c.window, end)
             .map_err(LinkError::from)?;
+        Ok(())
+    }
+
+    /// The exchange's op with no transfer, on each card (Z0 of
+    /// `docs/proposals/zero-copy.md`): the same three entries on unit 0,
+    /// `CREDIT` [`ARRIVED`] by one, `WAIT_CREDIT` for it, `CREDIT` it back
+    /// down, so the wait is met at once and no E1 is involved. A trace of
+    /// these times the op and its barrier alone.
+    #[doc(hidden)]
+    pub fn null_exchange(&mut self) -> Result<()> {
+        for c in 0..2 {
+            let card = &mut self.cards[c];
+            // Each card's op waits only for its own word.
+            let (x, y) = (card.words.x() as u32, card.words.y() as u32);
+            let arrived = tt_isa::dm::credit_word(ARRIVED);
+            let entries = vec![
+                [tt_isa::dm::op::CREDIT, x, y, arrived, 1, 0, 0, 0],
+                [tt_isa::dm::op::WAIT_CREDIT, arrived, 1, 0, 0, 0, 0, 0],
+                [
+                    tt_isa::dm::op::CREDIT,
+                    x,
+                    y,
+                    arrived,
+                    1u32.wrapping_neg(),
+                    0,
+                    0,
+                    0,
+                ],
+            ];
+            card.session
+                .submit_jobs_on_first(vec![vec![Step::List {
+                    what: "mesh exchange, no transfer",
+                    entries,
+                }]])
+                .map_err(on(c))?;
+        }
         Ok(())
     }
 
@@ -637,4 +785,32 @@ impl<T: Transport> Drop for Mesh<T> {
             }
         }
     }
+}
+
+/// A card's entries for one exchange: ring its sender by `k_out`, wait for
+/// `k_in` arrivals and take them back off the count.
+fn exchange_entries(words: NocCoord<Noc0>, k_out: u32, k_in: u32) -> Vec<[u32; 8]> {
+    let (x, y) = (words.x() as u32, words.y() as u32);
+    let (bell, arrived) = (
+        tt_isa::dm::credit_word(BELL),
+        tt_isa::dm::credit_word(ARRIVED),
+    );
+    let mut entries = Vec::new();
+    if k_out > 0 {
+        entries.push([tt_isa::dm::op::CREDIT, x, y, bell, k_out, 0, 0, 0]);
+    }
+    if k_in > 0 {
+        entries.push([tt_isa::dm::op::WAIT_CREDIT, arrived, k_in, 0, 0, 0, 0, 0]);
+        entries.push([
+            tt_isa::dm::op::CREDIT,
+            x,
+            y,
+            arrived,
+            k_in.wrapping_neg(),
+            0,
+            0,
+            0,
+        ]);
+    }
+    entries
 }

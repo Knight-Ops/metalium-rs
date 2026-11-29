@@ -599,15 +599,54 @@ the time, so host-timed rows may be noisier (p10-p90 spreads were under 0.01 us)
     stopped (heartbeat frozen, no error) in its receive of transfer 2,014 in the striped 128 KiB step. Open.
   - `1795962825`, `silicon_bench_mesh_exchange` (sessions on every tile; 4 of 4 in both processes, bit for bit): a
     traced chain of 96 `Mesh::exchange`s **38.72 us an exchange at F32 `[1, 512]` (64 KiB of tiles), 59.27 at
-    `[1, 2048]`**; eager 79.2-79.6 / 101.4-102.0 us. Per byte through GDDR pieces 9.3 GB/s; fixed ~31 us, of which an
-    allocation op an exchange and whole tiles for one row are the bench's, not a split step's: taken apart next
-    (`traced_exchange_decomposed`).
+    `[1, 2048]`**; eager 79.2-79.6 / 101.4-102.0 us. Per byte through GDDR pieces 9.3 GB/s; fixed ~31 us: the exchange op and the E1 path (no allocation op: see
+    below), taken apart by `traced_exchange_decomposed`.
 
 - **The hang found: E1 on NoC #0, H1 (2026-11-29, `silicon_probe_eth_hang`, tree `c703d99`, run by the coordinator):**
   base firmware's NoC #0 activity with E1 idle (`1795964913`); 3 of 3 NoC #0 stress runs stopped on a request that never
   completed (`1795965023`/`-26`/`-29`); NoC #1 40 of 40 clean (`1795965201`-`1795965347`). On NoC #1: a round trip 2.96
   us at 4 KiB, 8.49 at 64 KiB, as on NoC #0 (`1795965092`); the exchange through Tensix credit words **2.66 us (4 KiB),
   5.41 (64 KiB)** a round. Every E1 user is on NoC #1 since (`silicon-operating-notes.md`).
+
+- **Everything on NoC #1, after a reset (2026-11-29, tree `bd26a7d`, run by the coordinator):**
+  - `1795967515`: `step65_burn_mesh` and `step147_mesh_trace` (the Phase 8 fabric) 10 of 10.
+  - `1795967565`: `silicon_eth_clock` and `silicon_bench_eth_hop` 12 of 12 in both processes (exchange and striping
+    used to fail in the second). One-link hop **1.48 / 1.66 / 2.04 / 4.24 us** at 4 / 8 / 16 / 64 KiB (NoC #0 was 1.41
+    / 1.58 / 1.96 / 4.16: ~5% slower at 4 KiB, ~2% at 64); exchange round **2.66 / 2.84 / 3.22 / 5.41**; two-link
+    hop, now rung through Tensix credit words, 2.03 / 2.27 / 2.55 / 4.78; striped against one link 1.66 -> 1.60 (8
+    KiB), 2.78 -> 2.16 (32), 7.18 -> 4.43 (128); GDDR hop 1.65 / 2.26 (4 / 16 KiB).
+  - `1795967599`, `silicon_bench_eth::mover_breakdown` (Z0 c): staged -> landed (E1 L1 to E1 L1) runs at **95-99%
+    of the link** a byte with 0.85 us fixed; Tensix -> Tensix at 44-45% with 1.56 us fixed. At 128 KiB: the NoC #1
+    read, Tensix -> TX stage, **1.835 us (~71 GB/s)**; the NoC #1 write, RX -> Tensix, **2.099 us (~62 GB/s)**; record
+    sent -> acknowledgement 3.64 us. The wire is at rate and a NoC #1 read is not slow: the loss is the stages in
+    series (Z1's evidence).
+  - `1795967612`, `silicon_bench_mesh_exchange`: eager 81.0 / 104.9 us, traced chain **39.23 / 60.90 us** at F32
+    `[1, 512]` / `[1, 2048]`, as on NoC #0. `traced_exchange_decomposed` failed before measuring: its "allocation
+    alone" trace captured nothing (`Session::empty` is host-only, no op), so the exchange has no allocation op and its
+    ~33 us is the exchange op and the E1 path. Fixed (`Mesh::null_exchange`, the op alone; ttsim gate
+    `the_decomposition_benchs_traces_capture_and_replay`).
+  - `1795968174`, `traced_exchange_decomposed` (Z0 a, tree `223007b`, unprofiled), both processes passed: the exchange
+    op alone (no transfer, both cards) **1.15 us**; a chain into preallocated tensors **10.48 us** an exchange at F32
+    `[1, 32]` (4 KiB of tiles) and **39.27 us** at `[1, 512]` (64 KiB); folded into one op a card (Z0 b) 10.40 /
+    39.24, no gain. E1 counters at 4 / 64 KiB: pickup -> pieces read 0.55 / 2.27, -> data sent 0.07 / 0.63, -> record
+    0.11, record -> acknowledgement 1.61 / 3.90; receiver landed 0.05, pieces written 0.46 / 2.05, signal 0.49; the
+    chain's **period pickup to pickup 2.88 / 7.47 us**. **Diagnosis (2026-11-29, from the code and these numbers):** the
+    host time a replay is `Mesh::replay`'s reload of both senders' lists, written word by word over the uncached BAR
+    (`eth_write_fenced`, not the write-combining path, which takes Tensix L1 only), before either card's trace starts:
+    96 entries and one 32-byte piece a tile, ~1,536 words a replay at 4 KiB and ~26,112 at 64 KiB. Fitting the
+    unexplained time a replay (96 x (10.48 - 2.88) = 730 us; 96 x (39.27 - 7.47) = 3,053 us) as fixed + per word gives
+    **~95 ns a word** and ~585 us fixed (replay start, the senders' settle, both syncs): the "~2 GB/s with the payload"
+    is the pieces' count, not Tensix work. The data-parallel lane's meter agrees (MNIST's replay issue 0.76 ms of a
+    2.83-ms step, `c60e0eb`). Fixed: a sender's list is loaded once a trace (`Mesh::replay`; ttsim gate
+    `replays_reuse_each_senders_list_and_reload_only_on_a_change`, its mutation fails it). Predicted on rerun: the
+    replay's issue time falls by ~0.15 / 2.5 ms (both lists), the chain to **~8.9 / ~13.6 us** an exchange (period +
+    the fixed share); the bench now reports issue and wait apart.
+  - `1795968219`, the same with `--profile`: **failed** on card 0 (`queued list 398, trace ... did not finish`), as
+    the data-parallel lane's profiled mesh exchange did. Cause: the profile mode syncs every op and replay at once
+    (`Session::replay`, `submit_jobs_on`), so card 0 waited for data that card 1's not yet issued half would send,
+    until the list's deadline; batching off did the same. Fixed: `Mesh` issues both cards' halves before either syncs
+    (`Session::defer_sync` / `finish_deferred`; ttsim gate `an_exchange_between_unbatched_sessions_issues_both_halves_first`,
+    which fails with the deferral removed).
 
 - **What it means:** an exchange of a decode row's half (4-16 KiB) costs 2.5-3.0 us on the E1s, against the 15-us kill
   line and tt-metal's ~5-us all-gather. The doorbell read and the signal's atomic add ~1 us to a hop. The per-byte

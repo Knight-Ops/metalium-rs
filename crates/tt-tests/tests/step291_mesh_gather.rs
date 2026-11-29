@@ -463,3 +463,206 @@ fn several_tensors_go_in_one_exchange() {
             .is_err());
     });
 }
+
+/// `silicon_bench_mesh_exchange::traced_exchange_decomposed`'s path end to end
+/// on ttsim (its first version failed on silicon, run `1795967612`, capturing
+/// allocations that record no op): a trace of exchange ops with no transfer
+/// (`Mesh::null_exchange`), which must capture something and leave each card's
+/// arrival word where it was, then the preallocated chain in a trace.
+#[test]
+fn the_decomposition_benchs_traces_capture_and_replay() {
+    use tt_kernels::tensor::Elem;
+    with_mesh(|mesh| {
+        mesh.sync().unwrap();
+        mesh.begin_trace().unwrap();
+        for _ in 0..6 {
+            mesh.null_exchange().unwrap();
+        }
+        let ops = mesh.end_trace().unwrap();
+        for _ in 0..3 {
+            mesh.replay(&ops).unwrap();
+            mesh.sync().unwrap();
+        }
+        mesh.release(ops).unwrap();
+        // The arrival words are back at zero: a real exchange still works.
+        let x = [fractions(70, 32), fractions(71, 32)];
+        let t: Vec<DramTensor> = (0..2)
+            .map(|c| mesh.card(c).upload(&x[c], 1, 32).unwrap())
+            .collect();
+        let o: Vec<DramTensor> = (0..2)
+            .map(|c| mesh.card(c).empty(1, 32, Elem::F32).unwrap())
+            .collect();
+        mesh.exchange_into([&t[0], &t[1]], [&o[0], &o[1]]).unwrap();
+        mesh.sync().unwrap();
+        for c in 0..2 {
+            assert_eq!(
+                bits(&mesh.card(c).download(&o[c]).unwrap()),
+                bits(&x[1 - c]),
+                "card {c}"
+            );
+        }
+    });
+}
+
+/// Z0's cheap prototype (`Mesh::fold_begin` / `fold_end`): a chain of
+/// exchanges into preallocated buffers folded into one op a card, in a trace,
+/// replayed; an even number of swaps returns each card its own row, so every
+/// exchange waited for the one before it. Negative control: an odd number
+/// leaves the other card's row.
+#[test]
+fn a_folded_chain_of_exchanges_keeps_its_order() {
+    use tt_kernels::tensor::Elem;
+    with_mesh(|mesh| {
+        for chain in [6usize, 7] {
+            let x = [
+                fractions(80 + chain as u64, 512),
+                fractions(90 + chain as u64, 512),
+            ];
+            let mut bufs = Vec::new();
+            for c in 0..2 {
+                let s = mesh.card(c);
+                let p = s.upload(&x[c], 1, 512).unwrap();
+                let q = s.empty(1, 512, Elem::F32).unwrap();
+                bufs.push([p, q]);
+            }
+            mesh.sync().unwrap();
+            mesh.begin_trace().unwrap();
+            mesh.fold_begin().unwrap();
+            for i in 0..chain {
+                let (from, to) = (i % 2, 1 - i % 2);
+                mesh.exchange_into(
+                    [&bufs[0][from], &bufs[1][from]],
+                    [&bufs[0][to], &bufs[1][to]],
+                )
+                .unwrap();
+            }
+            mesh.fold_end().unwrap();
+            let trace = mesh.end_trace().unwrap();
+            for _ in 0..3 {
+                mesh.replay(&trace).unwrap();
+                mesh.sync().unwrap();
+            }
+            let last = chain % 2;
+            for c in 0..2 {
+                let got = mesh.card(c).download(&bufs[c][last]).unwrap();
+                let want = if chain % 2 == 0 { &x[c] } else { &x[1 - c] };
+                assert_eq!(bits(&got), bits(want), "chain {chain}, card {c}");
+            }
+            mesh.release(trace).unwrap();
+        }
+    });
+}
+
+/// A sender's list is loaded once a trace, not once a replay (`Mesh::replay`):
+/// two traces of different lengths (a one-transfer exchange at `[1, 32]`, and
+/// two exchanges at `[1, 512]`) replayed in turn, the same one twice running,
+/// with an eager exchange (a load of its own) between, each replay moving
+/// the values just written, bit for bit. A list that kept the other trace's
+/// entries, or whose first entry fell out of line with the replay's first
+/// transfer, sends the wrong tensor's slots (or the other trace's) and fails.
+#[test]
+fn replays_reuse_each_senders_list_and_reload_only_on_a_change() {
+    use tt_kernels::tensor::Elem;
+    with_mesh(|mesh| {
+        let mut p = Vec::new();
+        let mut q = Vec::new();
+        for c in 0..2 {
+            let s = mesh.card(c);
+            p.push([
+                s.upload(&fractions(70 + c as u64, 32), 1, 32).unwrap(),
+                s.empty(1, 32, Elem::F32).unwrap(),
+            ]);
+            q.push([
+                s.upload(&fractions(72 + c as u64, 512), 1, 512).unwrap(),
+                s.empty(1, 512, Elem::F32).unwrap(),
+                s.empty(1, 512, Elem::F32).unwrap(),
+            ]);
+        }
+        mesh.sync().unwrap();
+        mesh.begin_trace().unwrap();
+        mesh.exchange_into([&p[0][0], &p[1][0]], [&p[0][1], &p[1][1]])
+            .unwrap();
+        let a = mesh.end_trace().unwrap();
+        mesh.sync().unwrap();
+        mesh.begin_trace().unwrap();
+        mesh.exchange_into([&q[0][0], &q[1][0]], [&q[0][1], &q[1][1]])
+            .unwrap();
+        mesh.exchange_into([&q[0][1], &q[1][1]], [&q[0][2], &q[1][2]])
+            .unwrap();
+        let b = mesh.end_trace().unwrap();
+        mesh.sync().unwrap();
+        // Which trace (or the eager exchange) runs, in order.
+        let plan = ["a", "a", "b", "eager", "a", "b", "b", "a"];
+        for (round, what) in plan.iter().enumerate() {
+            let seed = 200 + 10 * round as u64;
+            let (small, wide) = (
+                [fractions(seed, 32), fractions(seed + 1, 32)],
+                [fractions(seed + 2, 512), fractions(seed + 3, 512)],
+            );
+            for c in 0..2 {
+                mesh.card(c).write(&p[c][0], &small[c]).unwrap();
+                mesh.card(c).write(&q[c][0], &wide[c]).unwrap();
+            }
+            match *what {
+                "a" => mesh.replay(&a).unwrap(),
+                "b" => mesh.replay(&b).unwrap(),
+                _ => mesh
+                    .exchange_into([&p[0][0], &p[1][0]], [&p[0][1], &p[1][1]])
+                    .unwrap(),
+            }
+            mesh.sync().unwrap();
+            for c in 0..2 {
+                if *what == "b" {
+                    // Card c's q[1] holds the other card's row, and its q[2]
+                    // its own, back from the other card.
+                    let got1 = mesh.card(c).download(&q[c][1]).unwrap();
+                    let got2 = mesh.card(c).download(&q[c][2]).unwrap();
+                    assert_eq!(
+                        bits(&got1),
+                        bits(&wide[1 - c]),
+                        "round {round} ({what}), card {c}, q[1]"
+                    );
+                    assert_eq!(
+                        bits(&got2),
+                        bits(&wide[c]),
+                        "round {round} ({what}), card {c}, q[2]"
+                    );
+                } else {
+                    let got = mesh.card(c).download(&p[c][1]).unwrap();
+                    assert_eq!(
+                        bits(&got),
+                        bits(&small[1 - c]),
+                        "round {round} ({what}), card {c}"
+                    );
+                }
+            }
+        }
+        mesh.release(a).unwrap();
+        mesh.release(b).unwrap();
+    });
+}
+
+/// An exchange between sessions that sync every op at once (batching off, the
+/// sync the profile mode makes too, which ttsim refuses): each card's half
+/// waits for the other card's data, so the mesh issues both halves before
+/// either card waits (`Session::defer_sync`). Card 0 syncing first waited out
+/// its deadline for card 1's unissued half (silicon runs `1795968219`, the
+/// profile mode, and the data-parallel lane's, 2026-11-29).
+#[test]
+fn an_exchange_between_unbatched_sessions_issues_both_halves_first() {
+    with_mesh(|mesh| {
+        let x = [fractions(90, 512), fractions(91, 512)];
+        let sent: Vec<DramTensor> = (0..2)
+            .map(|c| mesh.card(c).upload(&x[c], 1, 512).unwrap())
+            .collect();
+        mesh.sync().unwrap();
+        for c in 0..2 {
+            mesh.card(c).set_batching(false).unwrap();
+        }
+        let got = mesh.exchange([&sent[0], &sent[1]]).unwrap();
+        for c in 0..2 {
+            let back = mesh.card(c).download(&got[c]).unwrap();
+            assert_eq!(bits(&back), bits(&x[1 - c]), "card {c}");
+        }
+    });
+}

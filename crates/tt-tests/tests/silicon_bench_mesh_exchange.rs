@@ -178,8 +178,9 @@ fn eager_exchange() {
 
 /// `traced_exchange_chain`'s exchange taken apart (run `1795962825`: 38.72 us
 /// an exchange at `[1, 512]` against a 5.2-us exchange on the E1s):
-/// * `alloc`: a trace of `CHAIN` allocations alone (`Session::empty`, the op
-///   `Mesh::exchange` runs on each card for its new tensor), a card at a time;
+/// * the exchange's op alone, its entries met at once with no transfer
+///   (`Mesh::null_exchange`; `Session::empty`, the new tensor's allocation, is
+///   host-only and runs no op, so nothing else of an exchange is in a trace);
 /// * `into`: the chain with each exchange into preallocated buffers
 ///   (`Mesh::exchange_into`, two a card, alternating): the exchange op and the
 ///   transfer, no allocation;
@@ -194,37 +195,33 @@ fn eager_exchange() {
 fn traced_exchange_decomposed() {
     with_mesh(|mesh| {
         for cols in [32usize, 512] {
-            // The allocations alone.
-            for c in 0..2 {
-                let s = mesh.card(c);
-                s.sync().unwrap();
-                s.begin_trace().unwrap();
-                let held: Vec<DramTensor> = (0..CHAIN)
-                    .map(|_| s.empty(1, cols, Elem::F32).unwrap())
-                    .collect();
-                let t = s.end_trace().unwrap();
-                for _ in 0..WARMUPS {
-                    s.replay(t).unwrap();
-                    s.sync().unwrap();
-                }
-                let mut us = Vec::new();
-                for _ in 0..RUNS {
-                    let t0 = Instant::now();
-                    s.replay(t).unwrap();
-                    s.sync().unwrap();
-                    us.push(t0.elapsed().as_secs_f64() * 1e6 / CHAIN as f64);
-                }
-                report(
-                    &format!(
-                        "F2 mesh decomposed: an allocation op, traced, card {c}, F32 [1, {cols}]"
-                    ),
-                    "us",
-                    "host",
-                    Stats::of(us),
-                );
-                s.release_trace(t).unwrap();
-                drop(held);
+            // The exchange's op alone: its three entries met at once, no
+            // transfer, no E1 (`Mesh::null_exchange`), a chain in a trace.
+            mesh.sync().unwrap();
+            mesh.begin_trace().unwrap();
+            for _ in 0..CHAIN {
+                mesh.null_exchange().unwrap();
             }
+            let ops = mesh.end_trace().unwrap();
+            mesh.sync().unwrap();
+            for _ in 0..WARMUPS {
+                mesh.replay(&ops).unwrap();
+                mesh.sync().unwrap();
+            }
+            let mut us = Vec::new();
+            for _ in 0..RUNS {
+                let t0 = Instant::now();
+                mesh.replay(&ops).unwrap();
+                mesh.sync().unwrap();
+                us.push(t0.elapsed().as_secs_f64() * 1e6 / CHAIN as f64);
+            }
+            report(
+                "F2 mesh decomposed: the exchange op alone (no transfer), traced, both cards",
+                "us",
+                "host",
+                Stats::of(us),
+            );
+            mesh.release(ops).unwrap();
             // The exchange into preallocated buffers.
             let x: [Vec<f32>; 2] = [row(cols, 5), row(cols, 6)];
             let mut bufs = Vec::new();
@@ -259,11 +256,28 @@ fn traced_exchange_decomposed() {
                 mesh.sync().unwrap();
             }
             let mut us = Vec::new();
+            // The host's issue (each sender's list, loaded once a trace since
+            // run 1795968174, then both cards' replays started) apart from the
+            // wait for both cards and both senders, each a whole replay.
+            let (mut issue, mut wait) = (Vec::new(), Vec::new());
             for _ in 0..RUNS {
                 let t0 = Instant::now();
                 mesh.replay(&trace).unwrap();
+                let t1 = Instant::now();
                 mesh.sync().unwrap();
                 us.push(t0.elapsed().as_secs_f64() * 1e6 / CHAIN as f64);
+                issue.push((t1 - t0).as_secs_f64() * 1e6);
+                wait.push(t1.elapsed().as_secs_f64() * 1e6);
+            }
+            for (what, v) in [("issue", issue), ("wait", wait)] {
+                report(
+                    &format!(
+                        "F2 mesh decomposed: a replay of {CHAIN} exchanges into preallocated tensors, F32 [1, {cols}], the host's {what}"
+                    ),
+                    "us",
+                    "host",
+                    Stats::of(v),
+                );
             }
             // One more replay with every E1's trace ring on: each exchange's
             // stages on the E1s' own counters, in the profile's replays.
@@ -308,6 +322,52 @@ fn traced_exchange_decomposed() {
                 Stats::of(us),
             );
             mesh.release(trace).unwrap();
+            // Z0's cheap prototype: the same chain folded into one op a card
+            // (`Mesh::fold_begin`): no op and no barrier an exchange.
+            mesh.sync().unwrap();
+            mesh.begin_trace().unwrap();
+            mesh.fold_begin().unwrap();
+            for i in 0..CHAIN {
+                let (from, to) = (i % 2, 1 - i % 2);
+                mesh.exchange_into(
+                    [&bufs[0][from], &bufs[1][from]],
+                    [&bufs[0][to], &bufs[1][to]],
+                )
+                .unwrap();
+            }
+            mesh.fold_end().unwrap();
+            let folded = mesh.end_trace().unwrap();
+            mesh.sync().unwrap();
+            for _ in 0..WARMUPS {
+                mesh.replay(&folded).unwrap();
+                mesh.sync().unwrap();
+            }
+            let mut us = Vec::new();
+            for _ in 0..RUNS {
+                let t0 = Instant::now();
+                mesh.replay(&folded).unwrap();
+                mesh.sync().unwrap();
+                us.push(t0.elapsed().as_secs_f64() * 1e6 / CHAIN as f64);
+            }
+            for c in 0..2 {
+                let got = mesh.card(c).download(&bufs[c][0]).unwrap();
+                assert!(
+                    got.iter()
+                        .zip(&x[c])
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "card {c}: the folded chain did not return its own row"
+                );
+            }
+            report(
+                &format!(
+                    "F2 mesh decomposed: an exchange folded into one op a card (Z0 b), traced, F32 [1, {cols}] ({} KiB of tiles)",
+                    cols * 128 / 1024
+                ),
+                "us",
+                "host",
+                Stats::of(us),
+            );
+            mesh.release(folded).unwrap();
         }
     });
 }
