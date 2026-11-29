@@ -327,13 +327,27 @@ pub fn attach_kmd(
             let wb = db.alloc_window(WindowKind::TwoMib).map_err(|e| err(&e))?;
             let ga = da.ethernet_grid(&wa).map_err(|e| err(&e))?;
             let gb = db.ethernet_grid(&wb).map_err(|e| err(&e))?;
-            tt_kernels::link::discover(da, &wa, &ga, db, &wb, &gb).map_err(|e| err(&e))?
+            // A link's base firmware can be down for a moment (or for good after a fault, until
+            // a card reset): wait up to 10 s for both, as the TP lane's tests do.
+            let started = std::time::Instant::now();
+            loop {
+                let links =
+                    tt_kernels::link::discover(da, &wa, &ga, db, &wb, &gb).map_err(|e| err(&e))?;
+                if links.len() >= 2 {
+                    break links;
+                }
+                if started.elapsed() > std::time::Duration::from_secs(10) {
+                    let up: Vec<(u8, u8)> = links.iter().map(|l| (l.a.x(), l.b.x())).collect();
+                    return Err(TtError::Device(format!(
+                        "only {} of 2 links up between cards {cards:?} after 10 s ({up:?}, as \
+                         (card 0 X, card 1 X)): a link that stays down needs a card reset \
+                         (`tt-smi -r`)",
+                        links.len()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
         };
-        if links.len() < 2 {
-            return Err(TtError::Device(format!(
-                "a mesh pair needs both links up between cards {cards:?}: found {links:?}"
-            )));
-        }
         let sessions: [Session<tt_kmd::Kmd>; 2] =
             sessions.try_into().map_err(|_| unreachable!()).unwrap();
         serve_pair(
