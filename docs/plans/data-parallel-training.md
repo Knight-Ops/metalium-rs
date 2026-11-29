@@ -66,6 +66,42 @@ parameter updates (zero-copy item 5): killed at 1.7% of MNIST's step (failed-app
 4. **Inkling 2 Mini**: waits on the owner's scope choice (Phase 6: LoRA of its attention with a frozen BFP4 base, one
    card then DP; or after expert parallelism).
 
+## Landing (2026-11-29)
+
+Branch **`dp-landing`** (local, not pushed): `main` at `2afb266` with `dp-training` merged (`a4f99be`). Two conflicts:
+`tt-kernels/src/session.rs` (main's `OpDesc` on submissions against the mesh's deferred sync: both kept, the mesh's
+ring-and-wait op given `OpDesc::new("mesh exchange", [], [])`) and the performance log's index. Checked there: fmt,
+clippy (default and silicon), ttsim `step291` 12/12, `step293` 4/4, `step295` 1/1, `step296` 7/7, `step300` 3/3,
+`step148`, `step27`; burn-tt (and `--features distributed`) and tt-mnist tests. The W9 sync fix is already on `main`
+(PR #48), so its merge here is a no-op.
+
+**What is ready for main, as units:**
+1. **The all-reduce and Burn's `DistributedBackend`** (no `tp-mesh` dependency): `burn_tt::distributed` (contract, the
+   `Transport` seam, `HostStaged`, `all_reduce(_with)`, `all_reduce_many_with`, `fold`; feature `distributed`:
+   `DistributedBackend for TtBackend`, with `TtTensor::pending` / `fulfil`), `attach_together` / `Serve::serve_together`,
+   `TracedInference::capture_training`; `tt-tests` `burn_device::with_devices`; gates `burn-tt/tests/distributed.rs`,
+   `step293`, `step295`.
+2. **The resident set** (no `tp-mesh` dependency): `burn_tt::resident`; gate `step300`.
+3. **`tt-mnist --data-parallel` and `--resident-data`, host-staged** (no `tp-mesh` dependency): `tt_mnist::dp`
+   (`replicate`, `all_reduce_grads`, `Reducer` / `Fold` / `TtReducer`, `step`, `TracedDp`, the meter), the MLP and the
+   transformer; gates `tt-mnist/tests/dp_flex.rs`, `step294`'s host-staged and resident tests.
+4. **The all-reduce over Ethernet** (**depends on `tp-mesh`**): `burn_tt::mesh_pair` (`Ethernet`, `exchange(_many)`,
+   `PairTrace`, `attach_kmd`, `serve_pair`), `KmdEngine` as `CardEngine<SessionBox<Kmd>>` and `Engine::mesh_pair`;
+   `tt_mnist::dp::{EthReducer, TracedDpMesh, Exchange}`, `--ethernet`; `tt-tests` `with_mesh_pair`; gates `step296`,
+   `step294`'s Ethernet tests.
+5. **Docs**: this plan, roadmap W10/W8, the performance log and scoreboard rows, failed-approaches "Training", the
+   burn-tt and tt-mnist READMEs.
+
+Units 1-3 and 5 can land without the mesh, but the code is not split that way today: `tt_mnist::dp`, `tt-mnist`'s
+`main.rs` and `step294` carry unit 4's Ethernet paths beside them, so a mesh-free PR needs those paths cut out first.
+
+**What unit 4 needs from `tp-mesh`, not on `main`:** the mesh itself (`e081408` E1 queue mode, `b76892b` `Mesh`,
+`08cc2aa` vectored transfers, `6b23252`, `c39b0cb`, `866ad97`, `2ab827e`); `a728c1d` / `bd26a7d` (E1 on NoC #1,
+`Mesh::new_on`, `exchange_many`); `228e776`, `223007b`; `aef418b` (lists loaded once a trace, `Session::defer_sync`);
+`2fa2a06` (`Mesh::each_card`, `Session: Send`) and `98f9547` (the kept worker), here as cherry-picks `f5cfb4d` and
+`f5b1db8`; `ed52c4b` (the exchange's barriers, `tt_kernels::barriers`), here as `e3cfef1`. They must land first or in
+the same PR; the cherry-picked copies carry the same diffs, so a later merge of `tp-mesh` meets them unchanged.
+
 ## Stage 4: the batch from a resident dataset (owner's go, 2026-11-29)
 
 A general burn-tt facility, not a tt-mnist shortcut (MNIST is the example): **`burn_tt::resident::ResidentSet`**, a
