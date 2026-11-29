@@ -52,9 +52,11 @@ replay start (W9's "go", one write unit 0 fans out): lost on the pair (+15% / +2
 parameter updates (zero-copy item 5): killed at 1.7% of MNIST's step (failed-approaches, "Training").
 
 **What I would do next, in order:**
-1. **The batch from a resident dataset**: upload the training set once per card and have the traced step read its batch
-   by a row select (`Session::select_rows`, step171) at a step index the host writes (a few bytes), instead of writing
-   200 KB a card a step. Removes most of the 0.17 ms write (one card gains its ~0.05 too): MNIST ~1.65 ms, **~1.35x**
+1. **The batch from a resident dataset**, only as a **general burn-tt / trace facility** any Burn training loop can use
+   (MNIST is the example; burn-tt is never MNIST-tuned): a dataset uploaded once per card, and the traced step selecting
+   its batch on the card by a row select (`Session::select_rows`, step171) at a step index the host writes (a few bytes),
+   instead of writing 200 KB a card a step. **On hold** (2026-11-29): the owner decides whether this is next or DP
+   pauses here. Removes most of the 0.17 ms write (one card gains its ~0.05 too): MNIST ~1.65 ms, **~1.35x**
    predicted. DP-lane work, a gate on ttsim (the select bit for bit the written batch), then silicon.
 2. **The exchange's ~0.25 ms**: wait for the TP lane's next ring attempt (Z-#3), or exchange the first layer's gradients
    (the largest, ready last in the backward pass) in their own bucket so the rest go while it is computed; measure the
