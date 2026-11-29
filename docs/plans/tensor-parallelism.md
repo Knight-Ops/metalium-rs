@@ -1,6 +1,6 @@
 # Tensor parallelism across two cards
 
-Status: **T0 (this plan) written 2026-11-29; T1 (F2's probe) in progress.** Lane: branch `tp-mesh`. Roadmap W10.
+Status: **T0 (this plan) written 2026-11-29; T1 built and gated on ttsim, its silicon bench waiting for card time.** Lane: branch `tp-mesh`. Roadmap W10.
 Tests of this lane are numbered `step290`-`step299` (other lanes are below 290).
 
 Two cabled p150a cards. Targets, in order (owner, 2026-11-29):
@@ -121,13 +121,14 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
 `--no-run` in this lane and run when the owner grants card time.
 
 ### T1. F2: one hop and a two-card exchange, device-driven
-- [ ] Queue mode in the E1 image and `tt_isa::eth::mover::queue`; the host API in `tt_kernels::link`.
-- [ ] `step290_eth_queue` (ttsim, dual chip): a list delivered in order, Tensix and GDDR endpoints, the signal counted
+- [x] Queue mode in the E1 image and `tt_isa::eth::mover::queue`; the host API in `tt_kernels::link` (`Mover::load_queue`,
+  `ring`, `set_queue_limit`, `wait_word`; `Transfer`, `Doorbell`, `Signal`). 2026-11-29.
+- [x] `step290_eth_queue` (ttsim, dual chip; 6 of 6, 2026-11-29; a firmware mutation that ignores the doorbell fails 2): a list delivered in order, Tensix and GDDR endpoints, the signal counted
   once a transfer; an E1-only ping-pong of N round trips with no host write after the first ring; a two-card exchange
   (each card's half into the other's slot, both directions on separate links). **Negative controls:** a transfer whose
   doorbell is never rung does not move (the destination keeps its sentinel, the signal stays 0); a wrong signal
   address is refused by the host before the list is loaded.
-- [ ] `silicon_bench_eth_hop` (silicon, cards 0 and 1, `--no-run` here): the hop's latency at 4, 8, 16, 64 KiB as half
+- [ ] `silicon_bench_eth_hop` (silicon, cards 0 and 1; written and compiled, **not run**; in `cargo xtask bench`'s default list): the hop's latency at 4, 8, 16, 64 KiB as half
   an E1-only ping-pong's round trip (host-timed over 1,000 round trips, and by E1's cycle counter); a two-card exchange
   likewise; and the same exchange with each card's Tensix rung doorbell and Tensix wait. Checked bit for bit after
   every timed run. **Records:** scoreboard row, performance-log entry. **Decides kill criterion 1.**

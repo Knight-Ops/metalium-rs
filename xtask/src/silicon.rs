@@ -617,6 +617,8 @@ pub const BENCH: &[&str] = &[
     "silicon_bench_path::",
     "silicon_eth_clock::",
     "silicon_bench_eth::",
+    // F2: a hop and a two-card exchange driven by the E1s (`docs/plans/tensor-parallelism.md`).
+    "silicon_bench_eth_hop::",
     "silicon_perf::pcie_l1",
     "silicon_perf::pcie_dram",
     // `tt-mnist`'s training as the binary runs it (MNIST at both sizes, the transformer), beside

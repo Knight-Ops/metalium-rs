@@ -9,7 +9,7 @@
 #![no_main]
 
 use tt_firmware::{cycles, l1_read32, l1_write32, mailbox_word, noc, publish};
-use tt_isa::eth::{self, mover, mover::event};
+use tt_isa::eth::{self, mover, mover::event, mover::queue};
 use tt_isa::mailbox::offset;
 use tt_isa::noc::niu::{Command, Endpoint, Niu, TxnId, MAX_REQUEST_BYTES};
 
@@ -117,17 +117,54 @@ fn fail(code: u32) -> ! {
     tt_firmware::fail(code)
 }
 
-fn send(me: (u8, u8), seq: u32) {
+/// One transfer's words, from a host descriptor or a queue entry.
+struct Transfer {
+    src: (u32, u32, u32),
+    len: u32,
+    dst: (u32, u32, u32),
+    /// Record words 5 and 6 (`mover::SIGNAL_VALID`).
+    signal: (u32, u32),
+}
+
+/// The host's send descriptor.
+fn descriptor() -> Transfer {
+    Transfer {
+        src: (
+            rd(mover::SEND_SRC_X),
+            rd(mover::SEND_SRC_Y),
+            rd(mover::SEND_SRC_ADDR),
+        ),
+        len: rd(mover::SEND_LEN),
+        dst: (
+            rd(mover::SEND_DST_X),
+            rd(mover::SEND_DST_Y),
+            rd(mover::SEND_DST_ADDR),
+        ),
+        signal: (0, 0),
+    }
+}
+
+/// Entry `i` of the queue's list.
+fn entry(i: u32) -> Transfer {
+    let at = queue::LIST + u64::from(i) * queue::ENTRY_BYTES;
+    let xy = |w: u32| (w & 0xFF, (w >> 8) & 0xFF);
+    let (sx, sy) = xy(rd(at + queue::SRC_XY));
+    let (dx, dy) = xy(rd(at + queue::DST_XY));
+    Transfer {
+        src: (sx, sy, rd(at + queue::SRC_ADDR)),
+        len: rd(at + queue::LENGTH),
+        dst: (dx, dy, rd(at + queue::DST_ADDR)),
+        signal: (rd(at + queue::SIGNAL), rd(at + queue::SIGNAL_ADDR)),
+    }
+}
+
+fn send(me: (u8, u8), seq: u32, t: &Transfer) {
     trace(event::SEND_PICKUP, seq);
-    let len = rd(mover::SEND_LEN);
+    let len = t.len;
     if len == 0 || len % 16 != 0 || len > mover::MAX_LEN {
         fail(mover::error::LENGTH);
     }
-    let (sx, sy, sa) = (
-        rd(mover::SEND_SRC_X),
-        rd(mover::SEND_SRC_Y),
-        rd(mover::SEND_SRC_ADDR),
-    );
+    let (sx, sy, sa) = t.src;
     if sx != mover::NO_TILE {
         if sa % 16 != 0 {
             fail(mover::error::ALIGNMENT);
@@ -137,16 +174,7 @@ fn send(me: (u8, u8), seq: u32) {
     }
     tt_link(mover::TX_STAGE, mover::RX_LAND, len);
     trace(event::DATA_SENT, seq);
-    let record = [
-        seq,
-        len,
-        rd(mover::SEND_DST_X),
-        rd(mover::SEND_DST_Y),
-        rd(mover::SEND_DST_ADDR),
-        0,
-        0,
-        seq,
-    ];
+    let record = [seq, len, t.dst.0, t.dst.1, t.dst.2, t.signal.0, t.signal.1, seq];
     for (i, w) in record.iter().enumerate() {
         wr(mover::RECORD_STAGE + i as u64 * 4, *w);
     }
@@ -159,6 +187,60 @@ fn send(me: (u8, u8), seq: u32) {
     trace(event::RECORD_SENT, seq);
     wr(mover::SENT, seq);
     publish();
+}
+
+/// The queue's doorbell: [`queue::READY`], or a word of another tile's L1
+/// read over the NoC.
+fn doorbell(me: (u8, u8)) -> u32 {
+    let x = rd(queue::DOORBELL_X);
+    if x == mover::NO_TILE {
+        return rd(queue::READY);
+    }
+    let addr = rd(queue::DOORBELL_ADDR);
+    let unit = addr & !15;
+    let cmd = Command::Read {
+        from: Endpoint {
+            x: x as u8,
+            y: rd(queue::DOORBELL_Y) as u8,
+            addr: unit,
+        },
+        to_local: queue::POLL as u32,
+        len: 16,
+    };
+    if noc::issue(Niu::Noc0, &cmd, me, TXN).is_err() {
+        fail(mover::error::ALIGNMENT);
+    }
+    noc::wait(TXN);
+    publish();
+    rd(queue::POLL + u64::from(addr - unit))
+}
+
+/// The receiver's signal, once the data it names is written.
+fn signal(me: (u8, u8), word: u32, addr: u32) {
+    if word & mover::SIGNAL_VALID == 0 {
+        return;
+    }
+    if word & mover::SIGNAL_SELF != 0 {
+        if !queue::is_self_signal_word(u64::from(addr)) {
+            fail(mover::error::SIGNAL);
+        }
+        wr(u64::from(addr), rd(u64::from(addr)).wrapping_add(1));
+    } else {
+        let cmd = Command::AtomicIncrement {
+            to: Endpoint {
+                x: (word & 0xFF) as u8,
+                y: ((word >> 8) & 0xFF) as u8,
+                addr,
+            },
+            value: 1,
+            ret_local: queue::ATOMIC_RETURN as u32,
+        };
+        if noc::issue(Niu::Noc0, &cmd, me, TXN).is_err() {
+            fail(mover::error::SIGNAL);
+        }
+        noc::wait(TXN);
+    }
+    wr(queue::SIGNALLED, rd(queue::SIGNALLED).wrapping_add(1));
 }
 
 fn receive(me: (u8, u8), seq: u32) {
@@ -193,6 +275,9 @@ fn receive(me: (u8, u8), seq: u32) {
         noc_copy(me, (dx as u8, dy as u8, da), mover::RX_LAND, len, false);
         trace(event::NOC_OUT_DONE, seq);
     }
+    // The data's writes have been acknowledged (`noc_copy` waits), so the
+    // signal, a separate request, cannot overtake them.
+    signal(me, rd(mover::INBOX + 20), rd(mover::INBOX + 24));
     wr(mover::RECEIVED, seq);
     for i in 0..4u64 {
         wr(mover::ACK_STAGE + i * 4, if i == 0 { seq } else { 0 });
@@ -205,7 +290,7 @@ fn receive(me: (u8, u8), seq: u32) {
 #[no_mangle]
 pub extern "Rust" fn firmware_main() -> ! {
     let me = (rd(mover::MY_X) as u8, rd(mover::MY_Y) as u8);
-    let (mut sent, mut received) = (rd(mover::SENT), rd(mover::RECEIVED));
+    let (mut posted, mut received) = (rd(mover::SENT), rd(mover::RECEIVED));
     let mut beat: u32 = 0;
     loop {
         beat = beat.wrapping_add(1);
@@ -214,9 +299,9 @@ pub extern "Rust" fn firmware_main() -> ! {
         // cache (MemoryOrdering.md:59), so every poll goes through a fence.
         publish();
         let seq = rd(mover::SEND_SEQ);
-        if seq != 0 && seq != sent {
-            send(me, seq);
-            sent = seq;
+        if seq != 0 && seq != posted {
+            send(me, seq, &descriptor());
+            posted = seq;
         }
         let r = rd(mover::INBOX);
         if r != 0 && r != received && rd(mover::INBOX + 28) == r {
@@ -227,6 +312,26 @@ pub extern "Rust" fn firmware_main() -> ! {
         if ack != rd(mover::ACKED) {
             trace(event::ACK_SEEN, ack);
             wr(mover::ACKED, ack);
+        }
+        // Queue mode: the next transfer, once its doorbell has rung and the
+        // partner's landing buffer is free (every send acknowledged). Never a
+        // blocking wait here, so a receive is never held behind a send.
+        let len = rd(queue::LEN);
+        if len > queue::MAX {
+            fail(mover::error::LENGTH);
+        }
+        if len != 0 && rd(mover::ACKED) == rd(mover::SENT) {
+            let issued = rd(queue::ISSUED);
+            let n = issued.wrapping_add(1);
+            let limit = rd(queue::LIMIT);
+            if (limit == 0 || (limit.wrapping_sub(n) as i32) >= 0)
+                && (doorbell(me).wrapping_sub(n) as i32) >= 0
+            {
+                let seq = rd(mover::SENT).wrapping_add(1).max(1);
+                send(me, seq, &entry(issued % len));
+                wr(queue::ISSUED, n);
+                publish();
+            }
         }
     }
 }
