@@ -21,6 +21,7 @@
 
 use tt_device::{tlb::WindowKind, Device, Window};
 use tt_isa::eth::{mover, Ethernet};
+use tt_isa::noc::niu::Niu;
 use tt_isa::noc::{Noc0, NocCoord};
 use tt_kernels::link::{Dest, Dir, Doorbell, Link, LinkError, Mover, Signal, Source, Transfer};
 use tt_ttsim::{fork_scope, Simulator};
@@ -672,6 +673,7 @@ fn exchange_chain(
     rounds: u32,
     chains: u32,
     start: Start,
+    niu: Niu,
 ) -> Result<[u32; 2], (String, [u32; 2])> {
     let (ta, tb) = (tensix(3, 4), tensix(4, 4));
     const DST: u32 = 0x10_0000;
@@ -691,8 +693,8 @@ fn exchange_chain(
     unit[..4].copy_from_slice(&first.to_le_bytes());
     a.write_fenced(wa, ta, u64::from(CREDIT), &unit).unwrap();
     b.write_fenced(wb, tb, u64::from(CREDIT), &unit).unwrap();
-    let mut mo = Mover::start(a, wa, b, wb, out, tt_firmware_images::ETH_E1).unwrap();
-    let mut mh = Mover::start(a, wa, b, wb, home, tt_firmware_images::ETH_E1).unwrap();
+    let mut mo = Mover::start_on(a, wa, b, wb, out, tt_firmware_images::ETH_E1, niu).unwrap();
+    let mut mh = Mover::start_on(a, wa, b, wb, home, tt_firmware_images::ETH_E1, niu).unwrap();
     mo.load_queue(
         a,
         wa,
@@ -777,14 +779,23 @@ fn exchange_chain(
             "{len} B, {who}: {st:?}"
         );
     }
-    for (who, st) in [("out receiver", r_out), ("home receiver", r_home)] {
+    let w = words(a, b);
+    for (who, st, word) in [
+        ("out receiver", r_out, w[1]),
+        ("home receiver", r_home, w[0]),
+    ] {
         assert_eq!(
             (st.error, st.received, st.signalled),
             (0, n, n),
             "{len} B, {who}: {st:?}"
         );
+        // Each signal's returned old value one more than the last: none lost.
+        assert_eq!(
+            (st.anomalies, st.last_old),
+            (0, word.wrapping_sub(1)),
+            "{len} B, {who}: {st:?}"
+        );
     }
-    let w = words(a, b);
     for l in [out, home] {
         a.park_e1(wa, l.a).unwrap();
         b.park_e1(wb, l.b).unwrap();
@@ -848,7 +859,7 @@ fn the_benchs_exchange_sequence_runs_to_the_end_at_every_size() {
             }
         }
         for len in [4u32 << 10, 8 << 10, 16 << 10, 64 << 10] {
-            let w = exchange_chain(a, wa, b, wb, len, ROUNDS, 3, Start::Preset)
+            let w = exchange_chain(a, wa, b, wb, len, ROUNDS, 3, Start::Preset, Niu::Noc0)
                 .unwrap_or_else(|(e, w)| panic!("{len} B: {e}, words {w:?}"));
             assert_eq!(
                 w,
@@ -867,7 +878,17 @@ fn the_benchs_exchange_sequence_runs_to_the_end_at_every_size() {
 fn a_host_write_after_an_arrival_loses_it_and_stops_the_chain() {
     in_two_chips(|a, wa, b, wb| {
         const ROUNDS: u32 = 20;
-        match exchange_chain(a, wa, b, wb, 4096, ROUNDS, 1, Start::LateHostWrite) {
+        match exchange_chain(
+            a,
+            wa,
+            b,
+            wb,
+            4096,
+            ROUNDS,
+            1,
+            Start::LateHostWrite,
+            Niu::Noc0,
+        ) {
             Err((why, words)) => {
                 assert!(why.contains("card 1"), "{why}");
                 assert_eq!(words, [ROUNDS + 1, ROUNDS], "card 1's word one short");
@@ -892,5 +913,180 @@ fn an_ends_state_tells_running_from_parked() {
         let h1 = beat(a);
         a.tick(100_000);
         assert_eq!(beat(a), h1, "a parked end's heartbeat stands");
+    });
+}
+
+/// The receiver's anomaly count (`queue::ANOMALIES`), negative control: a
+/// word pulled back mid-run by someone else makes the next signal's returned
+/// old value repeat, which is what a lost increment looks like, and the first
+/// pair is kept. Without anything pulling it back, none.
+#[test]
+fn a_signal_whose_old_value_repeats_is_counted() {
+    in_two_chips(|a, wa, b, wb| {
+        let (src, dst, sink) = (tensix(3, 4), tensix(6, 7), tensix(2, 3));
+        b.write_fenced(wb, sink, u64::from(CREDIT), &[0; 16])
+            .unwrap();
+        let mut m = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
+        m.load_queue(
+            a,
+            wa,
+            Dir::AToB,
+            Doorbell::Ready,
+            &[Transfer {
+                src: Source::Tensix(src, 0x8_0000),
+                dst: Dest::Tensix(dst, 0x9_0000),
+                len: 256,
+                signal: Signal::Tensix(sink, CREDIT),
+            }],
+            0,
+        )
+        .unwrap();
+        m.ring(a, wa, Dir::AToB, 5).unwrap();
+        m.wait_word(b, wb, link(0).b, sink, u64::from(CREDIT), 5)
+            .unwrap();
+        a.tick(300_000);
+        let st = Mover::state(b, wb, link(0).b).unwrap();
+        assert_eq!((st.anomalies, st.last_old), (0, 4), "{st:?}");
+        // Pulled back by one: the next increment returns 4 again.
+        b.write_fenced(wb, sink, u64::from(CREDIT), &4u32.to_le_bytes())
+            .unwrap();
+        m.ring(a, wa, Dir::AToB, 7).unwrap();
+        m.wait_word(b, wb, link(0).b, sink, u64::from(CREDIT), 6)
+            .unwrap();
+        a.tick(300_000);
+        let st = Mover::state(b, wb, link(0).b).unwrap();
+        assert_eq!((st.anomalies, st.anomaly), (1, [4, 4]), "{st:?}");
+        assert_eq!(st.last_old, 5, "{st:?}");
+    });
+}
+
+/// `Mover::niu` is silicon-only: ttsim models few of an Ethernet tile's NIU
+/// counters and ends the process on a read of the others (counters 3 and 4
+/// both, divergence row 106), so the host refuses it there before any read.
+#[test]
+fn an_ethernet_tiles_niu_is_refused_on_the_simulator() {
+    in_two_chips(|a, wa, _b, _wb| {
+        assert!(matches!(
+            Mover::niu(a, wa, link(0).a),
+            Err(LinkError::Invalid(_))
+        ));
+    });
+}
+
+/// The E1s on NoC #1 (`Mover::start_on`, `queue::NOC`), off base firmware's
+/// NoC #0 (tt-metal-ethernet-review H1): the bench's exchange chain at 4 and
+/// 64 KiB, every end checked, each word one ahead of the rounds -- Tensix
+/// credit words read and added to over NoC #1, Tensix data both ways.
+#[test]
+fn the_exchange_runs_on_noc1() {
+    in_two_chips(|a, wa, b, wb| {
+        const ROUNDS: u32 = 40;
+        for len in [4u32 << 10, 64 << 10] {
+            let w = exchange_chain(a, wa, b, wb, len, ROUNDS, 2, Start::Preset, Niu::Noc1)
+                .unwrap_or_else(|(e, w)| panic!("{len} B: {e}, words {w:?}"));
+            assert_eq!(w, [2 * ROUNDS + 1; 2], "{len} B");
+        }
+    });
+}
+
+/// GDDR to GDDR on NoC #1, vectored over four channels: each piece through
+/// its channel's NoC #1 port (the only one NoC #1 owns), and `Signal::Ethernet`
+/// refused there (an Ethernet tile's NoC #1 coordinate is not established).
+#[test]
+fn gddr_pieces_move_on_noc1() {
+    use tt_kernels::link::{Entry, Piece};
+    in_two_chips(|a, wa, b, wb| {
+        let sink = tensix(2, 3);
+        let (ga, gb) = (a.dram_grid(wa).unwrap(), b.dram_grid(wb).unwrap());
+        let mut pieces = Vec::new();
+        let mut want = Vec::new();
+        for (i, (sc, dc)) in [(0u8, 4u8), (3, 7), (5, 1), (6, 2)].into_iter().enumerate() {
+            let src = ga.channel(sc).unwrap().range(0x40_0000, 4096).unwrap();
+            let dst = gb.channel(dc).unwrap().range(0x50_0000, 4096).unwrap();
+            let data = pattern(4096, 0x90 + i as u8);
+            a.dram_write(wa, src, &data).unwrap();
+            b.dram_write(wb, dst, &vec![0xEE; 4096]).unwrap();
+            pieces.push(Piece {
+                src: Source::Dram(src),
+                dst: Dest::Dram(dst),
+                len: 4096,
+            });
+            want.push((dst, data));
+        }
+        b.write_fenced(wb, sink, u64::from(CREDIT), &[0; 16])
+            .unwrap();
+        let mut m =
+            Mover::start_on(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1, Niu::Noc1).unwrap();
+        assert!(matches!(
+            m.load_queue(
+                a,
+                wa,
+                Dir::AToB,
+                Doorbell::Ready,
+                &[Transfer {
+                    src: Source::Staged,
+                    dst: Dest::Landed,
+                    len: 256,
+                    signal: Signal::Ethernet(link(1).b),
+                }],
+                0
+            ),
+            Err(LinkError::Invalid(_))
+        ));
+        m.load_entries(
+            a,
+            wa,
+            Dir::AToB,
+            Doorbell::Ready,
+            &[Entry::Pieces {
+                pieces,
+                signal: Signal::Tensix(sink, CREDIT),
+            }],
+            0,
+        )
+        .unwrap();
+        m.ring(a, wa, Dir::AToB, 1).unwrap();
+        m.wait_word(b, wb, link(0).b, sink, u64::from(CREDIT), 1)
+            .unwrap();
+        for (i, (dst, data)) in want.iter().enumerate() {
+            let mut got = vec![0u8; 4096];
+            b.dram_read(wb, *dst, &mut got).unwrap();
+            assert!(&got == data, "piece {i}");
+        }
+        assert_eq!(a.read32(wa, link(0).a.coord(), mover::ERROR).unwrap(), 0);
+        assert_eq!(b.read32(wb, link(0).b.coord(), mover::ERROR).unwrap(), 0);
+    });
+}
+
+/// The quiesce handshake (`queue::QUIESCE`, `link::park_quiesced`): a running
+/// E1 acknowledges before it is held in reset, and its heartbeat then
+/// stands; an E1 already parked cannot, and is reported as such, not waited
+/// on forever.
+#[test]
+fn a_running_e1_quiesces_before_it_is_parked() {
+    use tt_kernels::link::park_quiesced;
+    in_two_chips(|a, wa, b, wb| {
+        let l = link(0);
+        let _m = Mover::start(a, wa, b, wb, l, tt_firmware_images::ETH_E1).unwrap();
+        assert!(
+            park_quiesced(a, wa, l.a).unwrap(),
+            "a running E1 acknowledges"
+        );
+        let h = Mover::state(a, wa, l.a).unwrap().heartbeat;
+        a.tick(100_000);
+        assert_eq!(
+            Mover::state(a, wa, l.a).unwrap().heartbeat,
+            h,
+            "then it is held"
+        );
+        assert!(
+            !park_quiesced(a, wa, l.a).unwrap(),
+            "a parked E1 cannot acknowledge"
+        );
+        // And a fresh start after a quiesced park runs (the word is cleared).
+        let mut m = Mover::start(a, wa, b, wb, l, tt_firmware_images::ETH_E1).unwrap();
+        m.stage(a, wa, Dir::AToB, &pattern(256, 3)).unwrap();
+        m.send(a, wa, Dir::AToB, Source::Staged, Dest::Landed, 256)
+            .unwrap();
     });
 }

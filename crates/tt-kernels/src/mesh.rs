@@ -130,6 +130,17 @@ impl<T: Transport> Mesh<T> {
     /// `e1_image` (the `eth_e1` mover) on both ends of both, and zero each
     /// card's mesh words.
     pub fn new(sessions: [Session<T>; 2], links: [Link; 2], e1_image: &[u8]) -> Result<Self> {
+        Self::new_on(sessions, links, e1_image, tt_isa::noc::niu::Niu::Noc0)
+    }
+
+    /// [`Mesh::new`], the E1s issuing every NoC request on `niu`
+    /// (`Mover::start_on`: NoC #1 keeps them off base firmware's NoC #0).
+    pub fn new_on(
+        sessions: [Session<T>; 2],
+        links: [Link; 2],
+        e1_image: &[u8],
+        niu: tt_isa::noc::niu::Niu,
+    ) -> Result<Self> {
         if links[0].a == links[1].a || links[0].b == links[1].b {
             return Err(MeshError::Refused(
                 "the two directions need two different links".into(),
@@ -146,13 +157,14 @@ impl<T: Transport> Mesh<T> {
             .map_err(LinkError::from)?;
         let mut movers = Vec::new();
         for l in links {
-            movers.push(Mover::start(
+            movers.push(Mover::start_on(
                 s0.device(),
                 &w0,
                 s1.device(),
                 &w1,
                 l,
                 e1_image,
+                niu,
             )?);
         }
         let movers: [Mover; 2] = movers.try_into().map_err(|_| unreachable!()).unwrap();
@@ -221,36 +233,132 @@ impl<T: Transport> Mesh<T> {
     /// returns `[on card 0 (card 1's), on card 1 (card 0's)]`. Device-driven
     /// and asynchronous: the ops that follow on each card run after the data
     /// is there. A sent tensor may be freed only after [`Mesh::settle`] (or a
-    /// later exchange, which settles first).
+    /// later exchange, which settles first). Allocating the new tensors is an
+    /// op on each card; [`Mesh::exchange_into`] writes into existing ones.
     pub fn exchange(&mut self, sent: [&DramTensor; 2]) -> Result<[DramTensor; 2]> {
-        // Card r receives card s = 1 - r's.
         let mut out: Vec<DramTensor> = Vec::new();
-        let mut lists: [Vec<Entry>; 2] = Default::default();
         for r in 0..2 {
-            let s = 1 - r;
-            let t = sent[s];
+            let t = sent[1 - r];
             let o = self.cards[r]
                 .session
                 .empty(t.rows, t.cols, t.elem)
                 .map_err(on(r))?;
-            lists[s] = transfers(t, &o, self.cards[r].words);
-            o.set_pad(t.pad());
             out.push(o);
         }
-        let result = self.run_exchange(&lists);
-        if let Err(e) = result {
+        if let Err(e) = self.exchange_into(sent, [&out[0], &out[1]]) {
             for (r, o) in out.into_iter().enumerate() {
                 let _ = self.cards[r].session.free(o);
             }
             return Err(e);
+        }
+        let [o0, o1]: [DramTensor; 2] = out.try_into().map_err(|_| unreachable!()).unwrap();
+        Ok([o0, o1])
+    }
+
+    /// [`Mesh::exchange`] into existing tensors: `into[r]`, on card `r`, takes
+    /// the other card's `sent[1 - r]`, which must have its shape and element.
+    /// No op but the exchange's own runs on either card.
+    pub fn exchange_into(&mut self, sent: [&DramTensor; 2], into: [&DramTensor; 2]) -> Result<()> {
+        let mut lists: [Vec<Entry>; 2] = Default::default();
+        for r in 0..2 {
+            let (t, o) = (sent[1 - r], into[r]);
+            if (t.rows, t.cols, t.elem) != (o.rows, o.cols, o.elem) {
+                return Err(MeshError::Refused(format!(
+                    "card {r}'s destination is [{}, {}] {:?}, the other card sends [{}, {}] {:?}",
+                    o.rows, o.cols, o.elem, t.rows, t.cols, t.elem
+                )));
+            }
+            lists[1 - r] = transfers(t, o, self.cards[r].words);
+        }
+        self.run_exchange(&lists)?;
+        for r in 0..2 {
+            into[r].set_pad(sent[1 - r].pad());
         }
         if let Some(c) = self.capture.as_mut() {
             for (to, from) in c.lists.iter_mut().zip(&lists) {
                 to.extend_from_slice(from);
             }
         }
-        let [o0, o1]: [DramTensor; 2] = out.try_into().map_err(|_| unreachable!()).unwrap();
-        Ok([o0, o1])
+        Ok(())
+    }
+
+    /// Several tensors each way in one exchange: card `c`'s `sent[c]` (any
+    /// number, any shapes) into new tensors on the other card, returned in
+    /// order, `[on card 0 (card 1's), on card 1 (card 0's)]`. Every tensor's
+    /// slots go in as few vectored transfers as fit, and each card runs one op
+    /// (one `CREDIT`, one `WAIT_CREDIT`) for the lot, so the exchange's fixed
+    /// cost is paid once, not once a tensor (the data-parallel lane's gradient
+    /// exchanges).
+    pub fn exchange_many(&mut self, sent: [&[&DramTensor]; 2]) -> Result<[Vec<DramTensor>; 2]> {
+        let mut out: [Vec<DramTensor>; 2] = Default::default();
+        for r in 0..2 {
+            for t in sent[1 - r] {
+                match self.cards[r].session.empty(t.rows, t.cols, t.elem) {
+                    Ok(o) => out[r].push(o),
+                    Err(e) => {
+                        for (rr, os) in out.into_iter().enumerate() {
+                            for o in os {
+                                let _ = self.cards[rr].session.free(o);
+                            }
+                        }
+                        return Err(MeshError::Tensor { card: r, error: e });
+                    }
+                }
+            }
+        }
+        let into: [Vec<&DramTensor>; 2] = [out[0].iter().collect(), out[1].iter().collect()];
+        if let Err(e) = self.exchange_many_into(sent, [&into[0], &into[1]]) {
+            for (r, os) in out.into_iter().enumerate() {
+                for o in os {
+                    let _ = self.cards[r].session.free(o);
+                }
+            }
+            return Err(e);
+        }
+        Ok(out)
+    }
+
+    /// [`Mesh::exchange_many`] into existing tensors: `into[r][i]`, on card
+    /// `r`, takes the other card's `sent[1 - r][i]`, of its shape and element.
+    pub fn exchange_many_into(
+        &mut self,
+        sent: [&[&DramTensor]; 2],
+        into: [&[&DramTensor]; 2],
+    ) -> Result<()> {
+        let mut lists: [Vec<Entry>; 2] = Default::default();
+        for r in 0..2 {
+            let (ts, os) = (sent[1 - r], into[r]);
+            if ts.len() != os.len() {
+                return Err(MeshError::Refused(format!(
+                    "card {r} has {} destinations for the other card's {} tensors",
+                    os.len(),
+                    ts.len()
+                )));
+            }
+            for (i, (t, o)) in ts.iter().zip(os).enumerate() {
+                if (t.rows, t.cols, t.elem) != (o.rows, o.cols, o.elem) {
+                    return Err(MeshError::Refused(format!(
+                        "card {r}'s destination {i} is [{}, {}] {:?}, the other card sends [{}, {}] {:?}",
+                        o.rows, o.cols, o.elem, t.rows, t.cols, t.elem
+                    )));
+                }
+            }
+            let pairs: Vec<(&DramTensor, &DramTensor)> =
+                ts.iter().copied().zip(os.iter().copied()).collect();
+            lists[1 - r] = transfers_many(&pairs, self.cards[r].words);
+        }
+        self.run_exchange(&lists)?;
+        for r in 0..2 {
+            for (t, o) in sent[1 - r].iter().zip(into[r]) {
+                o.set_pad(t.pad());
+            }
+        }
+        if let Some(c) = self.capture.as_mut() {
+            for (to, from) in c.lists.iter_mut().zip(&lists) {
+                to.extend_from_slice(from);
+            }
+        }
+        Ok(())
     }
 
     /// Load each sender's list (once it is idle) and enqueue each card's
@@ -405,12 +513,30 @@ impl<T: Transport> Mesh<T> {
     }
 }
 
+/// [`transfers`] for several tensors at once: every pair's ranges, then one
+/// packing into vectored entries.
+fn transfers_many(pairs: &[(&DramTensor, &DramTensor)], words: NocCoord<Noc0>) -> Vec<Entry> {
+    let mut ranges = Vec::new();
+    for (t, o) in pairs {
+        ranges.extend(slot_ranges(t, o));
+    }
+    pack(ranges, words)
+}
+
 /// The transfers that copy `t`'s tile slots into `o`'s: each slot merged into
 /// an earlier range that it extends on both sides (interleaved tensors of one
 /// layout: a channel's slots, one range), then
 /// gathered as pieces into vectored entries of up to one transfer each, each
 /// signalling the receiving card's [`ARRIVED`] word once.
 fn transfers(t: &DramTensor, o: &DramTensor, words: NocCoord<Noc0>) -> Vec<Entry> {
+    pack(slot_ranges(t, o), words)
+}
+
+/// `t`'s slots and `o`'s, merged into ranges each slot extends on both sides.
+fn slot_ranges(
+    t: &DramTensor,
+    o: &DramTensor,
+) -> Vec<(tt_isa::dram::DramRange, tt_isa::dram::DramRange)> {
     let mut ranges: Vec<(tt_isa::dram::DramRange, tt_isa::dram::DramRange)> = Vec::new();
     let [rt, ct] = t.grid();
     for r in 0..rt {
@@ -436,6 +562,15 @@ fn transfers(t: &DramTensor, o: &DramTensor, words: NocCoord<Noc0>) -> Vec<Entry
             }
         }
     }
+    ranges
+}
+
+/// Ranges as pieces of vectored entries of up to one transfer each, each
+/// signalling the receiving card's [`ARRIVED`] word once.
+fn pack(
+    ranges: Vec<(tt_isa::dram::DramRange, tt_isa::dram::DramRange)>,
+    words: NocCoord<Noc0>,
+) -> Vec<Entry> {
     let signal = Signal::Tensix(words, tt_isa::dm::credit_word(ARRIVED));
     let mut entries = Vec::new();
     let mut pieces: Vec<Piece> = Vec::new();
@@ -469,7 +604,7 @@ impl<T: Transport> Drop for Mesh<T> {
             let l = m.link();
             for (card, tile) in [(0, l.a), (1, l.b)] {
                 let c = &mut self.cards[card];
-                let _ = c.session.device().park_e1(&c.window, tile);
+                let _ = crate::link::park_quiesced(c.session.device(), &c.window, tile);
             }
         }
     }

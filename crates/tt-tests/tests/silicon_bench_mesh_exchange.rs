@@ -26,7 +26,7 @@ use tt_device::tlb::WindowKind;
 use tt_kernels::link::discover;
 use tt_kernels::mesh::Mesh;
 use tt_kernels::session::{Session, TileChoice};
-use tt_kernels::tensor::DramTensor;
+use tt_kernels::tensor::{DramTensor, Elem};
 use tt_tests::bench::{pattern, report, Stats};
 use tt_ttsim::fork_scope;
 
@@ -178,6 +178,110 @@ fn eager_exchange() {
                 "host",
                 Stats::of(us),
             );
+        }
+    });
+}
+
+/// `traced_exchange_chain`'s exchange taken apart (run `1795962825`: 38.72 us
+/// an exchange at `[1, 512]` against a 5.2-us exchange on the E1s):
+/// * `alloc`: a trace of `CHAIN` allocations alone (`Session::empty`, the op
+///   `Mesh::exchange` runs on each card for its new tensor), a card at a time;
+/// * `into`: the chain with each exchange into preallocated buffers
+///   (`Mesh::exchange_into`, two a card, alternating): the exchange op and the
+///   transfer, no allocation;
+/// * at one tile (`[1, 32]`, 4 KiB) and sixteen (`[1, 512]`, 64 KiB), the
+///   payload's share.
+///
+/// `into` at one tile is the closest this stack comes today to a split decode
+/// step's gather (whose halves are a row's face rows, ~2 KiB, in a tensor
+/// allocated once).
+#[test]
+#[ignore = "benchmark"]
+fn traced_exchange_decomposed() {
+    with_mesh(|mesh| {
+        for cols in [32usize, 512] {
+            // The allocations alone.
+            for c in 0..2 {
+                let s = mesh.card(c);
+                s.sync().unwrap();
+                s.begin_trace().unwrap();
+                let held: Vec<DramTensor> = (0..CHAIN)
+                    .map(|_| s.empty(1, cols, Elem::F32).unwrap())
+                    .collect();
+                let t = s.end_trace().unwrap();
+                for _ in 0..WARMUPS {
+                    s.replay(t).unwrap();
+                    s.sync().unwrap();
+                }
+                let mut us = Vec::new();
+                for _ in 0..RUNS {
+                    let t0 = Instant::now();
+                    s.replay(t).unwrap();
+                    s.sync().unwrap();
+                    us.push(t0.elapsed().as_secs_f64() * 1e6 / CHAIN as f64);
+                }
+                report(
+                    &format!(
+                        "F2 mesh decomposed: an allocation op, traced, card {c}, F32 [1, {cols}]"
+                    ),
+                    "us",
+                    "host",
+                    Stats::of(us),
+                );
+                s.release_trace(t).unwrap();
+                drop(held);
+            }
+            // The exchange into preallocated buffers.
+            let x: [Vec<f32>; 2] = [row(cols, 5), row(cols, 6)];
+            let mut bufs = Vec::new();
+            for c in 0..2 {
+                let s = mesh.card(c);
+                let p = s.upload(&x[c], 1, cols).unwrap();
+                let q = s.empty(1, cols, Elem::F32).unwrap();
+                bufs.push([p, q]);
+            }
+            mesh.sync().unwrap();
+            mesh.begin_trace().unwrap();
+            for i in 0..CHAIN {
+                let (from, to) = (i % 2, 1 - i % 2);
+                mesh.exchange_into(
+                    [&bufs[0][from], &bufs[1][from]],
+                    [&bufs[0][to], &bufs[1][to]],
+                )
+                .unwrap();
+            }
+            let trace = mesh.end_trace().unwrap();
+            mesh.sync().unwrap();
+            for _ in 0..WARMUPS {
+                mesh.replay(&trace).unwrap();
+                mesh.sync().unwrap();
+            }
+            let mut us = Vec::new();
+            for _ in 0..RUNS {
+                let t0 = Instant::now();
+                mesh.replay(&trace).unwrap();
+                mesh.sync().unwrap();
+                us.push(t0.elapsed().as_secs_f64() * 1e6 / CHAIN as f64);
+            }
+            for c in 0..2 {
+                let got = mesh.card(c).download(&bufs[c][0]).unwrap();
+                assert!(
+                    got.iter()
+                        .zip(&x[c])
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "card {c}: {CHAIN} swaps into preallocated buffers did not return its own row"
+                );
+            }
+            report(
+                &format!(
+                    "F2 mesh decomposed: an exchange into preallocated tensors, traced, F32 [1, {cols}] ({} KiB of tiles)",
+                    cols * 128 / 1024
+                ),
+                "us",
+                "host",
+                Stats::of(us),
+            );
+            mesh.release(trace).unwrap();
         }
     });
 }

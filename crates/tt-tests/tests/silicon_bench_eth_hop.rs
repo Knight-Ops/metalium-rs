@@ -101,8 +101,8 @@ impl Pair<'_> {
     }
 
     fn park(&mut self, l: Link) {
-        self.a.park_e1(&self.wa, l.a).unwrap();
-        self.b.park_e1(&self.wb, l.b).unwrap();
+        tt_kernels::link::park_quiesced(self.a, &self.wa, l.a).unwrap();
+        tt_kernels::link::park_quiesced(self.b, &self.wb, l.b).unwrap();
     }
 
     /// Both cards' credit words (and the rest of their 16-byte units) to
@@ -127,8 +127,8 @@ impl Pair<'_> {
 fn stalled(p: &mut Pair<'_>, links: &[Link], what: &str, e: LinkError) -> ! {
     for sample in 0..2 {
         for l in links {
-            let a = Mover::state(p.a, &p.wa, l.a);
-            let b = Mover::state(p.b, &p.wb, l.b);
+            let a = (Mover::state(p.a, &p.wa, l.a), Mover::niu(p.a, &p.wa, l.a));
+            let b = (Mover::state(p.b, &p.wb, l.b), Mover::niu(p.b, &p.wb, l.b));
             println!(
                 "MEASURE stall {what}, sample {sample}, link X {} <-> X {}: card 0 end {a:?}",
                 l.a.x(),

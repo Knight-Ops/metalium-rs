@@ -29,10 +29,51 @@ fn wr(addr: u64, v: u32) {
     unsafe { l1_write32(addr, v) }
 }
 
-/// Wait for TXQ `DATA_QUEUE` to be ready for a command.
+/// Polls before any wait of this image gives up: far past any request's or
+/// command's time (a 128 KiB transfer drains in microseconds) and well inside
+/// the host's 2-second deadline, so a wait that would never end is reported
+/// with its own error code instead of stopping the loop with no word said.
+const WAIT_POLLS: u32 = 20_000_000;
+
+/// Wait for TXQ `DATA_QUEUE` to be ready for a command, bounded
+/// ([`mover::error::LINK`]). BH-55: `CMD` is read before every `STATUS` read,
+/// never `STATUS` back to back (tt-metal `tunneling.h:73-82`).
 fn txq_idle() {
-    let status = eth::txq_base(eth::DATA_QUEUE) + eth::txq::STATUS;
-    while rd(status) & eth::txq::STATUS_CMD_ONGOING != 0 {}
+    let q = eth::txq_base(eth::DATA_QUEUE);
+    let mut polls = 0u32;
+    loop {
+        let _ = rd(q + eth::txq::CMD);
+        if rd(q + eth::txq::STATUS) & eth::txq::STATUS_CMD_ONGOING == 0 {
+            return;
+        }
+        polls += 1;
+        if polls > WAIT_POLLS {
+            fail(mover::error::LINK);
+        }
+    }
+}
+
+/// Which NIU E1 issues on, and this tile's coordinate as it names it.
+#[derive(Copy, Clone)]
+struct Nic {
+    niu: Niu,
+    me: (u8, u8),
+}
+
+/// Issue `cmd` through `n`, after waiting (bounded,
+/// [`mover::error::NOC_CMD`]) for the initiator to be free.
+fn issue(n: Nic, cmd: &Command, refused: u32) {
+    let ctrl = n.niu.base() + tt_isa::noc::niu::initiator::CMD_CTRL;
+    let mut polls = 0u32;
+    while rd(ctrl) & 1 != 0 {
+        polls += 1;
+        if polls > WAIT_POLLS {
+            fail(mover::error::NOC_CMD);
+        }
+    }
+    if noc::issue(n.niu, cmd, n.me, TXN).is_err() {
+        fail(refused);
+    }
 }
 
 /// TT-link-write `len` bytes of local `src` to the partner's `dst`, in chunks.
@@ -61,7 +102,7 @@ fn tt_link(src: u64, dst: u64, len: u32) {
 }
 
 /// NoC-copy `len` bytes between a Tensix tile and local L1, in 16 KiB requests.
-fn noc_copy(me: (u8, u8), tile: (u8, u8, u32), local: u64, len: u32, into_local: bool) {
+fn noc_copy(me: Nic, tile: (u8, u8, u32), local: u64, len: u32, into_local: bool) {
     let mut done = 0u32;
     while done < len {
         let n = (len - done).min(MAX_REQUEST_BYTES);
@@ -84,17 +125,44 @@ fn noc_copy(me: (u8, u8), tile: (u8, u8, u32), local: u64, len: u32, into_local:
                 len: n,
             }
         };
-        if noc::issue(Niu::Noc0, &cmd, me, TXN).is_err() {
-            fail(mover::error::ALIGNMENT);
-        }
+        issue(me, &cmd, mover::error::ALIGNMENT);
         done += n;
     }
-    noc::wait(TXN);
+    drain(me);
+}
+
+/// Wait for every request under [`TXN`] on `n`'s NIU to complete, bounded
+/// ([`mover::error::NOC`], the count left in [`queue::NOC_STUCK`]).
+fn drain(n: Nic) {
+    drain_or(n, mover::error::NOC);
+}
+
+fn drain_or(n: Nic, code: u32) {
+    let mut polls = 0u32;
+    loop {
+        let left = noc::outstanding(n.niu, TXN);
+        if left == 0 {
+            return;
+        }
+        polls += 1;
+        if polls > WAIT_POLLS {
+            wr(queue::NOC_STUCK, u32::from(left));
+            fail(code);
+        }
+    }
+}
+
+/// Note the step the loop is in ([`queue::PHASE`]), for a host reading a
+/// stalled end.
+fn phase(event: u32) {
+    wr(queue::PHASE, event);
+    publish();
 }
 
 /// Record `event` for `seq` in the trace ring, if the host asked
 /// (`mover::TRACE`) and there is room. Stamped by this core's own counter.
 fn trace(event: u32, seq: u32) {
+    phase(event);
     if rd(mover::TRACE) == 0 {
         return;
     }
@@ -166,7 +234,7 @@ const BATCH_REQUESTS: u32 = 64;
 /// requests, without waiting for it, but never with more than
 /// [`BATCH_REQUESTS`] outstanding (`in_flight`: requests since the last wait).
 fn noc_issue(
-    me: (u8, u8),
+    me: Nic,
     tile: (u8, u8, u32),
     local: u64,
     len: u32,
@@ -195,12 +263,10 @@ fn noc_issue(
                 len: n,
             }
         };
-        if noc::issue(Niu::Noc0, &cmd, me, TXN).is_err() {
-            fail(mover::error::ALIGNMENT);
-        }
+        issue(me, &cmd, mover::error::ALIGNMENT);
         *in_flight += 1;
         if *in_flight >= BATCH_REQUESTS {
-            noc::wait(TXN);
+            drain(me);
             *in_flight = 0;
         }
         done += n;
@@ -234,7 +300,7 @@ fn check_piece(off: u32, len: u32, room: u32, src: u32, dst: u32) {
 
 /// A vectored entry's send: every piece read into the stage at its offset,
 /// the pieces appended after `data` bytes, one TT-link transfer of it all.
-fn send_vectored(me: (u8, u8), seq: u32, t: &Transfer) {
+fn send_vectored(me: Nic, seq: u32, t: &Transfer) {
     trace(event::SEND_PICKUP, seq);
     let (first, n, data) = (t.src.2, t.dst.2, t.len);
     let table = u64::from(n) * queue::PIECE_BYTES;
@@ -256,7 +322,7 @@ fn send_vectored(me: (u8, u8), seq: u32, t: &Transfer) {
             wr(to + w * 4, rd(at + w * 4));
         }
     }
-    noc::wait(TXN);
+    drain(me);
     trace(event::NOC_IN_DONE, seq);
     let total = data + n * queue::PIECE_BYTES as u32;
     tt_link(mover::TX_STAGE, mover::RX_LAND, total);
@@ -267,7 +333,7 @@ fn send_vectored(me: (u8, u8), seq: u32, t: &Transfer) {
 
 /// A vectored record's receive: every piece written from the landing buffer
 /// to its destination.
-fn receive_vectored(me: (u8, u8), seq: u32, total: u32) {
+fn receive_vectored(me: Nic, seq: u32, total: u32) {
     let (n, data) = (rd(mover::INBOX + 12), rd(mover::INBOX + 16));
     if u64::from(data) + u64::from(n) * queue::PIECE_BYTES != u64::from(total) {
         fail(mover::error::LENGTH);
@@ -279,11 +345,11 @@ fn receive_vectored(me: (u8, u8), seq: u32, total: u32) {
         check_piece(off, len, data, src.2, dst.2);
         noc_issue(me, dst, mover::RX_LAND + u64::from(off), len, false, &mut in_flight);
     }
-    noc::wait(TXN);
+    drain(me);
     trace(event::NOC_OUT_DONE, seq);
 }
 
-fn send(me: (u8, u8), seq: u32, t: &Transfer) {
+fn send(me: Nic, seq: u32, t: &Transfer) {
     if t.src.0 == queue::VECTORED {
         return send_vectored(me, seq, t);
     }
@@ -324,11 +390,12 @@ fn finish_send(seq: u32, record: &[u32; 8]) {
 
 /// The queue's doorbell: [`queue::READY`], or a word of another tile's L1
 /// read over the NoC.
-fn doorbell(me: (u8, u8)) -> u32 {
+fn doorbell(me: Nic) -> u32 {
     let x = rd(queue::DOORBELL_X);
     if x == mover::NO_TILE {
         return rd(queue::READY);
     }
+    phase(event::DOORBELL);
     let addr = rd(queue::DOORBELL_ADDR);
     let unit = addr & !15;
     let cmd = Command::Read {
@@ -340,16 +407,14 @@ fn doorbell(me: (u8, u8)) -> u32 {
         to_local: queue::POLL as u32,
         len: 16,
     };
-    if noc::issue(Niu::Noc0, &cmd, me, TXN).is_err() {
-        fail(mover::error::ALIGNMENT);
-    }
-    noc::wait(TXN);
+    issue(me, &cmd, mover::error::ALIGNMENT);
+    drain(me);
     publish();
     rd(queue::POLL + u64::from(addr - unit))
 }
 
 /// The receiver's signal, once the data it names is written.
-fn signal(me: (u8, u8), word: u32, addr: u32) {
+fn signal(me: Nic, word: u32, addr: u32) {
     if word & mover::SIGNAL_VALID == 0 {
         return;
     }
@@ -368,15 +433,27 @@ fn signal(me: (u8, u8), word: u32, addr: u32) {
             value: 1,
             ret_local: queue::ATOMIC_RETURN as u32,
         };
-        if noc::issue(Niu::Noc0, &cmd, me, TXN).is_err() {
-            fail(mover::error::SIGNAL);
+        issue(me, &cmd, mover::error::SIGNAL);
+        drain(me);
+        publish();
+        // The old value the increment returned: where this E1 is the word's
+        // only incrementer, each is the last plus one.
+        let old = rd(queue::ATOMIC_RETURN + u64::from(addr & 0xC));
+        let prev = rd(queue::LAST_OLD);
+        if rd(queue::SIGNALLED) != 0 && old != prev.wrapping_add(1) {
+            let n = rd(queue::ANOMALIES);
+            if n == 0 {
+                wr(queue::ANOMALY_PREV, prev);
+                wr(queue::ANOMALY_OLD, old);
+            }
+            wr(queue::ANOMALIES, n.wrapping_add(1));
         }
-        noc::wait(TXN);
+        wr(queue::LAST_OLD, old);
     }
     wr(queue::SIGNALLED, rd(queue::SIGNALLED).wrapping_add(1));
 }
 
-fn receive(me: (u8, u8), seq: u32) {
+fn receive(me: Nic, seq: u32) {
     trace(event::RECORD_SEEN, seq);
     let len = rd(mover::INBOX + 4);
     if len == 0 || len % 16 != 0 || len > mover::MAX_LEN {
@@ -424,15 +501,42 @@ fn receive(me: (u8, u8), seq: u32) {
 
 #[no_mangle]
 pub extern "Rust" fn firmware_main() -> ! {
-    let me = (rd(mover::MY_X) as u8, rd(mover::MY_Y) as u8);
+    // NoC #1 when the host asks: base firmware on E0 uses NoC #0 at the same
+    // time on Blackhole (`queue::NOC`). Its own coordinate there from the NIU.
+    let me = if rd(queue::NOC) != 0 {
+        Nic {
+            niu: Niu::Noc1,
+            me: noc::me(Niu::Noc1),
+        }
+    } else {
+        Nic {
+            niu: Niu::Noc0,
+            me: (rd(mover::MY_X) as u8, rd(mover::MY_Y) as u8),
+        }
+    };
+    // A count left on this NIU by an earlier image held in reset mid-request
+    // would make every wait here wrong: wait for it to drain, or say so.
+    drain_or(me, mover::error::NOC_INHERITED);
     let (mut posted, mut received) = (rd(mover::SENT), rd(mover::RECEIVED));
     let mut beat: u32 = 0;
     loop {
         beat = beat.wrapping_add(1);
         wr(mailbox_word(offset::HEARTBEAT), beat);
+        wr(queue::PHASE, 0);
         // Nothing written by the NoC or the RX queue invalidates the L0 data
         // cache (MemoryOrdering.md:59), so every poll goes through a fence.
         publish();
+        // Every step drains its requests before the loop comes back here, so
+        // nothing is in flight: acknowledge, and issue nothing more.
+        if rd(queue::QUIESCE) != 0 {
+            wr(queue::QUIESCED, 1);
+            publish();
+            loop {
+                beat = beat.wrapping_add(1);
+                wr(mailbox_word(offset::HEARTBEAT), beat);
+                publish();
+            }
+        }
         let seq = rd(mover::SEND_SEQ);
         if seq != 0 && seq != posted {
             send(me, seq, &descriptor());
