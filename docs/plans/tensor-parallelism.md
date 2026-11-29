@@ -4,7 +4,7 @@ Status (2026-11-29): **T0-T3 built** (E1 queue mode and vectored transfers, `tt_
 measured on silicon. **The E1 hangs are found and fixed:** E1 shared base firmware's NoC #0 (H1, confirmed on silicon);
 every E1 user is on NoC #1 since, 40 of 40 stress processes clean. Next: **Z0 of
 [zero-copy.md](../proposals/zero-copy.md)**, the exchange's ~33-us card-side overhead taken apart, then its Z1 (a slotted
-ring in E1). T4 on hold. Lane: branch `tp-mesh`. Roadmap W10. Tests of this lane are numbered `step290`-`step299`
+ring in E1). T4 on hold. Lane: branch `tp-mesh`. Roadmap W10. Tests of this lane are numbered `step290`-`step291` and `step297`-`step299` (the data-parallel lane holds `step293`-`step296`)
 (other lanes are below 290).
 
 ## The goal (owner, 2026-11-29, reframed)
@@ -451,7 +451,7 @@ Ethernet coordinate), lower. The decomposition says which parts are real.
     The host also needs the tile named (`DataMover::set_eth_writes`, `EthWrites::of`, enabled tiles with a translated
     coordinate) and NC's writes on NoC #1. `READ_L1` and multicasts of an Ethernet tile stay refused. A PAIR packet's
     writer section is checked against B's state, so Ethernet entries there are refused until Z2 needs them.
-  - **Gate `step292_eth_push`** (ttsim 4 of 4; runs on silicon too): each tile's `NOC_ID_LOGICAL` on both NIUs equals
+  - **Gate `step297_eth_push`** (ttsim 4 of 4; runs on silicon too): each tile's `NOC_ID_LOGICAL` on both NIUs equals
     its translated coordinate (reads only); NC's writes of 64 B-16 KiB at three skews into two tiles' TX slots and a
     credit of each doorbell land byte for byte, a third tile untouched; the host's refusals; and 13 raw entries the
     card refuses with nothing written (NoC #0, alternating, B, RX slots, mailbox, firmware L1, past the slots, another
@@ -480,20 +480,33 @@ pending).**
   cannot go stale under a TX re-send (any value it carries is true).
 - [x] **Persistent descriptors:** `Mover::load_ring` loads both ends' entries once, while idle; page `k` is entry
   `(k - BASE) % len` on both, so a list holding one replay's pages serves every replay unloaded.
-- [x] Gate `step293_eth_ring` (ttsim dual chip, 6 of 6): pages in order bit for bit at depths 1 / 2 / 8 and 4 / 16 KiB
+- [x] Gate `step298_eth_ring` (ttsim dual chip, 6 of 6): pages in order bit for bit at depths 1 / 2 / 8 and 4 / 16 KiB
   slots, a list reused for a second run; GDDR to GDDR, four channels a page; a Tensix NC pushing seven pages through
   depth 2 (`Ring::eth`, `check_send`, `freed` counted); negatives -- a withheld doorbell credit is `RingStalled`
   naming the doorbell and the page goes once credited; three forged records (another page's, the wrong slot, the
   wrong entry) each `RING_ORDER`; the host refuses malformed pages and a busy reload (it caught `load_ring` reading
   queue mode's doorbell). Firmware mutation: a sender that refills a slot before its ack fails the pull and push
-  tests. step290 (16), step291 (11), step292 (4) unchanged.
-- [ ] Silicon: `silicon_bench_eth_ring::ring_small` (bit for bit, 200 runs), then `ring_throughput` against
-  `mover_breakdown`. **Prediction:** a slope of **35-45 GB/s** a byte (today 22 Tensix -> Tensix, ~9 through GDDR
+  tests. step290 (16), step291 (11), step297 (4) unchanged.
+- [x] **Silicon (`0e23e41`):** `ring_small` passed (`1795971944`, 200 runs bit for bit); `ring_throughput`
+  (`1795971955`) **slow**: ~19.5 GB/s from 16 to 128 KiB (under the kill line, and under queue mode's ~22), ~0.9 us a
+  page fixed, 2,304 KiB GDDR -> GDDR in 209.9 us (11.2 GB/s). `Mesh` on the ring (`1795971979`) lost to queue mode
+  (7.17 / 11.68 against 3.12 / 7.70 us; its replay issue 0.7-1.1 ms; the `[1, 2048]` chain's descriptors did not
+  fit), so **`Mesh` is back on queue mode** with its lists loaded once a trace (`aef418b`).
+- [ ] **The meter before any kill** (`silicon_bench_eth_ring::ring_meter`): per-page stamps at both ends (pickup,
+  reads done, data and record issued, ack seen; record seen, landed, written out, ack issued), the receiver's
+  landing-watermark stalls and the sender's busy-queue passes, and the watermark against trusting the TX queue's
+  order (a probe, bit for bit every run). Hypotheses, in order: (H-a) the watermark (`OUTSTANDING_WR_CNT` zero)
+  holds while pages stream in, so nothing is written out until the sender pauses at `depth`: wire and write-out in
+  series, in batches; (H-b) the sender's queue: data then record, each waiting for the last command to clear,
+  ~0.9 us a page; (H-c) NoC #1 GDDR reads. If the ring cannot pass ~30 GB/s, record the kill, delete the ring path,
+  and keep Z0 (d) only if a consumer uses it.
+- The prediction made before the run (missed): a slope of **35-45 GB/s** a byte (today 22 Tensix -> Tensix, ~9 through GDDR
   pieces), a 4-KiB page **~1.6-2.0 us** doorbell to acknowledgement, the E1 chain period **~1.8-2.2 / ~3.5 us** at 4 /
   64 KiB (today 2.88 / 7.47: the next page no longer waits for the last one's 1.6-us ack), **2.25 MB in ~55-70 us**
   (today ~0.26 ms through GDDR pieces). **Kill:** a slope under 30 GB/s at 64-128 KiB, a 4-KiB page over today's 1.48-us
   hop, a gather over 6 us once `Mesh` runs on it, or the data-parallel step under 3% better.
-- [x] **`Mesh` on the ring** (2026-11-29; public API unchanged, `new_on` now refuses NoC #0): an exchange's tile-slot
+- [x] ~~**`Mesh` on the ring**~~ (built `0e23e41`, **reverted**: it lost on silicon, above; kept here for when the
+  ring beats queue mode): an exchange's tile-slot
   ranges (merged per channel, as before) as pulled pages of up to 32 KiB (`mesh::RING`: depth 4 x 32 KiB, so a
   96-exchange `[1, 2048]` trace's 768 pages fit the tables), the last page signalling `ARRIVED` once; each card's op
   rings its sender by its pages and waits for one signal; settles are ring waits; lists loaded once a trace. Gate

@@ -400,6 +400,11 @@ pub struct RingState {
     pub seen: u32,
     pub done: u32,
     pub phase: u32,
+    /// The meter: passes the receiver's landing watermark held (the RX
+    /// queue's writes outstanding), and passes the sender found its queue
+    /// busy with a command to give (`ring::RX_LAND_STALLS`, `TX_QUEUE_BUSY`).
+    pub land_stalls: u32,
+    pub queue_busy: u32,
 }
 
 /// `(x, y, addr)` of a send's source on the sending chip, as the mover takes it.
@@ -1015,6 +1020,8 @@ impl Mover {
             seen: q(r::RX_SEEN)?,
             done: q(r::RX_DONE)?,
             phase: q(mover::queue::PHASE)?,
+            land_stalls: q(r::RX_LAND_STALLS)?,
+            queue_busy: q(r::TX_QUEUE_BUSY)?,
         })
     }
 
@@ -1505,6 +1512,27 @@ impl Mover {
                 r(mover::queue::ANOMALY_OLD)?,
             ],
         })
+    }
+
+    /// Whether the receiving end of `dir` waits for its RX queue's writes
+    /// to drain before trusting a record's data (`mover::LANDING_WAIT`, on by
+    /// default on silicon). Off is a **probe** only (the Z1 meter's A/B,
+    /// review H6): it trusts the TX queue's order alone, as tt-metal does.
+    #[doc(hidden)]
+    pub fn set_landing_wait<T: Transport>(
+        &self,
+        d: &mut Device<T>,
+        w: &Window,
+        dir: Dir,
+        on: bool,
+    ) -> Result<()> {
+        let rx = match dir {
+            Dir::AToB => self.link.b,
+            Dir::BToA => self.link.a,
+        };
+        d.write32(w, rx.coord(), mover::LANDING_WAIT, u32::from(on))?;
+        let _ = d.read32(w, rx.coord(), mover::LANDING_WAIT)?;
+        Ok(())
     }
 
     /// Start or stop recording at `end` ([`mover::TRACE`]), emptying its

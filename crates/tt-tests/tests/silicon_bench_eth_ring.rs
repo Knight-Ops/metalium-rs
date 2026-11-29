@@ -324,3 +324,145 @@ fn ring_throughput() {
         }
     });
 }
+
+/// The first event `e` at or past count `seq` (counts: records, landings,
+/// completions and acknowledgements are stamped with a running count).
+fn first_at(t: &[EthEvent], e: u32, seq: u32) -> Option<u32> {
+    t.iter()
+        .find(|x| x.event == e && (x.seq.wrapping_sub(seq) as i32) >= 0)
+        .map(|x| x.cycles)
+}
+
+/// One metered run of `n` pages from `done`: both ends traced, each page's
+/// stages printed on its end's own counter (us from that end's first stamp),
+/// the meter's counters, and a summary. Returns the sender's span, us.
+fn meter(s: &mut Setup<'_>, m: &Mover, done: u32, n: u32, label: &str) -> f64 {
+    let l = s.link;
+    m.set_trace(s.a, &s.wa, l.a, true).unwrap();
+    m.set_trace(s.b, &s.wb, l.b, true).unwrap();
+    let (s0, r0) = (
+        Mover::ring_state(s.a, &s.wa, l.a).unwrap(),
+        Mover::ring_state(s.b, &s.wb, l.b).unwrap(),
+    );
+    m.ring_ready(s.a, &s.wa, Dir::AToB, done + n).unwrap();
+    m.wait_ring(s.a, &s.wa, s.b, &s.wb, Dir::AToB, done + n)
+        .unwrap_or_else(|e| panic!("{label}: {e}"));
+    let tx = m.take_trace(s.a, &s.wa, l.a).unwrap();
+    let rx = m.take_trace(s.b, &s.wb, l.b).unwrap();
+    m.set_trace(s.a, &s.wa, l.a, false).unwrap();
+    m.set_trace(s.b, &s.wb, l.b, false).unwrap();
+    let (s1, r1) = (
+        Mover::ring_state(s.a, &s.wa, l.a).unwrap(),
+        Mover::ring_state(s.b, &s.wb, l.b).unwrap(),
+    );
+    let us = |c: u32, base: u32| f64::from(c.wrapping_sub(base)) / E1_MHZ;
+    let t0 = first_at(&tx, ev::SEND_PICKUP, done + 1).unwrap();
+    let r0c = first_at(&rx, ev::RECORD_SEEN, done + 1).unwrap();
+    println!(
+        "MEASURE Z1 meter, {label}: page: sender pickup, reads done, data issued, record issued, ack seen | \
+         receiver record seen, landed, written out, ack issued (us, each end's own counter)"
+    );
+    let f =
+        |v: Option<u32>, base: u32| v.map_or("-".to_string(), |c| format!("{:.2}", us(c, base)));
+    for k in 0..n {
+        let q = done + k + 1;
+        println!(
+            "MEASURE   {k:3}: {} {} {} {} {} | {} {} {} {}",
+            f(first_at(&tx, ev::SEND_PICKUP, q), t0),
+            f(first_at(&tx, ev::NOC_IN_DONE, q), t0),
+            f(first_at(&tx, ev::DATA_SENT, q), t0),
+            f(first_at(&tx, ev::RECORD_SENT, q), t0),
+            f(first_at(&tx, ev::ACK_SEEN, q), t0),
+            f(first_at(&rx, ev::RECORD_SEEN, q), r0c),
+            f(first_at(&rx, ev::LANDED, q), r0c),
+            f(first_at(&rx, ev::NOC_OUT_DONE, q), r0c),
+            f(first_at(&rx, ev::ACK_SENT, q), r0c),
+        );
+    }
+    let last = done + n;
+    let landed_first = first_at(&rx, ev::LANDED, done + 1).map(|c| us(c, r0c));
+    let seen_last = first_at(&rx, ev::RECORD_SEEN, last).map(|c| us(c, r0c));
+    println!(
+        "MEASURE Z1 meter, {label}: receiver: landing stalls {} passes, first page landed at {landed_first:?} us, \
+         last record seen at {seen_last:?} us (landed after the last record: no overlap of wire and write-out); \
+         sender: queue busy {} passes",
+        r1.land_stalls.wrapping_sub(r0.land_stalls),
+        s1.queue_busy.wrapping_sub(s0.queue_busy),
+    );
+    sender_span(&tx, done + 1, last).unwrap()
+}
+
+/// The meter (Z1's silicon run `1795971955` was slow: ~19.5 GB/s, ~0.9 us a
+/// page, the stages not overlapping). Per-page stamps at both ends, the
+/// landing watermark's and the TX queue's stall counts, and the A/B of the
+/// landing watermark against trusting the TX queue's order (a probe, checked
+/// bit for bit every run; review H6).
+#[test]
+#[ignore = "benchmark"]
+fn ring_meter() {
+    two_cards(|s| {
+        let (src, dst) = (tile(s.a, 3, 4), tile(s.b, 3, 4));
+        for (depth, slot, total) in [(8u32, 16384u32, 131072u32), (8, 8192, 131072)] {
+            let g = RingGeometry {
+                depth,
+                slot_bytes: slot,
+            };
+            let n = total / slot;
+            let data = pattern(total as usize, total ^ depth ^ 0x77);
+            s.a.write_fenced(&s.wa, src, 0x4_0000, &data).unwrap();
+            let mut m = Mover::start_ring(
+                s.a,
+                &s.wa,
+                s.b,
+                &s.wb,
+                s.link,
+                tt_firmware_images::ETH_E1,
+                g,
+            )
+            .unwrap();
+            m.load_ring(
+                s.a,
+                &s.wa,
+                s.b,
+                &s.wb,
+                Dir::AToB,
+                Doorbell::Ready,
+                None,
+                &pages_tensix(n, slot, src, dst),
+            )
+            .unwrap();
+            let mut done = 0;
+            for wait in [true, false] {
+                m.set_landing_wait(s.b, &s.wb, Dir::AToB, wait).unwrap();
+                let label =
+                    format!(
+                    "Tensix -> Tensix, {} KiB in {n} pages of {} KiB, depth {depth}, landing {}",
+                    total / 1024,
+                    slot / 1024,
+                    if wait { "watermark" } else { "trusting order (probe)" }
+                );
+                meter(s, &m, done, n, &label);
+                done += n;
+                let mut e1 = Vec::new();
+                for _ in 0..RUNS {
+                    s.b.write_fenced(&s.wb, dst, 0x4_0000, &vec![0xEE; total as usize])
+                        .unwrap();
+                    let (_, e) = run(s, &m, done, n);
+                    done += n;
+                    e1.extend(e);
+                    let mut got = vec![0u8; total as usize];
+                    s.b.read(&s.wb, dst, 0x4_0000, &mut got).unwrap();
+                    assert!(got == data, "{label}: a run differs");
+                }
+                report_rate(
+                    &format!("{label}, E1 pickup to last ack"),
+                    "E1 counter",
+                    f64::from(total),
+                    Stats::of(e1),
+                    None,
+                );
+            }
+            m.set_landing_wait(s.b, &s.wb, Dir::AToB, true).unwrap();
+        }
+    });
+}

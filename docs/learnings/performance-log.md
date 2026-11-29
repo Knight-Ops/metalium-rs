@@ -576,6 +576,27 @@ the time, so host-timed rows may be noisier (p10-p90 spreads were under 0.01 us)
     until the list's deadline; batching off did the same. Fixed: `Mesh` issues both cards' halves before either syncs
     (`Session::defer_sync` / `finish_deferred`; ttsim gate `an_exchange_between_unbatched_sessions_issues_both_halves_first`,
     which fails with the deferral removed).
+  - **The rerun at `aef418b`** (queue mode, lists loaded once a trace; cards 0 and 1, reset before and after):
+    `1795971805`, `traced_exchange_decomposed` passed in both processes: the chain into preallocated tensors **3.116 /
+    7.697 us** an exchange at `[1, 32]` / `[1, 512]` (from 10.48 / 39.27; predicted 8.9 / 13.6, the fixed share was
+    smaller than fitted), folded 3.079 / 7.691, the op alone 1.143; the host's issue a 96-exchange replay **5.32 /
+    5.42 us**, its wait 293.9 / 733.6 us; the E1 period 2.864 / 7.452. **The exchange is now E1's own period**: kill
+    criterion 1 (15 us) and the zero-copy 6-us bar met at 4 KiB. `1795971832` (`--profile`): passed, profile written.
+    The data-parallel lane at `f4aa420` (merged): MNIST `--ethernet` 2.58 ms a step (1.00x one card), its replay issue
+    0.435 ms (each card's per-unit trace start, card 0's then card 1's; not a list reload), transformer 4.20 ms, 1.79x.
+  - **Z0 (d) and Z1 on silicon, at `0e23e41`:** `step297_eth_push` (then numbered `step292`) on card 0, 1 / 1 / 4 of 4
+    (`1795971933`, `-934`, `-936`): each enabled Ethernet tile's NIU #0 and #1 read its translated coordinate, and
+    NC's writes and credits into an Ethernet tile's L1 on NoC #1 land byte for byte. `ring_small` (`1795971944`):
+    passed, 200 runs bit for bit, 29.58 us host doorbell to settled for 8 x 4 KiB at depth 2. `ring_throughput`
+    (`1795971955`), E1 counter, passed but **slow**: Tensix -> Tensix 4 KiB (1 page) 1.98 us, 16 KiB 2.55, 64 KiB (4 x
+    16 KiB, depth 8) 5.07 (12.9 GB/s), 128 KiB 8.40 (15.6 GB/s), 16 x 8 KiB 14.20 (9.2 GB/s), depth 4 9.15; GDDR ->
+    GDDR 64 KiB 9.12 (7.2 GB/s), **2,304 KiB 209.9 us (11.2 GB/s)** against the predicted 55-70. The slope 16 -> 128
+    KiB is ~19.5 GB/s, **under Z1's 30-GB/s kill line** and queue mode's ~22, with ~0.9 us a page fixed: the stages
+    do not overlap. `1795971979`, `silicon_bench_mesh_exchange` on the ring: eager passed; `traced_exchange_chain`
+    refused cleanly (the 96-exchange `[1, 2048]` trace's descriptors exceed `ring::DESCRIPTORS`); decomposed 7.165 /
+    11.681 us (worse than queue mode's 3.12 / 7.70), folded 3.179 / 7.751, op alone 1.233, host issue 685 / 1,119 us
+    a replay. **`Mesh` went back to queue mode**; the ring stays for its diagnosis (`ring_meter`: per-page stamps at
+    both ends, the landing watermark's and TX queue's stall counts, and the watermark's A/B).
 
 - **What it means:** an exchange of a decode row's half (4-16 KiB) costs 2.5-3.0 us on the E1s, against the 15-us kill
   line and tt-metal's ~5-us all-gather. The doorbell read and the signal's atomic add ~1 us to a hop. The per-byte

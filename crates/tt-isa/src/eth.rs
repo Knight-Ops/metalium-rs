@@ -814,6 +814,13 @@ pub mod mover {
         pub const RX_ENTRY_AT: u64 = M + 0x2F0;
         pub const RX_PIECE_AT: u64 = M + 0x2F4;
         pub const RX_PIECE_N: u64 = M + 0x2F8;
+        /// The meter (`docs/plans/tensor-parallelism.md`, Z1's silicon run),
+        /// counted by E1 from its start: loop passes in which the receiver
+        /// had records seen but not landed because the RX queue still had
+        /// writes outstanding (`mover::LANDING_WAIT`), and passes in which
+        /// the sender had a command to give the TX queue and found it busy.
+        pub const RX_LAND_STALLS: u64 = M + 0x300;
+        pub const TX_QUEUE_BUSY: u64 = M + 0x304;
         /// Each slot's outgoing record, [`MAX_DEPTH`] of [`RECORD_BYTES`],
         /// rewritten only once the slot is free (the record arrived).
         pub const TX_RECORDS: u64 = M + 0x400;
@@ -871,7 +878,7 @@ pub mod mover {
         assert!(ring::RX_SLOTS + ring::SLOTS_BYTES <= TRACE_RING);
         assert!(ring::DESCRIPTORS.start >= TRACE_RING + TRACE_EVENTS as u64 * TRACE_RECORD_BYTES);
         assert!(ring::DESCRIPTORS.end <= super::BUFFERS.end);
-        assert!(ring::RX_PIECE_N + 4 <= ring::TX_RECORDS);
+        assert!(ring::TX_QUEUE_BUSY + 4 <= ring::TX_RECORDS);
         assert!(ring::WRITE_TXN_BASE as u32 + ring::MAX_DEPTH <= ring::READ_TXN_BASE as u32);
         assert!(ring::READ_TXN_BASE as u32 + ring::READ_TXNS <= 16);
         assert!(queue::LEN >= ACK_STAGE + 16);

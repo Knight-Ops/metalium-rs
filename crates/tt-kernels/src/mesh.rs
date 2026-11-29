@@ -4,28 +4,24 @@
 //! (`docs/plans/tensor-parallelism.md`, T2 and T3).
 //!
 //! **What joins the cards.** Each direction has its own Ethernet link and its
-//! E1 mover in ring mode ([`crate::link`], `tt_isa::eth::mover::ring`, Z1 of
-//! `docs/proposals/zero-copy.md`): card 0 sends on `links[0]`, card 1 on
-//! `links[1]`, so each E1 only sends or only receives. An exchange
-//! ([`Mesh::exchange`]) is ring pages ([`RING`]: 32 KiB slots, four in flight
-//! each way) that the sending E1 reads from its card's tensor in GDDR over NoC
-//! #1 while earlier pages are on the wire, and the receiving E1 writes into the
-//! other card's slots under a transaction ID a slot; one op on each card (unit
-//! 0, a list of three entries):
+//! E1 mover in queue mode ([`crate::link`], `tt_isa::eth::mover::queue`): card
+//! 0 sends on `links[0]`, card 1 on `links[1]`, so each E1 only sends or only
+//! receives. An exchange ([`Mesh::exchange`]) loads each sender's list with the
+//! tiles of its card's tensor and the other card's slots for them, then
+//! enqueues one op on each card (unit 0, a list of three entries):
 //!
-//! 1. `CREDIT` the card's doorbell word by the pages it sends: the op follows
-//!    the producer's barrier, so its tensor is in GDDR; E1 reads the word over
-//!    the NoC and sends;
-//! 2. `WAIT_CREDIT` on the card's arrival word for one signal: the other
-//!    card's E1 adds one by a NoC atomic after its exchange's last page, which
-//!    it completes after every earlier page;
-//! 3. `CREDIT` the arrival word back down, so every exchange (and every replay
-//!    of a trace of them) waits for its own counts.
+//! 1. `CREDIT` the card's doorbell word by the number of transfers it sends: the
+//!    op follows the producer's barrier, so its tensor is in GDDR; E1 reads the
+//!    word over the NoC and sends;
+//! 2. `WAIT_CREDIT` on the card's arrival word for the transfers it receives:
+//!    the other card's E1 adds one by a NoC atomic after each transfer's data;
+//! 3. `CREDIT` the arrival word back down by the same count, so every exchange
+//!    (and every replay of a trace of them) waits for its own counts.
 //!
 //! The op's barrier then orders every later op on the card after the data.
-//! The host loads each sender's pages and enqueues; it moves no tensor data
-//! and waits for no transfer. A trace captures the ops and the pages; its
-//! replays reuse the pages loaded once ([`Mesh::replay`]).
+//! The host loads lists and enqueues; it moves no tensor data and waits for no
+//! transfer. A trace captures the ops; its replay reloads each sender's list
+//! with the capture's transfers, in order ([`Mesh::replay`]).
 //!
 //! **Bit for bit.** A transfer copies tile slots; nothing is added. A product
 //! split along `N` and joined by an exchange is the single card's product.
@@ -37,21 +33,10 @@
 use tt_device::{Transport, Window};
 use tt_isa::noc::{Noc0, NocCoord};
 
-use crate::link::{
-    Dest, Dir, Doorbell, Fill, Link, LinkError, Mover, RingGeometry, RingPage, Signal, Source,
-};
+use crate::link::{Dest, Dir, Doorbell, Entry, Link, LinkError, Mover, Piece, Signal, Source};
 use crate::session::Session;
 use crate::tensor::{DramTensor, Step, TensorError};
 use crate::trace::TraceId;
-
-/// Each direction's ring (`tt_isa::eth::mover::ring`): four 32-KiB slots, so
-/// a page carries whole channel runs of an interleaved tensor's tile slots
-/// and a 96-exchange trace's descriptors fit E1's tables
-/// (`docs/plans/tensor-parallelism.md`, Z1).
-pub const RING: RingGeometry = RingGeometry {
-    depth: 4,
-    slot_bytes: 32 << 10,
-};
 
 /// Unit 0's credit word its card's sends are rung by.
 pub const BELL: u32 = 6;
@@ -111,14 +96,14 @@ struct Card<T: Transport> {
 /// card's ops ring and wait for.
 #[derive(Clone, Default)]
 struct Captured {
-    lists: [Vec<RingPage>; 2],
+    lists: [Vec<Entry>; 2],
 }
 
 /// Exchanges folded together: each sender's transfers and each card's
 /// entries, in order, and what each card's entries ring.
 #[derive(Default)]
 struct Fold {
-    lists: [Vec<RingPage>; 2],
+    lists: [Vec<Entry>; 2],
     entries: [Vec<[u32; 8]>; 2],
     k_out: [u32; 2],
 }
@@ -150,16 +135,6 @@ pub struct Mesh<T: Transport> {
     next_trace: u64,
 }
 
-/// Card `s` and the other card, both mutably.
-fn pair<T: Transport>(cards: &mut [Card<T>; 2], s: usize) -> (&mut Card<T>, &mut Card<T>) {
-    let [c0, c1] = cards;
-    if s == 0 {
-        (c0, c1)
-    } else {
-        (c1, c0)
-    }
-}
-
 /// The link direction card `s` sends in.
 fn dir(s: usize) -> Dir {
     if s == 0 {
@@ -186,11 +161,6 @@ impl<T: Transport> Mesh<T> {
         e1_image: &[u8],
         niu: tt_isa::noc::niu::Niu,
     ) -> Result<Self> {
-        if niu != tt_isa::noc::niu::Niu::Noc1 {
-            return Err(MeshError::Refused(
-                "the mesh's E1 rings run on NoC #1 only".into(),
-            ));
-        }
         if links[0].a == links[1].a || links[0].b == links[1].b {
             return Err(MeshError::Refused(
                 "the two directions need two different links".into(),
@@ -207,14 +177,14 @@ impl<T: Transport> Mesh<T> {
             .map_err(LinkError::from)?;
         let mut movers = Vec::new();
         for l in links {
-            movers.push(Mover::start_ring(
+            movers.push(Mover::start_on(
                 s0.device(),
                 &w0,
                 s1.device(),
                 &w1,
                 l,
                 e1_image,
-                RING,
+                niu,
             )?);
         }
         let movers: [Mover; 2] = movers.try_into().map_err(|_| unreachable!()).unwrap();
@@ -259,14 +229,16 @@ impl<T: Transport> Mesh<T> {
     /// (its E1 has read every source), so its list may be reloaded and the
     /// sources freed.
     fn settle_sender(&mut self, s: usize) -> Result<()> {
-        let (cs, cr) = pair(&mut self.cards, s);
-        self.movers[s].wait_ring(
-            cs.session.device(),
-            &cs.window,
-            cr.session.device(),
-            &cr.window,
-            dir(s),
-            cs.rung,
+        let (c, m) = (&mut self.cards[s], &self.movers[s]);
+        let link = m.link();
+        let end = if s == 0 { link.a } else { link.b };
+        m.wait_word(
+            c.session.device(),
+            &c.window,
+            end,
+            end.coord(),
+            tt_isa::eth::mover::queue::ISSUED,
+            c.rung,
         )?;
         Ok(())
     }
@@ -310,7 +282,7 @@ impl<T: Transport> Mesh<T> {
     /// the other card's `sent[1 - r]`, which must have its shape and element.
     /// No op but the exchange's own runs on either card.
     pub fn exchange_into(&mut self, sent: [&DramTensor; 2], into: [&DramTensor; 2]) -> Result<()> {
-        let mut lists: [Vec<RingPage>; 2] = Default::default();
+        let mut lists: [Vec<Entry>; 2] = Default::default();
         for r in 0..2 {
             let (t, o) = (sent[1 - r], into[r]);
             if (t.rows, t.cols, t.elem) != (o.rows, o.cols, o.elem) {
@@ -319,7 +291,7 @@ impl<T: Transport> Mesh<T> {
                     o.rows, o.cols, o.elem, t.rows, t.cols, t.elem
                 )));
             }
-            lists[1 - r] = pages(slot_ranges(t, o), self.cards[r].words);
+            lists[1 - r] = transfers(t, o, self.cards[r].words);
         }
         self.run_exchange(&lists)?;
         for r in 0..2 {
@@ -376,7 +348,7 @@ impl<T: Transport> Mesh<T> {
         sent: [&[&DramTensor]; 2],
         into: [&[&DramTensor]; 2],
     ) -> Result<()> {
-        let mut lists: [Vec<RingPage>; 2] = Default::default();
+        let mut lists: [Vec<Entry>; 2] = Default::default();
         for r in 0..2 {
             let (ts, os) = (sent[1 - r], into[r]);
             if ts.len() != os.len() {
@@ -396,11 +368,7 @@ impl<T: Transport> Mesh<T> {
             }
             let pairs: Vec<(&DramTensor, &DramTensor)> =
                 ts.iter().copied().zip(os.iter().copied()).collect();
-            let mut ranges = Vec::new();
-            for (t, o) in &pairs {
-                ranges.extend(slot_ranges(t, o));
-            }
-            lists[1 - r] = pages(ranges, self.cards[r].words);
+            lists[1 - r] = transfers_many(&pairs, self.cards[r].words);
         }
         self.run_exchange(&lists)?;
         for r in 0..2 {
@@ -418,14 +386,11 @@ impl<T: Transport> Mesh<T> {
 
     /// Load each sender's list (once it is idle) and enqueue each card's
     /// ring-and-wait op for `lists` (card `s`'s sends in `lists[s]`).
-    fn run_exchange(&mut self, lists: &[Vec<RingPage>; 2]) -> Result<()> {
-        // Each card rings its sender by its pages and waits for one signal:
-        // the other card's last page's, after all of its pages.
-        let counts = |c: usize| (lists[c].len() as u32, u32::from(!lists[1 - c].is_empty()));
+    fn run_exchange(&mut self, lists: &[Vec<Entry>; 2]) -> Result<()> {
         if let Some(f) = self.fold.as_mut() {
-            for (c, list) in lists.iter().enumerate() {
-                let (k_out, k_in) = counts(c);
-                f.lists[c].extend_from_slice(list);
+            for c in 0..2 {
+                let (k_out, k_in) = (lists[c].len() as u32, lists[1 - c].len() as u32);
+                f.lists[c].extend_from_slice(&lists[c]);
                 let words = self.cards[c].words;
                 f.entries[c].extend(exchange_entries(words, k_out, k_in));
                 f.k_out[c] += k_out;
@@ -438,7 +403,7 @@ impl<T: Transport> Mesh<T> {
             }
         }
         self.on_both(|m, c| {
-            let (k_out, k_in) = counts(c);
+            let (k_out, k_in) = (lists[c].len() as u32, lists[1 - c].len() as u32);
             m.ring_and_wait(c, k_out, k_in)
         })
     }
@@ -471,24 +436,22 @@ impl<T: Transport> Mesh<T> {
         issued.and(finished)
     }
 
-    fn load(&mut self, s: usize, list: &[RingPage]) -> Result<()> {
+    fn load(&mut self, s: usize, list: &[Entry]) -> Result<()> {
         self.loaded[s] = None;
         self.settle_sender(s)?;
-        let (cs, cr) = pair(&mut self.cards, s);
-        let sent = self.movers[s].load_ring(
-            cs.session.device(),
-            &cs.window,
-            cr.session.device(),
-            &cr.window,
+        let (c, m) = (&mut self.cards[s], &mut self.movers[s]);
+        let issued = m.load_entries(
+            c.session.device(),
+            &c.window,
             dir(s),
-            Doorbell::Tensix(cs.words, tt_isa::dm::credit_word(BELL)),
-            None,
+            Doorbell::Tensix(c.words, tt_isa::dm::credit_word(BELL)),
             list,
+            0,
         )?;
-        if sent != cs.rung {
+        if issued != c.rung {
             return Err(MeshError::Refused(format!(
-                "card {s}'s sender has sent {sent} pages, its ops rang {}",
-                cs.rung
+                "card {s}'s sender has sent {issued} transfers, its ops rang {}",
+                c.rung
             )));
         }
         Ok(())
@@ -727,6 +690,25 @@ impl<T: Transport> Mesh<T> {
     }
 }
 
+/// [`transfers`] for several tensors at once: every pair's ranges, then one
+/// packing into vectored entries.
+fn transfers_many(pairs: &[(&DramTensor, &DramTensor)], words: NocCoord<Noc0>) -> Vec<Entry> {
+    let mut ranges = Vec::new();
+    for (t, o) in pairs {
+        ranges.extend(slot_ranges(t, o));
+    }
+    pack(ranges, words)
+}
+
+/// The transfers that copy `t`'s tile slots into `o`'s: each slot merged into
+/// an earlier range that it extends on both sides (interleaved tensors of one
+/// layout: a channel's slots, one range), then
+/// gathered as pieces into vectored entries of up to one transfer each, each
+/// signalling the receiving card's [`ARRIVED`] word once.
+fn transfers(t: &DramTensor, o: &DramTensor, words: NocCoord<Noc0>) -> Vec<Entry> {
+    pack(slot_ranges(t, o), words)
+}
+
 /// `t`'s slots and `o`'s, merged into ranges each slot extends on both sides.
 fn slot_ranges(
     t: &DramTensor,
@@ -760,60 +742,35 @@ fn slot_ranges(
     ranges
 }
 
-/// Ranges as ring pages of up to one slot ([`RING`]) each: each range's
-/// bytes at the next 64-byte offset of the page (a GDDR read's congruence;
-/// tile slots start on 64 bytes), split where a page fills, at most 64 pieces
-/// a page; the last page signals the receiving card's [`ARRIVED`] word,
-/// after every page before it (the receiver completes pages in order).
-fn pages(
+/// Ranges as pieces of vectored entries of up to one transfer each, each
+/// signalling the receiving card's [`ARRIVED`] word once.
+fn pack(
     ranges: Vec<(tt_isa::dram::DramRange, tt_isa::dram::DramRange)>,
     words: NocCoord<Noc0>,
-) -> Vec<RingPage> {
-    const MAX_PIECES: usize = tt_isa::eth::mover::ring::MAX_PAGE_PIECES as usize;
-    let slot = u64::from(RING.slot_bytes);
-    let mut out = Vec::new();
-    let mut fill: Vec<(Source, u32, u32)> = Vec::new();
-    let mut writes: Vec<(u32, u32, Dest)> = Vec::new();
-    let mut len = 0u64;
-    let flush = |fill: &mut Vec<_>, writes: &mut Vec<_>, len: &mut u64, out: &mut Vec<RingPage>| {
-        if !fill.is_empty() {
-            out.push(RingPage {
-                fill: Fill::Pieces(std::mem::take(fill)),
-                len: (*len).next_multiple_of(16) as u32,
-                out: std::mem::take(writes),
-                signal: Signal::None,
-            });
-        }
-        *len = 0;
-    };
+) -> Vec<Entry> {
+    let signal = Signal::Tensix(words, tt_isa::dm::credit_word(ARRIVED));
+    let mut entries = Vec::new();
+    let mut pieces: Vec<Piece> = Vec::new();
     for (src, dst) in ranges {
-        let mut at = 0u64;
-        while at < src.len() {
-            let mut off = len.next_multiple_of(64);
-            if off + 64 > slot || fill.len() == MAX_PIECES {
-                flush(&mut fill, &mut writes, &mut len, &mut out);
-                off = 0;
-            }
-            let take = (src.len() - at).min(slot - off);
-            let s = src
-                .channel()
-                .range(src.offset() + at, take)
-                .expect("a part of a source slot range");
-            let d = dst
-                .channel()
-                .range(dst.offset() + at, take)
-                .expect("a part of a destination slot range");
-            fill.push((Source::Dram(s), off as u32, take as u32));
-            writes.push((off as u32, take as u32, Dest::Dram(d)));
-            len = off + take;
-            at += take;
+        let p = Piece {
+            src: Source::Dram(src),
+            dst: Dest::Dram(dst),
+            len: src.len() as u32,
+        };
+        pieces.push(p);
+        if crate::link::vectored_bytes(&pieces) > u64::from(tt_isa::eth::mover::MAX_LEN) {
+            pieces.pop();
+            entries.push(Entry::Pieces {
+                pieces: std::mem::take(&mut pieces),
+                signal,
+            });
+            pieces.push(p);
         }
     }
-    flush(&mut fill, &mut writes, &mut len, &mut out);
-    if let Some(last) = out.last_mut() {
-        last.signal = Signal::Tensix(words, tt_isa::dm::credit_word(ARRIVED));
+    if !pieces.is_empty() {
+        entries.push(Entry::Pieces { pieces, signal });
     }
-    out
+    entries
 }
 
 impl<T: Transport> Drop for Mesh<T> {

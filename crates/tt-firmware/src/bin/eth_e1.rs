@@ -893,6 +893,11 @@ fn rx_step(me: Nic, g: Geometry, r: &mut Rx) {
         if committed {
             r.landed = r.seen;
             trace(event::LANDED, r.landed);
+        } else {
+            wr(
+                ring::RX_LAND_STALLS,
+                rd(ring::RX_LAND_STALLS).wrapping_add(1),
+            );
         }
     }
     while r.issued != r.landed && r.issued.wrapping_sub(r.done) < ring::MAX_DEPTH {
@@ -1012,8 +1017,12 @@ fn ring_main(me: Nic) -> ! {
         rx_step(me, g, &mut r);
         // One queue command a pass: the sender's record first (it frees the
         // receiver), then an acknowledgement owed, then the next data.
-        if txq_free() && !tx_send_record_first(me, g, &mut t) && !rx_ack(&mut r) {
-            tx_send(me, g, &mut t);
+        if txq_free() {
+            if !tx_send_record_first(me, g, &mut t) && !rx_ack(&mut r) {
+                tx_send(me, g, &mut t);
+            }
+        } else if t.record || t.sent != t.fill || r.ack_sent != r.done {
+            wr(ring::TX_QUEUE_BUSY, rd(ring::TX_QUEUE_BUSY).wrapping_add(1));
         }
     }
 }
