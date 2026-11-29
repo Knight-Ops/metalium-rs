@@ -535,48 +535,72 @@ pub type EntryCosts = BTreeMap<u32, EntryCost>;
 /// in the same order), each split by the kind of entry it ran. A `PAIR_CALL` itself is never
 /// stamped: its reader section's entries are, and its handshake and its wait for the writer core
 /// are the gaps before the entries that follow them.
+/// One attribution window: the entries still open, their accumulated costs,
+/// and whether this window is inside `lo..` (`timing`). A barrier end closes
+/// the window and starts the next one.
+#[derive(Default)]
+struct EntryWindow {
+    timing: bool,
+    last: u64,
+    open: Vec<(u32, u64)>,
+    costs: EntryCosts,
+}
+
+impl EntryWindow {
+    fn new(lo: u32, first: Option<&(Event, u64)>) -> Self {
+        Self {
+            timing: matches!((lo, first), (0, Some((Event::List { begin: true, .. }, _)))),
+            last: first.map_or(0, |s| s.1),
+            ..Self::default()
+        }
+    }
+
+    fn begin(&mut self, op: u32, t: u64) {
+        if self.open.is_empty() {
+            self.costs.entry(op).or_default().gap += t.saturating_sub(self.last);
+        }
+        self.open.push((op, t));
+    }
+
+    /// Returns the costs of the window that just ended, if it was timed.
+    fn end(&mut self, op: u32, t: u64) -> Option<EntryCosts> {
+        if let Some(at) = self.open.iter().rposition(|&(o, _)| o == op) {
+            let (_, t0) = self.open.remove(at);
+            let c = self.costs.entry(op).or_default();
+            c.count += 1;
+            c.cycles += t.saturating_sub(t0);
+        }
+        self.last = t;
+        if op != op::BARRIER {
+            return None;
+        }
+        // An entry whose end fell outside the window never closes: the op ends here.
+        self.open.clear();
+        let done = std::mem::take(&mut self.costs);
+        let timed = self.timing;
+        self.timing = true;
+        timed.then_some(done)
+    }
+}
+
 pub fn attribute_entries(events: &[TraceEvent], lo: u32) -> Vec<EntryCosts> {
     let stamps: Vec<(Event, u64)> = events.iter().filter_map(mover).collect();
     let start = stamps
         .iter()
         .rposition(|(e, _)| matches!(e, Event::List { begin: true, .. }))
         .unwrap_or(0);
-    let mut timing = matches!(
-        (lo, stamps.get(start)),
-        (0, Some((Event::List { begin: true, .. }, _)))
-    );
-    let mut last = stamps.get(start).map_or(0, |s| s.1);
-    let mut open: Vec<(u32, u64)> = Vec::new();
-    let mut costs = EntryCosts::new();
+    let mut window = EntryWindow::new(lo, stamps.get(start));
     let mut out = Vec::new();
     for &(event, t) in &stamps[start..] {
         match event {
             Event::Entry {
                 begin: true, op, ..
-            } => {
-                if open.is_empty() {
-                    costs.entry(op).or_default().gap += t.saturating_sub(last);
-                }
-                open.push((op, t));
-            }
+            } => window.begin(op, t),
             Event::Entry {
                 begin: false, op, ..
             } => {
-                if let Some(at) = open.iter().rposition(|&(o, _)| o == op) {
-                    let (_, t0) = open.remove(at);
-                    let c = costs.entry(op).or_default();
-                    c.count += 1;
-                    c.cycles += t.saturating_sub(t0);
-                }
-                last = t;
-                if op == op::BARRIER {
-                    // An entry whose end fell outside the window never closes: the op ends here.
-                    open.clear();
-                    let done = std::mem::take(&mut costs);
-                    if timing {
-                        out.push(done);
-                    }
-                    timing = true;
+                if let Some(done) = window.end(op, t) {
+                    out.push(done);
                 }
             }
             _ => {}
@@ -590,6 +614,42 @@ pub fn attribute_entries(events: &[TraceEvent], lo: u32) -> Vec<EntryCosts> {
 /// time)`. The mover stamps a barrier when its count of the trace's barriers so far lies in the
 /// window, counting an arrival as one and a wait as the barriers it stands for; this counts the
 /// same way to tell which stamp is which. `None` if the stamps and `seq` do not line up.
+/// The barrier currently open on one unit: when it arrived, the math role's
+/// totals since the previous barrier, and B's waits for its writer so far.
+struct BarrierSpan {
+    arrive: u64,
+    totals: [u64; 3],
+    writer: u64,
+}
+
+/// B's wait for its writer since the last barrier. A begin of a wait still
+/// open is the timestamper's repeat, or its end was lost: the later one wins.
+#[derive(Clone, Copy)]
+enum WriterWait {
+    Idle,
+    Open(u64),
+}
+
+impl WriterWait {
+    fn stamp(&mut self, begin: bool, t: u64) -> u64 {
+        match (*self, begin) {
+            (Self::Open(t0), false) => {
+                *self = Self::Idle;
+                t.saturating_sub(t0)
+            }
+            (Self::Idle, false) => 0,
+            (_, true) => {
+                *self = Self::Open(t);
+                0
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::Idle;
+    }
+}
+
 pub fn unit_times(
     events: &[TraceEvent],
     seq: &[UnitBarrier],
@@ -605,12 +665,11 @@ pub fn unit_times(
         return Some(Vec::new());
     };
     let mut pairs = Vec::new();
-    let mut open = None;
+    let mut open: Option<BarrierSpan> = None;
     // The math role's totals since the last barrier: the work before the next arrival.
     let mut totals = [0u64; 3];
-    // B's waits for its writer since the last barrier, and one still open. A begin of a wait
-    // still open is the timestamper's repeat, or its end was lost: the later one is kept.
-    let (mut writer, mut writing) = (0u64, None);
+    let mut writing = WriterWait::Idle;
+    let mut writer = 0u64;
     use tt_isa::dm::trace_mode as m;
     for &(event, t) in &stamps[start..] {
         match event {
@@ -619,23 +678,27 @@ pub fn unit_times(
                 op: op::BARRIER,
                 ..
             } => {
-                writing = None;
-                open = Some((t, std::mem::take(&mut totals), std::mem::take(&mut writer)))
+                writing.clear();
+                open = Some(BarrierSpan {
+                    arrive: t,
+                    totals: std::mem::take(&mut totals),
+                    writer: std::mem::take(&mut writer),
+                });
             }
             Event::Entry {
                 begin: false,
                 op: op::BARRIER,
                 ..
             } => {
-                let (arrive, totals, writer) = open.take()?;
+                let BarrierSpan {
+                    arrive,
+                    totals,
+                    writer,
+                } = open.take()?;
                 pairs.push((arrive, t, totals, writer));
             }
             Event::Entry { begin, op, arg } if op | arg << 8 == m::WRITER_WAIT => {
-                match (begin, writing.take()) {
-                    (true, _) => writing = Some(t),
-                    (false, Some(t0)) => writer += t.saturating_sub(t0),
-                    (false, None) => {}
-                }
+                writer += writing.stamp(begin, t);
             }
             Event::RolePush { what, amount } => totals[what as usize] += amount,
             _ => {}
