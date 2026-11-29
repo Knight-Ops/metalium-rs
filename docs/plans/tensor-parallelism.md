@@ -435,6 +435,15 @@ Ethernet coordinate), lower. The decomposition says which parts are real.
   unissued half until the list's deadline. `Mesh` now issues both cards before either syncs (`Session::defer_sync`,
   `finish_deferred`). Gate `an_exchange_between_unbatched_sessions_issues_both_halves_first` (batching off is the
   same sync, and ttsim refuses the profile mode; fails with the deferral removed). Silicon: rerun `--profile`.
+- [x] **Both cards' replays issued at once** (`2fa2a06`, standalone on `aef418b`'s queue mode): the data-parallel
+  lane's MNIST replay issue (0.435 ms at `f4aa420`) is each card's trace start, a few uncached writes a unit (~1.8 us,
+  120 units a card), card 0's then card 1's on one thread, so card 1 started ~0.22 ms late. `Mesh::replay` now runs
+  both cards' `Session::replay` at once (`Mesh::each_card`: card 1's on a second thread on silicon; card 0 then card 1
+  on ttsim, which is not reentrant), each sync deferred until both have issued. `Session` is `Send`. **Predicted:**
+  MNIST's replay issue 0.435 -> ~0.24 ms (one card's starts plus a thread), its step 2.58 -> ~2.1-2.2 ms; the
+  transformer (0.058) unchanged within noise. ttsim: `step291` 12 of 12 (`each_card_runs_on_both_cards_in_card_order`);
+  the concurrency is silicon's to show. The single-card lever under it is roadmap W0's "replay's start" (a firmware
+  change: one entry a card that starts every unit).
 - [x] (c) an E1 NoC #1 read's rate (`1795967599`): Tensix -> TX stage 1.835 us at 128 KiB (~71 GB/s), RX -> Tensix
   2.099 us (~62 GB/s); GDDR hop 1.65 / 2.26 us at 4 / 16 KiB (`1795967565`). A read is not the bound; the serial stages
   are.
