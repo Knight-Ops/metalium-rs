@@ -1113,6 +1113,74 @@ impl DramTensor {
         Ok(v)
     }
 
+    /// Columns `[first_col, first_col + cols)` of a one-tile-row tensor (at most 32 rows), all
+    /// rows, as a view of the same slots: a run of consecutive tiles from a first-tile offset, as
+    /// [`DramTensor::rows_view`] is for rows; nothing is copied. A tensor split along `N` over
+    /// several cards keeps each card's columns in its view of one whole-width tensor, which a
+    /// product writes (`Session::matmul_dram_into`) and an exchange fills
+    /// (`crate::mesh::Mesh::exchange_into`): the whole row is then there, with no join op
+    /// (`docs/plans/tensor-parallelism.md` T4).
+    ///
+    /// `first_col` must start a tile column and the view end at one or at this tensor's last
+    /// column; the tensor must be interleaved (a tensor laid by column names its tiles by its own
+    /// grid). Freeing the view frees nothing; the caller keeps this tensor alive meanwhile.
+    ///
+    /// **Padding.** The view's tiles are this tensor's, padding rows and all, and a view is made
+    /// to be written: this tensor's claim drops to [`Pad::Undefined`] (a later op that needs zero
+    /// padding repairs a copy), and the view starts with the claim this tensor had. Never the
+    /// reverse: nothing written through a view raises its parent's claim.
+    pub fn cols_view(&self, first_col: usize, cols: usize) -> Result<Self> {
+        let end = first_col + cols;
+        if self.rows > 32 || self.rows == 0 {
+            return Err(TensorError::Shape(format!(
+                "a column view of [{}, {}]: only a tensor of one tile row has its columns' \
+                 tiles consecutive",
+                self.rows, self.cols
+            )));
+        }
+        if first_col % 32 != 0
+            || (end % 32 != 0 && end != self.cols)
+            || end > self.cols
+            || cols == 0
+        {
+            return Err(TensorError::Shape(format!(
+                "columns {first_col}..{end} of {} are not whole tile columns",
+                self.cols
+            )));
+        }
+        if self.placement.by_column.is_some() {
+            return Err(TensorError::Shape(
+                "a column view of a tensor laid by column: its tiles are named by its own grid"
+                    .into(),
+            ));
+        }
+        let claim = self.pad();
+        let v = DramTensor {
+            rows: self.rows,
+            cols,
+            elem: self.elem,
+            placement: self
+                .placement
+                .borrowed_tiles(first_col / 32, cols.div_ceil(32)),
+            pad: std::cell::Cell::new(claim),
+        };
+        v.set_pad(claim);
+        self.set_pad(Pad::Undefined);
+        Ok(v)
+    }
+
+    /// This tensor's slots under a second name that owns none of them: freeing it frees nothing
+    /// (an op's result written into a tensor the caller holds).
+    pub(crate) fn alias(&self) -> Self {
+        DramTensor {
+            rows: self.rows,
+            cols: self.cols,
+            elem: self.elem,
+            placement: self.placement.borrowed_tiles(0, self.placement.tiles),
+            pad: self.pad.clone(),
+        }
+    }
+
     /// Tile `k`'s slot, in tile order (row-major over the grid).
     pub fn slot(&self, k: usize) -> DramRange {
         self.placement.slot(k)
@@ -2379,6 +2447,52 @@ pub(crate) fn matmul_dram_prefetching(
     tiles: &[(u8, u8)],
     deal: Option<&[u32]>,
 ) -> Result<(Work, Option<usize>)> {
+    matmul_dram_prefetching_into(
+        alloc,
+        a,
+        a_transposed,
+        b,
+        b_transposed,
+        route,
+        fidelity,
+        units,
+        allow_mop,
+        pipeline,
+        max_k_tiles,
+        reads,
+        prefetch,
+        spread,
+        busy,
+        tiles,
+        deal,
+        None,
+    )
+}
+
+/// [`matmul_dram_prefetching`] with its result written into `into` where given (a tensor the
+/// caller holds, or a column view of one, [`DramTensor::cols_view`]): `[m, n]` of the result's
+/// element. The work's `out` then names `into`'s slots and owns none of them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn matmul_dram_prefetching_into(
+    alloc: &mut DramAlloc,
+    a: &DramTensor,
+    a_transposed: bool,
+    b: &DramTensor,
+    b_transposed: bool,
+    route: SrcRoute,
+    fidelity: Fidelity,
+    units: usize,
+    allow_mop: bool,
+    pipeline: bool,
+    max_k_tiles: Option<std::num::NonZeroUsize>,
+    reads: Reads,
+    prefetch: &[usize],
+    spread: usize,
+    busy: &[Option<u64>],
+    tiles: &[(u8, u8)],
+    deal: Option<&[u32]>,
+    into: Option<&DramTensor>,
+) -> Result<(Work, Option<usize>)> {
     let edge = |packed: Option<TileFormat>| packed.map_or(Elem::F32, Elem::Packed);
     a.expect("a matmul", edge(route.packed_a()))?;
     b.expect("a matmul", edge(route.packed_b()))?;
@@ -2426,6 +2540,15 @@ pub(crate) fn matmul_dram_prefetching(
         )));
     }
     let k = ka;
+    if let Some(t) = into {
+        let elem = crate::tile_op::matmul::result_elem(reads.out);
+        if [t.rows, t.cols] != [m, n] || t.elem != elem {
+            return Err(TensorError::Shape(format!(
+                "a [{m}, {n}] {elem:?} product into a [{}, {}] {:?} tensor",
+                t.rows, t.cols, t.elem
+            )));
+        }
+    }
     let [mt, kt, nt] = [m.div_ceil(32), k.div_ceil(32), n.div_ceil(32)];
     let (staging, floor, [mc, kc, nc]) =
         chunk_plan([m, k, n], route, fidelity, units, pipeline, max_k_tiles)?;
@@ -2498,7 +2621,7 @@ pub(crate) fn matmul_dram_prefetching(
                 reads.out,
             )?;
             op.share = crate::tile_op::reuse::share(reuse, tiles);
-            let work = op.build(alloc, units, Overlap::Off)?;
+            let work = op.build_into(alloc, units, Overlap::Off, into)?;
             return Ok((work, None));
         }
     }
@@ -2530,7 +2653,12 @@ pub(crate) fn matmul_dram_prefetching(
     };
     let [mc, nc] = blocks([mt, nt], [mc, nc], units);
     let (ra, rb) = (a.tensor_ref(), b.tensor_ref());
-    let c = DramTensor::alloc_elem(alloc, m, n, crate::tile_op::matmul::result_elem(reads.out))?;
+    let c = match into {
+        Some(t) => t.alias(),
+        None => {
+            DramTensor::alloc_elem(alloc, m, n, crate::tile_op::matmul::result_elem(reads.out))?
+        }
+    };
     let rc = c.tensor_ref();
     let mut jobs = Vec::new();
     if reads.packed_a.is_some() && (m != 1 || a_transposed) {

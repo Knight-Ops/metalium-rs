@@ -687,3 +687,65 @@ fn each_card_runs_on_both_cards_in_card_order() {
         }
     });
 }
+
+/// T4 step 2: an `N`-split product gathered into one whole-width tensor a card, each card's
+/// half written into its column view (`Session::matmul_dram_into`) and the exchange sending that
+/// view into the same view on the other card (`Mesh::exchange_into` on views): no join op. Bit
+/// for bit the single card's product and the host's; a ragged split; the performance contract's
+/// operands (BF16 `A`, BFP8 `B`) on the packed-`A` path (one row, `K` 1,024). Silicon twin:
+/// `silicon_tp_gather`.
+#[test]
+fn an_n_split_product_gathered_into_views_needs_no_join() {
+    use tt_kernels::tensor::Elem;
+    use tt_tests::tp::{split_gathered_is_the_whole_product, Split};
+    with_mesh(|mesh| {
+        for sp in [
+            Split {
+                m: 32,
+                k: 256,
+                n: 128,
+                packed: false,
+                out: Elem::F32,
+            },
+            Split {
+                m: 1,
+                k: 1024,
+                n: 256,
+                packed: false,
+                out: Elem::F32,
+            },
+            Split {
+                m: 1,
+                k: 1024,
+                n: 160,
+                packed: true,
+                out: Elem::F32,
+            },
+        ] {
+            split_gathered_is_the_whole_product(mesh, sp);
+        }
+    });
+}
+
+/// T4 step 2, as a decode step has it: a chain of split products, each gathered into views and
+/// read whole as the next product's `A`, in a mesh trace replayed with new inputs: every row the
+/// single card's chain, bit for bit.
+#[test]
+fn a_traced_chain_of_gathers_into_views_replays() {
+    use tt_kernels::tensor::Elem;
+    use tt_tests::tp::{a_traced_chain_of_gathers_replays, Split};
+    with_mesh(|mesh| {
+        for packed in [false, true] {
+            a_traced_chain_of_gathers_replays(
+                mesh,
+                Split {
+                    m: 1,
+                    k: 1024,
+                    n: 1024,
+                    packed,
+                    out: Elem::F32,
+                },
+            );
+        }
+    });
+}

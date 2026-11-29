@@ -1,11 +1,10 @@
 # Tensor parallelism across two cards
 
 Status (2026-11-29): **T0-T3 built** (E1 queue mode and vectored transfers, `tt_kernels::mesh`), gated on ttsim and
-measured on silicon. **The E1 hangs are found and fixed:** E1 shared base firmware's NoC #0 (H1, confirmed on silicon);
-every E1 user is on NoC #1 since, 40 of 40 stress processes clean. Next: **Z0 of
-[zero-copy.md](../proposals/zero-copy.md)**, the exchange's ~33-us card-side overhead taken apart, then its Z1 (a slotted
-ring in E1). T4 on hold. Lane: branch `tp-mesh`. Roadmap W10. Tests of this lane are numbered `step290`-`step291` and `step297`-`step299` (the data-parallel lane holds `step293`-`step296`)
-(other lanes are below 290).
+measured on silicon; the mesh's exchange is queue mode at 3.1 / 7.7 us (4 / 64 KiB). **T4 started:** steps 1-2 (column
+views, products into them, exchanges on views) built and ttsim-gated, silicon twins pending; next, step 3 (placement in
+`burn-tt`). Lane: branch `tp-mesh`. Roadmap W10. Tests of this lane are numbered `step290`-`step291` and
+`step297`-`step299` (the data-parallel lane holds `step293`-`step296`) (other lanes are below 290), and `silicon_tp_*`.
 
 ## The goal (owner, 2026-11-29, reframed)
 
@@ -229,11 +228,51 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
   into persistent tensors, lists loaded once a trace, both cards issued at once, `Mesh::each_card` for per-card host
   work; gates `step291_mesh_gather`, 12 of 12). The ring (`tt_isa::eth::mover::ring`) is not needed for decode.
 - **Order of work, each gated before the next:**
-  1. Column views in `tt-kernels`: `DramTensor::cols_view(c0, cols)` on a one-tile-row tensor (a run of tile slots
+  1. [x] Column views in `tt-kernels`: `DramTensor::cols_view(c0, cols)` on a one-tile-row tensor (a run of tile slots
      with a first-tile offset, as `rows_view`); a split product writing its `N` half into the view of a whole-width
      tensor (ttsim gate, bit for bit against the whole product; padding claims of the parent untouched, AGENTS.md).
-  2. `Mesh::exchange_into` on views (the halves' slots into the same view on the other card), ttsim gate in
-     `step291` (an `N`-split product gathered into one whole-width tensor, no join op).
+     **Built 2026-11-29:** `DramTensor::cols_view` (interleaved, at most 32 rows; a parent laid by column, more
+     rows, columns off a tile or past the end refused by name); `Session::matmul_dram_into` (the product's own jobs
+     with its result's `TensorRef` the view's: `tensor::matmul_dram_prefetching_into`, `TileOp::build_into`; no
+     packed twin of the result; any twin of the view's allocation dropped, `drop_twin` now matching the allocation).
+     **Padding:** making a view drops the parent's claim to `Undefined` (the view may be written; a consumer needing
+     zeros repairs a copy) and the view starts with the parent's; nothing written through a view raises the
+     parent's. Gate `step299_column_views` (ttsim 4 of 4; runs on silicon as is): two `N` halves into views are the
+     whole product bit for bit (fractions; `K` 256 and 1,024; one row on the packed-`A` path; BF16 `A` with BFP8 `B`;
+     a ragged last column) and the host's exact product (integers), the other half's sentinel untouched after the
+     first; products into views in a trace replay as fresh runs with a consumer of the whole row; the padding claims
+     and refusals. Negative control: a view one tile column early is caught. Mutation (every view at column 0) fails
+     three of four.
+  2. [x] `Mesh::exchange_into` on views (the halves' slots into the same view on the other card), ttsim gate in
+     `step291` (an `N`-split product gathered into one whole-width tensor, no join op). **Built 2026-11-29:** no
+     mesh change was needed for the slots (`slot_ranges` names a view's tiles through `DramTensor::tile`); the
+     exchange now drops any twin of a destination's allocation and notes it written in a capture. Gates (bodies in
+     `tt_tests::tp`, shared with silicon): `step291::an_n_split_product_gathered_into_views_needs_no_join` (eager:
+     `[32, 256] @ [256, 128]`, a decode row `[1, 1024] @ [1024, 256]`, a ragged `n` = 160 with BF16 `A` and BFP8
+     `B`; bit for bit against card 0's whole product and the host's; a consumer of the whole row enqueued with no
+     host wait) and `a_traced_chain_of_gathers_into_views_replays` (three split products in a mesh trace, each
+     gathered and read whole as the next one's `A`, replayed with new inputs: every row card 0's chain, bit for bit;
+     F32 and BFP8 `B`). step291 14 of 14; the column-view mutation fails both. Silicon twin `silicon_tp_gather`
+     (cards 0 and 1, every tile): `o`-sized `[1, 2048] @ [2048, 2048]`, `[1, 2048] @ [2048, 8192]` and `[32, 512] @
+     [512, 320]`, each with F32 operands, BF16 `A` + BFP8 `B`, and BF16 `A` + BFP8 `B` + **BF16 result** (the
+     performance contract; ttsim cannot pack BF16); the traced chain at `[1, 2048]`, F32 and the performance contract.
+     **Silicon pending.**
+  - **A rule for step 3, found building step 2: an exchange's tensors outlive the next exchange.** A card passes
+    exchange `i` once the other card's half has arrived, not once its own send has been read, and the other card
+    sends exchange `i + 1` once it passed `i`, possibly while this card's consumers of exchange `i`'s destination
+    still run. So exchange `i`'s sent and received tensors may be freed (or their slots reused) only after exchange
+    `i + 1` is enqueued on both cards; a destination is never the next exchange's. Inside a capture the pool reuses
+    freed slots, so the engine holds each gather's tensors one exchange longer (or keeps persistent, alternating
+    destinations a gather site), and the trace's last gather's tensors to the next step's first. And a replay must
+    not start on one card while the other still runs the last one's tail unless no slot of that tail is a
+    destination of the first exchange (the decode loop reads its token each step, which syncs both).
+  - **Fused weights split by segment, not by halves of the whole:** `qkv` (`[q | k | v]`) and `gate|up` split in
+    halves give card 0 all of `q` and card 1 all of `v`; card `c` must hold `[q_c | k_c | v_c]` (its heads of each)
+    and `[gate_c | up_c]`. The loader's call names the fused segments' widths (`place_split(param, dim,
+    &segments)`, model-generic: a `Linear` of several outputs), and a narrow of segment `s` maps to the card's local
+    columns.
+  - **The performance contract's activations are BF16 (`Bf16Tensor` in `burn-tt`):** the view and the product into
+    it work on `Elem::BF16` `DramTensor`s (`DramTensor::from_bf16`); the engine needs the same through its BF16 store.
   3. Placement in `burn-tt` (`topology.rs`, beside `Topology::Cards`): a tensor's handle names per-card buffers and
      a placement (one card / replicated / `Split { dim, parts }`); a model-generic loader call
      (`burn_tt::place_split(param, dim)`); a tensor-parallel engine over `Mesh` routing by placement (product with
@@ -274,7 +313,7 @@ Design (2026-11-29, not built; after F2's silicon numbers):
 - **Traces.** The decode step captured as a mesh trace (`Mesh::begin_trace`); its 97 exchanges' pieces must fit one
   loaded list (1,024 pieces: ~8 a row half today).
 - [ ] Tensor placement in `burn-tt` (`topology.rs`): one card, replicated, split along a dimension.
-- [ ] Column views of one-tile-row tensors; products writing into them.
+- [x] Column views of one-tile-row tensors; products writing into them (step 1 above; silicon pending).
 - [ ] The decode step split: products by `N`, attention by head (each card its heads' KV cache), small ops replicated,
   the head by vocabulary half with the logits gathered.
 - [ ] Packed BF16/BFP over the mesh (widened to F32 in `Topology::Cards` today; `Mesh::exchange` copies slots of any

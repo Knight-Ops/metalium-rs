@@ -409,6 +409,9 @@ impl<T: Transport> Mesh<T> {
             }
             lists[1 - r] = transfers(t, o, self.cards[r].words);
         }
+        for (r, o) in into.iter().enumerate() {
+            self.cards[r].session.drop_twin(o).map_err(on(r))?;
+        }
         self.run_exchange(&lists)?;
         for r in 0..2 {
             into[r].set_pad(sent[1 - r].pad());
@@ -485,6 +488,11 @@ impl<T: Transport> Mesh<T> {
             let pairs: Vec<(&DramTensor, &DramTensor)> =
                 ts.iter().copied().zip(os.iter().copied()).collect();
             lists[1 - r] = transfers_many(&pairs, self.cards[r].words);
+        }
+        for (r, os) in into.iter().enumerate() {
+            for o in *os {
+                self.cards[r].session.drop_twin(o).map_err(on(r))?;
+            }
         }
         self.run_exchange(&lists)?;
         for r in 0..2 {

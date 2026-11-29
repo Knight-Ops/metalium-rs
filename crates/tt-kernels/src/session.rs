@@ -9392,6 +9392,67 @@ impl<T: Transport> Session<T> {
         budget: u64,
         out_elem: tensor::Elem,
     ) -> Result<DramTensor, TensorError> {
+        self.matmul_dram_inner(
+            a,
+            a_transposed,
+            b,
+            b_transposed,
+            route,
+            fidelity,
+            budget,
+            out_elem,
+            None,
+        )
+    }
+
+    /// [`Session::matmul_dram_as`] with the result written into `into`, a tensor the caller
+    /// holds or a column view of one ([`DramTensor::cols_view`]), of the result's shape, its
+    /// element the result's (F32 or BF16): a product split along `N` over cards writes its
+    /// columns into its view of the whole-width tensor, which an exchange then completes
+    /// (`docs/plans/tensor-parallelism.md` T4). The same jobs as a product into a new tensor,
+    /// so the same bits; no packed twin of the result is made (a twin names a whole tensor), and
+    /// any twin of `into`'s allocation is dropped. `into`'s padding claim is the product's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_dram_into(
+        &mut self,
+        a: &DramTensor,
+        a_transposed: bool,
+        b: &DramTensor,
+        b_transposed: bool,
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+        into: &DramTensor,
+    ) -> Result<(), TensorError> {
+        self.drop_twin(into)?;
+        let out = self.matmul_dram_inner(
+            a,
+            a_transposed,
+            b,
+            b_transposed,
+            route,
+            fidelity,
+            budget,
+            into.elem,
+            Some(into),
+        )?;
+        into.set_pad(out.pad());
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_dram_inner(
+        &mut self,
+        a: &DramTensor,
+        a_transposed: bool,
+        b: &DramTensor,
+        b_transposed: bool,
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+        out_elem: tensor::Elem,
+        into: Option<&DramTensor>,
+    ) -> Result<DramTensor, TensorError> {
         use tensor::OpPadding;
         use tt_isa::format::TileFormat;
         let out = match out_elem {
@@ -9449,7 +9510,7 @@ impl<T: Transport> Session<T> {
         // transpose and physically packed BF16 remain raw-copy operations.
         if b_transposed && [b.rows, b.cols] == [16, 16] && route == SrcRoute::Tf32FromFp32 {
             let prepared = self.transpose_src_block(b, route)?;
-            let result = self.matmul_dram_as(
+            let result = self.matmul_dram_inner(
                 a,
                 a_transposed,
                 &prepared,
@@ -9458,6 +9519,7 @@ impl<T: Transport> Session<T> {
                 fidelity,
                 budget,
                 out_elem,
+                into,
             );
             let _ = self.free(prepared);
             return result;
@@ -9696,7 +9758,7 @@ impl<T: Transport> Session<T> {
         // A one-row output over a long `n` also writes its row packed, as an element-wise op's
         // does ([`Session::set_packed_twins`]): the norm after a residual sum reads it.
         let n = if b_transposed { b.rows } else { b.cols };
-        let out_twin = if m == 1 && n % 32 == 0 {
+        let out_twin = if m == 1 && n % 32 == 0 && into.is_none() {
             self.new_twin(1, n, crate::tile_op::matmul::result_elem(out))?
         } else {
             None
@@ -9709,7 +9771,7 @@ impl<T: Transport> Session<T> {
         let out = self
             .dram_state()
             .and_then(|d| {
-                tensor::matmul_dram_prefetching(
+                tensor::matmul_dram_prefetching_into(
                     &mut d.alloc,
                     ca.as_ref().unwrap_or(a),
                     a_transposed,
@@ -9738,6 +9800,7 @@ impl<T: Transport> Session<T> {
                     &busy,
                     &tiles,
                     deal.as_deref(),
+                    into,
                 )
             })
             .and_then(|(mut work, dealt)| {
@@ -10611,9 +10674,12 @@ impl<T: Transport> Session<T> {
 
     /// `t` is about to be written in place: its twin no longer holds its row, and a capture
     /// reads it ahead of no product ([`trace::Capture::written`]).
-    fn drop_twin(&mut self, t: &DramTensor) -> Result<(), TensorError> {
+    pub(crate) fn drop_twin(&mut self, t: &DramTensor) -> Result<(), TensorError> {
         self.note_written(t);
-        if let Some(i) = self.twins.iter().position(|(p, _)| *p == t.placement) {
+        // A write through a view ([`DramTensor::cols_view`]) changes its parent's row too.
+        while let Some(i) = self.twins.iter().position(|(p, _)| {
+            *p == t.placement || (p.same_allocation(&t.placement) && p.same_serial(&t.placement))
+        }) {
             let (_, twin) = self.twins.swap_remove(i);
             self.free(twin)?;
         }
