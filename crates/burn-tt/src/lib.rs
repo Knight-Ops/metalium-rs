@@ -46,6 +46,7 @@ pub mod profile;
 mod random;
 mod registry;
 mod report;
+pub mod resident;
 mod server;
 pub mod storage;
 mod tensor;

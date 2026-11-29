@@ -451,6 +451,8 @@ pub const SMOKE: &[&str] = &[
     "step295_dp_traced::",
     // ... and over the cards' Ethernet, one trace a card (`burn_tt::mesh_pair`).
     "step296_dp_ethernet::",
+    // A batch selected on the card from a resident dataset (`burn_tt::resident`).
+    "step300_resident_batch::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",
     "step174_trace_footprint::",
