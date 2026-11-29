@@ -439,13 +439,17 @@ impl Mover {
     }
 
     /// Load `list` into the sending end of `dir` and turn queue mode on
-    /// ([`mover::queue`]): transfer `n` (from 1) is entry `(n - 1) % len`, sent
-    /// once `doorbell` reaches `n` and every earlier send is acknowledged.
-    /// `limit`, when nonzero, is the last transfer to send.
+    /// ([`mover::queue`]): the next transfer this end sends is the list's
+    /// first entry, and transfer `n` goes once `doorbell` reaches `n` and every
+    /// earlier send is acknowledged. `limit`, when nonzero, is the last
+    /// transfer to send. Returns [`mover::queue::ISSUED`], the count the
+    /// list starts after: its first entry goes once the doorbell passes it.
     ///
-    /// Once a start of the mover, before any send in that direction; every
-    /// entry is checked here, so the mover is never handed one it would
-    /// refuse. Nothing moves until the doorbell rings.
+    /// Never after a host-posted send in that direction. A list may be
+    /// reloaded only while the end is idle -- its doorbell, old and new, not
+    /// ahead of what it has sent -- so nothing pending is dropped or sent from
+    /// the wrong list. Every entry is checked here, so the mover is never
+    /// handed one it would refuse. Nothing moves until the doorbell rings.
     pub fn load_queue<T: Transport>(
         &mut self,
         d: &mut Device<T>,
@@ -454,11 +458,11 @@ impl Mover {
         doorbell: Doorbell,
         list: &[Transfer],
         limit: u32,
-    ) -> Result<()> {
+    ) -> Result<u32> {
         let (tile, i) = self.end(dir);
-        if self.queued[i] || self.seq[i] != 0 {
+        if self.seq[i] != 0 {
             return Err(LinkError::Invalid(
-                "a queue is loaded once a start, before any send in its direction",
+                "a queue never follows a host-posted send in its direction",
             ));
         }
         if list.is_empty() || list.len() > mover::queue::MAX as usize {
@@ -491,22 +495,60 @@ impl Mover {
             }
         };
         let c = tile.coord();
+        let issued = d.read32(w, c, mover::queue::ISSUED)?;
+        let ahead = |v: u32| (v.wrapping_sub(issued) as i32) > 0;
+        if self.queued[i] {
+            let old = self.doorbell_value(d, w, c)?;
+            if ahead(old) {
+                return Err(LinkError::Invalid(
+                    "the queue still has transfers to send: reload only when idle",
+                ));
+            }
+            d.write32(w, c, mover::queue::LEN, 0)?;
+            let _ = d.read32(w, c, mover::queue::LEN)?;
+        }
+        if let Doorbell::Tensix(at, addr) = doorbell {
+            if ahead(d.read32(w, at, u64::from(addr))?) {
+                return Err(LinkError::Invalid(
+                    "the new doorbell is already past what this end has sent",
+                ));
+            }
+        }
         d.eth_write_fenced(w, tile, mover::queue::LIST, &bytes)?;
         for (addr, v) in [
             (mover::queue::DOORBELL_X, bx),
             (mover::queue::DOORBELL_Y, by),
             (mover::queue::DOORBELL_ADDR, baddr),
             (mover::queue::LIMIT, limit),
-            (mover::queue::READY, 0),
+            (mover::queue::READY, issued),
+            (mover::queue::BASE, issued),
         ] {
             d.write32(w, c, addr, v)?;
         }
         // Posted: every word above must have landed before E1 sees `LEN`.
-        let _ = d.read32(w, c, mover::queue::READY)?;
+        let _ = d.read32(w, c, mover::queue::BASE)?;
         d.write32(w, c, mover::queue::LEN, list.len() as u32)?;
         let _ = d.read32(w, c, mover::queue::LEN)?;
         self.queued[i] = true;
-        Ok(())
+        Ok(issued)
+    }
+
+    /// The doorbell an end's queue is configured with, read now.
+    fn doorbell_value<T: Transport>(
+        &self,
+        d: &mut Device<T>,
+        w: &Window,
+        c: NocCoord<Noc0>,
+    ) -> Result<u32> {
+        let x = d.read32(w, c, mover::queue::DOORBELL_X)?;
+        if x == mover::NO_TILE {
+            return Ok(d.read32(w, c, mover::queue::READY)?);
+        }
+        let y = d.read32(w, c, mover::queue::DOORBELL_Y)?;
+        let addr = d.read32(w, c, mover::queue::DOORBELL_ADDR)?;
+        let at = NocCoord::<Noc0>::new(x as u8, y as u8)
+            .ok_or(LinkError::Invalid("the configured doorbell's coordinate"))?;
+        Ok(d.read32(w, at, u64::from(addr))?)
     }
 
     /// Set the sending end's local doorbell ([`Doorbell::Ready`]) to `count`:

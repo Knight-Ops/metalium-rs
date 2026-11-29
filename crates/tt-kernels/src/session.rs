@@ -2515,10 +2515,15 @@ fn linked_groups(
     units: usize,
 ) -> Result<Option<Vec<Vec<Option<Vec<Step>>>>>, TensorError> {
     use tt_isa::dm::{op, CREDITS, CREDITS_END, LIST_MAX};
+    // The mesh's arrival word (`crate::mesh::ARRIVED`) is waited on by one unit's op alone,
+    // filled from another card: not a link between this op's units.
+    let mesh = tt_isa::dm::credit_word(crate::mesh::ARRIVED);
     let linked = jobs.iter().flatten().any(|step| match step {
-        Step::List { entries, .. } => entries
-            .iter()
-            .any(|e| e[0] == op::WAIT_CREDIT && (CREDITS..CREDITS_END).contains(&(e[1] as u64))),
+        Step::List { entries, .. } => entries.iter().any(|e| {
+            e[0] == op::WAIT_CREDIT
+                && e[1] != mesh
+                && (CREDITS..CREDITS_END).contains(&(e[1] as u64))
+        }),
         _ => false,
     });
     if !linked {
@@ -10285,6 +10290,14 @@ impl<T: Transport> Session<T> {
         // units as the spread gives that many jobs' work.
         let units = self.spread_for(jobs.len());
         self.submit_jobs_on(jobs, units, budget)
+    }
+
+    /// Jobs for unit 0 alone: `crate::mesh`'s ring-and-wait op.
+    pub(crate) fn submit_jobs_on_first(
+        &mut self,
+        jobs: Vec<tensor::Job>,
+    ) -> Result<(), TensorError> {
+        self.submit_jobs_on(jobs, 1, RESET_BUDGET)
     }
 
     /// [`Session::submit_jobs`] for jobs built for `units` units.

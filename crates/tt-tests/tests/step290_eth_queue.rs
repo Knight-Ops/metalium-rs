@@ -445,16 +445,83 @@ fn what_the_host_refuses_before_a_list_is_loaded() {
             a.read32(wa, link(0).a.coord(), mover::queue::LEN).unwrap(),
             0
         );
-        // Loaded once; then neither a second load nor a host-posted send.
-        m.load_queue(a, wa, Dir::AToB, Doorbell::Ready, &[ok], 0)
+        // Loaded; a host-posted send no longer mixes with it.
+        m.load_queue(a, wa, Dir::AToB, Doorbell::Ready, &[ok], 1)
+            .unwrap();
+        assert!(matches!(
+            m.post(a, wa, Dir::AToB, Source::Staged, Dest::Landed, 256),
+            Err(LinkError::Invalid(_))
+        ));
+        // A reload with transfers still to send is refused: rung to 3, held
+        // at 1 by the limit.
+        m.ring(a, wa, Dir::AToB, 3).unwrap();
+        m.wait_word(a, wa, link(0).a, link(0).a.coord(), mover::queue::ISSUED, 1)
             .unwrap();
         assert!(matches!(
             m.load_queue(a, wa, Dir::AToB, Doorbell::Ready, &[ok], 0),
             Err(LinkError::Invalid(_))
         ));
+        // ... and so is one whose new doorbell is already ahead.
+        let mut m2 = Mover::start(a, wa, b, wb, link(1), tt_firmware_images::ETH_E1).unwrap();
+        let bell = tensix(4, 5);
+        a.write_fenced(wa, bell, u64::from(CREDIT), &5u32.to_le_bytes())
+            .unwrap();
         assert!(matches!(
-            m.post(a, wa, Dir::AToB, Source::Staged, Dest::Landed, 256),
+            m2.load_queue(a, wa, Dir::AToB, Doorbell::Tensix(bell, CREDIT), &[ok], 0),
             Err(LinkError::Invalid(_))
         ));
+    });
+}
+
+/// A list reloaded while its end is idle starts at its own first entry, and
+/// the doorbell's count runs on across the reload.
+#[test]
+fn a_reloaded_list_starts_at_its_first_entry_and_the_count_runs_on() {
+    in_two_chips(|a, wa, b, wb| {
+        let (src, dst, sink) = (tensix(3, 4), tensix(6, 7), tensix(2, 3));
+        const LEN: usize = 1024;
+        let data: Vec<Vec<u8>> = (0..4).map(|i| pattern(LEN, 0x40 + i as u8)).collect();
+        for (i, d) in data.iter().enumerate() {
+            a.write_fenced(wa, src, 0x8_0000 + (i * LEN) as u64, d)
+                .unwrap();
+        }
+        b.write_fenced(wb, dst, 0x9_0000, &vec![0xEE; 4 * LEN])
+            .unwrap();
+        b.write_fenced(wb, sink, u64::from(CREDIT), &[0; 16])
+            .unwrap();
+        let entry = |i: usize| Transfer {
+            src: Source::Tensix(src, 0x8_0000 + (i * LEN) as u32),
+            dst: Dest::Tensix(dst, 0x9_0000 + (i * LEN) as u32),
+            len: LEN as u32,
+            signal: Signal::Tensix(sink, CREDIT),
+        };
+        let mut m = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
+        // Three transfers from a list of entries 0 and 1 (0, 1, 0)...
+        assert_eq!(
+            m.load_queue(a, wa, Dir::AToB, Doorbell::Ready, &[entry(0), entry(1)], 0)
+                .unwrap(),
+            0
+        );
+        m.ring(a, wa, Dir::AToB, 3).unwrap();
+        m.wait_word(b, wb, link(0).b, sink, u64::from(CREDIT), 3)
+            .unwrap();
+        // ... then a list of entries 2 and 3: transfer 4 is entry 2, not 3.
+        assert_eq!(
+            m.load_queue(a, wa, Dir::AToB, Doorbell::Ready, &[entry(2), entry(3)], 0)
+                .unwrap(),
+            3
+        );
+        m.ring(a, wa, Dir::AToB, 4).unwrap();
+        m.wait_word(b, wb, link(0).b, sink, u64::from(CREDIT), 4)
+            .unwrap();
+        a.tick(300_000);
+        assert_eq!(read(b, wb, dst, 0x9_0000 + 2 * LEN as u64, LEN), data[2]);
+        assert!(read(b, wb, dst, 0x9_0000 + 3 * LEN as u64, LEN)
+            .iter()
+            .all(|&v| v == 0xEE));
+        m.ring(a, wa, Dir::AToB, 5).unwrap();
+        m.wait_word(b, wb, link(0).b, sink, u64::from(CREDIT), 5)
+            .unwrap();
+        assert_eq!(read(b, wb, dst, 0x9_0000 + 3 * LEN as u64, LEN), data[3]);
     });
 }

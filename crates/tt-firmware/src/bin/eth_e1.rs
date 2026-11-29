@@ -328,7 +328,7 @@ pub extern "Rust" fn firmware_main() -> ! {
                 && (doorbell(me).wrapping_sub(n) as i32) >= 0
             {
                 let seq = rd(mover::SENT).wrapping_add(1).max(1);
-                send(me, seq, &entry(issued % len));
+                send(me, seq, &entry(issued.wrapping_sub(rd(queue::BASE)) % len));
                 wr(queue::ISSUED, n);
                 publish();
             }

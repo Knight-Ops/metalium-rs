@@ -508,8 +508,9 @@ pub mod mover {
     /// Queue mode: transfers the *device* starts, with no host write per
     /// transfer (`docs/plans/tensor-parallelism.md`, T1).
     ///
-    /// The host loads a list of transfers into [`queue::LIST`] once and sets
-    /// [`queue::LEN`]. Transfer `n` (counting from 1, entry `(n - 1) % LEN`)
+    /// The host loads a list of transfers into [`queue::LIST`] and sets
+    /// [`queue::LEN`]. Transfer `n` (counting from 1, entry
+    /// `(n - 1 - BASE) % LEN`)
     /// is sent once the **doorbell** has reached `n`, compared modulo 2^32 as
     /// a barrier's counter, and once every earlier send this E1 made has been
     /// acknowledged (the partner has one landing buffer). The doorbell is
@@ -546,12 +547,16 @@ pub mod mover {
         pub const LIMIT: u64 = M + 0x218;
         /// Signals this E1 has made as a receiver (written by E1).
         pub const SIGNALLED: u64 = M + 0x21C;
+        /// [`ISSUED`] when the list was loaded: transfer `n` is entry
+        /// `(n - 1 - BASE) % LEN`, so a list reloaded while the queue is idle
+        /// starts at its first entry and the doorbell's count runs on.
+        pub const BASE: u64 = M + 0x224;
         /// Where an atomic increment's old value lands (a 16-byte unit).
-        pub const ATOMIC_RETURN: u64 = M + 0x220;
+        pub const ATOMIC_RETURN: u64 = M + 0x230;
         /// Where a remote doorbell's 16-byte unit lands when read.
-        pub const POLL: u64 = M + 0x230;
+        pub const POLL: u64 = M + 0x240;
         /// The end of the words the host zeroes at start.
-        pub const END: u64 = M + 0x240;
+        pub const END: u64 = M + 0x250;
 
         /// The list: [`MAX`] entries of [`ENTRY_BYTES`], after the trace ring.
         pub const LIST: u64 = 0x6_4000;

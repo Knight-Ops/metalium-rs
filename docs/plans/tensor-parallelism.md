@@ -1,6 +1,7 @@
 # Tensor parallelism across two cards
 
-Status: **T0 (this plan) written 2026-11-29; T1 built and gated on ttsim, its silicon bench waiting for card time.** Lane: branch `tp-mesh`. Roadmap W10.
+Status (2026-11-29): **T0 written; T1 built and gated on ttsim, its silicon bench (F2, the go/no-go) waiting for card
+time; T2 and T3's eager and traced exchange built and gated on ttsim (`tt_kernels::mesh`).** T4 not started. Lane: branch `tp-mesh`. Roadmap W10.
 Tests of this lane are numbered `step290`-`step299` (other lanes are below 290).
 
 Two cabled p150a cards. Targets, in order (owner, 2026-11-29):
@@ -106,14 +107,19 @@ experts on each card. Foundation work is not wasted if the latency use dies.
 - **No host in the loop**, no new Tensix mover op: the producer's `CREDIT` and the consumer's `WAIT_CREDIT` already
   exist and can be recorded in a trace.
 
-What the data-parallel lane gets (`tt_kernels::link`): a `Queue` over one link direction, built from
-`Transfer { src, dst, len, signal }` entries (sources and destinations named as `Source`/`Dest`: a GDDR `DramRange` or
-a Tensix L1 address), started with `Mover::start_queue`, rung by the host (`Queue::ring`) or by a device credit, and
-waited on by the host (`Queue::wait_arrived`) or by a device `WAIT_CREDIT`. An all-gather between two per-card
-sessions is two queues (one a link direction, two links between the cards) whose entries copy each card's half into
-the other's slot of the same tensor. An all-reduce in the data-parallel lane's fixed order is built from the same
-transfers plus each card's own add; that order is the DP lane's to define (its contract is not bit for bit with one
-card).
+What the data-parallel lane gets, two layers (both built, ttsim-gated; silicon unrun):
+
+- **`tt_kernels::mesh::Mesh`** (the one to use): `Mesh::new([session0, session1], [link0, link1], ETH_E1)` over two
+  per-card sessions with GDDR enabled; `Mesh::card(i)` is card `i`'s `Session`. `Mesh::exchange([&t0, &t1])` copies
+  each card's `DramTensor` into a new tensor of its shape on the other card and returns `[on card 0, on card 1]`,
+  asynchronously, ordered on each card after the ops before it and before the ops after it, with no host round trip
+  per transfer; bit for bit (a copy). A one-way transfer is an exchange with one side's list empty (not yet exposed:
+  say if you need it). `Mesh::settle` before freeing a sent tensor; `Mesh::begin_trace` / `end_trace` / `replay` /
+  `release` for traces of ops and exchanges. An all-reduce in the data-parallel lane's fixed order is an exchange
+  followed by each card's own add of the two halves in that order (both cards then hold the same sum, the same bits).
+- **`tt_kernels::link`'s queue mode**, underneath: `Mover::load_queue(dev, window, dir, Doorbell, &[Transfer], limit)`
+  with `Transfer { src: Source, dst: Dest, len, signal: Signal }` (sources and destinations a GDDR `DramRange` or a
+  Tensix L1 address), `Mover::ring`, `set_queue_limit`, `queue_issued`, `wait_word`.
 
 ## Phases
 
@@ -134,22 +140,31 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
   every timed run. **Records:** scoreboard row, performance-log entry. **Decides kill criterion 1.**
 
 ### T2. Per-card sessions on every tile
-- [ ] `Fabric` opens each card's session on every surviving tile (`TileChoice::All`), keeping the relay tile out of
-  the session's units (`Fabric` today: one compute tile a chip, `TileChoice::Exactly`).
+- [x] `tt_kernels::mesh::Mesh`: two sessions, each opened by the caller on the tiles it chooses (`TileChoice::All` for
+  a model; `Session::open_card` keeps the driver's cleanup), joined by a link each way. The old `Fabric` (one tile a
+  chip, chip 0 doing everything else) stays for `Topology::Cards` until T4 replaces it.
 - [ ] `tt_tests::burn_device::with_mesh_device` opens the cards the run selected (`--device`), not `0..chips`.
-- [ ] Gate: `step291_mesh_sessions` (ttsim dual chip): both sessions on their grids, a product on each card bit for bit
-  with one card's.
+- [x] Gate: `step291_mesh_gather` (below) runs both sessions on 4 tiles each on ttsim's dual-chip build.
 
 ### T3. A gather between per-card sessions, in a trace
-- [ ] `Fabric::all_gather` (eager): each card's half of a tensor into the other's slot of the same tensor, by queue
-  transfers rung by the host; then by a `CREDIT` entry after the producer's barrier and a `WAIT_CREDIT` before the
-  consumer's.
+- [x] `Mesh::exchange`: each card's tensor into a new tensor on the other card, device-driven and asynchronous. Each
+  sender's queue is (re)loaded with the tile slots (coalesced where adjacent) once it is idle (`queue::BASE`); each
+  card enqueues one op on unit 0: `CREDIT` its doorbell by its sends, `WAIT_CREDIT` its arrival word for the other's,
+  `CREDIT` the word back down. The words are credit words 6 and 7 of unit 0 (`mesh::BELL`, `mesh::ARRIVED`), above
+  `tile_op::reuse`'s; the session's linked-op check skips `ARRIVED`. A sent tensor may be freed after `Mesh::settle`.
+- [x] Mesh traces with the exchanges inside each card's trace: `Mesh::begin_trace` / `end_trace` / `replay`; a replay
+  reloads each sender's list with the capture's transfers, in order. No `Step::Transfer` returns to the host.
+- [x] Gate: `step291_mesh_gather` (ttsim dual chip, 4 of 4, 2026-11-29): an `N`-split product exchanged is bit for bit
+  the single card's (fractions, `K` = 256) and the host's exact product (integers); an op after the exchange reads the
+  received half with no host wait between; a trace of products, exchange and consumer replays three new inputs as
+  fresh runs; **negative control:** card 1's receiving E1 parked, card 1's sync is reported failed (the wait cancelled
+  at the deadline), not hung. A mutation dropping one transfer an exchange fails all three positive tests.
 - [ ] The row form: a decode row's halves sent as their face rows, not whole 32-row tiles (2 KiB, not 64 KiB, a
   `[1, 1024]` BF16 half).
-- [ ] Mesh traces with the gathers inside each card's trace (no `Step::Transfer` returning to the host).
-- [ ] Gate: `step292_mesh_gather` (ttsim dual chip): an `N`-split product, its gather and a replicated op, eager and
-  traced, bit for bit with one card's; **negative control:** a gather whose doorbell is withheld leaves the consumer's
-  wait unsatisfied (cancelled by the abort word, reported, never hung).
+- [ ] Each transfer waits for the previous one's acknowledgement (one landing buffer): a tensor of many uncoalesced
+  tiles pays a round trip a tile. Two landing halves, or tensors laid so a half is one range, before T4's timing.
+- [ ] The E1 reads its doorbell over the NoC (one read a loop pass while a queue is loaded): measure against a mover
+  `CREDIT` into E1's own L1 (a coordinate check in the B/NC images) in F2's third bench.
 
 ### T4. The 1.7B's decode split
 - [ ] Tensor placement in `burn-tt` (`topology.rs`): one card, replicated, split along a dimension.

@@ -1,0 +1,309 @@
+//! T2 and T3 of `docs/plans/tensor-parallelism.md`, dual-chip simulator: a
+//! session on each card ([`tt_kernels::mesh::Mesh`]) and the exchange that
+//! joins an `N`-split product, driven by the cards (a `CREDIT` rings the
+//! sending E1, the receiving E1 signals a credit word a `WAIT_CREDIT` waits
+//! on), eager and traced.
+//!
+//! The claims:
+//! * a product split along `N` over the two cards, each half exchanged, is bit
+//!   for bit the single card's product (fractions, `K` = 256: any change of
+//!   accumulation order would show), and equals the exact product on
+//!   integers (an oracle independent of the device);
+//! * an op after the exchange on each card reads the received half: it is
+//!   ordered after the data by the exchange's op alone (no host sync between);
+//! * a trace of products, exchange and consumer replays with new inputs equal
+//!   to fresh eager runs, the replay reloading each sender's list;
+//! * negative control: with the receiving card's E1 parked, the waiting card's
+//!   sync is reported failed, not hung, and nothing arrives.
+
+#![cfg(not(feature = "silicon"))]
+// `c` names a card: it indexes the mesh and each card's tensors alike.
+#![allow(clippy::needless_range_loop)]
+
+use tt_device::Device;
+use tt_isa::eth::Ethernet;
+use tt_kernels::link::Link;
+use tt_kernels::matmul::{Fidelity, SrcRoute};
+use tt_kernels::mesh::Mesh;
+use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::tensor::DramTensor;
+use tt_tests::harness::BUDGET;
+use tt_ttsim::{fork_scope, LibTtsim, Simulator};
+
+const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
+/// `bh_x2`'s two links (`step13_ethernet`), card 0 at `a`.
+const LINKS: [(u8, u8); 2] = [(2, 12), (15, 5)];
+/// Tiles a card's session computes on: enough for products to spread.
+const TILES: usize = 4;
+
+type S<'a> = Session<LibTtsim<'a>>;
+
+fn with_mesh(f: impl FnOnce(&mut Mesh<LibTtsim<'_>>)) {
+    if let Err(e) = fork_scope(|| {
+        let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
+        let sessions: Vec<S<'_>> = sim
+            .transports()
+            .into_iter()
+            .map(|t| {
+                let dev = Device::open(t).unwrap();
+                let mut s = Session::open(
+                    dev,
+                    tt_firmware_images::ROLES,
+                    TileChoice::Count(TILES),
+                    |_, _| Ok(None),
+                )
+                .unwrap();
+                s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+                    .unwrap();
+                s
+            })
+            .collect();
+        let sessions: [S<'_>; 2] = sessions.try_into().ok().unwrap();
+        let t = |x| Ethernet::FULL.tile(x).unwrap();
+        let links = LINKS.map(|(a, b)| Link { a: t(a), b: t(b) });
+        let mut mesh = Mesh::new(sessions, links, tt_firmware_images::ETH_E1).unwrap();
+        f(&mut mesh);
+    }) {
+        panic!("{e}");
+    }
+}
+
+fn fractions(seed: u64, n: usize) -> Vec<f32> {
+    let mut s = seed | 1;
+    (0..n)
+        .map(|_| {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        })
+        .collect()
+}
+
+/// Integers in -2..=2: every product here (`K` <= 256), and a product of a
+/// product's output (`K` 64, outputs within TF32's 11 bits), is exact.
+fn integers(seed: u64, n: usize) -> Vec<f32> {
+    fractions(seed, n)
+        .into_iter()
+        .map(|v| (v * 2.0).round())
+        .collect()
+}
+
+/// Columns `c0..c0 + w` of a row-major `[rows, cols]` matrix.
+fn cols(v: &[f32], cols: usize, c0: usize, w: usize) -> Vec<f32> {
+    v.chunks(cols)
+        .flat_map(|r| r[c0..c0 + w].iter().copied())
+        .collect()
+}
+
+fn host_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
+    let mut c = vec![0.0f32; m * n];
+    for i in 0..m {
+        for j in 0..n {
+            let mut s = 0.0f64;
+            for kk in 0..k {
+                s += f64::from(a[i * k + kk]) * f64::from(b[kk * n + j]);
+            }
+            c[i * n + j] = s as f32;
+        }
+    }
+    c
+}
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+fn product(s: &mut S<'_>, a: &DramTensor, b: &DramTensor) -> DramTensor {
+    s.matmul_dram(a, false, b, false, ROUTE, Fidelity::HiFi4, BUDGET * 40)
+        .unwrap()
+}
+
+/// The split: card `c` holds `A` and `B`'s columns `c n / 2..`, computes its
+/// half, and the exchange gives each card the other's. Returns each card's
+/// `[own half, received half]`, still on the device.
+fn split_and_exchange(
+    mesh: &mut Mesh<LibTtsim<'_>>,
+    a: &[f32],
+    b: &[f32],
+    [m, k, n]: [usize; 3],
+) -> [[DramTensor; 2]; 2] {
+    let h = n / 2;
+    let mut own = Vec::new();
+    for c in 0..2 {
+        let s = mesh.card(c);
+        let ta = s.upload(a, m, k).unwrap();
+        let tb = s.upload(&cols(b, n, c * h, h), k, h).unwrap();
+        own.push(product(s, &ta, &tb));
+    }
+    let got = mesh.exchange([&own[0], &own[1]]).unwrap();
+    let [o0, o1]: [DramTensor; 2] = own.try_into().ok().unwrap();
+    let [g0, g1] = got;
+    [[o0, g0], [o1, g1]]
+}
+
+/// Each card's whole row-major result, `[own | received]` for card 0 and
+/// `[received | own]` for card 1.
+fn whole(
+    mesh: &mut Mesh<LibTtsim<'_>>,
+    halves: &[[DramTensor; 2]; 2],
+    m: usize,
+    h: usize,
+) -> [Vec<f32>; 2] {
+    let mut out = Vec::new();
+    for c in 0..2 {
+        let s = mesh.card(c);
+        let own = s.download(&halves[c][0]).unwrap();
+        let got = s.download(&halves[c][1]).unwrap();
+        let (left, right) = if c == 0 { (own, got) } else { (got, own) };
+        out.push(
+            (0..m)
+                .flat_map(|i| {
+                    left[i * h..(i + 1) * h]
+                        .iter()
+                        .chain(&right[i * h..(i + 1) * h])
+                        .copied()
+                        .collect::<Vec<_>>()
+                })
+                .collect(),
+        );
+    }
+    out.try_into().ok().unwrap()
+}
+
+#[test]
+fn an_n_split_product_joined_by_an_exchange_is_the_single_card_product() {
+    with_mesh(|mesh| {
+        let [m, k, n] = [32, 256, 128];
+        // Fractions: bit for bit against card 0 computing the whole product.
+        let (a, b) = (fractions(1, m * k), fractions(2, k * n));
+        let one = {
+            let s = mesh.card(0);
+            let (ta, tb) = (s.upload(&a, m, k).unwrap(), s.upload(&b, k, n).unwrap());
+            let c = product(s, &ta, &tb);
+            s.download(&c).unwrap()
+        };
+        let halves = split_and_exchange(mesh, &a, &b, [m, k, n]);
+        let w = whole(mesh, &halves, m, n / 2);
+        assert_eq!(bits(&w[0]), bits(&one), "card 0 against one card");
+        assert_eq!(bits(&w[1]), bits(&one), "card 1 against one card");
+        // Integers: exact, against the host.
+        let (a, b) = (integers(3, m * k), integers(4, k * n));
+        let halves = split_and_exchange(mesh, &a, &b, [m, k, n]);
+        let w = whole(mesh, &halves, m, n / 2);
+        let exact = host_matmul(&a, &b, m, k, n);
+        assert_eq!(bits(&w[0]), bits(&exact), "card 0 against the host");
+        assert_eq!(bits(&w[1]), bits(&exact), "card 1 against the host");
+        mesh.sync().unwrap();
+    });
+}
+
+/// The consumer: each card's received half times `C`, enqueued straight after
+/// the exchange with no host wait between.
+#[test]
+fn an_op_after_the_exchange_reads_the_received_half() {
+    with_mesh(|mesh| {
+        let [m, k, n] = [32, 64, 128];
+        let h = n / 2;
+        let (a, b, cm) = (integers(5, m * k), integers(6, k * n), integers(7, h * 32));
+        let halves = split_and_exchange(mesh, &a, &b, [m, k, n]);
+        let exact = host_matmul(&a, &b, m, k, n);
+        for c in 0..2 {
+            let s = mesh.card(c);
+            let tc = s.upload(&cm, h, 32).unwrap();
+            let y = product(s, &halves[c][1], &tc);
+            let got = s.download(&y).unwrap();
+            let other = cols(&exact, n, (1 - c) * h, h);
+            assert_eq!(
+                bits(&got),
+                bits(&host_matmul(&other, &cm, m, h, 32)),
+                "card {c}"
+            );
+        }
+        mesh.sync().unwrap();
+    });
+}
+
+#[test]
+fn a_traced_exchange_replays_with_new_inputs_as_fresh_runs() {
+    with_mesh(|mesh| {
+        let [m, k, n] = [32, 64, 128];
+        let h = n / 2;
+        let b = integers(8, k * n);
+        let cm = integers(9, h * 32);
+        // Inputs written between replays; weights uploaded once.
+        let mut ta = Vec::new();
+        let mut tb = Vec::new();
+        let mut tc = Vec::new();
+        for c in 0..2 {
+            let s = mesh.card(c);
+            ta.push(s.upload(&integers(10, m * k), m, k).unwrap());
+            tb.push(s.upload(&cols(&b, n, c * h, h), k, h).unwrap());
+            tc.push(s.upload(&cm, h, 32).unwrap());
+        }
+        mesh.sync().unwrap();
+        mesh.begin_trace().unwrap();
+        let own: Vec<DramTensor> = (0..2)
+            .map(|c| product(mesh.card(c), &ta[c], &tb[c]))
+            .collect();
+        let got = mesh.exchange([&own[0], &own[1]]).unwrap();
+        let ys: Vec<DramTensor> = (0..2)
+            .map(|c| product(mesh.card(c), &got[c], &tc[c]))
+            .collect();
+        let trace = mesh.end_trace().unwrap();
+        mesh.sync().unwrap();
+        for round in 0..3u64 {
+            let a = integers(20 + round, m * k);
+            for c in 0..2 {
+                mesh.card(c).write(&ta[c], &a).unwrap();
+            }
+            mesh.replay(&trace).unwrap();
+            mesh.sync().unwrap();
+            let exact = host_matmul(&a, &b, m, k, n);
+            for c in 0..2 {
+                let s = mesh.card(c);
+                let received = s.download(&got[c]).unwrap();
+                let other = cols(&exact, n, (1 - c) * h, h);
+                assert_eq!(
+                    bits(&received),
+                    bits(&other),
+                    "round {round}, card {c}: the half"
+                );
+                let y = s.download(&ys[c]).unwrap();
+                assert_eq!(
+                    bits(&y),
+                    bits(&host_matmul(&other, &cm, m, h, 32)),
+                    "round {round}, card {c}: the consumer"
+                );
+            }
+        }
+        mesh.release(trace).unwrap();
+    });
+}
+
+/// Negative control: card 0's sends never land (card 1's end of the link
+/// parked), so card 1's exchange op waits for arrivals that never come. Its
+/// sync is reported failed -- the wait cancelled, not left running -- and the
+/// received tensor never gets card 0's half.
+#[test]
+fn a_withheld_half_is_reported_not_hung() {
+    with_mesh(|mesh| {
+        let [m, k, n] = [32, 64, 64];
+        let (a, b) = (integers(11, m * k), integers(12, k * n));
+        let mut own = Vec::new();
+        for c in 0..2 {
+            let s = mesh.card(c);
+            let ta = s.upload(&a, m, k).unwrap();
+            let tb = s.upload(&cols(&b, n, 0, n / 2), k, n / 2).unwrap();
+            own.push(product(s, &ta, &tb));
+        }
+        mesh.sync().unwrap();
+        mesh.park_receiver(1).unwrap();
+        let got = mesh.exchange([&own[0], &own[1]]).unwrap();
+        assert!(
+            mesh.card(1).sync().is_err(),
+            "card 1 waited for nothing and said nothing"
+        );
+        let _ = got;
+    });
+}
