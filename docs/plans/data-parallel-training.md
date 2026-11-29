@@ -71,7 +71,7 @@ all_reduce(parts, op)  =  transport.all_gather(parts)  then  fold on every card
 
 1. A **resident-buffer copy between two cards' sessions**: `copy(src card, src buffer) -> dst card,
    dst buffer`, F32 (BF16 later) tile slots, any number of tiles (MNIST 2.1 MB, the transformer
-   167 KB, a 1.7B LoRA a few MB, full fine-tuning GBs), bit for bit.
+   167 KB, a 1.7B's rank-16 LoRA 25 MB, its full fine-tuning 6.8 GB), bit for bit.
 2. **Ordered with each card's own queue**: the send waits for the gradient's producer on the source
    card; the destination's consumer (the fold) waits for the arrival. No host round trip in between.
 3. **Traceable**: send/wait entries inside a training trace's stream (roadmap W10 "cross-card
@@ -115,7 +115,9 @@ Found constraints:
   device must be driven from its own thread (as `burn-train` does): one thread driving both
   devices would wait in `sync_collective` for a flush it never issues. Its `ensure_collective_init`
   never records an initialised group (`contains` checked before `insert`), so it never flushes
-  early either. Not gated yet.
+  early either. Gated with a host engine standing in for the cards
+  (`burns_autodiff_sync_through_fusion_reaches_the_same_mean`, two threads): it composes. Not on
+  ttsim or silicon yet.
 
 ## Predicted step times (two cards against one, card 0 numbers from the scoreboard)
 
@@ -177,7 +179,10 @@ can already pay. The ring is the performance path.
       (`bh_x4`); bit-exact against the host's IEEE fold on normals and against the same fold op by op
       on one card for specials. Negative controls: the reversed order on three ranks differs in
       bits for chosen operands (and the gate's oracle sees it), Mean against Sum, a corrupting
-      transport is caught.
+      transport is caught. **Passes** (2026-11-29, 4 tests). Measured there: the cards' add flushes
+      subnormal operands and results to a zero of the same sign (`2^-149 + 2^-149` is `+0`,
+      `MIN_POSITIVE + (-MIN_POSITIVE / 2)` is `MIN_POSITIVE`), and `inf + -inf` is `+NaN`
+      (`0x7fc00000`, the host's `-NaN`); every normal case equals the host's IEEE fold.
 
 ### Phase 2: `tt-mnist` data-parallel (eager), the burn-flex oracle
 - [x] `tt_mnist::dp`: replicas, shards, the module-order all-reduce of `GradientsParams`, generic
@@ -185,10 +190,18 @@ can already pay. The ring is the performance path.
 - [x] `tt-mnist --data-parallel 0,1` (eager); `tt-mnist/tests/dp_flex.rs` checks the plumbing on burn-flex
       (it found that `replicate` must initialise Burn's lazy parameters before forking, or each replica
       draws its own).
-- [x] Gate `step291_dp_mnist` (silicon only, both cards; SMOKE): each step's reduced gradients equal
-      the host fold of both cards' own; two runs identical; step 0 against one card within the
-      derived bound; the loss falls by the factor the burn-flex DP oracle meets. Compiled with
-      `--no-run`; **not run** (needs cards).
+- [x] Gate `step291_dp_mnist::the_mlp_trains_data_parallel_on_two_cards` (silicon only, both cards;
+      SMOKE): the 784-128-10 MLP, 32 rows a card a step (a global batch of 64, so one card's run is the
+      comparison), 32 steps: each step's reduced gradients equal the host fold of both cards' own
+      (with the measured flush); two runs identical; replicas identical; step 0 against one card
+      within the derived bound (`step0_bound`: the Matrix Unit's group rule, the same eight-row
+      groups, the `dY` rows exactly twice one card's; precondition checked, each card's logits one
+      card's rows bit for bit); the loss falls by step12's factor, which the burn-flex DP oracle also
+      meets. Compiled with `--no-run`; **not run** (needs cards). The gate's own logic run on
+      burn-flex alone (a scratch copy, 2026-11-29): the oracle descends (2.31 to a last-epoch mean of
+      0.41), its audits equal the host fold, its logits rows are one run's, and its step-0 difference
+      is at most 0.057 of the bound (Flex sums in its own order, so this checks the arithmetic of the
+      bound, not A1).
 
 ### Phase 3: traced DP steps
 - [x] Two traces a card (`tt_mnist::dp::TracedDp`): A = forward + backward, the loss and gradients its
@@ -209,20 +222,62 @@ can already pay. The ring is the performance path.
   card too.
 - [ ] With the Ethernet primitive: one trace a card, send/wait entries between A's end and B's fold.
 
-### Phase 4: the transformer, then LLM fine-tuning (plan)
+### Phase 4: the transformer
 - [x] `tt-mnist --model transformer --data-parallel 0,1` (traced by default, `--eager`), with the
       burn-flex data-parallel oracle beside it (`tt_mnist::transformer::{train_dp, train_dp_traced}`),
       and `step291_dp_mnist::the_transformer_trains_data_parallel_traced_as_eager` (silicon only:
       traced equals eager bit for bit over 12 steps, the loss falls as burn-flex's DP run's does,
       4.44 -> 4.10 there). **Not run.**
-- [ ] W8 LoRA/SFT on the generic Llama loader, DP over two cards: only the adapters' gradients are
-      reduced (a 1.7B with rank-16 adapters on q,k,v,o: ~12 MB F32 a step), so host staging costs
-      ~4 ms against a step of hundreds of ms; full fine-tuning (3.4 GB of F32 gradients for 1.7B)
-      needs the ring and gradient bucketing overlapped with the backward pass (`submit_gradient_sync`
-      as each gradient completes is the hook).
-- [ ] Inkling 2 Mini (26.4B MoE): does not fit one card for training; DP alone cannot train it.
-      Plan only, scope to confirm with the owner: expert/tensor parallelism from the TP lane first,
-      DP over replicas of a sharded model later.
+### Phase 5: LLM fine-tuning, data-parallel (plan; depends on W8)
+
+No single-card LLM training exists yet: `tt-models` loads and runs models for inference only, and
+W8's "LoRA adapters on the generic Llama loader" box is open. DP adds little to that work, and needs
+it first. What DP then needs, in order:
+
+- [ ] **W8 first, on one card:** LoRA (trainable `A`, `B` beside frozen weights) on the generic Llama
+      loader, a training step on `Autodiff<TtBackend>` (embedding, RMSNorm, RoPE, attention, SwiGLU
+      backward), traced (`TracedTrainingStep` or `TracedDp`'s two traces). Owned by W8.
+- [ ] **DP over the adapters only**, path E: `dp::replicate` the model with its frozen base on each
+      card (the base is not a parameter Burn differentiates, so `all_reduce_grads` meets only the
+      adapters). Sizes, rank 16 on `q,k,v,o`, F32: SmolLM2-1.7B (24 layers, 2048 wide, 32 KV heads)
+      6.3M parameters, **25 MB a step**; Qwen3-0.6B (28 layers, q 2048, kv 1024) 4.6M, **18 MB**.
+      Host-staged: ~4.5 ms down + ~3.8 up for 25 MB, against a training step of hundreds of ms on
+      512 tokens: < 5%, so host staging suffices and the ring is not a prerequisite here.
+- [ ] **Bucketing:** one all-reduce of a flat buffer a few MB, not 192 adapters' tensors one by one
+      (~10 us a tensor a direction of fixed cost, ~4 ms a step at 192): concatenate in visiting order
+      on the card, reduce, split. Bit for bit the per-tensor fold (element-wise).
+- [ ] **Overlap with the backward pass:** reduce a bucket as soon as its gradients are complete
+      (Burn's `submit_gradient_sync` is the hook on path B; on path E, an autodiff checkpoint). Only
+      worth it once the ring makes the all-reduce GDDR-to-GDDR.
+- [ ] **Full fine-tuning** (not LoRA) of a 1.7B: 6.8 GB of F32 gradients a step: ~1.2 s down and
+      ~1 s up host-staged, so it needs the Ethernet ring (6.8 GB at ~48 GB/s, ~0.14 s a direction,
+      both directions at once) and the memory (weights, gradients and AdamW moments in F32: 27 GB of
+      32) is W8's question before it is DP's.
+- Gates: a DP LoRA step against one card's step within the derived bound (step291's derivation
+  generalises: the batch's rows split across cards, each sum reassociated once), traced against eager
+  bit for bit, and a silicon-only fine-tuning run whose loss falls as the burn-flex DP oracle's does.
+
+### Phase 6: Inkling 2 Mini (plan only; scope to confirm with the owner)
+
+Facts from `inkling-2-mini.md`: 26.4B parameters (3.4B active a pass), a looped mixture of experts;
+on card 1 it runs with BFP4 experts (15.3 GB) or BFP8 (27 GB, eager only: the traces do not fit
+beside them). F32 experts are 98 GB.
+
+- **Full training does not fit** two cards in any form (F32 master weights alone are 105 GB against
+  64 GB of GDDR), and DP replicates, so it would need it on each card. Not a DP target.
+- **LoRA fine-tuning with a frozen quantised base** could be: each card holds the BFP4 base (15.3 GB)
+  plus adapters, activations and their gradients; DP reduces only the adapters (attention and router
+  projections, a few tens of MB). What it needs that does not exist: backward through BFP-stored
+  matmuls (W8 "BFP under autodiff"), the routed MoE's backward (top-k routing, gather/scatter of
+  tokens to experts), the loop's shared-weight passes accumulating gradients, the attention
+  residuals' softmax-over-blocks backward, the short convolutions' backward, and a training
+  trace small enough to sit beside 15 GB of experts.
+- **Alternative split** (TP lane first): experts across the two cards (expert parallelism) for a
+  model that then trains on both together, DP only later over replicas of that pair. Needs the TP
+  lane's Ethernet primitive and expert routing across cards.
+- Proposed scope for the owner to confirm: (a) LoRA of Inkling's attention projections only, base
+  BFP4 and frozen, one card first, then DP; or (b) defer Inkling training to after expert
+  parallelism. Nothing is built until the owner chooses.
 
 ## Commands
 
@@ -230,8 +285,17 @@ can already pay. The ring is the performance path.
 cargo test -p burn-tt --test distributed
 cargo test -p burn-tt --features distributed --test distributed
 flock <lock> nice -n 19 cargo test -p tt-tests --test step290_dp_all_reduce
-cargo test -p tt-tests --features silicon --test step291_dp_mnist --no-run
+flock <lock> nice -n 19 cargo test -p tt-tests --test step292_dp_traced
+cargo test -p tt-mnist --test dp_flex
+cargo test -p tt-tests --features silicon --test step290_dp_all_reduce --test step291_dp_mnist \
+  --test step292_dp_traced --no-run
 # silicon (owner-approved card time, both cards):
+cargo xtask silicon --release --device all --filter step290_dp_all_reduce
+cargo xtask silicon --release --device all --filter step292_dp_traced
 cargo xtask silicon --release --device all --filter step291_dp_mnist
 cargo run --release -p tt-mnist -- --data-parallel 0,1 --steps 300 --host
+cargo run --release -p tt-mnist -- --data-parallel 0,1 --steps 300 --eager
+cargo run --release -p tt-mnist -- --card 0 --steps 300          # one card, the baseline
+cargo run --release -p tt-mnist -- --model transformer --data-parallel 0,1 --steps 50
+cargo run --release -p tt-mnist -- --model transformer --card 0 --steps 50
 ```

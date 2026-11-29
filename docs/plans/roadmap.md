@@ -245,7 +245,7 @@ The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -
   - grouped and 3-D convolutions;
   - pooling with `C % 32 != 0`.
 - [ ] **A BF16 training contract** (BF16 compute, FP32 master) with a loss-curve bound against F32 (ADR 0006).
-- [ ] **LoRA adapters** on the generic Llama loader. A gate fine-tunes SmolLM2-1.7B or Qwen3-0.6B, timed beside tt-train on the same card.
+- [ ] **LoRA adapters** on the generic Llama loader. A gate fine-tunes SmolLM2-1.7B or Qwen3-0.6B, timed beside tt-train on the same card. Data-parallel fine-tuning over two cards builds on it ([data-parallel-training.md](data-parallel-training.md) Phase 5: the adapters' 18-25 MB a step host-staged).
 - [ ] **B15 leftovers:** a real `Learner` run (stateful optimizer record); one `burn-onnx` model (deferred).
 - [ ] **Mixed-precision leftovers:** BFP under autodiff; half formats against a per-matmul reference.
 
@@ -276,7 +276,11 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 - [ ] **Tensor placement:** one card, replicated, split.
 - [ ] **Per-card submission;** cross-card send/wait entries in trace streams.
 - [ ] **Tensor parallelism** for models past one card (`N`-split products and all-gather; [sram-residency-and-multi-card-decode.md](../proposals/sram-residency-and-multi-card-decode.md)). Qwen3.8-27B is local.
-- [ ] **Data-parallel training,** B14 `DistributedBackend`: a host all-reduce (the oracle), then the Ethernet ring.
+- [ ] **Data-parallel training,** B14 `DistributedBackend`: a host all-reduce (the oracle), then the Ethernet ring. Plan, contract, predictions and gates: [data-parallel-training.md](data-parallel-training.md).
+  - [x] The fixed-order all-reduce (`burn_tt::distributed`, host-staged behind a `Transport` seam; the fold on the cards) and `DistributedBackend for TtBackend` (feature `distributed`, composing with `Fusion<TtBackend>`), 2026-11-29: `burn-tt/tests/distributed.rs`, `step290_dp_all_reduce` (ttsim `bh_x2`/`bh_x4`) pass.
+  - [x] `tt-mnist --data-parallel 0,1` (MLP and transformer; traced by default as two traces a card, `--eager`), `tt_mnist::dp` with the burn-flex DP oracle; `step292_dp_traced` (ttsim: traced equals eager bit for bit) passes.
+  - [ ] **On the cards** (owner's card time): `step290`, `step292` and the model gate `step291_dp_mnist` (all-reduce bit for bit the host fold, deterministic, step 0 within a derived bound of one card, traced equals eager, MLP and transformer) on cards 0 and 1; then the step times against the plan's predictions (host-staged: MNIST ~1.1x, the transformer ~1.7x weak-scaling throughput).
+  - [ ] The Ethernet transport on the TP lane's card-to-card primitive (what DP needs from it: the plan's "The seam"), then one trace a card.
 - [ ] **Pipelining** over card-to-card `to_device`; micro-batching later.
 - [ ] **9.11:** a device-resident mesh with chips concurrent, and `copy_into` on the mesh.
 - [ ] **Mesh training traces** (mesh inference traces work, step147).

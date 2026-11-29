@@ -93,6 +93,9 @@ ADC path is slower than native repack.
 | `Topology` | `Single { card, tile }` or `Cards { .. }`, the cards behind one `TtDevice`; a `TtConfig` field. |
 | `Topology::from_env` (`TT_TOPOLOGY`, `"0"` or `"0,1"`), `tiles_from_env` (`TT_TILES`, `n` or `all`) | Environment-driven choice, used by the `tt-tests` silicon harness. |
 | `tensor_traffic`, `device_traffic`, `record_transfers` | PCIe traffic accounting. |
+| `distributed::{all_reduce, all_reduce_with, fold, ReduceOp, Transport, HostStaged}` | Data-parallel training's fixed-order all-reduce across cards: rank order, each card folding every part with `float_add` (Mean: times `fl(1/n)`), the host only moving bytes (`HostStaged`; the Ethernet ring later, behind `Transport`). [Plan and contract](../../docs/plans/data-parallel-training.md). |
+| feature `distributed` | Burn's `DistributedBackend` for `TtBackend` (and `Fusion<TtBackend>`): Burn's autodiff gradient sync, a device a thread. Off by default: Burn's autodiff `distributed` feature requires every autodiff backend in the build to implement the trait, which burn-flex does not. |
+| `attach_together(devices, factory)`, `Serve::serve_together` | Several devices served by one engine thread: the simulator's multi-chip builds holding a `TtDevice` a chip. |
 
 ## Explicit matrix elementwise mode
 
@@ -212,7 +215,9 @@ cargo test -p burn-tt
 
 `tests/essentials.rs` checks owned storage, constructors, transaction ordering,
 seed reproducibility and contextual unsupported failures without hardware.
-`tests/stale_buffer.rs` guards attachment and buffer lifetimes. External Flex
+`tests/stale_buffer.rs` guards attachment and buffer lifetimes.
+`tests/distributed.rs` checks the all-reduce's plumbing on a host engine (and, with
+`--features distributed`, Burn's autodiff gradient sync over two devices, plain and fused). External Flex
 comparisons live in `tt-tests`, including `burn_server`, `step11_burn`,
 `step12_mnist`, `step59_burn_transformer`, `step64_burn_native_broadcast`, and
 `step66_burn_small_ops`.
