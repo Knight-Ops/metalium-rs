@@ -42,6 +42,10 @@ pub trait PairOps {
     /// data) and card 1's (card 0's), F32. Outside a capture the senders are settled before it
     /// returns, so the sent buffers may be freed.
     fn exchange(&mut self, e: [BufferId; 2]) -> Result<[BufferId; 2], TtError>;
+    /// Card 0's buffers `e[0]` and card 1's `e[1]` exchanged in **one** exchange
+    /// (`Mesh::exchange_many`: one ring-and-wait op a card for all of them): card 0's new
+    /// buffers (card 1's, in order) and card 1's. Settled as [`PairOps::exchange`].
+    fn exchange_many(&mut self, e: [Vec<BufferId>; 2]) -> Result<[Vec<BufferId>; 2], TtError>;
     /// Open a capture on both cards (`Mesh::begin_trace`).
     fn begin_trace(&mut self) -> Result<(), TtError>;
     /// Close it: the pair's trace number.
@@ -127,6 +131,28 @@ impl<T: Bus> PairOps for MeshCard<T> {
         // them. Settled either way: the capture runs the exchange now.
         pair.mesh.settle().map_err(mesh_err)?;
         Ok([b0.insert(r0).0, b1.insert(r1).0])
+    }
+
+    fn exchange_many(&mut self, e: [Vec<BufferId>; 2]) -> Result<[Vec<BufferId>; 2], TtError> {
+        let pair = self.pair();
+        let (b0, b1) = (pair.buffers(0)?, pair.buffers(1)?);
+        let t0 = e[0]
+            .iter()
+            .map(|&i| b0.get(i))
+            .collect::<Result<Vec<_>, _>>()?;
+        let t1 = e[1]
+            .iter()
+            .map(|&i| b1.get(i))
+            .collect::<Result<Vec<_>, _>>()?;
+        let [r0, r1] = pair
+            .mesh
+            .exchange_many([&t0[..], &t1[..]])
+            .map_err(mesh_err)?;
+        pair.mesh.settle().map_err(mesh_err)?;
+        Ok([
+            r0.into_iter().map(|t| b0.insert(t).0).collect(),
+            r1.into_iter().map(|t| b1.insert(t).0).collect(),
+        ])
     }
 
     fn begin_trace(&mut self) -> Result<(), TtError> {
@@ -231,7 +257,10 @@ pub fn serve_pair<T: Bus>(
             serves.len()
         )));
     }
-    let mesh = Mesh::new(sessions, links, e1_image).map_err(mesh_err)?;
+    // E1 issues its NoC requests on NoC #1: on NoC #0 they collide with the base firmware on E0
+    // (the TP lane's H1, confirmed on silicon: 3 stalls in 3 on NoC #0, 40 of 40 clean on #1).
+    let mesh =
+        Mesh::new_on(sessions, links, e1_image, tt_isa::noc::niu::Niu::Noc1).map_err(mesh_err)?;
     let mut pair = Box::new(Pair {
         mesh,
         buffers: [std::ptr::null_mut(); 2],
@@ -364,47 +393,112 @@ fn adopt(id: BufferId, like: &TtTensor, device: TtDevice) -> TtTensor {
 /// Card 0's `parts[0]` and card 1's `parts[1]` exchanged over the pair's Ethernet:
 /// `[on card 0 (card 1's), on card 1 (card 0's)]`, bit for bit.
 pub fn exchange(parts: [&TtTensor; 2]) -> Result<[TtTensor; 2], TtError> {
-    let devices = [parts[0].device, parts[1].device];
-    if card_of(devices[0])? != Some(0) || card_of(devices[1])? != Some(1) {
+    let [mut a, mut b] = exchange_many([
+        std::slice::from_ref(parts[0]),
+        std::slice::from_ref(parts[1]),
+    ])?;
+    Ok([a.remove(0), b.remove(0)])
+}
+
+/// Card 0's tensors `parts[0]` and card 1's `parts[1]` exchanged over the pair's Ethernet in
+/// **one** exchange (one ring-and-wait op a card for all of them, `Mesh::exchange_many`): card
+/// 0's copies of card 1's, in order, and card 1's of card 0's, bit for bit. A step's gradients
+/// bucketed: one exchange's fixed cost, not one a gradient.
+pub fn exchange_many(parts: [&[TtTensor]; 2]) -> Result<[Vec<TtTensor>; 2], TtError> {
+    let devices = [0, 1].map(|c| parts[c].first().map(|t| t.device));
+    let (Some(d0), Some(d1)) = (devices[0], devices[1]) else {
+        return Err(TtError::Device(
+            "an Ethernet exchange sends at least one tensor from each card".into(),
+        ));
+    };
+    let devices = [d0, d1];
+    if card_of(d0)? != Some(0) || card_of(d1)? != Some(1) {
         return Err(TtError::Device(format!(
-            "an Ethernet exchange needs card 0 then card 1 of one mesh pair: {} and {}",
-            devices[0], devices[1]
+            "an Ethernet exchange needs card 0 then card 1 of one mesh pair: {d0} and {d1}"
         )));
     }
-    for p in parts {
-        if p.dtype() != DType::F32 || !p.is_storable() {
-            return Err(TtError::unsupported(format!(
-                "an Ethernet exchange of {:?}: F32 tensors only for now",
-                p.dtype()
-            )));
+    for (c, ps) in parts.iter().enumerate() {
+        for p in *ps {
+            if p.device != devices[c] {
+                return Err(TtError::Device(format!(
+                    "card {c}'s list holds a tensor on {}",
+                    p.device
+                )));
+            }
+            if p.dtype() != DType::F32 || !p.is_storable() {
+                return Err(TtError::unsupported(format!(
+                    "an Ethernet exchange of {:?}: F32 tensors only for now",
+                    p.dtype()
+                )));
+            }
         }
     }
-    let sent = parts.map(plain);
-    let [c0, c1] = [&sent[0], &sent[1]].map(|t| t.to_dram().buffer.id);
-    let dims = [&sent[0], &sent[1]].map(|t| {
-        let d = t.to_dram();
-        [d.buffer.rows, d.buffer.cols]
+    let sent: [Vec<TtTensor>; 2] = [0, 1].map(|c| parts[c].iter().map(plain).collect());
+    let callers = [0, 1].map(|c| {
+        sent[c]
+            .iter()
+            .map(|t| t.to_dram().buffer.id)
+            .collect::<Vec<_>>()
     });
-    // Card 1's number for its part: the job also runs after every op queued on card 1 before
+    let dims = [0, 1].map(|c| {
+        sent[c]
+            .iter()
+            .map(|t| {
+                let d = t.to_dram();
+                [d.buffer.rows, d.buffer.cols]
+            })
+            .collect::<Vec<_>>()
+    });
+    let [c0, c1] = callers;
+    let [dims0, dims1] = dims;
+    // Card 1's numbers for its parts: the job also runs after every op queued on card 1 before
     // it, so the exchange, queued next on card 0's queue, follows them on the thread.
-    let e1 = server::try_run(devices[1], move |_, ids| ids.get(c1))??;
-    let (id0, made1) = server::try_run(devices[0], move |e, ids| {
+    let e1 = server::try_run(devices[1], move |_, ids| {
+        c1.iter()
+            .map(|&c| ids.get(c))
+            .collect::<Result<Vec<_>, _>>()
+    })??;
+    let recv_dims0 = dims1.clone();
+    let (ids0, made1) = server::try_run(devices[0], move |e, ids| {
         let pair = e
             .mesh_pair()
             .ok_or_else(|| TtError::Device("not a mesh card".into()))?;
-        let [r0, r1] = pair.exchange([ids.get(c0)?, e1])?;
-        let id0 = server::name_buffer(dims[1]);
-        ids.bind(id0, r0);
-        Ok::<_, TtError>((id0, r1))
+        let e0 = c0
+            .iter()
+            .map(|&c| ids.get(c))
+            .collect::<Result<Vec<_>, _>>()?;
+        let [r0, r1] = pair.exchange_many([e0, e1])?;
+        let ids0: Vec<BufferId> = r0
+            .into_iter()
+            .zip(&recv_dims0)
+            .map(|(r, &d)| {
+                let id = server::name_buffer(d);
+                ids.bind(id, r);
+                id
+            })
+            .collect();
+        Ok::<_, TtError>((ids0, r1))
     })??;
-    let id1 = server::try_run(devices[1], move |_, ids| {
-        let id1 = server::name_buffer(dims[0]);
-        ids.bind(id1, made1);
-        id1
+    let ids1 = server::try_run(devices[1], move |_, ids| {
+        made1
+            .into_iter()
+            .zip(&dims0)
+            .map(|(r, &d)| {
+                let id = server::name_buffer(d);
+                ids.bind(id, r);
+                id
+            })
+            .collect::<Vec<_>>()
     })?;
     Ok([
-        adopt(id0, &sent[1], devices[0]),
-        adopt(id1, &sent[0], devices[1]),
+        ids0.into_iter()
+            .zip(&sent[1])
+            .map(|(id, like)| adopt(id, like, devices[0]))
+            .collect(),
+        ids1.into_iter()
+            .zip(&sent[0])
+            .map(|(id, like)| adopt(id, like, devices[1]))
+            .collect(),
     ])
 }
 
@@ -436,6 +530,46 @@ impl crate::distributed::Transport for Ethernet {
         } else {
             vec![vec![a.clone(), on0], vec![on1, b.clone()]]
         })
+    }
+
+    /// Every group's two parts in **one** exchange (`Mesh::exchange_many`).
+    fn all_gather_many(
+        &self,
+        groups: &[Vec<TtTensor>],
+    ) -> Result<Vec<Vec<Vec<TtTensor>>>, TtError> {
+        let Some(first) = groups.first() else {
+            return Ok(Vec::new());
+        };
+        if groups.iter().any(|g| g.len() != 2) {
+            return Err(TtError::unsupported(
+                "the Ethernet all-gather joins two cards: two parts a group",
+            ));
+        }
+        // Each group in the first group's rank order (every group's ranks on the same cards).
+        let swapped = card_of(first[0].device)? == Some(1);
+        let (r0, r1) = if swapped { (1, 0) } else { (0, 1) };
+        if groups
+            .iter()
+            .any(|g| g[0].device != first[0].device || g[1].device != first[1].device)
+        {
+            return Err(TtError::Device(
+                "a bucketed all-gather's groups share their cards, rank for rank".into(),
+            ));
+        }
+        let on_card0: Vec<TtTensor> = groups.iter().map(|g| g[r0].clone()).collect();
+        let on_card1: Vec<TtTensor> = groups.iter().map(|g| g[r1].clone()).collect();
+        let [got0, got1] = exchange_many([&on_card0, &on_card1])?;
+        Ok(groups
+            .iter()
+            .zip(got0.into_iter().zip(got1))
+            .map(|(g, (on0, on1))| {
+                if swapped {
+                    vec![vec![g[0].clone(), on1], vec![on0, g[1].clone()]]
+                } else {
+                    vec![vec![g[0].clone(), on0], vec![on1, g[1].clone()]]
+                }
+            })
+            .collect())
     }
 }
 

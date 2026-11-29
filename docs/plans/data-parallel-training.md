@@ -315,11 +315,16 @@ other two held until their measurements say they clear 3%.
   request never completed; 3 stalls in 3), and E1 on NoC #1 passed 40 of 40 with no anomaly at the same speed.
   NoC #1 becomes the default on `tp-mesh`; the Ethernet runs here (`step296`, the `step294` Ethernet test, the
   `--ethernet` timings) follow its merge.
-- [ ] **Bucketing (first; after the NoC #1 merge).** One `Mesh::exchange_many` a step (`tp-mesh` `a728c1d`):
-      every gradient of a card in one exchange, one `CREDIT` / `WAIT_CREDIT` on the summed counts, instead of one
-      exchange a gradient. Gate: `step296` extended (bucketed equals per-gradient and the host fold, bit for bit).
-      Predicted (Stage 2's table): MNIST ~1.6-1.8 ms a step, the transformer ~3.85. Measured by the breakdown's
-      exchange time.
+- [x] **Bucketing** (2026-11-29, after merging `tp-mesh` at `c703d99`): one `Mesh::exchange_many` a step, every
+      gradient of a card in one exchange (one `CREDIT` / `WAIT_CREDIT` on the summed counts) instead of one a
+      gradient. `burn_tt::mesh_pair::exchange_many`, `Transport::all_gather_many` (default one at a time; `Ethernet`
+      one exchange), `distributed::all_reduce_many_with`; `tt_mnist::dp::TracedDpMesh` bucketed by default
+      (`Exchange::PerGradient` kept for the gate). The mesh pair's `Mesh` is built with `Mesh::new_on(..,
+      Niu::Noc1)`, the path that passed 40 of 40 on silicon. Gate `step296` now 4 of 4 on ttsim: one exchange of
+      four tensors a card copies each to the other card in order; the bucketed all-reduce is the host fold; the
+      traced step, per gradient and bucketed, equals the host-staged run. Mutation (the bucketed list rotated on
+      one card) fails both bucketed tests. Predicted (Stage 2's table): MNIST ~1.6-1.8 ms a step, the transformer
+      ~3.85. **Silicon pending** (`step296`, the `step294` Ethernet test, the `--ethernet` timings).
 - [ ] **Z-#3, gradients over a pipelined ring, overlapped with the backward pass** (proposal item 3). Each gradient's
       doorbell rides its producing op's barrier, so the exchange of the first layers' gradients overlaps the rest of
       the backward pass; slots pipelined towards the wire's rate (35-45 GB/s est., against 9.5-22 for today's

@@ -626,9 +626,19 @@ pub struct TracedDpMesh<M> {
     pub replicas: Vec<M>,
 }
 
+/// How a traced data-parallel step on a mesh pair exchanges its gradients.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exchange {
+    /// One `Mesh::exchange` a gradient (each with its own ring-and-wait op on each card).
+    PerGradient,
+    /// One `Mesh::exchange_many` a step: every gradient of a card in one exchange.
+    Bucketed,
+}
+
 impl<M: AutodiffModule<Ad>> TracedDpMesh<M> {
     /// Capture on the pair `devices` (card 0's, card 1's), which runs step 0: as
-    /// [`TracedDp::capture`]. Returns step 0's loss a card.
+    /// [`TracedDp::capture`], the gradients bucketed ([`Exchange::Bucketed`]). Returns step 0's
+    /// loss a card.
     pub fn capture<O: Optimizer<M, Ad>>(
         devices: [burn_tt::TtDevice; 2],
         replicas: Vec<M>,
@@ -636,6 +646,28 @@ impl<M: AutodiffModule<Ad>> TracedDpMesh<M> {
         lr: f64,
         inputs: &[Vec<burn_tt::TtTensor>],
         loss: impl Fn(&M, &[burn_tt::TtTensor]) -> Tensor<Ad, 1>,
+    ) -> Result<(Self, Vec<f32>), burn_tt::TtError> {
+        Self::capture_with(
+            devices,
+            replicas,
+            optims,
+            lr,
+            inputs,
+            loss,
+            Exchange::Bucketed,
+        )
+    }
+
+    /// [`TracedDpMesh::capture`], the gradients exchanged as `exchange` says.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_with<O: Optimizer<M, Ad>>(
+        devices: [burn_tt::TtDevice; 2],
+        replicas: Vec<M>,
+        optims: &mut [O],
+        lr: f64,
+        inputs: &[Vec<burn_tt::TtTensor>],
+        loss: impl Fn(&M, &[burn_tt::TtTensor]) -> Tensor<Ad, 1>,
+        exchange: Exchange,
     ) -> Result<(Self, Vec<f32>), burn_tt::TtError> {
         use burn_tt::distributed::{fold, Transport};
         use burn_tt::mesh_pair::{Ethernet, PairTrace};
@@ -661,11 +693,15 @@ impl<M: AutodiffModule<Ad>> TracedDpMesh<M> {
             }
             let (g1, g0) = (grads.pop().expect("two"), grads.pop().expect("two"));
             let mut reduced: [Vec<burn_tt::TtTensor>; 2] = Default::default();
-            for (a, b) in g0.into_iter().zip(g1) {
-                let gathered = Ethernet
-                    .all_gather(&[a, b])
-                    .unwrap_or_else(|e| panic!("exchanging the gradients: {e}"));
-                for (r, parts) in gathered.into_iter().enumerate() {
+            let groups: Vec<Vec<burn_tt::TtTensor>> =
+                g0.into_iter().zip(g1).map(|(a, b)| vec![a, b]).collect();
+            let gathered = match exchange {
+                Exchange::Bucketed => Ethernet.all_gather_many(&groups),
+                Exchange::PerGradient => groups.iter().map(|g| Ethernet.all_gather(g)).collect(),
+            }
+            .unwrap_or_else(|e| panic!("exchanging the gradients: {e}"));
+            for per_rank in gathered {
+                for (r, parts) in per_rank.into_iter().enumerate() {
                     reduced[r].push(fold(parts, ReduceOp::Mean));
                 }
             }

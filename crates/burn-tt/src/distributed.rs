@@ -62,6 +62,16 @@ pub trait Transport: Send + Sync {
     /// Every part on every card: `out[d][r]` is `parts[r]`'s data, bit for bit, as a tensor on
     /// `parts[d]`'s device. `out[d][d]` may be `parts[d]` itself.
     fn all_gather(&self, parts: &[TtTensor]) -> Result<Vec<Vec<TtTensor>>, TtError>;
+
+    /// [`Transport::all_gather`] of several groups (a step's gradients, one group a parameter,
+    /// each in rank order on the same cards): `out[g]` is group `g`'s all-gather. A transport
+    /// with a per-exchange cost moves them together (bucketing); by default, one at a time.
+    fn all_gather_many(
+        &self,
+        groups: &[Vec<TtTensor>],
+    ) -> Result<Vec<Vec<Vec<TtTensor>>>, TtError> {
+        groups.iter().map(|g| self.all_gather(g)).collect()
+    }
 }
 
 /// The host as the link: each part downloaded (all cards at once, one thread a card) and
@@ -180,6 +190,56 @@ pub fn all_reduce_with(
         )));
     }
     Ok(gathered.into_iter().map(|row| fold(row, op)).collect())
+}
+
+/// [`all_reduce_with`] of several groups at once (a step's gradients, a group a parameter, each
+/// `n` parts in rank order on the same cards), their all-gathers together
+/// ([`Transport::all_gather_many`]: one exchange over Ethernet), each group folded as
+/// [`all_reduce_with`] folds it: the same bits as one all-reduce a group.
+pub fn all_reduce_many_with(
+    transport: &dyn Transport,
+    groups: Vec<Vec<TtTensor>>,
+    op: ReduceOp,
+) -> Result<Vec<Vec<TtTensor>>, TtError> {
+    let _op = crate::report::enter(REPORT_OP, true);
+    for g in &groups {
+        check(g)?;
+    }
+    if groups.iter().all(|g| g.len() == 1) {
+        return Ok(groups);
+    }
+    let gathered = transport.all_gather_many(&groups)?;
+    if gathered.len() != groups.len() {
+        return Err(TtError::Device(format!(
+            "the {} transport's bucketed all-gather returned {} groups for {}",
+            transport.name(),
+            gathered.len(),
+            groups.len()
+        )));
+    }
+    gathered
+        .into_iter()
+        .zip(&groups)
+        .map(|(rows, parts)| {
+            let n = parts.len();
+            if rows.len() != n
+                || rows.iter().zip(parts).any(|(row, own)| {
+                    row.len() != n
+                        || row.iter().zip(parts).any(|(got, src)| {
+                            got.device != own.device
+                                || got.shape() != src.shape()
+                                || got.dtype() != src.dtype()
+                        })
+                })
+            {
+                return Err(TtError::Device(format!(
+                    "the {} transport's all-gather did not return every part on every card",
+                    transport.name()
+                )));
+            }
+            Ok(rows.into_iter().map(|row| fold(row, op)).collect())
+        })
+        .collect()
 }
 
 /// The contract's arithmetic on one card: `parts` (rank order, all on one device, at least one)
