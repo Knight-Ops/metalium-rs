@@ -283,6 +283,13 @@ fn mask<B: Backend>(
         .then(|| Tensor::from_data(TensorData::new(values, [1, 1, t, total]), device))
 }
 
+/// Where this layer's keys and values come from: it writes its own cache, or
+/// reads a layer it shares with. Exactly one of the two used to be `Some`.
+enum Kv<'a, B: Backend> {
+    Own(&'a mut LayerCache<B>),
+    Shared(&'a LayerCache<B>),
+}
+
 impl<B: Backend> Attention<B> {
     fn new(cfg: &Gemma4Config, index: usize, device: &B::Device) -> Self {
         let s = cfg.shape(index);
@@ -300,8 +307,7 @@ impl<B: Backend> Attention<B> {
     }
 
     /// The attention's output for the normed `x`. A layer with its own keys and values writes
-    /// this step's into `cache` at `start..`; a sharing layer reads `shared`'s.
-    #[allow(clippy::too_many_arguments)]
+    /// this step's into its own cache at `start..`; a sharing layer reads the source's.
     fn forward(
         &self,
         cfg: &Gemma4Config,
@@ -309,8 +315,7 @@ impl<B: Backend> Attention<B> {
         x: Tensor<B, 3>,
         rope: &Rope<B>,
         start: usize,
-        cache: Option<&mut LayerCache<B>>,
-        shared: Option<&LayerCache<B>>,
+        kv: Kv<'_, B>,
     ) -> Tensor<B, 3> {
         let [n, t, _] = x.dims();
         let s = cfg.shape(index);
@@ -318,8 +323,8 @@ impl<B: Backend> Attention<B> {
         let total = start + t;
         let q = project(x.clone(), &self.q_proj).reshape([n, t, heads, d]);
         let q = rope.apply(self.q_norm.forward(q).swap_dims(1, 2));
-        let (keys, values) = match (cache, shared) {
-            (Some(cache), None) => {
+        let (keys, values) = match kv {
+            Kv::Own(cache) => {
                 let (k_proj, v_proj, k_norm) = (
                     self.k_proj.as_ref().expect("a layer with its own keys"),
                     self.v_proj.as_ref().expect("a layer with its own values"),
@@ -334,8 +339,7 @@ impl<B: Backend> Attention<B> {
                 cache.v = cache.v.clone().slice_assign(at, v);
                 (cache.k.clone(), cache.v.clone())
             }
-            (None, Some(source)) => (source.k.clone(), source.v.clone()),
-            _ => unreachable!("a layer either keeps keys and values or reads another's"),
+            Kv::Shared(source) => (source.k.clone(), source.v.clone()),
         };
         let seen = [0..n, 0..s.kv_heads, 0..total, 0..d];
         let groups = heads / s.kv_heads;
@@ -393,13 +397,10 @@ impl<B: Backend> Layer<B> {
         per_layer_input: Tensor<B, 3>,
         rope: &Rope<B>,
         start: usize,
-        cache: Option<&mut LayerCache<B>>,
-        shared: Option<&LayerCache<B>>,
+        kv: Kv<'_, B>,
     ) -> Tensor<B, 3> {
         let h = self.input_layernorm.forward(x.clone());
-        let h = self
-            .self_attn
-            .forward(cfg, index, h, rope, start, cache, shared);
+        let h = self.self_attn.forward(cfg, index, h, rope, start, kv);
         let x = x + self.post_attention_layernorm.forward(h);
 
         let h = self.pre_feedforward_layernorm.forward(x.clone());
@@ -628,11 +629,15 @@ impl<B: Backend> Gemma4<B> {
                 .reshape([n, t, per]);
             let source = cfg.kv_source(i);
             x = if source == i {
-                let own = cache.layers[i].as_mut();
-                layer.forward(cfg, i, x, input, rope, start, own, None)
+                let own = cache.layers[i]
+                    .as_mut()
+                    .expect("a layer with its own keys and values");
+                layer.forward(cfg, i, x, input, rope, start, Kv::Own(own))
             } else {
-                let shared = cache.layers[source].as_ref();
-                layer.forward(cfg, i, x, input, rope, start, None, shared)
+                let shared = cache.layers[source]
+                    .as_ref()
+                    .expect("the source layer's keys and values");
+                layer.forward(cfg, i, x, input, rope, start, Kv::Shared(shared))
             };
         }
         cache.len += t;
