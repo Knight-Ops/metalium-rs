@@ -456,6 +456,48 @@ mod silicon {
     }
 }
 
+/// The cabled pairs between two cards on silicon, waiting up to `timeout` for
+/// at least `want` of them to be up rather than failing at once: a link's base
+/// firmware can be down for a moment, or for good after a fault (run
+/// `1795965092`: X 3 down after an E1 ran on NoC #0, until a card reset). Each
+/// attempt and the tiles' port states are printed; past the timeout, the panic
+/// names the links that are up and says to reset the cards.
+pub fn wait_for_links<T: tt_device::Transport, U: tt_device::Transport>(
+    a: &mut tt_device::Device<T>,
+    wa: &tt_device::Window,
+    b: &mut tt_device::Device<U>,
+    wb: &tt_device::Window,
+    want: usize,
+    timeout: std::time::Duration,
+) -> Vec<tt_kernels::link::Link> {
+    let (ga, gb) = (a.ethernet_grid(wa).unwrap(), b.ethernet_grid(wb).unwrap());
+    let started = std::time::Instant::now();
+    let mut attempts = 0u32;
+    loop {
+        attempts += 1;
+        let links = tt_kernels::link::discover(a, wa, &ga, b, wb, &gb).unwrap();
+        if links.len() >= want {
+            if attempts > 1 {
+                println!(
+                    "MEASURE links: {} up after {attempts} attempts, {:?}",
+                    links.len(),
+                    started.elapsed()
+                );
+            }
+            return links;
+        }
+        if started.elapsed() > timeout {
+            let up: Vec<(u8, u8)> = links.iter().map(|l| (l.a.x(), l.b.x())).collect();
+            panic!(
+                "only {} of {want} links up after {timeout:?} ({up:?}, as (card 0 X, card 1 X)): \
+                 a link that stays down needs a card reset (`tt-smi -r`)",
+                links.len()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -373,11 +373,508 @@ fn train<B: AutodiffBackend>(
     }
 }
 
+/// What `--resident-data` may hold on a card: the training set (~200 MB as stored) with room.
+const RESIDENT_BUDGET: u64 = 512 << 20;
+
+/// `--resident-data`: the first `samples` training images and their labels kept on `device`
+/// (`burn_tt::resident`), opt-in and bounded by [`RESIDENT_BUDGET`].
+fn resident_set(
+    train: &Split,
+    samples: usize,
+    device: &TtDevice,
+) -> burn_tt::resident::ResidentSet {
+    let labels: Vec<i32> = train.labels[..samples]
+        .iter()
+        .map(|&l| i32::from(l))
+        .collect();
+    burn_tt::resident::ResidentSet::upload(
+        device,
+        vec![
+            TensorData::new(train.images[..samples * PIXELS].to_vec(), [samples, PIXELS]),
+            TensorData::new(labels, [samples]),
+        ],
+        RESIDENT_BUDGET,
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("--resident-data: {e}");
+        std::process::exit(1);
+    })
+}
+
+/// Rows `[at, at + BATCH)`: a batch's indices into the resident set.
+fn rows_from(at: usize) -> Vec<u32> {
+    (at..at + BATCH).map(|r| r as u32).collect()
+}
+
+/// The batch `idx` (a trace input: an I32 index tensor) names in `set`, selected on the card, as
+/// the autodiff tensors a step takes.
+fn resident_batch(
+    set: &burn_tt::resident::ResidentSet,
+    idx: &burn_tt::TtTensor,
+) -> (
+    Tensor<Autodiff<TtBackend>, 2>,
+    Tensor<Autodiff<TtBackend>, 1, Int>,
+) {
+    let idx = Tensor::<TtBackend, 1, Int>::from_primitive(idx.clone());
+    let n = idx.dims()[0];
+    let mut cols = set.batch(&idx).into_iter();
+    let x = cols
+        .next()
+        .and_then(|c| c.float())
+        .expect("the images column");
+    let y = cols
+        .next()
+        .and_then(|c| c.int())
+        .expect("the labels column");
+    (Tensor::from_inner(x), Tensor::from_inner(y.reshape([n])))
+}
+
+/// Data-parallel training (`tt_mnist::dp`): a replica on each of `devices`, rank `r` training
+/// images `[from + r * BATCH, from + (r + 1) * BATCH)` of each step's `devices.len() * BATCH`,
+/// the gradients averaged across the ranks in rank order by `reducer`, then each replica's SGD
+/// step. The losses reported are rank 0's; accuracy is rank 0's replica's (all replicas hold the
+/// same bits).
+#[allow(clippy::too_many_arguments)]
+fn train_dp<B: AutodiffBackend, R: tt_mnist::dp::Reducer<B::InnerBackend>>(
+    train: &Split,
+    test: &Split,
+    init: &Init,
+    epochs: usize,
+    max_steps: usize,
+    devices: &[B::Device],
+    reducer: &R,
+    report: impl Fn(usize, f32),
+) -> Run {
+    use tt_mnist::dp;
+    let n = devices.len();
+    let t0 = Instant::now();
+    let replicas = dp::replicate(Classifier::<B>::new(init, &devices[0]), devices);
+    let mut optims: Vec<_> = devices.iter().map(|_| SgdConfig::new().init()).collect();
+    let loss_fns: Vec<_> = devices
+        .iter()
+        .map(|d| CrossEntropyLossConfig::new().init(d))
+        .collect();
+    let per_step = n * BATCH;
+    let samples = train.n - train.n % per_step;
+    // Each card holds the training images once; each batch is a view of them.
+    let images: Vec<Tensor<B, 2>> = devices
+        .iter()
+        .map(|d| {
+            Tensor::from_data(
+                TensorData::new(train.images[..samples * PIXELS].to_vec(), [samples, PIXELS]),
+                (d, init.dtype),
+            )
+            .to_device(d)
+        })
+        .collect();
+    let preload = t0.elapsed();
+    let calls = burn_tt::device_time();
+
+    let t0 = Instant::now();
+    let mut first = Duration::ZERO;
+    let mut losses = Vec::new();
+    let mut step = 0;
+    let mut replicas = replicas;
+    'epochs: for _ in 0..epochs {
+        for from in (0..samples).step_by(per_step) {
+            if step == max_steps {
+                break 'epochs;
+            }
+            let (next, rank_losses) = dp::step(
+                replicas,
+                &mut optims,
+                LR,
+                reducer,
+                burn_tt::distributed::ReduceOp::Mean,
+                |m, r| {
+                    let at = from + r * BATCH;
+                    let x = images[r].clone().slice([at..at + BATCH, 0..PIXELS]);
+                    let y = labels::<B>(train, at, BATCH, &devices[r]);
+                    loss_fns[r].forward(m.forward(x).cast(FloatDType::F32), y)
+                },
+            );
+            replicas = next;
+            if step % 100 == 0 {
+                let l = rank_losses[0].clone().into_scalar().elem::<f32>();
+                report(step, l);
+                losses.push((step, l));
+            }
+            if step == 0 {
+                first = t0.elapsed();
+            }
+            step += 1;
+        }
+    }
+    let train_time = t0.elapsed();
+
+    let model = replicas.swap_remove(0).valid();
+    let device = &devices[0];
+    let mut right = 0usize;
+    let eval_batch = if init.cnn.is_some() { BATCH } else { 1000 };
+    for from in (0..test.n).step_by(eval_batch) {
+        let m = eval_batch.min(test.n - from);
+        let x = Tensor::<B::InnerBackend, 2>::from_data(
+            TensorData::new(
+                test.images[from * PIXELS..(from + m) * PIXELS].to_vec(),
+                [m, PIXELS],
+            ),
+            (device, init.dtype),
+        );
+        let pred = model
+            .forward(x)
+            .argmax(1)
+            .reshape([m])
+            .into_data()
+            .convert::<i32>()
+            .to_vec::<i32>()
+            .expect("predictions");
+        right += pred
+            .iter()
+            .zip(&test.labels[from..from + m])
+            .filter(|(p, l)| **p == i32::from(**l))
+            .count();
+    }
+    Run {
+        calls,
+        losses,
+        accuracy: right as f64 / test.n as f64,
+        preload,
+        train: train_time,
+        first,
+        steps: step,
+    }
+}
+
+/// [`train_dp`] as `tt_mnist::dp::TracedDp`: step 0 captured on every card, the steps after it
+/// replayed, each card's batch written into its forward and backward trace and the peers'
+/// gradients into its update trace. With `ethernet`, `tt_mnist::dp::TracedDpMesh` instead: one
+/// trace a card, the gradients exchanged over the cards' Ethernet inside it.
+#[allow(clippy::too_many_arguments)]
+fn train_dp_traced(
+    train: &Split,
+    test: &Split,
+    init: &Init,
+    epochs: usize,
+    max_steps: usize,
+    devices: &[TtDevice],
+    ethernet: bool,
+    resident: bool,
+    report: impl Fn(usize, f32),
+) -> Run {
+    use burn_tt::InputPayload;
+    use tt_mnist::dp::{self, TracedDp, TracedDpMesh};
+    use tt_mnist::trace::{primitive_float, primitive_int};
+    type Ad = Autodiff<TtBackend>;
+    let n = devices.len();
+    let t0 = Instant::now();
+    let replicas = dp::replicate(Classifier::<Ad>::new(init, &devices[0]), devices);
+    let mut optims: Vec<_> = devices.iter().map(|_| SgdConfig::new().init()).collect();
+    let per_step = n * BATCH;
+    let samples = train.n - train.n % per_step;
+    let batch = |from: usize, r: usize| {
+        let at = from + r * BATCH;
+        (
+            train.images[at * PIXELS..(at + BATCH) * PIXELS].to_vec(),
+            train.labels[at..at + BATCH]
+                .iter()
+                .map(|&l| i32::from(l))
+                .collect::<Vec<i32>>(),
+        )
+    };
+    let sets: Vec<burn_tt::resident::ResidentSet> = match resident {
+        true => devices
+            .iter()
+            .map(|d| resident_set(train, samples, d))
+            .collect(),
+        false => Vec::new(),
+    };
+    let inputs: Vec<Vec<burn_tt::TtTensor>> = devices
+        .iter()
+        .enumerate()
+        .map(|(r, d)| {
+            if resident {
+                let idx = sets[r]
+                    .indices(&rows_from(r * BATCH))
+                    .expect("rows of the set")
+                    .into_primitive();
+                return vec![idx];
+            }
+            let (x, y) = batch(0, r);
+            let x = primitive_float(Tensor::<Ad, 2>::from_data(
+                TensorData::new(x, [BATCH, PIXELS]),
+                d,
+            ));
+            let y = primitive_int(Tensor::<Ad, 1, Int>::from_data(
+                TensorData::new(y, [BATCH]),
+                d,
+            ));
+            x.ensure_resident();
+            y.ensure_resident();
+            vec![x, y]
+        })
+        .collect();
+    let loss_fns: Vec<_> = devices
+        .iter()
+        .map(|d| CrossEntropyLossConfig::new().init(d))
+        .collect();
+    let preload = t0.elapsed();
+    let calls = burn_tt::device_time();
+
+    let t0 = Instant::now();
+    let loss = |m: &Classifier<Ad>, ins: &[burn_tt::TtTensor]| {
+        // The last input is an int tensor on the rank's card: its labels, or its indices.
+        let device =
+            Tensor::<Ad, 1, Int>::from_inner(Tensor::from_primitive(ins[ins.len() - 1].clone()))
+                .device();
+        let r = devices
+            .iter()
+            .position(|d| *d == device)
+            .expect("a rank's device");
+        let (x, y) = if resident {
+            resident_batch(&sets[r], &ins[0])
+        } else {
+            (
+                Tensor::<Ad, 2>::from_inner(Tensor::from_primitive(
+                    burn::tensor::TensorPrimitive::Float(ins[0].clone()),
+                )),
+                Tensor::<Ad, 1, Int>::from_inner(Tensor::from_primitive(ins[1].clone())),
+            )
+        };
+        loss_fns[r].forward(m.forward(x.cast(init.dtype)).cast(FloatDType::F32), y)
+    };
+    /// Two traces a card, the all-reduce host-staged between them; or one, over Ethernet.
+    enum Traced<M> {
+        Two(TracedDp<M>),
+        One(TracedDpMesh<M>),
+    }
+    let (traced, first_losses) = if ethernet {
+        let pair = [devices[0], devices[1]];
+        TracedDpMesh::capture(pair, replicas, &mut optims, LR, &inputs, loss)
+            .map(|(t, l)| (Traced::One(t), l))
+    } else {
+        TracedDp::capture(replicas, &mut optims, LR, &inputs, loss)
+            .map(|(t, l)| (Traced::Two(t), l))
+    }
+    .unwrap_or_else(|e| panic!("capturing the data-parallel step: {e}"));
+    let first = t0.elapsed();
+    report(0, first_losses[0]);
+    let mut losses = vec![(0, first_losses[0])];
+    let mut step = 1;
+    let mut breakdown = tt_mnist::dp::DpBreakdown::default();
+    'epochs: for _ in 0..epochs {
+        for from in (0..samples).step_by(per_step) {
+            if step >= max_steps {
+                break 'epochs;
+            }
+            if step == 1 && from == 0 {
+                continue;
+            }
+            let batches = (0..n)
+                .map(|r| {
+                    if resident {
+                        return vec![InputPayload::Bits(rows_from(from + r * BATCH))];
+                    }
+                    let (x, y) = batch(from, r);
+                    vec![
+                        InputPayload::F32(x),
+                        InputPayload::Bits(y.into_iter().map(|v| v as u32).collect()),
+                    ]
+                })
+                .collect();
+            let started = Instant::now();
+            let t = match &traced {
+                Traced::Two(t) => t.step(batches),
+                Traced::One(t) => t.step(batches),
+            }
+            .unwrap_or_else(|e| panic!("replaying data-parallel step {step}: {e}"));
+            breakdown.add(&t, started.elapsed());
+            if step % 100 == 0 || step + 1 == max_steps {
+                report(step, t.losses[0]);
+                losses.push((step, t.losses[0]));
+            }
+            step += 1;
+        }
+    }
+    let train_time = t0.elapsed();
+    println!("{breakdown}");
+
+    let model = match &traced {
+        Traced::Two(t) => t.replicas[0].clone(),
+        Traced::One(t) => t.replicas[0].clone(),
+    }
+    .valid();
+    let device = &devices[0];
+    let mut right = 0usize;
+    let eval_batch = if init.cnn.is_some() { BATCH } else { 1000 };
+    for from in (0..test.n).step_by(eval_batch) {
+        let m = eval_batch.min(test.n - from);
+        let x = Tensor::<TtBackend, 2>::from_data(
+            TensorData::new(
+                test.images[from * PIXELS..(from + m) * PIXELS].to_vec(),
+                [m, PIXELS],
+            ),
+            (device, init.dtype),
+        );
+        let pred = model
+            .forward(x)
+            .argmax(1)
+            .reshape([m])
+            .into_data()
+            .convert::<i32>()
+            .to_vec::<i32>()
+            .expect("predictions");
+        right += pred
+            .iter()
+            .zip(&test.labels[from..from + m])
+            .filter(|(p, l)| **p == i32::from(**l))
+            .count();
+    }
+    Run {
+        calls,
+        losses,
+        accuracy: right as f64 / test.n as f64,
+        preload,
+        train: train_time,
+        first,
+        steps: step,
+    }
+}
+
+/// `--data-parallel 0,1`: [`train_dp`] on the cards, and with `--host` the same steps on
+/// burn-flex (the oracle: same shards, same fold order).
+/// Open `cards` for data-parallel training: each on its own, or with `--ethernet` the two as
+/// a mesh pair (`burn_tt::mesh_pair`), whose guards detach them.
+fn open_cards(a: &Args, cards: &[u16]) -> (Vec<TtDevice>, Vec<burn_tt::AttachGuard>) {
+    let devices: Vec<TtDevice> = cards.iter().map(|&c| TtDevice::new(c)).collect();
+    let tile = match &a.topology {
+        Topology::Single { tile, .. } => *tile,
+        Topology::Cards { .. } => unreachable!("refused by args()"),
+    };
+    if a.ethernet {
+        let pair = [devices[0], devices[1]];
+        let guards =
+            burn_tt::mesh_pair::attach_kmd(pair, tile, burn_tt::mesh_pair::PairConfig::default())
+                .unwrap_or_else(|e| {
+                    eprintln!("could not open cards {cards:?} as a mesh pair: {e}");
+                    std::process::exit(1);
+                });
+        return (devices, guards);
+    }
+    for (&card, &device) in cards.iter().zip(&devices) {
+        let topology = Topology::Single { card, tile };
+        if let Err(e) = burn_tt::init(device, TtConfig::default().topology(topology)) {
+            eprintln!("could not open card {card}: {e}");
+            std::process::exit(1);
+        }
+    }
+    (devices, Vec::new())
+}
+
+fn data_parallel(a: &Args, cards: &[u16], train: &Split, test: &Split, init: &Init) {
+    let (devices, guards) = open_cards(a, cards);
+    let n = cards.len();
+    println!(
+        "data-parallel over cards {cards:?}: a replica on each, {BATCH} images a card a step \
+         ({} a step), gradients averaged in card order ({} all-reduce), {}:",
+        n * BATCH,
+        if a.ethernet {
+            "Ethernet"
+        } else {
+            "host-staged"
+        },
+        match (a.train_trace, a.ethernet) {
+            (true, true) => "traced (one trace a card; step 0 captured)",
+            (true, false) => "traced (two traces a card; step 0 captured)",
+            _ => "eager",
+        }
+    );
+    let before = burn_tt::tensor_traffic();
+    let report = |step: usize, loss: f32| println!("  step {step:>5}   loss {loss:.4}");
+    let card = if a.train_trace {
+        train_dp_traced(
+            train, test, init, a.epochs, a.steps, &devices, a.ethernet, a.resident, report,
+        )
+    } else if a.ethernet {
+        train_dp::<Autodiff<TtBackend>, _>(
+            train,
+            test,
+            init,
+            a.epochs,
+            a.steps,
+            &devices,
+            &tt_mnist::dp::EthReducer,
+            report,
+        )
+    } else {
+        train_dp::<Autodiff<TtBackend>, _>(
+            train,
+            test,
+            init,
+            a.epochs,
+            a.steps,
+            &devices,
+            &tt_mnist::dp::TtReducer,
+            report,
+        )
+    };
+    let moved = burn_tt::tensor_traffic() - before;
+    for d in devices {
+        let _ = detach(d);
+    }
+    drop(guards);
+    println!("\non the cards:");
+    card.print_steps();
+    println!(
+        "  images a second, after the first step     {:.0}",
+        (n * BATCH) as f64 / (card.steady_ms() / 1e3)
+    );
+    print_calls(&card.calls, card.train, card.steps.max(1), "step");
+    println!(
+        "  loss (rank 0)                             {:.4} -> {:.4}",
+        card.losses.first().map_or(f32::NAN, |l| l.1),
+        card.losses.last().map_or(f32::NAN, |l| l.1)
+    );
+    println!(
+        "  test accuracy                             {:.2}%",
+        card.accuracy * 100.0
+    );
+    println!(
+        "  tensor data over PCIe, whole run          {:.1} MB up (incl. the datasets), {:.2} MB down",
+        moved.uploaded as f64 / 1e6,
+        moved.downloaded as f64 / 1e6
+    );
+    if a.host {
+        println!(
+            "\non the host CPU (burn-flex), the same data-parallel steps, same initial weights:"
+        );
+        let flex = vec![FlexDevice; n];
+        let host = train_dp::<Autodiff<Flex>, _>(
+            train,
+            test,
+            init,
+            a.epochs,
+            a.steps,
+            &flex,
+            &tt_mnist::dp::Fold,
+            |_, _| {},
+        );
+        host.print_steps();
+        println!(
+            "  test accuracy                             {:.2}%",
+            host.accuracy * 100.0
+        );
+        for ((s, c), (_, h)) in card.losses.iter().zip(&host.losses) {
+            println!("  step {s:>5}   loss card {c:.6}   burn-flex {h:.6}");
+        }
+    }
+}
+
 /// Train MNIST using hardware-traced execution (`TracedTrainingStep`).
 ///
 /// The forward pass, cross-entropy loss, backward pass, optimizer parameter updates,
 /// and in-place GDDR weight buffer updates are captured into a single hardware command stream.
 /// Subsequent steps replay the stream in hardware without host op construction.
+#[allow(clippy::too_many_arguments)]
 fn train_traced(
     train_split: &Split,
     test_split: &Split,
@@ -385,6 +882,7 @@ fn train_traced(
     epochs: usize,
     max_steps: usize,
     device: &TtDevice,
+    resident: bool,
     report: impl Fn(usize, f32),
 ) -> Run {
     use burn_tt::{InputPayload, TracedTrainingStep};
@@ -415,11 +913,22 @@ fn train_traced(
         device,
     );
     let y0 = labels::<Autodiff<TtBackend>>(train_split, 0, BATCH, device);
-    let xp = primitive_float(x0.clone());
-    let yp = primitive_int(y0.clone());
+    let set = resident.then(|| resident_set(train_split, samples, device));
+    let ins: Vec<burn_tt::TtTensor> = match &set {
+        Some(set) => vec![set
+            .indices(&rows_from(0))
+            .expect("rows of the set")
+            .into_primitive()],
+        None => vec![primitive_float(x0.clone()), primitive_int(y0.clone())],
+    };
+    let refs: Vec<&burn_tt::TtTensor> = ins.iter().collect();
 
     let t0_train = Instant::now();
-    let (traced_step, first_loss) = TracedTrainingStep::capture(&[&xp, &yp], || {
+    let (traced_step, first_loss) = TracedTrainingStep::capture(&refs, || {
+        let (x0, y0) = match &set {
+            Some(set) => resident_batch(set, &ins[0]),
+            None => (x0, y0),
+        };
         let loss = loss_fn.forward(model.forward(x0.cast(init.dtype)).cast(FloatDType::F32), y0);
         let grads = GradientsParams::from_grads(loss.backward(), &model);
         let new_model = optim.step(LR, model.clone(), grads);
@@ -442,14 +951,18 @@ fn train_traced(
             if step == 1 && from == 0 {
                 continue;
             }
-            let x_data = train_split.images[from * PIXELS..(from + BATCH) * PIXELS].to_vec();
-            let y_data: Vec<u32> = train_split.labels[from..from + BATCH]
-                .iter()
-                .map(|&l| i32::from(l) as u32)
-                .collect();
-
+            let payloads = if resident {
+                vec![InputPayload::Bits(rows_from(from))]
+            } else {
+                let x_data = train_split.images[from * PIXELS..(from + BATCH) * PIXELS].to_vec();
+                let y_data: Vec<u32> = train_split.labels[from..from + BATCH]
+                    .iter()
+                    .map(|&l| i32::from(l) as u32)
+                    .collect();
+                vec![InputPayload::F32(x_data), InputPayload::Bits(y_data)]
+            };
             let timing = traced_step
-                .step(vec![InputPayload::F32(x_data), InputPayload::Bits(y_data)])
+                .step(payloads)
                 .unwrap_or_else(|e| panic!("replaying training step {step}: {e}"));
 
             if step % 100 == 0 || step == max_steps - 1 {
@@ -795,10 +1308,18 @@ struct Args {
     fusion: bool,
     /// `--hidden H1,H2,...`: hidden layer sizes.
     hidden: Vec<usize>,
+    /// `--data-parallel 0,1`: one replica a card, each its own batch, gradients all-reduced.
+    data_parallel: Option<Vec<u16>>,
+    /// `--ethernet`: with `--data-parallel`, the all-reduce over the cards' Ethernet
+    /// (`burn_tt::mesh_pair`), and traced as one trace a card.
+    ethernet: bool,
+    /// `--resident-data`: traced MNIST training reads its batches from the training set kept on
+    /// the card (`burn_tt::resident`), a replay writing row indices instead of a batch.
+    resident: bool,
 }
 
 const USAGE: &str = "\
-usage: tt-mnist [--card N | --cards 0,1] [--tiles T] [--epochs E] [--steps S] [--host] [--activation A]
+usage: tt-mnist [--card N | --cards 0,1 | --data-parallel 0,1] [--tiles T] [--epochs E] [--steps S] [--host] [--activation A]
        tt-mnist --infer [--trace] [--batch B] [--passes P] [--card N | --cards 0,1] [--tiles T] [--host]
        tt-mnist --model transformer [--steps S] [--card N] [--tiles T] [--eager]
 
@@ -815,6 +1336,18 @@ usage: tt-mnist [--card N | --cards 0,1] [--tiles T] [--epochs E] [--steps S] [-
                 replaying the steps after it, is the default on one card without --fusion)
   --train-trace train with a hardware trace (the default where it applies)
   --fusion      enable Burn kernel fusion on device
+  --data-parallel 0,1
+                data-parallel training: a model replica on each card, each training its own
+                batch of 64, gradients averaged across the cards in card order (host-staged
+                all-reduce, burn_tt::distributed); traced (two traces a card) unless --eager.
+                With --host, the same data-parallel steps on burn-flex
+  --resident-data
+                traced MNIST training reads each batch from the training set kept on the card
+                (uploaded once, ~200 MB a card, bounded by 512 MiB), a step writing row indices
+                instead of the batch (burn_tt::resident)
+  --ethernet    with --data-parallel on two cards: the all-reduce over the cards' Ethernet
+                (each gradient copied card to card as its tiles, no host), and traced as one
+                trace a card
   --infer       benchmark inference alone: no training, the forward pass over
                 the test set (untrained weights), so it profiles on its own
                 (`TT_PROFILE`)
@@ -846,6 +1379,9 @@ fn args() -> Result<Args, String> {
         train_trace: false,
         fusion: false,
         hidden: vec![512, 256],
+        data_parallel: None,
+        ethernet: false,
+        resident: false,
     };
     let mut tiles = None;
     let mut train_trace = None;
@@ -882,6 +1418,20 @@ fn args() -> Result<Args, String> {
                     return Err(format!("--hidden needs at least one layer size\n\n{USAGE}"));
                 }
             }
+            "--data-parallel" => {
+                let v = value()?;
+                let cards = v
+                    .split(',')
+                    .map(|c| c.trim().parse::<u16>())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| format!("--data-parallel {v}: expected card numbers, e.g. 0,1"))?;
+                if cards.len() < 2 || (1..cards.len()).any(|i| cards[..i].contains(&cards[i])) {
+                    return Err(format!("--data-parallel {v}: at least two distinct cards"));
+                }
+                a.data_parallel = Some(cards);
+            }
+            "--ethernet" => a.ethernet = true,
+            "--resident-data" => a.resident = true,
             "--train-trace" => train_trace = Some(true),
             "--eager" => train_trace = Some(false),
             "--fusion" => a.fusion = true,
@@ -936,6 +1486,30 @@ fn args() -> Result<Args, String> {
         train_trace.unwrap_or(matches!(a.topology, Topology::Single { .. }) && !a.fusion);
     if a.bf16 && (a.transformer || matches!(a.topology, Topology::Cards { .. })) {
         return Err("--bf16 currently requires MNIST execution on one card".into());
+    }
+    if a.data_parallel.is_some() {
+        if a.bf16 || a.infer || a.fusion || a.cnn {
+            return Err(
+                "--data-parallel trains the MLP or the transformer in F32 for now: no --bf16, \
+                 --infer, --fusion or --model cnn"
+                    .into(),
+            );
+        }
+        if matches!(a.topology, Topology::Cards { .. }) {
+            return Err("--data-parallel names its cards: no --cards".into());
+        }
+        // Traced unless `--eager`, as on one card.
+        a.train_trace = train_trace.unwrap_or(true);
+    }
+    if a.resident && (a.transformer || a.infer || !a.train_trace) {
+        return Err(
+            "--resident-data is for traced MNIST training (one card or --data-parallel): no \
+             --model transformer, --infer or --eager"
+                .into(),
+        );
+    }
+    if a.ethernet && a.data_parallel.as_ref().map(Vec::len) != Some(2) {
+        return Err("--ethernet joins the two cards --data-parallel names (e.g. 0,1)".into());
     }
     Ok(a)
 }
@@ -1020,6 +1594,10 @@ fn main() {
         init.dtype
     );
 
+    if let Some(cards) = &a.data_parallel {
+        return data_parallel(&a, cards, &train_split, &test_split, &init);
+    }
+
     let device = TtDevice::new(0);
     if let Err(e) = burn_tt::init(device, TtConfig::default().topology(a.topology.clone())) {
         eprintln!("could not open the card: {e}");
@@ -1067,7 +1645,14 @@ fn main() {
     }
     let before = burn_tt::tensor_traffic();
     let card = if a.train_trace {
-        println!("training with hardware trace (step 0 capture, subsequent steps replayed):");
+        println!(
+            "training with hardware trace (step 0 capture, subsequent steps replayed){}:",
+            if a.resident {
+                ", each batch selected on the card from the resident training set"
+            } else {
+                ""
+            }
+        );
         train_traced(
             &train_split,
             &test_split,
@@ -1075,6 +1660,7 @@ fn main() {
             a.epochs,
             a.steps,
             &device,
+            a.resident,
             |step, loss| println!("  step {step:>5}   loss {loss:.4}"),
         )
     } else if a.fusion {
@@ -1184,6 +1770,9 @@ fn transformer_benchmark(a: &Args) {
         tf::LR
     );
     let weights = tf::init(59);
+    if let Some(cards) = &a.data_parallel {
+        return transformer_data_parallel(a, cards, &weights, steps);
+    }
     let device = TtDevice::new(0);
     if let Err(e) = burn_tt::init(device, TtConfig::default().topology(a.topology.clone())) {
         eprintln!("could not open the card: {e}");
@@ -1232,4 +1821,70 @@ fn transformer_benchmark(a: &Args) {
     );
     println!("\nburn-tt per op, whole run (tt: native implementation; unsupported: required method without an implementation):");
     print!("{report}");
+}
+
+/// `--model transformer --data-parallel 0,1`: a replica on each card, rank `r` training step
+/// `s * n + r`'s batch, against one card's time a step and the burn-flex data-parallel oracle.
+fn transformer_data_parallel(
+    a: &Args,
+    cards: &[u16],
+    weights: &[burn::tensor::TensorData],
+    steps: usize,
+) {
+    use tt_mnist::transformer as tf;
+    let (devices, guards) = open_cards(a, cards);
+    let n = cards.len();
+    println!(
+        "data-parallel over cards {cards:?}: {} sequences a card a step ({} a step), {}:",
+        tf::BATCH,
+        n * tf::BATCH,
+        match (a.train_trace, a.ethernet) {
+            (true, true) => "traced, one trace a card, the all-reduce over Ethernet",
+            (true, false) => "traced, two traces a card, the all-reduce host-staged",
+            (false, true) => "eager, the all-reduce over Ethernet",
+            (false, false) => "eager, the all-reduce host-staged",
+        }
+    );
+    let before = burn_tt::tensor_traffic();
+    let card = if a.train_trace {
+        tf::train_dp_traced(weights, steps, &devices, a.ethernet)
+            .unwrap_or_else(|e| panic!("traced data-parallel transformer training failed: {e}"))
+    } else if a.ethernet {
+        tf::train_dp::<Autodiff<TtBackend>, _>(weights, steps, &devices, &tt_mnist::dp::EthReducer)
+    } else {
+        tf::train_dp::<Autodiff<TtBackend>, _>(weights, steps, &devices, &tt_mnist::dp::TtReducer)
+    };
+    let moved = burn_tt::tensor_traffic() - before;
+    for d in devices {
+        let _ = detach(d);
+    }
+    drop(guards);
+    let host = tf::train_dp::<Autodiff<Flex>, _>(
+        weights,
+        steps,
+        &vec![FlexDevice; n],
+        &tt_mnist::dp::Fold,
+    );
+    let ms = |d: Option<Duration>| d.map_or(f64::NAN, |d| d.as_secs_f64() * 1e3);
+    let (c, h) = (ms(card.steady()), ms(host.steady()));
+    println!("\n{steps} data-parallel steps, time per step after the first:");
+    println!(
+        "  burn-tt ({n} cards)   {c:8.2} ms/step   first step {:.2} ms   {:.0} sequences/s",
+        ms(card.times.first().copied()),
+        (n * tf::BATCH) as f64 / (c / 1e3)
+    );
+    println!("  burn-flex (host)    {h:8.2} ms/step (the same data-parallel steps)");
+    println!(
+        "  loss (rank 0)       cards {:.4} -> {:.4}, burn-flex {:.4} -> {:.4}",
+        card.losses[0],
+        card.losses[steps - 1],
+        host.losses[0],
+        host.losses[steps - 1]
+    );
+    println!(
+        "  tensor data over PCIe   {:.2} MB up, {:.2} MB down ({:.1} KB a step)",
+        moved.uploaded as f64 / 1e6,
+        moved.downloaded as f64 / 1e6,
+        (moved.uploaded + moved.downloaded) as f64 / 1e3 / steps as f64
+    );
 }

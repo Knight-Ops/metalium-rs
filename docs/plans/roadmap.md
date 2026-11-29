@@ -245,7 +245,7 @@ The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -
   - grouped and 3-D convolutions;
   - pooling with `C % 32 != 0`.
 - [ ] **A BF16 training contract** (BF16 compute, FP32 master) with a loss-curve bound against F32 (ADR 0006).
-- [ ] **LoRA adapters** on the generic Llama loader. A gate fine-tunes SmolLM2-1.7B or Qwen3-0.6B, timed beside tt-train on the same card.
+- [ ] **LoRA adapters** on the generic Llama loader. A gate fine-tunes SmolLM2-1.7B or Qwen3-0.6B, timed beside tt-train on the same card. Data-parallel fine-tuning over two cards builds on it ([data-parallel-training.md](data-parallel-training.md) Phase 5: the adapters' 18-25 MB a step host-staged).
 - [ ] **B15 leftovers:** a real `Learner` run (stateful optimizer record); one `burn-onnx` model (deferred).
 - [ ] **Mixed-precision leftovers:** BFP under autodiff; half formats against a per-matmul reference.
 
@@ -271,19 +271,33 @@ Design decisions of 2026-10-14 stand:
 
 The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 
-- [ ] **F2: one Ethernet hop** with the E1 movers, 4-16 KiB, no host. The go/no-go for tensor parallelism (kill ~20 us; tt-metal's all-gather ~5 us). F13: the QSFP topology.
-- [ ] **Per-card sessions on every tile, with a spread** (a `Fabric` opens one tile per chip today).
-- [ ] **Fast card-to-card `to_device` over Ethernet** (a host round trip today).
-- [ ] **Tensor placement:** one card, replicated, split.
+- **Tensor parallelism lane** (branch `tp-mesh`): [tensor-parallelism.md](tensor-parallelism.md) has the contract, the prediction (the 1.7B 7.66 -> ~6.3 ms a step, bit for bit) and the kill criteria; the boxes below marked T1-T4 are its phases. T1-T3 built 2026-11-29 (E1 queue mode, vectored transfers, `tt_kernels::mesh`) and measured on silicon (an exchange 2.5-3.0 us on the E1s; 38.7 us as the mesh pays it today, being taken apart). TP is a fundamental feature (owner, 2026-11-29), Inkling first; E1 hangs found and fixed 2026-11-29 (E1 shared base firmware's NoC #0; every E1 on NoC #1 since, 40 of 40 clean); next, Z0 of [zero-copy.md](../proposals/zero-copy.md) (the exchange's ~33 us taken apart).
+- [ ] **F2: one Ethernet hop** with the E1 movers, 4-16 KiB, no host (T1). The go/no-go for tensor parallelism (kill: a device-driven exchange above 15 us; tt-metal's all-gather ~5 us). F13: the QSFP topology.
+- [ ] **Per-card sessions on every tile, with a spread** (a `Fabric` opens one tile per chip today; T2).
+- [ ] **Fast card-to-card `to_device` over Ethernet** (a host round trip today; T1's queue mode, T3).
+- [ ] **Tensor placement:** one card, replicated, split (T4).
 - [ ] **Per-card submission;** cross-card send/wait entries in trace streams.
-- [ ] **Tensor parallelism** for models past one card (`N`-split products and all-gather; [sram-residency-and-multi-card-decode.md](../proposals/sram-residency-and-multi-card-decode.md)). Qwen3.8-27B is local.
-- [ ] **Data-parallel training,** B14 `DistributedBackend`: a host all-reduce (the oracle), then the Ethernet ring.
+- [ ] **Tensor parallelism** for models past one card (`N`-split products and all-gather; [tensor-parallelism.md](tensor-parallelism.md) T4-T5): the 1.7B's decode first, then Inkling 2 Mini by experts. Qwen3.8-27B is local, out of scope for now.
+- [ ] **Data-parallel training,** B14 `DistributedBackend`: a host all-reduce (the oracle), then the Ethernet ring. Plan, contract, predictions and gates: [data-parallel-training.md](data-parallel-training.md).
+  - [x] The fixed-order all-reduce (`burn_tt::distributed`, host-staged behind a `Transport` seam; the fold on the cards) and `DistributedBackend for TtBackend` (feature `distributed`, composing with `Fusion<TtBackend>`), 2026-11-29: `burn-tt/tests/distributed.rs`, `step293_dp_all_reduce` (ttsim `bh_x2`/`bh_x4`) pass.
+  - [x] `tt-mnist --data-parallel 0,1` (MLP and transformer; traced by default as two traces a card, `--eager`), `tt_mnist::dp` with the burn-flex DP oracle; `step295_dp_traced` (ttsim: traced equals eager bit for bit) passes.
+  - [x] On cards 0 and 1 (owner, 2026-11-29): `step293_dp_all_reduce` 3/3 (`1795961031`) and `step295_dp_traced` 1/1 (`1795961046`) pass. `step294_dp_mnist`'s first test failed (`1795961060`) on the gate's report check, the all-reduce's uploads charged "(outside an op)"; fixed (`dp_all_reduce` is a hand-written op) with an off-card check.
+  - [x] `step294_dp_mnist` 3/3 on cards 0 and 1 (`1795962490`); `tt-mnist`: MNIST 3.97 ms per 128 images (0.68x one card's throughput, predicted 1.1x: K3, metering next), the transformer 4.77 per 8 sequences (1.58x).
+  - [x] **MNIST's 2.6 ms over one card's step metered** (K3 fired): the gradients move at ~2.8 GB/s down and ~4.3 up a card with both cards at once, against 5.5-8 alone (the host is contended).
+  - [x] The Ethernet transport on the TP lane's `tt_kernels::mesh` (`burn_tt::mesh_pair`: gradients exchanged as their tiles, the fold on each card; `PairTrace`, one trace a card; `tt-mnist --data-parallel 0,1 --ethernet`), 2026-11-29: `step296_dp_ethernet` passes on ttsim `bh_x2` (bit for bit the host fold and the host-staged run). Predicted MNIST ~1.35-1.5x one card, the transformer ~1.7x (~1.95x with one exchange a step: bucketed over `Mesh::exchange_many` since 2026-11-29, E1 on NoC #1). Silicon after the TP lane moves E1 to NoC #1 (E1 on NoC #0 beside E0's base firmware: the leading hypothesis for the E1 hangs and lost credits).
+  - [x] On cards 0 and 1 (owner, 2026-11-29, E1 on NoC #1): `step296` 4/4 (`1795967663`), `step294`'s Ethernet test passes (`1795967676`). MNIST 2.92 ms per 128 images over Ethernet (0.93x one card; host-staged 0.80x), the transformer 4.45 per 8 (1.70x).
+  - [x] **The Ethernet step's miss metered** (owner, `c60e0eb`): MNIST 2.83 ms a step = a replay's issue 0.76 ms (both senders' lists reloaded over the BAR every replay, traces started card after card) + wait 1.60 (work, exchange, card 1's later start; the TP lane's ~0.5 us a KiB on the Tensix side of a traced exchange). Next, the TP lane's: lists resident in E1 (predicted MNIST ~2.1 ms, ~1.3x one card) and the Tensix-side cost. Z-#5 (parameters in place) killed: 1.7% of MNIST's step.
+  - [x] After the TP list fix (owner, `f4aa420`): MNIST 2.58 ms per 128 images (**1.00x** one card), the transformer 4.20 per 8 (**1.79x**, its prediction). MNIST's remaining host share is its traces' unit starts (2 x 120 `CALL`s a step at ~1.8 us, W9's "replay's start") and the cards issued in turn; levers: one write to start a trace's units (W9; MNIST ~1.2x), both cards issued concurrently (TP; with it ~1.5x).
+  - [x] Both cards issued at once (`2fa2a06`, `c5ba8ec`): MNIST 2.44 ms (~1.06x one card), the transformer 4.41 (worse than 4.20: a thread spawned per `Mesh::each_card` call). Next: a persistent card-1 thread in `Mesh` (TP), the replay-start fan-out (W9 lane).
+  - [x] Card 1 on a kept worker (`98f9547`, `3215cf9`): `step296` 5/5 on silicon; MNIST 2.26 ms per 128 images (~1.14x one card), the transformer 4.25 per 8 (~1.78x). Next: W9's card-side replay start (in progress; MNIST ~2.0 ms, ~1.3x predicted).
+  - [x] **W9's sync fix** merged (`26b7ee3`); at `05835e6`: `step296` 7/7 and `step294`'s Ethernet test on silicon; MNIST 1.82 ms per 128 images (**~1.23x** one card's 1.12), the transformer 4.25 per 8 (**~1.76x** one card's 3.73). Status and next steps: the plan's "Status for the owner".
+  - [x] **The batch from a resident dataset** (`burn_tt::resident`, general; `tt-mnist --resident-data`, opt-in), 2026-11-29: `step300` 3/3, `step294`'s resident test on silicon; one card 1.10 -> 1.05 ms, data-parallel over Ethernet 1.77-1.82 -> 1.62 ms (~1.29x one card).
 - [ ] **Pipelining** over card-to-card `to_device`; micro-batching later.
 - [ ] **9.11:** a device-resident mesh with chips concurrent, and `copy_into` on the mesh.
 - [ ] **Mesh training traces** (mesh inference traces work, step147).
 - [ ] **Ethernet pipelining:** both 800G links reach 27 GB/s (27% of the ceiling).
 - [ ] **The two-card accuracy gap** (0.9195 against 0.9196 after step 32).
-- [ ] **Packed BF16 over the mesh** (widened to F32 today).
+- [ ] **Packed BF16 over the mesh** (widened to F32 today; T4).
 - [ ] **Validate on a physical p300.**
 
 ## The external review of 2026-11-26 (owner: now, ahead of the order above)

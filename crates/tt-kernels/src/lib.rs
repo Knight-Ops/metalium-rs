@@ -36,6 +36,7 @@ pub mod link;
 pub mod loops;
 pub mod matmul;
 pub mod matrix_eltwise;
+pub mod mesh;
 pub mod mesh_trace;
 pub mod prng;
 pub mod profile;

@@ -14,6 +14,9 @@ The chronology is the [Change log](#change-log).
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [A sync, a read a unit](#a-sync-a-read-a-unit-2026-11-29-card-0) | 2026-11-29 | a drained queue's poll one uncached read, not five: MNIST training 1.31-1.34 -> 1.14-1.15 ms a step (-13%), 784-128-10 1.11-1.12 -> 0.91-0.96 (-16%), the transformer flat, the 1.7B batch-1 decode 7.81-7.82 -> 7.54-7.58 ms (-3.2%) |
 | [F3: the writer's drain bounded](#f3-the-writers-drain-bounded-2026-11-28-card-0) | 2026-11-28 | which writes the next op leaves alone, per op and unit (the profile mode's new F3 ceiling): decode 0.8-2.2% of a step as an upper bound, 0.6-1.1% pro rata, on the 1.7B at batch 1 and 32 and Qwen3.5-4B; Qwen's 16-token prefill chunk 4.7-5.3% / 2.9-3.5%. Killed for decode, not built |
+| [Data-parallel training over the cards' Ethernet](#data-parallel-training-over-the-cards-ethernet-2026-11-29-cards-0-and-1) | 2026-11-29 | MNIST 2.92 ms per 128 images over Ethernet (0.93x one card; host-staged 0.80x; predicted ~1.5x), the transformer 4.45 per 8 (1.70x); bit for bit the host-staged runs |
+| [Data-parallel training on two cards, host-staged](#data-parallel-training-on-two-cards-host-staged-2026-11-29-cards-0-and-1) | 2026-11-29 | W10 B14: `tt-mnist --data-parallel 0,1`; MNIST 3.97 ms per 128 images (0.68x one card's throughput, predicted 1.1x: K3 fires), the transformer 4.77 per 8 sequences (1.58x); gates bit for bit |
+| [F2: an Ethernet hop and a two-card exchange, device-driven](#f2-an-ethernet-hop-and-a-two-card-exchange-device-driven-2026-11-29-cards-0-and-1) | 2026-11-29 | E1 queue mode, no host a transfer: a hop 1.41 / 1.58 / 1.96 / 4.16 us at 4 / 8 / 16 / 64 KiB, an exchange round through Tensix credit words **2.46 / 2.63 / 3.00 / 5.20 us**: kill criterion 1 passed at the E1 level (15 us); 22 GB/s a byte (store and forward); the bench's start fixed (`1795962449`); lost additions and a hung E1 were E1 on base firmware's NoC #0 (H1, confirmed; on NoC #1 40 of 40 clean, exchange 2.66 / 5.41 us); the mesh's traced exchange 38.72 us at 64 KiB (`1795962825`) |
 | [B's read table read in place: the merge's 0.4 ms back](#bs-read-table-read-in-place-the-merges-04-ms-back-2026-11-28-card-1) | 2026-11-28 | the merged tree's +0.40 / +0.41 ms on Inkling 2 Mini bisected to main's `c8ec5e5` (a per-record copy of B's read table out of L1); the table kept in B's local data RAM and read in place: **85.2 / 91.6 ms** again, the gather's tile read 216.6 -> 213.6 cycles; card 1 |
 | [`SILU` on a decode row's rows](#silu-on-a-decode-rows-rows-2026-11-28-card-1) | 2026-11-28 | Qwen3.5-4B's lone `silu` row-limited after the golden's re-bless: -0.14 / -0.16 ms a decode step (-0.4%) |
 | [Inkling 2 Mini: broadcasts left to the kernels](#inkling-2-mini-broadcasts-left-to-the-kernels-2026-11-28-card-1) | 2026-11-28 | the model's `expand` copies (convolution lags, expert and router weights) left to the kernels' column broadcast: **85.2 ms** on `Tt` (from 91.5), 91.6 on `TtBackend` (from 97.9), the same tokens; phase 4 done at 108.5 -> 85.2; card 1 |
@@ -234,6 +237,10 @@ the top). Use each section's own date, and this table for the chronology.
 
 | Date | Run | Change | Scoreboard effect |
 |---|---|---|---|
+| 2026-11-29 | `tt-mnist` at `9704020` (cards 0 and 1) | The batch from a resident set (`--resident-data`): one card 1.05 ms (-4.5%), data-parallel over Ethernet 1.62 ms (-9%), ~1.29x. [Section](#data-parallel-training-over-the-cards-ethernet-2026-11-29-cards-0-and-1). | Data-parallel row updated. |
+| 2026-11-29 | `tt-mnist` at `05835e6` (cards 0 and 1) | Data-parallel over Ethernet with the W9 sync fix: MNIST 1.82 ms per 128 images (~1.23x one card's 1.12), the transformer 4.25 per 8 (~1.76x one card's 3.73). [Section](#data-parallel-training-over-the-cards-ethernet-2026-11-29-cards-0-and-1). | Data-parallel row updated. |
+| 2026-11-29 | `1795967663`, `1795967676`, `tt-mnist` (cards 0 and 1) | Data-parallel over Ethernet, bucketed, one trace a card: MNIST 2.92 ms per 128 images, the transformer 4.45 per 8. [Section](#data-parallel-training-over-the-cards-ethernet-2026-11-29-cards-0-and-1). | Data-parallel row updated. |
+| 2026-11-29 | `1795962490`, `1795962504`, `tt-mnist` (cards 0 and 1) | Data-parallel training, host-staged all-reduce, two traces a card: MNIST 3.97 ms per 128 images (one card 1.34 per 64), the transformer 4.77 per 8 sequences (3.76 per 4). [Section](#data-parallel-training-on-two-cards-host-staged-2026-11-29-cards-0-and-1). | Data-parallel rows added. |
 | 2026-11-09 | card 0, `tt-mnist` | Every tile and traced training the defaults; eager `work:64:4`, captured on every unit. MNIST 1.31 ms a step traced, the transformer 3.75, both under burn-flex. [Section](#training-on-every-tile-traced-by-default-2026-11-09-card-0). | Training rows replaced. |
 | 2026-11-09 | card 1, `qwen35-4b-demo.summary.log` | tt-metal `qwen36` on our Qwen3.5-4B weights: 38.0 ms on the card, 44-46 host-timed. [Section](#tt-metal-on-the-same-card-qwen35-4b-2026-11-09-card-1). | Qwen3.5-4B row in the parity table. |
 | 2026-11-09 | ttnn-1794195777, `crates/tt-tests/bench/ttnn_parity/results-2026-11-09` | tt-metal v0.77 on card 1, same model and shapes (roadmap W0, F1): SmolLM2-1.7B batch 1 10.55 / 11.3 / 12.24 ms (performance / all-BF16 / accuracy) against our 9.90; batch 32 24.82 ms, 1,289 tokens/s; prefill GEMMs 122-315 TFLOPS against our 11-31. [Section](#tt-metal-on-the-same-card-smollm2-17b-and-its-products-2026-11-09-card-1). | New parity table in the scoreboard. |
@@ -525,6 +532,198 @@ pro rata:
   upper bound. Edge credits won 3.3% there too (D3b).
 
 **Verdict: killed for decode, not built** (failed-approaches row "F3"). D3, and with it Phase D, is closed.
+## Data-parallel training on two cards, host-staged (2026-11-29, cards 0 and 1)
+
+Roadmap W10 (B14), [data-parallel-training.md](../plans/data-parallel-training.md). Release, `tt-mnist`,
+every tile of each card, a step after the first; the owner's runs, the host quiet but for ttsim work. A
+replica a card, 64 images (4 sequences) a card a step, the gradients all-reduced in card order:
+downloaded, written to the other card, folded there (`burn_tt::distributed`), as two traces a card
+(`tt_mnist::dp::TracedDp`: forward and backward; then the fold and SGD).
+
+| Run | One card | Two cards | Throughput |
+|---|---|---|---|
+| MNIST 784-512-256-10 traced | 1.34 ms / 64 images, first step 7.52 s | 3.97 ms / 128, first step 8.05 s | 0.68x (predicted ~1.1x) |
+| MNIST eager | 1.55-1.81 (2026-11-09) | 5.67 ms / 128 | |
+| Transformer traced | 3.76 ms / 4 sequences (burn-flex 4.22) | 4.77 ms / 8 (burn-flex DP 8.34) | 1.58x (predicted ~1.7x) |
+
+- **Gates** (one gate tile a card): `step294_dp_mnist` 3/3 (`1795962490`), `step293_dp_all_reduce` 3/3 and
+  `step295_dp_traced` 1/1 (`1795962504`): every step's all-reduce the host fold bit for bit, runs and
+  replicas identical, traced = eager for the MLP and the transformer, step 0 within 0.048 of the derived
+  bound of one card's. Accuracy after 300 steps: 89.58% (two cards) against 89.63% (one).
+- **The miss** (K3 fires): 2.63 ms over one card's step where 0.83 ms of all-gather was predicted. From the
+  two models (2.63 ms over with 2.14 MB of gradients, 1.01 ms with 0.17 MB): ~0.82 ms a MB and ~0.87 ms
+  fixed, i.e. ~2.4 GB/s a direction a card for the gradients against the 5.6-6.6 GB/s of one card's 4 MB
+  transfers that the prediction used. Inferred, not metered: `tt-mnist` now prints each step's
+  breakdown (each card's backward write / replay / read, update write / replay, the host's staging,
+  the trace I/O bytes), which the next run on the cards splits it by.
+- **Not in `tensor_traffic`:** a trace's input writes and output reads, so the DP runs' "MB down" omit the
+  all-reduce (also true of one-card traced training's batch and loss).
+- **Metered** (the breakdown `tt-mnist` prints; owner's runs): MNIST 3.38 ms a step this run (37,883 images/s);
+  per rank backward write 0.05, replay 1.04, read **0.77**; update write **0.54**, replay 0.61; host staging
+  0.002; 4.29 MB read and 4.69 MB written a step. `--hidden 128`: 2.10 ms (60,938 images/s), read 0.20, write
+  0.10, update replay 0.47. The transformer 4.76: backward replay 3.41, read 0.34, update write 0.17, replay
+  0.50. One card alone at these sizes (`silicon_bench_host_dma::session_transfers`, `1795962943`, host-tilize
+  path): 64x784 4.6 GB/s both ways, 4 MB 8.0 up / 5.5 down, 32 MB 9.6 / 6.7. **The gradients move at ~2.8 GB/s
+  down and ~4.3 up a card with both cards at once**: the two cards contend for the host. Next: the all-reduce
+  over the cards' Ethernet (`tt_kernels::mesh`), plan "Stage 2".
+## Data-parallel training over the cards' Ethernet (2026-11-29, cards 0 and 1)
+
+[data-parallel-training.md](../plans/data-parallel-training.md) Stage 2. Tree `5d40530` (`dp-training`, `tp-mesh` at
+`bd26a7d`: E1 on NoC #1), release, every tile of each card, cards reset first; the owner's runs. A replica a card,
+the gradients exchanged card to card as their tiles (`Mesh::exchange_many`, one exchange a step), folded on each card,
+the whole step one trace a card (`tt_mnist::dp::TracedDpMesh`).
+
+| Run | One card | Host-staged, two traces a card | Ethernet, one trace a card |
+|---|---|---|---|
+| MNIST 784-512-256-10 | 1.36 ms / 64 (~47,060 images/s) | 3.40 ms / 128 (37,649; 0.80x) | **2.92 ms / 128 (43,887; 0.93x)** |
+| Transformer | 3.77 ms / 4 | 4.75 ms / 8 (1,685/s; 1.58x) | **4.45 ms / 8 (1,799/s; 1.70x)** |
+
+- **Gates:** `step296_dp_ethernet` 4/4 (`1795967663`); `step294_dp_mnist::training_over_ethernet_is_the_host_staged_run`
+  pass (`1795967676`): bit for bit the host-staged runs.
+- **MNIST over Ethernet, rank 0:** write 0.170 (both cards' batches, one thread), replay 2.352, read 0.012.
+- **Against the prediction** (MNIST ~1.6-1.8 ms, the transformer ~3.85): both miss. From the two models, the step's
+  excess over one card is ~0.43 ms a MB of gradients plus ~0.57 ms fixed. The exchange's own cost from the TP lane's
+  measurements (~9.5 GB/s over the slope, read, send and write serial; 18-24 transfers of up to 128 KiB a direction for
+  MNIST's 561 tiles) is ~0.25 ms of it; the fixed part is the pair's one thread (batch writes, list reloads, card 1's
+  replay started a replay start after card 0's, two syncs). ~0.6 ms of MNIST's excess is unexplained. Metered next:
+  the replay's issue / wait split and `TT_PROFILE` on the pair, both built.
+- **Z-#5 (parameters in place), MNIST profile (card 0, 100 steps):** the six `copy_into`s share one list with SGD
+  (101.5 us of an 831.5 us replay); by bytes ~29 us, 2.1% of the 1.36 ms step. The transformer's profile directory
+  was empty. Not decided.
+
+- **Metered** (owner, `c60e0eb`): MNIST 2.83 ms a step (45,220 images/s); a replay 2.360 = **issue 0.759** (both
+  senders' lists reloaded over the BAR, both traces started, one after the other) + **wait 1.601**. The transformer
+  4.51 ms (1,775/s): issue 0.314 + wait 3.940. The issue, which grows with the transfer lists, is most of the "fixed"
+  cost; the TP lane's decomposition (`1795968174`) leaves ~0.5 us a KiB on the Tensix side of a traced exchange
+  unaccounted, the likely largest part of the wait past one card's work.
+- **Z-#5 killed:** MNIST's six copies' run reads ~22.9 us a replay, 1.7% of the step (`TT_PROFILE_DETAIL=full`); the
+  transformer's update fell outside its profile's stamp windows (estimated 0.5-1.6%).
+
+- **After the TP list fix** (`aef418b`; owner, `f4aa420`): MNIST **2.58 ms** per 128 images (49,552/s, **1.00x** one
+  card's 1.29 ms per 64), issue 0.435, wait 1.604, write 0.175; the transformer **4.20 ms** per 8 (1,903/s, **1.79x**),
+  issue 0.058. The lists are no longer reloaded; MNIST's issue is its traces' unit starts: up to 120 units a card
+  against the transformer's 16 (one-card profiles), ~1.8 us a unit (`CALL` over the BAR), two cards in turn: W9's
+  "replay's start".
+
+- **Both cards issued at once** (`2fa2a06` cherry-picked, per-card writes and reads through `Mesh::each_card`; owner,
+  `c5ba8ec`): MNIST **2.44 ms** per 128 images (52,546/s, ~1.06x one card), issue 0.318, wait 1.571, write 0.172; the
+  transformer **4.41 ms** per 8 (1,815/s, worse than 4.20), issue 0.131. A thread spawned per `each_card` call (three a
+  step, ~0.07-0.1 ms in all) costs the transformer more than the overlap saves it; a persistent worker (TP lane) next.
+
+- **Card 1 on a kept worker thread** (`98f9547`; owner, `3215cf9`): `step296` 5/5 on silicon. MNIST **2.26 ms** per 128
+  images (56,596/s, **~1.14x** one card), issue 0.259, wait 1.577, write 0.162; the transformer **4.25 ms** per 8
+  (1,883/s, ~1.78x), issue 0.073. MNIST's issue is now the replay start (W9 lane: 107 us of host issue at 120 units on
+  card 0, 97% the per-unit `CALL` writes; a card-side start in progress).
+
+- **With the W9 sync fix** (`9f816f9` merged; owner, `05835e6`, clean checkout, cards reset): `step296` 7/7 (both
+  twelve-tile barrier gates) and `step294`'s Ethernet test pass. MNIST **1.82 ms** per 128 images (~70,200/s; issue 0.244,
+  wait 1.149, write 0.168) against one card's **1.12** per 64 (~57,100/s): **~1.23x**. The transformer **4.25** per 8
+  (1,883/s) against **3.73**: **~1.76x**.
+
+- **The batch from a resident set** (`burn_tt::resident`, `tt-mnist --resident-data`; owner, `9704020`): one card 1.10 ->
+  **1.05 ms** (-4.5%); data-parallel over Ethernet 1.77 / 1.82 -> **1.62 / 1.63 ms** (-9%; the write 0.17 -> 0.013), the
+  same losses; two cards against one, both resident, **~1.29x**. `step300` 3/3 and `step294`'s resident test pass.
+
+## F2: an Ethernet hop and a two-card exchange, device-driven (2026-11-29, cards 0 and 1)
+
+Roadmap W10, `docs/plans/tensor-parallelism.md` T1. The E1 movers' queue mode: lists loaded once, each transfer started
+by a doorbell (E1's own word, or a Tensix credit word E1 reads over the NoC) with no host write, the receiver signalling
+by a NoC atomic. **Conditions:** tree `6b23252`, release, cards 0 and 1 (two p150a, two links), AICLK 1350 MHz, E1
+counter 1350 MHz, GDDR 16000 MT/s x 8; run by the owner; the host was building and running ttsim for another agent at
+the time, so host-timed rows may be noisier (p10-p90 spreads were under 0.01 us). Each row: the median of 7 chains of
+1,000 round trips (or rounds) after a warm-up chain, host-timed from one ring to the last arrival, checked bit for bit.
+
+- **Stage 1, run `1795960778`** (`silicon_eth_clock`, `silicon_bench_eth_hop::ping_pong_one_link`; both processes passed):
+
+  | one link, Tensix L1 -> Tensix L1, a hop (half a round trip) | 4 KiB | 8 KiB | 16 KiB | 64 KiB |
+  |---|--:|--:|--:|--:|
+  | host | 1.406 us | 1.583 | 1.961 | 4.163 |
+  | card 0's E1 counter (99 consecutive round trips) | 1.472 | 1.649 | 2.021 | 4.224 |
+
+- **Stage 2, run `1795960810`**, first process (passed):
+
+  | | 4 KiB | 8 KiB | 16 KiB | 64 KiB |
+  |---|--:|--:|--:|--:|
+  | hop over two links (out on one, back on the other) | 1.555 us | 1.738 | 2.102 | 4.310 |
+  | hop, one link, GDDR -> GDDR | 1.654 | | 2.254 | |
+  | **exchange round**: both cards send a half at once, each on its link, rung through a Tensix credit word read over the NoC, signalled into the other card's | **2.458** | **2.631** | **2.998** | **5.199** |
+
+  Second process: `exchange` stalled in its 64 KiB chain after 4 / 8 / 16 KiB passed with the same numbers (card 0's
+  arrival word 5,932 of 6,001; `TimedOut { seq: 6001, acked: 5932 }`): mid-run, still unexplained.
+
+- **Stage 2's exchange rerun, run `1795962449`** (tree `c39b0cb`, the bench with every end dumped on a stall): first
+  process passed, 2.460 / 2.632 / 2.999 / 5.208 us at 4 / 8 / 16 / 64 KiB. The second stalled at 4 KiB, chain 0, card
+  1's credit word 1,000 of 1,001 with every end idle at its limit and no error: the bench's own start (a host write of
+  card 1's word landing after card 0's first half had added to it), fixed in `tensor-parallelism.md` T1. Not a
+  silicon fault.
+
+- **With the bench's start fixed (`866ad97`), 2026-11-29, run by the coordinator:**
+  - `1795962800`, `exchange`: 4 KiB 2.465 us a round, then the first process stopped at 8 KiB, chain 5: card 0's word
+    6,000 of 6,001, every end idle at its limit, both receivers at 6,000 signals -- an acknowledged atomic addition not
+    counted, mid-run. Open (`tensor-parallelism.md`, "E1 hangs and lost additions").
+  - `1795962852`, `ping_pong_striped`, first process passed: one link against both links, a hop **1.584 -> 1.522 us at
+    8 KiB, 2.687 -> 2.076 at 32 KiB, 7.098 -> 4.279 at 128 KiB** (1.66x). The second process's E1 on card 1, X 3 end,
+    stopped (heartbeat frozen, no error) in its receive of transfer 2,014 in the striped 128 KiB step. Open.
+  - `1795962825`, `silicon_bench_mesh_exchange` (sessions on every tile; 4 of 4 in both processes, bit for bit): a
+    traced chain of 96 `Mesh::exchange`s **38.72 us an exchange at F32 `[1, 512]` (64 KiB of tiles), 59.27 at
+    `[1, 2048]`**; eager 79.2-79.6 / 101.4-102.0 us. Per byte through GDDR pieces 9.3 GB/s; fixed ~31 us: the exchange op and the E1 path (no allocation op: see
+    below), taken apart by `traced_exchange_decomposed`.
+
+- **The hang found: E1 on NoC #0, H1 (2026-11-29, `silicon_probe_eth_hang`, tree `c703d99`, run by the coordinator):**
+  base firmware's NoC #0 activity with E1 idle (`1795964913`); 3 of 3 NoC #0 stress runs stopped on a request that never
+  completed (`1795965023`/`-26`/`-29`); NoC #1 40 of 40 clean (`1795965201`-`1795965347`). On NoC #1: a round trip 2.96
+  us at 4 KiB, 8.49 at 64 KiB, as on NoC #0 (`1795965092`); the exchange through Tensix credit words **2.66 us (4 KiB),
+  5.41 (64 KiB)** a round. Every E1 user is on NoC #1 since (`silicon-operating-notes.md`).
+
+- **Everything on NoC #1, after a reset (2026-11-29, tree `bd26a7d`, run by the coordinator):**
+  - `1795967515`: `step65_burn_mesh` and `step147_mesh_trace` (the Phase 8 fabric) 10 of 10.
+  - `1795967565`: `silicon_eth_clock` and `silicon_bench_eth_hop` 12 of 12 in both processes (exchange and striping
+    used to fail in the second). One-link hop **1.48 / 1.66 / 2.04 / 4.24 us** at 4 / 8 / 16 / 64 KiB (NoC #0 was 1.41
+    / 1.58 / 1.96 / 4.16: ~5% slower at 4 KiB, ~2% at 64); exchange round **2.66 / 2.84 / 3.22 / 5.41**; two-link
+    hop, now rung through Tensix credit words, 2.03 / 2.27 / 2.55 / 4.78; striped against one link 1.66 -> 1.60 (8
+    KiB), 2.78 -> 2.16 (32), 7.18 -> 4.43 (128); GDDR hop 1.65 / 2.26 (4 / 16 KiB).
+  - `1795967599`, `silicon_bench_eth::mover_breakdown` (Z0 c): staged -> landed (E1 L1 to E1 L1) runs at **95-99%
+    of the link** a byte with 0.85 us fixed; Tensix -> Tensix at 44-45% with 1.56 us fixed. At 128 KiB: the NoC #1
+    read, Tensix -> TX stage, **1.835 us (~71 GB/s)**; the NoC #1 write, RX -> Tensix, **2.099 us (~62 GB/s)**; record
+    sent -> acknowledgement 3.64 us. The wire is at rate and a NoC #1 read is not slow: the loss is the stages in
+    series (Z1's evidence).
+  - `1795967612`, `silicon_bench_mesh_exchange`: eager 81.0 / 104.9 us, traced chain **39.23 / 60.90 us** at F32
+    `[1, 512]` / `[1, 2048]`, as on NoC #0. `traced_exchange_decomposed` failed before measuring: its "allocation
+    alone" trace captured nothing (`Session::empty` is host-only, no op), so the exchange has no allocation op and its
+    ~33 us is the exchange op and the E1 path. Fixed (`Mesh::null_exchange`, the op alone; ttsim gate
+    `the_decomposition_benchs_traces_capture_and_replay`).
+  - `1795968174`, `traced_exchange_decomposed` (Z0 a, tree `223007b`, unprofiled), both processes passed: the exchange
+    op alone (no transfer, both cards) **1.15 us**; a chain into preallocated tensors **10.48 us** an exchange at F32
+    `[1, 32]` (4 KiB of tiles) and **39.27 us** at `[1, 512]` (64 KiB); folded into one op a card (Z0 b) 10.40 /
+    39.24, no gain. E1 counters at 4 / 64 KiB: pickup -> pieces read 0.55 / 2.27, -> data sent 0.07 / 0.63, -> record
+    0.11, record -> acknowledgement 1.61 / 3.90; receiver landed 0.05, pieces written 0.46 / 2.05, signal 0.49; the
+    chain's **period pickup to pickup 2.88 / 7.47 us**. **Diagnosis (2026-11-29, from the code and these numbers):** the
+    host time a replay is `Mesh::replay`'s reload of both senders' lists, written word by word over the uncached BAR
+    (`eth_write_fenced`, not the write-combining path, which takes Tensix L1 only), before either card's trace starts:
+    96 entries and one 32-byte piece a tile, ~1,536 words a replay at 4 KiB and ~26,112 at 64 KiB. Fitting the
+    unexplained time a replay (96 x (10.48 - 2.88) = 730 us; 96 x (39.27 - 7.47) = 3,053 us) as fixed + per word gives
+    **~95 ns a word** and ~585 us fixed (replay start, the senders' settle, both syncs): the "~2 GB/s with the payload"
+    is the pieces' count, not Tensix work. The data-parallel lane's meter agrees (MNIST's replay issue 0.76 ms of a
+    2.83-ms step, `c60e0eb`). Fixed: a sender's list is loaded once a trace (`Mesh::replay`; ttsim gate
+    `replays_reuse_each_senders_list_and_reload_only_on_a_change`, its mutation fails it). Predicted on rerun: the
+    replay's issue time falls by ~0.15 / 2.5 ms (both lists), the chain to **~8.9 / ~13.6 us** an exchange (period +
+    the fixed share); the bench now reports issue and wait apart.
+  - `1795968219`, the same with `--profile`: **failed** on card 0 (`queued list 398, trace ... did not finish`), as
+    the data-parallel lane's profiled mesh exchange did. Cause: the profile mode syncs every op and replay at once
+    (`Session::replay`, `submit_jobs_on`), so card 0 waited for data that card 1's not yet issued half would send,
+    until the list's deadline; batching off did the same. Fixed: `Mesh` issues both cards' halves before either syncs
+    (`Session::defer_sync` / `finish_deferred`; ttsim gate `an_exchange_between_unbatched_sessions_issues_both_halves_first`,
+    which fails with the deferral removed).
+
+- **What it means:** an exchange of a decode row's half (4-16 KiB) costs 2.5-3.0 us on the E1s, against the 15-us kill
+  line and tt-metal's ~5-us all-gather. The doorbell read and the signal's atomic add ~1 us to a hop. The per-byte
+  slope is 22.3 GB/s (4 -> 64 KiB), the store-and-forward stages in series (NoC in 74, wire ~49, NoC out 70 GB/s ->
+  20.8), not the wire. The op and barrier a split step adds to each exchange are stage 3's (`silicon_bench_mesh_exchange`).
+
+```
+cargo xtask bench --release --device all --filter silicon_eth_clock --filter silicon_bench_eth_hop::ping_pong_one_link
+cargo xtask bench --release --device all --filter silicon_bench_eth_hop::exchange --filter silicon_bench_eth_hop::ping_pong_two_links --filter silicon_bench_eth_hop::gddr_hop
+```
 ## A sync, a read a unit (2026-11-29, card 0)
 
 Roadmap W9 (`w9-replay-start`, `docs/plans/replay-start.md` there). `silicon_probe_trace_replay::replay_start` (runs
@@ -549,6 +748,7 @@ the card's go; the go alone, `TT_REPLAY_GO=0` against the default in one build, 
 32-token prompt; ABBA, A `main` `2051b59` `1795982118` / `1795983278`, B `w9-sync-read` `9f816f9` `1795982513` /
 `1795982895`): decode step **7.809 / 7.823 -> 7.578 / 7.542 ms (-3.2%)**; 32-token prefill 18.236 / 18.222 -> 18.008 /
 17.985 ms (-1.3%). It clears the rule and gains.
+The 1.7B decode's ABBA (the 0.5% rule) on this commit alone is pending.
 
 ## B's read table read in place: the merge's 0.4 ms back (2026-11-28, card 1)
 

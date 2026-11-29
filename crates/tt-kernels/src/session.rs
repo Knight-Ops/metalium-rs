@@ -848,6 +848,20 @@ impl BatchedLayout {
     };
 }
 
+/// What [`Session::finish_deferred`] owes ([`Session::defer_sync`]).
+#[derive(Copy, Clone, Debug)]
+enum Deferred {
+    /// A submission's sync (batching off, or the profile mode's bare profile).
+    Sync,
+    /// A profiled op's sync and collection.
+    Op,
+    /// A profiled replay's sync and timing.
+    Replay {
+        start: std::time::Instant,
+        restored: (u64, u64),
+    },
+}
+
 /// A chip opened for compute on one or more Tensix tiles, in the order the
 /// module documentation gives.
 pub struct Session<T: Transport> {
@@ -1047,6 +1061,14 @@ pub struct Session<T: Transport> {
     profile_drained: Vec<Vec<tt_device::trace::TraceEvent>>,
     /// The host's time reading stamps back ([`Session::drain`]) since the profile mode last asked.
     profile_drain_time: std::time::Duration,
+    /// While set ([`Session::defer_sync`]), a submission or replay that would sync at once (the
+    /// profile mode, or batching off) leaves the sync to [`Session::finish_deferred`]: a mesh
+    /// issues both cards' halves of an exchange before either waits, since each half waits for
+    /// the other card's data.
+    defer_sync: bool,
+    /// What [`Session::finish_deferred`] still owes: a deferred sync, and a profiled replay's
+    /// start and restored byte counts, or a profiled op's collection.
+    deferred: Option<Deferred>,
     /// Where each unit's timestamper stream goes, and its bytes
     /// ([`Session::set_profile_buffer`]): the fixed trace buffer unless moved.
     profile_buffer: (u64, u64),
@@ -1079,7 +1101,7 @@ pub struct Session<T: Transport> {
     /// Whatever keeps each unit's crash-cleanup write registered beyond the
     /// first (on silicon, one driver file descriptor per tile: the driver keeps
     /// one cleanup write per descriptor).
-    _cleanup: Vec<Box<dyn std::any::Any>>,
+    _cleanup: Vec<Box<dyn std::any::Any + Send>>,
 }
 
 /// One tile a session computes on.
@@ -2526,10 +2548,15 @@ fn linked_groups(
     units: usize,
 ) -> Result<Option<Vec<Vec<Option<Vec<Step>>>>>, TensorError> {
     use tt_isa::dm::{op, CREDITS, CREDITS_END, LIST_MAX};
+    // The mesh's arrival word (`crate::mesh::ARRIVED`) is waited on by one unit's op alone,
+    // filled from another card: not a link between this op's units.
+    let mesh = tt_isa::dm::credit_word(crate::mesh::ARRIVED);
     let linked = jobs.iter().flatten().any(|step| match step {
-        Step::List { entries, .. } => entries
-            .iter()
-            .any(|e| e[0] == op::WAIT_CREDIT && (CREDITS..CREDITS_END).contains(&(e[1] as u64))),
+        Step::List { entries, .. } => entries.iter().any(|e| {
+            e[0] == op::WAIT_CREDIT
+                && e[1] != mesh
+                && (CREDITS..CREDITS_END).contains(&(e[1] as u64))
+        }),
         _ => false,
     });
     if !linked {
@@ -2948,8 +2975,10 @@ impl<T: Transport> Session<T> {
         mut register_cleanup: impl FnMut(
             &mut T,
             NocCoord<Noc0>,
-        )
-            -> Result<Option<Box<dyn std::any::Any>>, TransportError>,
+        ) -> Result<
+            Option<Box<dyn std::any::Any + Send>>,
+            TransportError,
+        >,
     ) -> Result<Self, SessionError> {
         refuse_retired_settings(|variable| std::env::var(variable).ok())?;
         let grid = tensix_grid(&mut dev)?;
@@ -3143,6 +3172,8 @@ impl<T: Transport> Session<T> {
             count_trace_bytes: false,
             profile_drained: Vec::new(),
             profile_drain_time: std::time::Duration::ZERO,
+            defer_sync: false,
+            deferred: None,
             profile_buffer: (
                 tt_isa::mailbox::TRACE_BUFFER,
                 tt_isa::mailbox::TRACE_BUFFER_BYTES,
@@ -7462,6 +7493,23 @@ impl<T: Transport> Session<T> {
             // Profiled, a replay is timed alone, as an eager op is.
             let start = std::time::Instant::now();
             self.profile_drain_time = std::time::Duration::ZERO;
+            if self.defer_sync {
+                self.deferred = Some(Deferred::Replay { start, restored });
+                return Ok(());
+            }
+            self.finish_replay(start, restored)?;
+        }
+        Ok(())
+    }
+
+    /// A profiled replay's sync and timing, from `start`, with the restore counts `restored` it
+    /// began from.
+    fn finish_replay(
+        &mut self,
+        start: std::time::Instant,
+        restored: (u64, u64),
+    ) -> Result<(), TensorError> {
+        {
             self.sync()?;
             self.profile_collect();
             let restored = (
@@ -7474,6 +7522,31 @@ impl<T: Transport> Session<T> {
             }
         }
         Ok(())
+    }
+
+    /// Leave the sync a submission or replay would make at once (the profile mode, or batching
+    /// off) to [`Session::finish_deferred`] while `on`. For `crate::mesh`: an exchange's halves on
+    /// the two cards each wait for the other card's data, so neither card may wait for its own
+    /// before both are issued. Without it a profiled mesh replay waited on card 0 for data card
+    /// 1's unissued replay would send, until the list's deadline (runs `1795968219`, and the
+    /// data-parallel lane's, 2026-11-29).
+    pub(crate) fn defer_sync(&mut self, on: bool) {
+        self.defer_sync = on;
+    }
+
+    /// Run what [`Session::defer_sync`] deferred: the sync, and a profiled op's or replay's
+    /// collection. Nothing if nothing was deferred.
+    pub(crate) fn finish_deferred(&mut self) -> Result<(), TensorError> {
+        match self.deferred.take() {
+            None => Ok(()),
+            Some(Deferred::Sync) => self.sync(),
+            Some(Deferred::Op) => {
+                let synced = self.sync();
+                self.profile_collect();
+                synced
+            }
+            Some(Deferred::Replay { start, restored }) => self.finish_replay(start, restored),
+        }
     }
 
     /// Keep trace unit `u`'s programs in GDDR, each once, and build the `READ` that puts each back
@@ -10434,6 +10507,15 @@ impl<T: Transport> Session<T> {
         self.submit_jobs_on(jobs, desc, units, budget)
     }
 
+    /// Jobs for unit 0 alone: `crate::mesh`'s ring-and-wait op.
+    pub(crate) fn submit_jobs_on_first(
+        &mut self,
+        jobs: Vec<tensor::Job>,
+    ) -> Result<(), TensorError> {
+        let desc = crate::graph::OpDesc::new("mesh exchange", [], []);
+        self.submit_jobs_on(jobs, desc, 1, RESET_BUDGET)
+    }
+
     /// [`Session::submit_jobs`] for jobs built for `units` units.
     fn submit_jobs_on(
         &mut self,
@@ -10458,6 +10540,11 @@ impl<T: Transport> Session<T> {
                 p.expect_eager(label, what);
             }
             let result = self.submit_jobs_inner(jobs, desc, units, budget);
+            if self.defer_sync && result.is_ok() {
+                // Collected once the deferred sync has run.
+                self.deferred = Some(Deferred::Op);
+                return result;
+            }
             self.profile_collect();
             return result;
         }
@@ -10484,6 +10571,10 @@ impl<T: Transport> Session<T> {
     ) -> Result<(), TensorError> {
         let queued = self.enqueue_work(jobs, desc, units, budget);
         let synced = match &queued {
+            Ok(()) if self.defer_sync && (self.profiling.is_some() || !self.batching) => {
+                self.deferred.get_or_insert(Deferred::Sync);
+                Ok(())
+            }
             Ok(()) if self.profiling.is_some() || !self.batching => self.sync(),
             Ok(()) => Ok(()),
             Err(_) => {

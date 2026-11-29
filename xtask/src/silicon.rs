@@ -113,6 +113,28 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Opts, String> {
 /// Gates that need longer than the default limit, by `binary::test`, with the least time each
 /// is given unless `--timeout-secs` says otherwise: about 1.7x its last measured run.
 const LONG: &[(&str, u64)] = &[
+    // Data-parallel training on cards 0 and 1 (docs/plans/data-parallel-training.md): not yet run;
+    // generous until measured, so a slow first run is not killed holding both cards.
+    (
+        "step294_dp_mnist::the_mlp_trains_data_parallel_on_two_cards",
+        600,
+    ),
+    (
+        "step294_dp_mnist::the_traced_data_parallel_run_is_the_eager_one",
+        600,
+    ),
+    (
+        "step294_dp_mnist::the_transformer_trains_data_parallel_traced_as_eager",
+        600,
+    ),
+    (
+        "step294_dp_mnist::training_over_ethernet_is_the_host_staged_run",
+        600,
+    ),
+    (
+        "step294_dp_mnist::resident_batches_train_as_the_written_ones",
+        600,
+    ),
     // 2,138 s on card 0, 1,472 of it burn-flex's 8,192-position reference (`1792941361`).
     (
         "step188_smollm2_1_7b::the_native_context_agrees_with_flex",
@@ -439,6 +461,16 @@ pub const SMOKE: &[&str] = &[
     // routine run is this one.
     "step12_mnist::compare_all_four_execution_modes",
     "step12_mnist::the_mlp_trains_sharded_over_two_chips",
+    // Data-parallel training (docs/plans/data-parallel-training.md): the all-reduce across cards 0
+    // and 1, the MNIST MLP and the small transformer trained on both, each a replica, eager and
+    // traced (two cards, as the mesh gates).
+    "step293_dp_all_reduce::",
+    "step294_dp_mnist::",
+    "step295_dp_traced::",
+    // ... and over the cards' Ethernet, one trace a card (`burn_tt::mesh_pair`).
+    "step296_dp_ethernet::",
+    // A batch selected on the card from a resident dataset (`burn_tt::resident`).
+    "step300_resident_batch::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",
     "step174_trace_footprint::",
@@ -629,6 +661,9 @@ pub const BENCH: &[&str] = &[
     "silicon_bench_path::",
     "silicon_eth_clock::",
     "silicon_bench_eth::",
+    // F2: a hop and a two-card exchange driven by the E1s (`docs/plans/tensor-parallelism.md`).
+    "silicon_bench_eth_hop::",
+    "silicon_bench_mesh_exchange::",
     "silicon_perf::pcie_l1",
     "silicon_perf::pcie_dram",
     // `tt-mnist`'s training as the binary runs it (MNIST at both sizes, the transformer), beside

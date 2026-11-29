@@ -136,6 +136,138 @@ pub fn with_mesh_device(config: Config, chips: usize, f: impl FnOnce(TtDevice)) 
     }
 }
 
+/// [`with_device`] for `chips` Burn devices at once, `TtDevice`s `0..chips`, one a chip, as
+/// data-parallel training holds them: on the simulator the `bh_x2` or `bh_x4` build, every chip
+/// served by the simulator's one thread (`burn_tt::attach_together`); on silicon cards
+/// `0..chips`, each attached as [`with_device`] attaches one.
+#[track_caller]
+pub fn with_devices(config: Config, chips: usize, f: impl FnOnce(&[TtDevice])) {
+    if let Err(e) = tt_ttsim::fork_scope(|| {
+        let devices: Vec<TtDevice> = (0..chips as u16).map(TtDevice::new).collect();
+        let _guards = attach_devices(&devices, config)
+            .unwrap_or_else(|e| panic!("could not attach {chips} devices: {e}"));
+        f(&devices);
+    }) {
+        panic!("{e}");
+    }
+}
+
+/// Two Burn devices, `TtDevice`s 0 and 1, as the two cards of a mesh pair
+/// (`burn_tt::mesh_pair`): joined by their Ethernet, so `burn_tt::mesh_pair::Ethernet` and
+/// `PairTrace` work between them. On the simulator the `bh_x2` build (its two links), each chip
+/// on the gate tile (or `config.tiles`); on silicon cards 0 and 1, their links discovered.
+#[track_caller]
+pub fn with_mesh_pair(config: Config, f: impl FnOnce([TtDevice; 2])) {
+    if let Err(e) = tt_ttsim::fork_scope(|| {
+        let devices = [TtDevice::new(0), TtDevice::new(1)];
+        let _guards = attach_mesh_pair(devices, config)
+            .unwrap_or_else(|e| panic!("could not attach a mesh pair: {e}"));
+        f(devices);
+    }) {
+        panic!("{e}");
+    }
+}
+
+fn pair_config(config: Config) -> burn_tt::mesh_pair::PairConfig {
+    burn_tt::mesh_pair::PairConfig {
+        route: config.route,
+        fidelity: config.fidelity,
+        budget: config.budget,
+        matmul: config.matmul_mode(),
+        elementwise: config.elementwise,
+    }
+}
+
+#[cfg(not(feature = "silicon"))]
+fn attach_mesh_pair(
+    devices: [TtDevice; 2],
+    config: Config,
+) -> Result<Vec<burn_tt::AttachGuard>, burn_tt::TtError> {
+    use burn_tt::TtError;
+    use tt_device::Device;
+    burn_tt::attach_together(&devices, move |serves| {
+        let err = |e: &dyn std::fmt::Display| TtError::Device(e.to_string());
+        let mut sim =
+            tt_ttsim::Simulator::open_path(tt_ttsim::x2_lib_path()).map_err(|e| err(&e))?;
+        let t = crate::harness::tensix_tile();
+        let tiles = config
+            .tiles
+            .unwrap_or(tt_kernels::session::TileChoice::Exactly(t.x(), t.y()));
+        let mut sessions = Vec::with_capacity(2);
+        for transport in sim.transports().into_iter().take(2) {
+            let dev = Device::open(transport).map_err(|e| err(&e))?;
+            let mut s = tt_kernels::session::Session::open(
+                dev,
+                tt_firmware_images::ROLES,
+                tiles,
+                |_, _| Ok(None),
+            )
+            .map_err(|e| err(&e))?;
+            s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+                .map_err(|e| err(&e))?;
+            sessions.push(s);
+        }
+        let sessions: [_; 2] = sessions
+            .try_into()
+            .map_err(|_| TtError::Device("the bh_x2 build has two chips".into()))?;
+        let tile = |x| {
+            tt_isa::eth::Ethernet::FULL
+                .tile(x)
+                .expect("an Ethernet tile")
+        };
+        // The `bh_x2` build's two links, card 0 at each one's `a` end (`step291_mesh_gather`).
+        let links = [(2u8, 12u8), (15, 5)].map(|(a, b)| tt_kernels::link::Link {
+            a: tile(a),
+            b: tile(b),
+        });
+        burn_tt::mesh_pair::serve_pair(
+            serves,
+            sessions,
+            links,
+            tt_firmware_images::ETH_E1,
+            pair_config(config),
+        )
+    })
+}
+
+#[cfg(feature = "silicon")]
+fn attach_mesh_pair(
+    devices: [TtDevice; 2],
+    config: Config,
+) -> Result<Vec<burn_tt::AttachGuard>, burn_tt::TtError> {
+    let (x, y) = crate::backend::GATE_TILE;
+    let tiles = config
+        .tiles
+        .unwrap_or(tt_kernels::session::TileChoice::Exactly(x, y));
+    burn_tt::mesh_pair::attach_kmd(devices, tiles, pair_config(config))
+}
+
+#[cfg(not(feature = "silicon"))]
+fn attach_devices(
+    devices: &[TtDevice],
+    config: Config,
+) -> Result<Vec<burn_tt::AttachGuard>, burn_tt::TtError> {
+    let lib = match devices.len() {
+        1 => None,
+        2 => Some(tt_ttsim::x2_lib_path()),
+        3 | 4 => Some(tt_ttsim::x4_lib_path()),
+        n => {
+            return Err(burn_tt::TtError::Device(format!(
+                "no simulator build with {n} chips"
+            )))
+        }
+    };
+    burn_tt::attach_together(devices, sim_chips_factory(config, lib))
+}
+
+#[cfg(feature = "silicon")]
+fn attach_devices(
+    devices: &[TtDevice],
+    config: Config,
+) -> Result<Vec<burn_tt::AttachGuard>, burn_tt::TtError> {
+    devices.iter().map(|&d| attach_engine(d, config)).collect()
+}
+
 #[cfg(not(feature = "silicon"))]
 fn attach_mesh(
     device: TtDevice,
@@ -226,6 +358,18 @@ pub fn register_simulator(config: Config) {
 fn sim_factory(
     config: Config,
 ) -> impl FnOnce(burn_tt::Serve) -> Result<(), burn_tt::TtError> + Send + 'static {
+    let chips = sim_chips_factory(config, None);
+    move |serve| chips(vec![serve])
+}
+
+/// [`sim_factory`] for one `Serve` a chip, lowest chip first, all served by the simulator's one
+/// thread ([`burn_tt::Serve::serve_together`]): `lib` is a multi-chip build
+/// (`tt_ttsim::x2_lib_path`, `x4_lib_path`); `None` opens the default one-chip build.
+#[cfg(not(feature = "silicon"))]
+fn sim_chips_factory(
+    config: Config,
+    lib: Option<std::path::PathBuf>,
+) -> impl FnOnce(Vec<burn_tt::Serve>) -> Result<(), burn_tt::TtError> + Send + 'static {
     use burn_tt::{Engine, TtError};
     use tt_device::Device;
 
@@ -849,29 +993,55 @@ fn sim_factory(
         }
     }
 
-    move |serve| {
-        let mut sim = tt_ttsim::Simulator::open()
-            .map_err(|e| TtError::Device(format!("could not open the simulator: {e}")))?;
-        let dev = Device::open(sim.transport()).map_err(|e| TtError::Device(e.to_string()))?;
+    move |mut serves| {
+        let mut sim = match &lib {
+            Some(path) => tt_ttsim::Simulator::open_path(path),
+            None => tt_ttsim::Simulator::open(),
+        }
+        .map_err(|e| TtError::Device(format!("could not open the simulator: {e}")))?;
+        let transports = sim.transports();
+        if transports.len() < serves.len() {
+            return Err(TtError::Device(format!(
+                "{} devices asked of a {}-chip simulator build",
+                serves.len(),
+                transports.len()
+            )));
+        }
         let t = crate::harness::tensix_tile();
-        let session = tt_kernels::session::Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            config
-                .tiles
-                .unwrap_or(tt_kernels::session::TileChoice::Exactly(t.x(), t.y())),
-            |_, _| Ok(None),
-        )
-        .map_err(|e| TtError::Device(e.to_string()))?;
-        let mut session = session;
-        session
-            .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+        let mut engines = Vec::with_capacity(serves.len());
+        for transport in transports.into_iter().take(serves.len()) {
+            let dev = Device::open(transport).map_err(|e| TtError::Device(e.to_string()))?;
+            let session = tt_kernels::session::Session::open(
+                dev,
+                tt_firmware_images::ROLES,
+                config
+                    .tiles
+                    .unwrap_or(tt_kernels::session::TileChoice::Exactly(t.x(), t.y())),
+                |_, _| Ok(None),
+            )
             .map_err(|e| TtError::Device(e.to_string()))?;
-        serve.serve(&mut Sim {
-            session,
-            config,
-            buffers: burn_tt::DramBuffers::default().with_elementwise_mode(config.elementwise),
-        });
+            let mut session = session;
+            session
+                .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+                .map_err(|e| TtError::Device(e.to_string()))?;
+            engines.push(Sim {
+                session,
+                config,
+                buffers: burn_tt::DramBuffers::default().with_elementwise_mode(config.elementwise),
+            });
+        }
+        if serves.len() == 1 {
+            let serve = serves.pop().expect("one");
+            serve.serve(&mut engines[0]);
+        } else {
+            burn_tt::Serve::serve_together(
+                serves
+                    .into_iter()
+                    .zip(engines.iter_mut())
+                    .map(|(s, e)| (s, e as &mut dyn Engine))
+                    .collect(),
+            );
+        }
         Ok(())
     }
 }

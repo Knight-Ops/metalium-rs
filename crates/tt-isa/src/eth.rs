@@ -425,7 +425,8 @@ pub mod mover {
     pub const ACK_STAGE: u64 = M + 0x1C0;
 
     pub const RECORD_BYTES: usize = 32;
-    /// Words of a record: seq, len, dst x, dst y, dst addr, 0, 0, seq.
+    /// Words of a record: seq, len, dst x, dst y, dst addr, signal (word 5,
+    /// [`SIGNAL_VALID`]; zero for a host-posted send), signal address, seq.
     pub const RECORD_WORDS: usize = 8;
 
     /// "No tile": in `SEND_SRC_X`, the data is already in [`TX_STAGE`]; in
@@ -473,6 +474,9 @@ pub mod mover {
         pub const ACK_SENT: u32 = 8;
         /// The sender saw the acknowledgement arrive.
         pub const ACK_SEEN: u32 = 9;
+        /// Not traced, a [`super::queue::PHASE`] only: reading a remote
+        /// doorbell over the NoC.
+        pub const DOORBELL: u32 = 10;
     }
 
     /// `ERROR` codes.
@@ -485,11 +489,187 @@ pub mod mover {
         pub const ALIGNMENT: u32 = 2;
         /// The RX queue never reported its writes committed.
         pub const LANDING: u32 = 3;
+        /// A record's [`super::SIGNAL_SELF`] signal named a word other than
+        /// [`super::queue::READY`].
+        pub const SIGNAL: u32 = 4;
+        /// A NoC wait outlasted its bound ([`super::queue::NOC_STUCK`] holds
+        /// what was still outstanding, [`super::queue::PHASE`] the step).
+        pub const NOC: u32 = 5;
+        /// The NoC request initiator stayed busy (`NOC_CMD_CTRL` bit 0) past
+        /// its bound: a request never taken.
+        pub const NOC_CMD: u32 = 6;
+        /// The TX queue stayed busy (`STATUS.cmd_ongoing`) past its bound: the
+        /// link not taking a command (a retrain, a link down).
+        pub const LINK: u32 = 7;
+        /// At start, E1's transaction ID already had requests outstanding on
+        /// its NIU, left by an earlier image held in reset mid-request
+        /// ([`super::queue::NOC_STUCK`] holds the count).
+        pub const NOC_INHERITED: u32 = 8;
+    }
+
+    /// Record word 5: the receiver's signal once the data is written
+    /// ([`queue`]). Zero (every host-posted send): none.
+    pub const SIGNAL_VALID: u32 = 1 << 31;
+    /// With [`SIGNAL_VALID`]: add one to the word at record word 6 in the
+    /// receiving E1's own mailbox page, not over the NoC (an E1's own
+    /// doorbell, [`queue::READY`]).
+    pub const SIGNAL_SELF: u32 = 1 << 30;
+
+    /// Pack a signal's target for record word 5: a NoC #0 coordinate on the
+    /// receiving chip.
+    pub const fn signal_word(x: u8, y: u8) -> u32 {
+        SIGNAL_VALID | x as u32 | (y as u32) << 8
+    }
+
+    /// Queue mode: transfers the *device* starts, with no host write per
+    /// transfer (`docs/plans/tensor-parallelism.md`, T1).
+    ///
+    /// The host loads a list of transfers into [`queue::LIST`] and sets
+    /// [`queue::LEN`]. Transfer `n` (counting from 1, entry
+    /// `(n - 1 - BASE) % LEN`)
+    /// is sent once the **doorbell** has reached `n`, compared modulo 2^32 as
+    /// a barrier's counter, and once every earlier send this E1 made has been
+    /// acknowledged (the partner has one landing buffer). The doorbell is
+    /// [`queue::READY`] in this mailbox when [`queue::DOORBELL_X`] is
+    /// [`NO_TILE`], otherwise the word at that coordinate and
+    /// [`queue::DOORBELL_ADDR`] in another tile's L1 on this chip, read over
+    /// the NoC: a Tensix credit word the producing card's movers add to
+    /// (`dm::op::CREDIT`).
+    ///
+    /// The receiver, once the data is written and the NoC has acknowledged
+    /// it, adds one to the entry's signal word: a word in a tile's L1 on its
+    /// chip by a NoC atomic increment (a consumer's `dm::op::WAIT_CREDIT` waits
+    /// on it), or with [`SIGNAL_SELF`] a word of its own queue (its own
+    /// [`queue::READY`], for a chain of E1s with nothing else in the loop).
+    ///
+    /// [`queue::LIMIT`], when nonzero, is the last transfer this E1 may send: a
+    /// host's bound on a run. Queue mode and host-posted sends do not mix in
+    /// one start of the mover (their sequence numbers would collide).
+    pub mod queue {
+        use super::M;
+
+        /// Entries in [`LIST`]; zero is queue mode off.
+        pub const LEN: u64 = M + 0x200;
+        /// The local doorbell.
+        pub const READY: u64 = M + 0x204;
+        /// A remote doorbell's NoC #0 coordinate and L1 address, or
+        /// [`super::NO_TILE`] in `DOORBELL_X` for [`READY`].
+        pub const DOORBELL_X: u64 = M + 0x208;
+        pub const DOORBELL_Y: u64 = M + 0x20C;
+        pub const DOORBELL_ADDR: u64 = M + 0x210;
+        /// Transfers sent so far (written by E1).
+        pub const ISSUED: u64 = M + 0x214;
+        /// See the module; zero: no bound.
+        pub const LIMIT: u64 = M + 0x218;
+        /// Signals this E1 has made as a receiver (written by E1).
+        pub const SIGNALLED: u64 = M + 0x21C;
+        /// [`ISSUED`] when the list was loaded: transfer `n` is entry
+        /// `(n - 1 - BASE) % LEN`, so a list reloaded while the queue is idle
+        /// starts at its first entry and the doorbell's count runs on.
+        pub const BASE: u64 = M + 0x224;
+        /// Where an atomic increment's old value lands (a 16-byte unit).
+        pub const ATOMIC_RETURN: u64 = M + 0x230;
+        /// Where a remote doorbell's 16-byte unit lands when read.
+        pub const POLL: u64 = M + 0x240;
+        /// Diagnostics (`docs/plans/tensor-parallelism.md`, the F2 stalls),
+        /// written by E1, read by `Mover::state`. The step the loop is in: a
+        /// [`super::event`] code, 0 between steps.
+        pub const PHASE: u64 = M + 0x250;
+        /// Requests still outstanding when a NoC wait gave up
+        /// ([`super::error::NOC`]).
+        pub const NOC_STUCK: u64 = M + 0x254;
+        /// The old value the last signal's atomic increment returned.
+        pub const LAST_OLD: u64 = M + 0x258;
+        /// Signals whose returned old value was not the previous one plus
+        /// one: where this E1 is a word's only incrementer, an increment lost
+        /// (the old value repeats) or a write over the word by someone else.
+        pub const ANOMALIES: u64 = M + 0x25C;
+        /// The first anomaly: the previous old value and the one returned.
+        pub const ANOMALY_PREV: u64 = M + 0x260;
+        pub const ANOMALY_OLD: u64 = M + 0x264;
+        /// Which NoC E1 issues every request on, set by the host before E1
+        /// starts: 0 NoC #0, 1 NoC #1. Base firmware on E0 uses NoC #0
+        /// concurrently on Blackhole (tt-metal `active_erisc.cc:239-244`,
+        /// `erisc_datamover_builder.hpp:250-253`), so a user E1 belongs on
+        /// NoC #1 (`docs/learnings/tt-metal-ethernet-review.md` H1).
+        pub const NOC: u64 = M + 0x268;
+        /// Nonzero: finish the step in hand, issue no more requests, set
+        /// [`QUIESCED`] and keep only the heartbeat. The host asks before it
+        /// holds E1 in reset, so no request is ever in flight across a reset
+        /// (the NIU's outstanding count is the NIU's, not the core's).
+        pub const QUIESCE: u64 = M + 0x26C;
+        pub const QUIESCED: u64 = M + 0x270;
+        /// The end of the words the host zeroes at start.
+        pub const END: u64 = M + 0x280;
+
+        /// The list: [`MAX`] entries of [`ENTRY_BYTES`], after the trace ring.
+        pub const LIST: u64 = 0x6_4000;
+        pub const ENTRY_BYTES: u64 = 32;
+        pub const MAX: u32 = ((PIECES - LIST) / ENTRY_BYTES) as u32;
+
+        /// A **vectored** entry (`src_xy` and `dst_xy` both [`VECTORED`]):
+        /// `src_addr` is its first piece in [`PIECES`], `dst_addr` its piece
+        /// count, `len` the bytes of the stage its data takes. The sender
+        /// NoC-reads every piece into its stage offset, all in flight at
+        /// once, appends the pieces themselves after the data, and sends the
+        /// whole stage as one transfer; the receiver writes each piece from
+        /// its offset in the landing buffer to its destination, all in flight
+        /// at once, then signals. One transfer, one acknowledgement, for a
+        /// tensor whose tiles lie in many channels.
+        pub const VECTORED: u32 = 0xFE;
+        /// The pieces vectored entries name: [`PIECES_MAX`] of
+        /// [`PIECE_BYTES`], each `[src_xy, src_addr, stage_off, len, dst_xy,
+        /// dst_addr, 0, 0]`. `stage_off` is the piece's offset in the stage
+        /// (and in the partner's landing buffer), which the host sets
+        /// congruent with `src_addr` mod 64 (a GDDR read's rule) and
+        /// 16-aligned; `len` a nonzero multiple of 16.
+        pub const PIECES: u64 = 0x6_8000;
+        pub const PIECE_BYTES: u64 = 32;
+        pub const PIECES_MAX: u32 = ((crate::eth::BUFFERS.end - PIECES) / PIECE_BYTES) as u32;
+        /// Byte offsets of a piece's words.
+        pub const PIECE_SRC_XY: u64 = 0;
+        pub const PIECE_SRC_ADDR: u64 = 4;
+        pub const PIECE_STAGE_OFF: u64 = 8;
+        pub const PIECE_LEN: u64 = 12;
+        pub const PIECE_DST_XY: u64 = 16;
+        pub const PIECE_DST_ADDR: u64 = 20;
+
+        /// Byte offsets of an entry's words: `[src_xy, src_addr, dst_xy,
+        /// dst_addr, len, signal, signal_addr, 0]`. An `xy` is [`xy`];
+        /// [`super::NO_TILE`] as `x` is the staging buffer (a source) or the
+        /// landing buffer (a destination); `signal` is record word 5 (zero,
+        /// [`super::signal_word`], or [`super::SIGNAL_VALID`] `|`
+        /// [`super::SIGNAL_SELF`]).
+        pub const SRC_XY: u64 = 0;
+        pub const SRC_ADDR: u64 = 4;
+        pub const DST_XY: u64 = 8;
+        pub const DST_ADDR: u64 = 12;
+        pub const LENGTH: u64 = 16;
+        pub const SIGNAL: u64 = 20;
+        pub const SIGNAL_ADDR: u64 = 24;
+
+        pub const fn xy(x: u8, y: u8) -> u32 {
+            x as u32 | (y as u32) << 8
+        }
+
+        /// Whether `addr` is a word an E1 may signal in its own mailbox
+        /// ([`super::SIGNAL_SELF`]): [`READY`] only, never the handshake's.
+        pub const fn is_self_signal_word(addr: u64) -> bool {
+            addr == READY
+        }
     }
 
     // The layout stays inside the mailbox page and the customer buffers, and
     // every TT-link address is 16-byte aligned -- checked at compile time.
     const _: () = {
+        assert!(queue::LEN >= ACK_STAGE + 16);
+        assert!(queue::END <= super::BUFFERS.start);
+        assert!(queue::ATOMIC_RETURN % 16 == 0 && queue::POLL % 16 == 0);
+        assert!(queue::LIST >= TRACE_RING + TRACE_EVENTS as u64 * TRACE_RECORD_BYTES);
+        assert!(queue::LIST + queue::MAX as u64 * queue::ENTRY_BYTES <= queue::PIECES);
+        assert!(
+            queue::PIECES + queue::PIECES_MAX as u64 * queue::PIECE_BYTES <= super::BUFFERS.end
+        );
         assert!(ACK_STAGE + 16 <= super::BUFFERS.start);
         assert!(RX_LAND + MAX_LEN as u64 <= super::BUFFERS.end);
         assert!(TX_STAGE + MAX_LEN as u64 <= RX_LAND);
