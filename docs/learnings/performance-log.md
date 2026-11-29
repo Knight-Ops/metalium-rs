@@ -12,7 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
-| [F2: an Ethernet hop and a two-card exchange, device-driven](#f2-an-ethernet-hop-and-a-two-card-exchange-device-driven-2026-11-29-cards-0-and-1) | 2026-11-29 | E1 queue mode, no host a transfer: a hop 1.41 / 1.58 / 1.96 / 4.16 us at 4 / 8 / 16 / 64 KiB, an exchange round through Tensix credit words **2.46 / 2.63 / 3.00 / 5.20 us**: kill criterion 1 passed at the E1 level (15 us); 22 GB/s a byte (store and forward); one stall the bench's own start (`1795962449`, fixed), one at 64 KiB mid-run still open |
+| [F2: an Ethernet hop and a two-card exchange, device-driven](#f2-an-ethernet-hop-and-a-two-card-exchange-device-driven-2026-11-29-cards-0-and-1) | 2026-11-29 | E1 queue mode, no host a transfer: a hop 1.41 / 1.58 / 1.96 / 4.16 us at 4 / 8 / 16 / 64 KiB, an exchange round through Tensix credit words **2.46 / 2.63 / 3.00 / 5.20 us**: kill criterion 1 passed at the E1 level (15 us); 22 GB/s a byte (store and forward); the bench's start fixed (`1795962449`); lost additions and a hung E1 under two-link traffic open (`1795962800`, `1795962852`); the mesh's traced exchange 38.72 us at 64 KiB (`1795962825`) |
 | [B's read table read in place: the merge's 0.4 ms back](#bs-read-table-read-in-place-the-merges-04-ms-back-2026-11-28-card-1) | 2026-11-28 | the merged tree's +0.40 / +0.41 ms on Inkling 2 Mini bisected to main's `c8ec5e5` (a per-record copy of B's read table out of L1); the table kept in B's local data RAM and read in place: **85.2 / 91.6 ms** again, the gather's tile read 216.6 -> 213.6 cycles; card 1 |
 | [`SILU` on a decode row's rows](#silu-on-a-decode-rows-rows-2026-11-28-card-1) | 2026-11-28 | Qwen3.5-4B's lone `silu` row-limited after the golden's re-bless: -0.14 / -0.16 ms a decode step (-0.4%) |
 | [Inkling 2 Mini: broadcasts left to the kernels](#inkling-2-mini-broadcasts-left-to-the-kernels-2026-11-28-card-1) | 2026-11-28 | the model's `expand` copies (convolution lags, expert and router weights) left to the kernels' column broadcast: **85.2 ms** on `Tt` (from 91.5), 91.6 on `TtBackend` (from 97.9), the same tokens; phase 4 done at 108.5 -> 85.2; card 1 |
@@ -518,6 +518,19 @@ the time, so host-timed rows may be noisier (p10-p90 spreads were under 0.01 us)
   1's credit word 1,000 of 1,001 with every end idle at its limit and no error: the bench's own start (a host write of
   card 1's word landing after card 0's first half had added to it), fixed in `tensor-parallelism.md` T1. Not a
   silicon fault.
+
+- **With the bench's start fixed (`866ad97`), 2026-11-29, run by the coordinator:**
+  - `1795962800`, `exchange`: 4 KiB 2.465 us a round, then the first process stopped at 8 KiB, chain 5: card 0's word
+    6,000 of 6,001, every end idle at its limit, both receivers at 6,000 signals -- an acknowledged atomic addition not
+    counted, mid-run. Open (`tensor-parallelism.md`, "E1 hangs and lost additions").
+  - `1795962852`, `ping_pong_striped`, first process passed: one link against both links, a hop **1.584 -> 1.522 us at
+    8 KiB, 2.687 -> 2.076 at 32 KiB, 7.098 -> 4.279 at 128 KiB** (1.66x). The second process's E1 on card 1, X 3 end,
+    stopped (heartbeat frozen, no error) in its receive of transfer 2,014 in the striped 128 KiB step. Open.
+  - `1795962825`, `silicon_bench_mesh_exchange` (sessions on every tile; 4 of 4 in both processes, bit for bit): a
+    traced chain of 96 `Mesh::exchange`s **38.72 us an exchange at F32 `[1, 512]` (64 KiB of tiles), 59.27 at
+    `[1, 2048]`**; eager 79.2-79.6 / 101.4-102.0 us. Per byte through GDDR pieces 9.3 GB/s; fixed ~31 us, of which an
+    allocation op an exchange and whole tiles for one row are the bench's, not a split step's: taken apart next
+    (`traced_exchange_decomposed`).
 
 - **What it means:** an exchange of a decode row's half (4-16 KiB) costs 2.5-3.0 us on the E1s, against the 15-us kill
   line and tt-metal's ~5-us all-gather. The doorbell read and the signal's atomic add ~1 us to a hop. The per-byte

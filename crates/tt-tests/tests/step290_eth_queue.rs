@@ -777,14 +777,23 @@ fn exchange_chain(
             "{len} B, {who}: {st:?}"
         );
     }
-    for (who, st) in [("out receiver", r_out), ("home receiver", r_home)] {
+    let w = words(a, b);
+    for (who, st, word) in [
+        ("out receiver", r_out, w[1]),
+        ("home receiver", r_home, w[0]),
+    ] {
         assert_eq!(
             (st.error, st.received, st.signalled),
             (0, n, n),
             "{len} B, {who}: {st:?}"
         );
+        // Each signal's returned old value one more than the last: none lost.
+        assert_eq!(
+            (st.anomalies, st.last_old),
+            (0, word.wrapping_sub(1)),
+            "{len} B, {who}: {st:?}"
+        );
     }
-    let w = words(a, b);
     for l in [out, home] {
         a.park_e1(wa, l.a).unwrap();
         b.park_e1(wb, l.b).unwrap();
@@ -892,5 +901,62 @@ fn an_ends_state_tells_running_from_parked() {
         let h1 = beat(a);
         a.tick(100_000);
         assert_eq!(beat(a), h1, "a parked end's heartbeat stands");
+    });
+}
+
+/// The receiver's anomaly count (`queue::ANOMALIES`), negative control: a
+/// word pulled back mid-run by someone else makes the next signal's returned
+/// old value repeat, which is what a lost increment looks like, and the first
+/// pair is kept. Without anything pulling it back, none.
+#[test]
+fn a_signal_whose_old_value_repeats_is_counted() {
+    in_two_chips(|a, wa, b, wb| {
+        let (src, dst, sink) = (tensix(3, 4), tensix(6, 7), tensix(2, 3));
+        b.write_fenced(wb, sink, u64::from(CREDIT), &[0; 16])
+            .unwrap();
+        let mut m = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
+        m.load_queue(
+            a,
+            wa,
+            Dir::AToB,
+            Doorbell::Ready,
+            &[Transfer {
+                src: Source::Tensix(src, 0x8_0000),
+                dst: Dest::Tensix(dst, 0x9_0000),
+                len: 256,
+                signal: Signal::Tensix(sink, CREDIT),
+            }],
+            0,
+        )
+        .unwrap();
+        m.ring(a, wa, Dir::AToB, 5).unwrap();
+        m.wait_word(b, wb, link(0).b, sink, u64::from(CREDIT), 5)
+            .unwrap();
+        a.tick(300_000);
+        let st = Mover::state(b, wb, link(0).b).unwrap();
+        assert_eq!((st.anomalies, st.last_old), (0, 4), "{st:?}");
+        // Pulled back by one: the next increment returns 4 again.
+        b.write_fenced(wb, sink, u64::from(CREDIT), &4u32.to_le_bytes())
+            .unwrap();
+        m.ring(a, wa, Dir::AToB, 7).unwrap();
+        m.wait_word(b, wb, link(0).b, sink, u64::from(CREDIT), 6)
+            .unwrap();
+        a.tick(300_000);
+        let st = Mover::state(b, wb, link(0).b).unwrap();
+        assert_eq!((st.anomalies, st.anomaly), (1, [4, 4]), "{st:?}");
+        assert_eq!(st.last_old, 5, "{st:?}");
+    });
+}
+
+/// `Mover::niu` is silicon-only: ttsim models few of an Ethernet tile's NIU
+/// counters and ends the process on a read of the others (counters 3 and 4
+/// both, divergence row 106), so the host refuses it there before any read.
+#[test]
+fn an_ethernet_tiles_niu_is_refused_on_the_simulator() {
+    in_two_chips(|a, wa, _b, _wb| {
+        assert!(matches!(
+            Mover::niu(a, wa, link(0).a),
+            Err(LinkError::Invalid(_))
+        ));
     });
 }

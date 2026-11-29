@@ -619,7 +619,8 @@ pub mod noc {
         *stalls_mut()
     }
 
-    fn outstanding(niu: Niu, txn: TxnId) -> u8 {
+    /// `txn`'s requests in flight on `niu` (the low 8 bits of its counter).
+    pub fn outstanding(niu: Niu, txn: TxnId) -> u8 {
         // SAFETY: a read-only NIU counter.
         unsafe { read_volatile(reg(niu, niu::reqs_outstanding(txn))) as u8 }
     }

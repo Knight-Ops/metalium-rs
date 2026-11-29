@@ -2013,8 +2013,16 @@ The E1 image's queue mode (`tt_isa::eth::mover::queue`, `docs/plans/tensor-paral
   one process of four, and the chain stopped one round short (run `1795962449`; ttsim negative control
   `step290_eth_queue::a_host_write_after_an_arrival_loses_it_and_stops_the_chain`). Set such words before anything
   can add to them, fenced, and never again; `Mover::load_queue` accepts a doorbell already rung.
-- **One stall still unexplained** (`1795960810`, `exchange` at 64 KiB, two links, ~400,000 transfers a second): card
-  0's word stopped at round 5,932 of a chain, mid-run, which the race above cannot do. Benches dump every end
-  (`Mover::state`) and park every E1 before they panic, so a recurrence names the end that stopped. A child that panics
-  otherwise leaves `Mover`'s E1s running (a `Mover` owns no device): the next `Mover::start` parks and restarts each,
-  but until then a queue-mode E1 keeps reading its doorbell over the NoC. `Mesh` parks its E1s on drop.
+- **Lost additions and a hung E1, open** (`docs/plans/tensor-parallelism.md`, "E1 hangs and lost additions"). With the
+  host race fixed, an acknowledged NoC atomic addition from E1 to a Tensix credit word still went uncounted, mid-run
+  (`1795962800`, the first process, 8 KiB; `1795960810`, 64 KiB), and an E1 stopped in its receive with its heartbeat
+  frozen and no error (`1795962852`, two links each carrying 64 KiB halves into the same two Tensix tiles; no atomics
+  there). Each time two Ethernet tiles of one chip were issuing NoC requests at once; the serialized ping-pongs never
+  failed. Ethernet cores give no `pc`: the E1 image keeps a breadcrumb (`queue::PHASE`), bounds every NoC wait
+  (`error::NOC`) and checks each signal's returned old value; `Mover::niu` reads the tile's NIU from outside.
+  **After an E1 hangs, reset both cards before other Ethernet use:** a request that never completed may hold the NIU's
+  counter, which a restarted E1 inherits. A test whose child panics leaves `Mover`'s E1s running (a `Mover` owns no
+  device): the next `Mover::start` parks and restarts each, and the benches now park every E1 before they panic;
+  `Mesh` parks its E1s on drop.
+- **No `pc` for Ethernet cores, and ttsim does not model their NIU counters:** a host read of an Ethernet tile's
+  `NIU_BASE + 0x20C` or `+ 0x210` ends a ttsim process (divergence row 106); on silicon the host reads them.

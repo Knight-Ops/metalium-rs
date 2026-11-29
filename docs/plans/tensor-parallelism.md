@@ -1,13 +1,25 @@
 # Tensor parallelism across two cards
 
-Status (2026-11-29): **T0 written; T1 built, gated on ttsim and measured on silicon (stages 1-2: an exchange of 4-16 KiB
-is 2.5-3.0 us, under kill criterion 1 at the E1 level; one stall in stage 2: the bench's start, fixed); stage 3 (the mesh bench, the final
-verdict) waiting; the stall in stage 2's second process was the bench's own start (fixed); T2 and T3's eager and traced exchange built and gated on ttsim (`tt_kernels::mesh`).** T4 not started. Lane: branch `tp-mesh`. Roadmap W10.
-Tests of this lane are numbered `step290`-`step299` (other lanes are below 290).
+Status (2026-11-29): **T0-T3 built** (E1 queue mode and vectored transfers, `tt_kernels::mesh`), gated on ttsim and
+measured on silicon. Open, in the owner's order: **(1) why E1s hang** and an atomic addition is lost under concurrent
+two-link traffic (below, "E1 hangs and lost additions": diagnostics in the image, a probe of one factor at a time);
+**(2) why the transfer is slow** (an exchange as the mesh pays it, 38.7 us at 64 KiB against 5.2 us on the E1s; ~22
+GB/s a byte against the wire's ~49). T4 on hold. Lane: branch `tp-mesh`. Roadmap W10. Tests of this lane are numbered
+`step290`-`step299` (other lanes are below 290).
 
-Two cabled p150a cards. Targets, in order (owner, 2026-11-29):
-1. **SmolLM2-1.7B batch-1 decode split across both cards** (the latency use).
-2. **Inkling 2 Mini across both cards** (the capacity use: its 27 GB of BFP8 experts cannot run traced on one card).
+## The goal (owner, 2026-11-29, reframed)
+
+**Tensor parallelism is a fundamental feature of this stack, not an experiment:** models past one card run split
+across cards, well tuned and performant. Two cabled p150a cards today.
+- **Judged on transfer efficiency:** a transfer's time against what the link can do (the wire's ~49 GB/s a link per
+  direction, two links, full duplex) and against tt-metal's fabric and CCL numbers on the same cards (all-gather ~5 us
+  at 4-16 KiB).
+- **Uses, in order:**
+  1. **Models past one card, Inkling 2 Mini first** (its 27 GB of BFP8 experts cannot run traced on one card): the
+     capacity use. Stands whatever a small model gains.
+  2. **A general feature:** any model's products split along `N`, attention by head, bit for bit with one card.
+  3. **The 1.7B at batch 1 as a latency lever:** one use among them. A small model gaining nothing at batch 1 is
+     acceptable (GDDR may simply be faster than the link path); kill criterion 1 below kills this use only, never TP.
 
 Qwen3.8-27B is out of scope for now.
 
@@ -80,16 +92,17 @@ the single-card step. Break-even g is 17 us under bound B and 24.5 us under A. T
 smaller. The small ops (2.73 ms, replicated) cap tensor parallelism at batch 1 near 1.4x on two cards; fusion (G2)
 shrinks them on both cards alike.
 
-**Kill criteria (the latency use):**
-1. **F2:** a device-driven two-card exchange of 4-16 KiB, Tensix L1 signal to Tensix L1 wait, median over warm runs,
-   **above 15 us** (bound B's step at 15 us is 7.45 ms, under the 3% rule) kills the latency use before any model work.
-   The proposal's ~20 us hop and tt-metal's ~5 us all-gather bracket it.
+**Kill criteria, the 1.7B batch-1 latency lever only** (tensor parallelism itself is not killed by either):
+1. **F2:** a device-driven exchange of a decode row's half, as a split step pays it (its op, its barrier, the
+   transfer), median over warm runs, **above 15 us** (bound B's step at 15 us is 7.45 ms, under the 3% rule) stops
+   the lever before model work. Status: the E1s' exchange is 2.5-3.0 us at 4-16 KiB; the mesh's traced exchange is
+   38.7 us at 64 KiB of whole tiles with an allocation op in it. **Not decided** until that is taken apart
+   ("Transfer speed" below): the floor with the overhead removed is estimated at 7-10 us.
 2. **T4:** the 1.7B's split step on silicon not at least 3% faster than the single-card step it is bit for bit with
-   (7.66 -> 7.43 ms or better, the same day, the same build) stops the latency use there.
+   (7.66 -> 7.43 ms or better, the same day, the same build) stops the lever there.
 
-**The capacity use stands either way.** Inkling 2 Mini's BFP8 experts (27 GB) do not fit one card beside its traces;
-the same foundation (per-card sessions on every tile, device-driven transfers, placement) is what puts half the
-experts on each card. Foundation work is not wasted if the latency use dies.
+**For every use:** an exchange's cost is tracked against the link (bytes / 49 GB/s a link per direction plus a fixed
+cost near tt-metal's) in the scoreboard, and a regression there is a bug, whatever the model.
 
 ## The card-to-card primitive (the API the data-parallel lane consumes)
 
@@ -152,35 +165,29 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
   and about tt-metal's all-gather (~5 us). The doorbell read over the NoC and the signal's atomic cost ~1 us over a
   plain hop. What it does not include -- the exchange op's `CREDIT` / `WAIT_CREDIT` and its barrier on each card --
   is stage 3's (`silicon_bench_mesh_exchange`), which gives the final verdict.
-- [x] **The stage-2 stall, rerun `1795962449`: found, a bug in the bench's start, fixed 2026-11-29.** The rerun's first
-  process passed again (exchange 2.460 / 2.632 / 2.999 / 5.208 us); its second stalled at **4 KiB**, chain 0, and the
-  new dump named it: all four E1s running, no error, both senders at their limit (sent = acknowledged = issued = 1,000),
-  both receivers at 1,000 received and signalled, card 0's word 1,001, **card 1's 1,000 of 1,001**. Each card's credit
-  word is both its sender's doorbell and the arrival word for the other card's halves. The bench started round 1 by
-  host writes *after* loading both queues: card 0's word (fenced), then card 1's, posted. Card 0's E1 sees its word,
-  sends, and its half's atomic add can reach card 1's word before the host's posted write of 1 does, which then
-  overwrites 2 with 1: card 1's sender is one round short from then on, and the chain stops one short at its limit.
-  A race of one hop (~1.4 us at 4 KiB) against a PCIe read and a posted write, decided by microseconds: it passed in
-  three processes and lost in one; nothing the first process left behind enters it (each size zeroes the words and
-  restarts the movers). Not silicon-only and not a lost packet.
-  - **Fix:** both words set to 1, fenced, before either queue is loaded; the host never writes them again.
-    `Mover::load_queue` now accepts a doorbell already past what the end has sent (it sends from the new list at once),
-    which it refused before. `Mesh` was not affected: it zeroes its words before any queue is loaded and never writes
-    them again.
-  - **Gates:** `step290_eth_queue::the_benchs_exchange_sequence_runs_to_the_end_at_every_size` (the bench's sequence in
-    the fixed order, every end checked, each word one ahead of the rounds) and its **negative control**
-    `a_host_write_after_an_arrival_loses_it_and_stops_the_chain` (the old order with the race made certain: the chain
-    stops with card 1's word one short, `[21, 20]`, the silicon dump's state); `step290` 11 of 11.
-  - **The first stall (`1795960810`, 64 KiB) does not match this cause:** it stopped mid-run (chain 5, round 5,932) on
-    card 0's wait, while this race acts only at chain 0 and leaves card 1 short, failing card 1's wait in chain 0 --
-    which that run, with the same waits, would have reported. It is still open; the dump and the parks stay in the
-    bench to name it if it recurs.
-- [ ] `silicon_bench_mesh_exchange` (silicon, cards 0 and 1, sessions on every tile; written and compiled, **not run**;
-  its chain checked on ttsim by `step291_mesh_gather::a_trace_of_chained_exchanges_replays`): a trace of 96 chained
-  `Mesh::exchange`s of a decode row's halves (F32 `[1, 512]` and `[1, 2048]`, the bytes of BF16 `[1, 1024]` and
-  `[1, 4096]` as whole tiles), host-timed a replay over 96: **`g`, an exchange on the critical path as the split step
-  pays it (ops, barriers, vectored transfers). Decides kill criterion 1.** Also the eager exchange (enqueue and sync).
-  **Records:** scoreboard row, performance-log entry.
+- [x] **A bug in the bench's start, found by rerun `1795962449`, fixed** (`866ad97`). Each card's credit word is both
+  its sender's doorbell and the other card's arrival word; the bench rang card 0 and then posted card 1's write, which
+  could land after card 0's first half had added to it and overwrite the addition (card 1's word 1,000 of 1,001 in
+  chain 0, every end idle at its limit). Both words are now set, fenced, before either queue loads; `load_queue`
+  accepts a doorbell already rung; ttsim gate `the_benchs_exchange_sequence_runs_to_the_end_at_every_size` and its
+  negative control `a_host_write_after_an_arrival_loses_it_and_stops_the_chain`.
+- [ ] **But additions are still lost, and an E1 hung: open, the lane's first priority** ("E1 hangs and lost
+  additions" below). Runs with the fix (2026-11-29, cards 0 and 1, run by the coordinator):
+  - `1795962800`, `exchange`, **first** process: 4 KiB passed (2.465 us a round), then at 8 KiB card 0's word stopped
+    at 6,000 of 6,001 **mid-run** (chain 5), every end idle at its limit with no error, both receivers at 6,000
+    signals. Chain 0's wait passed, so the preset was not lost: an acknowledged atomic addition did not count. The
+    first stall (`1795960810`, 64 KiB, chain 5, card 0's word) is the same signature.
+  - `1795962852`, `ping_pong_striped`, second process: **card 1's E1 at the X 3 end stopped** (heartbeat frozen, no
+    error) with transfer 2,014's record in its inbox and 2,013 received, in the striped 128 KiB step (two links, a
+    64 KiB half each, both into the same two Tensix tiles). No atomics and no remote doorbell in that test.
+  - Striping, its first process (passed): one link against both links, a hop 1.584 -> 1.522 us at 8 KiB, 2.687 ->
+    2.076 at 32 KiB, 7.098 -> 4.279 at 128 KiB (1.66x; the bound below said ~2x for one-way bulk, ~0 for decode).
+- [x] `silicon_bench_mesh_exchange`, run `1795962825` (cards 0 and 1, sessions on every tile; 4 of 4 passed in both
+  processes, checked bit for bit): a traced chain of 96 `Mesh::exchange`s, **38.72 us an exchange at F32 `[1, 512]`
+  (64 KiB of tiles), 59.27 at `[1, 2048]` (256 KiB)**; eager (enqueue and sync both cards) 79.2-79.6 / 101.4-102.0 us.
+  The bench printed KILLED against 15 us; **not accepted as the lever's verdict yet**: ~33 us of it is card-side
+  overhead this bench adds (an allocation op an exchange, whole tiles for one row) that a split step need not pay.
+  Taken apart by `traced_exchange_decomposed` ("Transfer speed").
 
 ### T2. Per-card sessions on every tile
 - [x] `tt_kernels::mesh::Mesh`: two sessions, each opened by the caller on the tiles it chooses (`TileChoice::All` for
@@ -276,6 +283,73 @@ check, the acknowledgement and the loop.
 - **Would stage 2 or 3 show the slope?** Stage 2's exchange does (3.00 -> 5.20 us, 16 -> 64 KiB: 22.3 GB/s); stage
   3's mesh bench does for GDDR pieces in vectored transfers (`[1, 512]` against `[1, 2048]` F32: 64 against 256 KiB a
   card, the latter two transfers).
+
+## E1 hangs and lost additions (first priority, 2026-11-29)
+
+**Observed** (above): an acknowledged NoC atomic addition to a Tensix credit word not counted, mid-run, twice (runs
+`1795960810`, `1795962800`, each card 0's word, each in a process's exchange at 8 or 64 KiB); and an E1 that stopped
+inside its receive (`1795962852`, striped 64 KiB halves on both links into shared tiles). Both appeared only with **two
+Ethernet tiles of one chip issuing NoC requests at once**: the serialized ping-pongs (one link, or two links in turn)
+never failed (~130,000 transfers in stage 1, ~64,000 in stage 2). ttsim runs the same sequences clean
+(`step290_eth_queue`, 13 of 13), so the protocol does not deadlock and loses nothing by itself.
+
+**What Blackhole does not give:** a `pc` for an Ethernet core (`EthernetTile/BabyRISCV/README.md`: "nor are snapshots
+of RISCV `pc`s"). So the image says where it is:
+- **`queue::PHASE`**, a breadcrumb: the step the loop is in (a `mover::event` code: pickup, NoC in, data sent, record
+  sent, record seen, landed, NoC out, ack sent; `DOORBELL` while reading a remote doorbell; 0 between steps), written
+  and fenced at each step.
+- **Every NoC wait bounded** (20,000,000 polls of the counter, well inside the host's 2 s): a request that never
+  completes is `error::NOC` with the count still outstanding in `queue::NOC_STUCK`, not a frozen loop.
+- **Each signal's returned old value checked** (`queue::LAST_OLD`, `ANOMALIES`, the first pair): where an E1 is its
+  word's only incrementer, a lost addition shows as the old value repeating (gated:
+  `a_signal_whose_old_value_repeats_is_counted`).
+- **The NIU from outside** (`Mover::niu`, silicon-only: ttsim does not model it, divergence row 106): every
+  transaction ID's outstanding count, the completion counters, every initiator's `NOC_CMD_CTRL` and initiator 0's last
+  request, read by the host while E1 is stopped. Dumped by every stalled wait in `silicon_bench_eth_hop` and
+  `silicon_probe_eth_hang`.
+
+**Hypotheses, and the experiment for each** (`silicon_probe_eth_hang`, each test one factor; 50,000 round trips a lane,
+4 and 64 KiB, three fresh starts):
+1. **E0's base firmware uses the NIU E1 does** (initiator 0, or transaction ID 1): a collision would garble one of E1's
+   requests -- an atomic sent elsewhere (a lost addition, acknowledged) or a request that never completes (a hang).
+   It would also explain why heavy E1 NoC use (queue mode) shows it and the host-posted mover did not.
+   **`e0_noc_activity`**: no traffic, every Ethernet tile's NIU sampled 100 times over a second with E1 parked, then
+   idle. Any counter or initiator register that moves is another core's. If E0 is active there: move E1's requests
+   to an initiator and an ID E0 does not touch, and rerun the stress tests.
+2. **Two Ethernet tiles' requests into one Tensix tile at once** (a NoC or NIU hazard at the target):
+   **`two_links_shared_tiles`** (the hung run's shape) against **`two_links_own_tiles`** (each link its own tiles).
+3. **The links and E1s alone** (TT-link, the landing check, E0's link maintenance), no NoC request for data:
+   **`two_links_no_noc`** (staging buffer to landing buffer on both links at once).
+4. **Atomics into Tensix L1 and remote doorbell reads** (the lost additions): **`exchange_tensix_bells`** against
+   **`exchange_local_bells`** (each sender's doorbell its own word, added to by the other link's E1; no Tensix word,
+   no remote read). Both now wait on E1's own counters, so the host reads no word an E1 adds to.
+5. **Back-to-back processes against one:** `--device all` runs each test twice, back to back; each test repeats
+   three times in its process with fresh movers.
+- A dump names the phase (where in the loop), the stuck count (which wait), the anomaly (which addition), and the NIU
+  (whose requests). **If an E1 hangs, reset both cards before any other Ethernet use**: its NIU may hold a request
+  that never completes, which a restarted E1's first wait would inherit (the counter is the NIU's, not the core's).
+
+## Transfer speed (second priority, 2026-11-29)
+
+**The per-byte slope, ~22 GB/s:** the store-and-forward stages in series (above). Lever: pipeline a transfer's
+chunks (~2.2x a byte for large transfers).
+
+**The mesh's exchange, 38.7 us at 64 KiB of tiles** against the E1s' 5.2 us. Its parts, as built:
+- an **allocation op** on each card for the new tensor (`Session::empty`: a device op, every exchange);
+- the **exchange op** on unit 0 (`CREDIT`, `WAIT_CREDIT`, `CREDIT`) and its barrier, in the trace;
+- the **E1's doorbell read** over the NoC (once a loop pass) and the **transfer**: vectored pieces from eight GDDR
+  channels, 64 KiB of whole tiles for 2 KiB of row, then pieces scattered on the far card;
+- the replay's start, spread over 96 exchanges (~170 us a replay, ~1.8 us an exchange: roadmap W0).
+
+Per byte, `[1, 512]` -> `[1, 2048]` adds 20.6 us for 192 KiB: **9.3 GB/s through GDDR pieces**, against 22 GB/s
+Tensix to Tensix. Fixed: ~31 us an exchange. **`silicon_bench_mesh_exchange::traced_exchange_decomposed`** measures
+the allocation op alone (a trace of 96) and the chain into preallocated tensors (`Mesh::exchange_into`) at one tile (4
+KiB) and sixteen (64 KiB).
+
+**The floor for a split decode step's gather, estimated:** the E1 round at 4 KiB (2.5 us) + the exchange op in a trace
+(the per-op control cost, ~4 us traced, roadmap W0's F16) + a share of the replay start: **~7-10 us**, under 15 us.
+With a row's face rows (~2 KiB) instead of whole tiles, and the doorbell in E1's own L1 (a mover `CREDIT` to an
+Ethernet coordinate), lower. The decomposition says which parts are real.
 
 ## Inkling 2 Mini across two cards (expert parallelism)
 

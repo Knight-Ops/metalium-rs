@@ -250,6 +250,33 @@ pub struct EndState {
     pub limit: u32,
     pub ready: u32,
     pub signalled: u32,
+    /// The step the loop is in (`mover::event`; 0 between steps).
+    pub phase: u32,
+    /// Requests outstanding when a NoC wait gave up (`mover::error::NOC`).
+    pub noc_stuck: u32,
+    /// The last signal's returned old value, the signals whose old value was
+    /// not the last plus one, and the first such `[previous, returned]`.
+    pub last_old: u32,
+    pub anomalies: u32,
+    pub anomaly: [u32; 2],
+}
+
+/// An Ethernet tile's NoC #0 interface, read from outside (`NoC/MemoryMap.md`,
+/// `Counters.md`): what E1 cannot report once its loop has stopped, and what
+/// E0's base firmware does on the same NIU ([`Mover::niu`]).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct NiuState {
+    /// `NIU_MST_REQS_OUTSTANDING_ID(i)`, every transaction ID (E1 uses 1).
+    pub outstanding: [u8; 16],
+    /// The first sixteen counters (`NIU_BASE + 0x200`): atomic responses,
+    /// write acknowledgements, read responses and the rest, each wrapping.
+    pub counters: [u32; 16],
+    /// Each request initiator's `NOC_CMD_CTRL` (bit 0: a request not yet
+    /// taken).
+    pub cmd_ctrl: [u32; 4],
+    /// Initiator 0's target address (low), return address (low), control and
+    /// `NOC_AT_LEN_BE`: the last request written through it, by whichever core.
+    pub initiator0: [u32; 4],
 }
 
 /// The mover running on both ends of a link.
@@ -643,6 +670,17 @@ impl Mover {
             d.write32(w, c, mover::queue::LEN, 0)?;
             let _ = d.read32(w, c, mover::queue::LEN)?;
         }
+        // The local doorbell is raised to what has been sent, never lowered:
+        // a count the host set before the load (fenced, while nothing can add
+        // to it) stays, as a Tensix doorbell's does.
+        let ready = {
+            let r = d.read32(w, c, mover::queue::READY)?;
+            if ahead(r) {
+                r
+            } else {
+                issued
+            }
+        };
         d.eth_write_fenced(w, tile, mover::queue::LIST, &bytes)?;
         if !pieces.is_empty() {
             d.eth_write_fenced(w, tile, mover::queue::PIECES, &pieces)?;
@@ -652,7 +690,7 @@ impl Mover {
             (mover::queue::DOORBELL_Y, by),
             (mover::queue::DOORBELL_ADDR, baddr),
             (mover::queue::LIMIT, limit),
-            (mover::queue::READY, issued),
+            (mover::queue::READY, ready),
             (mover::queue::BASE, issued),
         ] {
             d.write32(w, c, addr, v)?;
@@ -760,6 +798,44 @@ impl Mover {
         }
     }
 
+    /// `tile`'s NoC #0 interface registers ([`NiuState`]). Reads only, of
+    /// read-only counters and of initiator registers; never a write. Refused on
+    /// ttsim, which does not model them.
+    pub fn niu<T: Transport>(d: &mut Device<T>, w: &Window, tile: EthTile) -> Result<NiuState> {
+        use tt_isa::noc::niu::{initiator, NOC0_BASE};
+        if d.transport().is_simulated() {
+            return Err(LinkError::Invalid(
+                "ttsim does not model an Ethernet tile's NIU counters and ends the process on a \
+                 read of most (divergence row 106): silicon-only",
+            ));
+        }
+        let c = tile.coord();
+        let mut s = NiuState::default();
+        for i in 0..16u64 {
+            s.counters[i as usize] = d.read32(w, c, NOC0_BASE + 0x200 + i * 4)?;
+            s.outstanding[i as usize] = d.read32(w, c, NOC0_BASE + 0x240 + i * 4)? as u8;
+        }
+        for k in 0..4u64 {
+            s.cmd_ctrl[k as usize] = d.read32(
+                w,
+                c,
+                NOC0_BASE + k * initiator::STRIDE + initiator::CMD_CTRL,
+            )?;
+        }
+        for (i, off) in [
+            initiator::TARG_ADDR_LO,
+            initiator::RET_ADDR_LO,
+            initiator::CTRL,
+            initiator::AT_LEN_BE,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            s.initiator0[i] = d.read32(w, c, NOC0_BASE + off)?;
+        }
+        Ok(s)
+    }
+
     /// `end`'s mailbox words ([`EndState`]), on the chip `d` opens. Reads only.
     pub fn state<T: Transport>(d: &mut Device<T>, w: &Window, end: EthTile) -> Result<EndState> {
         let c = end.coord();
@@ -777,6 +853,14 @@ impl Mover {
             limit: r(mover::queue::LIMIT)?,
             ready: r(mover::queue::READY)?,
             signalled: r(mover::queue::SIGNALLED)?,
+            phase: r(mover::queue::PHASE)?,
+            noc_stuck: r(mover::queue::NOC_STUCK)?,
+            last_old: r(mover::queue::LAST_OLD)?,
+            anomalies: r(mover::queue::ANOMALIES)?,
+            anomaly: [
+                r(mover::queue::ANOMALY_PREV)?,
+                r(mover::queue::ANOMALY_OLD)?,
+            ],
         })
     }
 

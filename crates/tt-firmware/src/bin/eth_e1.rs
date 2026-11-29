@@ -89,12 +89,42 @@ fn noc_copy(me: (u8, u8), tile: (u8, u8, u32), local: u64, len: u32, into_local:
         }
         done += n;
     }
-    noc::wait(TXN);
+    drain();
+}
+
+/// Polls of the NoC counter before a wait gives up: far past any request's
+/// time (a 128 KiB transfer drains in microseconds), and well inside the
+/// host's 2-second deadline, so a request that never completes is reported
+/// ([`mover::error::NOC`]) instead of stopping the loop with no word said.
+const DRAIN_POLLS: u32 = 20_000_000;
+
+/// Wait for every request under [`TXN`] to complete, bounded.
+fn drain() {
+    let mut polls = 0u32;
+    loop {
+        let n = noc::outstanding(Niu::Noc0, TXN);
+        if n == 0 {
+            return;
+        }
+        polls += 1;
+        if polls > DRAIN_POLLS {
+            wr(queue::NOC_STUCK, u32::from(n));
+            fail(mover::error::NOC);
+        }
+    }
+}
+
+/// Note the step the loop is in ([`queue::PHASE`]), for a host reading a
+/// stalled end.
+fn phase(event: u32) {
+    wr(queue::PHASE, event);
+    publish();
 }
 
 /// Record `event` for `seq` in the trace ring, if the host asked
 /// (`mover::TRACE`) and there is room. Stamped by this core's own counter.
 fn trace(event: u32, seq: u32) {
+    phase(event);
     if rd(mover::TRACE) == 0 {
         return;
     }
@@ -200,7 +230,7 @@ fn noc_issue(
         }
         *in_flight += 1;
         if *in_flight >= BATCH_REQUESTS {
-            noc::wait(TXN);
+            drain();
             *in_flight = 0;
         }
         done += n;
@@ -256,7 +286,7 @@ fn send_vectored(me: (u8, u8), seq: u32, t: &Transfer) {
             wr(to + w * 4, rd(at + w * 4));
         }
     }
-    noc::wait(TXN);
+    drain();
     trace(event::NOC_IN_DONE, seq);
     let total = data + n * queue::PIECE_BYTES as u32;
     tt_link(mover::TX_STAGE, mover::RX_LAND, total);
@@ -279,7 +309,7 @@ fn receive_vectored(me: (u8, u8), seq: u32, total: u32) {
         check_piece(off, len, data, src.2, dst.2);
         noc_issue(me, dst, mover::RX_LAND + u64::from(off), len, false, &mut in_flight);
     }
-    noc::wait(TXN);
+    drain();
     trace(event::NOC_OUT_DONE, seq);
 }
 
@@ -329,6 +359,7 @@ fn doorbell(me: (u8, u8)) -> u32 {
     if x == mover::NO_TILE {
         return rd(queue::READY);
     }
+    phase(event::DOORBELL);
     let addr = rd(queue::DOORBELL_ADDR);
     let unit = addr & !15;
     let cmd = Command::Read {
@@ -343,7 +374,7 @@ fn doorbell(me: (u8, u8)) -> u32 {
     if noc::issue(Niu::Noc0, &cmd, me, TXN).is_err() {
         fail(mover::error::ALIGNMENT);
     }
-    noc::wait(TXN);
+    drain();
     publish();
     rd(queue::POLL + u64::from(addr - unit))
 }
@@ -371,7 +402,21 @@ fn signal(me: (u8, u8), word: u32, addr: u32) {
         if noc::issue(Niu::Noc0, &cmd, me, TXN).is_err() {
             fail(mover::error::SIGNAL);
         }
-        noc::wait(TXN);
+        drain();
+        publish();
+        // The old value the increment returned: where this E1 is the word's
+        // only incrementer, each is the last plus one.
+        let old = rd(queue::ATOMIC_RETURN + u64::from(addr & 0xC));
+        let prev = rd(queue::LAST_OLD);
+        if rd(queue::SIGNALLED) != 0 && old != prev.wrapping_add(1) {
+            let n = rd(queue::ANOMALIES);
+            if n == 0 {
+                wr(queue::ANOMALY_PREV, prev);
+                wr(queue::ANOMALY_OLD, old);
+            }
+            wr(queue::ANOMALIES, n.wrapping_add(1));
+        }
+        wr(queue::LAST_OLD, old);
     }
     wr(queue::SIGNALLED, rd(queue::SIGNALLED).wrapping_add(1));
 }
@@ -430,6 +475,7 @@ pub extern "Rust" fn firmware_main() -> ! {
     loop {
         beat = beat.wrapping_add(1);
         wr(mailbox_word(offset::HEARTBEAT), beat);
+        wr(queue::PHASE, 0);
         // Nothing written by the NoC or the RX queue invalidates the L0 data
         // cache (MemoryOrdering.md:59), so every poll goes through a fence.
         publish();

@@ -474,6 +474,9 @@ pub mod mover {
         pub const ACK_SENT: u32 = 8;
         /// The sender saw the acknowledgement arrive.
         pub const ACK_SEEN: u32 = 9;
+        /// Not traced, a [`super::queue::PHASE`] only: reading a remote
+        /// doorbell over the NoC.
+        pub const DOORBELL: u32 = 10;
     }
 
     /// `ERROR` codes.
@@ -489,6 +492,9 @@ pub mod mover {
         /// A record's [`super::SIGNAL_SELF`] signal named a word other than
         /// [`super::queue::READY`].
         pub const SIGNAL: u32 = 4;
+        /// A NoC wait outlasted its bound ([`super::queue::NOC_STUCK`] holds
+        /// what was still outstanding, [`super::queue::PHASE`] the step).
+        pub const NOC: u32 = 5;
     }
 
     /// Record word 5: the receiver's signal once the data is written
@@ -555,8 +561,24 @@ pub mod mover {
         pub const ATOMIC_RETURN: u64 = M + 0x230;
         /// Where a remote doorbell's 16-byte unit lands when read.
         pub const POLL: u64 = M + 0x240;
+        /// Diagnostics (`docs/plans/tensor-parallelism.md`, the F2 stalls),
+        /// written by E1, read by `Mover::state`. The step the loop is in: a
+        /// [`super::event`] code, 0 between steps.
+        pub const PHASE: u64 = M + 0x250;
+        /// Requests still outstanding when a NoC wait gave up
+        /// ([`super::error::NOC`]).
+        pub const NOC_STUCK: u64 = M + 0x254;
+        /// The old value the last signal's atomic increment returned.
+        pub const LAST_OLD: u64 = M + 0x258;
+        /// Signals whose returned old value was not the previous one plus
+        /// one: where this E1 is a word's only incrementer, an increment lost
+        /// (the old value repeats) or a write over the word by someone else.
+        pub const ANOMALIES: u64 = M + 0x25C;
+        /// The first anomaly: the previous old value and the one returned.
+        pub const ANOMALY_PREV: u64 = M + 0x260;
+        pub const ANOMALY_OLD: u64 = M + 0x264;
         /// The end of the words the host zeroes at start.
-        pub const END: u64 = M + 0x250;
+        pub const END: u64 = M + 0x270;
 
         /// The list: [`MAX`] entries of [`ENTRY_BYTES`], after the trace ring.
         pub const LIST: u64 = 0x6_4000;
