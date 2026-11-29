@@ -2978,42 +2978,314 @@ pub(crate) fn stream_chunks(
     route: SrcRoute,
     fidelity: Fidelity,
 ) -> Result<(usize, matmul::StreamLayout)> {
-    let a_slots = packed_a_slots(kt);
     for chunks in (MIN_STREAM_CHUNKS..=kt.max(MIN_STREAM_CHUNKS)).step_by(2) {
         let kq = kt.div_ceil(chunks);
         if kt.div_ceil(kq) % 2 != 0 || kq > limit {
             continue;
         }
-        // A measurement: the chunks chosen are noted where they are placed (`tile_op::allocate`).
-        let Ok(layout) =
-            crate::l1::unnoted(|| matmul::k_stream_layout(kq, a_slots, route.b_slot()))
-        else {
-            continue;
-        };
-        let fits = (0..2).all(|c| {
-            let (l, r) = layout.chunk(c, c * kq, kq, route.packed_row_bytes());
-            matmul::k_block_kernel(
-                &l,
-                r,
-                route,
-                fidelity,
-                false,
-                matmul::LiveRows::All,
-                matmul::Out::Fp32,
-            )
-            .iter()
-            .all(|p| {
-                p.len() <= tt_isa::mailbox::PROGRAM_MAX as usize
-                    && p.len() * 4 <= tt_isa::l1::PROGRAM_CACHE.len() as usize / 2
-            })
-        });
-        if fits {
+        if let Some(layout) = stream_chunk_fits(kt, kq, route, fidelity) {
             return Ok((kq, layout));
         }
     }
     Err(TensorError::Shape(format!(
         "no K-streamed matmul of {kt} K tiles fits"
     )))
+}
+
+/// The layout of a `kt`-tile `K` streamed in chunks of `kq` with a packed `A`
+/// ([`stream_chunks`]' test of one chunk size), if it and its programs fit.
+fn stream_chunk_fits(
+    kt: usize,
+    kq: usize,
+    route: SrcRoute,
+    fidelity: Fidelity,
+) -> Option<matmul::StreamLayout> {
+    let a_slots = packed_a_slots(kt);
+    // A measurement: the chunks chosen are noted where they are placed (`tile_op::allocate`).
+    let layout =
+        crate::l1::unnoted(|| matmul::k_stream_layout(kq, a_slots, route.b_slot())).ok()?;
+    let fits = (0..2).all(|c| {
+        let (l, r) = layout.chunk(c, c * kq, kq, route.packed_row_bytes());
+        matmul::k_block_kernel(
+            &l,
+            r,
+            route,
+            fidelity,
+            false,
+            matmul::LiveRows::All,
+            matmul::Out::Fp32,
+        )
+        .iter()
+        .all(|p| {
+            p.len() <= tt_isa::mailbox::PROGRAM_MAX as usize
+                && p.len() * 4 <= tt_isa::l1::PROGRAM_CACHE.len() as usize / 2
+        })
+    });
+    fits.then_some(layout)
+}
+
+/// How [`matmul_routed`]'s index moves its `B` ([`record::GATHER_INDEXED`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Routed {
+    /// `B`'s column blocks: `[1, K] @ [K, experts block]`, the result `[1, k block]`, block `r`
+    /// of it from `B`'s block `ids[r]` (a mixture-of-experts layer's `gate` or `up`).
+    Columns,
+    /// `B`'s row blocks: `[1, k block] @ [experts block, N]`, the result `[1, N]`, `A`'s block
+    /// `r` against `B`'s block `ids[r]` (its `down`).
+    Rows,
+}
+
+/// A routed product's jobs ([`crate::session::Session::matmul_routed`]): `a`, one row, packed as
+/// `packed` ([`pack_row`]); `b` a whole matrix of `experts` blocks of `block` tiles (columns or
+/// rows, `mode`); the blocks `ids[row, 0..k]` (an I32 tensor) chosen on the card. The product is
+/// the plain one over `B`'s first `k` blocks, its column runs (or `K` chunks) cut at the blocks,
+/// each `GATHER` then a [`record::GATHER_INDEXED`] of its block's index, so the card reads the
+/// chosen blocks; each job first reads the index's tile into `idx_slot`, a tile slot no layout of
+/// the job uses (the caller keeps it out of the arena). Each output tile's `K` chain is the plain
+/// product's over the chosen blocks: ascending, through FP32 partials.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn matmul_routed(
+    alloc: &mut DramAlloc,
+    a: &DramTensor,
+    packed: &DramTensor,
+    b: &DramTensor,
+    ids: &DramTensor,
+    [row, k]: [usize; 2],
+    block: usize,
+    mode: Routed,
+    route: SrcRoute,
+    fidelity: Fidelity,
+    units: usize,
+    idx_slot: u64,
+    out: matmul::Out,
+) -> Result<Work> {
+    use crate::tile_op::matmul::{Schedule, Side};
+    let edge = |packed: Option<TileFormat>| packed.map_or(Elem::F32, Elem::Packed);
+    a.expect("a routed matmul", edge(route.packed_a()))?;
+    b.expect("a routed matmul", edge(route.packed_b()))?;
+    ids.expect("a routed matmul's indices", Elem::I32)?;
+    let [br, bc] = b.grid();
+    let refuse = |why: String| Err(TensorError::Shape(format!("a routed matmul: {why}")));
+    if a.rows != 1 || a.cols % 32 != 0 || b.rows % 32 != 0 || b.cols % 32 != 0 {
+        return refuse(format!(
+            "[{}, {}] @ [{}, {}]: one row, whole tiles",
+            a.rows, a.cols, b.rows, b.cols
+        ));
+    }
+    if row >= ids.rows || k == 0 || k > ids.cols.min(32) || block == 0 {
+        return refuse(format!(
+            "indices {row}, 0..{k} of [{}, {}] in blocks of {block} tiles",
+            ids.rows, ids.cols
+        ));
+    }
+    let (kt, nt, bound) = match mode {
+        Routed::Columns if b.rows == a.cols && bc % block == 0 => {
+            (a.cols / 32, k * block, bc / block)
+        }
+        Routed::Rows if a.cols == k * block * 32 && br % block == 0 => (k * block, bc, br / block),
+        _ => {
+            return refuse(format!(
+                "{mode:?} of [{}, {}] @ [{}, {}], {k} blocks of {block} tiles",
+                a.rows, a.cols, b.rows, b.cols
+            ))
+        }
+    };
+    if k > bound {
+        return refuse(format!("{k} of {bound} blocks"));
+    }
+    let [m, kk, n] = [1, kt * 32, nt * 32];
+    let (staging, _, [_, kc, nc]) = chunk_plan([m, kk, n], route, fidelity, units, false, None)?;
+    let schedule = match mode {
+        // Each output column's `K` chain is the plain product's whatever the cut: column runs cut
+        // at the blocks, `K` whole where it fits, or one column a job, `K` streamed.
+        Routed::Columns if kc >= kt => {
+            let runs = thin_runs([1, kt, nt], [kc, nc], staging, units).unwrap_or_else(|| {
+                (0..nt)
+                    .step_by(nc.max(1))
+                    .map(|j| j..(j + nc).min(nt))
+                    .collect()
+            });
+            let cut: Vec<std::ops::Range<usize>> = runs
+                .into_iter()
+                .flat_map(|r| {
+                    let mut pieces = Vec::new();
+                    let mut j = r.start;
+                    while j < r.end {
+                        let end = r.end.min((j / block + 1) * block);
+                        pieces.push(j..end);
+                        j = end;
+                    }
+                    pieces
+                })
+                .collect();
+            let width = cut.iter().map(|r| r.len()).max().unwrap_or(1);
+            Schedule::Blocks {
+                block: [1, width],
+                cols: Some(cut),
+                staging,
+                resident_a: false,
+                allow_mop: false,
+            }
+        }
+        Routed::Columns => {
+            let limit = packed_k_block(kt, None, route, fidelity)?;
+            let (kq, _) = stream_chunks(kt, limit, route, fidelity)?;
+            Schedule::Stream { kq, cols: None }
+        }
+        // `K` in chunks that divide a block, so each chunk's gather lies in one: the largest whose
+        // layout and programs fit, an even number of them (a unit's columns alternate halves).
+        Routed::Rows => {
+            let kq = (1..=block)
+                .rev()
+                .filter(|d| block % d == 0 && (kt / d) % 2 == 0)
+                .find(|&d| stream_chunk_fits(kt, d, route, fidelity).is_some())
+                .ok_or_else(|| {
+                    TensorError::Shape(format!(
+                        "a routed matmul: no chunk of a {block}-tile block streams {kt} K tiles"
+                    ))
+                })?;
+            Schedule::Stream { kq, cols: None }
+        }
+    };
+    let mut op = crate::tile_op::matmul(
+        Side {
+            at: a.tensor_ref(),
+            transposed: false,
+            elem: edge(route.packed_a()),
+            live_rows: false,
+        },
+        Side {
+            at: b.tensor_ref(),
+            transposed: false,
+            elem: edge(route.packed_b()),
+            live_rows: false,
+        },
+        [m, kk, n],
+        route,
+        fidelity,
+        false,
+        Some(packed.tensor_ref()),
+        schedule,
+        out,
+    )?;
+    let c = DramTensor::alloc_elem(alloc, 1, n, crate::tile_op::matmul::result_elem(out))?;
+    op.results[0].layout = crate::tile_op::Layout::Tiles(c.tensor_ref());
+    let jobs = op
+        .jobs_described(units, Overlap::Off, 0)
+        .and_then(|(jobs, tile)| {
+            let jobs = route_gathers(jobs, ids, [row, block, bound], mode, idx_slot)?;
+            Ok((jobs, tile))
+        });
+    match jobs {
+        // `A` is read from its packed row, and itself not at all; each job reads its index tile.
+        Ok((jobs, tile)) => {
+            let desc =
+                crate::graph::OpDesc::new("routed matmul", [packed, b, ids], [&c]).with_tile(tile);
+            Ok(Work { out: c, jobs, desc })
+        }
+        Err(e) => {
+            alloc.free(&c.placement);
+            Err(e)
+        }
+    }
+}
+
+/// Each of `jobs`' `GATHER`s as a [`record::GATHER_INDEXED`] of the block it reads (`B`'s first
+/// `k` blocks stand for the chosen ones), each job reading the index's tile into `idx_slot` before
+/// its first: see [`matmul_routed`].
+fn route_gathers(
+    mut jobs: Vec<Job>,
+    ids: &DramTensor,
+    [row, block, bound]: [usize; 3],
+    mode: Routed,
+    idx_slot: u64,
+) -> Result<Vec<Job>> {
+    let ct = ids.grid()[1];
+    let refs = ids.tensor_ref().encode();
+    let read = [
+        [
+            record::READ_RUN,
+            ((row / 32) * ct) as u32,
+            1,
+            idx_slot as u32,
+            0,
+            ct as u32,
+            0,
+            0,
+        ],
+        refs[0],
+        refs[1],
+    ];
+    // Row `q` of the slot's tile, read as row 0 of an `idx_at` moved by its place in the face
+    // layout (as `SELECT_ROWS` reads a row of indices).
+    let q = row % 32;
+    let idx_at = idx_slot as u32 + ((q / 16 * 512 + q % 16 * 16) * 4) as u32;
+    let block = block as u32;
+    let wrong = |why: &str| TensorError::Shape(format!("a routed matmul's gather {why}"));
+    for job in &mut jobs {
+        let mut first = true;
+        for step in job.iter_mut() {
+            let entries = match step {
+                Step::List { entries, .. } => entries,
+                Step::Transfer { .. } | Step::Kernel { .. } => continue,
+            };
+            let mut out = Vec::with_capacity(entries.len() + 4);
+            let mut i = 0;
+            while i < entries.len() {
+                let n = record::len(entries[i][0]).max(1);
+                let mut rec = entries[i..(i + n).min(entries.len())].to_vec();
+                i += n;
+                if rec[0][0] != record::GATHER {
+                    out.extend(rec);
+                    continue;
+                }
+                let flags = rec[0][1];
+                if flags & (2 | record::GATHER_B_RESIDENT | record::GATHER_PREFETCH) != 0 {
+                    return Err(wrong("reads a transposed, resident or prefetched B"));
+                }
+                let r = match mode {
+                    Routed::Columns => {
+                        let (j0, cols) = (rec[0][6], rec[0][7]);
+                        if j0 % block + cols > block {
+                            return Err(wrong("crosses a block's columns"));
+                        }
+                        rec[0][6] = j0 % block;
+                        j0 / block
+                    }
+                    Routed::Rows => {
+                        let (at, ct) = (rec[3][2], rec[3][3]);
+                        let tile_row = at / ct;
+                        if tile_row % block + record::gather_kt(flags) > block {
+                            return Err(wrong("crosses a block's rows"));
+                        }
+                        rec[3][2] = (tile_row % block) * ct + at % ct;
+                        tile_row / block
+                    }
+                };
+                if first {
+                    out.extend_from_slice(&read);
+                    first = false;
+                }
+                rec[0][0] = record::GATHER_INDEXED;
+                rec.push([
+                    idx_at,
+                    r,
+                    block,
+                    bound as u32,
+                    match mode {
+                        Routed::Columns => record::GATHER_INDEXED_COLUMNS,
+                        Routed::Rows => record::GATHER_INDEXED_ROWS,
+                    },
+                    0,
+                    0,
+                    0,
+                ]);
+                out.extend(rec);
+            }
+            *entries = out;
+        }
+    }
+    Ok(jobs)
 }
 
 /// Size both first and continuation programs against the resident-cache limit.
@@ -4406,10 +4678,10 @@ impl<'a> BlockOperand<'a> {
 
 /// The rows of each tile an element-wise op on a tensor of `rows` rows computes
 /// ([`crate::sfpu::ops::code_for_rows`]): a single tile row's own rows (a decode step's `[1, W]`
-/// activation is one of 32) for a [`crate::sfpu::ops::row_limited`] kind, else 32. Below 32 the
+/// activation is one of 32) where [`crate::sfpu::ops::row_limited_at`], else 32. Below 32 the
 /// output's padding rows are whatever `Dst` held: `Pad::Undefined`.
 pub fn eltwise_rows(kind: u32, rows: usize) -> u32 {
-    if rows < 32 && crate::sfpu::ops::row_limited(kind) {
+    if rows < 32 && crate::sfpu::ops::row_limited_at(kind, rows as u32) {
         rows as u32
     } else {
         32
@@ -4917,11 +5189,21 @@ pub fn sfpu_reduce_then(
 /// tile row: the mover reads the row, the kernel sums its squares and takes the statistic, the
 /// mover writes the column. A row longer than one job takes (`sfpu::norm::fits`) is refused.
 pub fn sfpu_rms(alloc: &mut DramAlloc, a: &DramTensor, eps: f32) -> Result<Work> {
+    sfpu_row_statistic(alloc, a, crate::sfpu::norm::Statistic::Rms { eps })
+}
+
+/// [`sfpu_rms`] of any statistic of a row's sum of squares (`crate::sfpu::norm::Statistic`): an
+/// L2 clip's factor as well as RMSNorm's statistic, `[rows, 1]`.
+pub fn sfpu_row_statistic(
+    alloc: &mut DramAlloc,
+    a: &DramTensor,
+    stat: crate::sfpu::norm::Statistic,
+) -> Result<Work> {
     use crate::sfpu::{norm, reduce};
-    a.expect("an RMS statistic", Elem::F32)?;
+    a.expect("a row statistic", Elem::F32)?;
     if !norm::fits(a.cols) {
         return Err(TensorError::Shape(format!(
-            "a row of {} columns does not fit one RMS statistic job",
+            "a row of {} columns does not fit one row statistic job",
             a.cols
         )));
     }
@@ -4934,7 +5216,7 @@ pub fn sfpu_rms(alloc: &mut DramAlloc, a: &DramTensor, eps: f32) -> Result<Work>
     // A tile row's programs run over the row groups its rows occupy: a ragged last tile row (a
     // decode step's one row) has its own.
     let roles_for = |rows: usize| {
-        let (squares, fin) = norm::math(per, valid, eps, rows as u32);
+        let (squares, fin) = norm::math_of(per, valid, stat, rows as u32);
         Arc::new(reduce::roles(&layout, &squares, &fin))
     };
     let whole = (a.rows >= 32).then(|| roles_for(32));
@@ -6223,6 +6505,323 @@ pub fn argmax_choose(alloc: &mut DramAlloc, partials: &DramTensor) -> Result<Wor
             out,
             jobs: vec![job],
         }),
+        Err(e) => {
+            alloc.free(&out.placement);
+            Err(e)
+        }
+    }
+}
+
+/// [`top_k_ids`]' padding rules. It reads only each row's first `cols` columns (a column past the
+/// end is the smallest key, never chosen) and computes the padding rows apart from the real ones,
+/// so it needs nothing of the input's padding; its output's padding (columns `k..32`, rows past
+/// the last) is undefined.
+pub struct TopKIds;
+
+impl OpPadding for TopKIds {
+    fn requires(&self, _: usize) -> PadNeed {
+        PadNeed::Any
+    }
+    fn produces(&self, _: &[&DramTensor]) -> Pad {
+        Pad::Undefined
+    }
+}
+
+/// Most tiles of a row one job of [`top_k_ids`] or [`top_k_partials`] reads: all of them sit in its
+/// L1 at once, and its unpacker's program is a tile's each (as [`ARGMAX_RUN_MAX`]).
+pub const TOP_K_RUN_MAX: usize = 32;
+
+/// Most partials one job of [`top_k_fold`] or [`top_k_choose`] reads, all in its L1 at once (as
+/// [`ARGMAX_FAN_IN`]): a row of up to `32 TOP_K_RUN_MAX TOP_K_FAN_IN` columns' partials are one
+/// choice; a wider one's fold in levels first.
+pub const TOP_K_FAN_IN: usize = 64;
+
+/// One top-k job: row group `g` of tile row `tr` (which holds `rows` rows) of `input`, its tiles
+/// `tiles`, through `prologue`, `body` a tile and `finish`, written to tile `(tr, at)` of `out`: the
+/// whole tile where the tile row has one row group (four rows or fewer: the residency planner takes
+/// such writes as it takes any op's), otherwise only the group's rows of the left face, and with
+/// `both` of the right too (a partial's indices), each 256 bytes of face-rows.
+#[allow(clippy::too_many_arguments)]
+fn top_k_job(
+    input: &DramTensor,
+    [tr, g, rows]: [usize; 3],
+    tiles: std::ops::Range<usize>,
+    [prologue, body]: [Vec<tt_isa::isa::Instruction>; 2],
+    finish: &crate::code::Code,
+    out: &DramTensor,
+    at: usize,
+    both: bool,
+) -> Result<Job> {
+    use crate::sfpu::{reduce, topk};
+    use tt_isa::dm::{op, TILE_DATA};
+    let layout =
+        reduce::plan_layout(1, tiles.len()).map_err(|e| TensorError::Shape(e.to_string()))?;
+    let (roles, loops) = topk::roles(&layout, tiles.len(), &prologue, &body, finish);
+    let ict = input.grid()[1];
+    let ri = input.tensor_ref().encode();
+    let gather = vec![
+        [
+            record::READ_RUN,
+            (tr * ict + tiles.start) as u32,
+            tiles.len() as u32,
+            layout.in_at as u32,
+            0,
+            ict as u32,
+            0,
+            0,
+        ],
+        ri[0],
+        ri[1],
+    ];
+    let oct = out.grid()[1];
+    let write = if rows <= 4 {
+        let ro = out.tensor_ref().encode();
+        vec![
+            [
+                record::WRITE_RUN,
+                (tr * oct + at) as u32,
+                1,
+                layout.out_at as u32,
+                0,
+                0,
+                0,
+                0,
+            ],
+            ro[0],
+            ro[1],
+        ]
+    } else {
+        let to = out.tile(tr, at);
+        (0..if both { 2 } else { 1 })
+            .map(|h| {
+                let face_rows =
+                    TILE_DATA + (((4 * g / 16) * 2 + h) * 1024 + (4 * g % 16) * 64) as u64;
+                [
+                    op::WRITE,
+                    to.channel().index() as u32,
+                    (g + h) as u32 % tt_isa::dram::PORTS as u32,
+                    (to.offset() + face_rows) as u32,
+                    (layout.out_at + face_rows) as u32,
+                    256,
+                    0,
+                    0,
+                ]
+            })
+            .collect()
+    };
+    Ok(vec![
+        Step::List {
+            what: "top-k gather",
+            entries: gather,
+        },
+        Step::Kernel {
+            roles: Arc::new(roles),
+            init: layout.init.clone(),
+            mop: Box::new([None; 3]),
+            loops: Arc::new(loops),
+            half: None,
+        },
+        Step::List {
+            what: "top-k write",
+            entries: write,
+        },
+    ])
+}
+
+/// Each tile row's rows and their row groups: `(tile row, group, rows in the tile row)`.
+fn top_k_groups(rows: usize) -> impl Iterator<Item = [usize; 3]> {
+    (0..rows.div_ceil(32)).flat_map(move |tr| {
+        let n = (rows - 32 * tr).min(32);
+        (0..n.div_ceil(4)).map(move |g| [tr, g, n])
+    })
+}
+
+fn top_k_check(a: &DramTensor, k: usize) -> Result<()> {
+    a.expect("a top-k", Elem::F32)?;
+    if k == 0 || k > crate::sfpu::topk::MAX_K || k > a.cols {
+        return Err(TensorError::Shape(format!(
+            "a top-{k} of [{}, {}]: 1 to {} indices, at most the row's",
+            a.rows,
+            a.cols,
+            crate::sfpu::topk::MAX_K
+        )));
+    }
+    Ok(())
+}
+
+/// The indices of each row's `k` largest elements of the F32 `a` (`[rows, cols]`, at most
+/// [`TOP_K_RUN_MAX`] tiles wide), ascending, as an I32 `[rows, k]` ([`crate::sfpu::topk`]: argmax's
+/// order, the first of equal keys): one job a group of four rows of a tile row, over the row's
+/// tiles. A wider row is [`top_k_partials`], then [`top_k_fold`] levels, then [`top_k_choose`]. The
+/// result's padding is undefined. (Each job of a decode step's row writing only its rows, a traced
+/// MoE's router made the residency planner's capture take minutes, `residency::assign`; its one job
+/// writes the whole tile.)
+pub fn top_k_ids(alloc: &mut DramAlloc, a: &DramTensor, k: usize) -> Result<Work> {
+    use crate::sfpu::topk;
+    top_k_check(a, k)?;
+    let ct = a.grid()[1];
+    if ct > TOP_K_RUN_MAX {
+        return Err(TensorError::Shape(format!(
+            "a top-{k} of [{}, {}] in one op: rows of at most {} columns (wider: partials first)",
+            a.rows,
+            a.cols,
+            32 * TOP_K_RUN_MAX
+        )));
+    }
+    let out = DramTensor::alloc_elem(alloc, a.rows, k, Elem::I32)?;
+    let jobs = top_k_groups(a.rows)
+        .map(|[tr, g, n]| {
+            let parts = [topk::prologue(0, k), topk::accumulate(g, a.cols - 1, k)];
+            top_k_job(
+                a,
+                [tr, g, n],
+                0..ct,
+                parts,
+                &topk::finish(g, k),
+                &out,
+                0,
+                false,
+            )
+        })
+        .collect::<Result<Vec<_>>>();
+    match jobs {
+        Ok(jobs) => {
+            let desc = crate::graph::OpDesc::new("top-k ids", [a], [&out]);
+            Ok(Work { out, jobs, desc })
+        }
+        Err(e) => {
+            alloc.free(&out.placement);
+            Err(e)
+        }
+    }
+}
+
+/// A wide row's top-k, its first phase: each row's runs of tiles dealt over `units`
+/// ([`runs`], at most [`TOP_K_RUN_MAX`] a run), each run's `k` best of each row as a partial tile
+/// of the `[rows, 32 runs]` result (keys in columns `0..k`, the row's own indices, as floats, in
+/// `16..16 + k`: [`crate::sfpu::topk::partial_finish`]).
+pub fn top_k_partials(
+    alloc: &mut DramAlloc,
+    a: &DramTensor,
+    k: usize,
+    units: usize,
+) -> Result<Work> {
+    use crate::sfpu::topk;
+    top_k_check(a, k)?;
+    let all = runs(a.grid()[1], units, TOP_K_RUN_MAX);
+    let out = DramTensor::alloc(alloc, a.rows, 32 * all.len())?;
+    let jobs = top_k_groups(a.rows)
+        .flat_map(|[tr, g, n]| {
+            all.iter()
+                .enumerate()
+                .map(move |(j, run)| ([tr, g, n], j, run.clone()))
+        })
+        .map(|(trg, j, run)| {
+            let parts = [
+                topk::prologue(32 * run.start, k),
+                topk::accumulate(trg[1], a.cols - 1, k),
+            ];
+            top_k_job(
+                a,
+                trg,
+                run,
+                parts,
+                &topk::partial_finish(trg[1], k),
+                &out,
+                j,
+                true,
+            )
+        })
+        .collect::<Result<Vec<_>>>();
+    match jobs {
+        Ok(jobs) => {
+            let desc = crate::graph::OpDesc::new("top-k partials", [a], [&out]);
+            Ok(Work { out, jobs, desc })
+        }
+        Err(e) => {
+            alloc.free(&out.placement);
+            Err(e)
+        }
+    }
+}
+
+/// A middle level of a wide row's top-k, for more partials than one choice takes
+/// ([`TOP_K_FAN_IN`]): each row's partials in runs of at most that many, each run's `k` best a
+/// partial again. The order is total and every index the row's own, so the levels choose what one
+/// choice over every partial would.
+pub fn top_k_fold(alloc: &mut DramAlloc, partials: &DramTensor, k: usize) -> Result<Work> {
+    use crate::sfpu::topk;
+    let pt = partials.grid()[1];
+    if pt <= TOP_K_FAN_IN {
+        return Err(TensorError::Shape(format!(
+            "a top-k level over {pt} partials: more than {TOP_K_FAN_IN}"
+        )));
+    }
+    let all = runs(pt, 1, TOP_K_FAN_IN);
+    let out = DramTensor::alloc(alloc, partials.rows, 32 * all.len())?;
+    let jobs = top_k_groups(partials.rows)
+        .flat_map(|trg| {
+            all.iter()
+                .enumerate()
+                .map(move |(j, run)| (trg, j, run.clone()))
+        })
+        .map(|(trg, j, run)| {
+            let parts = [topk::prologue(0, k), topk::accumulate_pairs(trg[1], k)];
+            top_k_job(
+                partials,
+                trg,
+                run,
+                parts,
+                &topk::partial_finish(trg[1], k),
+                &out,
+                j,
+                true,
+            )
+        })
+        .collect::<Result<Vec<_>>>();
+    match jobs {
+        Ok(jobs) => {
+            let desc = crate::graph::OpDesc::new("top-k fold", [partials], [&out]);
+            Ok(Work { out, jobs, desc })
+        }
+        Err(e) => {
+            alloc.free(&out.placement);
+            Err(e)
+        }
+    }
+}
+
+/// A wide row's top-k, its choice: each row's partials (at most [`TOP_K_FAN_IN`];
+/// [`top_k_fold`] makes fewer) merged, the `k` chosen indices ascending as an I32 `[rows, k]`.
+pub fn top_k_choose(alloc: &mut DramAlloc, partials: &DramTensor, k: usize) -> Result<Work> {
+    use crate::sfpu::topk;
+    let pt = partials.grid()[1];
+    if pt == 0 || pt > TOP_K_FAN_IN {
+        return Err(TensorError::Shape(format!(
+            "a top-k's choice over {pt} partials: 1 to {TOP_K_FAN_IN}"
+        )));
+    }
+    let out = DramTensor::alloc_elem(alloc, partials.rows, k, Elem::I32)?;
+    let jobs = top_k_groups(partials.rows)
+        .map(|trg| {
+            let parts = [topk::prologue(0, k), topk::accumulate_pairs(trg[1], k)];
+            top_k_job(
+                partials,
+                trg,
+                0..pt,
+                parts,
+                &topk::finish(trg[1], k),
+                &out,
+                0,
+                false,
+            )
+        })
+        .collect::<Result<Vec<_>>>();
+    match jobs {
+        Ok(jobs) => {
+            let desc = crate::graph::OpDesc::new("top-k choose", [partials], [&out]);
+            Ok(Work { out, jobs, desc })
+        }
         Err(e) => {
             alloc.free(&out.placement);
             Err(e)

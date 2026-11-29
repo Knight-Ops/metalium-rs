@@ -523,29 +523,73 @@ fn refuses() -> bool {
     (STRICT_HERE.with(Cell::get) > 0 || strict()) && HOST_OK.with(Cell::get) == 0
 }
 
+/// The process-wide strict state, with the same `u8` values the environment
+/// knob and [`set_strict`] have always used.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StrictState {
+    Unset = 0,
+    Off = 1,
+    On = 2,
+}
+
+impl StrictState {
+    fn from_stored(v: u8) -> Self {
+        match v {
+            0 => Self::Unset,
+            1 => Self::Off,
+            2 => Self::On,
+            // Every writer stores one of the three; keep the old `v == 2`
+            // reading for any other value.
+            _ => Self::Off,
+        }
+    }
+}
+
 /// Turn strict mode on or off for the process (`TT_STRICT=1` sets it on).
 pub fn set_strict(on: bool) {
-    STRICT.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    let state = if on {
+        StrictState::On
+    } else {
+        StrictState::Off
+    };
+    STRICT.store(state as u8, Ordering::Relaxed);
 }
 
 /// Is strict mode on ([`set_strict`], or `TT_STRICT=1`)?
 pub fn strict() -> bool {
-    match STRICT.load(Ordering::Relaxed) {
-        0 => {
+    match StrictState::from_stored(STRICT.load(Ordering::Relaxed)) {
+        StrictState::Unset => {
             let on = std::env::var("TT_STRICT").is_ok_and(|v| v == "1");
-            STRICT.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            let state = if on {
+                StrictState::On
+            } else {
+                StrictState::Off
+            };
+            STRICT.store(state as u8, Ordering::Relaxed);
             on
         }
-        v => v == 2,
+        StrictState::On => true,
+        StrictState::Off => false,
     }
 }
 
-/// 0: not yet read from the environment; 1: off; 2: on.
-static STRICT: AtomicU8 = AtomicU8::new(0);
+static STRICT: AtomicU8 = AtomicU8::new(StrictState::Unset as u8);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_stored_values_keep_the_env_contract() {
+        assert_eq!(StrictState::Unset as u8, 0);
+        assert_eq!(StrictState::Off as u8, 1);
+        assert_eq!(StrictState::On as u8, 2);
+        assert_eq!(StrictState::from_stored(0), StrictState::Unset);
+        assert_eq!(StrictState::from_stored(1), StrictState::Off);
+        assert_eq!(StrictState::from_stored(2), StrictState::On);
+        assert_eq!(StrictState::from_stored(u8::MAX), StrictState::Off);
+    }
 
     #[test]
     fn transfers_are_charged_to_the_innermost_op_and_results_to_their_op() {

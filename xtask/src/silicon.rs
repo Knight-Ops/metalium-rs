@@ -404,6 +404,14 @@ pub const SMOKE: &[&str] = &[
     // Roadmap W1, defect 5: `expand` of a trailing axis of one past the 65,536 column tiles a
     // record names (3.1M rows) goes in chunks, every element its source's.
     "step271_wide_expand::",
+    // A row's top-k indices as one native op, a MoE router's choice (sparse-moe.md phase 1).
+    "step279_topk::",
+    // A routed product: the blocks of a weight the top-k ids name, read by `GATHER_INDEXED` (sparse-moe.md).
+    "step280_routed_matmul::",
+    // Attention with a bias and sinks as one op (inkling-speed.md phase 3).
+    "step281_attention_sinks::",
+    // An L2 clip as one op on `Tt` (inkling-speed.md phase 4b).
+    "step282_l2_clip::",
     "step167_smollm2::smollm2_in_f32",
     "step168_smollm2_mixed_precision::",
     // Batched decode: a batch of sequences decoded together, each bit for bit its own batch-1 run

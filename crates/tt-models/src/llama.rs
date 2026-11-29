@@ -251,7 +251,7 @@ pub struct Layer<B: Backend> {
 }
 
 /// Each key/value head repeated for its group of query heads (`repeat_interleave`).
-pub(crate) fn repeat_kv<B: Backend>(x: Tensor<B, 4>, groups: usize) -> Tensor<B, 4> {
+pub fn repeat_kv<B: Backend>(x: Tensor<B, 4>, groups: usize) -> Tensor<B, 4> {
     let [n, kv, l, d] = x.dims();
     let mut heads = Vec::with_capacity(kv * groups);
     for h in 0..kv {

@@ -41,6 +41,7 @@ pub mod scan;
 pub mod select;
 pub mod softmax;
 pub mod sort;
+pub mod topk;
 
 use tt_isa::frontend;
 use tt_isa::isa::generated::{defs, encode};

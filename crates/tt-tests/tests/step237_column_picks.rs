@@ -17,6 +17,16 @@
 //!   check, and no staged gather.
 //! - **An index outside the row**, or negative, is the mover's `DOMAIN` (code 11), for both.
 //! - **In a trace,** captured and replayed over other indices, both are the ops run fresh.
+//!
+//! **Several indices a row** (`k` 2 to `PICK_MANY_MAX`, 2026-11-27: a mixture-of-experts router's
+//! scores of its chosen experts, which Burn's staged gather took ~110 us a call for): the gather is
+//! one `pick_columns` (`index::pick_many_jobs`: each index column copied to a tile of its own,
+//! picked, copied into its output column), bit for bit the host's at 1, 16, 17, 31, 33 and 70 rows,
+//! 10 to 832 columns, repeated indices and every column of the row; a row too wide for one
+//! transfer batch's picks (`index::picks_fit`) stays the staged gather, bit for bit too; an index
+//! outside the row in any column is `DOMAIN`; in a trace, indices found on the card (a top-k)
+//! replay. A scatter-add of several indices a row stays Burn's loop (the one-index path checks its
+//! indices are one a row; it once relied on the pick refusing more).
 
 use burn::tensor::{Int, Tensor, TensorData, TensorPrimitive};
 use burn_tt::{device_time, TtBackend};
@@ -181,6 +191,99 @@ fn one_index_a_row_is_the_host_s_indexing_bit_for_bit() {
     });
 }
 
+/// `k` indices a row, every column chosen somewhere, some repeated within a row.
+fn picks_k(rows: usize, cols: usize, k: usize) -> Vec<i32> {
+    (0..rows)
+        .flat_map(|r| {
+            (0..k).map(move |j| {
+                let c = if j == k - 1 && k > 2 {
+                    (r * 7 + 3) % cols // the first column's again
+                } else {
+                    (r * 7 + 3 + j * 13 + j * j * 29) % cols
+                };
+                c as i32
+            })
+        })
+        .collect()
+}
+
+fn host_gather_k(x: &[f32], cols: usize, idx: &[i32], k: usize) -> Vec<f32> {
+    idx.iter()
+        .enumerate()
+        .map(|(i, &c)| x[(i / k) * cols + c as usize])
+        .collect()
+}
+
+#[test]
+fn several_indices_a_row_are_the_host_s_indexing_bit_for_bit() {
+    use tt_kernels::index::{picks_fit, PICK_MANY_MAX};
+    with_device(Config::default(), |d| {
+        for (rows, cols, k) in [
+            (1, 128, 8),
+            (1, 10, 2),
+            (16, 64, 4),
+            (17, 37, 5),
+            (31, 100, PICK_MANY_MAX),
+            (33, 128, 8),
+            (70, 10, 3),
+            (3, 832, 8),
+        ] {
+            let what = format!("[{rows}, {cols}], {k} a row");
+            assert!(picks_fit(rows, cols, k), "{what}: one pick takes it");
+            let x = floats((rows * 100 + cols + k) as u64, rows * cols, true);
+            let idx = picks_k(rows, cols, k);
+            let (gathers, picks_before) = (ran("gather_indexed"), ran("pick_columns"));
+            let got = data(
+                tensor(x.clone(), [rows, cols], &d).gather(1, ints(idx.clone(), [rows, k], &d)),
+            );
+            if let Some((i, g, w)) = first_diff(&got, &host_gather_k(&x, cols, &idx, k)) {
+                panic!(
+                    "{what}: ({}, {}) = column {}: {g:#010x} for {w:#010x}",
+                    i / k,
+                    i % k,
+                    idx[i]
+                );
+            }
+            assert_eq!(ran("pick_columns"), picks_before + 1, "{what}: one pick");
+            assert_eq!(ran("gather_indexed"), gathers, "{what}: no staged gather");
+        }
+        // Rank 3: the rows are the leading dimensions.
+        let (b, t, c, k) = (2, 9, 40, 6);
+        let x = floats(11, b * t * c, true);
+        let idx = picks_k(b * t, c, k);
+        let got =
+            data(tensor(x.clone(), [b, t, c], &d).gather(2, ints(idx.clone(), [b, t, k], &d)));
+        assert_eq!(bits(&got), bits(&host_gather_k(&x, c, &idx, k)), "rank 3");
+        // A scatter-add of several indices a row is not the one-index path's (Burn's loop over
+        // the indices, each added in turn): the host's sums, in index order.
+        let (rows, cols, k) = (3, 16, 2);
+        let x = floats(13, rows * cols, false);
+        let v = floats(14, rows * k, false);
+        let idx = picks_k(rows, cols, k);
+        let got = data(tensor(x.clone(), [rows, cols], &d).scatter(
+            1,
+            ints(idx.clone(), [rows, k], &d),
+            tensor(v.clone(), [rows, k], &d),
+            burn::tensor::IndexingUpdateOp::Add,
+        ));
+        let mut want = x.clone();
+        for (i, &c) in idx.iter().enumerate() {
+            want[(i / k) * cols + c as usize] += v[i];
+        }
+        assert_eq!(bits(&got), bits(&want), "scatter-add, {k} a row");
+        // Past what one pick takes: the staged gather, the same bits.
+        let (rows, cols, k) = (2, 2000, 3);
+        assert!(!picks_fit(rows, cols, k));
+        let x = floats(12, rows * cols, false);
+        let idx = picks_k(rows, cols, k);
+        let gathers = ran("gather_indexed");
+        let got =
+            data(tensor(x.clone(), [rows, cols], &d).gather(1, ints(idx.clone(), [rows, k], &d)));
+        assert_eq!(bits(&got), bits(&host_gather_k(&x, cols, &idx, k)), "wide");
+        assert!(ran("gather_indexed") > gathers, "wide: staged");
+    });
+}
+
 #[test]
 fn an_index_outside_the_row_is_domain() {
     for bad in [10, -1] {
@@ -210,7 +313,74 @@ fn an_index_outside_the_row_is_domain() {
                 .to_string();
             assert!(err.contains("code 11"), "scatter-add at {bad}: {err}");
         });
+        // Several indices a row: a bad one in any column, any row.
+        for at in [0, 5, 13] {
+            with_device(Config::default(), |d| {
+                let (rows, cols, k) = (3, 10, 5);
+                let x = tensor(floats(3, rows * cols, false), [rows, cols], &d);
+                let mut v = picks_k(rows, cols, k);
+                v[at] = bad;
+                let err = x
+                    .gather(1, ints(v, [rows, k], &d))
+                    .try_into_data()
+                    .expect_err("a gather past the row")
+                    .to_string();
+                assert!(err.contains("code 11"), "{k} a row, {bad} at {at}: {err}");
+            });
+        }
     }
+}
+
+/// Several indices a row the card finds (a top-k), captured once and replayed over other inputs.
+#[test]
+fn a_trace_replays_several_indices_a_row_it_finds() {
+    with_device(
+        Config {
+            tiles: Some(burn_tt::TileChoice::Count(2)),
+            ..Config::default()
+        },
+        |d| {
+            let (rows, cols, k) = (3, 128, 8);
+            let table = floats(15, rows * cols, true);
+            let w = tensor(table.clone(), [rows, cols], &d);
+            let x0 = floats(16, rows * cols, false);
+            let x = tensor(x0.clone(), [rows, cols], &d);
+            let TensorPrimitive::Float(input) = x.clone().into_primitive() else {
+                unreachable!()
+            };
+            let (trace, first) = burn_tt::Trace::capture(&input, || {
+                let ids = burn_tt::top_k_ids(&x, k).expect("a native top-k");
+                let TensorPrimitive::Float(out) = w.clone().gather(1, ids).into_primitive() else {
+                    unreachable!()
+                };
+                out
+            })
+            .unwrap();
+            // Each row's `k` largest (distinct values), ascending by column.
+            let want = |x: &[f32]| {
+                let idx: Vec<i32> = (0..rows)
+                    .flat_map(|r| {
+                        let row = &x[r * cols..(r + 1) * cols];
+                        let mut order: Vec<usize> = (0..cols).collect();
+                        order.sort_by(|&a, &b| row[b].total_cmp(&row[a]));
+                        let mut top: Vec<i32> = order[..k].iter().map(|&c| c as i32).collect();
+                        top.sort();
+                        top
+                    })
+                    .collect();
+                host_gather_k(&table, cols, &idx, k)
+            };
+            assert_eq!(bits(&first), bits(&want(&x0)), "the capture");
+            for seed in [17u64, 18] {
+                let x = floats(seed, rows * cols, false);
+                assert_eq!(
+                    bits(&trace.run(x.clone()).unwrap()),
+                    bits(&want(&x)),
+                    "replay {seed}"
+                );
+            }
+        },
+    );
 }
 
 /// The indices the card finds (an argmax), captured once and replayed over other inputs.

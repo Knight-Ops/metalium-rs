@@ -27,7 +27,7 @@
 use tt_isa::isa::Instruction;
 
 use super::kernel::OUT_ROW;
-use super::ops::sqrt_program;
+use super::ops::{greater_fill_in_place, sqrt_program};
 use super::reduce::{accumulate_squares, accumulate_squares_in_order, finish_rows, Axis, ReduceOp};
 use super::{Format, LReg, LoopPolicy, Program};
 
@@ -40,11 +40,63 @@ pub fn fits(cols: usize) -> bool {
     (1..=MAX_TILES).contains(&cols.div_ceil(32))
 }
 
+/// What a row's statistic is, from the folded sum `s` of its `n` columns' squares.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Statistic {
+    /// `sqrt(s (1/n) + eps)`: RMSNorm's (`MUL_SCALAR(1/n)`, `ADD_SCALAR(eps)`, `SQRT`).
+    Rms { eps: f32 },
+    /// `min(scale / (sqrt(s) + eps), cap)`: an L2 clip's factor (`x min(t / (|x| + eps), 1)`,
+    /// Inkling's `Inkling2LoopL2Clip`), as Burn composes it on `Tt` -- `SQRT`, `ADD_SCALAR(eps)`,
+    /// `RECIP`, `MUL_SCALAR(scale)`, and `clamp_max(cap)` as burn-fusion lowers it, `GT_S(cap)`
+    /// and `MASK_FILL(cap)` (a NaN kept, [`super::ops::greater_fill_in_place`]).
+    L2Clip { eps: f32, scale: f32, cap: f32 },
+}
+
 /// The statistic of `n` columns, in place on the folded sums at `OUT_ROW`:
 /// `sqrt(sum (1/n) + eps)`, every lane of the row groups of the tile's first `rows` rows.
 pub fn statistic(n: usize, eps: f32, rows: u32) -> Vec<Instruction> {
+    statistic_of(n, Statistic::Rms { eps }, rows)
+}
+
+/// [`statistic`] of any [`Statistic`]: each op's body on the folded sums, lanewise, its result
+/// where the next loads it from, stored at the four lanes `reduce::finish` stores each sum at.
+pub fn statistic_of(n: usize, stat: Statistic, rows: u32) -> Vec<Instruction> {
     let (l0, l2, l3, l7) = (LReg::L0, LReg::L2, LReg::L3, LReg::L7);
     let mut p = Program::with_policy(LoopPolicy::Unrolled);
+    let eps = match stat {
+        Statistic::Rms { eps } => eps,
+        Statistic::L2Clip { eps, scale, cap } => {
+            for lower in [0, 32] {
+                for g in 0..4 {
+                    if lower / 2 + 4 * g >= rows {
+                        continue;
+                    }
+                    let (left, right) = (lower + 4 * g, lower + 16 + 4 * g);
+                    p.load(l0, Format::Fp32, OUT_ROW + left);
+                    // `SQRT`, `ADD_SCALAR`, `RECIP` (`kind_sfpu::RECIP`'s body), `MUL_SCALAR`.
+                    sqrt_program(&mut p, l0, l7, false);
+                    p.mov(l7, l0);
+                    p.loadi(l3, eps);
+                    p.add(l0, l3, l2);
+                    p.mov(l2, l0);
+                    p.loadi_bits(LReg::L6, f32::MAX.to_bits());
+                    p.recip(l0, l2, l3, LReg::L4, LReg::L6);
+                    p.mov(l2, l0);
+                    p.loadi(l3, scale);
+                    p.mul(l0, l3, l2);
+                    // Stored as `MUL_SCALAR` stores it, the clamp on its raw bits, and those
+                    // bits copied to the other three lanes (one register stored them all).
+                    p.store(l2, Format::Fp32, OUT_ROW + left);
+                    greater_fill_in_place(&mut p, cap, OUT_ROW + left);
+                    p.load(l0, Format::Int32, OUT_ROW + left);
+                    for a in [left | 2, right, right | 2] {
+                        p.store(l0, Format::Int32, OUT_ROW + a);
+                    }
+                }
+            }
+            return p.finish();
+        }
+    };
     // The scalars as `float_mean_dim` and `float_add_scalar` give them.
     let inv = 1.0 / n as f32;
     // Tensor rows 0..16 are in faces 0 and 1, 16..32 in faces 2 and 3; a group of four rows in
@@ -83,13 +135,23 @@ pub fn math(
     eps: f32,
     rows: u32,
 ) -> (Vec<Vec<Instruction>>, Vec<Instruction>) {
+    math_of(per, valid, Statistic::Rms { eps }, rows)
+}
+
+/// [`math`] of any [`Statistic`].
+pub fn math_of(
+    per: usize,
+    valid: u32,
+    stat: Statistic,
+    rows: u32,
+) -> (Vec<Vec<Instruction>>, Vec<Instruction>) {
     let cols = (per - 1) * 32 + valid as usize;
     let masked = valid < 32;
     let squares = (0..per)
         .map(|n| accumulate_squares(n == 0, (n + 1 == per && masked).then_some(valid), rows))
         .collect();
     let mut fin = finish_rows(ReduceOp::Sum, Axis::Cols, rows);
-    fin.extend(statistic(cols, eps, rows));
+    fin.extend(statistic_of(cols, stat, rows));
     (squares, fin)
 }
 
@@ -117,7 +179,12 @@ pub fn math_packed(cols: usize, eps: f32) -> (Vec<Vec<Instruction>>, Vec<Instruc
 /// statistic as column 0 holds it, the same programs run by the interpreter over each tile row.
 /// Padding is a NaN, which no row's statistic may see.
 pub fn reference(x: &[f32], rows: usize, cols: usize, eps: f32) -> Vec<f32> {
-    reference_with(x, rows, cols, eps, |r| r)
+    reference_with(x, rows, cols, Statistic::Rms { eps }, |r| r)
+}
+
+/// [`reference`] of any [`Statistic`].
+pub fn reference_of(x: &[f32], rows: usize, cols: usize, stat: Statistic) -> Vec<f32> {
+    reference_with(x, rows, cols, stat, |r| r)
 }
 
 /// [`reference`], each tile row's programs made for `programmed(r)` rows where it has `r`.
@@ -125,7 +192,7 @@ fn reference_with(
     x: &[f32],
     rows: usize,
     cols: usize,
-    eps: f32,
+    stat: Statistic,
     programmed: impl Fn(u32) -> u32,
 ) -> Vec<f32> {
     use super::interp::Vector;
@@ -149,7 +216,7 @@ fn reference_with(
     };
     let mut out = Vec::with_capacity(rows);
     for i in 0..rt {
-        let (squares, fin) = math(per, valid, eps, programmed((rows - 32 * i).min(32) as u32));
+        let (squares, fin) = math_of(per, valid, stat, programmed((rows - 32 * i).min(32) as u32));
         let mut v = Vector::new();
         for (j, program) in squares.iter().enumerate() {
             v.put_tile(super::kernel::A_ROW as usize, &tile(i, j));
@@ -244,6 +311,18 @@ mod tests {
         op(kind_sfpu::SQRT, 0.0, &shifted, None, rows, 1)
     }
 
+    /// The L2 clip's factor as `Tt` composes it, each op's own program on the interpreter.
+    fn composed_clip(x: &[f32], rows: usize, cols: usize, [eps, scale, cap]: [f32; 3]) -> Vec<f32> {
+        let squares = op(kind::MUL, 0.0, x, Some(x), rows, cols);
+        let sums = super::super::reduce::reference(ReduceOp::Sum, Axis::Cols, &squares, rows, cols);
+        let norm = op(kind_sfpu::SQRT, 0.0, &sums, None, rows, 1);
+        let shifted = op(kind::ADD_SCALAR, eps, &norm, None, rows, 1);
+        let inv = op(kind_sfpu::RECIP, 0.0, &shifted, None, rows, 1);
+        let factor = op(kind::MUL_SCALAR, scale, &inv, None, rows, 1);
+        let over = op(kind_sfpu::GT_S, cap, &factor, None, rows, 1);
+        op(kind_sfpu::MASK_FILL, cap, &factor, Some(&over), rows, 1)
+    }
+
     fn bits(v: &[f32]) -> Vec<u32> {
         v.iter().map(|x| x.to_bits()).collect()
     }
@@ -273,6 +352,62 @@ mod tests {
         }
     }
 
+    /// The L2 clip's factor is the ops `Tt` composes it from, bit for bit: the shapes above and a
+    /// decode step's heads (`[16, 64]`, `[4, 128]`), its thresholds (Inkling's `qk_clip` and
+    /// `rel_clip` among them) with rows whose factor is clamped and rows whose is not, every
+    /// special value (a row with a NaN or an infinity: its factor NaN, kept, or zero), a row of
+    /// zeros (`1 / eps` times the threshold, clamped). Control: `CLAMP_MAX` in place of the
+    /// lowered clamp gives other bits on the NaN rows.
+    #[test]
+    fn the_l2_clip_factor_is_the_composed_ops_bit_for_bit() {
+        let mut nan_rows = 0;
+        for (rows, cols) in [
+            (1, 64),
+            (5, 37),
+            (16, 64),
+            (4, 128),
+            (33, 96),
+            (2, 576),
+            (17, 64),
+            (31, 33),
+            (32, 128),
+        ] {
+            for (eps, scale) in [(1e-6f32, 1.0f32), (1e-6, 8.0), (1e-6, 0.03), (1e-5, 150.0)] {
+                let x = values(rows, cols, (rows * 1000 + cols) as u32);
+                let stat = Statistic::L2Clip {
+                    eps,
+                    scale,
+                    cap: 1.0,
+                };
+                let want = composed_clip(&x, rows, cols, [eps, scale, 1.0]);
+                let got = reference_of(&x, rows, cols, stat);
+                assert_eq!(bits(&got), bits(&want), "[{rows}, {cols}], {stat:?}");
+                let clamped = {
+                    let sums = op(kind::MUL, 0.0, &x, Some(&x), rows, cols);
+                    let sums = super::super::reduce::reference(
+                        ReduceOp::Sum,
+                        Axis::Cols,
+                        &sums,
+                        rows,
+                        cols,
+                    );
+                    let norm = op(kind_sfpu::SQRT, 0.0, &sums, None, rows, 1);
+                    let shifted = op(kind::ADD_SCALAR, eps, &norm, None, rows, 1);
+                    let inv = op(kind_sfpu::RECIP, 0.0, &shifted, None, rows, 1);
+                    let factor = op(kind::MUL_SCALAR, scale, &inv, None, rows, 1);
+                    op(kind_sfpu::CLAMP_MAX, 1.0, &factor, None, rows, 1)
+                };
+                nan_rows += got
+                    .iter()
+                    .zip(&clamped)
+                    .filter(|(g, c)| g.to_bits() != c.to_bits())
+                    .inspect(|(g, _)| assert!(g.is_nan(), "only a NaN factor differs"))
+                    .count();
+            }
+        }
+        assert!(nan_rows > 0, "control: no row's factor was a NaN");
+    }
+
     /// Control: the gate sees the sum's order. Summing the same squares in another order (the
     /// row's tiles reversed) gives a different statistic somewhere.
     #[test]
@@ -299,13 +434,19 @@ mod tests {
             let (cols, last) = (96, (rows - 1) % 32 + 1);
             let x = values(rows, cols, 7);
             let want = bits(&reference(&x, rows, cols, 1e-5));
-            let got = bits(&reference_with(&x, rows, cols, 1e-5, |r| {
-                if r == last as u32 {
-                    programmed
-                } else {
-                    r
-                }
-            }));
+            let got = bits(&reference_with(
+                &x,
+                rows,
+                cols,
+                Statistic::Rms { eps: 1e-5 },
+                |r| {
+                    if r == last as u32 {
+                        programmed
+                    } else {
+                        r
+                    }
+                },
+            ));
             let kept = rows - last + programmed as usize;
             assert_ne!(
                 got, want,

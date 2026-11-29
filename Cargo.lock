@@ -4975,6 +4975,9 @@ dependencies = [
  "burn-store",
  "burn-tt",
  "image",
+ "memmap2",
+ "rayon",
+ "safetensors 0.7.0",
  "tt-isa",
 ]
 

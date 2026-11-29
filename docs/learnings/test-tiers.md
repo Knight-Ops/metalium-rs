@@ -91,6 +91,13 @@ It ran only on the x4 simulator, since there are two cards. Four-chip ring cover
   - No golden file is burn-flex output.
 - **`simd` stays off.** It changes the bits of full and last-dim sums and of `layer_norm`, and
   they depend on the host CPU's vector width.
+- **`fp16` changes the oracle bits too.** On aarch64 the workspace needs
+  `RUSTFLAGS="-C target-feature=+fp16"` to build `gemm-f16`. Enabling that feature changes
+  LLVM's FP codegen by a few ULP, so the bit-exact `tt-models` host tests are
+  `#[cfg_attr(target_feature = "fp16", ignore = ...)]`, while the ordinary x86-64 lane has no
+  such feature and still runs them. Use the stabilized name `fp16`, **not** the LLVM spelling
+  `fullfp16`: rustc warns that it is unknown and unstable, it sets no `cfg`, and it is slated
+  to become a hard error ([rust#162235](https://github.com/rust-lang/rust/issues/162235)).
 - **The fork rule:** a forked child inherits rayon's global pool without its threads, so once
   the parent has used the pool, the child's first parallel job waits forever. `fork_scope`
   (`crates/tt-ttsim/src/fork.rs`, used by the ttsim and the silicon harness alike) runs the

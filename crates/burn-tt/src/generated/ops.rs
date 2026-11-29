@@ -3102,14 +3102,6 @@ impl ModuleOps<TtBackend> for TtBackend {
                 result_storage,
             );
         }
-        let compute_dtype = crate::ops::float_compute_dtype(&[&weights]);
-        if crate::tensor::is_half(compute_dtype) {
-            let weights = crate::ops::float_compute_input(weights);
-            return crate::ops::cast_native(
-                crate::ops::module::embedding(weights, indices),
-                compute_dtype,
-            );
-        }
         crate::ops::module::embedding(weights, indices)
     }
     fn embedding_backward(

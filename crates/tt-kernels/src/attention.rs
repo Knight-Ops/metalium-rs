@@ -96,6 +96,29 @@ impl Item {
     }
 }
 
+/// What a job's softmax is.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Softmax {
+    /// burn-tt's attention's: the scale and mask (`SCALE_MASK_FILL`), the row maximum clamped
+    /// below at `-f32::MAX`, `SUB_EXP`, the row sum clamped below at `f32::MIN_POSITIVE`, `DIV`.
+    Clamped,
+    /// With an additive bias and a sink logit a row ([`Sinks`]), unclamped, as a model writes it
+    /// in Burn: `s = q K^T * scale + bias`, masked to `-inf`; `top = max_pair(max_dim(s), sink)`
+    /// (`mask_where(max < sink, sink)`); `e = exp(s - top)`; `e / (sum(e) + exp(sink - top))`.
+    /// The sink is a softmax term with no value (attention sinks); the bias a per-row, per-position
+    /// one (a relative-position bias, ALiBi). One head a job.
+    BiasSink,
+}
+
+/// A [`Softmax::BiasSink`] job's extra operands, row for row with the queries: `bias` the
+/// `[q rows, l]` scores' bias, `sink` the sink logits as a column `[q rows, 1]` or a row
+/// `[1, q rows]` (a projection's output: query row `r`'s logit at column `r`).
+#[derive(Copy, Clone, Debug)]
+pub struct Sinks<'a> {
+    pub bias: &'a DramTensor,
+    pub sink: &'a DramTensor,
+}
+
 /// Which of a job's seven kernels run ([`probe_stages`]): bit `s` for kernel `s`.
 static PROBE_STAGES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
 
@@ -186,14 +209,25 @@ struct Slots {
     sum: u64,
     v: u64,
     o: u64,
+    /// [`Softmax::BiasSink`] only (else 0): the bias's `nt` tiles, the sink's column, `max < sink`,
+    /// the row's `top`, `exp(sink - top)`.
+    bias: u64,
+    sink: u64,
+    lt: u64,
+    top: u64,
+    se: u64,
 }
 
 /// The L1 bytes a job of `g` heads of `[kt, nt, dvt]` tiles takes: each head's `q` tile row,
 /// keys, two score buffers, maximum and sum, values and output, and the one mask; the keys and
 /// values at `kv_slot` bytes a tile (their format's slot: half an FP32 tile's for BF16), the rest
-/// FP32.
-fn bytes_needed([kt, nt, dvt]: [usize; 3], g: usize, kv_slot: u64) -> u64 {
-    (g * (kt + 2 * nt + 2 + dvt) + nt) as u64 * TILE_SLOT
+/// FP32. A [`Softmax::BiasSink`] job (one head) takes `nt + 4` tiles more.
+fn bytes_needed([kt, nt, dvt]: [usize; 3], g: usize, kv_slot: u64, softmax: Softmax) -> u64 {
+    let extra = match softmax {
+        Softmax::Clamped => 0,
+        Softmax::BiasSink => g * (nt + 4),
+    };
+    (g * (kt + 2 * nt + 2 + dvt) + nt + extra) as u64 * TILE_SLOT
         + (g * (kt * nt + nt * dvt)) as u64 * kv_slot
 }
 
@@ -206,10 +240,11 @@ fn slot_at(base: u64, n: usize) -> u64 {
 /// maximum at `max + i`, its values at `v + i nt dvt`, its output at `o + i dvt`. One head's
 /// layout is the layout of a job of one. The mask comes first, at the arena's base whatever `g`
 /// is, so a unit's later jobs find it where its first job read it ([`attention_rows`]).
-fn plan_slots(tiles: [usize; 3], g: usize, kv_slot: u64) -> Option<Slots> {
+fn plan_slots(tiles: [usize; 3], g: usize, kv_slot: u64, softmax: Softmax) -> Option<Slots> {
     let [kt, nt, dvt] = tiles;
     let arena = crate::l1::arena();
-    if g == 0 || bytes_needed(tiles, g, kv_slot) > arena.len() {
+    let sinks = softmax == Softmax::BiasSink;
+    if g == 0 || (sinks && g != 1) || bytes_needed(tiles, g, kv_slot, softmax) > arena.len() {
         return None;
     }
     let mut at = arena.base;
@@ -219,16 +254,30 @@ fn plan_slots(tiles: [usize; 3], g: usize, kv_slot: u64) -> Option<Slots> {
         here
     };
     let mask = take(nt, TILE_SLOT);
+    let q = take(g * kt, TILE_SLOT);
+    let k = take(g * kt * nt, kv_slot);
+    let s = take(g * nt, TILE_SLOT);
+    let t = take(g * nt, TILE_SLOT);
+    let max = take(g, TILE_SLOT);
+    let sum = take(g, TILE_SLOT);
+    let v = take(g * nt * dvt, kv_slot);
+    let o = take(g * dvt, TILE_SLOT);
+    let mut extra = |n: usize| if sinks { take(n, TILE_SLOT) } else { 0 };
     Some(Slots {
-        q: take(g * kt, TILE_SLOT),
-        k: take(g * kt * nt, kv_slot),
+        q,
+        k,
         mask,
-        s: take(g * nt, TILE_SLOT),
-        t: take(g * nt, TILE_SLOT),
-        max: take(g, TILE_SLOT),
-        sum: take(g, TILE_SLOT),
-        v: take(g * nt * dvt, kv_slot),
-        o: take(g * dvt, TILE_SLOT),
+        s,
+        t,
+        max,
+        sum,
+        v,
+        o,
+        bias: extra(nt),
+        sink: extra(1),
+        lt: extra(1),
+        top: extra(1),
+        se: extra(1),
     })
 }
 
@@ -253,7 +302,13 @@ pub fn fits(dims: [usize; 4], r0: usize) -> bool {
 
 /// [`fits`] for keys and values of `kv` (F32 or BF16): BF16 ones take half the L1, so longer
 /// heads fit (at head_dim 64, 1,344 positions against 960).
-pub fn fits_as([m, d, l, dv]: [usize; 4], r0: usize, kv: Elem) -> bool {
+pub fn fits_as(dims: [usize; 4], r0: usize, kv: Elem) -> bool {
+    fits_with(dims, r0, kv, Softmax::Clamped)
+}
+
+/// [`fits_as`] for a job whose softmax is `softmax`: [`Softmax::BiasSink`] takes `nt + 4` tiles
+/// more, and its gather list reads each row's bias and sink too.
+pub fn fits_with([m, d, l, dv]: [usize; 4], r0: usize, kv: Elem, softmax: Softmax) -> bool {
     let Some(route) = kv_route(kv) else {
         return false;
     };
@@ -267,8 +322,10 @@ pub fn fits_as([m, d, l, dv]: [usize; 4], r0: usize, kv: Elem) -> bool {
         && l > 0
         && dv > 0
         && 4 * m * tiles[2] <= MAX_ROW_WRITES
-        && plan_slots(tiles, 1, route.b_slot()).is_some()
+        && plan_slots(tiles, 1, route.b_slot(), softmax).is_some()
         && reduce::plan_layout(1, tiles[1]).is_ok()
+        && (softmax == Softmax::Clamped
+            || 2 * m * tiles[0] + m * (2 * tiles[1] + 2) + 16 <= tt_isa::dm::LIST_MAX as usize)
 }
 
 /// Most entries a job's first block may gather: well inside a list (`tt_isa::dm::LIST_MAX`),
@@ -346,7 +403,7 @@ pub fn items_per_job([m, d, l, dv]: [usize; 4], kv: Elem) -> usize {
     let fits = |g: usize| {
         4 * m * dvt * g <= MAX_ROW_WRITES
             && gather_entries(g, m, kt) <= MAX_GATHER
-            && plan_slots([kt, nt, dvt], g, route.b_slot()).is_some()
+            && plan_slots([kt, nt, dvt], g, route.b_slot(), Softmax::Clamped).is_some()
             && reduce::plan_layout(g, nt).is_ok()
             && sk::plan_layout(g * nt, sk::Operands::Binary).is_ok()
             && matmul::plan_layout_in([1, kt, g * nt], L1Format::Fp32, Staging::Slots).is_ok()
@@ -369,10 +426,21 @@ fn kernels(
     route: SrcRoute,
     fidelity: Fidelity,
     unpack_b: bool,
+    softmax: Softmax,
 ) -> Result<Arc<Vec<Step>>> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    type Key = ([usize; 3], usize, usize, u32, SrcRoute, Fidelity, bool, u64);
+    type Key = (
+        [usize; 3],
+        usize,
+        usize,
+        u32,
+        SrcRoute,
+        Fidelity,
+        bool,
+        u64,
+        Softmax,
+    );
     // Each job's steps with what their plans reached and needed, noted again on every hit
     // (`crate::l1::note_planned`); by the arena's end too, where they were planned.
     type Built = (Arc<Vec<Step>>, crate::l1::Planned);
@@ -386,6 +454,7 @@ fn kernels(
         fidelity,
         unpack_b,
         crate::l1::arena().end,
+        softmax,
     );
     let memo = MEMO.get_or_init(Default::default);
     if let Some((k, p)) = memo.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
@@ -393,7 +462,7 @@ fn kernels(
         return Ok(k.clone());
     }
     let before = crate::l1::take_planned();
-    let built = build_kernels(tiles, g, rows, scale, route, fidelity, unpack_b);
+    let built = build_kernels(tiles, g, rows, scale, route, fidelity, unpack_b, softmax);
     let p = crate::l1::take_planned();
     crate::l1::note_planned(before);
     crate::l1::note_planned(p);
@@ -417,16 +486,19 @@ fn build_kernels(
     route: SrcRoute,
     fidelity: Fidelity,
     unpack_b: bool,
+    softmax: Softmax,
 ) -> Result<Vec<Step>> {
     let kv_slot = route.b_slot();
-    let at = plan_slots([kt, nt, dvt], g, kv_slot)
+    let at = plan_slots([kt, nt, dvt], g, kv_slot, softmax)
         .ok_or_else(|| shape_error("the job does not fit L1"))?;
     // The job's slots, up to its last: what the op reaches in `DATA` (`trace::OpRecord::l1_top`).
     // Its products' and reductions' own layouts note far less, and a busy unit's weight prefetch
     // lands above the highest top the ops before its product noted (`Session::busy_start`): left
     // out, a 1.7B step at 512 positions read `B` over its own `K` and `V` slots and chose other
     // tokens (found 2026-10-26, `silicon_bench_models::traced_generation`, 256-token prompt).
-    crate::l1::note_planned_top(crate::l1::arena().base + bytes_needed([kt, nt, dvt], g, kv_slot));
+    crate::l1::note_planned_top(
+        crate::l1::arena().base + bytes_needed([kt, nt, dvt], g, kv_slot, softmax),
+    );
     let fmts = route.src_formats();
     let live = LiveRows::for_rows(rows);
     let slot = |base: u64, n: usize| base + n as u64 * TILE_SLOT;
@@ -491,8 +563,40 @@ fn build_kernels(
             half: None,
         })
     };
+    // Any element-wise kind over `tiles` tiles of a job of one head: `a`, then `b` (a column held
+    // once where `bcast` is `Col`) and `c` where the kind takes them.
+    let sfpu_on = |kind: u32,
+                   scalars: [f32; 2],
+                   bcast: Broadcast,
+                   tiles: usize,
+                   [a, b, c]: [Option<u64>; 3],
+                   out: u64| {
+        let (operands, code) =
+            crate::sfpu::ops::code_for_rows(kind, scalars, bcast, rows as u32)
+                .ok_or_else(|| shape_error(format!("no program for kind {kind:#x}")))?;
+        let planned = sk::plan_layout(tiles, operands).map_err(shape_error)?;
+        let layout = sk::Layout {
+            tiles,
+            a_at: a.ok_or_else(|| shape_error("an element-wise step with no operand"))?,
+            b_at: b,
+            b_once: bcast == Broadcast::Col,
+            b_per: None,
+            c_at: c,
+            out_at: out,
+            sems: planned.sems,
+            init: planned.init,
+        };
+        let (roles, loops) = sk::roles_code(&layout, operands, &code);
+        Ok::<_, TensorError>(Step::Kernel {
+            roles: Arc::new(roles),
+            init: layout.init,
+            mop: Box::new([None; 3]),
+            loops: Arc::new(loops),
+            half: None,
+        })
+    };
     // A head's `nt` scores into its own output slot.
-    let reduce_step = |op: ReduceOp, clamp: f32, input: u64, out: u64| {
+    let reduce_step = |op: ReduceOp, clamp: Option<f32>, input: u64, out: u64| {
         let planned = reduce::plan_layout(g, nt).map_err(shape_error)?;
         let layout = reduce::Layout {
             in_at: input,
@@ -501,11 +605,13 @@ fn build_kernels(
         };
         // Only the row groups of the head's rows: the reduction and its clamp leave the others.
         let (inputs, mut fin) = reduce::math_programs_rows(op, nt, 32, rows as u32);
-        let clamp = crate::sfpu::with_rows(rows as u32, || {
-            crate::sfpu::ops::exact_in_place(kind_sfpu::CLAMP_MIN, [clamp, 0.0], sk::OUT_ROW)
-        })
-        .ok_or_else(|| shape_error("a reduction's clamp is no exact kind"))?;
-        fin.extend(clamp);
+        if let Some(clamp) = clamp {
+            let clamp = crate::sfpu::with_rows(rows as u32, || {
+                crate::sfpu::ops::exact_in_place(kind_sfpu::CLAMP_MIN, [clamp, 0.0], sk::OUT_ROW)
+            })
+            .ok_or_else(|| shape_error("a reduction's clamp is no exact kind"))?;
+            fin.extend(clamp);
+        }
         Ok::<_, TensorError>(Step::Kernel {
             roles: Arc::new(reduce::roles(&layout, &inputs, &fin)),
             init: layout.init,
@@ -514,32 +620,6 @@ fn build_kernels(
             half: None,
         })
     };
-    let scale_mask = sfpu_step(
-        kind_sfpu::SCALE_MASK_FILL,
-        [scale, f32::NEG_INFINITY],
-        Broadcast::Row,
-        at.s,
-        at.mask,
-        at.t,
-    )?;
-    let max = reduce_step(ReduceOp::Max, -f32::MAX, at.t, at.max)?;
-    let sub_exp = sfpu_step(
-        kind_sfpu::SUB_EXP,
-        [0.0, 0.0],
-        Broadcast::Col,
-        at.t,
-        at.max,
-        at.s,
-    )?;
-    let sum = reduce_step(ReduceOp::Sum, f32::MIN_POSITIVE, at.s, at.sum)?;
-    let div = sfpu_step(
-        kind_sfpu::DIV,
-        [0.0, 0.0],
-        Broadcast::Col,
-        at.s,
-        at.sum,
-        at.t,
-    )?;
     // `O = P V`: `P` is the division's output, `K` tile `kk` of head `i`'s output tile `j` its
     // value tile `(kk, j)`.
     let pv = (0..g)
@@ -558,6 +638,95 @@ fn build_kernels(
         })
         .collect();
     let pv = matmul_step(pv, [1, nt, g * dvt], false)?;
+    if softmax == Softmax::BiasSink {
+        // One head (`plan_slots`). Each step the op a model's composition runs, on the same
+        // values in the same order.
+        let one = |kind, scalars, bcast, a, out| sfpu_on(kind, scalars, bcast, nt, a, out);
+        let col = |kind, a, out| sfpu_on(kind, [0.0, 0.0], Broadcast::None, 1, a, out);
+        let none = None;
+        return Ok(vec![
+            qk,
+            // `s * scale`, `+ bias`, then the mask.
+            one(
+                crate::kind::MUL_SCALAR,
+                [scale, 0.0],
+                Broadcast::None,
+                [Some(at.s), none, none],
+                at.t,
+            )?,
+            one(
+                crate::kind::ADD,
+                [0.0, 0.0],
+                Broadcast::None,
+                [Some(at.t), Some(at.bias), none],
+                at.s,
+            )?,
+            one(
+                kind_sfpu::MASK_FILL,
+                [f32::NEG_INFINITY, 0.0],
+                Broadcast::Row,
+                [Some(at.s), Some(at.mask), none],
+                at.t,
+            )?,
+            // The row's maximum, then `max_pair` with the sink: `mask_where(max < sink, sink)`.
+            reduce_step(ReduceOp::Max, None, at.t, at.max)?,
+            col(kind_sfpu::LT, [Some(at.max), Some(at.sink), none], at.lt)?,
+            col(
+                kind_sfpu::MASK_WHERE,
+                [Some(at.max), Some(at.lt), Some(at.sink)],
+                at.top,
+            )?,
+            // `e = exp(s - top)`, its sum, plus `exp(sink - top)`, then `e / denom`.
+            one(
+                kind_sfpu::SUB_EXP,
+                [0.0, 0.0],
+                Broadcast::Col,
+                [Some(at.t), Some(at.top), none],
+                at.s,
+            )?,
+            reduce_step(ReduceOp::Sum, None, at.s, at.sum)?,
+            col(
+                kind_sfpu::SUB_EXP,
+                [Some(at.sink), Some(at.top), none],
+                at.se,
+            )?,
+            col(crate::kind::ADD, [Some(at.sum), Some(at.se), none], at.max)?,
+            one(
+                kind_sfpu::DIV,
+                [0.0, 0.0],
+                Broadcast::Col,
+                [Some(at.s), Some(at.max), none],
+                at.t,
+            )?,
+            pv,
+        ]);
+    }
+    let scale_mask = sfpu_step(
+        kind_sfpu::SCALE_MASK_FILL,
+        [scale, f32::NEG_INFINITY],
+        Broadcast::Row,
+        at.s,
+        at.mask,
+        at.t,
+    )?;
+    let max = reduce_step(ReduceOp::Max, Some(-f32::MAX), at.t, at.max)?;
+    let sub_exp = sfpu_step(
+        kind_sfpu::SUB_EXP,
+        [0.0, 0.0],
+        Broadcast::Col,
+        at.t,
+        at.max,
+        at.s,
+    )?;
+    let sum = reduce_step(ReduceOp::Sum, Some(f32::MIN_POSITIVE), at.s, at.sum)?;
+    let div = sfpu_step(
+        kind_sfpu::DIV,
+        [0.0, 0.0],
+        Broadcast::Col,
+        at.s,
+        at.sum,
+        at.t,
+    )?;
     Ok(vec![qk, scale_mask, max, sub_exp, sum, div, pv])
 }
 
@@ -597,8 +766,33 @@ pub fn attention_rows(
     unpack_b: bool,
     twin: Option<&DramTensor>,
     units: usize,
+    sinks: Option<Sinks<'_>>,
 ) -> Result<Work> {
     q.expect("attention rows' queries", Elem::F32)?;
+    let softmax = match sinks {
+        None => Softmax::Clamped,
+        Some(x) => {
+            x.bias.expect("attention rows' bias", Elem::F32)?;
+            x.sink.expect("attention rows' sink logits", Elem::F32)?;
+            if [x.bias.rows, x.bias.cols] != [q.rows, l]
+                || ![[q.rows, 1], [1, q.rows]].contains(&[x.sink.rows, x.sink.cols])
+            {
+                return Err(shape_error(format!(
+                    "a [{}, {}] bias and [{}, {}] sinks for [{}, {}] queries over {l} positions",
+                    x.bias.rows, x.bias.cols, x.sink.rows, x.sink.cols, q.rows, q.cols
+                )));
+            }
+            // The bias's and sinks' rows are the queries' rows: each head's rows down `q`, from
+            // its column 0.
+            if place.q_step != [1, 0] || items.iter().any(|item| item.q[1] != 0) {
+                return Err(shape_error(format!(
+                    "a bias and sinks for query rows a step of {:?} apart",
+                    place.q_step
+                )));
+            }
+            Softmax::BiasSink
+        }
+    };
     v.expect("attention rows' values", k.elem)?;
     mask.expect("attention rows' mask", Elem::Bool)?;
     if route != SrcRoute::Tf32FromFp32 {
@@ -666,7 +860,8 @@ pub fn attention_rows(
             )));
         }
     }
-    let runs = probe_runs(l);
+    // A bias and sinks are the whole row's: no split of its positions.
+    let runs = if sinks.is_some() { 1 } else { probe_runs(l) };
     let (l, nt) = (l / runs, nt / runs);
     // Each run of positions (`probe_split`) of each head, dealt in jobs of up to `per_job` heads:
     // one a unit while there is a head for each, more if a unit's would not fit one job.
@@ -684,7 +879,7 @@ pub fn attention_rows(
             })
         })
         .collect();
-    let per_job = if runs > 1 {
+    let per_job = if runs > 1 || sinks.is_some() {
         1
     } else {
         let cap = PROBE_HEADS_A_JOB.load(std::sync::atomic::Ordering::Relaxed);
@@ -709,9 +904,18 @@ pub fn attention_rows(
         for (j, job) in deal.into_iter().enumerate() {
             let job_heads: Vec<(usize, Item)> = job.iter().map(|&h| heads[h]).collect();
             let g = job_heads.len();
-            let at = plan_slots([kt, nt, dvt], g, route.b_slot())
+            let at = plan_slots([kt, nt, dvt], g, route.b_slot(), softmax)
                 .ok_or_else(|| shape_error("the job does not fit L1"))?;
-            let steps = kernels([kt, nt, dvt], g, m, scale, route, fidelity, unpack_b)?;
+            let steps = kernels(
+                [kt, nt, dvt],
+                g,
+                m,
+                scale,
+                route,
+                fidelity,
+                unpack_b,
+                softmax,
+            )?;
             let gather_flags = |a_t: bool, b_t: bool, kk: usize| {
                 u32::from(a_t) | u32::from(b_t) << 1 | (kk as u32) << 8
             };
@@ -722,7 +926,7 @@ pub fn attention_rows(
                 // Each query row on its own: any row of its tile.
                 let rows_q: Vec<[usize; 2]> =
                     (0..m).map(|r| row_at(item.q, place.q_step, r)).collect();
-                if !fits_as([m, d, l, dv], 0, k.elem)
+                if !fits_with([m, d, l, dv], 0, k.elem, softmax)
                     || rows_q
                         .iter()
                         .any(|&[qr, qc]| qr >= q.rows || qc % 32 != 0 || qc + d > q.cols)
@@ -765,6 +969,69 @@ pub fn attention_rows(
                                 0,
                             ]);
                         }
+                    }
+                }
+                // A bias and sinks (one head a job): the head's rows of each, as its query rows
+                // (rows `0..m` of their slots, two 64-byte face rows a row and tile; the sinks'
+                // column 0 is the left face).
+                if let Some(x) = sinks {
+                    let face =
+                        |t: &DramTensor, row: usize, col: usize, r: u64, half: u64, at: u64| {
+                            let src = t.tile(row / 32, col);
+                            let rr = (row % 32) as u64;
+                            [
+                                op::READ,
+                                src.channel().index() as u32,
+                                ((r + half) % tt_isa::dram::PORTS as u64) as u32,
+                                (src.offset()
+                                    + TILE_DATA
+                                    + (2 * (rr / 16) + half) * 1024
+                                    + (rr % 16) * 64) as u32,
+                                (at + TILE_DATA + (2 * (r / 16) + half) * 1024 + (r % 16) * 64)
+                                    as u32,
+                                64,
+                                0,
+                                0,
+                            ]
+                        };
+                    let as_row = x.sink.rows == 1 && q.rows > 1;
+                    for (r, &[qr, _]) in rows_q.iter().enumerate() {
+                        let r = r as u64;
+                        for j in 0..nt {
+                            for half in 0..2 {
+                                gather.push(face(x.bias, qr, j, r, half, slot_at(at.bias, j)));
+                            }
+                        }
+                        if !as_row {
+                            gather.push(face(x.sink, qr, 0, r, 0, at.sink));
+                            continue;
+                        }
+                        // A row: the 64-byte face row holding column `qr` into `lt` (free until
+                        // the comparison), then that word into column 0 of row `r`.
+                        let src = x.sink.tile(0, qr / 32);
+                        let c = (qr % 32) as u64;
+                        let staged = at.lt + TILE_DATA + r * 64;
+                        gather.push([
+                            op::READ,
+                            src.channel().index() as u32,
+                            (r % tt_isa::dram::PORTS as u64) as u32,
+                            (src.offset() + TILE_DATA + (c / 16) * 1024) as u32,
+                            staged as u32,
+                            64,
+                            0,
+                            0,
+                        ]);
+                        gather.push([
+                            op::COPY_WORDS,
+                            (staged + (c % 16) * 4) as u32,
+                            (at.sink + TILE_DATA + 4 * tt_isa::dm::face_index(r as usize, 0) as u64)
+                                as u32,
+                            1,
+                            4,
+                            4,
+                            0,
+                            0,
+                        ]);
                     }
                 }
                 // The keys: `B` of the first product, its `A` already in L1.

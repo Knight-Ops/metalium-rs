@@ -1278,10 +1278,10 @@ case 0x1f3 s 0.0/0.0 [[256, 512], [64, 512]] units 4 Fresh twin false
   jobs 31d026d6 528ec5d2 19f5f380 d95a6224
 case 0x1f1 s 0.0/0.0 [[1, 2048]] units 1 Fresh twin true
   out 1x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [37440, 37440, 37440, 37440, 37440, 37440, 37440, 37440]] jobs 2
-  jobs b01937d7 5a97525b
+  jobs de3e28da 1e4cb2e2
 case 0x1f1 s 0.0/0.0 [[1, 2048]] units 8 Fresh twin true
   out 1x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [37440, 37440, 37440, 37440, 37440, 37440, 37440, 37440]] jobs 8
-  jobs 523a945b 382602b1 1bfc4c21 1cbec4ea cb1668e1 39c2e61b 137d9db2 11e8584e
+  jobs 4ea2267b 6c3ded0b 5264631c f8128fea 4b9551f4 a825cf5f d2cd0862 7419e15c
 case blocks [64, 512] at [0, 128] dims [64, 128] units 1 Off
   out 64x128 F32 at [[8, 1985229328, 0, 4, 0, 0, 0, 0], [33280, 33280, 33280, 33280, 33280, 33280, 33280, 33280]] jobs 1
   jobs c4ab46af

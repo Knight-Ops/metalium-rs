@@ -471,6 +471,16 @@ fn sim_factory(
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             self.buffers.rms(&mut self.session, a, eps)
         }
+        fn l2_clip_factor(
+            &mut self,
+            a: burn_tt::BufferId,
+            eps: f32,
+            scale: f32,
+            cap: f32,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers
+                .l2_clip_factor(&mut self.session, a, eps, scale, cap)
+        }
         fn softmax_rows(
             &mut self,
             x: burn_tt::BufferId,
@@ -502,6 +512,27 @@ fn sim_factory(
             a: burn_tt::BufferId,
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             self.buffers.argmax_row(&mut self.session, a)
+        }
+        fn top_k_ids(
+            &mut self,
+            a: burn_tt::BufferId,
+            k: usize,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.top_k_ids(&mut self.session, a, k)
+        }
+        fn matmul_routed(
+            &mut self,
+            a: burn_tt::BufferId,
+            b: burn_tt::BufferId,
+            ids: burn_tt::BufferId,
+            row_k: [usize; 2],
+            block: usize,
+            mode: tt_kernels::tensor::Routed,
+            fidelity: Option<tt_kernels::matmul::Fidelity>,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            let f = fidelity.unwrap_or(self.config.fidelity);
+            self.buffers
+                .matmul_routed(&mut self.session, a, b, ids, row_k, block, mode, f)
         }
         fn scan(
             &mut self,
@@ -576,6 +607,7 @@ fn sim_factory(
             place: tt_kernels::attention::Placement,
             dims: [usize; 4],
             scale: f32,
+            sinks: Option<[burn_tt::BufferId; 2]>,
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             let c = &self.config;
             self.buffers.attention_rows(
@@ -588,6 +620,7 @@ fn sim_factory(
                 c.route,
                 c.fidelity,
                 c.budget,
+                sinks,
             )
         }
         fn repack(

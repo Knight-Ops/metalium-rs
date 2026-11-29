@@ -248,3 +248,24 @@ To guarantee safety and peak efficiency without human intervention, the Burn fus
 1. **The 8-Register Budget**: The SFPU provides 8 registers (`L0..L7`). A greedy linear-scan register allocator tracks live ranges across the pointwise DAG. If live variables exceed 8, the fuser cuts the chain into two kernels.
 2. **Broadcast Compatibility**: Unpackers repeat rows for rank-broadcast operands (e.g., `[1, 128]` bias into `[64, 128]` activations) without host intervention.
 3. **Single-Consumer / Fan-Out Rule**: Intermediate nodes with multiple consumers are only fused if recomputation is cheaper than GDDR writeback, or if all consumers reside within the same fused tile loop.
+
+## 7. What burn-fusion hands the fusers (measured on Inkling 2 Mini, 2026-11-28)
+
+- **A model runs under `Fusion<TtBackend>` only if every op it calls has a `Tt` form.** burn-tt's custom ops (no
+  Burn method: `top_k_ids`, `matmul_routed`, `attention_sinks`) are registered in the fusion stream as custom
+  operations (`burn_tt::fusion::custom`); before that, Inkling's traced step ran on `TtBackend` and no fuser saw it.
+- **burn-fusion (0.21.0) does not implement some of Burn's ops, so Burn's default compositions reach the fusers, and
+  a pattern matches the composed form:**
+  `clamp_max(c)` arrives as `greater_elem(c)` and `mask_fill(c)` (a NaN kept, where `TtBackend`'s `CLAMP_MAX` returns
+  the bound: the two backends' bits differ on NaN); Burn's `softmax` as `max_dim`, `sub`, `exp`, `sum_dim`, `div`
+  (`TtBackend`'s own softmax, a streamed kernel, is ~5 us a call faster); `neg` as `mul_scalar(-1)`.
+- **burn-fusion's `embedding` is Burn's default** (`float_select`) for the same reason, not the backend's: a backend-side bug in
+  `embedding` (here: a BF16 table widened to F32 a call, 7.3 ms of a 108.5 ms step) does not show on `Tt`. Compare a
+  model's profile on both backends before crediting the fusers with a difference.
+- A fuser that would compute what the unfused ops do only for some inputs (dtype, storage, shape) decides before
+  running and otherwise runs the ops unfused (`fusion::chain_runs`): no fallback composition of its own.
+- **A model's explicit `expand` is a copy on the card; Burn's implicit broadcast is not.** `x * w.expand(shape)`
+  materialises the broadcast (row-gather or block-copy lists, ~11 us an entry, no kernel), where `x * w` hands
+  `TtBackend`'s binary op the `[rows, 1]` or `[1, cols]` operand its kernels broadcast (`sfpu::ops::Broadcast`). No
+  fuser recovers an expand that meets its consumer through a reshape or a `cat`: write the broadcast as the op's
+  operand. Inkling 2 Mini: 451 such copies a step, 6.3 ms of 91.5 (`docs/plans/inkling-speed.md` 4d).

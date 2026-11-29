@@ -236,6 +236,16 @@ fn residency_rows_from_env() -> crate::residency::Rows {
     }
 }
 
+/// Where a persistent region based at `base` ends: the top of the trace arena for a region above
+/// `DATA` ([`Session::set_trace_arena`]), else the top of `DATA`.
+fn region_top_of(base: u64) -> u64 {
+    if base >= tt_isa::l1::DATA.end {
+        tt_isa::l1::TRACE_ARENA.end
+    } else {
+        tt_isa::l1::DATA.end
+    }
+}
+
 /// `TT_RESIDENCY_REGION=<bytes>`: a region both residency passes keep whole
 /// ([`Session::set_residency_fixed`]).
 fn residency_region_from_env() -> Option<u64> {
@@ -3096,7 +3106,9 @@ impl<T: Transport> Session<T> {
             plans: Default::default(),
             captures: 0,
             l1_writes: Default::default(),
-            trace_arena: std::env::var("TT_TRACE_ARENA").is_ok_and(|v| v == "1"),
+            // A region with too little room at `DATA`'s top goes above it, unless
+            // `TT_TRACE_ARENA=0` (`docs/plans/residency-region.md`).
+            trace_arena: std::env::var("TT_TRACE_ARENA").map_or(true, |v| v != "0"),
             ttinsn: std::env::var("TT_TTINSN").map_or(true, |v| v != "0"),
             mover_arena: tt_isa::l1::DATA,
             pending_shape: 0,
@@ -4442,6 +4454,91 @@ impl<T: Transport> Session<T> {
         let r = self.submit_jobs_on(jobs, desc, units.end, RESET_BUDGET);
         self.unbarriered = false;
         r
+    }
+
+    /// A development probe of `record::GATHER_INDEXED` alone (`docs/completed-plans/sparse-moe.md` phase 2),
+    /// the mover's part of a routed product without its kernel: one unit reads `ids`' tile into a
+    /// slot at the top of `DATA`, then one `GATHER_INDEXED` reads `b`'s first tile of block
+    /// `ids[row, r]` (columns or rows, `mode`, blocks of `block` tiles) into the slot below. An id
+    /// at or past `b`'s blocks stops the mover with `DOMAIN` before it reads, which
+    /// [`Session::sync`] reports, the routed product's kernel not left waiting for it.
+    #[doc(hidden)]
+    pub fn probe_gather_indexed(
+        &mut self,
+        b: &DramTensor,
+        ids: &DramTensor,
+        [row, r]: [usize; 2],
+        block: usize,
+        mode: tensor::Routed,
+    ) -> Result<(), TensorError> {
+        use tt_isa::dm::{record, TILE_SLOT};
+        let [br, bc] = b.grid();
+        let bound = match mode {
+            tensor::Routed::Columns => bc / block.max(1),
+            tensor::Routed::Rows => br / block.max(1),
+        };
+        if self.capture.is_some() || block == 0 || bound == 0 || r >= 32 || row >= ids.rows {
+            return Err(TensorError::Shape(format!(
+                "probe_gather_indexed: row {row}, index {r}, blocks of {block} tiles"
+            )));
+        }
+        ids.expect("probe_gather_indexed's ids", tensor::Elem::I32)?;
+        let idx_slot = tt_isa::l1::DATA.end - TILE_SLOT;
+        let b_at = idx_slot - TILE_SLOT;
+        let format = record::gather_b_format(b.format().l1()).ok_or_else(|| {
+            TensorError::Shape(format!(
+                "probe_gather_indexed: no gather reads {:?}",
+                b.format()
+            ))
+        })?;
+        let (ri, rb) = (ids.tensor_ref().encode(), b.tensor_ref().encode());
+        let q = row % 32;
+        let idx_at = idx_slot as u32 + ((q / 16 * 512 + q % 16 * 16) * 4) as u32;
+        let mut entries = vec![
+            [
+                record::READ_RUN,
+                ((row / 32) * ids.grid()[1]) as u32,
+                1,
+                idx_slot as u32,
+                0,
+                ids.grid()[1] as u32,
+                0,
+                0,
+            ],
+            ri[0],
+            ri[1],
+            [
+                record::GATHER_INDEXED,
+                record::GATHER_A_RESIDENT | 1 << 8 | format,
+                b_at as u32,
+                b_at as u32,
+                0,
+                1,
+                0,
+                1,
+            ],
+        ];
+        entries.extend(ri);
+        entries.extend(rb);
+        entries.push([
+            idx_at,
+            r as u32,
+            block as u32,
+            bound as u32,
+            match mode {
+                tensor::Routed::Columns => record::GATHER_INDEXED_COLUMNS,
+                tensor::Routed::Rows => record::GATHER_INDEXED_ROWS,
+            },
+            0,
+            0,
+            0,
+        ]);
+        let job = vec![Step::List {
+            what: "probe gather indexed",
+            entries,
+        }];
+        let desc = crate::graph::OpDesc::new("probe gather indexed", [ids, b], []);
+        self.submit_jobs_on(vec![job], desc, 1, RESET_BUDGET)
     }
 
     /// A development probe (`docs/completed-plans/decode-to-bandwidth.md` Phase 0, the read ceiling): every
@@ -6519,25 +6616,22 @@ impl<T: Transport> Session<T> {
         if self.capture.as_ref().is_some_and(|c| c.reuse) {
             self.dram_state()?.alloc.start_pool();
         }
-        // Its ops plan below the persistent region, if it keeps one. In the trace arena the region
-        // is above `DATA`, and only the products' `B` rings reach past it, up to the region's base
-        // (or, in a plan pass, where the planned capture's will be): every other layout is as it is
-        // outside a capture (`crate::l1::ring_end`).
-        let top = self.region_top();
-        let region_base = region_base.filter(|&b| b < top);
+        // Its ops plan below the persistent region, if it keeps one. A region above `DATA` (in the
+        // trace arena, `Session::set_trace_arena`) narrows nothing: every layout, the products' `B`
+        // rings too, is as it is outside a capture, a plan pass's and its planned capture's alike,
+        // and the movers' lists may name the region (`docs/plans/residency-region.md`).
+        let region_base = region_base.filter(|&b| b < tt_isa::l1::TRACE_ARENA.end);
         if let Some(base) = region_base {
             crate::l1::set_arena_end(base.min(tt_isa::l1::DATA.end));
             if let Some(c) = self.capture.as_mut() {
                 c.region_base = Some(base);
             }
-        }
-        if self.trace_arena {
-            let ring = region_base.unwrap_or(top - self.region_room());
-            crate::l1::set_ring_end(Some(ring.max(crate::l1::arena().end)));
-            if let Err(e) = self.set_mover_arena(tt_isa::l1::TRACE_ARENA) {
-                self.capture = None;
-                crate::graph::leave_planned();
-                return Err(e);
+            if base >= tt_isa::l1::DATA.end {
+                if let Err(e) = self.set_mover_arena(tt_isa::l1::TRACE_ARENA) {
+                    self.capture = None;
+                    crate::graph::leave_planned();
+                    return Err(e);
+                }
             }
         }
         Ok(())
@@ -8226,24 +8320,31 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
-    /// `input[r, indices[r]]` for every row `r` of `input` (`[rows, cols]`, 32-bit datums;
-    /// `indices` `[rows, 1]` I32), `[rows, 1]`, as one op: each tile row's picks by the mover
-    /// (`op::INDEX_PICK`) from the resident indices, raw datums, no host index. An index outside
-    /// `0..cols` stops the mover with `DOMAIN`. A gather of one index a row along the last
-    /// dimension (cross-entropy's pick of each row's target).
+    /// `input[r, indices[r, j]]` for every row `r` of `input` (`[rows, cols]`, 32-bit datums;
+    /// `indices` `[rows, k]` I32, `k` 1 to `index::PICK_MANY_MAX`), `[rows, k]`, as one op: each
+    /// tile row's picks by the mover (`op::INDEX_PICK`) from the resident indices, raw datums, no
+    /// host index. An index outside `0..cols` stops the mover with `DOMAIN`. A gather of `k`
+    /// indices a row along the last dimension (cross-entropy's pick of each row's target, `k` 1;
+    /// a mixture-of-experts router's scores of its chosen experts). Past one index a row
+    /// (`index::pick_many_jobs`), rows whose picks fit one transfer batch (`index::picks_fit`).
     pub fn pick_columns(
         &mut self,
         input: &DramTensor,
         indices: &DramTensor,
     ) -> Result<DramTensor, TensorError> {
         indices.expect("resident column picks", tensor::Elem::I32)?;
-        if [indices.rows, indices.cols] != [input.rows, 1] || input.rows == 0 || input.cols == 0 {
+        let k = indices.cols;
+        if indices.rows != input.rows
+            || !crate::index::picks_fit(input.rows, input.cols, k)
+            || input.rows == 0
+            || input.cols == 0
+        {
             return Err(TensorError::Shape(format!(
                 "column picks of [{}, {}] by [{}, {}] indices",
                 input.rows, input.cols, indices.rows, indices.cols
             )));
         }
-        let out = DramTensor::alloc_elem(&mut self.dram_state()?.alloc, input.rows, 1, input.elem)?;
+        let out = DramTensor::alloc_elem(&mut self.dram_state()?.alloc, input.rows, k, input.elem)?;
         let mut jobs = Vec::new();
         let made = (0..input.rows).step_by(32).try_for_each(|first| {
             let rows = 32.min(input.rows - first);
@@ -8252,13 +8353,11 @@ impl<T: Transport> Session<T> {
                 indices.rows_view(first, rows)?,
                 out.rows_view(first, rows)?,
             );
-            jobs.extend(crate::index::jobs(
-                &iv.placement,
-                &xv,
-                &ov.placement,
-                [rows, input.cols],
-                4,
-            )?);
+            jobs.extend(if k == 1 {
+                crate::index::jobs(&iv.placement, &xv, &ov.placement, [rows, input.cols], 4)?
+            } else {
+                crate::index::pick_many_jobs(&iv.placement, &xv, &ov.placement, [rows, input.cols])?
+            });
             Ok::<_, TensorError>(())
         });
         let units = self.spread_for(jobs.len());
@@ -8866,6 +8965,28 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// Each row's L2 clip factor, `min(scale / (sqrt(sum(a a)) + eps), cap)` over its columns,
+    /// `[rows, 1]` (`sfpu::norm::Statistic::L2Clip`): one op, bit for bit the eight `Tt` composes
+    /// it from (`MUL`, the sum over columns, `SQRT`, `ADD_SCALAR`, `RECIP`, `MUL_SCALAR`, `GT_S`,
+    /// `MASK_FILL`). A job a tile row, as [`Session::rms`]'s.
+    pub fn l2_clip_factor(
+        &mut self,
+        a: &DramTensor,
+        eps: f32,
+        scale: f32,
+        cap: f32,
+    ) -> Result<DramTensor, TensorError> {
+        if cap.is_nan() {
+            return Err(TensorError::Shape("an L2 clip's bound is a NaN".into()));
+        }
+        let stat = crate::sfpu::norm::Statistic::L2Clip { eps, scale, cap };
+        let units = self.spread_for(a.grid()[0]);
+        let work = tensor::sfpu_row_statistic(&mut self.dram_state()?.alloc, a, stat)?;
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
     /// `s = a + b` (`kind::ADD`) and [`Session::rms_norm`] of `s` with `gamma`: a residual sum
     /// and the norm after it, `(s, norm)`. For decode rows whose packed rows are kept (twins: an
     /// element-wise op's, a one-row product's, this op's own) one op ([`tensor::add_rms_divide`]):
@@ -9140,6 +9261,51 @@ impl<T: Transport> Session<T> {
         self.free(partials)?;
         let out = chosen?;
         out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
+    /// The indices of each row's `k` largest elements of the F32 `a` (`[rows, cols]`), ascending, as
+    /// an I32 `[rows, k]` (`crate::sfpu::topk`): argmax's order (any NaN above every number, `-0` and
+    /// `+0` equal, of equal values the first), so the chosen are a stable descending sort's first
+    /// `k`. A mixture-of-experts router's choice, kept on the card for the routed products, and
+    /// sampling's top-k. Rows of up to [`tensor::TOP_K_RUN_MAX`] tiles are one op (a job a group of
+    /// four rows); a wider row (a vocabulary) is runs of tiles over units, each run's `k` best a
+    /// partial, then levels of folds while more partials remain than one choice takes
+    /// ([`tensor::TOP_K_FAN_IN`]), then the choice, one op each. `k` up to
+    /// [`crate::sfpu::topk::MAX_K`].
+    pub fn top_k_ids(&mut self, a: &DramTensor, k: usize) -> Result<DramTensor, TensorError> {
+        let ct = a.grid()[1];
+        let out = if ct <= tensor::TOP_K_RUN_MAX {
+            let work = tensor::top_k_ids(&mut self.dram_state()?.alloc, a, k)?;
+            let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+            self.execute_on(work, units, RESET_BUDGET)?
+        } else {
+            let units = self.spread_for(ct).clamp(1, ARGMAX_UNITS);
+            let work = tensor::top_k_partials(&mut self.dram_state()?.alloc, a, k, units)?;
+            let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+            let mut partials = self.execute_on(work, units, RESET_BUDGET)?;
+            while partials.grid()[1] > tensor::TOP_K_FAN_IN {
+                let work = self
+                    .dram_state()
+                    .and_then(|d| tensor::top_k_fold(&mut d.alloc, &partials, k));
+                let next = work.and_then(|work| {
+                    let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+                    self.execute_on(work, units, RESET_BUDGET)
+                });
+                self.free(partials)?;
+                partials = next?;
+            }
+            let chosen = self
+                .dram_state()
+                .and_then(|d| tensor::top_k_choose(&mut d.alloc, &partials, k))
+                .and_then(|work| {
+                    let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+                    self.execute_on(work, units, RESET_BUDGET)
+                });
+            self.free(partials)?;
+            chosen?
+        };
+        out.set_pad(tensor::OpPadding::produces(&tensor::TopKIds, &[a]));
         Ok(out)
     }
 
@@ -9704,6 +9870,116 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// A routed product: `a` (`[1, K]` or `[1, k block 32]`) against the blocks of `b` (a whole
+    /// matrix of `block`-tile column or row blocks, `mode`) that `ids` names on the card, row
+    /// `row`, its first `k` (`tensor::matmul_routed`, `tt_isa::dm::record::GATHER_INDEXED`;
+    /// `docs/completed-plans/sparse-moe.md`): a mixture-of-experts layer's `gate` or `up` (`[1, k block 32]`,
+    /// block `r` from `b`'s block `ids[r]`) or its `down` (`[1, N]`, `a`'s block `r` against `b`'s
+    /// block `ids[r]`), reading only the chosen blocks' weights. Each output tile's `K` chain is
+    /// the plain product's over those blocks, ascending through FP32 partials, so it is the dense
+    /// product's where the unchosen blocks add exact zeros. An index at or past `b`'s blocks stops
+    /// the mover (`DOMAIN`) before it reads. `a`'s row is packed first (`tensor::pack_row`); each
+    /// job reads the indices' tile into a slot kept out of the arena while it is planned.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_routed(
+        &mut self,
+        a: &DramTensor,
+        b: &DramTensor,
+        ids: &DramTensor,
+        [row, k]: [usize; 2],
+        block: usize,
+        mode: tensor::Routed,
+        fidelity: Fidelity,
+        out_elem: tensor::Elem,
+    ) -> Result<DramTensor, TensorError> {
+        let out = match out_elem {
+            tensor::Elem::F32 => crate::matmul::Out::Fp32,
+            tensor::Elem::BF16 => tensor::bf16_result(),
+            other => {
+                return Err(TensorError::Elem {
+                    op: "a routed matmul's result".into(),
+                    got: other,
+                    wants: tensor::Elem::F32,
+                })
+            }
+        };
+        let route = SrcRoute::edges(a.format(), b.format()).ok_or_else(|| {
+            TensorError::Shape(format!(
+                "a routed product of {:?} and {:?} operands: no gather reads them",
+                a.format(),
+                b.format()
+            ))
+        })?;
+        let fidelity = match fidelity {
+            Fidelity::HiFi4 if self.derived_fidelity => route.full_precision(),
+            other => other,
+        };
+        if !matches!(
+            route.packed_a(),
+            None | Some(tt_isa::format::TileFormat::BF16)
+        ) {
+            return Err(TensorError::Shape(format!(
+                "a routed product's `A` is packed as a row: FP32 or BF16, not {:?}",
+                a.format()
+            )));
+        }
+        let (kt, nt) = match mode {
+            tensor::Routed::Columns => (a.cols.div_ceil(32), k * block),
+            tensor::Routed::Rows => (k * block, b.cols.div_ceil(32)),
+        };
+        let units = self
+            .spread_for_product(nt * kt)
+            .min(if route.packed_b().is_some() {
+                self.thin_stream_count_bf16
+            } else {
+                self.thin_stream_count
+            });
+        let units = units.max(1);
+        let packed = self
+            .dram_state()
+            .and_then(|d| tensor::pack_row(&mut d.alloc, a, units))
+            .and_then(|work| self.execute_on(work, units, RESET_BUDGET))?;
+        // The indices' slot: the arena's last tile slot, out of every layout the jobs plan.
+        let end = crate::l1::arena().end;
+        let slot = (end - tt_isa::dm::TILE_SLOT) & !(tt_isa::dram::ALIGN - 1);
+        let arena_was = crate::l1::set_arena_end(slot);
+        let ring_was = (crate::l1::ring_end() > slot).then(|| crate::l1::set_ring_end(Some(slot)));
+        let work = self.dram_state().and_then(|d| {
+            tensor::matmul_routed(
+                &mut d.alloc,
+                a,
+                &packed,
+                b,
+                ids,
+                [row, k],
+                block,
+                mode,
+                route,
+                fidelity,
+                units,
+                slot,
+                out,
+            )
+        });
+        crate::l1::set_arena_end(arena_was);
+        if let Some(was) = ring_was {
+            crate::l1::set_ring_end(was);
+        }
+        // What the jobs' layouts planned (in the arena less the slot), and the slot above them: it
+        // reaches the arena's end, and needs one slot more than the layouts (it is placed from the
+        // arena's end, so an arena ending lower moves it with them).
+        let planned = crate::l1::take_planned();
+        crate::l1::note_planned(crate::l1::Planned {
+            top: planned.top.max(end),
+            need: planned.need + tt_isa::dm::TILE_SLOT,
+        });
+        let result = work.and_then(|work| self.execute_on(work, units, RESET_BUDGET));
+        self.free(packed)?;
+        let out = result?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
     /// `op(A_i) @ op(B_i)` for each pair of blocks in `items`, every product
     /// `[m, k] @ [k, n]`, into one `[items.len() m, n]` tensor in GDDR
     /// ([`tensor::matmul_dram_batched`]): a batched matmul whose operands are
@@ -9764,11 +10040,41 @@ impl<T: Transport> Session<T> {
         fidelity: Fidelity,
         budget: u64,
     ) -> Result<DramTensor, TensorError> {
+        self.attention_rows_with(
+            q, k, v, mask, items, place, dims, scale, route, fidelity, budget, None,
+        )
+    }
+
+    /// [`Session::attention_rows`] with an additive bias and sink logits a query row
+    /// (`attention::Softmax::BiasSink`, `sinks`: one head a job, the query rows stacked), or
+    /// without (`None`, the same op).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_rows_with(
+        &mut self,
+        q: &DramTensor,
+        k: &DramTensor,
+        v: &DramTensor,
+        mask: &DramTensor,
+        items: &[crate::attention::Item],
+        place: crate::attention::Placement,
+        dims: [usize; 4],
+        scale: f32,
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+        sinks: Option<crate::attention::Sinks<'_>>,
+    ) -> Result<DramTensor, TensorError> {
         let [_, d, l, dv] = dims;
         let work = items.len() * (d / 32 + dv / 32) * l.div_ceil(32);
         // A unit a head at most: past as many heads as units, a unit's heads are one job
         // (`attention::items_per_job`), so its blocks run once for them all.
-        let heads = items.len() * crate::attention::probe_runs(l);
+        // A bias and sinks run each head's positions whole (`attention::attention_rows`).
+        let runs = if sinks.is_some() {
+            1
+        } else {
+            crate::attention::probe_runs(l)
+        };
+        let heads = items.len() * runs;
         let units = self.spread_for(work).min(heads).max(1);
         let unpack_b = self.unpack_transposed_b;
         let twin = match place.out {
@@ -9791,6 +10097,7 @@ impl<T: Transport> Session<T> {
                 unpack_b,
                 twin.as_ref(),
                 units,
+                sinks,
             )
         });
         let out = match work {
@@ -11232,12 +11539,16 @@ impl<T: Transport> Session<T> {
         self.idle_ahead_early = on;
     }
 
-    /// Whether a capture plans into the trace arena (`tt_isa::l1::TRACE_ARENA`: `DATA`, the 88 KiB
-    /// the mailboxes left and the program slots, which a trace's kernels never run from;
-    /// `TT_TRACE_ARENA=1` at open; `docs/completed-plans/decode-to-bandwidth.md` Phase 8, P3). On, a capture
-    /// keeps its persistent region at the top of the trace arena, above `DATA`, and its products'
-    /// `B` rings reach up to it; every other layout plans in `DATA` as outside a capture, so the
-    /// bits are the same. Cached residency plans are dropped: they hold each op's layout.
+    /// Whether a residency region with too little room at `DATA`'s top goes above `DATA`, to the
+    /// top of the trace arena (`tt_isa::l1::TRACE_ARENA`: `DATA`, the 88 KiB the mailboxes left and
+    /// the program slots, which a trace's kernels never run from;
+    /// `docs/completed-plans/decode-to-bandwidth.md` Phase 8, P3): on by default, `TT_TRACE_ARENA=0`
+    /// at open turns it off. A region at `DATA`'s top takes no more than leaves every op's layout
+    /// (`crate::residency::cap`), so a model whose products' blocks reach `DATA`'s top (Inkling 2
+    /// Mini, `K` = 2304) kept none; above `DATA` the region narrows no op, every layout planned in
+    /// `DATA` as outside a capture, so the bits are the same. A model with room for the whole
+    /// region at `DATA`'s top keeps it there (`docs/plans/residency-region.md`). Cached residency
+    /// plans are dropped: they hold each op's layout.
     pub fn set_trace_arena(&mut self, on: bool) {
         self.trace_arena = on;
         self.plans.clear();
@@ -11472,7 +11783,7 @@ impl<T: Transport> Session<T> {
                 .iter()
                 .map(|u| (u.tile.x(), u.tile.y()))
                 .collect(),
-            window: base..self.region_top(),
+            window: base..region_top_of(base),
             reads: self.l1_writes.reads.clone(),
         };
         self.set_l1_writes(writes)?;
@@ -11497,26 +11808,37 @@ impl<T: Transport> Session<T> {
         allocs: &[tensor::Placement],
     ) -> Option<std::sync::Arc<crate::residency::Applied>> {
         use crate::residency::{Applied, Graph, Plan};
-        let end = self.region_top();
+        let end = tt_isa::l1::DATA.end;
         // An op that did not plan its layout while captured cannot be shown to stay below a
         // region (`TraceError::IntoRegion`).
         if c.ops.iter().any(|o| o.l1_top == 0) {
             return None;
         }
-        // Where the plan pass's ops planned below: the whole arena, or a region it kept.
-        let kept = c.region_base.unwrap_or(end);
         let g = Graph::from_capture(c, allocs);
         // The region takes at most what leaves every op laid out as here (`cap`), nor more than
         // `residency_region` (`docs/completed-plans/planned-l1-residency.md` 2h). A pass that kept one (an
         // earlier plan's, a fixed one, `TT_L1_REGION`) plans in what it kept, every op already
-        // below it.
-        let budget = if c.region_base.is_some() {
-            end - kept
-        } else {
-            crate::residency::cap(&g, end)
-                .min(self.residency_region)
-                .min(self.region_room())
+        // below it. Where the room at `DATA`'s top is less than `residency_region`, the region goes
+        // above `DATA` instead (the trace arena, `Session::set_trace_arena`), where it narrows
+        // nothing: a model whose products' blocks reach `DATA`'s top keeps one there. A model with
+        // the room keeps its region at `DATA`'s top, its layouts and programs as before (above
+        // `DATA` the 1.7B measured the same, within its prefill's spread from process to process;
+        // `docs/plans/residency-region.md`).
+        let (end, budget) = match c.region_base {
+            Some(kept) => (region_top_of(kept), region_top_of(kept) - kept),
+            None => {
+                let in_data = crate::residency::cap(&g, end).min(self.residency_region);
+                let above = self
+                    .residency_region
+                    .min(tt_isa::l1::TRACE_ARENA.end - tt_isa::l1::DATA.end);
+                if self.trace_arena && in_data < self.residency_region && above > in_data {
+                    (tt_isa::l1::TRACE_ARENA.end, above)
+                } else {
+                    (end, in_data)
+                }
+            }
         };
+        let kept = c.region_base.unwrap_or(end);
         // A row its readers take whole on many units goes as `residency_rows` says: held by a few
         // of them by default, since every producer multicasting it to all of them serializes
         // (`docs/completed-plans/planned-l1-residency.md` 2e, 2f).
@@ -11537,7 +11859,13 @@ impl<T: Transport> Session<T> {
             .probe_planned_region
             .map_or(budget, |r| r.max(plan.region))
             .next_multiple_of(crate::residency::ALIGN);
-        let base = kept.min(end - region.min(end - tt_isa::l1::DATA.base));
+        // Above `DATA`, the region never reaches into it.
+        let floor = if end > tt_isa::l1::DATA.end {
+            tt_isa::l1::DATA.end
+        } else {
+            tt_isa::l1::DATA.base
+        };
+        let base = kept.min(end - region.min(end - floor));
         let shapes = c.ops.iter().map(|o| o.shape).collect();
         let coords = self
             .units
@@ -11589,28 +11917,6 @@ impl<T: Transport> Session<T> {
         }
         self.mover_arena = arena;
         Ok(())
-    }
-
-    /// Where a capture's persistent region ends: the top of `DATA`, or of the trace arena
-    /// ([`Session::set_trace_arena`]).
-    fn region_top(&self) -> u64 {
-        if self.trace_arena {
-            tt_isa::l1::TRACE_ARENA.end
-        } else {
-            tt_isa::l1::DATA.end
-        }
-    }
-
-    /// The most a residency plan's region may take from the top ([`Session::region_top`]): what
-    /// [`Session::set_residency`] allows, and in the trace arena no more than lies above `DATA`,
-    /// so the region never narrows what the ops plan in.
-    fn region_room(&self) -> u64 {
-        if self.trace_arena {
-            self.residency_region
-                .min(tt_isa::l1::TRACE_ARENA.end - tt_isa::l1::DATA.end)
-        } else {
-            self.residency_region
-        }
     }
 
     /// Let every unit's movers write `writes` ([`crate::dm::L1Writes`]), and each started later.

@@ -270,6 +270,17 @@ pub const WEIGHT_FILES: &[WeightFile] = &[
         sha256: "c3bdf94dc67ec69b30ea9fe1fa8340085679cae64d019f7c7e4a9921f1a7f17a",
         on_request: true,
     },
+    // Inkling 2 Mini: a looped mixture-of-experts decoder (`tt_models::inkling`), NVFP4 and MXFP8
+    // experts, the rest BF16 and F32.
+    WeightFile {
+        model: "inkling-2-mini",
+        repo: "thinkingmachines/Inkling-2-Mini",
+        revision: "c9d028302cd0f035fdf8e7e91f089a4ce94d2195",
+        file: "model-00001-of-00001.safetensors",
+        bytes: 19_526_019_168,
+        sha256: "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1",
+        on_request: true,
+    },
 ];
 
 /// One pinned test image of the model ladder (`PINS.toml`, `[[weights.images]]`), fetched by

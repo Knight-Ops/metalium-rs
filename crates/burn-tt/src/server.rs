@@ -253,7 +253,8 @@ pub trait Engine {
         Err(unsupported())
     }
     /// Attention for a few query rows a key/value head, as one op
-    /// (`Session::attention_rows`): `[q, k, v, mask]`, each head's blocks in `items`.
+    /// (`Session::attention_rows_with`): `[q, k, v, mask]`, each head's blocks in `items`, and
+    /// `[bias, sink]` where its softmax has them (`attention::Softmax::BiasSink`).
     fn attention_rows(
         &mut self,
         _buffers: [BufferId; 4],
@@ -261,6 +262,7 @@ pub trait Engine {
         _place: tt_kernels::attention::Placement,
         _dims: [usize; 4],
         _scale: f32,
+        _sinks: Option<[BufferId; 2]>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -424,6 +426,17 @@ pub trait Engine {
     fn rms(&mut self, _a: BufferId, _eps: f32) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// Each row's L2 clip factor, `min(scale / (sqrt(sum(a a)) + eps), cap)`, `[rows, 1]`, left
+    /// on the device (`tt_kernels::session::Session::l2_clip_factor`).
+    fn l2_clip_factor(
+        &mut self,
+        _a: BufferId,
+        _eps: f32,
+        _scale: f32,
+        _cap: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// `softmax(scale x, masked)` over each row of `x`, `mask` read for rows `r % mask_rows`,
     /// left on the device (`tt_kernels::session::Session::softmax_rows`).
     fn softmax_rows(
@@ -476,6 +489,26 @@ pub trait Engine {
     /// The index of a `[1, cols]` row's largest element, `[1, 1]` I32, left on the device
     /// (`tt_kernels::session::Session::argmax_row`).
     fn argmax_row(&mut self, _a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// The indices of each row's `k` largest elements, ascending, `[rows, k]` I32, left on the
+    /// device (`tt_kernels::session::Session::top_k_ids`).
+    fn top_k_ids(&mut self, _a: BufferId, _k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// A routed product: `a` against the blocks of `b` that `ids`' row names
+    /// (`tt_kernels::session::Session::matmul_routed`), at `fidelity` or the engine's own.
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_routed(
+        &mut self,
+        _a: BufferId,
+        _b: BufferId,
+        _ids: BufferId,
+        _row_k: [usize; 2],
+        _block: usize,
+        _mode: tt_kernels::tensor::Routed,
+        _fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
     /// Rows `[first, first + rows)` of `a` as a view: no copy. The caller
@@ -1571,13 +1604,31 @@ impl DramBuffers {
         route: SrcRoute,
         fidelity: Fidelity,
         budget: u64,
+        sinks: Option<[BufferId; 2]>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (tq, tm) = (self.get(q)?.clone(), self.get(mask)?.clone());
         // BF16 keys and values (a BF16 KV cache) are read as they lie.
         let (tk, tv) = (self.operand(k)?, self.operand(v)?);
+        let extra = match sinks {
+            Some([bias, sink]) => Some((self.get(bias)?.clone(), self.get(sink)?.clone())),
+            None => None,
+        };
         let c = s
-            .attention_rows(
-                &tq, &tk, &tv, &tm, items, place, dims, scale, route, fidelity, budget,
+            .attention_rows_with(
+                &tq,
+                &tk,
+                &tv,
+                &tm,
+                items,
+                place,
+                dims,
+                scale,
+                route,
+                fidelity,
+                budget,
+                extra
+                    .as_ref()
+                    .map(|(bias, sink)| tt_kernels::attention::Sinks { bias, sink }),
             )
             .map_err(TtError::from)?;
         Ok(self.insert(c))
@@ -2057,6 +2108,21 @@ impl DramBuffers {
         Ok(self.insert(c))
     }
 
+    pub fn l2_clip_factor<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        eps: f32,
+        scale: f32,
+        cap: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let ta = self.get(a)?.clone();
+        let c = s
+            .l2_clip_factor(&ta, eps, scale, cap)
+            .map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
     pub fn softmax_rows<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -2126,6 +2192,40 @@ impl DramBuffers {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let ta = self.get(a)?.clone();
         let c = s.argmax_row(&ta).map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    pub fn top_k_ids<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        k: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let ta = self.get(a)?.clone();
+        let c = s.top_k_ids(&ta, k).map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_routed<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        b: BufferId,
+        ids: BufferId,
+        row_k: [usize; 2],
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Fidelity,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (ta, tb, ti) = (
+            self.get(a)?.clone(),
+            self.get(b)?.clone(),
+            self.get(ids)?.clone(),
+        );
+        let c = s
+            .matmul_routed(&ta, &tb, &ti, row_k, block, mode, fidelity, Elem::F32)
+            .map_err(TtError::from)?;
         Ok(self.insert(c))
     }
 
@@ -3604,6 +3704,59 @@ pub(crate) fn argmax_row(device: TtDevice, a: BufferId, rows: usize) -> (BufferI
     )
 }
 
+/// The indices of each row's `k` largest elements on the device, ascending, without waiting.
+pub(crate) fn top_k_ids(
+    device: TtDevice,
+    a: BufferId,
+    rows: usize,
+    k: usize,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "top_k_ids",
+        device,
+        [rows, k],
+        move || format!("top-{k} ids of {rows} rows"),
+        move |engine, ids| engine.top_k_ids(ids.get(a)?, k),
+    )
+}
+
+/// A routed product on the device, without waiting: `a` (`[1, K]` or `[1, k block 32]`) against
+/// the blocks of `b` that row `row` of `ids` names, its first `k` (`Engine::matmul_routed`).
+pub(crate) fn matmul_routed(
+    device: TtDevice,
+    a: BufferId,
+    b: BufferId,
+    ids: BufferId,
+    [row, k]: [usize; 2],
+    block: usize,
+    mode: tt_kernels::tensor::Routed,
+) -> (BufferId, [usize; 2]) {
+    let n = match mode {
+        tt_kernels::tensor::Routed::Columns => k * block * 32,
+        tt_kernels::tensor::Routed::Rows => dims_of(b)[1],
+    };
+    submit(
+        "matmul_routed",
+        device,
+        [1, n],
+        move || format!("routed matmul ({mode:?})"),
+        {
+            let fidelity = crate::matmul_mode::fidelity_override();
+            move |engine, i| {
+                engine.matmul_routed(
+                    i.get(a)?,
+                    i.get(b)?,
+                    i.get(ids)?,
+                    [row, k],
+                    block,
+                    mode,
+                    fidelity,
+                )
+            }
+        },
+    )
+}
+
 /// `softmax(scale x, masked)` over each row of `x` on the device, without waiting
 /// (`Session::softmax_rows`).
 pub(crate) fn softmax_rows(
@@ -3668,6 +3821,24 @@ pub(crate) fn rms_stat(device: TtDevice, a: BufferId, eps: f32) -> (BufferId, [u
         [rows, 1],
         move || format!("RMS statistic, eps {eps:e}"),
         move |engine, ids| engine.rms(ids.get(a)?, eps),
+    )
+}
+
+/// Each row's L2 clip factor, `[rows, 1]` F32 (`Engine::l2_clip_factor`), without waiting.
+pub(crate) fn l2_clip_factor(
+    device: TtDevice,
+    a: BufferId,
+    eps: f32,
+    scale: f32,
+    cap: f32,
+) -> (BufferId, [usize; 2]) {
+    let [rows, _] = dims_of(a);
+    submit(
+        "l2_clip_factor",
+        device,
+        [rows, 1],
+        move || format!("eps {eps:e}, scale {scale:e}, cap {cap:e}"),
+        move |engine, ids| engine.l2_clip_factor(ids.get(a)?, eps, scale, cap),
     )
 }
 
@@ -3821,6 +3992,7 @@ pub(crate) fn attention_rows(
     place: tt_kernels::attention::Placement,
     dims: [usize; 4],
     scale: f32,
+    sinks: Option<[BufferId; 2]>,
 ) -> (BufferId, [usize; 2]) {
     submit(
         "attention_rows",
@@ -3834,7 +4006,11 @@ pub(crate) fn attention_rows(
                 ids.get(buffers[2])?,
                 ids.get(buffers[3])?,
             ];
-            engine.attention_rows(buffers, &items, place, dims, scale)
+            let sinks = match sinks {
+                Some([bias, sink]) => Some([ids.get(bias)?, ids.get(sink)?]),
+                None => None,
+            };
+            engine.attention_rows(buffers, &items, place, dims, scale, sinks)
         },
     )
 }
@@ -3885,18 +4061,19 @@ pub(crate) fn add_rms_norm(
     )
 }
 
-/// Each row's element at its resident index on the device, without waiting: `[rows, 1]`.
+/// Each row's elements at its resident indices (`[rows, k]`) on the device, without waiting:
+/// `[rows, k]`.
 pub(crate) fn pick_columns(
     device: TtDevice,
     input: BufferId,
     indices: BufferId,
 ) -> (BufferId, [usize; 2]) {
-    let rows = dims_of(input)[0];
+    let dims = dims_of(indices);
     submit(
         "pick_columns",
         device,
-        [rows, 1],
-        || "a pick of one column a row".into(),
+        dims,
+        || "a pick of columns a row".into(),
         move |engine, ids| engine.pick_columns(ids.get(input)?, ids.get(indices)?),
     )
 }
@@ -4406,6 +4583,16 @@ impl Engine for KmdEngine {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.rms(&mut self.session, a, eps)
     }
+    fn l2_clip_factor(
+        &mut self,
+        a: BufferId,
+        eps: f32,
+        scale: f32,
+        cap: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.l2_clip_factor(&mut self.session, a, eps, scale, cap)
+    }
     fn softmax_rows(
         &mut self,
         x: BufferId,
@@ -4448,6 +4635,24 @@ impl Engine for KmdEngine {
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.argmax_row(&mut self.session, a)
+    }
+    fn top_k_ids(&mut self, a: BufferId, k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.top_k_ids(&mut self.session, a, k)
+    }
+    fn matmul_routed(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        ids: BufferId,
+        row_k: [usize; 2],
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.matmul_routed(&mut self.session, a, b, ids, row_k, block, mode, f)
     }
     fn scan(
         &mut self,
@@ -4519,6 +4724,7 @@ impl Engine for KmdEngine {
         place: tt_kernels::attention::Placement,
         dims: [usize; 4],
         scale: f32,
+        sinks: Option<[BufferId; 2]>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.attention_rows(
@@ -4531,6 +4737,7 @@ impl Engine for KmdEngine {
             self.route,
             self.fidelity,
             self.budget,
+            sinks,
         )
     }
     fn copy_blocks(
@@ -5541,6 +5748,16 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         let bufs = &mut self.buffers;
         bufs.rms(self.fabric.chips[0].session(), a, eps)
     }
+    fn l2_clip_factor(
+        &mut self,
+        a: BufferId,
+        eps: f32,
+        scale: f32,
+        cap: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.l2_clip_factor(self.fabric.chips[0].session(), a, eps, scale, cap)
+    }
     fn softmax_rows(
         &mut self,
         x: BufferId,
@@ -5572,6 +5789,33 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
         bufs.argmax_row(self.fabric.chips[0].session(), a)
+    }
+    fn top_k_ids(&mut self, a: BufferId, k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.top_k_ids(self.fabric.chips[0].session(), a, k)
+    }
+    fn matmul_routed(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        ids: BufferId,
+        row_k: [usize; 2],
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = &mut self.buffers;
+        bufs.matmul_routed(
+            self.fabric.chips[0].session(),
+            a,
+            b,
+            ids,
+            row_k,
+            block,
+            mode,
+            f,
+        )
     }
     fn scan(
         &mut self,

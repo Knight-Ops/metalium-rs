@@ -2,13 +2,16 @@
 //!
 //! Dev-only (`xtask/src/ship.rs`): it depends on burn-flex as the host reference.
 
+pub mod attention_sinks;
 pub mod batched;
 pub mod gemma4;
 pub mod generate;
 pub mod image_input;
+pub mod inkling;
 pub mod kv_cache;
 pub mod llama;
 pub mod load;
+pub mod moe;
 pub mod moss_image;
 pub mod prompt_sets;
 pub mod quant;

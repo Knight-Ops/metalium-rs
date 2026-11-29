@@ -578,8 +578,8 @@ struct PlannedReads {
     usable: u32,
     txn: TxnId,
     plan: dm::ReadPlan,
-    /// The plan's endpoints looked up once a chip and ID ([`read_table`]).
-    table: dm::ReadTable,
+    /// The chip's endpoints, read in place in local data RAM ([`read_table`]).
+    table: &'static dm::ReadTable,
     batch: Option<noc::ReadBatch>,
     /// What a `profile` image's gather probe skips (`dm::PROBE_GATHER`): only there.
     #[cfg(feature = "profile")]
@@ -634,21 +634,30 @@ impl PlannedReads {
     }
 }
 
-/// The read table for `usable`, `me` and `txn` ([`dm::ReadPlan::table`]): made once and kept
-/// while they hold (one chip's usable channels; B's few read IDs), so a record does not look its
-/// endpoints up again.
-fn read_table(usable: u32, me: (u8, u8), txn: TxnId) -> dm::ReadTable {
-    static mut TABLE: Option<(u32, (u8, u8), usize, dm::ReadTable)> = None;
-    // SAFETY: B's own single-threaded state.
-    let cached = unsafe { &mut *core::ptr::addr_of_mut!(TABLE) };
-    match cached {
-        Some((u, m, t, table)) if *u == usable && *m == me && *t == txn.index() => *table,
-        _ => {
-            let table = dm::ReadPlan::new(usable, me, txn).table();
-            *cached = Some((usable, me, txn.index(), table));
-            table
-        }
+/// B's read endpoints ([`dm::ReadTable`], the chip's alone, whatever the tile or read ID): made
+/// in [`firmware_main`] for the chip's usable channels and read in place by every record's tile
+/// reads ([`read_table`]). In local data RAM: B has no data cache, and a table kept in L1 and
+/// copied into each record's sink cost Inkling 2 Mini's decode step 0.4 ms (2026-11-28,
+/// `docs/learnings/performance-log.md`).
+#[link_section = ".local"]
+static mut READ_TABLE: dm::ReadTable = dm::ReadTable::EMPTY;
+
+/// The read table for `usable` ([`READ_TABLE`]): one word compared, and remade only for other
+/// channels than it was made for (never, after [`firmware_main`]'s).
+#[inline(always)]
+fn read_table(usable: u32) -> &'static dm::ReadTable {
+    // SAFETY: B's own single-threaded state; nothing else holds it across this call.
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(READ_TABLE) };
+    if table.usable() != usable {
+        remake_read_table(table, usable);
     }
+    table
+}
+
+#[cold]
+#[inline(never)]
+fn remake_read_table(table: &mut dm::ReadTable, usable: u32) {
+    *table = dm::ReadTable::new(usable);
 }
 
 /// A gather row's whole tiles ([`record::Sink::row`]) as RISCV B reads them: one small function,
@@ -668,7 +677,7 @@ fn planned_row(
     for k in 0..count {
         let (ch, off) = cursor.next_with_slot(len as u64)?;
         let at = to + k * len;
-        match sink.table.read(ch, port, off, at, len)? {
+        match sink.plan.read_from(sink.table, ch, port, off, at, len)? {
             Some(r) => sink.issue(r),
             None => record::Sink::entry(sink, [op::READ, ch, port, off, at, len, 0, 0])?,
         }
@@ -702,7 +711,7 @@ impl record::Sink for PlannedReads {
         if self.probe != 0 {
             return self.probed(channel, port, offset, to, len);
         }
-        match self.table.read(channel, port, offset, to, len)? {
+        match self.plan.read_from(self.table, channel, port, offset, to, len)? {
             Some(r) => {
                 self.issue(r);
                 Ok(())
@@ -2103,12 +2112,19 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
         }
         record::expand_writes(&rec[..n], |at| rd(at.into()), |e| record_entry(me, usable, e))
     } else {
-        if rec[0][0] == record::SELECT_ROWS {
+        let mut n = n;
+        if matches!(rec[0][0], record::SELECT_ROWS | record::GATHER_INDEXED) {
             // Its indices were read into L1 by entries before it: they have
             // landed, and are visible to this core, before the first is read
             // (as `INDEX_PICK`'s).
             noc::wait(TXN);
             publish();
+        }
+        if rec[0][0] == record::GATHER_INDEXED {
+            // The `GATHER` its index makes, in place: expanded as any other.
+            let g = record::indexed_gather(&rec[..n], &mut |at| rd(at.into()))?;
+            rec[..5].copy_from_slice(&g);
+            n = 5;
         }
         let prefetch = rec[0][0] == record::GATHER && rec[0][1] & record::GATHER_PREFETCH != 0;
         if prefetch {
@@ -2146,7 +2162,7 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
             usable,
             txn: read_txn(),
             plan: dm::ReadPlan::new(usable, me, read_txn()),
-            table: read_table(usable, me, read_txn()),
+            table: read_table(usable),
             batch: None,
             #[cfg(feature = "profile")]
             probe: dm::probe_gather::modes(rd(M.at(dm::PROBE_GATHER))),
@@ -2381,6 +2397,8 @@ pub extern "Rust" fn firmware_main() -> ! {
         OUTER = None;
     }
     set_read_txn(TXN);
+    // SAFETY: as `pump_slot`; before the first list.
+    unsafe { READ_TABLE = dm::ReadTable::new(usable) };
     *pump_slot() = None;
     // SAFETY: as `pump_slot`.
     unsafe {
