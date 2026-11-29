@@ -15,6 +15,7 @@ The chronology is the [Change log](#change-log).
 | [Data-parallel training over the cards' Ethernet](#data-parallel-training-over-the-cards-ethernet-2026-11-29-cards-0-and-1) | 2026-11-29 | MNIST 2.92 ms per 128 images over Ethernet (0.93x one card; host-staged 0.80x; predicted ~1.5x), the transformer 4.45 per 8 (1.70x); bit for bit the host-staged runs |
 | [Data-parallel training on two cards, host-staged](#data-parallel-training-on-two-cards-host-staged-2026-11-29-cards-0-and-1) | 2026-11-29 | W10 B14: `tt-mnist --data-parallel 0,1`; MNIST 3.97 ms per 128 images (0.68x one card's throughput, predicted 1.1x: K3 fires), the transformer 4.77 per 8 sequences (1.58x); gates bit for bit |
 | [F2: an Ethernet hop and a two-card exchange, device-driven](#f2-an-ethernet-hop-and-a-two-card-exchange-device-driven-2026-11-29-cards-0-and-1) | 2026-11-29 | E1 queue mode, no host a transfer: a hop 1.41 / 1.58 / 1.96 / 4.16 us at 4 / 8 / 16 / 64 KiB, an exchange round through Tensix credit words **2.46 / 2.63 / 3.00 / 5.20 us**: kill criterion 1 passed at the E1 level (15 us); 22 GB/s a byte (store and forward); the bench's start fixed (`1795962449`); lost additions and a hung E1 were E1 on base firmware's NoC #0 (H1, confirmed; on NoC #1 40 of 40 clean, exchange 2.66 / 5.41 us); the mesh's traced exchange 38.72 us at 64 KiB (`1795962825`) |
+| [A sync, a read a unit](#a-sync-a-read-a-unit-2026-11-29-card-0) | 2026-11-29 | a drained queue's poll one uncached read, not five: MNIST training 1.31-1.34 -> 1.14-1.15 ms a step (-13%), 784-128-10 1.11-1.12 -> 0.91-0.96 (-16%), the transformer flat |
 | [B's read table read in place: the merge's 0.4 ms back](#bs-read-table-read-in-place-the-merges-04-ms-back-2026-11-28-card-1) | 2026-11-28 | the merged tree's +0.40 / +0.41 ms on Inkling 2 Mini bisected to main's `c8ec5e5` (a per-record copy of B's read table out of L1); the table kept in B's local data RAM and read in place: **85.2 / 91.6 ms** again, the gather's tile read 216.6 -> 213.6 cycles; card 1 |
 | [`SILU` on a decode row's rows](#silu-on-a-decode-rows-rows-2026-11-28-card-1) | 2026-11-28 | Qwen3.5-4B's lone `silu` row-limited after the golden's re-bless: -0.14 / -0.16 ms a decode step (-0.4%) |
 | [Inkling 2 Mini: broadcasts left to the kernels](#inkling-2-mini-broadcasts-left-to-the-kernels-2026-11-28-card-1) | 2026-11-28 | the model's `expand` copies (convolution lags, expert and router weights) left to the kernels' column broadcast: **85.2 ms** on `Tt` (from 91.5), 91.6 on `TtBackend` (from 97.9), the same tokens; phase 4 done at 108.5 -> 85.2; card 1 |
@@ -673,6 +674,27 @@ the time, so host-timed rows may be noisier (p10-p90 spreads were under 0.01 us)
 cargo xtask bench --release --device all --filter silicon_eth_clock --filter silicon_bench_eth_hop::ping_pong_one_link
 cargo xtask bench --release --device all --filter silicon_bench_eth_hop::exchange --filter silicon_bench_eth_hop::ping_pong_two_links --filter silicon_bench_eth_hop::gddr_hop
 ```
+## A sync, a read a unit (2026-11-29, card 0)
+
+Roadmap W9 (`w9-replay-start`, `docs/plans/replay-start.md` there). `silicon_probe_trace_replay::replay_start` (runs
+`1795976190`, `1795976201`) found a sync after a replay growing **2.8 us a unit** (341 us at 120 units for a one-`relu`
+trace): the host's completion poll. A drained queue cost five uncached reads, ~0.56 us each: `DataMover::refresh` read
+`QUEUE_ERROR` then `QUEUE_DONE`, and `wait_for` read `TRACE_PROGRESS` and refreshed again before its first test. Now
+`refresh` reads `QUEUE_DONE` first and the error word only while a list is left (the mover counts a list done only
+once it has succeeded, and stops at one that fails), and `wait_for` returns on its first refresh: one read a drained
+queue. Host-only; no firmware.
+
+ABBA on card 0, `bench_training`, ms a step, `main` against `w9-replay-start` `62970fd` (which also starts replays by
+the card's go; the go alone, `TT_REPLAY_GO=0` against the default in one build, was flat: `1795980636`, `1795980710`,
+`1795980781`, `1795980849`), runs `1795981006` (main), `1795981069`, `1795981142` (W9), `1795981215` (main):
+
+| Step | main | W9 | |
+|---|--:|--:|--:|
+| MNIST, the default (784-512-256-10) | 1.31, 1.34 | 1.15, 1.14 | **-13%** |
+| MNIST 784-128-10 | 1.12, 1.11 | 0.91, 0.96 | **-16%** |
+| The transformer | 3.75, 3.76 | 3.73, 3.74 | flat |
+
+The 1.7B decode's ABBA (the 0.5% rule) on this commit alone is pending.
 
 ## B's read table read in place: the merge's 0.4 ms back (2026-11-28, card 1)
 
