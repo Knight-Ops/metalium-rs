@@ -297,6 +297,10 @@ on the card instead would cost a copy op a gradient each way.
 
 **Risks carried from the TP lane:** an E1 stopped on silicon during a striping bench (card 1, heartbeat
 frozen) and the raw exchange bench loses one credit-word increment; the mesh's own path passed 4 of 4.
+The TP lane's tt-metal review (`docs/learnings/tt-metal-ethernet-review.md` on `tp-mesh`) found our E1
+firmware on NoC #0, which Blackhole's base firmware on E0 also uses: the leading hypothesis for both.
+The TP lane is moving E1 to NoC #1. **Until that lands, `Mesh::exchange` on silicon is unreliable: no
+silicon run of `step296` or `--ethernet` before the fix is merged here.**
 A lost arrival would hang the card's `WAIT_CREDIT` until the session's deadline (TP's negative control:
 reported, not hung). Kill: if `step296` on silicon fails or hangs, the Ethernet transport stays off by
 default (it is opt-in, `--ethernet`) and host staging remains.
