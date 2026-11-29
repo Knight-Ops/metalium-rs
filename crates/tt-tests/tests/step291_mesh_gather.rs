@@ -503,3 +503,52 @@ fn the_decomposition_benchs_traces_capture_and_replay() {
         }
     });
 }
+
+/// Z0's cheap prototype (`Mesh::fold_begin` / `fold_end`): a chain of
+/// exchanges into preallocated buffers folded into one op a card, in a trace,
+/// replayed; an even number of swaps returns each card its own row, so every
+/// exchange waited for the one before it. Negative control: an odd number
+/// leaves the other card's row.
+#[test]
+fn a_folded_chain_of_exchanges_keeps_its_order() {
+    use tt_kernels::tensor::Elem;
+    with_mesh(|mesh| {
+        for chain in [6usize, 7] {
+            let x = [
+                fractions(80 + chain as u64, 512),
+                fractions(90 + chain as u64, 512),
+            ];
+            let mut bufs = Vec::new();
+            for c in 0..2 {
+                let s = mesh.card(c);
+                let p = s.upload(&x[c], 1, 512).unwrap();
+                let q = s.empty(1, 512, Elem::F32).unwrap();
+                bufs.push([p, q]);
+            }
+            mesh.sync().unwrap();
+            mesh.begin_trace().unwrap();
+            mesh.fold_begin().unwrap();
+            for i in 0..chain {
+                let (from, to) = (i % 2, 1 - i % 2);
+                mesh.exchange_into(
+                    [&bufs[0][from], &bufs[1][from]],
+                    [&bufs[0][to], &bufs[1][to]],
+                )
+                .unwrap();
+            }
+            mesh.fold_end().unwrap();
+            let trace = mesh.end_trace().unwrap();
+            for _ in 0..3 {
+                mesh.replay(&trace).unwrap();
+                mesh.sync().unwrap();
+            }
+            let last = chain % 2;
+            for c in 0..2 {
+                let got = mesh.card(c).download(&bufs[c][last]).unwrap();
+                let want = if chain % 2 == 0 { &x[c] } else { &x[1 - c] };
+                assert_eq!(bits(&got), bits(want), "chain {chain}, card {c}");
+            }
+            mesh.release(trace).unwrap();
+        }
+    });
+}

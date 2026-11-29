@@ -410,8 +410,12 @@ Ethernet coordinate), lower. The decomposition says which parts are real.
   writes each card's summary and per-op table. Its first run (`1795967612`) failed before measuring on a
   capture of allocations alone (host-only, no op); replaced by the exchange op alone (`Mesh::null_exchange`), the path
   gated on ttsim. Rerun pending.
-- [ ] (b) the cheap prototype (the exchange's three entries appended to the neighbouring ops' unit-0 lists): next; it
-  needs a session hook that appends entries to the last captured op instead of a new op.
+- [x] (b) the cheap prototype, built 2026-11-29 (no firmware change): `Mesh::fold_begin` / `fold_end` fold a run of
+  exchanges into one op a card -- each sender's list loaded once, every exchange's three entries in one unit-0 list,
+  no op and no barrier an exchange; a chain keeps its order because exchange `i + 1`'s ring follows exchange `i`'s
+  wait. A probe of the exchange path's floor, not an API (only unit 0 waits). Gate
+  `step291_mesh_gather::a_folded_chain_of_exchanges_keeps_its_order`; timed by `traced_exchange_decomposed`
+  ("folded into one op a card"). **Kill for item 1's shape: over 10 us a gather.** Run pending.
 - [x] (c) an E1 NoC #1 read's rate (`1795967599`): Tensix -> TX stage 1.835 us at 128 KiB (~71 GB/s), RX -> Tensix
   2.099 us (~62 GB/s); GDDR hop 1.65 / 2.26 us at 4 / 16 KiB (`1795967565`). A read is not the bound; the serial stages
   are.

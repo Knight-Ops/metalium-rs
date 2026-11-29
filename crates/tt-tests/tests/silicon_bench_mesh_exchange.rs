@@ -305,6 +305,52 @@ fn traced_exchange_decomposed() {
                 Stats::of(us),
             );
             mesh.release(trace).unwrap();
+            // Z0's cheap prototype: the same chain folded into one op a card
+            // (`Mesh::fold_begin`): no op and no barrier an exchange.
+            mesh.sync().unwrap();
+            mesh.begin_trace().unwrap();
+            mesh.fold_begin().unwrap();
+            for i in 0..CHAIN {
+                let (from, to) = (i % 2, 1 - i % 2);
+                mesh.exchange_into(
+                    [&bufs[0][from], &bufs[1][from]],
+                    [&bufs[0][to], &bufs[1][to]],
+                )
+                .unwrap();
+            }
+            mesh.fold_end().unwrap();
+            let folded = mesh.end_trace().unwrap();
+            mesh.sync().unwrap();
+            for _ in 0..WARMUPS {
+                mesh.replay(&folded).unwrap();
+                mesh.sync().unwrap();
+            }
+            let mut us = Vec::new();
+            for _ in 0..RUNS {
+                let t0 = Instant::now();
+                mesh.replay(&folded).unwrap();
+                mesh.sync().unwrap();
+                us.push(t0.elapsed().as_secs_f64() * 1e6 / CHAIN as f64);
+            }
+            for c in 0..2 {
+                let got = mesh.card(c).download(&bufs[c][0]).unwrap();
+                assert!(
+                    got.iter()
+                        .zip(&x[c])
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "card {c}: the folded chain did not return its own row"
+                );
+            }
+            report(
+                &format!(
+                    "F2 mesh decomposed: an exchange folded into one op a card (Z0 b), traced, F32 [1, {cols}] ({} KiB of tiles)",
+                    cols * 128 / 1024
+                ),
+                "us",
+                "host",
+                Stats::of(us),
+            );
+            mesh.release(folded).unwrap();
         }
     });
 }

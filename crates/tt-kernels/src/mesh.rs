@@ -99,6 +99,15 @@ struct Captured {
     lists: [Vec<Entry>; 2],
 }
 
+/// Exchanges folded together: each sender's transfers and each card's
+/// entries, in order, and what each card's entries ring.
+#[derive(Default)]
+struct Fold {
+    lists: [Vec<Entry>; 2],
+    entries: [Vec<[u32; 8]>; 2],
+    k_out: [u32; 2],
+}
+
 /// A mesh trace: each card's session trace and the transfers its replay
 /// sends, in order.
 pub struct MeshTrace {
@@ -113,6 +122,8 @@ pub struct Mesh<T: Transport> {
     /// `b` -> `a` (card 0 at each link's `a` end).
     movers: [Mover; 2],
     capture: Option<Captured>,
+    /// Exchanges being folded into one op a card ([`Mesh::fold_begin`]).
+    fold: Option<Fold>,
 }
 
 /// The link direction card `s` sends in.
@@ -194,6 +205,7 @@ impl<T: Transport> Mesh<T> {
             cards,
             movers,
             capture: None,
+            fold: None,
         })
     }
 
@@ -364,6 +376,16 @@ impl<T: Transport> Mesh<T> {
     /// Load each sender's list (once it is idle) and enqueue each card's
     /// ring-and-wait op for `lists` (card `s`'s sends in `lists[s]`).
     fn run_exchange(&mut self, lists: &[Vec<Entry>; 2]) -> Result<()> {
+        if let Some(f) = self.fold.as_mut() {
+            for c in 0..2 {
+                let (k_out, k_in) = (lists[c].len() as u32, lists[1 - c].len() as u32);
+                f.lists[c].extend_from_slice(&lists[c]);
+                let words = self.cards[c].words;
+                f.entries[c].extend(exchange_entries(words, k_out, k_in));
+                f.k_out[c] += k_out;
+            }
+            return Ok(());
+        }
         for (s, list) in lists.iter().enumerate() {
             if !list.is_empty() {
                 self.load(s, list)?;
@@ -400,28 +422,7 @@ impl<T: Transport> Mesh<T> {
     /// take them back off the count.
     fn ring_and_wait(&mut self, c: usize, k_out: u32, k_in: u32) -> Result<()> {
         let card = &mut self.cards[c];
-        let (x, y) = (card.words.x() as u32, card.words.y() as u32);
-        let (bell, arrived) = (
-            tt_isa::dm::credit_word(BELL),
-            tt_isa::dm::credit_word(ARRIVED),
-        );
-        let mut entries = Vec::new();
-        if k_out > 0 {
-            entries.push([tt_isa::dm::op::CREDIT, x, y, bell, k_out, 0, 0, 0]);
-        }
-        if k_in > 0 {
-            entries.push([tt_isa::dm::op::WAIT_CREDIT, arrived, k_in, 0, 0, 0, 0, 0]);
-            entries.push([
-                tt_isa::dm::op::CREDIT,
-                x,
-                y,
-                arrived,
-                k_in.wrapping_neg(),
-                0,
-                0,
-                0,
-            ]);
-        }
+        let entries = exchange_entries(card.words, k_out, k_in);
         if entries.is_empty() {
             return Ok(());
         }
@@ -432,6 +433,51 @@ impl<T: Transport> Mesh<T> {
             }]])
             .map_err(on(c))?;
         card.rung = card.rung.wrapping_add(k_out);
+        Ok(())
+    }
+
+    /// Fold the exchanges until [`Mesh::fold_end`] into one op a card (Z0's
+    /// cheap prototype, `docs/proposals/zero-copy.md`): each exchange's
+    /// transfers and entries are kept, in order, and `fold_end` loads each
+    /// sender's list once and submits one list a card with every exchange's
+    /// entries -- no op and no barrier an exchange. Exchange `i + 1`'s ring
+    /// follows exchange `i`'s wait on each card, so a chain keeps its order;
+    /// only unit 0 waits, so the ops between folded exchanges must not be
+    /// enqueued meanwhile (a probe of the exchange path's floor, not an API).
+    #[doc(hidden)]
+    pub fn fold_begin(&mut self) -> Result<()> {
+        if self.fold.is_some() {
+            return Err(MeshError::Refused("already folding".into()));
+        }
+        self.fold = Some(Fold::default());
+        Ok(())
+    }
+
+    /// See [`Mesh::fold_begin`].
+    #[doc(hidden)]
+    pub fn fold_end(&mut self) -> Result<()> {
+        let f = self
+            .fold
+            .take()
+            .ok_or_else(|| MeshError::Refused("not folding".into()))?;
+        for (s, list) in f.lists.iter().enumerate() {
+            if !list.is_empty() {
+                self.load(s, list)?;
+            }
+        }
+        for c in 0..2 {
+            if f.entries[c].is_empty() {
+                continue;
+            }
+            let card = &mut self.cards[c];
+            card.session
+                .submit_jobs_on_first(vec![vec![Step::List {
+                    what: "mesh exchanges, folded",
+                    entries: f.entries[c].clone(),
+                }]])
+                .map_err(on(c))?;
+            card.rung = card.rung.wrapping_add(f.k_out[c]);
+        }
         Ok(())
     }
 
@@ -672,4 +718,32 @@ impl<T: Transport> Drop for Mesh<T> {
             }
         }
     }
+}
+
+/// A card's entries for one exchange: ring its sender by `k_out`, wait for
+/// `k_in` arrivals and take them back off the count.
+fn exchange_entries(words: NocCoord<Noc0>, k_out: u32, k_in: u32) -> Vec<[u32; 8]> {
+    let (x, y) = (words.x() as u32, words.y() as u32);
+    let (bell, arrived) = (
+        tt_isa::dm::credit_word(BELL),
+        tt_isa::dm::credit_word(ARRIVED),
+    );
+    let mut entries = Vec::new();
+    if k_out > 0 {
+        entries.push([tt_isa::dm::op::CREDIT, x, y, bell, k_out, 0, 0, 0]);
+    }
+    if k_in > 0 {
+        entries.push([tt_isa::dm::op::WAIT_CREDIT, arrived, k_in, 0, 0, 0, 0, 0]);
+        entries.push([
+            tt_isa::dm::op::CREDIT,
+            x,
+            y,
+            arrived,
+            k_in.wrapping_neg(),
+            0,
+            0,
+            0,
+        ]);
+    }
+    entries
 }
