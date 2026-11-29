@@ -636,6 +636,15 @@ the time, so host-timed rows may be noisier (p10-p90 spreads were under 0.01 us)
     whole, so the sender sent a lap and waited out the acknowledgement's round trip (~1.5 us) with nothing to send:
     at 32 KiB x 4 a lap was 128 KiB under one record; at 4 KiB the 8 slots held only 32 KiB (~0.7 us of wire) against
     that round trip, ~2.4 us a lap, the ~0.3 us a page measured.
+  - **Stage 1b and push batches at `dfab01a`** (all passed): `ring_l1_to_l1` with records | data only (the probe): 4 KiB
+    x 32 **18.17 | 21.34 GB/s**, 8 KiB x 16 **30.38 | 35.71**, 16 KiB x 8 **39.44 | 51.29**, 32 KiB x 4 **46.88 |
+    50.33**, 4 KiB x 8 13.30 | 21.31, 8 KiB x 8 24.09 | 35.67: the protocol is fixed at 8 KiB and up (beyond the
+    prediction at 16-32 KiB); at 4 KiB even data alone is 21 GB/s, ~0.19 us a page of loop. Push, a credit a page ->
+    batched: 8 x 16 KiB 13.78 -> **21.28 GB/s** (4 a credit), 32 x 16 KiB 15.15 -> 19.38, 64 x 8 KiB 8.49 -> 15.20
+    (depth 16, 8 a credit), 64 x 4 KiB (depth 32, 16 a credit) 9.49, 16 x 32 KiB 23.09 (1) / 21.85 (2), **2,304 KiB
+    151.96 -> 127.15 us** (predicted 65-75): the producer NC is the bound. Pull: 8 x 16 KiB 7.22 us, GDDR 2,304 KiB
+    178.95 us. **`027f4ab` (fills six pages ahead) made the pull worse** (7.65 us; 2,304 KiB 207.5 us): reverted, a
+    failed-approaches row.
 
 - **What it means:** an exchange of a decode row's half (4-16 KiB) costs 2.5-3.0 us on the E1s, against the 15-us kill
   line and tt-metal's ~5-us all-gather. The doorbell read and the signal's atomic add ~1 us to a hop. The per-byte

@@ -775,3 +775,270 @@ fn ring_l1_to_l1() {
         }
     });
 }
+
+/// The pull's reads alone (`ring::PROBE_DATA_ONLY` = 2: a page's slot is
+/// free once its reads land, nothing is sent): E1's NoC #1 read rate with up
+/// to `ring::READ_TXNS` pages in flight, 64 pages of 16 KiB, from one Tensix
+/// tile's L1 (one 16-KiB read a page) and from GDDR (four 4-KiB reads a page
+/// in four channels, through each channel's NoC #1 port). On the sender's
+/// counter, the first pickup to the last page read.
+#[test]
+#[ignore = "benchmark"]
+fn e1_read_rate() {
+    use tt_isa::eth::mover::ring;
+    two_cards(|s| {
+        let src = tile(s.a, 3, 4);
+        let ga = s.a.dram_grid(&s.wa).unwrap();
+        const PAGES: u32 = 64;
+        let g = RingGeometry {
+            depth: 8,
+            slot_bytes: 16384,
+        };
+        for gddr in [false, true] {
+            let lap: Vec<RingPage> = (0..8u32)
+                .map(|k| RingPage {
+                    fill: Fill::Pieces(if gddr {
+                        (0..4u32)
+                            .map(|i| {
+                                let r = ga
+                                    .channel(((k + i) % 8) as u8)
+                                    .unwrap()
+                                    .range(AT + u64::from(k * 4 + i) * 4096, 4096)
+                                    .unwrap();
+                                (Source::Dram(r), i * 4096, 4096)
+                            })
+                            .collect()
+                    } else {
+                        vec![(Source::Tensix(src, 0x4_0000 + k * 16384), 0, 16384)]
+                    }),
+                    len: 16384,
+                    out: Vec::new(),
+                    signal: Signal::None,
+                })
+                .collect();
+            for pages in [1u32, PAGES] {
+                let mut m = Mover::start_ring(
+                    s.a,
+                    &s.wa,
+                    s.b,
+                    &s.wb,
+                    s.link,
+                    tt_firmware_images::ETH_E1,
+                    g,
+                )
+                .unwrap();
+                m.load_ring(
+                    s.a,
+                    &s.wa,
+                    s.b,
+                    &s.wb,
+                    Dir::AToB,
+                    Doorbell::Ready,
+                    None,
+                    &lap,
+                )
+                .unwrap();
+                let c = s.link.a.coord();
+                s.a.write32(&s.wa, c, ring::PROBE_DATA_ONLY, 2).unwrap();
+                let mut us = Vec::new();
+                let mut done = 0;
+                for _ in 0..RUNS {
+                    for (addr, v) in [
+                        (ring::SPAN_START, 0),
+                        (ring::SPAN_END, 0),
+                        (ring::SPAN_FROM, done + 1),
+                        (ring::SPAN_TO, done + pages),
+                    ] {
+                        s.a.write32(&s.wa, c, addr, v).unwrap();
+                    }
+                    let _ = s.a.read32(&s.wa, c, ring::SPAN_TO).unwrap();
+                    m.ring_ready(s.a, &s.wa, Dir::AToB, done + pages).unwrap();
+                    let t0 = Instant::now();
+                    let end = loop {
+                        let e = s.a.read32(&s.wa, c, ring::SPAN_END).unwrap();
+                        if e != 0 {
+                            break e;
+                        }
+                        assert!(
+                            t0.elapsed() < Duration::from_secs(2),
+                            "the read probe stalled"
+                        );
+                    };
+                    let start = s.a.read32(&s.wa, c, ring::SPAN_START).unwrap();
+                    us.push(f64::from(end.wrapping_sub(start)) / E1_MHZ);
+                    done += pages;
+                }
+                report_rate(
+                    &format!(
+                        "Z1 E1 NoC #1 reads alone, {pages} x 16 KiB from {}, up to {} pages in flight",
+                        if gddr {
+                            "GDDR (4 x 4 KiB a page, 4 channels)"
+                        } else {
+                            "one Tensix L1"
+                        },
+                        ring::READ_TXNS
+                    ),
+                    "E1 counter",
+                    f64::from(pages * 16384),
+                    Stats::of(us),
+                    None,
+                );
+                tt_kernels::link::park_quiesced(s.a, &s.wa, s.link.a).unwrap();
+                tt_kernels::link::park_quiesced(s.b, &s.wb, s.link.b).unwrap();
+            }
+        }
+    });
+}
+
+/// The push's writes alone: `producers` Tensix NCs on card 0 each write 256 x
+/// 16 KiB (`WRITE_L1`, NoC #1) into its own part of one Ethernet tile's TX
+/// slots, all at once, against the same NC writing another Tensix tile's L1;
+/// and with a `CREDIT` of the ring's doorbell after every page (the T7 wait a
+/// credit). Host-timed from the first enqueue to the last list's end (E1 is
+/// parked: nothing reads the slots). Several producers is how the zero-copy
+/// design pushes anyway: each producing unit its own output.
+#[test]
+#[ignore = "benchmark"]
+fn nc_write_rate() {
+    use tt_isa::dm::{op, Mover as DmMover};
+    use tt_isa::eth::mover::ring;
+    use tt_kernels::dm::{DataMover, EthWrites, L1Writes, WriteNoc};
+    two_cards(|s| {
+        tt_kernels::link::park_quiesced(s.a, &s.wa, s.link.a).unwrap();
+        let (ex, ey) = s.link.a.translated().unwrap();
+        let dram = s.a.dram_grid(&s.wa).unwrap();
+        let tiles = [(3u8, 4u8), (4, 4), (5, 4), (6, 4)];
+        let peer = (7u8, 4u8);
+        let mut ncs: Vec<DataMover<tt_isa::noc::Noc0>> = tiles
+            .iter()
+            .map(|&(x, y)| {
+                let t = tile(s.a, x, y);
+                s.a.write_fenced(&s.wa, t, 0x4_0000, &pattern(16384, u32::from(x)))
+                    .unwrap();
+                let mut nc = DataMover::start_on(
+                    s.a,
+                    &s.wa,
+                    t,
+                    &dram,
+                    DmMover::NC,
+                    tt_firmware_images::DM_NC.1,
+                )
+                .unwrap();
+                nc.set_write_noc(s.a, &s.wa, WriteNoc::Noc1).unwrap();
+                nc.set_eth_writes(EthWrites::of(&[s.link.a]).unwrap())
+                    .unwrap();
+                nc.set_l1_writes(L1Writes {
+                    tiles: vec![peer],
+                    window: 0x8_0000..0xA_0000,
+                    ..Default::default()
+                })
+                .unwrap();
+                nc
+            })
+            .collect();
+        let _ = tile(s.a, peer.0, peer.1);
+        const WRITES: u32 = 256;
+        // (what, producers, into E1, credit a page)
+        for (what, producers, eth, credit) in [
+            ("one NC into a Tensix L1 (baseline)", 1usize, false, false),
+            ("one NC into E1's TX slots", 1, true, false),
+            ("one NC into E1's TX slots, a CREDIT a page", 1, true, true),
+            ("two NCs into one E1's TX slots", 2, true, false),
+            ("four NCs into one E1's TX slots", 4, true, false),
+            (
+                "four NCs into one E1's TX slots, a CREDIT a page",
+                4,
+                true,
+                true,
+            ),
+        ] {
+            let gate = tt_isa::dm::credit_word(6);
+            let lists: Vec<Vec<[u32; 8]>> = (0..producers)
+                .map(|p| {
+                    // Held at a start gate the host opens once every list is
+                    // queued: an enqueue writes the list over the BAR (~0.36 ms
+                    // a 480-entry list), longer than the writes timed.
+                    let mut l = vec![[op::WAIT_CREDIT, gate, 0, 0, 0, 0, 0, 0]];
+                    // Each producer its own 32 KiB of the slots, cycled.
+                    let base = ring::TX_SLOTS as u32 + p as u32 * 0x8000;
+                    for k in 0..WRITES {
+                        let to = base + (k % 2) * 16384;
+                        l.push(if eth {
+                            [
+                                op::WRITE_L1,
+                                ex.into(),
+                                ey.into(),
+                                to,
+                                0x4_0000,
+                                16384,
+                                0,
+                                0,
+                            ]
+                        } else {
+                            [
+                                op::WRITE_L1,
+                                peer.0.into(),
+                                peer.1.into(),
+                                0x8_0000 + (k % 2) * 16384,
+                                0x4_0000,
+                                16384,
+                                0,
+                                0,
+                            ]
+                        });
+                        if credit {
+                            l.push([
+                                op::CREDIT,
+                                ex.into(),
+                                ey.into(),
+                                ring::READY as u32,
+                                1,
+                                0,
+                                0,
+                                0,
+                            ]);
+                        }
+                    }
+                    l
+                })
+                .collect();
+            let mut us = Vec::new();
+            for &(x, y) in &tiles {
+                let t = tile(s.a, x, y);
+                s.a.write_fenced(&s.wa, t, u64::from(gate), &[0; 16])
+                    .unwrap();
+            }
+            for run in 0..RUNS as u32 {
+                let mut last = Vec::new();
+                for (nc, l) in ncs.iter_mut().zip(&lists) {
+                    let mut l = l.clone();
+                    l[0][2] = run + 1;
+                    let mut n = 0;
+                    for chunk in l.chunks(480) {
+                        n = nc.enqueue(s.a, &s.wa, chunk).unwrap();
+                    }
+                    last.push(n);
+                }
+                let t0 = Instant::now();
+                for &(x, y) in tiles.iter().take(producers) {
+                    let t = tile(s.a, x, y);
+                    s.a.write32(&s.wa, t, u64::from(gate), run + 1).unwrap();
+                }
+                for (nc, n) in ncs.iter_mut().zip(last) {
+                    nc.wait_for(s.a, &s.wa, n).unwrap();
+                }
+                us.push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+            report_rate(
+                &format!("Z1 push's writes alone: {what}, {producers} x {WRITES} x 16 KiB"),
+                "host",
+                f64::from(WRITES * 16384) * producers as f64,
+                Stats::of(us),
+                None,
+            );
+        }
+        for nc in ncs {
+            nc.stop(s.a, &s.wa).unwrap();
+        }
+    });
+}

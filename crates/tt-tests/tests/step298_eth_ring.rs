@@ -537,3 +537,43 @@ fn a_tensix_producer_pushes_pages_in_batches() {
         nc.stop(a, wa).unwrap();
     });
 }
+
+/// The read probe (`ring::PROBE_DATA_ONLY` = 2, for `silicon_bench_eth_ring::
+/// e1_read_rate`): pulled pages' slots free as their reads land, nothing is
+/// sent, and the receiver sees no record.
+#[test]
+fn the_read_probe_reads_pages_and_sends_nothing() {
+    in_two_chips(|a, wa, b, wb| {
+        let (src, dst, sink) = (tensix(3, 4), tensix(6, 7), tensix(2, 3));
+        let g = RingGeometry {
+            depth: 4,
+            slot_bytes: 4096,
+        };
+        b.write_fenced(wb, dst, u64::from(DST), &vec![0xEE; 12 * 4096])
+            .unwrap();
+        let mut m =
+            Mover::start_ring(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1, g).unwrap();
+        m.load_ring(
+            a,
+            wa,
+            b,
+            wb,
+            Dir::AToB,
+            Doorbell::Ready,
+            None,
+            &tensix_pages(12, 4096, src, dst, sink),
+        )
+        .unwrap();
+        a.write32(wa, link(0).a.coord(), ring::PROBE_DATA_ONLY, 2)
+            .unwrap();
+        m.ring_ready(a, wa, Dir::AToB, 12).unwrap();
+        m.wait_word(a, wa, link(0).a, link(0).a.coord(), ring::TX_SENT, 12)
+            .unwrap();
+        a.tick(200_000);
+        let r = Mover::ring_state(b, wb, link(0).b).unwrap();
+        assert_eq!((r.seen, r.done, r.error), (0, 0, 0));
+        assert!(read(b, wb, dst, u64::from(DST), 12 * 4096)
+            .iter()
+            .all(|&v| v == 0xEE));
+    });
+}

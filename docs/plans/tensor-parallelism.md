@@ -547,10 +547,23 @@ pending).**
   a credit. **Predicted:** a page's push cost ~1 us -> ~0.3-0.4 us at 16 KiB in batches of 4 (~35 GB/s), 2,304 KiB
   152 -> ~65-75 us.
 - [ ] Stage 2', several producer NCs, only if batches fall short.
-- [ ] **Stage 3, pull** (started): fills now run up to six pages ahead of the queue (`ring::READ_TXNS` 4 -> 6, read IDs
-  10-15), so more 16-KiB reads are in flight. The in-flight caps are not the bound (E1's are the maximum). What else
-  holds a pull (1.22 us a 16-KiB page through GDDR against 0.45 E1 to E1) waits on stage 1b's stamp-free numbers:
-  the per-page read issue (~0.3 us apart in the stamped meter) or NoC #1's GDDR reads (one port a channel). (the T7 write-ack before `CREDIT` is
+- [x] **Measured (`dfab01a`): the wire protocol is good** -- E1 to E1 39.4 / 46.9 GB/s at 16 / 32 KiB pages (51.3 /
+  50.3 data only), 30.4 at 8 KiB x 16; 4 KiB pages are loop-bound (21 GB/s even data only). **The open problem is the
+  two ends:** push 21.3 GB/s at best batched (2,304 KiB 127 us), pull 18.2 (2,304 KiB through GDDR 179 us). `Mesh`'s
+  queue-mode exchange (3.1 / 7.7 us) stays the default.
+- [x] ~~Stage 3's first step, fills six pages ahead~~ (`027f4ab`): slower everywhere (pull 7.22 -> 7.65 us, 2,304 KiB
+  179 -> 207.5 us); reverted, failed-approaches row.
+- [ ] **The ends, measured before more change** (built, ttsim-gated; silicon pending):
+  - `silicon_bench_eth_ring::nc_write_rate`: 1, 2 and 4 Tensix NCs writing 256 x 16 KiB each into one E1's TX slots
+    at once, against one NC into a Tensix L1, and with a `CREDIT` a page; lists held at a start gate (an enqueue's BAR
+    writes would be in the time). **Predicted:** one NC into a Tensix L1 ~70-75 GB/s (the log's 74.9), into E1's L1
+    ~45-60; with a credit a page ~20 (the T7 wait ~0.5 us a page); two or four NCs into one E1 up to ~60-70 aggregate
+    (E1's NoC #1 ingress). If one NC into E1 is near 60, push needs batches only (and lists with no per-page wait); if
+    it is near 20-25, several producers (each unit pushing its own output, as the design has it).
+  - `e1_read_rate` (`ring::PROBE_DATA_ONLY` = 2: a pull's reads alone, slots freed as they land; step298
+    `the_read_probe_reads_pages_and_sends_nothing`): 1 and 64 pages of 16 KiB from one Tensix L1 (one read a page)
+    and from GDDR (four 4-KiB reads a page, four channels). **Predicted:** Tensix ~55-70 GB/s (the log's 71 for a
+    128-KiB read), GDDR ~25-35 (NoC #1's one port a channel). Whichever is under ~40 bounds the pull. (the T7 write-ack before `CREDIT` is
   the producer's bound). Stage 3, pull: several pages' NoC #1 reads in flight without waiting between requests.
   Then the ring's per-replay reload, descriptor capacity, and `Mesh` on the ring, which must beat queue mode's 3.1 /
   7.7 us exchange before it becomes the default.

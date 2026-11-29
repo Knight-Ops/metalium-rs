@@ -712,8 +712,8 @@ struct Tx {
     /// whether its end is written.
     span: [u32; 2],
     span_ended: bool,
-    /// `ring::PROBE_DATA_ONLY`.
-    data_only: bool,
+    /// `ring::PROBE_DATA_ONLY`: 1 data only, 2 reads only.
+    probe: u32,
 }
 
 /// The receiver's state: its tables, records seen, pages landed (their data
@@ -754,7 +754,7 @@ fn tx_refresh(t: &mut Tx) {
     t.local_bell = rd(queue::DOORBELL_X) == mover::NO_TILE;
     t.freed = rd(ring::TX_FREED_XY);
     t.freed_addr = rd(ring::TX_FREED_ADDR);
-    t.data_only = rd(ring::PROBE_DATA_ONLY) != 0;
+    t.probe = rd(ring::PROBE_DATA_ONLY);
     let span = [rd(ring::SPAN_FROM), rd(ring::SPAN_TO)];
     if span != t.span {
         t.span = span;
@@ -767,7 +767,7 @@ fn tx_refresh(t: &mut Tx) {
 /// free and whose doorbell has rung (pulled pages' reads under their own IDs,
 /// at most `READ_TXNS` pages ahead of the queue).
 fn tx_fill(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) {
-    let acked = if t.data_only {
+    let acked = if t.probe != 0 {
         t.acked
     } else {
         rd(ring::TX_ACKED)
@@ -913,6 +913,17 @@ fn tx_send(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) -> bool {
         t.batch = n;
         t.bytes = bytes;
         stamp(tracing, event::NOC_IN_DONE, s.wrapping_add(n));
+        if t.probe == 2 {
+            // The read probe: the pages' reads have landed; nothing is sent.
+            t.sent = s.wrapping_add(n);
+            t.acked = t.sent;
+            wr(ring::TX_SENT, t.sent);
+            if !t.span_ended && t.span[1] != 0 && reached(t.sent, t.span[1]) {
+                wr(ring::SPAN_END, cycles());
+                t.span_ended = true;
+            }
+            return true;
+        }
     }
     let rx = slot_of(ring::RX_SLOTS, g, s);
     let chunk = (t.bytes - t.off).min(mover::TT_LINK_CHUNK);
@@ -931,7 +942,7 @@ fn tx_send(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) -> bool {
     let [i, _] = t.page[(s % g.depth) as usize];
     let len = t.page[(last % g.depth) as usize][1];
     stamp(tracing, event::DATA_SENT, s.wrapping_add(n));
-    if t.data_only {
+    if t.probe != 0 {
         // The probe: no record, the slots free at once.
         t.sent = s.wrapping_add(n);
         t.acked = t.sent;
@@ -1116,7 +1127,7 @@ fn ring_main(me: Nic) -> ! {
         bytes: 0,
         span: [0, 0],
         span_ended: true,
-        data_only: false,
+        probe: 0,
     };
     let done = rd(ring::RX_DONE);
     let mut r = Rx {

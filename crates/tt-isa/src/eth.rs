@@ -834,8 +834,11 @@ pub mod mover {
         pub const SPAN_TO: u64 = M + 0x30C;
         pub const SPAN_START: u64 = M + 0x310;
         pub const SPAN_END: u64 = M + 0x314;
-        /// A probe (nonzero): the sender sends data only, no record, its
-        /// slots free at once; `SPAN_TO` then ends at the last data sent.
+        /// A probe: 1, the sender sends data only, no record, its slots
+        /// free at once, `SPAN_TO` ending at the last data sent; 2, it only
+        /// reads (a pull's fills), each page's slot free once its reads have
+        /// landed, `SPAN_TO` ending at the last page read: E1's NoC #1 read
+        /// rate with up to `READ_TXNS` pages in flight.
         /// The wire-and-loop floor beside which records and acks are timed
         /// (`silicon_bench_eth_ring::ring_l1_to_l1`); never with a receiver
         /// that must see the pages.
@@ -859,7 +862,7 @@ pub mod mover {
         pub const WRITE_TXN_BASE: u8 = 2;
         pub const WRITE_TXNS: u32 = 8;
         pub const READ_TXN_BASE: u8 = 10;
-        pub const READ_TXNS: u32 = 6;
+        pub const READ_TXNS: u32 = 4;
         /// The largest slot: a quarter of the slots' room. A slot past one
         /// TT-link command (`TT_LINK_CHUNK`) goes as several, one a loop pass.
         pub const SLOT_MAX: u32 = 0x8000;
