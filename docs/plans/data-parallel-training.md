@@ -471,6 +471,17 @@ thread that lives as long as the mesh, no spawn a call; a panic in either half r
 pair's calls. `step296` 5 of 5 on ttsim, `step291_mesh_gather` 12 of 12, `step293`, `step295`. Predicted (TP): the
 transformer at or under 4.20 ms, MNIST towards ~2.2 ms.
 
+**Measured at `3215cf9`** (owner, clean checkout, cards reset; the kept worker): `step296_dp_ethernet` **5 of 5 on
+silicon**. MNIST **2.26 ms** per 128 images (56,596/s, **~1.14x** one card's 1.29 per 64): rank 0 write 0.162, replay
+1.836 = issue **0.259** + wait 1.577, read 0.013. The transformer **4.25 ms** per 8 (1,883/s, **~1.78x**): write 0.027,
+replay 4.002 = issue 0.073 + wait 3.929 (back near its 4.20 without the per-call spawn). MNIST's remaining host share:
+the issue's 0.259 is the replay start itself; the W9 lane measured it on card 0 at 120 units as 107 us of host issue,
+97% of it the per-unit `CALL` writes, the units starting one after another (the last at about the issue's end), and is
+building the card-side start (lever 1, in progress). Its prediction here: MNIST's issue to ~0.03-0.05 ms and card 1's
+last unit no longer ~0.1 ms behind, **~2.0 ms a step, ~1.3x one card**. MNIST's wait (1.58) is each card's ~1.05 of
+work, the exchange ~0.25 (Z-#3, parked) and the fold ~0.1; the write (0.16 a card, host tilize and staging, now
+overlapped between the cards) is the next host share.
+
 **Levers, in order of size** (none the DP lane's to build; asked of the owners):
 1. **Start a trace's units without a `CALL` a unit** (W9, "The replay's start"; tt-kernels / firmware): one write that
    unit 0 fans out over the NoC. Saves ~0.4 ms a MNIST step here (~0.2 on one card): MNIST ~2.15 ms, **~1.2x**.
