@@ -68,7 +68,7 @@ element and repacks it (~110 us a call, the "native repack" and "resident indexe
   column 0 of its output, so each index column is copied (`COPY_WORDS`, a face's rows a copy) to a tile of its own,
   picked from each source tile, and copied into its output column. No firmware change.
 - [x] burn-tt: `float_gather` along the last dimension with `k` indices a row takes it (`pick_columns_native`).
-  **A burn-tt routing change: needs `cargo xtask conformance`** (not run; listed under "Conformance").
+  **A burn-tt routing change: run through `cargo xtask conformance`** (2026-11-29, ttsim; see "Conformance").
 - [x] Gate `step237_column_picks` (ttsim): bit for bit the host's indexing at 1-70 rows, 10-832 columns, 2-16
   indices a row with repeats, rank 3; a row too wide for one batch stays the staged gather, the same bits; a bad
   index in any column is `DOMAIN` (the negative control); a trace replays indices a top-k found on the card. Watched
@@ -248,7 +248,7 @@ so Inkling's step builds and traces on `Tt` as on `TtBackend`.
 - [x] `xtask/src/gen_burn.rs`: `embedding` joins the `storage` ops (a lookup moves rows; it computes nothing), so
   `TtBackend` runs Burn's default `float_select` on the table as it is stored: a BF16 table's rows as they lie.
   Regenerated (`gen-burn-ops --check`). Closes the roadmap's "A BF16 embedding table's lookup widens the whole table"
-  (2026-11-25). **A burn-tt routing change: needs `cargo xtask conformance`** (listed below).
+  (2026-11-25). **A burn-tt routing change: run through `cargo xtask conformance`** (ttsim, 2026-11-29; the BF16 table only on silicon, see below).
 - [x] Gate `step171_select_rows::a_bf16_embedding_moves_its_rows_without_a_cast` (ttsim; card 1, `1795821646`):
   Burn's `embedding` of a BF16 `[300, 96]` table runs one `select_rows`, no cast, a BF16 result bit for bit the
   host's rows. Watched failing on the old dispatch (`the table was cast`).
@@ -429,7 +429,16 @@ convolution ends in `silu`, `tt_silu` on `Tt` (24 a step, `1795882847`).
   213.6 cycles (216.6 at `c8ec5e5`), 102 gates on card 1
   ([log](../learnings/performance-log.md#bs-read-table-read-in-place-the-merges-04-ms-back-2026-11-28-card-1)).
 
-## Conformance: burn-tt routing changes not yet run through `cargo xtask conformance`
+## Conformance: burn-tt routing changes run through `cargo xtask conformance`
+
+**Run 2026-11-29 on ttsim, the tree with main `c25f94c` merged and B's read table fix (`7963128`):** both lanes match
+their lists, no unexpected failure and no unexpected pass.
+- Default (`--release`, `1795911541`): 3,025 run, 2,973 pass, 52 listed (24 `precision`, 23 `timeout`, 5 F64).
+- `--fusion` (`1795912050`): 3,025 run, 2,970 pass, 55 listed (the same, and 3 `bug`).
+- `expected-failures*.toml` unchanged.
+- Not run: the silicon lanes, the only ones with `tensor_bf16` / `autodiff_bf16`. 4a′'s BF16 table path is reached
+  there and by `step171_select_rows` on card 1, not by the ttsim lanes.
+
 
 | Phase | Change | Burn methods reached |
 |---|---|---|
