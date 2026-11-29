@@ -232,3 +232,124 @@ pub fn train_traced(
 
     Ok(run)
 }
+
+/// Data-parallel training over `devices`, a replica on each (`crate::dp`): at step `s` rank `r`
+/// trains on step `s * n + r`'s batch ([`batch_data`]), the gradients averaged across the ranks in
+/// rank order by `reducer`. Rank 0's losses; each step's time.
+pub fn train_dp<B: AutodiffBackend, R: crate::dp::Reducer<B::InnerBackend>>(
+    weights: &[TensorData],
+    steps: usize,
+    devices: &[B::Device],
+    reducer: &R,
+) -> Run {
+    let n = devices.len();
+    let mut replicas = crate::dp::replicate(load::<B>(weights, &devices[0]), devices);
+    let mut optims: Vec<_> = devices.iter().map(|_| SgdConfig::new().init()).collect();
+    let mut run = Run {
+        losses: Vec::with_capacity(steps),
+        times: Vec::with_capacity(steps),
+    };
+    for step in 0..steps {
+        let t0 = Instant::now();
+        let (next, losses) = crate::dp::step(
+            replicas,
+            &mut optims,
+            LR,
+            reducer,
+            burn_tt::distributed::ReduceOp::Mean,
+            |m, r| {
+                let (x, y) = batch::<B>(step * n + r, &devices[r]);
+                CrossEntropyLossConfig::new()
+                    .init(&devices[r])
+                    .forward(m.forward(x), y)
+            },
+        );
+        replicas = next;
+        run.losses
+            .push(losses[0].clone().into_scalar().elem::<f32>());
+        run.times.push(t0.elapsed());
+    }
+    run
+}
+
+/// [`train_dp`] on the cards as `crate::dp::TracedDp` (two traces a card): step 0 captured, the
+/// steps after it replayed.
+pub fn train_dp_traced(
+    weights: &[TensorData],
+    steps: usize,
+    devices: &[burn_tt::TtDevice],
+    ethernet: bool,
+) -> Result<Run, String> {
+    use crate::trace::primitive_int;
+    use burn::backend::Autodiff;
+    use burn_tt::{InputPayload, TtBackend};
+    type Ad = Autodiff<TtBackend>;
+    let n = devices.len();
+    let mut run = Run {
+        losses: Vec::with_capacity(steps),
+        times: Vec::with_capacity(steps),
+    };
+    if steps == 0 {
+        return Ok(run);
+    }
+    let replicas = crate::dp::replicate(load::<Ad>(weights, &devices[0]), devices);
+    let mut optims: Vec<_> = devices.iter().map(|_| SgdConfig::new().init()).collect();
+    let inputs: Vec<Vec<burn_tt::TtTensor>> = devices
+        .iter()
+        .enumerate()
+        .map(|(r, d)| {
+            let (x, y) = batch::<Ad>(r, d);
+            let (x, y) = (primitive_int(x), primitive_int(y));
+            x.ensure_resident();
+            y.ensure_resident();
+            vec![x, y]
+        })
+        .collect();
+    let t0 = Instant::now();
+    let loss = |m: &TinyTransformer<Ad>, ins: &[burn_tt::TtTensor]| {
+        let x = Tensor::<Ad, 2, Int>::from_inner(Tensor::from_primitive(ins[0].clone()));
+        let y = Tensor::<Ad, 1, Int>::from_inner(Tensor::from_primitive(ins[1].clone()));
+        let device = x.device();
+        CrossEntropyLossConfig::new()
+            .init(&device)
+            .forward(m.forward(x), y)
+    };
+    enum Traced<M> {
+        Two(crate::dp::TracedDp<M>),
+        One(crate::dp::TracedDpMesh<M>),
+    }
+    let (traced, first) = if ethernet {
+        let pair = [devices[0], devices[1]];
+        crate::dp::TracedDpMesh::capture(pair, replicas, &mut optims, LR, &inputs, loss)
+            .map(|(t, l)| (Traced::One(t), l))
+    } else {
+        crate::dp::TracedDp::capture(replicas, &mut optims, LR, &inputs, loss)
+            .map(|(t, l)| (Traced::Two(t), l))
+    }
+    .map_err(|e| format!("capturing the data-parallel transformer step: {e}"))?;
+    run.losses.push(first[0]);
+    run.times.push(t0.elapsed());
+    let mut breakdown = crate::dp::DpBreakdown::default();
+    for step in 1..steps {
+        let batches = (0..n)
+            .map(|r| {
+                let (x, y) = batch_data(step * n + r);
+                vec![
+                    InputPayload::Bits(x.into_iter().map(|v| v as u32).collect()),
+                    InputPayload::Bits(y.into_iter().map(|v| v as u32).collect()),
+                ]
+            })
+            .collect();
+        let t = Instant::now();
+        let timing = match &traced {
+            Traced::Two(t) => t.step(batches),
+            Traced::One(t) => t.step(batches),
+        }
+        .map_err(|e| format!("replaying data-parallel transformer step {step}: {e}"))?;
+        breakdown.add(&timing, t.elapsed());
+        run.losses.push(timing.losses[0]);
+        run.times.push(t.elapsed());
+    }
+    println!("{breakdown}");
+    Ok(run)
+}

@@ -1404,18 +1404,6 @@ where
             bf.rms_norm_as(s, m.id(a)?, m.opt(gamma)?, eps, out)
         })
     }
-    fn add_rms_norm(
-        &mut self,
-        a: BufferId,
-        b: BufferId,
-        gamma: Option<BufferId>,
-        eps: f32,
-    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
-        let [r0, r1] = self.each("add_rms_norm", |bf, s, m| {
-            bf.add_rms_norm(s, m.id(a)?, m.id(b)?, m.opt(gamma)?, eps)
-        })?;
-        Ok([self.rep([r0[0], r1[0]])?, self.rep([r0[1], r1[1]])?])
-    }
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         self.rep_op("argmax", |bf, s, m| bf.argmax_row(s, m.id(a)?))
     }

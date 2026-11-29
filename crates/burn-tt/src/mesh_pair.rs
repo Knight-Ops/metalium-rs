@@ -1,0 +1,875 @@
+//! Two cards joined by their Ethernet, each its own Burn device: data-parallel training's
+//! all-reduce off the host (`docs/plans/data-parallel-training.md`, "Stage 2").
+//!
+//! **What it is.** A [`tt_kernels::mesh::Mesh`] (the tensor-parallel lane's: a session on each
+//! card, a link each way, card-to-card transfers the cards start themselves) owns both cards'
+//! sessions, so both devices are served by one thread ([`crate::attach_together`],
+//! [`crate::Serve::serve_together`]): each [`TtDevice`] is a [`CardEngine`] whose session is its
+//! card of the mesh ([`MeshCard`]). Every burn-tt op runs on its card as on a card alone.
+//!
+//! **What it adds.** [`Ethernet`], a [`crate::distributed::Transport`] whose all-gather is one
+//! [`Mesh::exchange`] a part: each card's tensor copied, as its stored tile slots, into a new
+//! tensor on the other card, device-driven and ordered after each card's earlier ops. Nothing
+//! crosses PCIe and nothing is tilized; the fold that follows is the contract's, so the bits are
+//! the host-staged all-reduce's. [`PairTrace`] captures both cards' work and their exchanges as
+//! one trace a card (`Mesh::begin_trace`), replayed together (`Mesh::replay`).
+//!
+//! **Safety.** The mesh lives on the serving thread and its two engines reach it through a raw
+//! pointer: the thread runs one job at a time, and no reference into the mesh outlives a job.
+
+use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
+
+use burn_backend::{DType, TensorMetadata};
+use tt_device::Transport as Bus;
+use tt_kernels::link::Link;
+use tt_kernels::mesh::{Mesh, MeshTrace};
+use tt_kernels::session::Session;
+
+use crate::error::TtError;
+use crate::server::{
+    self, BufferId, CardEngine, DramBuffers, Engine, GenericTraceRun, InputPayload, OutputKind,
+    OutputPayload, Serve, SessionSlot,
+};
+use crate::{ElementwiseMode, Fidelity, MatmulMode, SrcRoute, TtDevice, TtTensor};
+
+/// One replay of a [`PairTrace`]: each card's run (its inputs written, its outputs read; `replay`
+/// the whole of both cards'), and the replay split in two on the host: `issue`, the senders'
+/// lists reloaded and both cards' traces started (`Mesh::replay`), and `wait`, both cards' work
+/// and both senders waited for (`Mesh::sync`).
+#[derive(Clone, Debug)]
+pub struct PairRun {
+    pub runs: [GenericTraceRun; 2],
+    pub issue: std::time::Duration,
+    pub wait: std::time::Duration,
+}
+
+/// What a job on either card of a pair can ask of the pair. Buffers are the engines' numbers.
+pub trait PairOps {
+    /// Which card of the mesh this engine is: 0 or 1.
+    fn card(&self) -> usize;
+    /// Card 0's buffer `e[0]` and card 1's `e[1]` exchanged: card 0's new buffer (card 1's
+    /// data) and card 1's (card 0's), F32. Outside a capture the senders are settled before it
+    /// returns, so the sent buffers may be freed.
+    fn exchange(&mut self, e: [BufferId; 2]) -> Result<[BufferId; 2], TtError>;
+    /// Card 0's buffers `e[0]` and card 1's `e[1]` exchanged in **one** exchange
+    /// (`Mesh::exchange_many`: one ring-and-wait op a card for all of them): card 0's new
+    /// buffers (card 1's, in order) and card 1's. Settled as [`PairOps::exchange`].
+    fn exchange_many(&mut self, e: [Vec<BufferId>; 2]) -> Result<[Vec<BufferId>; 2], TtError>;
+    /// Open a capture on both cards (`Mesh::begin_trace`).
+    fn begin_trace(&mut self) -> Result<(), TtError>;
+    /// Close it: the pair's trace number.
+    fn end_trace(&mut self) -> Result<u64, TtError>;
+    /// Write each card's inputs, replay both cards' traces with their exchanges, wait for
+    /// both, read each card's outputs back.
+    fn replay(
+        &mut self,
+        trace: u64,
+        inputs: [&[(BufferId, InputPayload)]; 2],
+        outputs: [&[(BufferId, OutputKind)]; 2],
+    ) -> Result<PairRun, TtError>;
+    /// Release a trace.
+    fn release(&mut self, trace: u64);
+}
+
+/// The mesh and its two engines' buffers, on the serving thread.
+struct Pair<T: Bus> {
+    mesh: Mesh<T>,
+    buffers: [*mut Option<DramBuffers>; 2],
+    traces: HashMap<u64, MeshTrace>,
+    next: u64,
+}
+
+/// The two engines' buffers, handed to `Mesh::each_card`'s two threads: each touches only its
+/// own card's.
+#[derive(Clone, Copy)]
+struct Buffers([*mut Option<DramBuffers>; 2]);
+
+// SAFETY: card `c`'s call reaches only `self.0[c]`, and the two calls are the only users while
+// the pair's thread waits for them (`Mesh::each_card`).
+unsafe impl Send for Buffers {}
+unsafe impl Sync for Buffers {}
+
+impl Buffers {
+    /// # Safety
+    ///
+    /// No other reference to card `c`'s buffers may be live.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn card(&self, c: usize) -> Result<&mut DramBuffers, TtError> {
+        unsafe { (*self.0[c]).as_mut() }
+            .ok_or_else(|| TtError::unsupported("a mesh card without resident buffers"))
+    }
+}
+
+/// One card of a pair: what a [`CardEngine`] holds as its session.
+pub struct MeshCard<T: Bus> {
+    pair: *mut Pair<T>,
+    card: usize,
+}
+
+impl<T: Bus> MeshCard<T> {
+    #[allow(clippy::mut_from_ref)]
+    fn pair(&self) -> &mut Pair<T> {
+        // SAFETY: the pair outlives its engines (`serve_pair`), and its one thread runs one
+        // job at a time, so no other reference into it is live.
+        unsafe { &mut *self.pair }
+    }
+}
+
+impl<T: Bus> Deref for MeshCard<T> {
+    type Target = Session<T>;
+    fn deref(&self) -> &Session<T> {
+        self.pair().mesh.card(self.card)
+    }
+}
+
+impl<T: Bus> DerefMut for MeshCard<T> {
+    fn deref_mut(&mut self) -> &mut Session<T> {
+        self.pair().mesh.card(self.card)
+    }
+}
+
+impl<T: Bus + Send> SessionSlot for MeshCard<T> {
+    fn mesh_pair(&mut self) -> Option<&mut dyn PairOps> {
+        Some(self)
+    }
+}
+
+fn mesh_err(e: tt_kernels::mesh::MeshError) -> TtError {
+    TtError::Device(format!("mesh: {e}"))
+}
+
+impl<T: Bus> Pair<T> {
+    #[allow(clippy::mut_from_ref)]
+    fn buffers<'b>(&self, c: usize) -> Result<&'b mut DramBuffers, TtError> {
+        // SAFETY: as `MeshCard::pair`: the engines live as long as the pair serves them.
+        unsafe { (*self.buffers[c]).as_mut() }
+            .ok_or_else(|| TtError::unsupported("a mesh card without resident buffers"))
+    }
+}
+
+impl<T: Bus + Send> PairOps for MeshCard<T> {
+    fn card(&self) -> usize {
+        self.card
+    }
+
+    fn exchange(&mut self, e: [BufferId; 2]) -> Result<[BufferId; 2], TtError> {
+        let pair = self.pair();
+        let (b0, b1) = (pair.buffers(0)?, pair.buffers(1)?);
+        let (t0, t1) = (b0.get(e[0])?, b1.get(e[1])?);
+        let [r0, r1] = pair.mesh.exchange([t0, t1]).map_err(mesh_err)?;
+        // Outside a capture the sources may be freed right after; inside one the trace holds
+        // them. Settled either way: the capture runs the exchange now.
+        pair.mesh.settle().map_err(mesh_err)?;
+        Ok([b0.insert(r0).0, b1.insert(r1).0])
+    }
+
+    fn exchange_many(&mut self, e: [Vec<BufferId>; 2]) -> Result<[Vec<BufferId>; 2], TtError> {
+        let pair = self.pair();
+        let (b0, b1) = (pair.buffers(0)?, pair.buffers(1)?);
+        let t0 = e[0]
+            .iter()
+            .map(|&i| b0.get(i))
+            .collect::<Result<Vec<_>, _>>()?;
+        let t1 = e[1]
+            .iter()
+            .map(|&i| b1.get(i))
+            .collect::<Result<Vec<_>, _>>()?;
+        let [r0, r1] = pair
+            .mesh
+            .exchange_many([&t0[..], &t1[..]])
+            .map_err(mesh_err)?;
+        pair.mesh.settle().map_err(mesh_err)?;
+        Ok([
+            r0.into_iter().map(|t| b0.insert(t).0).collect(),
+            r1.into_iter().map(|t| b1.insert(t).0).collect(),
+        ])
+    }
+
+    fn begin_trace(&mut self) -> Result<(), TtError> {
+        self.pair().mesh.begin_trace().map_err(mesh_err)
+    }
+
+    fn end_trace(&mut self) -> Result<u64, TtError> {
+        let pair = self.pair();
+        let t = pair.mesh.end_trace().map_err(mesh_err)?;
+        pair.next += 1;
+        pair.traces.insert(pair.next, t);
+        Ok(pair.next)
+    }
+
+    fn replay(
+        &mut self,
+        trace: u64,
+        inputs: [&[(BufferId, InputPayload)]; 2],
+        outputs: [&[(BufferId, OutputKind)]; 2],
+    ) -> Result<PairRun, TtError> {
+        use std::time::Instant;
+        let pair = self.pair();
+        let t = pair
+            .traces
+            .get(&trace)
+            .ok_or_else(|| TtError::Device(format!("no pair trace {trace}")))?;
+        pair.mesh.sync().map_err(mesh_err)?;
+        // Each card's inputs written and outputs read on its own thread where the transports
+        // allow it (`Mesh::each_card`): the two cards' host work at once. Each call touches
+        // only its own card's buffers.
+        let buffers = Buffers(pair.buffers);
+        let writes = pair.mesh.each_card(|c, s| {
+            let w = Instant::now();
+            // SAFETY: card `c`'s buffers only, while the pair's thread waits in `each_card`.
+            let b = unsafe { buffers.card(c) }?;
+            b.write_trace_inputs(s, inputs[c])?;
+            Ok::<_, TtError>(w.elapsed())
+        });
+        let [w0, w1] = writes;
+        let write = [w0?, w1?];
+        let t1 = Instant::now();
+        pair.mesh.replay(t).map_err(mesh_err)?;
+        let issue = t1.elapsed();
+        let t2 = Instant::now();
+        pair.mesh.sync().map_err(mesh_err)?;
+        let wait = t2.elapsed();
+        let replay = t1.elapsed();
+        let reads = pair.mesh.each_card(|c, s| {
+            let r = Instant::now();
+            // SAFETY: as above.
+            let b = unsafe { buffers.card(c) }?;
+            let out = b.read_trace_outputs(s, outputs[c])?;
+            Ok::<_, TtError>(GenericTraceRun {
+                outputs: out,
+                write: write[c],
+                replay,
+                read: r.elapsed(),
+            })
+        });
+        let [r0, r1] = reads;
+        let runs = vec![r0?, r1?];
+        let [a, b]: [GenericTraceRun; 2] = runs.try_into().map_err(|_| unreachable!()).unwrap();
+        Ok(PairRun {
+            runs: [a, b],
+            issue,
+            wait,
+        })
+    }
+
+    fn release(&mut self, trace: u64) {
+        let pair = self.pair();
+        if let Some(t) = pair.traces.remove(&trace) {
+            let _ = pair.mesh.release(t);
+        }
+    }
+}
+
+/// How each card of a pair computes: [`CardEngine`]'s fields.
+#[derive(Clone, Copy, Debug)]
+pub struct PairConfig {
+    pub route: SrcRoute,
+    pub fidelity: Fidelity,
+    /// Per-role budget for each run (`tt_kernels::runtime::run`).
+    pub budget: u64,
+    pub matmul: MatmulMode,
+    pub elementwise: ElementwiseMode,
+}
+
+impl Default for PairConfig {
+    /// What a card on its own runs by default (`crate::TtConfig::default`).
+    fn default() -> Self {
+        PairConfig {
+            route: SrcRoute::Tf32FromFp32,
+            fidelity: Fidelity::HiFi4,
+            budget: 400_000,
+            matmul: MatmulMode::Fast,
+            elementwise: ElementwiseMode::Sfpu,
+        }
+    }
+}
+
+/// Serve `serves` (card 0's device, then card 1's; from [`crate::attach_together`]) on two
+/// sessions joined by `links` into a mesh (`Mesh::new`: GDDR enabled on both, card 0 at each
+/// link's `a` end, `e1_image` the `eth_e1` mover), until both devices are detached.
+pub fn serve_pair<T: Bus + Send>(
+    serves: Vec<Serve>,
+    sessions: [Session<T>; 2],
+    links: [Link; 2],
+    e1_image: &[u8],
+    config: PairConfig,
+) -> Result<(), TtError> {
+    if serves.len() != 2 {
+        return Err(TtError::Device(format!(
+            "a mesh pair serves two devices, not {}",
+            serves.len()
+        )));
+    }
+    // E1 issues its NoC requests on NoC #1: on NoC #0 they collide with the base firmware on E0
+    // (the TP lane's H1, confirmed on silicon: 3 stalls in 3 on NoC #0, 40 of 40 clean on #1).
+    let mesh =
+        Mesh::new_on(sessions, links, e1_image, tt_isa::noc::niu::Niu::Noc1).map_err(mesh_err)?;
+    let mut pair = Box::new(Pair {
+        mesh,
+        buffers: [std::ptr::null_mut(); 2],
+        traces: HashMap::new(),
+        next: 0,
+    });
+    let at: *mut Pair<T> = &mut *pair;
+    let mut engines = Vec::with_capacity(2);
+    for card in 0..2 {
+        engines.push(
+            CardEngine {
+                session: MeshCard { pair: at, card },
+                route: config.route,
+                fidelity: config.fidelity,
+                budget: config.budget,
+                buffers: Some(DramBuffers::default()),
+                matmul: config.matmul,
+            }
+            .with_elementwise_mode(config.elementwise)?,
+        );
+    }
+    pair.buffers = [
+        &mut engines[0].buffers as *mut _,
+        &mut engines[1].buffers as *mut _,
+    ];
+    // `TT_PROFILE=<dir>`: the profile mode on both cards (as a card on its own,
+    // `crate::profile`), written to `<dir>/card<N>/` (N the mesh's card) when the pair detaches.
+    let profile_dir = std::env::var_os("TT_PROFILE").map(std::path::PathBuf::from);
+    if profile_dir.is_some() {
+        for e in &mut engines {
+            e.profile_mode(Some(crate::profile::options_from_env()))
+                .map_err(|e| TtError::Device(format!("TT_PROFILE: {e}")))?;
+        }
+    }
+    Serve::serve_together(
+        serves
+            .into_iter()
+            .zip(engines.iter_mut())
+            .map(|(s, e)| (s, e as &mut dyn Engine))
+            .collect(),
+    );
+    if let Some(dir) = profile_dir {
+        for (card, e) in engines.iter_mut().enumerate() {
+            let dir = dir.join(format!("card{card}"));
+            match e.profile_mode(None) {
+                Ok(Some(profile)) => match profile.write(&dir) {
+                    Ok(()) => eprintln!("burn-tt: profile written to {}", dir.display()),
+                    Err(e) => eprintln!("burn-tt: TT_PROFILE: {e}"),
+                },
+                Ok(None) => {}
+                Err(e) => eprintln!("burn-tt: TT_PROFILE: {e}"),
+            }
+        }
+    }
+    // The engines (and their buffers) go before the mesh, which parks its movers.
+    drop(engines);
+    drop(pair);
+    Ok(())
+}
+
+/// Silicon: attach `devices` (cards `devices[0].chip` and `devices[1].chip`) as a mesh pair on
+/// `tiles`, its links discovered. The guards detach both.
+pub fn attach_kmd(
+    devices: [TtDevice; 2],
+    tiles: tt_kernels::session::TileChoice,
+    config: PairConfig,
+) -> Result<Vec<crate::AttachGuard>, TtError> {
+    let cards = devices.map(|d| d.chip);
+    server::attach_together(&devices, move |serves| {
+        use tt_device::tlb::WindowKind;
+        let err = |e: &dyn std::fmt::Display| TtError::Device(e.to_string());
+        let mut sessions = Vec::with_capacity(2);
+        for card in cards {
+            let mut s = Session::open_card(card, tt_firmware_images::ROLES, tiles)
+                .map_err(|e| TtError::Device(format!("card {card}: {e}")))?;
+            s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+                .map_err(|e| err(&e))?;
+            sessions.push(s);
+        }
+        let links = {
+            let [a, b] = &mut sessions[..] else {
+                unreachable!("two sessions")
+            };
+            let (da, db) = (a.device(), b.device());
+            let wa = da.alloc_window(WindowKind::TwoMib).map_err(|e| err(&e))?;
+            let wb = db.alloc_window(WindowKind::TwoMib).map_err(|e| err(&e))?;
+            let ga = da.ethernet_grid(&wa).map_err(|e| err(&e))?;
+            let gb = db.ethernet_grid(&wb).map_err(|e| err(&e))?;
+            // A link's base firmware can be down for a moment (or for good after a fault, until
+            // a card reset): wait up to 10 s for both, as the TP lane's tests do.
+            let started = std::time::Instant::now();
+            loop {
+                let links =
+                    tt_kernels::link::discover(da, &wa, &ga, db, &wb, &gb).map_err(|e| err(&e))?;
+                if links.len() >= 2 {
+                    break links;
+                }
+                if started.elapsed() > std::time::Duration::from_secs(10) {
+                    let up: Vec<(u8, u8)> = links.iter().map(|l| (l.a.x(), l.b.x())).collect();
+                    return Err(TtError::Device(format!(
+                        "only {} of 2 links up between cards {cards:?} after 10 s ({up:?}, as \
+                         (card 0 X, card 1 X)): a link that stays down needs a card reset \
+                         (`tt-smi -r`)",
+                        links.len()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        };
+        let sessions: [Session<tt_kmd::Kmd>; 2] =
+            sessions.try_into().map_err(|_| unreachable!()).unwrap();
+        serve_pair(
+            serves,
+            sessions,
+            [links[0], links[1]],
+            tt_firmware_images::ETH_E1,
+            config,
+        )
+    })
+}
+
+/// The pair `device` is a card of: (its card index, `None` if it is no mesh card).
+fn card_of(device: TtDevice) -> Result<Option<usize>, TtError> {
+    server::try_run(device, |e, _| e.mesh_pair().map(|p| p.card()))
+}
+
+/// `t`'s buffer as a plain matrix it owns: a transposed or row view copied first (by a
+/// multiply by one, which flushes a subnormal as every fold's add does anyway).
+fn plain(t: &TtTensor) -> TtTensor {
+    let d = t.to_dram();
+    if d.transposed || d.buffer.parent.is_some() {
+        use burn_backend::ops::FloatTensorOps;
+        <crate::TtBackend as FloatTensorOps<crate::TtBackend>>::float_mul_scalar(
+            t.clone(),
+            burn_backend::Scalar::Float(1.0),
+        )
+    } else {
+        t.clone()
+    }
+}
+
+/// A tensor on `device` naming the caller's buffer `id` of `like`'s shape and dtype.
+fn adopt(id: BufferId, like: &TtTensor, device: TtDevice) -> TtTensor {
+    let d = like.to_dram();
+    let (rows, cols) = (d.buffer.rows, d.buffer.cols);
+    TtTensor::on_device(
+        crate::tensor::DramRef {
+            buffer: Arc::new(crate::tensor::Buffer {
+                id,
+                device,
+                rows,
+                cols,
+                parent: None,
+                storage: crate::storage::StorageFormat::F32,
+                plain: Default::default(),
+            }),
+            transposed: false,
+            generation: 0,
+        },
+        like.shape(),
+        like.dtype(),
+        device,
+    )
+}
+
+/// Card 0's `parts[0]` and card 1's `parts[1]` exchanged over the pair's Ethernet:
+/// `[on card 0 (card 1's), on card 1 (card 0's)]`, bit for bit.
+pub fn exchange(parts: [&TtTensor; 2]) -> Result<[TtTensor; 2], TtError> {
+    let [mut a, mut b] = exchange_many([
+        std::slice::from_ref(parts[0]),
+        std::slice::from_ref(parts[1]),
+    ])?;
+    Ok([a.remove(0), b.remove(0)])
+}
+
+/// Card 0's tensors `parts[0]` and card 1's `parts[1]` exchanged over the pair's Ethernet in
+/// **one** exchange (one ring-and-wait op a card for all of them, `Mesh::exchange_many`): card
+/// 0's copies of card 1's, in order, and card 1's of card 0's, bit for bit. A step's gradients
+/// bucketed: one exchange's fixed cost, not one a gradient.
+pub fn exchange_many(parts: [&[TtTensor]; 2]) -> Result<[Vec<TtTensor>; 2], TtError> {
+    let devices = [0, 1].map(|c| parts[c].first().map(|t| t.device));
+    let (Some(d0), Some(d1)) = (devices[0], devices[1]) else {
+        return Err(TtError::Device(
+            "an Ethernet exchange sends at least one tensor from each card".into(),
+        ));
+    };
+    let devices = [d0, d1];
+    if card_of(d0)? != Some(0) || card_of(d1)? != Some(1) {
+        return Err(TtError::Device(format!(
+            "an Ethernet exchange needs card 0 then card 1 of one mesh pair: {d0} and {d1}"
+        )));
+    }
+    for (c, ps) in parts.iter().enumerate() {
+        for p in *ps {
+            if p.device != devices[c] {
+                return Err(TtError::Device(format!(
+                    "card {c}'s list holds a tensor on {}",
+                    p.device
+                )));
+            }
+            if p.dtype() != DType::F32 || !p.is_storable() {
+                return Err(TtError::unsupported(format!(
+                    "an Ethernet exchange of {:?}: F32 tensors only for now",
+                    p.dtype()
+                )));
+            }
+        }
+    }
+    let sent: [Vec<TtTensor>; 2] = [0, 1].map(|c| parts[c].iter().map(plain).collect());
+    let callers = [0, 1].map(|c| {
+        sent[c]
+            .iter()
+            .map(|t| t.to_dram().buffer.id)
+            .collect::<Vec<_>>()
+    });
+    let dims = [0, 1].map(|c| {
+        sent[c]
+            .iter()
+            .map(|t| {
+                let d = t.to_dram();
+                [d.buffer.rows, d.buffer.cols]
+            })
+            .collect::<Vec<_>>()
+    });
+    let [c0, c1] = callers;
+    let [dims0, dims1] = dims;
+    // Card 1's numbers for its parts: the job also runs after every op queued on card 1 before
+    // it, so the exchange, queued next on card 0's queue, follows them on the thread.
+    let e1 = server::try_run(devices[1], move |_, ids| {
+        c1.iter()
+            .map(|&c| ids.get(c))
+            .collect::<Result<Vec<_>, _>>()
+    })??;
+    let recv_dims0 = dims1.clone();
+    let (ids0, made1) = server::try_run(devices[0], move |e, ids| {
+        let pair = e
+            .mesh_pair()
+            .ok_or_else(|| TtError::Device("not a mesh card".into()))?;
+        let e0 = c0
+            .iter()
+            .map(|&c| ids.get(c))
+            .collect::<Result<Vec<_>, _>>()?;
+        let [r0, r1] = pair.exchange_many([e0, e1])?;
+        let ids0: Vec<BufferId> = r0
+            .into_iter()
+            .zip(&recv_dims0)
+            .map(|(r, &d)| {
+                let id = server::name_buffer(d);
+                ids.bind(id, r);
+                id
+            })
+            .collect();
+        Ok::<_, TtError>((ids0, r1))
+    })??;
+    let ids1 = server::try_run(devices[1], move |_, ids| {
+        made1
+            .into_iter()
+            .zip(&dims0)
+            .map(|(r, &d)| {
+                let id = server::name_buffer(d);
+                ids.bind(id, r);
+                id
+            })
+            .collect::<Vec<_>>()
+    })?;
+    Ok([
+        ids0.into_iter()
+            .zip(&sent[1])
+            .map(|(id, like)| adopt(id, like, devices[0]))
+            .collect(),
+        ids1.into_iter()
+            .zip(&sent[0])
+            .map(|(id, like)| adopt(id, like, devices[1]))
+            .collect(),
+    ])
+}
+
+/// The all-gather over a pair's Ethernet ([`exchange`]): two parts, card 0's and card 1's (in
+/// either order); every part on both cards as its stored tiles, no host copy.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ethernet;
+
+impl crate::distributed::Transport for Ethernet {
+    fn name(&self) -> &'static str {
+        "Ethernet"
+    }
+
+    fn all_gather(&self, parts: &[TtTensor]) -> Result<Vec<Vec<TtTensor>>, TtError> {
+        let [a, b] = parts else {
+            return Err(TtError::unsupported(format!(
+                "the Ethernet all-gather joins two cards, not {}",
+                parts.len()
+            )));
+        };
+        // Rank order is the caller's; the exchange is card 0's then card 1's.
+        let swapped = card_of(a.device)? == Some(1);
+        let (p0, p1) = if swapped { (b, a) } else { (a, b) };
+        let [on0, on1] = exchange([p0, p1])?;
+        // out[d][r]: rank r's part on rank d's card.
+        Ok(if swapped {
+            // rank 0 is card 1.
+            vec![vec![a.clone(), on1], vec![on0, b.clone()]]
+        } else {
+            vec![vec![a.clone(), on0], vec![on1, b.clone()]]
+        })
+    }
+
+    /// Every group's two parts in **one** exchange (`Mesh::exchange_many`).
+    fn all_gather_many(
+        &self,
+        groups: &[Vec<TtTensor>],
+    ) -> Result<Vec<Vec<Vec<TtTensor>>>, TtError> {
+        let Some(first) = groups.first() else {
+            return Ok(Vec::new());
+        };
+        if groups.iter().any(|g| g.len() != 2) {
+            return Err(TtError::unsupported(
+                "the Ethernet all-gather joins two cards: two parts a group",
+            ));
+        }
+        // Each group in the first group's rank order (every group's ranks on the same cards).
+        let swapped = card_of(first[0].device)? == Some(1);
+        let (r0, r1) = if swapped { (1, 0) } else { (0, 1) };
+        if groups
+            .iter()
+            .any(|g| g[0].device != first[0].device || g[1].device != first[1].device)
+        {
+            return Err(TtError::Device(
+                "a bucketed all-gather's groups share their cards, rank for rank".into(),
+            ));
+        }
+        let on_card0: Vec<TtTensor> = groups.iter().map(|g| g[r0].clone()).collect();
+        let on_card1: Vec<TtTensor> = groups.iter().map(|g| g[r1].clone()).collect();
+        let [got0, got1] = exchange_many([&on_card0, &on_card1])?;
+        Ok(groups
+            .iter()
+            .zip(got0.into_iter().zip(got1))
+            .map(|(g, (on0, on1))| {
+                if swapped {
+                    vec![vec![g[0].clone(), on1], vec![on0, g[1].clone()]]
+                } else {
+                    vec![vec![g[0].clone(), on0], vec![on1, g[1].clone()]]
+                }
+            })
+            .collect())
+    }
+}
+
+/// A trace of both cards' work and the exchanges between them, replayed together: one trace a
+/// card, no host step between the cards' halves.
+pub struct PairTrace {
+    devices: [TtDevice; 2],
+    id: u64,
+    inputs: [Vec<BufferId>; 2],
+    outputs: [Vec<(BufferId, OutputKind)>; 2],
+    _held: Vec<TtTensor>,
+}
+
+/// Each tensor's engine buffer number on its own card, in order.
+fn engine_ids(device: TtDevice, ts: &[TtTensor]) -> Result<Vec<BufferId>, TtError> {
+    let callers: Vec<BufferId> = ts.iter().map(|t| t.to_dram().buffer.id).collect();
+    server::try_run(device, move |_, ids| {
+        callers
+            .iter()
+            .map(|&c| ids.get(c))
+            .collect::<Result<Vec<_>, _>>()
+    })?
+}
+
+impl PairTrace {
+    /// Capture `f` on the pair `devices` (card 0's, card 1's): `inputs[c]` are card `c`'s trace
+    /// inputs (each owning its buffer: every replay writes it), and `f` returns each card's
+    /// outputs and `(new, state)` pairs to write in place (a training step's parameters, either
+    /// card's), as `crate::TracedInference::capture_training`. The capture runs `f` once: each
+    /// card's outputs are returned, read back.
+    #[allow(clippy::type_complexity)]
+    pub fn capture(
+        devices: [TtDevice; 2],
+        inputs: [&[TtTensor]; 2],
+        f: impl FnOnce() -> ([Vec<TtTensor>; 2], Vec<(TtTensor, TtTensor)>),
+    ) -> Result<(Self, [Vec<OutputPayload>; 2]), TtError> {
+        if card_of(devices[0])? != Some(0) || card_of(devices[1])? != Some(1) {
+            return Err(TtError::Device(format!(
+                "a pair trace needs card 0 then card 1 of one mesh pair: {} and {}",
+                devices[0], devices[1]
+            )));
+        }
+        for (c, ins) in inputs.iter().enumerate() {
+            for t in *ins {
+                if t.device != devices[c] || !t.is_storable() {
+                    return Err(TtError::Device(
+                        "a pair trace's inputs are storable tensors on their own card".into(),
+                    ));
+                }
+                let d = t.to_dram();
+                if d.transposed || d.buffer.parent.is_some() {
+                    return Err(TtError::Device(
+                        "a trace input must own its buffer: not a transposed or row view".into(),
+                    ));
+                }
+                server::written_in_place(d.buffer.id);
+            }
+        }
+        let in_ids = [
+            engine_ids(devices[0], inputs[0])?,
+            engine_ids(devices[1], inputs[1])?,
+        ];
+        // Card 1's queue drained onto the thread, then the capture opened on both cards.
+        server::try_run(devices[1], |_, _| ())?;
+        server::try_run(devices[0], |e, _| {
+            e.mesh_pair()
+                .ok_or_else(|| TtError::Device("not a mesh card".into()))?
+                .begin_trace()
+        })??;
+        // A training step's capture (as `TracedTrainingStep`'s): nothing derived from a
+        // parameter is kept, since the replays write the parameters.
+        let mut guards = devices.map(|d| crate::trace::Capturing::new(d, true));
+        for g in &mut guards {
+            g.open = false;
+        }
+        let end = |devices: [TtDevice; 2]| -> Result<u64, TtError> {
+            server::try_run(devices[1], |_, _| ())?;
+            server::try_run(devices[0], |e, _| {
+                e.mesh_pair()
+                    .ok_or_else(|| TtError::Device("not a mesh card".into()))?
+                    .end_trace()
+            })?
+        };
+        // If `f` panics (an op or an exchange failed inside the capture), the capture is ended
+        // and released on the way out, so neither card is left capturing: a later read (the
+        // profile mode's at detach, any download) is refused while a session captures.
+        struct Unwind([TtDevice; 2]);
+        impl Drop for Unwind {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let devices = self.0;
+                    let _ = server::try_run(devices[1], |_, _| ());
+                    let _ = server::try_run(devices[0], |e, _| {
+                        if let Some(p) = e.mesh_pair() {
+                            if let Ok(t) = p.end_trace() {
+                                p.release(t);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        let unwind = Unwind(devices);
+        let (outs, updates) = f();
+        drop(unwind);
+        let mut held = Vec::new();
+        for (new, state) in updates {
+            if new.device != state.device {
+                let _ = end(devices);
+                return Err(TtError::Device(
+                    "a state update must stay on its card".into(),
+                ));
+            }
+            let (n, s) = (new.to_dram(), state.to_dram());
+            if n.transposed || s.transposed || s.buffer.parent.is_some() {
+                let _ = end(devices);
+                return Err(TtError::Device(
+                    "state must own its buffer, and neither side be a transposed view".into(),
+                ));
+            }
+            if n.buffer.id == s.buffer.id {
+                server::written_in_place(s.buffer.id);
+            } else {
+                server::copy_into(state.device, n.buffer.id, s.buffer.id)?;
+            }
+            held.push(new);
+            held.push(state);
+        }
+        for (c, os) in outs.iter().enumerate() {
+            for o in os {
+                let d = o.dram().ok_or_else(|| {
+                    TtError::Device("a trace output must be computed on the device".into())
+                })?;
+                if o.device != devices[c] || d.transposed {
+                    let _ = end(devices);
+                    return Err(TtError::Device(
+                        "a pair trace's outputs are plain tensors on their own card".into(),
+                    ));
+                }
+            }
+        }
+        let id = end(devices)?;
+        drop(guards);
+        let mut out_ids: [Vec<(BufferId, OutputKind)>; 2] = Default::default();
+        let mut first: [Vec<OutputPayload>; 2] = Default::default();
+        for c in 0..2 {
+            let ids = engine_ids(devices[c], &outs[c])?;
+            out_ids[c] = ids
+                .into_iter()
+                .zip(&outs[c])
+                .map(|(i, o)| {
+                    let kind = if o.is_stored_f32() {
+                        OutputKind::F32
+                    } else {
+                        OutputKind::Bits
+                    };
+                    (i, kind)
+                })
+                .collect();
+            let wanted = out_ids[c].clone();
+            first[c] = server::try_run(devices[c], move |e, _| {
+                wanted
+                    .iter()
+                    .map(|&(b, kind)| match kind {
+                        OutputKind::F32 => e.download(b).map(OutputPayload::F32),
+                        OutputKind::Bits => e.download_bits(b).map(OutputPayload::Bits),
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })??;
+        }
+        held.extend(inputs.iter().flat_map(|i| i.iter().cloned()));
+        held.extend(outs.into_iter().flatten());
+        Ok((
+            PairTrace {
+                devices,
+                id,
+                inputs: in_ids,
+                outputs: out_ids,
+                _held: held,
+            },
+            first,
+        ))
+    }
+
+    /// Replay with card `c`'s inputs written from `inputs[c]` (one payload a trace input, in
+    /// order): each card's outputs, and where its time went.
+    pub fn run(&self, inputs: [Vec<InputPayload>; 2]) -> Result<PairRun, TtError> {
+        for (c, (given, wanted)) in inputs.iter().zip(&self.inputs).enumerate() {
+            if given.len() != wanted.len() {
+                return Err(TtError::Device(format!(
+                    "card {c}: {} inputs for a trace of {}",
+                    given.len(),
+                    wanted.len()
+                )));
+            }
+        }
+        let [i0, i1] = inputs;
+        let ins: [Vec<(BufferId, InputPayload)>; 2] = [
+            self.inputs[0].iter().copied().zip(i0).collect(),
+            self.inputs[1].iter().copied().zip(i1).collect(),
+        ];
+        let outs = self.outputs.clone();
+        let id = self.id;
+        server::try_run(self.devices[1], |_, _| ())?;
+        server::try_run(self.devices[0], move |e, _| {
+            e.mesh_pair()
+                .ok_or_else(|| TtError::Device("not a mesh card".into()))?
+                .replay(id, [&ins[0], &ins[1]], [&outs[0], &outs[1]])
+        })?
+    }
+}
+
+impl Drop for PairTrace {
+    fn drop(&mut self) {
+        let id = self.id;
+        server::run_if_attached(self.devices[0], move |e, _| {
+            if let Some(p) = e.mesh_pair() {
+                p.release(id);
+            }
+        });
+    }
+}

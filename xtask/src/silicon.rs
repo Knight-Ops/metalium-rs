@@ -113,6 +113,28 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Opts, String> {
 /// Gates that need longer than the default limit, by `binary::test`, with the least time each
 /// is given unless `--timeout-secs` says otherwise: about 1.7x its last measured run.
 const LONG: &[(&str, u64)] = &[
+    // Data-parallel training on cards 0 and 1 (docs/plans/data-parallel-training.md): not yet run;
+    // generous until measured, so a slow first run is not killed holding both cards.
+    (
+        "step294_dp_mnist::the_mlp_trains_data_parallel_on_two_cards",
+        600,
+    ),
+    (
+        "step294_dp_mnist::the_traced_data_parallel_run_is_the_eager_one",
+        600,
+    ),
+    (
+        "step294_dp_mnist::the_transformer_trains_data_parallel_traced_as_eager",
+        600,
+    ),
+    (
+        "step294_dp_mnist::training_over_ethernet_is_the_host_staged_run",
+        600,
+    ),
+    (
+        "step294_dp_mnist::resident_batches_train_as_the_written_ones",
+        600,
+    ),
     // 2,138 s on card 0, 1,472 of it burn-flex's 8,192-position reference (`1792941361`).
     (
         "step188_smollm2_1_7b::the_native_context_agrees_with_flex",
@@ -127,16 +149,21 @@ const LONG: &[(&str, u64)] = &[
     // 116-135 s on card 0 (`1793030672`, `1793123716`): about the default, so it timed out at
     // 120.16 s in a run that otherwise passed (`1793216912`).
     ("step188_smollm2_1_7b::device_agrees_with_flex", 240),
-    // The performance contract's model gate: 357 s on card 0 for all eight prompts
-    // (`1794287910`), 287 s for the smoke run's two (`1794287596`), burn-flex's F32 run and three
-    // traced 1.7B builds each.
+    // 120.01 s passing on card 0 (a tp-mesh checkout, 2026-11-29) and a timeout at 120.41 s in a
+    // smoke run that otherwise passed (`1795979110`, `w9-replay-start` `62970fd`): at the default.
+    ("step168_smollm2_mixed_precision::f16_weights", 240),
+    // The performance contract's model gate: burn-flex's F32 run and six traced 1.7B builds (three
+    // until F32 activations, the untied head and the F32 KV cache were added). The smoke run's two
+    // prompts: 678 s on card 0 (`1795961753`; it timed out at the old 500 s, `1795961127`). All
+    // eight prompts: 357 s with three builds (`1794287910`), not re-measured with six; its limit
+    // scales the smoke run's by the same ratio.
     (
         "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_under_each_contract",
-        660,
+        1400,
     ),
     (
         "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke",
-        500,
+        1150,
     ),
     // Tensor parallelism's model gate (cards 0 and 1): two 1.7B loads and traced builds, one a
     // card and one over both, the control's third, and burn-flex's teacher-forced F32 run. Not
@@ -454,6 +481,16 @@ pub const SMOKE: &[&str] = &[
     // routine run is this one.
     "step12_mnist::compare_all_four_execution_modes",
     "step12_mnist::the_mlp_trains_sharded_over_two_chips",
+    // Data-parallel training (docs/plans/data-parallel-training.md): the all-reduce across cards 0
+    // and 1, the MNIST MLP and the small transformer trained on both, each a replica, eager and
+    // traced (two cards, as the mesh gates).
+    "step293_dp_all_reduce::",
+    "step294_dp_mnist::",
+    "step295_dp_traced::",
+    // ... and over the cards' Ethernet, one trace a card (`burn_tt::mesh_pair`).
+    "step296_dp_ethernet::",
+    // A batch selected on the card from a resident dataset (`burn_tt::resident`).
+    "step300_resident_batch::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",
     "step174_trace_footprint::",

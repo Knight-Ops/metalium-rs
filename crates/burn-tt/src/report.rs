@@ -187,6 +187,15 @@ fn current() -> Option<&'static str> {
     STACK.with(|s| s.borrow().last().map(|f| f.op))
 }
 
+/// The op running on this thread when it is the only one: not an op composed inside another
+/// (`rope`'s own adds).
+pub(crate) fn outermost() -> Option<&'static str> {
+    STACK.with(|s| match s.borrow().as_slice() {
+        [f] => Some(f.op),
+        _ => None,
+    })
+}
+
 /// Charges what happens on this thread to `op` until dropped.
 #[must_use]
 pub struct OpGuard {

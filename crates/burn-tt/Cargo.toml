@@ -33,3 +33,13 @@ fusion = ["dep:burn-std", "dep:burn-ir", "dep:burn-fusion", "dep:serde"]
 # default: the stamping code is not in the images, so a run pays nothing for it, and `TT_PROFILE`
 # is refused by name.
 profile = ["tt-firmware-images/profile"]
+# Burn's `DistributedBackend` (`burn_tt::distributed`): off by default. Burn's autodiff `distributed`
+# feature requires every autodiff backend in the build to implement it, which burn-flex does not.
+distributed = [
+    "std",
+    "burn-backend/distributed",
+    "burn-backend/cubecl",
+    "burn-autodiff/distributed",
+    "burn-tensor/distributed",
+    "burn-fusion?/distributed",
+]

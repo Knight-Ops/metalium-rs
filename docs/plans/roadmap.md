@@ -245,7 +245,7 @@ The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -
   - grouped and 3-D convolutions;
   - pooling with `C % 32 != 0`.
 - [ ] **A BF16 training contract** (BF16 compute, FP32 master) with a loss-curve bound against F32 (ADR 0006).
-- [ ] **LoRA adapters** on the generic Llama loader. A gate fine-tunes SmolLM2-1.7B or Qwen3-0.6B, timed beside tt-train on the same card.
+- [ ] **LoRA adapters** on the generic Llama loader. A gate fine-tunes SmolLM2-1.7B or Qwen3-0.6B, timed beside tt-train on the same card. Data-parallel fine-tuning over two cards builds on it ([data-parallel-training.md](data-parallel-training.md) Phase 5: the adapters' 18-25 MB a step host-staged).
 - [ ] **B15 leftovers:** a real `Learner` run (stateful optimizer record); one `burn-onnx` model (deferred).
 - [ ] **Mixed-precision leftovers:** BFP under autodiff; half formats against a per-matmul reference.
 
@@ -253,7 +253,7 @@ The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -
 - [x] **Decide the shipped read mode:** safe, or `fast-reads` + `encoded-guard`, measured on the parity workload. **Safe stays** (2026-11-27, D2 ABBA on the 1.7B at batch 1 and 32 and Qwen3.5-4B: `fast-reads` at most -1.4%, the 1.7B's batch-1 step +0.3%; [log](../learnings/performance-log.md#d2-the-shipped-read-mode-safe-against-fast-reads-against-the-guard-2026-11-27-card-0)). **`fast-reads` deleted 2026-11-28** (owner), with `encoded-guard`, `dm::encoded` and the fast-mode P4 (sealed static read records) and P5 (`fast-writes`); the safe image byte-identical before and after ([failed-approaches](../learnings/failed-approaches.md)).
 - [ ] **Reclaim B's mailbox bytes the encoded reads left** (`dm::RESERVED_ENDPOINTS`, 512 bytes, and the word at `MAILBOX_BASE + 0xF0`): kept as holes on deletion so no fixed region moved.
 - [ ] **When W2/W3 need B code past its room:** load cold op families as validated L1 code through T1's `.ttinsn` path, not another diet.
-- [ ] **The replay's start** (~170 us: catch-up and `CALL` are two enqueues). Re-measure; a firmware change if it stands.
+- [x] **The replay's start** (2026-11-29, [replay-start.md](replay-start.md)): metered (card 0, `1795976190`): 0.89 us a unit-start, 107 us at 120 units, 97% `CALL` stores; the sync after it 2.8 us a unit, five uncached reads a drained queue. **The sync's read landed** (one read a drained queue): MNIST training 1.31-1.34 -> 1.14-1.15 ms (-13%), DP MNIST 2.26 -> 1.74-1.80 ms, the 1.7B batch-1 decode 7.81-7.82 -> 7.54-7.58 ms (-3.2%). **The card's go killed** (issue 100 -> 10 us, but flat on one card and +15% / +26% on the DP pair; failed-approaches). Left: catch-ups in the start (Phase 1), no consumer while burn-tt syncs before every replay.
 - [ ] **Host restore residue:** 2.2 / 5.5 ms a generation (~55 us a unit restore).
 - [ ] **F16, the per-op control cost:** ~4.1 against tt-metal's 1.29 us traced.
 - [ ] **F6:** `SFPLOADMACRO` replay for exp/recip.
@@ -278,7 +278,20 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 - [ ] **Tensor placement:** one card, replicated, split (T4).
 - [ ] **Per-card submission;** cross-card send/wait entries in trace streams.
 - [ ] **Tensor parallelism** for models past one card (`N`-split products and all-gather; [tensor-parallelism.md](tensor-parallelism.md) T4-T5): the 1.7B's decode first, then Inkling 2 Mini by experts. Qwen3.8-27B is local, out of scope for now.
-- [ ] **Data-parallel training,** B14 `DistributedBackend`: a host all-reduce (the oracle), then the Ethernet ring.
+- [ ] **Data-parallel training,** B14 `DistributedBackend`: a host all-reduce (the oracle), then the Ethernet ring. Plan, contract, predictions and gates: [data-parallel-training.md](data-parallel-training.md).
+  - [x] The fixed-order all-reduce (`burn_tt::distributed`, host-staged behind a `Transport` seam; the fold on the cards) and `DistributedBackend for TtBackend` (feature `distributed`, composing with `Fusion<TtBackend>`), 2026-11-29: `burn-tt/tests/distributed.rs`, `step293_dp_all_reduce` (ttsim `bh_x2`/`bh_x4`) pass.
+  - [x] `tt-mnist --data-parallel 0,1` (MLP and transformer; traced by default as two traces a card, `--eager`), `tt_mnist::dp` with the burn-flex DP oracle; `step295_dp_traced` (ttsim: traced equals eager bit for bit) passes.
+  - [x] On cards 0 and 1 (owner, 2026-11-29): `step293_dp_all_reduce` 3/3 (`1795961031`) and `step295_dp_traced` 1/1 (`1795961046`) pass. `step294_dp_mnist`'s first test failed (`1795961060`) on the gate's report check, the all-reduce's uploads charged "(outside an op)"; fixed (`dp_all_reduce` is a hand-written op) with an off-card check.
+  - [x] `step294_dp_mnist` 3/3 on cards 0 and 1 (`1795962490`); `tt-mnist`: MNIST 3.97 ms per 128 images (0.68x one card's throughput, predicted 1.1x: K3, metering next), the transformer 4.77 per 8 sequences (1.58x).
+  - [x] **MNIST's 2.6 ms over one card's step metered** (K3 fired): the gradients move at ~2.8 GB/s down and ~4.3 up a card with both cards at once, against 5.5-8 alone (the host is contended).
+  - [x] The Ethernet transport on the TP lane's `tt_kernels::mesh` (`burn_tt::mesh_pair`: gradients exchanged as their tiles, the fold on each card; `PairTrace`, one trace a card; `tt-mnist --data-parallel 0,1 --ethernet`), 2026-11-29: `step296_dp_ethernet` passes on ttsim `bh_x2` (bit for bit the host fold and the host-staged run). Predicted MNIST ~1.35-1.5x one card, the transformer ~1.7x (~1.95x with one exchange a step: bucketed over `Mesh::exchange_many` since 2026-11-29, E1 on NoC #1). Silicon after the TP lane moves E1 to NoC #1 (E1 on NoC #0 beside E0's base firmware: the leading hypothesis for the E1 hangs and lost credits).
+  - [x] On cards 0 and 1 (owner, 2026-11-29, E1 on NoC #1): `step296` 4/4 (`1795967663`), `step294`'s Ethernet test passes (`1795967676`). MNIST 2.92 ms per 128 images over Ethernet (0.93x one card; host-staged 0.80x), the transformer 4.45 per 8 (1.70x).
+  - [x] **The Ethernet step's miss metered** (owner, `c60e0eb`): MNIST 2.83 ms a step = a replay's issue 0.76 ms (both senders' lists reloaded over the BAR every replay, traces started card after card) + wait 1.60 (work, exchange, card 1's later start; the TP lane's ~0.5 us a KiB on the Tensix side of a traced exchange). Next, the TP lane's: lists resident in E1 (predicted MNIST ~2.1 ms, ~1.3x one card) and the Tensix-side cost. Z-#5 (parameters in place) killed: 1.7% of MNIST's step.
+  - [x] After the TP list fix (owner, `f4aa420`): MNIST 2.58 ms per 128 images (**1.00x** one card), the transformer 4.20 per 8 (**1.79x**, its prediction). MNIST's remaining host share is its traces' unit starts (2 x 120 `CALL`s a step at ~1.8 us, W9's "replay's start") and the cards issued in turn; levers: one write to start a trace's units (W9; MNIST ~1.2x), both cards issued concurrently (TP; with it ~1.5x).
+  - [x] Both cards issued at once (`2fa2a06`, `c5ba8ec`): MNIST 2.44 ms (~1.06x one card), the transformer 4.41 (worse than 4.20: a thread spawned per `Mesh::each_card` call). Next: a persistent card-1 thread in `Mesh` (TP), the replay-start fan-out (W9 lane).
+  - [x] Card 1 on a kept worker (`98f9547`, `3215cf9`): `step296` 5/5 on silicon; MNIST 2.26 ms per 128 images (~1.14x one card), the transformer 4.25 per 8 (~1.78x). Next: W9's card-side replay start (in progress; MNIST ~2.0 ms, ~1.3x predicted).
+  - [x] **W9's sync fix** merged (`26b7ee3`); at `05835e6`: `step296` 7/7 and `step294`'s Ethernet test on silicon; MNIST 1.82 ms per 128 images (**~1.23x** one card's 1.12), the transformer 4.25 per 8 (**~1.76x** one card's 3.73). Status and next steps: the plan's "Status for the owner".
+  - [x] **The batch from a resident dataset** (`burn_tt::resident`, general; `tt-mnist --resident-data`, opt-in), 2026-11-29: `step300` 3/3, `step294`'s resident test on silicon; one card 1.10 -> 1.05 ms, data-parallel over Ethernet 1.77-1.82 -> 1.62 ms (~1.29x one card).
 - [ ] **Pipelining** over card-to-card `to_device`; micro-batching later.
 - [ ] **9.11:** a device-resident mesh with chips concurrent, and `copy_into` on the mesh.
 - [ ] **Mesh training traces** (mesh inference traces work, step147).
@@ -335,6 +348,18 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   in one NC entry built (the multicast +50%, products +0-1%); rows off the gap and W2's (2) bounded out; the `A`
   senders' gathers bind (+9% / +17% without them). `[7,8,7]` multicast 80.7 / 86.1 TFLOPS, the best HiFi2 H1.
 - [ ] **G2, epilogues bounded a model family, a shared body and an epilogue tail** (H10's revisit; W8).
+  - [x] G2.0 so far (2026-11-29, card 0, performance contract; [log](../learnings/performance-log.md#g20-small-op-families-bounded-by-the-free-op-probe-2026-11-29-card-0)):
+    the generic free-op probe (`TT_PROBE_FREE_OPS`) bounds `tt_silu_mul` over 3% at batch 32 (0.71 ms) and Qwen3.5-4B's
+    element-wise families at 5.07 ms (-14.5%, residency off). `float_add` alone stays under 3% at batch 32;
+    `TT_ADD_RMS_NORM` deleted.
+  - [x] Qwen's split: adds −3.2%, subs −2.6%, `silu_mul` −2.9% (each at the line; 3.01 of the 3.24 ms together).
+  - [x] Prefill `norm_tail` (the norm's `DIV` + gamma `MUL` freed): −2.02 ms (−7.8%) at 128 tokens, −2.31 (−5.3%)
+    at 256; a two-op build keeps ~half.
+  - [x] Inkling 2 Mini: its element-wise labels together −18.84 ms (−22.1%), `float_tanh` alone −2.3%.
+  - [ ] The planned-residency
+    zero-length entry with freed ops (G1.2).
+  - [ ] G2.1: `tile_op::chain` and a burn-fusion DAG fuser, `silu_mul` first, then Inkling's chains and prefill's
+    norm tail, each with its built gain predicted first.
 
 ## Models: what is left beyond W5
 

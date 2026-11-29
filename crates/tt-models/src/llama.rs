@@ -265,34 +265,6 @@ pub fn repeat_kv<B: Backend>(x: Tensor<B, 4>, groups: usize) -> Tensor<B, 4> {
 /// so a precision plan can hold an activation in another format ([`crate::quant`]).
 pub type ActFn<B> = std::sync::Arc<dyn Fn(&str, Tensor<B, 3>) -> Tensor<B, 3> + Send + Sync>;
 
-/// What [`probe_free_consumers`] removes: bit 0 the residual adds after `o` and `down`, bit 1
-/// `silu(gate) * up`.
-static PROBE_FREE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-/// A timing bound (`docs/completed-plans/dataflow-compiler.md` F6.0, H10): with `adds`, a layer's residual
-/// adds return the projection alone; with `silu_mul`, the MLP's hidden state is `up` alone. The
-/// step then runs as if those ops were free, its graph whole otherwise, so captures, residency
-/// plans and prefetches see a consistent model. **Timing only: the logits are wrong.**
-/// Process-wide; dev-facing.
-#[doc(hidden)]
-pub fn probe_free_consumers(adds: bool, silu_mul: bool) {
-    let bits = u8::from(adds) | u8::from(silu_mul) << 1;
-    PROBE_FREE.store(bits, std::sync::atomic::Ordering::SeqCst);
-}
-
-fn probing_free(bit: u8) -> bool {
-    PROBE_FREE.load(std::sync::atomic::Ordering::Relaxed) & bit != 0
-}
-
-/// `x + y`, or `y` alone under [`probe_free_consumers`].
-fn residual<B: Backend>(x: Tensor<B, 3>, y: Tensor<B, 3>) -> Tensor<B, 3> {
-    if probing_free(1) {
-        y
-    } else {
-        x + y
-    }
-}
-
 /// [`project`] with its result in `stream` where `x` is in another dtype (a BF16 operand of an F32
 /// stream, [`Llama::operand`]): `x`'s values multiplied in the weight's dtype and the result cast
 /// to `stream`, bit for bit; on the card one product reading `x` as it lies
@@ -475,7 +447,7 @@ impl<B: Backend> Layer<B> {
             "attn_ctx",
             out.swap_dims(1, 2).reshape([n, t, cfg.heads * head_dim]),
         );
-        let x = residual(x, project_into(context, &a.o_proj, stream));
+        let x = x + project_into(context, &a.o_proj, stream);
 
         let h = normed_as(&self.post_attention_layernorm, x.clone(), operand);
         let m = &self.mlp;
@@ -486,24 +458,15 @@ impl<B: Backend> Layer<B> {
                 project_into(h, part(&m.up_proj), stream),
             ],
         };
-        let hidden = if probing_free(2) {
-            drop(gate);
-            up
-        } else {
-            match operand {
-                // Rounded once where it is made (`burn_tt::silu_mul_as`): bit for bit the F32
-                // product then the cast.
-                Some(dtype) if dtype != gate.dtype() => burn_tt::silu_mul_as(&gate, &up, dtype)
-                    .unwrap_or_else(|| (silu(gate) * up).cast(dtype)),
-                _ => silu(gate) * up,
-            }
+        let hidden = match operand {
+            // Rounded once where it is made (`burn_tt::silu_mul_as`): bit for bit the F32
+            // product then the cast.
+            Some(dtype) if dtype != gate.dtype() => burn_tt::silu_mul_as(&gate, &up, dtype)
+                .unwrap_or_else(|| (silu(gate) * up).cast(dtype)),
+            _ => silu(gate) * up,
         };
         let hidden = hook("mlp_hidden", hidden);
-        (
-            residual(x, project_into(hidden, &m.down_proj, stream)),
-            new_k,
-            new_v,
-        )
+        (x + project_into(hidden, &m.down_proj, stream), new_k, new_v)
     }
 }
 
