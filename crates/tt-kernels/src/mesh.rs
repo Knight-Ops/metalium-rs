@@ -460,3 +460,17 @@ fn transfers(t: &DramTensor, o: &DramTensor, words: NocCoord<Noc0>) -> Vec<Entry
     }
     entries
 }
+
+impl<T: Transport> Drop for Mesh<T> {
+    /// Park every E1 the mesh started, before the sessions close: a queue
+    /// left loaded would go on reading its doorbell over the NoC.
+    fn drop(&mut self) {
+        for m in &self.movers {
+            let l = m.link();
+            for (card, tile) in [(0, l.a), (1, l.b)] {
+                let c = &mut self.cards[card];
+                let _ = c.session.device().park_e1(&c.window, tile);
+            }
+        }
+    }
+}
