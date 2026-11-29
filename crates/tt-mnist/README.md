@@ -16,7 +16,7 @@ API 2). No Python, C++ or TT-Metalium.
 ## Run
 
 ```text
-tt-mnist [--model mnist|cnn|transformer] [--card N | --cards 0,1] [--tiles T] [--epochs E] [--steps S] [--host]
+tt-mnist [--model mnist|cnn|transformer] [--card N | --cards 0,1 | --data-parallel 0,1] [--tiles T] [--epochs E] [--steps S] [--host]
 ```
 
 | Flag | Meaning |
@@ -25,8 +25,9 @@ tt-mnist [--model mnist|cnn|transformer] [--card N | --cards 0,1] [--tiles T] [-
 | `--model cnn` | Conv2D 1→8 (5×5, stride 4), ReLU, average pool 2×2, Linear 72→10; 938 parameters. Training/inference and single-card traces share the MLP execution paths. |
 | `--model transformer` | A small Burn transformer (embedding, pre-norm encoder layer, Linear head) trained `--steps S` steps (default 50) on one card and on `burn-flex`, printing the time per step of each (and, with `--eager`, burn-tt's per-op report). Takes `--card`, `--tiles` and `--eager`; rejects `--bf16`. |
 | `--card N` | Train on `/dev/tenstorrent/N` (default 0). |
-| `--cards 0,1` | Several cabled cards as one Burn device (`burn_tt::MeshEngine`). Buffers stay in chip 0's GDDR; matmuls are split by output columns across the cards and tile slots move between their GDDR over Ethernet, with no host staging. Everything else runs on chip 0, one compute tile per card, and the chips are not yet run concurrently, so it is much slower than one card. Cannot combine with `--tiles`. Training uses fresh dispatch (no `--train-trace`); the two- and four-chip reduced-run gates (`step12_mnist`) match the single-card golden loss curve bit for bit. No data-parallel training. |
+| `--cards 0,1` | Several cabled cards as one Burn device (`burn_tt::MeshEngine`). Buffers stay in chip 0's GDDR; matmuls are split by output columns across the cards and tile slots move between their GDDR over Ethernet, with no host staging. Everything else runs on chip 0, one compute tile per card, and the chips are not yet run concurrently, so it is much slower than one card. Cannot combine with `--tiles`. Training uses fresh dispatch (no `--train-trace`); the two- and four-chip reduced-run gates (`step12_mnist`) match the single-card golden loss curve bit for bit. For data-parallel training see `--data-parallel`. |
 | `--tiles T` | Compute on `T` Tensix tiles of the card, or `all` (the default). |
+| `--data-parallel 0,1` | Data-parallel training: a model replica on each card, each training its own batch of 64 a step, the gradients averaged across the cards in card order (`burn_tt::distributed::all_reduce`, host-staged: downloaded, uploaded to the other card, folded on each card) through `tt_mnist::dp`. Eager and F32 for now (no `--bf16`, `--fusion`, `--train-trace`, transformer). With `--host`, the same data-parallel steps on burn-flex. Not yet run on the cards; gate `step291_dp_mnist` ([plan](../../docs/plans/data-parallel-training.md)). |
 | `--eager` | Train op by op. The default on one card without `--fusion` is a hardware trace (`burn_tt::TracedTrainingStep`): step 0 captured, the steps after it replayed. On every tile it is the fastest way in every mode measured (card 0, 2026-11-09: MNIST 1.31 ms a step against 1.55-1.81 eager and 2.3-2.6 on burn-flex; the transformer 3.75 against 9.42 and 3.9-4.4). The first step costs more (MNIST ~3.4 s): it measures each product's block on the card. `--train-trace` asks for the trace explicitly. |
 | `--epochs E` | Passes over the 60 000 training images (default 1). |
 | `--steps S` | Stop after `S` steps. |

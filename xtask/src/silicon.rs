@@ -425,6 +425,10 @@ pub const SMOKE: &[&str] = &[
     // routine run is this one.
     "step12_mnist::compare_all_four_execution_modes",
     "step12_mnist::the_mlp_trains_sharded_over_two_chips",
+    // Data-parallel training (docs/plans/data-parallel-training.md): the all-reduce across cards 0
+    // and 1, and the MNIST MLP trained on both, each a replica (two cards, as the mesh gates).
+    "step290_dp_all_reduce::",
+    "step291_dp_mnist::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",
     "step174_trace_footprint::",

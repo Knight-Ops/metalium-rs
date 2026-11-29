@@ -180,10 +180,12 @@ can already pay. The ring is the performance path.
       transport is caught.
 
 ### Phase 2: `tt-mnist` data-parallel (eager), the burn-flex oracle
-- [ ] `tt_mnist::dp`: replicas, shards, the module-order all-reduce of `GradientsParams`, generic
+- [x] `tt_mnist::dp`: replicas, shards, the module-order all-reduce of `GradientsParams`, generic
       over the backend: the same function on `Flex` is the oracle (same shards, same fold order).
-- [ ] `tt-mnist --data-parallel 0,1` (eager).
-- [ ] Gate `step291_dp_mnist` (silicon only, both cards; SMOKE): each step's reduced gradients equal
+- [x] `tt-mnist --data-parallel 0,1` (eager); `tt-mnist/tests/dp_flex.rs` checks the plumbing on burn-flex
+      (it found that `replicate` must initialise Burn's lazy parameters before forking, or each replica
+      draws its own).
+- [x] Gate `step291_dp_mnist` (silicon only, both cards; SMOKE): each step's reduced gradients equal
       the host fold of both cards' own; two runs identical; step 0 against one card within the
       derived bound; the loss falls by the factor the burn-flex DP oracle meets. Compiled with
       `--no-run`; **not run** (needs cards).
