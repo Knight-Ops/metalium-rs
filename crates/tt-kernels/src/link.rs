@@ -1588,18 +1588,32 @@ impl Mover {
         w: &Window,
         end: EthTile,
     ) -> Result<Vec<EthEvent>> {
-        let c = end.coord();
-        let n = d.read32(w, c, mover::TRACE_COUNT)?;
-        if n >= mover::TRACE_EVENTS {
-            return Err(LinkError::Invalid(
+        match self.take_trace_prefix(d, w, end)? {
+            (_, true) => Err(LinkError::Invalid(
                 "the E1 trace ring filled; events were dropped",
-            ));
+            )),
+            (events, false) => Ok(events),
         }
+    }
+
+    /// [`Mover::take_trace`], a ring that filled returned as what it holds -- the first
+    /// [`mover::TRACE_EVENTS`] events, the mover having stopped there rather than wrapped --
+    /// and `true`.
+    pub fn take_trace_prefix<T: Transport>(
+        &self,
+        d: &mut Device<T>,
+        w: &Window,
+        end: EthTile,
+    ) -> Result<(Vec<EthEvent>, bool)> {
+        let c = end.coord();
+        let count = d.read32(w, c, mover::TRACE_COUNT)?;
+        let filled = count >= mover::TRACE_EVENTS;
+        let n = count.min(mover::TRACE_EVENTS);
         let mut bytes = vec![0u8; n as usize * mover::TRACE_RECORD_BYTES as usize];
         d.eth_read(w, end, mover::TRACE_RING, &mut bytes)?;
         d.write32(w, c, mover::TRACE_COUNT, 0)?;
         let _ = d.read32(w, c, mover::TRACE_COUNT)?;
-        Ok(bytes
+        let events = bytes
             .chunks_exact(mover::TRACE_RECORD_BYTES as usize)
             .map(|r| {
                 let word = |i: usize| u32::from_le_bytes([r[i], r[i + 1], r[i + 2], r[i + 3]]);
@@ -1609,7 +1623,8 @@ impl Mover {
                     cycles: word(8),
                 }
             })
-            .collect())
+            .collect();
+        Ok((events, filled))
     }
 
     fn wait_acked<T: Transport>(

@@ -38,6 +38,13 @@
 //!   logits are read. **Negative control** (`tp::probe_split_pick_local`, each card counting from
 //!   its own first column) fails the cross-half tie and card 1's best.
 //!
+//! * the step's meter (T4 item 12): the decode step's trace holds the exchanges the model's
+//!   dimensions predict (v2 and v1), each labelled by what made the result, each sender's entries
+//!   moving its tensors' bytes, each sender's `SENT` advancing by the records' transfers over a
+//!   replay; with `tp::probe_no_exchanges`, the step replays with every gather but the pick's the
+//!   exchange op alone (nothing else sent, the logits no longer v1's), and the probe off again,
+//!   v1's bit for bit (**positive control**).
+//!
 //! The performance contract's BF16 results cannot run here (ttsim packs no BF16): its gate is
 //! silicon's (`silicon_tp_decode`). A BF16 cache by heads is gated here with BF16 rows uploaded.
 
@@ -1760,6 +1767,154 @@ fn the_models_own_route_by_head_is_v1s_bit_for_bit() {
             e.contains("attention by head") && e.contains("eltwise") && e.contains("0x1f5"),
             "{e}"
         );
+    }) {
+        panic!("{e}");
+    }
+}
+
+// The step's meter (`docs/plans/tensor-parallelism.md` T4 item 12): the decode step's exchanges
+// recorded by what made each gathered result, numbered as each sender sends them, with their
+// bytes; and the step's compute alone, every exchange but the pick's taken out in place.
+
+/// An F32 tile's slot (ttsim packs no BF16: the model runs F32 here).
+const TILE: u64 = tt_isa::dm::TILE_SLOT;
+
+/// The step trace's last metered replay, and how many replays the meter saw.
+fn metered_step(meters: &[burn_tt::tp::TraceMeter]) -> (u32, tt_kernels::mesh::MeteredReplay) {
+    let names: Vec<&str> = meters.iter().map(|m| m.trace.as_str()).collect();
+    let step: Vec<_> = meters
+        .iter()
+        .filter(|m| m.trace.starts_with("Step("))
+        .collect();
+    assert_eq!(step.len(), 1, "one step trace among {names:?}");
+    (step[0].replays, step[0].last.clone())
+}
+
+/// A decode step's exchanges as TINY's F32 route makes them: `(label, each card's bytes)`, a
+/// label `tp gather: <what made it>[, read by <the op that read it whole>]`.
+/// v2 (by head, results held split), a layer: the context (each card its heads, read as `o`'s
+/// `A`), `o`'s result (read by the residual's add), `gate|up`'s (read whole by F32 `silu * up`,
+/// `eltwise_blocks`, which has no split form: the performance contract's `eltwise_blocks_as`
+/// has) and `down`'s (the residual's add). v1 (every product gathered at the product): `qkv`,
+/// `o`, `gate|up`, `down`. Neither gathers logits or a pick: TINY's tied table, as the model
+/// reads it here, runs whole on both cards.
+fn predicted(v1: bool) -> Vec<(String, u64)> {
+    let c = &TINY;
+    let tiles = |cols: usize| (cols / 2).div_ceil(32) as u64 * TILE;
+    let product = |k: usize, n: usize, by: &str| match v1 {
+        true => format!("tp gather: product 1x{k}x{n}"),
+        false => format!("tp gather: product 1x{k}x{n}, read by {by}"),
+    };
+    let (q, kv) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
+    let mut out = Vec::new();
+    for _ in 0..c.layers {
+        match v1 {
+            true => out.push((product(c.hidden, q + 2 * kv, ""), tiles(q + 2 * kv))),
+            false => out.push((
+                "tp gather: attention by head, read by a product's A".into(),
+                tiles(q),
+            )),
+        }
+        out.push((product(q, c.hidden, "eltwise"), tiles(c.hidden)));
+        out.push((product(c.hidden, 2 * c.ff, "eltwise"), tiles(2 * c.ff)));
+        out.push((product(c.ff, c.hidden, "eltwise"), tiles(c.hidden)));
+    }
+    out
+}
+
+/// The meter over the model's own route (T4 item 12 (b)): in v2 and in v1, the decode step's
+/// trace holds the exchanges TINY's dimensions predict, in order, each labelled by what made the
+/// result, each sender's entries moving exactly its tensors' tile bytes, and each sender's
+/// `SENT` advancing over a replay by exactly the records' transfers (the numbering the E1 rings
+/// are joined by on silicon; ttsim has no E1 counter, so no rings here).
+#[test]
+fn the_step_meter_records_each_exchange_by_what_made_it() {
+    if let Err(e) = fork_scope(|| {
+        let d = TtDevice::new(0);
+        let _guard = attach_tp();
+        let model = Llama::<burn_tt::Tt>::new(&TINY, &d)
+            .fused()
+            .place_split()
+            .expect("dealt");
+        for v1 in [false, true] {
+            burn_tt::tp::probe_gather_at_once(v1);
+            burn_tt::tp::probe_exchange_meter(d, true).unwrap();
+            generate(&model, &d).expect("generated");
+            let meters = burn_tt::tp::probe_exchange_meter(d, false).unwrap();
+            let (replays, m) = metered_step(&meters);
+            assert_eq!(
+                replays as usize, STEPS,
+                "v1 {v1}: one metered replay a step"
+            );
+            assert!(m.rings.is_none(), "ttsim records no E1 ring");
+            assert!(
+                m.numbered(),
+                "v1 {v1}: SENT advanced {:?}, the records hold {:?}",
+                m.sent,
+                [0, 1].map(|s| m.exchanges.iter().map(|e| e.transfers[s]).sum::<u32>())
+            );
+            let got: Vec<(String, u64)> = m
+                .exchanges
+                .iter()
+                .map(|e| {
+                    assert_eq!(e.bytes, e.tensor_bytes, "v1 {v1}: {}'s entries", e.label);
+                    assert_eq!(e.bytes[0], e.bytes[1], "v1 {v1}: {} halves", e.label);
+                    assert!(e.transfers.iter().all(|&t| t > 0), "{}", e.label);
+                    (e.label.clone(), e.bytes[0])
+                })
+                .collect();
+            assert_eq!(got, predicted(v1), "v1 {v1}");
+            // Every exchange of the replay is in a record: nothing joined by a guess.
+            assert_eq!(m.spans().len(), got.len());
+        }
+        burn_tt::tp::probe_gather_at_once(false);
+    }) {
+        panic!("{e}");
+    }
+}
+
+/// The step's compute alone (T4 item 12 (a)): with `probe_no_exchanges`, the decode step's
+/// trace captures every gather (the pick's would stay; this route has none) as the exchange op
+/// alone; it replays (no hang), neither sender sends anything, and its logits are no longer v1's
+/// (the exchanges were really taken out). **Positive control:** the probe off again, the same model's logits are
+/// v1's bit for bit.
+#[test]
+fn the_no_exchange_probe_replays_the_step_without_its_transfers() {
+    if let Err(e) = fork_scope(|| {
+        let d = TtDevice::new(0);
+        let _guard = attach_tp();
+        let model = Llama::<burn_tt::Tt>::new(&TINY, &d)
+            .fused()
+            .place_split()
+            .expect("dealt");
+        burn_tt::tp::probe_gather_at_once(true);
+        let v1 = generate(&model, &d).expect("v1");
+        burn_tt::tp::probe_gather_at_once(false);
+        burn_tt::tp::probe_no_exchanges(true);
+        burn_tt::tp::probe_exchange_meter(d, true).unwrap();
+        let none = generate(&model, &d);
+        let meters = burn_tt::tp::probe_exchange_meter(d, false).unwrap();
+        burn_tt::tp::probe_no_exchanges(false);
+        let none = none.expect("the step replays with its exchanges taken out");
+        let (replays, m) = metered_step(&meters);
+        assert_eq!(replays as usize, STEPS);
+        let labels: Vec<String> = m.exchanges.iter().map(|e| e.label.clone()).collect();
+        let want: Vec<String> = predicted(false).into_iter().map(|(l, _)| l).collect();
+        assert_eq!(labels, want, "the same exchanges, each its op alone");
+        assert!(m
+            .exchanges
+            .iter()
+            .all(|e| e.transfers == [0, 0] && e.bytes == [0, 0]));
+        assert_eq!(m.sent, [0, 0], "a sender sent something");
+        assert!(
+            none != v1,
+            "every gather taken out, and the logits were v1's"
+        );
+        let again = generate(&model, &d).expect("v2");
+        assert_eq!(again.len(), v1.len());
+        for (i, (x, y)) in v1.iter().zip(&again).enumerate() {
+            assert!(x == y, "logits row {i}: the probe off, not v1's");
+        }
     }) {
         panic!("{e}");
     }

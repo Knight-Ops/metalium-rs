@@ -39,6 +39,9 @@ use crate::session::Session;
 use crate::tensor::{DramTensor, Step, TensorError};
 use crate::trace::TraceId;
 
+pub mod meter;
+pub use meter::{E1Rings, ExchangeRecord, ExchangeSpans, MeteredReplay, Stages};
+
 /// Unit 0's credit word its card's sends are rung by.
 pub const BELL: u32 = 6;
 /// Unit 0's credit word the other card's transfers are counted in.
@@ -98,6 +101,8 @@ struct Card<T: Transport> {
 #[derive(Clone, Default)]
 struct Captured {
     lists: [Vec<Entry>; 2],
+    /// Each exchange's part of `lists`, in order ([`meter`]).
+    exchanges: Vec<ExchangeRecord>,
 }
 
 /// Exchanges folded together: each sender's transfers and each card's
@@ -418,11 +423,7 @@ impl<T: Transport> Mesh<T> {
         for r in 0..2 {
             into[r].set_pad(sent[1 - r].pad());
         }
-        if let Some(c) = self.capture.as_mut() {
-            for (to, from) in c.lists.iter_mut().zip(&lists) {
-                to.extend_from_slice(from);
-            }
-        }
+        self.captured(lists, [0, 1].map(|c| slot_bytes([sent[c]])));
         Ok(())
     }
 
@@ -509,12 +510,20 @@ impl<T: Transport> Mesh<T> {
                 o.set_pad(t.pad());
             }
         }
+        self.captured(lists, [0, 1].map(|c| slot_bytes(sent[c].iter().copied())));
+        Ok(())
+    }
+
+    /// An exchange's transfers kept by an open capture, with its record ([`meter`]).
+    fn captured(&mut self, lists: [Vec<Entry>; 2], tensor_bytes: [u64; 2]) {
+        let label = self.cards[0].session.op_label();
         if let Some(c) = self.capture.as_mut() {
-            for (to, from) in c.lists.iter_mut().zip(&lists) {
-                to.extend_from_slice(from);
+            c.exchanges
+                .push(ExchangeRecord::of(label, &lists, tensor_bytes));
+            for (to, from) in c.lists.iter_mut().zip(lists) {
+                to.extend(from);
             }
         }
-        Ok(())
     }
 
     /// Load each sender's list (once it is idle) and enqueue each card's
@@ -763,6 +772,47 @@ where
         first
     }
 
+    /// [`Mesh::replay`] once with every E1's trace ring on ([`meter`]): both cards idle and
+    /// both senders settled before and after, each sender's `SENT` read on either side, and
+    /// the rings taken (a filled ring as its prefix). On the simulator, which does not model
+    /// E1's counter, no ring is recorded: the records and the numbering alone. Slower than a
+    /// replay (the host reads every ring): a meter, not a timing.
+    pub fn replay_metered(&mut self, t: &MeshTrace) -> Result<MeteredReplay> {
+        let simulated = self
+            .cards
+            .iter_mut()
+            .any(|c| c.session.device().transport().is_simulated());
+        self.sync()?;
+        let before = self.senders_sent()?;
+        if !simulated {
+            self.set_e1_trace(true)?;
+        }
+        let replayed = self.replay(t).and_then(|()| self.sync());
+        let rings = match simulated {
+            true => None,
+            false => {
+                let taken = self.take_e1_trace_prefixes();
+                let off = self.set_e1_trace(false);
+                let taken = taken?;
+                off?;
+                Some(taken)
+            }
+        };
+        replayed?;
+        let after = self.senders_sent()?;
+        let (rings, filled) = match rings {
+            Some((r, f)) => (Some(r), f),
+            None => (None, Default::default()),
+        };
+        Ok(MeteredReplay {
+            exchanges: t.exchanges().to_vec(),
+            first_seq: before.map(|n| n.wrapping_add(1)),
+            sent: [0, 1].map(|s| after[s].wrapping_sub(before[s])),
+            rings,
+            filled,
+        })
+    }
+
     /// `f` on both cards' sessions at once, card 0's on this thread and card
     /// 1's on the mesh's own second thread (started once, kept), where the
     /// transports allow it (silicon: two devices, each its own file); one
@@ -790,6 +840,11 @@ impl MeshTrace {
     /// Each card's session trace: `[card 0's, card 1's]`.
     pub fn traces(&self) -> [TraceId; 2] {
         self.traces
+    }
+
+    /// The capture's exchanges, in order, each with what its senders send ([`meter`]).
+    pub fn exchanges(&self) -> &[ExchangeRecord] {
+        &self.captured.exchanges
     }
 }
 
@@ -860,6 +915,7 @@ impl<T: Transport> Mesh<T> {
                 )
                 .map_err(on(c))?;
         }
+        self.captured(Default::default(), [0, 0]);
         Ok(())
     }
 
@@ -892,6 +948,40 @@ impl<T: Transport> Mesh<T> {
         Ok(out)
     }
 
+    /// [`Mesh::take_e1_traces`], a ring that filled returned as the prefix it holds, flagged
+    /// (`[s][0]` card `s`'s sending end, `[s][1]` the receiving end).
+    pub fn take_e1_trace_prefixes(&mut self) -> Result<(E1Rings, [[bool; 2]; 2])> {
+        let mut out: E1Rings = Default::default();
+        let mut filled = [[false; 2]; 2];
+        for s in 0..2 {
+            let link = self.movers[s].link();
+            for (card, end) in [(0usize, link.a), (1, link.b)] {
+                let c = &mut self.cards[card];
+                let (t, full) =
+                    self.movers[s].take_trace_prefix(c.session.device(), &c.window, end)?;
+                out[s][usize::from(card != s)] = t;
+                filled[s][usize::from(card != s)] = full;
+            }
+        }
+        Ok((out, filled))
+    }
+
+    /// Each sender's `mover::SENT`: the number of its last transfer.
+    fn senders_sent(&mut self) -> Result<[u32; 2]> {
+        let mut out = [0; 2];
+        for (s, sent) in out.iter_mut().enumerate() {
+            let link = self.movers[s].link();
+            let end = if s == 0 { link.a } else { link.b };
+            let c = &mut self.cards[s];
+            *sent = c
+                .session
+                .device()
+                .read32(&c.window, end.coord(), tt_isa::eth::mover::SENT)
+                .map_err(LinkError::from)?;
+        }
+        Ok(out)
+    }
+
     /// Wait for both cards' ops and both senders.
     pub fn sync(&mut self) -> Result<()> {
         for c in 0..2 {
@@ -918,6 +1008,20 @@ fn transfers_many(pairs: &[(&DramTensor, &DramTensor)], words: NocCoord<Noc0>) -
 /// signalling the receiving card's [`ARRIVED`] word once.
 fn transfers(t: &DramTensor, o: &DramTensor, words: NocCoord<Noc0>) -> Vec<Entry> {
     pack(slot_ranges(t, o), words)
+}
+
+/// The bytes of `tensors`' tile slots.
+fn slot_bytes<'a>(tensors: impl IntoIterator<Item = &'a DramTensor>) -> u64 {
+    tensors
+        .into_iter()
+        .map(|t| {
+            let [rt, ct] = t.grid();
+            (0..rt)
+                .flat_map(|r| (0..ct).map(move |c| (r, c)))
+                .map(|(r, c)| t.tile(r, c).len())
+                .sum::<u64>()
+        })
+        .sum()
 }
 
 /// `t`'s slots and `o`'s, merged into ranges each slot extends on both sides

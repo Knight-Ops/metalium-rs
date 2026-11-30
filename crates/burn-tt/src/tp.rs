@@ -103,6 +103,20 @@ pub fn probe_reuse_at_once(on: bool) {
     REUSE_AT_ONCE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static NO_EXCHANGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A meter (`docs/plans/tensor-parallelism.md` T4 item 12): every gather from here on is the
+/// exchange's op alone, its entries met at once (`Mesh::null_exchange`): no E1 transfer and no
+/// wait for the other card, the op and its barrier kept. Captured that way, a trace replays the
+/// step's compute with the exchanges taken out in place, so `step - step(no exchanges)` is what
+/// they cost. Every gather but the greedy pick's partials (one tile a card, kept so the next
+/// token is an id the embedding's bound check takes). **Results wrong, never for real work:**
+/// each card keeps whatever its destinations held in the other card's columns. Process-wide.
+#[doc(hidden)]
+pub fn probe_no_exchanges(on: bool) {
+    NO_EXCHANGES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 static PERTURB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PARK_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -164,6 +178,26 @@ struct Parts {
 struct Pending {
     ids: [BufferId; 2],
     cols: [Vec<(usize, usize)>; 2],
+    /// What made it (`product 1x2048x6144`, `attention by head`, ...): its gather's exchange
+    /// is labelled `tp gather: <made>` (the profile mode's op label and the exchange meter's).
+    made: &'static str,
+}
+
+/// What made the greedy pick's partials ([`TpEngine::split_argmax`]).
+const PICK: &str = "the greedy pick's partials";
+
+/// `s` as a `&'static str`, each distinct string leaked once: the labels of what made a split
+/// result (a few dozen kinds in a model).
+fn intern(s: String) -> &'static str {
+    static NAMES: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&n) = names.get(s.as_str()) {
+        return n;
+    }
+    let n: &'static str = Box::leak(s.into_boxed_str());
+    names.insert(n);
+    n
 }
 
 /// A result valid in some of its rows a card (v2 part 2, attention by head): a prompt chunk's
@@ -542,6 +576,39 @@ pub struct TpEngine<T: Transport> {
     /// Each trace's results left split at its capture's end: each replay rewrites each card's
     /// columns of them, so they are split again after it.
     split_outputs: HashMap<u64, Vec<(BufferId, Pending)>>,
+    /// Traces' names (`Engine::set_trace_name`), by the engine's number and by each card's
+    /// session trace (the profile mode's key), kept past a release.
+    trace_names: HashMap<u64, String>,
+    card_names: [std::collections::BTreeMap<u64, String>; 2],
+    /// While the profile mode is on: each card's replays' input write, replay and output read,
+    /// by its session trace.
+    replay_times: Option<[std::collections::BTreeMap<u64, Vec<[std::time::Duration; 3]>>; 2]>,
+    /// While the exchange meter is armed ([`probe_exchange_meter`]): each trace's replays so
+    /// far and its last one metered, by name.
+    metered: Option<std::collections::BTreeMap<String, (u32, tt_kernels::mesh::MeteredReplay)>>,
+}
+
+/// One trace's replays under the exchange meter ([`probe_exchange_meter`]).
+#[derive(Clone, Debug)]
+pub struct TraceMeter {
+    /// Its name (`Step(512)`, `Chunk { .. }`: `SharedStateTraces`' keys), or `#<number>`.
+    pub trace: String,
+    /// Its replays while the meter was armed.
+    pub replays: u32,
+    /// The last of them: each exchange's record and, on silicon, every E1's ring.
+    pub last: tt_kernels::mesh::MeteredReplay,
+}
+
+/// Arm (`on`) the exchange meter on `device`'s tensor-parallel engine, or disarm it and return
+/// what it recorded (`docs/plans/tensor-parallelism.md` T4 item 12): while armed, every replay
+/// of a trace runs once with every E1's trace ring on ([`Mesh::replay_metered`]), and the last
+/// replay of each trace is kept with its exchanges' records (transfers, pieces and bytes a
+/// sender, labelled `tp gather: <what made the result>`). Each replay then pays the rings'
+/// reads: arm it around a generation that is not timed. Refused by a device that is not
+/// tensor-parallel.
+#[doc(hidden)]
+pub fn probe_exchange_meter(device: crate::TtDevice, on: bool) -> Result<Vec<TraceMeter>, TtError> {
+    crate::server::run(device, move |e, _| e.probe_exchange_meter(on))
 }
 
 impl<T: Transport> TpEngine<T>
@@ -558,6 +625,17 @@ where
         reserve_tiles: usize,
     ) -> Result<Self, TtError> {
         let reserves = vec![Reserve::new(Elem::F32), Reserve::new(Elem::BF16)];
+        match std::env::var("TT_TP_EXCHANGES").as_deref() {
+            Ok("none") => probe_no_exchanges(true),
+            Ok("all") => probe_no_exchanges(false),
+            Ok(other) => {
+                return Err(TtError::Device(format!(
+                    "TT_TP_EXCHANGES={other}: `all` (the default) or `none` (a meter: every \
+                     gather but the pick's the exchange op alone, results wrong)"
+                )))
+            }
+            Err(_) => {}
+        }
         match std::env::var("TT_TP_GATHER").as_deref() {
             Ok("at-once") => probe_gather_at_once(true),
             Ok("lazy") => probe_gather_at_once(false),
@@ -587,7 +665,30 @@ where
             next_capture: 0,
             traces: HashMap::new(),
             split_outputs: HashMap::new(),
+            trace_names: HashMap::new(),
+            card_names: Default::default(),
+            replay_times: None,
+            metered: None,
         })
+    }
+
+    /// Card `c`'s profile from its session's report: the traces' names and replays under its
+    /// session's trace numbers.
+    fn card_profile(
+        &mut self,
+        c: usize,
+        device: tt_kernels::profile_mode::ProfileReport,
+    ) -> crate::profile::Profile {
+        crate::profile::Profile {
+            device,
+            names: self.card_names[c].clone(),
+            replays: self
+                .replay_times
+                .as_ref()
+                .map(|r| r[c].clone())
+                .unwrap_or_default(),
+            host: crate::profile::session_text(self.mesh.card(c)),
+        }
     }
 
     /// The mesh underneath: its cards' sessions.
@@ -648,8 +749,14 @@ where
             self.bufs[c].free(self.mesh.card(c), src);
             copied?;
         }
-        self.placed
-            .insert(id, Placed::Pending(Pending { ids, cols: split }));
+        self.placed.insert(
+            id,
+            Placed::Pending(Pending {
+                ids,
+                cols: split,
+                made: "a probe's split row",
+            }),
+        );
         Ok(id)
     }
 
@@ -694,7 +801,7 @@ where
             let missing = missing.into_inner();
             if !missing.is_empty() {
                 for id in missing {
-                    self.gather(id)?;
+                    self.gather_for(id, op)?;
                 }
                 continue;
             }
@@ -712,9 +819,16 @@ where
         }
     }
 
-    /// A split result made whole on both cards: each card's columns sent into the same columns
-    /// of the other's tensor, one exchange. Nothing for any other buffer.
+    /// [`TpEngine::gather_for`] by no op in particular (a capture's start, a weight dealt, v1's
+    /// product, attention's own inputs).
     fn gather(&mut self, id: BufferId) -> Result<(), TtError> {
+        self.gather_for(id, "")
+    }
+
+    /// A split result made whole on both cards: each card's columns sent into the same columns
+    /// of the other's tensor, one exchange, labelled by what made it and the op that read it
+    /// whole (`reader`, if named). Nothing for any other buffer.
+    fn gather_for(&mut self, id: BufferId, reader: &'static str) -> Result<(), TtError> {
         let Some(Placed::Pending(p)) = self.placed.get(&id).cloned() else {
             return Ok(());
         };
@@ -739,7 +853,27 @@ where
             self.mesh.park_receiver(1)?;
             *PARKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
         }
-        self.mesh.exchange_many_into([&s0, &s1], [&i0, &i1])?;
+        // The exchange op labelled by what made the result, on both cards: the profile mode
+        // times it apart from the op that read the result, and the meter names it.
+        let label = intern(match reader {
+            "" => format!("tp gather: {}", p.made),
+            r => format!("tp gather: {}, read by {r}", p.made),
+        });
+        let was = [0, 1].map(|c| self.mesh.card(c).op_label());
+        for c in 0..2 {
+            self.mesh.card(c).set_op_label(label);
+        }
+        // The pick's stays: its ids index the embedding on the next step (a stale one would
+        // be refused there by its bound check).
+        let exchanged =
+            match NO_EXCHANGES.load(std::sync::atomic::Ordering::Relaxed) && p.made != PICK {
+                true => self.mesh.null_exchange(),
+                false => self.mesh.exchange_many_into([&s0, &s1], [&i0, &i1]),
+            };
+        for c in 0..2 {
+            self.mesh.card(c).set_op_label(was[c]);
+        }
+        exchanged?;
         self.exchanges += 1;
         self.placed.insert(id, Placed::Rep(p.ids));
         Ok(())
@@ -764,7 +898,7 @@ where
 
     /// [`TpEngine::rep_ids`], a split result gathered first.
     fn whole_ids(&mut self, id: BufferId) -> Result<[BufferId; 2], TtError> {
-        self.gather(id)?;
+        self.gather_for(id, "a read back")?;
         self.rep_ids(id)
     }
 
@@ -1100,8 +1234,14 @@ where
                 }
             }
             let ids = self.rep_ids(id)?;
-            self.placed
-                .insert(id, Placed::Pending(Pending { ids, cols }));
+            self.placed.insert(
+                id,
+                Placed::Pending(Pending {
+                    ids,
+                    cols,
+                    made: intern(format!("element-wise of {}", pa.made)),
+                }),
+            );
             Ok(())
         })();
         if let Err(e) = result {
@@ -1189,8 +1329,14 @@ where
                 }
             }
             let ids = self.rep_ids(id)?;
-            self.placed
-                .insert(id, Placed::Pending(Pending { ids, cols }));
+            self.placed.insert(
+                id,
+                Placed::Pending(Pending {
+                    ids,
+                    cols,
+                    made: intern(format!("a block op of {}", px.made)),
+                }),
+            );
             Ok(())
         })();
         if let Err(e) = result {
@@ -1363,7 +1509,7 @@ where
 
     /// `id` replicated on both cards (a split result gathered first), else refused by `op`'s name.
     fn rep_ids_mapped(&mut self, id: BufferId, op: &'static str) -> Result<[BufferId; 2], TtError> {
-        self.gather(id)?;
+        self.gather_for(id, op)?;
         let m = std::cell::RefCell::new(Vec::new());
         let map = |c| Map {
             placed: &self.placed,
@@ -1476,8 +1622,14 @@ where
                     .map_err(TtError::from)?;
             }
             let ids = self.rep_ids(id)?;
-            self.placed
-                .insert(id, Placed::Pending(Pending { ids, cols: outs }));
+            self.placed.insert(
+                id,
+                Placed::Pending(Pending {
+                    ids,
+                    cols: outs,
+                    made: "attention by head",
+                }),
+            );
             Ok(())
         })();
         if let Err(e) = result {
@@ -1661,13 +1813,13 @@ where
     ) -> Result<Option<(BufferId, [usize; 2])>, TtError> {
         // Each card's valid ranges of the source, along its rows (rows a card) or its columns
         // (a split result).
-        let (ids, held, axis) = match self.placed.get(&a).cloned() {
-            Some(Placed::Rows(r)) => (r.ids, r.rows, 0),
+        let (ids, held, axis, made) = match self.placed.get(&a).cloned() {
+            Some(Placed::Rows(r)) => (r.ids, r.rows, 0, "attention's rows by head"),
             Some(Placed::Pending(p)) => {
                 if AT_ONCE.load(std::sync::atomic::Ordering::Relaxed) {
                     return Ok(None);
                 }
-                (p.ids, p.cols, 1)
+                (p.ids, p.cols, 1, p.made)
             }
             _ => return Ok(None),
         };
@@ -1748,8 +1900,14 @@ where
                     .map_err(TtError::from)?;
             }
             let ids = self.rep_ids(id)?;
-            self.placed
-                .insert(id, Placed::Pending(Pending { ids, cols }));
+            self.placed.insert(
+                id,
+                Placed::Pending(Pending {
+                    ids,
+                    cols,
+                    made: intern(format!("a block copy of {made}")),
+                }),
+            );
             Ok(())
         })();
         if let Err(e) = result {
@@ -1819,17 +1977,20 @@ where
         out: Elem,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (route, budget) = (self.route, self.budget);
-        let a_ids = self.whole_ids(a).map_err(|_| {
-            TtError::unsupported(
-                "tensor parallelism: a product's `A` split over the cards (only `B` is dealt)",
-            )
-        })?;
+        let a_ids = self
+            .gather_for(a, "a product's A")
+            .and_then(|()| self.rep_ids(a))
+            .map_err(|_| {
+                TtError::unsupported(
+                    "tensor parallelism: a product's `A` split over the cards (only `B` is dealt)",
+                )
+            })?;
         let ta0 = self.bufs[0].operand(a_ids[0])?;
         let m = if ta { ta0.cols } else { ta0.rows };
         // Each card's `B` parts: (its tensor, first output column, width).
         let mut dealt: [Vec<(DramTensor, usize, usize)>; 2] = Default::default();
         let n;
-        self.gather(b)?;
+        self.gather_for(b, "a product's B")?;
         match self.placed.get(&b).cloned() {
             Some(Placed::Parts(p)) => {
                 if tb {
@@ -1892,6 +2053,8 @@ where
             }
             None => return Err(TtError::Device(format!("no device buffer {b}"))),
         }
+        let k = if ta { ta0.rows } else { ta0.cols };
+        let made = intern(format!("product {m}x{k}x{n}"));
         let (id, whole) = self.destination(m, n, out)?;
         let result = (|| -> Result<(), TtError> {
             for c in 0..2 {
@@ -1912,7 +2075,7 @@ where
             let ids = self.rep_ids(id)?;
             let cols = [0, 1].map(|c| dealt[c].iter().map(|(_, c0, w)| (*c0, *w)).collect());
             self.placed
-                .insert(id, Placed::Pending(Pending { ids, cols }));
+                .insert(id, Placed::Pending(Pending { ids, cols, made }));
             if AT_ONCE.load(std::sync::atomic::Ordering::Relaxed) {
                 self.gather(id)?;
             }
@@ -1970,9 +2133,15 @@ where
             }
             let ids = self.rep_ids(id)?;
             let cols = [vec![(0, 32 * n[0])], vec![(32 * n[0], 32 * n[1])]];
-            self.placed
-                .insert(id, Placed::Pending(Pending { ids, cols }));
-            self.gather(id)?;
+            self.placed.insert(
+                id,
+                Placed::Pending(Pending {
+                    ids,
+                    cols,
+                    made: PICK,
+                }),
+            );
+            self.gather_for(id, "the pick's choice")?;
             let r = self.each("argmax", |bf, s, m| bf.argmax_of_partials(s, m.id(id)?))?;
             self.rep(r)
         })();
@@ -2933,7 +3102,20 @@ where
         }
         let t1 = Instant::now();
         let t = self.traces.get(&trace).expect("checked above");
-        self.mesh.replay(t)?;
+        let ids = t.traces();
+        match self.metered.as_mut() {
+            Some(m) => {
+                let r = self.mesh.replay_metered(t)?;
+                let name = self
+                    .trace_names
+                    .get(&trace)
+                    .cloned()
+                    .unwrap_or_else(|| format!("#{trace}"));
+                let e = m.entry(name).or_insert((0, r.clone()));
+                *e = (e.0 + 1, r);
+            }
+            None => self.mesh.replay(t)?,
+        }
         self.idle()?;
         // The trace's split results hold this replay's columns a card: split again.
         for (id, p) in self.split_outputs.get(&trace).cloned().unwrap_or_default() {
@@ -2952,12 +3134,94 @@ where
             .map(|(i, k)| Ok((self.whole_ids(*i)?[0], *k)))
             .collect::<Result<_, TtError>>()?;
         let outputs = self.bufs[0].read_trace_outputs(self.mesh.card(0), &mapped)?;
+        let (write, replay, read) = (t1 - t0, t2 - t1, t2.elapsed());
+        if let Some(times) = self.replay_times.as_mut() {
+            for c in 0..2 {
+                times[c]
+                    .entry(ids[c].raw())
+                    .or_default()
+                    .push([write, replay, read]);
+            }
+        }
         Ok(GenericTraceRun {
             outputs,
-            write: t1 - t0,
-            replay: t2 - t1,
-            read: t2.elapsed(),
+            write,
+            replay,
+            read,
         })
+    }
+    fn set_trace_name(&mut self, trace: u64, name: String) {
+        if let Some(t) = self.traces.get(&trace) {
+            for c in 0..2 {
+                self.card_names[c].insert(t.traces()[c].raw(), name.clone());
+            }
+        }
+        self.trace_names.insert(trace, name);
+    }
+    /// Card 0's profile: [`Engine::profile_mode_cards`] returns both.
+    fn profile_mode(
+        &mut self,
+        options: Option<tt_kernels::profile_mode::ProfileOptions>,
+    ) -> Result<Option<crate::profile::Profile>, TtError> {
+        Ok(self.profile_mode_cards(options)?.into_iter().next())
+    }
+    fn profile_report(&mut self) -> Result<Option<crate::profile::Profile>, TtError> {
+        Ok(self.profile_reports()?.into_iter().next())
+    }
+    /// Both cards' sessions into (or out of) the profile mode, both idle first. Each card's
+    /// eager ops are then synced and timed alone, and its replays stamp their next window of
+    /// ops; a mesh's exchanges and replays issue both cards before either syncs
+    /// (`Session::defer_sync`), so neither waits out a deadline for the other's half.
+    fn profile_mode_cards(
+        &mut self,
+        options: Option<tt_kernels::profile_mode::ProfileOptions>,
+    ) -> Result<Vec<crate::profile::Profile>, TtError> {
+        self.mesh.sync()?;
+        let mut reports = Vec::new();
+        for c in 0..2 {
+            match self.mesh.card(c).profile_mode(options) {
+                Ok(r) => reports.push(r),
+                Err(e) => {
+                    // Neither card left in it alone.
+                    if options.is_some() && c == 1 {
+                        let _ = self.mesh.card(0).profile_mode(None);
+                    }
+                    return Err(TtError::from(e));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (c, r) in reports.into_iter().enumerate() {
+            if let Some(device) = r {
+                out.push(self.card_profile(c, device));
+            }
+        }
+        self.replay_times = options.is_some().then(Default::default);
+        Ok(out)
+    }
+    fn profile_reports(&mut self) -> Result<Vec<crate::profile::Profile>, TtError> {
+        let mut out = Vec::new();
+        for c in 0..2 {
+            if let Some(device) = self.mesh.card(c).profile_report().map_err(TtError::from)? {
+                out.push(self.card_profile(c, device));
+            }
+        }
+        Ok(out)
+    }
+    fn probe_exchange_meter(&mut self, on: bool) -> Result<Vec<TraceMeter>, TtError> {
+        let was = match on {
+            true => self.metered.replace(Default::default()),
+            false => self.metered.take(),
+        };
+        Ok(was
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(trace, (replays, last))| TraceMeter {
+                trace,
+                replays,
+                last,
+            })
+            .collect())
     }
     fn release_trace(&mut self, trace: u64) {
         self.split_outputs.remove(&trace);
@@ -3060,7 +3324,36 @@ pub(crate) fn kmd_tp_engine(
             })?,
         };
         let mut engine = TpEngine::new(mesh, route, fidelity, 400_000, tiles)?;
+        // `TT_PROFILE=<dir>` (`cargo xtask bench --profile`): both cards in the profile mode,
+        // each card's written to `<dir>/chip<N>/` when the device detaches.
+        let profile_dir = std::env::var("TT_PROFILE").ok();
+        if let Some(p) = &profile_dir {
+            if p.ends_with(".json") {
+                return Err(TtError::unsupported(
+                    "TT_PROFILE=<file>.json (the raw timestamps) is a single card's: name a \
+                     directory for a tensor-parallel device",
+                ));
+            }
+            engine
+                .profile_mode_cards(Some(crate::profile::options_from_env()))
+                .map_err(|e| TtError::Device(format!("TT_PROFILE: {e}")))?;
+        }
         serve.serve(&mut engine);
+        if let Some(p) = profile_dir {
+            match engine.profile_mode_cards(None) {
+                Ok(profiles) => {
+                    for (card, profile) in cards.iter().zip(&profiles) {
+                        let dir = std::path::PathBuf::from(p.replace("{chip}", &card.to_string()))
+                            .join(format!("chip{card}"));
+                        match profile.write(&dir) {
+                            Ok(()) => eprintln!("burn-tt: profile written to {}", dir.display()),
+                            Err(e) => eprintln!("burn-tt: TT_PROFILE: {e}"),
+                        }
+                    }
+                }
+                Err(e) => eprintln!("burn-tt: TT_PROFILE: {e}"),
+            }
+        }
         Ok(())
     }
 }

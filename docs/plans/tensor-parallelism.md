@@ -496,6 +496,7 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
      (a) the two cards' compute alone (the step's trace replayed with every exchange a no-op, results wrong, a
      meter-only probe), (b) E1's trace rings over one replay (each exchange's pieces and bytes, NoC-in, wire, NoC-out,
      and each card's wait at it), (c) the per-op device time on each card in the profile mode.
+     **Built: item 12.**
   9. [x] **v2 part 2: attention by head (design 2026-11-29, before building; built 2026-11-29, below).** Today `qkv`'s split result is gathered
      whole when RoPE reads it: F32 `[1, 6144]`, 96 tiles a card (384 KiB) a layer. By head, nothing of `qkv` is
      gathered: RoPE, the cast of `v`, the cache's writes and attention run on each card's heads, and the first gather
@@ -634,6 +635,88 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
        logits are read (`decode`, `prefill`, a sampler) gathers them after the replay, eagerly (before: inside the
        trace), plus a reload of the trace's list. **Open:** `silicon_tp_decode` and the ABBA against part 2 (kill above); no
        performance claim yet.
+  12. [x] **The step's meter (built 2026-11-30, ttsim-gated; silicon staged).** Measure before guessing: where the
+     split step's time goes, the exchanges against the compute. Nothing here changes a result or a default.
+     - **(a) Compute alone:** `burn_tt::tp::probe_no_exchanges` (`TT_TP_EXCHANGES=none`, read by the engine;
+       `#[doc(hidden)]`, process-wide, **results wrong, never for real work**): every gather from then on is the
+       exchange's op alone (`Mesh::null_exchange`: its entries met at once, no E1 transfer, no wait for the other
+       card, the op and its barrier kept), so a trace captured under it replays the step's compute with the
+       exchanges taken out in place: `step - step(no exchanges)` is what they cost. The greedy pick's partials
+       (one tile a card) stay real: the next token indexes the embedding, whose bound check would refuse a stale
+       id. Tokens are not checked in that arm.
+     - **(b) The exchanges, one replay of the step:** each capture records its exchanges
+       (`tt_kernels::mesh::ExchangeRecord`, `MeshTrace::exchanges`): card 0's op label when enqueued, and per
+       sender the transfers, pieces, the entries' bytes and the sent tensors' slot bytes. The engine labels each
+       gather's exchange op `tp gather: <what made the result>[, read by <the op that read it whole>]`
+       (`product 1x2048x6144`, `attention by head`, `element-wise of product ...`, `the greedy pick's partials`;
+       interned, so the profile mode's tables carry it too). `Mesh::replay_metered` runs one replay with every
+       E1's trace ring on, reading each sender's `SENT` before and after: a sender numbers its transfers in
+       order, so exchange `i`'s are the next `transfers[s]` after exchange `i - 1`'s (`MeteredReplay::numbered`
+       checks the count). `MeteredReplay::spans` joins the rings by those numbers: on the sender's E1 the pieces'
+       reads (NoC-in), the data and record latched (wire), the rest until the acknowledgement (`remote`: flight,
+       landing, NoC-out, signal, ack), the gaps between an exchange's transfers and its span; on the receiver's
+       landing, NoC-out and the signal; and the sender idle between exchanges. Each span is within one E1's
+       counter (the four are not aligned); a card's wait at the exchange op is on Tensix, so it is (c)'s.
+       **Capacity:** a ring holds 1,024 events (five a transfer on a sender, four on a receiver): v2 as it stands
+       (~169 transfers a sender a step, the plan's bound table) fits; v1 (~241) fills the sender's after ~204
+       transfers, and the exchanges past it are reported unrecorded (`Mover::take_trace_prefix`), never as zero.
+       `burn_tt::tp::probe_exchange_meter(device, on)` arms it (each trace's last replay kept, by name).
+     - **(c) Per-op device time on each card:** the profile mode now works on `TpEngine` (it did not: the
+       `Engine` default refused it): `Engine::profile_mode_cards` / `profile_reports` (and
+       `burn_tt::profile::{profile_mode_cards, profile_reports}`) put both sessions in it, both idle first;
+       `TT_PROFILE=<dir>` writes each card's `<dir>/chip<N>/` at detach; trace names and replays by each card's
+       session trace. Each exchange op is its own label (`tp gather: ...`), so its span is the card's wait for
+       the other card's half (bell to arrival, plus the op's ~1.15 us). Mesh exchanges and replays already
+       issue both cards before either syncs (`defer_sync`); unrun on silicon since. ttsim refuses the profile mode.
+     - **The bench:** `silicon_bench_models::traced_generation_stream_ceiling` over two cards prints, after each
+       prompt's timed generations, one untimed generation's meter, for each step trace it replayed
+       (`MEASURE ..., Step(<len>), tp exchanges, card <s> sends, <kind>: ...` a kind, then `all`), and under
+       `--profile` each card's most-replayed step by label (`MEASURE ..., profile card <c>, Step(<len>),
+       <label>: ...`: the top 12 and every `tp gather` label). `TT_TP_EXCHANGES=none` adds
+       `, no exchanges (timing only)` to its keys and skips the token check.
+     - **Gates (ttsim):** `step292::the_step_meter_records_each_exchange_by_what_made_it` (Burn's Llama, TINY, on
+       the model's route as `the_models_own_route_by_head_is_v1s_bit_for_bit`: in v2 and v1 the step trace holds
+       the exchanges TINY's dimensions predict, in order, by label, each sender's entries moving exactly its
+       tensors' slot bytes, `SENT` advancing by exactly the records' transfers over each of 3 replays; ttsim has
+       no E1 counter, so no rings); `step292::the_no_exchange_probe_replays_the_step_without_its_transfers` (the
+       same labels, every exchange zero transfers, neither sender sends, the logits no longer v1's; **positive
+       control:** the probe off, v1's bit for bit); unit tests `mesh::meter` (two transfers' stages summed across
+       a receiver counter's wrap, gaps and idle; a missing event leaves its exchange and the rest unrecorded,
+       never zero; a misnumbered replay reported). step292 19 of 19, step291 15 of 15, `mesh::` unit tests 5 of 5;
+       the silicon benches compiled (`--features tt-tests/silicon`).
+     - **What the gate's route showed (TINY, F32, ttsim):** `gate|up` is gathered whole every layer (F32
+       `silu * up` runs `eltwise_blocks`, which has no split form; the performance contract's
+       `eltwise_blocks_as` has), and the tied head ran whole on both cards (no logits gather, no pick exchange).
+       Whether the 1.7B's route does either on silicon is the meter's first reading (the `tp gather` labels).
+     - **Prediction to check (before the run; the coordinator's reading):** the gathers' bytes at ~9-13 GB/s
+       (whole 32-row tiles for one row; each vectored transfer's NoC-in, wire and NoC-out in series, one transfer
+       at a time a sender) dominate. At HEAD (parts 1-3, the performance contract) a sender moves ~0.54 MB a
+       layer (the context 32 F32 tiles, `o` and `down` 32 BF16, `silu * up` 128 BF16, slot headers included),
+       ~12.9 MB a step in ~169 transfers: **~1.0-1.4 ms of byte time plus ~0.3-0.5 ms fixed (~96 exchanges)**;
+       the compute alone (a) ~5.6-5.9 ms (products halved 2.90, small ops ~2.6-2.7 replicated, ~96 exchange ops
+       ~0.11). So `step(v2) - step(none)` ~1.3-1.9 ms, the senders' summed spans about that, at 9-13 GB/s on
+       the senders' spans, NoC-in and NoC-out the largest stages. **The reading is wrong if:** step(none) > 7.0 ms
+       (the compute did not halve: the gap is not the exchanges; the profile's top labels say where), or the
+       senders' summed span is under half of `step(v2) - step(none)` (the exchanges cost waits and skew, not
+       bytes: the profile's `tp gather` spans say on which card).
+     - **Staged silicon commands** (cards 0 and 1; same build, one day; `cargo xtask bench` builds release):
+       ```text
+       # A: one card                      (V2: HEAD's split step, the meter after each prompt)
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 cargo xtask bench --release --device 0 \
+         --filter silicon_bench_models::traced_generation_stream_ceiling
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 TT_TOPOLOGY=tp:0,1 cargo xtask bench --release --device all \
+         --filter silicon_bench_models::traced_generation_stream_ceiling
+       # N: the compute alone (timing only)
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 TT_TOPOLOGY=tp:0,1 TT_TP_EXCHANGES=none \
+         cargo xtask bench --release --device all --filter silicon_bench_models::traced_generation_stream_ceiling
+       # in the order A, V2, N, N, V2, A; then V1 and V1+N (add TT_TP_GATHER=at-once) for part 1's shape;
+       # then V2 and N once each with --profile (each card's per-op step, the exchange ops' waits)
+       ```
+       Each V2/V1 run prints `MEASURE ... decode step` (the arm's step), `TOKENS ...` (V2 and V1: the single
+       card's digest), the meter's `tp exchanges` lines (per kind and sender: exchanges, transfers, pieces, KiB,
+       span = NoC-in + wire + remote + gaps, receiver landing / NoC-out / signal, GB/s; `all`, with the sender's
+       idle between exchanges); N prints the same with every transfer gone but the pick's; `--profile` adds the
+       `profile card <c>` lines and writes `target/silicon/profile/<stamp>/<test>/chip0` and `chip1`.
 - **Staged silicon order (mechanism first):** the column-view and view-exchange gates' silicon twins on cards 0 and 1,
   then `silicon_tp_decode`, then the bench; from the clean bench checkout.
 - Then T5 (Inkling's expert split), as "Inkling 2 Mini across two cards" below.

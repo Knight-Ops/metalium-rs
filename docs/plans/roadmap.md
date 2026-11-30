@@ -274,7 +274,11 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 - **Tensor parallelism lane** (branch `tp-mesh`): [tensor-parallelism.md](tensor-parallelism.md) has the contract, the prediction (the 1.7B 7.66 -> ~6.3 ms a step, bit for bit) and the kill criteria; the boxes below marked T1-T4 are its phases. T1-T3 built 2026-11-29 (E1 queue mode, vectored transfers, `tt_kernels::mesh`) and measured on silicon (an exchange 2.5-3.0 us on the E1s; 38.7 us as the mesh pays it today, being taken apart). TP is a fundamental feature (owner, 2026-11-29), Inkling first; E1 hangs found and fixed 2026-11-29 (E1 shared base firmware's NoC #0; every E1 on NoC #1 since, 40 of 40 clean); Z0 measured (the exchange 3.1 / 7.7 us at 4 / 64 KiB in queue mode). **T4 started 2026-11-29:** steps 1-2 built and ttsim-gated (column views of one-tile-row tensors, products into them, `Mesh::exchange_into` on views: a split product gathered with no join op; `step299`, `step291`), silicon twins pending; next, placement in `burn-tt` (step 3). **v2 part 2 (attention by head) built
   2026-11-29**, ttsim-gated (`step292`): `q|k|v` dealt by heads, the KV cache placed by heads (half a card),
   RoPE, `v`'s cast, the cache's writes, decode attention and a prompt chunk's composed attention on each card's
-  heads, a decode layer gathering only the context; silicon (`silicon_tp_decode`) and its ABBA bench pending.
+  heads, a decode layer gathering only the context; silicon (`silicon_tp_decode`) and its ABBA bench pending. **The ABBA at
+  `4a316d0` (part 1): two cards ~31% slower than one** (one card ~7.63 ms, v1 ~11.32, part 1 ~10.00; kill criterion 2
+  fails as they stand); **the step's meter built 2026-11-30** (T4 item 12: the compute alone, `TT_TP_EXCHANGES=none`;
+  every exchange of one replay on the E1 rings, by what made it; each card's per-op profile), ttsim-gated, its
+  silicon runs staged.
 - [ ] **F2: one Ethernet hop** with the E1 movers, 4-16 KiB, no host (T1). The go/no-go for tensor parallelism (kill: a device-driven exchange above 15 us; tt-metal's all-gather ~5 us). F13: the QSFP topology.
 - [ ] **Per-card sessions on every tile, with a spread** (a `Fabric` opens one tile per chip today; T2).
 - [ ] **Fast card-to-card `to_device` over Ethernet** (a host round trip today; T1's queue mode, T3).

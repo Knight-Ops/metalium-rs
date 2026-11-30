@@ -7833,6 +7833,11 @@ impl<T: Transport> Session<T> {
         self.op_label = label;
     }
 
+    /// The label [`Session::set_op_label`] last set (`""` before any).
+    pub fn op_label(&self) -> &'static str {
+        self.op_label
+    }
+
     /// The arrivals a replay of trace `id` adds to the barrier counter: each captured op's
     /// barrier counts the units the op ran on.
     #[doc(hidden)]

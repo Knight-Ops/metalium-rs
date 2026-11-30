@@ -741,6 +741,25 @@ pub trait Engine {
     fn profile_report(&mut self) -> Result<Option<crate::profile::Profile>, TtError> {
         Ok(None)
     }
+    /// [`Engine::profile_mode`] on every card the engine computes on, each card's profile in
+    /// card order (a tensor-parallel device's two; one card's otherwise).
+    fn profile_mode_cards(
+        &mut self,
+        options: Option<tt_kernels::profile_mode::ProfileOptions>,
+    ) -> Result<Vec<crate::profile::Profile>, TtError> {
+        Ok(self.profile_mode(options)?.into_iter().collect())
+    }
+    /// [`Engine::profile_report`] of every card, in card order.
+    fn profile_reports(&mut self) -> Result<Vec<crate::profile::Profile>, TtError> {
+        Ok(self.profile_report()?.into_iter().collect())
+    }
+    /// The tensor-parallel exchange meter (`crate::tp::probe_exchange_meter`).
+    #[doc(hidden)]
+    fn probe_exchange_meter(&mut self, _on: bool) -> Result<Vec<crate::tp::TraceMeter>, TtError> {
+        Err(TtError::unsupported(
+            "the exchange meter is a tensor-parallel device's (`TT_TOPOLOGY=tp:<a>,<b>`)",
+        ))
+    }
     fn trace_footprint(
         &mut self,
         _trace: u64,
