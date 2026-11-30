@@ -296,6 +296,9 @@ pub struct Sig {
 pub fn elems(kind: u32) -> Sig {
     use Elem::{Bool, F32};
     let sig = |inputs, out| Sig { inputs, out };
+    if let Some(s) = super::chain::sig(kind) {
+        return s;
+    }
     // The Approx programs (`approx.rs`) are unary, `F32` to `F32`.
     if super::approx::is_approx(kind) {
         return sig(&[F32], F32);
@@ -354,6 +357,9 @@ pub enum Accuracy {
 
 /// [`Accuracy`] of `kind`.
 pub fn accuracy(kind: u32) -> Accuracy {
+    if let Some(a) = super::chain::accuracy(kind) {
+        return a;
+    }
     // The Approx programs are approximations, held to their bounds.
     if super::approx::is_approx(kind) {
         return Accuracy::Approximate;
@@ -2378,6 +2384,9 @@ pub fn pow_fix(p: &mut Program) {
 
 /// What operands `kind` takes, if the SFPU has it.
 pub fn operands(kind: u32) -> Option<Operands> {
+    if super::chain::is_chain(kind) {
+        return super::chain::operands(kind);
+    }
     if super::approx::is_approx(kind) {
         return Some(Operands::Unary);
     }
@@ -3162,6 +3171,9 @@ pub const LONG_ROWS: u32 = 8;
 /// Whether `kind`'s program is built for tiles of `rows` rows ([`code_for_rows`]): fewer than 32,
 /// and a [`row_limited`] kind, or a long lanewise one at up to [`LONG_ROWS`] rows.
 pub fn row_limited_at(kind: u32, rows: u32) -> bool {
+    if let Some(limited) = super::chain::row_limited_at(kind, rows) {
+        return rows < 32 && limited;
+    }
     rows < 32 && (row_limited(kind) || (rows <= LONG_ROWS && LONG_LANEWISE.contains(&kind)))
 }
 
@@ -3274,6 +3286,9 @@ pub fn program2(kind: u32, scalars: [f32; 2]) -> Option<(Operands, Vec<Instructi
 
 /// [`program2`] as a role's slot holds it ([`code_for`]).
 pub fn code2(kind: u32, scalars: [f32; 2]) -> Option<(Operands, crate::code::Code)> {
+    if super::chain::is_chain(kind) {
+        return super::chain::code(kind);
+    }
     if !fill_kept(kind, scalars) {
         return None;
     }

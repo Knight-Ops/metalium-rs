@@ -394,6 +394,11 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// Whether an op failed inside the open capture, which its end then refuses
+    /// (`Session::capture_failed`).
+    fn capture_failed(&mut self) -> bool {
+        false
+    }
     /// [`Engine::scatter_rows`] into `table` itself (`Session::scatter_rows_into`).
     fn scatter_rows_into(
         &mut self,
@@ -4976,6 +4981,9 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.scatter_rows(&mut *self.session, table, indices, values, column)
     }
+    fn capture_failed(&mut self) -> bool {
+        self.session.capture_failed()
+    }
     fn scatter_rows_into(
         &mut self,
         table: BufferId,
@@ -5279,6 +5287,13 @@ pub(crate) fn scatter_rows_into(
         )));
     }
     run(device, move |engine, ids| {
+        // An op that failed inside this capture has the capture refused at its end, keeping
+        // nothing; a refusal for scattered programs is taken again
+        // (`TracedInference::capture_pass_packed`). The write is skipped: failing here failed
+        // the step's own op, a panic past that refusal (Inkling's toy, run `1795988740`).
+        if engine.capture_failed() {
+            return Ok(());
+        }
         ids.healthy()?;
         let values = BlockArg {
             id: ids.get(values.id)?,

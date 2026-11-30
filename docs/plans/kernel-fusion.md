@@ -116,6 +116,12 @@ flowchart TD
 **Objective**: Eliminate combinatorial recipe explosion ($A+B=AB$, $A+B+C=ABC$) by building a generalized SFPU micro-op bytecode engine that fuses arbitrary pointwise DAGs into a single Tensix execution pass over L1 tiles.
 
 - **Dependencies**: B13a, [`tt_kernels::sfpu`](../learnings/kernel-fusion-architecture.md).
+- **Status (2026-11-29)**: built as chains of kinds rather than micro-op bytecode
+  ([G2.1](kernel-ceiling-and-l2-graph.md)): `tt_kernels::sfpu::chain` runs a graph's links in one SFPU program, each
+  link its kind's own program (so bit for bit the separate F32 ops), handing over in `Dst` rows allocated across links;
+  `burn_tt::fusion::dag` finds the graphs in burn-fusion's blocks and cuts them where three operands, a result read
+  outside, or a program slot end a run. The register-level engine below stays unbuilt: a link's program already is
+  its kind's register code.
 - **Status (2026-10-10)**: only an MVP exists: `ElementWiseFuser` (`crates/burn-tt/src/fusion/eltwise.rs`)
   recognises `add` followed by Burn's lowered ReLU (`lower_equal_elem(0.0)` + `mask_fill(0.0)`) as
   one `ADD_RELU` SFPU dispatch, and a lone ReLU as one `RELU` dispatch. The micro-op bytecode

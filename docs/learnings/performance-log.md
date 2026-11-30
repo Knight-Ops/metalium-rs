@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [G2.1: element-wise chains as single ops](#g21-element-wise-chains-as-single-ops-2026-11-29-card-0) | 2026-11-29 | `burn_tt::fusion::dag` + `tt_kernels::sfpu::chain`: Inkling 2 Mini decode 85.10 -> 80.78 ms (-5.1%), Qwen3.5-4B -0.3%, the 1.7B unchanged |
 | [G2.0: small-op families bounded by the free-op probe](#g20-small-op-families-bounded-by-the-free-op-probe-2026-11-29-card-0) | 2026-11-29 | `TT_PROBE_FREE_OPS` (generic free-op bound): 1.7B batch 1 adds -3.5 to -4.2%, +`silu_mul` -4.6%; batch 32 adds -2.2%, +`silu_mul` -6.4%; Qwen3.5-4B (residency off) element-wise -14.5%, `float_mul` -5.2%, adds / subs / `silu_mul` alone -3.2 / -2.6 / -2.9%; prefill `norm_tail` -7.8% (128 tokens), -5.3% (256); Inkling 2 Mini element-wise -22.1%, `float_tanh` -2.3%; the built add+norm +0.6% on reference (deleted); card 0 |
 | [W9: the card's go and the sync's read on silicon](#w9-the-cards-go-and-the-syncs-read-on-silicon-2026-11-29-card-0) | 2026-11-29 | the go: issue 100 -> 10 us at 120 units, but flat on one card's training step and +15% / +26% on the DP pair: killed. The sync's read: MNIST training 1.31-1.34 -> 1.14-1.15 ms (-13%), 784-128-10 -16%, DP MNIST 2.26 -> 1.74-1.80, the 1.7B batch-1 decode -3.2% |
 | [W9: a replay's start and its sync, metered](#w9-a-replays-start-and-its-sync-metered-2026-11-29-card-0) | 2026-11-29 | the issue ~0.85 us a unit (107 us at 120 units, 97% the `CALL` stores) and the card's start skew the same; the sync 2.8 us a unit (341 us at 120), five uncached reads a drained queue. Start by the card's go and a read a unit built; silicon pending |
@@ -496,6 +497,35 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## G2.1: element-wise chains as single ops (2026-11-29, card 0)
+
+[G2.1](../plans/kernel-ceiling-and-l2-graph.md#g21-element-wise-chains-one-sfpu-op-where-it-pays-found-by-a-burn-fusion-fuser):
+burn-fusion's blocks of element-wise ops on plain F32 tensors of one shape, found by `burn_tt::fusion::dag` and run as
+`tt_kernels::sfpu::chain` kinds. Each link is its kind's own program, handing over in `Dst`, so a chain is the
+separate F32 ops bit for bit (`step285`, the unit gate `sfpu::chain`). `TT_CHAIN_FUSION=0` turns it off (A arms).
+
+**Runs:** card 0, ABBA, host-timed decode-step medians, git `528fe22+dirty`, performance contract (the inference
+default; Inkling with BFP4 experts), warmups 2, samples 9, output validated.
+
+| workload | arm | runs | step (ms) | vs off |
+|---|---|---|--:|--:|
+| Inkling 2 Mini (`inkling_traced_generation`, `Tt`) | off | `1795990550` / `1795992031` | 85.096 / 85.107 | |
+| | chains | `1795991094` / `1795991571` | 80.782 / 80.768 | **−4.33 (−5.1%)** |
+| Qwen3.5-4B (`qwen35_traced_generation`, 32-token prompt) | off | `1795994329` / `1795995243` | 32.995 / 32.964 | |
+| | chains | `1795994635` / `1795994939` | 32.897 / 32.845 | −0.11 (−0.3%) |
+| 1.7B batch 1 (`traced_generation_stream_ceiling`, `TT_GEN_PROMPTS=32`, `Tt`) | off | `1795992667` / `1795993916` | 7.599 / 7.551 | |
+| | chains | `1795993091` / `1795993506` | 7.564 / 7.514 | −0.04 (noise; no chain found) |
+
+Predicted before the code: Inkling −2.5 to −4.5 ms, Qwen −0.3 to −1.0, the 1.7B unchanged; kill under 2.6 ms on
+Inkling or another model 0.5% slower. Inkling's tokens were the same in all four runs. Its trace build ran 4,279
+`tt_chain` ops, which took all 672 `tt_mul_add` and 1,680 of the 2,352 `tt_sigmoid` (fixed patterns). Its build
+took 208 s against 276-339 s. Qwen ran 360 chains; its DeltaNet chains were mostly already fixed patterns
+(`tt_silu_mul`, `tt_sigmoid`), so the gain is under the prediction. A gate found on the way:
+`step278`'s toy traced on `Tt` beside `TtBackend` (`1795988740`). The chains' programs are the fused generator's
+own, and a capture's programs lay scattered in a unit's cache. The step's in-place cache write then panicked on that
+recorded refusal instead of letting the capture be taken again. Fixed in the same change (`server::scatter_rows_into`,
+`Session::capture_failed`).
 
 ## G2.0: small-op families bounded by the free-op probe (2026-11-29, card 0)
 

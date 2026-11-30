@@ -2718,6 +2718,35 @@ pub mod float {
         device_op(op, a, Some(b), Some(c))
     }
 
+    /// One element-wise op of `kind` with its `scalars` over `args` (one to three, one shape):
+    /// an SFPU kind or an interned chain (`tt_kernels::sfpu::chain`), only on plain F32 operands
+    /// in `ElementwiseMode::Sfpu`, where it is bit for bit the ops it stands for. `None` elsewhere:
+    /// the caller runs those ops.
+    pub fn float_eltwise_f32(kind: u32, scalars: [f32; 2], args: &[&TtTensor]) -> Option<TtTensor> {
+        let (&a, rest) = args.split_first()?;
+        let plain = |t: &&TtTensor| {
+            t.dtype() == DType::F32
+                && t.storage_format() == crate::storage::StorageFormat::F32
+                && t.shape() == a.shape()
+                && t.device == a.device
+        };
+        if rest.len() > 2
+            || !args.iter().all(plain)
+            || !matches!(
+                crate::server::elementwise_mode(a.device),
+                crate::ElementwiseMode::Sfpu
+            )
+        {
+            return None;
+        }
+        let op = tt_kernels::tensor::Eltwise {
+            kind,
+            scalar: scalars[0],
+            scalar2: scalars[1],
+        };
+        device_op(op, a, rest.first().copied(), rest.get(1).copied())
+    }
+
     /// Whether [`float_l2_clip`] runs on `x`: F32 stored as F32 on a device with GDDR, the
     /// element-wise ops on the SFPU, a row that fits a job, and a bound that is a number.
     pub fn l2_clip_applies(x: &TtTensor, cap: f32) -> bool {
