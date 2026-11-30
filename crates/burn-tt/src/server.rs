@@ -81,6 +81,11 @@ pub trait Engine {
     fn supports_dram(&self) -> bool {
         false
     }
+    /// How many cards this engine computes on as one device: 1, or 2 for a tensor-parallel
+    /// engine (`crate::tp::TpEngine`).
+    fn cards(&self) -> usize {
+        1
+    }
     /// A full F32 reduction computed by native kernels, staging through L1
     /// when this engine has no resident tensor storage. Never host arithmetic.
     fn full_reduce(
@@ -3553,6 +3558,11 @@ pub(crate) fn supports_dram(device: TtDevice) -> bool {
     })
     .unwrap_or_else(|| panic!("{}", TtError::NotAttached { device }));
     *known.get_or_init(|| run(device, |engine, _| engine.supports_dram()))
+}
+
+/// How many cards `device`'s engine computes on ([`Engine::cards`]).
+pub(crate) fn cards(device: TtDevice) -> usize {
+    run(device, |engine, _| engine.cards())
 }
 
 /// Does `device`'s engine take a batched matmul's layout

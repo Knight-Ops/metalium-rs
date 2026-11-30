@@ -3295,6 +3295,9 @@ where
     fn supports_dram(&self) -> bool {
         true
     }
+    fn cards(&self) -> usize {
+        2
+    }
     fn supports_batched_layout(&self) -> bool {
         true
     }
@@ -4618,6 +4621,17 @@ pub fn place_split_units<B: burn_backend::Backend>(
     }
     let d = t.to_dram();
     crate::server::place_split(t.device, d.buffer.id, dim, segments.to_vec())
+}
+
+/// How many cards `tensor`'s device computes on as one device: 2 on a tensor-parallel device
+/// (`Topology::TensorParallel`), else 1 (another backend's tensor too).
+pub fn cards_of<B: burn_backend::Backend, const D: usize>(
+    tensor: &burn_tensor::Tensor<B, D>,
+) -> usize {
+    match primitive(tensor) {
+        Ok(Some(t)) => crate::server::cards(t.device),
+        _ => 1,
+    }
 }
 
 /// Place a mixture-of-experts layer's expert matrix `weight` by expert over a tensor-parallel

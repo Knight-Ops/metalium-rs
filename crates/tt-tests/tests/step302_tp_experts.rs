@@ -262,3 +262,150 @@ fn each_cards_own_values_and_dealt_experts_are_refused_elsewhere_by_name() {
         println!("MEASURE tp experts: refusals named: {read} / {plain} / {bad}");
     });
 }
+
+/// The model's own MoE layer (`tt_models::inkling::moe_experts`, the routed form) on a one-layer
+/// toy with the halves' layout (`InklingConfig::expert_halves`): on two cards, its experts dealt
+/// by expert (`Inkling::place_experts`), bit for bit the one-card oracle (the same layout on one
+/// chip: each half in turn, then their sum), for routings on card 0's experts, card 1's and both.
+/// Where a token's experts are all one card's, the oracle is one card's single chain over the same
+/// blocks bit for bit (the other half adds `+0`), an oracle for the oracle. **Negative control:**
+/// card 1's local ids one off changes the result where card 1 holds a chosen expert.
+#[test]
+fn the_models_moe_layer_dealt_by_expert_is_the_one_card_oracles_bit_for_bit() {
+    use burn::tensor::{Int, Tensor, TensorData};
+    use burn_flex::{Flex, FlexDevice};
+    use tt_models::inkling::{moe_experts, Inkling, InklingConfig, Routing, TOY};
+    type B = burn_tt::TtBackend;
+    let cfg = InklingConfig {
+        experts: 8,
+        top_k: 2,
+        expert_ff: 64,
+        expert_halves: true,
+        ..TOY
+    }
+    .prelude(1);
+    let host = Inkling::<Flex>::new(&cfg, &FlexDevice);
+    // Experts 0..4 are card 0's, 4..8 card 1's.
+    const ROUTINGS: [[i32; 2]; 3] = [[0, 3], [5, 6], [1, 6]];
+    let x_host = fractions(21, cfg.hidden);
+    let run = |d: &burn_tt::TtDevice, model: &Inkling<B>, chosen: [i32; 2], cfg: &InklingConfig| {
+        let x = Tensor::<B, 2>::from_data(TensorData::new(x_host.clone(), [1, cfg.hidden]), d);
+        let routing = Routing {
+            ids: Tensor::<B, 2, Int>::from_data(TensorData::new(chosen.to_vec(), [1, 2]), d),
+            weights: Tensor::<B, 2>::from_data(TensorData::new(vec![0.75f32, 0.5], [1, 2]), d),
+            experts: cfg.experts,
+        };
+        let y = moe_experts(cfg, model.moe(0), None, x, &routing);
+        bits(&y.into_data().to_vec::<f32>().unwrap())
+    };
+    let parent = std::process::id();
+    let file = |name: &str| {
+        std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("step302_moe_{name}_{parent}.bin"))
+    };
+    let save = |name: &str, rows: &[Vec<u32>]| {
+        let words: Vec<u8> = rows
+            .iter()
+            .flatten()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        std::fs::write(file(name), words).unwrap();
+    };
+    let load = |name: &str| -> Vec<Vec<u32>> {
+        let b = std::fs::read(file(name)).unwrap();
+        let _ = std::fs::remove_file(file(name));
+        let words: Vec<u32> = b
+            .chunks(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        words.chunks(cfg.hidden).map(|c| c.to_vec()).collect()
+    };
+    let config = tt_tests::burn_device::Config {
+        tiles: Some(TileChoice::Count(12)),
+        budget: 1 << 40,
+        ..Default::default()
+    };
+    tt_tests::burn_device::with_device(config, |d| {
+        let model = host.copied_to::<B>(&d);
+        let oracle: Vec<Vec<u32>> = ROUTINGS.iter().map(|&r| run(&d, &model, r, &cfg)).collect();
+        // One chain over the same blocks (the layout's: card 1's expert `e` at block `e + 1`).
+        let chain_cfg = InklingConfig {
+            expert_halves: false,
+            ..cfg
+        };
+        let block = |e: i32| e + e / 4;
+        let chain: Vec<Vec<u32>> = ROUTINGS
+            .iter()
+            .map(|r| run(&d, &model, r.map(block), &chain_cfg))
+            .collect();
+        save("oracle", &oracle);
+        save("chain", &chain);
+    });
+    let (oracle, chain) = (load("oracle"), load("chain"));
+    for (i, r) in ROUTINGS.iter().enumerate() {
+        let one_card = r.iter().all(|&e| e < 4) || r.iter().all(|&e| e >= 4);
+        if one_card {
+            assert_eq!(
+                oracle[i], chain[i],
+                "experts {r:?}: the oracle against one chain"
+            );
+        }
+        assert!(oracle[i].iter().any(|&w| w != 0), "experts {r:?}: a result");
+    }
+    if let Err(e) = fork_scope(|| {
+        let d = burn_tt::TtDevice::new(0);
+        let _guard = attach_tp();
+        let model = host.copied_to::<B>(&d).place_experts().expect("dealt");
+        for (i, &r) in ROUTINGS.iter().enumerate() {
+            assert_eq!(
+                run(&d, &model, r, &cfg),
+                oracle[i],
+                "experts {r:?}: two cards"
+            );
+        }
+        burn_tt::tp::probe_expert_ids_one_off(true);
+        let wrong = run(&d, &model, ROUTINGS[2], &cfg);
+        burn_tt::tp::probe_expert_ids_one_off(false);
+        assert_ne!(wrong, oracle[2], "card 1's ids one off went unseen");
+        println!("MEASURE tp experts: the model's MoE layer on two cards, 3 routings bit for bit");
+    }) {
+        panic!("{e}");
+    }
+}
+
+/// The tensor-parallel engine over ttsim's two chips, attached as Burn device 0 (`step292`'s).
+fn attach_tp() -> burn_tt::AttachGuard {
+    burn_tt::attach(burn_tt::TtDevice::new(0), |serve| {
+        let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path())
+            .map_err(|e| burn_tt::TtError::Device(e.to_string()))?;
+        let sessions: Vec<Session<LibTtsim<'_>>> = sim
+            .transports()
+            .into_iter()
+            .map(|t| {
+                let mut s = Session::open(
+                    Device::open(t).unwrap(),
+                    tt_firmware_images::ROLES,
+                    TileChoice::Count(12),
+                    |_, _| Ok(None),
+                )
+                .unwrap();
+                s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+                    .unwrap();
+                s
+            })
+            .collect();
+        let t = |x| Ethernet::FULL.tile(x).unwrap();
+        let links = LINKS.map(|(a, b)| Link { a: t(a), b: t(b) });
+        let mesh = Mesh::new(
+            sessions.try_into().ok().unwrap(),
+            links,
+            tt_firmware_images::ETH_E1,
+        )
+        .map_err(|e| burn_tt::TtError::Device(e.to_string()))?;
+        let mut engine =
+            TpEngine::new(mesh, SrcRoute::Tf32FromFp32, Fidelity::HiFi4, 1 << 40, 1024)?;
+        serve.serve(&mut engine);
+        Ok(())
+    })
+    .unwrap()
+}
