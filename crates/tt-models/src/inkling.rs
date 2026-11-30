@@ -2845,7 +2845,9 @@ impl<B: Backend> Inkling<B> {
             })
             .collect();
         InklingCache {
-            kv: FixedCache::zeros_in(
+            // Whole on each card of a tensor-parallel device: its attention, with a bias and sinks,
+            // runs replicated there, not by head (`docs/plans/tensor-parallelism.md` T5).
+            kv: FixedCache::zeros_whole_in(
                 cfg.slots(),
                 CacheLayout::for_heads(cfg.kv_heads, cfg.head_dim),
                 max_len,
