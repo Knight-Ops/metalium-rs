@@ -8206,6 +8206,66 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// [`Session::eltwise_blocks_as`] with `b` read from a dense form (`dense`, `rows` live rows a
+    /// tile: [`Session::rows_to_dense`]) of `a`'s block's shape, not from tiles: each tile's face
+    /// rows read into its slot as the op gathers (`tile_op::Layout::DenseRows`), so no op puts the
+    /// rows back first (`docs/plans/tensor-parallelism.md` T4 item 16). `a` is one tile row.
+    /// The same values reach the kernel as from the rows put back, so the same bits.
+    pub fn eltwise_blocks_dense_b_as(
+        &mut self,
+        op: tensor::Eltwise,
+        a: tensor::BlockOperand<'_>,
+        dense: &DramTensor,
+        rows: usize,
+        c: Option<tensor::BlockOperand<'_>>,
+        out: Option<tensor::Elem>,
+    ) -> Result<DramTensor, TensorError> {
+        use tensor::OpPadding;
+        if a.dims[0] != rows || a.dims[0] > tensor::DENSE_ROWS_MAX {
+            return Err(TensorError::Shape(format!(
+                "an element-wise op's `b` from a dense form of {rows} rows, `a` [{}, {}] (one \
+                 tile row of at most {} rows, as many as the form)",
+                a.dims[0],
+                a.dims[1],
+                tensor::DENSE_ROWS_MAX
+            )));
+        }
+        let op = op.in_mode(self.math);
+        let tiles = a.dims[1].div_ceil(32);
+        let units = self.spread_for(tiles);
+        let overlap = self.overlap();
+        // `a` stands in for `b`'s shape and element; its layout and what the op reads are then
+        // the dense form's.
+        let mut built =
+            crate::tile_op::eltwise_as(op, a, Some(a), c, None, out)?.ok_or_else(|| {
+                TensorError::Shape(format!(
+                    "element-wise {:#x} on blocks: no SFPU program computes it",
+                    op.kind
+                ))
+            })?;
+        built.operands[1].layout = crate::tile_op::Layout::DenseRows {
+            dense: dense.alias(),
+            rows,
+        };
+        if let Some(r) = built.reads.get_mut(1) {
+            *r = crate::graph::TensorId::of_tensor(dense);
+        }
+        let shapes: Vec<DramTensor> = [Some(a), Some(a), c]
+            .into_iter()
+            .flatten()
+            .map(|x| x.shape_only())
+            .collect();
+        let alloc = &mut self.dram_state()?.alloc;
+        let work = built.build(alloc, units, overlap)?;
+        let made = self.execute_on(work, units, RESET_BUDGET)?;
+        let (kind, _) = tensor::broadcast_of(op, &shapes[0], Some(&shapes[1]))?;
+        made.set_pad(match tensor::eltwise_rows(kind, a.dims[0]) {
+            32 => op.produces(&shapes.iter().collect::<Vec<_>>()),
+            _ => tensor::Pad::Undefined,
+        });
+        Ok(made)
+    }
+
     /// [`Session::eltwise_blocks_as`] writing into `into` (a view of a tensor the caller holds,
     /// `DramTensor::cols_view`), of `a`'s block's dims and the result's element type: tensor
     /// parallelism's element-wise op on each card's columns of a whole-width tensor, which an

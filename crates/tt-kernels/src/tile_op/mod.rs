@@ -159,6 +159,11 @@ pub enum Layout {
     /// (`row`, `tensor::pack_row`): read from the packed row into slots it is then held in, a
     /// tile holding 32 terms.
     Packed { tiles: TensorRef, row: TensorRef },
+    /// A one-tile-row operand read from its dense form (`tensor::rows_to_dense_jobs`,
+    /// `docs/plans/tensor-parallelism.md` T4 item 16): each tile's faces 0 and 1 rows `0..rows`
+    /// read from `dense` into its slot (`tensor::dense_reads`, plain `READ`s), its other rows left
+    /// as the slot held them. Element-wise ops only.
+    DenseRows { dense: DramTensor, rows: usize },
 }
 
 /// An operand or result: where it lies, which tile each domain index reads ([`TileMap`]), and

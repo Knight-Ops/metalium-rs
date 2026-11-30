@@ -1426,7 +1426,28 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
        fewer than apart, the same bits; read by a download or a product, the sum made, the oracle's; **negative
        control** `tp::probe_fused_sum_one_block`, card 0's half read twice, differs); the model's route bit for
        bit the oracle with fused adds counted (`tp::probe_fused_adds` > 0).
-     - **The rest of the unpack (bounded, not built):** the sum reading the other card's rows straight from the dense form
+     - **The unpack removed (built 2026-11-30, ttsim-gated; no record or firmware change).** *Prediction
+       (before building, from `1796021707`: the unpack, sum and add 22.4 us an op against ~17-18 without the
+       unpack):* **-0.12 to -0.2 ms a step** (~3-5 us an op, 48 ops), on top of (b). **Kill:** less than 0.08 ms
+       in the ABBA (`TT_TP_UNPACK=apart` against the default, one build). *As built:* the element-wise
+       op's own gather reads the other card's half from its dense form, each tile's faces 0 and 1 rows
+       `0..m'` straight into the tile's slot with two plain `READ`s (`tensor::dense_reads`), not the
+       `GATHER` record variant first considered: a new operand layout (`tile_op::Layout::DenseRows`, lowered
+       in `tile_op::lower::read` for an element-wise op of one tile row; any other reader refused by name)
+       and `Session::eltwise_blocks_dense_b_as` (the op built with `a` standing in for `b`'s shape, then `b`'s
+       layout and what the op reads made the dense form's). The mover checks plain `READ`s as it always does,
+       so `step172`/`step173` do not apply. In `TpEngine` the held sum keeps the received dense block (its
+       reserve run held until the sum is taken or made: the cross-card rules unchanged) and the residual's add
+       is one `ADD_ADD` a card reading it there (`x + (own + other)`; IEEE addition commutes, so card 1's
+       `p1 + p0` is card 0's `p0 + p1`); any other reader, or a capture's end, puts the half back first and
+       makes the sum. `TT_TP_UNPACK=apart` (`tp::probe_unpack_apart`) keeps (b)'s put-back for the ABBA.
+       **Gates (ttsim):** `step299::an_operand_read_from_its_dense_form_is_its_tiles` (`ADD` and `ADD_ADD`,
+       1 and 7 rows, `N` 2,048 and 96, specials: bit for bit the op over the tiles; **negative control**
+       the dense form read 16 bytes late differs; refusals by name: `a` of another row count, more than 16
+       rows); `step292::a_held_sum_is_taken_by_the_residuals_add` (read dense, put back and made apart all
+       the same bits over replays; read dense holds no `rows from dense` op; the control, a wrong operand,
+       differs); the model's route bit for bit the oracle.
+       *As first bounded (superseded):* the sum reading the other card's rows straight from the dense form
        (an element-wise operand addressed per tile into a packed slot, as `matmul::packed_a_pairs` does for a
        product's `A`): -~4 us an op, **~-0.2 ms a step**; a kernel/addressing change of the SFPU element-wise
        path, after (b).
@@ -1450,7 +1471,26 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
        TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 cargo xtask bench --release --device 0 \
          --filter silicon_bench_models::traced_generation_stream_ceiling
        ```
-     - **Staged silicon for (b) and (a)'s fixed gate (one window, one build at HEAD, cards 0 and 1):**
+     - **Staged silicon for (b), the direct read and (a)'s fixed gate (one window, one build at HEAD,
+       cards 0 and 1; supersedes the window below):**
+       ```text
+       cargo xtask silicon --release --device 0 --filter step299_column_views
+       cargo xtask silicon --release --device all --filter silicon_tp_decode
+       # ABBA for (b), one build: P / F / F / P  (P = TT_TP_SUM=apart; F = the default)
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 TT_TOPOLOGY=tp:0,1 TT_TP_SUM=apart cargo xtask bench --release \
+         --device all --filter silicon_bench_models::traced_generation_stream_ceiling
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 TT_TOPOLOGY=tp:0,1 cargo xtask bench --release --device all \
+         --filter silicon_bench_models::traced_generation_stream_ceiling
+       # ABBA for the direct read, the same build: U / F / F / U  (U = TT_TP_UNPACK=apart)
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 TT_TOPOLOGY=tp:0,1 TT_TP_UNPACK=apart cargo xtask bench --release \
+         --device all --filter silicon_bench_models::traced_generation_stream_ceiling
+       #   (F as above). Expected: P ~7.50 (the `38d98d5` default), U 0.15-0.3 ms under P, F 0.12-0.2 under
+       #   U, every digest c708b02bac699b60; then F once with TT_TP_EXCHANGES=none, F once with --profile (the
+       #   residual's add one op, `sfpu gather`, ~10-11 us, no `rows from dense`), and one card (A)
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 cargo xtask bench --release --device 0 \
+         --filter silicon_bench_models::traced_generation_stream_ceiling
+       ```
+     - **Staged silicon for (b) and (a)'s fixed gate (as first staged; superseded above):**
        ```text
        cargo xtask silicon --release --device 0 --filter step299_column_views
        #   the fixed dealt-pack gate on card 0's grid (dealt, merged, the dense form after every replay)

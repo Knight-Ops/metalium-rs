@@ -1164,3 +1164,100 @@ fn a_halfs_rows_packed_by_its_writers_share_its_op() {
         }
     });
 }
+
+/// Item 16 (T4), the unpack removed: an element-wise op whose `b` is read from a dense form
+/// (`Session::eltwise_blocks_dense_b_as`, each tile's face rows read into its slot as the op
+/// gathers) is the op over `b`'s tiles bit for bit: `ADD` and `ADD_ADD` (the halves' sum with the
+/// residual), 1 and 7 rows, `N` 2,048 and 96, fractions with signed zeros, infinities and a NaN.
+/// **Negative control:** the dense form read 16 bytes late (`tensor::probe_dense_skew`) differs.
+/// Refused by name: `a` of another row count than the form, more than 16 rows.
+#[test]
+fn an_operand_read_from_its_dense_form_is_its_tiles() {
+    use tt_kernels::sfpu::ops::kind_sfpu;
+    use tt_kernels::tensor::{dense_slots, BlockOperand, Eltwise};
+    with_session(|s| {
+        for (m, n) in [(1usize, 2048usize), (7, 96)] {
+            let what = format!("[{m}, {n}]");
+            let mut vals = [
+                fractions(81, m * n),
+                fractions(82, m * n),
+                fractions(83, m * n),
+            ];
+            for (i, x) in [0.0f32, -0.0, f32::INFINITY, f32::NAN]
+                .into_iter()
+                .enumerate()
+            {
+                vals[1][i * 5] = x;
+            }
+            let [ta, tb, tc] = vals.clone().map(|v| s.upload(&v, m, n).unwrap());
+            let t = dense_slots(m, n).unwrap();
+            let dense = s.empty(32, 32 * t, Elem::F32).unwrap();
+            s.rows_to_dense(&tb, &dense).unwrap();
+            for (kind, third) in [(tt_kernels::kind::ADD, false), (kind_sfpu::ADD_ADD, true)] {
+                let op = Eltwise {
+                    kind,
+                    scalar: 0.0,
+                    scalar2: 0.0,
+                };
+                let c = third.then(|| BlockOperand::whole(&tc));
+                let want = s
+                    .eltwise_blocks_as(
+                        op,
+                        BlockOperand::whole(&ta),
+                        Some(BlockOperand::whole(&tb)),
+                        c,
+                        None,
+                    )
+                    .unwrap();
+                let got = s
+                    .eltwise_blocks_dense_b_as(op, BlockOperand::whole(&ta), &dense, m, c, None)
+                    .unwrap();
+                let (w, g) = (read(s, &want), read(s, &got));
+                assert_eq!(g, w, "{what} {kind:#x}: from the dense form");
+                tt_kernels::tensor::probe_dense_skew(16);
+                let late = s
+                    .eltwise_blocks_dense_b_as(op, BlockOperand::whole(&ta), &dense, m, c, None)
+                    .unwrap();
+                tt_kernels::tensor::probe_dense_skew(0);
+                assert_ne!(
+                    read(s, &late),
+                    w,
+                    "{what} {kind:#x}: read late, and it matched"
+                );
+                for x in [want, got, late] {
+                    s.free(x).unwrap();
+                }
+            }
+            let add = Eltwise {
+                kind: tt_kernels::kind::ADD,
+                scalar: 0.0,
+                scalar2: 0.0,
+            };
+            if m > 1 {
+                let e = s
+                    .eltwise_blocks_dense_b_as(add, BlockOperand::whole(&ta), &dense, 1, None, None)
+                    .unwrap_err()
+                    .to_string();
+                assert!(e.contains("dense form of 1 rows"), "{e}");
+            }
+            for x in [ta, tb, tc, dense] {
+                s.free(x).unwrap();
+            }
+        }
+        let tall = s.upload(&fractions(84, 17 * 64), 17, 64).unwrap();
+        let dense = s.empty(32, 64, Elem::F32).unwrap();
+        let add = Eltwise {
+            kind: tt_kernels::kind::ADD,
+            scalar: 0.0,
+            scalar2: 0.0,
+        };
+        let e = s
+            .eltwise_blocks_dense_b_as(add, BlockOperand::whole(&tall), &dense, 17, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("at most 16 rows"), "{e}");
+        for x in [tall, dense] {
+            s.free(x).unwrap();
+        }
+    });
+}

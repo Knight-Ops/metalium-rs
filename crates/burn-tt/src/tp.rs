@@ -268,6 +268,12 @@ struct HalvesSum {
     n: usize,
     at: [usize; 2],
     out: Elem,
+    /// Card `c`'s own half at column `c np`, the other's at `(1 - c) np`.
+    np: usize,
+    /// The other card's half not yet put back in `ids[c]`'s rows (T4 item 16, the unpack
+    /// removed): it lies in its dense form in the reserve destination `.0` (held until the sum is
+    /// taken or made), card `c`'s at column `.1[c]`, `.2` columns; the add reads it there.
+    dense: Option<(BufferId, [usize; 2], usize)>,
 }
 
 static ONE_TILE_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -324,6 +330,16 @@ fn rebased(c0: usize, col0: usize) -> usize {
 static K_HALF_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SUM_APART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SUM_ONE_BLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static UNPACK_APART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The other card's dense half put back in its rows by an op of its own before the fused sum
+/// (item 16 (b)'s form), not read dense by the residual's add: `TT_TP_UNPACK=apart`, read when an
+/// engine starts, for the ABBA that decides the direct read (then deleted with the loser). Bit for
+/// bit either way. Process-wide.
+#[doc(hidden)]
+pub fn probe_unpack_apart(on: bool) {
+    UNPACK_APART.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 static FUSED_ADDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How many residual adds took a held sum ([`TpEngine`]'s `ADD_ADD`, T4 item 16 (b)) in this
@@ -333,8 +349,9 @@ pub fn probe_fused_adds() -> u64 {
     FUSED_ADDS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// A negative control for the fused sum (T4 item 16 (b)): the residual's add reads card 0's half
-/// twice (`x + (p0 + p0)`). **Results wrong.** Process-wide; never for real work.
+/// A negative control for the fused sum (T4 item 16 (b)): the residual's add reads a wrong operand
+/// (with the other half put back, card 0's half twice, `x + (p0 + p0)`; with it read dense, the own
+/// half in place of the residual). **Results wrong.** Process-wide; never for real work.
 #[doc(hidden)]
 pub fn probe_fused_sum_one_block(on: bool) {
     SUM_ONE_BLOCK.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -825,6 +842,18 @@ where
                 )));
             }
         }
+        match std::env::var("TT_TP_UNPACK").as_deref() {
+            Ok("direct") => probe_unpack_apart(false),
+            Ok("apart") => probe_unpack_apart(true),
+            Ok(other) => {
+                return Err(TtError::Device(format!(
+                    "TT_TP_UNPACK={other}: `direct` (the default: the residual's add reads the \
+                     other card's half where it lands, dense) or `apart` (put back in its rows \
+                     first, T4 item 16's ABBA)"
+                )))
+            }
+            Err(_) => {}
+        }
         match std::env::var("TT_TP_SUM").as_deref() {
             Ok("fused") => probe_sum_apart(false),
             Ok("apart") => probe_sum_apart(true),
@@ -1022,7 +1051,27 @@ where
     /// whole (`reader`, if named). Nothing for any other buffer.
     fn gather_for(&mut self, id: BufferId, reader: &'static str) -> Result<(), TtError> {
         if let Some(Placed::Halves(h)) = self.placed.get(&id).cloned() {
-            // A sum not yet made: made on both cards, the same bits, then replicated.
+            // A sum not yet made: the other card's half put back first if it is still dense, then
+            // made on both cards, the same bits, and replicated.
+            if let Some((r, at, w)) = h.dense {
+                let ids = self.rep_ids(r)?;
+                for c in 0..2 {
+                    let whole = self.bufs[c].operand(ids[c])?;
+                    let got = whole.cols_view(at[c], w).map_err(TtError::from)?;
+                    let parts = self.bufs[c].operand(h.ids[c])?;
+                    let into = parts
+                        .run_view((1 - c) * h.np, h.m, h.n)
+                        .map_err(TtError::from)?;
+                    self.mesh
+                        .card(c)
+                        .rows_from_dense(&got, &into)
+                        .map_err(TtError::from)?;
+                }
+                if let Some(Placed::Halves(held)) = self.placed.get_mut(&id) {
+                    held.dense = None;
+                }
+                self.free(r);
+            }
             let mut ids = [BufferId::MAX; 2];
             for c in 0..2 {
                 let t = self.bufs[c].operand(h.ids[c])?;
@@ -2439,6 +2488,12 @@ where
                 }
             }
         }
+        // The sum held for the residual's add, which then reads the other card's half where it
+        // lands, still dense (no op puts it back: T4 item 16); else put back now.
+        let fused = out == Elem::F32
+            && n % 32 == 0
+            && !SUM_APART.load(std::sync::atomic::Ordering::Relaxed);
+        let direct = fused && !UNPACK_APART.load(std::sync::atomic::Ordering::Relaxed);
         let dest = self.destination(1, 2 * 32 * t, Elem::F32);
         let result = (|| -> Result<(), TtError> {
             let (id, whole) = dest.as_ref().map_err(Clone::clone)?;
@@ -2466,6 +2521,9 @@ where
                 }),
             );
             self.gather_for(*id, "the halves' sum")?;
+            if direct {
+                return Ok(());
+            }
             for c in 0..2 {
                 let o = 1 - c;
                 let got = block(&whole[c], o).map_err(TtError::from)?;
@@ -2477,10 +2535,16 @@ where
             }
             Ok(())
         })();
-        // Its readers are issued; free again two exchanges on (module docs).
-        if let Ok((id, _)) = dest {
-            self.free(id);
-        }
+        // Its readers are issued; free again two exchanges on (module docs). Read dense by the
+        // held sum, it is the sum's until the sum is taken or made.
+        let kept = match (&dest, &result, direct) {
+            (Ok((id, _)), Ok(()), true) => Some(*id),
+            (Ok((id, _)), _, _) => {
+                self.free(*id);
+                None
+            }
+            _ => None,
+        };
         if let Err(e) = result {
             for (c, p) in parts.into_iter().enumerate() {
                 let _ = self.mesh.card(c).free(p);
@@ -2500,8 +2564,10 @@ where
             n,
             at,
             out,
+            np,
+            dense: kept.map(|r| (r, [32 * t, 0], 32 * t)),
         }));
-        if out != Elem::F32 || n % 32 != 0 || SUM_APART.load(std::sync::atomic::Ordering::Relaxed) {
+        if !fused {
             if let Err(e) = self.gather_for(id, "") {
                 self.free(id);
                 return Err(e);
@@ -2678,6 +2744,53 @@ where
             scalar: 0.0,
             scalar2: 0.0,
         };
+        let wrong = SUM_ONE_BLOCK.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some((r, at, w)) = h.dense {
+            // The other card's half read where it landed, dense (no op puts it back): `x + (own +
+            // other)` on each card. IEEE addition commutes, so card 1's `p1 + p0` is card 0's
+            // `p0 + p1`, the same bits.
+            let rids = self.rep_ids(r)?;
+            let mut out = Vec::new();
+            for c in 0..2 {
+                let parts = self.bufs[c].operand(h.ids[c])?;
+                let whole = self.bufs[c].operand(rids[c])?;
+                let tx = self.bufs[c].operand(x[c])?;
+                let other = whole.cols_view(at[c], w).map_err(TtError::from)?;
+                let own = tt_kernels::tensor::BlockOperand {
+                    tensor: &parts,
+                    at: [0, c * h.np],
+                    dims,
+                };
+                // The negative control: the own half read in place of the residual.
+                let third = match wrong {
+                    true => own,
+                    false => tt_kernels::tensor::BlockOperand::whole(&tx),
+                };
+                let made = self
+                    .mesh
+                    .card(c)
+                    .eltwise_blocks_dense_b_as(
+                        add,
+                        own,
+                        &other,
+                        h.m,
+                        Some(third),
+                        bf16.then_some(Elem::BF16),
+                    )
+                    .map_err(TtError::from);
+                match made {
+                    Ok(t) => out.push(self.bufs[c].insert_any(t)),
+                    Err(e) => {
+                        for (i, (id, _)) in out.into_iter().enumerate() {
+                            self.bufs[i].free(self.mesh.card(i), id);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            FUSED_ADDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return self.rep([out[0], out[1]]).map(Some);
+        }
         let mut out = Vec::new();
         for c in 0..2 {
             let block = |at: usize| BlockArg {
@@ -2689,12 +2802,7 @@ where
                 self.mesh.card(c),
                 add,
                 block(h.at[0]),
-                Some(block(
-                    match SUM_ONE_BLOCK.load(std::sync::atomic::Ordering::Relaxed) {
-                        true => h.at[0],
-                        false => h.at[1],
-                    },
-                )),
+                Some(block(if wrong { h.at[0] } else { h.at[1] })),
                 Some(BlockArg {
                     id: x[c],
                     at: [0, 0],
@@ -2942,6 +3050,13 @@ where
         };
         for (c, i) in card_ids {
             self.bufs[c].free(self.mesh.card(c), i);
+        }
+        if let Placed::Halves(HalvesSum {
+            dense: Some((r, _, _)),
+            ..
+        }) = &p
+        {
+            self.free(*r);
         }
         if let Some(g) = self.gathers.remove(&id) {
             // Free for exchange `exchanges + 2` on (module docs); a kept trace's stays its own.

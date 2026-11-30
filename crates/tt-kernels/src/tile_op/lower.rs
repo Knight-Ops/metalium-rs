@@ -230,6 +230,9 @@ fn tiles_of(a: &Access) -> Result<tt_isa::dm::record::TensorRef> {
         Layout::PackedRow(_) => Err(TensorError::Shape(
             "an operand read packed one row is not a tile edge".into(),
         )),
+        Layout::DenseRows { .. } => Err(TensorError::Shape(
+            "an operand read from a dense form is not a tile edge (element-wise ops only)".into(),
+        )),
     }
 }
 
@@ -247,6 +250,31 @@ fn read(
     held: bool,
     out: &mut Vec<[u32; 8]>,
 ) -> Result<()> {
+    // An element-wise operand read from a dense form (one tile row: the run's tiles are its
+    // tile columns), each tile's face rows into its slot.
+    if let Layout::DenseRows { dense, rows } = &a.layout {
+        let same = match (parallel, reductions, a.map) {
+            ([outer, inner], [], TileMap { rows: r, cols: c }) => {
+                r == Dim::Iter {
+                    iter: *outer,
+                    wrap: None,
+                } && c
+                    == Dim::Iter {
+                        iter: *inner,
+                        wrap: None,
+                    }
+                    && op.domain[*outer].tiles() == 1
+            }
+            _ => false,
+        };
+        if !same {
+            return Err(TensorError::Shape(
+                "a dense form read by anything but an element-wise op of one tile row".into(),
+            ));
+        }
+        out.extend(tensor::dense_reads(dense, *rows, run.clone(), at)?);
+        return Ok(());
+    }
     let r = tiles_of(a)?.encode();
     let tiles = |i: usize| op.domain[i].tiles();
     let len = run.len();
@@ -389,6 +417,9 @@ fn write(r: &Access, run: &std::ops::Range<usize>, at: u64, out: &mut Vec<[u32; 
         }
         Layout::PackedRow(twin) => {
             out.extend(tensor::packed_twin_writes(twin, run.start, run.len(), at))
+        }
+        Layout::DenseRows { .. } => {
+            unreachable!("a dense form is an operand's layout, never a result's")
         }
     }
 }

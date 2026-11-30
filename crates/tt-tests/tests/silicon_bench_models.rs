@@ -2202,6 +2202,11 @@ fn traced_generation_stream_ceiling() {
         true => format!("{tag}, no exchanges (timing only)"),
         false => tag,
     };
+    // The direct dense read's ABBA arm (T4 item 16), named in the keys.
+    let tag = match std::env::var("TT_TP_UNPACK").as_deref() {
+        Ok("apart") => format!("{tag}, dense half put back first"),
+        _ => tag,
+    };
     // The fused sum's ABBA arm (T4 item 16 (b)), named in the keys.
     let tag = match std::env::var("TT_TP_SUM").as_deref() {
         Ok("apart") => format!("{tag}, halves' sum apart"),
