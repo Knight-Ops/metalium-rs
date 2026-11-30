@@ -43,8 +43,27 @@ queues, multi-tile entries (13e: already 16 KiB).
 
 **What remains.** The step is now bound by what one card pays too: the replicated small ops (RMSNorm ~20 us, the
 RoPE group ~40, attention ~27 a layer) and every op's fixed costs and barriers (the profile's barriers ~1.2 ms a
-step), shared with one card, so fusion and the barrier work (G2, F3) move both. Inkling 2 Mini (T5) is not split
-yet: its MoE (experts dealt over the cards) and sliding-window attention need their own placement.
+step), shared with one card, so fusion and the barrier work (G2, F3) move both.
+
+**What a model past one card still needs** (the capacity use; everything above is batch-1 decode of a model that
+also fits one card):
+- [ ] **Inkling 2 Mini's own layers (T5):** the MoE's experts dealt by id over the cards, each card's routed product
+  over the experts it holds and the per-expert outputs exchanged then summed in one card's order (design: "Inkling 2
+  Mini across two cards" below); split forms for its sliding-window attention and looped layers. Not started.
+- [ ] **Prompt chunks over 32 rows:** a split product refuses more than 32 rows of `A`, so prefill runs in chunks of
+  32 (`TT_GEN_CHUNKS=32`). Longer chunks need their partials as whole tiles (17-32 rows already are) and their
+  attention by head.
+- [ ] **The other readers of a cache split by heads:** long-context attention's composition (its context a
+  `repack`) and batched generation's `write_state_block` are refused by name; batch 32 does not run split.
+- [ ] **The exchange list in GDDR:** a trace's exchanges must fit one list in E1's L1 (1,024 pieces, 512 entries).
+  The 1.7B uses 39%, an 8B 67-76%, the 14B class 98%, the 32B class 153% (refused). Design in T3's list-capacity
+  notes below. Not needed until a target model passes ~14B.
+- [ ] **A silicon run of a model that does not fit one card:** each card's GDDR budget (weights half, KV cache by
+  heads, traces), the load, and the step, bit for bit its one-card oracle where one exists (for Inkling, the BFP4
+  one-card run or burn-flex).
+- [ ] **Other architectures:** each model family names its projections and `K` splits once (`Llama::place_split` for
+  the Llama family: Llama, Qwen3, SmolLM2); a family with layers the engine cannot split (Qwen3.5's hybrid
+  attention, Gemma 4's) also needs those layers' split forms.
 
 **What landing needs:** merge `main` into `tp-mesh`; Burn conformance (`cargo xtask conformance --release`: the
 one-card routing changed only by the `TT_ROW_PARALLEL` knob, off by default, and the F32 split element-wise form
@@ -1277,7 +1296,8 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
         wait) is ~14 us; the senders' span is 1,187.7 us for 49 exchanges, **~24 us each: the 256 KiB of whole
         tiles moving at ~11 GB/s**. So the exchange is byte-bound, and the skew is its own echo: lever 3 (fewer
         bytes) removes both. Nothing to build for (1).
-     2. [ ] **The halves' sum fused into the residual's add (and RMSNorm's read).** Today one op of two SFPU
+     2. [x] **The halves' sum fused into the residual's add (and RMSNorm's read).** Built and kept as item 16 (b)
+        (`9fe72ad`, `kind_sfpu::ADD_ADD`, -0.27 ms a step); RMSNorm's read not fused. Today one op of two SFPU
         programs: `p0 + p1` (to the consumer's element) then `x + sum`. 13a's profile prices the residual add
         alone at 10.1-10.9 us (ops 38, 47 of `1796008950`), so **the sum costs ~6.5 us an op, ~0.32 ms a step, not
         0.84**. One three-operand program (`x + (p0 + p1)`, the sum kept F32 in the register: FP32 math, rounded
@@ -1604,15 +1624,15 @@ Design (2026-11-29, not built; after F2's silicon numbers):
   single-card greedy pick run on both cards: bit for bit, ties to the lower id as one card.
 - **Traces.** The decode step captured as a mesh trace (`Mesh::begin_trace`); its 97 exchanges' pieces must fit one
   loaded list (1,024 pieces: ~8 a row half today).
-- [ ] Tensor placement in `burn-tt` (`topology.rs`): one card, replicated, split along a dimension.
-- [x] Column views of one-tile-row tensors; products writing into them (step 1 above; silicon pending).
-- [ ] The decode step split: products by `N`, attention by head (each card its heads' KV cache), small ops replicated,
-  the head by vocabulary half with the logits gathered.
-- [ ] Packed BF16/BFP over the mesh (widened to F32 in `Topology::Cards` today; `Mesh::exchange` copies slots of any
-  format).
-- [ ] Gate: `silicon_tp_decode` (silicon only, cards 0 and 1, a `SMOKE` entry): tokens and logits bit for bit with the
-  single-card step of the same contract; burn-flex at model scale.
-- [ ] Measure: the split step against the single-card step, same build, same day. **Decides kill criterion 2.**
+- [x] Tensor placement in `burn-tt` (`topology.rs`): one card, replicated, split along a dimension (`burn_tt::tp`).
+- [x] Column views of one-tile-row tensors; products writing into them (step 1 above).
+- [x] The decode step split: products by `N`, attention by head (each card its heads' KV cache), small ops replicated,
+  the head by vocabulary half with the logits gathered; then the Megatron layout (item 14).
+- [x] Packed BF16/BFP over the mesh: BF16 activations and BFP8 weight parts cross as stored; the row-parallel partials
+  cross as F32 dense rows by design (item 15).
+- [x] Gate: `silicon_tp_decode` (silicon only, cards 0 and 1, a `SMOKE` entry): tokens and logits bit for bit with the
+  one-card oracle of the same contract; burn-flex at model scale.
+- [x] Measure: the split step against the single-card step, same build, same day: 7.19 ms against 7.55 (status above).
 
 ### T5. Inkling 2 Mini on two cards (plan only until T1-T3 land)
 See "Inkling 2 Mini" below.
