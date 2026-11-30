@@ -328,7 +328,6 @@ fn rebased(c0: usize, col0: usize) -> usize {
 }
 
 static K_HALF_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static SUM_APART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SUM_ONE_BLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static UNPACK_APART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -357,14 +356,6 @@ pub fn probe_fused_sum_one_block(on: bool) {
     SUM_ONE_BLOCK.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// A row-parallel product's halves summed at once (an op of their own) and the residual's add
-/// after, not fused (`ADD_ADD`, T4 item 16 (b)): `TT_TP_SUM=apart`, read when an engine starts,
-/// for the ABBA that decides the fused form (then deleted with the loser). Bit for bit either
-/// way. Process-wide.
-#[doc(hidden)]
-pub fn probe_sum_apart(on: bool) {
-    SUM_APART.store(on, std::sync::atomic::Ordering::Relaxed);
-}
 static HALVES_SWAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A negative control for the Megatron layout's products: card 1 reads its `K` half of `A` one
@@ -833,6 +824,7 @@ where
             "TT_TP_GATHER",
             "TT_TP_PARTIALS",
             "TT_TP_DENSE",
+            "TT_TP_SUM",
         ] {
             if let Ok(v) = std::env::var(retired) {
                 return Err(TtError::Device(format!(
@@ -850,18 +842,6 @@ where
                     "TT_TP_UNPACK={other}: `direct` (the default: the residual's add reads the \
                      other card's half where it lands, dense) or `apart` (put back in its rows \
                      first, T4 item 16's ABBA)"
-                )))
-            }
-            Err(_) => {}
-        }
-        match std::env::var("TT_TP_SUM").as_deref() {
-            Ok("fused") => probe_sum_apart(false),
-            Ok("apart") => probe_sum_apart(true),
-            Ok(other) => {
-                return Err(TtError::Device(format!(
-                    "TT_TP_SUM={other}: `fused` (the default: a row-parallel product's halves \
-                     summed into the residual's add, `ADD_ADD`) or `apart` (an op of their own, T4 \
-                     item 16 (b)'s ABBA)"
                 )))
             }
             Err(_) => {}
@@ -2490,9 +2470,7 @@ where
         }
         // The sum held for the residual's add, which then reads the other card's half where it
         // lands, still dense (no op puts it back: T4 item 16); else put back now.
-        let fused = out == Elem::F32
-            && n % 32 == 0
-            && !SUM_APART.load(std::sync::atomic::Ordering::Relaxed);
+        let fused = out == Elem::F32 && n % 32 == 0;
         let direct = fused && !UNPACK_APART.load(std::sync::atomic::Ordering::Relaxed);
         let dest = self.destination(1, 2 * 32 * t, Elem::F32);
         let result = (|| -> Result<(), TtError> {

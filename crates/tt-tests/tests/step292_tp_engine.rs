@@ -2510,9 +2510,8 @@ fn the_models_megatron_route_is_the_one_card_oracles_bit_for_bit() {
 /// partials as they lie (`kind_sfpu::ADD_ADD`, `x + (p0 + p1)`), the other card's half read where
 /// it landed, dense (`Session::eltwise_blocks_dense_b_as`: no op puts it back): bit for bit the
 /// one-card oracle's sum then its add (`x + s` and `s + x`), eager and in a trace replayed with
-/// new inputs, where it is one SFPU pass fewer than the sum made apart (`tp::probe_sum_apart`)
-/// and holds no `rows from dense` op, which putting the half back first
-/// (`tp::probe_unpack_apart`) does: all three the same bits; read by anything else (a download, a product) the sum is made first, the oracle's.
+/// new inputs, where the sum and the add are one SFPU pass and no `rows from dense` op, which
+/// putting the half back first (`tp::probe_unpack_apart`) adds: the same bits; read by anything else (a download, a product) the sum is made first, the oracle's.
 /// **Negative control:** the add reading a wrong operand (`tp::probe_fused_sum_one_block`) is not
 /// the oracle's.
 #[test]
@@ -2575,10 +2574,9 @@ fn a_held_sum_is_taken_by_the_residuals_add() {
         let (p, _) = e.matmul_dram(y, false, one, false).unwrap();
         e.download(p).unwrap();
         assert_eq!(e.download_bits(y).unwrap(), sum, "made for a product");
-        // In a trace: one op fewer than made apart, the same bits, every replay.
-        // `apart`: the sum an op of its own; `unpack`: the other half put back before the add.
-        let ops_of = |e: &mut E<'_>, apart: bool, unpack: bool| -> (usize, bool, Vec<Vec<u32>>) {
-            burn_tt::tp::probe_sum_apart(apart);
+        // In a trace: one SFPU pass, the same bits, every replay. `unpack`: the other half put
+        // back before the add.
+        let ops_of = |e: &mut E<'_>, unpack: bool| -> (usize, bool, Vec<Vec<u32>>) {
             burn_tt::tp::probe_unpack_apart(unpack);
             e.begin_trace().unwrap();
             let (y, _) = e.matmul_dram(xa, false, b, false).unwrap();
@@ -2587,7 +2585,6 @@ fn a_held_sum_is_taken_by_the_residuals_add() {
             // capture ends is made inside it (its replays must make it).
             e.free(y);
             let trace = e.end_trace().unwrap();
-            burn_tt::tp::probe_sum_apart(false);
             burn_tt::tp::probe_unpack_apart(false);
             let unpacks = e
                 .trace_ops(trace)
@@ -2621,15 +2618,13 @@ fn a_held_sum_is_taken_by_the_residuals_add() {
             e.free(z);
             (n_ops, unpacks, rounds)
         };
-        let (fused_ops, direct_unpacks, fused) = ops_of(e, false, false);
-        let (apart_ops, _, apart) = ops_of(e, true, false);
-        let (put_back_ops, put_back_unpacks, put_back) = ops_of(e, false, true);
-        assert_eq!(fused, apart, "fused and apart: the same bits every replay");
+        let (fused_ops, direct_unpacks, fused) = ops_of(e, false);
+        let (put_back_ops, put_back_unpacks, put_back) = ops_of(e, true);
         assert_eq!(
             fused, put_back,
             "read dense and put back: the same bits every replay"
         );
-        assert_eq!(fused_ops + 1, apart_ops, "fused: one SFPU pass fewer");
+        assert_eq!(fused_ops, 1, "the sum and its add: one SFPU pass");
         assert_eq!(put_back_ops, fused_ops, "put back: the same one pass");
         assert!(
             !direct_unpacks,

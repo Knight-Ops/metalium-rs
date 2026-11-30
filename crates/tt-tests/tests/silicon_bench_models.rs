@@ -2207,11 +2207,6 @@ fn traced_generation_stream_ceiling() {
         Ok("apart") => format!("{tag}, dense half put back first"),
         _ => tag,
     };
-    // The fused sum's ABBA arm (T4 item 16 (b)), named in the keys.
-    let tag = match std::env::var("TT_TP_SUM").as_deref() {
-        Ok("apart") => format!("{tag}, halves' sum apart"),
-        _ => tag,
-    };
     // The Megatron layout's one-card oracle (T4 item 14), named in the keys.
     let tag = match std::env::var("TT_ROW_PARALLEL").as_deref() {
         Ok("halves") => format!("{tag}, row-parallel halves"),

@@ -1426,6 +1426,23 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
        fewer than apart, the same bits; read by a download or a product, the sum made, the oracle's; **negative
        control** `tp::probe_fused_sum_one_block`, card 0's half read twice, differs); the model's route bit for
        bit the oracle with fused adds counted (`tp::probe_fused_adds` > 0).
+     - **(b) on silicon (coordinator, `9fe72ad`, cards 0 and 1, release, performance contract,
+       `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`): KEPT.** Correctness 12 of 12 (`silicon_tp_decode`, `step299` with
+       the fixed dealt-pack gate). Every split arm's digest `c708b02bac699b60`:
+
+       | arm | runs | step ms |
+       |---|---|--:|
+       | P, the sum an op of its own (`TT_TP_SUM=apart`, (a)'s step) | `1796022990`, `1796023675` | 7.504, 7.466 |
+       | **F, fused (`ADD_ADD`)** | `1796023220`, `1796023447` | **7.245, 7.180** |
+       | PN / FN, compute alone | `1796023904` / `1796024132` | 7.564 / 7.089 |
+       | A, one card | `1796024358` | 7.555 (`15722c463ea4d37f`) |
+
+       **F ~7.21 against P ~7.49: -0.27 ms**, predicted -0.15 to -0.3, kill below 0.1: kept. **Two cards ~7.21
+       against one card's 7.555: -4.5%.** Profile `1796024528` (F, card 0, `Step(64)`): replay 7,115 us; the
+       residual's add with the sum (op 46, `float_matmul + float_add`: the put-back and `ADD_ADD`) 13.5 us (was
+       22.4); `o` with its pack 18.4, `down` with its pack 37.0, the dense exchanges 4.9 / 5.4, `rms_norm` 20.3,
+       `qkv` 23.5, `gate|up` 28.3, `silu * up` 16.9, the RoPE group 40.0, attention 26.7. `TT_TP_SUM` deleted
+       (refused by name as retired), a failed-approaches row.
      - **The unpack removed (built 2026-11-30, ttsim-gated; no record or firmware change).** *Prediction
        (before building, from `1796021707`: the unpack, sum and add 22.4 us an op against ~17-18 without the
        unpack):* **-0.12 to -0.2 ms a step** (~3-5 us an op, 48 ops), on top of (b). **Kill:** less than 0.08 ms
@@ -1440,7 +1457,8 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
        reserve run held until the sum is taken or made: the cross-card rules unchanged) and the residual's add
        is one `ADD_ADD` a card reading it there (`x + (own + other)`; IEEE addition commutes, so card 1's
        `p1 + p0` is card 0's `p0 + p1`); any other reader, or a capture's end, puts the half back first and
-       makes the sum. `TT_TP_UNPACK=apart` (`tp::probe_unpack_apart`) keeps (b)'s put-back for the ABBA.
+       makes the sum. `TT_TP_UNPACK=apart` (`tp::probe_unpack_apart`) keeps (b)'s put-back for the ABBA (the
+       arm `9fe72ad`'s F measured, ~7.21 ms).
        **Gates (ttsim):** `step299::an_operand_read_from_its_dense_form_is_its_tiles` (`ADD` and `ADD_ADD`,
        1 and 7 rows, `N` 2,048 and 96, specials: bit for bit the op over the tiles; **negative control**
        the dense form read 16 bytes late differs; refusals by name: `a` of another row count, more than 16
