@@ -165,6 +165,18 @@ pub(crate) fn kmd_factory(device: TtDevice, config: &TtConfig) -> Result<EngineF
             config.elementwise,
             config.matmul,
         ))),
+        Topology::TensorParallel { cards } => {
+            if config.elementwise != ElementwiseMode::Sfpu || config.matmul != MatmulMode::Fast {
+                return Err(TtError::unsupported(
+                    "a tensor-parallel device runs the SFPU element-wise mode and fast products",
+                ));
+            }
+            Ok(Box::new(crate::tp::kmd_tp_engine(
+                cards,
+                config.route,
+                config.fidelity,
+            )))
+        }
         Topology::Cards {
             cards,
             compute,

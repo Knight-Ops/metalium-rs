@@ -44,6 +44,17 @@ pub enum DmError {
         list: u32,
         code: u32,
     },
+    /// The mover's list ring (`ring` entries, `tt_isa::dm::LIST_MAX`, and its
+    /// `tt_isa::dm::QUEUE_LEN` slots) has no room for `need` more entries
+    /// unless list `held` finishes first, and `held` waits for the host
+    /// ([`DataMover::enqueue_held`]: a gate the host opens after queueing):
+    /// waiting would never end. Queue less, or open the gate
+    /// ([`DataMover::release_held`]) first.
+    RingFull {
+        need: u32,
+        ring: u32,
+        held: u32,
+    },
 }
 
 impl From<TransportError> for DmError {
@@ -71,6 +82,12 @@ impl std::fmt::Display for DmError {
                     "queued list {list} failed (code {code}); the queue has stopped"
                 )
             }
+            DmError::RingFull { need, ring, held } => write!(
+                f,
+                "the mover's {ring}-entry list ring has no room for {need} more entries until \
+                 list {held} finishes, and list {held} waits for the host (a gate not yet \
+                 opened): queue less, or open the gate first"
+            ),
         }
     }
 }
@@ -239,6 +256,15 @@ pub struct DataMover<N: NocId> {
     /// Where this mover's [`op::WRITE_L1`] entries may write ([`DataMover::set_l1_writes`]): none
     /// until the session says.
     l1_writes: L1Writes,
+    /// Lists queued whose completion the host must enable ([`DataMover::enqueue_held`]) and
+    /// has not yet ([`DataMover::release_held`]).
+    held: Vec<u32>,
+    /// The Ethernet tiles this mover's [`op::WRITE_L1`] and [`op::CREDIT`] entries may reach
+    /// ([`DataMover::set_eth_writes`]): none until a ring names them.
+    eth_writes: EthWrites,
+    /// The NIU its writes go out on, as last set ([`DataMover::set_write_noc`]): an Ethernet
+    /// tile is written only on NoC #1.
+    write_noc: std::cell::Cell<WriteNoc>,
     /// What this mover's lists may name in L1, as the host checks them: `tt_isa::l1::DATA`, or
     /// `tt_isa::l1::TRACE_ARENA` while a capture plans into it ([`DataMover::set_arena`]).
     arena: tt_isa::l1::Region,
@@ -374,6 +400,9 @@ impl<N: NocId> DataMover<N> {
             write_at: 0,
             caps,
             l1_writes: L1Writes::default(),
+            held: Vec::new(),
+            eth_writes: EthWrites::default(),
+            write_noc: std::cell::Cell::new(WriteNoc::Noc0),
             arena: tt_isa::l1::DATA,
             deadline: Duration::from_secs(1),
         })
@@ -401,6 +430,19 @@ impl<N: NocId> DataMover<N> {
             return Err(DmError::Invalid(dm::error::RANGE));
         }
         self.l1_writes = writes;
+        Ok(())
+    }
+
+    /// Let this mover's [`op::WRITE_L1`] and [`op::CREDIT`] entries reach the Ethernet tiles of
+    /// `writes` (into their ring's TX slots and doorbell, which the card's decode checks:
+    /// `tt_isa::eth::tensix_may_write`, `tensix_may_credit`). NC's only, and only while its writes
+    /// go out on NoC #1 ([`DataMover::set_write_noc`]), checked as each list is: E1 is on NoC #1,
+    /// and base firmware on E0 uses NoC #0. Host state only.
+    pub fn set_eth_writes(&mut self, writes: EthWrites) -> Result<()> {
+        if self.mover != dm::Mover::NC && !writes.tiles.is_empty() {
+            return Err(DmError::Invalid(dm::error::DIRECTION));
+        }
+        self.eth_writes = writes;
         Ok(())
     }
 
@@ -530,6 +572,7 @@ impl<N: NocId> DataMover<N> {
             WriteNoc::Alternate => dm::write_noc::ALTERNATE,
         };
         d.write32(w, self.tile, self.mover.at(dm::WRITE_NOC), word)?;
+        self.write_noc.set(noc);
         Ok(())
     }
 
@@ -677,7 +720,20 @@ impl<N: NocId> DataMover<N> {
             }
             if n == 1 {
                 decode_contained(self.arena, usable, entries[i]).map_err(DmError::Invalid)?;
-                if matches!(
+                let e = entries[i];
+                let ethernet = matches!(e[0], op::WRITE_L1 | op::CREDIT)
+                    && u8::try_from(e[1])
+                        .ok()
+                        .zip(u8::try_from(e[2]).ok())
+                        .is_some_and(|(x, y)| tt_isa::noc::grid::is_ethernet_translated(x, y));
+                if ethernet {
+                    if mover != dm::Mover::NC || self.write_noc.get() != WriteNoc::Noc1 {
+                        return Err(DmError::Invalid(dm::error::DIRECTION));
+                    }
+                    if !self.eth_writes.tiles.contains(&(e[1] as u8, e[2] as u8)) {
+                        return Err(DmError::Invalid(dm::error::RANGE));
+                    }
+                } else if matches!(
                     entries[i][0],
                     op::WRITE_L1 | op::WRITE_L1_MCAST | op::READ_L1 | op::CREDIT
                 ) && !self.l1_writes.admits(entries[i])
@@ -715,6 +771,48 @@ impl<N: NocId> DataMover<N> {
     ) -> Result<u32> {
         self.check(entries)?;
         self.enqueue_checked(d, w, entries)
+    }
+
+    /// [`DataMover::enqueue`] for a list whose completion **the host** must enable -- one held at
+    /// a gate (`op::WAIT_CREDIT` on a word the host sets once everything is queued) or any other
+    /// wait only the host ends. It must fit the ring now, with nothing to wait for; and until
+    /// [`DataMover::release_held`], an enqueue that would have to wait for room is refused
+    /// ([`DmError::RingFull`]) rather than left waiting for a list that cannot finish (two gated
+    /// benches deadlocked so: a 513-entry list in two chunks behind the 512-entry ring,
+    /// `docs/learnings/silicon-operating-notes.md`).
+    pub fn enqueue_held<T: Transport>(
+        &mut self,
+        d: &mut Device<T>,
+        w: &Window,
+        entries: &[[u32; 8]],
+    ) -> Result<u32> {
+        self.check(entries)?;
+        let n = entries.len() as u32;
+        let fits = |m: &Self| m.room(n).is_some() && m.in_flight.len() < dm::QUEUE_LEN as usize;
+        if !fits(self) {
+            self.refresh(d, w)?;
+        }
+        if !fits(self) {
+            return Err(DmError::RingFull {
+                need: n,
+                ring: dm::LIST_MAX,
+                held: self
+                    .held
+                    .first()
+                    .copied()
+                    .or(self.in_flight.front().map(|f| f.0))
+                    .unwrap_or(0),
+            });
+        }
+        let list = self.enqueue_checked(d, w, entries)?;
+        self.held.push(list);
+        Ok(list)
+    }
+
+    /// The host has enabled list `list` ([`DataMover::enqueue_held`]): its gate is open, and an
+    /// enqueue may wait for it again.
+    pub fn release_held(&mut self, list: u32) {
+        self.held.retain(|&h| h != list);
     }
 
     /// Check `entries` as [`DataMover::enqueue`] will before it writes them:
@@ -798,7 +896,17 @@ impl<N: NocId> DataMover<N> {
                 refreshed = true;
                 continue;
             }
-            // Full: wait for the oldest list, which frees its slot and entries.
+            // Full: wait for the oldest list, which frees its slot and entries -- unless a
+            // list the host must enable is still queued: then the wait would never end.
+            self.held
+                .retain(|h| self.in_flight.iter().any(|f| f.0 == *h));
+            if let Some(&held) = self.held.first() {
+                return Err(DmError::RingFull {
+                    need: n,
+                    ring: dm::LIST_MAX,
+                    held,
+                });
+            }
             let oldest = self
                 .in_flight
                 .front()
@@ -1031,6 +1139,26 @@ impl<N: NocId> DataMover<N> {
     pub fn stop<T: Transport>(self, d: &mut Device<T>, w: &Window) -> Result<()> {
         d.set_core_reset(w, self.tile, self.mover.core, true)?;
         Ok(())
+    }
+}
+
+/// The Ethernet tiles a mover may write and credit ([`DataMover::set_eth_writes`]): each by
+/// its translated coordinate (`tt_isa::eth::EthTile::translated`), which only an enabled tile
+/// of this chip's ARC set has, and only those whose E1 runs a ring. What in them is the card's
+/// decode (the ring's TX slots and doorbell).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EthWrites {
+    pub tiles: Vec<(u8, u8)>,
+}
+
+impl EthWrites {
+    /// The translated coordinates of `tiles`; `None` if one has none (ttsim's E12 and E13).
+    pub fn of(tiles: &[tt_isa::eth::EthTile]) -> Option<Self> {
+        let tiles = tiles
+            .iter()
+            .map(|t| t.translated())
+            .collect::<Option<Vec<_>>>()?;
+        Some(EthWrites { tiles })
     }
 }
 

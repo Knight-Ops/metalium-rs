@@ -385,6 +385,151 @@ pub fn report_rate(key: &str, timed: &str, bytes: f64, us: Stats, peak: Option<&
     .emit();
 }
 
+/// Where a [`UnitStream`] reads and lands: from `base` in each channel, into a ring of whole entries
+/// from `l1`, `l1_span` bytes long.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamRegion {
+    pub base: u64,
+    pub l1: u32,
+    pub l1_span: u32,
+}
+
+/// The channels a [`UnitStream`] deals its units over: all eight.
+pub const UNIT_STREAM_CHANNELS: usize = 8;
+
+/// One decode product's weight share on each of `units` units, as the per-unit GDDR read meter
+/// streams it (`silicon_bench_memory::decode_unit_read_rate`, its mechanics gated on ttsim by
+/// `step301_unit_read_meter`; `docs/plans/tensor-parallelism.md` T4 item 13d).
+///
+/// Unit `t`'s share is `entries` plain `READ`s of `len` bytes, contiguous in channel
+/// `(t + shift) % 8`, as a weight laid by column keeps column `j` in channel `j % 8`; the units
+/// sharing a channel are stacked by `t / 8` from the region's base. A unit reads its share front to
+/// back, the port rotating `i % 3` as `record::GATHER`'s does (the mover maps the port NoC #0 does
+/// not own to one it does, `DramChannel::port_for`: reads stay on NoC #0's endpoints). Entry `i`
+/// lands in ring slot `i % slots`. `shift` moves one unit over the channels: a lone reader's rate by
+/// the channel it reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnitStream {
+    pub units: usize,
+    pub len: u32,
+    pub entries: u32,
+    pub shift: u8,
+    pub at: StreamRegion,
+}
+
+impl UnitStream {
+    /// `bytes` a unit, rounded up to whole `len`-byte entries, on `units` units; refused by name
+    /// where the meter could not run it as one list a unit or could not check what landed.
+    pub fn new(
+        units: usize,
+        bytes: u32,
+        len: u32,
+        shift: u8,
+        at: StreamRegion,
+    ) -> Result<UnitStream, String> {
+        let refuse = |why: String| Err(format!("unit stream: {why}"));
+        if units == 0 || bytes == 0 {
+            return refuse(format!("{units} units of {bytes} bytes: nothing to read"));
+        }
+        if len == 0 || len % 64 != 0 {
+            return refuse(format!(
+                "entries of {len} bytes: a positive multiple of 64, as every tile slot is"
+            ));
+        }
+        if len > at.l1_span {
+            return refuse(format!(
+                "entries of {len} bytes: larger than the {}-byte ring",
+                at.l1_span
+            ));
+        }
+        if shift as usize >= UNIT_STREAM_CHANNELS {
+            return refuse(format!("a shift of {shift}: below {UNIT_STREAM_CHANNELS}"));
+        }
+        let entries = bytes.div_ceil(len);
+        // One list a unit: its barrier, then its reads.
+        let most = tt_isa::dm::LIST_MAX - 1;
+        if entries > most {
+            return refuse(format!(
+                "{entries} entries of {len} bytes: a list holds {most} after its barrier"
+            ));
+        }
+        let s = UnitStream {
+            units,
+            len,
+            entries,
+            shift,
+            at,
+        };
+        if s.at.base + s.extent() > u32::MAX as u64 {
+            return refuse(format!(
+                "{} bytes a channel from {:#x}: past a read's 32-bit offset",
+                s.extent(),
+                s.at.base
+            ));
+        }
+        Ok(s)
+    }
+
+    /// The bytes a unit reads: whole entries.
+    pub fn bytes(&self) -> u64 {
+        self.entries as u64 * self.len as u64
+    }
+
+    /// The index (into the channels' list) of the channel unit `t` reads.
+    pub fn channel(&self, t: usize) -> usize {
+        (t + self.shift as usize) % UNIT_STREAM_CHANNELS
+    }
+
+    /// Where unit `t`'s entry `i` reads in its channel.
+    pub fn offset(&self, t: usize, i: u32) -> u64 {
+        self.at.base + (t / UNIT_STREAM_CHANNELS) as u64 * self.bytes() + (i * self.len) as u64
+    }
+
+    /// The ring's slots.
+    pub fn slots(&self) -> u32 {
+        self.at.l1_span / self.len
+    }
+
+    /// Where entry `i` lands.
+    pub fn slot(&self, i: u32) -> u32 {
+        self.at.l1 + (i % self.slots()) * self.len
+    }
+
+    /// The bytes each channel must hold from the base: its stacked shares.
+    pub fn extent(&self) -> u64 {
+        self.units.div_ceil(UNIT_STREAM_CHANNELS) as u64 * self.bytes()
+    }
+
+    /// The entries whose slots no later entry of the list overwrites: what a check reads back.
+    pub fn last(&self) -> std::ops::Range<u32> {
+        self.entries.saturating_sub(self.slots())..self.entries
+    }
+
+    /// Unit `t`'s reads, `channels` the card's usable channel numbers in order (eight).
+    pub fn reads(&self, t: usize, channels: &[u8]) -> Vec<[u32; 8]> {
+        assert_eq!(
+            channels.len(),
+            UNIT_STREAM_CHANNELS,
+            "the layout deals over eight channels"
+        );
+        let ch = channels[self.channel(t)] as u32;
+        (0..self.entries)
+            .map(|i| {
+                [
+                    tt_isa::dm::op::READ,
+                    ch,
+                    i % 3,
+                    self.offset(t, i) as u32,
+                    self.slot(i),
+                    self.len,
+                    0,
+                    0,
+                ]
+            })
+            .collect()
+    }
+}
+
 #[cfg(feature = "silicon")]
 pub use silicon::*;
 
@@ -524,5 +669,77 @@ mod tests {
         assert!((c.gddr_card().unwrap().bytes_per_sec - 512e9).abs() < 1e6);
         // 1350 bytes in one microsecond of a 1350 MHz counter.
         assert!((c.rate(1350.0, 1350.0) - 1.35e9).abs() < 1.0);
+    }
+
+    const AT: StreamRegion = StreamRegion {
+        base: 64 << 20,
+        l1: 0x2_0000,
+        l1_span: 0x4_0000,
+    };
+
+    /// Each unit's share contiguous in its channel, the units on a channel stacked, the ring's
+    /// last whole lap what a check reads.
+    #[test]
+    fn a_unit_stream_lays_each_share_in_one_channel() {
+        let chans: Vec<u8> = (0..8).collect();
+        // A column of `o` (64 BFP8 tiles) on 17 units, 16 KiB entries.
+        let s = UnitStream::new(17, 73_728, 16_384, 0, AT).unwrap();
+        assert_eq!((s.entries, s.bytes()), (5, 81_920));
+        assert_eq!((s.channel(0), s.channel(9), s.channel(16)), (0, 1, 0));
+        assert_eq!(s.extent(), 3 * 81_920);
+        let r = s.reads(16, &chans);
+        assert_eq!(r.len(), 5);
+        for (i, e) in r.iter().enumerate() {
+            let i = i as u32;
+            assert_eq!(e[0], tt_isa::dm::op::READ);
+            assert_eq!((e[1], e[2]), (0, i % 3));
+            assert_eq!(e[3] as u64, AT.base + 2 * 81_920 + (i * 16_384) as u64);
+            assert_eq!((e[4], e[5]), (AT.l1 + i * 16_384, 16_384));
+        }
+        assert_eq!(s.last(), 0..5);
+        // Tile-sized entries wrap the ring: only its last lap is checked.
+        let t = UnitStream::new(1, 294_912, 1152, 5, AT).unwrap();
+        assert_eq!((t.entries, t.slots(), t.channel(0)), (256, 227, 5));
+        assert_eq!(t.last(), 29..256);
+        assert_eq!(t.slot(227), AT.l1);
+        assert_eq!(t.reads(0, &chans)[0][1], 5);
+    }
+
+    /// The configurations the meter cannot run as one list a unit, or check, are refused by name.
+    #[test]
+    fn a_unit_stream_refuses_what_it_cannot_run() {
+        let refused = |r: Result<UnitStream, String>, what: &str| {
+            let e = r.unwrap_err();
+            assert!(e.contains(what), "{e}");
+        };
+        refused(UnitStream::new(0, 1024, 1024, 0, AT), "nothing to read");
+        refused(UnitStream::new(1, 0, 1024, 0, AT), "nothing to read");
+        refused(
+            UnitStream::new(1, 4096, 1000, 0, AT),
+            "a positive multiple of 64",
+        );
+        refused(
+            UnitStream::new(1, 4096, 0, 0, AT),
+            "a positive multiple of 64",
+        );
+        refused(
+            UnitStream::new(1, 1 << 20, 0x8_0000, 0, AT),
+            "larger than the",
+        );
+        refused(UnitStream::new(1, 4096, 1024, 8, AT), "a shift of 8");
+        refused(UnitStream::new(1, 1 << 20, 1024, 0, AT), "a list holds 511");
+        let high = StreamRegion {
+            base: 0xFFF0_0000,
+            ..AT
+        };
+        refused(
+            UnitStream::new(8, 1 << 20, 65_536, 0, high),
+            "32-bit offset",
+        );
+        // The largest list fits: 511 entries.
+        assert_eq!(
+            UnitStream::new(1, 511 * 1024, 1024, 0, AT).unwrap().entries,
+            511
+        );
     }
 }

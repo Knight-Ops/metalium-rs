@@ -2777,6 +2777,117 @@ impl ProfileReport {
         }
     }
 
+    /// The products (ops that read a `B`, or whose description names a matmul: under
+    /// `TT_PROBE_STREAM=skip` they read none), each class (label, what, units and `B` bytes) a row of
+    /// means over its ops: what a unit reads of `B` in the op's span against what it read ahead,
+    /// and the span's parts beside its slowest unit's work and math (`docs/plans/tensor-parallelism.md`
+    /// T4 item 13d). A unit whose `B` was read ahead reads nothing of it in the span, so `B`'s
+    /// bytes over the span is not a read rate; the slowest unit's own reads over its own work are.
+    fn products_table(&self, out: &mut String, t: &TraceSamples, medians: &[Option<OpTime>]) {
+        #[derive(Default)]
+        struct Class {
+            ops: u64,
+            b: u64,
+            ahead: u64,
+            span: u64,
+            barrier: u64,
+            kernels: u64,
+            control: u64,
+            data: u64,
+            work: u64,
+            push: u64,
+            drain: u64,
+            /// The slowest unit's `B` read in the span, and all it read there (`A` too).
+            b_in_span: u64,
+            read_in_span: u64,
+            median_work: u64,
+        }
+        let per_op = t.unit_medians();
+        let mut classes: BTreeMap<(&str, &str, usize, u64), Class> = BTreeMap::new();
+        for ((o, m), units) in t.ops.iter().zip(medians).zip(&per_op) {
+            let (Some(m), false) = (m, units.is_empty()) else {
+                continue;
+            };
+            // A product reads a `B`, or is one with its reads skipped (`TT_PROBE_STREAM=skip`).
+            if o.bytes.b == 0 && !o.what.contains("matmul") {
+                continue;
+            }
+            let mut work: Vec<&UnitMedian> = units.iter().collect();
+            work.sort_by_key(|u| (u.work, u.unit));
+            let slowest = work[work.len() - 1];
+            let mine = o.unit_bytes(slowest.unit).copied().unwrap_or_default();
+            let c = classes
+                .entry((o.label, o.what, o.units, o.bytes.b))
+                .or_default();
+            c.ops += 1;
+            c.b += o.bytes.b;
+            c.ahead += o.bytes.ahead.min(o.bytes.b);
+            c.span += m.span;
+            c.barrier += m.barrier;
+            c.kernels += m.kernels;
+            c.control += m.control;
+            c.data += m.data;
+            c.work += slowest.work;
+            c.push += slowest.push;
+            c.drain += slowest.drain;
+            c.b_in_span += mine.b.saturating_sub(mine.ahead);
+            c.read_in_span += o.unit_span_bytes(slowest.unit);
+            c.median_work += work[work.len() / 2].work;
+        }
+        if classes.is_empty() {
+            return;
+        }
+        let mut rows: Vec<_> = classes.into_iter().collect();
+        rows.sort_by_key(|(_, c)| std::cmp::Reverse(c.span));
+        let _ = writeln!(
+            out,
+            "\nProducts: a unit's `B` in the op's span against what it read ahead, and the span's \
+             parts (means over a class's ops; each op's slowest unit by its own stamps). `B` a unit \
+             over the span is what a reader of bytes and spans would call the rate; a unit whose `B` \
+             was read ahead reads none of it in the span, which is then its `K` chain (the math \
+             role's push, which waits behind the unpacker and so behind data) and the op's fixed \
+             costs (T4 item 13d):\n\n\
+             | label | what | ops | units | `B` a unit, KB | read ahead | span us | barrier / kernels / \
+             control / data us | `B` a unit over the span, GB/s | slowest unit's work us | its push us | \
+             its drain us | its `B` in the span, KB | its reads in the span over its work, GB/s | \
+             median unit's work us |\n\
+             |---|---|--:|--:|--:|--:|--:|---|--:|--:|--:|--:|--:|--:|--:|"
+        );
+        for ((label, what, units, _), c) in rows {
+            let n = c.ops as f64;
+            let each = |v: u64| self.us(v) / n;
+            let per_unit = c.b as f64 / c.ops as f64 / units.max(1) as f64;
+            let _ = writeln!(
+                out,
+                "| {} | {what} | {} | {units} | {:.1} | {} | {:.1} | {:.1} / {:.1} / {:.1} / {:.1} | \
+                 {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} |",
+                if label.is_empty() {
+                    "(unlabelled)"
+                } else {
+                    label
+                },
+                c.ops,
+                per_unit / 1e3,
+                match c.b {
+                    0 => "-".to_string(),
+                    b => format!("{:.0}%", 100.0 * c.ahead as f64 / b as f64),
+                },
+                each(c.span),
+                each(c.barrier),
+                each(c.kernels),
+                each(c.control),
+                each(c.data),
+                per_unit / each(c.span).max(f64::MIN_POSITIVE) / 1e3,
+                each(c.work),
+                each(c.push),
+                each(c.drain),
+                c.b_in_span as f64 / n / 1e3,
+                gbps(c.read_in_span, self.us(c.work)),
+                each(c.median_work),
+            );
+        }
+    }
+
     /// A trace's GDDR reads card-wide over its replays ([`TraceSamples::reads`]): in all, how long
     /// the card read at what share of [`CARD_READ_GBPS`] (each op's span in [`READ_BINS`] parts),
     /// and by label, against what the label's ops read in their own spans.
@@ -3900,6 +4011,7 @@ impl ProfileReport {
             self.reads_table(&mut out, t, &medians);
             self.tails_table(&mut out, t, &medians);
             self.skew_table(&mut out, t);
+            self.products_table(&mut out, t, &medians);
             self.push_table(&mut out, t);
             self.pipeline_table(&mut out, t);
             let mut top: Vec<(usize, &OpTime)> = medians
@@ -5207,6 +5319,143 @@ mod tests {
             ..TraceSamples::default()
         };
         report.f3_lines(&mut none, &blind, &[Some(time(40))]);
+        assert!(none.is_empty());
+    }
+
+    /// T4 item 13d: a product whose `B` was read ahead shows none of it in its slowest unit's span,
+    /// one that reads in its span shows its unit's rate over its own work, and an op that reads no
+    /// `B` is no product.
+    #[test]
+    fn the_products_table_sets_a_units_reads_against_its_span() {
+        let bytes = |read: u64, b: u64, ahead: u64| OpBytes {
+            read,
+            b,
+            ahead,
+            ..OpBytes::default()
+        };
+        let op = |what, b: u64, ahead: u64, per_unit: Vec<(u16, OpBytes)>| OpInfo {
+            label: "float_matmul",
+            what,
+            units: 2,
+            bytes: bytes(b, b, ahead),
+            unit_bytes: per_unit,
+            writes_unread: Vec::new(),
+        };
+        let unit = |unit, work, push| UnitTime {
+            unit,
+            work,
+            wait: 0,
+            push,
+            drain: 1,
+            words: 0,
+            writer: 0,
+        };
+        let t = TraceSamples {
+            ops: vec![
+                // `o`: 2 MB of `B`, all read ahead; unit 1 the slowest.
+                op(
+                    "ahead",
+                    2_000_000,
+                    2_000_000,
+                    vec![
+                        (0, bytes(1_000_000, 1_000_000, 1_000_000)),
+                        (1, bytes(1_000_000, 1_000_000, 1_000_000)),
+                    ],
+                ),
+                // `down`: 2 MB read in the span; unit 0 the slowest, 1 MB in 200 us.
+                op(
+                    "in span",
+                    2_000_000,
+                    0,
+                    vec![
+                        (0, bytes(1_000_000, 1_000_000, 0)),
+                        (1, bytes(1_000_000, 1_000_000, 0)),
+                    ],
+                ),
+                // A product whose reads were skipped: still a product, nothing read ahead.
+                OpInfo {
+                    label: "float_matmul",
+                    what: "matmul gather",
+                    units: 2,
+                    bytes: bytes(0, 0, 0),
+                    unit_bytes: Vec::new(),
+                    writes_unread: Vec::new(),
+                },
+                // No `B`: not a product.
+                OpInfo {
+                    label: "float_add",
+                    what: "eltwise",
+                    units: 2,
+                    bytes: bytes(4096, 0, 0),
+                    unit_bytes: Vec::new(),
+                    writes_unread: Vec::new(),
+                },
+            ],
+            units: vec![
+                vec![unit(0, 10, 4), unit(1, 12, 5)],
+                vec![unit(0, 200, 150), unit(1, 100, 80)],
+                vec![unit(0, 8, 6), unit(1, 7, 5)],
+                vec![unit(0, 5, 0), unit(1, 5, 0)],
+            ],
+            ..TraceSamples::default()
+        };
+        let time = |span, barrier| OpTime {
+            span,
+            barrier,
+            kernels: 3,
+            control: 1,
+            data: span - barrier - 4,
+            ..OpTime::default()
+        };
+        let report = ProfileReport {
+            ticks_per_us: 1.0,
+            ..Default::default()
+        };
+        let mut out = String::new();
+        report.products_table(
+            &mut out,
+            &t,
+            &[
+                Some(time(100, 20)),
+                Some(time(250, 40)),
+                Some(time(10, 1)),
+                Some(time(9, 2)),
+            ],
+        );
+        // 1 MB a unit over a 100 us span reads as 10 GB/s; the slowest unit read none of it there.
+        assert!(
+            out.contains(
+                "| float_matmul | ahead | 1 | 2 | 1000.0 | 100% | 100.0 | 20.0 / 3.0 / 1.0 / 76.0 | \
+                 10.0 | 12.0 | 5.0 | 1.0 | 0.0 | 0.0 | 12.0 |"
+            ),
+            "{out}"
+        );
+        // Read in the span: the slowest unit's 1 MB over its 200 us is 5 GB/s.
+        assert!(
+            out.contains(
+                "| float_matmul | in span | 1 | 2 | 1000.0 | 0% | 250.0 | 40.0 / 3.0 / 1.0 / 206.0 | \
+                 4.0 | 200.0 | 150.0 | 1.0 | 1000.0 | 5.0 | 200.0 |"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "| float_matmul | matmul gather | 1 | 2 | 0.0 | - | 10.0 | 1.0 / 3.0 / 1.0 / 5.0 | \
+                 0.0 | 8.0 | 6.0 | 1.0 | 0.0 | 0.0 | 8.0 |"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("float_add"), "{out}");
+        // The longest span first.
+        assert!(out.find("in span").unwrap() < out.find("| ahead |").unwrap());
+        // Nothing that reads a `B`: no table.
+        let mut none = String::new();
+        let small = TraceSamples {
+            ops: vec![t.ops[3].clone()],
+            units: vec![t.units[3].clone()],
+            ..TraceSamples::default()
+        };
+        report.products_table(&mut none, &small, &[Some(time(9, 2))]);
         assert!(none.is_empty());
     }
 

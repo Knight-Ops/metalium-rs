@@ -416,9 +416,33 @@ impl TileOp {
     /// The op's work: its result allocated, its items dealt over `units` ([`distribute::deal`])
     /// and each run lowered to a job ([`lower::jobs`]).
     pub fn build(&mut self, alloc: &mut DramAlloc, units: usize, overlap: Overlap) -> Result<Work> {
+        self.build_into(alloc, units, overlap, None)
+    }
+
+    /// [`TileOp::build`] with its result written into `into` where given (a tensor the caller
+    /// holds, or a view of one: [`DramTensor::cols_view`]), of the result's shape and element;
+    /// the work's `out` then names `into`'s slots and owns none of them.
+    pub fn build_into(
+        &mut self,
+        alloc: &mut DramAlloc,
+        units: usize,
+        overlap: Overlap,
+        into: Option<&DramTensor>,
+    ) -> Result<Work> {
         self.check()?;
         let ([rows, cols], elem) = self.out;
-        let out = DramTensor::alloc_elem(alloc, rows, cols, elem)?;
+        let out = match into {
+            Some(t) => {
+                if [t.rows, t.cols] != [rows, cols] || t.elem != elem {
+                    return Err(TensorError::Shape(format!(
+                        "a [{rows}, {cols}] {elem:?} result into a [{}, {}] {:?} tensor",
+                        t.rows, t.cols, t.elem
+                    )));
+                }
+                t.alias()
+            }
+            None => DramTensor::alloc_elem(alloc, rows, cols, elem)?,
+        };
         if let Some(first) = self.results.first_mut() {
             first.layout = Layout::Tiles(out.tensor_ref());
         }

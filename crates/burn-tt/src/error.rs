@@ -257,6 +257,12 @@ impl From<tt_kernels::mesh_trace::MeshTraceError> for TtError {
     }
 }
 
+impl From<tt_kernels::mesh::MeshError> for TtError {
+    fn from(e: tt_kernels::mesh::MeshError) -> Self {
+        TtError::Device(format!("tensor-parallel mesh: {e}"))
+    }
+}
+
 impl From<tt_kernels::link::LinkError> for TtError {
     fn from(e: tt_kernels::link::LinkError) -> Self {
         TtError::Device(e.to_string())

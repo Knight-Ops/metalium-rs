@@ -25,6 +25,9 @@
 //!   the previous round's other half has arrived. A split decode step's
 //!   gather is this plus a mover's `CREDIT` and `WAIT_CREDIT` and a barrier.
 //! * `gddr_hop`: the one-link ping-pong GDDR to GDDR.
+//! * `ping_pong_pieces`: the one-link ping-pong of strided 32- and 64-byte
+//!   pieces against one transfer of their bytes: E1's small-request rate,
+//!   which the row form of a decode row's gather waits for.
 
 #![cfg(feature = "silicon")]
 
@@ -682,6 +685,137 @@ fn ping_pong_striped() {
                     p.park(l);
                 }
             }
+        }
+    });
+}
+
+/// Pieces in the small-request meter's lists, and their sizes: a decode row's half as its face
+/// rows (`docs/plans/tensor-parallelism.md` T4 item 7, "the row form") is two runs a tile, 32
+/// bytes each in BF16 and 64 in F32.
+const PIECE_COUNTS: [u32; 3] = [32, 128, 256];
+const PIECE_LENS: [u32; 2] = [32, 64];
+/// Pieces a tile apart's face row: consecutive pieces 1 KiB apart on both sides.
+const PIECE_STRIDE: u32 = 1 << 10;
+
+/// One end's list of the meter: `n` pieces of `len` bytes, `PIECE_STRIDE` apart, from `from` on
+/// one card into the same offsets of `to` on the other, ringing the partner on arrival; or, with
+/// `dense`, the same bytes as one transfer.
+fn strided_entry(
+    src: (NocCoord<Noc0>, u32),
+    dst: (NocCoord<Noc0>, u32),
+    n: u32,
+    len: u32,
+    dense: bool,
+) -> tt_kernels::link::Entry {
+    use tt_kernels::link::{Entry, Piece};
+    if dense {
+        return Entry::One(Transfer {
+            src: Source::Tensix(src.0, src.1),
+            dst: Dest::Tensix(dst.0, dst.1),
+            len: n * len,
+            signal: Signal::PartnerReady,
+        });
+    }
+    Entry::Pieces {
+        pieces: (0..n)
+            .map(|i| Piece {
+                src: Source::Tensix(src.0, src.1 + i * PIECE_STRIDE),
+                dst: Dest::Tensix(dst.0, dst.1 + i * PIECE_STRIDE),
+                len,
+            })
+            .collect(),
+        signal: Signal::PartnerReady,
+    }
+}
+
+/// The meter of E1's small-request rate (T4 item 7: the row form waits for it). A one-link
+/// ping-pong whose transfers are `n` strided pieces of 32 or 64 bytes each way (one vectored
+/// entry: a NoC read a piece on the sender, a write a piece on the receiver), against the same
+/// bytes as one transfer. The slope over `n` is a piece's cost on the critical path: the row form
+/// beats whole tiles where it is under the whole tiles' bytes it saves at ~22 GB/s (break-even
+/// ~47 ns a piece for a `[1, 4096]` BF16 half). Checked bit for bit after each chain.
+#[test]
+#[ignore = "benchmark"]
+fn ping_pong_pieces() {
+    pair(|p| {
+        let l = p.links[0];
+        for len in PIECE_LENS {
+            let mut slope = Vec::new();
+            for n in PIECE_COUNTS {
+                let mut hops = [0.0f64; 2];
+                for dense in [true, false] {
+                    let span = (n * PIECE_STRIDE) as usize;
+                    let data = pattern(span, n ^ len);
+                    p.a.write(&p.wa, p.ta, u64::from(SRC), &data).unwrap();
+                    p.a.write_fenced(&p.wa, p.ta, u64::from(DST), &vec![0xEE; span])
+                        .unwrap();
+                    let (ta, tb) = (p.ta, p.tb);
+                    let mut m = p.start(l);
+                    let back = strided_entry((tb, DST), (ta, DST), n, len, dense);
+                    m.load_entries(p.b, &p.wb, Dir::BToA, Doorbell::Ready, &[back], 1)
+                        .unwrap();
+                    let out = strided_entry((ta, SRC), (tb, DST), n, len, dense);
+                    m.load_entries(p.a, &p.wa, Dir::AToB, Doorbell::Ready, &[out], 1)
+                        .unwrap();
+                    let rtt = chains(
+                        p,
+                        &m,
+                        (Dir::AToB, l),
+                        (Dir::BToA, l),
+                        (l.a.coord(), mover::queue::READY),
+                    );
+                    // What the pieces moved, and nothing between them.
+                    let mut got = vec![0u8; span];
+                    p.a.read(&p.wa, p.ta, u64::from(DST), &mut got).unwrap();
+                    for i in 0..n as usize {
+                        let at = if dense {
+                            i * len as usize
+                        } else {
+                            i * PIECE_STRIDE as usize
+                        };
+                        let piece = at..at + len as usize;
+                        assert!(
+                            got[piece.clone()] == data[piece],
+                            "{n} x {len} B, piece {i}"
+                        );
+                    }
+                    if !dense {
+                        let gap = len as usize..PIECE_STRIDE as usize;
+                        assert!(got[gap].iter().all(|&v| v == 0xEE), "a gap written");
+                    }
+                    let hop = Stats::of(rtt.iter().map(|v| v / 2.0));
+                    hops[usize::from(!dense)] = hop.median;
+                    report(
+                        &format!(
+                            "F2 small requests, one link, {n} x {len} B {}, a hop",
+                            if dense {
+                                "as one transfer"
+                            } else {
+                                "as strided pieces"
+                            }
+                        ),
+                        "us",
+                        "host",
+                        hop,
+                    );
+                    p.park(l);
+                }
+                println!(
+                    "MEASURE small requests {n} x {len} B: pieces {:.3} us, one transfer {:.3} us, \
+                     {:.1} ns a piece over the transfer",
+                    hops[1],
+                    hops[0],
+                    (hops[1] - hops[0]) * 1e3 / f64::from(n)
+                );
+                slope.push((n, hops[1]));
+            }
+            let (first, last) = (slope[0], slope[slope.len() - 1]);
+            println!(
+                "MEASURE small requests {len} B: {:.1} ns a piece (the slope from {} to {} pieces)",
+                (last.1 - first.1) * 1e3 / f64::from(last.0 - first.0),
+                first.0,
+                last.0
+            );
         }
     });
 }

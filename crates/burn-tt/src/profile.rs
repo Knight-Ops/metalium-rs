@@ -257,3 +257,18 @@ pub fn profile_mode(
 pub fn profile_report(device: TtDevice) -> Result<Option<Profile>, TtError> {
     server::run(device, |e, _| e.profile_report())
 }
+
+/// [`profile_mode`] on every card `device` computes on, each card's profile in card order: a
+/// tensor-parallel device's two (`TT_TOPOLOGY=tp:<a>,<b>`), one card's otherwise. With
+/// `TT_PROFILE` set, a tensor-parallel device writes each card's into `<dir>/chip<N>/`.
+pub fn profile_mode_cards(
+    device: TtDevice,
+    options: Option<ProfileOptions>,
+) -> Result<Vec<Profile>, TtError> {
+    server::run(device, move |e, _| e.profile_mode_cards(options))
+}
+
+/// [`profile_report`] of every card `device` computes on, in card order.
+pub fn profile_reports(device: TtDevice) -> Result<Vec<Profile>, TtError> {
+    server::run(device, |e, _| e.profile_reports())
+}

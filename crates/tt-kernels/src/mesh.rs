@@ -33,10 +33,14 @@
 use tt_device::{Transport, Window};
 use tt_isa::noc::{Noc0, NocCoord};
 
+use crate::graph::OpDesc;
 use crate::link::{Dest, Dir, Doorbell, Entry, Link, LinkError, Mover, Piece, Signal, Source};
 use crate::session::Session;
 use crate::tensor::{DramTensor, Step, TensorError};
 use crate::trace::TraceId;
+
+pub mod meter;
+pub use meter::{E1Rings, ExchangeRecord, ExchangeSpans, MeteredReplay, Stages};
 
 /// Unit 0's credit word its card's sends are rung by.
 pub const BELL: u32 = 6;
@@ -97,6 +101,8 @@ struct Card<T: Transport> {
 #[derive(Clone, Default)]
 struct Captured {
     lists: [Vec<Entry>; 2],
+    /// Each exchange's part of `lists`, in order ([`meter`]).
+    exchanges: Vec<ExchangeRecord>,
 }
 
 /// Exchanges folded together: each sender's transfers and each card's
@@ -409,15 +415,15 @@ impl<T: Transport> Mesh<T> {
             }
             lists[1 - r] = transfers(t, o, self.cards[r].words);
         }
-        self.run_exchange(&lists)?;
+        for (r, o) in into.iter().enumerate() {
+            self.cards[r].session.drop_twin(o).map_err(on(r))?;
+        }
+        let descs = [0, 1].map(|c| OpDesc::new("mesh exchange", [sent[c]], [into[c]]));
+        self.run_exchange(&lists, descs)?;
         for r in 0..2 {
             into[r].set_pad(sent[1 - r].pad());
         }
-        if let Some(c) = self.capture.as_mut() {
-            for (to, from) in c.lists.iter_mut().zip(&lists) {
-                to.extend_from_slice(from);
-            }
-        }
+        self.captured(lists, [0, 1].map(|c| slot_bytes([sent[c]])));
         Ok(())
     }
 
@@ -486,23 +492,60 @@ impl<T: Transport> Mesh<T> {
                 ts.iter().copied().zip(os.iter().copied()).collect();
             lists[1 - r] = transfers_many(&pairs, self.cards[r].words);
         }
-        self.run_exchange(&lists)?;
+        for (r, os) in into.iter().enumerate() {
+            for o in *os {
+                self.cards[r].session.drop_twin(o).map_err(on(r))?;
+            }
+        }
+        let descs = [0, 1].map(|c| {
+            OpDesc::new(
+                "mesh exchange",
+                sent[c].iter().copied(),
+                into[c].iter().copied(),
+            )
+        });
+        self.run_exchange(&lists, descs)?;
         for r in 0..2 {
             for (t, o) in sent[1 - r].iter().zip(into[r]) {
                 o.set_pad(t.pad());
             }
         }
+        self.captured(lists, [0, 1].map(|c| slot_bytes(sent[c].iter().copied())));
+        Ok(())
+    }
+
+    /// An exchange's transfers kept by an open capture, with its record ([`meter`]).
+    fn captured(&mut self, lists: [Vec<Entry>; 2], tensor_bytes: [u64; 2]) {
+        let label = self.cards[0].session.op_label();
         if let Some(c) = self.capture.as_mut() {
-            for (to, from) in c.lists.iter_mut().zip(&lists) {
-                to.extend_from_slice(from);
+            c.exchanges
+                .push(ExchangeRecord::of(label, &lists, tensor_bytes));
+            for (to, from) in c.lists.iter_mut().zip(lists) {
+                to.extend(from);
             }
         }
-        Ok(())
     }
 
     /// Load each sender's list (once it is idle) and enqueue each card's
     /// ring-and-wait op for `lists` (card `s`'s sends in `lists[s]`).
-    fn run_exchange(&mut self, lists: &[Vec<Entry>; 2]) -> Result<()> {
+    fn run_exchange(&mut self, lists: &[Vec<Entry>; 2], descs: [OpDesc; 2]) -> Result<()> {
+        if let Some(c) = self.capture.as_ref() {
+            for (s, (held, new)) in c.lists.iter().zip(lists).enumerate() {
+                let (entries, pieces) = list_size(held.iter().chain(new));
+                if !tt_isa::eth::mover::queue::fits(entries.max(1), pieces) {
+                    return Err(MeshError::Refused(format!(
+                        "a mesh trace's exchanges outgrow one loaded list: card {s}'s sender \
+                         would hold {entries} entries and {pieces} pieces, past what its \
+                         descriptors hold ({} bytes: {} each an entry, {} a piece; \
+                         tt_isa::eth::mover::queue::fits). Capture fewer exchanges a trace",
+                        tt_isa::eth::mover::queue::DESCRIPTORS_END
+                            - tt_isa::eth::mover::queue::LIST,
+                        tt_isa::eth::mover::queue::ENTRY_BYTES,
+                        tt_isa::eth::mover::queue::PIECE_BYTES,
+                    )));
+                }
+            }
+        }
         if let Some(f) = self.fold.as_mut() {
             for c in 0..2 {
                 let (k_out, k_in) = (lists[c].len() as u32, lists[1 - c].len() as u32);
@@ -520,7 +563,7 @@ impl<T: Transport> Mesh<T> {
         }
         self.on_both(|m, c| {
             let (k_out, k_in) = (lists[c].len() as u32, lists[1 - c].len() as u32);
-            m.ring_and_wait(c, k_out, k_in)
+            m.ring_and_wait(c, k_out, k_in, descs[c].clone())
         })
     }
 
@@ -575,17 +618,20 @@ impl<T: Transport> Mesh<T> {
 
     /// Card `c`'s op: ring its sender by `k_out`, wait for `k_in` arrivals and
     /// take them back off the count.
-    fn ring_and_wait(&mut self, c: usize, k_out: u32, k_in: u32) -> Result<()> {
+    fn ring_and_wait(&mut self, c: usize, k_out: u32, k_in: u32, desc: OpDesc) -> Result<()> {
         let card = &mut self.cards[c];
         let entries = exchange_entries(card.words, k_out, k_in);
         if entries.is_empty() {
             return Ok(());
         }
         card.session
-            .submit_jobs_on_first(vec![vec![Step::List {
-                what: "mesh exchange",
-                entries,
-            }]])
+            .submit_jobs_on_first(
+                vec![vec![Step::List {
+                    what: "mesh exchange",
+                    entries,
+                }]],
+                desc,
+            )
             .map_err(on(c))?;
         card.rung = card.rung.wrapping_add(k_out);
         Ok(())
@@ -626,10 +672,13 @@ impl<T: Transport> Mesh<T> {
             }
             let card = &mut m.cards[c];
             card.session
-                .submit_jobs_on_first(vec![vec![Step::List {
-                    what: "mesh exchanges, folded",
-                    entries: f.entries[c].clone(),
-                }]])
+                .submit_jobs_on_first(
+                    vec![vec![Step::List {
+                        what: "mesh exchanges, folded",
+                        entries: f.entries[c].clone(),
+                    }]],
+                    OpDesc::new("mesh exchanges, folded", [], []),
+                )
                 .map_err(on(c))?;
             card.rung = card.rung.wrapping_add(f.k_out[c]);
             Ok(())
@@ -723,6 +772,47 @@ where
         first
     }
 
+    /// [`Mesh::replay`] once with every E1's trace ring on ([`meter`]): both cards idle and
+    /// both senders settled before and after, each sender's `SENT` read on either side, and
+    /// the rings taken (a filled ring as its prefix). On the simulator, which does not model
+    /// E1's counter, no ring is recorded: the records and the numbering alone. Slower than a
+    /// replay (the host reads every ring): a meter, not a timing.
+    pub fn replay_metered(&mut self, t: &MeshTrace) -> Result<MeteredReplay> {
+        let simulated = self
+            .cards
+            .iter_mut()
+            .any(|c| c.session.device().transport().is_simulated());
+        self.sync()?;
+        let before = self.senders_sent()?;
+        if !simulated {
+            self.set_e1_trace(true)?;
+        }
+        let replayed = self.replay(t).and_then(|()| self.sync());
+        let rings = match simulated {
+            true => None,
+            false => {
+                let taken = self.take_e1_trace_prefixes();
+                let off = self.set_e1_trace(false);
+                let taken = taken?;
+                off?;
+                Some(taken)
+            }
+        };
+        replayed?;
+        let after = self.senders_sent()?;
+        let (rings, filled) = match rings {
+            Some((r, f)) => (Some(r), f),
+            None => (None, Default::default()),
+        };
+        Ok(MeteredReplay {
+            exchanges: t.exchanges().to_vec(),
+            first_seq: before.map(|n| n.wrapping_add(1)),
+            sent: [0, 1].map(|s| after[s].wrapping_sub(before[s])),
+            rings,
+            filled,
+        })
+    }
+
     /// `f` on both cards' sessions at once, card 0's on this thread and card
     /// 1's on the mesh's own second thread (started once, kept), where the
     /// transports allow it (silicon: two devices, each its own file); one
@@ -743,6 +833,18 @@ where
         }
         let worker = self.worker.get_or_insert_with(Worker::spawn);
         worker.both(&mut c0.session, &mut c1.session, &f)
+    }
+}
+
+impl MeshTrace {
+    /// Each card's session trace: `[card 0's, card 1's]`.
+    pub fn traces(&self) -> [TraceId; 2] {
+        self.traces
+    }
+
+    /// The capture's exchanges, in order, each with what its senders send ([`meter`]).
+    pub fn exchanges(&self) -> &[ExchangeRecord] {
+        &self.captured.exchanges
     }
 }
 
@@ -803,12 +905,16 @@ impl<T: Transport> Mesh<T> {
                 ],
             ];
             card.session
-                .submit_jobs_on_first(vec![vec![Step::List {
-                    what: "mesh exchange, no transfer",
-                    entries,
-                }]])
+                .submit_jobs_on_first(
+                    vec![vec![Step::List {
+                        what: "mesh exchange, no transfer",
+                        entries,
+                    }]],
+                    OpDesc::new("mesh exchange, no transfer", [], []),
+                )
                 .map_err(on(c))?;
         }
+        self.captured(Default::default(), [0, 0]);
         Ok(())
     }
 
@@ -841,6 +947,40 @@ impl<T: Transport> Mesh<T> {
         Ok(out)
     }
 
+    /// [`Mesh::take_e1_traces`], a ring that filled returned as the prefix it holds, flagged
+    /// (`[s][0]` card `s`'s sending end, `[s][1]` the receiving end).
+    pub fn take_e1_trace_prefixes(&mut self) -> Result<(E1Rings, [[bool; 2]; 2])> {
+        let mut out: E1Rings = Default::default();
+        let mut filled = [[false; 2]; 2];
+        for s in 0..2 {
+            let link = self.movers[s].link();
+            for (card, end) in [(0usize, link.a), (1, link.b)] {
+                let c = &mut self.cards[card];
+                let (t, full) =
+                    self.movers[s].take_trace_prefix(c.session.device(), &c.window, end)?;
+                out[s][usize::from(card != s)] = t;
+                filled[s][usize::from(card != s)] = full;
+            }
+        }
+        Ok((out, filled))
+    }
+
+    /// Each sender's `mover::SENT`: the number of its last transfer.
+    fn senders_sent(&mut self) -> Result<[u32; 2]> {
+        let mut out = [0; 2];
+        for (s, sent) in out.iter_mut().enumerate() {
+            let link = self.movers[s].link();
+            let end = if s == 0 { link.a } else { link.b };
+            let c = &mut self.cards[s];
+            *sent = c
+                .session
+                .device()
+                .read32(&c.window, end.coord(), tt_isa::eth::mover::SENT)
+                .map_err(LinkError::from)?;
+        }
+        Ok(out)
+    }
+
     /// Wait for both cards' ops and both senders.
     pub fn sync(&mut self) -> Result<()> {
         for (c, card) in self.cards.iter_mut().enumerate() {
@@ -869,7 +1009,22 @@ fn transfers(t: &DramTensor, o: &DramTensor, words: NocCoord<Noc0>) -> Vec<Entry
     pack(slot_ranges(t, o), words)
 }
 
-/// `t`'s slots and `o`'s, merged into ranges each slot extends on both sides.
+/// The bytes of `tensors`' tile slots.
+fn slot_bytes<'a>(tensors: impl IntoIterator<Item = &'a DramTensor>) -> u64 {
+    tensors
+        .into_iter()
+        .map(|t| {
+            let [rt, ct] = t.grid();
+            (0..rt)
+                .flat_map(|r| (0..ct).map(move |c| (r, c)))
+                .map(|(r, c)| t.tile(r, c).len())
+                .sum::<u64>()
+        })
+        .sum()
+}
+
+/// `t`'s slots and `o`'s, merged into ranges each slot extends on both sides
+/// (of any length: [`pack`] cuts them to its transfers).
 fn slot_ranges(
     t: &DramTensor,
     o: &DramTensor,
@@ -884,7 +1039,6 @@ fn slot_ranges(
                     && b.channel() == dst.channel()
                     && a.offset() + a.len() == src.offset()
                     && b.offset() + b.len() == dst.offset()
-                    && a.len() + src.len() <= u64::from(tt_isa::eth::mover::MAX_LEN) / 2
             }) {
                 *a = a
                     .channel()
@@ -902,29 +1056,73 @@ fn slot_ranges(
     ranges
 }
 
-/// Ranges as pieces of vectored entries of up to one transfer each, each
-/// signalling the receiving card's [`ARRIVED`] word once.
+/// A list's entries and the pieces its vectored entries name.
+fn list_size<'a>(list: impl Iterator<Item = &'a Entry>) -> (u32, u32) {
+    list.fold((0, 0), |(e, p), x| match x {
+        Entry::One(_) => (e + 1, p),
+        Entry::Pieces { pieces, .. } => (e + 1, p + pieces.len() as u32),
+    })
+}
+
+/// The least a range is cut to fill the rest of a transfer: a shorter tail
+/// starts the next transfer instead (a piece costs a descriptor and a request).
+const CUT_MIN: u64 = 2048;
+
+/// Ranges as pieces of vectored entries, each filled to one transfer
+/// (`mover::MAX_LEN`, its data and its pieces), a range cut at a multiple of
+/// 64 bytes where it does not fit whole; each entry signals the receiving
+/// card's [`ARRIVED`] word once. Full transfers: fewer of them, each one fixed
+/// cost, and pieces only where a range crosses one.
 fn pack(
     ranges: Vec<(tt_isa::dram::DramRange, tt_isa::dram::DramRange)>,
     words: NocCoord<Noc0>,
 ) -> Vec<Entry> {
+    use crate::link::vectored_bytes;
+    let max = u64::from(tt_isa::eth::mover::MAX_LEN);
     let signal = Signal::Tensix(words, tt_isa::dm::credit_word(ARRIVED));
+    let piece =
+        |src: tt_isa::dram::DramRange, dst: tt_isa::dram::DramRange, at: u64, len: u64| Piece {
+            src: Source::Dram(src.channel().range(src.offset() + at, len).expect("inside")),
+            dst: Dest::Dram(dst.channel().range(dst.offset() + at, len).expect("inside")),
+            len: len as u32,
+        };
     let mut entries = Vec::new();
     let mut pieces: Vec<Piece> = Vec::new();
     for (src, dst) in ranges {
-        let p = Piece {
-            src: Source::Dram(src),
-            dst: Dest::Dram(dst),
-            len: src.len() as u32,
-        };
-        pieces.push(p);
-        if crate::link::vectored_bytes(&pieces) > u64::from(tt_isa::eth::mover::MAX_LEN) {
-            pieces.pop();
+        let mut at = 0u64;
+        while at < src.len() {
+            let rest = src.len() - at;
+            // The most of the rest this entry takes: all of it, or a cut.
+            let room = max
+                .saturating_sub(vectored_bytes(&pieces) + tt_isa::eth::mover::queue::PIECE_BYTES);
+            let mut take = if rest <= room { rest } else { room / 64 * 64 };
+            loop {
+                pieces.push(piece(src, dst, at, take));
+                let fits = vectored_bytes(&pieces) <= max;
+                pieces.pop();
+                if fits || take < 64 {
+                    break;
+                }
+                take = (take - 64) / 64 * 64;
+            }
+            let fits = take > 0 && {
+                pieces.push(piece(src, dst, at, take));
+                let ok = vectored_bytes(&pieces) <= max;
+                pieces.pop();
+                ok
+            };
+            if fits && (take == rest || take >= CUT_MIN || pieces.is_empty()) {
+                pieces.push(piece(src, dst, at, take));
+                at += take;
+                if take == rest {
+                    continue;
+                }
+            }
+            assert!(!pieces.is_empty(), "a piece always fits an empty transfer");
             entries.push(Entry::Pieces {
                 pieces: std::mem::take(&mut pieces),
                 signal,
             });
-            pieces.push(p);
         }
     }
     if !pieces.is_empty() {
@@ -1020,5 +1218,79 @@ mod worker {
         }
         // The worker survives a panic in its half.
         assert_eq!(w.both(&mut 1u8, &mut 2u8, &|_, v| *v), [1, 2]);
+    }
+}
+
+#[cfg(test)]
+mod packing {
+    use super::{list_size, pack, Entry, Source};
+    use tt_isa::dram::{Dram, DramRange};
+    use tt_isa::eth::mover::{queue, MAX_LEN};
+    use tt_isa::noc::{Noc0, NocCoord};
+
+    /// Each of the eight channels' run of `per` bytes, source and destination alike.
+    fn runs(per: u64) -> Vec<(DramRange, DramRange)> {
+        let dram = Dram::from_usable_mask(0xFF);
+        dram.channels()
+            .map(|c| {
+                (
+                    c.range(0x1000, per).unwrap(),
+                    c.range(0x80_0000, per).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn check(entries: &[Entry], want: &[(DramRange, DramRange)]) {
+        // Every byte once, in order, each transfer within one.
+        let mut got: Vec<(u8, u64, u64)> = Vec::new();
+        for e in entries {
+            let Entry::Pieces { pieces, .. } = e else {
+                panic!("vectored entries only")
+            };
+            assert!(crate::link::vectored_bytes(pieces) <= u64::from(MAX_LEN));
+            for p in pieces {
+                let Source::Dram(r) = p.src else { panic!() };
+                match got.last_mut() {
+                    Some((c, at, len)) if *c == r.channel().index() && *at + *len == r.offset() => {
+                        *len += r.len()
+                    }
+                    _ => got.push((r.channel().index(), r.offset(), r.len())),
+                }
+            }
+        }
+        let want: Vec<(u8, u64, u64)> = want
+            .iter()
+            .map(|(s, _)| (s.channel().index(), s.offset(), s.len()))
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn transfers_are_filled_and_ranges_cut_only_across_them() {
+        let words = NocCoord::<Noc0>::new(1, 2).unwrap();
+        // A decode row's half of a gate|up product: 8 runs of 16 BF16 tiles (32 KiB).
+        let small = runs(16 * 2048);
+        let e = pack(small.clone(), words);
+        check(&e, &small);
+        assert_eq!(e.len(), 3, "256 KiB in three transfers");
+        assert!(list_size(e.iter()).1 <= 8 + 2, "a cut a transfer at most");
+        // The 1.7B's F32 logits half: 8 runs of 96 tiles (384 KiB), past one transfer each.
+        let big = runs(96 * 4096);
+        let e = pack(big.clone(), words);
+        check(&e, &big);
+        let (entries, pieces) = list_size(e.iter());
+        assert_eq!(entries, 25, "3 MiB in 25 transfers of 128 KiB");
+        assert!(pieces <= 8 + entries, "{pieces} pieces");
+        // Each transfer but the last is nearly full.
+        for x in &e[..e.len() - 1] {
+            let Entry::Pieces { pieces, .. } = x else {
+                panic!()
+            };
+            assert!(
+                crate::link::vectored_bytes(pieces) + 2048 + queue::PIECE_BYTES
+                    > u64::from(MAX_LEN)
+            );
+        }
     }
 }

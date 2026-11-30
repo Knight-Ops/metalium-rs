@@ -636,6 +636,72 @@ impl<B: Backend> Llama<B> {
         self
     }
 
+    /// Each projection dealt over a tensor-parallel device's cards (`burn_tt::tp::place_split`,
+    /// `docs/plans/tensor-parallelism.md` T4): a fused `q|k|v` and `gate|up` by their segments
+    /// (each card its share of each), the unfused projections, `o` and `down` by their `K` (below),
+    /// an untied head by vocabulary. On one card it does nothing. Call it after [`Llama::fused`] and before
+    /// a [`crate::quant`] plan stores the weights, which then stores each card's parts. The
+    /// embedding table stays on both cards (its lookup reads any row); a tied head reading it is
+    /// dealt by the engine itself. Model-generic: it names `Linear`s and their fused widths.
+    ///
+    /// `q`, `k` and `v` are dealt by heads (T4 v2, attention by head): `k` and `v` in whole
+    /// `head_dim`s and `q` in whole groups of a key/value head's query heads (`groups head_dim`),
+    /// so each card holds whole key/value heads and their query heads, as the cache placed by
+    /// heads ([`FixedCache`]) does: RoPE, the cache's writes and attention then run on each card's
+    /// heads with no exchange. Where `head_dim` is not whole tiles, by tile columns.
+    ///
+    /// `o` and `down` are named **row-parallel** (`dim` 0, T4 item 14), their `K` split exactly
+    /// where their `A`'s producer deals its columns: `o`'s by `q`'s units (each card's heads'
+    /// context is its `K` half), `down`'s by `gate|up`'s tile columns (each card's `silu * up`
+    /// columns). The engine decides what that means: two cards deal their rows (the Megatron
+    /// layout), each card its `K` half's partial and one cross-card sum; one card holds them whole,
+    /// or as two `K` halves under `TT_ROW_PARALLEL=halves` (the Megatron layout's arithmetic on one
+    /// card, its oracle).
+    pub fn place_split(self) -> Result<Self, burn_tt::TtError> {
+        let split =
+            |l: &Linear<B>, widths: &[usize]| burn_tt::tp::place_split(&l.weight.val(), 1, widths);
+        let by = |l: &Linear<B>, segments: &[(usize, usize)]| {
+            burn_tt::tp::place_split_units(&l.weight.val(), 1, segments)
+        };
+        let rows = |l: &Linear<B>, segments: &[(usize, usize)]| {
+            burn_tt::tp::place_split_units(&l.weight.val(), 0, segments)
+        };
+        let c = self.config;
+        let (q, kv) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
+        let (qu, ku) = match c.head_dim % 32 {
+            0 => (c.groups() * c.head_dim, c.head_dim),
+            _ => (32, 32),
+        };
+        for layer in &self.layers {
+            let a = &layer.self_attn;
+            match &a.qkv {
+                Some(qkv) => by(qkv, &[(q, qu), (kv, ku), (kv, ku)])?,
+                None => {
+                    for (p, w, u) in [(&a.q_proj, q, qu), (&a.k_proj, kv, ku), (&a.v_proj, kv, ku)]
+                    {
+                        by(part(p), &[(w, u)])?;
+                    }
+                }
+            }
+            rows(&a.o_proj, &[(q, qu)])?;
+            let m = &layer.mlp;
+            match &m.gate_up {
+                Some(gu) => split(gu, &[c.ff, c.ff])?,
+                None => {
+                    split(part(&m.gate_proj), &[c.ff])?;
+                    split(part(&m.up_proj), &[c.ff])?;
+                }
+            }
+            rows(&m.down_proj, &[(c.ff, 32)])?;
+        }
+        // A head of its own; a tied table's transpose (`Llama::untied`) is the table, dealt by the
+        // engine as it is read.
+        if let (Some(head), false) = (&self.lm_head, c.tied_head) {
+            split(head, &[c.vocab])?;
+        }
+        Ok(self)
+    }
+
     /// The same model with a tied output head made a projection of its own: the embedding table,
     /// transposed, as `lm_head`'s weight (the same values; a lookup still reads the table). A
     /// model whose head is its own already is returned as it is. What lets the head be stored in
@@ -1305,12 +1371,17 @@ impl<B: burn_tt::storage::StorageBackend> Llama<B> {
         options: crate::quant::WeightOptions,
     ) -> Self {
         let stream = self.stream_dtype();
+        // On a tensor-parallel device each projection is dealt over the cards before it is
+        // stored (nothing on one card).
         let model = self.fused();
         let model = if options.untied_head {
             model.untied()
         } else {
             model
         };
+        let model = model
+            .place_split()
+            .unwrap_or_else(|e| panic!("dealing the projections over the cards: {e}"));
         let mut model = crate::quant::apply(
             model,
             &crate::quant::Plan::for_numerics(numerics, options),
