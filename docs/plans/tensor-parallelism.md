@@ -810,6 +810,18 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
          cargo xtask bench --release --device all --filter silicon_bench_models::traced_generation_stream_ceiling
        # then N once with --profile: each card's qkv and gate|up one product a layer, their us and units
        ```
+     - **Silicon (2026-11-30, coordinator, `c1e76a4`, cards 0 and 1, release, performance contract,
+       `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`): KEPT.** `silicon_tp_decode` and `step299_column_views` 7 of 7 pass;
+       conformance at `c1e76a4` (ttsim) 3,025 run, 2,973 passed, 52 expected failures, 0 unexpected. Decode step
+       medians: A (one card) `1796007707` 7.586, `1796008779` 7.553 ms; V2 `1796007883` 8.386 (exchange span
+       1,502.7 us), `1796008552` 8.359 (1,499.9); N (`TT_TP_EXCHANGES=none`) `1796008107` 7.091, `1796008329`
+       7.008. Every V2 digest `15722c463ea4d37f` (one card's). Against `ff4af98` (V2 9.21 / 9.46, N 8.02 / 7.95):
+       **V2 -0.96 ms, N -0.94 ms**, predicted -1.2, kill below 0.6: kept. Profiled N (`1796008950`, `Step(64)`, card
+       0): the replay 6,876 us, products 3,363 us at 340 GB/s (was 4,527 at 258); `qkv` one product on 96 units
+       22.3 / 25.5 us (was three, 41.6), `gate|up` one product on 120 units 29.3 us (was two, 61.8); `o` 12.9 us and
+       `down` 32.8 us, each on 32 units (unchanged: 13b / 13c's case, now item 14). Two cards are still ~0.8 ms
+       slower than one (8.37 against 7.57): the exchanges ~1.5 ms a step, the compute alone ~0.5 ms faster than
+       one card.
   13b. **Narrow-`N` decode products on all units (`o`, `down`): written up, not built; the owner's call.** A card
      of N runs `o` (`[1, 2048] @ [2048, 1024]`) and `down` (`[1, 8192] @ [8192, 1024]`) as 32 tile columns, a
      column a job, so on 32 units (13.0 / 33.5 us a layer); one card's whole `o` and `down` have 64 columns, on 64
@@ -989,6 +1001,40 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
        TT_PROFILE_DETAIL=pipeline TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 cargo xtask bench --device 0 --profile \
          --filter silicon_bench_models::traced_generation_stream_ceiling
        ```
+     - **Silicon (2026-11-30, coordinator, `f89091d`, card 0): R1 fires; deeper queues lose or do nothing.**
+       The meter (`decode_unit_read_rate`, `1796009645`): **one unit's rate is set by its entry size, not its queue
+       depth**, ~0.33 us an entry whatever the size or cap: 1,152-byte entries 3.0-3.5 GB/s a unit at caps 1-8
+       (120 units 335-409 GB/s card-wide); 4,608 B 10-14 GB/s (64 units 420-484); 16 KiB 25-45 GB/s (32 units
+       410-470); 64 KiB 25-56 GB/s (32 units 440-470). So the prediction's issue-bound picture held (1,152 B at
+       ~3.5 GB/s), its depth scaling did not (caps 2-8 bought nothing at any size). R1 (a unit >= 10 GB/s at <= 64
+       units with larger entries) fires: the lever is the entry size (several tiles an entry), not the depth.
+       Profiled one-card arms (`Step(64)` replay, chip 0): base `1796009724` 7,649 us (products 5,063 at 404 GB/s,
+       barriers 1,635, the weights streamed at 264 GB/s); `TT_PROBE_STREAM=skip` `1796010133` 5,355 us (barriers
+       986): **the weight reads cost ~2.3 ms of the step, ~5.3 ms is compute and fixed costs**;
+       `TT_STREAM_CAP_BF16=8` `1796010512` 7,587 us (-0.8%, noise); `TT_PREFETCH_CAP=4` `1796010914` 8,095 us
+       (+5.8%, worse). The queue-depth idea is a failed-approaches row; multi-tile entries for streamed products
+       are item 13e (bounded, not built).
+  13e. **Multi-tile entries for streamed decode products (bounded 2026-11-30, not built; a one-card lever too).**
+     13d's meter: a unit pays ~0.33 us an entry, so its rate is its entry size over 0.33 us (1,152 B ~3.5 GB/s,
+     4,608 B 10-14, 16 KiB 25-45), and `TT_PROBE_STREAM=skip` puts the weight reads at ~2.3 ms of one card's 7.65
+     ms step. The products that read in their span are `down` (one card 81% of its `B` in span, 55 us; a card of
+     N 62%) and one card's `gate|up` (53% in span, 69 us); `qkv` and `o` read 97-100% ahead.
+     - **History (read first).** H11 / decode-bytes-in-flight Phase A ([log](../learnings/performance-log.md#h11s-then-step-contiguous-weights-in-16-kib-reads-2026-11-02-card-1),
+       BF16 weights, interleaved): more requests at tile-sized entries bought nothing (A0, stream cap 3-8); each
+       unit's share contiguous in one channel read in 16 KiB entries took `down` 1.34-1.43x and `qkv` 1.4x on their
+       slowest units, the layout alone at tile entries nothing. Phase C1 then made weights **by column** the default
+       (each column one run in one channel, a K-whole decode job reading it in pieces of up to 16 KiB): 9.1% on the
+       step. The deleted `fast-reads` (host-encoded reads, 2026-11-28) was the per-entry *check* cost, not the size
+       (its retry condition is unrelated); failed-approaches' W2 row (`TT_IN_FLIGHT_CAP`) already read "the entry's
+       cost, not the cap". **Open, the first step:** what entry a streamed (K-chunked, `Combine::L1Halves`) BFP8
+       product issues today: each chunk's column run (`kq` tiles of 1,088 B, so up to `kq` x 1,088 B a piece) or a
+       tile a read. If the chunks already read in 16 KiB pieces, this item closes (the lever is spent) and says so.
+     - **Prediction (if the pieces are under ~4 KiB today):** `down` and one card's `gate|up` reading their in-span
+       bytes at ~430-470 GB/s card-wide (13d's 16 KiB at 32-64 units) instead of ~264-290: `down` (15.3 MB in span)
+       ~-15-20 us a layer, `gate|up` (17.6 MB) ~-20-28 us; **-0.3 to -1.1 ms a one-card step (4-14%), central
+       ~-0.6 ms**, the performance contract, bit for bit (the same tiles, the same `K` order); on two cards the
+       same for `gate|up`'s halves and Megatron's `down`. **Kill:** less than 3% (0.23 ms) on one card's step in an
+       ABBA, or any product slower: a failed-approaches row. Not built: the owner's call after item 14's silicon.
   14. **The Megatron layout: the base of tensor parallelism (owner, 2026-11-30; 13c decided).** Column-parallel
      `qkv` and `gate|up` (13a: one product a card), **row-parallel `o` and `down`**: each card its `K` half over the
      full `N` (so `o` and `down` keep one card's 64 units), **one cross-card sum after attention and one after the
@@ -1028,7 +1074,8 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
        ms, at the kill line.** The lever beyond it, not built: the halves' sum fused into the residual's add.
        GDDR a card unchanged (half the weights; the partials' reserve 128 F32 tiles a projection in flight).
      - **Kill:** V2-Megatron not at least **3% faster** than V2-13a in an ABBA the same day (same build, the
-       performance contract stated): the row-parallel placement, the halves' product and sum and the knob are
+       performance contract stated; V2-13a measured 8.36-8.39 ms at `c1e76a4`, item 13a, so the line is ~0.25 ms,
+       Megatron at or under ~8.12 ms): the row-parallel placement, the halves' product and sum and the knob are
        deleted, with a failed-approaches row; recorded either way. Also measured: the compute alone
        (`TT_TP_EXCHANGES=none`) and one `--profile` run showing `o`/`down` on 64 units a card.
      - **Knobs.** `TT_TP_LAYOUT=megatron|columns` (the engine; `tp::probe_layout_megatron`): **`columns` stays
