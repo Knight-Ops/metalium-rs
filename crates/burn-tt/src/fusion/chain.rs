@@ -546,6 +546,13 @@ impl Progress {
     }
 }
 
+impl ChainFuser {
+    /// The longest complete match so far.
+    pub(crate) fn best(&self) -> Option<&ChainMatch> {
+        self.best.as_ref()
+    }
+}
+
 impl OperationFuser<TtOptimization> for ChainFuser {
     fn fuse(&mut self, operation: &OperationIr) {
         if self.closed {

@@ -439,6 +439,8 @@ pub const SMOKE: &[&str] = &[
     "step281_attention_sinks::",
     // An L2 clip as one op on `Tt` (inkling-speed.md phase 4b).
     "step282_l2_clip::",
+    // Element-wise chains as single ops on `Tt` (kernel-ceiling-and-l2-graph.md G2.1).
+    "step285_element_wise_chains::",
     "step167_smollm2::smollm2_in_f32",
     "step168_smollm2_mixed_precision::",
     // Batched decode: a batch of sequences decoded together, each bit for bit its own batch-1 run

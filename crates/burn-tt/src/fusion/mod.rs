@@ -2,6 +2,7 @@
 
 pub mod chain;
 pub(crate) mod custom;
+pub mod dag;
 pub mod eltwise;
 
 use crate::{TtBackend, TtDevice, TtHandle};
@@ -11,13 +12,15 @@ use burn_backend::DType;
 use burn_fusion::{FusionBackend, FusionRuntime, NumOperations, OperationFuser, Optimization};
 use burn_ir::TensorIr;
 use chain::{ChainFuser, ChainKind, ChainMatch};
+use dag::{DagFuser, DagMatch, DagSrc};
 use eltwise::ElementWiseFuser;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// Fused executions by optimization name (`NumOperations::name`): counted only when the fused
-/// path runs, not when a scalar check sends the operations through unfused.
+/// path runs, not when a scalar check sends the operations through unfused. `tt_chain_ops`
+/// counts the ops an element-wise graph (`tt_chain`) ran as.
 static FUSED: Mutex<Option<HashMap<&'static str, usize>>> = Mutex::new(None);
 
 fn count(name: &'static str) {
@@ -125,6 +128,7 @@ pub enum TtOptimizationState {
         num_ops: usize,
     },
     Chain(ChainMatch),
+    Dag(DagMatch),
 }
 
 /// A fused pattern. `zeros` are the runtime scalars (relative ids) the match took to be `+0.0`:
@@ -147,6 +151,8 @@ pub enum TtOptimization {
     },
     /// A [`chain`] pattern.
     Chain(ChainMatch),
+    /// A [`dag`] graph of element-wise ops.
+    Dag(DagMatch),
 }
 
 impl NumOperations for TtOptimization {
@@ -155,6 +161,7 @@ impl NumOperations for TtOptimization {
             TtOptimization::AddRelu { num_ops, .. } => *num_ops,
             TtOptimization::Relu { num_ops, .. } => *num_ops,
             TtOptimization::Chain(m) => m.num_ops,
+            TtOptimization::Dag(m) => m.num_ops,
         }
     }
     fn name(&self) -> &'static str {
@@ -162,6 +169,7 @@ impl NumOperations for TtOptimization {
             TtOptimization::AddRelu { .. } => "tt_add_relu",
             TtOptimization::Relu { .. } => "tt_relu",
             TtOptimization::Chain(m) => m.kind.name(),
+            TtOptimization::Dag(_) => "tt_chain",
         }
     }
 }
@@ -281,6 +289,118 @@ fn execute_chain(
     }
 }
 
+/// Runs an element-wise graph ([`dag`]) as the ops [`tt_kernels::sfpu::chain::plan`] cuts it
+/// into, where its scalars hold and every operand is plain F32 in `ElementwiseMode::Sfpu` (where
+/// each op is bit for bit the ops it stands for); else its operations as themselves.
+fn execute_dag(
+    m: &DagMatch,
+    context: &mut burn_fusion::stream::Context<TtHandle>,
+    execution: &burn_fusion::stream::OrderedExecution<TtFusionRuntime>,
+) {
+    use burn_backend::TensorMetadata;
+    use tt_kernels::sfpu::chain::{self as sfpu_chain, Src};
+    let scalars = &context.scalars;
+    let Some(graph) = m.graph(|id| {
+        scalars
+            .get(&burn_fusion::stream::ScalarId { value: id })
+            .copied()
+    }) else {
+        return run_unfused(m.num_ops, context, execution);
+    };
+    // Looked at, not taken, until the graph is known to run.
+    let peek: Vec<crate::TtTensor> = m
+        .inputs
+        .iter()
+        .map(|t| {
+            let mut g = global(context, t);
+            g.status = burn_ir::TensorStatus::ReadOnly;
+            context.handles.get_float_tensor::<TtBackend>(&g)
+        })
+        .collect();
+    let plain = |t: &crate::TtTensor| {
+        t.dtype() == DType::F32
+            && t.storage_format() == crate::storage::StorageFormat::F32
+            && t.shape() == peek[0].shape()
+            && t.device == peek[0].device
+    };
+    let device = peek[0].device;
+    let rows = { crate::tensor::stored_dims(&peek[0].shape().to_vec()).map(|[r, _]| r) };
+    let (Some(rows), true) = (
+        rows,
+        peek.iter().all(plain)
+            && crate::server::supports_dram(device)
+            && matches!(
+                crate::server::elementwise_mode(device),
+                crate::ElementwiseMode::Sfpu
+            ),
+    ) else {
+        return run_unfused(m.num_ops, context, execution);
+    };
+    drop(peek);
+    let segments = sfpu_chain::plan(&graph, |kind| {
+        sfpu_chain::fits(kind, tt_kernels::tensor::eltwise_rows(kind, rows))
+    });
+    let inputs: Vec<crate::TtTensor> = m
+        .inputs
+        .iter()
+        .map(|t| {
+            let g = global(context, t);
+            context.handles.get_float_tensor::<TtBackend>(&g)
+        })
+        .collect();
+    count("tt_chain");
+    let mut values: Vec<Option<crate::TtTensor>> = vec![None; graph.links.len()];
+    {
+        let _op = crate::report::enter("tt_chain", true);
+        for seg in &segments {
+            let value = |values: &[Option<crate::TtTensor>], a: Src| match a {
+                Src::Input(k) => inputs[k].clone(),
+                Src::Link(k) => values[k].clone().expect("an earlier run's result"),
+            };
+            let args: Vec<crate::TtTensor> = seg.args.iter().map(|&a| value(&values, a)).collect();
+            let refs: Vec<&crate::TtTensor> = args.iter().collect();
+            let out = match crate::ops::float::float_eltwise_f32(seg.kind, seg.scalars, &refs) {
+                Some(out) => {
+                    count("tt_chain_ops");
+                    out
+                }
+                // The run's links one by one, as the separate ops would run.
+                None => {
+                    for k in seg.links.clone() {
+                        let l = &graph.links[k];
+                        let args: Vec<crate::TtTensor> =
+                            l.args.iter().map(|&a| value(&values, a)).collect();
+                        let refs: Vec<&crate::TtTensor> = args.iter().collect();
+                        let out = crate::ops::float::float_eltwise_f32(l.kind, l.scalars(), &refs)
+                            .unwrap_or_else(|| {
+                                panic!("element-wise kind {:#x} refused on F32 operands", l.kind)
+                            });
+                        count("tt_chain_ops");
+                        values[k] = Some(out);
+                    }
+                    continue;
+                }
+            };
+            values[seg.links.end - 1] = Some(out);
+        }
+    }
+    for (t, src) in &m.outputs {
+        let tensor = match *src {
+            DagSrc::Input(k) => inputs[k].clone(),
+            DagSrc::Link(k) => values[k].clone().expect("an output ends a run"),
+        };
+        let g = global(context, t);
+        context
+            .handles
+            .register_float_tensor::<TtBackend>(&g.id, tensor);
+    }
+    for &index in &m.drops {
+        execution
+            .operation_within_optimization(index)
+            .execute(&mut context.handles);
+    }
+}
+
 impl Optimization<TtFusionRuntime> for TtOptimization {
     fn execute(
         &mut self,
@@ -304,6 +424,7 @@ impl Optimization<TtFusionRuntime> for TtOptimization {
                 }
                 return;
             }
+            TtOptimization::Dag(m) => return execute_dag(m, context, execution),
         };
         let all_zero = zeros.iter().all(|&id| {
             matches!(
@@ -344,7 +465,9 @@ impl Optimization<TtFusionRuntime> for TtOptimization {
                     .handles
                     .register_float_tensor::<TtBackend>(&out_global.id, result);
             }
-            TtOptimization::Chain(_) => unreachable!("chains return above"),
+            TtOptimization::Chain(_) | TtOptimization::Dag(_) => {
+                unreachable!("chains and graphs return above")
+            }
             TtOptimization::Relu { input, out, .. } => {
                 count("tt_relu");
                 let in_global = global(context, input);
@@ -388,6 +511,7 @@ impl Optimization<TtFusionRuntime> for TtOptimization {
                 num_ops: *num_ops,
             },
             TtOptimization::Chain(m) => TtOptimizationState::Chain(m.clone()),
+            TtOptimization::Dag(m) => TtOptimizationState::Dag(m.clone()),
         }
     }
 
@@ -418,8 +542,15 @@ impl Optimization<TtFusionRuntime> for TtOptimization {
                 num_ops,
             },
             TtOptimizationState::Chain(m) => TtOptimization::Chain(m),
+            TtOptimizationState::Dag(m) => TtOptimization::Dag(m),
         }
     }
+}
+
+/// Whether element-wise graphs fuse ([`dag`]): on, `TT_CHAIN_FUSION=0` off (an A/B in one build).
+fn chain_fusion() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TT_CHAIN_FUSION").map_or(true, |v| v != "0"))
 }
 
 #[derive(Debug)]
@@ -432,13 +563,17 @@ impl FusionRuntime for TtFusionRuntime {
     type FusionDevice = TtDevice;
 
     fn fusers(_device: TtDevice) -> Vec<Box<dyn OperationFuser<Self::Optimization>>> {
-        vec![
+        let mut fusers: Vec<Box<dyn OperationFuser<Self::Optimization>>> = vec![
             Box::new(ElementWiseFuser::default()),
             Box::new(ChainFuser::new(&chain::SILU_MUL)),
             Box::new(ChainFuser::new(&chain::RMS_NORM)),
             Box::new(ChainFuser::new(&chain::MUL_ADD)),
             Box::new(ChainFuser::new(&chain::L2_CLIP)),
-        ]
+        ];
+        if chain_fusion() {
+            fusers.push(Box::new(DagFuser::default()));
+        }
+        fusers
     }
 }
 

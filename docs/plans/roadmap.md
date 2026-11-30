@@ -358,8 +358,11 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   - [x] Inkling 2 Mini: its element-wise labels together −18.84 ms (−22.1%), `float_tanh` alone −2.3%.
   - [ ] The planned-residency
     zero-length entry with freed ops (G1.2).
-  - [ ] G2.1: `tile_op::chain` and a burn-fusion DAG fuser, `silu_mul` first, then Inkling's chains and prefill's
-    norm tail, each with its built gain predicted first.
+  - [x] G2.1: element-wise chains as single ops (`tt_kernels::sfpu::chain`) found by a burn-fusion graph fuser
+    (`burn_tt::fusion::dag`), Inkling's chains first (predicted −2.5 to −4.5 ms), then Qwen's; `silu_mul` is already one
+    op and goes with Pass A's epilogues. Built and gated on ttsim (`step285`, the unit gate `sfpu::chain`) and
+    silicon; Inkling 85.10 -> 80.78 ms (−5.1%), Qwen −0.3%, the 1.7B unchanged. `step278`'s toy gate found a
+    scattered capture's retry panicking at an in-place cache write; fixed (`1795997340`).
 
 ## Models: what is left beyond W5
 

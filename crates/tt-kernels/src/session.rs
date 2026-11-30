@@ -7899,6 +7899,12 @@ impl<T: Transport> Session<T> {
         self.capture.is_some()
     }
 
+    /// Has an op failed inside the open capture? Its [`Session::end_trace`] then refuses it,
+    /// keeping nothing, whatever else is captured.
+    pub fn capture_failed(&self) -> bool {
+        self.capture.as_ref().is_some_and(|c| c.failed.is_some())
+    }
+
     /// Overwrite `t`'s values in place (`DramTensor::write`): a trace's input
     /// between replays. Queued behind what is queued, which may read it
     /// (`Session::dma_upload`); through the BAR, it waits for that instead.
