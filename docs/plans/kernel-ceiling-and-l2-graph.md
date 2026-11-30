@@ -773,6 +773,21 @@ building any.
     `TT_GEN_PROMPTS=32`, on `Tt`): A `1795992667` 7.599, B `1795993091` 7.564, B `1795993506` 7.514, A
     `1795993916` 7.551 ms. 7.575 → 7.539 ms, not slower, and the fuser fired nowhere (unchanged, as predicted).
     Lands (≥3% on its target, no default 0.5% slower), once the toy gate passes.
+  - [x] Profiled (card 0, 2026-11-30, `step278_inkling::decode_timed_fusion`, `Step(64)`, same tree, chains on
+    `1795998239` against `TT_CHAIN_FUSION=0` `1795999107`): a replay on the card **92.71 → 87.76 ms (−4.95)**.
+    Per entry: the experts' activation 48 × 64.2 us → one chain op 49 × 23.1 us (−2.0 ms); the message gates
+    96 × 54.1 → 96 × 37.2 us (−1.6 ms), with half of each gate still `float_tanh + float_mul` beside one chain;
+    the convolutions' entries 8.2 → 7.5 ms (−0.7, their `add + div_scalar` tail a chain); standalone
+    `float_mul` 287 → 239 entries (−0.6 ms). **Where G2.0's 18.8 ms bound still lies,** with chains:
+    - the short convolutions, `cat + mul + sum_dim + chain`: 152 × 29.3 us = 4.4 ms, 7.5 ms with the groups it shares
+      with a routed product or a repack. `cat` and `sum_dim` are not element-wise; this is a convolution op, not a longer chain.
+    - element-wise ops the fuser leaves, by entry: lone `float_mul` 2.6 ms (239) plus 0.9 ms as block copies
+      (48); `float_mul + float_mul` as two native repacks 0.8 ms; `sigmoid + float_mul` 0.7 ms; `float_add`
+      0.9 ms (104); the router's `sum_dim + sigmoid + add` 2.6 ms (kernels 44%); casts 0.5 ms. Not yet
+      split by cause: a broadcast operand, a view (the repacks), and lone ops between products would each end
+      a chain.
+    - the gates' unfused second half: up to ~0.5 ms, cause not yet found (`step285` fuses the same gate in two
+      ops on ttsim; in the model the products sit between).
 
 ### G2. Pass A: epilogues, bounded a model family first (H10's revisit; roadmap W8)
 - [ ] The F6.0 bound on Qwen3.5-4B decode and prefill, ViT-Tiny and the `tt-mnist` transformer's backward pass,
