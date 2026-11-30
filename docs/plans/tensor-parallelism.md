@@ -58,9 +58,10 @@ step), shared with one card, so fusion and the barrier work (G2, F3) move both.
 
 **What a model past one card still needs** (the capacity use; everything above is batch-1 decode of a model that
 also fits one card):
-- [ ] **Inkling 2 Mini's own layers (T5):** the MoE's experts dealt by id over the cards, each card's routed product
-  over the experts it holds and the per-expert outputs exchanged then summed in one card's order (design: "Inkling 2
-  Mini across two cards" below); split forms for its sliding-window attention and looped layers. Not started.
+- [ ] **Inkling 2 Mini's own layers (T5):** the MoE's experts dealt by id over the cards, each card's routed `down`
+  one `K` half (its experts; the other card's read as a zero block), the halves summed card 0's first (design v2,
+  prediction ~87 ms against one card's BFP4 78.9, kill above 110: "T5 design v2" below). Everything else replicated
+  first; split forms for its attention and looped layers are later speed levers. Started 2026-11-30 (`tp-inkling`).
 - [ ] **Prompt chunks over 32 rows:** a split product refuses more than 32 rows of `A`, so prefill runs in chunks of
   32 (`TT_GEN_CHUNKS=32`). Longer chunks need their partials as whole tiles (17-32 rows already are) and their
   attention by head.
@@ -2121,6 +2122,56 @@ Developed on branch `inkling-2-mini` by another lane ([inkling-2-mini.md](inklin
   slots) gives both cards all 8, and the weighted sum runs replicated in the single-card order.
 - **Coordination:** the routed products (`Session::matmul_routed`) and the ids carried from the router are that lane's;
   this lane adds the per-card expert placement and the gather once T4's placement lands.
+
+### T5 design v2 (2026-11-30): the experts' `down` is row-parallel by expert
+
+The per-expert gather above is **not** bit for bit one card: the routed `down` (`Routed::Rows`) sums a token's 8
+experts inside one F32 `K` chain over their blocks in ascending id order (the dense form's chain with exact zeros for the
+unchosen experts), not as 8 rows summed afterwards. With experts split by id range, card 0's chosen experts are a
+prefix of that chain. So the split is the 1.7B's Megatron `down` with a data-dependent `K` mask, and it takes the
+**owner's ordering contract for two cards as it stands**: two `K` halves (card 0's experts, card 1's), each its own
+chain from zero, summed in F32, card 0's first, rounded once.
+
+- **Layout.** A card's expert matrices are `[its 64 experts, one zero block]`: `gate`/`up` `[2304, 65 x 1152]` (columns),
+  `down` `[65 x 1152, 2304]` (rows). The one-card oracle's are the two halves side by side, `[E0..63, Z, E64..127, Z]`,
+  130 blocks (built only for the oracle and for two cards; one card's default keeps its 128).
+- **Remap, on the card, per visit** (ids are the trace's own data, ascending, I32 `[1, 8]`): card 0
+  `fill(id, id >= 64, 64)`, card 1 `fill(id - 64, id < 64, 64)` (the device's scalar compare, subtract and
+  `mask_fill`; 2 and 3 ops). An id the card does not hold reads its zero block: its `gate`/`up` columns are `+0`, the
+  activation `softcap(0) sigmoid(0) softcap(0) = +0`, its weighted block `+0`, and its `down` rows add exact zeros.
+- **What each card runs:** `gate`, `up` (routed, `Columns`) over its own matrix: a result whose values differ per card
+  (a new placement, each card's own: element-wise ops run on each card, anything else refuses it by name); the
+  activation and the weighting by the router's (replicated) weights on each card; `down` (routed, `Rows`): each card's
+  partial, held as `Placed::Halves`. Its reader is `mlp_sconv`, not an add, so the halves are summed on their own
+  (one exchange of a `[1, 2304]` F32 row, then `p0 + p1`) where the 1.7B fuses the sum into the residual add.
+- **The oracle** (`TT_ROW_PARALLEL=halves` on one card, as for the 1.7B): the model runs the two cards' pipelines in
+  turn over the 130-block matrices (each half's remap, `gate`, `up`, activation, weighting, `down`), then `y0 + y1`:
+  the two cards' operations op for op, so two cards must equal it bit for bit. One card's default (one chain, 128
+  blocks) is unchanged. The full model's BFP8 oracle does not fit one card; the bit-for-bit gates run the oracle on
+  **BFP4 experts** (the whole model) and on the toy model (ttsim), and quality under BFP8 is gated against
+  HuggingFace and burn-flex on its stored values (`Inkling::emulating`), the margins `step278`'s.
+- **Replicated:** everything but the experts (attention, sliding and full, the loop's passes, messages, convolutions,
+  router, embedding, head: ~25 MB a layer at BFP8). Splitting them is a speed lever for later, not needed to fit.
+- **GDDR a card:** experts 13.7 GB (BFP8, 65 blocks), tables 1.9 GB, projections ~0.6 GB, traces 8.6 GB: ~25 GB of 32.
+  Risk: loading fragments the channels (inkling-2-mini.md: the one-card BFP8 load found no runs for whole tables).
+
+**Prediction (big-bet rule; performance contract, BFP8 experts on two cards against one card's BFP4, 78.9 ms).**
+- Per card the step runs what one card runs, the 8 routed blocks read at BFP8 instead of BFP4 (the zero block is read
+  as a block). The routed products are 7.4 ms a step and bound by each unit's unpack, not its reads: BFP8's twice the
+  bytes cost **+0 to +7.4 ms** (central +3).
+- The remap: up to 3 small ops a visit at ~25 us (this model's small-op cost, barrier included): **+3.6 ms**.
+- The halves' sum: one exchange (~10 us) and one add (~13 us) a visit: **+1.1 ms**.
+- **Step: ~87 ms (80 to 95)**, against 78.9 on one card with BFP4. What it buys: BFP8's quality (eager top-1 99.22%
+  against BFP4's 92.19%), at about 10% more time.
+
+**Kill criterion:** the two-card BFP8 traced step **above 110 ms** (1.4x one card's BFP4), or no fit with its traces
+after one loading fix, stops this form. Then the next form is the B mover reading only a card's own experts (an
+index window on `GATHER_INDEXED`: no remap ops, no zero-block reads). Bit for bit with the oracle is not a
+criterion that can fail: a difference is a bug.
+
+**Speed levers after it works** (each predicted before it is built): the index window in the mover (-3.6 ms of remap,
+and half the routed reads on average); the attention and message products split by `N`; the halves' sum fused into
+`mlp_sconv`'s first op.
 
 ## Open questions
 
