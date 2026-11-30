@@ -2202,11 +2202,7 @@ fn traced_generation_stream_ceiling() {
         true => format!("{tag}, no exchanges (timing only)"),
         false => tag,
     };
-    // The Megatron layout (T4 item 14) and its one-card oracle, named in the keys.
-    let tag = match std::env::var("TT_TP_LAYOUT").as_deref() {
-        Ok("megatron") => format!("{tag}, megatron"),
-        _ => tag,
-    };
+    // The Megatron layout's one-card oracle (T4 item 14), named in the keys.
     let tag = match std::env::var("TT_ROW_PARALLEL").as_deref() {
         Ok("halves") => format!("{tag}, row-parallel halves"),
         _ => tag,

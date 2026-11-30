@@ -653,11 +653,10 @@ impl<B: Backend> Llama<B> {
     /// `o` and `down` are named **row-parallel** (`dim` 0, T4 item 14), their `K` split exactly
     /// where their `A`'s producer deals its columns: `o`'s by `q`'s units (each card's heads'
     /// context is its `K` half), `down`'s by `gate|up`'s tile columns (each card's `silu * up`
-    /// columns). The engine decides what that means: the Megatron layout (`TT_TP_LAYOUT=megatron`)
-    /// deals their rows, each card its `K` half's partial and one cross-card sum; the columns
-    /// layout (the default) deals their columns as any weight's; one card holds them whole, or as
-    /// two `K` halves under `TT_ROW_PARALLEL=halves` (the Megatron layout's arithmetic on one card,
-    /// its oracle).
+    /// columns). The engine decides what that means: two cards deal their rows (the Megatron
+    /// layout), each card its `K` half's partial and one cross-card sum; one card holds them whole,
+    /// or as two `K` halves under `TT_ROW_PARALLEL=halves` (the Megatron layout's arithmetic on one
+    /// card, its oracle).
     pub fn place_split(self) -> Result<Self, burn_tt::TtError> {
         let split =
             |l: &Linear<B>, widths: &[usize]| burn_tt::tp::place_split(&l.weight.val(), 1, widths);

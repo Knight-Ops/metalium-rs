@@ -7,7 +7,9 @@ views, products into them, exchanges on views) built and ttsim-gated, silicon tw
 `step297`-`step299` (the data-parallel lane holds `step293`-`step296`) (other lanes are below 290), and `silicon_tp_*`.
 **2026-11-30: the Megatron layout is the base of tensor parallelism (owner; T4 item 14):** row-parallel `o` and
 `down`, two cross-card sums a layer, bit for bit a one-card oracle (`TT_ROW_PARALLEL=halves`); built and
-ttsim-gated behind `TT_TP_LAYOUT=megatron` (columns the default), silicon and its kill pending.
+passed on silicon (`598b418`: 8.14 against the columns layout's 8.49 ms, -4.1%; one card 7.57) and **the only
+layout** (v1 and the columns layout deleted); a tensor-parallel step keeps its own deterministic order (the
+halves), one card its default. Next: item 15.
 
 ## The goal (owner, 2026-11-29, reframed)
 
@@ -1078,7 +1080,9 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
        Megatron at or under ~8.12 ms): the row-parallel placement, the halves' product and sum and the knob are
        deleted, with a failed-approaches row; recorded either way. Also measured: the compute alone
        (`TT_TP_EXCHANGES=none`) and one `--profile` run showing `o`/`down` on 64 units a card.
-     - **Knobs.** `TT_TP_LAYOUT=megatron|columns` (the engine; `tp::probe_layout_megatron`): **`columns` stays
+     - **Knobs** (as built; **retired 2026-11-30** with the verdict below: `TT_TP_LAYOUT` and `TT_TP_GATHER` are
+       now refused by name, Megatron the only layout, and the staged commands below ran at `598b418`).
+       `TT_TP_LAYOUT=megatron|columns` (the engine; `tp::probe_layout_megatron`): **`columns` stays
        the default** until Megatron passes on silicon (it is bit for bit one card's default; Megatron is bit for
        bit one card's oracle only). `TT_TP_GATHER=at-once` (v1) keeps the columns layout whatever the layout knob
        says. `TT_ROW_PARALLEL=halves` on two cards in the columns layout is refused by name (the halves on two
@@ -1170,9 +1174,88 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
        A-oracle run's, not one card's default unless the halves are one chain's bits on the 1.7B), the meter's
        `tp exchanges` lines (49 a step expected: `row-parallel product 1x2048x2048's partials` and
        `1x8192x2048's`, 64 F32 tiles a sender each, and the pick's).
-     - **What remains:** every silicon run above; the decision (the kill, then the deletion of what loses, v1
-       and the columns layout, with failed-approaches rows); the halves' sum fused into the residual's add if the
-       sum's ops are what binds; Inkling 2 Mini (T5) on this base.
+     - **Silicon (2026-11-30, coordinator, `598b418`, cards 0 and 1, release, performance contract,
+       `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`): KEPT, and the default.** Correctness 8 of 8:
+       `the_megatron_decode_is_the_one_card_oracles_bit_for_bit` (16 steps bit for bit the oracle; the oracle
+       against one card's default: 0 of 17 logit rows the same bits, the largest difference 0.395, the same tokens;
+       burn-flex top-1 17 of 17 for both), `step299` 7 of 7. Decode step medians and digests:
+
+       | arm | runs | step ms | exchanges a step | digest |
+       |---|---|--:|--:|---|
+       | C, columns (V2-13a) | `1796011873`, `1796012555` | 8.485, 8.497 | 97 (span 1,505.5 us) | `15722c463ea4d37f` |
+       | M, Megatron | `1796012099`, `1796012327` | **8.093, 8.186** | 49 (span 1,187.7 us) | `c708b02bac699b60` |
+       | CN / MN, compute alone | `1796012780` / `1796013003` | 7.085 / 7.113 | (null) | timing only |
+       | A, one card | `1796013230`, `1796013759` | 7.593, 7.554 | | `15722c463ea4d37f` |
+       | AH, one card `TT_ROW_PARALLEL=halves` | `1796013399`, `1796013580` | 8.585, 8.544 | | `c708b02bac699b60` (Megatron's) |
+
+       **M ~8.14 against C ~8.49: -0.35 ms (-4.1%)**, predicted -0.03 to -0.44 (central -0.24), kill below 3%:
+       kept. The gain is all exchanges (C 1.40 ms, M 1.03 ms a step, step - compute alone); the compute alone is
+       flat (7.09 against 7.11): the halves' sum ops cost what `o`/`down` on 64 units saved, and `o` did not gain.
+       Two cards are still ~0.57 ms slower than one (8.14 against 7.57).
+       **Decisions (owner, 2026-11-30, measured):** (a) one card keeps its default (one `K` chain): the halves on
+       one card are **+1.0 ms (+13%)** (AH against A; two products and an add where there was one product);
+       `TT_ROW_PARALLEL=halves` stays only as the two cards' oracle; (b) **a tensor-parallel step keeps its own
+       deterministic order** (the halves), bit for bit its one-card oracle, not one card's default, under either
+       contract; (c) **Megatron is tensor parallelism's only layout**: v1 (`TT_TP_GATHER=at-once`) and the
+       columns layout deleted (`TT_TP_GATHER` and `TT_TP_LAYOUT` refused by name as retired), failed-approaches
+       rows with these numbers. Nothing else depended on them: the gates that compared against v1 now compare
+       against the one-card oracle (the model's route) or against the same run with the probe off (the
+       no-exchange meter), and `silicon_tp_decode` has one model gate, against the oracle.
+     - **The profile (`1796013933`, Megatron, `Step(64)`, both cards).** Card 0 replays in 8,022 us: products
+       3,295 at 349 GB/s, everything else 4,772, barriers 1,211. A layer: `o` on 64 units 15.0 us (barrier 7.3;
+       12.9 on 32 units in 13a: no gain, fixed costs and skew bind it, not its `K` chain); `down` on 64 units 33 us
+       (9.44 MB, ~285 GB/s; 32.8 on 32 units in 13a: read-bound, 13e's lever); the halves' sum with the residual's
+       add, one op of two SFPU programs (`float_matmul + float_add`) 17.0-17.5 us, twice a layer (841 / 847 us a
+       step a card); `gate|up` 28-32 us on 120 units; `qkv` 22-23 us on 96.
+     - **What remains:** item 15's levers; Inkling 2 Mini (T5) on this base.
+  15. **The Megatron step's next levers (2026-11-30, each bounded before building, in the owner's order).**
+     V2-Megatron 8.14 ms against one card's 7.57; its exchanges ~1.03 ms, the halves' sums 0.84 ms of ops.
+     1. [x] **Why `o`'s partial exchange took ~38 us and `down`'s ~17 (answered from the profiles, no build).**
+        It is not `o` against `down`: it is the card. Per layer (`1796013933`, ops 39 / 45 and 53 / 59): card 0
+        waits 39.5 / 37.5 us at `o`'s exchange and 14.3 / 20.0 at `down`'s; card 1 the reverse, 14.5 / 18.0 at
+        `o`'s and 37.6 / 32.1 at `down`'s, every other op the same span on both cards within ~1 us. Over a step
+        both kinds average ~26 us a card (card 0: `o` 31.2, `down` 23.4, 1,309 us in all; card 1: 24.8 / 27.5,
+        1,255 us). Mechanism: an exchange ends on each card when the other card's half lands; the card that sends
+        first is released last (its wait is the other's arrival plus the other half's transfer), so the cards
+        leave each exchange out of step by a few us and swap roles at the next one. The floor (the later card's
+        wait) is ~14 us; the senders' span is 1,187.7 us for 49 exchanges, **~24 us each: the 256 KiB of whole
+        tiles moving at ~11 GB/s**. So the exchange is byte-bound, and the skew is its own echo: lever 3 (fewer
+        bytes) removes both. Nothing to build for (1).
+     2. [ ] **The halves' sum fused into the residual's add (and RMSNorm's read).** Today one op of two SFPU
+        programs: `p0 + p1` (to the consumer's element) then `x + sum`. 13a's profile prices the residual add
+        alone at 10.1-10.9 us (ops 38, 47 of `1796008950`), so **the sum costs ~6.5 us an op, ~0.32 ms a step, not
+        0.84**. One three-operand program (`x + (p0 + p1)`, the sum kept F32 in the register: FP32 math, rounded
+        once at the pack; the oracle runs the same routing, so the two stay bit for bit) saves one program's reads
+        and writes. **Prediction: -0.2 to -0.32 ms a step (2.5-4%)**; fused further into RMSNorm's statistic read
+        (the next op), up to ~-0.5. **Kill:** less than 0.12 ms in an ABBA (half the low end), or the oracle and
+        two cards not bit for bit. Needs: a lazily held sum (`Placed` of two partial blocks) taken by the next
+        element-wise add on both engines, and an SFPU three-operand add (or the existing `c` operand path).
+     3. [ ] **Dense rows for the partials (the largest).** A partial `[1, 2048]` F32 is 8 KiB of values in 64
+        whole tiles (256 KiB) a card each way: the exchanges are ~1.03 ms a step at ~24 us each. Queue mode moves 4
+        / 8 / 16 KiB in 2.5-3.2 us (T1, `1795960810`; lists loaded once a trace 3.1 us). The product writing each
+        output tile's valid row into a dense run (`[1, N]` as `N / 1024` tiles of consecutive values: 2 tiles)
+        and the halves' sum reading that form: **prediction -0.6 to -0.9 ms a step (7-11%)**, the exchanges
+        ~1.03 -> ~0.15-0.3 ms (the echoing skew shrinks with the transfer). A repack op at each end instead costs
+        ~10 us a side (13's small ops) and gains ~nothing: the dense write must be the product's (NC writing each
+        tile's row 0, two 64-byte face-row pieces, into the dense run) and the read the sum's. **Kill:** less than
+        0.3 ms in an ABBA, or a dense write more than ~3 us over today's product. Generic: any `m = 1` product
+        whose result crosses the link; the same form shrinks prefill chunks' partials by nothing (32 rows fill a
+        tile) and is decode-only.
+     4. [ ] **13e's multi-tile entries for streamed products.** `down` is read-bound on both topologies (one card
+        55 us on 64 units, Megatron 33 us on 64 units at ~285 GB/s; 13d: a unit's rate is its entry size over
+        ~0.33 us). Megatron's share: `down` 9.44 MB at ~450 GB/s ~21 us + ~5 fixed against 33, ~-7 us a layer;
+        `gate|up` ~-3-5: **-0.2 to -0.3 ms a split step**, one card -0.3 to -1.1 (13e). First its open question
+        (what entry a streamed BFP8 chunk issues today); kill as 13e.
+     Order, by the owner: 2, 3, 4 (1 is answered). By predicted gain 3 comes first (~3x 2's); the owner's call.
+     - **Staged silicon for the default switch** (cards 0 and 1; nothing new in the arithmetic: Megatron as
+       measured at `598b418`, now without a knob):
+       ```text
+       cargo xtask silicon --release --device all --filter silicon_tp_decode
+       #   the Megatron gate (bit for bit the oracle, both controls) and the withheld gather
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 TT_TOPOLOGY=tp:0,1 cargo xtask bench --release --device all \
+         --filter silicon_bench_models::traced_generation_stream_ceiling
+       #   expected ~8.1-8.2 ms, 49 exchanges a step, digest c708b02bac699b60
+       ```
 - **Staged silicon order (mechanism first):** the column-view and view-exchange gates' silicon twins on cards 0 and 1,
   then `silicon_tp_decode`, then the bench; from the clean bench checkout.
 - Then T5 (Inkling's expert split), as "Inkling 2 Mini across two cards" below.

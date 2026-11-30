@@ -165,17 +165,10 @@ const LONG: &[(&str, u64)] = &[
         "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke",
         1150,
     ),
-    // Tensor parallelism's model gate (cards 0 and 1): two 1.7B loads and traced builds, one a
-    // card and one over both, the control's third, and burn-flex's teacher-forced F32 run. Not
-    // measured yet; budgeted as `step269`'s full gate. The withheld gather waits out the mesh's
-    // deadline before it is reported.
-    (
-        "silicon_tp_decode::the_split_decode_is_one_cards_bit_for_bit",
-        900,
-    ),
-    // The Megatron layout's model gate (T4 item 14): three 1.7B loads and traced builds (the
-    // oracle and the default on card 0, Megatron over both), burn-flex's teacher-forced run twice,
-    // and the control's two-layer pair. Not measured yet.
+    // The withheld gather waits out the mesh's deadline before it is reported.
+    // Tensor parallelism's model gate (T4 item 14, cards 0 and 1): three 1.7B loads and traced
+    // builds (the oracle and the default on card 0, Megatron over both), burn-flex's
+    // teacher-forced run twice, and the controls' two-layer runs. Passed on `598b418`.
     (
         "silicon_tp_decode::the_megatron_decode_is_the_one_card_oracles_bit_for_bit",
         1200,
@@ -467,10 +460,8 @@ pub const SMOKE: &[&str] = &[
     // (the 1.7B traced under each contract, teacher-forced against HuggingFace).
     "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke",
     // Tensor parallelism (`docs/plans/tensor-parallelism.md` T4): the 1.7B's decode over cards 0
-    // and 1, bit for bit card 0 alone (it opens both cards whatever `--device` says).
-    "silicon_tp_decode::the_split_decode_is_one_cards_bit_for_bit",
-    // The Megatron layout (T4 item 14) over cards 0 and 1, bit for bit its one-card oracle
-    // (`TT_ROW_PARALLEL=halves` on card 0 alone).
+    // and 1 in the Megatron layout (item 14), bit for bit its one-card oracle
+    // (`TT_ROW_PARALLEL=halves` on card 0 alone; it opens both cards whatever `--device` says).
     "silicon_tp_decode::the_megatron_decode_is_the_one_card_oracles_bit_for_bit",
     // G0 (`docs/plans/kernel-ceiling-and-l2-graph.md` Phase G): the L2 graph agrees with the
     // residency graph, op by op, for single ops and for the 1.7B's traced captures.

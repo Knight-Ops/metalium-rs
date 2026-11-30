@@ -284,8 +284,10 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
   (the Megatron layout) written up for the owner. **Item 14 (2026-11-30): the Megatron layout, the base of
   tensor parallelism (owner's decision):** row-parallel `o`/`down`, 2 cross-card sums a layer (49 exchanges a step
   against 97), bit for bit a one-card oracle (`TT_ROW_PARALLEL=halves`: two `K` halves added in F32, rounded once;
-  one card's default unchanged); built and ttsim-gated (`step292`, `step299`) behind `TT_TP_LAYOUT=megatron`;
-  predicted ~-0.24 ms a step against V2-13a (at the 3% kill line); `silicon_tp_decode` and the ABBA staged.
+  one card's default unchanged). **Silicon at `598b418`: kept and the only layout** (8.14 ms against the columns
+  layout's 8.49, -4.1%, bit for bit its oracle; one card 7.57; the halves as one card's default +13%, not
+  adopted); v1 and the columns layout deleted. Next: item 15 (the halves' sum fused into the residual add, dense
+  partial rows, 13e's entry size).
 - [ ] **F2: one Ethernet hop** with the E1 movers, 4-16 KiB, no host (T1). The go/no-go for tensor parallelism (kill: a device-driven exchange above 15 us; tt-metal's all-gather ~5 us). F13: the QSFP topology.
 - [ ] **Per-card sessions on every tile, with a spread** (a `Fabric` opens one tile per chip today; T2).
 - [ ] **Fast card-to-card `to_device` over Ethernet** (a host round trip today; T1's queue mode, T3).

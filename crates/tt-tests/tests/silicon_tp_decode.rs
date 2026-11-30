@@ -1,28 +1,22 @@
-//! T4 step 5 of `docs/plans/tensor-parallelism.md`: SmolLM2-1.7B under the performance contract
-//! (BFP8 weights, BF16 activations into the products, a BF16 KV cache; ADR 0006), traced, on two
-//! cards (`Topology::TensorParallel`, `burn_tt::tp::TpEngine`: its projections dealt over the cards
-//! by `Llama::place_split`, `q|k|v` by heads, every product split along `N` and held split until
-//! read whole; the KV cache placed by heads, RoPE, `v`'s cast, the cache's writes and attention on
-//! each card's heads; everything else replicated) against the same model on card 0 alone.
+//! T4 of `docs/plans/tensor-parallelism.md`: SmolLM2-1.7B under the performance contract (BFP8
+//! weights, BF16 activations into the products, a BF16 KV cache; ADR 0006), traced, on two cards
+//! in the Megatron layout (`Topology::TensorParallel`, `burn_tt::tp::TpEngine`, item 14: `q|k|v`
+//! and `gate|up` dealt by columns, `q|k|v` by heads; `o` and `down` row-parallel, one cross-card
+//! sum after attention and one after the MLP; the KV cache placed by heads, RoPE, `v`'s cast, the
+//! cache's writes and attention on each card's heads; everything else replicated) against its
+//! one-card oracle (`TT_ROW_PARALLEL=halves` on card 0 alone).
 //!
 //! The claims, on silicon (cards 0 and 1, every tile):
-//! * **bit for bit one card**: the chat prompt's prefill (chunks of 32) and `STEPS` greedy decode
-//!   steps, every logit row equal, bit for bit, to card 0's alone, so the tokens too;
-//! * **burn-flex at model scale**: the prompt's next token is burn-flex's (F32) top-1, and the
-//!   teacher-forced top-1 agreement over the generation is reported;
-//! * **negative controls**: card 1's half of one weight scaled by `1 + 2^-8`
-//!   (`tp::probe_perturb_next_split`) changes the logits; a gather withheld (card 1's receiving E1
-//!   parked before exchange 10 of a four-layer model, `tp::probe_park_receiver_at`) is reported as
-//!   an error within 10 s of the park, not hung.
-//!
-//! * **the Megatron layout** (T4 item 14, `TT_TP_LAYOUT=megatron`: `o` and `down` row-parallel,
-//!   one cross-card sum after attention and one after the MLP) is the one-card oracle
-//!   (`TT_ROW_PARALLEL=halves` on card 0 alone) bit for bit, every logit row and token; against
-//!   one card's default its prompt's next token is burn-flex's top-1, and the two orders' logits
-//!   are reported (how many rows the same bits, the largest difference) with their teacher-forced
-//!   top-1 agreement: the numbers for the later decision on one card's default. **Negative
-//!   control:** card 1's `K` half one tile column off (`tp::probe_k_half_one_tile_off`) changes
-//!   the logits.
+//! * **bit for bit the oracle**: the chat prompt's prefill (chunks of 32) and `STEPS` greedy
+//!   decode steps, every logit row and token equal, bit for bit, to the oracle's on card 0;
+//! * **burn-flex at model scale**: the prompt's next token is burn-flex's (F32) top-1 for the
+//!   split step and for one card's default, each with its teacher-forced top-1 agreement; the
+//!   two orders' logits reported (how many rows the same bits, the largest difference);
+//! * **negative controls**: card 1's half of the first dealt weight doubled
+//!   (`tp::probe_perturb_next_split`) and card 1's `K` half one tile column off
+//!   (`tp::probe_k_half_one_tile_off`) each change the logits; a gather withheld (card 1's
+//!   receiving E1 parked before exchange 10 of a four-layer model, `tp::probe_park_receiver_at`)
+//!   is reported as an error within 10 s of the park, not hung.
 //!
 //! Model workloads never run on the simulator (`docs/learnings/test-tiers.md`): ignored there, and
 //! its routine run is `SMOKE`'s (`xtask/src/silicon.rs`).
@@ -85,60 +79,10 @@ fn two_cards() -> TtConfig {
     ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights, then cargo \
               xtask silicon --release --filter silicon_tp_decode"
 )]
-fn the_split_decode_is_one_cards_bit_for_bit() {
-    if let Err(e) = tt_ttsim::fork_scope(|| {
-        let (one, tokens) = generation(one_card()).unwrap();
-        let (two, split_tokens) = generation(two_cards()).unwrap();
-        assert_eq!(split_tokens, tokens, "the greedy tokens");
-        for (i, (a, b)) in two.iter().zip(&one).enumerate() {
-            assert_eq!(bits(a), bits(b), "prediction {i}: the logits");
-        }
-        println!("MEASURE tp decode: {STEPS} steps bit for bit one card, tokens {tokens:?}");
-
-        // burn-flex at model scale, teacher-forced over the same tokens.
-        let (flex, _) = Llama::<burn_flex::Flex>::smollm2_1_7b_instruct(
-            SMOLLM2_1_7B_INSTRUCT.layers,
-            Precision::F32,
-            &burn_flex::FlexDevice,
-        )
-        .unwrap();
-        let forced = flex.forced(&CHAT, &tokens, Precision::F32, &burn_flex::FlexDevice);
-        assert_eq!(
-            argmax(&forced.logits[0]),
-            argmax(&two[0]),
-            "the prompt's next token against burn-flex"
-        );
-        let agree = forced
-            .logits
-            .iter()
-            .zip(&two)
-            .filter(|(f, t)| argmax(f) == argmax(t))
-            .count();
-        println!(
-            "MEASURE tp decode against burn-flex F32: top-1 equal at {agree} of {} positions \
-             (performance contract)",
-            forced.logits.len().min(two.len())
-        );
-
-        // Negative control: one card's half of one weight corrupted.
-        burn_tt::tp::probe_perturb_next_split();
-        let (bad, _) = generation(two_cards()).unwrap();
-        assert_ne!(bits(&bad[0]), bits(&one[0]), "a corrupted half went unseen");
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[test]
-#[cfg_attr(
-    not(feature = "silicon"),
-    ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights, then cargo \
-              xtask silicon --release --filter silicon_tp_decode"
-)]
 fn a_withheld_gather_is_reported_not_hung() {
     if let Err(e) = tt_ttsim::fork_scope(|| {
-        // Four layers (four gathers a layer and the logits'): exchange 10 is the third layer's
-        // `gate|up` in the first capture. The time that counts is from the park to the report,
+        // Four layers (two exchanges a layer, the partials of `o` and `down`, and the pick's):
+        // exchange 10 lies in the first capture. The time that counts is from the park to the report,
         // not the load before it (run `1795984701`'s 80 s were mostly the whole model's load).
         burn_tt::tp::probe_park_receiver_at(10);
         let started = std::time::Instant::now();
@@ -190,7 +134,6 @@ fn the_megatron_decode_is_the_one_card_oracles_bit_for_bit() {
         let (oracle, tokens) = generation(one_card()).unwrap();
         burn_tt::tp::set_row_parallel_halves(false);
         let (default, default_tokens) = generation(one_card()).unwrap();
-        burn_tt::tp::probe_layout_megatron(true);
         let (two, split_tokens) = generation(two_cards()).unwrap();
         assert_eq!(
             split_tokens, tokens,
@@ -254,10 +197,18 @@ fn the_megatron_decode_is_the_one_card_oracles_bit_for_bit() {
             );
         }
 
-        // Negative control: card 1's `K` half one tile column off, two layers.
+        // Negative controls, two layers: card 1's half of the first dealt weight doubled; card
+        // 1's `K` half one tile column off.
         burn_tt::tp::set_row_parallel_halves(true);
         let (small, _) = generation_of(one_card(), 2).unwrap();
         burn_tt::tp::set_row_parallel_halves(false);
+        burn_tt::tp::probe_perturb_next_split();
+        let (doubled, _) = generation_of(two_cards(), 2).unwrap();
+        assert_ne!(
+            bits(&doubled[0]),
+            bits(&small[0]),
+            "a corrupted half went unseen"
+        );
         burn_tt::tp::probe_k_half_one_tile_off(true);
         let (bad, _) = generation_of(two_cards(), 2).unwrap();
         burn_tt::tp::probe_k_half_one_tile_off(false);
@@ -266,7 +217,6 @@ fn the_megatron_decode_is_the_one_card_oracles_bit_for_bit() {
             bits(&small[0]),
             "a K half one tile off went unseen"
         );
-        burn_tt::tp::probe_layout_megatron(false);
     }) {
         panic!("{e}");
     }

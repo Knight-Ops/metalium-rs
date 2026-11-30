@@ -27,7 +27,7 @@
 //!   too (integers). **Negative controls:** every card's heads rebased to its part's start
 //!   (`tp::probe_heads_at_part_start`) fails the decode and chunk gates; the cache read by any
 //!   other op, a chunk's rows a card read by any other op, and a head not whole tiles are refused
-//!   by name. v1 (`at-once`) keeps every split form off.
+//!   by name.
 //!
 //! * the greedy pick on a row held split (T4 item 11, a tied head's logits): each card's argmax
 //!   of its columns as one partial, one small exchange, the choice over both on both cards: the
@@ -39,16 +39,22 @@
 //!   its own first column) fails the cross-half tie and card 1's best.
 //!
 //! * the step's meter (T4 item 12): the decode step's trace holds the exchanges the model's
-//!   dimensions predict (v2 and v1), each labelled by what made the result, each sender's entries
-//!   moving its tensors' bytes, each sender's `SENT` advancing by the records' transfers over a
-//!   replay; with `tp::probe_no_exchanges`, the step replays with every gather but the pick's the
-//!   exchange op alone (nothing else sent, the logits no longer v1's), and the probe off again,
-//!   v1's bit for bit (**positive control**).
+//!   dimensions predict (two a layer, the Megatron layout's partials), each labelled by what made
+//!   the result, each sender's entries moving its tensors' bytes, each sender's `SENT` advancing by
+//!   the records' transfers over a replay; with `tp::probe_no_exchanges`, the step replays with
+//!   every gather but the pick's the exchange op alone (nothing else sent, the logits no longer the
+//!   real run's), and the probe off again, the real run's bit for bit (**positive control**).
 //!
 //! * one product per projection a card (T4 item 13a): a card holds a fused weight's shares as one
 //!   weight, and card 0 runs as many ops for a product over it as for the weight replicated, its
 //!   replays one card's and the host's bit for bit. **Negative control**
 //!   (`tp::probe_parts_one_tile_off`): a card's second part one tile column off changes the product.
+//!
+//! * the Megatron layout (T4 item 14, the only layout since 2026-11-30: v1's gathers at the
+//!   product and the columns layout are retired): row-parallel products bit for bit the one-card
+//!   oracle (`TT_ROW_PARALLEL=halves`) and the host's, and Burn's Llama on two cards bit for bit
+//!   the oracle on ttsim's one-chip engine. **Negative controls:** a `K` half one tile off, card
+//!   1's rows doubled.
 //!
 //! The performance contract's BF16 results cannot run here (ttsim packs no BF16): its gate is
 //! silicon's (`silicon_tp_decode`). A BF16 cache by heads is gated here with BF16 rows uploaded.
@@ -224,8 +230,7 @@ fn a_corrupted_half_changes_the_product_in_every_stored_format() {
 /// v2's first part (`docs/plans/tensor-parallelism.md` T4 step 7): `silu(gate) * up` on a split
 /// `gate|up` product runs on each card's columns and stays split, so the chain gathers
 /// `silu * up`'s columns once (the next product's `A`), never `gate|up`'s; every result bit for
-/// bit one card's, eager and traced. v1 (`probe_gather_at_once`) gathers at the product. A block
-/// not split alike (one tile column off) runs whole: gathered first, still bit for bit.
+/// bit one card's, eager and traced. A block not split alike (one tile column off) runs whole: gathered first, still bit for bit.
 #[test]
 fn silu_times_up_on_alike_splits_stays_split() {
     use burn_tt::BlockArg;
@@ -274,39 +279,23 @@ fn silu_times_up_on_alike_splits_stays_split() {
             out
         };
         let want = one(e, gu_rep, down_rep);
-        for at_once in [false, true] {
-            burn_tt::tp::probe_gather_at_once(at_once);
-            let x0 = e.exchanges();
-            let (y, _) = e.matmul_dram(x, false, gu, false).unwrap();
-            assert_eq!(
-                e.exchanges() - x0,
-                u64::from(at_once),
-                "at once {at_once}: gate|up"
-            );
-            let (g, u) = blocks(y, 0);
-            let (h, _) = e
-                .eltwise_blocks_as(silu_mul, g, Some(u), None, false)
-                .unwrap();
-            assert_eq!(
-                e.exchanges() - x0,
-                u64::from(at_once),
-                "at once {at_once}: silu * up"
-            );
-            let (z, _) = e.matmul_dram(h, false, down, false).unwrap();
-            // v2: `silu * up` gathered as the product's `A`; `down`'s own at its read.
-            let (got_h, got_z) = (e.download(h).unwrap(), e.download(z).unwrap());
-            assert_eq!(
-                e.exchanges() - x0,
-                2,
-                "at once {at_once}: two gathers either way"
-            );
-            assert_eq!(bits(&got_h), bits(&want.0), "at once {at_once}: silu * up");
-            assert_eq!(bits(&got_z), bits(&want.1), "at once {at_once}: down");
-            for b in [y, h, z] {
-                e.free(b);
-            }
+        let x0 = e.exchanges();
+        let (y, _) = e.matmul_dram(x, false, gu, false).unwrap();
+        assert_eq!(e.exchanges() - x0, 0, "gate|up held split");
+        let (g, u) = blocks(y, 0);
+        let (h, _) = e
+            .eltwise_blocks_as(silu_mul, g, Some(u), None, false)
+            .unwrap();
+        assert_eq!(e.exchanges() - x0, 0, "silu * up held split");
+        let (z, _) = e.matmul_dram(h, false, down, false).unwrap();
+        // `silu * up` gathered as the product's `A`; `down`'s own at its read.
+        let (got_h, got_z) = (e.download(h).unwrap(), e.download(z).unwrap());
+        assert_eq!(e.exchanges() - x0, 2, "two gathers");
+        assert_eq!(bits(&got_h), bits(&want.0), "silu * up");
+        assert_eq!(bits(&got_z), bits(&want.1), "down");
+        for b in [y, h, z] {
+            e.free(b);
         }
-        burn_tt::tp::probe_gather_at_once(false);
         // Not alike: the blocks a tile column on, so each card's columns straddle them.
         let (y, _) = e.matmul_dram(x, false, gu, false).unwrap();
         let (yr, _) = e.matmul_dram(x, false, gu_rep, false).unwrap();
@@ -494,6 +483,11 @@ fn consumer_reads_intact(e: &mut E<'_>) -> bool {
     let x2 = e.upload(&a2, 1, k).unwrap();
     e.mesh().sync().unwrap();
     let (y1, _) = e.matmul_dram(x1, false, w, false).unwrap();
+    // Gathered now (a read of it whole), ahead of card 0's long product: card 1 then runs far
+    // ahead of card 0's consumer.
+    let (early, _) = e
+        .eltwise(tt_kernels::kind::ADD_SCALAR, 0.0, y1, None)
+        .unwrap();
     // Card 0 busy for a while.
     let s = e.mesh().card(0);
     // A long `K` over few columns: few lists to enqueue (the host does not wait for room), much
@@ -517,8 +511,15 @@ fn consumer_reads_intact(e: &mut E<'_>) -> bool {
         .unwrap();
     e.free(y1);
     let (y2, _) = e.matmul_dram(x2, false, w, false).unwrap();
+    // The next gather issued at once (card 1 sends it as soon as it passes the first).
+    let (next, _) = e
+        .eltwise(tt_kernels::kind::ADD_SCALAR, 0.0, y2, None)
+        .unwrap();
     let got = e.download(c1).unwrap();
-    let _ = e.download(y2).unwrap();
+    let _ = e.download(next).unwrap();
+    for id in [early, y2] {
+        e.free(id);
+    }
     let s = e.mesh().card(0);
     for t in [la, lb, long] {
         s.free(t).unwrap();
@@ -528,16 +529,14 @@ fn consumer_reads_intact(e: &mut E<'_>) -> bool {
 
 #[test]
 fn a_freed_destination_waits_two_exchanges() {
-    // Gathered at once (v1), so the next gather follows its consumer closely: the hazard the rule
-    // guards. Held split (v2) a gather comes later still, never earlier, than its destination's
-    // allocation, which the rule is counted from, so the rule covers it too.
+    // Each gather forced at its product (a read of it whole), so the next gather follows its
+    // consumer closely: the hazard the rule guards. A gather left later comes later still, never
+    // earlier, than its destination's allocation, which the rule is counted from.
     with_engine(12, 1024, |e| {
-        burn_tt::tp::probe_gather_at_once(true);
         assert!(consumer_reads_intact(e), "with the rule");
     });
     let control = std::panic::catch_unwind(|| {
         with_engine(12, 1024, |e| {
-            burn_tt::tp::probe_gather_at_once(true);
             burn_tt::tp::probe_reuse_at_once(true);
             assert!(consumer_reads_intact(e), "reused at once");
         })
@@ -1231,42 +1230,6 @@ fn rope_by_heads_stays_split() {
     });
 }
 
-/// v1 (`TT_TP_GATHER=at-once`, `tp::probe_gather_at_once`) keeps its behavior: the cache is not
-/// placed by heads, every split form is off, `qkv` gathered at its product; still bit for bit.
-#[test]
-fn at_once_keeps_every_split_form_off() {
-    with_engine(12, 1024, |e| {
-        burn_tt::tp::probe_gather_at_once(true);
-        let a = SHAPES[1];
-        let mut split = layer(e, a, true);
-        let mut one = layer(e, a, false);
-        assert!(
-            e.probe_parts(split.cache[0]).is_none(),
-            "v1 placed the cache by heads"
-        );
-        for p in 0..2 {
-            let i = upload_inputs(e, a, 1, p, 110 + p as u64);
-            let before = e.exchanges();
-            let got = decode(e, a, &mut split, &i, false);
-            assert_eq!(e.exchanges() - before, 2, "v1: `qkv` and `o` at once");
-            let want = decode(e, a, &mut one, &i, false);
-            assert_eq!(
-                bits(&e.download(got).unwrap()),
-                bits(&e.download(want).unwrap()),
-                "v1 step {p}"
-            );
-            free_inputs(e, &i);
-        }
-        burn_tt::tp::probe_gather_at_once(false);
-    });
-}
-
-/// A BF16 cache placed by heads (the performance contract's, half its columns a card): rows of
-/// BF16 keys and values written by head, in place and into new caches, and decode attention over
-/// it by head, bit for bit one card's. The keys and values are uploaded BF16 here: their making
-/// on the card (RoPE's and the cast's BF16 results, `Session::rope_into` and
-/// `Session::cast_block_into` into BF16) packs BF16, which ttsim refuses; `silicon_tp_decode`
-/// runs them.
 #[test]
 fn a_bf16_cache_by_heads_is_one_cards_bit_for_bit() {
     with_engine(12, 1024, |e| {
@@ -1612,13 +1575,12 @@ fn the_greedy_pick_on_a_tied_heads_logits_is_one_cards_in_a_trace() {
         }
         e.release_trace(trace);
 
-        // v1 gathers at the product; the pick then runs whole, as before.
-        burn_tt::tp::probe_gather_at_once(true);
+        // Logits gathered first (read whole): the pick then runs whole on the gathered row.
         let before = e.exchanges();
         let (c, _) = e.matmul_dram(x, false, table, true).unwrap();
+        e.download(c).unwrap();
         let (id, _) = e.argmax_row(c).unwrap();
-        burn_tt::tp::probe_gather_at_once(false);
-        assert_eq!(e.exchanges(), before + 1, "v1: the product's gather alone");
+        assert_eq!(e.exchanges(), before + 1, "the logits' gather alone");
         // `x` holds the last replay's input.
         assert_eq!(e.download_bits(id).unwrap()[0], one_card(e, x).0);
     });
@@ -1723,14 +1685,15 @@ fn generate(model: &Llama<burn_tt::Tt>, d: &TtDevice) -> Result<Vec<Vec<u32>>, S
     Ok(rows.iter().map(|r| bits(r)).collect())
 }
 
-/// Burn's Llama on two cards by head (v2: the KV cache placed by heads, a chunk's composed
-/// attention on each card's rows, the context and the logits held split) is v1's bit for bit
-/// (every product gathered at once, the cache whole: `silicon_tp_decode`'s one-card match on
-/// silicon). **Negative controls:** the heads rebased to each part's first column changes the
-/// logits; the row-local forms off (`probe_no_row_ops`), the prompt's chunk is refused by name at
-/// the composed softmax's first element-wise op, as silicon run `1795995621` was.
+/// The controls of Burn's Llama on two cards by head (the KV cache placed by heads, a chunk's
+/// composed attention on each card's rows, the context and the logits held split; its logits are
+/// gated bit for bit against the one-card oracle in
+/// `the_models_megatron_route_is_the_one_card_oracles_bit_for_bit`). **Negative controls:** the
+/// heads rebased to each part's first column changes the logits; the row-local forms off
+/// (`probe_no_row_ops`), the prompt's chunk is refused by name at the composed softmax's first
+/// element-wise op, as silicon run `1795995621` was.
 #[test]
-fn the_models_own_route_by_head_is_v1s_bit_for_bit() {
+fn the_models_route_by_head_controls_bite() {
     if let Err(e) = fork_scope(|| {
         let d = TtDevice::new(0);
         let _guard = attach_tp();
@@ -1739,19 +1702,12 @@ fn the_models_own_route_by_head_is_v1s_bit_for_bit() {
             .fused()
             .place_split()
             .expect("dealt");
-        burn_tt::tp::probe_gather_at_once(true);
-        let v1 = generate(&model, &d).expect("v1");
-        burn_tt::tp::probe_gather_at_once(false);
-        let v2 = generate(&model, &d).expect("v2");
-        assert_eq!(v1.len(), v2.len());
-        for (i, (x, y)) in v1.iter().zip(&v2).enumerate() {
-            assert!(x == y, "logits row {i}: by head is not v1's");
-        }
+        let base = generate(&model, &d).expect("by head");
         burn_tt::tp::probe_heads_at_part_start(true);
         let wrong = generate(&model, &d).expect("mutated");
         burn_tt::tp::probe_heads_at_part_start(false);
         assert!(
-            wrong != v1,
+            wrong != base,
             "heads rebased to column 0, and the logits matched: the gate is blind"
         );
         burn_tt::tp::probe_no_row_ops(true);
@@ -1795,53 +1751,12 @@ fn metered_step(meters: &[burn_tt::tp::TraceMeter]) -> (u32, tt_kernels::mesh::M
     (step[0].replays, step[0].last.clone())
 }
 
-/// A decode step's exchanges as TINY's F32 route makes them: `(label, each card's bytes)`, a
-/// label `tp gather: <what made it>[, read by <the op that read it whole>]`.
-/// v2 (by head, results held split), a layer: the context (each card its heads, read as `o`'s
-/// `A`), `o`'s result (read by the residual's add), `silu * up`'s (split on alike splits, F32 as
-/// the performance contract's BF16: read as `down`'s `A`) and `down`'s (the residual's add). v1 (every product gathered at the product): `qkv`,
-/// `o`, `gate|up`, `down`. Neither gathers logits or a pick: TINY's tied table, as the model
-/// reads it here, runs whole on both cards.
-fn predicted(v1: bool) -> Vec<(String, u64)> {
-    let c = &TINY;
-    let tiles = |cols: usize| (cols / 2).div_ceil(32) as u64 * TILE;
-    let product = |k: usize, n: usize, by: &str| match v1 {
-        true => format!("tp gather: product 1x{k}x{n}"),
-        false => format!("tp gather: product 1x{k}x{n}, read by {by}"),
-    };
-    let (q, kv) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
-    let mut out = Vec::new();
-    for _ in 0..c.layers {
-        match v1 {
-            true => out.push((product(c.hidden, q + 2 * kv, ""), tiles(q + 2 * kv))),
-            false => out.push((
-                "tp gather: attention by head, read by a product's A".into(),
-                tiles(q),
-            )),
-        }
-        out.push((product(q, c.hidden, "eltwise"), tiles(c.hidden)));
-        match v1 {
-            true => out.push((product(c.hidden, 2 * c.ff, ""), tiles(2 * c.ff))),
-            // F32 `silu * up` stays split on alike splits: gathered as `down`'s `A`.
-            false => out.push((
-                format!(
-                    "tp gather: element-wise of product 1x{}x{}, read by a product's A",
-                    c.hidden,
-                    2 * c.ff
-                ),
-                tiles(c.ff),
-            )),
-        }
-        out.push((product(c.ff, c.hidden, "eltwise"), tiles(c.hidden)));
-    }
-    out
-}
-
-/// The meter over the model's own route (T4 item 12 (b)): in v2 and in v1, the decode step's
-/// trace holds the exchanges TINY's dimensions predict, in order, each labelled by what made the
-/// result, each sender's entries moving exactly its tensors' tile bytes, and each sender's
-/// `SENT` advancing over a replay by exactly the records' transfers (the numbering the E1 rings
-/// are joined by on silicon; ttsim has no E1 counter, so no rings here).
+/// The meter over the model's own route (T4 item 12 (b)): the decode step's trace holds the
+/// exchanges TINY's dimensions predict in the Megatron layout ([`predicted_megatron`]), in
+/// order, each labelled by what made the result, each sender's entries moving exactly its
+/// tensors' tile bytes, and each sender's `SENT` advancing over a replay by exactly the records'
+/// transfers (the numbering the E1 rings are joined by on silicon; ttsim has no E1 counter, so no
+/// rings here).
 #[test]
 fn the_step_meter_records_each_exchange_by_what_made_it() {
     if let Err(e) = fork_scope(|| {
@@ -1851,38 +1766,31 @@ fn the_step_meter_records_each_exchange_by_what_made_it() {
             .fused()
             .place_split()
             .expect("dealt");
-        for v1 in [false, true] {
-            burn_tt::tp::probe_gather_at_once(v1);
-            burn_tt::tp::probe_exchange_meter(d, true).unwrap();
-            generate(&model, &d).expect("generated");
-            let meters = burn_tt::tp::probe_exchange_meter(d, false).unwrap();
-            let (replays, m) = metered_step(&meters);
-            assert_eq!(
-                replays as usize, STEPS,
-                "v1 {v1}: one metered replay a step"
-            );
-            assert!(m.rings.is_none(), "ttsim records no E1 ring");
-            assert!(
-                m.numbered(),
-                "v1 {v1}: SENT advanced {:?}, the records hold {:?}",
-                m.sent,
-                [0, 1].map(|s| m.exchanges.iter().map(|e| e.transfers[s]).sum::<u32>())
-            );
-            let got: Vec<(String, u64)> = m
-                .exchanges
-                .iter()
-                .map(|e| {
-                    assert_eq!(e.bytes, e.tensor_bytes, "v1 {v1}: {}'s entries", e.label);
-                    assert_eq!(e.bytes[0], e.bytes[1], "v1 {v1}: {} halves", e.label);
-                    assert!(e.transfers.iter().all(|&t| t > 0), "{}", e.label);
-                    (e.label.clone(), e.bytes[0])
-                })
-                .collect();
-            assert_eq!(got, predicted(v1), "v1 {v1}");
-            // Every exchange of the replay is in a record: nothing joined by a guess.
-            assert_eq!(m.spans().len(), got.len());
-        }
-        burn_tt::tp::probe_gather_at_once(false);
+        burn_tt::tp::probe_exchange_meter(d, true).unwrap();
+        generate(&model, &d).expect("generated");
+        let meters = burn_tt::tp::probe_exchange_meter(d, false).unwrap();
+        let (replays, m) = metered_step(&meters);
+        assert_eq!(replays as usize, STEPS, "one metered replay a step");
+        assert!(m.rings.is_none(), "ttsim records no E1 ring");
+        assert!(
+            m.numbered(),
+            "SENT advanced {:?}, the records hold {:?}",
+            m.sent,
+            [0, 1].map(|s| m.exchanges.iter().map(|e| e.transfers[s]).sum::<u32>())
+        );
+        let got: Vec<(String, u64)> = m
+            .exchanges
+            .iter()
+            .map(|e| {
+                assert_eq!(e.bytes, e.tensor_bytes, "{}'s entries", e.label);
+                assert_eq!(e.bytes[0], e.bytes[1], "{} halves", e.label);
+                assert!(e.transfers.iter().all(|&t| t > 0), "{}", e.label);
+                (e.label.clone(), e.bytes[0])
+            })
+            .collect();
+        assert_eq!(got, predicted_megatron(), "two exchanges a layer");
+        // Every exchange of the replay is in a record: nothing joined by a guess.
+        assert_eq!(m.spans().len(), got.len());
     }) {
         panic!("{e}");
     }
@@ -1890,9 +1798,9 @@ fn the_step_meter_records_each_exchange_by_what_made_it() {
 
 /// The step's compute alone (T4 item 12 (a)): with `probe_no_exchanges`, the decode step's
 /// trace captures every gather (the pick's would stay; this route has none) as the exchange op
-/// alone; it replays (no hang), neither sender sends anything, and its logits are no longer v1's
-/// (the exchanges were really taken out). **Positive control:** the probe off again, the same model's logits are
-/// v1's bit for bit.
+/// alone; it replays (no hang), neither sender sends anything, and its logits are no longer the
+/// real run's (the exchanges were really taken out). **Positive control:** the probe off again,
+/// the same model's logits are the real run's bit for bit.
 #[test]
 fn the_no_exchange_probe_replays_the_step_without_its_transfers() {
     if let Err(e) = fork_scope(|| {
@@ -1902,9 +1810,7 @@ fn the_no_exchange_probe_replays_the_step_without_its_transfers() {
             .fused()
             .place_split()
             .expect("dealt");
-        burn_tt::tp::probe_gather_at_once(true);
-        let v1 = generate(&model, &d).expect("v1");
-        burn_tt::tp::probe_gather_at_once(false);
+        let real = generate(&model, &d).expect("real");
         burn_tt::tp::probe_no_exchanges(true);
         burn_tt::tp::probe_exchange_meter(d, true).unwrap();
         let none = generate(&model, &d);
@@ -1914,7 +1820,7 @@ fn the_no_exchange_probe_replays_the_step_without_its_transfers() {
         let (replays, m) = metered_step(&meters);
         assert_eq!(replays as usize, STEPS);
         let labels: Vec<String> = m.exchanges.iter().map(|e| e.label.clone()).collect();
-        let want: Vec<String> = predicted(false).into_iter().map(|(l, _)| l).collect();
+        let want: Vec<String> = predicted_megatron().into_iter().map(|(l, _)| l).collect();
         assert_eq!(labels, want, "the same exchanges, each its op alone");
         assert!(m
             .exchanges
@@ -1922,13 +1828,13 @@ fn the_no_exchange_probe_replays_the_step_without_its_transfers() {
             .all(|e| e.transfers == [0, 0] && e.bytes == [0, 0]));
         assert_eq!(m.sent, [0, 0], "a sender sent something");
         assert!(
-            none != v1,
-            "every gather taken out, and the logits were v1's"
+            none != real,
+            "every gather taken out, and the logits were the real run's"
         );
-        let again = generate(&model, &d).expect("v2");
-        assert_eq!(again.len(), v1.len());
-        for (i, (x, y)) in v1.iter().zip(&again).enumerate() {
-            assert!(x == y, "logits row {i}: the probe off, not v1's");
+        let again = generate(&model, &d).expect("real again");
+        assert_eq!(again.len(), real.len());
+        for (i, (x, y)) in real.iter().zip(&again).enumerate() {
+            assert!(x == y, "logits row {i}: the probe off, not the real run's");
         }
     }) {
         panic!("{e}");
@@ -2185,7 +2091,6 @@ fn row_weight(e: &mut E<'_>, rc: RowCase, w: &[f32], bfp8: bool) -> BufferId {
 #[test]
 fn row_parallel_products_are_the_one_card_oracle() {
     with_engine(12, 1024, |e| {
-        burn_tt::tp::probe_layout_megatron(true);
         for rc in ROW_CASES {
             let RowCase { m, k, n, unit } = rc;
             for exact in [false, true] {
@@ -2258,7 +2163,6 @@ fn row_parallel_products_are_the_one_card_oracle() {
                 }
             }
         }
-        burn_tt::tp::probe_layout_megatron(false);
     });
 }
 
@@ -2267,12 +2171,10 @@ fn row_parallel_products_are_the_one_card_oracle() {
 /// not a control:** the halves added card 1's first (`tp::probe_halves_card1_first`) are the
 /// same bits (two IEEE terms commute). A weight dealt by a negative control's doubled card-1
 /// rows (`probe_perturb_next_split`) changes the product. A weight of one unit stays whole (its
-/// product one chain, no exchange). In the columns layout (the default) a row-parallel weight is
-/// dealt by its columns, bit for bit the plain product.
+/// product one chain, no exchange).
 #[test]
 fn row_parallel_controls_bite() {
     with_engine(12, 1024, |e| {
-        burn_tt::tp::probe_layout_megatron(true);
         // Whole-tile halves: the second can move a tile early.
         let rc = ROW_CASES[0];
         let RowCase { m, k, n, .. } = rc;
@@ -2334,43 +2236,15 @@ fn row_parallel_controls_bite() {
             )
             .unwrap();
         assert_eq!(bits(&got), s.download_bits(&plain).unwrap(), "one chain");
-        // The columns layout: dealt by its columns, the plain product.
-        burn_tt::tp::probe_layout_megatron(false);
-        let bc = e.upload(&wf, k, n).unwrap();
-        e.place_split(bc, 0, &[(k, 32)]).unwrap();
-        let parts = e.probe_parts(bc).expect("dealt by columns");
-        assert_eq!(parts[0][0].0, 0);
-        assert_eq!(parts[1][0].0, 64, "card 1's columns from 64");
-        let got = product(e, xf, bc);
-        let (ta, tb) = (s_upload(e, &af, m, k), s_upload(e, &wf, k, n));
-        let s = e.mesh().card(0);
-        let plain = s
-            .matmul_dram(
-                &ta,
-                false,
-                &tb,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
-                1 << 40,
-            )
-            .unwrap();
-        assert_eq!(bits(&got), s.download_bits(&plain).unwrap(), "columns");
     });
-}
-
-fn s_upload(e: &mut E<'_>, v: &[f32], rows: usize, cols: usize) -> tt_kernels::tensor::DramTensor {
-    e.mesh().card(0).upload(v, rows, cols).unwrap()
 }
 
 /// What a row-parallel weight cannot be is refused by name: read by an element-wise op, a
 /// reduction, a download, transposed, as a product's `A`, by 33 rows; split twice; dealt in two
-/// segments, or in units not whole tiles; and `TT_ROW_PARALLEL=halves` on two cards in the
-/// columns layout (the halves on two cards are the Megatron layout). The engine works after.
+/// segments, or in units not whole tiles. The engine works after.
 #[test]
 fn a_row_parallel_weight_is_read_by_a_product_alone() {
     with_engine(4, 64, |e| {
-        burn_tt::tp::probe_layout_megatron(true);
         let (k, n) = (128, 64);
         let w = e.upload(&fractions(80, k * n), k, n).unwrap();
         e.place_split(w, 0, &[(k, 32)]).unwrap();
@@ -2400,12 +2274,6 @@ fn a_row_parallel_weight_is_read_by_a_product_alone() {
         assert!(err.contains("segments"), "two segments: {err}");
         let err = e.place_split(other, 0, &[(k, 48)]).unwrap_err().to_string();
         assert!(err.contains("units of 48"), "a unit of 48: {err}");
-        burn_tt::tp::probe_layout_megatron(false);
-        burn_tt::tp::set_row_parallel_halves(true);
-        let err = e.place_split(other, 0, &[(k, 32)]).unwrap_err().to_string();
-        assert!(err.contains("TT_ROW_PARALLEL=halves"), "{err}");
-        burn_tt::tp::set_row_parallel_halves(false);
-        burn_tt::tp::probe_layout_megatron(true);
         let (c, dims) = e.matmul_dram(x, false, w, false).unwrap();
         assert_eq!(dims, [1, n]);
         e.download(c).unwrap();
@@ -2418,7 +2286,6 @@ fn a_row_parallel_weight_is_read_by_a_product_alone() {
 #[test]
 fn traced_row_parallel_products_replay_as_fresh_runs() {
     with_engine(12, 1024, |e| {
-        burn_tt::tp::probe_layout_megatron(true);
         let (k0, k, n) = (256, 512, 256);
         let wc = integers(90, k0 * k);
         let wr: Vec<f32> = integers(91, k * n);
@@ -2469,8 +2336,7 @@ fn traced_row_parallel_products_replay_as_fresh_runs() {
 // engine (the engine `TT_ROW_PARALLEL=halves` changes on silicon's one card: `DramBuffers`), in a
 // fork of its own, its logits written to a file: the two-chip build serves the tensor-parallel
 // engine alone, and an oracle inside that engine would share its code. The same seed makes the
-// same weights on either engine (a device draw is a function of the seed, the call and the tile);
-// the columns layout against one card's default checks that.
+// same weights on either engine (a device draw is a function of the seed, the call and the tile).
 
 const SEED: u64 = 7;
 
@@ -2536,10 +2402,8 @@ fn predicted_megatron() -> Vec<(String, u64)> {
 
 /// Burn's Llama on two cards in the Megatron layout is the one-card oracle's
 /// (`TT_ROW_PARALLEL=halves` on ttsim's one-chip engine) bit for bit, every logit row of a
-/// 40-token prompt and three greedy steps; the decode step's trace holds **two exchanges a
-/// layer** (the partials of `o` and of `down`, labelled, each sender moving its whole partial)
-/// and nothing else. The columns layout is one card's default bit for bit (the same weights on
-/// both engines). **Negative control:** card 1's `K` half one tile column off
+/// 40-token prompt and three greedy steps (its exchanges, two a layer, are the meter gate's).
+/// **Negative control:** card 1's `K` half one tile column off
 /// (`tp::probe_k_half_one_tile_off`) changes the logits. (The one-chain control bites in the
 /// products' gates, on inputs where the orders differ; on TINY's weights they do not.)
 #[test]
@@ -2572,18 +2436,8 @@ fn the_models_megatron_route_is_the_one_card_oracles_bit_for_bit() {
     if let Err(e) = fork_scope(|| {
         let d = TtDevice::new(0);
         let _guard = attach_tp();
-        let columns = generate(&tiny(&d), &d).expect("columns");
-        for (i, (x, y)) in columns.iter().zip(&chain).enumerate() {
-            assert!(
-                x == y,
-                "logits row {i}: the columns layout is not one card's default"
-            );
-        }
-        burn_tt::tp::probe_layout_megatron(true);
         let model = tiny(&d);
-        burn_tt::tp::probe_exchange_meter(d, true).unwrap();
         let got = generate(&model, &d).expect("megatron");
-        let meters = burn_tt::tp::probe_exchange_meter(d, false).unwrap();
         assert_eq!(got.len(), oracle.len());
         for (i, (x, y)) in got.iter().zip(&oracle).enumerate() {
             assert!(
@@ -2591,19 +2445,6 @@ fn the_models_megatron_route_is_the_one_card_oracles_bit_for_bit() {
                 "logits row {i}: Megatron is not the one-card oracle's"
             );
         }
-        let (replays, m) = metered_step(&meters);
-        assert_eq!(replays as usize, STEPS);
-        assert!(m.numbered(), "SENT advanced {:?}", m.sent);
-        let exchanges: Vec<(String, u64)> = m
-            .exchanges
-            .iter()
-            .map(|e| {
-                assert_eq!(e.bytes, e.tensor_bytes, "{}'s entries", e.label);
-                assert_eq!(e.bytes[0], e.bytes[1], "{} halves", e.label);
-                (e.label.clone(), e.bytes[0])
-            })
-            .collect();
-        assert_eq!(exchanges, predicted_megatron(), "two exchanges a layer");
         burn_tt::tp::probe_k_half_one_tile_off(true);
         let wrong = generate(&model, &d).expect("mutated");
         burn_tt::tp::probe_k_half_one_tile_off(false);
@@ -2611,7 +2452,6 @@ fn the_models_megatron_route_is_the_one_card_oracles_bit_for_bit() {
             wrong != oracle,
             "a K half one tile off, and the logits matched"
         );
-        burn_tt::tp::probe_layout_megatron(false);
     }) {
         panic!("{e}");
     }
