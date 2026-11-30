@@ -1461,6 +1461,12 @@ where
     /// blocks, each card its own (its experts, then its zero block), by [`TpEngine::place_parts`]
     /// (`gate`/`up`, dimension 1) or [`TpEngine::place_rows`] (`down`, dimension 0).
     fn place_by_expert(&mut self, id: BufferId, dim: usize, experts: usize) -> Result<(), TtError> {
+        // Dealt already, alike (a model's experts dealt as they are stored, then by the model).
+        if let Some(Placed::Experts(x)) = self.placed.get(&id) {
+            if x.dim == dim && x.held * 2 == experts {
+                return Ok(());
+            }
+        }
         self.gather(id)?;
         let [rows, cols] = match self.placed.get(&id) {
             Some(Placed::Rep(ids)) => {

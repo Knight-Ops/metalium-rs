@@ -2621,19 +2621,31 @@ fn dense_layer<B: burn_tt::storage::StorageBackend>(
         Param::from_tensor(t)
     };
     let blocks = cfg.expert_blocks();
+    // With the halves' layout each matrix is dealt by expert as soon as it is stored (on two cards:
+    // a layer's matrices whole on both would not fit beside the others'; on one card nothing).
+    let dealt = |t: Param<Tensor<B, 2>>, dim: usize| {
+        if cfg.expert_halves {
+            burn_tt::tp::place_experts(&t.val(), dim, cfg.experts)
+                .unwrap_or_else(|e| panic!("layer {layer}'s experts dealt by expert: {e}"));
+        }
+        t
+    };
     (0..cfg.experts / n)
         .map(|c| {
             let [gate, up, down] = bank.dense(layer, c * n..(c + 1) * n);
-            let (gate, up) = (
-                cfg.expert_layout(gate, h, n * ff, 1),
-                cfg.expert_layout(up, h, n * ff, 1),
+            let gate = dealt(
+                store(cfg.expert_layout(gate, h, n * ff, 1), h, blocks * ff),
+                1,
             );
-            let down = cfg.expert_layout(down, n * ff, h, 0);
-            DenseChunk {
-                gate: store(gate, h, blocks * ff),
-                up: store(up, h, blocks * ff),
-                down: store(down, blocks * ff, h),
-            }
+            let up = dealt(
+                store(cfg.expert_layout(up, h, n * ff, 1), h, blocks * ff),
+                1,
+            );
+            let down = dealt(
+                store(cfg.expert_layout(down, n * ff, h, 0), blocks * ff, h),
+                0,
+            );
+            DenseChunk { gate, up, down }
         })
         .collect()
 }
