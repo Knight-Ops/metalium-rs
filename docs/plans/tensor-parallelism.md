@@ -475,6 +475,27 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
      the doubled-half control biting); the withheld gather reported 3.0 s after the park. **Bench pending:** ABBA A /
      V1 / V2 / V2 / V1 / A (`traced_generation_stream_ceiling`, `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`; V1 =
      `TT_TOPOLOGY=tp:0,1 TT_TP_GATHER=at-once`, V2 = `TT_TOPOLOGY=tp:0,1`), predicted ~7.56 / ~6.9 / ~6.0 ms.
+  8b. **The bench: kill criterion 2 fails for v1 and part 1 (2026-11-30, coordinator).** ABBA at `4a316d0`
+     (part 1), `traced_generation_stream_ceiling`, `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`, release, cards 0 and 1, the
+     performance contract, every run's token digest `15722c463ea4d37f` (bit for bit one card's). Decode step median
+     (p10 / p90), prefill:
+
+     | arm | run | step ms | prefill ms |
+     |---|---|--:|--:|
+     | one card | `1795996025` | 7.543 (7.536 / 7.548) | 14.62 |
+     | part 1 | `1795996200` | 9.972 (9.949 / 10.006) | 19.37 |
+     | v1 (`TT_TP_GATHER=at-once`) | `1795996432` | 11.308 (11.292 / 11.314) | 21.91 |
+     | v1 | `1795996666` | 11.337 (11.312 / 11.435) | 21.90 |
+     | part 1 | `1795996899` | 10.036 (10.019 / 10.113) | 19.25 |
+     | one card | `1795997131` | 7.724 (7.608 / 7.780) | 14.72 |
+
+     Pooled: one card ~7.63, v1 ~11.32, part 1 ~10.00 ms. Part 1 saves ~1.32 ms over v1 (predicted ~0.9), but v1
+     was predicted 6.9-7.3 and is 11.3: **the prediction missed by ~4 ms, and two cards are ~31% slower than one.**
+     Kill criterion 2 fails for v1 and part 1 as they stand. It kills neither tensor parallelism (the goal's rule)
+     nor the remaining parts by itself: **the step is decomposed before any more v2 work** (measure before guessing):
+     (a) the two cards' compute alone (the step's trace replayed with every exchange a no-op, results wrong, a
+     meter-only probe), (b) E1's trace rings over one replay (each exchange's pieces and bytes, NoC-in, wire, NoC-out,
+     and each card's wait at it), (c) the per-op device time on each card in the profile mode.
   9. [x] **v2 part 2: attention by head (design 2026-11-29, before building; built 2026-11-29, below).** Today `qkv`'s split result is gathered
      whole when RoPE reads it: F32 `[1, 6144]`, 96 tiles a card (384 KiB) a layer. By head, nothing of `qkv` is
      gathered: RoPE, the cast of `v`, the cache's writes and attention run on each card's heads, and the first gather
@@ -550,14 +571,31 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
        a split form into rows a card would remove it. Decode attention that does not fit one op (the
        composition over a long cache, its context a `repack`) and batched generation's
        `write_state_block` are refused by name with a cache by heads. No performance claim yet.
-  10. **The meter of E1's small-request rate (built 2026-11-29, silicon pending):**
-     `silicon_bench_eth_hop::ping_pong_pieces`, a one-link ping-pong of 32, 128 and 256 strided pieces of 32 and 64
-     bytes (a decode row's face rows in BF16 and F32; one vectored entry each way) against one transfer of the same
-     bytes; it prints each hop, the cost a piece over the transfer, and the slope over the piece count. ttsim twin
-     `step290::a_ping_pong_of_strided_pieces_round_trips` (the chain, every piece back and every gap untouched).
-     **Prediction:** ~40-80 ns a piece (a NoC read and a write a piece, E1's loop at 1.35 GHz). **Decides the row
-     form:** at or under ~47 ns a 32-byte piece it beats whole tiles for a `[1, 4096]` BF16 half and is built; above
-     it, strided pieces are not built (failed-approaches row), and the dense row packed by the producer is weighed.
+  10. [x] **The meter of E1's small-request rate: the row form by strided pieces killed (2026-11-30).**
+     `silicon_bench_eth_hop::ping_pong_pieces` (ttsim twin `step290::a_ping_pong_of_strided_pieces_round_trips`),
+     run `1795995944` at `0c3d208`, cards 0 and 1, 2 of 2: **~430 ns a strided piece** (slopes 430.7 / 431.5 ns at 32
+     / 64 bytes), flat over 32-256 pieces; one transfer of the same bytes 1.40-2.06 us, 256 pieces 111 us. Predicted
+     40-80 ns; the decision line was ~47 ns: ~9x over it, so **strided pieces are not built** (failed-approaches row).
+     Where it goes: E1 is not waiting a piece (`noc_issue` keeps up to 64 requests in flight and drains once), it is
+     E1's software a request on each side (the descriptor's L1 reads and checks, the NIU command's registers, the
+     descriptor copied into the stage and sent, then parsed again by the receiver), ~290 E1 cycles a side. **What
+     remains of the row form:** the dense row packed by the producer (the product writing its valid row into a dense
+     run that one transfer moves, the consumer reading a row form), weighed after the step's decomposition (below).
+  9b. [x] **The model's route by head, fixed (2026-11-30).** Silicon run `1795995621` (`0c3d208`, parts 2 and 3):
+     `silicon_tp_gather` 3/3, the withheld gather reported, but **`the_split_decode_is_one_cards_bit_for_bit` refused**
+     at the prompt chunk's `SCALE_MASK_FILL` (`0x1f5`) on a chunk's rows a card: where `softmax_rows` does not take
+     the shapes (its `Auto` leaves a row that fits one pass to the composition), Burn's attention composes the softmax
+     (scale and mask, row maximum, `SUB_EXP`, row sum, `DIV`), which part 2's hand-built gates never routed. **Fix:**
+     row-local forms (`TpEngine::row_op`): an element-wise op on whole rows and a reduction along a row run on each
+     card's buffer where an operand holds a chunk's rows a card, the result the same rows (every such operand the
+     same rows and as tall as the result; a reduction over rows, a block not whole rows, a download: refused by
+     name; a `Rows` result cannot be gathered: it is many tile rows, past the one-tile-row reserve). **Gate on the
+     model's own route:** `step292::the_models_own_route_by_head_is_v1s_bit_for_bit` runs Burn's Llama (two layers
+     of 8 query and 4 KV heads of 64, a tied 4,160-row head, F32: ttsim packs no BF16) through `TracedGenerator` on the
+     ttsim engine: a 40-token prompt (two chunks) and three greedy steps, every logit row by head bit for bit v1's
+     (`at-once`). Negative controls: heads rebased to each part's first column changes the logits; the row forms off
+     (`tp::probe_no_row_ops`) reproduces silicon's refusal (`0x1f5`, "attention by head"). With 4 KV heads (one a
+     card) the rebase control was blind: two heads a card are needed. step292 18/18, step291 15/15, step299 4/4.
   11. [x] **v2 part 3: the greedy pick on vocabulary halves (design 2026-11-29, before building; built below).** The tied head
      leaves the logits `[1, vocab]` F32 held split; `argmax_row` reads them whole, so the step gathers the 1.7B's
      ~3 MiB a card (49,152 columns). Split: each card's argmax over its own columns as one *partial* of

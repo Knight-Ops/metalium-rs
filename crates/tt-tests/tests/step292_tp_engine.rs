@@ -1084,7 +1084,9 @@ fn a_cache_by_heads_is_read_by_its_ops_alone() {
                 .contains("units of 48"),
             "a head of 48 columns"
         );
-        // A chunk's scores, each card's rows: read by an element-wise op.
+        // A chunk's scores, each card's rows: an element-wise op on whole rows runs on each card's
+        // rows (the composed softmax's, `row_op`), its result still each card's rows; a reduction
+        // over rows (mixing the cards' rows) and a download are refused.
         let t = 32;
         let i = upload_inputs(e, a, t, 0, 81);
         let (y, _) = e.matmul_dram(i.x, false, l.qkv, false).unwrap();
@@ -1105,12 +1107,22 @@ fn a_cache_by_heads_is_read_by_its_ops_alone() {
         let (scores, _) = e
             .matmul_dram_batched(y, l.cache[0], &qk, [t, a.hd, a.len])
             .unwrap();
+        let (plus, _) = e
+            .eltwise(tt_kernels::kind::ADD_SCALAR, 1.0, scores, None)
+            .expect("an element-wise op on a chunk's rows a card");
         named(
-            e.eltwise(tt_kernels::kind::ADD_SCALAR, 1.0, scores, None),
-            "a chunk's rows a card",
+            e.reduce(
+                plus,
+                tt_kernels::sfpu::reduce::ReduceOp::Sum,
+                tt_kernels::sfpu::reduce::Axis::Rows,
+                None,
+            ),
+            "a reduction over a chunk's rows a card",
             "rows of attention by head",
         );
         assert!(e.download(scores).is_err(), "a chunk's rows downloaded");
+        assert!(e.download(plus).is_err(), "a row op's rows downloaded");
+        e.free(plus);
         // The engine still works: a decode step over the cache.
         let i1 = upload_inputs(e, a, 1, 0, 82);
         let out = decode(e, a, &mut l, &i1, false);
@@ -1612,4 +1624,143 @@ fn one_cards_head(e: &mut E<'_>, x: BufferId, table: BufferId) -> (u32, Vec<f32>
     e.free(id);
     e.free(w);
     (got, logits)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The model's own route. The gates above drive the `Engine` methods in the order Burn's Llama
+// issues them; this one runs Burn's Llama itself (a small random one: two layers, GQA, a tied
+// head wide enough to be dealt), through `burn_tt`'s op routing, as `silicon_tp_decode` does on
+// silicon. Silicon run `1795995621` found what the hand-built order missed: the composed softmax
+// (`SCALE_MASK_FILL`, a row maximum, `SUB_EXP`, a row sum, `DIV`, where `softmax_rows` does not
+// take the shapes) applied to a prompt chunk's rows of attention by head.
+
+use burn_tt::TtDevice;
+use tt_models::generate::{Shapes, TracedGenerator};
+use tt_models::llama::{Llama, LlamaConfig};
+
+/// Two layers of 8 query and 4 key/value heads of 64 (GQA; two key/value heads a card, so a head
+/// read from the wrong place shows), a vocabulary of 4,160 (a tied head dealt by row views,
+/// `TRANSPOSED_SPLIT_MIN`, with a ragged half).
+const TINY: LlamaConfig = LlamaConfig {
+    hidden: 256,
+    heads: 8,
+    kv_heads: 4,
+    head_dim: 64,
+    ff: 512,
+    vocab: 4160,
+    layers: 2,
+    rope_theta: 10_000.0,
+    eps: 1e-5,
+    tied_head: true,
+};
+/// A prompt of two chunks of 32 (the second padded), then greedy steps.
+const PROMPT: usize = 40;
+const STEPS: usize = 3;
+
+/// The tensor-parallel engine over ttsim's two chips, attached as Burn device 0.
+fn attach_tp() -> burn_tt::AttachGuard {
+    burn_tt::attach(TtDevice::new(0), |serve| {
+        let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path())
+            .map_err(|e| burn_tt::TtError::Device(e.to_string()))?;
+        let sessions: Vec<Session<LibTtsim<'_>>> = sim
+            .transports()
+            .into_iter()
+            .map(|t| {
+                let mut s = Session::open(
+                    Device::open(t).unwrap(),
+                    tt_firmware_images::ROLES,
+                    TileChoice::Count(12),
+                    |_, _| Ok(None),
+                )
+                .unwrap();
+                s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+                    .unwrap();
+                s
+            })
+            .collect();
+        let t = |x| Ethernet::FULL.tile(x).unwrap();
+        let links = LINKS.map(|(a, b)| Link { a: t(a), b: t(b) });
+        let mesh = Mesh::new(
+            sessions.try_into().ok().unwrap(),
+            links,
+            tt_firmware_images::ETH_E1,
+        )
+        .map_err(|e| burn_tt::TtError::Device(e.to_string()))?;
+        let mut engine =
+            TpEngine::new(mesh, SrcRoute::Tf32FromFp32, Fidelity::HiFi4, 1 << 40, 1024)?;
+        serve.serve(&mut engine);
+        Ok(())
+    })
+    .unwrap()
+}
+
+/// The prompt's prefill and `STEPS` greedy steps of `model`, traced (`TracedGenerator`, as
+/// `silicon_tp_decode`): each prediction's logits, as bits.
+fn generate(model: &Llama<burn_tt::Tt>, d: &TtDevice) -> Result<Vec<Vec<u32>>, String> {
+    let g = TracedGenerator::<_, burn_tt::Tt>::new(model, &Shapes::new(64, &[32]), d)
+        .map_err(|e| e.to_string())?;
+    let prompt: Vec<i32> = (0..PROMPT as i32)
+        .map(|i| (i * 97 + 5) % TINY.vocab as i32)
+        .collect();
+    let mut rows = vec![g.prefill(&prompt).map_err(|e| e.to_string())?];
+    for i in 0..STEPS {
+        let row = rows.last().unwrap();
+        let t = (0..row.len()).fold(0, |b, j| if row[j] > row[b] { j } else { b }) as i32;
+        rows.push(g.decode(t, PROMPT + i).map_err(|e| e.to_string())?);
+    }
+    Ok(rows.iter().map(|r| bits(r)).collect())
+}
+
+/// Burn's Llama on two cards by head (v2: the KV cache placed by heads, a chunk's composed
+/// attention on each card's rows, the context and the logits held split) is v1's bit for bit
+/// (every product gathered at once, the cache whole: `silicon_tp_decode`'s one-card match on
+/// silicon). **Negative controls:** the heads rebased to each part's first column changes the
+/// logits; the row-local forms off (`probe_no_row_ops`), the prompt's chunk is refused by name at
+/// the composed softmax's first element-wise op, as silicon run `1795995621` was.
+#[test]
+fn the_models_own_route_by_head_is_v1s_bit_for_bit() {
+    if let Err(e) = fork_scope(|| {
+        let d = TtDevice::new(0);
+        let _guard = attach_tp();
+        // F32 throughout (ttsim packs no BF16): fused and dealt as `for_inference` deals them.
+        let model = Llama::<burn_tt::Tt>::new(&TINY, &d)
+            .fused()
+            .place_split()
+            .expect("dealt");
+        burn_tt::tp::probe_gather_at_once(true);
+        let v1 = generate(&model, &d).expect("v1");
+        burn_tt::tp::probe_gather_at_once(false);
+        let v2 = generate(&model, &d).expect("v2");
+        assert_eq!(v1.len(), v2.len());
+        for (i, (x, y)) in v1.iter().zip(&v2).enumerate() {
+            assert!(x == y, "logits row {i}: by head is not v1's");
+        }
+        burn_tt::tp::probe_heads_at_part_start(true);
+        let wrong = generate(&model, &d).expect("mutated");
+        burn_tt::tp::probe_heads_at_part_start(false);
+        assert!(
+            wrong != v1,
+            "heads rebased to column 0, and the logits matched: the gate is blind"
+        );
+        burn_tt::tp::probe_no_row_ops(true);
+        // The generator panics on a refused read (`generate::try_read`'s caller): caught here.
+        let refused =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| generate(&model, &d)));
+        burn_tt::tp::probe_no_row_ops(false);
+        let e = match refused {
+            Ok(Ok(_)) => panic!("a chunk's rows read by an element-wise op without its row form"),
+            Ok(Err(e)) => e,
+            Err(p) => p
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default(),
+        };
+        assert!(
+            e.contains("attention by head") && e.contains("eltwise") && e.contains("0x1f5"),
+            "{e}"
+        );
+    }) {
+        panic!("{e}");
+    }
 }

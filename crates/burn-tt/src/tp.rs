@@ -211,6 +211,17 @@ pub fn probe_heads_at_part_start(on: bool) {
     HEADS_AT_START.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static NO_ROW_OPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control for the row-local forms ([`TpEngine`]'s `row_op`): off, an element-wise op
+/// or a row reduction on a chunk's rows of attention by head is refused by name, as before they
+/// were built (silicon run `1795995621`: the composed softmax's `SCALE_MASK_FILL`). Process-wide;
+/// for gates.
+#[doc(hidden)]
+pub fn probe_no_row_ops(on: bool) {
+    NO_ROW_OPS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Where a card's block at column `c0` of a tensor placed by heads lies in its part (`col0` its
 /// first column): `c0 - col0`, or `0` under [`probe_heads_at_part_start`].
 fn rebased(c0: usize, col0: usize) -> usize {
@@ -442,6 +453,9 @@ struct Map<'a> {
     op: &'static str,
     /// Split results the op asked for whole: gathered, and the op run again ([`TpEngine::each`]).
     missing: &'a std::cell::RefCell<Vec<BufferId>>,
+    /// A row-local op ([`TpEngine::row_op`]): [`Rows`] operands are read as each card's own
+    /// buffer, and noted here; else they are refused.
+    rows: Option<&'a std::cell::RefCell<Vec<Rows>>>,
 }
 
 impl Map<'_> {
@@ -462,12 +476,19 @@ impl Map<'_> {
                  chunk's batched products), not by {}",
                 "tensor parallelism", p.rows, p.cols, self.op
             ))),
-            Some(Placed::Rows(_)) => Err(TtError::unsupported(format!(
-                "tensor parallelism: buffer {id} holds each card's rows of attention by head over \
-                 a KV cache placed by heads (read only by `softmax_rows`, a batched product over \
-                 the cache and the context's block copy), not by {}",
-                self.op
-            ))),
+            Some(Placed::Rows(r)) => match self.rows {
+                Some(seen) => {
+                    seen.borrow_mut().push(r.clone());
+                    Ok(r.ids[self.card])
+                }
+                None => Err(TtError::unsupported(format!(
+                    "tensor parallelism: buffer {id} holds each card's rows of attention by head \
+                     over a KV cache placed by heads (read only by row-local ops: element-wise \
+                     ops on whole rows, reductions along a row, `softmax_rows`; a batched \
+                     product over the cache and the context's block copy), not by {}",
+                    self.op
+                ))),
+            },
             None => Err(TtError::Device(format!("no device buffer {id}"))),
         }
     }
@@ -642,6 +663,17 @@ where
     fn each<R>(
         &mut self,
         op: &'static str,
+        f: impl FnMut(&mut DramBuffers, &mut Session<T>, &Map<'_>) -> Result<R, TtError>,
+    ) -> Result<[R; 2], TtError> {
+        self.each_with(op, None, f)
+    }
+
+    /// [`TpEngine::each`], with [`Rows`] operands read as each card's own buffer where `rows` is
+    /// given (noted there).
+    fn each_with<R>(
+        &mut self,
+        op: &'static str,
+        rows: Option<&std::cell::RefCell<Vec<Rows>>>,
         mut f: impl FnMut(&mut DramBuffers, &mut Session<T>, &Map<'_>) -> Result<R, TtError>,
     ) -> Result<[R; 2], TtError> {
         // A split result read whole is gathered first, and the op run again: ids are mapped as
@@ -656,6 +688,7 @@ where
                 card: 0,
                 op,
                 missing: &missing,
+                rows,
             };
             let r0 = f(&mut bufs[0], mesh.card(0), &m0);
             let missing = missing.into_inner();
@@ -672,6 +705,7 @@ where
                 card: 1,
                 op,
                 missing: &none,
+                rows,
             };
             let r1 = f(&mut bufs[1], mesh.card(1), &m1)?;
             return Ok([r0, r1]);
@@ -758,6 +792,71 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let r = self.each(op, f)?;
         self.rep(r)
+    }
+
+    /// An op each of whose output rows reads only the same row of each operand (an element-wise
+    /// op on whole rows, a reduction along a row) on both cards. Where an operand holds each
+    /// card's rows of attention by head ([`Rows`], a prompt chunk's scores: the composed softmax's
+    /// scale and mask, maximum, `SUB_EXP`, sum and `DIV` when `softmax_rows` does not take them),
+    /// each card runs it on its own buffer and the result holds the same rows: every such operand
+    /// must hold the same rows and be as tall as the result (no row of one broadcast down the
+    /// others). Else a replicated op ([`TpEngine::rep_op`]).
+    fn row_op(
+        &mut self,
+        op: &'static str,
+        f: impl FnMut(
+            &mut DramBuffers,
+            &mut Session<T>,
+            &Map<'_>,
+        ) -> Result<(BufferId, [usize; 2]), TtError>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if NO_ROW_OPS.load(std::sync::atomic::Ordering::Relaxed) {
+            return self.rep_op(op, f);
+        }
+        let seen = std::cell::RefCell::new(Vec::new());
+        let r = self.each_with(op, Some(&seen), f)?;
+        let seen = seen.into_inner();
+        let Some(first) = seen.first().cloned() else {
+            return self.rep(r);
+        };
+        let tall = |e: &Self, x: &Rows| -> bool {
+            (0..2).all(|c| {
+                e.bufs[c]
+                    .operand(x.ids[c])
+                    .is_ok_and(|t| t.rows == r[c].1[0])
+            })
+        };
+        if r[0].1 != r[1].1 || !seen.iter().all(|x| x.rows == first.rows && tall(self, x)) {
+            for c in 0..2 {
+                self.bufs[c].free(self.mesh.card(c), r[c].0);
+            }
+            return Err(TtError::unsupported(format!(
+                "tensor parallelism: {op} of attention by head's rows a card whose operands hold \
+                 different rows, or broadcast one row down the others"
+            )));
+        }
+        let id = self.name(Placed::Rows(Rows {
+            ids: [r[0].0, r[1].0],
+            rows: first.rows,
+        }));
+        Ok((id, r[0].1))
+    }
+
+    /// Whether every block of a [`Rows`] buffer among `blocks` covers its rows whole from row 0
+    /// (so the op is row-local on it): else such a block is refused by name.
+    fn rows_whole(&self, blocks: &[Option<BlockArg>]) -> bool {
+        blocks
+            .iter()
+            .flatten()
+            .all(|x| match self.placed.get(&x.id) {
+                Some(Placed::Rows(r)) => {
+                    x.at[0] == 0
+                        && self.bufs[0]
+                            .operand(r.ids[0])
+                            .is_ok_and(|t| t.rows == x.dims[0])
+                }
+                _ => true,
+            })
     }
 
     fn rep_ids(&self, id: BufferId) -> Result<[BufferId; 2], TtError> {
@@ -1271,6 +1370,7 @@ where
             card: c,
             op,
             missing: &m,
+            rows: None,
         };
         Ok([map(0).id(id)?, map(1).id(id)?])
     }
@@ -2210,7 +2310,7 @@ where
         a: BufferId,
         b: Option<BufferId>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.rep_op("eltwise", |bf, s, m| {
+        self.row_op("eltwise", |bf, s, m| {
             bf.eltwise(s, kind, scalar, m.id(a)?, m.opt(b)?)
         })
     }
@@ -2221,7 +2321,7 @@ where
         b: Option<BufferId>,
         c: Option<BufferId>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.rep_op("eltwise", |bf, s, m| {
+        self.row_op("eltwise", |bf, s, m| {
             bf.eltwise_op(s, op, m.id(a)?, m.opt(b)?, m.opt(c)?)
         })
     }
@@ -2232,9 +2332,14 @@ where
         b: Option<BlockArg>,
         c: Option<BlockArg>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.rep_op("eltwise", |bf, s, m| {
+        let whole_rows = self.rows_whole(&[Some(a), b, c]);
+        let run = |bf: &mut DramBuffers, s: &mut Session<T>, m: &Map<'_>| {
             bf.eltwise_blocks(s, op, m.blk(a)?, m.oblk(b)?, m.oblk(c)?)
-        })
+        };
+        match whole_rows {
+            true => self.row_op("eltwise", run),
+            false => self.rep_op("eltwise", run),
+        }
     }
     fn eltwise_op_as(
         &mut self,
@@ -2265,7 +2370,7 @@ where
                 }
             }
         }
-        self.rep_op("eltwise", |bf, s, m| {
+        self.row_op("eltwise", |bf, s, m| {
             bf.eltwise_op_as(
                 s,
                 op,
@@ -2289,7 +2394,8 @@ where
                 return Ok(r);
             }
         }
-        self.rep_op("eltwise", |bf, s, m| {
+        let whole_rows = self.rows_whole(&[Some(a), b, c]);
+        let run = |bf: &mut DramBuffers, s: &mut Session<T>, m: &Map<'_>| {
             bf.eltwise_blocks_as(
                 s,
                 op,
@@ -2298,7 +2404,11 @@ where
                 m.oblk(c)?,
                 bf16.then_some(Elem::BF16),
             )
-        })
+        };
+        match whole_rows {
+            true => self.row_op("eltwise", run),
+            false => self.rep_op("eltwise", run),
+        }
     }
     fn rope_blocks(
         &mut self,
@@ -2328,7 +2438,14 @@ where
         axis: tt_kernels::sfpu::reduce::Axis,
         then: tt_kernels::tensor::ReduceThen,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.rep_op("reduce", |bf, s, m| bf.reduce(s, m.id(a)?, op, axis, then))
+        let run = |bf: &mut DramBuffers, s: &mut Session<T>, m: &Map<'_>| {
+            bf.reduce(s, m.id(a)?, op, axis, then)
+        };
+        // Along a row only: a reduction over rows would mix the cards' rows.
+        match axis {
+            tt_kernels::sfpu::reduce::Axis::Cols => self.row_op("reduce", run),
+            tt_kernels::sfpu::reduce::Axis::Rows => self.rep_op("reduce", run),
+        }
     }
     fn rms(&mut self, a: BufferId, eps: f32) -> Result<(BufferId, [usize; 2]), TtError> {
         self.rep_op("rms", |bf, s, m| bf.rms(s, m.id(a)?, eps))
