@@ -250,6 +250,24 @@ enum Placed {
     RowParts(RowParts),
     Pending(Pending),
     Rows(Rows),
+    /// A row-parallel product's result held as its two halves' partials, not yet summed (T4 item
+    /// 16 (b)): summed into the residual by the next add (`ADD_ADD`), or summed on its own when any
+    /// other op reads it.
+    Halves(HalvesSum),
+}
+
+/// A row-parallel product's partials on each card, both halves in its own `[m, 2 np]` F32 tensor
+/// (`ids[c]`; the other card's half already put back in its rows), their sum `[m, n]` of `out` not
+/// yet made: [`TpEngine::gather_for`] makes it (`Session::halves_sum_as`) for any reader but an
+/// add, which takes the partials as they lie (`kind_sfpu::ADD_ADD`, bit for bit the sum then the
+/// add: both F32 roundings kept).
+#[derive(Clone, Debug)]
+struct HalvesSum {
+    ids: [BufferId; 2],
+    m: usize,
+    n: usize,
+    at: [usize; 2],
+    out: Elem,
 }
 
 static ONE_TILE_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -304,6 +322,32 @@ fn rebased(c0: usize, col0: usize) -> usize {
 }
 
 static K_HALF_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SUM_APART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SUM_ONE_BLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FUSED_ADDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many residual adds took a held sum ([`TpEngine`]'s `ADD_ADD`, T4 item 16 (b)) in this
+/// process: what a gate reads to see a model's route fuse them. For gates.
+#[doc(hidden)]
+pub fn probe_fused_adds() -> u64 {
+    FUSED_ADDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A negative control for the fused sum (T4 item 16 (b)): the residual's add reads card 0's half
+/// twice (`x + (p0 + p0)`). **Results wrong.** Process-wide; never for real work.
+#[doc(hidden)]
+pub fn probe_fused_sum_one_block(on: bool) {
+    SUM_ONE_BLOCK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A row-parallel product's halves summed at once (an op of their own) and the residual's add
+/// after, not fused (`ADD_ADD`, T4 item 16 (b)): `TT_TP_SUM=apart`, read when an engine starts,
+/// for the ABBA that decides the fused form (then deleted with the loser). Bit for bit either
+/// way. Process-wide.
+#[doc(hidden)]
+pub fn probe_sum_apart(on: bool) {
+    SUM_APART.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 static HALVES_SWAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A negative control for the Megatron layout's products: card 1 reads its `K` half of `A` one
@@ -632,6 +676,13 @@ impl Map<'_> {
                 "tensor parallelism", p.rows, p.cols, self.op
             ))),
             Some(Placed::RowParts(p)) => Err(row_parts_refused(p, self.op)),
+            Some(Placed::Halves(_)) => {
+                self.missing.borrow_mut().push(id);
+                Err(TtError::Device(format!(
+                    "tensor parallelism: buffer {id} is a sum not yet made (made before {})",
+                    self.op
+                )))
+            }
             Some(Placed::Rows(r)) => match self.rows {
                 Some(seen) => {
                     seen.borrow_mut().push(r.clone());
@@ -768,6 +819,18 @@ where
                      docs/learnings/failed-approaches.md)"
                 )));
             }
+        }
+        match std::env::var("TT_TP_SUM").as_deref() {
+            Ok("fused") => probe_sum_apart(false),
+            Ok("apart") => probe_sum_apart(true),
+            Ok(other) => {
+                return Err(TtError::Device(format!(
+                    "TT_TP_SUM={other}: `fused` (the default: a row-parallel product's halves \
+                     summed into the residual's add, `ADD_ADD`) or `apart` (an op of their own, T4 \
+                     item 16 (b)'s ABBA)"
+                )))
+            }
+            Err(_) => {}
         }
         match std::env::var("TT_TP_DENSE").as_deref() {
             Ok("dealt") => tt_kernels::tensor::probe_dense_own_deal(false),
@@ -965,6 +1028,28 @@ where
     /// of the other's tensor, one exchange, labelled by what made it and the op that read it
     /// whole (`reader`, if named). Nothing for any other buffer.
     fn gather_for(&mut self, id: BufferId, reader: &'static str) -> Result<(), TtError> {
+        if let Some(Placed::Halves(h)) = self.placed.get(&id).cloned() {
+            // A sum not yet made: made on both cards, the same bits, then replicated.
+            let mut ids = [BufferId::MAX; 2];
+            for c in 0..2 {
+                let t = self.bufs[c].operand(h.ids[c])?;
+                let made = self.mesh.card(c).halves_sum_as(&t, h.at, h.n, h.out);
+                match made {
+                    Ok(sum) => ids[c] = self.bufs[c].insert_any(sum).0,
+                    Err(e) => {
+                        if c == 1 {
+                            self.bufs[0].free(self.mesh.card(0), ids[0]);
+                        }
+                        return Err(e.into());
+                    }
+                }
+            }
+            for c in 0..2 {
+                self.bufs[c].free(self.mesh.card(c), h.ids[c]);
+            }
+            self.placed.insert(id, Placed::Rep(ids));
+            return Ok(());
+        }
         let Some(Placed::Pending(p)) = self.placed.get(&id).cloned() else {
             return Ok(());
         };
@@ -1022,7 +1107,7 @@ where
         let mut pending: Vec<BufferId> = self
             .placed
             .iter()
-            .filter(|(_, p)| matches!(p, Placed::Pending(_)))
+            .filter(|(_, p)| matches!(p, Placed::Pending(_) | Placed::Halves(_)))
             .map(|(&id, _)| id)
             .collect();
         pending.sort_unstable();
@@ -1140,6 +1225,9 @@ where
                  `place_split`, a KV cache by `place_heads`) cannot be read back whole",
             )),
             Some(Placed::RowParts(p)) => Err(row_parts_refused(p, "a read back")),
+            Some(Placed::Halves(_)) => Err(TtError::Device(format!(
+                "tensor parallelism: buffer {id} is a sum not yet made (gather it first)"
+            ))),
             Some(Placed::Rows(_)) => Err(TtError::unsupported(format!(
                 "tensor parallelism: buffer {id} holds each card's rows of attention by head \
                  (never gathered) and cannot be read back whole"
@@ -2359,11 +2447,11 @@ where
             }
         }
         let dest = self.destination(1, 2 * 32 * t, Elem::F32);
-        let result = (|| -> Result<(BufferId, [usize; 2]), TtError> {
+        let result = (|| -> Result<(), TtError> {
             let (id, whole) = dest.as_ref().map_err(Clone::clone)?;
             let block = |w: &DramTensor, c: usize| w.cols_view(c * 32 * t, 32 * t);
             for c in 0..2 {
-                // The product, then its rows packed by the units that wrote them (item 15 (a):
+                // The product, then its rows packed by the units that wrote them (item 16 (a):
                 // in a trace no barrier between, so the product in effect writes them dense).
                 let a_c = self.bufs[c].operand(a_ids[c])?;
                 let half = self.bufs[c].operand(r.ids[c])?;
@@ -2385,29 +2473,48 @@ where
                 }),
             );
             self.gather_for(*id, "the halves' sum")?;
-            let mut sums = Vec::new();
             for c in 0..2 {
                 let o = 1 - c;
                 let got = block(&whole[c], o).map_err(TtError::from)?;
                 let into = parts[c].run_view(o * np, m, n).map_err(TtError::from)?;
-                let s = self.mesh.card(c);
-                s.rows_from_dense(&got, &into).map_err(TtError::from)?;
-                let sum = s
-                    .halves_sum_as(&parts[c], at, n, out)
+                self.mesh
+                    .card(c)
+                    .rows_from_dense(&got, &into)
                     .map_err(TtError::from)?;
-                sums.push(self.bufs[c].insert_any(sum));
             }
-            self.rep([sums[0], sums[1]])
+            Ok(())
         })();
-        // Its readers are issued; free again two exchanges on (module docs). The partials'
-        // temporaries are each card's own: freed behind their readers.
+        // Its readers are issued; free again two exchanges on (module docs).
         if let Ok((id, _)) = dest {
             self.free(id);
         }
-        for (c, p) in parts.into_iter().enumerate() {
-            let _ = self.mesh.card(c).free(p);
+        if let Err(e) = result {
+            for (c, p) in parts.into_iter().enumerate() {
+                let _ = self.mesh.card(c).free(p);
+            }
+            return Err(e);
         }
-        result
+        // The sum held, not made (T4 item 16 (b)): the next add takes the partials as they lie
+        // (`ADD_ADD`); any other reader makes it first ([`TpEngine::gather_for`]). Where the sum is
+        // not F32 or `n` not whole tiles (no whole-tile blocks to add), made now.
+        let mut held = [BufferId::MAX; 2];
+        for (c, p) in parts.into_iter().enumerate() {
+            held[c] = self.bufs[c].insert(p).0;
+        }
+        let id = self.name(Placed::Halves(HalvesSum {
+            ids: held,
+            m,
+            n,
+            at,
+            out,
+        }));
+        if out != Elem::F32 || n % 32 != 0 || SUM_APART.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Err(e) = self.gather_for(id, "") {
+                self.free(id);
+                return Err(e);
+            }
+        }
+        Ok((id, [m, n]))
     }
 
     /// `op(A) @ op(B)` with a result of `out`: split over the cards where `B` is (module docs),
@@ -2508,6 +2615,7 @@ where
             }
             Some(Placed::Pending(_)) => unreachable!("gathered above"),
             Some(Placed::RowParts(_)) => unreachable!("a row-parallel product above"),
+            Some(Placed::Halves(_)) => unreachable!("summed above"),
             Some(Placed::Rows(_)) => {
                 return Err(TtError::unsupported(format!(
                     "tensor parallelism: buffer {b} holds each card's rows of attention by head, \
@@ -2548,6 +2656,94 @@ where
             return Err(e);
         }
         Ok((id, [m, n]))
+    }
+
+    /// `a + b` where one of them is a row-parallel product's sum not yet made ([`HalvesSum`]) and
+    /// the other a replicated F32 tensor of its shape (the residual): one SFPU pass a card,
+    /// `kind_sfpu::ADD_ADD` (`x + (p0 + p1)`, the partials' blocks read where they lie), bit for
+    /// bit the sum then the add (two F32 roundings; IEEE addition commutes, so `x + s` and `s + x`
+    /// are one value), its result rounded at the pack to BF16 where asked, as the add's would be.
+    /// The sum stays held for any other reader. `None` for anything else.
+    fn halves_add(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        bf16: bool,
+    ) -> Result<Option<(BufferId, [usize; 2])>, TtError> {
+        let (h, x) = match (self.placed.get(&a), self.placed.get(&b)) {
+            (Some(Placed::Halves(h)), Some(Placed::Rep(x))) => (h.clone(), *x),
+            (Some(Placed::Rep(x)), Some(Placed::Halves(h))) => (h.clone(), *x),
+            _ => return Ok(None),
+        };
+        let t = self.bufs[0].operand(x[0])?;
+        if [t.rows, t.cols] != [h.m, h.n] || t.elem != Elem::F32 {
+            return Ok(None);
+        }
+        let dims = [h.m, h.n];
+        let add = tt_kernels::tensor::Eltwise {
+            kind: tt_kernels::sfpu::ops::kind_sfpu::ADD_ADD,
+            scalar: 0.0,
+            scalar2: 0.0,
+        };
+        let mut out = Vec::new();
+        for c in 0..2 {
+            let block = |at: usize| BlockArg {
+                id: h.ids[c],
+                at: [0, at],
+                dims,
+            };
+            let made = self.bufs[c].eltwise_blocks_as(
+                self.mesh.card(c),
+                add,
+                block(h.at[0]),
+                Some(block(
+                    match SUM_ONE_BLOCK.load(std::sync::atomic::Ordering::Relaxed) {
+                        true => h.at[0],
+                        false => h.at[1],
+                    },
+                )),
+                Some(BlockArg {
+                    id: x[c],
+                    at: [0, 0],
+                    dims,
+                }),
+                bf16.then_some(Elem::BF16),
+            );
+            match made {
+                Ok(r) => out.push(r),
+                Err(e) => {
+                    for (i, (id, _)) in out.into_iter().enumerate() {
+                        self.bufs[i].free(self.mesh.card(i), id);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        FUSED_ADDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.rep([out[0], out[1]]).map(Some)
+    }
+
+    /// [`TpEngine::halves_add`] for blocks: each the whole of its tensor.
+    fn halves_add_blocks(
+        &mut self,
+        a: BlockArg,
+        b: BlockArg,
+        bf16: bool,
+    ) -> Result<Option<(BufferId, [usize; 2])>, TtError> {
+        let whole = |e: &Self, x: BlockArg| -> bool {
+            x.at == [0, 0]
+                && match e.placed.get(&x.id) {
+                    Some(Placed::Halves(h)) => x.dims == [h.m, h.n],
+                    Some(Placed::Rep(ids)) => e.bufs[0]
+                        .operand(ids[0])
+                        .is_ok_and(|t| x.dims == [t.rows, t.cols]),
+                    _ => false,
+                }
+        };
+        if !(whole(self, a) && whole(self, b)) {
+            return Ok(None);
+        }
+        self.halves_add(a.id, b.id, bf16)
     }
 
     /// The greedy pick on a row held split (T4 item 11; a tied head's logits): each card's
@@ -2749,6 +2945,7 @@ where
                 .filter_map(|c| parts.cards[c].first().map(|part| (c, part.id)))
                 .collect(),
             Placed::RowParts(r) => vec![(0, r.ids[0]), (1, r.ids[1])],
+            Placed::Halves(h) => vec![(0, h.ids[0]), (1, h.ids[1])],
         };
         for (c, i) in card_ids {
             self.bufs[c].free(self.mesh.card(c), i);
@@ -2920,6 +3117,11 @@ where
         a: BufferId,
         b: Option<BufferId>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let (tt_kernels::kind::ADD, Some(b)) = (kind, b) {
+            if let Some(r) = self.halves_add(a, b, false)? {
+                return Ok(r);
+            }
+        }
         self.row_op("eltwise", |bf, s, m| {
             bf.eltwise(s, kind, scalar, m.id(a)?, m.opt(b)?)
         })
@@ -2931,6 +3133,11 @@ where
         b: Option<BufferId>,
         c: Option<BufferId>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let (tt_kernels::kind::ADD, Some(b), None) = (op.kind, b, c) {
+            if let Some(r) = self.halves_add(a, b, false)? {
+                return Ok(r);
+            }
+        }
         self.row_op("eltwise", |bf, s, m| {
             bf.eltwise_op(s, op, m.id(a)?, m.opt(b)?, m.opt(c)?)
         })
@@ -2942,6 +3149,11 @@ where
         b: Option<BlockArg>,
         c: Option<BlockArg>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let (tt_kernels::kind::ADD, Some(b), None) = (op.kind, b, c) {
+            if let Some(r) = self.halves_add_blocks(a, b, false)? {
+                return Ok(r);
+            }
+        }
         // F32 operands split alike stay split (the reference route's `silu * up`, `down`'s `K`
         // halves in the Megatron layout), as `eltwise_blocks_as`'s do.
         if c.is_none() {
@@ -2966,6 +3178,11 @@ where
         c: Option<BufferId>,
         bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let (tt_kernels::kind::ADD, Some(b), None) = (op.kind, b, c) {
+            if let Some(r) = self.halves_add(a, b, bf16)? {
+                return Ok(r);
+            }
+        }
         if c.is_none() {
             let whole = |id: BufferId| -> Result<Option<BlockArg>, TtError> {
                 match self.placed.get(&id) {
@@ -3006,6 +3223,11 @@ where
         c: Option<BlockArg>,
         bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let (tt_kernels::kind::ADD, Some(b), None) = (op.kind, b, c) {
+            if let Some(r) = self.halves_add_blocks(a, b, bf16)? {
+                return Ok(r);
+            }
+        }
         if c.is_none() {
             if let Some(r) = self.split_eltwise(op, a, b, bf16)? {
                 return Ok(r);
@@ -3483,6 +3705,18 @@ where
         let k = self
             .capturing
             .ok_or_else(|| TtError::Device("tensor parallelism: no capture is open".into()))?;
+        // A row-parallel sum still held is made inside the capture (T4 item 16 (b)): a replay
+        // rewrites its partials, so only a sum the trace makes is this replay's.
+        let mut held: Vec<BufferId> = self
+            .placed
+            .iter()
+            .filter(|(_, p)| matches!(p, Placed::Halves(_)))
+            .map(|(&id, _)| id)
+            .collect();
+        held.sort_unstable();
+        for id in held {
+            self.gather_for(id, "")?;
+        }
         // A result left split stays split (a decode step's logits, which its greedy pick reads
         // split): each replay rewrites each card's columns of it, so it is split again after
         // each (`run_generic_trace`) and gathered only when an op reads it whole.

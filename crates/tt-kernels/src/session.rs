@@ -1048,9 +1048,9 @@ pub struct Session<T: Transport> {
     /// While set, queued work takes no barrier: a host DMA transfer, which
     /// the session syncs on at once, so nothing can run past it.
     unbarriered: bool,
-    /// Set by [`Session::matmul_dram_half_dense`] for the product it runs: the dense form its
-    /// rows go to, packed by the jobs of the units that wrote them (taken by the product).
-    dense_after: Option<DramTensor>,
+    /// What the last [`Session::matmul_dram_half_dense`] did with its pack: `Some(true)` dealt as
+    /// the product (the jobs that wrote the tiles), `Some(false)` on its own deal.
+    last_dense_dealt: Option<bool>,
     /// What a [`ProbeBackground`] reads, kept for the session's life once made.
     probe_scratch: Option<DramTensor>,
     /// The caller's name for the ops it queues now ([`Session::set_op_label`]),
@@ -3194,7 +3194,7 @@ impl<T: Transport> Session<T> {
             staging: None,
             host_dma: true,
             unbarriered: false,
-            dense_after: None,
+            last_dense_dealt: None,
             probe_scratch: None,
             op_label: "",
             staging_at: 0,
@@ -8318,16 +8318,25 @@ impl<T: Transport> Session<T> {
         writers: Option<&[usize]>,
         jobs: usize,
         spread: usize,
-    ) -> Result<(), TensorError> {
+    ) -> Result<bool, TensorError> {
         let Some(writers) = writers.filter(|_| !tensor::probing_dense_own_deal()) else {
-            return self.rows_to_dense(t, dense);
+            self.rows_to_dense(t, dense)?;
+            return Ok(false);
         };
         self.drop_twin(dense)?;
         let jobs = tensor::rows_to_dense_dealt_jobs(t, dense, writers, jobs)?;
         let desc = crate::graph::OpDesc::new("rows_to_dense", [t], [dense]);
         self.submit_jobs_on(jobs, desc, spread, RESET_BUDGET)?;
         dense.set_pad(tensor::Pad::Undefined);
-        Ok(())
+        Ok(true)
+    }
+
+    /// What the last [`Session::matmul_dram_half_dense`] did with its pack: `Some(true)` dealt as
+    /// its product (in a trace, no barrier between them), `Some(false)` on its own deal (the
+    /// product's jobs gave some tile no single writer, or `tensor::probe_dense_own_deal`).
+    #[doc(hidden)]
+    pub fn probe_last_dense_dealt(&self) -> Option<bool> {
+        self.last_dense_dealt
     }
 
     /// [`Session::matmul_dram_half_into`], its result's rows then written into `dense` in the dense
@@ -8348,13 +8357,16 @@ impl<T: Transport> Session<T> {
     ) -> Result<(), TensorError> {
         // Checked before the product runs: a refusal leaves nothing half done.
         tensor::rows_to_dense_jobs(into, dense, 1)?;
-        self.dense_after = Some(dense.alias());
-        let r = self.matmul_dram_half_into(a, k0, half, route, fidelity, budget, into);
-        // Not taken (the product took a path that builds no jobs here): packed on its own deal.
-        if let (Some(d), Ok(())) = (self.dense_after.take(), &r) {
-            return self.rows_to_dense(into, &d);
+        // Passed down this product's own call, never left on the session: a product the session
+        // measures first (a block's candidates, timed in traces of their own) must not take it.
+        self.last_dense_dealt = None;
+        self.matmul_dram_half_with(a, k0, half, route, fidelity, budget, into, Some(dense))?;
+        // A path that built no jobs here packed nothing: packed on its own deal.
+        if self.last_dense_dealt.is_none() {
+            self.rows_to_dense(into, dense)?;
+            self.last_dense_dealt = Some(false);
         }
-        r
+        Ok(())
     }
 
     /// A dense form ([`Session::rows_to_dense`]) back into `into`'s rows (the `[m, n]` it was made
@@ -9819,6 +9831,7 @@ impl<T: Transport> Session<T> {
             out_elem,
             None,
             None,
+            None,
         )
     }
 
@@ -9841,6 +9854,34 @@ impl<T: Transport> Session<T> {
         budget: u64,
         into: &DramTensor,
     ) -> Result<(), TensorError> {
+        self.matmul_dram_into_with(
+            a,
+            a_transposed,
+            b,
+            b_transposed,
+            route,
+            fidelity,
+            budget,
+            into,
+            None,
+        )
+    }
+
+    /// [`Session::matmul_dram_into`], the result's rows packed into `dense` (if given) by the jobs
+    /// that wrote them.
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_dram_into_with(
+        &mut self,
+        a: &DramTensor,
+        a_transposed: bool,
+        b: &DramTensor,
+        b_transposed: bool,
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+        into: &DramTensor,
+        dense: Option<&DramTensor>,
+    ) -> Result<(), TensorError> {
         self.drop_twin(into)?;
         let out = self.matmul_dram_inner(
             a,
@@ -9853,6 +9894,7 @@ impl<T: Transport> Session<T> {
             into.elem,
             Some(into),
             None,
+            dense,
         )?;
         into.set_pad(out.pad());
         Ok(())
@@ -9945,6 +9987,7 @@ impl<T: Transport> Session<T> {
             into.elem,
             Some(&stand_in),
             Some((into, &tile_runs)),
+            None,
         )?;
         into.set_pad(tensor::Pad::Undefined);
         Ok(())
@@ -9968,6 +10011,23 @@ impl<T: Transport> Session<T> {
         fidelity: Fidelity,
         budget: u64,
         into: &DramTensor,
+    ) -> Result<(), TensorError> {
+        self.matmul_dram_half_with(a, k0, half, route, fidelity, budget, into, None)
+    }
+
+    /// [`Session::matmul_dram_half_into`], its result's rows packed into `dense` (if given) by the
+    /// jobs that wrote them ([`Session::matmul_dram_half_dense`]).
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_dram_half_with(
+        &mut self,
+        a: &DramTensor,
+        k0: usize,
+        half: &DramTensor,
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+        into: &DramTensor,
+        dense: Option<&DramTensor>,
     ) -> Result<(), TensorError> {
         let refuse = |why: String| {
             Err(TensorError::Shape(format!(
@@ -9998,7 +10058,9 @@ impl<T: Transport> Session<T> {
             (tensor::Elem::Packed(_), _) | (_, tensor::Elem::Packed(_)) => SrcRoute::Tf32FromFp32,
             _ => route,
         };
-        self.matmul_dram_into(&view?, false, half, false, route, fidelity, budget, into)
+        self.matmul_dram_into_with(
+            &view?, false, half, false, route, fidelity, budget, into, dense,
+        )
     }
 
     /// The two halves of a row-parallel product added (T4 item 14): `partials`' columns
@@ -10109,6 +10171,7 @@ impl<T: Transport> Session<T> {
         out_elem: tensor::Elem,
         into: Option<&DramTensor>,
         runs: Option<(&DramTensor, &[(usize, usize)])>,
+        dense: Option<&DramTensor>,
     ) -> Result<DramTensor, TensorError> {
         use tensor::OpPadding;
         use tt_isa::format::TileFormat;
@@ -10178,6 +10241,7 @@ impl<T: Transport> Session<T> {
                 out_elem,
                 into,
                 runs,
+                dense,
             );
             let _ = self.free(prepared);
             return result;
@@ -10480,10 +10544,10 @@ impl<T: Transport> Session<T> {
                 self.busy_anchor = busy_anchor;
                 // A dense form of the result asked for ([`Session::matmul_dram_half_dense`]):
                 // each tile's rows packed by the job that wrote the tile, so on its unit.
-                let dense = self.dense_after.take().map(|d| {
+                let dense = dense.map(|d| {
                     let target = into.cloned().unwrap_or_else(|| work.out.alias());
                     let writers = tensor::tile_writers(&work.jobs, &target);
-                    (d, target, writers, work.jobs.len())
+                    (d.alias(), target, writers, work.jobs.len())
                 });
                 let spread = dealt.unwrap_or(units);
                 let r = self.execute_on(work, spread, budget);
@@ -10491,7 +10555,9 @@ impl<T: Transport> Session<T> {
                 self.busy_anchor = None;
                 self.busy_moves.clear();
                 if let (Ok(_), Some((d, target, writers, jobs))) = (&r, dense) {
-                    self.rows_to_dense_dealt(&target, &d, writers.as_deref(), jobs, spread)?;
+                    let dealt =
+                        self.rows_to_dense_dealt(&target, &d, writers.as_deref(), jobs, spread)?;
+                    self.last_dense_dealt = Some(dealt);
                 }
                 r
             });

@@ -1048,123 +1048,117 @@ fn the_dense_forms_refusals_are_named() {
     });
 }
 
-/// Lever (a) of item 15 (T4): a `K` half's product whose rows are packed dense by the units that
-/// wrote them (`Session::matmul_dram_half_dense`) is the product and the plain pack bit for bit
-/// (the row form and the dense form, 1 and 7 rows, `N` 2,048 and 72; integers against the host
-/// too), and in a captured trace the pack shares the product's op: no unit of it reads another's
-/// writes, so the barrier analysis drops the barrier between them, and three replays with new
-/// inputs are the host's. **Negative control:** each tile packed by the job after its writer's
-/// (`tensor::probe_dense_misdeal`, another unit): the same bits, and the trace keeps the barrier,
-/// the pack an op of its own.
+/// Item 16 (a) (T4): a `K` half's product whose rows are packed dense by the jobs that wrote them
+/// (`Session::matmul_dram_half_dense`) is the product and the plain pack bit for bit (the row form,
+/// and every live value of the dense form at the place the host's layout model names: 1 and 7
+/// rows, `N` 2,048 and 72, integers, the host's product), eager and captured, and after each of
+/// three replays with new inputs (so a trace whose pack went missing fails here: silicon run
+/// `1796019xxx` at `38d98d5`, where a block's measured candidates took the dense target). On the
+/// session's own grid, the pack is dealt as its product (`probe_last_dense_dealt`) and then shares
+/// the product's op in the trace (its barrier dropped). **Negative control:** each tile packed by
+/// the job after its writer's (`tensor::probe_dense_misdeal`, another unit): the same bits, the
+/// barrier kept, the pack an op of its own.
 #[test]
 fn a_halfs_rows_packed_by_its_writers_share_its_op() {
-    use tt_kernels::tensor::dense_slots;
+    use tt_kernels::tensor::{dense_rows, dense_slots};
     with_session(|s| {
         for (m, k, n) in [(1usize, 256usize, 2048usize), (7, 128, 72)] {
             let what = format!("[{m}, {k}] x [{k}, {n}]");
             let (k0, kc) = (64, k - 64);
-            let (a, b) = (integers(51, m * k), integers(52, kc * n));
-            let ta = s.upload(&a, m, k).unwrap();
+            let b = integers(52, kc * n);
+            let ta = s.upload(&integers(51, m * k), m, k).unwrap();
             let tb = s.upload(&b, kc, n).unwrap();
-            let t = dense_slots(m, n).unwrap();
+            let (r, t) = (dense_rows(m).unwrap(), dense_slots(m, n).unwrap());
             let np = n.div_ceil(32) * 32;
-            let run = |s: &mut S, dense: bool, trace: bool| {
-                let rows = s.empty(m, np, Elem::F32).unwrap();
-                let into = rows.run_view(0, m, n).unwrap();
-                let d = s.empty(1, 32 * t, Elem::F32).unwrap();
-                if trace {
-                    s.sync().unwrap();
-                    s.begin_trace().unwrap();
-                }
-                match dense {
-                    true => s
-                        .matmul_dram_half_dense(
-                            &ta,
-                            k0,
-                            &tb,
-                            ROUTE,
-                            Fidelity::HiFi4,
-                            BUDGET,
-                            &into,
-                            &d,
-                        )
-                        .unwrap(),
-                    false => {
-                        s.matmul_dram_half_into(
-                            &ta,
-                            k0,
-                            &tb,
-                            ROUTE,
-                            Fidelity::HiFi4,
-                            BUDGET,
-                            &into,
-                        )
-                        .unwrap();
-                        s.rows_to_dense(&into, &d).unwrap();
-                    }
-                }
-                let ops = trace.then(|| {
-                    let id = s.end_trace().unwrap();
-                    let whats: Vec<String> = s
-                        .trace_ops(id)
-                        .unwrap()
-                        .iter()
-                        .map(|o| o.what.to_string())
-                        .collect();
-                    (id, whats)
-                });
-                let got = (read(s, &into), s.download_bits(&d).unwrap());
-                (rows, d, got, ops)
+            // The host's product of input `a`'s `K` half, and where its values lie in the dense
+            // form (a `[32, 32 t]` view of its slots).
+            let host = |a: &[f32]| {
+                let rows: Vec<f32> = (0..m)
+                    .flat_map(|i| a[i * k + k0..i * k + k].to_vec())
+                    .collect();
+                host_matmul(&rows, &b, m, kc, n)
             };
-            let (r0, d0, want, _) = run(s, false, false);
-            let a_rows: Vec<f32> = (0..m)
-                .flat_map(|i| a[i * k + k0..i * k + k].to_vec())
-                .collect();
-            assert_eq!(
-                want.0,
-                bits(&host_matmul(&a_rows, &b, m, kc, n)),
-                "{what}: host"
-            );
-            let (r1, d1, got, _) = run(s, true, false);
-            assert_eq!(got, want, "{what}: eager, dealt as its product");
-            let (r2, d2, got, ops) = run(s, true, true);
-            assert_eq!(got, want, "{what}: captured");
-            let (id, whats) = ops.unwrap();
+            let dense_ok = |d: &[u32], want: &[f32]| {
+                (0..m).all(|i| {
+                    (0..n).all(|j| {
+                        let (pr, pc) = dense_position(i, j, r);
+                        d[pr * 32 * t + pc] == want[i * n + j].to_bits()
+                    })
+                })
+            };
+            let rows = s.empty(m, np, Elem::F32).unwrap();
+            let into = rows.run_view(0, m, n).unwrap();
+            let d = s.empty(32, 32 * t, Elem::F32).unwrap();
+            let product = |s: &mut S| {
+                s.matmul_dram_half_dense(&ta, k0, &tb, ROUTE, Fidelity::HiFi4, BUDGET, &into, &d)
+                    .unwrap()
+            };
+            // Eager.
+            let a0 = integers(51, m * k);
+            product(s);
+            let want = host(&a0);
+            assert_eq!(read(s, &into), bits(&want), "{what}: eager rows");
             assert!(
-                whats
-                    .iter()
-                    .any(|w| w.contains("matmul") && w.contains("dense rows")),
-                "{what}: the pack in the product's op: {whats:?}"
+                dense_ok(&s.download_bits(&d).unwrap(), &want),
+                "{what}: eager dense"
             );
+            // Captured, then replayed with new inputs: both forms each round.
+            let captured = |s: &mut S| {
+                s.sync().unwrap();
+                s.begin_trace().unwrap();
+                product(s);
+                let dealt = s.probe_last_dense_dealt();
+                let id = s.end_trace().unwrap();
+                let merged = s
+                    .trace_ops(id)
+                    .unwrap()
+                    .iter()
+                    .any(|o| o.what.contains("matmul") && o.what.contains("dense rows"));
+                let packs = s
+                    .trace_ops(id)
+                    .unwrap()
+                    .iter()
+                    .any(|o| o.what.contains("dense rows"));
+                (id, dealt, merged, packs)
+            };
+            let (id, dealt, merged, packs) = captured(s);
+            assert!(packs, "{what}: the trace holds no pack");
+            assert_eq!(
+                dealt,
+                Some(true),
+                "{what}: not dealt as its product on this grid"
+            );
+            assert!(merged, "{what}: dealt, and the pack kept its barrier");
             for round in 0..3u64 {
                 let a = integers(60 + round, m * k);
                 s.write(&ta, &a).unwrap();
                 s.replay(id).unwrap();
-                let rows: Vec<f32> = (0..m)
-                    .flat_map(|i| a[i * k + k0..i * k + k].to_vec())
-                    .collect();
-                let rows_t = r2.run_view(0, m, n).unwrap();
-                assert_eq!(
-                    read(s, &rows_t),
-                    bits(&host_matmul(&rows, &b, m, kc, n)),
-                    "{what}: round {round}"
+                let want = host(&a);
+                assert_eq!(read(s, &into), bits(&want), "{what}: round {round}, rows");
+                assert!(
+                    dense_ok(&s.download_bits(&d).unwrap(), &want),
+                    "{what}: round {round}, the dense form"
                 );
             }
             s.release_trace(id).unwrap();
-            s.write(&ta, &a).unwrap();
+            // The control.
             tt_kernels::tensor::probe_dense_misdeal(true);
-            let (r3, d3, got, ops) = run(s, true, true);
+            let (id, dealt, merged, packs) = captured(s);
             tt_kernels::tensor::probe_dense_misdeal(false);
-            assert_eq!(got, want, "{what}: mis-dealt");
-            let (id, whats) = ops.unwrap();
+            assert!(packs && dealt == Some(true), "{what}: mis-dealt");
             assert!(
-                !whats
-                    .iter()
-                    .any(|w| w.contains("matmul") && w.contains("dense rows")),
-                "{what}: mis-dealt, and the pack shared the product's op: {whats:?}"
+                !merged,
+                "{what}: mis-dealt, and the pack shared the product's op"
+            );
+            let a = integers(70, m * k);
+            s.write(&ta, &a).unwrap();
+            s.replay(id).unwrap();
+            assert!(
+                dense_ok(&s.download_bits(&d).unwrap(), &host(&a)),
+                "{what}: mis-dealt, the dense form"
             );
             s.release_trace(id).unwrap();
-            for x in [r0, d0, r1, d1, r2, d2, r3, d3, ta, tb] {
+            for x in [rows, d, ta, tb] {
                 s.free(x).unwrap();
             }
         }

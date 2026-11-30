@@ -249,6 +249,11 @@ pub mod kind_sfpu {
     /// fill as an FP32 store keeps it: a zero, a normal number or an infinity; [`code_for`]
     /// refuses any other). An attention's scaled, masked scores, `mask` (as `MASK_FILL`'s) a row.
     pub const SCALE_MASK_FILL: u32 = 0x1f5;
+    /// `c + (a + b)`: `ADD` then `ADD(c, sum)`, in one pass, two roundings -- bit for bit the two
+    /// ops (the first sum is an `SFPMAD` result, flushed, so its FP32 store would keep no
+    /// denormal). A row-parallel product's halves summed into the residual (`a`, `b` the two
+    /// cards' partials, `c` the residual: `docs/plans/tensor-parallelism.md` T4 item 16 (b)).
+    pub const ADD_ADD: u32 = 0x1f6;
     /// End of the original contiguous activation range. Additional kinds
     /// occupy the documented integer, rounding and index ranges below.
     pub const LAST: u32 = BOOL_TO_I32;
@@ -324,7 +329,7 @@ pub fn elems(kind: u32) -> Sig {
         kind_sfpu::EQ_S..=kind_sfpu::IS_INF => sig(&[F32], Bool),
         kind_sfpu::MASK_FILL | kind_sfpu::SCALE_MASK_FILL => sig(&[F32, Bool], F32),
         kind_sfpu::MASK_WHERE => sig(&[F32, Bool, F32], F32),
-        kind_sfpu::MUL_ADD => sig(&[F32, F32, F32], F32),
+        kind_sfpu::MUL_ADD | kind_sfpu::ADD_ADD => sig(&[F32, F32, F32], F32),
         kind_sfpu::INT_MASK_FILL => sig(&[Elem::I32, Bool], Elem::I32),
         kind_sfpu::INT_MASK_WHERE => sig(&[Elem::I32, Bool, Elem::I32], Elem::I32),
         kind_sfpu::BOOL_MASK_FILL => sig(&[Bool, Bool], Bool),
@@ -2421,7 +2426,8 @@ pub fn operands(kind: u32) -> Option<Operands> {
         kind_sfpu::MASK_WHERE
         | kind_sfpu::INT_MASK_WHERE
         | kind_sfpu::BOOL_MASK_WHERE
-        | kind_sfpu::MUL_ADD => Operands::Ternary,
+        | kind_sfpu::MUL_ADD
+        | kind_sfpu::ADD_ADD => Operands::Ternary,
         kind_sfpu::REM => Operands::Binary,
         kind_sfpu::REM_S => Operands::Unary,
         kind::MUL_SCALAR
@@ -3125,6 +3131,7 @@ pub fn row_limited(kind: u32) -> bool {
             | kind_sfpu::SILU
             | kind_sfpu::SILU_MUL
             | kind_sfpu::MUL_ADD
+            | kind_sfpu::ADD_ADD
             | kind_sfpu::SCALE_MASK_FILL
             | kind_sfpu::SUB_EXP
     )
@@ -3574,6 +3581,19 @@ pub fn code2(kind: u32, scalars: [f32; 2]) -> Option<(Operands, crate::code::Cod
                 p.load(LReg::L0, Format::Fp32, A_ROW + o);
                 p.load(LReg::L1, Format::Fp32, B_ROW + o);
                 p.mul(LReg::L0, LReg::L1, LReg::L2);
+                p.load(LReg::L0, Format::Fp32, super::kernel::C_ROW + o);
+                p.add(LReg::L0, LReg::L2, LReg::L2);
+                p.store(LReg::L2, Format::Fp32, OUT_ROW + o);
+            });
+            Operands::Ternary
+        }
+        // `ADD`'s sum, then `ADD`'s sum with `c` as its left operand, as the separate ops compute
+        // `c + (a + b)`.
+        kind_sfpu::ADD_ADD => {
+            p.for_each_row_group(64, |p, o| {
+                p.load(LReg::L0, Format::Fp32, A_ROW + o);
+                p.load(LReg::L1, Format::Fp32, B_ROW + o);
+                p.add(LReg::L0, LReg::L1, LReg::L2);
                 p.load(LReg::L0, Format::Fp32, super::kernel::C_ROW + o);
                 p.add(LReg::L0, LReg::L2, LReg::L2);
                 p.store(LReg::L2, Format::Fp32, OUT_ROW + o);
@@ -5873,6 +5893,7 @@ mod row_limited_tests {
             kind_sfpu::SILU,
             kind_sfpu::SILU_MUL,
             kind_sfpu::MUL_ADD,
+            kind_sfpu::ADD_ADD,
             kind_sfpu::SCALE_MASK_FILL,
             kind_sfpu::SUB_EXP,
         ];
@@ -6169,6 +6190,42 @@ mod sub_exp_tests {
             );
             assert_eq!(bits(&got), bits(&want), "[{rows}, {cols}]");
         }
+    }
+
+    /// `ADD_ADD` is `ADD` then `ADD(c, sum)`, bit for bit, on special values (signed zeros,
+    /// infinities, NaNs, denormals) and sums that cancel to denormals; **control:** the sum taken
+    /// as `a + c` then `+ b` (another association) is not.
+    #[test]
+    fn add_add_is_add_then_add_bit_for_bit() {
+        let mut differs = 0;
+        for (rows, cols) in [(32, 64), (33, 70), (1, 2048)] {
+            let n = rows * cols;
+            let (a, mut b, c) = (values(4, n), values(5, n), values(6, n));
+            // Every so often `b` cancels `a` to a denormal or a zero.
+            for i in (0..n).step_by(11) {
+                b[i] = -a[i] + if i % 2 == 0 { 1.0e-39 } else { 0.0 };
+            }
+            let none = Broadcast::None;
+            let t = reference_op(kind::ADD, [0.0; 2], none, &[&a, &b], rows, cols);
+            let want = reference_op(kind::ADD, [0.0; 2], none, &[&c, &t], rows, cols);
+            let got = reference_op(
+                kind_sfpu::ADD_ADD,
+                [0.0; 2],
+                none,
+                &[&a, &b, &c],
+                rows,
+                cols,
+            );
+            assert_eq!(bits(&got), bits(&want), "[{rows}, {cols}]");
+            let u = reference_op(kind::ADD, [0.0; 2], none, &[&a, &c], rows, cols);
+            let other = reference_op(kind::ADD, [0.0; 2], none, &[&u, &b], rows, cols);
+            differs += bits(&other)
+                .iter()
+                .zip(bits(&got))
+                .filter(|(x, y)| **x != *y)
+                .count();
+        }
+        assert!(differs > 0, "another association, and every bit the same");
     }
 
     /// `SCALE_MASK_FILL` is `MUL_SCALAR` then `MASK_FILL`, bit for bit, plain and with the mask a

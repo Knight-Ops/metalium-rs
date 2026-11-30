@@ -2482,7 +2482,13 @@ fn the_models_megatron_route_is_the_one_card_oracles_bit_for_bit() {
         let d = TtDevice::new(0);
         let _guard = attach_tp();
         let model = tiny(&d);
+        let fused = burn_tt::tp::probe_fused_adds();
         let got = generate(&model, &d).expect("megatron");
+        // Item 16 (b): the residual adds took the held sums (`ADD_ADD`).
+        assert!(
+            burn_tt::tp::probe_fused_adds() > fused,
+            "no residual add took a held sum on the model's route"
+        );
         assert_eq!(got.len(), oracle.len());
         for (i, (x, y)) in got.iter().zip(&oracle).enumerate() {
             assert!(
@@ -2507,4 +2513,135 @@ fn the_models_megatron_route_is_the_one_card_oracles_bit_for_bit() {
     }) {
         panic!("{e}");
     }
+}
+
+/// T4 item 16 (b): a row-parallel product's sum is held, and the residual's add takes the two
+/// partials as they lie (`kind_sfpu::ADD_ADD`, `x + (p0 + p1)`): bit for bit the one-card
+/// oracle's sum then its add (`x + s` and `s + x`), eager and in a trace replayed with new
+/// inputs, where it is one SFPU pass fewer than the sum made apart (`tp::probe_sum_apart`, the
+/// same bits); read by anything else (a download, a product) the sum is made first, the oracle's.
+/// **Negative control:** the add reading card 0's half twice (`tp::probe_fused_sum_one_block`)
+/// is not the oracle's.
+#[test]
+fn a_held_sum_is_taken_by_the_residuals_add() {
+    use burn_tt::OutputPayload;
+    with_engine(12, 1024, |e| {
+        let rc = ROW_CASES[0];
+        let RowCase { m, k, n, .. } = rc;
+        let (a, w, x) = (
+            skewed(100, m, k, rc.h()),
+            fractions(101, k * n),
+            fractions(102, m * n),
+        );
+        let b = row_weight(e, rc, &w, false);
+        let xa = e.upload(&a, m, k).unwrap();
+        let res = e.upload(&x, m, n).unwrap();
+        let add = tt_kernels::tensor::Eltwise {
+            kind: tt_kernels::kind::ADD,
+            scalar: 0.0,
+            scalar2: 0.0,
+        };
+        // The oracle: the halves' sum on card 0 alone, then the add there.
+        let sum = row_oracle(e, rc, &a, &w, false);
+        let want = {
+            let s = e.mesh().card(0);
+            let (ts, tx) = (
+                s.upload(
+                    &sum.iter().map(|&v| f32::from_bits(v)).collect::<Vec<_>>(),
+                    m,
+                    n,
+                )
+                .unwrap(),
+                s.upload(&x, m, n).unwrap(),
+            );
+            let r = s.eltwise(add, &tx, Some(&ts)).unwrap();
+            let bits = s.download_bits(&r).unwrap();
+            for t in [ts, tx, r] {
+                s.free(t).unwrap();
+            }
+            bits
+        };
+        for swap in [false, true] {
+            let (y, _) = e.matmul_dram(xa, false, b, false).unwrap();
+            let (z, _) = match swap {
+                false => e.eltwise_op(add, res, Some(y), None).unwrap(),
+                true => e.eltwise_op(add, y, Some(res), None).unwrap(),
+            };
+            assert_eq!(e.download_bits(z).unwrap(), want, "swap {swap}: fused");
+            assert_eq!(
+                e.download_bits(y).unwrap(),
+                sum,
+                "swap {swap}: the sum made"
+            );
+            e.free(z);
+            e.free(y);
+        }
+        // Read by a product first: made, the oracle's.
+        let (y, _) = e.matmul_dram(xa, false, b, false).unwrap();
+        let one = e.upload(&vec![1.0; n * 32], n, 32).unwrap();
+        let (p, _) = e.matmul_dram(y, false, one, false).unwrap();
+        e.download(p).unwrap();
+        assert_eq!(e.download_bits(y).unwrap(), sum, "made for a product");
+        // In a trace: one op fewer than made apart, the same bits, every replay.
+        let ops_of = |e: &mut E<'_>, apart: bool| -> (usize, Vec<Vec<u32>>) {
+            burn_tt::tp::probe_sum_apart(apart);
+            e.begin_trace().unwrap();
+            let (y, _) = e.matmul_dram(xa, false, b, false).unwrap();
+            let (z, _) = e.eltwise_op(add, res, Some(y), None).unwrap();
+            // Dropped once read, as a model's projection output is: a sum still held when the
+            // capture ends is made inside it (its replays must make it).
+            e.free(y);
+            let trace = e.end_trace().unwrap();
+            burn_tt::tp::probe_sum_apart(false);
+            // SFPU passes over the trace's ops (ops whose barriers were dropped are merged, their
+            // passes named in one label).
+            let n_ops = e
+                .trace_ops(trace)
+                .unwrap()
+                .iter()
+                .map(|o| o.what.matches("sfpu").count())
+                .sum::<usize>();
+            let mut rounds = Vec::new();
+            for round in 0..2u64 {
+                let a2 = skewed(110 + round, m, k, rc.h());
+                let run = e
+                    .run_generic_trace(
+                        trace,
+                        &[(xa, InputPayload::F32(a2))],
+                        &[(z, OutputKind::F32)],
+                    )
+                    .unwrap();
+                let OutputPayload::F32(v) = &run.outputs[0] else {
+                    panic!("an F32 output");
+                };
+                rounds.push(bits(v));
+            }
+            e.release_trace(trace);
+            e.free(z);
+            (n_ops, rounds)
+        };
+        let (fused_ops, fused) = ops_of(e, false);
+        let (apart_ops, apart) = ops_of(e, true);
+        assert_eq!(fused, apart, "fused and apart: the same bits every replay");
+        assert_eq!(fused_ops + 1, apart_ops, "fused: one SFPU pass fewer");
+        // Round 1's oracle: the halves then the add, on card 0.
+        let a1 = skewed(111, m, k, rc.h());
+        let s1 = row_oracle(e, rc, &a1, &w, false);
+        let want1: Vec<u32> = s1
+            .iter()
+            .zip(&x)
+            .map(|(&s, &xv)| (xv + f32::from_bits(s)).to_bits())
+            .collect();
+        assert_eq!(fused[1], want1, "round 1 against the oracle");
+        // The negative control.
+        burn_tt::tp::probe_fused_sum_one_block(true);
+        let (y, _) = e.matmul_dram(xa, false, b, false).unwrap();
+        let (z, _) = e.eltwise_op(add, res, Some(y), None).unwrap();
+        let wrong = e.download_bits(z).unwrap();
+        burn_tt::tp::probe_fused_sum_one_block(false);
+        assert_ne!(
+            wrong, want,
+            "card 0's half twice, and the add was the oracle's"
+        );
+    });
 }

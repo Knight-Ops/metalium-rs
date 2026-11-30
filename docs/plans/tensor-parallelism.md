@@ -1365,7 +1365,23 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
          unit): the same bits and the barrier kept, the pack an op of its own. `step292`: the traced row-parallel
          chain holds a `matmul ... + dense rows` op; the products' controls (own deal the same bits); the model's
          route bit for bit the oracle.
-     - (b) [ ] **The halves' sum fused into the residual add (bounded, not built).** Today one op of three
+     - **(a) on silicon, interim (coordinator, `38d98d5`):** `silicon_tp_decode` 2 of 2 (the Megatron decode bit
+       for bit the oracle, 491.8 s); `step299::a_halfs_rows_packed_by_its_writers_share_its_op` **failed on card
+       0** (`[7, 128] x [128, 72]: the pack in the product's op: ["matmul gather"]`): the trace held no pack at
+       all. **Cause (fixed after `38d98d5`):** the dense target rode on the session (`dense_after`) and was taken
+       by the first product built, which on silicon is a block question's measured candidate (`time_product`,
+       timed in a trace of its own; ttsim measures nothing), so the real product packed nothing, and the
+       fallback ran only if the target was still there. The captured values looked right because the
+       candidate had packed into the same tensor; the gate checked only the row form after replays. **Fix:** the
+       target is passed down the real product's own call (`matmul_dram_into_with`, `matmul_dram_inner`'s
+       `dense`), never left on the session; `Session::probe_last_dense_dealt` says how the pack ran, and a call
+       that built no jobs packs on its own deal. The gate now checks every live value of the dense form after
+       each replay (against the host's layout model) and asserts on the session's own grid that the pack was
+       dealt as its product and shares its op. The 1.7B's route did not meet it on silicon (its products are
+       measured in the generator's first, eager build, before any capture): `silicon_tp_decode` was right; the
+       profile of `38d98d5` says whether its packs merged.
+     - (b) [x] **The halves' sum fused into the residual add (built 2026-11-30, ttsim-gated).** *As bounded
+       first:* Today one op of three
        programs (the unpack's moves, `p0 + p1` rounded to the product's element, `x + sum`): the sum's program
        ~4-6.5 us of it (17.0 - 10.1-10.9 us for the add alone in 13a). Fused: one SFPU program `x + (p0 + p1)`,
        the sum kept in the register (F32: FP32 math, rounded once at the pack; under the performance contract the
@@ -1376,11 +1392,33 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
        oracle in `DramBuffers`: a pending sum of two partial blocks, materialised for any other reader), so the
        residual add finds it. Not built in this round: it changes both engines' routing and adds an SFPU kind; its
        gain is half of (a)'s second step below.
-     - **The rest of the unpack (bounded):** the sum reading the other card's rows straight from the dense form
+       *As built:* `kind_sfpu::ADD_ADD` (`c + (a + b)`: `ADD` then `ADD(c, sum)` in one pass, two roundings, the
+       first sum an `SFPMAD` result, flushed, so bit for bit the two ops; interpreter test
+       `add_add_is_add_then_add_bit_for_bit` on signed zeros, infinities, NaNs, denormals and sums cancelling to
+       denormals, **control**: another association differs). The performance route's `o`/`down` results are F32
+       (the residual stream is F32; BF16 only as products' operands), so fusing changes no bit: **the one-card
+       oracle is unchanged** (its sum then its add are the same bits), and only `TpEngine` holds the sum:
+       `Placed::Halves` (each card's partials, the other card's half put back), returned by the dense path
+       where the sum is F32 and `N` whole tiles; an add (`eltwise`, `eltwise_op(_as)`, `eltwise_blocks(_as)`
+       on whole blocks) of it and a replicated F32 tensor of its shape is one `ADD_ADD` a card (BF16 out where
+       the add asks, rounded once at the pack as the add's would be); any other reader makes the sum first
+       (`gather_for`), as does a capture's end for a sum still held (a replay must make it: a trace's output
+       found stale otherwise, gated). `TT_TP_SUM=apart` (`tp::probe_sum_apart`) keeps the sum an op of its own
+       for the ABBA. **Gates (ttsim):** `step292::a_held_sum_is_taken_by_the_residuals_add` (bit for bit the
+       oracle's sum then add, `x + s` and `s + x`, eager and traced over replays with new inputs, one SFPU pass
+       fewer than apart, the same bits; read by a download or a product, the sum made, the oracle's; **negative
+       control** `tp::probe_fused_sum_one_block`, card 0's half read twice, differs); the model's route bit for
+       bit the oracle with fused adds counted (`tp::probe_fused_adds` > 0).
+     - **The rest of the unpack (bounded, not built):** the sum reading the other card's rows straight from the dense form
        (an element-wise operand addressed per tile into a packed slot, as `matmul::packed_a_pairs` does for a
        product's `A`): -~4 us an op, **~-0.2 ms a step**; a kernel/addressing change of the SFPU element-wise
        path, after (b).
-     - **Staged silicon (one window, cards 0 and 1; one build at HEAD):**
+       The dense form read by the sum directly needs a gather that reads a tile's face rows from the dense
+       pieces into its slot (a `GATHER` variant, a record the B mover expands and checks: a firmware and
+       `tt_isa::dm::record` change with its mover gates, `step172`/`step173`), or the SFPU element-wise path's
+       unpacker pointed into a packed slot per tile (as a product's packed `A`). **Prediction: -~4 us an op,
+       -0.15 to -0.2 ms a step; kill below 0.08 ms.** Not started: (a) and (b) first on silicon.
+     - **Staged silicon for (a) (run at `38d98d5`; superseded by the window below).**
        ```text
        cargo xtask silicon --release --device all --filter silicon_tp_decode
        cargo xtask silicon --release --device 0 --filter step299_column_views
@@ -1392,6 +1430,22 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
        #   expected O ~7.55 ms, D ~7.3-7.4, both digest c708b02bac699b60, 49 exchanges of 2 slots;
        #   then each once with TT_TP_EXCHANGES=none, D once with --profile (the products' ops now
        #   `matmul gather + dense rows`), and one card (A) for the day's line:
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 cargo xtask bench --release --device 0 \
+         --filter silicon_bench_models::traced_generation_stream_ceiling
+       ```
+     - **Staged silicon for (b) and (a)'s fixed gate (one window, one build at HEAD, cards 0 and 1):**
+       ```text
+       cargo xtask silicon --release --device 0 --filter step299_column_views
+       #   the fixed dealt-pack gate on card 0's grid (dealt, merged, the dense form after every replay)
+       cargo xtask silicon --release --device all --filter silicon_tp_decode
+       # ABBA for (b), one build: P / F / F / P  (P = TT_TP_SUM=apart, (a)'s step; F = the default, fused)
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 TT_TOPOLOGY=tp:0,1 TT_TP_SUM=apart cargo xtask bench --release \
+         --device all --filter silicon_bench_models::traced_generation_stream_ceiling
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 TT_TOPOLOGY=tp:0,1 cargo xtask bench --release --device all \
+         --filter silicon_bench_models::traced_generation_stream_ceiling
+       #   expected P as (a)'s D, F 0.15-0.3 ms under it, the same digest c708b02bac699b60; then each once with
+       #   TT_TP_EXCHANGES=none, F once with --profile (the sum's op now `rows from dense + sfpu gather`, one
+       #   SFPU pass, about the residual add's 10-11 us), and one card (A)
        TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 cargo xtask bench --release --device 0 \
          --filter silicon_bench_models::traced_generation_stream_ceiling
        ```
