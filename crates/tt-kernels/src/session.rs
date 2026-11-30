@@ -7927,6 +7927,12 @@ impl<T: Transport> Session<T> {
         self.capture.is_some()
     }
 
+    /// Has an op failed inside the open capture? Its [`Session::end_trace`] then refuses it,
+    /// keeping nothing, whatever else is captured.
+    pub fn capture_failed(&self) -> bool {
+        self.capture.as_ref().is_some_and(|c| c.failed.is_some())
+    }
+
     /// Overwrite `t`'s values in place (`DramTensor::write`): a trace's input
     /// between replays. Queued behind what is queued, which may read it
     /// (`Session::dma_upload`); through the BAR, it waits for that instead.
@@ -8126,7 +8132,10 @@ impl<T: Transport> Session<T> {
         self.keep_twin(&out, twin)?;
         let out = out?;
         self.last_runs = Some((out.placement.clone(), tiles_of(&out), units));
+        let reduces = crate::sfpu::chain::get(kind).is_some_and(|ch| ch.reduces().is_some());
         out.set_pad(match tensor::eltwise_rows(kind, a.rows) {
+            // A row sum's result is its row 0; the links after it compute the others too.
+            _ if reduces => tensor::Pad::Undefined,
             // Rows past `a`'s are left as `Dst` held them.
             32 => op.produces(&[Some(a), b, c].into_iter().flatten().collect::<Vec<_>>()),
             _ => tensor::Pad::Undefined,

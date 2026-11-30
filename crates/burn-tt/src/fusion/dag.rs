@@ -1,0 +1,604 @@
+//! A fuser for graphs of element-wise ops (roadmap G2.1, G2.2): the ops of a burn-fusion block
+//! that each have an SFPU kind, over operands of one shape, as one op where that removes ops.
+//!
+//! burn-fusion does the finding: a block is the graph-connected ops, reordered past unrelated
+//! ones, and the fuser whose match scores highest runs it. This fuser follows the block while
+//! each op is an element-wise op on F32 tensors of the block's shape and records the graph
+//! ([`tt_kernels::sfpu::chain::Graph`]): one link an op, Burn's default `sigmoid` (and `silu`,
+//! `silu(x) * y`) one link as [`super::chain`]'s pattern recognises it, an F32 cast to F32 none.
+//! Every result read after the block (not read for the last time inside it, nor dropped) is an
+//! output.
+//!
+//! At execution ([`execute`]) the graph is cut into runs ([`tt_kernels::sfpu::chain::plan`]:
+//! at most three operands, a result read outside ends a run, a run's program fits its slot at the
+//! rows it runs), each run one op: its link's own kind for a run of one, a chain kind for more.
+//! Only on plain F32 storage in `ElementwiseMode::Sfpu`, where the separate ops are SFPU ops on
+//! F32 and a chain is bit for bit them; elsewhere the block's ops run as themselves.
+//!
+//! The SFPU only where it pays: the fuser is ready only when its estimate removes an op, and on a
+//! tie it scores below the fixed patterns ([`super::chain`]), whose native ops then run.
+//!
+//! Past one shape (G2.2; `TT_CHAIN_REACH=0` keeps G2.1's graphs):
+//!
+//! - **A row sum**: `sum_dim` over the second-to-last dimension of a tensor whose earlier
+//!   dimensions are 1 (the rows of one tile row at a decode row) is a link
+//!   ([`sfpu_chain::SUM_ROWS`]), its rows read at execution; the links after it are on its row,
+//!   their operands rows too. A depthwise convolution's `(window taps).sum_dim(1)` and its tail.
+//! - **A column**: an addition, subtraction or product may read an operand that is a column of
+//!   the graph's tensors (`[.., 1]`), as a separate op broadcasts it.
+//!
+//! No lead: a fuser that stays open past a block's first op it cannot take changes which ops
+//! burn-fusion's other fusers see (G2.2, failed-approaches), so a graph behind a product (a
+//! message gate's second half) is still not found.
+//!
+//! The fuser reads shapes as burn-fusion's relative ones, where id 0 is a dimension of 1; the real
+//! shapes are checked at execution, where a run that does not hold runs its links as the separate
+//! ops.
+
+use burn_backend::DType;
+use burn_fusion::{FuserProperties, FuserStatus, OperationFuser};
+use burn_ir::{
+    BaseOperationIr, BinaryOpIr, CastOpIr, FloatOperationIr, NumericOperationIr, OperationIr,
+    ScalarOpIr, TensorIr, TensorStatus, UnaryOpIr,
+};
+use serde::{Deserialize, Serialize};
+use tt_kernels::kind;
+use tt_kernels::sfpu::chain::{self as sfpu_chain, Graph, Link, Src};
+use tt_kernels::sfpu::ops::kind_sfpu;
+
+use super::chain::{ChainFuser, ChainKind, Expect, ScalarRef, SILU_MUL};
+use super::TtOptimization;
+
+/// A link's scalar: none, or one the stream binds (negated for `sub_scalar`, which the backend
+/// runs as `ADD_SCALAR` of `-s`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum LinkScalar {
+    None,
+    Of(ScalarRef),
+    Negated(ScalarRef),
+    /// A row sum's: its operand's rows, read at execution.
+    Rows,
+}
+
+/// A link as the fuser saw it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DagLink {
+    pub kind: u32,
+    pub scalar: LinkScalar,
+    pub args: Vec<DagSrc>,
+    /// Its result as the stream names it (its real shape at execution).
+    pub out: TensorIr,
+}
+
+/// [`Src`] as the state holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DagSrc {
+    Input(usize),
+    Link(usize),
+}
+
+impl From<DagSrc> for Src {
+    fn from(s: DagSrc) -> Src {
+        match s {
+            DagSrc::Input(k) => Src::Input(k),
+            DagSrc::Link(k) => Src::Link(k),
+        }
+    }
+}
+
+/// A complete graph: what [`TtOptimization::Dag`] executes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DagMatch {
+    /// Each operand as last read inside the block.
+    pub inputs: Vec<TensorIr>,
+    pub links: Vec<DagLink>,
+    /// The tensors read after the block, and what each is.
+    pub outputs: Vec<(TensorIr, DagSrc)>,
+    /// Scalars a recognised `sigmoid` takes to be exact values.
+    pub exact: Vec<(ScalarRef, f64)>,
+    /// Positions of the `Drop`s, run after the outputs are registered.
+    pub drops: Vec<usize>,
+    pub num_ops: usize,
+}
+
+/// How a tensor meets the graph's (relative) shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Form {
+    Full,
+    /// `[.., 1]`: a column of the graph's matrix.
+    Col,
+    /// Every dimension but the last 1: a row sum's result, and its operands after it.
+    Row,
+}
+
+/// `t`'s form against `full`, relative shapes (id 0 a dimension of 1, burn-fusion's
+/// `OperationConverter`); `None` where it is none of them, or past one shape where G2.2 is off.
+fn form(full: &[usize], t: &[usize]) -> Option<Form> {
+    if t == full {
+        return Some(Form::Full);
+    }
+    if !super::chain_reach() || t.len() != full.len() || t.is_empty() {
+        return None;
+    }
+    let r = t.len() - 1;
+    if t[..r] == full[..r] && t[r] == 0 {
+        return Some(Form::Col);
+    }
+    if t[..r].iter().all(|&d| d == 0) && t[r] == full[r] {
+        return Some(Form::Row);
+    }
+    None
+}
+
+#[derive(Clone, Debug, Default)]
+struct State {
+    inputs: Vec<TensorIr>,
+    links: Vec<DagLink>,
+    /// Every tensor the graph made (a link's result or a cast's alias): what it is, as last
+    /// seen, and whether it died inside the block.
+    made: Vec<(TensorIr, DagSrc, bool)>,
+    exact: Vec<(ScalarRef, f64)>,
+    drops: Vec<usize>,
+    ops: usize,
+    /// The graph's shape (relative): its first link's result's, a row sum's operand's.
+    full: Option<Vec<usize>>,
+    /// A row sum is taken: the links after it are on its row.
+    summed: bool,
+}
+
+/// Fuser for element-wise graphs.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DagFuser {
+    state: State,
+    /// The last state that was a whole graph: every op taken.
+    best: Option<DagMatch>,
+    /// A `sigmoid` being recognised, the ops it has taken.
+    pattern: Option<(ChainFuser, Vec<OperationIr>)>,
+    /// The next op is not to begin a `sigmoid` (it is being taken again, one by one, after a
+    /// recognition that failed).
+    no_pattern: bool,
+    closed: bool,
+}
+
+impl State {
+    fn form_of(&self, t: &TensorIr) -> Option<Form> {
+        if t.dtype != DType::F32 {
+            return None;
+        }
+        form(self.full.as_deref()?, &t.shape.to_vec())
+    }
+
+    /// `t` as a link's operand: a tensor the graph made, an operand already read, or a new
+    /// operand, with its form. `None` where it is not an F32 tensor of a [`Form`].
+    fn read(&mut self, t: &TensorIr) -> Option<(DagSrc, Form)> {
+        let f = self.form_of(t)?;
+        if let Some(m) = self.made.iter_mut().find(|(m, ..)| m.id == t.id) {
+            m.0 = t.clone();
+            if t.status == TensorStatus::ReadWrite {
+                m.2 = true;
+            }
+            return Some((m.1, f));
+        }
+        if let Some(k) = self.inputs.iter().position(|i| i.id == t.id) {
+            self.inputs[k] = t.clone();
+            return Some((DagSrc::Input(k), f));
+        }
+        self.inputs.push(t.clone());
+        Some((DagSrc::Input(self.inputs.len() - 1), f))
+    }
+
+    /// `out` made as `src`, of form `f`.
+    fn make(&mut self, out: &TensorIr, src: DagSrc, f: Form) -> bool {
+        if self.form_of(out) != Some(f) {
+            return false;
+        }
+        self.made.push((out.clone(), src, false));
+        true
+    }
+
+    /// `kind` over `args` making `out`, if the forms hold: a row sum of a whole tensor whose
+    /// dimensions before the summed one are 1, once; after it, rows alone; otherwise whole
+    /// tensors, an addition, subtraction or product reading one column among them.
+    fn link(&mut self, kind: u32, scalar: LinkScalar, args: &[&TensorIr], out: &TensorIr) -> bool {
+        let sum = kind == sfpu_chain::SUM_ROWS;
+        if self.full.is_none() {
+            let of = if sum { args[0] } else { out };
+            self.full = Some(of.shape.to_vec());
+        }
+        let Some(out_form) = self.form_of(out) else {
+            return false;
+        };
+        let mut srcs = Vec::new();
+        let mut forms = Vec::new();
+        for a in args {
+            let Some((s, f)) = self.read(a) else {
+                return false;
+            };
+            srcs.push(s);
+            forms.push(f);
+        }
+        let full = self.full.as_deref().expect("set above");
+        let ok = if sum {
+            let r = full.len();
+            !self.summed
+                && r >= 2
+                && full[..r - 2].iter().all(|&d| d == 0)
+                && forms == [Form::Full]
+                && out_form == Form::Row
+        } else if out_form == Form::Row {
+            self.summed && forms.iter().all(|&f| f == Form::Row)
+        } else {
+            let cols = forms.iter().filter(|&&f| f == Form::Col).count();
+            out_form == Form::Full
+                && forms.iter().all(|&f| f != Form::Row)
+                && (cols == 0 || (cols == 1 && matches!(kind, kind::ADD | kind::SUB | kind::MUL)))
+        };
+        if !ok {
+            return false;
+        }
+        let j = self.links.len();
+        if !self.make(out, DagSrc::Link(j), out_form) {
+            return false;
+        }
+        self.links.push(DagLink {
+            kind,
+            scalar,
+            args: srcs,
+            out: out.clone(),
+        });
+        self.summed |= sum;
+        true
+    }
+
+    /// Takes `operation` as a link (or a cast's alias, or a drop), or returns `false`: the
+    /// state is then stale.
+    fn take(&mut self, operation: &OperationIr) -> bool {
+        let scalar = |s: &burn_ir::ScalarIr| match s {
+            burn_ir::ScalarIr::UInt(id) => Some(ScalarRef::Id(*id)),
+            burn_ir::ScalarIr::Float(v) => Some(ScalarRef::Value(*v)),
+            _ => None,
+        };
+        let ok = match operation {
+            OperationIr::Drop(t) => {
+                if let Some(m) = self.made.iter_mut().find(|(m, ..)| m.id == t.id) {
+                    m.2 = true;
+                } else if !self.inputs.iter().any(|i| i.id == t.id) {
+                    return false;
+                }
+                self.drops.push(self.ops);
+                true
+            }
+            OperationIr::BaseFloat(BaseOperationIr::Cast(CastOpIr { input, out }))
+                if input.dtype == DType::F32 && out.dtype == DType::F32 =>
+            {
+                if self.full.is_none() {
+                    self.full = Some(input.shape.to_vec());
+                }
+                match self.read(input) {
+                    Some((src, f)) => self.make(out, src, f),
+                    None => false,
+                }
+            }
+            OperationIr::NumericFloat(_, n) => match n {
+                NumericOperationIr::Add(BinaryOpIr { lhs, rhs, out }) => {
+                    self.link(kind::ADD, LinkScalar::None, &[lhs, rhs], out)
+                }
+                NumericOperationIr::Sub(BinaryOpIr { lhs, rhs, out }) => {
+                    self.link(kind::SUB, LinkScalar::None, &[lhs, rhs], out)
+                }
+                NumericOperationIr::Mul(BinaryOpIr { lhs, rhs, out }) => {
+                    self.link(kind::MUL, LinkScalar::None, &[lhs, rhs], out)
+                }
+                NumericOperationIr::AddScalar(ScalarOpIr { lhs, rhs, out }) => match scalar(rhs) {
+                    Some(s) => self.link(kind::ADD_SCALAR, LinkScalar::Of(s), &[lhs], out),
+                    None => false,
+                },
+                NumericOperationIr::SubScalar(ScalarOpIr { lhs, rhs, out }) => match scalar(rhs) {
+                    Some(s) => self.link(kind::ADD_SCALAR, LinkScalar::Negated(s), &[lhs], out),
+                    None => false,
+                },
+                NumericOperationIr::MulScalar(ScalarOpIr { lhs, rhs, out }) => match scalar(rhs) {
+                    Some(s) => self.link(kind::MUL_SCALAR, LinkScalar::Of(s), &[lhs], out),
+                    None => false,
+                },
+                NumericOperationIr::DivScalar(ScalarOpIr { lhs, rhs, out }) => match scalar(rhs) {
+                    Some(s) => self.link(kind_sfpu::DIV_SCALAR, LinkScalar::Of(s), &[lhs], out),
+                    None => false,
+                },
+                NumericOperationIr::SumDim(burn_ir::ReduceDimOpIr {
+                    input, out, axis, ..
+                }) if super::chain_reach()
+                    && input.shape.num_dims() >= 2
+                    && *axis == input.shape.num_dims() - 2 =>
+                {
+                    self.link(sfpu_chain::SUM_ROWS, LinkScalar::Rows, &[input], out)
+                }
+                _ => false,
+            },
+            OperationIr::Float(_, f) => {
+                let unary = |k: u32, UnaryOpIr { input, out }: &UnaryOpIr, s: &mut State| {
+                    s.link(k, LinkScalar::None, &[input], out)
+                };
+                match f {
+                    FloatOperationIr::Exp(u) => unary(kind_sfpu::EXP, u, self),
+                    FloatOperationIr::Log(u) => unary(kind_sfpu::LOG, u, self),
+                    FloatOperationIr::Sqrt(u) => unary(kind_sfpu::SQRT, u, self),
+                    FloatOperationIr::Recip(u) => unary(kind_sfpu::RECIP, u, self),
+                    FloatOperationIr::Tanh(u) => unary(kind_sfpu::TANH, u, self),
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if ok {
+            self.ops += 1;
+        }
+        ok
+    }
+
+    /// A recognised `sigmoid` (`silu`, `silu(x) * y`) over `ops` operations as one link.
+    fn take_pattern(&mut self, m: &super::chain::ChainMatch) -> bool {
+        let kind = match m.kind {
+            ChainKind::Sigmoid => kind_sfpu::SIGMOID,
+            ChainKind::Silu => kind_sfpu::SILU,
+            ChainKind::SiluMul => kind_sfpu::SILU_MUL,
+            _ => return false,
+        };
+        if m.lead != 0 || !m.kept.is_empty() || m.inputs.iter().any(|t| t.dtype != DType::F32) {
+            return false;
+        }
+        for (s, e) in &m.scalars {
+            match e {
+                Expect::Exact(v) => self.exact.push((*s, *v)),
+                Expect::Bind => return false,
+            }
+        }
+        let args: Vec<&TensorIr> = m.inputs.iter().collect();
+        let base = self.ops;
+        if !self.link(kind, LinkScalar::None, &args, &m.out) {
+            return false;
+        }
+        self.drops.extend(m.drops.iter().map(|d| base + d));
+        self.ops = base + m.num_ops;
+        true
+    }
+
+    /// The graph as it stands, if it is one: at least one link, every made tensor alive after
+    /// the block an output.
+    fn complete(&self) -> Option<DagMatch> {
+        if self.links.is_empty() {
+            return None;
+        }
+        let outputs = self
+            .made
+            .iter()
+            .filter(|(.., dead)| !dead)
+            .map(|(t, src, _)| (t.clone(), *src))
+            .collect::<Vec<_>>();
+        if outputs.is_empty() {
+            return None;
+        }
+        Some(DagMatch {
+            inputs: self.inputs.clone(),
+            links: self.links.clone(),
+            outputs,
+            exact: self.exact.clone(),
+            drops: self.drops.clone(),
+            num_ops: self.ops,
+        })
+    }
+}
+
+impl DagMatch {
+    /// The graph for [`sfpu_chain::plan`], scalars bound (`None` where one is missing or a
+    /// recognised `sigmoid`'s is not the value it must be), a row sum's rows `rows(link)`.
+    pub fn graph(
+        &self,
+        lookup: impl Fn(u64) -> Option<burn_ir::ScalarIr>,
+        rows: impl Fn(usize) -> Option<f32>,
+    ) -> Option<Graph> {
+        let value = |s: ScalarRef| -> Option<f64> {
+            match s {
+                ScalarRef::Value(v) => Some(v),
+                ScalarRef::Id(id) => match lookup(id)? {
+                    burn_ir::ScalarIr::Float(v) => Some(v),
+                    _ => None,
+                },
+            }
+        };
+        for &(s, want) in &self.exact {
+            if value(s)?.to_bits() != want.to_bits() {
+                return None;
+            }
+        }
+        let mut links = Vec::new();
+        for (j, l) in self.links.iter().enumerate() {
+            // The scalar converted as the backend's ops convert it (`to_f64() as f32`), negated
+            // for `sub_scalar` after.
+            let s = match l.scalar {
+                LinkScalar::None => 0.0,
+                LinkScalar::Of(s) => value(s)? as f32,
+                LinkScalar::Negated(s) => -(value(s)? as f32),
+                LinkScalar::Rows => rows(j)?,
+            };
+            links.push(Link::new(
+                l.kind,
+                [s, 0.0],
+                l.args.iter().map(|&a| a.into()).collect(),
+            ));
+        }
+        let outputs = self
+            .outputs
+            .iter()
+            .filter_map(|(_, s)| match s {
+                DagSrc::Link(k) => Some(*k),
+                DagSrc::Input(_) => None,
+            })
+            .collect();
+        Some(Graph {
+            inputs: self.inputs.len(),
+            links,
+            outputs,
+        })
+    }
+
+    /// The ops the graph runs as, estimated with every chain fitting its slot.
+    fn estimated_ops(&self) -> usize {
+        let graph = Graph {
+            inputs: self.inputs.len(),
+            links: self
+                .links
+                .iter()
+                .map(|l| {
+                    Link::new(
+                        l.kind,
+                        [1.0, 0.0],
+                        l.args.iter().map(|&a| a.into()).collect(),
+                    )
+                })
+                .collect(),
+            outputs: self
+                .outputs
+                .iter()
+                .filter_map(|(_, s)| match s {
+                    DagSrc::Link(k) => Some(*k),
+                    _ => None,
+                })
+                .collect(),
+        };
+        sfpu_chain::plan_with(&graph, |c| sfpu_chain::Chain::code(&c).map(|_| 0)).len()
+    }
+}
+
+impl DagFuser {
+    fn record(&mut self) {
+        self.best = self.state.complete();
+    }
+
+    /// The best graph, if it removes an op: its score.
+    fn paying(&self) -> Option<u64> {
+        let m = self.best.as_ref()?;
+        let runs = m.estimated_ops();
+        if runs >= m.links.len() {
+            return None;
+        }
+        // Past G2.1 it scores 10 an op it removes plus 5: it still loses a tie with a fixed
+        // pattern and wins where it removes more (a `sigmoid` and the product after it).
+        let removed = m.num_ops.saturating_sub(runs) * 10;
+        Some(if super::chain_reach() {
+            removed + 5
+        } else {
+            removed.saturating_sub(5)
+        } as u64)
+    }
+
+    /// Begins recognising a `sigmoid` at a cast to F32 of an F32 tensor.
+    fn begins_pattern(operation: &OperationIr) -> bool {
+        matches!(
+            operation,
+            OperationIr::BaseFloat(BaseOperationIr::Cast(CastOpIr { input, out }))
+                if input.dtype == DType::F32 && out.dtype == DType::F32
+        )
+    }
+
+    /// The `sigmoid` being recognised has closed: its match as one link, then any operations it
+    /// took past the match one by one; with no match, all of them one by one.
+    fn end_pattern(&mut self) {
+        let Some((fuser, ops)) = self.pattern.take() else {
+            return;
+        };
+        let taken = match fuser.best() {
+            Some(m) if self.state.clone().take_pattern(m) => {
+                let ok = self.state.take_pattern(m);
+                debug_assert!(ok);
+                self.record();
+                m.num_ops
+            }
+            _ => {
+                self.no_pattern = true;
+                0
+            }
+        };
+        for op in &ops[taken..] {
+            self.fuse(op);
+        }
+    }
+}
+
+impl OperationFuser<TtOptimization> for DagFuser {
+    fn fuse(&mut self, operation: &OperationIr) {
+        if self.closed {
+            return;
+        }
+        if let Some((fuser, ops)) = &mut self.pattern {
+            fuser.fuse(operation);
+            ops.push(operation.clone());
+            if fuser.status() == FuserStatus::Closed {
+                self.end_pattern();
+            } else if let Some(m) = fuser.best() {
+                // The match so far as the graph's, should the block end here (the operations it
+                // took past the match are then not this fuser's).
+                let mut state = self.state.clone();
+                if state.take_pattern(m) {
+                    self.best = state.complete();
+                }
+            }
+            return;
+        }
+        if !std::mem::take(&mut self.no_pattern) && Self::begins_pattern(operation) {
+            let mut fuser = ChainFuser::new(&SILU_MUL);
+            fuser.fuse(operation);
+            self.pattern = Some((fuser, vec![operation.clone()]));
+            return;
+        }
+        if self.state.take(operation) {
+            self.record();
+        } else {
+            self.closed = true;
+        }
+    }
+
+    fn finish(&mut self) -> TtOptimization {
+        TtOptimization::Dag(
+            self.best
+                .take()
+                .expect("finish called on a fuser with no graph"),
+        )
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn status(&self) -> FuserStatus {
+        // A `sigmoid` being recognised keeps the fuser open: the stream decides when it ends.
+        if self.closed {
+            FuserStatus::Closed
+        } else {
+            FuserStatus::Open
+        }
+    }
+
+    fn properties(&self) -> FuserProperties {
+        // Ready only where the graph runs as fewer ops than it has links; below a fixed pattern
+        // of as many operations (their score is ten an operation).
+        match self.paying() {
+            Some(score) => FuserProperties { score, ready: true },
+            None => FuserProperties {
+                score: 0,
+                ready: false,
+            },
+        }
+    }
+
+    fn len(&self) -> usize {
+        match &self.best {
+            Some(m) => m.num_ops,
+            None => self.state.ops,
+        }
+    }
+
+    fn clone_dyn(&self) -> Box<dyn OperationFuser<TtOptimization>> {
+        Box::new(self.clone())
+    }
+}

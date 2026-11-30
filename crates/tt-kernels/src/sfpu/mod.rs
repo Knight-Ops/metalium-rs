@@ -29,6 +29,7 @@
 //! against ttsim and both cards (`step26_sfpu_isa`).
 
 pub mod approx;
+pub mod chain;
 pub mod integer;
 pub mod interp;
 pub mod kernel;

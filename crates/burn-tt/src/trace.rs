@@ -377,7 +377,9 @@ impl TracedInference {
         // with it: the retry takes the whole graph again.
         let before = server::run(device, |_, ids| ids.first_failure());
         match Self::capture_pass(inputs, state, &mut *f, pass) {
-            Err(TtError::ProgramsScattered { detail }) => {
+            // Typed at the capture's end, or under a later op that read the failure.
+            Err(e) if matches!(e.root(), TtError::ProgramsScattered { .. }) => {
+                let detail = e.to_string();
                 eprintln!("burn-tt: {detail}; the program caches cleared, capturing again");
                 server::run(device, move |e, ids| {
                     ids.forget_failures_since(before);

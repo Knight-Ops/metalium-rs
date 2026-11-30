@@ -22,6 +22,41 @@ fn arc_error(what: String) -> TransportError {
     TransportError::Io(std::io::Error::other(format!("ARC message: {what}")))
 }
 
+/// One AICLK/VCORE telemetry sample.
+type Sample = (Option<u32>, Option<u32>);
+
+/// The state of a power transition waiting to settle: the pre-message sample
+/// and the samples seen so far.
+struct Settling {
+    before: Sample,
+    /// The last sample and how many consecutive samples have equalled it.
+    last: Option<Sample>,
+    streak: u8,
+}
+
+impl Settling {
+    fn new(before: Sample) -> Self {
+        Self {
+            before,
+            last: None,
+            streak: 0,
+        }
+    }
+
+    /// Add a sample. True once three consecutive samples agree, after the
+    /// value changed from `before` (or 200 ms passed for a chip already there).
+    fn observe(&mut self, now: Sample, elapsed: Duration) -> bool {
+        self.streak = if self.last == Some(now) {
+            self.streak.saturating_add(1)
+        } else {
+            1
+        };
+        self.last = Some(now);
+        let changed = now != self.before || elapsed >= Duration::from_millis(200);
+        changed && self.streak >= 3
+    }
+}
+
 impl<T: Transport> Device<T> {
     /// Send `code` with up to seven `args` to the ARC's application queue and
     /// wait for its answer. Returns the response's upper half-word (UMD's "exit
@@ -143,7 +178,7 @@ impl<T: Transport> Device<T> {
             return Ok(None);
         }
         let table = crate::telemetry::TelemetryTable::read(self, window)?;
-        let sample = |dev: &mut Self| -> Result<(Option<u32>, Option<u32>)> {
+        let sample = |dev: &mut Self| -> Result<Sample> {
             Ok((
                 table.read_tag(dev, window, arc::tag::AICLK)?,
                 table.read_tag(dev, window, arc::tag::VCORE)?,
@@ -160,14 +195,10 @@ impl<T: Transport> Device<T> {
         // Settled means: changed from before (or 200 ms passed, for a chip that
         // was already there), then three consecutive samples 5 ms apart agree.
         let start = Instant::now();
-        let mut recent = Vec::new();
+        let mut settling = Settling::new(before);
         loop {
             let now = sample(self)?;
-            recent.push(now);
-            let changed = now != before || start.elapsed() >= Duration::from_millis(200);
-            let n = recent.len();
-            if changed && n >= 3 && recent[n - 1] == recent[n - 2] && recent[n - 2] == recent[n - 3]
-            {
+            if settling.observe(now, start.elapsed()) {
                 return Ok(now.0);
             }
             if start.elapsed() >= Duration::from_secs(2) {

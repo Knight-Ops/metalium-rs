@@ -846,6 +846,35 @@ pub struct Pruned {
 /// the lists read ahead follow. Nothing changes unless every check holds: each arrival's target is
 /// its op's, each wait's names an op's, no wait waits for a run its unit has still to arrive at,
 /// and every unit's count ends at the number of runs.
+/// A kept barrier in a rewritten unit stream: an arrival, or a wait standing
+/// for the runs up to its target. `at` is the record's index in `out`.
+enum Mark {
+    Arrival { at: usize, run: usize },
+    Wait { at: usize, run: usize },
+}
+
+impl Mark {
+    fn arrival(at: usize, run: usize) -> Self {
+        Self::Arrival { at, run }
+    }
+
+    fn wait(at: usize, run: usize) -> Self {
+        Self::Wait { at, run }
+    }
+
+    fn at(&self) -> usize {
+        match self {
+            Self::Arrival { at, .. } | Self::Wait { at, .. } => *at,
+        }
+    }
+
+    fn run(&self) -> usize {
+        match self {
+            Self::Arrival { run, .. } | Self::Wait { run, .. } => *run,
+        }
+    }
+}
+
 pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
     let n = c.ops.len();
     if n == 0 || keep.len() != n || !keep[n - 1] {
@@ -930,8 +959,8 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
         }
         let mut out = Vec::with_capacity(uc.stream.len());
         let mut map = Vec::with_capacity(uc.stream.len() + 1);
-        // (index in `out`, run waited for) of each wait kept so far, and of each arrival.
-        let mut marks: Vec<(usize, bool, usize)> = Vec::new();
+        // Each wait kept so far, and each arrival, with its index in `out`.
+        let mut marks: Vec<Mark> = Vec::new();
         let mut i = 0;
         while i < uc.stream.len() {
             let e = uc.stream[i];
@@ -950,7 +979,7 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
                     if last_in_run.get(&(u, run[k])) == Some(&k) {
                         let mut a = e;
                         a[1] = new_target[run[k]];
-                        marks.push((out.len(), true, run[k]));
+                        marks.push(Mark::arrival(out.len(), run[k]));
                         out.push(a);
                     } else {
                         removed += 1;
@@ -962,7 +991,7 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
                         Some(h) => {
                             let mut w = e;
                             w[1] = new_target[h];
-                            marks.push((out.len(), false, h));
+                            marks.push(Mark::wait(out.len(), h));
                             out.push(w);
                         }
                         None => removed += 1,
@@ -982,8 +1011,10 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
         // No wait for a run the unit arrives at later; counts: arrivals one, waits what they stand for.
         let mut accounted = 0u32;
         let mut drop = BTreeSet::new();
-        for (m, &(at, is_arrival, h)) in marks.iter().enumerate() {
-            if is_arrival {
+        for (m, mark) in marks.iter().enumerate() {
+            let at = mark.at();
+            let h = mark.run();
+            if matches!(mark, Mark::Arrival { .. }) {
                 if (h as u32) < accounted {
                     return Err(format!(
                         "unit {u}: arrives at run {h} after counting {accounted}"
@@ -996,7 +1027,11 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
                 }
                 accounted = h as u32 + 1;
             } else {
-                if let Some(&(_, _, later)) = marks[m + 1..].iter().find(|x| x.1) {
+                if let Some(later) = marks[m + 1..]
+                    .iter()
+                    .find(|x| matches!(x, Mark::Arrival { .. }))
+                    .map(Mark::run)
+                {
                     if h >= later {
                         return Err(format!(
                             "unit {u}: waits for run {h} before arriving at run {later}"

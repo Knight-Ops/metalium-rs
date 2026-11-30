@@ -283,7 +283,11 @@ fn near_misses_run_as_their_operations() {
             "no control fuses a sigmoid"
         );
 
-        // `up * silu(gate)`: the silu fuses, the product by `up` runs as itself.
+        // `up * silu(gate)` (not `silu_mul`'s order): one element-wise chain, `silu` then the
+        // product (roadmap G2.2: the graph removes more ops than the fixed `silu`, and outscores
+        // it); `TT_CHAIN_REACH=0` or `TT_CHAIN_FUSION=0`, the silu fused and the product as
+        // itself.
+        burn_tt::reset_fusion_counters();
         let swapped = |g: Tensor<Tt, 2>, u: Tensor<Tt, 2>| u * silu(g);
         assert_bits(
             "up * silu(gate)",
@@ -296,7 +300,10 @@ fn near_misses_run_as_their_operations() {
                     * silu(tensor::<TtBackend>(&x, DType::F32, &d)),
             ),
         );
-        assert_eq!(burn_tt::fused_count("tt_silu"), 1);
+        let reach = std::env::var("TT_CHAIN_REACH").map_or(true, |v| v != "0")
+            && std::env::var("TT_CHAIN_FUSION").map_or(true, |v| v != "0");
+        assert_eq!(burn_tt::fused_count("tt_silu"), usize::from(!reach));
+        assert_eq!(burn_tt::fused_count("tt_chain_ops"), usize::from(reach));
         assert_eq!(burn_tt::fused_count("tt_silu_mul"), 0);
     });
 }

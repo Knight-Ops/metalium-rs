@@ -1375,6 +1375,8 @@ fn probe_free_ops() -> String {
 /// How many ops [`probe_free_ops`] left out; called where the run's work ran (inside
 /// `with_device`'s fork, whose count the parent never sees).
 fn probe_free_ops_report(tag: &str) {
+    // Which fusions ran in the process (G2.1's A/B reads `tt_chain` from it).
+    eprintln!("fused: {:?}", burn_tt::fused_counts());
     if tag.contains(" free (timing only)") {
         println!(
             "PROBE FREE{tag}: {} ops left out",
@@ -2619,7 +2621,13 @@ fn inkling_traced_generation() {
         )
         .unwrap();
         burn_tt::set_capture_reuse(d, true).unwrap();
-        let name = format!("inkling-2-mini, BFP4 experts{free}");
+        // `TT_CHAIN_FUSION=0`: element-wise graphs not fused (G2.1's A/B in one build).
+        let chains = match std::env::var("TT_CHAIN_FUSION").as_deref() {
+            Ok("0") => ", chain fusion off",
+            _ => "",
+        };
+        let name = format!("inkling-2-mini, BFP4 experts{free}{chains}");
+        burn_tt::reset_fusion_counters();
         let t0 = Instant::now();
         let g =
             TracedGenerator::new(&model, &Shapes::new(64, &[8]).with_prefixes(&[]), &d).unwrap();
@@ -2629,9 +2637,15 @@ fn inkling_traced_generation() {
             "host",
             Stats::of(vec![t0.elapsed().as_secs_f64() * 1e3]),
         );
+        // What fused while the traces were built, and the tokens, which an A/B of bit-for-bit
+        // fusions must leave the same.
+        eprintln!("fused at build: {:?}", burn_tt::fused_counts());
         let mut steps = Vec::new();
-        for _ in 0..samples {
+        for i in 0..samples {
             let run = g.generate_tokens(CASES[0].prompt, 32).unwrap();
+            if i == 0 {
+                eprintln!("tokens: {:?}", run.tokens);
+            }
             steps.extend(run.times[1..].iter().map(|t| t.as_secs_f64() * 1e3));
         }
         report(

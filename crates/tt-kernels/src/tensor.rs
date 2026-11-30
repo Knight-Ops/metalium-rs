@@ -4793,6 +4793,10 @@ pub fn broadcast_of(
         }
     };
     let shape = |t: &DramTensor| (t.rows, t.cols);
+    if let Some(r) = crate::sfpu::chain::get(op.kind).and_then(|c| c.reduces()) {
+        reduction_rows(&r, &[Some(a), b].into_iter().flatten().collect::<Vec<_>>())?;
+        return Ok((op.kind, Broadcast::None));
+    }
     match (binary, b) {
         (false, _) => Ok((op.kind, Broadcast::None)),
         (true, None) => Err(TensorError::Shape("a binary op needs two operands".into())),
@@ -4822,6 +4826,23 @@ pub fn broadcast_of(
             a.rows, a.cols, b.rows, b.cols
         ))),
     }
+}
+
+/// Checks the operands of a chain with a row sum (`sfpu::chain::Chain::reduces`), in order: as
+/// wide as each other, those read before the sum `r.rows` rows, those read after it one row. Its
+/// result is then one row (`[1, cols]`), the tile row's.
+pub fn reduction_rows(r: &crate::sfpu::chain::Reduction, operands: &[&DramTensor]) -> Result<()> {
+    let cols = operands[0].cols;
+    for (k, t) in operands.iter().enumerate() {
+        let want = if r.before[k] { r.rows as usize } else { 1 };
+        if t.cols != cols || t.rows != want {
+            return Err(TensorError::Shape(format!(
+                "a row sum over {} rows: operand {k} is [{}, {}], not [{want}, {cols}]",
+                r.rows, t.rows, t.cols
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// How many times `b`'s rows repeat down `a`'s, if `b` is a [`Broadcast::Block`] of `a`: as
