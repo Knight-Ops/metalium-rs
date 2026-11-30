@@ -2729,10 +2729,9 @@ impl<B: Backend> Inkling<B> {
     }
 
     /// One fixed-shape pass: the embedded `x` (`[1, t, hidden]`) at `own` positions (`[t]`), its
-    /// keys and values written by `write`, the convolution states carried as `carry` says (a padded
-    /// chunk's) and zeroed where `fresh` (a prompt's first chunk). The logits of row `last` (or the
-    /// step's one), and the new state.
-    #[allow(clippy::too_many_arguments)]
+    /// keys and values written by `write`. A prompt chunk carries the convolution inputs from
+    /// `carry`, zeroes them at `fresh`, and reads its logits from row `last`; a decode step does
+    /// none of that. The new state is returned beside the logits.
     fn fixed(
         &self,
         x: Tensor<B, 3>,
@@ -2740,14 +2739,12 @@ impl<B: Backend> Inkling<B> {
         write: &FixedWrite<B>,
         len: usize,
         cache: &InklingCache<B>,
-        carry: Option<Tensor<B, 1, Int>>,
-        fresh: Option<Tensor<B, 1, Int>>,
-        last: Option<Tensor<B, 1, Int>>,
+        at: FixedAt<B>,
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
         let cfg = &self.config;
         let [_, t, hidden] = x.dims();
         let below_floor = cache.max_len <= cfg.log_floor;
-        let at = RelativeIndex::new(cfg, own, len, below_floor);
+        let rel = RelativeIndex::new(cfg, own, len, below_floor);
         let kv = cache.kv.state();
         let mut convs: Vec<Convs<B>> = cache
             .convs
@@ -2755,13 +2752,13 @@ impl<B: Backend> Inkling<B> {
             .map(|c| {
                 let flat = |s: &Tensor<B, 4>| {
                     let [_, _, p, w] = s.dims();
-                    let s = match &fresh {
+                    let s = match &at {
                         // A prompt's first chunk starts from zeros, whatever the state held.
-                        Some(start) => {
-                            let zero = start.clone().equal_elem(0).reshape([1, 1, 1, 1]);
+                        FixedAt::Chunk { fresh, .. } => {
+                            let zero = fresh.clone().equal_elem(0).reshape([1, 1, 1, 1]);
                             s.clone().mask_fill(zero.expand([1, 1, p, w]), 0.0)
                         }
-                        None => s.clone(),
+                        FixedAt::Step => s.clone(),
                     };
                     s.reshape([1, p, w])
                 };
@@ -2786,13 +2783,17 @@ impl<B: Backend> Inkling<B> {
                 .iter_mut()
                 .map(|s| Box::new(SlotRef(s)) as Box<dyn KvSlot<B> + '_>)
                 .collect();
-            self.decode(x, &mut boxed, &mut convs, carry.as_ref(), &at)
+            let carry = match &at {
+                FixedAt::Chunk { carry, .. } => Some(carry),
+                FixedAt::Step => None,
+            };
+            self.decode(x, &mut boxed, &mut convs, carry, &rel)
         };
-        let row = match last {
-            None => out.reshape([1, hidden]),
-            Some(last) => out
+        let row = match &at {
+            FixedAt::Step => out.reshape([1, hidden]),
+            FixedAt::Chunk { last, .. } => out
                 .reshape([t, hidden])
-                .select(0, last)
+                .select(0, last.clone())
                 .reshape([1, hidden]),
         };
         let mut state = Vec::with_capacity(2 * slots.len() + 4 * convs.len());
@@ -2808,6 +2809,21 @@ impl<B: Backend> Inkling<B> {
         }
         (self.head(row), state)
     }
+}
+
+/// Where a fixed-shape pass's tokens are. The three tensors a chunk needs used
+/// to be three `Option`s that were always all present or all absent.
+enum FixedAt<B: Backend> {
+    /// One token at its own position.
+    Step,
+    /// A chunk: carry the convolution inputs ending at the prompt's last token
+    /// (`carry`), zero the states at its first chunk (`fresh`), read logits from
+    /// row `last`.
+    Chunk {
+        carry: Tensor<B, 1, Int>,
+        fresh: Tensor<B, 1, Int>,
+        last: Tensor<B, 1, Int>,
+    },
 }
 
 /// A borrowed [`FixedSlot`].
@@ -2858,9 +2874,11 @@ impl<B: Backend> FixedShapeDecoder<B> for Inkling<B> {
             &write,
             len,
             cache,
-            Some(carry),
-            Some(start),
-            Some(last),
+            FixedAt::Chunk {
+                carry,
+                fresh: start,
+                last,
+            },
         )
     }
 
@@ -2873,7 +2891,7 @@ impl<B: Backend> FixedShapeDecoder<B> for Inkling<B> {
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
         let write = cache.kv.step_write_within(position.clone(), len);
         let x = self.embed(token);
-        self.fixed(x, position, &write, len, cache, None, None, None)
+        self.fixed(x, position, &write, len, cache, FixedAt::Step)
     }
 }
 
