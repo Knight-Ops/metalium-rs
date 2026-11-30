@@ -204,6 +204,13 @@ const PICK: &str = "the greedy pick's partials";
 
 /// `s` as a `&'static str`, each distinct string leaked once: the labels of what made a split
 /// result (a few dozen kinds in a model).
+/// Whether `kind` is an element-wise chain with a row sum (`tt_kernels::sfpu::chain::Chain::reduces`):
+/// its result is one row of its operands' columns, so it is not run on each card's columns by
+/// [`TpEngine::split_eltwise`].
+fn reduces(kind: u32) -> bool {
+    tt_kernels::sfpu::chain::get(kind).is_some_and(|c| c.reduces().is_some())
+}
+
 fn intern(s: String) -> &'static str {
     static NAMES: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
@@ -1357,14 +1364,20 @@ where
     /// An element-wise op on blocks of split results held alike (each card's columns at the same
     /// places in each block, the blocks of one shape): run on each card's columns into a new split
     /// result, no exchange (`silu(gate) * up` on a split `gate|up`). `None` where the operands
-    /// are not split alike: the op then runs whole (each gathers first).
+    /// are not split alike: the op then runs whole (each gathers first). Up to three operands: an
+    /// element-wise chain (`tt_kernels::sfpu::chain`, burn-fusion's graphs) is one op of them; a
+    /// chain with a row sum ([`reduces`]) is not column-local in its rows' shape and runs whole.
     fn split_eltwise(
         &mut self,
         op: tt_kernels::tensor::Eltwise,
         a: BlockArg,
         b: Option<BlockArg>,
+        c: Option<BlockArg>,
         bf16: bool,
     ) -> Result<Option<(BufferId, [usize; 2])>, TtError> {
+        if reduces(op.kind) || (b.is_none() && c.is_some()) {
+            return Ok(None);
+        }
         let pending = |id: BufferId| match self.placed.get(&id) {
             Some(Placed::Pending(p)) => Some(p.clone()),
             _ => None,
@@ -1372,13 +1385,13 @@ where
         let Some(pa) = pending(a.id) else {
             return Ok(None);
         };
-        let pb = match b {
-            Some(b) => match pending(b.id) {
-                Some(p) if b.dims == a.dims && b.at[0] == a.at[0] => Some((b, p)),
+        let mut others: Vec<(BlockArg, Pending)> = Vec::new();
+        for x in [b, c].into_iter().flatten() {
+            match pending(x.id) {
+                Some(p) if x.dims == a.dims && x.at[0] == a.at[0] => others.push((x, p)),
                 _ => return Ok(None),
-            },
-            None => None,
-        };
+            }
+        }
         // Each card's columns inside a block, relative to its first column; `None` unless every
         // one lies wholly inside it.
         let inside = |p: &Pending, x: BlockArg, c: usize| -> Option<Vec<(usize, usize)>> {
@@ -1400,10 +1413,11 @@ where
             let Some(ca) = inside(&pa, a, c) else {
                 return Ok(None);
             };
-            if let Some((b, pb)) = &pb {
-                if inside(pb, *b, c).as_ref() != Some(&ca) {
-                    return Ok(None);
-                }
+            if others
+                .iter()
+                .any(|(x, p)| inside(p, *x, c).as_ref() != Some(&ca))
+            {
+                return Ok(None);
             }
             cols[c] = ca;
         }
@@ -1412,10 +1426,10 @@ where
             return Ok(None);
         }
         let elem_of = |id: BufferId| self.bufs[0].operand(id).map(|t| t.elem);
-        let f32_in = elem_of(pa.ids[0])? == Elem::F32
-            && pb
-                .as_ref()
-                .map_or(Ok(true), |(_, p)| elem_of(p.ids[0]).map(|e| e == Elem::F32))?;
+        let mut f32_in = elem_of(pa.ids[0])? == Elem::F32;
+        for (_, p) in &others {
+            f32_in &= elem_of(p.ids[0])? == Elem::F32;
+        }
         let out = match (bf16, f32_in) {
             (true, _) => Elem::BF16,
             (false, true) => Elem::F32,
@@ -1427,10 +1441,10 @@ where
             use tt_kernels::tensor::BlockOperand;
             for c in 0..2 {
                 let ta = self.bufs[c].operand(pa.ids[c])?;
-                let tb = pb
-                    .as_ref()
+                let ts = others
+                    .iter()
                     .map(|(_, p)| self.bufs[c].operand(p.ids[c]))
-                    .transpose()?;
+                    .collect::<Result<Vec<_>, _>>()?;
                 for &(o, w) in &cols[c] {
                     let view = whole[c].cols_view(o, w).map_err(TtError::from)?;
                     fn block(
@@ -1446,10 +1460,10 @@ where
                         }
                     }
                     let block = |t, x| block(t, x, o, [rows, w]);
-                    let bo = tb.as_ref().zip(pb.as_ref()).map(|(t, (x, _))| block(t, *x));
+                    let operand = |k: usize| ts.get(k).map(|t| block(t, others[k].0));
                     self.mesh
                         .card(c)
-                        .eltwise_blocks_into(op, block(&ta, a), bo, None, &view)
+                        .eltwise_blocks_into(op, block(&ta, a), operand(0), operand(1), &view)
                         .map_err(TtError::from)?;
                 }
             }
@@ -1469,6 +1483,58 @@ where
             return Err(e);
         }
         Ok(Some((id, [rows, width])))
+    }
+
+    /// [`TpEngine::split_eltwise`] of whole buffers: each operand split (`Pending`), read whole
+    /// as a block. `None` where one is not, or they are not split alike.
+    fn split_whole(
+        &mut self,
+        op: tt_kernels::tensor::Eltwise,
+        a: BufferId,
+        b: Option<BufferId>,
+        c: Option<BufferId>,
+        bf16: bool,
+    ) -> Result<Option<(BufferId, [usize; 2])>, TtError> {
+        let whole = |id: BufferId| -> Result<Option<BlockArg>, TtError> {
+            match self.placed.get(&id) {
+                Some(Placed::Pending(p)) => {
+                    let t = self.bufs[0].operand(p.ids[0])?;
+                    Ok(Some(BlockArg {
+                        id,
+                        at: [0, 0],
+                        dims: [t.rows, t.cols],
+                    }))
+                }
+                _ => Ok(None),
+            }
+        };
+        let Some(ba) = whole(a)? else {
+            return Ok(None);
+        };
+        let mut rest = [None; 2];
+        for (k, x) in [b, c].into_iter().enumerate() {
+            if let Some(x) = x {
+                match whole(x)? {
+                    Some(bx) => rest[k] = Some(bx),
+                    None => return Ok(None),
+                }
+            }
+        }
+        self.split_eltwise(op, ba, rest[0], rest[1], bf16)
+    }
+
+    /// Refuses an element-wise chain with a row sum ([`reduces`]) over a [`Rows`] operand by
+    /// name: each card holds different rows of attention by head, so a sum down them is not
+    /// row-local ([`TpEngine::row_op`]).
+    fn rows_sum_refused(&self, kind: u32, ids: &[Option<BufferId>]) -> Result<(), TtError> {
+        let rows = |id: &BufferId| matches!(self.placed.get(id), Some(Placed::Rows(_)));
+        if reduces(kind) && ids.iter().flatten().any(rows) {
+            return Err(TtError::unsupported(
+                "tensor parallelism: an element-wise chain with a row sum over attention by \
+                 head's rows (each card holds different rows: the sum is not row-local)",
+            ));
+        }
+        Ok(())
     }
 
     /// The one part a card of a tensor placed by columns in one segment (a KV cache placed by
@@ -3112,6 +3178,10 @@ where
                 return Ok(r);
             }
         }
+        if let Some(r) = self.split_whole(op, a, b, c, false)? {
+            return Ok(r);
+        }
+        self.rows_sum_refused(op.kind, &[Some(a), b, c])?;
         self.row_op("eltwise", |bf, s, m| {
             bf.eltwise_op(s, op, m.id(a)?, m.opt(b)?, m.opt(c)?)
         })
@@ -3130,11 +3200,10 @@ where
         }
         // F32 operands split alike stay split (the reference route's `silu * up`, `down`'s `K`
         // halves in the Megatron layout), as `eltwise_blocks_as`'s do.
-        if c.is_none() {
-            if let Some(r) = self.split_eltwise(op, a, b, false)? {
-                return Ok(r);
-            }
+        if let Some(r) = self.split_eltwise(op, a, b, c, false)? {
+            return Ok(r);
         }
+        self.rows_sum_refused(op.kind, &[Some(a.id), b.map(|x| x.id), c.map(|x| x.id)])?;
         let whole_rows = self.rows_whole(&[Some(a), b, c]);
         let run = |bf: &mut DramBuffers, s: &mut Session<T>, m: &Map<'_>| {
             bf.eltwise_blocks(s, op, m.blk(a)?, m.oblk(b)?, m.oblk(c)?)
@@ -3157,27 +3226,10 @@ where
                 return Ok(r);
             }
         }
-        if c.is_none() {
-            let whole = |id: BufferId| -> Result<Option<BlockArg>, TtError> {
-                match self.placed.get(&id) {
-                    Some(Placed::Pending(p)) => {
-                        let t = self.bufs[0].operand(p.ids[0])?;
-                        Ok(Some(BlockArg {
-                            id,
-                            at: [0, 0],
-                            dims: [t.rows, t.cols],
-                        }))
-                    }
-                    _ => Ok(None),
-                }
-            };
-            let (ba, bb) = (whole(a)?, b.map(whole).transpose()?);
-            if let (Some(ba), true) = (ba, b.is_none() || bb.flatten().is_some()) {
-                if let Some(r) = self.split_eltwise(op, ba, bb.flatten(), bf16)? {
-                    return Ok(r);
-                }
-            }
+        if let Some(r) = self.split_whole(op, a, b, c, bf16)? {
+            return Ok(r);
         }
+        self.rows_sum_refused(op.kind, &[Some(a), b, c])?;
         self.row_op("eltwise", |bf, s, m| {
             bf.eltwise_op_as(
                 s,
@@ -3202,11 +3254,10 @@ where
                 return Ok(r);
             }
         }
-        if c.is_none() {
-            if let Some(r) = self.split_eltwise(op, a, b, bf16)? {
-                return Ok(r);
-            }
+        if let Some(r) = self.split_eltwise(op, a, b, c, bf16)? {
+            return Ok(r);
         }
+        self.rows_sum_refused(op.kind, &[Some(a.id), b.map(|x| x.id), c.map(|x| x.id)])?;
         let whole_rows = self.rows_whole(&[Some(a), b, c]);
         let run = |bf: &mut DramBuffers, s: &mut Session<T>, m: &Map<'_>| {
             bf.eltwise_blocks_as(
@@ -3513,6 +3564,9 @@ where
         self.rep_op("scatter", |bf, s, m| {
             bf.scatter_rows(s, m.id(table)?, m.id(indices)?, m.id(values)?, column)
         })
+    }
+    fn capture_failed(&mut self) -> bool {
+        (0..2).any(|c| self.mesh.card(c).capture_failed())
     }
     fn scatter_rows_into(
         &mut self,

@@ -12,6 +12,8 @@
 //! * **burn-flex at model scale**: the prompt's next token is burn-flex's (F32) top-1 for the
 //!   split step and for one card's default, each with its teacher-forced top-1 agreement; the
 //!   two orders' logits reported (how many rows the same bits, the largest difference);
+//! * **its exchanges**: each decode step's trace holds two exchanges a layer, the dense partials
+//!   of `o` and `down`, none an element-wise op's gather (burn-fusion's chains on split tensors);
 //! * **negative controls**: card 1's half of the first dealt weight doubled
 //!   (`tp::probe_perturb_next_split`) and card 1's `K` half one tile column off
 //!   (`tp::probe_k_half_one_tile_off`) each change the logits; a gather withheld (card 1's
@@ -48,6 +50,15 @@ fn generation(config: TtConfig) -> Result<(Vec<Vec<f32>>, Vec<i32>), String> {
 
 /// [`generation`] with the model's first `layers` layers.
 fn generation_of(config: TtConfig, layers: usize) -> Result<(Vec<Vec<f32>>, Vec<i32>), String> {
+    metered_generation_of(config, layers, false).map(|(rows, tokens, _)| (rows, tokens))
+}
+
+/// One generation's logit rows, its tokens and, with `meter` (a tensor-parallel device), its
+/// traces' exchanges (`burn_tt::tp::probe_exchange_meter`).
+type Metered = (Vec<Vec<f32>>, Vec<i32>, Vec<burn_tt::tp::TraceMeter>);
+
+/// [`generation_of`], its traces' exchanges metered where `meter`.
+fn metered_generation_of(config: TtConfig, layers: usize, meter: bool) -> Result<Metered, String> {
     let d = TtDevice::new(0);
     let _guard = burn_tt::attach_with(d, config).map_err(|e| e.to_string())?;
     let (model, _) =
@@ -55,6 +66,9 @@ fn generation_of(config: TtConfig, layers: usize) -> Result<(Vec<Vec<f32>>, Vec<
     let model = model.for_inference(burn_tt::Numerics::Performance, Default::default());
     let shapes = Shapes::new(128, &[32]);
     let g = TracedGenerator::<_, B>::new(&model, &shapes, &d).map_err(|e| e.to_string())?;
+    if meter {
+        burn_tt::tp::probe_exchange_meter(d, true).map_err(|e| e.to_string())?;
+    }
     let mut rows = vec![g.prefill(&CHAT).map_err(|e| e.to_string())?];
     let mut tokens = Vec::new();
     for i in 0..STEPS {
@@ -62,7 +76,11 @@ fn generation_of(config: TtConfig, layers: usize) -> Result<(Vec<Vec<f32>>, Vec<
         tokens.push(t);
         rows.push(g.decode(t, CHAT.len() + i).map_err(|e| e.to_string())?);
     }
-    Ok((rows, tokens))
+    let meters = match meter {
+        true => burn_tt::tp::probe_exchange_meter(d, false).map_err(|e| e.to_string())?,
+        false => Vec::new(),
+    };
+    Ok((rows, tokens, meters))
 }
 
 fn one_card() -> TtConfig {
@@ -134,7 +152,57 @@ fn the_megatron_decode_is_the_one_card_oracles_bit_for_bit() {
         let (oracle, tokens) = generation(one_card()).unwrap();
         burn_tt::tp::set_row_parallel_halves(false);
         let (default, default_tokens) = generation(one_card()).unwrap();
-        let (two, split_tokens) = generation(two_cards()).unwrap();
+        burn_tt::reset_fusion_counters();
+        let layers = SMOLLM2_1_7B_INSTRUCT.layers;
+        let (two, split_tokens, meters) = metered_generation_of(two_cards(), layers, true).unwrap();
+        // burn-fusion's element-wise graphs (main's G2.1/G2.2) on split tensors: each decode
+        // step's trace still holds only the Megatron layout's two exchanges a layer, the dense
+        // partials of `o` and `down` (`step292`'s meter gate on ttsim), none an element-wise
+        // op's gather (and the greedy pick's, where the step captures it).
+        println!(
+            "MEASURE tp megatron decode: fused {:?}",
+            burn_tt::fused_counts()
+        );
+        let steps: Vec<_> = meters
+            .iter()
+            .filter(|m| m.trace.starts_with("Step("))
+            .collect();
+        assert!(!steps.is_empty(), "no decode step trace metered");
+        for step in steps {
+            let labels: Vec<&str> = step
+                .last
+                .exchanges
+                .iter()
+                .map(|e| e.label.as_str())
+                .collect();
+            let partials = labels
+                .iter()
+                .filter(|l| l.ends_with("dense partials, read by the halves' sum"))
+                .count();
+            // The greedy pick on the tied head's halves (item 11), where the step captures it.
+            let picks = labels
+                .iter()
+                .filter(|l| l.ends_with("read by the pick's choice"))
+                .count();
+            assert_eq!(
+                partials,
+                2 * layers,
+                "{}: two partials a layer: {labels:?}",
+                step.trace
+            );
+            assert!(
+                picks <= 1 && partials + picks == labels.len(),
+                "{}: an exchange neither a row-parallel product's partials nor the pick's: \
+                 {labels:?}",
+                step.trace
+            );
+            println!(
+                "MEASURE tp megatron decode: {} holds {} exchanges ({partials} partials, {picks} \
+                 pick)",
+                step.trace,
+                labels.len()
+            );
+        }
         assert_eq!(
             split_tokens, tokens,
             "the greedy tokens: Megatron against the oracle"

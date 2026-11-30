@@ -19,6 +19,12 @@
 //!   held back by a long product, card 1's next gather lands in the slots card 0's consumer has
 //!   yet to read, and the consumer's result is wrong.
 //!
+//! * element-wise chains (main's G2.1/G2.2 graphs, one op of an interned `sfpu::chain` kind, as
+//!   burn-fusion's `dag` fuser sends them through `Engine::eltwise_op`): over two or three
+//!   operands split alike they run on each card's columns with no exchange, one card's bit for
+//!   bit; a chain with a row sum gathers its operands first. **Negative control:** a split operand
+//!   beside a replicated one is gathered (the engine before the merge gathered every chain).
+//!
 //! * attention by head (T4 v2 part 2): a layer whose `qkv` is dealt by heads and whose KV cache
 //!   is placed by heads (`place_heads`, half its columns a card) runs RoPE, the cache's writes
 //!   and decode attention on each card's heads, eager and traced, multi-head, grouped-query and
@@ -338,6 +344,110 @@ fn silu_times_up_on_alike_splits_stays_split() {
             bits(&e.download(hr).unwrap())
         );
         for b in [x, gu_rep, gu, down_rep, down, y, yr, h, hr] {
+            e.free(b);
+        }
+    });
+}
+
+/// burn-fusion's element-wise graphs (`burn_tt::fusion::dag`) reach the engine as one op of an
+/// interned chain kind (`tt_kernels::sfpu::chain`) over whole buffers (`Engine::eltwise_op`).
+#[test]
+fn element_wise_chains_on_alike_splits_stay_split() {
+    use tt_kernels::kind;
+    use tt_kernels::sfpu::chain::{self, Chain, Link, Src};
+    use tt_kernels::sfpu::ops::kind_sfpu;
+    let (i, l) = (Src::Input, Src::Link);
+    let op = |inputs: usize, links: Vec<Link>| tt_kernels::tensor::Eltwise {
+        kind: chain::intern(Chain::new(inputs, links).unwrap()).unwrap(),
+        scalar: 0.0,
+        scalar2: 0.0,
+    };
+    let link = |kind, args| Link::new(kind, [0.0; 2], args);
+    // sigmoid(a * b); sigmoid(a * b + c); the column sums of a * b (a row sum: one row).
+    let two = op(
+        2,
+        vec![
+            link(kind::MUL, vec![i(0), i(1)]),
+            link(kind_sfpu::SIGMOID, vec![l(0)]),
+        ],
+    );
+    let three = op(
+        3,
+        vec![
+            link(kind::MUL, vec![i(0), i(1)]),
+            link(kind::ADD, vec![l(0), i(2)]),
+            link(kind_sfpu::SIGMOID, vec![l(1)]),
+        ],
+    );
+    let sum = op(
+        2,
+        vec![
+            link(kind::MUL, vec![i(0), i(1)]),
+            Link::new(chain::SUM_ROWS, [32.0, 0.0], vec![l(0)]),
+        ],
+    );
+    with_engine(12, 1024, |e| {
+        let (m, k, n) = (32usize, 256usize, 192usize);
+        let (rep, split) = weight(e, &fractions(1, k * 2 * n), k, &[n, n]);
+        let xs: Vec<BufferId> = (0..3)
+            .map(|s| e.upload(&fractions(10 + s, m * k), m, k).unwrap())
+            .collect();
+        let products = |e: &mut E<'_>, w: BufferId| -> Vec<BufferId> {
+            xs.iter()
+                .map(|&x| e.matmul_dram(x, false, w, false).unwrap().0)
+                .collect()
+        };
+        let ys_rep = products(e, rep);
+        let x0 = e.exchanges();
+        let ys = products(e, split);
+        assert_eq!(e.exchanges() - x0, 0, "the products held split");
+        let run = |e: &mut E<'_>, f, ys: &[BufferId], inputs: usize| {
+            let (b, c) = ((inputs > 1).then(|| ys[1]), (inputs > 2).then(|| ys[2]));
+            e.eltwise_op(f, ys[0], b, c).unwrap().0
+        };
+        for (name, f, inputs) in [("two operands", two, 2), ("three operands", three, 3)] {
+            let want = run(e, f, &ys_rep, inputs);
+            let x0 = e.exchanges();
+            let got = run(e, f, &ys, inputs);
+            assert_eq!(e.exchanges() - x0, 0, "{name}: held split");
+            assert_eq!(
+                bits(&e.download(got).unwrap()),
+                bits(&e.download(want).unwrap()),
+                "{name}: one card's bit for bit"
+            );
+            assert_eq!(e.exchanges() - x0, 1, "{name}: gathered when read");
+            e.free(got);
+            e.free(want);
+        }
+        // A row sum is not column-local in its rows' shape: its split operands are gathered.
+        let want = run(e, sum, &ys_rep[1..], 2);
+        let x0 = e.exchanges();
+        let got = run(e, sum, &ys[1..], 2);
+        let gathered = e.exchanges() - x0;
+        assert!(gathered > 0, "a row sum's operands gathered");
+        assert_eq!(
+            bits(&e.download(got).unwrap()),
+            bits(&e.download(want).unwrap()),
+            "a row sum: one card's bit for bit"
+        );
+        e.free(got);
+        e.free(want);
+        // Negative control: a split operand beside a replicated one is not split alike.
+        let want = run(e, two, &ys_rep, 2);
+        let x0 = e.exchanges();
+        let got = e.eltwise_op(two, ys[0], Some(ys_rep[1]), None).unwrap().0;
+        assert_eq!(
+            e.exchanges() - x0,
+            1,
+            "a split operand beside a replicated one is gathered"
+        );
+        assert_eq!(
+            bits(&e.download(got).unwrap()),
+            bits(&e.download(want).unwrap())
+        );
+        println!("MEASURE tp chains: split alike held split; a row sum gathered {gathered}");
+        let all = [rep, split, got, want].into_iter().chain(xs.clone());
+        for b in all.chain(ys).chain(ys_rep) {
             e.free(b);
         }
     });
