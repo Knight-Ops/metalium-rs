@@ -112,7 +112,32 @@ struct Field {
 /// A field under construction: its section, then `ADDR32`, `SHAMT` and `MASK` as
 /// each is encountered. The header emits them on consecutive lines, but nothing
 /// in the format guarantees that, so they are collected independently.
-type PartialField = (String, Option<u32>, Option<u32>, Option<String>);
+struct PartialField {
+    section: String,
+    addr32: Option<u32>,
+    shamt: Option<u32>,
+    mask: Option<String>,
+}
+
+impl PartialField {
+    fn new(section: String) -> Self {
+        Self {
+            section,
+            addr32: None,
+            shamt: None,
+            mask: None,
+        }
+    }
+
+    fn set(&mut self, kind: &str, value: &str) {
+        match kind {
+            "ADDR32" => self.addr32 = parse_int(value),
+            "SHAMT" => self.shamt = parse_int(value),
+            "MASK" => self.mask = Some(value.to_string()),
+            _ => unreachable!(),
+        }
+    }
+}
 
 fn parse_cfg_defines(source: &str) -> Result<CfgTable, String> {
     let mut section = String::new();
@@ -164,22 +189,23 @@ fn parse_cfg_defines(source: &str) -> Result<CfgTable, String> {
             }
             continue;
         }
-        let entry = parts
+        parts
             .entry(stem.to_string())
-            .or_insert_with(|| (section.clone(), None, None, None));
-        match kind {
-            "ADDR32" => entry.1 = parse_int(value),
-            "SHAMT" => entry.2 = parse_int(value),
-            "MASK" => entry.3 = Some(value.to_string()),
-            _ => unreachable!(),
-        }
+            .or_insert_with(|| PartialField::new(section.clone()))
+            .set(kind, value);
     }
 
     let cfg_state_size = cfg_state_size.ok_or("CFG_STATE_SIZE not found")?;
     let thd_state_size = thd_state_size.ok_or("THD_STATE_SIZE not found")?;
 
     let mut fields = Vec::new();
-    for (name, (section, addr32, shamt, mask)) in parts {
+    for (name, part) in parts {
+        let PartialField {
+            section,
+            addr32,
+            shamt,
+            mask,
+        } = part;
         let (Some(addr32), Some(shamt), Some(mask)) = (addr32, shamt, mask) else {
             return Err(format!(
                 "field `{name}` is missing one of ADDR32/SHAMT/MASK"
