@@ -62,6 +62,14 @@ pub fn eltwise_as(
     );
     let (a, b, c) = (&a, b.as_ref(), c.as_ref());
     let (kind, bcast) = tensor::broadcast_of(op, a, b)?;
+    // A chain with a row sum: its operands' rows checked (`tensor::reduction_rows`), its result
+    // the tile row's one row.
+    let reduction = crate::sfpu::chain::get(kind).and_then(|ch| ch.reduces());
+    if let Some(r) = &reduction {
+        let all: Vec<&DramTensor> = [Some(a), b, c].into_iter().flatten().collect();
+        tensor::reduction_rows(r, &all)?;
+    }
+    let out_rows = if reduction.is_some() { 1 } else { a.rows };
     let formats = tensor::eltwise_formats_as(
         kind,
         &[Some(a), b, c].into_iter().flatten().collect::<Vec<_>>(),
@@ -85,7 +93,7 @@ pub fn eltwise_as(
     // A ternary op's third operand: `A`'s shape, of the kind's type.
     let rc = match (operands, c) {
         (Operands::Ternary, Some(c)) => {
-            if (c.rows, c.cols) != (a.rows, a.cols) {
+            if reduction.is_none() && (c.rows, c.cols) != (a.rows, a.cols) {
                 return Err(TensorError::Shape(format!(
                     "a ternary op's third operand [{}, {}] for [{}, {}]",
                     c.rows, c.cols, a.rows, a.cols
@@ -195,7 +203,7 @@ pub fn eltwise_as(
         contract: NumericContract::Program,
         ahead: Vec::new(),
         share: None,
-        out: ([a.rows, a.cols], out_elem),
+        out: ([out_rows, a.cols], out_elem),
         reads,
         writes,
     }))

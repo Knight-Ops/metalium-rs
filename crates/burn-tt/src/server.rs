@@ -3676,6 +3676,30 @@ pub(crate) fn eltwise_op_as(
     )
 }
 
+/// [`eltwise_op_as`] of an element-wise chain (`tt_kernels::sfpu::chain`), without waiting:
+/// the result is `dims`, `a`'s matrix or its one row where the chain sums rows
+/// (`Chain::reduces`).
+pub(crate) fn chain_op(
+    device: TtDevice,
+    op: tt_kernels::tensor::Eltwise,
+    a: BufferId,
+    b: Option<BufferId>,
+    c: Option<BufferId>,
+    dims: [usize; 2],
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "eltwise",
+        device,
+        dims,
+        move || format!("element-wise chain {:#x}", op.kind),
+        move |engine, ids| {
+            let b = b.map(|b| ids.get(b)).transpose()?;
+            let c = c.map(|c| ids.get(c)).transpose()?;
+            engine.eltwise_op(op, ids.get(a)?, b, c)
+        },
+    )
+}
+
 /// A block of a resident buffer, as [`Engine::eltwise_blocks`] reads it: the
 /// `dims` elements whose top-left is `at` (a tile boundary; ragged only at
 /// the buffer's own edge).

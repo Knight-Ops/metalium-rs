@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [G2.2: a convolution's row sum and a column in a chain](#g22-a-convolutions-row-sum-and-a-column-in-a-chain-2026-11-30-card-0) | 2026-11-30 | `tt_kernels::sfpu::chain::SUM_ROWS` and column broadcasts: Inkling 2 Mini decode 80.79 -> 78.92 ms (−2.3%, under the 3% line, landed by the owner), Qwen3.5-4B −0.7%, the 1.7B unchanged; the fuser's lead killed (+9%) |
 | [G2.1: element-wise chains as single ops](#g21-element-wise-chains-as-single-ops-2026-11-29-card-0) | 2026-11-29 | `burn_tt::fusion::dag` + `tt_kernels::sfpu::chain`: Inkling 2 Mini decode 85.10 -> 80.78 ms (-5.1%), Qwen3.5-4B -0.3%, the 1.7B unchanged |
 | [G2.0: small-op families bounded by the free-op probe](#g20-small-op-families-bounded-by-the-free-op-probe-2026-11-29-card-0) | 2026-11-29 | `TT_PROBE_FREE_OPS` (generic free-op bound): 1.7B batch 1 adds -3.5 to -4.2%, +`silu_mul` -4.6%; batch 32 adds -2.2%, +`silu_mul` -6.4%; Qwen3.5-4B (residency off) element-wise -14.5%, `float_mul` -5.2%, adds / subs / `silu_mul` alone -3.2 / -2.6 / -2.9%; prefill `norm_tail` -7.8% (128 tokens), -5.3% (256); Inkling 2 Mini element-wise -22.1%, `float_tanh` -2.3%; the built add+norm +0.6% on reference (deleted); card 0 |
 | [W9: the card's go and the sync's read on silicon](#w9-the-cards-go-and-the-syncs-read-on-silicon-2026-11-29-card-0) | 2026-11-29 | the go: issue 100 -> 10 us at 120 units, but flat on one card's training step and +15% / +26% on the DP pair: killed. The sync's read: MNIST training 1.31-1.34 -> 1.14-1.15 ms (-13%), 784-128-10 -16%, DP MNIST 2.26 -> 1.74-1.80, the 1.7B batch-1 decode -3.2% |
@@ -497,6 +498,37 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## G2.2: a convolution's row sum and a column in a chain (2026-11-30, card 0)
+
+[G2.2](../plans/kernel-ceiling-and-l2-graph.md#g22-chains-reach-the-rest-a-row-sum-as-a-link-the-convolutions-broadcasts-a-lead):
+G2.1's chains past one shape. A depthwise convolution at a decode row, `(window taps).sum_dim(1)` then its tail, is
+one chain op (`tt_kernels::sfpu::chain::SUM_ROWS`, the separate sum's own program, as a link); a two-operand chain
+takes its second operand as a column (a softmax's `exp(x - max)`); the graph fuser outscores a fixed pattern where
+it removes more ops (`o sigmoid(g)`). Bit for bit the separate ops (`step285`, the unit gate `sfpu::chain`).
+`TT_CHAIN_REACH=0` gives G2.1's graphs (A arms).
+
+**Runs:** card 0, ABBA, host-timed decode-step medians, git `97d6877+dirty`, performance contract (Inkling with BFP4
+experts), warmups 2, samples 9, output validated.
+
+| workload | arm | runs | step (ms) | vs off |
+|---|---|---|--:|--:|
+| Inkling 2 Mini (`inkling_traced_generation`, `Tt`) | off | `1796057695` / `1796060036` | 80.768 / 80.811 | |
+| | G2.2 | `1796058165` / `1796059569` | 78.940 / 78.891 | **−1.87 (−2.3%)** |
+| Qwen3.5-4B (`qwen35_traced_generation`, 32-token prompt) | off | `1796064842` / `1796065748` | 32.870 / 32.850 | |
+| | G2.2 | `1796065144` / `1796065445` | 32.629 / 32.644 | −0.22 (−0.7%) |
+| 1.7B batch 1 (`traced_generation_stream_ceiling`, `TT_GEN_PROMPTS=32`, `Tt`) | off | `1796063142` / `1796064421` | 7.556 / 7.558 | |
+| | G2.2 | `1796063568` / `1796063996` | 7.557 / 7.559 | 0 (no graph found) |
+| Inkling, with the killed lead | off / lead | `1796056201` / `1796056689` | 80.761 / 88.013 | +7.25 (+9.0%) |
+
+Predicted before the code: Inkling −2.7 to −4.3 ms (the convolutions −1.4 to −2.0, the gates' second halves −0.6
+to −1.0, the router and the residual softmaxes −0.6 to −1.0, the output gate −0.1 to −0.3), Qwen −0.1 to −0.5, the
+1.7B unchanged; kill under 2.4 ms on Inkling. Two parts were not built: the gates' second halves needed a lead
+(killed, failed-approaches: the fuser open past a block's first op changes burn-fusion's search, and the model's L2
+clips and sigmoids ran as their ops), and the router's division is a staged kind at whole tiles. What was built
+predicted −2.0 to −2.9 ms; it measured −1.87 ms. The profile (`1796058687`, `Step(64)`, against G2.1's
+`1795998239`): a replay 87.76 -> 85.53 ms on the card; the convolutions' entries 5.59 -> 3.70 ms, the attention
+residuals' softmaxes 9.24 -> 8.70 ms. Under the 3% line; the owner landed it (bit for bit, no default slower).
 
 ## G2.1: element-wise chains as single ops (2026-11-29, card 0)
 

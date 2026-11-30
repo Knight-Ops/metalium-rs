@@ -2517,6 +2517,9 @@ pub enum Broadcast {
 
 /// The kinds that take a broadcast second operand.
 pub fn broadcasts(kind: u32) -> bool {
+    if let Some(b) = super::chain::broadcasts(kind) {
+        return b;
+    }
     if matches!(kind, 0x170..=0x17d | 0x18e..=0x18f) {
         return true;
     }
@@ -3246,6 +3249,8 @@ pub fn code_for(
     match bcast {
         Broadcast::None => code2(kind, scalars),
         _ if !broadcasts(kind) => None,
+        // A chain's links are same-shape programs: a column is copied out first, a row is not.
+        Broadcast::Row if super::chain::is_chain(kind) => None,
         Broadcast::Block => code2(kind, scalars),
         Broadcast::Col => {
             let (_, math) = code2(kind, scalars)?;

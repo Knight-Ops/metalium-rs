@@ -15,6 +15,15 @@
 //! [`ops::elems`], [`ops::operands`], [`ops::code_for`] and [`ops::row_limited_at`] answer for it,
 //! so the element-wise op's runs, memos and BF16 result rounding take it unchanged. At most
 //! [`MAX_INPUTS`] operands (the kernel's three); a longer graph is cut into chains by [`plan`].
+//!
+//! Two forms past one shape (roadmap G2.2):
+//!
+//! - **A row sum** ([`SUM_ROWS`], a link of chains alone): the column sums of a tile row's first
+//!   rows into its row 0, the separate sum over rows' own program. Links after it compute on the
+//!   sum's row ([`Chain::reduces`]): a depthwise convolution at a decode row, `(window taps)` summed
+//!   over the window's rows, then its tail, is one chain.
+//! - **A column broadcast** of a two-operand chain's second operand (`[rows, 1]`, as a separate
+//!   binary op takes one: [`ops::Broadcast::Col`], the kernel's `broadcast_col0` before the program).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -28,6 +37,11 @@ use crate::tensor::Elem;
 
 /// The first chain kind; [`CAPACITY`] ids from it.
 pub const FIRST: u32 = 0x1000_0000;
+/// A link of chains alone (never an op of its own): the column sums of its operand tile's first
+/// `rows` rows (its scalar, 1 to 32), added in order into row 0 from `+0.0`, its other rows zero.
+/// The program is the separate sum over rows' (`reduce::accumulate_in_order`, what
+/// `Session::sum_rows` runs on a tensor of one tile row), so the link is bit for bit that op.
+pub const SUM_ROWS: u32 = 0x0fff_0001;
 /// The most distinct chains a process interns (a chain's scalars are part of it).
 pub const CAPACITY: u32 = 4096;
 /// The most operands a chain reads: the element-wise kernel's three.
@@ -74,34 +88,51 @@ impl Link {
 /// program, no broadcast, no second element type), whose program reads its operands' rows and
 /// writes only `OUT_ROW` and `SPILL_ROW`'s (`links_leave_the_hold_rows_alone` checks each).
 pub fn linkable(kind: u32) -> bool {
-    matches!(
-        kind,
-        kind::ADD
-            | kind::SUB
-            | kind::MUL
-            | kind::MUL_SCALAR
-            | kind::ADD_SCALAR
-            | kind_sfpu::DIV_SCALAR
-            | kind_sfpu::RECIP
-            | kind_sfpu::EXP
-            | kind_sfpu::LOG
-            | kind_sfpu::SQRT
-            | kind_sfpu::TANH
-            | kind_sfpu::SIGMOID
-            | kind_sfpu::SILU
-            | kind_sfpu::SILU_MUL
-            | kind_sfpu::MUL_ADD
-    ) && !ops::is_staged(kind)
+    kind == SUM_ROWS
+        || matches!(
+            kind,
+            kind::ADD
+                | kind::SUB
+                | kind::MUL
+                | kind::MUL_SCALAR
+                | kind::ADD_SCALAR
+                | kind_sfpu::DIV_SCALAR
+                | kind_sfpu::RECIP
+                | kind_sfpu::EXP
+                | kind_sfpu::LOG
+                | kind_sfpu::SQRT
+                | kind_sfpu::TANH
+                | kind_sfpu::SIGMOID
+                | kind_sfpu::SILU
+                | kind_sfpu::SILU_MUL
+                | kind_sfpu::MUL_ADD
+        ) && !ops::is_staged(kind)
 }
 
 /// The operand count `kind`'s program reads.
 fn arity(kind: u32) -> Option<usize> {
+    if kind == SUM_ROWS {
+        return Some(1);
+    }
     match ops::operands(kind)? {
         Operands::Unary => Some(1),
         Operands::Binary => Some(2),
         Operands::Ternary => Some(3),
         _ => None,
     }
+}
+
+/// A link's program: its kind's own ([`ops::code_for`], under the caller's row limit), or a
+/// [`SUM_ROWS`]'s.
+fn link_code(l: &Link) -> Option<(Operands, Code)> {
+    if l.kind == SUM_ROWS {
+        let rows = l.scalars()[0] as u32;
+        return Some((
+            Operands::Unary,
+            Code::plain(super::reduce::accumulate_in_order(true, rows)),
+        ));
+    }
+    ops::code_for(l.kind, l.scalars(), Broadcast::None)
 }
 
 /// A checked list of links over `inputs` operands.
@@ -111,10 +142,21 @@ pub struct Chain {
     links: Vec<Link>,
 }
 
+/// Where a chain with a [`SUM_ROWS`] reads its operands: before the sum (`before`, the window's
+/// rows) or after it (`after`, the sum's row; an operand of one row).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reduction {
+    /// The rows summed: the rows of the operands read before.
+    pub rows: u32,
+    pub before: Vec<bool>,
+    pub after: Vec<bool>,
+}
+
 impl Chain {
     /// Refuses a chain of no links, over no or too many operands, with a kind that is not
     /// [`linkable`], a link given the wrong number of operands, an operand it does not have or a
-    /// later link's result, or an operand it never reads.
+    /// later link's result, or an operand it never reads. With a [`SUM_ROWS`] (at most one, of
+    /// 1 to 32 rows): no link after it reads a result from before it, nor an operand read before.
     pub fn new(inputs: usize, links: Vec<Link>) -> Result<Chain, String> {
         if links.is_empty() {
             return Err("a chain of no links".into());
@@ -145,7 +187,57 @@ impl Chain {
         if let Some(k) = read.iter().position(|r| !r) {
             return Err(format!("operand {k} is never read"));
         }
-        Ok(Chain { inputs, links })
+        let chain = Chain { inputs, links };
+        chain.phases()?;
+        Ok(chain)
+    }
+
+    /// The row sum's operands before and after it, `None` without one; `Err` where a link mixes
+    /// the two sides or a sum's rows are not 1 to 32.
+    fn phases(&self) -> Result<Option<Reduction>, String> {
+        let mut after_link = vec![false; self.links.len()];
+        let (mut before, mut after) = (vec![false; self.inputs], vec![false; self.inputs]);
+        let mut rows = None;
+        for (j, l) in self.links.iter().enumerate() {
+            let is_after = |a: &Src| matches!(*a, Src::Link(k) if after_link[k]);
+            let late = if l.kind == SUM_ROWS {
+                let r = l.scalars()[0];
+                if rows.is_some() || r.fract() != 0.0 || !(1.0..=32.0).contains(&r) {
+                    return Err(format!("link {j}: a second row sum, or one of {r} rows"));
+                }
+                if l.args.iter().any(is_after) {
+                    return Err(format!("link {j}: a row sum of a row sum"));
+                }
+                rows = Some(r as u32);
+                false
+            } else {
+                l.args.iter().any(is_after)
+            };
+            for a in &l.args {
+                match *a {
+                    Src::Input(k) if late => after[k] = true,
+                    Src::Input(k) => before[k] = true,
+                    Src::Link(k) if late && !after_link[k] => {
+                        return Err(format!("link {j} reads link {k} across the row sum"))
+                    }
+                    Src::Link(_) => {}
+                }
+            }
+            after_link[j] = late || l.kind == SUM_ROWS;
+        }
+        if let Some(k) = (0..self.inputs).find(|&k| before[k] && after[k]) {
+            return Err(format!("operand {k} read on both sides of the row sum"));
+        }
+        Ok(rows.map(|rows| Reduction {
+            rows,
+            before,
+            after,
+        }))
+    }
+
+    /// The row sum's operands, if the chain has one: its result is then a row.
+    pub fn reduces(&self) -> Option<Reduction> {
+        self.phases().ok().flatten()
     }
 
     pub fn inputs(&self) -> usize {
@@ -239,7 +331,7 @@ impl Chain {
                     save(&mut held, &mut code, OUT_ROW, j, &[])?;
                 }
             }
-            let (operands, link) = ops::code_for(l.kind, l.scalars(), Broadcast::None)?;
+            let (operands, link) = link_code(l)?;
             debug_assert_eq!(arity_of(operands), l.args.len());
             code = code.then(link);
             held.insert(OUT_ROW, Src::Link(j));
@@ -324,13 +416,13 @@ pub(crate) fn operands(kind: u32) -> Option<Operands> {
     })
 }
 
-/// [`ops::accuracy`] of a chain kind: approximate if any link is.
+/// [`ops::accuracy`] of a chain kind: approximate if any link is (a row sum is Flex's).
 pub(crate) fn accuracy(kind: u32) -> Option<Accuracy> {
     let c = get(kind)?;
     Some(
         if c.links
             .iter()
-            .any(|l| ops::accuracy(l.kind) == Accuracy::Approximate)
+            .any(|l| l.kind != SUM_ROWS && ops::accuracy(l.kind) == Accuracy::Approximate)
         {
             Accuracy::Approximate
         } else {
@@ -343,7 +435,18 @@ pub(crate) fn accuracy(kind: u32) -> Option<Accuracy> {
 /// it would as an op.
 pub(crate) fn row_limited_at(kind: u32, rows: u32) -> Option<bool> {
     let c = get(kind)?;
-    Some(c.links.iter().all(|l| ops::row_limited_at(l.kind, rows)))
+    Some(
+        c.links
+            .iter()
+            .all(|l| l.kind == SUM_ROWS || ops::row_limited_at(l.kind, rows)),
+    )
+}
+
+/// [`ops::broadcasts`] of a chain kind: a two-operand chain without a row sum takes its second
+/// operand as a column ([`Broadcast::Col`]) or a block of rows ([`Broadcast::Block`]).
+pub(crate) fn broadcasts(kind: u32) -> Option<bool> {
+    let c = get(kind)?;
+    Some(c.inputs == 2 && c.reduces().is_none())
 }
 
 /// [`ops::code_for`]'s program of a chain kind.
@@ -356,7 +459,28 @@ pub(crate) fn code(kind: u32) -> Option<(Operands, Code)> {
 /// programs fit their slots, with room for a BF16 result's rounding: what the element-wise op
 /// needs to run it ([`crate::tensor`]'s run sizing asserts a run's fixed program fits).
 pub fn fits(kind: u32, rows: u32) -> bool {
-    let Some((operands, math)) = ops::code_for_rows(kind, [0.0; 2], Broadcast::None, rows) else {
+    fits_as(kind, rows, Broadcast::None)
+}
+
+/// [`fits`] with the second operand broadcast as `bcast`; memoised (a kind's programs are fixed
+/// once it is interned, and building its roles is the cost).
+pub fn fits_as(kind: u32, rows: u32, bcast: Broadcast) -> bool {
+    type Memo = Mutex<HashMap<(u32, u32, Broadcast), bool>>;
+    static MEMO: OnceLock<Memo> = OnceLock::new();
+    let memo = MEMO.get_or_init(Default::default);
+    let key = (kind, rows, bcast);
+    if let Some(&f) = memo.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+        return f;
+    }
+    let f = fits_built(kind, rows, bcast);
+    memo.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key, f);
+    f
+}
+
+fn fits_built(kind: u32, rows: u32, bcast: Broadcast) -> bool {
+    let Some((operands, math)) = ops::code_for_rows(kind, [0.0; 2], bcast, rows) else {
         return false;
     };
     let max = tt_isa::mailbox::PROGRAM_MAX - 256;
@@ -724,8 +848,8 @@ mod tests {
     /// rows) as they were.
     #[test]
     fn links_leave_the_hold_rows_alone() {
-        for kind in (0..0x200).filter(|&k| linkable(k)) {
-            let (operands, code) = ops::code_for(kind, [3.0, 0.0], Broadcast::None).unwrap();
+        for kind in (0..0x200).chain([SUM_ROWS]).filter(|&k| linkable(k)) {
+            let (operands, code) = link_code(&Link::new(kind, [3.0, 0.0], vec![])).unwrap();
             let mut v = Vector::new();
             for (k, &p) in POSITIONS.iter().enumerate().take(arity_of(operands)) {
                 v.put_tile(p as usize, &bits(&tile(40 + k as u32)));
@@ -783,6 +907,194 @@ mod tests {
         assert_eq!(plan(&g, |_| false)[0].kind, kind_sfpu::TANH);
     }
 
+    /// A depthwise convolution's decode row as Inkling writes it, `((window taps).sum_rows + x) /
+    /// sqrt(5)`, the window `rows` rows (`MUL, SUM_ROWS, ADD, DIV_SCALAR`); Qwen3.5's,
+    /// `silu((window taps).sum_rows)`.
+    fn convolutions(rows: u32) -> [Chain; 2] {
+        let sum = |a| Link::new(SUM_ROWS, [rows as f32, 0.0], vec![a]);
+        [
+            Chain::new(
+                3,
+                vec![
+                    Link::new(kind::MUL, [0.0; 2], vec![I(0), I(1)]),
+                    sum(L(0)),
+                    Link::new(kind::ADD, [0.0; 2], vec![L(1), I(2)]),
+                    Link::new(kind_sfpu::DIV_SCALAR, [5f32.sqrt(), 0.0], vec![L(2)]),
+                ],
+            )
+            .unwrap(),
+            Chain::new(
+                2,
+                vec![
+                    Link::new(kind::MUL, [0.0; 2], vec![I(0), I(1)]),
+                    sum(L(0)),
+                    Link::new(kind_sfpu::SILU, [0.0; 2], vec![L(1)]),
+                ],
+            )
+            .unwrap(),
+        ]
+    }
+
+    /// `t`'s first `rows` rows, row-major, from its face order.
+    fn matrix(t: &[f32], rows: usize) -> Vec<f32> {
+        use tt_isa::dm::face_index;
+        (0..rows * 32)
+            .map(|i| t[face_index(i / 32, i % 32)])
+            .collect()
+    }
+
+    /// The convolution chain's ops one by one, as separate ops on tensors of the window's rows
+    /// and of one row: the product (`MUL`'s program), the sum over its first `summed` rows (the
+    /// separate sum's, `reduce::reference`), then the tail's ops on that row.
+    fn convolution_ops(c: &Chain, inputs: &[Vec<f32>], rows: usize, summed: usize) -> Vec<u32> {
+        let (a, b) = (matrix(&inputs[0], rows), matrix(&inputs[1], rows));
+        let product = ops::reference_op(kind::MUL, [0.0; 2], Broadcast::None, &[&a, &b], rows, 32);
+        let mut row = super::super::reduce::reference(
+            super::super::reduce::ReduceOp::Sum,
+            super::super::reduce::Axis::Rows,
+            &product[..summed * 32],
+            summed,
+            32,
+        );
+        let x = inputs.get(2).map(|x| matrix(x, 1));
+        for l in &c.links()[2..] {
+            let mut ins: Vec<&[f32]> = vec![&row];
+            if l.args.len() == 2 {
+                ins.push(x.as_deref().unwrap());
+            }
+            row = ops::reference_op(l.kind, l.scalars(), Broadcast::None, &ins, 1, 32);
+        }
+        bits(&row)
+    }
+
+    /// The chain's program as the element-wise op builds it for `rows` rows a tile
+    /// (`tensor::eltwise_rows`): row 0 of its result.
+    fn convolution_fused(c: &Chain, inputs: &[Vec<f32>], rows: u32) -> Vec<u32> {
+        use tt_isa::dm::face_index;
+        let kind = intern(c.clone()).unwrap();
+        let build = || ops::code_for(kind, [0.0; 2], Broadcast::None).unwrap().1;
+        let code = if ops::row_limited_at(kind, rows) {
+            super::super::with_rows(rows, build)
+        } else {
+            build()
+        };
+        let ins: Vec<&[f32]> = inputs.iter().map(Vec::as_slice).collect();
+        let t = run(&code, &ins);
+        (0..32).map(|col| t[face_index(0, col)]).collect()
+    }
+
+    /// A convolution at a decode row is one chain, bit for bit its ops run one by one, over
+    /// special values, for windows of 1 to 32 rows, whole tiles and row-limited programs.
+    #[test]
+    fn a_row_sum_chain_is_its_ops_one_by_one() {
+        for rows in [1u32, 3, 4, 8, 17, 32] {
+            for (name, c) in ["inkling", "qwen"].into_iter().zip(convolutions(rows)) {
+                for seed in [1, 2] {
+                    let inputs: Vec<Vec<f32>> = (0..c.inputs())
+                        .map(|k| tile(seed + 20 * k as u32))
+                        .collect();
+                    let r = rows as usize;
+                    assert_eq!(
+                        convolution_fused(&c, &inputs, rows),
+                        convolution_ops(&c, &inputs, r, r),
+                        "{name}, {rows} rows, seed {seed}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Controls: the comparison sees which rows are summed (a window one row shorter differs);
+    /// and on ordinary values the link is Flex's sum, a fold from `+0.0` in row order (a column
+    /// of `-0.0` products stays `-0.0`).
+    #[test]
+    fn a_row_sum_chain_sees_its_rows() {
+        let [c, _] = convolutions(4);
+        let inputs: Vec<Vec<f32>> = (0..3).map(|k| tile(5 + k)).collect();
+        let fused = convolution_fused(&c, &inputs, 4);
+        let shorter = convolution_ops(&c, &inputs, 4, 3);
+        assert!(
+            fused.iter().zip(&shorter).any(|(a, b)| a != b),
+            "a sum of three rows gave the four rows' bits"
+        );
+        // Ordinary values, `-0.0` products in column 0: Flex's fold.
+        use tt_isa::dm::face_index;
+        let ord = |seed: u32| {
+            let mut s = seed;
+            let mut t: Vec<f32> = (0..1024)
+                .map(|_| {
+                    s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (s >> 8) as f32 / (1u32 << 24) as f32 * 6.0 - 3.0
+                })
+                .collect();
+            for r in 0..32 {
+                t[face_index(r, 0)] = -0.0;
+            }
+            t
+        };
+        let sum_only = Chain::new(
+            2,
+            vec![
+                Link::new(kind::MUL, [0.0; 2], vec![I(0), I(1)]),
+                Link::new(SUM_ROWS, [4.0, 0.0], vec![L(0)]),
+                Link::new(kind::MUL_SCALAR, [1.0, 0.0], vec![L(1)]),
+            ],
+        )
+        .unwrap();
+        let (a, b) = (ord(11), ord(12));
+        let got = convolution_fused(&sum_only, &[a.clone(), b.clone()], 4);
+        let want: Vec<u32> = (0..32)
+            .map(|col| {
+                (0..4)
+                    .fold(0.0f32, |s, r| {
+                        s + a[face_index(r, col)] * b[face_index(r, col)]
+                    })
+                    .to_bits()
+            })
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    /// A two-operand chain takes its second operand as a column (`Broadcast::Col`): bit for bit
+    /// the separate ops, the first of them a column's broadcast (a softmax's `exp(x - max)`).
+    #[test]
+    fn a_chain_takes_a_column() {
+        let c = Chain::new(
+            2,
+            vec![
+                Link::new(kind::SUB, [0.0; 2], vec![I(0), I(1)]),
+                Link::new(kind_sfpu::EXP, [0.0; 2], vec![L(0)]),
+            ],
+        )
+        .unwrap();
+        let kind = intern(c).unwrap();
+        assert!(ops::broadcasts(kind));
+        assert!(ops::code_for(kind, [0.0; 2], Broadcast::Row).is_none());
+        let a = matrix(&tile(3), 32);
+        let col: Vec<f32> = (0..32).map(|r| a[r * 32 + 5] + 0.25).collect();
+        let fused = ops::reference_op(kind, [0.0; 2], Broadcast::Col, &[&a, &col], 32, 32);
+        let sub = ops::reference_op(kind::SUB, [0.0; 2], Broadcast::Col, &[&a, &col], 32, 32);
+        let ops = ops::reference_op(kind_sfpu::EXP, [0.0; 2], Broadcast::None, &[&sub], 32, 32);
+        assert_eq!(bits(&fused), bits(&ops));
+        // The column spread by hand is the same; left in column 0 alone (not broadcast) it
+        // differs: the comparison sees the broadcast.
+        let whole: Vec<f32> = (0..1024).map(|i| col[i / 32]).collect();
+        let plain = ops::reference_op(kind, [0.0; 2], Broadcast::None, &[&a, &whole], 32, 32);
+        assert_eq!(bits(&plain), bits(&ops), "the same column spread by hand");
+        let alone: Vec<f32> = (0..1024)
+            .map(|i| if i % 32 == 0 { col[i / 32] } else { f32::NAN })
+            .collect();
+        let unspread = ops::reference_op(kind, [0.0; 2], Broadcast::None, &[&a, &alone], 32, 32);
+        assert_ne!(
+            bits(&unspread),
+            bits(&ops),
+            "a column not broadcast gave its bits"
+        );
+        // A row sum's chain takes no broadcast.
+        let [conv, _] = convolutions(4);
+        assert!(!ops::broadcasts(intern(conv).unwrap()));
+    }
+
     #[test]
     fn malformed_chains_are_refused() {
         let tanh = |a| Link::new(kind_sfpu::TANH, [0.0; 2], vec![a]);
@@ -792,5 +1104,18 @@ mod tests {
         assert!(Chain::new(2, vec![tanh(I(0))]).is_err(), "operand 1 unread");
         assert!(Chain::new(1, vec![Link::new(kind::MUL, [0.0; 2], vec![I(0)])]).is_err());
         assert!(Chain::new(1, vec![Link::new(kind_sfpu::GELU, [0.0; 2], vec![I(0)])]).is_err());
+        let sum = |rows: f32, a| Link::new(SUM_ROWS, [rows, 0.0], vec![a]);
+        let add = |a, b| Link::new(kind::ADD, [0.0; 2], vec![a, b]);
+        for rows in [0.0, 33.0, 2.5] {
+            assert!(Chain::new(1, vec![sum(rows, I(0))]).is_err(), "{rows} rows");
+        }
+        assert!(
+            Chain::new(1, vec![sum(4.0, I(0)), sum(1.0, L(0))]).is_err(),
+            "two sums"
+        );
+        // The sum beside a result from before it, or an operand read on both sides.
+        assert!(Chain::new(1, vec![tanh(I(0)), sum(4.0, L(0)), add(L(1), L(0))]).is_err());
+        assert!(Chain::new(1, vec![sum(4.0, I(0)), add(L(0), I(0))]).is_err());
+        assert!(Chain::new(2, vec![sum(4.0, I(0)), add(L(0), I(1))]).is_ok());
     }
 }

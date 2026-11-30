@@ -19,6 +19,11 @@
 //!   non-F32 storage; ttsim cannot run them: its BF16 pack, `ttsim-divergence.md`.)
 //! - **Control:** the activation's product associated otherwise (`(s1 s2) w` against `s1 (s2 w)`)
 //!   gives other bits: the comparison sees a rounding.
+//! - **Past one shape (G2.2):** a convolution at a decode row (`cat` then one op: the product,
+//!   the sum over the window's rows and the tail), a softmax's `exp(x - max)` (a column), a gate's
+//!   second half after its product, an output gate `o sigmoid(g)` (past the fixed pattern): bit
+//!   for bit, one op each. A sum past a tile row's rows and a row broadcast run as
+//!   their ops, correct.
 
 use std::collections::HashMap;
 
@@ -27,6 +32,12 @@ use burn::tensor::backend::Backend;
 use burn::tensor::{Tensor, TensorData};
 use burn_tt::{Tt, TtBackend, TtDevice};
 use tt_tests::burn_device::{with_device, Config};
+
+/// G2.2's graphs past one shape are on (`TT_CHAIN_REACH=0` off: their op counts
+/// are then not asserted, their bits are).
+fn reach() -> bool {
+    std::env::var("TT_CHAIN_REACH").map_or(true, |v| v != "0")
+}
 
 fn values(n: usize, seed: u32) -> Vec<f32> {
     const SPECIAL: [u32; 8] = [
@@ -239,6 +250,195 @@ fn near_misses_run_as_their_ops() {
         );
         assert_bits("kept softcap", &got.1, &want.1);
         assert_bits("kept, the activation", &got.0, &want.0);
+    });
+}
+
+/// A depthwise convolution's decode row: the window `[state, x]`, times the taps, summed over the
+/// window; Inkling's `(.. + x) / sqrt(5)` after, or Qwen3.5's `silu`.
+fn conv<B: Backend>(
+    state: Tensor<B, 3>,
+    x: Tensor<B, 3>,
+    taps: Tensor<B, 3>,
+    qwen: bool,
+) -> Tensor<B, 3> {
+    let padded = Tensor::cat(vec![state, x.clone()], 1);
+    let summed = (padded * taps).sum_dim(1);
+    if qwen {
+        burn::tensor::activation::silu(summed)
+    } else {
+        (summed + x).div_scalar(5f64.sqrt())
+    }
+}
+
+fn numerator<B: Backend>(x: Tensor<B, 3>) -> Tensor<B, 3> {
+    let max = x.clone().max_dim(2);
+    (x - max).exp()
+}
+
+fn half<B: Backend>(
+    z: Tensor<B, 3>,
+    w: Tensor<B, 2>,
+    m: Tensor<B, 3>,
+    first: Tensor<B, 3>,
+) -> Tensor<B, 3> {
+    z.matmul(w.unsqueeze::<3>()).tanh() * m + first
+}
+
+fn gated<B: Backend>(o: Tensor<B, 3>, g: Tensor<B, 3>) -> Tensor<B, 3> {
+    o * sigmoid(g)
+}
+
+fn long<B: Backend>(a: Tensor<B, 3>, b: Tensor<B, 3>) -> Tensor<B, 3> {
+    (a * b).sum_dim(1).mul_scalar(0.5)
+}
+
+fn rowwise<B: Backend>(a: Tensor<B, 3>, r: Tensor<B, 3>) -> Tensor<B, 3> {
+    (a * r).tanh()
+}
+
+/// A depthwise causal convolution at a decode row as Inkling and Qwen3.5 write it: the window
+/// `cat([state, x], 1)` (`[1, 4, c]`), times the taps, summed over the window's rows, then Inkling's
+/// `(.. + x) / sqrt(5)` or Qwen3.5's `silu`. The `cat` stays; the product, the sum and the tail
+/// are one op (G2.2), bit for bit `TtBackend`'s ops.
+#[test]
+fn a_convolution_at_a_decode_row_is_the_cat_and_one_op() {
+    with_device(Config::default(), |d| {
+        for c in [512usize, 37] {
+            let (s, x, w) = (values(3 * c, 41), values(c, 42), values(4 * c, 43));
+            for qwen in [false, true] {
+                let what = format!("convolution [1, 4, {c}], qwen {qwen}");
+                let want = bits(conv(
+                    tensor::<TtBackend>(&s, [1, 3, c], &d),
+                    tensor::<TtBackend>(&x, [1, 1, c], &d),
+                    tensor::<TtBackend>(&w, [1, 4, c], &d),
+                    qwen,
+                ));
+                burn_tt::reset_fusion_counters();
+                let (got, ops) = reported(|| {
+                    bits(conv(
+                        tensor::<Tt>(&s, [1, 3, c], &d),
+                        tensor::<Tt>(&x, [1, 1, c], &d),
+                        tensor::<Tt>(&w, [1, 4, c], &d),
+                        qwen,
+                    ))
+                });
+                assert_bits(&what, &got, &want);
+                if !reach() {
+                    continue;
+                }
+                assert_eq!(burn_tt::fused_count("tt_chain_ops"), 1, "{what}: one op");
+                let calls = |op: &str| ops.get(op).copied().unwrap_or(0);
+                for op in ["float_mul", "float_sum_dim", "float_add", "sigmoid"] {
+                    assert_eq!(calls(op), 0, "{what}: ran {op}");
+                }
+            }
+        }
+    });
+}
+
+/// A softmax's numerator, `exp(x - max(x))`, its maximum a column: one op after the maximum, bit
+/// for bit. A message gate's second half after its product, `tanh(z g) m + first`: one op (here,
+/// alone; in Inkling's layer burn-fusion's blocks still split it, G2.2). An output gate
+/// `o sigmoid(g)`: one op, past the fixed `sigmoid` pattern.
+#[test]
+fn a_column_a_gate_half_and_a_larger_graph_are_one_op() {
+    with_device(Config::default(), |d| {
+        let shape = [1, 5, 37];
+        let n: usize = shape.iter().product();
+        let v: Vec<Vec<f32>> = (50..54).map(|s| values(n, s)).collect();
+        let want = bits(numerator(tensor::<TtBackend>(&v[0], shape, &d)));
+        burn_tt::reset_fusion_counters();
+        let (got, ops) = reported(|| bits(numerator(tensor::<Tt>(&v[0], shape, &d))));
+        assert_bits("exp(x - max)", &got, &want);
+        let calls = |ops: &HashMap<&str, u64>, op: &str| ops.get(op).copied().unwrap_or(0);
+        if reach() {
+            assert_eq!(
+                burn_tt::fused_count("tt_chain_ops"),
+                1,
+                "exp(x - max): one op"
+            );
+            assert_eq!(calls(&ops, "float_sub") + calls(&ops, "float_exp"), 0);
+        }
+
+        let w = values(37 * 37, 55);
+        let weight = |dev: &TtDevice| -> Tensor<TtBackend, 2> {
+            Tensor::from_data(TensorData::new(w.clone(), [37, 37]), dev)
+        };
+        let want = bits(half(
+            tensor::<TtBackend>(&v[0], shape, &d),
+            weight(&d),
+            tensor::<TtBackend>(&v[1], shape, &d),
+            tensor::<TtBackend>(&v[2], shape, &d),
+        ));
+        burn_tt::reset_fusion_counters();
+        let (got, ops) = reported(|| {
+            bits(half(
+                tensor::<Tt>(&v[0], shape, &d),
+                Tensor::from_data(TensorData::new(w.clone(), [37, 37]), &d),
+                tensor::<Tt>(&v[1], shape, &d),
+                tensor::<Tt>(&v[2], shape, &d),
+            ))
+        });
+        assert_bits("a gate's second half", &got, &want);
+        if reach() {
+            assert_eq!(
+                burn_tt::fused_count("tt_chain_ops"),
+                1,
+                "the second half: one op"
+            );
+            assert_eq!(calls(&ops, "float_tanh"), 0, "ran float_tanh");
+        }
+
+        let want = bits(gated(
+            tensor::<TtBackend>(&v[0], shape, &d),
+            tensor::<TtBackend>(&v[3], shape, &d),
+        ));
+        burn_tt::reset_fusion_counters();
+        let (got, ops) = reported(|| {
+            bits(gated(
+                tensor::<Tt>(&v[0], shape, &d),
+                tensor::<Tt>(&v[3], shape, &d),
+            ))
+        });
+        assert_bits("o sigmoid(g)", &got, &want);
+        if reach() {
+            assert_eq!(
+                burn_tt::fused_count("tt_chain_ops"),
+                1,
+                "o sigmoid(g): one op"
+            );
+            assert_eq!(calls(&ops, "sigmoid") + calls(&ops, "float_mul"), 0);
+        }
+    });
+}
+
+/// Past what a chain holds, the graph's links run as the separate ops, correct: a sum over more
+/// rows than a tile row's 32, and a row broadcast down the window (not a column).
+#[test]
+fn past_a_tile_row_and_a_row_broadcast_run_as_their_ops() {
+    with_device(Config::default(), |d| {
+        let c = 37;
+        let (a, b) = (values(40 * c, 61), values(40 * c, 62));
+        let want = bits(long(
+            tensor::<TtBackend>(&a, [1, 40, c], &d),
+            tensor::<TtBackend>(&b, [1, 40, c], &d),
+        ));
+        let got = bits(long(
+            tensor::<Tt>(&a, [1, 40, c], &d),
+            tensor::<Tt>(&b, [1, 40, c], &d),
+        ));
+        assert_bits("a sum over 40 rows", &got, &want);
+
+        let row = &b[..c];
+        let want = bits(rowwise(
+            tensor::<TtBackend>(&a[..4 * c], [1, 4, c], &d),
+            tensor::<TtBackend>(row, [1, 1, c], &d),
+        ));
+        let got = bits(rowwise(
+            tensor::<Tt>(&a[..4 * c], [1, 4, c], &d),
+            tensor::<Tt>(row, [1, 1, c], &d),
+        ));
+        assert_bits("a row broadcast", &got, &want);
     });
 }
 
