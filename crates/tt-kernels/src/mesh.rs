@@ -642,8 +642,8 @@ impl<T: Transport> Mesh<T> {
         if self.capture.is_some() {
             return Err(MeshError::Refused("a mesh capture is open".into()));
         }
-        for c in 0..2 {
-            self.cards[c].session.begin_trace().map_err(on(c))?;
+        for (c, card) in self.cards.iter_mut().enumerate() {
+            card.session.begin_trace().map_err(on(c))?;
         }
         self.capture = Some(Captured::default());
         Ok(())
@@ -656,8 +656,8 @@ impl<T: Transport> Mesh<T> {
             .take()
             .ok_or_else(|| MeshError::Refused("no mesh capture is open".into()))?;
         let mut traces = Vec::new();
-        for c in 0..2 {
-            traces.push(self.cards[c].session.end_trace().map_err(on(c))?);
+        for (c, card) in self.cards.iter_mut().enumerate() {
+            traces.push(card.session.end_trace().map_err(on(c))?);
         }
         let traces: [TraceId; 2] = traces.try_into().map_err(|_| unreachable!()).unwrap();
         let id = self.next_trace;
@@ -784,8 +784,7 @@ impl<T: Transport> Mesh<T> {
     /// these times the op and its barrier alone.
     #[doc(hidden)]
     pub fn null_exchange(&mut self) -> Result<()> {
-        for c in 0..2 {
-            let card = &mut self.cards[c];
+        for (c, card) in self.cards.iter_mut().enumerate() {
             // Each card's op waits only for its own word.
             let (x, y) = (card.words.x() as u32, card.words.y() as u32);
             let arrived = tt_isa::dm::credit_word(ARRIVED);
@@ -844,8 +843,8 @@ impl<T: Transport> Mesh<T> {
 
     /// Wait for both cards' ops and both senders.
     pub fn sync(&mut self) -> Result<()> {
-        for c in 0..2 {
-            self.cards[c].session.sync().map_err(on(c))?;
+        for (c, card) in self.cards.iter_mut().enumerate() {
+            card.session.sync().map_err(on(c))?;
         }
         self.settle()
     }
