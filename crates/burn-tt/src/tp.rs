@@ -202,8 +202,6 @@ struct Pending {
 /// What made the greedy pick's partials ([`TpEngine::split_argmax`]).
 const PICK: &str = "the greedy pick's partials";
 
-/// `s` as a `&'static str`, each distinct string leaked once: the labels of what made a split
-/// result (a few dozen kinds in a model).
 /// Whether `kind` is an element-wise chain with a row sum (`tt_kernels::sfpu::chain::Chain::reduces`):
 /// its result is one row of its operands' columns, so it is not run on each card's columns by
 /// [`TpEngine::split_eltwise`].
@@ -211,6 +209,8 @@ fn reduces(kind: u32) -> bool {
     tt_kernels::sfpu::chain::get(kind).is_some_and(|c| c.reduces().is_some())
 }
 
+/// `s` as a `&'static str`, each distinct string leaked once: the labels of what made a split
+/// result (a few dozen kinds in a model).
 fn intern(s: String) -> &'static str {
     static NAMES: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
