@@ -141,9 +141,10 @@ fn teacher(model: &Inkling<Flex>) -> Vec<Vec<Vec<f32>>> {
 )]
 fn bfp4_experts_on_two_cards_are_the_one_card_oracles_bit_for_bit() {
     if let Err(e) = tt_ttsim::fork_scope(|| {
+        // Two cards first: a refusal there shows before the oracle's load and build.
+        let (two, two_steps) = run(two_cards(), Format::Bfp4, "two cards, BFP4").unwrap();
         let (oracle, one_steps) =
             run(one_card(), Format::Bfp4, "one card, BFP4, the oracle").unwrap();
-        let (two, two_steps) = run(two_cards(), Format::Bfp4, "two cards, BFP4").unwrap();
         let (want, got) = (bits(&oracle), bits(&two));
         assert_eq!(got.len(), want.len());
         let first = got.iter().zip(&want).position(|(a, b)| a != b);
