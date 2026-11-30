@@ -15,6 +15,15 @@
 //!   parked before exchange 10 of a four-layer model, `tp::probe_park_receiver_at`) is reported as
 //!   an error within 10 s of the park, not hung.
 //!
+//! * **the Megatron layout** (T4 item 14, `TT_TP_LAYOUT=megatron`: `o` and `down` row-parallel,
+//!   one cross-card sum after attention and one after the MLP) is the one-card oracle
+//!   (`TT_ROW_PARALLEL=halves` on card 0 alone) bit for bit, every logit row and token; against
+//!   one card's default its prompt's next token is burn-flex's top-1, and the two orders' logits
+//!   are reported (how many rows the same bits, the largest difference) with their teacher-forced
+//!   top-1 agreement: the numbers for the later decision on one card's default. **Negative
+//!   control:** card 1's `K` half one tile column off (`tp::probe_k_half_one_tile_off`) changes
+//!   the logits.
+//!
 //! Model workloads never run on the simulator (`docs/learnings/test-tiers.md`): ignored there, and
 //! its routine run is `SMOKE`'s (`xtask/src/silicon.rs`).
 //!
@@ -163,6 +172,101 @@ fn a_withheld_gather_is_reported_not_hung() {
             after < std::time::Duration::from_secs(10),
             "the withheld gather took {after:?} to be reported"
         );
+    }) {
+        panic!("{e}");
+    }
+}
+
+/// The Megatron layout on cards 0 and 1 against its one-card oracle (module docs).
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights, then cargo \
+              xtask silicon --release --filter silicon_tp_decode"
+)]
+fn the_megatron_decode_is_the_one_card_oracles_bit_for_bit() {
+    if let Err(e) = tt_ttsim::fork_scope(|| {
+        burn_tt::tp::set_row_parallel_halves(true);
+        let (oracle, tokens) = generation(one_card()).unwrap();
+        burn_tt::tp::set_row_parallel_halves(false);
+        let (default, default_tokens) = generation(one_card()).unwrap();
+        burn_tt::tp::probe_layout_megatron(true);
+        let (two, split_tokens) = generation(two_cards()).unwrap();
+        assert_eq!(
+            split_tokens, tokens,
+            "the greedy tokens: Megatron against the oracle"
+        );
+        for (i, (a, b)) in two.iter().zip(&oracle).enumerate() {
+            assert_eq!(
+                bits(a),
+                bits(b),
+                "prediction {i}: Megatron against the oracle"
+            );
+        }
+        println!("MEASURE tp megatron decode: {STEPS} steps bit for bit the one-card oracle");
+
+        // Against one card's default: what the halves order changes (for the later decision).
+        let same = oracle
+            .iter()
+            .zip(&default)
+            .filter(|(a, b)| bits(a) == bits(b))
+            .count();
+        let largest = oracle
+            .iter()
+            .zip(&default)
+            .flat_map(|(a, b)| a.iter().zip(b).map(|(x, y)| (x - y).abs()))
+            .fold(0f32, f32::max);
+        println!(
+            "MEASURE tp megatron oracle against one card's default: {same} of {} logit rows the \
+             same bits, the largest difference {largest:e}; tokens {}",
+            oracle.len(),
+            match tokens == default_tokens {
+                true => "the same".to_string(),
+                false => format!("{tokens:?} against {default_tokens:?}"),
+            }
+        );
+        let (flex, _) = Llama::<burn_flex::Flex>::smollm2_1_7b_instruct(
+            SMOLLM2_1_7B_INSTRUCT.layers,
+            Precision::F32,
+            &burn_flex::FlexDevice,
+        )
+        .unwrap();
+        for (name, rows, toks) in [
+            ("megatron (the oracle)", &two, &tokens),
+            ("one card's default", &default, &default_tokens),
+        ] {
+            let forced = flex.forced(&CHAT, toks, Precision::F32, &burn_flex::FlexDevice);
+            assert_eq!(
+                argmax(&forced.logits[0]),
+                argmax(&rows[0]),
+                "{name}: the prompt's next token against burn-flex"
+            );
+            let agree = forced
+                .logits
+                .iter()
+                .zip(rows.iter())
+                .filter(|(f, t)| argmax(f) == argmax(t))
+                .count();
+            println!(
+                "MEASURE tp megatron, {name}, against burn-flex F32: top-1 equal at {agree} of {} \
+                 positions (performance contract)",
+                forced.logits.len().min(rows.len())
+            );
+        }
+
+        // Negative control: card 1's `K` half one tile column off, two layers.
+        burn_tt::tp::set_row_parallel_halves(true);
+        let (small, _) = generation_of(one_card(), 2).unwrap();
+        burn_tt::tp::set_row_parallel_halves(false);
+        burn_tt::tp::probe_k_half_one_tile_off(true);
+        let (bad, _) = generation_of(two_cards(), 2).unwrap();
+        burn_tt::tp::probe_k_half_one_tile_off(false);
+        assert_ne!(
+            bits(&bad[0]),
+            bits(&small[0]),
+            "a K half one tile off went unseen"
+        );
+        burn_tt::tp::probe_layout_megatron(false);
     }) {
         panic!("{e}");
     }

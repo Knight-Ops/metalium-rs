@@ -3808,6 +3808,11 @@ pub(crate) fn kmd_tp_engine(
 /// in whole tile columns (`docs/plans/tensor-parallelism.md` T4): what a model's loader calls on
 /// each projection, the same call for any model. On one card it does nothing. A weight that is
 /// not a plain device or host matrix (a view, a transposed one) is refused by name.
+///
+/// `dim` 0 names a **row-parallel** projection (`o`, `down`; T4 item 14), `segments` its `K` in
+/// one segment, split where its `A`'s producer deals its columns: the Megatron layout deals its
+/// rows (`TT_TP_LAYOUT=megatron`), the columns layout its columns, and one card holds it whole,
+/// or as two `K` halves under `TT_ROW_PARALLEL=halves` ([`set_row_parallel_halves`]).
 pub fn place_split<B: burn_backend::Backend>(
     weight: &burn_tensor::Tensor<B, 2>,
     dim: usize,

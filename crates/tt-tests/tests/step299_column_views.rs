@@ -652,6 +652,14 @@ const HALVES: &[Halves] = &[
         h: 512,
         packed: true,
     },
+    // `K` 512 split at 256, a streamed product's chunk edge: still not one chain's bits.
+    Halves {
+        m: 1,
+        k: 512,
+        n: 256,
+        h: 256,
+        packed: false,
+    },
 ];
 
 impl Halves {

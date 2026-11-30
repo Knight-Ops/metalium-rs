@@ -1798,9 +1798,8 @@ fn metered_step(meters: &[burn_tt::tp::TraceMeter]) -> (u32, tt_kernels::mesh::M
 /// A decode step's exchanges as TINY's F32 route makes them: `(label, each card's bytes)`, a
 /// label `tp gather: <what made it>[, read by <the op that read it whole>]`.
 /// v2 (by head, results held split), a layer: the context (each card its heads, read as `o`'s
-/// `A`), `o`'s result (read by the residual's add), `gate|up`'s (read whole by F32 `silu * up`,
-/// `eltwise_blocks`, which has no split form: the performance contract's `eltwise_blocks_as`
-/// has) and `down`'s (the residual's add). v1 (every product gathered at the product): `qkv`,
+/// `A`), `o`'s result (read by the residual's add), `silu * up`'s (split on alike splits, F32 as
+/// the performance contract's BF16: read as `down`'s `A`) and `down`'s (the residual's add). v1 (every product gathered at the product): `qkv`,
 /// `o`, `gate|up`, `down`. Neither gathers logits or a pick: TINY's tied table, as the model
 /// reads it here, runs whole on both cards.
 fn predicted(v1: bool) -> Vec<(String, u64)> {
@@ -1821,7 +1820,18 @@ fn predicted(v1: bool) -> Vec<(String, u64)> {
             )),
         }
         out.push((product(q, c.hidden, "eltwise"), tiles(c.hidden)));
-        out.push((product(c.hidden, 2 * c.ff, "eltwise"), tiles(2 * c.ff)));
+        match v1 {
+            true => out.push((product(c.hidden, 2 * c.ff, ""), tiles(2 * c.ff))),
+            // F32 `silu * up` stays split on alike splits: gathered as `down`'s `A`.
+            false => out.push((
+                format!(
+                    "tp gather: element-wise of product 1x{}x{}, read by a product's A",
+                    c.hidden,
+                    2 * c.ff
+                ),
+                tiles(c.ff),
+            )),
+        }
         out.push((product(c.ff, c.hidden, "eltwise"), tiles(c.hidden)));
     }
     out
@@ -2119,6 +2129,40 @@ fn row_oracle(e: &mut E<'_>, rc: RowCase, a: &[f32], w: &[f32], bfp8: bool) -> V
     got
 }
 
+/// Fractions whose first `h` columns a row are 2^14 times the rest: a large first partial and a
+/// small second, where one `K` chain and two halves round differently (the Matrix Unit's group
+/// sums carry ~11 significant bits, so `Dst`'s F32 adds round only across a wide range; on a
+/// model's random weights the two orders are mostly the same bits: TINY's logits are).
+fn skewed(seed: u64, m: usize, k: usize, h: usize) -> Vec<f32> {
+    fractions(seed, m * k)
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| v * if i % k < h { 256.0 } else { 1.0 / 64.0 })
+        .collect()
+}
+
+/// One card's default product (one `K` chain) on card 0's session alone.
+fn one_chain(e: &mut E<'_>, a: &[f32], m: usize, k: usize, w: &[f32], n: usize) -> Vec<u32> {
+    let s = e.mesh().card(0);
+    let (ta, tw) = (s.upload(a, m, k).unwrap(), s.upload(w, k, n).unwrap());
+    let c = s
+        .matmul_dram(
+            &ta,
+            false,
+            &tw,
+            false,
+            SrcRoute::Tf32FromFp32,
+            Fidelity::HiFi4,
+            1 << 40,
+        )
+        .unwrap();
+    let got = s.download_bits(&c).unwrap();
+    for t in [ta, tw, c] {
+        s.free(t).unwrap();
+    }
+    got
+}
+
 /// `w` placed as a row-parallel weight (and stored BFP8 if asked): its id.
 fn row_weight(e: &mut E<'_>, rc: RowCase, w: &[f32], bfp8: bool) -> BufferId {
     let id = e.upload(w, rc.k, rc.n).unwrap();
@@ -2148,7 +2192,7 @@ fn row_parallel_products_are_the_one_card_oracle() {
                 for bfp8 in [false, true] {
                     let what = format!("{rc:?}, exact {exact}, BFP8 {bfp8}");
                     let (a, w) = match exact {
-                        false => (fractions(60, m * k), fractions(61, k * n)),
+                        false => (skewed(60, m, k, rc.h()), fractions(61, k * n)),
                         true => (integers(62, m * k), integers(63, k * n)),
                     };
                     let x = e.upload(&a, m, k).unwrap();
@@ -2158,6 +2202,11 @@ fn row_parallel_products_are_the_one_card_oracle() {
                     assert_eq!(e.exchanges() - before, 1, "{what}: one exchange");
                     let want = row_oracle(e, rc, &a, &w, bfp8);
                     assert_eq!(bits(&got), want, "{what}: against the one-card oracle");
+                    if !exact && !bfp8 {
+                        // The one-chain control: the oracle is not one card's default here.
+                        let chain = one_chain(e, &a, m, k, &w, n);
+                        assert_ne!(want, chain, "{what}: the halves are one chain's bits");
+                    }
                     if exact {
                         assert_eq!(
                             bits(&got),
@@ -2413,4 +2462,157 @@ fn traced_row_parallel_products_replay_as_fresh_runs() {
         }
         e.release_trace(trace);
     });
+}
+
+// The model's own route in the Megatron layout (T4 item 14): Burn's Llama (TINY, F32) through
+// `TracedGenerator`, two cards against one card's oracle. The oracle runs on ttsim's one-chip
+// engine (the engine `TT_ROW_PARALLEL=halves` changes on silicon's one card: `DramBuffers`), in a
+// fork of its own, its logits written to a file: the two-chip build serves the tensor-parallel
+// engine alone, and an oracle inside that engine would share its code. The same seed makes the
+// same weights on either engine (a device draw is a function of the seed, the call and the tile);
+// the columns layout against one card's default checks that.
+
+const SEED: u64 = 7;
+
+/// TINY, seeded, fused and dealt as `for_inference` deals it.
+fn tiny(d: &TtDevice) -> Llama<burn_tt::Tt> {
+    <burn_tt::Tt as burn::tensor::backend::Backend>::seed(d, SEED);
+    Llama::<burn_tt::Tt>::new(&TINY, d)
+        .fused()
+        .place_split()
+        .expect("dealt")
+}
+
+/// Where a run's logits go: named by the test process (the parent: a fork's own id differs).
+fn logits_file(name: &str, parent: u32) -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("step292_megatron_{name}_{parent}.bin"))
+}
+
+fn write_rows(name: &str, parent: u32, rows: &[Vec<u32>]) {
+    let mut out = Vec::new();
+    for r in rows {
+        out.extend_from_slice(&(r.len() as u32).to_le_bytes());
+        for v in r {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    std::fs::write(logits_file(name, parent), out).unwrap();
+}
+
+fn read_rows(name: &str, parent: u32) -> Vec<Vec<u32>> {
+    let b = std::fs::read(logits_file(name, parent)).unwrap();
+    let word = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+    let (mut rows, mut at) = (Vec::new(), 0);
+    while at < b.len() {
+        let n = word(at) as usize;
+        rows.push((0..n).map(|j| word(at + 4 + 4 * j)).collect());
+        at += 4 + 4 * n;
+    }
+    rows
+}
+
+/// A decode step's exchanges in the Megatron layout: two a layer, each card's whole F32 partial
+/// of `o` (`K` = the query heads' width) and of `down` (`K` = `ff`), read by the halves' sum;
+/// nothing else (the context and `silu * up` read where they lie; TINY's tied table runs whole).
+fn predicted_megatron() -> Vec<(String, u64)> {
+    let c = &TINY;
+    let partial = |k: usize| {
+        (
+            format!(
+                "tp gather: row-parallel product 1x{k}x{}'s partials, read by the halves' sum",
+                c.hidden
+            ),
+            c.hidden.div_ceil(32) as u64 * TILE,
+        )
+    };
+    let mut out = Vec::new();
+    for _ in 0..c.layers {
+        out.push(partial(c.heads * c.head_dim));
+        out.push(partial(c.ff));
+    }
+    out
+}
+
+/// Burn's Llama on two cards in the Megatron layout is the one-card oracle's
+/// (`TT_ROW_PARALLEL=halves` on ttsim's one-chip engine) bit for bit, every logit row of a
+/// 40-token prompt and three greedy steps; the decode step's trace holds **two exchanges a
+/// layer** (the partials of `o` and of `down`, labelled, each sender moving its whole partial)
+/// and nothing else. The columns layout is one card's default bit for bit (the same weights on
+/// both engines). **Negative control:** card 1's `K` half one tile column off
+/// (`tp::probe_k_half_one_tile_off`) changes the logits. (The one-chain control bites in the
+/// products' gates, on inputs where the orders differ; on TINY's weights they do not.)
+#[test]
+fn the_models_megatron_route_is_the_one_card_oracles_bit_for_bit() {
+    let config = tt_tests::burn_device::Config {
+        tiles: Some(TileChoice::Count(12)),
+        budget: 1 << 40,
+        ..Default::default()
+    };
+    let parent = std::process::id();
+    tt_tests::burn_device::with_device(config, |d| {
+        for (halves, name) in [(true, "halves"), (false, "chain")] {
+            burn_tt::tp::set_row_parallel_halves(halves);
+            let model = tiny(&d);
+            write_rows(name, parent, &generate(&model, &d).expect(name));
+        }
+    });
+    let (oracle, chain) = (read_rows("halves", parent), read_rows("chain", parent));
+    for name in ["halves", "chain"] {
+        let _ = std::fs::remove_file(logits_file(name, parent));
+    }
+    assert_eq!(oracle.len(), STEPS + 1);
+    // TINY's random weights keep every `Dst` add of `o` and `down` exact, so the halves are one
+    // chain's bits here (the products' gates show where they are not): reported, not asserted.
+    let same = oracle.iter().zip(&chain).filter(|(x, y)| x == y).count();
+    eprintln!(
+        "TINY: {same} of {} logit rows of the halves are one chain's",
+        chain.len()
+    );
+    if let Err(e) = fork_scope(|| {
+        let d = TtDevice::new(0);
+        let _guard = attach_tp();
+        let columns = generate(&tiny(&d), &d).expect("columns");
+        for (i, (x, y)) in columns.iter().zip(&chain).enumerate() {
+            assert!(
+                x == y,
+                "logits row {i}: the columns layout is not one card's default"
+            );
+        }
+        burn_tt::tp::probe_layout_megatron(true);
+        let model = tiny(&d);
+        burn_tt::tp::probe_exchange_meter(d, true).unwrap();
+        let got = generate(&model, &d).expect("megatron");
+        let meters = burn_tt::tp::probe_exchange_meter(d, false).unwrap();
+        assert_eq!(got.len(), oracle.len());
+        for (i, (x, y)) in got.iter().zip(&oracle).enumerate() {
+            assert!(
+                x == y,
+                "logits row {i}: Megatron is not the one-card oracle's"
+            );
+        }
+        let (replays, m) = metered_step(&meters);
+        assert_eq!(replays as usize, STEPS);
+        assert!(m.numbered(), "SENT advanced {:?}", m.sent);
+        let exchanges: Vec<(String, u64)> = m
+            .exchanges
+            .iter()
+            .map(|e| {
+                assert_eq!(e.bytes, e.tensor_bytes, "{}'s entries", e.label);
+                assert_eq!(e.bytes[0], e.bytes[1], "{} halves", e.label);
+                (e.label.clone(), e.bytes[0])
+            })
+            .collect();
+        assert_eq!(exchanges, predicted_megatron(), "two exchanges a layer");
+        burn_tt::tp::probe_k_half_one_tile_off(true);
+        let wrong = generate(&model, &d).expect("mutated");
+        burn_tt::tp::probe_k_half_one_tile_off(false);
+        assert!(
+            wrong != oracle,
+            "a K half one tile off, and the logits matched"
+        );
+        burn_tt::tp::probe_layout_megatron(false);
+    }) {
+        panic!("{e}");
+    }
 }

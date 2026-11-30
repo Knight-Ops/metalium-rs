@@ -173,6 +173,13 @@ const LONG: &[(&str, u64)] = &[
         "silicon_tp_decode::the_split_decode_is_one_cards_bit_for_bit",
         900,
     ),
+    // The Megatron layout's model gate (T4 item 14): three 1.7B loads and traced builds (the
+    // oracle and the default on card 0, Megatron over both), burn-flex's teacher-forced run twice,
+    // and the control's two-layer pair. Not measured yet.
+    (
+        "silicon_tp_decode::the_megatron_decode_is_the_one_card_oracles_bit_for_bit",
+        1200,
+    ),
     (
         "silicon_tp_decode::a_withheld_gather_is_reported_not_hung",
         600,
@@ -462,6 +469,9 @@ pub const SMOKE: &[&str] = &[
     // Tensor parallelism (`docs/plans/tensor-parallelism.md` T4): the 1.7B's decode over cards 0
     // and 1, bit for bit card 0 alone (it opens both cards whatever `--device` says).
     "silicon_tp_decode::the_split_decode_is_one_cards_bit_for_bit",
+    // The Megatron layout (T4 item 14) over cards 0 and 1, bit for bit its one-card oracle
+    // (`TT_ROW_PARALLEL=halves` on card 0 alone).
+    "silicon_tp_decode::the_megatron_decode_is_the_one_card_oracles_bit_for_bit",
     // G0 (`docs/plans/kernel-ceiling-and-l2-graph.md` Phase G): the L2 graph agrees with the
     // residency graph, op by op, for single ops and for the 1.7B's traced captures.
     "step283_l2_graph::an_",

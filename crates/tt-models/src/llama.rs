@@ -638,8 +638,8 @@ impl<B: Backend> Llama<B> {
 
     /// Each projection dealt over a tensor-parallel device's cards (`burn_tt::tp::place_split`,
     /// `docs/plans/tensor-parallelism.md` T4): a fused `q|k|v` and `gate|up` by their segments
-    /// (each card its share of each), the unfused projections, `o` and `down` whole, an untied
-    /// head by vocabulary. On one card it does nothing. Call it after [`Llama::fused`] and before
+    /// (each card its share of each), the unfused projections, `o` and `down` by their `K` (below),
+    /// an untied head by vocabulary. On one card it does nothing. Call it after [`Llama::fused`] and before
     /// a [`crate::quant`] plan stores the weights, which then stores each card's parts. The
     /// embedding table stays on both cards (its lookup reads any row); a tied head reading it is
     /// dealt by the engine itself. Model-generic: it names `Linear`s and their fused widths.
@@ -649,11 +649,23 @@ impl<B: Backend> Llama<B> {
     /// so each card holds whole key/value heads and their query heads, as the cache placed by
     /// heads ([`FixedCache`]) does: RoPE, the cache's writes and attention then run on each card's
     /// heads with no exchange. Where `head_dim` is not whole tiles, by tile columns.
+    ///
+    /// `o` and `down` are named **row-parallel** (`dim` 0, T4 item 14), their `K` split exactly
+    /// where their `A`'s producer deals its columns: `o`'s by `q`'s units (each card's heads'
+    /// context is its `K` half), `down`'s by `gate|up`'s tile columns (each card's `silu * up`
+    /// columns). The engine decides what that means: the Megatron layout (`TT_TP_LAYOUT=megatron`)
+    /// deals their rows, each card its `K` half's partial and one cross-card sum; the columns
+    /// layout (the default) deals their columns as any weight's; one card holds them whole, or as
+    /// two `K` halves under `TT_ROW_PARALLEL=halves` (the Megatron layout's arithmetic on one card,
+    /// its oracle).
     pub fn place_split(self) -> Result<Self, burn_tt::TtError> {
         let split =
             |l: &Linear<B>, widths: &[usize]| burn_tt::tp::place_split(&l.weight.val(), 1, widths);
         let by = |l: &Linear<B>, segments: &[(usize, usize)]| {
             burn_tt::tp::place_split_units(&l.weight.val(), 1, segments)
+        };
+        let rows = |l: &Linear<B>, segments: &[(usize, usize)]| {
+            burn_tt::tp::place_split_units(&l.weight.val(), 0, segments)
         };
         let c = self.config;
         let (q, kv) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
@@ -672,7 +684,7 @@ impl<B: Backend> Llama<B> {
                     }
                 }
             }
-            split(&a.o_proj, &[c.hidden])?;
+            rows(&a.o_proj, &[(q, qu)])?;
             let m = &layer.mlp;
             match &m.gate_up {
                 Some(gu) => split(gu, &[c.ff, c.ff])?,
@@ -681,7 +693,7 @@ impl<B: Backend> Llama<B> {
                     split(part(&m.up_proj), &[c.ff])?;
                 }
             }
-            split(&m.down_proj, &[c.hidden])?;
+            rows(&m.down_proj, &[(c.ff, 32)])?;
         }
         // A head of its own; a tied table's transpose (`Llama::untied`) is the table, dealt by the
         // engine as it is read.

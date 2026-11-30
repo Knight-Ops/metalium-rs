@@ -5,6 +5,9 @@ measured on silicon; the mesh's exchange is queue mode at 3.1 / 7.7 us (4 / 64 K
 views, products into them, exchanges on views) built and ttsim-gated, silicon twins pending; next, step 3 (placement in
 `burn-tt`). Lane: branch `tp-mesh`. Roadmap W10. Tests of this lane are numbered `step290`-`step292` and
 `step297`-`step299` (the data-parallel lane holds `step293`-`step296`) (other lanes are below 290), and `silicon_tp_*`.
+**2026-11-30: the Megatron layout is the base of tensor parallelism (owner; T4 item 14):** row-parallel `o` and
+`down`, two cross-card sums a layer, bit for bit a one-card oracle (`TT_ROW_PARALLEL=halves`); built and
+ttsim-gated behind `TT_TP_LAYOUT=megatron` (columns the default), silicon and its kill pending.
 
 ## The goal (owner, 2026-11-29, reframed)
 
@@ -1034,6 +1037,95 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
        says. `TT_ROW_PARALLEL=halves` on two cards in the columns layout is refused by name (the halves on two
        cards are the Megatron layout). The losers (v1, columns) are deleted once Megatron passes, with
        failed-approaches rows (not in this item: silicon unrun).
+     - **Built (2026-11-30), ttsim-gated, silicon unrun.** *Session* (`tt-kernels`): `matmul_dram_half_into`
+       (`A`'s columns `k0..` through a read-only column view, times a `K` half of `B` held as its own tensor, into
+       an F32 view: the half's partial from zero; `A` of at most 32 rows; a split off a tile, a non-F32 partial
+       refused by name), `halves_sum_as` (two blocks of an F32 partials tensor added on the SFPU, the first block
+       first, rounded once at the pack to F32 or BF16; whole-tile blocks, a ragged `N`'s sum named by its `n`
+       columns), `matmul_dram_halves_as` (one card's oracle: partials `[m, 2 np]`, half 0 at column 0, half 1 at
+       `np`, as a card's destination lies). *The oracle knob* (`burn_tt::tp::set_row_parallel_halves`,
+       `TT_ROW_PARALLEL=halves|chain`, read at a weight's placement): `DramBuffers::place_split` holds a `dim` 0
+       weight as two `K` row blocks (`tp::row_split`: `deal_units`'s first half, one segment, `None` for one
+       unit), cast (stored) half by half, freed together, read only as a product's `B` (anything else refused by
+       name); `CardEngine` (silicon's one card) and the simulator's engine forward to it; an engine without
+       resident buffers refuses the knob by name. *The engine* (`TpEngine`): `Placed::RowParts` (each card its
+       rows `k[c]`, every column, a tensor of its own; `place_rows`), `row_product` (`A` held split by the same
+       halves read where it lies, any other `A` gathered first then read by column views: the same halves either
+       way; each card's partial into its block of a reserve destination `[m, 2 np]`; one exchange labelled `tp
+       gather: row-parallel product MxKxN's partials, read by the halves' sum`; the sum on both cards; the
+       destination freed under the cross-card rules), casts per card (`per_part`), refusals by name (an
+       element-wise op, a reduction, a download, transposed, as `A`, > 32 rows, a second split, two segments, a
+       unit not whole tiles). `Llama::place_split` names `o` by `(heads head_dim, groups head_dim)` and `down` by
+       `(ff, 32)` along `dim` 0 (the engine decides: rows under Megatron, columns otherwise, nothing or halves on
+       one card). Also: F32 `eltwise_blocks` on alike splits now stays split (the reference route's `silu * up`,
+       as the performance contract's BF16 one already did), so item 12's v2 meter gate now predicts `silu * up`'s
+       gather (`ff` / 2 columns, read as `down`'s `A`) where it had `gate|up`'s; the bench's keys carry
+       `, megatron` and `, row-parallel halves`.
+     - **Exchanges a layer: 2** (the partials of `o` and of `down`), and the pick's a step: **49 a step** on the
+       1.7B. TINY's decode step trace (gated): exactly 2 a layer, each sender moving its whole F32 partial (8 F32
+       tiles at `hidden` 256), nothing else.
+     - **Gates (ttsim).** `step299` (one chip; silicon twin by its filter):
+       `the_halves_order_is_the_host_model_and_within_the_chains_bound` (5 cases: 1/7/32 rows, even, uneven and
+       ragged halves, a ragged `N`, `K` 512 split at a streamed chunk's edge, a BF16 `A` and BFP8 `B`): integers
+       the host's exact product; fractions the host's model of the halves (each half's partial by today's product
+       of that half's own operands, added on the host in F32 ties-even) bit for bit; against one card's default,
+       every output within the bound the Matrix Unit's specification model derives
+       (`tt_tests::matrix_unit::dot`: each chain's bound against the exact dot of its TF32-exact operands, plus
+       half an ulp of the add), and **the one-chain control bites** (81 of 96, 398 of 504, 1,572 of 2,048, 222 of
+       256 outputs differ from one chain on skewed operands); the halves added card 1's first are the same bits.
+       `a_k_half_off_by_a_tile_is_caught_and_refusals_are_named` (**negative control:** the second half's `A`
+       one tile early is not the host's product; refusals by name). `step292` (dual chip):
+       `row_parallel_products_are_the_one_card_oracle` (3 shapes x integers/fractions x F32/BFP8 `B`, `A`
+       replicated and `A` split by the same halves: bit for bit the oracle run on card 0's session alone, integers
+       the host's, the oracle not one chain's on skewed fractions, **one exchange a product**, none for `A` split
+       alike); `row_parallel_controls_bite` (**negative controls:** `tp::probe_k_half_one_tile_off` and
+       `probe_perturb_next_split` on card 1's rows each change the product; a weight of one unit stays whole, no
+       exchange; the columns layout deals a `dim` 0 weight by columns, the plain product);
+       `a_row_parallel_weight_is_read_by_a_product_alone` (refusals by name, the knob refused in the columns
+       layout); `traced_row_parallel_products_replay_as_fresh_runs` (a column-split product, an element-wise op on
+       its columns, the row-parallel product: one exchange, three replays the host's);
+       `the_models_megatron_route_is_the_one_card_oracles_bit_for_bit` (Burn's Llama, TINY, F32, through
+       `TracedGenerator`: the oracle on ttsim's one-chip engine with the knob, in a fork of its own, its logits
+       through a file, because the two-chip build serves the TP engine alone and an oracle inside that engine
+       would share its code; the same seed makes the same weights on either engine, checked by the columns layout
+       against one card's default bit for bit; Megatron every logit row the oracle's; the step trace's exchanges
+       exactly 2 a layer by label and bytes; **negative control:** the `K` half one tile off changes the logits).
+     - **What TINY showed:** on its random weights the halves are one chain's bits in every logit row (4 of 4):
+       the Matrix Unit's group sums carry ~11 significant bits, so `Dst`'s F32 adds round only across a ~13-bit
+       range; the orders differ on skewed operands (the product gates). So at model scale the one-chain control
+       cannot bite on TINY, and the 1.7B's numbers (below) say how often they differ on real weights.
+     - **Staged silicon** (cards 0 and 1 for the two-card arms, card 0 for the one-card pair; one build, one day;
+       the performance contract):
+       ```text
+       # the gate: Megatron bit for bit the one-card oracle, burn-flex top-1, the oracle against one card's default
+       cargo xtask silicon --release --device all --filter silicon_tp_decode::the_megatron_decode
+       cargo xtask silicon --release --device 0 --filter step299_column_views
+       # the ABBA: V2-13a / Megatron / Megatron / V2-13a (the kill: Megatron at least 3% faster)
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 TT_TOPOLOGY=tp:0,1 cargo xtask bench --release --device all \
+         --filter silicon_bench_models::traced_generation_stream_ceiling
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 TT_TOPOLOGY=tp:0,1 TT_TP_LAYOUT=megatron cargo xtask bench --release \
+         --device all --filter silicon_bench_models::traced_generation_stream_ceiling
+       #   (Megatron again, then V2-13a again); then the compute alone of each (timing only):
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 TT_TOPOLOGY=tp:0,1 TT_TP_LAYOUT=megatron TT_TP_EXCHANGES=none \
+         cargo xtask bench --release --device all --filter silicon_bench_models::traced_generation_stream_ceiling
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 TT_TOPOLOGY=tp:0,1 TT_TP_EXCHANGES=none cargo xtask bench --release \
+         --device all --filter silicon_bench_models::traced_generation_stream_ceiling
+       # one profile of Megatron: each card's o and down on 64 units, half the K (the products table)
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 TT_TOPOLOGY=tp:0,1 TT_TP_LAYOUT=megatron cargo xtask bench --release \
+         --device all --profile --filter silicon_bench_models::traced_generation_stream_ceiling
+       # one card: A, then A-oracle (the numbers for the later decision on one card's default)
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 cargo xtask bench --release --device 0 \
+         --filter silicon_bench_models::traced_generation_stream_ceiling
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 TT_ROW_PARALLEL=halves cargo xtask bench --release --device 0 \
+         --filter silicon_bench_models::traced_generation_stream_ceiling
+       ```
+       Each Megatron run prints `MEASURE ... (..., megatron) decode step`, `TOKENS ...` (its digest is the
+       A-oracle run's, not one card's default unless the halves are one chain's bits on the 1.7B), the meter's
+       `tp exchanges` lines (49 a step expected: `row-parallel product 1x2048x2048's partials` and
+       `1x8192x2048's`, 64 F32 tiles a sender each, and the pick's).
+     - **What remains:** every silicon run above; the decision (the kill, then the deletion of what loses, v1
+       and the columns layout, with failed-approaches rows); the halves' sum fused into the residual's add if the
+       sum's ops are what binds; Inkling 2 Mini (T5) on this base.
 - **Staged silicon order (mechanism first):** the column-view and view-exchange gates' silicon twins on cards 0 and 1,
   then `silicon_tp_decode`, then the bench; from the clean bench checkout.
 - Then T5 (Inkling's expert split), as "Inkling 2 Mini across two cards" below.
