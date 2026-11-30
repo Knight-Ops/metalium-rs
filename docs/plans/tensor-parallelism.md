@@ -41,6 +41,17 @@ columns layout, whole-tile partials, the pack on its own deal, the sum apart, th
 the residual's add reading the dense half directly (`b61c101`: -0.03 ms against a 0.08 kill line), deeper read
 queues, multi-tile entries (13e: already 16 KiB).
 
+**Merged with main (2026-11-30, `0356146`).** Main's element-wise chains (G2.1/G2.2: a burn-fusion graph fuser
+sending one interned `sfpu::chain` kind through `Engine::eltwise_op`) run on split tensors: operands split alike, up
+to three, stay split on each card's columns (`TpEngine::split_eltwise`, now also from `eltwise_op`); a chain with a
+row sum gathers its operands; one over attention by head's rows is refused by name (`step292`,
+`element_wise_chains_on_alike_splits_stay_split`). `TpEngine::capture_failed` reports either card's failed capture.
+On the 1.7B under the performance contract no graph fuses (its activations are not plain F32), and
+`silicon_tp_decode` now asserts each decode step's exchanges: 49 (48 partials, the pick), as before. ABBA on the
+merged tree: **two cards 7.27-7.33 ms against one card's 7.61-7.63 (-4.2%)**, digests unchanged
+(`c708b02bac699b60` = the halves oracle's); the pre-merge tree in the same window 7.280 against 7.642, so the
+~0.1 ms above the table's last row is drift between windows, not the merge ([log](../learnings/performance-log.md)).
+
 **What remains.** The step is now bound by what one card pays too: the replicated small ops (RMSNorm ~20 us, the
 RoPE group ~40, attention ~27 a layer) and every op's fixed costs and barriers (the profile's barriers ~1.2 ms a
 step), shared with one card, so fusion and the barrier work (G2, F3) move both.

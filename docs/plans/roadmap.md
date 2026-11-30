@@ -290,14 +290,16 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
   cards equal one card (7.56)**; 13e closed (a streamed chunk already reads 16 KiB pieces). Item 16 (a) (the
   pack dealt as its product, no barrier in a trace) and (b) (the sum fused into the residual add) kept on silicon:
   **two cards ~7.19 ms against one card's 7.55 (-4.8%)**, bit for bit the one-card halves oracle; the direct dense
-  read killed. Remaining: the replicated small ops and per-op costs (shared with one card), Inkling 2 Mini (T5);
-  landing: merge `main`, conformance, the silicon gates on the merged tree.
+  read killed. Remaining: the replicated small ops and per-op costs (shared with one card), Inkling 2 Mini (T5).
+  **Merged with main 2026-11-30** (`0356146`): G2.1/G2.2's chains routed on split tensors (alike splits stay split),
+  conformance 0 unexpected, the silicon gates and `step12_mnist` pass; two cards 7.27-7.33 ms against one card's
+  7.61-7.63 in that window (-4.2%), bit for bit the halves oracle.
 - [ ] **F2: one Ethernet hop** with the E1 movers, 4-16 KiB, no host (T1). The go/no-go for tensor parallelism (kill: a device-driven exchange above 15 us; tt-metal's all-gather ~5 us). F13: the QSFP topology.
 - [ ] **Per-card sessions on every tile, with a spread** (a `Fabric` opens one tile per chip today; T2).
 - [ ] **Fast card-to-card `to_device` over Ethernet** (a host round trip today; T1's queue mode, T3).
 - [ ] **Tensor placement:** one card, replicated, split (T4).
 - [ ] **Per-card submission;** cross-card send/wait entries in trace streams.
-- [ ] **Tensor parallelism** for models past one card (`N`-split products and all-gather; [tensor-parallelism.md](tensor-parallelism.md) T4-T5): the 1.7B's decode first, then Inkling 2 Mini by experts. Qwen3.8-27B is local, out of scope for now. The 1.7B's batch-1 decode is built (Megatron, 7.19 ms against one card's 7.55, bit for bit its one-card oracle); what a model past one card still needs is listed in the plan's status ("What a model past one card still needs").
+- [ ] **Tensor parallelism** for models past one card (`N`-split products and all-gather; [tensor-parallelism.md](tensor-parallelism.md) T4-T5): the 1.7B's decode first, then Inkling 2 Mini by experts. Qwen3.8-27B is local, out of scope for now. The 1.7B's batch-1 decode is built (Megatron, 7.19 ms against one card's 7.55, -4.2 to -4.8% across windows, bit for bit its one-card oracle); what a model past one card still needs is listed in the plan's status ("What a model past one card still needs").
 - [ ] **Data-parallel training,** B14 `DistributedBackend`: a host all-reduce (the oracle), then the Ethernet ring. Plan, contract, predictions and gates: [data-parallel-training.md](data-parallel-training.md).
   - [x] The fixed-order all-reduce (`burn_tt::distributed`, host-staged behind a `Transport` seam; the fold on the cards) and `DistributedBackend for TtBackend` (feature `distributed`, composing with `Fusion<TtBackend>`), 2026-11-29: `burn-tt/tests/distributed.rs`, `step293_dp_all_reduce` (ttsim `bh_x2`/`bh_x4`) pass.
   - [x] `tt-mnist --data-parallel 0,1` (MLP and transformer; traced by default as two traces a card, `--eager`), `tt_mnist::dp` with the burn-flex DP oracle; `step295_dp_traced` (ttsim: traced equals eager bit for bit) passes.
