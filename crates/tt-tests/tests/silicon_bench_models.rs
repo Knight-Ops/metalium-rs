@@ -2202,9 +2202,9 @@ fn traced_generation_stream_ceiling() {
         true => format!("{tag}, no exchanges (timing only)"),
         false => tag,
     };
-    // The dense partials' ABBA arm (T4 item 15), named in the keys.
-    let tag = match std::env::var("TT_TP_PARTIALS").as_deref() {
-        Ok("tiles") => format!("{tag}, whole-tile partials"),
+    // The dense pack's ABBA arm (T4 item 15 (a)), named in the keys.
+    let tag = match std::env::var("TT_TP_DENSE").as_deref() {
+        Ok("own") => format!("{tag}, dense pack on its own deal"),
         _ => tag,
     };
     // The Megatron layout's one-card oracle (T4 item 14), named in the keys.

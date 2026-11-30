@@ -2521,8 +2521,18 @@ const DENSE_GROUP: usize = 64;
 /// writes, no kernel), so bit for bit; rows past `t`'s live ones are moved as they lie. A decode
 /// row's partial of `[1, 2048]` FP32, 256 KiB of whole tiles, is 8 KiB (2 slots) this way.
 pub fn rows_to_dense_jobs(t: &DramTensor, dense: &DramTensor, units: usize) -> Result<Vec<Job>> {
+    let (_, nt) = dense_check(t, dense, "a dense form")?;
+    runs(nt, units, DENSE_GROUP)
+        .into_iter()
+        .map(|run| dense_pack_steps(t, dense, &run.collect::<Vec<_>>()))
+        .collect()
+}
+
+/// The steps that pack tiles `tiles` of `t` (at most [`DENSE_GROUP`]) into `dense`: one
+/// transfer, two reads and one write a tile ([`rows_to_dense_jobs`]).
+fn dense_pack_steps(t: &DramTensor, dense: &DramTensor, tiles: &[usize]) -> Result<Vec<Step>> {
     use tt_isa::dm::op;
-    let (r, nt) = dense_check(t, dense, "a dense form")?;
+    let (r, _) = dense_check(t, dense, "a dense form")?;
     let first = DENSE_FIRST_ROW.load(std::sync::atomic::Ordering::Relaxed);
     if first + r > 16 {
         return Err(TensorError::Shape(format!(
@@ -2534,45 +2544,155 @@ pub fn rows_to_dense_jobs(t: &DramTensor, dense: &DramTensor, units: usize) -> R
         "dense rows",
         (16 + DENSE_GROUP * 2 * piece).div_ceil(TILE_SLOT as usize),
     )? + TILE_DATA;
-    Ok(runs(nt, units, DENSE_GROUP)
-        .into_iter()
-        .map(|run| {
-            let (mut read, mut write) = (Vec::new(), Vec::new());
-            for (q, kk) in run.enumerate() {
-                let src = t.tile(0, kk);
-                let at = stage + (q * 2 * piece) as u64;
-                for h in 0..2u64 {
-                    read.push([
-                        op::READ,
-                        src.channel().index() as u32,
-                        (kk % tt_isa::dram::PORTS as usize) as u32,
-                        (src.offset() + TILE_DATA + h * 1024 + first as u64 * 64) as u32,
-                        (at + h * piece as u64) as u32,
-                        piece as u32,
-                        0,
-                        0,
-                    ]);
-                }
-                let (s, off) = dense_at(kk, 0, r);
-                let dst = dense.tile(0, s);
-                write.push([
-                    op::WRITE,
-                    dst.channel().index() as u32,
-                    0,
-                    (dst.offset() + off) as u32,
-                    at as u32,
-                    (2 * piece) as u32,
-                    0,
-                    0,
-                ]);
-            }
-            vec![Step::Transfer {
-                what: "dense rows",
-                depth: 1,
-                batches: vec![TransferBatch { read, write }],
-            }]
+    let (mut read, mut write) = (Vec::new(), Vec::new());
+    for (q, &kk) in tiles.iter().enumerate() {
+        let src = t.tile(0, kk);
+        let at = stage + (q * 2 * piece) as u64;
+        for h in 0..2u64 {
+            read.push([
+                op::READ,
+                src.channel().index() as u32,
+                (kk % tt_isa::dram::PORTS as usize) as u32,
+                (src.offset() + TILE_DATA + h * 1024 + first as u64 * 64) as u32,
+                (at + h * piece as u64) as u32,
+                piece as u32,
+                0,
+                0,
+            ]);
+        }
+        let (s, off) = dense_at(kk, 0, r);
+        let dst = dense.tile(0, s);
+        write.push([
+            op::WRITE,
+            dst.channel().index() as u32,
+            0,
+            (dst.offset() + off) as u32,
+            at as u32,
+            (2 * piece) as u32,
+            0,
+            0,
+        ]);
+    }
+    Ok(vec![Step::Transfer {
+        what: "dense rows",
+        depth: 1,
+        batches: vec![TransferBatch { read, write }],
+    }])
+}
+
+static DENSE_MISDEAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A control for the dense form dealt as its product (`Session::matmul_dram_half_dense`): each
+/// tile packed by the job after its writer's (another unit), so the barrier between the product
+/// and the pack is needed, and kept. Bit for bit the same; process-wide; for gates.
+#[doc(hidden)]
+pub fn probe_dense_misdeal(on: bool) {
+    DENSE_MISDEAL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+static DENSE_OWN_DEAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The dense form packed on its own deal (`Session::rows_to_dense`), not by the product's
+/// writers: the barrier between them kept, as before T4 item 15 (a). `TT_TP_DENSE=own`, for its
+/// ABBA (then deleted with the loser). Bit for bit the same; process-wide.
+#[doc(hidden)]
+pub fn probe_dense_own_deal(on: bool) {
+    DENSE_OWN_DEAL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn probing_dense_own_deal() -> bool {
+    DENSE_OWN_DEAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Which of `jobs` writes each tile of `t` (one tile row): the job whose moves (its lists'
+/// entries and records as the movers expand them, its transfers' writes) write the tile's first
+/// datum. `None` where a tile is written by no job or by two.
+pub fn tile_writers(jobs: &[Job], t: &DramTensor) -> Option<Vec<usize>> {
+    use tt_isa::dm::op;
+    let nt = t.grid()[1];
+    let at: Vec<(u32, u64)> = (0..nt)
+        .map(|kk| {
+            let s = t.tile(0, kk);
+            (s.channel().index() as u32, s.offset() + TILE_DATA)
         })
-        .collect())
+        .collect();
+    let mut writer: Vec<Option<usize>> = vec![None; nt];
+    for (j, job) in jobs.iter().enumerate() {
+        let mut writes: Vec<(u32, u64, u64)> = Vec::new();
+        let mut note = |w: [u32; 8]| {
+            if w[0] == op::WRITE {
+                writes.push((w[1], u64::from(w[3]), u64::from(w[3]) + u64::from(w[5])));
+            }
+        };
+        for step in job {
+            match step {
+                Step::List { entries, .. } => {
+                    let mut i = 0;
+                    while i < entries.len() {
+                        let n = record::len(entries[i][0]).max(1);
+                        if record::is_record(entries[i][0]) {
+                            let rec = entries.get(i..i + n)?;
+                            record::expand(rec, |w| {
+                                note(w);
+                                Ok(())
+                            })
+                            .ok()?;
+                        } else {
+                            note(entries[i]);
+                        }
+                        i += n;
+                    }
+                }
+                Step::Transfer { batches, .. } => {
+                    for b in batches {
+                        b.write.iter().for_each(|&w| note(w));
+                    }
+                }
+                Step::Kernel { .. } => {}
+            }
+        }
+        for (kk, &(ch, a)) in at.iter().enumerate() {
+            if writes
+                .iter()
+                .any(|&(c, lo, hi)| c == ch && lo <= a && a < hi)
+            {
+                match writer[kk] {
+                    Some(p) if p != j => return None,
+                    _ => writer[kk] = Some(j),
+                }
+            }
+        }
+    }
+    writer.into_iter().collect()
+}
+
+/// [`rows_to_dense_jobs`] dealt by `writers` (each tile's job, [`tile_writers`]): job `j` of the
+/// `jobs` returned packs the tiles job `j` of the product wrote, in order (a job with none is
+/// empty), so a session running both on the same spread packs each tile on its writer's unit.
+pub fn rows_to_dense_dealt_jobs(
+    t: &DramTensor,
+    dense: &DramTensor,
+    writers: &[usize],
+    jobs: usize,
+) -> Result<Vec<Job>> {
+    let (_, nt) = dense_check(t, dense, "a dense form")?;
+    if writers.len() != nt || writers.iter().any(|&j| j >= jobs) {
+        return Err(TensorError::Shape(format!(
+            "a dense form dealt by {} writers over {jobs} jobs, of {nt} tiles",
+            writers.len()
+        )));
+    }
+    let shift = usize::from(DENSE_MISDEAL.load(std::sync::atomic::Ordering::Relaxed));
+    let mut out: Vec<Job> = vec![Vec::new(); jobs];
+    for (j, job) in out.iter_mut().enumerate() {
+        let tiles: Vec<usize> = (0..nt)
+            .filter(|&kk| (writers[kk] + shift) % jobs == j)
+            .collect();
+        for group in tiles.chunks(DENSE_GROUP) {
+            job.extend(dense_pack_steps(t, dense, group)?);
+        }
+    }
+    Ok(out)
 }
 
 /// The jobs of a dense form ([`rows_to_dense_jobs`]) back into `into`'s rows (`[m, n]`, the shape

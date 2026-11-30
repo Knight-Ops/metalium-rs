@@ -2169,8 +2169,8 @@ fn row_parallel_products_are_the_one_card_oracle() {
 /// **Negative controls:** card 1's `K` half of `A` read one tile column early
 /// (`tp::probe_k_half_one_tile_off`) is neither the oracle nor the host's product; nor are the
 /// dense partials read 16 bytes late (`tensor::probe_dense_skew`) or taken from each tile's row 1
-/// (`tensor::probe_dense_first_row`, another batch index's row), while whole tiles
-/// (`tp::probe_whole_partials`) are the same bits. **A check,
+/// (`tensor::probe_dense_first_row`, another batch index's row), while the pack on its own deal
+/// (`tensor::probe_dense_own_deal`) is the same bits. **A check,
 /// not a control:** the halves added card 1's first (`tp::probe_halves_card1_first`) are the
 /// same bits (two IEEE terms commute). A weight dealt by a negative control's doubled card-1
 /// rows (`probe_perturb_next_split`) changes the product. A weight of one unit stays whole (its
@@ -2202,7 +2202,7 @@ fn row_parallel_controls_bite() {
         burn_tt::tp::probe_halves_card1_first(false);
         assert_eq!(bits(&swapped), want, "two halves added card 1's first");
         // The dense partials (one row: T4 item 15): read 16 bytes late, or each tile's rows taken
-        // from row 1, the product is not exact; sent as whole tiles, the same bits as dense.
+        // from row 1, the product is not exact; packed on the pack's own deal, the same bits.
         assert!(
             tt_kernels::tensor::dense_slots(m, n).is_some(),
             "a dense row"
@@ -2223,10 +2223,14 @@ fn row_parallel_controls_bite() {
             exact,
             "rows from row 1, and the product was exact"
         );
-        burn_tt::tp::probe_whole_partials(true);
-        let tiles = product(e, x, b);
-        burn_tt::tp::probe_whole_partials(false);
-        assert_eq!(bits(&tiles), exact, "whole tiles: the same product");
+        tt_kernels::tensor::probe_dense_own_deal(true);
+        let own = product(e, x, b);
+        tt_kernels::tensor::probe_dense_own_deal(false);
+        assert_eq!(
+            bits(&own),
+            exact,
+            "packed on its own deal: the same product"
+        );
         burn_tt::tp::probe_perturb_next_split();
         let doubled = row_weight(e, rc, &w, false);
         assert_ne!(
@@ -2337,6 +2341,15 @@ fn traced_row_parallel_products_replay_as_fresh_runs() {
         let (z, _) = e.matmul_dram(hy, false, r, false).unwrap();
         assert_eq!(e.exchanges() - before, 1, "the partials' exchange alone");
         let trace = e.end_trace().unwrap();
+        // Item 15 (a): each card's partial packed dense by the units that wrote it, so in the
+        // trace the pack shares the product's op (no barrier between).
+        let whats: Vec<&str> = e.trace_ops(trace).unwrap().iter().map(|o| o.what).collect();
+        assert!(
+            whats
+                .iter()
+                .any(|w| w.contains("matmul") && w.contains("dense rows")),
+            "the pack in the product's op: {whats:?}"
+        );
         for round in 0..3u64 {
             let a = integers(93 + round, k0);
             let run = e

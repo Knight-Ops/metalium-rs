@@ -1048,6 +1048,9 @@ pub struct Session<T: Transport> {
     /// While set, queued work takes no barrier: a host DMA transfer, which
     /// the session syncs on at once, so nothing can run past it.
     unbarriered: bool,
+    /// Set by [`Session::matmul_dram_half_dense`] for the product it runs: the dense form its
+    /// rows go to, packed by the jobs of the units that wrote them (taken by the product).
+    dense_after: Option<DramTensor>,
     /// What a [`ProbeBackground`] reads, kept for the session's life once made.
     probe_scratch: Option<DramTensor>,
     /// The caller's name for the ops it queues now ([`Session::set_op_label`]),
@@ -3191,6 +3194,7 @@ impl<T: Transport> Session<T> {
             staging: None,
             host_dma: true,
             unbarriered: false,
+            dense_after: None,
             probe_scratch: None,
             op_label: "",
             staging_at: 0,
@@ -8301,6 +8305,58 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
+    /// [`Session::rows_to_dense`] dealt as the product that wrote `t` (`writers`: the job of the
+    /// product's `jobs` that wrote each tile, [`tensor::tile_writers`]): each tile packed by the
+    /// same job, so on the same unit, with the same spread. A trace's barrier analysis then finds
+    /// no unit of the pack reading another's writes and drops the barrier between them
+    /// (`crate::barriers`): in a trace, the product writes its rows dense. `None` packs on the
+    /// pack's own deal (bit for bit the same).
+    fn rows_to_dense_dealt(
+        &mut self,
+        t: &DramTensor,
+        dense: &DramTensor,
+        writers: Option<&[usize]>,
+        jobs: usize,
+        spread: usize,
+    ) -> Result<(), TensorError> {
+        let Some(writers) = writers.filter(|_| !tensor::probing_dense_own_deal()) else {
+            return self.rows_to_dense(t, dense);
+        };
+        self.drop_twin(dense)?;
+        let jobs = tensor::rows_to_dense_dealt_jobs(t, dense, writers, jobs)?;
+        let desc = crate::graph::OpDesc::new("rows_to_dense", [t], [dense]);
+        self.submit_jobs_on(jobs, desc, spread, RESET_BUDGET)?;
+        dense.set_pad(tensor::Pad::Undefined);
+        Ok(())
+    }
+
+    /// [`Session::matmul_dram_half_into`], its result's rows then written into `dense` in the dense
+    /// form ([`Session::rows_to_dense`]) by the units that wrote them: in a trace, with no barrier
+    /// between (a row-parallel product's partial as one exchange moves it,
+    /// `docs/plans/tensor-parallelism.md` T4 item 15 (a)). `into` keeps the row form.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_dram_half_dense(
+        &mut self,
+        a: &DramTensor,
+        k0: usize,
+        half: &DramTensor,
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+        into: &DramTensor,
+        dense: &DramTensor,
+    ) -> Result<(), TensorError> {
+        // Checked before the product runs: a refusal leaves nothing half done.
+        tensor::rows_to_dense_jobs(into, dense, 1)?;
+        self.dense_after = Some(dense.alias());
+        let r = self.matmul_dram_half_into(a, k0, half, route, fidelity, budget, into);
+        // Not taken (the product took a path that builds no jobs here): packed on its own deal.
+        if let (Some(d), Ok(())) = (self.dense_after.take(), &r) {
+            return self.rows_to_dense(into, &d);
+        }
+        r
+    }
+
     /// A dense form ([`Session::rows_to_dense`]) back into `into`'s rows (the `[m, n]` it was made
     /// from: [`tensor::rows_from_dense_jobs`]); `into`'s other rows are left as they were, and its
     /// padding claim drops to undefined.
@@ -10422,10 +10478,21 @@ impl<T: Transport> Session<T> {
                     None => Vec::new(),
                 };
                 self.busy_anchor = busy_anchor;
-                let r = self.execute_on(work, dealt.unwrap_or(units), budget);
+                // A dense form of the result asked for ([`Session::matmul_dram_half_dense`]):
+                // each tile's rows packed by the job that wrote the tile, so on its unit.
+                let dense = self.dense_after.take().map(|d| {
+                    let target = into.cloned().unwrap_or_else(|| work.out.alias());
+                    let writers = tensor::tile_writers(&work.jobs, &target);
+                    (d, target, writers, work.jobs.len())
+                });
+                let spread = dealt.unwrap_or(units);
+                let r = self.execute_on(work, spread, budget);
                 self.prefetch_anchor = Vec::new();
                 self.busy_anchor = None;
                 self.busy_moves.clear();
+                if let (Ok(_), Some((d, target, writers, jobs))) = (&r, dense) {
+                    self.rows_to_dense_dealt(&target, &d, writers.as_deref(), jobs, spread)?;
+                }
                 r
             });
         // This product is the next one's anchor: a unit idle after it can prefetch for that one.

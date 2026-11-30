@@ -304,16 +304,6 @@ fn rebased(c0: usize, col0: usize) -> usize {
 }
 
 static K_HALF_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static WHOLE_PARTIALS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// A row-parallel product's partials of at most 16 rows sent as whole tiles (as before item 15's
-/// lever 3), not in the dense form: `TT_TP_PARTIALS=tiles`, read when an engine starts, for the
-/// ABBA that decides the dense form (then deleted with the loser). Bit for bit either way.
-/// Process-wide.
-#[doc(hidden)]
-pub fn probe_whole_partials(on: bool) {
-    WHOLE_PARTIALS.store(on, std::sync::atomic::Ordering::Relaxed);
-}
 static HALVES_SWAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A negative control for the Megatron layout's products: card 1 reads its `K` half of `A` one
@@ -770,21 +760,23 @@ where
         }
         // Retired 2026-11-30 (failed-approaches): v1's gathers at the product and the columns
         // layout; the Megatron layout is the only one (T4 item 14).
-        for retired in ["TT_TP_LAYOUT", "TT_TP_GATHER"] {
+        for retired in ["TT_TP_LAYOUT", "TT_TP_GATHER", "TT_TP_PARTIALS"] {
             if let Ok(v) = std::env::var(retired) {
                 return Err(TtError::Device(format!(
                     "{retired}={v}: retired 2026-11-30 (the Megatron layout is tensor \
-                     parallelism's only layout; docs/learnings/failed-approaches.md)"
+                     parallelism's only layout, its partials dense up to 16 rows; \
+                     docs/learnings/failed-approaches.md)"
                 )));
             }
         }
-        match std::env::var("TT_TP_PARTIALS").as_deref() {
-            Ok("dense") => probe_whole_partials(false),
-            Ok("tiles") => probe_whole_partials(true),
+        match std::env::var("TT_TP_DENSE").as_deref() {
+            Ok("dealt") => tt_kernels::tensor::probe_dense_own_deal(false),
+            Ok("own") => tt_kernels::tensor::probe_dense_own_deal(true),
             Ok(other) => {
                 return Err(TtError::Device(format!(
-                    "TT_TP_PARTIALS={other}: `dense` (the default: a decode row's partials as \
-                     their rows) or `tiles` (whole tiles, T4 item 15's ABBA)"
+                    "TT_TP_DENSE={other}: `dealt` (the default: the partial's rows packed by \
+                     the units that wrote them) or `own` (on the pack's own deal, T4 item 15's \
+                     ABBA)"
                 )))
             }
             Err(_) => {}
@@ -2317,9 +2309,7 @@ where
                 .matmul_dram_half_into(&a_c, k0, &half, route, fidelity, budget, &into)
                 .map_err(TtError::from)
         };
-        let dense = tt_kernels::tensor::dense_slots(m, n)
-            .filter(|_| !WHOLE_PARTIALS.load(std::sync::atomic::Ordering::Relaxed));
-        let Some(t) = dense else {
+        let Some(t) = tt_kernels::tensor::dense_slots(m, n) else {
             // More than 16 rows (a prompt chunk's): the partials crossed as whole tiles, the
             // destination their row form.
             let made = intern(format!("row-parallel product {m}x{k}x{n}'s partials"));
@@ -2373,12 +2363,16 @@ where
             let (id, whole) = dest.as_ref().map_err(Clone::clone)?;
             let block = |w: &DramTensor, c: usize| w.cols_view(c * 32 * t, 32 * t);
             for c in 0..2 {
-                partial(self, c, &parts[c])?;
+                // The product, then its rows packed by the units that wrote them (item 15 (a):
+                // in a trace no barrier between, so the product in effect writes them dense).
+                let a_c = self.bufs[c].operand(a_ids[c])?;
+                let half = self.bufs[c].operand(r.ids[c])?;
+                let k0 = r.k[c].0 - if off && c == 1 { 32 } else { 0 };
                 let own = parts[c].run_view(c * np, m, n).map_err(TtError::from)?;
                 let sent = block(&whole[c], c).map_err(TtError::from)?;
                 self.mesh
                     .card(c)
-                    .rows_to_dense(&own, &sent)
+                    .matmul_dram_half_dense(&a_c, k0, &half, route, fidelity, budget, &own, &sent)
                     .map_err(TtError::from)?;
             }
             let ids = self.rep_ids(*id)?;

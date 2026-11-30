@@ -1259,7 +1259,7 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
         `gate|up` ~-3-5: **-0.2 to -0.3 ms a split step**, one card -0.3 to -1.1 (13e). First its open question
         (what entry a streamed BFP8 chunk issues today); kill as 13e.
      Order (owner, 2026-11-30): 3 first by predicted gain, then 2; 4 closed by its check.
-     - **Lever 3 as built.** `tensor::rows_to_dense_jobs` / `rows_from_dense_jobs`, `Session::rows_to_dense` /
+     - **Lever 3 as built** (`TT_TP_PARTIALS=tiles`, the ABBA arm below, was deleted after it). `tensor::rows_to_dense_jobs` / `rows_from_dense_jobs`, `Session::rows_to_dense` /
        `rows_from_dense` (mover-only, `pack_row`'s pattern: B reads, NC writes, no kernel, so bit for bit): an
        FP32 `[m, n]` of one tile row goes to a dense run, tile `kk`'s rows `0..m'` of faces 0 and 1 (two reads of
        `64 m'` bytes) end to end at byte `128 m' kk` (one write), and back (one read, two writes). `m'` is `m`
@@ -1271,8 +1271,7 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
        `rows_to_dense` into its block of a reserve destination `[1, 64 t]` (the cross-card rules unchanged), one
        exchange (`tp gather: row-parallel product MxKxN's dense partials`), the other card's half `rows_from_dense`
        into the temporary, then the same `halves_sum_as`: the same values, so the one-card oracle's bits (the
-       oracle itself is unchanged). `TT_TP_PARTIALS=tiles` (`tp::probe_whole_partials`) keeps whole tiles for the
-       ABBA; the loser is deleted after it. Refused by name: more than 16 rows, BF16, two tile rows, a dense
+       oracle itself is unchanged). Refused by name: more than 16 rows, BF16, two tile rows, a dense
        tensor short of its slots, rows taken past a face; a one-element (4-byte) shift is refused by the mover's
        alignment (reads congruent mod 64, writes mod 16), so its smallest shift is 16 bytes.
      - **Gates (ttsim).** `step299::a_partials_dense_form_is_the_hosts_and_round_trips` (1, 7 and 16 rows; `N`
@@ -1316,6 +1315,85 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
        TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 TT_TOPOLOGY=tp:0,1 cargo xtask bench --release --device all \
          --filter silicon_bench_models::traced_generation_stream_ceiling
        #   expected ~8.1-8.2 ms, 49 exchanges a step, digest c708b02bac699b60
+       ```
+     - **Silicon (2026-11-30, coordinator, `9197ea5`, cards 0 and 1, release, performance contract,
+       `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`): KEPT.** `silicon_tp_decode` and `step299` 11 of 11. Every arm's
+       digest `c708b02bac699b60` (the oracle's):
+
+       | arm | runs | step ms | exchanges a step | KiB a sender | span us |
+       |---|---|--:|--:|--:|--:|
+       | T, whole tiles (`TT_TP_PARTIALS=tiles`, `38be11c`'s step) | `1796016658`, `1796017346` | 8.207, 8.138 | 49 | 12,484 | 1,189.6 |
+       | **D, dense** | `1796016887`, `1796017117` | **7.543, 7.560** | 49 | 394 | 157.7 |
+       | TN / DN, compute alone | `1796017575` / `1796017801` | 7.153 / 7.480 | | | |
+       | A, one card | `1796018030` | 7.562 (`15722c463ea4d37f`) | | | |
+
+       **D ~7.55 against T ~8.17: -0.62 ms (-7.6%)**, predicted -0.5 to -0.9, kill below 0.3: kept, and T
+       confirms `38be11c`'s switch (Megatron 8.14-8.21 again). **Two cards now equal one card** (7.55 against
+       7.56). The exchanges are ~0.07 ms of the step; the compute alone grew 0.33 ms (DN 7.48 against TN 7.15):
+       the pack and unpack ops. The `tiles` knob (`TT_TP_PARTIALS`) is deleted (refused by name as retired), a
+       failed-approaches row; whole tiles stay for 17 to 32 rows. Profile `1796018200` (dense, card 0,
+       `Step(64)`): replay 7,512 us, products 3,313, everything else 4,251, barriers 1,362. A layer: `o` 15.1 us
+       (barrier 7.4); the pack (op 43) 5.7 us (barrier 2.1, data 1.75); `o`'s exchange 6.2-7.6; the unpack, sum
+       and residual add as one op (no barrier between them, `float_matmul + float_matmul + float_add`) 21.1 (17.0
+       without the unpack); `down` 36.0 (barrier 9.0); the pack (op 50) 7.3 (barrier 3.4, data 1.9); `down`'s
+       exchange 3.3; the unpack, sum and add 22.0. The pack and unpack cost ~20-22 us a layer (~0.5 ms a step).
+  16. **After lever 3: the pack and unpack (2026-11-30, owner's order: (a), then (b)).**
+     - **Why the pack was an op of its own and the unpack was not.** A trace drops a barrier where no unit of
+       the next op reads what another unit wrote since the last kept barrier (`tt_kernels::barriers`, S5). The
+       unpack's deal matched the sum's (each unit its tile), so the unpack, the sum and the residual add ran as one
+       op; the pack ran on its own deal (`runs` over `spread_for`), not the product's (whose deal spreads over the
+       planner's units), so its units read tiles other units wrote, and the barrier stayed.
+     - (a) [x] **The product's rows written dense by the units that wrote them (built 2026-11-30, ttsim-gated).**
+       `Session::matmul_dram_half_dense`: the `K` half's product, then its rows packed by the same jobs that wrote
+       them (`tensor::tile_writers`: the product's jobs' moves as the movers expand them, each output tile's
+       writer; `tensor::rows_to_dense_dealt_jobs`: job `j` packs job `j`'s tiles, submitted on the same spread,
+       job `j` on unit `j % spread`). In a trace the barrier between them is then unneeded and dropped: the pack
+       shares the product's op, so in effect the product writes its rows dense, with no record or firmware change.
+       Bit for bit (data movement). Where no job writes a tile alone, the pack runs on its own deal (same bits).
+       `TT_TP_DENSE=own` (`tensor::probe_dense_own_deal`) keeps `9197ea5`'s own deal for the ABBA, then deleted.
+       **Not removed:** the pack's data (~1.8 us an op) and the unpack (~4 us inside the sum's op): the sum reading
+       the other card's dense rows directly needs an element-wise operand read through a packed form (the
+       unpacker pointed into it, as a product's packed `A` is), a kernel change, bounded below.
+       - **Prediction (before silicon):** the pack's barrier and control go (op 43: 5.7 -> ~1.8-2.2 us; op 50:
+         7.3 -> ~2.0-2.4): **-0.15 to -0.25 ms a step** (DN and D alike; less than the 0.4-0.5 the owner's (a)
+         assumed, which counted the pack's data and the unpack too). **Kill:** less than 0.1 ms in the ABBA (`own`
+         against the default, one build), or the product's op slower by more than the pack's data time.
+       - **Gates (ttsim).** `step299::a_halfs_rows_packed_by_its_writers_share_its_op` (1 and 7 rows, `N` 2,048
+         and 72): the row form and the dense form bit for bit the product and the plain pack, integers the host's;
+         captured, one op `matmul gather + dense rows` (the barrier dropped) and three replays with new inputs the
+         host's; **negative control** `tensor::probe_dense_misdeal` (each tile packed by the next job: another
+         unit): the same bits and the barrier kept, the pack an op of its own. `step292`: the traced row-parallel
+         chain holds a `matmul ... + dense rows` op; the products' controls (own deal the same bits); the model's
+         route bit for bit the oracle.
+     - (b) [ ] **The halves' sum fused into the residual add (bounded, not built).** Today one op of three
+       programs (the unpack's moves, `p0 + p1` rounded to the product's element, `x + sum`): the sum's program
+       ~4-6.5 us of it (17.0 - 10.1-10.9 us for the add alone in 13a). Fused: one SFPU program `x + (p0 + p1)`,
+       the sum kept in the register (F32: FP32 math, rounded once at the pack; under the performance contract the
+       intermediate BF16 rounding of the sum, if kept, is one more register step), reading `p0`, `p1` and `x`.
+       **Prediction: -0.15 to -0.3 ms a step.** **Kill:** less than 0.1 ms in an ABBA, or the oracle and two cards
+       not bit for bit. **Needs:** an SFPU three-operand add (no such kind today: a new `sfpu::ops` program,
+       checked against the SFPU interpreter) and the sum held lazily on both engines (`TpEngine` and the one-card
+       oracle in `DramBuffers`: a pending sum of two partial blocks, materialised for any other reader), so the
+       residual add finds it. Not built in this round: it changes both engines' routing and adds an SFPU kind; its
+       gain is half of (a)'s second step below.
+     - **The rest of the unpack (bounded):** the sum reading the other card's rows straight from the dense form
+       (an element-wise operand addressed per tile into a packed slot, as `matmul::packed_a_pairs` does for a
+       product's `A`): -~4 us an op, **~-0.2 ms a step**; a kernel/addressing change of the SFPU element-wise
+       path, after (b).
+     - **Staged silicon (one window, cards 0 and 1; one build at HEAD):**
+       ```text
+       cargo xtask silicon --release --device all --filter silicon_tp_decode
+       cargo xtask silicon --release --device 0 --filter step299_column_views
+       # ABBA for (a), one build: O / D / D / O  (O = TT_TP_DENSE=own, `9197ea5`'s step; D = the default)
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 TT_TOPOLOGY=tp:0,1 TT_TP_DENSE=own cargo xtask bench --release \
+         --device all --filter silicon_bench_models::traced_generation_stream_ceiling
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 TT_TOPOLOGY=tp:0,1 cargo xtask bench --release --device all \
+         --filter silicon_bench_models::traced_generation_stream_ceiling
+       #   expected O ~7.55 ms, D ~7.3-7.4, both digest c708b02bac699b60, 49 exchanges of 2 slots;
+       #   then each once with TT_TP_EXCHANGES=none, D once with --profile (the products' ops now
+       #   `matmul gather + dense rows`), and one card (A) for the day's line:
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 cargo xtask bench --release --device 0 \
+         --filter silicon_bench_models::traced_generation_stream_ceiling
        ```
 - **Staged silicon order (mechanism first):** the column-view and view-exchange gates' silicon twins on cards 0 and 1,
   then `silicon_tp_decode`, then the bench; from the clean bench checkout.
