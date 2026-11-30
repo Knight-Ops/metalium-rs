@@ -747,7 +747,9 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
 
      plus two new "packed row" ops (4.9 / 6.7 us a layer): ~162 us a layer a card against ~164 on one card.
      **Halving the weights bought nothing**, for three reasons: (1) a half-width product gets fewer units, and a
-     decode product is bound by each unit's reads, not by GDDR; (2) a fused weight's segments run as separate
+     decode product is bound by each unit's reads, not by GDDR (corrected by 13d from these same profiles: `qkv`
+     and `o` read their `B` ahead, 97-100% of it, so a unit's span is its `K` chain and the op's fixed costs, not
+     its reads; only `down` reads most of its `B` in its span); (2) a fused weight's segments run as separate
      products, each with its own fixed costs; (3) a product's barrier and control costs do not shrink with its
      bytes. The link (~1.3-1.5 ms a step) is second; the replicated small ops (~2.6 ms) are a floor at batch 1.
      Next: 13a (one product per projection a card), then 13b / 13c (written up, owner's call).
@@ -877,6 +879,113 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
        yes: build 13c with the single card's split-K (13b (ii)), checked bit for bit against a host model of the
        halves' order, and the teacher-forced top-1/top-5 and PCC gates against the reference contract (ADR 0006's
        validation). If no: v2's layout stays, and 13b (i) is the remaining product lever.
+  13d. **A per-unit GDDR read meter for decode products (owner: measure first; 13b(ii) / 13c wait on it).**
+     Item 13 read each product's unit as reading `B` at a near-constant ~5 GB/s (one card's `o` 74 KB a unit on 64
+     units in 14.8 us, a card of N's 74 KB on 32 in 13.0, `qkv` 118 KB on 120 in 25.7, a card of N's 221 KB on 32 in
+     41.6), against a card's 512 GB/s that needs ~100 units at that rate. The meter answers: (1) one unit's read rate
+     against its requests in flight and their size, on NoC #0, for 1, 8, 32, 64 and 120 units reading at once, by the
+     channel each reads; (2) whether a decode product's `B` stream is latency-bound in its span or held elsewhere;
+     (3) what deeper queues or larger reads would give.
+     - **What existed (2026-11-30, read before building):** `silicon_bench_memory::gddr_readers_by_channel` (the
+       deal's and H11's contiguous reads at 64 / 96 units, caps 1-3, 2,112 B-64 KiB entries, card-wide; per-unit rates
+       only as p10/median/p90), `silicon_probe_read_loop` (one tile, one channel, 4 KiB: the shipped mover's plain
+       entry ~359 cycles, 0.27 us, flat past cap 4), `silicon_probe_decode_stream` (`READ_RUN` streams, card-wide
+       487-489 GB/s), the profile mode's per-unit `skew.tsv` (work, wait, bytes in the span and read ahead, the math
+       role's push) and `TT_PROFILE_DETAIL=pipeline` (each batch's ring / issue / land / starve), and the knobs
+       `TT_STREAM_CAP_BF16` (a packed stream's cap, 3), `TT_PREFETCH_CAP` (a read ahead's, 1 in 16 KiB pieces with
+       weights laid by column), `TT_PROBE_CONTIGUOUS_B`, `TT_PROBE_STREAM=skip` (products read no `B`, nothing
+       prefetches: their spans without reads). Missing: one unit's rate by depth at 1-120 readers by channel, and a
+       per-product table that sets the bytes read in a product's span against its parts.
+     - **The paradox, from the existing profiles alone** (`1796005006` one card, `1796003511` a card of N, `chip0`,
+       `Step(64)`, medians over layers, each product's slowest unit from `skew.tsv`): the "~5 GB/s a unit" is bytes
+       over a span the bytes were not read in. **`qkv` and `o` read their `B` ahead, 97-100% of it** (busy-unit
+       read-ahead under the ops before them, one 16 KiB request in flight), on one card and on a card of N:
+
+       | product | units | `B` a unit | read ahead | span us (barrier / kernels / control / data) | slowest unit: work, push, drain us | its `B` in the span |
+       |---|--:|--:|--:|---|---|--:|
+       | one card `qkv` | 120 | 118 KB | 100% | 24.7 (13.9 / 3.0 / 1.1 / 5.2) | 22.2, 10.2, 0.9 | 0 |
+       | one card `o` | 64 | 74 KB | 100% | 14.5 (3.6 / 3.0 / 1.1 / 5.0) | 12.8, 5.5, 0.9 | 0 |
+       | one card `gate\|up` | 120 | 315 KB | 47% | 68.9 (19.9 / 5.3 / 18.7 / 21.7) | 67.1, 58.5, 1.9 | 147 KB |
+       | one card `down` (streamed) | 64 | 295 KB | 19% | 55.1 (7.7 / 3.3 / 15.1 / 27.6) | 53.2, 40.8, 3.8 | 295 KB |
+       | N `qkv` (three products) | 32 | 221 KB | 99% | 42.0 (1.5 / 9.0 / 3.5 / 17.7) | 40.5, 20.8, 2.8 | ~0 |
+       | N `o` | 32 | 74 KB | 97% | 12.9 (1.1 / 3.0 / 1.3 / 5.7) | 11.8, 7.0, 0.9 | ~0 |
+       | N `gate\|up` (two products) | 120 | 157 KB | 93% | 61.6 (16.1 / 6.0 / 3.4 / 23.3) | 59.6, 44.2, 3.8 | ~0 |
+       | N `down` (streamed) | 32 | 295 KB | 38% | 33.5 (3.5 / 3.2 / 4.8 / 20.0) | 32.2, 19.5, 3.8 | ~180 KB |
+
+       So `o` and `qkv` take as long on a card of N as on one card because a unit's work is the same: **one column's
+       `K` chain** (64 `K`-tile pairs at `K` = 2048) and the op's fixed costs, not its bytes. `push` (the math role
+       pushing, which waits behind the unpacker and so behind data) is 5-7 us of `o`'s ~12; ~1 us control, ~1 drain,
+       a ~3 us kernel tail on unit 0, 1-14 us of barrier skew. `down` alone reads most of its `B` in its span, and
+       there a card of N is already faster at the same bytes a unit (33.5 against 55.1 us: half the readers).
+     - **Prediction (before building):** (1) one unit alone, its share contiguous in one channel, plain `READ`s
+       (~0.27 us an entry to issue): 1,152-byte (a BFP8 tile slot) entries **1.5-2.5 GB/s at depth 1, 3-4.3 at 2,
+       4.0-4.3 at 4 and 8** (issue-bound: 1,152 B / 0.27 us); 16 KiB entries **12-20 at depth 1, 25-35 at 2, 45-65 at
+       4, 65-81 at 8** (the NoC link; the scoreboard's one tile at 64 KiB: 81.4); 64 KiB as 16 KiB at depth 1 and
+       ~81 from 2. Channels alike within ~10%. With `n` units at once a unit gets at most the card's ~470-500 GB/s /
+       `n` (120: ~4, 64: ~7.5, 32: ~15, 8: ~60 at 16 KiB, depth 2), and at 1,152 B its own issue cap (~4) below
+       that. So **~5 GB/s a unit on ~100 units is the card's bandwidth shared**, and one unit can far exceed it with
+       16 KiB entries at depth >= 2 when few read. (2) Not latency-bound in their spans for `qkv`, `o` and a card of
+       N's `gate|up`: their `B` is in L1 before the op (the table above); their spans are the `K` chain's compute and
+       fixed costs, which `TT_PROBE_STREAM=skip` will show unchanged within ~10% of the spans with reads. `down`
+       (and one card's `gate|up`) read in their spans at a stream cap of 3 16 KiB requests: depth-bound there,
+       within ~20% of the raw meter's depth-3 rate at their unit counts. (3) A deeper in-span stream (cap 8) or a
+       read-ahead cap of 2-4 moves `down` by <= ~15% and `qkv` / `o` by < 5%.
+     - **Decision rule.** R1 (coordinator's): if one unit reaches well over 5 GB/s (>= 10 GB/s) with deeper queues or
+       larger reads while <= 64 units read, the mover can feed more: the lever for products that read in their span
+       (`down`, one card's `gate|up`) is the mover's depth and entry size (`TT_STREAM_CAP_BF16`, `TT_PREFETCH_CAP`,
+       measured on the step), which helps one card and tensor parallelism alike, and split-K waits. R2 (added): a
+       product whose `B` is >= 90% read ahead and whose span moves < 10% under `TT_PROBE_STREAM=skip` is not a read
+       question: neither the mover nor halving its bytes changes it. Its span is a unit's `K` chain and the op's
+       fixed costs, so the only lever that halves its per-unit work is cutting `K` (13b / 13c), judged on that work
+       (the products table's push and work), not on bytes. If R1 and R2 both fire, as predicted, the mover's depth is
+       tried first for `down`, and 13b/13c's case is `o` and `qkv`'s per-unit `K` chain, not their reads.
+     - **Built (2026-11-30), ttsim-gated, silicon unrun; no firmware change.**
+       - `silicon_bench_memory::decode_unit_read_rate` (silicon, `#[ignore = "benchmark"]`, the `profile` image:
+         the spans are the movers' stamps), an extension of the memory bench's fleet and `measure`: each unit streams
+         `tt_tests::bench::UnitStream` (a new `Mix::Unit`): its share contiguous in channel `(t + shift) % 8`, the
+         units on a channel stacked, plain `READ`s rotating the port as `GATHER`'s do (NoC #0's endpoints only).
+         Knobs: `UNIT_COUNTS` (`1,8,32,64,all`), `UNIT_CAPS` (`1,2,4,8`; requests of <= 16 KiB in flight),
+         `UNIT_LENS` (`1152,4608,16384,65536`), `UNIT_BYTES` (`73728,294912`), `UNIT_CHANNELS` (a lone unit's, all
+         eight). Prints, per configuration, `MEASURE unit-read <n> units [(channel c)] <len> B entries, <bytes> B a
+         unit, cap <c>: a unit <median> GB/s (p10, p90), the card <x> GB/s, <bytes> B in flight -> <us> us a read by
+         Little's law` and, past one unit, `... a unit by channel 0-7 (median GB/s) ...`, beside the bench's own
+         `together` / `each tile` / spread / stall lines. Every configuration is built before the card reads; a rate
+         over the card's ceiling fails; unit 0's and the last unit's rings are checked byte for byte.
+       - The profile mode's summary has a **products table** (`ProfileReport::products_table`, every trace, every
+         chip): a row per product class (label, what, units, `B` bytes; a product whose reads were skipped included),
+         means over its ops: `B` a unit, the share read ahead, the span and its barrier / kernels / control / data,
+         `B` a unit over the span (the item-13 reading), the slowest unit's work, push, drain, its `B` in the span and
+         its reads over its own work, and the median unit's work. Host test
+         `profile_mode::tests::the_products_table_sets_a_units_reads_against_its_span`.
+       - **Gate (ttsim)** `step301_unit_read_meter` (1 of 1, 2026-11-30): 12 configurations (nine units at 1,152 B,
+         4,608 B, 16 KiB and 64 KiB entries; one unit on each channel at 16 KiB), each at caps 1, 2 and 8, 132 unit
+         runs: every list passes the mover's check and lands byte for byte (each unit's ring's last lap from the
+         channel and offset the layout names; channel 0 holds two stacked shares); **negative control:** unit 0's
+         ring fails the check for unit 8's share; a slot outside the arena is refused by the mover's check (code 4).
+         Mutation: the reads one channel off fails the gate. Host tests `bench::tests::a_unit_stream_*` (the layout,
+         and the refusals by name: no bytes, an entry not a multiple of 64 or past the ring, a shift past 7, more
+         than 511 entries, past a 32-bit offset). The caps bind only on silicon (ttsim completes each request before
+         the next, divergence row 72).
+     - **Staged silicon (card 0 alone; not a multi-card question; one build, one day):**
+       ```text
+       # (1) and (3): one unit's rate by depth, entry size, readers and channel (~400 configurations, a few minutes)
+       cargo xtask bench --device 0 --feature profile --filter silicon_bench_memory::decode_unit_read_rate
+       #   prints MEASURE unit-read ... lines; decides R1 (>= 10 GB/s a unit at <= 64 readers)
+       # (2): the 1.7B's decode products, one card, performance contract, as item 13's profile
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 cargo xtask bench --device 0 --profile \
+         --filter silicon_bench_models::traced_generation_stream_ceiling
+       #   summary.md's products table: each product's B in its span against its parts (the table above, measured)
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 TT_PROBE_STREAM=skip cargo xtask bench --device 0 --profile \
+         --filter silicon_bench_models::traced_generation_stream_ceiling
+       #   the same table with no B read and nothing read ahead: the products' spans without reads (R2's < 10%);
+       #   timing only. If its products still show B bytes, the skip did not engage (it needs a packed A).
+       # (3) on the real products: a deeper in-span stream, a deeper read-ahead (each with --profile as above)
+       TT_STREAM_CAP_BF16=8 ...;  TT_PREFETCH_CAP=4 ...
+       #   down's and gate|up's rows against the default's; the step's host median beside each
+       # optional: each batch's ring / issue / land / starve on every unit
+       TT_PROFILE_DETAIL=pipeline TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 cargo xtask bench --device 0 --profile \
+         --filter silicon_bench_models::traced_generation_stream_ceiling
+       ```
 - **Staged silicon order (mechanism first):** the column-view and view-exchange gates' silicon twins on cards 0 and 1,
   then `silicon_tp_decode`, then the bench; from the clean bench checkout.
 - Then T5 (Inkling's expert split), as "Inkling 2 Mini across two cards" below.
