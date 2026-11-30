@@ -220,6 +220,17 @@ struct Rows {
     rows: [Vec<(usize, usize)>; 2],
 }
 
+/// A row-parallel weight dealt over the cards by its rows (the Megatron layout, T4 item 14):
+/// card `c` holds rows `k[c]` (`(first, count)`) of `[rows, cols]`, every column, as a tensor of
+/// its own `ids[c]`. Read only as a product's `B` ([`TpEngine::row_product`]).
+#[derive(Clone, Debug)]
+struct RowParts {
+    rows: usize,
+    cols: usize,
+    k: [(usize, usize); 2],
+    ids: [BufferId; 2],
+}
+
 #[derive(Clone, Debug)]
 enum Placed {
     /// The same bits on both cards: card `c`'s buffer.
@@ -227,6 +238,8 @@ enum Placed {
     /// Columns dealt over the cards: a weight's (`place_split`), or a KV cache's by heads
     /// (`place_heads`, one part a card).
     Parts(Parts),
+    /// Rows dealt over the cards: a row-parallel weight's (`place_split` along `dim` 0, Megatron).
+    RowParts(RowParts),
     Pending(Pending),
     Rows(Rows),
 }
@@ -289,6 +302,104 @@ fn rebased(c0: usize, col0: usize) -> usize {
 #[doc(hidden)]
 pub fn probe_gather_at_once(on: bool) {
     AT_ONCE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+static LAYOUT_MEGATRON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The Megatron layout on two cards (`docs/plans/tensor-parallelism.md` T4 item 14): a weight
+/// placed along its rows (`Engine::place_split` with `dim` 0: `o`, `down`) is dealt by its `K`
+/// rows, each card its half over every column, and a product over it is each card's `K` half
+/// summed into an F32 partial, one exchange of the partials, and on both cards the halves added,
+/// card 0's first, rounded once at the pack ([`row_parallel_halves`]'s arithmetic). Off (the
+/// default, `columns`), such a weight is dealt by columns as any other (13a). Process-wide; set by
+/// `TT_TP_LAYOUT=megatron|columns` when an engine starts. `TT_TP_GATHER=at-once` (v1) keeps the
+/// columns layout whatever this says.
+#[doc(hidden)]
+pub fn probe_layout_megatron(on: bool) {
+    LAYOUT_MEGATRON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn megatron() -> bool {
+    LAYOUT_MEGATRON.load(std::sync::atomic::Ordering::Relaxed)
+        && !AT_ONCE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static K_HALF_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HALVES_SWAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control for the Megatron layout's products: card 1 reads its `K` half of `A` one
+/// tile column early (its rows of `B` against `A`'s columns one tile off). **The results are
+/// wrong.** Process-wide; never for real work.
+#[doc(hidden)]
+pub fn probe_k_half_one_tile_off(on: bool) {
+    K_HALF_OFF.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The Megatron layout's halves added card 1's first. Two F32 terms: IEEE addition is
+/// commutative (`round(p0 + p1)` is `round(p1 + p0)`, signed zeros and infinities alike), so the
+/// order of two halves cannot change a bit, and this probe is a check that the device's add is
+/// that, not a control (the fixed order binds from three parts on). Process-wide; for gates.
+#[doc(hidden)]
+pub fn probe_halves_card1_first(on: bool) {
+    HALVES_SWAPPED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 0: the environment says; 1: one chain (the default); 2: the halves.
+static ROW_PARALLEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The one-card oracle of the Megatron layout (T4 item 14), on any topology: with `on`, a weight
+/// placed along its rows (`Llama::place_split`'s `o` and `down`, `Engine::place_split` with `dim`
+/// 0) is held on one card as two `K` row blocks split where two cards would split it, and every
+/// product over it is the two halves' partials, each from zero in the product's own order, added
+/// in F32 (the first half first) and rounded once at the pack to the product's element
+/// (`Session::matmul_dram_halves_as`): the arithmetic two cards run in the Megatron layout, bit
+/// for bit. Off (the default), one card's products are one `K` chain, as always. Overrides
+/// `TT_ROW_PARALLEL` (`halves`, or `chain`, the default). Process-wide; read when a weight is
+/// placed (a model's load), so set it before.
+pub fn set_row_parallel_halves(on: bool) {
+    ROW_PARALLEL.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether row-parallel weights run as two `K` halves ([`set_row_parallel_halves`], else
+/// `TT_ROW_PARALLEL`). Any other value of the variable is refused by name.
+pub fn row_parallel_halves() -> Result<bool, TtError> {
+    match ROW_PARALLEL.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return Ok(false),
+        2 => return Ok(true),
+        _ => {}
+    }
+    match std::env::var("TT_ROW_PARALLEL").as_deref() {
+        Err(_) | Ok("chain") => Ok(false),
+        Ok("halves") => Ok(true),
+        Ok(other) => Err(TtError::unsupported(format!(
+            "TT_ROW_PARALLEL={other}: `chain` (the default: one `K` chain a product) or `halves` \
+             (the Megatron layout's two `K` halves, added in F32 and rounded once)"
+        ))),
+    }
+}
+
+/// Where a row-parallel weight of `K` rows (`segments`, one `(K, unit)`: `o`'s by a key/value
+/// head's query heads, `down`'s by tile columns) splits: card 0's rows `0..h`, card 1's `h..K`,
+/// `h` = [`deal_units`]'s first half, a whole number of units (so of tiles). `None` where one card
+/// would hold nothing (one unit: the weight stays whole, its products one chain). Refused by name:
+/// more than one segment, a unit not whole tiles ([`check_units`]).
+pub fn row_split(segments: &[(usize, usize)]) -> Result<Option<usize>, TtError> {
+    check_units(segments)?;
+    if segments.len() != 1 {
+        return Err(TtError::unsupported(format!(
+            "tensor parallelism: a weight split along its rows (`K`) in {} segments \
+             {segments:?} (one: a row-parallel projection's `K` is one matrix's)",
+            segments.len()
+        )));
+    }
+    let (first, second) = (deal_units(segments, 0), deal_units(segments, 1));
+    match (first.first(), second.first()) {
+        (Some(&(0, h)), Some(_)) if h % 32 == 0 => Ok(Some(h)),
+        (Some(&(0, h)), Some(_)) => Err(TtError::unsupported(format!(
+            "tensor parallelism: a `K` split at row {h}, not on a tile boundary"
+        ))),
+        _ => Ok(None),
+    }
 }
 
 /// Card `c`'s columns of a split of `widths` (segments side by side): `(first column, width)` a
@@ -498,6 +609,19 @@ struct Gather {
     trace: Option<u64>,
 }
 
+/// A row-parallel weight read by anything but a product with it as `B`: refused by name.
+fn row_parts_refused(p: &RowParts, op: &str) -> TtError {
+    TtError::unsupported(format!(
+        "tensor parallelism: a weight split over the cards by its rows ([{}, {}], the Megatron \
+         layout's `o` or `down`: `place_split` along `K`, card 0 rows {}..{}) is read only as a \
+         product's `B`, untransposed, by at most 32 rows of `A`, not by {op}",
+        p.rows,
+        p.cols,
+        p.k[0].0,
+        p.k[0].0 + p.k[0].1
+    ))
+}
+
 /// Each buffer id of one card, for an op's arguments.
 struct Map<'a> {
     placed: &'a HashMap<BufferId, Placed>,
@@ -528,6 +652,7 @@ impl Map<'_> {
                  chunk's batched products), not by {}",
                 "tensor parallelism", p.rows, p.cols, self.op
             ))),
+            Some(Placed::RowParts(p)) => Err(row_parts_refused(p, self.op)),
             Some(Placed::Rows(r)) => match self.rows {
                 Some(seen) => {
                     seen.borrow_mut().push(r.clone());
@@ -654,6 +779,19 @@ where
             }
             Err(_) => {}
         }
+        match std::env::var("TT_TP_LAYOUT").as_deref() {
+            Ok("megatron") => probe_layout_megatron(true),
+            Ok("columns") => probe_layout_megatron(false),
+            Ok(other) => {
+                return Err(TtError::Device(format!(
+                    "TT_TP_LAYOUT={other}: `columns` (the default: every projection split by its \
+                     columns, T4 item 13a) or `megatron` (`o` and `down` by their `K` rows, one \
+                     cross-card sum after attention and one after the MLP, item 14)"
+                )))
+            }
+            Err(_) => {}
+        }
+        row_parallel_halves()?;
         match std::env::var("TT_TP_GATHER").as_deref() {
             Ok("at-once") => probe_gather_at_once(true),
             Ok("lazy") => probe_gather_at_once(false),
@@ -1021,6 +1159,7 @@ where
                 "tensor parallelism: a tensor split over the cards by columns (a weight by \
                  `place_split`, a KV cache by `place_heads`) cannot be read back whole",
             )),
+            Some(Placed::RowParts(p)) => Err(row_parts_refused(p, "a read back")),
             Some(Placed::Rows(_)) => Err(TtError::unsupported(format!(
                 "tensor parallelism: buffer {id} holds each card's rows of attention by head \
                  (never gathered) and cannot be read back whole"
@@ -1041,6 +1180,25 @@ where
             BufferId,
         ) -> Result<(BufferId, [usize; 2]), TtError>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let Some(Placed::RowParts(r)) = self.placed.get(&id).cloned() {
+            // Each card's rows, the op once on them.
+            let mut ids = [0; 2];
+            for c in 0..2 {
+                let (pid, dims) = f(&mut self.bufs[c], self.mesh.card(c), r.ids[c])?;
+                ids[c] = pid;
+                if dims != [r.k[c].1, r.cols] {
+                    for i in 0..=c {
+                        self.bufs[i].free(self.mesh.card(i), ids[i]);
+                    }
+                    return Err(TtError::Device(format!(
+                        "tensor parallelism: {op} of a card's [{}, {}] rows made [{}, {}]",
+                        r.k[c].1, r.cols, dims[0], dims[1]
+                    )));
+                }
+            }
+            let dims = [r.rows, r.cols];
+            return Ok((self.name(Placed::RowParts(RowParts { ids, ..r })), dims));
+        }
         let Some(Placed::Parts(p)) = self.placed.get(&id).cloned() else {
             return self.rep_op(op, |b, s, m| f(b, s, m.id(id)?));
         };
@@ -2034,6 +2192,179 @@ where
         Ok(())
     }
 
+    /// `id`'s rows dealt over the cards (the Megatron layout, T4 item 14): card 0 its rows
+    /// `0..h`, card 1 `h..K` ([`row_split`] of `segments`), each a tensor of its own copied out of
+    /// its replicated buffer, which is freed. A weight one card would hold all of stays
+    /// replicated. `perturb`: [`probe_perturb_next_split`]'s control (card 1's rows doubled).
+    fn place_rows(
+        &mut self,
+        id: BufferId,
+        segments: &[(usize, usize)],
+        perturb: bool,
+    ) -> Result<(), TtError> {
+        self.gather(id)?;
+        let ids = match self.placed.get(&id) {
+            Some(Placed::Rep(ids)) => *ids,
+            Some(_) => {
+                return Err(TtError::Device(format!(
+                    "tensor parallelism: buffer {id} is split already"
+                )))
+            }
+            None => return Err(TtError::Device(format!("no device buffer {id}"))),
+        };
+        let [rows, cols] = {
+            let t = self.bufs[0].operand(ids[0])?;
+            [t.rows, t.cols]
+        };
+        if segments.iter().map(|s| s.0).sum::<usize>() != rows {
+            return Err(TtError::Device(format!(
+                "tensor parallelism: segments {segments:?} do not make the weight's {rows} rows"
+            )));
+        }
+        let Some(h) = row_split(segments)? else {
+            return Ok(());
+        };
+        let k = [(0, h), (h, rows - h)];
+        let mut parts = [BufferId::MAX; 2];
+        let made = (|| -> Result<(), TtError> {
+            for c in 0..2 {
+                let (k0, kc) = k[c];
+                let moves = [BlockMove {
+                    from: [k0, 0],
+                    to: [0, 0],
+                    extent: [kc, cols],
+                    transposed: false,
+                }];
+                let (pid, _) =
+                    self.bufs[c].copy_blocks(self.mesh.card(c), ids[c], &moves, [kc, cols])?;
+                parts[c] = pid;
+                if perturb && c == 1 {
+                    let s = self.mesh.card(1);
+                    let (scaled, _) =
+                        self.bufs[1].eltwise(s, tt_kernels::kind::MUL_SCALAR, 2.0, pid, None)?;
+                    self.bufs[1].free(self.mesh.card(1), pid);
+                    parts[1] = scaled;
+                }
+            }
+            Ok(())
+        })();
+        for c in 0..2 {
+            if made.is_err() && parts[c] != BufferId::MAX {
+                self.bufs[c].free(self.mesh.card(c), parts[c]);
+            }
+            self.bufs[c].free(self.mesh.card(c), ids[c]);
+        }
+        made?;
+        self.placed.insert(
+            id,
+            Placed::RowParts(RowParts {
+                rows,
+                cols,
+                k,
+                ids: parts,
+            }),
+        );
+        Ok(())
+    }
+
+    /// `A @ B` over a row-parallel `B` (the Megatron layout, T4 item 14): each card its `K` half,
+    /// `A`'s columns `k[c]` times its rows of `B`, into its block of an F32 partials destination
+    /// (`Session::matmul_dram_half_into`: `[m, 2 np]`, card 0's at column 0, card 1's at `np`);
+    /// one exchange of the partials (each card's block into the same block on the other); then on
+    /// both cards the halves added, card 0's first, rounded once at the pack to `out`
+    /// (`Session::halves_sum_as`): replicated, the same bits on both cards, and one card's
+    /// `TT_ROW_PARALLEL=halves` product bit for bit. `A` held split by those same `K` halves (the
+    /// context by head, `silu * up`) is read where it lies, no gather; any other `A` is gathered
+    /// first and each card reads its columns of the whole: the same halves either way.
+    #[allow(clippy::too_many_arguments)]
+    fn row_product(
+        &mut self,
+        a: BufferId,
+        ta: bool,
+        r: RowParts,
+        tb: bool,
+        fidelity: Fidelity,
+        out: Elem,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if ta || tb {
+            return Err(row_parts_refused(&r, "a transposed product"));
+        }
+        let (route, budget) = (self.route, self.budget);
+        let local = match self.placed.get(&a) {
+            Some(Placed::Pending(p))
+                if (0..2).all(|c| merged(p.cols[c].clone()) == vec![r.k[c]]) =>
+            {
+                Some(p.ids)
+            }
+            _ => None,
+        };
+        let a_ids =
+            match local {
+                Some(ids) => ids,
+                None => {
+                    self.gather_for(a, "a row-parallel product's A")?;
+                    match self.placed.get(&a) {
+                        Some(Placed::Rep(ids)) => *ids,
+                        _ => return Err(TtError::unsupported(
+                            "tensor parallelism: a row-parallel product's `A` neither replicated \
+                             nor split by its `K` halves",
+                        )),
+                    }
+                }
+            };
+        let ta0 = self.bufs[0].operand(a_ids[0])?;
+        let (m, k, n) = (ta0.rows, ta0.cols, r.cols);
+        if k != r.rows {
+            return Err(TtError::Device(format!(
+                "tensor parallelism: a product of [{m}, {k}] by [{}, {n}]",
+                r.rows
+            )));
+        }
+        if !(1..=32).contains(&m) {
+            return Err(row_parts_refused(&r, &format!("a product of {m} rows")));
+        }
+        let np = n.div_ceil(32) * 32;
+        let made = intern(format!("row-parallel product {m}x{k}x{n}'s partials"));
+        let (id, whole) = self.destination(m, 2 * np, Elem::F32)?;
+        let off = K_HALF_OFF.load(std::sync::atomic::Ordering::Relaxed);
+        let result = (|| -> Result<(BufferId, [usize; 2]), TtError> {
+            for c in 0..2 {
+                let a_c = self.bufs[c].operand(a_ids[c])?;
+                let half = self.bufs[c].operand(r.ids[c])?;
+                // The negative control: card 1's half of `A` one tile column early.
+                let k0 = r.k[c].0 - if off && c == 1 { 32 } else { 0 };
+                let into = whole[c].run_view(c * np, m, n).map_err(TtError::from)?;
+                self.mesh
+                    .card(c)
+                    .matmul_dram_half_into(&a_c, k0, &half, route, fidelity, budget, &into)
+                    .map_err(TtError::from)?;
+            }
+            let ids = self.rep_ids(id)?;
+            self.placed.insert(
+                id,
+                Placed::Pending(Pending {
+                    ids,
+                    cols: [vec![(0, np)], vec![(np, np)]],
+                    made,
+                }),
+            );
+            self.gather_for(id, "the halves' sum")?;
+            let at = match HALVES_SWAPPED.load(std::sync::atomic::Ordering::Relaxed) {
+                true => [np, 0],
+                false => [0, np],
+            };
+            let sums = self.each("the halves' sum", |bf, s, mp| {
+                let t = bf.operand(mp.id(id)?)?;
+                let sum = s.halves_sum_as(&t, at, n, out).map_err(TtError::from)?;
+                Ok(bf.insert_any(sum))
+            })?;
+            self.rep(sums)
+        })();
+        // Its readers are issued; free again two exchanges on (module docs).
+        self.free(id);
+        result
+    }
+
     /// `op(A) @ op(B)` with a result of `out`: split over the cards where `B` is (module docs),
     /// else on both cards whole.
     fn product(
@@ -2045,6 +2376,12 @@ where
         fidelity: Fidelity,
         out: Elem,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let Some(Placed::RowParts(r)) = self.placed.get(&b).cloned() {
+            return self.row_product(a, ta, r, tb, fidelity, out);
+        }
+        if let Some(Placed::RowParts(r)) = self.placed.get(&a) {
+            return Err(row_parts_refused(r, "a product's `A`"));
+        }
         let (route, budget) = (self.route, self.budget);
         let a_ids = self
             .gather_for(a, "a product's A")
@@ -2125,6 +2462,7 @@ where
                 }
             }
             Some(Placed::Pending(_)) => unreachable!("gathered above"),
+            Some(Placed::RowParts(_)) => unreachable!("a row-parallel product above"),
             Some(Placed::Rows(_)) => {
                 return Err(TtError::unsupported(format!(
                     "tensor parallelism: buffer {b} holds each card's rows of attention by head, \
@@ -2273,10 +2611,42 @@ where
         dim: usize,
         segments: &[(usize, usize)],
     ) -> Result<(), TtError> {
+        let perturb = PERTURB.swap(false, std::sync::atomic::Ordering::Relaxed);
+        if dim == 0 {
+            // A row-parallel projection (`o`, `down`): by its rows in the Megatron layout (T4
+            // item 14); else its columns dealt by tile columns as any weight's (13a, v1).
+            if megatron() {
+                return self.place_rows(id, segments, perturb);
+            }
+            if row_parallel_halves()? {
+                return Err(TtError::unsupported(
+                    "TT_ROW_PARALLEL=halves on two cards in the columns layout: the halves' \
+                     arithmetic on two cards is the Megatron layout (TT_TP_LAYOUT=megatron)",
+                ));
+            }
+            check_units(segments)?;
+            let cols = match self.placed.get(&id) {
+                Some(Placed::Rep(ids)) => self.bufs[0].operand(ids[0])?.cols,
+                Some(_) => {
+                    return Err(TtError::Device(format!(
+                        "tensor parallelism: buffer {id} is split already"
+                    )))
+                }
+                None => return Err(TtError::Device(format!("no device buffer {id}"))),
+            };
+            return self.place_parts(id, &[(cols, 32)], perturb);
+        }
         if dim != 1 {
             return Err(TtError::unsupported(format!(
-                "tensor parallelism: a weight split along dimension {dim} (its columns, 1, only)"
+                "tensor parallelism: a weight split along dimension {dim} (its rows, 0, or its \
+                 columns, 1)"
             )));
+        }
+        if row_parallel_halves()? && !megatron() {
+            return Err(TtError::unsupported(
+                "TT_ROW_PARALLEL=halves on two cards in the columns layout: the halves' \
+                 arithmetic on two cards is the Megatron layout (TT_TP_LAYOUT=megatron)",
+            ));
         }
         check_units(segments)?;
         // v1 deals by tile columns: its products are gathered at once, whoever reads them.
@@ -2285,7 +2655,6 @@ where
             true => segments.iter().map(|&(w, _)| (w, 32)).collect(),
             false => segments.to_vec(),
         };
-        let perturb = PERTURB.swap(false, std::sync::atomic::Ordering::Relaxed);
         self.place_parts(id, &segments, perturb)
     }
 
@@ -2375,6 +2744,7 @@ where
             Placed::Parts(parts) => (0..2)
                 .filter_map(|c| parts.cards[c].first().map(|part| (c, part.id)))
                 .collect(),
+            Placed::RowParts(r) => vec![(0, r.ids[0]), (1, r.ids[1])],
         };
         for (c, i) in card_ids {
             self.bufs[c].free(self.mesh.card(c), i);
@@ -2568,6 +2938,13 @@ where
         b: Option<BlockArg>,
         c: Option<BlockArg>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        // F32 operands split alike stay split (the reference route's `silu * up`, `down`'s `K`
+        // halves in the Megatron layout), as `eltwise_blocks_as`'s do.
+        if c.is_none() {
+            if let Some(r) = self.split_eltwise(op, a, b, false)? {
+                return Ok(r);
+            }
+        }
         let whole_rows = self.rows_whole(&[Some(a), b, c]);
         let run = |bf: &mut DramBuffers, s: &mut Session<T>, m: &Map<'_>| {
             bf.eltwise_blocks(s, op, m.blk(a)?, m.oblk(b)?, m.oblk(c)?)

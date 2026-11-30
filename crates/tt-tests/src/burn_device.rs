@@ -476,6 +476,15 @@ fn sim_chips_factory(
         fn free(&mut self, id: burn_tt::BufferId) {
             self.buffers.free(&mut self.session, id)
         }
+        fn place_split(
+            &mut self,
+            id: burn_tt::BufferId,
+            dim: usize,
+            segments: &[(usize, usize)],
+        ) -> Result<(), TtError> {
+            self.buffers
+                .place_split(&mut self.session, id, dim, segments)
+        }
         fn matmul_dram(
             &mut self,
             a: burn_tt::BufferId,

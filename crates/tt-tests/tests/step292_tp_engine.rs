@@ -409,8 +409,8 @@ fn a_split_weight_is_read_by_a_product_alone() {
             "segments short of the columns"
         );
         assert!(
-            e.place_split(other, 0, &[(k, 32)]).is_err(),
-            "along the rows"
+            e.place_split(other, 2, &[(k, 32)]).is_err(),
+            "along a third dimension"
         );
         let x = e.upload(&fractions(22, k), 1, k).unwrap();
         named(e.matmul_dram(w, false, x, false), "a split `A`");
@@ -2030,5 +2030,387 @@ fn a_fused_weights_card_runs_one_product() {
                 e.free(b);
             }
         }
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Megatron layout (`docs/plans/tensor-parallelism.md` T4 item 14): a row-parallel weight
+// (`place_split` along `dim` 0) dealt by its `K` rows, each card its half's F32 partial, one
+// exchange of the partials, the halves added on both cards, card 0's first, rounded once. Gated
+// bit for bit against the one-card oracle (`Session::matmul_dram_halves_as`, what
+// `TT_ROW_PARALLEL=halves` runs on one card) on card 0's session alone, and against the host
+// (integers).
+
+/// One row-parallel case: `[m, k] @ [k, n]`, `K` dealt in units of `unit`.
+#[derive(Clone, Copy, Debug)]
+struct RowCase {
+    m: usize,
+    k: usize,
+    n: usize,
+    unit: usize,
+}
+
+const ROW_CASES: [RowCase; 3] = [
+    // A decode row; `o`'s shape scaled down, `K` dealt by heads of 64 (128 + 128).
+    RowCase {
+        m: 1,
+        k: 256,
+        n: 96,
+        unit: 64,
+    },
+    // Uneven halves, the second ragged (128 + 72), and a ragged `N`.
+    RowCase {
+        m: 7,
+        k: 200,
+        n: 72,
+        unit: 32,
+    },
+    // A chunk's 32 rows, halves of 3 and 2 tiles.
+    RowCase {
+        m: 32,
+        k: 160,
+        n: 64,
+        unit: 32,
+    },
+];
+
+impl RowCase {
+    /// Where `K` splits: as the engine deals it.
+    fn h(&self) -> usize {
+        burn_tt::tp::row_split(&[(self.k, self.unit)])
+            .unwrap()
+            .unwrap()
+    }
+}
+
+/// The one-card oracle on card 0's session alone: `a` (`[m, k]`) times `w` (`[k, n]`) held as its
+/// rows `0..h` and `h..k`, each stored BFP8 if asked, as `TT_ROW_PARALLEL=halves` runs it.
+fn row_oracle(e: &mut E<'_>, rc: RowCase, a: &[f32], w: &[f32], bfp8: bool) -> Vec<u32> {
+    let RowCase { m, k, n, .. } = rc;
+    let h = rc.h();
+    let s = e.mesh().card(0);
+    let ta = s.upload(a, m, k).unwrap();
+    let mut halves = Vec::new();
+    for (r0, rows) in [(0, h), (h, k - h)] {
+        let t = s.upload(&w[r0 * n..(r0 + rows) * n], rows, n).unwrap();
+        halves.push(match bfp8 {
+            true => {
+                let stored = s.store_bfp(&t, tt_kernels::bfp::BfpFormat::Bfp8).unwrap();
+                s.free(t).unwrap();
+                stored
+            }
+            false => t,
+        });
+    }
+    let out = s
+        .matmul_dram_halves_as(
+            &ta,
+            [&halves[0], &halves[1]],
+            SrcRoute::Tf32FromFp32,
+            Fidelity::HiFi4,
+            1 << 40,
+            tt_kernels::tensor::Elem::F32,
+        )
+        .unwrap();
+    let got = s.download_bits(&out).unwrap();
+    for t in [ta, out].into_iter().chain(halves) {
+        s.free(t).unwrap();
+    }
+    got
+}
+
+/// `w` placed as a row-parallel weight (and stored BFP8 if asked): its id.
+fn row_weight(e: &mut E<'_>, rc: RowCase, w: &[f32], bfp8: bool) -> BufferId {
+    let id = e.upload(w, rc.k, rc.n).unwrap();
+    e.place_split(id, 0, &[(rc.k, rc.unit)]).unwrap();
+    if !bfp8 {
+        return id;
+    }
+    let (stored, _) = e
+        .cast_bfp(id, Some(tt_kernels::bfp::BfpFormat::Bfp8))
+        .unwrap();
+    e.free(id);
+    stored
+}
+
+/// A row-parallel product on two cards is the one-card oracle bit for bit (fractions) and the
+/// host's exact product (integers), F32 and BFP8 `B`, 1, 7 and 32 rows, even and ragged `K`
+/// halves, a ragged `N`: with `A` replicated (each card reads its `K` columns of the whole), and
+/// with `A` held split by those same halves (a column-split product's result, as attention's
+/// context and `silu * up` are): no gather of `A`, **one exchange a product**, the partials'.
+#[test]
+fn row_parallel_products_are_the_one_card_oracle() {
+    with_engine(12, 1024, |e| {
+        burn_tt::tp::probe_layout_megatron(true);
+        for rc in ROW_CASES {
+            let RowCase { m, k, n, unit } = rc;
+            for exact in [false, true] {
+                for bfp8 in [false, true] {
+                    let what = format!("{rc:?}, exact {exact}, BFP8 {bfp8}");
+                    let (a, w) = match exact {
+                        false => (fractions(60, m * k), fractions(61, k * n)),
+                        true => (integers(62, m * k), integers(63, k * n)),
+                    };
+                    let x = e.upload(&a, m, k).unwrap();
+                    let b = row_weight(e, rc, &w, bfp8);
+                    let before = e.exchanges();
+                    let got = product(e, x, b);
+                    assert_eq!(e.exchanges() - before, 1, "{what}: one exchange");
+                    let want = row_oracle(e, rc, &a, &w, bfp8);
+                    assert_eq!(bits(&got), want, "{what}: against the one-card oracle");
+                    if exact {
+                        assert_eq!(
+                            bits(&got),
+                            bits(&host_matmul(&a, &w, m, k, n)),
+                            "{what}: against the host"
+                        );
+                    }
+                    // `A` held split by the same `K` halves: `x0 @ wc`, `wc` dealt by columns in
+                    // `K`'s units.
+                    let k0 = 64;
+                    let (a0, wc) = match exact {
+                        false => (fractions(64, m * k0), fractions(65, k0 * k)),
+                        true => (integers(66, m * k0), integers(67, k0 * k)),
+                    };
+                    let x0 = e.upload(&a0, m, k0).unwrap();
+                    let c = e.upload(&wc, k0, k).unwrap();
+                    e.place_split(c, 1, &[(k, unit)]).unwrap();
+                    let (y, _) = e.matmul_dram(x0, false, c, false).unwrap();
+                    let before = e.exchanges();
+                    let got = product(e, y, b);
+                    assert_eq!(
+                        e.exchanges() - before,
+                        1,
+                        "{what}: `A` split alike is not gathered"
+                    );
+                    // One card's `y`: the plain product, as the split one is bit for bit.
+                    let s = e.mesh().card(0);
+                    let (t0, tc) = (s.upload(&a0, m, k0).unwrap(), s.upload(&wc, k0, k).unwrap());
+                    let ty = s
+                        .matmul_dram(
+                            &t0,
+                            false,
+                            &tc,
+                            false,
+                            SrcRoute::Tf32FromFp32,
+                            Fidelity::HiFi4,
+                            1 << 40,
+                        )
+                        .unwrap();
+                    let y_one = s.download(&ty).unwrap();
+                    for t in [t0, tc, ty] {
+                        s.free(t).unwrap();
+                    }
+                    let want = row_oracle(e, rc, &y_one, &w, bfp8);
+                    assert_eq!(bits(&got), want, "{what}: `A` split, against the oracle");
+                    for id in [x, b, x0, c, y] {
+                        e.free(id);
+                    }
+                }
+            }
+        }
+        burn_tt::tp::probe_layout_megatron(false);
+    });
+}
+
+/// **Negative control:** card 1's `K` half of `A` read one tile column early
+/// (`tp::probe_k_half_one_tile_off`) is neither the oracle nor the host's product. **A check,
+/// not a control:** the halves added card 1's first (`tp::probe_halves_card1_first`) are the
+/// same bits (two IEEE terms commute). A weight dealt by a negative control's doubled card-1
+/// rows (`probe_perturb_next_split`) changes the product. A weight of one unit stays whole (its
+/// product one chain, no exchange). In the columns layout (the default) a row-parallel weight is
+/// dealt by its columns, bit for bit the plain product.
+#[test]
+fn row_parallel_controls_bite() {
+    with_engine(12, 1024, |e| {
+        burn_tt::tp::probe_layout_megatron(true);
+        // Whole-tile halves: the second can move a tile early.
+        let rc = ROW_CASES[0];
+        let RowCase { m, k, n, .. } = rc;
+        let (a, w) = (integers(70, m * k), integers(71, k * n));
+        let exact = bits(&host_matmul(&a, &w, m, k, n));
+        let x = e.upload(&a, m, k).unwrap();
+        let b = row_weight(e, rc, &w, false);
+        burn_tt::tp::probe_k_half_one_tile_off(true);
+        let off = product(e, x, b);
+        burn_tt::tp::probe_k_half_one_tile_off(false);
+        assert_ne!(
+            bits(&off),
+            exact,
+            "a K half one tile off, and the product was exact"
+        );
+        let (af, wf) = (fractions(72, m * k), fractions(73, k * n));
+        let xf = e.upload(&af, m, k).unwrap();
+        let bf = row_weight(e, rc, &wf, false);
+        let want = row_oracle(e, rc, &af, &wf, false);
+        burn_tt::tp::probe_halves_card1_first(true);
+        let swapped = product(e, xf, bf);
+        burn_tt::tp::probe_halves_card1_first(false);
+        assert_eq!(bits(&swapped), want, "two halves added card 1's first");
+        burn_tt::tp::probe_perturb_next_split();
+        let doubled = row_weight(e, rc, &w, false);
+        assert_ne!(
+            bits(&product(e, x, doubled)),
+            exact,
+            "card 1's rows doubled, and the product was exact"
+        );
+        // One unit of `K`: nothing to share, one chain on both cards.
+        let one = RowCase {
+            m: 1,
+            k: 64,
+            n: 64,
+            unit: 64,
+        };
+        let (a1, w1) = (fractions(74, 64), fractions(75, 64 * 64));
+        let x1 = e.upload(&a1, 1, 64).unwrap();
+        let b1 = e.upload(&w1, 64, 64).unwrap();
+        e.place_split(b1, 0, &[(one.k, one.unit)]).unwrap();
+        let before = e.exchanges();
+        let got = product(e, x1, b1);
+        assert_eq!(e.exchanges(), before, "a weight of one unit is not dealt");
+        let s = e.mesh().card(0);
+        let (t1, tw) = (
+            s.upload(&a1, 1, 64).unwrap(),
+            s.upload(&w1, 64, 64).unwrap(),
+        );
+        let plain = s
+            .matmul_dram(
+                &t1,
+                false,
+                &tw,
+                false,
+                SrcRoute::Tf32FromFp32,
+                Fidelity::HiFi4,
+                1 << 40,
+            )
+            .unwrap();
+        assert_eq!(bits(&got), s.download_bits(&plain).unwrap(), "one chain");
+        // The columns layout: dealt by its columns, the plain product.
+        burn_tt::tp::probe_layout_megatron(false);
+        let bc = e.upload(&wf, k, n).unwrap();
+        e.place_split(bc, 0, &[(k, 32)]).unwrap();
+        let parts = e.probe_parts(bc).expect("dealt by columns");
+        assert_eq!(parts[0][0].0, 0);
+        assert_eq!(parts[1][0].0, 64, "card 1's columns from 64");
+        let got = product(e, xf, bc);
+        let (ta, tb) = (s_upload(e, &af, m, k), s_upload(e, &wf, k, n));
+        let s = e.mesh().card(0);
+        let plain = s
+            .matmul_dram(
+                &ta,
+                false,
+                &tb,
+                false,
+                SrcRoute::Tf32FromFp32,
+                Fidelity::HiFi4,
+                1 << 40,
+            )
+            .unwrap();
+        assert_eq!(bits(&got), s.download_bits(&plain).unwrap(), "columns");
+    });
+}
+
+fn s_upload(e: &mut E<'_>, v: &[f32], rows: usize, cols: usize) -> tt_kernels::tensor::DramTensor {
+    e.mesh().card(0).upload(v, rows, cols).unwrap()
+}
+
+/// What a row-parallel weight cannot be is refused by name: read by an element-wise op, a
+/// reduction, a download, transposed, as a product's `A`, by 33 rows; split twice; dealt in two
+/// segments, or in units not whole tiles; and `TT_ROW_PARALLEL=halves` on two cards in the
+/// columns layout (the halves on two cards are the Megatron layout). The engine works after.
+#[test]
+fn a_row_parallel_weight_is_read_by_a_product_alone() {
+    with_engine(4, 64, |e| {
+        burn_tt::tp::probe_layout_megatron(true);
+        let (k, n) = (128, 64);
+        let w = e.upload(&fractions(80, k * n), k, n).unwrap();
+        e.place_split(w, 0, &[(k, 32)]).unwrap();
+        let named = |r: Result<(BufferId, [usize; 2]), burn_tt::TtError>, what: &str| {
+            let err = r.err().unwrap_or_else(|| panic!("{what}: not refused"));
+            assert!(err.to_string().contains("by its rows"), "{what}: {err}");
+        };
+        named(
+            e.eltwise(tt_kernels::kind::ADD_SCALAR, 1.0, w, None),
+            "an element-wise op",
+        );
+        named(e.sum_rows(w), "a reduction");
+        let err = e.download(w).unwrap_err().to_string();
+        assert!(err.contains("by its rows"), "a download: {err}");
+        let x = e.upload(&fractions(81, k), 1, k).unwrap();
+        named(e.matmul_dram(x, false, w, true), "transposed");
+        let xt = e.upload(&fractions(82, n), 1, n).unwrap();
+        named(e.matmul_dram(w, true, xt, false), "as `A`");
+        let tall = e.upload(&fractions(83, 33 * k), 33, k).unwrap();
+        named(e.matmul_dram(tall, false, w, false), "33 rows");
+        assert!(e.place_split(w, 0, &[(k, 32)]).is_err(), "a second split");
+        let other = e.upload(&fractions(84, k * n), k, n).unwrap();
+        let err = e
+            .place_split(other, 0, &[(64, 32), (64, 32)])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("segments"), "two segments: {err}");
+        let err = e.place_split(other, 0, &[(k, 48)]).unwrap_err().to_string();
+        assert!(err.contains("units of 48"), "a unit of 48: {err}");
+        burn_tt::tp::probe_layout_megatron(false);
+        burn_tt::tp::set_row_parallel_halves(true);
+        let err = e.place_split(other, 0, &[(k, 32)]).unwrap_err().to_string();
+        assert!(err.contains("TT_ROW_PARALLEL=halves"), "{err}");
+        burn_tt::tp::set_row_parallel_halves(false);
+        burn_tt::tp::probe_layout_megatron(true);
+        let (c, dims) = e.matmul_dram(x, false, w, false).unwrap();
+        assert_eq!(dims, [1, n]);
+        e.download(c).unwrap();
+    });
+}
+
+/// A chain over a row-parallel weight captured in a trace (a column-split product, its result
+/// held split, then the row-parallel product reading it where it lies) replays with new inputs
+/// as fresh runs: the host's exact products, every round.
+#[test]
+fn traced_row_parallel_products_replay_as_fresh_runs() {
+    with_engine(12, 1024, |e| {
+        burn_tt::tp::probe_layout_megatron(true);
+        let (k0, k, n) = (256, 512, 256);
+        let wc = integers(90, k0 * k);
+        let wr: Vec<f32> = integers(91, k * n);
+        let c = e.upload(&wc, k0, k).unwrap();
+        e.place_split(c, 1, &[(k, 64)]).unwrap();
+        let r = e.upload(&wr, k, n).unwrap();
+        e.place_split(r, 0, &[(k, 64)]).unwrap();
+        let x = e.upload(&integers(92, k0), 1, k0).unwrap();
+        e.begin_trace().unwrap();
+        let (y, _) = e.matmul_dram(x, false, c, false).unwrap();
+        // Scaled so the second product stays exact in TF32 (2^-6 is exact), on each card's
+        // columns: still split by `K`'s halves, read where it lies.
+        let scale = tt_kernels::tensor::Eltwise {
+            kind: tt_kernels::kind::MUL_SCALAR,
+            scalar: 1.0 / 64.0,
+            scalar2: 0.0,
+        };
+        let (hy, _) = e.eltwise_op_as(scale, y, None, None, false).unwrap();
+        let before = e.exchanges();
+        let (z, _) = e.matmul_dram(hy, false, r, false).unwrap();
+        assert_eq!(e.exchanges() - before, 1, "the partials' exchange alone");
+        let trace = e.end_trace().unwrap();
+        for round in 0..3u64 {
+            let a = integers(93 + round, k0);
+            let run = e
+                .run_generic_trace(
+                    trace,
+                    &[(x, InputPayload::F32(a.clone()))],
+                    &[(z, OutputKind::F32)],
+                )
+                .unwrap();
+            let want: Vec<f32> = host_matmul(&a, &wc, 1, k0, k)
+                .iter()
+                .map(|v| v / 64.0)
+                .collect();
+            let want = host_matmul(&want, &wr, 1, k, n);
+            let OutputPayload::F32(got) = &run.outputs[0] else {
+                panic!("an F32 output");
+            };
+            assert_eq!(bits(got), bits(&want), "round {round}");
+        }
+        e.release_trace(trace);
     });
 }

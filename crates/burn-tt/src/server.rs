@@ -183,12 +183,22 @@ pub trait Engine {
     /// along `dim` (`[q, k, v]`, `[gate, up]`, or the whole), each dealt over the cards in whole
     /// units (32, a tile column; a head's or a key/value head's query heads' width, so that a
     /// head's columns stay on one card). One card holds everything: nothing to do.
+    ///
+    /// `dim` 0 names a row-parallel projection (`o`, `down`: `segments` its `K`, split where its
+    /// `A`'s producer deals its columns): one card holds it whole, unless
+    /// `TT_ROW_PARALLEL=halves` asks for the Megatron layout's arithmetic on one card (T4 item 14,
+    /// `DramBuffers::place_split`), which an engine without resident buffers refuses by name.
     fn place_split(
         &mut self,
         _id: BufferId,
-        _dim: usize,
+        dim: usize,
         _segments: &[(usize, usize)],
     ) -> Result<(), TtError> {
+        if dim == 0 && crate::tp::row_parallel_halves()? {
+            return Err(TtError::unsupported(
+                "TT_ROW_PARALLEL=halves on an engine that holds no weight as two `K` halves",
+            ));
+        }
         Ok(())
     }
     /// Place a model's state `id` (a KV cache's `[positions, kv_heads head_dim]` matrix) by its
@@ -953,9 +963,108 @@ pub struct DramBuffers {
     /// While the profile mode is on: each replay's input write, replay and output read, by the
     /// session's trace number.
     replay_times: Option<std::collections::BTreeMap<u64, Vec<[std::time::Duration; 3]>>>,
+    /// Row-parallel weights held as two `K` row blocks (`TT_ROW_PARALLEL=halves`, the Megatron
+    /// layout's one-card oracle: [`DramBuffers::place_split`]): each weight's id and its halves'.
+    halves: HashMap<BufferId, [BufferId; 2]>,
 }
 
 impl DramBuffers {
+    /// [`Engine::place_split`] on one card: nothing, unless `TT_ROW_PARALLEL=halves`
+    /// (`crate::tp::set_row_parallel_halves`) and `dim` is 0 (a row-parallel projection, `o` or
+    /// `down`): then the weight is held as two `K` row blocks split where two cards in the
+    /// Megatron layout split it (`crate::tp::row_split`), and every product over it is the halves'
+    /// arithmetic (`Session::matmul_dram_halves_as`), bit for bit the two cards' (T4 item 14). The
+    /// halves are read only as a product's `B`, cast (stored) half by half, and freed together;
+    /// anything else is refused by name.
+    pub fn place_split<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        id: BufferId,
+        dim: usize,
+        segments: &[(usize, usize)],
+    ) -> Result<(), TtError> {
+        if dim != 0 || !crate::tp::row_parallel_halves()? {
+            return Ok(());
+        }
+        let [rows, cols] = {
+            let t = self.operand(id)?;
+            [t.rows, t.cols]
+        };
+        if segments.iter().map(|s| s.0).sum::<usize>() != rows {
+            return Err(TtError::Device(format!(
+                "row-parallel halves: segments {segments:?} do not make the weight's {rows} rows"
+            )));
+        }
+        let Some(h) = crate::tp::row_split(segments)? else {
+            return Ok(());
+        };
+        let mut halves = [BufferId::MAX; 2];
+        for (c, (k0, kc)) in [(0, h), (h, rows - h)].into_iter().enumerate() {
+            let moves = [BlockMove {
+                from: [k0, 0],
+                to: [0, 0],
+                extent: [kc, cols],
+                transposed: false,
+            }];
+            match self.copy_blocks(s, id, &moves, [kc, cols]) {
+                Ok((half, _)) => halves[c] = half,
+                Err(e) => {
+                    if c == 1 {
+                        self.free(s, halves[0]);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        self.free(s, id);
+        self.halves.insert(id, halves);
+        Ok(())
+    }
+
+    /// A weight held as halves read by anything but a product with it as `B`.
+    fn halves_refused(&self, id: BufferId) -> TtError {
+        let dims = |i: BufferId| {
+            self.operand(i)
+                .map(|t| [t.rows, t.cols])
+                .unwrap_or_default()
+        };
+        let h = self.halves[&id];
+        TtError::unsupported(format!(
+            "row-parallel halves (TT_ROW_PARALLEL=halves): buffer {id}, a weight held as two `K` \
+             row blocks {:?} and {:?}, is read only as a product's `B`, untransposed, by at most \
+             32 rows of `A`",
+            dims(h[0]),
+            dims(h[1])
+        ))
+    }
+
+    /// `f` on each half of a weight held as halves, the results a weight held as halves.
+    fn per_half<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        id: BufferId,
+        mut f: impl FnMut(
+            &mut Self,
+            &mut Session<T>,
+            BufferId,
+        ) -> Result<(BufferId, [usize; 2]), TtError>,
+    ) -> Option<Result<(BufferId, [usize; 2]), TtError>> {
+        let h = *self.halves.get(&id)?;
+        let lo = match f(self, s, h[0]) {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
+        };
+        let hi = match f(self, s, h[1]) {
+            Ok(r) => r,
+            Err(e) => {
+                self.free(s, lo.0);
+                return Some(Err(e));
+            }
+        };
+        self.next += 1;
+        self.halves.insert(self.next, [lo.0, hi.0]);
+        Some(Ok((self.next, [lo.1[0] + hi.1[0], lo.1[1]])))
+    }
     /// Configure before attachment. There is no setter on an attached engine.
     pub fn with_elementwise_mode(mut self, mode: ElementwiseMode) -> Self {
         self.elementwise = mode;
@@ -1094,6 +1203,9 @@ impl DramBuffers {
         id: BufferId,
         bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let Some(r) = self.per_half(s, id, |b, s, i| b.cast_float(s, i, bf16)) {
+            return r;
+        }
         if bf16 {
             let t = s.bf16_from_f32(self.get(id)?).map_err(TtError::from)?;
             Ok(self.insert_bf16(t))
@@ -1113,6 +1225,9 @@ impl DramBuffers {
         id: BufferId,
         format: Option<tt_kernels::bfp::BfpFormat>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let Some(r) = self.per_half(s, id, |b, s, i| b.cast_bfp(s, i, format)) {
+            return r;
+        }
         let error = |e: tt_kernels::tensor::TensorError| TtError::from(e);
         if let Some(format) = format {
             let t = s.store_bfp(self.get(id)?, format).map_err(error)?;
@@ -1130,6 +1245,9 @@ impl DramBuffers {
         id: BufferId,
         store: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let Some(r) = self.per_half(s, id, |b, s, i| b.cast_bf16_storage(s, i, store)) {
+            return r;
+        }
         let t = self.get(id)?;
         let out = if store {
             s.store_bf16(t)
@@ -1517,6 +1635,10 @@ impl DramBuffers {
     }
 
     pub fn free<T: tt_device::Transport>(&mut self, s: &mut Session<T>, id: BufferId) {
+        if let Some(h) = self.halves.remove(&id) {
+            self.free(s, h[0]);
+            self.free(s, h[1]);
+        }
         if let Some(t) = self.live.remove(&id) {
             let _ = s.free(t);
         }
@@ -1566,6 +1688,19 @@ impl DramBuffers {
         budget: u64,
         out: Elem,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let Some(&h) = self.halves.get(&b) {
+            if a_transposed || b_transposed {
+                return Err(self.halves_refused(b));
+            }
+            let (ta, lo, hi) = (self.operand(a)?, self.operand(h[0])?, self.operand(h[1])?);
+            if ta.rows > 32 {
+                return Err(self.halves_refused(b));
+            }
+            let c = s
+                .matmul_dram_halves_as(&ta, [&lo, &hi], route, fidelity, budget, out)
+                .map_err(TtError::from)?;
+            return Ok(self.insert_any(c));
+        }
         let (ta, tb) = (self.operand(a)?, self.operand(b)?);
         // A packed operand's values are exact in either `Src` type: its edge picks the route.
         let route = match (ta.elem, tb.elem) {
@@ -2379,6 +2514,9 @@ impl DramBuffers {
     }
 
     pub(crate) fn get(&self, id: BufferId) -> Result<&tt_kernels::tensor::DramTensor, TtError> {
+        if self.halves.contains_key(&id) {
+            return Err(self.halves_refused(id));
+        }
         self.live
             .get(&id)
             .ok_or_else(|| TtError::Device(format!("no device buffer {id}")))
@@ -4594,6 +4732,20 @@ where
     fn free(&mut self, id: BufferId) {
         if let Some(b) = self.buffers.as_mut() {
             b.free(&mut *self.session, id);
+        }
+    }
+    fn place_split(
+        &mut self,
+        id: BufferId,
+        dim: usize,
+        segments: &[(usize, usize)],
+    ) -> Result<(), TtError> {
+        match self.buffers.as_mut() {
+            Some(b) => b.place_split(&mut *self.session, id, dim, segments),
+            None if dim == 0 && crate::tp::row_parallel_halves()? => Err(TtError::unsupported(
+                "TT_ROW_PARALLEL=halves needs resident storage (a weight held as two `K` halves)",
+            )),
+            None => Ok(()),
         }
     }
     fn matmul_dram(

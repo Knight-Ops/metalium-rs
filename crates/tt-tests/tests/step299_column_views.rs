@@ -595,3 +595,331 @@ fn a_product_into_runs_of_columns_is_the_product() {
         s.sync().unwrap();
     });
 }
+
+// ---------------------------------------------------------------------------------------------
+// The Megatron layout's arithmetic on one card (`docs/plans/tensor-parallelism.md` T4 item 14):
+// a row-parallel product as two `K` halves, each from zero in the product's own order, added in
+// F32 (the first half first) and rounded once at the pack (`Session::matmul_dram_halves_as`, the
+// `TT_ROW_PARALLEL=halves` oracle; two cards run its pieces, `matmul_dram_half_into` and
+// `halves_sum_as`, and are gated bit for bit against it in `step292`).
+
+/// Rows `r0..r0 + rc` of a row-major `[_, n]` matrix.
+fn rows(v: &[f32], n: usize, r0: usize, rc: usize) -> Vec<f32> {
+    v[r0 * n..(r0 + rc) * n].to_vec()
+}
+
+/// One row-parallel case: `[m, k] @ [k, n]`, split at row `h` of `B`.
+#[derive(Clone, Copy, Debug)]
+struct Halves {
+    m: usize,
+    k: usize,
+    n: usize,
+    h: usize,
+    /// A BF16 `A` and a BFP8 `B` (else F32 both).
+    packed: bool,
+}
+
+const HALVES: &[Halves] = &[
+    // A decode row; `o`'s shape scaled down (`K` by heads), even halves.
+    Halves {
+        m: 1,
+        k: 256,
+        n: 96,
+        h: 128,
+        packed: false,
+    },
+    // Uneven halves, the second ragged (`K` 200: 128 + 72), a ragged `N`.
+    Halves {
+        m: 7,
+        k: 200,
+        n: 72,
+        h: 128,
+        packed: false,
+    },
+    // A chunk's 32 rows, halves of 3 and 2 tiles.
+    Halves {
+        m: 32,
+        k: 160,
+        n: 64,
+        h: 96,
+        packed: false,
+    },
+    // The performance contract's operands, a long `K` (the packed-`A` path).
+    Halves {
+        m: 1,
+        k: 1024,
+        n: 64,
+        h: 512,
+        packed: true,
+    },
+];
+
+impl Halves {
+    fn case(&self, k: usize, n: usize) -> Case {
+        Case {
+            m: self.m,
+            k,
+            n,
+            packed: self.packed,
+        }
+    }
+}
+
+/// `A`'s columns and `B`'s rows of half `c`, each a tensor of its own as the case stores them.
+fn half_operands(s: &mut S, hv: Halves, a: &[f32], b: &[f32], c: usize) -> [DramTensor; 2] {
+    let (k0, kc) = [(0, hv.h), (hv.h, hv.k - hv.h)][c];
+    let ta = operand_a(s, hv.case(kc, hv.n), &cols(a, hv.k, k0, kc));
+    let tb = operand_b(s, hv.case(kc, hv.n), &rows(b, hv.n, k0, kc), 0, hv.n);
+    [ta, tb]
+}
+
+/// The oracle's product: `A` whole, `B` as its two row blocks.
+fn halves_product(s: &mut S, hv: Halves, ta: &DramTensor, b: &[f32]) -> Vec<u32> {
+    let lo = operand_b(s, hv.case(hv.h, hv.n), &rows(b, hv.n, 0, hv.h), 0, hv.n);
+    let hi = operand_b(
+        s,
+        hv.case(hv.k - hv.h, hv.n),
+        &rows(b, hv.n, hv.h, hv.k - hv.h),
+        0,
+        hv.n,
+    );
+    let out = s
+        .matmul_dram_halves_as(ta, [&lo, &hi], ROUTE, Fidelity::HiFi4, BUDGET, Elem::F32)
+        .unwrap();
+    let bits = read(s, &out);
+    for t in [out, lo, hi] {
+        s.free(t).unwrap();
+    }
+    bits
+}
+
+/// BF16 values (exact in TF32's `Src`, so the specification model's bound holds), the first
+/// `h` columns of each row scaled by `big`, the rest by `small`: a large first partial and a
+/// small second, where one chain and two halves round differently.
+fn skewed(seed: u64, m: usize, k: usize, h: usize, big: f32, small: f32) -> Vec<f32> {
+    fractions(seed, m * k)
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let s = if i % k < h { big } else { small };
+            f32::from_bits(u32::from(bf16(v * s)) << 16)
+        })
+        .collect()
+}
+
+/// The halves order on one card is the host's model of it, bit for bit: integers against the
+/// host's exact product (an oracle independent of the device); fractions (F32 and BFP8 `B`)
+/// against each half's partial made by today's product of that half's own operands (uploaded on
+/// their own: no view, no partials tensor) and added on the host in F32, ties-even. Against
+/// one card's default (one `K` chain) every output lies within the bound the Matrix Unit's
+/// specification model derives (`tt_tests::matrix_unit::dot`: each chain's bound against the
+/// exact dot of its operands, plus half an ulp of the halves' add), and on skewed inputs some
+/// differ (**the one-chain control bites**: the oracle really is the halves). The halves added
+/// card 1's first are the same bits (two IEEE terms commute: a check, not a control).
+#[test]
+fn the_halves_order_is_the_host_model_and_within_the_chains_bound() {
+    use tt_tests::matrix_unit::{dot, MEASURED};
+    with_session(|s| {
+        for &hv in HALVES {
+            let Halves { m, k, n, h, .. } = hv;
+            // Integers: exact.
+            let (a, b) = (integers(11, m * k), integers(12, k * n));
+            let ta = operand_a(s, hv.case(k, n), &a);
+            let got = halves_product(s, hv, &ta, &b);
+            s.free(ta).unwrap();
+            assert_eq!(got, bits(&host_matmul(&a, &b, m, k, n)), "{hv:?}: integers");
+
+            // Fractions: the halves' partials by today's product, added on the host.
+            let (a, b) = (
+                skewed(13, m, k, h, 256.0, 1.0 / 64.0),
+                skewed(14, 1, k * n, 0, 1.0, 1.0),
+            );
+            let ta = operand_a(s, hv.case(k, n), &a);
+            let got = halves_product(s, hv, &ta, &b);
+            let mut partials = Vec::new();
+            for c in 0..2 {
+                let [pa, pb] = half_operands(s, hv, &a, &b, c);
+                let p = product(s, &pa, &pb, Elem::F32);
+                partials.push(read(s, &p));
+                for t in [p, pa, pb] {
+                    s.free(t).unwrap();
+                }
+            }
+            let model: Vec<u32> = (0..m * n)
+                .map(|i| {
+                    (f32::from_bits(partials[0][i]) + f32::from_bits(partials[1][i])).to_bits()
+                })
+                .collect();
+            assert_eq!(got, model, "{hv:?}: the halves' model");
+            if hv.packed {
+                s.free(ta).unwrap();
+                continue;
+            }
+            // Against one chain: within the specification model's bound, and not the same.
+            let tb = operand_b(s, hv.case(k, n), &b, 0, n);
+            let chain = product(s, &ta, &tb, Elem::F32);
+            let chain = read(s, &chain);
+            s.free(tb).unwrap();
+            s.free(ta).unwrap();
+            let mut differ = 0;
+            for i in 0..m {
+                for j in 0..n {
+                    let col: Vec<f32> = (0..k).map(|p| b[p * n + j]).collect();
+                    let row = &a[i * k..(i + 1) * k];
+                    let bound = |lo: usize, hi: usize| dot(&row[lo..hi], &col[lo..hi], MEASURED).1;
+                    let (x, c) = (
+                        f32::from_bits(got[i * n + j]),
+                        f32::from_bits(chain[i * n + j]),
+                    );
+                    let half_ulp = (f64::from(f32::from_bits(x.abs().to_bits() + 1))
+                        - f64::from(x.abs()))
+                        / 2.0;
+                    let bound = bound(0, h) + bound(h, k) + bound(0, k) + half_ulp;
+                    assert!(
+                        (f64::from(x) - f64::from(c)).abs() <= bound,
+                        "{hv:?} ({i}, {j}): halves {x}, one chain {c}, bound {bound}"
+                    );
+                    differ += usize::from(x.to_bits() != c.to_bits());
+                }
+            }
+            assert!(
+                differ > 0,
+                "{hv:?}: the halves are one chain's bits everywhere"
+            );
+            eprintln!("{hv:?}: {differ} of {} differ from one chain", m * n);
+        }
+
+        // The halves added card 1's first: the same bits.
+        let hv = HALVES[1];
+        let (a, b) = (
+            skewed(15, hv.m, hv.k, hv.h, 256.0, 1.0 / 64.0),
+            fractions(16, hv.k * hv.n),
+        );
+        let ta = operand_a(s, hv.case(hv.k, hv.n), &a);
+        let np = hv.n.div_ceil(32) * 32;
+        let partials = s.empty(hv.m, 2 * np, Elem::F32).unwrap();
+        for c in 0..2 {
+            let [pa, tb] = half_operands(s, hv, &a, &b, c);
+            s.free(pa).unwrap();
+            let into = partials.run_view(c * np, hv.m, hv.n).unwrap();
+            s.matmul_dram_half_into(&ta, c * hv.h, &tb, ROUTE, Fidelity::HiFi4, BUDGET, &into)
+                .unwrap();
+            s.free(tb).unwrap();
+        }
+        let first = s
+            .halves_sum_as(&partials, [0, np], hv.n, Elem::F32)
+            .unwrap();
+        let swapped = s
+            .halves_sum_as(&partials, [np, 0], hv.n, Elem::F32)
+            .unwrap();
+        let (first_bits, swapped_bits) = (read(s, &first), read(s, &swapped));
+        assert_eq!(first_bits, swapped_bits, "two halves added in either order");
+        for t in [first, swapped, partials, ta] {
+            s.free(t).unwrap();
+        }
+    });
+}
+
+/// **Negative control** for the halves order: the second half's `A` read one tile column early
+/// (its rows of `B` against the wrong columns of `A`) is not the host's exact product; and what
+/// the halves cannot name is refused by name: a `K` split off a tile, `A` of more than 32 rows,
+/// halves of two widths, an F32 partial that is not F32, a sum into an integer.
+#[test]
+fn a_k_half_off_by_a_tile_is_caught_and_refusals_are_named() {
+    with_session(|s| {
+        let hv = HALVES[2];
+        let Halves { m, k, n, h, .. } = hv;
+        let (a, b) = (integers(21, m * k), integers(22, k * n));
+        let ta = operand_a(s, hv.case(k, n), &a);
+        let halves = [0, 1].map(|c| {
+            let [pa, pb] = half_operands(s, hv, &a, &b, c);
+            s.free(pa).unwrap();
+            pb
+        });
+        let np = n.div_ceil(32) * 32;
+        let partials = s.empty(m, 2 * np, Elem::F32).unwrap();
+        for (c, k0) in [(0, 0), (1, h - 32)] {
+            let into = partials.run_view(c * np, m, n).unwrap();
+            s.matmul_dram_half_into(&ta, k0, &halves[c], ROUTE, Fidelity::HiFi4, BUDGET, &into)
+                .unwrap();
+        }
+        let off = s.halves_sum_as(&partials, [0, np], n, Elem::F32).unwrap();
+        let off_bits = read(s, &off);
+        assert_ne!(
+            off_bits,
+            bits(&host_matmul(&a, &b, m, k, n)),
+            "a K half one tile off, and the product was exact"
+        );
+        let refused = |r: Result<(), tt_kernels::tensor::TensorError>| r.unwrap_err().to_string();
+        let into = partials.run_view(np, m, n).unwrap();
+        let e = refused(s.matmul_dram_half_into(
+            &ta,
+            h + 16,
+            &halves[1],
+            ROUTE,
+            Fidelity::HiFi4,
+            BUDGET,
+            &into,
+        ));
+        assert!(e.contains("not on a tile boundary"), "{e}");
+        let tall = s.upload(&integers(23, 64 * k), 64, k).unwrap();
+        let e = refused(s.matmul_dram_half_into(
+            &tall,
+            h,
+            &halves[1],
+            ROUTE,
+            Fidelity::HiFi4,
+            BUDGET,
+            &into,
+        ));
+        assert!(e.contains("more than 32 rows"), "{e}");
+        let e = s
+            .matmul_dram_halves_as(
+                &tall,
+                [&halves[0], &halves[1]],
+                ROUTE,
+                Fidelity::HiFi4,
+                BUDGET,
+                Elem::F32,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("at most 32"), "{e}");
+        let narrow = s.upload(&integers(24, (k - h) * 32), k - h, 32).unwrap();
+        let e = s
+            .matmul_dram_halves_as(
+                &ta,
+                [&halves[0], &narrow],
+                ROUTE,
+                Fidelity::HiFi4,
+                BUDGET,
+                Elem::F32,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("of one width"), "{e}");
+        let bf = s.bf16_from_f32(&partials).unwrap();
+        let bf = DramTensor::from_bf16(bf, Pad::Undefined);
+        let e = refused(s.matmul_dram_half_into(
+            &ta,
+            0,
+            &halves[0],
+            ROUTE,
+            Fidelity::HiFi4,
+            BUDGET,
+            &bf.run_view(0, m, n).unwrap(),
+        ));
+        assert!(e.contains("its partial is F32"), "{e}");
+        let e = s
+            .halves_sum_as(&partials, [0, np], n, Elem::I32)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("halves' sum"), "{e}");
+        for t in [off, partials, ta, tall, narrow, bf] {
+            s.free(t).unwrap();
+        }
+        for t in halves {
+            s.free(t).unwrap();
+        }
+    });
+}
