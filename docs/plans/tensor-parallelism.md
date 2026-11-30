@@ -717,6 +717,40 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
        span = NoC-in + wire + remote + gaps, receiver landing / NoC-out / signal, GB/s; `all`, with the sender's
        idle between exchanges); N prints the same with every transfer gone but the pick's; `--profile` adds the
        `profile card <c>` lines and writes `target/silicon/profile/<stamp>/<test>/chip0` and `chip1`.
+  13. **The meter's reading (2026-11-30, coordinator, `ff4af98`, cards 0 and 1, release, performance contract,
+     `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`): the compute did not halve.** `silicon_tp_decode` 4 of 4 (parts 2 and 3,
+     attention by head and the pick on halves, bit for bit on silicon). Every real arm's token digest
+     `15722c463ea4d37f` (one card's). Decode step medians:
+
+     | arm | runs | step ms |
+     |---|---|--:|
+     | A, one card | `1796001245`, `1796002306` | 7.563, 7.551 |
+     | V2, split (HEAD) | `1796001415`, `1796002082` | 9.211, 9.459 |
+     | N, `TT_TP_EXCHANGES=none` (compute alone) | `1796001639`, `1796001861` | 8.017, 7.953 |
+     | V1 (`at-once`) / V1 + N | `1796002475` / `1796002707` | 11.430 / 7.825 |
+
+     The exchanges (V2's meter, card 0 a step): span 1,478 us (NoC-in 446, wire 236, remote 737, gaps 60), the
+     receiver's NoC-out 409, the sender idle 6,234; V1's span 1,791. **Item 12's prediction (N 5.6-5.9 ms) is wrong
+     by its own rule (N > 7.0).** Profiles (`Step(64)`, V2 `1796002935`, N `1796003511`, one card `1796005006`, each
+     `chip0`/`chip1`): one card replays in 7,654 us, products 5,064 (2,044 MB at 404 GB/s), the rest 2,635 (152
+     ops), barriers 1,643; N's card 0 7,887, products 4,527 (1,168 MB at 258 GB/s; `B` 1,016 MB, exactly half), the
+     rest 3,402 (296 ops, ~250 us of null exchanges), barriers 1,237. The replicated small ops did not change
+     (`rms_norm` 878 / 844, rope 883 / 796, attention 654 / 654 us). A layer's products, one card against a card
+     of N:
+
+     | projection | one card | a card of N |
+     |---|---|---|
+     | `qkv` | one product, 120 units, 14.16 MB, 25.7 us | **three products** (`q`, `k`, `v` parts) on 32 units, 7.08 MB, 41.6 us |
+     | `o` | 64 units, 4.72 MB, 14.8 us | 32 units, 2.36 MB, 13.0 us |
+     | `gate\|up` | one product, 120 units, 37.75 MB, 69.0 us | **two products**, 120 units, 18.87 MB, 61.8 us (barrier 16.8) |
+     | `down` (streamed) | 64 units, 18.87 MB, 55 us | 32 units, 9.44 MB, 33.5 us |
+
+     plus two new "packed row" ops (4.9 / 6.7 us a layer): ~162 us a layer a card against ~164 on one card.
+     **Halving the weights bought nothing**, for three reasons: (1) a half-width product gets fewer units, and a
+     decode product is bound by each unit's reads, not by GDDR; (2) a fused weight's segments run as separate
+     products, each with its own fixed costs; (3) a product's barrier and control costs do not shrink with its
+     bytes. The link (~1.3-1.5 ms a step) is second; the replicated small ops (~2.6 ms) are a floor at batch 1.
+     Next: 13a (one product per projection a card), then 13b / 13c (written up, owner's call).
 - **Staged silicon order (mechanism first):** the column-view and view-exchange gates' silicon twins on cards 0 and 1,
   then `silicon_tp_decode`, then the bench; from the clean bench checkout.
 - Then T5 (Inkling's expert split), as "Inkling 2 Mini across two cards" below.
