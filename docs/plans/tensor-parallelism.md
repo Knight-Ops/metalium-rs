@@ -805,6 +805,78 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
          cargo xtask bench --release --device all --filter silicon_bench_models::traced_generation_stream_ceiling
        # then N once with --profile: each card's qkv and gate|up one product a layer, their us and units
        ```
+  13b. **Narrow-`N` decode products on all units (`o`, `down`): written up, not built; the owner's call.** A card
+     of N runs `o` (`[1, 2048] @ [2048, 1024]`) and `down` (`[1, 8192] @ [8192, 1024]`) as 32 tile columns, a
+     column a job, so on 32 units (13.0 / 33.5 us a layer); one card's whole `o` and `down` have 64 columns, on 64
+     units (14.8 / 55 us). More units for the same columns means cutting each column's `K`.
+     - **History** ([failed-approaches](../learnings/failed-approaches.md) "Split-K", [the
+       proposal](../proposals/split-k-and-flash-decode.md)): split-K was parked at ~0.2 ms a 1.7B step (F32 weights,
+       one card, `down` alone qualifying); its bit-for-bit form, **a column's `K` chain handed between two units**
+       (`1792686180`), was built as two ops (the second continuing the chain after a barrier) and lost (16.88 ->
+       17.07 ms): the halves' reads shared GDDR in `down`'s span, and `qkv` started later. No in-op wait between
+       units exists: every cross-unit order today is op, barrier, op ([dataflow-compiler](../learnings/dataflow-compiler.md)
+       §6 lists split-K as a different contract, opt-in by name).
+     - **What the contracts allow:** a column's `K` sum is today one FP32 chain in `Dst`, ascending tiles (a
+       streamed `K`'s chunks reload their partials into `Dst`, `Combine::L1Halves`: the order is the chain's).
+       ADR 0005: a schedule chooses only among bit-equivalent options, so a `K` cut with an add is a contract, not a
+       schedule. ADR 0006's performance contract allows "a split-K ... only with its combine order stated", with
+       "`K` chunking fixed per op by its shape, never by the unit count" and splits "never by the grid or the
+       card". So a split-K fixed by shape is the single card's order too: **under T4's contract (bit for bit one
+       card's) it changes the single card's step**, and both then agree.
+     - **Bit-for-bit forms:** (i) **the chain handed over inside one op:** unit `u` sums `K`'s first half and writes
+       its F32 partial (one tile a column) into unit `u'`'s L1; `u'` reads its half of `B` meanwhile, waits on a
+       semaphore, reloads the partial into `Dst` (exact) and continues the chain: today's order, so one card's step
+       is unchanged and the split card stays bit for bit. Needs the in-op peer wait (a `WAIT_CREDIT` on a unit's
+       semaphore credited by a peer's NC write, the mesh's own pattern within a card) and a deal of a column's two
+       halves onto two units. (ii) **halves summed in a fixed order:** each half a chain from zero, `p_lo + p_hi` in
+       F32, rounded once at the pack (FP32 math, round at pack), on one card and on each split card alike: a
+       contract change of the performance contract's `o` and `down` (one card's bits change, then the two agree).
+     - **Prediction (not a claim; for the owner's decision):** a split card's `o` and `down` on 64 units, each
+       unit half a column: per unit 37 / 147 KB instead of 74 / 295. Decode products here are bound by each unit's
+       reads, not GDDR (13's table), but `down` is not purely so (one card's 295 KB a unit takes 55 us on 64 units,
+       a split card's 33.5 us on 32), so ~8-10 us and ~20-25 us plus ~2-3 us of hand-over: **~-15 us a layer,
+       ~-0.35 ms a step** (-0.2 to -0.5) for (i). (ii) costs an add (inside the op, or ~4-5 us an op outside it).
+       One card could take the same form for its own `o` and `down` (128 half-columns on 120 units).
+     - **The owner's question:** for `o` and `down`, (i) a new in-op wait between units, bit for bit with today
+       (the larger build), or (ii) a shape-fixed split-K in the performance contract, which changes one card's
+       step too? Or neither until 13a's silicon result and 13c's decision (13c makes `o` and `down` full-width on
+       each card, which removes this case).
+  13c. **The Megatron layout: written up, not built; a contract change for the owner.** `o` and `down`
+     row-parallel: card `c`'s rows of `o` are its heads' (the context columns it already holds by head), its rows of
+     `down` its `silu * up` columns (already split alike), so neither `A` is gathered. Each card computes a full-width
+     **partial sum** (`[1, 2048]` F32), one exchange of the partials, and the two added on both cards; `qkv` and
+     `gate|up` stay column-parallel as now.
+     - **What it saves (from item 13's meter, a sender a layer):** today four gathers, each card's half in whole
+       32-row tiles: the context (32 F32 tiles, 128 KiB), `o` (32 BF16, 64 KiB), `silu * up` (128 BF16, 256
+       KiB), `down` (32 BF16, 64 KiB): 512 KiB in 4 exchanges (the meter's ~0.54 MB with slot headers).
+       Megatron: no `A` gathered, but each card sends its **whole** `[1, 2048]` F32 partial (64 tiles, 256 KiB)
+       for `o` and for `down`: **the same 512 KiB in 2 exchanges**. (BF16 partials would halve it, but round
+       each partial before the add: no contract's order.) So at batch 1 in tiles it saves the exchanges' fixed
+       costs, not bytes: ~48 fewer exchanges a step at ~3 us (queue mode's exchange at 4 KiB, T1), **~-0.15 ms**.
+       And `o` and `down` run full-width (64 columns on 64 units, half the `K`), which removes 13b's case: `o`
+       ~8-10 us, `down` ~20-28 us against 13.0 / 33.5: **~-0.3 ms**. Less two adds a layer (the partials'
+       sum, rounded once to BF16; ~4-5 us an op): **~+0.2-0.25 ms**, unless the sum is fused into the residual
+       add or the product. Net **~-0.25 ms a step (-0.1 to -0.5)** on top of 13a. The bytes move only with the
+       row form (each partial packed as the next product's `A` reads it, `[64, 32]`, two F32 tiles: 16 KiB a
+       layer), which would shrink today's gathers alike (item 10: the dense row packed by the producer).
+     - **The contract conflict:** T4's contract (above) is "products split along `N`, never `K`; joins are
+       all-gathers, no adds": each output element accumulated whole on one card in its single-card `K` order. A
+       `K`-split across cards gives `p_0 + p_1`, two chains from zero and one F32 add, which is not one card's
+       chain: the tokens and logits stop being one card's bit for bit.
+     - **What would make it bit for bit:** the single-card step summing the same two `K` halves in the same fixed
+       order: `o` and `down` as two chains, split where the cards' rows meet (a function of the shape: half the
+       heads, half the intermediate width, rounded to a head / tile column), `p_lo + p_hi` in F32 and rounded once
+       at the pack. That is 13b's form (ii) on one card, so one decision covers both: a **performance-contract
+       change** (ADR 0006 allows a split-K with its combine order stated, fixed by shape), and T4's contract reads
+       "bit for bit with one card under the same contract" still. The reference contract (conformance, training)
+       is untouched: it keeps one chain, and a split step under it would keep v2's layout. The chain handed across
+       the cards instead (card 1 continuing card 0's partial) is bit for bit with today but serializes the cards'
+       `o` and `down`, so it cannot gain.
+     - **The owner's question:** may the performance contract define `o` and `down` (any model's row-parallel
+       projections: generic, by the shape) as two `K` halves summed in a fixed order, on one card as on two? If
+       yes: build 13c with the single card's split-K (13b (ii)), checked bit for bit against a host model of the
+       halves' order, and the teacher-forced top-1/top-5 and PCC gates against the reference contract (ADR 0006's
+       validation). If no: v2's layout stays, and 13b (i) is the remaining product lever.
 - **Staged silicon order (mechanism first):** the column-view and view-exchange gates' silicon twins on cards 0 and 1,
   then `silicon_tp_decode`, then the bench; from the clean bench checkout.
 - Then T5 (Inkling's expert split), as "Inkling 2 Mini across two cards" below.
