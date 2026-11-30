@@ -8104,7 +8104,10 @@ impl<T: Transport> Session<T> {
         self.keep_twin(&out, twin)?;
         let out = out?;
         self.last_runs = Some((out.placement.clone(), tiles_of(&out), units));
+        let reduces = crate::sfpu::chain::get(kind).is_some_and(|ch| ch.reduces().is_some());
         out.set_pad(match tensor::eltwise_rows(kind, a.rows) {
+            // A row sum's result is its row 0; the links after it compute the others too.
+            _ if reduces => tensor::Pad::Undefined,
             // Rows past `a`'s are left as `Dst` held them.
             32 => op.produces(&[Some(a), b, c].into_iter().flatten().collect::<Vec<_>>()),
             _ => tensor::Pad::Undefined,

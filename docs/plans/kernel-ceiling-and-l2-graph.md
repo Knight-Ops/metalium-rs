@@ -789,6 +789,88 @@ building any.
     - the gates' unfused second half: up to ~0.5 ms, cause not yet found (`step285` fuses the same gate in two
       ops on ttsim; in the model the products sit between).
 
+### G2.2. Chains reach the rest: a row sum as a link (the convolutions), broadcasts, a lead
+Owner (2026-11-30): "go ahead with 1 and 2", a convolution op and chains that accept broadcast operands.
+- **Why the fuser left what it left** (card 0, `1796049848`, `step278`'s toy on `Tt` with a temporary log of each
+  block's ops, fusers' closes and optimizations; not committed). In one decode layer pass:
+  - **The convolutions** `cat + mul + sum_dim + chain(add, div_scalar)`: `sum_dim` is not element-wise. At a decode row
+    the sum is over the window's 4 rows of one tile row (`[1, 4, c]` -> `[1, 1, c]`), the SFPU's in-order column fold
+    (`sfpu::reduce::accumulate_in_order`), which is a per-tile program like a link's. So the convolution is a
+    chain `mul, sum_rows, add, div_scalar` over `(padded, taps, x)` (Qwen3.5's: `mul, sum_rows, silu`); the `cat`
+    stays (its result is also the next state). Not a new conv op: a link kind, so any model's `(a b).sum_dim(-2)`
+    over at most 32 rows chains.
+  - **The message gates' second half** (`tanh(zG) m + first`): its block starts with the product `zG`.
+    burn-fusion's block search hands every fuser the block from its first op, and a block where none is ready
+    runs op by op (`Block::optimize`, `NotFound`); the first half was found only because its block began at its
+    `tanh`. So the fuser was to take a **lead**: up to three ops that are not element-wise before its first link,
+    run as themselves first (as `ChainFuser`'s `lead`). Killed below.
+  - **The router's normalisation** (`(picked / (sum + 1e-20)) route_scale`, `[1, k]` by `[1, 1]`) and **the
+    attention residuals' softmaxes** (`x - max`, `[.., n]` by `[.., 1]`): a column broadcast and a lead
+    (`sum_dim`, `max_dim`). A two-operand chain takes its second operand as a column (`Broadcast::Col`: the
+    element-wise kernel's own `broadcast_col0` of `B` before the chain's program, as a separate op does it).
+  - **The attention output gate** `o sigmoid(g)`: the fixed `sigmoid` pattern (score 10 an op) outscored the graph
+    over `sigmoid` and the product (10 an op removed, minus 5). The graph now scores 10 an op it removes plus 5: it
+    still loses a tie (the same ops) and wins where it removes more.
+- **Contract:** bit for bit the separate ops (ADR 0005): `sum_rows` is the separate sum's own program, a column's
+  broadcast the separate op's, a lead's ops run as themselves.
+- **Prediction, before any code** (Inkling 2 Mini decode, `Tt`, card 0, performance contract, BFP4 experts, ABBA
+  against `TT_CHAIN_REACH=0`, from 80.78 ms; ~4.5 us an op removed, what G2.1's chains kept a removed op):
+  - the convolutions, 192 a step, `mul` and `sum_dim` absorbed: −1.4 to −2.0 ms;
+  - the gates' second halves, 96 a step, two ops each: −0.6 to −1.0 ms;
+  - the router (48, two ops) and the residual softmaxes (120, one op): −0.6 to −1.0 ms;
+  - the attention output gate (48, one op): −0.1 to −0.3 ms;
+  - **together −2.7 to −4.3 ms (−3.3 to −5.3%).** Qwen3.5-4B −0.1 to −0.5 ms (its convolutions); the 1.7B
+    unchanged.
+  - **Kill:** Inkling under 2.4 ms (3%) faster, or the 1.7B or Qwen more than 0.5% slower. A kill deletes the
+    `sum_rows` link, the column broadcast and the lead (failed-approaches), keeping G2.1 as it is.
+- [x] `tt_kernels::sfpu::chain::SUM_ROWS`, a link of chains alone (scalar: the rows), its program the separate
+  sum's (`reduce::accumulate_in_order(true, rows)`); `Chain::reduces` (one sum, its operands before it the
+  window's rows, after it one row, no link reading across it); the element-wise op checks the operands' rows
+  (`tensor::reduction_rows`) and makes a one-row result (`Pad::Undefined`). A two-operand chain without a sum takes
+  `Broadcast::Col` and `Block` (`chain::broadcasts`), not `Row`. Unit gate: the convolution chains (Inkling's and
+  Qwen3.5's) against their ops one by one (the product's program, `reduce::reference`, the tail's) at 1, 3, 4, 8,
+  17 and 32 rows over special values; a column chain against `SUB` with `Col` then `EXP`. Controls: a window one
+  row short differs, a column left unbroadcast differs, the sum is Flex's fold on ordinary values. Mutation (a
+  window one row short) fails it and `step285`'s convolution; one row long does not (the extra row is padding).
+- [x] The fuser (`burn_tt::fusion::dag`): forms from burn-fusion's relative shapes (id 0 a dimension of 1); a
+  `sum_dim` over the second-to-last dimension with every earlier one 1; a column for `ADD`/`SUB`/`MUL`; real shapes
+  read at execution, a run that does not hold run as its links' separate ops (a sum as `sum_dim`, a broadcast as
+  the backend's op); a column first swaps the chain's operands. Score 10 an op removed plus 5: `up * silu(gate)` is
+  now one chain (`step194`'s near miss updated), `silu(gate) * up` still the native `silu_mul`. A chain's slot
+  check (`chain::fits_as`) is memoised: unmemoised at each row count and the column form, it stretched
+  `step278`'s model gate past its 1,500 s.
+- [x] **Killed: the lead** (failed-approaches). Taking a block's first ops it cannot link, the fuser stays open
+  past them and changes burn-fusion's search: a block no fuser is ready for runs op by op (`step194`'s `sigmoid`
+  ran as seven ops), and a block taken in part has its other ops searched again only as one batch of holes (the
+  model's L2 clips ran as nine ops). Inkling with it: 80.76 -> 88.01 ms (`1796056201` / `1796056689`). Deleted;
+  the gates' second halves stay as they were (−0.6 to −1.0 ms of the prediction gone).
+- [x] **Not built: the router's normalisation.** Its `picked / sum` is `kind_sfpu::DIV`, staged at whole tiles (not
+  a link): −0.3 to −0.5 ms of the prediction gone. What was built predicted −2.0 to −2.9 ms.
+- [x] `step285` (ttsim): a convolution at `[1, 4, 512]` and `[1, 4, 37]`, Inkling's and Qwen3.5's, the `cat` then
+  one op; `exp(x - max)`, one op; a gate's second half after its product (alone), one op; `o sigmoid(g)`, one op; a
+  sum over 40 rows and a row broadcast correct as their ops; with `TT_CHAIN_REACH=0` bit for bit, counts not
+  asserted. `step194`, `step195`, `step196`, `step282`, `step283`, `step284` pass; `tt-kernels` 397/397, `burn-tt`
+  58/58. A bug found by Burn's suite on the way: a transposed view's copy freed before the chain read it (the
+  ids taken, the copies dropped); held until the op is queued.
+- [x] Burn conformance (ttsim): plain 2,973 passed, 52 expected failures; `--fusion` 2,970 passed, 55 expected
+  failures; no unexpected failure or pass.
+- [x] Silicon (card 0, the final build): `step285` 7/7 (`1796060838`), `step194` 4/4, `step282` 2/2, `step278`'s
+  toy on `Tt` (`1796060853`) and its model on fusion against `transformers` (top-1 92.19%, top-5 99.22%, PCC
+  0.99969; 961 s, `1796062181`), `step12_mnist` 8/8, `step269`'s 1.7B smoke, `step263` Qwen3.5 traced 2/2.
+- [x] **ABBA** (card 0, performance contract, A = `TT_CHAIN_REACH=0`):
+  - Inkling 2 Mini decode (BFP4 experts): A `1796057695` 80.768, B `1796058165` 78.940, B `1796059569` 78.891, A
+    `1796060036` 80.811 ms. **80.79 -> 78.92 ms, −1.87 ms (−2.3%)**, tokens the same in all four. Profiled
+    (`1796058687`, `Step(64)`, against G2.1's `1795998239`): a replay 87.76 -> 85.53 ms on the card; the
+    convolutions' entries 5.59 -> 3.70 ms (`cat` then one chain op, −1.9 ms); the attention residuals' softmaxes
+    9.24 -> 8.70 ms (`sub + exp` one op, −0.5 ms); the router unchanged (its `sum_dim` over 2,048 rows runs as
+    itself).
+  - Qwen3.5-4B decode: A `1796064842` 32.870, B `1796065144` 32.629, B `1796065445` 32.644, A `1796065748` 32.850
+    ms. 32.86 -> 32.64 ms, −0.22 ms (−0.7%); 848 chains against 360 (its convolutions, 336 `tt_silu` taken).
+  - The 1.7B (`traced_generation_stream_ceiling`, `TT_GEN_PROMPTS=32`): A `1796063142` 7.556, B `1796063568` 7.557,
+    B `1796063996` 7.559, A `1796064421` 7.558 ms. Unchanged; no graph found.
+  - **Under the kill line** (Inkling 2.4 ms, 3%). **The owner landed it anyway** (2026-11-30): bit for bit, no
+    default slower, −2.3% on Inkling and −0.7% on Qwen.
+
 ### G2. Pass A: epilogues, bounded a model family first (H10's revisit; roadmap W8)
 - [ ] The F6.0 bound on Qwen3.5-4B decode and prefill, ViT-Tiny and the `tt-mnist` transformer's backward pass,
   counting the program cache's bytes.

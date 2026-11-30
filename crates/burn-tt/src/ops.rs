@@ -2747,6 +2747,85 @@ pub mod float {
         device_op(op, a, rest.first().copied(), rest.get(1).copied())
     }
 
+    /// An element-wise chain (`tt_kernels::sfpu::chain`) past one shape, its result `out`'s
+    /// shape (roadmap G2.2): a chain with a row sum over the rows of one tile row (`[.., r, c]`
+    /// to `[.., 1, c]`, the operands read before the sum `r` rows, those read after it one), or a
+    /// two-operand chain whose second operand is a column of the first's matrix
+    /// (`tt_kernels::sfpu::ops::Broadcast::Col`). Only on plain F32 operands in
+    /// `ElementwiseMode::Sfpu`, where it is bit for bit the ops it stands for; `None` elsewhere
+    /// (the caller runs those ops).
+    pub fn float_chain_f32(
+        kind: u32,
+        args: &[&TtTensor],
+        out: burn_backend::Shape,
+    ) -> Option<TtTensor> {
+        let (&a, _) = args.split_first()?;
+        let device = a.device;
+        let plain = |t: &&TtTensor| {
+            t.dtype() == DType::F32
+                && t.storage_format() == crate::storage::StorageFormat::F32
+                && t.device == device
+                && t.is_storable()
+        };
+        if args.len() > 3
+            || !args.iter().all(plain)
+            || !crate::server::supports_dram(device)
+            || !matches!(
+                crate::server::elementwise_mode(device),
+                crate::ElementwiseMode::Sfpu
+            )
+        {
+            return None;
+        }
+        let chain = tt_kernels::sfpu::chain::get(kind)?;
+        if chain.inputs() != args.len() {
+            return None;
+        }
+        let stored = |t: &TtTensor| crate::tensor::stored_dims(&t.shape().to_vec());
+        let dims: Vec<[usize; 2]> = args.iter().map(|t| stored(t)).collect::<Option<_>>()?;
+        let cols = dims[0][1];
+        let reduction = chain.reduces();
+        match &reduction {
+            Some(r) => {
+                let fits = dims
+                    .iter()
+                    .enumerate()
+                    .all(|(k, &d)| d == [if r.before[k] { r.rows as usize } else { 1 }, cols]);
+                if !fits || crate::tensor::stored_dims(&out.to_vec())? != [1, cols] {
+                    return None;
+                }
+            }
+            None => {
+                let same = args.iter().all(|t| t.shape() == a.shape());
+                let column = args.len() == 2
+                    && dims[1] == [dims[0][0], 1]
+                    && broadcast_shape(&a.shape().to_vec(), &args[1].shape().to_vec())
+                        .is_some_and(|s| s == a.shape().to_vec());
+                if !(same || column) || out != a.shape() {
+                    return None;
+                }
+            }
+        }
+        // Held until the op is queued: a transposed view's copy is freed when dropped.
+        let drams: Vec<_> = args.iter().map(|t| plain_dram(t)).collect();
+        let ids: Vec<_> = drams.iter().map(|d| d.buffer.id).collect();
+        let op = tt_kernels::tensor::Eltwise {
+            kind,
+            scalar: 0.0,
+            scalar2: 0.0,
+        };
+        let (id, got) = crate::server::chain_op(
+            device,
+            op,
+            ids[0],
+            ids.get(1).copied(),
+            ids.get(2).copied(),
+            [if reduction.is_some() { 1 } else { dims[0][0] }, cols],
+        );
+        drop(drams);
+        Some(device_result_shaped(device, id, got, out, DType::F32))
+    }
+
     /// Whether [`float_l2_clip`] runs on `x`: F32 stored as F32 on a device with GDDR, the
     /// element-wise ops on the SFPU, a row that fits a job, and a bound that is a number.
     pub fn l2_clip_applies(x: &TtTensor, cap: f32) -> bool {

@@ -363,6 +363,10 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
     op and goes with Pass A's epilogues. Built and gated on ttsim (`step285`, the unit gate `sfpu::chain`) and
     silicon; Inkling 85.10 -> 80.78 ms (−5.1%), Qwen −0.3%, the 1.7B unchanged. `step278`'s toy gate found a
     scattered capture's retry panicking at an in-place cache write; fixed (`1795997340`).
+  - [x] G2.2: chains past one shape: a convolution's row sum as a link (`chain::SUM_ROWS`), a column broadcast, the
+    graph outscoring a fixed pattern where it removes more. Inkling 80.79 -> 78.92 ms (−2.3%, under the 3% line,
+    landed by the owner), Qwen −0.7%, the 1.7B unchanged. Killed: the fuser's lead (+9%: it changed burn-fusion's
+    search); so the message gates' second halves stay unfused, and the router's division (staged) is not a link.
 
 ## Models: what is left beyond W5
 
