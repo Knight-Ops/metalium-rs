@@ -763,8 +763,8 @@ mod tests {
     /// primed with NaN.
     fn run(code: &Code, inputs: &[&[f32]]) -> Vec<u32> {
         let mut v = Vector::new();
-        for r in 0..512 {
-            v.dst[r] = [0x7fc0_dead; 16];
+        for row in v.dst.iter_mut().take(512) {
+            *row = [0x7fc0_dead; 16];
         }
         for (k, x) in inputs.iter().enumerate() {
             v.put_tile(POSITIONS[k] as usize, &bits(x));
