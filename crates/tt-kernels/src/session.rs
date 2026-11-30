@@ -8287,6 +8287,37 @@ impl<T: Transport> Session<T> {
         self.execute_on(work, units, RESET_BUDGET)
     }
 
+    /// `t`'s rows (FP32 `[m, n]` of one tile row, `m` at most [`tensor::DENSE_ROWS_MAX`]) written
+    /// into `dense` in the dense form ([`tensor::rows_to_dense_jobs`]): a row-parallel product's
+    /// partial as one exchange moves it (`docs/plans/tensor-parallelism.md` T4 item 15). Data
+    /// movement only, bit for bit; `dense`'s padding claim drops to undefined.
+    pub fn rows_to_dense(&mut self, t: &DramTensor, dense: &DramTensor) -> Result<(), TensorError> {
+        self.drop_twin(dense)?;
+        let units = self.spread_for(t.grid()[1]);
+        let jobs = tensor::rows_to_dense_jobs(t, dense, units)?;
+        let desc = crate::graph::OpDesc::new("rows_to_dense", [t], [dense]);
+        self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
+        dense.set_pad(tensor::Pad::Undefined);
+        Ok(())
+    }
+
+    /// A dense form ([`Session::rows_to_dense`]) back into `into`'s rows (the `[m, n]` it was made
+    /// from: [`tensor::rows_from_dense_jobs`]); `into`'s other rows are left as they were, and its
+    /// padding claim drops to undefined.
+    pub fn rows_from_dense(
+        &mut self,
+        dense: &DramTensor,
+        into: &DramTensor,
+    ) -> Result<(), TensorError> {
+        self.drop_twin(into)?;
+        let units = self.spread_for(into.grid()[1]);
+        let jobs = tensor::rows_from_dense_jobs(dense, into, units)?;
+        let desc = crate::graph::OpDesc::new("rows_from_dense", [dense], [into]);
+        self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
+        into.set_pad(tensor::Pad::Undefined);
+        Ok(())
+    }
+
     pub fn copy(&mut self, t: &DramTensor) -> Result<DramTensor, TensorError> {
         let units = self.spread_for(tiles_of(t));
         let work = tensor::copy(&mut self.dram_state()?.alloc, t, units)?;

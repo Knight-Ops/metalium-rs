@@ -304,6 +304,16 @@ fn rebased(c0: usize, col0: usize) -> usize {
 }
 
 static K_HALF_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WHOLE_PARTIALS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A row-parallel product's partials of at most 16 rows sent as whole tiles (as before item 15's
+/// lever 3), not in the dense form: `TT_TP_PARTIALS=tiles`, read when an engine starts, for the
+/// ABBA that decides the dense form (then deleted with the loser). Bit for bit either way.
+/// Process-wide.
+#[doc(hidden)]
+pub fn probe_whole_partials(on: bool) {
+    WHOLE_PARTIALS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 static HALVES_SWAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A negative control for the Megatron layout's products: card 1 reads its `K` half of `A` one
@@ -767,6 +777,17 @@ where
                      parallelism's only layout; docs/learnings/failed-approaches.md)"
                 )));
             }
+        }
+        match std::env::var("TT_TP_PARTIALS").as_deref() {
+            Ok("dense") => probe_whole_partials(false),
+            Ok("tiles") => probe_whole_partials(true),
+            Ok(other) => {
+                return Err(TtError::Device(format!(
+                    "TT_TP_PARTIALS={other}: `dense` (the default: a decode row's partials as \
+                     their rows) or `tiles` (whole tiles, T4 item 15's ABBA)"
+                )))
+            }
+            Err(_) => {}
         }
         row_parallel_halves()?;
         mesh.sync()?;
@@ -2279,44 +2300,119 @@ where
             return Err(row_parts_refused(&r, &format!("a product of {m} rows")));
         }
         let np = n.div_ceil(32) * 32;
-        let made = intern(format!("row-parallel product {m}x{k}x{n}'s partials"));
-        let (id, whole) = self.destination(m, 2 * np, Elem::F32)?;
         let off = K_HALF_OFF.load(std::sync::atomic::Ordering::Relaxed);
+        let at = match HALVES_SWAPPED.load(std::sync::atomic::Ordering::Relaxed) {
+            true => [np, 0],
+            false => [0, np],
+        };
+        // Card `c`'s `K` half into its block of `into` (`[m, 2 np]`, row form).
+        let partial = |e: &mut Self, c: usize, into: &DramTensor| -> Result<(), TtError> {
+            let a_c = e.bufs[c].operand(a_ids[c])?;
+            let half = e.bufs[c].operand(r.ids[c])?;
+            // The negative control: card 1's half of `A` one tile column early.
+            let k0 = r.k[c].0 - if off && c == 1 { 32 } else { 0 };
+            let into = into.run_view(c * np, m, n).map_err(TtError::from)?;
+            e.mesh
+                .card(c)
+                .matmul_dram_half_into(&a_c, k0, &half, route, fidelity, budget, &into)
+                .map_err(TtError::from)
+        };
+        let dense = tt_kernels::tensor::dense_slots(m, n)
+            .filter(|_| !WHOLE_PARTIALS.load(std::sync::atomic::Ordering::Relaxed));
+        let Some(t) = dense else {
+            // More than 16 rows (a prompt chunk's): the partials crossed as whole tiles, the
+            // destination their row form.
+            let made = intern(format!("row-parallel product {m}x{k}x{n}'s partials"));
+            let (id, whole) = self.destination(m, 2 * np, Elem::F32)?;
+            let result = (|| -> Result<(BufferId, [usize; 2]), TtError> {
+                for c in 0..2 {
+                    partial(self, c, &whole[c])?;
+                }
+                let ids = self.rep_ids(id)?;
+                self.placed.insert(
+                    id,
+                    Placed::Pending(Pending {
+                        ids,
+                        cols: [vec![(0, np)], vec![(np, np)]],
+                        made,
+                    }),
+                );
+                self.gather_for(id, "the halves' sum")?;
+                let sums = self.each("the halves' sum", |bf, s, mp| {
+                    let t = bf.operand(mp.id(id)?)?;
+                    let sum = s.halves_sum_as(&t, at, n, out).map_err(TtError::from)?;
+                    Ok(bf.insert_any(sum))
+                })?;
+                self.rep(sums)
+            })();
+            // Its readers are issued; free again two exchanges on (module docs).
+            self.free(id);
+            return result;
+        };
+        // At most 16 rows (a decode row's): each card's partials in a row-form temporary of its
+        // own (nothing crosses into it), its own half sent dense (`Session::rows_to_dense`: a
+        // `[1, 2048]` FP32 partial's 8 KiB in 2 slots, not 256 KiB of whole tiles) from its block
+        // of a reserve destination (`[1, 64 t]`: card 0's at slot 0, card 1's at `t`), the other
+        // card's received there and put back in its rows (`Session::rows_from_dense`) before the
+        // same sum: the same values, so the same bits as one card's oracle.
+        let made = intern(format!("row-parallel product {m}x{k}x{n}'s dense partials"));
+        let mut parts = Vec::new();
+        for c in 0..2 {
+            match self.mesh.card(c).empty(m, 2 * np, Elem::F32) {
+                Ok(p) => parts.push(p),
+                Err(e) => {
+                    for p in parts {
+                        let _ = self.mesh.card(0).free(p);
+                    }
+                    return Err(e.into());
+                }
+            }
+        }
+        let dest = self.destination(1, 2 * 32 * t, Elem::F32);
         let result = (|| -> Result<(BufferId, [usize; 2]), TtError> {
+            let (id, whole) = dest.as_ref().map_err(Clone::clone)?;
+            let block = |w: &DramTensor, c: usize| w.cols_view(c * 32 * t, 32 * t);
             for c in 0..2 {
-                let a_c = self.bufs[c].operand(a_ids[c])?;
-                let half = self.bufs[c].operand(r.ids[c])?;
-                // The negative control: card 1's half of `A` one tile column early.
-                let k0 = r.k[c].0 - if off && c == 1 { 32 } else { 0 };
-                let into = whole[c].run_view(c * np, m, n).map_err(TtError::from)?;
+                partial(self, c, &parts[c])?;
+                let own = parts[c].run_view(c * np, m, n).map_err(TtError::from)?;
+                let sent = block(&whole[c], c).map_err(TtError::from)?;
                 self.mesh
                     .card(c)
-                    .matmul_dram_half_into(&a_c, k0, &half, route, fidelity, budget, &into)
+                    .rows_to_dense(&own, &sent)
                     .map_err(TtError::from)?;
             }
-            let ids = self.rep_ids(id)?;
+            let ids = self.rep_ids(*id)?;
             self.placed.insert(
-                id,
+                *id,
                 Placed::Pending(Pending {
                     ids,
-                    cols: [vec![(0, np)], vec![(np, np)]],
+                    cols: [vec![(0, 32 * t)], vec![(32 * t, 32 * t)]],
                     made,
                 }),
             );
-            self.gather_for(id, "the halves' sum")?;
-            let at = match HALVES_SWAPPED.load(std::sync::atomic::Ordering::Relaxed) {
-                true => [np, 0],
-                false => [0, np],
-            };
-            let sums = self.each("the halves' sum", |bf, s, mp| {
-                let t = bf.operand(mp.id(id)?)?;
-                let sum = s.halves_sum_as(&t, at, n, out).map_err(TtError::from)?;
-                Ok(bf.insert_any(sum))
-            })?;
-            self.rep(sums)
+            self.gather_for(*id, "the halves' sum")?;
+            let mut sums = Vec::new();
+            for c in 0..2 {
+                let o = 1 - c;
+                let got = block(&whole[c], o).map_err(TtError::from)?;
+                let into = parts[c].run_view(o * np, m, n).map_err(TtError::from)?;
+                let s = self.mesh.card(c);
+                s.rows_from_dense(&got, &into).map_err(TtError::from)?;
+                let sum = s
+                    .halves_sum_as(&parts[c], at, n, out)
+                    .map_err(TtError::from)?;
+                sums.push(self.bufs[c].insert_any(sum));
+            }
+            self.rep([sums[0], sums[1]])
         })();
-        // Its readers are issued; free again two exchanges on (module docs).
-        self.free(id);
+        // Its readers are issued; free again two exchanges on (module docs). The partials'
+        // temporaries are each card's own: freed behind their readers.
+        if let Ok((id, _)) = dest {
+            self.free(id);
+        }
+        for (c, p) in parts.into_iter().enumerate() {
+            let _ = self.mesh.card(c).free(p);
+        }
         result
     }
 

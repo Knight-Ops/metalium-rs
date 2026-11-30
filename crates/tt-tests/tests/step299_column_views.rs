@@ -931,3 +931,119 @@ fn a_k_half_off_by_a_tile_is_caught_and_refusals_are_named() {
         }
     });
 }
+
+// ---------------------------------------------------------------------------------------------
+// The dense form of a row-parallel product's partial (`docs/plans/tensor-parallelism.md` T4 item
+// 15, lever 3): each tile's rows `0..m'` of faces 0 and 1 end to end (`Session::rows_to_dense`),
+// and back (`Session::rows_from_dense`).
+
+/// Where the host's model of the dense form puts `[m, n]`'s value `(i, j)` in a `[32, 32 t]` view
+/// of the dense slots: tile `kk = j / 32`, face `h = (j % 32) / 16`, its share's byte `(2 kk + h)
+/// 64 m' + 64 i + 4 (j % 16)`, then that byte's slot and datum in face order.
+fn dense_position(i: usize, j: usize, r: usize) -> (usize, usize) {
+    let (kk, h) = (j / 32, (j % 32) / 16);
+    let p = (2 * kk + h) * 64 * r + 64 * i + 4 * (j % 16);
+    let (slot, d) = (p / 4096, (p % 4096) / 4);
+    let (f, fr, fc) = (d / 256, (d % 256) / 16, d % 16);
+    ((f / 2) * 16 + fr, slot * 32 + (f % 2) * 16 + fc)
+}
+
+/// The dense form is the host's model of it, value for value (each of `[m, n]`'s live values at
+/// the place [`dense_position`] names, read back through a `[32, 32 t]` view of its slots), and
+/// back into a sentinel the same rows bit for bit: 1, 7 (as 8) and 16 rows; `N` 2,048 (a decode row's partial: 2 slots), 72 (ragged) and 256; fractions with
+/// signed zeros, a NaN, infinities and subnormals (data movement only). **Negative controls:** the
+/// dense run read 16 bytes late (`tensor::probe_dense_skew`: the mover's smallest shift; a
+/// one-element shift is refused by its alignment check) and each tile's rows taken from row 1
+/// (`tensor::probe_dense_first_row`: another batch index's row) each fail the round trip.
+#[test]
+fn a_partials_dense_form_is_the_hosts_and_round_trips() {
+    use tt_kernels::tensor::{dense_rows, dense_slots};
+    with_session(|s| {
+        for (m, n) in [(1usize, 2048usize), (7, 72), (16, 256), (1, 72)] {
+            let what = format!("[{m}, {n}]");
+            let mut v = fractions(31 + m as u64, m * n);
+            for (i, x) in [0.0f32, -0.0, f32::NAN, f32::INFINITY, -f32::INFINITY, 1e-40]
+                .into_iter()
+                .enumerate()
+            {
+                v[(i * 37) % (m * n)] = x;
+            }
+            let src = s.upload(&v, m, n).unwrap();
+            let (r, t) = (dense_rows(m).unwrap(), dense_slots(m, n).unwrap());
+            if (m, n) == (1, 2048) {
+                assert_eq!(t, 2, "a decode row's partial in 2 slots");
+            }
+            let dense = s.upload(&vec![-3.0f32; 32 * 32 * t], 32, 32 * t).unwrap();
+            s.rows_to_dense(&src, &dense).unwrap();
+            let got = s.download_bits(&dense).unwrap();
+            for i in 0..m {
+                for j in 0..n {
+                    let (pr, pc) = dense_position(i, j, r);
+                    assert_eq!(
+                        got[pr * 32 * t + pc],
+                        v[i * n + j].to_bits(),
+                        "{what}: value ({i}, {j}) in the dense form"
+                    );
+                }
+            }
+            let back = |s: &mut S| {
+                let shaped = s.upload(&vec![-5.0f32; m * n], m, n).unwrap();
+                s.rows_from_dense(&dense, &shaped).unwrap();
+                let bits = s.download_bits(&shaped).unwrap();
+                s.free(shaped).unwrap();
+                bits
+            };
+            assert_eq!(back(s), bits(&v), "{what}: back into its rows");
+            tt_kernels::tensor::probe_dense_skew(16);
+            let skewed = back(s);
+            tt_kernels::tensor::probe_dense_skew(0);
+            assert_ne!(
+                skewed,
+                bits(&v),
+                "{what}: read 16 bytes late, and the rows matched"
+            );
+            // 16 rows fill faces 0 and 1's rows: no other row to take (refused, gated below).
+            if r < 16 {
+                tt_kernels::tensor::probe_dense_first_row(1);
+                s.rows_to_dense(&src, &dense).unwrap();
+                tt_kernels::tensor::probe_dense_first_row(0);
+                assert_ne!(
+                    back(s),
+                    bits(&v),
+                    "{what}: rows from row 1, and they matched"
+                );
+            }
+            for t in [src, dense] {
+                s.free(t).unwrap();
+            }
+        }
+    });
+}
+
+/// What the dense form cannot carry is refused by name: 17 rows (whole tiles carry more), a BF16
+/// tensor, two tile rows, a dense tensor short of its slots, rows taken past a face.
+#[test]
+fn the_dense_forms_refusals_are_named() {
+    with_session(|s| {
+        let refused = |r: Result<(), tt_kernels::tensor::TensorError>| r.unwrap_err().to_string();
+        let dense = s.upload(&vec![0.0f32; 32 * 64], 32, 64).unwrap();
+        let tall = s.upload(&fractions(41, 17 * 64), 17, 64).unwrap();
+        assert!(refused(s.rows_to_dense(&tall, &dense)).contains("1 to 16 rows"));
+        let row = s.upload(&fractions(42, 64), 1, 64).unwrap();
+        let bf = DramTensor::from_bf16(s.bf16_from_f32(&row).unwrap(), Pad::Zero);
+        assert!(refused(s.rows_to_dense(&bf, &dense)).contains("FP32 only"));
+        let two = s.upload(&fractions(43, 64 * 64), 64, 64).unwrap();
+        assert!(refused(s.rows_to_dense(&two, &dense)).contains("rows"));
+        let wide = s.upload(&fractions(44, 16 * 2048), 16, 2048).unwrap();
+        assert!(refused(s.rows_to_dense(&wide, &dense)).contains("needs"));
+        let eight = s.upload(&fractions(45, 8 * 64), 8, 64).unwrap();
+        tt_kernels::tensor::probe_dense_first_row(9);
+        let e = refused(s.rows_to_dense(&eight, &dense));
+        tt_kernels::tensor::probe_dense_first_row(0);
+        assert!(e.contains("past a face"), "{e}");
+        assert!(refused(s.rows_from_dense(&dense, &tall)).contains("1 to 16 rows"));
+        for t in [dense, tall, row, bf, two, wide, eight] {
+            s.free(t).unwrap();
+        }
+    });
+}

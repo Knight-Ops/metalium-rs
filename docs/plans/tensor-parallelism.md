@@ -1028,7 +1028,17 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
        (each column one run in one channel, a K-whole decode job reading it in pieces of up to 16 KiB): 9.1% on the
        step. The deleted `fast-reads` (host-encoded reads, 2026-11-28) was the per-entry *check* cost, not the size
        (its retry condition is unrelated); failed-approaches' W2 row (`TT_IN_FLIGHT_CAP`) already read "the entry's
-       cost, not the cap". **Open, the first step:** what entry a streamed (K-chunked, `Combine::L1Halves`) BFP8
+       cost, not the cap". **Answered from the code (2026-11-30): 13e is not live.** A streamed product (`K` in chunks,
+       `tile_op::matmul::Schedule::Stream`) with a packed `A` and a `B` laid by column marks its gathers
+       `REF_L1_BY_COLUMN` (`Mma`'s `b_by_column`), so each chunk's column run is a `record::BSpan` read in pieces of
+       `noc::niu::MAX_REQUEST_BYTES`, 16 KiB, the largest request a mover makes. The chunk is `tensor::stream_chunks`'
+       `kq` (computed on the host for the shapes: one card's `down`, `K` 256 tiles, `kq` 64, a chunk 69.6 KB a
+       column: four 16 KiB pieces and 4 KB; Megatron's `down`, `K` 128 tiles, `kq` 32, 34.8 KB: two 16 KiB and 2
+       KB). `gate|up` is not streamed: a `K`-whole job reads its 64-tile column (69.6 KB) in 16 KiB pieces. So
+       `down`'s ~285 GB/s is not a per-entry bound (13d's 16 KiB rate is 25-45 GB/s a unit; `down` gets ~4.5 on 64
+       units): the stream's own pipelining (its cap of 3 requests a unit across a chunk's alternating halves) or the
+       card's 64-reader share binds it, which this item does not reach. Closed; superseded first step (kept for the
+       record): what entry a streamed (K-chunked, `Combine::L1Halves`) BFP8
        product issues today: each chunk's column run (`kq` tiles of 1,088 B, so up to `kq` x 1,088 B a piece) or a
        tile a read. If the chunks already read in 16 KiB pieces, this item closes (the lever is spent) and says so.
      - **Prediction (if the pieces are under ~4 KiB today):** `down` and one card's `gate|up` reading their in-span
@@ -1230,7 +1240,7 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
         (the next op), up to ~-0.5. **Kill:** less than 0.12 ms in an ABBA (half the low end), or the oracle and
         two cards not bit for bit. Needs: a lazily held sum (`Placed` of two partial blocks) taken by the next
         element-wise add on both engines, and an SFPU three-operand add (or the existing `c` operand path).
-     3. [ ] **Dense rows for the partials (the largest).** A partial `[1, 2048]` F32 is 8 KiB of values in 64
+     3. [x] **Dense rows for the partials (the largest; built 2026-11-30, ttsim-gated, silicon staged).** A partial `[1, 2048]` F32 is 8 KiB of values in 64
         whole tiles (256 KiB) a card each way: the exchanges are ~1.03 ms a step at ~24 us each. Queue mode moves 4
         / 8 / 16 KiB in 2.5-3.2 us (T1, `1795960810`; lists loaded once a trace 3.1 us). The product writing each
         output tile's valid row into a dense run (`[1, N]` as `N / 1024` tiles of consecutive values: 2 tiles)
@@ -1241,12 +1251,63 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
         0.3 ms in an ABBA, or a dense write more than ~3 us over today's product. Generic: any `m = 1` product
         whose result crosses the link; the same form shrinks prefill chunks' partials by nothing (32 rows fill a
         tile) and is decode-only.
-     4. [ ] **13e's multi-tile entries for streamed products.** `down` is read-bound on both topologies (one card
+     4. [x] **Closed: 13e is not live** (13e above: a streamed chunk already reads in 16 KiB pieces, the largest
+        request). What binds `down` is to be metered (its stream's depth across chunks), not its entry size.
+        *As bounded before the check:* **13e's multi-tile entries for streamed products.** `down` is read-bound on both topologies (one card
         55 us on 64 units, Megatron 33 us on 64 units at ~285 GB/s; 13d: a unit's rate is its entry size over
         ~0.33 us). Megatron's share: `down` 9.44 MB at ~450 GB/s ~21 us + ~5 fixed against 33, ~-7 us a layer;
         `gate|up` ~-3-5: **-0.2 to -0.3 ms a split step**, one card -0.3 to -1.1 (13e). First its open question
         (what entry a streamed BFP8 chunk issues today); kill as 13e.
-     Order, by the owner: 2, 3, 4 (1 is answered). By predicted gain 3 comes first (~3x 2's); the owner's call.
+     Order (owner, 2026-11-30): 3 first by predicted gain, then 2; 4 closed by its check.
+     - **Lever 3 as built.** `tensor::rows_to_dense_jobs` / `rows_from_dense_jobs`, `Session::rows_to_dense` /
+       `rows_from_dense` (mover-only, `pack_row`'s pattern: B reads, NC writes, no kernel, so bit for bit): an
+       FP32 `[m, n]` of one tile row goes to a dense run, tile `kk`'s rows `0..m'` of faces 0 and 1 (two reads of
+       `64 m'` bytes) end to end at byte `128 m' kk` (one write), and back (one read, two writes). `m'` is `m`
+       rounded up to a power of two so a tile's share divides a slot's 4,096 data bytes; **the bound: 1 to 16 rows**
+       (`tensor::DENSE_ROWS_MAX`; at 16 a tile's share is already half its bytes): 17 to 32 rows (a prompt
+       chunk's) keep whole tiles, and the dense ops refuse them by name. Any `n` (a ragged last tile moves its
+       padding columns too). A `[1, 2048]` FP32 partial is 2 slots (8 KiB) instead of 64 (256 KiB). In
+       `TpEngine::row_product`, at most 16 rows: each card's partials in a row-form temporary of its own, its half
+       `rows_to_dense` into its block of a reserve destination `[1, 64 t]` (the cross-card rules unchanged), one
+       exchange (`tp gather: row-parallel product MxKxN's dense partials`), the other card's half `rows_from_dense`
+       into the temporary, then the same `halves_sum_as`: the same values, so the one-card oracle's bits (the
+       oracle itself is unchanged). `TT_TP_PARTIALS=tiles` (`tp::probe_whole_partials`) keeps whole tiles for the
+       ABBA; the loser is deleted after it. Refused by name: more than 16 rows, BF16, two tile rows, a dense
+       tensor short of its slots, rows taken past a face; a one-element (4-byte) shift is refused by the mover's
+       alignment (reads congruent mod 64, writes mod 16), so its smallest shift is 16 bytes.
+     - **Gates (ttsim).** `step299::a_partials_dense_form_is_the_hosts_and_round_trips` (1, 7 and 16 rows; `N`
+       2,048, 72 and 256; signed zeros, a NaN, infinities, a subnormal): every live value at the place the host's
+       model of the layout names, and back bit for bit; **negative controls** `tensor::probe_dense_skew(16)` (the
+       run read 16 bytes late) and `tensor::probe_dense_first_row(1)` (each tile's rows from row 1: another batch
+       index's) each fail it. `step299::the_dense_forms_refusals_are_named`. `step292`: the products' gate (1 and
+       7 rows dense, 32 whole tiles) the one-card oracle bit for bit, one exchange each; `row_parallel_controls_bite`
+       (both dense controls fail the product; whole tiles the same bits); the meter's prediction now each sender's
+       dense slots (TINY: 1 slot an exchange); the model's route bit for bit the oracle, the dense skew control
+       changing its logits.
+     - **Prediction (refined with what was built):** per projection the exchange ~26 -> ~3-5 us (8 KiB; queue
+       mode's 2.5-3.2 us at 4-16 KiB, and less echo of skew) against two mover ops of ~5 us (`pack_row`'s 4.6-6.2
+       us in the profiles): **-0.5 to -0.9 ms a step, central ~-0.6** (Megatron ~8.14 -> ~7.5 ms, at or under one
+       card's 7.57). **Kill:** less than 0.3 ms in the ABBA (`TT_TP_PARTIALS=tiles` against the default, one
+       build), or the dense ops more than ~3 us each over the exchange time they save.
+     - **Staged silicon (one window, cards 0 and 1; covers `38be11c`'s confirmation too: the `tiles` arm is
+       `38be11c`'s step, the same arithmetic and exchange form):**
+       ```text
+       cargo xtask silicon --release --device all --filter silicon_tp_decode
+       #   the Megatron gate with dense partials (bit for bit the oracle, both controls), the withheld gather
+       cargo xtask silicon --release --device 0 --filter step299_column_views
+       #   the dense form's round trip and layout on silicon (card 0), and the halves' order
+       # ABBA, one build: T / D / D / T  (T = TT_TP_PARTIALS=tiles, `38be11c`'s step; D = the default, dense)
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 TT_TOPOLOGY=tp:0,1 TT_TP_PARTIALS=tiles cargo xtask bench --release \
+         --device all --filter silicon_bench_models::traced_generation_stream_ceiling
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 TT_TOPOLOGY=tp:0,1 cargo xtask bench --release --device all \
+         --filter silicon_bench_models::traced_generation_stream_ceiling
+       #   expected T ~8.1-8.2 ms (digest c708b02bac699b60, 49 exchanges, span ~1,188 us); D ~7.5 (the same
+       #   digest, 49 exchanges of 2 slots); then each once with TT_TP_EXCHANGES=none (compute alone) and
+       #   D once with --profile (the exchange ops' spans on both cards, the two dense ops' spans)
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 cargo xtask bench --release --device 0 \
+         --filter silicon_bench_models::traced_generation_stream_ceiling
+       #   one card, the same window (A)
+       ```
      - **Staged silicon for the default switch** (cards 0 and 1; nothing new in the arithmetic: Megatron as
        measured at `598b418`, now without a knob):
        ```text

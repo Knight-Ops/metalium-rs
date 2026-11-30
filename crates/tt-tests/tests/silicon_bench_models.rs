@@ -2202,6 +2202,11 @@ fn traced_generation_stream_ceiling() {
         true => format!("{tag}, no exchanges (timing only)"),
         false => tag,
     };
+    // The dense partials' ABBA arm (T4 item 15), named in the keys.
+    let tag = match std::env::var("TT_TP_PARTIALS").as_deref() {
+        Ok("tiles") => format!("{tag}, whole-tile partials"),
+        _ => tag,
+    };
     // The Megatron layout's one-card oracle (T4 item 14), named in the keys.
     let tag = match std::env::var("TT_ROW_PARALLEL").as_deref() {
         Ok("halves") => format!("{tag}, row-parallel halves"),

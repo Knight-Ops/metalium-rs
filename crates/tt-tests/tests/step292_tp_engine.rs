@@ -2166,8 +2166,11 @@ fn row_parallel_products_are_the_one_card_oracle() {
     });
 }
 
-/// **Negative control:** card 1's `K` half of `A` read one tile column early
-/// (`tp::probe_k_half_one_tile_off`) is neither the oracle nor the host's product. **A check,
+/// **Negative controls:** card 1's `K` half of `A` read one tile column early
+/// (`tp::probe_k_half_one_tile_off`) is neither the oracle nor the host's product; nor are the
+/// dense partials read 16 bytes late (`tensor::probe_dense_skew`) or taken from each tile's row 1
+/// (`tensor::probe_dense_first_row`, another batch index's row), while whole tiles
+/// (`tp::probe_whole_partials`) are the same bits. **A check,
 /// not a control:** the halves added card 1's first (`tp::probe_halves_card1_first`) are the
 /// same bits (two IEEE terms commute). A weight dealt by a negative control's doubled card-1
 /// rows (`probe_perturb_next_split`) changes the product. A weight of one unit stays whole (its
@@ -2198,6 +2201,32 @@ fn row_parallel_controls_bite() {
         let swapped = product(e, xf, bf);
         burn_tt::tp::probe_halves_card1_first(false);
         assert_eq!(bits(&swapped), want, "two halves added card 1's first");
+        // The dense partials (one row: T4 item 15): read 16 bytes late, or each tile's rows taken
+        // from row 1, the product is not exact; sent as whole tiles, the same bits as dense.
+        assert!(
+            tt_kernels::tensor::dense_slots(m, n).is_some(),
+            "a dense row"
+        );
+        tt_kernels::tensor::probe_dense_skew(16);
+        let skewed = product(e, x, b);
+        tt_kernels::tensor::probe_dense_skew(0);
+        assert_ne!(
+            bits(&skewed),
+            exact,
+            "the dense run read late, and the product was exact"
+        );
+        tt_kernels::tensor::probe_dense_first_row(1);
+        let row1 = product(e, x, b);
+        tt_kernels::tensor::probe_dense_first_row(0);
+        assert_ne!(
+            bits(&row1),
+            exact,
+            "rows from row 1, and the product was exact"
+        );
+        burn_tt::tp::probe_whole_partials(true);
+        let tiles = product(e, x, b);
+        burn_tt::tp::probe_whole_partials(false);
+        assert_eq!(bits(&tiles), exact, "whole tiles: the same product");
         burn_tt::tp::probe_perturb_next_split();
         let doubled = row_weight(e, rc, &w, false);
         assert_ne!(
@@ -2378,18 +2407,20 @@ fn read_rows(name: &str, parent: u32) -> Vec<Vec<u32>> {
     rows
 }
 
-/// A decode step's exchanges in the Megatron layout: two a layer, each card's whole F32 partial
-/// of `o` (`K` = the query heads' width) and of `down` (`K` = `ff`), read by the halves' sum;
-/// nothing else (the context and `silu * up` read where they lie; TINY's tied table runs whole).
+/// A decode step's exchanges in the Megatron layout: two a layer, each card's F32 partial of `o`
+/// (`K` = the query heads' width) and of `down` (`K` = `ff`) in its dense form (a decode row's:
+/// `tensor::dense_slots` slots, T4 item 15), read by the halves' sum; nothing else (the context and
+/// `silu * up` read where they lie; TINY's tied table runs whole).
 fn predicted_megatron() -> Vec<(String, u64)> {
     let c = &TINY;
+    let slots = tt_kernels::tensor::dense_slots(1, c.hidden).unwrap() as u64;
     let partial = |k: usize| {
         (
             format!(
-                "tp gather: row-parallel product 1x{k}x{}'s partials, read by the halves' sum",
+                "tp gather: row-parallel product 1x{k}x{}'s dense partials, read by the halves' sum",
                 c.hidden
             ),
-            c.hidden.div_ceil(32) as u64 * TILE,
+            slots * TILE,
         )
     };
     let mut out = Vec::new();
@@ -2403,8 +2434,9 @@ fn predicted_megatron() -> Vec<(String, u64)> {
 /// Burn's Llama on two cards in the Megatron layout is the one-card oracle's
 /// (`TT_ROW_PARALLEL=halves` on ttsim's one-chip engine) bit for bit, every logit row of a
 /// 40-token prompt and three greedy steps (its exchanges, two a layer, are the meter gate's).
-/// **Negative control:** card 1's `K` half one tile column off
-/// (`tp::probe_k_half_one_tile_off`) changes the logits. (The one-chain control bites in the
+/// **Negative controls:** card 1's `K` half one tile column off
+/// (`tp::probe_k_half_one_tile_off`) and the dense partials read 16 bytes late
+/// (`tensor::probe_dense_skew`) each change the logits. (The one-chain control bites in the
 /// products' gates, on inputs where the orders differ; on TINY's weights they do not.)
 #[test]
 fn the_models_megatron_route_is_the_one_card_oracles_bit_for_bit() {
@@ -2451,6 +2483,13 @@ fn the_models_megatron_route_is_the_one_card_oracles_bit_for_bit() {
         assert!(
             wrong != oracle,
             "a K half one tile off, and the logits matched"
+        );
+        tt_kernels::tensor::probe_dense_skew(16);
+        let skewed = generate(&model, &d).expect("skewed");
+        tt_kernels::tensor::probe_dense_skew(0);
+        assert!(
+            skewed != oracle,
+            "the dense partials read 16 bytes late, and the logits matched"
         );
     }) {
         panic!("{e}");
