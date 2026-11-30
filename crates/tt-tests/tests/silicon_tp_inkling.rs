@@ -6,7 +6,11 @@
 //! The claims, on silicon (cards 0 and 1):
 //! * **bit for bit the one-card oracle** (BFP4 experts, which fit one card): every teacher-forced
 //!   logit row of the prompt set on two cards equals the oracle's (the same layout on card 0 alone:
-//!   each half's experts in turn, then the halves' sum);
+//!   each half's experts in turn, then the halves' sum), both on `TtBackend`. Not on `Tt`: there
+//!   Burn's composed `sigmoid` runs as `TtBackend`'s native one only where the chain fuser finds
+//!   the whole composition in one block (`step194`), so a run's bits depend on the ops around
+//!   each sigmoid, and the oracle's extra ops move them (probes `1796081890`, `1796082099`: two cards on `Tt`
+//!   equal both `TtBackend` runs, the oracle on `Tt` differs in 6 of 19 rows by up to 8.7e-4);
 //! * **BFP8 experts on two cards** (which do not fit one card beside its traces): against
 //!   HuggingFace at least burn-flex's own on the stored values (`Inkling::emulating`, BFP8 experts
 //!   and projections) less 2 points of top-1 and top-5, and mean PCC against it at least 0.995
@@ -26,8 +30,6 @@ use tt_models::inkling::{Inkling, InklingConfig, INKLING_2_MINI};
 use tt_models::prompt_sets::{agreement, inkling_2_mini::CASES};
 use tt_models::quant::Format;
 
-type B = burn_tt::Tt;
-
 /// The checkpoint with its experts in two halves.
 const HALVES: InklingConfig = InklingConfig {
     expert_halves: true,
@@ -46,7 +48,13 @@ fn two_cards() -> TtConfig {
 /// fed back), and a greedy generation's decode steps in ms, on the device `config` attaches.
 type Run = (Vec<Vec<Vec<f32>>>, Vec<f64>);
 
-fn run(config: TtConfig, experts: Format, label: &str) -> Result<Run, String> {
+fn run<
+    B: tt_models::generate::TracedBackend + burn_tt::storage::StorageBackend<Device = TtDevice>,
+>(
+    config: TtConfig,
+    experts: Format,
+    label: &str,
+) -> Result<Run, String> {
     let d = TtDevice::new(0);
     let _guard = burn_tt::attach_with(d, config).map_err(|e| e.to_string())?;
     let t0 = std::time::Instant::now();
@@ -142,9 +150,10 @@ fn teacher(model: &Inkling<Flex>) -> Vec<Vec<Vec<f32>>> {
 fn bfp4_experts_on_two_cards_are_the_one_card_oracles_bit_for_bit() {
     if let Err(e) = tt_ttsim::fork_scope(|| {
         // Two cards first: a refusal there shows before the oracle's load and build.
-        let (two, two_steps) = run(two_cards(), Format::Bfp4, "two cards, BFP4").unwrap();
+        type Bk = burn_tt::TtBackend;
+        let (two, two_steps) = run::<Bk>(two_cards(), Format::Bfp4, "two cards, BFP4").unwrap();
         let (oracle, one_steps) =
-            run(one_card(), Format::Bfp4, "one card, BFP4, the oracle").unwrap();
+            run::<Bk>(one_card(), Format::Bfp4, "one card, BFP4, the oracle").unwrap();
         let (want, got) = (bits(&oracle), bits(&two));
         assert_eq!(got.len(), want.len());
         let first = got.iter().zip(&want).position(|(a, b)| a != b);
@@ -183,7 +192,8 @@ fn bfp8_experts_on_two_cards_agree_with_transformers() {
     let baseline = agreement(&CASES, &emulated, &emulated);
     eprintln!("burn-flex, BFP8 experts and projections emulated, against HuggingFace: {baseline}");
     if let Err(e) = tt_ttsim::fork_scope(|| {
-        let (got, steps) = run(two_cards(), Format::Bfp8, "two cards, BFP8").unwrap();
+        let (got, steps) =
+            run::<burn_tt::Tt>(two_cards(), Format::Bfp8, "two cards, BFP8").unwrap();
         let a = agreement(&CASES, &got, &emulated);
         println!(
             "MEASURE tp inkling: BFP8 experts on two cards against HuggingFace, PCC against the \
@@ -198,6 +208,88 @@ fn bfp8_experts_on_two_cards_agree_with_transformers() {
         assert!(a.top1 >= baseline.top1 - 0.02, "top-1: {a}");
         assert!(a.top5 >= baseline.top5 - 0.02, "top-5: {a}");
         assert!(a.pcc_mean >= 1.0 - 0.005, "PCC: {a}");
+    }) {
+        panic!("{e}");
+    }
+}
+
+/// The meter for a two-card difference (`docs/plans/tensor-parallelism.md` T5): the pretrained
+/// prelude's first `TT_TP_INKLING_LAYERS` layers (default 1), BFP4 experts in two halves, run
+/// eagerly over the first prompt (`Inkling::logits_all`, every position) on card 0 as the oracle
+/// and on two cards, each on `Tt` and on `TtBackend`: which rows of each pair differ, and by how
+/// much. A probe, not a gate.
+#[test]
+#[ignore = "probe, silicon (cards 0 and 1): cargo xtask silicon --release --device 0 --filter \
+            silicon_tp_inkling::probe_prelude"]
+fn probe_prelude_two_cards_against_the_oracle() {
+    fn logits<Bk: burn_tt::storage::StorageBackend<Device = TtDevice>>(
+        config: TtConfig,
+        cfg: &InklingConfig,
+    ) -> Vec<f32> {
+        let d = TtDevice::new(0);
+        let _guard = burn_tt::attach_with(d, config).unwrap();
+        burn_tt::reset_fusion_counters();
+        let (model, _) = Inkling::<Bk>::pretrained_for_inference(
+            cfg,
+            burn_tt::Numerics::Performance,
+            Format::Bfp4,
+            &d,
+        )
+        .unwrap();
+        let model = model.place_experts().unwrap();
+        let ids = CASES[0].prompt.to_vec();
+        let t = ids.len();
+        let mut state = model.state(&d);
+        let v = model
+            .logits_all(
+                burn::tensor::Tensor::from_data(burn::tensor::TensorData::new(ids, [1, t]), &d),
+                &mut state,
+            )
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        println!(
+            "MEASURE tp inkling probe: fused {:?}",
+            burn_tt::fused_counts()
+        );
+        v
+    }
+    let layers: usize = std::env::var("TT_TP_INKLING_LAYERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let cfg = HALVES.prelude(layers);
+    if let Err(e) = tt_ttsim::fork_scope(|| {
+        let legs = [
+            ("one card, Tt", logits::<burn_tt::Tt>(one_card(), &cfg)),
+            ("two cards, Tt", logits::<burn_tt::Tt>(two_cards(), &cfg)),
+            (
+                "one card, TtBackend",
+                logits::<burn_tt::TtBackend>(one_card(), &cfg),
+            ),
+            (
+                "two cards, TtBackend",
+                logits::<burn_tt::TtBackend>(two_cards(), &cfg),
+            ),
+        ];
+        let v = INKLING_2_MINI.vocab;
+        for (i, (a_name, a)) in legs.iter().enumerate() {
+            for (b_name, b) in &legs[i + 1..] {
+                let rows = (0..a.len() / v)
+                    .filter(|r| a[r * v..][..v] != b[r * v..][..v])
+                    .collect::<Vec<_>>();
+                let largest = a
+                    .iter()
+                    .zip(b)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0f32, f32::max);
+                println!(
+                    "MEASURE tp inkling probe: {layers} layers, eager: {a_name} against \
+                     {b_name}: rows {rows:?} of {} differ, the largest difference {largest:e}",
+                    a.len() / v
+                );
+            }
+        }
     }) {
         panic!("{e}");
     }
