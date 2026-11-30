@@ -2681,59 +2681,6 @@ pub fn rows_to_dense_dealt_jobs(
     Ok(out)
 }
 
-/// The reads that put tiles `tiles` of a one-tile-row operand's dense form ([`rows_to_dense_jobs`],
-/// `rows` live rows a tile) into the slots from `at` (one [`TILE_SLOT`] a tile): each tile's faces
-/// 0 and 1 rows `0..m'` from its share of `dense` into their places in its slot, two plain `READ`s
-/// a tile (congruent mod 64: a share's pieces and a slot's face rows both lie 16 past a 64-byte
-/// boundary). What an element-wise op reads in place of the tile (`tile_op::Layout::DenseRows`),
-/// with no unpacking op. [`probe_dense_skew`] reads every piece that many bytes late.
-pub fn dense_reads(
-    dense: &DramTensor,
-    rows: usize,
-    tiles: std::ops::Range<usize>,
-    at: u64,
-) -> Result<Vec<[u32; 8]>> {
-    use tt_isa::dm::op;
-    let Some(r) = dense_rows(rows) else {
-        return Err(TensorError::Shape(format!(
-            "a dense form of {rows} rows (1 to {DENSE_ROWS_MAX})"
-        )));
-    };
-    if dense.elem != Elem::F32 || dense.rows > 32 || dense.placement.by_column.is_some() {
-        return Err(TensorError::Shape(
-            "a dense form: FP32, one tile row, interleaved".into(),
-        ));
-    }
-    let need = (tiles.end * 128 * r).div_ceil(4096);
-    if dense.grid()[1] < need {
-        return Err(TensorError::Shape(format!(
-            "a dense form of {} slots read for {} tiles ({need} needed)",
-            dense.grid()[1],
-            tiles.end
-        )));
-    }
-    let skew = DENSE_SKEW.load(std::sync::atomic::Ordering::Relaxed);
-    let piece = 64 * r as u64;
-    let mut out = Vec::new();
-    for (q, kk) in tiles.enumerate() {
-        for h in 0..2usize {
-            let (s, off) = dense_at(kk, h, r);
-            let src = dense.tile(0, s);
-            out.push([
-                op::READ,
-                src.channel().index() as u32,
-                (kk % tt_isa::dram::PORTS as usize) as u32,
-                (src.offset() + off + skew) as u32,
-                (at + q as u64 * TILE_SLOT + TILE_DATA + h as u64 * 1024 + skew) as u32,
-                piece as u32,
-                0,
-                0,
-            ]);
-        }
-    }
-    Ok(out)
-}
-
 /// The jobs of a dense form ([`rows_to_dense_jobs`]) back into `into`'s rows (`[m, n]`, the shape
 /// it was made from): each tile's share read (one read) and its faces 0 and 1 rows `0..m'` written
 /// in place (two writes). `into`'s other rows are left as they were.

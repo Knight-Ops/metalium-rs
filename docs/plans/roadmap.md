@@ -288,8 +288,10 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
   layout's 8.49, -4.1%, bit for bit its oracle; one card 7.57; the halves as one card's default +13%, not
   adopted); v1 and the columns layout deleted. **Item 15 (dense partial rows) kept at `9197ea5`: 7.55 ms, two
   cards equal one card (7.56)**; 13e closed (a streamed chunk already reads 16 KiB pieces). Item 16 (a) (the
-  pack dealt as its product, no barrier in a trace) built, ttsim-gated; (b) (the sum fused into the residual add)
-  bounded.
+  pack dealt as its product, no barrier in a trace) and (b) (the sum fused into the residual add) kept on silicon:
+  **two cards ~7.19 ms against one card's 7.55 (-4.8%)**, bit for bit the one-card halves oracle; the direct dense
+  read killed. Remaining: the replicated small ops and per-op costs (shared with one card), Inkling 2 Mini (T5);
+  landing: merge `main`, conformance, the silicon gates on the merged tree.
 - [ ] **F2: one Ethernet hop** with the E1 movers, 4-16 KiB, no host (T1). The go/no-go for tensor parallelism (kill: a device-driven exchange above 15 us; tt-metal's all-gather ~5 us). F13: the QSFP topology.
 - [ ] **Per-card sessions on every tile, with a spread** (a `Fabric` opens one tile per chip today; T2).
 - [ ] **Fast card-to-card `to_device` over Ethernet** (a host round trip today; T1's queue mode, T3).

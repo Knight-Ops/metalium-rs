@@ -2507,13 +2507,12 @@ fn the_models_megatron_route_is_the_one_card_oracles_bit_for_bit() {
 }
 
 /// T4 item 16 (b): a row-parallel product's sum is held, and the residual's add takes the two
-/// partials as they lie (`kind_sfpu::ADD_ADD`, `x + (p0 + p1)`), the other card's half read where
-/// it landed, dense (`Session::eltwise_blocks_dense_b_as`: no op puts it back): bit for bit the
-/// one-card oracle's sum then its add (`x + s` and `s + x`), eager and in a trace replayed with
-/// new inputs, where the sum and the add are one SFPU pass and no `rows from dense` op, which
-/// putting the half back first (`tp::probe_unpack_apart`) adds: the same bits; read by anything else (a download, a product) the sum is made first, the oracle's.
-/// **Negative control:** the add reading a wrong operand (`tp::probe_fused_sum_one_block`) is not
-/// the oracle's.
+/// partials as they lie (`kind_sfpu::ADD_ADD`, `x + (p0 + p1)`; the other card's half put back
+/// in its rows first, merged into the add's op): bit for bit the one-card oracle's sum then its
+/// add (`x + s` and `s + x`), eager and in a trace replayed with new inputs, where the sum and the
+/// add are one SFPU pass; read by anything else (a download, a product) the sum is made first, the
+/// oracle's. **Negative control:** the add reading card 0's half twice
+/// (`tp::probe_fused_sum_one_block`) is not the oracle's.
 #[test]
 fn a_held_sum_is_taken_by_the_residuals_add() {
     use burn_tt::OutputPayload;
@@ -2574,10 +2573,8 @@ fn a_held_sum_is_taken_by_the_residuals_add() {
         let (p, _) = e.matmul_dram(y, false, one, false).unwrap();
         e.download(p).unwrap();
         assert_eq!(e.download_bits(y).unwrap(), sum, "made for a product");
-        // In a trace: one SFPU pass, the same bits, every replay. `unpack`: the other half put
-        // back before the add.
-        let ops_of = |e: &mut E<'_>, unpack: bool| -> (usize, bool, Vec<Vec<u32>>) {
-            burn_tt::tp::probe_unpack_apart(unpack);
+        // In a trace: one SFPU pass, the same bits every replay.
+        let ops_of = |e: &mut E<'_>| -> (usize, Vec<Vec<u32>>) {
             e.begin_trace().unwrap();
             let (y, _) = e.matmul_dram(xa, false, b, false).unwrap();
             let (z, _) = e.eltwise_op(add, res, Some(y), None).unwrap();
@@ -2585,12 +2582,6 @@ fn a_held_sum_is_taken_by_the_residuals_add() {
             // capture ends is made inside it (its replays must make it).
             e.free(y);
             let trace = e.end_trace().unwrap();
-            burn_tt::tp::probe_unpack_apart(false);
-            let unpacks = e
-                .trace_ops(trace)
-                .unwrap()
-                .iter()
-                .any(|o| o.what.contains("rows from dense"));
             // SFPU passes over the trace's ops (ops whose barriers were dropped are merged, their
             // passes named in one label).
             let n_ops = e
@@ -2616,21 +2607,13 @@ fn a_held_sum_is_taken_by_the_residuals_add() {
             }
             e.release_trace(trace);
             e.free(z);
-            (n_ops, unpacks, rounds)
+            (n_ops, rounds)
         };
-        let (fused_ops, direct_unpacks, fused) = ops_of(e, false);
-        let (put_back_ops, put_back_unpacks, put_back) = ops_of(e, true);
-        assert_eq!(
-            fused, put_back,
-            "read dense and put back: the same bits every replay"
-        );
+        let (fused_ops, fused) = ops_of(e);
+        let (again_ops, again) = ops_of(e);
+        assert_eq!(fused, again, "a second capture: the same bits every replay");
         assert_eq!(fused_ops, 1, "the sum and its add: one SFPU pass");
-        assert_eq!(put_back_ops, fused_ops, "put back: the same one pass");
-        assert!(
-            !direct_unpacks,
-            "read dense: no op puts the other half back"
-        );
-        assert!(put_back_unpacks, "put back: the op that does it");
+        assert_eq!(again_ops, 1);
         // Round 1's oracle: the halves then the add, on card 0.
         let a1 = skewed(111, m, k, rc.h());
         let s1 = row_oracle(e, rc, &a1, &w, false);

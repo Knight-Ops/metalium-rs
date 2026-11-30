@@ -1,15 +1,61 @@
 # Tensor parallelism across two cards
 
-Status (2026-11-29): **T0-T3 built** (E1 queue mode and vectored transfers, `tt_kernels::mesh`), gated on ttsim and
-measured on silicon; the mesh's exchange is queue mode at 3.1 / 7.7 us (4 / 64 KiB). **T4 started:** steps 1-2 (column
-views, products into them, exchanges on views) built and ttsim-gated, silicon twins pending; next, step 3 (placement in
-`burn-tt`). Lane: branch `tp-mesh`. Roadmap W10. Tests of this lane are numbered `step290`-`step292` and
-`step297`-`step299` (the data-parallel lane holds `step293`-`step296`) (other lanes are below 290), and `silicon_tp_*`.
-**2026-11-30: the Megatron layout is the base of tensor parallelism (owner; T4 item 14):** row-parallel `o` and
-`down`, two cross-card sums a layer, bit for bit a one-card oracle (`TT_ROW_PARALLEL=halves`); built and
-passed on silicon (`598b418`: 8.14 against the columns layout's 8.49 ms, -4.1%; one card 7.57) and **the only
-layout** (v1 and the columns layout deleted); a tensor-parallel step keeps its own deterministic order (the
-halves), one card its default. Next: item 15.
+## Status (2026-11-30)
+
+**What tensor parallelism is now** (branch `tp-mesh`, `burn_tt::tp::TpEngine` over `tt_kernels::mesh::Mesh`,
+`Topology::TensorParallel`, `TT_TOPOLOGY=tp:0,1`): one Burn device computing on two cabled p150a cards.
+- **The Megatron layout** (T4 item 14, the only layout): column-parallel `q|k|v` (by heads) and `gate|up`, one
+  product a projection a card (13a); row-parallel `o` and `down`, each card its `K` half over every column.
+  Attention by head (each card its heads' KV cache, half the GDDR), `silu * up` on each card's columns: neither is
+  gathered. Two cross-card exchanges a layer (the partials of `o` and `down`) and the greedy pick's: 49 a step on
+  the 1.7B, against v1's 97 gathers.
+- **Dense partials** (item 15): a decode row's F32 partial crosses as its rows (8 KiB in 2 slots), not 256 KiB of
+  whole tiles, packed by the units that wrote it so a trace merges the pack into the product (item 16 (a)); 17-32
+  rows (prompt chunks) cross as whole tiles.
+- **The fused sum** (item 16 (b)): the halves' sum is held and the residual's add takes both partials in one SFPU
+  pass (`kind_sfpu::ADD_ADD`, bit for bit the sum then the add).
+- **The contract:** a split step is bit for bit its one-card oracle (`TT_ROW_PARALLEL=halves`: the row-parallel
+  products as two `K` halves added in F32, card 0's first, rounded once), under either numeric contract; one card's
+  default (one `K` chain) is unchanged (the halves on one card cost +13%). On the 1.7B the oracle's logits differ
+  from one card's default in every row (largest 0.395) but its tokens are one card's over the gated steps, and
+  burn-flex's top-1 agrees 17 of 17 for both.
+- **Generic over Llama-family models** (`Llama::place_split` names the projections and their `K` splits; GQA, odd
+  key/value head counts, ragged segments and hidden sizes gated on ttsim); refusals by name for what it cannot
+  split.
+
+**Measured** (SmolLM2-1.7B, batch 1, performance contract, traced decode step, cards 0 and 1, every split digest
+bit for bit its oracle; [performance log](../learnings/performance-log.md)):
+
+| step | split ms | one card ms |
+|---|--:|--:|
+| v1, every product gathered at once (`ff4af98`) | 11.43 | 7.56 |
+| v2, results held split, attention by head, the pick on halves (`ff4af98`) | 9.21-9.46 | 7.55 |
+| 13a, one product per projection a card (`c1e76a4`) | 8.36-8.39 | 7.55-7.59 |
+| 14, the Megatron layout (`598b418`) | 8.09-8.19 | 7.55-7.59 |
+| 15, dense partial rows (`9197ea5`) | 7.54-7.56 | 7.56 |
+| 16 (a), the pack dealt as its product (`38d98d5`) | 7.49-7.52 | 7.55 |
+| 16 (b), the sum fused into the residual add (`9fe72ad`, `b61c101`'s U arm) | 7.18-7.25 | 7.55-7.56 |
+
+**Now: two cards ~7.19 ms against one card's 7.55 (-4.8%).** Killed on the way (failed-approaches rows): v1, the
+columns layout, whole-tile partials, the pack on its own deal, the sum apart, the halves as one card's default,
+the residual's add reading the dense half directly (`b61c101`: -0.03 ms against a 0.08 kill line), deeper read
+queues, multi-tile entries (13e: already 16 KiB).
+
+**What remains.** The step is now bound by what one card pays too: the replicated small ops (RMSNorm ~20 us, the
+RoPE group ~40, attention ~27 a layer) and every op's fixed costs and barriers (the profile's barriers ~1.2 ms a
+step), shared with one card, so fusion and the barrier work (G2, F3) move both. Inkling 2 Mini (T5) is not split
+yet: its MoE (experts dealt over the cards) and sliding-window attention need their own placement.
+
+**What landing needs:** merge `main` into `tp-mesh`; Burn conformance (`cargo xtask conformance --release`: the
+one-card routing changed only by the `TT_ROW_PARALLEL` knob, off by default, and the F32 split element-wise form
+on two cards); `cargo fmt --all --check`, clippy with and without `--features tt-tests/silicon`, the ship checks;
+the silicon gates on the merged tree (`silicon_tp_decode`, `silicon_tp_gather`, `step299_column_views` on card 0,
+`step12_mnist` on card 0 for the arithmetic rule), then a squash PR.
+
+Earlier status (2026-11-29): **T0-T3 built** (E1 queue mode and vectored transfers, `tt_kernels::mesh`), gated on
+ttsim and measured on silicon. Lane: branch `tp-mesh`. Roadmap W10. Tests of this lane are numbered `step290`-`step292`
+and `step297`-`step299` (the data-parallel lane holds `step293`-`step296`) (other lanes are below 290), and
+`silicon_tp_*`.
 
 ## The goal (owner, 2026-11-29, reframed)
 
@@ -1443,7 +1489,17 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
        22.4); `o` with its pack 18.4, `down` with its pack 37.0, the dense exchanges 4.9 / 5.4, `rms_norm` 20.3,
        `qkv` 23.5, `gate|up` 28.3, `silu * up` 16.9, the RoPE group 40.0, attention 26.7. `TT_TP_SUM` deleted
        (refused by name as retired), a failed-approaches row.
-     - **The unpack removed (built 2026-11-30, ttsim-gated; no record or firmware change).** *Prediction
+     - **The unpack removed: KILLED on silicon (`b61c101`, coordinator, cards 0 and 1), deleted.** Every
+       arm's digest `c708b02bac699b60`: U (put back first, `TT_TP_UNPACK=apart`) `1796025737` 7.206,
+       `1796026418` 7.181; F (read dense) `1796025965` 7.215, `1796026192` 7.107; FN `1796026646` 7.181; A
+       `1796026871` 7.549. **F ~7.16 against U ~7.19: -0.03 ms**, predicted -0.12 to -0.2, kill below 0.08:
+       killed. Profile `1796027044` (F, card 0): the residual's add (op 46, now `float_add + rms_norm`) 13.0 us
+       against 13.5 with the put-back: **the put-back cost ~0.5 us inside its op**, not the ~4-9 us the
+       prediction assumed (it overlapped with the add's own reads; the 22.4 us of `1796021707` was the sum's
+       second pass, which (b) removed). Deleted: `Session::eltwise_blocks_dense_b_as`,
+       `tile_op::Layout::DenseRows`, `tensor::dense_reads`, `TT_TP_UNPACK` (refused by name as retired) and the
+       held sum's dense block; a failed-approaches row. The put-back is the default.
+       *As built (deleted):* *Prediction
        (before building, from `1796021707`: the unpack, sum and add 22.4 us an op against ~17-18 without the
        unpack):* **-0.12 to -0.2 ms a step** (~3-5 us an op, 48 ops), on top of (b). **Kill:** less than 0.08 ms
        in the ABBA (`TT_TP_UNPACK=apart` against the default, one build). *As built:* the element-wise
