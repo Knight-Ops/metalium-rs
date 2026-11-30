@@ -107,14 +107,26 @@ struct Layer {
     down: [BufferId; 2],
 }
 
-/// The layer's weights twice: replicated (`[0]`, the oracle's) and dealt by expert (`[1]`).
-fn layer(e: &mut E<'_>) -> Layer {
+/// The layer's weights twice: replicated (`[0]`, the oracle's) and dealt by expert (`[1]`), stored
+/// in `format` (`None` F32; a BFP format laid out for the products after each card's half is dealt,
+/// as a model's are).
+fn layer_in(e: &mut E<'_>, format: Option<tt_kernels::bfp::BfpFormat>) -> Layer {
     let x = e.upload(&fractions(1, HIDDEN), 1, HIDDEN).unwrap();
     let mut two = |seed, rows, cols, dim| {
         let v = experts_matrix(seed, rows, cols, dim);
+        let stored = |e: &mut E<'_>, id: BufferId| match format {
+            None => id,
+            Some(f) => {
+                let (s, _) = e.cast_bfp(id, Some(f)).unwrap();
+                e.free(id);
+                s
+            }
+        };
         let rep = e.upload(&v, rows, cols).unwrap();
+        let rep = stored(e, rep);
         let split = e.upload(&v, rows, cols).unwrap();
         e.place_experts(split, dim, EXPERTS).unwrap();
+        let split = stored(e, split);
         [rep, split]
     };
     Layer {
@@ -123,6 +135,10 @@ fn layer(e: &mut E<'_>) -> Layer {
         up: two(3, HIDDEN, BLOCKS * FF, 1),
         down: two(4, BLOCKS * FF, HIDDEN, 0),
     }
+}
+
+fn layer(e: &mut E<'_>) -> Layer {
+    layer_in(e, None)
 }
 
 fn ids(e: &mut E<'_>, v: &[u32]) -> BufferId {
@@ -229,6 +245,22 @@ fn experts_dealt_by_expert_are_the_one_card_oracles_bit_for_bit() {
         let (got, _) = two_cards(e, &l, &chosen);
         assert_eq!(bits(&got), bits(&want));
         println!("MEASURE tp experts: 4 routings bit for bit the oracle, one exchange each");
+    });
+}
+
+/// The same with the experts stored BFP8 (the performance contract's): each card's half dealt as
+/// F32, then cast and laid out for the products on its card (`Engine::cast_bfp` of experts dealt
+/// by expert), against the oracle's weights cast whole.
+#[test]
+fn bfp8_experts_dealt_then_stored_are_the_one_card_oracles_bit_for_bit() {
+    with_engine(|e| {
+        let l = layer_in(e, Some(tt_kernels::bfp::BfpFormat::Bfp8));
+        for chosen in [[0, 1], [2, 3], [1, 2]] {
+            let want = oracle(e, &l, &chosen);
+            let (got, _) = two_cards(e, &l, &chosen);
+            assert_eq!(bits(&got), bits(&want), "BFP8 experts {chosen:?}");
+        }
+        println!("MEASURE tp experts: BFP8, dealt then stored, 3 routings bit for bit the oracle");
     });
 }
 

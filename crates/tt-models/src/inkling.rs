@@ -2611,8 +2611,17 @@ fn dense_layer<B: burn_tt::storage::StorageBackend>(
 ) -> Vec<DenseChunk<B>> {
     use burn_tt::storage::TensorStorageExt;
     let (h, ff, n) = (cfg.hidden, cfg.expert_ff, cfg.expert_chunk());
-    let store = |v: Vec<f32>, r: usize, c: usize| {
+    let blocks = cfg.expert_blocks();
+    // With the halves' layout each matrix is dealt by expert as soon as it is on the card (on two
+    // cards: a layer's matrices whole on both would not fit beside the others'; on one card
+    // nothing), and dealt as F32, before its stored format lays it out for the products: each
+    // card's half is then stored on its own, as a split weight's parts are.
+    let store = |v: Vec<f32>, r: usize, c: usize, dim: usize| {
         let t = Tensor::<B, 2>::from_data(TensorData::new(v, [r, c]), device);
+        if cfg.expert_halves {
+            burn_tt::tp::place_experts(&t, dim, cfg.experts)
+                .unwrap_or_else(|e| panic!("layer {layer}'s experts dealt by expert: {e}"));
+        }
         let t = if format == Format::F32 {
             t
         } else {
@@ -2620,32 +2629,14 @@ fn dense_layer<B: burn_tt::storage::StorageBackend>(
         };
         Param::from_tensor(t)
     };
-    let blocks = cfg.expert_blocks();
-    // With the halves' layout each matrix is dealt by expert as soon as it is stored (on two cards:
-    // a layer's matrices whole on both would not fit beside the others'; on one card nothing).
-    let dealt = |t: Param<Tensor<B, 2>>, dim: usize| {
-        if cfg.expert_halves {
-            burn_tt::tp::place_experts(&t.val(), dim, cfg.experts)
-                .unwrap_or_else(|e| panic!("layer {layer}'s experts dealt by expert: {e}"));
-        }
-        t
-    };
     (0..cfg.experts / n)
         .map(|c| {
             let [gate, up, down] = bank.dense(layer, c * n..(c + 1) * n);
-            let gate = dealt(
-                store(cfg.expert_layout(gate, h, n * ff, 1), h, blocks * ff),
-                1,
-            );
-            let up = dealt(
-                store(cfg.expert_layout(up, h, n * ff, 1), h, blocks * ff),
-                1,
-            );
-            let down = dealt(
-                store(cfg.expert_layout(down, n * ff, h, 0), blocks * ff, h),
-                0,
-            );
-            DenseChunk { gate, up, down }
+            DenseChunk {
+                gate: store(cfg.expert_layout(gate, h, n * ff, 1), h, blocks * ff, 1),
+                up: store(cfg.expert_layout(up, h, n * ff, 1), h, blocks * ff, 1),
+                down: store(cfg.expert_layout(down, n * ff, h, 0), blocks * ff, h, 0),
+            }
         })
         .collect()
 }

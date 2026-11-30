@@ -1471,6 +1471,13 @@ where
         let [rows, cols] = match self.placed.get(&id) {
             Some(Placed::Rep(ids)) => {
                 let t = self.bufs[0].operand(ids[0])?;
+                if t.placement.layout() == Layout::ByColumn {
+                    return Err(TtError::unsupported(
+                        "tensor parallelism: an expert matrix already stored for the products \
+                         (laid by column) cannot be dealt by expert: deal it before its stored \
+                         format, each card's half then stored on its own",
+                    ));
+                }
                 [t.rows, t.cols]
             }
             Some(_) => {
