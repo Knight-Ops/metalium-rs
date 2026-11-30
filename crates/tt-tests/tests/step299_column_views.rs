@@ -16,6 +16,9 @@
 //! * the products into views captured in a trace replay with new inputs as fresh runs;
 //! * the padding claims: making a view drops its parent's claim to undefined (it may be written),
 //!   the view starts with the parent's, and nothing written through a view raises the parent's;
+//! * one product whose columns go to several runs of a wider tensor
+//!   ([`Session::matmul_dram_into_runs`], T4 item 13a) is the product bit for bit there, in any run
+//!   order, a ragged last run too, the other columns untouched; runs it cannot write are refused;
 //! * what a view cannot name is refused by name: more than one tile row, columns off a tile, past
 //!   the end, a tensor laid by column, a product into a view of another shape or element.
 //!
@@ -466,6 +469,129 @@ fn padding_claims_and_refusals() {
         let right = out.cols_view(64, 64).unwrap();
         s.matmul_dram_into(&a, false, &b, false, ROUTE, Fidelity::HiFi4, BUDGET, &right)
             .unwrap();
+        s.sync().unwrap();
+    });
+}
+
+/// T4 item 13a: one product whose columns go to several runs of a wider tensor
+/// (`Session::matmul_dram_into_runs`), as a card of a split writes its `[q_c | k_c | v_c]` into the
+/// whole-width result: the product's columns `32..64` at 0, `0..32` at 64 and `64..n` at 128 to
+/// the end (ragged where `n` is), the rest a sentinel. Every case, fractions against the whole
+/// product on the card and integers against the host; on silicon a BF16 result too. Refused by
+/// name: runs that are not the product's columns, share a tile column, start off one, or end off
+/// one before the tensor's end, and a tensor of two tile rows.
+#[test]
+fn a_product_into_runs_of_columns_is_the_product() {
+    with_session(|s| {
+        let mut elems = vec![Elem::F32];
+        if cfg!(feature = "silicon") {
+            elems.push(Elem::BF16);
+        }
+        for (i, &case) in CASES.iter().enumerate() {
+            let Case { m, k, n, .. } = case;
+            let w = n + 64;
+            let runs = [(64, 32), (0, 32), (128, n - 64)];
+            // The product's column each of the tensor's columns holds.
+            let source = |c: usize| match c {
+                0..32 => Some(c + 32),
+                64..96 => Some(c - 64),
+                c if c >= 128 => Some(c - 64),
+                _ => None,
+            };
+            for out in elems
+                .iter()
+                .copied()
+                .filter(|&e| e == Elem::F32 || case.packed)
+            {
+                for exact in [false, true] {
+                    let what = format!("{case:?}, {out:?}, exact {exact}");
+                    let seed = 100 + 10 * i as u64 + u64::from(exact);
+                    let (a, b) = match exact {
+                        false => (fractions(seed, m * k), fractions(seed + 5, k * n)),
+                        true => (integers(seed, m * k), integers(seed + 5, k * n)),
+                    };
+                    let a: Vec<f32> = match case.packed {
+                        true => a
+                            .iter()
+                            .map(|&v| f32::from_bits(u32::from(bf16(v)) << 16))
+                            .collect(),
+                        false => a,
+                    };
+                    let ta = operand_a(s, case, &a);
+                    let tb = operand_b(s, case, &b, 0, n);
+                    let whole = product(s, &ta, &tb, out);
+                    let want = match exact {
+                        true => bits(&host_matmul(&a, &b, m, k, n)),
+                        false => read(s, &whole),
+                    };
+                    let t = s.upload(&vec![-7.0f32; m * w], m, w).unwrap();
+                    let t = match out {
+                        Elem::F32 => t,
+                        _ => {
+                            let b = s.bf16_from_f32(&t).unwrap();
+                            s.free(t).unwrap();
+                            DramTensor::from_bf16(b, Pad::Zero)
+                        }
+                    };
+                    s.matmul_dram_into_runs(
+                        &ta,
+                        false,
+                        &tb,
+                        false,
+                        ROUTE,
+                        Fidelity::HiFi4,
+                        BUDGET,
+                        &t,
+                        &runs,
+                    )
+                    .unwrap();
+                    let got = read(s, &t);
+                    let sentinel = (-7.0f32).to_bits();
+                    for r in 0..m {
+                        for c in 0..w {
+                            let x = source(c).map_or(sentinel, |j| want[r * n + j]);
+                            assert_eq!(got[r * w + c], x, "{what}: row {r} column {c}");
+                        }
+                    }
+                    for x in [ta, tb, whole, t] {
+                        s.free(x).unwrap();
+                    }
+                }
+            }
+        }
+        // Refusals, by name.
+        let a = s.upload(&fractions(130, 32 * 64), 32, 64).unwrap();
+        let b = s.upload(&fractions(131, 64 * 96), 64, 96).unwrap();
+        let t = s.empty(32, 256, Elem::F32).unwrap();
+        let tall = s.empty(64, 256, Elem::F32).unwrap();
+        let mut runs_of = |runs: &[(usize, usize)], t: &DramTensor| {
+            s.matmul_dram_into_runs(
+                &a,
+                false,
+                &b,
+                false,
+                ROUTE,
+                Fidelity::HiFi4,
+                BUDGET,
+                t,
+                runs,
+            )
+            .map_err(|e| e.to_string())
+        };
+        for (runs, why) in [
+            (vec![(0, 64), (64, 64)], "not the product's columns"),
+            (vec![(0, 64), (32, 32)], "share a tile column"),
+            (vec![(0, 64), (80, 32)], "off a tile column"),
+            (vec![(0, 48), (64, 48)], "ends off a tile column"),
+        ] {
+            let e = runs_of(&runs, &t).expect_err(why);
+            assert!(e.contains("a product into runs"), "{why}: {e}");
+        }
+        assert!(
+            runs_of(&[(0, 64), (128, 32)], &tall).is_err(),
+            "two tile rows"
+        );
+        runs_of(&[(192, 32), (0, 64)], &t).expect("taken");
         s.sync().unwrap();
     });
 }

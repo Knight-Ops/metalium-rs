@@ -45,6 +45,11 @@
 //!   exchange op alone (nothing else sent, the logits no longer v1's), and the probe off again,
 //!   v1's bit for bit (**positive control**).
 //!
+//! * one product per projection a card (T4 item 13a): a card holds a fused weight's shares as one
+//!   weight, and card 0 runs as many ops for a product over it as for the weight replicated, its
+//!   replays one card's and the host's bit for bit. **Negative control**
+//!   (`tp::probe_parts_one_tile_off`): a card's second part one tile column off changes the product.
+//!
 //! The performance contract's BF16 results cannot run here (ttsim packs no BF16): its gate is
 //! silicon's (`silicon_tp_decode`). A BF16 cache by heads is gated here with BF16 rows uploaded.
 
@@ -1918,4 +1923,112 @@ fn the_no_exchange_probe_replays_the_step_without_its_transfers() {
     }) {
         panic!("{e}");
     }
+}
+
+/// Card 0's ops in trace `t`: each op's first list's name and the units it ran on.
+fn card0_ops(e: &mut E<'_>, t: u64) -> Vec<(&'static str, usize)> {
+    e.trace_ops(t)
+        .unwrap()
+        .iter()
+        .map(|op| {
+            (
+                op.what,
+                op.entries.iter().filter(|r| r.start < r.end).count(),
+            )
+        })
+        .collect()
+}
+
+/// T4 item 13a: a card holds a fused weight's shares (`[q_c | k_c | v_c]`) as one weight and runs
+/// **one product per projection**, as one card does, each output column written where it lies in
+/// the whole-width result (`Session::matmul_dram_into_runs`). In a trace, card 0 runs as many ops
+/// for the product over the dealt weight (three segments, two, a ragged last one, segments dealt
+/// by heads) as for the same product over the weight replicated -- one product, not one a
+/// segment -- and its replays with new inputs are that product's bit for bit (and the host's,
+/// integers). **Negative control** (`tp::probe_parts_one_tile_off`, each card's second part
+/// written one tile column on): the product is no longer one card's.
+#[test]
+fn a_fused_weights_card_runs_one_product() {
+    with_engine(12, 1024, |e| {
+        // The last: whether the control's shifted part stays inside the result (card 1's second
+        // part of two halves would end past it, which is refused by name, not wrong).
+        let cases = [
+            (1usize, 1024usize, tiles(&[256, 128, 128]), true),
+            (7, 256, tiles(&[96, 64, 100]), true),
+            (32, 256, tiles(&[256, 256]), false),
+            // Dealt by heads: a key/value head's two query heads of 64, then `k` and `v`.
+            (1, 512, vec![(512, 128), (256, 64), (256, 64)], true),
+        ];
+        for (m, k, segments, control) in cases {
+            let n: usize = segments.iter().map(|s| s.0).sum();
+            let what = format!("[{m}, {k}] @ [{k}, {n}] in segments {segments:?}");
+            let w = integers(60, k * n);
+            let rep = e.upload(&w, k, n).unwrap();
+            let split = e.upload(&w, k, n).unwrap();
+            e.place_split(split, 1, &segments).unwrap();
+            let x = e.upload(&integers(61, m * k), m, k).unwrap();
+            let mut ops = Vec::new();
+            let mut outs = Vec::new();
+            for b in [rep, split] {
+                e.begin_trace().unwrap();
+                let (y, _) = e.matmul_dram(x, false, b, false).unwrap();
+                let t = e.end_trace().unwrap();
+                ops.push(card0_ops(e, t));
+                let mut got = Vec::new();
+                for round in 0..2u64 {
+                    let a = integers(62 + round, m * k);
+                    let run = e
+                        .run_generic_trace(
+                            t,
+                            &[(x, InputPayload::F32(a.clone()))],
+                            &[(y, OutputKind::F32)],
+                        )
+                        .unwrap();
+                    let OutputPayload::F32(v) = run.outputs.into_iter().next().unwrap() else {
+                        panic!("an F32 output")
+                    };
+                    assert_eq!(
+                        bits(&v),
+                        bits(&host_matmul(&a, &w, m, k, n)),
+                        "{what}, round {round}: against the host"
+                    );
+                    got.push(bits(&v));
+                }
+                outs.push(got);
+                e.release_trace(t);
+                e.free(y);
+            }
+            assert_eq!(outs[1], outs[0], "{what}: one card's replays");
+            println!(
+                "{what}: card 0's ops, replicated {:?}, dealt {:?}",
+                ops[0], ops[1]
+            );
+            assert_eq!(
+                ops[1].len(),
+                ops[0].len(),
+                "{what}: card 0 ran {:?} for the dealt weight, {:?} for the replicated one",
+                ops[1],
+                ops[0]
+            );
+            let one = product(e, x, rep);
+            if control {
+                // Each card's second part one tile column off.
+                burn_tt::tp::probe_parts_one_tile_off(true);
+                let off = e.matmul_dram(x, false, split, false).map(|(y, _)| {
+                    let v = e.download(y);
+                    e.free(y);
+                    v
+                });
+                burn_tt::tp::probe_parts_one_tile_off(false);
+                match off {
+                    Ok(Ok(v)) => assert_ne!(bits(&v), bits(&one), "{what}: the control unseen"),
+                    other => panic!("{what}: the control refused, not wrong: {other:?}"),
+                }
+            }
+            assert_eq!(bits(&product(e, x, split)), bits(&one), "{what}: eager");
+            for b in [x, rep, split] {
+                e.free(b);
+            }
+        }
+    });
 }

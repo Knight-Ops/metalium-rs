@@ -9731,6 +9731,7 @@ impl<T: Transport> Session<T> {
             budget,
             out_elem,
             None,
+            None,
         )
     }
 
@@ -9764,11 +9765,106 @@ impl<T: Transport> Session<T> {
             budget,
             into.elem,
             Some(into),
+            None,
         )?;
         into.set_pad(out.pad());
         Ok(())
     }
 
+    /// [`Session::matmul_dram_into`] of a product of at most 32 rows whose columns go to several
+    /// runs of `into`'s columns: `runs` are `(first column, columns)` of `into`, in the product's
+    /// column order, their widths summing to its `N`. **One product, however many runs**: the
+    /// jobs of the product into a tensor of its own shape, each output tile written to its run's
+    /// place ([`tensor::scatter_one_row_into_runs`]), so the same jobs, units and bits as that
+    /// product (each output column's `K` sum is its own whichever columns share a product). A
+    /// card of a tensor-parallel split holds a fused weight's shares (`[q_c | k_c | v_c]`) as one
+    /// weight and writes them where they lie in the whole-width result
+    /// (`docs/plans/tensor-parallelism.md` T4 item 13a).
+    ///
+    /// `into` is one tile row and interleaved; each run starts a tile column and is whole tile
+    /// columns, but one ending at `into`'s last column; the runs are disjoint. Anything else is
+    /// refused by name. `into`'s padding claim drops to [`tensor::Pad::Undefined`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_dram_into_runs(
+        &mut self,
+        a: &DramTensor,
+        a_transposed: bool,
+        b: &DramTensor,
+        b_transposed: bool,
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+        into: &DramTensor,
+        runs: &[(usize, usize)],
+    ) -> Result<(), TensorError> {
+        let n = if b_transposed { b.rows } else { b.cols };
+        let refuse = |why: String| {
+            Err(TensorError::Shape(format!(
+                "a product into runs {runs:?} of a [{}, {}] tensor: {why}",
+                into.rows, into.cols
+            )))
+        };
+        if runs.iter().map(|r| r.1).sum::<usize>() != n {
+            return refuse(format!("the runs are not the product's {n} columns"));
+        }
+        let mut tiles = vec![false; into.grid()[1]];
+        for &(first, cols) in runs {
+            let end = first + cols;
+            if first % 32 != 0
+                || cols == 0
+                || end > into.cols
+                || (end % 32 != 0 && end != into.cols)
+            {
+                return refuse(format!(
+                    "columns {first}..{end} are not whole tile columns of it"
+                ));
+            }
+            for t in &mut tiles[first / 32..end.div_ceil(32)] {
+                if std::mem::replace(t, true) {
+                    return refuse("two runs share a tile column".into());
+                }
+            }
+        }
+        if let [(first, cols)] = *runs {
+            let view = into.cols_view(first, cols)?;
+            return self.matmul_dram_into(
+                a,
+                a_transposed,
+                b,
+                b_transposed,
+                route,
+                fidelity,
+                budget,
+                &view,
+            );
+        }
+        // The jobs are built to write a stand-in of the product's shape over `into`'s slots (one
+        // allocation, so the graph and the capture see `into` written), then sent to the runs.
+        let lo = runs.iter().map(|r| r.0).min().unwrap_or(0);
+        let stand_in = into.run_view(lo, into.rows, n)?;
+        let tile_runs: Vec<(usize, usize)> = runs
+            .iter()
+            .map(|&(first, cols)| (first / 32, cols.div_ceil(32)))
+            .collect();
+        self.drop_twin(into)?;
+        self.matmul_dram_inner(
+            a,
+            a_transposed,
+            b,
+            b_transposed,
+            route,
+            fidelity,
+            budget,
+            into.elem,
+            Some(&stand_in),
+            Some((into, &tile_runs)),
+        )?;
+        into.set_pad(tensor::Pad::Undefined);
+        Ok(())
+    }
+
+    /// `runs`: where the product's tile columns go instead of `into`'s, a stand-in of its shape
+    /// ([`Session::matmul_dram_into_runs`]): the whole tensor and its `(first, tiles)` runs.
     #[allow(clippy::too_many_arguments)]
     fn matmul_dram_inner(
         &mut self,
@@ -9781,6 +9877,7 @@ impl<T: Transport> Session<T> {
         budget: u64,
         out_elem: tensor::Elem,
         into: Option<&DramTensor>,
+        runs: Option<(&DramTensor, &[(usize, usize)])>,
     ) -> Result<DramTensor, TensorError> {
         use tensor::OpPadding;
         use tt_isa::format::TileFormat;
@@ -9849,6 +9946,7 @@ impl<T: Transport> Session<T> {
                 budget,
                 out_elem,
                 into,
+                runs,
             );
             let _ = self.free(prepared);
             return result;
@@ -10135,6 +10233,9 @@ impl<T: Transport> Session<T> {
             })
             .and_then(|(mut work, dealt)| {
                 self.stage(HostStage::Build, built);
+                if let Some((whole, runs)) = runs {
+                    tensor::scatter_one_row_into_runs(&mut work.jobs, &work.out, whole, runs)?;
+                }
                 if let Some(twin) = &out_twin {
                     twinned = tensor::twin_one_row_scatters(&mut work.jobs, &work.out, twin);
                     if twinned {

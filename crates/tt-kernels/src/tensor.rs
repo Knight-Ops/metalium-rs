@@ -4766,6 +4766,122 @@ pub(crate) fn twin_one_row_scatters(jobs: &mut [Job], c: &DramTensor, twin: &Dra
     true
 }
 
+/// A one-tile-row product's jobs, built to write `c` (`[rows <= 32, n]`, a stand-in whose tiles
+/// are never written), made to write `whole`'s tile columns `runs` instead (`(first tile column,
+/// tiles)` of `whole`, in the product's column order): the product's tile column `j` goes to
+/// the run holding it, counted over the runs end to end ([`Session::matmul_dram_into_runs`]).
+/// Each [`record::SCATTER`] of `c` is cut where its columns cross from one run to the next,
+/// each piece naming `whole` at its own columns from its own slots; each reload of a partial
+/// ([`record::READ_RUN`] of `c`, a K-blocked product's) is mapped alike. Nothing an output
+/// column computes changes: its `K` chain is its own whichever columns share the product.
+/// Refused by name where a record names `c` in any other way, where a scatter is not one tile
+/// row, or where the scatters leave one of `c`'s columns unwritten.
+///
+/// [`Session::matmul_dram_into_runs`]: crate::session::Session::matmul_dram_into_runs
+pub(crate) fn scatter_one_row_into_runs(
+    jobs: &mut [Job],
+    c: &DramTensor,
+    whole: &DramTensor,
+    runs: &[(usize, usize)],
+) -> Result<()> {
+    let enc = c.tensor_ref().encode();
+    let to = whole.tensor_ref().encode();
+    let nt = c.grid()[1];
+    if runs.iter().map(|r| r.1).sum::<usize>() != nt || c.grid()[0] != 1 {
+        return Err(TensorError::Shape(format!(
+            "a product's {nt} tile columns into runs {runs:?} of tile columns"
+        )));
+    }
+    // `c`'s tile columns `j0..j0 + cols` as pieces: (offset in the range, whole's column, tiles).
+    let pieces = |j0: usize, cols: usize| -> Vec<(usize, usize, usize)> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        for &(first, tiles) in runs {
+            let (lo, hi) = (j0.max(at), (j0 + cols).min(at + tiles));
+            if lo < hi {
+                out.push((lo - j0, first + lo - at, hi - lo));
+            }
+            at += tiles;
+        }
+        out
+    };
+    let names_c =
+        |e: &[[u32; 8]], i: usize| e.get(i + 1) == Some(&enc[0]) && e.get(i + 2) == Some(&enc[1]);
+    let mut covered = vec![false; nt];
+    for job in jobs.iter_mut() {
+        for step in job.iter_mut() {
+            let Step::List { entries, .. } = step else {
+                continue;
+            };
+            let mut out = Vec::with_capacity(entries.len());
+            let mut i = 0;
+            while i < entries.len() {
+                let h = entries[i];
+                if !names_c(entries, i) {
+                    out.push(h);
+                    i += 1;
+                    continue;
+                }
+                match h[0] {
+                    record::SCATTER => {
+                        let [_, at, stride, i0, rows, j0, cols, _] = h.map(|w| w as usize);
+                        if i0 != 0 || rows != 1 || j0 + cols > nt {
+                            return Err(TensorError::Shape(format!(
+                                "a product into runs of columns scatters tile rows {i0}..{} \
+                                 and columns {j0}..{} of a one-tile-row result of {nt}",
+                                i0 + rows,
+                                j0 + cols
+                            )));
+                        }
+                        covered[j0..j0 + cols].iter_mut().for_each(|c| *c = true);
+                        for (o, g, n) in pieces(j0, cols) {
+                            out.push([
+                                record::SCATTER,
+                                (at + o * stride) as u32,
+                                stride as u32,
+                                0,
+                                1,
+                                g as u32,
+                                n as u32,
+                                0,
+                            ]);
+                            out.extend(to);
+                        }
+                    }
+                    record::READ_RUN if h[4] == 0 && h[6] == 0 => {
+                        let [_, first, count, at, ..] = h.map(|w| w as usize);
+                        if first + count > nt {
+                            return Err(TensorError::Shape(format!(
+                                "a product into runs of columns reloads tiles {first}..{} of {nt}",
+                                first + count
+                            )));
+                        }
+                        for (o, g, n) in pieces(first, count) {
+                            let slot = (at as u64 + o as u64 * TILE_SLOT) as u32;
+                            out.push([record::READ_RUN, g as u32, n as u32, slot, 0, h[5], 0, 0]);
+                            out.extend(to);
+                        }
+                    }
+                    other => {
+                        return Err(TensorError::Shape(format!(
+                            "a product into runs of columns: its record {other:#x} names its \
+                             result, which only its scatters and reloads may"
+                        )))
+                    }
+                }
+                i += 3;
+            }
+            *entries = out;
+        }
+    }
+    match covered.iter().position(|&c| !c) {
+        Some(j) => Err(TensorError::Shape(format!(
+            "a product into runs of columns leaves its tile column {j} unwritten"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// The writes that put one-row tiles' data rows, packed, into `twin` (`[K / 32, 32]`, as
 /// [`pack_row`] lays them out): output tiles `first..first + count`, each in the slot after the
 /// last from `at` with its data in row 0, two face-row writes a tile on the writer -- 64 bytes

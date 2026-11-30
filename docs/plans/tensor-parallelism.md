@@ -751,6 +751,60 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
      products, each with its own fixed costs; (3) a product's barrier and control costs do not shrink with its
      bytes. The link (~1.3-1.5 ms a step) is second; the replicated small ops (~2.6 ms) are a floor at batch 1.
      Next: 13a (one product per projection a card), then 13b / 13c (written up, owner's call).
+  13a. **One product per projection a card (2026-11-30).** `place_split` dealt a fused weight into one part
+     per segment per card, and `TpEngine::product` ran one product per part into its column view: three `qkv`
+     products and two `gate|up` products a card a layer. Each card now holds its shares as **one weight**
+     (`[q_c | k_c | v_c]`, `[gate_c | up_c]`) and runs **one product per projection**, as one card does.
+     Bit for bit unchanged: each output column's `K` sum is its own whichever columns share a product.
+     - **Prediction (before building):** one card's `qkv` (14.16 MB, 25.7 us) and `gate|up` (37.75 MB, 69.0
+       us) at half the bytes on as many units: ~13-15 us and ~35-40 us a layer against 41.6 and 61.8 now:
+       **~-50 us a layer, ~-1.2 ms a step** (V2 ~9.3 -> ~8.1 ms, N ~8.0 -> ~6.8). **Kill:** less than half
+       of that (0.6 ms) in N on silicon: deleted, with a failed-approaches row.
+     - **Built (2026-11-30), ttsim-gated, silicon unrun.** A card's output columns are not contiguous in the
+       whole-width result (`q_c` at 0, `k_c` at 2,048, `v_c` at 4,096), so the product writes runs:
+       `Session::matmul_dram_into_runs(a, .., b, .., into, runs)` builds the jobs of the product into a stand-in of
+       its own shape over `into`'s slots, then `tensor::scatter_one_row_into_runs` cuts each `SCATTER` of the
+       stand-in where its columns cross from one run to the next and names `into` at each piece's own columns
+       (a K-blocked product's partial reloads mapped alike); any other record naming the result, a scatter of
+       more than one tile row, or a column left unwritten is refused by name. The same jobs, units and deal as
+       the product into a tensor of its own; the graph and the capture see `into` written (one allocation).
+       Chosen over a local destination with a column map in `Pending`, which would have cost a copy op a
+       projection to place a card's own runs and a column map in every split form (RoPE, the cast, the cache's
+       writes, attention). `place_split` copies a card's parts side by side into one tensor (one `copy_blocks`
+       a card; a part off a tile column, or ragged but not at the tensor's end, refused by name); casts run once
+       a card; the tied head's row views are one run. `TT_TP_GATHER=at-once` (v1) unchanged: its `Pending` is
+       the same runs, gathered at once.
+     - **Units (the planner, unchanged):** a decode capture spreads over every tile (`Spread::All`, 120), and a
+       one-row product with `K` >= 32 tiles and a packed `B` takes `THIN_STREAM_UNITS_BF16` = 96 own units plus
+       the idle units that read ahead. One card's `qkv` (192 tile columns) and `gate|up` (512) and a card's
+       concatenated `qkv` (96) and `gate|up` (256) all get those 96 (+ prefetching) units: the busiest unit reads
+       one column of `qkv` (one card: two) and two or three of `gate|up` (one card: four or five). Before, each
+       of `q_c`, `k_c`, `v_c` was a 32-column product on 32 units and `gate_c`, `up_c` two 128-column products.
+       The measured block choice (`measured [m,k,n] ... chosen` in the bench) is the half-width shape's; silicon
+       prints it.
+     - **Gates (ttsim):** `step292::a_fused_weights_card_runs_one_product` (three segments, two, a ragged last
+       one, segments dealt by heads; 1, 7 and 32 rows): in a trace card 0 runs as many ops for the product over
+       the dealt weight as over the weight replicated (one product, not one a segment), its replays with new
+       inputs one card's and the host's bit for bit; **negative control** `tp::probe_parts_one_tile_off` (each
+       card's second part written one tile column on) changes the product.
+       `step299::a_product_into_runs_of_columns_is_the_product` (every case: fractions against the whole product,
+       integers against the host, out-of-order runs with a ragged last one, the other columns untouched; a BF16
+       result on silicon; refusals by name). Mutation: the pieces written at the stand-in's columns fails both.
+       step292 20 of 20 (the model's own route, the meter's two gates, the doubled-half control on the
+       concatenated parts), step291 15 of 15, step299 5 of 5.
+     - **Staged silicon** (cards 0 and 1, one build, one day; then the kill above on N):
+       ```text
+       cargo xtask silicon --release --device all --filter silicon_tp_decode
+       cargo xtask silicon --release --device 0 --filter step299_column_views
+       # ABBA A / V2 / N / N / V2 / A, item 12's commands:
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 cargo xtask bench --release --device 0 \
+         --filter silicon_bench_models::traced_generation_stream_ceiling
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 TT_TOPOLOGY=tp:0,1 cargo xtask bench --release --device all \
+         --filter silicon_bench_models::traced_generation_stream_ceiling
+       TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 TT_TOPOLOGY=tp:0,1 TT_TP_EXCHANGES=none \
+         cargo xtask bench --release --device all --filter silicon_bench_models::traced_generation_stream_ceiling
+       # then N once with --profile: each card's qkv and gate|up one product a layer, their us and units
+       ```
 - **Staged silicon order (mechanism first):** the column-view and view-exchange gates' silicon twins on cards 0 and 1,
   then `silicon_tp_decode`, then the bench; from the clean bench checkout.
 - Then T5 (Inkling's expert split), as "Inkling 2 Mini across two cards" below.
