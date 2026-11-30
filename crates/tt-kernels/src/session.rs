@@ -8319,7 +8319,7 @@ impl<T: Transport> Session<T> {
         jobs: usize,
         spread: usize,
     ) -> Result<bool, TensorError> {
-        let Some(writers) = writers.filter(|_| !tensor::probing_dense_own_deal()) else {
+        let Some(writers) = writers else {
             self.rows_to_dense(t, dense)?;
             return Ok(false);
         };
@@ -8333,7 +8333,7 @@ impl<T: Transport> Session<T> {
 
     /// What the last [`Session::matmul_dram_half_dense`] did with its pack: `Some(true)` dealt as
     /// its product (in a trace, no barrier between them), `Some(false)` on its own deal (the
-    /// product's jobs gave some tile no single writer, or `tensor::probe_dense_own_deal`).
+    /// product's jobs gave some tile no single writer).
     #[doc(hidden)]
     pub fn probe_last_dense_dealt(&self) -> Option<bool> {
         self.last_dense_dealt

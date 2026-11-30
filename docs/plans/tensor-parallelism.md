@@ -1380,6 +1380,23 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
        dealt as its product and shares its op. The 1.7B's route did not meet it on silicon (its products are
        measured in the generator's first, eager build, before any capture): `silicon_tp_decode` was right; the
        profile of `38d98d5` says whether its packs merged.
+     - **(a) on silicon (coordinator, `38d98d5`, cards 0 and 1, release, performance contract,
+       `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`): KEPT.** `silicon_tp_decode` 2 of 2 (step299's dealt-pack gate failed
+       there, fixed above in `9fe72ad`). Every split arm's digest `c708b02bac699b60`:
+
+       | arm | runs | step ms |
+       |---|---|--:|
+       | O, the pack on its own deal (`TT_TP_DENSE=own`, `9197ea5`'s step) | `1796020150`, `1796020846` | 7.654, 7.785 |
+       | **D, dealt as its product** | `1796020383`, `1796020616` | **7.522, 7.485** |
+       | ON / DN, compute alone | `1796021074` / `1796021303` | 7.714 / 7.412 |
+       | A, one card | `1796021533` | 7.551 (`15722c463ea4d37f`) |
+
+       **D ~7.50 against O ~7.72: -0.22 ms**, predicted -0.15 to -0.25, kill below 0.1: kept (O drifted up within
+       the window, 7.65 -> 7.79; the previous window's dense default was 7.55). **Two cards (~7.50) are now
+       slightly faster than one (7.55) in the same window.** Profile `1796021707` (D, card 0): replay 7,462 us; the
+       packs merged into their products: `o` `float_matmul + float_matmul` on 64 units 18.6 us (was 15.1 + 5.7
+       apart), `down` 36.6 us (was 36.0 + 7.3); the dense exchanges 4.9 / 5.7 us; the unpack, sum and add 22.4 us.
+       `TT_TP_DENSE` deleted (refused by name as retired), a failed-approaches row.
      - (b) [x] **The halves' sum fused into the residual add (built 2026-11-30, ttsim-gated).** *As bounded
        first:* Today one op of three
        programs (the unpack's moves, `p0 + p1` rounded to the product's element, `x + sum`): the sum's program

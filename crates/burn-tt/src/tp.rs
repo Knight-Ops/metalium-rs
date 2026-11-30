@@ -811,7 +811,12 @@ where
         }
         // Retired 2026-11-30 (failed-approaches): v1's gathers at the product and the columns
         // layout; the Megatron layout is the only one (T4 item 14).
-        for retired in ["TT_TP_LAYOUT", "TT_TP_GATHER", "TT_TP_PARTIALS"] {
+        for retired in [
+            "TT_TP_LAYOUT",
+            "TT_TP_GATHER",
+            "TT_TP_PARTIALS",
+            "TT_TP_DENSE",
+        ] {
             if let Ok(v) = std::env::var(retired) {
                 return Err(TtError::Device(format!(
                     "{retired}={v}: retired 2026-11-30 (the Megatron layout is tensor \
@@ -828,18 +833,6 @@ where
                     "TT_TP_SUM={other}: `fused` (the default: a row-parallel product's halves \
                      summed into the residual's add, `ADD_ADD`) or `apart` (an op of their own, T4 \
                      item 16 (b)'s ABBA)"
-                )))
-            }
-            Err(_) => {}
-        }
-        match std::env::var("TT_TP_DENSE").as_deref() {
-            Ok("dealt") => tt_kernels::tensor::probe_dense_own_deal(false),
-            Ok("own") => tt_kernels::tensor::probe_dense_own_deal(true),
-            Ok(other) => {
-                return Err(TtError::Device(format!(
-                    "TT_TP_DENSE={other}: `dealt` (the default: the partial's rows packed by \
-                     the units that wrote them) or `own` (on the pack's own deal, T4 item 15's \
-                     ABBA)"
                 )))
             }
             Err(_) => {}

@@ -2590,20 +2590,6 @@ pub fn probe_dense_misdeal(on: bool) {
     DENSE_MISDEAL.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-static DENSE_OWN_DEAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The dense form packed on its own deal (`Session::rows_to_dense`), not by the product's
-/// writers: the barrier between them kept, as before T4 item 15 (a). `TT_TP_DENSE=own`, for its
-/// ABBA (then deleted with the loser). Bit for bit the same; process-wide.
-#[doc(hidden)]
-pub fn probe_dense_own_deal(on: bool) {
-    DENSE_OWN_DEAL.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub(crate) fn probing_dense_own_deal() -> bool {
-    DENSE_OWN_DEAL.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// Which of `jobs` writes each tile of `t` (one tile row): the job whose moves (its lists'
 /// entries and records as the movers expand them, its transfers' writes) write the tile's first
 /// datum. `None` where a tile is written by no job or by two.

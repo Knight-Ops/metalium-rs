@@ -2169,8 +2169,7 @@ fn row_parallel_products_are_the_one_card_oracle() {
 /// **Negative controls:** card 1's `K` half of `A` read one tile column early
 /// (`tp::probe_k_half_one_tile_off`) is neither the oracle nor the host's product; nor are the
 /// dense partials read 16 bytes late (`tensor::probe_dense_skew`) or taken from each tile's row 1
-/// (`tensor::probe_dense_first_row`, another batch index's row), while the pack on its own deal
-/// (`tensor::probe_dense_own_deal`) is the same bits. **A check,
+/// (`tensor::probe_dense_first_row`, another batch index's row). **A check,
 /// not a control:** the halves added card 1's first (`tp::probe_halves_card1_first`) are the
 /// same bits (two IEEE terms commute). A weight dealt by a negative control's doubled card-1
 /// rows (`probe_perturb_next_split`) changes the product. A weight of one unit stays whole (its
@@ -2202,7 +2201,7 @@ fn row_parallel_controls_bite() {
         burn_tt::tp::probe_halves_card1_first(false);
         assert_eq!(bits(&swapped), want, "two halves added card 1's first");
         // The dense partials (one row: T4 item 15): read 16 bytes late, or each tile's rows taken
-        // from row 1, the product is not exact; packed on the pack's own deal, the same bits.
+        // from row 1, the product is not exact.
         assert!(
             tt_kernels::tensor::dense_slots(m, n).is_some(),
             "a dense row"
@@ -2222,14 +2221,6 @@ fn row_parallel_controls_bite() {
             bits(&row1),
             exact,
             "rows from row 1, and the product was exact"
-        );
-        tt_kernels::tensor::probe_dense_own_deal(true);
-        let own = product(e, x, b);
-        tt_kernels::tensor::probe_dense_own_deal(false);
-        assert_eq!(
-            bits(&own),
-            exact,
-            "packed on its own deal: the same product"
         );
         burn_tt::tp::probe_perturb_next_split();
         let doubled = row_weight(e, rc, &w, false);
