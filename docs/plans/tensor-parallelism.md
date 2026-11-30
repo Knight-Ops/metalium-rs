@@ -986,6 +986,54 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
        TT_PROFILE_DETAIL=pipeline TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32 cargo xtask bench --device 0 --profile \
          --filter silicon_bench_models::traced_generation_stream_ceiling
        ```
+  14. **The Megatron layout: the base of tensor parallelism (owner, 2026-11-30; 13c decided).** Column-parallel
+     `qkv` and `gate|up` (13a: one product a card), **row-parallel `o` and `down`**: each card its `K` half over the
+     full `N` (so `o` and `down` keep one card's 64 units), **one cross-card sum after attention and one after the
+     MLP**, replacing the four gathers a layer. Attention stays by head: each card's heads' context is `o`'s `K`
+     half on that card, already local; `silu * up` stays split, `down`'s `K` half, local. The residual add and
+     RMSNorm run replicated on the summed row. Generic over Llama-family models (GQA, odd head counts, ragged
+     segments); Inkling 2 Mini is the next target.
+     - **The contract (owner's terms).** One card's default does **not** change. A row-parallel product is
+       defined **by shape** as two `K` halves, each summed from zero in the product's own order, the halves added
+       in F32, card 0's first, rounded once at the pack to the consumer's element (BF16 under the performance
+       contract where the consumer reads BF16). The split point is the deal of the projection's `A`: `o`'s `K`
+       by heads exactly as attention deals `q` (`deal_units(&[(heads head_dim, groups head_dim)])`: card 0 takes
+       half the key/value heads' query heads, rounded up to a whole key/value head), `down`'s `K` by tile columns
+       exactly as `gate|up` deals each of its segments and so `silu * up`'s columns (`deal(&[ff])`: half of `ff`
+       rounded up to a tile column); a split not on a tile boundary is refused by name. **The one-card oracle:**
+       `TT_ROW_PARALLEL=halves` (`burn_tt::tp::set_row_parallel_halves`; topology-independent, off by default):
+       `Llama::place_split` names the same `K` splits on one card, and one card runs the same two-halves
+       arithmetic on each such weight (held as two `K` row blocks, as two cards hold it). **Two cards are bit for
+       bit that oracle and the host's model of it**; against one card's default the gate is a bound derived from
+       the matrix specification model (`tt_tests::matrix_unit`), and burn-flex top-1 on the 1.7B (silicon).
+       Whether one card's default adopts the halves order is decided later, with numbers (the A / A-oracle pair
+       below). The reference contract keeps one chain: a reference-contract split step keeps the columns layout.
+     - **The partials cross in F32**: `[1, 2048]` F32 is 64 whole tiles, **256 KiB a card each way, twice a
+       layer: 512 KiB in 2 exchanges**, against V2's 512 KiB in 4 (the context 32 F32 tiles, `o` 32 BF16,
+       `silu * up` 128 BF16, `down` 32 BF16; item 13's meter, ~0.54 MB a layer with slot headers). The bytes do
+       not shrink (BF16 partials would halve them but round each partial before the add: no contract's order);
+       the exchanges halve: **49 a step** (2 a layer and the pick's) against 97.
+     - **Prediction (before building; against V2-13a, the 1.7B at batch 1, performance contract, cards 0 and 1).**
+       From items 13 and 13d (a decode product's span is a unit's `K` chain plus ~5-6 us of fixed costs; `down`
+       reads most of its `B` in its span):
+       (1) `o` on 64 units a card at half the `K` (one column a unit, 32 `K` tiles): its push ~5-7 us of ~12 halves,
+       **13.0 -> ~9-11 us**; `down` on 64 units, 147 KB a unit instead of 295 (it reads in its span: half the
+       bytes a unit, twice the readers), **33.5 -> ~20-27 us**: **-9 to -18 us a layer, -0.22 to -0.43 ms a
+       step**. (2) Two new ops a layer, the halves' sum (`[1, 2048]` F32 in, the consumer's element out, ~4-6 us
+       with its barrier): **+0.19 to +0.29 ms**. (3) 48 fewer exchanges at the same bytes, ~2-4 us of fixed cost
+       each: **-0.10 to -0.19 ms**. **Net -0.03 to -0.44 ms, central ~-0.24 ms: ~3% of V2-13a's predicted ~8.1
+       ms, at the kill line.** The lever beyond it, not built: the halves' sum fused into the residual's add.
+       GDDR a card unchanged (half the weights; the partials' reserve 128 F32 tiles a projection in flight).
+     - **Kill:** V2-Megatron not at least **3% faster** than V2-13a in an ABBA the same day (same build, the
+       performance contract stated): the row-parallel placement, the halves' product and sum and the knob are
+       deleted, with a failed-approaches row; recorded either way. Also measured: the compute alone
+       (`TT_TP_EXCHANGES=none`) and one `--profile` run showing `o`/`down` on 64 units a card.
+     - **Knobs.** `TT_TP_LAYOUT=megatron|columns` (the engine; `tp::probe_layout_megatron`): **`columns` stays
+       the default** until Megatron passes on silicon (it is bit for bit one card's default; Megatron is bit for
+       bit one card's oracle only). `TT_TP_GATHER=at-once` (v1) keeps the columns layout whatever the layout knob
+       says. `TT_ROW_PARALLEL=halves` on two cards in the columns layout is refused by name (the halves on two
+       cards are the Megatron layout). The losers (v1, columns) are deleted once Megatron passes, with
+       failed-approaches rows (not in this item: silicon unrun).
 - **Staged silicon order (mechanism first):** the column-view and view-exchange gates' silicon twins on cards 0 and 1,
   then `silicon_tp_decode`, then the bench; from the clean bench checkout.
 - Then T5 (Inkling's expert split), as "Inkling 2 Mini across two cards" below.
