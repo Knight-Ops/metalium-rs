@@ -2194,6 +2194,19 @@ bit, F32 and BFP8, negative control `probe_expert_ids_one_off`), `silicon_tp_ink
   block (`step194`: the two differ in bits), so a `Tt` run's bits depend on the ops around each sigmoid. Not a split
   bug; a property of `Tt` worth closing in the fusion lane (roadmap). The bit-for-bit gate runs on `TtBackend`.
 
+**The index window (2026-12-01, owner's decision, built next).** The profile (`1796090854` one card BFP4,
+`1796091605` two cards BFP8) puts the step on op count (~3,700 ops a card, ~21 us each), not bytes: the routed
+products' time rose 32% an op for 89% more bytes (a fixed ~8.5 and ~4.8 per BFP4-equivalent of bytes, in the profile's
+units). The window reads only a card's own experts:
+- `GATHER_INDEXED` takes a window (`base`, and the L1 slot of a zero tile): the index less `base` inside `bound` moves
+  `B` as now; outside it the record reads its `A` as now and fills `B`'s slots from the zero tile in the tile's own L1
+  (`op::READ_L1`), no GDDR read. Each routed job reads the zero tile once, beside its ids' tile, from the card's zero
+  block. The bytes are the zero block's, so the results are the zero-block form's bit for bit.
+- The per-card id remap ops go: both cards read the router's ids, each with its own `base`.
+- **Prediction:** -2 to -4 ms a step (90.75 -> ~87-89 ms; the routed products' busiest card reads 5.06 of 8 blocks
+  from GDDR on average, the other slots copied in its L1; the remap ops gone). **Kill:** less than 1.5 ms (the same
+  day, ABBA) deletes the window and its code and records it in failed-approaches.
+
 **Speed levers after it works** (each predicted before it is built): the index window in the mover (-3.6 ms of remap,
 and half the routed reads on average); the attention and message products split by `N`; the halves' sum fused into
 `mlp_sconv`'s first op.
