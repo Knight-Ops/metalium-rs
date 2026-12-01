@@ -1584,6 +1584,24 @@ pub mod grid {
             && x < super::GRID_WIDTH
     }
 
+    /// The row an enabled Ethernet tile has under translation (`NoC/Coordinates.md`, "When
+    /// `Y = 25` and `20 <= X < 32`, the Ethernet tiles are selected"): the same on NoC #0 and NoC
+    /// #1, where the raw row-1 coordinate is not (`Y < 2` keeps raw `X`, which runs the other way
+    /// on NoC #1). [`ETHERNET_TRANSLATED_X`] holds the enabled tiles in endpoint order
+    /// (`crate::eth::EthTile::translated`); a harvested tile has none.
+    pub const ETHERNET_TRANSLATED_ROW: u8 = 25;
+    /// The translated columns of the enabled Ethernet tiles: twelve, the p150's.
+    pub const ETHERNET_TRANSLATED_X: core::ops::RangeInclusive<u8> = 20..=31;
+
+    /// Could an enabled Ethernet tile be named `(x, y)` under translation? Geometry alone, as
+    /// [`is_tensix_geometry`]: whether the chip has that tile is the host's to know
+    /// (`crate::eth::Ethernet`, from ARC).
+    pub const fn is_ethernet_translated(x: u8, y: u8) -> bool {
+        y == ETHERNET_TRANSLATED_ROW
+            && x >= *ETHERNET_TRANSLATED_X.start()
+            && x <= *ETHERNET_TRANSLATED_X.end()
+    }
+
     /// Which Tensix tiles one particular chip actually has.
     ///
     /// Obtained from the chip's ARC telemetry, never assumed. Construct it with

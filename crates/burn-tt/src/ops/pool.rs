@@ -169,13 +169,30 @@ pub(super) fn constant(device: TtDevice, values: Vec<f32>, dims: [usize; 2]) -> 
     device_result(device, id, dims)
 }
 
+/// Which pooling [`sfpu_forward`] computes: the mean (the sum over each
+/// window's divisor), the maximum, or the maximum with its indices
+/// (`max_pool2d_with_indices`; a mean has no indices).
+#[derive(Copy, Clone, Debug)]
+enum PoolKind {
+    Mean,
+    Max,
+    MaxWithIndices,
+}
+
+impl PoolKind {
+    /// The `(maximum, indices)` pair the fold takes.
+    fn flags(self) -> (bool, bool) {
+        match self {
+            Self::Mean => (false, false),
+            Self::Max => (true, false),
+            Self::MaxWithIndices => (true, true),
+        }
+    }
+}
+
 /// Group equal-sized windows so ragged padding never enters the SFPU fold.
-fn sfpu_forward(
-    x: &TtTensor,
-    g: &Geometry,
-    maximum: bool,
-    indices: bool,
-) -> (TtTensor, Option<TtTensor>) {
+fn sfpu_forward(x: &TtTensor, g: &Geometry, kind: PoolKind) -> (TtTensor, Option<TtTensor>) {
+    let (maximum, indices) = kind.flags();
     let source = plain_dram(x);
     let mut groups = std::collections::BTreeMap::<usize, Vec<usize>>::new();
     for (i, w) in g.windows.iter().enumerate() {
@@ -259,7 +276,7 @@ fn mean_forward(x: TtTensor, g: Geometry) -> TtTensor {
     if x.dtype() == DType::F16 {
         // No packed F16 pooling kernel: widen, pool in F32, round once.
         let wide = float_compute_input(x);
-        return cast_native(sfpu_forward(&wide, &g, false, false).0, DType::F16);
+        return cast_native(sfpu_forward(&wide, &g, PoolKind::Mean).0, DType::F16);
     }
     if x.dtype() == DType::BF16 {
         let source = plain_dram(&x);
@@ -275,7 +292,7 @@ fn mean_forward(x: TtTensor, g: Geometry) -> TtTensor {
         );
         cast_native(output, DType::BF16)
     } else {
-        sfpu_forward(&x, &g, false, false).0
+        sfpu_forward(&x, &g, PoolKind::Mean).0
     }
 }
 
@@ -419,7 +436,7 @@ pub fn max_pool2d(
         return y;
     }
     let g = regular(&x, kernel_size, stride, padding, dilation, false, ceil_mode);
-    sfpu_forward(&x, &g, true, false).0
+    sfpu_forward(&x, &g, PoolKind::Max).0
 }
 pub fn max_pool2d_with_indices(
     x: TtTensor,
@@ -430,7 +447,7 @@ pub fn max_pool2d_with_indices(
     ceil_mode: bool,
 ) -> MaxPool2dWithIndices<TtBackend> {
     let g = regular(&x, kernel_size, stride, padding, dilation, false, ceil_mode);
-    let (output, indices) = sfpu_forward(&x, &g, true, true);
+    let (output, indices) = sfpu_forward(&x, &g, PoolKind::MaxWithIndices);
     MaxPool2dWithIndices {
         output,
         indices: indices.unwrap(),

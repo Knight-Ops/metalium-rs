@@ -100,6 +100,12 @@ pub struct InklingConfig {
     pub experts: usize,
     pub top_k: usize,
     pub expert_ff: usize,
+    /// The experts laid out as two halves, each closed by a zero block (`[E0..h, Z, Eh..2h, Z]`,
+    /// `docs/plans/tensor-parallelism.md` T5 design v2): the layout two cards deal by expert
+    /// ([`Inkling::place_experts`]), each card's routed products over its own experts and
+    /// `down`'s two halves summed card 0's first. On one card the same layout runs the two cards'
+    /// oracle: each half's experts in turn, then the halves' sum.
+    pub expert_halves: bool,
     pub route_scale: f64,
     pub gate_softcap: f64,
     pub up_softcap: f64,
@@ -134,6 +140,7 @@ pub const INKLING_2_MINI: InklingConfig = InklingConfig {
     experts: 128,
     top_k: 8,
     expert_ff: 1152,
+    expert_halves: false,
     route_scale: 8.0,
     gate_softcap: 4.0,
     up_softcap: 25.0,
@@ -172,6 +179,7 @@ pub const TOY: InklingConfig = InklingConfig {
     experts: 8,
     top_k: 8,
     expert_ff: 32,
+    expert_halves: false,
     route_scale: 8.0,
     gate_softcap: 4.0,
     up_softcap: 25.0,
@@ -207,6 +215,43 @@ impl InklingConfig {
     /// the dense form's programs in a trace's program cache; the trace now runs the routed form.)
     pub fn expert_chunk(&self) -> usize {
         self.experts
+    }
+
+    /// The expert blocks of one [`DenseChunk`]'s matrices: its experts, and with
+    /// [`InklingConfig::expert_halves`] the two halves' zero blocks.
+    pub fn expert_blocks(&self) -> usize {
+        self.expert_chunk() + if self.expert_halves { 2 } else { 0 }
+    }
+
+    /// `v`, a `[rows, cols]` row-major matrix of the experts' blocks along `dim` (1: `gate`/`up`'s
+    /// columns, 0: `down`'s rows), laid out as [`InklingConfig::expert_halves`] has it: a zero
+    /// block after each half. Unchanged without it.
+    pub fn expert_layout(&self, v: Vec<f32>, rows: usize, cols: usize, dim: usize) -> Vec<f32> {
+        if !self.expert_halves {
+            return v;
+        }
+        let (ff, half) = (self.expert_ff, self.experts / 2 * self.expert_ff);
+        match dim {
+            0 => {
+                let row = cols;
+                let mut out = Vec::with_capacity((rows + 2 * ff) * row);
+                for h in 0..2 {
+                    out.extend_from_slice(&v[h * half * row..][..half * row]);
+                    out.resize(out.len() + ff * row, 0.0);
+                }
+                out
+            }
+            _ => {
+                let mut out = Vec::with_capacity(rows * (cols + 2 * ff));
+                for r in v.chunks(cols) {
+                    for h in 0..2 {
+                        out.extend_from_slice(&r[h * half..][..half]);
+                        out.resize(out.len() + ff, 0.0);
+                    }
+                }
+                out
+            }
+        }
     }
 
     pub fn is_full(&self, layer: usize) -> bool {
@@ -1098,7 +1143,19 @@ pub fn moe_experts<B: Backend>(
     }
     let w = routing.dense();
     if !moe.dense.is_empty() {
-        let n = e / moe.dense.len();
+        // The halves' layout's zero blocks weighted zero (`[w0..h, 0, wh..2h, 0]`).
+        let w = match cfg.expert_halves {
+            true => {
+                let z = Tensor::<B, 2>::zeros([t, 1], (&x.device(), DType::F32));
+                let h = e / 2;
+                Tensor::cat(
+                    vec![w.clone().narrow(1, 0, h), z.clone(), w.narrow(1, h, h), z],
+                    1,
+                )
+            }
+            false => w,
+        };
+        let n = cfg.expert_blocks() / moe.dense.len();
         let mut out: Option<Tensor<B, 2>> = None;
         for (c, chunk) in moe.dense.iter().enumerate() {
             let a = act(
@@ -1180,6 +1237,25 @@ fn routed_experts<B: Backend>(
     let block = ff / 32;
     let (gate, up, down) = (chunk.gate.val(), chunk.up.val(), chunk.down.val());
     let (ids, picked) = (&routing.ids, &routing.weights);
+    // The halves' layout on one card: the two cards' oracle, each half's experts in turn (its
+    // ids remapped on the card to its half's blocks, an id it does not hold to its zero block),
+    // then the halves' sum, card 0's first. On two cards the experts are dealt by expert and the
+    // engine runs each card's half of the one form below (`burn_tt::tp::place_experts`).
+    let halves = match cfg.expert_halves && burn_tt::tp::cards_of(&gate) < 2 {
+        true => {
+            let held = (cfg.experts / 2) as i32;
+            let h0 = ids
+                .clone()
+                .mask_fill(ids.clone().greater_equal_elem(held), held);
+            let h1 = ids
+                .clone()
+                .sub_scalar(held)
+                .mask_fill(ids.clone().lower_elem(held), held)
+                .add_scalar(held + 1);
+            vec![h0, h1]
+        }
+        false => vec![ids.clone()],
+    };
     let rows = (0..t)
         .map(|i| {
             let xi = if t == 1 {
@@ -1187,18 +1263,26 @@ fn routed_experts<B: Backend>(
             } else {
                 x.clone().narrow(0, i, 1)
             };
-            let g = burn_tt::matmul_routed(&xi, &gate, ids, [i, k], block, Routed::Columns)?;
-            let u = burn_tt::matmul_routed(&xi, &up, ids, [i, k], block, Routed::Columns)?;
             let wi = picked.clone().narrow(0, i, 1);
-            let scaled = act(g, u).reshape([1, k, ff]) * wi.reshape([1, k, 1]);
-            burn_tt::matmul_routed(
-                &scaled.reshape([1, k * ff]),
-                &down,
-                ids,
-                [i, k],
-                block,
-                Routed::Rows,
-            )
+            let mut sum: Option<Tensor<B, 2>> = None;
+            for ids in &halves {
+                let g = burn_tt::matmul_routed(&xi, &gate, ids, [i, k], block, Routed::Columns)?;
+                let u = burn_tt::matmul_routed(&xi, &up, ids, [i, k], block, Routed::Columns)?;
+                let scaled = act(g, u).reshape([1, k, ff]) * wi.clone().reshape([1, k, 1]);
+                let y = burn_tt::matmul_routed(
+                    &scaled.reshape([1, k * ff]),
+                    &down,
+                    ids,
+                    [i, k],
+                    block,
+                    Routed::Rows,
+                )?;
+                sum = Some(match sum {
+                    None => y,
+                    Some(s) => s + y,
+                });
+            }
+            sum
         })
         .collect::<Option<Vec<_>>>()?;
     Some(if t == 1 {
@@ -1877,17 +1961,31 @@ impl<B: Backend> Inkling<B> {
     pub fn new(config: &InklingConfig, device: &B::Device) -> Self {
         let mut model = Self::skeleton(config, device);
         let (h, e, ff) = (config.hidden, config.experts, config.expert_ff);
+        // With the halves' layout ([`InklingConfig::expert_halves`]) the same random experts, then
+        // the zero blocks put in on the host.
+        let laid = |t: Tensor<B, 2>, dim: usize| -> Param<Tensor<B, 2>> {
+            if !config.expert_halves {
+                return Param::from_tensor(t);
+            }
+            let [rows, cols] = t.dims();
+            let v = t.into_data().convert::<f32>().to_vec::<f32>().unwrap();
+            let v = config.expert_layout(v, rows, cols, dim);
+            let (r, c) = match dim {
+                0 => (rows + 2 * ff, cols),
+                _ => (rows, cols + 2 * ff),
+            };
+            Param::from_tensor(Tensor::from_data(TensorData::new(v, [r, c]), device))
+        };
         for l in &mut model.layers {
             let n = config.expert_chunk();
             l.mlp.dense = (0..e / n)
                 .map(|_| DenseChunk {
-                    gate: param([h, n * ff], device),
-                    up: param([h, n * ff], device),
-                    down: Param::from_tensor(Tensor::random(
-                        [n * ff, h],
-                        Distribution::Normal(0.0, 0.05),
-                        device,
-                    )),
+                    gate: laid(param([h, n * ff], device).val(), 1),
+                    up: laid(param([h, n * ff], device).val(), 1),
+                    down: laid(
+                        Tensor::random([n * ff, h], Distribution::Normal(0.0, 0.05), device),
+                        0,
+                    ),
                 })
                 .collect();
         }
@@ -1937,6 +2035,37 @@ impl<B: Backend> Inkling<B> {
             l.attn.v_sconv.prepare(self.config.kv_heads);
         }
         self
+    }
+
+    /// Deal every layer's experts by expert over a tensor-parallel device's two cards
+    /// (`docs/plans/tensor-parallelism.md` T5 design v2, `burn_tt::tp::place_experts`): each card
+    /// holds half the experts (its `gate`, `up` and `down` blocks and a zero block), and its
+    /// routed products read only those; everything else stays replicated. Needs the halves'
+    /// layout ([`InklingConfig::expert_halves`]); on one card it does nothing.
+    pub fn place_experts(self) -> Result<Self, burn_tt::TtError> {
+        if !self.config.expert_halves {
+            return Err(burn_tt::TtError::unsupported(
+                "Inkling's experts dealt by expert need the halves' layout \
+                 (`InklingConfig::expert_halves`)",
+            ));
+        }
+        let e = self.config.experts;
+        for layer in &self.layers {
+            for chunk in &layer.mlp.dense {
+                burn_tt::tp::place_experts(&chunk.gate.val(), 1, e)?;
+                burn_tt::tp::place_experts(&chunk.up.val(), 1, e)?;
+                burn_tt::tp::place_experts(&chunk.down.val(), 0, e)?;
+            }
+        }
+        Ok(self)
+    }
+
+    /// [`Inkling::place_experts`] where the experts are in two halves; else the model as it is.
+    pub fn place_experts_if_halves(self) -> Result<Self, burn_tt::TtError> {
+        match self.config.expert_halves {
+            true => self.place_experts(),
+            false => Ok(self),
+        }
     }
 
     pub fn config(&self) -> &InklingConfig {
@@ -2490,8 +2619,17 @@ fn dense_layer<B: burn_tt::storage::StorageBackend>(
 ) -> Vec<DenseChunk<B>> {
     use burn_tt::storage::TensorStorageExt;
     let (h, ff, n) = (cfg.hidden, cfg.expert_ff, cfg.expert_chunk());
-    let store = |v: Vec<f32>, r: usize, c: usize| {
+    let blocks = cfg.expert_blocks();
+    // With the halves' layout each matrix is dealt by expert as soon as it is on the card (on two
+    // cards: a layer's matrices whole on both would not fit beside the others'; on one card
+    // nothing), and dealt as F32, before its stored format lays it out for the products: each
+    // card's half is then stored on its own, as a split weight's parts are.
+    let store = |v: Vec<f32>, r: usize, c: usize, dim: usize| {
         let t = Tensor::<B, 2>::from_data(TensorData::new(v, [r, c]), device);
+        if cfg.expert_halves {
+            burn_tt::tp::place_experts(&t, dim, cfg.experts)
+                .unwrap_or_else(|e| panic!("layer {layer}'s experts dealt by expert: {e}"));
+        }
         let t = if format == Format::F32 {
             t
         } else {
@@ -2503,9 +2641,9 @@ fn dense_layer<B: burn_tt::storage::StorageBackend>(
         .map(|c| {
             let [gate, up, down] = bank.dense(layer, c * n..(c + 1) * n);
             DenseChunk {
-                gate: store(gate, h, n * ff),
-                up: store(up, h, n * ff),
-                down: store(down, n * ff, h),
+                gate: store(cfg.expert_layout(gate, h, n * ff, 1), h, blocks * ff, 1),
+                up: store(cfg.expert_layout(up, h, n * ff, 1), h, blocks * ff, 1),
+                down: store(cfg.expert_layout(down, n * ff, h, 0), blocks * ff, h, 0),
             }
         })
         .collect()
@@ -2715,7 +2853,9 @@ impl<B: Backend> Inkling<B> {
             })
             .collect();
         InklingCache {
-            kv: FixedCache::zeros_in(
+            // Whole on each card of a tensor-parallel device: its attention, with a bias and sinks,
+            // runs replicated there, not by head (`docs/plans/tensor-parallelism.md` T5).
+            kv: FixedCache::zeros_whole_in(
                 cfg.slots(),
                 CacheLayout::for_heads(cfg.kv_heads, cfg.head_dim),
                 max_len,

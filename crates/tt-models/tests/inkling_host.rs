@@ -48,6 +48,7 @@ const CHECKPOINT: InklingConfig = InklingConfig {
     experts: 128,
     top_k: 8,
     expert_ff: 1152,
+    expert_halves: false,
     route_scale: 8.0,
     gate_softcap: 4.0,
     up_softcap: 25.0,

@@ -17,6 +17,7 @@ pub mod mnist;
 pub mod pipeline_meter;
 #[cfg(not(feature = "silicon"))]
 pub mod topology;
+pub mod tp;
 
 /// The kernels moved to `tt-kernels`, which ships; re-exported so the gates
 /// that established them still read `tt_tests::datapath`.

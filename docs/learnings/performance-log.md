@@ -242,6 +242,20 @@ the top). Use each section's own date, and this table for the chronology.
 
 | Date | Run | Change | Scoreboard effect |
 |---|---|---|---|
+| 2026-12-01 | `1796090854`, `1796091605` (profiles); `1796095852`, `1796096354`, `1796096858`, `1796097385` (ABBA); `1796093845`, `1796095055`, `1796098245`, `1796099447` (gates) (cards 0 and 1, `tp-inkling`) | T5's index window in the B mover (experts dealt by expert read only a card's own; `GATHER_INDEXED` windows, zero-filled `B` in L1): profiled first, the step bound by op count (~3,700 ops a card, ~21 us each; routed products 1.32x an op for 1.89x the bytes). ABBA, Inkling BFP8 on two cards, `Tt`, performance contract: **window 92.78 / 92.85 ms against the remap's 91.04 / 90.98 (+1.8 ms)**, predicted -2 to -4, kill below 1.5 ms gain: **killed**, deleted. Multi-slot fills: BFP4 `TtBackend` 106.91 against 105.63, BFP8 `Tt` wrong (not found). `step280` 3/3, `step12_mnist` 8/8 with it ([plan](../plans/tensor-parallelism.md) T5; [failed-approaches](failed-approaches.md)) | None: the T5 row stands at 90.75 |
+| 2026-12-01 | `1796083701`; `1796084511`; `1796082469` (cards 0 and 1, `tp-inkling` `1d68380`) | T5, Inkling 2 Mini on two cards, first form (experts dealt by id as `[E0..63, Z]` / `[E64..127, Z]`, each card's routed `down` a `K` half summed card 0's first, the rest replicated), performance contract, traced: **BFP8 experts on `Tt` 90.75 ms** a step (median of 31) against one card's BFP4 on `Tt` 79.70 (`inkling_traced_generation`, the same day): +13.9%, predicted ~87 (80-95), kill above 110: kept. Quality with BFP8: top-1 99.22%, top-5 100% against HuggingFace, PCC 0.999372 (least 0.9919) against burn-flex's emulated BFP8 model. BFP4 on two cards on `TtBackend` 105.63 ms, its one-card oracle 107.80, every teacher-forced logit row bit for bit. Load ~280 s a run, traces 200-370 s. On `Tt` the oracle differs from two cards (the prelude probe `1796081890`/`1796082099`: a context-dependent sigmoid fusion) ([plan](../plans/tensor-parallelism.md) T5) | New row: Inkling on two cards, BFP8 |
+| 2026-11-30 | `1796074546`, `1796074769`, `1796074937`, `1796075104`, `1796075330`; pre-merge `1796075561`, `1796075729`, `1796075989` (cards 0 and 1, `0356146` and `0ca26bc`) | tp-mesh merged with main (G2.1/G2.2 chain fusion), the 1.7B traced decode step, performance contract, `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`, ABBA: **two cards 7.272 / 7.333 ms**, one card 7.628 / 7.612 / 7.610 (**-4.2%**); one card with `TT_ROW_PARALLEL=halves` 8.614. Digests: two cards `c708b02bac699b60` = the halves oracle's; one card `15722c463ea4d37f` (both unchanged by the merge). The pre-merge tree in the same window: one card 7.642, two cards 7.280, so the merge costs nothing; the ~1% above the earlier windows' 7.19 / 7.55 is drift between windows. No element-wise graph fuses on the 1.7B under the performance contract (`fused_counts` empty); each decode step holds 49 exchanges (48 partials, the pick), as before. `silicon_tp_decode` (now metering the exchanges), `silicon_tp_gather`, `step299` 15/15 (`1796073821`); `step285` 7/7, `step12_mnist` 8/8 (`1796071078`); conformance 2,973 of 3,025, 52 expected, 0 unexpected ([plan](../plans/tensor-parallelism.md#status-2026-11-30)) | TP row: 7.30 against 7.62 on the merged tree |
+| 2026-11-30 | `1796025737`, `1796025965`, `1796026192`, `1796026418`, `1796026646`, `1796026871`; profile `1796027044` (cards 0 and 1, `b61c101`) | T4 item 16, the residual's add reading the other card's half dense (no put-back): put back 7.206 / 7.181 ms, read dense 7.215 / 7.107, compute alone 7.181; one card 7.549; every split digest `c708b02bac699b60`. -0.03 ms, predicted -0.12 to -0.2, kill below 0.08: **killed**, deleted. The put-back cost ~0.5 us inside its op (13.0 against 13.5 us), overlapped with the add's reads. **Final: two cards ~7.19 ms against one card's 7.55 (-4.8%)**, bit for bit the one-card halves oracle ([plan](../plans/tensor-parallelism.md#t4-the-17bs-decode-split) item 16) | TP row: 7.19 against 7.55 |
+| 2026-11-30 | `1796022990`, `1796023220`, `1796023447`, `1796023675`, `1796023904`, `1796024132`, `1796024358`; profile `1796024528` (cards 0 and 1, `9fe72ad`) | T4 item 16 (b), the halves' sum fused into the residual add (`kind_sfpu::ADD_ADD`, bit for bit the two ops), the 1.7B traced decode step, performance contract, `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`, every split arm digest `c708b02bac699b60`: the sum apart 7.504 / 7.466 ms, **fused 7.245 / 7.180**, compute alone 7.564 / 7.089; one card 7.555. -0.27 ms, predicted -0.15 to -0.3: kept; **two cards 4.5% faster than one**. Profile: the residual's add with the sum 13.5 us (was 22.4) ([plan](../plans/tensor-parallelism.md#t4-the-17bs-decode-split) item 16) | TP row updated (7.21 against 7.555) |
+| 2026-11-30 | `1796020150`, `1796020383`, `1796020616`, `1796020846`, `1796021074`, `1796021303`, `1796021533`; profile `1796021707` (cards 0 and 1, `38d98d5`) | T4 item 16 (a), the dense pack dealt as its product (no barrier between them in a trace), the 1.7B traced decode step, performance contract, `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`, every split arm digest `c708b02bac699b60`: own deal 7.654 / 7.785 ms (drifting up in the window), **dealt 7.522 / 7.485**, compute alone 7.714 / 7.412; one card 7.551. -0.22 ms, predicted -0.15 to -0.25: kept; **two cards slightly faster than one**. Profile: the packs merged into `o`'s and `down`'s ops (18.6 against 15.1 + 5.7 us, 36.6 against 36.0 + 7.3), the dense exchanges 4.9 / 5.7 us, the unpack, sum and add 22.4 us ([plan](../plans/tensor-parallelism.md#t4-the-17bs-decode-split) item 16) | TP row updated (7.50 against 7.55) |
+| 2026-11-30 | `1796016658`, `1796016887`, `1796017117`, `1796017346`, `1796017575`, `1796017801`, `1796018030`; profile `1796018200` (cards 0 and 1, `9197ea5`) | T4 item 15 lever 3, dense partial rows, the 1.7B traced decode step, performance contract, `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`, every split arm digest `c708b02bac699b60` (the oracle's): whole tiles (`38be11c`'s step) 8.207 / 8.138 ms (12,484 KiB a sender, span 1,189.6 us); **dense 7.543 / 7.560** (394 KiB, span 157.7); compute alone 7.153 / 7.480; one card 7.562. -0.62 ms (-7.6%), predicted -0.5 to -0.9: kept; **two cards equal one card**. The pack 5.7-7.3 us an op (barrier 2.1-3.4), the unpack ~4 us inside the sum's op: ~0.5 ms a step ([plan](../plans/tensor-parallelism.md#t4-the-17bs-decode-split) items 15, 16) | TP row updated (7.55 against 7.56) |
+| 2026-11-30 | `1796011873`, `1796012099`, `1796012327`, `1796012555`, `1796012780`, `1796013003`, `1796013230`, `1796013399`, `1796013580`, `1796013759`; profile `1796013933` (cards 0 and 1, `598b418`) | T4 item 14, the Megatron layout, the 1.7B traced decode step, performance contract, `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`: columns (V2-13a) 8.485 / 8.497 ms (97 exchanges, span 1,505.5 us, digest `15722c463ea4d37f`); **Megatron 8.093 / 8.186** (49 exchanges, span 1,187.7 us, digest `c708b02bac699b60`, bit for bit its oracle); compute alone 7.085 / 7.113; one card 7.593 / 7.554; one card with `TT_ROW_PARALLEL=halves` 8.585 / 8.544 (+13%, Megatron's digest). -0.35 ms (-4.1%), predicted -0.03 to -0.44: kept, the only layout (v1 and the columns layout deleted); one card keeps its default. Profile: card 0's replay 8,022 us, products 3,295 at 349 GB/s; `o` 64 units 15.0 us (no gain), `down` 64 units 33 us (~285 GB/s, read-bound), the halves' sum with the residual add 17 us twice a layer; the exchanges ~26 us each, the long wait alternating between the cards, the senders' span ~24 us each (256 KiB at ~11 GB/s) ([plan](../plans/tensor-parallelism.md#t4-the-17bs-decode-split) items 14, 15) | TP row updated (8.14 against 7.57) |
+| 2026-11-30 | `1796009645` (meter); profiles `1796009724`, `1796010133`, `1796010512`, `1796010914` (card 0, `f89091d`) | T4 item 13d, a decode unit's GDDR read rate: **set by the entry size, not the queue depth** (~0.33 us an entry at any size or cap): 1,152 B 3.0-3.5 GB/s a unit at caps 1-8 (120 units 335-409 card-wide), 4,608 B 10-14 (64 units 420-484), 16 KiB 25-45 (32 units 410-470), 64 KiB 25-56 (32 units 440-470); R1 fires. One card's `Step(64)` replay 7,649 us (products 5,063 at 404 GB/s, barriers 1,635, weights at 264 GB/s); `TT_PROBE_STREAM=skip` 5,355 (barriers 986): the weight reads ~2.3 ms of the step; `TT_STREAM_CAP_BF16=8` 7,587 (-0.8%, noise), `TT_PREFETCH_CAP=4` 8,095 (+5.8%): deeper queues lose or do nothing (failed-approaches row). Multi-tile entries for streamed products bounded as item 13e ([plan](../plans/tensor-parallelism.md#t4-the-17bs-decode-split) 13d, 13e) | new unit-read row |
+| 2026-11-30 | `1796007707`, `1796007883`, `1796008107`, `1796008329`, `1796008552`, `1796008779`; profile `1796008950` (cards 0 and 1, `c1e76a4`) | T4 item 13a, one product per projection a card: the 1.7B traced decode step, performance contract, `TT_GEN_PROMPTS=32 TT_GEN_CHUNKS=32`, every V2 digest `15722c463ea4d37f`: one card 7.586 / 7.553 ms, split (V2) 8.386 / 8.359 (exchange span 1,502.7 / 1,499.9 us), compute alone (N) 7.091 / 7.008. Against `ff4af98`: V2 -0.96, N -0.94 ms (predicted -1.2, kill below 0.6): **kept**. Profiled N: replay 6,876 us, products 3,363 at 340 GB/s (was 4,527 at 258); `qkv` one product on 96 units 22.3 / 25.5 us (was 41.6), `gate\|up` one on 120 units 29.3 (was 61.8); `o` 12.9 and `down` 32.8 us on 32 units. `silicon_tp_decode`, `step299` 7/7; conformance (ttsim) 2,973 of 3,025, 52 expected, 0 unexpected ([plan](../plans/tensor-parallelism.md#t4-the-17bs-decode-split) 13a) | TP row updated (8.37 against 7.57: still slower than one card) |
+| 2026-11-30 | `1796001245`, `1796001415`, `1796001639`, `1796001861`, `1796002082`, `1796002306`, `1796002475`, `1796002707`; profiles `1796002935`, `1796003511`, `1796005006` (cards 0 and 1) | T4 item 12's meter at `ff4af98`, the 1.7B traced decode step, performance contract, digest `15722c463ea4d37f` on every real arm: one card 7.563 / 7.551 ms, split (V2, HEAD) 9.211 / 9.459, compute alone (`TT_TP_EXCHANGES=none`) 8.017 / 7.953, V1 11.430, V1 compute alone 7.825. The exchanges ~1.48 ms a step on card 0 (NoC-in 446, wire 236, remote 737 us). **The compute did not halve** (predicted 5.6-5.9): a card's products 4,527 us for half the bytes (258 GB/s) against one card's 5,064 (404 GB/s): half-width products on fewer units, `qkv` / `gate\|up` as 3 / 2 products a card, fixed costs per product. `silicon_tp_decode` 4/4 ([plan](../plans/tensor-parallelism.md#t4-the-17bs-decode-split) item 13) | TP row updated (still slower than one card) |
+| 2026-11-30 | `1795996025`, `1795996200`, `1795996432`, `1795996666`, `1795996899`, `1795997131` (cards 0 and 1) | T4 ABBA at `4a316d0`: the 1.7B's traced decode step, performance contract, bit for bit (digest `15722c463ea4d37f`): one card ~7.63 ms, v1 (every product gathered) ~11.32, part 1 (results held split) ~10.00; prefill 14.7 / 21.9 / 19.3 ms. v1 predicted 6.9-7.3: missed by ~4 ms; two cards ~31% slower than one; kill criterion 2 fails. Decomposition next ([plan](../plans/tensor-parallelism.md#t4-the-17bs-decode-split)) | none (a regression against one card, not shipped as a default) |
+| 2026-11-30 | `1795995944` (cards 0 and 1) | E1's small-request rate (`ping_pong_pieces`): ~430 ns a strided piece, flat over 32-256 pieces, 32 or 64 B; the row form by pieces killed ([failed-approaches](failed-approaches.md)) | new row |
+| 2026-11-29 | `silicon_tp_decode` at `7925d8e` (598 s) and `4a316d0` (484 s), cards 0 and 1 | T4: the 1.7B's decode split over two cards, v1 (every product gathered) and v2 part 1 (results held split, `silu * up` on alike splits): every logit row bit for bit one card's, tokens `[504, 3575, 282, 4649, 314, 7042, 30, 2, 198, 2, 1, 9690, 198, 2, 198, 1]`, burn-flex F32 top-1 17/17; the doubled-half control bites; the withheld gather reported 3.0 s after the park. `silicon_tp_gather` 3/3. Correctness only: the bench is staged ([plan](../plans/tensor-parallelism.md#t4-the-17bs-decode-split)) | none yet |
 | 2026-11-29 | `tt-mnist` at `9704020` (cards 0 and 1) | The batch from a resident set (`--resident-data`): one card 1.05 ms (-4.5%), data-parallel over Ethernet 1.62 ms (-9%), ~1.29x. [Section](#data-parallel-training-over-the-cards-ethernet-2026-11-29-cards-0-and-1). | Data-parallel row updated. |
 | 2026-11-29 | `tt-mnist` at `05835e6` (cards 0 and 1) | Data-parallel over Ethernet with the W9 sync fix: MNIST 1.82 ms per 128 images (~1.23x one card's 1.12), the transformer 4.25 per 8 (~1.76x one card's 3.73). [Section](#data-parallel-training-over-the-cards-ethernet-2026-11-29-cards-0-and-1). | Data-parallel row updated. |
 | 2026-11-29 | `1795967663`, `1795967676`, `tt-mnist` (cards 0 and 1) | Data-parallel over Ethernet, bucketed, one trace a card: MNIST 2.92 ms per 128 images, the transformer 4.45 per 8. [Section](#data-parallel-training-over-the-cards-ethernet-2026-11-29-cards-0-and-1). | Data-parallel row updated. |
@@ -845,6 +859,112 @@ the time, so host-timed rows may be noisier (p10-p90 spreads were under 0.01 us)
     until the list's deadline; batching off did the same. Fixed: `Mesh` issues both cards' halves before either syncs
     (`Session::defer_sync` / `finish_deferred`; ttsim gate `an_exchange_between_unbatched_sessions_issues_both_halves_first`,
     which fails with the deferral removed).
+  - **The rerun at `aef418b`** (queue mode, lists loaded once a trace; cards 0 and 1, reset before and after):
+    `1795971805`, `traced_exchange_decomposed` passed in both processes: the chain into preallocated tensors **3.116 /
+    7.697 us** an exchange at `[1, 32]` / `[1, 512]` (from 10.48 / 39.27; predicted 8.9 / 13.6, the fixed share was
+    smaller than fitted), folded 3.079 / 7.691, the op alone 1.143; the host's issue a 96-exchange replay **5.32 /
+    5.42 us**, its wait 293.9 / 733.6 us; the E1 period 2.864 / 7.452. **The exchange is now E1's own period**: kill
+    criterion 1 (15 us) and the zero-copy 6-us bar met at 4 KiB. `1795971832` (`--profile`): passed, profile written.
+    The data-parallel lane at `f4aa420` (merged): MNIST `--ethernet` 2.58 ms a step (1.00x one card), its replay issue
+    0.435 ms (each card's per-unit trace start, card 0's then card 1's; not a list reload), transformer 4.20 ms, 1.79x.
+  - **Z0 (d) and Z1 on silicon, at `0e23e41`:** `step297_eth_push` (then numbered `step292`) on card 0, 1 / 1 / 4 of 4
+    (`1795971933`, `-934`, `-936`): each enabled Ethernet tile's NIU #0 and #1 read its translated coordinate, and
+    NC's writes and credits into an Ethernet tile's L1 on NoC #1 land byte for byte. `ring_small` (`1795971944`):
+    passed, 200 runs bit for bit, 29.58 us host doorbell to settled for 8 x 4 KiB at depth 2. `ring_throughput`
+    (`1795971955`), E1 counter, passed but **slow**: Tensix -> Tensix 4 KiB (1 page) 1.98 us, 16 KiB 2.55, 64 KiB (4 x
+    16 KiB, depth 8) 5.07 (12.9 GB/s), 128 KiB 8.40 (15.6 GB/s), 16 x 8 KiB 14.20 (9.2 GB/s), depth 4 9.15; GDDR ->
+    GDDR 64 KiB 9.12 (7.2 GB/s), **2,304 KiB 209.9 us (11.2 GB/s)** against the predicted 55-70. The slope 16 -> 128
+    KiB is ~19.5 GB/s, **under Z1's 30-GB/s kill line** and queue mode's ~22, with ~0.9 us a page fixed: the stages
+    do not overlap. `1795971979`, `silicon_bench_mesh_exchange` on the ring: eager passed; `traced_exchange_chain`
+    refused cleanly (the 96-exchange `[1, 2048]` trace's descriptors exceed `ring::DESCRIPTORS`); decomposed 7.165 /
+    11.681 us (worse than queue mode's 3.12 / 7.70), folded 3.179 / 7.751, op alone 1.233, host issue 685 / 1,119 us
+    a replay. **`Mesh` went back to queue mode**; the ring stays for its diagnosis (`ring_meter`: per-page stamps at
+    both ends, the landing watermark's and TX queue's stall counts, and the watermark's A/B).
+  - **At `81facad`** (threads; the ring metered): `1795972743`, `traced_exchange_decomposed` passed, but a thread
+    spawned a replay **regressed** it: host issue 104.4 / 87.4 us a replay (5.3 / 5.4), exchange 3.80 / 8.30 us
+    (3.12 / 7.70), folded 3.64 / 8.33, op alone 1.52, wait 265.3 / 709.6. The data-parallel lane at `c5ba8ec`
+    (`2fa2a06`): MNIST `--ethernet` **2.44 ms** a step (2.58), issue 0.318 ms (0.435), write 0.172, wait 1.571;
+    transformer 4.41 ms (4.20), issue 0.131 (0.058): ~0.07-0.1 ms a spawned thread. Replaced by one kept thread
+    (`98f9547`). `1795972756`, `ring_meter`: **H-a refuted** -- no landing stall in any case, each page landed ~0.07
+    us after its record, and trusting the TX queue's order ran no faster (8.32 against 8.36 us, 9.15 against 9.18
+    GB/s), bit for bit. The sender's per-page stamps advance ~1.07 us a 16-KiB page and ~0.8 a 8-KiB one, pickups
+    ~0.5-0.8 us apart whatever the size, the queue never busy: **the sender's loop bound the pages**, ~3 passes a
+    page (one fill a pass, data and record on separate passes) of ~0.35 us each (every configuration and
+    descriptor word re-read from L1 a pass, a fence a stamp). Fixed (next row's commit): tables cached while a side
+    is idle, a page's descriptor read once into its slot's cache, every eligible fill a pass, up to four queue
+    commands a pass, stamps without a fence.
+  - **At `98f9547` / `085e32a`:** `1795975987`, the kept worker: host issue **33.6 / 26.9 us** a 96-exchange replay (104 /
+    87 a spawned thread; 5.3 single-threaded on this one-unit trace: a handoff costs ~20-30 us), exchange 3.26 / 7.85
+    us, folded 3.23 / 7.84, op alone 1.22. The data-parallel lane at `3215cf9` (`98f9547` picked): `step296` 5 of 5,
+    **MNIST `--ethernet` 2.26 ms** a step, 56,596 images/s (~1.14x one card; issue 0.259, wait 1.577, write 0.162),
+    **transformer 4.25 ms**, 1,883 sequences/s (~1.78x; issue 0.073). The ring's loop rewrite (`1795976112` meter,
+    `-122` throughput, `-136` push, all passed bit for bit): pull 8 x 16 KiB 7.03 us (18.7 GB/s; trusting order 7.15),
+    16 x 8 KiB 11.57 (11.3); 4 / 16 / 64 KiB 1.92 / 2.57 / 4.77 us; GDDR 64 KiB 9.29, **2,304 KiB 180.7 us (13.1
+    GB/s)** against 70-90 predicted; **push** (a Tensix NC writing the TX slots, first run) 8 x 16 KiB 9.44 us (13.9
+    GB/s), 32 x 16 KiB 34.6 (15.1), 64 x 8 KiB 61.6 (8.5), 16 x 32 KiB at depth 4 22.6 (**23.2 GB/s**, the best),
+    **2,304 KiB 152.1 us (15.5 GB/s)** against 55-65 predicted. The meter's tables: the sender now puts 8 x 16 KiB on
+    the wire in ~3.3 us (~39 GB/s); the losses are at the ends -- a pull's 16-KiB NoC #1 reads issue ~0.3 us apart
+    and sends wait behind them, and a push's producer pays ~1 us a page (its writes' acknowledgements before each
+    credit, T7, one NC). Neither mode reaches 30 GB/s end to end. The decisive check, the slot protocol alone (E1 L1
+    -> E1 L1, `ring_l1_to_l1`), is next.
+  - `1795976350`, `ring_l1_to_l1` at `3df7e3d` (the slot protocol alone: no Tensix, host-filled slots, no write-out, 64
+    pages): **16 KiB pages at depth 8 27.56 us, 38.05 GB/s** (queue never busy); 32 KiB at depth 4 55.90 us, 37.52 GB/s
+    (busy 65 passes); but 8 KiB 27.09 us (19.35 GB/s) and 4 KiB 26.98 us (9.72 GB/s): 64 pages ~27 us whatever their
+    size, **a ~0.42-us floor a page** in the protocol and the loop (with the trace ring's stamps on, ~6 a page). By
+    the plan's rule the ring survives (>= ~35 GB/s at 16-32 KiB); the floor is the next work.
+  - **Stage 1 at `69e1955`** (batches under one record; stamp-free spans), all four benches passed: `ring_l1_to_l1` 4
+    KiB **13.63 GB/s** (19.23 us for 64 pages; was 9.72), 8 KiB **23.62** (was 19.35), 16 KiB 36.59 (was 38.05; queue
+    busy 4 passes), **32 KiB at depth 4 28.01 (was 37.52; busy 160)**. Pull and push unchanged (8 x 16 KiB 7.03 us;
+    2,304 KiB 175.6 / 151.9 us). **Why:** a batch could be the whole ring, and the receiver acknowledges a batch only
+    whole, so the sender sent a lap and waited out the acknowledgement's round trip (~1.5 us) with nothing to send:
+    at 32 KiB x 4 a lap was 128 KiB under one record; at 4 KiB the 8 slots held only 32 KiB (~0.7 us of wire) against
+    that round trip, ~2.4 us a lap, the ~0.3 us a page measured.
+  - **Stage 1b and push batches at `dfab01a`** (all passed): `ring_l1_to_l1` with records | data only (the probe): 4 KiB
+    x 32 **18.17 | 21.34 GB/s**, 8 KiB x 16 **30.38 | 35.71**, 16 KiB x 8 **39.44 | 51.29**, 32 KiB x 4 **46.88 |
+    50.33**, 4 KiB x 8 13.30 | 21.31, 8 KiB x 8 24.09 | 35.67: the protocol is fixed at 8 KiB and up (beyond the
+    prediction at 16-32 KiB); at 4 KiB even data alone is 21 GB/s, ~0.19 us a page of loop. Push, a credit a page ->
+    batched: 8 x 16 KiB 13.78 -> **21.28 GB/s** (4 a credit), 32 x 16 KiB 15.15 -> 19.38, 64 x 8 KiB 8.49 -> 15.20
+    (depth 16, 8 a credit), 64 x 4 KiB (depth 32, 16 a credit) 9.49, 16 x 32 KiB 23.09 (1) / 21.85 (2), **2,304 KiB
+    151.96 -> 127.15 us** (predicted 65-75): the producer NC is the bound. Pull: 8 x 16 KiB 7.22 us, GDDR 2,304 KiB
+    178.95 us. **`027f4ab` (fills six pages ahead) made the pull worse** (7.65 us; 2,304 KiB 207.5 us): reverted, a
+    failed-approaches row.
+  - **The ends metered at `167bbff`:** `1795977270`, `nc_write_rate`: one NC into a Tensix L1 198.4 us for 256 x 16 KiB,
+    **21.14 GB/s**; into E1's TX slots 199.1 us, **21.07 GB/s**: one NC writes ~21 GB/s whatever the target, its
+    cost an entry (~0.47 us an entry of its own, silicon-operating-notes 2026-11-26, plus the request), not E1's
+    ingress. Then the third case (a `CREDIT` of a **parked** E1's doorbell after every page; list 43 of the NC) never
+    finished (`TimedOut`, bounded; cards reset): silicon-only (ttsim finishes the same list), where every push bench
+    crediting a running E1 passed; the bench now credits a live E1 only and runs those cases last. `e1_read_rate`
+    (after the reset): from one Tensix L1, 1 x 16 KiB 0.539 us (30.4 GB/s), 64 x 16 KiB 29.09 us (**36.1 GB/s**); from
+    GDDR (4 x 4 KiB a page, 4 channels), 1 page 1.289 us (12.7), 64 pages 68.05 us (**15.4 GB/s**): the pull from GDDR
+    is bound by NoC #1's GDDR reads (one port a channel; the known NoC #1 read collapse).
+  - `1795977504` (`85c0cea`), `nc_write_rate`: one NC into a Tensix L1 21.22 GB/s, into E1's slots 21.22; **two NCs
+    into one E1 26.15 combined, four 29.32**: an E1's L1 takes NoC #1 writes from Tensix at ~30 GB/s, under the wire's
+    39-47 (its inbound *read* data reached 71 GB/s, `1795967599`, so the cap is the write path, not the tile's link;
+    cause not established). Then the credit-a-page case hung again with E1 **live** (ring mode, nothing loaded),
+    `TimedOut { seq: 85, done: 84 }`; ttsim finishes the same stream (step298
+    `an_unconsumed_credit_stream_into_a_live_e1_finishes`). `e1_read_rate`: GDDR in 8 channels a page **8.8 GB/s**
+    (worse than 4's 15.4: smaller pieces): pulling GDDR on NoC #1 is a dead end.
+  - **Credit probes at `b88c5e5`:** credits alone into a live idle E1 140.3 / 139.4 us for 200 (both processes);
+    writes into E1 with each credit into a Tensix word 276.6 / 276.8; writes then credits into E1 (the "failing
+    pattern") **passed**, 270.2 us; the paced variant failed fast on a bench bug (600 entries, past a list's 512:
+    `Invalid(LENGTH)`). So no hardware hazard: both earlier stalls were a bench deadlock (a gated list needing two
+    enqueues, the 512-entry ring full behind the gate; operating notes).
+  - **`5d5c2bf`, all passed:** `nc_write_rate` one NC into a Tensix L1 21.30 GB/s, into E1 21.13; two NCs 26.09 combined,
+    four 29.46; **one NC with a `CREDIT` a page 10.23 GB/s; four, a credit a page, 16.85 combined** (a credit waits
+    for its page's write acknowledgements: batch them); the paced credit probe 160 pages in 287.4 us.
+  - `1795978440`, `ring_push_producers` at `7a6e646`: one E1, one producer, 2,304 KiB in 16-KiB pages, 4 a credit: host
+    from the gate 223.38 us (10.56 GB/s), the E1's span **125.46 us (18.81 GB/s)**. The second case (two producers)
+    stopped at once with E1 error 10, `RING`: a race, not the design -- E1 re-read the producer words on every idle
+    pass, even with no list loaded, and the host wrote `PRODUCERS` = 2 before `BATCH`, which the previous case had
+    left 0; on silicon E1 ran between the two writes (ttsim only runs E1 when ticked). Fixed: E1 reads them only
+    once `TX_LEN` (written last) is set, the host writes `BATCH` first, and step298
+    `a_half_written_producer_configuration_is_not_read` stages that state (fails with the old read).
+  - **At `77c88f5`, all passed:** `ring_push_producers` (2,304 KiB, 16-KiB pages, 4 a credit; host from the gate | the
+    slowest E1's span): one E1 with 1 producer 217.88 | **123.65 us (19.08 GB/s)**, 2 producers 316.51 | 211.40 (11.16),
+    4 producers 468.87 | 367.12 (6.43); both links' E1s with 2 each 399.01 | 142.72 (16.53). `ring_push_throughput`
+    unchanged (2,304 KiB 152.04 / 122.14 us at 1 / 4 a credit). More producers slow the ring: its 128 KiB of slots hold
+    two batches, so several producers each hold one, write at once (sharing E1's write-in) and wait for the send and
+    acknowledgement together. **Several producers a ring killed** (failed-approaches), its code deleted.
 
 - **What it means:** an exchange of a decode row's half (4-16 KiB) costs 2.5-3.0 us on the E1s, against the 15-us kill
   line and tt-metal's ~5-us all-gather. The doorbell read and the signal's atomic add ~1 us to a hop. The per-byte
@@ -969,7 +1089,6 @@ the card's go; the go alone, `TT_REPLAY_GO=0` against the default in one build, 
 32-token prompt; ABBA, A `main` `2051b59` `1795982118` / `1795983278`, B `w9-sync-read` `9f816f9` `1795982513` /
 `1795982895`): decode step **7.809 / 7.823 -> 7.578 / 7.542 ms (-3.2%)**; 32-token prefill 18.236 / 18.222 -> 18.008 /
 17.985 ms (-1.3%). It clears the rule and gains.
-The 1.7B decode's ABBA (the 0.5% rule) on this commit alone is pending.
 
 ## B's read table read in place: the merge's 0.4 ms back (2026-11-28, card 1)
 

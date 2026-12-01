@@ -1849,6 +1849,16 @@ fn traced_generation_on<B: tt_models::generate::TracedBackend>(
 /// on into them as soon as its own work before is done, the overlap H5's pipeline could take with
 /// today's placement (F6.4). Timing only.
 ///
+/// **Over two cards** (`TT_TOPOLOGY=tp:0,1`, `docs/plans/tensor-parallelism.md` T4 item 12), the
+/// step is decomposed: after each prompt's timed generations, one more (untimed) runs with the
+/// exchange meter armed ([`report_tp_meter`]: each exchange of one replay of the decode step, by
+/// what made the gathered result, its bytes and its stages on the E1 counters); with
+/// `TT_TP_EXCHANGES=none` every gather but the greedy pick's is the exchange op alone
+/// (`burn_tt::tp::probe_no_exchanges`: the step's compute, the exchanges taken out in place;
+/// **timing only**, the tokens wrong and not checked); and under `--profile` (`TT_PROFILE`), each
+/// card's per-op device time of the step, the exchange ops (`tp gather: ...`, each card's wait for
+/// the other's half) among them ([`report_tp_profile`]).
+///
 /// Every capture also prints its space report (`SPACE` lines, [`tt_kernels::session::probe_space_report`]):
 /// what its ops take of a unit's `DATA`, the program cache and the stream. With `TT_PROBE_RESIDENCY=1`,
 /// its residency plan too (`RESIDENCY` lines, [`tt_kernels::residency::probe_residency_plan`]: what
@@ -1889,6 +1899,181 @@ fn report_nc_waits(waits: &[[u32; 8]], len: usize, new: usize) {
         );
     }
     println!("{line}");
+}
+
+/// E1's counter rate on these cards (`silicon_bench_eth_hop`, run `1795960778`).
+const E1_MHZ: f64 = 1350.0;
+
+/// One replay of the decode step, exchange by exchange (`burn_tt::tp::probe_exchange_meter`,
+/// `tt_kernels::mesh::meter`), summed by what made each gathered result (its label,
+/// `tp gather: <made>[, read by <reader>]`) and by sender: exchanges, transfers, pieces and
+/// bytes; on the sender's E1 the pieces' reads (NoC-in), the data and record latched (wire), the
+/// rest of each transfer until its acknowledgement (flight, landing, NoC-out, signal, ack:
+/// `remote`), the gaps between an exchange's transfers, and its whole span; on the receiver's
+/// E1 landing, NoC-out and signal. All in us a step on each E1's own counter. A card's wait at
+/// the exchange op is the profile mode's ([`report_tp_profile`]).
+fn report_tp_meter(key: &str, meters: &[burn_tt::tp::TraceMeter]) {
+    // Each decode step's trace (`Step(<len>)`, one a length the generation reached).
+    let steps: Vec<_> = meters
+        .iter()
+        .filter(|m| m.trace.starts_with("Step("))
+        .collect();
+    if steps.is_empty() {
+        println!("MEASURE {key}, tp exchanges: no step trace metered");
+    }
+    for step in steps {
+        report_tp_step(&format!("{key}, {}", step.trace), step);
+    }
+}
+
+/// [`report_tp_meter`]'s lines for one step trace's last metered replay.
+fn report_tp_step(key: &str, step: &burn_tt::tp::TraceMeter) {
+    let m = &step.last;
+    let spans = m.spans();
+    let us = |cycles: u64| cycles as f64 / E1_MHZ;
+    println!(
+        "MEASURE {key}, tp exchanges: {} exchanges, {} replays metered, numbered {}, \
+         rings filled {:?} ({} events a ring at most: a filled ring's exchanges past it unrecorded)",
+        spans.len(),
+        step.replays,
+        m.numbered(),
+        m.filled,
+        tt_isa::eth::mover::TRACE_EVENTS,
+    );
+    // Kinds in the order the step first makes them.
+    let mut kinds: Vec<&str> = Vec::new();
+    for x in &spans {
+        if !kinds.contains(&x.record.label.as_str()) {
+            kinds.push(&x.record.label);
+        }
+    }
+    for s in 0..2 {
+        let mut all = tt_kernels::mesh::Stages::default();
+        let (mut bytes, mut recorded, mut idle) = (0u64, 0usize, 0u64);
+        for kind in &kinds {
+            let of: Vec<_> = spans.iter().filter(|x| x.record.label == *kind).collect();
+            let n = of.len();
+            let transfers: u32 = of.iter().map(|x| x.record.transfers[s]).sum();
+            let pieces: u32 = of.iter().map(|x| x.record.pieces[s]).sum();
+            let b: u64 = of.iter().map(|x| x.record.bytes[s]).sum();
+            let got: Vec<tt_kernels::mesh::Stages> =
+                of.iter().filter_map(|x| x.stages[s]).collect();
+            let mut t = tt_kernels::mesh::Stages::default();
+            for g in &got {
+                t.noc_in += g.noc_in;
+                t.wire += g.wire;
+                t.remote += g.remote;
+                t.landing += g.landing;
+                t.noc_out += g.noc_out;
+                t.signal += g.signal;
+                t.gaps += g.gaps;
+                t.span += g.span;
+                idle += g.idle_before.unwrap_or(0);
+            }
+            for (a, x) in [
+                (&mut all.noc_in, t.noc_in),
+                (&mut all.wire, t.wire),
+                (&mut all.remote, t.remote),
+                (&mut all.landing, t.landing),
+                (&mut all.noc_out, t.noc_out),
+                (&mut all.signal, t.signal),
+                (&mut all.gaps, t.gaps),
+                (&mut all.span, t.span),
+            ] {
+                *a += x;
+            }
+            bytes += b;
+            recorded += got.len();
+            let gbps = |cycles: u64| match cycles {
+                0 => 0.0,
+                c => b as f64 / us(c) / 1e3,
+            };
+            println!(
+                "MEASURE {key}, tp exchanges, card {s} sends, {kind}: {n} exchanges ({} recorded), \
+                 {transfers} transfers, {pieces} pieces, {:.1} KiB; us a step: span {:.1} \
+                 ({:.1} each, {:.2} GB/s) = NoC-in {:.1} + wire {:.1} + remote {:.1} + gaps {:.1}; \
+                 receiver: landing {:.1}, NoC-out {:.1}, signal and ack {:.1}",
+                got.len(),
+                b as f64 / 1024.0,
+                us(t.span),
+                us(t.span) / got.len().max(1) as f64,
+                gbps(t.span),
+                us(t.noc_in),
+                us(t.wire),
+                us(t.remote),
+                us(t.gaps),
+                us(t.landing),
+                us(t.noc_out),
+                us(t.signal),
+            );
+        }
+        println!(
+            "MEASURE {key}, tp exchanges, card {s} sends, all: {} exchanges ({recorded} \
+             recorded), {:.1} KiB; us a step: span {:.1} = NoC-in {:.1} + wire {:.1} + remote \
+             {:.1} + gaps {:.1}; receiver: landing {:.1}, NoC-out {:.1}, signal and ack {:.1}; \
+             sender idle between exchanges {:.1}",
+            spans.len(),
+            bytes as f64 / 1024.0,
+            us(all.span),
+            us(all.noc_in),
+            us(all.wire),
+            us(all.remote),
+            us(all.gaps),
+            us(all.landing),
+            us(all.noc_out),
+            us(all.signal),
+            us(idle),
+        );
+    }
+}
+
+/// Each card's per-op device time of the decode step in the profile mode (medians over the
+/// replays that stamped each op), summed by label: the `top` labels, every `tp gather: ...`
+/// label (the exchange op: its card's bell to the other card's half arriving, plus the op), and
+/// the step's sum.
+fn report_tp_profile(key: &str, profiles: &[burn_tt::profile::Profile]) {
+    const TOP: usize = 12;
+    for (c, p) in profiles.iter().enumerate() {
+        let step = p
+            .names
+            .iter()
+            .filter(|(_, n)| n.starts_with("Step("))
+            .filter_map(|(id, n)| p.device.traces.get(id).map(|t| (n, t)))
+            .max_by_key(|(_, t)| t.replays);
+        let Some((name, t)) = step else {
+            println!("MEASURE {key}, profile card {c}: no step trace profiled");
+            continue;
+        };
+        let mut by: std::collections::BTreeMap<&str, (usize, u64)> = Default::default();
+        for (info, m) in t.ops.iter().zip(t.medians()) {
+            let e = by.entry(info.label).or_default();
+            e.0 += 1;
+            e.1 += m.map_or(0, |m| m.span);
+        }
+        let us = |ticks: u64| ticks as f64 / p.device.ticks_per_us;
+        let total: u64 = by.values().map(|v| v.1).sum();
+        let mut rows: Vec<(&str, (usize, u64))> = by.into_iter().collect();
+        rows.sort_by_key(|(_, v)| std::cmp::Reverse(v.1));
+        println!(
+            "MEASURE {key}, profile card {c}, {name}: {} ops, {:.1} us a step summed ({} replays)",
+            t.ops.len(),
+            us(total),
+            t.replays
+        );
+        for (i, (label, (n, ticks))) in rows.iter().enumerate() {
+            if i < TOP || label.starts_with("tp gather") {
+                let label = if label.is_empty() {
+                    "(unlabelled)"
+                } else {
+                    label
+                };
+                println!(
+                    "MEASURE {key}, profile card {c}, {name}, {label}: {n} ops, {:.1} us a step",
+                    us(*ticks)
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -2011,6 +2196,19 @@ fn traced_generation_stream_ceiling() {
     let residency = std::env::var("TT_PROBE_RESIDENCY").is_ok_and(|v| v == "1");
     let nc_waits = std::env::var("TT_PROBE_NC_WAITS").is_ok_and(|v| v == "1");
     tt_kernels::residency::probe_residency_plan(residency);
+    // Over two cards: the step's meter (`TT_TOPOLOGY=tp:<a>,<b>`), and its compute alone
+    // (`TT_TP_EXCHANGES=none`, read by the engine; timing only).
+    let tp = std::env::var("TT_TOPOLOGY").is_ok_and(|v| v.starts_with("tp"));
+    let no_exchanges = std::env::var("TT_TP_EXCHANGES").is_ok_and(|v| v == "none");
+    let tag = match no_exchanges {
+        true => format!("{tag}, no exchanges (timing only)"),
+        false => tag,
+    };
+    // The Megatron layout's one-card oracle (T4 item 14), named in the keys.
+    let tag = match std::env::var("TT_ROW_PARALLEL").as_deref() {
+        Ok("halves") => format!("{tag}, row-parallel halves"),
+        _ => tag,
+    };
     with_device(bench_config(), |d| {
         conditions(card());
         println!(
@@ -2128,10 +2326,11 @@ fn traced_generation_stream_ceiling() {
                     report_nc_waits(&burn_tt::probe_nc_waits(d).unwrap(), len, new);
                 }
                 // Not under the free-op probe: a freed norm's tail is storage no op writes, so its
-                // tokens can change from one generation to the next (timing only).
+                // tokens can change from one generation to the next (timing only); nor with the
+                // exchanges taken out (each card keeps stale columns).
                 match &first {
                     None => first = Some(out.tokens.clone()),
-                    Some(t) if free_ops.is_empty() => {
+                    Some(t) if free_ops.is_empty() && !no_exchanges => {
                         assert_eq!(&out.tokens, t, "{len}-token prompt, generation {i}")
                     }
                     Some(_) => {}
@@ -2184,6 +2383,21 @@ fn traced_generation_stream_ceiling() {
                 "bytes",
                 "host",
                 Stats::of(restored),
+            );
+            // One more generation, untimed, with the exchange meter armed: one replay of the
+            // decode step decomposed exchange by exchange.
+            if tp {
+                burn_tt::tp::probe_exchange_meter(d, true).unwrap();
+                let out = g.generate_tokens(&p, new);
+                let meters = burn_tt::tp::probe_exchange_meter(d, false).unwrap();
+                out.unwrap();
+                report_tp_meter(&format!("{name} ({tag}), {len}-token prompt"), &meters);
+            }
+        }
+        if tp && std::env::var_os("TT_PROFILE").is_some() {
+            report_tp_profile(
+                &format!("{name} ({tag})"),
+                &burn_tt::profile::profile_reports(d).unwrap(),
             );
         }
         write_log();
@@ -2397,22 +2611,36 @@ fn inkling_traced_generation() {
     use tt_models::quant::Format;
     let samples: usize = std::env::var("TT_GEN_SAMPLES").map_or(3, |v| v.parse().unwrap());
     let free = probe_free_ops();
+    // `TT_INKLING_EXPERTS=bfp8`: BFP8 experts (default BFP4). On a tensor-parallel device
+    // (`TT_TOPOLOGY=tp:0,1`) the experts are dealt by expert in two halves
+    // (`docs/plans/tensor-parallelism.md` T5); BFP8 fits only so.
+    let experts = match std::env::var("TT_INKLING_EXPERTS").as_deref() {
+        Ok("bfp8") => Format::Bfp8,
+        _ => Format::Bfp4,
+    };
     with_device(bench_config(), |d| {
         conditions(card());
+        let tp = burn_tt::tp::cards_of(&burn_tensor::Tensor::<burn_tt::Tt, 1>::zeros([1], &d)) > 1;
+        let config = tt_models::inkling::InklingConfig {
+            expert_halves: tp,
+            ..INKLING_2_MINI
+        };
         let (model, _) = Inkling::<burn_tt::Tt>::pretrained_for_inference(
-            &INKLING_2_MINI,
+            &config,
             burn_tt::Numerics::Performance,
-            Format::Bfp4,
+            experts,
             &d,
         )
         .unwrap();
+        let model = model.place_experts_if_halves().unwrap();
         burn_tt::set_capture_reuse(d, true).unwrap();
         // `TT_CHAIN_FUSION=0`: element-wise graphs not fused (G2.1's A/B in one build).
         let chains = match std::env::var("TT_CHAIN_FUSION").as_deref() {
             Ok("0") => ", chain fusion off",
             _ => "",
         };
-        let name = format!("inkling-2-mini, BFP4 experts{free}{chains}");
+        let cards = if tp { ", two cards" } else { "" };
+        let name = format!("inkling-2-mini, {experts:?} experts{cards}{free}{chains}");
         burn_tt::reset_fusion_counters();
         let t0 = Instant::now();
         let g =
@@ -2440,6 +2668,9 @@ fn inkling_traced_generation() {
             "host",
             Stats::of(steps),
         );
+        if std::env::var_os("TT_PROFILE").is_some() {
+            report_tp_profile(&name, &burn_tt::profile::profile_reports(d).unwrap());
+        }
         probe_free_ops_report(&free);
     });
     probe_free_ops_done();

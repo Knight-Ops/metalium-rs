@@ -5795,7 +5795,7 @@ pub mod activation {
     /// backend's ops, so on a device-resident matrix every step runs on the
     /// device; unsupported inputs fail with metadata.
     pub fn softmax(tensor: FloatTensor<TtBackend>, dim: usize) -> FloatTensor<TtBackend> {
-        match device_softmax(&tensor, dim, false, false) {
+        match device_softmax(&tensor, dim, SoftmaxKind::Plain) {
             Some(t) => t,
             None => fail("softmax", format_args!("tensor=({})", context(&tensor))),
         }
@@ -5804,7 +5804,7 @@ pub mod activation {
     /// Burn's own composition (`ActivationOps::log_softmax`'s default: the
     /// max-shifted log-sum-exp), on the device; unsupported inputs fail.
     pub fn log_softmax(tensor: FloatTensor<TtBackend>, dim: usize) -> FloatTensor<TtBackend> {
-        match device_softmax(&tensor, dim, true, false) {
+        match device_softmax(&tensor, dim, SoftmaxKind::Log) {
             Some(t) => t,
             None => fail("log_softmax", format_args!("tensor=({})", context(&tensor))),
         }
@@ -5813,14 +5813,35 @@ pub mod activation {
     /// Burn's own composition (`ActivationOps::softmin`'s default: the
     /// softmax of `-x`), on the device -- the negation exact; unsupported inputs fail.
     pub fn softmin(tensor: FloatTensor<TtBackend>, dim: usize) -> FloatTensor<TtBackend> {
-        match device_softmax(&tensor, dim, false, true) {
+        match device_softmax(&tensor, dim, SoftmaxKind::Softmin) {
             Some(t) => t,
             None => fail("softmin", format_args!("tensor=({})", context(&tensor))),
         }
     }
 
-    /// Softmax (or log-softmax) of `t` along `dim` -- of its negation where
-    /// `negate` (softmin) -- every step on the device.
+    /// Which of the three softmax compositions [`device_softmax`] runs: the
+    /// plain softmax, the log-softmax (max-shifted log-sum-exp), or the
+    /// softmin (the softmax of the negation).
+    #[derive(Copy, Clone, Debug)]
+    enum SoftmaxKind {
+        Plain,
+        Log,
+        Softmin,
+    }
+
+    impl SoftmaxKind {
+        /// The `(log, negate)` pair the composition's steps take.
+        fn flags(self) -> (bool, bool) {
+            match self {
+                Self::Plain => (false, false),
+                Self::Log => (true, false),
+                Self::Softmin => (false, true),
+            }
+        }
+    }
+
+    /// Softmax (or log-softmax) of `t` along `dim` -- or the softmin, the
+    /// softmax of its negation -- every step on the device.
     ///
     /// A plain resident matrix goes straight to [`device_softmax_matrix`]. Any
     /// other float tensor on the device -- another rank (an attention score
@@ -5831,9 +5852,9 @@ pub mod activation {
     /// backend's own device op (a view where the strides allow it, else a
     /// native copy), so nothing visits the host. `None` for what the matrix
     /// path refuses: another dtype, an empty tensor, a device without GDDR.
-    fn device_softmax(t: &TtTensor, dim: usize, log: bool, negate: bool) -> Option<TtTensor> {
+    fn device_softmax(t: &TtTensor, dim: usize, kind: SoftmaxKind) -> Option<TtTensor> {
         if resident_matrix(t) && dim <= 1 {
-            return device_softmax_matrix(t, dim, log, negate);
+            return device_softmax_matrix(t, dim, kind);
         }
         let shape = t.shape().to_vec();
         let rank = shape.len();
@@ -5867,7 +5888,7 @@ pub mod activation {
         } else {
             matrix
         };
-        let out = device_softmax_matrix(&matrix, 1, log, negate)?;
+        let out = device_softmax_matrix(&matrix, 1, kind)?;
         let out = float::float_reshape(out, burn_backend::Shape::from(moved_shape));
         Some(if dim == last {
             out
@@ -5879,18 +5900,14 @@ pub mod activation {
     /// [`device_softmax`] of a plain resident rank-2 matrix along its own
     /// `dim` (0 or 1): decided once, on the whole input, so the small per-row
     /// statistics in the middle stay on the device too.
-    fn device_softmax_matrix(
-        t: &TtTensor,
-        dim: usize,
-        log: bool,
-        negate: bool,
-    ) -> Option<TtTensor> {
+    fn device_softmax_matrix(t: &TtTensor, dim: usize, kind: SoftmaxKind) -> Option<TtTensor> {
         use super::float::device_reduce_ungated as reduce;
         use tt_kernels::sfpu::ops::kind_sfpu;
         use tt_kernels::sfpu::reduce::ReduceOp;
         if !resident_matrix(t) || dim > 1 {
             return None;
         }
+        let (log, negate) = kind.flags();
         let neg;
         let t = if negate {
             neg = device_eltwise_ungated(kind_sfpu::NEG, 0.0, t, None)?;

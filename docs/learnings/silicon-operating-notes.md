@@ -2057,3 +2057,24 @@ The E1 image's queue mode (`tt_isa::eth::mover::queue`, `docs/plans/tensor-paral
   both links (`tt_tests::bench::wait_for_links`) and then say to reset the cards, instead of failing their setup.
 - **No `pc` for Ethernet cores, and ttsim does not model their NIU counters:** a host read of an Ethernet tile's
   `NIU_BASE + 0x20C` or `+ 0x210` ends a ttsim process (divergence row 106); on silicon the host reads them.
+
+## A Tensix writes an Ethernet tile's L1 on NoC #1 (2026-11-29, card 0)
+
+Z0 (d) of `docs/proposals/zero-copy.md`, gate `step297_eth_push` (runs `1795971933`, `-934`, `-936`, 6 of 6).
+- **An Ethernet tile's name on NoC #1 is its translated coordinate, `(20 + rank, 25)`**, `rank` its place among the
+  enabled endpoints in index order (`EthTile::translated`): both NIUs' `NOC_ID_LOGICAL` read it on every enabled tile
+  of card 0, as the documented `Y = 25` diagram (which is our cards' harvest, E5 and E8) shows. The raw row-1
+  coordinate is NoC #0's only: `Y < 2` keeps raw `X`, which runs the other way on NoC #1. A harvested endpoint has no
+  translated coordinate and cannot be named (`Ethernet::tile`).
+- **NC's `WRITE_L1` (64 B-16 KiB, three skews) and `CREDIT` into an enabled Ethernet tile's L1 on NoC #1 land byte for
+  byte**, a bystander tile untouched, no hang. The card's decode admits only the E1 ring's TX slots and doorbell, NC
+  only, NoC #1 only, writes not alternating; each refusal was checked on ttsim before the run, and the 13 raw
+  refusals held on silicon with nothing written.
+
+- **Credits into an Ethernet tile's L1 are safe; the two "hangs" were a bench deadlock (2026-11-29).** Isolated, every
+  stream passed (`credit_probe_*` at `b88c5e5`: 200 credits alone 140 us; 200 x (16-KiB write, credit) 270 us; the same
+  credits into a Tensix word 277 us), E1 live and consuming nothing. The stalls of `1795977270` and `1795977504` were
+  each the first list too long for one enqueue (513 entries: a credit a page) **behind a start gate**: the mover's list
+  ring holds 512 entries, so the host's second chunk waited for the gated first list to finish, which waited for the
+  gate the host opens after enqueueing. **A list held at a gate, with whatever is queued behind it, must fit the
+  mover's 512-entry ring** (`tt_isa::dm::LIST_MAX`); the bench asserts it now.

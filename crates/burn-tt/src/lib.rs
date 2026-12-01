@@ -52,6 +52,7 @@ mod server;
 pub mod storage;
 mod tensor;
 mod topology;
+pub mod tp;
 mod trace;
 mod traffic;
 mod unsupported;

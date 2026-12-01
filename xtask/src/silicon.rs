@@ -165,6 +165,28 @@ const LONG: &[(&str, u64)] = &[
         "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke",
         1150,
     ),
+    // The withheld gather waits out the mesh's deadline before it is reported.
+    // Tensor parallelism's model gate (T4 item 14, cards 0 and 1): three 1.7B loads and traced
+    // builds (the oracle and the default on card 0, Megatron over both), burn-flex's
+    // teacher-forced run twice, and the controls' two-layer runs. Passed on `598b418`.
+    (
+        "silicon_tp_decode::the_megatron_decode_is_the_one_card_oracles_bit_for_bit",
+        1200,
+    ),
+    (
+        "silicon_tp_decode::a_withheld_gather_is_reported_not_hung",
+        600,
+    ),
+    // T5 (cards 0 and 1): Inkling 2 Mini loaded and traced twice (BFP4 on card 0, then on both),
+    // or with BFP8 experts on both after burn-flex's emulated teacher-forced run.
+    (
+        "silicon_tp_inkling::bfp4_experts_on_two_cards_are_the_one_card_oracles_bit_for_bit",
+        7200,
+    ),
+    (
+        "silicon_tp_inkling::bfp8_experts_on_two_cards_agree_with_transformers",
+        7200,
+    ),
     // G0's model-scale gate: the 1.7B's traced build (~10 min on card 0, `1795884839`'s first build
     // 635 s) and Qwen3.5-4B's first four layers, each capture's graph checked against its oracle.
     (
@@ -449,6 +471,10 @@ pub const SMOKE: &[&str] = &[
     // ADR 0006, roadmap W1: the performance contract's model gate on its first two prompts
     // (the 1.7B traced under each contract, teacher-forced against HuggingFace).
     "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke",
+    // Tensor parallelism (`docs/plans/tensor-parallelism.md` T4): the 1.7B's decode over cards 0
+    // and 1 in the Megatron layout (item 14), bit for bit its one-card oracle
+    // (`TT_ROW_PARALLEL=halves` on card 0 alone; it opens both cards whatever `--device` says).
+    "silicon_tp_decode::the_megatron_decode_is_the_one_card_oracles_bit_for_bit",
     // G0 (`docs/plans/kernel-ceiling-and-l2-graph.md` Phase G): the L2 graph agrees with the
     // residency graph, op by op, for single ops and for the 1.7B's traced captures.
     "step283_l2_graph::an_",

@@ -81,6 +81,11 @@ pub trait Engine {
     fn supports_dram(&self) -> bool {
         false
     }
+    /// How many cards this engine computes on as one device: 1, or 2 for a tensor-parallel
+    /// engine (`crate::tp::TpEngine`).
+    fn cards(&self) -> usize {
+        1
+    }
     /// A full F32 reduction computed by native kernels, staging through L1
     /// when this engine has no resident tensor storage. Never host arithmetic.
     fn full_reduce(
@@ -178,6 +183,51 @@ pub trait Engine {
     }
     /// Forget one.
     fn free(&mut self, _id: BufferId) {}
+    /// Place weight `id` (`[K, N]`) split along `dim` over a tensor-parallel device's cards
+    /// (`docs/plans/tensor-parallelism.md` T4): `segments`, `(width, unit)` of the matrices fused
+    /// along `dim` (`[q, k, v]`, `[gate, up]`, or the whole), each dealt over the cards in whole
+    /// units (32, a tile column; a head's or a key/value head's query heads' width, so that a
+    /// head's columns stay on one card). One card holds everything: nothing to do.
+    ///
+    /// `dim` 0 names a row-parallel projection (`o`, `down`: `segments` its `K`, split where its
+    /// `A`'s producer deals its columns): one card holds it whole, unless
+    /// `TT_ROW_PARALLEL=halves` asks for the Megatron layout's arithmetic on one card (T4 item 14,
+    /// `DramBuffers::place_split`), which an engine without resident buffers refuses by name.
+    fn place_split(
+        &mut self,
+        _id: BufferId,
+        dim: usize,
+        _segments: &[(usize, usize)],
+    ) -> Result<(), TtError> {
+        if dim == 0 && crate::tp::row_parallel_halves()? {
+            return Err(TtError::unsupported(
+                "TT_ROW_PARALLEL=halves on an engine that holds no weight as two `K` halves",
+            ));
+        }
+        Ok(())
+    }
+    /// Place a model's state `id` (a KV cache's `[positions, kv_heads head_dim]` matrix) by its
+    /// columns' `unit`s (a key/value head's `head_dim`) over a tensor-parallel device's cards:
+    /// each card holds its heads' columns only (`docs/plans/tensor-parallelism.md` T4 v2). One
+    /// card holds everything: nothing to do.
+    fn place_heads(&mut self, _id: BufferId, _unit: usize) -> Result<(), TtError> {
+        Ok(())
+    }
+    /// Place a mixture-of-experts layer's expert matrix `id` by expert over a tensor-parallel
+    /// device's cards (`docs/plans/tensor-parallelism.md` T5 design v2): `experts` experts of
+    /// equal width along `dim` (1: `gate`/`up`, the experts' column blocks; 0: `down`, their row
+    /// blocks), laid out as two halves `[E0..h, Z, Eh..2h, Z]` (`h = experts / 2`, `Z` one zero
+    /// block), each card holding its half. Then read only by a routed product, each card over its
+    /// own experts (an id the card does not hold reads its zero block). One card holds
+    /// everything: nothing to do.
+    fn place_experts(
+        &mut self,
+        _id: BufferId,
+        _dim: usize,
+        _experts: usize,
+    ) -> Result<(), TtError> {
+        Ok(())
+    }
     /// `op(A) @ op(B)`, each operand transposed if asked and in its own storage format (F32,
     /// BF16, BFP: one product for every pair, `Session::matmul_dram`), result left on the device as
     /// F32, as `(id, [rows, cols])`.
@@ -726,6 +776,25 @@ pub trait Engine {
     fn profile_report(&mut self) -> Result<Option<crate::profile::Profile>, TtError> {
         Ok(None)
     }
+    /// [`Engine::profile_mode`] on every card the engine computes on, each card's profile in
+    /// card order (a tensor-parallel device's two; one card's otherwise).
+    fn profile_mode_cards(
+        &mut self,
+        options: Option<tt_kernels::profile_mode::ProfileOptions>,
+    ) -> Result<Vec<crate::profile::Profile>, TtError> {
+        Ok(self.profile_mode(options)?.into_iter().collect())
+    }
+    /// [`Engine::profile_report`] of every card, in card order.
+    fn profile_reports(&mut self) -> Result<Vec<crate::profile::Profile>, TtError> {
+        Ok(self.profile_report()?.into_iter().collect())
+    }
+    /// The tensor-parallel exchange meter (`crate::tp::probe_exchange_meter`).
+    #[doc(hidden)]
+    fn probe_exchange_meter(&mut self, _on: bool) -> Result<Vec<crate::tp::TraceMeter>, TtError> {
+        Err(TtError::unsupported(
+            "the exchange meter is a tensor-parallel device's (`TT_TOPOLOGY=tp:<a>,<b>`)",
+        ))
+    }
     fn trace_footprint(
         &mut self,
         _trace: u64,
@@ -919,9 +988,108 @@ pub struct DramBuffers {
     /// While the profile mode is on: each replay's input write, replay and output read, by the
     /// session's trace number.
     replay_times: Option<std::collections::BTreeMap<u64, Vec<[std::time::Duration; 3]>>>,
+    /// Row-parallel weights held as two `K` row blocks (`TT_ROW_PARALLEL=halves`, the Megatron
+    /// layout's one-card oracle: [`DramBuffers::place_split`]): each weight's id and its halves'.
+    halves: HashMap<BufferId, [BufferId; 2]>,
 }
 
 impl DramBuffers {
+    /// [`Engine::place_split`] on one card: nothing, unless `TT_ROW_PARALLEL=halves`
+    /// (`crate::tp::set_row_parallel_halves`) and `dim` is 0 (a row-parallel projection, `o` or
+    /// `down`): then the weight is held as two `K` row blocks split where two cards in the
+    /// Megatron layout split it (`crate::tp::row_split`), and every product over it is the halves'
+    /// arithmetic (`Session::matmul_dram_halves_as`), bit for bit the two cards' (T4 item 14). The
+    /// halves are read only as a product's `B`, cast (stored) half by half, and freed together;
+    /// anything else is refused by name.
+    pub fn place_split<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        id: BufferId,
+        dim: usize,
+        segments: &[(usize, usize)],
+    ) -> Result<(), TtError> {
+        if dim != 0 || !crate::tp::row_parallel_halves()? {
+            return Ok(());
+        }
+        let [rows, cols] = {
+            let t = self.operand(id)?;
+            [t.rows, t.cols]
+        };
+        if segments.iter().map(|s| s.0).sum::<usize>() != rows {
+            return Err(TtError::Device(format!(
+                "row-parallel halves: segments {segments:?} do not make the weight's {rows} rows"
+            )));
+        }
+        let Some(h) = crate::tp::row_split(segments)? else {
+            return Ok(());
+        };
+        let mut halves = [BufferId::MAX; 2];
+        for (c, (k0, kc)) in [(0, h), (h, rows - h)].into_iter().enumerate() {
+            let moves = [BlockMove {
+                from: [k0, 0],
+                to: [0, 0],
+                extent: [kc, cols],
+                transposed: false,
+            }];
+            match self.copy_blocks(s, id, &moves, [kc, cols]) {
+                Ok((half, _)) => halves[c] = half,
+                Err(e) => {
+                    if c == 1 {
+                        self.free(s, halves[0]);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        self.free(s, id);
+        self.halves.insert(id, halves);
+        Ok(())
+    }
+
+    /// A weight held as halves read by anything but a product with it as `B`.
+    fn halves_refused(&self, id: BufferId) -> TtError {
+        let dims = |i: BufferId| {
+            self.operand(i)
+                .map(|t| [t.rows, t.cols])
+                .unwrap_or_default()
+        };
+        let h = self.halves[&id];
+        TtError::unsupported(format!(
+            "row-parallel halves (TT_ROW_PARALLEL=halves): buffer {id}, a weight held as two `K` \
+             row blocks {:?} and {:?}, is read only as a product's `B`, untransposed, by at most \
+             32 rows of `A`",
+            dims(h[0]),
+            dims(h[1])
+        ))
+    }
+
+    /// `f` on each half of a weight held as halves, the results a weight held as halves.
+    fn per_half<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        id: BufferId,
+        mut f: impl FnMut(
+            &mut Self,
+            &mut Session<T>,
+            BufferId,
+        ) -> Result<(BufferId, [usize; 2]), TtError>,
+    ) -> Option<Result<(BufferId, [usize; 2]), TtError>> {
+        let h = *self.halves.get(&id)?;
+        let lo = match f(self, s, h[0]) {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
+        };
+        let hi = match f(self, s, h[1]) {
+            Ok(r) => r,
+            Err(e) => {
+                self.free(s, lo.0);
+                return Some(Err(e));
+            }
+        };
+        self.next += 1;
+        self.halves.insert(self.next, [lo.0, hi.0]);
+        Some(Ok((self.next, [lo.1[0] + hi.1[0], lo.1[1]])))
+    }
     /// Configure before attachment. There is no setter on an attached engine.
     pub fn with_elementwise_mode(mut self, mode: ElementwiseMode) -> Self {
         self.elementwise = mode;
@@ -1060,6 +1228,9 @@ impl DramBuffers {
         id: BufferId,
         bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let Some(r) = self.per_half(s, id, |b, s, i| b.cast_float(s, i, bf16)) {
+            return r;
+        }
         if bf16 {
             let t = s.bf16_from_f32(self.get(id)?).map_err(TtError::from)?;
             Ok(self.insert_bf16(t))
@@ -1079,6 +1250,9 @@ impl DramBuffers {
         id: BufferId,
         format: Option<tt_kernels::bfp::BfpFormat>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let Some(r) = self.per_half(s, id, |b, s, i| b.cast_bfp(s, i, format)) {
+            return r;
+        }
         let error = |e: tt_kernels::tensor::TensorError| TtError::from(e);
         if let Some(format) = format {
             let t = s.store_bfp(self.get(id)?, format).map_err(error)?;
@@ -1096,6 +1270,9 @@ impl DramBuffers {
         id: BufferId,
         store: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let Some(r) = self.per_half(s, id, |b, s, i| b.cast_bf16_storage(s, i, store)) {
+            return r;
+        }
         let t = self.get(id)?;
         let out = if store {
             s.store_bf16(t)
@@ -1106,7 +1283,10 @@ impl DramBuffers {
         Ok(self.insert(out))
     }
 
-    fn insert_bf16(&mut self, t: tt_kernels::bf16::Bf16Tensor) -> (BufferId, [usize; 2]) {
+    pub(crate) fn insert_bf16(
+        &mut self,
+        t: tt_kernels::bf16::Bf16Tensor,
+    ) -> (BufferId, [usize; 2]) {
         let dims = [t.rows, t.cols];
         self.next += 1;
         self.bf16.insert(self.next, t);
@@ -1480,6 +1660,10 @@ impl DramBuffers {
     }
 
     pub fn free<T: tt_device::Transport>(&mut self, s: &mut Session<T>, id: BufferId) {
+        if let Some(h) = self.halves.remove(&id) {
+            self.free(s, h[0]);
+            self.free(s, h[1]);
+        }
         if let Some(t) = self.live.remove(&id) {
             let _ = s.free(t);
         }
@@ -1529,6 +1713,19 @@ impl DramBuffers {
         budget: u64,
         out: Elem,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let Some(&h) = self.halves.get(&b) {
+            if a_transposed || b_transposed {
+                return Err(self.halves_refused(b));
+            }
+            let (ta, lo, hi) = (self.operand(a)?, self.operand(h[0])?, self.operand(h[1])?);
+            if ta.rows > 32 {
+                return Err(self.halves_refused(b));
+            }
+            let c = s
+                .matmul_dram_halves_as(&ta, [&lo, &hi], route, fidelity, budget, out)
+                .map_err(TtError::from)?;
+            return Ok(self.insert_any(c));
+        }
         let (ta, tb) = (self.operand(a)?, self.operand(b)?);
         // A packed operand's values are exact in either `Src` type: its edge picks the route.
         let route = match (ta.elem, tb.elem) {
@@ -1564,7 +1761,10 @@ impl DramBuffers {
     }
 
     /// `t` under a new id: a BF16 tensor among the BF16 buffers, every other in the live map.
-    fn insert_any(&mut self, t: tt_kernels::tensor::DramTensor) -> (BufferId, [usize; 2]) {
+    pub(crate) fn insert_any(
+        &mut self,
+        t: tt_kernels::tensor::DramTensor,
+    ) -> (BufferId, [usize; 2]) {
         match t.as_bf16() {
             Some(bf16) => self.insert_bf16(bf16),
             None => self.insert(t),
@@ -2176,6 +2376,19 @@ impl DramBuffers {
         Ok(self.insert(c))
     }
 
+    /// The choice among a row's argmax partials side by side
+    /// (`tt_kernels::session::Session::argmax_of_partials`): tensor parallelism's greedy pick
+    /// over each card's part of a row.
+    pub fn argmax_of_partials<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        partials: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let tp = self.get(partials)?.clone();
+        let c = s.argmax_of_partials(&tp).map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
     pub fn top_k_ids<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -2326,6 +2539,9 @@ impl DramBuffers {
     }
 
     pub(crate) fn get(&self, id: BufferId) -> Result<&tt_kernels::tensor::DramTensor, TtError> {
+        if self.halves.contains_key(&id) {
+            return Err(self.halves_refused(id));
+        }
         self.live
             .get(&id)
             .ok_or_else(|| TtError::Device(format!("no device buffer {id}")))
@@ -2333,7 +2549,7 @@ impl DramBuffers {
 
     /// A product's operand: a buffer of the live map, or a BF16 one as a packed tensor (the same
     /// allocation; its padding unknown, which the product repairs where `K` reaches it).
-    fn operand(&self, id: BufferId) -> Result<tt_kernels::tensor::DramTensor, TtError> {
+    pub(crate) fn operand(&self, id: BufferId) -> Result<tt_kernels::tensor::DramTensor, TtError> {
         if let Some(t) = self.bf16.get(&id) {
             return Ok(tt_kernels::tensor::DramTensor::from_bf16(
                 t.clone(),
@@ -3342,6 +3558,11 @@ pub(crate) fn supports_dram(device: TtDevice) -> bool {
     })
     .unwrap_or_else(|| panic!("{}", TtError::NotAttached { device }));
     *known.get_or_init(|| run(device, |engine, _| engine.supports_dram()))
+}
+
+/// How many cards `device`'s engine computes on ([`Engine::cards`]).
+pub(crate) fn cards(device: TtDevice) -> usize {
+    run(device, |engine, _| engine.cards())
 }
 
 /// Does `device`'s engine take a batched matmul's layout
@@ -4567,6 +4788,20 @@ where
             b.free(&mut *self.session, id);
         }
     }
+    fn place_split(
+        &mut self,
+        id: BufferId,
+        dim: usize,
+        segments: &[(usize, usize)],
+    ) -> Result<(), TtError> {
+        match self.buffers.as_mut() {
+            Some(b) => b.place_split(&mut *self.session, id, dim, segments),
+            None if dim == 0 && crate::tp::row_parallel_halves()? => Err(TtError::unsupported(
+                "TT_ROW_PARALLEL=halves needs resident storage (a weight held as two `K` halves)",
+            )),
+            None => Ok(()),
+        }
+    }
     fn matmul_dram(
         &mut self,
         a: BufferId,
@@ -5298,6 +5533,40 @@ pub(crate) fn write_state_rows(
 /// (`Session::scatter_rows_into`), for a buffer the open capture owns as its state
 /// ([`donate`]). Returns the generation of `table`'s contents after the write: handles made
 /// before it are refused from then on ([`crate::tensor::DramRef::current`]).
+/// [`Engine::place_split`] for buffer `id`, waited for.
+pub(crate) fn place_split(
+    device: TtDevice,
+    id: BufferId,
+    dim: usize,
+    segments: Vec<(usize, usize)>,
+) -> Result<(), TtError> {
+    try_run(device, move |engine, ids| {
+        ids.healthy()?;
+        engine.place_split(ids.get(id)?, dim, &segments)
+    })?
+}
+
+/// [`Engine::place_experts`] for buffer `id`, waited for.
+pub(crate) fn place_experts(
+    device: TtDevice,
+    id: BufferId,
+    dim: usize,
+    experts: usize,
+) -> Result<(), TtError> {
+    try_run(device, move |engine, ids| {
+        ids.healthy()?;
+        engine.place_experts(ids.get(id)?, dim, experts)
+    })?
+}
+
+/// [`Engine::place_heads`] for buffer `id`, waited for.
+pub(crate) fn place_heads(device: TtDevice, id: BufferId, unit: usize) -> Result<(), TtError> {
+    try_run(device, move |engine, ids| {
+        ids.healthy()?;
+        engine.place_heads(ids.get(id)?, unit)
+    })?
+}
+
 pub(crate) fn scatter_rows_into(
     device: TtDevice,
     table: BufferId,
@@ -5428,6 +5697,72 @@ fn refuse_retired_settings(get: impl Fn(&str) -> Option<String>) -> Result<(), T
 
 /// A factory that opens `/dev/tenstorrent/{device.chip}` as a [`Session`] computing on
 /// `tile` through `route` at `fidelity`, with an immutable arithmetic selection.
+/// A card's session as every engine on silicon runs it: the environment's settings applied
+/// (`TT_PIPELINE`, `TT_SPREAD`, `TT_HOST_DMA`, `TT_TILIZE`; retired ones refused by name).
+pub(crate) fn configure_session<T: tt_device::Transport>(
+    session: &mut Session<T>,
+) -> Result<(), TtError> {
+    // `TT_ELTWISE` once chose between the SFPU and the data mover's FP32
+    // unit; the mover does no arithmetic now. Refused rather than ignored,
+    // so a script that still sets it learns why it no longer does anything.
+    if let Ok(v) = std::env::var("TT_ELTWISE") {
+        return Err(TtError::Device(format!(
+            "TT_ELTWISE={v}: element-wise ops always run on the SFPU now; unset it"
+        )));
+    }
+    // `TT_PIPELINE=0`: matmuls, element-wise ops and reductions run their
+    // blocks and runs one after another rather than overlapping one's
+    // moves with the next one's compute (`Session::set_pipeline`); the
+    // bits are the same either way.
+    match std::env::var("TT_PIPELINE").as_deref() {
+        Err(_) | Ok("1") => {}
+        Ok("0") => session.set_pipeline(false),
+        Ok(v) => return Err(TtError::Device(format!("TT_PIPELINE={v}: expected 0 or 1"))),
+    }
+    // How many of the session's tiles each op runs on (`Session::set_spread`). By default
+    // an eager op one tile for each 64 of its work, at least 4 ([`EAGER_SPREAD`]), and a
+    // captured op every tile (`Session::set_capture_spread`): a fresh op pays the host for
+    // each tile it runs on, a replayed one does not. `TT_SPREAD` sets both: `all`, a count,
+    // or `work:<share>[:<min>]` (`min` 1 if not given). The bits are the same.
+    session.set_spread(EAGER_SPREAD);
+    session.set_capture_spread(Some(tt_kernels::session::Spread::All));
+    if let Ok(v) = std::env::var("TT_SPREAD") {
+        match parse_spread(&v) {
+            Some(spread) => {
+                session.set_spread(spread);
+                session.set_capture_spread(None);
+            }
+            None => {
+                return Err(TtError::Device(format!(
+                    "TT_SPREAD={v}: expected `all`, a tile count, or `work:<share>[:<min>]`"
+                )))
+            }
+        }
+    }
+    // `TT_HOST_DMA=0`: tensors cross PCIe by the host's own stores and
+    // loads through a BAR, not the card's DMA through pinned host memory
+    // (`Session::set_host_dma`).
+    match std::env::var("TT_HOST_DMA").as_deref() {
+        Err(_) | Ok("1") => {}
+        Ok("0") => session.set_host_dma(false),
+        Ok(v) => return Err(TtError::Device(format!("TT_HOST_DMA={v}: expected 0 or 1"))),
+    }
+    // `TT_TILIZE=card`: tensors take the tile layout on the card's movers
+    // rather than the host's cores (`Session::set_tilize`); `host`, the
+    // default, is faster on every size card 0 measured.
+    match std::env::var("TT_TILIZE").as_deref() {
+        Err(_) | Ok("host") => {}
+        Ok("card") => session.set_tilize(tt_kernels::session::Tilize::Card),
+        Ok(v) => {
+            return Err(TtError::Device(format!(
+                "TT_TILIZE={v}: expected host or card"
+            )))
+        }
+    }
+    refuse_retired_settings(|variable| std::env::var(variable).ok())?;
+    Ok(())
+}
+
 pub(crate) fn kmd_engine_with_elementwise(
     device: TtDevice,
     tile: TileChoice,
@@ -5444,64 +5779,7 @@ pub(crate) fn kmd_engine_with_elementwise(
         session
             .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .map_err(TtError::from)?;
-        // `TT_ELTWISE` once chose between the SFPU and the data mover's FP32
-        // unit; the mover does no arithmetic now. Refused rather than ignored,
-        // so a script that still sets it learns why it no longer does anything.
-        if let Ok(v) = std::env::var("TT_ELTWISE") {
-            return Err(TtError::Device(format!(
-                "TT_ELTWISE={v}: element-wise ops always run on the SFPU now; unset it"
-            )));
-        }
-        // `TT_PIPELINE=0`: matmuls, element-wise ops and reductions run their
-        // blocks and runs one after another rather than overlapping one's
-        // moves with the next one's compute (`Session::set_pipeline`); the
-        // bits are the same either way.
-        match std::env::var("TT_PIPELINE").as_deref() {
-            Err(_) | Ok("1") => {}
-            Ok("0") => session.set_pipeline(false),
-            Ok(v) => return Err(TtError::Device(format!("TT_PIPELINE={v}: expected 0 or 1"))),
-        }
-        // How many of the session's tiles each op runs on (`Session::set_spread`). By default
-        // an eager op one tile for each 64 of its work, at least 4 ([`EAGER_SPREAD`]), and a
-        // captured op every tile (`Session::set_capture_spread`): a fresh op pays the host for
-        // each tile it runs on, a replayed one does not. `TT_SPREAD` sets both: `all`, a count,
-        // or `work:<share>[:<min>]` (`min` 1 if not given). The bits are the same.
-        session.set_spread(EAGER_SPREAD);
-        session.set_capture_spread(Some(tt_kernels::session::Spread::All));
-        if let Ok(v) = std::env::var("TT_SPREAD") {
-            match parse_spread(&v) {
-                Some(spread) => {
-                    session.set_spread(spread);
-                    session.set_capture_spread(None);
-                }
-                None => {
-                    return Err(TtError::Device(format!(
-                        "TT_SPREAD={v}: expected `all`, a tile count, or `work:<share>[:<min>]`"
-                    )))
-                }
-            }
-        }
-        // `TT_HOST_DMA=0`: tensors cross PCIe by the host's own stores and
-        // loads through a BAR, not the card's DMA through pinned host memory
-        // (`Session::set_host_dma`).
-        match std::env::var("TT_HOST_DMA").as_deref() {
-            Err(_) | Ok("1") => {}
-            Ok("0") => session.set_host_dma(false),
-            Ok(v) => return Err(TtError::Device(format!("TT_HOST_DMA={v}: expected 0 or 1"))),
-        }
-        // `TT_TILIZE=card`: tensors take the tile layout on the card's movers
-        // rather than the host's cores (`Session::set_tilize`); `host`, the
-        // default, is faster on every size card 0 measured.
-        match std::env::var("TT_TILIZE").as_deref() {
-            Err(_) | Ok("host") => {}
-            Ok("card") => session.set_tilize(tt_kernels::session::Tilize::Card),
-            Ok(v) => {
-                return Err(TtError::Device(format!(
-                    "TT_TILIZE={v}: expected host or card"
-                )))
-            }
-        }
-        refuse_retired_settings(|variable| std::env::var(variable).ok())?;
+        configure_session(&mut session)?;
         // `TT_PROFILE=<path>`: a device-side profile of everything this
         // attachment runs, written as Chrome trace JSON when it detaches
         // (`tt_kernels::profile`). `{chip}` in the path becomes the card.

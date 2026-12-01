@@ -271,13 +271,42 @@ Design decisions of 2026-10-14 stand:
 
 The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 
-- **Tensor parallelism lane** (branch `tp-mesh`): [tensor-parallelism.md](tensor-parallelism.md) has the contract, the prediction (the 1.7B 7.66 -> ~6.3 ms a step, bit for bit) and the kill criteria; the boxes below marked T1-T4 are its phases. T1-T3 built 2026-11-29 (E1 queue mode, vectored transfers, `tt_kernels::mesh`) and measured on silicon (an exchange 2.5-3.0 us on the E1s; 38.7 us as the mesh pays it today, being taken apart). TP is a fundamental feature (owner, 2026-11-29), Inkling first; E1 hangs found and fixed 2026-11-29 (E1 shared base firmware's NoC #0; every E1 on NoC #1 since, 40 of 40 clean); next, Z0 of [zero-copy.md](../proposals/zero-copy.md) (the exchange's ~33 us taken apart).
+- **Tensor parallelism lane** (branch `tp-mesh`): [tensor-parallelism.md](tensor-parallelism.md) has the contract, the prediction (the 1.7B 7.66 -> ~6.3 ms a step, bit for bit) and the kill criteria; the boxes below marked T1-T4 are its phases. T1-T3 built 2026-11-29 (E1 queue mode, vectored transfers, `tt_kernels::mesh`) and measured on silicon (an exchange 2.5-3.0 us on the E1s; 38.7 us as the mesh pays it today, being taken apart). TP is a fundamental feature (owner, 2026-11-29), Inkling first; E1 hangs found and fixed 2026-11-29 (E1 shared base firmware's NoC #0; every E1 on NoC #1 since, 40 of 40 clean); Z0 measured (the exchange 3.1 / 7.7 us at 4 / 64 KiB in queue mode). **T4 started 2026-11-29:** steps 1-2 built and ttsim-gated (column views of one-tile-row tensors, products into them, `Mesh::exchange_into` on views: a split product gathered with no join op; `step299`, `step291`), silicon twins pending; next, placement in `burn-tt` (step 3). **v2 part 2 (attention by head) built
+  2026-11-29**, ttsim-gated (`step292`): `q|k|v` dealt by heads, the KV cache placed by heads (half a card),
+  RoPE, `v`'s cast, the cache's writes, decode attention and a prompt chunk's composed attention on each card's
+  heads, a decode layer gathering only the context; silicon (`silicon_tp_decode`) and its ABBA bench pending. **The ABBA at
+  `4a316d0` (part 1): two cards ~31% slower than one** (one card ~7.63 ms, v1 ~11.32, part 1 ~10.00; kill criterion 2
+  fails as they stand); **the step's meter built 2026-11-30** (T4 item 12: the compute alone, `TT_TP_EXCHANGES=none`;
+  every exchange of one replay on the E1 rings, by what made it; each card's per-op profile), ttsim-gated; **its
+  silicon reading (`ff4af98`): the compute did not halve** (split 9.21-9.46 ms, its compute alone 7.95-8.02, one card
+  7.55): a card's half-width products ran as one product a segment on fewer units. **Item 13a built 2026-11-30**
+  (one product per projection a card, ttsim-gated, silicon staged); 13b (narrow `o`/`down` on all units) and 13c
+  (the Megatron layout) written up for the owner. **Item 14 (2026-11-30): the Megatron layout, the base of
+  tensor parallelism (owner's decision):** row-parallel `o`/`down`, 2 cross-card sums a layer (49 exchanges a step
+  against 97), bit for bit a one-card oracle (`TT_ROW_PARALLEL=halves`: two `K` halves added in F32, rounded once;
+  one card's default unchanged). **Silicon at `598b418`: kept and the only layout** (8.14 ms against the columns
+  layout's 8.49, -4.1%, bit for bit its oracle; one card 7.57; the halves as one card's default +13%, not
+  adopted); v1 and the columns layout deleted. **Item 15 (dense partial rows) kept at `9197ea5`: 7.55 ms, two
+  cards equal one card (7.56)**; 13e closed (a streamed chunk already reads 16 KiB pieces). Item 16 (a) (the
+  pack dealt as its product, no barrier in a trace) and (b) (the sum fused into the residual add) kept on silicon:
+  **two cards ~7.19 ms against one card's 7.55 (-4.8%)**, bit for bit the one-card halves oracle; the direct dense
+  read killed. Remaining: the replicated small ops and per-op costs (shared with one card), Inkling 2 Mini (T5).
+  **Merged with main 2026-11-30** (`0356146`): G2.1/G2.2's chains routed on split tensors (alike splits stay split),
+  conformance 0 unexpected, the silicon gates and `step12_mnist` pass; two cards 7.27-7.33 ms against one card's
+  7.61-7.63 in that window (-4.2%), bit for bit the halves oracle.
+  **T5, Inkling 2 Mini on two cards, first form (2026-12-01, `tp-inkling`):** experts dealt by id, each card's routed
+  `down` a `K` half, the rest replicated. BFP8 experts (which do not fit one card with traces) traced on cards 0 and 1:
+  top-1 99.22% against HuggingFace (one card's BFP4: 92.19%), 90.75 ms a step against one card's BFP4 79.70 (+13.9%,
+  predicted 80-95, kill 110); BFP4 on two cards bit for bit its one-card oracle on `TtBackend`. Profiled (2026-12-01): the step is
+  bound by op count (~3,700 ops a card at ~21 us), not bytes; the mover's index window was built and lost its kill check
+  (+1.8 ms, deleted: failed-approaches). Open: op count and per-op cost (G2, shared with one card); `Tt`'s sigmoid fusing
+  by context (below).
 - [ ] **F2: one Ethernet hop** with the E1 movers, 4-16 KiB, no host (T1). The go/no-go for tensor parallelism (kill: a device-driven exchange above 15 us; tt-metal's all-gather ~5 us). F13: the QSFP topology.
 - [ ] **Per-card sessions on every tile, with a spread** (a `Fabric` opens one tile per chip today; T2).
 - [ ] **Fast card-to-card `to_device` over Ethernet** (a host round trip today; T1's queue mode, T3).
 - [ ] **Tensor placement:** one card, replicated, split (T4).
 - [ ] **Per-card submission;** cross-card send/wait entries in trace streams.
-- [ ] **Tensor parallelism** for models past one card (`N`-split products and all-gather; [tensor-parallelism.md](tensor-parallelism.md) T4-T5): the 1.7B's decode first, then Inkling 2 Mini by experts. Qwen3.8-27B is local, out of scope for now.
+- [ ] **Tensor parallelism** for models past one card (`N`-split products and all-gather; [tensor-parallelism.md](tensor-parallelism.md) T4-T5): the 1.7B's decode first, then Inkling 2 Mini by experts. Qwen3.8-27B is local, out of scope for now. The 1.7B's batch-1 decode is built (Megatron, 7.19 ms against one card's 7.55, -4.2 to -4.8% across windows, bit for bit its one-card oracle); what a model past one card still needs is listed in the plan's status ("What a model past one card still needs").
 - [ ] **Data-parallel training,** B14 `DistributedBackend`: a host all-reduce (the oracle), then the Ethernet ring. Plan, contract, predictions and gates: [data-parallel-training.md](data-parallel-training.md).
   - [x] The fixed-order all-reduce (`burn_tt::distributed`, host-staged behind a `Transport` seam; the fold on the cards) and `DistributedBackend for TtBackend` (feature `distributed`, composing with `Fusion<TtBackend>`), 2026-11-29: `burn-tt/tests/distributed.rs`, `step293_dp_all_reduce` (ttsim `bh_x2`/`bh_x4`) pass.
   - [x] `tt-mnist --data-parallel 0,1` (MLP and transformer; traced by default as two traces a card, `--eager`), `tt_mnist::dp` with the burn-flex DP oracle; `step295_dp_traced` (ttsim: traced equals eager bit for bit) passes.
@@ -375,6 +404,11 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
     graph outscoring a fixed pattern where it removes more. Inkling 80.79 -> 78.92 ms (−2.3%, under the 3% line,
     landed by the owner), Qwen −0.7%, the 1.7B unchanged. Killed: the fuser's lead (+9%: it changed burn-fusion's
     search); so the message gates' second halves stay unfused, and the router's division (staged) is not a link.
+  - [ ] `Tt`'s bits depend on the ops around a sigmoid (found by T5, `docs/plans/tensor-parallelism.md`,
+    probes `1796081890` / `1796082099`): burn-fusion hands `Tt` Burn's composed `sigmoid`, run as the native one only
+    where the chain fuser sees the whole composition in one block, and the two differ in bits (`step194`). The same model
+    on `Tt` then differs with what runs around it (Inkling's halves oracle: 6 of 19 rows, up to 8.7e-4). Fix: the
+    composition always replaced (or the native sigmoid reached without it), gated by a stream where it straddles blocks.
 
 ## Models: what is left beyond W5
 

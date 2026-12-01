@@ -748,7 +748,9 @@ fn open_cards(a: &Args, cards: &[u16]) -> (Vec<TtDevice>, Vec<burn_tt::AttachGua
     let devices: Vec<TtDevice> = cards.iter().map(|&c| TtDevice::new(c)).collect();
     let tile = match &a.topology {
         Topology::Single { tile, .. } => *tile,
-        Topology::Cards { .. } => unreachable!("refused by args()"),
+        Topology::Cards { .. } | Topology::TensorParallel { .. } => {
+            unreachable!("refused by args()")
+        }
     };
     if a.ethernet {
         let pair = [devices[0], devices[1]];
@@ -1495,7 +1497,10 @@ fn args() -> Result<Args, String> {
                     .into(),
             );
         }
-        if matches!(a.topology, Topology::Cards { .. }) {
+        if matches!(
+            a.topology,
+            Topology::Cards { .. } | Topology::TensorParallel { .. }
+        ) {
             return Err("--data-parallel names its cards: no --cards".into());
         }
         // Traced unless `--eager`, as on one card.
@@ -1537,6 +1542,10 @@ fn main() {
             };
             format!("/dev/tenstorrent/{card}, {tiles}, tensors resident in GDDR6")
         }
+        Topology::TensorParallel { cards } => format!(
+            "/dev/tenstorrent/{{{},{}}}, tensor parallel over Ethernet",
+            cards[0], cards[1]
+        ),
         Topology::Cards { cards, .. } => format!(
             "/dev/tenstorrent/{{{}}}, matmuls sharded across the cards over Ethernet",
             cards

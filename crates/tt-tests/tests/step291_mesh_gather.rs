@@ -39,6 +39,10 @@ const TILES: usize = 4;
 type S<'a> = Session<LibTtsim<'a>>;
 
 fn with_mesh(f: impl FnOnce(&mut Mesh<LibTtsim<'_>>)) {
+    with_mesh_on(TILES, f)
+}
+
+fn with_mesh_on(tiles: usize, f: impl FnOnce(&mut Mesh<LibTtsim<'_>>)) {
     if let Err(e) = fork_scope(|| {
         let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
         let sessions: Vec<S<'_>> = sim
@@ -49,7 +53,7 @@ fn with_mesh(f: impl FnOnce(&mut Mesh<LibTtsim<'_>>)) {
                 let mut s = Session::open(
                     dev,
                     tt_firmware_images::ROLES,
-                    TileChoice::Count(TILES),
+                    TileChoice::Count(tiles),
                     |_, _| Ok(None),
                 )
                 .unwrap();
@@ -686,4 +690,109 @@ fn each_card_runs_on_both_cards_in_card_order() {
             assert_eq!(bits(&back), bits(&x[c]), "card {c}");
         }
     });
+}
+
+/// T4 step 2: an `N`-split product gathered into one whole-width tensor a card, each card's
+/// half written into its column view (`Session::matmul_dram_into`) and the exchange sending that
+/// view into the same view on the other card (`Mesh::exchange_into` on views): no join op. Bit
+/// for bit the single card's product and the host's; a ragged split; the performance contract's
+/// operands (BF16 `A`, BFP8 `B`) on the packed-`A` path (one row, `K` 1,024). Silicon twin:
+/// `silicon_tp_gather`.
+#[test]
+fn an_n_split_product_gathered_into_views_needs_no_join() {
+    use tt_kernels::tensor::Elem;
+    use tt_tests::tp::{split_gathered_is_the_whole_product, Split};
+    with_mesh(|mesh| {
+        for sp in [
+            Split {
+                m: 32,
+                k: 256,
+                n: 128,
+                packed: false,
+                out: Elem::F32,
+            },
+            Split {
+                m: 1,
+                k: 1024,
+                n: 256,
+                packed: false,
+                out: Elem::F32,
+            },
+            Split {
+                m: 1,
+                k: 1024,
+                n: 160,
+                packed: true,
+                out: Elem::F32,
+            },
+        ] {
+            split_gathered_is_the_whole_product(mesh, sp);
+        }
+    });
+}
+
+/// T4 step 2, as a decode step has it: a chain of split products, each gathered into views and
+/// read whole as the next product's `A`, in a mesh trace replayed with new inputs: every row the
+/// single card's chain, bit for bit.
+#[test]
+fn a_traced_chain_of_gathers_into_views_replays() {
+    use tt_kernels::tensor::Elem;
+    use tt_tests::tp::{a_traced_chain_of_gathers_replays, Split};
+    with_mesh(|mesh| {
+        for packed in [false, true] {
+            a_traced_chain_of_gathers_replays(
+                mesh,
+                Split {
+                    m: 1,
+                    k: 1024,
+                    n: 1024,
+                    packed,
+                    out: Elem::F32,
+                },
+            );
+        }
+    });
+}
+
+/// The traced chain on more units a card (12: a product's units then leave some out, so the
+/// capture's barrier pruning has barriers to drop), each card in turn running behind the other (a
+/// long product on it before each replay), and in step. Silicon's twin failed at its second replay
+/// (`silicon_tp_gather`, run `1795981347`): the barrier analysis (`tt_kernels::barriers`) read the
+/// exchange op as touching unit 0's L1 alone and pruned the barriers on both sides of it, so the
+/// bell rang before the product's other units had written what it sends, and the next product
+/// read the gathered row before it had come. The mesh's bell and arrival words now order against
+/// every unit.
+///
+/// **Negative control:** with those words analysed as unit-local again
+/// (`barriers::probe_mesh_words_local`) and the exchange's declared tensors not checked against
+/// its moves (`barriers::probe_ignore_declared`), the second replay's gathered rows differ. Either
+/// rule alone keeps the barriers (`barriers`' unit test
+/// `a_mesh_exchange_keeps_the_barriers_on_both_sides`).
+#[test]
+fn a_traced_chain_of_gathers_keeps_its_barriers_with_a_card_behind() {
+    use tt_kernels::tensor::Elem;
+    use tt_tests::tp::{a_traced_chain_of_gathers_replays_lagged, Split};
+    let sp = Split {
+        m: 1,
+        k: 1024,
+        n: 1024,
+        packed: false,
+        out: Elem::F32,
+    };
+    for lag in [None, Some(0), Some(1)] {
+        with_mesh_on(12, |mesh| {
+            a_traced_chain_of_gathers_replays_lagged(mesh, sp, lag);
+        });
+    }
+    let unordered = std::panic::catch_unwind(|| {
+        with_mesh_on(12, |mesh| {
+            tt_kernels::barriers::probe_mesh_words_local(true);
+            tt_kernels::barriers::probe_ignore_declared(true);
+            a_traced_chain_of_gathers_replays_lagged(mesh, sp, None);
+        })
+    });
+    assert!(
+        unordered.is_err(),
+        "the exchange's barriers pruned, and the chain still matched: the gate cannot see it"
+    );
 }

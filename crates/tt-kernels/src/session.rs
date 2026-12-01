@@ -1048,6 +1048,9 @@ pub struct Session<T: Transport> {
     /// While set, queued work takes no barrier: a host DMA transfer, which
     /// the session syncs on at once, so nothing can run past it.
     unbarriered: bool,
+    /// What the last [`Session::matmul_dram_half_dense`] did with its pack: `Some(true)` dealt as
+    /// the product (the jobs that wrote the tiles), `Some(false)` on its own deal.
+    last_dense_dealt: Option<bool>,
     /// What a [`ProbeBackground`] reads, kept for the session's life once made.
     probe_scratch: Option<DramTensor>,
     /// The caller's name for the ops it queues now ([`Session::set_op_label`]),
@@ -3191,6 +3194,7 @@ impl<T: Transport> Session<T> {
             staging: None,
             host_dma: true,
             unbarriered: false,
+            last_dense_dealt: None,
             probe_scratch: None,
             op_label: "",
             staging_at: 0,
@@ -3776,6 +3780,21 @@ impl<T: Transport> Session<T> {
         elem: tensor::Elem,
     ) -> Result<DramTensor, TensorError> {
         DramTensor::alloc_elem(&mut self.dram_state()?.alloc, rows, cols, elem)
+    }
+
+    /// [`Session::empty`] from the allocator's free space, never a capture's pool of slots its
+    /// earlier ops freed (whose readers a replay runs unsynced): a tensor-parallel engine's
+    /// gather reserve, written by the other card's E1 (`burn_tt::tp`). Allocated in a capture,
+    /// it stays allocated past the trace's release until freed.
+    pub fn empty_outside_pool(
+        &mut self,
+        rows: usize,
+        cols: usize,
+        elem: tensor::Elem,
+    ) -> Result<DramTensor, TensorError> {
+        self.dram_state()?
+            .alloc
+            .uploading(|a| DramTensor::alloc_elem(a, rows, cols, elem))
     }
 
     /// Convert resident F32 data to physically packed BF16 using ties-even.
@@ -5238,7 +5257,11 @@ impl<T: Transport> Session<T> {
         let mut first: Option<TensorError> = None;
         for u in 0..self.units.len() {
             if let Err(e) = self.drain_unit(u) {
+                // The others wait behind it, or are reset below all the same: waiting out each
+                // one's deadline in turn reported a withheld mesh gather after 84 s on 120 units
+                // (run `1795983709`).
                 first.get_or_insert(e);
+                break;
             }
         }
         if let Some(e) = first {
@@ -7850,6 +7873,11 @@ impl<T: Transport> Session<T> {
         self.op_label = label;
     }
 
+    /// The label [`Session::set_op_label`] last set (`""` before any).
+    pub fn op_label(&self) -> &'static str {
+        self.op_label
+    }
+
     /// The arrivals a replay of trace `id` adds to the barrier counter: each captured op's
     /// barrier counts the units the op ran on.
     #[doc(hidden)]
@@ -8223,6 +8251,54 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// [`Session::eltwise_blocks_as`] writing into `into` (a view of a tensor the caller holds,
+    /// `DramTensor::cols_view`), of `a`'s block's dims and the result's element type: tensor
+    /// parallelism's element-wise op on each card's columns of a whole-width tensor, which an
+    /// exchange then completes with no join (`docs/plans/tensor-parallelism.md` T4 v2). Any twin
+    /// of `into`'s allocation is dropped.
+    pub fn eltwise_blocks_into(
+        &mut self,
+        op: tensor::Eltwise,
+        a: tensor::BlockOperand<'_>,
+        b: Option<tensor::BlockOperand<'_>>,
+        c: Option<tensor::BlockOperand<'_>>,
+        into: &DramTensor,
+    ) -> Result<(), TensorError> {
+        use tensor::OpPadding;
+        self.drop_twin(into)?;
+        let op = op.in_mode(self.math);
+        let tiles = |x: &tensor::BlockOperand<'_>| x.dims[0].div_ceil(32) * x.dims[1].div_ceil(32);
+        let units = self.spread_for(tiles(&a).max(b.as_ref().map_or(0, tiles)));
+        let overlap = self.overlap();
+        let shapes: Vec<DramTensor> = [Some(a), b, c]
+            .into_iter()
+            .flatten()
+            .map(|x| x.shape_only())
+            .collect();
+        let (kind, _) = tensor::broadcast_of(op, &shapes[0], b.is_some().then(|| &shapes[1]))?;
+        let out = (into.elem == tensor::Elem::BF16).then_some(tensor::Elem::BF16);
+        let alloc = &mut self.dram_state()?.alloc;
+        let work = match crate::tile_op::eltwise_as(op, a, b, c, None, out).and_then(|o| {
+            o.map(|mut o| o.build_into(alloc, units, overlap, Some(into)))
+                .transpose()
+        }) {
+            Ok(Some(work)) => work,
+            other => {
+                other?;
+                return Err(TensorError::Shape(format!(
+                    "element-wise {:#x} on blocks: no SFPU program computes it",
+                    op.kind
+                )));
+            }
+        };
+        self.execute_on(work, units, RESET_BUDGET)?;
+        into.set_pad(match tensor::eltwise_rows(kind, a.dims[0]) {
+            32 => op.produces(&shapes.iter().collect::<Vec<_>>()),
+            _ => tensor::Pad::Undefined,
+        });
+        Ok(())
+    }
+
     /// `x^y` as `powf` (S4, 10.2d): `e^(y ln|x|)` and the special values, one
     /// SFPU op (`POW`, `POW_S`, `POW_I`); within `sfpu::ops::pow_bound`. `y`
     /// the same shape as `x`, a scalar, or an `I32` tensor (`as f32` in the
@@ -8258,6 +8334,101 @@ impl<T: Transport> Session<T> {
         let units = self.units.len();
         let work = tensor::pack_row(&mut self.dram_state()?.alloc, t, units)?;
         self.execute_on(work, units, RESET_BUDGET)
+    }
+
+    /// `t`'s rows (FP32 `[m, n]` of one tile row, `m` at most [`tensor::DENSE_ROWS_MAX`]) written
+    /// into `dense` in the dense form ([`tensor::rows_to_dense_jobs`]): a row-parallel product's
+    /// partial as one exchange moves it (`docs/plans/tensor-parallelism.md` T4 item 15). Data
+    /// movement only, bit for bit; `dense`'s padding claim drops to undefined.
+    pub fn rows_to_dense(&mut self, t: &DramTensor, dense: &DramTensor) -> Result<(), TensorError> {
+        self.drop_twin(dense)?;
+        let units = self.spread_for(t.grid()[1]);
+        let jobs = tensor::rows_to_dense_jobs(t, dense, units)?;
+        let desc = crate::graph::OpDesc::new("rows_to_dense", [t], [dense]);
+        self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
+        dense.set_pad(tensor::Pad::Undefined);
+        Ok(())
+    }
+
+    /// [`Session::rows_to_dense`] dealt as the product that wrote `t` (`writers`: the job of the
+    /// product's `jobs` that wrote each tile, [`tensor::tile_writers`]): each tile packed by the
+    /// same job, so on the same unit, with the same spread. A trace's barrier analysis then finds
+    /// no unit of the pack reading another's writes and drops the barrier between them
+    /// (`crate::barriers`): in a trace, the product writes its rows dense. `None` packs on the
+    /// pack's own deal (bit for bit the same).
+    fn rows_to_dense_dealt(
+        &mut self,
+        t: &DramTensor,
+        dense: &DramTensor,
+        writers: Option<&[usize]>,
+        jobs: usize,
+        spread: usize,
+    ) -> Result<bool, TensorError> {
+        let Some(writers) = writers else {
+            self.rows_to_dense(t, dense)?;
+            return Ok(false);
+        };
+        self.drop_twin(dense)?;
+        let jobs = tensor::rows_to_dense_dealt_jobs(t, dense, writers, jobs)?;
+        let desc = crate::graph::OpDesc::new("rows_to_dense", [t], [dense]);
+        self.submit_jobs_on(jobs, desc, spread, RESET_BUDGET)?;
+        dense.set_pad(tensor::Pad::Undefined);
+        Ok(true)
+    }
+
+    /// What the last [`Session::matmul_dram_half_dense`] did with its pack: `Some(true)` dealt as
+    /// its product (in a trace, no barrier between them), `Some(false)` on its own deal (the
+    /// product's jobs gave some tile no single writer).
+    #[doc(hidden)]
+    pub fn probe_last_dense_dealt(&self) -> Option<bool> {
+        self.last_dense_dealt
+    }
+
+    /// [`Session::matmul_dram_half_into`], its result's rows then written into `dense` in the dense
+    /// form ([`Session::rows_to_dense`]) by the units that wrote them: in a trace, with no barrier
+    /// between (a row-parallel product's partial as one exchange moves it,
+    /// `docs/plans/tensor-parallelism.md` T4 item 15 (a)). `into` keeps the row form.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_dram_half_dense(
+        &mut self,
+        a: &DramTensor,
+        k0: usize,
+        half: &DramTensor,
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+        into: &DramTensor,
+        dense: &DramTensor,
+    ) -> Result<(), TensorError> {
+        // Checked before the product runs: a refusal leaves nothing half done.
+        tensor::rows_to_dense_jobs(into, dense, 1)?;
+        // Passed down this product's own call, never left on the session: a product the session
+        // measures first (a block's candidates, timed in traces of their own) must not take it.
+        self.last_dense_dealt = None;
+        self.matmul_dram_half_with(a, k0, half, route, fidelity, budget, into, Some(dense))?;
+        // A path that built no jobs here packed nothing: packed on its own deal.
+        if self.last_dense_dealt.is_none() {
+            self.rows_to_dense(into, dense)?;
+            self.last_dense_dealt = Some(false);
+        }
+        Ok(())
+    }
+
+    /// A dense form ([`Session::rows_to_dense`]) back into `into`'s rows (the `[m, n]` it was made
+    /// from: [`tensor::rows_from_dense_jobs`]); `into`'s other rows are left as they were, and its
+    /// padding claim drops to undefined.
+    pub fn rows_from_dense(
+        &mut self,
+        dense: &DramTensor,
+        into: &DramTensor,
+    ) -> Result<(), TensorError> {
+        self.drop_twin(into)?;
+        let units = self.spread_for(into.grid()[1]);
+        let jobs = tensor::rows_from_dense_jobs(dense, into, units)?;
+        let desc = crate::graph::OpDesc::new("rows_from_dense", [dense], [into]);
+        self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
+        into.set_pad(tensor::Pad::Undefined);
+        Ok(())
     }
 
     pub fn copy(&mut self, t: &DramTensor) -> Result<DramTensor, TensorError> {
@@ -8761,6 +8932,43 @@ impl<T: Transport> Session<T> {
             tensor::Pad::Undefined
         });
         Ok(out)
+    }
+
+    /// [`Session::copy_blocks`] of blocks that need not cover the output
+    /// ([`tensor::copy_blocks_with`]), into `into` where given (a tensor the caller holds or a
+    /// column view of one; nothing of it is freed on an error), else into a new `dims` tensor
+    /// whose tiles no block names are unwritten. The same moves as [`Session::copy_blocks`]'s,
+    /// so the same bits where they write. Tensor parallelism's copy of the blocks a card holds
+    /// (`docs/plans/tensor-parallelism.md` T4 v2). The result's padding is undefined.
+    pub fn copy_blocks_partial(
+        &mut self,
+        t: &DramTensor,
+        moves: &[tensor::BlockMove],
+        dims: [usize; 2],
+        into: Option<&DramTensor>,
+    ) -> Result<Option<DramTensor>, TensorError> {
+        if let Some(x) = into {
+            self.drop_twin(x)?;
+        }
+        let units = self.spread_for(dims[0].div_ceil(32) * dims[1].div_ceil(32));
+        let work = tensor::copy_blocks_with(
+            &mut self.dram_state()?.alloc,
+            t,
+            moves,
+            dims,
+            units,
+            into,
+            true,
+        )?;
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(match into {
+            Some(x) => {
+                x.set_pad(tensor::Pad::Undefined);
+                None
+            }
+            None => Some(out),
+        })
     }
 
     /// Rows of `sources` gathered into a new tensor ([`tensor::gather_rows`]):
@@ -9304,6 +9512,57 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// [`Session::rope_as`] written into `into` (a column view of a tensor the caller holds,
+    /// `DramTensor::cols_view`), of `x`'s block's dims, its element the result's: tensor
+    /// parallelism's RoPE on each card's heads, into its columns of a whole-width tensor that an
+    /// exchange completes (`docs/plans/tensor-parallelism.md` T4 v2). The same jobs as
+    /// [`Session::rope_as`]'s, so the same bits; any twin of `into`'s allocation is dropped, and
+    /// nothing of `into` is freed on an error.
+    pub fn rope_into(
+        &mut self,
+        x: tensor::BlockOperand<'_>,
+        cos: tensor::BlockOperand<'_>,
+        sin: tensor::BlockOperand<'_>,
+        head: usize,
+        into: &DramTensor,
+    ) -> Result<(), TensorError> {
+        self.drop_twin(into)?;
+        let tiles = x.dims[0].div_ceil(32) * x.dims[1].div_ceil(32);
+        let units = self.spread_for(tiles);
+        let work = tensor::rope_blocks_into(
+            &mut self.dram_state()?.alloc,
+            x,
+            cos,
+            sin,
+            head,
+            units,
+            into.elem,
+            Some(into),
+        )?;
+        // The work's `out` is an alias of `into`: freeing it on an error frees nothing.
+        self.execute_on(work, units, RESET_BUDGET)?;
+        into.set_pad(tensor::Pad::Undefined);
+        Ok(())
+    }
+
+    /// [`Session::cast_block`] written into `into` (a column view of a tensor the caller holds),
+    /// of the block's dims, its element `into`'s: tensor parallelism's cast of each card's
+    /// columns (a value head's, to a BF16 cache's type) into its columns of a whole-width tensor.
+    /// The same jobs, so the same bits; nothing of `into` is freed on an error.
+    pub fn cast_block_into(
+        &mut self,
+        block: tensor::BlockOperand<'_>,
+        into: &DramTensor,
+    ) -> Result<(), TensorError> {
+        self.drop_twin(into)?;
+        let units = self.spread_for(block.dims[0].div_ceil(32) * block.dims[1].div_ceil(32));
+        let overlap = self.overlap();
+        let mut op = crate::tile_op::cast(block, into.elem)?;
+        let work = op.build_into(&mut self.dram_state()?.alloc, units, overlap, Some(into))?;
+        self.execute_on(work, units, RESET_BUDGET)?;
+        Ok(())
+    }
+
     /// The index of the `[1, cols]` F32 row `a`'s largest element as a `[1, 1]` I32, or of each of
     /// `[rows, cols]`'s (`rows` up to 32, a batched decode step's logits) as `[rows, 1]`
     /// (`crate::sfpu::select`): the first maximum, any NaN above every number (the first NaN),
@@ -9313,22 +9572,95 @@ impl<T: Transport> Session<T> {
     /// wider than 65,536 columns), they fold in levels first ([`tensor::argmax_fold`]), one op a
     /// level, so a wide vocabulary's row is never cut into parts.
     pub fn argmax_row(&mut self, a: &DramTensor) -> Result<DramTensor, TensorError> {
+        let partials = self.argmax_levels(a, 0)?;
+        self.argmax_choose(partials)
+    }
+
+    /// One part of a row's argmax split over cards (tensor parallelism's greedy pick on
+    /// vocabulary halves, `docs/plans/tensor-parallelism.md` T4 item 11): `a` (F32 `[rows <= 32,
+    /// cols]`, a column view of this card's columns) read as columns `first..first + cols` of the
+    /// row, its best key and that key's index (the row's own column) written as one partial of
+    /// [`crate::sfpu::select`] to tile `at` of `into` (an F32 tensor of `a`'s rows the caller
+    /// holds). [`Session::argmax_of_partials`] over every part's partial, side by side, is the
+    /// whole row's [`Session::argmax_row`] bit for bit: the order is total (the key, then the
+    /// smaller index), so the levels it is chosen in do not matter. The same jobs as
+    /// `argmax_row`'s up to the last; any twin of `into`'s allocation is dropped, and nothing of
+    /// `into` is freed on an error.
+    pub fn argmax_partial_into(
+        &mut self,
+        a: &DramTensor,
+        first: usize,
+        into: &DramTensor,
+        at: usize,
+    ) -> Result<(), TensorError> {
+        self.drop_twin(into)?;
+        let partials = self.argmax_levels(a, first)?;
+        // Submitted, not executed: nothing of `into` is freed on an error.
+        let done = tensor::argmax_partial_into(&partials, into, at)
+            .and_then(|w| self.submit_jobs_on(w.jobs, w.desc, 1, RESET_BUDGET));
+        self.free(partials)?;
+        done?;
+        into.set_pad(tensor::Pad::Undefined);
+        Ok(())
+    }
+
+    /// The index of each row's best among `partials` (`[rows, 32 n]` F32, `n` partials of
+    /// [`crate::sfpu::select`] side by side: [`Session::argmax_partial_into`]'s), as
+    /// [`Session::argmax_row`] chooses among its own: an I32 `[rows, 1]`. `partials` is read,
+    /// not freed.
+    pub fn argmax_of_partials(&mut self, partials: &DramTensor) -> Result<DramTensor, TensorError> {
+        partials.expect("an argmax's partials", tensor::Elem::F32)?;
+        if partials.cols % 32 != 0 {
+            return Err(TensorError::Shape(format!(
+                "an argmax's partials [{}, {}]: whole tiles, one a partial",
+                partials.rows, partials.cols
+            )));
+        }
+        let mut level = None;
+        while level.as_ref().unwrap_or(partials).grid()[1] > tensor::ARGMAX_FAN_IN {
+            let next = self.argmax_fold(level.as_ref().unwrap_or(partials));
+            if let Some(l) = level.take() {
+                self.free(l)?;
+            }
+            level = Some(next?);
+        }
+        let chosen = self
+            .dram_state()
+            .and_then(|d| tensor::argmax_choose(&mut d.alloc, level.as_ref().unwrap_or(partials)))
+            .and_then(|work| self.execute_on(work, 1, RESET_BUDGET));
+        if let Some(l) = level {
+            self.free(l)?;
+        }
+        let out = chosen?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
+    /// One level of a row's argmax past its partials ([`tensor::argmax_fold`]).
+    fn argmax_fold(&mut self, partials: &DramTensor) -> Result<DramTensor, TensorError> {
+        let work = tensor::argmax_fold(&mut self.dram_state()?.alloc, partials)?;
+        let jobs = work.jobs.len();
+        let units = self.spread_for(jobs).clamp(1, ARGMAX_UNITS.min(jobs));
+        self.execute_on(work, units, RESET_BUDGET)
+    }
+
+    /// `a`'s partials (indices counted from `first`), folded in levels to at most
+    /// [`tensor::ARGMAX_FAN_IN`].
+    fn argmax_levels(&mut self, a: &DramTensor, first: usize) -> Result<DramTensor, TensorError> {
         let ct = a.grid()[1];
         let units = self.spread_for(ct).clamp(1, ARGMAX_UNITS);
-        let work = tensor::argmax_partials(&mut self.dram_state()?.alloc, a, units)?;
+        let work = tensor::argmax_partials_from(&mut self.dram_state()?.alloc, a, units, first)?;
         let mut partials = self.execute_on(work, units, RESET_BUDGET)?;
         while partials.grid()[1] > tensor::ARGMAX_FAN_IN {
-            let work = self
-                .dram_state()
-                .and_then(|d| tensor::argmax_fold(&mut d.alloc, &partials));
-            let next = work.and_then(|work| {
-                let jobs = work.jobs.len();
-                let units = self.spread_for(jobs).clamp(1, ARGMAX_UNITS.min(jobs));
-                self.execute_on(work, units, RESET_BUDGET)
-            });
+            let next = self.argmax_fold(&partials);
             self.free(partials)?;
             partials = next?;
         }
+        Ok(partials)
+    }
+
+    /// The choice among `partials` (at most [`tensor::ARGMAX_FAN_IN`]), which it frees.
+    fn argmax_choose(&mut self, partials: DramTensor) -> Result<DramTensor, TensorError> {
         let chosen = self
             .dram_state()
             .and_then(|d| tensor::argmax_choose(&mut d.alloc, &partials))
@@ -9533,6 +9865,359 @@ impl<T: Transport> Session<T> {
         budget: u64,
         out_elem: tensor::Elem,
     ) -> Result<DramTensor, TensorError> {
+        self.matmul_dram_inner(
+            a,
+            a_transposed,
+            b,
+            b_transposed,
+            route,
+            fidelity,
+            budget,
+            out_elem,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// [`Session::matmul_dram_as`] with the result written into `into`, a tensor the caller
+    /// holds or a column view of one ([`DramTensor::cols_view`]), of the result's shape, its
+    /// element the result's (F32 or BF16): a product split along `N` over cards writes its
+    /// columns into its view of the whole-width tensor, which an exchange then completes
+    /// (`docs/plans/tensor-parallelism.md` T4). The same jobs as a product into a new tensor,
+    /// so the same bits; no packed twin of the result is made (a twin names a whole tensor), and
+    /// any twin of `into`'s allocation is dropped. `into`'s padding claim is the product's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_dram_into(
+        &mut self,
+        a: &DramTensor,
+        a_transposed: bool,
+        b: &DramTensor,
+        b_transposed: bool,
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+        into: &DramTensor,
+    ) -> Result<(), TensorError> {
+        self.matmul_dram_into_with(
+            a,
+            a_transposed,
+            b,
+            b_transposed,
+            route,
+            fidelity,
+            budget,
+            into,
+            None,
+        )
+    }
+
+    /// [`Session::matmul_dram_into`], the result's rows packed into `dense` (if given) by the jobs
+    /// that wrote them.
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_dram_into_with(
+        &mut self,
+        a: &DramTensor,
+        a_transposed: bool,
+        b: &DramTensor,
+        b_transposed: bool,
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+        into: &DramTensor,
+        dense: Option<&DramTensor>,
+    ) -> Result<(), TensorError> {
+        self.drop_twin(into)?;
+        let out = self.matmul_dram_inner(
+            a,
+            a_transposed,
+            b,
+            b_transposed,
+            route,
+            fidelity,
+            budget,
+            into.elem,
+            Some(into),
+            None,
+            dense,
+        )?;
+        into.set_pad(out.pad());
+        Ok(())
+    }
+
+    /// [`Session::matmul_dram_into`] of a product of at most 32 rows whose columns go to several
+    /// runs of `into`'s columns: `runs` are `(first column, columns)` of `into`, in the product's
+    /// column order, their widths summing to its `N`. **One product, however many runs**: the
+    /// jobs of the product into a tensor of its own shape, each output tile written to its run's
+    /// place ([`tensor::scatter_one_row_into_runs`]), so the same jobs, units and bits as that
+    /// product (each output column's `K` sum is its own whichever columns share a product). A
+    /// card of a tensor-parallel split holds a fused weight's shares (`[q_c | k_c | v_c]`) as one
+    /// weight and writes them where they lie in the whole-width result
+    /// (`docs/plans/tensor-parallelism.md` T4 item 13a).
+    ///
+    /// `into` is one tile row and interleaved; each run starts a tile column and is whole tile
+    /// columns, but one ending at `into`'s last column; the runs are disjoint. Anything else is
+    /// refused by name. `into`'s padding claim drops to [`tensor::Pad::Undefined`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_dram_into_runs(
+        &mut self,
+        a: &DramTensor,
+        a_transposed: bool,
+        b: &DramTensor,
+        b_transposed: bool,
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+        into: &DramTensor,
+        runs: &[(usize, usize)],
+    ) -> Result<(), TensorError> {
+        let n = if b_transposed { b.rows } else { b.cols };
+        let refuse = |why: String| {
+            Err(TensorError::Shape(format!(
+                "a product into runs {runs:?} of a [{}, {}] tensor: {why}",
+                into.rows, into.cols
+            )))
+        };
+        if runs.iter().map(|r| r.1).sum::<usize>() != n {
+            return refuse(format!("the runs are not the product's {n} columns"));
+        }
+        let mut tiles = vec![false; into.grid()[1]];
+        for &(first, cols) in runs {
+            let end = first + cols;
+            if first % 32 != 0
+                || cols == 0
+                || end > into.cols
+                || (end % 32 != 0 && end != into.cols)
+            {
+                return refuse(format!(
+                    "columns {first}..{end} are not whole tile columns of it"
+                ));
+            }
+            for t in &mut tiles[first / 32..end.div_ceil(32)] {
+                if std::mem::replace(t, true) {
+                    return refuse("two runs share a tile column".into());
+                }
+            }
+        }
+        if let [(first, cols)] = *runs {
+            let view = into.cols_view(first, cols)?;
+            return self.matmul_dram_into(
+                a,
+                a_transposed,
+                b,
+                b_transposed,
+                route,
+                fidelity,
+                budget,
+                &view,
+            );
+        }
+        // The jobs are built to write a stand-in of the product's shape over `into`'s slots (one
+        // allocation, so the graph and the capture see `into` written), then sent to the runs.
+        let lo = runs.iter().map(|r| r.0).min().unwrap_or(0);
+        let stand_in = into.run_view(lo, into.rows, n)?;
+        let tile_runs: Vec<(usize, usize)> = runs
+            .iter()
+            .map(|&(first, cols)| (first / 32, cols.div_ceil(32)))
+            .collect();
+        self.drop_twin(into)?;
+        self.matmul_dram_inner(
+            a,
+            a_transposed,
+            b,
+            b_transposed,
+            route,
+            fidelity,
+            budget,
+            into.elem,
+            Some(&stand_in),
+            Some((into, &tile_runs)),
+            None,
+        )?;
+        into.set_pad(tensor::Pad::Undefined);
+        Ok(())
+    }
+
+    /// One `K` half of a row-parallel product (`docs/plans/tensor-parallelism.md` T4 item 14, the
+    /// Megatron layout's `o` and `down`): `A`'s columns `k0..k0 + half.rows` times `half` (`B`'s
+    /// rows from `k0`, a tensor of its own: a card's part, or one card's oracle half) into `into`,
+    /// F32, of `[A's rows, half.cols]`: the half's partial, its `K` chain from zero in the product's
+    /// own order. `A` is at most 32 rows (one tile row, read through a column view, its padding
+    /// claim kept) and interleaved; `k0` starts a tile column; neither operand is transposed.
+    /// Anything else is refused by name. A packed operand's values are exact in either `Src`
+    /// type: its edge picks the route, as every product's does.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_dram_half_into(
+        &mut self,
+        a: &DramTensor,
+        k0: usize,
+        half: &DramTensor,
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+        into: &DramTensor,
+    ) -> Result<(), TensorError> {
+        self.matmul_dram_half_with(a, k0, half, route, fidelity, budget, into, None)
+    }
+
+    /// [`Session::matmul_dram_half_into`], its result's rows packed into `dense` (if given) by the
+    /// jobs that wrote them ([`Session::matmul_dram_half_dense`]).
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_dram_half_with(
+        &mut self,
+        a: &DramTensor,
+        k0: usize,
+        half: &DramTensor,
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+        into: &DramTensor,
+        dense: Option<&DramTensor>,
+    ) -> Result<(), TensorError> {
+        let refuse = |why: String| {
+            Err(TensorError::Shape(format!(
+                "a row-parallel product's `K` half ([{}, {}] from column {k0} times [{}, {}]): {why}",
+                a.rows, a.cols, half.rows, half.cols
+            )))
+        };
+        if into.elem != tensor::Elem::F32 {
+            return refuse(format!(
+                "its partial is F32 (the halves are added in F32 and rounded once), not {:?}",
+                into.elem
+            ));
+        }
+        if k0 % 32 != 0 {
+            return refuse("a `K` split not on a tile boundary".into());
+        }
+        if k0 + half.rows > a.cols {
+            return refuse("past `A`'s columns".into());
+        }
+        if !(1..=32).contains(&a.rows) {
+            return refuse("`A` of more than 32 rows (a decode row or a chunk's)".into());
+        }
+        // Read, not written: the parent's claim stays as it was.
+        let claim = a.pad();
+        let view = a.cols_view(k0, half.rows);
+        a.set_pad(claim);
+        let route = match (a.elem, half.elem) {
+            (tensor::Elem::Packed(_), _) | (_, tensor::Elem::Packed(_)) => SrcRoute::Tf32FromFp32,
+            _ => route,
+        };
+        self.matmul_dram_into_with(
+            &view?, false, half, false, route, fidelity, budget, into, dense,
+        )
+    }
+
+    /// The two halves of a row-parallel product added (T4 item 14): `partials`' columns
+    /// `at[0]..at[0] + n` plus its columns `at[1]..at[1] + n`, in that order (card 0's half first),
+    /// in F32 on the SFPU (an add correctly rounded), the sum rounded once at the pack to `out`
+    /// (F32, or BF16 for a consumer that reads BF16). A new tensor `[partials' rows, n]`; each
+    /// block starts a tile column and its whole tiles lie in `partials`.
+    pub fn halves_sum_as(
+        &mut self,
+        partials: &DramTensor,
+        at: [usize; 2],
+        n: usize,
+        out: tensor::Elem,
+    ) -> Result<DramTensor, TensorError> {
+        if partials.elem != tensor::Elem::F32
+            || !matches!(out, tensor::Elem::F32 | tensor::Elem::BF16)
+        {
+            return Err(TensorError::Shape(format!(
+                "a row-parallel product's halves' sum: F32 partials into F32 or BF16, not {:?} into \
+                 {out:?}",
+                partials.elem
+            )));
+        }
+        // Whole tiles of each block (a ragged `n`'s padding columns added too), the sum then named
+        // by its `n` columns: the same tiles, its padding claim undefined.
+        let w = n.div_ceil(32) * 32;
+        if at.iter().any(|&c| c % 32 != 0 || c + w > partials.cols) {
+            return Err(TensorError::Shape(format!(
+                "a row-parallel product's halves' sum: blocks of {n} columns at {at:?} of a [{}, \
+                 {}] partials tensor (each whole tiles, inside it)",
+                partials.rows, partials.cols
+            )));
+        }
+        let block = |c: usize| tensor::BlockOperand {
+            tensor: partials,
+            at: [0, at[c]],
+            dims: [partials.rows, w],
+        };
+        let add = tensor::Eltwise {
+            kind: crate::kind::ADD,
+            scalar: 0.0,
+            scalar2: 0.0,
+        };
+        let out = (out == tensor::Elem::BF16).then_some(tensor::Elem::BF16);
+        let mut sum = self.eltwise_blocks_as(add, block(0), Some(block(1)), None, out)?;
+        if w != n {
+            sum.cols = n;
+            sum.set_pad(tensor::Pad::Undefined);
+        }
+        Ok(sum)
+    }
+
+    /// One card's row-parallel product (T4 item 14): the two-card Megatron layout's arithmetic on
+    /// one card (its oracle, `TT_ROW_PARALLEL=halves`). `A` (at most 32 rows) times `B` held as
+    /// two `K` row blocks `halves` (`B`'s rows `0..h` and `h..K`, `h` = `halves[0].rows` a whole
+    /// number of tiles): each half's partial F32 from zero into its block of one partials tensor
+    /// (`[m, 2 np]`, half 0 at column 0 and half 1 at `np`, `n` rounded up to a tile column, as a
+    /// tensor-parallel card's destination lies), then the halves added, half 0 first, and rounded
+    /// once at the pack to `out` ([`Session::halves_sum_as`]). Anything else is refused by name.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_dram_halves_as(
+        &mut self,
+        a: &DramTensor,
+        halves: [&DramTensor; 2],
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+        out: tensor::Elem,
+    ) -> Result<DramTensor, TensorError> {
+        let (m, n, h) = (a.rows, halves[0].cols, halves[0].rows);
+        if halves[1].cols != n || h + halves[1].rows != a.cols || h % 32 != 0 {
+            return Err(TensorError::Shape(format!(
+                "a row-parallel product of [{m}, {}] by halves [{h}, {n}] and [{}, {}]: the halves \
+                 are `A`'s columns split on a tile boundary, of one width",
+                a.cols, halves[1].rows, halves[1].cols
+            )));
+        }
+        if !(1..=32).contains(&m) {
+            return Err(TensorError::Shape(format!(
+                "a row-parallel product of {m} rows (at most 32: a decode row or a chunk's)"
+            )));
+        }
+        let np = n.div_ceil(32) * 32;
+        let partials = self.empty(m, 2 * np, tensor::Elem::F32)?;
+        let made = (|| {
+            for (c, half) in halves.into_iter().enumerate() {
+                let into = partials.run_view(c * np, m, n)?;
+                self.matmul_dram_half_into(a, c * h, half, route, fidelity, budget, &into)?;
+            }
+            self.halves_sum_as(&partials, [0, np], n, out)
+        })();
+        self.free(partials)?;
+        made
+    }
+
+    /// `runs`: where the product's tile columns go instead of `into`'s, a stand-in of its shape
+    /// ([`Session::matmul_dram_into_runs`]): the whole tensor and its `(first, tiles)` runs.
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_dram_inner(
+        &mut self,
+        a: &DramTensor,
+        a_transposed: bool,
+        b: &DramTensor,
+        b_transposed: bool,
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+        out_elem: tensor::Elem,
+        into: Option<&DramTensor>,
+        runs: Option<(&DramTensor, &[(usize, usize)])>,
+        dense: Option<&DramTensor>,
+    ) -> Result<DramTensor, TensorError> {
         use tensor::OpPadding;
         use tt_isa::format::TileFormat;
         let out = match out_elem {
@@ -9590,7 +10275,7 @@ impl<T: Transport> Session<T> {
         // transpose and physically packed BF16 remain raw-copy operations.
         if b_transposed && [b.rows, b.cols] == [16, 16] && route == SrcRoute::Tf32FromFp32 {
             let prepared = self.transpose_src_block(b, route)?;
-            let result = self.matmul_dram_as(
+            let result = self.matmul_dram_inner(
                 a,
                 a_transposed,
                 &prepared,
@@ -9599,6 +10284,9 @@ impl<T: Transport> Session<T> {
                 fidelity,
                 budget,
                 out_elem,
+                into,
+                runs,
+                dense,
             );
             let _ = self.free(prepared);
             return result;
@@ -9838,7 +10526,7 @@ impl<T: Transport> Session<T> {
         // A one-row output over a long `n` also writes its row packed, as an element-wise op's
         // does ([`Session::set_packed_twins`]): the norm after a residual sum reads it.
         let n = if b_transposed { b.rows } else { b.cols };
-        let out_twin = if m == 1 && n % 32 == 0 {
+        let out_twin = if m == 1 && n % 32 == 0 && into.is_none() {
             self.new_twin(1, n, crate::tile_op::matmul::result_elem(out))?
         } else {
             None
@@ -9851,7 +10539,7 @@ impl<T: Transport> Session<T> {
         let out = self
             .dram_state()
             .and_then(|d| {
-                tensor::matmul_dram_prefetching(
+                tensor::matmul_dram_prefetching_into(
                     &mut d.alloc,
                     ca.as_ref().unwrap_or(a),
                     a_transposed,
@@ -9880,10 +10568,14 @@ impl<T: Transport> Session<T> {
                     &busy,
                     &tiles,
                     deal.as_deref(),
+                    into,
                 )
             })
             .and_then(|(mut work, dealt)| {
                 self.stage(HostStage::Build, built);
+                if let Some((whole, runs)) = runs {
+                    tensor::scatter_one_row_into_runs(&mut work.jobs, &work.out, whole, runs)?;
+                }
                 if let Some(twin) = &out_twin {
                     twinned = tensor::twin_one_row_scatters(&mut work.jobs, &work.out, twin);
                     if twinned {
@@ -9895,10 +10587,23 @@ impl<T: Transport> Session<T> {
                     None => Vec::new(),
                 };
                 self.busy_anchor = busy_anchor;
-                let r = self.execute_on(work, dealt.unwrap_or(units), budget);
+                // A dense form of the result asked for ([`Session::matmul_dram_half_dense`]):
+                // each tile's rows packed by the job that wrote the tile, so on its unit.
+                let dense = dense.map(|d| {
+                    let target = into.cloned().unwrap_or_else(|| work.out.alias());
+                    let writers = tensor::tile_writers(&work.jobs, &target);
+                    (d.alias(), target, writers, work.jobs.len())
+                });
+                let spread = dealt.unwrap_or(units);
+                let r = self.execute_on(work, spread, budget);
                 self.prefetch_anchor = Vec::new();
                 self.busy_anchor = None;
                 self.busy_moves.clear();
+                if let (Ok(_), Some((d, target, writers, jobs))) = (&r, dense) {
+                    let dealt =
+                        self.rows_to_dense_dealt(&target, &d, writers.as_deref(), jobs, spread)?;
+                    self.last_dense_dealt = Some(dealt);
+                }
                 r
             });
         // This product is the next one's anchor: a unit idle after it can prefetch for that one.
@@ -10187,6 +10892,59 @@ impl<T: Transport> Session<T> {
         let out = out?;
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
+    }
+
+    /// [`Session::attention_rows`] written into `into` (a tensor the caller holds, of
+    /// `place.out`'s dims, F32): only the items' output rows are written, the rest left as it is
+    /// (`attention::attention_rows_into`). Tensor parallelism runs each card's key/value heads,
+    /// over its part of a cache placed by heads, into its columns of one whole-width context,
+    /// which an exchange completes (`docs/plans/tensor-parallelism.md` T4 v2). The same jobs as
+    /// [`Session::attention_rows`]'s for these items, so the same bits; no twin is made, any
+    /// twin of `into`'s allocation is dropped, and nothing of `into` is freed on an error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_rows_into(
+        &mut self,
+        q: &DramTensor,
+        k: &DramTensor,
+        v: &DramTensor,
+        mask: &DramTensor,
+        items: &[crate::attention::Item],
+        place: crate::attention::Placement,
+        dims: [usize; 4],
+        scale: f32,
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+        into: &DramTensor,
+    ) -> Result<(), TensorError> {
+        self.drop_twin(into)?;
+        let [_, d, l, dv] = dims;
+        let work = items.len() * (d / 32 + dv / 32) * l.div_ceil(32);
+        let heads = items.len() * crate::attention::probe_runs(l);
+        let units = self.spread_for(work).min(heads).max(1);
+        let unpack_b = self.unpack_transposed_b;
+        let work = crate::attention::attention_rows_into(
+            &mut self.dram_state()?.alloc,
+            q,
+            k,
+            v,
+            mask,
+            items,
+            place,
+            dims,
+            scale,
+            route,
+            fidelity,
+            unpack_b,
+            None,
+            units,
+            None,
+            Some(into),
+        )?;
+        let units = crate::attention::job_units(units, work.jobs.len());
+        self.execute_on(work, units, budget)?;
+        into.set_pad(tensor::Pad::Undefined);
+        Ok(())
     }
 
     /// [`Session::matmul_dram_batched`] with the left operand, the output, or
@@ -10763,9 +11521,12 @@ impl<T: Transport> Session<T> {
 
     /// `t` is about to be written in place: its twin no longer holds its row, and a capture
     /// reads it ahead of no product ([`trace::Capture::written`]).
-    fn drop_twin(&mut self, t: &DramTensor) -> Result<(), TensorError> {
+    pub(crate) fn drop_twin(&mut self, t: &DramTensor) -> Result<(), TensorError> {
         self.note_written(t);
-        if let Some(i) = self.twins.iter().position(|(p, _)| *p == t.placement) {
+        // A write through a view ([`DramTensor::cols_view`]) changes its parent's row too.
+        while let Some(i) = self.twins.iter().position(|(p, _)| {
+            *p == t.placement || (p.same_allocation(&t.placement) && p.same_serial(&t.placement))
+        }) {
             let (_, twin) = self.twins.swap_remove(i);
             self.free(twin)?;
         }

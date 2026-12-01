@@ -248,6 +248,87 @@ fn an_e1_ping_pong_needs_no_host_after_the_first_ring() {
     });
 }
 
+/// The small-request meter's chain (`silicon_bench_eth_hop::ping_pong_pieces`): a ping-pong
+/// whose transfers are 32-byte pieces 1 KiB apart (one vectored entry each way, signalled
+/// `PartnerReady`) runs `N` round trips with no host write after the first ring, every piece
+/// back where it started and every gap between the pieces untouched.
+#[test]
+fn a_ping_pong_of_strided_pieces_round_trips() {
+    use tt_kernels::link::{Entry, Piece};
+    in_two_chips(|a, wa, b, wb| {
+        const N: u32 = 4;
+        const PIECES: u32 = 64;
+        const LEN: u32 = 32;
+        const STRIDE: u32 = 1024;
+        let span = (PIECES * STRIDE) as usize;
+        let (ta, tb) = (tensix(3, 4), tensix(6, 7));
+        let data = pattern(span, 0x5A);
+        a.write_fenced(wa, ta, 0x8_0000, &data).unwrap();
+        a.write_fenced(wa, ta, 0x10_0000, &vec![0xEE; span])
+            .unwrap();
+        b.write_fenced(wb, tb, 0x10_0000, &vec![0xEE; span])
+            .unwrap();
+        let entry = |src: (NocCoord<Noc0>, u32), dst: (NocCoord<Noc0>, u32)| Entry::Pieces {
+            pieces: (0..PIECES)
+                .map(|i| Piece {
+                    src: Source::Tensix(src.0, src.1 + i * STRIDE),
+                    dst: Dest::Tensix(dst.0, dst.1 + i * STRIDE),
+                    len: LEN,
+                })
+                .collect(),
+            signal: Signal::PartnerReady,
+        };
+        let mut m = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
+        m.load_entries(
+            b,
+            wb,
+            Dir::BToA,
+            Doorbell::Ready,
+            &[entry((tb, 0x10_0000), (ta, 0x10_0000))],
+            N,
+        )
+        .unwrap();
+        m.load_entries(
+            a,
+            wa,
+            Dir::AToB,
+            Doorbell::Ready,
+            &[entry((ta, 0x8_0000), (tb, 0x10_0000))],
+            N,
+        )
+        .unwrap();
+        m.ring(a, wa, Dir::AToB, 1).unwrap();
+        let ready = m
+            .wait_word(
+                a,
+                wa,
+                link(0).a,
+                link(0).a.coord(),
+                mover::queue::READY,
+                N + 1,
+            )
+            .unwrap();
+        a.tick(300_000);
+        assert_eq!(ready, N + 1);
+        assert_eq!(m.queue_issued(b, wb, Dir::BToA).unwrap(), N);
+        let got = read(a, wa, ta, 0x10_0000, span);
+        for i in 0..PIECES as usize {
+            let at = i * STRIDE as usize;
+            assert_eq!(
+                got[at..at + LEN as usize],
+                data[at..at + LEN as usize],
+                "piece {i}"
+            );
+            assert!(
+                got[at + LEN as usize..at + STRIDE as usize]
+                    .iter()
+                    .all(|&v| v == 0xEE),
+                "the gap after piece {i} written"
+            );
+        }
+    });
+}
+
 /// The same chain over both links, each E1 only sending or only receiving:
 /// card 0's arrivals ring the other link's E1 on card 1 (`Signal::Ethernet`,
 /// NoC #0 only: ttsim runs no base firmware, so NoC #0 is allowed here).
@@ -646,6 +727,75 @@ fn a_vectored_entry_gathers_pieces_into_one_send_and_scatters_them() {
                 Err(LinkError::Invalid(_))
             ));
         }
+    });
+}
+
+/// A list's entries and pieces share one region (`queue::fits`): one entry of
+/// 1,600 pieces, more than the old piece table's 1,024, moves every piece;
+/// a list whose pieces would run past the region is refused before it loads
+/// (a mesh trace's exchanges, `docs/plans/tensor-parallelism.md` T4).
+#[test]
+fn a_list_of_many_pieces_runs_and_one_past_the_region_is_refused() {
+    use tt_isa::eth::mover::queue;
+    use tt_kernels::link::{Entry, Piece};
+    in_two_chips(|a, wa, b, wb| {
+        let sink = tensix(2, 3);
+        let (ga, gb) = (a.dram_grid(wa).unwrap(), b.dram_grid(wb).unwrap());
+        const N: u64 = 1600;
+        assert!(N > 1024 && N <= u64::from(queue::PIECES_MAX));
+        // Piece `i`: 64 bytes at `i * 128` of the source, packed at `i * 64` of the destination.
+        let src = ga.channel(1).unwrap().range(0x20_0000, N * 128).unwrap();
+        let dst = gb.channel(6).unwrap().range(0x40_0000, N * 64).unwrap();
+        let data = pattern((N * 128) as usize, 0x31);
+        a.dram_write(wa, src, &data).unwrap();
+        b.dram_write(wb, dst, &vec![0xEE; (N * 64) as usize])
+            .unwrap();
+        let pieces: Vec<Piece> = (0..N)
+            .map(|i| Piece {
+                src: Source::Dram(src.channel().range(src.offset() + i * 128, 64).unwrap()),
+                dst: Dest::Dram(dst.channel().range(dst.offset() + i * 64, 64).unwrap()),
+                len: 64,
+            })
+            .collect();
+        b.write_fenced(wb, sink, u64::from(CREDIT), &[0; 16])
+            .unwrap();
+        let mut m = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
+        // Two entries of these pieces are past the region: refused, nothing loaded.
+        let two = [
+            Entry::Pieces {
+                pieces: pieces.clone(),
+                signal: Signal::None,
+            },
+            Entry::Pieces {
+                pieces: pieces.clone(),
+                signal: Signal::None,
+            },
+        ];
+        assert!(!queue::fits(2, 2 * N as u32));
+        let refused = m.load_entries(a, wa, Dir::AToB, Doorbell::Ready, &two, 0);
+        assert!(
+            matches!(&refused, Err(LinkError::Invalid(why)) if why.contains("descriptors")),
+            "{refused:?}"
+        );
+        let one = [Entry::Pieces {
+            pieces,
+            signal: Signal::Tensix(sink, CREDIT),
+        }];
+        m.load_entries(a, wa, Dir::AToB, Doorbell::Ready, &one, 0)
+            .unwrap();
+        m.ring(a, wa, Dir::AToB, 1).unwrap();
+        m.wait_word(b, wb, link(0).b, sink, u64::from(CREDIT), 1)
+            .unwrap();
+        let mut got = vec![0u8; (N * 64) as usize];
+        b.dram_read(wb, dst, &mut got).unwrap();
+        for i in 0..N as usize {
+            assert_eq!(
+                got[i * 64..(i + 1) * 64],
+                data[i * 128..i * 128 + 64],
+                "piece {i}"
+            );
+        }
+        assert_eq!(m.queue_issued(a, wa, Dir::AToB).unwrap(), 1, "one transfer");
     });
 }
 

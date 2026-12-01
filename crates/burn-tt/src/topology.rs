@@ -28,6 +28,13 @@ pub enum Topology {
         compute: (u8, u8),
         relay: (u8, u8),
     },
+    /// Two cabled cards computing as one, every tile of each, joined by both links
+    /// (`crate::tp::TpEngine`, `docs/plans/tensor-parallelism.md` T4): weights the model deals
+    /// over the cards (`crate::tp::place_split`) are split, column-parallel products along `N`,
+    /// row-parallel ones (`o`, `down`: the Megatron layout) along `K` with one cross-card sum,
+    /// everything else replicated: bit for bit one card under `TT_ROW_PARALLEL=halves` (its
+    /// oracle), not one card's default `K` order.
+    TensorParallel { cards: [u16; 2] },
 }
 
 impl Topology {
@@ -64,8 +71,17 @@ impl Topology {
         Some(Self::parse(&v))
     }
 
-    /// See [`Topology::from_env`].
+    /// See [`Topology::from_env`]; `"tp:0,1"` is [`Topology::TensorParallel`].
     pub fn parse(s: &str) -> Result<Self, TtError> {
+        if let Some(rest) = s.trim().strip_prefix("tp:") {
+            let cards: Result<Vec<u16>, _> = rest.split(',').map(|c| c.trim().parse()).collect();
+            return match cards.as_deref() {
+                Ok([a, b]) if a != b => Ok(Topology::TensorParallel { cards: [*a, *b] }),
+                _ => Err(TtError::Device(format!(
+                    "TT_TOPOLOGY={s:?}: tensor parallelism takes two cards, e.g. \"tp:0,1\""
+                ))),
+            };
+        }
         let cards: Result<Vec<u16>, _> = s.split(',').map(|c| c.trim().parse()).collect();
         match cards {
             Ok(c) if !c.is_empty() => Ok(Self::cards(&c)),
@@ -88,6 +104,10 @@ impl Topology {
             Topology::Cards { .. } => Err(TtError::Device(format!(
                 "{tile:?}: several cards compute on one tile each, for now"
             ))),
+            Topology::TensorParallel { .. } if tile == TileChoice::All => Ok(self),
+            Topology::TensorParallel { .. } => Err(TtError::Device(format!(
+                "{tile:?}: a tensor-parallel device computes on every tile of each card"
+            ))),
         }
     }
 
@@ -96,6 +116,7 @@ impl Topology {
         match self {
             Topology::Single { .. } => 1,
             Topology::Cards { cards, .. } => cards.len(),
+            Topology::TensorParallel { .. } => 2,
         }
     }
 
@@ -135,6 +156,12 @@ mod tests {
             matches!(Topology::parse("0, 1").unwrap(), Topology::Cards { ref cards, .. } if cards == &[0, 1])
         );
         assert!(Topology::parse("").is_err());
+        assert_eq!(
+            Topology::parse("tp:0,1").unwrap(),
+            Topology::TensorParallel { cards: [0, 1] }
+        );
+        assert!(Topology::parse("tp:0").is_err());
+        assert!(Topology::parse("tp:1,1").is_err());
         assert!(Topology::parse("zero").is_err());
     }
 
