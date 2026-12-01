@@ -11,6 +11,12 @@
 //! names every tensor it touches, the ones it mutates in place in both its reads and its writes (a
 //! KV cache's update, an in-place rope), and the persistent ones too (a weight, a table, a cache).
 //!
+//! **Each declared tensor carries where it lies** ([`Declared`]): its allocation's GDDR extents,
+//! by channel. The barrier analysis (`crate::barriers`) checks the declaration against what the
+//! op's movers touch: a tensor the op declares but none of its moves reaches is moved by an agent
+//! the analysis cannot see (the mesh's E1s, [`OpDesc::moved_by`]), and the barriers on both sides
+//! of the op are kept.
+//!
 //! **The oracle** is the residency graph (`residency::Graph::from_capture_by_owner`), which finds
 //! the same tensors from the other side: the GDDR addresses each op's lowered words move, a list
 //! read ahead charged to the op it reads for wherever the session moved it. The two
@@ -87,15 +93,59 @@ impl TileDesc {
     }
 }
 
+/// A tensor an op declares ([`OpDesc`]): its identity, and the GDDR its allocation lies in, as
+/// `(channel, base, bytes)` a channel ([`Placement`]'s extents; a view names its allocation's).
+/// A tensor known only by its identity (a unit test's) has none, and nothing checks it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Declared {
+    pub id: TensorId,
+    pub gddr: Vec<(u8, u64, u64)>,
+}
+
+impl Declared {
+    pub(crate) fn of(p: &Placement) -> Declared {
+        Declared {
+            id: TensorId::of(p),
+            gddr: p.extents().collect(),
+        }
+    }
+
+    /// The declaration of `t`, or of the tensor `t` is a view of.
+    pub fn of_tensor(t: &DramTensor) -> Declared {
+        Declared::of(&t.placement)
+    }
+
+    /// A tensor known by its identity alone: nothing checks where it lies.
+    #[cfg(test)]
+    pub(crate) fn id_only(id: TensorId) -> Declared {
+        Declared {
+            id,
+            gddr: Vec::new(),
+        }
+    }
+
+    /// A unit test's tensor `serial`, lying in `gddr`.
+    #[cfg(test)]
+    pub(crate) fn test(serial: u64, gddr: Vec<(u8, u64, u64)>) -> Declared {
+        Declared {
+            id: TensorId(serial),
+            gddr,
+        }
+    }
+}
+
 /// What a captured op is ([`crate::trace::OpRecord::desc`]): its name, every tensor it touches,
 /// and the tile ops it was built from, if any (none for an op not yet built as one). A tensor it
 /// updates in place is in both lists.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpDesc {
     pub name: &'static str,
-    pub reads: Vec<TensorId>,
-    pub writes: Vec<TensorId>,
+    pub reads: Vec<Declared>,
+    pub writes: Vec<Declared>,
     pub tiles: Vec<TileDesc>,
+    /// The agent outside the session's movers that moves its tensors, if any
+    /// ([`OpDesc::moved_by`]): its lists only signal and wait for it.
+    pub agent: Option<&'static str>,
 }
 
 impl OpDesc {
@@ -107,9 +157,10 @@ impl OpDesc {
     ) -> OpDesc {
         OpDesc {
             name,
-            reads: reads.into_iter().map(TensorId::of_tensor).collect(),
-            writes: writes.into_iter().map(TensorId::of_tensor).collect(),
+            reads: reads.into_iter().map(Declared::of_tensor).collect(),
+            writes: writes.into_iter().map(Declared::of_tensor).collect(),
             tiles: Vec::new(),
+            agent: None,
         }
     }
 
@@ -121,21 +172,35 @@ impl OpDesc {
     ) -> OpDesc {
         OpDesc {
             name,
-            reads: reads.into_iter().map(TensorId::of).collect(),
-            writes: writes.into_iter().map(TensorId::of).collect(),
+            reads: reads.into_iter().map(Declared::of).collect(),
+            writes: writes.into_iter().map(Declared::of).collect(),
             tiles: Vec::new(),
+            agent: None,
         }
     }
 
     /// It also reads `t`.
     pub fn reading(mut self, t: &DramTensor) -> OpDesc {
-        self.reads.push(TensorId::of_tensor(t));
+        self.reads.push(Declared::of_tensor(t));
         self
     }
 
     /// It also writes `t`.
     pub fn writing(mut self, t: &DramTensor) -> OpDesc {
-        self.writes.push(TensorId::of_tensor(t));
+        self.writes.push(Declared::of_tensor(t));
+        self
+    }
+
+    /// Whether it reads the tensor `id`.
+    pub fn reads_id(&self, id: TensorId) -> bool {
+        self.reads.iter().any(|d| d.id == id)
+    }
+
+    /// Its tensors are moved by `agent`, outside the session's movers (the mesh's E1s): its own
+    /// lists only signal and wait for it. The residency graph (the L2 graph's oracle) sees none
+    /// of its tensors ([`check_against`]); the barrier analysis keeps the barriers on both sides.
+    pub fn moved_by(mut self, agent: &'static str) -> OpDesc {
+        self.agent = Some(agent);
         self
     }
 
@@ -144,7 +209,7 @@ impl OpDesc {
     pub fn with_tile(mut self, t: TileDesc) -> OpDesc {
         if t.reloads_results() {
             for w in self.writes.clone() {
-                if !self.reads.contains(&w) {
+                if !self.reads_id(w.id) {
                     self.reads.push(w);
                 }
             }
@@ -158,6 +223,7 @@ impl OpDesc {
         self.reads.extend(other.reads);
         self.writes.extend(other.writes);
         self.tiles.extend(other.tiles);
+        self.agent = self.agent.or(other.agent);
         self
     }
 
@@ -169,6 +235,7 @@ impl OpDesc {
             reads: Vec::new(),
             writes: Vec::new(),
             tiles: Vec::new(),
+            agent: None,
         }
     }
 
@@ -247,8 +314,8 @@ impl Graph {
         let mut edges = Vec::new();
         let mut last_writer: BTreeMap<Tensor, usize> = BTreeMap::new();
         for (k, rec) in ops.iter().enumerate() {
-            let reads: BTreeSet<Tensor> = rec.desc.reads.iter().copied().map(name).collect();
-            let writes: BTreeSet<Tensor> = rec.desc.writes.iter().copied().map(name).collect();
+            let reads: BTreeSet<Tensor> = rec.desc.reads.iter().map(|d| name(d.id)).collect();
+            let writes: BTreeSet<Tensor> = rec.desc.writes.iter().map(|d| name(d.id)).collect();
             for &t in &reads {
                 if let Some(&from) = last_writer.get(&t) {
                     edges.push(Edge {
@@ -301,7 +368,8 @@ impl std::fmt::Display for Diff {
 
 /// Whether `g` agrees with the residency graph `oracle` of the same capture: per op, the same
 /// internal tensors read and written, and an external read (write) exactly where the oracle moved
-/// bytes outside the capture's allocations.
+/// bytes outside the capture's allocations. An op whose tensors an agent outside the movers moves
+/// ([`OpDesc::moved_by`]) agrees where the oracle sees it move nothing.
 pub fn check_against(g: &Graph, oracle: &crate::residency::Graph) -> Result<(), Diff> {
     let mut diff = Diff::default();
     if g.nodes.len() != oracle.ops.len() {
@@ -340,6 +408,18 @@ pub fn check_against(g: &Graph, oracle: &crate::residency::Graph) -> Result<(), 
                 node.label, node.what, node.desc.name
             ));
         };
+        if let Some(agent) = node.desc.agent {
+            // Its tensors are `agent`'s to move: the oracle, which reads the session's movers,
+            // must see none of them.
+            if !seen[k][0].is_empty() || !seen[k][1].is_empty() || op.external != [0, 0] {
+                say(
+                    "moves",
+                    format!("none (moved by {agent})"),
+                    format!("{:?} {:?} {:?}", seen[k][0], seen[k][1], op.external),
+                );
+            }
+            continue;
+        }
         for (side, mine, theirs) in [
             ("reads", internal(&node.reads), &seen[k][0]),
             ("writes", internal(&node.writes), &seen[k][1]),
@@ -563,9 +643,16 @@ mod tests {
     fn opaque(name: &'static str, reads: &[u64], writes: &[u64]) -> OpDesc {
         OpDesc {
             name,
-            reads: reads.iter().map(|&s| TensorId(s)).collect(),
-            writes: writes.iter().map(|&s| TensorId(s)).collect(),
+            reads: reads
+                .iter()
+                .map(|&s| Declared::id_only(TensorId(s)))
+                .collect(),
+            writes: writes
+                .iter()
+                .map(|&s| Declared::id_only(TensorId(s)))
+                .collect(),
             tiles: Vec::new(),
+            agent: None,
         }
     }
 

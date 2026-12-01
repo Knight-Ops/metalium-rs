@@ -33,6 +33,7 @@
 use tt_device::{Transport, Window};
 use tt_isa::noc::{Noc0, NocCoord};
 
+use crate::graph::OpDesc;
 use crate::link::{Dest, Dir, Doorbell, Entry, Link, LinkError, Mover, Piece, Signal, Source};
 use crate::session::Session;
 use crate::tensor::{DramTensor, Step, TensorError};
@@ -100,12 +101,21 @@ struct Captured {
 }
 
 /// Exchanges folded together: each sender's transfers and each card's
-/// entries, in order, and what each card's entries ring.
+/// entries, in order, what each card's entries ring, and each card's
+/// exchanged tensors (its op's description, joined).
 #[derive(Default)]
 struct Fold {
     lists: [Vec<Entry>; 2],
     entries: [Vec<[u32; 8]>; 2],
     k_out: [u32; 2],
+    descs: [Option<OpDesc>; 2],
+}
+
+/// Card `c`'s exchange op as the L2 graph and the barrier analysis see it
+/// (`crate::graph::OpDesc::moved_by`): it reads what its card sends and
+/// writes what its card receives, through the E1s, not its own movers.
+fn exchange_desc(name: &'static str, sent: &[&DramTensor], into: &[&DramTensor]) -> OpDesc {
+    OpDesc::new(name, sent.iter().copied(), into.iter().copied()).moved_by("E1")
 }
 
 /// A mesh trace: each card's session trace and the transfers its replay
@@ -409,7 +419,8 @@ impl<T: Transport> Mesh<T> {
             }
             lists[1 - r] = transfers(t, o, self.cards[r].words);
         }
-        self.run_exchange(&lists)?;
+        let descs = [0, 1].map(|c| exchange_desc("mesh exchange", &[sent[c]], &[into[c]]));
+        self.run_exchange(&lists, descs)?;
         for r in 0..2 {
             into[r].set_pad(sent[1 - r].pad());
         }
@@ -486,7 +497,8 @@ impl<T: Transport> Mesh<T> {
                 ts.iter().copied().zip(os.iter().copied()).collect();
             lists[1 - r] = transfers_many(&pairs, self.cards[r].words);
         }
-        self.run_exchange(&lists)?;
+        let descs = [0, 1].map(|c| exchange_desc("mesh exchange", sent[c], into[c]));
+        self.run_exchange(&lists, descs)?;
         for r in 0..2 {
             for (t, o) in sent[1 - r].iter().zip(into[r]) {
                 o.set_pad(t.pad());
@@ -501,15 +513,20 @@ impl<T: Transport> Mesh<T> {
     }
 
     /// Load each sender's list (once it is idle) and enqueue each card's
-    /// ring-and-wait op for `lists` (card `s`'s sends in `lists[s]`).
-    fn run_exchange(&mut self, lists: &[Vec<Entry>; 2]) -> Result<()> {
+    /// ring-and-wait op for `lists` (card `s`'s sends in `lists[s]`), card
+    /// `c`'s op described by `descs[c]`.
+    fn run_exchange(&mut self, lists: &[Vec<Entry>; 2], descs: [OpDesc; 2]) -> Result<()> {
         if let Some(f) = self.fold.as_mut() {
-            for c in 0..2 {
+            for (c, desc) in descs.into_iter().enumerate() {
                 let (k_out, k_in) = (lists[c].len() as u32, lists[1 - c].len() as u32);
                 f.lists[c].extend_from_slice(&lists[c]);
                 let words = self.cards[c].words;
                 f.entries[c].extend(exchange_entries(words, k_out, k_in));
                 f.k_out[c] += k_out;
+                f.descs[c] = Some(match f.descs[c].take() {
+                    Some(d) => d.join(desc),
+                    None => desc,
+                });
             }
             return Ok(());
         }
@@ -518,9 +535,11 @@ impl<T: Transport> Mesh<T> {
                 self.load(s, list)?;
             }
         }
+        let mut descs = descs.map(Some);
         self.on_both(|m, c| {
             let (k_out, k_in) = (lists[c].len() as u32, lists[1 - c].len() as u32);
-            m.ring_and_wait(c, k_out, k_in)
+            let desc = descs[c].take().expect("each card's op once");
+            m.ring_and_wait(c, k_out, k_in, desc)
         })
     }
 
@@ -574,18 +593,21 @@ impl<T: Transport> Mesh<T> {
     }
 
     /// Card `c`'s op: ring its sender by `k_out`, wait for `k_in` arrivals and
-    /// take them back off the count.
-    fn ring_and_wait(&mut self, c: usize, k_out: u32, k_in: u32) -> Result<()> {
+    /// take them back off the count; `desc` names the tensors exchanged.
+    fn ring_and_wait(&mut self, c: usize, k_out: u32, k_in: u32, desc: OpDesc) -> Result<()> {
         let card = &mut self.cards[c];
         let entries = exchange_entries(card.words, k_out, k_in);
         if entries.is_empty() {
             return Ok(());
         }
         card.session
-            .submit_jobs_on_first(vec![vec![Step::List {
-                what: "mesh exchange",
-                entries,
-            }]])
+            .submit_jobs_on_first(
+                vec![vec![Step::List {
+                    what: "mesh exchange",
+                    entries,
+                }]],
+                desc,
+            )
             .map_err(on(c))?;
         card.rung = card.rung.wrapping_add(k_out);
         Ok(())
@@ -620,16 +642,23 @@ impl<T: Transport> Mesh<T> {
                 self.load(s, list)?;
             }
         }
+        let mut descs = f.descs.clone();
         self.on_both(|m, c| {
             if f.entries[c].is_empty() {
                 return Ok(());
             }
+            let desc = descs[c]
+                .take()
+                .unwrap_or_else(|| OpDesc::new("mesh exchanges, folded", [], []).moved_by("E1"));
             let card = &mut m.cards[c];
             card.session
-                .submit_jobs_on_first(vec![vec![Step::List {
-                    what: "mesh exchanges, folded",
-                    entries: f.entries[c].clone(),
-                }]])
+                .submit_jobs_on_first(
+                    vec![vec![Step::List {
+                        what: "mesh exchanges, folded",
+                        entries: f.entries[c].clone(),
+                    }]],
+                    desc,
+                )
                 .map_err(on(c))?;
             card.rung = card.rung.wrapping_add(f.k_out[c]);
             Ok(())
@@ -803,10 +832,13 @@ impl<T: Transport> Mesh<T> {
                 ],
             ];
             card.session
-                .submit_jobs_on_first(vec![vec![Step::List {
-                    what: "mesh exchange, no transfer",
-                    entries,
-                }]])
+                .submit_jobs_on_first(
+                    vec![vec![Step::List {
+                        what: "mesh exchange, no transfer",
+                        entries,
+                    }]],
+                    OpDesc::new("mesh exchange, no transfer", [], []),
+                )
                 .map_err(on(c))?;
         }
         Ok(())

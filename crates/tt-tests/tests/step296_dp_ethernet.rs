@@ -630,8 +630,10 @@ fn traced_dp_keeps_its_barriers_at_twelve_tiles_with_a_card_behind() {
 /// consumer reads the other card's product bit for bit (the same product run eagerly there).
 ///
 /// **Negative control** (simulator only): with the exchange's words analysed as unit-local again
-/// (`barriers::probe_mesh_words_local`), a replay reads a stale or partial product (ttsim,
-/// 2026-11-29: round 1, neither card held back, card 0's read wrong).
+/// (`barriers::probe_mesh_words_local`) and its declared tensors not checked against its moves
+/// (`barriers::probe_ignore_declared`), a replay reads a stale or partial product (ttsim,
+/// 2026-11-29: round 1, neither card held back, card 0's read wrong). Either rule alone keeps the
+/// barriers (`barriers`' unit test `a_mesh_exchange_keeps_the_barriers_on_both_sides`).
 #[test]
 fn a_pair_trace_keeps_the_exchange_barriers_at_twelve_tiles() {
     use burn_tt::mesh_pair::PairTrace;
@@ -718,6 +720,7 @@ fn a_pair_trace_keeps_the_exchange_barriers_at_twelve_tiles() {
     let unordered = std::panic::catch_unwind(|| {
         with_mesh_pair(twelve, |d| {
             tt_kernels::barriers::probe_mesh_words_local(true);
+            tt_kernels::barriers::probe_ignore_declared(true);
             for lag in [None, Some(0), Some(1)] {
                 run(d, lag);
             }

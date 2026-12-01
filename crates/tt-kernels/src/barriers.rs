@@ -19,6 +19,17 @@
 //! own: one unit's entries run in stream order, so it needs no barrier. The lists a product reads
 //! ahead (`OpRecord::ahead`) are its op's.
 //!
+//! Two rules keep agents the streams do not show from being pruned past:
+//!
+//! - **Credit words** ([`CreditWord`]): every one of the tile's fixed op-level credit words
+//!   (`tt_isa::dm::CREDITS`) is classed as the session's (its units credit and wait on it) or an
+//!   outside agent's (the mesh's E1s ring or count it). A `CREDIT` or `WAIT_CREDIT` of an agent's
+//!   word is a dependency on every unit, both ways. A word left unclassed does not compile.
+//! - **Declared tensors** (`graph::OpDesc`, each tensor with its GDDR extents): a tensor an op
+//!   declares but none of its moves reaches is moved by something else (an E1, the host), so that
+//!   op is a dependency on every unit, both ways. Tensors a planned capture's residency plan moved
+//!   into L1 are not checked (their moves are rewritten into L1: the L1 half, in the roadmap).
+//!
 //! From the dependencies, each barrier is classed ([`Class`]): **unneeded** where no unit of the
 //! next op depends on another unit's op since the last barrier kept (the barriers are kept
 //! greedily, which keeps the fewest: if ops `g..k` need none between them, any run inside does
@@ -80,20 +91,69 @@ fn local(head: u32) -> bool {
     ) || head == record::POKE_RUN
 }
 
-/// Does `w` signal or wait for the other card ([`crate::mesh::BELL`], [`crate::mesh::ARRIVED`])?
-fn crosses_cards(w: [u32; 8]) -> bool {
-    if MESH_WORDS_LOCAL.load(std::sync::atomic::Ordering::Relaxed) {
-        return false;
+/// Who signals and waits on one of the tile's fixed op-level credit words
+/// (`tt_isa::dm::credit_word`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreditWord {
+    /// The session's units credit it and wait on it, within an op (operand reuse's and
+    /// multicast's counts, `crate::tile_op::reuse`): one unit's L1 word like any other.
+    Session,
+    /// An agent outside the session's movers rings it or counts in it (the mesh's E1s,
+    /// [`crate::mesh::BELL`] and [`crate::mesh::ARRIVED`]): what it orders, the streams do not
+    /// show.
+    Agent,
+}
+
+/// Credit word `i`'s owner. Every word below `tt_isa::dm::CREDIT_WORDS` must be named here: one
+/// that is not fails to compile (the assertion below), so a new word is classed before it is used.
+pub const fn credit_word_owner(i: u32) -> CreditWord {
+    use crate::tile_op::reuse::{FREED, FREED_B, READY, READY_B};
+    if i == READY
+        || i == FREED[0]
+        || i == FREED[1]
+        || i == READY_B
+        || i == FREED_B[0]
+        || i == FREED_B[1]
+    {
+        CreditWord::Session
+    } else if i == crate::mesh::BELL || i == crate::mesh::ARRIVED {
+        CreditWord::Agent
+    } else {
+        panic!("a credit word no owner is named for")
     }
-    let mesh = [
-        tt_isa::dm::credit_word(crate::mesh::BELL),
-        tt_isa::dm::credit_word(crate::mesh::ARRIVED),
-    ];
-    match w[0] {
-        op::CREDIT => mesh.contains(&w[3]),
-        op::WAIT_CREDIT => mesh.contains(&w[1]),
-        _ => false,
+}
+
+const _: () = {
+    let mut i = 0;
+    while i < tt_isa::dm::CREDIT_WORDS {
+        credit_word_owner(i);
+        i += 1;
     }
+};
+
+/// The owner of the fixed credit word at L1 address `at`, `None` for any other address (a
+/// channel's word in an op's own L1, `l1::Kind::Credit`, which is the session's).
+fn credit_owner_at(at: u32) -> Option<CreditWord> {
+    let at = u64::from(at);
+    if !(tt_isa::dm::CREDITS..tt_isa::dm::CREDITS_END).contains(&at) {
+        return None;
+    }
+    let i = ((at - tt_isa::dm::CREDITS) / 16) as u32;
+    let owner = credit_word_owner(i);
+    if owner == CreditWord::Agent && MESH_WORDS_LOCAL.load(std::sync::atomic::Ordering::Relaxed) {
+        return Some(CreditWord::Session);
+    }
+    Some(owner)
+}
+
+/// Does `w` signal or wait for an outside agent ([`CreditWord::Agent`])?
+fn signals_agent(w: [u32; 8]) -> bool {
+    let at = match w[0] {
+        op::CREDIT => w[3],
+        op::WAIT_CREDIT => w[1],
+        _ => return false,
+    };
+    credit_owner_at(at) == Some(CreditWord::Agent)
 }
 
 /// The footprint of one plain (or expanded) move `w` by a unit, `units` the session's coordinates.
@@ -109,8 +169,9 @@ fn access(w: [u32; 8], units: &[(u8, u8)], out: &mut Vec<Access>) {
     // card's E1 having written the received ones -- GDDR moves no entry here names. Both order
     // against every unit, both ways: pruned, the bell rang before the other units had written
     // what it sends, and the op after read before the data had come (`silicon_tp_gather`, run
-    // `1795981347`; `step291`'s `a_traced_chain_of_gathers_replays_with_a_card_behind`).
-    if crosses_cards(w) {
+    // `1795981347`; `step291`'s `a_traced_chain_of_gathers_replays_with_a_card_behind`). Any
+    // word an outside agent owns is classed so ([`credit_word_owner`]), not the mesh's alone.
+    if signals_agent(w) {
         out.push(Access::Unknown);
         return;
     }
@@ -275,6 +336,9 @@ pub struct Analysis {
     pub classes: Vec<Class>,
     /// Moves that could not be placed (each a dependency on everything).
     pub unknown: u64,
+    /// Per op that declares a tensor none of its moves reaches (`graph::OpDesc`, an agent's
+    /// work): its index and the tensor. Each such op is a dependency on everything.
+    pub unseen: Vec<(usize, crate::graph::TensorId)>,
     /// Per op `k`, per unit `u` it ran on: whether op `k + 1`, on any unit (`u` too), touches
     /// nothing that op `k` wrote on `u` ([`unread`]). Where it does not, `u`'s writer need not
     /// drain before the next op starts: what F3 (the writer's drain off the critical path,
@@ -510,8 +574,51 @@ pub(crate) fn others_touch_l1(
     })
 }
 
-/// The dependencies and barrier classes of capture `c`, whose units are at `coords`.
-pub(crate) fn analyse(c: &Capture, coords: &[(u8, u8)]) -> Analysis {
+/// Whether any of `accs` moves GDDR within one of `gddr`'s `(channel, base, bytes)` extents.
+fn reaches(accs: &[Access], gddr: &[(u8, u64, u64)]) -> bool {
+    accs.iter().any(|a| match *a {
+        Access::Range {
+            space: Space::Gddr(ch),
+            lo,
+            hi,
+            ..
+        } => gddr
+            .iter()
+            .any(|&(c, base, bytes)| c == ch && lo < base + bytes && base < hi),
+        _ => false,
+    })
+}
+
+/// The tensors op `rec` declares that none of its moves `per` reaches, less those in `skip`
+/// (moved into L1 by a residency plan) and those declared with no extents.
+fn unseen_tensors(
+    rec: &crate::trace::OpRecord,
+    per: &BTreeMap<u16, Vec<Access>>,
+    skip: &BTreeSet<crate::graph::TensorId>,
+) -> Vec<crate::graph::TensorId> {
+    let moves: Vec<Access> = per.values().flatten().copied().collect();
+    let mut out: Vec<crate::graph::TensorId> = Vec::new();
+    for d in rec.desc.reads.iter().chain(&rec.desc.writes) {
+        if d.gddr.is_empty() || skip.contains(&d.id) || out.contains(&d.id) {
+            continue;
+        }
+        if !reaches(&moves, &d.gddr) {
+            out.push(d.id);
+        }
+    }
+    out
+}
+
+/// The dependencies and barrier classes of capture `c`, whose units are at `coords`. `in_l1`
+/// names the tensors a planned capture's residency plan moved into L1, whose declarations are not
+/// checked against the moves (the moves now name L1).
+pub(crate) fn analyse(
+    c: &Capture,
+    coords: &[(u8, u8)],
+    in_l1: &BTreeSet<crate::graph::TensorId>,
+) -> Analysis {
+    let check_declared = !IGNORE_DECLARED.load(std::sync::atomic::Ordering::Relaxed);
+    let mut unseen = Vec::new();
     // Each (op, unit)'s footprint.
     let mut feet: Vec<BTreeMap<u16, Vec<Access>>> = Vec::with_capacity(c.ops.len());
     let mut ops = Vec::with_capacity(c.ops.len());
@@ -537,6 +644,18 @@ pub(crate) fn analyse(c: &Capture, coords: &[(u8, u8)]) -> Analysis {
             .flatten()
             .filter(|a| !matches!(a, Access::Range { .. }))
             .count() as u64;
+        // A tensor it declares that none of its moves reaches: something the streams do not show
+        // moves it, so the op orders against every unit, both ways.
+        if check_declared && !per.is_empty() {
+            let missed = unseen_tensors(rec, &per, in_l1);
+            if !missed.is_empty() {
+                for accs in per.values_mut() {
+                    accs.push(Access::Unknown);
+                }
+                let k = ops.len();
+                unseen.extend(missed.into_iter().map(|t| (k, t)));
+            }
+        }
         feet.push(per);
         ops.push((rec.label, rec.what, units));
     }
@@ -674,6 +793,7 @@ pub(crate) fn analyse(c: &Capture, coords: &[(u8, u8)]) -> Analysis {
         deps: deps_all,
         classes,
         unknown,
+        unseen,
         unread,
     }
 }
@@ -760,9 +880,10 @@ pub(crate) fn write_probe(id: u64, a: &Analysis) {
     let [unneeded, sparse, full] = a.counts();
     eprintln!(
         "BARRIERS trace {id}: {} ops, barriers unneeded {unneeded}, sparse {sparse}, full {full}, \
-         unplaced moves {}",
+         unplaced moves {}, declared tensors no move reaches {}",
         a.ops.len(),
-        a.unknown
+        a.unknown,
+        a.unseen.len()
     );
     let _ = std::fs::create_dir_all(dir);
     let _ = std::fs::write(dir.join(format!("barriers-{id}.tsv")), a.tsv());
@@ -803,6 +924,17 @@ static UNORDERED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Ve
 #[doc(hidden)]
 pub fn probe_unorder(labels: &[&'static str]) {
     *UNORDERED.lock().unwrap_or_else(|e| e.into_inner()) = labels.to_vec();
+}
+
+static IGNORE_DECLARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control: ops' declared tensors are not checked against their moves, so an op whose
+/// tensors an outside agent moves (the mesh's exchange) is pruned past unless its credit words
+/// say otherwise ([`probe_mesh_words_local`] turns that off too). **The results are wrong.**
+/// Process-wide; never for real work.
+#[doc(hidden)]
+pub fn probe_ignore_declared(on: bool) {
+    IGNORE_DECLARED.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
 static PRUNE_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1266,7 +1398,7 @@ mod tests {
                 vec![Some(vec![local()]), None, None, None],
             ],
         );
-        let a = analyse(&c, &coords(4));
+        let a = analyse(&c, &coords(4), &BTreeSet::new());
         let got: Vec<Vec<(u16, bool)>> = a
             .unread
             .iter()
@@ -1350,7 +1482,7 @@ mod tests {
 
     /// The classes of a capture of two or three ops.
     fn classes(n: usize, ops: &[Vec<Option<Vec<[u32; 8]>>>]) -> Vec<Class> {
-        analyse(&capture(n, ops), &coords(n)).classes
+        analyse(&capture(n, ops), &coords(n), &BTreeSet::new()).classes
     }
 
     /// The mesh's exchange op on unit 0 (`crate::mesh`): its bell lets the E1 read what the
@@ -1388,12 +1520,148 @@ mod tests {
             2,
             &[
                 vec![None, Some(vec![write(x)])],
-                vec![Some(exchange), None],
+                vec![Some(exchange.clone()), None],
                 vec![None, Some(vec![read(x + 0x1000)])],
             ],
         );
+        // As the mesh submits it: the exchange declares what it sends (`x`, which the product
+        // wrote) and receives (`x + 0x1000`, which the reader reads). With its words analysed as
+        // unit 0's own L1, the declaration alone keeps both barriers; with neither, both go.
+        let declared = || {
+            let mut c = capture(
+                2,
+                &[
+                    vec![None, Some(vec![write(x)])],
+                    vec![Some(exchange.clone()), None],
+                    vec![None, Some(vec![read(x + 0x1000)])],
+                ],
+            );
+            c.ops[1].desc = std::sync::Arc::new(
+                crate::graph::OpDesc {
+                    reads: vec![crate::graph::Declared::test(1, vec![(0, u64::from(x), 64)])],
+                    writes: vec![crate::graph::Declared::test(
+                        2,
+                        vec![(0, u64::from(x) + 0x1000, 64)],
+                    )],
+                    ..crate::graph::OpDesc::test()
+                }
+                .moved_by("E1"),
+            );
+            analyse(&c, &coords(2), &BTreeSet::new()).classes
+        };
+        let by_declaration = declared();
+        probe_ignore_declared(true);
+        let by_neither = declared();
+        probe_ignore_declared(false);
         probe_mesh_words_local(false);
         assert_eq!(pruned, [Unneeded, Unneeded], "the control");
+        assert_eq!(by_declaration, [Full, Full], "the declaration alone");
+        assert_eq!(by_neither, [Unneeded, Unneeded], "neither rule");
+    }
+
+    /// Every fixed credit word has an owner: operand reuse's are the session's, the mesh's an
+    /// outside agent's; an address outside the table (a channel's word in an op's L1) is none.
+    #[test]
+    fn every_credit_word_is_owned() {
+        use crate::tile_op::reuse::{FREED, FREED_B, READY, READY_B};
+        use tt_isa::dm::credit_word;
+        for i in [READY, FREED[0], FREED[1], READY_B, FREED_B[0], FREED_B[1]] {
+            assert_eq!(
+                credit_owner_at(credit_word(i)),
+                Some(CreditWord::Session),
+                "{i}"
+            );
+            assert!(!signals_agent([
+                op::WAIT_CREDIT,
+                credit_word(i),
+                1,
+                0,
+                0,
+                0,
+                0,
+                0
+            ]));
+        }
+        for i in [crate::mesh::BELL, crate::mesh::ARRIVED] {
+            assert_eq!(
+                credit_owner_at(credit_word(i)),
+                Some(CreditWord::Agent),
+                "{i}"
+            );
+            assert!(signals_agent([
+                op::WAIT_CREDIT,
+                credit_word(i),
+                1,
+                0,
+                0,
+                0,
+                0,
+                0
+            ]));
+            assert!(signals_agent([
+                op::CREDIT,
+                1,
+                2,
+                credit_word(i),
+                1,
+                0,
+                0,
+                0
+            ]));
+        }
+        assert_eq!(credit_owner_at(tt_isa::dm::CREDITS_END as u32), None);
+        assert_eq!(credit_owner_at(tt_isa::dm::CREDITS as u32 - 16), None);
+    }
+
+    /// An op that declares a tensor none of its moves reaches orders against every unit, both
+    /// ways; one whose moves reach what it declares is analysed by its moves alone, and a tensor a
+    /// residency plan moved into L1 is not checked.
+    #[test]
+    fn a_declared_tensor_no_move_reaches_orders_against_everything() {
+        use Class::*;
+        let x = 0x40_0000u32;
+        let t = |serial: u64, at: u32| {
+            crate::graph::Declared::test(serial, vec![(0, u64::from(at), 64)])
+        };
+        let with = |reads: Vec<crate::graph::Declared>, op1: Vec<[u32; 8]>| {
+            let mut c = capture(
+                2,
+                &[
+                    vec![None, Some(vec![write(x)])],
+                    vec![Some(op1), None],
+                    vec![None, Some(vec![read(x + 0x2000)])],
+                ],
+            );
+            c.ops[1].desc = std::sync::Arc::new(crate::graph::OpDesc {
+                reads,
+                ..crate::graph::OpDesc::test()
+            });
+            c
+        };
+        // Op 1 declares `x` and moves nothing: both barriers kept.
+        let c = with(vec![t(1, x)], vec![local()]);
+        let a = analyse(&c, &coords(2), &BTreeSet::new());
+        assert_eq!(a.classes, [Full, Full]);
+        assert_eq!(a.unseen.len(), 1);
+        // ... unless the plan moved `x` into L1.
+        let skip = BTreeSet::from([crate::graph::TensorId::of(
+            &crate::tensor::Placement::with_serial(1),
+        )]);
+        let a = analyse(&c, &coords(2), &skip);
+        assert_eq!(a.classes, [Unneeded, Unneeded]);
+        assert!(a.unseen.is_empty());
+        // Op 1 reads `x`, as it declares: the read orders it after op 0, nothing orders op 2.
+        let a = analyse(
+            &with(vec![t(1, x)], vec![read(x)]),
+            &coords(2),
+            &BTreeSet::new(),
+        );
+        assert_eq!(a.classes, [Full, Unneeded]);
+        assert!(a.unseen.is_empty());
+        // A declaration with no extents (an identity alone) is not checked.
+        let id = crate::graph::Declared::test(1, Vec::new());
+        let a = analyse(&with(vec![id], vec![local()]), &coords(2), &BTreeSet::new());
+        assert_eq!(a.classes, [Unneeded, Unneeded]);
     }
 
     #[test]
@@ -1553,6 +1821,7 @@ mod tests {
                 ],
             ),
             &coords(3),
+            &BTreeSet::new(),
         );
         assert_eq!(a.deps[1][&0], BTreeMap::from([(2, 0)]));
         assert_eq!(a.classes, [Full]);
@@ -1659,7 +1928,7 @@ mod tests {
             vec![None, None, Some(vec![local()])],
         ];
         let mut c = capture(3, &ops);
-        let a = analyse(&c, &coords(3));
+        let a = analyse(&c, &coords(3), &BTreeSet::new());
         assert_eq!(a.classes, [Class::Unneeded, Class::Full, Class::Unneeded]);
         let keep = keep_from(&a);
         assert_eq!(keep, [false, true, false, true]);

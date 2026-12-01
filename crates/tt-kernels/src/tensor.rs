@@ -2525,8 +2525,8 @@ pub(crate) fn matmul_dram_prefetching(
             )?;
             op.share = crate::tile_op::reuse::share(reuse, tiles);
             op.reads = vec![
-                crate::graph::TensorId::of_tensor(a),
-                crate::graph::TensorId::of_tensor(b),
+                crate::graph::Declared::of_tensor(a),
+                crate::graph::Declared::of_tensor(b),
             ];
             let mut work = op.build(alloc, units, Overlap::Off)?;
             work.desc.name = "matmul";
