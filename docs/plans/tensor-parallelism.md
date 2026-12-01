@@ -58,10 +58,16 @@ step), shared with one card, so fusion and the barrier work (G2, F3) move both.
 
 **What a model past one card still needs** (the capacity use; everything above is batch-1 decode of a model that
 also fits one card):
-- [ ] **Inkling 2 Mini's own layers (T5):** the MoE's experts dealt by id over the cards, each card's routed `down`
-  one `K` half (its experts; the other card's read as a zero block), the halves summed card 0's first (design v2,
-  prediction ~87 ms against one card's BFP4 78.9, kill above 110: "T5 design v2" below). Everything else replicated
-  first; split forms for its attention and looped layers are later speed levers. Started 2026-11-30 (`tp-inkling`).
+- [x] **Inkling 2 Mini's own layers (T5), first form (2026-12-01, `tp-inkling`):** the MoE's experts dealt by id over
+  the cards (`[E0..63, Z]` on card 0, `[E64..127, Z]` on card 1), each card's routed `down` one `K` half (the other
+  card's experts read as its zero block), the halves summed card 0's first; everything else replicated, the KV cache
+  whole on each card. **Silicon:** with BFP4 experts, 128 teacher-forced logit rows bit for bit the one-card oracle
+  (`TtBackend`, `1796082469`); with **BFP8 experts, which do not fit one card with their traces**, top-1 99.22% /
+  top-5 100% against HuggingFace (BFP4 on one card: 92.19%), PCC 0.99937 against burn-flex's emulated BFP8 model,
+  and the decode step **90.75 ms** on `Tt` (`1796083701`) against one card's BFP4 79.70 the same day (`1796084511`):
+  +13.9%, inside the prediction (80-95), under the kill line (110). Not yet: where the +11 ms goes (the profile), the
+  index window in the mover, attention and message products split by `N`. On `Tt` the bit-for-bit oracle does not
+  hold (below, "T5 design v2").
 - [ ] **Prompt chunks over 32 rows:** a split product refuses more than 32 rows of `A`, so prefill runs in chunks of
   32 (`TT_GEN_CHUNKS=32`). Longer chunks need their partials as whole tiles (17-32 rows already are) and their
   attention by head.
@@ -70,9 +76,10 @@ also fits one card):
 - [ ] **The exchange list in GDDR:** a trace's exchanges must fit one list in E1's L1 (1,024 pieces, 512 entries).
   The 1.7B uses 39%, an 8B 67-76%, the 14B class 98%, the 32B class 153% (refused). Design in T3's list-capacity
   notes below. Not needed until a target model passes ~14B.
-- [ ] **A silicon run of a model that does not fit one card:** each card's GDDR budget (weights half, KV cache by
-  heads, traces), the load, and the step, bit for bit its one-card oracle where one exists (for Inkling, the BFP4
-  one-card run or burn-flex).
+- [x] **A silicon run of a model that does not fit one card (2026-12-01):** Inkling 2 Mini with BFP8 experts (27 GB)
+  on cards 0 and 1, traced: each card ~13.7 GB of experts beside its replicated weights and 8.6 GB of traces, loaded
+  in ~280 s (each matrix dealt as F32, then each card's half stored), quality and step above; bit for bit its
+  one-card oracle with BFP4 experts, which fit one card (`silicon_tp_inkling`).
 - [ ] **Other architectures:** each model family names its projections and `K` splits once (`Llama::place_split` for
   the Llama family: Llama, Qwen3, SmolLM2); a family with layers the engine cannot split (Qwen3.5's hybrid
   attention, Gemma 4's) also needs those layers' split forms.
@@ -2168,6 +2175,24 @@ chain from zero, summed in F32, card 0's first, rounded once.
 after one loading fix, stops this form. Then the next form is the B mover reading only a card's own experts (an
 index window on `GATHER_INDEXED`: no remap ops, no zero-block reads). Bit for bit with the oracle is not a
 criterion that can fail: a difference is a bug.
+
+**Results (2026-12-01).** Engine (`burn_tt::tp`): `Engine::place_experts` (`Placed::Experts`), each card's local ids
+(cached a visit), `gate`/`up` giving each card's own values (`Placed::Local`: element-wise ops, repacks and casts keep
+them; anything else refuses them by name), `down` giving `Placed::Halves` through the dense-row exchange. Model
+(`tt_models::inkling`): `InklingConfig::expert_halves`, `Inkling::place_experts`, the oracle's two pipelines, the cache
+whole (`FixedCache::zeros_whole_in`). Gates: `step302_tp_experts` (ttsim: the engine and the model's MoE layer, bit for
+bit, F32 and BFP8, negative control `probe_expert_ids_one_off`), `silicon_tp_inkling` (above). On the way:
+- a stored BFP matrix is laid by column for the products, which only a `GATHER` reads (`LAYOUT`, `1796078445`):
+  experts are dealt as F32 and each card's half stored on its own, as the 1.7B's split weights; dealing a stored one is
+  refused by name;
+- a cache placed by heads meets attention with a bias and sinks, built only replicated (`1796079362`): Inkling's cache
+  stays whole;
+- **on `Tt` the oracle is not bit for bit two cards** (`1796081890`, `1796082099`, the prelude probe): two cards on
+  `Tt`, two cards on `TtBackend` and the oracle on `TtBackend` agree bit for bit, the oracle on `Tt` differs (6 of 19
+  rows, up to 8.7e-4), with one more fused sigmoid or element-wise graph in its stream. burn-fusion hands `Tt` Burn's
+  composed `sigmoid`, which the chain fuser replaces by the native one only where the whole composition lies in one
+  block (`step194`: the two differ in bits), so a `Tt` run's bits depend on the ops around each sigmoid. Not a split
+  bug; a property of `Tt` worth closing in the fusion lane (roadmap). The bit-for-bit gate runs on `TtBackend`.
 
 **Speed levers after it works** (each predicted before it is built): the index window in the mover (-3.6 ms of remap,
 and half the routed reads on average); the attention and message products split by `N`; the halves' sum fused into

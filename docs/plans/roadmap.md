@@ -294,6 +294,11 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
   **Merged with main 2026-11-30** (`0356146`): G2.1/G2.2's chains routed on split tensors (alike splits stay split),
   conformance 0 unexpected, the silicon gates and `step12_mnist` pass; two cards 7.27-7.33 ms against one card's
   7.61-7.63 in that window (-4.2%), bit for bit the halves oracle.
+  **T5, Inkling 2 Mini on two cards, first form (2026-12-01, `tp-inkling`):** experts dealt by id, each card's routed
+  `down` a `K` half, the rest replicated. BFP8 experts (which do not fit one card with traces) traced on cards 0 and 1:
+  top-1 99.22% against HuggingFace (one card's BFP4: 92.19%), 90.75 ms a step against one card's BFP4 79.70 (+13.9%,
+  predicted 80-95, kill 110); BFP4 on two cards bit for bit its one-card oracle on `TtBackend`. Open: the profile of the
+  +11 ms; the mover's index window; `Tt`'s sigmoid fusing by context (below).
 - [ ] **F2: one Ethernet hop** with the E1 movers, 4-16 KiB, no host (T1). The go/no-go for tensor parallelism (kill: a device-driven exchange above 15 us; tt-metal's all-gather ~5 us). F13: the QSFP topology.
 - [ ] **Per-card sessions on every tile, with a spread** (a `Fabric` opens one tile per chip today; T2).
 - [ ] **Fast card-to-card `to_device` over Ethernet** (a host round trip today; T1's queue mode, T3).
@@ -389,6 +394,11 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
     graph outscoring a fixed pattern where it removes more. Inkling 80.79 -> 78.92 ms (−2.3%, under the 3% line,
     landed by the owner), Qwen −0.7%, the 1.7B unchanged. Killed: the fuser's lead (+9%: it changed burn-fusion's
     search); so the message gates' second halves stay unfused, and the router's division (staged) is not a link.
+  - [ ] `Tt`'s bits depend on the ops around a sigmoid (found by T5, `docs/plans/tensor-parallelism.md`,
+    probes `1796081890` / `1796082099`): burn-fusion hands `Tt` Burn's composed `sigmoid`, run as the native one only
+    where the chain fuser sees the whole composition in one block, and the two differ in bits (`step194`). The same model
+    on `Tt` then differs with what runs around it (Inkling's halves oracle: 6 of 19 rows, up to 8.7e-4). Fix: the
+    composition always replaced (or the native sigmoid reached without it), gated by a stream where it straddles blocks.
 
 ## Models: what is left beyond W5
 
