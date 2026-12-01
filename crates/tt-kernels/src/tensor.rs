@@ -3507,8 +3507,8 @@ pub enum Routed {
 
 /// A routed product's window (`docs/plans/tensor-parallelism.md` T5, experts dealt by expert): the
 /// ids `base..base + count` name `B`'s first `count` blocks (the card's own experts); any other
-/// id's block is filled with zeros in L1 from `zero` (one zero tile, `Session::zero_row`), read by
-/// each job into `zero_slot` beside its ids, never read from `B`.
+/// id's block is filled with zeros in L1 from `zero` (`record::ZERO_TILES` zero tiles,
+/// `Session::zero_row`), read by each job into `zero_slot` beside its ids, never read from `B`.
 #[derive(Clone, Copy, Debug)]
 pub struct RoutedWindow<'a> {
     pub base: usize,
@@ -3711,15 +3711,25 @@ fn route_gathers(
     ];
     // A window's zero tile, read beside the ids (both land before the first record reads them).
     if let Some(w) = window {
-        if w.zero.rows > 32 || w.zero.cols > 32 || w.zero.elem != Elem::F32 {
+        let tiles = record::ZERO_TILES as usize;
+        if w.zero.rows > 32 || w.zero.cols != 32 * tiles || w.zero.elem != Elem::F32 {
             return Err(TensorError::Shape(format!(
-                "a routed window's zero tile: one F32 tile, not [{}, {}] {:?}",
+                "a routed window's zero tiles: one row of {tiles} F32 tiles, not [{}, {}] {:?}",
                 w.zero.rows, w.zero.cols, w.zero.elem
             )));
         }
         let z = w.zero.tensor_ref().encode();
         read.extend([
-            [record::READ_RUN, 0, 1, w.zero_slot as u32, 0, 1, 0, 0],
+            [
+                record::READ_RUN,
+                0,
+                tiles as u32,
+                w.zero_slot as u32,
+                0,
+                tiles as u32,
+                0,
+                0,
+            ],
             z[0],
             z[1],
         ]);

@@ -495,7 +495,7 @@ pub const SCATTER_ROWS: u32 = 0x1A;
 /// tile does not hold (`docs/plans/tensor-parallelism.md` T5, experts dealt by expert): the record
 /// reads its `A` as the [`GATHER`] would and fills each of `B`'s slots from the zero tile at
 /// `zero_at` in the tile's own L1 ([`super::op::READ_L1`], no GDDR read; [`ZeroFill`]). The caller has
-/// read that tile in before the record, as the index's. `zero_at` 16-byte aligned; a `base`
+/// read those [`ZERO_TILES`] zero tiles in before the record, as the index's. `zero_at` 16-byte aligned; a `base`
 /// without a `zero_at` is [`super::error::RANGE`].
 pub const GATHER_INDEXED: u32 = 0x1B;
 /// [`GATHER_INDEXED`]'s mode: the index moves `B`'s columns.
@@ -527,27 +527,40 @@ pub struct ZeroFill {
     pub zero_at: u32,
 }
 
+/// The zero region a window's [`GATHER_INDEXED`] fills `B` from: [`ZERO_TILES`] FP32 tile slots of
+/// zeros at its `zero_at`, read in by the job beside its index (12,480 bytes: one
+/// [`super::op::READ_L1`] fills up to 11 BFP8 slots, 3 FP32 ones).
+pub const ZERO_TILES: u32 = 3;
+/// [`ZERO_TILES`] slots' bytes.
+pub const ZERO_BYTES: u32 = ZERO_TILES * TILE_SLOT as u32;
+
 impl ZeroFill {
-    /// Each slot one [`super::op::READ_L1`] from the tile at `me` (the reader's own: its L1 answers
-    /// its own NoC reads), in order.
+    /// `B`'s slots in runs of as many as [`ZERO_BYTES`] holds, each run one
+    /// [`super::op::READ_L1`] from the tile at `me` (the reader's own: its L1 answers its own NoC
+    /// reads), in order.
     pub fn fill(
         &self,
         me: (u8, u8),
         mut emit: impl FnMut([u32; 8]) -> Result<(), u32>,
     ) -> Result<(), u32> {
-        let mut e = [
-            super::op::READ_L1,
-            me.0 as u32,
-            me.1 as u32,
-            self.zero_at,
-            self.b_at,
-            self.slot,
-            0,
-            0,
-        ];
-        for _ in 0..self.slots {
-            emit(e)?;
-            e[4] += self.slot;
+        if self.slot == 0 || self.slot > ZERO_BYTES {
+            return Err(super::error::LENGTH);
+        }
+        let per = ZERO_BYTES / self.slot;
+        let mut k = 0;
+        while k < self.slots {
+            let n = per.min(self.slots - k);
+            emit([
+                super::op::READ_L1,
+                me.0 as u32,
+                me.1 as u32,
+                self.zero_at,
+                self.b_at + k * self.slot,
+                n * self.slot,
+                0,
+                0,
+            ])?;
+            k += n;
         }
         Ok(())
     }
@@ -4479,14 +4492,15 @@ mod tests {
                         let mut want = expanded_reads(&a_only).unwrap();
                         let (kt, cols) = (gather_kt(gather[0][1]), gather[0][7]);
                         let slot = TILE_SLOT as u32;
-                        want.extend((0..kt * cols).map(|k| {
+                        let per = ZERO_BYTES / slot;
+                        want.extend((0..kt * cols).step_by(per as usize).map(|k| {
                             [
                                 super::super::op::READ_L1,
                                 HOST_READER.0 as u32,
                                 HOST_READER.1 as u32,
                                 ZERO,
                                 gather[0][3] + k * slot,
-                                slot,
+                                per.min(kt * cols - k) * slot,
                                 0,
                                 0,
                             ]

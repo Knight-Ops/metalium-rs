@@ -10659,7 +10659,10 @@ impl<T: Transport> Session<T> {
         window: Option<[usize; 2]>,
     ) -> Result<DramTensor, TensorError> {
         let zero = match window {
-            Some(_) => Some(self.zero_row(32, tensor::Elem::F32)?),
+            Some(_) => Some(self.zero_row(
+                32 * tt_isa::dm::record::ZERO_TILES as usize,
+                tensor::Elem::F32,
+            )?),
             None => None,
         };
         let out = match out_elem {
@@ -10710,10 +10713,10 @@ impl<T: Transport> Session<T> {
             .and_then(|d| tensor::pack_row(&mut d.alloc, a, units))
             .and_then(|work| self.execute_on(work, units, RESET_BUDGET))?;
         // The indices' slot: the arena's last tile slot, out of every layout the jobs plan; a
-        // window's zero tile the slot below it.
+        // window's zero tiles the slots below it.
         let end = crate::l1::arena().end;
         let slot = (end - tt_isa::dm::TILE_SLOT) & !(tt_isa::dram::ALIGN - 1);
-        let zero_slot = (slot - tt_isa::dm::TILE_SLOT) & !(tt_isa::dram::ALIGN - 1);
+        let zero_slot = (slot - tt_isa::dm::record::ZERO_BYTES as u64) & !(tt_isa::dram::ALIGN - 1);
         let low = if window.is_some() { zero_slot } else { slot };
         let arena_was = crate::l1::set_arena_end(low);
         let ring_was = (crate::l1::ring_end() > low).then(|| crate::l1::set_ring_end(Some(low)));
