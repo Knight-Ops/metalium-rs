@@ -489,25 +489,114 @@ pub const SCATTER_ROWS: u32 = 0x1A;
 /// after the index is read): bit 1, [`GATHER_B_RESIDENT`] and [`GATHER_PREFETCH`] are
 /// [`super::error::RANGE`]. As [`SELECT_ROWS`], the host's [`expand`] reads the index as `0`, and
 /// [`expand_reads`] reads it with the caller's reader.
+///
+/// **A window** (words 5 and 6 `[.., base, zero_at, 0]`, both 0 without one): the index less
+/// `base` (wrapping) inside `bound` moves `B` as above; outside it is no refusal but a block the
+/// tile does not hold (`docs/plans/tensor-parallelism.md` T5, experts dealt by expert): the record
+/// reads its `A` as the [`GATHER`] would and fills each of `B`'s slots from the zero tile at
+/// `zero_at` in the tile's own L1 ([`super::op::READ_L1`], no GDDR read; [`ZeroFill`]). The caller has
+/// read that tile in before the record, as the index's. `zero_at` 16-byte aligned; a `base`
+/// without a `zero_at` is [`super::error::RANGE`].
 pub const GATHER_INDEXED: u32 = 0x1B;
 /// [`GATHER_INDEXED`]'s mode: the index moves `B`'s columns.
 pub const GATHER_INDEXED_COLUMNS: u32 = 0;
 /// [`GATHER_INDEXED`]'s mode: the index moves `B`'s tile rows.
 pub const GATHER_INDEXED_ROWS: u32 = 1;
 
-/// [`GATHER_INDEXED`] as the [`GATHER`] its index makes (`index` reads an L1 word), or its
-/// refusal before any read. [`expand`] and [`expand_reads`] resolve one so; [`expand_reads_into`]'s
-/// caller resolves it first (the B mover, in its own copy of the record), so the expansion's code,
+/// A [`GATHER_INDEXED`] resolved by its index ([`indexed_gather`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Indexed {
+    /// The [`GATHER`] the index makes: `B` moved to its block.
+    Gather([[u32; 8]; 5]),
+    /// An index outside the record's window: `gather` reads `A` alone (its `B` marked
+    /// [`GATHER_B_RESIDENT`]), and `zero` fills `B`'s slots ([`ZeroFill`]).
+    ZeroB {
+        gather: [[u32; 8]; 5],
+        zero: ZeroFill,
+    },
+}
+
+/// `B`'s `slots` slots of `slot` bytes from `b_at`, each filled from the zero tile at `zero_at` in
+/// the tile's own L1: what a window's [`GATHER_INDEXED`] reads for a block the tile does not hold,
+/// after its `A` ([`ZeroFill::fill`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZeroFill {
+    pub b_at: u32,
+    pub slots: u32,
+    pub slot: u32,
+    pub zero_at: u32,
+}
+
+impl ZeroFill {
+    /// Each slot one [`super::op::READ_L1`] from the tile at `me` (the reader's own: its L1 answers
+    /// its own NoC reads), in order.
+    pub fn fill(
+        &self,
+        me: (u8, u8),
+        mut emit: impl FnMut([u32; 8]) -> Result<(), u32>,
+    ) -> Result<(), u32> {
+        let mut e = [
+            super::op::READ_L1,
+            me.0 as u32,
+            me.1 as u32,
+            self.zero_at,
+            self.b_at,
+            self.slot,
+            0,
+            0,
+        ];
+        for _ in 0..self.slots {
+            emit(e)?;
+            e[4] += self.slot;
+        }
+        Ok(())
+    }
+}
+
+/// The Tensix tile the host's expansion names as a [`ZeroFill`]'s reader: it has no tile of its
+/// own, and checks the geometry only.
+pub const HOST_READER: (u8, u8) = (1, 2);
+
+/// [`GATHER_INDEXED`] as the [`GATHER`] its index makes (`index` reads an L1 word), or, outside its
+/// window, the reads that stand for a block the tile does not hold ([`Indexed::ZeroB`]), or its
+/// refusal before any read. [`expand`] and [`expand_reads`] resolve one so; the B mover resolves it
+/// in its own copy of the record first ([`indexed_gather_in_place`]), so the expansion's code,
 /// every model's gathers among it, is the same with or without it.
 pub fn indexed_gather(
     rec: &[[u32; 8]],
     index: &mut impl FnMut(u32) -> u32,
-) -> Result<[[u32; 8]; 5], u32> {
+) -> Result<Indexed, u32> {
+    if rec.len() != len(GATHER_INDEXED) {
+        return Err(super::error::OP);
+    }
+    let mut copy = [[0u32; 8]; 6];
+    copy.copy_from_slice(rec);
+    let zero = indexed_gather_in_place(&mut copy, index)?;
+    let mut gather = [[0u32; 8]; 5];
+    gather.copy_from_slice(&copy[..5]);
+    Ok(match zero {
+        None => Indexed::Gather(gather),
+        Some(zero) => Indexed::ZeroB { gather, zero },
+    })
+}
+
+/// [`indexed_gather`] in place: `rec`'s first five entries become the [`GATHER`] (its `B` marked
+/// [`GATHER_B_RESIDENT`] where the index lies outside the window, with the [`ZeroFill`] that stands
+/// for its `B`).
+pub fn indexed_gather_in_place(
+    rec: &mut [[u32; 8]],
+    index: &mut impl FnMut(u32) -> u32,
+) -> Result<Option<ZeroFill>, u32> {
     if rec.len() != len(GATHER_INDEXED) || rec[0][0] != GATHER_INDEXED {
         return Err(super::error::OP);
     }
-    let [idx_at, r, block, bound, mode, w5, w6, w7] = rec[5];
-    if w5 | w6 | w7 != 0 || mode > GATHER_INDEXED_ROWS || r >= 32 {
+    let [idx_at, r, block, bound, mode, base, zero_at, w7] = rec[5];
+    if w7 != 0
+        || mode > GATHER_INDEXED_ROWS
+        || r >= 32
+        || (zero_at == 0 && base != 0)
+        || zero_at % 16 != 0
+    {
         return Err(super::error::RANGE);
     }
     if block == 0 || block > MAX_EXTENT || bound == 0 || bound > MAX_EXTENT {
@@ -517,19 +606,20 @@ pub fn indexed_gather(
     if flags & (2 | GATHER_B_RESIDENT | GATHER_PREFETCH) != 0 {
         return Err(super::error::RANGE);
     }
-    let v = index(idx_at + TILE_DATA as u32 + (r / 16 * 256 + r % 16) * 4);
-    if v >= bound {
+    let v = index(idx_at + TILE_DATA as u32 + (r / 16 * 256 + r % 16) * 4).wrapping_sub(base);
+    // Outside the window: block 0's geometry checked, then `A` alone and `B` zero-filled.
+    let outside = v >= bound;
+    if outside && zero_at == 0 {
         return Err(super::error::DOMAIN);
     }
+    let v = if outside { 0 } else { v };
     // Both at most 2^16: the product fits.
     let shift = v * block;
-    let mut g = [rec[0], rec[1], rec[2], rec[3], rec[4]];
-    g[0][0] = GATHER;
     // `B`'s reference: `[n, channels, first, ct, ..]`, its words moved in place so the marks
     // a reader sets on it stay.
-    let (first, ct) = (g[3][2], g[3][3]);
+    let (first, ct) = (rec[3][2], rec[3][3]);
     if mode == GATHER_INDEXED_COLUMNS {
-        let (j0, cols) = (g[0][6], g[0][7]);
+        let (j0, cols) = (rec[0][6], rec[0][7]);
         let moved = j0.checked_add(cols).filter(|&end| end <= block);
         if moved
             .and_then(|end| end.checked_add(shift))
@@ -537,18 +627,29 @@ pub fn indexed_gather(
         {
             return Err(super::error::RANGE);
         }
-        g[0][6] = j0 + shift;
+        rec[0][6] = j0 + shift;
     } else {
         let kt = gather_kt(flags);
         if ct == 0 || (first / ct).checked_add(kt).is_none_or(|end| end > block) {
             return Err(super::error::RANGE);
         }
-        g[3][2] = shift
+        rec[3][2] = shift
             .checked_mul(ct)
             .and_then(|s| s.checked_add(first))
             .ok_or(super::error::RANGE)?;
     }
-    Ok(g)
+    rec[0][0] = GATHER;
+    if !outside {
+        return Ok(None);
+    }
+    // `A` alone: `B` is not read, so not streamed either.
+    rec[0][1] = (rec[0][1] | GATHER_B_RESIDENT) & !GATHER_STREAM;
+    Ok(Some(ZeroFill {
+        b_at: rec[0][3],
+        slots: gather_kt(flags) * rec[0][7],
+        slot: gather_b_slot(flags)? as u32,
+        zero_at,
+    }))
 }
 
 /// [`SCATTER_ROWS`]'s indices are a column, `(r, 0)` of the slot: an `[n, 1]`
@@ -1295,10 +1396,14 @@ fn extent(v: u32) -> Result<u32, u32> {
 pub fn expand(rec: &[[u32; 8]], emit: impl FnMut([u32; 8]) -> Result<(), u32>) -> Result<(), u32> {
     let mut zero = |_| 0;
     match rec.first() {
-        Some(h) if h[0] == GATHER_INDEXED => {
-            let g = indexed_gather(rec, &mut zero)?;
-            expand_for::<true, true>(&g, &mut zero, &mut Entries(emit))
-        }
+        Some(h) if h[0] == GATHER_INDEXED => match indexed_gather(rec, &mut zero)? {
+            Indexed::Gather(g) => expand_for::<true, true>(&g, &mut zero, &mut Entries(emit)),
+            Indexed::ZeroB { gather, zero: z } => {
+                let mut sink = Entries(emit);
+                expand_for::<true, true>(&gather, &mut zero, &mut sink)?;
+                z.fill(HOST_READER, |e| sink.entry(e))
+            }
+        },
         _ => expand_for::<true, true>(rec, &mut zero, &mut Entries(emit)),
     }
 }
@@ -1314,10 +1419,14 @@ pub fn expand_reads(
     emit: impl FnMut([u32; 8]) -> Result<(), u32>,
 ) -> Result<(), u32> {
     match rec.first() {
-        Some(h) if h[0] == GATHER_INDEXED => {
-            let g = indexed_gather(rec, &mut index)?;
-            expand_for::<true, false>(&g, &mut index, &mut Entries(emit))
-        }
+        Some(h) if h[0] == GATHER_INDEXED => match indexed_gather(rec, &mut index)? {
+            Indexed::Gather(g) => expand_for::<true, false>(&g, &mut index, &mut Entries(emit)),
+            Indexed::ZeroB { gather, zero: z } => {
+                let mut sink = Entries(emit);
+                expand_for::<true, false>(&gather, &mut index, &mut sink)?;
+                z.fill(HOST_READER, |e| sink.entry(e))
+            }
+        },
         _ => expand_for::<true, false>(rec, &mut index, &mut Entries(emit)),
     }
 }
@@ -4309,6 +4418,119 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// [`indexed`] with a window: `base` and the zero tile at `zero_at`.
+    fn windowed(
+        gather: &[[u32; 8]],
+        r: u32,
+        block: u32,
+        bound: u32,
+        mode: u32,
+        base: u32,
+        zero_at: u32,
+    ) -> Vec<[u32; 8]> {
+        let mut rec = indexed(gather, r, block, bound, mode);
+        rec[5][5] = base;
+        rec[5][6] = zero_at;
+        rec
+    }
+
+    /// A window (T5, experts dealt by expert): an index inside it is the plain record's of the
+    /// index less `base`; outside it (below `base` too) the record reads `A` alone, then fills each
+    /// of `B`'s `kt cols` slots from the zero tile in the reader's own L1, in order, and reads
+    /// nothing of `B` from GDDR; both modes, `B` interleaved and laid by column, F32 and BFP8.
+    #[test]
+    fn an_indexed_gather_s_window_reads_its_own_blocks_and_zero_fills_the_rest() {
+        const ZERO: u32 = 0x9_0000;
+        let (block, bound, base) = (3, 4, 4);
+        let cases = [
+            (
+                GATHER_INDEXED_COLUMNS,
+                b_gather(0, 2, 1, 2, &t(4, block * bound), false),
+            ),
+            (
+                GATHER_INDEXED_COLUMNS,
+                b_gather(0, 2, 0, 3, &by_column(4, block * bound, 2, 0), false),
+            ),
+            (GATHER_INDEXED_ROWS, b_gather(0, 2, 1, 2, &t(2, 3), false)),
+            // A routed product's `B` is a weight stream: outside the window it streams nothing.
+            (
+                GATHER_INDEXED_COLUMNS,
+                b_gather(GATHER_STREAM, 2, 1, 2, &t(4, block * bound), false),
+            ),
+        ];
+        for (mode, gather) in cases {
+            for v in 0..3 * bound {
+                let mut ids = vec![0; 32];
+                ids[7] = v;
+                let rec = windowed(&gather, 7, block, bound, mode, base, ZERO);
+                let got = reads_with(&rec, &ids).unwrap();
+                match v.checked_sub(base).filter(|&l| l < bound) {
+                    Some(l) => {
+                        let mut local = vec![0; 32];
+                        local[7] = l;
+                        let plain = indexed(&gather, 7, block, bound, mode);
+                        assert_eq!(got, reads_with(&plain, &local).unwrap(), "index {v}");
+                    }
+                    None => {
+                        let mut a_only = gather.clone();
+                        a_only[0][1] = (a_only[0][1] | GATHER_B_RESIDENT) & !GATHER_STREAM;
+                        let mut want = expanded_reads(&a_only).unwrap();
+                        let (kt, cols) = (gather_kt(gather[0][1]), gather[0][7]);
+                        let slot = TILE_SLOT as u32;
+                        want.extend((0..kt * cols).map(|k| {
+                            [
+                                super::super::op::READ_L1,
+                                HOST_READER.0 as u32,
+                                HOST_READER.1 as u32,
+                                ZERO,
+                                gather[0][3] + k * slot,
+                                slot,
+                                0,
+                                0,
+                            ]
+                        }));
+                        assert_eq!(got, want, "index {v}, outside");
+                        assert!(
+                            !got.iter().any(|e| e[0] == super::super::op::READ
+                                && e[4] >= gather[0][3]
+                                && e[4] < gather[0][3] + kt * cols * slot),
+                            "index {v}: a GDDR read into B's slots"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A window's refusals before any read: a `base` with no zero tile, a zero tile off 16 bytes;
+    /// and without a window an index past `bound` is still refused ([`DOMAIN`]).
+    #[test]
+    fn an_indexed_gather_s_window_refuses_what_it_should() {
+        use super::super::error::{DOMAIN, RANGE};
+        let gather = b_gather(0, 2, 0, 3, &t(2, 12), false);
+        let refused = |rec: &[[u32; 8]]| {
+            let mut n = 0;
+            let r = expand_reads(rec, l1_of(&[9; 32]), |_| {
+                n += 1;
+                Ok(())
+            });
+            assert_eq!(n, 0, "nothing read before the refusal");
+            r.unwrap_err()
+        };
+        assert_eq!(
+            refused(&windowed(&gather, 2, 3, 4, 0, 4, 0)),
+            RANGE,
+            "a base, no zero tile"
+        );
+        assert_eq!(
+            refused(&windowed(&gather, 2, 3, 4, 0, 0, 0x9_0008)),
+            RANGE,
+            "off 16 bytes"
+        );
+        assert_eq!(refused(&indexed(&gather, 2, 3, 4, 0)), DOMAIN, "no window");
+        assert!(reads_with(&windowed(&gather, 2, 3, 4, 0, 0, 0x9_0000), &[9; 32]).is_ok());
     }
 
     /// The host's expansion has no L1: it reads the index as 0, so it checks the geometry.

@@ -3505,6 +3505,18 @@ pub enum Routed {
     Rows,
 }
 
+/// A routed product's window (`docs/plans/tensor-parallelism.md` T5, experts dealt by expert): the
+/// ids `base..base + count` name `B`'s first `count` blocks (the card's own experts); any other
+/// id's block is filled with zeros in L1 from `zero` (one zero tile, `Session::zero_row`), read by
+/// each job into `zero_slot` beside its ids, never read from `B`.
+#[derive(Clone, Copy, Debug)]
+pub struct RoutedWindow<'a> {
+    pub base: usize,
+    pub count: usize,
+    pub zero: &'a DramTensor,
+    pub zero_slot: u64,
+}
+
 /// A routed product's jobs ([`crate::session::Session::matmul_routed`]): `a`, one row, packed as
 /// `packed` ([`pack_row`]); `b` a whole matrix of `experts` blocks of `block` tiles (columns or
 /// rows, `mode`); the blocks `ids[row, 0..k]` (an I32 tensor) chosen on the card. The product is
@@ -3527,6 +3539,7 @@ pub(crate) fn matmul_routed(
     fidelity: Fidelity,
     units: usize,
     idx_slot: u64,
+    window: Option<RoutedWindow<'_>>,
     out: matmul::Out,
 ) -> Result<Work> {
     use crate::tile_op::matmul::{Schedule, Side};
@@ -3563,6 +3576,15 @@ pub(crate) fn matmul_routed(
     if k > bound {
         return refuse(format!("{k} of {bound} blocks"));
     }
+    // A window reads the blocks `base..base + count` of the ids' numbering, as `b`'s first `count`;
+    // any other id's block is zero-filled in L1 (`record::GATHER_INDEXED`).
+    let bound = match &window {
+        Some(w) if w.count == 0 || w.count > bound => {
+            return refuse(format!("a window of {} of {bound} blocks", w.count))
+        }
+        Some(w) => w.count,
+        None => bound,
+    };
     let [m, kk, n] = [1, kt * 32, nt * 32];
     let (staging, _, [_, kc, nc]) = chunk_plan([m, kk, n], route, fidelity, units, false, None)?;
     let schedule = match mode {
@@ -3643,7 +3665,7 @@ pub(crate) fn matmul_routed(
     let jobs = op
         .jobs_described(units, Overlap::Off, 0)
         .and_then(|(jobs, tile)| {
-            let jobs = route_gathers(jobs, ids, [row, block, bound], mode, idx_slot)?;
+            let jobs = route_gathers(jobs, ids, [row, block, bound], mode, idx_slot, &window)?;
             Ok((jobs, tile))
         });
     match jobs {
@@ -3669,10 +3691,11 @@ fn route_gathers(
     [row, block, bound]: [usize; 3],
     mode: Routed,
     idx_slot: u64,
+    window: &Option<RoutedWindow<'_>>,
 ) -> Result<Vec<Job>> {
     let ct = ids.grid()[1];
     let refs = ids.tensor_ref().encode();
-    let read = [
+    let mut read = vec![
         [
             record::READ_RUN,
             ((row / 32) * ct) as u32,
@@ -3686,6 +3709,25 @@ fn route_gathers(
         refs[0],
         refs[1],
     ];
+    // A window's zero tile, read beside the ids (both land before the first record reads them).
+    if let Some(w) = window {
+        if w.zero.rows > 32 || w.zero.cols > 32 || w.zero.elem != Elem::F32 {
+            return Err(TensorError::Shape(format!(
+                "a routed window's zero tile: one F32 tile, not [{}, {}] {:?}",
+                w.zero.rows, w.zero.cols, w.zero.elem
+            )));
+        }
+        let z = w.zero.tensor_ref().encode();
+        read.extend([
+            [record::READ_RUN, 0, 1, w.zero_slot as u32, 0, 1, 0, 0],
+            z[0],
+            z[1],
+        ]);
+    }
+    let (base, zero_at) = match window {
+        Some(w) => (w.base as u32, w.zero_slot as u32),
+        None => (0, 0),
+    };
     // Row `q` of the slot's tile, read as row 0 of an `idx_at` moved by its place in the face
     // layout (as `SELECT_ROWS` reads a row of indices).
     let q = row % 32;
@@ -3746,8 +3788,8 @@ fn route_gathers(
                         Routed::Columns => record::GATHER_INDEXED_COLUMNS,
                         Routed::Rows => record::GATHER_INDEXED_ROWS,
                     },
-                    0,
-                    0,
+                    base,
+                    zero_at,
                     0,
                 ]);
                 out.extend(rec);
