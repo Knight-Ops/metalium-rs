@@ -379,17 +379,9 @@ static HALVES_SWAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 
 static EXPERT_IDS_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether a routed product over experts dealt by expert reads each card's own through the mover's
-/// window (`record::GATHER_INDEXED`; T5's index window, the default) or through ids remapped by
-/// ops on each card (`TT_TP_EXPERT_WINDOW=0`: the window's A/B, deleted with the loser).
-fn expert_window() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TT_TP_EXPERT_WINDOW").map_or(true, |v| v != "0"))
-}
-
 /// Negative control (T5): card 1's local expert ids one expert off (each of its experts read as
-/// the next one down: its window from `held - 1`, or its ids remapped as `id - held + 1`), so a
-/// routed product over experts dealt by expert reads the wrong blocks on card 1.
+/// the next one down: `id - held + 1`), so a routed product over experts dealt by expert reads
+/// the wrong blocks on card 1.
 #[doc(hidden)]
 pub fn probe_expert_ids_one_off(on: bool) {
     EXPERT_IDS_OFF.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -1618,16 +1610,7 @@ where
                 x.dim, x.held
             )));
         }
-        // Each card's own experts: a window of the router's ids in the mover (the default), or
-        // the ids remapped by ops on each card (`TT_TP_EXPERT_WINDOW=0`, the window's A/B).
-        let (local, window) = match expert_window() {
-            true => {
-                let ids = self.rep_ids_mapped(ids, "a routed product's ids")?;
-                let off = usize::from(EXPERT_IDS_OFF.load(std::sync::atomic::Ordering::Relaxed));
-                (ids, [[0, x.held], [x.held - off, x.held]].map(Some))
-            }
-            false => (self.local_ids(ids, x.held)?, [None; 2]),
-        };
+        let local = self.local_ids(ids, x.held)?;
         let a_ids = match self.placed.get(&a) {
             Some(Placed::Local(l)) => l.ids,
             _ => self.rep_ids_mapped(a, "a routed product's A")?,
@@ -1635,8 +1618,8 @@ where
         let mut r = [(BufferId::MAX, [0usize; 2]); 2];
         for c in 0..2 {
             let s = self.mesh.card(c);
-            match self.bufs[c].matmul_routed_window(
-                s, a_ids[c], x.ids[c], local[c], row_k, block, mode, fidelity, window[c],
+            match self.bufs[c].matmul_routed(
+                s, a_ids[c], x.ids[c], local[c], row_k, block, mode, fidelity,
             ) {
                 Ok(p) => r[c] = p,
                 Err(e) => {

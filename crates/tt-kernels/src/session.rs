@@ -10630,41 +10630,12 @@ impl<T: Transport> Session<T> {
         a: &DramTensor,
         b: &DramTensor,
         ids: &DramTensor,
-        row_k: [usize; 2],
-        block: usize,
-        mode: tensor::Routed,
-        fidelity: Fidelity,
-        out_elem: tensor::Elem,
-    ) -> Result<DramTensor, TensorError> {
-        self.matmul_routed_window(a, b, ids, row_k, block, mode, fidelity, out_elem, None)
-    }
-
-    /// [`Session::matmul_routed`] over a window of the ids (`[base, count]`,
-    /// `docs/plans/tensor-parallelism.md` T5, experts dealt by expert): the ids `base..base + count`
-    /// name `b`'s first `count` blocks (a card's own experts); every other id's block is filled
-    /// with zeros in L1 (`record::GATHER_INDEXED`'s window, from [`Session::zero_row`]'s tile read
-    /// into a second slot beside the ids'), its weights never read. The same values as a block of
-    /// zeros in `b` read for those ids, bit for bit.
-    #[allow(clippy::too_many_arguments)]
-    pub fn matmul_routed_window(
-        &mut self,
-        a: &DramTensor,
-        b: &DramTensor,
-        ids: &DramTensor,
         [row, k]: [usize; 2],
         block: usize,
         mode: tensor::Routed,
         fidelity: Fidelity,
         out_elem: tensor::Elem,
-        window: Option<[usize; 2]>,
     ) -> Result<DramTensor, TensorError> {
-        let zero = match window {
-            Some(_) => Some(self.zero_row(
-                32 * tt_isa::dm::record::ZERO_TILES as usize,
-                tensor::Elem::F32,
-            )?),
-            None => None,
-        };
         let out = match out_elem {
             tensor::Elem::F32 => crate::matmul::Out::Fp32,
             tensor::Elem::BF16 => tensor::bf16_result(),
@@ -10712,23 +10683,11 @@ impl<T: Transport> Session<T> {
             .dram_state()
             .and_then(|d| tensor::pack_row(&mut d.alloc, a, units))
             .and_then(|work| self.execute_on(work, units, RESET_BUDGET))?;
-        // The indices' slot: the arena's last tile slot, out of every layout the jobs plan; a
-        // window's zero tiles the slots below it.
+        // The indices' slot: the arena's last tile slot, out of every layout the jobs plan.
         let end = crate::l1::arena().end;
         let slot = (end - tt_isa::dm::TILE_SLOT) & !(tt_isa::dram::ALIGN - 1);
-        let zero_slot = (slot - tt_isa::dm::record::ZERO_BYTES as u64) & !(tt_isa::dram::ALIGN - 1);
-        let low = if window.is_some() { zero_slot } else { slot };
-        let arena_was = crate::l1::set_arena_end(low);
-        let ring_was = (crate::l1::ring_end() > low).then(|| crate::l1::set_ring_end(Some(low)));
-        let routed_window =
-            window
-                .zip(zero.as_ref())
-                .map(|([base, count], zero)| tensor::RoutedWindow {
-                    base,
-                    count,
-                    zero,
-                    zero_slot,
-                });
+        let arena_was = crate::l1::set_arena_end(slot);
+        let ring_was = (crate::l1::ring_end() > slot).then(|| crate::l1::set_ring_end(Some(slot)));
         let work = self.dram_state().and_then(|d| {
             tensor::matmul_routed(
                 &mut d.alloc,
@@ -10743,7 +10702,6 @@ impl<T: Transport> Session<T> {
                 fidelity,
                 units,
                 slot,
-                routed_window,
                 out,
             )
         });
@@ -10757,11 +10715,7 @@ impl<T: Transport> Session<T> {
         let planned = crate::l1::take_planned();
         crate::l1::note_planned(crate::l1::Planned {
             top: planned.top.max(end),
-            need: planned.need
-                + match window {
-                    Some(_) => end - low,
-                    None => tt_isa::dm::TILE_SLOT,
-                },
+            need: planned.need + tt_isa::dm::TILE_SLOT,
         });
         let result = work.and_then(|work| self.execute_on(work, units, RESET_BUDGET));
         self.free(packed)?;

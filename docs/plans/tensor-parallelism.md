@@ -2206,10 +2206,17 @@ units). The window reads only a card's own experts:
 - **Prediction:** -2 to -4 ms a step (90.75 -> ~87-89 ms; the routed products' busiest card reads 5.06 of 8 blocks
   from GDDR on average, the other slots copied in its L1; the remap ops gone). **Kill:** less than 1.5 ms (the same
   day, ABBA) deletes the window and its code and records it in failed-approaches.
+- **Killed (2026-12-01), deleted** (code at `335b064`, `9819c83`): ABBA on `Tt` with BFP8, window 92.78 / 92.85 ms
+  against the remap's 91.04 / 90.98, **+1.8 ms**; with fills in runs of up to 11 slots, BFP4 on `TtBackend` 106.91
+  against 105.63 and BFP8 on `Tt` wrong (top-1 7.81%: not found). Bit for bit its oracle while it held (BFP4, both
+  forms); `step280`, `step12_mnist` on silicon, the mover's read gates on ttsim. Why: the routed products are bound by
+  each unit's fixed and unpack work, so the reads saved were worth ~2.9 ms at most, and a fill through the mover's
+  general entry path cost about what the batched read it replaced did. The remap (three small ops a visit) stays.
+  ([failed-approaches](../learnings/failed-approaches.md)).
 
-**Speed levers after it works** (each predicted before it is built): the index window in the mover (-3.6 ms of remap,
-and half the routed reads on average); the attention and message products split by `N`; the halves' sum fused into
-`mlp_sconv`'s first op.
+**Speed levers after it works** (each predicted before it is built): the step's op count and per-op cost (the profile:
+~3,700 ops a card at ~21 us; G2's fusion work, shared with one card) first; the attention and message products split
+by `N`; the halves' sum fused into `mlp_sconv`'s first op. The index window was tried and lost (above).
 
 ## Open questions
 

@@ -2138,12 +2138,10 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
             noc::wait(TXN);
             publish();
         }
-        // A window's block the tile does not hold: `A` read as the gather's, then `B`'s slots
-        // filled from the zero tile in this tile's L1 (`record::ZeroB`), after the reads.
-        let mut zero_b = None;
         if rec[0][0] == record::GATHER_INDEXED {
             // The `GATHER` its index makes, in place: expanded as any other.
-            zero_b = record::indexed_gather_in_place(&mut rec[..n], &mut |at| rd(at.into()))?;
+            let g = record::indexed_gather(&rec[..n], &mut |at| rd(at.into()))?;
+            rec[..5].copy_from_slice(&g);
             n = 5;
         }
         let prefetch = rec[0][0] == record::GATHER && rec[0][1] & record::GATHER_PREFETCH != 0;
@@ -2195,10 +2193,7 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
         if prefetch {
             set_read_txn(TXN);
         }
-        match (result, zero_b) {
-            (Ok(()), Some(z)) => z.fill(me, |e| record_entry(me, usable, e)),
-            (r, _) => r,
-        }
+        result
     }
 }
 

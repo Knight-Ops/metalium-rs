@@ -2412,40 +2412,13 @@ impl DramBuffers {
         mode: tt_kernels::tensor::Routed,
         fidelity: Fidelity,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.matmul_routed_window(s, a, b, ids, row_k, block, mode, fidelity, None)
-    }
-
-    /// [`DramBuffers::matmul_routed`] over a window of the ids (`Session::matmul_routed_window`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn matmul_routed_window<T: tt_device::Transport>(
-        &mut self,
-        s: &mut Session<T>,
-        a: BufferId,
-        b: BufferId,
-        ids: BufferId,
-        row_k: [usize; 2],
-        block: usize,
-        mode: tt_kernels::tensor::Routed,
-        fidelity: Fidelity,
-        window: Option<[usize; 2]>,
-    ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (ta, tb, ti) = (
             self.get(a)?.clone(),
             self.get(b)?.clone(),
             self.get(ids)?.clone(),
         );
         let c = s
-            .matmul_routed_window(
-                &ta,
-                &tb,
-                &ti,
-                row_k,
-                block,
-                mode,
-                fidelity,
-                Elem::F32,
-                window,
-            )
+            .matmul_routed(&ta, &tb, &ti, row_k, block, mode, fidelity, Elem::F32)
             .map_err(TtError::from)?;
         Ok(self.insert(c))
     }

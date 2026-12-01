@@ -297,8 +297,10 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
   **T5, Inkling 2 Mini on two cards, first form (2026-12-01, `tp-inkling`):** experts dealt by id, each card's routed
   `down` a `K` half, the rest replicated. BFP8 experts (which do not fit one card with traces) traced on cards 0 and 1:
   top-1 99.22% against HuggingFace (one card's BFP4: 92.19%), 90.75 ms a step against one card's BFP4 79.70 (+13.9%,
-  predicted 80-95, kill 110); BFP4 on two cards bit for bit its one-card oracle on `TtBackend`. Open: the profile of the
-  +11 ms; the mover's index window; `Tt`'s sigmoid fusing by context (below).
+  predicted 80-95, kill 110); BFP4 on two cards bit for bit its one-card oracle on `TtBackend`. Profiled (2026-12-01): the step is
+  bound by op count (~3,700 ops a card at ~21 us), not bytes; the mover's index window was built and lost its kill check
+  (+1.8 ms, deleted: failed-approaches). Open: op count and per-op cost (G2, shared with one card); `Tt`'s sigmoid fusing
+  by context (below).
 - [ ] **F2: one Ethernet hop** with the E1 movers, 4-16 KiB, no host (T1). The go/no-go for tensor parallelism (kill: a device-driven exchange above 15 us; tt-metal's all-gather ~5 us). F13: the QSFP topology.
 - [ ] **Per-card sessions on every tile, with a spread** (a `Fabric` opens one tile per chip today; T2).
 - [ ] **Fast card-to-card `to_device` over Ethernet** (a host round trip today; T1's queue mode, T3).
