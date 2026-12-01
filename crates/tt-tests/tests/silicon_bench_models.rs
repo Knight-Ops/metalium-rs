@@ -2611,22 +2611,36 @@ fn inkling_traced_generation() {
     use tt_models::quant::Format;
     let samples: usize = std::env::var("TT_GEN_SAMPLES").map_or(3, |v| v.parse().unwrap());
     let free = probe_free_ops();
+    // `TT_INKLING_EXPERTS=bfp8`: BFP8 experts (default BFP4). On a tensor-parallel device
+    // (`TT_TOPOLOGY=tp:0,1`) the experts are dealt by expert in two halves
+    // (`docs/plans/tensor-parallelism.md` T5); BFP8 fits only so.
+    let experts = match std::env::var("TT_INKLING_EXPERTS").as_deref() {
+        Ok("bfp8") => Format::Bfp8,
+        _ => Format::Bfp4,
+    };
     with_device(bench_config(), |d| {
         conditions(card());
+        let tp = burn_tt::tp::cards_of(&burn_tensor::Tensor::<burn_tt::Tt, 1>::zeros([1], &d)) > 1;
+        let config = tt_models::inkling::InklingConfig {
+            expert_halves: tp,
+            ..INKLING_2_MINI
+        };
         let (model, _) = Inkling::<burn_tt::Tt>::pretrained_for_inference(
-            &INKLING_2_MINI,
+            &config,
             burn_tt::Numerics::Performance,
-            Format::Bfp4,
+            experts,
             &d,
         )
         .unwrap();
+        let model = model.place_experts_if_halves().unwrap();
         burn_tt::set_capture_reuse(d, true).unwrap();
         // `TT_CHAIN_FUSION=0`: element-wise graphs not fused (G2.1's A/B in one build).
         let chains = match std::env::var("TT_CHAIN_FUSION").as_deref() {
             Ok("0") => ", chain fusion off",
             _ => "",
         };
-        let name = format!("inkling-2-mini, BFP4 experts{free}{chains}");
+        let cards = if tp { ", two cards" } else { "" };
+        let name = format!("inkling-2-mini, {experts:?} experts{cards}{free}{chains}");
         burn_tt::reset_fusion_counters();
         let t0 = Instant::now();
         let g =
@@ -2654,6 +2668,9 @@ fn inkling_traced_generation() {
             "host",
             Stats::of(steps),
         );
+        if std::env::var_os("TT_PROFILE").is_some() {
+            report_tp_profile(&name, &burn_tt::profile::profile_reports(d).unwrap());
+        }
         probe_free_ops_report(&free);
     });
     probe_free_ops_done();

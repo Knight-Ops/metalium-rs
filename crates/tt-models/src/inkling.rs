@@ -2060,6 +2060,14 @@ impl<B: Backend> Inkling<B> {
         Ok(self)
     }
 
+    /// [`Inkling::place_experts`] where the experts are in two halves; else the model as it is.
+    pub fn place_experts_if_halves(self) -> Result<Self, burn_tt::TtError> {
+        match self.config.expert_halves {
+            true => self.place_experts(),
+            false => Ok(self),
+        }
+    }
+
     pub fn config(&self) -> &InklingConfig {
         &self.config
     }
