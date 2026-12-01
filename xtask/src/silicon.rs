@@ -177,6 +177,16 @@ const LONG: &[(&str, u64)] = &[
         "silicon_tp_decode::a_withheld_gather_is_reported_not_hung",
         600,
     ),
+    // T5 (cards 0 and 1): Inkling 2 Mini loaded and traced twice (BFP4 on card 0, then on both),
+    // or with BFP8 experts on both after burn-flex's emulated teacher-forced run.
+    (
+        "silicon_tp_inkling::bfp4_experts_on_two_cards_are_the_one_card_oracles_bit_for_bit",
+        7200,
+    ),
+    (
+        "silicon_tp_inkling::bfp8_experts_on_two_cards_agree_with_transformers",
+        7200,
+    ),
     // G0's model-scale gate: the 1.7B's traced build (~10 min on card 0, `1795884839`'s first build
     // 635 s) and Qwen3.5-4B's first four layers, each capture's graph checked against its oracle.
     (

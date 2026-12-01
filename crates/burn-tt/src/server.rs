@@ -81,6 +81,11 @@ pub trait Engine {
     fn supports_dram(&self) -> bool {
         false
     }
+    /// How many cards this engine computes on as one device: 1, or 2 for a tensor-parallel
+    /// engine (`crate::tp::TpEngine`).
+    fn cards(&self) -> usize {
+        1
+    }
     /// A full F32 reduction computed by native kernels, staging through L1
     /// when this engine has no resident tensor storage. Never host arithmetic.
     fn full_reduce(
@@ -206,6 +211,21 @@ pub trait Engine {
     /// each card holds its heads' columns only (`docs/plans/tensor-parallelism.md` T4 v2). One
     /// card holds everything: nothing to do.
     fn place_heads(&mut self, _id: BufferId, _unit: usize) -> Result<(), TtError> {
+        Ok(())
+    }
+    /// Place a mixture-of-experts layer's expert matrix `id` by expert over a tensor-parallel
+    /// device's cards (`docs/plans/tensor-parallelism.md` T5 design v2): `experts` experts of
+    /// equal width along `dim` (1: `gate`/`up`, the experts' column blocks; 0: `down`, their row
+    /// blocks), laid out as two halves `[E0..h, Z, Eh..2h, Z]` (`h = experts / 2`, `Z` one zero
+    /// block), each card holding its half. Then read only by a routed product, each card over its
+    /// own experts (an id the card does not hold reads its zero block). One card holds
+    /// everything: nothing to do.
+    fn place_experts(
+        &mut self,
+        _id: BufferId,
+        _dim: usize,
+        _experts: usize,
+    ) -> Result<(), TtError> {
         Ok(())
     }
     /// `op(A) @ op(B)`, each operand transposed if asked and in its own storage format (F32,
@@ -3540,6 +3560,11 @@ pub(crate) fn supports_dram(device: TtDevice) -> bool {
     *known.get_or_init(|| run(device, |engine, _| engine.supports_dram()))
 }
 
+/// How many cards `device`'s engine computes on ([`Engine::cards`]).
+pub(crate) fn cards(device: TtDevice) -> usize {
+    run(device, |engine, _| engine.cards())
+}
+
 /// Does `device`'s engine take a batched matmul's layout
 /// ([`matmul_dram_batched_layout`])? Asked once an attachment; `false` for a
 /// mesh, whose batched products are its own.
@@ -5518,6 +5543,19 @@ pub(crate) fn place_split(
     try_run(device, move |engine, ids| {
         ids.healthy()?;
         engine.place_split(ids.get(id)?, dim, &segments)
+    })?
+}
+
+/// [`Engine::place_experts`] for buffer `id`, waited for.
+pub(crate) fn place_experts(
+    device: TtDevice,
+    id: BufferId,
+    dim: usize,
+    experts: usize,
+) -> Result<(), TtError> {
+    try_run(device, move |engine, ids| {
+        ids.healthy()?;
+        engine.place_experts(ids.get(id)?, dim, experts)
     })?
 }
 

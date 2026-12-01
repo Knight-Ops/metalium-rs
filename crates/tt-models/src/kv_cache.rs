@@ -170,6 +170,31 @@ impl<B: Backend> FixedCache<B> {
         dtype: DType,
         device: &B::Device,
     ) -> Self {
+        Self::zeros_placed(layers, layout, max_len, batch, dtype, device, true)
+    }
+
+    /// [`FixedCache::zeros_in`] kept whole on every card of a tensor-parallel device: for a model
+    /// whose attention such a device runs replicated, not by head (Inkling 2 Mini's, with a bias
+    /// and sinks: `docs/plans/tensor-parallelism.md` T5).
+    pub fn zeros_whole_in(
+        layers: usize,
+        layout: CacheLayout,
+        max_len: usize,
+        dtype: DType,
+        device: &B::Device,
+    ) -> Self {
+        Self::zeros_placed(layers, layout, max_len, 1, dtype, device, false)
+    }
+
+    fn zeros_placed(
+        layers: usize,
+        layout: CacheLayout,
+        max_len: usize,
+        batch: usize,
+        dtype: DType,
+        device: &B::Device,
+        by_heads: bool,
+    ) -> Self {
         assert!(layers >= 1, "a cache of no layers");
         assert!(batch >= 1, "a cache of no sequences");
         if let CacheLayout::HeadMajor { kv_heads, .. } = layout {
@@ -188,7 +213,7 @@ impl<B: Backend> FixedCache<B> {
         // On a tensor-parallel device each card holds its key/value heads' columns only: half the
         // cache a card (`burn_tt::tp::place_heads`; nothing on one card or another backend). A
         // head-major cache's heads are rows, not columns: it stays whole.
-        if let CacheLayout::PositionMajor { head_dim, .. } = layout {
+        if let (CacheLayout::PositionMajor { head_dim, .. }, true) = (layout, by_heads) {
             for t in &state {
                 burn_tt::tp::place_heads(t, head_dim)
                     .unwrap_or_else(|e| panic!("the KV cache placed by heads: {e}"));
