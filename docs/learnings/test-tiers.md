@@ -108,6 +108,39 @@ It ran only on the x4 simulator, since there are two cards. Four-chip ring cover
 - **Benchmarks:** burn-flex baseline figures from before 2026-10-29 were single-core
   ([scoreboard](performance-scoreboard.md)).
 
+## A forked child and the locks it inherits (2026-12-01)
+
+A forked child gets one thread, but it inherits every lock in the process. A lock that another
+parent thread held at the fork stays held in the child forever. `fork_scope`'s `GATE` keeps the
+parent's library work (`outside_fork`) out of the fork. It cannot reach the locks the standard
+library takes internally.
+
+- **The hang.** In `step85_convolution`, a child sat for 10 hours with 0 s of CPU (the
+  `barrier-declared-effects` gate run). Under load, eight parallel loops of that file stalled
+  five times in 20–54 iterations. Every core showed every child thread (12 rayon workers and
+  the `burn-tt` server thread) waiting in
+  `std::sys::pal::unix::stack_overflow::thread_info::set_current_info`. The test thread waited
+  for the server to say it was ready. The same signature was seen earlier as "a training gate's
+  child waiting on a futex, its server thread idle".
+- **The cause.** Since Rust 1.100, std takes a process-wide `Mutex` and a spin lock as each
+  thread starts and as it exits. They guard the table its stack-overflow handler reads. The
+  test harness starts and ends a thread for each test. A fork that lands while another test's
+  thread holds those locks gives a child in which no thread can ever start. A thread that is
+  preempted while holding the lock holds it for a whole time slice, so the hang shows up
+  under load (whole-suite runs) and almost never when the test runs alone.
+- **The fix.** Before running anything, the child starts one probe thread. If the probe does
+  not start within 5 s, the child exits with code 102 and the parent forks again (20 attempts,
+  then `ForkError::Inherited`). As a backstop, the parent waits on a pidfd for at most
+  `TT_FORK_TIMEOUT_SECS` (default an hour, `0` waits forever). After that it sends the child
+  `SIGABRT` and reports `ForkError::TimedOut`, so any other inherited lock fails the test
+  instead of hanging the suite.
+- **The gate.** `fork::tests::a_thread_start_lock_held_at_the_fork_is_not_inherited` makes
+  2,000 forks while three threads a core start and end threads. With the probe disabled, it
+  fails in two of three runs, with children killed by its alarm at forks 564 and 757.
+- **Finding the next one.** `ptrace_scope` is 1 here, so gdb cannot attach to a hung test.
+  Run with `ulimit -c unlimited`, send the stalled child `SIGABRT`, then open the core from
+  `/var/lib/apport/coredump/` with `gdb -batch -ex "thread apply all bt" <binary> <core>`.
+
 ## Where the simulator suite's time goes
 
 After the re-tiering (2026-10-29, release, binaries run one after another as `cargo test`
