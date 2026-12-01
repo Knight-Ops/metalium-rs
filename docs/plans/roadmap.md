@@ -373,6 +373,14 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   2026-11-28: `tt_kernels::graph`, every captured op's description mandatory, checked op by op against the residency
   graph (`step283_l2_graph`, ttsim and card 0 `1795889299`: the 1.7B's 226 captures and Qwen3.5-4B's 481; all 86 capturing ttsim test files under `TT_PROBE_L2_GRAPH=1`);
   decisions keyed by op and tile op, held to the plan pass's layout hash. G1 and G2 decide over it.
+- [ ] **G0b, barrier pruning checked against the declarations** (correctness;
+  [plan](kernel-ceiling-and-l2-graph.md#g0b-barrier-pruning-checked-against-the-declarations-off-roadmap-correctness-performance-neutral-by-design)).
+  2026-12-01, branch `barrier-declared-effects`: every fixed credit word owned (`Session` or `Agent`, unclassed does
+  not compile), and each declared tensor's GDDR extents checked against its op's moves (one no move reaches keeps the
+  barriers on both sides; the mesh exchange declares its tensors, `moved_by("E1")`). `step283` passes under
+  `TT_PROBE_L2_GRAPH=1` on silicon, and the 1.7B decode is flat against `main` (ABBA, 7.51 against 7.53 ms). Open:
+  **the L1 half** (planned captures' resident
+  tensors are not checked yet, and the plan must refuse agent-moved tensors); ordering inside a joined op (Inkling).
 - [ ] **G1, multicast channels and L1-sharded activations between products** (W2's L2 boxes). 2026-11-26: a strip
   in one NC entry built (the multicast +50%, products +0-1%); rows off the gap and W2's (2) bounded out; the `A`
   senders' gathers bind (+9% / +17% without them). `[7,8,7]` multicast 80.7 / 86.1 TFLOPS, the best HiFi2 H1.

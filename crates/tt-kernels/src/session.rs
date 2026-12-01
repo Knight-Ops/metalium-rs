@@ -7098,8 +7098,44 @@ impl<T: Transport> Session<T> {
             .map(|u| (u.tile.x(), u.tile.y()))
             .collect();
         let profiled = self.profiler.is_some();
-        let barriers = (prune || profiled || crate::barriers::probe_dir().is_some())
-            .then(|| crate::barriers::analyse(&capture, &coords));
+        // A planned capture's resident (and dropped) tensors are moved in L1, not GDDR: their
+        // declarations are not checked against the moves (the L1 half, roadmap).
+        let in_l1: std::collections::BTreeSet<crate::graph::TensorId> = match &capture.applied {
+            Some(applied) if capture.planned => applied
+                .plan
+                .resident()
+                .chain(applied.plan.dropped.iter().copied())
+                .filter_map(|t| allocs.get(t))
+                .map(crate::graph::TensorId::of)
+                .collect(),
+            _ => Default::default(),
+        };
+        let barriers = (prune || profiled || checking || crate::barriers::probe_dir().is_some())
+            .then(|| crate::barriers::analyse(&capture, &coords, &in_l1));
+        // Under `TT_PROBE_L2_GRAPH=1`, an op whose declared tensor none of its moves reaches, and
+        // which names no agent that moves it, is a declaration or a footprint the analysis gets
+        // wrong: its barriers are kept, which is safe but costs a replay what pruning saves. A
+        // refused planned capture is not checked: its plan stopped applying partway, so the ops
+        // before that moved its tensors into L1 and nothing names them, and it is discarded.
+        if let (true, Some(a)) = (
+            checking && capture.failed.is_none() && refused.is_none(),
+            &barriers,
+        ) {
+            let wrong: Vec<String> = a
+                .unseen
+                .iter()
+                .filter(|(k, _)| capture.ops[*k].desc.agent.is_none())
+                .map(|(k, t)| {
+                    let op = &capture.ops[*k];
+                    format!("op {k} `{}` ({}): {t:?}", op.label, op.desc.name)
+                })
+                .collect();
+            assert!(
+                wrong.is_empty(),
+                "TT_PROBE_L2_GRAPH: declared tensors no move reaches:\n{}",
+                wrong.join("\n")
+            );
+        }
         // In the profile mode, which writes the next op leaves alone (F3's ceiling): set before
         // pruning, which sums them over the ops it merges.
         if let (true, Some(a)) = (profiled, &barriers) {
@@ -8845,7 +8881,7 @@ impl<T: Transport> Session<T> {
         );
         if input.cols > 32 {
             // A tile column after the first reloads the output tile the one before wrote.
-            desc.reads.push(crate::graph::TensorId::of(&out.placement));
+            desc.reads.push(crate::graph::Declared::of(&out.placement));
         }
         let result = crate::index::jobs(
             &input.placement,
@@ -11230,7 +11266,8 @@ impl<T: Transport> Session<T> {
         self.submit_jobs_on(jobs, desc, units, budget)
     }
 
-    /// Jobs for unit 0 alone: `crate::mesh`'s ring-and-wait op.
+    /// Jobs for unit 0 alone: `crate::mesh`'s ring-and-wait op, which `desc` says what it
+    /// exchanges.
     pub(crate) fn submit_jobs_on_first(
         &mut self,
         jobs: Vec<tensor::Job>,

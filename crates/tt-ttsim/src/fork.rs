@@ -26,6 +26,11 @@ pub enum ForkError {
     Exited(i32),
     /// The child was killed by a signal.
     Signalled(i32),
+    /// The child ran past its limit (`TT_FORK_TIMEOUT_SECS`) and was aborted.
+    TimedOut(std::time::Duration),
+    /// Every child of every attempt inherited a lock no thread of its holds
+    /// (see [`fork_scope`]), so none could start a thread.
+    Inherited(u32),
 }
 
 impl std::fmt::Display for ForkError {
@@ -45,6 +50,17 @@ impl std::fmt::Display for ForkError {
             ForkError::Signalled(sig) => {
                 write!(f, "the forked child was killed by signal {sig}")
             }
+            ForkError::TimedOut(limit) => write!(
+                f,
+                "the forked child ran past {} s (TT_FORK_TIMEOUT_SECS; 0 waits forever) and was \
+                 sent SIGABRT: with core dumps on, its core holds every thread's stack",
+                limit.as_secs()
+            ),
+            ForkError::Inherited(attempts) => write!(
+                f,
+                "{attempts} forked children in a row could not start a thread: each inherited \
+                 a thread-start lock held by a parent thread at the fork"
+            ),
         }
     }
 }
@@ -54,6 +70,25 @@ impl std::error::Error for ForkError {}
 /// Exit code used when the closure panics, to distinguish that from a libttsim
 /// `_Exit` (which uses 1).
 const PANIC_EXIT_CODE: i32 = 101;
+
+/// Exit code of a child that could not start a thread ([`threads_start`]): it
+/// ran nothing of the caller's, and the parent forks again.
+const INHERITED_EXIT_CODE: i32 = 102;
+
+/// Forks [`fork_scope`] tries before it reports [`ForkError::Inherited`]. A
+/// lock is held for microseconds a thread start, so one retry almost always
+/// does; many in a row mean something else holds thread starts.
+const FORK_ATTEMPTS: u32 = 20;
+
+/// How long a child waits for its probe thread to start. A thread starts in
+/// microseconds; one blocked on an inherited lock never does. Generous for a
+/// loaded host: a false alarm costs one retry, not a failure.
+const PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long the parent waits for a child before it aborts it, unless
+/// `TT_FORK_TIMEOUT_SECS` says otherwise (`0`: forever). Past any simulator
+/// gate's run, short of a suite that hangs overnight.
+const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// Held exclusively for the instant of every `fork`, and shared by
 /// [`outside_fork`] while a parent thread does library work.
@@ -66,6 +101,14 @@ const PANIC_EXIT_CODE: i32 = 101;
 /// forks is exactly that. Seen once in the end-to-end tier: a training gate's
 /// child waiting on a futex, its server thread idle, for ten minutes; every
 /// test passed alone.
+///
+/// The gate cannot hold locks the standard library takes inside itself. One
+/// such is taken by every thread as it starts and as it exits (the table its
+/// stack-overflow handler reads, `std::sys::pal::unix::stack_overflow::
+/// thread_info`, Rust 1.100): the test harness starts and ends a thread a test,
+/// so a fork can land while another test's thread holds it, and every thread
+/// the child then starts waits forever. [`fork_scope`]'s child checks for that
+/// before running anything ([`threads_start`]) and the parent forks again.
 static GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// Run `f` in the parent -- library work a test does outside any
@@ -93,7 +136,37 @@ pub fn outside_fork<R>(f: impl FnOnce() -> R) -> R {
 ///
 /// The child inherits the parent's buffered stdio, so both streams are flushed
 /// before forking to avoid duplicated output.
+///
+/// A child that cannot start a thread (a lock inside the standard library held
+/// across the fork; see `GATE`) exits before running `f`, and the parent forks
+/// again. A child that runs past `TT_FORK_TIMEOUT_SECS` (an hour unless set;
+/// `0` waits forever) is aborted and reported, so a deadlock fails the test
+/// rather than hanging the suite.
 pub fn fork_scope<F: FnOnce()>(f: F) -> Result<(), ForkError> {
+    fork_scope_within(timeout(), f)
+}
+
+/// [`fork_scope`] with its limit given.
+fn fork_scope_within<F: FnOnce()>(
+    limit: Option<std::time::Duration>,
+    f: F,
+) -> Result<(), ForkError> {
+    let mut f = Some(f);
+    for _ in 0..FORK_ATTEMPTS {
+        match fork_once(&mut f, limit) {
+            Err(ForkError::Exited(INHERITED_EXIT_CODE)) => continue,
+            other => return other,
+        }
+    }
+    Err(ForkError::Inherited(FORK_ATTEMPTS))
+}
+
+/// One fork of [`fork_scope`]: the child takes `f` (the parent's stays, for
+/// another attempt).
+fn fork_once<F: FnOnce()>(
+    f: &mut Option<F>,
+    limit: Option<std::time::Duration>,
+) -> Result<(), ForkError> {
     use std::io::Write;
 
     // Anything still buffered would otherwise be written twice: once by the child
@@ -117,6 +190,11 @@ pub fn fork_scope<F: FnOnce()>(f: F) -> Result<(), ForkError> {
         0 => {
             // Child. Never return from here: unwinding past a fork point would run
             // the parent's test harness a second time in this address space.
+            if !threads_start() {
+                // SAFETY: as below; nothing of the caller's has run.
+                unsafe { libc::_exit(INHERITED_EXIT_CODE) }
+            }
+            let f = f.take().expect("a child runs the closure once");
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| in_fresh_pool(f)));
             let _ = io::stdout().flush();
@@ -128,13 +206,7 @@ pub fn fork_scope<F: FnOnce()>(f: F) -> Result<(), ForkError> {
             unsafe { libc::_exit(code) }
         }
         pid => {
-            let mut status: libc::c_int = 0;
-            // SAFETY: `pid` is a live child of this process; `status` is a valid
-            // pointer to an int.
-            let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
-            if rc == -1 {
-                return Err(ForkError::Wait(io::Error::last_os_error()));
-            }
+            let status = wait_for(pid, limit)?;
             if libc::WIFEXITED(status) {
                 match libc::WEXITSTATUS(status) {
                     0 => Ok(()),
@@ -145,6 +217,102 @@ pub fn fork_scope<F: FnOnce()>(f: F) -> Result<(), ForkError> {
             } else {
                 Err(ForkError::Exited(-1))
             }
+        }
+    }
+}
+
+/// Whether this (just forked) process can start a thread: false if one waits
+/// on a lock the fork copied held ([`GATE`]'s note), which nothing in this
+/// process will ever release. The child has one thread here, so a start that
+/// does not come within [`PROBE_WAIT`] is that.
+fn threads_start() -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let Ok(probe) = std::thread::Builder::new()
+        .name("fork probe".into())
+        .spawn(move || {
+            let _ = tx.send(());
+        })
+    else {
+        return false;
+    };
+    if rx.recv_timeout(PROBE_WAIT).is_err() {
+        return false;
+    }
+    // Its exit takes the same lock, now known free.
+    probe.join().is_ok()
+}
+
+/// `TT_FORK_TIMEOUT_SECS`, else [`DEFAULT_TIMEOUT`]; `None` waits forever.
+fn timeout() -> Option<std::time::Duration> {
+    match std::env::var("TT_FORK_TIMEOUT_SECS") {
+        Ok(v) => match v.trim().parse::<u64>() {
+            Ok(0) => None,
+            Ok(s) => Some(std::time::Duration::from_secs(s)),
+            Err(_) => panic!("TT_FORK_TIMEOUT_SECS={v:?} is not a whole number of seconds"),
+        },
+        Err(_) => Some(DEFAULT_TIMEOUT),
+    }
+}
+
+/// Wait for child `pid` and return its status; past `limit`, abort it
+/// (`SIGABRT`, so a core shows where it stood) and report [`ForkError::TimedOut`].
+fn wait_for(
+    pid: libc::pid_t,
+    limit: Option<std::time::Duration>,
+) -> Result<libc::c_int, ForkError> {
+    if let Some(limit) = limit {
+        // SAFETY: `pidfd_open` takes a pid and flags and returns a new descriptor or -1.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as libc::c_int;
+        if fd < 0 {
+            return Err(ForkError::Wait(io::Error::last_os_error()));
+        }
+        let deadline = std::time::Instant::now() + limit;
+        let exited = loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break false;
+            }
+            let mut p = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ms = left.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            // SAFETY: `p` is one valid pollfd.
+            match unsafe { libc::poll(&mut p, 1, ms) } {
+                n if n > 0 => break true,
+                0 => continue,
+                _ => {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        // SAFETY: `fd` is ours.
+                        unsafe { libc::close(fd) };
+                        return Err(ForkError::Wait(e));
+                    }
+                }
+            }
+        };
+        // SAFETY: `fd` is ours.
+        unsafe { libc::close(fd) };
+        if !exited {
+            // SAFETY: `pid` is a live child of this process.
+            unsafe { libc::kill(pid, libc::SIGABRT) };
+            let mut status = 0;
+            // SAFETY: as below.
+            unsafe { libc::waitpid(pid, &mut status, 0) };
+            return Err(ForkError::TimedOut(limit));
+        }
+    }
+    let mut status: libc::c_int = 0;
+    loop {
+        // SAFETY: `pid` is a live (or exited, unreaped) child of this process;
+        // `status` is a valid pointer to an int.
+        if unsafe { libc::waitpid(pid, &mut status, 0) } != -1 {
+            return Ok(status);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(ForkError::Wait(e));
         }
     }
 }
@@ -197,6 +365,60 @@ mod tests {
         });
         worker.join().unwrap();
         r.expect("the child must get the lock the parent's work released");
+    }
+
+    /// The hazard [`threads_start`] exists for: std's thread-start lock, which
+    /// `GATE` cannot hold, held by a parent thread at the fork. A thread here
+    /// starts and ends threads without pause, as the test harness does a test;
+    /// every child must still start one. (Without the check, children wait
+    /// forever within a few hundred forks; the alarm turns that into a failure.)
+    #[test]
+    fn a_thread_start_lock_held_at_the_fork_is_not_inherited() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static STOP: AtomicBool = AtomicBool::new(false);
+        // Oversubscribed, as a loaded suite is: a thread preempted inside the
+        // lock holds it for a time slice, not a microsecond.
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()) * 3;
+        let churn: Vec<_> = (0..threads)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    while !STOP.load(Ordering::Relaxed) {
+                        std::thread::spawn(|| {}).join().unwrap();
+                    }
+                })
+            })
+            .collect();
+        let mut failed = None;
+        for i in 0..2000 {
+            let r = fork_scope_within(None, || {
+                // SAFETY: arms a signal for this child only; nothing else uses it.
+                unsafe { libc::alarm(10) };
+                std::thread::spawn(|| {}).join().unwrap();
+            });
+            if let Err(e) = r {
+                failed = Some(format!("fork {i}: {e}"));
+                break;
+            }
+        }
+        STOP.store(true, Ordering::Relaxed);
+        for t in churn {
+            t.join().unwrap();
+        }
+        assert_eq!(failed, None);
+    }
+
+    /// A child that never ends is aborted at its limit and reported, not
+    /// waited for.
+    #[test]
+    fn a_child_past_its_limit_is_aborted() {
+        let start = std::time::Instant::now();
+        let err = fork_scope_within(Some(std::time::Duration::from_secs(1)), || loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        })
+        .expect_err("a child that never ends must time out");
+        assert!(matches!(err, ForkError::TimedOut(_)), "{err:?}");
+        assert!(err.to_string().contains("TT_FORK_TIMEOUT_SECS"));
+        assert!(start.elapsed() < std::time::Duration::from_secs(30));
     }
 
     #[test]

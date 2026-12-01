@@ -427,9 +427,8 @@ pub(crate) fn copy_into(
     let mut desc =
         crate::graph::OpDesc::placed("bf16 copy_into", [&src.placement], [&dst.placement]);
     // An edge tile of more than one batch reads back what the batch before wrote.
-    let dst_id = crate::graph::TensorId::of(&dst.placement);
-    if edge_desc.reads.contains(&dst_id) {
-        desc.reads.push(dst_id);
+    if edge_desc.reads_id(crate::graph::TensorId::of(&dst.placement)) {
+        desc.reads.push(crate::graph::Declared::of(&dst.placement));
     }
     let jobs = (0..dst.tile_count())
         .map(|tile| {
