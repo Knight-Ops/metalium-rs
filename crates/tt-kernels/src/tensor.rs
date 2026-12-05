@@ -8137,6 +8137,145 @@ pub fn repack(
 /// together.
 const REPACK_SLOTS: usize = 32;
 
+/// A `[1, n]` row of 32-bit datums `t` laid out `[rows, cols]` row-major (`cols` a multiple of 32,
+/// `rows` the fewest that hold `n`), the positions past `n` set to `fill`'s bits: a wide row's
+/// tiles, which hold one row of 32 each, folded into tiles that hold 32 (a 200,058-token
+/// vocabulary's logits are 6,252 tiles as a row, 224 folded). Built from the geometry alone, a
+/// batch an output tile: its 32 rows' source tiles read (each row is one source tile's first row,
+/// two face rows of 64 bytes) into [`REPACK_SLOTS`] slots, then two copies a row; a tile holding
+/// a position past `n` filled first (`op::FILL`, then a word copied into the one datum it skips).
+/// Where [`repack`] builds a source an element (host work by the element, ~11 ms for 200k), this
+/// builds a few entries a row. Bit for bit.
+pub fn fold_row(
+    alloc: &mut DramAlloc,
+    t: &DramTensor,
+    [rows, cols]: [usize; 2],
+    fill: u32,
+) -> Result<Work> {
+    use tt_isa::dm::{face_index, fill as fill_param, op, TILE_DATA};
+    let n = t.cols;
+    if t.rows != 1
+        || n == 0
+        || cols == 0
+        || cols % 32 != 0
+        || rows != n.div_ceil(cols)
+        || !matches!(t.elem, Elem::F32 | Elem::I32)
+    {
+        return Err(TensorError::Shape(format!(
+            "a row fold of [{}, {}] {:?} into [{rows}, {cols}]: a 32-bit row, 32-column multiples, \
+             the fewest rows that hold it",
+            t.rows, t.cols, t.elem
+        )));
+    }
+    let mut req = crate::l1::Requirements::new(1);
+    let input = req.scratch(
+        "row fold source tiles",
+        REPACK_SLOTS as u64 * TILE_SLOT,
+        64,
+        0..1,
+    );
+    let output = req.scratch("row fold destination tile", TILE_SLOT, 64, 0..1);
+    let layout = req
+        .plan(crate::l1::arena())
+        .map_err(|e| TensorError::Shape(e.to_string()))?;
+    let (input, output) = (layout.addr(input), layout.addr(output));
+    let out = DramTensor::alloc_elem(alloc, rows, cols, t.elem)?;
+    let [rt, ct] = out.grid();
+    let copy = |src: u64, dst: u64, count: usize| {
+        [
+            op::COPY_WORDS,
+            src as u32,
+            dst as u32,
+            count as u32,
+            4,
+            4,
+            0,
+            0,
+        ]
+    };
+    let mut jobs = Vec::new();
+    for i in 0..rt {
+        for j in 0..ct {
+            let mut read = Vec::new();
+            let mut copies = Vec::new();
+            // Positions past `n` in this tile's logical rows: filled before the copies land.
+            let last = (i * 32 + 31).min(rows - 1);
+            if (last * cols + j * 32 + 32) > n {
+                copies.push([
+                    op::FILL,
+                    fill,
+                    fill_param::param(1, 1),
+                    output as u32,
+                    0,
+                    0,
+                    0,
+                    0,
+                ]);
+                copies.push(copy(
+                    output + TILE_DATA + 4 * face_index(0, 1) as u64,
+                    output + TILE_DATA,
+                    1,
+                ));
+            }
+            for r in 0..32.min(rows - i * 32) {
+                let start = (i * 32 + r) * cols + j * 32;
+                if start >= n {
+                    break;
+                }
+                let count = 32.min(n - start);
+                // A slot a row: 32 rows, [`REPACK_SLOTS`] slots.
+                let slot = input + r as u64 * TILE_SLOT;
+                let src = t.tile(0, start / 32);
+                // The source's first row: face 0's row 0 (16 words), face 1's row 0 (16 more).
+                for (face_col, words) in [(0usize, count.min(16)), (16, count.saturating_sub(16))] {
+                    if words == 0 {
+                        continue;
+                    }
+                    let lo = TILE_DATA + 4 * face_index(0, face_col) as u64;
+                    let (lo64, hi64) = (lo / 64 * 64, (lo + 4 * words as u64).next_multiple_of(64));
+                    read.push([
+                        op::READ,
+                        src.channel().index() as u32,
+                        0,
+                        (src.offset() + lo64) as u32,
+                        (slot + lo64) as u32,
+                        (hi64 - lo64) as u32,
+                        0,
+                        0,
+                    ]);
+                    copies.push(copy(
+                        slot + lo,
+                        output + TILE_DATA + 4 * face_index(r, face_col) as u64,
+                        words,
+                    ));
+                }
+            }
+            read.append(&mut copies);
+            let write = vec![
+                [
+                    record::WRITE_RUN,
+                    (i * ct + j) as u32,
+                    1,
+                    output as u32,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                out.tensor_ref().encode()[0],
+                out.tensor_ref().encode()[1],
+            ];
+            jobs.push(vec![Step::Transfer {
+                what: "row fold",
+                depth: 1,
+                batches: vec![TransferBatch { read, write }],
+            }]);
+        }
+    }
+    let desc = crate::graph::OpDesc::new("fold_row", [t], [&out]);
+    Ok(Work { out, jobs, desc })
+}
+
 /// Assemble raw datums from multiple resident tensors using static geometry.
 pub fn repack_many(
     alloc: &mut DramAlloc,

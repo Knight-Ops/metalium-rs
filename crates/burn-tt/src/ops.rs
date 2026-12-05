@@ -1109,11 +1109,103 @@ fn scatter_add_columns_native(
     >>::float_reshape(out, shape.into()))
 }
 
+/// `gather(dim, tensor, indices)` as row lookups of single elements, in host work and card
+/// work linear in the table and the indices: each output's flat element id computed on the card
+/// (its other coordinates' offset, cached by geometry, plus `indices * stride`), then
+/// `select_rows_native` from `tensor` viewed as one element a row. The indices are checked first
+/// by their own lookup in a `0..shape[dim]` column, so an index outside the axis is the mover's
+/// `DOMAIN` (queued as the device's failure, which every later read reports) and never another
+/// row's element. `None` where the staged gather is no dearer (its host work is
+/// `outputs x shape[dim]` addresses, this one's `table + outputs`), or for what `select_rows`
+/// does not take: the caller stages it.
+fn gather_flat(dim: usize, tensor: &TtTensor, indices: &TtTensor) -> Option<TtTensor> {
+    let shape = tensor.shape().to_vec();
+    let out = indices.shape().to_vec();
+    let n: usize = out.iter().product();
+    let total: usize = shape.iter().product();
+    let extent = *shape.get(dim)?;
+    if n == 0
+        || total == 0
+        || total > i32::MAX as usize
+        || indices.dtype() != DType::I32
+        || tensor.device != indices.device
+        || !tensor.is_storable()
+        || !indices.is_storable()
+        || (tensor.elem().is_none() && tensor.dtype() != DType::BF16)
+        || !crate::server::supports_dram(tensor.device)
+        || (n as u128) * (extent as u128) <= (total + n) as u128
+    {
+        return None;
+    }
+    let device = tensor.device;
+    let index = index::restack(indices, vec![n]);
+    // The check: `0..extent` looked up by every index (its result is the index itself).
+    let column = nhwc::cached_metadata(
+        device,
+        "gather: an axis's positions",
+        vec![extent],
+        [extent, 1],
+        burn_backend::Shape::new([extent, 1]),
+        DType::I32,
+        || (0..extent as u32).collect(),
+    );
+    let checked = select_rows_native(&column, &index)?;
+    drop(checked);
+    // Each output's offset from its coordinates off the axis, in the table's row-major order.
+    let mut strides = vec![1usize; shape.len()];
+    for d in (0..shape.len() - 1).rev() {
+        strides[d] = strides[d + 1] * shape[d + 1];
+    }
+    let mut key = shape.clone();
+    key.push(usize::MAX);
+    key.extend_from_slice(&out);
+    key.push(dim);
+    let offsets = (0..shape.len()).any(|d| d != dim && out[d] > 1);
+    let scaled = if strides[dim] == 1 {
+        index
+    } else {
+        int::int_mul_scalar(index, (strides[dim] as i32).into())
+    };
+    let flat = if offsets {
+        let base = nhwc::cached_metadata(
+            device,
+            "gather: offsets off the axis",
+            key,
+            [1, n],
+            burn_backend::Shape::new([n]),
+            DType::I32,
+            || {
+                (0..n)
+                    .map(|e| {
+                        let (mut rest, mut at) = (e, 0);
+                        for d in (0..out.len()).rev() {
+                            if d != dim {
+                                at += (rest % out[d]) * strides[d];
+                            }
+                            rest /= out[d];
+                        }
+                        at as u32
+                    })
+                    .collect()
+            },
+        );
+        int::int_add(base, scaled)
+    } else {
+        scaled
+    };
+    let table = index::restack(tensor, vec![total, 1]);
+    let picked = select_rows_native(&table, &flat)?;
+    Some(index::restack(&picked, out))
+}
+
 fn gather_native(dim: usize, tensor: TtTensor, indices: TtTensor) -> TtTensor {
     if dim + 1 == tensor.shape().num_dims() {
         if let Some(picked) = pick_columns_native(&tensor, &indices) {
             return picked;
         }
+    }
+    if let Some(picked) = gather_flat(dim, &tensor, &indices) {
+        return picked;
     }
     let shape = tensor.shape().to_vec();
     let output = indices.shape().to_vec();
@@ -4623,6 +4715,100 @@ pub fn top_k_ids<B: burn_backend::Backend>(
         DType::I32,
     );
     cast(Tensor::<crate::TtBackend, 2, Int>::from_primitive(ids))
+}
+
+/// `x` whole on every card its device computes on, now: on a tensor-parallel device a result a trace
+/// left split by columns (a column-parallel head's logits) is joined by its in-place exchange, so a
+/// capture that reads it next holds per-card ops alone, with no exchange of its own (a sampled
+/// choice captured after a step, `tt_models::generate::TracedGenerator`). Nothing on one card.
+pub fn gather_whole(x: &TtTensor) -> Result<(), crate::TtError> {
+    if !crate::server::supports_dram(x.device) {
+        return Ok(());
+    }
+    let d = x.to_dram();
+    crate::server::gather_whole(x.device, d.buffer.id)
+}
+
+/// `x` (`[1, n]`, F32) laid out `[ceil(n / cols), cols]` row-major (`cols` a multiple of 32), the
+/// positions past `n` `fill`, on the card as one op (`Session::fold_row`): a wide row's tiles, which
+/// hold one row of 32 each, folded into tiles that hold 32, with host work a few entries a row
+/// where a reshape (a repack) builds one an element and a `cat`'s padding more. A sampled token's
+/// logits laid out for its cut-offs (`tt_models::generate::choose`: a 200,058-token row is 6,252
+/// tiles, folded 224). Bit for bit `cat([x, fill...]).reshape(..)`. `None` on another backend or
+/// for a row it does not take (not a stored F32 row), for the caller to compose.
+pub fn fold_row<B: burn_backend::Backend>(
+    x: &burn_tensor::Tensor<B, 2>,
+    cols: usize,
+    fill: f32,
+) -> Option<burn_tensor::Tensor<B, 2>> {
+    use burn_tensor::{Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    let [one, n] = x.dims();
+    if one != 1 || n == 0 || cols == 0 || cols % 32 != 0 || x.dtype() != DType::F32 {
+        return None;
+    }
+    let rows = n.div_ceil(cols);
+    // In `Tt`'s fusion stream: one custom op, run on `TtBackend` where the stream reaches it.
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        let x: Tensor<crate::Tt, 2> = cast(x.clone())?;
+        let TensorPrimitive::Float(fx) = x.into_primitive() else {
+            return None;
+        };
+        let out = crate::fusion::custom::register(
+            "burn-tt:fold_row",
+            vec![fx],
+            &[(burn_backend::Shape::new([rows, cols]), DType::F32)],
+            std::sync::Arc::new(move |desc, h| {
+                let ([x], [out]) = desc.as_fixed::<1, 1>();
+                let x = Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(
+                    h.get_float_tensor::<crate::TtBackend>(x),
+                ));
+                let folded = fold_row(&x, cols, fill).expect("a fold the stream took");
+                h.register_float_tensor::<crate::TtBackend>(
+                    &out.id,
+                    folded.into_primitive().tensor(),
+                );
+            }),
+        );
+        return cast(Tensor::<crate::Tt, 2>::from_primitive(
+            TensorPrimitive::Float(out.into_iter().next()?),
+        ));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
+        return None;
+    }
+    let x: Tensor<crate::TtBackend, 2> = cast(x.clone())?;
+    let TensorPrimitive::Float(t) = x.into_primitive() else {
+        return None;
+    };
+    if !t.is_stored_f32() || !crate::server::supports_dram(t.device) {
+        return None;
+    }
+    let d = plain_dram(&t);
+    if [d.buffer.rows, d.buffer.cols] != [1, n] {
+        return None;
+    }
+    let device = t.device;
+    let _op = crate::report::enter("fold_row", true);
+    let (id, dims) = crate::server::fold_row(device, d.buffer.id, [rows, cols], fill.to_bits());
+    crate::report::made(true);
+    let out = device_result_shaped(
+        device,
+        id,
+        dims,
+        burn_backend::Shape::new([rows, cols]),
+        DType::F32,
+    );
+    cast(Tensor::<crate::TtBackend, 2>::from_primitive(
+        TensorPrimitive::Float(out),
+    ))
 }
 
 /// A routed product on the card as one op (`Session::matmul_routed`; `docs/completed-plans/sparse-moe.md`):

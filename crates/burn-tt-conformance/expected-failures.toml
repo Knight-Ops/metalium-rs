@@ -82,7 +82,6 @@ tests = [
     "tensor::tensor::float::linalg::det::test_det_300x300_all_zeros",
     "tensor::tensor::float::linalg::det::test_det_300x300_identity_matrix",
     "tensor::tensor::float::module::ctc::test_ctc_loss_long_mixed_input_lengths",
-    "tensor::tensor::float::module::ctc::test_ctc_loss_long_sequence",
     "tensor::tensor::float::ops::transaction::should_support_transaction",
 ]
 
@@ -112,6 +111,5 @@ tests = [
     "tensor_f16::f16::linalg::lu::test_lu_medium_tall",
     "tensor_f16::f16::linalg::lu::test_lu_medium_wide",
     "tensor_f16::f16::module::ctc::test_ctc_loss_long_mixed_input_lengths",
-    "tensor_f16::f16::module::ctc::test_ctc_loss_long_sequence",
     "tensor_f16::f16::ops::transaction::should_support_transaction",
 ]

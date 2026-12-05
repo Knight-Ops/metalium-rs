@@ -1728,7 +1728,8 @@ pub mod error {
     /// An entry or record the mover's direction does not run: a GDDR write on
     /// RISCV B, which only reads (`Mover::permits`).
     pub const DIRECTION: u32 = 10;
-    /// A native arithmetic operation rejected a logical input (division by zero).
+    /// A native operation rejected a logical input: a division by zero, or an index outside
+    /// its table (an indexed copy's or a row lookup's).
     pub const DOMAIN: u32 = 11;
     // 12 is retired, never to be reused: a host-encoded read that failed the card's checksum
     // (`ENCODED`), deleted on 2026-11-28 with the fast read mode.
@@ -1736,6 +1737,26 @@ pub mod error {
     /// ([`super::record::REF_BY_COLUMN`]) anywhere but a [`super::record::GATHER`], or a reader's
     /// L1 order by column ([`super::record::REF_L1_BY_COLUMN`]) on what cannot take it.
     pub const LAYOUT: u32 = 13;
+
+    /// A code's name, for reports.
+    pub const fn name(code: u32) -> &'static str {
+        match code {
+            NONE => "none",
+            OP => "OP",
+            RANGE => "RANGE",
+            PORT => "PORT",
+            ALIGNMENT => "ALIGNMENT",
+            LENGTH => "LENGTH",
+            ROLE => "ROLE",
+            GENERATION => "GENERATION",
+            PROGRAM => "PROGRAM",
+            PEER => "PEER",
+            DIRECTION => "DIRECTION",
+            DOMAIN => "DOMAIN",
+            LAYOUT => "LAYOUT",
+            _ => "unknown",
+        }
+    }
 }
 
 /// A descriptor, as both sides see it.

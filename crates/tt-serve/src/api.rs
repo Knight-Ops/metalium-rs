@@ -1,0 +1,693 @@
+//! OpenAI's HTTP API over the engine: `/v1/models`, `/v1/chat/completions`, `/v1/completions`,
+//! each streamed as server-sent events when asked.
+//!
+//! What is not served is refused by name (HTTP 400), never ignored: more than one choice (`n`),
+//! log probabilities, tool calls, JSON modes, `echo`, `suffix`, `best_of`, a prompt of several
+//! strings.
+
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio_stream::wrappers::UnboundedReceiverStream;
+use tt_models::generate::{check_sampler, Sampler};
+
+use crate::engine::{room, Event, Finish, Job};
+use crate::text::{Delta, Reply, StopStrings, Text};
+
+/// What the handlers share.
+pub struct AppState {
+    /// The served model's name (`model` in requests and responses).
+    pub model: String,
+    pub text: Text,
+    /// The engine's queue.
+    pub jobs: mpsc::Sender<Job>,
+    /// The engine's cache positions: a prompt and its reply fit in them.
+    pub max_len: usize,
+    pub created: u64,
+}
+
+/// The server's routes over `state`.
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/completions", post(completions))
+        .with_state(state)
+}
+
+/// An OpenAI-shaped error.
+#[derive(Debug)]
+pub struct ApiError {
+    status: StatusCode,
+    kind: &'static str,
+    code: Option<&'static str>,
+    param: Option<&'static str>,
+    message: String,
+}
+
+impl ApiError {
+    fn invalid(message: impl Into<String>) -> Self {
+        ApiError {
+            status: StatusCode::BAD_REQUEST,
+            kind: "invalid_request_error",
+            code: None,
+            param: None,
+            message: message.into(),
+        }
+    }
+
+    fn unsupported(param: &'static str, message: impl Into<String>) -> Self {
+        ApiError {
+            param: Some(param),
+            code: Some("unsupported_parameter"),
+            ..ApiError::invalid(message)
+        }
+    }
+
+    fn server(message: impl Into<String>) -> Self {
+        ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            kind: "server_error",
+            code: None,
+            param: None,
+            message: message.into(),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = json!({"error": {
+            "message": self.message,
+            "type": self.kind,
+            "param": self.param,
+            "code": self.code,
+        }});
+        (self.status, Json(body)).into_response()
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// A response id: unique within the process, and across restarts by its time.
+fn response_id(prefix: &str) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    format!(
+        "{prefix}-{nanos:x}{:04x}",
+        NEXT.fetch_add(1, Ordering::Relaxed) & 0xffff
+    )
+}
+
+async fn health() -> &'static str {
+    "ok"
+}
+
+async fn models(State(s): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({
+        "object": "list",
+        "data": [{
+            "id": s.model,
+            "object": "model",
+            "created": s.created,
+            "owned_by": "tt-serve",
+            "max_model_len": s.max_len,
+        }],
+    }))
+}
+
+/// `stop`: a string or a list of them.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StopField {
+    One(String),
+    Many(Vec<String>),
+}
+
+#[derive(Deserialize)]
+struct StreamOptions {
+    #[serde(default)]
+    include_usage: bool,
+}
+
+/// What both endpoints take in common.
+#[derive(Deserialize)]
+struct Common {
+    model: String,
+    #[serde(default)]
+    stream: bool,
+    stream_options: Option<StreamOptions>,
+    max_tokens: Option<usize>,
+    max_completion_tokens: Option<usize>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    /// Not OpenAI's: how many of the most likely tokens a draw is among (at most 512).
+    top_k: Option<usize>,
+    seed: Option<u64>,
+    stop: Option<StopField>,
+    n: Option<usize>,
+    logprobs: Option<Value>,
+    top_logprobs: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct ChatRequest {
+    #[serde(flatten)]
+    common: Common,
+    messages: Vec<Value>,
+    tools: Option<Value>,
+    response_format: Option<Value>,
+    /// OpenAI's reasoning control; passed to the chat template (Inkling 2 reads it).
+    reasoning_effort: Option<Value>,
+    /// Not OpenAI's (vLLM's): variables for the chat template, e.g. Qwen3.5's `enable_thinking`.
+    chat_template_kwargs: Option<Map<String, Value>>,
+}
+
+#[derive(Deserialize)]
+struct CompletionRequest {
+    #[serde(flatten)]
+    common: Common,
+    prompt: Value,
+    echo: Option<bool>,
+    suffix: Option<Value>,
+    best_of: Option<usize>,
+}
+
+fn parse<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, ApiError> {
+    serde_json::from_slice(body).map_err(|e| ApiError::invalid(format!("the request body: {e}")))
+}
+
+/// A request's generation settings, checked.
+struct Settings {
+    sampler: Sampler,
+    max_tokens: usize,
+    stops: Vec<String>,
+    stream: bool,
+    include_usage: bool,
+}
+
+impl Common {
+    fn settings(&self, state: &AppState, default_max_tokens: usize) -> Result<Settings, ApiError> {
+        if self.model != state.model {
+            return Err(ApiError {
+                status: StatusCode::NOT_FOUND,
+                kind: "invalid_request_error",
+                code: Some("model_not_found"),
+                param: Some("model"),
+                message: format!(
+                    "the model `{}` is not served here; this server serves `{}`",
+                    self.model, state.model
+                ),
+            });
+        }
+        if self.n.is_some_and(|n| n != 1) {
+            return Err(ApiError::unsupported("n", "one choice a request (n = 1)"));
+        }
+        if self
+            .logprobs
+            .as_ref()
+            .is_some_and(|v| *v != Value::Bool(false) && !v.is_null())
+            || self.top_logprobs.as_ref().is_some_and(|v| !v.is_null())
+        {
+            return Err(ApiError::unsupported(
+                "logprobs",
+                "log probabilities are not served yet",
+            ));
+        }
+        let temperature = self.temperature.unwrap_or(1.0);
+        let sampler = if temperature == 0.0 {
+            Sampler::Greedy
+        } else {
+            Sampler::Sample {
+                temperature,
+                top_k: self.top_k,
+                top_p: self.top_p.filter(|&p| p < 1.0),
+                seed: self.seed.unwrap_or_else(|| {
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_nanos() as u64)
+                }),
+            }
+        };
+        // `top_p` of exactly 1 keeps everything, as does no `top_p`; others are checked.
+        if let Some(p) = self.top_p {
+            if !(p > 0.0 && p <= 1.0) {
+                return Err(ApiError::invalid(format!("top_p of {p}: in (0, 1]")));
+            }
+        }
+        check_sampler(&sampler).map_err(|e| ApiError::invalid(e.to_string()))?;
+        let max_tokens = self
+            .max_completion_tokens
+            .or(self.max_tokens)
+            .unwrap_or(default_max_tokens);
+        if max_tokens == 0 {
+            return Err(ApiError::invalid("max_tokens is at least 1"));
+        }
+        let stops = match &self.stop {
+            None => Vec::new(),
+            Some(StopField::One(s)) => vec![s.clone()],
+            Some(StopField::Many(v)) => v.clone(),
+        };
+        Ok(Settings {
+            sampler,
+            max_tokens,
+            stops,
+            stream: self.stream,
+            include_usage: self
+                .stream_options
+                .as_ref()
+                .is_some_and(|o| o.include_usage),
+        })
+    }
+}
+
+/// Message content as a template reads it: a list of text parts joined into one string (each
+/// template here takes a string); images and audio refused.
+fn normalized(messages: &[Value]) -> Result<Vec<Value>, ApiError> {
+    messages
+        .iter()
+        .map(|m| {
+            let mut m = m.clone();
+            let Some(obj) = m.as_object_mut() else {
+                return Err(ApiError::invalid("a message is an object"));
+            };
+            if !obj.get("role").is_some_and(Value::is_string) {
+                return Err(ApiError::invalid("a message has a `role`"));
+            }
+            if let Some(Value::Array(parts)) = obj.get("content") {
+                let mut text = String::new();
+                for p in parts {
+                    match (p.get("type").and_then(Value::as_str), p.get("text")) {
+                        (Some("text"), Some(Value::String(t))) => text.push_str(t),
+                        (kind, _) => {
+                            return Err(ApiError::unsupported(
+                                "messages",
+                                format!(
+                                    "a content part of type {}: only text is served",
+                                    kind.unwrap_or("(none)")
+                                ),
+                            ))
+                        }
+                    }
+                }
+                obj.insert("content".into(), Value::String(text));
+            }
+            Ok(m)
+        })
+        .collect()
+}
+
+/// A request's reply as it arrives from the engine: text by field, OpenAI's finish reason, the
+/// tokens counted.
+struct Progress<'t> {
+    reply: Reply<'t>,
+    stops: StopStrings,
+    completion_tokens: usize,
+}
+
+enum Step {
+    More(Delta),
+    Done(Delta, &'static str),
+    Failed(String),
+}
+
+impl<'t> Progress<'t> {
+    fn new(reply: Reply<'t>, stops: Vec<String>) -> Self {
+        Progress {
+            reply,
+            stops: StopStrings::new(stops),
+            completion_tokens: 0,
+        }
+    }
+
+    fn on(&mut self, event: Option<Event>) -> Step {
+        match event {
+            Some(Event::Token(id)) => {
+                self.completion_tokens += 1;
+                let mut d = match self.reply.push(id) {
+                    Ok(d) => d,
+                    Err(e) => return Step::Failed(e.to_string()),
+                };
+                let (content, hit) = self.stops.push(&d.content);
+                d.content = content;
+                if hit {
+                    Step::Done(d, "stop")
+                } else {
+                    Step::More(d)
+                }
+            }
+            Some(Event::End(finish)) => {
+                let mut d = match self.reply.finish() {
+                    Ok(d) => d,
+                    Err(e) => return Step::Failed(e.to_string()),
+                };
+                let (mut content, hit) = self.stops.push(&d.content);
+                if !hit {
+                    content.push_str(&self.stops.finish());
+                }
+                d.content = content;
+                let reason = match (hit, finish) {
+                    (true, _) | (false, Finish::Stop) => "stop",
+                    (false, Finish::Length) => "length",
+                };
+                Step::Done(d, reason)
+            }
+            Some(Event::Failed(e)) => Step::Failed(e),
+            None => Step::Failed("the engine stopped".into()),
+        }
+    }
+}
+
+/// Queue a request on the engine.
+fn submit(
+    state: &AppState,
+    prompt: &[u32],
+    settings: &Settings,
+) -> Result<UnboundedReceiver<Event>, ApiError> {
+    if room(prompt.len(), state.max_len) == 0 {
+        return Err(ApiError {
+            code: Some("context_length_exceeded"),
+            param: Some("messages"),
+            ..ApiError::invalid(format!(
+                "a prompt of {} tokens: this model's context holds {} positions",
+                prompt.len(),
+                state.max_len
+            ))
+        });
+    }
+    let (tx, rx) = unbounded_channel();
+    state
+        .jobs
+        .send(Job {
+            prompt: prompt.to_vec(),
+            max_tokens: settings.max_tokens,
+            sampler: settings.sampler,
+            stops: state.text.stops().to_vec(),
+            events: tx,
+        })
+        .map_err(|_| ApiError::server("the engine stopped"))?;
+    Ok(rx)
+}
+
+fn usage(prompt: usize, completion: usize) -> Value {
+    json!({
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+    })
+}
+
+/// Which endpoint a reply is shaped for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    Chat,
+    Text,
+}
+
+impl Shape {
+    fn object(self, chunk: bool) -> &'static str {
+        match (self, chunk) {
+            (Shape::Chat, false) => "chat.completion",
+            (Shape::Chat, true) => "chat.completion.chunk",
+            (Shape::Text, _) => "text_completion",
+        }
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Shape::Chat => "chatcmpl",
+            Shape::Text => "cmpl",
+        }
+    }
+
+    /// A streamed choice carrying `d` (and `role` on a chat's first chunk).
+    fn delta(self, d: &Delta, role: bool, finish: Option<&str>) -> Value {
+        match self {
+            Shape::Chat => {
+                let mut delta = Map::new();
+                if role {
+                    delta.insert("role".into(), "assistant".into());
+                }
+                if !d.reasoning.is_empty() {
+                    delta.insert("reasoning_content".into(), d.reasoning.clone().into());
+                }
+                if !d.content.is_empty() || role {
+                    delta.insert("content".into(), d.content.clone().into());
+                }
+                json!({"index": 0, "delta": delta, "logprobs": null, "finish_reason": finish})
+            }
+            Shape::Text => {
+                json!({"index": 0, "text": d.content, "logprobs": null, "finish_reason": finish})
+            }
+        }
+    }
+
+    /// The whole reply's choice.
+    fn choice(self, d: &Delta, finish: &str) -> Value {
+        match self {
+            Shape::Chat => {
+                let mut message = Map::new();
+                message.insert("role".into(), "assistant".into());
+                message.insert("content".into(), d.content.clone().into());
+                if !d.reasoning.is_empty() {
+                    message.insert("reasoning_content".into(), d.reasoning.clone().into());
+                }
+                json!({"index": 0, "message": message, "logprobs": null, "finish_reason": finish})
+            }
+            Shape::Text => {
+                json!({"index": 0, "text": d.content, "logprobs": null, "finish_reason": finish})
+            }
+        }
+    }
+}
+
+/// Run a request to its end and answer with the whole reply.
+async fn whole(
+    state: Arc<AppState>,
+    shape: Shape,
+    prompt: Vec<u32>,
+    raw: bool,
+    settings: Settings,
+) -> Result<Response, ApiError> {
+    let mut rx = submit(&state, &prompt, &settings)?;
+    let reply = if raw {
+        state.text.reply_raw()
+    } else {
+        state.text.reply(&prompt)
+    };
+    let mut p = Progress::new(reply, settings.stops);
+    let mut all = Delta::default();
+    let finish = loop {
+        match p.on(rx.recv().await) {
+            Step::More(d) => {
+                all.content.push_str(&d.content);
+                all.reasoning.push_str(&d.reasoning);
+            }
+            Step::Done(d, finish) => {
+                all.content.push_str(&d.content);
+                all.reasoning.push_str(&d.reasoning);
+                break finish;
+            }
+            Step::Failed(e) => return Err(ApiError::server(e)),
+        }
+    };
+    // Dropping the receiver ends the engine's run where a stop string ended the reply.
+    drop(rx);
+    Ok(Json(json!({
+        "id": response_id(shape.prefix()),
+        "object": shape.object(false),
+        "created": unix_now(),
+        "model": state.model,
+        "choices": [shape.choice(&all, finish)],
+        "usage": usage(prompt.len(), p.completion_tokens),
+    }))
+    .into_response())
+}
+
+/// Run a request, answering with its reply as server-sent events: a chunk a token's text,
+/// the finish reason, the usage if asked, then `[DONE]`.
+fn streamed(
+    state: Arc<AppState>,
+    shape: Shape,
+    prompt: Vec<u32>,
+    raw: bool,
+    settings: Settings,
+) -> Result<Response, ApiError> {
+    let mut rx = submit(&state, &prompt, &settings)?;
+    let (tx, events) = unbounded_channel::<Result<SseEvent, Infallible>>();
+    let id = response_id(shape.prefix());
+    let created = unix_now();
+    tokio::spawn(async move {
+        let chunk = |choices: Value, usage: Option<Value>| {
+            let mut v = json!({
+                "id": id,
+                "object": shape.object(true),
+                "created": created,
+                "model": state.model,
+                "choices": choices,
+            });
+            if let Some(u) = usage {
+                v["usage"] = u;
+            }
+            Ok(SseEvent::default().data(v.to_string()))
+        };
+        let reply = if raw {
+            state.text.reply_raw()
+        } else {
+            state.text.reply(&prompt)
+        };
+        let mut p = Progress::new(reply, settings.stops);
+        if shape == Shape::Chat
+            && tx
+                .send(chunk(
+                    json!([shape.delta(&Delta::default(), true, None)]),
+                    None,
+                ))
+                .is_err()
+        {
+            return;
+        }
+        loop {
+            match p.on(rx.recv().await) {
+                Step::More(d) => {
+                    // The client left (checked each token: a reply's markup sends nothing):
+                    // dropping `rx` ends the engine's run.
+                    let sent = d.is_empty()
+                        || tx
+                            .send(chunk(json!([shape.delta(&d, false, None)]), None))
+                            .is_ok();
+                    if !sent || tx.is_closed() {
+                        return;
+                    }
+                }
+                Step::Done(d, finish) => {
+                    let _ = tx.send(chunk(json!([shape.delta(&d, false, Some(finish))]), None));
+                    break;
+                }
+                Step::Failed(e) => {
+                    let body = json!({"error": {"message": e, "type": "server_error",
+                        "param": null, "code": null}});
+                    let _ = tx.send(Ok(SseEvent::default().data(body.to_string())));
+                    break;
+                }
+            }
+        }
+        drop(rx);
+        if settings.include_usage {
+            let _ = tx.send(chunk(
+                json!([]),
+                Some(usage(prompt.len(), p.completion_tokens)),
+            ));
+        }
+        let _ = tx.send(Ok(SseEvent::default().data("[DONE]")));
+    });
+    Ok(Sse::new(UnboundedReceiverStream::new(events))
+        .keep_alive(KeepAlive::default())
+        .into_response())
+}
+
+async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    async {
+        let r: ChatRequest = parse(&body)?;
+        let settings = r.common.settings(&state, usize::MAX)?;
+        if r.messages.is_empty() {
+            return Err(ApiError::invalid("messages is empty"));
+        }
+        if r.tools
+            .as_ref()
+            .is_some_and(|t| t.as_array().is_none_or(|a| !a.is_empty()))
+        {
+            return Err(ApiError::unsupported(
+                "tools",
+                "tool calls are not served yet",
+            ));
+        }
+        if let Some(f) = &r.response_format {
+            if f.get("type").and_then(Value::as_str) != Some("text") {
+                return Err(ApiError::unsupported(
+                    "response_format",
+                    "only response_format {\"type\": \"text\"} is served",
+                ));
+            }
+        }
+        let mut vars = r.chat_template_kwargs.unwrap_or_default();
+        if let Some(e) = r.reasoning_effort {
+            vars.insert("reasoning_effort".into(), e);
+        }
+        let messages = normalized(&r.messages)?;
+        let text = state
+            .text
+            .chat_prompt(&messages, None, &vars)
+            .map_err(|e| ApiError::invalid(e.to_string()))?;
+        let prompt = state
+            .text
+            .encode(&text)
+            .map_err(|e| ApiError::server(e.to_string()))?;
+        if settings.stream {
+            streamed(state, Shape::Chat, prompt, false, settings)
+        } else {
+            whole(state, Shape::Chat, prompt, false, settings).await
+        }
+    }
+    .await
+    .unwrap_or_else(IntoResponse::into_response)
+}
+
+async fn completions(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    async {
+        let r: CompletionRequest = parse(&body)?;
+        // OpenAI's default for this endpoint.
+        let settings = r.common.settings(&state, 16)?;
+        if r.echo == Some(true) {
+            return Err(ApiError::unsupported("echo", "echo is not served"));
+        }
+        if r.suffix.as_ref().is_some_and(|s| !s.is_null()) {
+            return Err(ApiError::unsupported("suffix", "suffix is not served"));
+        }
+        if r.best_of.is_some_and(|b| b != 1) {
+            return Err(ApiError::unsupported("best_of", "best_of is not served"));
+        }
+        let text = match &r.prompt {
+            Value::String(s) => s.clone(),
+            Value::Array(a) if a.len() == 1 && a[0].is_string() => {
+                a[0].as_str().unwrap_or_default().to_owned()
+            }
+            _ => {
+                return Err(ApiError::unsupported(
+                    "prompt",
+                    "one prompt a request, as a string",
+                ))
+            }
+        };
+        let prompt = state
+            .text
+            .encode(&text)
+            .map_err(|e| ApiError::server(e.to_string()))?;
+        if settings.stream {
+            streamed(state, Shape::Text, prompt, true, settings)
+        } else {
+            whole(state, Shape::Text, prompt, true, settings).await
+        }
+    }
+    .await
+    .unwrap_or_else(IntoResponse::into_response)
+}

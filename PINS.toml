@@ -153,11 +153,13 @@ sha256    = "ff7bcfd416de33731a308c3f266cc351222c34898ecbeaf847f06e48f7ec33f2"
 # these LFS files the Hub's `x-linked-etag` header is the content SHA-256; the
 # fetcher recomputes it, so the pin does not rest on the Hub's word.
 #
-# Only `model.safetensors` is pinned. The architectures are fixed in tt-models and
-# every tensor shape is checked on load, so a `config.json` would be a second
-# source of truth for the same fact (a Llama preset is checked against its
-# checkpoint's `config.json` by `crates/tt-models/reference/llama_reference.py`
-# instead). `cargo xtask fetch-weights` without `--model` fetches all of them, about
+# Of a checkpoint's files only its weights are pinned, and, for the language models
+# `crates/tt-serve` serves, its tokenizer, chat template and generation config (the
+# text a request becomes ids by, and the ids that end a reply: facts tt-models does
+# not fix). The architectures are fixed in tt-models and every tensor shape is
+# checked on load, so a `config.json` would be a second source of truth for the
+# same fact (a Llama preset is checked against its checkpoint's `config.json` by
+# `crates/tt-models/reference/llama_reference.py` instead). `cargo xtask fetch-weights` without `--model` fetches all of them, about
 # 3.8 GB.
 base_url = "https://huggingface.co"
 
@@ -195,6 +197,32 @@ file     = "model.safetensors"
 bytes    = 3422777952
 sha256   = "f55217be716b6a997b97b9d8d7eb6fad02e00858f5010ec24f64603c3a98a0e8"
 
+# Its tokenizer and chat template (in `tokenizer_config.json`) and end-of-sequence id, for serving
+# (`crates/tt-serve`).
+[[weights.files]]
+model    = "smollm2-1.7b-instruct"
+repo     = "HuggingFaceTB/SmolLM2-1.7B-Instruct"
+revision = "31b70e2e869a7173562077fd711b654946d38674"
+file     = "tokenizer.json"
+bytes    = 2104556
+sha256   = "9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c"
+
+[[weights.files]]
+model    = "smollm2-1.7b-instruct"
+repo     = "HuggingFaceTB/SmolLM2-1.7B-Instruct"
+revision = "31b70e2e869a7173562077fd711b654946d38674"
+file     = "tokenizer_config.json"
+bytes    = 3764
+sha256   = "4ec77d44f62efeb38d7e044a1db318f6a939438425312dfa333b8382dbad98df"
+
+[[weights.files]]
+model    = "smollm2-1.7b-instruct"
+repo     = "HuggingFaceTB/SmolLM2-1.7B-Instruct"
+revision = "31b70e2e869a7173562077fd711b654946d38674"
+file     = "generation_config.json"
+bytes    = 132
+sha256   = "87b916edaaab66b3899b9d0dd0752727dff6666686da0504d89ae0a6e055a013"
+
 # Qwen3.5-4B: hybrid Gated DeltaNet and gated attention (`tt_models::qwen35`), BF16 on disk in two
 # shards. Fetched only by `--model qwen3.5-4b` (`on_request`): 9.3 GB no routine gate reads.
 [[weights.files]]
@@ -213,6 +241,26 @@ revision   = "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
 file       = "model.safetensors-00002-of-00002.safetensors"
 bytes      = 3990429408
 sha256     = "cb544bd9bfae93dc59b0f22b292f5933573854a7f9b97835c67060d7d910e188"
+on_request = true
+
+# Its tokenizer and chat template (in `tokenizer_config.json`, the same as the repository's
+# `chat_template.jinja`), for serving (`crates/tt-serve`).
+[[weights.files]]
+model      = "qwen3.5-4b"
+repo       = "Qwen/Qwen3.5-4B"
+revision   = "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
+file       = "tokenizer.json"
+bytes      = 12807982
+sha256     = "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"
+on_request = true
+
+[[weights.files]]
+model      = "qwen3.5-4b"
+repo       = "Qwen/Qwen3.5-4B"
+revision   = "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
+file       = "tokenizer_config.json"
+bytes      = 16710
+sha256     = "316230d6a809701f4db5ea8f8fc862bc3a6f3229c937c174e674ff3ca0a64ac8"
 on_request = true
 
 # NVIDIA-Nemotron-3.5-Bolt-E4B: Gemma 4 E4B's text model (`tt_models::gemma4`), BF16 on disk. The
@@ -315,6 +363,43 @@ revision   = "c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
 file       = "model-00001-of-00001.safetensors"
 bytes      = 19526019168
 sha256     = "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1"
+on_request = true
+
+# Its tokenizer, chat template and end-of-sequence id, for serving (`crates/tt-serve`).
+[[weights.files]]
+model      = "inkling-2-mini"
+repo       = "thinkingmachines/Inkling-2-Mini"
+revision   = "c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
+file       = "tokenizer.json"
+bytes      = 26178678
+sha256     = "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"
+on_request = true
+
+[[weights.files]]
+model      = "inkling-2-mini"
+repo       = "thinkingmachines/Inkling-2-Mini"
+revision   = "c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
+file       = "tokenizer_config.json"
+bytes      = 13235
+sha256     = "bf09342d285139fd37ce10c70878af1d52cb390e9901e10248654293a80ee636"
+on_request = true
+
+[[weights.files]]
+model      = "inkling-2-mini"
+repo       = "thinkingmachines/Inkling-2-Mini"
+revision   = "c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
+file       = "chat_template.jinja"
+bytes      = 6868
+sha256     = "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc"
+on_request = true
+
+[[weights.files]]
+model      = "inkling-2-mini"
+repo       = "thinkingmachines/Inkling-2-Mini"
+revision   = "c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
+file       = "generation_config.json"
+bytes      = 98
+sha256     = "a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7"
 on_request = true
 
 # The ladder's test inputs: natural photographs, so a top-1 comparison between burn-tt and

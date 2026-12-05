@@ -294,3 +294,192 @@ fn probe_prelude_two_cards_against_the_oracle() {
         panic!("{e}");
     }
 }
+
+/// What context a served Inkling 2 Mini can hold (`docs/plans/serving.md`, step 1): the checkpoint
+/// loaded once on two cards with BFP8 experts (as `bfp8_experts_on_two_cards_agree_with_transformers`
+/// loads it), then, for each cache length in `TT_INKLING_MAX_LEN` (default `512,1024,2048,4096`),
+/// a traced generator built over it (`Shapes::for_cache`'s chunks, or `TT_INKLING_CHUNKS`; each
+/// chunk attending to the whole cache with `TT_INKLING_PREFIXES=none`, the gates' choice), its
+/// build time, program-cache and GDDR footprint and the GDDR left free, a greedy decode step's
+/// median, and the first token's time after prompts of 256, 1,024 and 2,048 tokens where they
+/// fit (`TT_INKLING_PROMPTS`), and a sampled step's. A length that does not build is reported and
+/// the next one tried. A probe, not a gate; under `cargo xtask silicon --profile` it is also where
+/// served Inkling's time goes (docs/plans/serving.md).
+#[test]
+#[ignore = "probe, silicon (cards 0 and 1): cargo xtask silicon --release --device 0 \
+            --include-ignored --timeout-secs 7200 --filter silicon_tp_inkling::probe_context"]
+fn probe_context_capacity_on_two_cards() {
+    let list = |key: &str, default: &str| -> Vec<usize> {
+        std::env::var(key)
+            .unwrap_or_else(|_| default.into())
+            .split(',')
+            .map(|v| {
+                v.trim()
+                    .parse()
+                    .unwrap_or_else(|_| panic!("{key}: a list of sizes"))
+            })
+            .collect()
+    };
+    let lengths = list("TT_INKLING_MAX_LEN", "512,1024,2048,4096");
+    let chunks = std::env::var("TT_INKLING_CHUNKS")
+        .ok()
+        .map(|_| list("TT_INKLING_CHUNKS", ""));
+    let whole_cache = match std::env::var("TT_INKLING_PREFIXES").as_deref() {
+        Err(_) => false,
+        Ok("none") => true,
+        Ok(v) => panic!("TT_INKLING_PREFIXES={v}: none, or unset"),
+    };
+    // A prompt of real tokens: the prompt set's, end to end, repeated.
+    let pool: Vec<i32> = CASES
+        .iter()
+        .flat_map(|c| c.prompt.iter().chain(c.continuation))
+        .copied()
+        .collect();
+    let prompt = |n: usize| -> Vec<i32> { pool.iter().cycle().take(n).copied().collect() };
+    if let Err(e) = tt_ttsim::fork_scope(|| {
+        let d = TtDevice::new(0);
+        let _guard = burn_tt::attach_with(d, two_cards()).unwrap();
+        let t0 = std::time::Instant::now();
+        let (model, _) = Inkling::<burn_tt::Tt>::pretrained_for_inference(
+            &HALVES,
+            burn_tt::Numerics::Performance,
+            Format::Bfp8,
+            &d,
+        )
+        .unwrap();
+        let model = model.place_experts().unwrap();
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        let (_, free) = burn_tt::gddr_free_bytes(d).unwrap();
+        println!(
+            "MEASURE inkling context: BFP8 experts on two cards loaded in {:.1} s, {:.2} GiB \
+             GDDR free on card 0",
+            t0.elapsed().as_secs_f64(),
+            gib(free)
+        );
+        burn_tt::set_capture_reuse(d, true).unwrap();
+        for &max_len in &lengths {
+            let mut shapes = match &chunks {
+                Some(c) => Shapes::new(max_len, c),
+                None => Shapes::for_cache(max_len),
+            };
+            if whole_cache {
+                shapes = shapes.with_prefixes(&[]);
+            }
+            let t0 = std::time::Instant::now();
+            let g = match TracedGenerator::<_, burn_tt::Tt>::new(&model, &shapes, &d) {
+                Ok(g) => g,
+                Err(e) => {
+                    println!(
+                        "MEASURE inkling context: max_len {max_len}, chunks {:?}: refused after \
+                         {:.1} s: {e}",
+                        shapes.chunks,
+                        t0.elapsed().as_secs_f64()
+                    );
+                    continue;
+                }
+            };
+            let build = t0.elapsed().as_secs_f64();
+            let (held, cache) = g
+                .footprint()
+                .map(|f| {
+                    f.iter()
+                        .map(|s| s.cache_held_bytes())
+                        .max()
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
+            let trace_gddr: u64 = g
+                .footprint()
+                .map(|f| f.iter().map(|s| s.gddr_bytes()).sum())
+                .unwrap_or_default();
+            let (_, free) = burn_tt::gddr_free_bytes(d).unwrap();
+            println!(
+                "MEASURE inkling context: max_len {max_len}, chunks {:?}: built in {build:.1} s; \
+                 program cache {held} of {cache} bytes a unit; traces' GDDR {:.2} GiB; {:.2} GiB \
+                 free on card 0",
+                shapes.chunks,
+                gib(trace_gddr),
+                gib(free)
+            );
+            // The decode step, after a short prompt.
+            let short = prompt(32);
+            match g.generate_tokens(&short, 33) {
+                Ok(t) => {
+                    let ms: Vec<f64> = t.times[1..].iter().map(|t| t.as_secs_f64() * 1e3).collect();
+                    println!(
+                        "MEASURE inkling context: max_len {max_len}: decode step after 32 \
+                         tokens, median {:.2} ms over {} steps",
+                        median(&ms),
+                        ms.len()
+                    );
+                }
+                Err(e) => println!("MEASURE inkling context: max_len {max_len}: decode: {e}"),
+            }
+            // A sampled step (`temperature` 1, `top_p` 0.95): `choose` runs eagerly over the logits
+            // the trace left (the nucleus' cut-off by halving, then Gumbel-max).
+            let sampler = tt_models::generate::Sampler::Sample {
+                temperature: 1.0,
+                top_k: None,
+                top_p: Some(0.95),
+                seed: 7,
+            };
+            let mut draws = tt_models::generate::Draws::new(7);
+            let sampled =
+                g.prefill_token_with(&short, &sampler, &mut draws)
+                    .and_then(|mut next| {
+                        let mut ms = Vec::new();
+                        for i in 0..4 {
+                            let t0 = std::time::Instant::now();
+                            next =
+                                g.decode_token_with(next, short.len() + i, &sampler, &mut draws)?;
+                            ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                        }
+                        Ok(ms)
+                    });
+            match sampled {
+                Ok(ms) => println!(
+                    "MEASURE inkling context: max_len {max_len}: a sampled decode step (temperature \
+                     1, top_p 0.95), median {:.1} ms over {} steps: {ms:.1?}",
+                    median(&ms),
+                    ms.len()
+                ),
+                Err(e) => println!("MEASURE inkling context: max_len {max_len}: sampled: {e}"),
+            }
+            for n in list("TT_INKLING_PROMPTS", "256,1024,2048") {
+                if n + 8 > max_len {
+                    continue;
+                }
+                let p = prompt(n);
+                let t0 = std::time::Instant::now();
+                let first = g.prefill_token(&p, &mut tt_models::generate::Draws::new(0));
+                let ttft = t0.elapsed().as_secs_f64() * 1e3;
+                let step = first.and_then(|tok| {
+                    let mut ms = Vec::new();
+                    let mut next = tok;
+                    for i in 0..8 {
+                        let t0 = std::time::Instant::now();
+                        next =
+                            g.decode_token(next, n + i, &mut tt_models::generate::Draws::new(0))?;
+                        ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                    Ok(median(&ms))
+                });
+                match step {
+                    Ok(s) => println!(
+                        "MEASURE inkling context: max_len {max_len}: {n}-token prompt, first \
+                         token {ttft:.1} ms ({:.0} tokens/s), then a step {s:.2} ms",
+                        n as f64 / ttft * 1e3
+                    ),
+                    Err(e) => {
+                        println!(
+                            "MEASURE inkling context: max_len {max_len}: {n}-token prompt: {e}"
+                        )
+                    }
+                }
+            }
+            drop(g);
+        }
+    }) {
+        panic!("{e}");
+    }
+}

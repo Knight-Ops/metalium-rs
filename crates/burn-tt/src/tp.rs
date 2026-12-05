@@ -4012,6 +4012,20 @@ where
             bf.repack_many(s, &m.ids(inputs)?, sources, dims)
         })
     }
+    fn gather_whole(&mut self, a: BufferId) -> Result<(), TtError> {
+        self.gather_for(a, "a whole read")
+    }
+    fn fold_row(
+        &mut self,
+        a: BufferId,
+        dims: [usize; 2],
+        fill: u32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if self.any_local(&[Some(a)]) {
+            return self.local_op("fold_row", |bf, s, m| bf.fold_row(s, m.id(a)?, dims, fill));
+        }
+        self.rep_op("fold_row", |bf, s, m| bf.fold_row(s, m.id(a)?, dims, fill))
+    }
     fn gather_rows(
         &mut self,
         sources: &[BufferId],

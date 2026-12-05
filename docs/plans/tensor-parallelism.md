@@ -2227,3 +2227,10 @@ by `N`; the halves' sum fused into `mlp_sconv`'s first op. The index window was 
   E1's own L1 (a coordinate check in the B/NC images). Measured in T1's third probe before deciding.
 - Per-card submission (each card's trace replayed without the host between them) is T3's mesh trace; one server thread
   still drives both cards in `burn-tt`.
+- **A capture that joins another trace's split output replays wrong data** (found serving, 2026-12-04;
+  [serving.md](serving.md), roadmap). A sampler captured after a decode step's trace, its first op joining the
+  column-parallel head's logits (`TpEngine::gather_for`, the in-place exchange, recorded into the capture), chose
+  other tokens than the same ops run eagerly from ~15 tokens in (`1796421571`); one card's same capture is the eager
+  choice. Not yet known: whether the replay reads the logits before the step trace's replay re-splits them, or the
+  join's recorded exchange is stale. Worked around by joining eagerly before the capture (`burn_tt::gather_whole`);
+  the engine should refuse such a capture by name, or record the join so its replay is the eager one's.

@@ -79,7 +79,6 @@ fn the_token_on_the_card_against_the_logits_downloaded() {
         // on the card over logits already there, as `TracedGenerator` samples: its sort's
         // programs do not fit a capture beside a model's traces.
         use tt_models::generate::{choose, Sampler};
-        let u = Tensor::<TtBackend, 2>::from_data(TensorData::new(vec![0.37f32], [1, 1]), &d);
         for (name, sampler) in [
             (
                 "sample top-k 50, top-p 0.9",
@@ -91,7 +90,7 @@ fn the_token_on_the_card_against_the_logits_downloaded() {
                 },
             ),
             (
-                "sample top-p 0.9 alone (the 1024 largest)",
+                "sample top-p 0.9 alone (the whole vocabulary)",
                 Sampler::Sample {
                     temperature: 0.8,
                     top_k: None,
@@ -103,7 +102,13 @@ fn the_token_on_the_card_against_the_logits_downloaded() {
             let mut runs: Vec<(f64, i32)> = (0..7)
                 .map(|_| {
                     let t = std::time::Instant::now();
-                    let tok = choose(x.clone(), &sampler, Some(u.clone()))
+                    let u = tt_models::generate::gumbel_tensor::<TtBackend>(
+                        &mut tt_models::generate::Draws::new(37),
+                        v,
+                        &sampler,
+                        &d,
+                    );
+                    let tok = choose(x.clone(), &sampler, Some(u))
                         .into_data()
                         .to_vec::<i32>()
                         .unwrap()[0];

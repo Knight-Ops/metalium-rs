@@ -67,9 +67,9 @@ pub use ops::norm::{rms_norm, rms_norm_count};
 pub use ops::rope::{rope, rope_as, rope_count};
 pub use ops::rounded::{attention_wide, matmul_as, matmul_wide, rms_norm_as, silu_mul_as};
 pub use ops::{
-    attention_sinks, attention_sinks_folded, matmul_routed, set_accurate_matmul_slicing,
-    set_argmax_row, set_attention_rows, set_exact_matmul_chunk_products, set_softmax_rows,
-    set_softmax_rows_auto, top_k_ids,
+    attention_sinks, attention_sinks_folded, fold_row, gather_whole, matmul_routed,
+    set_accurate_matmul_slicing, set_argmax_row, set_attention_rows,
+    set_exact_matmul_chunk_products, set_softmax_rows, set_softmax_rows_auto, top_k_ids,
 };
 #[doc(hidden)]
 pub use probe::{probe_free, probe_free_count};
