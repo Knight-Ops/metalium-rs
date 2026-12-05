@@ -1270,6 +1270,15 @@ mod tests {
     use super::*;
     use crate::trace::{OpRecord, UnitCapture};
 
+    /// The probes are process-wide and every analysis reads them: the test that sets them holds
+    /// this alone, every other test here holds it shared (in parallel, one test's probe made
+    /// another's credit word the session's: `every_credit_word_is_owned`, CI 2026-12-05).
+    static PROBES: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    fn probes_read() -> std::sync::RwLockReadGuard<'static, ()> {
+        PROBES.read().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The units' coordinates: unit `u` at `(u + 1, 2)`.
     fn coords(n: usize) -> Vec<(u8, u8)> {
         (0..n).map(|u| (u as u8 + 1, 2)).collect()
@@ -1378,6 +1387,7 @@ mod tests {
     /// last op has no next op.
     #[test]
     fn an_ops_writes_are_unread_only_where_the_next_op_touches_none_of_them() {
+        let _probes = probes_read();
         let unknown = [0xEE, 0, 0, 0, 0, 0, 0, 0];
         let c = capture(
             4,
@@ -1426,6 +1436,7 @@ mod tests {
 
     #[test]
     fn a_list_may_read_ahead_before_an_arrival_only_where_no_peer_touches_its_l1() {
+        let _probes = probes_read();
         let ring: u32 = 0x10_0000;
         let c = capture(
             3,
@@ -1491,6 +1502,7 @@ mod tests {
     /// `1795981347`).
     #[test]
     fn a_mesh_exchange_keeps_the_barriers_on_both_sides() {
+        let _probes = PROBES.write().unwrap_or_else(|e| e.into_inner());
         use Class::*;
         let x = 0x40_0000;
         let (bell, arrived) = (
@@ -1563,6 +1575,7 @@ mod tests {
     /// outside agent's; an address outside the table (a channel's word in an op's L1) is none.
     #[test]
     fn every_credit_word_is_owned() {
+        let _probes = probes_read();
         use crate::tile_op::reuse::{FREED, FREED_B, READY, READY_B};
         use tt_isa::dm::credit_word;
         for i in [READY, FREED[0], FREED[1], READY_B, FREED_B[0], FREED_B[1]] {
@@ -1618,6 +1631,7 @@ mod tests {
     /// residency plan moved into L1 is not checked.
     #[test]
     fn a_declared_tensor_no_move_reaches_orders_against_everything() {
+        let _probes = probes_read();
         use Class::*;
         let x = 0x40_0000u32;
         let t = |serial: u64, at: u32| {
@@ -1666,6 +1680,7 @@ mod tests {
 
     #[test]
     fn a_dependency_of_each_kind_keeps_its_barrier() {
+        let _probes = probes_read();
         use Class::*;
         let x = 0x40_0000;
         // Read after write, on another unit, and on the same.
@@ -1808,6 +1823,7 @@ mod tests {
 
     #[test]
     fn an_op_s_units_find_their_dependencies_before_any_records_its_own() {
+        let _probes = probes_read();
         use Class::*;
         let x = 0x40_0000;
         // Unit 2 writes in op 0; in op 1 unit 1 writes the same bytes and unit 0 reads them: unit
@@ -1853,6 +1869,7 @@ mod tests {
 
     #[test]
     fn an_indexed_record_s_extent_is_every_row_s() {
+        let _probes = probes_read();
         // A table of 1,000 rows over 3 channels, 5 tile columns; a select and a scatter of
         // columns 1..4: the extents from each tile row's first and last rows equal every row's.
         let table = record::TensorRef {
@@ -1918,6 +1935,7 @@ mod tests {
 
     #[test]
     fn pruning_merges_a_run_and_renumbers_its_barriers() {
+        let _probes = probes_read();
         let x = 0x40_0000;
         // Op 0 on units 0 and 1, op 1 on unit 1 alone (its own tiles), op 2 on unit 0 reading
         // what unit 1 wrote in op 1, op 3 on unit 2 alone.
@@ -1966,6 +1984,7 @@ mod tests {
 
     #[test]
     fn a_wait_for_a_run_its_unit_arrives_at_later_is_refused() {
+        let _probes = probes_read();
         // A stream whose arrival at op 0 is missing, and whose wait for op 1 sits before op 1's
         // own arrival: the checks refuse it, and nothing changes.
         let mut c = capture(
