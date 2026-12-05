@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Serving: `tt-serve` end to end, and Inkling's served context](#serving-tt-serve-end-to-end-and-inklings-served-context-2026-12-04-cards-0-and-1) | 2026-12-04 | OpenAI's chat API over the traced generator: the 1.7B 32 tokens in 0.25-0.26 s a request (one card and two); Inkling 2 Mini on two cards at 2,048 positions, 8-token chunks: decode 90.9 ms, prefill ~16 tokens/s, a sampled step 66.5 s |
 | [G2.2: a convolution's row sum and a column in a chain](#g22-a-convolutions-row-sum-and-a-column-in-a-chain-2026-11-30-card-0) | 2026-11-30 | `tt_kernels::sfpu::chain::SUM_ROWS` and column broadcasts: Inkling 2 Mini decode 80.79 -> 78.92 ms (−2.3%, under the 3% line, landed by the owner), Qwen3.5-4B −0.7%, the 1.7B unchanged; the fuser's lead killed (+9%) |
 | [G2.1: element-wise chains as single ops](#g21-element-wise-chains-as-single-ops-2026-11-29-card-0) | 2026-11-29 | `burn_tt::fusion::dag` + `tt_kernels::sfpu::chain`: Inkling 2 Mini decode 85.10 -> 80.78 ms (-5.1%), Qwen3.5-4B -0.3%, the 1.7B unchanged |
 | [G2.0: small-op families bounded by the free-op probe](#g20-small-op-families-bounded-by-the-free-op-probe-2026-11-29-card-0) | 2026-11-29 | `TT_PROBE_FREE_OPS` (generic free-op bound): 1.7B batch 1 adds -3.5 to -4.2%, +`silu_mul` -4.6%; batch 32 adds -2.2%, +`silu_mul` -6.4%; Qwen3.5-4B (residency off) element-wise -14.5%, `float_mul` -5.2%, adds / subs / `silu_mul` alone -3.2 / -2.6 / -2.9%; prefill `norm_tail` -7.8% (128 tokens), -5.3% (256); Inkling 2 Mini element-wise -22.1%, `float_tanh` -2.3%; the built add+norm +0.6% on reference (deleted); card 0 |
@@ -513,6 +514,29 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Serving: `tt-serve` end to end, and Inkling's served context (2026-12-04, cards 0 and 1)
+
+`crates/tt-serve` ([serving.md](../plans/serving.md)), performance contract, release builds, host-timed through the
+HTTP router (streamed requests, prefill included).
+
+| Run | Model, cards, cache | Result |
+|---|---|---|
+| `1796347636` | SmolLM2-1.7B, card 0, 256 positions, 64-token chunks | load 86.0 s, build 57.5 s; 32 tokens in 0.25-0.26 s a request (~7.8 ms a token) |
+| `1796360647` | SmolLM2-1.7B, cards 0 and 1, 256 positions, 32-token chunks | load 143.6 s, build 28.5 s; 32 tokens in 0.26 s; sampled choices bit for bit the one-card halves oracle's |
+| `1796361202` | Inkling 2 Mini, BFP8 experts, cards 0 and 1, 2,048 positions, 8-token chunks | load 290.9 s, build 597.6 s; 32 tokens in 4.36-4.87 s a request (~20-token prompts) |
+| `1796358341` | the same, the context probe | decode 90.73 ms after 32 tokens, 94.52 after 256, 113.94 after 1,024; first token 16.4 s after 256 tokens, 65.2 s after 1,024 (~16 tokens/s); program cache 241,008 of 245,760 bytes a unit |
+| `1796366420` | the same, a sampled step | **66.5 s** (`temperature` 1, `top_p` 0.95; greedy 90.90 ms): `choose` eager over a ~200k vocabulary |
+| `1796347903`, `1796354611`, `1796357128`, `1796359322` | Inkling, two cards | 4,096 positions refused (an eager warm-up's repack); 2,048 with chunks of 64/256, 32 or 16 refused (a mesh trace's exchanges outgrow one loaded list, 49,200 of 49,152 bytes) |
+| `1796391826` (profiled) | Inkling, two cards, the probe | a profiled decode step 96.4 ms on the card (3,738 ops; 514 stamped); an 8-token chunk 542.4 ms on the card (10,903 ops); host: `int_gather` 320 s and `float_matmul` 233 s across the build |
+| `1796393861`-`1796394163` | one sampled choice, eager, card 0 every tile | vocabulary 49,152: 6.4 s (`top_k` none), 98 ms (`top_k` 50); 200,058: 27.3 s, 331 ms; profiled: `int_gather` 95%, 1,632 jobs at 68 ms of host each (the general gather path, O(outputs x row)) |
+| `1796408792` (the probe after the rebuild) | one sampled choice, eager, card 0 every tile, `gather_flat` and the sort-free sampler | 49,152: 9.2 / 22.5 / 23.5 / 27.4 ms (temperature alone / top-k 8 / top-p 0.95 / both); 200,058: 33.3 / 103.2 / 100.2 / 107.7 ms; profiled before the last two changes: the dense layout's padding ~55 ms of host work, the native top-k and its values' pick ~100 ms (dropped) |
+| `1796409355` | Inkling, two cards, 2,048 positions | a sampled step (temperature 1, top-p 0.95) 336.7 ms (from 66.5 s); greedy 90.74 ms |
+| `1796416869` / `1796416907` | one sampled choice from a trace's output, `fold_row` and the dense draw, one card / two cards | 49,152: 2.6 / 6.9 / 7.4 / 11.4 ms (temperature alone / top-k 8 / top-p 0.95 / both); 200,058: 7.5 / 13.7 / 14.1 / 20.5 ms one card, 14.3 / 24.8 / 25.4 / 36.0 ms two; the host's Gumbel draws 0.7-0.9 ms (3.1 on one core) |
+| `1796415911` | Inkling, two cards, 2,048 positions | a sampled step (temperature 1, top-p 0.95) 136.3 ms (was 336.7); greedy 90.84 ms |
+| `1796420597`, `1796422460` | Inkling, two cards, the sampled choice captured after each trace | a sampled step 95.7 ms (136.3 eager; the first 655 ms, its capture); greedy 91.1 ms; a 32-token sampled request 4.48 s against 4.36 s greedy |
+| `1796489483`, `1796489819` | The logits' join recorded in the sampler's capture (`TpEngine::begin_trace` leaves another trace's split results split), not made eagerly before each pick (2026-12-05) | unchanged: the 1.7B's seeded sampled request 0.11 s on two cards; Inkling a 32-token sampled request 4.48 s; both captured bit for bit eager |
+| `1796423459`, `1796422099` | SmolLM2-1.7B served, the choice captured | a seeded sampled request of 7 tokens 0.09 s one card (0.14 eager), 0.11 s two cards (0.23 eager); greedy 0.08 s |
 
 ## G2.2: a convolution's row sum and a column in a chain (2026-11-30, card 0)
 

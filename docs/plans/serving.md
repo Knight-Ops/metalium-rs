@@ -1,0 +1,276 @@
+# Serving: an OpenAI-compatible server
+
+`crates/tt-serve`: the language models `tt-models` runs, behind OpenAI's HTTP API
+(`/v1/models`, `/v1/chat/completions`, `/v1/completions`, streamed as server-sent events).
+Roadmap: "Serving: tokenizer, chat template, scheduler, continuous batching, API".
+
+```bash
+cargo xtask fetch-weights --model smollm2-1.7b-instruct   # weights, tokenizer, chat template
+cargo run -p tt-serve --release -- --model smollm2-1.7b-instruct            # card 0
+cargo run -p tt-serve --release -- --model smollm2-1.7b-instruct --topology tp:0,1
+cargo run -p tt-serve --release -- --model inkling-2-mini --topology tp:0,1  # BFP8 experts
+curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
+  -d '{"model":"smollm2-1.7b-instruct","stream":true,"messages":[{"role":"user","content":"Hi"}]}'
+```
+
+## Current contract
+
+- **One request at a time.** A request is prefilled from position 0 by the model's
+  `TracedGenerator` (no cache kept between requests), then decoded a token a step until an end
+  id, `max_tokens`, the cache's last position, a `stop` string, or the client leaving. Requests
+  queue behind it. Continuous batching needs `TracedBatch` to take per-sequence positions and
+  slots ([batched-decode.md](batched-decode.md) P2, P4): Tier 2 below.
+- **The performance contract** (ADR 0006), the inference default: each model loaded as its
+  benches load it (`tt_serve::models::with_decoder`, which the gates call too).
+- **Sampling per request** (`temperature`, `top_p`, and `top_k` as an extension, any `k`;
+  `temperature: 0` greedy): `TracedGenerator::prefill_token_with` / `decode_token_with`. Every
+  trace outputs its logits and its greedy token; greedy steps read the token alone. A sampled pick
+  folds the logits into dense rows (`burn_tt::fold_row`) and draws Gumbel-max over what top-k and
+  top-p keep (`generate::choose_with`): no sort, no gather; the cut-offs found by halving to ~3e-5
+  of a logit, a token that close to an edge kept as a tie. That choice is captured as a small trace
+  of its own after each step trace, at its first sampled pick (~0.6 s on Inkling over two cards),
+  and replayed after with the noise, `1 / temperature`, `k` and `p` as inputs: a sampled token
+  costs ~1-5 ms more than a greedy one. A `seed` gives the same reply; without one the server seeds
+  from the clock.
+- **Text from the checkpoint's own files**, pinned in `PINS.toml`: `tokenizer.json`, the chat
+  template (`chat_template.jinja`, else `tokenizer_config.json`'s), and the end ids
+  (`eos_token`, `generation_config.json`). The template is rendered as `transformers` renders it
+  (`trim_blocks`, `lstrip_blocks`, Python's string methods, its `tojson` and
+  `raise_exception`; `{% generation %}` tags dropped). Gate: a prompt set's chat message renders
+  and tokenises to HuggingFace's ids (`crates/tt-serve/tests/text_against_huggingface.rs`).
+- **Reasoning as `reasoning_content`:** Qwen3.5's `<think>` .. `</think>` (on by default;
+  `chat_template_kwargs: {"enable_thinking": false}` turns it off), Inkling 2's
+  `<|content_thinking|>` parts (`reasoning_effort` passed to its template). A reply's ids are
+  routed by id, then detokenised incrementally, a character never split.
+- **Refused by name** (HTTP 400, OpenAI's error shape): `n` > 1, `logprobs`, `tools`,
+  `response_format` other than text, image or audio parts, `echo`, `suffix`, `best_of`, several
+  prompts; a prompt longer than the context (`context_length_exceeded`); a sampler that chooses
+  nothing. A `model` not served is 404 `model_not_found`.
+- **Two cards take small prompt chunks** (`Model::default_chunks`): 32 tokens for the 1.7B (a row-parallel weight is
+  read by at most 32 rows of `A`; `TT_ROW_PARALLEL=halves`, the one-card oracle, refuses 64 by name: `1796360476`),
+  8 for Inkling (its measured limit, results below), 2,048 positions for Inkling.
+- **Inkling 2 Mini with BFP8 experts on one card is refused** (it does not fit beside its traces):
+  two cards (`--topology tp:0,1`), or `--experts bfp4` on one.
+
+## Checklist (Tier 1: one user)
+
+- [x] **Inkling's context on two cards measured** (`silicon_tp_inkling::probe_context_capacity_on_two_cards`):
+  2,048 positions with 8-token chunks build (4,096 refused; chunks of 16, 32 or 64 outgrow a mesh trace's exchange
+  list, as do 16); decode 90.7-113.9 ms, prefill ~16 tokens/s. Results below.
+- [ ] Inkling's prefill on two cards: ~16 tokens/s makes a long prompt's first token a minute away. Larger chunks
+  need a mesh trace's exchanges split over several lists (roadmap), and room in the program cache.
+- [x] Tokenizer, chat template, end ids pinned and fetched (`PINS.toml`, `xtask/src/pin.rs`):
+  SmolLM2-1.7B-Instruct, Qwen3.5-4B, Inkling 2 Mini.
+- [x] Templates and tokenizers against HuggingFace's ids (SmolLM2's 8 and Inkling's 4 prompt-set
+  messages); replies streamed by field; Qwen's thinking switch (`text_against_huggingface`).
+- [x] A sampler per call on `TracedGenerator`, checked by name (`check_sampler`).
+- [x] The engine loop (positions, end ids, `max_tokens`, the cache's end, a receiver that leaves)
+  and the HTTP API over a canned decoder (`crates/tt-serve/tests/http_api.rs`, no card).
+- [x] Silicon, card 0: `silicon_serve::smollm2_serves_its_own_greedy_reply_on_one_card` (`SMOKE`):
+  passed 2026-12-04 (`1796347636`, below).
+- [x] Silicon, cards 0 and 1: `silicon_serve::smollm2_serves_on_two_cards_its_sampled_choices_the_one_card_oracles`
+  (sampled choices bit for bit the one-card halves oracle's): passed 2026-12-04 (`1796360647`).
+- [x] Silicon, cards 0 and 1: `silicon_serve::inkling_serves_on_two_cards`: passed 2026-12-04 (`1796361202`).
+- [x] Sampling profiled and rebuilt (2026-12-04): `gather` linear (`gather_flat`, gate `step303`), the sampler
+  without sorts (gate `step212`: 234 draws the f64 oracle's on the card and burn-flex). Results below.
+- [x] The `[1, vocab]` row folded on the card (`burn_tt::fold_row`, gate `step304`, `SMOKE`): Inkling's sampled
+  step 336.7 -> 136.3 ms on two cards.
+- [x] The sampled choice captured after each step trace (`step212`, `silicon_serve`'s captured-against-eager
+  checks): Inkling's sampled step 95.7 ms on two cards against 91.1 greedy.
+- [ ] Qwen3.5-4B served on card 0 (a manual run: no Qwen prompt set to gate against yet).
+
+## Later tiers
+
+- **Tier 2, several users:** continuous batching on batched-decode P2 (per-sequence positions)
+  and P4 (slots); a scheduler; trace persistence or a longer start (a batch-32 build is 27-44 min).
+- **Tier 3:** log probabilities (`TracedGenerator::decode`'s logits), tool calls (Inkling's
+  `<|content_invoke_tool_json|>` parts are dropped today; Qwen's `<tool_call>` text is content),
+  JSON modes (a logit mask a step), a prefix cache across turns, authentication, metrics.
+
+## Results
+
+### SmolLM2-1.7B-Instruct on card 0 (2026-12-04)
+
+`silicon_serve::smollm2_serves_its_own_greedy_reply_on_one_card`, performance contract, a 256-position
+cache with 64-token chunks, release build (run `1796347636`), after both cards were reset (see the operating notes:
+a killed traced build had wedged card 0's uploads). Passed:
+- loaded in 86.0 s, traces built in 57.5 s;
+- four prompt-set messages, each a streamed greedy `/v1/chat/completions` request: every reply the
+  generator's own (`generate_tokens`) by text, finish reason and token count; 32 tokens in
+  0.25-0.26 s a request, prefill included (~7.8 ms a token, against the decode row's 7.54-7.58 ms);
+- the generator's greedy tokens against HuggingFace's continuation: 8 of 8, 32 of 32, 32 of 32 and
+  24 of 32 (the French Revolution summary parts at token 25);
+- a seeded sampled request (`temperature` 0.8, `top_p` 0.95) the same reply twice.
+
+
+### Inkling 2 Mini's context on two cards (2026-12-04)
+
+`silicon_tp_inkling::probe_context_capacity_on_two_cards`, BFP8 experts over cards 0 and 1, performance
+contract, chunks attending to the whole cache (`TT_INKLING_PREFIXES=none`, as served):
+- loaded in 290 s, 17.23 GiB of GDDR free on card 0 after the load (runs `1796346037`, `1796347903`);
+- **4,096 positions: refused** (`1796347903`, 6,586 s): an eager warm-up of the build (`Shapes::for_cache(4096)`:
+  chunks 64-1,024, steps attending 64-4,096) failed at
+  `native repack on tt:0: descriptor refused before submission (code 2)`. It panicked then; since, the build returns
+  a warm-up's refusal as `GenerateError::Refused`, naming the step or chunk. After a refusal the device's later ops
+  fail too, so each length is probed in its own process.
+- the first run, with the cache's prefix buckets (13 captures at 512 positions), was stopped after 21 minutes
+  building at 512, and that kill wedged card 0's uploads until a reset (operating notes).
+- **2,048 positions, chunks of 64 and 256: refused at capture** (`1796354611`, 2,472 s): every eager warm-up
+  passed; then a capture's cross-card exchanges outgrew the Ethernet mover's loaded list (`routed matmul (Rows)`:
+  `card 0's sender would hold 615 entries and 1845 pieces, past what its descriptors hold (49152 bytes ...)`,
+  49,200 bytes against 49,152). The refusal reached
+  burn-fusion's thread as a cascade of panics (`scatter_nd ... an earlier device op failed`, 421 of them), not as
+  an error the build returns: a burn-tt sharp edge, recorded in the roadmap.
+- **2,048 positions, chunks of 32: refused the same way** (`1796357128`, 1,192 s), the same 615 entries and 1,845
+  pieces: the overflowing trace's exchanges do not grow with a chunk's rows, so the guess that the 64-token chunk
+  was the one (and that 32 would fit) was wrong. Which trace overflows is not yet known: the gates capture a
+  64-position step and an 8-token chunk.
+
+- **2,048 positions, chunks of 8: built** (`1796358341`, 962 s): traces built in 589 s; the program cache 241,008 of
+  245,760 bytes a unit (nearly full: no room for chunks attending to shorter prefixes); the traces' GDDR 3.42 GiB,
+  10.40 GiB free on card 0. A decode step after 32 tokens **90.73 ms** (median of 32; the scoreboard's BFP8 two-card
+  row is 90.75), 94.52 ms after 256 tokens, 113.94 ms after 1,024. **Prefill is the cost: ~16 tokens/s**, the first
+  token 16.4 s after a 256-token prompt and 65.2 s after 1,024 (an 8-token chunk attending to the whole cache is
+  ~510 ms, ~5.6 decode steps). Served as Inkling's default (`Model::default_max_len`, `default_chunks`).
+- **2,048 positions, chunks of 16: refused the same way** (`1796359322`, 1,124 s; 615 entries, 1,845 pieces): 8 is the
+  largest chunk that builds on two cards.
+
+### Two cards (2026-12-04)
+
+- `silicon_serve::smollm2_serves_on_two_cards_its_sampled_choices_the_one_card_oracles` (`1796360647`, 553 s), a
+  256-position cache with 32-token chunks: 128 sampled tokens (four prompts, `temperature` 0.8, top-k 40, top-p 0.95)
+  on two cards **bit for bit** the one-card halves oracle's; then served: every streamed greedy reply the
+  generator's own, HuggingFace's continuation agreeing as on one card (8/8, 32/32, 32/32, 24/32); 32 tokens in
+  0.26 s a request. Loaded in 143.6 s, traces built in 28.5 s.
+- `silicon_serve::inkling_serves_on_two_cards` (`1796361202`, 5,171 s), BFP8 experts, 2,048 positions, 8-token
+  chunks, `reasoning_effort: "none"` (the prompt set's): every streamed greedy reply the generator's own; against
+  HuggingFace's continuation 32/32, 23/32, 32/32, 32/32; 32 tokens in 4.36-4.87 s a request. Loaded in 290.9 s,
+  traces built in 597.6 s. Load, build and the greedy requests account for ~910 s of the 5,171: the rest is the two
+  seeded sampled requests (64 sampled steps): measured below.
+- **A sampled step on Inkling over two cards is 66.5 s** (`1796366420`, the probe: `temperature` 1, `top_p` 0.95,
+  four steps 66.47-66.55 s) against a greedy step's 90.90 ms: 64 such steps are the gate's missing ~4,250 s. The
+  greedy pick is one op in the trace; a sampled one is `choose` run eagerly after the trace over its logits, whose
+  `largest` sorts Inkling's ~200k-token vocabulary in 196 rows of 1,024 a step (SmolLM2's 49k: 48 rows, and its
+  two-card sampled gate ran 128 sampled tokens inside 553 s). Not yet profiled; until it is, `tt-serve` says so when
+  it starts Inkling, and a client wanting speed sends `temperature: 0`.
+
+
+### Where Inkling's served time goes (2026-12-04, profiled)
+
+Profiles: the context probe on two cards under `--profile` (`1796391826`, 2,048 positions, 8-token chunks) and
+`step212_device_sampling::probe_a_sampled_choice_at_a_wide_vocabulary` on card 0, every tile (`1796394163`, profiled;
+unprofiled timings from the run before it).
+
+**1. Sampling: 66.5 s a token on two cards, 27.3 s on one; the host staging gathers.** One sampled choice, eager, on
+every tile of card 0: vocabulary 49,152 6.4 s without `top_k` (512 kept) and 98 ms with `top_k` 50; 200,058 27.3 s and
+331 ms. Profiled at 200,058: `int_gather` is 95% of it, almost all host: 48 gathers became 1,632 jobs at **68 ms of
+host time each** (110.9 s), 2.8 s on the card; the sorts 3.0 s host, 1.0 s card. Cause: `generate::largest` gathers up
+to 512 indices a row from rows of up to ~100k candidates, past `pick_columns_native`'s 16 (`PICK_MANY_MAX`), so
+burn-tt's `gather_native` takes its general path, which stages the indexed axis's whole row for every 32 outputs: host
+work O(outputs x row). And `largest` itself takes ~9 rounds of sort, reshape, pad and gather to reach 512 of 200k.
+Fixes, by size: route `gather` like `gather_nd` (flat element ids on the card, then `select_rows`: O(n), any model);
+a sampler with no sort or gather (a top-k threshold and a top-p mass threshold by bisection over `[1, vocab]`, then
+the draw by a cumulative sum in vocabulary order, or a Gumbel-max draw through the one-op `argmax`), small enough to
+capture beside the step.
+
+**2. Prefill: ~16 tokens/s.** An 8-token chunk's trace is **10,903 ops**, ~3x a decode step's 3,738, at 542 ms on the
+card (~50 us an op). Of its stamped ops, `broadcast/expand` with `float_mask_fill`/`int_equal_elem` groups (~42 us each)
+dominate: the chunk's experts in a masked form, where a decode step routes each token's products
+(`matmul_routed`). Chunks stop at 8 tokens on two cards (a mesh trace's exchange list), and chunks attending to
+shorter prefixes do not fit beside the traces (241,008 of 245,760 program-cache bytes a unit).
+
+**3. Decode: 90.9 ms against a bandwidth floor of ~6 ms.** A step reads, at BFP8, ~3.1 GB of routed experts
+(48 layer visits, the 12 looped layers three times, x 8 experts x 3 matrices of 2,304 x 1,152) and ~0.8 GB of
+attention projections, split over two cards, plus the BF16 head (0.93 GB) on each: ~3 GB a card, ~6 ms at ~500 GB/s.
+The step is 3,738 ops at ~24 us each: bound by op count and per-op fixed costs, as one card's (4,199 ops, 78.9 ms;
+[inkling-speed.md](inkling-speed.md)); two cards cost +12 ms rather than halving it. 36 profiled replays stamped 514
+of the 3,738 ops, too few for a breakdown: a few hundred are needed.
+
+**4. Start: ~15 minutes** (load 290 s, traces 600 s). The build's eager warm-ups pay the same host-staged gathers
+(`int_gather` 320 s of host time across the profiled build) and ~17 ms of host time a `float_matmul` job.
+
+### Sampling and `gather` rebuilt (2026-12-04)
+
+- **`gather` linear** (`burn_tt::ops::gather_flat`): where the staged gather would build more host addresses than
+  the table and the indices hold, each output's flat element id is computed on the card (cached offsets plus
+  `index * stride`) and read by `select_rows` from the table as one element a row, the indices checked first by
+  their own lookup in a `0..extent` column (the mover's `DOMAIN`; refusals now name their code,
+  `tt_isa::dm::error::name`). Gate `step303_flat_gather` (many a row, leading and middle axes, `I32`, the
+  out-of-range negative control; watched failing with the offsets dropped); `step237`'s wide case moved to it.
+- **The sampler without sorts** (`generate::choose`): temperature as a product, the top-k and nucleus cut-offs by
+  20 halvings of the 32 logits below the largest, in a dense `[rows, <=1024]` layout (a `[1, vocab]` row's tiles
+  hold one row of 32: 6,252 tiles at 200,058, 224 dense), the draw Gumbel-max (`Draws::gumbel`, host f64, the
+  same noise for every backend) through one argmax. `top_k` unset is now the whole vocabulary. Gates:
+  `tt_models::generate::tests::a_sampled_choice_is_the_contract_s_on_burn_flex` (watched failing without the
+  noise) and `step212_device_sampling::sampled_tokens_are_burn_flex_s` on card 0: **234 draws, every one the f64
+  oracle's on the card and on burn-flex**, at vocabularies 100 to 200,058.
+- **A sampled choice, eager, card 0, every tile** (`step212::probe_a_sampled_choice_at_a_wide_vocabulary`,
+  temperature 0.8, the logits uploaded each call): at 49,152 9.2 ms (temperature alone), 22.5 (top-k 8),
+  23.5 (top-p 0.95), 27.4 (both), against 6.4 s and 98 ms before; at 200,058 33.3, 103.2, 100.2 and 107.7 ms,
+  against 27.3 s and 331 ms.
+- **Served Inkling on two cards** (`1796409355`): a sampled step (temperature 1, top-p 0.95) **336.7 ms**,
+  against 66.5 s; a greedy step 90.7 ms. Every SmolLM2 serving gate passes with it, two cards' sampled choices
+  still bit for bit the one-card oracle's.
+
+## Next steps
+
+Profiled gaps not yet worked (results above; roadmap):
+1. **Inkling's prefill (~16 tokens/s).** An 8-token chunk is 10,903 ops (542 ms on the card), its experts in a
+   masked form a chunk where a decode step routes each token's products (`matmul_routed`): route the chunk's
+   tokens as decode does. Then lift the chunk size: split a mesh trace's exchanges over several loaded lists
+   (chunks of 16 and up overflow one on two cards), and free program cache for chunks attending to shorter
+   prefixes (241,008 of 245,760 bytes a unit in use).
+2. **Inkling's decode (90.9 ms against a ~6 ms bandwidth floor).** 3,738 ops at ~24 us each: op count and per-op
+   fixed costs, as on one card ([inkling-speed.md](inkling-speed.md)); two cards add ~12 ms instead of halving it.
+   A full profile needs a few hundred profiled replays (36 stamped 514 of the ops).
+3. **Sampling** is ~1-5 ms a token above greedy since its choice is captured after each step trace (results
+   below). Left: the first sampled pick after each step trace pays its capture (~0.6 s on Inkling over two
+   cards).
+4. **Startup (~15 minutes for Inkling):** load 290 s, traces 590 s; the build's eager warm-ups' host work.
+
+### The `[1, vocab]` row folded (2026-12-04)
+
+- **A native fold** (`burn_tt::fold_row`, `Session::fold_row`, `tt_kernels::tensor::fold_row`): a `[1, n]` 32-bit
+  row laid out `[ceil(n / cols), cols]`, the tail a fill's bits, one op built from the geometry (a batch an output
+  tile: its 32 rows' first face rows read, two copies a row, a `FILL` first where the tile holds the tail), its
+  jobs spread over as many units as it has. Gate `step304_fold_row` (bit for bit the host's layout at 33 to
+  200,058 positions, a NaN fill, `TtBackend` and `Tt`'s fusion stream, refusals; watched failing with a face row's
+  copy misplaced), on ttsim and card 0 (`1796418651`); `SMOKE`.
+- **The sampler on the dense layout throughout** (`generate::choose`): the logits folded first, then times
+  `1 / temperature` (a scalar product over the 200,058-token row cost ~46 ms of host work, over the dense tiles
+  well under one); the draw two row argmaxes (the rows' maxima, then the best row selected), each one native op
+  where an argmax along a matrix's rows split into ~14 jobs of ~4 ms of host work; the noise drawn over the host's
+  cores (`Draws::gumbel`: 3.1 -> 0.7 ms at 200,058, the same values); the halving carrying only its lower bound.
+- **A sampled choice, the logits on the card already** (`step212::probe_a_sampled_choice_*`, temperature 0.8,
+  `1796416869`): one card, 49,152: **2.6 / 6.9 / 7.4 / 11.4 ms** (temperature alone / top-k 8 / top-p 0.95 /
+  both); 200,058: **7.5 / 13.7 / 14.1 / 20.5 ms** (was 33 / 103 / 100 / 108 with the logits uploaded each call);
+  two cards ~1.8x (200,058: 14.3 / 24.8 / 25.4 / 36.0 ms).
+- **Served** (`1796418992`, `1796418658`, `1796415911`): the 1.7B's seeded sampled request (temperature 0.8,
+  top-p 0.95) 7 tokens in 0.14 s on one card and 0.23 s on two, against 0.08 s greedy; Inkling on two cards a
+  sampled step **136.3 ms** (was 336.7 ms, and 66.5 s before the rebuild) against 90.8 ms greedy. Every gate
+  holds: `step212` 234 draws the f64 oracle's, two cards' sampled choices bit for bit the one-card oracle's.
+
+### The sampled choice captured after each trace (2026-12-04)
+
+- **Per core, as it is:** each unit has its own program cache and holds only the programs of the ops it runs; a
+  program is shared by every trace that runs its words; and a trace needs only its own programs resident at once
+  (another trace's are evicted and put back before it replays, ~0.7 ms a 98 KB). So the sampler needed no split of
+  its own: its programs are a few small element-wise ones, most already held by the step traces.
+- **The capture** (`TracedGenerator`'s sampler traces): `choose_with` takes `1 / temperature`, `k` and `p` as `[1, 1]`
+  tensors, so one capture serves every request of one shape of cut-offs (`cut_offs`: none, top-k, top-p, both);
+  captured after a trace at its first sampled pick (that pick's run), replayed after with the noise and the
+  parameters as inputs, the token its one output. A refused capture leaves that trace's picks eager. The step
+  traces are untouched: greedy steps pay nothing.
+- **Two cards:** the first captures replayed other tokens than the same ops run eagerly (`1796421571`). The cause
+  (found 2026-12-05): a capture's start joined every split result eagerly, so the capture held no join of the
+  head's split logits, and each replay read the other card's columns of an earlier step. Fixed in the engine
+  (`TpEngine::begin_trace`): another trace's split results stay split into a capture, which records their join
+  where an op reads them, so each replay joins this step's columns (gate `step292`, which failed before the fix).
+  Served on two cards after the fix: captured bit for bit eager, the 1.7B's sampled request 0.11 s (`1796489483`); Inkling 64 sampled tokens captured as eager, a 32-token sampled request 4.48 s (`1796489819`).
+- **Gates:** `step212::a_traced_sampled_generation_is_the_same_choices_eagerly` (the choices captured, none refused,
+  draw for draw the eager ones); `silicon_serve`'s captured-against-eager check on one card (halves), two cards and
+  Inkling over two (64 sampled tokens); two cards' sampled choices bit for bit the one-card oracle's (128 tokens).
+- **Served:** the 1.7B's seeded sampled request 7 tokens in **0.09 s** on one card (0.14 eager) and **0.11 s** on two
+  (0.23), against 0.08 s greedy (`1796423459` one card, `1796422099` two); Inkling over two cards a sampled step **95.7 ms**
+  against 91.1 greedy (`1796420597`; 136.3 eager), a 32-token sampled request 4.48 s against 4.36 s greedy
+  (`1796422460`); the first sampled step after a trace 655 ms (its capture).

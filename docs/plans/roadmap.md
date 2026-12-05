@@ -627,7 +627,30 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
 - [ ] **Silicon gates on a self-hosted nightly runner** (CI runs the simulator only).
 - [ ] **Public API and docs review;** firmware embedding for a crates.io build.
 - [ ] **Upstream PR to `burn-dispatch`;** a `burn-router`/`burn-remote` gate for `BackendIr` (B12 is implemented, its gate never run).
-- [ ] **Serving:** tokenizer, chat template, scheduler, continuous batching, API. After W3, if in scope ([tt-metal-parity.md](tt-metal-parity.md) §8).
+- [ ] **Serving** ([serving.md](serving.md)): an OpenAI-compatible server, `crates/tt-serve`. Tier 1 (one user; tokenizer, chat template, API; SmolLM2-1.7B and Qwen3.5-4B on a card, the 1.7B and Inkling 2 Mini on two) built 2026-12-04, its silicon gates passing (`silicon_serve`, one card in `SMOKE`); a sampled token ~1-5 ms above a greedy one; Tier 2 (scheduler, continuous batching) waits on batched-decode P2/P4.
+  - [x] **Sampling on Inkling 2 Mini took 66.5 s a token on two cards**: profiled (host-staged gathers), `gather`
+    made linear and the sampler rebuilt without sorts: 336.7 ms (2026-12-04, [serving.md](serving.md)).
+  - [x] **Sampling's `[1, vocab]` row:** folded into dense rows by a native op (`burn_tt::fold_row`, gate
+    `step304`); a sampled choice 7.5-20.5 ms at 200k on one card (was ~100), Inkling's sampled step 136 ms on two
+    cards (2026-12-04, [serving.md](serving.md)).
+  - [x] **The sampled choice as a trace** (2026-12-04, [serving.md](serving.md)): captured after each step trace at
+    its first sampled pick, replayed after; Inkling's sampled step 95.7 ms on two cards against 91.1 greedy.
+  - [x] **A capture that reads another trace's split output replayed stale columns on two cards** (tensor
+    parallelism, found 2026-12-04, fixed 2026-12-05): a capture's start joined every split result eagerly
+    (`TpEngine::begin_trace`), so a sampler captured after a decode step held no join of the step's logits, and its
+    replays read the other card's columns of an earlier step (`silicon_serve` `1796420270`, `1796421571`). Another
+    trace's split results now stay split into a capture, which joins them itself where an op reads them, each
+    replay again (gate `step292::a_capture_reading_another_traces_split_result_joins_it_at_each_replay`, failing
+    before the fix); the eager-join workaround (`burn_tt::gather_whole`) is deleted.
+  - [ ] **Inkling's prefill on two cards (~16 tokens/s):** the chunk's experts routed as decode's; larger chunks
+    ([serving.md](serving.md) next steps 1).
+  - [ ] **Inkling's decode on two cards (90.9 ms, ~6 ms floor):** op count and fixed costs; a full profile first
+    ([serving.md](serving.md) next steps 2, [inkling-speed.md](inkling-speed.md)).
+  - [ ] **A mesh trace whose exchanges outgrow one loaded list is refused by a panic cascade** (2026-12-04,
+    [serving.md](serving.md) results): Inkling 2 Mini traced over 2,048 positions on two cards (`card 0's sender would hold 615
+    entries and 1845 pieces`, 49,200 of 49,152 bytes) reached burn-fusion's thread as 421 panics, not as an error
+    `TracedGenerator::new` returns. Return it by name; then split such a trace's exchanges over several lists, which
+    lifts Inkling's two-card context.
 
 ## Parked or decided against
 

@@ -1,0 +1,414 @@
+//! `tt-serve` on silicon (`docs/plans/serving.md`): OpenAI's chat API served by the model's
+//! traced generator on the card, end to end.
+//!
+//! The claims:
+//! * **a served greedy reply is the generator's own** (`TracedGenerator::generate_tokens`, which the
+//!   model gates hold to HuggingFace): each prompt set message sent as a streamed
+//!   `/v1/chat/completions` request comes back as the text, by field, and the token count of the
+//!   generator's greedy tokens after HuggingFace's prompt ids, up to the end id;
+//! * a sampled reply with a `seed` is the same reply twice;
+//! * on two cards (tensor parallelism), the sampled choices are the one-card oracle's
+//!   (`burn_tt::tp::set_row_parallel_halves`) for the same draws, bit for bit;
+//! * the sampled choices captured after each trace (`TracedGenerator`'s sampler traces) are the
+//!   same tokens run eagerly, on one card, on two, and on Inkling 2 Mini over two.
+//!
+//! How each agrees with HuggingFace's own continuation is printed (`MEASURE`), not asserted: a
+//! free-running greedy reply under the performance contract may part from it.
+//!
+//! Model workloads never run on the simulator (`docs/learnings/test-tiers.md`). The server's
+//! text and HTTP layers are checked without a card in `crates/tt-serve/tests`.
+
+use std::sync::{mpsc, Arc};
+
+use axum::body::Body;
+use axum::http::Request;
+use http_body_util::BodyExt;
+use serde_json::{json, Map, Value};
+use tower::ServiceExt;
+use tt_models::generate::Sampler;
+use tt_models::prompt_sets::{inkling_2_mini, smollm2_1_7b, Case};
+use tt_models::quant::Format;
+use tt_serve::api::{router, AppState};
+use tt_serve::engine::{self, Decoder, Event, Job};
+use tt_serve::models::{with_decoder, EngineConfig, Model};
+use tt_serve::text::{Delta, Text};
+
+const STEPS: usize = 32;
+
+fn one_card() -> burn_tt::Topology {
+    burn_tt::Topology::single(0)
+}
+
+fn two_cards() -> burn_tt::Topology {
+    burn_tt::Topology::TensorParallel { cards: [0, 1] }
+}
+
+fn config(
+    model: Model,
+    topology: burn_tt::Topology,
+    max_len: usize,
+    chunks: &[usize],
+) -> EngineConfig {
+    EngineConfig {
+        model,
+        topology,
+        max_len,
+        chunks: Some(chunks.to_vec()),
+        experts: Format::Bfp8,
+    }
+}
+
+fn text(model: Model) -> Text {
+    Text::open(&model.dir(), model.family()).unwrap_or_else(|e| {
+        panic!(
+            "{e}: cargo xtask fetch-weights --model {} first",
+            model.name()
+        )
+    })
+}
+
+/// A served reply: its text by field, finish reason and token count.
+#[derive(Debug, PartialEq)]
+struct Served {
+    reply: Delta,
+    finish: String,
+    tokens: u64,
+}
+
+/// `body` (`/v1/chat/completions`, `"stream": true`) sent to `app`, the stream read to its end.
+async fn chat(app: &axum::Router, body: Value) -> Served {
+    let r = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    let bytes = r.into_body().collect().await.unwrap().to_bytes();
+    let s = String::from_utf8(bytes.to_vec()).unwrap();
+    let mut served = Served {
+        reply: Delta::default(),
+        finish: String::new(),
+        tokens: 0,
+    };
+    for data in s.lines().filter_map(|l| l.strip_prefix("data: ")) {
+        if data == "[DONE]" {
+            break;
+        }
+        let v: Value = serde_json::from_str(data).unwrap();
+        assert!(v.get("error").is_none(), "{v}");
+        if let Some(u) = v.get("usage") {
+            served.tokens = u["completion_tokens"].as_u64().unwrap();
+        }
+        let Some(c) = v["choices"].get(0) else {
+            continue;
+        };
+        if let Some(t) = c["delta"]["content"].as_str() {
+            served.reply.content.push_str(t);
+        }
+        if let Some(t) = c["delta"]["reasoning_content"].as_str() {
+            served.reply.reasoning.push_str(t);
+        }
+        if let Some(f) = c["finish_reason"].as_str() {
+            served.finish = f.into();
+        }
+    }
+    served
+}
+
+/// What the server should answer for `prompt`: the generator's greedy tokens, cut at the first
+/// end id, parsed into fields as the server parses them.
+fn expected(text: &Text, g: &dyn Decoder, prompt: &[i32]) -> (Served, Vec<i32>) {
+    let ids = g.reference_greedy(prompt, STEPS).unwrap().unwrap();
+    let ended = ids.iter().position(|&t| text.stops().contains(&(t as u32)));
+    let kept = &ids[..ended.unwrap_or(ids.len())];
+    let prompt_ids: Vec<u32> = prompt.iter().map(|&t| t as u32).collect();
+    let mut r = text.reply(&prompt_ids);
+    let mut reply = Delta::default();
+    for &t in kept {
+        let d = r.push(t as u32).unwrap();
+        reply.content.push_str(&d.content);
+        reply.reasoning.push_str(&d.reasoning);
+    }
+    let d = r.finish().unwrap();
+    reply.content.push_str(&d.content);
+    reply.reasoning.push_str(&d.reasoning);
+    (
+        Served {
+            reply,
+            finish: if ended.is_some() { "stop" } else { "length" }.into(),
+            tokens: kept.len() as u64,
+        },
+        ids,
+    )
+}
+
+/// How many of `got`'s first tokens are HuggingFace's greedy continuation's.
+fn agreeing(got: &[i32], want: &[i32]) -> usize {
+    got.iter().zip(want).take_while(|(a, b)| a == b).count()
+}
+
+/// Serve `cases` over HTTP on `g` (this thread is the engine), then check each reply against
+/// the generator's own greedy tokens; a seeded sampled request twice.
+fn serve_cases(
+    model: Model,
+    label: &str,
+    g: &dyn Decoder,
+    max_len: usize,
+    cases: &[Case],
+    vars: &Map<String, Value>,
+) {
+    let (jobs, rx) = mpsc::channel();
+    let state = Arc::new(AppState {
+        model: model.name().into(),
+        text: text(model),
+        jobs,
+        max_len,
+        created: 0,
+    });
+    let requests: Vec<Value> = cases
+        .iter()
+        .map(|c| {
+            let mut body = json!({
+                "model": model.name(),
+                "messages": [{"role": "user", "content": c.chat}],
+                "temperature": 0,
+                "max_tokens": STEPS,
+                "stream": true,
+                "stream_options": {"include_usage": true},
+            });
+            for (k, v) in vars {
+                body[k] = v.clone();
+            }
+            body
+        })
+        .collect();
+    let sampled = {
+        let mut b = requests[0].clone();
+        b["temperature"] = json!(0.8);
+        b["top_p"] = json!(0.95);
+        b["seed"] = json!(1234);
+        b
+    };
+    // The client on its own thread; this thread runs the engine until the client lets go.
+    let client = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let app = router(state);
+            let mut served = Vec::new();
+            for r in requests {
+                let t0 = std::time::Instant::now();
+                let s = chat(&app, r).await;
+                served.push((s, t0.elapsed().as_secs_f64()));
+            }
+            let a = chat(&app, sampled.clone()).await;
+            let t0 = std::time::Instant::now();
+            let b = chat(&app, sampled).await;
+            (served, a, (b, t0.elapsed().as_secs_f64()))
+        })
+    });
+    engine::run(g, rx);
+    let (served, a, (b, sampled_secs)) = client.join().unwrap();
+
+    let text = text(model);
+    for (c, (got, secs)) in cases.iter().zip(&served) {
+        let (want, ids) = expected(&text, g, c.prompt);
+        println!(
+            "MEASURE serve {label}: {:?}: {} tokens in {secs:.2} s; the generator's first {} of \
+             {} tokens are HuggingFace's greedy continuation's",
+            c.chat,
+            got.tokens,
+            agreeing(&ids, c.continuation),
+            c.continuation.len().min(STEPS)
+        );
+        assert_eq!(*got, want, "{label}: {:?}", c.chat);
+    }
+    assert_eq!(a, b, "{label}: a seeded sampled reply twice");
+    assert!(!a.reply.content.is_empty() || !a.reply.reasoning.is_empty());
+    println!(
+        "MEASURE serve {label}: a seeded sampled request (temperature 0.8, top_p 0.95): {} tokens \
+         in {sampled_secs:.2} s; {:?}",
+        b.tokens, a.reply
+    );
+}
+
+/// `steps` tokens of each case chosen by `sampler` through the engine on `g`, as ids.
+fn sampled_ids(g: &dyn Decoder, cases: &[Case], sampler: Sampler) -> Vec<Vec<u32>> {
+    cases
+        .iter()
+        .map(|c| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            engine::run_job(
+                g,
+                Job {
+                    prompt: c.prompt.iter().map(|&t| t as u32).collect(),
+                    max_tokens: STEPS,
+                    sampler,
+                    stops: Vec::new(),
+                    events: tx,
+                },
+            );
+            let mut ids = Vec::new();
+            while let Ok(e) = rx.try_recv() {
+                match e {
+                    Event::Token(t) => ids.push(t),
+                    Event::End(_) => {}
+                    Event::Failed(e) => panic!("{e}"),
+                }
+            }
+            ids
+        })
+        .collect()
+}
+
+/// [`sampled_ids`] with the choices captured after each trace, and again run eagerly on the same
+/// generator: the same tokens.
+fn captured_as_eager(
+    g: &dyn Decoder,
+    cases: &[Case],
+    sampler: Sampler,
+    label: &str,
+) -> Vec<Vec<u32>> {
+    let captured = sampled_ids(g, cases, sampler);
+    g.set_sampler_capture(false);
+    let eager = sampled_ids(g, cases, sampler);
+    g.set_sampler_capture(true);
+    assert_eq!(
+        captured, eager,
+        "{label}: captured sampled choices against eager ones"
+    );
+    captured
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier (card 0): cargo xtask fetch-weights --model \
+              smollm2-1.7b-instruct, then cargo xtask silicon --release --device 0 --filter \
+              silicon_serve::smollm2_serves_its_own_greedy_reply_on_one_card"
+)]
+fn smollm2_serves_its_own_greedy_reply_on_one_card() {
+    if let Err(e) = tt_ttsim::fork_scope(|| {
+        let m = Model::Smollm2_1_7bInstruct;
+        with_decoder(&config(m, one_card(), 256, &[64]), |g, ready| {
+            println!(
+                "MEASURE serve smollm2 one card: loaded in {:.1} s, traces built in {:.1} s",
+                ready.load_secs, ready.build_secs
+            );
+            serve_cases(
+                m,
+                "smollm2 one card",
+                g,
+                ready.max_len,
+                &smollm2_1_7b::CASES[..4],
+                &Map::new(),
+            );
+        })
+        .unwrap();
+    }) {
+        panic!("{e}");
+    }
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights --model \
+              smollm2-1.7b-instruct, then cargo xtask silicon --release --device 0 --filter \
+              silicon_serve::smollm2_serves_on_two_cards"
+)]
+fn smollm2_serves_on_two_cards_its_sampled_choices_the_one_card_oracles() {
+    let cases = &smollm2_1_7b::CASES[..4];
+    let sampler = Sampler::Sample {
+        temperature: 0.8,
+        top_k: Some(40),
+        top_p: Some(0.95),
+        seed: 99,
+    };
+    if let Err(e) = tt_ttsim::fork_scope(|| {
+        let m = Model::Smollm2_1_7bInstruct;
+        burn_tt::tp::set_row_parallel_halves(true);
+        let oracle = with_decoder(&config(m, one_card(), 256, &[32]), |g, _| {
+            captured_as_eager(g, cases, sampler, "one card, halves")
+        })
+        .unwrap();
+        burn_tt::tp::set_row_parallel_halves(false);
+        with_decoder(&config(m, two_cards(), 256, &[32]), |g, ready| {
+            println!(
+                "MEASURE serve smollm2 two cards: loaded in {:.1} s, traces built in {:.1} s",
+                ready.load_secs, ready.build_secs
+            );
+            let two = captured_as_eager(g, cases, sampler, "two cards");
+            assert_eq!(
+                two, oracle,
+                "two cards' sampled choices against one card's halves"
+            );
+            println!(
+                "MEASURE serve smollm2 two cards: {} sampled tokens the one-card oracle's",
+                two.iter().map(Vec::len).sum::<usize>()
+            );
+            serve_cases(m, "smollm2 two cards", g, ready.max_len, cases, &Map::new());
+        })
+        .unwrap();
+    }) {
+        panic!("{e}");
+    }
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights --model \
+              inkling-2-mini, then cargo xtask silicon --release --device 0 --timeout-secs 7200 \
+              --filter silicon_serve::inkling_serves_on_two_cards"
+)]
+fn inkling_serves_on_two_cards() {
+    if let Err(e) = tt_ttsim::fork_scope(|| {
+        let m = Model::Inkling2Mini;
+        let max_len = m.default_max_len();
+        let chunks = m
+            .default_chunks(&two_cards())
+            .expect("inkling's chunks are measured");
+        with_decoder(&config(m, two_cards(), max_len, &chunks), |g, ready| {
+            println!(
+                "MEASURE serve inkling two cards: BFP8 experts loaded in {:.1} s, traces built in \
+                 {:.1} s, {} positions",
+                ready.load_secs, ready.build_secs, ready.max_len
+            );
+            // The prompt set's own effort.
+            let mut vars = Map::new();
+            vars.insert("reasoning_effort".into(), "none".into());
+            serve_cases(
+                m,
+                "inkling two cards",
+                g,
+                ready.max_len,
+                &inkling_2_mini::CASES,
+                &vars,
+            );
+            // The sampled choices captured after the traces are the same tokens run eagerly.
+            let sampler = Sampler::Sample {
+                temperature: 0.8,
+                top_k: Some(40),
+                top_p: Some(0.95),
+                seed: 5,
+            };
+            let ids =
+                captured_as_eager(g, &inkling_2_mini::CASES[..2], sampler, "inkling two cards");
+            println!(
+                "MEASURE serve inkling two cards: {} sampled tokens captured as eager",
+                ids.iter().map(Vec::len).sum::<usize>()
+            );
+        })
+        .unwrap();
+    }) {
+        panic!("{e}");
+    }
+}

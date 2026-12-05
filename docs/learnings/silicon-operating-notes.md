@@ -1933,6 +1933,15 @@ Rules that held through the Phase 10 close-out; follow them for any new probe.
   until the next session reset.
 - **Do not wait on a process with `until ! pgrep -f <pattern>`.** The loop's own command line matches
   the pattern, so it never ends and leaks shells; wait on the run's log or exit status instead.
+- **A run killed during a traced build wedges the cards' uploads until a reset** (2026-12-04, cards 0 and 1).
+  `SIGTERM` to `silicon_tp_inkling::probe_context_capacity_on_two_cards` (Inkling 2 Mini over both cards,
+  mid-capture) left card 0 refusing every host DMA upload in later processes: the 1.7B's load
+  (`upload [2048, 8192] on tt:0: descriptor 1 did not finish (last finished: 0)`) and
+  `step19_eltwise::a_denormal_result_is_flushed` alike (`queued list 1, host dma upload, on tile (3, 4) ...
+  descriptor 1 did not finish`). Session bring-up did not clear it; `tt-smi -r 0000:01:00.0 0000:02:00.0`
+  (`~/.tenstorrent-venv/bin/tt-smi`) did, and `step19_eltwise` passed 6 of 6 at once. Let a long run end, or
+  bound it with `--timeout-secs`; after killing one, reset the cards it opened before the next run. Do not
+  `pkill -f` a pattern from a shell whose own command line contains it: it kills that shell.
 - **A worktree needs `vendor/`.** It is git-ignored, so copy it from the main checkout before building
   there (`cargo xtask fetch-ttsim`/`fetch-spec` also work).
 

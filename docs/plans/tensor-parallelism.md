@@ -2227,3 +2227,13 @@ by `N`; the halves' sum fused into `mlp_sconv`'s first op. The index window was 
   E1's own L1 (a coordinate check in the B/NC images). Measured in T1's third probe before deciding.
 - Per-card submission (each card's trace replayed without the host between them) is T3's mesh trace; one server thread
   still drives both cards in `burn-tt`.
+- **Resolved (2026-12-05): a capture reading another trace's split result.** Found serving
+  ([serving.md](serving.md)): a sampler captured after a decode step's trace chose other tokens than the same ops
+  run eagerly (`1796421571`). The cause: `begin_trace` joined every split result eagerly before the capture, so the
+  capture held no join of the step's logits, and each replay, after the step's replay had re-split them, read the
+  other card's columns of an earlier step. Now another trace's split results (`split_outputs`, still split) stay
+  split into a capture: an op of it that reads one whole joins it inside the capture (recorded, replayed each
+  time), and the joined result is whole after each of its replays; any other split result is joined before the
+  capture as before (nothing rewrites it). One it does not read stays the other trace's split output. Gate
+  `step292::a_capture_reading_another_traces_split_result_joins_it_at_each_replay` (failing before the fix from
+  its first round).

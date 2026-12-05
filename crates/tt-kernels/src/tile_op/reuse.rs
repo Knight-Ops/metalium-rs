@@ -820,18 +820,7 @@ mod tests {
                 b_holders: None,
             };
             let (shared, tiles) = thin_product(shape, units, k_block, reuse);
-            let kernels = |jobs: &[tensor::Job]| {
-                let mut k: Vec<_> = jobs
-                    .iter()
-                    .flatten()
-                    .filter_map(|s| match s {
-                        Step::Kernel { roles, half, .. } => Some((roles.clone(), *half)),
-                        _ => None,
-                    })
-                    .collect();
-                k.sort_by_cached_key(|x| format!("{x:?}"));
-                k
-            };
+            let kernels = super::super::kernels_of;
             assert_eq!(kernels(&plain), kernels(&shared), "{shape:?}");
             let copies = |jobs: &[tensor::Job]| {
                 jobs.iter()
@@ -1076,18 +1065,7 @@ mod tests {
             let (plain, _) = product(shape, units, block, Reuse::Off);
             let reuse = Reuse::Pull { holders, b_holders };
             let (shared, tiles) = product(shape, units, block, reuse);
-            let kernels = |jobs: &[tensor::Job]| {
-                let mut k: Vec<_> = jobs
-                    .iter()
-                    .flatten()
-                    .filter_map(|s| match s {
-                        Step::Kernel { roles, half, .. } => Some((roles.clone(), *half)),
-                        _ => None,
-                    })
-                    .collect();
-                k.sort_by_cached_key(|x| format!("{x:?}"));
-                k
-            };
+            let kernels = super::super::kernels_of;
             assert_eq!(kernels(&plain), kernels(&shared), "{shape:?}");
             let resident = |flag: u32| {
                 shared

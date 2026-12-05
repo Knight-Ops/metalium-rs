@@ -8633,6 +8633,24 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// A `[1, n]` row of 32-bit datums folded into `dims` (`[ceil(n / cols), cols]`), the
+    /// positions past `n` set to `fill`'s bits ([`tensor::fold_row`]): a wide row's tiles, one row
+    /// of 32 each, as tiles of 32. Bit for bit; host work a few entries a row.
+    pub fn fold_row(
+        &mut self,
+        t: &DramTensor,
+        dims: [usize; 2],
+        fill: u32,
+    ) -> Result<DramTensor, TensorError> {
+        let work = tensor::fold_row(&mut self.dram_state()?.alloc, t, dims, fill)?;
+        // A job an output tile, each its 32 source rows' reads: as many units as jobs (the eager
+        // spread by output size gave a 200,058-token row's 224 jobs a few units, ~5 ms).
+        let units = work.jobs.len().clamp(1, self.units.len().max(1));
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
     /// Copy raw datums from multiple resident inputs using logical geometry.
     pub fn repack_many(
         &mut self,

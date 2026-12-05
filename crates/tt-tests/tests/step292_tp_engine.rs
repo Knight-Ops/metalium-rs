@@ -43,6 +43,11 @@
 //!   eager and in a trace replayed with new inputs, one exchange and no logits gather unless the
 //!   logits are read. **Negative control** (`tp::probe_split_pick_local`, each card counting from
 //!   its own first column) fails the cross-half tie and card 1's best.
+//! * a capture that reads another trace's split result whole (a sampler's choice over a step's
+//!   logits) records the join, so each replay reads that trace's last replay's columns from both
+//!   cards, the result whole after; replayed alone, the other trace leaves it split again. Before
+//!   the fix (a capture's start joined it eagerly, the capture holding no join) it failed from its
+//!   first round.
 //!
 //! * the step's meter (T4 item 12): the decode step's trace holds the exchanges the model's
 //!   dimensions predict (two a layer, the Megatron layout's partials), each labelled by what made
@@ -579,6 +584,78 @@ fn traced_split_products_replay_as_fresh_runs() {
             assert_eq!(bits(&got[1]), bits(&want2), "round {round}: the second");
         }
         e.release_trace(trace);
+    });
+}
+
+/// A capture that reads another trace's split result whole (a sampler's choice over a decode
+/// step's logits, `crates/tt-serve`): the join is recorded in it and replayed with it, so each of
+/// its replays reads the other trace's last replay's columns from both cards. **Negative
+/// control** (before the fix, 2026-12-05): the capture's start joined the result eagerly, so the
+/// capture held no join and its replays read the other card's columns of the replay before the
+/// capture: wrong from the first round.
+#[test]
+fn a_capture_reading_another_traces_split_result_joins_it_at_each_replay() {
+    with_engine(12, 1024, |e| {
+        // `y = x @ w1` exact in TF32 (|y| <= 256), `z = y @ w2` exact in FP32.
+        let (k, n, m) = (64, 1024, 64);
+        let (w1, w2) = (integers(60, k * n), integers(61, n * m));
+        let split = e.upload(&w1, k, n).unwrap();
+        e.place_split(split, 1, &[(512, 32), (512, 32)]).unwrap();
+        let rep = e.upload(&w2, n, m).unwrap();
+        let x = e.upload(&integers(62, k), 1, k).unwrap();
+        // Trace A: its product left split, as a decode step's logits.
+        e.begin_trace().unwrap();
+        let (y, _) = e.matmul_dram(x, false, split, false).unwrap();
+        let a = e.end_trace().unwrap();
+        e.run_generic_trace(a, &[(x, InputPayload::F32(integers(63, k)))], &[])
+            .unwrap();
+        // Trace B reads A's result whole: the join is the capture's own.
+        let before = e.exchanges();
+        e.begin_trace().unwrap();
+        let (z, _) = e.matmul_dram(y, false, rep, false).unwrap();
+        let b = e.end_trace().unwrap();
+        assert_eq!(
+            e.exchanges(),
+            before + 1,
+            "the join recorded in B's capture"
+        );
+        for round in 0..3u64 {
+            let xa = integers(70 + round, k);
+            e.run_generic_trace(a, &[(x, InputPayload::F32(xa.clone()))], &[])
+                .unwrap();
+            let run = e
+                .run_generic_trace(b, &[], &[(z, OutputKind::F32)])
+                .unwrap();
+            let OutputPayload::F32(got) = &run.outputs[0] else {
+                panic!("F32 output")
+            };
+            let want = host_matmul(&host_matmul(&xa, &w1, 1, k, n), &w2, 1, n, m);
+            assert_eq!(bits(got), bits(&want), "round {round}: B read A's replay");
+            // B's replay joined it: read whole with no exchange more.
+            let before = e.exchanges();
+            assert_eq!(
+                bits(&e.download(y).unwrap()),
+                bits(&host_matmul(&xa, &w1, 1, k, n)),
+                "round {round}: A's result"
+            );
+            assert_eq!(
+                e.exchanges(),
+                before,
+                "round {round}: whole after B's replay"
+            );
+        }
+        // A replayed alone: its result split again, joined when read.
+        let xa = integers(80, k);
+        e.run_generic_trace(a, &[(x, InputPayload::F32(xa.clone()))], &[])
+            .unwrap();
+        let before = e.exchanges();
+        assert_eq!(
+            bits(&e.download(y).unwrap()),
+            bits(&host_matmul(&xa, &w1, 1, k, n))
+        );
+        assert_eq!(e.exchanges(), before + 1, "split after A's replay");
+        e.release_trace(b);
+        e.release_trace(a);
     });
 }
 

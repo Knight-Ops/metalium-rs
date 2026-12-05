@@ -271,16 +271,18 @@ fn several_indices_a_row_are_the_host_s_indexing_bit_for_bit() {
             want[(i / k) * cols + c as usize] += v[i];
         }
         assert_eq!(bits(&got), bits(&want), "scatter-add, {k} a row");
-        // Past what one pick takes: the staged gather, the same bits.
+        // Past what one pick takes: row lookups of single elements (`gather_flat`, step303), the
+        // same bits, and no staged gather (whose host work is every output's whole row).
         let (rows, cols, k) = (2, 2000, 3);
         assert!(!picks_fit(rows, cols, k));
         let x = floats(12, rows * cols, false);
         let idx = picks_k(rows, cols, k);
-        let gathers = ran("gather_indexed");
+        let (gathers, lookups) = (ran("gather_indexed"), ran("select_rows"));
         let got =
             data(tensor(x.clone(), [rows, cols], &d).gather(1, ints(idx.clone(), [rows, k], &d)));
         assert_eq!(bits(&got), bits(&host_gather_k(&x, cols, &idx, k)), "wide");
-        assert!(ran("gather_indexed") > gathers, "wide: staged");
+        assert_eq!(ran("gather_indexed"), gathers, "wide: no staged gather");
+        assert!(ran("select_rows") > lookups, "wide: row lookups");
     });
 }
 

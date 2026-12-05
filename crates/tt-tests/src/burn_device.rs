@@ -831,6 +831,14 @@ fn sim_chips_factory(
             self.buffers
                 .repack_many(&mut self.session, inputs, sources, dims)
         }
+        fn fold_row(
+            &mut self,
+            a: burn_tt::BufferId,
+            dims: [usize; 2],
+            fill: u32,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.fold_row(&mut self.session, a, dims, fill)
+        }
         fn gather_rows(
             &mut self,
             sources: &[burn_tt::BufferId],
