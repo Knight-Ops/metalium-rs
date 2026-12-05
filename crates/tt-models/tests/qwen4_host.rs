@@ -1,0 +1,356 @@
+//! Qwen4-35B-A3B on the host (`tt_models::qwen4`), against the pinned checkpoint and the values
+//! `crates/tt-models/reference/qwen4_reference.py` prints from `transformers`.
+//!
+//! These need the weights: `cargo xtask fetch-weights --model qwen4-35b-a3b` (60.2 GB), then
+//! `cargo test -p tt-models --features tt-models/weights --test qwen4_host`.
+
+use burn::tensor::{DType, Tensor};
+use burn_flex::{Flex, FlexDevice};
+use tt_models::generate::EagerDecoder;
+use tt_models::llama::Precision;
+use tt_models::load::weights_files;
+use tt_models::qwen4::model::Qwen4;
+use tt_models::qwen4::ple::{NgramHash, NgramTable};
+use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
+
+/// The n-gram table's 128 parts are found in the shards, and they hold exactly the rows the hash
+/// addresses. Each row decodes to `dim` BF16 values, and a lookup concatenates them in hash order.
+#[test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "needs --features tt-models/weights"
+)]
+fn the_ngram_table_is_the_one_the_hash_addresses() {
+    let cfg = QWEN4_35B_A3B;
+    let hash = NgramHash::new(&cfg, 0);
+    let files = weights_files(QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
+    let table = NgramTable::open(&files, &cfg, &hash).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(table.rows(), hash.rows());
+    let ids = hash.ids(&mut hash.context(), &[760, 6511, 314]);
+    let rows = table.lookup(&ids);
+    assert_eq!(rows.len(), 3 * cfg.ple_dim);
+    // The last row of the table is padding past every head's range; it is still readable.
+    assert_eq!(
+        table.row(table.rows() - 1).len(),
+        cfg.ple_dim / hash.heads()
+    );
+    // A row is not all zeros: the rows are trained values, and the scale is finite and non-zero.
+    assert!(rows[..128].iter().any(|&b| b & 0x7fff != 0));
+    let scale = f32::from_bits((table.scale() as u32) << 16);
+    assert!(scale.is_finite() && scale != 0.0, "{scale}");
+}
+
+/// The hash's multipliers, moduli and offsets are the ones the checkpoint stores as buffers
+/// (`ple_embedding.{layer_multipliers, ngram_heads_vocab_sizes, ngram_heads_offsets}`, I64), value
+/// for value.
+#[test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "needs --features tt-models/weights"
+)]
+fn the_hash_is_the_checkpoints() {
+    let cfg = QWEN4_35B_A3B;
+    let hash = NgramHash::new(&cfg, 0);
+    let prefix = format!(
+        "model.language_model.layers.{}.ple.ple_embedding.",
+        cfg.ple_layer
+    );
+    let mut found = std::collections::HashMap::new();
+    for path in weights_files(QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES) {
+        let file = std::fs::File::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        // SAFETY: the pinned checkpoint is read-only and verified; nothing writes it while mapped.
+        let bytes = unsafe { memmap2::Mmap::map(&file) }.unwrap();
+        let tensors = safetensors::SafeTensors::deserialize(&bytes).unwrap();
+        for name in [
+            "layer_multipliers",
+            "ngram_heads_vocab_sizes",
+            "ngram_heads_offsets",
+        ] {
+            if let Ok(t) = tensors.tensor(&format!("{prefix}{name}")) {
+                assert_eq!(t.dtype(), safetensors::Dtype::I64, "{name}");
+                let v: Vec<u64> = t
+                    .data()
+                    .chunks(8)
+                    .map(|b| i64::from_le_bytes(b.try_into().unwrap()) as u64)
+                    .collect();
+                found.insert(name, v);
+            }
+        }
+        if found.len() == 3 {
+            break;
+        }
+    }
+    assert_eq!(found["layer_multipliers"], hash.multipliers());
+    assert_eq!(found["ngram_heads_vocab_sizes"], hash.moduli());
+    assert_eq!(found["ngram_heads_offsets"], hash.offsets());
+}
+
+/// "The capital of France is", in Qwen3.5's BPE vocabulary, which Qwen4 shares.
+const FRANCE: [u32; 5] = [760, 6511, 314, 9338, 369];
+
+/// The first token's 16 table rows and its first row's first 8 BF16 values, exactly as
+/// `qwen4_reference.py --layers 4 --prompt "The capital of France is"` prints them (`ngram_rows`,
+/// `lookup_bf16`): the hash and the FP8 decode bit for bit.
+#[test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "needs --features tt-models/weights"
+)]
+fn the_hash_and_the_lookup_are_the_references_bit_for_bit() {
+    let cfg = QWEN4_35B_A3B;
+    let hash = NgramHash::new(&cfg, 0);
+    let ids = hash.ids(&mut hash.context(), &FRANCE);
+    assert_eq!(
+        ids[..16],
+        [
+            5400450, 11138969, 20352362, 32606316, 47297707, 55376920, 60532479, 79412883,
+            80078243, 92417250, 108927314, 110928384, 124576503, 136425375, 142097157, 153104212,
+        ]
+    );
+    let table = NgramTable::open(
+        &weights_files(QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES),
+        &cfg,
+        &hash,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(table.scale(), 0x3ba8);
+    assert_eq!(
+        table.lookup(&ids[..1])[..8],
+        [0xbe52, 0x3e67, 0xbde7, 0x3e93, 0x3e7c, 0x3f28, 0x3e08, 0xbdd2]
+    );
+}
+
+/// `qwen4_reference.py --layers 4 --hidden --forced --prompt "The capital of France is"`: the ten
+/// most likely tokens after the prompt and their logits, the argmax at every position, and the
+/// first four values of each stream at the last position before layers 0 to 3 (`hidden[i]`), then
+/// of the head's input (`hidden[4]`, the mixer's read after layer 3).
+const FRANCE4_TOP10: [usize; 10] = [
+    15529, 108046, 126737, 10600, 41952, 206247, 161090, 9690, 184973, 156819,
+];
+const FRANCE4_LOGITS: [f32; 10] = [
+    1.91854, 1.85939, 1.80172, 1.79927, 1.76714, 1.74682, 1.72473, 1.70578, 1.70222, 1.69835,
+];
+const FRANCE4_FORCED: [i32; 5] = [19797, 98286, 19983, 9544, 15529];
+const FRANCE4_STREAMS: [[[f32; 4]; 4]; 4] = [
+    [[-0.001640, 0.001419, -0.000729, -0.001343]; 4],
+    [
+        [-0.001471, 0.001157, -0.000943, -0.001279],
+        [-0.001325, 0.000933, -0.001127, -0.001225],
+        [-0.001517, 0.001229, -0.000884, -0.001297],
+        [0.008273, -0.053119, -0.036702, 0.033240],
+    ],
+    [
+        [-0.005724, 0.008660, 0.001674, 0.012404],
+        [0.018388, 0.000786, -0.000707, -0.003385],
+        [-0.005840, 0.000633, -0.000833, -0.000559],
+        [0.007006, -0.073052, -0.039468, 0.048547],
+    ],
+    [
+        [-0.002176, 0.000020, 0.000212, -0.001512],
+        [0.018170, 0.000617, -0.000695, -0.003620],
+        [-0.006966, -0.000580, -0.000810, -0.002300],
+        [-0.001173, -0.081510, -0.039263, 0.036443],
+    ],
+];
+const FRANCE4_MIXED: [f32; 4] = [0.384042, -0.840863, -0.083521, -0.062805];
+
+fn top10(logits: &[f32]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+    order.truncate(10);
+    order
+}
+
+fn values<const D: usize>(t: Tensor<Flex, D>) -> Vec<f32> {
+    t.into_data().convert::<f32>().to_vec::<f32>().unwrap()
+}
+
+/// Printed values are rounded to six decimals: they agree to that, and to a relative 1e-3 beyond.
+fn close(got: f32, want: f32) -> bool {
+    (got - want).abs() <= 1e-6 + 1e-3 * want.abs()
+}
+
+/// The first four layers (DeltaNets 0 to 2, the n-gram layer at 1, attention at 3) load
+/// completely and reproduce the reference: every stream before every layer, the head's input, the
+/// logits after the prompt, and the argmax at every position.
+#[test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "needs --features tt-models/weights"
+)]
+fn four_layers_load_completely_and_reproduce_the_reference_implementation() {
+    let dev = FlexDevice;
+    let (model, loaded) =
+        Qwen4::<Flex>::qwen4_35b_a3b(4, Precision::F32, &dev).unwrap_or_else(|e| panic!("{e}"));
+    // Three DeltaNets of 9 tensors and an attention layer of 6; in each layer two reads of 4
+    // tensors and the MoE's router, shared expert (3) and its gate; the n-gram layer's 6; the
+    // embedding table, the mixer's read (3) and the head.
+    assert_eq!(
+        loaded.applied,
+        3 * 9 + 6 + 4 * (8 + 5) + 6 + 5,
+        "{loaded:?}"
+    );
+    let left = |n: &str| {
+        n.starts_with("model.visual.")
+            || n.starts_with("mtp.")
+            || n.contains(".mlp.experts.")
+            || n.contains(".ple.ple_embedding.")
+            || n.contains(".self_attn.indexer.")
+            || n.strip_prefix("model.language_model.layers.")
+                .and_then(|r| r.split('.').next()?.parse::<usize>().ok())
+                .is_some_and(|i| i >= 4)
+    };
+    assert!(
+        loaded.ignored.iter().all(|n| left(n)),
+        "{:?}",
+        loaded.ignored
+    );
+
+    let ids: Vec<u32> = FRANCE.to_vec();
+    let mut state = model.state(64, DType::F32, &dev).unwrap();
+    let h = QWEN4_35B_A3B.mixer.hidden;
+    let mut worst = 0f32;
+    let streams = model.streams_each(&ids, &mut state, &mut |i, x| {
+        let x = values(x.clone());
+        let last = &x[(ids.len() - 1) * 4 * h..];
+        for (s, want) in FRANCE4_STREAMS[i].iter().enumerate() {
+            let got = &last[s * h..][..4];
+            for (&g, &w) in got.iter().zip(want) {
+                worst = worst.max((g - w).abs());
+                assert!(
+                    close(g, w),
+                    "stream {s} before layer {i}: {got:?} vs {want:?}"
+                );
+            }
+        }
+    });
+    let mixed = values(model.mixed(streams));
+    let got = &mixed[(ids.len() - 1) * h..][..4];
+    for (&g, &w) in got.iter().zip(&FRANCE4_MIXED) {
+        assert!(
+            close(g, w),
+            "the head's input: {got:?} vs {FRANCE4_MIXED:?}"
+        );
+    }
+    eprintln!("largest stream difference from the reference: {worst:e}");
+
+    let mut state = model.state(64, DType::F32, &dev).unwrap();
+    let logits = values(model.forward_all(&ids, &mut state));
+    let vocab = QWEN4_35B_A3B.mixer.vocab;
+    let last = &logits[(ids.len() - 1) * vocab..];
+    assert_eq!(
+        top10(last),
+        FRANCE4_TOP10,
+        "the ten most likely next tokens"
+    );
+    let worst = FRANCE4_TOP10
+        .iter()
+        .zip(FRANCE4_LOGITS)
+        .map(|(&i, want)| (last[i] - want).abs())
+        .fold(0f32, f32::max);
+    eprintln!("largest logit difference from the reference: {worst:e}");
+    assert!(worst < 1e-3, "{worst}");
+    let forced: Vec<i32> = logits
+        .chunks(vocab)
+        .map(|row| top10(row)[0] as i32)
+        .collect();
+    assert_eq!(forced, FRANCE4_FORCED, "the argmax at every position");
+
+    // The eager decoder carries the state token by token: the same argmax at every position.
+    let prompt: Vec<i32> = FRANCE.iter().map(|&t| t as i32).collect();
+    let one = model.forced(&prompt[..1], &prompt[1..], Precision::F32, &dev);
+    let stepped: Vec<i32> = one.logits.iter().map(|row| top10(row)[0] as i32).collect();
+    assert_eq!(
+        stepped, FRANCE4_FORCED,
+        "the argmax at every position, a token at a time"
+    );
+}
+
+/// `qwen4_reference.py --layers 40 --forced --generate 12 --prompt "The capital of France is"`:
+/// the whole model's ten most likely tokens after the prompt, their logits, the argmax at every
+/// position, and the greedy continuation (" Paris. The capital of Germany is Berlin. The capital
+/// of").
+const FRANCE_TOP10: [usize; 10] = [11751, 3750, 31586, 1259, 7201, 264, 7172, 29739, 279, 12812];
+const FRANCE_LOGITS: [f32; 10] = [
+    17.27728, 15.83889, 15.78984, 15.54919, 14.95683, 14.88476, 14.67858, 14.57044, 14.55943,
+    14.45234,
+];
+const FRANCE_FORCED: [i32; 5] = [2614, 314, 279, 369, 11751];
+const FRANCE_ANSWER: [i32; 12] = [
+    11751, 13, 561, 6511, 314, 9564, 369, 19241, 13, 561, 6511, 314,
+];
+
+/// The full-depth host oracle: all forty layers, the experts and the n-gram table read lazily
+/// from the mapped checkpoint, the dense part in F32. Run it alone: 20 GB at its peak, 94 s
+/// (the host has 62 GB). It reproduces the reference's next-token distribution after the prompt, the argmax at
+/// every position, and greedy decoding through the carried state.
+#[test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "needs --features tt-models/weights"
+)]
+fn the_whole_model_reproduces_the_reference_implementation() {
+    let dev = FlexDevice;
+    let (model, loaded) =
+        Qwen4::<Flex>::qwen4_35b_a3b(QWEN4_35B_A3B.mixer.layers, Precision::F32, &dev)
+            .unwrap_or_else(|e| panic!("{e}"));
+    // 30 DeltaNets of 9 tensors and 10 attention layers of 6; in each layer two reads of 4
+    // tensors and the MoE's 5; the n-gram layer's 6; the embedding, the mixer's read and the head.
+    assert_eq!(
+        loaded.applied,
+        30 * 9 + 10 * 6 + 40 * (8 + 5) + 6 + 5,
+        "{loaded:?}"
+    );
+
+    let ids: Vec<u32> = FRANCE.to_vec();
+    let mut state = model.state(64, DType::F32, &dev).unwrap();
+    let logits = values(model.forward_all(&ids, &mut state));
+    let vocab = QWEN4_35B_A3B.mixer.vocab;
+    let last = &logits[(ids.len() - 1) * vocab..];
+    assert_eq!(top10(last), FRANCE_TOP10, "the ten most likely next tokens");
+    let worst = FRANCE_TOP10
+        .iter()
+        .zip(FRANCE_LOGITS)
+        .map(|(&i, want)| (last[i] - want).abs())
+        .fold(0f32, f32::max);
+    eprintln!("largest logit difference from the reference: {worst:e}");
+    // Measured: 1.5e-5. The guard is looser because summation order differs between CPUs and
+    // libraries, and between the reference's chunked DeltaNet and this model's.
+    assert!(worst < 1e-3, "{worst}");
+    let forced: Vec<i32> = logits
+        .chunks(vocab)
+        .map(|row| top10(row)[0] as i32)
+        .collect();
+    assert_eq!(forced, FRANCE_FORCED, "the argmax at every position");
+
+    let prompt: Vec<i32> = FRANCE.iter().map(|&t| t as i32).collect();
+    let answer = model.generate(&prompt, FRANCE_ANSWER.len(), Precision::F32, &dev);
+    assert_eq!(answer.tokens, FRANCE_ANSWER, "the greedy continuation");
+
+    // The performance contract's prompt set (`tt_models::prompt_sets::qwen4_35b_a3b`, which
+    // `silicon_tp_qwen4` holds the card to): teacher-forced, HuggingFace's top-1 at every
+    // position and its five largest logits within the guard above. The set's closest top-1
+    // margin is 0.023, so no position is a tie at this model's error.
+    let mut worst = 0f32;
+    for case in tt_models::prompt_sets::qwen4_35b_a3b::CASES.iter() {
+        let n = case.continuation.len();
+        let mut ids: Vec<u32> = case.prompt.iter().map(|&t| t as u32).collect();
+        ids.extend(case.continuation[..n - 1].iter().map(|&t| t as u32));
+        let mut state = model.state(64, DType::F32, &dev).unwrap();
+        let logits = values(model.forward_all(&ids, &mut state));
+        let rows = logits.chunks(vocab).skip(case.prompt.len() - 1);
+        for (i, ((row, top5), want)) in rows.zip(case.top5).zip(case.logits).enumerate() {
+            assert_eq!(
+                top10(row)[0] as i32,
+                top5[0],
+                "{:?}: the top-1 at continuation position {i}",
+                case.chat
+            );
+            for (&id, &v) in top5.iter().zip(want) {
+                worst = worst.max((row[id as usize] - v).abs());
+            }
+        }
+    }
+    eprintln!("the prompt set: largest top-5 logit difference from the reference {worst:e}");
+    assert!(worst < 1e-3, "{worst}");
+}

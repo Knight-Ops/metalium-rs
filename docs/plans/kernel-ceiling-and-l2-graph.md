@@ -477,6 +477,54 @@ G0 can start after K0; G1 waits for K1 and K2.
   a moved `PREFETCH` list's weights are the holder's. Under `TT_PROBE_L2_GRAPH=1` all 86 ttsim test files that
   capture pass. The job goldens (`tile_op::golden`) pass unchanged, word for word.
 
+### G0b. Barrier pruning checked against the declarations (off-roadmap; correctness, performance-neutral by design)
+
+Why: barrier pruning (`tt_kernels::barriers`, decode-small-ops S5) finds each op's dependencies from its lowered mover
+entries, and is only as right as its model of each entry. Twice an op's effect was not an address it moved: the mesh
+exchange's `CREDIT` of `BELL` and `WAIT_CREDIT` of `ARRIVED` were read as unit 0's own L1, so traced gathers read and
+sent too early (`e3cfef1`, run `1795981347`); and the exchange's `OpDesc` declared no tensors, so G0's check, whose
+oracle reads the same movers, agreed with it. tt-metal never prunes, so it has no such class.
+
+- [x] **The credit words, owned** (2026-12-01, branch `barrier-declared-effects`): `barriers::credit_word_owner` classes
+  each of the tile's fixed op-level credit words (`tt_isa::dm::CREDITS`) as `Session` (operand reuse's and multicast's
+  counts) or `Agent` (the mesh's `BELL` and `ARRIVED`); a `CREDIT` or `WAIT_CREDIT` of an agent's word orders against
+  every unit both ways. A word left unclassed does not compile. Replaces the mesh-only `crosses_cards`.
+- [x] **Declared tensors carry their GDDR, and are checked against the moves** (same branch): `graph::Declared` is a
+  tensor's identity plus its allocation's `(channel, base, bytes)` extents, in `OpDesc` and `TileOp`'s `reads` /
+  `writes`. An op that declares a tensor none of its moves reaches is an `Unknown` access on all its units (both
+  barriers kept; `Analysis::unseen`, in the `TT_PROBE_BARRIERS` line). The mesh exchange now declares what it sends
+  and receives, marked `OpDesc::moved_by("E1")`; `graph::check_against` expects the oracle to see none of such an op's
+  tensors. Under `TT_PROBE_L2_GRAPH=1` an op with no agent whose declared tensor no move reaches panics (a wrong
+  declaration or footprint: safe, but it costs a replay the barriers pruning saved).
+  - Gates: `barriers` unit tests (`a_mesh_exchange_keeps_the_barriers_on_both_sides`: either rule alone keeps both
+    barriers, neither drops them; `a_declared_tensor_no_move_reaches_orders_against_everything`;
+    `every_credit_word_is_owned`); `step296`'s negative control now turns off both rules
+    (`probe_mesh_words_local`, `probe_ignore_declared`).
+  - A refused planned capture is not checked: its plan stopped applying partway (`Capture::plan_mismatch`), so the ops
+    before that moved its tensors into L1 with nothing naming them, and the capture is discarded (`step199`,
+    `step219`'s refusal gates tripped the probe until then).
+  - ttsim: the 103 test files that capture traces, under `TT_PROBE_L2_GRAPH=1`, pass (2026-12-01).
+  - [x] Silicon: `step283_l2_graph` under `TT_PROBE_L2_GRAPH=1`, 6/6, the 1.7B's and Qwen3.5-4B's captures included
+    (card 1, run `1796138484`). The 1.7B decode against `main`, ABBA on card 0 (`traced_generation_stream_ceiling`,
+    performance contract): 32-token step 7.563 / 7.503 ms on `main` (`1796136756`, `1796138030`), 7.506 / 7.523 ms here
+    (`1796137190`, `1796137608`); 256-token 8.409 / 8.445 against 8.418 / 8.429; prefill unchanged. Flat: no barrier
+    the 1.7B pruned before is kept now.
+- [ ] **The L1 half: planned captures' resident tensors.** A planned capture rewrites its resident tensors' moves into
+  L1 (`READ_L1` / `WRITE_L1` on the holders, `residency::Applied::rewrite`), so their GDDR extents say nothing: today
+  `Session::end_trace` passes the plan's resident and dropped tensors to `barriers::analyse` as `in_l1` and they are
+  not checked. To do:
+  - map each resident tensor to its L1 ranges per holder from the plan (`Plan::place`'s `Place::Resident` offset above
+    `Applied::region_base`, `Applied`'s per-unit `holds`), and check a declared resident tensor against `Space::L1`
+    moves as the GDDR half checks `Space::Gddr`; a dropped tensor's writes go nowhere, so only its reads are checked;
+  - confirm the residency plan never makes a tensor an outside agent moves resident (an E1 writes GDDR, so a resident
+    received tensor would be read from L1 nobody wrote): refuse an `OpDesc::moved_by` op's tensors in the plan, with
+    a gate;
+  - gate: a planned capture whose op declares a resident tensor it does not move keeps its barriers (ttsim), and the
+    1.7B's planned captures under `TT_PROBE_L2_GRAPH=1` trip nothing (card 0).
+- Not covered by either half: ordering *inside* one op. `OpDesc::join` merges ops submitted as one (Inkling's routed
+  `gate` + `up`, failed-approaches "blocked, not killed"), and both residency and pruning assume an op boundary orders;
+  that needs joined parts kept as ordered sub-ops or a barrier between them.
+
 ### G1. Pass B: multicast channels and L1-sharded activations between products (roadmap W2's L2 boxes)
 - [x] **Step 0, today's single-sender multicast at deep-`kq` blocks** (2026-11-26,
   [log](../learnings/performance-log.md#g1-step-0-single-sender-multicast-at-deep-kq-blocks-2026-11-26-card-0)):

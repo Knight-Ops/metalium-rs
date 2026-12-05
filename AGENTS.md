@@ -20,7 +20,7 @@ C/C++ specification models and simulator FFI are development-only test oracles.
 - `tt-tests`: cross-crate gates, simulator engines and external Flex comparisons.
   `burn-tt-conformance`: Burn's own backend tests against `burn-tt`
   (`cargo xtask conformance`; dev-only). `tt-mnist`: application/model workloads.
-  `tt-models`: pretrained models (ResNet-18, ViT-Tiny, SmolLM2, Qwen3.5-4B, Nemotron/Gemma 4, MOSS-Image), strict safetensors loading and
+  `tt-models`: pretrained models (ResNet-18, ViT-Tiny, SmolLM2, Qwen3.5-4B, Nemotron/Gemma 4, MOSS-Image, Inkling 2 Mini; Qwen4-35B-A3B in progress), strict safetensors loading and
   mixed-precision plans, checked against Flex (`cargo xtask fetch-weights`; dev-only).
   `tt-serve`: an OpenAI-compatible HTTP server for those language models (dev-only, as `tt-models`;
   [serving.md](docs/plans/serving.md)).
@@ -178,7 +178,9 @@ Wormhole-only documentation does not establish Blackhole behavior or encoding.
   shapes and dtypes fail explicitly. Preserve Burn defaults that compose native
   primitives. Model gates reject intermediate downloads and staged host compute;
   verify device computation as well as traffic, since cached host data can hide
-  a fallback. `TT_EXACT` is retired.
+  a fallback. `TT_EXACT` is retired. One exception ([ADR 0007](docs/adr/0007-ngram-embedding-tables-stay-host-resident.md)):
+  a hashed n-gram embedding table (Qwen4's PLE) stays on the host SSD. The host hashes token ids, reads and decodes
+  the looked-up rows and uploads them into one declared per-step buffer; gates allow exactly that upload.
 - GDDR execution uses `Session::enable_dram(b, nc)`: B reads on NoC0, T0/T1/T2
   unpack/compute/pack, NC writes on NoC1. Fresh and traced work share this
   scheduler. `TT_PIPELINE=0` and `TT_BATCH=0` retain ownership.

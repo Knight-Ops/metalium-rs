@@ -373,6 +373,14 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   2026-11-28: `tt_kernels::graph`, every captured op's description mandatory, checked op by op against the residency
   graph (`step283_l2_graph`, ttsim and card 0 `1795889299`: the 1.7B's 226 captures and Qwen3.5-4B's 481; all 86 capturing ttsim test files under `TT_PROBE_L2_GRAPH=1`);
   decisions keyed by op and tile op, held to the plan pass's layout hash. G1 and G2 decide over it.
+- [ ] **G0b, barrier pruning checked against the declarations** (correctness;
+  [plan](kernel-ceiling-and-l2-graph.md#g0b-barrier-pruning-checked-against-the-declarations-off-roadmap-correctness-performance-neutral-by-design)).
+  2026-12-01, branch `barrier-declared-effects`: every fixed credit word owned (`Session` or `Agent`, unclassed does
+  not compile), and each declared tensor's GDDR extents checked against its op's moves (one no move reaches keeps the
+  barriers on both sides; the mesh exchange declares its tensors, `moved_by("E1")`). `step283` passes under
+  `TT_PROBE_L2_GRAPH=1` on silicon, and the 1.7B decode is flat against `main` (ABBA, 7.51 against 7.53 ms). Open:
+  **the L1 half** (planned captures' resident
+  tensors are not checked yet, and the plan must refuse agent-moved tensors); ordering inside a joined op (Inkling).
 - [ ] **G1, multicast channels and L1-sharded activations between products** (W2's L2 boxes). 2026-11-26: a strip
   in one NC entry built (the multicast +50%, products +0-1%); rows off the gap and W2's (2) bounded out; the `A`
   senders' gathers bind (+9% / +17% without them). `[7,8,7]` multicast 80.7 / 86.1 TFLOPS, the best HiFi2 H1.
@@ -438,14 +446,24 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
     tables in 64 pieces); traced they need host-side packing (an upload of packed BFP tiles,
     `burn_tt::storage` and `Session`: no F32 copy on the card, which fragments GDDR below what the
     traces need beside 27 GB of experts) or two cards.
-- [ ] **Mixture of experts, generic** (Inkling 2 Mini first; Qwen3.6/3.8 need it too).
+- [ ] **Qwen4-35B-A3B** ([qwen4-35b-a3b.md](qwen4-35b-a3b.md), 2026-12-04): Gated DeltaNet + QSA attention,
+  256-expert MoE with a shared expert, 4-stream hyper-connections and an n-gram table kept on the host SSD
+  ([ADR 0007](../adr/0007-ngram-embedding-tables-stay-host-resident.md)); the FP8 checkpoint, BFP8 experts dealt by
+  id over two cards. Phases 0-5 done (2026-12-05): the host model holds to `transformers` (40 layers, logits within
+  1.5e-5); on card 0 the first four layers run eagerly and traced (`step305_qwen4`); all 40 layers decode on two cards
+  traced at **82 ms a step**, top-1 94.5% / top-5 100% against HuggingFace (`silicon_tp_qwen4`). Open: QSA past 2,051
+  tokens (phase 6), speed (phase 7: op count, ~2 ms a layer), attention split by heads on two cards.
+- [ ] **Mixture of experts, generic** (Inkling 2 Mini first; Qwen3.6/3.8 and Qwen4-35B-A3B need it too).
   [sparse-moe.md](../completed-plans/sparse-moe.md) (2026-11-26, card 1): built and measured --
   - ~~one top-k op on the grid~~: `Session::top_k_ids` / `burn_tt::top_k_ids`, ids ascending, any width
     (partials, levels, a choice), `k` to 16 (`step279`);
   - ~~device-selected expert reads~~: `record::GATHER_INDEXED` (B +808 bytes; `step280`), and
     `Session::matmul_routed` / `burn_tt::matmul_routed`, bit for bit the dense product;
   - ~~the routed form of `moe_experts`~~: bit for bit the dense form, eager and traced; Inkling 2 Mini
-    312 -> 146.3 ms a step.
+    312 -> 146.3 ms a step;
+  - ~~one module for every model~~: `tt_models::moe` (2026-12-05): the dense and routed forms, the halves layout
+    over two cards and Qwen4's softmax router; Inkling and Qwen4-35B-A3B use it, Inkling bit for bit as before
+    (`step278_inkling`, [qwen4-35b-a3b.md](qwen4-35b-a3b.md) phase 2).
   Open: Burn's `float_argtopk` (indices in descending value order) routed through the key rounds
   (needs `cargo xtask conformance`, card 0); a token's three routed products as one op; the ids
   carried from the router to the products; expert parallelism over two cards (W10), after F2's hop

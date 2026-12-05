@@ -764,7 +764,10 @@ fn a_traced_chain_of_gathers_into_views_replays() {
 /// every unit.
 ///
 /// **Negative control:** with those words analysed as unit-local again
-/// (`barriers::probe_mesh_words_local`), the second replay's gathered rows differ.
+/// (`barriers::probe_mesh_words_local`) and the exchange's declared tensors not checked against
+/// its moves (`barriers::probe_ignore_declared`), the second replay's gathered rows differ. Either
+/// rule alone keeps the barriers (`barriers`' unit test
+/// `a_mesh_exchange_keeps_the_barriers_on_both_sides`).
 #[test]
 fn a_traced_chain_of_gathers_keeps_its_barriers_with_a_card_behind() {
     use tt_kernels::tensor::Elem;
@@ -784,6 +787,7 @@ fn a_traced_chain_of_gathers_keeps_its_barriers_with_a_card_behind() {
     let unordered = std::panic::catch_unwind(|| {
         with_mesh_on(12, |mesh| {
             tt_kernels::barriers::probe_mesh_words_local(true);
+            tt_kernels::barriers::probe_ignore_declared(true);
             a_traced_chain_of_gathers_replays_lagged(mesh, sp, None);
         })
     });

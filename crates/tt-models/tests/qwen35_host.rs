@@ -22,7 +22,7 @@ use burn::tensor::{DType, Int, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use tt_models::generate::EagerDecoder;
 use tt_models::llama::Precision;
-use tt_models::qwen35::{Qwen35, Qwen35Config, QWEN3_5_4B};
+use tt_models::qwen35::{GateActivation, Qwen35, Qwen35Config, QWEN3_5_4B};
 
 /// The checkpoint's `text_config`, as the reference script prints it (partial rotary factor 0.25,
 /// interleaved mRoPE, no attention bias, the output gate on).
@@ -44,6 +44,7 @@ const CHECKPOINT: Qwen35Config = Qwen35Config {
     layers: 32,
     eps: 1e-06,
     tied_head: true,
+    output_gate: GateActivation::Silu,
 };
 
 /// "The capital of France is"

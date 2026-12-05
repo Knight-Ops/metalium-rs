@@ -1,0 +1,299 @@
+//! Qwen4-35B-A3B on two cards (`docs/plans/qwen4-35b-a3b.md` phase 5): its routed experts dealt by
+//! expert id (`Qwen4::pretrained_for_inference` with `halves`: experts 0-127 on card 0, 128-255 on
+//! card 1, each card's routed products over its own, `down`'s two halves summed card 0's first),
+//! everything else replicated, traced, under the performance contract (ADR 0006: BFP8 experts and
+//! matrices, the KV cache BF16). The n-gram rows are the host's one lookup (ADR 0007), uploaded
+//! with each replay.
+//!
+//! The claims, on silicon (cards 0 and 1):
+//! * **bit for bit the one-card oracle**: the first four layers in the halves' layout on two cards
+//!   give the logits of the same layout on card 0 alone (each half's experts in turn, then the
+//!   halves' sum), greedy and traced, on `TtBackend`;
+//! * **the whole model agrees with HuggingFace**: all forty layers (which do not fit one card),
+//!   teacher-forced over the prompt set (`tt_models::prompt_sets::qwen4_35b_a3b`), at least
+//!   burn-flex's own agreement on the stored values (`Qwen4::emulating`: BFP8 experts and
+//!   matrices) less 2 points of top-1 and top-5 (`silicon_tp_inkling`'s margins), and mean PCC
+//!   against it at least the reference contract's arithmetic on the same values less 0.005
+//!   ([`REFERENCE_ARITHMETIC_PCC_MEAN`], ADR 0006); the decode step timed, and what GDDR is left.
+//!   Top-1 equal at every position is not the claim at forty layers: routing near ties part
+//!   (run `1796431495` parted at flex's margin 0.044, the largest logit difference 1.21 of 32.6).
+//!
+//! Model workloads never run on the simulator (`docs/learnings/test-tiers.md`). Out of `SMOKE`, as
+//! a newer model's long gates are.
+//!
+//! `cargo xtask fetch-weights --model qwen4-35b-a3b`, then
+//! `cargo xtask silicon --release --device 0 --filter silicon_tp_qwen4` (opens cards 0 and 1)
+
+mod ladder_support;
+
+use burn_flex::{Flex, FlexDevice};
+use burn_tt::{TtBackend, TtConfig, TtDevice};
+use tt_models::generate::{EagerDecoder, Generation, Shapes, TracedGenerator};
+use tt_models::llama::Precision;
+use tt_models::prompt_sets::{agreement, qwen4_35b_a3b::CASES};
+use tt_models::qwen4::model::Qwen4;
+use tt_models::qwen4::QWEN4_35B_A3B;
+
+/// "What is the capital of France?" in Qwen's chat template (`step305_qwen4`'s).
+const PROMPT: [i32; 17] = [
+    248045, 846, 198, 3710, 369, 279, 6511, 314, 9338, 30, 248046, 198, 248045, 74455, 198, 248068,
+    198,
+];
+
+fn one_card() -> TtConfig {
+    TtConfig::default().topology(burn_tt::Topology::single(0))
+}
+
+fn two_cards() -> TtConfig {
+    TtConfig::default().topology(burn_tt::Topology::TensorParallel { cards: [0, 1] })
+}
+
+fn shapes() -> Shapes {
+    Shapes::new(64, &[8, 16]).with_prefixes(&[])
+}
+
+fn ms(t: &std::time::Duration) -> f64 {
+    t.as_secs_f64() * 1e3
+}
+
+fn median(v: &[f64]) -> f64 {
+    let mut s = v.to_vec();
+    s.sort_by(f64::total_cmp);
+    s[s.len() / 2]
+}
+
+/// The first `layers` layers under the performance contract with the experts in halves, on the
+/// device `config` attaches: `steps` greedy tokens after the prompt, traced.
+fn greedy(config: TtConfig, layers: usize, steps: usize, label: &str) -> Generation {
+    let d = TtDevice::new(0);
+    let _guard = burn_tt::attach_with(d, config).unwrap();
+    let t0 = std::time::Instant::now();
+    let (model, _) = Qwen4::<TtBackend>::qwen4_35b_a3b_for_inference(
+        layers,
+        burn_tt::Numerics::Performance,
+        true,
+        &d,
+    )
+    .unwrap();
+    eprintln!("{label}: loaded in {:.1} s", t0.elapsed().as_secs_f64());
+    burn_tt::set_capture_reuse(d, true).unwrap();
+    let g = TracedGenerator::<_, TtBackend>::new(&model, &shapes(), &d).unwrap();
+    let got = g.generate(&PROMPT, steps).unwrap();
+    eprintln!("{label}: tokens {:?}", got.tokens);
+    got
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights --model \
+              qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --filter silicon_tp_qwen4"
+)]
+fn four_layers_on_two_cards_are_the_one_card_oracles_bit_for_bit() {
+    const STEPS: usize = 6;
+    if let Err(e) = tt_ttsim::fork_scope(|| {
+        // Two cards first: a refusal there shows before the oracle's load and build.
+        let two = greedy(two_cards(), 4, STEPS, "two cards");
+        let oracle = greedy(one_card(), 4, STEPS, "one card, the oracle");
+        ladder_support::assert_same(&two, &oracle, "two cards against the one-card oracle");
+        println!(
+            "MEASURE tp qwen4: 4 layers, BFP8 experts in halves, {} greedy logit rows bit for bit \
+             the one-card oracle",
+            two.logits.len()
+        );
+    }) {
+        panic!("{e}");
+    }
+}
+
+/// The whole model's mean logit PCC against burn-flex's emulated model over the prompt set with
+/// the performance contract's stored values on two cards and the reference contract's arithmetic
+/// (`probe_reference_arithmetic_on_the_stored_values`, run `1796436451`, 2026-12-05; top-1 95.31%,
+/// top-5 100% against HuggingFace): the floor's baseline. Not 1: the card's products and SFPU
+/// functions are not burn-flex's F32 ones (layer 0 alone moves the streams by ~1e-3), and 40
+/// layers of top-8 routing over 256 experts turn that into a few flipped expert choices a
+/// prompt, each a step in the streams (`step305_qwen4::probe_streams_by_layer_against_the_emulation`,
+/// runs `1796438444`: 3.5e-2 relative by layer 24, in jumps at layers 5, 17-19 and 21-23). The
+/// performance contract's own arithmetic lands at the same distance (0.993082, `1796434790`):
+/// the reference contract's 0.995 floor of Inkling (`silicon_tp_inkling`) is not this model's.
+const REFERENCE_ARITHMETIC_PCC_MEAN: f64 = 0.992340;
+
+/// burn-flex's teacher-forced logits over the prompt set: after each prompt, then after each of
+/// its continuation's tokens but the last ([`tt_models::prompt_sets::Case::top5`]'s positions).
+fn teacher(model: &Qwen4<Flex>) -> Vec<Vec<Vec<f32>>> {
+    CASES
+        .iter()
+        .map(|c| {
+            let n = c.continuation.len();
+            model
+                .forced(
+                    c.prompt,
+                    &c.continuation[..n - 1],
+                    Precision::F32,
+                    &FlexDevice,
+                )
+                .logits
+        })
+        .collect()
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights --model \
+              qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --filter silicon_tp_qwen4"
+)]
+fn the_whole_model_on_two_cards_agrees_with_transformers() {
+    let layers = QWEN4_35B_A3B.mixer.layers;
+    let numerics = burn_tt::Numerics::Performance;
+    let emulated = tt_ttsim::outside_fork(|| {
+        let t0 = std::time::Instant::now();
+        let (model, _) = Qwen4::<Flex>::qwen4_35b_a3b(layers, Precision::F32, &FlexDevice).unwrap();
+        let rows = teacher(&model.emulating(numerics).unwrap());
+        eprintln!(
+            "burn-flex, emulated: the prompt set in {:.1} s",
+            t0.elapsed().as_secs_f64()
+        );
+        rows
+    });
+    let baseline = agreement(&CASES, &emulated, &emulated);
+    eprintln!("burn-flex, BFP8 experts and matrices emulated, against HuggingFace: {baseline}");
+    if let Err(e) = tt_ttsim::fork_scope(|| {
+        let d = TtDevice::new(0);
+        let _guard = burn_tt::attach_with(d, two_cards()).unwrap();
+        let t0 = std::time::Instant::now();
+        let (model, _) =
+            Qwen4::<TtBackend>::qwen4_35b_a3b_for_inference(layers, numerics, true, &d).unwrap();
+        let free = |what: &str| match burn_tt::gddr_free_bytes(d) {
+            Ok((channel, all)) => eprintln!(
+                "{what}: GDDR free {:.2} GB, {:.2} GB on the fullest channel",
+                all as f64 / 1e9,
+                channel as f64 / 1e9
+            ),
+            Err(e) => eprintln!("{what}: GDDR free unknown ({e})"),
+        };
+        eprintln!("loaded in {:.1} s", t0.elapsed().as_secs_f64());
+        free("loaded");
+        burn_tt::set_capture_reuse(d, true).unwrap();
+        let t0 = std::time::Instant::now();
+        let g = TracedGenerator::<_, TtBackend>::new(&model, &shapes(), &d).unwrap();
+        eprintln!("traces built in {:.1} s", t0.elapsed().as_secs_f64());
+        free("traced");
+
+        let mut got = Vec::new();
+        let mut prompts = Vec::new();
+        for c in CASES.iter() {
+            let n = c.continuation.len();
+            let t0 = std::time::Instant::now();
+            let mut rows = vec![g.prefill(c.prompt).unwrap()];
+            prompts.push(ms(&t0.elapsed()));
+            for i in 0..n - 1 {
+                rows.push(g.decode(c.continuation[i], c.prompt.len() + i).unwrap());
+            }
+            got.push(rows);
+        }
+        // Each position's correlation with the emulated model, and where the top-1s part: a
+        // state carried wrongly grows with the position, rounding does not.
+        for ((c, got), want) in CASES.iter().zip(&got).zip(&emulated) {
+            let pcc: Vec<String> = got
+                .iter()
+                .zip(want)
+                .map(|(g, w)| format!("{:.4}", tt_models::prompt_sets::pearson(g, w)))
+                .collect();
+            let parted: Vec<usize> = got
+                .iter()
+                .zip(want)
+                .enumerate()
+                .filter(|(_, (g, w))| ladder_support::argmax(g) != ladder_support::argmax(w))
+                .map(|(i, _)| i)
+                .collect();
+            eprintln!(
+                "{:?} ({} prompt tokens): PCC by position {pcc:?}; top-1 parts from the emulated \
+                 model's at {parted:?}",
+                c.chat,
+                c.prompt.len()
+            );
+        }
+        let a = agreement(&CASES, &got, &emulated);
+        println!(
+            "MEASURE tp qwen4: the whole model on two cards, BFP8 experts dealt by id, against \
+             HuggingFace, PCC against the emulated model: {a} (the emulated model's own: \
+             {baseline})"
+        );
+
+        let free_run = g.generate_tokens(CASES[0].prompt, 32).unwrap();
+        let steps: Vec<f64> = free_run.times[1..].iter().map(ms).collect();
+        println!(
+            "MEASURE tp qwen4: the whole model on two cards, prompts {prompts:.1?} ms, decode step \
+             (performance contract, traced, TtBackend, host): median {:.2} ms over {} steps",
+            median(&steps),
+            steps.len()
+        );
+        eprintln!("free-running tokens: {:?}", free_run.tokens);
+        // Against HuggingFace, `silicon_tp_inkling`'s margins on burn-flex's own agreement. The
+        // PCC floor is derived from the reference contract's arithmetic on the same stored values
+        // (ADR 0006, point 2): `REFERENCE_ARITHMETIC_PCC_MEAN`, less `step269`'s margin.
+        assert!(a.top1 >= baseline.top1 - 0.02, "top-1: {a}");
+        assert!(a.top5 >= baseline.top5 - 0.02, "top-5: {a}");
+        assert!(
+            a.pcc_mean >= REFERENCE_ARITHMETIC_PCC_MEAN - 0.005,
+            "PCC: {a}"
+        );
+    }) {
+        panic!("{e}");
+    }
+}
+
+/// The meter for the whole model's distance from burn-flex's emulation (PCC mean 0.9931, least
+/// 0.9518 under the performance contract: runs `1796433171`, `1796434790`): the same stored values
+/// (BFP8 experts and matrices) on two cards, the arithmetic under the reference contract
+/// (`Qwen4::computing_under`: F32 activations and KV cache, `HiFi4`). Near 1 says the distance is
+/// the performance contract's arithmetic; as far says something else differs. A probe, not a gate.
+#[test]
+#[ignore = "probe, silicon (cards 0 and 1): cargo xtask silicon --release --device 0 --filter \
+            silicon_tp_qwen4::probe_reference_arithmetic"]
+fn probe_reference_arithmetic_on_the_stored_values() {
+    let layers = QWEN4_35B_A3B.mixer.layers;
+    let emulated = tt_ttsim::outside_fork(|| {
+        let (model, _) = Qwen4::<Flex>::qwen4_35b_a3b(layers, Precision::F32, &FlexDevice).unwrap();
+        teacher(&model.emulating(burn_tt::Numerics::Performance).unwrap())
+    });
+    if let Err(e) = tt_ttsim::fork_scope(|| {
+        let d = TtDevice::new(0);
+        let _guard = burn_tt::attach_with(d, two_cards()).unwrap();
+        let (model, _) = Qwen4::<TtBackend>::qwen4_35b_a3b_for_inference(
+            layers,
+            burn_tt::Numerics::Performance,
+            true,
+            &d,
+        )
+        .unwrap();
+        let model = model.computing_under(burn_tt::Numerics::Reference);
+        burn_tt::set_capture_reuse(d, true).unwrap();
+        let g = TracedGenerator::<_, TtBackend>::new(&model, &shapes(), &d).unwrap();
+        let mut got = Vec::new();
+        for c in CASES.iter() {
+            let n = c.continuation.len();
+            let mut rows = vec![g.prefill(c.prompt).unwrap()];
+            for i in 0..n - 1 {
+                rows.push(g.decode(c.continuation[i], c.prompt.len() + i).unwrap());
+            }
+            got.push(rows);
+        }
+        for (c, (got, want)) in CASES.iter().zip(got.iter().zip(&emulated)) {
+            let pcc: Vec<String> = got
+                .iter()
+                .zip(want)
+                .map(|(g, w)| format!("{:.4}", tt_models::prompt_sets::pearson(g, w)))
+                .collect();
+            eprintln!("{:?}: PCC by position {pcc:?}", c.chat);
+        }
+        println!(
+            "MEASURE tp qwen4 probe: the stored values of the performance contract, the reference \
+             contract's arithmetic, against HuggingFace, PCC against the emulated model: {}",
+            agreement(&CASES, &got, &emulated)
+        );
+    }) {
+        panic!("{e}");
+    }
+}

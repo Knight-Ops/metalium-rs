@@ -37,18 +37,18 @@ pub fn eltwise_as(
     out: Option<tensor::Elem>,
 ) -> Result<Option<TileOp>> {
     let what = "an element-wise op's block";
-    let reads: Vec<crate::graph::TensorId> = [
+    let reads: Vec<crate::graph::Declared> = [
         Some(a.tensor),
         b.as_ref().map(|b| b.tensor),
         c.as_ref().map(|c| c.tensor),
     ]
     .into_iter()
     .flatten()
-    .map(crate::graph::TensorId::of_tensor)
+    .map(crate::graph::Declared::of_tensor)
     .collect();
-    let writes: Vec<crate::graph::TensorId> = twin
+    let writes: Vec<crate::graph::Declared> = twin
         .into_iter()
-        .map(crate::graph::TensorId::of_tensor)
+        .map(crate::graph::Declared::of_tensor)
         .collect();
     let (ra, rb, rc) = (
         a.tensor_ref(what)?,
@@ -303,7 +303,7 @@ pub fn cast(a: BlockOperand<'_>, to: tensor::Elem) -> Result<TileOp> {
         }
     };
     let ra = a.tensor_ref("a cast's block")?;
-    let reads = vec![crate::graph::TensorId::of_tensor(a.tensor)];
+    let reads = vec![crate::graph::Declared::of_tensor(a.tensor)];
     let a = a.shape_only();
     let same = TileMap {
         rows: Dim::of(0),

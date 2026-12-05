@@ -110,6 +110,13 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedBatch<'m, M, B> {
                 "a batch of {batch}: one to 32 sequences, the rows of one tile row"
             )));
         }
+        if model.host_rows() > 0 {
+            return Err(GenerateError::Refused(format!(
+                "{} takes host rows with its tokens (ADR 0007), which a batch's traces do not \
+                 upload yet",
+                std::any::type_name::<M>()
+            )));
+        }
         let single = TracedGenerator::new(model, shapes, device)?;
         let build = || Self::capture(model, single.shapes(), batch, device);
         let (traces, vocab) = match model.numerics() {

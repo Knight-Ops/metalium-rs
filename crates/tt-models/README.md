@@ -14,6 +14,7 @@ cargo xtask fetch-weights                 # rungs 1-4, 3.8 GB (SmolLM2-1.7B is 3
 cargo xtask fetch-weights --model resnet18
 cargo xtask fetch-weights --model qwen3.5-4b   # rungs 5-7 only by name (on_request): 9.3,
                                                # 15.9 and 27.2 GB
+cargo xtask fetch-weights --model qwen4-35b-a3b  # rung 8, 60.2 GB (on_request)
 ```
 
 Every file is pinned in `PINS.toml` (`[weights]`) by Hugging Face commit, length and SHA-256, and
@@ -30,6 +31,7 @@ read it are ignored unless `--features weights` (the `tt-tests` model ladder run
 | 5 | Qwen3.5-4B (`qwen35`, text) | `Qwen/Qwen3.5-4B` (BF16, two shards) | Gated DeltaNet: a depthwise causal convolution with carried inputs, softplus/exp decay, L2-normed q/k, the delta-rule recurrence a token at a time with an F32 state, a SiLU-gated norm; gated full attention with q/k norms and a partial rotary embedding; zero-centred norms |
 | 6 | Nemotron-3.5-Bolt-E4B (`gemma4`, Gemma 4 E4B text) | `nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16` | per-layer embeddings (a 2.8-billion-entry table), sliding-window and full attention of different head widths, "proportional" rotary embedding, layers sharing keys and values, gelu-tanh, norms around every sub-block, soft-capped logits |
 | 7 | MOSS-Image-Base (`moss_image`, text to image) | `OpenMOSS-Team/MOSS-Image-Base` (encoder and DiT BF16, VAE F32) | a Qwen3.5 text encoder; a diffusion transformer (shared adaLN modulation, four-axis rotary embedding, the situ activation, non-causal attention); a flow-matching Euler schedule with guidance; the FLUX.2 VAE decoder (convolutions, group norm, pixel attention, nearest upsampling as a broadcast) |
+| 8 | Qwen4-35B-A3B (`qwen4_moe`, text; [model doc](../../docs/learnings/qwen4-35b-a3b.md)) | `Qwen/Qwen4-35B-A3B-FP8` (E4M3 with `[128,128]` block scales, 33 shards) | 256 routed experts plus a shared expert over two cards (`moe.rs`, the halves layout); 4-stream hyper-connections; a hashed n-gram table read on the host SSD and uploaded each step (ADR 0007); DeltaNet with a sigmoid-gated norm; FP8 dequantization on load |
 
 The test photographs (`vendor/weights/images/`) are five natural images, so a top-1 comparison is
 between real classes and not near-tied logits of noise.

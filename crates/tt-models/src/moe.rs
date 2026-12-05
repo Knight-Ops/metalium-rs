@@ -3,7 +3,13 @@
 //! experts ([`Routing`]); the routed form reads only those experts, the dense form (every expert,
 //! the unrouted weighted zero) takes [`Routing::dense`].
 
-use burn::tensor::{backend::Backend, DType, IndexingUpdateOp, Int, Tensor};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use burn::module::{Module, Param};
+use burn::tensor::activation::{silu, softmax};
+use burn::tensor::{backend::Backend, DType, IndexingUpdateOp, Int, Tensor, TensorData};
+use rayon::prelude::*;
 
 /// A router's choice for `t` tokens: each token's `k` experts, their ids ascending (`[t, k]`, I32),
 /// and each one's weight (`[t, k]`, F32, column `j` the weight of `ids[.., j]`), of `experts`.
@@ -53,4 +59,392 @@ pub fn top_k_ids<B: Backend>(x: Tensor<B, 2>, k: usize) -> Tensor<B, 2, Int> {
     }
     let (_, idx) = x.sort_descending_with_indices(1);
     idx.narrow(1, 0, k).sort(1)
+}
+
+/// Softmax routing (`Qwen4MoeTextTopKRouter`, and Qwen3's MoE): the probabilities
+/// `softmax(logits)` over the experts in F32, each token's `k` most probable experts
+/// ([`top_k_ids`]), and their probabilities, renormalised to sum to one when `renormalize`
+/// (`norm_topk_prob`). `logits` is `[t, experts]`.
+pub fn softmax_routing<B: Backend>(
+    logits: Tensor<B, 2>,
+    k: usize,
+    renormalize: bool,
+) -> Routing<B> {
+    let experts = logits.dims()[1];
+    let probs = softmax(logits.cast(DType::F32), 1);
+    let ids = top_k_ids(probs.clone(), k);
+    let picked = probs.gather(1, ids.clone());
+    let weights = match renormalize {
+        true => picked.clone() / picked.sum_dim(1),
+        false => picked,
+    };
+    Routing {
+        ids,
+        weights,
+        experts,
+    }
+}
+
+/// One expert's three matrices in F32, row-major, as a product's right operand: `gate` and `up`
+/// `[hidden, ff]`, `down` `[ff, hidden]`.
+#[derive(Debug)]
+pub struct ExpertWeights {
+    pub gate: Vec<f32>,
+    pub up: Vec<f32>,
+    pub down: Vec<f32>,
+}
+
+/// The SwiGLU expert activation, `silu(gate) * up` (Qwen's experts).
+pub fn swiglu<B: Backend>(gate: Tensor<B, 2>, up: Tensor<B, 2>) -> Tensor<B, 2> {
+    silu(gate) * up
+}
+
+/// The routed experts' output `[t, hidden]` for `x` (`[t, hidden]`), each expert fetched from a
+/// host bank (`fetch(id)`) only when a token is routed to it. Expert by expert in ascending id, its
+/// tokens' rows go through its three products, `act(x gate, x up) w @ down`, added to theirs: a
+/// token's output is its experts' contributions summed in ascending expert order, as
+/// `transformers`' expert loop sums them. Reads the routing back to the host: for a backend
+/// whose tensors are there (the burn-flex oracle).
+pub fn bank_experts<B: Backend>(
+    x: Tensor<B, 2>,
+    routing: &Routing<B>,
+    ff: usize,
+    fetch: &(dyn Fn(usize) -> Arc<ExpertWeights> + Sync),
+    act: &dyn Fn(Tensor<B, 2>, Tensor<B, 2>) -> Tensor<B, 2>,
+) -> Tensor<B, 2> {
+    let [t, h] = x.dims();
+    let e = routing.experts;
+    let device = x.device();
+    let weights = routing
+        .dense()
+        .into_data()
+        .convert::<f32>()
+        .to_vec::<f32>()
+        .unwrap();
+    let wanted: Vec<usize> = (0..e)
+        .filter(|&j| (0..t).any(|i| weights[i * e + j] != 0.0))
+        .collect();
+    let fetched: HashMap<usize, Arc<ExpertWeights>> =
+        wanted.par_iter().map(|&j| (j, fetch(j))).collect();
+    let m = |v: &[f32], r: usize, c: usize| {
+        Tensor::<B, 2>::from_data(TensorData::new(v.to_vec(), [r, c]), &device)
+    };
+    let x = x.cast(DType::F32);
+    let mut out = Tensor::<B, 2>::zeros([t, h], (&device, DType::F32));
+    for &j in &wanted {
+        let tokens: Vec<i64> = (0..t as i64)
+            .filter(|&i| weights[i as usize * e + j] != 0.0)
+            .collect();
+        let scale: Vec<f32> = tokens
+            .iter()
+            .map(|&i| weights[i as usize * e + j])
+            .collect();
+        let n = tokens.len();
+        let idx = Tensor::<B, 1, Int>::from_data(TensorData::new(tokens, [n]), &device);
+        let ex = &fetched[&j];
+        let xj = x.clone().select(0, idx.clone());
+        let a = act(
+            xj.clone().matmul(m(&ex.gate, h, ff)),
+            xj.matmul(m(&ex.up, h, ff)),
+        );
+        let contribution = (a * m(&scale, n, 1)).matmul(m(&ex.down, ff, h));
+        out = out.select_assign(0, idx, contribution, IndexingUpdateOp::Add);
+    }
+    out
+}
+
+/// How a layer's experts lie in its dense matrices ([`DenseExperts`]): `experts` experts of `ff`
+/// columns each (rows, for `down`), in expert order; with `halves`, each half of them closed by
+/// a zero block (`[E0..h, Z, Eh..2h, Z]`), the layout two cards deal by expert
+/// (`burn_tt::tp::place_experts`), an id a card does not hold reading its zero block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpertLayout {
+    pub experts: usize,
+    pub ff: usize,
+    pub halves: bool,
+}
+
+impl ExpertLayout {
+    /// The expert blocks of the matrices: the experts, and with `halves` the two zero blocks.
+    pub fn blocks(&self) -> usize {
+        self.experts + if self.halves { 2 } else { 0 }
+    }
+
+    /// `v`, a `[rows, cols]` row-major matrix of the experts' blocks along `dim` (1: `gate`/`up`'s
+    /// columns, 0: `down`'s rows), laid out as `halves` has it: a zero block after each half.
+    /// Unchanged without it.
+    pub fn lay_out(&self, v: Vec<f32>, rows: usize, cols: usize, dim: usize) -> Vec<f32> {
+        if !self.halves {
+            return v;
+        }
+        let (ff, half) = (self.ff, self.experts / 2 * self.ff);
+        match dim {
+            0 => {
+                let row = cols;
+                let mut out = Vec::with_capacity((rows + 2 * ff) * row);
+                for h in 0..2 {
+                    out.extend_from_slice(&v[h * half * row..][..half * row]);
+                    out.resize(out.len() + ff * row, 0.0);
+                }
+                out
+            }
+            _ => {
+                let mut out = Vec::with_capacity(rows * (cols + 2 * ff));
+                for r in v.chunks(cols) {
+                    for h in 0..2 {
+                        out.extend_from_slice(&r[h * half..][..half]);
+                        out.resize(out.len() + ff, 0.0);
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+/// A chunk of `n` experts as three dense matrices: `gate` and `up` `[hidden, n ff]` (expert `i`'s
+/// columns `i ff..`), `down` `[n ff, hidden]`, in an [`ExpertLayout`]. What the card computes a
+/// layer's experts with: the routed form ([`routed_experts`]) reads only the chosen experts'
+/// blocks of them, the dense form ([`dense_experts`]) all of them.
+#[derive(Module, Debug)]
+pub struct DenseExperts<B: Backend> {
+    pub(crate) gate: Param<Tensor<B, 2>>,
+    pub(crate) up: Param<Tensor<B, 2>>,
+    pub(crate) down: Param<Tensor<B, 2>>,
+}
+
+impl<B: Backend> DenseExperts<B> {
+    pub fn new(gate: Tensor<B, 2>, up: Tensor<B, 2>, down: Tensor<B, 2>) -> Self {
+        Self {
+            gate: Param::from_tensor(gate),
+            up: Param::from_tensor(up),
+            down: Param::from_tensor(down),
+        }
+    }
+
+    /// Every matrix, for a caller that stores or places them.
+    pub fn matrices_mut(&mut self) -> [&mut Param<Tensor<B, 2>>; 3] {
+        [&mut self.gate, &mut self.up, &mut self.down]
+    }
+
+    pub fn matrices(&self) -> [&Param<Tensor<B, 2>>; 3] {
+        [&self.gate, &self.up, &self.down]
+    }
+}
+
+/// The dense form of the experts' output `[t, hidden]` for `x` (`[t, hidden]`): every expert of
+/// `chunks` computed, `act(x gate, x up)` weighted by [`Routing::dense`] (zero for an expert a
+/// token is not routed to, and for the halves' zero blocks), then `down`: the sum over the
+/// experts' rows in ascending expert order, an unrouted expert adding exact zeros. A product's `a`
+/// is cast to BF16 where its stored weight is BF16.
+pub fn dense_experts<B: Backend>(
+    layout: ExpertLayout,
+    chunks: &[DenseExperts<B>],
+    x: Tensor<B, 2>,
+    routing: &Routing<B>,
+    act: &dyn Fn(Tensor<B, 2>, Tensor<B, 2>) -> Tensor<B, 2>,
+) -> Tensor<B, 2> {
+    let [t, _] = x.dims();
+    let (e, ff) = (layout.experts, layout.ff);
+    let product = |a: Tensor<B, 2>, b: &Param<Tensor<B, 2>>| {
+        let weight = b.val();
+        let wdt = weight.dtype();
+        let a = if a.dtype() == wdt || wdt != DType::BF16 {
+            a
+        } else {
+            a.cast(wdt)
+        };
+        a.matmul(weight).cast(DType::F32)
+    };
+    let w = routing.dense();
+    // The halves' layout's zero blocks weighted zero (`[w0..h, 0, wh..2h, 0]`).
+    let w = match layout.halves {
+        true => {
+            let z = Tensor::<B, 2>::zeros([t, 1], (&x.device(), DType::F32));
+            let h = e / 2;
+            Tensor::cat(
+                vec![w.clone().narrow(1, 0, h), z.clone(), w.narrow(1, h, h), z],
+                1,
+            )
+        }
+        false => w,
+    };
+    let n = layout.blocks() / chunks.len();
+    let mut out: Option<Tensor<B, 2>> = None;
+    for (c, chunk) in chunks.iter().enumerate() {
+        let a = act(
+            product(x.clone(), &chunk.gate),
+            product(x.clone(), &chunk.up),
+        );
+        let wc = w.clone().narrow(1, c * n, n);
+        let scaled = a.reshape([t, n, ff]) * wc.reshape([t, n, 1]);
+        let y = product(scaled.reshape([t, n * ff]), &chunk.down);
+        out = Some(match out {
+            None => y,
+            Some(o) => o + y,
+        });
+    }
+    out.expect("a chunk")
+}
+
+/// The routed form of [`dense_experts`] on the card, or `None` where the card does not take it
+/// (another backend, `ff` not whole tiles, `x` not F32): for each token its routed experts' blocks
+/// (`routing`'s ids) of `experts`' whole matrices read by routed products
+/// (`burn_tt::matmul_routed`): `gate` and `up` `[1, k ff]`, the activation, each expert's block
+/// scaled by its weight, `down` over the `k` blocks in ascending expert order. The dense form's
+/// operations on the chosen experts' columns, so the same bits: its unchosen columns are computed
+/// apart and weighted zero, and their zero rows of `down` add exact zeros to the same ascending
+/// chain.
+pub fn routed_experts<B: Backend>(
+    layout: ExpertLayout,
+    experts: &DenseExperts<B>,
+    x: Tensor<B, 2>,
+    routing: &Routing<B>,
+    act: &dyn Fn(Tensor<B, 2>, Tensor<B, 2>) -> Tensor<B, 2>,
+) -> Option<Tensor<B, 2>> {
+    use burn_tt::Routed;
+    let [t, _] = x.dims();
+    let (k, ff) = (routing.k(), layout.ff);
+    if ff % 32 != 0 || x.dtype() != DType::F32 {
+        return None;
+    }
+    let block = ff / 32;
+    let (gate, up, down) = (experts.gate.val(), experts.up.val(), experts.down.val());
+    let (ids, picked) = (&routing.ids, &routing.weights);
+    // The halves' layout on one card: the two cards' oracle, each half's experts in turn (its
+    // ids remapped on the card to its half's blocks, an id it does not hold to its zero block),
+    // then the halves' sum, card 0's first. On two cards the experts are dealt by expert and the
+    // engine runs each card's half of the one form below (`burn_tt::tp::place_experts`).
+    let halves = match layout.halves && burn_tt::tp::cards_of(&gate) < 2 {
+        true => {
+            let held = (layout.experts / 2) as i32;
+            let h0 = ids
+                .clone()
+                .mask_fill(ids.clone().greater_equal_elem(held), held);
+            let h1 = ids
+                .clone()
+                .sub_scalar(held)
+                .mask_fill(ids.clone().lower_elem(held), held)
+                .add_scalar(held + 1);
+            vec![h0, h1]
+        }
+        false => vec![ids.clone()],
+    };
+    let rows = (0..t)
+        .map(|i| {
+            let xi = if t == 1 {
+                x.clone()
+            } else {
+                x.clone().narrow(0, i, 1)
+            };
+            let wi = picked.clone().narrow(0, i, 1);
+            let mut sum: Option<Tensor<B, 2>> = None;
+            for ids in &halves {
+                let g = burn_tt::matmul_routed(&xi, &gate, ids, [i, k], block, Routed::Columns)?;
+                let u = burn_tt::matmul_routed(&xi, &up, ids, [i, k], block, Routed::Columns)?;
+                let scaled = act(g, u).reshape([1, k, ff]) * wi.clone().reshape([1, k, 1]);
+                let y = burn_tt::matmul_routed(
+                    &scaled.reshape([1, k * ff]),
+                    &down,
+                    ids,
+                    [i, k],
+                    block,
+                    Routed::Rows,
+                )?;
+                sum = Some(match sum {
+                    None => y,
+                    Some(s) => s + y,
+                });
+            }
+            sum
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(if t == 1 {
+        rows.into_iter().next().expect("a row")
+    } else {
+        Tensor::cat(rows, 0)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn::tensor::Distribution;
+    use burn_flex::{Flex, FlexDevice};
+
+    /// The bank form against every expert computed and weighted (zero for the unrouted), in f64:
+    /// three tokens, five experts, two a token.
+    #[test]
+    fn the_bank_form_is_the_weighted_sum_of_the_routed_experts() {
+        let dev = FlexDevice;
+        let (t, h, ff, e, k) = (3, 4, 6, 5, 2);
+        let x = Tensor::<Flex, 2>::random([t, h], Distribution::Normal(0.0, 1.0), &dev);
+        let logits = Tensor::<Flex, 2>::random([t, e], Distribution::Normal(0.0, 1.0), &dev);
+        let routing = softmax_routing(logits.clone(), k, true);
+        let rand = |n| {
+            Tensor::<Flex, 1>::random([n], Distribution::Normal(0.0, 0.5), &dev)
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap()
+        };
+        let bank: Vec<Arc<ExpertWeights>> = (0..e)
+            .map(|_| {
+                Arc::new(ExpertWeights {
+                    gate: rand(h * ff),
+                    up: rand(h * ff),
+                    down: rand(ff * h),
+                })
+            })
+            .collect();
+        let out = bank_experts(x.clone(), &routing, ff, &|j| bank[j].clone(), &swiglu)
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+
+        let xv: Vec<f64> = x
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f64::from)
+            .collect();
+        let lv: Vec<f64> = logits
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f64::from)
+            .collect();
+        for i in 0..t {
+            let row = &lv[i * e..][..e];
+            let max = row.iter().cloned().fold(f64::MIN, f64::max);
+            let p: Vec<f64> = row.iter().map(|v| (v - max).exp()).collect();
+            let mut order: Vec<usize> = (0..e).collect();
+            order.sort_by(|&a, &b| p[b].total_cmp(&p[a]));
+            let chosen = &order[..k];
+            let total: f64 = chosen.iter().map(|&j| p[j]).sum();
+            for o in 0..h {
+                let mut want = 0.0;
+                for &j in chosen {
+                    let w = p[j] / total;
+                    let ex = &bank[j];
+                    for f in 0..ff {
+                        let g: f64 = (0..h)
+                            .map(|c| xv[i * h + c] * ex.gate[c * ff + f] as f64)
+                            .sum();
+                        let u: f64 = (0..h)
+                            .map(|c| xv[i * h + c] * ex.up[c * ff + f] as f64)
+                            .sum();
+                        let a = g / (1.0 + (-g).exp()) * u;
+                        want += w * a * ex.down[f * h + o] as f64;
+                    }
+                }
+                let got = out[i * h + o] as f64;
+                assert!(
+                    (got - want).abs() <= 1e-5 * (1.0 + want.abs()),
+                    "{i} {o}: {got} vs {want}"
+                );
+            }
+        }
+    }
 }

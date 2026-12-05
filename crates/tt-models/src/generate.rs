@@ -570,11 +570,24 @@ pub(crate) fn eager<B: Backend>(
     device: &B::Device,
     mut forward: impl FnMut(Tensor<B, 2, Int>) -> Tensor<B, 2>,
 ) -> Generation {
-    let ids = |tokens: &[i32]| {
-        Tensor::<B, 2, Int>::from_data(TensorData::new(tokens.to_vec(), [1, tokens.len()]), device)
-    };
+    eager_tokens(prompt, steps, continuation, |tokens| {
+        forward(Tensor::<B, 2, Int>::from_data(
+            TensorData::new(tokens.to_vec(), [1, tokens.len()]),
+            device,
+        ))
+    })
+}
+
+/// [`eager`] for a forward function that takes the tokens as the host holds them (a model that
+/// also needs them there, such as Qwen4's n-gram hash).
+pub(crate) fn eager_tokens<B: Backend>(
+    prompt: &[i32],
+    steps: usize,
+    continuation: Option<&[i32]>,
+    mut forward: impl FnMut(&[i32]) -> Tensor<B, 2>,
+) -> Generation {
     let mut out = Generation::new(steps);
-    out.step(|| forward(ids(prompt)));
+    out.step(|| forward(prompt));
     match continuation {
         None => {
             assert!(steps >= 1);
@@ -582,14 +595,14 @@ pub(crate) fn eager<B: Backend>(
                 let next = argmax(out.logits.last().expect("one prediction per step")) as i32;
                 out.tokens.push(next);
                 if step + 1 < steps {
-                    out.step(|| forward(ids(&[next])));
+                    out.step(|| forward(&[next]));
                 }
             }
         }
         Some(fed) => {
             out.tokens = fed.to_vec();
             for &token in fed {
-                out.step(|| forward(ids(&[token])));
+                out.step(|| forward(&[token]));
             }
         }
     }
@@ -664,6 +677,86 @@ pub trait FixedShapeDecoder<B: Backend> {
         len: usize,
         cache: &Self::Cache,
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>);
+
+    /// The width of the rows the host computes for each token besides its id, if the decoder
+    /// takes any (ADR 0007: Qwen4's n-gram rows). Its steps and chunks then take them
+    /// ([`Self::step_with`], [`Self::chunk_with`]), and a traced one has them as one more input,
+    /// `[1, c, width]` F32, which each replay uploads.
+    fn host_rows(&self) -> usize {
+        0
+    }
+
+    /// The host's rows of `tokens`, which follow `history` in their sequence: `tokens.len()` rows
+    /// of [`Self::host_rows`] values, row-major.
+    fn host_input(&self, history: &[i32], tokens: &[i32]) -> Vec<f32> {
+        let _ = (history, tokens);
+        unreachable!("{} takes no host rows", std::any::type_name::<Self>())
+    }
+
+    /// [`Self::chunk`] with the host's rows of its tokens (`[1, c, width]`, padding rows
+    /// anything), for a decoder that takes them ([`Self::host_rows`]).
+    fn chunk_with(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        start: Tensor<B, 1, Int>,
+        last: Tensor<B, 1, Int>,
+        rows: Option<Tensor<B, 3>>,
+        len: usize,
+        cache: &Self::Cache,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        assert!(
+            rows.is_none(),
+            "{} takes no host rows",
+            std::any::type_name::<Self>()
+        );
+        self.chunk(tokens, start, last, len, cache)
+    }
+
+    /// [`Self::step`] with the host's row of its token (`[1, 1, width]`).
+    fn step_with(
+        &self,
+        token: Tensor<B, 2, Int>,
+        position: Tensor<B, 1, Int>,
+        rows: Option<Tensor<B, 3>>,
+        len: usize,
+        cache: &Self::Cache,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        assert!(
+            rows.is_none(),
+            "{} takes no host rows",
+            std::any::type_name::<Self>()
+        );
+        self.step(token, position, len, cache)
+    }
+}
+
+/// The host's rows of `tokens` after `history` for `model`, `c` rows (those past the tokens
+/// zero), or nothing for a decoder that takes none.
+fn host_rows<B: Backend, M: FixedShapeDecoder<B> + ?Sized>(
+    model: &M,
+    history: &[i32],
+    tokens: &[i32],
+    c: usize,
+) -> Option<Vec<f32>> {
+    let width = model.host_rows();
+    (width > 0).then(|| {
+        let mut rows = model.host_input(history, tokens);
+        assert_eq!(rows.len(), tokens.len() * width, "a row of {width} a token");
+        rows.resize(c * width, 0.0);
+        rows
+    })
+}
+
+/// [`host_rows`] as a tensor `[1, c, width]` on `device`.
+fn host_tensor<B: Backend, M: FixedShapeDecoder<B> + ?Sized>(
+    model: &M,
+    history: &[i32],
+    tokens: &[i32],
+    c: usize,
+    device: &B::Device,
+) -> Option<Tensor<B, 3>> {
+    host_rows(model, history, tokens, c)
+        .map(|rows| Tensor::from_data(TensorData::new(rows, [1, c, model.host_rows()]), device))
 }
 
 /// Why a generation was refused or failed.
@@ -963,13 +1056,17 @@ pub fn generate_fixed<B: Backend, M: FixedShapeDecoder<B>>(
     check_request(prompt, steps, shapes.max_len)?;
     let mut cache = model.new_cache(shapes.max_len, device);
     let mut out = Generation::new(steps);
+    let mut history = prompt.to_vec();
     out.step_with(|| {
         let mut logits = None;
         for chunk in schedule(prompt.len(), &shapes.chunks) {
-            let (l, state) = model.chunk(
+            let fed = &prompt[chunk.start..chunk.start + chunk.n];
+            let rows = host_tensor(model, &prompt[..chunk.start], fed, chunk.c, device);
+            let (l, state) = model.chunk_with(
                 ids(&padded(prompt, chunk), device),
                 index(chunk.start, device),
                 index(chunk.n - 1, device),
+                rows,
                 shapes.chunk_len(chunk),
                 &cache,
             );
@@ -980,9 +1077,12 @@ pub fn generate_fixed<B: Backend, M: FixedShapeDecoder<B>>(
     })?;
     out.decode(steps, |token, step| {
         let position = prompt.len() + step;
-        let (l, state) = model.step(
+        let rows = host_tensor(model, &history, &[token], 1, device);
+        history.push(token);
+        let (l, state) = model.step_with(
             ids(&[token], device),
             index(position, device),
+            rows,
             shapes.step_len(position),
             &cache,
         );
@@ -1034,6 +1134,13 @@ pub(crate) fn float<B: TracedBackend, const D: usize>(t: Tensor<B, D>) -> TtTens
         TensorPrimitive::Float(t) => B::float_native(t),
         TensorPrimitive::QFloat(_) => unreachable!("a quantised tensor is not a step's output"),
     }
+}
+
+/// A float trace input made on `B`, resident, as the device tensor the trace reads.
+pub(crate) fn float_input<B: TracedBackend, const D: usize>(t: &Tensor<B, D>) -> TtTensor {
+    let t = float(t.clone());
+    t.ensure_resident();
+    t
 }
 
 /// A trace input made on `B`, resident, as the device tensor the trace reads.
@@ -1126,6 +1233,9 @@ pub struct TracedGenerator<'m, M: FixedShapeDecoder<B>, B: TracedBackend = Tt> {
     samplers: std::cell::RefCell<SamplerTraces>,
     /// Whether sampled picks replay their captured choices ([`Self::set_sampler_capture`]).
     sampler_capture: std::cell::Cell<bool>,
+    /// The sequence's tokens fed so far, for a decoder that takes host rows
+    /// ([`FixedShapeDecoder::host_rows`]): what each one's rows are computed after.
+    history: std::sync::Mutex<Vec<i32>>,
 }
 
 /// [`TracedGenerator`]'s sampler traces, by the trace whose logits they read (its address, fixed for
@@ -1229,17 +1339,21 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             // before the captures, which then read it rather than make it. A shape the card
             // refuses is returned by name, so a caller can choose a shorter cache.
             for &len in &shapes.steps {
-                let (l, state) = model.step(ids(&[0], device), index(0, device), len, cache);
+                let rows = host_tensor(model, &[], &[0], 1, device);
+                let (l, state) =
+                    model.step_with(ids(&[0], device), index(0, device), rows, len, cache);
                 cache.set_state(state);
                 try_read(l).map_err(|e| {
                     GenerateError::Refused(format!("the step attending to {len} positions: {e}"))
                 })?;
             }
             for (c, len) in shapes.chunk_keys() {
-                let (l, state) = model.chunk(
+                let rows = host_tensor(model, &[], &[0], c, device);
+                let (l, state) = model.chunk_with(
                     ids(&vec![0; c], device),
                     index(0, device),
                     index(0, device),
+                    rows,
                     len,
                     cache,
                 );
@@ -1279,11 +1393,16 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         for &len in &shapes.steps {
             let token = ids::<B>(&[0], device);
             let position = index::<B>(0, device);
+            let rows = host_tensor(model, &[], &[0], 1, device);
             let (tp, pp) = (input(&token), input(&position));
+            let rp = rows.as_ref().map(float_input);
+            let mut inputs = vec![&tp, &pp];
+            inputs.extend(rp.as_ref());
             // The step may be captured twice (a residency plan, then the plan applied: `burn_tt::
             // set_residency`), each run over the same inputs.
-            sets[0].capture(Key::Step(len), &[&tp, &pp], || {
-                let (y, state) = model.step(token.clone(), position.clone(), len, cache);
+            sets[0].capture(Key::Step(len), &inputs, || {
+                let (y, state) =
+                    model.step_with(token.clone(), position.clone(), rows.clone(), len, cache);
                 let next = greedy(y.clone());
                 (
                     vec![float(y), B::int_native(next.into_primitive())],
@@ -1307,6 +1426,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             numerics,
             samplers: Default::default(),
             sampler_capture: std::cell::Cell::new(true),
+            history: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -1322,10 +1442,20 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             let tokens = ids::<B>(&vec![0; c], device);
             let start = index::<B>(0, device);
             let last = index::<B>(0, device);
+            let rows = host_tensor(model, &[], &[0], c, device);
             let (tp, sp, lp) = (input(&tokens), input(&start), input(&last));
-            set.capture(Key::Chunk { c, len }, &[&tp, &sp, &lp], || {
-                let (y, state) =
-                    model.chunk(tokens.clone(), start.clone(), last.clone(), len, cache);
+            let rp = rows.as_ref().map(float_input);
+            let mut inputs = vec![&tp, &sp, &lp];
+            inputs.extend(rp.as_ref());
+            set.capture(Key::Chunk { c, len }, &inputs, || {
+                let (y, state) = model.chunk_with(
+                    tokens.clone(),
+                    start.clone(),
+                    last.clone(),
+                    rows.clone(),
+                    len,
+                    cache,
+                );
                 let next = greedy(y.clone());
                 (
                     vec![float(y), B::int_native(next.into_primitive())],
@@ -1400,13 +1530,52 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         let mut out = None;
         for chunk in schedule(prompt.len(), &self.shapes.chunks) {
             let trace = self.chunk_trace(chunk);
-            let tokens = padded(prompt, chunk)
-                .into_iter()
-                .map(|t| t as u32)
-                .collect();
-            out = Some(trace.run_outputs(chunk_inputs(tokens, chunk), &[0])?);
+            out = Some(trace.run_outputs(self.chunk_payloads(prompt, chunk), &[0])?);
         }
+        *self.history.lock().unwrap() = prompt.to_vec();
         logits(out.expect("a chunk").outputs)
+    }
+
+    /// A chunk's inputs: its tokens, first position and last row, and the host's rows of its
+    /// tokens where the model takes them.
+    fn chunk_payloads(&self, prompt: &[i32], chunk: Chunk) -> Vec<InputPayload> {
+        let tokens = padded(prompt, chunk)
+            .into_iter()
+            .map(|t| t as u32)
+            .collect();
+        let mut inputs = chunk_inputs(tokens, chunk);
+        let fed = &prompt[chunk.start..chunk.start + chunk.n];
+        inputs.extend(
+            host_rows(self.model, &prompt[..chunk.start], fed, chunk.c).map(InputPayload::F32),
+        );
+        inputs
+    }
+
+    /// A step's inputs: its token and position, and the host's row of the token where the model
+    /// takes them, computed after the sequence's tokens before `position`, which it then joins.
+    fn step_payloads(
+        &self,
+        token: i32,
+        position: usize,
+    ) -> Result<Vec<InputPayload>, GenerateError> {
+        let mut inputs = vec![
+            InputPayload::Bits(vec![token as u32]),
+            InputPayload::Bits(vec![position as u32]),
+        ];
+        if self.model.host_rows() > 0 {
+            let mut history = self.history.lock().unwrap();
+            if history.len() < position {
+                return Err(GenerateError::Refused(format!(
+                    "a step at position {position} after {} tokens: the host's rows need every \
+                     earlier token",
+                    history.len()
+                )));
+            }
+            history.truncate(position);
+            inputs.extend(host_rows(self.model, &history, &[token], 1).map(InputPayload::F32));
+            history.push(token);
+        }
+        Ok(inputs)
     }
 
     /// The trace of `chunk`'s size attending to the length [`Shapes::chunk_len`] chooses for it.
@@ -1495,7 +1664,8 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
     }
 
     /// [`Self::prefill_token`] choosing by `sampler` rather than the generator's own: a request's
-    /// sampling, with no capture of its own (a server's per-request temperature, top-k, top-p).
+    /// sampling (a server's per-request temperature, top-k, top-p), its choice captured after the
+    /// trace at its first sampled pick ([`Self::set_sampler_capture`]).
     pub fn prefill_token_with(
         &self,
         prompt: &[i32],
@@ -1506,16 +1676,14 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         check_request(prompt, 1, self.shapes.max_len)?;
         let chunks = schedule(prompt.len(), &self.shapes.chunks);
         let last = chunks.len() - 1;
+        *self.history.lock().unwrap() = prompt.to_vec();
         for (i, chunk) in chunks.into_iter().enumerate() {
             let trace = self.chunk_trace(chunk);
-            let tokens = padded(prompt, chunk)
-                .into_iter()
-                .map(|t| t as u32)
-                .collect();
+            let inputs = self.chunk_payloads(prompt, chunk);
             if i == last {
-                return self.pick(trace, chunk_inputs(tokens, chunk), sampler, draws);
+                return self.pick(trace, inputs, sampler, draws);
             }
-            trace.run_outputs(chunk_inputs(tokens, chunk), &[])?;
+            trace.run_outputs(inputs, &[])?;
         }
         unreachable!("a prompt has a chunk")
     }
@@ -1552,10 +1720,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         let trace = self.sets[0]
             .get(Key::Step(len))
             .ok_or_else(|| GenerateError::Refused(format!("no step attending to {len}")))?;
-        let fixed = vec![
-            InputPayload::Bits(vec![token_in as u32]),
-            InputPayload::Bits(vec![position as u32]),
-        ];
+        let fixed = self.step_payloads(token_in, position)?;
         self.pick(trace, fixed, sampler, draws)
     }
 
@@ -1609,10 +1774,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         let trace = self.sets[0]
             .get(Key::Step(len))
             .ok_or_else(|| GenerateError::Refused(format!("no step attending to {len}")))?;
-        let fixed = vec![
-            InputPayload::Bits(vec![token as u32]),
-            InputPayload::Bits(vec![position as u32]),
-        ];
+        let fixed = self.step_payloads(token, position)?;
         logits(trace.run_outputs(fixed, &[0])?.outputs)
     }
 

@@ -339,8 +339,8 @@ pub struct TileOp {
     /// The tensors its operands are blocks of, and what it writes besides its result (a packed
     /// twin): what the L2 graph's node names ([`crate::graph::OpDesc`]). The result is added
     /// where it is placed ([`TileOp::build`]); a product's are its caller's to declare.
-    pub reads: Vec<crate::graph::TensorId>,
-    pub writes: Vec<crate::graph::TensorId>,
+    pub reads: Vec<crate::graph::Declared>,
+    pub writes: Vec<crate::graph::Declared>,
 }
 
 /// How an op's units share their reads ([`TileOp::share`]).
@@ -450,12 +450,13 @@ impl TileOp {
         match built {
             Ok((jobs, tile)) => {
                 let mut writes = self.writes.clone();
-                writes.push(crate::graph::TensorId::of_tensor(&out));
+                writes.push(crate::graph::Declared::of_tensor(&out));
                 let desc = crate::graph::OpDesc {
                     name: "tile op",
                     reads: self.reads.clone(),
                     writes,
                     tiles: Vec::new(),
+                    agent: None,
                 }
                 .with_tile(tile);
                 Ok(Work { out, jobs, desc })
