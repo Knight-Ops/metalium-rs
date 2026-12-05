@@ -225,8 +225,7 @@ Profiled gaps not yet worked (results above; roadmap):
    A full profile needs a few hundred profiled replays (36 stamped 514 of the ops).
 3. **Sampling** is ~1-5 ms a token above greedy since its choice is captured after each step trace (results
    below). Left: the first sampled pick after each step trace pays its capture (~0.6 s on Inkling over two
-   cards), and a capture that joins another trace's split output replays wrong data on two cards (roadmap; worked
-   around by joining eagerly, `burn_tt::gather_whole`).
+   cards).
 4. **Startup (~15 minutes for Inkling):** load 290 s, traces 590 s; the build's eager warm-ups' host work.
 
 ### The `[1, vocab]` row folded (2026-12-04)
@@ -262,9 +261,12 @@ Profiled gaps not yet worked (results above; roadmap):
   captured after a trace at its first sampled pick (that pick's run), replayed after with the noise and the
   parameters as inputs, the token its one output. A refused capture leaves that trace's picks eager. The step
   traces are untouched: greedy steps pay nothing.
-- **Two cards:** a capture whose ops joined the head's split logits replayed other tokens than the same ops run
-  eagerly (`1796421571`); the logits joined eagerly first (`burn_tt::gather_whole`), the capture holds per-card ops
-  alone and is bit for bit the eager choice (roadmap item for the engine).
+- **Two cards:** the first captures replayed other tokens than the same ops run eagerly (`1796421571`). The cause
+  (found 2026-12-05): a capture's start joined every split result eagerly, so the capture held no join of the
+  head's split logits, and each replay read the other card's columns of an earlier step. Fixed in the engine
+  (`TpEngine::begin_trace`): another trace's split results stay split into a capture, which records their join
+  where an op reads them, so each replay joins this step's columns (gate `step292`, which failed before the fix).
+  Served on two cards after the fix: captured bit for bit eager, the 1.7B's sampled request 0.11 s (`1796489483`); Inkling 64 sampled tokens captured as eager, a 32-token sampled request 4.48 s (`1796489819`).
 - **Gates:** `step212::a_traced_sampled_generation_is_the_same_choices_eagerly` (the choices captured, none refused,
   draw for draw the eager ones); `silicon_serve`'s captured-against-eager check on one card (halves), two cards and
   Inkling over two (64 sampled tokens); two cards' sampled choices bit for bit the one-card oracle's (128 tokens).

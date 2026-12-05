@@ -47,7 +47,8 @@
 //! tied head's logits): each card's argmax over its columns as one partial (the row's own
 //! indices), one small exchange of those, and the argmax's own choice over both on both cards,
 //! the single card's id bit for bit; a trace's split results stay split past its capture, split
-//! again after each replay, so a greedy step gathers no logits.
+//! again after each replay, so a greedy step gathers no logits. Another capture that reads one
+//! whole (a sampler's choice over a step's logits) joins it itself, each of its replays again.
 //!
 //! **Where gathers land: the cross-card rules.** A card passes exchange `i` once the other card's
 //! half has arrived; the other card sends `i + 1` as soon as it has passed `i`, while this card
@@ -811,6 +812,11 @@ pub struct TpEngine<T: Transport> {
     /// Each trace's results left split at its capture's end: each replay rewrites each card's
     /// columns of them, so they are split again after it.
     split_outputs: HashMap<u64, Vec<(BufferId, Pending)>>,
+    /// While a capture is open: other traces' split results its start left split
+    /// ([`Engine::begin_trace`]), joined inside it if an op of it reads them.
+    left_split: Vec<(BufferId, Pending)>,
+    /// Each trace's joins of other traces' split results: whole after each replay of it.
+    joins: HashMap<u64, Vec<(BufferId, [BufferId; 2])>>,
     /// Traces' names (`Engine::set_trace_name`), by the engine's number and by each card's
     /// session trace (the profile mode's key), kept past a release.
     trace_names: HashMap<u64, String>,
@@ -911,6 +917,8 @@ where
             next_capture: 0,
             traces: HashMap::new(),
             split_outputs: HashMap::new(),
+            left_split: Vec::new(),
+            joins: HashMap::new(),
             trace_names: HashMap::new(),
             card_names: Default::default(),
             replay_times: None,
@@ -1151,15 +1159,18 @@ where
         Ok(())
     }
 
-    /// Every split result gathered (in the order they were made): before a capture opens, so
-    /// that no trace reads a result its replays do not complete. A capture's own split results
-    /// stay split past its end, split again after each replay (`end_trace`).
-    fn gather_all(&mut self) -> Result<(), TtError> {
+    /// Every split result but `kept` gathered (in the order they were made): before a capture
+    /// opens, so that no trace reads a result its replays do not complete. `kept` are other
+    /// traces' split results, which their replays rewrite: a capture that reads one joins it
+    /// itself (`begin_trace`). A capture's own split results stay split past its end, split
+    /// again after each replay (`end_trace`).
+    fn gather_all_but(&mut self, kept: &[BufferId]) -> Result<(), TtError> {
         let mut pending: Vec<BufferId> = self
             .placed
             .iter()
             .filter(|(_, p)| matches!(p, Placed::Pending(_) | Placed::Halves(_)))
             .map(|(&id, _)| id)
+            .filter(|id| !kept.contains(id))
             .collect();
         pending.sort_unstable();
         for id in pending {
@@ -4012,9 +4023,6 @@ where
             bf.repack_many(s, &m.ids(inputs)?, sources, dims)
         })
     }
-    fn gather_whole(&mut self, a: BufferId) -> Result<(), TtError> {
-        self.gather_for(a, "a whole read")
-    }
     fn fold_row(
         &mut self,
         a: BufferId,
@@ -4260,9 +4268,25 @@ where
                 "tensor parallelism: a capture is open".into(),
             ));
         }
-        self.gather_all()?;
+        // Another trace's split result stays split: each replay of that trace rewrites each
+        // card's own columns alone, so a join made now would be stale at this capture's next
+        // replay. An op of the capture that reads it whole joins it inside the capture
+        // (`gather_for`), and each replay joins it again. Every other split result is joined
+        // now: nothing rewrites it.
+        let left: Vec<(BufferId, Pending)> = self
+            .split_outputs
+            .values()
+            .flatten()
+            .filter(
+                |(id, p)| matches!(self.placed.get(id), Some(Placed::Pending(q)) if q.ids == p.ids),
+            )
+            .cloned()
+            .collect();
+        let kept: Vec<BufferId> = left.iter().map(|(id, _)| *id).collect();
+        self.gather_all_but(&kept)?;
         self.idle()?;
         self.mesh.begin_trace()?;
+        self.left_split = left;
         self.next_capture += 1;
         self.capturing = Some(self.next_capture);
         Ok(())
@@ -4289,19 +4313,30 @@ where
         // A result left split stays split (a decode step's logits, which its greedy pick reads
         // split): each replay rewrites each card's columns of it, so it is split again after
         // each (`run_generic_trace`) and gathered only when an op reads it whole.
+        // Another trace's split result this capture did not read is that trace's, not this one's.
+        let left = std::mem::take(&mut self.left_split);
         let split: Vec<(BufferId, Pending)> = self
             .placed
             .iter()
             .filter_map(|(&id, p)| match p {
-                Placed::Pending(p) => Some((id, p.clone())),
+                Placed::Pending(p) if !left.iter().any(|(l, _)| *l == id) => Some((id, p.clone())),
                 _ => None,
             })
+            .collect();
+        // Those it read, it joined: whole after each of its replays.
+        let joins: Vec<(BufferId, [BufferId; 2])> = left
+            .iter()
+            .filter(
+                |(id, p)| matches!(self.placed.get(id), Some(Placed::Rep(ids)) if *ids == p.ids),
+            )
+            .map(|(id, p)| (*id, p.ids))
             .collect();
         let t = self.mesh.end_trace();
         self.capturing = None;
         let t = t?;
         self.traces.insert(k, t);
         self.split_outputs.insert(k, split);
+        self.joins.insert(k, joins);
         Ok(k)
     }
     fn run_trace(
@@ -4377,6 +4412,12 @@ where
                     self.placed.insert(id, Placed::Pending(p));
                 }
                 _ => {}
+            }
+        }
+        // Other traces' results it joined are whole on both cards.
+        for (id, ids) in self.joins.get(&trace).cloned().unwrap_or_default() {
+            if matches!(self.placed.get(&id), Some(Placed::Pending(p)) if p.ids == ids) {
+                self.placed.insert(id, Placed::Rep(ids));
             }
         }
         let t2 = Instant::now();
@@ -4476,6 +4517,7 @@ where
     }
     fn release_trace(&mut self, trace: u64) {
         self.split_outputs.remove(&trace);
+        self.joins.remove(&trace);
         if let Some(t) = self.traces.remove(&trace) {
             let _ = self.idle();
             let _ = self.mesh.release(t);

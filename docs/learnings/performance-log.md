@@ -535,6 +535,7 @@ HTTP router (streamed requests, prefill included).
 | `1796416869` / `1796416907` | one sampled choice from a trace's output, `fold_row` and the dense draw, one card / two cards | 49,152: 2.6 / 6.9 / 7.4 / 11.4 ms (temperature alone / top-k 8 / top-p 0.95 / both); 200,058: 7.5 / 13.7 / 14.1 / 20.5 ms one card, 14.3 / 24.8 / 25.4 / 36.0 ms two; the host's Gumbel draws 0.7-0.9 ms (3.1 on one core) |
 | `1796415911` | Inkling, two cards, 2,048 positions | a sampled step (temperature 1, top-p 0.95) 136.3 ms (was 336.7); greedy 90.84 ms |
 | `1796420597`, `1796422460` | Inkling, two cards, the sampled choice captured after each trace | a sampled step 95.7 ms (136.3 eager; the first 655 ms, its capture); greedy 91.1 ms; a 32-token sampled request 4.48 s against 4.36 s greedy |
+| `1796489483`, `1796489819` | The logits' join recorded in the sampler's capture (`TpEngine::begin_trace` leaves another trace's split results split), not made eagerly before each pick (2026-12-05) | unchanged: the 1.7B's seeded sampled request 0.11 s on two cards; Inkling a 32-token sampled request 4.48 s; both captured bit for bit eager |
 | `1796423459`, `1796422099` | SmolLM2-1.7B served, the choice captured | a seeded sampled request of 7 tokens 0.09 s one card (0.14 eager), 0.11 s two cards (0.23 eager); greedy 0.08 s |
 
 ## G2.2: a convolution's row sum and a column in a chain (2026-11-30, card 0)

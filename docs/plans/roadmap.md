@@ -635,12 +635,13 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
     cards (2026-12-04, [serving.md](serving.md)).
   - [x] **The sampled choice as a trace** (2026-12-04, [serving.md](serving.md)): captured after each step trace at
     its first sampled pick, replayed after; Inkling's sampled step 95.7 ms on two cards against 91.1 greedy.
-  - [ ] **A capture that joins another trace's split output replays wrong data on two cards** (tensor parallelism,
-    2026-12-04): a sampler capture whose first op joined a column-parallel head's logits (`TpEngine::gather_for`, the
-    in-place exchange, recorded into the capture) chose other tokens than the same ops run eagerly, from ~15 tokens
-    into a generation (`silicon_serve`'s gate `1796420270`; its captured-against-eager check `1796421571`). Worked around by joining
-    eagerly first (`burn_tt::gather_whole`); the engine should refuse such a capture by name, or record the join so
-    its replay is the eager one's.
+  - [x] **A capture that reads another trace's split output replayed stale columns on two cards** (tensor
+    parallelism, found 2026-12-04, fixed 2026-12-05): a capture's start joined every split result eagerly
+    (`TpEngine::begin_trace`), so a sampler captured after a decode step held no join of the step's logits, and its
+    replays read the other card's columns of an earlier step (`silicon_serve` `1796420270`, `1796421571`). Another
+    trace's split results now stay split into a capture, which joins them itself where an op reads them, each
+    replay again (gate `step292::a_capture_reading_another_traces_split_result_joins_it_at_each_replay`, failing
+    before the fix); the eager-join workaround (`burn_tt::gather_whole`) is deleted.
   - [ ] **Inkling's prefill on two cards (~16 tokens/s):** the chunk's experts routed as decode's; larger chunks
     ([serving.md](serving.md) next steps 1).
   - [ ] **Inkling's decode on two cards (90.9 ms, ~6 ms floor):** op count and fixed costs; a full profile first

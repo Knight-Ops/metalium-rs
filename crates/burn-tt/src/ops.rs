@@ -4717,18 +4717,6 @@ pub fn top_k_ids<B: burn_backend::Backend>(
     cast(Tensor::<crate::TtBackend, 2, Int>::from_primitive(ids))
 }
 
-/// `x` whole on every card its device computes on, now: on a tensor-parallel device a result a trace
-/// left split by columns (a column-parallel head's logits) is joined by its in-place exchange, so a
-/// capture that reads it next holds per-card ops alone, with no exchange of its own (a sampled
-/// choice captured after a step, `tt_models::generate::TracedGenerator`). Nothing on one card.
-pub fn gather_whole(x: &TtTensor) -> Result<(), crate::TtError> {
-    if !crate::server::supports_dram(x.device) {
-        return Ok(());
-    }
-    let d = x.to_dram();
-    crate::server::gather_whole(x.device, d.buffer.id)
-}
-
 /// `x` (`[1, n]`, F32) laid out `[ceil(n / cols), cols]` row-major (`cols` a multiple of 32), the
 /// positions past `n` `fill`, on the card as one op (`Session::fold_row`): a wide row's tiles, which
 /// hold one row of 32 each, folded into tiles that hold 32, with host work a few entries a row

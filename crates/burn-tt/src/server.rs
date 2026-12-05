@@ -381,12 +381,6 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
-    /// `a` whole on every card the engine computes on, now: a tensor-parallel engine joins a
-    /// result a trace left split by columns (its in-place exchange), so what reads it next, a
-    /// capture among them, reads it whole and exchanges nothing. Nothing on one card.
-    fn gather_whole(&mut self, _a: BufferId) -> Result<(), TtError> {
-        Ok(())
-    }
     /// A `[1, n]` 32-bit row folded into `dims`, the tail `fill`'s bits
     /// (`Session::fold_row`).
     fn fold_row(
@@ -4609,14 +4603,6 @@ pub(crate) fn select_taps(
         || "checked resident tap select".into(),
         move |engine, ids| engine.select_taps(ids.get(table)?, ids.get(indices)?, zero_row),
     )
-}
-
-/// `a` whole on every card `device` computes on ([`Engine::gather_whole`]), before this returns.
-pub(crate) fn gather_whole(device: TtDevice, a: BufferId) -> Result<(), TtError> {
-    try_run(device, move |engine, ids| {
-        let a = ids.get(a)?;
-        engine.gather_whole(a)
-    })?
 }
 
 /// A `[1, n]` 32-bit row folded into `dims` on the card, the tail `fill`'s bits

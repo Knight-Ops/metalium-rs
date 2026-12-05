@@ -1601,10 +1601,9 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             return token(trace.run_outputs(inputs, &[1])?.outputs);
         }
         trace.run_outputs(inputs, &[])?;
+        // On two cards a column-parallel head leaves its logits split by columns: the captured
+        // choice holds their join, each of its replays joining this replay's columns.
         let logits = trace.output_tensor(0)?;
-        // On two cards a column-parallel head leaves its logits split: joined here, eagerly, so a
-        // captured choice reads them whole and holds no exchange of its own.
-        burn_tt::gather_whole(&logits)?;
         let x = Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(logits));
         let vocab = x.dims()[1];
         let (k, p) = cut_offs(sampler, vocab);
