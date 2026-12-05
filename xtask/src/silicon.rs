@@ -187,6 +187,19 @@ const LONG: &[(&str, u64)] = &[
         "silicon_tp_inkling::bfp8_experts_on_two_cards_agree_with_transformers",
         7200,
     ),
+    // Qwen4-35B-A3B (cards 0 and 1; `step305_qwen4` on card 0): the first four layers loaded and
+    // traced on both cards then on card 0 (309 s, `1796430918`'s retry), or the whole model after
+    // burn-flex's emulated teacher-forced run.
+    (
+        "silicon_tp_qwen4::four_layers_on_two_cards_are_the_one_card_oracles_bit_for_bit",
+        1800,
+    ),
+    ("silicon_tp_qwen4::the_whole_model_on_two_cards_agrees_with_transformers", 7200),
+    ("step305_qwen4::the_first_four_layers_run_eagerly_on_the_card_as_on_flex", 1200),
+    (
+        "step305_qwen4::the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_them",
+        1200,
+    ),
     // G0's model-scale gate: the 1.7B's traced build (~10 min on card 0, `1795884839`'s first build
     // 635 s) and Qwen3.5-4B's first four layers, each capture's graph checked against its oracle.
     (
@@ -203,6 +216,26 @@ const LONG: &[(&str, u64)] = &[
         "step224_long_context::traced_generation_equals_the_eager_one_at_long_context",
         660,
     ),
+    // Pretrained gates that timed out at the default 120 s on card 0 (2026-12-05, `1796445023`,
+    // `1796445147`, `1796445369`), measured alone: Inkling's whole model routed and dense 596 s
+    // (`1796448371`), Qwen3.5-4B traced 473 s (`1796448967`), in F32 226 s and BF16 245 s
+    // (`1796449441`). Inkling's prelude (89 s, near the default) and its whole model traced against
+    // HuggingFace (1,047 s) on card 0 (`1796449918`, `1796450009`).
+    (
+        "step278_inkling::the_model_s_routed_experts_are_its_dense_form_bit_for_bit",
+        1200,
+    ),
+    ("step278_inkling::the_pretrained_prelude_runs_on_the_card_as_on_flex", 300),
+    (
+        "step278_inkling::the_model_traced_under_the_performance_contract_agrees_with_transformers",
+        2400,
+    ),
+    (
+        "step263_qwen35_traced::traced_generation_equals_the_eager_one_and_agrees_with_flex",
+        1000,
+    ),
+    ("step260_qwen35::qwen35_in_f32_on_the_device_agrees_with_flex", 500),
+    ("step260_qwen35::qwen35_with_bf16_weights_on_the_device_agrees_with_flex", 500),
 ];
 
 pub const SMOKE: &[&str] = &[

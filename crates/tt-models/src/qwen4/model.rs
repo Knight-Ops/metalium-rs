@@ -1,0 +1,1175 @@
+//! The Qwen4 MoE text decoder, eager, one sequence: the host model (burn-flex) the reference and
+//! the card are compared through.
+//!
+//! A token is embedded, and the embedding is tiled into [`Qwen4Config::hc_count`] streams. Each
+//! layer then does three things:
+//! - **The n-gram layer** ([`Qwen4Config::ple_layer`] only): its addition to the streams
+//!   ([`PleLayer`]), from the rows the host looks up ([`NgramTable`]).
+//! - **The token mixer:** it reads its input from the streams ([`HyperConnection::read`]), runs
+//!   (a DeltaNet, or the gated attention every [`Qwen35Config::full_every`]th layer), and writes
+//!   back ([`write`]).
+//! - **The MoE:** the same read and write, around the routed experts (softmax, the top 8
+//!   renormalised, from the [`ExpertBank`]) plus the shared expert gated by
+//!   `sigmoid(shared_expert_gate(x))`.
+//!
+//! The model's last read (`hyper_connection_mixer`) goes to the untied head with no norm.
+//!
+//! The attention is dense. That equals QSA only up to [`Qwen4Config::dense_limit`] tokens, so a
+//! longer state is refused ([`ContextTooLong`]), and the indexer's weights stay in the file.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use burn::module::{Module, ModuleMapper, ModuleVisitor, Param};
+use burn::nn::{Embedding, EmbeddingConfig, Linear};
+use burn::tensor::activation::sigmoid;
+use burn::tensor::backend::Backend;
+use burn::tensor::{DType, Distribution, Int, Tensor, TensorData};
+
+use super::experts::ExpertBank;
+use super::hyper::{write, HyperConnection};
+use super::ple::{NgramContext, NgramHash, NgramRows, NgramTable, PleLayer, SyntheticTable};
+use super::{Qwen4Config, QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
+use crate::fp8::bf16;
+use crate::generate::{eager_tokens, EagerDecoder, FixedShapeCache, FixedShapeDecoder, Generation};
+use crate::llama::{project, Precision};
+use crate::load::{load_mapped_shards, weights_files, LoadError, Loaded};
+use crate::moe::{
+    bank_experts, dense_experts, routed_experts, softmax_routing, swiglu, DenseExperts,
+    ExpertLayout,
+};
+use crate::quant::Format;
+use crate::qwen35::{
+    linear, At, GatedAttention, GatedDeltaNet, HybridCache, LayerState, Mlp, Qwen35Config, ToF32,
+};
+use crate::rope::Rope;
+
+/// The MoE block's parameters on the module: the router, the shared expert and its gate, and on
+/// the card the routed experts as dense matrices ([`Qwen4::with_dense_experts`]). Elsewhere the
+/// routed experts are the [`ExpertBank`]'s.
+#[derive(Module, Debug)]
+pub struct SparseMoe<B: Backend> {
+    /// The router, `[hidden, experts]`.
+    pub(crate) gate: Linear<B>,
+    pub(crate) shared_expert: Mlp<B>,
+    /// `[hidden, 1]`.
+    pub(crate) shared_expert_gate: Linear<B>,
+    /// Every expert, one chunk ([`ExpertLayout`]), or none.
+    pub(crate) dense: Vec<DenseExperts<B>>,
+}
+
+/// One decoder layer: exactly one of `linear_attn` and `self_attn` is present, and `ple` only on
+/// [`Qwen4Config::ple_layer`].
+#[derive(Module, Debug)]
+pub struct Layer<B: Backend> {
+    pub(crate) linear_attn: Option<GatedDeltaNet<B>>,
+    pub(crate) self_attn: Option<GatedAttention<B>>,
+    pub(crate) ple: Option<PleLayer<B>>,
+    pub(crate) attn_hyper_connection: HyperConnection<B>,
+    pub(crate) mlp_hyper_connection: HyperConnection<B>,
+    pub(crate) mlp: SparseMoe<B>,
+}
+
+/// The Qwen4 MoE text model.
+#[derive(Module, Debug)]
+pub struct Qwen4<B: Backend> {
+    pub(crate) embed_tokens: Embedding<B>,
+    pub(crate) layers: Vec<Layer<B>>,
+    pub(crate) hyper_connection_mixer: HyperConnection<B>,
+    pub(crate) lm_head: Linear<B>,
+    /// Not a parameter.
+    config: Qwen4Config,
+    /// The routed experts, in the memory-mapped checkpoint, where they are not dense on the
+    /// module. Not parameters.
+    #[module(skip)]
+    bank: Option<Arc<ExpertBank>>,
+    /// The n-gram rows: the checkpoint's table, or a synthetic one. Not parameters.
+    #[module(skip)]
+    table: Option<Arc<dyn NgramRows>>,
+    /// The dense experts are in two halves, each closed by a zero block ([`ExpertLayout`]).
+    #[module(skip)]
+    halves: bool,
+    /// The numeric contract the model was stored for ([`Qwen4::pretrained_for_inference`]).
+    #[module(skip)]
+    numerics: Option<burn_tt::Numerics>,
+}
+
+/// A state asked for past the dense attention's exact range ([`Qwen4Config::dense_limit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextTooLong {
+    pub asked: usize,
+    pub limit: usize,
+}
+
+impl std::fmt::Display for ContextTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} positions asked for: Qwen4's attention is computed densely, which equals its sparse \
+             (QSA) selection only up to {} tokens; longer contexts need the indexer \
+             (docs/plans/qwen4-35b-a3b.md, phase 6)",
+            self.asked, self.limit
+        )
+    }
+}
+
+impl std::error::Error for ContextTooLong {}
+
+impl Qwen4Config {
+    /// `max_len` positions, if the dense attention computes them exactly.
+    pub fn check_context(&self, max_len: usize) -> Result<(), ContextTooLong> {
+        let limit = self.dense_limit();
+        if max_len > limit {
+            return Err(ContextTooLong {
+                asked: max_len,
+                limit,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The format the card stores the routed experts in under `numerics` (ADR 0006): F32 under the
+/// reference contract (an FP8 expert times its block scale is not a BF16 value), BFP8 under the
+/// performance contract. `None` for F32.
+fn experts_format(numerics: burn_tt::Numerics) -> Option<Format> {
+    match numerics {
+        burn_tt::Numerics::Reference => None,
+        burn_tt::Numerics::Performance => Some(Format::Bfp8),
+    }
+}
+
+/// The formats of every other matrix under `numerics` (ADR 0006): the checkpoint's BF16 values
+/// stored BF16 under the reference contract (exact), BFP8 under the performance contract; under
+/// both, the embedding table a BF16 tensor, and the router and the shared expert's gate F32 (the
+/// reference's own routing). The dense experts are stored as they are made, not by this plan.
+pub fn storage_plan(numerics: burn_tt::Numerics) -> crate::quant::Plan {
+    let matrices = match numerics {
+        burn_tt::Numerics::Reference => Format::Bf16Stored,
+        burn_tt::Numerics::Performance => Format::Bfp8,
+    };
+    crate::quant::Plan::new()
+        .rule(".mlp.dense.", Format::F32)
+        .rule(".mlp.gate.", Format::F32)
+        .rule("shared_expert_gate", Format::F32)
+        .rule("embed_tokens", Format::Bf16)
+        .rule("", matrices)
+}
+
+/// Every parameter but the matrices to F32: what a model whose matrices are stored in another
+/// format takes before they are ([`Qwen4::pretrained_for_inference`]).
+struct VectorsToF32;
+
+impl<B: Backend> ModuleMapper<B> for VectorsToF32 {
+    fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
+        match D {
+            2 => param,
+            _ => param.map(|t| t.cast(DType::F32)),
+        }
+    }
+}
+
+/// What the model keeps between steps of one sequence.
+pub struct State<B: Backend> {
+    layers: Vec<LayerState<B>>,
+    /// The n-gram layer's convolution inputs, and the hash's last tokens.
+    ple_conv: Option<Tensor<B, 3>>,
+    ngram: NgramContext,
+    len: usize,
+    max_len: usize,
+}
+
+impl<B: Backend> State<B> {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl<B: Backend> Layer<B> {
+    /// Layer `index` with its initialiser's weights, and random dense experts when `experts`.
+    fn new(cfg: &Qwen4Config, index: usize, experts: bool, device: &B::Device) -> Self {
+        let m = &cfg.mixer;
+        let full = m.is_full(index);
+        let hc = |inject| {
+            HyperConnection::new(
+                cfg.hc_count,
+                m.hidden,
+                cfg.hc_lowrank,
+                m.eps,
+                inject,
+                device,
+            )
+        };
+        Self {
+            linear_attn: (!full).then(|| GatedDeltaNet::new(m, device)),
+            self_attn: full.then(|| GatedAttention::new(m, device)),
+            ple: (index == cfg.ple_layer).then(|| PleLayer::new(cfg, device)),
+            attn_hyper_connection: hc(true),
+            mlp_hyper_connection: hc(true),
+            mlp: SparseMoe {
+                gate: linear(m.hidden, cfg.experts, device),
+                shared_expert: Mlp::new(m.hidden, cfg.shared_ff, device),
+                shared_expert_gate: linear(m.hidden, 1, device),
+                dense: match experts {
+                    true => {
+                        let (h, w) = (m.hidden, cfg.experts * cfg.expert_ff);
+                        let scale = 1.0 / (h as f64).sqrt();
+                        let random = |shape: [usize; 2], scale: f64| {
+                            Tensor::random(shape, Distribution::Normal(0.0, scale), device)
+                        };
+                        vec![DenseExperts::new(
+                            random([h, w], scale),
+                            random([h, w], scale),
+                            random([w, h], 1.0 / (cfg.expert_ff as f64).sqrt()),
+                        )]
+                    }
+                    false => Vec::new(),
+                },
+            },
+        }
+    }
+}
+
+impl<B: Backend> Qwen4<B> {
+    /// The architecture `config` describes, with its initialiser's weights and no experts or
+    /// n-gram table ([`Self::pretrained`] opens them).
+    pub fn new(config: &Qwen4Config, device: &B::Device) -> Self {
+        Self::skeleton(config, false, device)
+    }
+
+    /// A whole model with random weights: its experts dense on the module, and a synthetic n-gram
+    /// table ([`SyntheticTable`]). For gates at toy shapes ([`super::QWEN4_TOY`]).
+    pub fn random(config: &Qwen4Config, device: &B::Device) -> Self {
+        let mut model = Self::skeleton(config, true, device);
+        let heads = NgramHash::new(config, 0).heads();
+        model.table = Some(Arc::new(SyntheticTable {
+            dim: config.ple_dim / heads,
+            seed: config.seed,
+        }));
+        model
+    }
+
+    fn skeleton(config: &Qwen4Config, experts: bool, device: &B::Device) -> Self {
+        let m = &config.mixer;
+        m.check();
+        assert!(!m.tied_head, "Qwen4's head is untied");
+        Self {
+            embed_tokens: EmbeddingConfig::new(m.vocab, m.hidden).init(device),
+            layers: (0..m.layers)
+                .map(|i| Layer::new(config, i, experts, device))
+                .collect(),
+            hyper_connection_mixer: HyperConnection::new(
+                config.hc_count,
+                m.hidden,
+                config.hc_lowrank,
+                m.eps,
+                false,
+                device,
+            ),
+            lm_head: linear(m.hidden, m.vocab, device),
+            config: *config,
+            bank: None,
+            table: None,
+            halves: false,
+            numerics: None,
+        }
+    }
+
+    pub fn config(&self) -> &Qwen4Config {
+        &self.config
+    }
+
+    /// How the dense experts lie in their matrices.
+    pub fn layout(&self) -> ExpertLayout {
+        ExpertLayout {
+            experts: self.config.experts,
+            ff: self.config.expert_ff,
+            halves: self.halves,
+        }
+    }
+
+    pub fn device(&self) -> B::Device {
+        self.embed_tokens.weight.val().device()
+    }
+
+    /// The same model on another backend's `device`: every parameter's values, and the same bank
+    /// and n-gram table.
+    pub fn copied_to<B2: Backend>(&self, device: &B2::Device) -> Qwen4<B2> {
+        struct Collect(Vec<TensorData>);
+        impl<B: Backend> ModuleVisitor<B> for Collect {
+            fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
+                self.0.push(param.val().into_data());
+            }
+        }
+        struct Fill(std::vec::IntoIter<TensorData>);
+        impl<B: Backend> ModuleMapper<B> for Fill {
+            fn map_float<const D: usize>(
+                &mut self,
+                param: Param<Tensor<B, D>>,
+            ) -> Param<Tensor<B, D>> {
+                let data = self.0.next().expect("as many parameters");
+                param.map(|t| {
+                    assert_eq!(t.dims().to_vec(), data.shape.to_vec(), "the same shapes");
+                    let dtype = data.dtype;
+                    Tensor::from_data(data, (&t.device(), dtype))
+                })
+            }
+        }
+        let mut collect = Collect(Vec::new());
+        Module::visit(self, &mut collect);
+        let dense = self.layers.iter().any(|l| !l.mlp.dense.is_empty());
+        let mut target = Qwen4::<B2>::skeleton(&self.config, dense, device);
+        target.bank = self.bank.clone();
+        target.table = self.table.clone();
+        target.halves = self.halves;
+        target.numerics = self.numerics;
+        let mut fill = Fill(collect.0.into_iter());
+        let target = target.map(&mut fill);
+        assert!(fill.0.next().is_none(), "as many parameters");
+        target
+    }
+
+    /// The pretrained checkpoint in `files` of `vendor/weights/<weights>/`, its first
+    /// `config.mixer.layers` layers, computing in `precision`.
+    ///
+    /// The file's other tensors, left by name:
+    /// - the routed experts, opened as an [`ExpertBank`];
+    /// - the n-gram table, opened as an [`NgramTable`];
+    /// - the QSA indexer (the attention is dense, [`ContextTooLong`]);
+    /// - the vision tower and the multi-token-prediction head;
+    /// - the dropped layers.
+    pub fn pretrained(
+        config: &Qwen4Config,
+        weights: &str,
+        files: &[&str],
+        precision: Precision,
+        device: &B::Device,
+    ) -> Result<(Self, Loaded), LoadError> {
+        let paths: Vec<PathBuf> = weights_files(weights, files);
+        let matrices_f32 = match precision {
+            Precision::F32 => true,
+            Precision::Bf16 => false,
+        };
+        let (mut model, loaded) = Self::load(config, &paths, matrices_f32, device)?;
+        model.bank = Some(Arc::new(ExpertBank::open(&paths, config)?));
+        Ok((model, loaded))
+    }
+
+    /// The checkpoint's tensors in `paths` but the experts, prepared, with the n-gram table: every
+    /// matrix in the file's BF16 unless `matrices_f32`, everything else F32.
+    fn load(
+        config: &Qwen4Config,
+        paths: &[PathBuf],
+        matrices_f32: bool,
+        device: &B::Device,
+    ) -> Result<(Self, Loaded), LoadError> {
+        let layers = config.mixer.layers;
+        const TEXT: &str = "model.language_model.";
+        let ignore = move |name: &str| {
+            let layer = name
+                .strip_prefix(TEXT)
+                .and_then(|rest| rest.strip_prefix("layers."))
+                .and_then(|rest| rest.split('.').next())
+                .and_then(|i| i.parse::<usize>().ok());
+            name.starts_with("model.visual.")
+                || name.starts_with("mtp.")
+                || name.contains(".mlp.experts.")
+                || name.contains(".ple.ple_embedding.")
+                || name.contains(".self_attn.indexer.")
+                || layer.is_some_and(|i| i >= layers)
+        };
+        // The module's names are the file's but for the text model's prefix, the head's lack of
+        // it, and three parameters the module holds as tensors rather than as layers.
+        let name = |path: &str| {
+            if path.starts_with("lm_head.") {
+                return path.to_string();
+            }
+            let path = if let Some(stem) = path.strip_suffix(".linear_attn.a_log") {
+                format!("{stem}.linear_attn.A_log")
+            } else if path.ends_with(".conv1d") {
+                format!("{path}.weight")
+            } else {
+                path.to_string()
+            };
+            format!("{TEXT}{path}")
+        };
+        let (model, loaded) = load_mapped_shards(Self::new(config, device), paths, &name, &ignore)?;
+        let mut model = match matrices_f32 {
+            true => model.map(&mut ToF32),
+            false => model.map(&mut VectorsToF32),
+        };
+        let m = config.mixer;
+        for layer in &mut model.layers {
+            if let Some(attn) = &mut layer.self_attn {
+                attn.prepare();
+            }
+            if let Some(net) = &mut layer.linear_attn {
+                net.prepare(&m);
+            }
+        }
+        if config.ple_layer < layers {
+            let hash = NgramHash::new(config, 0);
+            let table: Arc<dyn NgramRows> = Arc::new(NgramTable::open(paths, config, &hash)?);
+            model.table = Some(table);
+        }
+        Ok((model, loaded))
+    }
+
+    /// The model's stored values kept, its arithmetic run under `numerics` (ADR 0006): what a
+    /// [`TracedGenerator`](crate::generate::TracedGenerator) captures under, and the KV cache's
+    /// dtype (BF16 under the performance contract, else F32). A probe of what a contract's
+    /// arithmetic costs on values another contract stored (`silicon_tp_qwen4`).
+    pub fn computing_under(mut self, numerics: burn_tt::Numerics) -> Self {
+        self.numerics = Some(numerics);
+        self
+    }
+
+    /// The host reference of [`Qwen4::pretrained_for_inference`]: the same values in F32, every
+    /// matrix the card would store in another format rounded as the card holds it
+    /// ([`crate::quant::Emulated`]), and the bank's experts rounded as the card stores them
+    /// ([`ExpertBank::rounded`]). What the card's model is checked against (the KV cache's BF16
+    /// rounding is the card's alone).
+    pub fn emulating(self, numerics: burn_tt::Numerics) -> Result<Self, LoadError> {
+        let mut model = crate::quant::apply(self, &storage_plan(numerics), &crate::quant::Emulated);
+        if let Some(format) = experts_format(numerics) {
+            let bank = model.bank.as_ref().expect("a bank");
+            model.bank = Some(Arc::new(bank.rounded(format)?));
+        }
+        Ok(model)
+    }
+
+    /// Qwen4-35B-A3B ([`QWEN4_35B_A3B`], `cargo xtask fetch-weights --model qwen4-35b-a3b`), its
+    /// first `layers` layers of forty.
+    pub fn qwen4_35b_a3b(
+        layers: usize,
+        precision: Precision,
+        device: &B::Device,
+    ) -> Result<(Self, Loaded), LoadError> {
+        Self::pretrained(
+            &QWEN4_35B_A3B.with_layers(layers),
+            QWEN4_35B_A3B_MODEL,
+            &QWEN4_35B_A3B_FILES,
+            precision,
+            device,
+        )
+    }
+
+    /// An empty state for `max_len` positions: keys and values in `dtype`, the DeltaNets'
+    /// convolution inputs in their taps' dtype, every recurrent and n-gram state in F32.
+    pub fn state(
+        &self,
+        max_len: usize,
+        dtype: DType,
+        device: &B::Device,
+    ) -> Result<State<B>, ContextTooLong> {
+        self.config.check_context(max_len)?;
+        let m = &self.config.mixer;
+        let layers = self
+            .layers
+            .iter()
+            .map(|layer| match &layer.linear_attn {
+                Some(_) => LayerState::Recurrent {
+                    conv: Tensor::zeros([1, m.conv_kernel - 1, m.conv_dim()], (device, DType::F32)),
+                    s: Tensor::zeros(
+                        [1, m.linear_v_heads, m.linear_k_dim, m.linear_v_dim],
+                        (device, DType::F32),
+                    ),
+                },
+                None => {
+                    let shape = [1, m.kv_heads, max_len, m.head_dim];
+                    LayerState::Attention {
+                        k: Tensor::zeros(shape, (device, dtype)),
+                        v: Tensor::zeros(shape, (device, dtype)),
+                    }
+                }
+            })
+            .collect();
+        let ple_conv = self
+            .layers
+            .iter()
+            .find_map(|l| l.ple.as_ref())
+            .map(|ple| ple.state(1, device));
+        Ok(State {
+            layers,
+            ple_conv,
+            ngram: NgramHash::new(&self.config, 0).context(),
+            len: 0,
+            max_len,
+        })
+    }
+
+    /// The n-gram rows of `tokens` after `state`'s, `[1, t, ple_dim]` in F32 (the BF16 lookups
+    /// widened exactly). The one host computation the model has (ADR 0007).
+    fn ngram_rows(&self, tokens: &[u32], state: &mut State<B>, device: &B::Device) -> Tensor<B, 3> {
+        let table = self
+            .table
+            .as_ref()
+            .expect("the n-gram table (Qwen4::pretrained)");
+        let hash = NgramHash::new(&self.config, 0);
+        let ids = hash.ids(&mut state.ngram, tokens);
+        let rows: Vec<f32> = table.lookup(&ids).into_iter().map(bf16).collect();
+        Tensor::from_data(
+            TensorData::new(rows, [1, tokens.len(), self.config.ple_dim]),
+            device,
+        )
+    }
+
+    /// The MoE's output `[1, t, hidden]` for `x` (`[1, t, hidden]`) at layer `index`.
+    ///
+    /// The router's logits are F32, as the reference's: on the card each a column of F32
+    /// products summed on the SFPU, not the Matrix Unit's product, whose TF32 operands move a
+    /// logit enough to swap the 8th expert for the 9th where their scores are that close (as
+    /// Inkling's router, `inkling::route`). The routed experts are the bank's on the host, the
+    /// dense matrices' routed form on the card.
+    fn moe(&self, index: usize, x: Tensor<B, 3>) -> Tensor<B, 3> {
+        let [n, t, h] = x.dims();
+        let cfg = &self.config;
+        let moe = &self.layers[index].mlp;
+        let flat = x.clone().reshape([n * t, h]).cast(DType::F32);
+        let weight = moe.gate.weight.val().cast(DType::F32); // [hidden, experts]
+        let logits = Tensor::cat(
+            (0..n * t)
+                .map(|i| (flat.clone().narrow(0, i, 1).reshape([h, 1]) * weight.clone()).sum_dim(0))
+                .collect(),
+            0,
+        );
+        let routing = softmax_routing(logits, cfg.top_k, true);
+        let routed = match (&self.bank, moe.dense.as_slice()) {
+            (Some(bank), _) => bank_experts(
+                flat,
+                &routing,
+                cfg.expert_ff,
+                &|e| bank.expert(index, e),
+                &swiglu,
+            ),
+            (None, [one]) => {
+                match routed_experts(self.layout(), one, flat.clone(), &routing, &swiglu) {
+                    Some(y) => y,
+                    None => dense_experts(self.layout(), &moe.dense, flat, &routing, &swiglu),
+                }
+            }
+            (None, []) => panic!("layer {index}'s experts: a bank (Qwen4::pretrained) or dense"),
+            (None, chunks) => dense_experts(self.layout(), chunks, flat, &routing, &swiglu),
+        };
+        let shared = moe.shared_expert.forward(x.clone()).cast(DType::F32);
+        let gate = sigmoid(project(x, &moe.shared_expert_gate).cast(DType::F32));
+        routed.reshape([n, t, h]) + gate * shared
+    }
+
+    /// The streams `[1, t, hc_count * hidden]` after every layer, for `tokens` following
+    /// `state`'s positions, which they are appended to.
+    pub fn streams(&self, tokens: &[u32], state: &mut State<B>) -> Tensor<B, 3> {
+        self.streams_each(tokens, state, &mut |_, _| {})
+    }
+
+    /// [`Self::streams`], showing `each` the streams before every layer, with the layer's index.
+    pub fn streams_each(
+        &self,
+        tokens: &[u32],
+        state: &mut State<B>,
+        each: &mut dyn FnMut(usize, &Tensor<B, 3>),
+    ) -> Tensor<B, 3> {
+        let cfg = &self.config;
+        let m = &cfg.mixer;
+        let t = tokens.len();
+        let start = state.len;
+        assert!(start + t <= state.max_len, "the state is full");
+        let device = self.embed_tokens.weight.val().device();
+        let ids: Vec<i32> = tokens.iter().map(|&x| x as i32).collect();
+        let ids = Tensor::<B, 2, Int>::from_data(TensorData::new(ids, [1, t]), &device);
+        let embedded = self.embed_tokens.forward(ids).cast(DType::F32);
+        let mut x = embedded.repeat_dim(2, cfg.hc_count);
+        let rope = Rope::new(start, t, m.rotary_dim, m.rope_theta, DType::F32, &device);
+        let rows =
+            (cfg.ple_layer < self.layers.len()).then(|| self.ngram_rows(tokens, state, &device));
+        for (i, layer) in self.layers.iter().enumerate() {
+            each(i, &x);
+            if let Some(ple) = &layer.ple {
+                let conv = state.ple_conv.as_mut().expect("an n-gram state");
+                x = x.clone() + ple.forward(x, rows.clone().expect("n-gram rows"), conv, None);
+            }
+            let (h, w) = layer.attn_hyper_connection.read(x.clone());
+            let y = match (&mut state.layers[i], &layer.linear_attn, &layer.self_attn) {
+                (LayerState::Recurrent { conv, s }, Some(net), None) => {
+                    net.forward(m, h, conv, s, None)
+                }
+                (LayerState::Attention { k, v }, None, Some(attn)) => {
+                    attn.forward(m, h, &rope, start, k, v)
+                }
+                _ => unreachable!("a layer's state is of its mixer's kind"),
+            };
+            x = write(x, y, w.expect("a block's read"));
+            let (h, w) = layer.mlp_hyper_connection.read(x.clone());
+            let y = self.moe(i, h);
+            x = write(x, y, w.expect("a block's read"));
+        }
+        state.len += t;
+        x
+    }
+
+    /// The head's input `[1, t, hidden]`: the mixer's read of the streams.
+    pub fn mixed(&self, streams: Tensor<B, 3>) -> Tensor<B, 3> {
+        self.hyper_connection_mixer.read(streams).0
+    }
+
+    /// The logits `[1, vocab]` after the last of `tokens`, which are appended to `state`.
+    pub fn forward(&self, tokens: &[u32], state: &mut State<B>) -> Tensor<B, 2> {
+        let t = tokens.len();
+        let h = self.config.mixer.hidden;
+        let x = self.mixed(self.streams(tokens, state));
+        let last = x.slice([0..1, t - 1..t, 0..h]).reshape([1, h]);
+        last.matmul(self.lm_head.weight.val().cast(DType::F32))
+    }
+
+    /// The logits `[t, vocab]` at every position of `tokens`, appended to `state`.
+    pub fn forward_all(&self, tokens: &[u32], state: &mut State<B>) -> Tensor<B, 2> {
+        let t = tokens.len();
+        let h = self.config.mixer.hidden;
+        let x = self.mixed(self.streams(tokens, state)).reshape([t, h]);
+        x.matmul(self.lm_head.weight.val().cast(DType::F32))
+    }
+
+    /// The mixer configuration, for gates that compare layer by layer.
+    pub fn mixer_config(&self) -> &Qwen35Config {
+        &self.config.mixer
+    }
+}
+
+impl<B: Backend> EagerDecoder<B> for Qwen4<B> {
+    fn generate(
+        &self,
+        prompt: &[i32],
+        steps: usize,
+        precision: Precision,
+        device: &B::Device,
+    ) -> Generation {
+        let mut state = self
+            .state(prompt.len() + steps, precision.dtype(), device)
+            .unwrap_or_else(|e| panic!("{e}"));
+        eager_tokens(prompt, steps, None, |ids| {
+            self.forward(&host_ids(ids), &mut state)
+        })
+    }
+
+    fn forced(
+        &self,
+        prompt: &[i32],
+        continuation: &[i32],
+        precision: Precision,
+        device: &B::Device,
+    ) -> Generation {
+        let mut state = self
+            .state(
+                prompt.len() + continuation.len() + 1,
+                precision.dtype(),
+                device,
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+        eager_tokens(prompt, 0, Some(continuation), |ids| {
+            self.forward(&host_ids(ids), &mut state)
+        })
+    }
+}
+
+fn host_ids(ids: &[i32]) -> Vec<u32> {
+    ids.iter()
+        .map(|&v| u32::try_from(v).expect("a token id"))
+        .collect()
+}
+
+/// Qwen4's state for fixed-shape steps ([`FixedShapeDecoder`]): Qwen3.5's [`HybridCache`] of its
+/// mixers (the attention layers' keys and values, each DeltaNet's convolution inputs and
+/// recurrent state, the rotary table), and the n-gram layer's dilated convolution inputs,
+/// `[1, 1, past, streams * hidden]` in F32. As a DeltaNet's, they cannot be overwritten later:
+/// a padded chunk carries the ones that end at its prompt's last token, and a chunk from
+/// position 0 starts from zeros.
+#[derive(Clone, Debug)]
+pub struct Qwen4Cache<B: Backend> {
+    hybrid: HybridCache<B>,
+    ple: Option<Tensor<B, 4>>,
+}
+
+impl<B: Backend> FixedShapeCache<B> for Qwen4Cache<B> {
+    fn max_len(&self) -> usize {
+        self.hybrid.max_len()
+    }
+
+    /// The hybrid cache's state, then the n-gram layer's convolution inputs.
+    fn state(&self) -> Vec<Tensor<B, 4>> {
+        let mut state = self.hybrid.state();
+        state.extend(self.ple.iter().cloned());
+        state
+    }
+
+    fn set_state(&mut self, mut state: Vec<Tensor<B, 4>>) {
+        if let Some(ple) = &mut self.ple {
+            let new = state.pop().expect("the n-gram layer's state");
+            assert_eq!(new.dims(), ple.dims(), "the n-gram state's shape");
+            *ple = new;
+        }
+        self.hybrid.set_state(state);
+    }
+}
+
+impl<B: Backend> Qwen4<B> {
+    /// An empty [`Qwen4Cache`] for `max_len` positions: keys and values in `kv`, the rotary table
+    /// and the DeltaNets' convolution inputs in F32 (the stream's), every other state F32.
+    pub fn fixed_cache(&self, max_len: usize, kv: DType, device: &B::Device) -> Qwen4Cache<B> {
+        let m = &self.config.mixer;
+        let convs = self
+            .layers
+            .iter()
+            .filter(|l| l.linear_attn.is_some())
+            .map(|_| DType::F32);
+        // Kept whole on each card of a tensor-parallel device: the attention runs replicated
+        // there (only the routed experts are dealt, by expert), as Inkling's.
+        let hybrid = HybridCache::new(m, convs, max_len, DType::F32, (kv, true), device);
+        let ple = self.layers.iter().find_map(|l| l.ple.as_ref()).map(|ple| {
+            assert!(max_len >= ple.past(), "a cache of {max_len} positions");
+            ple.state(1, device).unsqueeze_dim::<4>(1)
+        });
+        Qwen4Cache { hybrid, ple }
+    }
+
+    /// One fixed-shape pass over `cache`: `tokens` (`[1, t]`) at `at` with their host rows `rows`
+    /// (`[1, t, ple_dim]`), attending to the cache's first `len` positions. The logits `[1, vocab]`
+    /// of the step's token or the chunk's row `last`, and the new state. Each row's arithmetic is
+    /// [`Self::streams`]'.
+    fn fixed(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        rows: Option<Tensor<B, 3>>,
+        at: At<B>,
+        len: usize,
+        cache: &Qwen4Cache<B>,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        let cfg = &self.config;
+        let m = &cfg.mixer;
+        let [n, t] = tokens.dims();
+        let max_len = cache.max_len();
+        assert!(
+            n == 1 && t <= len && len <= max_len,
+            "{t} tokens attending to {len} of {max_len} positions"
+        );
+        let embedded = self.embed_tokens.forward(tokens).cast(DType::F32);
+        let mut x = embedded.repeat_dim(2, cfg.hc_count);
+        let (at_all, recurrent) = cache.hybrid.fixed_at(m, &at, t, len);
+
+        // The n-gram layer's state: zeros for a chunk from position 0; a padded chunk's ends at
+        // its prompt's last token.
+        let (mut ple_state, ending) = match &cache.ple {
+            None => (None, None),
+            Some(state) => {
+                let [_, _, past, width] = state.dims();
+                let mut state = state.clone().reshape([1, past, width]);
+                let ending = match &at {
+                    At::Step(_) => None,
+                    At::Chunk { start, last, mask } => {
+                        let fresh = start.clone().equal_elem(0).reshape([1, 1, 1]);
+                        state = state.mask_fill(fresh.expand([1, past, width]), 0.0);
+                        mask.then(|| {
+                            cache.hybrid.positions().clone().narrow(0, 0, past)
+                                + last.clone().add_scalar(1).expand([past])
+                        })
+                    }
+                };
+                (Some(state), ending)
+            }
+        };
+
+        let kv = cache.hybrid.kv().map_or_else(Vec::new, |kv| kv.state());
+        let (mut kv_new, mut rec_new) = (Vec::with_capacity(kv.len()), Vec::new());
+        let (mut kv_at, mut rec_at) = (0, 0);
+        for (i, layer) in self.layers.iter().enumerate() {
+            if let Some(ple) = &layer.ple {
+                let state = ple_state.as_mut().expect("an n-gram state");
+                let rows = rows.clone().expect("the host's n-gram rows");
+                x = x.clone() + ple.forward(x, rows, state, ending.clone());
+            }
+            let (h, w) = layer.attn_hyper_connection.read(x.clone());
+            let y = match (&layer.linear_attn, &layer.self_attn) {
+                (Some(net), None) => {
+                    rec_at += 2;
+                    let (a, b) = (recurrent[rec_at - 2].clone(), recurrent[rec_at - 1].clone());
+                    let [_, _, past, c] = a.dims();
+                    let mut conv = a.reshape([1, past, c]);
+                    let mut s = b;
+                    let y = net.forward(m, h, &mut conv, &mut s, at_all.padding.as_ref());
+                    rec_new.extend([conv.reshape([1, 1, past, c]), s]);
+                    y
+                }
+                (None, Some(attn)) => {
+                    kv_at += 2;
+                    let (a, b) = (kv[kv_at - 2].clone(), kv[kv_at - 1].clone());
+                    let (write, mask) = at_all
+                        .attend
+                        .as_ref()
+                        .expect("a write for an attention layer");
+                    let (y, k, v) = attn.forward_fixed(m, h, &at_all.rope, a, b, write, mask);
+                    kv_new.extend([k, v]);
+                    y
+                }
+                _ => unreachable!("a layer has one mixer"),
+            };
+            x = write(x, y, w.expect("a block's read"));
+            let (h, w) = layer.mlp_hyper_connection.read(x.clone());
+            let y = self.moe(i, h);
+            x = write(x, y, w.expect("a block's read"));
+        }
+        let hidden = m.hidden;
+        let mixed = self.mixed(x);
+        let row = match at {
+            At::Step(_) => mixed.reshape([1, hidden]),
+            At::Chunk { last, .. } => mixed
+                .reshape([t, hidden])
+                .select(0, last)
+                .reshape([1, hidden]),
+        };
+        let logits = row.matmul(self.lm_head.weight.val().cast(DType::F32));
+        kv_new.extend(rec_new);
+        if let Some(state) = ple_state {
+            let [_, past, width] = state.dims();
+            kv_new.push(state.reshape([1, 1, past, width]));
+        }
+        (logits, kv_new)
+    }
+}
+
+impl<B: Backend> FixedShapeDecoder<B> for Qwen4<B> {
+    type Cache = Qwen4Cache<B>;
+
+    fn numerics(&self) -> Option<burn_tt::Numerics> {
+        self.numerics
+    }
+
+    /// The keys and values BF16 under the performance contract, else F32.
+    fn new_cache(&self, max_len: usize, device: &B::Device) -> Qwen4Cache<B> {
+        self.config
+            .check_context(max_len)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let kv = match self.numerics {
+            Some(burn_tt::Numerics::Performance) => DType::BF16,
+            _ => DType::F32,
+        };
+        self.fixed_cache(max_len, kv, device)
+    }
+
+    fn chunk(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        start: Tensor<B, 1, Int>,
+        last: Tensor<B, 1, Int>,
+        len: usize,
+        cache: &Qwen4Cache<B>,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        self.chunk_with(tokens, start, last, None, len, cache)
+    }
+
+    fn step(
+        &self,
+        token: Tensor<B, 2, Int>,
+        position: Tensor<B, 1, Int>,
+        len: usize,
+        cache: &Qwen4Cache<B>,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        self.step_with(token, position, None, len, cache)
+    }
+
+    /// The n-gram rows, `ple_dim` a token, where the model has its n-gram layer.
+    fn host_rows(&self) -> usize {
+        match self.config.ple_layer < self.layers.len() {
+            true => self.config.ple_dim,
+            false => 0,
+        }
+    }
+
+    fn host_input(&self, history: &[i32], tokens: &[i32]) -> Vec<f32> {
+        let table = self.table.as_ref().expect("the n-gram table");
+        let hash = NgramHash::new(&self.config, 0);
+        let mut context = hash.context_after(&host_ids(history));
+        let ids = hash.ids(&mut context, &host_ids(tokens));
+        table.lookup(&ids).into_iter().map(bf16).collect()
+    }
+
+    fn chunk_with(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        start: Tensor<B, 1, Int>,
+        last: Tensor<B, 1, Int>,
+        rows: Option<Tensor<B, 3>>,
+        len: usize,
+        cache: &Qwen4Cache<B>,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        let at = At::Chunk {
+            start,
+            last,
+            mask: true,
+        };
+        self.fixed(tokens, rows, at, len, cache)
+    }
+
+    fn step_with(
+        &self,
+        token: Tensor<B, 2, Int>,
+        position: Tensor<B, 1, Int>,
+        rows: Option<Tensor<B, 3>>,
+        len: usize,
+        cache: &Qwen4Cache<B>,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        self.fixed(token, rows, At::Step(position), len, cache)
+    }
+}
+
+impl<B: burn_tt::storage::StorageBackend> Qwen4<B> {
+    /// Every layer's experts made dense matrices on the module from the bank (`[hidden, experts
+    /// ff]` for `gate` and `up`, `[experts ff, hidden]` for `down`), stored in `format` (F32, or a
+    /// block floating-point format the card's products read where it lies): what the card
+    /// computes the MoE with. With `halves`, each half of the experts closed by a zero block, and
+    /// on a tensor-parallel device each matrix dealt by expert as soon as it is on the card
+    /// (`burn_tt::tp::place_experts`, before its stored format lays it out). A layer's three F32
+    /// matrices pass through the host one at a time.
+    pub fn with_dense_experts(mut self, format: Format, halves: bool) -> Self {
+        let bank = self.bank.take().expect("a bank to read the experts from");
+        let device = self.device();
+        self.halves = halves;
+        let layout = self.layout();
+        let hidden = self.config.mixer.hidden;
+        for (i, l) in self.layers.iter_mut().enumerate() {
+            l.mlp.dense = vec![dense_layer(&bank, i, layout, hidden, format, &device)];
+        }
+        self
+    }
+
+    /// The pretrained checkpoint on `device` as inference runs it under the numeric contract
+    /// `numerics` (ADR 0006), its first `config.mixer.layers` layers:
+    ///
+    /// - the routed experts dense matrices ([`Self::with_dense_experts`]): F32 under the reference
+    ///   contract, BFP8 under the performance contract; with `halves`, in two halves, dealt by
+    ///   expert over a tensor-parallel device's two cards;
+    /// - every other matrix as [`storage_plan`] says, and the KV cache BF16 under the performance
+    ///   contract.
+    ///
+    /// The experts are stored before anything else is on the card (each layer's F32 matrices go
+    /// up to be stored one at a time, and the next fits the hole one leaves: Inkling's lesson,
+    /// `inkling::Inkling::pretrained_for_inference`). The other matrices are loaded as the file's
+    /// BF16 values and stored one at a time after `prepare` fuses them.
+    pub fn pretrained_for_inference(
+        config: &Qwen4Config,
+        weights: &str,
+        files: &[&str],
+        numerics: burn_tt::Numerics,
+        halves: bool,
+        device: &B::Device,
+    ) -> Result<(Self, Loaded), LoadError> {
+        let paths: Vec<PathBuf> = weights_files(weights, files);
+        let bank = ExpertBank::open(&paths, config)?;
+        let layout = ExpertLayout {
+            experts: config.experts,
+            ff: config.expert_ff,
+            halves,
+        };
+        let format = experts_format(numerics).unwrap_or(Format::F32);
+        let dense: Vec<DenseExperts<B>> = (0..config.mixer.layers)
+            .map(|i| dense_layer(&bank, i, layout, config.mixer.hidden, format, device))
+            .collect();
+        drop(bank);
+        let (model, loaded) = Self::load(config, &paths, false, device)?;
+        let mut model = crate::quant::apply(model, &storage_plan(numerics), &crate::quant::Native);
+        for (l, d) in model.layers.iter_mut().zip(dense) {
+            l.mlp.dense = vec![d];
+        }
+        model.halves = halves;
+        model.numerics = Some(numerics);
+        Ok((model, loaded))
+    }
+
+    /// [`Self::pretrained_for_inference`] of Qwen4-35B-A3B's first `layers` layers.
+    pub fn qwen4_35b_a3b_for_inference(
+        layers: usize,
+        numerics: burn_tt::Numerics,
+        halves: bool,
+        device: &B::Device,
+    ) -> Result<(Self, Loaded), LoadError> {
+        Self::pretrained_for_inference(
+            &QWEN4_35B_A3B.with_layers(layers),
+            QWEN4_35B_A3B_MODEL,
+            &QWEN4_35B_A3B_FILES,
+            numerics,
+            halves,
+            device,
+        )
+    }
+}
+
+/// Layer `layer`'s experts from `bank` as one [`DenseExperts`] on `device` in `layout`, stored in
+/// `format`: each matrix passes through the card as F32 once, one at a time. With the halves'
+/// layout each is dealt by expert as soon as it is on the card (on two cards a layer's matrices
+/// whole on both would not fit beside the others'; on one card nothing), before its stored format
+/// lays it out for the products: each card's half is then stored on its own.
+fn dense_layer<B: burn_tt::storage::StorageBackend>(
+    bank: &ExpertBank,
+    layer: usize,
+    layout: ExpertLayout,
+    hidden: usize,
+    format: Format,
+    device: &B::Device,
+) -> DenseExperts<B> {
+    use burn_tt::storage::TensorStorageExt;
+    let (h, ff, e) = (hidden, layout.ff, layout.experts);
+    let blocks = layout.blocks();
+    let [gate, up, down] = bank.dense(layer);
+    let store = |v: Vec<f32>, r: usize, c: usize, dim: usize| {
+        let t = Tensor::<B, 2>::from_data(TensorData::new(v, [r, c]), device);
+        if layout.halves {
+            burn_tt::tp::place_experts(&t, dim, e)
+                .unwrap_or_else(|err| panic!("layer {layer}'s experts dealt by expert: {err}"));
+        }
+        match format {
+            Format::F32 => t,
+            _ => t.with_storage(format.storage()),
+        }
+    };
+    DenseExperts::new(
+        store(layout.lay_out(gate, h, e * ff, 1), h, blocks * ff, 1),
+        store(layout.lay_out(up, h, e * ff, 1), h, blocks * ff, 1),
+        store(layout.lay_out(down, e * ff, h, 0), blocks * ff, h, 0),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::QWEN4_TOY;
+    use super::*;
+    use burn_flex::{Flex, FlexDevice};
+
+    fn logits(model: &Qwen4<Flex>, state: &mut State<Flex>, ids: &[u32]) -> Vec<f32> {
+        model
+            .forward(ids, state)
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap()
+    }
+
+    fn largest_difference(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max)
+    }
+
+    /// The state a prompt leaves is what feeding its tokens one at a time leaves: every DeltaNet's
+    /// convolution inputs and recurrence, the attention's keys and values, the n-gram layer's
+    /// dilated convolution inputs and the hash's last tokens. The last token's logits agree to a
+    /// few rounding errors (the same F32 operations, sums over other shapes); a state carried
+    /// wrongly (a tap a token off, an n-gram context lost) moves them by tenths.
+    #[test]
+    fn a_prompt_at_once_leaves_the_state_its_tokens_one_at_a_time_do() {
+        let model = Qwen4::<Flex>::random(&QWEN4_TOY, &FlexDevice);
+        // Longer than the n-gram convolution's reach (three taps of dilation 3 behind a token).
+        let prompt = [3, 17, 42, 5, 9, 60, 1, 33, 70, 12, 4];
+
+        let mut whole = model.state(prompt.len(), DType::F32, &FlexDevice).unwrap();
+        let at_once = logits(&model, &mut whole, &prompt);
+        let mut stepped = model.state(prompt.len(), DType::F32, &FlexDevice).unwrap();
+        let mut one_at_a_time = Vec::new();
+        for &token in &prompt {
+            one_at_a_time = logits(&model, &mut stepped, &[token]);
+        }
+        let worst = largest_difference(&at_once, &one_at_a_time);
+        eprintln!("largest logit difference: {worst:e}");
+        assert!(worst < 1e-4, "{worst}");
+
+        // The controls: a token changed far back, behind every convolution, still moves the
+        // prediction (through the recurrence and the keys), and so does one only the n-gram
+        // hash of the last token reads.
+        for at in [0, prompt.len() - 2] {
+            let mut changed = prompt;
+            changed[at] = 44;
+            let mut other = model.state(prompt.len(), DType::F32, &FlexDevice).unwrap();
+            let moved = largest_difference(&logits(&model, &mut other, &changed), &at_once);
+            assert!(moved > 1e-3, "token {at}: {moved}");
+        }
+    }
+
+    /// The fixed-shape schedule (chunks of 4 and 8 attending to the whole cache, then one token a
+    /// step) computes what the eager model does, for prompts that pad a chunk (5: one chunk of 8
+    /// holding 3 padding rows), fill one (8), and span two (13: 8, then 5 in a chunk of 8). The
+    /// carried n-gram history and the dilated convolution's inputs cross a chunk's end, and the
+    /// padding rows must leave every recurrent state as the prompt's last token did. Same
+    /// arithmetic over other shapes: within a few rounding errors (as above); a state carried
+    /// wrongly moves logits by tenths.
+    #[test]
+    fn the_fixed_schedule_computes_what_the_eager_model_does() {
+        use crate::generate::{generate_fixed, Shapes};
+        let model = Qwen4::<Flex>::random(&QWEN4_TOY, &FlexDevice);
+        let shapes = Shapes::new(32, &[4, 8]).with_prefixes(&[]);
+        let vocab = QWEN4_TOY.mixer.vocab;
+        for len in [5usize, 8, 13] {
+            let prompt: Vec<i32> = (0..len)
+                .map(|i| ((7 + 31 * i * i + 13 * i) % vocab) as i32)
+                .collect();
+            let eager = model.generate(&prompt, 4, Precision::F32, &FlexDevice);
+            let fixed = generate_fixed(&model, &prompt, 4, &shapes, &FlexDevice).unwrap();
+            assert_eq!(fixed.tokens, eager.tokens, "prompt {len}: tokens");
+            for (i, (a, b)) in fixed.logits.iter().zip(&eager.logits).enumerate() {
+                let worst = largest_difference(a, b);
+                assert!(worst < 1e-4, "prompt {len}, prediction {i}: {worst}");
+            }
+        }
+    }
+
+    /// The card's form of the experts on the host: the dense matrices' every expert, weighted
+    /// zero where a token is not routed, against the bank's expert by expert, on the toy's
+    /// experts. They are the same sums, apart from where their roundings fall.
+    #[test]
+    fn the_dense_experts_are_the_banks() {
+        let model = Qwen4::<Flex>::random(&QWEN4_TOY, &FlexDevice);
+        let cfg = QWEN4_TOY;
+        let (h, ff, e) = (cfg.mixer.hidden, cfg.expert_ff, cfg.experts);
+        let x = Tensor::<Flex, 2>::random([3, h], Distribution::Normal(0.0, 1.0), &FlexDevice);
+        let moe = &model.layers[0].mlp;
+        let logits = x.clone().matmul(moe.gate.weight.val());
+        let routing = softmax_routing(logits, cfg.top_k, true);
+        let dense = dense_experts(model.layout(), &moe.dense, x.clone(), &routing, &swiglu);
+        let values = |t: &Param<Tensor<Flex, 2>>| t.val().into_data().to_vec::<f32>().unwrap();
+        let [g, u, d] = moe.dense[0].matrices().map(values);
+        let fetch = |j: usize| {
+            let cols = |m: &[f32]| -> Vec<f32> {
+                (0..h)
+                    .flat_map(|r| m[r * e * ff + j * ff..][..ff].to_vec())
+                    .collect()
+            };
+            Arc::new(crate::moe::ExpertWeights {
+                gate: cols(&g),
+                up: cols(&u),
+                down: d[j * ff * h..][..ff * h].to_vec(),
+            })
+        };
+        let bank = bank_experts(x, &routing, ff, &fetch, &swiglu);
+        let worst = largest_difference(
+            &dense.into_data().to_vec::<f32>().unwrap(),
+            &bank.into_data().to_vec::<f32>().unwrap(),
+        );
+        assert!(worst < 1e-5, "{worst}");
+    }
+
+    /// A state is refused past the dense range by name, with both numbers; at it, accepted.
+    #[test]
+    fn a_context_past_the_dense_range_is_refused() {
+        let cfg = QWEN4_35B_A3B;
+        assert_eq!(cfg.check_context(2051), Ok(()));
+        let e = cfg.check_context(2052).unwrap_err();
+        assert_eq!(
+            e,
+            ContextTooLong {
+                asked: 2052,
+                limit: 2051
+            }
+        );
+        assert!(e.to_string().contains("QSA"), "{e}");
+    }
+}

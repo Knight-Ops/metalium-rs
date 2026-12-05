@@ -17,8 +17,9 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use burn::module::Module;
+use burn::module::{Module, ModuleMapper, Param};
 use burn::tensor::backend::Backend;
+use burn::tensor::{Tensor, TensorData};
 use burn_store::{ModuleSnapshot, PyTorchToBurnAdapter, SafetensorsStore};
 
 /// Where `cargo xtask fetch-weights --model <model>` puts a model's weights.
@@ -181,6 +182,165 @@ pub fn load_safetensors_shards<B: Backend, M: Module<B>>(
         })
     } else {
         Err(LoadError::Mismatch(problems))
+    }
+}
+
+/// [`load_safetensors_shards`] for a checkpoint `burn-store` cannot open: one whose files also hold
+/// tensors of a dtype it has no type for (F8_E4M3 experts beside BF16 matrices), which it refuses
+/// while reading the header, before any filter. The shards are memory-mapped, and each float
+/// parameter of `model` is read from the file tensor `name` gives for its module path (the fields
+/// joined with `.`, a `Vec`'s index as a field), in the file's dtype (BF16 or F32). A `Linear`'s
+/// `weight` is transposed from PyTorch's `[out, in]`.
+///
+/// Strict in the same way: a parameter no file has, a shape that differs, an unreadable dtype, or a
+/// file tensor nothing read that `ignore` (given the file's names) does not expect is an error.
+pub fn load_mapped_shards<B: Backend, M: Module<B>>(
+    model: M,
+    paths: &[PathBuf],
+    name: &dyn Fn(&str) -> String,
+    ignore: &dyn Fn(&str) -> bool,
+) -> Result<(M, Loaded), LoadError> {
+    if let Some(absent) = paths.iter().find(|p| !p.exists()) {
+        return Err(LoadError::NotFetched(absent.clone()));
+    }
+    let maps = paths
+        .iter()
+        .map(|path| {
+            let f = std::fs::File::open(path).map_err(|e| LoadError::Store(e.to_string()))?;
+            // SAFETY: the pinned checkpoint is read-only and verified; nothing writes it while mapped.
+            unsafe { memmap2::Mmap::map(&f) }.map_err(|e| LoadError::Store(e.to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let shards = maps
+        .iter()
+        .zip(paths)
+        .map(|(map, path)| {
+            safetensors::SafeTensors::deserialize(map)
+                .map_err(|e| LoadError::Store(format!("{}: {e}", path.display())))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut mapper = FromShards {
+        shards: &shards,
+        name,
+        path: Vec::new(),
+        containers: Vec::new(),
+        consumed: std::collections::HashSet::new(),
+        problems: Vec::new(),
+    };
+    let model = model.map(&mut mapper);
+    let mut problems = mapper.problems;
+    let mut ignored = Vec::new();
+    for shard in &shards {
+        for file_name in shard.names() {
+            if mapper.consumed.contains(file_name) {
+                continue;
+            }
+            if ignore(file_name) {
+                ignored.push(file_name.to_string());
+            } else {
+                problems.push(format!(
+                    "'{file_name}' is in the file and the model has no such parameter"
+                ));
+            }
+        }
+    }
+    if problems.is_empty() {
+        Ok((
+            model,
+            Loaded {
+                applied: mapper.consumed.len(),
+                ignored,
+            },
+        ))
+    } else {
+        Err(LoadError::Mismatch(problems))
+    }
+}
+
+/// [`load_mapped_shards`]'s reader: fills each float parameter from the shard that has its name.
+struct FromShards<'a> {
+    shards: &'a [safetensors::SafeTensors<'a>],
+    name: &'a dyn Fn(&str) -> String,
+    path: Vec<String>,
+    containers: Vec<String>,
+    consumed: std::collections::HashSet<String>,
+    problems: Vec<String>,
+}
+
+impl<B: Backend> ModuleMapper<B> for FromShards<'_> {
+    fn enter_module(&mut self, name: &str, container: &str) {
+        self.path.push(name.to_string());
+        self.containers.push(container.to_string());
+    }
+
+    fn exit_module(&mut self, _name: &str, _container: &str) {
+        self.path.pop();
+        self.containers.pop();
+    }
+
+    fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
+        let joined = self.path.join(".");
+        let file_name = (self.name)(&joined);
+        // The container a field is entered with is the struct that holds it.
+        let transposed = self.path.last().is_some_and(|f| f == "weight")
+            && self
+                .containers
+                .last()
+                .is_some_and(|c| c.ends_with("Linear"));
+        let Some(view) = self.shards.iter().find_map(|s| s.tensor(&file_name).ok()) else {
+            self.problems
+                .push(format!("'{joined}' ('{file_name}') is not in the file"));
+            return param;
+        };
+        let want = param.lazy_shape().to_vec();
+        let device = param.lazy_device();
+        let mut shape = view.shape().to_vec();
+        let width = match view.dtype() {
+            safetensors::Dtype::BF16 => 2,
+            safetensors::Dtype::F32 => 4,
+            other => {
+                self.problems
+                    .push(format!("'{file_name}' is {other:?}, not BF16 or F32"));
+                return param;
+            }
+        };
+        let mut bytes = view.data().to_vec();
+        if transposed && shape.len() == 2 {
+            let (r, c) = (shape[0], shape[1]);
+            let mut t = vec![0u8; bytes.len()];
+            for i in 0..r {
+                for j in 0..c {
+                    t[(j * r + i) * width..][..width]
+                        .copy_from_slice(&bytes[(i * c + j) * width..][..width]);
+                }
+            }
+            bytes = t;
+            shape = vec![c, r];
+        }
+        if shape != want {
+            self.problems
+                .push(format!("'{file_name}' is {shape:?}, the module's {want:?}"));
+            return param;
+        }
+        let data = if width == 2 {
+            let v: Vec<burn::tensor::bf16> = bytes
+                .chunks(2)
+                .map(|b| burn::tensor::bf16::from_bits(u16::from_le_bytes([b[0], b[1]])))
+                .collect();
+            TensorData::new(v, want)
+        } else {
+            let v: Vec<f32> = bytes
+                .chunks(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            TensorData::new(v, want)
+        };
+        if !self.consumed.insert(file_name.clone()) {
+            self.problems
+                .push(format!("'{file_name}' is read by two parameters"));
+        }
+        let dtype = data.dtype;
+        Param::from_tensor(Tensor::from_data(data, (&device, dtype)))
     }
 }
 
@@ -420,5 +580,106 @@ mod tests {
         // The control for `bits`: a known tensor reads back as the bits it was built from.
         let t = Tensor::<Flex, 1>::from_data(TensorData::new(vec![1.0f32, -0.0], [2]), &FlexDevice);
         assert_eq!(bits(t), vec![1.0f32.to_bits(), (-0.0f32).to_bits()]);
+    }
+
+    #[derive(Module, Debug)]
+    struct Mapped<B: Backend> {
+        fc: Linear<B>,
+        scale: Param<Tensor<B, 1>>,
+    }
+
+    fn mapped() -> Mapped<Flex> {
+        Mapped {
+            fc: LinearConfig::new(3, 2).with_bias(false).init(&FlexDevice),
+            scale: Param::from_tensor(Tensor::zeros([2], &FlexDevice)),
+        }
+    }
+
+    /// A file of `(name, dtype, shape, bytes)` tensors.
+    fn write_raw(path: &Path, tensors: &[(&str, safetensors::Dtype, Vec<usize>, Vec<u8>)]) {
+        let views: Vec<(String, safetensors::tensor::TensorView)> = tensors
+            .iter()
+            .map(|(n, d, s, b)| {
+                let view = safetensors::tensor::TensorView::new(*d, s.clone(), b).unwrap();
+                (n.to_string(), view)
+            })
+            .collect();
+        std::fs::write(path, safetensors::serialize(views, None).unwrap()).unwrap();
+    }
+
+    fn bf16_bytes(v: &[f32]) -> Vec<u8> {
+        v.iter()
+            .flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes())
+            .collect()
+    }
+
+    fn f32_bytes(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    /// The memory-mapped loader reads a checkpoint that also holds FP8 tensors, which
+    /// `burn-store` refuses outright, and it is exactly as strict: values in the file's dtype, a
+    /// `Linear` transposed, and the FP8 tensor accepted only because `ignore` expects it. Without
+    /// that, and with a tensor missing or misshapen, it is refused by name.
+    #[test]
+    fn the_mapped_loader_reads_beside_fp8_tensors_and_refuses_what_it_cannot_place() {
+        use safetensors::Dtype::{BF16, F32, F8_E4M3};
+        let path = scratch("mapped");
+        // PyTorch's `[out, in]`: rows [1, 2, 3] and [4, 5, 6].
+        let weight = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let good = |extra: bool| {
+            let mut t = vec![
+                ("net.fc.weight", BF16, vec![2, 3], bf16_bytes(&weight)),
+                ("net.scale", F32, vec![2], f32_bytes(&[0.5, -0.25])),
+            ];
+            if extra {
+                t.push(("experts.0", F8_E4M3, vec![4], vec![0x38, 0x40, 0xb8, 0]));
+            }
+            t
+        };
+        let name = |p: &str| format!("net.{p}");
+        let experts = |n: &str| n.starts_with("experts.");
+        let load = |ignore: &dyn Fn(&str) -> bool| {
+            load_mapped_shards(mapped(), std::slice::from_ref(&path), &name, ignore)
+        };
+
+        write_raw(&path, &good(true));
+        let (model, loaded) = load(&experts).unwrap();
+        assert_eq!(loaded.applied, 2);
+        assert_eq!(loaded.ignored, vec!["experts.0".to_string()]);
+        let w = model.fc.weight.val();
+        assert_eq!(w.dtype(), burn::tensor::DType::BF16, "the file's dtype");
+        let w: Vec<f32> = w.into_data().convert::<f32>().to_vec().unwrap();
+        assert_eq!(w, vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0], "[in, out]");
+        assert_eq!(
+            bits(model.scale.val()),
+            bits(Tensor::<Flex, 1>::from_data(
+                TensorData::new(vec![0.5f32, -0.25], [2]),
+                &FlexDevice
+            ))
+        );
+
+        let refused = |e: LoadError, what: &str| match e {
+            LoadError::Mismatch(m) => assert!(m.iter().any(|l| l.contains(what)), "{m:?}"),
+            other => panic!("{other}"),
+        };
+        refused(load(NONE).unwrap_err(), "'experts.0' is in the file");
+        write_raw(&path, &good(false)[..1]);
+        refused(
+            load(NONE).unwrap_err(),
+            "'scale' ('net.scale') is not in the file",
+        );
+        let mut wrong = good(false);
+        wrong[0].2 = vec![3, 2];
+        write_raw(&path, &wrong);
+        refused(
+            load(NONE).unwrap_err(),
+            "'net.fc.weight' is [2, 3], the module's [3, 2]",
+        );
+        let mut fp8 = good(false);
+        fp8[1] = ("net.scale", F8_E4M3, vec![2], vec![0x38, 0x40]);
+        write_raw(&path, &fp8);
+        refused(load(NONE).unwrap_err(), "'net.scale' is F8_E4M3");
+        std::fs::remove_file(&path).ok();
     }
 }

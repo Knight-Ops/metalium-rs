@@ -2078,3 +2078,29 @@ Z0 (d) of `docs/proposals/zero-copy.md`, gate `step297_eth_push` (runs `17959719
   ring holds 512 entries, so the host's second chunk waited for the gated first list to finish, which waited for the
   gate the host opens after enqueueing. **A list held at a gate, with whatever is queued behind it, must fit the
   mover's 512-entry ring** (`tt_isa::dm::LIST_MAX`); the bench asserts it now.
+
+## Qwen4-35B-A3B on two cards: GDDR, the cache's placement and the distance from burn-flex (2026-12-05, cards 0 and 1)
+
+`silicon_tp_qwen4` ([plan](../plans/qwen4-35b-a3b.md) phase 5):
+- **The setup.** All 40 layers on `Topology::TensorParallel { cards: [0, 1] }`, the routed experts BFP8 and dealt by expert id (`[E0..127, Z]` / `[E128..255, Z]`, `burn_tt::tp::place_experts` as each layer's F32 matrices reach the card), everything else replicated, performance contract, traced, Shapes `(64, [8, 16])`.
+- **GDDR.** `gddr_free_bytes` reads 13.25 GB free after loading (1.66 GB on the fullest channel) and 7.55 GB after tracing (0.84 GB). The plan's budget (~21.5 GB of weights and state a card) holds, with room for longer captures.
+- **Load and build.** Loading takes 394-406 s, because each layer's three F32 expert matrices (1.6 GB) are dequantised from FP8 on the host and pass through the card once. Building the traces takes 458-461 s.
+
+**A KV cache placed by heads is refused at a prompt chunk's attention.**
+- **What failed.** `FixedCache::zeros_in` places a cache by heads on a tensor-parallel device. Qwen4's gated attention (16 query heads over 2 KV heads, folded into a chunk's rows) then holds the context as each card's rows (`Rows`). A later `repack` of that context was refused by name: "buffer … holds each card's rows of attention by head …, not by repack" (`1796430918`, first attempt). A refusal, not a hang.
+- **The fix.** Qwen4 keeps its cache whole on each card (`FixedCache::zeros_whole_in`, `HybridCache::new`'s `whole`) and runs attention replicated, as Inkling does. The cache is 20 KB a token. Four layers on two cards then equal four layers on card 0, bit for bit (`1796430918`'s retry).
+- **Not yet known.** Splitting Qwen4's attention by heads needs the context's copy out of rows a card to be a block copy, not a repack.
+
+**The card is ~0.993 PCC from burn-flex's emulation at 40 layers, under either contract.**
+- **The measurement.** Teacher-forced over the prompt set, mean logit PCC against burn-flex's model holding the same stored values (`Qwen4::emulating`) is:
+  - 0.993082 under the performance contract (`1796434790`);
+  - 0.992340 with the same stored values and the reference contract's arithmetic (`1796436451`).
+
+  Both runs have the same low positions, to four digits: 0.9838 / 0.9839 and 0.9710 / 0.9709. Each run is bit-reproducible.
+- **The per-layer meter** (`step305_qwen4::probe_streams_by_layer_against_the_emulation`, card 0, eager, 24 layers, `1796438444`):
+  - Layer 0 moves the four streams by ~9.5e-4 relative. The n-gram layer (1) and the first attention layer (3) add ~4e-5 each.
+  - The distance then grows in held steps at layers 5, 17-19 and 21-23, reaching 3.5e-2 by layer 24, where the logits' PCC is 0.99963.
+
+  This is the shape of routing near-ties flipping (top 8 of 256 experts, 320 choices a token), not of a wrong layer. With BFP8 weights the two contracts' products apparently agree, so the same ties flip either way.
+- **Exact F32 products cannot be measured at this scale.** `TT_EXACT_MATMUL=1` timed out at 3000 s even with 6 layers on every tile (`1796438824`, `1796441854`), so the exact products' share is unmeasured.
+- **What it means for gates.** A model with many routed choices needs its PCC floor derived from its own reference-arithmetic run (ADR 0006), not carried over from another model: Inkling reaches 0.9994.

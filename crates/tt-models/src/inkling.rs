@@ -59,6 +59,7 @@ use burn::tensor::backend::Backend;
 use burn::tensor::{Bool, DType, Distribution, Int, Tensor, TensorData};
 use rayon::prelude::*;
 
+use crate::fp8::e4m3;
 use crate::generate::{eager, EagerDecoder, FixedShapeCache, FixedShapeDecoder, Generation};
 use crate::kv_cache::{CacheLayout, FixedCache, FixedWrite};
 use crate::llama::{project, Precision};
@@ -227,30 +228,15 @@ impl InklingConfig {
     /// columns, 0: `down`'s rows), laid out as [`InklingConfig::expert_halves`] has it: a zero
     /// block after each half. Unchanged without it.
     pub fn expert_layout(&self, v: Vec<f32>, rows: usize, cols: usize, dim: usize) -> Vec<f32> {
-        if !self.expert_halves {
-            return v;
-        }
-        let (ff, half) = (self.expert_ff, self.experts / 2 * self.expert_ff);
-        match dim {
-            0 => {
-                let row = cols;
-                let mut out = Vec::with_capacity((rows + 2 * ff) * row);
-                for h in 0..2 {
-                    out.extend_from_slice(&v[h * half * row..][..half * row]);
-                    out.resize(out.len() + ff * row, 0.0);
-                }
-                out
-            }
-            _ => {
-                let mut out = Vec::with_capacity(rows * (cols + 2 * ff));
-                for r in v.chunks(cols) {
-                    for h in 0..2 {
-                        out.extend_from_slice(&r[h * half..][..half]);
-                        out.resize(out.len() + ff, 0.0);
-                    }
-                }
-                out
-            }
+        self.layout().lay_out(v, rows, cols, dim)
+    }
+
+    /// How a layer's experts lie in its dense matrices ([`crate::moe::ExpertLayout`]).
+    pub fn layout(&self) -> crate::moe::ExpertLayout {
+        crate::moe::ExpertLayout {
+            experts: self.experts,
+            ff: self.expert_ff,
+            halves: self.expert_halves,
         }
     }
 
@@ -544,17 +530,11 @@ pub struct Moe<B: Backend> {
     dense: Vec<DenseChunk<B>>,
 }
 
-/// A chunk of `n` experts as three dense matrices: `gate` and `up` `[hidden, n expert_ff]`
-/// (expert `i`'s columns `i expert_ff..`), `down` `[n expert_ff, hidden]`. One chunk holds every
+/// A chunk of experts as three dense matrices ([`crate::moe::DenseExperts`]). One chunk holds every
 /// expert ([`InklingConfig::expert_chunk`]): a routed product reads any expert's block of it. Its
 /// dense products are the routed form's reference, eager: one over all 128 of Inkling 2 Mini's
 /// experts in a trace filled a unit's program cache with two layers (card 1, 2026-11-25).
-#[derive(Module, Debug)]
-pub struct DenseChunk<B: Backend> {
-    gate: Param<Tensor<B, 2>>,
-    up: Param<Tensor<B, 2>>,
-    down: Param<Tensor<B, 2>>,
-}
+pub use crate::moe::DenseExperts as DenseChunk;
 
 #[derive(Module, Debug)]
 pub struct Layer<B: Backend> {
@@ -697,12 +677,7 @@ impl<B: Backend> Layer<B> {
 
 /// One expert's dequantised weights, each `[in, out]` row-major (a product's `B`): `gate` and `up`
 /// `[hidden, expert_ff]`, `down` `[expert_ff, hidden]`.
-#[derive(Debug)]
-pub struct Expert {
-    pub gate: Vec<f32>,
-    pub up: Vec<f32>,
-    pub down: Vec<f32>,
-}
+pub use crate::moe::ExpertWeights as Expert;
 
 /// Where a packed expert tensor lies in the file: `[experts, rows, ...]`.
 #[derive(Clone, Debug)]
@@ -730,21 +705,6 @@ struct PackedLayer {
 const E2M1: [f32; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 ];
-
-/// An E4M3 (`float8_e4m3fn`) byte's value: bias 7, no infinities, `S.1111.111` NaN.
-fn e4m3(b: u8) -> f32 {
-    let sign = if b & 0x80 != 0 { -1.0 } else { 1.0 };
-    let e = (b >> 3) & 0xf;
-    let m = (b & 7) as f32;
-    if e == 15 && b & 7 == 7 {
-        return f32::NAN;
-    }
-    if e == 0 {
-        sign * m / 8.0 * 2f32.powi(-6)
-    } else {
-        sign * (1.0 + m / 8.0) * 2f32.powi(e as i32 - 7)
-    }
-}
 
 /// An E8M0 byte's power of two, `2^(s - 127)`, for the exponents a checkpoint's scales use: the
 /// subnormal `2^-127` and the NaN 255 are refused rather than guessed.
@@ -1119,177 +1079,24 @@ pub fn moe_experts<B: Backend>(
     x: Tensor<B, 2>,
     routing: &Routing<B>,
 ) -> Tensor<B, 2> {
-    let [t, h] = x.dims();
-    let (e, ff) = (cfg.experts, cfg.expert_ff);
+    let ff = cfg.expert_ff;
     let act = |g: Tensor<B, 2>, u: Tensor<B, 2>| {
         softcap(g.clone(), cfg.gate_softcap) * sigmoid(g) * softcap(u, cfg.up_softcap)
-    };
-    let product = |a: Tensor<B, 2>, b: &Param<Tensor<B, 2>>| {
-        let weight = b.val();
-        let wdt = weight.dtype();
-        let a = if a.dtype() == wdt || wdt != DType::BF16 {
-            a
-        } else {
-            a.cast(wdt)
-        };
-        a.matmul(weight).cast(DType::F32)
     };
     // The routed form: each token's products read only its experts' blocks of the whole matrices,
     // chosen on the card -- the dense form's arithmetic over the chosen blocks, bit for bit.
     if moe.dense.len() == 1 && ROUTED.load(std::sync::atomic::Ordering::Relaxed) {
-        if let Some(y) = routed_experts(cfg, &moe.dense[0], x.clone(), routing, &act) {
+        if let Some(y) =
+            crate::moe::routed_experts(cfg.layout(), &moe.dense[0], x.clone(), routing, &act)
+        {
             return y;
         }
     }
-    let w = routing.dense();
     if !moe.dense.is_empty() {
-        // The halves' layout's zero blocks weighted zero (`[w0..h, 0, wh..2h, 0]`).
-        let w = match cfg.expert_halves {
-            true => {
-                let z = Tensor::<B, 2>::zeros([t, 1], (&x.device(), DType::F32));
-                let h = e / 2;
-                Tensor::cat(
-                    vec![w.clone().narrow(1, 0, h), z.clone(), w.narrow(1, h, h), z],
-                    1,
-                )
-            }
-            false => w,
-        };
-        let n = cfg.expert_blocks() / moe.dense.len();
-        let mut out: Option<Tensor<B, 2>> = None;
-        for (c, chunk) in moe.dense.iter().enumerate() {
-            let a = act(
-                product(x.clone(), &chunk.gate),
-                product(x.clone(), &chunk.up),
-            );
-            let wc = w.clone().narrow(1, c * n, n);
-            let scaled = a.reshape([t, n, ff]) * wc.reshape([t, n, 1]);
-            let y = product(scaled.reshape([t, n * ff]), &chunk.down);
-            out = Some(match out {
-                None => y,
-                Some(o) => o + y,
-            });
-        }
-        return out.expect("a chunk");
+        return crate::moe::dense_experts(cfg.layout(), &moe.dense, x, routing, &act);
     }
     let (bank, layer) = bank.expect("the experts: dense on the module, or a bank");
-    let device = x.device();
-    let weights = w.into_data().convert::<f32>().to_vec::<f32>().unwrap();
-    // Every expert a token here is routed to, dequantised at once (each once), in parallel.
-    let mut wanted: Vec<usize> = (0..e)
-        .filter(|&j| (0..t).any(|i| weights[i * e + j] != 0.0))
-        .collect();
-    wanted.sort_unstable();
-    let fetched: HashMap<usize, Arc<Expert>> = wanted
-        .par_iter()
-        .map(|&j| (j, bank.expert(layer, j)))
-        .collect();
-    // Expert by expert, ascending: its tokens' rows through its three products, the result added
-    // to theirs. A token's output is its experts' contributions summed in ascending order.
-    let m = |v: &[f32], r: usize, c: usize| {
-        Tensor::<B, 2>::from_data(TensorData::new(v.to_vec(), [r, c]), &device)
-    };
-    let mut out = Tensor::<B, 2>::zeros([t, h], (&device, DType::F32));
-    for &j in &wanted {
-        let tokens: Vec<i64> = (0..t as i64)
-            .filter(|&i| weights[i as usize * e + j] != 0.0)
-            .collect();
-        let scale: Vec<f32> = tokens
-            .iter()
-            .map(|&i| weights[i as usize * e + j])
-            .collect();
-        let n = tokens.len();
-        let idx = Tensor::<B, 1, Int>::from_data(TensorData::new(tokens, [n]), &device);
-        let ex = &fetched[&j];
-        let xj = x.clone().select(0, idx.clone());
-        let a = act(
-            xj.clone().matmul(m(&ex.gate, h, ff)),
-            xj.matmul(m(&ex.up, h, ff)),
-        );
-        let scaled = a * m(&scale, n, 1);
-        let contribution = scaled.matmul(m(&ex.down, ff, h));
-        out = out.select_assign(0, idx, contribution, burn::tensor::IndexingUpdateOp::Add);
-    }
-    out
-}
-
-/// [`moe_experts`]' routed form on the card, or `None` where the card does not take it: for each
-/// token its routed experts' blocks (`routing`'s ids, found once by [`route`]) of `chunk`'s whole
-/// matrices read by
-/// routed products (`burn_tt::matmul_routed`): `gate` and `up` `[1, k ff]`, the activation, each
-/// expert's block scaled by its weight, `down` over the `k` blocks in ascending expert order. The
-/// dense form's operations on the chosen experts' columns, so the same bits: its unchosen columns
-/// are computed apart and weighted zero, and their zero rows of `down` add exact zeros to the same
-/// ascending chain.
-fn routed_experts<B: Backend>(
-    cfg: &InklingConfig,
-    chunk: &DenseChunk<B>,
-    x: Tensor<B, 2>,
-    routing: &Routing<B>,
-    act: &dyn Fn(Tensor<B, 2>, Tensor<B, 2>) -> Tensor<B, 2>,
-) -> Option<Tensor<B, 2>> {
-    use burn_tt::Routed;
-    let [t, _] = x.dims();
-    let (k, ff) = (routing.k(), cfg.expert_ff);
-    if ff % 32 != 0 || x.dtype() != DType::F32 {
-        return None;
-    }
-    let block = ff / 32;
-    let (gate, up, down) = (chunk.gate.val(), chunk.up.val(), chunk.down.val());
-    let (ids, picked) = (&routing.ids, &routing.weights);
-    // The halves' layout on one card: the two cards' oracle, each half's experts in turn (its
-    // ids remapped on the card to its half's blocks, an id it does not hold to its zero block),
-    // then the halves' sum, card 0's first. On two cards the experts are dealt by expert and the
-    // engine runs each card's half of the one form below (`burn_tt::tp::place_experts`).
-    let halves = match cfg.expert_halves && burn_tt::tp::cards_of(&gate) < 2 {
-        true => {
-            let held = (cfg.experts / 2) as i32;
-            let h0 = ids
-                .clone()
-                .mask_fill(ids.clone().greater_equal_elem(held), held);
-            let h1 = ids
-                .clone()
-                .sub_scalar(held)
-                .mask_fill(ids.clone().lower_elem(held), held)
-                .add_scalar(held + 1);
-            vec![h0, h1]
-        }
-        false => vec![ids.clone()],
-    };
-    let rows = (0..t)
-        .map(|i| {
-            let xi = if t == 1 {
-                x.clone()
-            } else {
-                x.clone().narrow(0, i, 1)
-            };
-            let wi = picked.clone().narrow(0, i, 1);
-            let mut sum: Option<Tensor<B, 2>> = None;
-            for ids in &halves {
-                let g = burn_tt::matmul_routed(&xi, &gate, ids, [i, k], block, Routed::Columns)?;
-                let u = burn_tt::matmul_routed(&xi, &up, ids, [i, k], block, Routed::Columns)?;
-                let scaled = act(g, u).reshape([1, k, ff]) * wi.clone().reshape([1, k, 1]);
-                let y = burn_tt::matmul_routed(
-                    &scaled.reshape([1, k * ff]),
-                    &down,
-                    ids,
-                    [i, k],
-                    block,
-                    Routed::Rows,
-                )?;
-                sum = Some(match sum {
-                    None => y,
-                    Some(s) => s + y,
-                });
-            }
-            sum
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(if t == 1 {
-        rows.into_iter().next().expect("a row")
-    } else {
-        Tensor::cat(rows, 0)
-    })
+    crate::moe::bank_experts(x, routing, ff, &|j| bank.expert(layer, j), &act)
 }
 
 // ---------------------------------------------------------------------------------------------
