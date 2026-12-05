@@ -1,0 +1,292 @@
+//! Qwen4-35B-A3B (`tt_models::qwen4`) on burn-tt against burn-flex: the one-card bring-up of
+//! `docs/plans/qwen4-35b-a3b.md` (phase 4).
+//!
+//! burn-flex is the oracle: `tt-models`' `qwen4_host` holds the pretrained model there to
+//! HuggingFace `transformers` (the first four layers' streams within 6.2e-7, the whole model's
+//! top 10 and greedy tokens). On the card a layer's experts are three whole matrices, the router's
+//! top 8 is chosen on the card, and each token's products read only its experts' blocks (the
+//! routed form, as Inkling's); on the host they are the bank's, expert by expert. The n-gram
+//! layer's rows are the host's one lookup (ADR 0007), uploaded each step as creation data.
+//!
+//! - **The toy model** (`qwen4::QWEN4_TOY`, random weights, a synthetic n-gram table): every part
+//!   (DeltaNets, the gated attention, four streams, the n-gram layer, the MoE with a shared expert)
+//!   eagerly on the card, teacher-forced top-1 equal to burn-flex's at every position, under
+//!   `assert_native_model`.
+//! - **The pretrained first four layers**, reference contract (F32 experts): the same claim.
+//!
+//! Model workload: silicon only (`docs/learnings/test-tiers.md`).
+
+mod ladder_support;
+
+use burn_flex::{Flex, FlexDevice};
+use burn_tt::TtBackend;
+use tt_models::llama::Precision;
+use tt_models::quant::Format;
+use tt_models::qwen4::model::Qwen4;
+use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_TOY};
+use tt_tests::burn_device::Config;
+
+/// "What is the capital of France?" in Qwen's chat template (`step260_qwen35`'s tokens: Qwen4
+/// shares Qwen3.5's vocabulary): 17 tokens.
+const PROMPT: [i32; 17] = [
+    248045, 846, 198, 3710, 369, 279, 6511, 314, 9338, 30, 248046, 198, 248045, 74455, 198, 248068,
+    198,
+];
+
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask silicon --release --device 0 --filter step305_qwen4"
+)]
+fn the_toy_model_runs_eagerly_on_the_card_as_on_flex() {
+    let host = Qwen4::<Flex>::random(&QWEN4_TOY, &FlexDevice);
+    let prompt = ladder_support::prompt(14, QWEN4_TOY.mixer.vocab);
+    ladder_support::flex_then_device(
+        Config::default(),
+        Precision::F32,
+        &prompt,
+        6,
+        || host.copied_to::<Flex>(&FlexDevice),
+        |d| host.copied_to(d),
+    );
+}
+
+/// The toy model's traced generation (`TracedGenerator` over `Qwen4Cache`, each replay uploading
+/// its tokens' n-gram rows as one more input) is its fixed-shape schedule run eagerly on the card,
+/// bit for bit, and agrees with burn-flex's growing state at every prediction. Prompts that pad a
+/// chunk of 16 by 2 rows and a chunk of 8 by 3, through one generator (a prompt from position 0
+/// forgets the last one's state and its n-gram history).
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask silicon --release --device 0 --filter step305_qwen4"
+)]
+fn the_toy_model_traces_as_it_runs_eagerly() {
+    use tt_models::generate::{generate_fixed, EagerDecoder, Shapes};
+    const STEPS: usize = 6;
+    let host = Qwen4::<Flex>::random(&QWEN4_TOY, &FlexDevice);
+    let vocab = QWEN4_TOY.mixer.vocab;
+    let prompts = [
+        ladder_support::prompt(14, vocab),
+        ladder_support::prompt(5, vocab),
+    ];
+    let want: Vec<_> = prompts
+        .iter()
+        .map(|p| host.generate(p, STEPS, Precision::F32, &FlexDevice))
+        .collect();
+    let shapes = Shapes::new(64, &[8, 16]).with_prefixes(&[]);
+    tt_tests::burn_device::with_device(Config::default(), |d| {
+        let model = host.copied_to::<TtBackend>(&d);
+        let t0 = std::time::Instant::now();
+        let g = ladder_support::traced(&model, &shapes, &d);
+        eprintln!("built in {:.1} s", t0.elapsed().as_secs_f64());
+        for (p, want) in prompts.iter().zip(&want) {
+            let got = ladder_support::generate(&g, p, STEPS);
+            eprintln!(
+                "traced, prompt {}: tokens {:?}, prompt {:.1} ms, then {:.1?} ms",
+                p.len(),
+                got.tokens,
+                got.times[0].as_secs_f64() * 1e3,
+                got.times[1..]
+                    .iter()
+                    .map(|t| t.as_secs_f64() * 1e3)
+                    .collect::<Vec<_>>()
+            );
+            ladder_support::compare(&format!("traced, prompt {}", p.len()), want, &got);
+            let fixed = generate_fixed(&model, p, STEPS, &shapes, &d).unwrap();
+            ladder_support::assert_same(
+                &got,
+                &fixed,
+                &format!(
+                    "prompt {}, traced against its schedule run eagerly",
+                    p.len()
+                ),
+            );
+        }
+    });
+}
+
+/// The checkpoint's first four layers (three DeltaNets, the n-gram layer on layer 1, the attention
+/// on layer 3), every expert F32 on the card: the reference contract's arithmetic on the
+/// checkpoint's values, against the bank's experts on burn-flex.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask fetch-weights --model qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --filter step305_qwen4"
+)]
+fn the_first_four_layers_run_eagerly_on_the_card_as_on_flex() {
+    const LAYERS: usize = 4;
+    ladder_support::flex_then_device(
+        Config::default(),
+        Precision::F32,
+        &PROMPT,
+        8,
+        || {
+            Qwen4::<Flex>::qwen4_35b_a3b(LAYERS, Precision::F32, &FlexDevice)
+                .unwrap()
+                .0
+        },
+        |d| {
+            let t0 = std::time::Instant::now();
+            let (model, _) = Qwen4::<TtBackend>::qwen4_35b_a3b(LAYERS, Precision::F32, d).unwrap();
+            let model = model.with_dense_experts(Format::F32, false);
+            eprintln!(
+                "{} layers of {} loaded, experts dense, in {:.1} s",
+                LAYERS,
+                QWEN4_35B_A3B.mixer.layers,
+                t0.elapsed().as_secs_f64()
+            );
+            model
+        },
+    );
+}
+
+/// The first four layers under the performance contract (BFP8 experts and matrices, the KV cache
+/// BF16), traced on the card (each replay uploading its tokens' n-gram rows), teacher-forced with
+/// burn-flex's greedy tokens: top-1 equal at every position to burn-flex's model holding the
+/// stored values (`Qwen4::emulating`: the matrices and the experts rounded as the card holds them).
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask fetch-weights --model qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --filter step305_qwen4"
+)]
+fn the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_them() {
+    use tt_models::generate::{EagerDecoder, Generation, Shapes, TracedGenerator};
+    const LAYERS: usize = 4;
+    const STEPS: usize = 8;
+    let numerics = burn_tt::Numerics::Performance;
+    let want: Generation = tt_ttsim::outside_fork(|| {
+        let (model, _) = Qwen4::<Flex>::qwen4_35b_a3b(LAYERS, Precision::F32, &FlexDevice).unwrap();
+        let model = model.emulating(numerics).unwrap();
+        model.generate(&PROMPT, STEPS, Precision::F32, &FlexDevice)
+    });
+    eprintln!("burn-flex, emulated: tokens {:?}", want.tokens);
+    let config = Config {
+        tiles: Some(burn_tt::TileChoice::All),
+        ..Config::default()
+    };
+    tt_tests::burn_device::with_device(config, |d| {
+        let t0 = std::time::Instant::now();
+        let (model, _) =
+            Qwen4::<TtBackend>::qwen4_35b_a3b_for_inference(LAYERS, numerics, false, &d).unwrap();
+        eprintln!("loaded in {:.1} s", t0.elapsed().as_secs_f64());
+        let t0 = std::time::Instant::now();
+        let shapes = Shapes::new(64, &[8, 16]).with_prefixes(&[]);
+        let g = TracedGenerator::<_, TtBackend>::new(&model, &shapes, &d).unwrap();
+        eprintln!("traces built in {:.1} s", t0.elapsed().as_secs_f64());
+        let mut got = Generation {
+            times: Vec::new(),
+            tokens: want.tokens.clone(),
+            logits: Vec::new(),
+        };
+        let t0 = std::time::Instant::now();
+        got.logits.push(g.prefill(&PROMPT).unwrap());
+        got.times.push(t0.elapsed());
+        for (i, &token) in want.tokens[..STEPS - 1].iter().enumerate() {
+            let t0 = std::time::Instant::now();
+            got.logits.push(g.decode(token, PROMPT.len() + i).unwrap());
+            got.times.push(t0.elapsed());
+        }
+        eprintln!(
+            "traced, teacher-forced: prompt {:.1} ms, then {:.1?} ms",
+            got.times[0].as_secs_f64() * 1e3,
+            got.times[1..]
+                .iter()
+                .map(|t| t.as_secs_f64() * 1e3)
+                .collect::<Vec<_>>()
+        );
+        ladder_support::compare("performance contract, traced", &want, &got);
+    });
+}
+
+/// The meter for the whole model's distance from burn-flex's emulation on two cards (PCC mean
+/// 0.993 under either contract's arithmetic: `silicon_tp_qwen4`'s runs `1796434790`,
+/// `1796436451`): the first `TT_QWEN4_PROBE_LAYERS` layers (default 16) with the performance
+/// contract's stored values, eagerly on card 0 under the reference contract, over the first
+/// prompt of the set; after every layer, each stream's RMS difference from burn-flex's emulated
+/// model relative to its RMS, at the prompt's last position and over all of it, and the logits'.
+/// Growth from layer 0 says each op's arithmetic; a jump says one layer's. With
+/// `TT_EXACT_MATMUL=1` the products are exact F32 (slow: 6 layers in reach). A probe, not a gate.
+#[test]
+#[ignore = "probe, silicon: cargo xtask silicon --release --device 0 --include-ignored --filter \
+            step305_qwen4::probe_streams"]
+fn probe_streams_by_layer_against_the_emulation() {
+    use tt_models::prompt_sets::qwen4_35b_a3b::CASES;
+    let layers: usize = std::env::var("TT_QWEN4_PROBE_LAYERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    let ids: Vec<u32> = CASES[0].prompt.iter().map(|&t| t as u32).collect();
+    let numerics = burn_tt::Numerics::Performance;
+    fn record<B: burn::tensor::backend::Backend>(
+        model: &Qwen4<B>,
+        ids: &[u32],
+        device: &B::Device,
+    ) -> Vec<Vec<f32>> {
+        let mut state = model.state(64, burn::tensor::DType::F32, device).unwrap();
+        let mut seen = Vec::new();
+        let last = model.streams_each(ids, &mut state, &mut |_, x| {
+            seen.push(x.clone().into_data().to_vec::<f32>().unwrap())
+        });
+        seen.push(last.into_data().to_vec::<f32>().unwrap());
+        // The last position's logits, from a fresh state.
+        let mut state = model.state(64, burn::tensor::DType::F32, device).unwrap();
+        seen.push(
+            model
+                .forward(ids, &mut state)
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap(),
+        );
+        seen
+    }
+    let want = tt_ttsim::outside_fork(|| {
+        let (model, _) = Qwen4::<Flex>::qwen4_35b_a3b(layers, Precision::F32, &FlexDevice).unwrap();
+        record(&model.emulating(numerics).unwrap(), &ids, &FlexDevice)
+    });
+    let config = Config {
+        tiles: Some(burn_tt::TileChoice::All),
+        ..Config::default()
+    };
+    tt_tests::burn_device::with_device(config, |d| {
+        let (model, _) =
+            Qwen4::<TtBackend>::qwen4_35b_a3b_for_inference(layers, numerics, false, &d).unwrap();
+        let model = model.computing_under(burn_tt::Numerics::Reference);
+        let got = record(&model, &ids, &d);
+        let width = QWEN4_35B_A3B.mixer.hidden;
+        let t = ids.len();
+        let rel = |g: &[f32], w: &[f32]| -> f64 {
+            let (mut d2, mut w2) = (0f64, 0f64);
+            for (&a, &b) in g.iter().zip(w) {
+                d2 += ((a - b) as f64).powi(2);
+                w2 += (b as f64).powi(2);
+            }
+            (d2 / w2).sqrt()
+        };
+        let (logits_got, logits_want) = (got.last().unwrap(), want.last().unwrap());
+        eprintln!(
+            "MEASURE qwen4 probe: {layers} layers' logits at the last position: relative RMS \
+             difference {:.3e}, PCC {:.6}, top-1 {} against {}",
+            rel(logits_got, logits_want),
+            tt_models::prompt_sets::pearson(logits_got, logits_want),
+            ladder_support::argmax(logits_got),
+            ladder_support::argmax(logits_want)
+        );
+        let n = got.len() - 1;
+        for (i, (g, w)) in got[..n].iter().zip(&want[..n]).enumerate() {
+            let streams = w.len() / (t * width);
+            let row = (t - 1) * streams * width;
+            let at_last: Vec<String> = (0..streams)
+                .map(|s| {
+                    let r = row + s * width..row + (s + 1) * width;
+                    format!("{:.2e}", rel(&g[r.clone()], &w[r]))
+                })
+                .collect();
+            eprintln!(
+                "MEASURE qwen4 probe: before layer {i}: relative RMS difference over the prompt \
+                 {:.3e}, at its last position by stream {at_last:?}",
+                rel(g, w)
+            );
+        }
+    });
+}

@@ -4,6 +4,7 @@
 
 pub mod attention_sinks;
 pub mod batched;
+pub mod fp8;
 pub mod gemma4;
 pub mod generate;
 pub mod image_input;
@@ -16,6 +17,7 @@ pub mod moss_image;
 pub mod prompt_sets;
 pub mod quant;
 pub mod qwen35;
+pub mod qwen4;
 pub mod resnet;
 pub mod rope;
 pub mod vit;
