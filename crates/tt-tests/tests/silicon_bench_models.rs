@@ -2689,6 +2689,29 @@ fn inkling_traced_generation() {
             "host",
             Stats::of(steps),
         );
+        // `TT_GEN_PREFILLS=n`: n prefills of a 56-token prompt (the prompt set's tokens, end to end,
+        // repeated: seven chunks of 8 in the 64-position cache), each timed to its first token: the
+        // prefill's number, and under `--profile` enough chunk replays for its windows to stamp a
+        // whole chunk (~13 entries a replay).
+        let prefills: usize = std::env::var("TT_GEN_PREFILLS").map_or(0, |v| v.parse().unwrap());
+        if prefills > 0 {
+            let prompt: Vec<i32> = CASES
+                .iter()
+                .flat_map(|c| c.prompt.iter().chain(c.continuation))
+                .copied()
+                .cycle()
+                .take(56)
+                .collect();
+            let first: Vec<f64> = (0..prefills)
+                .map(|_| g.generate_tokens(&prompt, 1).unwrap().times[0].as_secs_f64() * 1e3)
+                .collect();
+            report(
+                &format!("{name}, prefill of 56 tokens, traced"),
+                "ms",
+                "host",
+                Stats::of(first),
+            );
+        }
         // Over two cards, one more generation, untimed, with the exchange meter armed: one
         // replay of the decode step decomposed exchange by exchange.
         if tp {

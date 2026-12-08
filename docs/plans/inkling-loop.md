@@ -237,7 +237,7 @@ configurations, the lone element-wise entries and the KV writes unchanged, and t
 |--:|---|---|--:|---|
 | done | ~~C1 Planned residency on mesh traces~~ | two cards, decode | **kept: -5.12 ms (-5.65%)** | |
 | backlog | ~~C2 The attention residual mix across units~~ | both, decode | `P S` already on 72 units; the refill's bound -3.34%, a fix -2.0 to -2.5 ms | |
-| 1 | C3 A chunk's rows through the MoE together | two cards, prefill | a chunk -100 to -200 ms (25-50%); chunks of 16+ and 4,096 positions unblocked | medium-high |
+| 1 | C3 A chunk's rows through the MoE together | two cards, prefill | a chunk -20 to -27 ms (5-7%, after its whole-chunk profile); chunks of 16 unblocked | medium-high |
 | 2 | C4 Lone element-wise entries folded into neighbours | both, decode | -2.5 to -4.0 ms (3.1-5.0% / 2.9-4.7%) | medium |
 | 3 | C5 Long-context attention as one op | both, decode at 1,024+ positions | -10 to -18 ms at 1,024 positions (9-16%); 0 at 64 | high |
 | 4 | C6 The KV write as one op | both, decode | -2.0 to -3.0 ms (2.5-3.8% / 2.3-3.5%) | low-medium |
@@ -347,6 +347,26 @@ configurations, the lone element-wise entries and the KV writes unchanged, and t
 - **Gates:** `step280` (routed against dense, ttsim then card 0) with several rows; `silicon_tp_inkling`'s context
   probe (`TT_INKLING_CHUNKS=8,16`, `TT_INKLING_MAX_LEN=4096`); `silicon_serve::inkling_serves_on_two_cards`; the
   standard set.
+- [x] **First step (2026-12-08): the whole chunk by class** (`1796760175`, two cards, BFP8, performance contract,
+  `--profile`, `TT_GEN_PREFILLS=120`: 846 chunk replays, all 10,895 entries stamped). `Chunk { c: 8, len: 64 }` 405.2 ms
+  a replay on the card, 407.1 ms of spans; barrier 9.0%, control 8.4%, kernels' wait 6.9%, **data 63.5%**; **44.5 GB
+  read** a chunk (a step 8.1). The routed products: 2,400 entries, **120.6 ms** (barrier 7.6, control 12.0, kernels 4.1,
+  **data 88.3**), **31.7 GB**; their `gate`/`up` entries 27.1 MB each (a row's 8 blocks) at 286 GB/s in span: the
+  chunk's MoE is bound by bytes, not entries. About half of each card's routed bytes are its zero block (a row's ids
+  on the other card each read this card's zero block): ~16 GB a chunk, ~2 GB a step (C7). Other large kinds: `native
+  repack` reshapes 432 entries 33.1 ms, row-gathered product pairs 240 / 32.1 ms, the state resets' chains, the
+  exchanges 384 / 2.6 ms.
+  **What it changes.** "Each distinct expert read once for the rows that chose it" cannot be a trace's static list (the
+  ids are chosen on the card each replay; how many distinct experts there are varies). **The dense form instead**
+  (every expert of a card's half read once a visit, as many bytes as the 8 rows' routed reads on two cards, by streamed
+  products in 3 ops a visit instead of 24) was measured where it is only a switch: one card, BFP4, a temporary probe,
+  prefill of 56 tokens **3,473.5 ms against 2,412.7 routed (+44%)** (`1796761812` against `1796762069`; decode 79.68 /
+  79.71, unchanged), its extra 13.7 GB at ~90 GB/s: not faster per byte than the routed reads, so on two cards (equal
+  bytes) at best even, and it needs the tensor-parallel engine to take a dealt matrix in a plain product. Dropped.
+  **What is left** is one routed op over the chunk's rows (each row its own ids row, its output row placed by the
+  `SCATTER` record's row offset): the routed entries' overhead (23.7 ms) mostly, 336 of 384 exchanges (~2.3 ms) and
+  the per-row cats and packs (~5 ms). **Predicted now: a chunk -20 to -27 ms (5-7%)**, from 25-50%; chunks of 16 then
+  fit the exchange list. Above the kill line: still the top card, at a smaller gain.
 
 ### C4. Lone element-wise entries folded into their neighbours
 
