@@ -1,7 +1,9 @@
 # Inkling 2 Mini: the improvement loop
 
 Status: **in progress** (2026-12-08, branch `inkling-loop`). C1 kept: two cards 90.49 -> 85.38 ms (-5.65%), one card
-unchanged (79.7 ms). C2 to the backlog (its lever measured away, the rest under the kill line); next card C3.
+unchanged (79.7 ms). C2 to the backlog (its lever measured away, the rest under the kill line). C6 killed (-2.47%). C3
+kept: a 56-token prefill -12.3% on two cards (2,665.5 -> 2,338.0 ms) and -12.0% on one (2,412.8 -> 2,123.1), decode
+unchanged; next card C4.
 
 The optimization skill (`.agents/skills/optimization/SKILL.md`) applied to Inkling 2 Mini's decode and prefill: floors,
 a profile of each configuration split into the skill's three buckets, synthetic ablations, a regime classification,
@@ -237,11 +239,15 @@ configurations, the lone element-wise entries and the KV writes unchanged, and t
 |--:|---|---|--:|---|
 | done | ~~C1 Planned residency on mesh traces~~ | two cards, decode | **kept: -5.12 ms (-5.65%)** | |
 | backlog | ~~C2 The attention residual mix across units~~ | both, decode | `P S` already on 72 units; the refill's bound -3.34%, a fix -2.0 to -2.5 ms | |
-| 1 | C3 A chunk's rows through the MoE together | two cards, prefill | a chunk -20 to -27 ms (5-7%, after its whole-chunk profile); chunks of 16 unblocked | medium-high |
-| 2 | C4 Lone element-wise entries folded into neighbours | both, decode | -2.5 to -4.0 ms (3.1-5.0% / 2.9-4.7%) | medium |
+| done | ~~C3 A chunk's rows through the MoE together~~ | both, prefill | **kept: a 56-token prefill -327.5 ms (-12.3%) two cards, -289.7 ms (-12.0%) one** | |
+| 1 | C4 Lone element-wise entries folded into neighbours | both, decode | the MoE glue as one chain op: ~-2.7 ms (3.4%) one card, more on two | medium |
+| 2 | C7 Zero blocks skipped by the compute roles | two cards, decode | -3 to -5 ms (3.5-5.9%); first step done (read-starved, `1796763260`) | high |
 | 3 | C5 Long-context attention as one op | both, decode at 1,024+ positions | -10 to -18 ms at 1,024 positions (9-16%); 0 at 64 | high |
 | killed | ~~C6 The KV write as one op~~ | both, decode | **-1.97 ms (-2.47%), under 3%** | |
-| 4 | C7 Zero blocks skipped by the compute roles | two cards, decode | -3 to -5 ms (3.5-5.9%), after a two-card pipeline profile | high |
+
+Re-ranked after C3 (2026-12-08): decode's traces have the same ops and entries as before C3 (one row is the same ops),
+so section 1.4's decode tables stand and P1/P2 were not re-run; C7's first step moved it above C5, which gains nothing
+at the bench's 64 positions.
 
 ### C1. Planned residency on mesh traces
 
@@ -395,6 +401,24 @@ configurations, the lone element-wise entries and the KV writes unchanged, and t
   `silicon_tp_inkling`'s context probe at chunks of 16. **Found beside it (pre-existing, `a437d81` too):** a one-row
   routed product whose `K` streams (ttsim: `[1, 1024]` against BFP8 `gate`) is refused in a planned capture ("op 1 is
   laid out unlike the plan pass's"); whether several rows or Inkling's shapes meet it, and why, is not examined here.
+- [x] **Kept (2026-12-08, release silicon, performance contract, `TT_GEN_PREFILLS=10`, block choices pinned,
+  `TT_PROBE_TRACE_DIGEST=1`).** ABBA, one binary, `TT_ROUTED_ROWS` the switch:
+  - **Two cards, BFP8:** prefill of 56 tokens (seven chunks of 8) **2,338.3 / 2,337.7 ms** against 2,665.4 / 2,665.6
+    a row at a time (`1796765301`, `1796766265` against `1796765608`, `1796765936`): **-327.5 ms (-12.3%), ~-47 ms a
+    chunk**, twice the prediction. Decode 85.49 / 85.30 against 85.39 / 85.47: unchanged.
+  - **One card, BFP4:** prefill **2,122.9 / 2,123.2 ms** against 2,412.7 / 2,412.9 (`1796766659`, `1796767247`
+    against `1796766849`, `1796767048`): **-289.7 ms (-12.0%)**. Decode 79.680 / 79.686 against 79.654 / 79.716.
+  - The same tokens in all eight runs. Decode's `Step` traces: the same ops and entries (two cards 7,102 / 4,508,738;
+    one card 6,718 / 4,406,642), but their digests differ between arms, stable within each: the digest covers each
+    program's store address, and the chunk's eager warm-up runs before the `Step` capture, so it loads the
+    several-row programs first. The ttsim digests of a one-row routed layer, with nothing before it, are equal.
+  - Knob deleted on landing; `step302`'s comparison now runs the layer on each token alone.
+  - Gates: `silicon_tp_inkling` 4/4 (BFP4 halves oracle bit for bit, BFP8 against HuggingFace),
+    `silicon_serve::inkling_serves_on_two_cards`, `step12_mnist` 8/8, conformance 3,025 run (0 unexpected), `step280`
+    and `step302` on ttsim. `step278_inkling::decode_timed` timed out at the default 120 s (`1796767647`; it takes
+    ~200 s, run without `--include-ignored`): given 600 s in xtask's `LONG`, rerun pending.
+  - A prefill chunk on two cards: ~381 -> ~334 ms host-timed. Those chunks replay a plain trace, not a planned one,
+    in both arms (backlog row "The prefill's planned capture refused").
 
 ### C4. Lone element-wise entries folded into their neighbours
 
@@ -487,6 +511,7 @@ configurations, the lone element-wise entries and the KV writes unchanged, and t
 | The router's logits as a native F32 row-by-matrix product | 1.7 ms (inkling-speed 1d) | Under 3% | |
 | The message gates' second halves, casts | ~0.5 ms each | Under 3% | C4's graph covers them for free |
 | The routed `gate`, `up` and `down` as one op | -1 to -2 ms | Blocked (G0b row) | The vertical slice (section 4) |
+| The prefill's planned capture refused (found with C3, pre-existing: `a437d81`'s `1796762069` too) | every `TT_GEN_PREFILLS` run: the 56-token prompt's chunk capture falls back to a plain trace ("op N's transfer side grows past a batch's room", one card and two), **40.7 M entries against the planned chunk's 14.5 M** (`1796766659`) | Prefill, not the loop's decode step; not yet measured | A prefill card: first step, the plain chunk against the planned one in time; fix the plan's batch room, Qwen4's prefill as the second workload |
 
 ### Contract levers (not in the loop)
 
@@ -522,8 +547,9 @@ Take the top card and run it through this checklist. A card is one change: one v
 
 - [x] C1 (2026-12-08): kept, -5.65% on two cards (section 3).
 - [x] C2 (2026-12-08): to the backlog, its first measurement under the kill line (section 3).
-- [ ] Pick the top-ranked card (C3). Re-read its failed-approaches check. (C3 built and gated on ttsim, its silicon
-  ABBA next: `TT_ROUTED_ROWS=0` against the default; section 3.)
+- [x] C6 (2026-12-08): killed, -2.47% on one card (section 3).
+- [x] C3 (2026-12-08): kept, a prefill -12.3% on two cards and -12.0% on one, decode unchanged (section 3).
+- [ ] Pick the top-ranked card (C4). Re-read its failed-approaches check.
 - [ ] Isolate it: its op's own gate (`stepNNN`) on ttsim when it adds mover or firmware behaviour, then card 0; for
   C1, C3 and C7, cards 0 and 1.
 - [ ] Change one variable behind no knob longer than the ABBA (a knob that loses is deleted with its row).

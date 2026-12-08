@@ -242,6 +242,11 @@ const LONG: &[(&str, u64)] = &[
         1200,
     ),
     ("step278_inkling::the_pretrained_prelude_runs_on_the_card_as_on_flex", 300),
+    // Inkling's timed decode, eager and on fusion: 199.8 s and 173.3 s on card 0 (`1796750635`);
+    // the default 120 s timed the first out with gates run without `--include-ignored`
+    // (`1796767647`, 2026-12-08).
+    ("step278_inkling::decode_timed", 600),
+    ("step278_inkling::decode_timed_fusion", 600),
     (
         "step278_inkling::the_model_traced_under_the_performance_contract_agrees_with_transformers",
         2400,

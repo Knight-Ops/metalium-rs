@@ -304,8 +304,7 @@ pub fn dense_experts<B: Backend>(
 /// operations on the chosen experts' columns, so the same bits: its unchosen columns are computed
 /// apart and weighted zero, and their zero rows of `down` add exact zeros to the same ascending
 /// chain. Several tokens (a prompt chunk, a batch) go through each routed product together, up to
-/// `burn_tt::routed_rows_max` at once, each row's bits its own product's (`TT_ROUTED_ROWS=0`: a
-/// token at a time).
+/// `burn_tt::routed_rows_max` at once, each row's bits its own product's.
 pub fn routed_experts<B: Backend>(
     layout: ExpertLayout,
     experts: &DenseExperts<B>,
@@ -346,7 +345,7 @@ pub fn routed_experts<B: Backend>(
     // and the activation and weights act element by element, so the same bits as a row at a time
     // with one op a product (and on two cards one exchange of `down`'s halves) for the rows, not
     // one a row. One row (decode) is the same ops either way.
-    let at_once = match t > 1 && routed_rows() {
+    let at_once = match t > 1 {
         true => burn_tt::routed_rows_max(&gate),
         false => 1,
     };
@@ -389,27 +388,6 @@ pub fn routed_experts<B: Backend>(
     } else {
         Tensor::cat(rows, 0)
     })
-}
-
-/// Whether [`routed_experts`] takes several rows through each routed product at once: on unless
-/// `TT_ROUTED_ROWS=0` (a temporary A/B knob, `docs/plans/inkling-loop.md` C3) or turned off by
-/// [`set_routed_rows`].
-static ROUTED_ROWS: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
-
-fn routed_rows_flag() -> &'static std::sync::atomic::AtomicBool {
-    ROUTED_ROWS.get_or_init(|| {
-        std::sync::atomic::AtomicBool::new(std::env::var("TT_ROUTED_ROWS").as_deref() != Ok("0"))
-    })
-}
-
-fn routed_rows() -> bool {
-    routed_rows_flag().load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Turn [`routed_experts`]' rows at once off (a row at a time, as before C3) or back on,
-/// process-wide (`TT_ROUTED_ROWS=0` starts it off).
-pub fn set_routed_rows(on: bool) {
-    routed_rows_flag().store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(test)]

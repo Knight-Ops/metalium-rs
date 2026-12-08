@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: C3, a chunk's rows through the MoE together](#inkling-2-mini-c3-a-chunks-rows-through-the-moe-together-2026-12-08-cards-0-and-1) | 2026-12-08 | one routed op over a chunk's rows, bit for bit: a 56-token prefill -12.3% two cards (2,665.5 -> 2,338.0 ms), -12.0% one (2,412.8 -> 2,123.1); decode unchanged; the prompt chunk's planned capture found refused |
 | [Inkling 2 Mini: C3's whole chunk, and C6 killed](#inkling-2-mini-c3s-whole-chunk-and-c6-killed-2026-12-08-cards-0-and-1) | 2026-12-08 | a two-card chunk by class (405 ms, 44.5 GB; routed 120.6 ms, bytes-bound, half zero blocks); the dense chunk +44% on one card; the KV write as one segment scatter -2.47%, killed |
 | [Inkling 2 Mini: C2's first measurement](#inkling-2-mini-c2s-first-measurement-2026-12-08-card-0) | 2026-12-08 | the residual mix's `P S` already on 72 units; `S`'s padding refills bounded at -2.66 ms (-3.34%) one card; to the backlog |
 | [Inkling 2 Mini: C1, planned residency on mesh traces](#inkling-2-mini-c1-planned-residency-on-mesh-traces-2026-12-08-cards-0-and-1) | 2026-12-08 | each card plans its own mesh capture, what the exchanges move kept in GDDR: two cards 90.49 -> 85.38 ms (-5.65%), the same tokens; one card unchanged (digests equal); re-profiled, barrier + control 27.5% |
@@ -521,6 +522,27 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: C3, a chunk's rows through the MoE together (2026-12-08, cards 0 and 1)
+
+[inkling-loop.md](../plans/inkling-loop.md) card C3, release, performance contract (BFP4 one card, BFP8 two),
+`inkling_traced_generation` with `TT_GEN_PREFILLS=10` (a 56-token prompt, seven chunks of 8), block choices pinned,
+`TT_PROBE_TRACE_DIGEST=1`. One routed op over a chunk's rows (`tensor::matmul_routed_rows`, each row the jobs its
+one-row product makes, bit for bit), one exchange of `down`'s halves a visit; a row at a time (`TT_ROUTED_ROWS=0`,
+deleted on landing) as the A arm.
+
+| Run | What | Prefill of 56 tokens | Decode step |
+|---|---|--:|--:|
+| `1796765301`, `1796766265` | Two cards, rows at once | **2,338.3 / 2,337.7 ms** | 85.49 / 85.30 |
+| `1796765608`, `1796765936` | Two cards, a row at a time | 2,665.4 / 2,665.6 | 85.39 / 85.47 |
+| `1796766659`, `1796767247` | One card, rows at once | **2,122.9 / 2,123.2** | 79.680 / 79.686 |
+| `1796766849`, `1796767048` | One card, a row at a time | 2,412.7 / 2,412.9 | 79.654 / 79.716 |
+
+**-12.3% (two cards) and -12.0% (one card) a prefill**, ~-47 / -41 ms a chunk, against a predicted -20 to -27; decode
+unchanged, the same tokens. Decode's traces keep their ops and entries; their digests move with the program store's
+addresses (the chunk's warm-up loads the several-row programs before the `Step` capture). Found: the prompt's chunk
+capture is refused its residency plan in every `TT_GEN_PREFILLS` run, both arms and before C3 (40.7 M entries plain
+against 14.5 M planned), a prefill item in the loop's backlog.
 
 ## Inkling 2 Mini: C3's whole chunk, and C6 killed (2026-12-08, cards 0 and 1)
 

@@ -539,8 +539,8 @@ fn the_models_moe_layer_dealt_by_expert_is_the_one_card_oracles_bit_for_bit() {
 
 /// The model's MoE layer (`tt_models::inkling::moe_experts`, the routed form, the halves' layout)
 /// on five tokens, through each routed product at once (`tt_models::moe::routed_experts`,
-/// `docs/plans/inkling-loop.md` C3) and a token at a time (`moe::set_routed_rows(false)`, what
-/// `TT_ROUTED_ROWS=0` restores): bit for bit, on one card (6 routed products against 30: the two
+/// `docs/plans/inkling-loop.md` C3) and a token at a time (the layer run on each token alone, what
+/// it ran before C3): bit for bit, on one card (6 routed products against 30: the two
 /// halves' three products once, not once a token) and on two cards with the experts dealt by
 /// expert, against the one card's.
 #[test]
@@ -548,7 +548,6 @@ fn the_models_moe_layer_takes_several_tokens_at_once_bit_for_bit() {
     use burn::tensor::{Int, Tensor, TensorData};
     use burn_flex::{Flex, FlexDevice};
     use tt_models::inkling::{moe_experts, Inkling, InklingConfig, Routing, TOY};
-    use tt_models::moe::set_routed_rows;
     type B = burn_tt::TtBackend;
     let cfg = InklingConfig {
         experts: 8,
@@ -565,9 +564,25 @@ fn the_models_moe_layer_takes_several_tokens_at_once_bit_for_bit() {
     let t = CHOSEN.len();
     let x_host = fractions(23, t * cfg.hidden);
     let w_host = fractions(24, t * 2);
+    // The layer on the tokens at once, or on each token alone and the rows stacked.
+    let layer = |model: &Inkling<B>, x: Tensor<B, 2>, r: &Routing<B>, at_once: bool| {
+        if at_once {
+            return moe_experts(&cfg, model.moe(0), None, x, r);
+        }
+        let row = |i: usize| Routing {
+            ids: r.ids.clone().narrow(0, i, 1),
+            weights: r.weights.clone().narrow(0, i, 1),
+            experts: r.experts,
+        };
+        Tensor::cat(
+            (0..t)
+                .map(|i| moe_experts(&cfg, model.moe(0), None, x.clone().narrow(0, i, 1), &row(i)))
+                .collect(),
+            0,
+        )
+    };
     // The layer's bits, and the routed products it ran.
     let run = |d: &burn_tt::TtDevice, model: &Inkling<B>, at_once: bool| -> (Vec<u32>, u64) {
-        set_routed_rows(at_once);
         let x = Tensor::<B, 2>::from_data(TensorData::new(x_host.clone(), [t, cfg.hidden]), d);
         let flat: Vec<i32> = CHOSEN.iter().flatten().copied().collect();
         let routing = Routing {
@@ -577,13 +592,12 @@ fn the_models_moe_layer_takes_several_tokens_at_once_bit_for_bit() {
         };
         let (y, report) = burn_tt::with_report(|| {
             bits(
-                &moe_experts(&cfg, model.moe(0), None, x, &routing)
+                &layer(model, x, &routing, at_once)
                     .into_data()
                     .to_vec::<f32>()
                     .unwrap(),
             )
         });
-        set_routed_rows(true);
         (y, report.op("matmul_routed").map_or(0, |s| s.calls))
     };
     // The layer traced: its ops and entries, at once and a token at a time; its capture's
@@ -595,7 +609,6 @@ fn the_models_moe_layer_takes_several_tokens_at_once_bit_for_bit() {
                 TensorPrimitive::Float(p) => p,
                 _ => unreachable!("a float tensor"),
             };
-            set_routed_rows(at_once);
             let x = Tensor::<B, 2>::from_data(TensorData::new(x_host.clone(), [t, cfg.hidden]), d);
             let flat: Vec<i32> = CHOSEN.iter().flatten().copied().collect();
             let routing = Routing {
@@ -604,16 +617,9 @@ fn the_models_moe_layer_takes_several_tokens_at_once_bit_for_bit() {
                 experts: cfg.experts,
             };
             let (trace, out) = burn_tt::TracedInference::capture(&[&float(x.clone())], || {
-                vec![float(moe_experts(
-                    &cfg,
-                    model.moe(0),
-                    None,
-                    x.clone(),
-                    &routing,
-                ))]
+                vec![float(layer(model, x.clone(), &routing, at_once))]
             })
             .unwrap();
-            set_routed_rows(true);
             let ops = trace.ops().unwrap();
             let entries = ops.iter().flat_map(|o| &o.entries).map(|r| r.len()).sum();
             let got = bits(out[0].as_f32().unwrap());
