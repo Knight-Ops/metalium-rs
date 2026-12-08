@@ -419,6 +419,23 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// A `[rows, k]` 32-bit buffer laid out as a column-block operand
+    /// (`Session::spread_cols`).
+    fn spread_cols(&mut self, _a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// [`Engine::eltwise_op`] where `b` or `c` is a column-block operand of `spread`'s tiles
+    /// a block (`Session::eltwise3_spread`).
+    fn eltwise_spread(
+        &mut self,
+        _op: tt_kernels::tensor::Eltwise,
+        _a: BufferId,
+        _b: Option<BufferId>,
+        _c: Option<BufferId>,
+        _spread: [usize; 2],
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// Rows of `sources` gathered into a new buffer
     /// (`Session::gather_rows`): rows a list the host built names (a matmul's
     /// output, a broadcast, a pooling window). A lookup by indices the card
@@ -2213,6 +2230,38 @@ impl DramBuffers {
         }
         let out = s
             .fold_row(self.get(a)?, dims, fill)
+            .map_err(TtError::from)?;
+        Ok(self.insert(out))
+    }
+
+    pub fn spread_cols<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if self.bf16.contains_key(&a) {
+            return Err(TtError::Device(
+                "a column spread of BF16 storage: 32-bit datums only".into(),
+            ));
+        }
+        let out = s.spread_cols(self.get(a)?).map_err(TtError::from)?;
+        Ok(self.insert(out))
+    }
+
+    pub fn eltwise_spread<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        op: tt_kernels::tensor::Eltwise,
+        a: BufferId,
+        b: Option<BufferId>,
+        c: Option<BufferId>,
+        spread: [usize; 2],
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let ta = self.get(a)?.clone();
+        let tb = b.map(|b| self.get(b).cloned()).transpose()?;
+        let tc = c.map(|c| self.get(c).cloned()).transpose()?;
+        let out = s
+            .eltwise3_spread(op, &ta, tb.as_ref(), tc.as_ref(), spread)
             .map_err(TtError::from)?;
         Ok(self.insert(out))
     }
@@ -4937,6 +4986,47 @@ pub(crate) fn fold_row(
     )
 }
 
+/// `a` (`[rows, k]`, 32-bit) laid out as a column-block operand on the card
+/// (`Session::spread_cols`): a new buffer of `dims` (`[ceil(rows / 32) k 32, 32]`), named
+/// before the job runs.
+pub(crate) fn spread_cols(
+    device: TtDevice,
+    a: BufferId,
+    dims: [usize; 2],
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "spread_cols",
+        device,
+        dims,
+        || "a column spread".into(),
+        move |engine, ids| engine.spread_cols(ids.get(a)?),
+    )
+}
+
+/// [`chain_op`] where `b` or `c` is a column-block operand of `spread`'s tiles a block
+/// (`Session::eltwise3_spread`), without waiting: the result is `dims`, `a`'s matrix.
+pub(crate) fn eltwise_spread(
+    device: TtDevice,
+    op: tt_kernels::tensor::Eltwise,
+    a: BufferId,
+    b: Option<BufferId>,
+    c: Option<BufferId>,
+    spread: [usize; 2],
+    dims: [usize; 2],
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "eltwise",
+        device,
+        dims,
+        move || format!("element-wise {:#x} over column blocks", op.kind),
+        move |engine, ids| {
+            let b = b.map(|b| ids.get(b)).transpose()?;
+            let c = c.map(|c| ids.get(c)).transpose()?;
+            engine.eltwise_spread(op, ids.get(a)?, b, c, spread)
+        },
+    )
+}
+
 pub(crate) fn repack_many(
     device: TtDevice,
     inputs: Vec<BufferId>,
@@ -5578,6 +5668,21 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.fold_row(&mut *self.session, a, dims, fill)
+    }
+    fn spread_cols(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.spread_cols(&mut *self.session, a)
+    }
+    fn eltwise_spread(
+        &mut self,
+        op: tt_kernels::tensor::Eltwise,
+        a: BufferId,
+        b: Option<BufferId>,
+        c: Option<BufferId>,
+        spread: [usize; 2],
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.eltwise_spread(&mut *self.session, op, a, b, c, spread)
     }
     fn gather_rows(
         &mut self,
@@ -6861,6 +6966,22 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers
             .fold_row(self.fabric.chips[0].session(), a, dims, fill)
+    }
+
+    fn spread_cols(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.buffers.spread_cols(self.fabric.chips[0].session(), a)
+    }
+
+    fn eltwise_spread(
+        &mut self,
+        op: tt_kernels::tensor::Eltwise,
+        a: BufferId,
+        b: Option<BufferId>,
+        c: Option<BufferId>,
+        spread: [usize; 2],
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.buffers
+            .eltwise_spread(self.fabric.chips[0].session(), op, a, b, c, spread)
     }
 
     fn gather_rows(

@@ -4277,6 +4277,28 @@ where
         }
         self.rep_op("fold_row", |bf, s, m| bf.fold_row(s, m.id(a)?, dims, fill))
     }
+    fn spread_cols(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+        if self.any_local(&[Some(a)]) {
+            return self.local_op("spread_cols", |bf, s, m| bf.spread_cols(s, m.id(a)?));
+        }
+        self.rep_op("spread_cols", |bf, s, m| bf.spread_cols(s, m.id(a)?))
+    }
+    fn eltwise_spread(
+        &mut self,
+        op: tt_kernels::tensor::Eltwise,
+        a: BufferId,
+        b: Option<BufferId>,
+        c: Option<BufferId>,
+        spread: [usize; 2],
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let run = move |bf: &mut DramBuffers, s: &mut Session<T>, m: &Map<'_>| {
+            bf.eltwise_spread(s, op, m.id(a)?, m.opt(b)?, m.opt(c)?, spread)
+        };
+        match self.any_local(&[Some(a), b, c]) {
+            true => self.local_op("eltwise", run),
+            false => self.rep_op("eltwise", run),
+        }
+    }
     fn gather_rows(
         &mut self,
         sources: &[BufferId],

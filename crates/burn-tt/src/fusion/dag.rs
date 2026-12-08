@@ -27,6 +27,16 @@
 //! - **A column**: an addition, subtraction or product may read an operand that is a column of
 //!   the graph's tensors (`[.., 1]`), as a separate op broadcasts it.
 //!
+//! - **Column blocks** (`docs/plans/inkling-loop.md` C4; `TT_COLUMN_BLOCKS=0` off): a reshape that
+//!   splits the graph's last dimension in two (`[.., k w]` to `[.., k, w]`) or joins it back is
+//!   an alias, the graph's tensors staying stored as they are; an addition, subtraction or product
+//!   of such a split tensor may then read `s.reshape([.., k, 1])`, `s` an operand `[.., k]` from
+//!   outside, as a column-block operand: at execution `s` is spread
+//!   ([`tt_kernels::tensor::spread_cols`]) and read beside each of `w`'s blocks of tiles
+//!   ([`tt_kernels::tile_op::eltwise_spread`]), the same op over `s` broadcast. A mixture of
+//!   experts' `act(g, u).reshape([t, k, ff]) * w.reshape([t, k, 1])` and the reshape back are then
+//!   one op with the activation, which writes what the `down` product reads.
+//!
 //! No lead: a fuser that stays open past a block's first op it cannot take changes which ops
 //! burn-fusion's other fusers see (G2.2, failed-approaches), so a graph behind a product (a
 //! message gate's second half) is still not found.
@@ -39,7 +49,7 @@ use burn_backend::DType;
 use burn_fusion::{FuserProperties, FuserStatus, OperationFuser};
 use burn_ir::{
     BaseOperationIr, BinaryOpIr, CastOpIr, FloatOperationIr, NumericOperationIr, OperationIr,
-    ScalarOpIr, TensorIr, TensorStatus, UnaryOpIr,
+    ScalarOpIr, ShapeOpIr, TensorIr, TensorStatus, UnaryOpIr,
 };
 use serde::{Deserialize, Serialize};
 use tt_kernels::kind;
@@ -99,6 +109,13 @@ pub struct DagMatch {
     /// Positions of the `Drop`s, run after the outputs are registered.
     pub drops: Vec<usize>,
     pub num_ops: usize,
+    /// A tensor of the graph's shape (`[.., c]`), and one of its split view (`[.., k, w]`, a
+    /// reshape's alias), where a reshape split it: the real shapes are read off them.
+    #[serde(default)]
+    pub split: Option<(TensorIr, TensorIr)>,
+    /// The operands read as column blocks (`[.., k]`, reshaped to `[.., k, 1]` in the block).
+    #[serde(default)]
+    pub blocks: Vec<usize>,
 }
 
 /// How a tensor meets the graph's (relative) shape.
@@ -109,6 +126,9 @@ enum Form {
     Col,
     /// Every dimension but the last 1: a row sum's result, and its operands after it.
     Row,
+    /// `[.., k, 1]` against the split view `[.., k, w]`: an operand `[.., k]` from outside,
+    /// reshaped, read as column blocks.
+    Blocks,
 }
 
 /// `t`'s form against `full`, relative shapes (id 0 a dimension of 1, burn-fusion's
@@ -144,6 +164,10 @@ struct State {
     full: Option<Vec<usize>>,
     /// A row sum is taken: the links after it are on its row.
     summed: bool,
+    /// The full tensor first seen (its shape `full`), and the split view's first alias.
+    full_ir: Option<TensorIr>,
+    split: Option<TensorIr>,
+    blocks: Vec<usize>,
 }
 
 /// Fuser for element-wise graphs.
@@ -165,7 +189,26 @@ impl State {
         if t.dtype != DType::F32 {
             return None;
         }
-        form(self.full.as_deref()?, &t.shape.to_vec())
+        let full = self.full.as_deref()?;
+        let shape = t.shape.to_vec();
+        if let Some(v) = &self.split {
+            let v = v.shape.to_vec();
+            if shape == v {
+                return Some(Form::Full);
+            }
+            let r = full.len();
+            if shape.len() == r + 1 && shape[..r] == v[..r] && shape[r] == 0 {
+                return Some(Form::Blocks);
+            }
+        }
+        form(full, &shape)
+    }
+
+    fn set_full(&mut self, t: &TensorIr) {
+        if self.full.is_none() {
+            self.full = Some(t.shape.to_vec());
+            self.full_ir = Some(t.clone());
+        }
     }
 
     /// `t` as a link's operand: a tensor the graph made, an operand already read, or a new
@@ -183,6 +226,12 @@ impl State {
             self.inputs[k] = t.clone();
             return Some((DagSrc::Input(k), f));
         }
+        // An operand from outside is stored as its own shape: one of the split view's (`[.., k,
+        // w]` stored `[.. k, w]`), or a column as `[.., k, 1]`, is not the graph's matrix.
+        let split = self.split.as_ref().is_some_and(|v| v.shape == t.shape);
+        if f == Form::Blocks || split {
+            return None;
+        }
         self.inputs.push(t.clone());
         Some((DagSrc::Input(self.inputs.len() - 1), f))
     }
@@ -196,15 +245,68 @@ impl State {
         true
     }
 
+    /// A reshape as an alias, where it splits the graph's last dimension in two (`[.., c]` to `[..,
+    /// k, w]`, the split view: one a graph), joins it back, or makes an operand `[.., k]` from
+    /// outside the split view's column blocks (`[.., k, 1]`). The shapes are relative (each id a
+    /// dimension's value): `k w = c` is checked at execution, which runs the ops as themselves
+    /// where it does not hold.
+    fn reshape(&mut self, input: &TensorIr, out: &TensorIr) -> bool {
+        if input.dtype != DType::F32 || out.dtype != DType::F32 || self.summed {
+            return false;
+        }
+        let Some(full) = self.full.clone() else {
+            return false;
+        };
+        let (from, to, r) = (input.shape.to_vec(), out.shape.to_vec(), full.len());
+        if r == 0 {
+            return false;
+        }
+        let split = self.split.as_ref().map(|v| v.shape.to_vec());
+        let whole = |s: &mut State| match s.read(input) {
+            Some((src, Form::Full)) => s.make(out, src, Form::Full),
+            _ => false,
+        };
+        // Split: the graph's shape into `[.., k, w]`.
+        if from == full && to.len() == r + 1 && to[..r - 1] == full[..r - 1] {
+            match &split {
+                Some(v) if *v != to => return false,
+                Some(_) => {}
+                None => self.split = Some(out.clone()),
+            }
+            return whole(self);
+        }
+        // Joined back.
+        if split.as_ref() == Some(&from) && to == full {
+            return whole(self);
+        }
+        // An operand from outside as column blocks: `[.., k]` into `[.., k, 1]`.
+        if let Some(v) = &split {
+            let col = to.len() == r + 1 && to[..r] == v[..r] && to[r] == 0 && from == v[..r];
+            if !col || self.made.iter().any(|(m, ..)| m.id == input.id) {
+                return false;
+            }
+            let k = match self.inputs.iter().position(|i| i.id == input.id) {
+                Some(k) => {
+                    self.inputs[k] = input.clone();
+                    k
+                }
+                None => {
+                    self.inputs.push(input.clone());
+                    self.inputs.len() - 1
+                }
+            };
+            self.made.push((out.clone(), DagSrc::Input(k), false));
+            return true;
+        }
+        false
+    }
+
     /// `kind` over `args` making `out`, if the forms hold: a row sum of a whole tensor whose
     /// dimensions before the summed one are 1, once; after it, rows alone; otherwise whole
     /// tensors, an addition, subtraction or product reading one column among them.
     fn link(&mut self, kind: u32, scalar: LinkScalar, args: &[&TensorIr], out: &TensorIr) -> bool {
         let sum = kind == sfpu_chain::SUM_ROWS;
-        if self.full.is_none() {
-            let of = if sum { args[0] } else { out };
-            self.full = Some(of.shape.to_vec());
-        }
+        self.set_full(if sum { args[0] } else { out });
         let Some(out_form) = self.form_of(out) else {
             return false;
         };
@@ -228,8 +330,21 @@ impl State {
         } else if out_form == Form::Row {
             self.summed && forms.iter().all(|&f| f == Form::Row)
         } else {
-            let cols = forms.iter().filter(|&&f| f == Form::Col).count();
+            let cols = forms
+                .iter()
+                .filter(|&&f| f == Form::Col || f == Form::Blocks)
+                .count();
+            // The graph's shape or its split view, every whole operand the result's (no mix of
+            // the two, which Burn would broadcast to neither).
+            let whole = args
+                .iter()
+                .zip(&forms)
+                .all(|(a, &f)| f != Form::Full || a.shape == out.shape);
+            let blocks = forms.contains(&Form::Blocks);
+            let split = self.split.as_ref().is_some_and(|v| v.shape == out.shape);
             out_form == Form::Full
+                && whole
+                && (!blocks || split)
                 && forms.iter().all(|&f| f != Form::Row)
                 && (cols == 0 || (cols == 1 && matches!(kind, kind::ADD | kind::SUB | kind::MUL)))
         };
@@ -239,6 +354,13 @@ impl State {
         let j = self.links.len();
         if !self.make(out, DagSrc::Link(j), out_form) {
             return false;
+        }
+        for (s, &f) in srcs.iter().zip(&forms) {
+            if let (DagSrc::Input(k), Form::Blocks) = (s, f) {
+                if !self.blocks.contains(k) {
+                    self.blocks.push(*k);
+                }
+            }
         }
         self.links.push(DagLink {
             kind,
@@ -271,13 +393,16 @@ impl State {
             OperationIr::BaseFloat(BaseOperationIr::Cast(CastOpIr { input, out }))
                 if input.dtype == DType::F32 && out.dtype == DType::F32 =>
             {
-                if self.full.is_none() {
-                    self.full = Some(input.shape.to_vec());
-                }
+                self.set_full(input);
                 match self.read(input) {
                     Some((src, f)) => self.make(out, src, f),
                     None => false,
                 }
+            }
+            OperationIr::BaseFloat(BaseOperationIr::Reshape(ShapeOpIr { input, out }))
+                if tt_kernels::tensor::column_blocks() =>
+            {
+                self.reshape(input, out)
             }
             OperationIr::NumericFloat(_, n) => match n {
                 NumericOperationIr::Add(BinaryOpIr { lhs, rhs, out }) => {
@@ -385,6 +510,8 @@ impl State {
             exact: self.exact.clone(),
             drops: self.drops.clone(),
             num_ops: self.ops,
+            split: self.full_ir.clone().zip(self.split.clone()),
+            blocks: self.blocks.clone(),
         })
     }
 }

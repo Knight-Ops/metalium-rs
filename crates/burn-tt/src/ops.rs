@@ -632,7 +632,7 @@ fn device_result(device: TtDevice, id: crate::server::BufferId, dims: [usize; 2]
 
 /// [`device_result`] for a tensor of `shape`, stored as `dims`
 /// (`crate::tensor::stored_dims`).
-fn device_result_shaped(
+pub(crate) fn device_result_shaped(
     device: TtDevice,
     id: crate::server::BufferId,
     dims: [usize; 2],
