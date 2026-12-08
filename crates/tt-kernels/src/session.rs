@@ -11178,6 +11178,12 @@ impl<T: Transport> Session<T> {
     /// product's where the unchosen blocks add exact zeros. An index at or past `b`'s blocks stops
     /// the mover (`DOMAIN`) before it reads. `a`'s row is packed first (`tensor::pack_row`); each
     /// job reads the indices' tile into a slot kept out of the arena while it is planned.
+    ///
+    /// **Several rows** (`a` of `t` rows, `2..=tensor::ROUTED_ROWS_MAX`): row `i` of the `[t, N]`
+    /// result is row `i` of `a` against the blocks of `ids`' row `row + i`, by the jobs the one-row
+    /// product of that row makes, so bit for bit `t` one-row products; one op (and one op packing
+    /// the rows, `tensor::pack_rows`) rather than `t` (`tensor::matmul_routed_rows`;
+    /// `docs/plans/inkling-loop.md` C3).
     #[allow(clippy::too_many_arguments)]
     pub fn matmul_routed(
         &mut self,
@@ -11233,9 +11239,13 @@ impl<T: Transport> Session<T> {
                 self.thin_stream_count
             });
         let units = units.max(1);
+        // One row packed as it always was; several rows each packed in one op.
         let packed = self
             .dram_state()
-            .and_then(|d| tensor::pack_row(&mut d.alloc, a, units))
+            .and_then(|d| match a.rows {
+                1 => tensor::pack_row(&mut d.alloc, a, units),
+                _ => tensor::pack_rows(&mut d.alloc, a, units),
+            })
             .and_then(|work| self.execute_on(work, units, RESET_BUDGET))?;
         // The indices' slot: the arena's last tile slot, out of every layout the jobs plan.
         let end = crate::l1::arena().end;
@@ -11243,7 +11253,11 @@ impl<T: Transport> Session<T> {
         let arena_was = crate::l1::set_arena_end(slot);
         let ring_was = (crate::l1::ring_end() > slot).then(|| crate::l1::set_ring_end(Some(slot)));
         let work = self.dram_state().and_then(|d| {
-            tensor::matmul_routed(
+            let routed = match a.rows {
+                1 => tensor::matmul_routed,
+                _ => tensor::matmul_routed_rows,
+            };
+            routed(
                 &mut d.alloc,
                 a,
                 &packed,
