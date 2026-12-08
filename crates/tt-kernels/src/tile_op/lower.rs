@@ -14,6 +14,7 @@
 //! | none | inner parallel | the row's tile for every item (`flags` 1) |
 //! | outer parallel | none | the column's tile as it lies (`READ_RUN_COL_AS_IT_LIES`), once a run where held |
 //! | outer parallel, wrapped | inner parallel | the wrapped rows, a `READ_RUN` a wrap (`tensor::block_reads`) |
+//! | column blocks of `by` tiles | none | tile row `t / by` for item `t`, as it lies (`READ_RUN_COL_AS_IT_LIES` over a grid `by` wide) |
 //! | parallel | reduction | each item's tiles in turn, row-major |
 //! | reduction | parallel | each item's tiles in turn, column-major (`flags` 4) |
 //!
@@ -279,6 +280,17 @@ fn read(
                         wrap: None,
                     },
                 ) if c == *inner => push(run_record(run.start, len, at, 1, ct, 0)),
+                // A column-block operand: item `t` (row-major over the domain) reads tile row
+                // `t / by` of the operand's one tile column, the column broadcast's count over a
+                // grid `by` tiles wide, its tile read as it lies.
+                (Dim::Blocks { by }, Dim::Fixed) if by > 0 && ct % by == 0 => push(run_record(
+                    run.start,
+                    len,
+                    at,
+                    record::READ_RUN_COL_AS_IT_LIES,
+                    by,
+                    0,
+                )),
                 (Dim::Iter { iter, wrap: None }, Dim::Fixed) if iter == *outer => {
                     let count = if held { 1 } else { len };
                     push(run_record(

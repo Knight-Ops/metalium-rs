@@ -36,7 +36,50 @@ pub fn eltwise_as(
     twin: Option<&DramTensor>,
     out: Option<tensor::Elem>,
 ) -> Result<Option<TileOp>> {
+    eltwise_spread(op, a, b, c, [0, 0], twin, out)
+}
+
+/// [`eltwise_as`] where `b` or `c` may be a **column-block** operand (`spread[0]` for `b`,
+/// `spread[1]` for `c`; `0` for an operand of `a`'s shape): `tensor::spread_cols`'s layout of a
+/// `[rows, k]` tensor beside `a` of `[rows, k by 32]`, each of its tiles read beside `by` of `a`'s
+/// tiles of one tile row ([`Dim::Blocks`]), every datum of a row of it the value that row's block
+/// takes. The program is the same-shape one: only which tile is read beside each of `a`'s
+/// changes, so the op is bit for bit the same op over the operand spread to `a`'s shape -- `x
+/// [rows, k, w] (op) s [rows, k, 1]` with `x` stored `[rows, k w]`. FP32 operands, whole tiles
+/// of `a`, the column-block operand whole.
+pub fn eltwise_spread(
+    op: Eltwise,
+    a: BlockOperand<'_>,
+    b: Option<BlockOperand<'_>>,
+    c: Option<BlockOperand<'_>>,
+    spread: [usize; 2],
+    twin: Option<&DramTensor>,
+    out: Option<tensor::Elem>,
+) -> Result<Option<TileOp>> {
     let what = "an element-wise op's block";
+    let spread_b = b.as_ref().map_or(0, |_| spread[0]);
+    let spread_c = c.as_ref().map_or(0, |_| spread[1]);
+    for (x, by) in [(b.as_ref(), spread_b), (c.as_ref(), spread_c)] {
+        let Some(x) = x.filter(|_| by > 0) else {
+            continue;
+        };
+        let [rt, ct] = [a.dims[0].div_ceil(32), a.dims[1] / 32];
+        let whole = x.at == [0, 0] && x.dims == [x.tensor.rows, x.tensor.cols];
+        if a.dims[1] % 32 != 0
+            || ct % by != 0
+            || !whole
+            || x.tensor.cols != 32
+            || x.tensor.rows != rt * (ct / by) * 32
+            || a.tensor.elem != tensor::Elem::F32
+            || x.tensor.elem != tensor::Elem::F32
+        {
+            return Err(TensorError::Shape(format!(
+                "a column-block operand [{}, {}] {:?} of {by}-tile blocks beside [{}, {}] {:?}: \
+                 FP32, whole tiles, a tile row for each block of each of the tile rows",
+                x.tensor.rows, x.tensor.cols, x.tensor.elem, a.dims[0], a.dims[1], a.tensor.elem
+            )));
+        }
+    }
     let reads: Vec<crate::graph::Declared> = [
         Some(a.tensor),
         b.as_ref().map(|b| b.tensor),
@@ -55,13 +98,24 @@ pub fn eltwise_as(
         b.map(|b| b.tensor_ref(what)).transpose()?,
         c.map(|c| c.tensor_ref(what)).transpose()?,
     );
-    let (a, b, c) = (
-        a.shape_only(),
-        b.map(|b| b.shape_only()),
-        c.map(|c| c.shape_only()),
+    // A column-block operand stands as `a`'s shape for what reads only shapes and types: the
+    // operand spread to `a`'s shape is what the op computes over.
+    let stand_in = |x: BlockOperand<'_>, by: usize| match by {
+        0 => x.shape_only(),
+        _ => a.shape_only(),
+    };
+    let (b, c) = (
+        b.map(|b| stand_in(b, spread_b)),
+        c.map(|c| stand_in(c, spread_c)),
     );
+    let a = a.shape_only();
     let (a, b, c) = (&a, b.as_ref(), c.as_ref());
     let (kind, bcast) = tensor::broadcast_of(op, a, b)?;
+    if (spread_b > 0 || spread_c > 0) && bcast != Broadcast::None {
+        return Err(TensorError::Shape(format!(
+            "element-wise {kind:#x} with {bcast:?} and a column-block operand"
+        )));
+    }
     // A chain with a row sum: its operands' rows checked (`tensor::reduction_rows`), its result
     // the tile row's one row.
     let reduction = crate::sfpu::chain::get(kind).and_then(|ch| ch.reduces());
@@ -134,6 +188,10 @@ pub fn eltwise_as(
         rows: Dim::of(0),
         cols: Dim::of(1),
     };
+    let blocks = |by: usize| TileMap {
+        rows: Dim::Blocks { by },
+        cols: Dim::Fixed,
+    };
     let mut accesses = vec![Access {
         layout: Layout::Tiles(ra),
         map: same,
@@ -142,6 +200,7 @@ pub fn eltwise_as(
     }];
     if let (Some(rb), Some(b)) = (rb, b) {
         let map = match bcast {
+            Broadcast::None if spread_b > 0 => blocks(spread_b),
             Broadcast::None => same,
             Broadcast::Row => TileMap {
                 rows: Dim::Fixed,
@@ -169,7 +228,10 @@ pub fn eltwise_as(
     if let (Some(rc), Some(c)) = (rc, c) {
         accesses.push(Access {
             layout: Layout::Tiles(rc),
-            map: same,
+            map: match spread_c {
+                0 => same,
+                by => blocks(by),
+            },
             elem: c.elem,
             live_rows: false,
         });

@@ -9175,6 +9175,67 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// `t` (`[rows, k]`) laid out as a column-block operand ([`tensor::spread_cols`]): a job an
+    /// output tile, on as many units as jobs. Its rows past `t`'s are undefined.
+    pub fn spread_cols(&mut self, t: &DramTensor) -> Result<DramTensor, TensorError> {
+        let work = tensor::spread_cols(&mut self.dram_state()?.alloc, t)?;
+        let units = work.jobs.len().clamp(1, self.units.len().max(1));
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
+    /// [`Session::eltwise3`] where `b` or `c` is a column-block operand (`spread`: its blocks'
+    /// tiles, `0` for an operand of `a`'s shape; [`crate::tile_op::eltwise_spread`]), made by
+    /// [`Session::spread_cols`]: bit for bit the op over that operand spread to `a`'s shape. A
+    /// one-row result writes its packed twin as [`Session::eltwise3`]'s does. Its padding is
+    /// undefined.
+    pub fn eltwise3_spread(
+        &mut self,
+        op: tensor::Eltwise,
+        a: &DramTensor,
+        b: Option<&DramTensor>,
+        c: Option<&DramTensor>,
+        spread: [usize; 2],
+    ) -> Result<DramTensor, TensorError> {
+        let op = op.in_mode(self.math);
+        let units = self.spread_for(tiles_of(a));
+        let units = self.follow_runs(a, units);
+        let overlap = self.overlap();
+        let twin = self.new_twin(a.rows, a.cols, tensor::output_elem(op.kind))?;
+        let alloc = &mut self.dram_state()?.alloc;
+        let whole = tensor::BlockOperand::whole;
+        let work = match crate::tile_op::eltwise_spread(
+            op,
+            whole(a),
+            b.map(whole),
+            c.map(whole),
+            spread,
+            twin.as_ref(),
+            None,
+        )
+        .and_then(|o| o.map(|mut o| o.build(alloc, units, overlap)).transpose())
+        {
+            Ok(Some(work)) => work,
+            other => {
+                if let Some(twin) = twin {
+                    self.free(twin)?;
+                }
+                other?;
+                return Err(TensorError::Shape(format!(
+                    "element-wise {:#x} with a column-block operand: no SFPU program computes it",
+                    op.kind
+                )));
+            }
+        };
+        let out = self.execute_on(work, units, RESET_BUDGET);
+        self.keep_twin(&out, twin)?;
+        let out = out?;
+        self.last_runs = Some((out.placement.clone(), tiles_of(&out), units));
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
     /// Copy raw datums from multiple resident inputs using logical geometry.
     pub fn repack_many(
         &mut self,
@@ -11327,14 +11388,26 @@ impl<T: Transport> Session<T> {
                 self.thin_stream_count
             });
         let units = units.max(1);
-        // One row packed as it always was; several rows each packed in one op.
-        let packed = self
-            .dram_state()
-            .and_then(|d| match a.rows {
-                1 => tensor::pack_row(&mut d.alloc, a, units),
-                _ => tensor::pack_rows(&mut d.alloc, a, units),
-            })
-            .and_then(|work| self.execute_on(work, units, RESET_BUDGET))?;
+        // One row packed as it always was -- or its packed twin read, where the element-wise op
+        // that made it wrote one ([`Session::set_packed_twins`]; an alias, which frees nothing);
+        // several rows each packed in one op.
+        let twin = match a.rows == 1 && tensor::column_blocks() {
+            true => self
+                .packed_twin(a)
+                .filter(|t| t.elem == a.elem)
+                .map(DramTensor::alias),
+            false => None,
+        };
+        let packed = match twin {
+            Some(twin) => twin,
+            None => self
+                .dram_state()
+                .and_then(|d| match a.rows {
+                    1 => tensor::pack_row(&mut d.alloc, a, units),
+                    _ => tensor::pack_rows(&mut d.alloc, a, units),
+                })
+                .and_then(|work| self.execute_on(work, units, RESET_BUDGET))?,
+        };
         // The indices' slot: the arena's last tile slot, out of every layout the jobs plan.
         let end = crate::l1::arena().end;
         let slot = (end - tt_isa::dm::TILE_SLOT) & !(tt_isa::dram::ALIGN - 1);

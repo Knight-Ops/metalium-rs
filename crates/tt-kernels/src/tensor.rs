@@ -9068,6 +9068,124 @@ pub fn repack(
 /// together.
 const REPACK_SLOTS: usize = 32;
 
+/// Whether element-wise ops take column-block operands (`docs/plans/inkling-loop.md` C4): an
+/// element-wise graph reads `x.reshape([.., k, w]) (op) s.reshape([.., k, 1])` as one op over `x`
+/// as it lies, `s` spread ([`spread_cols`]), and a one-row routed product reads its `A`'s packed
+/// twin where it has one. On; `TT_COLUMN_BLOCKS=0` off (the old path: the reshapes copy, the
+/// product packs its `A`), for the A/B on the card. A temporary knob: deleted with the verdict.
+pub fn column_blocks() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match COLUMN_BLOCKS.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var("TT_COLUMN_BLOCKS").map_or(true, |v| v != "0");
+            COLUMN_BLOCKS.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
+}
+
+/// [`column_blocks`] set for this process, whatever `TT_COLUMN_BLOCKS` says: gates comparing the
+/// two paths. Dev-facing.
+#[doc(hidden)]
+pub fn set_column_blocks(on: bool) {
+    COLUMN_BLOCKS.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 0: not read yet; 1: off; 2: on.
+static COLUMN_BLOCKS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+static PROBE_SPREAD_ROTATED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control for gates: [`spread_cols`] gives block `j` the column of block
+/// `(j + 1) % k`. Dev-facing.
+#[doc(hidden)]
+pub fn probe_spread_rotated(on: bool) {
+    PROBE_SPREAD_ROTATED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `t` (`[rows, k]`, 32-bit) laid out as a column-block operand (`tile_op::Dim::Blocks`,
+/// `tile_op::eltwise_spread`): `[ceil(rows / 32) k 32, 32]`, its tile `i k + j` holding, in every
+/// datum of its row `r`, `t`'s datum `(32 i + r, j)` -- the value row `32 i + r` takes over block
+/// `j` of a `[rows, k by 32]` tensor, a tile of it beside each of that block's `by` tiles. Rows
+/// past `t`'s are left undefined. A job an output tile: the source tile read, then two copies a
+/// row (`op::COPY_WORDS` with a source stride of 0: a face row of 16 datums from one), the tile
+/// written. Data movement only, bit for bit.
+pub fn spread_cols(alloc: &mut DramAlloc, t: &DramTensor) -> Result<Work> {
+    use tt_isa::dm::{face_index, op, TILE_DATA};
+    if t.rows == 0 || t.cols == 0 || !matches!(t.elem, Elem::F32 | Elem::I32) {
+        return Err(TensorError::Shape(format!(
+            "a column spread of [{}, {}] {:?}: 32-bit datums",
+            t.rows, t.cols, t.elem
+        )));
+    }
+    let mut req = crate::l1::Requirements::new(1);
+    let input = req.scratch("column spread source tile", TILE_SLOT, 64, 0..1);
+    let output = req.scratch("column spread destination tile", TILE_SLOT, 64, 0..1);
+    let layout = req
+        .plan(crate::l1::arena())
+        .map_err(|e| TensorError::Shape(e.to_string()))?;
+    let (input, output) = (layout.addr(input), layout.addr(output));
+    let (k, rt) = (t.cols, t.rows.div_ceil(32));
+    let out = DramTensor::alloc_elem(alloc, rt * k * 32, 32, t.elem)?;
+    let rotated = PROBE_SPREAD_ROTATED.load(std::sync::atomic::Ordering::Relaxed);
+    let mut jobs = Vec::new();
+    for i in 0..rt {
+        for j in 0..k {
+            let col = if rotated { (j + 1) % k } else { j };
+            let src = t.tile(i, col / 32);
+            let mut read = vec![[
+                op::READ,
+                src.channel().index() as u32,
+                0,
+                src.offset() as u32,
+                input as u32,
+                TILE_SLOT as u32,
+                0,
+                0,
+            ]];
+            for r in 0..32.min(t.rows - i * 32) {
+                let from = input + TILE_DATA + 4 * face_index(r, col % 32) as u64;
+                for half in 0..2 {
+                    read.push([
+                        op::COPY_WORDS,
+                        from as u32,
+                        (output + TILE_DATA + 4 * face_index(r, 16 * half) as u64) as u32,
+                        16,
+                        0,
+                        4,
+                        0,
+                        0,
+                    ]);
+                }
+            }
+            let write = vec![
+                [
+                    record::WRITE_RUN,
+                    (i * k + j) as u32,
+                    1,
+                    output as u32,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                out.tensor_ref().encode()[0],
+                out.tensor_ref().encode()[1],
+            ];
+            jobs.push(vec![Step::Transfer {
+                what: "column spread",
+                depth: 1,
+                batches: vec![TransferBatch { read, write }],
+            }]);
+        }
+    }
+    let desc = crate::graph::OpDesc::new("spread_cols", [t], [&out]);
+    Ok(Work { out, jobs, desc })
+}
+
 /// A `[1, n]` row of 32-bit datums `t` laid out `[rows, cols]` row-major (`cols` a multiple of 32,
 /// `rows` the fewest that hold `n`), the positions past `n` set to `fill`'s bits: a wide row's
 /// tiles, which hold one row of 32 each, folded into tiles that hold 32 (a 200,058-token
