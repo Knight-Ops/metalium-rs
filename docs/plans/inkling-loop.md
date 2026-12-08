@@ -384,6 +384,16 @@ configurations, the lone element-wise entries and the KV writes unchanged, and t
   retry and is killed by it.
 - **Risk:** medium.
 - **Gates:** conformance (burn-tt routing), `step12_mnist`, the standard set.
+- **Analysis (2026-12-08, P1 `1796754853`, before code):** the 487 lone entries (5.75 ms) are mostly a MoE visit's
+  glue, 48 a step each. One visit on one card (entries 42-56): the MoE norm (`rms_norm`, 16 us) then its `γ` multiply
+  run as a **block copy** (21.7 us, 1.0 ms a step); the router's F32 scores (`x·W` element-wise, then the column sum in
+  Flex's order: deliberate); and **between the routed `up` and `down` five entries, 77.6 us a visit, 3.7 ms a step**:
+  the activation chain (23.6), `mul + mul` with two native repacks (15.7), a lone `mul` (13.1), a reshape's native
+  repack (16.2) and `down`'s packed row (9.0) -- the activation, then `act.reshape([t, k, ff]) * w.reshape([t, k, 1])`
+  (each expert block's tiles scaled by its weight: `ff` = 36 tiles, so every tile has one scalar) and the reshape back.
+  A narrower, generic lever than the L2 epilogue: the weight scale as a chain operand (a scalar a tile, chosen by the
+  tile's block), so activation, scale and `down`'s `A` are one chain op writing the packed row: ~-2.7 ms (3.4%) one
+  card, more on two. `moe::routed_experts` serves Qwen4 the same. Built after C3, which changes the same function.
 
 ### C5. Long-context attention as one op
 
