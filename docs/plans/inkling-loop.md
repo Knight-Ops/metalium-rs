@@ -240,8 +240,8 @@ configurations, the lone element-wise entries and the KV writes unchanged, and t
 | 1 | C3 A chunk's rows through the MoE together | two cards, prefill | a chunk -20 to -27 ms (5-7%, after its whole-chunk profile); chunks of 16 unblocked | medium-high |
 | 2 | C4 Lone element-wise entries folded into neighbours | both, decode | -2.5 to -4.0 ms (3.1-5.0% / 2.9-4.7%) | medium |
 | 3 | C5 Long-context attention as one op | both, decode at 1,024+ positions | -10 to -18 ms at 1,024 positions (9-16%); 0 at 64 | high |
-| 4 | C6 The KV write as one op | both, decode | -2.0 to -3.0 ms (2.5-3.8% / 2.3-3.5%) | low-medium |
-| 5 | C7 Zero blocks skipped by the compute roles | two cards, decode | -3 to -5 ms (3.5-5.9%), after a two-card pipeline profile | high |
+| killed | ~~C6 The KV write as one op~~ | both, decode | **-1.97 ms (-2.47%), under 3%** | |
+| 4 | C7 Zero blocks skipped by the compute roles | two cards, decode | -3 to -5 ms (3.5-5.9%), after a two-card pipeline profile | high |
 
 ### C1. Planned residency on mesh traces
 
@@ -409,6 +409,10 @@ configurations, the lone element-wise entries and the KV writes unchanged, and t
 - **Lever:** K and V cast and scattered into their rows by one op a visit.
 - **Predicted:** -2.0 to -3.0 ms (2.5-3.8%), at the kill line; it lands only if it measures 3% or more.
 - **Risk:** low-medium. **Gates:** step273, the standard set.
+- [x] **Result (2026-12-08): killed, under the kill line.** Built on ttsim by a parallel agent (`step308`, bit for bit,
+  negative controls; branch `worktree-agent-aa6558d64bdc65705`, not merged): the two repacks a visit written away by one
+  segment scatter each. One card, BFP4, ABBA 77.771 / 79.736 / 79.748 / 77.767 ms (`1796762440`-`1796762984`):
+  **-1.97 ms (-2.47%)**; two cards not run (the class is the same, ~2.3% of 85.4). failed-approaches row.
 
 ### C7. Zero blocks skipped by the compute roles (two cards)
 

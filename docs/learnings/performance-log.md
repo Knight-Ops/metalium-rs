@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: C3's whole chunk, and C6 killed](#inkling-2-mini-c3s-whole-chunk-and-c6-killed-2026-12-08-cards-0-and-1) | 2026-12-08 | a two-card chunk by class (405 ms, 44.5 GB; routed 120.6 ms, bytes-bound, half zero blocks); the dense chunk +44% on one card; the KV write as one segment scatter -2.47%, killed |
 | [Inkling 2 Mini: C2's first measurement](#inkling-2-mini-c2s-first-measurement-2026-12-08-card-0) | 2026-12-08 | the residual mix's `P S` already on 72 units; `S`'s padding refills bounded at -2.66 ms (-3.34%) one card; to the backlog |
 | [Inkling 2 Mini: C1, planned residency on mesh traces](#inkling-2-mini-c1-planned-residency-on-mesh-traces-2026-12-08-cards-0-and-1) | 2026-12-08 | each card plans its own mesh capture, what the exchanges move kept in GDDR: two cards 90.49 -> 85.38 ms (-5.65%), the same tokens; one card unchanged (digests equal); re-profiled, barrier + control 27.5% |
 | [Inkling 2 Mini: the loop's baseline profile](#inkling-2-mini-the-loops-baseline-profile-2026-12-08-cards-0-and-1) | 2026-12-08 | 79.7 / 90.6 ms profiled and ablated: floors 11%, a coupled valley, the ranked cards in inkling-loop.md |
@@ -520,6 +521,20 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: C3's whole chunk, and C6 killed (2026-12-08, cards 0 and 1)
+
+[inkling-loop.md](../plans/inkling-loop.md) cards C3 and C6, release, performance contract (BFP4 one card, BFP8 two),
+`inkling_traced_generation`, block choices pinned, `TT_PROBE_TRACE_DIGEST=1`. New: `TT_GEN_PREFILLS=n`, n timed
+prefills of a 56-token prompt (seven chunks of 8).
+
+| Run | What | Result |
+|---|---|---|
+| `1796760175` | Two cards, `--profile`, 120 prefills (846 chunk replays) | `Chunk(8)` 405.2 ms, all 10,895 entries stamped: data 63.5%, 44.5 GB read; the routed products 120.6 ms (88.3 data), 31.7 GB, about half zero blocks |
+| `1796761812` | One card, chunks through the dense experts (probe) | prefill 3,473.5 ms; decode 79.68 |
+| `1796762069` | One card, routed (baseline) | prefill **2,412.7 ms** (345 ms a chunk); decode 79.71 |
+| `1796762440`, `1796762984` | One card, C6 (the KV write as one segment scatter) | 77.771 / 77.767 ms |
+| `1796762621`, `1796762803` | One card, C6 off (`TT_KV_WRITE_FUSED=0`) | 79.736 / 79.748 ms: **-1.97 ms (-2.47%)**, killed |
 
 ## Inkling 2 Mini: C2's first measurement (2026-12-08, card 0)
 
