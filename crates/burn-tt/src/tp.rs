@@ -855,6 +855,16 @@ pub fn probe_exchange_meter(device: crate::TtDevice, on: bool) -> Result<Vec<Tra
     crate::server::run(device, move |e, _| e.probe_exchange_meter(on))
 }
 
+/// How [`TpEngine::begin_mesh_trace`] opens a capture on both cards (`Mesh::begin_trace` and its
+/// residency forms).
+#[derive(Copy, Clone)]
+enum Begin {
+    Plain,
+    Planning,
+    Planned(u64),
+    Cached(u64),
+}
+
 impl<T: Transport> TpEngine<T>
 where
     Session<T>: Send,
@@ -1157,6 +1167,46 @@ where
         self.exchanges += 1;
         self.placed.insert(id, Placed::Rep(p.ids));
         Ok(())
+    }
+
+    /// Open a capture on both cards as `begin` says: `false`, opening nothing, where a planned
+    /// or cached capture finds no plan on either card.
+    fn begin_mesh_trace(&mut self, begin: Begin) -> Result<bool, TtError> {
+        if self.capturing.is_some() {
+            return Err(TtError::Device(
+                "tensor parallelism: a capture is open".into(),
+            ));
+        }
+        // Another trace's split result stays split: each replay of that trace rewrites each
+        // card's own columns alone, so a join made now would be stale at this capture's next
+        // replay. An op of the capture that reads it whole joins it inside the capture
+        // (`gather_for`), and each replay joins it again. Every other split result is joined
+        // now: nothing rewrites it.
+        let left: Vec<(BufferId, Pending)> = self
+            .split_outputs
+            .values()
+            .flatten()
+            .filter(
+                |(id, p)| matches!(self.placed.get(id), Some(Placed::Pending(q)) if q.ids == p.ids),
+            )
+            .cloned()
+            .collect();
+        let kept: Vec<BufferId> = left.iter().map(|(id, _)| *id).collect();
+        self.gather_all_but(&kept)?;
+        self.idle()?;
+        let begun = match begin {
+            Begin::Plain => self.mesh.begin_trace().map(|()| true),
+            Begin::Planning => self.mesh.begin_trace_planning().map(|()| true),
+            Begin::Planned(key) => self.mesh.begin_trace_planned(key),
+            Begin::Cached(key) => self.mesh.begin_trace_cached(key),
+        }?;
+        if !begun {
+            return Ok(false);
+        }
+        self.left_split = left;
+        self.next_capture += 1;
+        self.capturing = Some(self.next_capture);
+        Ok(true)
     }
 
     /// Every split result but `kept` gathered (in the order they were made): before a capture
@@ -4249,14 +4299,11 @@ where
         }
         Ok(())
     }
+    /// Each card plans its own captures (`Mesh::begin_trace_planning`): a plan per card, the
+    /// tensors the exchanges move kept in GDDR.
     fn set_residency(&mut self, bytes: u64) -> Result<(), TtError> {
-        if bytes != 0 {
-            return Err(TtError::unsupported(
-                "tensor parallelism: planned L1 residency (each card would plan its own)",
-            ));
-        }
         for c in 0..2 {
-            self.mesh.card(c).set_residency(0);
+            self.mesh.card(c).set_residency(bytes);
         }
         Ok(())
     }
@@ -4312,36 +4359,25 @@ where
     }
 
     fn begin_trace(&mut self) -> Result<(), TtError> {
-        if self.capturing.is_some() {
-            return Err(TtError::Device(
-                "tensor parallelism: a capture is open".into(),
-            ));
-        }
-        // Another trace's split result stays split: each replay of that trace rewrites each
-        // card's own columns alone, so a join made now would be stale at this capture's next
-        // replay. An op of the capture that reads it whole joins it inside the capture
-        // (`gather_for`), and each replay joins it again. Every other split result is joined
-        // now: nothing rewrites it.
-        let left: Vec<(BufferId, Pending)> = self
-            .split_outputs
-            .values()
-            .flatten()
-            .filter(
-                |(id, p)| matches!(self.placed.get(id), Some(Placed::Pending(q)) if q.ids == p.ids),
-            )
-            .cloned()
-            .collect();
-        let kept: Vec<BufferId> = left.iter().map(|(id, _)| *id).collect();
-        self.gather_all_but(&kept)?;
-        self.idle()?;
-        self.mesh.begin_trace()?;
-        self.left_split = left;
-        self.next_capture += 1;
-        self.capturing = Some(self.next_capture);
-        Ok(())
+        self.begin_mesh_trace(Begin::Plain).map(|_| ())
     }
     fn begin_trace_planning(&mut self) -> Result<(), TtError> {
-        self.begin_trace()
+        self.begin_mesh_trace(Begin::Planning).map(|_| ())
+    }
+    fn begin_trace_planned(&mut self, key: u64) -> Result<bool, TtError> {
+        if !self.mesh.has_pending_plan() {
+            return Ok(false);
+        }
+        self.begin_mesh_trace(Begin::Planned(key))
+    }
+    fn begin_trace_cached(&mut self, key: u64) -> Result<bool, TtError> {
+        if !(0..2).any(|c| self.mesh.card(c).has_plan(key)) {
+            return Ok(false);
+        }
+        self.begin_mesh_trace(Begin::Cached(key))
+    }
+    fn has_pending_plan(&mut self) -> Result<bool, TtError> {
+        Ok(self.mesh.has_pending_plan())
     }
     fn end_trace(&mut self) -> Result<u64, TtError> {
         let k = self

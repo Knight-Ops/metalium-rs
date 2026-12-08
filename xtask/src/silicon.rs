@@ -189,6 +189,10 @@ const LONG: &[(&str, u64)] = &[
         1800,
     ),
     ("silicon_serve::inkling_serves_on_two_cards", 9000),
+    // Inkling 2 Mini's decode bench (docs/plans/inkling-loop.md): on two cards under `--profile`,
+    // a plan pass and a planned capture a trace, 1,007 s (`1796757350`); a run killed at its limit
+    // mid-capture wedges both cards' uploads until a reset.
+    ("silicon_bench_models::inkling_traced_generation", 1800),
     // T5 (cards 0 and 1): Inkling 2 Mini loaded and traced twice (BFP4 on card 0, then on both),
     // or with BFP8 experts on both after burn-flex's emulated teacher-forced run.
     (

@@ -441,6 +441,15 @@ impl DramAlloc {
         out
     }
 
+    /// `f`'s allocations kept out of the capture's log ([`DramAlloc::logged`]): not the capture's
+    /// tensors, as if allocated before it began.
+    pub(crate) fn unlogged<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let log = self.log.take();
+        let out = f(self);
+        self.log = log;
+        out
+    }
+
     /// The host wrote `p` during the capture: as an upload, its slots are never given to the pool.
     pub(crate) fn note_host_written(&mut self, p: &Placement) {
         if let Some(pool) = self.pool.as_mut() {

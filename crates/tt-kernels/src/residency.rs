@@ -153,6 +153,9 @@ pub struct Tensor {
     pub slot_bytes: u64,
     /// Freed before the capture ended: made and used up inside it -- not its output or state.
     pub internal: bool,
+    /// An agent outside the session's movers (the mesh's E1s, `graph::OpDesc::moved_by`) reads
+    /// or writes it in GDDR at some op, unseen by the streams ([`Reason::Agent`]).
+    pub agent: bool,
     /// Its uses, in op order.
     pub uses: Vec<Use>,
 }
@@ -284,10 +287,11 @@ impl Graph {
         for t in &self.tensors {
             writeln!(
                 w,
-                "tensor\t{}\t{}\t{}",
+                "tensor\t{}\t{}\t{}\t{}",
                 t.tiles,
                 t.slot_bytes,
-                u8::from(t.internal)
+                u8::from(t.internal),
+                u8::from(t.agent)
             )?;
             for u in &t.uses {
                 writeln!(
@@ -351,6 +355,7 @@ impl Graph {
                     tiles: num(f[1])? as usize,
                     slot_bytes: num(f[2])?,
                     internal: f[3] == "1",
+                    agent: f.get(4) == Some(&"1"),
                     uses: Vec::new(),
                 }),
                 "use" => {
@@ -633,6 +638,7 @@ impl Graph {
                     .iter()
                     .chain(&c.pooled)
                     .any(|f| f.owned() && f.same_serial(p)),
+                agent: false,
                 uses: Vec::new(),
             })
             .collect();
@@ -726,6 +732,19 @@ impl Graph {
             for (t, use_) in uses {
                 tensors[t].uses.push(use_);
             }
+            // An op whose tensors an agent outside the session's movers moves (the mesh's E1s,
+            // `OpDesc::moved_by`) reads and writes them in GDDR, unseen by the streams walked
+            // above: each stays there, never resident and never dropped.
+            if rec.desc.agent.is_some() {
+                for d in rec.desc.reads.iter().chain(&rec.desc.writes) {
+                    for &(channel, base, _) in &d.gddr {
+                        let at = u32::try_from(base).ok();
+                        if let Some((t, _)) = at.and_then(|o| index.find(channel.into(), o)) {
+                            tensors[t].agent = true;
+                        }
+                    }
+                }
+            }
             ops.push(Op {
                 label: rec.label,
                 what: rec.what,
@@ -757,6 +776,8 @@ impl Graph {
 /// Why a tensor stays in GDDR.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Reason {
+    /// An agent outside the session's movers reads or writes it in GDDR ([`Tensor::agent`]).
+    Agent,
     /// Still live when the capture ended: its output or state.
     Output,
     /// No op reads it.
@@ -1063,7 +1084,9 @@ impl Plan {
             .tensors
             .iter()
             .map(|t| {
-                if !t.internal {
+                if t.agent {
+                    Some(Reason::Agent)
+                } else if !t.internal {
                     Some(Reason::Output)
                 } else if !t.uses.iter().any(Use::reads) {
                     Some(Reason::NeverRead)
@@ -1302,6 +1325,7 @@ impl Plan {
         for &t in &self.dropped {
             let tensor = &g.tensors[t];
             let needed = !tensor.internal
+                || tensor.agent
                 || tensor.uses.iter().any(|u| u.reads() || !u.plain)
                 || matches!(self.place.get(t), Some(Place::Resident { .. }));
             if needed {
@@ -2282,7 +2306,9 @@ impl Plan {
             .tensors
             .iter()
             .map(|t| {
-                if !t.internal {
+                if t.agent {
+                    Some(Reason::Agent)
+                } else if !t.internal {
                     Some(Reason::Output)
                 } else if !t.uses.iter().any(Use::reads) {
                     Some(Reason::NeverRead)
@@ -2514,7 +2540,9 @@ impl Plan {
             .tensors
             .iter()
             .map(|t| {
-                if !t.internal {
+                if t.agent {
+                    Some(Reason::Agent)
+                } else if !t.internal {
                     Some(Reason::Output)
                 } else if !t.uses.iter().any(Use::reads) {
                     Some(Reason::NeverRead)
@@ -2984,6 +3012,7 @@ mod tests {
                 tiles: n,
                 slot_bytes: SLOT,
                 internal: true,
+                agent: false,
                 uses: Vec::new(),
             })
             .collect();
@@ -3279,6 +3308,40 @@ mod tests {
         assert_eq!(p.place[1], Place::Gddr(Reason::NoPath));
         assert!(matches!(p.place[4], Place::Resident { .. }));
         p.check(&g).unwrap();
+    }
+
+    /// A tensor an outside agent moves (a mesh exchange's partial, which a sum on the card also
+    /// reads, and one the E1 alone reads) stays in GDDR, its writes kept: the agent finds it
+    /// there. **Control:** without the mark, the first would be resident and the second's writes
+    /// dropped.
+    #[test]
+    fn tensors_an_agent_moves_stay_in_gddr() {
+        let g = graph(
+            &[1, 1, 1],
+            &[
+                ("p", &[(0, 0, true, &[0]), (1, 0, true, &[0])]),
+                ("x", &[]),
+                ("s", &[(0, 0, false, &[0]), (2, 0, true, &[0])]),
+                ("o", &[(2, 0, false, &[0])]),
+            ],
+        );
+        let unmarked = Plan::make(&g, tt_isa::l1::DATA.end, |_, _| true);
+        assert!(matches!(unmarked.place[0], Place::Resident { .. }));
+        assert!(unmarked.dropped.contains(&1));
+        let mut marked = g.clone();
+        marked.tensors[0].agent = true;
+        marked.tensors[1].agent = true;
+        let p = Plan::make(&marked, tt_isa::l1::DATA.end, |_, _| true);
+        assert_eq!(p.place[0], Place::Gddr(Reason::Agent));
+        assert_eq!(p.place[1], Place::Gddr(Reason::Agent));
+        assert!(p.dropped.is_empty());
+        assert!(matches!(p.place[2], Place::Resident { .. }));
+        p.check(&marked).unwrap();
+        // A plan that drops an agent's tensor is refused.
+        assert!(matches!(
+            unmarked.check(&marked),
+            Err(Hazard::ReadDropped { .. })
+        ));
     }
 
     /// A tensor that one op both reads and writes, or that is read before it is written, stays.
@@ -3630,6 +3693,7 @@ mod tests {
             tiles: 2,
             slot_bytes: SLOT,
             internal: true,
+            agent: false,
             uses: vec![u(vec![one(0, &[0]), one(1, &[1])]), u(vec![one(0, &[1])])],
         };
         assert_eq!(t.bytes_a_unit(), (2 * SLOT).div_ceil(ALIGN) * ALIGN);

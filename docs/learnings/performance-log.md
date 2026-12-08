@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: C1, planned residency on mesh traces](#inkling-2-mini-c1-planned-residency-on-mesh-traces-2026-12-08-cards-0-and-1) | 2026-12-08 | each card plans its own mesh capture, what the exchanges move kept in GDDR: two cards 90.49 -> 85.38 ms (-5.65%), the same tokens; one card unchanged (digests equal); re-profiled, barrier + control 27.5% |
 | [Inkling 2 Mini: the loop's baseline profile](#inkling-2-mini-the-loops-baseline-profile-2026-12-08-cards-0-and-1) | 2026-12-08 | 79.7 / 90.6 ms profiled and ablated: floors 11%, a coupled valley, the ranked cards in inkling-loop.md |
 | [A trace build cut](#a-trace-build-cut-2026-12-08-cards-0-and-1) | 2026-12-08 | Qwen4's two-card build 388.8 -> 214.7 s and four layers 56.5 -> 36.3 s, every digest unchanged: both cards end captures at once, streams stored by DMA, plan passes not stored, analysis linear and parallel. Fewer warm-ups killed: they change trace words ([trace-build.md](../plans/trace-build.md)) |
 | [A trace build by sub-stage](#a-trace-build-by-sub-stage-2026-12-07-cards-0-and-1) | 2026-12-07 | Qwen4 warm builds taken apart. Store is the BAR at 0.14 GB/s plus host encoding. Analysis is `Dependencies`, roughly linear in entries. Two cards end captures one after the other. Plan passes are stored and dropped. Warm-ups keep nothing. Per-replay host streaming bounded at 8.6-11.6% of a step ([trace-build.md](../plans/trace-build.md)) |
@@ -518,6 +519,34 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: C1, planned residency on mesh traces (2026-12-08, cards 0 and 1)
+
+Card C1 of [inkling-loop.md](../plans/inkling-loop.md): each card plans L1 residency over its own mesh capture (a plan
+pass, then a planned capture; a kept plan applied in one), and every tensor an exchange declares (`OpDesc::agent`,
+E1 moves it in GDDR) stays in GDDR (`residency::Reason::Agent`). Git `b732a93` + C1, release, performance contract
+(BFP4 experts on card 0, BFP8 on cards 0 and 1), `silicon_bench_models::inkling_traced_generation`, block choices
+pinned, `TT_PROBE_TRACE_DIGEST=1`.
+
+| Run | What | Result |
+|---|---|---|
+| `1796742967` | B1, two cards, C1 | 85.318 ms; build 202.1 s |
+| `1796743356` | A1, two cards, baseline | 90.529 ms; build 98.4 s |
+| `1796743552` | A2, two cards, baseline | 90.460 ms |
+| `1796743800` | B2, two cards, C1 | 85.432 ms; **-5.12 ms (-5.65%)**, bench-diff 0.942 / 0.944, the same tokens |
+| `1796744102` | Two cards, C1, `TT_RESIDENCY=0` | 90.574 ms, `Step` and `Chunk` digests the baseline's |
+| `1796744298` | One card, C1 | 79.673 ms, every digest the baseline's (`1796699831`) |
+| `1796754853` | One card, `--profile` | 86.38 ms of spans, 3,691 entries: the baseline profile again |
+| `1796757350` | Two cards, `--profile` | `Step(64)` 90.99 ms a replay on the card (95.97), 92.12 / 92.00 ms of spans (97.01 / 96.82), 8,107 MB read (9,335); barrier 16.86 ms (18.3%), control 8.49 (9.2%); `Chunk(8)` 405.2 ms, unchanged |
+
+The step's trace planned on both cards (entries 5.15M -> 4.51M words, its GDDR 174.7 -> 154.0 MB); the chunk's planned
+capture is refused on card 0 (`op 7804's transfer side grows past a batch's room`, as on one card) and is captured
+plainly. Gates: `silicon_tp_inkling` (`1796744502`; its context probe failed on the known exchange-list overflow at
+2,048 positions, roadmap), `silicon_serve::inkling_serves_on_two_cards` (`1796749281`), `silicon_tp_decode`
+(`1796750119`), `step278_inkling` (`1796750635`), `step12_mnist` (`1796754384`), conformance. Under `--profile` the
+two-card bench now takes 1,007 s, past `cargo xtask bench`'s 900 s default: its first P2 was killed mid-capture
+(`1796755406`), which wedged the next run's uploads (`1796756324`, `descriptor 1 did not finish`) until `tt-smi -r`
+(silicon-operating-notes); the bench now has 1,800 s in `xtask`'s `LONG` table.
 
 ## Inkling 2 Mini: the loop's baseline profile (2026-12-08, cards 0 and 1)
 

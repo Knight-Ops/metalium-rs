@@ -3823,7 +3823,9 @@ impl<T: Transport> Session<T> {
     /// [`Session::empty`] from the allocator's free space, never a capture's pool of slots its
     /// earlier ops freed (whose readers a replay runs unsynced): a tensor-parallel engine's
     /// gather reserve, written by the other card's E1 (`burn_tt::tp`). Allocated in a capture,
-    /// it stays allocated past the trace's release until freed.
+    /// it stays allocated past the trace's release until freed, and is not the capture's own
+    /// tensor (its log leaves it out): a later capture of the same graph, which finds it
+    /// allocated, sees the same tensors (a residency plan pass and the capture applying its plan).
     pub fn empty_outside_pool(
         &mut self,
         rows: usize,
@@ -3832,7 +3834,7 @@ impl<T: Transport> Session<T> {
     ) -> Result<DramTensor, TensorError> {
         self.dram_state()?
             .alloc
-            .uploading(|a| DramTensor::alloc_elem(a, rows, cols, elem))
+            .uploading(|a| a.unlogged(|a| DramTensor::alloc_elem(a, rows, cols, elem)))
     }
 
     /// Convert resident F32 data to physically packed BF16 using ties-even.
@@ -13138,6 +13140,45 @@ impl<T: Transport> Session<T> {
             return Ok(false);
         };
         self.begin_applied(applied, Some(key))
+    }
+
+    /// Why the planned capture open stopped applying its plan, if it did: it queues no op more,
+    /// and its [`Session::end_trace`] refuses it ([`TraceError::Planned`]).
+    pub fn plan_stopped(&self) -> Option<&str> {
+        self.capture
+            .as_ref()
+            .filter(|c| c.planned)
+            .and_then(|c| c.plan_mismatch.as_deref())
+    }
+
+    /// In a planned capture, whether an op of `steps` on the first unit that moves no tensor (a
+    /// mesh exchange's signals) is its plan's next op. Where it is not, the plan stops here, as it
+    /// would were the op queued ([`Session::plan_stopped`]): for a caller that must know before it
+    /// does what cannot be taken back (the mesh, before loading its senders). `true` outside one.
+    pub(crate) fn plan_takes_signal(&mut self, steps: Vec<Step>) -> bool {
+        let Some(c) = self.capture.as_mut().filter(|c| c.planned) else {
+            return true;
+        };
+        let Some(applied) = c.applied.as_ref() else {
+            return c.plan_mismatch.is_none();
+        };
+        let k = c.ops.len();
+        let takes = applied.shapes.get(k) == Some(&shape_of(&[steps]))
+            && applied
+                .graph
+                .ops
+                .get(k)
+                .is_some_and(|o| o.tensors.is_empty());
+        if !takes {
+            c.plan_mismatch = Some(format!("op {k} is laid out unlike the plan pass's"));
+            c.applied = None;
+        }
+        takes
+    }
+
+    /// Whether [`Session::begin_trace_cached`] would apply a plan kept under `key`.
+    pub fn has_plan(&self, key: u64) -> bool {
+        self.residency_region != 0 && self.plans.contains_key(&key)
     }
 
     /// Begin a capture applying `applied`, cached under `key` if it holds.

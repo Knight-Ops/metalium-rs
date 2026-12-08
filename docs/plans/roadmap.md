@@ -392,7 +392,8 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   barriers on both sides; the mesh exchange declares its tensors, `moved_by("E1")`). `step283` passes under
   `TT_PROBE_L2_GRAPH=1` on silicon, and the 1.7B decode is flat against `main` (ABBA, 7.51 against 7.53 ms). Open:
   **the L1 half** (planned captures' resident
-  tensors are not checked yet, and the plan must refuse agent-moved tensors); ordering inside a joined op (Inkling).
+  tensors are not checked yet; agent-moved tensors now stay in GDDR and a plan that drops one is refused,
+  `residency::Reason::Agent`, 2026-12-08, [inkling-loop.md](inkling-loop.md) C1); ordering inside a joined op (Inkling).
 - [ ] **G1, multicast channels and L1-sharded activations between products** (W2's L2 boxes). 2026-11-26: a strip
   in one NC entry built (the multicast +50%, products +0-1%); rows off the gap and W2's (2) bounded out; the `A`
   senders' gathers bind (+9% / +17% without them). `[7,8,7]` multicast 80.7 / 86.1 TFLOPS, the best HiFi2 H1.
@@ -437,14 +438,15 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
 - [ ] **Gemma 4 E4B (Nemotron-3.5-Bolt) and MOSS-Image traced.**
 - [ ] **Inkling 2 Mini** ([inkling-2-mini.md](inkling-2-mini.md)): a looped mixture-of-experts decoder (24 layers,
   the middle 12 three times; 128 experts, top 8). Correct on burn-flex and on the card, traced, performance contract:
-  **79.7 ms a step** on one card with BFP4 experts and **90.6 ms** on two cards with BFP8 experts (T5; top-1 99.22%
-  against HuggingFace), 2026-12-08 (`1796699037`, `1796699269`); served over two cards (`tt-serve`), 113.9 ms after
+  **79.7 ms a step** on one card with BFP4 experts and **85.4 ms** on two cards with BFP8 experts (T5; top-1 99.22%
+  against HuggingFace), 2026-12-08 (`1796699037`; `1796742967`/`1796743800`, planned residency on the mesh, C1, from 90.6); served over two cards (`tt-serve`), 113.9 ms after
   1,024 tokens and ~16 tokens/s of prefill. History: 312 ms with every expert computed (2026-11-26), then routing,
   residency, attention as one op and the G2 fusers ([inkling-speed.md](inkling-speed.md)).
   **Next: [the improvement loop](inkling-loop.md)**: floors 8.8 / 9.7 ms (11% of each step), a coupled valley
-  with greedy sub-spans; ranked cards, top three: planned residency on mesh traces (two cards, -4 to -5.5 ms), the
-  attention residual mix across units (both, -3 to -5.5 ms), a chunk's rows through the MoE together (prefill, a
-  chunk -25-50%; chunks of 16 and 4,096 positions unblocked).
+  with greedy sub-spans; ranked cards. ~~C1, planned residency on mesh traces~~: kept, -5.65% on two cards. Top
+  three now: the attention residual mix across units (both, -3 to -5.5 ms), a chunk's rows through the MoE together
+  (prefill, a chunk -25-50%; chunks of 16 and 4,096 positions unblocked), lone element-wise entries folded (both, -2.5
+  to -4 ms).
 - [ ] **Qwen4-35B-A3B** ([qwen4-35b-a3b.md](qwen4-35b-a3b.md), 2026-12-04): Gated DeltaNet + QSA attention,
   256-expert MoE with a shared expert, 4-stream hyper-connections and an n-gram table kept on the host SSD
   ([ADR 0007](../adr/0007-ngram-embedding-tables-stay-host-resident.md)); the FP8 checkpoint, BFP8 experts dealt by
