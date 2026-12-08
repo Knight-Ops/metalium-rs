@@ -73,6 +73,7 @@ stable name matters ([test tiers](docs/learnings/test-tiers.md#burn-flex-on-ever
 | [`tt-ttsim-sys`](crates/tt-ttsim-sys), [`tt-ttsim`](crates/tt-ttsim) | no | The simulator binding and its `Transport`. |
 | [`tt-tests`](crates/tt-tests) | no | Every cross-crate gate, on ttsim or on silicon. |
 | [`tt-models`](crates/tt-models) | no | The model ladder: pretrained ResNet-18, ViT-Tiny and SmolLM2 on `burn-tt`, checked against `burn-flex`; mixed-precision plans. |
+| [`tt-serve`](crates/tt-serve) | no | An OpenAI-compatible HTTP server for `tt-models`' language models (SmolLM2-1.7B, Qwen3.5-4B on a card; the 1.7B and Inkling 2 Mini on two). |
 | [`xtask`](xtask) | no | Fetching pins, generators, ship check, silicon runner. |
 
 **Dev-only crates never reach a shipped artifact.** `cargo xtask check-no-sim-in-ship`

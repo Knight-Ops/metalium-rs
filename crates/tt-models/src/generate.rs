@@ -109,14 +109,17 @@ pub enum Sampler {
     Greedy,
     /// A draw from `softmax(logits / temperature)` over what top-k and then top-p keep, in that
     /// order (as `transformers`' warpers apply them):
-    /// - `top_k`: the `k` largest logits, exactly `k` (a logit tied with the `k`-th largest past
-    ///   them is left out, where `transformers` keeps it), at most `SORT_MAX / 2` (512); without
-    ///   it, the 512 largest (all of a vocabulary that small; past it, a token outside them has a
-    ///   probability no normal temperature leaves above ~`1 / vocab`);
-    /// - `top_p`: of those, by probability, the fewest whose total reaches `p`;
-    /// - the draw: the first kept token, largest first, whose running total of the kept
-    ///   probabilities passes a uniform `u` in `[0, 1)`, one a step from a generator seeded with
-    ///   `seed` on the host.
+    /// - `top_k`: the `k` largest logits and any equal to the `k`-th (`transformers` keeps ties
+    ///   too); without it, every token;
+    /// - `top_p`: of those, by probability, the fewest whose total reaches `p`, and any as
+    ///   likely as the last of them;
+    /// - the draw: Gumbel-max, the largest of `logits / temperature + g` over the kept tokens,
+    ///   `g` a Gumbel draw a token from a generator seeded with `seed` on the host
+    ///   ([`Draws::gumbel`]): exactly a draw from the kept tokens' softmax, with no sort and no
+    ///   cumulative sum.
+    ///
+    /// The cut-offs are found to [`CUT_RESOLUTION`] of a logit ([`choose`]): a token that close
+    /// to the edge of the kept set is kept with it, as a tie is.
     Sample {
         temperature: f32,
         top_k: Option<usize>,
@@ -131,46 +134,282 @@ impl Sampler {
     }
 }
 
+/// How far below the largest logit (after temperature) a token can still be drawn: a Gumbel draw
+/// from [`Draws::gumbel`] lies in about `[-2.86, 17.33]` (its uniforms in `[2^-25, 1 - 2^-25]`), so a
+/// token more than ~20.2 below the largest never wins the draw. The cut-offs are searched in the
+/// `REACH` below the largest; tokens past it are kept or not as the search ends, and are never
+/// drawn either way.
+pub const REACH: f32 = 32.0;
+
+/// Halvings of [`REACH`] a cut-off's search takes.
+pub const CUT_HALVINGS: usize = 20;
+
+/// The resolution, in logits after temperature, to which [`choose`] finds its cut-offs
+/// (`REACH / 2^CUT_HALVINGS`, ~3.1e-5: a probability within ~0.003% of the edge token's).
+pub const CUT_RESOLUTION: f32 = REACH / (1u32 << CUT_HALVINGS) as f32;
+
+/// Columns of the layout [`choose`] searches a wide row in: a `[1, vocab]` row past this many is
+/// laid out `[ceil(vocab / DENSE), DENSE]` (row-major, the tail `-inf`), whose tiles hold 32 rows
+/// each where the single row's hold one: an eager op's host work is by the tile (a 200,058-token
+/// row is 6,252 tiles one way, 224 the other).
+pub const DENSE: usize = 1024;
+
+/// The `[rows, cols]` layout [`choose`] reads a `vocab`-token row in for `sampler`
+/// ([`gumbel_tensor`]): the row as it is for a vocabulary of at most [`DENSE`]; else `DENSE`
+/// columns, or the widest multiple of 32 up to it that divides `vocab` (where a backend has no
+/// fold, a reshape with no padding), the tail of the last row padded. Dense for temperature alone
+/// too: the noise's upload is the dense tiles' (~0.9 MB at 200,058) rather than the row's (~25 MB).
+pub fn sample_layout(vocab: usize, sampler: &Sampler) -> [usize; 2] {
+    if matches!(sampler, Sampler::Greedy) || vocab <= DENSE {
+        return [1, vocab];
+    }
+    let w = (32..=DENSE)
+        .rev()
+        .step_by(32)
+        .find(|w| vocab % w == 0)
+        .unwrap_or(DENSE);
+    [vocab.div_ceil(w), w]
+}
+
+/// A sampled token's noise for a `vocab`-token row as values, laid out `[rows, cols]` row-major in
+/// [`sample_layout`] ([`gumbel_tensor`]'s data; a sampler trace's input).
+pub fn gumbel_values(draws: &mut Draws, vocab: usize, sampler: &Sampler) -> (Vec<f32>, [usize; 2]) {
+    let [r, w] = sample_layout(vocab, sampler);
+    let mut g = draws.gumbel(vocab);
+    g.resize(r * w, 0.0);
+    (g, [r, w])
+}
+
+/// A sampled token's noise for a `vocab`-token row: `vocab` Gumbel draws ([`Draws::gumbel`]) in
+/// [`sample_layout`], the padding past `vocab` zero (its logits are `-inf`).
+pub fn gumbel_tensor<B: Backend>(
+    draws: &mut Draws,
+    vocab: usize,
+    sampler: &Sampler,
+    device: &B::Device,
+) -> Tensor<B, 2> {
+    let [r, w] = sample_layout(vocab, sampler);
+    let mut g = draws.gumbel(vocab);
+    g.resize(r * w, 0.0);
+    Tensor::from_data(TensorData::new(g, [r, w]), device)
+}
+
+/// `x` (`[1, vocab]`) in [`sample_layout`]: on the card folded in one op (`burn_tt::fold_row`);
+/// elsewhere a reshape where it divides, else the row written into a `-inf` one first.
+fn laid_out<B: Backend>(x: Tensor<B, 2>) -> Tensor<B, 2> {
+    let vocab = x.dims()[1];
+    let sampled = Sampler::Sample {
+        temperature: 1.0,
+        top_k: None,
+        top_p: None,
+        seed: 0,
+    };
+    let [r, w] = sample_layout(vocab, &sampled);
+    if r == 1 {
+        return x;
+    }
+    // On the card one op whose host work is a few entries a row (`burn_tt::fold_row`), where a
+    // reshape builds a source an element and a padding `cat` or `slice_assign` more.
+    if let Some(folded) = burn_tt::fold_row(&x, w, f32::NEG_INFINITY) {
+        return folded;
+    }
+    if r * w == vocab {
+        return x.reshape([r, w]);
+    }
+    Tensor::full([1, r * w], f32::NEG_INFINITY, &x.device())
+        .slice_assign([0..1, 0..vocab], x)
+        .reshape([r, w])
+}
+
+/// `t` (`[1, 1]`) as a column of `x`'s rows, which `x`'s ops broadcast along each row natively.
+fn column<B: Backend>(t: Tensor<B, 2>, x: &Tensor<B, 2>) -> Tensor<B, 2> {
+    let r = x.dims()[0];
+    if r == 1 {
+        t
+    } else {
+        t.expand([r, 1])
+    }
+}
+
+/// `[1, 1]`: the sum of all of `x`.
+fn total<B: Backend>(x: Tensor<B, 2>) -> Tensor<B, 2> {
+    x.sum_dim(1).sum_dim(0)
+}
+
+/// `[1, 1]`: the largest of all of `x`.
+fn largest_of<B: Backend>(x: Tensor<B, 2>) -> Tensor<B, 2> {
+    x.max_dim(1).max_dim(0)
+}
+
+/// Which of `sampler`'s cut-offs apply to a `vocab`-token row: top-k (a `k` below `vocab`), top-p
+/// (a `p` below 1). Each pair is one shape of [`choose_with`]'s ops, one capture.
+pub fn cut_offs(sampler: &Sampler, vocab: usize) -> (bool, bool) {
+    match *sampler {
+        Sampler::Greedy => (false, false),
+        Sampler::Sample { top_k, top_p, .. } => (
+            top_k.is_some_and(|k| k < vocab),
+            top_p.is_some_and(|p| p < 1.0),
+        ),
+    }
+}
+
+/// A sampled choice's parameters as `[1, 1]` tensors, so a captured choice takes them as inputs
+/// ([`TracedGenerator`]'s sampler traces): `1 / temperature`, and `k` (as F32) and `p` where their
+/// cut-offs apply ([`cut_offs`]).
+pub struct SamplerInputs<B: Backend> {
+    pub inv_temperature: Tensor<B, 2>,
+    pub top_k: Option<Tensor<B, 2>>,
+    pub top_p: Option<Tensor<B, 2>>,
+}
+
+impl<B: Backend> SamplerInputs<B> {
+    /// The values, in the order [`SamplerInputs::of`] makes the tensors: `1 / temperature`, then
+    /// `k` and `p` where they apply.
+    pub fn values(sampler: &Sampler, vocab: usize) -> Vec<f32> {
+        let Sampler::Sample {
+            temperature,
+            top_k,
+            top_p,
+            ..
+        } = *sampler
+        else {
+            return Vec::new();
+        };
+        let (k, p) = cut_offs(sampler, vocab);
+        let mut v = vec![1.0 / temperature];
+        if k {
+            v.push(top_k.unwrap_or(vocab) as f32);
+        }
+        if p {
+            v.push(top_p.unwrap_or(1.0));
+        }
+        v
+    }
+
+    /// `sampler`'s parameters for a `vocab`-token row on `device`.
+    pub fn of(sampler: &Sampler, vocab: usize, device: &B::Device) -> Self {
+        let (k, p) = cut_offs(sampler, vocab);
+        let mut v = Self::values(sampler, vocab).into_iter();
+        let mut next = || {
+            Tensor::from_data(
+                TensorData::new(vec![v.next().expect("a value a tensor")], [1, 1]),
+                device,
+            )
+        };
+        let inv_temperature = next();
+        let top_k = k.then(&mut next);
+        let top_p = p.then(&mut next);
+        SamplerInputs {
+            inv_temperature,
+            top_k,
+            top_p,
+        }
+    }
+}
+
 /// `[1, 1]`: the token `sampler` chooses from `logits` (`[1, vocab]`), as Burn ops, so it runs on
-/// whichever backend `logits` lives on: on the card inside a trace, on burn-flex as its oracle.
-/// `u` (`[1, 1]`, in `[0, 1)`) is the draw, needed only by [`Sampler::Sample`].
+/// whichever backend `logits` lives on: on the card, eagerly or captured ([`TracedGenerator`]), on
+/// burn-flex as its oracle. `gumbel` ([`gumbel_tensor`]) is the draw's noise, needed only by
+/// [`Sampler::Sample`]. [`choose_with`] with the parameters made tensors here.
 pub fn choose<B: Backend>(
     logits: Tensor<B, 2>,
     sampler: &Sampler,
-    u: Option<Tensor<B, 2>>,
+    gumbel: Option<Tensor<B, 2>>,
 ) -> Tensor<B, 2, Int> {
-    let Sampler::Sample {
-        temperature,
-        top_k,
-        top_p,
-        ..
-    } = *sampler
-    else {
+    if !sampler.draws() {
         return logits.argmax(1);
-    };
-    let vocab = logits.dims()[1];
-    let x = if temperature == 1.0 {
-        logits
-    } else {
-        logits.div_scalar(temperature)
-    };
-    let k = top_k
-        .unwrap_or(SORT_MAX / 2)
-        .clamp(1, vocab.min(SORT_MAX / 2));
-    let (sorted, order) = largest(x, k);
-    let mut probs = burn::tensor::activation::softmax(sorted, 1);
-    if let Some(p) = top_p {
-        // Keep an entry while the mass before it is under `p`: the fewest whose total reaches it,
-        // the first always.
-        let before = probs.clone().cumsum(1) - probs.clone();
-        let drop = before.greater_equal_elem(p);
-        probs = probs.mask_fill(drop, 0.0);
-        probs = probs.clone() / probs.sum_dim(1);
     }
-    let u = u.expect("a draw for a sampled token");
-    let below = probs.cumsum(1).lower(u.expand([1, k]));
-    let at = below.int().sum_dim(1).clamp_max(k as i32 - 1);
-    order.gather(1, at)
+    let vocab = logits.dims()[1];
+    let inputs = SamplerInputs::of(sampler, vocab, &logits.device());
+    choose_with(
+        logits,
+        &inputs,
+        gumbel.expect("Gumbel noise for a sampled token"),
+    )
+}
+
+/// [`choose`] with the parameters as `[1, 1]` tensors: the same ops whatever their values, so a
+/// capture holds them and a replay takes new ones as inputs. No op sorts, gathers or sums
+/// cumulatively: the cut-offs are thresholds found by halving ([`CUT_HALVINGS`] steps of a compare
+/// and a sum over the row, in [`sample_layout`]), the draw one argmax (a row's, then the rows'
+/// best).
+pub fn choose_with<B: Backend>(
+    logits: Tensor<B, 2>,
+    inputs: &SamplerInputs<B>,
+    gumbel: Tensor<B, 2>,
+) -> Tensor<B, 2, Int> {
+    // Laid out first, then times `1 / temperature`: every op after this one reads the dense
+    // tiles, not the row's (a scalar product over a 200,058-token row cost ~46 ms of host work, over
+    // its dense layout well under one). A product, not a division, which is not one native op (one
+    // rounding more than `x / temperature`, which only two near-equal scores can tell).
+    let x = laid_out(logits);
+    let mut x = x.clone() * column(inputs.inv_temperature.clone(), &x);
+    // Kept tokens keep their logit; the others are `-inf`, never drawn. Each threshold is a
+    // column the rows' ops broadcast natively (`x - t`), never a row expanded from it.
+    let cut = |x: Tensor<B, 2>, below: Tensor<B, 2>| {
+        let out = (x.clone() - column(below, &x)).lower_elem(0.0);
+        x.mask_fill(out, f32::NEG_INFINITY)
+    };
+    if let Some(k) = &inputs.top_k {
+        let edge = kth_largest(&x, k);
+        x = cut(x, edge);
+    }
+    if let Some(p) = &inputs.top_p {
+        let top = largest_of(x.clone());
+        let e = (x.clone() - column(top, &x)).exp();
+        let probs = e.clone() / column(total(e), &x);
+        let edge = halving_cut(&x, |t| {
+            let out = (x.clone() - column(t, &x)).lower_elem(0.0);
+            total(probs.clone().mask_fill(out, 0.0)).greater_equal(p.clone())
+        });
+        x = cut(x, edge);
+    }
+    let s = x + gumbel;
+    let [r, w] = s.dims();
+    if r == 1 {
+        return s.argmax(1);
+    }
+    // The first of the rows' maxima, then that row's first: the first largest in row-major
+    // order, the flat row's. Each a row's argmax (one native op on the card for any width; an
+    // argmax along the rows of a matrix is not) over a row: the rows' maxima laid out as one, then
+    // the best row selected.
+    let best: Tensor<B, 2, Int> = s.clone().max_dim(1).reshape([1, r]).argmax(1);
+    let at = s.select(0, best.clone().reshape([1])).argmax(1);
+    best.mul_scalar(w as i32) + at
+}
+
+/// `[1, 1]`: the `k`-th largest of `x` (in [`sample_layout`], `k` below its count), to
+/// [`CUT_RESOLUTION`] within the [`REACH`] below the largest, by halving on a count. (The card's
+/// one-op top-k, `burn_tt::top_k_ids`, then a pick of its values from the row, cost ~100 ms of host
+/// work at a 200,058-token row, against ~a fifth of that for the halving in the dense layout.)
+fn kth_largest<B: Backend>(x: &Tensor<B, 2>, k: &Tensor<B, 2>) -> Tensor<B, 2> {
+    halving_cut(x, |t| {
+        total((x.clone() - column(t, x)).greater_equal_elem(0.0).float()).greater_equal(k.clone())
+    })
+}
+
+/// `[1, 1]`: the largest threshold `t` in the [`REACH`] below `x`'s largest for which `enough(t)`
+/// (`[1, 1]`, true at the bottom of the reach and false above some `t`, as a count or a mass of
+/// what is at least `t` is), to [`CUT_RESOLUTION`]: [`CUT_HALVINGS`] halvings of
+/// `[max - REACH, max]`, every one the same ops whatever the data, so a capture could hold them.
+/// Where `enough` holds at the largest itself, the largest; where it fails at the bottom, the
+/// bottom (every token that can be drawn is kept).
+fn halving_cut<B: Backend>(
+    x: &Tensor<B, 2>,
+    enough: impl Fn(Tensor<B, 2>) -> Tensor<B, 2, burn::tensor::Bool>,
+) -> Tensor<B, 2> {
+    let top = largest_of(x.clone());
+    let mut lo = top.clone().sub_scalar(REACH);
+    // The interval above `lo` halves each step by a width known here, so `lo` alone is carried:
+    // `lo + step` is the halving's midpoint, and the top of the interval is never needed.
+    let mut step = REACH;
+    for _ in 0..CUT_HALVINGS {
+        step /= 2.0;
+        let mid = lo.clone().add_scalar(step);
+        let ok = enough(mid.clone());
+        lo = lo.mask_where(ok, mid);
+    }
+    lo.mask_where(enough(top.clone()), top)
 }
 
 /// `[1, 1]`: the first largest of `logits` (`[1, vocab]`), `argmax(1)`'s choice, any NaN above
@@ -181,44 +420,8 @@ pub fn greedy<B: Backend>(logits: Tensor<B, 2>) -> Tensor<B, 2, Int> {
     logits.argmax(1)
 }
 
-/// The widest rows [`largest`] sorts, and so the most candidates a [`Sampler::Sample`] keeps: the
-/// longest axis the device sorts with indices (burn-tt's sort).
-pub const SORT_MAX: usize = 1024;
-
-/// The `k` largest of `x` (`[1, n]`, `k <= SORT_MAX / 2`), largest first, and their indices: rows
-/// of at most [`SORT_MAX`] each sorted, each row's `k` largest kept (the row's `k` largest are
-/// among them, and at most half of each row, so each round at least halves what is left), and
-/// those sorted again until one sort holds them all.
-fn largest<B: Backend>(x: Tensor<B, 2>, k: usize) -> (Tensor<B, 2>, Tensor<B, 2, Int>) {
-    let n = x.dims()[1];
-    let device = x.device();
-    if n <= SORT_MAX {
-        let (v, i) = x.sort_descending_with_indices(1);
-        return (v.slice([0..1, 0..k]), i.slice([0..1, 0..k]));
-    }
-    let rows = n.div_ceil(SORT_MAX);
-    let x = if rows * SORT_MAX > n {
-        let pad = Tensor::<B, 2>::full([1, rows * SORT_MAX - n], f32::NEG_INFINITY, &device);
-        Tensor::cat(vec![x, pad], 1)
-    } else {
-        x
-    };
-    let (v, i) = x.reshape([rows, SORT_MAX]).sort_descending_with_indices(1);
-    let (v, i) = (v.slice([0..rows, 0..k]), i.slice([0..rows, 0..k]));
-    // Each row's first index in `x`: fixed by the shape.
-    let first = Tensor::<B, 2, Int>::from_data(
-        TensorData::new(
-            (0..rows).map(|r| (r * SORT_MAX) as i32).collect::<Vec<_>>(),
-            [rows, 1],
-        ),
-        &device,
-    );
-    let (v, i) = (v.reshape([1, rows * k]), (i + first).reshape([1, rows * k]));
-    let (v, at) = largest(v, k);
-    (v, i.gather(1, at))
-}
-
-/// The host's uniform draws in `[0, 1)` for [`Sampler::Sample`] (SplitMix64, 24 bits a draw).
+/// The host's draws for [`Sampler::Sample`] (SplitMix64, 24 bits a draw): a stream a generation
+/// seeds once and each sampled token reads on.
 #[derive(Clone, Debug)]
 pub struct Draws(u64);
 
@@ -227,14 +430,79 @@ impl Draws {
         Draws(seed)
     }
 
-    pub fn draw(&mut self) -> f32 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
+    /// SplitMix64's step: the state advances by a constant, so the `i`-th draw after a state is a
+    /// function of the state and `i` alone, and a run of draws can be made in any order.
+    const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
+
+    fn mix(state: u64) -> u32 {
+        let mut z = state;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^= z >> 31;
-        (z >> 40) as f32 / (1u64 << 24) as f32
+        (z >> 40) as u32
     }
+
+    fn next_bits(&mut self) -> u32 {
+        self.0 = self.0.wrapping_add(Self::GOLDEN);
+        Self::mix(self.0)
+    }
+
+    /// A uniform draw in `[0, 1)`.
+    pub fn draw(&mut self) -> f32 {
+        self.next_bits() as f32 / (1u64 << 24) as f32
+    }
+
+    /// `n` Gumbel draws, `-ln(-ln u)` for uniforms `u = (bits + 0.5) / 2^24` in
+    /// `[2^-25, 1 - 2^-25]` (never 0 or 1), computed in `f64` and rounded once: a sampled token's
+    /// noise ([`choose`]), the same values whichever backend reads them. The `n` draws are made
+    /// over the host's cores (each a function of the state and its place in the stream: the same
+    /// values as one at a time; 3.1 ms for 200,058 on one core).
+    pub fn gumbel(&mut self, n: usize) -> Vec<f32> {
+        use rayon::prelude::*;
+        let base = self.0;
+        self.0 = base.wrapping_add(Self::GOLDEN.wrapping_mul(n as u64));
+        (0..n)
+            .into_par_iter()
+            .with_min_len(4096)
+            .map(|i| {
+                let bits = Self::mix(base.wrapping_add(Self::GOLDEN.wrapping_mul(i as u64 + 1)));
+                let u = (bits as f64 + 0.5) / (1u64 << 24) as f64;
+                (-(-u.ln()).ln()) as f32
+            })
+            .collect()
+    }
+}
+
+/// `sampler`'s parameters, refused by name where [`choose`] would not compute a distribution from
+/// them: a temperature that is not finite and above zero, a `top_k` of zero, a `top_p` outside
+/// `(0, 1]`.
+pub fn check_sampler(sampler: &Sampler) -> Result<(), GenerateError> {
+    let Sampler::Sample {
+        temperature,
+        top_k,
+        top_p,
+        ..
+    } = *sampler
+    else {
+        return Ok(());
+    };
+    if !(temperature.is_finite() && temperature > 0.0) {
+        return Err(GenerateError::Refused(format!(
+            "a temperature of {temperature}: a sampler's is finite and above zero (greedy \
+             decoding is `Sampler::Greedy`)"
+        )));
+    }
+    if top_k == Some(0) {
+        return Err(GenerateError::Refused(
+            "a top_k of 0: at least 1".to_string(),
+        ));
+    }
+    if let Some(p) = top_p {
+        if !(p > 0.0 && p <= 1.0) {
+            return Err(GenerateError::Refused(format!("a top_p of {p}: in (0, 1]")));
+        }
+    }
+    Ok(())
 }
 
 /// The tokens a run of next-token choices on the card produced ([`TracedGenerator::generate_tokens`]).
@@ -958,10 +1226,22 @@ pub struct TracedGenerator<'m, M: FixedShapeDecoder<B>, B: TracedBackend = Tt> {
     sampler: Sampler,
     /// The numeric contract every trace was captured under ([`Self::numerics`]).
     numerics: burn_tt::Numerics,
+    /// The sampled choice captured after each trace ([`choose_with`]), by the trace and the cut-offs
+    /// its sampler applies ([`cut_offs`]): reading the logits the trace leaves in its output, its
+    /// inputs the noise and the parameters, its output the token. Captured at a trace's first
+    /// sampled pick; `None` where the capture was refused, whose picks stay eager.
+    samplers: std::cell::RefCell<SamplerTraces>,
+    /// Whether sampled picks replay their captured choices ([`Self::set_sampler_capture`]).
+    sampler_capture: std::cell::Cell<bool>,
     /// The sequence's tokens fed so far, for a decoder that takes host rows
     /// ([`FixedShapeDecoder::host_rows`]): what each one's rows are computed after.
     history: std::sync::Mutex<Vec<i32>>,
 }
+
+/// [`TracedGenerator`]'s sampler traces, by the trace whose logits they read (its address, fixed for
+/// the generator's life) and the cut-offs.
+type SamplerTraces =
+    std::collections::HashMap<(usize, bool, bool), Option<burn_tt::TracedInference>>;
 
 impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
     /// Capture `model`'s step at each length and a chunk of each size `shapes` names, over one
@@ -991,6 +1271,21 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         device: &TtDevice,
     ) -> Result<Self, GenerateError> {
         Self::build(model, shapes, device, true, Sampler::Greedy)
+    }
+
+    /// Sampled picks replay their captured choices (`true`, the default), or run them eagerly:
+    /// for gates that compare the two on one generator. Dev-facing.
+    #[doc(hidden)]
+    pub fn set_sampler_capture(&self, on: bool) {
+        self.sampler_capture.set(on);
+    }
+
+    /// The sampled choices captured after the traces so far, and those whose capture was refused
+    /// (their picks eager): a gate's evidence that a sampled generation replayed its choices.
+    pub fn sampler_traces(&self) -> (usize, usize) {
+        let s = self.samplers.borrow();
+        let captured = s.values().filter(|t| t.is_some()).count();
+        (captured, s.len() - captured)
     }
 
     /// The numeric contract the traces were captured under (ADR 0006): the model's
@@ -1048,7 +1343,8 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             // 2026-12-08): with none, the first capture refused a model table's first upload
             // (run `1796692371`); with the first only, each chunk's plan pass made that chunk's
             // state, Chunk(8)'s planned capture was refused for it, and every trace's words moved
-            // with the allocations (run `1796692421`).
+            // with the allocations (run `1796692421`). A shape the card refuses is returned by
+            // name, so a caller can choose a shorter cache.
             for &len in &shapes.steps {
                 let _warm = span(Stage::WarmUp);
                 noted(format!("warm-up {:?}", Key::Step(len)), || {
@@ -1056,8 +1352,12 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
                     let (l, state) =
                         model.step_with(ids(&[0], device), index(0, device), rows, len, cache);
                     cache.set_state(state);
-                    let _ = read(l);
-                });
+                    try_read(l).map_err(|e| {
+                        GenerateError::Refused(format!(
+                            "the step attending to {len} positions: {e}"
+                        ))
+                    })
+                })?;
             }
             for (c, len) in shapes.chunk_keys() {
                 let _warm = span(Stage::WarmUp);
@@ -1072,8 +1372,12 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
                         cache,
                     );
                     cache.set_state(state);
-                    let _ = read(l);
-                });
+                    try_read(l).map_err(|e| {
+                        GenerateError::Refused(format!(
+                            "the chunk of {c} tokens attending to {len} positions: {e}"
+                        ))
+                    })
+                })?;
             }
         }
         let mut sets = Vec::with_capacity(caches.len());
@@ -1137,6 +1441,8 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             prefill,
             sampler,
             numerics,
+            samplers: Default::default(),
+            sampler_capture: std::cell::Cell::new(true),
             history: std::sync::Mutex::new(Vec::new()),
         })
     }
@@ -1301,22 +1607,68 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
 
     /// Replay `trace` with `inputs` and choose its next token on the card: greedy, its own
     /// token output; a sampler, [`choose`] run on the card over its logits where it left them,
-    /// with the draw `u`. Only the token is read back.
+    /// with the draw `u`. Only the token is read back. Every trace outputs both its logits and
+    /// its greedy token, so any `sampler` chooses from any trace.
     fn pick(
         &self,
         trace: &burn_tt::TracedInference,
         inputs: Vec<InputPayload>,
-        u: f32,
+        sampler: &Sampler,
+        draws: &mut Draws,
     ) -> Result<i32, GenerateError> {
-        if !self.sampler.draws() {
+        if !sampler.draws() {
             return token(trace.run_outputs(inputs, &[1])?.outputs);
         }
         trace.run_outputs(inputs, &[])?;
-        let logits =
-            Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(trace.output_tensor(0)?));
-        let device = logits.device();
-        let u = Tensor::<TtBackend, 2>::from_data(TensorData::new(vec![u], [1, 1]), &device);
-        let next = choose(logits, &self.sampler, Some(u));
+        // On two cards a column-parallel head leaves its logits split by columns: the captured
+        // choice holds their join, each of its replays joining this replay's columns.
+        let logits = trace.output_tensor(0)?;
+        let x = Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(logits));
+        let vocab = x.dims()[1];
+        let (k, p) = cut_offs(sampler, vocab);
+        let key = (trace as *const burn_tt::TracedInference as usize, k, p);
+        let (noise, layout) = gumbel_values(draws, vocab, sampler);
+        let values = SamplerInputs::<TtBackend>::values(sampler, vocab);
+        // A replay of the choice captured after this trace: the noise and the parameters written,
+        // the token read back, no host work an op.
+        let capture = self.sampler_capture.get();
+        if let Some(Some(chosen)) = self.samplers.borrow().get(&key).filter(|_| capture) {
+            let mut payloads = vec![InputPayload::F32(noise)];
+            payloads.extend(values.iter().map(|&v| InputPayload::F32(vec![v])));
+            return token(chosen.run_outputs(payloads, &[0])?.outputs);
+        }
+        let device = x.device();
+        let g = Tensor::<TtBackend, 2>::from_data(TensorData::new(noise, layout), &device);
+        let params = SamplerInputs::<TtBackend>::of(sampler, vocab, &device);
+        let tried = self.samplers.borrow().contains_key(&key);
+        if capture && !tried {
+            // The first sampled pick after this trace: the choice captured (its run is this
+            // pick), its inputs the noise and the parameters; refused, it stays eager.
+            let native = |t: &Tensor<TtBackend, 2>| match t.clone().into_primitive() {
+                TensorPrimitive::Float(t) => t,
+                TensorPrimitive::QFloat(_) => unreachable!("the sampler's inputs are F32"),
+            };
+            let mut held = vec![native(&g), native(&params.inv_temperature)];
+            held.extend(params.top_k.iter().map(native));
+            held.extend(params.top_p.iter().map(native));
+            let refs: Vec<&burn_tt::TtTensor> = held.iter().collect();
+            let captured = burn_tt::TracedInference::capture(&refs, || {
+                vec![choose_with(x.clone(), &params, g.clone()).into_primitive()]
+            });
+            match captured {
+                Ok((chosen, out)) => {
+                    self.samplers.borrow_mut().insert(key, Some(chosen));
+                    return token(out);
+                }
+                Err(e) => {
+                    if std::env::var_os("TT_MODELS_TRACE").is_some() {
+                        eprintln!("the sampled choice stays eager: its capture was refused: {e}");
+                    }
+                    self.samplers.borrow_mut().insert(key, None);
+                }
+            }
+        }
+        let next = choose_with(x, &params, g);
         Ok(next
             .into_data()
             .to_vec::<i32>()
@@ -1324,8 +1676,21 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
     }
 
     /// Feed `prompt` from position 0 and return the token the sampler chooses after its last,
-    /// on the card (`u` its draw): only the token is read back.
-    pub fn prefill_token(&self, prompt: &[i32], u: f32) -> Result<i32, GenerateError> {
+    /// on the card (a sampler's noise read from `draws`): only the token is read back.
+    pub fn prefill_token(&self, prompt: &[i32], draws: &mut Draws) -> Result<i32, GenerateError> {
+        self.prefill_token_with(prompt, &self.sampler, draws)
+    }
+
+    /// [`Self::prefill_token`] choosing by `sampler` rather than the generator's own: a request's
+    /// sampling (a server's per-request temperature, top-k, top-p), its choice captured after the
+    /// trace at its first sampled pick ([`Self::set_sampler_capture`]).
+    pub fn prefill_token_with(
+        &self,
+        prompt: &[i32],
+        sampler: &Sampler,
+        draws: &mut Draws,
+    ) -> Result<i32, GenerateError> {
+        check_sampler(sampler)?;
         check_request(prompt, 1, self.shapes.max_len)?;
         let chunks = schedule(prompt.len(), &self.shapes.chunks);
         let last = chunks.len() - 1;
@@ -1334,7 +1699,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             let trace = self.chunk_trace(chunk);
             let inputs = self.chunk_payloads(prompt, chunk);
             if i == last {
-                return self.pick(trace, inputs, u);
+                return self.pick(trace, inputs, sampler, draws);
             }
             trace.run_outputs(inputs, &[])?;
         }
@@ -1348,8 +1713,21 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         &self,
         token_in: i32,
         position: usize,
-        u: f32,
+        draws: &mut Draws,
     ) -> Result<i32, GenerateError> {
+        self.decode_token_with(token_in, position, &self.sampler, draws)
+    }
+
+    /// [`Self::decode_token`] choosing by `sampler` rather than the generator's own
+    /// ([`Self::prefill_token_with`]).
+    pub fn decode_token_with(
+        &self,
+        token_in: i32,
+        position: usize,
+        sampler: &Sampler,
+        draws: &mut Draws,
+    ) -> Result<i32, GenerateError> {
+        check_sampler(sampler)?;
         if position >= self.shapes.max_len {
             return Err(GenerateError::Capacity {
                 needed: position + 1,
@@ -1361,7 +1739,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             .get(Key::Step(len))
             .ok_or_else(|| GenerateError::Refused(format!("no step attending to {len}")))?;
         let fixed = self.step_payloads(token_in, position)?;
-        self.pick(trace, fixed, u)
+        self.pick(trace, fixed, sampler, draws)
     }
 
     /// `steps` tokens after `prompt`, each chosen on the card by the generator's sampler, only
@@ -1377,12 +1755,12 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             tokens: Vec::with_capacity(steps),
         };
         let t0 = Instant::now();
-        let mut next = self.prefill_token(prompt, draws.draw())?;
+        let mut next = self.prefill_token(prompt, &mut draws)?;
         out.times.push(t0.elapsed());
         out.tokens.push(next);
         for step in 1..steps {
             let t0 = Instant::now();
-            next = self.decode_token(next, prompt.len() + step - 1, draws.draw())?;
+            next = self.decode_token(next, prompt.len() + step - 1, &mut draws)?;
             out.times.push(t0.elapsed());
             out.tokens.push(next);
         }
@@ -1518,6 +1896,159 @@ mod tests {
             Err(GenerateError::Refused(_))
         ));
         assert_eq!([8192, 32_768, 1 << 20].map(score_cap), [512, 128, 64]);
+    }
+
+    /// `choose` on burn-flex against the contract in f64 (`Sampler::Sample`): top-k with ties,
+    /// the nucleus, then the largest of logit over temperature plus noise among what is kept;
+    /// draws the contract leaves ambiguous (two scores within 1e-4, an edge within the cut-offs'
+    /// resolution or within 1e-5 of `p`) left out. The card's side is `step212_device_sampling`.
+    #[test]
+    fn a_sampled_choice_is_the_contract_s_on_burn_flex() {
+        use burn_flex::{Flex, FlexDevice};
+        fn oracle(
+            x: &[f32],
+            k: Option<usize>,
+            p: Option<f32>,
+            t: f32,
+            g: &[f32],
+            w: f64,
+            dp: f64,
+        ) -> (usize, f64) {
+            let y: Vec<f64> = x.iter().map(|&v| v as f64 / t as f64).collect();
+            let mut kept: Vec<usize> = (0..y.len()).collect();
+            if let Some(k) = k.filter(|&k| k < y.len()) {
+                let mut s = y.clone();
+                s.sort_by(|a, b| b.total_cmp(a));
+                kept.retain(|&i| y[i] >= s[k - 1] - w);
+            }
+            if let Some(p) = p.filter(|&p| p < 1.0) {
+                let top = kept.iter().map(|&i| y[i]).fold(f64::MIN, f64::max);
+                let z: f64 = kept.iter().map(|&i| (y[i] - top).exp()).sum();
+                let mut order = kept.clone();
+                order.sort_by(|&a, &b| y[b].total_cmp(&y[a]));
+                let (mut mass, mut edge) = (0.0, top);
+                for &i in &order {
+                    edge = y[i];
+                    mass += (y[i] - top).exp() / z;
+                    if mass >= p as f64 + dp {
+                        break;
+                    }
+                }
+                kept.retain(|&i| y[i] >= edge - w);
+            }
+            let mut best = (kept[0], f64::MIN, f64::MIN);
+            for &i in &kept {
+                let v = y[i] + g[i] as f64;
+                if v > best.1 {
+                    best = (i, v, best.1);
+                } else if v > best.2 {
+                    best.2 = v;
+                }
+            }
+            (best.0, best.1 - best.2)
+        }
+        let (mut compared, mut chosen) = (0, std::collections::BTreeSet::new());
+        for (n, seed) in [(50usize, 1u64), (3000, 2), (5_000, 4), (49_152, 3)] {
+            let mut s = seed;
+            let x: Vec<f32> = (0..n)
+                .map(|_| {
+                    s = s
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    ((s >> 40) as f32 / (1u64 << 24) as f32) * 12.0 - 6.0
+                })
+                .collect();
+            let mut draws = Draws::new(seed);
+            for _ in 0..8 {
+                let g = draws.gumbel(n);
+                for (t, k, p) in [
+                    (1.0, None, None),
+                    (0.7, Some(5), None),
+                    (1.0, Some(40), Some(0.9)),
+                    (1.3, None, Some(0.5)),
+                ] {
+                    let sampler = Sampler::Sample {
+                        temperature: t,
+                        top_k: k,
+                        top_p: p,
+                        seed: 0,
+                    };
+                    let res = CUT_RESOLUTION as f64 * 2.0;
+                    let (want, gap) = oracle(&x, k, p, t, &g, 0.0, 0.0);
+                    if gap < 1e-4
+                        || [(res, 0.0), (0.0, -1e-5), (0.0, 1e-5)]
+                            .iter()
+                            .any(|&(w, dp)| oracle(&x, k, p, t, &g, w, dp).0 != want)
+                    {
+                        continue;
+                    }
+                    let lt = Tensor::<Flex, 2>::from_data(
+                        TensorData::new(x.clone(), [1, n]),
+                        &FlexDevice,
+                    );
+                    let [r, w] = sample_layout(n, &sampler);
+                    let mut laid = g.clone();
+                    laid.resize(r * w, 0.0);
+                    let gt =
+                        Tensor::<Flex, 2>::from_data(TensorData::new(laid, [r, w]), &FlexDevice);
+                    let got = choose(lt, &sampler, Some(gt))
+                        .into_data()
+                        .convert::<i32>()
+                        .to_vec::<i32>()
+                        .unwrap()[0];
+                    assert_eq!(got as usize, want, "[1, {n}] {sampler:?}");
+                    compared += 1;
+                    chosen.insert(got);
+                }
+            }
+        }
+        assert!(compared > 70, "{compared} compared");
+        // The noise reaches the choice: different draws choose different tokens.
+        assert!(chosen.len() > 20, "{} tokens chosen", chosen.len());
+    }
+
+    /// The draws made over the host's cores are the stream's, one at a time, and the stream goes
+    /// on from where they end.
+    #[test]
+    fn gumbel_draws_in_parallel_are_the_stream_s() {
+        for n in [1usize, 7, 5_000, 200_058] {
+            let (mut a, mut b) = (Draws::new(42), Draws::new(42));
+            let got = a.gumbel(n);
+            let want: Vec<f32> = (0..n)
+                .map(|_| {
+                    let u = (b.next_bits() as f64 + 0.5) / (1u64 << 24) as f64;
+                    (-(-u.ln()).ln()) as f32
+                })
+                .collect();
+            assert_eq!(got, want, "{n}");
+            assert_eq!(a.draw(), b.draw(), "{n}: the stream after");
+        }
+    }
+
+    #[test]
+    fn samplers_that_choose_nothing_are_refused_by_name() {
+        let sample = |temperature: f32, top_k: Option<usize>, top_p: Option<f32>| Sampler::Sample {
+            temperature,
+            top_k,
+            top_p,
+            seed: 0,
+        };
+        assert!(check_sampler(&Sampler::Greedy).is_ok());
+        assert!(check_sampler(&sample(0.7, Some(50), Some(0.9))).is_ok());
+        assert!(check_sampler(&sample(1.0, Some(200_000), Some(1.0))).is_ok());
+        for (bad, why) in [
+            (sample(0.0, None, None), "temperature"),
+            (sample(-1.0, None, None), "temperature"),
+            (sample(f32::NAN, None, None), "temperature"),
+            (sample(f32::INFINITY, None, None), "temperature"),
+            (sample(1.0, Some(0), None), "top_k"),
+            (sample(1.0, None, Some(0.0)), "top_p"),
+            (sample(1.0, None, Some(1.5)), "top_p"),
+            (sample(1.0, None, Some(f32::NAN)), "top_p"),
+        ] {
+            let e = check_sampler(&bad).unwrap_err().to_string();
+            assert!(e.contains(why), "{bad:?}: {e}");
+        }
     }
 
     #[test]

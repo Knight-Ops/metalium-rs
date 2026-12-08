@@ -12,6 +12,7 @@ members = [
     "crates/burn-tt",
     "crates/tt-mnist",
     "crates/tt-models",
+    "crates/tt-serve",
     "crates/tt-tests",
     "crates/burn-tt-conformance",
     "xtask",
@@ -35,6 +36,7 @@ tt-layout = { path = "crates/tt-layout" }
 tt-kernels = { path = "crates/tt-kernels" }
 tt-firmware-images = { path = "crates/tt-firmware-images" }
 burn-tt = { path = "crates/burn-tt" }
+tt-models = { path = "crates/tt-models" }
 # Exact pins (PINS.toml, [burn]): `cargo xtask gen-burn-ops` reads the
 # op traits of exactly this burn-backend, so a caret range would let the
 # generated operation implementations drift from their trait source.

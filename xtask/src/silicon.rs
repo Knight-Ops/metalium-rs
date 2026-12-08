@@ -177,6 +177,18 @@ const LONG: &[(&str, u64)] = &[
         "silicon_tp_decode::a_withheld_gather_is_reported_not_hung",
         600,
     ),
+    // Serving (`docs/plans/serving.md`): the 1.7B loaded and traced on card 0, the server's
+    // requests and the generator's own replies; on two cards after the one-card oracle; Inkling 2
+    // Mini on two cards (not in `SMOKE`), its load and its traces at the served context.
+    (
+        "silicon_serve::smollm2_serves_its_own_greedy_reply_on_one_card",
+        1200,
+    ),
+    (
+        "silicon_serve::smollm2_serves_on_two_cards_its_sampled_choices_the_one_card_oracles",
+        1800,
+    ),
+    ("silicon_serve::inkling_serves_on_two_cards", 9000),
     // T5 (cards 0 and 1): Inkling 2 Mini loaded and traced twice (BFP4 on card 0, then on both),
     // or with BFP8 experts on both after burn-flex's emulated teacher-forced run.
     (
@@ -488,6 +500,10 @@ pub const SMOKE: &[&str] = &[
     "step271_wide_expand::",
     // A row's top-k indices as one native op, a MoE router's choice (sparse-moe.md phase 1).
     "step279_topk::",
+    // A wide row folded into dense rows as one op (serving.md: a sampled token's logits).
+    "step304_fold_row::",
+    // `gather` as row lookups of single elements (serving.md), the out-of-range refusal included.
+    "step303_flat_gather::",
     // A routed product: the blocks of a weight the top-k ids name, read by `GATHER_INDEXED` (sparse-moe.md).
     "step280_routed_matmul::",
     // Attention with a bias and sinks as one op (inkling-speed.md phase 3).
@@ -504,6 +520,9 @@ pub const SMOKE: &[&str] = &[
     // ADR 0006, roadmap W1: the performance contract's model gate on its first two prompts
     // (the 1.7B traced under each contract, teacher-forced against HuggingFace).
     "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke",
+    // Serving (`docs/plans/serving.md`): OpenAI's chat API on the 1.7B, card 0, each streamed
+    // greedy reply the traced generator's own.
+    "silicon_serve::smollm2_serves_its_own_greedy_reply_on_one_card",
     // Tensor parallelism (`docs/plans/tensor-parallelism.md` T4): the 1.7B's decode over cards 0
     // and 1 in the Megatron layout (item 14), bit for bit its one-card oracle
     // (`TT_ROW_PARALLEL=halves` on card 0 alone; it opens both cards whatever `--device` says).

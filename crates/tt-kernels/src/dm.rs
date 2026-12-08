@@ -67,8 +67,16 @@ impl std::fmt::Display for DmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DmError::Transport(e) => write!(f, "{e}"),
-            DmError::Invalid(c) => write!(f, "descriptor refused before submission (code {c})"),
-            DmError::Mover(c) => write!(f, "the data mover refused the descriptor (code {c})"),
+            DmError::Invalid(c) => write!(
+                f,
+                "descriptor refused before submission (code {c}, {})",
+                tt_isa::dm::error::name(*c)
+            ),
+            DmError::Mover(c) => write!(
+                f,
+                "the data mover refused the descriptor (code {c}, {})",
+                tt_isa::dm::error::name(*c)
+            ),
             DmError::TimedOut { seq, done } => {
                 write!(f, "descriptor {seq} did not finish (last finished: {done})")
             }
@@ -79,7 +87,8 @@ impl std::fmt::Display for DmError {
             DmError::Queued { list, code } => {
                 write!(
                     f,
-                    "queued list {list} failed (code {code}); the queue has stopped"
+                    "queued list {list} failed (code {code}, {}); the queue has stopped",
+                    tt_isa::dm::error::name(*code)
                 )
             }
             DmError::RingFull { need, ring, held } => write!(

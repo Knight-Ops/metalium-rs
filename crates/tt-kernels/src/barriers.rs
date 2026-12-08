@@ -264,11 +264,23 @@ fn accesses(entries: &[[u32; 8]], units: &[(u8, u8)], out: &mut Vec<Access>) {
     }
 }
 
+/// The tile rows at each end of a table that bound its channels' extents ([`indexed`]): at least
+/// the longest period of the channels a tile row touches (8, a chip's channels).
+const EDGE_TILE_ROWS: u32 = 16;
+
 /// A record whose rows come from indices in L1: every row its index could name, as one range a
 /// channel (from its lowest byte to its highest). A row's bytes lie between its tile row's first
 /// and last rows', so those two a tile row are enough to find each channel's extent. A
 /// `GATHER_INDEXED`'s blocks of `B` lie in order along each channel, so its first and last index's
 /// reads bound every one's.
+///
+/// Of a table's tile rows only the first and last [`EDGE_TILE_ROWS`] are taken: a channel's
+/// addresses grow with the tile row (these records read interleaved tables only, tile `t` at slot
+/// `t / n` of channel `t % n`; one laid by column is refused, `error::LAYOUT`), and which channels
+/// a tile row touches repeats every `n / gcd(ct, n)` tile rows, at most 8; so each channel's first
+/// touch is among the first tile rows and its last among the last. Every tile row was taken: a
+/// chunk's row select from Qwen4's 248,320-row table expanded each record ~15,500 times, 17 s of
+/// one capture's analysis (run `1796696684`).
 fn indexed(rec: &[[u32; 8]], out: &mut Vec<Access>) {
     let bound = match rec[0][0] {
         record::GATHER_INDEXED => rec.get(5).map_or(1, |w| w[3]).max(1),
@@ -276,7 +288,20 @@ fn indexed(rec: &[[u32; 8]], out: &mut Vec<Access>) {
     };
     let mut extent: BTreeMap<u8, (u64, u64, bool)> = BTreeMap::new();
     let mut ok = true;
-    let rows = (0..bound.div_ceil(32)).flat_map(|r| [32 * r, (32 * r + 31).min(bound - 1)]);
+    let tile_rows = bound.div_ceil(32);
+    let edge = EDGE_TILE_ROWS;
+    let sampled = match rec[0][0] {
+        record::GATHER_INDEXED => 0..tile_rows,
+        _ if tile_rows <= 2 * edge => 0..tile_rows,
+        _ => 0..2 * edge,
+    };
+    let tile_row = |i: u32| match i < edge || tile_rows <= 2 * edge {
+        true => i,
+        false => tile_rows - 2 * edge + i,
+    };
+    let rows = sampled
+        .map(tile_row)
+        .flat_map(|r| [32 * r, (32 * r + 31).min(bound - 1)]);
     for v in rows {
         let mut emit = |w: [u32; 8]| {
             if matches!(w[0], op::READ | op::WRITE) {
@@ -1931,13 +1956,16 @@ pub(crate) mod reference {
 mod tests {
     use super::*;
 
-    /// The probes are process-wide and these tests run at once: each test holds this while it
-    /// runs, so one that turns a probe on is never seen by another's analysis.
-    fn probes() -> std::sync::MutexGuard<'static, ()> {
-        static PROBES: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        PROBES.lock().unwrap_or_else(|e| e.into_inner())
-    }
     use crate::trace::{OpRecord, UnitCapture};
+
+    /// The probes are process-wide and every analysis reads them: the test that sets them holds
+    /// this alone, every other test here holds it shared (in parallel, one test's probe made
+    /// another's credit word the session's: `every_credit_word_is_owned`, CI 2026-12-05).
+    static PROBES: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    fn probes_read() -> std::sync::RwLockReadGuard<'static, ()> {
+        PROBES.read().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// The units' coordinates: unit `u` at `(u + 1, 2)`.
     fn coords(n: usize) -> Vec<(u8, u8)> {
@@ -2048,7 +2076,7 @@ mod tests {
     /// last op has no next op.
     #[test]
     fn an_ops_writes_are_unread_only_where_the_next_op_touches_none_of_them() {
-        let _probes = probes();
+        let _probes = probes_read();
         let unknown = [0xEE, 0, 0, 0, 0, 0, 0, 0];
         let c = capture(
             4,
@@ -2097,7 +2125,7 @@ mod tests {
 
     #[test]
     fn a_list_may_read_ahead_before_an_arrival_only_where_no_peer_touches_its_l1() {
-        let _probes = probes();
+        let _probes = probes_read();
         let ring: u32 = 0x10_0000;
         let c = capture(
             3,
@@ -2163,7 +2191,7 @@ mod tests {
     /// `1795981347`).
     #[test]
     fn a_mesh_exchange_keeps_the_barriers_on_both_sides() {
-        let _probes = probes();
+        let _probes = PROBES.write().unwrap_or_else(|e| e.into_inner());
         use Class::*;
         let x = 0x40_0000;
         let (bell, arrived) = (
@@ -2236,7 +2264,7 @@ mod tests {
     /// outside agent's; an address outside the table (a channel's word in an op's L1) is none.
     #[test]
     fn every_credit_word_is_owned() {
-        let _probes = probes();
+        let _probes = probes_read();
         use crate::tile_op::reuse::{FREED, FREED_B, READY, READY_B};
         use tt_isa::dm::credit_word;
         for i in [READY, FREED[0], FREED[1], READY_B, FREED_B[0], FREED_B[1]] {
@@ -2292,7 +2320,7 @@ mod tests {
     /// residency plan moved into L1 is not checked.
     #[test]
     fn a_declared_tensor_no_move_reaches_orders_against_everything() {
-        let _probes = probes();
+        let _probes = probes_read();
         use Class::*;
         let x = 0x40_0000u32;
         let t = |serial: u64, at: u32| {
@@ -2341,7 +2369,7 @@ mod tests {
 
     #[test]
     fn a_dependency_of_each_kind_keeps_its_barrier() {
-        let _probes = probes();
+        let _probes = probes_read();
         use Class::*;
         let x = 0x40_0000;
         // Read after write, on another unit, and on the same.
@@ -2484,7 +2512,7 @@ mod tests {
 
     #[test]
     fn an_op_s_units_find_their_dependencies_before_any_records_its_own() {
-        let _probes = probes();
+        let _probes = probes_read();
         use Class::*;
         let x = 0x40_0000;
         // Unit 2 writes in op 0; in op 1 unit 1 writes the same bytes and unit 0 reads them: unit
@@ -2530,57 +2558,75 @@ mod tests {
 
     #[test]
     fn an_indexed_record_s_extent_is_every_row_s() {
-        let _probes = probes();
-        // A table of 1,000 rows over 3 channels, 5 tile columns; a select and a scatter of
-        // columns 1..4: the extents from each tile row's first and last rows equal every row's.
-        let table = record::TensorRef {
-            n: 3,
-            channels: [0, 2, 5, 0, 0, 0, 0, 0],
-            base: [0x10_0000, 0x20_0000, 0x30_0000, 0, 0, 0, 0, 0],
-            first: 0,
-            ct: 5,
-            col_tiles: 0,
-            slot: 0,
-        }
-        .encode();
-        for head in [record::SELECT_ROWS, record::SCATTER_ROWS] {
-            let rec = [
-                [head, 0x2_0000, 3, 1000, 1, 3, 0x3_0000, 0],
-                table[0],
-                table[1],
-            ];
-            let mut every: BTreeMap<u8, (u64, u64)> = BTreeMap::new();
-            for v in 0..1000 {
-                let mut emit = |w: [u32; 8]| {
-                    let (lo, hi) = (u64::from(w[3]), u64::from(w[3] + w[5]));
-                    let e = every.entry(w[1] as u8).or_insert((lo, hi));
-                    *e = (e.0.min(lo), e.1.max(hi));
-                    Ok(())
-                };
-                let r = match head {
-                    record::SELECT_ROWS => record::expand_reads(&rec, |_| v, &mut emit),
-                    _ => record::expand_writes(&rec, |_| v, &mut emit),
-                };
-                r.unwrap();
-            }
-            let mut out = Vec::new();
-            indexed(&rec, &mut out);
-            let sampled: BTreeMap<u8, (u64, u64)> = out
-                .iter()
-                .map(|a| match *a {
-                    Access::Range {
-                        space: Space::Gddr(c),
-                        lo,
-                        hi,
-                        write,
-                    } => {
-                        assert_eq!(write, head == record::SCATTER_ROWS);
-                        (c, (lo, hi))
+        let _probes = probes_read();
+        // Tables over 1 to 8 channels, 4 to 13 tile columns, views from tile 0 and 7, of 1 to
+        // 9,000 rows (past twice `EDGE_TILE_ROWS` tile rows, where only the ends are taken); a
+        // select and a scatter of columns 1..4: the extents found equal every row's.
+        let channels = [0u8, 2, 5, 1, 7, 3, 6, 4];
+        for n in [1u8, 2, 3, 5, 8] {
+            for ct in [4u32, 5, 8, 13] {
+                for rows in [1u32, 31, 1000, 1023, 1025, 9000] {
+                    for first in [0u32, 7] {
+                        let table = record::TensorRef {
+                            n,
+                            channels,
+                            base: [
+                                0x10_0000, 0x20_0000, 0x30_0000, 0x8000, 0x4_0000, 0, 64, 0x9_0000,
+                            ],
+                            first,
+                            ct,
+                            col_tiles: 0,
+                            slot: 0,
+                        }
+                        .encode();
+                        for head in [record::SELECT_ROWS, record::SCATTER_ROWS] {
+                            let rec = [
+                                [head, 0x2_0000, 3, rows, 1, 3, 0x3_0000, 0],
+                                table[0],
+                                table[1],
+                            ];
+                            let mut every: BTreeMap<u8, (u64, u64)> = BTreeMap::new();
+                            for v in 0..rows {
+                                let mut emit = |w: [u32; 8]| {
+                                    let (lo, hi) = (u64::from(w[3]), u64::from(w[3] + w[5]));
+                                    let e = every.entry(w[1] as u8).or_insert((lo, hi));
+                                    *e = (e.0.min(lo), e.1.max(hi));
+                                    Ok(())
+                                };
+                                let r = match head {
+                                    record::SELECT_ROWS => {
+                                        record::expand_reads(&rec, |_| v, &mut emit)
+                                    }
+                                    _ => record::expand_writes(&rec, |_| v, &mut emit),
+                                };
+                                r.unwrap();
+                            }
+                            let mut out = Vec::new();
+                            indexed(&rec, &mut out);
+                            let sampled: BTreeMap<u8, (u64, u64)> = out
+                                .iter()
+                                .map(|a| match *a {
+                                    Access::Range {
+                                        space: Space::Gddr(c),
+                                        lo,
+                                        hi,
+                                        write,
+                                    } => {
+                                        assert_eq!(write, head == record::SCATTER_ROWS);
+                                        (c, (lo, hi))
+                                    }
+                                    other => panic!("{other:?}"),
+                                })
+                                .collect();
+                            assert_eq!(
+                                sampled, every,
+                                "{head:#x}, {n} channels, {ct} columns, {rows} rows, from tile \
+                                 {first}"
+                            );
+                        }
                     }
-                    other => panic!("{other:?}"),
-                })
-                .collect();
-            assert_eq!(sampled, every, "{head:#x}");
+                }
+            }
         }
     }
 
@@ -2596,7 +2642,7 @@ mod tests {
 
     #[test]
     fn pruning_merges_a_run_and_renumbers_its_barriers() {
-        let _probes = probes();
+        let _probes = probes_read();
         let x = 0x40_0000;
         // Op 0 on units 0 and 1, op 1 on unit 1 alone (its own tiles), op 2 on unit 0 reading
         // what unit 1 wrote in op 1, op 3 on unit 2 alone.
@@ -2645,7 +2691,7 @@ mod tests {
 
     #[test]
     fn a_wait_for_a_run_its_unit_arrives_at_later_is_refused() {
-        let _probes = probes();
+        let _probes = probes_read();
         // A stream whose arrival at op 0 is missing, and whose wait for op 1 sits before op 1's
         // own arrival: the checks refuse it, and nothing changes.
         let mut c = capture(
@@ -2783,7 +2829,7 @@ mod tests {
     /// search that counts a move starting at an extent's end as reaching it.
     #[test]
     fn the_analysis_is_the_reference_field_by_field() {
-        let _probes = probes();
+        let _probes = probes_read();
         for seed in 0..400u64 {
             let n = 2 + (seed % 9) as usize;
             let ops = 1 + (seed * 7 % 60) as usize;

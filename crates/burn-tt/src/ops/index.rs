@@ -104,7 +104,7 @@ pub fn int_matmul(lhs: TtTensor, rhs: TtTensor) -> TtTensor {
 /// `tensor` as `shape`: a free view when the stored matrix is the same,
 /// otherwise a device repack of its logical elements in order. (A reshape that
 /// changes the stored matrix of an integer tensor has no view form.)
-fn restack(tensor: &TtTensor, shape: Vec<usize>) -> TtTensor {
+pub(super) fn restack(tensor: &TtTensor, shape: Vec<usize>) -> TtTensor {
     let from = tensor.shape().to_vec();
     if from == shape {
         return tensor.clone();

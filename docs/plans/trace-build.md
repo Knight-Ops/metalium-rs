@@ -151,6 +151,12 @@ the whole model's six. Accuracy is the same (max |flex - device| 1.1771e-2; top-
   where the BAR took 48.8 s for both. Program stores (0.026 GB) stay on the BAR.
 - **(p)** the four layers' plan passes are analysed and stored no more (`plan pass, unstored` in the table).
 - **(b)** `Dependencies` 78 -> 15 s serial, now each card's 7 s.
+- **After merging `main`'s serving work (#64)**, whose chunks read the embedding table through a resident row
+  select, one such op's footprint took 11.6 and 17.1 s (run `1796696684`): `barriers::indexed` expanded each
+  row-select record for every 32-row band of the 248,320-row table. Only the first and last 16 bands are taken now,
+  exact for every table these records read (`an_indexed_record_s_extent_is_every_row_s`, watched failing with one
+  band): the four layers' analysis 30.2 -> 1.7 s, the build 59.0 -> 30.5 s, the merged build's digests unchanged
+  (run `1796697201`). The whole model was not run after the merge.
 - Decode: four layers 12.9-13.1 ms, as the baselines' own spread (12.9, 13.15); the whole model 82.02 / 82.06 ms
   against 81.88 / 81.90 that day and the scoreboard's 81.9-82.0. The traces are word for word the baseline's, so no
   replay changed; an ABBA bench of the medians was not run.

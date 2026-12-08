@@ -52,6 +52,41 @@ fn apply(d: crate::graph::Decision) {
 #[cfg(test)]
 mod golden;
 
+/// A kernel's role programs and the half of its double-buffered pair ([`kernels_of`]).
+#[cfg(test)]
+pub(crate) type KernelOf = (std::sync::Arc<[Vec<Instruction>; 3]>, Option<u8>);
+
+/// A product's kernels (each one's role programs and half) as a multiset, for tests comparing a
+/// product before and after an operand-reuse pass: ordered by a hash of each one's instruction
+/// words, once a shared program, and compared as the kernels themselves. Ordering by their text
+/// (`{:?}`) held 7.7 GB of it at once on H1's product (15.5 GB a test, both products), which took
+/// CI's runners down (2026-12-05).
+#[cfg(test)]
+pub(crate) fn kernels_of(jobs: &[crate::tensor::Job]) -> Vec<KernelOf> {
+    let mut k: Vec<_> = jobs
+        .iter()
+        .flatten()
+        .filter_map(|s| match s {
+            crate::tensor::Step::Kernel { roles, half, .. } => Some((roles.clone(), *half)),
+            _ => None,
+        })
+        .collect();
+    let mut seen = std::collections::HashMap::new();
+    k.sort_by_cached_key(|(roles, half)| {
+        let at = std::sync::Arc::as_ptr(roles) as *const () as usize;
+        let h = *seen.entry(at).or_insert_with(|| {
+            let mix = |h: u64, w: u64| (h ^ w).wrapping_mul(0x0100_0000_01b3);
+            roles.iter().fold(0xcbf2_9ce4_8422_2325, |h, role| {
+                role.iter().fold(mix(h, role.len() as u64), |h, i| {
+                    mix(h, u64::from(i.word()))
+                })
+            })
+        });
+        (h, *half)
+    });
+    k
+}
+
 /// What a reduction's partial results are carried through (`ReductionContract`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Combine {

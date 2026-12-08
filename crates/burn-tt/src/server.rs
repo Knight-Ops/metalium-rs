@@ -409,6 +409,16 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// A `[1, n]` 32-bit row folded into `dims`, the tail `fill`'s bits
+    /// (`Session::fold_row`).
+    fn fold_row(
+        &mut self,
+        _a: BufferId,
+        _dims: [usize; 2],
+        _fill: u32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// Rows of `sources` gathered into a new buffer
     /// (`Session::gather_rows`): rows a list the host built names (a matmul's
     /// output, a broadcast, a pooling window). A lookup by indices the card
@@ -2137,6 +2147,24 @@ impl DramBuffers {
             .map(|&a| self.get(a))
             .collect::<Result<Vec<_>, _>>()?;
         let out = s.repack_many(&ts, sources, dims).map_err(TtError::from)?;
+        Ok(self.insert(out))
+    }
+
+    pub fn fold_row<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        dims: [usize; 2],
+        fill: u32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if self.bf16.contains_key(&a) {
+            return Err(TtError::Device(
+                "a row fold of BF16 storage: 32-bit rows only".into(),
+            ));
+        }
+        let out = s
+            .fold_row(self.get(a)?, dims, fill)
+            .map_err(TtError::from)?;
         Ok(self.insert(out))
     }
 
@@ -4722,6 +4750,23 @@ pub(crate) fn select_taps(
     )
 }
 
+/// A `[1, n]` 32-bit row folded into `dims` on the card, the tail `fill`'s bits
+/// (`Session::fold_row`): a new buffer, named before the job runs.
+pub(crate) fn fold_row(
+    device: TtDevice,
+    a: BufferId,
+    dims: [usize; 2],
+    fill: u32,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "fold_row",
+        device,
+        dims,
+        || "a resident row".into(),
+        move |engine, ids| engine.fold_row(ids.get(a)?, dims, fill),
+    )
+}
+
 pub(crate) fn repack_many(
     device: TtDevice,
     inputs: Vec<BufferId>,
@@ -5340,6 +5385,15 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.repack_many(&mut *self.session, inputs, sources, dims)
+    }
+    fn fold_row(
+        &mut self,
+        a: BufferId,
+        dims: [usize; 2],
+        fill: u32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.fold_row(&mut *self.session, a, dims, fill)
     }
     fn gather_rows(
         &mut self,
@@ -6555,6 +6609,16 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers
             .repack_many(self.fabric.chips[0].session(), inputs, sources, dims)
+    }
+
+    fn fold_row(
+        &mut self,
+        a: BufferId,
+        dims: [usize; 2],
+        fill: u32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.buffers
+            .fold_row(self.fabric.chips[0].session(), a, dims, fill)
     }
 
     fn gather_rows(

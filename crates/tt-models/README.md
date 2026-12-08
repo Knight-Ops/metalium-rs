@@ -97,6 +97,12 @@ The generation path is written for decoders in general, not for SmolLM2 (a test 
 - **Grouped-query attention reads the cache's own key/value heads** in a fixed step: query head groups
   are folded into rows instead of repeating the cache (`repeat_kv` stays only in the growing-cache
   reference).
+- **`Sampler`** is chosen per call (`prefill_token_with` / `decode_token_with`): greedy reads the trace's
+  own token; a sampled pick folds the logits into dense rows (`burn_tt::fold_row`) and draws Gumbel-max
+  over what top-k and top-p keep (`choose_with`, no sort; `Draws` the position-addressable noise). That
+  choice is captured as a small trace after each step trace's first sampled pick and replayed after
+  (`sampler_traces`), so a sampled token costs ~1-5 ms more than a greedy one. `crates/tt-serve` serves
+  these generators ([serving.md](../../docs/plans/serving.md)).
 - **`generate_fixed`** runs the same schedule eagerly.
 
 `step187_traced_generation` checks it bit for bit against the eager schedule and against the growing

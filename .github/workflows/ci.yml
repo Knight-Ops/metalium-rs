@@ -91,6 +91,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Every test binary with debug information outgrows the runner's free disk (`No space
+      # left on device` while linking, 2026-12-05): the preinstalled SDKs this workflow never
+      # uses are removed first (~20 GB).
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - name: Install toolchain
         run: |
           rustup show active-toolchain
@@ -141,6 +149,14 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+
+      # Every test binary with debug information outgrows the runner's free disk (`No space
+      # left on device` while linking, 2026-12-05): the preinstalled SDKs this workflow never
+      # uses are removed first (~20 GB).
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
 
       - name: Install toolchain
         run: |

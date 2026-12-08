@@ -888,18 +888,7 @@ mod tests {
             let (plain, _) = product(shape, units, width, block, Reuse::Off);
             let (shared, tiles, expect) =
                 shared_product(shape, units, width, block, Reuse::Multicast { a, b });
-            let kernels = |jobs: &[tensor::Job]| {
-                let mut k: Vec<_> = jobs
-                    .iter()
-                    .flatten()
-                    .filter_map(|s| match s {
-                        Step::Kernel { roles, half, .. } => Some((roles.clone(), *half)),
-                        _ => None,
-                    })
-                    .collect();
-                k.sort_by_cached_key(|x| format!("{x:?}"));
-                k
-            };
+            let kernels = super::super::kernels_of;
             assert_eq!(kernels(&plain), kernels(&shared), "{shape:?} {width}");
             let count = |flag: u32| {
                 shared
