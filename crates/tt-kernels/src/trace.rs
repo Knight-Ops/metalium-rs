@@ -230,10 +230,20 @@ impl Composition {
     /// The stream `entries` as [`chunked`] lays it out into `laid` entries.
     pub(crate) fn of(entries: &[[u32; 8]], laid: usize) -> Self {
         let mut heads = std::collections::BTreeMap::new();
+        // Small heads counted in place, the map filled once (a map entry a record was a
+        // noticeable part of storing a whole model's traces).
+        let mut small = [0u32; 256];
         let mut i = 0;
         while i < entries.len() {
-            *heads.entry(entries[i][0]).or_insert(0) += 1;
-            i += record::len(entries[i][0]).max(1);
+            let head = entries[i][0];
+            match small.get_mut(head as usize) {
+                Some(n) => *n += 1,
+                None => *heads.entry(head).or_insert(0) += 1,
+            }
+            i += record::len(head).max(1);
+        }
+        for (head, &n) in small.iter().enumerate().filter(|(_, &n)| n > 0) {
+            heads.insert(head as u32, n);
         }
         Composition {
             entries: laid as u32,
@@ -411,6 +421,9 @@ pub(crate) struct Capture {
     /// The key its plan is cached under (`Session::begin_trace_planned_as`,
     /// `Session::begin_trace_cached`): kept there if the capture is its plan's, forgotten if not.
     pub(crate) plan_key: Option<u64>,
+    /// A plan pass whose trace is wanted only if it plans nothing (`Session::begin_trace_planning`):
+    /// where it makes a plan, its capture is neither analysed nor stored.
+    pub(crate) discard_if_planned: bool,
     /// While it applies a plan: its tensors' GDDR slots so far, grown as it allocates.
     pub(crate) index: crate::residency::Index,
     /// Whether its own tensors' freed slots go to later allocations of it
@@ -569,6 +582,10 @@ pub(crate) struct Trace {
     /// Per unit, its barriers in stream order, for the profile mode's per-unit times; empty
     /// unless the trace was stored in the profile mode.
     pub(crate) unit_barriers: Vec<Vec<crate::profile_mode::UnitBarrier>>,
+    /// A plan pass's capture that was not stored, its plan made (`Session::begin_trace_planning`):
+    /// each unit's held programs, released with it. It holds what a trace holds until released,
+    /// and is never replayed.
+    pub(crate) unstored: Option<Vec<Vec<(u64, u64)>>>,
 }
 
 impl Trace {
@@ -597,6 +614,157 @@ pub(crate) fn chunked(entries: &[[u32; 8]]) -> Vec<[u32; 8]> {
         i += n;
     }
     out
+}
+
+/// A unit's `PAIR_CALL`s by stream position, searched by halves: each call's index among the
+/// unit's (the first at a position, as a scan finds it), and the entries of the sections of the
+/// calls up to each. A scan of every call for each one looked up grew with the square of a unit's
+/// calls (trace-build.md (b)).
+pub(crate) struct CallIndex {
+    /// `(position, index)`, by position.
+    calls: Vec<(usize, usize)>,
+    /// `before[i]`: the entries of the first `i` calls' sections.
+    before: Vec<u64>,
+}
+
+impl CallIndex {
+    pub(crate) fn of(uc: &UnitCapture) -> Self {
+        let mut calls: Vec<(usize, usize)> = uc
+            .pair_calls
+            .iter()
+            .enumerate()
+            .map(|(p, &at)| (at, p))
+            .collect();
+        calls.sort_unstable();
+        calls.dedup_by_key(|&mut (at, _)| at);
+        let mut before = Vec::with_capacity(calls.len() + 1);
+        let mut sum = 0u64;
+        before.push(0);
+        for &(_, p) in &calls {
+            let entries = |i: usize| uc.sections.get(i).copied().map_or(0, u64::from);
+            sum += entries(2 * p) + entries(2 * p + 1);
+            before.push(sum);
+        }
+        CallIndex { calls, before }
+    }
+
+    /// The index of the call at stream position `at`, if one is there.
+    pub(crate) fn get(&self, at: usize) -> Option<usize> {
+        self.calls
+            .binary_search_by_key(&at, |&(a, _)| a)
+            .ok()
+            .map(|i| self.calls[i].1)
+    }
+
+    /// The entries of the sections of the calls in `r`.
+    pub(crate) fn sections_in(&self, r: &std::ops::Range<usize>) -> u64 {
+        let first = self.calls.partition_point(|&(at, _)| at < r.start);
+        let end = self.calls.partition_point(|&(at, _)| at < r.end);
+        self.before[end.max(first)] - self.before[first]
+    }
+}
+
+/// How many entries [`chunked`] lays `entries` out in, without laying them out.
+pub(crate) fn chunked_len(entries: &[[u32; 8]]) -> usize {
+    let chunk = dm::TRACE_CHUNK_ENTRIES as usize;
+    let mut laid = 0;
+    let mut i = 0;
+    while i < entries.len() {
+        let n = record::len(entries[i][0]).max(1);
+        if laid % chunk + n > chunk {
+            laid = laid.next_multiple_of(chunk);
+        }
+        laid += n;
+        i += n;
+    }
+    laid
+}
+
+/// Entries as their little-endian bytes into `out`, from its start (whole slices at once, not
+/// a word at a time).
+fn put_entries(out: &mut [u8], entries: &[[u32; 8]]) {
+    let words = entries.as_flattened();
+    for (to, w) in out[..4 * words.len()].chunks_exact_mut(4).zip(words) {
+        to.copy_from_slice(&w.to_le_bytes());
+    }
+}
+
+/// A unit's stored region, the bytes `Session::store_stream` writes to GDDR at `base` on channel
+/// `channel`: its stream laid out as [`chunked`] lays it, each `PAIR_CALL` given its two sections'
+/// addresses (section `k` at `base + offsets[k]`), then each section at its offset, and zeros
+/// everywhere else. `out` is the whole region. The same bytes as laying the stream out, filling the
+/// calls in and copying a word at a time into a zeroed buffer, without a copy of the stream or a
+/// second layout (trace-build.md (a): the host's encoding was 24.8 s of a two-card Qwen4 build).
+pub(crate) fn encode_region(
+    uc: &UnitCapture,
+    channel: u32,
+    base: u64,
+    offsets: &[u64],
+    out: &mut [u8],
+) {
+    const E: usize = dm::ENTRY_BYTES as usize;
+    let chunk = dm::TRACE_CHUNK_ENTRIES as usize;
+    let wait = [op::WAIT, 0, 0, 0, 0, 0, 0, 0];
+    let stream = &uc.stream;
+    // The calls in stream order (moving a block, `Capture::move_block`, may reorder them).
+    let mut calls: Vec<(usize, usize)> = uc
+        .pair_calls
+        .iter()
+        .enumerate()
+        .map(|(k, &at)| (at, k))
+        .collect();
+    calls.sort_unstable();
+    let mut calls = calls.into_iter().peekable();
+    // `stream[run..i]` is laid from entry `run_at` on, unbroken by padding.
+    let (mut i, mut laid, mut run, mut run_at) = (0, 0, 0, 0);
+    while i < stream.len() {
+        let n = record::len(stream[i][0]).max(1);
+        if laid % chunk + n > chunk {
+            put_entries(&mut out[run_at * E..], &stream[run..i]);
+            while laid % chunk != 0 {
+                put_entries(&mut out[laid * E..], &[wait]);
+                laid += 1;
+            }
+            (run, run_at) = (i, laid);
+        }
+        laid += n;
+        i += n;
+    }
+    put_entries(&mut out[run_at * E..], &stream[run..]);
+    let top = laid;
+    // Each call's entry where it was laid: its offset in its unbroken run.
+    let (mut i, mut laid) = (0, 0);
+    while let Some(&(at, k)) = calls.peek() {
+        let n = record::len(stream[i][0]).max(1);
+        if laid % chunk + n > chunk {
+            laid = laid.next_multiple_of(chunk);
+        }
+        if at < i + n {
+            let e = (laid + at - i) * E;
+            let word = |w: usize| e + 4 * w;
+            let fill = [
+                (1, channel),
+                (2, (base + offsets[2 * k]) as u32),
+                (4, channel),
+                (5, (base + offsets[2 * k + 1]) as u32),
+            ];
+            for (w, v) in fill {
+                out[word(w)..word(w) + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            calls.next();
+            continue;
+        }
+        laid += n;
+        i += n;
+    }
+    let mut end = top * E;
+    for (section, &at) in uc.pending_sections.iter().zip(offsets) {
+        let at = at as usize;
+        out[end..at].fill(0);
+        put_entries(&mut out[at..], section);
+        end = at + section.len() * E;
+    }
+    out[end..].fill(0);
 }
 
 #[cfg(test)]
@@ -660,6 +828,7 @@ mod tests {
             planned: false,
             plan_pass: false,
             plan_key: None,
+            discard_if_planned: false,
             index: Default::default(),
             reuse: false,
             pooled: Vec::new(),
@@ -844,5 +1013,155 @@ mod tests {
         assert_eq!(total.entries, 2 * mix.entries);
         assert_eq!(total.padding, 2 * mix.padding);
         assert_eq!(total.heads[&record::GATHER], 2 * mix.heads[&record::GATHER]);
+    }
+
+    /// The old construction of a stored region: the stream laid out, a copy given its calls'
+    /// sections, then put a word at a time into a zeroed buffer.
+    fn region_reference(
+        uc: &UnitCapture,
+        channel: u32,
+        base: u64,
+        offsets: &[u64],
+        len: usize,
+    ) -> Vec<u8> {
+        let mut stream = uc.stream.clone();
+        for (i, &at) in uc.pair_calls.iter().enumerate() {
+            let entry = &mut stream[at];
+            entry[1] = channel;
+            entry[2] = (base + offsets[2 * i]) as u32;
+            entry[4] = channel;
+            entry[5] = (base + offsets[2 * i + 1]) as u32;
+        }
+        let words = chunked(&stream);
+        let mut bytes = vec![0u8; len];
+        let mut put = |at: u64, words: &[[u32; 8]]| {
+            for (i, word) in words.iter().flatten().enumerate() {
+                let at = at as usize + 4 * i;
+                bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        };
+        put(0, &words);
+        for (section, &at) in uc.pending_sections.iter().zip(offsets) {
+            put(at, section);
+        }
+        bytes
+    }
+
+    /// [`encode_region`] writes the old construction's bytes into memory that held anything
+    /// (the staging ring), over streams of plain entries and records of every length, calls
+    /// anywhere (a record's head included) and out of stream order, and padding before records.
+    #[test]
+    fn a_region_encoded_in_place_is_the_old_construction() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |m: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % m
+        };
+        let heads = [
+            op::WAIT,
+            op::READ,
+            record::GATHER,
+            record::GATHER_INDEXED,
+            record::SCATTER,
+            record::POKE_RUN,
+        ];
+        for case in 0..40 {
+            let target = 1 + next(700) as usize;
+            let mut stream: Vec<[u32; 8]> = Vec::new();
+            let mut calls = Vec::new();
+            while stream.len() < target {
+                if next(5) == 0 {
+                    calls.push(stream.len());
+                    stream.push([op::PAIR_CALL, 0, 0, 7, 0, 0, 9, case]);
+                    continue;
+                }
+                let head = heads[next(heads.len() as u64) as usize];
+                let n = record::len(head).max(1);
+                for k in 0..n {
+                    let mut w = |j: u64| (next(1 << 32) as u32) ^ j as u32;
+                    let first = if k == 0 { head } else { w(0) };
+                    stream.push([first, w(1), w(2), w(3), w(4), w(5), w(6), w(7)]);
+                }
+            }
+            // Out of stream order, as moving a block leaves them.
+            if case % 3 == 1 {
+                calls.reverse();
+            }
+            let sections: Vec<Vec<[u32; 8]>> = (0..2 * calls.len())
+                .map(|k| {
+                    (0..1 + next(90) as usize)
+                        .map(|j| [k as u32, j as u32, case, 1, 2, 3, 4, 5])
+                        .collect()
+                })
+                .collect();
+            let uc = UnitCapture {
+                stream,
+                pair_calls: calls,
+                pending_sections: sections,
+                ..Default::default()
+            };
+            let align = |b: u64| b.next_multiple_of(tt_isa::dram::ALIGN);
+            let top = chunked_len(&uc.stream);
+            assert_eq!(top, chunked(&uc.stream).len());
+            let mut offsets = Vec::new();
+            let mut end = align(top as u64 * dm::ENTRY_BYTES);
+            for section in &uc.pending_sections {
+                offsets.push(end);
+                end = align(end + section.len() as u64 * dm::ENTRY_BYTES);
+            }
+            let len = end.next_multiple_of(dm::TILE_SLOT) as usize;
+            let (channel, base) = (case % 8, 0x4_0000 + 64 * case as u64);
+            let want = region_reference(&uc, channel, base, &offsets, len);
+            let mut got = vec![0xa5u8; len];
+            encode_region(&uc, channel, base, &offsets, &mut got);
+            assert!(got == want, "case {case}: the encoded region differs");
+        }
+    }
+
+    /// [`CallIndex`] finds what a scan of every call finds: each position's call, and the
+    /// sections' entries of the calls in a range (`residency::entries_with_sections`), over calls
+    /// in and out of stream order.
+    #[test]
+    fn a_call_index_is_a_scan_of_the_calls() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |m: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % m
+        };
+        for case in 0..60 {
+            let len = 1 + next(300) as usize;
+            let mut calls: Vec<usize> = (0..len).filter(|_| next(4) == 0).collect();
+            if case % 2 == 1 {
+                calls.reverse();
+            }
+            let uc = UnitCapture {
+                stream: vec![[0; 8]; len],
+                sections: (0..2 * calls.len()).map(|_| next(50) as u32).collect(),
+                pair_calls: calls,
+                ..Default::default()
+            };
+            let index = CallIndex::of(&uc);
+            for at in 0..len + 2 {
+                assert_eq!(
+                    index.get(at),
+                    uc.pair_calls.iter().position(|&p| p == at),
+                    "case {case}, at {at}"
+                );
+            }
+            for _ in 0..40 {
+                let a = next(len as u64 + 1) as usize;
+                let b = a + next((len - a) as u64 + 1) as usize;
+                let r = a..b;
+                assert_eq!(
+                    r.len() as u64 + index.sections_in(&r),
+                    crate::residency::entries_with_sections(&uc, &r),
+                    "case {case}, {r:?}"
+                );
+            }
+        }
     }
 }

@@ -161,6 +161,7 @@ fn the_whole_model_on_two_cards_agrees_with_transformers() {
     if let Err(e) = tt_ttsim::fork_scope(|| {
         let d = TtDevice::new(0);
         let _guard = burn_tt::attach_with(d, two_cards()).unwrap();
+        burn_tt::startup::reset();
         let t0 = std::time::Instant::now();
         let (model, _) =
             Qwen4::<TtBackend>::qwen4_35b_a3b_for_inference(layers, numerics, true, &d).unwrap();
@@ -178,6 +179,7 @@ fn the_whole_model_on_two_cards_agrees_with_transformers() {
         let t0 = std::time::Instant::now();
         let g = TracedGenerator::<_, TtBackend>::new(&model, &shapes(), &d).unwrap();
         eprintln!("traces built in {:.1} s", t0.elapsed().as_secs_f64());
+        eprintln!("{}", burn_tt::startup::report());
         free("traced");
 
         let mut got = Vec::new();

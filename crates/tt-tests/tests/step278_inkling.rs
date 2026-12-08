@@ -370,6 +370,7 @@ fn model_traced_agrees<B: tt_models::generate::TracedBackend>() {
         let (label, experts, held) = ("BFP4 experts", Format::Bfp4, true);
         let (flex, emulated) = (&flex, &emulated);
         tt_tests::burn_device::with_device(config, |d| {
+            burn_tt::startup::reset();
             let t0 = std::time::Instant::now();
             let (model, _) = Inkling::<B>::pretrained_for_inference(
                 &INKLING_2_MINI,
@@ -392,6 +393,7 @@ fn model_traced_agrees<B: tt_models::generate::TracedBackend>() {
                 "{label}: traces built in {:.1} s",
                 t0.elapsed().as_secs_f64()
             );
+            eprintln!("{}", burn_tt::startup::report());
             let got: Vec<Vec<Vec<f32>>> = CASES
                 .iter()
                 .map(|c| {

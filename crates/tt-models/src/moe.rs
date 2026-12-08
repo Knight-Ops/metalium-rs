@@ -177,25 +177,34 @@ impl ExpertLayout {
         if !self.halves {
             return v;
         }
+        let span = burn_tt::startup::span(burn_tt::startup::Stage::HostCopy);
+        span.bytes((v.len() * 4) as u64);
+        use rayon::prelude::*;
         let (ff, half) = (self.ff, self.experts / 2 * self.ff);
+        // Copied in parallel into a zeroed result (the zero blocks are its pages as allocated).
         match dim {
             0 => {
                 let row = cols;
-                let mut out = Vec::with_capacity((rows + 2 * ff) * row);
+                let mut out = vec![0f32; (rows + 2 * ff) * row];
                 for h in 0..2 {
-                    out.extend_from_slice(&v[h * half * row..][..half * row]);
-                    out.resize(out.len() + ff * row, 0.0);
+                    let to = &mut out[h * (half + ff) * row..][..half * row];
+                    let from = &v[h * half * row..][..half * row];
+                    to.par_chunks_mut(1 << 16)
+                        .zip(from.par_chunks(1 << 16))
+                        .for_each(|(t, f)| t.copy_from_slice(f));
                 }
                 out
             }
             _ => {
-                let mut out = Vec::with_capacity(rows * (cols + 2 * ff));
-                for r in v.chunks(cols) {
-                    for h in 0..2 {
-                        out.extend_from_slice(&r[h * half..][..half]);
-                        out.resize(out.len() + ff, 0.0);
-                    }
-                }
+                let width = cols + 2 * ff;
+                let mut out = vec![0f32; rows * width];
+                out.par_chunks_mut(width)
+                    .zip(v.par_chunks(cols))
+                    .for_each(|(o, r)| {
+                        for h in 0..2 {
+                            o[h * (half + ff)..][..half].copy_from_slice(&r[h * half..][..half]);
+                        }
+                    });
                 out
             }
         }
@@ -374,6 +383,42 @@ mod tests {
 
     /// The bank form against every expert computed and weighted (zero for the unrouted), in f64:
     /// three tokens, five experts, two a token.
+    /// The halves' layout, against it built row by row as it was: a zero block after each half,
+    /// along either dimension.
+    #[test]
+    fn the_halves_layout_puts_a_zero_block_after_each_half() {
+        let layout = ExpertLayout {
+            experts: 4,
+            ff: 3,
+            halves: true,
+        };
+        let (half, ff) = (6, 3);
+        let reference = |v: &[f32], cols: usize, dim: usize| -> Vec<f32> {
+            let mut out = Vec::new();
+            if dim == 0 {
+                for h in 0..2 {
+                    out.extend_from_slice(&v[h * half * cols..][..half * cols]);
+                    out.resize(out.len() + ff * cols, 0.0);
+                }
+            } else {
+                for r in v.chunks(cols) {
+                    for h in 0..2 {
+                        out.extend_from_slice(&r[h * half..][..half]);
+                        out.resize(out.len() + ff, 0.0);
+                    }
+                }
+            }
+            out
+        };
+        for (rows, cols, dim) in [(5, 12, 1), (12, 7, 0)] {
+            let v: Vec<f32> = (0..rows * cols).map(|i| i as f32 + 1.0).collect();
+            assert_eq!(
+                layout.lay_out(v.clone(), rows, cols, dim),
+                reference(&v, cols, dim)
+            );
+        }
+    }
+
     #[test]
     fn the_bank_form_is_the_weighted_sum_of_the_routed_experts() {
         let dev = FlexDevice;

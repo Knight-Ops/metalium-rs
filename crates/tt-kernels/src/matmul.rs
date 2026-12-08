@@ -3413,6 +3413,42 @@ pub fn tilize_into(
     });
 }
 
+/// Tiles `tiles` of a row-major `[rows, cols]` matrix of F32 values (`get(i)` is value `i`'s
+/// bits) packed in `format` as the card's packer packs them (`tt_layout::bfp::pack_tiles`) into
+/// `out`, one every `stride` bytes:
+/// [`tilize_into`]'s threads, straight into the pinned buffer a packed upload sends from.
+pub fn pack_bfp_into(
+    get: &(impl Fn(usize) -> u32 + Sync),
+    rows: usize,
+    cols: usize,
+    tiles: std::ops::Range<usize>,
+    format: tt_layout::bfp::BfpFormat,
+    out: &mut [u8],
+    stride: usize,
+) {
+    let n = tiles.len();
+    let threads = host_threads(n);
+    if threads <= 1 {
+        return tt_layout::bfp::pack_tiles(get, rows, cols, tiles, format, out, stride);
+    }
+    let per = n.div_ceil(threads);
+    std::thread::scope(|scope| {
+        let mut rest = out;
+        let mut first = tiles.start;
+        while first < tiles.end {
+            let run = first..(first + per).min(tiles.end);
+            // A run's last tile ends its data, not its slot: the next run starts a slot on.
+            let take = (run.len() * stride).min(rest.len());
+            let (chunk, tail) = std::mem::take(&mut rest).split_at_mut(take);
+            rest = tail;
+            scope.spawn(move || {
+                tt_layout::bfp::pack_tiles(get, rows, cols, run, format, chunk, stride)
+            });
+            first += per;
+        }
+    });
+}
+
 /// Threads to split `tiles` tiles of host tile conversion over: one per
 /// [`HOST_TILES_PER_THREAD`], up to the host's cores. A tile is ~0.5 us of
 /// conversion, a thread ~20 to spawn: on card 0's host, 64 tiles a thread

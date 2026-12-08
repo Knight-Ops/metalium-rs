@@ -1472,6 +1472,7 @@ where
     /// blocks, each card its own (its experts, then its zero block), by [`TpEngine::place_parts`]
     /// (`gate`/`up`, dimension 1) or [`TpEngine::place_rows`] (`down`, dimension 0).
     fn place_by_expert(&mut self, id: BufferId, dim: usize, experts: usize) -> Result<(), TtError> {
+        let _span = crate::startup::span(crate::startup::Stage::Deal);
         // Dealt already, alike (a model's experts dealt as they are stored, then by the model).
         if let Some(Placed::Experts(x)) = self.placed.get(&id) {
             if x.dim == dim && x.held * 2 == experts {
@@ -1498,24 +1499,7 @@ where
             }
             None => return Err(TtError::Device(format!("no device buffer {id}"))),
         };
-        let extent = match dim {
-            0 => rows,
-            1 => cols,
-            _ => {
-                return Err(TtError::unsupported(format!(
-                    "tensor parallelism: experts dealt along dimension {dim} (their row blocks, \
-                     0, or their column blocks, 1)"
-                )))
-            }
-        };
-        let blocks = experts + 2;
-        if experts == 0 || experts % 2 != 0 || extent % blocks != 0 || (extent / blocks) % 32 != 0 {
-            return Err(TtError::unsupported(format!(
-                "tensor parallelism: {experts} experts dealt by expert over {extent} along \
-                 dimension {dim} (an even count, laid out as two halves each closed by a zero \
-                 block, `[E0..h, Z, Eh..2h, Z]`, each block whole tiles)"
-            )));
-        }
+        let extent = expert_extent([rows, cols], dim, experts)?;
         let half = extent / 2;
         match dim {
             0 => self.place_rows(id, &[(extent, half)], false)?,
@@ -3393,6 +3377,71 @@ where
         })?;
         Ok(self.rep(r)?.0)
     }
+    fn store_experts(
+        &mut self,
+        v: &[f32],
+        [rows, cols]: [usize; 2],
+        dim: usize,
+        experts: usize,
+        format: Option<tt_kernels::bfp::BfpFormat>,
+    ) -> Result<BufferId, TtError> {
+        let _span = crate::startup::span(crate::startup::Stage::Deal);
+        let extent = expert_extent([rows, cols], dim, experts)?;
+        let half = extent / 2;
+        let mut ids = [BufferId::MAX; 2];
+        for c in 0..2 {
+            // Card `c`'s half: rows `c half..` (dimension 0) or columns `c half..` of each row,
+            // packed where it lies; only an F32 column half is copied out first.
+            let s = self.mesh.card(c);
+            let made = match (dim, format) {
+                (0, Some(f)) => {
+                    self.bufs[c].upload_bfp(s, &v[c * half * cols..][..half * cols], half, cols, f)
+                }
+                (0, None) => {
+                    self.bufs[c].upload(s, &v[c * half * cols..][..half * cols], half, cols)
+                }
+                (_, Some(f)) => self.bufs[c].upload_bfp_part(s, v, [cols, c * half], rows, half, f),
+                (_, None) => {
+                    let part: Vec<f32> = {
+                        let _copy = crate::startup::span(crate::startup::Stage::HostCopy);
+                        (0..rows)
+                            .flat_map(|r| v[r * cols + c * half..][..half].iter().copied())
+                            .collect()
+                    };
+                    self.bufs[c].upload(s, &part, rows, half)
+                }
+            };
+            match made {
+                Ok(id) => ids[c] = id,
+                Err(e) => {
+                    if c == 1 {
+                        self.bufs[0].free(self.mesh.card(0), ids[0]);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(self.name(Placed::Experts(Experts {
+            dim,
+            rows,
+            cols,
+            held: experts / 2,
+            ids,
+        })))
+    }
+    fn upload_bfp(
+        &mut self,
+        v: &[f32],
+        rows: usize,
+        cols: usize,
+        format: tt_kernels::bfp::BfpFormat,
+    ) -> Result<BufferId, TtError> {
+        let r = self.each("upload", |b, s, _| {
+            b.upload_bfp(s, v, rows, cols, format)
+                .map(|i| (i, [rows, cols]))
+        })?;
+        Ok(self.rep(r)?.0)
+    }
     fn metadata(
         &mut self,
         bits: &[u32],
@@ -4291,7 +4340,7 @@ where
         self.capturing = Some(self.next_capture);
         Ok(())
     }
-    fn begin_trace_plan_pass(&mut self) -> Result<(), TtError> {
+    fn begin_trace_planning(&mut self) -> Result<(), TtError> {
         self.begin_trace()
     }
     fn end_trace(&mut self) -> Result<u64, TtError> {
@@ -4703,6 +4752,30 @@ pub fn cards_of<B: burn_backend::Backend, const D: usize>(
     }
 }
 
+/// The extent of a `[rows, cols]` expert matrix dealt by expert along `dim`, checked: an even
+/// count of experts laid out as two halves each closed by a zero block, each block whole tiles.
+fn expert_extent([rows, cols]: [usize; 2], dim: usize, experts: usize) -> Result<usize, TtError> {
+    let extent = match dim {
+        0 => rows,
+        1 => cols,
+        _ => {
+            return Err(TtError::unsupported(format!(
+                "tensor parallelism: experts dealt along dimension {dim} (their row blocks, \
+                 0, or their column blocks, 1)"
+            )))
+        }
+    };
+    let blocks = experts + 2;
+    if experts == 0 || experts % 2 != 0 || extent % blocks != 0 || (extent / blocks) % 32 != 0 {
+        return Err(TtError::unsupported(format!(
+            "tensor parallelism: {experts} experts dealt by expert over {extent} along \
+             dimension {dim} (an even count, laid out as two halves each closed by a zero \
+             block, `[E0..h, Z, Eh..2h, Z]`, each block whole tiles)"
+        )));
+    }
+    Ok(extent)
+}
+
 /// Place a mixture-of-experts layer's expert matrix `weight` by expert over a tensor-parallel
 /// device's cards (`docs/plans/tensor-parallelism.md` T5 design v2): `experts` experts of equal
 /// width along `dim` (1: `gate`/`up`, `[hidden, (experts + 2) ff]`; 0: `down`,
@@ -4723,6 +4796,11 @@ pub fn place_experts<B: burn_backend::Backend>(
         return Err(TtError::unsupported(
             "tensor parallelism: an expert matrix dealt by expert must be a plain matrix, not a view",
         ));
+    }
+    // Still only on the host: dealt as it goes up, each card sent only its half (packed, if it is
+    // then stored in a block format), never the whole matrix to both.
+    if t.deal_on_upload(dim, experts) {
+        return Ok(());
     }
     let d = t.to_dram();
     crate::server::place_experts(t.device, d.buffer.id, dim, experts)

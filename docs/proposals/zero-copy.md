@@ -614,6 +614,9 @@ gate is on cards 0 and 1, the mesh being multi-card.
 **Z5. Host, load time.**
 - [ ] BF16 and by-column weights through the DMA; BFP packed on the host into its final format; `to_dram`'s two
   clones. Measured as load time and GDDR fragmentation, not step time.
+  - [x] BFP packed on the host into its final format, either layout, through the DMA (2026-12-07,
+    [startup-cache.md](../plans/startup-cache.md) Phase 2, gate `step306_packed_upload`): `with_storage` of a host F32
+    tensor; H2 remains for BF16 checkpoints widened by `widened_on_host` and for experts dealt on the card first.
 
 ---
 

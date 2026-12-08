@@ -196,6 +196,80 @@ fn a_planned_capture_keeps_the_residual_stream_in_l1_bit_for_bit() {
     });
 }
 
+/// A plan pass only to plan (`Session::begin_trace_planning`, trace-build.md (p)), as burn-tt's
+/// planned capture takes it: its plan made, its capture is not stored (no unit has a stream) and
+/// refuses a replay by name, and the planned capture after its release is the planned capture
+/// after a stored pass's release: its regions where that one's were, byte for byte, and its
+/// replays the ops run fresh, bit for bit.
+#[test]
+fn a_plan_pass_only_to_plan_is_not_stored_and_the_planned_trace_is_the_same() {
+    with_session(|s| {
+        let seeds = [10u64, 20, 21];
+        let a = s.upload(&values(2, K), 1, K).unwrap();
+        let gamma = s.upload(&values(3, K), 1, K).unwrap();
+        let x = s.upload(&values(seeds[0], K), 1, K).unwrap();
+        let mut fresh = Vec::new();
+        for &seed in &seeds {
+            s.write(&x, &values(seed, K)).unwrap();
+            let out = step(s, &x, &a, &gamma);
+            fresh.push(bits(&s.download(&out).unwrap()));
+            s.free(out).unwrap();
+        }
+        type Regions = Vec<Option<tt_kernels::session::StoredRegion>>;
+        let round = |s: &mut Session<_>, planning: bool| -> (Regions, Vec<Vec<u32>>) {
+            // From the same start each round: no planned region kept from the last.
+            s.set_residency(tt_kernels::session::RESIDENCY_REGION);
+            s.write(&x, &values(seeds[0], K)).unwrap();
+            match planning {
+                true => s.begin_trace_planning().unwrap(),
+                false => s.begin_trace_plan_pass().unwrap(),
+            }
+            let out = step(s, &x, &a, &gamma);
+            let pass = s.end_trace().unwrap();
+            assert!(s.has_pending_plan(), "the pass made a plan");
+            let stored = s.trace_footprint(pass).unwrap();
+            assert_eq!(
+                stored.iter().all(Option::is_none),
+                planning,
+                "a pass only to plan stores no stream, a plan pass does"
+            );
+            if planning {
+                let e = s.replay(pass).unwrap_err().to_string();
+                assert!(e.contains("plan pass"), "refused by name: {e}");
+            }
+            s.release_trace(pass).unwrap();
+            s.free(out).unwrap();
+            s.write(&x, &values(seeds[0], K)).unwrap();
+            assert!(s.begin_trace_planned().unwrap());
+            let out = step(s, &x, &a, &gamma);
+            let planned = s.end_trace().unwrap();
+            let (got, _) = run_trace(s, planned, &x, &out, &seeds);
+            let regions = s.probe_trace_regions(planned).unwrap();
+            s.release_trace(planned).unwrap();
+            s.free(out).unwrap();
+            (regions, got)
+        };
+        let (stored_regions, stored_got) = round(s, false);
+        let (regions, got) = round(s, true);
+        assert_eq!(stored_got, fresh, "after a stored plan pass");
+        assert_eq!(got, fresh, "after a pass only to plan");
+        assert_eq!(regions.len(), stored_regions.len());
+        for (u, (a, b)) in stored_regions.iter().zip(&regions).enumerate() {
+            match (a, b) {
+                (None, None) => {}
+                (Some((ca, oa, a)), Some((cb, ob, b))) => {
+                    assert_eq!((ca, oa), (cb, ob), "unit {u}: the region is where it was");
+                    assert!(a == b, "unit {u}: the planned trace's stored bytes differ");
+                }
+                _ => panic!("unit {u}: one planned trace uses it, the other not"),
+            }
+        }
+        for t in [x, a, gamma] {
+            s.free(t).unwrap();
+        }
+    });
+}
+
 /// `y = x + a`, `z = y * gamma`, `z + y`: `y` waits in L1 while `z` is written.
 fn chain<T: tt_device::Transport>(
     s: &mut Session<T>,

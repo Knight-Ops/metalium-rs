@@ -290,6 +290,12 @@ impl Record<'_> {
         if let Some(bps) = self.bytes_per_sec {
             let _ = write!(j, ",\"gbps\":{:.4}", bps / 1e9);
         }
+        // The measured-choice file the result's products chose by (`tt_kernels::cache::build`):
+        // two results made with different files may differ by a schedule, not by the change
+        // compared (`cargo xtask bench-diff` says so).
+        if let Some(c) = tt_kernels::tensor::block_cache() {
+            let _ = write!(j, ",\"block_cache\":\"{}\"", escape(&c.fingerprint));
+        }
         if let Some(p) = self.peak {
             let _ = write!(
                 j,

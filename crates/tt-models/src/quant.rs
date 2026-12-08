@@ -350,6 +350,8 @@ impl<B: Backend, Q: Quantizer<B>> ModuleMapper<B> for Apply<'_, Q> {
 
 /// `model` with every matrix put into the format `plan` names for it.
 pub fn apply<B: Backend, M: Module<B>>(model: M, plan: &Plan, quantizer: &impl Quantizer<B>) -> M {
+    // Part of a model's load wherever it is called (a nested span where the load has its own).
+    let _load = burn_tt::startup::span(burn_tt::startup::Stage::Load);
     model.map(&mut Apply {
         path: Vec::new(),
         plan,

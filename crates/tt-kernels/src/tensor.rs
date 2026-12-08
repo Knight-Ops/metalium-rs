@@ -1490,6 +1490,168 @@ pub fn host_dma_jobs(
         .collect()
 }
 
+/// Packed tiles (`slot` bytes a tile, its data from [`TILE_DATA`] in, `data` bytes long) moved
+/// from host memory to their slots in `placement`, by the card: in host memory tile `k` is at
+/// `host + (k - tiles.start) * slot`, the same stride as its batch in L1. One job a unit, each a
+/// contiguous run of the tiles, in batches of [`HOST_DMA_BATCH`] alternating halves of its
+/// staging, as [`host_dma_jobs`]' upload: B brings a batch in from the host (`HOST_READ`), NC
+/// writes each tile's data to its slot (`WRITE`, the entry `crate::bfp::compress` scatters
+/// with), so any layout (interleaved or by column) and any slot size is written where it lies.
+/// The data arena must be free of other work, as for [`host_dma_jobs`].
+pub fn host_packed_upload_jobs(
+    placement: &Placement,
+    slot: u64,
+    data: u64,
+    tiles: std::ops::Range<usize>,
+    host: u64,
+    units: usize,
+) -> Vec<Job> {
+    use tt_isa::dm::op;
+    assert!(
+        slot % 64 == 0 && TILE_DATA + data <= slot,
+        "a packed tile fits its slot"
+    );
+    let len = tiles.len();
+    let units = units.max(1).min(len.max(1));
+    let base = tt_isa::l1::DATA.base;
+    let at = |b: usize| base + ((b % 2) * HOST_DMA_BATCH) as u64 * slot;
+    (0..units)
+        .map(|u| {
+            let run = tiles.start + u * len / units..tiles.start + (u + 1) * len / units;
+            let batches = run
+                .clone()
+                .step_by(HOST_DMA_BATCH)
+                .enumerate()
+                .map(|(b, f)| {
+                    let n = HOST_DMA_BATCH.min(run.end - f);
+                    let h = host + (f - tiles.start) as u64 * slot;
+                    let l1 = at(b);
+                    TransferBatch {
+                        read: vec![[
+                            op::HOST_READ,
+                            h as u32,
+                            (h >> 32) as u32,
+                            0,
+                            l1 as u32,
+                            (n as u64 * slot) as u32,
+                            0,
+                            0,
+                        ]],
+                        write: (0..n)
+                            .map(|k| {
+                                let to = placement.slot(f + k);
+                                [
+                                    op::WRITE,
+                                    to.channel().index() as u32,
+                                    0,
+                                    (to.offset() + TILE_DATA) as u32,
+                                    (l1 + k as u64 * slot + TILE_DATA) as u32,
+                                    data as u32,
+                                    0,
+                                    0,
+                                ]
+                            })
+                            .collect(),
+                    }
+                });
+            vec![Step::Transfer {
+                what: "host packed upload",
+                depth: 2,
+                batches: batches.collect(),
+            }]
+        })
+        .collect()
+}
+
+/// One run of bytes [`host_bytes_upload_jobs`] writes: `len` bytes of pinned host memory at NoC
+/// address `host` to `offset` on GDDR channel `channel`, both 64-byte aligned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostBytes {
+    pub channel: u32,
+    pub offset: u64,
+    pub len: u64,
+    pub host: u64,
+}
+
+/// The most bytes one [`host_bytes_upload_jobs`] batch moves: a half of the staging
+/// [`host_dma_jobs`] uses.
+pub const HOST_BYTES_PIECE: u64 = (HOST_DMA_BATCH as u64 * TILE_SLOT) / 64 * 64;
+
+/// Raw bytes moved from host memory to GDDR by the card, with no tile semantics (a trace's
+/// stored stream: `Session::end_trace`). Each run is cut into pieces of at most
+/// [`HOST_BYTES_PIECE`], dealt out to `units` in contiguous shares, and each unit's are one
+/// [`Step::Transfer`] as [`host_packed_upload_jobs`]' are: B brings a piece in from the host
+/// (`HOST_READ`) into one half of its staging, NC writes it to its place (`WRITE`, on the NIU and
+/// port its writes own), the halves taking turns. The data arena must be free of other work, as
+/// for [`host_dma_jobs`].
+pub fn host_bytes_upload_jobs(runs: &[HostBytes], units: usize) -> Vec<Job> {
+    use tt_isa::dm::op;
+    let mut pieces: Vec<HostBytes> = Vec::new();
+    for r in runs {
+        assert!(
+            r.offset % 64 == 0 && r.host % 64 == 0,
+            "a run of bytes starts 64-byte aligned on both sides: {r:?}"
+        );
+        let mut at = 0;
+        while at < r.len {
+            let host = r.host + at;
+            // A host move never crosses a 4 GiB boundary of its address (`HOST_READ`).
+            let to_boundary = (1u64 << 32) - (host & 0xffff_ffff);
+            let len = HOST_BYTES_PIECE.min(r.len - at).min(to_boundary);
+            pieces.push(HostBytes {
+                len,
+                offset: r.offset + at,
+                host,
+                ..*r
+            });
+            at += len;
+        }
+    }
+    let len = pieces.len();
+    let units = units.max(1).min(len.max(1));
+    let base = tt_isa::l1::DATA.base;
+    let at = |b: usize| base + (b % 2) as u64 * HOST_BYTES_PIECE;
+    (0..units)
+        .map(|u| {
+            let share = &pieces[u * len / units..(u + 1) * len / units];
+            let batches = share
+                .iter()
+                .enumerate()
+                .map(|(b, p)| {
+                    let l1 = at(b);
+                    TransferBatch {
+                        read: vec![[
+                            op::HOST_READ,
+                            p.host as u32,
+                            (p.host >> 32) as u32,
+                            0,
+                            l1 as u32,
+                            p.len as u32,
+                            0,
+                            0,
+                        ]],
+                        write: vec![[
+                            op::WRITE,
+                            p.channel,
+                            0,
+                            p.offset as u32,
+                            l1 as u32,
+                            p.len as u32,
+                            0,
+                            0,
+                        ]],
+                    }
+                })
+                .collect();
+            vec![Step::Transfer {
+                what: "host bytes upload",
+                depth: 2,
+                batches,
+            }]
+        })
+        .collect()
+}
+
 /// Bytes between rows of a row-major tensor in host memory for
 /// [`row_major_dma_jobs`]: its row's bytes, rounded up to 64 so every row
 /// starts congruent with L1 as the card's DMA requires.
@@ -3196,7 +3358,17 @@ fn thin_measurements() -> std::sync::MutexGuard<'static, ThinMeasurements> {
 /// What was measured for `q` in this process: `Some(choice)` (`None` inside: unshared), or
 /// `None` where it was not measured yet.
 pub fn thin_measured_choice(q: &ThinQuestion) -> Option<Option<ThinChoice>> {
-    thin_measurements().get(q).map(|m| m.0)
+    if let Some(m) = thin_measurements().get(q) {
+        return Some(m.0);
+    }
+    // Measured by an earlier process ([`use_block_cache`]): kept for this one, nothing timed.
+    let choice = disk_choices()
+        .as_ref()?
+        .thin
+        .get(&format!("{q:?}"))
+        .copied()?;
+    thin_measurements().insert(*q, (choice, Vec::new()));
+    Some(choice)
 }
 
 /// What `q`'s measurement timed, each candidate's holders and us, if it was measured.
@@ -3214,6 +3386,13 @@ pub fn thin_measured() -> Vec<(ThinQuestion, Option<ThinChoice>, ThinTrials)> {
 
 /// Keep `choice` as `q`'s for the rest of the process, with what was timed.
 pub(crate) fn note_thin_measured(q: ThinQuestion, choice: Option<ThinChoice>, timed: ThinTrials) {
+    // Only a measurement that timed something is kept for later processes: one that failed
+    // (nothing timed) is this process's.
+    if !timed.is_empty() {
+        persist(format!("T\t{q:?}\t{}", encode_thin(choice)), |d| {
+            d.thin.insert(format!("{q:?}"), choice);
+        });
+    }
     thin_measurements().insert(q, (choice, timed));
 }
 
@@ -3970,7 +4149,18 @@ fn measurements() -> std::sync::MutexGuard<'static, Measurements> {
 /// What was measured for `q` in this process: `Some(None)` where nothing blocks it (the other
 /// paths run), `None` where it was not measured yet.
 pub fn measured_choice(q: &BlockQuestion) -> Option<Option<BlockChoice>> {
-    measurements().get(q).map(|m| m.0)
+    if let Some(m) = measurements().get(q) {
+        return Some(m.0);
+    }
+    // Measured by an earlier process ([`use_block_cache`]): kept for this one. A choice that does
+    // not fit where it is asked runs `Auto`'s, as a measured one does ([`measured_fits`]).
+    let m = disk_choices()
+        .as_ref()?
+        .blocks
+        .get(&format!("{q:?}"))
+        .copied()?;
+    measurements().insert(*q, m);
+    Some(m.0)
 }
 
 /// Keep `choice` as `q`'s for the rest of the process, with `times`, `[Auto's, the choice's]`
@@ -3980,6 +4170,20 @@ pub(crate) fn note_measured(
     choice: Option<BlockChoice>,
     times: Option<[f64; 2]>,
 ) {
+    // Kept for later processes where it was decided: timed, or nothing to block. A measurement
+    // that failed (a choice, no times) is this process's.
+    if choice.is_none() || times.is_some() {
+        persist(
+            format!(
+                "B\t{q:?}\t{}\t{}",
+                encode_choice(choice),
+                encode_times(times)
+            ),
+            |d| {
+                d.blocks.insert(format!("{q:?}"), (choice, times));
+            },
+        );
+    }
     measurements().insert(q, (choice, times));
 }
 
@@ -4018,6 +4222,262 @@ pub fn measured() -> Vec<(BlockQuestion, Option<BlockChoice>, Option<[f64; 2]>)>
 pub fn forget_measured() {
     measurements().clear();
     trials().clear();
+    // What earlier processes measured is forgotten too (the file stays): the gate measures again.
+    if let Some(d) = disk_choices().as_mut() {
+        d.blocks.clear();
+        d.thin.clear();
+    }
+}
+
+/// The measured choices kept on disk across processes ([`use_block_cache`]), keyed by each
+/// question's `Debug` form: a question whose fields change is another question.
+struct DiskChoices {
+    path: std::path::PathBuf,
+    blocks: std::collections::HashMap<String, (Option<BlockChoice>, Option<[f64; 2]>)>,
+    thin: std::collections::HashMap<String, Option<ThinChoice>>,
+    /// Lines read from earlier processes, and appended by this one.
+    read: usize,
+    kept: usize,
+}
+
+/// The measured-choice file in use ([`use_block_cache`]): what a measurement printed beside it
+/// was chosen by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockCache {
+    /// The file's fingerprint (`crate::cache::build`, with the firmware images): its name.
+    pub fingerprint: String,
+    /// Pinned by `TT_BLOCK_CHOICES`, not chosen by this build's fingerprint.
+    pub pinned: bool,
+    pub path: std::path::PathBuf,
+    /// Choices read from earlier processes, and measured and kept by this one.
+    pub read: usize,
+    pub kept: usize,
+}
+
+/// The measured-choice file in use, if any (none on the simulator, or with `TT_CACHE=0`).
+pub fn block_cache() -> Option<BlockCache> {
+    let disk = disk_choices();
+    let d = disk.as_ref()?;
+    Some(BlockCache {
+        fingerprint: d
+            .path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        path: d.path.clone(),
+        pinned: std::env::var_os("TT_BLOCK_CHOICES").is_some(),
+        read: d.read,
+        kept: d.kept,
+    })
+}
+
+fn disk_choices() -> std::sync::MutexGuard<'static, Option<DiskChoices>> {
+    static DISK: std::sync::Mutex<Option<DiskChoices>> = std::sync::Mutex::new(None);
+    DISK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Read and keep the measured choices ([`BlockStream::Measured`]) that earlier processes made
+/// under `fingerprint` (`crate::cache::build`: this build's source, every knob, and the firmware), and
+/// append this process's to the same file: a product measured once is not measured again by the
+/// next build. Every choice is among bit-equivalent schedules (ADR 0005) and is checked to fit
+/// where it is asked, so a stale one costs speed, never bits. `Session` calls this on silicon
+/// when GDDR is enabled; nothing is read or written with caches off (`TT_CACHE=0`). Returns the
+/// file, or `None` without one. A line that does not parse is skipped.
+///
+/// `TT_BLOCK_CHOICES=<file>` pins the file instead, whatever the fingerprint: an A/B of a code
+/// change compares trace words made with the same choices (measuring again picks among near-ties
+/// anew: 3 of Qwen4's 18 one-row choices moved between two measurements by one build, runs
+/// `1796695350` and `1796695590`). A pinned file may be another build's; the startup report says so.
+pub fn use_block_cache(fingerprint: crate::cache::Fingerprint) -> Option<std::path::PathBuf> {
+    let path = match std::env::var_os("TT_BLOCK_CHOICES") {
+        Some(pinned) => std::path::PathBuf::from(pinned),
+        None => crate::cache::root()?
+            .join("blocks")
+            .join(format!("{}.tsv", fingerprint.hex())),
+    };
+    let mut disk = disk_choices();
+    if disk.as_ref().is_some_and(|d| d.path == path) {
+        return Some(path);
+    }
+    let mut d = DiskChoices {
+        path: path.clone(),
+        blocks: Default::default(),
+        thin: Default::default(),
+        read: 0,
+        kept: 0,
+    };
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        for line in text.lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            match f.as_slice() {
+                ["B", q, c, t] => {
+                    if let (Some(c), Some(t)) = (decode_choice(c), decode_times(t)) {
+                        d.blocks.insert(q.to_string(), (c, t));
+                        d.read += 1;
+                    }
+                }
+                ["T", q, c] => {
+                    if let Some(c) = decode_thin(c) {
+                        d.thin.insert(q.to_string(), c);
+                        d.read += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    *disk = Some(d);
+    Some(path)
+}
+
+/// Append `line` to the choices' file and keep it in memory with `keep`, if a file is in use.
+/// A write that fails is reported once and the cache dropped: the process measures as without it.
+fn persist(line: String, keep: impl FnOnce(&mut DiskChoices)) {
+    let mut disk = disk_choices();
+    let Some(d) = disk.as_mut() else {
+        return;
+    };
+    let written = (|| {
+        use std::io::Write;
+        if let Some(dir) = d.path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&d.path)?;
+        // One write a line, so lines from processes appending at once do not interleave.
+        f.write_all(format!("{line}\n").as_bytes())
+    })();
+    match written {
+        Ok(()) => {
+            d.kept += 1;
+            keep(d)
+        }
+        Err(e) => {
+            eprintln!(
+                "tt-kernels: measured choices not kept in {} ({e}); this process goes on without",
+                d.path.display()
+            );
+            *disk = None;
+        }
+    }
+}
+
+fn encode_reuse(r: Reuse) -> String {
+    match r {
+        Reuse::Off => "off".into(),
+        Reuse::Auto => "auto".into(),
+        Reuse::Pull {
+            holders,
+            b_holders: None,
+        } => format!("pull:{holders}"),
+        Reuse::Pull {
+            holders,
+            b_holders: Some(b),
+        } => format!("pull:{holders},{b}"),
+        Reuse::Multicast { a, b } => {
+            format!(
+                "mcast:{}{}",
+                if a { "a" } else { "" },
+                if b { "b" } else { "" }
+            )
+        }
+    }
+}
+
+fn decode_reuse(s: &str) -> Option<Reuse> {
+    Some(match s {
+        "off" => Reuse::Off,
+        "auto" => Reuse::Auto,
+        _ => {
+            if let Some(h) = s.strip_prefix("pull:") {
+                let mut it = h.split(',');
+                let holders = it.next()?.parse().ok()?;
+                let b_holders = it.next().map(str::parse).transpose().ok()?;
+                if it.next().is_some() {
+                    return None;
+                }
+                Reuse::Pull { holders, b_holders }
+            } else {
+                let m = s.strip_prefix("mcast:")?;
+                if !matches!(m, "" | "a" | "b" | "ab") {
+                    return None;
+                }
+                Reuse::Multicast {
+                    a: m.contains('a'),
+                    b: m.contains('b'),
+                }
+            }
+        }
+    })
+}
+
+fn decode_triple(s: &str) -> Option<[usize; 3]> {
+    let v: Vec<usize> = s
+        .split(',')
+        .map(str::parse)
+        .collect::<std::result::Result<_, _>>()
+        .ok()?;
+    v.try_into().ok()
+}
+
+fn encode_choice(c: Option<BlockChoice>) -> String {
+    match c {
+        None => "none".into(),
+        Some(BlockChoice {
+            block: [m, k, n],
+            reuse,
+        }) => {
+            format!("{m},{k},{n};{}", encode_reuse(reuse))
+        }
+    }
+}
+
+fn decode_choice(s: &str) -> Option<Option<BlockChoice>> {
+    if s == "none" {
+        return Some(None);
+    }
+    let (block, reuse) = s.split_once(';')?;
+    Some(Some(BlockChoice {
+        block: decode_triple(block)?,
+        reuse: decode_reuse(reuse)?,
+    }))
+}
+
+fn encode_times(t: Option<[f64; 2]>) -> String {
+    match t {
+        None => "-".into(),
+        Some([a, b]) => format!("{a:?},{b:?}"),
+    }
+}
+
+fn decode_times(s: &str) -> Option<Option<[f64; 2]>> {
+    if s == "-" {
+        return Some(None);
+    }
+    let (a, b) = s.split_once(',')?;
+    Some(Some([a.parse().ok()?, b.parse().ok()?]))
+}
+
+fn encode_thin(c: Option<ThinChoice>) -> String {
+    match c {
+        None => "none".into(),
+        Some(ThinChoice::Pull(h)) => format!("pull:{h}"),
+        Some(ThinChoice::Block([a, b, c])) => format!("block:{a},{b},{c}"),
+    }
+}
+
+fn decode_thin(s: &str) -> Option<Option<ThinChoice>> {
+    if s == "none" {
+        return Some(None);
+    }
+    if let Some(h) = s.strip_prefix("pull:") {
+        return Some(Some(ThinChoice::Pull(h.parse().ok()?)));
+    }
+    Some(Some(ThinChoice::Block(decode_triple(
+        s.strip_prefix("block:")?,
+    )?)))
 }
 
 /// The question of a `[mt, kt, nt]`-tile product whose other paths are `[mc, kc, nc]` chunks
@@ -11071,6 +11531,75 @@ mod by_column_tests {
                 a.free(&p);
                 a.free(&flat);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod measured_choices_on_disk {
+    use super::*;
+
+    #[test]
+    fn every_choice_and_time_reads_back_as_written() {
+        let reuses = [
+            Reuse::Off,
+            Reuse::Auto,
+            Reuse::Pull {
+                holders: 4,
+                b_holders: None,
+            },
+            Reuse::Pull {
+                holders: 2,
+                b_holders: Some(8),
+            },
+            Reuse::Multicast { a: true, b: false },
+            Reuse::Multicast { a: false, b: true },
+            Reuse::Multicast { a: true, b: true },
+            Reuse::Multicast { a: false, b: false },
+        ];
+        for reuse in reuses {
+            assert_eq!(decode_reuse(&encode_reuse(reuse)), Some(reuse));
+            let c = Some(BlockChoice {
+                block: [2, 8, 4],
+                reuse,
+            });
+            assert_eq!(decode_choice(&encode_choice(c)), Some(c));
+        }
+        assert_eq!(decode_choice(&encode_choice(None)), Some(None));
+        for t in [None, Some([12.5, 9.75]), Some([f64::NAN, 1e-3])] {
+            let back = decode_times(&encode_times(t)).unwrap();
+            assert_eq!(
+                back.map(|[a, b]| [a.to_bits(), b.to_bits()]),
+                t.map(|[a, b]| [a.to_bits(), b.to_bits()])
+            );
+        }
+        for c in [
+            None,
+            Some(ThinChoice::Pull(3)),
+            Some(ThinChoice::Block([1, 4, 2])),
+        ] {
+            assert_eq!(decode_thin(&encode_thin(c)), Some(c));
+        }
+    }
+
+    #[test]
+    fn a_damaged_entry_does_not_parse() {
+        for bad in [
+            "",
+            "1,2;off",
+            "1,2,3",
+            "1,2,3;",
+            "1,2,3;pull:",
+            "1,2,3;mcast:c",
+            "x,2,3;off",
+        ] {
+            assert_eq!(decode_choice(bad), None, "{bad:?}");
+        }
+        for bad in ["", "1", "a,b"] {
+            assert_eq!(decode_times(bad), None, "{bad:?}");
+        }
+        for bad in ["", "pull:", "block:1,2", "other"] {
+            assert_eq!(decode_thin(bad), None, "{bad:?}");
         }
     }
 }

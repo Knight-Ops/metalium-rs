@@ -10,10 +10,8 @@
 //!
 //! # What is in scope
 //!
-//! FP32, BF16 and FP16. The image model underneath handles block-float sizing (see
-//! `tt_isa::tile`), but no BFP encoder exists: the packer's encode direction is
-//! documented only in the Wormhole tree, and nothing on the device path packs a
-//! block-float format yet to check one against.
+//! FP32, BF16 and FP16, element by element. BFP8, BFP4 and BFP2 are packed tile by tile as
+//! the card's packer packs them ([`bfp`], its semantics measured on both cards).
 //!
 //! # Padding
 //!
@@ -24,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bfp;
 mod convert;
 mod layout;
 mod view;

@@ -92,7 +92,12 @@ pub(crate) fn uploaded(rows: usize, cols: usize) {
 }
 
 pub(crate) fn uploaded_width(rows: usize, cols: usize, width: usize) {
-    UP.fetch_add((rows * cols * width) as u64, Ordering::Relaxed);
+    uploaded_bytes(rows, cols, (rows * cols * width) as u64);
+}
+
+/// A `[rows, cols]` tensor uploaded as `bytes` (a packed one's tiles).
+pub(crate) fn uploaded_bytes(rows: usize, cols: usize, bytes: u64) {
+    UP.fetch_add(bytes, Ordering::Relaxed);
     UPLOADS.fetch_add(1, Ordering::Relaxed);
     log(Direction::Up, rows, cols);
 }

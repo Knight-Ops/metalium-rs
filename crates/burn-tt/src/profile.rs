@@ -152,6 +152,11 @@ impl Profile {
             crate::report::report(),
             self.host
         );
+        // The process's startup so far (`tt_kernels::startup`): loads and trace builds.
+        let startup = crate::startup::report();
+        if !startup.is_empty() {
+            let _ = write!(out, "\n\n{startup}");
+        }
         out
     }
 

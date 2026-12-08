@@ -83,6 +83,7 @@ pub use server::{
     CardEngine, DramBuffers, Elem, Engine, GenericTraceRun, InputPayload, KmdEngine, MeshEngine,
     OutputKind, OutputPayload, PowArg, Serve, SessionBox, SessionSlot, SortedBuffers, TraceRun,
 };
+pub use tensor::kept_made;
 #[cfg(feature = "fusion")]
 pub use tensor::TtHandle;
 pub use tensor::{TtQTensor, TtTensor};
@@ -95,6 +96,8 @@ pub use trace::{
 pub use trace::{
     SetFootprint, SharedStateTraces, StepTiming, Trace, TracedInference, TracedTrainingStep,
 };
+/// Where a model's startup goes, stage by stage: [`tt_kernels::startup`].
+pub use tt_kernels::startup;
 pub use tt_kernels::tensor::Routed;
 
 #[cfg(feature = "fusion")]

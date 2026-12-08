@@ -46,6 +46,14 @@ impl BfpFormat {
     fn code(self) -> u32 {
         self.l1_format().code().expect("measured BFP format")
     }
+    /// The same format as the host packer names it (`tt_layout::bfp`).
+    pub const fn host(self) -> tt_layout::bfp::BfpFormat {
+        match self {
+            Self::Bfp8 => tt_layout::bfp::BfpFormat::Bfp8,
+            Self::Bfp4 => tt_layout::bfp::BfpFormat::Bfp4,
+            Self::Bfp2 => tt_layout::bfp::BfpFormat::Bfp2,
+        }
+    }
     /// The BFP format a tile of `format` is stored in, or `None` for a format that is not BFP.
     pub const fn of(format: TileFormat) -> Option<BfpFormat> {
         match format.l1() {

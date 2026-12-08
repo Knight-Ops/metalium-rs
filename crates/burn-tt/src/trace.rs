@@ -244,7 +244,8 @@ enum Pass {
     /// A plain capture of a training step's part ([`TracedInference::capture_training`]):
     /// nothing derived from a buffer is kept, since the replays write the parameters.
     Training,
-    /// A plain capture that plans the next (`Session::begin_trace_plan_pass`).
+    /// A plain capture that plans the next, kept only if it plans nothing
+    /// (`Session::begin_trace_planning`).
     Planning,
     /// One that applies that plan, kept under the key if it holds
     /// (`Session::begin_trace_planned_as`).
@@ -398,6 +399,7 @@ impl TracedInference {
         f: impl FnOnce() -> (Vec<TtTensor>, Vec<(TtTensor, TtTensor)>),
         pass: Pass,
     ) -> Result<Option<(Self, Vec<server::OutputPayload>)>, TtError> {
+        let _span = crate::startup::span(crate::startup::Stage::Capture);
         let Some(first_in) = inputs.first() else {
             return Err(TtError::Device(
                 "a trace needs at least one input tensor".into(),
@@ -464,7 +466,7 @@ impl TracedInference {
                     return Ok(None);
                 }
             }
-            Pass::Planning => server::run(device, |e, _| e.begin_trace_plan_pass())?,
+            Pass::Planning => server::run(device, |e, _| e.begin_trace_planning())?,
             Pass::Plain | Pass::Training => server::run(device, |e, _| e.begin_trace())?,
         }
         let mut guard = Capturing::new(device, pass == Pass::Training);

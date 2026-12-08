@@ -450,6 +450,15 @@ fn sim_chips_factory(
         fn upload(&mut self, v: &[f32], r: usize, c: usize) -> Result<burn_tt::BufferId, TtError> {
             self.buffers.upload(&mut self.session, v, r, c)
         }
+        fn upload_bfp(
+            &mut self,
+            v: &[f32],
+            r: usize,
+            c: usize,
+            format: tt_kernels::bfp::BfpFormat,
+        ) -> Result<burn_tt::BufferId, TtError> {
+            self.buffers.upload_bfp(&mut self.session, v, r, c, format)
+        }
         fn metadata(
             &mut self,
             bits: &[u32],
@@ -915,8 +924,8 @@ fn sim_chips_factory(
         fn begin_trace_cached(&mut self, key: u64) -> Result<bool, TtError> {
             self.buffers.begin_trace_cached(&mut self.session, key)
         }
-        fn begin_trace_plan_pass(&mut self) -> Result<(), TtError> {
-            self.buffers.begin_trace_plan_pass(&mut self.session)
+        fn begin_trace_planning(&mut self) -> Result<(), TtError> {
+            self.buffers.begin_trace_planning(&mut self.session)
         }
         fn set_residency(&mut self, bytes: u64) -> Result<(), TtError> {
             self.session.set_residency(bytes);

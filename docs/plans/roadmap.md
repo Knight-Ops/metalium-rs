@@ -190,7 +190,8 @@ The plan is [batched-decode.md](batched-decode.md) (promoted 2026-11-19): its de
     sequences a chunk (16 x 256), or programs that do not grow with rows (W7). Predicted from the 128-token row:
     ~1.5 -> ~0.85 s, end to end 563 -> ~680 tokens/s.
   - [ ] **The batched build takes 44 min at batch 32** (512 positions): each batched chunk key's capture times its
-    products' candidates (W8's box on caching the measured choices across processes).
+    products' candidates. The choices are now kept across processes ([startup-cache.md](startup-cache.md) Phase 1):
+    measure the warm build.
   - [ ] then attention, measured at 4K too.
 - [ ] **Gate, mixed lengths** (`step277_batched_decode`, from P2). The shared-position gate passes (2026-11-19, card 0).
 - [ ] **P2-P5 after P1's verdict:** per-sequence positions, a paged pool (if measured worth it), slots, the parity table.
@@ -218,6 +219,15 @@ The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -
   - every `TT_*` knob validated the same way (bad values are named errors: `TT_OPERAND_REUSE` panics, `units_from_env` silently defaults);
   - the 56 process-wide atomics moved into the session.
 - [ ] **Delete the knobs that lost** ([failed-approaches.md](../learnings/failed-approaches.md), "Knobs to delete").
+- [ ] **A model's startup for serving** ([startup-cache.md](startup-cache.md)): Qwen4-35B-A3B on two cards loads in
+  ~400 s and built its traces in ~460 s, every process. Metered by stage (`burn_tt::startup`); measured choices kept
+  across processes (a four-layer build 120 -> 56 s); weights packed and experts dealt on the host, the decode parallel:
+  the whole model loads in **108.7 s** and builds in **214.7 s** (385.5 s before 2026-12-08; Inkling on one card loads in
+  62.8 s, from 251). The build was measured by sub-stage in [trace-build.md](trace-build.md), and four items landed
+  with every trace word unchanged: both cards end a capture at once, streams are stored by the card's DMA, a plan
+  pass's trace is no longer analysed or stored, and barrier analysis is linear and parallel (Qwen4's four layers 56.5
+  -> 36.3 s). Fewer warm-ups was measured and killed (they change trace words). Next: trace snapshots (Phase 4 (e)),
+  for the warm-ups and the captures' own run that remain.
 - [ ] **Auto-capture of a repeated graph** under `Fusion<TtBackend>`.
 - [ ] **The eager host-build cost.** An eager product's host build is 10.8 of its 19.7 ms; eager slows after a pulled capture (+85 MB live).
 - [ ] **ResNet-18's untraced forward is ~11% slower than recorded** (2026-10-27); bisect.
@@ -234,7 +244,9 @@ The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -
 ### W8. Training: LLM fine-tuning
 - [x] **Traced training by default in `tt-mnist`** (2026-11-09; `--eager` opts out): on every tile the step fits the program cache. Traced is faster in every mode measured: MNIST 1.31 ms a step (eager 1.55-1.81), BF16 5.3 (75.6), the CNN 31 (71), the transformer 3.75 (9.4).
 - [ ] **`TracedTrainingStep` for any Burn training loop** (auto-capture, W6) and trace segmentation for steps that overflow the 240 KiB program cache ([traced-execution.md](traced-execution.md) §8.1; one tile overflowed it on 2026-10-21).
-- [ ] **The first traced step costs 0.5-23 s** (MNIST 3.4 s, BF16 23 s): the measured block choice (`9977ad8`) times each product's candidates at capture. Since 2026-11-14 it times more candidates: three climbs, and near ties three times, which adds ~65 s to the 1.7B bench's captures. Build time is not a target, but a fine-tuning run's first step should not dominate a short run: cache the choices across processes (keyed by shape, route, units).
+- [ ] **The first traced step costs 0.5-23 s** (MNIST 3.4 s, BF16 23 s): the measured block choice (`9977ad8`) times each product's candidates at capture. Since 2026-11-14 it times more candidates: three climbs, and near ties three times, which adds ~65 s to the 1.7B bench's captures. Build time is not a target, but a fine-tuning run's first step should not dominate a short run.
+  - [x] The choices kept across processes (2026-12-07, [startup-cache.md](startup-cache.md) Phase 1): block and one-row-tile choices in `blocks/<fingerprint>.tsv` under the cache root, read back at `Session::enable_dram`. Qwen4's first four layers: build 120.3 -> 55.7 s warm, the same logits' distance.
+  - [ ] Measure the first traced step cold and warm (MNIST, BF16, the 1.7B bench).
 - [ ] **`tt-mnist --fusion` panics** in burn-fusion (`Should have handle for tensor`, `ordering.rs:65` index out of bounds), on one tile and eager too, at `3e4cefd`; no gate runs it. Bisect, fix, and add a smoke entry.
 - [ ] **A fused AdamW** with FP32 master weights and moments.
 - [ ] **Fused forward and backward kernels:** RMSNorm and LayerNorm, softmax/attention, cross-entropy, SwiGLU. This covers B13b (the general SFPU chain fuser) and the reduce/norm fuser ([kernel-fusion.md](kernel-fusion.md) Phases 2 and 4). Bound B13c epilogues per model family (H10's kill was the 1.7B's only).

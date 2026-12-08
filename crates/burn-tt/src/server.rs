@@ -102,6 +102,18 @@ pub trait Engine {
     fn upload(&mut self, _values: &[f32], _rows: usize, _cols: usize) -> Result<BufferId, TtError> {
         Err(unsupported())
     }
+    /// Put a row-major `[rows, cols]` matrix on the device stored as `format`, packed on the host
+    /// (`Session::upload_bfp`): [`Engine::upload`] then [`Engine::cast_bfp`], the same bytes,
+    /// with no F32 copy in GDDR.
+    fn upload_bfp(
+        &mut self,
+        _values: &[f32],
+        _rows: usize,
+        _cols: usize,
+        _format: tt_kernels::bfp::BfpFormat,
+    ) -> Result<BufferId, TtError> {
+        Err(unsupported())
+    }
     /// Materialize operation geometry from replayable mover immediates.
     fn metadata(
         &mut self,
@@ -227,6 +239,22 @@ pub trait Engine {
         _experts: usize,
     ) -> Result<(), TtError> {
         Ok(())
+    }
+    /// A host matrix laid out as [`Engine::place_experts`] deals, uploaded already dealt: each
+    /// card its own half, stored as `format` (packed on the host) or F32. One card holds
+    /// everything: the whole matrix, as [`Engine::upload_bfp`] or [`Engine::upload`].
+    fn store_experts(
+        &mut self,
+        values: &[f32],
+        [rows, cols]: [usize; 2],
+        _dim: usize,
+        _experts: usize,
+        format: Option<tt_kernels::bfp::BfpFormat>,
+    ) -> Result<BufferId, TtError> {
+        match format {
+            Some(f) => self.upload_bfp(values, rows, cols, f),
+            None => self.upload(values, rows, cols),
+        }
     }
     /// `op(A) @ op(B)`, each operand transposed if asked and in its own storage format (F32,
     /// BF16, BFP: one product for every pair, `Session::matmul_dram`), result left on the device as
@@ -712,9 +740,10 @@ pub trait Engine {
             "this engine keeps no program cache to clear",
         ))
     }
-    /// Start capturing a trace that, with residency on, plans the next
-    /// (`Session::begin_trace_plan_pass`); otherwise [`Engine::begin_trace`].
-    fn begin_trace_plan_pass(&mut self) -> Result<(), TtError> {
+    /// Start capturing a trace that, with residency on, plans the next and is kept only if it
+    /// plans nothing (`Session::begin_trace_planning`: where it makes a plan, its trace is not
+    /// stored and can only be released); otherwise [`Engine::begin_trace`].
+    fn begin_trace_planning(&mut self) -> Result<(), TtError> {
         self.begin_trace()
     }
     /// Plan every capture from here on for L1 residency, in a region of `bytes` a unit (0: off;
@@ -1325,11 +1354,11 @@ impl DramBuffers {
         s.begin_trace_cached(key).map_err(TtError::from)
     }
 
-    pub fn begin_trace_plan_pass<T: tt_device::Transport>(
+    pub fn begin_trace_planning<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
     ) -> Result<(), TtError> {
-        s.begin_trace_plan_pass().map_err(TtError::from)
+        s.begin_trace_planning().map_err(TtError::from)
     }
 
     pub fn end_trace<T: tt_device::Transport>(
@@ -1594,6 +1623,38 @@ impl DramBuffers {
         self.next += 1;
         self.live.insert(self.next, t);
         Ok(self.next)
+    }
+
+    /// [`DramBuffers::upload_bfp`] of the `[rows, cols]` block at column `col0` of a wider
+    /// row-major matrix whose rows are `stride` values apart (`Session::upload_bfp_part`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_bfp_part<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        values: &[f32],
+        stride_col0: [usize; 2],
+        rows: usize,
+        cols: usize,
+        format: tt_kernels::bfp::BfpFormat,
+    ) -> Result<BufferId, TtError> {
+        let t = s
+            .upload_bfp_part(values, stride_col0, rows, cols, format)
+            .map_err(TtError::from)?;
+        Ok(self.insert(t).0)
+    }
+
+    pub fn upload_bfp<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        values: &[f32],
+        rows: usize,
+        cols: usize,
+        format: tt_kernels::bfp::BfpFormat,
+    ) -> Result<BufferId, TtError> {
+        let t = s
+            .upload_bfp(values, rows, cols, format)
+            .map_err(TtError::from)?;
+        Ok(self.insert(t).0)
     }
 
     pub fn metadata<T: tt_device::Transport>(
@@ -3428,6 +3489,7 @@ pub(crate) fn try_run<R: Send + 'static>(
             let _ = tx.send(guarded(&caught, device, || job(engine, ids)));
         })))
         .map_err(|_| stopped(device, &poison))?;
+    let _wait = crate::startup::span(crate::startup::Stage::Wait);
     match rx.recv() {
         Ok(reply) => reply,
         Err(_) => Err(stopped(device, &poison)),
@@ -3643,6 +3705,89 @@ pub(crate) fn upload(device: TtDevice, values: Vec<f32>, rows: usize, cols: usiz
         move |engine, _| {
             engine
                 .upload(&values, rows, cols)
+                .map(|e| (e, [rows, cols]))
+        },
+    )
+    .0
+}
+
+/// A host matrix uploaded dealt by expert ([`Engine::store_experts`]), stored as `format` or F32,
+/// without waiting: `values` is a host tensor's row-major F32 data, shared, not copied.
+pub(crate) fn store_experts(
+    device: TtDevice,
+    values: Arc<burn_backend::TensorData>,
+    [rows, cols]: [usize; 2],
+    dim: usize,
+    experts: usize,
+    format: Option<tt_kernels::bfp::BfpFormat>,
+) -> BufferId {
+    let tiles = rows.div_ceil(32) * cols.div_ceil(32);
+    let bytes = match format {
+        Some(f) => {
+            tiles
+                * (tt_isa::format::TileFormat::new(f.l1_format()).tile_bytes()
+                    - tt_isa::dm::TILE_DATA as usize)
+        }
+        None => rows * cols * 4,
+    };
+    crate::traffic::uploaded_bytes(rows, cols, bytes as u64);
+    crate::report::uploaded_bytes(bytes as u64);
+    submit(
+        "upload",
+        device,
+        [rows, cols],
+        move || format!("experts dealt by expert, {format:?} [{rows}, {cols}] along {dim}"),
+        move |engine, _| {
+            let owned;
+            let v: &[f32] = match values.as_slice::<f32>() {
+                Ok(v) => v,
+                Err(_) => {
+                    owned = values.to_vec::<f32>().map_err(|e| {
+                        TtError::Device(format!("an expert matrix's values: {e:?}"))
+                    })?;
+                    &owned
+                }
+            };
+            engine
+                .store_experts(v, [rows, cols], dim, experts, format)
+                .map(|e| (e, [rows, cols]))
+        },
+    )
+    .0
+}
+
+/// [`upload`] stored as `format`, packed on the host ([`Engine::upload_bfp`]), without waiting:
+/// `values` is a host tensor's row-major F32 data, shared, not copied.
+pub(crate) fn upload_bfp(
+    device: TtDevice,
+    values: Arc<burn_backend::TensorData>,
+    rows: usize,
+    cols: usize,
+    format: tt_kernels::bfp::BfpFormat,
+) -> BufferId {
+    let packed = tt_isa::format::TileFormat::new(format.l1_format());
+    let tiles = rows.div_ceil(32) * cols.div_ceil(32);
+    let bytes = tiles * (packed.tile_bytes() - tt_isa::dm::TILE_DATA as usize);
+    crate::traffic::uploaded_bytes(rows, cols, bytes as u64);
+    crate::report::uploaded_bytes(bytes as u64);
+    submit(
+        "upload",
+        device,
+        [rows, cols],
+        move || format!("upload {format:?} [{rows}, {cols}]"),
+        move |engine, _| {
+            let owned;
+            let v: &[f32] = match values.as_slice::<f32>() {
+                Ok(v) => v,
+                Err(_) => {
+                    owned = values
+                        .to_vec::<f32>()
+                        .map_err(|e| TtError::Device(format!("a packed upload's values: {e:?}")))?;
+                    &owned
+                }
+            };
+            engine
+                .upload_bfp(v, rows, cols, format)
                 .map(|e| (e, [rows, cols]))
         },
     )
@@ -4801,6 +4946,16 @@ where
         let b = self.buffers.as_mut().ok_or_else(unsupported)?;
         b.upload(&mut *self.session, v, rows, cols)
     }
+    fn upload_bfp(
+        &mut self,
+        v: &[f32],
+        rows: usize,
+        cols: usize,
+        format: tt_kernels::bfp::BfpFormat,
+    ) -> Result<BufferId, TtError> {
+        let b = self.buffers.as_mut().ok_or_else(unsupported)?;
+        b.upload_bfp(&mut *self.session, v, rows, cols, format)
+    }
     fn metadata(
         &mut self,
         bits: &[u32],
@@ -5326,9 +5481,9 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.begin_trace_cached(&mut *self.session, key)
     }
-    fn begin_trace_plan_pass(&mut self) -> Result<(), TtError> {
+    fn begin_trace_planning(&mut self) -> Result<(), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.begin_trace_plan_pass(&mut *self.session)
+        bufs.begin_trace_planning(&mut *self.session)
     }
     fn set_residency(&mut self, bytes: u64) -> Result<(), TtError> {
         self.session.set_residency(bytes);
@@ -6114,6 +6269,16 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     fn upload(&mut self, v: &[f32], rows: usize, cols: usize) -> Result<BufferId, TtError> {
         let b = &mut self.buffers;
         b.upload(self.fabric.chips[0].session(), v, rows, cols)
+    }
+    fn upload_bfp(
+        &mut self,
+        v: &[f32],
+        rows: usize,
+        cols: usize,
+        format: tt_kernels::bfp::BfpFormat,
+    ) -> Result<BufferId, TtError> {
+        let b = &mut self.buffers;
+        b.upload_bfp(self.fabric.chips[0].session(), v, rows, cols, format)
     }
     fn metadata(
         &mut self,

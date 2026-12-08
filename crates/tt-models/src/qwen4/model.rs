@@ -965,6 +965,7 @@ impl<B: burn_tt::storage::StorageBackend> Qwen4<B> {
         halves: bool,
         device: &B::Device,
     ) -> Result<(Self, Loaded), LoadError> {
+        let _load = burn_tt::startup::span(burn_tt::startup::Stage::Load);
         let paths: Vec<PathBuf> = weights_files(weights, files);
         let bank = ExpertBank::open(&paths, config)?;
         let layout = ExpertLayout {

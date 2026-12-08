@@ -68,6 +68,10 @@ pub(crate) struct Cell {
     /// convolution's weights relaid for its product, made once per parameter
     /// rather than once per forward pass.
     derived: std::sync::Mutex<Vec<(String, TtTensor)>>,
+    /// A host-only mixture-of-experts matrix to be dealt by expert when it is uploaded
+    /// (`crate::tp::place_experts`): `(dim, experts)`. Its first upload then sends each card its
+    /// own half ([`server::store_experts`]), packed if it is stored in a block format.
+    deal: OnceLock<(usize, usize)>,
 }
 
 /// A device buffer, read transposed or not.
@@ -181,8 +185,21 @@ impl DramRef {
         }
         let copy = transpose();
         plain.copy = Some(copy.clone());
+        KEPT_TRANSPOSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         copy
     }
+}
+
+static KEPT_TRANSPOSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static KEPT_DERIVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What this process has made and kept beside its sources so far: `(transposes, derived)`, a
+/// weight's plain transpose for a product ([`DramRef::plain_for_matmul`]) and a tensor made from
+/// another and kept ([`TtTensor::derived`]). A trace build's warm-ups exist to make these before
+/// its captures (`tt_models::generate`); a capture that makes one read what a warm-up missed.
+pub fn kept_made() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (KEPT_TRANSPOSES.load(Relaxed), KEPT_DERIVED.load(Relaxed))
 }
 
 impl Drop for Buffer {
@@ -206,6 +223,7 @@ impl TtTensor {
                 shape,
                 dtype,
                 derived: Default::default(),
+                deal: OnceLock::new(),
             }),
             device,
         }
@@ -229,6 +247,7 @@ impl TtTensor {
                 shape,
                 dtype,
                 derived: Default::default(),
+                deal: OnceLock::new(),
             }),
             device,
         }
@@ -250,6 +269,7 @@ impl TtTensor {
                 shape,
                 dtype,
                 derived: Default::default(),
+                deal: OnceLock::new(),
             }),
             device,
         }
@@ -270,6 +290,7 @@ impl TtTensor {
                 shape,
                 dtype,
                 derived: Default::default(),
+                deal: OnceLock::new(),
             }),
             device,
         }
@@ -346,6 +367,7 @@ impl TtTensor {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push((key, t.clone()));
+        KEPT_DERIVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         t
     }
 
@@ -554,6 +576,7 @@ impl TtTensor {
                 shape,
                 dtype: self.cell.dtype,
                 derived: Default::default(),
+                deal: OnceLock::new(),
             }),
             device: self.device,
         }
@@ -636,6 +659,38 @@ impl TtTensor {
         ))
     }
 
+    /// Deal this host-only matrix by expert when it is uploaded (`crate::tp::place_experts`):
+    /// `false` if it is on the device already (then dealt there) or is not a plain host matrix.
+    pub(crate) fn deal_on_upload(&self, dim: usize, experts: usize) -> bool {
+        if self.host_only_f32().is_none() || self.cell.shape.num_dims() != 2 {
+            return false;
+        }
+        let _ = self.cell.deal.set((dim, experts));
+        self.cell.deal.get() == Some(&(dim, experts))
+    }
+
+    /// How this host-only matrix is dealt when it is uploaded, if it is.
+    pub(crate) fn deal(&self) -> Option<(usize, usize)> {
+        self.cell.deal.get().copied()
+    }
+
+    /// A host-only F32 tensor's row-major data, shared, and its stored `[rows, cols]`: no device
+    /// copy yet, not a view. What [`TtTensor::with_storage`] packs on the host and uploads packed.
+    pub(crate) fn host_only_f32(&self) -> Option<(Arc<TensorData>, [usize; 2])> {
+        if self.cell.dtype != DType::F32
+            || self.cell.dram.get().is_some()
+            || self.cell.strided.is_some()
+            || !self.is_storable()
+            || !server::supports_dram(self.device)
+        {
+            return None;
+        }
+        let host = self.cell.host.get()?;
+        let dims = stored_dims(&self.cell.shape.to_vec())?;
+        (host.dtype() == DType::F32 && host.shape().num_elements() == dims[0] * dims[1])
+            .then(|| (host.shared(), dims))
+    }
+
     /// Can this view be materialized by native copies or word repacking?
     fn materialises_on_device(&self, _v: &Strided) -> bool {
         self.is_storable() && server::supports_dram(self.device)
@@ -716,6 +771,10 @@ impl TtTensor {
                         generation: 0,
                     };
                 }
+                // The host's copies of the values on their way up; the upload itself runs on the
+                // device's server thread.
+                let span = crate::startup::span(crate::startup::Stage::HostCopy);
+                span.bytes((self.cell.shape.num_elements() * self.cell.dtype.size()) as u64);
                 let data = self.host().clone().into_data();
                 let id = if is_half(self.cell.dtype) {
                     let mut data = data;
@@ -724,12 +783,23 @@ impl TtTensor {
                     server::upload_bf16(self.device, bits, rows, cols)
                 } else {
                     match device_elem(self.cell.dtype) {
-                        Some(Elem::F32) => {
-                            let values = data
-                                .to_vec::<f32>()
-                                .expect("an F32 tensor reads back as f32");
-                            server::upload(self.device, values, rows, cols)
-                        }
+                        Some(Elem::F32) => match self.deal() {
+                            // Dealt by expert as it goes up: each card its half, as F32.
+                            Some((dim, experts)) => server::store_experts(
+                                self.device,
+                                Arc::new(data),
+                                [rows, cols],
+                                dim,
+                                experts,
+                                None,
+                            ),
+                            None => {
+                                let values = data
+                                    .to_vec::<f32>()
+                                    .expect("an F32 tensor reads back as f32");
+                                server::upload(self.device, values, rows, cols)
+                            }
+                        },
                         Some(Elem::I32) => {
                             let v = data
                                 .to_vec::<i32>()
