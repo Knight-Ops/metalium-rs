@@ -2602,6 +2602,10 @@ fn qwen35_traced_generation_in<B: tt_models::generate::TracedBackend>(suffix: &s
 /// [`probe_free_ops`] (`TT_PROBE_FREE_OPS`) can leave ops out (review G2.0). Traces built as the
 /// gate builds them (`Shapes::new(64, &[8])`, capture reuse on); then `TT_GEN_SAMPLES` greedy
 /// runs (default 3) of 32 tokens from its first prompt, every step past each run's first timed.
+/// `TT_PROBE_STREAM=skip` makes the weight stream free (timing only, as
+/// [`traced_generation_stream_ceiling`]); over two cards one more, untimed run meters each
+/// exchange ([`report_tp_meter`]). The startup report (with `TT_PROBE_TRACE_DIGEST=1`, each
+/// trace's digest, and each mesh trace's exchange list against what it fits) goes to stderr.
 #[test]
 #[ignore = "a benchmark: cargo xtask bench --filter silicon_bench_models"]
 fn inkling_traced_generation() {
@@ -2640,7 +2644,21 @@ fn inkling_traced_generation() {
             _ => "",
         };
         let cards = if tp { ", two cards" } else { "" };
-        let name = format!("inkling-2-mini, {experts:?} experts{cards}{free}{chains}");
+        // `TT_PROBE_STREAM=skip`: products with a packed `A` read no `B` (the routed experts'
+        // indexed gathers included: their `GATHER`s are dropped before they are routed) and
+        // nothing prefetches, the step with its weight stream made free. Timing only.
+        let skip = match std::env::var("TT_PROBE_STREAM").as_deref() {
+            Err(_) | Ok("off") => false,
+            Ok("skip") => true,
+            Ok(m) => panic!("TT_PROBE_STREAM={m}: off or skip"),
+        };
+        tt_kernels::tensor::probe_skip_weight_reads(skip);
+        let skipped = if skip {
+            ", weights skipped (timing only)"
+        } else {
+            ""
+        };
+        let name = format!("inkling-2-mini, {experts:?} experts{cards}{free}{chains}{skipped}");
         burn_tt::reset_fusion_counters();
         let t0 = Instant::now();
         let g =
@@ -2651,6 +2669,9 @@ fn inkling_traced_generation() {
             "host",
             Stats::of(vec![t0.elapsed().as_secs_f64() * 1e3]),
         );
+        // The build's stages and, with `TT_PROBE_TRACE_DIGEST=1`, each trace's digest: an A/B
+        // that should leave the traces alone compares these.
+        eprintln!("{}", burn_tt::startup::report());
         // What fused while the traces were built, and the tokens, which an A/B of bit-for-bit
         // fusions must leave the same.
         eprintln!("fused at build: {:?}", burn_tt::fused_counts());
@@ -2668,10 +2689,20 @@ fn inkling_traced_generation() {
             "host",
             Stats::of(steps),
         );
+        // Over two cards, one more generation, untimed, with the exchange meter armed: one
+        // replay of the decode step decomposed exchange by exchange.
+        if tp {
+            burn_tt::tp::probe_exchange_meter(d, true).unwrap();
+            let out = g.generate_tokens(CASES[0].prompt, 32);
+            let meters = burn_tt::tp::probe_exchange_meter(d, false).unwrap();
+            out.unwrap();
+            report_tp_meter(&name, &meters);
+        }
         if std::env::var_os("TT_PROFILE").is_some() {
             report_tp_profile(&name, &burn_tt::profile::profile_reports(d).unwrap());
         }
         probe_free_ops_report(&free);
     });
+    tt_kernels::tensor::probe_skip_weight_reads(false);
     probe_free_ops_done();
 }

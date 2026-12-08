@@ -224,6 +224,69 @@ def vae_decode(size, latent=32, widths=(384, 384, 192, 96), layers_per_block=2):
     return dict(flops=flops, traffic=traffic)
 
 
+# ---------------------------------------------------------------------------------------------
+# Mixture of experts: what a decode step must read when only each token's routed experts are
+# read, by class (each class its own stored format), per card. Inkling 2 Mini (a looped decoder:
+# a layer's weights are read once a visit) is the first; any routed MoE fits the same rows.
+
+def inkling(hidden=2304, layers=24, loop=(6, 18), passes=3, experts=128, top_k=8, width=1152,
+            heads=24, kv_heads=8, head_dim=128, rel=384, full=(5, 11, 17, 23), window=1024,
+            rank=64, vocab=201_024):
+    """Visits a token, and each visit's parameters by class, from the checkpoint's shapes
+    (`vendor/weights/inkling-2-mini`: `wq_du` [3072, 2304], `gate_attn` [3072, 2304], `wk_dv`
+    and `wv_dv` [1024, 2304], `wo_ud` [2304, 3072], `wr_du` [384, 2304], `attn_sink_proj`
+    [24, 2304], `mlp.gate` [128, 2304], the full layers' `weight_proj` [32, 2304] for keys and
+    values, the loop's `controllers` (q/k/v/mlp: `down` [64, 4608], `forget` and `gain`
+    [2304, 64]) on passes 2 and 3, `unembed` [201024, 2304])."""
+    visits = [passes if loop[0] <= i < loop[1] else 1 for i in range(layers)]
+    q = heads * head_dim
+    kv = kv_heads * head_dim
+    proj = hidden * (2 * q + 2 * kv + rel + heads) + q * hidden
+    controllers = 4 * (rank * 2 * hidden + 2 * hidden * rank)
+    rows = dict(
+        visits=sum(visits),
+        expert_block=3 * hidden * width,  # gate, up and down of one expert
+        top_k=top_k,
+        experts=experts,
+        projections=sum(v * proj for v in visits)
+        + sum(visits[i] * 2 * 32 * hidden for i in full),
+        controllers=sum((v - 1) * controllers for v in visits),
+        router=sum(visits) * experts * hidden,
+        head=vocab * hidden,
+        table_row=hidden,
+        # Keys and values a position, each visit its own slot; the sliding layers' window.
+        kv_full=sum(visits[i] for i in full) * 2 * kv,
+        kv_window=sum(v for i, v in enumerate(visits) if i not in full) * 2 * kv,
+        window=window,
+        exchange_bytes=hidden * 4,  # a visit's two `down` halves: one F32 row crosses
+    )
+    return rows
+
+
+def moe_decode(name, m, positions, experts_fmt, cards=1, busiest=None, bw=470e9,
+               proj_fmt="BFP8", router_fmt="F32", head_fmt="BF16", cache="BF16",
+               exchange_us=2.63):
+    """One card's bytes a step (the experts dealt by id over `cards`, everything else
+    replicated), as the necessary bytes (each card its share of the routed blocks, or
+    `busiest`'s share) and as read today (every card reads `top_k` blocks a visit: an id it
+    does not hold reads its zero block)."""
+    block = m["expert_block"] * BYTES[experts_fmt]
+    share = busiest if busiest is not None else m["top_k"] / cards
+    experts_need = m["visits"] * share * block
+    experts_read = m["visits"] * m["top_k"] * block
+    kv = m["kv_full"] * positions + m["kv_window"] * min(positions, m["window"])
+    rest = (m["projections"] + m["controllers"]) * BYTES[proj_fmt] \
+        + m["router"] * BYTES[router_fmt] + m["head"] * BYTES[head_fmt] \
+        + m["table_row"] * 2 + kv * BYTES[cache]
+    eth_ms = (m["visits"] * exchange_us / 1e3) if cards > 1 else 0.0
+    need, read = experts_need + rest, experts_read + rest
+    return dict(name=name, positions=positions, experts=experts_fmt, cards=cards,
+                experts_gb=experts_need / 1e9, experts_read_gb=experts_read / 1e9,
+                rest_gb=rest / 1e9, kv_gb=kv * BYTES[cache] / 1e9,
+                ms_need=ms(need / bw) + eth_ms, ms_read=ms(read / bw) + eth_ms,
+                ms_ceiling=ms(need / READ_BW) + eth_ms, eth_ms=eth_ms)
+
+
 def table(rows, cols):
     head = "| " + " | ".join(c for c, _ in cols) + " |"
     rule = "|" + "|".join("---" if i == 0 else "--:" for i in range(len(cols))) + "|"
@@ -268,6 +331,41 @@ def main():
         for weights in ["F32", "BF16", "BFP8", "BFP4"]:
             for positions in [512, 8192]:
                 rows.append(decode(name, models[name], positions, weights))
+    table(rows, cols)
+
+    print("## Mixture of experts, batch 1 decode: Inkling 2 Mini, per card\n")
+    m = inkling()
+    print(f"- {m['visits']} layer visits a token; a routed expert {m['expert_block'] / 1e6:.2f} M "
+          f"parameters ({m['top_k']} of {m['experts']} a visit); projections "
+          f"{m['projections'] / 1e9:.3f} B, the loop's controllers {m['controllers'] / 1e6:.1f} M, "
+          f"the router {m['router'] / 1e6:.1f} M (F32), the head {m['head'] / 1e9:.3f} B (BF16) "
+          f"a step")
+    print("- Measured steps it is held against (performance contract, host-timed on `Tt`): one "
+          "card BFP4 78.9 ms, two cards BFP8 90.75 ms (90.9 served after 32 tokens, 113.9 "
+          "after 1,024)")
+    print("- Two cards: the busiest card held 5.06 of a visit's 8 blocks (T5's profile); an "
+          "exchange round of 8 KiB 2.63 us (the scoreboard)\n")
+    cols = [
+        ("Configuration", lambda r: r["name"]),
+        ("Context", lambda r: f"{r['positions']:,}"),
+        ("Experts GB (needed / read)", lambda r: f"{r['experts_gb']:.2f} / {r['experts_read_gb']:.2f}"),
+        ("Rest GB (of it KV)", lambda r: f"{r['rest_gb']:.2f} ({r['kv_gb']:.3f})"),
+        ("Ethernet ms", lambda r: f"{r['eth_ms']:.2f}"),
+        ("Floor ms at 470 (needed / as read)", lambda r: f"{r['ms_need']:.2f} / {r['ms_read']:.2f}"),
+        ("Floor ms at 488", lambda r: f"{r['ms_ceiling']:.2f}"),
+        ("% of the step", lambda r: f"{r['ms_need'] / r['step']:.1%}"),
+    ]
+    rows = []
+    for positions, step1, step2 in [(64, 78.9, 90.75), (1024, None, 113.9)]:
+        if step1:
+            r = moe_decode("one card, BFP4 experts", m, positions, "BFP4")
+            r["step"] = step1
+            rows.append(r)
+        for label, busiest in [("two cards, BFP8 experts, mean card", None),
+                               ("two cards, BFP8 experts, busiest card", 5.06)]:
+            r = moe_decode(label, m, positions, "BFP8", cards=2, busiest=busiest)
+            r["step"] = step2
+            rows.append(r)
     table(rows, cols)
 
     print("## Prefill (compute-bound): a prompt of N tokens\n")

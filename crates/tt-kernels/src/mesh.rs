@@ -539,9 +539,11 @@ impl<T: Transport> Mesh<T> {
                 if !tt_isa::eth::mover::queue::fits(entries.max(1), pieces) {
                     return Err(MeshError::Refused(format!(
                         "a mesh trace's exchanges outgrow one loaded list: card {s}'s sender \
-                         would hold {entries} entries and {pieces} pieces, past what its \
-                         descriptors hold ({} bytes: {} each an entry, {} a piece; \
-                         tt_isa::eth::mover::queue::fits). Capture fewer exchanges a trace",
+                         would hold {entries} entries and {pieces} pieces at the capture's \
+                         exchange {}, past what its descriptors hold ({} bytes: {} each an \
+                         entry, {} a piece; tt_isa::eth::mover::queue::fits). Capture fewer \
+                         exchanges a trace",
+                        c.exchanges.len() + 1,
                         tt_isa::eth::mover::queue::DESCRIPTORS_END
                             - tt_isa::eth::mover::queue::LIST,
                         tt_isa::eth::mover::queue::ENTRY_BYTES,
@@ -747,6 +749,25 @@ where
         };
         let id = self.next_trace;
         self.next_trace += 1;
+        // What each sender's loaded list holds against what its descriptors fit, in the startup
+        // report: which trace a larger shape would push past `queue::fits`.
+        let sizes = captured.lists.each_ref().map(|l| list_size(l.iter()));
+        crate::startup::note(
+            "mesh trace exchanges",
+            std::time::Duration::ZERO,
+            format!(
+                "mesh trace {id}: {} exchanges; card 0's sender {} entries, {} pieces ({} B), \
+                 card 1's {} entries, {} pieces ({} B), of {} B",
+                captured.exchanges.len(),
+                sizes[0].0,
+                sizes[0].1,
+                list_bytes(sizes[0]),
+                sizes[1].0,
+                sizes[1].1,
+                list_bytes(sizes[1]),
+                tt_isa::eth::mover::queue::DESCRIPTORS_END - tt_isa::eth::mover::queue::LIST,
+            ),
+        );
         Ok(MeshTrace {
             traces,
             captured,
@@ -1093,6 +1114,12 @@ fn list_size<'a>(list: impl Iterator<Item = &'a Entry>) -> (u32, u32) {
         Entry::One(_) => (e + 1, p),
         Entry::Pieces { pieces, .. } => (e + 1, p + pieces.len() as u32),
     })
+}
+
+/// The descriptor bytes a sender's list of `(entries, pieces)` takes ([`list_size`]).
+fn list_bytes((entries, pieces): (u32, u32)) -> u64 {
+    u64::from(entries) * tt_isa::eth::mover::queue::ENTRY_BYTES
+        + u64::from(pieces) * tt_isa::eth::mover::queue::PIECE_BYTES
 }
 
 /// The least a range is cut to fill the rest of a transfer: a shorter tail
