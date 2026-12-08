@@ -453,7 +453,11 @@ Take the top card and run it through this checklist. A card is one change: one v
 **Gates for each landed change:** `step278_inkling` (card 0); `silicon_tp_inkling` (BFP4 halves oracle bit for bit
 on `TtBackend`, BFP8 against HuggingFace); `silicon_serve::inkling_serves_on_two_cards`; `step12_mnist` on card 0;
 `cargo xtask conformance --release` for burn-tt changes; the mover's read gates for `mover.rs`; firmware lints with and
-without `profile` for firmware changes.
+without `profile` for firmware changes. The gates run **without `--include-ignored`** (2026-12-08, the owner's call, for
+iteration time): that skips only the probes (`silicon_tp_inkling::probe_context_capacity_on_two_cards`, ~1 h, and
+`probe_prelude_two_cards_against_the_oracle`); every correctness gate above still runs. The probes run after a
+significant improvement: when the loop stops, after 10% or more on a configuration since their last run, and before
+the branch merges.
 
 **Stop rule.** Stop the greedy loop when either holds:
 
