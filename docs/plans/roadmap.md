@@ -435,29 +435,16 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   performance contract: the one that put attention at half a long chunk is from 2026-10-26. An online softmax is the
   performance contract's.
 - [ ] **Gemma 4 E4B (Nemotron-3.5-Bolt) and MOSS-Image traced.**
-- [ ] **Inkling 2 Mini** ([inkling-2-mini.md](inkling-2-mini.md)), a parallel lane on card 1: a looped
-  mixture-of-experts decoder (24 layers, the middle 12 three times; 128 experts, top 8; NVFP4/MXFP8
-  experts). Correct on burn-flex (identical top-10, logits within 2e-5 of HuggingFace) and on the card,
-  traced: **85.2 ms a step** at batch 1 on `Fusion<TtBackend>` (91.6 on `TtBackend`; 108.5 before phase 4's fusers,
-  embedding fix, row-limited programs and broadcasts left to the kernels) with the routed MoE (the experts chosen on the card once a visit
-  and read alone, bit for bit the dense form) and attention one op a key/value head (139.0 before the router's
-  clean-up and the attention, [inkling-speed.md](inkling-speed.md))
-  and L1 residency in a 96 KiB region above `DATA` (143.1 with no region, 2026-11-27,
-  [residency-region.md](residency-region.md); 146.2 without residency), BFP4 experts, from 312 with every
-  expert computed (2026-11-26,
-  card 1, [log](../learnings/performance-log.md#inkling-2-mini-routed-the-experts-chosen-on-the-card-read-alone-2026-11-26-card-1)).
-  Next, by measured worth (the step on the card: 93.3 ms a replay, 3,625 entries, `1795850562`;
-  [inkling-speed.md](inkling-speed.md) 4e):
-  - the attention residuals as one op (9.3 ms now; ~4-5 ms to gain): `attention::attention_rows` generalised to an
-    unclamped softmax, fewer than 32 keys and values 72 tiles wide over several units;
-  - element-wise chains (the experts' activation 3.1 ms, the message gates 4.4 ms): B13b's generic SFPU chain
-    engine ([kernel-fusion.md](kernel-fusion.md)), ~2-3 ms;
-  - the short convolutions' `cat + mul + sum_dim + add + div_scalar` (4.8 ms) and the router's scores (2.6 ms);
-  - the routed products' `gate`+`up` as one op (-1.0 ms), waiting on planned residency (phase 2);
-  - BFP8 experts run on one card eagerly (top-1 99.22% against HuggingFace, `1795656360`; the
-    tables in 64 pieces); traced they need host-side packing (an upload of packed BFP tiles,
-    `burn_tt::storage` and `Session`: no F32 copy on the card, which fragments GDDR below what the
-    traces need beside 27 GB of experts) or two cards.
+- [ ] **Inkling 2 Mini** ([inkling-2-mini.md](inkling-2-mini.md)): a looped mixture-of-experts decoder (24 layers,
+  the middle 12 three times; 128 experts, top 8). Correct on burn-flex and on the card, traced, performance contract:
+  **79.7 ms a step** on one card with BFP4 experts and **90.6 ms** on two cards with BFP8 experts (T5; top-1 99.22%
+  against HuggingFace), 2026-12-08 (`1796699037`, `1796699269`); served over two cards (`tt-serve`), 113.9 ms after
+  1,024 tokens and ~16 tokens/s of prefill. History: 312 ms with every expert computed (2026-11-26), then routing,
+  residency, attention as one op and the G2 fusers ([inkling-speed.md](inkling-speed.md)).
+  **Next: [the improvement loop](inkling-loop.md)**: floors 8.8 / 9.7 ms (11% of each step), a coupled valley
+  with greedy sub-spans; ranked cards, top three: planned residency on mesh traces (two cards, -4 to -5.5 ms), the
+  attention residual mix across units (both, -3 to -5.5 ms), a chunk's rows through the MoE together (prefill, a
+  chunk -25-50%; chunks of 16 and 4,096 positions unblocked).
 - [ ] **Qwen4-35B-A3B** ([qwen4-35b-a3b.md](qwen4-35b-a3b.md), 2026-12-04): Gated DeltaNet + QSA attention,
   256-expert MoE with a shared expert, 4-stream hyper-connections and an n-gram table kept on the host SSD
   ([ADR 0007](../adr/0007-ngram-embedding-tables-stay-host-resident.md)); the FP8 checkpoint, BFP8 experts dealt by
@@ -687,6 +674,7 @@ Not open work. Each has its record and retry condition in [failed-approaches.md]
 | Batch-1 decode, what bounds a product | [decode-bytes-in-flight.md](decode-bytes-in-flight.md) |
 | Prefill operand reuse | [prefill-operand-reuse.md](prefill-operand-reuse.md) |
 | Long context | [long-context.md](long-context.md) |
+| Inkling 2 Mini's measurements and ranked cards | [inkling-loop.md](inkling-loop.md) |
 | New architectures | [new-architectures.md](new-architectures.md) |
 | Traces | [traced-execution.md](traced-execution.md) |
 | Fusion | [kernel-fusion.md](kernel-fusion.md) |

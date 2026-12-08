@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: the loop's baseline profile](#inkling-2-mini-the-loops-baseline-profile-2026-12-08-cards-0-and-1) | 2026-12-08 | 79.7 / 90.6 ms profiled and ablated: floors 11%, a coupled valley, the ranked cards in inkling-loop.md |
 | [A trace build cut](#a-trace-build-cut-2026-12-08-cards-0-and-1) | 2026-12-08 | Qwen4's two-card build 388.8 -> 214.7 s and four layers 56.5 -> 36.3 s, every digest unchanged: both cards end captures at once, streams stored by DMA, plan passes not stored, analysis linear and parallel. Fewer warm-ups killed: they change trace words ([trace-build.md](../plans/trace-build.md)) |
 | [A trace build by sub-stage](#a-trace-build-by-sub-stage-2026-12-07-cards-0-and-1) | 2026-12-07 | Qwen4 warm builds taken apart. Store is the BAR at 0.14 GB/s plus host encoding. Analysis is `Dependencies`, roughly linear in entries. Two cards end captures one after the other. Plan passes are stored and dropped. Warm-ups keep nothing. Per-replay host streaming bounded at 8.6-11.6% of a step ([trace-build.md](../plans/trace-build.md)) |
 | [Startup: a load and a build by stage, choices kept, weights packed on the host](#startup-a-load-and-a-build-by-stage-choices-kept-weights-packed-on-the-host-2026-12-07-card-0) | 2026-12-07 | `burn_tt::startup`: Qwen4's first four layers' build 121.7 s was 64.6 s one-row-tile measurement; kept across processes 120.3 -> 55.7 s; BFP packed on the host and the decode parallel, load 46.0 -> 15.6 s; Inkling one card 251 -> 62.8 s; the same logits' distance |
@@ -517,6 +518,33 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: the loop's baseline profile (2026-12-08, cards 0 and 1)
+
+The measurements behind [inkling-loop.md](../plans/inkling-loop.md), git `d3f9633`, performance contract (BFP4 experts
+on card 0, BFP8 on cards 0 and 1), release, `silicon_bench_models::inkling_traced_generation`, block choices pinned
+(`TT_BLOCK_CHOICES`), `TT_PROBE_TRACE_DIGEST=1`.
+
+| Run | What | Result |
+|---|---|---|
+| `1796699037`, `1796699831` | One card, baseline | 79.685 / 79.672 ms |
+| `1796699269`, `1796700008` | Two cards, baseline | 90.577 / 90.611 ms; exchange meter 48 exchanges, 168 / 172 us a step |
+| `1796699482` | One card, `TT_PROBE_STREAM=skip` | 66.457 ms (-16.6%) |
+| `1796699648` | Two cards, `TT_PROBE_STREAM=skip` | 74.125 ms (-18.2%) |
+| `1796700222` | One card, `TT_RESIDENCY=0` | 85.140 ms (+6.9%) |
+| `1796701649` | One card, nine element-wise labels freed | 69.046 ms (-13.4%) |
+| `1796700390` | One card, `--profile` | `Step(64)` 85.35 ms a replay, all 3,691 entries covered; barrier 16.85 ms, control 8.66 |
+| `1796700917` | Two cards, `--profile` | 97.01 / 96.82 ms of spans; routed products 16.22 ms |
+| `1796701824` | One card, `TT_PROFILE_DETAIL=pipeline` | routed products 65% starving, 17% computing; the residual mix one unit at 4.8 GB/s |
+| `1796702436` | `step278_inkling::decode_timed_fusion --profile` | 85.35 ms a replay (P1 reproduced); `Chunk(8)` 367.0 ms |
+| `1796706941` | `silicon_tp_inkling` BFP8 gate `--profile` | top-1 99.22%, PCC 0.99937; 95.96 / 95.91 ms a replay |
+| `1796702989` | Context probe, 2,048, `--profile` | `Step(2048)` 120.4 ms against `Step(64)` 96.2 (attention as its composition past one op's fit); `Chunk(8)` 405-464 ms |
+| `1796705898` | Context probe, 4,096 | refused: chunk traces of 1.5-2.5 GB leave no 21.6 MB contiguous on channel 0 |
+
+New tooling (`d3f9633`): `roofline.py`'s MoE floor (8.83 ms one card, 9.67 the busiest of two), the stream skip and the
+two-card exchange meter in `inkling_traced_generation`, and each mesh trace's exchange-list size in the startup report
+(`Step(64)` 3,840 B, `Chunk(8)` 30,720 B of 49,152). Verdict: a coupled valley (barrier and control 29.5% / 24.4% of
+spans, 2,233 entries under 20 us) with greedy sub-spans; the cards are in the plan.
 
 ## A trace build cut (2026-12-08, cards 0 and 1)
 
