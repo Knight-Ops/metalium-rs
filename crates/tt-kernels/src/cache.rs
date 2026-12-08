@@ -1,0 +1,198 @@
+//! What a process keeps on disk for the next one: products of a startup that are expensive to
+//! make and safe to reuse when nothing they depend on has changed.
+//!
+//! Everything lives under one root ([`root`]): `$TT_CACHE_DIR`, else `$XDG_CACHE_HOME/metalium-rs`,
+//! else `~/.cache/metalium-rs`. `TT_CACHE=0` turns every cache off (nothing read, nothing
+//! written). Each kind of entry is named by a [`Fingerprint`] of what it depends on, so an entry
+//! made under other firmware, another contract or another format version is never read: it is a
+//! miss, and the product is made again as without a cache. A file that cannot be read or parsed
+//! is a miss too, never an error.
+//!
+//! What every entry depends on beyond its own inputs is [`build`]'s: the source of the code that
+//! builds programs and lists ([`SOURCE`]), and every `TT_*` knob in the environment ([`knobs`]).
+//!
+//! Kept so far: the measured block choices (`crate::tensor`, [`BLOCKS_VERSION`]).
+
+use std::path::PathBuf;
+
+/// The format of the block-choice file (`crate::tensor::use_block_cache`). Raise it whenever
+/// the file's lines, or what a question or choice means, change.
+pub const BLOCKS_VERSION: u32 = 1;
+
+/// This build's source identity: a hash of this crate's and `tt-isa`'s sources (`build.rs`). A
+/// product's programs, its lists and the candidates a measurement chooses among are made by that
+/// code, which can change without the firmware images changing, so what one build measured is
+/// never read by another. Any change to those sources makes the caches miss once.
+pub const SOURCE: &str = env!("TT_KERNELS_SOURCE");
+
+/// Knobs that cannot change a product's programs, lists or timing: the caches' own, the test
+/// runner's (which card, which simulator library, its time limits), outputs (re-blessing, the ISA
+/// documents' path) and the trace digest (computed on the host after a capture). Every other
+/// `TT_*` variable is folded into an entry's fingerprint ([`knobs`]).
+const NOT_KNOBS: [&str; 11] = [
+    "TT_CACHE",
+    "TT_CACHE_DIR",
+    "TT_BLOCK_CHOICES",
+    "TT_SILICON_DEVICE",
+    "TT_CARD_LOCK_CHILD",
+    "TT_FORK_TIMEOUT_SECS",
+    "TT_TTSIM_LIB",
+    "TT_TTSIM_LIB_X2",
+    "TT_TTSIM_LIB_X4",
+    "TT_BLESS",
+    "TT_ISA_DOCS",
+];
+
+/// Knobs whose value is a path, folded by whether they are set: the profile mode's directory
+/// (profiling changes what a product runs; where it writes does not).
+const SET_KNOBS: [&str; 1] = ["TT_PROFILE"];
+
+/// Every `TT_*` variable in the environment that could change what a product runs or how long it
+/// takes, sorted, as `NAME=value`: all but [`NOT_KNOBS`] and the trace digest's probe. A knob
+/// read anywhere, at open or later, is in it; a development probe too, so what a probe measured
+/// is never read without it.
+pub fn knobs() -> Vec<String> {
+    let mut out: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v)))
+        .filter(|(k, _)| {
+            k.starts_with("TT_") && !NOT_KNOBS.contains(&k.as_str()) && k != "TT_PROBE_TRACE_DIGEST"
+        })
+        .map(|(k, v)| match SET_KNOBS.contains(&k.as_str()) {
+            true => format!("{k}=set"),
+            false => format!("{k}={}", v.to_string_lossy()),
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// A fingerprint of `kind` at `version` with what every entry depends on: [`SOURCE`] and
+/// [`knobs`]. The caller folds in its own inputs (the firmware images, for block choices).
+pub fn build(kind: &str, version: u32) -> Fingerprint {
+    knobs()
+        .iter()
+        .fold(Fingerprint::new(kind, version).with_str(SOURCE), |f, k| {
+            f.with_str(k)
+        })
+}
+
+/// Whether caches are on: `TT_CACHE` unset or anything but `0`/`off`.
+pub fn enabled() -> bool {
+    !matches!(
+        std::env::var("TT_CACHE").as_deref(),
+        Ok("0") | Ok("off") | Ok("false")
+    )
+}
+
+/// The cache root, or `None` when caches are off or no directory is known.
+pub fn root() -> Option<PathBuf> {
+    if !enabled() {
+        return None;
+    }
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+    if let Some(dir) = var("TT_CACHE_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(dir) = var("XDG_CACHE_HOME") {
+        return Some(PathBuf::from(dir).join("metalium-rs"));
+    }
+    var("HOME").map(|home| PathBuf::from(home).join(".cache").join("metalium-rs"))
+}
+
+/// A stable digest of what a cached product depends on: 64-bit FNV-1a over length-prefixed
+/// parts, the same in every process and every build (unlike `std`'s hashers, whose output is
+/// not promised across releases).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Fingerprint(u64);
+
+impl Fingerprint {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    /// A fingerprint of `kind` (the cache's name) at format `version`.
+    pub fn new(kind: &str, version: u32) -> Self {
+        Fingerprint(Self::OFFSET)
+            .with(kind.as_bytes())
+            .with(&version.to_le_bytes())
+    }
+
+    fn eat(mut self, bytes: &[u8]) -> Self {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+        self
+    }
+
+    /// `part` folded in, its length first, so parts never run together.
+    pub fn with(self, part: &[u8]) -> Self {
+        self.eat(&(part.len() as u64).to_le_bytes()).eat(part)
+    }
+
+    /// `text` folded in ([`Fingerprint::with`] of its bytes).
+    pub fn with_str(self, text: &str) -> Self {
+        self.with(text.as_bytes())
+    }
+
+    /// The digest as sixteen hex digits: an entry's name.
+    pub fn hex(self) -> String {
+        format!("{:016x}", self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fingerprint_is_fnv1a_over_length_prefixed_parts() {
+        // FNV-1a of the empty input is the offset basis.
+        assert_eq!(Fingerprint(Fingerprint::OFFSET).hex(), "cbf29ce484222325");
+        // FNV-1a of "a" (a published test vector).
+        assert_eq!(
+            Fingerprint(Fingerprint::OFFSET).eat(b"a").hex(),
+            "af63dc4c8601ec8c"
+        );
+        let f = |parts: &[&[u8]]| {
+            parts
+                .iter()
+                .fold(Fingerprint::new("t", 1), |f, p| f.with(p))
+        };
+        assert_eq!(f(&[b"ab", b"c"]), f(&[b"ab", b"c"]));
+        assert_ne!(
+            f(&[b"ab", b"c"]),
+            f(&[b"a", b"bc"]),
+            "parts are length-prefixed"
+        );
+        assert_ne!(Fingerprint::new("t", 1), Fingerprint::new("t", 2));
+        assert_ne!(Fingerprint::new("t", 1), Fingerprint::new("u", 1));
+    }
+
+    /// Every `TT_*` knob changes the fingerprint, sorted and whatever their order; the runner's
+    /// and the caches' own do not; a path knob counts only as set.
+    #[test]
+    fn every_knob_but_the_runners_is_in_the_fingerprint() {
+        let base = build("t", 1);
+        let with = |vars: &[(&str, &str)]| {
+            for (k, v) in vars {
+                std::env::set_var(k, v);
+            }
+            let f = build("t", 1);
+            for (k, _) in vars {
+                std::env::remove_var(k);
+            }
+            f
+        };
+        assert_ne!(with(&[("TT_ZZ_SOME_KNOB", "1")]), base);
+        assert_ne!(
+            with(&[("TT_ZZ_SOME_KNOB", "1")]),
+            with(&[("TT_ZZ_SOME_KNOB", "0")])
+        );
+        assert_eq!(with(&[("TT_SILICON_DEVICE", "1")]), base);
+        assert_eq!(with(&[("TT_CACHE_DIR", "/elsewhere")]), base);
+        assert_eq!(with(&[("TT_PROBE_TRACE_DIGEST", "1")]), base);
+        assert_eq!(with(&[("TT_PROFILE", "/a")]), with(&[("TT_PROFILE", "/b")]));
+        assert_ne!(with(&[("TT_PROFILE", "/a")]), base);
+        assert_ne!(SOURCE, "");
+    }
+}

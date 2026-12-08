@@ -1084,6 +1084,7 @@ impl<B: Backend> Qwen35<B> {
         precision: Precision,
         device: &B::Device,
     ) -> Result<(Self, Loaded), LoadError> {
+        let _load = burn_tt::startup::span(burn_tt::startup::Stage::Load);
         Self::load(Self::new(config, device), weights, files, precision)
     }
 

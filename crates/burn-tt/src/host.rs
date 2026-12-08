@@ -29,6 +29,10 @@ impl HostBuffer {
     pub(crate) fn dtype(&self) -> DType {
         self.data.dtype
     }
+    /// The bytes, row-major for [`HostBuffer::shape`], shared rather than copied.
+    pub(crate) fn shared(&self) -> Arc<TensorData> {
+        self.data.clone()
+    }
     pub(crate) fn into_data(self) -> TensorData {
         let mut data = Arc::try_unwrap(self.data).unwrap_or_else(|data| (*data).clone());
         data.shape = self.shape;

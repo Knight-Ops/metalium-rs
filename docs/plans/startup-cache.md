@@ -1,0 +1,146 @@
+# Startup: a model's load and trace build, metered, packed on the host and kept across processes
+
+Status: **in progress** (2026-12-08, cards 0 and 1, branch `qwen4-35b`). Phases 0-2 landed, and four items of the
+trace build's plan ([trace-build.md](trace-build.md)): Qwen4-35B-A3B on two cards loads in 108.7 s (from ~400) and
+builds in 214.7 s (from ~460; 388.8 before the trace-build items). Serving a model is a load (its weights stored on the
+card) and a trace build (its steps captured). Both were redone from nothing by every process, for every model:
+
+| Model | Load | Trace build |
+|---|---|---|
+| Qwen4-35B-A3B, two cards | ~400 s | ~460 s |
+| Inkling 2 Mini, two cards (BFP8) | ~280 s | 200-370 s |
+| Inkling 2 Mini, one card (BFP4) | 251 s | 123 s |
+| SmolLM2-1.7B | 60-90 s | ~487-554 s of bench captures |
+
+Everything here lives in the shared layers (`tt-layout`, `tt-kernels`, `burn-tt`, `tt-models`' loader and
+`TracedGenerator`), so any model gets it; a model opts in at most. Nothing changes a stored bit or a trace word.
+
+## Phase 0: the meter
+
+- [x] `tt_kernels::startup` (re-exported as `burn_tt::startup`): spans of `Stage`s, exclusive and inclusive time and
+  bytes, by thread (the caller decodes and queues; a card's server thread, `burn-tt tt:<n>`, uploads, packs and
+  stores). Always on: the spans are a tensor, a capture or a product's question each.
+- [x] Stages: `Load`, `Decode`, `HostCopy`, `Upload`, `Tilize`, `Pack`, `Deal`, `Wait` (a caller blocked on the
+  server), `Build`, `WarmUp`, `Capture`, `Measure`, `Plan`, `Analyse`, `Store`.
+- [x] Printed by the profile mode's `summary.md` and by the model gates (`step305_qwen4`, `step278_inkling`,
+  `silicon_tp_qwen4`) after their load and build.
+- [x] **Qwen4, first four layers, card 0** (run `1796661048`): load 45.7 s, of which the caller's checkpoint decode
+  15.9 s (0.96 GB/s) and host copies 18.6 s (0.91 GB/s); the server's F32 upload 10 GB/s and the card's BFP pack 9.8 s.
+  Build 121.7 s: the one-row-tile products' measured choice (`measure_thin`) 64.6 s of it (18 questions, each
+  candidate captured, stored and replayed: 1,020 trace stores in a build of 9 captures), barrier analysis and store
+  of the real captures ~20 s, residency planning 4.8 s, warm-ups 15.6 s.
+- [x] Two cards (`silicon_tp_qwen4`) broken down the same way: [trace-build.md](trace-build.md) (run `1796678205`).
+  Inkling (`step278_inkling`) is still to do.
+- [x] The build taken apart further (2026-12-07, [trace-build.md](trace-build.md#the-meter-built-2026-12-07)):
+  - `Analyse` into `Graph`, `Barriers` (`Footprints`, `Segments`, `Dependencies`, `Classes`, `Unread`) and `Prune`;
+  - `Plan` into `ResidencyGraph`, `Rows` and `Period`;
+  - `Store` into `Drain`, `Encode`, `StreamWrite` and `ProgramWrite`, with their bytes;
+  - one `WarmUp` span a run;
+  - a table of the traces stored, with their footprints and, under `TT_PROBE_TRACE_DIGEST=1`, a digest of their
+    words;
+  - build events: each warm-up and capture, with the tensors it kept (`burn_tt::kept_made`).
+
+## Phase 1: measured choices kept across processes
+
+- [x] `tt_kernels::cache`: one root (`$TT_CACHE_DIR`, else `$XDG_CACHE_HOME/metalium-rs`, else
+  `~/.cache/metalium-rs`; `TT_CACHE=0` off) and a stable `Fingerprint` (FNV-1a over length-prefixed parts).
+- [x] The measured block choices (`BlockQuestion`) and one-row-tile choices (`ThinQuestion`) are appended to
+  `blocks/<fingerprint>.tsv` as they are decided, and read back by the next process at `Session::enable_dram`
+  (silicon only). The fingerprint is the role, B and NC firmware images and `TT_OPERAND_REUSE`, `TT_PIPELINE`,
+  `TT_BATCH`. A question is keyed by its `Debug` form; a line that does not parse is skipped; a failed measurement is
+  never kept; `forget_measured` forgets what was read. A kept choice is one of bit-equivalent schedules (ADR 0005) and
+  is checked to fit where it is asked, so a stale one costs speed, never bits.
+- [x] **Qwen4, first four layers, card 0**, cold then warm with a fresh cache (runs `1796661382`, `1796661617`):
+  build **120.3 -> 55.7 s**; the same distance to burn-flex (1.1771e-2), the same top-1 margin, decode 13.1 ms.
+- [x] What an entry depends on, made whole (2026-12-08, `cache::build`): the fingerprint also folds in this build's
+  source (`cache::SOURCE`, a hash of `tt-kernels`' and `tt-isa`'s sources made by `tt-kernels/build.rs`: the code
+  that builds a product's programs, lists and candidates can change without the firmware images changing) and every
+  `TT_*` variable set (`cache::knobs`, all but the runner's, the caches' own and the trace digest's; `TT_PROFILE` as
+  set or not), replacing the three knobs. Any change to those sources makes the file miss once (Qwen4's four layers:
+  ~+65 s, once). The file in use is printed in the startup report (`Block choices: ...`, with what was read and
+  kept) and named in every `BENCH` result (`block_cache`); `cargo xtask bench-diff` lists a pair whose files differ.
+  Not in it: which card (a choice measured on card 0 is used on card 1, checked to fit there).
+  - Measuring again re-rolls near-ties: one build measured Qwen4's four layers twice into fresh files and 3 of 18
+    one-row choices differed (runs `1796695350`, `1796695590`); the block choices did not. Bits and the logits'
+    distance are the same either way, but the trace words are not, so a new file changes the digests.
+  - `TT_BLOCK_CHOICES=<file>` pins a file whatever the fingerprint, for comparing a code change's trace words
+    with the same choices (the report says it is pinned). Pinned to the 2026-12-07 file, today's build gave the
+    baseline's three digests (run `1796695804`).
+- [ ] The 1.7B bench's captures and the batch-32 build (44 min, roadmap) measured cold and warm.
+
+## Phase 2: weights packed on the host, uploaded packed
+
+- [x] `tt_layout::bfp`: the card's BFP packer on the host, bit for bit (BF16 truncation, the group's largest raw
+  exponent, BFP8 magnitudes rounded half away from zero and clamped, BFP4/2 truncated, a zero magnitude unsigned),
+  in integer shifts; unit tests hold it to `step92`'s independent f64 oracle on its measured tile and random tiles.
+- [x] `Session::upload_bfp`: packed into the pinned staging ring (threads, as the F32 tilize) and moved by
+  `tensor::host_packed_upload_jobs`: B brings a batch in (`HOST_READ`), NC writes each tile to its slot (`WRITE`, the
+  entry `bfp::compress` scatters with), so interleaved and by-column weights alike; through the BAR without host
+  memory. No firmware change.
+- [x] Gate `step306_packed_upload`: every slot's bytes equal `store_bfp`'s over an F32 upload, BFP8/4/2, both layouts,
+  DMA and BAR, ragged and multi-batch shapes; a perturbed packing differs. ttsim and card 0.
+- [x] `TtTensor::with_storage` of a host-only F32 tensor packs on the host (`Engine::upload_bfp`, every engine and
+  `tt_tests::burn_device`'s ttsim engine): `step306`'s Burn test checks the decoded bits against the card-packed path
+  and that exactly the packed tiles were uploaded.
+- [x] Burn conformance unchanged (`cargo xtask conformance --release`: 2973 passed, 52 expected failures, 0 unexpected).
+- [x] Load measured: Qwen4 first four layers, card 0 (run `1796662284`): **46.0 -> 26.3 s**, upload 15.8 -> 6.3 GB,
+  the card's packing 9.8 -> 2.1 s, host copies 18.6 -> 4.2 s; the same distance to burn-flex. Gates `step95`, `step240`,
+  `step96`, `step12_mnist` pass on card 0. What is left is the caller's decode, 16.6 s at 0.93 GB/s.
+- [x] Two cards: the expert deal on the host. `burn_tt::tp::place_experts` of a host-only matrix records the deal
+  (`TtTensor::deal_on_upload`) instead of uploading it; its first upload (`with_storage`, packed, or a plain F32
+  upload) is `Engine::store_experts`, which on `TpEngine` sends each card only its half and names it
+  `Placed::Experts`, as `place_by_expert` does (one card: the whole matrix, as before). Model code is unchanged.
+  Gate `step302_tp_experts::experts_dealt_on_the_host_are_the_one_card_oracles_bit_for_bit` (ttsim's two chips, F32 and
+  BFP8), and its model MoE-layer test now takes the deferred deal.
+- [x] Two cards on silicon: `silicon_tp_qwen4` four layers bit for bit the one-card oracle (run `1796663938`, load
+  26.1 s, the gate 188 s from 309 s).
+- [x] The decode measured: Qwen4's four layers load 26.3 -> **15.6 s** (decode 16.6 -> 5.7 s; run `1796662980`);
+  Inkling 2 Mini on one card, BFP4, load 251 -> **62.8 s** with the same agreement (run `1796663086`).
+- [x] The whole Qwen4 model on two cards (runs `1796664141`, `1796665719`): load ~400 -> 192.4 -> **108.7 s**, build
+  ~460 -> 385.5 s, the gate 1,608 -> 1,233 s; the same agreement and decode step. The second step: `ExpertLayout::lay_out`
+  in parallel, and a card's column half packed where it lies (`Session::upload_bfp_part`, `step306`'s part test).
+- [x] The two-card build profiled ([trace-build.md](trace-build.md), run `1796678205`, build 388.8 s):
+  - analysis 121.7 s, of which `Dependencies` 78.2 and `Footprints` 23.6;
+  - store 74.4 s, of which the BAR writes 48.8 (7.06 GB at 0.14 GB/s) and host encoding 24.8;
+  - both cards one after the other on one thread;
+  - warm-ups 72.7 s that keep no tensor.
+
+  The ranked plan is there.
+- [ ] Inkling's experts-first ordering re-measured ([inkling-2-mini.md](inkling-2-mini.md)).
+- [x] The decode side of the load, in parallel and without per-expert copies: `fp8::dequantize_blocks_transposed`
+  (an E4M3 table, block scales, written transposed into its place) for Qwen4's `ExpertBank::dense`; Inkling's
+  `ExpertBank::dense` fused the same way for NVFP4 and MXFP8 (a rounded bank keeps the per-expert path); the
+  shard loader's BF16/F32 decode and `Linear` transpose in parallel. Each held to the previous path bit for bit by a
+  unit test (`fp8`, `qwen4::experts`, `inkling`).
+- [ ] Further: dequantised straight into the packer's tiles, without the whole F32 matrices (`ExpertLayout::lay_out`
+  and the halves' column copy remain).
+- [ ] BF16 tables and by-column BF16 weights through the DMA (zero-copy H1/H4), and `widened_on_host`'s upload
+  deferred to the storing (zero-copy H2) without marking the cast host-computed.
+
+## Phase 3: packed-weight snapshots (the warm load)
+
+- [ ] Only if Phase 2's meter shows the decode and pack still worth skipping: each parameter's packed per-card bytes
+  and placement saved under `weights/<model key>/` (the key: model and config, the `PINS.toml` digests, the storage
+  plan, the contract, the layout and the firmware fingerprint), and a lazy skeleton filled from them.
+
+## Phase 4: the trace build
+
+Moved to [trace-build.md](trace-build.md): measured by stage on Qwen4 (four layers on card 0, the whole model on two
+cards), and a ranked plan. In order:
+
+1. [x] (m) both cards' end of capture at once;
+2. [x] (a) trace streams stored by the card's DMA, encoded into the staging ring;
+3. [x] (p) plan-pass traces that are dropped never analysed or stored;
+4. [x] (b) barrier analysis per entry and in parallel;
+5. [-] (c) warm-ups only where they make something: killed, they change trace words;
+6. (d) traces resident on demand;
+7. (e) trace snapshots;
+8. (f) per-replay streaming from the host, bounded and not to be built.
+
+With 1-4 (2026-12-08, every digest unchanged): the whole model on two cards builds in 214.7 s (from 388.8, run
+`1796692541`), its first four layers on card 0 in 36.3 s (from 56.5, run `1796692286`).
+
+- [ ] (e) Trace snapshots, for what (m), (a), (p) and (b) left: the warm-ups and the captures' own run, ~215 s on two
+  cards. Traces hold absolute GDDR, L1 and NoC addresses, so a snapshot
+  is valid only where every placement is reproduced (Phase 3's fixed placements), and is refused otherwise. ttsim
+  first, with a perturbed placement as the negative control.

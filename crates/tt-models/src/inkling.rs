@@ -986,6 +986,94 @@ impl ExpertBank {
     /// Layer `layer`'s experts `range` as the three dense matrices of a [`DenseChunk`]: `gate` and
     /// `up` `[hidden, n ff]` and `down` `[n ff, hidden]`, row-major, `n` the range's length.
     pub fn dense(&self, layer: usize, range: std::ops::Range<usize>) -> [Vec<f32>; 3] {
+        if self.format.is_some() {
+            return self.dense_by_expert(layer, range);
+        }
+        // Each value dequantised straight into its place, in parallel over disjoint rows of each
+        // result: `rows`' values, bit for bit, with no expert's own copy.
+        let (h, ff, e) = (self.hidden, self.ff, range.len());
+        let packed = &self.layers[layer];
+        let width = e * ff;
+        let side_by_side = |which: usize| {
+            // `gate` (`which` 0) / `up` (1): `[hidden, n ff]`, expert `x`'s row `c` at
+            // `[c, x ff..]`, from w13's rows `2 f + which` (`[2 ff, h]`).
+            let mut out = vec![0f32; h * width];
+            out.par_chunks_mut(32 * width)
+                .enumerate()
+                .for_each(|(k, rows)| {
+                    let cs = k * 32..((k + 1) * 32).min(h);
+                    for (x, expert) in range.clone().enumerate() {
+                        let w13 = self.reader(&packed.w13, expert, 2 * ff, h);
+                        for f in 0..ff {
+                            let row = (2 * f + which) * h;
+                            for c in cs.clone() {
+                                rows[(c - cs.start) * width + x * ff + f] = w13(row + c);
+                            }
+                        }
+                    }
+                });
+            out
+        };
+        let gate = side_by_side(0);
+        let up = side_by_side(1);
+        // `down`: `[n ff, hidden]`, expert `x`'s `[ff, h]` (w2 `[h, ff]` transposed) at rows `x ff..`.
+        let mut down = vec![0f32; e * ff * h];
+        down.par_chunks_mut(ff * h)
+            .zip(range.clone().into_par_iter())
+            .for_each(|(rows, expert)| {
+                let w2 = self.reader(&packed.w2, expert, h, ff);
+                for r in 0..h {
+                    for c in 0..ff {
+                        rows[c * h + r] = w2(r * ff + c);
+                    }
+                }
+            });
+        [gate, up, down]
+    }
+
+    /// Value `i` (row-major) of `w`'s `rows x cols` matrix of expert `expert`, as [`Self::rows`]
+    /// dequantises it.
+    fn reader<'a>(
+        &'a self,
+        w: &'a Packed,
+        expert: usize,
+        rows: usize,
+        cols: usize,
+    ) -> impl Fn(usize) -> f32 + 'a {
+        let bytes = &self.file[..];
+        let e4m3 = crate::fp8::e4m3_looked_up;
+        let (a, b, factor, nvfp4) = match w {
+            Packed::Nvfp4 {
+                codes,
+                scales,
+                factor,
+            } => (
+                &bytes[codes + expert * rows * cols / 2..][..rows * cols / 2],
+                &bytes[scales + expert * rows * cols / 16..][..rows * cols / 16],
+                factor[expert],
+                true,
+            ),
+            Packed::Mxfp8 { values, scales } => (
+                &bytes[values + expert * rows * cols..][..rows * cols],
+                &bytes[scales + expert * rows * cols / 32..][..rows * cols / 32],
+                1.0,
+                false,
+            ),
+        };
+        move |i| {
+            if nvfp4 {
+                let pair = a[i / 2];
+                let code = if i % 2 == 0 { pair & 0xf } else { pair >> 4 };
+                (E2M1[code as usize] * e4m3(b[i / 16])) * factor
+            } else {
+                e4m3(a[i]) * e8m0(b[i / 32])
+            }
+        }
+    }
+
+    /// [`Self::dense`] an expert at a time ([`Self::dequantise`], rounded where the bank rounds),
+    /// then copied into place: what a rounded bank gives, and the fused one's oracle.
+    fn dense_by_expert(&self, layer: usize, range: std::ops::Range<usize>) -> [Vec<f32>; 3] {
         let (h, ff, e) = (self.hidden, self.ff, range.len());
         let experts: Vec<Expert> = range
             .into_par_iter()
@@ -2064,6 +2152,7 @@ impl<B: burn_tt::storage::StorageBackend> Inkling<B> {
         experts: Format,
         device: &B::Device,
     ) -> Result<(Self, Loaded), LoadError> {
+        let _load = burn_tt::startup::span(burn_tt::startup::Stage::Load);
         let path = weights_files(INKLING_FILES.0, &[INKLING_FILES.1]);
         let bank = ExpertBank::open(&path[0], config)?;
         let dense: Vec<Vec<DenseChunk<B>>> = (0..config.layers)
@@ -2088,6 +2177,7 @@ impl<B: burn_tt::storage::StorageBackend> Inkling<B> {
         device: &B::Device,
         parts: usize,
     ) -> Result<(Self, Loaded), LoadError> {
+        let _load = burn_tt::startup::span(burn_tt::startup::Stage::Load);
         let path = weights_files(INKLING_FILES.0, &[INKLING_FILES.1]);
         let bank = ExpertBank::open(&path[0], config)?;
         let dense: Vec<Vec<DenseChunk<B>>> = (0..config.layers)
@@ -2446,11 +2536,19 @@ fn dense_layer<B: burn_tt::storage::StorageBackend>(
     };
     (0..cfg.experts / n)
         .map(|c| {
-            let [gate, up, down] = bank.dense(layer, c * n..(c + 1) * n);
+            use burn_tt::startup::{timed, Stage};
+            let [gate, up, down] = timed(Stage::Decode, || bank.dense(layer, c * n..(c + 1) * n));
+            let [gate, up, down] = timed(Stage::HostCopy, || {
+                [
+                    cfg.expert_layout(gate, h, n * ff, 1),
+                    cfg.expert_layout(up, h, n * ff, 1),
+                    cfg.expert_layout(down, n * ff, h, 0),
+                ]
+            });
             DenseChunk {
-                gate: store(cfg.expert_layout(gate, h, n * ff, 1), h, blocks * ff, 1),
-                up: store(cfg.expert_layout(up, h, n * ff, 1), h, blocks * ff, 1),
-                down: store(cfg.expert_layout(down, n * ff, h, 0), blocks * ff, h, 0),
+                gate: store(gate, h, blocks * ff, 1),
+                up: store(up, h, blocks * ff, 1),
+                down: store(down, blocks * ff, h, 0),
             }
         })
         .collect()
@@ -2845,6 +2943,88 @@ impl<B: Backend> FixedShapeDecoder<B> for Inkling<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bank over a file of arbitrary bytes (E8M0 scales kept normal): NVFP4 in layer 0, MXFP8 in
+    /// layer 1, as the checkpoint packs them.
+    fn synthetic_bank(
+        hidden: usize,
+        ff: usize,
+        experts: usize,
+    ) -> (ExpertBank, std::path::PathBuf) {
+        let w13 = experts * 2 * ff * hidden;
+        let w2 = experts * hidden * ff;
+        let mut bytes = Vec::new();
+        let at = |n: usize, f: &dyn Fn(usize) -> u8, bytes: &mut Vec<u8>| {
+            let start = bytes.len();
+            bytes.extend((0..n).map(f));
+            start
+        };
+        let raw = |i: usize| (i * 131 + i / 3) as u8;
+        // Scales: E4M3 bytes without NaN; E8M0 within 100..150.
+        let e4 = |i: usize| ((i * 29) % 0x7e) as u8 | if i % 3 == 0 { 0x80 } else { 0 };
+        let e8 = |i: usize| (100 + i % 50) as u8;
+        let n13 = Packed::Nvfp4 {
+            codes: at(w13 / 2, &raw, &mut bytes),
+            scales: at(w13 / 16, &e4, &mut bytes),
+            factor: (0..experts).map(|x| 1.0 + x as f32 * 0.37).collect(),
+        };
+        let n2 = Packed::Nvfp4 {
+            codes: at(w2 / 2, &raw, &mut bytes),
+            scales: at(w2 / 16, &e4, &mut bytes),
+            factor: (0..experts).map(|x| 0.5 + x as f32 * 0.11).collect(),
+        };
+        let m13 = Packed::Mxfp8 {
+            values: at(w13, &raw, &mut bytes),
+            scales: at(w13 / 32, &e8, &mut bytes),
+        };
+        let m2 = Packed::Mxfp8 {
+            values: at(w2, &raw, &mut bytes),
+            scales: at(w2 / 32, &e8, &mut bytes),
+        };
+        let path =
+            std::env::temp_dir().join(format!("inkling-bank-test-{}.bin", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        // SAFETY: the test's own file, not written while mapped.
+        let file = unsafe { memmap2::Mmap::map(&f) }.unwrap();
+        let bank = ExpertBank {
+            path: path.clone(),
+            file,
+            layers: vec![
+                PackedLayer { w13: n13, w2: n2 },
+                PackedLayer { w13: m13, w2: m2 },
+            ],
+            hidden,
+            ff,
+            experts,
+            format: None,
+            cache: Mutex::new(Default::default()),
+            capacity: 4,
+        };
+        (bank, path)
+    }
+
+    #[test]
+    fn the_fused_dense_chunk_is_the_per_expert_one_bit_for_bit() {
+        let (bank, path) = synthetic_bank(96, 64, 6);
+        for layer in 0..2 {
+            for range in [0..6, 2..5] {
+                let (fused, by_expert) = (
+                    bank.dense(layer, range.clone()),
+                    bank.dense_by_expert(layer, range.clone()),
+                );
+                for (m, (a, b)) in fused.iter().zip(&by_expert).enumerate() {
+                    assert_eq!(a.len(), b.len());
+                    assert!(
+                        a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                        "layer {layer} {range:?} matrix {m}"
+                    );
+                }
+            }
+        }
+        drop(bank);
+        let _ = std::fs::remove_file(path);
+    }
     use burn_flex::{Flex, FlexDevice};
 
     #[test]

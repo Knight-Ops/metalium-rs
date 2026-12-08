@@ -105,6 +105,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedBatch<'m, M, B> {
         batch: usize,
         device: &TtDevice,
     ) -> Result<Self, GenerateError> {
+        let _build = burn_tt::startup::span(burn_tt::startup::Stage::Build);
         if batch == 0 || batch > 32 {
             return Err(GenerateError::Refused(format!(
                 "a batch of {batch}: one to 32 sequences, the rows of one tile row"

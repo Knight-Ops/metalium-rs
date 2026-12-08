@@ -4,7 +4,9 @@
 //! joined by test and key (a key repeated within a test by its occurrence), and each pair is
 //! printed with its ratio. A pair whose p10..p90 spreads do not overlap has moved; one whose spreads
 //! overlap is within the benchmark's own noise. The noise band is the samples' spread, never a
-//! chosen tolerance.
+//! chosen tolerance. A pair whose products chose their schedules from different measured-choice
+//! files (`block_cache`: another build, firmware or knobs) is listed after the table: it may have
+//! moved by a measured schedule rather than by the change compared.
 
 use std::collections::BTreeMap;
 
@@ -23,6 +25,8 @@ struct Result_ {
     median: f64,
     p10: f64,
     p90: f64,
+    /// The measured-choice file its products chose by, if the record names one.
+    choices: Option<String>,
 }
 
 type Results = BTreeMap<(String, String), Result_>;
@@ -64,6 +68,7 @@ fn parse(text: &str) -> Result<Results, String> {
             median: number("median")?,
             p10: number("p10")?,
             p90: number("p90")?,
+            choices: crate::silicon::json_field(rec, "block_cache"),
         };
         // A key a test reports twice (a repeated configuration) is told apart by occurrence.
         let mut k = (test.clone(), key.clone());
@@ -114,6 +119,14 @@ fn table(before_name: &str, after_name: &str, before: &Results, after: &Results)
     for ((test, key), b) in before {
         match after.get(&(test.clone(), key.clone())) {
             Some(a) => {
+                if let (Some(x), Some(y)) = (&b.choices, &a.choices) {
+                    if x != y {
+                        only.push(format!(
+                            "block choices differ: {} / {key} (before `{x}`, after `{y}`)",
+                            short(test)
+                        ));
+                    }
+                }
                 s += &format!(
                     "| {} | {key} | {} | {:.3} | {:.3} | {:.3} | {} |\n",
                     short(test),
@@ -180,6 +193,38 @@ mod tests {
         );
         assert!(t.contains("- before only: b / gone"), "{t}");
         assert!(t.contains("- after only: b / new"), "{t}");
+    }
+
+    /// A pair whose products chose by different measured-choice files is named; one with the same
+    /// file, or a record naming none, is not.
+    #[test]
+    fn results_made_with_other_block_choices_are_named() {
+        let line = |key: &str, cache: &str| {
+            format!(
+                r#"{{"test":"t::a","dev":0,"verdict":"PASS","record":{{"kind":"result","key":"{key}","unit":"ms","timed":"host","median":1.0,"p10":1.0,"p90":1.0,"n":3{cache}}}}}"#
+            )
+        };
+        let before = [
+            line("same", r#","block_cache":"aaaa""#),
+            line("other", r#","block_cache":"aaaa""#),
+            line("none", ""),
+        ]
+        .join("\n");
+        let after = [
+            line("same", r#","block_cache":"aaaa""#),
+            line("other", r#","block_cache":"bbbb""#),
+            line("none", r#","block_cache":"bbbb""#),
+        ]
+        .join("\n");
+        let t = table("b", "a", &parse(&before).unwrap(), &parse(&after).unwrap());
+        assert!(
+            t.contains("- block choices differ: a / other (before `aaaa`, after `bbbb`)"),
+            "{t}"
+        );
+        assert!(
+            !t.contains("a / same (") && !t.contains("a / none ("),
+            "{t}"
+        );
     }
 
     #[test]

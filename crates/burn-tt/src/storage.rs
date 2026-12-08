@@ -58,6 +58,38 @@ impl TtTensor {
             crate::server::mesh_execution(self.device).is_none(),
             "BFP mesh storage is not supported"
         );
+        // Values still only on the host are packed there and uploaded packed (`Session::upload_bfp`,
+        // the card's packer bit for bit): no F32 copy crosses PCIe or lands in GDDR.
+        if let Some(packed) = format.packed() {
+            if let Some((data, [rows, cols])) = self.host_only_f32() {
+                let id = match self.deal() {
+                    // Dealt by expert as it goes up (`crate::tp::place_experts`).
+                    Some((dim, experts)) => crate::server::store_experts(
+                        self.device,
+                        data,
+                        [rows, cols],
+                        dim,
+                        experts,
+                        Some(packed),
+                    ),
+                    None => crate::server::upload_bfp(self.device, data, rows, cols, packed),
+                };
+                let dram = DramRef {
+                    buffer: Arc::new(Buffer {
+                        id,
+                        device: self.device,
+                        rows,
+                        cols,
+                        parent: None,
+                        storage: format,
+                        plain: Default::default(),
+                    }),
+                    transposed: false,
+                    generation: 0,
+                };
+                return Self::on_device(dram, self.shape(), DType::F32, self.device);
+            }
+        }
         let input = if self.storage_format() != StorageFormat::F32 && format != StorageFormat::F32 {
             self.with_storage(StorageFormat::F32)
         } else {

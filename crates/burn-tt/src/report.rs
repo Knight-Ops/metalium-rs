@@ -399,8 +399,12 @@ pub(crate) fn uploaded(rows: usize, cols: usize) {
 }
 
 pub(crate) fn uploaded_width(rows: usize, cols: usize, width: usize) {
+    uploaded_bytes((rows * cols * width) as u64);
+}
+
+/// A tensor uploaded as `bytes` (a packed one's tiles).
+pub(crate) fn uploaded_bytes(bytes: u64) {
     let op = current().unwrap_or(OUTSIDE);
-    let bytes = (rows * cols * width) as u64;
     bump(op, None, |s| {
         s.uploads += 1;
         s.uploaded += bytes;

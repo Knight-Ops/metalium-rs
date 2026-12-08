@@ -166,6 +166,7 @@ fn the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_t
         ..Config::default()
     };
     tt_tests::burn_device::with_device(config, |d| {
+        burn_tt::startup::reset();
         let t0 = std::time::Instant::now();
         let (model, _) =
             Qwen4::<TtBackend>::qwen4_35b_a3b_for_inference(LAYERS, numerics, false, &d).unwrap();
@@ -174,6 +175,7 @@ fn the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_t
         let shapes = Shapes::new(64, &[8, 16]).with_prefixes(&[]);
         let g = TracedGenerator::<_, TtBackend>::new(&model, &shapes, &d).unwrap();
         eprintln!("traces built in {:.1} s", t0.elapsed().as_secs_f64());
+        eprintln!("{}", burn_tt::startup::report());
         let mut got = Generation {
             times: Vec::new(),
             tokens: want.tokens.clone(),

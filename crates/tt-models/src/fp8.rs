@@ -29,6 +29,57 @@ pub fn e4m3(b: u8) -> f32 {
     }
 }
 
+/// [`e4m3`] of every byte: the same values, looked up rather than computed.
+fn e4m3_table() -> &'static [f32; 256] {
+    static TABLE: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::array::from_fn(|b| e4m3(b as u8)))
+}
+
+/// [`e4m3`] looked up: the same value, for loops over a checkpoint's bytes.
+pub fn e4m3_looked_up(b: u8) -> f32 {
+    e4m3_table()[b as usize]
+}
+
+/// A `[rows, cols]` E4M3 matrix with block scales, as [`dequantize_blocks`] reads it, dequantised
+/// and transposed into rows `cs` of its transpose: column `c` of the matrix (for `c` in `cs`) is
+/// written as `out[(c - cs.start) * stride + col0..][..rows]`. The values are
+/// [`dequantize_blocks`]' bit for bit (`e4m3(v) * scale`, one F32 rounding); only where they land
+/// differs, so a caller assembles a transposed matrix, or several side by side, without an
+/// intermediate copy. Shapes are checked, never guessed.
+#[allow(clippy::too_many_arguments)]
+pub fn dequantize_blocks_transposed(
+    values: &[u8],
+    [rows, cols]: [usize; 2],
+    scales: &[f32],
+    [br, bc]: [usize; 2],
+    cs: std::ops::Range<usize>,
+    out: &mut [f32],
+    stride: usize,
+    col0: usize,
+) {
+    assert_eq!(values.len(), rows * cols, "an E4M3 [{rows}, {cols}] matrix");
+    let (sr, sc) = (rows.div_ceil(br), cols.div_ceil(bc));
+    assert_eq!(
+        scales.len(),
+        sr * sc,
+        "[{sr}, {sc}] scales for [{rows}, {cols}] in [{br}, {bc}] blocks"
+    );
+    assert!(cs.end <= cols, "columns {cs:?} of {cols}");
+    assert!(
+        col0 + rows <= stride,
+        "a transposed row of {rows} at {col0} in rows of {stride}"
+    );
+    assert!(out.len() >= cs.len().saturating_sub(1) * stride + col0 + rows || cs.is_empty());
+    let table = e4m3_table();
+    for r in 0..rows {
+        let srow = &scales[(r / br) * sc..][..sc];
+        let row = &values[r * cols..][..cols];
+        for c in cs.clone() {
+            out[(c - cs.start) * stride + col0 + r] = table[row[c] as usize] * srow[c / bc];
+        }
+    }
+}
+
 /// A BF16 bit pattern's value.
 pub fn bf16(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
@@ -119,6 +170,50 @@ mod tests {
         assert_eq!(&out[..5], &[1.0, 1.0, 2.0, 2.0, 3.0]);
         assert_eq!(&out[5..10], &[1.0, 1.0, 2.0, 2.0, 3.0]);
         assert_eq!(&out[10..], &[4.0, 4.0, 5.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn the_transposed_dequantisation_is_the_dequantisation_transposed() {
+        // Every byte, under scales with low bits set (each product rounds), on a ragged shape.
+        let (rows, cols, block) = (300, 260, [128, 128]);
+        let values: Vec<u8> = (0..rows * cols).map(|i| (i * 37 + i / 7) as u8).collect();
+        let scales: Vec<f32> = (0..3 * 3)
+            .map(|i| f32::from_bits(0x3c00_0001 + i as u32 * 0x0012_3457))
+            .collect();
+        let want = dequantize_blocks(&values, [rows, cols], &scales, block);
+        // Into the middle of wider rows, in two calls of column ranges.
+        let (stride, col0) = (rows + 50, 30);
+        let mut out = vec![f32::NAN; cols * stride];
+        let (a, b) = out.split_at_mut(100 * stride);
+        dequantize_blocks_transposed(
+            &values,
+            [rows, cols],
+            &scales,
+            block,
+            0..100,
+            a,
+            stride,
+            col0,
+        );
+        dequantize_blocks_transposed(
+            &values,
+            [rows, cols],
+            &scales,
+            block,
+            100..cols,
+            b,
+            stride,
+            col0,
+        );
+        for r in 0..rows {
+            for c in 0..cols {
+                assert_eq!(
+                    out[c * stride + col0 + r].to_bits(),
+                    want[r * cols + c].to_bits(),
+                    "({r}, {c})"
+                );
+            }
+        }
     }
 
     #[test]

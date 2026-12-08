@@ -267,6 +267,23 @@ struct FromShards<'a> {
     problems: Vec<String>,
 }
 
+/// `n` values, value `k` made by `value(k)`, in parallel over runs of `row` values.
+fn decode_par<T: Send + Default + Clone>(
+    n: usize,
+    row: usize,
+    value: impl Fn(usize) -> T + Sync,
+) -> Vec<T> {
+    use rayon::prelude::*;
+    let mut out = vec![T::default(); n];
+    let run = row.max(4096 / row.max(1) * row).max(1);
+    out.par_chunks_mut(run).enumerate().for_each(|(i, chunk)| {
+        for (j, v) in chunk.iter_mut().enumerate() {
+            *v = value(i * run + j);
+        }
+    });
+    out
+}
+
 impl<B: Backend> ModuleMapper<B> for FromShards<'_> {
     fn enter_module(&mut self, name: &str, container: &str) {
         self.path.push(name.to_string());
@@ -304,35 +321,37 @@ impl<B: Backend> ModuleMapper<B> for FromShards<'_> {
                 return param;
             }
         };
-        let mut bytes = view.data().to_vec();
+        // Read from the mapped file (its page faults are the disk's), transposed and decoded, in
+        // parallel over the result's rows: each value's bytes as they are, only moved.
+        let decode = burn_tt::startup::span(burn_tt::startup::Stage::Decode);
+        decode.bytes(view.data().len() as u64);
+        let bytes = view.data();
         if transposed && shape.len() == 2 {
-            let (r, c) = (shape[0], shape[1]);
-            let mut t = vec![0u8; bytes.len()];
-            for i in 0..r {
-                for j in 0..c {
-                    t[(j * r + i) * width..][..width]
-                        .copy_from_slice(&bytes[(i * c + j) * width..][..width]);
-                }
-            }
-            bytes = t;
-            shape = vec![c, r];
+            shape = vec![shape[1], shape[0]];
         }
         if shape != want {
             self.problems
                 .push(format!("'{file_name}' is {shape:?}, the module's {want:?}"));
             return param;
         }
+        // Element `k` of the result is element `source(k)` of the file's.
+        let (r, c) = if transposed && shape.len() == 2 {
+            (shape[1], shape[0])
+        } else {
+            (0, 0)
+        };
+        let source = |k: usize| if r > 0 { (k % r) * c + k / r } else { k };
         let data = if width == 2 {
-            let v: Vec<burn::tensor::bf16> = bytes
-                .chunks(2)
-                .map(|b| burn::tensor::bf16::from_bits(u16::from_le_bytes([b[0], b[1]])))
-                .collect();
+            let v: Vec<burn::tensor::bf16> = decode_par(bytes.len() / 2, r.max(1), |k| {
+                let at = source(k) * 2;
+                burn::tensor::bf16::from_bits(u16::from_le_bytes([bytes[at], bytes[at + 1]]))
+            });
             TensorData::new(v, want)
         } else {
-            let v: Vec<f32> = bytes
-                .chunks(4)
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                .collect();
+            let v: Vec<f32> = decode_par(bytes.len() / 4, r.max(1), |k| {
+                let at = source(k) * 4;
+                f32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+            });
             TensorData::new(v, want)
         };
         if !self.consumed.insert(file_name.clone()) {

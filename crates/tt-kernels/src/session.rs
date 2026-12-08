@@ -378,6 +378,17 @@ pub fn probe_corrupt_program_store(on: bool) {
     PROBE_CORRUPT_STORE.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
+static PROBE_FLIP_STAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A gate's negative control (`step307_trace_store_dma`, the simulator only): traces stored from
+/// here on by the card's DMA have their first byte flipped in the staging ring after it is
+/// encoded, so what lands in GDDR is not what the BAR would have written. Process-wide; never
+/// on silicon, and never replayed.
+#[doc(hidden)]
+pub fn probe_flip_staged_store(on: bool) {
+    PROBE_FLIP_STAGED.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
 static PROBE_SPACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A development probe (`docs/completed-plans/decode-to-bandwidth.md` Phase 8, the space audit): every
@@ -1169,6 +1180,18 @@ struct QueuedList {
 /// The host memory a session pins for the card's DMA of tensors: one 1 GiB
 /// hugepage on silicon (`tt_kmd::host`); a transfer larger moves in parts.
 const HOST_DMA_STAGING: usize = 1 << 30;
+
+/// A stored trace region as [`Session::probe_trace_regions`] reads it back: its channel, its
+/// offset and its bytes.
+pub type StoredRegion = (u32, u64, Vec<u8>);
+
+/// Trace regions encoded into the staging ring and not yet queued
+/// ([`Session::flush_trace_writes`]): each run of bytes and the placement it fills.
+#[derive(Default)]
+struct PendingStore {
+    runs: Vec<tensor::HostBytes>,
+    placements: Vec<tensor::Placement>,
+}
 
 /// Fewest tiles an upload or write takes by the card's DMA: every one. Queued,
 /// a 50-tile upload costs the host ~19 us, a 2-tile one through the BAR 66.
@@ -2797,7 +2820,11 @@ fn take_nc_log<T: Transport>(
     Ok((log, lost))
 }
 
-fn op_stamps(uc: &trace::UnitCapture, range: core::ops::Range<usize>) -> [u32; 3] {
+fn op_stamps(
+    uc: &trace::UnitCapture,
+    calls: &trace::CallIndex,
+    range: core::ops::Range<usize>,
+) -> [u32; 3] {
     use crate::profile_mode::{Detail, ProfileOptions};
     let options = |detail| ProfileOptions {
         detail,
@@ -2852,7 +2879,7 @@ fn op_stamps(uc: &trace::UnitCapture, range: core::ops::Range<usize>) -> [u32; 3
         if head == tt_isa::dm::op::PAIR_CALL {
             // Its start, its read ahead and its wait for its writer.
             waits += 6;
-            if let Some(k) = uc.pair_calls.iter().position(|&at| at == i) {
+            if let Some(k) = calls.get(i) {
                 if let Some(reader) = uc.pending_sections.get(2 * k) {
                     // Each reader chunk's fetch and patch.
                     waits += 2 * chunks(reader.len());
@@ -2976,6 +3003,7 @@ fn shape_of(queues: &[Vec<Step>]) -> u64 {
 /// its sections (B runs the reader's, NC the writer's).
 fn op_bytes(
     uc: &trace::UnitCapture,
+    calls: &trace::CallIndex,
     range: core::ops::Range<usize>,
     bytes: &mut crate::profile_mode::OpBytes,
 ) {
@@ -2984,7 +3012,7 @@ fn op_bytes(
         let head = uc.stream[i][0];
         let n = (tt_isa::dm::record::len(head) as usize).max(1);
         if head == tt_isa::dm::op::PAIR_CALL {
-            if let Some(k) = uc.pair_calls.iter().position(|&at| at == i) {
+            if let Some(k) = calls.get(i) {
                 for section in uc.pending_sections.iter().skip(2 * k).take(2) {
                     bytes.count(section);
                 }
@@ -3722,6 +3750,16 @@ impl<T: Transport> Session<T> {
             zero_rows: Vec::new(),
             contiguous_b: std::collections::HashMap::new(),
         });
+        // Measured block choices made by earlier processes of the same build, under the same
+        // firmware and knobs (`crate::cache::build`): on silicon only, where they are measured.
+        if !self.is_simulated() {
+            let mut fp = crate::cache::build("blocks", crate::cache::BLOCKS_VERSION);
+            for (core, bytes, at) in &self.images {
+                fp = fp.with_str(&format!("{core:?}@{at:#x}")).with(bytes);
+            }
+            fp = fp.with(b_image).with(nc_image);
+            crate::tensor::use_block_cache(fp);
+        }
         Ok(())
     }
 
@@ -3881,6 +3919,7 @@ impl<T: Transport> Session<T> {
     /// conversion is [`Session::bf16_from_f32`]'s (ties-even, NaNs quieted, BF16 subnormals to
     /// signed zero, as `Src` flushes them anyway); its padding is zero.
     pub fn store_bf16(&mut self, input: &DramTensor) -> Result<DramTensor, TensorError> {
+        let _span = crate::startup::span(crate::startup::Stage::Pack);
         input.expect("BF16 storage", tensor::Elem::F32)?;
         let repaired = self.meet(input, tensor::PadNeed::Zero)?;
         let layout = self.stored_layout(input.grid())?;
@@ -3901,6 +3940,8 @@ impl<T: Transport> Session<T> {
         rows: usize,
         cols: usize,
     ) -> Result<DramTensor, TensorError> {
+        let span = crate::startup::span(crate::startup::Stage::Upload);
+        span.bytes((rows * cols * 2) as u64);
         let layout = self.stored_layout([rows.div_ceil(32), cols.div_ceil(32)])?;
         let t = self.upload_bf16_laid(bits, rows, cols, layout)?;
         Ok(DramTensor::from_bf16(t, tensor::Pad::Zero))
@@ -3913,9 +3954,169 @@ impl<T: Transport> Session<T> {
         input: &DramTensor,
         format: crate::bfp::BfpFormat,
     ) -> Result<DramTensor, TensorError> {
+        let _span = crate::startup::span(crate::startup::Stage::Pack);
         let layout = self.stored_layout(input.grid())?;
         let t = self.bfp_from_f32_laid(input, format, layout)?;
         Ok(DramTensor::from_bfp(t))
+    }
+
+    /// A row-major `[rows, cols]` matrix of F32 `values` stored as a BFP weight
+    /// ([`tensor::Elem::Packed`]), laid as stored weights are ([`Session::set_column_weights`]),
+    /// packed on the host (`tt_layout::bfp`, the card's packer bit for bit) and uploaded packed:
+    /// [`Session::store_bfp`]'s result over an upload of `values`, the same bytes in every slot,
+    /// with no F32 copy in GDDR and a quarter (BFP8) of the bytes over PCIe.
+    pub fn upload_bfp(
+        &mut self,
+        values: &[f32],
+        rows: usize,
+        cols: usize,
+        format: crate::bfp::BfpFormat,
+    ) -> Result<DramTensor, TensorError> {
+        if values.len() != rows * cols {
+            return Err(TensorError::Shape(format!(
+                "{} values for a [{rows}, {cols}] tensor",
+                values.len()
+            )));
+        }
+        let grid = [rows.div_ceil(32), cols.div_ceil(32)];
+        let layout = self.stored_layout(grid)?;
+        let t = self.upload_bfp_laid(values, rows, cols, format, layout)?;
+        Ok(DramTensor::from_bfp(t))
+    }
+
+    /// [`Session::upload_bfp`] into a tensor laid as `layout` says.
+    pub fn upload_bfp_laid(
+        &mut self,
+        values: &[f32],
+        rows: usize,
+        cols: usize,
+        format: crate::bfp::BfpFormat,
+        layout: tensor::Layout,
+    ) -> Result<crate::bfp::BfpTensor, TensorError> {
+        self.upload_bfp_strided(values, [cols, 0], rows, cols, format, layout)
+    }
+
+    /// [`Session::upload_bfp`] of the `[rows, cols]` block at column `col0` of a wider row-major
+    /// matrix whose rows are `stride` values apart (`values` holding its rows), laid as stored
+    /// weights are: a part of a matrix packed where it lies, with no copy of the part.
+    pub fn upload_bfp_part(
+        &mut self,
+        values: &[f32],
+        [stride, col0]: [usize; 2],
+        rows: usize,
+        cols: usize,
+        format: crate::bfp::BfpFormat,
+    ) -> Result<DramTensor, TensorError> {
+        let grid = [rows.div_ceil(32), cols.div_ceil(32)];
+        let layout = self.stored_layout(grid)?;
+        let t = self.upload_bfp_strided(values, [stride, col0], rows, cols, format, layout)?;
+        Ok(DramTensor::from_bfp(t))
+    }
+
+    fn upload_bfp_strided(
+        &mut self,
+        values: &[f32],
+        [stride, col0]: [usize; 2],
+        rows: usize,
+        cols: usize,
+        format: crate::bfp::BfpFormat,
+        layout: tensor::Layout,
+    ) -> Result<crate::bfp::BfpTensor, TensorError> {
+        if col0 + cols > stride || (rows > 0 && values.len() < (rows - 1) * stride + col0 + cols) {
+            return Err(TensorError::Shape(format!(
+                "a [{rows}, {cols}] part at column {col0} of rows {stride} apart in {} values",
+                values.len()
+            )));
+        }
+        let span = crate::startup::span(crate::startup::Stage::Upload);
+        let host = format.host();
+        let image = host.image();
+        let data = (image.total_bytes() - image.header_bytes()) as u64;
+        debug_assert_eq!(image.header_bytes() as u64, tt_isa::dm::TILE_DATA);
+        let grid = [rows.div_ceil(32), cols.div_ceil(32)];
+        let tiles = grid[0] * grid[1];
+        let slot = format.slot_bytes();
+        span.bytes(tiles as u64 * data);
+        let placement = self
+            .dram_state()?
+            .alloc
+            .uploading(|a| a.alloc_laid(grid, slot, layout))?;
+        let t = crate::bfp::BfpTensor::from_parts(rows, cols, format, placement);
+        if let Some(d) = self.dram.as_mut() {
+            d.alloc.note_host_written(&t.placement);
+        }
+        let written = self.write_packed(&t, values, [stride, col0], slot as usize, data);
+        if let Err(e) = written {
+            let _ = self.free_bfp(t);
+            return Err(e);
+        }
+        Ok(t)
+    }
+
+    /// `values` packed into `t`'s slots: by the card from pinned host memory where there is
+    /// some and nothing is being captured, else through the BAR a tile at a time.
+    fn write_packed(
+        &mut self,
+        t: &crate::bfp::BfpTensor,
+        values: &[f32],
+        [stride, col0]: [usize; 2],
+        slot: usize,
+        data: u64,
+    ) -> Result<(), TensorError> {
+        let (rows, cols, format) = (t.rows(), t.cols(), t.format().host());
+        let tiles = t.tile_count();
+        let get = |i: usize| values[(i / cols) * stride + col0 + i % cols].to_bits();
+        let pack = |range: std::ops::Range<usize>, out: &mut [u8]| {
+            crate::matmul::pack_bfp_into(&get, rows, cols, range, format, out, slot)
+        };
+        if self.staging().is_some() && self.capture.is_none() {
+            let per = HOST_DMA_STAGING / slot;
+            for first in (0..tiles).step_by(per) {
+                let n = (tiles - first).min(per);
+                let at = self.staging_region(n * slot)?;
+                let host = self.staging().expect("checked above");
+                {
+                    let span = crate::startup::span(crate::startup::Stage::Tilize);
+                    span.bytes(n as u64 * data);
+                    host.with_bytes(&mut |buf| {
+                        pack(
+                            first..first + n,
+                            &mut buf[at + tt_isa::dm::TILE_DATA as usize..],
+                        )
+                    });
+                }
+                let base = host.noc_address() + at as u64;
+                let units = self.spread_for(n);
+                let jobs = tensor::host_packed_upload_jobs(
+                    &t.placement,
+                    slot as u64,
+                    data,
+                    first..first + n,
+                    base,
+                    units,
+                );
+                self.staging_busy = true;
+                let desc = crate::graph::OpDesc::placed("upload packed", [], [&t.placement]);
+                self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
+            }
+            return Ok(());
+        }
+        let mut images = vec![0u8; tiles * slot];
+        pack(0..tiles, &mut images[tt_isa::dm::TILE_DATA as usize..]);
+        let Session { dev, dram, .. } = self;
+        let d = dram
+            .as_mut()
+            .ok_or_else(|| TensorError::Shape("GDDR is not enabled".into()))?;
+        for tile in 0..tiles {
+            let to = t.slot(tile);
+            let range = to
+                .channel()
+                .range(to.offset() + tt_isa::dm::TILE_DATA, data)
+                .ok_or_else(|| TensorError::Shape("packed upload range overflow".into()))?;
+            let from = tile * slot + tt_isa::dm::TILE_DATA as usize;
+            dev.dram_write(&d.w4, range, &images[from..from + data as usize])?;
+        }
+        Ok(())
     }
 
     /// Lay stored weights by column from now on (`tensor::Layout::ByColumn`;
@@ -4285,6 +4486,8 @@ impl<T: Transport> Session<T> {
                 values.len()
             )));
         }
+        let span = crate::startup::span(crate::startup::Stage::Upload);
+        span.bytes((rows * cols * 4) as u64);
         // Written by the host now and not by a replay: never a capture's reused slots.
         let t = self
             .dram_state()?
@@ -4454,7 +4657,13 @@ impl<T: Transport> Session<T> {
             let at = self.staging_region(n * slot)?;
             let host = self.staging().expect("checked above");
             // Tilized straight into the pinned memory the card reads.
-            host.with_bytes(&mut |buf| values.tilize(t, first..first + n, &mut buf[at..], slot));
+            {
+                let span = crate::startup::span(crate::startup::Stage::Tilize);
+                span.bytes((n * slot) as u64);
+                host.with_bytes(&mut |buf| {
+                    values.tilize(t, first..first + n, &mut buf[at..], slot)
+                });
+            }
             let base = host.noc_address() + at as u64;
             let units = self.spread_for(n);
             let jobs = tensor::host_dma_jobs(t.tensor_ref(), first..first + n, true, base, units);
@@ -4464,6 +4673,18 @@ impl<T: Transport> Session<T> {
             self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
         }
         Ok(Some(()))
+    }
+
+    /// [`Session::staging_region`] from a 64-byte boundary, as a card's host move needs
+    /// (`tt_isa::dm::op::HOST_READ`: host and L1 congruent mod 64).
+    fn staging_region_aligned(&mut self, bytes: usize) -> Result<usize, TensorError> {
+        let aligned = self
+            .staging_at
+            .next_multiple_of(tt_isa::dram::ALIGN as usize);
+        if aligned + bytes <= HOST_DMA_STAGING {
+            self.staging_at = aligned;
+        }
+        self.staging_region(bytes)
     }
 
     /// `bytes` of the staging ring from its next free byte, syncing first if
@@ -6622,6 +6843,21 @@ impl<T: Transport> Session<T> {
         self.begin_capture(base, self.residency_region > 0)
     }
 
+    /// [`Session::begin_trace_plan_pass`] for a caller that keeps the pass's trace only where it
+    /// plans nothing ([`Session::has_pending_plan`] false after it), as burn-tt's planned capture
+    /// does: where it makes a plan, its capture is neither analysed for barriers nor stored, and
+    /// [`Session::end_trace`] returns a trace that holds what a stored one would until released
+    /// and refuses a replay. Half the bytes a one-card residency build stored were such passes',
+    /// dropped unreplayed (Qwen4's four layers: 486 of 949 MB, 10.6 s of a 56.5-s build;
+    /// trace-build.md (p)).
+    pub fn begin_trace_planning(&mut self) -> Result<(), TensorError> {
+        self.begin_trace_plan_pass()?;
+        if let Some(c) = self.capture.as_mut() {
+            c.discard_if_planned = c.plan_pass;
+        }
+        Ok(())
+    }
+
     /// Begin a capture whose ops plan below `region_base` (none: the whole arena).
     fn begin_capture(
         &mut self,
@@ -6686,6 +6922,7 @@ impl<T: Transport> Session<T> {
             planned: false,
             plan_pass,
             plan_key: None,
+            discard_if_planned: false,
             index: Default::default(),
             reuse: self.reuses_captures(),
             pooled: Vec::new(),
@@ -6996,6 +7233,16 @@ impl<T: Transport> Session<T> {
                 r.forget_program_slots();
             }
         }
+        // For the startup meter.
+        let pass = if capture.plan_pass {
+            "plan pass"
+        } else if capture.planned {
+            "planned"
+        } else {
+            "plain"
+        };
+        let captured_ops = capture.ops.len();
+        let mut analysed = std::time::Duration::ZERO;
         // A unit that sat out the trace's last ops waits for its last barrier at the end of
         // its stream, so a replay leaves every unit it ran on past all of its barriers.
         let last = self.barriers.wrapping_sub(capture.barriers_base);
@@ -7033,7 +7280,13 @@ impl<T: Transport> Session<T> {
             && capture.failed.is_none()
             && (capture.plan_pass || crate::graph::probing() || checking)
         {
-            let g = crate::graph::Graph::from_records(&capture.ops, &allocs);
+            let at = std::time::Instant::now();
+            let g = crate::startup::timed(crate::startup::Stage::Analyse, || {
+                crate::startup::timed(crate::startup::Stage::Graph, || {
+                    crate::graph::Graph::from_records(&capture.ops, &allocs)
+                })
+            });
+            analysed += at.elapsed();
             if crate::graph::probing() || checking {
                 let oracle = crate::residency::Graph::from_capture_by_owner(&capture, &allocs);
                 if checking {
@@ -7056,7 +7309,11 @@ impl<T: Transport> Session<T> {
         // A planned capture is its plan's or refused; a plain one, with residency on, plans the
         // next ([`Session::begin_trace_planned`]).
         let refused = match capture.applied.clone() {
-            Some(applied) if capture.planned => applied.verify(&capture, &allocs).err(),
+            Some(applied) if capture.planned => {
+                crate::startup::timed(crate::startup::Stage::Plan, || {
+                    applied.verify(&capture, &allocs).err()
+                })
+            }
             None if capture.planned => Some(
                 capture
                     .plan_mismatch
@@ -7065,6 +7322,7 @@ impl<T: Transport> Session<T> {
             ),
             _ => {
                 if capture.plan_pass {
+                    let _span = crate::startup::span(crate::startup::Stage::Plan);
                     self.last_plan = self.plan_of(&capture, &allocs);
                 }
                 None
@@ -7086,9 +7344,16 @@ impl<T: Transport> Session<T> {
         let cached = capture
             .plan_key
             .map(|key| (key, capture.applied.clone().filter(|_| refused.is_none())));
+        // A plan pass whose trace is wanted only if it plans nothing, its plan made: neither
+        // analysed nor stored ([`Session::begin_trace_planning`]).
+        let park = capture.discard_if_planned
+            && capture.failed.is_none()
+            && refused.is_none()
+            && self.last_plan.is_some();
         // Which of its barriers its data needs (`crate::barriers`): written out for
         // `TT_PROBE_BARRIERS`, and the rest dropped from its streams unless pruning is off.
         let prune = self.barrier_prune
+            && !park
             && self.units.len() > 1
             && refused.is_none()
             && capture.ops.len() > 1;
@@ -7110,8 +7375,17 @@ impl<T: Transport> Session<T> {
                 .collect(),
             _ => Default::default(),
         };
-        let barriers = (prune || profiled || checking || crate::barriers::probe_dir().is_some())
-            .then(|| crate::barriers::analyse(&capture, &coords, &in_l1));
+        let at = std::time::Instant::now();
+        let barriers =
+            (prune || (profiled && !park) || checking || crate::barriers::probe_dir().is_some())
+                .then(|| {
+                    crate::startup::timed(crate::startup::Stage::Analyse, || {
+                        crate::startup::timed(crate::startup::Stage::Barriers, || {
+                            crate::barriers::analyse(&capture, &coords, &in_l1)
+                        })
+                    })
+                });
+        analysed += at.elapsed();
         // Under `TT_PROBE_L2_GRAPH=1`, an op whose declared tensor none of its moves reaches, and
         // which names no agent that moves it, is a declaration or a footprint the analysis gets
         // wrong: its barriers are kept, which is safe but costs a replay what pruning saves. A
@@ -7148,12 +7422,41 @@ impl<T: Transport> Session<T> {
         }
         self.last_prune = None;
         if let (true, Some(a)) = (prune, &barriers) {
+            let at = std::time::Instant::now();
+            let _span = crate::startup::span(crate::startup::Stage::Analyse);
+            let _prune = crate::startup::span(crate::startup::Stage::Prune);
             let keep = crate::barriers::keep_from(a);
             if keep.iter().any(|&k| !k) {
                 self.last_prune = Some(crate::barriers::prune(&mut capture, &keep));
             }
+            analysed += at.elapsed();
         }
-        let result = self.store_trace(capture);
+        // What the startup meter keeps of it: the words as captured (each unit's stream and
+        // sections before their GDDR addresses are filled in) digested under the probe.
+        let streams_digest = (crate::startup::digesting() && !park).then(|| {
+            let _span = crate::startup::span(crate::startup::Stage::Digest);
+            let mut d = crate::startup::Digest::default();
+            for (u, uc) in capture.units.iter().enumerate() {
+                if uc.stream.is_empty() {
+                    continue;
+                }
+                d.word(u as u32);
+                d.words(uc.stream.as_flattened());
+                for section in &uc.pending_sections {
+                    d.words(section.as_flattened());
+                }
+            }
+            d
+        });
+        let at = std::time::Instant::now();
+        let result = crate::startup::timed(crate::startup::Stage::Store, || {
+            self.store_trace(capture, park)
+        });
+        let stored_in = at.elapsed();
+        if let Ok(id) = &result {
+            let pass = if park { "plan pass, unstored" } else { pass };
+            self.record_trace(*id, pass, captured_ops, analysed, stored_in, streams_digest);
+        }
         if let (Some(a), Ok(id)) = (&barriers, &result) {
             crate::barriers::write_probe(id.0, a);
         }
@@ -7184,8 +7487,65 @@ impl<T: Transport> Session<T> {
         result
     }
 
-    fn store_trace(&mut self, capture: trace::Capture) -> Result<TraceId, TensorError> {
-        let synced = self.sync();
+    /// Keep stored trace `id`'s line for the startup meter (`crate::startup::TraceRecord`): its
+    /// footprint, what its end cost and, under the probe, its digest with its programs'.
+    fn record_trace(
+        &self,
+        id: TraceId,
+        pass: &'static str,
+        ops: usize,
+        analyse: std::time::Duration,
+        store: std::time::Duration,
+        streams: Option<crate::startup::Digest>,
+    ) {
+        let Ok(feet) = self.trace_footprint(id) else {
+            return;
+        };
+        let mut r = crate::startup::TraceRecord {
+            trace: id.0,
+            pass,
+            ops,
+            analyse,
+            store,
+            ..Default::default()
+        };
+        for f in feet.iter().flatten() {
+            r.units += 1;
+            let entries = u64::from(f.stream.entries);
+            r.entries += entries;
+            r.entries_max = r.entries_max.max(entries);
+            r.padding += u64::from(f.stream.padding);
+            r.top_level += u64::from(f.top_level_entries);
+            r.gddr_bytes += f.gddr_bytes;
+            r.gddr_max = r.gddr_max.max(f.gddr_bytes);
+            r.program_store_bytes += f.program_store_bytes;
+            r.programs_max = r.programs_max.max(f.programs);
+        }
+        r.digest = streams.map(|mut d| {
+            let _span = crate::startup::span(crate::startup::Stage::Digest);
+            if let Some(t) = self.traces.get(&id.0) {
+                for (u, ut) in t.units.iter().enumerate() {
+                    let Some(ut) = ut else { continue };
+                    d.word(u as u32);
+                    for (at, words, _) in &ut.programs {
+                        d.word(*at as u32);
+                        d.words(words);
+                    }
+                }
+            }
+            d.0
+        });
+        crate::startup::trace_record(r);
+    }
+
+    /// The capture's run waited for and, unless `park`, each unit's stream stored
+    /// ([`Session::store_stream`]) with its programs. A parked capture (a plan pass's whose plan is
+    /// made, [`Session::begin_trace_planning`]) is checked as any, then kept unstored: it holds
+    /// what a stored trace holds (its programs, its deferred frees, its pool) until released, as
+    /// the stored trace did, so what is captured after its release is laid out as before.
+    fn store_trace(&mut self, capture: trace::Capture, park: bool) -> Result<TraceId, TensorError> {
+        let synced = crate::startup::timed(crate::startup::Stage::Drain, || self.sync());
+        let _encode = crate::startup::span(crate::startup::Stage::Encode);
         let trace::Capture {
             epoch,
             barriers,
@@ -7200,13 +7560,22 @@ impl<T: Transport> Session<T> {
         } = capture;
         // What each op could stamp in each detail of the profile mode, on its busiest unit: what
         // sizes a profiled replay's window (`profile_mode`).
-        for op in &mut ops {
-            let mut most = [0u32; 3];
-            for (uc, range) in units.iter().zip(&op.entries) {
-                let s = op_stamps(uc, range.clone());
-                most = core::array::from_fn(|d| most[d].max(s[d]));
+        // Each unit's calls found by halves, not by a scan of them all a call (trace-build.md
+        // (b): with Qwen4's chunks that scan was most of the store's 11 s of host work a card).
+        let calls: Vec<trace::CallIndex> = units.iter().map(trace::CallIndex::of).collect();
+        // Each op's alone, so in parallel.
+        if !park {
+            let stamps = crate::barriers::parallel_map(&ops, |op| {
+                let mut most = [0u32; 3];
+                for ((uc, calls), range) in units.iter().zip(&calls).zip(&op.entries) {
+                    let s = op_stamps(uc, calls, range.clone());
+                    most = core::array::from_fn(|d| most[d].max(s[d]));
+                }
+                most
+            });
+            for (op, most) in ops.iter_mut().zip(stamps) {
+                op.stamps = most;
             }
-            op.stamps = most;
         }
         // In the profile mode, each unit's barriers in the order it runs them, so its stamps can be
         // told apart op by op.
@@ -7251,16 +7620,16 @@ impl<T: Transport> Session<T> {
                     holes.sort_by_key(|r| r.start);
                     let mut from = range.start;
                     for r in holes {
-                        op_bytes(uc, from..r.start, own);
+                        op_bytes(uc, &calls[u], from..r.start, own);
                         from = r.end;
                     }
-                    op_bytes(uc, from..range.end, own);
+                    op_bytes(uc, &calls[u], from..range.end, own);
                 }
                 // What its lists read ahead is its own too: counted again only where a list
                 // lies outside its entries (moved to before the ops it runs under).
                 for (u, r) in &op.ahead {
                     let mut ahead = crate::profile_mode::OpBytes::default();
-                    op_bytes(&units[*u], r.clone(), &mut ahead);
+                    op_bytes(&units[*u], &calls[*u], r.clone(), &mut ahead);
                     let own = &op.entries[*u];
                     if !(own.start <= r.start && r.end <= own.end) {
                         per_unit[*u].add(&ahead);
@@ -7335,14 +7704,46 @@ impl<T: Transport> Session<T> {
             give_back(self, freed);
             return Err(TraceError::Empty.into());
         }
+        if park {
+            let held = units.into_iter().map(|u| u.held_programs).collect();
+            let free_at_end = self.dram_state()?.alloc.snapshot();
+            let id = self.next_trace;
+            self.next_trace += 1;
+            self.traces.insert(
+                id,
+                trace::Trace {
+                    epoch,
+                    units: (0..self.units.len()).map(|_| None).collect(),
+                    barriers,
+                    free_at_end,
+                    freed,
+                    pool,
+                    ops,
+                    unit_barriers,
+                    unstored: Some(held),
+                },
+            );
+            return Ok(TraceId(id));
+        }
         let mut stored: Vec<Option<trace::UnitTrace>> = Vec::with_capacity(units.len());
         let mut failure = None;
+        // Each unit's kernel generations in the capture, taken before its regions' uploads are
+        // queued.
+        let generations: Vec<u32> = units
+            .iter()
+            .enumerate()
+            .map(|(u, uc)| match self.units[u].resident.as_ref() {
+                Some(r) if !uc.stream.is_empty() => r.generation().wrapping_sub(uc.generation_base),
+                _ => 0,
+            })
+            .collect();
+        let mut pending = PendingStore::default();
         for (u, uc) in units.into_iter().enumerate() {
             if uc.stream.is_empty() {
                 stored.push(None);
                 continue;
             }
-            match self.store_stream(u, &uc) {
+            match self.store_stream(u, &uc, generations[u], &mut pending) {
                 Ok(mut t) => {
                     // The words of every program it holds, resident now (protected since the
                     // capture took them): what a replay restores.
@@ -7372,6 +7773,11 @@ impl<T: Transport> Session<T> {
                 }
             }
         }
+        if failure.is_none() {
+            if let Err(e) = self.flush_trace_writes(&mut pending) {
+                failure = Some(e);
+            }
+        }
         if let Some(e) = failure {
             for t in stored.into_iter().flatten() {
                 if let Ok(d) = self.dram_state() {
@@ -7398,6 +7804,7 @@ impl<T: Transport> Session<T> {
                 pool,
                 ops,
                 unit_barriers,
+                unstored: None,
             },
         );
         Ok(TraceId(id))
@@ -7409,65 +7816,84 @@ impl<T: Transport> Session<T> {
     /// `tt_isa::dram::ALIGN`), each `PAIR_CALL` given its sections' offsets. One
     /// allocation and one write a unit, rather than a whole slot and a write for
     /// each section.
+    ///
+    /// **Written by the card's DMA where there is a staging ring** (trace-build.md (a)): the
+    /// region is encoded straight into the ring ([`trace::encode_region`]) and left in `pending`, which
+    /// [`Session::flush_trace_writes`] queues as one upload; a replay's `CALL`s come after its
+    /// barrier. Through the BAR (0.14 GB/s on this host, run `1796678205`) only without one.
+    /// `generations` is the unit's kernel generations in the capture, taken before any of it
+    /// was queued.
     fn store_stream(
         &mut self,
         u: usize,
         uc: &trace::UnitCapture,
+        generations: u32,
+        pending: &mut PendingStore,
     ) -> Result<trace::UnitTrace, TensorError> {
         use tt_isa::dm::ENTRY_BYTES;
         debug_assert_eq!(uc.pending_sections.len(), 2 * uc.pair_calls.len());
         let align = |bytes: u64| bytes.next_multiple_of(tt_isa::dram::ALIGN);
-        let top = trace::chunked(&uc.stream).len();
+        let top = trace::chunked_len(&uc.stream);
         let mut offsets = Vec::with_capacity(uc.pending_sections.len());
         let mut end = align(top as u64 * ENTRY_BYTES);
         for section in &uc.pending_sections {
             offsets.push(end);
             end = align(end + section.len() as u64 * ENTRY_BYTES);
         }
-        let generations = {
-            let r = self.units[u].resident.as_ref().unwrap();
-            r.generation().wrapping_sub(uc.generation_base)
-        };
-        let Session { dev, dram, .. } = self;
-        let d = dram.as_mut().expect("checked at the capture's start");
+        let d = self.dram_state()?;
         // Each unit's on its own channel where there are enough, so the
         // movers' reads of their streams spread out.
         let region = d.alloc.alloc_on(u % d.alloc.channel_count(), end)?;
         let range = region.region().expect("a one-channel placement");
         let (channel, base) = (range.channel().index() as u32, range.offset());
-        let mut stream = uc.stream.clone();
-        for (i, &at) in uc.pair_calls.iter().enumerate() {
-            let entry = &mut stream[at];
-            entry[1] = channel;
-            entry[2] = (base + offsets[2 * i]) as u32;
-            entry[4] = channel;
-            entry[5] = (base + offsets[2 * i + 1]) as u32;
-        }
-        let words = trace::chunked(&stream);
-        debug_assert_eq!(words.len(), top, "the offsets do not move a record");
-        let own = trace::Composition::of(&stream, words.len());
-        // Whole slots, as every GDDR write here is; the gaps are zeros.
-        let mut bytes = vec![0u8; range.len() as usize];
-        let mut put = |at: u64, words: &[[u32; 8]]| {
-            for (i, word) in words.iter().flatten().enumerate() {
-                let at = at as usize + 4 * i;
-                bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
-            }
+        let len = range.len() as usize;
+        let written = crate::startup::span(crate::startup::Stage::StreamWrite);
+        written.bytes(len as u64);
+        let dma = len <= HOST_DMA_STAGING && self.staging().is_some();
+        let wrote: Result<(), TensorError> = if dma {
+            (|| {
+                if self.staging_at.next_multiple_of(64) + len > HOST_DMA_STAGING {
+                    // The ring wraps: what is encoded in it goes first.
+                    self.flush_trace_writes(pending)?;
+                }
+                let at = self.staging_region_aligned(len)?;
+                let host = self.staging().expect("checked above");
+                let flip = PROBE_FLIP_STAGED.load(std::sync::atomic::Ordering::Relaxed);
+                host.with_bytes(&mut |buf| {
+                    trace::encode_region(uc, channel, base, &offsets, &mut buf[at..at + len]);
+                    if flip {
+                        buf[at] ^= 0x80;
+                    }
+                });
+                pending.runs.push(tensor::HostBytes {
+                    channel,
+                    offset: base,
+                    len: len as u64,
+                    host: host.noc_address() + at as u64,
+                });
+                pending.placements.push(region.clone());
+                Ok(())
+            })()
+        } else {
+            let mut bytes = vec![0u8; len];
+            trace::encode_region(uc, channel, base, &offsets, &mut bytes);
+            let Session { dev, dram, .. } = self;
+            let d = dram.as_mut().expect("checked at the capture's start");
+            dev.dram_write(&d.w4, range, &bytes).map_err(Into::into)
         };
-        put(0, &words);
-        for (section, &at) in uc.pending_sections.iter().zip(&offsets) {
-            put(at, section);
+        drop(written);
+        if let Err(e) = wrote {
+            if let Ok(d) = self.dram_state() {
+                d.alloc.free(&region);
+            }
+            return Err(e);
         }
-        if let Err(e) = dev.dram_write(&d.w4, range, &bytes) {
-            d.alloc.free(&region);
-            return Err(e.into());
-        }
-        let mut composition = own;
+        let mut composition = trace::Composition::of(&uc.stream, top);
         composition.add(&uc.sections_composition);
         Ok(trace::UnitTrace {
             channel,
             offset: base as u32,
-            count: words.len() as u32,
+            count: top as u32,
             generations,
             held_programs: uc.held_programs.clone(),
             programs: Vec::new(),
@@ -7476,11 +7902,32 @@ impl<T: Transport> Session<T> {
             restored: None,
             sections: uc.sections.clone(),
             composition,
-            top_level_entries: words.len() as u32,
+            top_level_entries: top as u32,
             gddr_bytes: range.len(),
             barriers: barrier_entries(&uc.stream),
             stream: region,
         })
+    }
+
+    /// Queue what [`Session::store_stream`] left in the staging ring: one upload of every region
+    /// by the card ([`tensor::host_bytes_upload_jobs`]), behind what is queued, with a barrier
+    /// after it, as any upload. Nothing waits; the ring syncs only when it wraps onto it.
+    fn flush_trace_writes(&mut self, pending: &mut PendingStore) -> Result<(), TensorError> {
+        if pending.runs.is_empty() {
+            return Ok(());
+        }
+        let runs = std::mem::take(&mut pending.runs);
+        let placements = std::mem::take(&mut pending.placements);
+        let pieces: u64 = runs
+            .iter()
+            .map(|r| r.len.div_ceil(tensor::HOST_BYTES_PIECE))
+            .sum();
+        let units = self.spread_for(pieces as usize);
+        let jobs = tensor::host_bytes_upload_jobs(&runs, units);
+        self.staging_busy = true;
+        // From host memory, which is no tensor: the regions are only written.
+        let desc = crate::graph::OpDesc::placed("store trace", [], placements.iter());
+        self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)
     }
 
     /// Run trace `id` again: one `CALL` entry on each unit's mover
@@ -7500,8 +7947,16 @@ impl<T: Transport> Session<T> {
         if !self.batching {
             return Err(TraceError::NotBatching.into());
         }
-        if !self.traces.contains_key(&id.0) {
-            return Err(TraceError::Unknown(id.0).into());
+        match self.traces.get(&id.0) {
+            None => return Err(TraceError::Unknown(id.0).into()),
+            Some(t) if t.unstored.is_some() => {
+                return Err(TensorError::Shape(format!(
+                    "trace {} is a plan pass's, kept unstored once its plan was made \
+                     (`Session::begin_trace_planning`): it is only to be released",
+                    id.0
+                )))
+            }
+            Some(_) => {}
         }
         // A mover stopped since (a failed list) starts here, which moves the
         // epoch on as well.
@@ -7684,7 +8139,11 @@ impl<T: Transport> Session<T> {
                 bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
             }
         }
-        if let Err(e) = dev.dram_write(&d.w4, range, &bytes) {
+        let written = crate::startup::span(crate::startup::Stage::ProgramWrite);
+        written.bytes(bytes.len() as u64);
+        let wrote = dev.dram_write(&d.w4, range, &bytes);
+        drop(written);
+        if let Err(e) = wrote {
             d.alloc.free(&region);
             return Err(e.into());
         }
@@ -7841,6 +8300,11 @@ impl<T: Transport> Session<T> {
         }
         self.sync()?;
         let t = self.traces.remove(&id.0).expect("checked above");
+        for (unit, held) in self.units.iter_mut().zip(t.unstored.into_iter().flatten()) {
+            for (generation, at) in held {
+                unit.programs.release_held(generation, at);
+            }
+        }
         for (unit, ut) in self.units.iter_mut().zip(t.units) {
             let Some(ut) = ut else { continue };
             // A reset since the capture cleared the cache: what a hold named
@@ -7916,6 +8380,40 @@ impl<T: Transport> Session<T> {
             .iter()
             .map(|u| u.as_ref().map_or_else(Vec::new, |u| u.sections.clone()))
             .collect())
+    }
+
+    /// A gate's view of trace `id` as stored (`step307_trace_store_dma`): once everything queued
+    /// has run, each unit's stream region (`None` for a unit it does not use) as its channel, its
+    /// offset and its bytes read back through the BAR.
+    #[doc(hidden)]
+    pub fn probe_trace_regions(
+        &mut self,
+        id: TraceId,
+    ) -> Result<Vec<Option<StoredRegion>>, TensorError> {
+        self.sync()?;
+        let ranges: Vec<Option<tt_isa::dram::DramRange>> = self
+            .traces
+            .get(&id.0)
+            .ok_or(TraceError::Unknown(id.0))?
+            .units
+            .iter()
+            .map(|u| u.as_ref().and_then(|u| u.stream.region()))
+            .collect();
+        let Session { dev, dram, .. } = self;
+        let d = dram
+            .as_mut()
+            .ok_or_else(|| TensorError::Shape("GDDR is not enabled".into()))?;
+        ranges
+            .into_iter()
+            .map(|r| {
+                r.map(|range| {
+                    let mut bytes = vec![0u8; range.len() as usize];
+                    dev.dram_read(&d.w4, range, &mut bytes)?;
+                    Ok((range.channel().index() as u32, range.offset(), bytes))
+                })
+                .transpose()
+            })
+            .collect()
     }
 
     /// What trace `id` costs each unit (`None` for a unit it does not use): its
@@ -11766,6 +12264,7 @@ impl<T: Transport> Session<T> {
         {
             return;
         }
+        let _span = crate::startup::span(crate::startup::Stage::Measure);
         // Unshared, `A` pulled, and `K` streamed in one-tile-row blocks where one fits (review
         // D1): a block that does not would time the unshared product again.
         let fits = |block: [usize; 3]| {
@@ -11912,6 +12411,7 @@ impl<T: Transport> Session<T> {
         {
             return;
         }
+        let _span = crate::startup::span(crate::startup::Stage::Measure);
         let pull = match self.reuse {
             tensor::Reuse::Off => None,
             tensor::Reuse::Auto => Some(tensor::Reuse::Pull {
@@ -12669,7 +13169,9 @@ impl<T: Transport> Session<T> {
         if c.ops.iter().any(|o| o.l1_top == 0) {
             return None;
         }
-        let g = Graph::from_capture(c, allocs);
+        let g = crate::startup::timed(crate::startup::Stage::ResidencyGraph, || {
+            Graph::from_capture(c, allocs)
+        });
         // The region takes at most what leaves every op laid out as here (`cap`), nor more than
         // `residency_region` (`docs/completed-plans/planned-l1-residency.md` 2h). A pass that kept one (an
         // earlier plan's, a fixed one, `TT_L1_REGION`) plans in what it kept, every op already
@@ -12697,7 +13199,9 @@ impl<T: Transport> Session<T> {
         // A row its readers take whole on many units goes as `residency_rows` says: held by a few
         // of them by default, since every producer multicasting it to all of them serializes
         // (`docs/completed-plans/planned-l1-residency.md` 2e, 2f).
-        let mut plan = Plan::make_rows(&g, budget, self.residency_rows, |_, u| u.plain);
+        let mut plan = crate::startup::timed(crate::startup::Stage::Rows, || {
+            Plan::make_rows(&g, budget, self.residency_rows, |_, u| u.plain)
+        });
         if !self.residency_drop {
             plan.dropped.clear();
         }

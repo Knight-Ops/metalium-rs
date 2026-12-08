@@ -107,6 +107,13 @@ fails if any crate in `SHIPPABLE` (`xtask/src/ship.rs`) depends on `tt-ttsim` or
   | `cargo xtask gen-isa` | `crates/tt-isa/src/isa/generated.rs`, encodings from `Bits32.lua`, cross-checked against the spec's `TT_*(...)` syntax blocks |
   | `cargo xtask gen-burn-ops` | `crates/burn-tt/src/generated/ops.rs`, native dispatch and explicit unsupported Burn operations |
 
+- **A process keeps some startup products on disk for the next one** (`tt_kernels::cache`):
+  today the measured block choices of products, so a model's second trace build does not time
+  them again. They live under `$TT_CACHE_DIR`, else `$XDG_CACHE_HOME/metalium-rs`, else
+  `~/.cache/metalium-rs`, named by a fingerprint of the firmware and knobs they depend on.
+  `TT_CACHE=0` turns caching off; deleting the directory is always safe. Where a load or build
+  spends its time, stage by stage, is `burn_tt::startup::report()` (in the profile mode's
+  `summary.md` too).
 - **Every encoding records which chip it is evidence for** (`isa::Provenance`). A
   Wormhole-only layout is `UNVERIFIED`; layouts measured where the spec draws only Wormhole live in
   `xtask/src/gen_isa/Bits32_BH.lua`. The Wormhole forms are under

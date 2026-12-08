@@ -378,14 +378,16 @@ impl Graph {
 /// Each op's signature: its label, its first list's name and its entries on each unit, sections
 /// included -- equal for the same op of two layers ([`period`]).
 pub(crate) fn signatures(c: &Capture) -> Vec<String> {
+    let calls: Vec<crate::trace::CallIndex> =
+        c.units.iter().map(crate::trace::CallIndex::of).collect();
     c.ops
         .iter()
         .map(|op| {
-            let per_unit: Vec<u64> = c
-                .units
+            let per_unit: Vec<u64> = op
+                .entries
                 .iter()
-                .zip(&op.entries)
-                .map(|(uc, r)| entries_with_sections(uc, r))
+                .zip(&calls)
+                .map(|(r, calls)| r.len() as u64 + calls.sections_in(r))
                 .collect();
             format!("{}|{}|{per_unit:?}", op.label, op.what)
         })
@@ -636,6 +638,8 @@ impl Graph {
             .collect();
         let mut unattributed = 0;
         let signatures = signatures(c);
+        let calls: Vec<crate::trace::CallIndex> =
+            c.units.iter().map(crate::trace::CallIndex::of).collect();
         let mut ops = Vec::with_capacity(c.ops.len());
         for (k, rec) in c.ops.iter().enumerate() {
             index.extend(&allocs[..rec.allocs.min(allocs.len())]);
@@ -705,9 +709,7 @@ impl Graph {
                     let mut i = 0;
                     while i < stream.len() {
                         if stream[i][0] == op::PAIR_CALL {
-                            if let Some(p) =
-                                uc.pair_calls.iter().position(|&at| at == range.start + i)
-                            {
+                            if let Some(p) = calls[u].get(range.start + i) {
                                 for section in uc.pending_sections.iter().skip(2 * p).take(2) {
                                     unattributed += walk(section, &mut access);
                                 }
@@ -995,7 +997,9 @@ impl Plan {
         rows: Rows,
         capable: impl Fn(&Op, &Use) -> bool,
     ) -> Plan {
-        let period = period(&g.ops.iter().map(|o| &o.signature).collect::<Vec<_>>());
+        let period = crate::startup::timed(crate::startup::Stage::Period, || {
+            period(&g.ops.iter().map(|o| &o.signature).collect::<Vec<_>>())
+        });
         let make = |period, leave| Self::make_inner(g, budget, rows, &capable, period, leave);
         let pinned = make(period, LeaveOut::Longest);
         let room = |p: &Plan| p.place.contains(&Place::Gddr(Reason::Room));

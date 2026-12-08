@@ -711,18 +711,40 @@ impl<T: Transport> Mesh<T> {
         self.capture = Some(Captured::default());
         Ok(())
     }
+}
 
-    /// Close the capture.
+impl<T: Transport> Mesh<T>
+where
+    Session<T>: Send,
+{
+    /// Close the capture: each card's end of trace (its barrier analysis, pruning and store) on
+    /// its own thread at once ([`Mesh::each_card`]), as a replay is issued. Each touches only its
+    /// card's session; the two halves are the same size, so one after the other half the time
+    /// was serial for nothing (two-card Qwen4: ~98 s of a 389-s build, trace-build.md (m)). A
+    /// card that fails gives back the other's trace.
     pub fn end_trace(&mut self) -> Result<MeshTrace> {
         let captured = self
             .capture
             .take()
             .ok_or_else(|| MeshError::Refused("no mesh capture is open".into()))?;
-        let mut traces = Vec::new();
-        for (c, card) in self.cards.iter_mut().enumerate() {
-            traces.push(card.session.end_trace().map_err(on(c))?);
-        }
-        let traces: [TraceId; 2] = traces.try_into().map_err(|_| unreachable!()).unwrap();
+        let ended = self.each_card(|_, s| s.end_trace());
+        let traces = match ended {
+            [Ok(a), Ok(b)] => [a, b],
+            [a, b] => {
+                let mut first = None;
+                for (c, r) in [a, b].into_iter().enumerate() {
+                    match r {
+                        Ok(t) => {
+                            let _ = self.cards[c].session.release_trace(t);
+                        }
+                        Err(e) => {
+                            first.get_or_insert(on(c)(e));
+                        }
+                    }
+                }
+                return Err(first.expect("a card failed"));
+            }
+        };
         let id = self.next_trace;
         self.next_trace += 1;
         Ok(MeshTrace {
@@ -731,12 +753,7 @@ impl<T: Transport> Mesh<T> {
             id,
         })
     }
-}
 
-impl<T: Transport> Mesh<T>
-where
-    Session<T>: Send,
-{
     /// Run a mesh trace again: both cards' traces replayed, each sender's list
     /// holding the capture's transfers. The replayed ops ring and wait for
     /// the same counts the capture's did.

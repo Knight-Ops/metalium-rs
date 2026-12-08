@@ -12,6 +12,9 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [A trace build cut](#a-trace-build-cut-2026-12-08-cards-0-and-1) | 2026-12-08 | Qwen4's two-card build 388.8 -> 214.7 s and four layers 56.5 -> 36.3 s, every digest unchanged: both cards end captures at once, streams stored by DMA, plan passes not stored, analysis linear and parallel. Fewer warm-ups killed: they change trace words ([trace-build.md](../plans/trace-build.md)) |
+| [A trace build by sub-stage](#a-trace-build-by-sub-stage-2026-12-07-cards-0-and-1) | 2026-12-07 | Qwen4 warm builds taken apart. Store is the BAR at 0.14 GB/s plus host encoding. Analysis is `Dependencies`, roughly linear in entries. Two cards end captures one after the other. Plan passes are stored and dropped. Warm-ups keep nothing. Per-replay host streaming bounded at 8.6-11.6% of a step ([trace-build.md](../plans/trace-build.md)) |
+| [Startup: a load and a build by stage, choices kept, weights packed on the host](#startup-a-load-and-a-build-by-stage-choices-kept-weights-packed-on-the-host-2026-12-07-card-0) | 2026-12-07 | `burn_tt::startup`: Qwen4's first four layers' build 121.7 s was 64.6 s one-row-tile measurement; kept across processes 120.3 -> 55.7 s; BFP packed on the host and the decode parallel, load 46.0 -> 15.6 s; Inkling one card 251 -> 62.8 s; the same logits' distance |
 | [G2.2: a convolution's row sum and a column in a chain](#g22-a-convolutions-row-sum-and-a-column-in-a-chain-2026-11-30-card-0) | 2026-11-30 | `tt_kernels::sfpu::chain::SUM_ROWS` and column broadcasts: Inkling 2 Mini decode 80.79 -> 78.92 ms (−2.3%, under the 3% line, landed by the owner), Qwen3.5-4B −0.7%, the 1.7B unchanged; the fuser's lead killed (+9%) |
 | [G2.1: element-wise chains as single ops](#g21-element-wise-chains-as-single-ops-2026-11-29-card-0) | 2026-11-29 | `burn_tt::fusion::dag` + `tt_kernels::sfpu::chain`: Inkling 2 Mini decode 85.10 -> 80.78 ms (-5.1%), Qwen3.5-4B -0.3%, the 1.7B unchanged |
 | [G2.0: small-op families bounded by the free-op probe](#g20-small-op-families-bounded-by-the-free-op-probe-2026-11-29-card-0) | 2026-11-29 | `TT_PROBE_FREE_OPS` (generic free-op bound): 1.7B batch 1 adds -3.5 to -4.2%, +`silu_mul` -4.6%; batch 32 adds -2.2%, +`silu_mul` -6.4%; Qwen3.5-4B (residency off) element-wise -14.5%, `float_mul` -5.2%, adds / subs / `silu_mul` alone -3.2 / -2.6 / -2.9%; prefill `norm_tail` -7.8% (128 tokens), -5.3% (256); Inkling 2 Mini element-wise -22.1%, `float_tanh` -2.3%; the built add+norm +0.6% on reference (deleted); card 0 |
@@ -513,6 +516,126 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## A trace build cut (2026-12-08, cards 0 and 1)
+
+Items (m), (a), (p) and (b) of [trace-build.md](../plans/trace-build.md) built and measured, and (c) measured and
+killed. Release, performance contract, block choices warm, `TT_PROBE_TRACE_DIGEST=1`.
+
+| | Four layers, card 0 | Whole model, two cards |
+|---|--:|--:|
+| Runs, before | `1796677970`, `1796678090` | `1796678205`, `1796679465` |
+| Runs, after | `1796690665`, `1796692286` | `1796691018`, `1796692541` |
+| Build | 56.5 -> **36.3 s** | 388.8 -> **214.7 s** |
+| Analyse (a card's thread) | 11.7 -> 2.2 s | 121.7 (both, serially) -> 14.5 s each, at once |
+| Store (a card's thread) | 8.3 -> 0.76 s | 74.4 (both, serially) -> 11.4 / 10.6 s, at once |
+| Digests | the three planned traces' equal | all six equal |
+| Accuracy | max \|flex - device\| 1.1771e-2 | top-1 94.53%, PCC 0.993082 |
+| Decode | 13.05 ms (baselines 12.9, 13.15) | 82.02 / 82.06 ms (81.88 / 81.90 that day; scoreboard 81.9-82.0) |
+
+- **(m)** `Mesh::end_trace` on `Mesh::each_card`. The two-card four-layer gate `silicon_tp_qwen4::four_layers_on_two_cards…`
+  passes bit for bit in 136 s (188 before).
+- **(a)** streams encoded into the staging ring (`trace::encode_region`) and written by the card
+  (`tensor::host_bytes_upload_jobs`): 3.5 GB a card in 0.75-1.6 s of host time; through the BAR it was 0.14 GB/s.
+  Gate `step307_trace_store_dma` (ttsim, card 0): the same capture stored both ways reads back byte for byte. Its
+  first silicon run failed: the first capture's block choices were measured cold, which put its programs elsewhere
+  in the cache (run `1796690821`); the gate now takes and releases a capture first.
+- **(p)** `Session::begin_trace_planning`: the four layers' three plan passes are neither analysed nor stored.
+- **(b)** a shared floor for unplaced moves instead of a merge into every (op, unit); a sorted call index instead of a
+  scan of every `PAIR_CALL` (in the analysis, the residency graph, its signatures and the store's `op_stamps`, where
+  it was most of the 9-11 s of host work a card); exact extent search; incremental classes; the dependency pass split
+  by address space over threads. `Dependencies` 78.2 s serial -> 7.3 s a card. Held to the old analysis field by
+  field (`barriers::reference`). The sweep (eight channels) is now linear in every stage.
+- **(c)** `TT_PROBE_WARM_UPS` (deleted): with no warm-up the first capture refused a model table's first upload
+  (`1796692371`); with the first only, the build was 32.2 s against 36.3 but Chunk(8)'s planned capture was refused
+  and every digest moved (`1796692421`). [failed-approaches](failed-approaches.md) has the row.
+- What remains on two cards: warm-ups 72.3 s, and the captures' own run and host build (~115 s of the 142 s of
+  `Capture`).
+
+## A trace build by sub-stage (2026-12-07, cards 0 and 1)
+
+[trace-build.md](../plans/trace-build.md) has the full tables and the plan. The setup:
+
+- **Meter:** `burn_tt::startup`, with `Analyse`, `Plan` and `Store` split into sub-stages, a line per stored trace
+  and, under `TT_PROBE_TRACE_DIGEST=1`, a digest of its words.
+- **Runs:** release, performance contract, block choices warm, git `e86aa0f+dirty`.
+  - Qwen4's first four layers on card 0 (`step305_qwen4`, `1796677970` and `1796678090`): build 56.5 / 56.6 s,
+    max |flex - device| 1.1771e-2, decode 12.9 ms. The two runs' six digests are equal. A cold run's are not
+    (`1796677764`: a block question measured inside a capture moves its allocations).
+  - The whole model on two cards (`silicon_tp_qwen4`, `1796678205` and `1796679465`): build 388.8 / 390.2 s, load
+    114.7 / 120.3 s, top-1 94.53%, PCC 0.993082 (least 0.951759), decode median 81.88 / 81.90 ms. The six digests are
+    equal across the two runs.
+
+| Seconds | Four layers, card 0 | Whole model, two cards |
+|---|--:|--:|
+| Warm-ups | 15.7 | 72.7 |
+| Analyse: `Dependencies` / `Footprints` / rest | 4.7 / 2.7 / 4.3 | 78.2 / 23.6 / 19.9 |
+| Plan (residency) | 4.9 | - |
+| Store: BAR writes / host encoding / drain | 6.95 / 1.3 / 0.03 | 49.2 / 24.8 / 0.4 |
+
+- **Store is the BAR:** 7.06 GB of streams on two cards at 0.14 GB/s, against the card's ~20 GB/s DMA. The host
+  encoding is a word at a time into a zeroed region-sized buffer.
+- **Analysis is close to linear in entries:** 0.36-0.66 s per million. The host sweep
+  (`barriers::tests::barrier_analysis_by_capture_length`) finds one quadratic loop, `Classes` over a fully pruned
+  run (0.16 / 0.59 / 2.32 s at 500 / 1,000 / 2,000 ops). It also finds `Dependencies` ~6x slower after one
+  unplaceable move, since `last_unknown` is never reset.
+- **Two cards:** both cards' analysis and store run one after the other on the TP engine's thread.
+- **One card:** plan passes are analysed and stored in full, then dropped: 486 of 949 MB, 6.4 s and 4.2 s.
+- **Warm-ups keep no tensor on Qwen4.** Its weights are not F32, so no plain transpose is kept.
+- **Streams:** the Step(64) stream is 199 MB a card (whole model) and 23.4 MB (four layers). Streaming it from the
+  host every step would cost 11.6% / 8.6% of the step at ~21 GB/s, so it is not built
+  ([failed-approaches](failed-approaches.md)).
+- **One unit holds 23-25% of a chunk trace's entries** (94 MB on the whole model): a prefill lead.
+
+## Startup: a load and a build by stage, choices kept, weights packed on the host (2026-12-07, card 0)
+
+Qwen4-35B-A3B's first four layers, performance contract, card 0, `step305_qwen4::the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_them`
+([startup-cache.md](../plans/startup-cache.md)). Times are host-measured by `burn_tt::startup` (exclusive seconds a
+thread; the caller and the card's server thread run at once).
+
+| Run | What | Load | Build | Decode step |
+|---|---|--:|--:|--:|
+| `1796661048` | before (meter only) | 45.7 s | 121.7 s | 13.0 ms |
+| `1796661382` | choices kept, cold (fresh cache) | 46.0 s | 120.3 s | 13.1 ms |
+| `1796661617` | choices kept, warm | 46.0 s | **55.7 s** | 13.1 ms |
+| `1796662284` | + BFP packed on the host, warm | **26.3 s** | 56.7 s | 13.1 ms |
+| `1796662980` | + the decode fused and parallel | **15.6 s** | 57.3 s | 13.1 ms |
+
+The whole model on two cards (`silicon_tp_qwen4::the_whole_model_on_two_cards_agrees_with_transformers`, cards 0 and 1;
+every run top-1 94.53% / top-5 100% against HuggingFace, PCC 0.993082 (least 0.951759) against the emulation):
+
+| Run | What | Load | Build | Decode step | The gate |
+|---|---|--:|--:|--:|--:|
+| `1796446713` (2026-12-05) | before | 394-406 s | 458-461 s | 81.9-82.0 ms | 1,608 s |
+| `1796664141` | experts dealt and packed on the host, the decode parallel | 192.4 s | 396.1 s | 82.03 ms | 1,333 s |
+| `1796665719` | + the halves' layout in parallel, a card's column half packed where it lies | **108.7 s** | 385.5 s | 82.02 ms | 1,233 s |
+
+In the last run the caller decodes for 41.0 s (3.3 GB/s) and copies for 20.4 s; the server threads tilize and pack
+for 41.1 s and upload 53.9 GB. The build is the six captures: analysis 121.5 s and store 74.9 s on the server, warm-ups
+72.6 s; no product was measured (the two-card build's questions were all in the cache).
+
+Every run: max |flex - device| 1.1771e-2 against a largest logit of 4.7563, top-1 margin 0.0010.
+
+- **Before.** Load: the caller's checkpoint decode 15.9 s (0.96 GB/s) and host copies 18.6 s (0.91 GB/s); the server's
+  F32 upload 15.8 GB at ~10 GB/s, its tilize 2.4 s, the card's BFP pack 9.8 s. Build: `measure_thin` 64.6 s inclusive
+  (18 questions; 1,683 analyses and 1,020 stores of candidates' traces), the real captures' analysis and store ~20 s,
+  residency planning 4.8 s, warm-ups 15.6 s.
+- **Choices kept.** The warm build analyses 15 and stores 6 traces (11.5 s and 8.4 s): what remains is the captures,
+  their analysis and store, planning and warm-ups.
+- **Packed on the host.** Upload 15.8 -> 6.3 GB; the card's packing 9.8 -> 2.1 s (what is left: non-expert BF16
+  matrices widened on the host before they are stored, zero-copy H2); host copies 18.6 -> 4.2 s. What is left of the
+  load is the caller's decode, 16.6 s at 0.93 GB/s (FP8 experts dequantised and the BF16 checkpoint decoded,
+  single-threaded where it is not per expert).
+- **The decode fused and parallel.** Decode 16.6 -> 5.7 s (2.7 GB/s): FP8 experts dequantised and transposed straight
+  into place in parallel, the BF16 shards decoded in parallel. The load is now 5.7 s decode, 4.0 s host copies, and
+  the card's upload and packing.
+- **Inkling 2 Mini, one card, BFP4 experts** (`step278_inkling::the_model_traced_under_the_performance_contract_agrees_with_transformers`,
+  `1796663086`, choices cold): load **62.8 s** (251 s recorded in `sparse-moe.md`), the same agreement (top-1
+  92.19%, top-5 99.22%, PCC 0.999693 against the emulation), decode 92.48 ms on `TtBackend`. Its build, 268.3 s, is
+  captures: analysis 63 s and store 54 s (664 / 422 spans), residency planning 28 s, measurement 25 s.
+- **Qwen4, four layers on two cards** (`silicon_tp_qwen4::four_layers_on_two_cards_are_the_one_card_oracles_bit_for_bit`,
+  `1796663938`): the experts dealt on the host, each card sent its half packed; bit for bit the one-card oracle, load
+  26.1 s, the gate 188 s (309 s recorded).
 
 ## G2.2: a convolution's row sum and a column in a chain (2026-11-30, card 0)
 

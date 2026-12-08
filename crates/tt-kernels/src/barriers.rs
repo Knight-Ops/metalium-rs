@@ -330,8 +330,17 @@ pub enum Class {
 pub struct Analysis {
     /// Per op: its label, its first list's name and the units it ran on.
     pub ops: Vec<(&'static str, &'static str, Vec<u16>)>,
-    /// Per op `k`, per unit `u` it ran on: the latest op of each other unit `p` it must follow.
-    pub deps: Vec<BTreeMap<u16, BTreeMap<u16, u32>>>,
+    /// Per op `k`, per unit `u` it ran on: the latest op of each other unit `p` it must follow
+    /// by its own moves. Every op after a move that could not be placed must also follow what
+    /// [`Analysis::floor`] names; [`Analysis::deps_of`] gives the two together.
+    deps: Vec<BTreeMap<u16, BTreeMap<u16, u32>>>,
+    /// Per op `k`: the latest unplaced move before it, as an index into `floors`, if any.
+    floor_of: Vec<Option<u32>>,
+    /// Each unplaced move's floor: the latest op of every unit then ([`NONE`] for a unit that had
+    /// run none), the unit that moved it at its own op. Kept once and named by the ops after it,
+    /// not merged into each of their units' dependencies (trace-build.md (b): merged, it was most
+    /// of a two-card Qwen4 build's 78 s of `Dependencies`).
+    floors: Vec<Vec<u32>>,
     /// Per op `k > 0`, the class of the barrier between op `k - 1` and op `k` (index `k - 1`).
     pub classes: Vec<Class>,
     /// Moves that could not be placed (each a dependency on everything).
@@ -346,7 +355,29 @@ pub struct Analysis {
     pub unread: Vec<BTreeMap<u16, bool>>,
 }
 
+/// No op: a unit that had run none.
+const NONE: u32 = u32::MAX;
+
 impl Analysis {
+    /// Op `k`'s dependencies, per unit it ran on: the latest op of each other unit it must follow,
+    /// by its own moves and by every unplaced move before it.
+    pub fn deps_of(&self, k: usize) -> BTreeMap<u16, BTreeMap<u16, u32>> {
+        let mut out = self.deps[k].clone();
+        if let Some(f) = self.floor_of[k] {
+            let floor = &self.floors[f as usize];
+            for (&u, d) in out.iter_mut() {
+                for (p, &j) in floor.iter().enumerate() {
+                    let p = p as u16;
+                    if j != NONE && p != u {
+                        let e = d.entry(p).or_insert(j);
+                        *e = (*e).max(j);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Barriers of each class: `[unneeded, sparse, full]`.
     pub fn counts(&self) -> [usize; 3] {
         let mut n = [0; 3];
@@ -365,7 +396,8 @@ impl Analysis {
     /// wrote (`u:1`, [`Analysis::unread`]).
     pub fn tsv(&self) -> String {
         let mut out = String::from("index\tlabel\twhat\tunits\tbefore\tdeps\tunread\n");
-        for (k, ((label, what, units), deps)) in self.ops.iter().zip(&self.deps).enumerate() {
+        for (k, (label, what, units)) in self.ops.iter().enumerate() {
+            let deps = self.deps_of(k);
             let class = match k.checked_sub(1).map(|i| self.classes[i]) {
                 None => "-",
                 Some(Class::Unneeded) => "unneeded",
@@ -408,13 +440,30 @@ struct Seg {
 }
 
 /// Per space, segments by start; only the ranges some op writes are tracked (a range nothing
-/// writes orders nothing).
+/// writes orders nothing). A space's map is at its index ([`Memory::index`]).
 #[derive(Default)]
 struct Memory {
-    spaces: HashMap<Space, BTreeMap<u64, Seg>>,
+    spaces: Vec<BTreeMap<u64, Seg>>,
 }
 
 impl Memory {
+    /// Where `space`'s map is: a channel's at its number, a unit's L1 after every channel's.
+    fn index(space: Space) -> usize {
+        match space {
+            Space::Gddr(c) => usize::from(c),
+            Space::L1(u) => 256 + usize::from(u),
+        }
+    }
+
+    /// `space`'s map, made empty if it is not yet.
+    fn map(&mut self, space: Space) -> &mut BTreeMap<u64, Seg> {
+        let i = Self::index(space);
+        if self.spaces.len() <= i {
+            self.spaces.resize_with(i + 1, BTreeMap::new);
+        }
+        &mut self.spaces[i]
+    }
+
     /// Split so that a segment starts at `at`, if one covers it.
     fn split(map: &mut BTreeMap<u64, Seg>, at: u64) {
         let Some((&start, seg)) = map.range(..at).next_back() else {
@@ -428,41 +477,69 @@ impl Memory {
     }
 
     /// Op `k` on unit `u` touches `lo..hi`: the other units' earlier ops it must follow go to
-    /// `deps`; with `apply`, the access is recorded instead (after every unit of the op has found
-    /// its dependencies: an op's units run together, and none follows another's share of it).
-    fn touch(
-        &mut self,
+    /// `deps`. Reads the segments without splitting them (a split changes no segment's writer
+    /// or readers).
+    fn depends(
+        &self,
         space: Space,
         range: std::ops::Range<u64>,
         write: bool,
-        (u, k): (u16, u32),
+        u: u16,
         deps: &mut BTreeMap<u16, u32>,
-        apply: bool,
     ) {
         let (lo, hi) = (range.start, range.end);
-        let Some(map) = self.spaces.get_mut(&space) else {
+        let Some(map) = self.spaces.get(Self::index(space)) else {
             return;
         };
-        Self::split(map, lo);
-        Self::split(map, hi);
         let mut need = |p: u16, j: u32| {
             if p != u {
                 let e = deps.entry(p).or_insert(j);
                 *e = (*e).max(j);
             }
         };
-        for (_, seg) in map.range_mut(lo..hi) {
-            if !apply {
-                if let Some((p, j)) = seg.writer {
+        let mut see = |seg: &Seg| {
+            if let Some((p, j)) = seg.writer {
+                need(p, j);
+            }
+            if write {
+                for &(p, j) in &seg.readers {
                     need(p, j);
                 }
-                if write {
-                    for &(p, j) in &seg.readers {
-                        need(p, j);
-                    }
-                }
-                continue;
             }
+        };
+        if lo >= hi {
+            return;
+        }
+        if let Some((_, seg)) = map.range(..=lo).next_back() {
+            if seg.end > lo {
+                see(seg);
+            }
+        }
+        use std::ops::Bound::{Excluded, Included};
+        for (_, seg) in map.range((Excluded(lo), Included(hi.saturating_sub(1)))) {
+            see(seg);
+        }
+    }
+
+    /// Op `k` on unit `u` touches `lo..hi`: recorded (after every unit of the op has found its
+    /// dependencies: an op's units run together, and none follows another's share of it).
+    fn record(
+        &mut self,
+        space: Space,
+        range: std::ops::Range<u64>,
+        write: bool,
+        (u, k): (u16, u32),
+    ) {
+        let (lo, hi) = (range.start, range.end);
+        let Some(map) = self.spaces.get_mut(Self::index(space)) else {
+            return;
+        };
+        if map.is_empty() {
+            return;
+        }
+        Self::split(map, lo);
+        Self::split(map, hi);
+        for (_, seg) in map.range_mut(lo..hi) {
             if write {
                 seg.writer = Some((u, k));
                 seg.readers.clear();
@@ -484,11 +561,27 @@ fn range_accesses(
     coords: &[(u8, u8)],
     out: &mut Vec<Access>,
 ) {
+    range_accesses_indexed(uc, None, range, coords, out)
+}
+
+/// [`range_accesses`], each `PAIR_CALL` found in `pairs` where given.
+fn range_accesses_indexed(
+    uc: &crate::trace::UnitCapture,
+    pairs: Option<&crate::trace::CallIndex>,
+    range: std::ops::Range<usize>,
+    coords: &[(u8, u8)],
+    out: &mut Vec<Access>,
+) {
     let stream = &uc.stream[range.clone()];
     let mut i = 0;
     while i < stream.len() {
         if stream[i][0] == op::PAIR_CALL {
-            match uc.pair_calls.iter().position(|&at| at == range.start + i) {
+            let at = range.start + i;
+            let found = match pairs {
+                Some(index) => index.get(at),
+                None => uc.pair_calls.iter().position(|&p| p == at),
+            };
+            match found {
                 Some(p) => {
                     for section in uc.pending_sections.iter().skip(2 * p).take(2) {
                         accesses(section, coords, out);
@@ -574,19 +667,52 @@ pub(crate) fn others_touch_l1(
     })
 }
 
-/// Whether any of `accs` moves GDDR within one of `gddr`'s `(channel, base, bytes)` extents.
-fn reaches(accs: &[Access], gddr: &[(u8, u64, u64)]) -> bool {
-    accs.iter().any(|a| match *a {
-        Access::Range {
-            space: Space::Gddr(ch),
-            lo,
-            hi,
-            ..
-        } => gddr
-            .iter()
-            .any(|&(c, base, bytes)| c == ch && lo < base + bytes && base < hi),
-        _ => false,
-    })
+/// An op's GDDR moves, for asking whether any reaches an extent: per channel, the moves sorted
+/// by their first byte, with the furthest last byte of each prefix. A move `lo..hi` reaches
+/// `base..base + bytes` iff `lo < base + bytes` and `base < hi`; the moves with `lo` below the
+/// end are a prefix, so one search answers it, exactly as a scan of every move did (an empty move
+/// inside an extent included).
+struct GddrMoves(Vec<Vec<(u64, u64)>>);
+
+impl GddrMoves {
+    fn of(accs: impl Iterator<Item = Access>) -> Self {
+        let mut by: Vec<Vec<(u64, u64)>> = Vec::new();
+        for a in accs {
+            if let Access::Range {
+                space: Space::Gddr(ch),
+                lo,
+                hi,
+                ..
+            } = a
+            {
+                let ch = usize::from(ch);
+                if by.len() <= ch {
+                    by.resize_with(ch + 1, Vec::new);
+                }
+                by[ch].push((lo, hi));
+            }
+        }
+        for moves in &mut by {
+            moves.sort_unstable();
+            let mut most = 0;
+            for m in moves.iter_mut() {
+                most = most.max(m.1);
+                m.1 = most;
+            }
+        }
+        GddrMoves(by)
+    }
+
+    /// Whether a move reaches one of `gddr`'s `(channel, base, bytes)` extents.
+    fn reach(&self, gddr: &[(u8, u64, u64)]) -> bool {
+        gddr.iter().any(|&(c, base, bytes)| {
+            let Some(moves) = self.0.get(usize::from(c)) else {
+                return false;
+            };
+            let below = moves.partition_point(|&(lo, _)| lo < base + bytes);
+            below > 0 && moves[below - 1].1 > base
+        })
+    }
 }
 
 /// The tensors op `rec` declares that none of its moves `per` reaches, less those in `skip`
@@ -596,17 +722,125 @@ fn unseen_tensors(
     per: &BTreeMap<u16, Vec<Access>>,
     skip: &BTreeSet<crate::graph::TensorId>,
 ) -> Vec<crate::graph::TensorId> {
-    let moves: Vec<Access> = per.values().flatten().copied().collect();
+    let moves = GddrMoves::of(per.values().flatten().copied());
     let mut out: Vec<crate::graph::TensorId> = Vec::new();
     for d in rec.desc.reads.iter().chain(&rec.desc.writes) {
         if d.gddr.is_empty() || skip.contains(&d.id) || out.contains(&d.id) {
             continue;
         }
-        if !reaches(&moves, &d.gddr) {
+        if !moves.reach(&d.gddr) {
             out.push(d.id);
         }
     }
     out
+}
+
+/// A set of a session's units (at most 256).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Units([u64; 4]);
+
+impl Units {
+    fn insert(&mut self, u: u16) {
+        self.0[usize::from(u) / 64] |= 1 << (u % 64);
+    }
+
+    fn contains(&self, u: u16) -> bool {
+        self.0[usize::from(u) / 64] & (1 << (u % 64)) != 0
+    }
+
+    fn without(mut self, u: u16) -> Self {
+        self.0[usize::from(u) / 64] &= !(1 << (u % 64));
+        self
+    }
+
+    fn minus(mut self, other: &Units) -> Self {
+        for (a, b) in self.0.iter_mut().zip(other.0) {
+            *a &= !b;
+        }
+        self
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(|&w| w == 0)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u16> + '_ {
+        (0..256u16).filter(|&u| self.contains(u))
+    }
+}
+
+/// Op `rec`'s footprint in capture `c`, per unit (its lists read ahead included), its units, its
+/// moves that could not be placed, and what it declares that none of them reaches.
+fn footprint(
+    c: &Capture,
+    rec: &crate::trace::OpRecord,
+    pairs: &[crate::trace::CallIndex],
+    coords: &[(u8, u8)],
+    check_declared: bool,
+    in_l1: &BTreeSet<crate::graph::TensorId>,
+) -> (
+    BTreeMap<u16, Vec<Access>>,
+    Vec<u16>,
+    u64,
+    Vec<crate::graph::TensorId>,
+) {
+    let mut per: BTreeMap<u16, Vec<Access>> = BTreeMap::new();
+    let mut units = Vec::new();
+    for (u, (uc, range)) in c.units.iter().zip(&rec.entries).enumerate() {
+        if range.is_empty() {
+            continue;
+        }
+        units.push(u as u16);
+        let out = per.entry(u as u16).or_default();
+        range_accesses_indexed(uc, Some(&pairs[u]), range.clone(), coords, out);
+    }
+    for (u, r) in &rec.ahead {
+        if !rec.entries[*u].contains(&r.start) {
+            let out = per.entry(*u as u16).or_default();
+            accesses(&c.units[*u].stream[r.clone()], coords, out);
+        }
+    }
+    let unknown = per
+        .values()
+        .flatten()
+        .filter(|a| !matches!(a, Access::Range { .. }))
+        .count() as u64;
+    // A tensor it declares that none of its moves reaches: something the streams do not show
+    // moves it, so the op orders against every unit, both ways.
+    let mut missed = Vec::new();
+    if check_declared && !per.is_empty() {
+        missed = unseen_tensors(rec, &per, in_l1);
+        if !missed.is_empty() {
+            for accs in per.values_mut() {
+                accs.push(Access::Unknown);
+            }
+        }
+    }
+    (per, units, unknown, missed)
+}
+
+/// `f` over `items`, in order, on up to the host's threads, each a contiguous share.
+pub(crate) fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(items.len() / 64)
+        .max(1);
+    if threads == 1 {
+        return items.iter().map(&f).collect();
+    }
+    let f = &f;
+    std::thread::scope(|scope| {
+        let shares: Vec<_> = (0..threads)
+            .map(|t| {
+                let share = &items[t * items.len() / threads..(t + 1) * items.len() / threads];
+                scope.spawn(move || share.iter().map(f).collect::<Vec<R>>())
+            })
+            .collect();
+        shares
+            .into_iter()
+            .flat_map(|h| h.join().expect("a footprint thread"))
+            .collect()
+    })
 }
 
 /// The dependencies and barrier classes of capture `c`, whose units are at `coords`. `in_l1`
@@ -617,48 +851,28 @@ pub(crate) fn analyse(
     coords: &[(u8, u8)],
     in_l1: &BTreeSet<crate::graph::TensorId>,
 ) -> Analysis {
+    assert!(coords.len() <= 256, "at most 256 units are analysed");
     let check_declared = !IGNORE_DECLARED.load(std::sync::atomic::Ordering::Relaxed);
-    let mut unseen = Vec::new();
-    // Each (op, unit)'s footprint.
+    use crate::startup::{span, Stage};
+    let stage = span(Stage::Footprints);
+    // Each (op, unit)'s footprint: each op's read-only over the capture, so in parallel.
+    let pairs: Vec<crate::trace::CallIndex> =
+        c.units.iter().map(crate::trace::CallIndex::of).collect();
+    let found = parallel_map(&c.ops, |rec| {
+        footprint(c, rec, &pairs, coords, check_declared, in_l1)
+    });
     let mut feet: Vec<BTreeMap<u16, Vec<Access>>> = Vec::with_capacity(c.ops.len());
     let mut ops = Vec::with_capacity(c.ops.len());
     let mut unknown = 0u64;
-    for rec in &c.ops {
-        let mut per: BTreeMap<u16, Vec<Access>> = BTreeMap::new();
-        let mut units = Vec::new();
-        for (u, (uc, range)) in c.units.iter().zip(&rec.entries).enumerate() {
-            if range.is_empty() {
-                continue;
-            }
-            units.push(u as u16);
-            range_accesses(uc, range.clone(), coords, per.entry(u as u16).or_default());
-        }
-        for (u, r) in &rec.ahead {
-            if !rec.entries[*u].contains(&r.start) {
-                let out = per.entry(*u as u16).or_default();
-                accesses(&c.units[*u].stream[r.clone()], coords, out);
-            }
-        }
-        unknown += per
-            .values()
-            .flatten()
-            .filter(|a| !matches!(a, Access::Range { .. }))
-            .count() as u64;
-        // A tensor it declares that none of its moves reaches: something the streams do not show
-        // moves it, so the op orders against every unit, both ways.
-        if check_declared && !per.is_empty() {
-            let missed = unseen_tensors(rec, &per, in_l1);
-            if !missed.is_empty() {
-                for accs in per.values_mut() {
-                    accs.push(Access::Unknown);
-                }
-                let k = ops.len();
-                unseen.extend(missed.into_iter().map(|t| (k, t)));
-            }
-        }
+    let mut unseen = Vec::new();
+    for (k, ((per, units, n, missed), rec)) in found.into_iter().zip(&c.ops).enumerate() {
+        unknown += n;
+        unseen.extend(missed.into_iter().map(|t| (k, t)));
         feet.push(per);
         ops.push((rec.label, rec.what, units));
     }
+    drop(stage);
+    let stage = span(Stage::Segments);
     // What is written anywhere: only those ranges are tracked.
     let mut memory = Memory::default();
     for per in &feet {
@@ -670,7 +884,7 @@ pub(crate) fn analyse(
                 write: true,
             } = *a
             {
-                let map = memory.spaces.entry(space).or_default();
+                let map = memory.map(space);
                 Memory::split(map, lo);
                 Memory::split(map, hi);
                 // Fill the gaps in `lo..hi` with fresh segments.
@@ -700,97 +914,175 @@ pub(crate) fn analyse(
             }
         }
     }
-    // The latest op each unit ran so far: what "everything" means for an unplaced move.
-    let mut latest: BTreeMap<u16, u32> = BTreeMap::new();
-    // The ops since an unplaced move, which every later access must follow.
-    let mut deps_all: Vec<BTreeMap<u16, BTreeMap<u16, u32>>> = Vec::with_capacity(feet.len());
-    let mut last_unknown: Option<BTreeMap<u16, u32>> = None;
-    for (k, per) in feet.iter().enumerate() {
-        let k32 = k as u32;
-        let mut op_deps: BTreeMap<u16, BTreeMap<u16, u32>> = BTreeMap::new();
-        for (&u, accs) in per {
-            let mut d: BTreeMap<u16, u32> = BTreeMap::new();
-            let add = |d: &mut BTreeMap<u16, u32>, from: &BTreeMap<u16, u32>| {
-                for (&p, &j) in from {
-                    if p != u {
-                        let e = d.entry(p).or_insert(j);
-                        *e = (*e).max(j);
-                    }
-                }
-            };
-            if let Some(all) = &last_unknown {
-                add(&mut d, all);
-            }
-            for a in accs {
-                match *a {
-                    Access::Range {
+    drop(stage);
+    let stage = span(Stage::Dependencies);
+    // Each space's segments order only the moves in it: the spaces are dealt out to threads, each
+    // walking every op in order over its own (a move in another's space is nothing to it), and
+    // the dependencies each finds are max-merged (trace-build.md (b): one pass over all of them
+    // was most of a two-card Qwen4 build's analysis).
+    let shares = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 16);
+    let mut parts: Vec<Memory> = (0..shares).map(|_| Memory::default()).collect();
+    for (i, map) in std::mem::take(&mut memory.spaces).into_iter().enumerate() {
+        if map.is_empty() {
+            continue;
+        }
+        let part = &mut parts[i % shares];
+        part.spaces.resize_with(i + 1, BTreeMap::new);
+        part.spaces[i] = map;
+    }
+    type Found = Vec<Vec<(u16, BTreeMap<u16, u32>)>>;
+    let walk = |mut part: Memory| -> Found {
+        let mut out = Vec::with_capacity(feet.len());
+        for (k, per) in feet.iter().enumerate() {
+            let mut found = Vec::new();
+            for (&u, accs) in per {
+                let mut d = BTreeMap::new();
+                for a in accs {
+                    if let Access::Range {
                         space,
                         lo,
                         hi,
                         write,
-                    } => {
-                        memory.touch(space, lo..hi, write, (u, k32), &mut d, false);
+                    } = *a
+                    {
+                        part.depends(space, lo..hi, write, u, &mut d);
                     }
-                    Access::Unknown => {
-                        add(&mut d, &latest.clone());
+                }
+                if !d.is_empty() {
+                    found.push((u, d));
+                }
+            }
+            for (&u, accs) in per {
+                for a in accs {
+                    if let Access::Range {
+                        space,
+                        lo,
+                        hi,
+                        write,
+                    } = *a
+                    {
+                        part.record(space, lo..hi, write, (u, k as u32));
                     }
                 }
             }
-            op_deps.insert(u, d);
+            out.push(found);
         }
-        for (&u, accs) in per {
-            let mut none = BTreeMap::new();
-            for a in accs {
-                if let Access::Range {
-                    space,
-                    lo,
-                    hi,
-                    write,
-                } = *a
-                {
-                    memory.touch(space, lo..hi, write, (u, k32), &mut none, true);
+        out
+    };
+    let mut found: Vec<Found> = std::thread::scope(|scope| {
+        let walk = &walk;
+        let handles: Vec<_> = parts
+            .into_iter()
+            .map(|part| scope.spawn(move || walk(part)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("a dependency thread"))
+            .collect()
+    });
+    // The latest op each unit ran so far (`NONE`: none): what "everything" means for an unplaced
+    // move.
+    let mut latest: Vec<u32> = vec![NONE; coords.len().max(c.units.len())];
+    let mut deps_all: Vec<BTreeMap<u16, BTreeMap<u16, u32>>> = Vec::with_capacity(feet.len());
+    let mut floor_of: Vec<Option<u32>> = Vec::with_capacity(feet.len());
+    let mut floors: Vec<Vec<u32>> = Vec::new();
+    for (k, per) in feet.iter().enumerate() {
+        let k32 = k as u32;
+        floor_of.push(floors.len().checked_sub(1).map(|f| f as u32));
+        let mut op_deps: BTreeMap<u16, BTreeMap<u16, u32>> =
+            per.keys().map(|&u| (u, BTreeMap::new())).collect();
+        for part in found.iter_mut() {
+            for (u, d) in std::mem::take(&mut part[k]) {
+                let into = op_deps.get_mut(&u).expect("a unit of the op");
+                if into.is_empty() {
+                    *into = d;
+                    continue;
+                }
+                for (p, j) in d {
+                    let e = into.entry(p).or_insert(j);
+                    *e = (*e).max(j);
                 }
             }
-            if accs.iter().any(|a| matches!(a, Access::Unknown)) {
-                let mut all = latest.clone();
-                all.insert(u, k32);
-                last_unknown = Some(all);
+        }
+        // An unplaced move follows every unit's latest op; the last of the op's units (in
+        // order) with one names the floor, as each one's replaced the one before.
+        let mut moved = None;
+        for (&u, accs) in per {
+            if !accs.iter().any(|a| matches!(a, Access::Unknown)) {
+                continue;
             }
+            moved = Some(u);
+            let d = op_deps.get_mut(&u).expect("a unit of the op");
+            for (p, &j) in latest.iter().enumerate() {
+                let p = p as u16;
+                if j != NONE && p != u {
+                    let e = d.entry(p).or_insert(j);
+                    *e = (*e).max(j);
+                }
+            }
+        }
+        if let Some(u) = moved {
+            let mut floor = latest.clone();
+            floor[usize::from(u)] = k32;
+            floors.push(floor);
         }
         for &u in per.keys() {
-            latest.insert(u, k32);
+            latest[usize::from(u)] = k32;
         }
         deps_all.push(op_deps);
     }
+    drop(stage);
+    let stage = span(Stage::Classes);
     // Keep barriers greedily: op `k` joins the run since the last kept barrier unless one of its
-    // units depends on another unit's op in that run.
+    // units depends on another unit's op in that run. `since` is the run's units so far, kept as
+    // the run grows, not gathered again an op (that grew with the square of a run's length).
     let mut classes = Vec::with_capacity(feet.len().saturating_sub(1));
     let mut start = 0u32;
+    let mut since = Units::default();
     for (k, deps) in deps_all.iter().enumerate().skip(1) {
-        let since: BTreeSet<u16> = feet[start as usize..k]
+        for &p in feet[k - 1].keys() {
+            since.insert(p);
+        }
+        // The units a floor puts in the run: every unit of the op follows them (but itself).
+        let floor: Units = match floor_of[k] {
+            Some(f) => {
+                let mut set = Units::default();
+                for (p, &j) in floors[f as usize].iter().enumerate() {
+                    if j != NONE && j >= start {
+                        set.insert(p as u16);
+                    }
+                }
+                set
+            }
+            None => Units::default(),
+        };
+        let needs = deps
             .iter()
-            .flat_map(|p| p.keys().copied())
-            .collect();
-        let needs = deps.values().any(|d| d.values().any(|&j| j >= start));
+            .any(|(&u, d)| d.values().any(|&j| j >= start) || !floor.without(u).is_empty());
         if !needs {
             classes.push(Class::Unneeded);
             continue;
         }
-        let full = deps.iter().any(|(u, d)| {
-            let from: BTreeSet<u16> = d
+        let missing = since.minus(&floor);
+        let full = deps.iter().any(|(&u, d)| {
+            missing
+                .without(u)
                 .iter()
-                .filter(|&(_, &j)| j >= start)
-                .map(|(&p, _)| p)
-                .collect();
-            since.iter().all(|p| p == u || from.contains(p))
+                .all(|p| d.get(&p).is_some_and(|&j| j >= start))
         });
         classes.push(if full { Class::Full } else { Class::Sparse });
         start = k as u32;
+        since = Units::default();
     }
-    let unread = unread(&feet);
+    drop(stage);
+    let unread = crate::startup::timed(Stage::Unread, || unread(&feet));
     Analysis {
         ops,
         deps: deps_all,
+        floor_of,
+        floors,
         classes,
         unknown,
         unseen,
@@ -1143,6 +1435,16 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
         // No wait for a run the unit arrives at later; counts: arrivals one, waits what they stand for.
         let mut accounted = 0u32;
         let mut drop = BTreeSet::new();
+        // Each mark's next arrival's run, found once from the end (a search forward from every
+        // wait grew with the square of a unit's marks).
+        let mut next_arrival: Vec<Option<usize>> = vec![None; marks.len()];
+        let mut seen = None;
+        for (m, mark) in marks.iter().enumerate().rev() {
+            next_arrival[m] = seen;
+            if matches!(mark, Mark::Arrival { .. }) {
+                seen = Some(mark.run());
+            }
+        }
         for (m, mark) in marks.iter().enumerate() {
             let at = mark.at();
             let h = mark.run();
@@ -1159,11 +1461,7 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
                 }
                 accounted = h as u32 + 1;
             } else {
-                if let Some(later) = marks[m + 1..]
-                    .iter()
-                    .find(|x| matches!(x, Mark::Arrival { .. }))
-                    .map(Mark::run)
-                {
+                if let Some(later) = next_arrival[m] {
                     if h >= later {
                         return Err(format!(
                             "unit {u}: waits for run {h} before arriving at run {later}"
@@ -1204,6 +1502,20 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
     }
     // Every check held: rewrite.
     let remap = |map: &Vec<usize>, r: &std::ops::Range<usize>| map[r.start]..map[r.end];
+    // Each run's label and list name, joined once ("a + b + c"): joined an op at a time, each
+    // step's string was interned and kept, growing with the square of a run's length.
+    let mut joined: Vec<(Vec<&'static str>, Vec<&'static str>)> = vec![Default::default(); runs];
+    for (k, o) in c.ops.iter().enumerate() {
+        joined[run[k]].0.push(o.label);
+        joined[run[k]].1.push(o.what);
+    }
+    let names: Vec<(&'static str, &'static str)> = joined
+        .into_iter()
+        .map(|(labels, whats)| match labels.len() {
+            1 => (labels[0], whats[0]),
+            _ => (intern(labels.join(" + ")), intern(whats.join(" + "))),
+        })
+        .collect();
     let mut merged: Vec<crate::trace::OpRecord> = Vec::with_capacity(runs);
     for (k, o) in c.ops.iter().enumerate() {
         let mut o = o.clone();
@@ -1220,8 +1532,7 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
         }
         if k > 0 && run[k] == run[k - 1] {
             let m = merged.last_mut().expect("a run's first op");
-            m.label = intern(format!("{} + {}", m.label, o.label));
-            m.what = intern(format!("{} + {}", m.what, o.what));
+            (m.label, m.what) = names[run[k]];
             for (r, s) in m.entries.iter_mut().zip(&o.entries) {
                 if r.start >= r.end {
                     *r = s.clone();
@@ -1265,9 +1576,367 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
     Ok(out)
 }
 
+/// Today's analysis as it stood before trace-build.md (b) (2026-12-08), kept for the tests to hold
+/// [`analyse`] to field by field: every dependency, class, unseen tensor and unread flag.
+#[cfg(test)]
+pub(crate) mod reference {
+    use super::{accesses, Access, Capture, Class, Space};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    use tt_isa::dm::{op, record};
+
+    /// What the reference found: [`super::Analysis`]'s fields, every op's dependencies whole.
+    #[derive(Debug)]
+    pub(crate) struct Reference {
+        pub(crate) ops: Vec<(&'static str, &'static str, Vec<u16>)>,
+        pub(crate) deps: Vec<BTreeMap<u16, BTreeMap<u16, u32>>>,
+        pub(crate) classes: Vec<Class>,
+        pub(crate) unknown: u64,
+        pub(crate) unseen: Vec<(usize, crate::graph::TensorId)>,
+        pub(crate) unread: Vec<BTreeMap<u16, bool>>,
+    }
+
+    /// A segment of an address space: the last writer and each unit's latest reader since.
+    #[derive(Clone, Debug, Default)]
+    struct Seg {
+        end: u64,
+        writer: Option<(u16, u32)>,
+        readers: Vec<(u16, u32)>,
+    }
+
+    /// Per space, segments by start; only the ranges some op writes are tracked (a range nothing
+    /// writes orders nothing).
+    #[derive(Default)]
+    struct Memory {
+        spaces: HashMap<Space, BTreeMap<u64, Seg>>,
+    }
+
+    impl Memory {
+        /// Split so that a segment starts at `at`, if one covers it.
+        fn split(map: &mut BTreeMap<u64, Seg>, at: u64) {
+            let Some((&start, seg)) = map.range(..at).next_back() else {
+                return;
+            };
+            if seg.end > at {
+                let right = seg.clone();
+                map.get_mut(&start).unwrap().end = at;
+                map.insert(at, right);
+            }
+        }
+
+        /// Op `k` on unit `u` touches `lo..hi`: the other units' earlier ops it must follow go to
+        /// `deps`; with `apply`, the access is recorded instead (after every unit of the op has found
+        /// its dependencies: an op's units run together, and none follows another's share of it).
+        fn touch(
+            &mut self,
+            space: Space,
+            range: std::ops::Range<u64>,
+            write: bool,
+            (u, k): (u16, u32),
+            deps: &mut BTreeMap<u16, u32>,
+            apply: bool,
+        ) {
+            let (lo, hi) = (range.start, range.end);
+            let Some(map) = self.spaces.get_mut(&space) else {
+                return;
+            };
+            Self::split(map, lo);
+            Self::split(map, hi);
+            let mut need = |p: u16, j: u32| {
+                if p != u {
+                    let e = deps.entry(p).or_insert(j);
+                    *e = (*e).max(j);
+                }
+            };
+            for (_, seg) in map.range_mut(lo..hi) {
+                if !apply {
+                    if let Some((p, j)) = seg.writer {
+                        need(p, j);
+                    }
+                    if write {
+                        for &(p, j) in &seg.readers {
+                            need(p, j);
+                        }
+                    }
+                    continue;
+                }
+                if write {
+                    seg.writer = Some((u, k));
+                    seg.readers.clear();
+                } else {
+                    match seg.readers.iter_mut().find(|r| r.0 == u) {
+                        Some(r) => r.1 = k,
+                        None => seg.readers.push((u, k)),
+                    }
+                }
+            }
+        }
+    }
+
+    /// The footprint of the stream range `range` of a captured unit `uc`, its pair calls' sections
+    /// expanded as the mover expands them.
+    fn range_accesses(
+        uc: &crate::trace::UnitCapture,
+        range: std::ops::Range<usize>,
+        coords: &[(u8, u8)],
+        out: &mut Vec<Access>,
+    ) {
+        let stream = &uc.stream[range.clone()];
+        let mut i = 0;
+        while i < stream.len() {
+            if stream[i][0] == op::PAIR_CALL {
+                match uc.pair_calls.iter().position(|&at| at == range.start + i) {
+                    Some(p) => {
+                        for section in uc.pending_sections.iter().skip(2 * p).take(2) {
+                            accesses(section, coords, out);
+                        }
+                    }
+                    None => out.push(Access::Unknown),
+                }
+                i += 1;
+                continue;
+            }
+            let n = record::len(stream[i][0]).max(1);
+            accesses(&stream[i..(i + n).min(stream.len())], coords, out);
+            i += n;
+        }
+    }
+
+    /// Whether any of `accs` moves GDDR within one of `gddr`'s `(channel, base, bytes)` extents.
+    fn reaches(accs: &[Access], gddr: &[(u8, u64, u64)]) -> bool {
+        accs.iter().any(|a| match *a {
+            Access::Range {
+                space: Space::Gddr(ch),
+                lo,
+                hi,
+                ..
+            } => gddr
+                .iter()
+                .any(|&(c, base, bytes)| c == ch && lo < base + bytes && base < hi),
+            _ => false,
+        })
+    }
+
+    /// The tensors op `rec` declares that none of its moves `per` reaches, less those in `skip`
+    /// (moved into L1 by a residency plan) and those declared with no extents.
+    fn unseen_tensors(
+        rec: &crate::trace::OpRecord,
+        per: &BTreeMap<u16, Vec<Access>>,
+        skip: &BTreeSet<crate::graph::TensorId>,
+    ) -> Vec<crate::graph::TensorId> {
+        let moves: Vec<Access> = per.values().flatten().copied().collect();
+        let mut out: Vec<crate::graph::TensorId> = Vec::new();
+        for d in rec.desc.reads.iter().chain(&rec.desc.writes) {
+            if d.gddr.is_empty() || skip.contains(&d.id) || out.contains(&d.id) {
+                continue;
+            }
+            if !reaches(&moves, &d.gddr) {
+                out.push(d.id);
+            }
+        }
+        out
+    }
+
+    /// The dependencies and barrier classes of capture `c`, whose units are at `coords`. `in_l1`
+    /// names the tensors a planned capture's residency plan moved into L1, whose declarations are not
+    /// checked against the moves (the moves now name L1).
+    pub(crate) fn analyse(
+        c: &Capture,
+        coords: &[(u8, u8)],
+        in_l1: &BTreeSet<crate::graph::TensorId>,
+    ) -> Reference {
+        let check_declared = !super::IGNORE_DECLARED.load(std::sync::atomic::Ordering::Relaxed);
+        let mut unseen = Vec::new();
+        // Each (op, unit)'s footprint.
+        let mut feet: Vec<BTreeMap<u16, Vec<Access>>> = Vec::with_capacity(c.ops.len());
+        let mut ops = Vec::with_capacity(c.ops.len());
+        let mut unknown = 0u64;
+        for rec in &c.ops {
+            let mut per: BTreeMap<u16, Vec<Access>> = BTreeMap::new();
+            let mut units = Vec::new();
+            for (u, (uc, range)) in c.units.iter().zip(&rec.entries).enumerate() {
+                if range.is_empty() {
+                    continue;
+                }
+                units.push(u as u16);
+                range_accesses(uc, range.clone(), coords, per.entry(u as u16).or_default());
+            }
+            for (u, r) in &rec.ahead {
+                if !rec.entries[*u].contains(&r.start) {
+                    let out = per.entry(*u as u16).or_default();
+                    accesses(&c.units[*u].stream[r.clone()], coords, out);
+                }
+            }
+            unknown += per
+                .values()
+                .flatten()
+                .filter(|a| !matches!(a, Access::Range { .. }))
+                .count() as u64;
+            // A tensor it declares that none of its moves reaches: something the streams do not show
+            // moves it, so the op orders against every unit, both ways.
+            if check_declared && !per.is_empty() {
+                let missed = unseen_tensors(rec, &per, in_l1);
+                if !missed.is_empty() {
+                    for accs in per.values_mut() {
+                        accs.push(Access::Unknown);
+                    }
+                    let k = ops.len();
+                    unseen.extend(missed.into_iter().map(|t| (k, t)));
+                }
+            }
+            feet.push(per);
+            ops.push((rec.label, rec.what, units));
+        }
+        // What is written anywhere: only those ranges are tracked.
+        let mut memory = Memory::default();
+        for per in &feet {
+            for a in per.values().flatten() {
+                if let Access::Range {
+                    space,
+                    lo,
+                    hi,
+                    write: true,
+                } = *a
+                {
+                    let map = memory.spaces.entry(space).or_default();
+                    Memory::split(map, lo);
+                    Memory::split(map, hi);
+                    // Fill the gaps in `lo..hi` with fresh segments.
+                    let mut at = lo;
+                    let starts: Vec<(u64, u64)> =
+                        map.range(lo..hi).map(|(&s, g)| (s, g.end)).collect();
+                    for (s, e) in starts {
+                        if s > at {
+                            map.insert(
+                                at,
+                                Seg {
+                                    end: s,
+                                    ..Seg::default()
+                                },
+                            );
+                        }
+                        at = at.max(e);
+                    }
+                    if at < hi {
+                        map.insert(
+                            at,
+                            Seg {
+                                end: hi,
+                                ..Seg::default()
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        // The latest op each unit ran so far: what "everything" means for an unplaced move.
+        let mut latest: BTreeMap<u16, u32> = BTreeMap::new();
+        // The ops since an unplaced move, which every later access must follow.
+        let mut deps_all: Vec<BTreeMap<u16, BTreeMap<u16, u32>>> = Vec::with_capacity(feet.len());
+        let mut last_unknown: Option<BTreeMap<u16, u32>> = None;
+        for (k, per) in feet.iter().enumerate() {
+            let k32 = k as u32;
+            let mut op_deps: BTreeMap<u16, BTreeMap<u16, u32>> = BTreeMap::new();
+            for (&u, accs) in per {
+                let mut d: BTreeMap<u16, u32> = BTreeMap::new();
+                let add = |d: &mut BTreeMap<u16, u32>, from: &BTreeMap<u16, u32>| {
+                    for (&p, &j) in from {
+                        if p != u {
+                            let e = d.entry(p).or_insert(j);
+                            *e = (*e).max(j);
+                        }
+                    }
+                };
+                if let Some(all) = &last_unknown {
+                    add(&mut d, all);
+                }
+                for a in accs {
+                    match *a {
+                        Access::Range {
+                            space,
+                            lo,
+                            hi,
+                            write,
+                        } => {
+                            memory.touch(space, lo..hi, write, (u, k32), &mut d, false);
+                        }
+                        Access::Unknown => {
+                            add(&mut d, &latest.clone());
+                        }
+                    }
+                }
+                op_deps.insert(u, d);
+            }
+            for (&u, accs) in per {
+                let mut none = BTreeMap::new();
+                for a in accs {
+                    if let Access::Range {
+                        space,
+                        lo,
+                        hi,
+                        write,
+                    } = *a
+                    {
+                        memory.touch(space, lo..hi, write, (u, k32), &mut none, true);
+                    }
+                }
+                if accs.iter().any(|a| matches!(a, Access::Unknown)) {
+                    let mut all = latest.clone();
+                    all.insert(u, k32);
+                    last_unknown = Some(all);
+                }
+            }
+            for &u in per.keys() {
+                latest.insert(u, k32);
+            }
+            deps_all.push(op_deps);
+        }
+        // Keep barriers greedily: op `k` joins the run since the last kept barrier unless one of its
+        // units depends on another unit's op in that run.
+        let mut classes = Vec::with_capacity(feet.len().saturating_sub(1));
+        let mut start = 0u32;
+        for (k, deps) in deps_all.iter().enumerate().skip(1) {
+            let since: BTreeSet<u16> = feet[start as usize..k]
+                .iter()
+                .flat_map(|p| p.keys().copied())
+                .collect();
+            let needs = deps.values().any(|d| d.values().any(|&j| j >= start));
+            if !needs {
+                classes.push(Class::Unneeded);
+                continue;
+            }
+            let full = deps.iter().any(|(u, d)| {
+                let from: BTreeSet<u16> = d
+                    .iter()
+                    .filter(|&(_, &j)| j >= start)
+                    .map(|(&p, _)| p)
+                    .collect();
+                since.iter().all(|p| p == u || from.contains(p))
+            });
+            classes.push(if full { Class::Full } else { Class::Sparse });
+            start = k as u32;
+        }
+        let unread = super::unread(&feet);
+        Reference {
+            ops,
+            deps: deps_all,
+            classes,
+            unknown,
+            unseen,
+            unread,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The probes are process-wide and these tests run at once: each test holds this while it
+    /// runs, so one that turns a probe on is never seen by another's analysis.
+    fn probes() -> std::sync::MutexGuard<'static, ()> {
+        static PROBES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        PROBES.lock().unwrap_or_else(|e| e.into_inner())
+    }
     use crate::trace::{OpRecord, UnitCapture};
 
     /// The units' coordinates: unit `u` at `(u + 1, 2)`.
@@ -1352,6 +2021,7 @@ mod tests {
             planned: false,
             plan_pass: false,
             plan_key: None,
+            discard_if_planned: false,
             index: Default::default(),
             reuse: false,
             pooled: Vec::new(),
@@ -1378,6 +2048,7 @@ mod tests {
     /// last op has no next op.
     #[test]
     fn an_ops_writes_are_unread_only_where_the_next_op_touches_none_of_them() {
+        let _probes = probes();
         let unknown = [0xEE, 0, 0, 0, 0, 0, 0, 0];
         let c = capture(
             4,
@@ -1426,6 +2097,7 @@ mod tests {
 
     #[test]
     fn a_list_may_read_ahead_before_an_arrival_only_where_no_peer_touches_its_l1() {
+        let _probes = probes();
         let ring: u32 = 0x10_0000;
         let c = capture(
             3,
@@ -1491,6 +2163,7 @@ mod tests {
     /// `1795981347`).
     #[test]
     fn a_mesh_exchange_keeps_the_barriers_on_both_sides() {
+        let _probes = probes();
         use Class::*;
         let x = 0x40_0000;
         let (bell, arrived) = (
@@ -1563,6 +2236,7 @@ mod tests {
     /// outside agent's; an address outside the table (a channel's word in an op's L1) is none.
     #[test]
     fn every_credit_word_is_owned() {
+        let _probes = probes();
         use crate::tile_op::reuse::{FREED, FREED_B, READY, READY_B};
         use tt_isa::dm::credit_word;
         for i in [READY, FREED[0], FREED[1], READY_B, FREED_B[0], FREED_B[1]] {
@@ -1618,6 +2292,7 @@ mod tests {
     /// residency plan moved into L1 is not checked.
     #[test]
     fn a_declared_tensor_no_move_reaches_orders_against_everything() {
+        let _probes = probes();
         use Class::*;
         let x = 0x40_0000u32;
         let t = |serial: u64, at: u32| {
@@ -1666,6 +2341,7 @@ mod tests {
 
     #[test]
     fn a_dependency_of_each_kind_keeps_its_barrier() {
+        let _probes = probes();
         use Class::*;
         let x = 0x40_0000;
         // Read after write, on another unit, and on the same.
@@ -1808,6 +2484,7 @@ mod tests {
 
     #[test]
     fn an_op_s_units_find_their_dependencies_before_any_records_its_own() {
+        let _probes = probes();
         use Class::*;
         let x = 0x40_0000;
         // Unit 2 writes in op 0; in op 1 unit 1 writes the same bytes and unit 0 reads them: unit
@@ -1823,7 +2500,7 @@ mod tests {
             &coords(3),
             &BTreeSet::new(),
         );
-        assert_eq!(a.deps[1][&0], BTreeMap::from([(2, 0)]));
+        assert_eq!(a.deps_of(1)[&0], BTreeMap::from([(2, 0)]));
         assert_eq!(a.classes, [Full]);
         // Some of the units since: sparse.
         assert_eq!(
@@ -1853,6 +2530,7 @@ mod tests {
 
     #[test]
     fn an_indexed_record_s_extent_is_every_row_s() {
+        let _probes = probes();
         // A table of 1,000 rows over 3 channels, 5 tile columns; a select and a scatter of
         // columns 1..4: the extents from each tile row's first and last rows equal every row's.
         let table = record::TensorRef {
@@ -1918,6 +2596,7 @@ mod tests {
 
     #[test]
     fn pruning_merges_a_run_and_renumbers_its_barriers() {
+        let _probes = probes();
         let x = 0x40_0000;
         // Op 0 on units 0 and 1, op 1 on unit 1 alone (its own tiles), op 2 on unit 0 reading
         // what unit 1 wrote in op 1, op 3 on unit 2 alone.
@@ -1966,6 +2645,7 @@ mod tests {
 
     #[test]
     fn a_wait_for_a_run_its_unit_arrives_at_later_is_refused() {
+        let _probes = probes();
         // A stream whose arrival at op 0 is missing, and whose wait for op 1 sits before op 1's
         // own arrival: the checks refuse it, and nothing changes.
         let mut c = capture(
@@ -1989,5 +2669,234 @@ mod tests {
         let before = c.units[1].stream.clone();
         assert!(prune(&mut c, &[false, true]).is_err());
         assert_eq!(c.units[1].stream, before);
+    }
+
+    /// A random capture on `n` units for the reference comparison: each op on a random set of
+    /// units, each running GDDR reads and writes on four channels, reads, writes and credits of
+    /// its peers' L1, local entries, now and then a move that cannot be placed or a `PAIR_CALL`
+    /// (its two sections GDDR moves, the calls out of stream order on some units), and some ops
+    /// declaring a tensor their moves may or may not reach.
+    fn random_capture(seed: u64, n: usize, ops: usize) -> Capture {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut next = move |m: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % m.max(1)
+        };
+        let gddr = |op: u32, ch: u64, at: u64, len: u64| {
+            [
+                op,
+                ch as u32,
+                0,
+                (64 * at) as u32,
+                0x1000,
+                (64 * len) as u32,
+                0,
+                0,
+            ]
+        };
+        let mut plan: Vec<Vec<Option<Vec<[u32; 8]>>>> = Vec::new();
+        for _ in 0..ops {
+            let mut per = Vec::new();
+            let mut any = false;
+            for u in 0..n {
+                let runs = next(3) != 0 || (!any && u + 1 == n);
+                if !runs {
+                    per.push(None);
+                    continue;
+                }
+                any = true;
+                let mut e = Vec::new();
+                for _ in 0..next(6) {
+                    let peer = next(n as u64) as u8;
+                    e.push(match next(20) {
+                        0..=4 => gddr(op::READ, next(4), next(48), 1 + next(4)),
+                        5..=8 => gddr(op::WRITE, next(4), next(48), 1 + next(4)),
+                        9..=10 => l1(op::READ_L1, peer, 0x2_0000 + 64 * next(16) as u32),
+                        11..=12 => l1(op::WRITE_L1, peer, 0x2_0000 + 64 * next(16) as u32),
+                        13 => [op::CREDIT, u32::from(peer) + 1, 2, 0x1_0000, 1, 0, 0, 0],
+                        14 => [0xEE, 0, 0, 0, 0, 0, 0, 0],
+                        15..=16 => [op::PAIR_CALL, 0, 0, 0, 0, 0, 0, 0],
+                        _ => local(),
+                    });
+                }
+                per.push(Some(e));
+            }
+            plan.push(per);
+        }
+        let mut c = capture(n, &plan);
+        for (u, uc) in c.units.iter_mut().enumerate() {
+            let mut calls: Vec<usize> = (0..uc.stream.len())
+                .filter(|&i| uc.stream[i][0] == op::PAIR_CALL)
+                .collect();
+            if u % 2 == 1 {
+                calls.reverse();
+            }
+            uc.pending_sections = (0..2 * calls.len())
+                .map(|_| {
+                    (0..1 + next(3))
+                        .map(|_| {
+                            let kind = if next(2) == 0 { op::READ } else { op::WRITE };
+                            gddr(kind, next(4), next(48), 1 + next(4))
+                        })
+                        .collect()
+                })
+                .collect();
+            uc.pair_calls = calls;
+        }
+        for (k, rec) in c.ops.iter_mut().enumerate() {
+            if next(4) == 0 {
+                let id =
+                    crate::graph::TensorId::of(&crate::tensor::Placement::with_serial(k as u64));
+                let declared = crate::graph::Declared {
+                    id,
+                    gddr: vec![(next(4) as u8, 64 * next(48), 64 * (1 + next(4)))],
+                };
+                let mut desc = crate::graph::OpDesc::test();
+                desc.reads.push(declared);
+                rec.desc = std::sync::Arc::new(desc);
+            }
+        }
+        c
+    }
+
+    /// [`analyse`] against [`reference::analyse`], today's analysis before trace-build.md (b), on
+    /// `c`: every field the same, each op's dependencies whole.
+    fn same_as_reference(c: &Capture, n: usize, what: &str) {
+        let at = coords(n);
+        let a = analyse(c, &at, &BTreeSet::new());
+        let r = reference::analyse(c, &at, &BTreeSet::new());
+        assert_eq!(a.ops, r.ops, "{what}: ops");
+        for (k, deps) in r.deps.iter().enumerate() {
+            assert_eq!(&a.deps_of(k), deps, "{what}: op {k}'s dependencies");
+        }
+        assert_eq!(a.classes, r.classes, "{what}: classes");
+        assert_eq!(a.unknown, r.unknown, "{what}: unknown moves");
+        assert_eq!(a.unseen, r.unseen, "{what}: unseen tensors");
+        assert_eq!(a.unread, r.unread, "{what}: unread writes");
+    }
+
+    /// The analysis made cheaper (trace-build.md (b)) is today's, field by field, over random
+    /// captures of every size and the sweep's shapes. Watched failing (2026-12-08) by each of: an
+    /// unplaced move's floor naming the wrong unit, a class that ignores the floor, and an extent
+    /// search that counts a move starting at an extent's end as reaching it.
+    #[test]
+    fn the_analysis_is_the_reference_field_by_field() {
+        let _probes = probes();
+        for seed in 0..400u64 {
+            let n = 2 + (seed % 9) as usize;
+            let ops = 1 + (seed * 7 % 60) as usize;
+            same_as_reference(&random_capture(seed, n, ops), n, &format!("seed {seed}"));
+        }
+        // The sweep's chain, a barrier needed every third op, an unplaced move early.
+        let units = 24;
+        let ops: Vec<Vec<Option<Vec<[u32; 8]>>>> = (0..90)
+            .map(|k| {
+                (0..units)
+                    .map(|u| {
+                        let from = if k % 3 == 2 { (u + 1) % units } else { u };
+                        let act =
+                            |k: usize, u: usize| 0x1000_0000 + (((k % 2) * units + u) * 64) as u32;
+                        let mut e = vec![
+                            read(((k * units + u) * 64) as u32),
+                            read(act(k, from)),
+                            write(act(k + 1, u)),
+                        ];
+                        if k == 2 && u == 5 {
+                            e.push([0xEE, 0, 0, 0, 0, 0, 0, 0]);
+                        }
+                        Some(e)
+                    })
+                    .collect()
+            })
+            .collect();
+        same_as_reference(&capture(units, &ops), units, "the sweep's chain");
+    }
+
+    /// How barrier analysis and pruning grow with a capture's ops, by stage (startup-cache
+    /// Phase 4, `docs/plans/trace-build.md`): host-only, so the growth of each loop is read without
+    /// a card. A chain of ops on 120 units, each unit reading a weight of its own and the
+    /// activation its own unit wrote, and every eighth op the next unit's (a barrier kept), or
+    /// never (one run pruned whole); each also with one move that cannot be placed early on. `TT_SWEEP_OPS=500,1000,2000` sets the
+    /// lengths. Run in release:
+    /// `cargo test -p tt-kernels --release --lib barrier_analysis_by_capture_length -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a timing sweep, not a gate"]
+    fn barrier_analysis_by_capture_length() {
+        use crate::startup::Stage;
+        const UNITS: usize = 120;
+        let lengths: Vec<usize> = std::env::var("TT_SWEEP_OPS")
+            .ok()
+            .map(|v| v.split(',').map(|n| n.trim().parse().unwrap()).collect())
+            .unwrap_or_else(|| vec![500, 1000, 2000, 4000]);
+        let stages = [
+            Stage::Footprints,
+            Stage::Segments,
+            Stage::Dependencies,
+            Stage::Classes,
+            Stage::Unread,
+        ];
+        let thread = std::thread::current().name().unwrap_or("").to_string();
+        let stage_time = |stage| {
+            crate::startup::report()
+                .get(&thread, stage)
+                .map_or(0.0, |t| t.inclusive.as_secs_f64())
+        };
+        println!(
+            "| every | unknown | ops | footprints s | segments s | dependencies s | classes s | unread s | prune s | kept |"
+        );
+        println!("|--:|---|--:|--:|--:|--:|--:|--:|--:|--:|");
+        // A barrier the data needs every `every` ops (0: none, one run pruned whole).
+        for (every, unknown) in [(8, false), (8, true), (0, false), (0, true)] {
+            for &n in &lengths {
+                let act = |k: usize, u: usize| 0x1000_0000 + (((k % 2) * UNITS + u) * 64) as u32;
+                let ops: Vec<Vec<Option<Vec<[u32; 8]>>>> = (0..n)
+                    .map(|k| {
+                        (0..UNITS)
+                            .map(|u| {
+                                let from = if every > 0 && k % every == every - 1 {
+                                    (u + 1) % UNITS
+                                } else {
+                                    u
+                                };
+                                // Over eight channels, as a session's tensors are.
+                                let on = |mut e: [u32; 8], ch: usize| {
+                                    e[1] = (ch % 8) as u32;
+                                    e
+                                };
+                                let mut e = vec![
+                                    on(read(((k * UNITS + u) * 64) as u32), u),
+                                    on(read(act(k, from)), from),
+                                    on(write(act(k + 1, u)), u),
+                                ];
+                                if unknown && k == 2 && u == 0 {
+                                    e.push([0xEE, 0, 0, 0, 0, 0, 0, 0]);
+                                }
+                                Some(e)
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let mut c = capture(UNITS, &ops);
+                let before: Vec<f64> = stages.iter().map(|&s| stage_time(s)).collect();
+                let a = analyse(&c, &coords(UNITS), &BTreeSet::new());
+                let after: Vec<f64> = stages.iter().map(|&s| stage_time(s)).collect();
+                let at = std::time::Instant::now();
+                let keep = keep_from(&a);
+                let kept = keep.iter().filter(|&&k| k).count();
+                prune(&mut c, &keep).unwrap();
+                let pruned = at.elapsed().as_secs_f64();
+                let t: Vec<String> = after
+                    .iter()
+                    .zip(&before)
+                    .map(|(a, b)| format!("{:.3}", a - b))
+                    .collect();
+                println!(
+                    "| {every} | {unknown} | {n} | {} | {pruned:.3} | {kept} |",
+                    t.join(" | ")
+                );
+            }
+        }
     }
 }

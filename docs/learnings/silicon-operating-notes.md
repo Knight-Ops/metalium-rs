@@ -2104,3 +2104,24 @@ Z0 (d) of `docs/proposals/zero-copy.md`, gate `step297_eth_push` (runs `17959719
   This is the shape of routing near-ties flipping (top 8 of 256 experts, 320 choices a token), not of a wrong layer. With BFP8 weights the two contracts' products apparently agree, so the same ties flip either way.
 - **Exact F32 products cannot be measured at this scale.** `TT_EXACT_MATMUL=1` timed out at 3000 s even with 6 layers on every tile (`1796438824`, `1796441854`), so the exact products' share is unmeasured.
 - **What it means for gates.** A model with many routed choices needs its PCC floor derived from its own reference-arithmetic run (ADR 0006), not carried over from another model: Inkling reaches 0.9994.
+
+## A packed weight uploaded by the card's DMA, and where a build's time goes (2026-12-07, card 0)
+
+- **Packed tiles move host to GDDR as an F32 upload's do, with plain writes.** `tensor::host_packed_upload_jobs`
+  is a `Step::Transfer`: B brings a batch of packed slots in from pinned host memory (`HOST_READ`, the slot stride in
+  L1 as in the host buffer), and NC writes each tile's exponents and datums to its slot with the `WRITE` entry
+  `bfp::compress` scatters with. It writes BFP8/4/2 slots (1,152/640/384 bytes) interleaved or by column, which
+  `WRITE_RUN` cannot (FP32 and BF16 slots, interleaved only). Gate `step306_packed_upload` (ttsim, then card 0, run
+  `1796662170`): every slot's bytes equal the card's own conversion's, over the DMA and through the BAR.
+- **The host packer is the card's, bit for bit** (`tt_layout::bfp`): the semantics `step92` measured (BF16
+  truncation, the group's largest raw exponent, BFP8 magnitudes rounded half away from zero and clamped, sub-byte
+  formats truncated) in integer shifts.
+- **A trace build's time was mostly measurement, not capture.** Qwen4's first four layers (run `1796661048`): of a
+  121.7 s build, 64.6 s timed the 8- and 16-row chunks' one-row-tile products (`measure_thin`, 18 questions), each
+  candidate captured, analysed, stored and replayed: 1,020 trace stores for 9 real captures. Kept across processes
+  (`tt_kernels::cache`), the warm build is 55.7 s (`1796661617`).
+- **Experts dealt on the host.** `place_experts` of a host-only matrix now defers the deal to its upload
+  (`Engine::store_experts`): each card is sent only its half, packed, never the whole F32 matrix to both. Qwen4's four
+  layers on two cards stay bit for bit the one-card oracle (`1796663938`); the whole model loads in 108.7 s against
+  ~400 s with the same agreement (`1796665719`). Its build is now mostly the six captures' barrier analysis (121 s) and
+  store (75 s) on the server thread.

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use super::Qwen4Config;
-use crate::fp8::dequantize_blocks;
+use crate::fp8::{dequantize_blocks, dequantize_blocks_transposed};
 use crate::load::LoadError;
 use crate::moe::ExpertWeights;
 use crate::quant::{bfp_round_trip, Format};
@@ -243,21 +243,75 @@ impl ExpertBank {
         use rayon::prelude::*;
         let (h, ff) = (self.hidden, self.ff);
         let e = self.experts[layer].len();
+        let span = burn_tt::startup::span(burn_tt::startup::Stage::Decode);
+        span.bytes((3 * h * e * ff * 4) as u64);
+        // Each projection dequantised and transposed straight into its place (`fp8`), in
+        // parallel over disjoint rows of the result: the values `dequantise` gives, bit for bit.
+        let values = |p: &Packed| &self.maps[p.file][p.offset..][..p.rows * p.cols];
+        let side_by_side = |which: usize| {
+            // `gate` / `up`: `[hidden, experts ff]`, expert `x`'s `[ff, hidden]` transposed at
+            // columns `x ff..`; a task a block of rows.
+            let width = e * ff;
+            let mut out = vec![0f32; h * width];
+            out.par_chunks_mut(BLOCK[1] * width)
+                .enumerate()
+                .for_each(|(k, rows)| {
+                    let cs = k * BLOCK[1]..((k + 1) * BLOCK[1]).min(h);
+                    for (x, ex) in self.experts[layer].iter().enumerate() {
+                        let p = &ex[which];
+                        dequantize_blocks_transposed(
+                            values(p),
+                            [p.rows, p.cols],
+                            &p.scales,
+                            BLOCK,
+                            cs.clone(),
+                            rows,
+                            width,
+                            x * ff,
+                        );
+                    }
+                });
+            out
+        };
+        let gate = side_by_side(0);
+        let up = side_by_side(1);
+        // `down`: `[experts ff, hidden]`, expert `x`'s `[hidden, ff]` transposed at rows `x ff..`.
+        let mut down = vec![0f32; e * ff * h];
+        down.par_chunks_mut(ff * h)
+            .zip(self.experts[layer].par_iter())
+            .for_each(|(rows, [_, _, d])| {
+                dequantize_blocks_transposed(
+                    values(d),
+                    [d.rows, d.cols],
+                    &d.scales,
+                    BLOCK,
+                    0..ff,
+                    rows,
+                    h,
+                    0,
+                );
+            });
+        [gate, up, down]
+    }
+
+    /// [`ExpertBank::dense`] as it was assembled before the fused transpose: each expert
+    /// dequantised and transposed on its own, then copied into place. The oracle of the fused one.
+    #[cfg(test)]
+    fn dense_by_expert(&self, layer: usize) -> [Vec<f32>; 3] {
+        let (h, ff) = (self.hidden, self.ff);
+        let e = self.experts[layer].len();
         let experts: Vec<[Vec<f32>; 3]> = self.experts[layer]
-            .par_iter()
+            .iter()
             .map(|[g, u, d]| [self.dequantise(g), self.dequantise(u), self.dequantise(d)])
             .collect();
         let mut gate = vec![0f32; h * e * ff];
         let mut up = vec![0f32; h * e * ff];
-        gate.par_chunks_mut(e * ff)
-            .zip(up.par_chunks_mut(e * ff))
-            .enumerate()
-            .for_each(|(r, (g, u))| {
-                for (x, [eg, eu, _]) in experts.iter().enumerate() {
-                    g[x * ff..][..ff].copy_from_slice(&eg[r * ff..][..ff]);
-                    u[x * ff..][..ff].copy_from_slice(&eu[r * ff..][..ff]);
-                }
-            });
+        for r in 0..h {
+            for (x, [eg, eu, _]) in experts.iter().enumerate() {
+                gate[r * e * ff + x * ff..][..ff].copy_from_slice(&eg[r * ff..][..ff]);
+                up[r * e * ff + x * ff..][..ff].copy_from_slice(&eu[r * ff..][..ff]);
+            }
+        }
         let mut down = Vec::with_capacity(e * ff * h);
         for [_, _, d] in &experts {
             down.extend_from_slice(d);
@@ -268,5 +322,94 @@ impl ExpertBank {
     /// Layers held.
     pub fn layers(&self) -> usize {
         self.experts.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A checkpoint of `layers` layers' FP8 experts (every byte value, scales with low bits set)
+    /// written to a temporary file, and a bank over it.
+    fn bank(hidden: usize, ff: usize, experts: usize, layers: usize) -> (ExpertBank, PathBuf) {
+        let mut cfg = super::super::QWEN4_TOY;
+        (
+            cfg.mixer.hidden,
+            cfg.expert_ff,
+            cfg.experts,
+            cfg.mixer.layers,
+        ) = (hidden, ff, experts, layers);
+        let mut tensors: Vec<(String, safetensors::Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
+        let mut k = 0u32;
+        for l in 0..layers {
+            for x in 0..experts {
+                for (proj, rows, cols) in [
+                    ("gate_proj", ff, hidden),
+                    ("up_proj", ff, hidden),
+                    ("down_proj", hidden, ff),
+                ] {
+                    let name =
+                        format!("model.language_model.layers.{l}.mlp.experts.{x}.{proj}.weight");
+                    let values = (0..rows * cols)
+                        .map(|i| (i as u32 * 31 + k * 7 + i as u32 / 5) as u8)
+                        .collect();
+                    let grid = [rows.div_ceil(BLOCK[0]), cols.div_ceil(BLOCK[1])];
+                    let scales: Vec<u8> = (0..grid[0] * grid[1])
+                        .flat_map(|i| {
+                            f32::from_bits(0x3b80_0001 + (i as u32 + k) * 0x0001_3579).to_le_bytes()
+                        })
+                        .collect();
+                    tensors.push((
+                        name.clone(),
+                        safetensors::Dtype::F8_E4M3,
+                        vec![rows, cols],
+                        values,
+                    ));
+                    tensors.push((
+                        format!("{name}_scale_inv"),
+                        safetensors::Dtype::F32,
+                        grid.to_vec(),
+                        scales,
+                    ));
+                    k += 1;
+                }
+            }
+        }
+        let views: Vec<(String, safetensors::tensor::TensorView<'_>)> = tensors
+            .iter()
+            .map(|(n, d, s, b)| {
+                (
+                    n.clone(),
+                    safetensors::tensor::TensorView::new(*d, s.clone(), b).unwrap(),
+                )
+            })
+            .collect();
+        let path = std::env::temp_dir().join(format!(
+            "qwen4-experts-test-{}-{hidden}-{ff}.safetensors",
+            std::process::id()
+        ));
+        safetensors::serialize_to_file(views, None, &path).unwrap();
+        (
+            ExpertBank::open(std::slice::from_ref(&path), &cfg).unwrap(),
+            path,
+        )
+    }
+
+    #[test]
+    fn the_fused_dense_layer_is_the_per_expert_one_bit_for_bit() {
+        // Ragged blocks both ways (hidden 300 = 2 blocks + 44, ff 96), two layers of 4 experts.
+        let (bank, path) = bank(300, 96, 4, 2);
+        for layer in 0..2 {
+            let (fused, by_expert) = (bank.dense(layer), bank.dense_by_expert(layer));
+            for (m, (a, b)) in fused.iter().zip(&by_expert).enumerate() {
+                assert_eq!(a.len(), b.len(), "layer {layer} matrix {m}");
+                assert!(
+                    a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "layer {layer} matrix {m}"
+                );
+            }
+        }
+        drop(bank);
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -726,6 +726,7 @@ impl<B: Backend> Llama<B> {
         precision: Precision,
         device: &B::Device,
     ) -> Result<(Self, Loaded), LoadError> {
+        let _load = burn_tt::startup::span(burn_tt::startup::Stage::Load);
         let mut model = Self::new(config, device);
         let layers = config.layers;
         let dropped = move |name: &str| {

@@ -128,8 +128,9 @@ All runs are release builds on 2026-12-05, under the performance contract, trace
 | Prompts of 19-27 tokens, two cards | 1.6-1.9 s | same |
 | Agreement against HuggingFace (128 positions) | top-1 **94.53%**, top-5 **100%**. burn-flex emulating the stored values gets 96.09% / 100% | same |
 | PCC against burn-flex's emulation | mean 0.993082 (least 0.9518) | same |
-| Load / trace build, two cards | ~400 s / ~460 s | same |
+| Load / trace build, two cards | ~400 s / ~460 s; **108.7 s / 385.5 s** from 2026-12-07 (experts packed and dealt on the host, the decode parallel, measured choices kept) | same; `1796665719` |
 | Decode step, first four layers, card 0 | 13.1 ms (prompt 911 ms; load 46 s, build 123 s) | `step305_qwen4` |
+| Load / build, first four layers, card 0, 2026-12-07 | 26.3 s / 56.7 s with BFP packed on the host and measured choices kept across processes ([startup-cache.md](../plans/startup-cache.md)) | `1796662284` |
 | Eager, first four layers, reference contract, card 0 | 523 ms a token | `step305_qwen4` |
 
 A roofline estimate is about 3 GB read per card per token, so ~6.5 ms at 470 GB/s. The step is therefore bound by its

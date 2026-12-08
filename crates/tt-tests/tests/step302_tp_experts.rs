@@ -111,6 +111,13 @@ struct Layer {
 /// in `format` (`None` F32; a BFP format laid out for the products after each card's half is dealt,
 /// as a model's are).
 fn layer_in(e: &mut E<'_>, format: Option<tt_kernels::bfp::BfpFormat>) -> Layer {
+    layer_made(e, format, false)
+}
+
+/// [`layer_in`], the dealt weights made as the host stores them (`host`): each card sent only its
+/// half, packed on the host where `format` is a block format (`Engine::store_experts`), rather
+/// than the whole matrix uploaded to both, dealt and stored on the cards.
+fn layer_made(e: &mut E<'_>, format: Option<tt_kernels::bfp::BfpFormat>, host: bool) -> Layer {
     let x = e.upload(&fractions(1, HIDDEN), 1, HIDDEN).unwrap();
     let mut two = |seed, rows, cols, dim| {
         let v = experts_matrix(seed, rows, cols, dim);
@@ -124,9 +131,14 @@ fn layer_in(e: &mut E<'_>, format: Option<tt_kernels::bfp::BfpFormat>) -> Layer 
         };
         let rep = e.upload(&v, rows, cols).unwrap();
         let rep = stored(e, rep);
-        let split = e.upload(&v, rows, cols).unwrap();
-        e.place_experts(split, dim, EXPERTS).unwrap();
-        let split = stored(e, split);
+        let split = if host {
+            e.store_experts(&v, [rows, cols], dim, EXPERTS, format)
+                .unwrap()
+        } else {
+            let split = e.upload(&v, rows, cols).unwrap();
+            e.place_experts(split, dim, EXPERTS).unwrap();
+            stored(e, split)
+        };
         [rep, split]
     };
     Layer {
@@ -261,6 +273,32 @@ fn bfp8_experts_dealt_then_stored_are_the_one_card_oracles_bit_for_bit() {
             assert_eq!(bits(&got), bits(&want), "BFP8 experts {chosen:?}");
         }
         println!("MEASURE tp experts: BFP8, dealt then stored, 3 routings bit for bit the oracle");
+    });
+}
+
+/// Experts dealt on the host as they go up (`Engine::store_experts`, what a model's host-only
+/// expert matrices take: each card sent its half only, packed there for BFP8), F32 and BFP8,
+/// against the oracle's weights stored whole on each card.
+#[test]
+fn experts_dealt_on_the_host_are_the_one_card_oracles_bit_for_bit() {
+    with_engine(|e| {
+        for format in [None, Some(tt_kernels::bfp::BfpFormat::Bfp8)] {
+            let l = layer_made(e, format, true);
+            for chosen in [[0, 1], [2, 3], [1, 2]] {
+                let want = oracle(e, &l, &chosen);
+                let (got, crossed) = two_cards(e, &l, &chosen);
+                assert_eq!(bits(&got), bits(&want), "{format:?} experts {chosen:?}");
+                assert_eq!(crossed, 1, "{format:?} experts {chosen:?}: one exchange");
+            }
+        }
+        // Refused by name as `place_experts` refuses: an odd count of experts.
+        let v = vec![0f32; HIDDEN * BLOCKS * FF];
+        let bad = e
+            .store_experts(&v, [HIDDEN, BLOCKS * FF], 1, EXPERTS - 1, None)
+            .unwrap_err()
+            .to_string();
+        assert!(bad.contains("an even count"), "{bad}");
+        println!("MEASURE tp experts: dealt on the host, F32 and BFP8, bit for bit the oracle");
     });
 }
 
