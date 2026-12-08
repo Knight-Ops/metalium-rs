@@ -9597,6 +9597,28 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
+    /// One row of `dst` written in place, `dst` row `indices[0]` becoming the `[1, g S]` row that
+    /// `values`' `[g, S]` block makes with its rows side by side
+    /// ([`crate::index::scatter_row_segments_jobs`]): a decode step's keys or values as a per-head
+    /// norm or RoPE leaves them, a head a row, written into a position-major cache's row with no
+    /// repack of them first. The same bytes in the same addresses as
+    /// [`Session::scatter_rows_into_block`] of that row; no host address, so a trace replays it
+    /// with the index it finds. Shapes it does not take are refused by name, nothing queued.
+    pub fn scatter_row_segments_into(
+        &mut self,
+        dst: &DramTensor,
+        indices: &DramTensor,
+        values: tensor::BlockOperand<'_>,
+    ) -> Result<(), TensorError> {
+        self.drop_twin(dst)?;
+        let units = self.spread_for(crate::index::scatter_row_segments_work(values));
+        let jobs = crate::index::scatter_row_segments_jobs(dst, indices, values, units)?;
+        // In place, but `dst`'s row is only written (`record::SCATTER_ROWS`), never read. Whole
+        // tiles of columns at a row below `dst.rows`: none of `dst`'s padding is written.
+        let desc = crate::graph::OpDesc::new("scatter_rows", [indices, values.tensor], [dst]);
+        self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)
+    }
+
     /// A copy of `table` with `values`' row `i` at its row `indices[i]`
     /// ([`Session::scatter_rows_into`] over a tile copy, [`Session::copy`]):
     /// Burn's `scatter_nd` with `Assign` over whole rows, a cache write at a

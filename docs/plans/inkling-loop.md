@@ -536,10 +536,37 @@ at the bench's 64 positions.
 - **Lever:** K and V cast and scattered into their rows by one op a visit.
 - **Predicted:** -2.0 to -3.0 ms (2.5-3.8%), at the kill line; it lands only if it measures 3% or more.
 - **Risk:** low-medium. **Gates:** step273, the standard set.
-- [x] **Result (2026-12-08): killed, under the kill line.** Built on ttsim by a parallel agent (`step308`, bit for bit,
-  negative controls; branch `worktree-agent-aa6558d64bdc65705`, not merged): the two repacks a visit written away by one
-  segment scatter each. One card, BFP4, ABBA 77.771 / 79.736 / 79.748 / 77.767 ms (`1796762440`-`1796762984`):
+- [x] **Result (2026-12-08): killed, under the (then 3%) kill line.** Built on ttsim by a parallel agent (`step308`,
+  now `step309`, bit for bit, negative controls; branch `worktree-agent-aa6558d64bdc65705`, not merged): the two
+  repacks a visit written away by one segment scatter each. One card, BFP4, ABBA 77.771 / 79.736 / 79.748 / 77.767 ms (`1796762440`-`1796762984`):
   **-1.97 ms (-2.47%)**; two cards not run (the class is the same, ~2.3% of 85.4). failed-approaches row.
+- [x] **What was built (2026-12-08, worktree branch off `inkling-loop` at `56ba619`).** What the span is: a
+  visit's `k` and `v` leave their norms (`l2_clip`, `unit`) a head a stored row (`[kv_heads, head_dim]`), and
+  `FixedWrite::write` reshaped each, cast, to the cache's `[1, kv_heads head_dim]` row: a `BF16 bit repack` (32 jobs,
+  one an output tile, halfword copies) before each row scatter, 30.5 us an entry (P1 entries 22 and 24), K and V each.
+  The lever as built: the write names the cache's rows as a `[positions, kv_heads, head_dim]` view
+  (`tt_models::kv_cache`), so the cast keys or values go as they lie, and burn-tt writes a one-row write from values
+  stored `[g, S]` (`g` 2-32 rows, `S` whole tiles) into a cache the capture writes in place by **one segment scatter**
+  (`Session::scatter_row_segments_into`, `tt_kernels::index::scatter_row_segments_jobs`): each job reads its tile
+  columns of the values whole with the index, B copies the index into the first `g` words of its slot
+  (`COPY_WORDS`), and NC writes segment `k` by its own `SCATTER_ROWS` record (count `k + 1`, range `k`), the existing
+  record and firmware unchanged. No repack; the same bytes in the same addresses (bit for bit, no rounding involved:
+  the casts are as before). Several rows (a chunk, a batch), an eager write's copy and values already one row (a
+  projection's) take the row scatter as before. Gate `step309_kv_write_segments` (ttsim): BF16 and F32, 8x128,
+  4x64 and 3x32 heads, 64 and 40 positions (ragged), five positions carried over replays, bit for bit against the
+  host's write and against the repack path, residency-planned capture taken, two repack entries a write gone (the
+  segment scatter joined the op before it, no barrier); negative controls in the gate (the next position, heads
+  reversed) and host-only in `tt_kernels::index::tests` (all counts: only the last segment lands; no index copies:
+  `DOMAIN`). **A/B knob `TT_KV_WRITE_FUSED=0`** (the repack and row scatter; its traces are the baseline's), deleted
+  with the verdict. Re-predicted: the two repack-plus-scatter entries a visit (61 us) become two segment scatters of 4
+  jobs (hd 128: four tile columns, 16 face-row writes each), ~5-10 us each if they keep entries of their own, less if
+  they join the casts' entries: **-1.9 to -2.6 ms (2.4-3.3%)** one card, at the kill line. Second workloads: Qwen3.5's
+  keys (`k_norm` then RoPE, `[kv_heads, head_dim]`) take it; the 1.7B's keys and values (projection rows) do not,
+  unchanged.
+- [ ] **Reopened under the 1% line (2026-12-09), rebased onto C3** (branch `inkling-c6-kv-write`, off `inkling-loop`
+  at `36142c4`; the gate renamed `step309_kv_write_segments`, `step308` being another card's). The killed result above
+  stays as history; -2.47% clears the 1% line. Next: a two-card ABBA with `TT_KV_WRITE_FUSED=0` as the baseline, then
+  the knob deleted with the verdict.
 
 ### C7. Zero blocks skipped by the compute roles (two cards)
 

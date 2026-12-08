@@ -4235,6 +4235,54 @@ where
         })?;
         Ok(())
     }
+    fn scatter_row_segments_into(
+        &mut self,
+        table: BufferId,
+        indices: BufferId,
+        values: BlockArg,
+    ) -> Result<(), TtError> {
+        // A state placed by heads: each card its part's segments (whole ones), from values held
+        // whole on both cards.
+        if let Some(parts) = self.one_part(table) {
+            let what = "a segment write of a state placed by heads";
+            let [g, width] = values.dims;
+            let idx = self.rep_ids_mapped(indices, what)?;
+            let ids = self.rep_ids_mapped(values.id, what)?;
+            for (c, p) in parts.iter().enumerate() {
+                if width == 0
+                    || p.col0 % width != 0
+                    || p.cols % width != 0
+                    || p.col0 + p.cols > g * width
+                {
+                    return Err(TtError::unsupported(format!(
+                        "tensor parallelism: a part of columns {}..{} is not whole segments of {width}",
+                        p.col0,
+                        p.col0 + p.cols
+                    )));
+                }
+                if p.cols == 0 {
+                    continue;
+                }
+                let tv = self.bufs[c].operand(ids[c])?;
+                let ti = self.bufs[c].get(idx[c])?.clone();
+                let part = self.bufs[c].operand(p.id)?;
+                let block = BlockOperand {
+                    tensor: &tv,
+                    at: [values.at[0] + p.col0 / width, values.at[1]],
+                    dims: [p.cols / width, width],
+                };
+                self.mesh
+                    .card(c)
+                    .scatter_row_segments_into(&part, &ti, block)
+                    .map_err(TtError::from)?;
+            }
+            return Ok(());
+        }
+        self.each("scatter", |bf, s, m| {
+            bf.scatter_row_segments_into(s, m.id(table)?, m.id(indices)?, m.blk(values)?)
+        })?;
+        Ok(())
+    }
     fn copy_into(&mut self, src: BufferId, dst: BufferId) -> Result<(), TtError> {
         // A state placed by heads written back over one placed alike: each card its part.
         if let (Some(sp), Some(dp)) = (self.one_part(src), self.one_part(dst)) {

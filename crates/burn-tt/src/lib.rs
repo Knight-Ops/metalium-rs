@@ -72,6 +72,8 @@ pub use ops::{
     set_exact_matmul_chunk_products, set_softmax_rows, set_softmax_rows_auto, top_k_ids,
 };
 #[doc(hidden)]
+pub use ops::{kv_write_fused, set_kv_write_fused};
+#[doc(hidden)]
 pub use probe::{probe_free, probe_free_count};
 pub use random::Draw;
 pub use report::{

@@ -5129,6 +5129,7 @@ pub fn set_softmax_rows_auto() {
 }
 pub use exact_matmul::set_chunk_products as set_exact_matmul_chunk_products;
 mod index;
+pub use index::{kv_write_fused, set_kv_write_fused};
 mod interpolate;
 mod nhwc;
 pub(crate) mod norm;

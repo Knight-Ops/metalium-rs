@@ -570,6 +570,9 @@ pub const SMOKE: &[&str] = &[
     "step296_dp_ethernet::",
     // A batch selected on the card from a resident dataset (`burn_tt::resident`).
     "step300_resident_batch::",
+    // A decode step's keys and values, a head a row, written into a position-major cache's row by
+    // one segment scatter, no repack (inkling-loop.md C6).
+    "step309_kv_write_segments::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",
     "step174_trace_footprint::",

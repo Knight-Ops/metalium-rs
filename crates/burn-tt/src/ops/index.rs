@@ -274,11 +274,24 @@ fn scatter_nd(
             ),
         );
     }
-    let table = restack(&data, vec![nd.rows, nd.rest]);
-    let rows = restack(&values, vec![nd.n, nd.rest]);
+    // A view of a cache's rows (`[P, kv_heads, head_dim]` over its `[P, kv_heads head_dim]`
+    // buffer, `FixedWrite::write`'s) is taken as the matrix it views and given back as a view, as
+    // `reshape` makes them: no copy of the cache either way.
+    let viewed = data.is_view();
+    let matrix = |t: &TtTensor, shape: Vec<usize>| match viewed {
+        true => reshaped_as(t, shape),
+        false => restack(t, shape),
+    };
+    let table = matrix(&data, vec![nd.rows, nd.rest]);
+    if reduction == IndexingUpdateOp::Assign {
+        if let Some(updated) = scatter_row_segments_native(&data, &indices, &table, &values, &nd) {
+            return matrix(&updated, data.shape().to_vec());
+        }
+    }
+    let rows = matrix(&values, vec![nd.n, nd.rest]);
     if reduction == IndexingUpdateOp::Assign {
         if let Some(updated) = scatter_rows_native(&data, &indices, &table, &rows, &nd) {
-            return restack(&updated, data.shape().to_vec());
+            return matrix(&updated, data.shape().to_vec());
         }
     }
     // BF16 rows move whole only through the row scatter (a BF16 KV cache's write); anything
@@ -299,7 +312,117 @@ fn scatter_nd(
         IndexingUpdateOp::Add => select_add_native(table, 0, flat, rows),
         _ => scatter_rows(table, flat, rows, reduction),
     };
-    restack(&updated, data.shape().to_vec())
+    matrix(&updated, data.shape().to_vec())
+}
+
+/// `t` as `shape` as `reshape` makes it: a view where the strides allow (a cache's
+/// `[P, kv_heads, head_dim]` view of its rows, and back), else [`restack`]'s copy.
+fn reshaped_as(t: &TtTensor, shape: Vec<usize>) -> TtTensor {
+    if t.shape().to_vec() == shape {
+        return t.clone();
+    }
+    super::float::reshaped_strided(t, &shape.clone().into()).unwrap_or_else(|| restack(t, shape))
+}
+
+/// Whether a one-row write whose values lie as a row's segments takes the segment scatter
+/// ([`scatter_row_segments_native`]); `TT_KV_WRITE_FUSED=0` gives the repack and row scatter it
+/// replaces. A temporary A/B knob (`docs/plans/inkling-loop.md` C6), deleted with the card's
+/// verdict.
+static ROW_SEGMENTS: std::sync::OnceLock<std::sync::atomic::AtomicBool> =
+    std::sync::OnceLock::new();
+
+fn row_segments() -> &'static std::sync::atomic::AtomicBool {
+    ROW_SEGMENTS.get_or_init(|| {
+        let on = std::env::var("TT_KV_WRITE_FUSED").map_or(true, |v| v != "0");
+        std::sync::atomic::AtomicBool::new(on)
+    })
+}
+
+/// Turn the segment scatter of a KV cache's write off (or back on), process-wide: off, values
+/// that lie as a row's segments are repacked into the row and row-scattered, as before it. For
+/// gates' comparisons; `TT_KV_WRITE_FUSED=0` sets the default off. Dev-facing.
+#[doc(hidden)]
+pub fn set_kv_write_fused(on: bool) {
+    row_segments().store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether the segment scatter of a KV cache's write is on ([`set_kv_write_fused`]).
+#[doc(hidden)]
+pub fn kv_write_fused() -> bool {
+    row_segments().load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// `scatter_nd(Assign)` of one row written in place from values that lie as that row's segments
+/// (`Session::scatter_row_segments_into`): a decode step's keys or values as a per-head norm or
+/// RoPE leaves them, `[1, kv_heads, head_dim]` stored as `[kv_heads, head_dim]`, written into a
+/// position-major cache's row at the index the card holds, with no repack of them into the row
+/// first. The same bytes in the same addresses as the repack and row scatter
+/// ([`scatter_rows_native`]) it replaces.
+///
+/// Taken for one index (`K = 1`, `N = 1`) into a table the open capture writes in place (a traced
+/// decode step's cache), from values stored as `[g, S]` (`g` of 2 to 32 rows, `S` whole tiles,
+/// `g S` the row): a plain resident buffer. `None` for anything else, which the row scatter then
+/// writes as before (several rows, an eager write's copy, values that already lie as one row).
+fn scatter_row_segments_native(
+    data: &TtTensor,
+    indices: &TtTensor,
+    table: &TtTensor,
+    values: &TtTensor,
+    nd: &Nd,
+) -> Option<TtTensor> {
+    if !kv_write_fused() || nd.k != 1 || nd.n != 1 {
+        return None;
+    }
+    let width = *values.shape().to_vec().last()?;
+    let g = nd.rest / width.max(1);
+    if width == 0 || width % 32 != 0 || !(2..=32).contains(&g) || g * width != nd.rest {
+        return None;
+    }
+    // Values plain on the card, `[g, S]` as they lie; a view (a block of a projection's row) is
+    // the row scatter's, which reads it where it lies.
+    if values.is_view() || values.is_transposed() || values.device != data.device {
+        return None;
+    }
+    let v = values.dram()?.clone();
+    let words = |d: &crate::tensor::DramRef| d.buffer.storage == crate::storage::StorageFormat::F32;
+    if !words(&v) || [v.buffer.rows, v.buffer.cols] != [g, width] {
+        return None;
+    }
+    let t = plain_dram(table);
+    if !words(&t)
+        || t.transposed
+        || t.buffer.parent.is_some()
+        || [t.buffer.rows, t.buffer.cols] != [nd.rows, nd.rest]
+        || crate::server::donated_since(t.buffer.id).is_none()
+    {
+        return None;
+    }
+    // One index, read as it lies (a `[1, 1]` buffer read transposed is the same datum).
+    let index = restack(indices, vec![1, 1]);
+    let i = match index.dram() {
+        Some(d) if d.transposed && [d.buffer.rows, d.buffer.cols] == [1, 1] => {
+            crate::tensor::DramRef::of(d.buffer.clone(), false, d.generation)
+        }
+        _ => plain_dram(&index),
+    };
+    if !words(&i) || [i.buffer.rows, i.buffer.cols] != [1, 1] {
+        return None;
+    }
+    let block = crate::server::BlockArg {
+        id: v.buffer.id,
+        at: [0, 0],
+        dims: [g, width],
+    };
+    let device = data.device;
+    let generation =
+        crate::server::scatter_row_segments_into(device, t.buffer.id, i.buffer.id, block)
+            .unwrap_or_else(|e| crate::unsupported::fail("scatter_nd", e));
+    Some(TtTensor::on_device(
+        crate::tensor::DramRef::of(t.buffer.clone(), false, generation),
+        vec![nd.rows, nd.rest].into(),
+        data.dtype(),
+        device,
+    ))
 }
 
 /// `scatter_nd(Assign)` as one row scatter on the card (`Session::scatter_rows`):

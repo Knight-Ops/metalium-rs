@@ -497,6 +497,18 @@ pub trait Engine {
     ) -> Result<(), TtError> {
         Err(unsupported())
     }
+    /// One row of `table` written in place from `values`, a `[g, S]` block whose rows side by
+    /// side are the row, at the one resident index `indices` (`[1, 1]`)
+    /// (`Session::scatter_row_segments_into`): a decode step's keys or values, a head a row, into
+    /// a position-major cache's row with no repack of them first.
+    fn scatter_row_segments_into(
+        &mut self,
+        _table: BufferId,
+        _indices: BufferId,
+        _values: BlockArg,
+    ) -> Result<(), TtError> {
+        Err(unsupported())
+    }
     /// The sum over rows of `a`, `[1, cols]`, left on the device.
     fn sum_rows(&mut self, _a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
@@ -2020,6 +2032,27 @@ impl DramBuffers {
             dims: values.dims,
         };
         s.scatter_rows_into_block(&tt, ti, block, column)
+            .map_err(TtError::from)
+    }
+
+    /// [`Session::scatter_row_segments_into`]: a 32-bit table, or a BF16 one (a BF16 KV cache);
+    /// a BFP one refused.
+    pub fn scatter_row_segments_into<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        table: BufferId,
+        indices: BufferId,
+        values: BlockArg,
+    ) -> Result<(), TtError> {
+        self.refuse_bfp_scatter([table, values.id])?;
+        let (tt, tv) = (self.operand(table)?, self.operand(values.id)?);
+        let ti = self.get(indices)?;
+        let block = tt_kernels::tensor::BlockOperand {
+            tensor: &tv,
+            at: values.at,
+            dims: values.dims,
+        };
+        s.scatter_row_segments_into(&tt, ti, block)
             .map_err(TtError::from)
     }
 
@@ -5463,6 +5496,15 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.scatter_rows_into(&mut *self.session, table, indices, values, column)
     }
+    fn scatter_row_segments_into(
+        &mut self,
+        table: BufferId,
+        indices: BufferId,
+        values: BlockArg,
+    ) -> Result<(), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.scatter_row_segments_into(&mut *self.session, table, indices, values)
+    }
     fn device_traffic(&mut self) -> Option<tt_device::Traffic> {
         Some(self.session.device().traffic())
     }
@@ -5784,6 +5826,28 @@ pub(crate) fn scatter_rows_into(
     values: BlockArg,
     column: bool,
 ) -> Result<u64, TtError> {
+    // `None` for the column flag: the values' rows are one row's segments.
+    write_rows_in_place(device, table, indices, values, Some(column))
+}
+
+/// [`Engine::scatter_row_segments_into`] into `table`, a state of the open capture, in place, as
+/// [`scatter_rows_into`] writes one: the write's generation of `table`.
+pub(crate) fn scatter_row_segments_into(
+    device: TtDevice,
+    table: BufferId,
+    indices: BufferId,
+    values: BlockArg,
+) -> Result<u64, TtError> {
+    write_rows_in_place(device, table, indices, values, None)
+}
+
+fn write_rows_in_place(
+    device: TtDevice,
+    table: BufferId,
+    indices: BufferId,
+    values: BlockArg,
+    column: Option<bool>,
+) -> Result<u64, TtError> {
     if donated_since(table).is_none() {
         return Err(TtError::Device(format!(
             "buffer {table} is not state of the open capture: it is not written in place"
@@ -5802,7 +5866,11 @@ pub(crate) fn scatter_rows_into(
             id: ids.get(values.id)?,
             ..values
         };
-        engine.scatter_rows_into(ids.get(table)?, ids.get(indices)?, values, column)
+        let (table, indices) = (ids.get(table)?, ids.get(indices)?);
+        match column {
+            Some(column) => engine.scatter_rows_into(table, indices, values, column),
+            None => engine.scatter_row_segments_into(table, indices, values),
+        }
     })?;
     let mut g = locked(&GENERATIONS);
     let n = g
@@ -6697,6 +6765,15 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
             values,
             column,
         )
+    }
+    fn scatter_row_segments_into(
+        &mut self,
+        table: BufferId,
+        indices: BufferId,
+        values: BlockArg,
+    ) -> Result<(), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.scatter_row_segments_into(self.fabric.chips[0].session(), table, indices, values)
     }
     fn mesh_execution(&mut self) -> Option<tt_kernels::shard::FabricExecution> {
         Some(self.fabric.execution().clone())

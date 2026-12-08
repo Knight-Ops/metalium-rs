@@ -909,6 +909,15 @@ fn sim_chips_factory(
             self.buffers
                 .scatter_rows_into(&mut self.session, table, indices, values, column)
         }
+        fn scatter_row_segments_into(
+            &mut self,
+            table: burn_tt::BufferId,
+            indices: burn_tt::BufferId,
+            values: burn_tt::BlockArg,
+        ) -> Result<(), TtError> {
+            self.buffers
+                .scatter_row_segments_into(&mut self.session, table, indices, values)
+        }
         fn device_traffic(&mut self) -> Option<tt_device::Traffic> {
             Some(self.session.device().traffic())
         }
