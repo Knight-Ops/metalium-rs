@@ -428,6 +428,14 @@ configurations, the lone element-wise entries and the KV writes unchanged, and t
 - **Checked:** the index window's row (+1.8 ms, deleted 2026-12-01).
 - **Risk:** high. **Gates:** `silicon_tp_inkling` (BFP4 halves oracle, BFP8 against HuggingFace), the mover's read
   gates if `mover.rs` changes, the standard set.
+- [x] **First step, P5 on two cards (2026-12-08, `1796763260`, BFP8, performance contract, after C1):** the routed
+  products are **read-starved on two cards**: `gate`/`up` entries' slowest unit 49.6 us, **73% issuing, 76% starving,
+  12% kernel** (one card's BFP4: 33.7 us, 56% / 65% / 17%); the routed `down` with its row cat 88.3 us, 57% / 61% /
+  19%. The index window's first retry condition ("the routed products become read-bound") is met on two cards. About
+  half of each card's routed bytes are its zero block (C3's whole-chunk profile: ~16 of 31.7 GB a chunk; ~2 of 4.3 GB a
+  step). Prediction kept: -3 to -5 ms a step on two cards, and a share of each chunk's 120.6 ms of routed products.
+  Still open before code: the multi-slot fill's BFP8 corruption (the deleted window's, `335b064`/`9819c83`), and
+  whether a zero block's skip can keep each dest's order (a zero block's product adds signed zeros).
 
 ### Backlog (under 3% on today's data; each with its promotion condition)
 
