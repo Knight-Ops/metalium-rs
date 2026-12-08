@@ -1,7 +1,7 @@
 # Inkling 2 Mini: the improvement loop
 
 Status: **in progress** (2026-12-08, branch `inkling-loop`). C1 kept: two cards 90.49 -> 85.38 ms (-5.65%), one card
-unchanged (79.7 ms); next card C2.
+unchanged (79.7 ms). C2 to the backlog (its lever measured away, the rest under the kill line); next card C3.
 
 The optimization skill (`.agents/skills/optimization/SKILL.md`) applied to Inkling 2 Mini's decode and prefill: floors,
 a profile of each configuration split into the skill's three buckets, synthetic ablations, a regime classification,
@@ -236,12 +236,12 @@ configurations, the lone element-wise entries and the KV writes unchanged, and t
 | Rank | Card | Target | Predicted gain | Risk |
 |--:|---|---|--:|---|
 | done | ~~C1 Planned residency on mesh traces~~ | two cards, decode | **kept: -5.12 ms (-5.65%)** | |
-| 1 | C2 The attention residual mix across units | both, decode | -3.0 to -5.5 ms (3.8-6.9% / 3.5-6.4%) | medium |
-| 2 | C3 A chunk's rows through the MoE together | two cards, prefill | a chunk -100 to -200 ms (25-50%); chunks of 16+ and 4,096 positions unblocked | medium-high |
-| 3 | C4 Lone element-wise entries folded into neighbours | both, decode | -2.5 to -4.0 ms (3.1-5.0% / 2.9-4.7%) | medium |
-| 4 | C5 Long-context attention as one op | both, decode at 1,024+ positions | -10 to -18 ms at 1,024 positions (9-16%); 0 at 64 | high |
-| 5 | C6 The KV write as one op | both, decode | -2.0 to -3.0 ms (2.5-3.8% / 2.3-3.5%) | low-medium |
-| 6 | C7 Zero blocks skipped by the compute roles | two cards, decode | -3 to -5 ms (3.5-5.9%), after a two-card pipeline profile | high |
+| backlog | ~~C2 The attention residual mix across units~~ | both, decode | `P S` already on 72 units; the refill's bound -3.34%, a fix -2.0 to -2.5 ms | |
+| 1 | C3 A chunk's rows through the MoE together | two cards, prefill | a chunk -100 to -200 ms (25-50%); chunks of 16+ and 4,096 positions unblocked | medium-high |
+| 2 | C4 Lone element-wise entries folded into neighbours | both, decode | -2.5 to -4.0 ms (3.1-5.0% / 2.9-4.7%) | medium |
+| 3 | C5 Long-context attention as one op | both, decode at 1,024+ positions | -10 to -18 ms at 1,024 positions (9-16%); 0 at 64 | high |
+| 4 | C6 The KV write as one op | both, decode | -2.0 to -3.0 ms (2.5-3.8% / 2.3-3.5%) | low-medium |
+| 5 | C7 Zero blocks skipped by the compute roles | two cards, decode | -3 to -5 ms (3.5-5.9%), after a two-card pipeline profile | high |
 
 ### C1. Planned residency on mesh traces
 
@@ -309,6 +309,19 @@ configurations, the lone element-wise entries and the KV writes unchanged, and t
 - **Risk:** medium: a new op or a generalised one, with `new-op-definition-of-done.md`'s gates.
 - **Gates:** the op's own ttsim gate (an oracle from the composition on burn-flex, a negative control with a wrong
   column), card 0, then the standard set.
+- [x] **Result (2026-12-08): to the backlog, not built.** The span was misread. In the profile (`1796754853`, one
+  card; `1796757350`, two the same) a visit is three entries, not one: the one-unit entry (69-82 us, 312 KB read) is
+  the scores `q Sᵀ` (`K` = 2304 into one tile) and the softmax with `P`'s own padding fill; **`P S` already runs on 72
+  units** (its own entry, ~12 us, `matmul gather`), after a **refill of `S`'s padding on 64 units** (~25 us,
+  `fill-pad list`, `Session::meet` before a product whose `K` is `S`'s ragged rows). The one-unit work is what the
+  card keeps on one unit for the sum's order; only the refill is left. `S` is the stacked states' row gather
+  (`tensor::gather_rows`), whose padding rows are left as the staging slot held them (`Pad::Undefined`), so each `P S`
+  refills them: 120 a step, 93 alone (2.32 ms) and 27 inside other entries. **Upper bound measured** (one card, BFP4,
+  performance contract, a temporary probe leaving every one-tile-row in-place refill undone, tokens validated):
+  79.684 (`1796759720`) against 77.025 ms (`1796759542`), **-2.66 ms (-3.34%)**, more than `S`'s fills alone. The fix
+  (each edge tile's slot zeroed by an `op::FILL` in the gather, the output declared `Pad::Zero`) pays the mover's
+  per-datum fill (all 1,024 datums tested a tile) on the gather's critical path: predicted -2.0 to -2.5 ms (2.5-3.1% /
+  2.3-2.9%), under the kill line. Backlog row below.
 
 ### C3. A chunk's rows through the MoE together (prefill)
 
@@ -396,6 +409,7 @@ configurations, the lone element-wise entries and the KV writes unchanged, and t
 
 | Item | Measured span | Why backlog | Promote if |
 |---|---|---|---|
+| A row gather's padding declared zero (C2's remainder) | 120 refills of `S` a step before `P S`: 2.32 ms alone + part of 27 merged entries; upper bound -2.66 ms (-3.34%, `1796759542` against `1796759720`) | The fill moves into the gather at the mover's per-datum `FILL` cost: -2.0 to -2.5 ms predicted | A fast row-only `FILL` in the mover (the padding rows' face tails as contiguous stores, ~1k cycles a tile instead of ~8k), measured with the other fills it would speed (the 48 L2-clip entries' fills); Qwen4's hyper-connection reads (the same stacked gather) as the second workload |
 | Two-card MoE glue: the id remap and the halves' sum fused | remap +0.7 ms in the router entry, exchanges 0.67 ms, ~1.4 ms in all (P2, meter) | Predicted 4.7 ms; measured 1.4; after C1 ~1.1 (router entry 3.83 against one card's 3.32, exchanges 0.59, `1796757350`) | A later re-profile shows it larger |
 | The short convolution as one op with its state in place | 5.13 ms one card, 3.73 two | -1.5 to -2.5 ms | Gated DeltaNet's convolution (Qwen3.5, Qwen4) shares it: promote as their card |
 | Shared-input projections as one product | -2 to -3 ms | Borderline | C4 lands and the barriers are what remains |
@@ -437,7 +451,8 @@ the slice must first show a one-layer gate under each layer before the model. Th
 Take the top card and run it through this checklist. A card is one change: one variable, one ABBA.
 
 - [x] C1 (2026-12-08): kept, -5.65% on two cards (section 3).
-- [ ] Pick the top-ranked card (C2). Re-read its failed-approaches check.
+- [x] C2 (2026-12-08): to the backlog, its first measurement under the kill line (section 3).
+- [ ] Pick the top-ranked card (C3). Re-read its failed-approaches check.
 - [ ] Isolate it: its op's own gate (`stepNNN`) on ttsim when it adds mover or firmware behaviour, then card 0; for
   C1, C3 and C7, cards 0 and 1.
 - [ ] Change one variable behind no knob longer than the ABBA (a knob that loses is deleted with its row).

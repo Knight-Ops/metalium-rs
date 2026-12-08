@@ -443,10 +443,10 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   1,024 tokens and ~16 tokens/s of prefill. History: 312 ms with every expert computed (2026-11-26), then routing,
   residency, attention as one op and the G2 fusers ([inkling-speed.md](inkling-speed.md)).
   **Next: [the improvement loop](inkling-loop.md)**: floors 8.8 / 9.7 ms (11% of each step), a coupled valley
-  with greedy sub-spans; ranked cards. ~~C1, planned residency on mesh traces~~: kept, -5.65% on two cards. Top
-  three now: the attention residual mix across units (both, -3 to -5.5 ms), a chunk's rows through the MoE together
-  (prefill, a chunk -25-50%; chunks of 16 and 4,096 positions unblocked), lone element-wise entries folded (both, -2.5
-  to -4 ms).
+  with greedy sub-spans; ranked cards. ~~C1, planned residency on mesh traces~~: kept, -5.65% on two cards. C2, the
+  attention residual mix: to the backlog (`P S` already split; the padding refill's bound -3.34%). Top three now: a
+  chunk's rows through the MoE together (prefill, a chunk -25-50%; chunks of 16 and 4,096 positions unblocked), lone
+  element-wise entries folded (both, -2.5 to -4 ms), long-context attention as one op (-10 to -18 ms at 1,024).
 - [ ] **Qwen4-35B-A3B** ([qwen4-35b-a3b.md](qwen4-35b-a3b.md), 2026-12-04): Gated DeltaNet + QSA attention,
   256-expert MoE with a shared expert, 4-stream hyper-connections and an n-gram table kept on the host SSD
   ([ADR 0007](../adr/0007-ngram-embedding-tables-stay-host-resident.md)); the FP8 checkpoint, BFP8 experts dealt by

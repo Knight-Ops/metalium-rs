@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: C2's first measurement](#inkling-2-mini-c2s-first-measurement-2026-12-08-card-0) | 2026-12-08 | the residual mix's `P S` already on 72 units; `S`'s padding refills bounded at -2.66 ms (-3.34%) one card; to the backlog |
 | [Inkling 2 Mini: C1, planned residency on mesh traces](#inkling-2-mini-c1-planned-residency-on-mesh-traces-2026-12-08-cards-0-and-1) | 2026-12-08 | each card plans its own mesh capture, what the exchanges move kept in GDDR: two cards 90.49 -> 85.38 ms (-5.65%), the same tokens; one card unchanged (digests equal); re-profiled, barrier + control 27.5% |
 | [Inkling 2 Mini: the loop's baseline profile](#inkling-2-mini-the-loops-baseline-profile-2026-12-08-cards-0-and-1) | 2026-12-08 | 79.7 / 90.6 ms profiled and ablated: floors 11%, a coupled valley, the ranked cards in inkling-loop.md |
 | [A trace build cut](#a-trace-build-cut-2026-12-08-cards-0-and-1) | 2026-12-08 | Qwen4's two-card build 388.8 -> 214.7 s and four layers 56.5 -> 36.3 s, every digest unchanged: both cards end captures at once, streams stored by DMA, plan passes not stored, analysis linear and parallel. Fewer warm-ups killed: they change trace words ([trace-build.md](../plans/trace-build.md)) |
@@ -519,6 +520,22 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: C2's first measurement (2026-12-08, card 0)
+
+Card C2 of [inkling-loop.md](../plans/inkling-loop.md), git `56ba619`, release, performance contract, BFP4 experts,
+`inkling_traced_generation`, block choices pinned, `TT_PROBE_TRACE_DIGEST=1`. The profile's entries (`1796754853`)
+split a residual mix visit into the scores and softmax on one unit (69-82 us), a refill of the stacked states' padding
+on 64 units (~25 us) and `P S` on 72 units (~12 us): the card's lever (`P S` across units) was already in place. Upper
+bound of the rest, a temporary probe leaving every one-tile-row in-place refill undone:
+
+| Run | What | Result |
+|---|---|---|
+| `1796759542` | refills skipped (probe) | 77.025 ms, tokens validated |
+| `1796759720` | baseline, the same window | 79.684 ms; bench-diff 0.967: **-2.66 ms (-3.34%)** at most |
+
+A real fix moves the fill into the row gather at the mover's per-datum `FILL` cost: -2.0 to -2.5 ms predicted, under
+the 3% line. Backlogged with its promotion condition (a fast row-only `FILL`); the probe was not committed.
 
 ## Inkling 2 Mini: C1, planned residency on mesh traces (2026-12-08, cards 0 and 1)
 
