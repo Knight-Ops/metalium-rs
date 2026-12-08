@@ -9,6 +9,9 @@
 //!   oracle's two halves on replicated weights (each half's ids remapped on the host to its half
 //!   of `[E0..h, Z, Eh..2h, Z]`, then `y0 + y1`), for ids all on card 0, all on card 1, and split;
 //!   one exchange (the halves' sum), none for the ids or `gate`/`up`;
+//! * **several tokens at once** (`docs/plans/inkling-loop.md` C3): five tokens through each routed
+//!   product together cross as one exchange (five a token at a time), bit for bit each alone and
+//!   the oracle; the model's MoE layer of five tokens likewise, against a token at a time;
 //! * **negative control**: card 1's local ids one expert off (`tp::probe_expert_ids_one_off`)
 //!   changes the result where card 1 holds a chosen expert;
 //! * **refusals by name**: each card's own values read back or read as a product's `A`, and an
@@ -260,6 +263,96 @@ fn experts_dealt_by_expert_are_the_one_card_oracles_bit_for_bit() {
     });
 }
 
+/// Each token's routed experts for `x` (`[t, HIDDEN]`) with the ids `ids` (`[t, K]`), the `t`
+/// tokens through each routed product at once: `gate`, `up`, `gate * up`, `down`.
+fn experts_rows(e: &mut E<'_>, l: &Layer, w: usize, x: BufferId, ids: BufferId) -> BufferId {
+    let routed = |e: &mut E<'_>, a, b, mode| {
+        e.matmul_routed(a, b, ids, [0, K], BLOCK, mode, None)
+            .unwrap()
+            .0
+    };
+    let g = routed(e, x, l.gate[w], Routed::Columns);
+    let u = routed(e, x, l.up[w], Routed::Columns);
+    let a = e.eltwise_op(mul(), g, Some(u), None).unwrap().0;
+    let y = routed(e, a, l.down[w], Routed::Rows);
+    for b in [g, u, a] {
+        e.free(b);
+    }
+    y
+}
+
+/// Five tokens' choices (ascending, as a router's): all card 0's, all card 1's, split, two alike.
+const TOKENS: [[usize; 2]; 5] = [[0, 1], [2, 3], [1, 2], [0, 3], [1, 2]];
+
+/// Several tokens at once on two cards (`docs/plans/inkling-loop.md` C3): with the experts dealt
+/// by expert, each card's routed products of the five tokens are one op each, and `down`'s
+/// `[5, HIDDEN]` halves cross as **one** exchange (five, a token at a time); the result is bit for
+/// bit each token's alone on two cards, and the one-card oracle's (each half in turn, then their
+/// sum). **Negative control:** each token's output written to the mirrored token's place
+/// (`tensor::probe_routed_rows_swapped`) is caught.
+#[test]
+fn several_tokens_cross_in_one_exchange_bit_for_bit_each_alone() {
+    with_engine(|e| {
+        let l = layer(e);
+        let t = TOKENS.len();
+        let xs = fractions(31, t * HIDDEN);
+        let x = e.upload(&xs, t, HIDDEN).unwrap();
+        let global: Vec<u32> = TOKENS.iter().flatten().map(|&id| id as u32).collect();
+        let i = e.upload_bits(&global, t, K, Elem::I32).unwrap();
+        let together = |e: &mut E<'_>| -> (Vec<u32>, u64) {
+            let x0 = e.exchanges();
+            let y = experts_rows(e, &l, 1, x, i);
+            let v = bits(&e.download(y).unwrap());
+            e.free(y);
+            (v, e.exchanges() - x0)
+        };
+        let (got, crossed) = together(e);
+        assert_eq!(crossed, 1, "{t} tokens: one exchange, the halves' sum");
+        // Each token alone, on two cards and on one (the oracle).
+        let (mut alone, mut one_card, mut crossed_alone) = (Vec::new(), Vec::new(), 0);
+        for (q, chosen) in TOKENS.iter().enumerate() {
+            let xq = e
+                .upload(&xs[q * HIDDEN..(q + 1) * HIDDEN], 1, HIDDEN)
+                .unwrap();
+            let one = ids(e, &chosen.map(|id| id as u32));
+            let x0 = e.exchanges();
+            let y = experts_rows(e, &l, 1, xq, one);
+            crossed_alone += e.exchanges() - x0;
+            alone.extend(bits(&e.download(y).unwrap()));
+            e.free(y);
+            e.free(one);
+            let lq = Layer {
+                x: xq,
+                gate: l.gate,
+                up: l.up,
+                down: l.down,
+            };
+            one_card.extend(bits(&oracle(e, &lq, chosen)));
+            e.free(xq);
+        }
+        assert_eq!(
+            crossed_alone, t as u64,
+            "a token at a time: an exchange each"
+        );
+        assert_eq!(
+            got, alone,
+            "{t} tokens at once against each alone on two cards"
+        );
+        assert_eq!(
+            got, one_card,
+            "{t} tokens at once against the one-card oracle"
+        );
+        tt_kernels::tensor::probe_routed_rows_swapped(true);
+        let (wrong, _) = together(e);
+        tt_kernels::tensor::probe_routed_rows_swapped(false);
+        assert_ne!(wrong, got, "tokens in each other's places went unseen");
+        assert_eq!(together(e).0, got, "each token's own again");
+        e.free(x);
+        e.free(i);
+        println!("MEASURE tp experts: {t} tokens at once, one exchange (a token at a time: {t})");
+    });
+}
+
 /// The same with the experts stored BFP8 (the performance contract's): each card's half dealt as
 /// F32, then cast and laid out for the products on its card (`Engine::cast_bfp` of experts dealt
 /// by expert), against the oracle's weights cast whole.
@@ -354,7 +447,8 @@ fn the_models_moe_layer_dealt_by_expert_is_the_one_card_oracles_bit_for_bit() {
         ..TOY
     }
     .prelude(1);
-    let host = Inkling::<Flex>::new(&cfg, &FlexDevice);
+    // Host work while other tests fork: under `outside_fork`, so no fork lands inside it.
+    let host = tt_ttsim::outside_fork(|| Inkling::<Flex>::new(&cfg, &FlexDevice));
     // Experts 0..4 are card 0's, 4..8 card 1's.
     const ROUTINGS: [[i32; 2]; 3] = [[0, 3], [5, 6], [1, 6]];
     let x_host = fractions(21, cfg.hidden);
@@ -438,6 +532,164 @@ fn the_models_moe_layer_dealt_by_expert_is_the_one_card_oracles_bit_for_bit() {
         burn_tt::tp::probe_expert_ids_one_off(false);
         assert_ne!(wrong, oracle[2], "card 1's ids one off went unseen");
         println!("MEASURE tp experts: the model's MoE layer on two cards, 3 routings bit for bit");
+    }) {
+        panic!("{e}");
+    }
+}
+
+/// The model's MoE layer (`tt_models::inkling::moe_experts`, the routed form, the halves' layout)
+/// on five tokens, through each routed product at once (`tt_models::moe::routed_experts`,
+/// `docs/plans/inkling-loop.md` C3) and a token at a time (`moe::set_routed_rows(false)`, what
+/// `TT_ROUTED_ROWS=0` restores): bit for bit, on one card (6 routed products against 30: the two
+/// halves' three products once, not once a token) and on two cards with the experts dealt by
+/// expert, against the one card's.
+#[test]
+fn the_models_moe_layer_takes_several_tokens_at_once_bit_for_bit() {
+    use burn::tensor::{Int, Tensor, TensorData};
+    use burn_flex::{Flex, FlexDevice};
+    use tt_models::inkling::{moe_experts, Inkling, InklingConfig, Routing, TOY};
+    use tt_models::moe::set_routed_rows;
+    type B = burn_tt::TtBackend;
+    let cfg = InklingConfig {
+        experts: 8,
+        top_k: 2,
+        expert_ff: 64,
+        expert_halves: true,
+        ..TOY
+    }
+    .prelude(1);
+    // Host work while other tests fork: under `outside_fork`, so no fork lands inside it.
+    let host = tt_ttsim::outside_fork(|| Inkling::<Flex>::new(&cfg, &FlexDevice));
+    // Experts 0..4 are card 0's, 4..8 card 1's; tokens 0 and 4 alike.
+    const CHOSEN: [[i32; 2]; 5] = [[0, 3], [5, 6], [1, 6], [2, 4], [0, 3]];
+    let t = CHOSEN.len();
+    let x_host = fractions(23, t * cfg.hidden);
+    let w_host = fractions(24, t * 2);
+    // The layer's bits, and the routed products it ran.
+    let run = |d: &burn_tt::TtDevice, model: &Inkling<B>, at_once: bool| -> (Vec<u32>, u64) {
+        set_routed_rows(at_once);
+        let x = Tensor::<B, 2>::from_data(TensorData::new(x_host.clone(), [t, cfg.hidden]), d);
+        let flat: Vec<i32> = CHOSEN.iter().flatten().copied().collect();
+        let routing = Routing {
+            ids: Tensor::<B, 2, Int>::from_data(TensorData::new(flat, [t, 2]), d),
+            weights: Tensor::<B, 2>::from_data(TensorData::new(w_host.clone(), [t, 2]), d),
+            experts: cfg.experts,
+        };
+        let (y, report) = burn_tt::with_report(|| {
+            bits(
+                &moe_experts(&cfg, model.moe(0), None, x, &routing)
+                    .into_data()
+                    .to_vec::<f32>()
+                    .unwrap(),
+            )
+        });
+        set_routed_rows(true);
+        (y, report.op("matmul_routed").map_or(0, |s| s.calls))
+    };
+    // The layer traced: its ops and entries, at once and a token at a time; its capture's
+    // result the eager one's.
+    let traced =
+        |d: &burn_tt::TtDevice, model: &Inkling<B>, at_once: bool| -> (usize, usize, Vec<u32>) {
+            use burn::tensor::TensorPrimitive;
+            let float = |t: Tensor<B, 2>| match t.into_primitive() {
+                TensorPrimitive::Float(p) => p,
+                _ => unreachable!("a float tensor"),
+            };
+            set_routed_rows(at_once);
+            let x = Tensor::<B, 2>::from_data(TensorData::new(x_host.clone(), [t, cfg.hidden]), d);
+            let flat: Vec<i32> = CHOSEN.iter().flatten().copied().collect();
+            let routing = Routing {
+                ids: Tensor::<B, 2, Int>::from_data(TensorData::new(flat, [t, 2]), d),
+                weights: Tensor::<B, 2>::from_data(TensorData::new(w_host.clone(), [t, 2]), d),
+                experts: cfg.experts,
+            };
+            let (trace, out) = burn_tt::TracedInference::capture(&[&float(x.clone())], || {
+                vec![float(moe_experts(
+                    &cfg,
+                    model.moe(0),
+                    None,
+                    x.clone(),
+                    &routing,
+                ))]
+            })
+            .unwrap();
+            set_routed_rows(true);
+            let ops = trace.ops().unwrap();
+            let entries = ops.iter().flat_map(|o| &o.entries).map(|r| r.len()).sum();
+            let got = bits(out[0].as_f32().unwrap());
+            (ops.len(), entries, got)
+        };
+    let file = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("step302_moe_rows_{}.bin", std::process::id()));
+    let config = tt_tests::burn_device::Config {
+        tiles: Some(TileChoice::Count(12)),
+        budget: 1 << 40,
+        ..Default::default()
+    };
+    tt_tests::burn_device::with_device(config, |d| {
+        let model = host.copied_to::<B>(&d);
+        let (at_once, products) = run(&d, &model, true);
+        let (alone, products_alone) = run(&d, &model, false);
+        assert_eq!(
+            at_once, alone,
+            "one card: {t} tokens at once against a token at a time"
+        );
+        assert_eq!(
+            (products, products_alone),
+            (6, 6 * t as u64),
+            "one card: the routed products run"
+        );
+        assert!(at_once.iter().any(|&w| w != 0), "a result");
+        let (ops, entries, got) = traced(&d, &model, true);
+        let (ops_alone, entries_alone, got_alone) = traced(&d, &model, false);
+        assert_eq!(got, at_once, "one card: the capture at once");
+        assert_eq!(
+            got_alone, at_once,
+            "one card: the capture a token at a time"
+        );
+        assert!(
+            ops < ops_alone,
+            "{ops} ops at once, {ops_alone} a token at a time"
+        );
+        println!(
+            "MEASURE tp experts: one card's traced MoE layer of {t} tokens: {ops} ops, \
+             {entries} entries at once; {ops_alone} ops, {entries_alone} entries a token at a time"
+        );
+        let words: Vec<u8> = at_once.iter().flat_map(|w| w.to_le_bytes()).collect();
+        std::fs::write(&file, words).unwrap();
+    });
+    let oracle: Vec<u32> = std::fs::read(&file)
+        .unwrap()
+        .chunks(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let _ = std::fs::remove_file(&file);
+    if let Err(e) = fork_scope(|| {
+        let d = burn_tt::TtDevice::new(0);
+        let _guard = attach_tp();
+        let model = host.copied_to::<B>(&d).place_experts().expect("dealt");
+        let (at_once, products) = run(&d, &model, true);
+        let (alone, products_alone) = run(&d, &model, false);
+        assert_eq!(
+            at_once, oracle,
+            "two cards, {t} tokens at once, against one card"
+        );
+        assert_eq!(
+            alone, oracle,
+            "two cards, a token at a time, against one card"
+        );
+        let (ops, entries, got) = traced(&d, &model, true);
+        let (ops_alone, entries_alone, got_alone) = traced(&d, &model, false);
+        assert_eq!(got, oracle, "two cards: the capture at once");
+        assert_eq!(
+            got_alone, oracle,
+            "two cards: the capture a token at a time"
+        );
+        println!(
+            "MEASURE tp experts: the model's MoE layer, {t} tokens at once bit for bit; routed \
+             products {products} (a token at a time {products_alone}); traced: {ops} ops, \
+             {entries} entries (a token at a time {ops_alone}, {entries_alone})"
+        );
     }) {
         panic!("{e}");
     }

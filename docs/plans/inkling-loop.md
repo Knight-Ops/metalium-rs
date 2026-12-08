@@ -367,6 +367,34 @@ configurations, the lone element-wise entries and the KV writes unchanged, and t
   `SCATTER` record's row offset): the routed entries' overhead (23.7 ms) mostly, 336 of 384 exchanges (~2.3 ms) and
   the per-row cats and packs (~5 ms). **Predicted now: a chunk -20 to -27 ms (5-7%)**, from 25-50%; chunks of 16 then
   fit the exchange list. Above the kill line: still the top card, at a smaller gain.
+- [x] **Built, ttsim only (2026-12-08, worktree branch off `inkling-loop`; silicon ABBA pending).** One routed op over
+  a chunk's rows: `Session::matmul_routed` takes an `A` of 2..=32 rows (`tensor::matmul_routed_rows`), row `i` of the
+  `[t, N]` result row `i` of `A` against ids row `row + i`, **by the jobs the one-row product of that row makes** (the
+  same tile op, schedule, `K` chains, fidelity: bit for bit `t` one-row products, ADR 0005). The rows' jobs follow one
+  another round-robin over the same units the one-row product takes (each row's jobs continue a unit's halves); each
+  row's `A` is its own packed row of one `tensor::pack_rows` op; each row's `SCATTER`s become two face-row `WRITE`s a
+  tile (row 0 of its output slots into row `i`'s face rows), so rows sharing an output tile never write each other's
+  rows; rows `t..32` stay undefined. **Found on ttsim:** a streamed product holds its row's `A` in one slot a job
+  (`GATHER_A_RESIDENT`), which the next job on the unit overwrites while the job before still reads it (the run's
+  slot-reuse waits cover the halves only): harmless in a one-row product (the same bytes), a wrong earlier row here;
+  so a unit's next job from another row starts a new run of blocks (an empty list step), whose reader waits for the
+  last run's kernels. burn-tt: `burn_tt::matmul_routed` takes `[t, K]` with ids rows `row..row + t` (fusion custom op,
+  server, `TpEngine`: on two cards `down`'s `[t, N]` halves cross as **one** exchange, at most 16 rows,
+  `burn_tt::routed_rows_max`). tt-models: `moe::routed_experts` takes up to `routed_rows_max` rows at once (Qwen4's
+  prefill and any batched decode take the same path); decode (one row) is the same ops, and **one-row traces' digests
+  are unchanged** (ttsim, `TT_PROBE_TRACE_DIGEST=1`, a decode-shaped routed layer's plan pass and planned capture,
+  against `a437d81`). **Temporary A/B knob `TT_ROUTED_ROWS=0`**: a token at a time, as before (to delete with the
+  ABBA's verdict). Gates (ttsim): `step280` (several rows against each row alone and the dense oracle, 2/5/8/20 rows,
+  FP32/BF16/BFP8, short and streamed `K`, shared experts and the zero block; mirrored rows caught; a planned trace
+  replaying new ids), `step302` (five tokens on two chips: one exchange against five, bit for bit each alone and the
+  one-card oracle; the model's MoE layer at once against a token at a time, one card and two). **ttsim traces of the
+  toy MoE layer, 5 tokens:** one card 18 ops / 565 entries against 72 / 944; two cards (card 0) 12 ops / 403 entries
+  against 47 / 590; routed products 3 a visit on two cards against 15. **Expected on Inkling's chunk (8 rows, two
+  cards):** per visit and card 6 routed-product entries (3 packs, 3 products) against 48, 1 exchange against 8 (384 ->
+  48 a chunk), no per-row narrows/cats. Not yet: the profiled ABBA (`TT_ROUTED_ROWS=0` against default),
+  `silicon_tp_inkling`'s context probe at chunks of 16. **Found beside it (pre-existing, `a437d81` too):** a one-row
+  routed product whose `K` streams (ttsim: `[1, 1024]` against BFP8 `gate`) is refused in a planned capture ("op 1 is
+  laid out unlike the plan pass's"); whether several rows or Inkling's shapes meet it, and why, is not examined here.
 
 ### C4. Lone element-wise entries folded into their neighbours
 
@@ -494,7 +522,8 @@ Take the top card and run it through this checklist. A card is one change: one v
 
 - [x] C1 (2026-12-08): kept, -5.65% on two cards (section 3).
 - [x] C2 (2026-12-08): to the backlog, its first measurement under the kill line (section 3).
-- [ ] Pick the top-ranked card (C3). Re-read its failed-approaches check.
+- [ ] Pick the top-ranked card (C3). Re-read its failed-approaches check. (C3 built and gated on ttsim, its silicon
+  ABBA next: `TT_ROUTED_ROWS=0` against the default; section 3.)
 - [ ] Isolate it: its op's own gate (`stepNNN`) on ttsim when it adds mover or firmware behaviour, then card 0; for
   C1, C3 and C7, cards 0 and 1.
 - [ ] Change one variable behind no knob longer than the ABBA (a knob that loses is deleted with its row).

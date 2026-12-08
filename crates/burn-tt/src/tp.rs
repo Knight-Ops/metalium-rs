@@ -1629,7 +1629,10 @@ where
     /// A routed product whose `B` is dealt by expert (T5 design v2): each card's product over its
     /// own experts (its local ids, [`TpEngine::local_ids`]). `gate`/`up` (`Columns`) give each
     /// card's own values ([`Local`]); `down` (`Rows`) gives each card's `K` half over its experts,
-    /// held as the halves of their sum (card 0's first), as a row-parallel product's.
+    /// held as the halves of their sum (card 0's first), as a row-parallel product's. Several rows
+    /// at once (`A` of `t` rows, ids rows `row..row + t`): each card's product of the `t` rows is one
+    /// op, and `down`'s `[t, N]` halves cross as one exchange (at most 16 rows,
+    /// [`TpEngine::partials_as_halves`]), not one a row.
     #[allow(clippy::too_many_arguments)]
     fn routed_by_expert(
         &mut self,
@@ -1688,8 +1691,8 @@ where
         match mode {
             Routed::Columns => {
                 let made = intern(format!(
-                    "routed product of {} experts, [1, {}]",
-                    row_k[1], dims[1]
+                    "routed product of {} experts, [{}, {}]",
+                    row_k[1], dims[0], dims[1]
                 ));
                 let id = self.name(Placed::Local(Local {
                     ids: [r[0].0, r[1].0],

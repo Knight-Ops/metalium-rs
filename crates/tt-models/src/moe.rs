@@ -303,7 +303,9 @@ pub fn dense_experts<B: Backend>(
 /// scaled by its weight, `down` over the `k` blocks in ascending expert order. The dense form's
 /// operations on the chosen experts' columns, so the same bits: its unchosen columns are computed
 /// apart and weighted zero, and their zero rows of `down` add exact zeros to the same ascending
-/// chain.
+/// chain. Several tokens (a prompt chunk, a batch) go through each routed product together, up to
+/// `burn_tt::routed_rows_max` at once, each row's bits its own product's (`TT_ROUTED_ROWS=0`: a
+/// token at a time).
 pub fn routed_experts<B: Backend>(
     layout: ExpertLayout,
     experts: &DenseExperts<B>,
@@ -339,24 +341,38 @@ pub fn routed_experts<B: Backend>(
         }
         false => vec![ids.clone()],
     };
-    let rows = (0..t)
-        .map(|i| {
-            let xi = if t == 1 {
+    // A chunk's (or a batch's) rows through each routed product at once, as many as one takes
+    // (`burn_tt::routed_rows_max`): row `i` of each is the one-row product of row `i`, bit for bit,
+    // and the activation and weights act element by element, so the same bits as a row at a time
+    // with one op a product (and on two cards one exchange of `down`'s halves) for the rows, not
+    // one a row. One row (decode) is the same ops either way.
+    let at_once = match t > 1 && routed_rows() {
+        true => burn_tt::routed_rows_max(&gate),
+        false => 1,
+    };
+    let groups: Vec<(usize, usize)> = (0..t)
+        .step_by(at_once)
+        .map(|r| (r, at_once.min(t - r)))
+        .collect();
+    let rows = groups
+        .iter()
+        .map(|&(r, n)| {
+            let xi = if n == t {
                 x.clone()
             } else {
-                x.clone().narrow(0, i, 1)
+                x.clone().narrow(0, r, n)
             };
-            let wi = picked.clone().narrow(0, i, 1);
+            let wi = picked.clone().narrow(0, r, n);
             let mut sum: Option<Tensor<B, 2>> = None;
             for ids in &halves {
-                let g = burn_tt::matmul_routed(&xi, &gate, ids, [i, k], block, Routed::Columns)?;
-                let u = burn_tt::matmul_routed(&xi, &up, ids, [i, k], block, Routed::Columns)?;
-                let scaled = act(g, u).reshape([1, k, ff]) * wi.clone().reshape([1, k, 1]);
+                let g = burn_tt::matmul_routed(&xi, &gate, ids, [r, k], block, Routed::Columns)?;
+                let u = burn_tt::matmul_routed(&xi, &up, ids, [r, k], block, Routed::Columns)?;
+                let scaled = act(g, u).reshape([n, k, ff]) * wi.clone().reshape([n, k, 1]);
                 let y = burn_tt::matmul_routed(
-                    &scaled.reshape([1, k * ff]),
+                    &scaled.reshape([n, k * ff]),
                     &down,
                     ids,
-                    [i, k],
+                    [r, k],
                     block,
                     Routed::Rows,
                 )?;
@@ -368,11 +384,32 @@ pub fn routed_experts<B: Backend>(
             sum
         })
         .collect::<Option<Vec<_>>>()?;
-    Some(if t == 1 {
+    Some(if rows.len() == 1 {
         rows.into_iter().next().expect("a row")
     } else {
         Tensor::cat(rows, 0)
     })
+}
+
+/// Whether [`routed_experts`] takes several rows through each routed product at once: on unless
+/// `TT_ROUTED_ROWS=0` (a temporary A/B knob, `docs/plans/inkling-loop.md` C3) or turned off by
+/// [`set_routed_rows`].
+static ROUTED_ROWS: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+
+fn routed_rows_flag() -> &'static std::sync::atomic::AtomicBool {
+    ROUTED_ROWS.get_or_init(|| {
+        std::sync::atomic::AtomicBool::new(std::env::var("TT_ROUTED_ROWS").as_deref() != Ok("0"))
+    })
+}
+
+fn routed_rows() -> bool {
+    routed_rows_flag().load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Turn [`routed_experts`]' rows at once off (a row at a time, as before C3) or back on,
+/// process-wide (`TT_ROUTED_ROWS=0` starts it off).
+pub fn set_routed_rows(on: bool) {
+    routed_rows_flag().store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(test)]

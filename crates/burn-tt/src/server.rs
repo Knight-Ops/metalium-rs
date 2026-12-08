@@ -4248,8 +4248,9 @@ pub(crate) fn top_k_ids(
     )
 }
 
-/// A routed product on the device, without waiting: `a` (`[1, K]` or `[1, k block 32]`) against
-/// the blocks of `b` that row `row` of `ids` names, its first `k` (`Engine::matmul_routed`).
+/// A routed product on the device, without waiting: `a` (`[t, K]` or `[t, k block 32]`, `t` at
+/// most 32) against the blocks of `b` that rows `row..row + t` of `ids` name, their first `k`,
+/// row `i` of the result row `i` of `a`'s (`Engine::matmul_routed`).
 pub(crate) fn matmul_routed(
     device: TtDevice,
     a: BufferId,
@@ -4266,7 +4267,7 @@ pub(crate) fn matmul_routed(
     submit(
         "matmul_routed",
         device,
-        [1, n],
+        [dims_of(a)[0], n],
         move || format!("routed matmul ({mode:?})"),
         {
             let fidelity = crate::matmul_mode::fidelity_override();

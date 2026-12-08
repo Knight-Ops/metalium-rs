@@ -4799,6 +4799,18 @@ pub fn fold_row<B: burn_backend::Backend>(
     ))
 }
 
+/// The most rows one [`matmul_routed`] takes at once with `b` as its weight:
+/// `tt_kernels::tensor::ROUTED_ROWS_MAX` (one tile row), or on two cards 16
+/// (`tt_kernels::tensor::DENSE_ROWS_MAX`: `down`'s halves of the rows cross in their dense form).
+pub fn routed_rows_max<B: burn_backend::Backend, const D: usize>(
+    b: &burn_tensor::Tensor<B, D>,
+) -> usize {
+    match crate::tp::cards_of(b) {
+        0 | 1 => tt_kernels::tensor::ROUTED_ROWS_MAX,
+        _ => tt_kernels::tensor::DENSE_ROWS_MAX,
+    }
+}
+
 /// A routed product on the card as one op (`Session::matmul_routed`; `docs/completed-plans/sparse-moe.md`):
 /// `a` (one row, F32) against the blocks of the whole matrix `b` (`block` tiles each, columns or
 /// rows, `mode`) that row `row` of `ids` (I32) names, its first `k` -- a mixture-of-experts
@@ -4806,6 +4818,12 @@ pub fn fold_row<B: burn_backend::Backend>(
 /// weights, inside a trace. Bit for bit the dense product over the chosen blocks (the unchosen
 /// ones adding exact zeros). `None` on another backend or a shape it does not take, for the caller
 /// to compose.
+///
+/// `a` of `t` rows (at most `tt_kernels::tensor::ROUTED_ROWS_MAX`, a prompt chunk's or a batch's
+/// tokens): row `i` of the `[t, n]` result is row `i` of `a` against the blocks of `ids`' row
+/// `row + i`, bit for bit the one-row product of that row, in one op (`docs/plans/inkling-loop.md`
+/// C3). On two cards with the experts dealt by expert, `down`'s halves of the `t` rows cross as one
+/// exchange.
 pub fn matmul_routed<B: burn_backend::Backend>(
     a: &burn_tensor::Tensor<B, 2>,
     b: &burn_tensor::Tensor<B, 2>,
@@ -4823,8 +4841,8 @@ pub fn matmul_routed<B: burn_backend::Backend>(
             .map(|b| *b)
     }
     let ([ar, ac], [br, bc], [ir, ic]) = (a.dims(), b.dims(), ids.dims());
-    let fits = ar == 1
-        && row < ir
+    let fits = (1..=tt_kernels::tensor::ROUTED_ROWS_MAX).contains(&ar)
+        && row + ar <= ir
         && (1..=ic.min(32)).contains(&k)
         && block > 0
         && match mode {
@@ -4849,7 +4867,7 @@ pub fn matmul_routed<B: burn_backend::Backend>(
         let out = crate::fusion::custom::register(
             "burn-tt:matmul_routed",
             vec![fa, fb, ids.into_primitive()],
-            &[(burn_backend::Shape::new([1, n]), DType::F32)],
+            &[(burn_backend::Shape::new([ar, n]), DType::F32)],
             std::sync::Arc::new(move |desc, h| {
                 let ([a, b, ids], [out]) = desc.as_fixed::<3, 1>();
                 let f =
