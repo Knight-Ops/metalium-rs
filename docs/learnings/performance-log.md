@@ -531,6 +531,12 @@ All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
 
+## Inkling 2 Mini: P0, C8 and C2' measured together after the full gate set (2026-12-09, cards 0 and 1)
+
+`5cdad5c`, performance contract, release, host-timed decode step: **67.969 ms one card** (BFP4, `1796855561`), **73.086
+ms two cards** (BFP8, `1796855732`): from the loop's 79.69 / 90.58, -14.7% / -19.3%. Gates on the same commit: step318,
+step278_inkling, silicon_tp_inkling, silicon_serve, step12_mnist, Qwen4's four layers, conformance: all pass.
+
 ## Inkling 2 Mini: C2', a ragged row gather zeroes its padding, kept (2026-12-09, cards 0 and 1)
 
 The residual mix's stacked states (`Session::gather_rows`, a ragged row count) left their padding rows as the slot held

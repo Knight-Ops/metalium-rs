@@ -469,6 +469,12 @@ at the bench's 64 positions.
   (each edge tile's slot zeroed by an `op::FILL` in the gather, the output declared `Pad::Zero`) pays the mover's
   per-datum fill (all 1,024 datums tested a tile) on the gather's critical path: predicted -2.0 to -2.5 ms (2.5-3.1% /
   2.3-2.9%), under the kill line. Backlog row below.
+- **Full gate set after P0, C8 and C2' (2026-12-09, `5cdad5c`, owner's cadence):** step318 4/4 (card 0),
+  step278_inkling 12/12, silicon_tp_inkling 2/2 (BFP4 halves bit for bit, BFP8 against HuggingFace),
+  silicon_serve::inkling_serves_on_two_cards, step12_mnist 8/8, silicon_tp_qwen4's four layers, conformance 2,975 passed /
+  50 expected / 0 unexpected. Measured together: **67.969 ms one card** (BFP4, `1796855561`), **73.086 ms two cards**
+  (BFP8, `1796855732`), performance contract. The serve gate's long-context trace still refuses its residency plan on
+  card 0 ("transfer side grows past a batch"), as in every serve run since `1796770050`: pre-existing, backlog.
 - [x] **C2' kept (2026-12-09), on by default**, `TT_GATHER_PAD_ZERO` deleted (`tensor::set_gather_pad_zero` stays
   for step316). Performance contract, ABBA (on a base with P0, without C8):
   - one card, BFP4: 69.287 / 71.167 / 71.161 / 69.405 ms (`1796844350`-`1796844863`): **-1.82 ms (-2.55%)**;
