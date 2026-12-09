@@ -650,6 +650,12 @@ fn sim_chips_factory(
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             self.buffers.softmax_rows(&mut self.session, x, mask, scale)
         }
+        fn softmax_short(
+            &mut self,
+            x: burn_tt::BufferId,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.softmax_short(&mut self.session, x)
+        }
         fn rms_norm(
             &mut self,
             a: burn_tt::BufferId,

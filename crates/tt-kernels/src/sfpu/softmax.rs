@@ -25,7 +25,7 @@ use tt_isa::isa::Instruction;
 use super::kernel::{A_ROW, B_ROW, C_ROW, OUT_ROW};
 use super::ops::{chain_link, exact_in_place, kind_sfpu};
 use super::reduce::{combine, finish_rows, Axis, ReduceOp};
-use super::{LReg, LoopPolicy, Program};
+use super::{Cond, Format, LReg, LoopPolicy, Program};
 
 /// Where the row maximum sits in `Dst` while a kernel reads it, its column 0 broadcast: past
 /// `SPILL_ROW`'s 64 rows, inside 32-bit `Dst`'s 512.
@@ -158,6 +158,63 @@ pub fn statistics(rows: &[u32]) -> Vec<Instruction> {
         p.broadcast_col0(r);
     }
     p.finish()
+}
+
+/// `OUT_ROW`'s tile with every datum past its first `rows` rows or `cols` columns (each 1..=32)
+/// set to `+0.0`, the others left as raw bits (`Format::Int32` loads and stores): a plain
+/// softmax's padding written as zeros after its `DIV` (`tensor::softmax_short_rows`), so the
+/// result can claim `Pad::Zero`. A row group wholly past the data is stored zero without a load;
+/// one wholly inside it is not touched; a mixed one has its padding lanes found by the lane's
+/// column (`2 (lane & 7)`, as the reductions mask a ragged edge) and row (`lane >> 3`) and
+/// zeroed. Uses `L0`..`L7` and the lane flags (saved and restored).
+pub fn zero_padding(rows: u32, cols: u32) -> crate::code::Code {
+    assert!(
+        (1..=32).contains(&rows) && (1..=32).contains(&cols),
+        "{rows} rows, {cols} columns of a tile"
+    );
+    let mut p = Program::new();
+    if rows == 32 && cols == 32 {
+        return p.finish_code();
+    }
+    // `L6` = the lane's column within its half, `L7` = its row within its group of four.
+    p.loadi_bits(LReg::L4, 14);
+    p.and(LReg::LANE_X2, LReg::L4, LReg::L6);
+    p.loadi_bits(LReg::L5, (-4i32) as u32);
+    p.mov(LReg::LANE_X2, LReg::L7);
+    p.shr_by(LReg::L5, LReg::L7);
+    for o in (0..64).step_by(2) {
+        // The tensor rows and columns this row group's lanes hold (`reduce::row_offsets`).
+        let first_row = o / 32 * 16 + o % 16 / 4 * 4;
+        let first_col = u32::from(o & 2 != 0) + 16 * ((o / 16) % 2);
+        let tr = rows as i32 - first_row as i32;
+        let tc = cols as i32 - first_col as i32;
+        if tr <= 0 || tc <= 0 {
+            p.store(LReg::ZERO, Format::Int32, OUT_ROW + o);
+            continue;
+        }
+        if tr >= 4 && tc >= 16 {
+            continue;
+        }
+        p.load(LReg::L0, Format::Int32, OUT_ROW + o);
+        if tc < 16 {
+            p.loadi_bits(LReg::L1, tc as u32);
+            p.if_else(
+                Cond::Less(LReg::L6, LReg::L1),
+                |_| {},
+                |p| p.mov(LReg::ZERO, LReg::L0),
+            );
+        }
+        if tr < 4 {
+            p.loadi_bits(LReg::L2, tr as u32);
+            p.if_else(
+                Cond::Less(LReg::L7, LReg::L2),
+                |_| {},
+                |p| p.mov(LReg::ZERO, LReg::L0),
+            );
+        }
+        p.store(LReg::L0, Format::Int32, OUT_ROW + o);
+    }
+    p.finish_code()
 }
 
 /// The finishing program of a statistic: the reduction's fold over columns, then its clamp in
@@ -501,5 +558,41 @@ mod tests {
             }
         }
         assert_ne!(bits(&sum), bits(&folds));
+    }
+
+    /// `zero_padding` on the interpreter: every datum past the first `rows` rows or `cols`
+    /// columns is `+0.0`, every other keeps its bits (NaN payloads, `-0.0` and a subnormal
+    /// included), for row and column counts on both sides of a face's 16 and a load's 4 rows.
+    #[test]
+    fn zero_padding_zeroes_exactly_the_padding() {
+        use super::super::interp::Vector;
+        use tt_isa::dm::face_index;
+        let raw: Vec<u32> = (0..1024u32)
+            .map(|k| match k % 5 {
+                0 => 0x7fc0_0001 + k,
+                1 => 0x8000_0000,
+                2 => 0x0000_0003,
+                _ => k.wrapping_mul(2_654_435_761).rotate_left(7) | 1,
+            })
+            .collect();
+        for rows in [1, 2, 3, 4, 5, 15, 16, 17, 31, 32] {
+            for cols in [1, 2, 7, 8, 15, 16, 17, 25, 31, 32] {
+                let mut v = Vector::new();
+                v.put_tile(OUT_ROW as usize, &raw);
+                v.run(&zero_padding(rows, cols).expand()).unwrap();
+                let got = v.tile(OUT_ROW as usize);
+                for r in 0..32 {
+                    for c in 0..32 {
+                        let i = face_index(r, c);
+                        let want = if r < rows as usize && c < cols as usize {
+                            raw[i]
+                        } else {
+                            0
+                        };
+                        assert_eq!(got[i], want, "{rows} rows, {cols} cols: ({r}, {c})");
+                    }
+                }
+            }
+        }
     }
 }

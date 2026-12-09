@@ -5249,6 +5249,30 @@ pub fn set_softmax_rows(on: bool) {
 pub fn set_softmax_rows_auto() {
     SOFTMAX_ROWS.store(SoftmaxRows::Auto as u8, std::sync::atomic::Ordering::SeqCst);
 }
+/// Whether Burn's plain softmax over rows of at most `32 tt_kernels::tensor::SOFTMAX_SHORT_TILES`
+/// columns runs as one op (`Session::softmax_short`: the maximum, `SUB_EXP`, the sum and `DIV` in
+/// one job a tile row, its padding zeroed), eagerly ([`activation::softmax`]) and on `Tt`'s
+/// fusion stream (`fusion::chain::SOFTMAX`): `docs/plans/inkling-loop.md` C2r. A temporary knob,
+/// **off** until its silicon A/B; `TT_SOFTMAX_SHORT=1` turns it on.
+static SOFTMAX_SHORT: std::sync::LazyLock<std::sync::atomic::AtomicBool> =
+    std::sync::LazyLock::new(|| {
+        std::sync::atomic::AtomicBool::new(
+            std::env::var("TT_SOFTMAX_SHORT").is_ok_and(|v| v == "1"),
+        )
+    });
+
+/// [`SOFTMAX_SHORT`]: whether a short-row plain softmax runs as one op.
+pub fn softmax_short() -> bool {
+    SOFTMAX_SHORT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Turn the short-row softmax as one op on or off, process-wide ([`SOFTMAX_SHORT`]). For gates'
+/// and benches' A/B. Dev-facing.
+#[doc(hidden)]
+pub fn set_softmax_short(on: bool) {
+    SOFTMAX_SHORT.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub use exact_matmul::set_chunk_products as set_exact_matmul_chunk_products;
 mod index;
 pub use index::{kv_write_fused, set_kv_write_fused};
@@ -6231,6 +6255,11 @@ pub mod activation {
         } else {
             t
         };
+        if !log && !negate && dim == 1 {
+            if let Some(p) = softmax_short_rows(t) {
+                return Some(p);
+            }
+        }
         let max = reduce(t, ReduceOp::Max, dim)?;
         if log {
             let shifted = device_eltwise_ungated(kind::SUB, 0.0, t, Some(&max))?;
@@ -6244,6 +6273,57 @@ pub mod activation {
             let sum = reduce(&exp, ReduceOp::Sum, dim)?;
             device_eltwise_ungated(kind_sfpu::DIV, 0.0, &exp, Some(&sum))
         }
+    }
+
+    /// The plain softmax over each row of `t` as one op where [`super::softmax_short`] is on and
+    /// it takes `t` ([`softmax_short_applies`]): bit for bit the composition below, its padding
+    /// zeroed (`Session::softmax_short`).
+    fn softmax_short_rows(t: &TtTensor) -> Option<TtTensor> {
+        if !super::softmax_short() {
+            return None;
+        }
+        let _op = crate::report::enter("tt_softmax", true);
+        softmax_short_last(t)
+    }
+
+    /// Whether `t` (any rank, the softmax over its last dimension) takes the short-row softmax
+    /// as one op: plain F32 storage on a device that keeps tensors in GDDR, the element-wise ops
+    /// on the SFPU (not the matrix mode, whose composition differs), and rows of
+    /// `tt_kernels::tensor::softmax_short_fits`. The knob is not read here.
+    pub(crate) fn softmax_short_applies(t: &TtTensor) -> bool {
+        let shape = t.shape().to_vec();
+        let Some(&cols) = shape.last() else {
+            return false;
+        };
+        let rows = shape.iter().product::<usize>() / cols.max(1);
+        t.dtype() == DType::F32
+            && t.storage_format() == crate::storage::StorageFormat::F32
+            && !shape.contains(&0)
+            && t.is_storable()
+            && crate::server::supports_dram(t.device)
+            && !matches!(
+                crate::server::elementwise_mode(t.device),
+                crate::ElementwiseMode::Matrix { .. }
+            )
+            && tt_kernels::tensor::softmax_short_fits(rows, cols)
+    }
+
+    /// The plain softmax over the last dimension of `t` as one op (`Session::softmax_short`, on
+    /// `t` stored as `[rows, last]`), eagerly and for `Tt`'s fusion stream
+    /// (`fusion::chain::SOFTMAX`): `None` where [`softmax_short_applies`] does not hold.
+    pub(crate) fn softmax_short_last(t: &TtTensor) -> Option<TtTensor> {
+        if !softmax_short_applies(t) {
+            return None;
+        }
+        let d = plain_dram(t);
+        let (id, dims) = crate::server::softmax_short(t.device, d.buffer.id);
+        Some(device_result_shaped(
+            t.device,
+            id,
+            dims,
+            t.shape(),
+            DType::F32,
+        ))
     }
 
     /// Is `t` an F32 matrix on a device that keeps tensors in GDDR, with a

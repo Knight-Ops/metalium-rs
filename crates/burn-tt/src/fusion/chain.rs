@@ -59,6 +59,8 @@ pub(crate) enum Step {
     MeanLast,
     /// The sum over the last dimension.
     SumLast,
+    /// The maximum over the last dimension.
+    MaxLast,
     Recip,
     /// `chain > scalar`, a `Bool`.
     GreaterElem(Expect),
@@ -66,6 +68,7 @@ pub(crate) enum Step {
     MaskFill(Arg, Arg, Expect),
     Mul(Arg, Arg),
     Add(Arg, Arg),
+    Sub(Arg, Arg),
     Div(Arg, Arg),
 }
 
@@ -84,6 +87,8 @@ pub enum ChainKind {
     MulAdd,
     /// `x min(t / (|x| + eps), cap)`, `|x|` the L2 norm over the last dimension: an L2 clip.
     L2Clip,
+    /// Burn's plain `softmax` over the last dimension (`ActivationOps::softmax`'s default).
+    Softmax,
 }
 
 impl ChainKind {
@@ -96,6 +101,7 @@ impl ChainKind {
             ChainKind::RmsNorm => "tt_rms_norm",
             ChainKind::MulAdd => "tt_mul_add",
             ChainKind::L2Clip => "tt_l2_clip",
+            ChainKind::Softmax => "tt_softmax",
         }
     }
 }
@@ -109,6 +115,13 @@ pub(crate) struct Pattern {
     /// Steps whose results may be read after the match: registered with its result
     /// ([`ChainMatch::kept`]). Every other tensor it makes must die inside it.
     pub keep: &'static [usize],
+    /// Whether the pattern is looked for at all (a temporary knob's): `None`, always. Off, its
+    /// fuser closes on a block's first operation, so the stream is fused as without it.
+    pub gate: Option<fn() -> bool>,
+    /// A block's first operation the chain may also pass over ([`MAX_LEAD`]), besides those that
+    /// open another fuser: one that no fuser takes alone, whose block would otherwise run as its
+    /// operations with the chain inside it.
+    pub passes: Option<fn(&OperationIr) -> bool>,
 }
 
 /// Burn's default `sigmoid` (`burn-backend` `ActivationOps::sigmoid`), which burn-fusion 0.21 does
@@ -134,6 +147,8 @@ pub(crate) const SILU_MUL: Pattern = Pattern {
         (10, ChainKind::SiluMul),
     ],
     keep: &[],
+    gate: None,
+    passes: None,
 };
 
 /// Burn's `RmsNorm::forward` (`burn-nn` `norm/rms.rs`) on F32, up to its scale: `x.cast(F32)` and
@@ -151,6 +166,8 @@ pub(crate) const RMS_NORM: Pattern = Pattern {
     ],
     ends: &[(5, ChainKind::RmsNorm)],
     keep: &[],
+    gate: None,
+    passes: None,
 };
 
 /// `a b + c d`, each product read only by the sum: RoPE's `x cos + cat(x2, x1) sin`, which
@@ -165,6 +182,8 @@ pub(crate) const MUL_ADD: Pattern = Pattern {
     ],
     ends: &[(3, ChainKind::MulAdd)],
     keep: &[],
+    gate: None,
+    passes: None,
 };
 
 /// An L2 clip as Burn composes it on `Tt`: `x * (sum(x x) over the last dimension).sqrt()
@@ -186,7 +205,38 @@ pub(crate) const L2_CLIP: Pattern = Pattern {
     ],
     ends: &[(9, ChainKind::L2Clip)],
     keep: &[],
+    gate: None,
+    passes: None,
 };
+
+/// Burn's plain `softmax` over the last dimension as burn-fusion records it
+/// (`ActivationOps::softmax`'s default; `float_detach` records nothing): `max_dim`, the subtraction
+/// of that column, `exp`, `sum_dim` of `e` and the division of `e` by it, every intermediate dying
+/// inside. Inkling's attention residual mix (`softmax(q S^T) S`); a router's softmax over its
+/// experts. One op where the row fits (`tt_kernels::tensor::softmax_short_rows`), bit for bit.
+pub(crate) const SOFTMAX: Pattern = Pattern {
+    steps: &[
+        Step::MaxLast,
+        Step::Sub(Arg::Input(0), Arg::Chain),
+        Step::Exp,
+        Step::SumLast,
+        Step::Div(Arg::Step(2), Arg::Chain),
+    ],
+    ends: &[(5, ChainKind::Softmax)],
+    keep: &[],
+    gate: Some(crate::ops::softmax_short),
+    passes: Some(scales),
+};
+
+/// A product by a scalar: attention's `scores * h^-0.5` before its softmax. No fuser takes it
+/// alone, so the block it opens (the softmax's operations with it, graph-connected) would run as
+/// operations.
+fn scales(operation: &OperationIr) -> bool {
+    matches!(
+        operation,
+        OperationIr::NumericFloat(_, NumericOperationIr::MulScalar(_))
+    )
+}
 
 /// Most operations a block may hold before a chain begins. burn-fusion groups an operation
 /// with the block of the tensors it reads, and a block lasts while any fuser is open: a residual
@@ -376,6 +426,15 @@ impl ChainFuser {
                         input, out, axis, ..
                     }),
                 ),
+            )
+            | (
+                Step::MaxLast,
+                OperationIr::NumericFloat(
+                    _,
+                    NumericOperationIr::MaxDim(ReduceDimOpIr {
+                        input, out, axis, ..
+                    }),
+                ),
             ) if *axis + 1 == input.shape.rank() => {
                 if !p.read(Arg::Chain, input) {
                     return false;
@@ -452,6 +511,10 @@ impl ChainFuser {
             | (
                 Step::Add(a, b),
                 OperationIr::NumericFloat(_, NumericOperationIr::Add(BinaryOpIr { lhs, rhs, out })),
+            )
+            | (
+                Step::Sub(a, b),
+                OperationIr::NumericFloat(_, NumericOperationIr::Sub(BinaryOpIr { lhs, rhs, out })),
             )
             | (
                 Step::Div(a, b),
@@ -558,6 +621,10 @@ impl OperationFuser<TtOptimization> for ChainFuser {
         if self.closed {
             return;
         }
+        if self.pattern.gate.is_some_and(|on| !on()) {
+            self.closed = true;
+            return;
+        }
         if self.step(operation) {
             self.record_end();
             if self.progress.steps == self.pattern.steps.len() {
@@ -565,7 +632,7 @@ impl OperationFuser<TtOptimization> for ChainFuser {
             }
         } else if self.progress.steps == 0
             && self.progress.lead < MAX_LEAD
-            && opens_another_fuser(operation)
+            && (opens_another_fuser(operation) || self.pattern.passes.is_some_and(|p| p(operation)))
         {
             // Not begun: the operation runs as itself, before the chain (a step may have bound
             // an operand before refusing, so the progress starts again).

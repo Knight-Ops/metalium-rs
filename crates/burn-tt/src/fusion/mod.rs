@@ -191,6 +191,9 @@ fn chain_runs(
             let x = context.handles.get_float_tensor::<TtBackend>(&x);
             cap.to_bits() == fill.to_bits() && crate::ops::float::l2_clip_applies(&x, cap as f32)
         }
+        // Where its knob is on (a plan explored with it on may run after it is turned off); its
+        // input, which an operation before the chain may make, is looked at in `execute_chain`.
+        ChainKind::Softmax => crate::ops::softmax_short(),
         _ => true,
     }
 }
@@ -203,12 +206,26 @@ fn execute_chain(
     context: &mut burn_fusion::stream::Context<TtHandle>,
     execution: &burn_fusion::stream::OrderedExecution<TtFusionRuntime>,
 ) {
-    count(m.kind.name());
     for index in 0..m.lead {
         execution
             .operation_within_optimization(index)
             .execute(&mut context.handles);
     }
+    if matches!(m.kind, ChainKind::Softmax) {
+        // The row must take the one op; else the chain's operations as the stream recorded them.
+        let mut x = global(context, &m.inputs[0]);
+        x.status = burn_ir::TensorStatus::ReadOnly;
+        let x = context.handles.get_float_tensor::<TtBackend>(&x);
+        if !crate::ops::activation::softmax_short_applies(&x) {
+            for index in m.lead..m.num_ops {
+                execution
+                    .operation_within_optimization(index)
+                    .execute(&mut context.handles);
+            }
+            return;
+        }
+    }
+    count(m.kind.name());
     let inputs: Vec<_> = m
         .inputs
         .iter()
@@ -259,6 +276,11 @@ fn execute_chain(
             let _op = crate::report::enter(m.kind.name(), true);
             crate::ops::float::float_l2_clip(&inputs[0], eps, scale, cap)
                 .expect("checked by `chain_runs`")
+        }
+        // One op, bit for bit the five ([`chain_runs`] has checked it applies).
+        ChainKind::Softmax => {
+            let _op = crate::report::enter(m.kind.name(), true);
+            crate::ops::activation::softmax_short_last(&inputs[0]).expect("checked by `chain_runs`")
         }
         ChainKind::RmsNorm => {
             let x = &inputs[0];
@@ -869,6 +891,7 @@ impl FusionRuntime for TtFusionRuntime {
             Box::new(ChainFuser::new(&chain::RMS_NORM)),
             Box::new(ChainFuser::new(&chain::MUL_ADD)),
             Box::new(ChainFuser::new(&chain::L2_CLIP)),
+            Box::new(ChainFuser::new(&chain::SOFTMAX)),
         ];
         if chain_fusion() {
             fusers.push(Box::new(DagFuser::default()));

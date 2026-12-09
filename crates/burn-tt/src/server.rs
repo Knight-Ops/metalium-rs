@@ -587,6 +587,11 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// Burn's plain softmax over each row of `x`, as one op, its padding zeroed, left on the
+    /// device (`tt_kernels::session::Session::softmax_short`).
+    fn softmax_short(&mut self, _x: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// `a / sqrt(mean(a a) + eps)` over each row, left on the device
     /// (`tt_kernels::session::Session::rms_norm`), times `gamma` (`[1, cols]`) if given.
     fn rms_norm(
@@ -2542,6 +2547,16 @@ impl DramBuffers {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (tx, tm) = (self.get(x)?.clone(), self.get(mask)?.clone());
         let c = s.softmax_rows(&tx, &tm, scale).map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    pub fn softmax_short<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        x: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let tx = self.get(x)?.clone();
+        let c = s.softmax_short(&tx).map_err(TtError::from)?;
         Ok(self.insert(c))
     }
 
@@ -4594,6 +4609,18 @@ pub(crate) fn rms_stat(device: TtDevice, a: BufferId, eps: f32) -> (BufferId, [u
     )
 }
 
+/// Burn's plain softmax over each row of `x`, `x`'s dims, F32, as one op
+/// (`Engine::softmax_short`), without waiting.
+pub(crate) fn softmax_short(device: TtDevice, x: BufferId) -> (BufferId, [usize; 2]) {
+    submit(
+        "softmax_short",
+        device,
+        dims_of(x),
+        || "plain softmax over short rows".to_string(),
+        move |engine, ids| engine.softmax_short(ids.get(x)?),
+    )
+}
+
 /// An L2 clip of each row, `a`'s dims, F32 (`Engine::l2_clip`), without waiting.
 pub(crate) fn l2_clip(
     device: TtDevice,
@@ -5467,6 +5494,10 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.softmax_rows(&mut *self.session, x, mask, scale)
+    }
+    fn softmax_short(&mut self, x: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.softmax_short(&mut *self.session, x)
     }
     fn rms_norm(
         &mut self,
@@ -6798,6 +6829,10 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
         bufs.softmax_rows(self.fabric.chips[0].session(), x, mask, scale)
+    }
+    fn softmax_short(&mut self, x: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.softmax_short(self.fabric.chips[0].session(), x)
     }
     fn rms_norm(
         &mut self,

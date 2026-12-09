@@ -7734,6 +7734,266 @@ pub fn row_statistic_apply(
     })
 }
 
+/// The widest row, in tiles, whose plain softmax runs as one op ([`softmax_short_rows`]): a job
+/// holds its tile row three times over in L1 (the row, `e` and the result).
+pub const SOFTMAX_SHORT_TILES: usize = 8;
+
+static PROBE_SOFTMAX_SHORT_UNZEROED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control for gates: [`softmax_short_rows`] leaves its padding as `DIV` left it,
+/// though the session still declares it zero (`Session::softmax_short`), so a product along the
+/// softmax's columns sums it. **Results wrong.** Process-wide; never for real work.
+#[doc(hidden)]
+pub fn probe_softmax_short_unzeroed(on: bool) {
+    PROBE_SOFTMAX_SHORT_UNZEROED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether rows of `[rows, cols]` take [`softmax_short_rows`]: 2 to `32 SOFTMAX_SHORT_TILES`
+/// columns, any rows.
+pub fn softmax_short_fits(rows: usize, cols: usize) -> bool {
+    rows > 0 && (2..=32 * SOFTMAX_SHORT_TILES).contains(&cols)
+}
+
+/// Burn's plain softmax over each row of `x` (F32 `[rows, cols]`, `ActivationOps::softmax`'s
+/// default: the row maximum, `exp(x - max)`, its row sum, the division), as one op, its padding
+/// written as zeros (the result claims `Pad::Zero`; `docs/plans/inkling-loop.md` C2r).
+///
+/// One job a tile row, on one unit: the mover reads the tile row once, then four kernels run on
+/// it where it lies in L1 -- the maximum over columns (the reduction's own programs,
+/// `sfpu::reduce::math_programs`, its padding columns masked), `SUB_EXP` by that column, the sum
+/// over columns of `e`, and `DIV` of `e` by the sum (the column broadcast's programs,
+/// `sfpu::ops::code_for_rows_as`, as `Session::eltwise3_as` builds them) -- and the mover writes
+/// the result. Bit for bit [`Session::reduce`], the element-wise ops by their columns, the
+/// second reduction and the division as separate ops, with each statistic's tile and `e`
+/// packed and unpacked in L1 where the separate ops pack and read them in GDDR (raw FP32, as
+/// [`row_statistic_apply`] carries its statistic). The only addition: after `DIV`, every datum
+/// past the tile row's rows or the row's columns is set to `+0.0`
+/// (`sfpu::softmax::zero_padding`; the data's bits untouched), where the separate ops left
+/// whatever `Dst` held; a product whose `K` is the columns (a residual mix's `P S`) then needs
+/// no refill of `P`'s padding. The last tile of a ragged row runs its `DIV` as a kernel of its
+/// own (its columns zeroed too).
+///
+/// Refused unless [`softmax_short_fits`], and where a kernel's programs do not fit.
+pub fn softmax_short_rows(alloc: &mut DramAlloc, x: &DramTensor) -> Result<Work> {
+    use crate::sfpu::kernel::{self as sk, Formats};
+    use crate::sfpu::ops::{code_for_rows_as, kind_sfpu, Broadcast};
+    use crate::sfpu::reduce::{self, Axis, ReduceOp};
+    x.expect("a short-row softmax", Elem::F32)?;
+    if !softmax_short_fits(x.rows, x.cols) {
+        return Err(TensorError::Shape(format!(
+            "a short-row softmax of [{}, {}]: 2 to {} columns",
+            x.rows,
+            x.cols,
+            32 * SOFTMAX_SHORT_TILES
+        )));
+    }
+    let [rt, per] = x.grid();
+    let valid = match x.cols % 32 {
+        0 => 32,
+        v => v as u32,
+    };
+    let fp32 = Formats::FP32;
+    let unzeroed = PROBE_SOFTMAX_SHORT_UNZEROED.load(std::sync::atomic::Ordering::Relaxed);
+    let colwise = |kind: u32, rows: usize, zero: Option<(u32, u32)>| {
+        let zero = zero.filter(|_| !unzeroed);
+        code_for_rows_as(
+            kind,
+            [0.0, 0.0],
+            Broadcast::Col,
+            eltwise_rows(kind, rows),
+            fp32.out.quantized(),
+        )
+        .map(|(operands, code)| match zero {
+            Some((r, c)) => (
+                operands,
+                code.then(crate::sfpu::softmax::zero_padding(r, c)),
+            ),
+            None => (operands, code),
+        })
+        .ok_or_else(|| TensorError::Shape("no column-broadcast program for a softmax".into()))
+    };
+    // Every run of an element-wise kernel here is at most the row's tiles.
+    let sub_exp = Eltwise {
+        kind: kind_sfpu::SUB_EXP,
+        scalar: 0.0,
+        scalar2: 0.0,
+    };
+    let div = Eltwise {
+        kind: kind_sfpu::DIV,
+        ..sub_exp
+    };
+    let (sub_exp_operands, sub_exp_code) = colwise(sub_exp.kind, x.rows, None)?;
+    let group = sfpu_group(sub_exp, Broadcast::Col, sub_exp_operands, false, fp32).min(sfpu_group(
+        div,
+        Broadcast::Col,
+        sub_exp_operands,
+        false,
+        fp32,
+    ));
+    if group < per {
+        return Err(TensorError::Shape(format!(
+            "a short-row softmax of {per} tiles a row: element-wise runs take {group}"
+        )));
+    }
+    let (inputs_max, _) = reduce::math_programs(ReduceOp::Max, Axis::Cols, per, valid);
+    let (inputs_sum, _) = reduce::math_programs(ReduceOp::Sum, Axis::Cols, per, valid);
+    let fin_max = finishing(ReduceOp::Max, Axis::Cols, None).expect("a plain fold");
+    let fin_sum = finishing(ReduceOp::Sum, Axis::Cols, None).expect("a plain fold");
+    let req = {
+        let mut req = crate::l1::Requirements::new(1);
+        let align = tt_isa::dram::ALIGN;
+        let slots = |n: usize| n as u64 * TILE_SLOT;
+        req.scratch("softmax row", slots(per), align, 0..1);
+        req.scratch("softmax maximum", slots(1), align, 0..1);
+        req.scratch("softmax e", slots(per), align, 0..1);
+        req.scratch("softmax sum", slots(1), align, 0..1);
+        req.scratch("softmax out", slots(per), align, 0..1);
+        Arc::new(req)
+    };
+    let plan = req
+        .plan(crate::l1::arena())
+        .map_err(|e| TensorError::Shape(e.to_string()))?;
+    let l1 = crate::l1::Placed::new(req, plan, 0);
+    let [row_at, max_at, e_at, sum_at, out_at] = [
+        "softmax row",
+        "softmax maximum",
+        "softmax e",
+        "softmax sum",
+        "softmax out",
+    ]
+    .map(|n| l1.addr(n));
+    let planned_reduce =
+        reduce::plan_layout(1, per).map_err(|e| TensorError::Shape(e.to_string()))?;
+    let reduction = |inputs: &[Vec<Instruction>], fin: &[Instruction], from: u64, to: u64| {
+        let layout = reduce::Layout {
+            in_at: from,
+            out_at: to,
+            ..planned_reduce.clone()
+        };
+        let (roles, loops) = reduce::roles_code(&layout, inputs, fin);
+        Step::Kernel {
+            roles: Arc::new(roles),
+            init: layout.init.clone(),
+            mop: Box::new([None; 3]),
+            loops: Arc::new(loops),
+            half: None,
+        }
+    };
+    // A column-broadcast kernel over `tiles` tiles at `a_at` by the column at `b_at`.
+    let colwise_kernel = |operands, code: &crate::code::Code, tiles: usize, a_at, b_at, to| {
+        let planned =
+            sk::plan_layout(tiles, operands).map_err(|e| TensorError::Shape(e.to_string()))?;
+        let layout = sk::Layout {
+            tiles,
+            a_at,
+            b_at: Some(b_at),
+            b_once: true,
+            b_per: None,
+            c_at: None,
+            out_at: to,
+            sems: planned.sems,
+            init: planned.init,
+        };
+        let (roles, loops) = sk::roles_code_as(&layout, operands, code, fp32);
+        Ok::<_, TensorError>(Step::Kernel {
+            roles: Arc::new(roles),
+            init: layout.init.clone(),
+            mop: Box::new([None; 3]),
+            loops: Arc::new(loops),
+            half: None,
+        })
+    };
+    let out = DramTensor::alloc_elem(alloc, x.rows, x.cols, Elem::F32)?;
+    let (rx, ro) = (x.tensor_ref(), out.tensor_ref());
+    let empty = |what: &'static str| Step::List {
+        what,
+        entries: Vec::new(),
+    };
+    let mut jobs = Vec::with_capacity(rt);
+    for k in 0..rt {
+        let rows = match (k + 1 == rt, x.rows % 32) {
+            (true, r) if r != 0 => r,
+            _ => 32,
+        };
+        let gather = vec![
+            [
+                record::READ_RUN,
+                (k * per) as u32,
+                per as u32,
+                row_at as u32,
+                0,
+                per as u32,
+                0,
+                0,
+            ],
+            rx.encode()[0],
+            rx.encode()[1],
+        ];
+        let scatter = vec![
+            [
+                record::WRITE_RUN,
+                (k * per) as u32,
+                per as u32,
+                out_at as u32,
+                0,
+                0,
+                0,
+                0,
+            ],
+            ro.encode()[0],
+            ro.encode()[1],
+        ];
+        let mut job = vec![
+            Step::List {
+                what: "softmax row gather",
+                entries: gather,
+            },
+            reduction(&inputs_max, &fin_max, row_at, max_at),
+            // A block is a list, a kernel and a list (`execution_groups`): two empty lists
+            // between kernels, the one closing a block and the one opening the next.
+            empty("softmax maximum"),
+            empty("softmax sub_exp"),
+            colwise_kernel(sub_exp_operands, &sub_exp_code, per, row_at, max_at, e_at)?,
+            empty("softmax e"),
+            empty("softmax sum"),
+            reduction(&inputs_sum, &fin_sum, e_at, sum_at),
+            empty("softmax summed"),
+            empty("softmax div"),
+        ];
+        // `DIV`, its padding zeroed: the whole row with the last tile's columns where the row
+        // is one tile or whole tiles, else the tiles before the last, then the last.
+        let ragged = valid < 32 && per > 1;
+        let head = if ragged { per - 1 } else { per };
+        let zero = (rows < 32 || (!ragged && valid < 32))
+            .then_some((rows as u32, if ragged { 32 } else { valid }));
+        let (operands, code) = colwise(div.kind, x.rows, zero)?;
+        job.push(colwise_kernel(operands, &code, head, e_at, sum_at, out_at)?);
+        if ragged {
+            let last = (head as u64) * TILE_SLOT;
+            let (operands, code) = colwise(div.kind, x.rows, Some((rows as u32, valid)))?;
+            job.push(empty("softmax divided"));
+            job.push(empty("softmax last tile"));
+            job.push(colwise_kernel(
+                operands,
+                &code,
+                1,
+                e_at + last,
+                sum_at,
+                out_at + last,
+            )?);
+        }
+        job.push(Step::List {
+            what: "softmax row scatter",
+            entries: scatter,
+        });
+        share_semaphore_init(&mut job);
+        jobs.push(job);
+    }
+    let desc = crate::graph::OpDesc::new("softmax_short_rows", [x], [&out]);
+    Ok(Work { out, jobs, desc })
+}
+
 /// Rotary position embedding in the rotate-half layout, as one op: `x cos + rotate(x) sin` over
 /// the `[rows, cols]` block `x`, whose columns are heads of `head` columns each, `cos` and `sin`
 /// laid out as `x` is (each head's table row), `sin` carrying `rotate_half`'s sign. `rotate(x)`

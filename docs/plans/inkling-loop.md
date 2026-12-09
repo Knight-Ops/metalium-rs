@@ -383,7 +383,7 @@ the profile's spans, inside the stop rule's band, so the loop continues only whi
 | Rank | Card | Target | Predicted gain | State |
 |--:|---|---|--:|---|
 | ~~1~~ | ~~C7 Zero blocks: each card reads only its experts' blocks~~ | two cards, decode | predicted -3 to -5 ms | **killed 2026-12-09: -0.32 ms (-0.43%)**, 73.144 / 73.146 against 73.461 / 73.460 (`1796857471`-`1796858336`, BFP8, performance contract); the BFP8 corruption's cause recorded (silicon-operating-notes, "GDDR keeps stale bytes") |
-| 2 | The residual mixes' imbalance (C2's remainder) | both, decode | 120 entries, 8.8 ms; the imbalance share needs `skew.tsv` | unbounded: bound first |
+| 2 | C2r The residual mixes' softmax as one op (C2's remainder) | both, decode | bounded: no imbalance (one unit an entry); -1.5 to -2.6 ms (2.2-3.8% of 67.97, 2.1-3.6% of 73.09) | built, ttsim gated (`step321`), knob `TT_SOFTMAX_SHORT=1` off; silicon ABBA queued |
 | 3 | The router (top-k and id remap as one op) | both, decode | 48 entries, 3.2 / 3.6 ms; at most ~0.5 ms if one entry a visit goes | likely under 1% |
 
 If C7 dies and the residual mix's bound is under 1%, the coupled-valley trigger fires: the vertical slice (section 4)
@@ -484,7 +484,9 @@ at the bench's 64 positions.
 - **Span:** 120 entries a step, each `matmul + mul_scalar + max_dim + chain + sum_dim + div + matmul` plus its padding
   fill on **one unit**: **8.70 ms** on one card, 9.31 ms on two (P1, P2). Each reads 300 KB (`S`, the stacked block
   outputs, F32, one tile row of 72 tiles) at 4.8 GB/s; 35% issuing, 40% starving, 12% computing (P5).
-- **Second workload:** Qwen4's hyper-connections' read (80 a token), the same `softmax(q Sᵀ) S` over a short stack.
+- **Second workload:** ~~Qwen4's hyper-connections' read (80 a token), the same `softmax(q Sᵀ) S` over a short
+  stack.~~ Corrected 2026-12-09 (C2r): `qwen4/hyper.rs` mixes its streams with sigmoids and a mean, no softmax and no
+  stacked product; it shares only the stacked row gather. A router's softmax over its experts is C2r's second workload.
 - **Contract:** bit for bit. Only the second product, `P S` (`[1, n] x [n, 2304]`, `K = n`), is split, by its 72 output
   column tiles over units; each column's accumulation order is unchanged. The scores (`K = 2304` into one tile) stay on
   one unit, because splitting their `K` changes the sum's order (a contract lever, not this card). The padding fill is
@@ -552,6 +554,55 @@ at the bench's 64 positions.
   dirt in `S`'s padding (`P`'s zero `K` padding hides it, infinities and NaNs included).
   Predicted on the card: most of the measured bound (-2.66 ms), the zero reads (~1k mover cycles an
   edge tile) instead of the refill's entry.
+
+### C2r. The residual mixes' softmax as one op (C2's remainder, 2026-12-09)
+
+Bounded from P1 (`1796856054`, one card, BFP4) and P2 (`1796856509`, two cards, BFP8), performance contract, and
+P5's batch timeline (`1796701824`, `pipeline.tsv`). No card was touched for this card.
+
+- **Span:** 120 entries a step (`matmul + mul_scalar + max_dim + sub_exp + sum_dim + div + fill-pad`), sums 8.797 ms
+  (P1) and 8.782 ms (P2): span 73.3 us an entry (barrier 1.0, kernels 9.8, control 6.8, data 44.7, push 34.0,
+  overlapping); 324 KB read (78 reads), 16 KB written.
+- **Decomposition (an entry, P1; P2 the same per entry):**
+
+  | Part | us an entry | ms a step | How |
+  |---|--:|--:|---|
+  | Unit imbalance | 0 | 0 | the entry runs on one unit: slowest = median (72.3 us), `skew.tsv` |
+  | Release latency (barrier) | 1.0 | 0.12 | ops.tsv `barrier` |
+  | Start (reserve to first issue) | 1.4 | 0.17 | P5 batch 0 |
+  | The scores `q Sᵀ` (300 KB on one unit, issue-bound) | ~23 | ~2.8 | P5 batch 0, reserve 1.4 to T0 pop 24.7 us; `K` = 2304 into one tile, kept on one unit for the sum's order |
+  | Five one-tile ops (`mul_scalar`, max, `SUB_EXP`, sum, `DIV`) | ~28 | ~3.4 | P5 batches 1-5, ~5.6 us apart; each a GDDR round trip (NC write, B read) and a kernel switch; arithmetic under 0.5 us each |
+  | Tail: `P`'s padding refill, the write and drain | ~16 | ~1.9 | the refill alone ~10-12 us (an eager `fill-pad list`: 14.4 us span, 12.0 data, median of 1,061) |
+
+  Control and data are not separate levers here: the entry is a serial chain of one-tile batches on one unit, so
+  their time is the batches' round trips.
+- **Lever (bit for bit, ADR 0005):** Burn's plain softmax over short rows as one op
+  (`tt_kernels::tensor::softmax_short_rows`, `Session::softmax_short`): one job a tile row reads the row once and
+  runs the four programs the separate ops run (the maximum, `SUB_EXP` by it, the sum, `DIV` by it) on L1 slots, as
+  `row_statistic_apply` (E2') does; after `DIV` an SFPU fragment (`sfpu::softmax::zero_padding`) zeroes the
+  padding datums, and the output claims `Pad::Zero`, so `P S` refills nothing. Four of the entry's batches and the
+  refill become one batch with four kernel switches. **Bound: -1.5 to -2.6 ms (2.2-3.8% of 67.97 one card, 2.1-3.6%
+  of 73.09 two cards)**, over the 0.7 ms stop line. Not taken: the scale folded in too (~0.67 ms more, its own
+  card), the scores' `S` reads spread over units (~1.2-1.8 ms, high work), the scores split over `K` (a contract
+  lever).
+- **Second workload:** a router's softmax over its experts (rows of up to 256 columns, 8 tiles): step321's toy
+  router over 256 experts traces 5 entries with the knob off and 2 with it on.
+- [x] **Built (ttsim), knob off until the silicon ABBA.** `TT_SOFTMAX_SHORT=1` or `burn_tt::set_softmax_short`
+  (`#[doc(hidden)]`). Eagerly `activation::softmax` routes a plain F32 softmax over rows of 2 to 256 columns there;
+  on `Tt`'s fusion stream the pattern `fusion::chain::SOFTMAX` (`max_dim`, `sub`, `exp`, `sum_dim`, `div`, burn's
+  default softmax) runs it, passing over one leading `mul_scalar` (attention's scale), whose block would otherwise
+  run as operations with the softmax inside it. Where the row does not fit (or the matrix element-wise mode is on)
+  the five operations run as before. The `Tt` mesh engine runs it as a row op. Gate `step321_softmax_short` (ttsim,
+  6 tests): 18 shapes (decode rows of 2-32 columns of every special pattern, ragged tile rows, rows of up to 8 tiles)
+  bit for bit the four separate ops over NaN-primed slots, every padding datum `+0.0`; `P S` and the product of two
+  short softmaxes along `K` bit for bit with 0 transfer packets (1 and 3 with the refill); eager `TtBackend` bit for
+  bit the knob off (5 one-op jobs) and within step32's burn-flex bound; the residual mix over 3 and 5 states and a
+  router over 32 and 256 experts traced on `Tt` bit for bit `TtBackend` and the knob off, **the mix's entry 12 parts
+  to 8, its refill gone**; on ttsim's two-card mesh (`TpEngine`) the replicated one op is the composition bit for
+  bit; negative control (`tensor::probe_softmax_short_unzeroed`: the zeros skipped, the claim
+  kept) leaves 111-125 padding datums non-zero and breaks the product. Neighbours step310, step311, step313,
+  step315, step316, step318 pass.
+- [ ] **Silicon ABBA** (the caller's): one card BFP4 and two cards BFP8, knob on against off.
 
 ### C3. A chunk's rows through the MoE together (prefill)
 
@@ -1020,7 +1071,7 @@ at the bench's 64 positions.
 
 | Item | Measured span | Why backlog | Promote if |
 |---|---|---|---|
-| A row gather's padding declared zero (C2's remainder) | 120 refills of `S` a step before `P S`: 2.32 ms alone + part of 27 merged entries; upper bound -2.66 ms (-3.34%, `1796759542` against `1796759720`) | The fill moves into the gather at the mover's per-datum `FILL` cost: -2.0 to -2.5 ms predicted | A fast row-only `FILL` in the mover (the padding rows' face tails as contiguous stores, ~1k cycles a tile instead of ~8k), measured with the other fills it would speed (the 48 L2-clip entries' fills); Qwen4's hyper-connection reads (the same stacked gather) as the second workload |
+| A row gather's padding declared zero (C2's remainder) | 120 refills of `S` a step before `P S`: 2.32 ms alone + part of 27 merged entries; upper bound -2.66 ms (-3.34%, `1796759542` against `1796759720`) | **Done: kept as C2' (2026-12-09, -1.82 / -1.93 ms).** The softmax's own refill of `P` and its four one-tile ops: C2r | C2r's ABBA |
 | Two-card MoE glue: the id remap and the halves' sum fused | remap +0.7 ms in the router entry, exchanges 0.67 ms, ~1.4 ms in all (P2, meter) | Predicted 4.7 ms; measured 1.4; after C1 ~1.1 (router entry 3.83 against one card's 3.32, exchanges 0.59, `1796757350`) | A later re-profile shows it larger |
 | Shared-input projections as one product | -2 to -3 ms | Borderline | C4 lands and the barriers are what remains |
 | Relative bias rows into the attention op | 1.67 ms | Under 3% | |

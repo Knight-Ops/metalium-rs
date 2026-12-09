@@ -10159,6 +10159,45 @@ impl<T: Transport> Session<T> {
         self.execute_on(work, units, RESET_BUDGET)
     }
 
+    /// Whether [`Session::softmax_short`] takes `x`: F32 rows that
+    /// [`tensor::softmax_short_fits`], with `SUB_EXP` and `DIV` on their own (precise) programs in
+    /// this session's math mode, as the separate ops would run them.
+    pub fn softmax_short_takes(&self, x: &DramTensor) -> bool {
+        use crate::sfpu::ops::kind_sfpu;
+        let exact = |kind: u32| {
+            let op = tensor::Eltwise {
+                kind,
+                scalar: 0.0,
+                scalar2: 0.0,
+            };
+            op.in_mode(self.math).kind == kind
+        };
+        x.elem == tensor::Elem::F32
+            && tensor::softmax_short_fits(x.rows, x.cols)
+            && exact(kind_sfpu::SUB_EXP)
+            && exact(kind_sfpu::DIV)
+    }
+
+    /// Burn's plain softmax over each row of `x` (`[rows, cols]`, F32) as one op
+    /// ([`tensor::softmax_short_rows`]: one job a tile row, the maximum, `SUB_EXP`, the sum and
+    /// `DIV` on the row where it lies in L1): bit for bit [`Session::reduce`] (`Max`), `SUB_EXP`
+    /// by its column, [`Session::reduce`] (`Sum`) and `DIV` by its column, its padding zeroed and
+    /// claimed so (`Pad::Zero`). Refused unless [`Session::softmax_short_takes`].
+    pub fn softmax_short(&mut self, x: &DramTensor) -> Result<DramTensor, TensorError> {
+        if !self.softmax_short_takes(x) {
+            return Err(TensorError::Shape(format!(
+                "a short-row softmax of {:?} [{}, {}] in {:?}",
+                x.elem, x.rows, x.cols, self.math
+            )));
+        }
+        let alloc = &mut self.dram_state()?.alloc;
+        let work = tensor::softmax_short_rows(alloc, x)?;
+        let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        out.set_pad(tensor::Pad::Zero);
+        Ok(out)
+    }
+
     /// How [`Session::softmax_rows`]' passes reach the output (`crate::softmax::Mode`): `SUB_EXP`
     /// written once and divided ([`Mode::Written`], the default), or computed twice and never
     /// written ([`Mode::Recompute`], as first built). The same bits either way.
