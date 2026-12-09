@@ -31,6 +31,13 @@
 //!   comparison across cores within the stamps' own resolution, `CROSS_CORE_SLACK`). The
 //!   detail costs a product's span at most 1.5x `Ops`'s. Its control: the same traces under `Ops`
 //!   tell no batches.
+//! * **A barrier's release taken apart** (`Detail::Release`, `docs/plans/inkling-loop.md` P0b):
+//!   on a captured chain over every tile, each op's release is taken apart in every replay that
+//!   stamps it, on the last unit to arrive and on unit 0 (`ReleaseSample`): the last unit's parts
+//!   (its moves landing, its arrival's round trip, its sight of the release, the tail after it)
+//!   sum to its wait exactly, which holds only if every phase is stamped inside its barrier and in
+//!   order; and unit 0's phases are in order. Its control: the same trace under `Ops` takes no
+//!   release apart.
 //! * **Negative control:** with the window off, the long trace overflows the stamp buffer. The run
 //!   goes on (profiling never fails one), and the trace is reported as overflowed and uncovered. That
 //!   is what the window exists to avoid.
@@ -604,4 +611,63 @@ fn a_streamed_pairs_batches_keep_the_credit_protocols_order() {
             s.free(t).unwrap();
         }
     }
+}
+
+#[test]
+fn a_barriers_release_is_taken_apart() {
+    use burn_tt::profile::Detail;
+    keep_barriers();
+    with_device(every_tile(), |d| {
+        for detail in [Detail::Release, Detail::Ops] {
+            profile_mode(
+                d,
+                Some(ProfileOptions {
+                    detail,
+                    ..ProfileOptions::default()
+                }),
+            )
+            .unwrap();
+            let trace = traced_chain(&d, 50);
+            let ops = trace.ops().unwrap().len();
+            let mut replays = 0;
+            let p = loop {
+                trace.run(inputs()).unwrap();
+                replays += 1;
+                let p = report(&d);
+                let (_, t) = p.device.traces.iter().next().expect("the trace is known");
+                assert_eq!(t.overflowed, 0, "a window outran the buffer");
+                if t.covered() == ops {
+                    break p;
+                }
+                assert!(replays < 64, "{} of {ops} covered", t.covered());
+            };
+            let (_, t) = p.device.traces.iter().next().unwrap();
+            assert_eq!(t.unit_mismatches, 0, "a unit's stamps did not line up");
+            let samples: Vec<_> = t.releases.iter().flatten().collect();
+            if detail == Detail::Ops {
+                assert!(samples.is_empty(), "the ops detail takes no release apart");
+                profile_mode(d, None).unwrap();
+                continue;
+            }
+            eprintln!("{}", p.summary());
+            let taken = t.releases.iter().filter(|r| !r.is_empty()).count();
+            assert!(
+                taken * 10 >= ops * 9,
+                "{taken} of {ops} ops' releases taken apart"
+            );
+            for r in &samples {
+                assert!(r.units > 1, "{r:?}");
+                // The last unit's parts are its wait, stamp for stamp.
+                let end = if r.coordinator_last {
+                    r.drain + r.arrival + r.sight + r.acks + r.multicast + r.tail
+                } else {
+                    r.drain + r.arrival + r.sight + r.tail
+                };
+                assert_eq!(end, r.wait, "{r:?}");
+            }
+            let tsv = p.device.release_tsv(&|id| id.to_string());
+            assert!(tsv.lines().count() > taken, "a line an op");
+            profile_mode(d, None).unwrap();
+        }
+    });
 }

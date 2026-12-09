@@ -1184,9 +1184,11 @@ fn barrier(
         y,
         addr: dm::BARRIER_COUNTER as u32,
     };
+    use tt_isa::mailbox::trace::release as at;
     let reached = |v: u32| (v.wrapping_sub(target) as i32) >= 0;
     let coordinator = release && me == (x, y);
     if arrive && phase != WAIT {
+        release_mark(at::ISSUE, 0);
         noc::issue(
             Niu::Noc0,
             &Command::AtomicIncrement {
@@ -1202,6 +1204,7 @@ fn barrier(
     // An arrival lands before its wait; another unit's split arrival before its pending wait.
     if arrive && (phase != ARRIVE || coordinator) {
         noc::wait(BARRIER_TXN);
+        release_mark(at::LANDED, 0);
     }
     if phase == ARRIVE && !(coordinator && reached(publish_rd(dm::BARRIER_COUNTER))) {
         *pending_slot() = Some(Pending {
@@ -1215,21 +1218,27 @@ fn barrier(
     if coordinator {
         // The coordinator: its counter is in its own L1. It releases only what it arrives at,
         // which the host makes every barrier, so each release is a later target.
+        let mut turn = Turn::new();
         loop {
             publish();
             if reached(rd(dm::BARRIER_COUNTER)) {
+                turn.mark(at::DETECT);
                 break;
             }
+            turn.missed();
             pump(PUMP_TURN);
         }
         return if arrive { self::release(me, target) } else { Ok(()) };
     }
+    let mut turn = Turn::new();
     if release {
         loop {
             publish();
             if reached(rd(M.at(dm::BARRIER_RELEASE))) {
+                turn.mark(at::SEEN);
                 return Ok(());
             }
+            turn.missed();
             pump(PUMP_TURN);
         }
     }
@@ -1249,7 +1258,67 @@ fn barrier(
         noc::wait(BARRIER_TXN);
         publish();
         if (rd(M.at(dm::BARRIER_POLL)).wrapping_sub(target) as i32) >= 0 {
+            turn.mark(at::SEEN);
             return Ok(());
+        }
+        turn.missed();
+    }
+}
+
+/// Whether this barrier's phases are stamped (`dm::trace_mode::RELEASE`, the profile mode's
+/// release detail): set by its entry, only in an image with stamps, on RISCV B. In local data RAM,
+/// set before the first list.
+#[link_section = ".local"]
+static mut METER: bool = false;
+
+/// Stamp barrier phase `phase` with `cycles` (`mailbox::trace::RELEASE`), when [`METER`] is set.
+/// Nothing in an image without stamps, nor on NC.
+#[inline(always)]
+fn release_mark(phase: u32, cycles: u32) {
+    // SAFETY: one core, no interrupts.
+    if STAMPS && !IS_NC && unsafe { METER } {
+        release_mark_now(phase, cycles);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn release_mark_now(phase: u32, cycles: u32) {
+    use tt_isa::mailbox::trace as ev;
+    let detail = phase | cycles.min(ev::RELEASE_CYCLES_MAX) << ev::RELEASE_CYCLES_SHIFT;
+    trace(true, ev::RELEASE, detail);
+}
+
+/// A barrier wait's checks under [`METER`]: when the last check that had not seen the target was
+/// made, so the one that does can stamp how long it may have lagged. Nothing when not metered.
+struct Turn(Option<u32>);
+
+impl Turn {
+    #[inline(always)]
+    fn new() -> Self {
+        Self(None)
+    }
+
+    #[inline(always)]
+    fn metered() -> bool {
+        // SAFETY: one core, no interrupts.
+        STAMPS && !IS_NC && unsafe { METER }
+    }
+
+    /// A check that has not seen the target.
+    #[inline(always)]
+    fn missed(&mut self) {
+        if Self::metered() {
+            self.0 = Some(wall_clock());
+        }
+    }
+
+    /// The check that has: stamp `phase` with the cycles since the last missed one (0 if none).
+    #[inline(never)]
+    fn mark(&self, phase: u32) {
+        if Self::metered() {
+            let lag = self.0.map_or(0, |t| wall_clock().wrapping_sub(t));
+            release_mark_now(phase, lag);
         }
     }
 }
@@ -1280,8 +1349,10 @@ fn reached(v: u32, target: u32) -> bool {
 #[cold]
 #[inline(never)]
 fn release(me: (u8, u8), target: u32) -> Result<(), u32> {
+    use tt_isa::mailbox::trace::release as at;
     let (before, expected) = *last_release();
     while noc::wr_acks().wrapping_sub(before) < expected {}
+    release_mark(at::ACKS, 0);
     let n = rd(dm::BARRIER_RECTS).min(dm::BARRIER_RECTS_MAX);
     if n == 0 {
         return Ok(());
@@ -1305,6 +1376,7 @@ fn release(me: (u8, u8), target: u32) -> Result<(), u32> {
         .map_err(|_| dm::error::ALIGNMENT)?;
         noc::issue_multicast(&regs);
     }
+    release_mark(at::RELEASED, 0);
     *last_release() = (start, acks);
     Ok(())
 }
@@ -1758,6 +1830,16 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             // Everything this unit moved before it has landed.
             noc::wait(TXN);
             publish();
+            if STAMPS && !IS_NC {
+                // Its phases stamped under the release detail, when the entry itself is.
+                let word = trace_word();
+                // SAFETY: one core, no interrupts.
+                unsafe {
+                    METER = word & dm::trace_mode::RELEASE != 0
+                        && word & dm::trace_mode::MODE != 0
+                        && in_window();
+                }
+            }
             // SAFETY: one core, no interrupts.
             let phase = if SPLIT_BUILT && unsafe { SPLIT } {
                 ARRIVE
@@ -2650,6 +2732,7 @@ pub extern "Rust" fn firmware_main() -> ! {
     unsafe {
         AHEAD = None;
         OUTER = None;
+        METER = false;
     }
     if SPLIT_BUILT {
         // SAFETY: as above.

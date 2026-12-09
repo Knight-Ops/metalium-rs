@@ -2907,8 +2907,8 @@ fn op_stamps(
     uc: &trace::UnitCapture,
     calls: &trace::CallIndex,
     range: core::ops::Range<usize>,
-) -> [u32; 3] {
-    use crate::profile_mode::{Detail, ProfileOptions};
+) -> [u32; crate::profile_mode::DETAILS] {
+    use crate::profile_mode::{Detail, ProfileOptions, DETAILS};
     let options = |detail| ProfileOptions {
         detail,
         ..ProfileOptions::default()
@@ -2917,8 +2917,9 @@ fn op_stamps(
         options(Detail::Ops),
         options(Detail::Full),
         options(Detail::Pipeline),
+        options(Detail::Release),
     ];
-    let mut count = [0u32; 3];
+    let mut count = [0u32; DETAILS];
     let mut log_words = 0u32;
     let mut nc_words = 0u32;
     let mut add = |entries: &[[u32; 8]]| {
@@ -2931,6 +2932,7 @@ fn op_stamps(
             if head == tt_isa::dm::op::WAIT && entries[i][1] == tt_isa::dm::WAIT_PREFETCH {
                 count[0] += 2;
                 count[2] += 2;
+                count[3] += 2;
             }
             use tt_isa::dataflow::{Action, Stream};
             if head == tt_isa::dm::op::CB
@@ -6062,7 +6064,7 @@ impl<T: Transport> Session<T> {
                     .map(|(u, s)| s..u.stream.len())
                     .collect(),
                 barrier: self.units.len() > 1,
-                stamps: [0; 3],
+                stamps: [0; crate::profile_mode::DETAILS],
                 bytes: Default::default(),
                 unit_bytes: Vec::new(),
                 ahead: std::mem::take(&mut self.prefetch_lists),
@@ -7741,7 +7743,7 @@ impl<T: Transport> Session<T> {
         // Each op's alone, so in parallel.
         if !park {
             let stamps = crate::barriers::parallel_map(&ops, |op| {
-                let mut most = [0u32; 3];
+                let mut most = [0u32; crate::profile_mode::DETAILS];
                 for ((uc, calls), range) in units.iter().zip(&calls).zip(&op.entries) {
                     let s = op_stamps(uc, calls, range.clone());
                     most = core::array::from_fn(|d| most[d].max(s[d]));

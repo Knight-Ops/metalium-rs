@@ -129,6 +129,11 @@ pub mod trace_mode {
     /// runs inside the window, and disarms it for the others, through NC's own [`super::TRACE`]
     /// word (`Mover::NC.at(TRACE)`), whose mode bits stay zero: NC never stamps.
     pub const NC_LOG: u32 = 1 << 9;
+    /// Flag, with `OPS`: B also stamps each stamped barrier's phases
+    /// (`crate::mailbox::trace::RELEASE`): its arrival issued and landed, and the release, from
+    /// unit 0's sight of the count through its multicast to each unit's sight of the release.
+    /// The profile mode's release detail (`tt_kernels::profile_mode::Detail::Release`).
+    pub const RELEASE: u32 = 1 << 10;
 
     /// Is an entry headed by `op` stamped in `OPS` mode?
     pub const fn ops_stamped(op: u32) -> bool {

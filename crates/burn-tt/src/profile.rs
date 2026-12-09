@@ -42,6 +42,12 @@
 //! * `nc.tsv` (`TT_PROFILE_DETAIL=pipeline` only): every trace op's units, one per line: whether it
 //!   sent strips on (a multicast sender), B's sent batches and credits, and where its NC's time went,
 //!   from NC's entry log (`tt_kernels::profile_mode::NcStats`; `summary.md` has a table by label).
+//! * `release.tsv` (`TT_PROFILE_DETAIL=release` only): every trace op's barrier release taken
+//!   apart on the last unit to arrive and on unit 0, each on its own clock: the last unit's moves
+//!   landing, its arrival's round trip, its sight of the release and its lag, unit 0's sight of
+//!   the count, acknowledgement wait and multicast, and the multicast's flight estimated
+//!   (`tt_kernels::profile_mode::ReleaseSample`; `summary.md` has the sums). The profile image
+//!   has no split barriers, so its barriers wait whole.
 //!
 //! `TT_PROFILE_DETAIL=full` stamps every data entry too (fewer ops per replay window);
 //! `TT_PROFILE_DETAIL=pipeline` adds each streamed batch's steps on every unit. A
@@ -161,7 +167,7 @@ impl Profile {
     }
 
     /// Write `summary.md`, `ops.tsv`, `skew.tsv`, `channels.tsv`, `tails.tsv`, `replays.tsv` and `trace.json` into
-    /// `dir`, creating it, and `entries.tsv`, `pipeline.tsv` and `nc.tsv` when their detail recorded
+    /// `dir`, creating it, and `entries.tsv`, `pipeline.tsv`, `nc.tsv` and `release.tsv` when their detail recorded
     /// them.
     pub fn write(&self, dir: &Path) -> std::io::Result<()> {
         let name = |id: u64| self.name(id);
@@ -188,6 +194,14 @@ impl Profile {
         {
             std::fs::write(dir.join("pipeline.tsv"), self.device.pipeline_tsv(&name))?;
             std::fs::write(dir.join("nc.tsv"), self.device.nc_tsv(&name))?;
+        }
+        if self
+            .device
+            .traces
+            .values()
+            .any(|t| t.releases.iter().any(|r| !r.is_empty()))
+        {
+            std::fs::write(dir.join("release.tsv"), self.device.release_tsv(&name))?;
         }
         std::fs::write(dir.join("trace.json"), self.device.chrome_trace(&name))
     }
@@ -235,13 +249,14 @@ pub(crate) fn session_text<T: tt_device::Transport>(s: &tt_kernels::session::Ses
 }
 
 /// The profile mode's settings from the environment: `TT_PROFILE_DETAIL=full` for every entry,
-/// `pipeline` for each streamed batch's steps, `TT_PROFILE_PUSH=0` for no math-role push totals
+/// `pipeline` for each streamed batch's steps, `release` for each barrier's release taken apart, `TT_PROFILE_PUSH=0` for no math-role push totals
 /// (`ProfileOptions::push`).
 pub fn options_from_env() -> ProfileOptions {
     ProfileOptions {
         detail: match std::env::var("TT_PROFILE_DETAIL").as_deref() {
             Ok("full") => Detail::Full,
             Ok("pipeline") => Detail::Pipeline,
+            Ok("release") => Detail::Release,
             _ => Detail::Ops,
         },
         push: std::env::var("TT_PROFILE_PUSH").as_deref() != Ok("0"),

@@ -68,7 +68,15 @@ pub enum Detail {
     /// keep batch tables (`tt_isa::mailbox::trace_word::BATCHES`) that B stamps after the kernel,
     /// six events a batch, so a window holds fewer ops. The movers stamp as in `Ops`.
     Pipeline = 2,
+    /// [`Detail::Ops`], and each barrier's phases on every unit (`trace_mode::RELEASE`): its
+    /// arrival issued and landed, unit 0's sight of the count, its last release's acknowledgements
+    /// and its multicast, and each unit's sight of the release ([`ReleaseSample`], `release.tsv`).
+    /// Up to five more events a barrier.
+    Release = 3,
 }
+
+/// The profile details, in [`Detail`]'s order: what a trace op's stamp counts are indexed by.
+pub const DETAILS: usize = 4;
 
 /// The profile mode's settings ([`crate::session::Session::profile_mode`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +114,7 @@ impl ProfileOptions {
             Detail::Ops => m::OPS,
             Detail::Pipeline => m::OPS | m::CREDITS | m::NC_LOG,
             Detail::Full => m::FULL,
+            Detail::Release => m::OPS | m::RELEASE,
         }
     }
 
@@ -117,12 +126,14 @@ impl ProfileOptions {
     /// base (`BATCH_BASE`); the caller counts their times, six a batch.
     pub fn stamps(&self, op: u32) -> u32 {
         let waits = matches!(op, op::KERNEL | op::KERNEL_WAIT);
-        let marks = if op == op::BARRIER { 2 } else { 0 };
+        // A barrier's phases under the release detail: at most five, on unit 0.
+        let phases = if self.detail == Detail::Release { 5 } else { 0 };
+        let marks = if op == op::BARRIER { 2 + phases } else { 0 };
         let base = u32::from(waits && self.detail == Detail::Pipeline);
         marks
             + base
             + match self.detail {
-                Detail::Ops if !tt_isa::dm::trace_mode::ops_stamped(op) => 0,
+                Detail::Ops | Detail::Release if !tt_isa::dm::trace_mode::ops_stamped(op) => 0,
                 Detail::Pipeline if !tt_isa::dm::trace_mode::ops_stamped_with(op, true) => 0,
                 _ if waits && self.push => 6,
                 _ => 3,
@@ -357,7 +368,9 @@ impl OpTime {
             + self.read_ahead
             + self.credit;
         match detail {
-            Detail::Ops | Detail::Pipeline => self.data = self.span.saturating_sub(known),
+            Detail::Ops | Detail::Pipeline | Detail::Release => {
+                self.data = self.span.saturating_sub(known)
+            }
             Detail::Full => {
                 self.data = data;
                 self.other = self.span.saturating_sub(known + data);
@@ -620,6 +633,7 @@ struct BarrierSpan {
     arrive: u64,
     totals: [u64; 3],
     writer: u64,
+    release: ReleasePhases,
 }
 
 /// B's wait for its writer since the last barrier. A begin of a wait still
@@ -683,6 +697,7 @@ pub fn unit_times(
                     arrive: t,
                     totals: std::mem::take(&mut totals),
                     writer: std::mem::take(&mut writer),
+                    release: ReleasePhases::default(),
                 });
             }
             Event::Entry {
@@ -694,8 +709,14 @@ pub fn unit_times(
                     arrive,
                     totals,
                     writer,
+                    release,
                 } = open.take()?;
-                pairs.push((arrive, t, totals, writer));
+                pairs.push((arrive, t, totals, writer, release));
+            }
+            Event::Release { phase, cycles } => {
+                if let Some(b) = open.as_mut() {
+                    b.release.see(phase, cycles, t.saturating_sub(b.arrive));
+                }
             }
             Event::Entry { begin, op, arg } if op | arg << 8 == m::WRITER_WAIT => {
                 writer += writing.stamp(begin, t);
@@ -710,7 +731,7 @@ pub fn unit_times(
     let mut count = 0u32;
     for b in seq {
         if hi == 0 || (lo <= count && count < hi) {
-            let (arrive, release, [push, drain, words], writer) = pairs.next()?;
+            let (arrive, release, [push, drain, words], writer, phases) = pairs.next()?;
             if let (Some(k), Some(s)) = (b.arrival_of, since) {
                 out.push((
                     k as usize,
@@ -722,6 +743,7 @@ pub fn unit_times(
                         drain,
                         words,
                         writer,
+                        release: phases,
                     },
                 ));
             }
@@ -1827,10 +1849,124 @@ pub struct UnitBarrier {
     pub counts: u32,
 }
 
+/// One unit's barrier phases in a replay under [`Detail::Release`] (`tt_isa::mailbox::trace::RELEASE`),
+/// each when it was stamped, in cycles since the unit's arrival at the barrier (its `BARRIER`
+/// entry's begin), on its own clock; `None` where it stamped none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReleasePhases {
+    /// Its arrival about to be issued: its moves have landed.
+    pub issue: Option<u64>,
+    /// Its arrival acknowledged.
+    pub landed: Option<u64>,
+    /// Unit 0: its sight of the count, and the most it may have lagged (its check before's age).
+    pub detect: Option<(u64, u64)>,
+    /// Unit 0: its last release's acknowledgements in.
+    pub acks: Option<u64>,
+    /// Unit 0: its multicast issued.
+    pub released: Option<u64>,
+    /// Another unit: its sight of the release, and the most it may have lagged.
+    pub seen: Option<(u64, u64)>,
+}
+
+impl ReleasePhases {
+    fn see(&mut self, phase: u32, cycles: u64, at: u64) {
+        use tt_isa::mailbox::trace::release as p;
+        match phase {
+            p::ISSUE => self.issue = Some(at),
+            p::LANDED => self.landed = Some(at),
+            p::DETECT => self.detect = Some((at, cycles)),
+            p::ACKS => self.acks = Some(at),
+            p::RELEASED => self.released = Some(at),
+            p::SEEN => self.seen = Some((at, cycles)),
+            _ => {}
+        }
+    }
+}
+
+/// One op's release in one replay ([`Detail::Release`]), in cycles: its shortest wait (the last
+/// unit to arrive, whose wait is the release's latency) taken apart on that unit's own clock, and
+/// unit 0's part on unit 0's. No two tiles' clocks are compared; the multicast's flight is what is
+/// left ([`ReleaseSample::flight`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReleaseSample {
+    /// The units that arrived.
+    pub units: u16,
+    /// The last unit to arrive (the shortest wait), and whether it was unit 0.
+    pub last: u16,
+    pub coordinator_last: bool,
+    /// Its wait: arrival to release.
+    pub wait: u64,
+    /// Of `wait`: its moves landing (and its arrival's `READ_BYTES` mark) before its arrival.
+    pub drain: u64,
+    /// Its arrival's atomic increment, issued to acknowledged: a round trip to unit 0.
+    pub arrival: u64,
+    /// From its arrival acknowledged to its sight of the release (unit 0: of its own count).
+    pub sight: u64,
+    /// The most its sight may have lagged: its check before's age.
+    pub sight_lag: u64,
+    /// From its sight (unit 0: its multicast issued) to its entry's end.
+    pub tail: u64,
+    /// Unit 0: the most its sight of the count may have lagged the last arrival.
+    pub detect_lag: u64,
+    /// Unit 0: its sight to its last release's acknowledgements in.
+    pub acks: u64,
+    /// Unit 0: those in to its multicast issued.
+    pub multicast: u64,
+}
+
+impl ReleaseSample {
+    /// The multicast's flight to the last unit, estimated (0 when unit 0 was last): what its sight
+    /// took less unit 0's acknowledgement wait and multicast, half each sight's lag bound (the
+    /// expected lag of a check made at a uniform time) and the arrival's way there (half its round
+    /// trip, which `sight` counts from its return). Signed: an estimate.
+    pub fn flight(&self) -> i64 {
+        if self.coordinator_last {
+            return 0;
+        }
+        self.sight as i64 + self.arrival as i64 / 2
+            - self.acks as i64
+            - self.multicast as i64
+            - (self.detect_lag / 2) as i64
+            - (self.sight_lag / 2) as i64
+    }
+
+    /// One replay's op from its units' times: `None` without unit 0's phases or a last unit's.
+    pub fn of(times: &[UnitTime]) -> Option<Self> {
+        let coord = times.iter().find(|t| t.release.detect.is_some())?;
+        let last = times.iter().min_by_key(|t| t.wait)?;
+        let (r, c) = (&last.release, &coord.release);
+        let (detect, detect_lag) = c.detect?;
+        let (acks, released) = (c.acks?, c.released?);
+        let (issue, landed) = (r.issue?, r.landed?);
+        let coordinator_last = last.unit == coord.unit;
+        let (sight_at, sight_lag, sight_end) = match coordinator_last {
+            true => (detect, detect_lag, released),
+            false => {
+                let (at, lag) = r.seen?;
+                (at, lag, at)
+            }
+        };
+        Some(Self {
+            units: times.len() as u16,
+            last: last.unit,
+            coordinator_last,
+            wait: last.wait,
+            drain: issue,
+            arrival: landed.saturating_sub(issue),
+            sight: sight_at.saturating_sub(landed),
+            sight_lag,
+            tail: last.wait.saturating_sub(sight_end),
+            detect_lag,
+            acks: acks.saturating_sub(detect),
+            multicast: released.saturating_sub(acks),
+        })
+    }
+}
+
 /// One unit's time on one op of a replay, from its own stamps, so no two tiles' clocks are
 /// compared: its work, from its previous barrier's release to its arrival at the op's, and its
 /// wait there for the slowest unit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UnitTime {
     pub unit: u16,
     pub work: u64,
@@ -1844,6 +1980,8 @@ pub struct UnitTime {
     /// Of `work`, B's waits for its writer to drain (`tt_isa::dm::trace_mode::WRITER_WAIT`,
     /// [`OpTime::writer`] on this unit): stamped in [`Detail::Ops`] and [`Detail::Pipeline`].
     pub writer: u64,
+    /// Its barrier's phases ([`Detail::Release`] only).
+    pub release: ReleasePhases,
 }
 
 /// One unit's medians on one op over the replays that stamped it ([`TraceSamples::unit_medians`]).
@@ -1872,6 +2010,8 @@ pub struct TraceSamples {
     pub units: Vec<Vec<UnitTime>>,
     /// Units' replays whose barrier stamps did not line up with their streams: not attributed.
     pub unit_mismatches: u32,
+    /// [`Detail::Release`]: per op, its release taken apart, once per replay that stamped it.
+    pub releases: Vec<Vec<ReleaseSample>>,
     /// [`Detail::Full`]: per op, unit 0's entries by kind ([`attribute_entries`]), summed over the
     /// replays that stamped it (`samples[k].len()` of them).
     pub entries: Vec<EntryCosts>,
@@ -2023,6 +2163,7 @@ impl Profiler {
             TraceSamples {
                 samples: vec![Vec::new(); ops.len()],
                 units: vec![Vec::new(); ops.len()],
+                releases: vec![Vec::new(); ops.len()],
                 reads: vec![Vec::new(); ops.len()],
                 pipes: vec![Vec::new(); ops.len()],
                 pipe_batches: vec![Vec::new(); ops.len()],
@@ -2230,6 +2371,8 @@ impl Profiler {
                     if detail == Detail::Pipeline {
                         t.pipelines(units, lo, hi);
                     }
+                    // This replay's units by op, for its releases.
+                    let mut replay: BTreeMap<usize, Vec<UnitTime>> = BTreeMap::new();
                     for (u, events) in units.iter().enumerate() {
                         let Some(seq) = t.unit_barriers.get(u).filter(|s| !s.is_empty()) else {
                             continue;
@@ -2239,10 +2382,20 @@ impl Profiler {
                                 for (k, time) in times {
                                     if let Some(s) = t.units.get_mut(k) {
                                         s.push(time);
+                                        if detail == Detail::Release {
+                                            replay.entry(k).or_default().push(time);
+                                        }
                                     }
                                 }
                             }
                             None => t.unit_mismatches += 1,
+                        }
+                    }
+                    for (k, times) in replay {
+                        if let (Some(r), Some(s)) =
+                            (ReleaseSample::of(&times), t.releases.get_mut(k))
+                        {
+                            s.push(r);
                         }
                     }
                 } else if let (Some(time), Some(s)) =
@@ -3727,6 +3880,115 @@ impl ProfileReport {
         out
     }
 
+    /// [`Detail::Release`]: every trace op's release taken apart ([`ReleaseSample`]), one line an
+    /// op, each part's median over the replays that stamped it, in microseconds, with the share of
+    /// replays in which unit 0 arrived last.
+    pub fn release_tsv(&self, name: &dyn Fn(u64) -> String) -> String {
+        let mut out = String::from(
+            "source\tindex\tlabel\twhat\tunits\tsamples\tcoordinator_last\twait_us\tdrain_us\t\
+             arrival_us\tsight_us\tsight_lag_us\ttail_us\tdetect_lag_us\tacks_us\tmulticast_us\t\
+             flight_us\n",
+        );
+        for (&id, t) in &self.traces {
+            let source = name(id);
+            for (i, (o, rs)) in t.ops.iter().zip(&t.releases).enumerate() {
+                if rs.is_empty() {
+                    continue;
+                }
+                let m = |f: fn(&ReleaseSample) -> u64| self.us(median(rs.iter().map(f).collect()));
+                let mut flights: Vec<i64> = rs.iter().map(ReleaseSample::flight).collect();
+                flights.sort_unstable();
+                let flight = flights[flights.len() / 2] as f64 * self.us(1);
+                let last =
+                    rs.iter().filter(|r| r.coordinator_last).count() as f64 / rs.len() as f64;
+                let _ = writeln!(
+                    out,
+                    "{source}\t{i}\t{}\t{}\t{}\t{}\t{last:.2}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{flight:.3}",
+                    o.label,
+                    o.what,
+                    median(rs.iter().map(|r| r.units as u64).collect()),
+                    rs.len(),
+                    m(|r| r.wait),
+                    m(|r| r.drain),
+                    m(|r| r.arrival),
+                    m(|r| r.sight),
+                    m(|r| r.sight_lag),
+                    m(|r| r.tail),
+                    m(|r| r.detect_lag),
+                    m(|r| r.acks),
+                    m(|r| r.multicast),
+                );
+            }
+        }
+        out
+    }
+
+    /// [`ProfileReport::release_tsv`]'s parts summed over each trace's ops (medians, ms a replay),
+    /// unit 0 last and not apart: `None` without [`Detail::Release`] samples.
+    pub fn release_summary(&self, name: &dyn Fn(u64) -> String) -> Option<String> {
+        let mut out = String::new();
+        for (&id, t) in &self.traces {
+            if t.releases.iter().all(Vec::is_empty) {
+                continue;
+            }
+            let _ = writeln!(
+                out,
+                "\nRelease latency taken apart (`release.tsv`, {}): per op the last unit's wait, each \
+                 part its median over replays, summed over ops, ms a replay. `sight` runs from the \
+                 last arrival acknowledged to its sight of the release; `flight` is estimated (what \
+                 sight leaves after unit 0's parts, half of each lag bound and half the arrival's \
+                 round trip).\n",
+                name(id)
+            );
+            out.push_str(
+                "| last unit | ops | wait | drain | arrival | sight | sight lag | tail | unit 0 detect lag | acks | multicast | flight |\n\
+                 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|\n",
+            );
+            for coordinator in [true, false] {
+                let ops: Vec<&Vec<ReleaseSample>> = t
+                    .releases
+                    .iter()
+                    .filter(|rs| {
+                        !rs.is_empty()
+                            && (rs.iter().filter(|r| r.coordinator_last).count() * 2 > rs.len())
+                                == coordinator
+                    })
+                    .collect();
+                let sum = |f: fn(&ReleaseSample) -> u64| {
+                    ops.iter()
+                        .map(|rs| self.us(median(rs.iter().map(f).collect())))
+                        .sum::<f64>()
+                        / 1e3
+                };
+                let flight: f64 = ops
+                    .iter()
+                    .map(|rs| {
+                        let mut f: Vec<i64> = rs.iter().map(ReleaseSample::flight).collect();
+                        f.sort_unstable();
+                        f[f.len() / 2] as f64 * self.us(1)
+                    })
+                    .sum::<f64>()
+                    / 1e3;
+                let _ = writeln!(
+                    out,
+                    "| {} | {} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {flight:.3} |",
+                    if coordinator { "unit 0" } else { "another" },
+                    ops.len(),
+                    sum(|r| r.wait),
+                    sum(|r| r.drain),
+                    sum(|r| r.arrival),
+                    sum(|r| r.sight),
+                    sum(|r| r.sight_lag),
+                    sum(|r| r.tail),
+                    sum(|r| r.detect_lag),
+                    sum(|r| r.acks),
+                    sum(|r| r.multicast),
+                );
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     /// Every measured trace op's reads in each eighth of its span, one line an eighth, tab-separated
     /// ([`ReadBins`]): the rate of its own units and of units reading ahead, its own units still at
     /// work, and the capacity left unused in its tail ([`ProfileReport::tail_slack`]).
@@ -4043,6 +4305,9 @@ impl ProfileReport {
                 );
             }
             out.push('\n');
+        }
+        if let Some(release) = self.release_summary(name) {
+            out.push_str(&release);
         }
         out
     }
@@ -4989,6 +5254,7 @@ mod tests {
             drain: 0,
             words: 0,
             writer: 0,
+            release: ReleasePhases::default(),
         };
         assert_eq!(
             unit_times(&v, &sat_out(), 5, 0, 0),
@@ -5030,6 +5296,114 @@ mod tests {
         assert_eq!(unit_times(&x, &sat_out(), 5, 2, 5), None, "one stamp over");
     }
 
+    /// A barrier's phase stamp (`ev::RELEASE`) at `t` with `cycles` in its detail.
+    fn phase(phase: u32, cycles: u32, t: u64) -> TraceEvent {
+        e(ev::RELEASE, phase | cycles << ev::RELEASE_CYCLES_SHIFT, t)
+    }
+
+    #[test]
+    fn a_release_is_taken_apart_on_the_last_unit_and_unit_0() {
+        use ev::release as p;
+        // Unit 0 arrives at 50 (its moves land by 54, its atomic round trip 4), sees its count
+        // at 130 with its check before 6 cycles old, has its acks at 132 and its multicast out at
+        // 140, and ends the entry at 142: a wait of 92.
+        let mut u0 = vec![e(ev::LIST_BEGIN, 1, 0)];
+        u0.push(e(ev::ENTRY_BEGIN, op::BARRIER, 50));
+        u0.extend([
+            phase(p::ISSUE, 0, 54),
+            phase(p::LANDED, 0, 58),
+            phase(p::DETECT, 6, 130),
+            phase(p::ACKS, 0, 132),
+            phase(p::RELEASED, 0, 140),
+        ]);
+        u0.push(e(ev::ENTRY_END, op::BARRIER, 142));
+        // Unit 1, last, on its own clock: arrives at 1000, issues at 1010, its atomic back at
+        // 1030 (a round trip of 20), sees the release at 1060 with its check before 8 old, ends at
+        // 1063.
+        let mut u1 = vec![e(ev::LIST_BEGIN, 1, 900)];
+        u1.push(e(ev::ENTRY_BEGIN, op::BARRIER, 1000));
+        u1.extend([
+            phase(p::ISSUE, 0, 1010),
+            phase(p::LANDED, 0, 1030),
+            phase(p::SEEN, 8, 1060),
+        ]);
+        u1.push(e(ev::ENTRY_END, op::BARRIER, 1063));
+        let seq = [UnitBarrier {
+            arrival_of: Some(0),
+            counts: 1,
+        }];
+        let since = |u: &[TraceEvent], unit| unit_times(u, &seq, unit, 0, 0).unwrap()[0].1;
+        let (t0, t1) = (since(&u0, 0), since(&u1, 1));
+        assert_eq!(
+            t1.release,
+            ReleasePhases {
+                issue: Some(10),
+                landed: Some(30),
+                seen: Some((60, 8)),
+                ..ReleasePhases::default()
+            }
+        );
+        assert_eq!(t0.release.detect, Some((80, 6)));
+        let r = ReleaseSample::of(&[t0, t1]).unwrap();
+        assert_eq!(
+            r,
+            ReleaseSample {
+                units: 2,
+                last: 1,
+                coordinator_last: false,
+                wait: 63,
+                drain: 10,
+                arrival: 20,
+                sight: 30,
+                sight_lag: 8,
+                tail: 3,
+                detect_lag: 6,
+                acks: 2,
+                multicast: 8,
+            }
+        );
+        // Flight: its sight 30 and half its round trip 10, less unit 0's acks 2 and multicast 8,
+        // and half each lag (3 and 4).
+        assert_eq!(r.flight(), 30 + 10 - 2 - 8 - 3 - 4);
+        // Unit 0 last (unit 1's wait the longer): its own parts, no flight.
+        let slow = UnitTime { wait: 200, ..t1 };
+        let r = ReleaseSample::of(&[t0, slow]).unwrap();
+        assert!(r.coordinator_last);
+        assert_eq!(
+            (
+                r.wait,
+                r.drain,
+                r.arrival,
+                r.sight,
+                r.sight_lag,
+                r.tail,
+                r.flight()
+            ),
+            (92, 4, 4, 72, 6, 2, 0)
+        );
+        // Without unit 0's phases (the ops detail), nothing.
+        let plain = |t: UnitTime| UnitTime {
+            release: ReleasePhases::default(),
+            ..t
+        };
+        assert_eq!(ReleaseSample::of(&[plain(t0), plain(t1)]), None);
+        // The detail asks for the stamps, and counts them in a barrier's budget.
+        let release = ProfileOptions {
+            detail: Detail::Release,
+            ..ProfileOptions::default()
+        };
+        assert_ne!(release.trace_mode() & tt_isa::dm::trace_mode::RELEASE, 0);
+        assert_eq!(
+            release.trace_mode() & tt_isa::dm::trace_mode::MODE,
+            tt_isa::dm::trace_mode::OPS
+        );
+        assert_eq!(
+            release.stamps(op::BARRIER),
+            ProfileOptions::default().stamps(op::BARRIER) + 5
+        );
+        assert_eq!(release.stamps(op::READ), 0);
+    }
+
     #[test]
     fn a_units_work_over_replays_gives_its_median_and_its_10th_and_90th_percentiles() {
         // Eleven replays of one unit, in no order: 10..=110 us of work.
@@ -5041,6 +5415,7 @@ mod tests {
             drain: 0,
             words: 0,
             writer: 0,
+            release: ReleasePhases::default(),
         });
         let mut t = TraceSamples {
             units: vec![replays.to_vec()],
@@ -5273,6 +5648,7 @@ mod tests {
             drain: 0,
             words: 0,
             writer,
+            release: ReleasePhases::default(),
         };
         let t = TraceSamples {
             ops: vec![
@@ -5349,6 +5725,7 @@ mod tests {
             drain: 1,
             words: 0,
             writer: 0,
+            release: ReleasePhases::default(),
         };
         let t = TraceSamples {
             ops: vec![

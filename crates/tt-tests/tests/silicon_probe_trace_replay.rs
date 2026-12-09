@@ -344,6 +344,7 @@ fn account(
             | Event::BatchRepeat
             | Event::NcRecord { .. }
             | Event::NcLost { .. }
+            | Event::Release { .. }
             | Event::Role { .. }
             | Event::Unknown(_) => {
                 if open.is_none() {

@@ -913,6 +913,28 @@ at the bench's 64 positions.
   workload with independent successors: wide parallel branches, a mixture's experts as separate ops).
 
 
+### P0b. The barrier release's latency
+
+- **Span:** the release latency, each entry's shortest wait: median 1.42 us, ~4.2 ms a step at the median (P0's
+  Phase 1, profile `1796827025`, one card). P0's mechanism #2. The profile image has no split barriers, so its
+  barriers wait whole and its barrier and control overstate the shipped step by ~2 ms.
+- **Phase 1, the meter (built 2026-12-09, awaiting its silicon run):** `TT_PROFILE_DETAIL=release`
+  (`profile_mode::Detail::Release`, `dm::trace_mode::RELEASE`). B stamps each stamped barrier's phases
+  (`mailbox::trace::RELEASE`): its arrival issued and acknowledged; on unit 0 its sight of the count (with its check
+  before's age, the most the sight lagged), its last release's acknowledgements in and its multicast issued; on
+  every other unit its sight of the release (with its lag). The host takes each op's release apart on the last unit
+  to arrive and on unit 0, each on its own clock (`ReleaseSample`, `release.tsv`, a table in `summary.md`): the last
+  unit's drain (its moves landing), its arrival's round trip, its sight, its lag and its tail, which sum to its wait;
+  unit 0's detection lag, acknowledgement wait and multicast; and the multicast's flight, estimated. Compiled out of
+  the safe image (`dm_b` byte for byte the same) and of NC; the profile `dm_b` +588 bytes (420 left). Gate:
+  `silicon_profile_mode::a_barriers_release_is_taken_apart` (the last unit's parts sum to its wait exactly in every
+  sample; the ops detail takes nothing apart).
+- **What the code shows before the numbers:** every wait loop (unit 0's on its counter, the others' on their release
+  words) issues up to one queued prefetch read between checks (`pump(PUMP_TURN)`, ~0.27 us an issue on silicon), so
+  each sight may lag by up to one issue; the meter's lag columns measure it.
+- **Phase 2:** only once the meter's numbers are in: the cheapest release that keeps the safety properties, behind a
+  temporary knob, with a ttsim gate and a negative control.
+
 ### Backlog (under 3% on today's data; each with its promotion condition)
 
 | Item | Measured span | Why backlog | Promote if |

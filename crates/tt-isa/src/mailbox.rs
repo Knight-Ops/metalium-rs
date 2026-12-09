@@ -347,6 +347,36 @@ pub mod trace {
     /// [`BATCH_TIME`]s: T0's [`super::ROLE_TOTAL_WORDS`], then T1's, then T2's, each in units of
     /// `1 << PUSH_UNIT_SHIFT`, rounded, saturated at [`DETAIL_MAX`].
     pub const BATCH_TOTAL: u32 = 33;
+    /// RISCV B, inside a stamped `BARRIER` entry with `crate::dm::trace_mode::RELEASE`: one phase
+    /// of the barrier, the detail `phase | cycles << RELEASE_CYCLES_SHIFT` (`cycles` saturated at
+    /// [`RELEASE_CYCLES_MAX`]): [`release::ISSUE`], [`release::LANDED`], [`release::DETECT`],
+    /// [`release::ACKS`], [`release::RELEASED`], [`release::SEEN`].
+    pub const RELEASE: u32 = 34;
+    /// Where a [`RELEASE`] detail's cycles start.
+    pub const RELEASE_CYCLES_SHIFT: u32 = 3;
+    /// The most cycles a [`RELEASE`] detail holds.
+    pub const RELEASE_CYCLES_MAX: u32 = DETAIL_MAX >> RELEASE_CYCLES_SHIFT;
+
+    /// A [`RELEASE`] stamp's phase (its detail's low bits). Each is stamped as it happens, on the
+    /// stamping unit's own clock.
+    pub mod release {
+        /// The unit's arrival is about to be issued (its moves have landed); cycles 0.
+        pub const ISSUE: u32 = 0;
+        /// The arrival's atomic increment has been acknowledged; cycles 0.
+        pub const LANDED: u32 = 1;
+        /// Unit 0 has seen its counter reach the target; cycles: since its check before, which
+        /// had not (0 at the first check): the most its sight lagged the last arrival's landing.
+        pub const DETECT: u32 = 2;
+        /// Unit 0's last release's acknowledgements are in, before its multicast; cycles 0.
+        pub const ACKS: u32 = 3;
+        /// Unit 0's multicast of the release has been issued; cycles 0.
+        pub const RELEASED: u32 = 4;
+        /// Another unit has seen its release word (or, polling, unit 0's counter) reach the
+        /// target; cycles: since its check before, which had not (0 at the first).
+        pub const SEEN: u32 = 5;
+        /// The bits a phase takes.
+        pub const MASK: u32 = 7;
+    }
     /// A batch log record's header flag: the run had more batches than the record holds.
     pub const BATCH_TRUNCATED: u32 = 1 << 15;
     /// A batch log record's header flag: T0's and T2's batch counts differ.

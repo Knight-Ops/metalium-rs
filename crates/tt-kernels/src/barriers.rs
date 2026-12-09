@@ -2129,7 +2129,7 @@ mod tests {
                     .map(|(u, s)| s..u.stream.len())
                     .collect(),
                 barrier: true,
-                stamps: [0; 3],
+                stamps: [0; crate::profile_mode::DETAILS],
                 bytes: Default::default(),
                 unit_bytes: Vec::new(),
                 ahead: Vec::new(),
