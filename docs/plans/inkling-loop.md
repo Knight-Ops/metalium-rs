@@ -205,6 +205,27 @@ at 4.8 GB/s: its time is one unit's reads and fixed costs, not arithmetic.
   1,024 positions 2,508 MB; a `Step` 175-238 MB), and a 2,048 cache's traces already take 11.34 GiB (1.71 GiB free).
   The context ceiling is the chunk traces' size, which follows from the per-row MoE (C3).
 
+### 1.6 Entry census (2026-12-09, P1 `1796754853`, one card; P2 `1796757350` alike)
+
+Owner, 2026-12-09: the op count is the largest lever, so every turn reports entries a step beside ms, and cards come from
+this census. A decode step is **3,691 entries** (two cards 3,731), ~77 a visit over 48 visits; barrier and control
+**25.5 ms (29.5%)**, ~6.9 us an entry; the median entry 15 us, 2,234 entries under 20 us (25.4 ms). Rule of thumb: 100
+entries taken out ≈ 0.7 ms plus the data they moved. **About 1,930 entries (52%) are glue around the products,
+~28 ms (35%):**
+
+| Class | Entries | a visit | Span ms | barrier + control ms | Largest kinds |
+|---|--:|--:|--:|--:|---|
+| Norm entries | 476 | 9.9 | 9.02 | 2.62 | `rms_norm` rms divide gather 241, `rms_norm + rms_norm` 56, `rms_norm + float_mul + float_cast` 48 |
+| Native repacks alone | 429 | 8.9 | 7.85 | 1.54 | `float_reshape + float_scatter_nd` BF16 repack + scatter 96 (C6), `tt_l2_clip` 96 (1.95 ms), `float_cat` 96, `rms_norm` 60 |
+| Lone element-wise | 391 | 8.2 | 4.10 | 1.58 | `float_mul` 239, `float_add` 104, `float_cast` 48 |
+| Packed rows (a product's `A` packed by itself) | 367 | 7.7 | 2.57 | 1.23 | after `rms_norm` 124, `float_matmul` 147, `matmul_routed` 96 |
+| Copy / fill / gather lists alone | 267 | 5.6 | 4.57 | 1.70 | `float_matmul` fill-pad list 93 (C2), `float_cat` row gather list 56 |
+
+Cards from it (ranked in section 3): **E1** a product's packed `A` written by its producer (C4's packed twin, made
+generic: 367 entries); **E2** the norm as one entry with its packed row and `γ` (~300 of 476 + 124 packed rows);
+**E3** native repacks left to views (429, C6 takes 96); **E4** the lone element-wise into neighbours (C4's lever,
+regressed as built); **E5** fill lists into their gathers (C2's remainder, 93).
+
 ## 2. Regime
 
 | Test (skill, Phase 2) | One card | Two cards | Verdict |
