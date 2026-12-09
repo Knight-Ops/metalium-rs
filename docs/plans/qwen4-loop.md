@@ -1,0 +1,532 @@
+# Qwen4-35B-A3B: the improvement loop
+
+Status: **planned** (2026-12-09, branch `qwen4-loop`). Measurements done; no card executed yet.
+
+The optimization skill (`.agents/skills/optimization/SKILL.md`) applied to Qwen4-35B-A3B's decode and prefill on two
+cards. It covers floors, a profile split into the skill's three buckets, synthetic ablations, a regime
+classification, then ranked hypothesis cards and the loop that takes them. Two aims, in the owner's words: generic
+improvements, and **fewer ops for the whole model**. Every card therefore states the entries it takes out of a step
+(or a chunk) beside its milliseconds, and names the second workload it serves (ADRs 0001, 0003, 0004). It follows
+[inkling-loop.md](inkling-loop.md), whose census, kill line and vertical slice it shares: Qwen4's MoE visit is that
+slice's second workload.
+
+**Contract with every number.** Every number here is under the performance contract
+([ADR 0006](../adr/0006-two-numeric-contracts-reference-and-performance.md)):
+
+- every matrix BFP8;
+- the routed experts BFP8 on two cards (cards 0 and 1, T5: experts dealt by id, each card's routed `down` a `K`
+  half), everything else replicated;
+- the router and the shared expert's gate F32, the embedding BF16;
+- the DeltaNet state and the streams F32;
+- the PLE n-gram table on the host (ADR 0007).
+
+**Bench setup.** Host-timed steps are `silicon_bench_models::qwen4_traced_generation` run as
+`cargo xtask bench --device 0`:
+
+- on `TtBackend` unless a row says `Tt`, `TT_TOPOLOGY=tp:0,1`;
+- `Shapes::new(64, &[8, 16])`, 32-token greedy runs of the prompt set's first prompt, medians over 93 steps;
+- release, block choices pinned (`TT_BLOCK_CHOICES=target/qwen4-loop/blocks.tsv`), `TT_PROBE_TRACE_DIGEST=1`.
+
+Inside the contract only bit-equivalent schedules (ADR 0005). A lever that changes order is in
+[Contract levers](#contract-levers-not-in-the-loop), not in the loop.
+
+**Trees.** Section 1's profile and ablations are on `c68c980` (inkling-loop C3). The baseline pair B3/B4, the
+pipeline profile P2 and `Tt`'s profile P3 are on `2c1d744`, which adds Inkling's C6 (the KV write as one segment
+scatter) and the slice's first proof (a visit's routed `gate` and `up` as one joined op). Both of those reach Qwen4.
+
+## 1. Measurements
+
+### 1.1 Baselines (2026-12-09)
+
+| Run | Tree | Backend | Decode step ms (p10 / p90) | 56-token prefill ms | Ops a step (card 0 / 1) | Run |
+|---|---|---|--:|--:|--:|---|
+| B1 | `c68c980` | `TtBackend` | **76.853** (76.747 / 81.766) | 1,484.2 | 6,426 / 6,466 | `1796774213` |
+| F1 | `c68c980` | `Tt` | 77.468 (77.235 / 82.351) | 1,473.2 | 5,700 / 5,740 | `1796776327` |
+| B2 | `c68c980` | `TtBackend` | **76.725** (76.653 / 81.750) | 1,483.1 | | `1796778817` |
+| F2 | `c68c980` | `Tt` | 77.500 (77.181 / 87.904) | 1,475.1 | | `1796780686` |
+| B3 | `2c1d744` | `TtBackend` | pending | | | |
+| B4 | `2c1d744` | `TtBackend` | pending | | | |
+
+- **Decode, ABBA:** `TtBackend` 76.79 ms, against 81.9-82.06 on 2026-12-05 (residency planned on mesh traces since
+  Inkling's C1). `Tt` is **+0.70 ms (+0.9%)** with **726 fewer ops (-11%)** a step; section 1.7 has why.
+- **Tokens:**
+  - `Tt`'s 32 tokens are HuggingFace's continuation exactly.
+  - `TtBackend` takes the near tie at token 27 the other way: HF's top two there are 7172 and 10919, and it picks
+    10919.
+  - Both are inside the prompt set's top-5.
+- **Prefill:** 56 tokens in 1,484 ms, **37.7 tokens/s** (three `Chunk(16)` and one `Chunk(8)`).
+- **Startup:** load 140-152 s, build 326-386 s (both host-timed, the page cache warm or not).
+- **Traces:** all three are planned captures (residency on), on both cards. GDDR a card is 171 MB for `Step(64)`,
+  997 MB for `Chunk(8)` and 1,779 MB for `Chunk(16)` (P1).
+
+### 1.2 Floors (bucket A): `crates/tt-models/reference/roofline.py`
+
+Per card, at 470 GB/s (measured) and 488 (ceiling):
+
+- the routed experts: 0.53 GB needed, 1.07 GB read, because every card reads 8 blocks a visit, its absent ids' zero
+  blocks too;
+- every other matrix: 1.772 B parameters BFP8, replicated;
+- the router: 21.1 M F32;
+- the head: 0.509 B BFP8;
+- the DeltaNet state: 126 MB read and written;
+- Ethernet: 40 exchanges, 0.11 ms.
+
+| Context | Floor ms at 470, needed / as read | at 488 | % of 76.8 ms |
+|---|--:|--:|--:|
+| 64 positions | 6.85 / 7.99 | 6.60 | 8.9-10.4% |
+| 1,024 | 6.89 / 8.03 | 6.64 | 9.0-10.5% |
+| 2,048 | 6.94 / 8.07 | 6.68 | 9.0-10.5% |
+
+**The step is about 69-70 ms above its floor.** The weight-free step (1.3) is 64.8 ms on its own.
+
+### 1.3 Ablations (two cards, `c68c980`)
+
+| Ablation | Decode step ms | Against B1/B2 | Reads as | Run |
+|---|--:|--:|---|---|
+| A1: weight stream free (`TT_PROBE_STREAM=skip`) | 64.783 | **-12.0 ms (-15.6%)** | 84% of the step is not weight traffic. The products are slower than their bytes (bucket B), not hidden behind other work | `1796788240` |
+| A2: eleven element-wise labels free (`TT_PROBE_FREE_OPS`: `float_mul`, `float_add`, `float_sub`, the scalar forms, `sigmoid`, `float_sqrt`, `float_recip`, `float_exp`, `float_cast`) | pending | | the element-wise family's bound | |
+| Exchanges (the TP meter, both runs) | 0.126 ms a step a card | 0.16% | 40 exchanges, 3.2 us each, 325 KiB; not a lever | B1, F1 |
+
+### 1.4 The step on the card (profile mode, P1 `1796797437`, two cards, `c68c980`)
+
+`Step(64)`:
+
+- 775 replays, every op stamped;
+- **82.10 ms a replay on the card** (profiled; host-timed unprofiled 76.8);
+- **3,209 entries a step** on each card (6,426 / 6,466 ops: planning merges ops into entries);
+- barrier and control **20.53 ms (24.8% of spans), 6.40 us an entry**;
+- the median entry 16.7 us; **1,975 entries under 20 us, 22.84 ms**.
+
+Card 1 is the same within 0.1 ms.
+
+**By kind of entry** (card 0):
+
+| Class | Entries | Span ms | % | barrier + control ms |
+|---|--:|--:|--:|--:|
+| Entries with a product | 785 | 41.02 | 49.5 | 9.20 |
+| Reductions, softmax, top-k, attention, exchange | 592 | 15.88 | 19.2 | 2.74 |
+| Element-wise alone (1-2 ops) | 624 | 9.73 | 11.8 | 3.67 |
+| Native repacks alone | 460 | 5.97 | 7.2 | 1.84 |
+| Copy / gather lists alone | 253 | 4.01 | 4.8 | 1.33 |
+| `rms_norm` entries | 267 | 3.73 | 4.5 | 0.73 |
+| Element-wise chains (3+ ops) | 74 | 1.47 | 1.8 | 0.52 |
+| Packed rows alone (a product's `A`) | 154 | 0.99 | 1.2 | 0.51 |
+
+**Glue around the products is 1,832 entries (57%), 25.9 ms (31%).**
+
+### 1.5 Entry census by repeated component (the owner's census, 2026-12-09)
+
+A decode step is 40 layers, each with two hyper-connection reads and writes (one before the mixer, one before the
+MoE), then the final mixer's read and the head. Grouped by component (card 0; card 1 equal within 0.03 ms):
+
+| Component | Blocks | Entries | a block | Span ms | % | barrier + control ms | us a block |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| **Hyper-connection reads** | 81 | **756** | 9.3 | **26.34** | **31.8** | 5.19 | 325 |
+| Gated DeltaNet + its write | 30 | 1,103 | 36.8 | 26.03 | 31.4 | 6.55 | 868 |
+| MoE + its write | 40 | 1,038 | 25.9 | 23.20 | 28.0 | 6.63 | 580 |
+| Attention + its write | 10 | 272 | 27.2 | 4.53 | 5.5 | 1.14 | 453 |
+| The last MoE, the final read, the head | 1 | 35 | | 2.50 | 3.0 | 0.93 | |
+| Embedding, PLE inputs | 1 | 5 | | 0.20 | 0.2 | 0.10 | |
+
+**Inside a hyper-connection read and write** (81 reads; the write is the 3-4 product-free entries before each read):
+
+| Part | Entries | Span ms | us a read | Floor |
+|---|--:|--:|--:|---|
+| `GroupedNorm`: repack, statistic, `1 + w`, scale | 405 | **9.04** | 112 | 32 KB of streams |
+| `down` (`[8192, 256]`) + `/ s` + silu, **8 units** | 81 | 3.85 | 48 | 2.2 MB at 470 GB/s: 4.7 us |
+| `up` (`[256, 8192]`), sigmoid, `× xn` | 189 | 3.04 | 38 | 2.2 MB: 4.7 us |
+| The tail: the streams' mean, `inject` (`[8192, 4]`) `/ s`, sigmoid, `× 2` (+ the next block's first op) | 81 | **10.42** | 129 | 0.28 MB |
+| The write `x + w y` over 4 streams | 294 | 4.26 | 53 | 64 KB |
+| **Read and write** | **1,050 (33%)** | **30.6 (37%)** | 378 | ~10 us |
+
+**A Gated DeltaNet layer**: 36.8 entries, 868 us. Its weight and state floor is ~100 us: ~40 MB of projections and
+2 MB of state read and written. One layer (entries 130-167 of P1), with the hyper-connection read in front of it
+counted above:
+
+| Part | Entries | us |
+|---|--:|--:|
+| `in_proj` (q, k, v, z, b, a as one product, 28.5 MB) | 1 | 88 |
+| Convolution, silu, the gates (`softplus`, decay, `beta`): one chain | 2 | 95 |
+| q and k: L2 norms, then widened to 32 heads (`repeat_dim`, `expand`) | 11 | 180 |
+| **The delta rule:** decay, `k S`, `v - k S`, `β`, `S + kᵀ δ`, `q S` | 13 | **~300** |
+| Gated output norm | 4 | 80 |
+| `out_proj` (9.4 MB) | 2 | 51 |
+| Write | 3 | 33 |
+
+**A MoE visit**: 25.9 entries, 580 us, against ~40 us of floor (~19 MB a card: routed blocks, shared expert,
+router). One visit (entries 176-201):
+
+| Part | Entries | us |
+|---|--:|--:|
+| Router: `x · W` element-wise into a 2 MB F32 `[2048, 256]`, then its column sum | 2 (one shared with the read's tail) | ~65 |
+| Routing softmax | 4 | 37 |
+| Top-k, weights, the routed products' first gather | 1 | 91 |
+| Routed `gate`, `up` (9.4 MB each, ~250 GB/s; **barrier 20 us each**) | 3 | 82 |
+| Activation, weight scale, reshape (Inkling C4's glue) | 4 | 47 |
+| Routed `down`, exchange, halves' sum, shared `gate` / `up` | 4 | 100 |
+| Shared expert's gate (`[2048, 1]` F32 on **1 unit**), its sigmoid, the sum | 3 | 56 |
+| Write | 4 | 63 |
+
+### 1.6 Pipeline detail (P2, pending)
+
+To be read for:
+
+- the tail entry: inject product, mean or repack;
+- the `down` product: starving or issuing;
+- the routed products' 20 us barrier;
+- the delta rule's 24-26 us barriers (`float_mul + float_matmul`, `float_matmul`).
+
+### 1.7 `Tt` against `TtBackend` (P3, pending)
+
+`Tt` has 726 fewer ops (5,700 against 6,426; fused at build: 6,822 `tt_chain` with 10,185 ops in them, 720
+`tt_silu_mul`, 270 `tt_sigmoid`, 180 `tt_silu`) and is +0.9% slower.
+
+### 1.8 Prefill (P1)
+
+| Trace | Ops | Entries | GDDR a card | On the card a replay | Stamped |
+|---|--:|--:|--:|--:|--:|
+| `Chunk(8)` | 11,580 | 7,061 | 997 MB | 279.1 ms | 930 (13%) |
+| `Chunk(16)` | 16,380 | 10,436 | 1,779 MB | 434.1 ms | 2,027 (19%) |
+
+- **A chunk's entries grow with its rows:** 10,436 for 16 rows against decode's 3,209. Two per-row loops in the model
+  cause it:
+  - the router, `(0..t).map(|i| x_i · W).sum_dim(0)` (`qwen4::model::moe`): three ops a row a visit, about 1,900 ops
+    a `Chunk(16)`;
+  - the delta rule's recurrence (`qwen35::GatedDeltaNet::forward`): about 13 entries a token a layer, about 6,200
+    a `Chunk(16)`.
+- The stamped 13-19% show `broadcast/expand` lists (166 entries, 9.4 ms of `Chunk(8)`'s stamped 43.9), masks
+  (`broadcast/expand + float_mask_fill`, 45 entries, 4.6 ms) and products.
+- A full chunk census needs more replays: `TT_GEN_PREFILLS` well above 40.
+- Qwen4's chunk captures are planned. They do not hit Inkling's "op N's transfer side grows past a batch's room"
+  fallback.
+
+### 1.9 Four layers on card 0 (the loop's fast proxy)
+
+`TT_QWEN4_LAYERS=4 TT_GEN_SAMPLES=6`, card 0, performance contract, `2c1d744` plus this plan's bench changes, one
+run each (not ABBA). Four layers are three DeltaNet layers and one attention layer, 8 hyper-connection reads and
+the final mixer read, plus the full head (248,320 × 2048 BF16, ~1 GB, ~2.2 ms at 470 GB/s). A run takes ~50 s
+against ~8 min for 40 layers.
+
+| Run | Backend | Residency | Decode step ms (p10-p90) | `Step(64)` ops | entries | Run |
+|---|---|---|--:|--:|--:|---|
+| L4B | `TtBackend` | planned | **10.69** (10.62-11.13) | 714 | 685,193 | `1796808611` |
+| L4F | `Tt` | planned | **10.41** (10.30-11.58), -2.6% | 636 (-11%) | 646,682 | `1796815257` |
+| L4R | `TtBackend` | off (`TT_RESIDENCY=0`) | **11.15** (11.03-11.28), +4.3% | 714 | 792,055 | `1796820377` |
+
+- **The proxy works for the loop.** A card's first timing is a 50 s run. The full step on two cards confirms it.
+  The proxy over-weights the head (~2.2 ms of 10.7) and has one attention layer in four, as the model does.
+- **`Tt` wins on one card at four layers** (-2.6%, one run each, its p90 wide), where it lost 0.9% on 40 layers on
+  two cards (B1/F1, B2/F2). The fusers take out the same 11% of ops in both. So the loss is the mesh's or the
+  depth's, not the fusers'. P3 profiles `Tt` on two cards to find it (Q8).
+- **Residency is worth 4.3%** on the four-layer step (entries -13.5%). It is on by default. Cards that change an op's
+  outputs must keep residency on them (step278's `trace_footprint` style check).
+
+## 2. Regime
+
+| Test (skill, Phase 2) | Measured | Verdict |
+|---|---|---|
+| Floor against the step | 8.0 of 76.8 ms (10.4%) | 90% above the floor |
+| Weight stream made free | -12.0 ms (-15.6%) | GDDR is on the critical path only inside the products; 84% of the step is not weight traffic. Not shadowed |
+| Trigger 1, structural tax >= 25-30% | barrier + control 24.8% of spans; glue entries 31% of spans, 57% of entries | **Fires** |
+| Trigger 2, a proven local win regressing end to end | `Tt`'s fusers take out 11% of the ops and the step is 0.9% slower | **Fires** (cause pending, P3) |
+| Trigger 3, small ops at full per-op cost | 1,975 of 3,209 entries under 20 us (22.8 ms); a hyper-connection read is 9.3 entries and 325 us for 32 KB of activations and 4.7 MB of weights | **Fires** |
+| Trigger 4, control flow against static execution | multi-stream residuals (four streams, 80 reads and writes a token); routing chosen on the card; the PLE's host lookups; a chunk's per-row router and per-token recurrence | **Fires** |
+
+**The step as a whole is a coupled valley** (all four triggers). It is Inkling's valley, with one difference: a third
+of Qwen4's step is the hyper-connection reads and writes, which are **small, regular, and repeated 81 times**. That
+makes them the greedy loop's best ground. Each card below takes out a fixed group of entries per read, layer or
+visit, inside today's execution model, measured alone. The per-entry floor (6.4 us an entry, ~25% of spans) is the
+[vertical slice](#4-the-vertical-slices)'s.
+
+## 3. Hypothesis cards, ranked
+
+Every card states:
+
+- its target span, from section 1 with its run;
+- **entries a step it takes out**;
+- the second workload it serves (ADR 0001);
+- its numeric contract;
+- the predicted end-to-end gain on two cards (replicated work gains the same on one);
+- the kill line;
+- the [failed-approaches](../learnings/failed-approaches.md) row it was checked against;
+- risk and gates.
+
+**Kill line** (owner, 2026-12-09, shared with Inkling):
+
+- A measured gain under **1%** of the target step or chunk sends the card to the backlog with its row, unless it
+  unblocks a coupled card.
+- A regression over **0.5%** on any other default does not land. The other defaults are Inkling one card and two,
+  Qwen3.5-4B, the 1.7B, and Qwen4's prefill when the card targets decode (or decode when it targets prefill).
+
+**Ranking.** Cards are ranked by expected return on investment: predicted ms × confidence ÷ work left.
+
+**Rule of thumb from the census:** 100 entries taken out ≈ 0.64 ms, plus the data they moved.
+
+| Rank | Card | Target | Entries a step | Predicted gain | Work | Risk |
+|--:|---|---|--:|--:|---|---|
+| 1 | Q1 `GroupedNorm` as one op, `1 + w` made once | decode, prefill | -240 to -330 | -5.5 to -7.5 ms (7-10%) | low-medium: 2D `γ` in `rms_norm` | low-medium |
+| 2 | Q2 The read's `down` and `inject` as one product | decode, prefill | -80 to -160 | -3 to -6 ms (4-8%), P2 decides | low (model-level concat) | medium |
+| 3 | Q3 The hyper write as one chain op | decode, prefill | -160 to -240 | -2.5 to -3.5 ms (3-4.5%) | low once Inkling's C4 lands | medium |
+| 4 | Q4 The router as one F32 row-by-matrix op | decode, **prefill** | -40 a step; **~-1,900 a `Chunk(16)`** | -1.5 to -2.5 ms decode (2-3%); prefill 10-20% | medium: a new op (shared with Inkling) | medium |
+| 5 | Q5 The DeltaNet's q / k norms and widening as one op each | decode, prefill | -200 to -270 | -2 to -3 ms (2.5-4%) | medium (Inkling's E2'; the widening a view) | medium |
+| 6 | Q6 Thin products read faster (`down`, `inject`, the shared gate, the router's sum) | decode | 0 | -2 to -5 ms (3-6%), P2 decides | medium-high (mover) | medium-high |
+| 7 | Q7 The delta rule as one joined op | decode, **prefill** | -360 a step; ~-6,000 a `Chunk(16)` | -6 to -9 ms decode (8-12%); prefill 25-40% | high | high |
+| 8 | Q8 Qwen4 on `Tt` | decode, prefill | -726 ops | 0 today (+0.9%); P3 decides | unknown | medium |
+| 9 | Q9 The routing softmax as one entry | decode | -120 | -0.8 to -1.1 ms (1.0-1.4%) | low | low |
+
+Cards 1-3 and 5 compose to about **-900 entries (28%) and -13 to -18 ms (17-23%)** if each lands near its
+prediction. Q7 is the largest single card, and the riskiest.
+
+### Q1. `GroupedNorm` as one op, `1 + w` made once
+
+- **Span:**
+  - The norm of every read: a repack into `[4, 2048]`, the statistic in five ops, `w + 1` **computed every step**, a
+    reshape's repack, the scale. That is **405 entries, 9.04 ms, 112 us a read** (P1, 81 reads, plus the PLE's own
+    norm).
+  - `hyper::GroupedNorm::forward` composes it: `x · x`, `mean_dim`, `+ eps`, `sqrt`, `recip`, `×`, `w + 1`, `×`.
+- **Lever:**
+  1. The norm is a row norm of `[4, 2048]` with a `γ` that differs by row (the four streams' `1 + w`). Give
+     `burn_tt::rms_norm` a `γ` over the last two dimensions (rows × width), so it is one op: one statistic job a
+     row, column-broadcast scale, `γ` per row.
+  2. Hold `1 + w` in F32 from load, as `qwen35::CenteredNorm::shift` does (the same F32 addition, made once).
+- **Entries:** 5 a read to 1-2: -240 to -330.
+- **Predicted:** a native multi-row norm of 4 × 64 tiles at ~20-30 us, against 112. That is **-5.5 to -7.5 ms
+  (7-10%)**, on one card the same. Prefill: the same per row.
+- **Second workload:** every hyper-connection model; Qwen3.5-4B's and Inkling's per-head norms (rows × `γ`), with
+  Inkling's E2' (a small multi-row statistic and its apply as one op). Q1 and E2' are one op.
+- **Contract:** bit for bit only if two things hold:
+  - the native statistic sums each row in `mean_dim`'s order;
+  - its divide is the composition's `recip` then multiply. `rms_norm`'s doc says it is bit for bit Burn's
+    `RmsNorm` (`x / sqrt(…)`); `GroupedNorm` multiplies by `recip(sqrt(…))`.
+
+  The first gate (ttsim, then card 0) compares the two bit for bit. If they differ, the native op takes the
+  composition's form, or the card is a contract lever.
+- **Checked:**
+  - "Residual add + RMSNorm as one op" (deleted: every unit needs the whole sum). This card fuses no add.
+  - "RMS statistic reading rows thin" (a row costs per read).
+  - "RMSNorm's statistic in groups of rows". The rows here are whole and few (4).
+- **Risk:** low-medium.
+- **Gates:** a new `stepNNN` (the grouped `γ` against the composition, bit for bit, ragged rows); `silicon_tp_qwen4`;
+  `step305_qwen4`; Qwen3.5-4B's and Inkling's decode unchanged (0.5%); conformance for the burn-tt change.
+
+### Q2. The read's `down` and `inject` as one product
+
+- **Span:**
+  - `down` (`[8192, 256]`, 8 output tiles, so 8 units each reading all of `K` = 256 tiles): 48 us a read, 3.85 ms.
+  - The tail entry: the stream mean, then `inject` (`[8192, 4]`: **one** output tile on one unit, 256 `K` tiles in
+    series), `/ s`, sigmoid, `× 2`: **128.6 us a read, 10.42 ms**.
+  - Both products take the same `A` (`xn`) and the same `/ s`.
+- **Lever:**
+  - Concatenate `inject`'s columns onto `down`'s at load (`[8192, 260]`, the precedent `qwen35`'s `in_proj`
+    `concat`). One product of 9 output tiles on 9 units runs `inject`'s column alongside `down`'s instead of after it.
+  - Then split: columns `0..256` to silu and `up`, `256..260` to sigmoid and `× 2`. The split is at a tile boundary,
+    so it is a view.
+- **Entries:** the tail loses its product job; about -80 entries, more if the mean then joins `up`'s entry.
+- **Predicted:** -3 to -6 ms (4-8%), if the tail's time is mostly `inject`'s serial `K`. P2's per-unit waits split
+  the tail into mean and inject before any code.
+- **Second workload:** every pair of products sharing `A` and format: Inkling's shared-input projections (backlog,
+  -2 to -3 ms), the 1.7B's `q | k | v` (already one). The mechanism is `tt_models::quant`'s `concat`, model-level.
+- **Contract:** bit for bit. Each output column is the same `K`-ordered dot product, under the block choices'
+  bit-equivalent set (ADR 0005).
+- **Checked:** no row. The split-K row is not this (no `K` split).
+- **Risk:** medium (the gain depends on P2). **Gates:** `silicon_tp_qwen4`, `step305_qwen4`.
+
+### Q3. The hyper write as one chain op
+
+- **Span:** `x + (y ⊗ w)`. `y` (`[2048]`) is spread over four streams; `w` (`[4]`) is a scalar a stream, so a scalar
+  per 64-tile block of the `[8192]` row. Today 3-4 entries a write: **294 entries, 4.26 ms**.
+- **Lever:** Inkling C4's chain operands:
+  - a **spread operand** (`y` read once a stream);
+  - a **column-block operand** (`w_s` chosen by the tile's block);
+  - the add.
+
+  That is one chain op a write, built in C4 for the MoE glue's `act × w_expert`.
+- **Entries:** -160 to -240. **Predicted:** -2.5 to -3.5 ms (3-4.5%).
+- **Second workload:** C4 is the generic lever; this is its second workload, and multi-stream residuals generally.
+- **Contract:** bit for bit (the same F32 multiply and add an element).
+- **Checked:** C4's first verdict (+1.5% as built, its split-reshape alias took the QK L2 clip from its fuser;
+  fix in progress); G2.2's lead row. **Built after C4 lands**, on its operands.
+- **Risk:** medium. **Gates:** as C4's, plus `silicon_tp_qwen4`.
+
+### Q4. The router as one F32 row-by-matrix op
+
+- **Span:**
+  - Decode: the router's `x · W` written as a 2 MB F32 `[2048, 256]`, then read back by its column sum (40 us on 8
+    units). About 65 us a visit, **~2.6 ms a step**.
+  - Prefill: the same three ops **a row** (`narrow`, multiply, `sum_dim`), about 1,900 ops a `Chunk(16)`.
+- **Lever:** one op computes `t` rows' F32 logits, each column's products summed on the SFPU in `sum_dim`'s order (the
+  order the model's doc keeps, so the 8th and 9th experts never swap). It reads `W` once (2 MB, 4.5 us) and writes
+  nothing between.
+- **Entries:** -40 a step; about -1,900 a `Chunk(16)`.
+- **Predicted:** -1.5 to -2.5 ms decode (2-3%). A chunk: -10 to -20% (P1's chunk coverage is too thin to say more).
+- **Second workload:** Inkling's router (backlog, 1.7 ms span), the same model code.
+- **Contract:** bit for bit, if the column sums keep `sum_dim`'s order. The specification model proves the order
+  first.
+- **Checked:** "the router as an FPU F32/TF32 product" is a contract lever (Inkling), not this.
+- **Risk:** medium. **Gates:** a new `stepNNN` against `sum_dim` bit for bit; `silicon_tp_qwen4`;
+  `silicon_tp_inkling`.
+
+### Q5. The DeltaNet's q / k norms and widening as one op each
+
+- **Span:**
+  - q and k's L2 norms: `rms_norm` in three entries each (repack, statistic, apply), each with its scale.
+  - q and k widened from 16 to 32 heads (`repeat_dim`, `expand`, 5 entries).
+  - Together 11 entries, ~180 us a layer, **~5.4 ms**.
+- **Lever:**
+  - Inkling's E2', a small multi-row statistic and its apply as one op (shares Q1's op).
+  - The widening made a read view (a head read twice) instead of a copy.
+- **Entries:** -200 to -270. **Predicted:** -2 to -3 ms (2.5-4%).
+- **Second workload:** Qwen3.5-4B (the same `GatedDeltaNet`), Inkling's E2'.
+- **Contract:** bit for bit (as Q1's).
+- **Checked:** E2' (Inkling, ranked, not built); "RMS statistic reading rows thin".
+- **Risk:** medium. **Gates:** `step305_qwen4`, Qwen3.5-4B's gates, `silicon_tp_qwen4`.
+
+### Q6. Thin products read faster
+
+- **Span:** products with few output tiles read `K` in series on few units:
+  - `down` (8 units, 2.7 MB in 48 us, ~7 GB/s a unit);
+  - `inject` (1 unit);
+  - the shared expert's gate (1 unit, 28 us);
+  - the router's column sum (8 units, 40 us).
+
+  Together ~8 ms a step.
+- **Lever, in the contract:** a unit's `B` stream for a `K`-serial product read further ahead (more reads in flight,
+  larger entries). The order is unchanged. P2 first: if these units issue rather than starve, there is nothing here.
+- **Entries:** 0.
+- **Predicted:** -2 to -5 ms (3-6%) if P2 shows them starving.
+- **Second workload:** every GEMV with few output tiles: Inkling's two-unit `[64, 4608]` controller products (96
+  entries, 3.09 ms), LoRA-style low-rank pairs, gates.
+- **Contract:** bit for bit.
+- **Checked:**
+  - R1a (a lower in-flight cap helped batched attention's reads). This is the opposite case, one unit's stream.
+  - "More units for Inkling's routed products" (columns, not `K`).
+  - Split-K (parked, "revisit for `K >> N`"): the contract lever below.
+- **Risk:** medium-high (mover). **Gates:** the mover's read gates if `mover.rs` changes, `silicon_tp_qwen4`.
+
+### Q7. The delta rule as one joined op
+
+- **Span:** a DeltaNet layer's state update and read-out: decay, `k S`, `v - k S`, `β`, `S + kᵀ δ`, `q S`. About 13
+  entries and ~300 us a layer (barriers of 24-26 us on two of them), **~9-11 ms a step**. In a chunk, the same
+  **once a token**: about 6,200 entries a `Chunk(16)`.
+- **Lever:** one op a layer, each head's `[128, 128]` F32 state (64 KB) through L1 once:
+  - read, decay, `k S`, the correction, the rank-1 update, `q S`, write back;
+  - 32 heads on 32 units;
+  - in a chunk, the tokens in order inside the op.
+
+  Built as a joined op of the same sub-ops in the same order (Inkling's L2 "a joined op keeps its parts ordered",
+  `1b6963d`).
+- **Entries:** -360 a step; about -6,000 a `Chunk(16)`.
+- **Predicted:** -6 to -9 ms decode (8-12%); prefill -25 to -40%.
+- **Second workload:** Qwen3.5-4B (roadmap: "the delta-rule step in fewer ops", ~25 non-product ops a layer; tt-metal
+  ~10).
+- **Contract:** bit for bit as a joined op of the same sub-ops. A chunkwise (WY) form changes order: a contract
+  lever.
+- **Checked:** no row; the roadmap item is open.
+- **Risk:** high (products inside a joined op, L1 state, a new op). **Work:** high. A slice-sized card; see section 4.
+- **Gates:** a new `stepNNN` against the composition bit for bit (decode and a 16-row chunk), `step305_qwen4`,
+  Qwen3.5-4B's gates, `silicon_tp_qwen4`.
+
+### Q8. Qwen4 on `Tt`
+
+- **Span:** the whole step. `Tt` takes out 726 ops (-11%) but measures +0.9%.
+- **First step:** P3 (`Tt` profiled), to find where the fused chains lose: per-entry spans, units, the chains'
+  kernels.
+- **Second workload:** every model on `Tt`.
+- **Contract:**
+  - `Tt`'s bits differ from `TtBackend`'s: the roadmap's sigmoid item (burn-fusion hands `Tt` Burn's composed
+    sigmoid, native only where a chain sees the whole composition).
+  - Q8 lands only with that item fixed, or with `Tt` gated against HuggingFace as today's whole-model gate does.
+- **Predicted:** pending P3. **Risk:** medium.
+
+### Q9. The routing softmax as one entry
+
+- **Span:** 4 entries a visit (two reductions, two SFPU passes on 1-8 units): 160 entries, 1.51 ms.
+- **Lever:** one entry a visit (a 256-wide row on one unit).
+- **Predicted:** -0.8 to -1.1 ms (1.0-1.4%).
+- **Checked:** "softmax as one op a tile row" (`TT_SOFTMAX_ROWS`, slower on long prefill rows). A decode row of 256
+  is a different case; that row has no retry condition, so this card says why it differs.
+- **Second workload:** Inkling's router.
+- **Risk:** low.
+
+### Backlog (each with its promotion condition)
+
+| Item | Measured span | Why backlog | Promote if |
+|---|---|---|---|
+| The stream layout's repacks (`[8192]` ↔ `[4, 2048]`) | part of 460 repack entries (5.97 ms) | Q1 takes the norm's; the rest is in Q2's tail | after Q1-Q3, the census still shows them |
+| Parameter-only subexpressions made once at capture (generic constant folding) | Q1's `1 + w` (82 entries); others not found in P1 | model-level `prepare` covers today's cases | a second model shows one |
+| The non-expert matrices split across the two cards (column splits, bit for bit) | floor 7.99 → ~5.3 ms | the step is op-bound (A1: -15.6%) | the products dominate after the slices |
+| A third, longer chunk (`Chunk(32)`) | 2.1 GB at 16 rows; 7.5 GB free | build time and GDDR for a per-row-bound chunk | after Q4 and Q7 |
+| The routed products' 20 us barriers | 2 × 40 a step, ~1.6 ms | Inkling's slice joins them | the slice stalls |
+
+### Contract levers (not in the loop)
+
+Each changes an order or a format, so each is a named contract with an oracle gate (top-1 / top-5 and PCC against
+HuggingFace, `silicon_tp_qwen4`), decided by the owner:
+
+- **Split-K for thin products:** the read's `down` and `inject` (`K` = 8192, `N` = 256 and 4), the shared gate. The
+  split-K row's retry condition, "revisit for `K >> N`", is met. Predicted -5 to -9 ms. Q6 first.
+- **The chunkwise (WY) delta rule** for prefill.
+- **The router as an FPU product:** refused by the model's own reason (TF32 operands swap the 8th and 9th experts).
+- **BFP4 experts on two cards** (a quality trade).
+
+## 4. The vertical slices
+
+The coupled valley's floor is per entry: 6.4 us of barrier and control an entry, at 3,209 entries. No local card
+reaches it. Two slices, triggered by the stop rule (section 5), not before:
+
+- **Inkling's MoE visit as one joined op domain** ([inkling-vertical-slice.md](inkling-vertical-slice.md)). Qwen4 is
+  its second workload: the joined `gate` and `up` already reach `moe::routed_experts`.
+- **Qwen4's own: one layer's streams resident in L1.** The four streams (32 KB F32) stay in L1 across a read, the
+  block and its write, and the read and write become sub-ops of one domain. The headroom:
+  - the read and write are 37% of the step;
+  - their bytes are ~10 us a read;
+  - after Q1-Q3 the remaining entries times the entry floor give the slice's prize.
+
+  The slice must first show a one-layer gate (bit for bit) before the model.
+
+## 5. The loop
+
+Take the top card and run it through this checklist. A card is one change: one variable, one ABBA.
+
+- [ ] Pick the top-ranked card. Re-read its failed-approaches check.
+- [ ] Isolate it: its op's own gate (`stepNNN`) on ttsim when it adds an op, mover or firmware behaviour, then card 0.
+  Use the four-layer proxy (section 1.9) on card 0 for a first timing.
+- [ ] Change one variable behind no knob longer than the ABBA (a knob that loses is deleted with its row).
+- [ ] ABBA on release silicon:
+  - `qwen4_traced_generation` with `TT_TOPOLOGY=tp:0,1` and `TT_GEN_PREFILLS=3` (prefill cards: `TT_GEN_PREFILLS`
+    and the chunk's own ABBA);
+  - the same `TT_BLOCK_CHOICES=target/qwen4-loop/blocks.tsv`, `TT_PROBE_TRACE_DIGEST=1`;
+  - compare with `cargo xtask bench-diff`.
+
+  Report **entries a step** beside ms (the profile's `Step(64)` section). A change meant to leave traces unchanged
+  shows equal digests, but digests include programs' store addresses, so compare op and entry counts too.
+- [ ] Keep (1% or more on its target, nothing else over 0.5% worse) or kill: a killed card's row in failed-approaches,
+  with its knob and code deleted in the same commit.
+- [ ] Run the gates (below), then update the scoreboard row and a performance-log section.
+- [ ] Profile again (P1's settings), re-derive sections 1.4-1.5, re-rank.
+
+**Card time.** Every silicon run takes `flock /mnt/nvme/tt-cards.lock` (shared with the Inkling loop). A two-card
+Qwen4 bench is ~8-10 min plus the wait; a profile ~30 min.
+
+**Gates for each landed change:**
+
+- `silicon_tp_qwen4`: four layers bit for bit against the oracle on `TtBackend`; the whole model's top-1 and PCC
+  against HuggingFace;
+- `step305_qwen4` on card 0;
+- `step12_mnist` on card 0 (arithmetic or routing changes);
+- `cargo xtask conformance --release` for burn-tt changes;
+- the mover's read gates for `mover.rs`; firmware lints with and without `profile` for firmware changes;
+- the 0.5% guard: Inkling's two configurations (`inkling_traced_generation`), Qwen3.5-4B and the 1.7B decode benches
+  on card 0, for changes outside `qwen4/`.
+
+Gates run without `--include-ignored` (probes after a 10% gain or at the loop's end). Never alongside conformance or
+another model gate on the 62 GB host.
+
+**Stop rule.** Stop the greedy loop when either holds:
+
+- the step minus its floor (~69 ms today) is less than the next card's kill line in ms; or
+- a coupled-valley trigger fires on the re-ranked breakdown: barrier and control at least 25-30% of the spans with no
+  remaining card predicting 1% or more, or a card that wins in isolation regresses end to end (Trigger 2).
+
+Then start the [vertical slices](#4-the-vertical-slices). On today's numbers the first condition is far off. The
+second needs Q1-Q5 taken first, because the per-read glue is where the greedy cards are.

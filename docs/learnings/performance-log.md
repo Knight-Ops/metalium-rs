@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: the loop's baseline profile](#qwen4-35b-a3b-the-loops-baseline-profile-2026-12-09-cards-0-and-1) | 2026-12-09 | 76.8 ms a step on two cards profiled and ablated: floor 10%, 3,209 entries, the hyper-connection reads and writes 37%; a coupled valley; ranked cards in qwen4-loop.md |
 | [Inkling 2 Mini: the vertical slice's first proof, kept](#inkling-2-mini-the-vertical-slices-first-proof-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | a visit's routed gate and up as one joined op, bit for bit: one card -1.67%, two cards 85.42 -> 83.89 ms (-1.79%); on by default |
 | [Inkling 2 Mini: C6, the KV write as one op, kept](#inkling-2-mini-c6-the-kv-write-as-one-op-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | a decode step's keys and values written as a row's segments, no repack: two cards 85.41 -> 83.44 ms (-2.31%), one card -2.47%, Qwen3.5-4B -0.43% (8 entries), the 1.7B inside 0.5%; kept under the 1% line |
 | [Inkling 2 Mini: C3, a chunk's rows through the MoE together](#inkling-2-mini-c3-a-chunks-rows-through-the-moe-together-2026-12-08-cards-0-and-1) | 2026-12-08 | one routed op over a chunk's rows, bit for bit: a 56-token prefill -12.3% two cards (2,665.5 -> 2,338.0 ms), -12.0% one (2,412.8 -> 2,123.1); decode unchanged; the prompt chunk's planned capture found refused |
@@ -524,6 +525,32 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: the loop's baseline profile (2026-12-09, cards 0 and 1)
+
+[qwen4-loop.md](../plans/qwen4-loop.md) applies the optimization skill to Qwen4's decode and prefill. Performance
+contract (every matrix BFP8, routed experts BFP8 dealt by id over cards 0 and 1, router F32), release,
+`silicon_bench_models::qwen4_traced_generation` (32-token greedy runs, `Shapes::new(64, &[8, 16])`, block choices
+pinned, `TT_PROBE_TRACE_DIGEST=1`), tree `c68c980` (inkling-loop C3) unless stated.
+
+| Run | What | Result |
+|---|---|---|
+| `1796774213`, `1796778817` / `1796776327`, `1796780686` | ABBA, `TtBackend` / `Tt` | **76.853 / 76.725 ms** against 77.468 / 77.500: `Tt` +0.9% with 726 fewer ops (5,700 against 6,426) |
+| `1796788240` | the weight stream skipped (`TT_PROBE_STREAM=skip`) | 64.783 ms, -15.6%: 84% of the step is not weight traffic |
+| `1796797437` | profile, 775 `Step(64)` replays, every op stamped | 82.10 ms a replay; 3,209 entries; barrier + control 24.8% of spans (6.40 us an entry); 1,975 entries under 20 us (22.8 ms) |
+| `1796808611` / `1796815257` / `1796820377` | four layers on card 0 (`2c1d744`): `TtBackend` / `Tt` / residency off | 10.687 / 10.406 (-2.6%) / 11.145 ms (+4.3%); 714 / 636 / 714 ops |
+
+- **Floor** (`roofline.py`'s new Qwen4 entries): 6.85 ms needed, 7.99 as read (every card reads 8 routed blocks a
+  visit, its absent ids' zero blocks too), 10.4% of the step.
+- **By component:** the hyper-connection reads (81 a token) are 756 entries and 26.3 ms; with their writes, 1,050
+  entries (33%) and 30.6 ms (37%). A read is 9.3 entries and 325 us for 32 KB of streams and 4.7 MB of weights. Gated
+  DeltaNet layers 868 us each (its delta rule 13 entries, ~300 us), MoE visits 580 us, attention layers 453 us.
+- **Exchanges** (the TP meter): 0.126 ms a step a card, 40 of them at 3.2 us; not a lever.
+- **Prefill:** a 56-token prompt in 1,484 ms (37.7 tokens/s); a `Chunk(16)` is 10,436 entries, because the router and
+  the delta rule loop over a chunk's rows.
+- **Regime:** a coupled valley (all four triggers), with the hyper-connection reads as greedy ground. The ranked cards
+  (Q1 `GroupedNorm` as one op, Q2 `down` and `inject` as one product, Q3 the write as one chain op, Q4 the router as
+  one op, ...) are in the plan.
 
 ## Inkling 2 Mini: the vertical slice's first proof, kept (2026-12-09, cards 0 and 1)
 

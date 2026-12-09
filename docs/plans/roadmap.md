@@ -456,6 +456,14 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   1.5e-5); on card 0 the first four layers run eagerly and traced (`step305_qwen4`); all 40 layers decode on two cards
   traced at **82 ms a step**, top-1 94.5% / top-5 100% against HuggingFace (`silicon_tp_qwen4`). Open: QSA past 2,051
   tokens (phase 6), speed (phase 7: op count, ~2 ms a layer), attention split by heads on two cards.
+  **Next: [the improvement loop](qwen4-loop.md)** (2026-12-09): **76.8 ms a step** on two cards today (residency planned
+  on mesh traces), floor 8.0 ms (10%), a coupled valley (all four triggers). A step is 6,426 ops in 3,209 entries; the
+  four-stream hyper-connection reads and writes are 37% of it, small and repeated 81 times, so they are the greedy
+  loop's ground. Top cards by return: Q1 a read's `GroupedNorm` as one op with `1 + w` made once (-240 to -330
+  entries, -5.5 to -7.5 ms), Q2 the read's `down` and `inject` as one product, Q3 the hyper write as one chain op,
+  Q4 the router as one F32 row-by-matrix op (~-1,900 entries a `Chunk(16)`); Q7 the delta rule as one joined op is
+  the largest and riskiest (-6 to -9 ms, prefill -25 to -40%). Four layers on card 0 (10.7 ms, ~50 s a run) are the
+  loop's fast proxy.
 - [ ] **Mixture of experts, generic** (Inkling 2 Mini first; Qwen3.6/3.8 and Qwen4-35B-A3B need it too).
   [sparse-moe.md](../completed-plans/sparse-moe.md) (2026-11-26, card 1): built and measured --
   - ~~one top-k op on the grid~~: `Session::top_k_ids` / `burn_tt::top_k_ids`, ids ascending, any width
@@ -679,6 +687,7 @@ Not open work. Each has its record and retry condition in [failed-approaches.md]
 | Prefill operand reuse | [prefill-operand-reuse.md](prefill-operand-reuse.md) |
 | Long context | [long-context.md](long-context.md) |
 | Inkling 2 Mini's measurements and ranked cards | [inkling-loop.md](inkling-loop.md) |
+| Qwen4-35B-A3B's measurements and ranked cards | [qwen4-loop.md](qwen4-loop.md) |
 | New architectures | [new-architectures.md](new-architectures.md) |
 | Traces | [traced-execution.md](traced-execution.md) |
 | Fusion | [kernel-fusion.md](kernel-fusion.md) |

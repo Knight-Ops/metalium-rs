@@ -2729,3 +2729,123 @@ fn inkling_traced_generation() {
     tt_kernels::tensor::probe_skip_weight_reads(false);
     probe_free_ops_done();
 }
+
+/// Qwen4-35B-A3B's decode step (performance contract, BFP8 experts and matrices), as
+/// `silicon_tp_qwen4`'s whole-model gate times it but with no agreement asserted, so that
+/// probes can leave work out: `TT_QWEN4_LAYERS` layers (default all forty, which need two cards:
+/// `TT_TOPOLOGY=tp:0,1`, the experts then dealt by id; four fit card 0), on `TtBackend` as the
+/// gate runs it or on `burn_tt::Tt` (`TT_GEN_FUSION=1`). Traces built as the gate builds them
+/// (`Shapes::new(64, &[8, 16])`, capture reuse on); then `TT_GEN_SAMPLES` greedy runs (default 3)
+/// of 32 tokens from the prompt set's first prompt, every step past each run's first timed;
+/// `TT_GEN_PREFILLS` prefills of 56 tokens. `TT_PROBE_STREAM=skip` makes the weight stream free
+/// and `TT_PROBE_FREE_OPS` leaves ops out (timing only); over two cards one more, untimed run
+/// meters each exchange. The startup report (with `TT_PROBE_TRACE_DIGEST=1`, each trace's
+/// digest) goes to stderr.
+#[test]
+#[ignore = "a benchmark: cargo xtask bench --filter silicon_bench_models::qwen4_traced_generation"]
+fn qwen4_traced_generation() {
+    if std::env::var("TT_GEN_FUSION").is_ok_and(|v| v == "1") {
+        qwen4_traced_generation_on::<burn_tt::Tt>(", on Tt");
+    } else {
+        qwen4_traced_generation_on::<TtBackend>("");
+    }
+}
+
+fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &str) {
+    use tt_models::generate::{Shapes, TracedGenerator};
+    use tt_models::prompt_sets::qwen4_35b_a3b::CASES;
+    use tt_models::qwen4::model::Qwen4;
+    use tt_models::qwen4::QWEN4_35B_A3B;
+    let samples: usize = std::env::var("TT_GEN_SAMPLES").map_or(3, |v| v.parse().unwrap());
+    let layers: usize =
+        std::env::var("TT_QWEN4_LAYERS").map_or(QWEN4_35B_A3B.mixer.layers, |v| v.parse().unwrap());
+    let free = probe_free_ops();
+    with_device(bench_config(), |d| {
+        conditions(card());
+        let tp = burn_tt::tp::cards_of(&burn_tensor::Tensor::<B, 1>::zeros([1], &d)) > 1;
+        let t0 = Instant::now();
+        let (model, _) =
+            Qwen4::<B>::qwen4_35b_a3b_for_inference(layers, burn_tt::Numerics::Performance, tp, &d)
+                .unwrap();
+        report(
+            &format!("qwen4-35b-a3b, {layers} layers, load"),
+            "ms",
+            "host",
+            Stats::of(vec![t0.elapsed().as_secs_f64() * 1e3]),
+        );
+        burn_tt::set_capture_reuse(d, true).unwrap();
+        let skip = match std::env::var("TT_PROBE_STREAM").as_deref() {
+            Err(_) | Ok("off") => false,
+            Ok("skip") => true,
+            Ok(m) => panic!("TT_PROBE_STREAM={m}: off or skip"),
+        };
+        tt_kernels::tensor::probe_skip_weight_reads(skip);
+        let skipped = if skip {
+            ", weights skipped (timing only)"
+        } else {
+            ""
+        };
+        let cards = if tp { ", two cards" } else { "" };
+        let name = format!("qwen4-35b-a3b, {layers} layers{cards}{backend}{free}{skipped}");
+        burn_tt::reset_fusion_counters();
+        let t0 = Instant::now();
+        let g =
+            TracedGenerator::<_, B>::new(&model, &Shapes::new(64, &[8, 16]).with_prefixes(&[]), &d)
+                .unwrap();
+        report(
+            &format!("{name}, build"),
+            "ms",
+            "host",
+            Stats::of(vec![t0.elapsed().as_secs_f64() * 1e3]),
+        );
+        eprintln!("{}", burn_tt::startup::report());
+        eprintln!("fused at build: {:?}", burn_tt::fused_counts());
+        let mut steps = Vec::new();
+        for i in 0..samples {
+            let run = g.generate_tokens(CASES[0].prompt, 32).unwrap();
+            if i == 0 {
+                eprintln!("tokens: {:?}", run.tokens);
+            }
+            steps.extend(run.times[1..].iter().map(|t| t.as_secs_f64() * 1e3));
+        }
+        report(
+            &format!("{name}, decode step, traced"),
+            "ms",
+            "host",
+            Stats::of(steps),
+        );
+        // `TT_GEN_PREFILLS=n`: n prefills of a 56-token prompt (the prompt set's tokens end to
+        // end; chunks of 16 and 8 in the 64-position cache), each timed to its first token.
+        let prefills: usize = std::env::var("TT_GEN_PREFILLS").map_or(0, |v| v.parse().unwrap());
+        if prefills > 0 {
+            let prompt: Vec<i32> = CASES
+                .iter()
+                .flat_map(|c| c.prompt.iter().chain(c.continuation))
+                .copied()
+                .take(56)
+                .collect();
+            let first: Vec<f64> = (0..prefills)
+                .map(|_| g.generate_tokens(&prompt, 1).unwrap().times[0].as_secs_f64() * 1e3)
+                .collect();
+            report(
+                &format!("{name}, prefill of 56 tokens, traced"),
+                "ms",
+                "host",
+                Stats::of(first),
+            );
+        }
+        if tp {
+            burn_tt::tp::probe_exchange_meter(d, true).unwrap();
+            let out = g.generate_tokens(CASES[0].prompt, 32);
+            let meters = burn_tt::tp::probe_exchange_meter(d, false).unwrap();
+            out.unwrap();
+            report_tp_meter(&name, &meters);
+        }
+        if std::env::var_os("TT_PROFILE").is_some() {
+            report_tp_profile(&name, &burn_tt::profile::profile_reports(d).unwrap());
+        }
+        probe_free_ops_report(&free);
+    });
+    tt_kernels::tensor::probe_skip_weight_reads(false);
+    probe_free_ops_done();
+}

@@ -193,6 +193,9 @@ const LONG: &[(&str, u64)] = &[
     // a plan pass and a planned capture a trace, 1,007 s (`1796757350`); a run killed at its limit
     // mid-capture wedges both cards' uploads until a reset.
     ("silicon_bench_models::inkling_traced_generation", 1800),
+    // Qwen4-35B-A3B's decode bench (docs/plans/qwen4-loop.md): a load of ~110 s and a build of
+    // ~215 s on two cards, more under `--profile`.
+    ("silicon_bench_models::qwen4_traced_generation", 3600),
     // T5 (cards 0 and 1): Inkling 2 Mini loaded and traced twice (BFP4 on card 0, then on both),
     // or with BFP8 experts on both after burn-flex's emulated teacher-forced run.
     (

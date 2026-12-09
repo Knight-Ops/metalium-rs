@@ -263,6 +263,46 @@ def inkling(hidden=2304, layers=24, loop=(6, 18), passes=3, experts=128, top_k=8
     return rows
 
 
+def qwen4(hidden=2048, layers=40, full_every=4, heads=16, kv_heads=2, head_dim=256,
+          lk_heads=16, lk_dim=128, lv_heads=32, lv_dim=128, experts=256, top_k=8, width=512,
+          shared=512, streams=4, rank=256, ple_dim=2048, vocab=248_320):
+    """Qwen4-35B-A3B's bytes a token from `tt_models::qwen4::QWEN4_35B_A3B`: 30 Gated DeltaNet
+    layers (`in_proj_qkv` 2048->8192, `in_proj_z` 2048->4096, `in_proj_a`/`b` 2048->32 each,
+    `out_proj` 4096->2048; an F32 state of 32 heads of 128x128 read and written a step) and 10
+    attention layers (`q_proj` with its gate 2048->8192, `k`/`v` 2048->512, `o_proj` 4096->2048),
+    a MoE on every layer (256 experts of 512, top 8, a shared expert of 512, the router and the
+    shared expert's gate F32), 81 hyper-connection reads (`down` 8192->256, `up` 256->8192,
+    `inject` 8192->4), the n-gram layer's `key_proj` 2048->8192 and `value_proj` 2048->2048, the
+    untied head BFP8 (`storage_plan`: every matrix BFP8 under the performance contract)."""
+    attn = [(i + 1) % full_every == 0 for i in range(layers)]
+    n_attn = sum(attn)
+    q, kv = heads * head_dim, kv_heads * head_dim
+    lk, lv = lk_heads * lk_dim, lv_heads * lv_dim
+    delta = hidden * (2 * lk + lv + lv + 2 * lv_heads) + lv * hidden
+    attention = hidden * (2 * q + 2 * kv) + q * hidden
+    wide = streams * hidden
+    hc = wide * rank + rank * wide + wide * streams
+    return dict(
+        visits=layers,
+        expert_block=3 * hidden * width,
+        top_k=top_k,
+        experts=experts,
+        projections=(layers - n_attn) * delta + n_attn * attention
+        + layers * 3 * hidden * shared + (2 * layers + 1) * hc
+        + hidden * 4 * hidden + hidden * ple_dim,
+        controllers=0,
+        router=layers * (experts + 1) * hidden,
+        head=vocab * hidden,
+        table_row=hidden + ple_dim,  # the embedding row and the host's n-gram rows
+        kv_full=n_attn * 2 * kv,
+        kv_window=0,
+        window=1,
+        exchange_bytes=hidden * 4,
+        # Each DeltaNet's F32 state, read and written once a step.
+        state_bytes=(layers - n_attn) * lv_heads * lk_dim * lv_dim * 4 * 2,
+    )
+
+
 def moe_decode(name, m, positions, experts_fmt, cards=1, busiest=None, bw=470e9,
                proj_fmt="BFP8", router_fmt="F32", head_fmt="BF16", cache="BF16",
                exchange_us=2.63):
@@ -277,7 +317,7 @@ def moe_decode(name, m, positions, experts_fmt, cards=1, busiest=None, bw=470e9,
     kv = m["kv_full"] * positions + m["kv_window"] * min(positions, m["window"])
     rest = (m["projections"] + m["controllers"]) * BYTES[proj_fmt] \
         + m["router"] * BYTES[router_fmt] + m["head"] * BYTES[head_fmt] \
-        + m["table_row"] * 2 + kv * BYTES[cache]
+        + m["table_row"] * 2 + kv * BYTES[cache] + m.get("state_bytes", 0)
     eth_ms = (m["visits"] * exchange_us / 1e3) if cards > 1 else 0.0
     need, read = experts_need + rest, experts_read + rest
     return dict(name=name, positions=positions, experts=experts_fmt, cards=cards,
@@ -365,6 +405,25 @@ def main():
                                ("two cards, BFP8 experts, busiest card", 5.06)]:
             r = moe_decode(label, m, positions, "BFP8", cards=2, busiest=busiest)
             r["step"] = step2
+            rows.append(r)
+    table(rows, cols)
+
+    print("## Mixture of experts, batch 1 decode: Qwen4-35B-A3B, per card\n")
+    m = qwen4()
+    print(f"- {m['visits']} layers; a routed expert {m['expert_block'] / 1e6:.2f} M parameters "
+          f"({m['top_k']} of {m['experts']} a layer); every other matrix "
+          f"{m['projections'] / 1e9:.3f} B (BFP8), the routers {m['router'] / 1e6:.1f} M (F32), "
+          f"the head {m['head'] / 1e9:.3f} B (BFP8); the DeltaNets' state "
+          f"{m['state_bytes'] / 1e6:.0f} MB read and written a step")
+    print("- Measured step it is held against (performance contract, host-timed on `TtBackend`, "
+          "two cards, BFP8 experts dealt by id): 76.8 ms (2026-12-09, `1796774213` / `1796778817`)\n")
+    rows = []
+    for positions in [64, 1024, 2048]:
+        for label, busiest in [("two cards, BFP8 experts, mean card", None),
+                               ("two cards, BFP8 experts, every block on one card", 8)]:
+            r = moe_decode(label, m, positions, "BFP8", cards=2, busiest=busiest,
+                           head_fmt="BFP8")
+            r["step"] = 76.8
             rows.append(r)
     table(rows, cols)
 
