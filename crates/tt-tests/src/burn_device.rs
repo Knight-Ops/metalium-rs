@@ -862,6 +862,23 @@ fn sim_chips_factory(
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             self.buffers.fold_row(&mut self.session, a, dims, fill)
         }
+        fn spread_cols(
+            &mut self,
+            a: burn_tt::BufferId,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.spread_cols(&mut self.session, a)
+        }
+        fn eltwise_spread(
+            &mut self,
+            op: tt_kernels::tensor::Eltwise,
+            a: burn_tt::BufferId,
+            b: Option<burn_tt::BufferId>,
+            c: Option<burn_tt::BufferId>,
+            spread: [usize; 2],
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers
+                .eltwise_spread(&mut self.session, op, a, b, c, spread)
+        }
         fn gather_rows(
             &mut self,
             sources: &[burn_tt::BufferId],

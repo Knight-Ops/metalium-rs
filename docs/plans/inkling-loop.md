@@ -502,6 +502,38 @@ at the bench's 64 positions.
   A narrower, generic lever than the L2 epilogue: the weight scale as a chain operand (a scalar a tile, chosen by the
   tile's block), so activation, scale and `down`'s `A` are one chain op writing the packed row: ~-2.7 ms (3.4%) one
   card, more on two. `moe::routed_experts` serves Qwen4 the same. Built after C3, which changes the same function.
+- [x] **Built, ttsim only (2026-12-08, worktree branch off `inkling-loop`; silicon ABBA pending).** The MoE glue
+  between routed `up` and `down` as one element-wise op. **Why the five entries existed** (a toy trace, ttsim): the
+  dag fuser closed at the `reshape` (the chain the activation alone); `act.reshape([t, k, ff]) * w.reshape([t, k, 1])`
+  ran natively, both operands strided views of other stored matrices (`[t, k ff]` and `[t, k]` stored as `[t k, ff]`
+  and `[t k, 1]`), so each was materialized by a native repack (`mul + mul`), then a column-broadcast SFPU product (the
+  lone `mul`); the reshape back to `[t, k ff]` is no view of `[t k, ff]` (the reshape's repack); and
+  `Session::matmul_routed` always packed its `A` (`down`'s packed row). **The lever, generic** (any graph that splits
+  its last dimension into blocks and scales each block by an outside value: every MoE's weighted experts, Qwen4's
+  the same function): (1) `burn_tt::fusion::dag` takes a reshape that splits the graph's last dimension (`[.., c]` to
+  `[.., k, w]`), or joins it back, as an alias, and an operand `[.., k]` reshaped to `[.., k, 1]` as a **column-block
+  operand** of an add, sub or mul on the split view (relative shapes; `k w = c`, `w` whole tiles, are checked at
+  execution, which otherwise runs each link as the ops it stands for: the old path); (2) at execution the operand is
+  **spread** on the card (`tensor::spread_cols`: `[rows, k]` to `k` tiles a tile row, each row's value in every column
+  of its block's tile: B mover `COPY_WORDS` with a zero source stride, no firmware change), and the chain runs with it
+  as its last operand read by `tile_op::Dim::Blocks { by }` (item `(i, j)` reads the operand's tile row
+  `i (ct/by) + j/by`: the existing `READ_RUN_COL_AS_IT_LIES` record, its column count `by`) --
+  `Session::eltwise3_spread`: the same SFPU program over a same-shaped operand, so **bit for bit** the separate ops
+  (act first, then `* w`, ADR 0005); (3) the chain's one-row result writes its packed twin (`Session::new_twin`, `k ff`
+  >= 32 tiles), which `matmul_routed` now reads instead of packing `A` (any one-row F32/BF16 `A` with a twin). In a
+  trace the spread (it reads only the router's `w`) rides in `up`'s entry. **Temporary A/B knob
+  `TT_COLUMN_BLOCKS=0`**: the old ops (to delete with the ABBA's verdict). **Toy traces (ttsim, MoE layer, 8 experts,
+  top 2):** 1 token 8 entries -> 5 (`ff` 64 and 512); 5 tokens 9 -> 6 (`ff` 64), 8 -> 6 (`ff` 512); `down`'s packed
+  row gone at one row with `k ff` = 32 tiles (3 packed rows -> 2); two chips (experts dealt, card 0's trace) 1 token
+  10 -> 7, 5 tokens 12 -> 9, no repack. The glue's entries at decode: `tt_chain` (now act and scale) alone, the spread inside
+  `up`'s entry, no product, reshape or packed row. **Expected on silicon:** the 54 us a visit of the four removed
+  entries (2.6 ms a step) less the chain's third operand and the spread's cost inside `up`'s entry: ~-2 to -2.5 ms
+  (2.5-3.1%), **near the 3% kill line**. Gates (ttsim): `step308_moe_glue_chain` (the op against the specification
+  model over the host-spread operand at 1/5/32/40 rows, blocks of 1-4 tiles, `MUL` and `MUL_ADD`, special values; the
+  layer on `Tt` eagerly and traced against `TtBackend` bit for bit, 1 and 5 tokens, `ff` 64 and 512, and against
+  `TT_COLUMN_BLOCKS=0`; two chips against one card's `TtBackend`; the spread one block off caught, a bad block width
+  refused by name). Not yet: the ABBA on one card BFP4 and two cards BFP8 (`TT_TOPOLOGY=tp:0,1
+  TT_INKLING_EXPERTS=bfp8`), `TT_COLUMN_BLOCKS=0` against default, profiled (the glue's entries and `up`'s).
 
 - [x] **First silicon verdict (2026-12-09): a regression, diagnosed.** Built on ttsim by a parallel agent (branch
   `worktree-agent-a6166c91f707d6a32`: column-block operands, a spread operand read by the chain, a routed product reading
