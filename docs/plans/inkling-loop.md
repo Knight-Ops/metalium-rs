@@ -769,7 +769,8 @@ at the bench's 64 positions.
      and how much each unit's poll is not measurable without a meter on the card: measure first (extend
      `profile_mode`).
   3. **The writer's drain off the critical path** (F3): ceiling 2.61 ms (3.3%), pro rata 1.50 ms; NC's writes would
-     outlive the barrier, the highest stale-read risk here.
+     outlive the barrier, the highest stale-read risk here. Re-bounded after (1) landed: 0.06-0.59 ms, stopped
+     (card F3 below).
   4. **Cheaper control** each under the line and mostly inside (1): the read-ahead's scan resumed (<=0.33 ms
      unhidden), the outer chunk double-buffered (<=0.58 ms), the patch at execution (~0.6 ms).
   5. **Killed or tiny:** edge credits (H4/X6, killed for decode; prefill only), A2/A3 (<=0.2 / 0.36 ms scaled), W9
@@ -843,6 +844,39 @@ at the bench's 64 positions.
     (bound 1.5-1.8);
   - two cards, BFP8: 76.875 / 78.319 / 78.206 / 76.948 ms (`1796840675`-`1796841525`): **-1.35 ms (-1.73%)**;
   - `step318_short_conv` 4 of 4 on card 0. The traces change (one card's `Step` 3.81M -> 3.68M words), as expected.
+
+### F3. The writer's drain off the critical path
+
+- **Span (Phase 1, 2026-12-09, P1 `1796827025` one card / P2 `1796827487` two, profile image, performance
+  contract):** the F3 meter's ceiling 2.52 ms (3.2%) and pro rata 1.44 ms (1.8%) on each barrier's last unit to
+  arrive (unit 0: 2.61 / 1.50 ms); two cards 2.58-2.61 / 1.47-1.50 ms a chip. Of the step's 2,979 entries, 998 have
+  a last unit any of whose merged ops leaves its writes to the next op alone, and only 337 one all of whose do.
+- **What split barriers already took:** the profile image compiles them out, so its writer wait sits in series
+  before an arrival that is followed by the next entry's control and the release latency. Per entry, from
+  `skew.tsv` and `ops.tsv`: `W` the last unit's writer wait, `R` its barrier wait (the release latency), `C` the
+  next entry's control (poke, launch, pair start, patch, fetch: unit 0's stamps), each weighted by the unit's share
+  of free merged ops (pro rata) or whole where any is free (upper bound). The model gives split barriers 2.57 ms
+  (`sum min(C, R)`) against their measured 2.00, so the stamps inflate `C` by ~1.3x; the ranges below scale `C`
+  0.5-1.0x.
+  - **The smallest design** (B arrives without waiting for NC; the next pair's start still waits for NC to be idle,
+    since `dataflow::initialize` resets the counters NC's last pop moves, and the next op's first data may land on
+    the L1 NC is still sending from): saves `min(W, R - C)`, and split barriers have filled `R` with `C`:
+    **0.06-0.16 ms pro rata, 0.07-0.23 ms upper bound** (one card; 0.05-0.07 two cards).
+  - **The full design** (NC's last pop sent without its acknowledgement wait, the next entry's whole control under
+    NC's drain, B draining NC's transaction ID on both NIUs before its first data): saves `min(W, max(R, C))`:
+    **0.45-0.59 ms pro rata (0.57-0.74%), 1.0-1.24 ms upper bound** one card; 0.59-0.61 / 1.27-1.29 ms two cards.
+    The upper bound counts a whole merged run's wait where any of its ops is free and the meter's "next" is one op,
+    not the next barrier's run, so both are optimistic.
+- **Second workload:** the Inkling prefill chunk (`Chunk { c: 8, len: 64 }`, 464 entries, 19.25 ms): 0.11 ms pro
+  rata (0.56%), 2 entries whose last unit's ops are all free. The 1.7B and Qwen3.5-4B decode were 0.6-1.1% pro rata
+  before split barriers (performance-log F3), less now.
+- **Verdict: stopped at Phase 1, not built (2026-12-09).** Under the card's 0.75 ms a step stop line on one card in
+  every variant's pro rata, and the only variant over it as an upper bound is the full design, which carries the
+  section's highest stale-read and L1-reuse risk (NC's writes and its last slot's L1 outliving the barrier).
+  Failed-approaches row "F3" updated. No knob, no gate.
+- [ ] Retry only with a meter on the card that splits NC's writer wait into issue and acknowledgement and times
+  the last unit's pair start against its drain, if a later profile shows the full design's pro rata over 1% (a
+  workload with independent successors: wide parallel branches, a mixture's experts as separate ops).
 
 
 ### Backlog (under 3% on today's data; each with its promotion condition)
