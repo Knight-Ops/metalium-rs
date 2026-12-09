@@ -325,22 +325,18 @@ fn reshaped_as(t: &TtTensor, shape: Vec<usize>) -> TtTensor {
 }
 
 /// Whether a one-row write whose values lie as a row's segments takes the segment scatter
-/// ([`scatter_row_segments_native`]); `TT_KV_WRITE_FUSED=0` gives the repack and row scatter it
-/// replaces. A temporary A/B knob (`docs/plans/inkling-loop.md` C6), deleted with the card's
-/// verdict.
-static ROW_SEGMENTS: std::sync::OnceLock<std::sync::atomic::AtomicBool> =
-    std::sync::OnceLock::new();
+/// ([`scatter_row_segments_native`]): on, always, outside gates. Kept (2026-12-09, C6's verdict) only
+/// so step309 can compare against the repack and row scatter it replaces, which stays the path of
+/// every write it does not take.
+static ROW_SEGMENTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 fn row_segments() -> &'static std::sync::atomic::AtomicBool {
-    ROW_SEGMENTS.get_or_init(|| {
-        let on = std::env::var("TT_KV_WRITE_FUSED").map_or(true, |v| v != "0");
-        std::sync::atomic::AtomicBool::new(on)
-    })
+    &ROW_SEGMENTS
 }
 
 /// Turn the segment scatter of a KV cache's write off (or back on), process-wide: off, values
 /// that lie as a row's segments are repacked into the row and row-scattered, as before it. For
-/// gates' comparisons; `TT_KV_WRITE_FUSED=0` sets the default off. Dev-facing.
+/// gates' comparisons only.
 #[doc(hidden)]
 pub fn set_kv_write_fused(on: bool) {
     row_segments().store(on, std::sync::atomic::Ordering::SeqCst);

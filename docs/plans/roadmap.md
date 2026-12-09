@@ -444,8 +444,8 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   residency, attention as one op and the G2 fusers ([inkling-speed.md](inkling-speed.md)).
   **Next: [the improvement loop](inkling-loop.md)**: floors 8.8 / 9.7 ms (11% of each step), a coupled valley
   with greedy sub-spans; ranked cards. ~~C1, planned residency on mesh traces~~: kept, -5.65% on two cards. C2, the
-  attention residual mix: to the backlog (`P S` already split; the padding refill's bound -3.34%). C6, the KV write as
-  one op: killed (-2.47%). ~~C3, a chunk's rows through the MoE together~~: kept, a 56-token prefill -12.3% on two
+  attention residual mix: to the backlog (`P S` already split; the padding refill's bound -3.34%). ~~C6, the KV write as
+  one op~~: kept under the 1% line (2026-12-09): two cards **83.4 ms** (-2.31%), one card -2.47%, Qwen3.5-4B -0.43%. ~~C3, a chunk's rows through the MoE together~~: kept, a 56-token prefill -12.3% on two
   cards (2,338.0 ms) and -12.0% on one, decode unchanged. Top three now: the MoE glue folded into one chain op (C4,
   ~-2.7 ms), zero blocks skipped on two cards (C7, -3 to -5 ms), long-context attention as one op (-10 to -18 ms at
   1,024). Found: the prompt chunk's planned capture refused (a plain trace, 2.8x the entries).

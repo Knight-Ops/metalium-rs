@@ -563,10 +563,14 @@ at the bench's 64 positions.
   they join the casts' entries: **-1.9 to -2.6 ms (2.4-3.3%)** one card, at the kill line. Second workloads: Qwen3.5's
   keys (`k_norm` then RoPE, `[kv_heads, head_dim]`) take it; the 1.7B's keys and values (projection rows) do not,
   unchanged.
-- [ ] **Reopened under the 1% line (2026-12-09), rebased onto C3** (branch `inkling-c6-kv-write`, off `inkling-loop`
-  at `36142c4`; the gate renamed `step309_kv_write_segments`, `step308` being another card's). The killed result above
-  stays as history; -2.47% clears the 1% line. Next: a two-card ABBA with `TT_KV_WRITE_FUSED=0` as the baseline, then
-  the knob deleted with the verdict.
+- [x] **Kept (2026-12-09), under the 1% line, rebased onto C3** (`step309_kv_write_segments`; the knob deleted, a hidden
+  `burn_tt::set_kv_write_fused` left for the gate's comparison). Performance contract, ABBA:
+  - two cards, BFP8: 83.403 / 85.385 / 85.435 / 83.475 ms (`1796777631`-`1796778529`): **-1.97 ms (-2.31%)**;
+  - one card, BFP4 (before the rebase): **-1.97 ms (-2.47%)** (`1796762440`-`1796762984`);
+  - Qwen3.5-4B, card 0: 32.67 against 32.81 ms a decode step (-0.43%), 1,074 against 1,082 entries
+    (`1796786130`-`1796786792`);
+  - SmolLM2-1.7B, card 0: 7.643 / 8.036 / 8.506 against 7.625 / 8.048 / 8.529 ms at 32 / 128 / 256 prompts (+0.24%,
+    -0.15%, -0.26%; `1796781174`-`1796784987`), inside 0.5%.
 
 ### C7. Zero blocks skipped by the compute roles (two cards)
 

@@ -12,7 +12,7 @@
 //!   from replay to replay. The new rows are picked on the card from a table by the position, so
 //!   every replay writes other bits.
 //! - **Bit for bit the path it replaces:** the same steps with `burn_tt::set_kv_write_fused(false)`
-//!   (`TT_KV_WRITE_FUSED=0`: the repack and row scatter) leave the same caches.
+//!   (the repack and row scatter) leave the same caches.
 //! - **One op a write, no repack:** the trace's writes are segment scatters, one a cache, and no op
 //!   of it repacks; the replaced path's trace repacks before each of its row scatters.
 //! - **Values that lie as one row** (a projection's, heads as its column blocks) take the row

@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: C6, the KV write as one op, kept](#inkling-2-mini-c6-the-kv-write-as-one-op-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | a decode step's keys and values written as a row's segments, no repack: two cards 85.41 -> 83.44 ms (-2.31%), one card -2.47%, Qwen3.5-4B -0.43% (8 entries), the 1.7B inside 0.5%; kept under the 1% line |
 | [Inkling 2 Mini: C3, a chunk's rows through the MoE together](#inkling-2-mini-c3-a-chunks-rows-through-the-moe-together-2026-12-08-cards-0-and-1) | 2026-12-08 | one routed op over a chunk's rows, bit for bit: a 56-token prefill -12.3% two cards (2,665.5 -> 2,338.0 ms), -12.0% one (2,412.8 -> 2,123.1); decode unchanged; the prompt chunk's planned capture found refused |
 | [Inkling 2 Mini: C3's whole chunk, and C6 killed](#inkling-2-mini-c3s-whole-chunk-and-c6-killed-2026-12-08-cards-0-and-1) | 2026-12-08 | a two-card chunk by class (405 ms, 44.5 GB; routed 120.6 ms, bytes-bound, half zero blocks); the dense chunk +44% on one card; the KV write as one segment scatter -2.47%, killed |
 | [Inkling 2 Mini: C2's first measurement](#inkling-2-mini-c2s-first-measurement-2026-12-08-card-0) | 2026-12-08 | the residual mix's `P S` already on 72 units; `S`'s padding refills bounded at -2.66 ms (-3.34%) one card; to the backlog |
@@ -522,6 +523,21 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: C6, the KV write as one op, kept (2026-12-09, cards 0 and 1)
+
+Killed on 2026-12-08 under the 3% line, reopened under the owner's 1% line ([inkling-loop.md](../plans/inkling-loop.md)
+C6), rebased onto C3. A decode step's keys and values, a head a stored row as their per-head norm or RoPE leaves them,
+are written into the position-major cache's row by one segment scatter (`Session::scatter_row_segments_into`), with no
+BF16 repack into the row first. Bit for bit (`step309_kv_write_segments`, ttsim). Performance contract, release, ABBA,
+host-timed decode step:
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796777631`, `1796778529` / `1796777921`, `1796778226` | Two cards, BFP8, on / off | 83.403 / 83.475 against 85.385 / 85.435 ms: **-1.97 ms (-2.31%)** |
+| `1796762440`, `1796762984` / `1796762621`, `1796762803` | One card, BFP4, on / off (before the rebase) | 77.771 / 77.767 against 79.736 / 79.748 ms: **-1.97 ms (-2.47%)** |
+| `1796786130`, `1796786792` / `1796786361`, `1796786588` | Qwen3.5-4B, card 0, on / off | 32.656 / 32.683 against 32.791 / 32.828 ms (-0.43%); 1,074 against 1,082 entries a step |
+| `1796781174`, `1796784987` / `1796782439`, `1796783692` | SmolLM2-1.7B, card 0, on / off | 7.650 / 7.635 against 7.631 / 7.618 ms (+0.24%) at 32 tokens; 8.036 against 8.048 (-0.15%) at 128; 8.506 against 8.529 (-0.26%) at 256: its keys and values are projection rows, untouched |
 
 ## Inkling 2 Mini: C3, a chunk's rows through the MoE together (2026-12-08, cards 0 and 1)
 
