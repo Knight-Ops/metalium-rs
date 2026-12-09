@@ -9927,6 +9927,65 @@ pub fn repack_many(
 /// [`gather_rows`]'s source for a row it leaves as its slot held it (nothing read).
 pub const GATHER_HOLE: usize = usize::MAX;
 
+/// Whether a row gather zeroes its output's padding rows and declares them zero
+/// (`docs/plans/inkling-loop.md` C2'): each edge tile's rows past the last read, as two or three
+/// contiguous ranges, from a kept all-zero row ([`gather_rows`]'s `zero`), so a product whose `K`
+/// is the gathered rows (attention over a stack of states, `softmax(q S^T) S`) or a reduction
+/// over them finds nothing to refill (`Session::meet`'s `fill-pad list`). On;
+/// `TT_GATHER_PAD_ZERO=0` off (the old path: padding left as the slot held it, `Pad::Undefined`),
+/// for the A/B on the card. A temporary knob: deleted with the verdict.
+pub fn gather_pad_zero() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match GATHER_PAD_ZERO.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var("TT_GATHER_PAD_ZERO").map_or(true, |v| v != "0");
+            GATHER_PAD_ZERO.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
+}
+
+/// [`gather_pad_zero`] set for this process, whatever `TT_GATHER_PAD_ZERO` says: gates comparing
+/// the two paths. Dev-facing.
+#[doc(hidden)]
+pub fn set_gather_pad_zero(on: bool) {
+    GATHER_PAD_ZERO.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 0: not read yet; 1: off; 2: on.
+static GATHER_PAD_ZERO: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+static PROBE_GATHER_PAD_SKIP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control for gates: [`gather_rows`] reads no zeros into its padding rows, though the
+/// session still declares them zero ([`gather_pad_zero`]), so a product over the gathered rows
+/// sums what the slot held. **Results wrong.** Process-wide; never for real work.
+#[doc(hidden)]
+pub fn probe_gather_pad_skip(on: bool) {
+    PROBE_GATHER_PAD_SKIP.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The padding of a tile whose first `rows` rows are data (`0 < rows < 32`), as byte ranges
+/// `(offset from TILE_DATA, length)`: a row is two 64-byte face-rows, 1,024 bytes apart, and a
+/// face's rows are contiguous, so rows `rows..32` are the tails of two faces and, below row 16,
+/// the whole of the lower two (one range: faces 2 and 3 are adjacent).
+fn pad_row_ranges(rows: usize) -> Vec<(u64, u32)> {
+    debug_assert!(rows > 0 && rows < 32);
+    let (face, r) = if rows < 16 { (0, rows) } else { (2, rows - 16) };
+    let tail = (1024 - r * 64) as u32;
+    let mut ranges = vec![
+        ((face * 1024 + r * 64) as u64, tail),
+        (((face + 1) * 1024 + r * 64) as u64, tail),
+    ];
+    if face == 0 {
+        ranges.push((2048, 2048));
+    }
+    ranges
+}
+
 /// The `sources` a row gather's `rows` read from, each once (a [`GATHER_HOLE`] reads none).
 fn row_sources<'a>(sources: &[&'a DramTensor], rows: &[(usize, usize)]) -> Vec<&'a DramTensor> {
     let used: std::collections::BTreeSet<usize> = rows
@@ -9957,12 +10016,20 @@ pub const GATHER_DEAL_ROWS: usize = 4;
 /// [`GATHER_HOLE`]: nothing is read for it. With fewer output tiles than `units`, rows are dealt
 /// instead (at least [`GATHER_DEAL_ROWS`] a unit), and only the rows gathered are written: the
 /// others keep what GDDR held, as undefined.
+///
+/// With `zero` (a `[1, cols]` tensor of `sources`' datum kind whose tiles are zero throughout,
+/// padding included: `Session`'s kept zero row), the padding rows of the last tile row are zeros
+/// instead ([`gather_pad_zero`]): read from `zero`'s tile in the same column as two or three
+/// contiguous ranges ([`pad_row_ranges`]) -- into each edge tile's slot before it is written out,
+/// or, rows dealt, into one slot a unit and written into place. Its columns' padding is still the
+/// sources' (each row moved whole).
 pub fn gather_rows(
     alloc: &mut DramAlloc,
     sources: &[&DramTensor],
     rows: &[(usize, usize)],
     cols: usize,
     units: usize,
+    zero: Option<&DramTensor>,
 ) -> Result<Work> {
     use tt_isa::dm::{op, TILE_DATA};
     const GROUP: usize = 64;
@@ -9990,6 +10057,27 @@ pub fn gather_rows(
             "a row gather's row {i} names row {r} of source {k}, which has none"
         )));
     }
+    if let Some(z) = zero {
+        if z.cols != cols || z.elem != elem || z.rows != 1 || matches!(elem, Elem::Packed(_)) {
+            return Err(TensorError::Shape(format!(
+                "a row gather's zero row is [{}, {}] {:?}, not [1, {cols}] {elem:?}",
+                z.rows, z.cols, z.elem
+            )));
+        }
+    }
+    // The padding rows' ranges in an edge tile, read from `zero` (none: whole tiles, or no `zero`,
+    // or the negative control's skip).
+    let pad = match zero {
+        Some(_)
+            if rows.len() % 32 != 0
+                && !PROBE_GATHER_PAD_SKIP.load(std::sync::atomic::Ordering::Relaxed) =>
+        {
+            pad_row_ranges(rows.len() % 32)
+        }
+        _ => Vec::new(),
+    };
+    // What the padding is read from: only where there are ranges to read.
+    let zero = zero.filter(|_| !pad.is_empty());
     let stage = staging("row gather slots", GROUP)?;
     if stage % tt_isa::dram::ALIGN != 0 {
         return Err(TensorError::Shape(
@@ -10005,12 +10093,15 @@ pub fn gather_rows(
         // one unit would cost it 64 entries. Dealt by rows instead, each a read of its two face
         // rows (1,024 bytes apart in any tile, so one 1,088-byte read lands both where the
         // output row's go) into a slot of its own, and two 64-byte writes into place.
+        // An item `(i, oj, k, sr)`; `k` `GATHER_HOLE` with `i` past the rows: the padding of
+        // column `oj`'s edge tile, zeroed after the column's rows.
         let items: Vec<(usize, usize, usize, usize)> = (0..oct)
             .flat_map(|oj| {
                 rows.iter()
                     .enumerate()
                     .filter(|(_, &(k, _))| k != GATHER_HOLE)
                     .map(move |(i, &(k, sr))| (i, oj, k, sr))
+                    .chain(zero.map(|_| (rows.len(), oj, GATHER_HOLE, 0)))
             })
             .collect();
         let per = items.len().div_ceil(units).clamp(GATHER_DEAL_ROWS, GROUP);
@@ -10018,7 +10109,41 @@ pub fn gather_rows(
             .chunks(per)
             .map(|chunk| {
                 let (mut read, mut write) = (Vec::new(), Vec::new());
+                // The slot the unit's zeros are read into, once: every column's are alike.
+                let mut zeros: Option<u64> = None;
                 for (q, &(i, oj, k, sr)) in chunk.iter().enumerate() {
+                    if let (GATHER_HOLE, Some(zero)) = (k, zero) {
+                        let to = out.tile(ort - 1, oj);
+                        let slot = *zeros.get_or_insert_with(|| {
+                            let (from, slot) = (zero.tile(0, oj), stage + q as u64 * TILE_SLOT);
+                            for (z, &(off, len)) in pad.iter().enumerate() {
+                                read.push([
+                                    op::READ,
+                                    from.channel().index() as u32,
+                                    (z % tt_isa::dram::PORTS as usize) as u32,
+                                    (from.offset() + TILE_DATA + off) as u32,
+                                    (slot + TILE_DATA + off) as u32,
+                                    len,
+                                    0,
+                                    0,
+                                ]);
+                            }
+                            slot
+                        });
+                        for &(off, len) in &pad {
+                            write.push([
+                                op::WRITE,
+                                to.channel().index() as u32,
+                                0,
+                                (to.offset() + TILE_DATA + off) as u32,
+                                (slot + TILE_DATA + off) as u32,
+                                len,
+                                0,
+                                0,
+                            ]);
+                        }
+                        continue;
+                    }
                     let (from, slot) = (sources[k].tile(sr / 32, oj), stage + q as u64 * TILE_SLOT);
                     let r = i % 32;
                     read.push([
@@ -10052,7 +10177,7 @@ pub fn gather_rows(
                 }]
             })
             .collect();
-        let desc = crate::graph::OpDesc::new("gather_rows", row_sources(sources, rows), [&out]);
+        let desc = gather_desc(sources, rows, zero, &out);
         return Ok(Work { out, jobs, desc });
     }
     // Output tiles go in batches of `PER_BATCH`: its 64 face-row reads a tile
@@ -10094,6 +10219,25 @@ pub fn gather_rows(
                             n += 1;
                         }
                     }
+                    if oi == ort - 1 {
+                        if let Some(zero) = zero {
+                            // The edge tile's padding rows, zeros from the kept row.
+                            let from = zero.tile(0, oj);
+                            for &(off, len) in &pad {
+                                read.push([
+                                    op::READ,
+                                    from.channel().index() as u32,
+                                    n % tt_isa::dram::PORTS as u32,
+                                    (from.offset() + TILE_DATA + off) as u32,
+                                    (slot + TILE_DATA + off) as u32,
+                                    len,
+                                    0,
+                                    0,
+                                ]);
+                                n += 1;
+                            }
+                        }
+                    }
                     let to = out.tile(oi, oj);
                     write.push([
                         op::WRITE,
@@ -10115,8 +10259,24 @@ pub fn gather_rows(
             batches,
         }]);
     }
-    let desc = crate::graph::OpDesc::new("gather_rows", row_sources(sources, rows), [&out]);
+    let desc = gather_desc(sources, rows, zero, &out);
     Ok(Work { out, jobs, desc })
+}
+
+/// A row gather's node: the sources its rows read, and the zero row its padding is read from.
+fn gather_desc(
+    sources: &[&DramTensor],
+    rows: &[(usize, usize)],
+    zero: Option<&DramTensor>,
+    out: &DramTensor,
+) -> crate::graph::OpDesc {
+    let mut inputs = row_sources(sources, rows);
+    if let Some(z) = zero {
+        if !inputs.iter().any(|t| t.placement == z.placement) {
+            inputs.push(z);
+        }
+    }
+    crate::graph::OpDesc::new("gather_rows", inputs, [out])
 }
 
 /// Rows of `src` written over rows of `dst` in place: `dst` row `d` becomes

@@ -9760,8 +9760,11 @@ impl<T: Transport> Session<T> {
     }
 
     /// Rows of `sources` gathered into a new tensor ([`tensor::gather_rows`]):
-    /// an embedding's lookup on the card. Its padding is zero only where every
-    /// source's is and the rows fill whole tiles.
+    /// an embedding's lookup on the card. Its padding is zero where no row is a hole and its
+    /// columns' padding, moved with each row, is zero (every source's is, or the columns fill
+    /// whole tiles), and its padding rows are: none (the rows fill whole tiles), or, with
+    /// [`tensor::gather_pad_zero`], read from the kept zero row ([`Session::zero_row`]), so a
+    /// product whose `K` is the gathered rows refills nothing (`docs/plans/inkling-loop.md` C2').
     pub fn gather_rows(
         &mut self,
         sources: &[&DramTensor],
@@ -9777,11 +9780,35 @@ impl<T: Transport> Session<T> {
             * cols.div_ceil(32)
             / tensor::GATHER_DEAL_ROWS;
         let units = self.spread_for(tiles.max(dealt));
-        let work = tensor::gather_rows(&mut self.dram_state()?.alloc, sources, rows, cols, units)?;
+        let holes = rows.iter().any(|&(k, _)| k == tensor::GATHER_HOLE);
+        let cols_zero = cols % 32 == 0
+            || rows
+                .iter()
+                .all(|&(k, _)| k == tensor::GATHER_HOLE || sources[k].pad() == tensor::Pad::Zero);
+        // The padding rows zeroed only where the rest of the padding is zero too: the claim is
+        // the whole padding's.
+        let zero_row = match sources.first() {
+            Some(t)
+                if tensor::gather_pad_zero()
+                    && rows.len() % 32 != 0
+                    && !holes
+                    && cols_zero
+                    && !matches!(t.elem, tensor::Elem::Packed(_)) =>
+            {
+                Some(self.zero_row_uncaptured(cols, t.elem)?)
+            }
+            _ => None,
+        };
+        let work = tensor::gather_rows(
+            &mut self.dram_state()?.alloc,
+            sources,
+            rows,
+            cols,
+            units,
+            zero_row.as_ref(),
+        )?;
         let out = self.execute_on(work, units, RESET_BUDGET)?;
-        let zero = rows.len() % 32 == 0
-            && sources.iter().all(|t| t.pad() == tensor::Pad::Zero)
-            && rows.iter().all(|&(k, _)| k != tensor::GATHER_HOLE);
+        let zero = (rows.len() % 32 == 0 || zero_row.is_some()) && !holes && cols_zero;
         out.set_pad(if zero {
             tensor::Pad::Zero
         } else {
@@ -12279,6 +12306,26 @@ impl<T: Transport> Session<T> {
         let z = self.metadata(&vec![0; cols], [1, cols], elem)?;
         self.dram_state()?.zero_rows.push((cols, elem, z.clone()));
         Ok(z)
+    }
+
+    /// [`Session::zero_row`], made outside a capture in progress ([`Session::paused_as`], data
+    /// movement alone) when it is not kept yet, so no replay writes it again: a row gather's
+    /// zeroed padding ([`Session::gather_rows`]) adds no entry to a trace. In a capture applying a
+    /// plan, which cannot pause, made in the capture as [`Session::rows_padded`]'s is.
+    fn zero_row_uncaptured(
+        &mut self,
+        cols: usize,
+        elem: tensor::Elem,
+    ) -> Result<DramTensor, TensorError> {
+        let kept = self
+            .dram_state()?
+            .zero_rows
+            .iter()
+            .any(|(c, e, _)| (*c, *e) == (cols, elem));
+        match &self.capture {
+            Some(c) if !kept && !c.planned => self.paused_as(true, |s| s.zero_row(cols, elem))?,
+            _ => self.zero_row(cols, elem),
+        }
     }
 
     /// Run an op's jobs over the units (see the module documentation) and

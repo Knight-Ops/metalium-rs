@@ -469,6 +469,26 @@ at the bench's 64 positions.
   (each edge tile's slot zeroed by an `op::FILL` in the gather, the output declared `Pad::Zero`) pays the mover's
   per-datum fill (all 1,024 datums tested a tile) on the gather's critical path: predicted -2.0 to -2.5 ms (2.5-3.1% /
   2.3-2.9%), under the kill line. Backlog row below.
+- [ ] **C2' built, ttsim only (2026-12-09), silicon A/B pending.** A ragged row gather
+  (`Session::gather_rows`, every caller) zeroes its padding rows and declares its output `Pad::Zero`
+  (`tensor::gather_pad_zero`, temporary knob `TT_GATHER_PAD_ZERO`, default on; gate setter
+  `tensor::set_gather_pad_zero`). No `op::FILL` and no new entry: each edge tile's padding rows
+  are two or three contiguous ranges (rows `n..16` of two faces and, for `n < 16`, the lower two
+  faces whole), read as that many plain GDDR reads (at most 2 KB each) from the session's kept zero
+  row (`Session::zero_row`, made outside a capture in progress so no replay writes it) into the
+  slot the tile is built in, before its whole-tile write; with rows dealt (fewer tiles than
+  units), one slot a unit takes the zeros and each edge tile's ranges are written into place. The
+  claim is made only where the rest of the padding is zero too (no hole; the columns whole, or
+  every source's padding zero). Mover, firmware and arithmetic untouched. Gate
+  `step316_gather_pad_zero` (ttsim): seven ragged shapes over both paths, padding datums zero, `P S`,
+  `S^T S` and a sum over rows bit for bit the old path and burn-flex, `P S` queues no refill (0
+  transfer packets against 2-8); a toy residual mix traced over 3 and 5 states drops `S`'s
+  `fill-pad list` (2 refills to 1: `P`'s own, the softmax's, stays; on ttsim's 12 units the old
+  refill was merged into `P S`'s entry, so the entry count is 3 both ways); negative control (the
+  zeros skipped, the claim kept, dirty slots) breaks `S^T S`. On ttsim `P S` itself is immune to
+  dirt in `S`'s padding (`P`'s zero `K` padding hides it, infinities and NaNs included).
+  Predicted on the card: most of the measured bound (-2.66 ms), the zero reads (~1k mover cycles an
+  edge tile) instead of the refill's entry.
 
 ### C3. A chunk's rows through the MoE together (prefill)
 
