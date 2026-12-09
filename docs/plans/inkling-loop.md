@@ -304,8 +304,8 @@ Every card: target span (from section 1, with its run), the second workload it s
 contract, the predicted end-to-end gain on its target configuration, the kill line, the
 [failed-approaches](../learnings/failed-approaches.md) row it was checked against, risk and gates. **Kill line for
 every card:** a measured gain under **1%** of its target step (or chunk) sends it to the backlog with its row, unless it
-unblocks a coupled card; a regression over **0.5%** on any other default (Inkling's other configuration, Qwen3.5-4B, the
-1.7B, Qwen4's four layers) does not land. **Ranked by expected return on investment**: the predicted gain in ms, times
+unblocks a coupled card; a regression over **0.5%** on Inkling's other configuration or Qwen4's four layers does not land (Qwen3.5-4B and
+the 1.7B left the must-run pool 2026-12-09: run them only for a change aimed at them or before the branch merges). **Ranked by expected return on investment**: the predicted gain in ms, times
 confidence, over the work left (a built card's ABBA and gates are cheap; a new mover path is not).
 
 *Owner, 2026-12-09:* the kill line moved from 3% to 1%. What is left is mostly taking entries out a few at a time
@@ -773,7 +773,14 @@ Take the top card and run it through this checklist. A card is one change: one v
 - [ ] Run the gates (below), then update the scoreboard row and a performance-log section.
 - [ ] Profile again (P1 and P2), re-derive section 1.4's class table, re-rank the remaining cards.
 
-**Gates for each landed change:** `step278_inkling` (card 0); `silicon_tp_inkling` (BFP4 halves oracle bit for bit
+*Owner, 2026-12-09 (gate cadence):* per card, only what proves the card itself: its op's own gate (ttsim, then
+card 0 where it runs there), the ABBA on one and two cards with equal trace digests where traces should not change,
+and `step278_inkling`'s toy and routed-expert tests when they are quick. **The full set below runs once every three
+kept cards or once a day, whichever comes first**, and before the branch merges; a failure there is bisected over the
+cards since the last full run. Qwen3.5-4B and the 1.7B are not in the must-run pool. **The card is kept busy:** the
+next card is built in a worktree (ttsim, no cards) while the current one measures or gates.
+
+**The full gate set:** `step278_inkling` (card 0); `silicon_tp_inkling` (BFP4 halves oracle bit for bit
 on `TtBackend`, BFP8 against HuggingFace); `silicon_serve::inkling_serves_on_two_cards`; `step12_mnist` on card 0;
 `cargo xtask conformance --release` for burn-tt changes; the mover's read gates for `mover.rs`; firmware lints with and
 without `profile` for firmware changes. The gates run **without `--include-ignored`** (2026-12-08, the owner's call, for
