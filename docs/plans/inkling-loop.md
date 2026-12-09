@@ -917,8 +917,10 @@ at the bench's 64 positions.
 
 - **Span:** the release latency, each entry's shortest wait: median 1.42 us, ~4.2 ms a step at the median (P0's
   Phase 1, profile `1796827025`, one card). P0's mechanism #2. The profile image has no split barriers, so its
-  barriers wait whole and its barrier and control overstate the shipped step by ~2 ms.
-- **Phase 1, the meter (built 2026-12-09, awaiting its silicon run):** `TT_PROFILE_DETAIL=release`
+  barriers wait whole and its barrier and control overstate the shipped step by ~2 ms. The shortest wait also
+  counts drains, imbalance and the NoC's flight: the part firmware can cut is 1.54 ms gross (below).
+- **Status: killed on its bound (2026-12-09).** The meter stays (profile mode only).
+- **Phase 1, the meter (built 2026-12-09):** `TT_PROFILE_DETAIL=release`
   (`profile_mode::Detail::Release`, `dm::trace_mode::RELEASE`). B stamps each stamped barrier's phases
   (`mailbox::trace::RELEASE`): its arrival issued and acknowledged; on unit 0 its sight of the count (with its check
   before's age, the most the sight lagged), its last release's acknowledgements in and its multicast issued; on
@@ -932,8 +934,28 @@ at the bench's 64 positions.
 - **What the code shows before the numbers:** every wait loop (unit 0's on its counter, the others' on their release
   words) issues up to one queued prefetch read between checks (`pump(PUMP_TURN)`, ~0.27 us an issue on silicon), so
   each sight may lag by up to one issue; the meter's lag columns measure it.
-- **Phase 2:** only once the meter's numbers are in: the cheapest release that keeps the safety properties, behind a
-  temporary knob, with a ttsim gate and a negative control.
+- **The meter's run (profile `1796847968`, one card, BFP4, `TT_PROFILE_DETAIL=release`, release-meter `708256d`;
+  gate passed on card 0 with `--features tt-tests/profile`).** Step(64), ms a replay, each op's median, last unit:
+  2,252 ops with another unit last: wait 3.761, drain 0.777, arrival 0.794, sight 1.938 (lag 0.239), tail 0.264;
+  unit 0's detection lag 0.173, acknowledgement wait 0.177, multicast issue 0.820; flight ~1.126. 727 ops with unit
+  0 last: wait 2.804, sight 1.997.
+- **Unit 0's 2.0 ms of sight was the meter's, not the release's.** 1.947 ms of it is 124 ops where fewer units
+  arrived in the op than ran a share of it (74 with unit 0 alone). For example, a gather matmul fed by prefetch
+  (op 20, 12 units, 11.2 us of barrier): only unit 0 has B entries in it, the others arrive outside its entries,
+  so unit 0 counted as last and its wait for their work read as sight. The other 603 unit-0-last ops have 0.065 ms
+  of sight in all. Fixed: such replays are left out and counted (`TraceSamples::release_incomplete`, named in the
+  summary), and the gate requires none in its chain.
+- **Phase 2, bounded and stopped (2026-12-09; nothing built).** The coordinator-side release (multicast issue
+  1.084 ms, acknowledgement wait 0.235, half of each poll lag 0.22: 1.54 ms a step gross) is the only part firmware
+  can cut; flight is the NoC's. The split barrier already hides part of it behind the next op's pre-data control.
+  The hiding model, calibrated to split's measured -2.0 ms (the next op's launch, poke and pair start, ± its patch:
+  1.62-2.20 ms hidden), leaves each cut only where a barrier's latency exceeds its next op's control. Nets a step,
+  one card: the multicast's registers precomputed once a list (the cheapest release: the NIU's MMIO is ~25 of a
+  rect's ~125 cycles, so at most 3/4 of the issue) **0.56-0.70 ms**; a stateful command buffer 0.50-0.62; no issue
+  at all 0.72-0.91; adding no pump in the waits (which trades prefetch progress) or no acknowledgement wait (which
+  breaks the release word's reuse) still only 0.70-0.99. Under the 0.75 ms line, and these are generous: the
+  issue interval includes the meter's own stamp, and ops with units missing count as fully exposed.
+  Recorded in [failed-approaches](../learnings/failed-approaches.md#firmware).
 
 ### Backlog (under 3% on today's data; each with its promotion condition)
 

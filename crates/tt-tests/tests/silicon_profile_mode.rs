@@ -650,6 +650,11 @@ fn a_barriers_release_is_taken_apart() {
                 continue;
             }
             eprintln!("{}", p.summary());
+            // Every unit of the chain has B entries in every op, so each arrives in its op.
+            assert_eq!(
+                t.release_incomplete, 0,
+                "an op's units did not all arrive in it"
+            );
             let taken = t.releases.iter().filter(|r| !r.is_empty()).count();
             assert!(
                 taken * 10 >= ops * 9,

@@ -2012,6 +2012,11 @@ pub struct TraceSamples {
     pub unit_mismatches: u32,
     /// [`Detail::Release`]: per op, its release taken apart, once per replay that stamped it.
     pub releases: Vec<Vec<ReleaseSample>>,
+    /// [`Detail::Release`]: ops' replays left out of `releases` because fewer of the op's units
+    /// arrived in it than ran a share of it (a unit without B entries in an op, such as a gather
+    /// matmul fed by prefetch, arrives outside the op's entries): their last unit is unknown, and
+    /// unit 0 alone would pass its wait for their work off as the release's `sight`.
+    pub release_incomplete: u32,
     /// [`Detail::Full`]: per op, unit 0's entries by kind ([`attribute_entries`]), summed over the
     /// replays that stamped it (`samples[k].len()` of them).
     pub entries: Vec<EntryCosts>,
@@ -2392,6 +2397,10 @@ impl Profiler {
                         }
                     }
                     for (k, times) in replay {
+                        if times.len() < t.ops.get(k).map_or(0, |o| o.units) {
+                            t.release_incomplete += 1;
+                            continue;
+                        }
                         if let (Some(r), Some(s)) =
                             (ReleaseSample::of(&times), t.releases.get_mut(k))
                         {
@@ -3937,8 +3946,10 @@ impl ProfileReport {
                  part its median over replays, summed over ops, ms a replay. `sight` runs from the \
                  last arrival acknowledged to its sight of the release; `flight` is estimated (what \
                  sight leaves after unit 0's parts, half of each lag bound and half the arrival's \
-                 round trip).\n",
-                name(id)
+                 round trip). Left out: {} ops' replays where fewer units arrived in the op than \
+                 ran a share of it (its last unit unknown).\n",
+                name(id),
+                t.release_incomplete
             );
             out.push_str(
                 "| last unit | ops | wait | drain | arrival | sight | sight lag | tail | unit 0 detect lag | acks | multicast | flight |\n\
