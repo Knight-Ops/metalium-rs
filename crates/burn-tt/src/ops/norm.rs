@@ -23,8 +23,9 @@ pub fn rms_norm_count() -> u64 {
 /// `x / sqrt(mean(x x) + eps) * gamma` for a single row `x` (F32, `[.., 1, cols]`, `gamma`
 /// `[cols]`) as one call (`Session::rms_norm` with `gamma`: one op on a decode row), where the
 /// unscaled norm runs natively ([`float::float_rms_norm`]'s conditions) and `gamma` is a plain F32
-/// row. `None` otherwise (more rows gain little: the caller composes the norm's op and the
-/// product).
+/// row; also a decode step's heads (up to 32 rows of up to 256 columns,
+/// `tt_kernels::session::row_stat_apply_fits`), one op there too. `None` otherwise (more rows gain
+/// little: the caller composes the norm's op and the product).
 pub(crate) fn rms_norm_native(x: &TtTensor, gamma: &TtTensor, eps: f32) -> Option<TtTensor> {
     rms_norm_native_as(x, gamma, eps, DType::F32)
 }
@@ -41,8 +42,15 @@ pub(crate) fn rms_norm_native_as(
 ) -> Option<TtTensor> {
     let shape = x.shape().to_vec();
     let cols = *shape.last()?;
+    // A BF16 result takes any rows; an F32 one a single row, or the rows the session runs as one
+    // op with their statistic (a decode step's heads, `tt_kernels::session::row_stat_apply_fits`),
+    // where the composition would be the statistic, the division and the scale's product apart.
+    let rows = shape.iter().product::<usize>() / cols.max(1);
     let rows_any = match out {
-        DType::F32 => false,
+        DType::F32 => {
+            tt_kernels::session::row_stat_apply()
+                && tt_kernels::session::row_stat_apply_fits(rows, cols)
+        }
         DType::BF16 => true,
         _ => return None,
     };

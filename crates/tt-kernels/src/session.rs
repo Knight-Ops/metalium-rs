@@ -279,6 +279,81 @@ pub fn probe_norm_tail_count() -> u64 {
     NORM_TAILS_FREED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The widest row, in tiles, whose statistic and its apply run as one op
+/// ([`tensor::row_statistic_apply`], [`row_stat_apply_fits`]): every job of the op reads its tile
+/// row's tiles for the statistic, so a wide row would be read once a job.
+pub const ROW_STAT_APPLY_TILES: usize = 8;
+
+/// Whether rows of `[rows, cols]` take [`tensor::row_statistic_apply`] (with
+/// [`row_stat_apply`] on): one tile row (a decode step's heads, `rows <= 32`) of 2 to
+/// `32 ROW_STAT_APPLY_TILES` columns. A decode row of a packed width takes `tensor::rms_divide`
+/// first.
+pub fn row_stat_apply_fits(rows: usize, cols: usize) -> bool {
+    (1..=32).contains(&rows) && (2..=32 * ROW_STAT_APPLY_TILES).contains(&cols)
+}
+
+/// [`row_stat_apply`]: 0 unread, 1 on, 2 off.
+static ROW_STAT_APPLY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether a small multi-row statistic and its apply run as one op
+/// ([`tensor::row_statistic_apply`]: `Session::rms_norm_as`, `Session::l2_clip`); on by default,
+/// `TT_ROW_STAT_APPLY=0` off (the statistic, then the element-wise ops after its barrier: the
+/// A/B's baseline, `docs/plans/inkling-loop.md` E2'). Read once, process-wide; burn-tt reads it
+/// too, to route a multi-row norm to the session.
+pub fn row_stat_apply() -> bool {
+    use std::sync::atomic::Ordering;
+    match ROW_STAT_APPLY.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var("TT_ROW_STAT_APPLY").map_or(true, |v| v != "0");
+            ROW_STAT_APPLY.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// Set [`row_stat_apply`] for this process, over `TT_ROW_STAT_APPLY`: gates compare the two paths.
+#[doc(hidden)]
+pub fn set_row_stat_apply(on: bool) {
+    ROW_STAT_APPLY.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A negative control of [`tensor::row_statistic_apply`] for gates ([`probe_row_stat_apply`]).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowStatProbe {
+    /// The op as built.
+    Off,
+    /// The statistic programmed for the tile row's first row group alone (rows 0 to 3): the
+    /// other rows are divided or multiplied by what `Dst` held there, not their statistic.
+    FirstRows,
+    /// `gamma` left out: the unscaled result.
+    SkipGamma,
+}
+
+static PROBE_ROW_STAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Make [`tensor::row_statistic_apply`] wrong on purpose ([`RowStatProbe`]), for a gate's negative
+/// control. Process-wide; gates only.
+#[doc(hidden)]
+pub fn probe_row_stat_apply(probe: RowStatProbe) {
+    let v = match probe {
+        RowStatProbe::Off => 0,
+        RowStatProbe::FirstRows => 1,
+        RowStatProbe::SkipGamma => 2,
+    };
+    PROBE_ROW_STAT.store(v, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn probing_row_stat() -> RowStatProbe {
+    match PROBE_ROW_STAT.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => RowStatProbe::FirstRows,
+        2 => RowStatProbe::SkipGamma,
+        _ => RowStatProbe::Off,
+    }
+}
+
 static PROBE_ROW_MISROUTE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -9986,13 +10061,92 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// An L2 clip, `a min(scale / (sqrt(sum(a a)) + eps), cap)` over each row: bit for bit
+    /// [`Session::l2_clip_factor`] then `kind::MUL` by its column, the two ops `Tt` ran. Rows that
+    /// [`row_stat_apply_fits`] (a decode step's heads) run as one op
+    /// ([`tensor::row_statistic_apply`], with [`row_stat_apply`] on): the factor and the product
+    /// with no barrier between them; others as the two ops.
+    pub fn l2_clip(
+        &mut self,
+        a: &DramTensor,
+        eps: f32,
+        scale: f32,
+        cap: f32,
+    ) -> Result<DramTensor, TensorError> {
+        if cap.is_nan() {
+            return Err(TensorError::Shape("an L2 clip's bound is a NaN".into()));
+        }
+        let stat = crate::sfpu::norm::Statistic::L2Clip { eps, scale, cap };
+        if self.row_stat_apply_takes(a, None) {
+            return self.row_stat_apply(a, stat, None, tensor::Elem::F32);
+        }
+        let factor = self.l2_clip_factor(a, eps, scale, cap)?;
+        let mul = tensor::Eltwise {
+            kind: crate::kind::MUL,
+            scalar: 0.0,
+            scalar2: 0.0,
+        };
+        let out = self.eltwise3_as(mul, a, Some(&factor), None, None);
+        self.free(factor)?;
+        out
+    }
+
+    /// Whether `a` (and `gamma`) take [`tensor::row_statistic_apply`]: [`row_stat_apply`] on, F32
+    /// rows that [`row_stat_apply_fits`], a `gamma` of one row as wide, and the element-wise ops
+    /// on the SFPU's precise programs.
+    fn row_stat_apply_takes(&self, a: &DramTensor, gamma: Option<&DramTensor>) -> bool {
+        let div = tensor::Eltwise {
+            kind: crate::sfpu::ops::kind_sfpu::DIV,
+            scalar: 0.0,
+            scalar2: 0.0,
+        };
+        row_stat_apply()
+            && row_stat_apply_fits(a.rows, a.cols)
+            && a.elem == tensor::Elem::F32
+            && gamma.is_none_or(|g| (g.rows, g.cols, g.elem) == (1, a.cols, tensor::Elem::F32))
+            && div.in_mode(self.math).kind == div.kind
+    }
+
+    /// [`tensor::row_statistic_apply`] run: each tile row's runs spread as a decode row's
+    /// [`tensor::rms_divide`] spreads its tiles, at least [`RMS_DIVIDE_TILES`] a job (every job
+    /// reads its tile row whole).
+    fn row_stat_apply(
+        &mut self,
+        a: &DramTensor,
+        stat: crate::sfpu::norm::Statistic,
+        gamma: Option<&DramTensor>,
+        out: tensor::Elem,
+    ) -> Result<DramTensor, TensorError> {
+        let per = a.grid()[1];
+        let per_row = self
+            .spread_for(tiles_of(a))
+            .min(per.div_ceil(RMS_DIVIDE_TILES))
+            .max(1);
+        let work = tensor::row_statistic_apply(
+            &mut self.dram_state()?.alloc,
+            a,
+            stat,
+            gamma,
+            per_row,
+            out,
+        )?;
+        let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        self.last_runs = Some((out.placement.clone(), tiles_of(&out), units));
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
     /// `a / sqrt(mean(a a) + eps)` over each row, RMSNorm up to its scale: bit for bit
     /// [`Session::rms`] then `kind_sfpu::DIV` by its column. A decode row with a packed row
     /// ([`Session::set_packed_rms`]) runs as one op ([`tensor::rms_divide`]): every unit computes
     /// the statistic from the packed row and divides its own tiles, so no unit waits on one that
     /// computed the statistic alone ([`Session::set_rms_divide`] turns it off). With `gamma`
     /// (`[1, cols]`), the result is then multiplied by it, a row broadcast down `a`'s rows: bit for
-    /// bit the norm then `kind::MUL` by `gamma`, inside the same op on a decode row.
+    /// bit the norm then `kind::MUL` by `gamma`, inside the same op on a decode row. Rows that
+    /// [`row_stat_apply_fits`] (a decode step's heads, up to 32 rows of up to 256 columns) run as
+    /// one op too ([`tensor::row_statistic_apply`], with [`row_stat_apply`] on): the statistic,
+    /// the division and the scale with no barrier between them.
     pub fn rms_norm(
         &mut self,
         a: &DramTensor,
@@ -10027,6 +10181,13 @@ impl<T: Transport> Session<T> {
             && a.elem == tensor::Elem::F32
             && div.in_mode(self.math).kind == div.kind;
         if !fused {
+            // A decode step's heads: the statistic, the division and the scale as one op.
+            if !PROBE_NORM_TAIL.load(std::sync::atomic::Ordering::Relaxed)
+                && self.row_stat_apply_takes(a, gamma)
+            {
+                let stat = crate::sfpu::norm::Statistic::Rms { eps };
+                return self.row_stat_apply(a, stat, gamma, out);
+            }
             let stat = self.rms(a, eps)?;
             if a.rows > 1 && PROBE_NORM_TAIL.load(std::sync::atomic::Ordering::Relaxed) {
                 self.free(stat)?;

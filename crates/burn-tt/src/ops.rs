@@ -2937,31 +2937,26 @@ pub mod float {
     }
 
     /// An L2 clip, `x min(scale / (|x| + eps), cap)` with `|x|` the L2 norm over the last
-    /// dimension, as two ops: the factor in one kernel (`tt_kernels::sfpu::norm::Statistic::L2Clip`),
-    /// then `float_mul` by it. Bit for bit `float_mul(x, x)`, `float_sum_dim`, `float_sqrt`,
-    /// `float_add_scalar(eps)`, `float_recip`, `float_mul_scalar(scale)`,
-    /// `float_greater_elem(cap)`, `float_mask_fill(cap)` and `float_mul` on this backend (Burn's
-    /// `clamp_max` as burn-fusion lowers it), where those run as SFPU ops on F32 and a row fits
-    /// one job. `None` where they would not: the caller runs the separate ops.
+    /// dimension, as one call (`Session::l2_clip`): the factor in one kernel
+    /// (`tt_kernels::sfpu::norm::Statistic::L2Clip`) and the product by it, one op on a decode
+    /// step's heads (`tt_kernels::tensor::row_statistic_apply`), else two. Bit for bit
+    /// `float_mul(x, x)`, `float_sum_dim`, `float_sqrt`, `float_add_scalar(eps)`, `float_recip`,
+    /// `float_mul_scalar(scale)`, `float_greater_elem(cap)`, `float_mask_fill(cap)` and `float_mul`
+    /// on this backend (Burn's `clamp_max` as burn-fusion lowers it), where those run as SFPU ops
+    /// on F32 and a row fits one job. `None` where they would not: the caller runs the separate
+    /// ops.
     pub fn float_l2_clip(x: &TtTensor, eps: f32, scale: f32, cap: f32) -> Option<TtTensor> {
         if !l2_clip_applies(x, cap) {
             return None;
         }
-        let shape = x.shape().to_vec();
         let d = plain_dram(x);
-        let (id, dims) = crate::server::l2_clip_factor(x.device, d.buffer.id, eps, scale, cap);
-        let mut at = shape;
-        *at.last_mut()? = 1;
-        let factor = device_result_shaped(
+        let (id, dims) = crate::server::l2_clip(x.device, d.buffer.id, eps, scale, cap);
+        Some(device_result_shaped(
             x.device,
             id,
             dims,
-            burn_backend::Shape::from(at),
+            x.shape(),
             DType::F32,
-        );
-        Some(<TtBackend as FloatTensorOps<TtBackend>>::float_mul(
-            x.clone(),
-            factor,
         ))
     }
 

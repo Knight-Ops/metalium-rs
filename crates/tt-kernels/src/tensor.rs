@@ -6746,37 +6746,8 @@ pub fn sfpu_row_statistic(
         )));
     }
     let [rt, per] = a.grid();
-    let valid = match a.cols % 32 {
-        0 => 32,
-        v => v as u32,
-    };
     let layout = reduce::plan_layout(1, per).map_err(|e| TensorError::Shape(e.to_string()))?;
-    // A tile row's programs run over the row groups its rows occupy: a ragged last tile row (a
-    // decode step's one row) has its own.
-    let roles_for = |rows: usize| {
-        let (squares, fin) = norm::math_of(per, valid, stat, rows as u32);
-        Arc::new(reduce::roles(&layout, &squares, &fin))
-    };
-    let whole = (a.rows >= 32).then(|| roles_for(32));
-    // Unrolled over the row groups a ragged tile row occupies, its programs can outgrow a
-    // program slot (2048 columns at 18 to 31 rows; the mover refuses the kernel with
-    // `PROGRAM`): there the whole tile row's, which compute each row the same way.
-    let fits = |roles: &[Vec<_>; 3]| {
-        roles
-            .iter()
-            .all(|p| p.len() <= tt_isa::mailbox::PROGRAM_MAX as usize)
-    };
-    let last = match a.rows % 32 {
-        0 => whole.clone().expect("a whole tile row"),
-        r => {
-            let limited = roles_for(r);
-            if fits(&limited) {
-                limited
-            } else {
-                whole.clone().unwrap_or_else(|| roles_for(32))
-            }
-        }
-    };
+    let (whole, last) = row_statistic_roles(a, stat, &layout);
     let out = DramTensor::alloc_elem(alloc, a.rows, 1, Elem::F32)?;
     let (ra, ro) = (a.tensor_ref(), out.tensor_ref());
     let jobs = (0..rt)
@@ -6836,6 +6807,50 @@ pub fn sfpu_row_statistic(
         .collect();
     let desc = crate::graph::OpDesc::new("rms", [a], [&out]);
     Ok(Work { out, jobs, desc })
+}
+
+/// A row statistic's role programs, as a kernel step holds them.
+type StatRoles = Arc<[Vec<Instruction>; 3]>;
+
+/// The role programs of a row statistic of `a` over `layout` (`sfpu::norm::math_of`): a whole tile
+/// row's (`None` under 32 rows), and the last tile row's. A tile row's programs run over the row
+/// groups its rows occupy: a ragged last tile row (a decode step's one row) has its own. Unrolled
+/// over those row groups, its programs can outgrow a program slot (2048 columns at 18 to 31 rows;
+/// the mover refuses the kernel with `PROGRAM`): there the whole tile row's, which compute each row
+/// the same way.
+fn row_statistic_roles(
+    a: &DramTensor,
+    stat: crate::sfpu::norm::Statistic,
+    layout: &crate::sfpu::reduce::Layout,
+) -> (Option<StatRoles>, StatRoles) {
+    use crate::sfpu::{norm, reduce};
+    let per = a.grid()[1];
+    let valid = match a.cols % 32 {
+        0 => 32,
+        v => v as u32,
+    };
+    let roles_for = |rows: usize| -> StatRoles {
+        let (squares, fin) = norm::math_of(per, valid, stat, rows as u32);
+        Arc::new(reduce::roles(layout, &squares, &fin))
+    };
+    let whole = (a.rows >= 32).then(|| roles_for(32));
+    let fits = |roles: &[Vec<Instruction>; 3]| {
+        roles
+            .iter()
+            .all(|p| p.len() <= tt_isa::mailbox::PROGRAM_MAX as usize)
+    };
+    let last = match a.rows % 32 {
+        0 => whole.clone().expect("a whole tile row"),
+        r => {
+            let limited = roles_for(r);
+            if fits(&limited) {
+                limited
+            } else {
+                whole.clone().unwrap_or_else(|| roles_for(32))
+            }
+        }
+    };
+    (whole, last)
 }
 
 /// [`sfpu_rms`] of one row of `cols` columns (whole tiles) from its packed layout (`packed`,
@@ -7360,6 +7375,330 @@ pub fn rms_divide(
         [&out].into_iter().chain(twin),
     );
     Ok(Work { out, jobs, desc })
+}
+
+/// `a` (F32 `[rows, cols]`) with each row's statistic of its sum of squares applied to it, as one
+/// op: RMSNorm up to its scale (`Statistic::Rms`, the row divided by its statistic,
+/// `kind_sfpu::DIV`) or an L2 clip (`Statistic::L2Clip`, the row times its factor, `kind::MUL`).
+/// With `gamma` (`[1, cols]`), the result is then multiplied by it (`kind::MUL`, a row broadcast
+/// down `a`'s rows). `out` is the result's type: `Elem::BF16` rounds the last kernel's result once
+/// in `Dst` before a BF16 pack; every value before it stays FP32.
+///
+/// Each job takes a tile row and a run of its tiles (`runs(cols / 32, units, ..)`): it reads the
+/// tile row's tiles once, computes every row's statistic from them ([`sfpu_row_statistic`]'s
+/// kernel, its programs for the tile row's rows), divides or multiplies its run of those same tiles
+/// by it (the column broadcast's kernel, its operand the statistic's tile where the statistic's
+/// packer left it), then multiplies by `gamma`'s tiles, and writes its run. Bit for bit
+/// [`sfpu_row_statistic`], the element-wise op by its column, the product by `gamma` and a BF16
+/// result's narrowing as separate ops (`Session::rms_norm_as` and `Session::l2_clip` off this
+/// path): the same programs on the same tiles, the statistic's tile packed and unpacked in L1 as
+/// the separate ops pack and read it in GDDR. A job that shares a tile row with others computes
+/// the same statistic again, so no unit waits on another's: no barrier inside the op.
+///
+/// Its slots (the tile row's tiles, the statistic, the run's results, `gamma`'s and the product's
+/// tiles) are declared as one set of `l1::Requirements`. Refused for a row that does not fit one
+/// statistic job (`sfpu::norm::fits`), for one column (whose divisor is no broadcast), and where
+/// the tile row leaves no slots for a run.
+pub fn row_statistic_apply(
+    alloc: &mut DramAlloc,
+    a: &DramTensor,
+    stat: crate::sfpu::norm::Statistic,
+    gamma: Option<&DramTensor>,
+    units: usize,
+    out: Elem,
+) -> Result<Work> {
+    use crate::session::RowStatProbe;
+    use crate::sfpu::kernel::{self as sk, Formats};
+    use crate::sfpu::norm::{self, Statistic};
+    use crate::sfpu::ops::{code_for_rows_as, kind_sfpu, Broadcast};
+    use crate::sfpu::reduce;
+    let probe = crate::session::probing_row_stat();
+    let gamma = gamma.filter(|_| probe != RowStatProbe::SkipGamma);
+    a.expect("a row statistic's apply", Elem::F32)?;
+    if !norm::fits(a.cols) || a.cols < 2 {
+        return Err(TensorError::Shape(format!(
+            "a row statistic applied to rows of {} columns: one job takes 2 to {}",
+            a.cols,
+            32 * norm::MAX_TILES
+        )));
+    }
+    let last = match out {
+        Elem::F32 => Formats::FP32,
+        Elem::BF16 => Formats {
+            bf16_in: false,
+            out: bf16_result(),
+        },
+        other => {
+            return Err(TensorError::Elem {
+                op: "a row statistic's apply".into(),
+                got: other,
+                wants: Elem::F32,
+            })
+        }
+    };
+    let apply = Eltwise {
+        kind: match stat {
+            Statistic::Rms { .. } => kind_sfpu::DIV,
+            Statistic::L2Clip { .. } => crate::kind::MUL,
+        },
+        scalar: 0.0,
+        scalar2: 0.0,
+    };
+    // The applied op's formats: the last kernel's without a scale, else FP32.
+    let applied = if gamma.is_some() { Formats::FP32 } else { last };
+    if let Some(g) = gamma {
+        g.expect("a row statistic's scale", Elem::F32)?;
+        if (g.rows, g.cols) != (1, a.cols) {
+            return Err(TensorError::Shape(format!(
+                "a row statistic of [{}, {}] scaled by [{}, {}]",
+                a.rows, a.cols, g.rows, g.cols
+            )));
+        }
+    }
+    let [rt, per] = a.grid();
+    // The programs the separate ops run (`tile_op::eltwise_as`): the column broadcast of the
+    // statistic, then `gamma` as `broadcast_of` meets it -- the same shape for one row, a row
+    // broadcast for more -- each over the rows `eltwise_rows` gives `a`'s.
+    let (apply_operands, apply_code) = code_for_rows_as(
+        apply.kind,
+        [0.0, 0.0],
+        Broadcast::Col,
+        eltwise_rows(apply.kind, a.rows),
+        applied.out.quantized(),
+    )
+    .ok_or_else(|| TensorError::Shape("no column-broadcast program to apply".into()))?;
+    let mul = Eltwise {
+        kind: crate::kind::MUL,
+        scalar: 0.0,
+        scalar2: 0.0,
+    };
+    let scale_bcast = if a.rows == 1 {
+        Broadcast::None
+    } else {
+        Broadcast::Row
+    };
+    let scale = match gamma {
+        Some(_) => Some(
+            code_for_rows_as(
+                mul.kind,
+                [0.0, 0.0],
+                scale_bcast,
+                eltwise_rows(mul.kind, a.rows),
+                last.out.quantized(),
+            )
+            .ok_or_else(|| TensorError::Shape("no MUL program for a scale".into()))?,
+        ),
+        None => None,
+    };
+    // A run's slots beside the tile row's and the statistic's: its results, and with a scale its
+    // tiles of `gamma` and of the product.
+    let per_tile = if gamma.is_some() { 3 } else { 1 };
+    let by_slots =
+        ((crate::l1::arena().len() / TILE_SLOT) as usize).saturating_sub(per + 1) / per_tile;
+    let mut group = sfpu_group(apply, Broadcast::Col, apply_operands, false, applied).min(by_slots);
+    if let Some((operands, _)) = &scale {
+        group = group.min(sfpu_group(mul, scale_bcast, *operands, false, last));
+    }
+    if group == 0 {
+        return Err(TensorError::Shape(format!(
+            "a row statistic's tile row of {per} tiles leaves no slots"
+        )));
+    }
+    let runs = runs(per, units, group);
+    let longest = runs.iter().map(|r| r.len()).max().unwrap_or(1);
+    let req = {
+        let mut req = crate::l1::Requirements::new(1);
+        let align = tt_isa::dram::ALIGN;
+        let slots = |n: usize| n as u64 * TILE_SLOT;
+        req.scratch("row tiles", slots(per), align, 0..1);
+        req.scratch("row statistic", slots(1), align, 0..1);
+        req.scratch("row applied", slots(longest), align, 0..1);
+        if gamma.is_some() {
+            req.scratch("row scale", slots(longest), align, 0..1);
+            req.scratch("row scaled", slots(longest), align, 0..1);
+        }
+        Arc::new(req)
+    };
+    let plan = req
+        .plan(crate::l1::arena())
+        .map_err(|e| TensorError::Shape(e.to_string()))?;
+    let l1 = crate::l1::Placed::new(req, plan, 0);
+    let (tiles_at, stat_at, applied_at) = (
+        l1.addr("row tiles"),
+        l1.addr("row statistic"),
+        l1.addr("row applied"),
+    );
+    let scale_at = gamma.map(|_| (l1.addr("row scale"), l1.addr("row scaled")));
+    // The statistic's kernel reads the tile row where the gather put it, and packs where the
+    // applied kernel reads its column.
+    let stat_layout = reduce::Layout {
+        in_at: tiles_at,
+        out_at: stat_at,
+        ..reduce::plan_layout(1, per).map_err(|e| TensorError::Shape(e.to_string()))?
+    };
+    let (whole, last_roles) = match probe {
+        RowStatProbe::FirstRows => {
+            let valid = match a.cols % 32 {
+                0 => 32,
+                v => v as u32,
+            };
+            let (squares, fin) = norm::math_of(per, valid, stat, 1);
+            let roles: StatRoles = Arc::new(reduce::roles(&stat_layout, &squares, &fin));
+            (Some(roles.clone()), roles)
+        }
+        _ => row_statistic_roles(a, stat, &stat_layout),
+    };
+    let result = DramTensor::alloc_elem(alloc, a.rows, a.cols, result_elem(apply.kind, last))?;
+    let (ra, ro) = (a.tensor_ref(), result.tensor_ref());
+    let rg = gamma.map(|g| g.tensor_ref());
+    let read = |x: &TensorRef, start: usize, n: usize, at: u64, grid_ct: usize| {
+        [
+            [
+                record::READ_RUN,
+                start as u32,
+                n as u32,
+                at as u32,
+                0,
+                grid_ct as u32,
+                0,
+                0,
+            ],
+            x.encode()[0],
+            x.encode()[1],
+        ]
+    };
+    let gather_what = match stat {
+        Statistic::Rms { .. } => "rms apply gather",
+        Statistic::L2Clip { .. } => "l2 clip gather",
+    };
+    let mut jobs = Vec::new();
+    for k in 0..rt {
+        let stat_roles = match &whole {
+            Some(w) if k + 1 < rt => w.clone(),
+            _ => last_roles.clone(),
+        };
+        for run in &runs {
+            let len = run.len();
+            let planned = sk::plan_layout(len, apply_operands)
+                .map_err(|e| TensorError::Shape(e.to_string()))?;
+            let layout = sk::Layout {
+                tiles: len,
+                a_at: tiles_at + run.start as u64 * TILE_SLOT,
+                b_at: Some(stat_at),
+                b_once: true,
+                b_per: None,
+                c_at: None,
+                out_at: applied_at,
+                sems: planned.sems,
+                init: planned.init,
+            };
+            let (roles, loops) = sk::roles_code_as(&layout, apply_operands, &apply_code, applied);
+            let scaled = match (&scale, scale_at) {
+                (Some((operands, code)), Some((g_at, p_at))) => {
+                    let planned = sk::plan_layout(len, *operands)
+                        .map_err(|e| TensorError::Shape(e.to_string()))?;
+                    let product = sk::Layout {
+                        tiles: len,
+                        a_at: applied_at,
+                        b_at: Some(g_at),
+                        b_once: false,
+                        b_per: None,
+                        c_at: None,
+                        out_at: p_at,
+                        sems: planned.sems,
+                        init: planned.init,
+                    };
+                    let (roles, loops) = sk::roles_code_as(&product, *operands, code, last);
+                    Some((product, roles, loops))
+                }
+                _ => None,
+            };
+            let result_at = scaled
+                .as_ref()
+                .map_or(applied_at, |(product, _, _)| product.out_at);
+            let mut gather = read(&ra, k * per, per, tiles_at, per).to_vec();
+            if let (Some(rg), Some((g_at, _))) = (&rg, scale_at) {
+                gather.extend(read(rg, run.start, len, g_at, per));
+            }
+            let scatter = vec![
+                [
+                    record::WRITE_RUN,
+                    (k * per + run.start) as u32,
+                    len as u32,
+                    result_at as u32,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                ro.encode()[0],
+                ro.encode()[1],
+            ];
+            let mut job = vec![
+                Step::List {
+                    what: gather_what,
+                    entries: gather,
+                },
+                Step::Kernel {
+                    roles: stat_roles.clone(),
+                    init: stat_layout.init.clone(),
+                    mop: Box::new([None; 3]),
+                    loops: Default::default(),
+                    half: None,
+                },
+                Step::List {
+                    what: "row statistic",
+                    entries: Vec::new(),
+                },
+                Step::List {
+                    what: "row statistic apply",
+                    entries: Vec::new(),
+                },
+                Step::Kernel {
+                    roles: Arc::new(roles),
+                    init: layout.init.clone(),
+                    mop: Box::new([None; 3]),
+                    loops: Arc::new(loops),
+                    half: None,
+                },
+            ];
+            if let Some((product, roles, loops)) = scaled {
+                job.extend([
+                    Step::List {
+                        what: "row statistic applied",
+                        entries: Vec::new(),
+                    },
+                    Step::List {
+                        what: "row statistic scale",
+                        entries: Vec::new(),
+                    },
+                    Step::Kernel {
+                        roles: Arc::new(roles),
+                        init: product.init,
+                        mop: Box::new([None; 3]),
+                        loops: Arc::new(loops),
+                        half: None,
+                    },
+                ]);
+            }
+            job.push(Step::List {
+                what: "row statistic scatter",
+                entries: scatter,
+            });
+            share_semaphore_init(&mut job);
+            jobs.push(job);
+        }
+    }
+    let desc = crate::graph::OpDesc::new(
+        "row_statistic_apply",
+        [a].into_iter().chain(gamma),
+        [&result],
+    );
+    Ok(Work {
+        out: result,
+        jobs,
+        desc,
+    })
 }
 
 /// Rotary position embedding in the rotate-half layout, as one op: `x cos + rotate(x) sin` over

@@ -170,8 +170,8 @@ pub(crate) const MUL_ADD: Pattern = Pattern {
 /// An L2 clip as Burn composes it on `Tt`: `x * (sum(x x) over the last dimension).sqrt()
 /// .add_scalar(eps).recip().mul_scalar(t).clamp_max(cap)`, the `clamp_max` lowered by
 /// burn-fusion to `greater_elem(cap)` and `mask_fill(cap)` (Inkling's `Inkling2LoopL2Clip`, a
-/// QK-clip). The factor as one op (`Session::l2_clip_factor`), then the product: two where nine
-/// were.
+/// QK-clip). The factor and the product as one call (`Session::l2_clip`): one op on a decode
+/// step's heads, two elsewhere, where nine were.
 pub(crate) const L2_CLIP: Pattern = Pattern {
     steps: &[
         Step::Mul(Arg::Input(0), Arg::Input(0)),

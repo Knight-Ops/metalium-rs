@@ -554,9 +554,10 @@ pub trait Engine {
     fn rms(&mut self, _a: BufferId, _eps: f32) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
-    /// Each row's L2 clip factor, `min(scale / (sqrt(sum(a a)) + eps), cap)`, `[rows, 1]`, left
-    /// on the device (`tt_kernels::session::Session::l2_clip_factor`).
-    fn l2_clip_factor(
+    /// An L2 clip, `a min(scale / (sqrt(sum(a a)) + eps), cap)` over each row, left on the device
+    /// (`tt_kernels::session::Session::l2_clip`: the factor and its product, one op on a decode
+    /// step's heads).
+    fn l2_clip(
         &mut self,
         _a: BufferId,
         _eps: f32,
@@ -2495,7 +2496,7 @@ impl DramBuffers {
         Ok(self.insert(c))
     }
 
-    pub fn l2_clip_factor<T: tt_device::Transport>(
+    pub fn l2_clip<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
         a: BufferId,
@@ -2504,9 +2505,7 @@ impl DramBuffers {
         cap: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let ta = self.get(a)?.clone();
-        let c = s
-            .l2_clip_factor(&ta, eps, scale, cap)
-            .map_err(TtError::from)?;
+        let c = s.l2_clip(&ta, eps, scale, cap).map_err(TtError::from)?;
         Ok(self.insert(c))
     }
 
@@ -4571,21 +4570,20 @@ pub(crate) fn rms_stat(device: TtDevice, a: BufferId, eps: f32) -> (BufferId, [u
     )
 }
 
-/// Each row's L2 clip factor, `[rows, 1]` F32 (`Engine::l2_clip_factor`), without waiting.
-pub(crate) fn l2_clip_factor(
+/// An L2 clip of each row, `a`'s dims, F32 (`Engine::l2_clip`), without waiting.
+pub(crate) fn l2_clip(
     device: TtDevice,
     a: BufferId,
     eps: f32,
     scale: f32,
     cap: f32,
 ) -> (BufferId, [usize; 2]) {
-    let [rows, _] = dims_of(a);
     submit(
-        "l2_clip_factor",
+        "l2_clip",
         device,
-        [rows, 1],
+        dims_of(a),
         move || format!("eps {eps:e}, scale {scale:e}, cap {cap:e}"),
-        move |engine, ids| engine.l2_clip_factor(ids.get(a)?, eps, scale, cap),
+        move |engine, ids| engine.l2_clip(ids.get(a)?, eps, scale, cap),
     )
 }
 
@@ -5427,7 +5425,7 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.rms(&mut *self.session, a, eps)
     }
-    fn l2_clip_factor(
+    fn l2_clip(
         &mut self,
         a: BufferId,
         eps: f32,
@@ -5435,7 +5433,7 @@ where
         cap: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.l2_clip_factor(&mut *self.session, a, eps, scale, cap)
+        bufs.l2_clip(&mut *self.session, a, eps, scale, cap)
     }
     fn softmax_rows(
         &mut self,
@@ -6718,7 +6716,7 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         let bufs = &mut self.buffers;
         bufs.rms(self.fabric.chips[0].session(), a, eps)
     }
-    fn l2_clip_factor(
+    fn l2_clip(
         &mut self,
         a: BufferId,
         eps: f32,
@@ -6726,7 +6724,7 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         cap: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
-        bufs.l2_clip_factor(self.fabric.chips[0].session(), a, eps, scale, cap)
+        bufs.l2_clip(self.fabric.chips[0].session(), a, eps, scale, cap)
     }
     fn softmax_rows(
         &mut self,

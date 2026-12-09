@@ -241,6 +241,20 @@ one card):
 | E3b zero-entry head splits | 96-144, ~-0.9 ms | through C4's split alias or C6's head-block scatter | | after C4 and C6 |
 | The gate's `cat` without an entry | 96, ~-0.9 ms | packed-`A` pairs from two twins | Inkling only | |
 
+- [x] **E2' built, ttsim only (2026-12-09, not yet on silicon).** `tensor::row_statistic_apply`: a job a tile row and a
+  run of its tiles reads the tile row once, computes every row's statistic, divides (RMS) or multiplies (L2 clip) its
+  run by it, multiplies by `γ` and packs F32 or BF16; jobs of one tile row each compute the statistic again, so the op
+  has no barrier inside. Taken by `Session::rms_norm_as` and the new one-call `Session::l2_clip` for up to 32 rows of 2
+  to 256 columns (`session::row_stat_apply_fits`); burn-tt routes those F32 norms to the session
+  (`rms_norm_native_as`) and `float_l2_clip` is one call. `TT_ROW_STAT_APPLY=0` restores the old path (temporary
+  knob for the A/B). Gate `step311_row_stat_apply`: bit for bit the session's composition at 1/8/24/32 rows and
+  16/64/100/128/256 columns (RMS with and without `γ`, F32 and BF16, the L2 clip at three bounds; specials, overflow,
+  all-zero rows, NaN-primed L1); a ragged producer then reductions; negative controls (first row group's statistic
+  only, `γ` skipped). Toys traced on `Tt`, bit for bit the old path: Inkling's attention norms 7 → 4 trace entries
+  (12 → 7 ops), Qwen3.5's head norms 6 → 3 (15 → 7 ops). Silicon: one-card ABBA of `inkling_traced_generation` with
+  the knob, and `qwen35_traced_generation` A/B. Not done: v's cache cast folded (`rms_norm_as(.., BF16)` in the model;
+  the eager slot stores F32, so not generic yet).
+
 ## 2. Regime
 
 | Test (skill, Phase 2) | One card | Two cards | Verdict |

@@ -4084,15 +4084,15 @@ where
     fn rms(&mut self, a: BufferId, eps: f32) -> Result<(BufferId, [usize; 2]), TtError> {
         self.rep_op("rms", |bf, s, m| bf.rms(s, m.id(a)?, eps))
     }
-    fn l2_clip_factor(
+    fn l2_clip(
         &mut self,
         a: BufferId,
         eps: f32,
         scale: f32,
         cap: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.rep_op("l2_clip_factor", |bf, s, m| {
-            bf.l2_clip_factor(s, m.id(a)?, eps, scale, cap)
+        self.rep_op("l2_clip", |bf, s, m| {
+            bf.l2_clip(s, m.id(a)?, eps, scale, cap)
         })
     }
     fn softmax_rows(
