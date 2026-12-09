@@ -173,6 +173,35 @@ index window's row names for a retry ("the routed products become read-bound") h
 measured on two cards' BFP8 (P5 ran on one card); card C7 measures it first. The residual mix reads 300 KB on one unit
 at 4.8 GB/s: its time is one unit's reads and fixed costs, not arithmetic.
 
+**After P0, C8 and C2' as well (2026-12-09, P1 `1796856054`, P2 `1796856509`, `5cdad5c`, the same settings; the
+profile image compiles P0's split barriers out, so barrier and control here are ~2 ms a step above the bench's):** one
+card `Step(64)` **3,054 entries**, **76.06 ms** of spans; two cards 3,150 / 3,150 entries, **81.27 / 81.16 ms**. The bench:
+67.97 / 73.09 ms. Entries rose by 75 against P1 although C8 and C2' each removed some: the profile image's lists differ
+from the bench's (no split), and the class script's groups moved (`chains` 175 -> 314, `lone products` 510 -> 420).
+
+| Part | One card ms | % | Two cards ms (chip 0) | % |
+|---|--:|--:|--:|--:|
+| barrier | 14.24 | 18.7 | 13.96 | 17.2 |
+| control | 7.72 | 10.1 | 7.90 | 9.7 |
+| kernels' wait | 7.07 | 9.3 | 7.22 | 8.9 |
+| data (`CB` credits 6.42 / 6.55, the writer 4.60 / 4.68) | 36.08 | 47.4 | 40.79 | 50.2 |
+| entries under 20 us | 1,902, 22.87 ms | 30.1 | 1,994, 23.76 ms | 29.2 |
+| median entry | 14.7 us | | 14.6 us | |
+
+| Class | One card: entries, ms | Two cards (chip 0): entries, ms |
+|---|--:|--:|
+| Lone products | 420, 11.79 | 420, 11.80 |
+| Norms | 545, 9.29 | 545, 9.30 |
+| Attention residual mixes | 120, 8.80 | 120, 8.78 |
+| Routed experts' products | 96, 8.23 | 168, 13.05 |
+| Chains | 314, 6.84 | 314, 6.78 |
+| Cats and short convolutions | 417, 4.96 | 393, 4.33 |
+| L2 clips | 240, 4.79 | 240, 4.79 |
+| Other element-wise and layout | 405, 4.96 | 405, 4.97 |
+| Message gates (`tanh`), attention core (sinks) | 96, 3.42; 96, 3.42 | 96, 3.42; 96, 3.43 |
+| Router | 48, 3.16 | 48, 3.64 |
+| KV writes | 96, 2.50 | 96, 2.51 |
+
 **After C1, C6, the slice's first proof, C4, E2' and E1 (2026-12-09, P1 `1796827025`, P2 `1796827487`, the same
 settings):** one card `Step(64)` **2,979 entries** (from 3,691), **79.02 ms** of spans (from 86.37); two cards 3,051 /
 3,070 entries (from 3,740), **84.39 / 84.16 ms** (from 97.01 / 96.82).
@@ -345,6 +374,20 @@ confidence, over the work left (a built card's ABBA and gates are cheap; a new m
 (stepwise, toward the vertical slice), and such a step need not pay 3% on its own; 1% (~0.8 ms) is still eight times the
 ABBA's spread (~0.1 ms). Cards killed or backlogged under the old line between 1% and 3% are reopened (C6, C2's
 remainder, the backlog rows predicting 1% or more).
+
+**Re-ranked 2026-12-09 night, after P0, C8 and C2' (67.97 / 73.09 ms; P1 `1796856054`, P2 `1796856509`):** killed or
+stopped since the last ranking: shared-input projections (-0.48% / +0.56%), the slice's L1 epilogue (-0.31% / +0.06%),
+F3 (bound 0.45-0.59 ms pro rata), P0b the cheaper release (bound 0.56-0.70 ms). Barrier and control are 28.8% / 26.9% of
+the profile's spans, inside the stop rule's band, so the loop continues only while a card predicts at least 1%:
+
+| Rank | Card | Target | Predicted gain | State |
+|--:|---|---|--:|---|
+| 1 | C7 Zero blocks: each card reads only its experts' blocks | two cards, decode | -3 to -5 ms (4-7% of 73.09); routed 13.05 against one card's 8.23 ms | built, ttsim gated (`step320`), capture fix `6ad6fc8`; silicon ABBA queued |
+| 2 | The residual mixes' imbalance (C2's remainder) | both, decode | 120 entries, 8.8 ms; the imbalance share needs `skew.tsv` | unbounded: bound first |
+| 3 | The router (top-k and id remap as one op) | both, decode | 48 entries, 3.2 / 3.6 ms; at most ~0.5 ms if one entry a visit goes | likely under 1% |
+
+If C7 dies and the residual mix's bound is under 1%, the coupled-valley trigger fires: the vertical slice (section 4)
+is next, with the owner.
 
 Re-ranked after C1 (2026-12-08) from the re-profile in section 1.4: the residual mixes are 8.70 / 8.72 ms on the two
 configurations, the lone element-wise entries and the KV writes unchanged, and the routed products on two cards 15.3 ms
