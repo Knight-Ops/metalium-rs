@@ -24,6 +24,14 @@
 //!   layer bit for bit, at 1 token and 5.
 //! - **Negative control.** The spread one block off (`tensor::probe_spread_rotated`) changes the
 //!   op's result and the layer's.
+//! - **Other graphs fuse as before.** A split reshape is an alias only where a column-block
+//!   operand reads it: graphs that split a last dimension without one -- Inkling's QK and
+//!   position L2 clips after their learned scale (`tt_l2_clip`), a Llama/Qwen attention's heads
+//!   (`[.., heads hd]` to `[.., heads, hd]`) with a per-head norm and RoPE, a softcap (a graph
+//!   the element-wise fuser is ready with) then split and clipped -- trace the same
+//!   entries (each op's label and lists) and bits with `TT_COLUMN_BLOCKS` on as off, at 1 token
+//!   and 5. (On silicon the first version's alias took the L2 clip's square into the dag fuser,
+//!   +1.2 ms a step: failed-approaches G2.2's pattern.)
 
 #![cfg(not(feature = "silicon"))]
 
@@ -343,6 +351,134 @@ fn device_config() -> tt_tests::burn_device::Config {
 
 fn count(entries: &[(String, String)], what: &str) -> usize {
     entries.iter().map(|(_, w)| w.matches(what).count()).sum()
+}
+
+/// Graphs that split a last dimension with no column-block operand, as models compose them, on
+/// `Tt` traced: each output's bits, and the entries.
+fn split_graphs(t: usize, d: &burn_tt::TtDevice) -> (Vec<Vec<u32>>, Vec<(String, String)>) {
+    type B = burn_tt::Tt;
+    const HIDDEN: usize = 64;
+    let (h, hd) = (4usize, 32usize);
+    let data = |seed: u64, shape: Vec<usize>| {
+        let n = shape.iter().product();
+        TensorData::new(fractions(seed, n), shape)
+    };
+    let x = Tensor::<B, 3>::from_data(data(31, vec![1, t, HIDDEN]), d);
+    let wq = Tensor::<B, 2>::from_data(data(32, vec![HIDDEN, h * hd]), d);
+    let wk = Tensor::<B, 2>::from_data(data(33, vec![HIDDEN, h * hd]), d);
+    let scale = Tensor::<B, 1>::from_data(data(34, vec![h * hd]), d);
+    let gamma = Tensor::<B, 1>::from_data(data(35, vec![hd]), d);
+    let cos = Tensor::<B, 4>::from_data(data(36, vec![1, 1, t, hd]), d);
+    let sin = Tensor::<B, 4>::from_data(data(37, vec![1, 1, t, hd]), d);
+    // `tt_models::inkling`'s `l2_clip`.
+    fn l2_clip<B: burn::tensor::backend::Backend, const D: usize>(
+        x: Tensor<B, D>,
+        threshold: f64,
+    ) -> Tensor<B, D> {
+        let norm = (x.clone() * x.clone()).sum_dim(D - 1).sqrt();
+        x * norm
+            .add_scalar(1e-6)
+            .recip()
+            .mul_scalar(threshold)
+            .clamp_max(1.0)
+    }
+    let input = burn_tt::resolve_float_tensor(&x.clone().into_primitive().tensor());
+    let (trace, out) = burn_tt::TracedInference::capture(&[&input], || {
+        let w3 = |w: &Tensor<B, 2>| w.clone().unsqueeze::<3>();
+        // Inkling's queries: projected, scaled, split into heads, clipped, heads first.
+        let q = x.clone().matmul(w3(&wq)) * scale.clone().reshape([1, 1, h * hd]);
+        let q = l2_clip(q.reshape([1, t, h, hd]), 22.63).swap_dims(1, 2);
+        // Inkling's keys: projected, split, clipped.
+        let k = l2_clip(x.clone().matmul(w3(&wk)).reshape([1, t, h, hd]), 8.0).swap_dims(1, 2);
+        // A Llama/Qwen attention's heads: an element-wise producer, split into heads, a per-head
+        // RMS norm (Qwen3's), RoPE.
+        let p = (x.clone().matmul(w3(&wq)) * scale.clone().reshape([1, 1, h * hd]))
+            .reshape([1, t, h, hd])
+            .swap_dims(1, 2);
+        let rms = (p.clone() * p.clone())
+            .mean_dim(3)
+            .add_scalar(1e-6)
+            .sqrt()
+            .recip();
+        let p = p * rms * gamma.clone().reshape([1, 1, 1, hd]);
+        let half = hd / 2;
+        let rotated = Tensor::cat(
+            vec![
+                p.clone().narrow(3, half, half).neg(),
+                p.clone().narrow(3, 0, half),
+            ],
+            3,
+        );
+        let p = p * cos.clone() + rotated * sin.clone();
+        // A graph that pays before its split (a softcap after the scale), then split and clipped:
+        // the element-wise fuser stays open past the split, and must still end there.
+        let c = (x.clone().matmul(w3(&wk)) * scale.clone().reshape([1, 1, h * hd]))
+            .div_scalar(4.0)
+            .tanh()
+            .mul_scalar(4.0);
+        let c = l2_clip(c.reshape([1, t, h, hd]), 2.0).swap_dims(1, 2);
+        [q, k, p, c]
+            .map(|y| burn_tt::resolve_float_tensor(&y.into_primitive().tensor()))
+            .to_vec()
+    })
+    .unwrap();
+    let entries = trace
+        .ops()
+        .unwrap()
+        .iter()
+        .map(|o| (o.label.to_string(), o.what.to_string()))
+        .collect();
+    (
+        out.iter().map(|o| bits(o.as_f32().unwrap())).collect(),
+        entries,
+    )
+}
+
+#[test]
+fn other_graphs_fuse_as_without_column_blocks() {
+    let _ = saved("");
+    for t in [1usize, 5] {
+        // `TT_COLUMN_BLOCKS` off, in a process of its own.
+        tt_tests::burn_device::with_device(device_config(), |d| {
+            tt_kernels::tensor::set_column_blocks(false);
+            let (outs, entries) = split_graphs(t, &d);
+            let mut rows = outs;
+            rows.push(entries_words(&entries));
+            save("split_off", &rows);
+        });
+        let off = load("split_off");
+        tt_tests::burn_device::with_device(device_config(), |d| {
+            let (outs, entries) = split_graphs(t, &d);
+            assert!(
+                entries.iter().any(|(l, _)| l.contains("tt_l2_clip")),
+                "{t} tokens: the L2 clips fused, in {entries:#?}"
+            );
+            assert_eq!(&off[..4], &outs[..], "{t} tokens: the bits");
+            let words =
+                |w: &[u32]| String::from_utf8(w.iter().map(|&b| b as u8).collect()).unwrap();
+            assert_eq!(
+                words(&off[4]).split('\0').collect::<Vec<_>>(),
+                words(&entries_words(&entries))
+                    .split('\0')
+                    .collect::<Vec<_>>(),
+                "{t} tokens: the entries (label, lists) with TT_COLUMN_BLOCKS off (left) and on"
+            );
+            println!(
+                "MEASURE split graphs: {t} tokens: {} entries, the same with TT_COLUMN_BLOCKS on \
+                 and off",
+                entries.len()
+            );
+        });
+    }
+}
+
+/// `entries` as words, to cross a fork: each label and lists, NUL-separated.
+fn entries_words(entries: &[(String, String)]) -> Vec<u32> {
+    entries
+        .iter()
+        .flat_map(|(l, w)| l.bytes().chain([0]).chain(w.bytes()).chain([0]))
+        .map(u32::from)
+        .collect()
 }
 
 #[test]

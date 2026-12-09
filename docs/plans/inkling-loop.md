@@ -532,8 +532,29 @@ at the bench's 64 positions.
   model over the host-spread operand at 1/5/32/40 rows, blocks of 1-4 tiles, `MUL` and `MUL_ADD`, special values; the
   layer on `Tt` eagerly and traced against `TtBackend` bit for bit, 1 and 5 tokens, `ff` 64 and 512, and against
   `TT_COLUMN_BLOCKS=0`; two chips against one card's `TtBackend`; the spread one block off caught, a bad block width
-  refused by name). Not yet: the ABBA on one card BFP4 and two cards BFP8 (`TT_TOPOLOGY=tp:0,1
-  TT_INKLING_EXPERTS=bfp8`), `TT_COLUMN_BLOCKS=0` against default, profiled (the glue's entries and `up`'s).
+  refused by name).
+- [x] **First silicon ABBA (2026-12-08, one card, BFP4): +1.20 ms (+1.5%), a regression** -- on 80.952 / 80.871 ms,
+  off 79.695 / 79.723 (`1796775580`-`1796776145`). The profile (`1796780216` against `1796754853`): the glue worked
+  (3,691 -> 3,394 entries; 96 packed rows -0.74 ms, 143 lone `mul`s -1.49, the repacks gone; the spread inside
+  `up`'s entry 4.94 ms where its gathers alone were 5.06), but taking **every** split reshape as an alias broke the
+  QK L2 clips (`tt_l2_clip` 2 x 48 entries lost, ~+4 ms net of new `float_sum_dim`, `greater`, `mask_fill`
+  entries). **Why:** a query's `p * scale` (one link, no ready graph) then `.reshape([1, t, heads, hd])`: the dag
+  fuser, open past the split, either took the clip's square into its own graph or, closing one op later with no
+  fuser ready, made burn-fusion run the explored ops (the square included) as themselves -- the L2 clip fuser,
+  which begins at the square, never saw it. failed-approaches G2.2's pattern.
+- [x] **Fixed, ttsim only (2026-12-09; silicon re-ABBA pending).** A split is taken only (1) when the dag's graph
+  before it is already a ready (paying) optimization, so the block still ends on the same ready graph if nothing
+  follows, and (2) when the next operations read the split as column blocks (the operand's `[.., k, 1]` reshape, then
+  a link reading it; drops allowed); until then the graph is not recorded as the fuser's best, so a split with no
+  column block ends the block exactly where it ended before. Gate `step308::other_graphs_fuse_as_without_column_blocks`:
+  Inkling's query and key L2 clips (`p * scale` then split; split alone), a Llama/Qwen attention's heads split with a
+  per-head RMS norm and RoPE, and a softcap (a ready graph) then split and clipped trace the same entries (label and
+  lists) and bits with `TT_COLUMN_BLOCKS` on as off, 1 and 5 tokens; it failed on the first version with the
+  profile's very entries (`float_sum_dim + ... + tt_chain + float_greater_elem + float_mask_fill`). The MoE glue's toy
+  counts are unchanged. **Limitation:** Qwen4's glue (`silu(g) * u`, one recognised pattern link: not a ready graph by
+  itself) is not taken; widening `DagFuser::paying` to a lone pattern link would change how the dag competes with the
+  SiLU chain fuser (the same risk), so it is a follow-up. Not yet: the re-ABBA on one card BFP4 (expected ~-2.6 ms)
+  and two cards BFP8 (`TT_TOPOLOGY=tp:0,1 TT_INKLING_EXPERTS=bfp8`), `TT_COLUMN_BLOCKS=0` against default.
 
 - [x] **First silicon verdict (2026-12-09): a regression, diagnosed.** Built on ttsim by a parallel agent (branch
   `worktree-agent-a6166c91f707d6a32`: column-block operands, a spread operand read by the chain, a routed product reading

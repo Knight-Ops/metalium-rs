@@ -35,7 +35,10 @@
 //!   ([`tt_kernels::tensor::spread_cols`]) and read beside each of `w`'s blocks of tiles
 //!   ([`tt_kernels::tile_op::eltwise_spread`]), the same op over `s` broadcast. A mixture of
 //!   experts' `act(g, u).reshape([t, k, ff]) * w.reshape([t, k, 1])` and the reshape back are then
-//!   one op with the activation, which writes what the `down` product reads.
+//!   one op with the activation, which writes what the `down` product reads. A split is taken only
+//!   after a graph that already pays and only where column blocks read it next; otherwise the
+//!   block ends at the split as it did without them (taking every split broke the QK L2 clips'
+//!   fusion on the card: failed-approaches).
 //!
 //! No lead: a fuser that stays open past a block's first op it cannot take changes which ops
 //! burn-fusion's other fusers see (G2.2, failed-approaches), so a graph behind a product (a
@@ -168,6 +171,16 @@ struct State {
     full_ir: Option<TensorIr>,
     split: Option<TensorIr>,
     blocks: Vec<usize>,
+    /// A split taken whose column blocks are not read yet: only the operand's reshape, a link
+    /// reading it and drops may follow, and the graph is not recorded (`DagFuser::record`), so a
+    /// graph without column blocks ends where it ended without them.
+    pending: bool,
+    /// The fuser's best graph so far pays (`DagFuser::paying`): set before each operation. A
+    /// split is taken only then, so the block, should no column blocks follow, still ends on a
+    /// ready graph of the same operations: burn-fusion runs an unready block's explored
+    /// operations as themselves, which would take the operations after the split from the
+    /// fusers that begin there (the L2 clip's square, `tt_l2_clip`; G2.2's pattern).
+    ready: bool,
 }
 
 /// Fuser for element-wise graphs.
@@ -268,11 +281,15 @@ impl State {
         };
         // Split: the graph's shape into `[.., k, w]`.
         if from == full && to.len() == r + 1 && to[..r - 1] == full[..r - 1] {
+            if !self.ready {
+                return false;
+            }
             match &split {
                 Some(v) if *v != to => return false,
                 Some(_) => {}
                 None => self.split = Some(out.clone()),
             }
+            self.pending |= self.blocks.is_empty();
             return whole(self);
         }
         // Joined back.
@@ -360,6 +377,7 @@ impl State {
                 if !self.blocks.contains(k) {
                     self.blocks.push(*k);
                 }
+                self.pending = false;
             }
         }
         self.links.push(DagLink {
@@ -380,6 +398,7 @@ impl State {
             burn_ir::ScalarIr::Float(v) => Some(ScalarRef::Value(*v)),
             _ => None,
         };
+        let was_pending = self.pending;
         let ok = match operation {
             OperationIr::Drop(t) => {
                 if let Some(m) = self.made.iter_mut().find(|(m, ..)| m.id == t.id) {
@@ -455,10 +474,17 @@ impl State {
             }
             _ => false,
         };
-        if ok {
-            self.ops += 1;
+        // A split's column blocks are read by the next ops, or the graph ends (without the split:
+        // `DagFuser::record`), as it would end at the split with no column blocks.
+        let reshape = matches!(
+            operation,
+            OperationIr::BaseFloat(BaseOperationIr::Reshape(_)) | OperationIr::Drop(_)
+        );
+        if !ok || (was_pending && self.pending && !reshape) {
+            return false;
         }
-        ok
+        self.ops += 1;
+        true
     }
 
     /// A recognised `sigmoid` (`silu`, `silu(x) * y`) over `ops` operations as one link.
@@ -598,8 +624,12 @@ impl DagMatch {
 }
 
 impl DagFuser {
+    /// The graph so far as the best, should the block end here -- unless a split's column blocks
+    /// are still to be read: the graph before the split stays the best.
     fn record(&mut self) {
-        self.best = self.state.complete();
+        if !self.state.pending {
+            self.best = self.state.complete();
+        }
     }
 
     /// The best graph, if it removes an op: its score.
@@ -666,18 +696,22 @@ impl OperationFuser<TtOptimization> for DagFuser {
                 // The match so far as the graph's, should the block end here (the operations it
                 // took past the match are then not this fuser's).
                 let mut state = self.state.clone();
-                if state.take_pattern(m) {
+                if state.take_pattern(m) && !state.pending {
                     self.best = state.complete();
                 }
             }
             return;
         }
-        if !std::mem::take(&mut self.no_pattern) && Self::begins_pattern(operation) {
+        if !std::mem::take(&mut self.no_pattern)
+            && !self.state.pending
+            && Self::begins_pattern(operation)
+        {
             let mut fuser = ChainFuser::new(&SILU_MUL);
             fuser.fuse(operation);
             self.pattern = Some((fuser, vec![operation.clone()]));
             return;
         }
+        self.state.ready = self.paying().is_some();
         if self.state.take(operation) {
             self.record();
         } else {
