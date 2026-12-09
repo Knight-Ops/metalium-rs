@@ -262,6 +262,9 @@ const LONG: &[(&str, u64)] = &[
         "step278_inkling::the_model_with_bfp8_experts_agrees_with_transformers_eagerly",
         1500,
     ),
+    // Its trace-footprint probe: 843 s on card 0 (`1796750635`); the default 120 s timed it out
+    // (`1796809477`, 2026-12-09).
+    ("step278_inkling::trace_footprint", 1500),
     (
         "step263_qwen35_traced::traced_generation_equals_the_eager_one_and_agrees_with_flex",
         1000,
