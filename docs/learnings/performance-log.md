@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: P0, split-phase barriers, kept](#inkling-2-mini-p0-split-phase-barriers-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | B arrives at a barrier at once and runs the next entry's control under the release: one card -2.73% (71.19 ms), two -2.64% (76.32) |
 | [Inkling 2 Mini: E1, every one-row result writes its packed twin, kept](#inkling-2-mini-e1-every-one-row-result-writes-its-packed-twin-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | one card -1.77% (73.96 ms), two -1.77% (79.06); the combined tree first measured: 75.29 / 80.48 ms before E1 |
 | [Inkling 2 Mini: E2', a small multi-row norm as one op, kept; E3a killed](#inkling-2-mini-e2-a-small-multi-row-norm-as-one-op-kept-e3a-killed-2026-12-09-cards-0-and-1) | 2026-12-09 | the statistic and its apply in one job a tile row: one card -1.22%, two -1.17%, Qwen3.5-4B -1.77% (64 entries); head splits as a spread row move -0.88%, killed |
 | [Inkling 2 Mini: C4, the MoE glue as one element-wise op, kept](#inkling-2-mini-c4-the-moe-glue-as-one-element-wise-op-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | column-block operands, a spread scale and a routed product reading its packed twin: one card -3.18%, two cards -3.46%; the first version's +1.5% traced to the L2 clip's fuser and fixed |
@@ -527,6 +528,26 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: P0, split-phase barriers, kept (2026-12-09, cards 0 and 1)
+
+The per-entry floor attacked directly ([inkling-loop.md](../plans/inkling-loop.md) P0). From P1 (`1796827025`):
+barrier 14.19 ms a step (imbalance 9.16; the release's latency, each entry's smallest wait, a median 1.42 us, ~4.2 ms),
+control 7.95. **Split-phase barriers** (`tt_isa::dm::SPLIT_BARRIERS`, `mover.rs`): RISCV B arrives at an
+`op::BARRIER` at once and waits only before the first later entry that is not its own control (pair start, the reader
+chunk's fetch and patch, pokes, launch), so that control runs under the release; a pair started under a pending barrier
+holds NC's `SEQ` until B has waited. The same lists and traces (equal digests), bit for bit (`step315_split_barrier`,
+ttsim, a forged early release as the negative control). Bound 1.99 ms; measured at it. Performance contract, release,
+ABBA, host-timed decode step:
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796834142`, `1796834828` / `1796834339`, `1796834582` | one card, BFP4, on / off | 71.227 / 71.143 against 73.167 / 73.199 ms: **-2.00 ms (-2.73%)** |
+| `1796835016`, `1796835911` / `1796835319`, `1796835613` | two cards, BFP8 | 76.371 / 76.267 against 78.365 / 78.421 ms: **-2.07 ms (-2.64%)** |
+
+The `profile` image compiles it out, so profiles overstate barrier and control by ~2 ms a step from here on. Next on
+the same floor: a cheaper release (~4.2 ms of latency, needs a meter) and the writer's drain off the critical path
+(F3, ~1.5 ms pro rata).
 
 ## Inkling 2 Mini: E1, every one-row result writes its packed twin, kept (2026-12-09, cards 0 and 1)
 

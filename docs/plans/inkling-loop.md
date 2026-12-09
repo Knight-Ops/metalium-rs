@@ -774,6 +774,14 @@ at the bench's 64 positions.
      unhidden), the outer chunk double-buffered (<=0.58 ms), the patch at execution (~0.6 ms).
   5. **Killed or tiny:** edge credits (H4/X6, killed for decode; prefill only), A2/A3 (<=0.2 / 0.36 ms scaled), W9
      (per replay, killed).
+- [x] **Kept (2026-12-09), on by default**, the knob deleted (`Session::set_split_barriers` stays for step315).
+  Performance contract, ABBA, equal trace digests on and off (`ac27866acd92ffdd`, ...):
+  - one card, BFP4: 71.227 / 73.167 / 73.199 / 71.143 ms (`1796834142`-`1796834828`): **-2.00 ms (-2.73%)**, at the
+    1.99 ms bound (predicted 1.2-1.6);
+  - two cards, BFP8: 76.371 / 78.365 / 78.421 / 76.267 ms (`1796835016`-`1796835911`): **-2.07 ms (-2.64%)**;
+  - step315 3 of 3 on card 0 (its negative control ignored on silicon, as step208's); step12_mnist 8 of 8 with it on.
+  - The `profile` image compiles it out: a profile's barrier and control are ~2 ms a step above the bench's.
+  The full gate set runs with the next batch (owner's cadence).
 - **Built (2026-12-09, worktree branch, ttsim only):** `TT_SPLIT_BARRIER=1` (temporary, off by default until the card
   ABBA) and `Session::set_split_barriers` (`#[doc(hidden)]`). B arrives at an `op::BARRIER` at once and waits only
   before the first later entry outside `dm::split_early` (`LAUNCH`, `POKE`, `POKE_RUN`, a `WAIT` without the prefetch,
