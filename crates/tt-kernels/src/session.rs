@@ -293,30 +293,22 @@ pub fn row_stat_apply_fits(rows: usize, cols: usize) -> bool {
 }
 
 /// [`row_stat_apply`]: 0 unread, 1 on, 2 off.
-static ROW_STAT_APPLY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static ROW_STAT_APPLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Whether a small multi-row statistic and its apply run as one op
-/// ([`tensor::row_statistic_apply`]: `Session::rms_norm_as`, `Session::l2_clip`); on by default,
-/// `TT_ROW_STAT_APPLY=0` off (the statistic, then the element-wise ops after its barrier: the
-/// A/B's baseline, `docs/plans/inkling-loop.md` E2'). Read once, process-wide; burn-tt reads it
-/// too, to route a multi-row norm to the session.
+/// ([`tensor::row_statistic_apply`]: `Session::rms_norm_as`, `Session::l2_clip`): on, kept on
+/// 2026-12-09 (`docs/plans/inkling-loop.md` E2': -1.22% one card, -1.17% two, Qwen3.5-4B -1.7%).
+/// Off only through [`set_row_stat_apply`], for gates comparing against the statistic and the
+/// element-wise ops after its barrier. burn-tt reads it too, to route a multi-row norm to the
+/// session.
 pub fn row_stat_apply() -> bool {
-    use std::sync::atomic::Ordering;
-    match ROW_STAT_APPLY.load(Ordering::Relaxed) {
-        1 => true,
-        2 => false,
-        _ => {
-            let on = std::env::var("TT_ROW_STAT_APPLY").map_or(true, |v| v != "0");
-            ROW_STAT_APPLY.store(if on { 1 } else { 2 }, Ordering::Relaxed);
-            on
-        }
-    }
+    ROW_STAT_APPLY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Set [`row_stat_apply`] for this process, over `TT_ROW_STAT_APPLY`: gates compare the two paths.
+/// Set [`row_stat_apply`] for this process: gates compare the two paths.
 #[doc(hidden)]
 pub fn set_row_stat_apply(on: bool) {
-    ROW_STAT_APPLY.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+    ROW_STAT_APPLY.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A negative control of [`tensor::row_statistic_apply`] for gates ([`probe_row_stat_apply`]).

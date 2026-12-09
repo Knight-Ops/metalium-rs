@@ -254,6 +254,15 @@ one card):
   (12 → 7 ops), Qwen3.5's head norms 6 → 3 (15 → 7 ops). Silicon: one-card ABBA of `inkling_traced_generation` with
   the knob, and `qwen35_traced_generation` A/B. Not done: v's cache cast folded (`rms_norm_as(.., BF16)` in the model;
   the eager slot stores F32, so not generic yet).
+- [x] **E2' kept (2026-12-09)**, the knob deleted (`session::set_row_stat_apply` stays for step311). Performance
+  contract, ABBA:
+  - one card, BFP4: 78.758 / 79.708 / 79.732 / 78.743 ms (`1796789526`-`1796790039`): **-0.97 ms (-1.22%)**, under the
+    -1.5 ms predicted;
+  - two cards, BFP8: 84.367 / 85.360 / 85.380 / 84.366 ms (`1796803490`-`1796804367`): **-1.00 ms (-1.17%)**;
+  - Qwen3.5-4B (the second workload), card 0: 32.242 / 32.197 against 32.796 / 32.802 ms (**-1.77%**), 1,018 against
+    1,082 entries a step (`1796806980`-`1796807609`);
+  - SmolLM2-1.7B, card 0: +0.07% / -0.31% / +0.12% at 32 / 128 / 256 prompts (`1796804653`-`1796806427`), unchanged.
+  Each measured on its own branch (397d58e base).
 
 ## 2. Regime
 

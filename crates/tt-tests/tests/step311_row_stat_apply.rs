@@ -13,7 +13,7 @@
 //!   (BF16 packed as FP32 on the simulator, `Out::Bf16AsFp32`), and the L2 clip at Inkling's
 //!   thresholds. The composition is the session's ops run apart (`Session::rms`, `kind_sfpu::DIV`
 //!   by its column, `kind::MUL` by `gamma`; `Session::l2_clip_factor`, `kind::MUL` by its
-//!   column), and `TT_ROW_STAT_APPLY=0` (`session::set_row_stat_apply(false)`) runs exactly those.
+//!   column), and `session::set_row_stat_apply(false)` runs exactly those.
 //!   Rows hold signed zeros, subnormals, NaN, both infinities, a sum of squares that overflows,
 //!   squares that underflow, and an all-zero row; `gamma` holds the same classes. Every run is
 //!   preceded by ops over NaN on the same units, so a row the programs skip reads NaN.
@@ -291,7 +291,7 @@ fn check<T: tt_device::Transport>(
         panic!("{what}: the one op against the composition: {d}");
     }
     if let Some(d) = first_differing(&f, &w, cols) {
-        panic!("{what}: TT_ROW_STAT_APPLY=0 against the composition: {d}");
+        panic!("{what}: the old path against the composition: {d}");
     }
     // A tensor of whole tiles has no padding to claim.
     if rows % 32 != 0 || cols % 32 != 0 {

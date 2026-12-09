@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: E2', a small multi-row norm as one op, kept; E3a killed](#inkling-2-mini-e2-a-small-multi-row-norm-as-one-op-kept-e3a-killed-2026-12-09-cards-0-and-1) | 2026-12-09 | the statistic and its apply in one job a tile row: one card -1.22%, two -1.17%, Qwen3.5-4B -1.77% (64 entries); head splits as a spread row move -0.88%, killed |
 | [Inkling 2 Mini: C4, the MoE glue as one element-wise op, kept](#inkling-2-mini-c4-the-moe-glue-as-one-element-wise-op-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | column-block operands, a spread scale and a routed product reading its packed twin: one card -3.18%, two cards -3.46%; the first version's +1.5% traced to the L2 clip's fuser and fixed |
 | [Inkling 2 Mini: the vertical slice's first proof, kept](#inkling-2-mini-the-vertical-slices-first-proof-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | a visit's routed gate and up as one joined op, bit for bit: one card -1.67%, two cards 85.42 -> 83.89 ms (-1.79%); on by default |
 | [Inkling 2 Mini: C6, the KV write as one op, kept](#inkling-2-mini-c6-the-kv-write-as-one-op-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | a decode step's keys and values written as a row's segments, no repack: two cards 85.41 -> 83.44 ms (-2.31%), one card -2.47%, Qwen3.5-4B -0.43% (8 entries), the 1.7B inside 0.5%; kept under the 1% line |
@@ -525,6 +526,23 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: E2', a small multi-row norm as one op, kept; E3a killed (2026-12-09, cards 0 and 1)
+
+From the entry census traced to code ([inkling-loop.md](../plans/inkling-loop.md) 1.6). **E2'**
+(`tensor::row_statistic_apply`): a norm or L2 clip of up to 32 rows and 256 columns as one op, a job a tile row
+computing its statistic and applying the divide or multiply, `γ` and an optional BF16 pack, with no barrier between a
+one-unit statistic and a multi-unit apply. Bit for bit (`step311_row_stat_apply`, ttsim). **E3a**
+(`tensor::split_row`, a row prefix as a read view): head splits as a spread row move, the vocab narrow as a view; bit
+for bit (`step312_split_row`) but under the line. Performance contract, release, ABBA, host-timed decode step:
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796789526`, `1796790039` / `1796789696`, `1796789867` | E2', one card, BFP4, on / off | 78.758 / 78.743 against 79.708 / 79.732 ms: **-0.97 ms (-1.22%)** |
+| `1796803490`, `1796804367` / `1796803792`, `1796804081` | E2', two cards, BFP8 | 84.367 / 84.366 against 85.360 / 85.380 ms: **-1.00 ms (-1.17%)** |
+| `1796806980`, `1796807609` / `1796807207`, `1796807407` | E2', Qwen3.5-4B, card 0 | 32.242 / 32.197 against 32.796 / 32.802 ms: **-1.77%**; 1,018 against 1,082 entries |
+| `1796804653`, `1796806427` / `1796805325`, `1796805877` | E2', SmolLM2-1.7B, card 0 | +0.07% / -0.31% / +0.12% at 32 / 128 / 256 prompts |
+| `1796790304`, `1796790819` / `1796790476`, `1796790648` | E3a, one card, BFP4 | 79.050 / 79.011 against 79.753 / 79.713 ms: -0.70 ms (-0.88%), predicted -1.95: killed (failed-approaches) |
 
 ## Inkling 2 Mini: C4, the MoE glue as one element-wise op, kept (2026-12-09, cards 0 and 1)
 
