@@ -12,7 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
-| [Qwen4-35B-A3B: the loop's baseline profile](#qwen4-35b-a3b-the-loops-baseline-profile-2026-12-09-cards-0-and-1) | 2026-12-09 | 76.8 ms a step on two cards profiled and ablated: floor 10%, 3,209 entries, the hyper-connection reads and writes 37%; a coupled valley; ranked cards in qwen4-loop.md |
+| [Qwen4-35B-A3B: the loop's baseline profile](#qwen4-35b-a3b-the-loops-baseline-profile-2026-12-09-cards-0-and-1) | 2026-12-09 | 76.8 / 75.9 ms a step on two cards profiled and ablated: floor 10%, ~3,120-3,209 entries, the hyper-connection reads and writes 37%; a read's tail is `inject` on one unit; `Tt` loses 6.2 ms in the q / k widening; a coupled valley; ranked cards in qwen4-loop.md |
 | [Inkling 2 Mini: the vertical slice's first proof, kept](#inkling-2-mini-the-vertical-slices-first-proof-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | a visit's routed gate and up as one joined op, bit for bit: one card -1.67%, two cards 85.42 -> 83.89 ms (-1.79%); on by default |
 | [Inkling 2 Mini: C6, the KV write as one op, kept](#inkling-2-mini-c6-the-kv-write-as-one-op-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | a decode step's keys and values written as a row's segments, no repack: two cards 85.41 -> 83.44 ms (-2.31%), one card -2.47%, Qwen3.5-4B -0.43% (8 entries), the 1.7B inside 0.5%; kept under the 1% line |
 | [Inkling 2 Mini: C3, a chunk's rows through the MoE together](#inkling-2-mini-c3-a-chunks-rows-through-the-moe-together-2026-12-08-cards-0-and-1) | 2026-12-08 | one routed op over a chunk's rows, bit for bit: a 56-token prefill -12.3% two cards (2,665.5 -> 2,338.0 ms), -12.0% one (2,412.8 -> 2,123.1); decode unchanged; the prompt chunk's planned capture found refused |
@@ -539,6 +539,10 @@ pinned, `TT_PROBE_TRACE_DIGEST=1`), tree `c68c980` (inkling-loop C3) unless stat
 | `1796788240` | the weight stream skipped (`TT_PROBE_STREAM=skip`) | 64.783 ms, -15.6%: 84% of the step is not weight traffic |
 | `1796797437` | profile, 775 `Step(64)` replays, every op stamped | 82.10 ms a replay; 3,209 entries; barrier + control 24.8% of spans (6.40 us an entry); 1,975 entries under 20 us (22.8 ms) |
 | `1796808611` / `1796815257` / `1796820377` | four layers on card 0 (`2c1d744`): `TtBackend` / `Tt` / residency off | 10.687 / 10.406 (-2.6%) / 11.145 ms (+4.3%); 714 / 636 / 714 ops |
+| `1796828335`, `1796841809` | `TtBackend` on `2c1d744` (Inkling's C6 and joined routed `gate` / `up`) | **75.893 / 75.994 ms**, 6,336 ops (-90), -1.1% |
+| `1796836281` | profile with `TT_PROFILE_DETAIL=pipeline` (`2c1d744`) | 3,119 entries; a read's tail is `inject` (`[8192, 4]`) on one unit: unit 0 runs 9 batches, every other unit 2, slowest unit 121-147 us against a mean of 23-52; `down` on 8 units issue / starve / kernel 38 / 31 / 31%; routed products GDDR-bound (starve 50-68%) |
+| `1796846224` | `Tt` profiled (`2c1d744`) | 2,887 entries; the fusers win ~6 ms (reads 325 -> 288 us), the DeltaNet's 61 q / k widening entries lose 6.2 ms (122 / 117 us against 28 / 17: a 65 us barrier, a 40 us writer wait, nothing written) |
+| `1796828979` | eleven element-wise labels free (`TT_PROBE_FREE_OPS`) | refused: the probe frees load-time ops too, dealing the experts stalled (load 1,365 s, "descriptor 1 did not finish"); unrun, a probe gap |
 
 - **Floor** (`roofline.py`'s new Qwen4 entries): 6.85 ms needed, 7.99 as read (every card reads 8 routed blocks a
   visit, its absent ids' zero blocks too), 10.4% of the step.
@@ -549,8 +553,8 @@ pinned, `TT_PROBE_TRACE_DIGEST=1`), tree `c68c980` (inkling-loop C3) unless stat
 - **Prefill:** a 56-token prompt in 1,484 ms (37.7 tokens/s); a `Chunk(16)` is 10,436 entries, because the router and
   the delta rule loop over a chunk's rows.
 - **Regime:** a coupled valley (all four triggers), with the hyper-connection reads as greedy ground. The ranked cards
-  (Q1 `GroupedNorm` as one op, Q2 `down` and `inject` as one product, Q3 the write as one chain op, Q4 the router as
-  one op, ...) are in the plan.
+  (Q2 `down` and `inject` as one product, Q1 `GroupedNorm` as one op, Q5 the q / k norms and widening, Q8 `Tt`, ...)
+  are in the plan.
 
 ## Inkling 2 Mini: the vertical slice's first proof, kept (2026-12-09, cards 0 and 1)
 
