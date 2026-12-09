@@ -572,6 +572,11 @@ at the bench's 64 positions.
     (`1796786130`-`1796786792`);
   - SmolLM2-1.7B, card 0: 7.643 / 8.036 / 8.506 against 7.625 / 8.048 / 8.529 ms at 32 / 128 / 256 prompts (+0.24%,
     -0.15%, -0.26%; `1796781174`-`1796784987`), inside 0.5%.
+  - Gates on the combined tree (C6 and the slice's first proof, 2026-12-09, card 0 and both cards): `step309`, `step310`,
+    `step280`, `step283` (`TT_PROBE_L2_GRAPH=1`), `step278_inkling` (5 of 6; the BFP8 eager test timed out at the 120 s
+    default, given 1,500 s and run again), `silicon_tp_inkling`, `silicon_serve::inkling_serves_on_two_cards`,
+    `step12_mnist`, `silicon_tp_qwen4` (four layers bit for bit; the whole model top-1 94.53%, PCC 0.993, decode
+    75.98 ms against 82.02 on 2026-12-08), conformance (2,975 passed, 50 expected, 0 unexpected).
 
 ### C7. Zero blocks skipped by the compute roles (two cards)
 
@@ -630,7 +635,7 @@ The design, its L2 and its first L3 proof: [inkling-vertical-slice.md](inkling-v
   (`burn_tt::matmul_routed_pair`), on by default, the knob deleted. Bit for bit (`step310_joined_ops`). Performance
   contract, ABBA: one card BFP4 78.378 / 78.397 against 79.717 / 79.716 ms (`1796779397`-`1796779986`): **-1.67%**; two cards BFP8 83.912 / 83.869 against 85.464 / 85.366 ms
   (`1796786996`-`1796787937`, before C6 landed): **-1.53 ms (-1.79%)**, the 56-token prefill -0.33%. The dense models
-  are untouched (the change is inside `moe::routed_experts`); Qwen4's MoE takes it (its gates queued).
+  are untouched (the change is inside `moe::routed_experts`); Qwen4's MoE takes it. Gates: as C6's, on the same tree.
 
 Triggered by the stop rule (section 5), not before. The coupled valley's floor is per entry: a median entry is 15-18
 us, mostly barrier, control and credits, at ~3,700 entries a step (29.5% of one card's spans barrier and control).
