@@ -265,6 +265,10 @@ const LONG: &[(&str, u64)] = &[
     // Its trace-footprint probe: 843 s on card 0 (`1796750635`); the default 120 s timed it out
     // (`1796809477`, 2026-12-09).
     ("step278_inkling::trace_footprint", 1500),
+    // The two-card context probe builds a generator a cache length (its doc gives 7,200 s); run
+    // without the flag, the default timed it out mid-run and the next run hung (`1796828813`,
+    // 2026-12-09).
+    ("silicon_tp_inkling::probe_context_capacity_on_two_cards", 7200),
     (
         "step263_qwen35_traced::traced_generation_equals_the_eager_one_and_agrees_with_flex",
         1000,
