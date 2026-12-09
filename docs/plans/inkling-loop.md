@@ -264,11 +264,11 @@ one card):
   - SmolLM2-1.7B, card 0: +0.07% / -0.31% / +0.12% at 32 / 128 / 256 prompts (`1796804653`-`1796806427`), unchanged.
   Each measured on its own branch (397d58e base).
 - [x] **C4 and E2' gates, on the combined tree (2026-12-09, card 0 and cards 0-1):** step278_inkling 11 of 12
-  (its `trace_footprint` probe timed out at the 120 s default, 843 s alone: given 1,500 s, rerun queued),
+  (its `trace_footprint` probe timed out at the 120 s default; given 1,500 s it passes in 724 s, `1796819652`: the fullest unit's program cache 200,056 of 245,760 bytes with 16 experts and the whole head, from 189,692 before C4 and E2', still a whole trace a unit),
   silicon_tp_inkling 2, silicon_serve::inkling_serves_on_two_cards, step12_mnist 8,
   silicon_tp_qwen4's four layers bit for bit, step310 3, step207 3, conformance 2,975 passed and 50 expected
   failures. step311 5 of 6 on card 0: its RMS-norm case read a BF16 result in BF16 slots as FP32 datums (a test
-  bug ttsim cannot show, it packs `Out::Bf16AsFp32`); fixed (`9efe6d2`), rerun queued.
+  bug ttsim cannot show, it packs `Out::Bf16AsFp32`); fixed (`9efe6d2`), 6 of 6 on card 0.
 - [x] **E1 kept (2026-12-09)**, the knob deleted (`tensor::set_row_twins` stays for step313): every one-row result
   writes its packed twin (a native repack's, a reducing chain's, a capture's constant `A` packed once outside it).
   Performance contract, ABBA, each on a tree with C6, the slice and C4 but not E2':
