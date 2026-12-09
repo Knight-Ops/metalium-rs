@@ -469,7 +469,21 @@ at the bench's 64 positions.
   (each edge tile's slot zeroed by an `op::FILL` in the gather, the output declared `Pad::Zero`) pays the mover's
   per-datum fill (all 1,024 datums tested a tile) on the gather's critical path: predicted -2.0 to -2.5 ms (2.5-3.1% /
   2.3-2.9%), under the kill line. Backlog row below.
-- [ ] **C2' built, ttsim only (2026-12-09), silicon A/B pending.** A ragged row gather
+- [x] **C2' kept (2026-12-09), on by default**, `TT_GATHER_PAD_ZERO` deleted (`tensor::set_gather_pad_zero` stays
+  for step316). Performance contract, ABBA (on a base with P0, without C8):
+  - one card, BFP4: 69.287 / 71.167 / 71.161 / 69.405 ms (`1796844350`-`1796844863`): **-1.82 ms (-2.55%)**;
+  - two cards, BFP8: 74.426 / 76.302 / 76.311 / 74.330 ms (`1796845037`-`1796845923`): **-1.93 ms (-2.53%)**;
+  - at the -2.0 to -2.5 ms prediction. `step316` is a ttsim gate (5 of 5); the full gate set runs now (third kept card).
+  - **Landing fix (ttsim):** as built, the zero reads were made only where every source's padding was claimed zero, so
+    along a ragged width the gather's layout followed its sources' claims. A step's state is claimed zero when its
+    plan pass begins and not after the pass's own write-back, so the second run of the step laid the gather out with
+    fewer reads, and the planned capture was refused ("op 0 is laid out unlike the plan pass's", surfacing as "the
+    capture ran no device work"): C8's composed short convolution at 40 columns (`step318_short_conv`). Now the
+    padding rows are zeroed by the shape alone (ragged rows, no hole, not packed), and only the claim follows the
+    sources' column padding; `step316`'s `padding_rows_are_zeroed_whatever_the_sources_claim` holds it (and fails
+    with the old condition). The models' gathers (2304 / hidden-wide, whole column tiles) laid out alike before
+    too: their claims never depended on the sources.
+- **Built (ttsim):** A ragged row gather
   (`Session::gather_rows`, every caller) zeroes its padding rows and declares its output `Pad::Zero`
   (`tensor::gather_pad_zero`, temporary knob `TT_GATHER_PAD_ZERO`, default on; gate setter
   `tensor::set_gather_pad_zero`). No `op::FILL` and no new entry: each edge tile's padding rows

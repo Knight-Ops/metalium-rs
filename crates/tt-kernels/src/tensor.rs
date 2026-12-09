@@ -9931,31 +9931,19 @@ pub const GATHER_HOLE: usize = usize::MAX;
 /// (`docs/plans/inkling-loop.md` C2'): each edge tile's rows past the last read, as two or three
 /// contiguous ranges, from a kept all-zero row ([`gather_rows`]'s `zero`), so a product whose `K`
 /// is the gathered rows (attention over a stack of states, `softmax(q S^T) S`) or a reduction
-/// over them finds nothing to refill (`Session::meet`'s `fill-pad list`). On;
-/// `TT_GATHER_PAD_ZERO=0` off (the old path: padding left as the slot held it, `Pad::Undefined`),
-/// for the A/B on the card. A temporary knob: deleted with the verdict.
+/// over them finds nothing to refill (`Session::meet`'s `fill-pad list`). On (kept 2026-12-09:
+/// -2.55% one card, -2.4% two); off only for gates comparing the two paths.
 pub fn gather_pad_zero() -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    match GATHER_PAD_ZERO.load(Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            let on = std::env::var("TT_GATHER_PAD_ZERO").map_or(true, |v| v != "0");
-            GATHER_PAD_ZERO.store(if on { 2 } else { 1 }, Relaxed);
-            on
-        }
-    }
+    GATHER_PAD_ZERO.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// [`gather_pad_zero`] set for this process, whatever `TT_GATHER_PAD_ZERO` says: gates comparing
-/// the two paths. Dev-facing.
+/// [`gather_pad_zero`] set for this process: gates comparing the two paths. Dev-facing.
 #[doc(hidden)]
 pub fn set_gather_pad_zero(on: bool) {
-    GATHER_PAD_ZERO.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    GATHER_PAD_ZERO.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// 0: not read yet; 1: off; 2: on.
-static GATHER_PAD_ZERO: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static GATHER_PAD_ZERO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 static PROBE_GATHER_PAD_SKIP: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);

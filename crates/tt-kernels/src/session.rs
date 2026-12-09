@@ -9760,11 +9760,12 @@ impl<T: Transport> Session<T> {
     }
 
     /// Rows of `sources` gathered into a new tensor ([`tensor::gather_rows`]):
-    /// an embedding's lookup on the card. Its padding is zero where no row is a hole and its
-    /// columns' padding, moved with each row, is zero (every source's is, or the columns fill
-    /// whole tiles), and its padding rows are: none (the rows fill whole tiles), or, with
-    /// [`tensor::gather_pad_zero`], read from the kept zero row ([`Session::zero_row`]), so a
-    /// product whose `K` is the gathered rows refills nothing (`docs/plans/inkling-loop.md` C2').
+    /// an embedding's lookup on the card. With [`tensor::gather_pad_zero`], a ragged gather with
+    /// no hole reads its padding rows from the kept zero row ([`Session::zero_row`]) whatever its
+    /// sources' padding claims, so it is laid out by its shape alone. Its padding is claimed zero
+    /// where no row is a hole, its padding rows are (none, or zeroed) and its columns' padding,
+    /// moved with each row, is (every source's is, or the columns fill whole tiles), so a product
+    /// whose `K` is the gathered rows refills nothing (`docs/plans/inkling-loop.md` C2').
     pub fn gather_rows(
         &mut self,
         sources: &[&DramTensor],
@@ -9785,14 +9786,16 @@ impl<T: Transport> Session<T> {
             || rows
                 .iter()
                 .all(|&(k, _)| k == tensor::GATHER_HOLE || sources[k].pad() == tensor::Pad::Zero);
-        // The padding rows zeroed only where the rest of the padding is zero too: the claim is
-        // the whole padding's.
+        // The padding rows zeroed by the shape alone, whatever the sources' claims: the gather is
+        // laid out alike in every run of a step, as a planned capture needs of its second run (a
+        // step's state, a source here, may be claimed zero when its plan pass begins and not
+        // after the pass wrote it: `step318_short_conv`, a ragged width). The output is claimed
+        // zero only where its columns' padding is too (below).
         let zero_row = match sources.first() {
             Some(t)
                 if tensor::gather_pad_zero()
                     && rows.len() % 32 != 0
                     && !holes
-                    && cols_zero
                     && !matches!(t.elem, tensor::Elem::Packed(_)) =>
             {
                 Some(self.zero_row_uncaptured(cols, t.elem)?)

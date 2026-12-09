@@ -1,5 +1,5 @@
 //! C2' of `docs/plans/inkling-loop.md`: **a row gather's padding rows zeroed and declared zero**
-//! (`tt_kernels::tensor::gather_pad_zero`, `TT_GATHER_PAD_ZERO=0` off). A ragged row gather
+//! (`tt_kernels::tensor::gather_pad_zero`, on by default; `set_gather_pad_zero` for the A/B). A ragged row gather
 //! (`Session::gather_rows`: the stacked states of Inkling's attention residual mix, Qwen4's
 //! hyper-connections' read) left the rows past its last as the staging slot held them
 //! (`Pad::Undefined`), so each product whose `K` is the gathered rows (`softmax(q S^T) S`) refilled
@@ -22,6 +22,10 @@
 //!   list`, on ttsim's twelve units merged into `P S`'s entry; on the card's 64 against 72 units
 //!   mostly an entry of its own) and not with it on: one refill fewer, `P`'s own (the softmax's)
 //!   left; its bits equal `TtBackend` eagerly and the knob off.
+//! - **Laid out by its shape alone.** A source claimed undefined leaves the claim undefined
+//!   along a ragged width, but the padding rows are zeroed all the same (over dirtied slots), so
+//!   every run of a step lays the gather out alike, as a planned capture's second run must (laid
+//!   out by the claims, `step318_short_conv`'s composed window at 40 columns was refused).
 //! - **Negative control.** The zeros not read (`tensor::probe_gather_pad_skip`) while the output
 //!   still claims `Pad::Zero`, over dirtied staging and GDDR slots (threes): the padding is not
 //!   zero and `S^T S` is wrong. (`P S` is not: `P`'s zero padding along `K` hides any dirt in
@@ -271,6 +275,63 @@ fn whole_tiles_and_holes_keep_their_claims() {
         assert_eq!(g.pad(), Pad::Undefined, "a hole is no zero row");
         s.free(g).unwrap();
         s.free(src).unwrap();
+    });
+}
+
+/// The padding rows zeroed by the shape alone: a source claimed undefined (a step's state after
+/// the step wrote it) leaves the output's claim undefined along a ragged width, but its padding
+/// rows are read from the zero row as with every source claimed zero, so the gather is laid out
+/// alike either way. A planned capture's second run of a step needs that: laid out by the claims,
+/// the composed short convolution's window (`step318_short_conv`, 40 columns) was refused.
+#[test]
+fn padding_rows_are_zeroed_whatever_the_sources_claim() {
+    with_session(|s| {
+        tensor::set_gather_pad_zero(true);
+        for &(rows, cols) in &[(13, 300), (5, 40)] {
+            let what = format!(
+                "[{rows}, {cols}] ({})",
+                if dealt(rows, cols) {
+                    "rows dealt"
+                } else {
+                    "whole tiles"
+                }
+            );
+            let host = ints(5, 40 * cols);
+            let src = s.upload(&host, 40, cols).unwrap();
+            let sel: Vec<_> = (0..rows).map(|i| (0, (i * 7) % 40)).collect();
+            // Claimed zero: the zero row made, the claim zero.
+            let g = s.gather_rows(&[&src], &sel, cols).unwrap();
+            assert_eq!(g.pad(), Pad::Zero, "{what}: every source claimed zero");
+            s.free(g).unwrap();
+            // Dirt where the next gather builds or writes its tiles, as the negative control's.
+            let whole = rows.div_ceil(32) * 32;
+            let dirty = s.upload(&vec![3.0; whole * cols], whole, cols).unwrap();
+            let all: Vec<_> = (0..whole).map(|i| (0, i)).collect();
+            let dirt = s.gather_rows(&[&dirty], &all, cols).unwrap();
+            s.free(dirt).unwrap();
+            let freed = s.upload(&vec![3.0; whole * cols], whole, cols).unwrap();
+            s.free(freed).unwrap();
+            // Claimed undefined (its padding holds zeros all the same: a claim errs safe).
+            src.set_pad(Pad::Undefined);
+            let g = s.gather_rows(&[&src], &sel, cols).unwrap();
+            assert_eq!(
+                g.pad(),
+                Pad::Undefined,
+                "{what}: a source's columns' padding claimed undefined"
+            );
+            let want = host_gather(std::slice::from_ref(&host), &sel, cols);
+            assert_eq!(bits(&download(s, &g)), bits(&want), "{what}: rows");
+            let raw = s.download_padded(&g).unwrap();
+            let w = cols.div_ceil(32) * 32;
+            let pad_rows = &raw[rows * w..];
+            assert!(
+                pad_rows.iter().all(|&v| v == 0.0),
+                "{what}: the padding rows zeroed whatever the claim"
+            );
+            for t in [g, dirty, src] {
+                s.free(t).unwrap();
+            }
+        }
     });
 }
 
