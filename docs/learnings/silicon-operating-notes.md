@@ -2134,3 +2134,21 @@ Z0 (d) of `docs/proposals/zero-copy.md`, gate `step297_eth_push` (runs `17959719
   layers on two cards stay bit for bit the one-card oracle (`1796663938`); the whole model loads in 108.7 s against
   ~400 s with the same agreement (`1796665719`). Its build is now mostly the six captures' barrier analysis (121 s) and
   store (75 s) on the server thread.
+
+## GDDR keeps stale bytes: a tile's header and slot pad are undefined (2026-12-09, from cards 0 and 1's 2026-12-01 runs; ttsim)
+
+- **A tile's 16-byte header and its slot's pad are whatever GDDR held.** `metadata` (every `Session::zero_row`,
+  every resident constant made through it) writes a tile's 4,096 datum bytes only; nothing defines the rest of its
+  4,160-byte slot. ttsim's GDDR starts zeroed, so there they read 0 (`ttsim-divergence.md` 108).
+- **Copying them into a BFP block corrupts it.** The deleted index window (T5, `335b064`/`9819c83`, run `1796099447`:
+  Inkling BFP8 on two cards top-1 7.81%, PCC 0.19) read three such zero tiles whole and filled `B`'s slots in runs of
+  up to 10 BFP8 slots from them, so tiles 1 and 2's headers and pads landed in slots 3 and 7's datums beside a shared
+  exponent of 0. A BFP datum whose magnitude has a leading zero decodes there through the exponent's wrap
+  (`ExpBits -= LZ` on a `u8`, `step92`) to ~2^127 or a NaN, and `0x80` to `-inf`. Its per-slot fills (one slot from
+  tile 0's first bytes, header into header) had been right. The BFP4 run (`1796098245`) passing proves nothing: in
+  BFP4 the stale bytes land in slot 6 of a run's 19, and on ttsim each of three things hid them -- a record of fewer
+  slots, bytes whose magnitudes have no leading zero (`0x5A` escapes BFP8, not BFP4), and garbage meeting the other
+  operand's zeros (a `gate` block's garbage columns met by `down`'s garbage rows elsewhere). Root cause found on ttsim
+  by writing `0x21` over the zero tiles' headers and pads (C7, `docs/plans/inkling-loop.md`).
+- **Rule:** never copy bytes no writer defines. C7's window reads the zero tiles' datums only, laid end to end
+  (`record::ZERO_BYTES`); `step320_zero_block_skip` soils the headers and pads before checking it bit for bit.

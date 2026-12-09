@@ -382,7 +382,7 @@ the profile's spans, inside the stop rule's band, so the loop continues only whi
 
 | Rank | Card | Target | Predicted gain | State |
 |--:|---|---|--:|---|
-| 1 | C7 Zero blocks: each card reads only its experts' blocks | two cards, decode | -3 to -5 ms (4-7% of 73.09); routed 13.05 against one card's 8.23 ms | built, ttsim gated (`step320`), capture fix `6ad6fc8`; silicon ABBA queued |
+| ~~1~~ | ~~C7 Zero blocks: each card reads only its experts' blocks~~ | two cards, decode | predicted -3 to -5 ms | **killed 2026-12-09: -0.32 ms (-0.43%)**, 73.144 / 73.146 against 73.461 / 73.460 (`1796857471`-`1796858336`, BFP8, performance contract); the BFP8 corruption's cause recorded (silicon-operating-notes, "GDDR keeps stale bytes") |
 | 2 | The residual mixes' imbalance (C2's remainder) | both, decode | 120 entries, 8.8 ms; the imbalance share needs `skew.tsv` | unbounded: bound first |
 | 3 | The router (top-k and id remap as one op) | both, decode | 48 entries, 3.2 / 3.6 ms; at most ~0.5 ms if one entry a visit goes | likely under 1% |
 
@@ -809,6 +809,14 @@ at the bench's 64 positions.
     75.98 ms against 82.02 on 2026-12-08), conformance (2,975 passed, 50 expected, 0 unexpected).
 
 ### C7. Zero blocks skipped by the compute roles (two cards)
+
+- [x] **Killed 2026-12-09.** Rebuilt as an index window with datums-only zeros (branch `c7-zero-blocks`, `6ad6fc8`,
+  never merged; gate `step320` on ttsim; `step280` 6/6 on card 0): bit for bit, but two cards BFP8, performance
+  contract, ABBA 73.144 / 73.461 / 73.460 / 73.146 ms (`1796857471`-`1796858336`): **-0.32 ms (-0.43%)**. The multi-slot
+  fill's BFP8 corruption was ours: the zero tiles' 16-byte headers and 48-byte pads are never written and hold stale
+  GDDR on silicon (ttsim starts zeroed); read whole, they landed as datums (silicon-operating-notes, "GDDR keeps stale
+  bytes"; ttsim-divergence row 108). A second bug found on the way: the barrier analysis sampled an indexed gather from
+  id 0, outside card 1's window, so its joined routed ops were refused at capture (fixed on the branch; moot with it).
 
 - **Span:** the routed products on two cards: **16.22 ms**, 4.33 GB read, against one card's 9.28 ms (P2). Every card
   reads 8 blocks a visit, the ids it does not hold reading zero blocks (3.25 GB where 1.62 GB are needed).
