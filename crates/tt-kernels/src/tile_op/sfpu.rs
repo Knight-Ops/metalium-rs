@@ -177,7 +177,7 @@ pub fn eltwise_spread(
         )));
     }
     if let Some(twin) = twin {
-        if (a.rows, twin.rows, twin.cols) != (1, ct, 32) {
+        if (out_rows, twin.rows, twin.cols) != (1, ct, 32) {
             return Err(TensorError::Shape(format!(
                 "a packed twin [{}, {}] for a [{}, {}] result",
                 twin.rows, twin.cols, a.rows, a.cols

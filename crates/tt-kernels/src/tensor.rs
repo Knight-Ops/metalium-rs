@@ -2553,6 +2553,32 @@ pub fn pack_row(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result<W
 /// face-row on (faces `2 (r / 16)` and the next) and its two face rows written into place, as
 /// [`pack_row`] moves row 0's: for one row, [`pack_row`]'s jobs exactly.
 pub fn pack_rows(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result<Work> {
+    pack_rows_to(Some(alloc), t, None, units)
+}
+
+/// [`pack_row`] of `t` into `out`, a packed row already made for it ([`packed_row_tensor`] of
+/// `t`'s tiles and element type): a constant's packed twin refreshed after it was written in
+/// place (`Session::replay`). The same jobs, so the same bytes.
+pub(crate) fn pack_row_into(t: &DramTensor, out: &DramTensor, units: usize) -> Result<Work> {
+    if t.rows != 1
+        || t.cols % 32 != 0
+        || out.elem != t.elem
+        || [out.rows, out.cols] != [t.cols / 32, 32]
+    {
+        return Err(TensorError::Shape(format!(
+            "a packed row of [{}, {}] {:?} into [{}, {}] {:?}",
+            t.rows, t.cols, t.elem, out.rows, out.cols, out.elem
+        )));
+    }
+    pack_rows_to(None, t, Some(out), units)
+}
+
+fn pack_rows_to(
+    alloc: Option<&mut DramAlloc>,
+    t: &DramTensor,
+    into: Option<&DramTensor>,
+    units: usize,
+) -> Result<Work> {
     use tt_isa::dm::op;
     let row_bytes = match t.elem {
         Elem::F32 | Elem::BF16 => packed_row_bytes(t.format()),
@@ -2577,15 +2603,17 @@ pub fn pack_rows(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result<
     let (kt, rows) = (t.cols / 32, t.rows);
     let s = kt.div_ceil(32);
     let stage = staging("packed row slots", GROUP.min(rows * kt))?;
-    let out = match rows {
-        1 => packed_row_tensor(alloc, kt, t.elem)?,
-        _ => DramTensor {
+    let out = match (into, alloc) {
+        (Some(out), _) => out.clone(),
+        (None, Some(alloc)) if rows == 1 => packed_row_tensor(alloc, kt, t.elem)?,
+        (None, Some(alloc)) => DramTensor {
             rows: rows * s * 32,
             cols: 32,
             elem: t.elem,
             placement: alloc.alloc_slots(rows * s, TILE_SLOT)?,
             pad: std::cell::Cell::new(Pad::Undefined),
         },
+        (None, None) => unreachable!("a packed row is made or given"),
     };
     let jobs = runs(rows * kt, units, GROUP)
         .into_iter()
@@ -6147,9 +6175,14 @@ pub fn packed_twin_writes(twin: &DramTensor, first: usize, count: usize, at: u64
     use tt_isa::dm::op;
     let row = packed_row_bytes(twin.format());
     let face = 16 * row;
+    // The negative control's shift: the face row after the data row.
+    let shift = match PROBE_TWIN_ROW_SHIFT.load(std::sync::atomic::Ordering::Relaxed) {
+        true => row,
+        false => 0,
+    };
     (0..count)
         .flat_map(|n| {
-            let (kk, slot) = (first + n, at + n as u64 * TILE_SLOT);
+            let (kk, slot) = (first + n, at + shift + n as u64 * TILE_SLOT);
             let (dst, r) = (twin.tile(kk / 32, 0), (kk % 32) as u64);
             (0..2u64).map(move |half| {
                 [
@@ -9393,14 +9426,20 @@ pub fn copy_blocks_with(
 /// Only address metadata is built on the host; B copies words after aligned
 /// tile reads and NC writes complete output tiles. Large maps are split into
 /// ordered transfer batches, reloading the partially assembled output tile.
+///
+/// With `twin` (a one-row result's packed twin, [`packed_row_tensor`]'s `[cols / 32, 32]` F32),
+/// each output tile's last batch also writes the tile's data row into it, from the slot its own
+/// `WRITE_RUN` writes out ([`packed_twin_writes`]): a product's packed `A` then reads the row with
+/// no packing op (`docs/plans/inkling-loop.md` E1).
 pub fn repack(
     alloc: &mut DramAlloc,
     t: &DramTensor,
     sources: &[[usize; 2]],
     [rows, cols]: [usize; 2],
+    twin: Option<&DramTensor>,
 ) -> Result<Work> {
     let mapping: Vec<_> = sources.iter().copied().map(|at| (0, at)).collect();
-    repack_many(alloc, &[t], &mapping, [rows, cols])
+    repack_many(alloc, &[t], &mapping, [rows, cols], twin)
 }
 
 /// The source tiles a [`repack_many`] batch reads before it copies: their reads are in flight
@@ -9424,6 +9463,46 @@ pub fn set_column_blocks(on: bool) {
 }
 
 static COLUMN_BLOCKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether every one-row result writes its packed twin (`docs/plans/inkling-loop.md` E1): a
+/// native repack's one-row result ([`repack_many`]), a reducing chain's one-row result (its twin
+/// sized by the result's rows, not its operand's), and, in a capture, a product's one-row `A` that
+/// the capture neither made nor wrote (a constant: its pack made once, outside the capture, and
+/// kept as the operand's twin). On; `TT_ROW_TWINS=0` off (the old path: a `pack_row` before each
+/// such product), for the A/B on the card. A temporary knob: deleted with the verdict.
+pub fn row_twins() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match ROW_TWINS.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var("TT_ROW_TWINS").map_or(true, |v| v != "0");
+            ROW_TWINS.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
+}
+
+/// [`row_twins`] set for this process, whatever `TT_ROW_TWINS` says: gates comparing the two
+/// paths. Dev-facing.
+#[doc(hidden)]
+pub fn set_row_twins(on: bool) {
+    ROW_TWINS.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 0: not read yet; 1: off; 2: on.
+static ROW_TWINS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+static PROBE_TWIN_ROW_SHIFT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control for gates: every [`packed_twin_writes`] takes its tile's data from the face
+/// row after the one that holds it (row 1, not row 0), so a twin's reader reads another row.
+/// **Results wrong.** Process-wide; never for real work.
+#[doc(hidden)]
+pub fn probe_twin_row_shift(on: bool) {
+    PROBE_TWIN_ROW_SHIFT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 
 static PROBE_SPREAD_ROTATED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -9655,11 +9734,14 @@ pub fn fold_row(
 }
 
 /// Assemble raw datums from multiple resident tensors using static geometry.
+///
+/// With `twin`, a one-row F32 result's packed twin is written as [`repack`] describes.
 pub fn repack_many(
     alloc: &mut DramAlloc,
     inputs: &[&DramTensor],
     sources: &[(usize, [usize; 2])],
     [rows, cols]: [usize; 2],
+    twin: Option<&DramTensor>,
 ) -> Result<Work> {
     use tt_isa::dm::{face_index, op, TILE_DATA};
     let t = inputs
@@ -9674,6 +9756,20 @@ pub fn repack_many(
             .any(|&(i, [r, c])| inputs.get(i).is_none_or(|x| r >= x.rows || c >= x.cols))
     {
         return Err(TensorError::Shape("invalid native repack mapping".into()));
+    }
+    if let Some(twin) = twin {
+        if rows != 1
+            || cols % 32 != 0
+            || t.elem != Elem::F32
+            || twin.elem != Elem::F32
+            || [twin.rows, twin.cols] != [cols / 32, 32]
+        {
+            return Err(TensorError::Shape(format!(
+                "a packed twin [{}, {}] {:?} for a [{rows}, {cols}] {:?} repack: one F32 row of \
+                 whole tiles",
+                twin.rows, twin.cols, twin.elem, t.elem
+            )));
+        }
     }
     let mut req = crate::l1::Requirements::new(1);
     let input = req.scratch(
@@ -9815,6 +9911,11 @@ pub fn repack_many(
                 }
             }
             flush(&mut reads, &mut copies, &mut batches);
+            // The tile is whole after its last batch: its data row (row 0, the result one row)
+            // goes to the twin from the slot that batch writes out.
+            if let (Some(twin), Some(last)) = (twin, batches.last_mut()) {
+                last.write.extend(packed_twin_writes(twin, j, 1, output));
+            }
             jobs.push(vec![Step::Transfer {
                 what: "native repack",
                 depth: 1,
@@ -9827,6 +9928,9 @@ pub fn repack_many(
     let mut desc = crate::graph::OpDesc::new("repack", used.into_iter().map(|i| inputs[i]), [&out]);
     if rereads {
         desc = desc.reading(&out);
+    }
+    if let Some(twin) = twin {
+        desc = desc.writing(twin);
     }
     Ok(Work { out, jobs, desc })
 }
