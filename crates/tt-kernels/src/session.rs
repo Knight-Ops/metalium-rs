@@ -993,6 +993,8 @@ pub struct Session<T: Transport> {
     packed_twins_on: bool,
     /// [`Session::set_barrier_release`].
     barrier_release: bool,
+    /// [`Session::set_split_barriers`].
+    split_barriers: bool,
     /// [`Session::set_barrier_prune`].
     barrier_prune: bool,
     /// What the last capture's pruning did ([`Session::last_barrier_prune`]).
@@ -3204,6 +3206,8 @@ impl<T: Transport> Session<T> {
             capture_twins: Vec::new(),
             // `TT_BARRIER_RELEASE=0`: every unit polls unit 0's counter, as before.
             barrier_release: std::env::var("TT_BARRIER_RELEASE").map_or(true, |v| v != "0"),
+            // `TT_SPLIT_BARRIER=1`: B arrives at once and waits later (inkling-loop.md P0).
+            split_barriers: crate::dm::split_barriers_env(),
             // `TT_BARRIER_PRUNE=0`: a capture keeps every barrier.
             barrier_prune: std::env::var("TT_BARRIER_PRUNE").map_or(true, |v| v != "0"),
             last_prune: None,
@@ -5752,6 +5756,45 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
+    /// Split each barrier on every unit's B mover (`tt_isa::dm::SPLIT_BARRIERS`; off by default,
+    /// `TT_SPLIT_BARRIER=1` on; a temporary knob, `docs/plans/inkling-loop.md` P0): B arrives at
+    /// once and waits only before the first later entry that is not its own control
+    /// (`tt_isa::dm::split_early`), so the next op's start runs under the release, and unit 0 checks
+    /// its counter between those entries. The same lists and traces, run bit for bit as without it
+    /// (`step315_split_barrier`). Syncs first; traces captured before stay valid. The `profile`
+    /// image ignores it.
+    #[doc(hidden)]
+    pub fn set_split_barriers(&mut self, on: bool) -> Result<(), TensorError> {
+        if self.capture.is_some() {
+            return Err(TraceError::Capturing.into());
+        }
+        self.sync()?;
+        self.split_barriers = on;
+        let Session { dev, units, .. } = self;
+        for unit in units.iter() {
+            if let (Some(b), Some(r)) = (unit.mover.as_ref(), unit.resident.as_ref()) {
+                b.set_split_barriers(dev, r.window(), on)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every running unit's count of entries its B mover ran under a split barrier
+    /// (`tt_isa::dm::SPLIT_EARLY`, wrapping, since the mover started), `None` for a unit not
+    /// running; syncs first. For gates.
+    #[doc(hidden)]
+    pub fn split_early_counts(&mut self) -> Result<Vec<Option<u32>>, TensorError> {
+        self.sync()?;
+        let Session { dev, units, .. } = self;
+        units
+            .iter()
+            .map(|unit| match (unit.mover.as_ref(), unit.resident.as_ref()) {
+                (Some(b), Some(r)) => Ok(Some(b.split_early(dev, r.window())?)),
+                _ => Ok(None),
+            })
+            .collect()
+    }
+
     /// The barrier counter and the session's count start again at zero, and no
     /// tile has a target to wait for: on a recovery, with nothing queued.
     /// Unit 0's barrier counter and every unit's release word to zero, and unit 0's release
@@ -5896,6 +5939,7 @@ impl<T: Transport> Session<T> {
             l1_writes,
             mover_arena,
             column_weights,
+            split_barriers,
             ..
         } = self;
         let idle = units.iter().all(|u| u.queued.is_empty());
@@ -5944,6 +5988,13 @@ impl<T: Transport> Session<T> {
                 b.set_arena(*mover_arena)?;
                 if let Some(cap) = prefetch_cap(*column_weights) {
                     b.set_prefetch_cap(dev, r.window(), cap)?;
+                }
+                b.set_split_barriers(dev, r.window(), *split_barriers)?;
+                if *split_barriers && b.stamps() && u == 0 {
+                    eprintln!(
+                        "session: split barriers (TT_SPLIT_BARRIER) are compiled out of the \
+                         profile image; every barrier waits whole"
+                    );
                 }
             }
             unit.nc = Some(nc);

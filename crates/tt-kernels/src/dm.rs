@@ -371,6 +371,15 @@ impl<N: NocId> DataMover<N> {
                 env("TT_STREAM_CAP_BF16", dm::STREAM_CAP_BF16_DEFAULT),
             );
             d.write32(w, tile, mover.at(dm::STREAM_CAP), caps)?;
+            // Split barriers (`dm::SPLIT_BARRIERS`): off, or `TT_SPLIT_BARRIER=1` (a temporary
+            // knob, inkling-loop.md P0, until the card ABBA); a session re-applies its own setting.
+            d.write32(
+                w,
+                tile,
+                mover.at(dm::SPLIT_BARRIERS),
+                u32::from(split_barriers_env()),
+            )?;
+            d.write32(w, tile, mover.at(dm::SPLIT_EARLY), 0)?;
         }
         let status_at = mover.mailbox + offset::STATUS;
         d.write32(w, tile, status_at, 0)?;
@@ -533,6 +542,30 @@ impl<N: NocId> DataMover<N> {
     /// feature): what profiling needs.
     pub fn stamps(&self) -> bool {
         self.caps & dm::caps::STAMPS != 0
+    }
+
+    /// Split each barrier from this mover's next list (`tt_isa::dm::SPLIT_BARRIERS`): arrive at
+    /// once, and wait only before the first later entry that is not its own control. Only RISCV
+    /// B's image without stamps has it; NC's and the `profile` image ignore it.
+    pub fn set_split_barriers<T: Transport>(
+        &self,
+        d: &mut Device<T>,
+        w: &Window,
+        on: bool,
+    ) -> Result<()> {
+        d.write32(
+            w,
+            self.tile,
+            self.mover.at(dm::SPLIT_BARRIERS),
+            u32::from(on),
+        )?;
+        Ok(())
+    }
+
+    /// How many entries this mover has run under a split barrier since it started
+    /// (`tt_isa::dm::SPLIT_EARLY`, wrapping): RISCV B's, for gates.
+    pub fn split_early<T: Transport>(&self, d: &mut Device<T>, w: &Window) -> Result<u32> {
+        Ok(d.read32(w, self.tile, self.mover.at(dm::SPLIT_EARLY))?)
     }
 
     /// Issue this mover's GDDR reads through the fast path from its next list
@@ -1287,6 +1320,13 @@ pub fn check_pair(entries: &[[u32; 8]]) -> std::result::Result<(), u32> {
     };
     each(&entries[1..1 + readers], false)?;
     each(&entries[1 + readers..], true)
+}
+
+/// `TT_SPLIT_BARRIER=1`: split barriers on from a mover's start (`tt_isa::dm::SPLIT_BARRIERS`). A
+/// temporary knob (`docs/plans/inkling-loop.md`, P0 per-entry barrier and control), off by default
+/// until the card ABBA; anything but `1` is off.
+pub fn split_barriers_env() -> bool {
+    std::env::var("TT_SPLIT_BARRIER").is_ok_and(|v| v == "1")
 }
 
 #[cfg(test)]

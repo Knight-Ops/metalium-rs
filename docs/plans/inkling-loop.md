@@ -376,6 +376,7 @@ at the bench's 64 positions.
 | 6 | C7 Zero blocks skipped | two cards, decode | -3 to -5 ms | find the BFP8 multi-slot corruption first; compute roles | high |
 | 7 | Smaller backlog rows over 1% (router logits as a native F32 product ~1.7 ms span, relative bias rows into attention 1.67 ms span, the two-card MoE glue ~1.1 ms, shared-input projections after C4) | decode | ~0.8-2 ms each | each its own small card | low-medium |
 | - | C5 Long-context attention as one op | decode at 1,024+ | 0 at the bench's 64 positions | high | high |
+| new | P0 Per-entry barrier and control: a split-phase barrier | both, decode (every traced multi-unit workload) | bound -1.99 ms (2.5%) one card, -1.98 / -2.00 ms a chip on two; expect -1.2 to -1.6 | built, ttsim only (`TT_SPLIT_BARRIER=1`): step315 on card 0, then the ABBA | medium (hang, stale read) |
 
 **Re-ranked 2026-12-09 (after P1 `1796827025` / P2 `1796827487`, kill line 1%, the owner's lighter gates):**
 
@@ -746,6 +747,53 @@ at the bench's 64 positions.
   step). Prediction kept: -3 to -5 ms a step on two cards, and a share of each chunk's 120.6 ms of routed products.
   Still open before code: the multi-slot fill's BFP8 corruption (the deleted window's, `335b064`/`9819c83`), and
   whether a zero block's skip can keep each dest's order (a zero block's product adds signed zeros).
+
+### P0. Per-entry barrier and control
+
+- **Span (Phase 1, profile `1796827025`, one card, BFP4 experts, performance contract):**
+  79.02 ms of spans over 2,979 entries: **barrier 14.19 ms**, control 7.95 ms (of it `cb` 6.65 ms, mostly the data's
+  credit waits; `launch` 1.30), and the phases outside it: `read_ahead` 4.36, `writer` 4.63, `fetch` 1.12, `patch` 1.05,
+  `pair_start` 0.71 ms. The barrier splits (from `skew.tsv`, each unit's work and wait per entry) into **imbalance**
+  (the slowest unit's work over the median unit's: 9.16 ms, op-specific: the two-unit `[64, 4608]` products' 3.09 ms
+  of barrier, the relative-bias rows, the residual mixes = C2) and the **release latency** (each entry's smallest wait:
+  median 1.42 us, p10 0.97, p90 1.70; ~4.2 ms a step at the median, 6.09 ms summed with the tails): ~0.98 us when unit
+  0 arrives last, ~1.5 us for entries on more than eight units.
+- **Mechanisms, ranked by bound (ms a step, one card; two cards per chip in brackets):**
+  1. **Split-phase barrier** (the next entry's control before its first data -- the pair start, the reader chunk's
+     fetch and patch, the roles' pokes and launch -- run under the release latency): its control is 2.28 ms a step,
+     **capped by each entry's release latency 1.99 ms (2.5%)** [1.98 / 2.00 ms]. The stamps inflate the phases they
+     time, so expect ~1.2-1.6 ms. Generic (every traced multi-unit workload: Qwen4's four layers on two cards and the
+     1.7B's decode as second workloads), bit for bit by construction (ADR 0005: the same lists, only when B waits moves).
+     **Chosen.**
+  2. **A cheaper release** (unit 0's poll and multicast): ~4.2 ms of latency, but how much is the multicast's flight
+     and how much each unit's poll is not measurable without a meter on the card: measure first (extend
+     `profile_mode`).
+  3. **The writer's drain off the critical path** (F3): ceiling 2.61 ms (3.3%), pro rata 1.50 ms; NC's writes would
+     outlive the barrier, the highest stale-read risk here.
+  4. **Cheaper control** each under the line and mostly inside (1): the read-ahead's scan resumed (<=0.33 ms
+     unhidden), the outer chunk double-buffered (<=0.58 ms), the patch at execution (~0.6 ms).
+  5. **Killed or tiny:** edge credits (H4/X6, killed for decode; prefill only), A2/A3 (<=0.2 / 0.36 ms scaled), W9
+     (per replay, killed).
+- **Built (2026-12-09, worktree branch, ttsim only):** `TT_SPLIT_BARRIER=1` (temporary, off by default until the card
+  ABBA) and `Session::set_split_barriers` (`#[doc(hidden)]`). B arrives at an `op::BARRIER` at once and waits only
+  before the first later entry outside `dm::split_early` (`LAUNCH`, `POKE`, `POKE_RUN`, a `WAIT` without the prefetch,
+  `PAIR_CALL`); a pair started under the barrier tells NC its `SEQ` only once B has waited, so NC's writes never
+  outrun the release. Unit 0 releases at once when its own arrival was the last, and otherwise checks its counter
+  before each early entry, before a chunk's fetch (it waits first unless the chunk was read ahead) and after its
+  patch. The `profile` image compiles it out (1,008 bytes left in its `dm_b`; its stamps would time the next op's
+  start as the barrier's), so the ABBA is by bench, not profile. `dm_b` +640 bytes (6,844 left), `dm_nc` unchanged.
+- **Gate:** `step315_split_barrier` (ttsim): step208's slow-op-then-reader case ordered eagerly and in replays with it
+  on; entries run under barriers on (`dm::SPLIT_EARLY`) and none off; a toy decode step (two layers of residual
+  stream, RMS norm, product and residual add), plain and planned for residency (resident tensors read and written
+  across units), captured once and replayed off and on: the same bits, the ops' fresh bits; negative control: split
+  on with the release forged early (`break_barrier_release`), the reader runs ahead.
+- **Risk:** a kernel that writes L1 before any input reaches it (none today: every kernel waits for a B-pushed or
+  credited input) would race another unit still reading that L1; an early entry that waits on another unit would hang
+  (none in the list); unit 0's release delayed by a long early entry (the list is short entries); error paths forget
+  the pending wait (the host resets the tile after a failed region).
+- **Status: built, ttsim only.** Next, on the cards: `step315_split_barrier` on card 0, then the one-card ABBA of
+  `inkling_traced_generation` with `TT_SPLIT_BARRIER=1` against unset (equal trace digests: the traces do not change),
+  then two cards (`TT_TOPOLOGY=tp:0,1 TT_INKLING_EXPERTS=bfp8`), and `step12_mnist` (execution order).
 
 ### Backlog (under 3% on today's data; each with its promotion condition)
 

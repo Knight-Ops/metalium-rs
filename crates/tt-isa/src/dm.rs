@@ -310,8 +310,8 @@ pub const BARRIER_RECTS_MAX: u32 = 8;
 const _: () = assert!(BARRIER_RECTS + 4 + BARRIER_RECTS_MAX as u64 * 8 <= RESERVED_ENDPOINTS);
 /// Reserved: 512 bytes of B's mailbox page that held the endpoint bitmap of the host-encoded reads'
 /// card-side guard, retired on 2026-11-28 with the fast read mode (`fast-reads`,
-/// `docs/learnings/failed-approaches.md`). Left in place so that nothing after it moves; free for
-/// a new use.
+/// `docs/learnings/failed-approaches.md`). Left in place so that nothing after it moves; its first
+/// word is [`SPLIT_EARLY`], the rest free for a new use.
 pub const RESERVED_ENDPOINTS: u64 = MAILBOX_BASE + 0x200;
 /// The end of [`RESERVED_ENDPOINTS`].
 pub const RESERVED_ENDPOINTS_END: u64 = RESERVED_ENDPOINTS + 0x200;
@@ -412,9 +412,35 @@ const _: () = assert!(TRACE_PROGRESS + 4 <= READ_FAST);
 pub const CAPS: u64 = MAILBOX_BASE + 0xEC;
 const _: () = assert!(READ_FAST + 4 <= CAPS);
 
-// `MAILBOX_BASE + 0xF0` is reserved: the key of the host-encoded reads' checksum, retired on
-// 2026-11-28 with the fast read mode (`fast-reads`). Nothing writes or reads it.
-const _: () = assert!(CAPS + 4 <= MAILBOX_BASE + 0xF0);
+/// Host -> RISCV B: 1 splits each barrier in two (an experiment, `TT_SPLIT_BARRIER`,
+/// `docs/plans/inkling-loop.md` P0): B arrives at an `op::BARRIER` at once and waits for it only
+/// before the first later entry that is not its own control ([`split_early`]), so the next op's
+/// start (a pair's start, its reader chunk's fetch and patch, the roles' descriptors and launch)
+/// runs under the barrier's release. The coordinator checks its counter between those entries and
+/// releases as soon as it can. Anything else is off. Read at the start of every list; NC and the
+/// `profile` image ignore it (its stamps would time the next op's start as the barrier's). (Until
+/// 2026-11-28 the word was the key of the host-encoded reads' checksum.)
+pub const SPLIT_BARRIERS: u64 = MAILBOX_BASE + 0xF0;
+const _: () = assert!(CAPS + 4 <= SPLIT_BARRIERS);
+
+/// Mover -> host, RISCV B with [`SPLIT_BARRIERS`] on: how many entries it ran between arriving at
+/// a barrier and waiting for it (wrapping; the host zeroes it as the mover starts). For gates.
+pub const SPLIT_EARLY: u64 = RESERVED_ENDPOINTS;
+
+/// Whether an entry headed by `w` may run on RISCV B between its arrival at a barrier and its wait
+/// for it ([`SPLIT_BARRIERS`]): it touches nothing another unit can see or still uses. A role
+/// mailbox word (`POKE`, `POKE_RUN`), the roles' generation (`LAUNCH`: a kernel reads only what B
+/// moved before the barrier or pushes after the wait, and writes L1 only once an input pushed after
+/// the wait has reached it: every kernel has one), a pad (`WAIT` without the prefetch), and a
+/// pair's start (`PAIR_CALL`: its dataflow words, its reader chunk fetched from the stream and
+/// patched, NC told only once B has waited). Everything else waits first.
+pub const fn split_early(w: &[u32; 8]) -> bool {
+    matches!(
+        w[0],
+        op::LAUNCH | op::POKE | op::PAIR_CALL | record::POKE_RUN
+    ) || (w[0] == op::WAIT && w[1] == 0)
+}
+
 /// Host -> mover: which ops of a list are stamped while [`TRACE`] is on, `lo | hi << 16`: only the entries
 /// run while `lo <= barriers < hi`, `barriers` counting the `BARRIER` entries the outermost list has run
 /// so far (each op of a multi-unit list ends in one, so it is the op's index). `hi == 0` stamps every
