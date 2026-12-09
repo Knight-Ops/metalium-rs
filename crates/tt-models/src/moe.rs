@@ -296,6 +296,33 @@ pub fn dense_experts<B: Backend>(
     out.expect("a chunk")
 }
 
+/// `0`: as `TT_MOE_JOINED` says; `1`: off; `2`: on ([`probe_moe_joined`]).
+static JOINED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// **Temporary A/B knob** (`docs/plans/inkling-vertical-slice.md`, the slice's first L3 proof):
+/// whether [`routed_experts`] runs a visit's routed `gate` and `up` as one joined op
+/// (`burn_tt::matmul_routed_pair`), bit for bit the two products alone. `TT_MOE_JOINED=1` turns
+/// it on; off by default until a silicon ABBA decides it (then the knob goes, either way).
+pub fn moe_joined() -> bool {
+    match JOINED.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => std::env::var("TT_MOE_JOINED").is_ok_and(|v| v == "1"),
+    }
+}
+
+/// Set [`moe_joined`] for this process (`None`: as `TT_MOE_JOINED` says), for gates that compare
+/// the two forms in one process. Process-wide.
+#[doc(hidden)]
+pub fn probe_moe_joined(on: Option<bool>) {
+    let v = match on {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    JOINED.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The routed form of [`dense_experts`] on the card, or `None` where the card does not take it
 /// (another backend, `ff` not whole tiles, `x` not F32): for each token its routed experts' blocks
 /// (`routing`'s ids) of `experts`' whole matrices read by routed products
@@ -364,8 +391,25 @@ pub fn routed_experts<B: Backend>(
             let wi = picked.clone().narrow(0, r, n);
             let mut sum: Option<Tensor<B, 2>> = None;
             for ids in &halves {
-                let g = burn_tt::matmul_routed(&xi, &gate, ids, [r, k], block, Routed::Columns)?;
-                let u = burn_tt::matmul_routed(&xi, &up, ids, [r, k], block, Routed::Columns)?;
+                let (g, u) = match moe_joined() {
+                    // One joined op (`TT_MOE_JOINED=1`): the same bits.
+                    true => {
+                        let [g, u] = burn_tt::matmul_routed_pair(
+                            &xi,
+                            &gate,
+                            &up,
+                            ids,
+                            [r, k],
+                            block,
+                            Routed::Columns,
+                        )?;
+                        (g, u)
+                    }
+                    false => (
+                        burn_tt::matmul_routed(&xi, &gate, ids, [r, k], block, Routed::Columns)?,
+                        burn_tt::matmul_routed(&xi, &up, ids, [r, k], block, Routed::Columns)?,
+                    ),
+                };
                 let scaled = act(g, u).reshape([n, k, ff]) * wi.clone().reshape([n, k, 1]);
                 let y = burn_tt::matmul_routed(
                     &scaled.reshape([n, k * ff]),

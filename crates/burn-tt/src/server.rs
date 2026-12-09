@@ -611,6 +611,22 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// Routed products of `a` against several matrices `bs` of one shape as one joined op, a
+    /// result each in `bs`' order (`tt_kernels::session::Session::matmul_routed_many`;
+    /// `docs/plans/inkling-vertical-slice.md`), at `fidelity` or the engine's own.
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_routed_many(
+        &mut self,
+        _a: BufferId,
+        _bs: &[BufferId],
+        _ids: BufferId,
+        _row_k: [usize; 2],
+        _block: usize,
+        _mode: tt_kernels::tensor::Routed,
+        _fidelity: Option<Fidelity>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        Err(unsupported())
+    }
     /// Rows `[first, first + rows)` of `a` as a view: no copy. The caller
     /// keeps `a` alive while the view is.
     fn slice_rows(
@@ -2545,6 +2561,30 @@ impl DramBuffers {
         Ok(self.insert(c))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_routed_many<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        bs: &[BufferId],
+        ids: BufferId,
+        row_k: [usize; 2],
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Fidelity,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let (ta, ti) = (self.get(a)?.clone(), self.get(ids)?.clone());
+        let tbs = bs
+            .iter()
+            .map(|&b| self.get(b).cloned())
+            .collect::<Result<Vec<_>, _>>()?;
+        let refs: Vec<&tt_kernels::tensor::DramTensor> = tbs.iter().collect();
+        let cs = s
+            .matmul_routed_many(&ta, &refs, &ti, row_k, block, mode, fidelity, Elem::F32)
+            .map_err(TtError::from)?;
+        Ok(cs.into_iter().map(|c| self.insert(c)).collect())
+    }
+
     pub fn scan<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -3614,6 +3654,60 @@ fn submit(
     (id, dims)
 }
 
+/// [`submit`] for an op that makes several buffers (`dims` theirs, in order): each named now; if
+/// the op fails, or makes another count or shape, every one of them reports it.
+fn submit_many(
+    kind: &'static str,
+    device: TtDevice,
+    dims: Vec<[usize; 2]>,
+    what: impl FnOnce() -> String + Send + 'static,
+    op: impl FnOnce(&mut dyn Engine, &Ids) -> Result<Vec<(BufferId, [usize; 2])>, TtError>
+        + Send
+        + 'static,
+) -> Vec<(BufferId, [usize; 2])> {
+    let named: Vec<(BufferId, [usize; 2])> = dims.iter().map(|&d| (name(d), d)).collect();
+    let ids: Vec<BufferId> = named.iter().map(|n| n.0).collect();
+    crate::traffic::timed(kind, || {
+        send(
+            device,
+            Box::new(move |engine, map| {
+                let made = op(engine, map).and_then(|got| {
+                    let shapes: Vec<[usize; 2]> = got.iter().map(|g| g.1).collect();
+                    if shapes == dims {
+                        Ok(got)
+                    } else {
+                        for (e, _) in got {
+                            engine.free(e);
+                        }
+                        Err(TtError::Device(format!(
+                            "made {shapes:?} where {dims:?} was expected"
+                        )))
+                    }
+                });
+                match made {
+                    Ok(got) => {
+                        for (&id, (e, _)) in ids.iter().zip(got) {
+                            map.map.insert(id, Ok(e));
+                        }
+                    }
+                    Err(e) => {
+                        let why = Arc::new(TtError::Op {
+                            what: what(),
+                            device,
+                            cause: Arc::new(e),
+                        });
+                        map.failed.get_or_insert_with(|| why.clone());
+                        for &id in &ids {
+                            map.map.insert(id, Err(why.clone()));
+                        }
+                    }
+                }
+            }),
+        )
+    });
+    named
+}
+
 /// `A[m, k] @ B[k, n]` on `device`, panicking on a device error.
 pub(crate) fn matmul(device: TtDevice, a: &[f32], b: &[f32], mkn: [usize; 3]) -> Vec<f32> {
     crate::report::staged(mkn);
@@ -4308,6 +4402,48 @@ pub(crate) fn matmul_routed(
                 engine.matmul_routed(
                     i.get(a)?,
                     i.get(b)?,
+                    i.get(ids)?,
+                    [row, k],
+                    block,
+                    mode,
+                    fidelity,
+                )
+            }
+        },
+    )
+}
+
+/// Routed products of `a` against `bs` as one joined op on the device, without waiting
+/// (`Engine::matmul_routed_many`): a result each, as [`matmul_routed`]'s.
+pub(crate) fn matmul_routed_many(
+    device: TtDevice,
+    a: BufferId,
+    bs: Vec<BufferId>,
+    ids: BufferId,
+    [row, k]: [usize; 2],
+    block: usize,
+    mode: tt_kernels::tensor::Routed,
+) -> Vec<(BufferId, [usize; 2])> {
+    let n = match mode {
+        tt_kernels::tensor::Routed::Columns => k * block * 32,
+        tt_kernels::tensor::Routed::Rows => dims_of(bs[0])[1],
+    };
+    let count = bs.len();
+    submit_many(
+        "matmul_routed",
+        device,
+        vec![[dims_of(a)[0], n]; count],
+        move || format!("{count} routed matmuls ({mode:?}) as one op"),
+        {
+            let fidelity = crate::matmul_mode::fidelity_override();
+            move |engine, i| {
+                let bs = bs
+                    .iter()
+                    .map(|&b| i.get(b))
+                    .collect::<Result<Vec<_>, _>>()?;
+                engine.matmul_routed_many(
+                    i.get(a)?,
+                    &bs,
                     i.get(ids)?,
                     [row, k],
                     block,
@@ -5261,6 +5397,20 @@ where
         let f = fidelity.unwrap_or(self.fidelity);
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.matmul_routed(&mut *self.session, a, b, ids, row_k, block, mode, f)
+    }
+    fn matmul_routed_many(
+        &mut self,
+        a: BufferId,
+        bs: &[BufferId],
+        ids: BufferId,
+        row_k: [usize; 2],
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.matmul_routed_many(&mut *self.session, a, bs, ids, row_k, block, mode, f)
     }
     fn scan(
         &mut self,
@@ -6515,6 +6665,29 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
             self.fabric.chips[0].session(),
             a,
             b,
+            ids,
+            row_k,
+            block,
+            mode,
+            f,
+        )
+    }
+    fn matmul_routed_many(
+        &mut self,
+        a: BufferId,
+        bs: &[BufferId],
+        ids: BufferId,
+        row_k: [usize; 2],
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = &mut self.buffers;
+        bufs.matmul_routed_many(
+            self.fabric.chips[0].session(),
+            a,
+            bs,
             ids,
             row_k,
             block,

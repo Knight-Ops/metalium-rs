@@ -1712,6 +1712,111 @@ where
         }
     }
 
+    /// [`TpEngine::routed_by_expert`] of several matrices dealt alike (a layer's `gate` and
+    /// `up`) as one joined op on each card (`Session::matmul_routed_many`): the card-local ids
+    /// once, each product's result each card's own, as each alone would make it.
+    #[allow(clippy::too_many_arguments)]
+    fn routed_by_expert_many(
+        &mut self,
+        a: BufferId,
+        xs: &[Experts],
+        ids: BufferId,
+        row_k: [usize; 2],
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Fidelity,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        use tt_kernels::tensor::Routed;
+        let dim = match mode {
+            Routed::Columns => 1,
+            Routed::Rows => 0,
+        };
+        let held = xs.first().map_or(0, |x| x.held);
+        for x in xs {
+            let extent = if x.dim == 1 { x.cols } else { x.rows };
+            if x.dim != dim || x.held != held || extent != 2 * (x.held + 1) * block * 32 {
+                return Err(TtError::unsupported(format!(
+                    "tensor parallelism: routed products ({mode:?}, blocks of {block} tiles) as one \
+                     op over experts dealt by expert along dimension {} ({} a card and a zero \
+                     block, {extent} in all)",
+                    x.dim, x.held
+                )));
+            }
+        }
+        let local = self.local_ids(ids, held)?;
+        let a_ids = match self.placed.get(&a) {
+            Some(Placed::Local(l)) => l.ids,
+            _ => self.rep_ids_mapped(a, "a routed product's A")?,
+        };
+        let mut r: [Vec<(BufferId, [usize; 2])>; 2] = [Vec::new(), Vec::new()];
+        for c in 0..2 {
+            let s = self.mesh.card(c);
+            let bs: Vec<BufferId> = xs.iter().map(|x| x.ids[c]).collect();
+            match self.bufs[c]
+                .matmul_routed_many(s, a_ids[c], &bs, local[c], row_k, block, mode, fidelity)
+            {
+                Ok(p) => r[c] = p,
+                Err(e) => {
+                    if c == 1 {
+                        for &(i, _) in &r[0] {
+                            self.bufs[0].free(self.mesh.card(0), i);
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let shapes = |v: &[(BufferId, [usize; 2])]| v.iter().map(|p| p.1).collect::<Vec<_>>();
+        if shapes(&r[0]) != shapes(&r[1]) || r[0].len() != xs.len() {
+            for (c, made) in r.iter().enumerate() {
+                for &(i, _) in made {
+                    self.bufs[c].free(self.mesh.card(c), i);
+                }
+            }
+            return Err(TtError::Device(format!(
+                "tensor parallelism: the cards' joined routed products made {:?} and {:?}",
+                shapes(&r[0]),
+                shapes(&r[1])
+            )));
+        }
+        let [r0, r1] = r;
+        let mut out = Vec::with_capacity(xs.len());
+        for ((i0, dims), (i1, _)) in r0.into_iter().zip(r1) {
+            let made = match mode {
+                Routed::Columns => {
+                    let made = intern(format!(
+                        "routed product of {} experts, [{}, {}]",
+                        row_k[1], dims[0], dims[1]
+                    ));
+                    let id = self.name(Placed::Local(Local {
+                        ids: [i0, i1],
+                        made,
+                    }));
+                    Ok((id, dims))
+                }
+                Routed::Rows => {
+                    let made = intern(format!(
+                        "routed product {}x{}x{}'s dense partials by expert",
+                        dims[0],
+                        row_k[1] * block * 32,
+                        dims[1]
+                    ));
+                    self.partials_as_halves([i0, i1], dims, made)
+                }
+            };
+            match made {
+                Ok(m) => out.push(m),
+                Err(e) => {
+                    for (i, _) in out {
+                        self.free(i);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Each card's `[m, n]` F32 partial (`p`, freed here) held as the halves of their sum, card
     /// 0's first ([`Placed::Halves`]), as [`TpEngine::row_product`]'s dense form holds a
     /// row-parallel product's: each card's own in its block of a row-form tensor, sent dense,
@@ -3738,6 +3843,42 @@ where
         self.rep_op("matmul_routed", |bf, s, m| {
             bf.matmul_routed(s, m.id(a)?, m.id(b)?, m.id(ids)?, row_k, block, mode, f)
         })
+    }
+    fn matmul_routed_many(
+        &mut self,
+        a: BufferId,
+        bs: &[BufferId],
+        ids: BufferId,
+        row_k: [usize; 2],
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let experts: Vec<Experts> = bs
+            .iter()
+            .filter_map(|b| match self.placed.get(b) {
+                Some(Placed::Experts(x)) => Some(x.clone()),
+                _ => None,
+            })
+            .collect();
+        if experts.len() == bs.len() {
+            return self.routed_by_expert_many(a, &experts, ids, row_k, block, mode, f);
+        }
+        // Weights not dealt by expert: each product its own op, as one alone.
+        let mut out = Vec::with_capacity(bs.len());
+        for &b in bs {
+            match self.matmul_routed(a, b, ids, row_k, block, mode, Some(f)) {
+                Ok(r) => out.push(r),
+                Err(e) => {
+                    for (i, _) in out {
+                        self.free(i);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn eltwise(

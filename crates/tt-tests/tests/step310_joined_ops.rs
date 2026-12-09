@@ -14,6 +14,10 @@
 //!   (chosen on the card) bit for bit as the unjoined layer runs fresh on them, one row (decode)
 //!   and eight (a prompt chunk); its trace has fewer ops and runs between kept barriers than the
 //!   unjoined layer's (`MEASURE` lines: the entries a visit before and after).
+//! - **The model's layer (L3, `TT_MOE_JOINED`):** `tt_models::moe::routed_experts` with `gate` and
+//!   `up` joined (`burn_tt::matmul_routed_pair`) is the unjoined layer bit for bit, eagerly and
+//!   in a residency-planned capture, one token and five, on one card and on two with the experts
+//!   dealt by expert, and on `burn_tt::Tt`'s fusion stream; fewer runs between kept barriers.
 //!
 //! Negative controls (`tensor::probe_joined_parts_aliased`: every part after the first writes the
 //! first one's result from other units, so the parts depend on each other with no barrier):
@@ -561,6 +565,325 @@ fn a_joined_op_whose_parts_depend_is_refused_or_caught() {
         }
         for t in [gate, up, x, di] {
             s.free(t).unwrap();
+        }
+    });
+}
+
+/// What the model's MoE layer made, and the trace it was captured in: its bits eagerly and in the
+/// capture's first run, the routed product calls it made eagerly, and the trace's ops (runs
+/// between kept barriers) and its units' stream entries.
+#[cfg(not(feature = "silicon"))]
+struct Visit {
+    eager: Vec<u32>,
+    traced: Vec<u32>,
+    routed_calls: u64,
+    ops: usize,
+    entries: usize,
+    /// Captures the step took: 2 where it was planned for residency (the plan pass and the
+    /// planned capture), 3 where the planned one was refused and captured plainly again.
+    captures: u64,
+}
+
+/// The model's MoE layer (`tt_models::inkling::moe_experts`: the routed form, the halves' layout)
+/// on `t` tokens, with `gate` and `up` joined or not (`tt_models::moe::probe_moe_joined`): run
+/// eagerly, and captured as a decoder's step is (`burn_tt::SharedStateTraces`, planned for L1
+/// residency where the device plans).
+#[cfg(not(feature = "silicon"))]
+fn moe_visit(
+    d: &burn_tt::TtDevice,
+    model: &tt_models::inkling::Inkling<burn_tt::TtBackend>,
+    cfg: &tt_models::inkling::InklingConfig,
+    t: usize,
+    joined: bool,
+) -> Visit {
+    use burn::tensor::{Int, Tensor, TensorData, TensorPrimitive};
+    use tt_models::inkling::{moe_experts, Routing};
+    type B = burn_tt::TtBackend;
+    tt_models::moe::probe_moe_joined(Some(joined));
+    let x_host = tt_tests::tp::fractions(23, t * cfg.hidden);
+    let w_host = tt_tests::tp::fractions(24, t * 2);
+    let flat: Vec<i32> = CHOSEN[..t].iter().flatten().copied().collect();
+    let float = |x: Tensor<B, 2>| match x.into_primitive() {
+        TensorPrimitive::Float(p) => p,
+        _ => unreachable!("a float tensor"),
+    };
+    let layer = |x: Tensor<B, 2>| {
+        let routing = Routing {
+            ids: Tensor::<B, 2, Int>::from_data(TensorData::new(flat.clone(), [t, 2]), d),
+            weights: Tensor::<B, 2>::from_data(TensorData::new(w_host.clone(), [t, 2]), d),
+            experts: cfg.experts,
+        };
+        moe_experts(cfg, model.moe(0), None, x, &routing)
+    };
+    let x = Tensor::<B, 2>::from_data(TensorData::new(x_host.clone(), [t, cfg.hidden]), d);
+    let (eager, report) =
+        burn_tt::with_report(|| bits(&layer(x.clone()).into_data().to_vec::<f32>().unwrap()));
+    let routed_calls = report.op("matmul_routed").map_or(0, |s| s.calls);
+    let state = float(Tensor::<B, 2>::zeros([1, 32], d));
+    let mut set = burn_tt::SharedStateTraces::<usize>::new(vec![state.clone()]).unwrap();
+    // The two forms' graphs differ: each its own residency plan.
+    set.set_plan_scope(u64::from(joined));
+    let input = float(x.clone());
+    let before = burn_tt::probe_captures(*d).unwrap();
+    let out = set
+        .capture(t, &[&input], || {
+            let y = layer(Tensor::<B, 2>::from_primitive(TensorPrimitive::Float(
+                input.clone(),
+            )));
+            let kept = Tensor::<B, 2>::from_primitive(TensorPrimitive::Float(state.clone()))
+                .add_scalar(0.0);
+            (vec![float(y)], vec![float(kept)])
+        })
+        .unwrap();
+    let captures = burn_tt::probe_captures(*d).unwrap() - before;
+    let traced = bits(out[0].as_f32().unwrap());
+    let ops = set.get(t).unwrap().ops().unwrap();
+    let entries = ops.iter().flat_map(|o| &o.entries).map(|r| r.len()).sum();
+    tt_models::moe::probe_moe_joined(None);
+    Visit {
+        eager,
+        traced,
+        routed_calls,
+        ops: ops.len(),
+        entries,
+        captures,
+    }
+}
+
+/// Experts 0..4 are card 0's, 4..8 card 1's; tokens 0 and 4 alike.
+#[cfg(not(feature = "silicon"))]
+const CHOSEN: [[i32; 2]; 5] = [[0, 3], [5, 6], [1, 6], [2, 4], [0, 3]];
+
+/// The slice's L3 proof on the model's own MoE layer (`tt_models::moe::routed_experts` behind
+/// `TT_MOE_JOINED`): `gate` and `up` as one joined op are bit for bit the two products, eagerly
+/// and traced (planned for residency), one token (decode) and five (a prompt chunk), on one card
+/// (the halves' layout: two halves' `gate` and `up`, 4 routed calls a visit against 6) and on two
+/// cards with the experts dealt by expert (each card's half of both as one op, 2 calls against 3),
+/// against the one card's unjoined layer. Its traces take fewer runs between kept barriers (the
+/// profile's entries a replay pays for); their units' stream entries are printed (`MEASURE`): the
+/// joined op may add a routed rows' break (an empty list) where a unit's next job is another row's.
+#[cfg(not(feature = "silicon"))]
+#[test]
+fn the_models_moe_layer_with_gate_and_up_joined_is_the_unjoined_layer_bit_for_bit() {
+    use burn_flex::{Flex, FlexDevice};
+    use tt_models::inkling::{Inkling, InklingConfig, TOY};
+    type B = burn_tt::TtBackend;
+    let cfg = InklingConfig {
+        experts: 8,
+        top_k: 2,
+        expert_ff: 64,
+        expert_halves: true,
+        ..TOY
+    }
+    .prelude(1);
+    // Host work while other tests fork: under `outside_fork`, so no fork lands inside it.
+    let host = tt_ttsim::outside_fork(|| Inkling::<Flex>::new(&cfg, &FlexDevice));
+    let file = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("step310_moe_{}.bin", std::process::id()));
+    let config = tt_tests::burn_device::Config {
+        tiles: Some(TileChoice::Count(12)),
+        budget: 1 << 40,
+        ..Default::default()
+    };
+    let compare = |what: &str, t: usize, joined: &Visit, unjoined: &Visit, calls: [u64; 2]| {
+        assert_eq!(joined.eager, unjoined.eager, "{what}, {t} tokens: eager");
+        assert_eq!(
+            joined.traced, unjoined.eager,
+            "{what}, {t} tokens: joined, traced"
+        );
+        assert_eq!(
+            unjoined.traced, unjoined.eager,
+            "{what}, {t} tokens: unjoined, traced"
+        );
+        assert!(unjoined.eager.iter().any(|&w| w != 0), "{what}: a result");
+        assert_eq!(
+            [joined.captures, unjoined.captures],
+            [2, 2],
+            "{what}, {t} tokens: each capture planned for residency, and its plan applied"
+        );
+        assert_eq!(
+            [joined.routed_calls, unjoined.routed_calls],
+            calls,
+            "{what}, {t} tokens: routed calls"
+        );
+        assert!(
+            joined.ops < unjoined.ops,
+            "{what}, {t} tokens: joined {} runs ({} stream entries), unjoined {} runs ({})",
+            joined.ops,
+            joined.entries,
+            unjoined.ops,
+            unjoined.entries
+        );
+        println!(
+            "MEASURE joined ops: {what}, the model's MoE layer of {t} tokens traced: joined {} runs \
+             between kept barriers ({} stream entries); unjoined {} runs ({} stream entries)",
+            joined.ops, joined.entries, unjoined.ops, unjoined.entries
+        );
+    };
+    tt_tests::burn_device::with_device(config, |d| {
+        burn_tt::set_residency(d, tt_kernels::session::RESIDENCY_REGION).unwrap();
+        let model = host.copied_to::<B>(&d);
+        let mut oracle = Vec::new();
+        for t in [1usize, 5] {
+            let unjoined = moe_visit(&d, &model, &cfg, t, false);
+            let joined = moe_visit(&d, &model, &cfg, t, true);
+            compare("one card", t, &joined, &unjoined, [4, 6]);
+            oracle.extend(unjoined.eager);
+        }
+        let words: Vec<u8> = oracle.iter().flat_map(|w| w.to_le_bytes()).collect();
+        std::fs::write(&file, words).unwrap();
+    });
+    let oracle: Vec<u32> = std::fs::read(&file)
+        .unwrap()
+        .chunks(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let _ = std::fs::remove_file(&file);
+    if let Err(e) = fork_scope(|| {
+        let d = burn_tt::TtDevice::new(0);
+        let _guard = attach_tp();
+        burn_tt::set_residency(d, tt_kernels::session::RESIDENCY_REGION).unwrap();
+        let model = host.copied_to::<B>(&d).place_experts().expect("dealt");
+        let mut at = 0;
+        for t in [1usize, 5] {
+            let unjoined = moe_visit(&d, &model, &cfg, t, false);
+            let joined = moe_visit(&d, &model, &cfg, t, true);
+            let n = unjoined.eager.len();
+            assert_eq!(
+                unjoined.eager,
+                oracle[at..at + n],
+                "two cards, {t} tokens: one card's"
+            );
+            at += n;
+            compare("two cards", t, &joined, &unjoined, [2, 3]);
+        }
+    }) {
+        panic!("{e}");
+    }
+}
+
+/// `bh_x2`'s two links, card 0 at `a` (`step291`).
+#[cfg(not(feature = "silicon"))]
+const LINKS: [(u8, u8); 2] = [(2, 12), (15, 5)];
+
+/// The tensor-parallel engine over ttsim's two chips, attached as Burn device 0 (`step302`'s).
+#[cfg(not(feature = "silicon"))]
+fn attach_tp() -> burn_tt::AttachGuard {
+    use tt_ttsim::{LibTtsim, Simulator};
+    burn_tt::attach(burn_tt::TtDevice::new(0), |serve| {
+        let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path())
+            .map_err(|e| burn_tt::TtError::Device(e.to_string()))?;
+        let sessions: Vec<Session<LibTtsim<'_>>> = sim
+            .transports()
+            .into_iter()
+            .map(|t| {
+                let mut s = Session::open(
+                    tt_device::Device::open(t).unwrap(),
+                    tt_firmware_images::ROLES,
+                    TileChoice::Count(12),
+                    |_, _| Ok(None),
+                )
+                .unwrap();
+                s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+                    .unwrap();
+                s
+            })
+            .collect();
+        let t = |x| tt_isa::eth::Ethernet::FULL.tile(x).unwrap();
+        let links = LINKS.map(|(a, b)| tt_kernels::link::Link { a: t(a), b: t(b) });
+        let mesh = tt_kernels::mesh::Mesh::new(
+            sessions.try_into().ok().unwrap(),
+            links,
+            tt_firmware_images::ETH_E1,
+        )
+        .map_err(|e| burn_tt::TtError::Device(e.to_string()))?;
+        let mut engine = burn_tt::tp::TpEngine::new(
+            mesh,
+            tt_kernels::matmul::SrcRoute::Tf32FromFp32,
+            Fidelity::HiFi4,
+            1 << 40,
+            1024,
+        )?;
+        serve.serve(&mut engine);
+        Ok(())
+    })
+    .unwrap()
+}
+
+/// On `burn_tt::Tt` (burn-fusion over `TtBackend`, what the model's benches run) the joined pair is
+/// a custom op of two outputs in the fusion stream: the model's MoE layer with `gate` and `up`
+/// joined there is the unjoined layer on `Tt` and on `TtBackend` bit for bit, one token and five.
+#[cfg(not(feature = "silicon"))]
+#[test]
+fn in_the_fusion_stream_the_joined_layer_is_the_unjoined_layer_bit_for_bit() {
+    use burn::tensor::{backend::Backend, Int, Tensor, TensorData};
+    use burn_flex::{Flex, FlexDevice};
+    use tt_models::inkling::{moe_experts, Inkling, InklingConfig, Routing, TOY};
+    fn layer<B: Backend>(
+        model: &Inkling<B>,
+        cfg: &InklingConfig,
+        d: &B::Device,
+        t: usize,
+        joined: bool,
+    ) -> Vec<u32> {
+        tt_models::moe::probe_moe_joined(Some(joined));
+        let x = Tensor::<B, 2>::from_data(
+            TensorData::new(tt_tests::tp::fractions(23, t * cfg.hidden), [t, cfg.hidden]),
+            d,
+        );
+        let flat: Vec<i32> = CHOSEN[..t].iter().flatten().copied().collect();
+        let routing = Routing {
+            ids: Tensor::<B, 2, Int>::from_data(TensorData::new(flat, [t, 2]), d),
+            weights: Tensor::<B, 2>::from_data(
+                TensorData::new(tt_tests::tp::fractions(24, t * 2), [t, 2]),
+                d,
+            ),
+            experts: cfg.experts,
+        };
+        let y = moe_experts(cfg, model.moe(0), None, x, &routing);
+        let out = bits(&y.into_data().to_vec::<f32>().unwrap());
+        tt_models::moe::probe_moe_joined(None);
+        out
+    }
+    let cfg = InklingConfig {
+        experts: 8,
+        top_k: 2,
+        expert_ff: 64,
+        expert_halves: true,
+        ..TOY
+    }
+    .prelude(1);
+    let host = tt_ttsim::outside_fork(|| Inkling::<Flex>::new(&cfg, &FlexDevice));
+    let config = tt_tests::burn_device::Config {
+        tiles: Some(TileChoice::Count(12)),
+        budget: 1 << 40,
+        ..Default::default()
+    };
+    tt_tests::burn_device::with_device(config, |d| {
+        let plain = host.copied_to::<burn_tt::TtBackend>(&d);
+        let fused = host.copied_to::<burn_tt::Tt>(&d);
+        for t in [1usize, 5] {
+            let want = layer(&plain, &cfg, &d, t, false);
+            assert!(want.iter().any(|&w| w != 0), "{t} tokens: a result");
+            // Every thread's report (the fusion stream runs its custom ops where it executes);
+            // this forked child runs nothing else.
+            burn_tt::report_reset();
+            let got = layer(&fused, &cfg, &d, t, true);
+            let report = burn_tt::report();
+            assert_eq!(
+                got, want,
+                "{t} tokens: joined on Tt against TtBackend's unjoined"
+            );
+            assert_eq!(
+                report.op("matmul_routed").map_or(0, |s| s.calls),
+                4,
+                "{t} tokens: the halves' two joined pairs and two downs, on the card"
+            );
+            assert_eq!(
+                layer(&fused, &cfg, &d, t, false),
+                want,
+                "{t} tokens: unjoined on Tt"
+            );
         }
     });
 }

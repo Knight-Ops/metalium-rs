@@ -4931,6 +4931,133 @@ pub fn matmul_routed<B: burn_backend::Backend>(
     ))
 }
 
+/// [`matmul_routed`] of one `a` against two matrices of one shape (a mixture-of-experts layer's
+/// `gate` and `up`) as **one joined op** (`Session::matmul_routed_many`;
+/// `docs/plans/inkling-vertical-slice.md`): `a` packed once, each product's jobs its own, so each
+/// result is bit for bit [`matmul_routed`]'s alone; the two share one launch and one barrier. On
+/// two cards with the experts dealt by expert, each card runs its half of both as one op, its ids
+/// remapped once. `None` where [`matmul_routed`] would be, or the matrices differ in shape.
+pub fn matmul_routed_pair<B: burn_backend::Backend>(
+    a: &burn_tensor::Tensor<B, 2>,
+    b0: &burn_tensor::Tensor<B, 2>,
+    b1: &burn_tensor::Tensor<B, 2>,
+    ids: &burn_tensor::Tensor<B, 2, burn_tensor::Int>,
+    [row, k]: [usize; 2],
+    block: usize,
+    mode: tt_kernels::tensor::Routed,
+) -> Option<[burn_tensor::Tensor<B, 2>; 2]> {
+    use burn_tensor::{Int, Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    let ([ar, ac], [br, bc], [ir, ic]) = (a.dims(), b0.dims(), ids.dims());
+    let fits = b1.dims() == [br, bc]
+        && b0.dtype() == b1.dtype()
+        && (1..=tt_kernels::tensor::ROUTED_ROWS_MAX).contains(&ar)
+        && row + ar <= ir
+        && (1..=ic.min(32)).contains(&k)
+        && block > 0
+        && match mode {
+            tt_kernels::tensor::Routed::Columns => br == ac && bc % (32 * block) == 0,
+            tt_kernels::tensor::Routed::Rows => ac == k * block * 32 && br % (32 * block) == 0,
+        };
+    // In `Tt`'s fusion stream: one custom op of two outputs, run on `TtBackend` where the stream
+    // reaches it.
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() && a.dtype() == DType::F32 && fits {
+        let n = match mode {
+            tt_kernels::tensor::Routed::Columns => k * block * 32,
+            tt_kernels::tensor::Routed::Rows => bc,
+        };
+        let a: Tensor<crate::Tt, 2> = cast(a.clone())?;
+        let b0: Tensor<crate::Tt, 2> = cast(b0.clone())?;
+        let b1: Tensor<crate::Tt, 2> = cast(b1.clone())?;
+        let ids: Tensor<crate::Tt, 2, Int> = cast(ids.clone())?;
+        let (TensorPrimitive::Float(fa), TensorPrimitive::Float(f0), TensorPrimitive::Float(f1)) =
+            (a.into_primitive(), b0.into_primitive(), b1.into_primitive())
+        else {
+            return None;
+        };
+        let shape = (burn_backend::Shape::new([ar, n]), DType::F32);
+        let outs = crate::fusion::custom::register(
+            "burn-tt:matmul_routed_pair",
+            vec![fa, f0, f1, ids.into_primitive()],
+            &[shape.clone(), shape],
+            std::sync::Arc::new(move |desc, h| {
+                let ([a, b0, b1, ids], [o0, o1]) = desc.as_fixed::<4, 2>();
+                let f =
+                    |t| Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(t));
+                let (a, b0, b1) = (
+                    f(h.get_float_tensor::<crate::TtBackend>(a)),
+                    f(h.get_float_tensor::<crate::TtBackend>(b0)),
+                    f(h.get_float_tensor::<crate::TtBackend>(b1)),
+                );
+                let ids = Tensor::<crate::TtBackend, 2, Int>::from_primitive(
+                    h.get_int_tensor::<crate::TtBackend>(ids),
+                );
+                let [y0, y1] = matmul_routed_pair(&a, &b0, &b1, &ids, [row, k], block, mode)
+                    .expect("a joined routed product the stream took");
+                for (y, o) in [(y0, o0), (y1, o1)] {
+                    let TensorPrimitive::Float(y) = y.into_primitive() else {
+                        unreachable!("a float product")
+                    };
+                    h.register_float_tensor::<crate::TtBackend>(&o.id, y);
+                }
+            }),
+        );
+        let mut outs = outs.into_iter();
+        let (o0, o1) = (outs.next()?, outs.next()?);
+        let g = |o| Tensor::<crate::Tt, 2>::from_primitive(TensorPrimitive::Float(o));
+        return cast([g(o0), g(o1)]);
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() || a.dtype() != DType::F32 {
+        return None;
+    }
+    if !fits {
+        return None;
+    }
+    let a: Tensor<crate::TtBackend, 2> = cast(a.clone())?;
+    let b0: Tensor<crate::TtBackend, 2> = cast(b0.clone())?;
+    let b1: Tensor<crate::TtBackend, 2> = cast(b1.clone())?;
+    let ids: Tensor<crate::TtBackend, 2, Int> = cast(ids.clone())?;
+    let (TensorPrimitive::Float(ta), TensorPrimitive::Float(t0), TensorPrimitive::Float(t1)) =
+        (a.into_primitive(), b0.into_primitive(), b1.into_primitive())
+    else {
+        return None;
+    };
+    let ti = ids.into_primitive();
+    if !crate::server::supports_dram(ta.device) {
+        return None;
+    }
+    let device = ta.device;
+    let _op = crate::report::enter("matmul_routed", true);
+    let (da, d0, d1, di) = (plain_dram(&ta), t0.to_dram(), t1.to_dram(), plain_dram(&ti));
+    if d0.transposed || d1.transposed {
+        return None;
+    }
+    let made = crate::server::matmul_routed_many(
+        device,
+        da.buffer.id,
+        vec![d0.buffer.id, d1.buffer.id],
+        di.buffer.id,
+        [row, k],
+        block,
+        mode,
+    );
+    crate::report::made(true);
+    let mut outs = made.into_iter().map(|(id, dims)| {
+        Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(device_result(
+            device, id, dims,
+        )))
+    });
+    let (y0, y1) = (outs.next()?, outs.next()?);
+    cast([y0, y1])
+}
+
 /// Attention with an additive bias and sink logits, a decode step's rows, as one op on the card
 /// (`module::attention_sinks_rows`, `tt_kernels::attention::Softmax::BiasSink`), bit for bit the
 /// composition a model writes in Burn:
