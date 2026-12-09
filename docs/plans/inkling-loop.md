@@ -542,7 +542,7 @@ at the bench's 64 positions.
   fuser, open past the split, either took the clip's square into its own graph or, closing one op later with no
   fuser ready, made burn-fusion run the explored ops (the square included) as themselves -- the L2 clip fuser,
   which begins at the square, never saw it. failed-approaches G2.2's pattern.
-- [x] **Fixed, ttsim only (2026-12-09; silicon re-ABBA pending).** A split is taken only (1) when the dag's graph
+- [x] **Fixed, ttsim only (2026-12-09).** A split is taken only (1) when the dag's graph
   before it is already a ready (paying) optimization, so the block still ends on the same ready graph if nothing
   follows, and (2) when the next operations read the split as column blocks (the operand's `[.., k, 1]` reshape, then
   a link reading it; drops allowed); until then the graph is not recorded as the fuser's best, so a split with no
@@ -555,6 +555,14 @@ at the bench's 64 positions.
   itself) is not taken; widening `DagFuser::paying` to a lone pattern link would change how the dag competes with the
   SiLU chain fuser (the same risk), so it is a follow-up. Not yet: the re-ABBA on one card BFP4 (expected ~-2.6 ms)
   and two cards BFP8 (`TT_TOPOLOGY=tp:0,1 TT_INKLING_EXPERTS=bfp8`), `TT_COLUMN_BLOCKS=0` against default.
+- [x] **Kept (2026-12-09)**, the knob deleted (`tensor::set_column_blocks` stays for step308's comparisons).
+  Performance contract, ABBA:
+  - one card, BFP4: 77.186 / 79.746 / 79.704 / 77.192 ms (`1796788735`-`1796789261`): **-2.54 ms (-3.18%)**;
+  - two cards, BFP8: 82.355 / 85.333 / 85.333 / 82.396 ms (`1796799166`-`1796800045`): **-2.96 ms (-3.46%)**;
+  - SmolLM2-1.7B, card 0: 7.664 / 8.067 / 8.546 against 7.633 / 8.046 / 8.536 ms at 32 / 128 / 256 prompts (+0.41%,
+    +0.26%, +0.12%; `1796800331`-`1796802105`), inside 0.5% and within its own runs' spread;
+  - Qwen3.5-4B, card 0: 32.83 against 32.79 ms (+0.11%), 1,082 entries either way (`1796802652`-`1796803288`).
+  Each measured on its own branch (C3 base, before C6 and the slice).
 
 - [x] **First silicon verdict (2026-12-09): a regression, diagnosed.** Built on ttsim by a parallel agent (branch
   `worktree-agent-a6166c91f707d6a32`: column-block operands, a spread operand read by the chain, a routed product reading

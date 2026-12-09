@@ -27,7 +27,7 @@
 //! - **A column**: an addition, subtraction or product may read an operand that is a column of
 //!   the graph's tensors (`[.., 1]`), as a separate op broadcasts it.
 //!
-//! - **Column blocks** (`docs/plans/inkling-loop.md` C4; `TT_COLUMN_BLOCKS=0` off): a reshape that
+//! - **Column blocks** (`docs/plans/inkling-loop.md` C4, kept 2026-12-09): a reshape that
 //!   splits the graph's last dimension in two (`[.., k w]` to `[.., k, w]`) or joins it back is
 //!   an alias, the graph's tensors staying stored as they are; an addition, subtraction or product
 //!   of such a split tensor may then read `s.reshape([.., k, 1])`, `s` an operand `[.., k]` from

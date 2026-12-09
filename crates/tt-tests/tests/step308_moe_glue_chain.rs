@@ -17,7 +17,7 @@
 //!   eagerly and traced, at 1 token and 5 (several rows through each routed product), with the
 //!   experts' blocks 2 tiles wide (`down`'s `A` 4 tiles) and 16 (32 tiles: a packed twin, which
 //!   `down` reads instead of packing). The capture runs the glue as one op: no repack, no
-//!   separate product or reshape, the spread riding in `up`'s entry; with `TT_COLUMN_BLOCKS` off
+//!   separate product or reshape, the spread riding in `up`'s entry; with column blocks off (`set_column_blocks(false)`)
 //!   it is the old ops again, and the same bits. The entries are printed (MEASURE).
 //! - **Two cards.** The layer with its experts dealt by expert over ttsim's two chips
 //!   (`burn_tt::tp`, the halves' layout) on `Tt`, eagerly and traced, is one card's `TtBackend`
@@ -29,7 +29,7 @@
 //!   position L2 clips after their learned scale (`tt_l2_clip`), a Llama/Qwen attention's heads
 //!   (`[.., heads hd]` to `[.., heads, hd]`) with a per-head norm and RoPE, a softcap (a graph
 //!   the element-wise fuser is ready with) then split and clipped -- trace the same
-//!   entries (each op's label and lists) and bits with `TT_COLUMN_BLOCKS` on as off, at 1 token
+//!   entries (each op's label and lists) and bits with column blocks on as off, at 1 token
 //!   and 5. (On silicon the first version's alias took the L2 clip's square into the dag fuser,
 //!   +1.2 ms a step: failed-approaches G2.2's pattern.)
 
@@ -438,7 +438,7 @@ fn split_graphs(t: usize, d: &burn_tt::TtDevice) -> (Vec<Vec<u32>>, Vec<(String,
 fn other_graphs_fuse_as_without_column_blocks() {
     let _ = saved("");
     for t in [1usize, 5] {
-        // `TT_COLUMN_BLOCKS` off, in a process of its own.
+        // Column blocks off, in a process of its own.
         tt_tests::burn_device::with_device(device_config(), |d| {
             tt_kernels::tensor::set_column_blocks(false);
             let (outs, entries) = split_graphs(t, &d);
@@ -461,10 +461,10 @@ fn other_graphs_fuse_as_without_column_blocks() {
                 words(&entries_words(&entries))
                     .split('\0')
                     .collect::<Vec<_>>(),
-                "{t} tokens: the entries (label, lists) with TT_COLUMN_BLOCKS off (left) and on"
+                "{t} tokens: the entries (label, lists) with column blocks off (left) and on"
             );
             println!(
-                "MEASURE split graphs: {t} tokens: {} entries, the same with TT_COLUMN_BLOCKS on \
+                "MEASURE split graphs: {t} tokens: {} entries, the same with column blocks on \
                  and off",
                 entries.len()
             );
@@ -487,7 +487,7 @@ fn the_moe_glue_is_one_op_bit_for_bit() {
     for ff in [64usize, 512] {
         let cfg = config(ff, false);
         let host = tt_ttsim::outside_fork(|| Inkling::<Flex>::new(&cfg, &FlexDevice));
-        // The old path (`TT_COLUMN_BLOCKS` off), in a process of its own: its traced entries.
+        // The old path (column blocks off), in a process of its own: its traced entries.
         tt_tests::burn_device::with_device(device_config(), |d| {
             tt_kernels::tensor::set_column_blocks(false);
             let fused = host.copied_to::<burn_tt::Tt>(&d);
@@ -548,7 +548,7 @@ fn the_moe_glue_is_one_op_bit_for_bit() {
                 assert!((entries.len() as u32) < old_entries, "{what}");
                 println!(
                     "MEASURE moe glue: {what}: {} entries traced ({old_entries} with \
-                     TT_COLUMN_BLOCKS=0), {packs} packed rows ({old_packs}); bit for bit TtBackend",
+                     column blocks off), {packs} packed rows ({old_packs}); bit for bit TtBackend",
                     entries.len()
                 );
                 for (l, w) in &entries {
@@ -582,7 +582,7 @@ fn on_two_cards_the_moe_glue_is_one_op_bit_for_bit() {
         );
     });
     let oracle = load("one_card");
-    // The old path on two cards (`TT_COLUMN_BLOCKS` off): its entries.
+    // The old path on two cards (column blocks off): its entries.
     if let Err(e) = fork_scope(|| {
         tt_kernels::tensor::set_column_blocks(false);
         let d = burn_tt::TtDevice::new(0);
@@ -626,7 +626,7 @@ fn on_two_cards_the_moe_glue_is_one_op_bit_for_bit() {
             assert!((entries.len() as u32) < old[n][0], "two cards, {t} tokens");
             println!(
                 "MEASURE moe glue: two cards, {t} tokens: {} entries traced ({} with \
-                 TT_COLUMN_BLOCKS=0), bit for bit one card's",
+                 column blocks off), bit for bit one card's",
                 entries.len(),
                 old[n][0]
             );

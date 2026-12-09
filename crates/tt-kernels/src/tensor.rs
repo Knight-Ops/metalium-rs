@@ -9071,30 +9071,20 @@ const REPACK_SLOTS: usize = 32;
 /// Whether element-wise ops take column-block operands (`docs/plans/inkling-loop.md` C4): an
 /// element-wise graph reads `x.reshape([.., k, w]) (op) s.reshape([.., k, 1])` as one op over `x`
 /// as it lies, `s` spread ([`spread_cols`]), and a one-row routed product reads its `A`'s packed
-/// twin where it has one. On; `TT_COLUMN_BLOCKS=0` off (the old path: the reshapes copy, the
-/// product packs its `A`), for the A/B on the card. A temporary knob: deleted with the verdict.
+/// twin where it has one. On, kept on 2026-12-09 (-3.18% one card, -3.46% two); off only through
+/// [`set_column_blocks`], for gates comparing against the old path (the reshapes copy, the product
+/// packs its `A`).
 pub fn column_blocks() -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    match COLUMN_BLOCKS.load(Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            let on = std::env::var("TT_COLUMN_BLOCKS").map_or(true, |v| v != "0");
-            COLUMN_BLOCKS.store(if on { 2 } else { 1 }, Relaxed);
-            on
-        }
-    }
+    COLUMN_BLOCKS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// [`column_blocks`] set for this process, whatever `TT_COLUMN_BLOCKS` says: gates comparing the
-/// two paths. Dev-facing.
+/// [`column_blocks`] set for this process: gates comparing the two paths. Dev-facing.
 #[doc(hidden)]
 pub fn set_column_blocks(on: bool) {
-    COLUMN_BLOCKS.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    COLUMN_BLOCKS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// 0: not read yet; 1: off; 2: on.
-static COLUMN_BLOCKS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static COLUMN_BLOCKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 static PROBE_SPREAD_ROTATED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);

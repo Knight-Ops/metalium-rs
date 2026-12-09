@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: C4, the MoE glue as one element-wise op, kept](#inkling-2-mini-c4-the-moe-glue-as-one-element-wise-op-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | column-block operands, a spread scale and a routed product reading its packed twin: one card -3.18%, two cards -3.46%; the first version's +1.5% traced to the L2 clip's fuser and fixed |
 | [Inkling 2 Mini: the vertical slice's first proof, kept](#inkling-2-mini-the-vertical-slices-first-proof-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | a visit's routed gate and up as one joined op, bit for bit: one card -1.67%, two cards 85.42 -> 83.89 ms (-1.79%); on by default |
 | [Inkling 2 Mini: C6, the KV write as one op, kept](#inkling-2-mini-c6-the-kv-write-as-one-op-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | a decode step's keys and values written as a row's segments, no repack: two cards 85.41 -> 83.44 ms (-2.31%), one card -2.47%, Qwen3.5-4B -0.43% (8 entries), the 1.7B inside 0.5%; kept under the 1% line |
 | [Inkling 2 Mini: C3, a chunk's rows through the MoE together](#inkling-2-mini-c3-a-chunks-rows-through-the-moe-together-2026-12-08-cards-0-and-1) | 2026-12-08 | one routed op over a chunk's rows, bit for bit: a 56-token prefill -12.3% two cards (2,665.5 -> 2,338.0 ms), -12.0% one (2,412.8 -> 2,123.1); decode unchanged; the prompt chunk's planned capture found refused |
@@ -524,6 +525,22 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: C4, the MoE glue as one element-wise op, kept (2026-12-09, cards 0 and 1)
+
+[inkling-loop.md](../plans/inkling-loop.md) C4: the MoE visit's glue (the activation over `[.., k, w]` column blocks,
+the routing weight spread across its block, `down`'s packed row) as one element-wise op over the product's result as
+it lies, and a one-row routed product reading its `A`'s packed twin. The first version regressed (+1.5%): its split
+reshape alias took the query and key L2 clips away from their own fuser (G2.2's pattern; failed-approaches row). The
+fix takes a split only after a ready graph and only when column blocks follow (`step308::other_graphs_fuse_as_without_column_blocks`).
+Bit for bit (`step308_moe_glue_chain`, ttsim). Performance contract, release, ABBA, host-timed decode step:
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796788735`, `1796789261` / `1796788915`, `1796789088` | One card, BFP4, on / off | 77.186 / 77.192 against 79.746 / 79.704 ms: **-2.54 ms (-3.18%)** |
+| `1796799166`, `1796800045` / `1796799457`, `1796799753` | Two cards, BFP8, on / off | 82.355 / 82.396 against 85.333 / 85.333 ms: **-2.96 ms (-3.46%)** |
+| `1796800331`, `1796802105` / `1796801004`, `1796801553` | SmolLM2-1.7B, card 0 | +0.41% / +0.26% / +0.12% at 32 / 128 / 256 prompts, within its off runs' own 0.5% spread |
+| `1796802652`, `1796803288` / `1796802883`, `1796803085` | Qwen3.5-4B, card 0 | 32.827 / 32.827 against 32.771 / 32.812 ms (+0.11%), 1,082 entries either way |
 
 ## Inkling 2 Mini: the vertical slice's first proof, kept (2026-12-09, cards 0 and 1)
 
