@@ -386,7 +386,7 @@ at the bench's 64 positions.
    the glue's bytes.
 3. **C2's remainder, a row gather's padding declared zero** (backlog row): predicted -2.0 to -2.5 ms (2.5-3.1%) on
    both, now over the 1% line; small code, Qwen4's hyper-connections the second workload. **Next on the card.**
-4. Shared-input projections as one product (backlog; promotion condition met: C4 landed, barriers remain): -2 to -3 ms.
+4. ~~Shared-input projections as one product~~: **killed 2026-12-09** (projections first -0.48%, joined +0.56%, `1796838662`-`1796839537`; failed-approaches).
 5. The short convolution as one op (backlog): -1.5 to -2.5 ms; Gated DeltaNet (Qwen3.5, Qwen4) the second workload.
 6. C7 (two cards, zero blocks skipped): the routed products' +5.0 ms; blocked on the BFP8 multi-slot fill corruption.
 
