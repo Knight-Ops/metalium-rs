@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: C2', a ragged row gather zeroes its padding, kept](#inkling-2-mini-c2-a-ragged-row-gather-zeroes-its-padding-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | The gather writes zero padding rows and claims `Pad::Zero`, so `P S`'s refill entry goes: one card -2.55%, two -2.53% |
 | [Inkling 2 Mini: C8, the short convolution's state shifted in place, kept](#inkling-2-mini-c8-the-short-convolutions-state-shifted-in-place-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | One row-run write over the state's own buffer replaces the repack and copy back: one card -1.88%, two -1.73% |
 | [Inkling 2 Mini: P0, split-phase barriers, kept](#inkling-2-mini-p0-split-phase-barriers-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | B arrives at a barrier at once and runs the next entry's control under the release: one card -2.73% (71.19 ms), two -2.64% (76.32) |
 | [Inkling 2 Mini: E1, every one-row result writes its packed twin, kept](#inkling-2-mini-e1-every-one-row-result-writes-its-packed-twin-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | one card -1.77% (73.96 ms), two -1.77% (79.06); the combined tree first measured: 75.29 / 80.48 ms before E1 |
@@ -529,6 +530,22 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: C2', a ragged row gather zeroes its padding, kept (2026-12-09, cards 0 and 1)
+
+The residual mix's stacked states (`Session::gather_rows`, a ragged row count) left their padding rows as the slot held
+them (`Pad::Undefined`), so `P S` refilled them first: on the card mostly an entry of its own. C2' reads each edge
+tile's padding rows (two or three contiguous ranges) from the session's kept zero row before the tile's whole-tile
+write and claims `Pad::Zero` where the column padding is zero too. Every gather gets it (Qwen4's hyper-connection
+read, the MoE's `select`/`cat`). The landing fix: the rows are zeroed by shape alone (ragged rows, no hole, not
+packed), so a source whose claim changes between a plan pass and its capture cannot change the gather's layout
+(`step318` caught it). Bit for bit (`step316_gather_pad_zero`, ttsim, 5 tests with a negative control). Performance
+contract, release, ABBA, on a base with P0 and without C8:
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796844350`, `1796844863` / `1796844520`, `1796844692` | one card, BFP4, on / off | 69.287 / 69.405 against 71.167 / 71.161 ms: **-1.82 ms (-2.55%)** |
+| `1796845037`, `1796845923` / `1796845333`, `1796845624` | two cards, BFP8 | 74.426 / 74.330 against 76.302 / 76.311 ms: **-1.93 ms (-2.53%)** |
 
 ## Inkling 2 Mini: C8, the short convolution's state shifted in place, kept (2026-12-09, cards 0 and 1)
 
