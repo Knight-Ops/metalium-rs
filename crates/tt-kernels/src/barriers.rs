@@ -1179,6 +1179,125 @@ fn unread(feet: &[BTreeMap<u16, Vec<Access>>]) -> Vec<BTreeMap<u16, bool>> {
     out
 }
 
+/// A joined op's parts held to its moves (`docs/plans/inkling-vertical-slice.md`, the L2 half of
+/// G0b's "ordering inside one op"): one message per op of capture `c` made of ordered parts
+/// ([`crate::graph::OpDesc::parts`]) in which one unit reads or writes GDDR bytes that another
+/// unit of the same op writes. Nothing inside an op orders its units (a barrier ends it; its units
+/// run together), so such parts race: they need a barrier between them, as separate ops. Within
+/// one unit, a part follows the parts before it in stream order, as an op follows the ops of its
+/// run on that unit (the same rule [`analyse`] keeps between ops). An op an agent moves (the mesh's
+/// folded exchanges, ordered by its E1's queue) is not checked, nor an op of one part.
+///
+/// GDDR only: a part's L1 moves to another unit are a planned capture's resident tensors, and a
+/// tensor written and read inside one op is never resident (`residency::Reason::ReadAndWritten`),
+/// so a dependency between parts always shows in GDDR. A move the analysis cannot place inside a
+/// joined op is reported too: it could hide one.
+pub(crate) fn check_parts(c: &Capture, coords: &[(u8, u8)]) -> Vec<String> {
+    let joined: Vec<usize> = c
+        .ops
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.desc.parts.len() >= 2 && r.desc.agent.is_none())
+        .map(|(k, _)| k)
+        .collect();
+    if joined.is_empty() || UNCHECKED_PARTS.load(std::sync::atomic::Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let pairs: Vec<crate::trace::CallIndex> =
+        c.units.iter().map(crate::trace::CallIndex::of).collect();
+    let none = BTreeSet::new();
+    let mut out = Vec::new();
+    for k in joined {
+        let rec = &c.ops[k];
+        let (per, _, unknown, _) = footprint(c, rec, &pairs, coords, false, &none);
+        let why = match (unknown, cross_unit_conflict(&per)) {
+            (0, None) => continue,
+            (n, None) => format!("{n} moves the check cannot place"),
+            (_, Some((ch, lo, hi, w, other, other_writes))) => {
+                // Which parts declare the bytes, for the message.
+                let declares = |write: bool| -> Vec<usize> {
+                    rec.desc
+                        .parts
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| {
+                            let list = if write { &p.writes } else { &p.reads };
+                            list.iter().any(|d| {
+                                d.gddr.iter().any(|&(dc, base, bytes)| {
+                                    dc == ch && base < hi && lo < base + bytes
+                                })
+                            })
+                        })
+                        .map(|(i, _)| i)
+                        .collect()
+                };
+                format!(
+                    "unit {w} writes channel {ch} bytes {lo:#x}..{hi:#x}, which unit {other} \
+                     {} in the same op (written by parts {:?}, read by parts {:?})",
+                    if other_writes { "also writes" } else { "reads" },
+                    declares(true),
+                    declares(false),
+                )
+            }
+        };
+        out.push(format!(
+            "op {k} `{}` ({}, {} parts): {why}; parts with a dependency across units need a \
+             barrier between them (separate ops)",
+            rec.label,
+            rec.desc.name,
+            rec.desc.parts.len()
+        ));
+    }
+    out
+}
+
+/// The first GDDR range one unit writes and another unit reads or writes, among `per`'s moves:
+/// `(channel, lo, hi, the writer, the other unit, whether it writes too)`. A sweep over each
+/// channel's moves by address.
+fn cross_unit_conflict(per: &BTreeMap<u16, Vec<Access>>) -> Option<(u8, u64, u64, u16, u16, bool)> {
+    let mut by_channel: BTreeMap<u8, Vec<(u64, u64, u16, bool)>> = BTreeMap::new();
+    for (&u, accs) in per {
+        for a in accs {
+            if let Access::Range {
+                space: Space::Gddr(ch),
+                lo,
+                hi,
+                write,
+            } = *a
+            {
+                if lo < hi {
+                    by_channel.entry(ch).or_default().push((lo, hi, u, write));
+                }
+            }
+        }
+    }
+    for (ch, mut moves) in by_channel {
+        moves.sort_unstable();
+        // The moves begun so far that reach past the current one's start.
+        let mut open: Vec<(u64, u64, u16, bool)> = Vec::new();
+        for (lo, hi, u, write) in moves {
+            open.retain(|&(_, end, ..)| end > lo);
+            for &(olo, ohi, p, pw) in &open {
+                if p != u && (pw || write) {
+                    let (w, other, other_writes) = if pw { (p, u, write) } else { (u, p, pw) };
+                    return Some((ch, lo.max(olo), hi.min(ohi), w, other, other_writes));
+                }
+            }
+            open.push((lo, hi, u, write));
+        }
+    }
+    None
+}
+
+static UNCHECKED_PARTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control for [`check_parts`]: joined ops' parts are not held to their moves, so a
+/// capture whose parts race is stored. **Results may be wrong.** Process-wide; never for real work.
+#[doc(hidden)]
+pub fn probe_unchecked_parts(on: bool) {
+    UNCHECKED_PARTS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 static PROBE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
 
 /// A development probe: `TT_PROBE_BARRIERS=<dir>` analyses every stored trace's capture as it ends
@@ -2313,6 +2432,121 @@ mod tests {
         }
         assert_eq!(credit_owner_at(tt_isa::dm::CREDITS_END as u32), None);
         assert_eq!(credit_owner_at(tt_isa::dm::CREDITS as u32 - 16), None);
+    }
+
+    /// A joined op's parts held to its moves ([`check_parts`]): within one op, a unit reading or
+    /// overwriting what another unit wrote is refused (each kind of dependency, naming the parts
+    /// that declare the bytes); the same unit doing so, parts touching disjoint bytes, parts that
+    /// only read the same bytes, an op of one part and an op an agent moves are not.
+    #[test]
+    fn a_joined_op_whose_parts_depend_across_units_is_refused() {
+        let _probes = probes_read();
+        let x = 0x4000u32;
+        let declared =
+            |serial, at: u32| crate::graph::Declared::test(serial, vec![(0, u64::from(at), 64)]);
+        let part = |reads: Vec<crate::graph::Declared>, writes: Vec<crate::graph::Declared>| {
+            crate::graph::OpDesc {
+                reads,
+                writes,
+                ..crate::graph::OpDesc::test()
+            }
+        };
+        // Op 0 of two parts on units 0 and 1, each unit's entries given; op 1 after it.
+        let check = |u0: Vec<[u32; 8]>, u1: Vec<[u32; 8]>, desc: crate::graph::OpDesc| {
+            let mut c = capture(
+                2,
+                &[
+                    vec![Some(u0), Some(u1)],
+                    vec![Some(vec![local()]), Some(vec![local()])],
+                ],
+            );
+            c.ops[0].desc = std::sync::Arc::new(desc);
+            check_parts(&c, &coords(2))
+        };
+        let two = |p0: crate::graph::OpDesc, p1: crate::graph::OpDesc| {
+            crate::graph::OpDesc::ordered("joined", [p0, p1])
+        };
+        // Part 0 writes `x` on unit 0, part 1 reads it on unit 1: refused, naming both parts.
+        let raw = two(
+            part(vec![], vec![declared(1, x)]),
+            part(vec![declared(1, x)], vec![]),
+        );
+        let found = check(vec![write(x)], vec![read(x)], raw.clone());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("op 0")
+                && found[0].contains("unit 0 writes")
+                && found[0].contains("reads"),
+            "{found:?}"
+        );
+        assert!(
+            found[0].contains("written by parts [0]") && found[0].contains("read by parts [1]")
+        );
+        // Write after read and write after write, across units: refused.
+        assert_eq!(check(vec![read(x)], vec![write(x)], raw.clone()).len(), 1);
+        assert_eq!(check(vec![write(x)], vec![write(x)], raw.clone()).len(), 1);
+        // The same unit writes and then reads: its stream orders them.
+        assert!(check(vec![write(x), read(x)], vec![local()], raw.clone()).is_empty());
+        // Disjoint bytes, and the same bytes only read: independent parts.
+        assert!(check(vec![write(x)], vec![read(x + 0x1000)], raw.clone()).is_empty());
+        assert!(check(vec![read(x)], vec![read(x)], raw.clone()).is_empty());
+        // An op of one part is an op as before (its units do not depend on each other by
+        // construction), and an agent's folded op is ordered by its agent.
+        let one = part(vec![declared(1, x)], vec![declared(1, x)]);
+        assert!(check(vec![write(x)], vec![read(x)], one).is_empty());
+        assert!(check(vec![write(x)], vec![read(x)], raw.clone().moved_by("E1")).is_empty());
+        // A move it cannot place, inside a joined op, is refused too: it could hide a dependency.
+        let found = check(vec![[0xEE, 0, 0, 0, 0, 0, 0, 0]], vec![read(x)], raw);
+        assert!(found[0].contains("cannot place"), "{found:?}");
+    }
+
+    /// The declarations' half ([`crate::graph::OpDesc::part_conflict`]): a later part reading what
+    /// an earlier writes, or writing what it reads or writes, is a conflict (a view is its tensor);
+    /// parts sharing only what they read are not, nor an op of one part or an agent's.
+    #[test]
+    fn a_joined_op_s_declared_parts_name_their_dependency() {
+        use crate::graph::{Declared, OpDesc, PartConflict};
+        let d = |serial| Declared::test(serial, Vec::new());
+        let part = |reads: Vec<Declared>, writes: Vec<Declared>| OpDesc {
+            reads,
+            writes,
+            ..OpDesc::test()
+        };
+        let a = part(vec![d(1), d(2)], vec![d(3)]);
+        let b = part(vec![d(1), d(2)], vec![d(4)]);
+        let joined = OpDesc::ordered("joined", [a.clone(), b.clone()]);
+        assert_eq!(joined.parts.len(), 2);
+        assert_eq!(joined.reads.len(), 4);
+        assert_eq!(joined.part_conflict(), None, "they share only reads");
+        let conflict = |e, l, t, how| PartConflict {
+            earlier: e,
+            later: l,
+            tensor: Declared::test(t, Vec::new()).id,
+            how,
+        };
+        let reads_3 = part(vec![d(3)], vec![d(5)]);
+        assert_eq!(
+            OpDesc::ordered("j", [a.clone(), b.clone(), reads_3]).part_conflict(),
+            Some(conflict(0, 2, 3, "reads"))
+        );
+        let writes_1 = part(vec![], vec![d(1)]);
+        assert_eq!(
+            OpDesc::ordered("j", [a.clone(), writes_1.clone()]).part_conflict(),
+            Some(conflict(0, 1, 1, "writes"))
+        );
+        // Joined one at a time, the same parts.
+        assert_eq!(a.clone().join(b.clone()).parts, joined.parts);
+        assert_eq!(
+            a.clone().join(b.clone()).join(writes_1.clone()).parts.len(),
+            3
+        );
+        assert_eq!(OpDesc::ordered("j", [a.clone()]).part_conflict(), None);
+        assert_eq!(
+            OpDesc::ordered("j", [a, writes_1])
+                .moved_by("E1")
+                .part_conflict(),
+            None
+        );
     }
 
     /// An op that declares a tensor none of its moves reaches orders against every unit, both

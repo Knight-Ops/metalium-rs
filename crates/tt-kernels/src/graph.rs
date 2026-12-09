@@ -137,6 +137,16 @@ impl Declared {
 /// What a captured op is ([`crate::trace::OpRecord::desc`]): its name, every tensor it touches,
 /// and the tile ops it was built from, if any (none for an op not yet built as one). A tensor it
 /// updates in place is in both lists.
+///
+/// **A joined op** (several submitted as one, [`OpDesc::ordered`], [`OpDesc::join`]) keeps its
+/// parts in order ([`OpDesc::parts`]), each with its own tensors. Nothing inside one op is a
+/// barrier: its units run their shares of it at once, each unit its share of each part in turn.
+/// So a part may follow an earlier one only on the same unit, and the barrier analysis and the
+/// residency plan, which both take an op's boundary as what orders, are right for a joined op only
+/// where no part reads or overwrites what an earlier part wrote (or overwrites what it read) on
+/// another unit. Parts that need that are separate ops, with a barrier between them. Two checks
+/// hold it (`docs/plans/inkling-vertical-slice.md`): the declarations at submission
+/// ([`OpDesc::part_conflict`]) and the moves at the capture's end (`crate::barriers::check_parts`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpDesc {
     pub name: &'static str,
@@ -146,6 +156,45 @@ pub struct OpDesc {
     /// The agent outside the session's movers that moves its tensors, if any
     /// ([`OpDesc::moved_by`]): its lists only signal and wait for it.
     pub agent: Option<&'static str>,
+    /// A joined op's parts, in order, each its own tensors (their union is `reads` and `writes`);
+    /// empty for an op of one part.
+    pub parts: Vec<Part>,
+}
+
+/// One part of a joined op ([`OpDesc::parts`]): its name and the tensors it reads and writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub name: &'static str,
+    pub reads: Vec<Declared>,
+    pub writes: Vec<Declared>,
+}
+
+/// Why a joined op's parts cannot share one op ([`OpDesc::part_conflict`]): part `later` touches
+/// `tensor`, which part `earlier` wrote (or, for a write, read).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartConflict {
+    pub earlier: usize,
+    pub later: usize,
+    pub tensor: TensorId,
+    /// What `later` does to it: `"reads"` or `"writes"`.
+    pub how: &'static str,
+}
+
+impl std::fmt::Display for PartConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "part {} {} {:?}, which part {} {}: the two need a barrier between them (separate ops)",
+            self.later,
+            self.how,
+            self.tensor,
+            self.earlier,
+            match self.how {
+                "reads" => "writes",
+                _ => "reads or writes",
+            }
+        )
+    }
 }
 
 impl OpDesc {
@@ -161,6 +210,7 @@ impl OpDesc {
             writes: writes.into_iter().map(Declared::of_tensor).collect(),
             tiles: Vec::new(),
             agent: None,
+            parts: Vec::new(),
         }
     }
 
@@ -176,6 +226,7 @@ impl OpDesc {
             writes: writes.into_iter().map(Declared::of).collect(),
             tiles: Vec::new(),
             agent: None,
+            parts: Vec::new(),
         }
     }
 
@@ -218,13 +269,84 @@ impl OpDesc {
         self
     }
 
-    /// One op of several submitted as one (`other`'s tensors and tile ops joined to its own).
+    /// One op of several submitted as one (`other`'s tensors and tile ops joined to its own), its
+    /// parts in order: its own (or its parts), then `other`'s ([`OpDesc::parts`]).
     pub fn join(mut self, other: OpDesc) -> OpDesc {
+        let mut parts = self.take_parts();
+        let mut other = other;
+        parts.extend(other.take_parts());
         self.reads.extend(other.reads);
         self.writes.extend(other.writes);
         self.tiles.extend(other.tiles);
         self.agent = self.agent.or(other.agent);
+        self.parts = parts;
         self
+    }
+
+    /// Op `name` made of `parts` in order, one joined op ([`OpDesc::parts`]): their tensors, tile
+    /// ops and agent together, each part's own kept.
+    pub fn ordered(name: &'static str, parts: impl IntoIterator<Item = OpDesc>) -> OpDesc {
+        let mut out = OpDesc {
+            name,
+            reads: Vec::new(),
+            writes: Vec::new(),
+            tiles: Vec::new(),
+            agent: None,
+            parts: Vec::new(),
+        };
+        for p in parts {
+            out = out.join(p);
+        }
+        out.name = name;
+        out
+    }
+
+    /// Its parts, its own tensors as its one part where it has none, emptied.
+    fn take_parts(&mut self) -> Vec<Part> {
+        match self.parts.is_empty() {
+            true if self.reads.is_empty() && self.writes.is_empty() && self.tiles.is_empty() => {
+                Vec::new()
+            }
+            true => vec![Part {
+                name: self.name,
+                reads: self.reads.clone(),
+                writes: self.writes.clone(),
+            }],
+            false => std::mem::take(&mut self.parts),
+        }
+    }
+
+    /// The first pair of its parts that cannot share one op by what they declare: a later part
+    /// reading a tensor an earlier one writes, or writing one an earlier one reads or writes (a
+    /// view is its tensor). `None` for an op of fewer than two parts, or one an agent moves (the
+    /// mesh's folded exchanges, which its E1 runs in order).
+    pub fn part_conflict(&self) -> Option<PartConflict> {
+        if self.parts.len() < 2 || self.agent.is_some() {
+            return None;
+        }
+        for (later, q) in self.parts.iter().enumerate().skip(1) {
+            for (earlier, p) in self.parts[..later].iter().enumerate() {
+                let writes = |d: &Declared| p.writes.iter().any(|w| w.id == d.id);
+                let reads = |d: &Declared| p.reads.iter().any(|r| r.id == d.id);
+                if let Some(d) = q.reads.iter().find(|d| writes(d)) {
+                    return Some(PartConflict {
+                        earlier,
+                        later,
+                        tensor: d.id,
+                        how: "reads",
+                    });
+                }
+                if let Some(d) = q.writes.iter().find(|d| writes(d) || reads(d)) {
+                    return Some(PartConflict {
+                        earlier,
+                        later,
+                        tensor: d.id,
+                        how: "writes",
+                    });
+                }
+            }
+        }
+        None
     }
 
     /// An op of a test's hand-made capture, which touches nothing.
@@ -236,6 +358,7 @@ impl OpDesc {
             writes: Vec::new(),
             tiles: Vec::new(),
             agent: None,
+            parts: Vec::new(),
         }
     }
 
@@ -260,6 +383,24 @@ fn fnv(bytes: &[u8]) -> u64 {
     })
 }
 
+static PARTS_UNDECLARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control for [`OpDesc::part_conflict`]: a joined op whose parts declare a dependency
+/// is submitted as one op all the same, left to the capture's check of the moves
+/// (`crate::barriers::check_parts`). **Results may be wrong.** Process-wide; never for real work.
+#[doc(hidden)]
+pub fn probe_parts_undeclared(on: bool) {
+    PARTS_UNDECLARED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Why `desc`'s parts cannot be submitted as one op ([`OpDesc::part_conflict`]), unless the probe
+/// [`probe_parts_undeclared`] is on.
+pub(crate) fn submitted_conflict(desc: &OpDesc) -> Option<PartConflict> {
+    match PARTS_UNDECLARED.load(std::sync::atomic::Ordering::Relaxed) {
+        true => None,
+        false => desc.part_conflict(),
+    }
+}
 /// A tensor as the graph names it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Tensor {
@@ -653,6 +794,7 @@ mod tests {
                 .collect(),
             tiles: Vec::new(),
             agent: None,
+            parts: Vec::new(),
         }
     }
 

@@ -78,6 +78,10 @@ pub enum TraceError {
     /// again after `Session::clear_unprotected_programs`, its programs pack from
     /// the cache's base.
     ProgramsScattered(String),
+    /// A joined op whose parts race (`crate::barriers::check_parts`): a part reads or writes, on
+    /// one unit, what another part wrote on another, with no barrier between them (why). Nothing
+    /// was kept.
+    UnorderedParts(String),
     /// Captured op `op` (`label`, `what`) planned L1 up to `top` (0: its layout was not planned
     /// while captured, so its need is unknown), past the persistent region's base `base`
     /// (`Session::set_l1_region`).
@@ -118,6 +122,9 @@ impl core::fmt::Display for TraceError {
             TraceError::Empty => write!(f, "the capture ran no device work"),
             TraceError::Planned(why) => write!(f, "the planned capture is not its plan's: {why}"),
             TraceError::ProgramsScattered(why) => f.write_str(why),
+            TraceError::UnorderedParts(why) => {
+                write!(f, "a joined op's parts are not ordered: {why}")
+            }
             TraceError::IntoRegion {
                 op,
                 label,

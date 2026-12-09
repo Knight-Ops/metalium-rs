@@ -7330,6 +7330,20 @@ impl<T: Transport> Session<T> {
                 None
             }
         };
+        // A joined op's parts held to its moves: parts that race across units refuse the trace
+        // (`crate::barriers::check_parts`).
+        let coords_parts: Vec<(u8, u8)> = self
+            .units
+            .iter()
+            .map(|u| (u.tile.x(), u.tile.y()))
+            .collect();
+        let unordered = match capture.failed.is_none() && refused.is_none() {
+            true => {
+                let found = crate::barriers::check_parts(&capture, &coords_parts);
+                (!found.is_empty()).then(|| found.join("\n"))
+            }
+            false => None,
+        };
         if capture.planned {
             // Its write window ends with it; what the session's movers may read (operand reuse)
             // does not.
@@ -7343,9 +7357,15 @@ impl<T: Transport> Session<T> {
             .then(|| capture.applied.as_ref().map(|a| a.region_base))
             .flatten();
         // A planned capture's plan, cached under its key while its captures are its own.
-        let cached = capture
-            .plan_key
-            .map(|key| (key, capture.applied.clone().filter(|_| refused.is_none())));
+        let cached = capture.plan_key.map(|key| {
+            (
+                key,
+                capture
+                    .applied
+                    .clone()
+                    .filter(|_| refused.is_none() && unordered.is_none()),
+            )
+        });
         // A plan pass whose trace is wanted only if it plans nothing, its plan made: neither
         // analysed nor stored ([`Session::begin_trace_planning`]).
         let park = capture.discard_if_planned
@@ -7478,6 +7498,10 @@ impl<T: Transport> Session<T> {
         if let (Some(why), Ok(id)) = (&refused, &result) {
             self.release_trace(*id)?;
             return Err(TraceError::Planned(why.clone()).into());
+        }
+        if let (Some(why), Ok(id)) = (&unordered, &result) {
+            self.release_trace(*id)?;
+            return Err(TraceError::UnorderedParts(why.clone()).into());
         }
         if result.is_err() {
             for (u, held) in held.iter().enumerate() {
@@ -11212,12 +11236,54 @@ impl<T: Transport> Session<T> {
         a: &DramTensor,
         b: &DramTensor,
         ids: &DramTensor,
-        [row, k]: [usize; 2],
+        rk: [usize; 2],
         block: usize,
         mode: tensor::Routed,
         fidelity: Fidelity,
         out_elem: tensor::Elem,
     ) -> Result<DramTensor, TensorError> {
+        let mut outs =
+            self.matmul_routed_inner(a, &[b], ids, rk, block, mode, fidelity, out_elem)?;
+        Ok(outs.pop().expect("one product's result"))
+    }
+
+    /// [`Session::matmul_routed`] of one `a` against several matrices `bs` of one shape and format
+    /// (a mixture-of-experts layer's `gate` and `up`), as **one joined op**
+    /// (`docs/plans/inkling-vertical-slice.md`): `a` packed once, each product's jobs its own
+    /// (`tensor::matmul_routed_joined`), so each result is bit for bit the product alone; one
+    /// result a matrix, in `bs`' order. The products are the op's ordered parts
+    /// (`graph::OpDesc::parts`): none touches another's result, so they share one launch and one
+    /// barrier, and one read of `a`'s packed row. Several rows as [`Session::matmul_routed`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_routed_many(
+        &mut self,
+        a: &DramTensor,
+        bs: &[&DramTensor],
+        ids: &DramTensor,
+        rk: [usize; 2],
+        block: usize,
+        mode: tensor::Routed,
+        fidelity: Fidelity,
+        out_elem: tensor::Elem,
+    ) -> Result<Vec<DramTensor>, TensorError> {
+        self.matmul_routed_inner(a, bs, ids, rk, block, mode, fidelity, out_elem)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_routed_inner(
+        &mut self,
+        a: &DramTensor,
+        bs: &[&DramTensor],
+        ids: &DramTensor,
+        [row, k]: [usize; 2],
+        block: usize,
+        mode: tensor::Routed,
+        fidelity: Fidelity,
+        out_elem: tensor::Elem,
+    ) -> Result<Vec<DramTensor>, TensorError> {
+        let b = *bs
+            .first()
+            .ok_or_else(|| TensorError::Shape("a routed op of no products".into()))?;
         let out = match out_elem {
             tensor::Elem::F32 => crate::matmul::Out::Fp32,
             tensor::Elem::BF16 => tensor::bf16_result(),
@@ -11274,12 +11340,9 @@ impl<T: Transport> Session<T> {
         let slot = (end - tt_isa::dm::TILE_SLOT) & !(tt_isa::dram::ALIGN - 1);
         let arena_was = crate::l1::set_arena_end(slot);
         let ring_was = (crate::l1::ring_end() > slot).then(|| crate::l1::set_ring_end(Some(slot)));
-        let work = self.dram_state().and_then(|d| {
-            let routed = match a.rows {
-                1 => tensor::matmul_routed,
-                _ => tensor::matmul_routed_rows,
-            };
-            routed(
+        let work = self.dram_state().and_then(|d| match (bs.len(), a.rows) {
+            // One product of one row as it always was.
+            (1, 1) => tensor::matmul_routed(
                 &mut d.alloc,
                 a,
                 &packed,
@@ -11294,6 +11357,38 @@ impl<T: Transport> Session<T> {
                 slot,
                 out,
             )
+            .map(tensor::JoinedWork::of),
+            (1, _) => tensor::matmul_routed_rows(
+                &mut d.alloc,
+                a,
+                &packed,
+                b,
+                ids,
+                [row, k],
+                block,
+                mode,
+                route,
+                fidelity,
+                units,
+                slot,
+                out,
+            )
+            .map(tensor::JoinedWork::of),
+            _ => tensor::matmul_routed_joined(
+                &mut d.alloc,
+                a,
+                &packed,
+                bs,
+                ids,
+                [row, k],
+                block,
+                mode,
+                route,
+                fidelity,
+                units,
+                slot,
+                out,
+            ),
         });
         crate::l1::set_arena_end(arena_was);
         if let Some(was) = ring_was {
@@ -11307,11 +11402,26 @@ impl<T: Transport> Session<T> {
             top: planned.top.max(end),
             need: planned.need + tt_isa::dm::TILE_SLOT,
         });
-        let result = work.and_then(|work| self.execute_on(work, units, RESET_BUDGET));
+        let result = work.and_then(|work| {
+            let tensor::JoinedWork { outs, jobs, desc } = work;
+            match self.submit_jobs_on(jobs, desc, units, RESET_BUDGET) {
+                Ok(()) => Ok(outs),
+                Err(e) => {
+                    if let Ok(d) = self.dram_state() {
+                        for c in &outs {
+                            d.alloc.free(&c.placement);
+                        }
+                    }
+                    Err(e)
+                }
+            }
+        });
         self.free(packed)?;
-        let out = result?;
-        out.set_pad(tensor::Pad::Undefined);
-        Ok(out)
+        let outs = result?;
+        for c in &outs {
+            c.set_pad(tensor::Pad::Undefined);
+        }
+        Ok(outs)
     }
 
     /// `op(A_i) @ op(B_i)` for each pair of blocks in `items`, every product
@@ -11838,6 +11948,15 @@ impl<T: Transport> Session<T> {
         units: usize,
         budget: u64,
     ) -> Result<(), TensorError> {
+        // A joined op's parts must not depend on each other across units: no barrier is inside
+        // an op (`graph::OpDesc::parts`).
+        if let Some(c) = crate::graph::submitted_conflict(&desc) {
+            return Err(TensorError::Shape(format!(
+                "a joined op ({}) of {} parts: {c}",
+                desc.name,
+                desc.parts.len()
+            )));
+        }
         if self.profiler.is_some() {
             // The profile mode times this submission alone, under its label.
             self.profile_collect();

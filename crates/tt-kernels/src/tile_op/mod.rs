@@ -492,6 +492,7 @@ impl TileOp {
                     writes,
                     tiles: Vec::new(),
                     agent: None,
+                    parts: Vec::new(),
                 }
                 .with_tile(tile);
                 Ok(Work { out, jobs, desc })

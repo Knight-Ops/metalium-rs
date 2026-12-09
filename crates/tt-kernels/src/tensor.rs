@@ -3814,7 +3814,7 @@ pub(crate) fn matmul_routed_rows(
     out: matmul::Out,
 ) -> Result<Work> {
     let t = a.rows;
-    if !(2..=ROUTED_ROWS_MAX).contains(&t) || row0 + t > ids.rows {
+    if !(2..=ROUTED_ROWS_MAX).contains(&t) {
         return Err(TensorError::Shape(format!(
             "a routed matmul of rows: {t} rows of `A` (2 to {ROUTED_ROWS_MAX}) with indices \
              {row0}..{} of {}",
@@ -3822,58 +3822,191 @@ pub(crate) fn matmul_routed_rows(
             ids.rows
         )));
     }
+    let mut joined = matmul_routed_joined(
+        alloc,
+        a,
+        packed,
+        &[b],
+        ids,
+        [row0, k],
+        block,
+        mode,
+        route,
+        fidelity,
+        units,
+        idx_slot,
+        out,
+    )?;
+    let c = joined.outs.pop().expect("one product's result");
+    Ok(Work {
+        out: c,
+        jobs: joined.jobs,
+        desc: joined.desc,
+    })
+}
+
+/// What [`matmul_routed_joined`] built: each product's result, in the order of its matrices, and
+/// the one op's jobs and description.
+pub(crate) struct JoinedWork {
+    pub outs: Vec<DramTensor>,
+    pub jobs: Vec<Job>,
+    pub desc: crate::graph::OpDesc,
+}
+
+impl JoinedWork {
+    /// One product's work.
+    pub(crate) fn of(w: Work) -> JoinedWork {
+        JoinedWork {
+            outs: vec![w.out],
+            jobs: w.jobs,
+            desc: w.desc,
+        }
+    }
+}
+
+/// Several routed products of one `a` (`t` rows, `1..=`[`ROUTED_ROWS_MAX`]) against matrices `bs`
+/// of one shape and format, as **one op** (`docs/plans/inkling-vertical-slice.md`): a
+/// mixture-of-experts layer's `gate` and `up`. Product `p`'s result is the one a routed product of
+/// `a` and `bs[p]` alone makes ([`matmul_routed`], [`matmul_routed_rows`]), by its own jobs (the
+/// same tile op, schedule, `K` chains and fidelity: bit for bit, ADR 0005), each product's jobs
+/// following the one before over the same units and continuing a unit's halves. `a` is read from
+/// `packed`, packed once for all of them.
+///
+/// The products are the op's **ordered parts** (`graph::OpDesc::parts`): none reads or writes what
+/// another writes, which their declarations say and the capture holds the moves to
+/// (`barriers::check_parts`), so nothing inside the op needs a barrier.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn matmul_routed_joined(
+    alloc: &mut DramAlloc,
+    a: &DramTensor,
+    packed: &DramTensor,
+    bs: &[&DramTensor],
+    ids: &DramTensor,
+    [row0, k]: [usize; 2],
+    block: usize,
+    mode: Routed,
+    route: SrcRoute,
+    fidelity: Fidelity,
+    units: usize,
+    idx_slot: u64,
+    out: matmul::Out,
+) -> Result<JoinedWork> {
+    let t = a.rows;
+    let first_b = *bs
+        .first()
+        .ok_or_else(|| TensorError::Shape("a routed op of no products".into()))?;
+    if bs.iter().any(|b| {
+        [b.rows, b.cols] != [first_b.rows, first_b.cols]
+            || b.format() != first_b.format()
+            || b.elem != first_b.elem
+    }) {
+        return Err(TensorError::Shape(
+            "routed products in one op: every matrix of one shape and format".into(),
+        ));
+    }
+    if !(1..=ROUTED_ROWS_MAX).contains(&t) || row0 + t > ids.rows {
+        return Err(TensorError::Shape(format!(
+            "a routed matmul of rows: {t} rows of `A` (1 to {ROUTED_ROWS_MAX}) with indices \
+             {row0}..{} of {}",
+            row0 + t,
+            ids.rows
+        )));
+    }
     for i in 0..t {
-        routed_checks(a, b, ids, [row0 + i, k], block, mode, route)?;
+        routed_checks(a, first_b, ids, [row0 + i, k], block, mode, route)?;
     }
     let kt = a.cols / 32;
     let rows_of = packed_rows_slots(kt);
-    if packed.placement.tiles() < t * rows_of {
+    if t > 1 && packed.placement.tiles() < t * rows_of {
         return Err(TensorError::Shape(format!(
             "a routed matmul of {t} rows: their packed rows take {} tiles, not {}",
             t * rows_of,
             packed.placement.tiles()
         )));
     }
-    let n = routed_n(b, k, block, mode);
-    let c = DramTensor::alloc_elem(alloc, t, n, crate::tile_op::matmul::result_elem(out))?;
+    let n = routed_n(first_b, k, block, mode);
+    let elem = crate::tile_op::matmul::result_elem(out);
+    let mut outs: Vec<DramTensor> = Vec::with_capacity(bs.len());
+    let free_all = |alloc: &mut DramAlloc, outs: &[DramTensor]| {
+        for c in outs {
+            alloc.free(&c.placement);
+        }
+    };
+    for _ in bs {
+        match DramTensor::alloc_elem(alloc, t, n, elem) {
+            Ok(c) => outs.push(c),
+            Err(e) => {
+                free_all(alloc, &outs);
+                return Err(e);
+            }
+        }
+    }
     let swapped = ROWS_SWAPPED.load(std::sync::atomic::Ordering::Relaxed);
+    let aliased = PARTS_ALIASED.load(std::sync::atomic::Ordering::Relaxed);
     let mut all: Vec<Job> = Vec::new();
-    // The row each job computes.
+    // The row of `A` each job reads.
     let mut rows = Vec::new();
-    let mut first_tile = None;
-    let built = (0..t).try_for_each(|i| {
-        let row = packed_row_of(packed, i, kt);
-        let (mut jobs, tile) = routed_row_jobs(
-            a,
-            &row,
-            b,
-            ids,
-            [row0 + i, k],
-            block,
-            mode,
-            route,
-            fidelity,
-            units,
-            idx_slot,
-            out,
-            &c,
-            all.len(),
-        )?;
-        let at = if swapped { t - 1 - i } else { i };
-        scatter_one_row_to_row(&mut jobs, &c, at)?;
-        first_tile.get_or_insert(tile);
-        rows.extend(std::iter::repeat_n(i, jobs.len()));
-        all.extend(jobs);
-        Ok(())
-    });
+    let mut parts = Vec::with_capacity(bs.len());
+    let built = bs
+        .iter()
+        .zip(&outs)
+        .enumerate()
+        .try_for_each(|(p, (b, c))| {
+            // The negative control: every product after the first writes the first one's result.
+            let c = match aliased && p > 0 {
+                true => &outs[0],
+                false => c,
+            };
+            let mut tile0 = None;
+            for i in 0..t {
+                let row = match t {
+                    1 => packed.clone(),
+                    _ => packed_row_of(packed, i, kt),
+                };
+                let (mut jobs, tile) = routed_row_jobs(
+                    a,
+                    &row,
+                    b,
+                    ids,
+                    [row0 + i, k],
+                    block,
+                    mode,
+                    route,
+                    fidelity,
+                    units,
+                    idx_slot,
+                    out,
+                    c,
+                    all.len(),
+                )?;
+                if t > 1 {
+                    let at = if swapped { t - 1 - i } else { i };
+                    scatter_one_row_to_row(&mut jobs, c, at)?;
+                }
+                tile0.get_or_insert(tile);
+                rows.extend(std::iter::repeat_n(i, jobs.len()));
+                all.extend(jobs);
+            }
+            // `A` is read from its packed rows, and itself not at all; each job reads its index tile.
+            let mut part = crate::graph::OpDesc::new("routed matmul", [packed, *b, ids], [c]);
+            if let Some(tile) = tile0 {
+                part = part.with_tile(tile);
+            }
+            parts.push(part);
+            Ok(())
+        });
+    if let Err(e) = built {
+        free_all(alloc, &outs);
+        return Err(e);
+    }
     // Job `g` runs on unit `g % units` after job `g - units`. A job holding its row's `A` in one
     // slot for all its blocks (a streamed product's `GATHER_A_RESIDENT`) first reads it there,
     // while the job before on the unit may still be computing from that slot (the run's slot-reuse
     // waits keep a gather off the two halves' slots only): harmless when that job's row is the
-    // same (the same bytes, as a one-row product's jobs all are), a race when it is another row's
-    // (seen on ttsim: the earlier row's result wrong). There, an empty list ends the unit's run of
-    // blocks (`Session`'s ownership regions: a run's reader waits for its kernels), and the next
-    // row's run starts once the last's kernels are done.
+    // same (the same bytes, as a one-row product's jobs all are, and each product's of one row),
+    // a race when it is another row's (seen on ttsim: the earlier row's result wrong). There, an
+    // empty list ends the unit's run of blocks (`Session`'s ownership regions: a run's reader
+    // waits for its kernels), and the next row's run starts once the last's kernels are done.
     let units = units.max(1);
     for g in (units..all.len()).rev() {
         if rows[g] != rows[g - units] && holds_a(&all[g]) {
@@ -3886,23 +4019,27 @@ pub(crate) fn matmul_routed_rows(
             );
         }
     }
-    match built {
-        Ok(()) => {
-            let mut desc = crate::graph::OpDesc::new("routed matmul", [packed, b, ids], [&c]);
-            if let Some(tile) = first_tile {
-                desc = desc.with_tile(tile);
-            }
-            Ok(Work {
-                out: c,
-                jobs: all,
-                desc,
-            })
-        }
-        Err(e) => {
-            alloc.free(&c.placement);
-            Err(e)
-        }
-    }
+    let desc = match parts.len() {
+        1 => parts.pop().expect("one part"),
+        _ => crate::graph::OpDesc::ordered("routed matmul", parts),
+    };
+    Ok(JoinedWork {
+        outs,
+        jobs: all,
+        desc,
+    })
+}
+
+static PARTS_ALIASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control for a joined routed op ([`matmul_routed_joined`]): every product after the
+/// first writes the first one's result, and says so, so its parts write one tensor from different
+/// units with no barrier between them. Refused at submission (`graph::OpDesc::part_conflict`), or,
+/// with that check off (`graph::probe_parts_undeclared`), at the capture's end
+/// (`barriers::check_parts`). **Results wrong.** Process-wide; never for real work.
+#[doc(hidden)]
+pub fn probe_joined_parts_aliased(on: bool) {
+    PARTS_ALIASED.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether any of `job`'s gathers holds its `A` resident ([`record::GATHER_A_RESIDENT`]): read
