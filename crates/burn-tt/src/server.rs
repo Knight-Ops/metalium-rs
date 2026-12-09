@@ -436,6 +436,26 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// One row's runs of `a` as the rows of a new buffer (`Session::split_row`): a head split,
+    /// spread over the source tiles.
+    fn split_row(
+        &mut self,
+        _a: BufferId,
+        _s: tt_kernels::tensor::RowSplit,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// `[rows, cols]` of the one-tile-row buffer `a` from column `first_col`, a view to be read
+    /// (`DramTensor::read_view`): no copy. The caller keeps `a` alive while the view is.
+    fn read_view(
+        &mut self,
+        _a: BufferId,
+        _first_col: usize,
+        _rows: usize,
+        _cols: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// Rows of `sources` gathered into a new buffer
     /// (`Session::gather_rows`): rows a list the host built names (a matmul's
     /// output, a broadcast, a pooling window). A lookup by indices the card
@@ -2326,6 +2346,40 @@ impl DramBuffers {
             .eltwise3_spread(op, &ta, tb.as_ref(), tc.as_ref(), spread)
             .map_err(TtError::from)?;
         Ok(self.insert(out))
+    }
+
+    /// One row's runs of `a` as the rows of a new buffer (`Session::split_row`): any 32-bit
+    /// buffer or BF16, bit for bit.
+    pub fn split_row<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        split: tt_kernels::tensor::RowSplit,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let t = self.operand(a)?;
+        let out = s.split_row(&t, split).map_err(TtError::from)?;
+        Ok(self.insert_any(out))
+    }
+
+    /// `[rows, cols]` of the one-tile-row buffer `a` from column `first_col`, a view to be read
+    /// (`DramTensor::read_view`): freeing it frees nothing, and `a`'s padding claim stays.
+    pub fn read_view(
+        &mut self,
+        a: BufferId,
+        first_col: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if self.is_bfp(a) {
+            return Err(TtError::Device(
+                "a read view of a BFP buffer: its padding is zero by construction".into(),
+            ));
+        }
+        let v = self
+            .operand(a)?
+            .read_view(first_col, rows, cols)
+            .map_err(TtError::from)?;
+        Ok(self.insert_any(v))
     }
 
     pub fn copy_blocks<T: tt_device::Transport>(
@@ -5205,6 +5259,40 @@ pub(crate) fn eltwise_spread(
     )
 }
 
+/// One row's runs of `a` as the rows of a new buffer on the card (`Session::split_row`), without
+/// waiting: a head split, spread over the source tiles.
+pub(crate) fn split_row(
+    device: TtDevice,
+    a: BufferId,
+    s: tt_kernels::tensor::RowSplit,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "split_row",
+        device,
+        [s.rows, s.w],
+        || "split row".into(),
+        move |engine, ids| engine.split_row(ids.get(a)?, s),
+    )
+}
+
+/// `[rows, cols]` of the one-tile-row buffer `a` from column `first_col` as a view to be read
+/// (`DramTensor::read_view`), without waiting: no job.
+pub(crate) fn read_view(
+    device: TtDevice,
+    a: BufferId,
+    first_col: usize,
+    rows: usize,
+    cols: usize,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "read_view",
+        device,
+        [rows, cols],
+        move || format!("read view of columns {first_col}..{}", first_col + cols),
+        move |engine, ids| engine.read_view(ids.get(a)?, first_col, rows, cols),
+    )
+}
+
 pub(crate) fn repack_many(
     device: TtDevice,
     inputs: Vec<BufferId>,
@@ -5894,6 +5982,24 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.eltwise_spread(&mut *self.session, op, a, b, c, spread)
+    }
+    fn split_row(
+        &mut self,
+        a: BufferId,
+        s: tt_kernels::tensor::RowSplit,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.split_row(&mut *self.session, a, s)
+    }
+    fn read_view(
+        &mut self,
+        a: BufferId,
+        first_col: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.read_view(a, first_col, rows, cols)
     }
     fn gather_rows(
         &mut self,
@@ -7273,6 +7379,24 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers
             .eltwise_spread(self.fabric.chips[0].session(), op, a, b, c, spread)
+    }
+
+    fn split_row(
+        &mut self,
+        a: BufferId,
+        s: tt_kernels::tensor::RowSplit,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.buffers.split_row(self.fabric.chips[0].session(), a, s)
+    }
+
+    fn read_view(
+        &mut self,
+        a: BufferId,
+        first_col: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.buffers.read_view(a, first_col, rows, cols)
     }
 
     fn gather_rows(

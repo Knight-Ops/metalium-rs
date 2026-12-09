@@ -4340,6 +4340,32 @@ where
             false => self.rep_op("eltwise", run),
         }
     }
+    fn split_row(
+        &mut self,
+        a: BufferId,
+        split: tt_kernels::tensor::RowSplit,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if self.any_local(&[Some(a)]) {
+            return self.local_op("split_row", |bf, s, m| bf.split_row(s, m.id(a)?, split));
+        }
+        self.rep_op("split_row", |bf, s, m| bf.split_row(s, m.id(a)?, split))
+    }
+    fn read_view(
+        &mut self,
+        a: BufferId,
+        first_col: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if self.any_local(&[Some(a)]) {
+            return self.local_op("read_view", |bf, _, m| {
+                bf.read_view(m.id(a)?, first_col, rows, cols)
+            });
+        }
+        self.rep_op("read_view", |bf, _, m| {
+            bf.read_view(m.id(a)?, first_col, rows, cols)
+        })
+    }
     fn gather_rows(
         &mut self,
         sources: &[BufferId],

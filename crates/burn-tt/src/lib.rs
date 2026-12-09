@@ -108,6 +108,8 @@ pub use trace::{
 /// Where a model's startup goes, stage by stage: [`tt_kernels::startup`].
 pub use tt_kernels::startup;
 pub use tt_kernels::tensor::Routed;
+#[doc(hidden)]
+pub use views::set_split_row;
 
 #[cfg(feature = "fusion")]
 pub type Tt = burn_fusion::Fusion<TtBackend>;

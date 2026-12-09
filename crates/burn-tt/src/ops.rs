@@ -3429,8 +3429,14 @@ pub mod float {
             ));
         }
         let dims = crate::tensor::stored_dims(&to)?;
+        let split = v.row_split(&from, &to).filter(|_| {
+            crate::views::split_row_on()
+                && v.src.buffer.storage == crate::storage::StorageFormat::F32
+        });
         let (id, dims) = if let Some(moves) = v.tile_moves(&from, &to) {
             crate::server::copy_blocks(tensor.device, v.src.buffer.id, moves, dims)
+        } else if let Some(s) = split {
+            crate::server::split_row(tensor.device, v.src.buffer.id, s)
         } else {
             let sources = (0..from.iter().product()).map(|f| v.at(&from, f)).collect();
             crate::server::repack(tensor.device, v.src.buffer.id, sources, dims)

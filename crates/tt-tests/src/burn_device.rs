@@ -912,6 +912,22 @@ fn sim_chips_factory(
             self.buffers
                 .eltwise_spread(&mut self.session, op, a, b, c, spread)
         }
+        fn split_row(
+            &mut self,
+            a: burn_tt::BufferId,
+            s: tt_kernels::tensor::RowSplit,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.split_row(&mut self.session, a, s)
+        }
+        fn read_view(
+            &mut self,
+            a: burn_tt::BufferId,
+            first_col: usize,
+            rows: usize,
+            cols: usize,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.read_view(a, first_col, rows, cols)
+        }
         fn gather_rows(
             &mut self,
             sources: &[burn_tt::BufferId],

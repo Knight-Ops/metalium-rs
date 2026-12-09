@@ -1237,6 +1237,52 @@ impl DramTensor {
         Ok(v)
     }
 
+    /// `[rows, cols]` (`rows` at most this tensor's) over this one-tile-row tensor's consecutive
+    /// tiles from tile column `first_col / 32`, **to be read**: a prefix of a row (a padded
+    /// vocabulary's logits narrowed to the real one, `[1, 201024]` to `[1, 200058]`) with nothing
+    /// copied. Where [`DramTensor::run_view`] is made to be written, this one leaves its parent's
+    /// claim as it is, and claims [`Pad::Undefined`] itself unless it ends where its parent does
+    /// (then its parent's claim): the datums past its last column or row are its parent's real
+    /// ones. Since it owns no slots, an op that needs zero padding repairs a copy of it, never its
+    /// tiles (`Session::meet`), so no repair writes the parent's columns. Freeing it frees nothing;
+    /// the caller keeps this tensor alive meanwhile.
+    pub fn read_view(&self, first_col: usize, rows: usize, cols: usize) -> Result<Self> {
+        let [rt, ct] = self.grid();
+        if rt != 1
+            || !(1..=self.rows).contains(&rows)
+            || first_col % 32 != 0
+            || cols == 0
+            || first_col + cols > self.cols
+        {
+            return Err(TensorError::Shape(format!(
+                "a [{rows}, {cols}] read view from column {first_col} of [{}, {}]",
+                self.rows, self.cols
+            )));
+        }
+        debug_assert!(first_col / 32 + cols.div_ceil(32) <= ct);
+        if self.placement.by_column.is_some() {
+            return Err(TensorError::Shape(
+                "a read view of a tensor laid by column: its tiles are named by its own grid"
+                    .into(),
+            ));
+        }
+        let claim = match rows == self.rows && first_col + cols == self.cols {
+            true => self.pad(),
+            false => Pad::Undefined,
+        };
+        let v = DramTensor {
+            rows,
+            cols,
+            elem: self.elem,
+            placement: self
+                .placement
+                .borrowed_tiles(first_col / 32, cols.div_ceil(32)),
+            pad: std::cell::Cell::new(claim),
+        };
+        v.set_pad(claim);
+        Ok(v)
+    }
+
     /// This tensor's slots under a second name that owns none of them: freeing it frees nothing
     /// (an op's result written into a tensor the caller holds).
     pub(crate) fn alias(&self) -> Self {
@@ -2579,30 +2625,17 @@ fn pack_rows_to(
     into: Option<&DramTensor>,
     units: usize,
 ) -> Result<Work> {
-    use tt_isa::dm::op;
-    let row_bytes = match t.elem {
-        Elem::F32 | Elem::BF16 => packed_row_bytes(t.format()),
-        other => {
-            return Err(TensorError::Elem {
-                op: "a packed row".into(),
-                got: other,
-                wants: Elem::F32,
-            })
-        }
-    };
+    let row_bytes = face_row_bytes(t, "a packed row")?;
     if !(1..=32).contains(&t.rows) || t.cols % 32 != 0 {
         return Err(TensorError::Shape(format!(
             "packed rows are [1 to 32, K] with K whole tiles, not [{}, {}]",
             t.rows, t.cols
         )));
     }
-    // Two writes a tile: a batch's side stays within `TRANSFER_SIDE_MAX`.
-    const GROUP: usize = 64;
     // A face is 16 face rows.
     let face = 16 * row_bytes;
     let (kt, rows) = (t.cols / 32, t.rows);
     let s = kt.div_ceil(32);
-    let stage = staging("packed row slots", GROUP.min(rows * kt))?;
     let out = match (into, alloc) {
         (Some(out), _) => out.clone(),
         (None, Some(alloc)) if rows == 1 => packed_row_tensor(alloc, kt, t.elem)?,
@@ -2615,16 +2648,77 @@ fn pack_rows_to(
         },
         (None, None) => unreachable!("a packed row is made or given"),
     };
-    let jobs = runs(rows * kt, units, GROUP)
+    let jobs = face_row_jobs(
+        t,
+        rows * kt,
+        |item| (item / kt, item % kt),
+        |item, half| {
+            let (r, kk) = (item / kt, item % kt);
+            let (dst, d) = (out.tile(r * s + kk / 32, 0), (kk % 32) as u64);
+            let f = 2 * (d / 16) + half;
+            Some((dst, TILE_DATA + f * face + (d % 16) * row_bytes))
+        },
+        units,
+        "packed row",
+    )?;
+    out.set_pad(Pad::Undefined);
+    let desc = crate::graph::OpDesc::new("pack_row", [t], [&out]);
+    Ok(Work { out, jobs, desc })
+}
+
+/// Bytes of one face row of `t`'s tiles ([`packed_row_bytes`]) for a move of whole face rows
+/// ([`pack_rows`], [`split_row`]): FP32 or BF16 for a packed row, any 32-bit element or BF16 for a
+/// split. A BFP tensor is refused: its exponents are shared along 16 datums of a face row, which
+/// one row's move cannot carry alone.
+fn face_row_bytes(t: &DramTensor, what: &str) -> Result<u64> {
+    let ok = match t.elem {
+        Elem::F32 | Elem::BF16 => true,
+        Elem::I32 | Elem::Bool => what == SPLIT_ROW,
+        _ => false,
+    };
+    if !ok {
+        return Err(TensorError::Elem {
+            op: what.into(),
+            got: t.elem,
+            wants: Elem::F32,
+        });
+    }
+    Ok(packed_row_bytes(t.format()))
+}
+
+const SPLIT_ROW: &str = "split row";
+
+/// The jobs of a move of one row of each of `n` source tiles of `t` ([`pack_rows`],
+/// [`split_row`]): item `q`'s source tile is `t.tile(r / 32, kk)` and its row `r % 32`
+/// (`source(q)` gives `(r, kk)`), read from that row's first face row on (faces `2 (r % 32 / 16)`
+/// and the next) into a slot of its own, then its two face rows written each where `dst(q, half)`
+/// says (a slot's range and the byte offset inside it), or not at all for `None`. Spread over
+/// `units`, at most 64 tiles a job (two writes a tile: a batch's side stays within
+/// `TRANSFER_SIDE_MAX`): B reads, NC writes ([`Step::Transfer`]), no kernel, so bit for bit.
+fn face_row_jobs(
+    t: &DramTensor,
+    n: usize,
+    source: impl Fn(usize) -> (usize, usize),
+    dst: impl Fn(usize, u64) -> Option<(DramRange, u64)>,
+    units: usize,
+    what: &'static str,
+) -> Result<Vec<Job>> {
+    use tt_isa::dm::op;
+    const GROUP: usize = 64;
+    let row_bytes = face_row_bytes(t, what)?;
+    let face = 16 * row_bytes;
+    let stage = staging("packed row slots", GROUP.min(n))?;
+    Ok(runs(n, units, GROUP)
         .into_iter()
         .map(|run| {
             let (mut read, mut write) = (Vec::new(), Vec::new());
             for (q, item) in run.enumerate() {
-                let (r, kk) = (item / kt, item % kt);
-                let (src, slot) = (t.tile(0, kk), stage + q as u64 * TILE_SLOT);
+                let (r, kk) = source(item);
+                let (src, slot) = (t.tile(r / 32, kk), stage + q as u64 * TILE_SLOT);
+                let r = (r % 32) as u64;
                 // Row `r` of faces `2 (r / 16)` and the next: the first's rows from `r` on, then
                 // the second's row `r` (row 0: face 0 whole, then face 1's first row).
-                let from = TILE_DATA + 2 * (r as u64 / 16) * face + (r as u64 % 16) * row_bytes;
+                let from = TILE_DATA + 2 * (r / 16) * face + (r % 16) * row_bytes;
                 read.push([
                     op::READ,
                     src.channel().index() as u32,
@@ -2635,14 +2729,15 @@ fn pack_rows_to(
                     0,
                     0,
                 ]);
-                let (dst, d) = (out.tile(r * s + kk / 32, 0), (kk % 32) as u64);
                 for half in 0..2u64 {
-                    let f = 2 * (d / 16) + half;
+                    let Some((to, at)) = dst(item, half) else {
+                        continue;
+                    };
                     write.push([
                         op::WRITE,
-                        dst.channel().index() as u32,
+                        to.channel().index() as u32,
                         0,
-                        (dst.offset() + TILE_DATA + f * face + (d % 16) * row_bytes) as u32,
+                        (to.offset() + at) as u32,
                         (slot + from + half * face) as u32,
                         row_bytes as u32,
                         0,
@@ -2651,14 +2746,161 @@ fn pack_rows_to(
                 }
             }
             vec![Step::Transfer {
-                what: "packed row",
+                what,
                 depth: 1,
                 batches: vec![TransferBatch { read, write }],
             }]
         })
-        .collect();
+        .collect())
+}
+
+/// [`split_row`]'s negative controls (`step312_split_row`). Process-wide; a gate's control,
+/// never a result.
+static PROBE_SPLIT_ROW: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// A [`split_row`] control ([`probe_split_row`]).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitRowProbe {
+    /// The move as built.
+    Off = 0,
+    /// Each face row lands one output row further on (a head off by one), the last row's in the
+    /// first.
+    RowShifted = 1,
+    /// Each source tile's two face rows land in each other's place.
+    HalvesSwapped = 2,
+}
+
+/// Turn a [`split_row`] control on, or off with [`SplitRowProbe::Off`].
+#[doc(hidden)]
+pub fn probe_split_row(p: SplitRowProbe) {
+    PROBE_SPLIT_ROW.store(p as u8, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// One source row's runs of `w` values laid out as the rows of a `[rows, w]` tensor
+/// ([`split_row`]): output row `j` is row `at[0]`'s columns `at[1] + j stride..at[1] + j stride +
+/// w`. `stride == w` is one run of `rows w` consecutive values (attention's heads split out of a
+/// one-row projection, `[1, h hd]` as `[h, hd]`); a wider stride takes every head's first `w`
+/// columns (Qwen3.5's queries, each head's `hd` beside its gate's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowSplit {
+    pub at: [usize; 2],
+    pub rows: usize,
+    pub w: usize,
+    pub stride: usize,
+}
+
+impl RowSplit {
+    /// One run of `rows w` values from `at`, in rows of `w`.
+    pub fn run(at: [usize; 2], rows: usize, w: usize) -> Self {
+        RowSplit {
+            at,
+            rows,
+            w,
+            stride: w,
+        }
+    }
+
+    /// The source columns it reads past `at[1]`: up to the last row's end.
+    fn span(&self) -> usize {
+        self.rows
+            .saturating_sub(1)
+            .saturating_mul(self.stride)
+            .saturating_add(self.w)
+    }
+
+    /// The source tiles [`split_row`] reads, counted from `at[1]`'s: those that hold a value it
+    /// takes, an entry each, which its units are spread over.
+    fn tiles(&self) -> Vec<usize> {
+        (0..self.span().div_ceil(32))
+            .filter(|kk| (0..2).any(|half| self.place(32 * kk + 16 * half).is_some()))
+            .collect()
+    }
+
+    /// Where source column `at[1] + x` goes, if anywhere: its output row and column.
+    fn place(&self, x: usize) -> Option<(usize, usize)> {
+        let (j, y) = (x / self.stride, x % self.stride);
+        (j < self.rows && y < self.w).then_some((j, y))
+    }
+}
+
+/// Row `s.at[0]`'s runs of `t` from column `s.at[1]` (a multiple of 32) laid out `[s.rows, s.w]`
+/// ([`RowSplit`]): attention's head split of a one-row projection, which changes the stored
+/// matrix, so no view in tiles holds it. `w` and the stride are multiples of 16, so every 16 datums
+/// of a source tile's face row land as one face row of the output, or nowhere; `w = 32` of a whole
+/// row is [`pack_row`]'s layout, in a tensor of `t`'s own slot size.
+///
+/// Spread over the source tiles that hold a value it takes, one entry a tile on `units`: each reads
+/// its row (one read) and writes its face rows into place (up to two `WRITE`s), B reading and NC
+/// writing ([`Step::Transfer`]), no kernel, as [`pack_rows`] moves. Where the per-element
+/// [`repack`] builds a job an output tile (a 24-head row's 4 tiles: 4 units, each reading 24
+/// source tiles), this spreads the same bytes over as many units as there are source tiles. Data
+/// movement only, so bit for bit, any 32-bit element or BF16; BFP is refused
+/// ([`face_row_bytes`]). The output's padding (past `w` columns in its last tile column, past
+/// `rows` rows) is not written: [`Pad::Undefined`].
+pub fn split_row(alloc: &mut DramAlloc, t: &DramTensor, s: RowSplit, units: usize) -> Result<Work> {
+    let row_bytes = face_row_bytes(t, SPLIT_ROW)?;
+    let RowSplit {
+        at: [r, c0],
+        rows,
+        w,
+        stride,
+    } = s;
+    if r >= t.rows
+        || c0 % 32 != 0
+        || rows == 0
+        || w == 0
+        || w % 16 != 0
+        || stride < w
+        || stride % 16 != 0
+        || c0 + s.span() > t.cols
+        || t.placement.by_column.is_some()
+    {
+        return Err(TensorError::Shape(format!(
+            "a split row: row {r} of [{}, {}] from column {c0} as {rows} rows of {w} a stride of \
+             {stride} apart (columns from a tile, w and the stride multiples of 16, the stride at \
+             least w, inside an interleaved tensor)",
+            t.rows, t.cols
+        )));
+    }
+    let face = 16 * row_bytes;
+    let out = DramTensor::alloc_elem(alloc, rows, w, t.elem)?;
+    let probe = PROBE_SPLIT_ROW.load(std::sync::atomic::Ordering::Relaxed);
+    // The source tiles that hold a value it takes (with a stride wider than `w`, a head's other
+    // columns may fill whole tiles).
+    let tiles = s.tiles();
+    let jobs = face_row_jobs(
+        t,
+        tiles.len(),
+        |q| (r, c0 / 32 + tiles[q]),
+        |q, half| {
+            let half = match probe == SplitRowProbe::HalvesSwapped as u8 {
+                true => 1 - half,
+                false => half,
+            };
+            // The source face row's first datum, counted from `c0`: its output row and column.
+            let (mut j, y) = s.place(32 * tiles[q] + 16 * half as usize)?;
+            if probe == SplitRowProbe::RowShifted as u8 {
+                j = (j + 1) % rows;
+            }
+            let f = 2 * ((j % 32) / 16) + (y % 32) / 16;
+            Some((
+                out.tile(j / 32, y / 32),
+                TILE_DATA + f as u64 * face + (j % 16) as u64 * row_bytes,
+            ))
+        },
+        units,
+        SPLIT_ROW,
+    );
+    let jobs = match jobs {
+        Ok(j) => j,
+        Err(e) => {
+            alloc.free(&out.placement);
+            return Err(e);
+        }
+    };
     out.set_pad(Pad::Undefined);
-    let desc = crate::graph::OpDesc::new("pack_row", [t], [&out]);
+    let desc = crate::graph::OpDesc::new("split_row", [t], [&out]);
     Ok(Work { out, jobs, desc })
 }
 

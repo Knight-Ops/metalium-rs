@@ -346,6 +346,18 @@ pub(crate) fn probing_row_stat() -> RowStatProbe {
     }
 }
 
+static REPAIR_VIEWS_IN_PLACE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The negative control of copy on repair (`step312_split_row`): with it on, a view whose
+/// padding an op needs zero (`Session::meet`) is filled in place like a tensor that owns its
+/// slots, instead of a copy, so a read view's repair writes its parent's datums past the view
+/// (`tensor::DramTensor::read_view`). **Corrupts the parent.** Process-wide; a gate's control.
+#[doc(hidden)]
+pub fn probe_repair_views_in_place(on: bool) {
+    REPAIR_VIEWS_IN_PLACE.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
 static PROBE_ROW_MISROUTE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -9325,6 +9337,23 @@ impl<T: Transport> Session<T> {
         )
     }
 
+    /// One row's runs of `t` laid out as the rows of a new tensor ([`tensor::split_row`],
+    /// [`tensor::RowSplit`]): a head split of a one-row projection, spread over as many units as it
+    /// has source tiles. Bit for bit; padding undefined.
+    pub fn split_row(
+        &mut self,
+        t: &DramTensor,
+        s: tensor::RowSplit,
+    ) -> Result<DramTensor, TensorError> {
+        // A job a run of source tiles: as many units as tiles, up to every unit.
+        let units = self.units.len().max(1);
+        let work = tensor::split_row(&mut self.dram_state()?.alloc, t, s, units)?;
+        let units = work.jobs.len().clamp(1, self.units.len().max(1));
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
     /// A `[1, n]` row of 32-bit datums folded into `dims` (`[ceil(n / cols), cols]`), the
     /// positions past `n` set to `fill`'s bits ([`tensor::fold_row`]): a wide row's tiles, one row
     /// of 32 each, as tiles of 32. Bit for bit; host work a few entries a row.
@@ -10926,7 +10955,7 @@ impl<T: Transport> Session<T> {
             return self.zero_packed_padding(t, format).map(Some);
         }
         let units = self.spread_for(tiles_of(t));
-        if t.placement.owned() {
+        if t.placement.owned() || REPAIR_VIEWS_IN_PLACE.load(std::sync::atomic::Ordering::Relaxed) {
             // A write in place like any other: a packed twin is dropped.
             self.drop_twin(t)?;
             let jobs = tensor::fill_pad(t, 0.0, units)?;
