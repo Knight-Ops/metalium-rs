@@ -66,6 +66,9 @@ pub use ops::norm::{rms_norm, rms_norm_count};
 #[doc(hidden)]
 pub use ops::rope::{rope, rope_as, rope_count};
 pub use ops::rounded::{attention_wide, matmul_as, matmul_wide, rms_norm_as, silu_mul_as};
+pub use ops::short_conv::conv_state_shift;
+#[doc(hidden)]
+pub use ops::short_conv::{conv_one_op, set_conv_one_op};
 pub use ops::{
     attention_sinks, attention_sinks_folded, fold_row, matmul_routed, matmul_routed_pair,
     routed_rows_max, set_accurate_matmul_slicing, set_argmax_row, set_attention_rows,

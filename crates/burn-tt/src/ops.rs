@@ -5260,6 +5260,7 @@ mod region;
 pub(crate) mod rope;
 pub(crate) mod rounded;
 mod scan;
+pub(crate) mod short_conv;
 mod sort;
 
 pub mod module {

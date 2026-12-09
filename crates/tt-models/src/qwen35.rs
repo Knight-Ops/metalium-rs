@@ -619,33 +619,7 @@ impl<B: Backend> GatedDeltaNet<B> {
         state: &mut Tensor<B, 3>,
         padding: Option<&Padding<B>>,
     ) -> Tensor<B, 3> {
-        let [n, t, c] = x.dims();
-        let taps = self.taps();
-        let [_, kernel, _] = taps.dims();
-        let dtype = taps.dtype();
-        let padded = Tensor::cat(vec![state.clone(), x.cast(dtype)], 1);
-        let past = kernel - 1;
-        *state = match padding {
-            None => padded.clone().slice([0..n, t..t + past, 0..c]),
-            // Rows `last + 1 ..= last + past` of `[state, x]`: the inputs that end at the
-            // prompt's last token, selected by a tensor so the shapes do not depend on it.
-            Some(p) => padded
-                .clone()
-                .reshape([past + t, c])
-                .select(0, p.conv_rows.clone())
-                .reshape([n, past, c]),
-        };
-        // `out[i] = sum_j taps[j] padded[i + j]` (a cross-correlation, as `conv1d`): for one token,
-        // its window times the taps summed over the window, two ops; for more, in tap order.
-        if t == 1 {
-            return silu((padded * taps).sum_dim(1));
-        }
-        let tap = |j: usize| taps.clone().slice([0..1, j..j + 1, 0..c]);
-        let mut out = padded.clone().slice([0..n, 0..t, 0..c]) * tap(0);
-        for j in 1..kernel {
-            out = out + padded.clone().slice([0..n, j..j + t, 0..c]) * tap(j);
-        }
-        silu(out)
+        crate::short_conv::silu(x, state, self.taps(), padding.map(|p| &p.conv_rows))
     }
 
     /// The taps as rows, `[1, conv_kernel, conv_dim]`.

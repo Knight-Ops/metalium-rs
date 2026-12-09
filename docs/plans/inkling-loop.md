@@ -387,7 +387,7 @@ at the bench's 64 positions.
 3. **C2's remainder, a row gather's padding declared zero** (backlog row): predicted -2.0 to -2.5 ms (2.5-3.1%) on
    both, now over the 1% line; small code, Qwen4's hyper-connections the second workload. **Next on the card.**
 4. ~~Shared-input projections as one product~~: **killed 2026-12-09** (projections first -0.48%, joined +0.56%, `1796838662`-`1796839537`; failed-approaches).
-5. The short convolution as one op (backlog): -1.5 to -2.5 ms; Gated DeltaNet (Qwen3.5, Qwen4) the second workload.
+5. ~~The short convolution as one op~~: **kept as C8 2026-12-09** (-1.88% one card, -1.73% two).
 6. C7 (two cards, zero blocks skipped): the routed products' +5.0 ms; blocked on the BFP8 multi-slot fill corruption.
 
 ### C1. Planned residency on mesh traces
@@ -802,6 +802,48 @@ at the bench's 64 positions.
 - **Status: built, ttsim only.** Next, on the cards: `step315_split_barrier` on card 0, then the one-card ABBA of
   `inkling_traced_generation` with `TT_SPLIT_BARRIER=1` against unset (equal trace digests: the traces do not change),
   then two cards (`TT_TOPOLOGY=tp:0,1 TT_INKLING_EXPERTS=bfp8`), and `step12_mnist` (execution order).
+### C8. The short convolution's state shifted in place
+
+- **Span (Phase 1, 2026-12-09, P1 `1796827025` one card / P2 `1796827487` two, performance contract):** every short
+  convolution (Inkling's four a layer's block: the message, `k`, `v` and output convolutions) ends its traced step with a
+  write-back of its new state, `cat(state, x).narrow(1, t, k - 1)` copied into the donated state's buffer: **96 entries
+  a step, 2.08 ms one card (barrier 0.23 ms), 2.07 ms two**, each `native repack + copy_into list`. The convolutions' own
+  window and sum (168 / 144 entries, 3.13 / 2.66 ms) are left as they are.
+- **Bound:** the 96 entries leave, their rows moved inside an entry the step already has: **-1.5 to -1.8 ms one card**
+  (the entries' 2.08 ms less the moved rows, 3 rows of F32 a convolution), about the same on two. Over the ~0.8 ms stop
+  line.
+- **Second workload:** Gated DeltaNet's convolution (Qwen3.5-4B, Qwen4's GDN layers) and Qwen4's PLE dilated
+  convolution, through the same helper (`tt_models::short_conv`).
+- **Contract:** bit for bit in both contracts: the op moves rows and computes nothing (ADR 0005).
+- **Built (2026-12-09, ttsim only, worktree `agent-afb4c838467b0e8d1`):**
+  - `tt_kernels::tensor::write_row_runs` / `Session::write_row_runs`: runs of whole rows from one GDDR tensor into
+    another in place, face rows through one staging slot a tile (`l1::Requirements`), padding by `RowRunWrite`
+    (`OpPadding`); refuses rows written twice, a packed dtype, out-of-range runs, a non-owned destination.
+  - `burn_tt::conv_state_shift(state, window, from)`: writes `window[:, from..from + k - 1]` over a donated F32 state
+    in place (`server::write_row_runs_into`, a new write generation; one card, mesh, and two cards' replicated state on
+    `TpEngine`); a fusion custom op on `Tt`. `None` (the caller composes) where it does not apply: knob off, not
+    donated, not plain GDDR F32, a state split over two cards.
+  - `tt_models::short_conv::{window, advance, residual, silu}`: Inkling's convolutions, Gated DeltaNet's (Qwen3.5,
+    Qwen4) and Qwen4's PLE convolution now share one helper; `advance` takes the shift and falls back to the slice.
+  - **Knob (temporary, removed after the ABBA):** `TT_CONV_ONE_OP=0` composes as before; on by default (bit for bit);
+    `burn_tt::set_conv_one_op` (`#[doc(hidden)]`).
+- **Gate `step318_short_conv` (ttsim, 5 tests):** kernels 2, 4 and 5, channels 40 to 8,192 (ragged), five tokens and
+  one, a batch of two sequences, the first steps from a zero state; eager and traced with planned residency (the plan
+  taken); burn-flex's states (and outputs for the plain sum) and the composition's outputs and states bit for bit; on
+  `Tt` and `TtBackend`; two cards (`TpEngine`); special values moved exactly; negative controls (a shift one row off, a
+  skipped write) differ; a `SMOKE` entry (its one-card tests on silicon). **Toy blocks (MEASURE):** an Inkling block (4 convolutions, half Inkling's widths) **7 -> 5
+  runs on `TtBackend`, 5 -> 3 on `Tt`**, no write-back left; a Gated DeltaNet block **4 -> 3 / 5 -> 4**.
+- **Predicted:** -1.5 to -1.8 ms one card (1.9-2.3%), the same on two. **Kill line:** 1%.
+- **Risk:** low-medium: the face-row moves are the transfer records `copy_into` already sends; the shift writes the
+  buffer the step's window read earlier (the barrier analysis orders it by its moves, ttsim bit for bit). **Gates:**
+  `step318_short_conv`, `step278_inkling`'s toys, the standard set.
+- [x] **Kept (2026-12-09), on by default**, `TT_CONV_ONE_OP` deleted (`burn_tt::set_conv_one_op` stays for step318).
+  Performance contract, ABBA, measured before P0 landed (the branch's base):
+  - one card, BFP4: 71.722 / 73.118 / 73.091 / 71.737 ms (`1796839942`-`1796840504`): **-1.38 ms (-1.88%)**
+    (bound 1.5-1.8);
+  - two cards, BFP8: 76.875 / 78.319 / 78.206 / 76.948 ms (`1796840675`-`1796841525`): **-1.35 ms (-1.73%)**;
+  - `step318_short_conv` 4 of 4 on card 0. The traces change (one card's `Step` 3.81M -> 3.68M words), as expected.
+
 
 ### Backlog (under 3% on today's data; each with its promotion condition)
 
@@ -809,7 +851,6 @@ at the bench's 64 positions.
 |---|---|---|---|
 | A row gather's padding declared zero (C2's remainder) | 120 refills of `S` a step before `P S`: 2.32 ms alone + part of 27 merged entries; upper bound -2.66 ms (-3.34%, `1796759542` against `1796759720`) | The fill moves into the gather at the mover's per-datum `FILL` cost: -2.0 to -2.5 ms predicted | A fast row-only `FILL` in the mover (the padding rows' face tails as contiguous stores, ~1k cycles a tile instead of ~8k), measured with the other fills it would speed (the 48 L2-clip entries' fills); Qwen4's hyper-connection reads (the same stacked gather) as the second workload |
 | Two-card MoE glue: the id remap and the halves' sum fused | remap +0.7 ms in the router entry, exchanges 0.67 ms, ~1.4 ms in all (P2, meter) | Predicted 4.7 ms; measured 1.4; after C1 ~1.1 (router entry 3.83 against one card's 3.32, exchanges 0.59, `1796757350`) | A later re-profile shows it larger |
-| The short convolution as one op with its state in place | 5.13 ms one card, 3.73 two | -1.5 to -2.5 ms | Gated DeltaNet's convolution (Qwen3.5, Qwen4) shares it: promote as their card |
 | Shared-input projections as one product | -2 to -3 ms | Borderline | C4 lands and the barriers are what remains |
 | Relative bias rows into the attention op | 1.67 ms | Under 3% | |
 | The router's logits as a native F32 row-by-matrix product | 1.7 ms (inkling-speed 1d) | Under 3% | |
@@ -861,6 +902,7 @@ Take the top card and run it through this checklist. A card is one change: one v
 - [x] C2 (2026-12-08): to the backlog, its first measurement under the kill line (section 3).
 - [x] C6 (2026-12-08): killed, -2.47% on one card (section 3).
 - [x] C3 (2026-12-08): kept, a prefill -12.3% on two cards and -12.0% on one, decode unchanged (section 3).
+- [ ] C8 (2026-12-09): built on ttsim (section 3), bound -1.5 to -1.8 ms; the ABBA on silicon is the owner's.
 - [ ] Pick the top-ranked card (C4). Re-read its failed-approaches check.
 - [ ] Isolate it: its op's own gate (`stepNNN`) on ttsim when it adds mover or firmware behaviour, then card 0; for
   C1, C3 and C7, cards 0 and 1.

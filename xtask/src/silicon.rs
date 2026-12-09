@@ -586,6 +586,9 @@ pub const SMOKE: &[&str] = &[
     // A decode step's keys and values, a head a row, written into a position-major cache's row by
     // one segment scatter, no repack (inkling-loop.md C6).
     "step309_kv_write_segments::",
+    // A short convolution's state advanced in place by one row run write, no write-back
+    // (inkling-loop.md C8); its two-card test is ttsim's only.
+    "step318_short_conv::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",
     "step174_trace_footprint::",

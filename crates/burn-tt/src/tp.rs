@@ -4446,6 +4446,24 @@ where
         })?;
         Ok(())
     }
+    fn write_row_runs(
+        &mut self,
+        table: BufferId,
+        src: BufferId,
+        runs: &[(usize, usize, usize)],
+    ) -> Result<(), TtError> {
+        // A replicated state only (a short convolution's): each card writes its own copy. One
+        // placed in parts is refused before anything runs, and its caller composes.
+        if !matches!(self.placed.get(&table), Some(Placed::Rep(_))) {
+            return Err(TtError::unsupported(
+                "tensor parallelism: row runs written into a state that is not replicated",
+            ));
+        }
+        self.each("row runs", |bf, s, m| {
+            bf.write_row_runs(s, m.id(table)?, m.id(src)?, runs)
+        })?;
+        Ok(())
+    }
     fn copy_into(&mut self, src: BufferId, dst: BufferId) -> Result<(), TtError> {
         // A state placed by heads written back over one placed alike: each card its part.
         if let (Some(sp), Some(dp)) = (self.one_part(src), self.one_part(dst)) {

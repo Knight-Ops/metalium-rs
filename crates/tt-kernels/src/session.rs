@@ -9809,6 +9809,33 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
+    /// Runs of rows of `src` over rows of `dst`, in place ([`tensor::write_row_runs`]): `(d, s,
+    /// n)` makes `dst` rows `d..d + n` `src` rows `s..s + n`. A short convolution's state
+    /// advanced by a step, its window's last rows over the state's own, a face band's rows one
+    /// read and one write a face column. Nothing queued for what it refuses.
+    pub fn write_row_runs(
+        &mut self,
+        dst: &DramTensor,
+        src: &DramTensor,
+        runs: &[(usize, usize, usize)],
+    ) -> Result<(), TensorError> {
+        use tensor::OpPadding;
+        let mut tile_rows: Vec<usize> = runs
+            .iter()
+            .flat_map(|&(_, s, n)| s / 32..(s + n.max(1) - 1) / 32 + 1)
+            .collect();
+        tile_rows.sort_unstable();
+        tile_rows.dedup();
+        let units = self.spread_for(tile_rows.len() * dst.grid()[1]);
+        let jobs = tensor::write_row_runs(dst, src, runs, units)?;
+        self.drop_twin(dst)?;
+        // In place, but `dst`'s rows are only written: the rest of it is not moved.
+        let desc = crate::graph::OpDesc::new("write_row_runs", [src], [dst]);
+        self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
+        dst.set_pad(tensor::RowRunWrite.produces(&[dst, src]));
+        Ok(())
+    }
+
     /// A copy of `t` with rows of `value` written over some of its rows: `(d, s)`
     /// puts `value`'s row `s` at row `d` ([`tensor::write_rows`] over a tile copy,
     /// [`Session::copy`]). Burn's `slice_assign` of whole rows, a cache write:

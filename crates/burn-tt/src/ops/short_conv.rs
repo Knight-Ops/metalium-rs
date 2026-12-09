@@ -1,0 +1,183 @@
+//! A short (causal depthwise) convolution's state advanced in place (`docs/plans/inkling-loop.md`,
+//! the short convolution as one op with its state in place).
+//!
+//! A decode step's convolution reads its window `[state, x]` (a `cat`, `[n, past + t, c]`), takes
+//! its taps over it (the model's arithmetic, untouched), and leaves the window's last `past` rows
+//! as the next step's state. Composed, that state is a row view of the window: a traced step then
+//! repacks it into a buffer of its own and copies that over the state after the step, two more
+//! ops a state (Inkling: 96 entries, ~2 ms a step on one card, profile `1796827025`). Here the
+//! window's rows are written over the state's own buffer by one op (`Session::write_row_runs`)
+//! where the open capture owns the state ([`crate::server::donate`]), so the step's result is the
+//! state's buffer and the trace needs neither the repack nor the write-back. The bits are the
+//! composition's: the same rows, moved, not computed. Elsewhere (an eager step, a state the
+//! capture does not own, a shape or storage the op does not take) the caller composes.
+
+use burn_backend::{DType, TensorMetadata};
+
+use crate::tensor::{DramRef, TtTensor};
+
+/// Whether the state shift is written in place ([`set_conv_one_op`]): on (inkling-loop C8, kept
+/// 2026-12-09: -1.88% one card, -1.73% two); off only for gates' comparisons.
+fn knob() -> &'static std::sync::atomic::AtomicBool {
+    static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    &ON
+}
+
+/// Turn the in-place state shift off (or back on), process-wide: off, the state is the
+/// window's row view and a traced step writes it back after the step, as before it. For gates'
+/// comparisons only.
+#[doc(hidden)]
+pub fn set_conv_one_op(on: bool) {
+    knob().store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether the in-place state shift is on ([`set_conv_one_op`]).
+#[doc(hidden)]
+pub fn conv_one_op() -> bool {
+    knob().load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// `state` (`[n, past, c]`) written in place with rows `from..from + past` of each batch row of
+/// `window` (`[n, w, c]`), as one op, when the open capture owns `state` and both are 32-bit
+/// buffers on the card. `None` for anything else, nothing queued: the caller takes the
+/// window's rows as a view.
+pub(crate) fn shift_tt(state: &TtTensor, window: &TtTensor, from: usize) -> Option<TtTensor> {
+    if !conv_one_op() || state.device != window.device || state.dtype() != window.dtype() {
+        return None;
+    }
+    let (ss, ws) = (state.shape().to_vec(), window.shape().to_vec());
+    let [n, past, c] = <[usize; 3]>::try_from(ss.as_slice()).ok()?;
+    let [wn, w, wc] = <[usize; 3]>::try_from(ws.as_slice()).ok()?;
+    if n != wn || c != wc || past == 0 || from + past > w || c == 0 {
+        return None;
+    }
+    let words =
+        |t: &TtTensor| t.is_storable() && t.storage_format() == crate::storage::StorageFormat::F32;
+    if !words(state) || !words(window) || !crate::server::supports_dram(state.device) {
+        return None;
+    }
+    // The state: a buffer of its own, plain, the open capture's to write.
+    let s = state.dram()?.clone();
+    if s.transposed
+        || s.buffer.parent.is_some()
+        || [s.buffer.rows, s.buffer.cols] != [n * past, c]
+        || crate::server::donated_since(s.buffer.id).is_none()
+    {
+        return None;
+    }
+    let v = super::plain_dram(window);
+    if v.buffer.storage != crate::storage::StorageFormat::F32
+        || [v.buffer.rows, v.buffer.cols] != [n * w, c]
+    {
+        return None;
+    }
+    let runs: Vec<(usize, usize, usize)> = (0..n).map(|b| (b * past, b * w + from, past)).collect();
+    let _op = crate::report::enter("conv/state shift", true);
+    let generation =
+        match crate::server::write_row_runs_into(state.device, s.buffer.id, v.buffer.id, runs) {
+            Ok(g) => g,
+            // Refused before anything ran (a state placed in parts on two cards): composed.
+            Err(crate::TtError::Unsupported { .. }) => return None,
+            Err(e) => crate::unsupported::fail("conv state shift", e),
+        };
+    crate::report::made(true);
+    Some(TtTensor::on_device(
+        DramRef::of(s.buffer.clone(), false, generation),
+        state.shape(),
+        state.dtype(),
+        state.device,
+    ))
+}
+
+/// The window's rows `from..from + past` as the next state: [`shift_tt`] where it applies, else
+/// what `narrow` makes of the window (the composition).
+#[cfg(feature = "fusion")]
+fn shift_or_slice(state: TtTensor, window: TtTensor, from: usize) -> TtTensor {
+    if let Some(t) = shift_tt(&state, &window, from) {
+        return t;
+    }
+    let shape = window.shape().to_vec();
+    let past = state.shape().to_vec()[1];
+    let slices = [
+        burn_backend::Slice::new(0, Some(shape[0] as isize), 1),
+        burn_backend::Slice::new(from as isize, Some((from + past) as isize), 1),
+        burn_backend::Slice::new(0, Some(shape[2] as isize), 1),
+    ];
+    super::float::float_slice(window, &slices)
+}
+
+/// A short convolution's next state, `window.narrow(1, from, past)` (`state` `[n, past, c]`,
+/// `window` `[n, w, c]`, the step's `[state, x]`), written over `state`'s own buffer by one op
+/// where a traced step owns the state (its replay then needs no write-back), on `TtBackend` and
+/// `Tt`. Call it after the step's last read of `state` (the window's `cat`) and, for the fewest
+/// barriers, after the arithmetic that reads the window: the shift then joins the run its next
+/// op begins. `None` on another backend, with the shift turned off ([`set_conv_one_op`]) or for
+/// a dtype or rank it does not take: the caller narrows the window.
+pub fn conv_state_shift<B: burn_backend::Backend>(
+    state: &burn_tensor::Tensor<B, 3>,
+    window: &burn_tensor::Tensor<B, 3>,
+    from: usize,
+) -> Option<burn_tensor::Tensor<B, 3>> {
+    use burn_tensor::{Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    let [n, past, c] = state.dims();
+    let [wn, w, wc] = window.dims();
+    if !conv_one_op()
+        || state.dtype() != window.dtype()
+        || !matches!(state.dtype(), DType::F32 | DType::BF16)
+        || n != wn
+        || c != wc
+        || past == 0
+        || from + past > w
+    {
+        return None;
+    }
+    // In `Tt`'s fusion stream: one custom op, after the window's readers queued before it, run
+    // on `TtBackend` where the stream reaches it: in place where it can be, else the slice.
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        let f = |t: &Tensor<B, 3>| -> Option<burn_fusion::FusionTensor<crate::fusion::TtFusionRuntime>> {
+            let t: Tensor<crate::Tt, 3> = cast(t.clone())?;
+            match t.into_primitive() {
+                TensorPrimitive::Float(x) => Some(x),
+                _ => None,
+            }
+        };
+        let (fs, fw) = (f(state)?, f(window)?);
+        let out = crate::fusion::custom::register(
+            "burn-tt:conv_state_shift",
+            vec![fs, fw],
+            &[(burn_backend::Shape::new([n, past, c]), state.dtype())],
+            std::sync::Arc::new(move |desc, h| {
+                let ([s, w], [out]) = desc.as_fixed::<2, 1>();
+                let s = h.get_float_tensor::<crate::TtBackend>(s);
+                let w = h.get_float_tensor::<crate::TtBackend>(w);
+                let y = shift_or_slice(s, w, from);
+                h.register_float_tensor::<crate::TtBackend>(&out.id, y);
+            }),
+        );
+        return cast(Tensor::<crate::Tt, 3>::from_primitive(
+            TensorPrimitive::Float(out.into_iter().next()?),
+        ));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
+        return None;
+    }
+    let f = |t: &Tensor<B, 3>| -> Option<TtTensor> {
+        let t: Tensor<crate::TtBackend, 3> = cast(t.clone())?;
+        match t.into_primitive() {
+            TensorPrimitive::Float(x) => Some(x),
+            _ => None,
+        }
+    };
+    let y = shift_tt(&f(state)?, &f(window)?, from)?;
+    cast(Tensor::<crate::TtBackend, 3>::from_primitive(
+        TensorPrimitive::Float(y),
+    ))
+}

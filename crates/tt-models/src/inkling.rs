@@ -1236,55 +1236,6 @@ impl<B: Backend> Gate<B> {
     }
 }
 
-/// A depthwise causal convolution of `x` (`[1, t, c]`) after the `kernel - 1` inputs in `state`
-/// (`[1, kernel - 1, c]`), whose taps are `taps` (`[1, kernel, c]`, row `j` the window's `j`th input,
-/// the oldest first) plus, for each token, `extra(j)` (`[1, t, c]`, the dynamic taps), plus `x`,
-/// divided by `scale`; `state` becomes the last `kernel - 1` inputs (or what `carry` selects of
-/// `[state, x]`'s rows: a padded chunk's). One token's window is one product and one sum.
-fn convolve<B: Backend>(
-    x: Tensor<B, 3>,
-    state: &mut Tensor<B, 3>,
-    taps: Tensor<B, 3>,
-    extra: Option<&dyn Fn(usize) -> Tensor<B, 3>>,
-    scale: f64,
-    carry: Option<&Tensor<B, 1, Int>>,
-) -> Tensor<B, 3> {
-    let [n, t, c] = x.dims();
-    let [_, kernel, _] = taps.dims();
-    let past = kernel - 1;
-    let x = x.cast(DType::F32);
-    let padded = Tensor::cat(vec![state.clone(), x.clone()], 1);
-    *state = match carry {
-        None => padded.clone().narrow(1, t, past),
-        Some(rows) => padded
-            .clone()
-            .reshape([past + t, c])
-            .select(0, rows.clone())
-            .reshape([n, past, c]),
-    };
-    let out = if t == 1 {
-        let taps = match extra {
-            None => taps,
-            Some(extra) => taps + Tensor::cat((0..kernel).map(extra).collect(), 1),
-        };
-        (padded * taps).sum_dim(1)
-    } else {
-        let tap = |j: usize| {
-            let row = taps.clone().narrow(1, j, 1);
-            match extra {
-                None => row,
-                Some(extra) => row + extra(j),
-            }
-        };
-        let mut out = padded.clone().narrow(1, 0, t) * tap(0);
-        for j in 1..kernel {
-            out = out + padded.clone().narrow(1, j, t) * tap(j);
-        }
-        out
-    };
-    (out + x).div_scalar(scale)
-}
-
 impl<B: Backend> Conv<B> {
     /// `(conv(x) + x) / sqrt(kernel + 1)` (`Inkling2LoopShortConvolution`).
     fn forward(
@@ -1298,7 +1249,7 @@ impl<B: Backend> Conv<B> {
             .as_ref()
             .map_or_else(|| taps_of(&self.weight), |t| t.val());
         let kernel = taps.dims()[1];
-        convolve(x, state, taps, None, ((kernel + 1) as f64).sqrt(), carry)
+        crate::short_conv::residual(x, state, taps, None, ((kernel + 1) as f64).sqrt(), carry)
     }
 }
 
@@ -1325,7 +1276,14 @@ impl<B: Backend> KvConv<B> {
         let this = prepared.as_ref().unwrap_or(self);
         let taps = this.taps.as_ref().expect("prepared").val();
         let Some(proj) = &self.weight_proj else {
-            return convolve(x, state, taps, None, ((k + 1) as f64).sqrt(), carry);
+            return crate::short_conv::residual(
+                x,
+                state,
+                taps,
+                None,
+                ((k + 1) as f64).sqrt(),
+                carry,
+            );
         };
         let [_, t, c] = x.dims();
         let kh = cfg.kv_heads;
@@ -1340,7 +1298,7 @@ impl<B: Backend> KvConv<B> {
             let heads = this.heads.as_ref().expect("prepared").val();
             let lags = dynamic.flip([3]).swap_dims(2, 3).reshape([1, k, kh, 1]);
             let taps = (heads + lags).reshape([1, k, c]);
-            return convolve(x, state, taps, None, scale, carry);
+            return crate::short_conv::residual(x, state, taps, None, scale, carry);
         }
         let extra = |j: usize| {
             dynamic
@@ -1349,7 +1307,7 @@ impl<B: Backend> KvConv<B> {
                 .expand([1, t, kh, per_head])
                 .reshape([1, t, c])
         };
-        convolve(x, state, taps, Some(&extra), scale, carry)
+        crate::short_conv::residual(x, state, taps, Some(&extra), scale, carry)
     }
 }
 

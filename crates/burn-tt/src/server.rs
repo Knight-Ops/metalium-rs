@@ -526,6 +526,17 @@ pub trait Engine {
     ) -> Result<(), TtError> {
         Err(unsupported())
     }
+    /// `table`'s rows written in place from `src`'s, a run `(d, s, n)` its rows `d..d + n` from
+    /// `src`'s `s..s + n` (`Session::write_row_runs`): a short convolution's state advanced by a
+    /// step.
+    fn write_row_runs(
+        &mut self,
+        _table: BufferId,
+        _src: BufferId,
+        _runs: &[(usize, usize, usize)],
+    ) -> Result<(), TtError> {
+        Err(unsupported())
+    }
     /// The sum over rows of `a`, `[1, cols]`, left on the device.
     fn sum_rows(&mut self, _a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
@@ -2067,6 +2078,19 @@ impl DramBuffers {
         };
         s.scatter_rows_into_block(&tt, ti, block, column)
             .map_err(TtError::from)
+    }
+
+    /// [`Session::write_row_runs`]: `dst`'s rows written in place from `src`'s, 32-bit buffers
+    /// both (a short convolution's state, its window).
+    pub fn write_row_runs<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        dst: BufferId,
+        src: BufferId,
+        runs: &[(usize, usize, usize)],
+    ) -> Result<(), TtError> {
+        let (td, ts) = (self.get(dst)?.clone(), self.get(src)?.clone());
+        s.write_row_runs(&td, &ts, runs).map_err(TtError::from)
     }
 
     /// [`Session::scatter_row_segments_into`]: a 32-bit table, or a BF16 one (a BF16 KV cache);
@@ -5758,6 +5782,15 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.scatter_row_segments_into(&mut *self.session, table, indices, values)
     }
+    fn write_row_runs(
+        &mut self,
+        table: BufferId,
+        src: BufferId,
+        runs: &[(usize, usize, usize)],
+    ) -> Result<(), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.write_row_runs(&mut *self.session, table, src, runs)
+    }
     fn device_traffic(&mut self) -> Option<tt_device::Traffic> {
         Some(self.session.device().traffic())
     }
@@ -6125,13 +6158,44 @@ fn write_rows_in_place(
             None => engine.scatter_row_segments_into(table, indices, values),
         }
     })?;
+    Ok(next_generation(table))
+}
+
+/// `table`'s write generation after one more write in place.
+fn next_generation(table: BufferId) -> u64 {
     let mut g = locked(&GENERATIONS);
     let n = g
         .get_or_insert_with(Default::default)
         .entry(table)
         .or_insert(0);
     *n += 1;
-    Ok(*n)
+    *n
+}
+
+/// [`Engine::write_row_runs`] into `table`, a state of the open capture ([`donate`]), in place:
+/// a short convolution's state advanced by the step, its window's rows over its own. Returns
+/// the write's generation of `table`, as [`scatter_rows_into`] does. An engine's refusal (a
+/// state placed in parts on two cards) is returned before anything runs.
+pub(crate) fn write_row_runs_into(
+    device: TtDevice,
+    table: BufferId,
+    src: BufferId,
+    runs: Vec<(usize, usize, usize)>,
+) -> Result<u64, TtError> {
+    if donated_since(table).is_none() {
+        return Err(TtError::Device(format!(
+            "buffer {table} is not state of the open capture: it is not written in place"
+        )));
+    }
+    run(device, move |engine, ids| {
+        // As `write_rows_in_place`: a failed capture is refused at its end, the write skipped.
+        if engine.capture_failed() {
+            return Ok(());
+        }
+        ids.healthy()?;
+        engine.write_row_runs(ids.get(table)?, ids.get(src)?, &runs)
+    })?;
+    Ok(next_generation(table))
 }
 
 pub fn copy_into(device: TtDevice, src: BufferId, dst: BufferId) -> Result<(), TtError> {
@@ -7066,6 +7130,15 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     ) -> Result<(), TtError> {
         let bufs = &mut self.buffers;
         bufs.scatter_row_segments_into(self.fabric.chips[0].session(), table, indices, values)
+    }
+    fn write_row_runs(
+        &mut self,
+        table: BufferId,
+        src: BufferId,
+        runs: &[(usize, usize, usize)],
+    ) -> Result<(), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.write_row_runs(self.fabric.chips[0].session(), table, src, runs)
     }
     fn mesh_execution(&mut self) -> Option<tt_kernels::shard::FabricExecution> {
         Some(self.fabric.execution().clone())
