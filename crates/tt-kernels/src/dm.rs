@@ -371,13 +371,13 @@ impl<N: NocId> DataMover<N> {
                 env("TT_STREAM_CAP_BF16", dm::STREAM_CAP_BF16_DEFAULT),
             );
             d.write32(w, tile, mover.at(dm::STREAM_CAP), caps)?;
-            // Split barriers (`dm::SPLIT_BARRIERS`): off, or `TT_SPLIT_BARRIER=1` (a temporary
-            // knob, inkling-loop.md P0, until the card ABBA); a session re-applies its own setting.
+            // Split barriers (`dm::SPLIT_BARRIERS`, on by default); a session re-applies its own
+            // setting.
             d.write32(
                 w,
                 tile,
                 mover.at(dm::SPLIT_BARRIERS),
-                u32::from(split_barriers_env()),
+                u32::from(SPLIT_BARRIERS_DEFAULT),
             )?;
             d.write32(w, tile, mover.at(dm::SPLIT_EARLY), 0)?;
         }
@@ -1322,12 +1322,10 @@ pub fn check_pair(entries: &[[u32; 8]]) -> std::result::Result<(), u32> {
     each(&entries[1 + readers..], true)
 }
 
-/// `TT_SPLIT_BARRIER=1`: split barriers on from a mover's start (`tt_isa::dm::SPLIT_BARRIERS`). A
-/// temporary knob (`docs/plans/inkling-loop.md`, P0 per-entry barrier and control), off by default
-/// until the card ABBA; anything but `1` is off.
-pub fn split_barriers_env() -> bool {
-    std::env::var("TT_SPLIT_BARRIER").is_ok_and(|v| v == "1")
-}
+/// Split barriers from a mover's start (`tt_isa::dm::SPLIT_BARRIERS`): on (`docs/plans/inkling-loop.md`
+/// P0, kept 2026-12-09: -2.73% one card, -2.64% two). A session turns them off only for gates
+/// comparing the two (`Session::set_split_barriers`).
+pub const SPLIT_BARRIERS_DEFAULT: bool = true;
 
 #[cfg(test)]
 mod l1_writes {

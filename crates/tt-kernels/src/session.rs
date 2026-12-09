@@ -3206,8 +3206,8 @@ impl<T: Transport> Session<T> {
             capture_twins: Vec::new(),
             // `TT_BARRIER_RELEASE=0`: every unit polls unit 0's counter, as before.
             barrier_release: std::env::var("TT_BARRIER_RELEASE").map_or(true, |v| v != "0"),
-            // `TT_SPLIT_BARRIER=1`: B arrives at once and waits later (inkling-loop.md P0).
-            split_barriers: crate::dm::split_barriers_env(),
+            // B arrives at once and waits later (inkling-loop.md P0, kept).
+            split_barriers: crate::dm::SPLIT_BARRIERS_DEFAULT,
             // `TT_BARRIER_PRUNE=0`: a capture keeps every barrier.
             barrier_prune: std::env::var("TT_BARRIER_PRUNE").map_or(true, |v| v != "0"),
             last_prune: None,
@@ -5756,8 +5756,8 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
-    /// Split each barrier on every unit's B mover (`tt_isa::dm::SPLIT_BARRIERS`; off by default,
-    /// `TT_SPLIT_BARRIER=1` on; a temporary knob, `docs/plans/inkling-loop.md` P0): B arrives at
+    /// Split each barrier on every unit's B mover (`tt_isa::dm::SPLIT_BARRIERS`; on by default,
+    /// `docs/plans/inkling-loop.md` P0, kept 2026-12-09; off only for gates): B arrives at
     /// once and waits only before the first later entry that is not its own control
     /// (`tt_isa::dm::split_early`), so the next op's start runs under the release, and unit 0 checks
     /// its counter between those entries. The same lists and traces, run bit for bit as without it
@@ -5990,12 +5990,8 @@ impl<T: Transport> Session<T> {
                     b.set_prefetch_cap(dev, r.window(), cap)?;
                 }
                 b.set_split_barriers(dev, r.window(), *split_barriers)?;
-                if *split_barriers && b.stamps() && u == 0 {
-                    eprintln!(
-                        "session: split barriers (TT_SPLIT_BARRIER) are compiled out of the \
-                         profile image; every barrier waits whole"
-                    );
-                }
+                // The `profile` image compiles split barriers out: there every barrier waits whole,
+                // so a profile's barrier and control are ~2 ms a step above the bench's.
             }
             unit.nc = Some(nc);
             // The op-level credit words start at zero, as every op that counts in one leaves it

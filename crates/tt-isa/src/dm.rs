@@ -412,7 +412,7 @@ const _: () = assert!(TRACE_PROGRESS + 4 <= READ_FAST);
 pub const CAPS: u64 = MAILBOX_BASE + 0xEC;
 const _: () = assert!(READ_FAST + 4 <= CAPS);
 
-/// Host -> RISCV B: 1 splits each barrier in two (an experiment, `TT_SPLIT_BARRIER`,
+/// Host -> RISCV B: 1 splits each barrier in two (on by default, kept 2026-12-09,
 /// `docs/plans/inkling-loop.md` P0): B arrives at an `op::BARRIER` at once and waits for it only
 /// before the first later entry that is not its own control ([`split_early`]), so the next op's
 /// start (a pair's start, its reader chunk's fetch and patch, the roles' descriptors and launch)
