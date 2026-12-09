@@ -235,6 +235,20 @@ fn bf16_out() -> Out {
     }
 }
 
+/// A result's datums as 32-bit patterns: FP32 slots as they are; a BF16 result packed in BF16
+/// slots (silicon's `Out::Bf16`, which `download_bits` refuses) by its own transfer, each
+/// pattern widened exactly (`<< 16`), so the comparison stays bit for bit.
+fn bits<T: tt_device::Transport>(s: &mut Session<T>, t: &DramTensor) -> Vec<u32> {
+    match s.download_bits(t) {
+        Ok(v) => v,
+        Err(_) => {
+            let packed = t.as_bf16().expect("a result in BF16 slots");
+            let v = s.download_bf16(&packed).unwrap();
+            v.into_iter().map(|h| u32::from(h) << 16).collect()
+        }
+    }
+}
+
 fn first_differing(got: &[u32], want: &[u32], cols: usize) -> Option<String> {
     let i = got.iter().zip(want).position(|(a, b)| a != b)?;
     let n = got.iter().zip(want).filter(|(a, b)| a != b).count();
@@ -286,7 +300,7 @@ fn check<T: tt_device::Transport>(
     if bf16 {
         tensor::probe_bf16_result(Out::Bf16);
     }
-    let [w, o, f] = [&want, &one, &off].map(|t| s.download_bits(t).unwrap());
+    let [w, o, f] = [&want, &one, &off].map(|t| bits(s, t));
     if let Some(d) = first_differing(&o, &w, cols) {
         panic!("{what}: the one op against the composition: {d}");
     }
