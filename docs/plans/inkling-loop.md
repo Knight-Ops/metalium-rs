@@ -434,8 +434,9 @@ at the bench's 64 positions.
   - Knob deleted on landing; `step302`'s comparison now runs the layer on each token alone.
   - Gates: `silicon_tp_inkling` 4/4 (BFP4 halves oracle bit for bit, BFP8 against HuggingFace),
     `silicon_serve::inkling_serves_on_two_cards`, `step12_mnist` 8/8, conformance 3,025 run (0 unexpected), `step280`
-    and `step302` on ttsim. `step278_inkling::decode_timed` timed out at the default 120 s (`1796767647`; it takes
-    ~200 s, run without `--include-ignored`): given 600 s in xtask's `LONG`, rerun pending.
+    and `step302` on ttsim. `step278_inkling` 4/4 after its timeouts were fixed (`decode_timed` and `the_model_traced_on_fusion_agrees_with_transformers`
+    had run at the default 120 s without `--include-ignored`; given 600 and 1,200 s in xtask's `LONG`: 183.1 s, 709.6 s,
+    `1796774961`, `1796775484` and its rerun).
   - A prefill chunk on two cards: ~381 -> ~334 ms host-timed. Those chunks replay a plain trace, not a planned one,
     in both arms (backlog row "The prefill's planned capture refused").
 
