@@ -12616,7 +12616,7 @@ impl<T: Transport> Session<T> {
                     c.failed.get_or_insert_with(|| {
                         format!(
                             "a [{}, {}] operand whose packed twin was made once as a constant's \
-                             is written in place in the capture (`TT_ROW_TWINS=0` packs it at \
+                             is written in place in the capture (the old path packs it at \
                              each product)",
                             src.rows, src.cols
                         )

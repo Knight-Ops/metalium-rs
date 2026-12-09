@@ -9464,34 +9464,23 @@ pub fn set_column_blocks(on: bool) {
 
 static COLUMN_BLOCKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// Whether every one-row result writes its packed twin (`docs/plans/inkling-loop.md` E1): a
-/// native repack's one-row result ([`repack_many`]), a reducing chain's one-row result (its twin
-/// sized by the result's rows, not its operand's), and, in a capture, a product's one-row `A` that
-/// the capture neither made nor wrote (a constant: its pack made once, outside the capture, and
-/// kept as the operand's twin). On; `TT_ROW_TWINS=0` off (the old path: a `pack_row` before each
-/// such product), for the A/B on the card. A temporary knob: deleted with the verdict.
+/// Whether every one-row result writes its packed twin (`docs/plans/inkling-loop.md` E1, kept
+/// 2026-12-09): a native repack's one-row result ([`repack_many`]), a reducing chain's one-row
+/// result (its twin sized by the result's rows, not its operand's), and, in a capture, a product's
+/// one-row `A` that the capture neither made nor wrote (a constant: its pack made once, outside the
+/// capture, and kept as the operand's twin). On; [`set_row_twins`] turns it off for gates
+/// comparing the old path (a `pack_row` before each such product).
 pub fn row_twins() -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    match ROW_TWINS.load(Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            let on = std::env::var("TT_ROW_TWINS").map_or(true, |v| v != "0");
-            ROW_TWINS.store(if on { 2 } else { 1 }, Relaxed);
-            on
-        }
-    }
+    ROW_TWINS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// [`row_twins`] set for this process, whatever `TT_ROW_TWINS` says: gates comparing the two
-/// paths. Dev-facing.
+/// [`row_twins`] set for this process: gates comparing the two paths. Dev-facing.
 #[doc(hidden)]
 pub fn set_row_twins(on: bool) {
-    ROW_TWINS.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    ROW_TWINS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// 0: not read yet; 1: off; 2: on.
-static ROW_TWINS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static ROW_TWINS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 static PROBE_TWIN_ROW_SHIFT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);

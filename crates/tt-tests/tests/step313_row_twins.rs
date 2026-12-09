@@ -1,5 +1,5 @@
 //! E1 of `docs/plans/inkling-loop.md`: **every one-row result writes its packed twin**
-//! (`tt_kernels::tensor::row_twins`, `TT_ROW_TWINS=0` off). A packed twin is the row as
+//! (`tt_kernels::tensor::row_twins`, kept 2026-12-09). A packed twin is the row as
 //! `tensor::pack_row` lays it out, what a product's packed `A` and a norm's statistic read
 //! (`step207_packed_twin`). Before E1 four producers wrote none, so a `pack_row` entry followed
 //! each before its product: a native repack's one-row result (a `cat` of rows, a row view of a
@@ -765,8 +765,8 @@ fn toy_inkling_and_attention_output_trace_fewer_packs() {
                 println!("  new {l:48} {w}");
             }
             println!(
-                "MEASURE row twins: {model}: {} entries traced ({old_entries} with \
-                 TT_ROW_TWINS=0), {packs} pack_row ops ({old_packs}), {repacks} repacks \
+                "MEASURE row twins: {model}: {} entries traced ({old_entries} \
+                 without twins), {packs} pack_row ops ({old_packs}), {repacks} repacks \
                  ({old_repacks}); bit for bit TtBackend",
                 entries.len()
             );
