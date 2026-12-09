@@ -14,7 +14,7 @@
 //!   (chosen on the card) bit for bit as the unjoined layer runs fresh on them, one row (decode)
 //!   and eight (a prompt chunk); its trace has fewer ops and runs between kept barriers than the
 //!   unjoined layer's (`MEASURE` lines: the entries a visit before and after).
-//! - **The model's layer (L3, `TT_MOE_JOINED`):** `tt_models::moe::routed_experts` with `gate` and
+//! - **The model's layer (L3):** `tt_models::moe::routed_experts` with `gate` and
 //!   `up` joined (`burn_tt::matmul_routed_pair`) is the unjoined layer bit for bit, eagerly and
 //!   in a residency-planned capture, one token and five, on one card and on two with the experts
 //!   dealt by expert, and on `burn_tt::Tt`'s fusion stream; fewer runs between kept barriers.
@@ -654,8 +654,8 @@ fn moe_visit(
 #[cfg(not(feature = "silicon"))]
 const CHOSEN: [[i32; 2]; 5] = [[0, 3], [5, 6], [1, 6], [2, 4], [0, 3]];
 
-/// The slice's L3 proof on the model's own MoE layer (`tt_models::moe::routed_experts` behind
-/// `TT_MOE_JOINED`): `gate` and `up` as one joined op are bit for bit the two products, eagerly
+/// The slice's L3 proof on the model's own MoE layer (`tt_models::moe::routed_experts`, the joined
+/// form on by default): `gate` and `up` as one joined op are bit for bit the two products, eagerly
 /// and traced (planned for residency), one token (decode) and five (a prompt chunk), on one card
 /// (the halves' layout: two halves' `gate` and `up`, 4 routed calls a visit against 6) and on two
 /// cards with the experts dealt by expert (each card's half of both as one op, 2 calls against 3),

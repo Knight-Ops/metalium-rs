@@ -625,6 +625,12 @@ Each changes an order or a format, so each is a named contract with an oracle ga
 
 The design, its L2 and its first L3 proof: [inkling-vertical-slice.md](inkling-vertical-slice.md).
 
+- [x] **L3's first proof kept (2026-12-09):** a visit's routed `gate` and `up` as one joined op
+  (`burn_tt::matmul_routed_pair`), on by default, the knob deleted. Bit for bit (`step310_joined_ops`). Performance
+  contract, ABBA: one card BFP4 78.378 / 78.397 against 79.717 / 79.716 ms (`1796779397`-`1796779986`): **-1.67%**; two cards BFP8 83.912 / 83.869 against 85.464 / 85.366 ms
+  (`1796786996`-`1796787937`, before C6 landed): **-1.53 ms (-1.79%)**, the 56-token prefill -0.33%. The dense models
+  are untouched (the change is inside `moe::routed_experts`); Qwen4's MoE takes it (its gates queued).
+
 Triggered by the stop rule (section 5), not before. The coupled valley's floor is per entry: a median entry is 15-18
 us, mostly barrier, control and credits, at ~3,700 entries a step (29.5% of one card's spans barrier and control).
 No single local card reaches that floor. The slice is **one MoE visit as one joined op domain**: the router's top-k

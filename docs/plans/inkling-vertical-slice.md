@@ -1,8 +1,8 @@
 # Inkling 2 Mini: the vertical slice (one MoE visit as one joined op domain)
 
-Status: **in progress** (2026-12-09, a worktree branch off `inkling-loop`). L2 is built and gated on ttsim. The first
-L3 proof (a visit's routed `gate` and `up` as one joined op, behind `TT_MOE_JOINED=1`) is built and gated on ttsim, on
-one card and on two. **Silicon has not run it.** This doc is section 4 of [inkling-loop.md](inkling-loop.md) made
+Status: **in progress** (2026-12-09, on `inkling-loop`). L2 is built and gated on ttsim. The first L3 proof (a visit's
+routed `gate` and `up` as one joined op) is **kept and on by default**: -1.67% one card, -1.79% two (section 7), the
+`TT_MOE_JOINED` knob deleted (`moe::probe_moe_joined` stays for the gates' comparisons). This doc is section 4 of [inkling-loop.md](inkling-loop.md) made
 concrete.
 
 **Contract.** The slice changes no arithmetic. Every number below is the performance contract of inkling-loop.md (BFP4
@@ -198,7 +198,8 @@ counted separately, and only where its bytes go away.
 
 - [x] L2: joined ops checked by declaration and by moves; ttsim gate with a negative control (`step310`).
 - [x] L3 (proof): gate and up as one joined op behind `TT_MOE_JOINED=1`; one and two cards on ttsim, bit for bit.
-- [ ] Silicon ABBA of the proof (section 7).
+- [x] Silicon ABBA of the proof (section 7): one card BFP4 -1.67%; two cards BFP8 -1.53 ms (-1.79%, 83.89 against
+  85.42 ms, `1796786996`-`1796787937`), prefill -0.33%. Kept, on by default.
 - [ ] L1: the routed tile op's epilogue, the activation and the block's weight scale on the tiles the unit just wrote.
   - This is the first part that depends on an earlier part, so it comes first in this layer.
   - It needs a unit-local proof that a part's reader waits for the same unit's earlier writer within one op. An op

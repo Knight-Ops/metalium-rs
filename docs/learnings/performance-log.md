@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: the vertical slice's first proof, kept](#inkling-2-mini-the-vertical-slices-first-proof-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | a visit's routed gate and up as one joined op, bit for bit: one card -1.67%, two cards 85.42 -> 83.89 ms (-1.79%); on by default |
 | [Inkling 2 Mini: C6, the KV write as one op, kept](#inkling-2-mini-c6-the-kv-write-as-one-op-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | a decode step's keys and values written as a row's segments, no repack: two cards 85.41 -> 83.44 ms (-2.31%), one card -2.47%, Qwen3.5-4B -0.43% (8 entries), the 1.7B inside 0.5%; kept under the 1% line |
 | [Inkling 2 Mini: C3, a chunk's rows through the MoE together](#inkling-2-mini-c3-a-chunks-rows-through-the-moe-together-2026-12-08-cards-0-and-1) | 2026-12-08 | one routed op over a chunk's rows, bit for bit: a 56-token prefill -12.3% two cards (2,665.5 -> 2,338.0 ms), -12.0% one (2,412.8 -> 2,123.1); decode unchanged; the prompt chunk's planned capture found refused |
 | [Inkling 2 Mini: C3's whole chunk, and C6 killed](#inkling-2-mini-c3s-whole-chunk-and-c6-killed-2026-12-08-cards-0-and-1) | 2026-12-08 | a two-card chunk by class (405 ms, 44.5 GB; routed 120.6 ms, bytes-bound, half zero blocks); the dense chunk +44% on one card; the KV write as one segment scatter -2.47%, killed |
@@ -523,6 +524,22 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: the vertical slice's first proof, kept (2026-12-09, cards 0 and 1)
+
+[inkling-vertical-slice.md](../plans/inkling-vertical-slice.md): a joined op keeps its ordered parts (L2: checked at
+submission and at a capture's end), and `moe::routed_experts` runs each half's routed `gate` and `up` as one joined
+op (`burn_tt::matmul_routed_pair`, L3), 4 routed calls a visit instead of 6. Bit for bit (`step310_joined_ops`, ttsim,
+with a negative control). Performance contract, release, ABBA, host-timed decode step, the slice's branch (C3, before
+C6):
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796779397`, `1796779986` / `1796779599`, `1796779793` | One card, BFP4, joined / not | 78.378 / 78.397 against 79.717 / 79.716 ms: **-1.33 ms (-1.67%)** |
+| `1796786996`, `1796787937` / `1796787321`, `1796787631` | Two cards, BFP8, joined / not | 83.912 / 83.869 against 85.464 / 85.366 ms: **-1.53 ms (-1.79%)**; the 56-token prefill 2,330.9 / 2,330.4 against 2,338.5 / 2,338.3 ms (-0.33%) |
+
+The dense models do not reach the change. Qwen4's MoE visit (the same `routed_experts`) takes it: its four-layer
+oracle and whole-model gates run with the landing.
 
 ## Inkling 2 Mini: C6, the KV write as one op, kept (2026-12-09, cards 0 and 1)
 

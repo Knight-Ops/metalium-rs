@@ -296,23 +296,19 @@ pub fn dense_experts<B: Backend>(
     out.expect("a chunk")
 }
 
-/// `0`: as `TT_MOE_JOINED` says; `1`: off; `2`: on ([`probe_moe_joined`]).
+/// `0`: on (the default); `1`: off; `2`: on ([`probe_moe_joined`]).
 static JOINED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// **Temporary A/B knob** (`docs/plans/inkling-vertical-slice.md`, the slice's first L3 proof):
-/// whether [`routed_experts`] runs a visit's routed `gate` and `up` as one joined op
-/// (`burn_tt::matmul_routed_pair`), bit for bit the two products alone. `TT_MOE_JOINED=1` turns
-/// it on; off by default until a silicon ABBA decides it (then the knob goes, either way).
+/// Whether [`routed_experts`] runs a visit's routed `gate` and `up` as one joined op
+/// (`burn_tt::matmul_routed_pair`), bit for bit the two products alone: on, kept on 2026-12-09
+/// (`docs/plans/inkling-vertical-slice.md` 7: -1.67% one card, -1.79% two). Off only through
+/// [`probe_moe_joined`], for gates that compare the two forms.
 pub fn moe_joined() -> bool {
-    match JOINED.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => std::env::var("TT_MOE_JOINED").is_ok_and(|v| v == "1"),
-    }
+    JOINED.load(std::sync::atomic::Ordering::Relaxed) != 1
 }
 
-/// Set [`moe_joined`] for this process (`None`: as `TT_MOE_JOINED` says), for gates that compare
-/// the two forms in one process. Process-wide.
+/// Set [`moe_joined`] for this process (`None`: the default, on), for gates that compare the two
+/// forms in one process. Process-wide.
 #[doc(hidden)]
 pub fn probe_moe_joined(on: Option<bool>) {
     let v = match on {
@@ -392,7 +388,7 @@ pub fn routed_experts<B: Backend>(
             let mut sum: Option<Tensor<B, 2>> = None;
             for ids in &halves {
                 let (g, u) = match moe_joined() {
-                    // One joined op (`TT_MOE_JOINED=1`): the same bits.
+                    // One joined op: the same bits as the two products.
                     true => {
                         let [g, u] = burn_tt::matmul_routed_pair(
                             &xi,

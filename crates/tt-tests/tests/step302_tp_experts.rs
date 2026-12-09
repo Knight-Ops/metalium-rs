@@ -642,7 +642,9 @@ fn the_models_moe_layer_takes_several_tokens_at_once_bit_for_bit() {
         );
         assert_eq!(
             (products, products_alone),
-            (6, 6 * t as u64),
+            (4, 4 * t as u64),
+            // Two halves' `gate` and `up` as one joined op each (the vertical slice's L3, on by
+            // default since 2026-12-09) and their `down`s: 4 routed calls a visit, not 6.
             "one card: the routed products run"
         );
         assert!(at_once.iter().any(|&w| w != 0), "a result");
