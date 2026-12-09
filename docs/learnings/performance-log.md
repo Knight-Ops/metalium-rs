@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: C8, the short convolution's state shifted in place, kept](#inkling-2-mini-c8-the-short-convolutions-state-shifted-in-place-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | One row-run write over the state's own buffer replaces the repack and copy back: one card -1.88%, two -1.73% |
 | [Inkling 2 Mini: P0, split-phase barriers, kept](#inkling-2-mini-p0-split-phase-barriers-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | B arrives at a barrier at once and runs the next entry's control under the release: one card -2.73% (71.19 ms), two -2.64% (76.32) |
 | [Inkling 2 Mini: E1, every one-row result writes its packed twin, kept](#inkling-2-mini-e1-every-one-row-result-writes-its-packed-twin-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | one card -1.77% (73.96 ms), two -1.77% (79.06); the combined tree first measured: 75.29 / 80.48 ms before E1 |
 | [Inkling 2 Mini: E2', a small multi-row norm as one op, kept; E3a killed](#inkling-2-mini-e2-a-small-multi-row-norm-as-one-op-kept-e3a-killed-2026-12-09-cards-0-and-1) | 2026-12-09 | the statistic and its apply in one job a tile row: one card -1.22%, two -1.17%, Qwen3.5-4B -1.77% (64 entries); head splits as a spread row move -0.88%, killed |
@@ -528,6 +529,20 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: C8, the short convolution's state shifted in place, kept (2026-12-09, cards 0 and 1)
+
+Every short convolution ended its traced step by writing its new state back (a native repack and a `copy_into` list):
+96 entries, 2.08 ms a step on one card (P1 `1796827025`), 2.07 on two. `Session::write_row_runs` writes the window's
+last k-1 rows over the capture-owned state's own buffer in one op (face-row moves through declared staging), and
+`burn_tt::conv_state_shift` routes it; one helper (`tt_models::short_conv`) serves Inkling's four convolutions, Gated
+DeltaNet's (Qwen3.5-4B, Qwen4) and Qwen4's PLE. Rows only move: bit for bit in both contracts (`step318_short_conv`,
+ttsim and card 0). Performance contract, release, ABBA, measured on a base without P0:
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796839942`, `1796840504` / `1796840160`, `1796840332` | one card, BFP4, on / off | 71.722 / 71.737 against 73.118 / 73.091 ms: **-1.38 ms (-1.88%)** |
+| `1796840675`, `1796841525` / `1796840959`, `1796841242` | two cards, BFP8 | 76.875 / 76.948 against 78.319 / 78.206 ms: **-1.35 ms (-1.73%)** |
 
 ## Inkling 2 Mini: P0, split-phase barriers, kept (2026-12-09, cards 0 and 1)
 
