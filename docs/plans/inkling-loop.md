@@ -488,6 +488,16 @@ at the bench's 64 positions.
   tile's block), so activation, scale and `down`'s `A` are one chain op writing the packed row: ~-2.7 ms (3.4%) one
   card, more on two. `moe::routed_experts` serves Qwen4 the same. Built after C3, which changes the same function.
 
+- [x] **First silicon verdict (2026-12-09): a regression, diagnosed.** Built on ttsim by a parallel agent (branch
+  `worktree-agent-a6166c91f707d6a32`: column-block operands, a spread operand read by the chain, a routed product reading
+  its `A`'s packed twin; gate `step308_moe_glue_chain`; knob `TT_COLUMN_BLOCKS`). One card, BFP4, performance contract:
+  **80.952 / 80.871 ms on against 79.695 / 79.723 off (+1.20 ms, +1.5%)**, `1796775580`-`1796776145`. Profiled on
+  (`1796780216`) against P1: entries **3,691 -> 3,394**, the MoE glue as designed (`up` + spread + chain 4.94 ms where
+  the routed gathers were 5.06; 96 packed rows, 143 lone muls and the repacks gone), but the split-reshape alias also
+  took the QK L2 clip from its fuser (new `float_sum_dim` / chain / mask entries +7.3 ms against the fused clips' 3.3):
+  ~+4 ms, failed-approaches G2.2's pattern. Fix in progress: the alias only where a column-block operand uses it.
+  Predicted after it: ~-2.6 ms one card.
+
 ### C5. Long-context attention as one op
 
 - **Span:** at 1,024 positions a step takes the 2,048-position trace, whose attention runs as its composition (+601
