@@ -269,6 +269,17 @@ one card):
   silicon_tp_qwen4's four layers bit for bit, step310 3, step207 3, conformance 2,975 passed and 50 expected
   failures. step311 5 of 6 on card 0: its RMS-norm case read a BF16 result in BF16 slots as FP32 datums (a test
   bug ttsim cannot show, it packs `Out::Bf16AsFp32`); fixed (`9efe6d2`), rerun queued.
+- [x] **E1 kept (2026-12-09)**, the knob deleted (`tensor::set_row_twins` stays for step313): every one-row result
+  writes its packed twin (a native repack's, a reducing chain's, a capture's constant `A` packed once outside it).
+  Performance contract, ABBA, each on a tree with C6, the slice and C4 but not E2':
+  - one card, BFP4: 73.962 / 75.298 / 75.289 / 73.964 ms (`1796808759`-`1796809283`): **-1.33 ms (-1.77%)**,
+    near the -1.45 predicted on top of C4;
+  - two cards, BFP8: 79.016 / 80.481 / 80.483 / 79.111 ms (`1796815307`-`1796816170`): **-1.42 ms (-1.77%)**;
+  - Qwen3.5-4B (the second workload), card 0: 32.540 / 32.549 against 32.672 / 32.631 ms (-0.32%), 1,050 against
+    1,074 entries a step (`1796818798`-`1796819439`);
+  - SmolLM2-1.7B, card 0: unchanged (within ±0.4% at every prompt, `1796816456`-`1796818241`).
+  The combined tree measured for the first time: **75.29 ms one card, 80.48 two** before E1 (against 79.69 / 90.58
+  at the loop's start), 73.96 / 79.06 with it, E2' still to add.
 
 ## 2. Regime
 

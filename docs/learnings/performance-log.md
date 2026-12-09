@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: E1, every one-row result writes its packed twin, kept](#inkling-2-mini-e1-every-one-row-result-writes-its-packed-twin-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | one card -1.77% (73.96 ms), two -1.77% (79.06); the combined tree first measured: 75.29 / 80.48 ms before E1 |
 | [Inkling 2 Mini: E2', a small multi-row norm as one op, kept; E3a killed](#inkling-2-mini-e2-a-small-multi-row-norm-as-one-op-kept-e3a-killed-2026-12-09-cards-0-and-1) | 2026-12-09 | the statistic and its apply in one job a tile row: one card -1.22%, two -1.17%, Qwen3.5-4B -1.77% (64 entries); head splits as a spread row move -0.88%, killed |
 | [Inkling 2 Mini: C4, the MoE glue as one element-wise op, kept](#inkling-2-mini-c4-the-moe-glue-as-one-element-wise-op-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | column-block operands, a spread scale and a routed product reading its packed twin: one card -3.18%, two cards -3.46%; the first version's +1.5% traced to the L2 clip's fuser and fixed |
 | [Inkling 2 Mini: the vertical slice's first proof, kept](#inkling-2-mini-the-vertical-slices-first-proof-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | a visit's routed gate and up as one joined op, bit for bit: one card -1.67%, two cards 85.42 -> 83.89 ms (-1.79%); on by default |
@@ -526,6 +527,25 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: E1, every one-row result writes its packed twin, kept (2026-12-09, cards 0 and 1)
+
+From the entry census ([inkling-loop.md](../plans/inkling-loop.md) 1.6). A product's packed `A` and a norm's statistic
+read a one-row operand's packed twin (C4's registry); four producers wrote none, so a `pack_row` entry stood before
+each such reader. E1 (`tensor::row_twins`): a native repack's one-row result, a reducing chain's (its twin sized by the
+result's rows) and, in a capture, a constant one-row `A` (packed once before the capture, kept as its twin) write it.
+Bit for bit (`step313_row_twins`, ttsim, with a negative control that shifts the twin's face row). Performance
+contract, release, ABBA, host-timed decode step, each tree with C6, the slice and C4 and without E2':
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796808759`, `1796809283` / `1796808934`, `1796809109` | one card, BFP4, on / off | 73.962 / 73.964 against 75.298 / 75.289 ms: **-1.33 ms (-1.77%)** |
+| `1796815307`, `1796816170` / `1796815594`, `1796815882` | two cards, BFP8 | 79.016 / 79.111 against 80.481 / 80.483 ms: **-1.42 ms (-1.77%)** |
+| `1796818798`, `1796819439` / `1796819031`, `1796819235` | Qwen3.5-4B, card 0 | 32.540 / 32.549 against 32.672 / 32.631 ms: -0.32%; 1,050 against 1,074 entries |
+| `1796816456`, `1796818241` / `1796817123`, `1796817692` | SmolLM2-1.7B, card 0 | within ±0.4% at every prompt |
+
+The off runs are the first measurement of the kept cards together: **75.29 ms one card, 80.48 two**, from 79.69 /
+90.58 at the loop's start (-5.5% / -11.1%); with E1 73.96 / 79.06.
 
 ## Inkling 2 Mini: E2', a small multi-row norm as one op, kept; E3a killed (2026-12-09, cards 0 and 1)
 
