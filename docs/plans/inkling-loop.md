@@ -623,6 +623,8 @@ Each changes an order or a format, so each is a named contract with an oracle ga
 
 ## 4. The vertical slice
 
+The design, its L2 and its first L3 proof: [inkling-vertical-slice.md](inkling-vertical-slice.md).
+
 Triggered by the stop rule (section 5), not before. The coupled valley's floor is per entry: a median entry is 15-18
 us, mostly barrier, control and credits, at ~3,700 entries a step (29.5% of one card's spans barrier and control).
 No single local card reaches that floor. The slice is **one MoE visit as one joined op domain**: the router's top-k
