@@ -173,6 +173,39 @@ index window's row names for a retry ("the routed products become read-bound") h
 measured on two cards' BFP8 (P5 ran on one card); card C7 measures it first. The residual mix reads 300 KB on one unit
 at 4.8 GB/s: its time is one unit's reads and fixed costs, not arithmetic.
 
+**After C1, C6, the slice's first proof, C4, E2' and E1 (2026-12-09, P1 `1796827025`, P2 `1796827487`, the same
+settings):** one card `Step(64)` **2,979 entries** (from 3,691), **79.02 ms** of spans (from 86.37); two cards 3,051 /
+3,070 entries (from 3,740), **84.39 / 84.16 ms** (from 97.01 / 96.82).
+
+| Part | One card ms | % | Two cards ms (chip 0) | % |
+|---|--:|--:|--:|--:|
+| barrier | 14.19 | 18.0 | 14.14 | 16.8 |
+| control | 7.95 | 10.1 | 8.10 | 9.6 |
+| kernels' wait | 7.06 | 8.9 | 7.21 | 8.5 |
+| data (`CB` credits 6.65 / 6.75, the writer 4.63 / 4.72) | 38.42 | 48.6 | 43.07 | 51.0 |
+| entries under 20 us | 1,631, 20.28 ms | 25.7 | 1,654, 20.37 ms | 24.1 |
+| median entry | 16.6 us | | 16.9 us | |
+
+| Class | One card: entries, ms | Two cards (chip 0): entries, ms |
+|---|--:|--:|
+| Lone products | 510, 14.09 | 510, 14.10 |
+| Norms | 545, 9.62 | 545, 9.61 |
+| Attention residual mixes | 120, 8.80 | 120, 8.78 |
+| Routed experts' products | 96, 8.36 | 168, 13.37 |
+| Cats and short convolutions | 377, 5.60 | 353, 4.99 |
+| Chains | 175, 5.05 | |
+| L2 clips | 240, 4.93 | 240, 4.91 |
+| Message gates (`tanh`) | 96, 3.44 | 96, 3.43 |
+| Attention core (sinks) | 96, 3.41 | 96, 3.42 |
+| Router | 48, 3.17 | 48, 3.65 |
+| KV writes | 96, 2.50 | 96, 2.50 |
+| Products with small ops | 112, 2.15 | 112, 2.15 |
+| Relative bias | 48, 1.68 | 48, 1.68 |
+| Exchanges | | 48, 0.86 |
+
+Barrier and control are **28.1%** of one card's spans and 26.4% of two's: inside the coupled-valley band (section 5).
+The two-card step's extra is the routed products (+5.0 ms, BFP8 bytes) and the exchanges.
+
 ### 1.5 Prefill and context (two cards, the served configuration)
 
 - **Why chunks above 8 tokens outgrow the exchange list.** Each mesh trace's list, now noted at its end
@@ -343,6 +376,18 @@ at the bench's 64 positions.
 | 6 | C7 Zero blocks skipped | two cards, decode | -3 to -5 ms | find the BFP8 multi-slot corruption first; compute roles | high |
 | 7 | Smaller backlog rows over 1% (router logits as a native F32 product ~1.7 ms span, relative bias rows into attention 1.67 ms span, the two-card MoE glue ~1.1 ms, shared-input projections after C4) | decode | ~0.8-2 ms each | each its own small card | low-medium |
 | - | C5 Long-context attention as one op | decode at 1,024+ | 0 at the bench's 64 positions | high | high |
+
+**Re-ranked 2026-12-09 (after P1 `1796827025` / P2 `1796827487`, kill line 1%, the owner's lighter gates):**
+
+1. **P0, per-entry barrier and control** (~22 ms a step on both configurations): being built on ttsim (a worktree
+   agent; Phase 1 decomposes and bounds before it builds). The coupled-valley lever.
+2. **The slice's L1** (the routed op's epilogue and its packed `h`): being built on ttsim; ~96 entries, ~-0.7 ms plus
+   the glue's bytes.
+3. **C2's remainder, a row gather's padding declared zero** (backlog row): predicted -2.0 to -2.5 ms (2.5-3.1%) on
+   both, now over the 1% line; small code, Qwen4's hyper-connections the second workload. **Next on the card.**
+4. Shared-input projections as one product (backlog; promotion condition met: C4 landed, barriers remain): -2 to -3 ms.
+5. The short convolution as one op (backlog): -1.5 to -2.5 ms; Gated DeltaNet (Qwen3.5, Qwen4) the second workload.
+6. C7 (two cards, zero blocks skipped): the routed products' +5.0 ms; blocked on the BFP8 multi-slot fill corruption.
 
 ### C1. Planned residency on mesh traces
 
