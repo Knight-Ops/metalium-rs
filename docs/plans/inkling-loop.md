@@ -227,9 +227,15 @@ entries to one), each with its own measured span. The loop takes those; the stru
 Every card: target span (from section 1, with its run), the second workload it serves (ADR 0001), its numeric
 contract, the predicted end-to-end gain on its target configuration, the kill line, the
 [failed-approaches](../learnings/failed-approaches.md) row it was checked against, risk and gates. **Kill line for
-every card:** a measured gain under **3%** of its target step (or chunk) sends it to the backlog with its row, unless it
+every card:** a measured gain under **1%** of its target step (or chunk) sends it to the backlog with its row, unless it
 unblocks a coupled card; a regression over **0.5%** on any other default (Inkling's other configuration, Qwen3.5-4B, the
-1.7B, Qwen4's four layers) does not land. Ranked by predicted gain times confidence.
+1.7B, Qwen4's four layers) does not land. **Ranked by expected return on investment**: the predicted gain in ms, times
+confidence, over the work left (a built card's ABBA and gates are cheap; a new mover path is not).
+
+*Owner, 2026-12-09:* the kill line moved from 3% to 1%. What is left is mostly taking entries out a few at a time
+(stepwise, toward the vertical slice), and such a step need not pay 3% on its own; 1% (~0.8 ms) is still eight times the
+ABBA's spread (~0.1 ms). Cards killed or backlogged under the old line between 1% and 3% are reopened (C6, C2's
+remainder, the backlog rows predicting 1% or more).
 
 Re-ranked after C1 (2026-12-08) from the re-profile in section 1.4: the residual mixes are 8.70 / 8.72 ms on the two
 configurations, the lone element-wise entries and the KV writes unchanged, and the routed products on two cards 15.3 ms
@@ -248,6 +254,19 @@ configurations, the lone element-wise entries and the KV writes unchanged, and t
 Re-ranked after C3 (2026-12-08): decode's traces have the same ops and entries as before C3 (one row is the same ops),
 so section 1.4's decode tables stand and P1/P2 were not re-run; C7's first step moved it above C5, which gains nothing
 at the bench's 64 positions.
+
+**Re-ranked by return on investment (2026-12-09, the 1% line):**
+
+| Rank | Card | Target | Predicted gain | Work left | Risk |
+|--:|---|---|--:|---|---|
+| 1 | C6 The KV write as one op (reopened) | both, decode | **measured -1.97 ms (-2.47%) one card** (`1796762440`-`1796762984`) | built (`97236f0`): rebase onto C3, two-card ABBA, gates | low |
+| 2 | C4 The MoE glue as one chain op | both, decode | -2.0 to -2.5 ms one card (built, ttsim) | ABBA running; the 1.7B / Qwen3.5-4B unchanged (the fuser change reaches every model) | medium |
+| 3 | The prefill's planned capture refused (backlog row, promoted) | both, prefill | unknown, possibly large: the plain chunk trace has 2.8x the planned one's entries | first step: the refusal's cause; plain against planned chunk | medium |
+| 4 | C2's remainder, a row gather's padding declared zero | both, decode | -2.0 to -2.5 ms (2.5-3.1%) | a fast row-only `FILL` in the mover (ttsim, mover gates) | medium |
+| 5 | The short convolution as one op with its state in place (backlog) | both, decode | -1.5 to -2.5 ms | new op; Qwen3.5/Qwen4's Gated DeltaNet convolution as second workload | medium |
+| 6 | C7 Zero blocks skipped | two cards, decode | -3 to -5 ms | find the BFP8 multi-slot corruption first; compute roles | high |
+| 7 | Smaller backlog rows over 1% (router logits as a native F32 product ~1.7 ms span, relative bias rows into attention 1.67 ms span, the two-card MoE glue ~1.1 ms, shared-input projections after C4) | decode | ~0.8-2 ms each | each its own small card | low-medium |
+| - | C5 Long-context attention as one op | decode at 1,024+ | 0 at the bench's 64 positions | high | high |
 
 ### C1. Planned residency on mesh traces
 
@@ -575,7 +594,7 @@ the branch merges.
 
 - the step minus its floor (70.9 ms on one card, 75.7 on two after C1) is less than the next card's kill line in ms; or
 - a coupled-valley trigger fires on the re-ranked breakdown: barrier and control at least 25-30% of the spans with no
-  remaining card predicting 3% or more, or a card that wins in isolation regresses end to end (Trigger 2).
+  remaining card predicting 1% or more (3% before 2026-12-09), or a card that wins in isolation regresses end to end (Trigger 2).
 
 Then start [the vertical slice](#4-the-vertical-slice). On today's numbers the first condition is far off, and the
 second is expected after C1, C2 and C4: their removed entries leave the per-entry floor as the largest bucket.

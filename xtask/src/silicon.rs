@@ -247,6 +247,11 @@ const LONG: &[(&str, u64)] = &[
     // (`1796767647`, 2026-12-08).
     ("step278_inkling::decode_timed", 600),
     ("step278_inkling::decode_timed_fusion", 600),
+    // Its model traced on fusion against HuggingFace: 681 s on card 0 (`1796751952`).
+    (
+        "step278_inkling::the_model_traced_on_fusion_agrees_with_transformers",
+        1200,
+    ),
     (
         "step278_inkling::the_model_traced_under_the_performance_contract_agrees_with_transformers",
         2400,
