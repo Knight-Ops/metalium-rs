@@ -256,6 +256,12 @@ const LONG: &[(&str, u64)] = &[
         "step278_inkling::the_model_traced_under_the_performance_contract_agrees_with_transformers",
         2400,
     ),
+    // Its BFP8 experts eagerly against HuggingFace: 714 s on card 0 (`1796753374`); the default
+    // 120 s timed it out (`1796793341`, 2026-12-09).
+    (
+        "step278_inkling::the_model_with_bfp8_experts_agrees_with_transformers_eagerly",
+        1500,
+    ),
     (
         "step263_qwen35_traced::traced_generation_equals_the_eager_one_and_agrees_with_flex",
         1000,
