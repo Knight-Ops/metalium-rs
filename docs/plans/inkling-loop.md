@@ -226,6 +226,20 @@ generic: 367 entries); **E2** the norm as one entry with its packed row and `γ`
 **E3** native repacks left to views (429, C6 takes 96); **E4** the lone element-wise into neighbours (C4's lever,
 regressed as built); **E5** fill lists into their gathers (C2's remainder, 93).
 
+**The census traced to code (2026-12-09, read-only analysis of P1):** most norms are already one entry (241 `rms divide
+gather`s hold their statistic, `γ` and packed twin), so E2 is smaller than counted; the packed rows come from four
+producers that write no twin. Cards, ranked by ms over effort (cards 1-3 compose: **~416 entries (11%), ~-5 ms (6%)**
+one card):
+
+| Card | Entries, ms | Lever | Second workload | Notes |
+|---|---|---|---|---|
+| **E1** every one-row result writes its packed twin | ~271, ~-1.7 ms (207 / -1.45 on top of C4) | `repack` / `repack_many` and reducing chains write twins (two face-row writes a tile, declared); a constant's pack made once before capture | the 1.7B's attention output into `o_proj`; any `cat` or row view in front of a product or norm | shares the twin registry with C4: build after C4 lands |
+| **E2'** a small multi-row statistic and its apply as one op | ~144, ~-1.5 ms | one job a tile row: statistic, column-broadcast divide or multiply, `γ`, optional BF16 pack (`rms_divide` for up to 32 rows): the v head norm, the q/k L2 clips | Qwen3.5-4B's per-head `q_norm` / `k_norm` and Gated DeltaNet head norms (today 3 entries + a repack) | independent of C4; feeds C6's one-op KV write |
+| **E3a** the head split as a spread row move; the vocab narrow as a view | ~145, ~-1.95 ms | `pack_rows` generalised to `split_row(t, w)` over the source tiles (today a 4-unit per-element repack, 2.51 ms for 144); the head's `narrow` of a `[1, 201024]` row an alias (305 us) | every decode head split; any prefix view of a one-tile-row tensor | in materialisation (`to_dram`), not in reshape or the fusers (C4's lesson); copy on repair |
+| E2 row views read by norms | ~-0.5 ms after E1 | per-row twins; `rms_divide` reads the packed row | | plus `unit(h)` computed once a visit, ~-0.3 ms, model-local |
+| E3b zero-entry head splits | 96-144, ~-0.9 ms | through C4's split alias or C6's head-block scatter | | after C4 and C6 |
+| The gate's `cat` without an entry | 96, ~-0.9 ms | packed-`A` pairs from two twins | Inkling only | |
+
 ## 2. Regime
 
 | Test (skill, Phase 2) | One card | Two cards | Verdict |
