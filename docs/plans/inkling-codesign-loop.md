@@ -34,6 +34,7 @@ $L dossier <label>                          # the probe bundle, both configurati
 $L reduce-profile <profile>/chip0           # class table and counters of one profile, no cards
 $L gates light|full [--only NAME]           # the gate sets in loop.toml
 $L fw-size                                  # least room per set against the 128 / 512 B bars
+$L whatif <barriers-N.tsv> <profile>/skew.tsv  # S5's barrier what-if from a barrier dump and a profile, no cards
 ```
 
 Every command that touches a card holds `/mnt/nvme/tt-cards.lock` for its whole duration. It resets both cards first
@@ -46,13 +47,17 @@ trace. The exit rule uses it.
 
 Update this block at every step. It is the first thing a resumed session reads.
 
-- **Phase:** A, step 1 (pick a ceiling, draft the first L0-L3 Contract Spec).
+- **Phase:** A, step 4: **waiting for the owner's approval** of slice 1's spec ([slice-1-router.md](inkling-codesign-loop/slice-1-router.md),
+  the MoE visit's router as one joined op with an in-op fan-in). No code until approved.
 - **Working branch:** `inkling-loop`. Slices branch from it as `opt/slice-<slug>` and merge back into it.
 - **Baseline:** 64.087 ms one card (`1796920567`), 69.276 ms two cards (`1796919699`). Code at `20d5481`.
 - **Last dossier:** `2026-12-10` (inkling-loop.md 1.7; dossiers.tsv rows 1-2). Gap ratio 7.3x / 7.2x; bucket C
   29.7% / 27.8%. Not converged.
 - **Tool check:** `perfloop.py run` on card 0 with `TT_SPACE_REPORT=1`: 64.110 ms (`1796929004`), the baseline unchanged.
-- **Open approval:** none yet.
+  Fixed 2026-12-10: the tool's own ledger appends marked every later run `+dirty` (the calibration's seven rows
+  corrected by hand, no code had changed); `whatif` added (decode-small-ops S5's barrier what-if, no cards).
+- **Per-op calibration (row 0, done):** a kept barrier costs **~1.5 us** (`1796931234`-`1796932776`).
+- **Open approval:** slice 1's spec (section 3).
 - **Kept changes since the last full gate set:** 0 (C2u's full set is outstanding from the greedy loop: run it with
   the first landing).
 
@@ -62,11 +67,12 @@ Each row needs a bound from measurements before a spec is drafted. Re-rank after
 
 | # | Ceiling | Evidence | Bound now | Status |
 |---|---|---|---|---|
-| 0 | **Calibrate the per-op cost** before the first spec | Census rule of thumb: 100 entries out ≈ 0.7 ms (~7 us an entry, barrier + control). `TT_BARRIER_PRUNE=0` puts back ~2,000 pruned barriers: an ABBA of it measures the cost of a merged op on today's tree | - | open (measurement, no code) |
-| 1 | **Dispatch density: `OpDesc::join` across a layer's ops** (generic: any decoder) | ~3,100 ops at ~18 us; 33% of spans in ops under 20 us; small element-wise ops free -14.0% / -11.9% | upper: ops removed x calibrated cost | open, after 0 |
-| 1a | ...its first proof: **one MoE visit as one joined op** (inkling-vertical-slice.md: L2 built, `gate`+`up` joined and kept) | router, routed, exchange: 8.1 / 13.1 ms of spans | the visit's ops at the per-op cost (~3-4 ops a visit x 38-48 visits) | open, the proving slice |
-| 2 | **Sparse barriers as local waits** (A2 of decode-small-ops, not built for the dense models: 0.03-0.07 ms) | 1,190-1,556 sparse barriers a decode trace on Inkling, against 125-174 on the dense models | re-run S5's what-if on Inkling first | open, needs its what-if |
-| 3 | **L0 fusion flushes** (`burn-tt::fusion` cutting clusters at norms, views, custom ops) | `tt_chain` and `rms_norm` cannot be freed by the probe; chains plus products with small ops ~6-8 ms of spans | the free-op bound, -14.0% / -11.9% (all small ops) | open |
+| 0 | ~~**Calibrate the per-op cost**~~ | ABBA `barrier-prune-calibration`, B `TT_BARRIER_PRUNE=0` (`1796931234`-`1796932776`): one card 66.678 / 66.712 against 64.073 / 64.130 ms, **+2.59 ms (+4.05%)** for 1,701-1,821 barriers put back a decode trace; two cards 72.456 / 72.327 against 69.229 / 69.398, **+3.08 ms (+4.44%)** for 1,989-2,123. **~1.5 us a kept barrier** (1.42-1.55), the release meter's median latency (1.42 us, P0b), against the census's ~7 us an entry. Unpruned traces were not refused | a run boundary 1.5 us; the ~18 us an op is the op's own work | **done 2026-12-10** |
+| 1 | **Slice 1: the MoE visit's router as one joined op with an in-op fan-in** ([spec](inkling-codesign-loop/slice-1-router.md)) | A visit is 8 runs, ~340 us (16.3 ms a step profiled, 29% of spans). Its router (x's broadcast, `x W` in F32, the column sum + sigmoid + bias on 4 units, top-k + pick on 1 unit) is **138 / 147 us a visit, 6.6 / 7.1 ms a step**, against ~3 us of bytes; the pick's data lands 24 us after its reserve (GDDR round trips). Second workload: Qwen4's softmax router | **-2.0 to -3.6 ms one card (3.1-5.6%), -2.0 to -3.8 two (2.9-5.5%)**; 0.22 ms of it barriers, the rest work removed | **spec awaiting approval** |
+| 1a | ~~The rest of the visit (`down`, the halves' sum) as joined parts~~ | Every kept barrier in a visit holds a cross-unit dependency (`gate`/`up` read one unit's ids, `down` every unit's `h`; the exchange an agent op): the join rule forbids them as parts. Joinable: the glue (killed alone, -0.31%) and the remap, ~1 run a visit | ~1 run x 48 x 1.5 us = 0.07 ms, plus the glue's ~0.3 | under the line; the router (row 1) is the part of (a) with headroom |
+| 2 | **Dispatch density by join, trace-wide** (generic: any decoder) | ~3,050 kept barriers a step; each holds a cross-unit dependency (pruning took the rest) | all barriers at 1.5 us: 4.6 ms, reachable only where a fused op removes the dependency, not by joining | re-bound: only fused work (row 1's mechanism: fan-in / fan-out inside one op) moves it; norms (8.0 ms) the next candidate |
+| 3 | **Sparse barriers as local waits** (A2 of decode-small-ops; S5's what-if, `perfloop.py whatif`, profile time) | 1,556 sparse + 1,492 / 1,588 full kept barriers. What-if one card **-0.74 ms** (no wait latency) / -1.24 (1.4 us a wait); two cards -0.63 / -1.12; every barrier as waits -0.91 to -1.69 / -0.82 to -1.61. The mechanism is H4/X6 edge credits, **killed for decode** (failed-approaches; retry only for a prefill-only rule): its retry condition does not hold | ~1.0-1.9% before the credits' own cost, which exceeded the barriers' at batch 32 | not proposed; the fan-in in row 1 uses it once, inside an op |
+| 4 | **L0 fusion flushes** (`burn-tt::fusion` cutting clusters at norms, views, custom ops) | `tt_chain` and `rms_norm` cannot be freed by the probe; chains plus products with small ops ~6-8 ms of spans | the free-op bound, -14.0% / -11.9% (all small ops); removing barriers alone is worth 1.5 us a run | open, after slice 1 (its L0 router pattern is the first) |
 | - | ~~Barriers with no data dependency~~ | Already pruned by default (`TT_BARRIER_PRUNE`, decode-small-ops A1, 2026-10-26). The probe's "unneeded" 1,700-1,800 are the ones pruning merges away (5,134 lowered ops become ~3,100) | 0 | done before this loop |
 | - | Program cache | Space report (`1796929004`, one card): the fullest unit holds 166 KB of its 240 KB program cache in the decode traces (68%) and 204 KB in the prefill chunks (83%). The greedy loop's C2r first refused at capture with a full cache | - | a gate: a slice must not compile shapes into programs |
 | - | Firmware headroom | `fw-size`: profile set 252 B least room (role_t1), release 1,904 B. Only a gate: needed only when a spec's L3 grows firmware | - | a gate, not a ceiling |
@@ -77,6 +83,7 @@ One row per slice. Each slice links its spec, its approval and its structural-ga
 
 | Slice | Spec | Approved | Branch | Structural gates (target / measured) | Secondary-cliff audit | E2E one / two | State |
 |---|---|---|---|---|---|---|---|
+| 1 `router` | [slice-1-router.md](inkling-codesign-loop/slice-1-router.md) | **pending** | `opt/slice-router` (not cut) | router runs 4 -> 1 a visit (-144 a step); router span <= 75 / 80 us a visit; router GDDR <= 1.25 MB a visit; host syncs 0; bit for bit / - | - | predicted -2.0 to -3.6 / -2.0 to -3.8 ms | SPEC_AWAITING_APPROVAL |
 
 ## 4. Cards (Phase B)
 

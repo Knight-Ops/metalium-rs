@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: what a kept barrier costs, and the sparse-wait what-if](#inkling-2-mini-what-a-kept-barrier-costs-and-the-sparse-wait-what-if-2026-12-10-cards-0-and-1) | 2026-12-10 | `TT_BARRIER_PRUNE=0` ABBA: +2.59 ms one card, +3.08 two: ~1.5 us a kept barrier; sparse waits bounded at 0.6-1.2 ms |
 | [Inkling 2 Mini: C2u, a router's picks and their normalisation as one op, kept](#inkling-2-mini-c2u-a-routers-picks-and-their-normalisation-as-one-op-kept-2026-12-10-cards-0-and-1) | 2026-12-10 | the pick, the sum, `+eps`, the division and the scale in one job a tile row: one card -1.54% (64.11 ms), two -1.14% (69.29) |
 | [Inkling 2 Mini: C2s, the mixes' scores read `S` a channel's run a request, kept](#inkling-2-mini-c2s-the-mixes-scores-read-s-a-channels-run-a-request-kept-2026-12-10-cards-0-and-1) | 2026-12-10 | 16 KiB runs instead of a tile a request for a one-row product's interleaved `B`: one card -1.19% (65.07 ms), two -1.03% (70.14) |
 | [Inkling 2 Mini: C2r, the residual mixes' softmax as one op, kept](#inkling-2-mini-c2r-the-residual-mixes-softmax-as-one-op-kept-2026-12-10-cards-0-and-1) | 2026-12-10 | Burn's plain short-row softmax in one job a tile row, its padding zeroed by a mask: one card -3.19% (65.84 ms), two -2.75% (71.01) |
@@ -534,6 +535,24 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: what a kept barrier costs, and the sparse-wait what-if (2026-12-10, cards 0 and 1)
+
+Loop 2's row 0 ([inkling-codesign-loop.md](../plans/inkling-codesign-loop.md)), measured before its first slice: no
+code changed (`0ee7c81`). Barrier pruning (decode-small-ops A1) turned off puts back every barrier with no dependence
+behind it: 1,701-1,821 a decode trace on one card, 1,989-2,123 on two. Performance contract, ABBA
+(`perfloop.py abba barrier-prune-calibration`, `TT_BLOCK_CHOICES` pinned, `TT_PROBE_TRACE_DIGEST=1`):
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796931234`, `1796931748` / `1796931402`, `1796931576` | one card, BFP4, `TT_BARRIER_PRUNE=0` / default | 66.678 / 66.712 against 64.073 / 64.130 ms: **+2.59 ms (+4.05%)** |
+| `1796931915`, `1796932776` / `1796932198`, `1796932487` | two cards, BFP8 | 72.456 / 72.327 against 69.229 / 69.398 ms: **+3.08 ms (+4.44%)** |
+
+**~1.5 us a barrier** (1.42-1.55), the release meter's median latency (1.42 us, inkling-loop P0b), not the census's
+~7 us an entry: joining ops whose barrier is all that separates them is worth ~1.5 us a run. decode-small-ops S5's
+what-if on the dossier's capture (`perfloop.py whatif`, barrier dump of trace 1 against profile `1796922099` /
+`1796921144`, 591 / 507 unstamped runs imputed): sparse barriers as dependency waits -0.74 / -0.63 ms (no wait
+latency) to -1.24 / -1.12 ms (1.4 us a wait), every barrier -0.91 to -1.69 / -0.82 to -1.61 ms, profile time.
 
 ## Inkling 2 Mini: C2u, a router's picks and their normalisation as one op, kept (2026-12-10, cards 0 and 1)
 

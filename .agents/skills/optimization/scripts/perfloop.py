@@ -36,6 +36,7 @@ Commands:
 """
 
 import argparse
+import collections
 import csv
 import datetime as _dt
 import fcntl
@@ -104,8 +105,14 @@ class Loop:
     def git(self):
         sha = subprocess.run(["git", "rev-parse", "--short=12", "HEAD"], capture_output=True,
                              text=True, cwd=self.root).stdout.strip()
-        dirty = subprocess.run(["git", "status", "--porcelain", "-uno"], capture_output=True,
-                               text=True, cwd=self.root).stdout.strip()
+        # The tool's own ledgers (runs.tsv, dossiers.tsv) change with every run: not a dirty tree.
+        root = self.root.resolve()
+        ledgers = {str(p.resolve().relative_to(root))
+                   for p in (self.dir / "runs.tsv", self.dir / "dossiers.tsv")
+                   if p.resolve().is_relative_to(root)}
+        status = subprocess.run(["git", "status", "--porcelain", "-uno"], capture_output=True,
+                                text=True, cwd=self.root).stdout.splitlines()
+        dirty = [s for s in status if s[3:].strip() not in ledgers]
         return sha + ("+dirty" if dirty else "")
 
     def env_for(self, config, extra):
@@ -592,6 +599,87 @@ def cmd_status(L, a):
         print(f"  {r['date']} {r['label']} {r['config']}: step {r['step_ms']} gap {r['gap_ratio']}x "
               f"bucket C {r['bucket_c_pct']}% ops {r['ops']} not-stream {r['not_stream_pct']}%")
 
+def barrier_whatif(bar_tsv, skew_tsv, trace, latency_us):
+    """decode-small-ops S5's what-if on one capture, no cards: each unit's measured work a run
+    (`skew.tsv` of a profile), runs ordered (1) by a barrier before every kept run, as today;
+    (2) sparse barriers replaced by waits on the units each unit depends on (the barrier dump's
+    deps, `TT_PROBE_BARRIERS`), full ones kept; (3) every barrier a dependency wait. A wait across
+    units pays `latency_us`. Unstamped runs take the median work of a stamped run of the same labels
+    and units. The profile's ops must be the capture's runs (the same trace, pruned)."""
+    low = list(csv.DictReader(open(bar_tsv), delimiter="\t"))
+    run_of, runs = [], []
+    for r in low:
+        if r["before"] != "unneeded" or not runs:
+            runs.append({"ops": [], "cls": r["before"]})
+        runs[-1]["ops"].append(len(run_of))
+        run_of.append(len(runs) - 1)
+    lab = lambda ri: " + ".join(low[k]["label"] for k in runs[ri]["ops"])
+    work, labels = collections.defaultdict(dict), {}
+    for r in csv.DictReader(open(skew_tsv), delimiter="\t"):
+        if r["source"] == trace:
+            work[int(r["index"])][int(r["unit"])] = float(r["work_us"])
+            labels[int(r["index"])] = r["label"]
+    mism = sum(1 for i, l in labels.items() if i >= len(runs) or lab(i) != l)
+    if mism:
+        die(f"{mism} of {len(labels)} profiled ops are not the dump's runs: another trace or capture")
+    def units_of(ri):
+        s = set()
+        for k in runs[ri]["ops"]:
+            s |= {int(x) for x in low[k]["units"].split(",") if x}
+        return frozenset(s)
+    def deps_of(ri):
+        d = collections.defaultdict(set)
+        for k in runs[ri]["ops"]:
+            for tok in low[k]["deps"].split():
+                u, _, rest = tok.partition("<-")
+                for pj in filter(None, rest.split(",")):
+                    pu, j = pj.split(":")
+                    if run_of[int(j)] != ri:
+                        d[int(u)].add((int(pu), run_of[int(j)]))
+        return d
+    by = collections.defaultdict(list)
+    for i, w in work.items():
+        by[(lab(i), frozenset(w))].append(w)
+    W, imputed = [], 0
+    for ri in range(len(runs)):
+        if ri in work:
+            W.append(work[ri])
+            continue
+        us, c = units_of(ri), by.get((lab(ri), units_of(ri)))
+        imputed += bool(c)
+        W.append({u: statistics.median(x[u] for x in c) if c else 0.0 for u in us})
+    deps = [deps_of(ri) for ri in range(len(runs))]
+    def sim(mode):
+        fin, last, t_end = {}, collections.defaultdict(float), 0.0
+        for ri, run in enumerate(runs):
+            glob = mode == "barrier" or (mode == "sparse" and run["cls"] == "full")
+            if glob:
+                start = max([t_end] + list(last.values())) + (latency_us if ri else 0)
+            for u, wu in W[ri].items():
+                st = max(start, last[u]) if glob else last[u]
+                if not glob:
+                    for pu, rj in deps[ri].get(u, ()):
+                        if (pu, rj) in fin:
+                            st = max(st, fin[(pu, rj)] + latency_us)
+                fin[(u, ri)] = last[u] = st + wu
+            if glob and W[ri]:
+                t_end = max([t_end] + [fin[(u, ri)] for u in W[ri]])
+        return max(last.values()) / 1000
+    cls = collections.Counter(r["cls"] for r in runs)
+    return {"runs": len(runs), "stamped": len(work), "imputed": imputed,
+            "sparse": cls.get("sparse", 0), "full": cls.get("full", 0),
+            "barrier_ms": sim("barrier"), "sparse_ms": sim("sparse"), "all_ms": sim("all")}
+
+
+def cmd_whatif(L, a):
+    for lat in a.latency:
+        r = barrier_whatif(a.barriers, a.skew, a.trace or L.w.get("trace", "Step(64)"), lat)
+        print(f"{r['runs']} runs ({r['stamped']} stamped, {r['imputed']} imputed), kept barriers "
+              f"sparse {r['sparse']} full {r['full']}; wait latency {lat} us: barriers "
+              f"{r['barrier_ms']:.3f} ms, sparse as waits {r['sparse_ms']:.3f} "
+              f"(-{r['barrier_ms'] - r['sparse_ms']:.3f}), all as waits {r['all_ms']:.3f} "
+              f"(-{r['barrier_ms'] - r['all_ms']:.3f})")
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -620,15 +708,22 @@ def main():
     p = sub.add_parser("gates")
     p.add_argument("set")
     p.add_argument("--only", action="append")
+    p = sub.add_parser("whatif", help="S5's barrier what-if from a barrier dump and a profile, no cards")
+    p.add_argument("barriers", help="barriers-<trace>.tsv (TT_PROBE_BARRIERS)")
+    p.add_argument("skew", help="the profile's skew.tsv, of the same trace")
+    p.add_argument("--trace")
+    p.add_argument("--latency", type=float, action="append", default=None)
     sub.add_parser("fw-size")
     p = sub.add_parser("status")
     p.add_argument("-n", type=int, default=12)
     a = ap.parse_args()
+    if a.cmd == "whatif" and not a.latency:
+        a.latency = [0.0, 1.4]
     if not a.loop:
         die("--loop <dir> (or PERFLOOP_DIR) is required")
     L = Loop(a.loop)
     {"run": cmd_run, "abba": cmd_abba, "dossier": cmd_dossier, "reduce-profile": cmd_reduce,
-     "gates": cmd_gates, "fw-size": cmd_fw, "status": cmd_status}[a.cmd](L, a)
+     "gates": cmd_gates, "fw-size": cmd_fw, "whatif": cmd_whatif, "status": cmd_status}[a.cmd](L, a)
 
 
 if __name__ == "__main__":
