@@ -1,7 +1,7 @@
 //! C2u of `docs/plans/inkling-loop.md`: **a router's picks and their normalisation as one op**
 //! (`tt_kernels::tensor::pick_normalize_rows`, `Session::pick_normalize`; burn-tt routes to it
-//! from `Tt`'s fusion stream, `fusion::chain::PICK_NORMALIZE` and `PICK_RENORMALIZE`, behind
-//! `burn_tt::set_pick_normalize`, off by default). Inkling's router picks its `k` experts' scores
+//! from `Tt`'s fusion stream, `fusion::chain::PICK_NORMALIZE` and `PICK_RENORMALIZE`, on by
+//! default; the gates compare it with the separate ops through `burn_tt::set_pick_normalize`). Inkling's router picks its `k` experts' scores
 //! (`x.gather(1, ids)`, `Session::pick_columns`: a transfer batch that zeroes its output with a
 //! `FILL` and a 1,024-word copy), then sums them, adds `eps`, divides and scales: four more ops,
 //! each a GDDR round trip. The one op picks into a tile where it lies in L1 (zeroing its padding

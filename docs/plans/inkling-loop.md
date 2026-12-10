@@ -386,7 +386,7 @@ the profile's spans, inside the stop rule's band, so the loop continues only whi
 | done | ~~C2r The residual mixes' softmax as one op~~ | both, decode | **kept: -3.19% one card, -2.75% two** (65.84 / 71.01 ms) | on by default |
 | done | ~~C2s The mixes' scores: `S` read a channel's run a request~~ | both, decode | **kept: -1.19% one card, -1.03% two** (65.07 / 70.14 ms) | on by default |
 | stopped | ~~C2t Attention's scale folded into the short softmax~~ | both, decode | bound 0.62 ms (0.95%) with the batch free, ~0.31 ms as a kernel | under the 0.65 ms line (Phase 1) |
-| 3 | C2u A router's picks and their normalisation as one op | both, decode | bound -0.7 to -1.0 ms (1.1-1.5%) | built (ttsim), knob off; the ABBA next. The top-k and id remap as one op: at most ~0.5 ms, not built |
+| done | ~~C2u A router's picks and their normalisation as one op~~ | both, decode | **kept: -1.54% one card, -1.14% two** (64.11 / 69.29 ms) | on by default. The top-k and id remap as one op: at most ~0.5 ms, not built |
 
 If C7 dies and the residual mix's bound is under 1%, the coupled-valley trigger fires: the vertical slice (section 4)
 is next, with the owner.
@@ -686,6 +686,13 @@ P5's batch timeline (`1796701824`, `pipeline.tsv`). No card was touched for this
   entries, 78.35 ms, barrier 14.21 + control 7.72 = **28.0%**; routed 168 / 13.12, lone products 420 / 11.84, norms
   545 / 9.36, router 48 / 3.89. The residual mixes no longer form their own class (C2r's one op). Next: C2u (the
   router, -0.7 to -1.0 ms); nothing else predicts 1%.
+
+**The stop rule fired (2026-12-10, after C2u).** Barrier and control are 29.7% (one card) / 28.0% (two) of the
+profile's spans, inside the coupled-valley band, and no remaining card predicts the 1% kill line (0.64 ms of 64.11):
+C2t stopped at 0.62 ms with its batch free, the router's top-k and id remap is at most ~0.5 ms, and the latest
+ranking's other cards are kept (C2r, C2s, C2u) or killed (C7). The greedy loop ends at **64.11 ms one card (BFP4)** and
+**69.29 ms two (BFP8)**, performance contract, from 79.69 / 90.58 (-19.6% / -23.5%). Next: the vertical slice (section
+4: one MoE visit as a joined op via G0b `OpDesc::join`, proven on one layer through L0-L3), started with the owner.
 
 ### C3. A chunk's rows through the MoE together (prefill)
 
@@ -1204,7 +1211,14 @@ P5's batch timeline (`1796701824`, `pipeline.tsv`). No card was touched for this
   row puts the op's whole set on a second unit, 656 bytes over the composition's share there); negative control
   (`tensor::probe_pick_normalize_scale_first`: the scale applied to the picks before the division): 71 of 256 datums
   differ. Neighbours step322/321/316/310/311/313/315/318 and step237 (column picks), burn-tt's unit tests.
-- [ ] **ABBA** (performance contract), the knob as the A/B: one card BFP4 and two cards BFP8, as C2s.
+- [x] **Kept (2026-12-10), on by default**, `TT_PICK_NORMALIZE` deleted (`burn_tt::set_pick_normalize` stays for the
+  gates). Performance contract, ABBA from `adf4417`:
+  - one card, BFP4: 64.125 / 65.117 / 65.113 / 64.095 ms (`1796877505`-`1796878016`): **-1.01 ms (-1.54%)**;
+  - two cards, BFP8: 69.266 / 70.050 / 70.129 / 69.318 ms (`1796878187`-`1796879084`): **-0.80 ms (-1.14%)**;
+  - at the bound's top (-0.7 to -1.0). Gates with it on by default: step323 6/6, step322/321/310/311/316/318 and
+    step237_column_picks (ttsim), burn-tt's 64 unit tests, conformance with it on (2,975 / 50 expected / 0
+    unexpected). The next full gate set: after two
+    more kept cards or tomorrow.
 
 ### Backlog (under 3% on today's data; each with its promotion condition)
 

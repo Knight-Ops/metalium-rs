@@ -5272,14 +5272,9 @@ pub fn set_softmax_short(on: bool) {
 /// optional `add_scalar(eps)`, the division by that column and an optional `mul_scalar(scale)` --
 /// run as one op on `Tt`'s fusion stream (`fusion::chain::PICK_NORMALIZE`,
 /// `Session::pick_normalize`: the picks and the four kernels in one job a tile row):
-/// `docs/plans/inkling-loop.md` C2u. A temporary knob, **off** until its silicon A/B:
-/// `TT_PICK_NORMALIZE=1` turns it on, as does [`set_pick_normalize`].
-static PICK_NORMALIZE: std::sync::LazyLock<std::sync::atomic::AtomicBool> =
-    std::sync::LazyLock::new(|| {
-        std::sync::atomic::AtomicBool::new(
-            std::env::var("TT_PICK_NORMALIZE").is_ok_and(|v| v == "1"),
-        )
-    });
+/// `docs/plans/inkling-loop.md` C2u, kept 2026-12-10. On; off only for gates' comparisons
+/// ([`set_pick_normalize`]).
+static PICK_NORMALIZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// [`PICK_NORMALIZE`]: whether a router's picks and their normalisation run as one op.
 pub fn pick_normalize() -> bool {

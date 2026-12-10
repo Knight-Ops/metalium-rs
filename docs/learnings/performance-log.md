@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: C2u, a router's picks and their normalisation as one op, kept](#inkling-2-mini-c2u-a-routers-picks-and-their-normalisation-as-one-op-kept-2026-12-10-cards-0-and-1) | 2026-12-10 | the pick, the sum, `+eps`, the division and the scale in one job a tile row: one card -1.54% (64.11 ms), two -1.14% (69.29) |
 | [Inkling 2 Mini: C2s, the mixes' scores read `S` a channel's run a request, kept](#inkling-2-mini-c2s-the-mixes-scores-read-s-a-channels-run-a-request-kept-2026-12-10-cards-0-and-1) | 2026-12-10 | 16 KiB runs instead of a tile a request for a one-row product's interleaved `B`: one card -1.19% (65.07 ms), two -1.03% (70.14) |
 | [Inkling 2 Mini: C2r, the residual mixes' softmax as one op, kept](#inkling-2-mini-c2r-the-residual-mixes-softmax-as-one-op-kept-2026-12-10-cards-0-and-1) | 2026-12-10 | Burn's plain short-row softmax in one job a tile row, its padding zeroed by a mask: one card -3.19% (65.84 ms), two -2.75% (71.01) |
 | [Inkling 2 Mini: C2', a ragged row gather zeroes its padding, kept](#inkling-2-mini-c2-a-ragged-row-gather-zeroes-its-padding-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | The gather writes zero padding rows and claims `Pad::Zero`, so `P S`'s refill entry goes: one card -2.55%, two -2.53% |
@@ -532,6 +533,22 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: C2u, a router's picks and their normalisation as one op, kept (2026-12-10, cards 0 and 1)
+
+Each of a step's 48 router visits (65.7 us, P1 `1796856054`) spent ~30-35 us in the pick's transfer batch (55 B entries,
+a `FILL` and a 1,024-word `COPY_WORDS` to zero the output) and ~21 us in four one-tile ops (the sum, `+eps`, the
+division by the column, `x scale`). `Session::pick_normalize` (`tensor::pick_normalize_rows`) picks into a tile in L1,
+zeroes its padding with one `FILL` and runs the same reduction, `ADD_SCALAR`, column `DIV` and `MUL_SCALAR` programs on
+it, raw FP32 between them: bit for bit (`step323_pick_normalize`, ttsim, special values, repeated indices; negative
+control: the scale before the division, 71/256 datums differ). burn-tt catches it on `Tt`'s fusion stream
+(`fusion::chain::PICK_NORMALIZE`, `PICK_RENORMALIZE`). Fewer programs on the busiest unit (15 / 5,888 B against 30 /
+9,216). Second workload: Qwen3/Qwen4's softmax routers (gather, `/ sum`). Performance contract:
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796877505`, `1796878016` / `1796877676`, `1796877846` | one card, BFP4, on / off | 64.125 / 64.095 against 65.117 / 65.113 ms: **-1.01 ms (-1.54%)** |
+| `1796878187`, `1796879084` / `1796878472`, `1796878793` | two cards, BFP8 | 69.266 / 69.318 against 70.050 / 70.129 ms: **-0.80 ms (-1.14%)** |
 
 ## Inkling 2 Mini: C2s, the mixes' scores read `S` a channel's run a request, kept (2026-12-10, cards 0 and 1)
 
