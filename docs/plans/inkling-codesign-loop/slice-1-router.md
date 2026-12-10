@@ -141,3 +141,31 @@ A MoE visit (one card, profile `1796922099`, Step(64), medians over 38 stamped v
 
 One branch, one worktree; one temporary knob for the ABBA (`TT_ROUTE_JOINED`), deleted with the landing or the
 kill. Per-commit end-to-end gating suspended until step 5 (codesign skill, Phase 2).
+
+#### Build log (2026-12-10)
+
+- **L1 built** (`d8b85c7`): `Session::sum_products_rows`, the product folded into the in-order column sum
+  (`sfpu::reduce::accumulate_products_in_order`, `roles_products`: per input two unpacks, `W`'s tile to `A_ROW`
+  and the column's to `B_ROW`, the broadcast only into the face columns read). One job a tile column of `W` on 4
+  units, the product never written. **Deviation:** the face-column deal is not built. Each unit already reads its
+  column of `W` and all of `x`'s column tiles (288 + 288 KB), so a face split halves only `W`'s half: `x`'s column
+  tiles, 4 KB a tile for 32 values, are the larger cost to remove first (measure on card 0). **Deviation:** `x`'s
+  column copy (`copy_blocks`, 12 units) stays its own run: the only tile transpose is the mover's, and reading
+  `x`'s rows into the scores' units needs a column broadcast per row the SFPU cannot do cheaply. So the router is
+  3 runs, not 1; structural gate 1 reads "4 -> 3" until a column twin of the norm's output (a Phase B card)
+  removes the copy.
+- **L0 built** (`d8b85c7`): `fusion::chain::SUM_PRODUCTS` (`Mul(column, matrix)`, `SumDim(0)`). Qwen4's router
+  takes its logits from a matmul, so this pattern is Inkling's (and any DeepSeek-style F32 router's); the second
+  workload shares L3.
+- **L3 built** (`f138a78`): `Session::top_k_pick_normalize`, one job on one unit, the pick reading the top-k's
+  ids from its packed tile and the source's tiles from the gather's slots (depth-one blocks: the gather waits for
+  the last block's pack, `RELEASED` 1). An explicit entry point (`burn_tt::top_k_pick_normalize`, beside
+  `burn_tt::top_k_ids`), called by `tt_models::moe::sigmoid_routing` (select = scores + bias, source = scores)
+  and `softmax_routing` (both the probabilities). Up to four rows (a decode step's token; a prefill chunk keeps
+  the two ops).
+- **L2 not built yet:** it removes at most the two barriers between the three runs (~3 us a visit, 0.14 ms a
+  step); built after the silicon reading of L1 + L3.
+- **ttsim** (`step324_route`): every joined op bit for bit its composition (special values; select and source
+  apart and the same; 1-3 rows; ragged; two cards); negative controls caught (a reordered sum: 122 of 128 sums
+  differ; the pick's scale first: 4 of 8 weights). A traced token's router 6 parts against 8 (Inkling), the
+  softmax tail 3 against 4. step323 and step279 pass.
