@@ -589,6 +589,9 @@ pub const SMOKE: &[&str] = &[
     // A short convolution's state advanced in place by one row run write, no write-back
     // (inkling-loop.md C8); its two-card test is ttsim's only.
     "step318_short_conv::",
+    // A router's scores as one op (docs/plans/inkling-codesign-loop/slice-1-router.md L1): bit for
+    // bit the product then the sum over rows; a reordered sum caught; each way's time.
+    "step324_route::products::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",
     "step174_trace_footprint::",

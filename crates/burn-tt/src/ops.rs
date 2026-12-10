@@ -5346,20 +5346,34 @@ pub(crate) fn pick_normalize_native(
 
 /// Whether a router's scores -- `(x * w).sum_dim(0)`, `x` a column -- run as one op on `Tt`'s
 /// fusion stream (`fusion::chain::SUM_PRODUCTS`, `Session::sum_products_rows`):
-/// `docs/plans/inkling-codesign-loop/slice-1-router.md` L0. On; off only for gates' comparisons
-/// ([`set_sum_products`]).
-static SUM_PRODUCTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// `docs/plans/inkling-codesign-loop/slice-1-router.md` L0. On unless `TT_ROUTE_JOINED=0`, the
+/// slice's temporary A/B knob (deleted when the slice lands or is killed, ADR 0002); gates
+/// compare through [`set_sum_products`]. `0` unread, `1` on, `2` off.
+static SUM_PRODUCTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// [`SUM_PRODUCTS`]: whether a router's scores run as one op.
 pub fn sum_products() -> bool {
-    SUM_PRODUCTS.load(std::sync::atomic::Ordering::Relaxed)
+    use std::sync::atomic::Ordering;
+    match SUM_PRODUCTS.load(Ordering::Relaxed) {
+        0 => {
+            let on = std::env::var("TT_ROUTE_JOINED").map_or(true, |v| v != "0");
+            let _ = SUM_PRODUCTS.compare_exchange(
+                0,
+                if on { 1 } else { 2 },
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            SUM_PRODUCTS.load(Ordering::Relaxed) == 1
+        }
+        v => v == 1,
+    }
 }
 
 /// Turn a router's scores as one op on or off, process-wide ([`SUM_PRODUCTS`]). For gates' and
 /// benches' A/B. Dev-facing.
 #[doc(hidden)]
 pub fn set_sum_products(on: bool) {
-    SUM_PRODUCTS.store(on, std::sync::atomic::Ordering::SeqCst);
+    SUM_PRODUCTS.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// `(x * w).sum_dim(0)`, `x` a `[rows, 1]` column broadcast across `w` `[rows, cols]`, as one op
