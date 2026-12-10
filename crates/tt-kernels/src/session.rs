@@ -1526,6 +1526,9 @@ struct DramState {
     /// The zero rows a row gather's padding reads ([`Session::zero_row`]), one per
     /// width and datum kind, kept for as long as GDDR is.
     zero_rows: Vec<(usize, tensor::Elem, DramTensor)>,
+    /// The masks a short-row softmax's padding is zeroed by ([`Session::softmax_mask`]), one per
+    /// `[rows, cols]`, kept for as long as GDDR is.
+    softmax_masks: Vec<([usize; 2], DramTensor)>,
     /// [`tensor::probe_contiguous_b`]'s scratch: each weight stream's region, by the unit that reads
     /// it and the record's header (its slots zeroed) and `B` reference, as `(channel, offset)`.
     /// Kept, never freed, for as long as GDDR is: an op lowered again reads the same bytes.
@@ -3839,6 +3842,7 @@ impl<T: Transport> Session<T> {
             nc_image,
             w4,
             zero_rows: Vec::new(),
+            softmax_masks: Vec::new(),
             contiguous_b: std::collections::HashMap::new(),
         });
         // Measured block choices made by earlier processes of the same build, under the same
@@ -10190,8 +10194,16 @@ impl<T: Transport> Session<T> {
                 x.elem, x.rows, x.cols, self.math
             )));
         }
+        // The masks for the tile rows with padding: data, so every shape runs the same programs.
+        let ragged = x.cols % 32 != 0;
+        let full = (ragged && x.rows >= 32)
+            .then(|| self.softmax_mask(32, x.cols))
+            .transpose()?;
+        let last = (x.rows % 32 != 0)
+            .then(|| self.softmax_mask(x.rows % 32, x.cols))
+            .transpose()?;
         let alloc = &mut self.dram_state()?.alloc;
-        let work = tensor::softmax_short_rows(alloc, x)?;
+        let work = tensor::softmax_short_rows(alloc, x, [full.as_ref(), last.as_ref()])?;
         let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
         let out = self.execute_on(work, units, RESET_BUDGET)?;
         out.set_pad(tensor::Pad::Zero);
@@ -12350,6 +12362,35 @@ impl<T: Transport> Session<T> {
         let z = self.metadata(&vec![0; cols], [1, cols], elem)?;
         self.dram_state()?.zero_rows.push((cols, elem, z.clone()));
         Ok(z)
+    }
+
+    /// The `[rows, cols]` F32 mask of `1.0` with zero padding that [`Session::softmax_short`]
+    /// zeroes a tile row's padding by (`tensor::softmax_short_mask_words`): made once a shape, as
+    /// [`Session::zero_row`] is, outside a capture in progress where one can pause (so no replay
+    /// writes it again), else in the capture. The caller must not free it.
+    fn softmax_mask(&mut self, rows: usize, cols: usize) -> Result<DramTensor, TensorError> {
+        let kept = |s: &mut Self| -> Result<Option<DramTensor>, TensorError> {
+            Ok(s.dram_state()?
+                .softmax_masks
+                .iter()
+                .find(|(dims, _)| *dims == [rows, cols])
+                .map(|(_, m)| m.clone()))
+        };
+        if let Some(m) = kept(self)? {
+            return Ok(m);
+        }
+        let make = |s: &mut Self| -> Result<DramTensor, TensorError> {
+            let words = tensor::softmax_short_mask_words(rows, cols);
+            let m = s.metadata(&words, [rows, cols], tensor::Elem::F32)?;
+            s.dram_state()?
+                .softmax_masks
+                .push(([rows, cols], m.clone()));
+            Ok(m)
+        };
+        match &self.capture {
+            Some(c) if !c.planned => self.paused_as(true, make)?,
+            _ => make(self),
+        }
     }
 
     /// [`Session::zero_row`], made outside a capture in progress ([`Session::paused_as`], data

@@ -25,6 +25,10 @@
 //!   bit, `TtBackend` eagerly too; traced, the mix's entries and refills fall (MEASURE).
 //! - **On two cards** (`burn_tt::tp::TpEngine`, ttsim's two-card mesh): the replicated scores'
 //!   one op is the replicated composition bit for bit.
+//! - **Its programs:** over a step's and a chunk's shapes (44 decode and chunk rows of 2 to 12
+//!   states, two routers), each unit's program cache keeps no more distinct programs, nor bytes,
+//!   for the one op than for the composition (the shape is in a mask, not in a program; a
+//!   zeroing program a shape filled a unit's cache on the card, run `1796861221`).
 //! - **Negative control:** the zeros skipped (`tensor::probe_softmax_short_unzeroed`) while the
 //!   claim stays: the padding is not zero, and the product of two short softmaxes along their
 //!   columns is wrong.
@@ -700,6 +704,99 @@ fn two_cards_run_it_as_the_composition() {
             for b in [x, max, ex, sum, want, got] {
                 e.free(b);
             }
+        }
+    });
+}
+
+// Program footprint: what the one op leaves resident in each unit's program cache.
+
+/// The distinct programs (by content hash) each unit's cache placed while `f` ran, and their
+/// bytes (a cache slot is 16-byte aligned).
+fn programs_placed(
+    s: &mut Session<LibTtsim<'_>>,
+    f: impl FnOnce(&mut Session<LibTtsim<'_>>),
+) -> Vec<std::collections::BTreeMap<u64, u64>> {
+    use tt_kernels::program_cache::Event;
+    let _ = s.take_program_log();
+    s.set_program_log(true);
+    f(s);
+    // Taken before logging stops: stopping drops what was recorded.
+    let log = s.take_program_log();
+    s.set_program_log(false);
+    log.into_iter()
+        .map(|events| {
+            events
+                .into_iter()
+                .filter_map(|e| match e {
+                    Event::Place { hash, words, .. } => {
+                        Some((hash, (words as u64 * 4).next_multiple_of(16)))
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The residual mixes' softmax shapes in a step and a chunk: `[t q, n]`, `t` 1 or 8 positions,
+/// `q` 1 or 2 queries, over 2 to 12 states; and a router's `[t, 256]`. A program built for each
+/// shape would add 46 programs to the one op's count.
+fn footprint_shapes() -> Vec<(usize, usize)> {
+    let mut v = Vec::new();
+    for rows in [1usize, 2, 8, 16] {
+        for n in 2..=12 {
+            v.push((rows, n));
+        }
+    }
+    v.extend([(1, 256), (8, 256)]);
+    v
+}
+
+#[test]
+fn the_one_op_keeps_no_more_programs_than_the_composition() {
+    with_session(|s| {
+        let shapes = footprint_shapes();
+        let inputs: Vec<DramTensor> = shapes
+            .iter()
+            .enumerate()
+            .map(|(k, &(r, c))| s.upload(&ordinary(r, c, 500 + k as u64), r, c).unwrap())
+            .collect();
+        let composed_set = programs_placed(s, |s| {
+            for x in &inputs {
+                let p = composed(s, x);
+                s.download(&p).unwrap();
+                s.free(p).unwrap();
+            }
+        });
+        let one_set = programs_placed(s, |s| {
+            for x in &inputs {
+                let p = s.softmax_short(x).unwrap();
+                s.download(&p).unwrap();
+                s.free(p).unwrap();
+            }
+        });
+        for (u, (c, o)) in composed_set.iter().zip(&one_set).enumerate() {
+            let (cb, ob): (u64, u64) = (c.values().sum(), o.values().sum());
+            if cb + ob == 0 {
+                continue;
+            }
+            let shared = o.keys().filter(|h| c.contains_key(h)).count();
+            println!(
+                "MEASURE softmax short: unit {u}: the composition {} programs, {cb} bytes; the one \
+                 op {} programs, {ob} bytes ({shared} of them the composition's)",
+                c.len(),
+                o.len()
+            );
+            assert!(
+                o.len() <= c.len() && ob <= cb,
+                "unit {u}: the one op keeps {} programs, {ob} bytes, against the composition's {}, \
+                 {cb}: a program a shape?",
+                o.len(),
+                c.len()
+            );
+        }
+        for x in inputs {
+            s.free(x).unwrap();
         }
     });
 }

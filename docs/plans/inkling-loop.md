@@ -579,9 +579,10 @@ P5's batch timeline (`1796701824`, `pipeline.tsv`). No card was touched for this
 - **Lever (bit for bit, ADR 0005):** Burn's plain softmax over short rows as one op
   (`tt_kernels::tensor::softmax_short_rows`, `Session::softmax_short`): one job a tile row reads the row once and
   runs the four programs the separate ops run (the maximum, `SUB_EXP` by it, the sum, `DIV` by it) on L1 slots, as
-  `row_statistic_apply` (E2') does; after `DIV` an SFPU fragment (`sfpu::softmax::zero_padding`) zeroes the
-  padding datums, and the output claims `Pad::Zero`, so `P S` refills nothing. Four of the entry's batches and the
-  refill become one batch with four kernel switches. **Bound: -1.5 to -2.6 ms (2.2-3.8% of 67.97 one card, 2.1-3.6%
+  `row_statistic_apply` (E2') does; where the tile row has padding, the stock `MASK_WHERE` then takes `DIV`'s raw
+  words where a kept `[rows, cols]` mask of `1.0` is non-zero and the mask's `+0.0` elsewhere, and the output claims
+  `Pad::Zero`, so `P S` refills nothing. Four of the entry's batches and the refill become one batch with four or
+  five kernel switches. **Bound: -1.5 to -2.6 ms (2.2-3.8% of 67.97 one card, 2.1-3.6%
   of 73.09 two cards)**, over the 0.7 ms stop line. Not taken: the scale folded in too (~0.67 ms more, its own
   card), the scores' `S` reads spread over units (~1.2-1.8 ms, high work), the scores split over `K` (a contract
   lever).
@@ -593,15 +594,29 @@ P5's batch timeline (`1796701824`, `pipeline.tsv`). No card was touched for this
   default softmax) runs it, passing over one leading `mul_scalar` (attention's scale), whose block would otherwise
   run as operations with the softmax inside it. Where the row does not fit (or the matrix element-wise mode is on)
   the five operations run as before. The `Tt` mesh engine runs it as a row op. Gate `step321_softmax_short` (ttsim,
-  6 tests): 18 shapes (decode rows of 2-32 columns of every special pattern, ragged tile rows, rows of up to 8 tiles)
+  7 tests): 18 shapes (decode rows of 2-32 columns of every special pattern, ragged tile rows, rows of up to 8 tiles)
   bit for bit the four separate ops over NaN-primed slots, every padding datum `+0.0`; `P S` and the product of two
   short softmaxes along `K` bit for bit with 0 transfer packets (1 and 3 with the refill); eager `TtBackend` bit for
   bit the knob off (5 one-op jobs) and within step32's burn-flex bound; the residual mix over 3 and 5 states and a
   router over 32 and 256 experts traced on `Tt` bit for bit `TtBackend` and the knob off, **the mix's entry 12 parts
   to 8, its refill gone**; on ttsim's two-card mesh (`TpEngine`) the replicated one op is the composition bit for
   bit; negative control (`tensor::probe_softmax_short_unzeroed`: the zeros skipped, the claim
-  kept) leaves 111-125 padding datums non-zero and breaks the product. Neighbours step310, step311, step313,
+  kept) leaves the padding non-zero and breaks the product. Neighbours step310, step311, step313,
   step315, step316, step318 pass.
+- [x] **First ABBA refused at build (2026-12-10, run `1796861221`, one card, knob on; host-side, no fault):** the
+  chunk capture beside the step trace filled unit NoC0(1, 2)'s program cache (245,600 of 245,760 bytes held, an
+  `argmax row` list's 3,584 bytes left out). Cause: the first build zeroed the padding with an SFPU fragment whose
+  rows and columns were immediates, so every `[rows, n]` (the step's and the chunk's queries over each block's
+  states) compiled its own `DIV`-and-zero program (~2 KB each), and its element-wise kernels followed the separate
+  ops' row-limited variants, each count of live rows its own unpack, pack and joined-list script. Measured on ttsim
+  over 46 such shapes (step321's footprint check): **186,080 bytes in 141 programs on the unit against the
+  composition's 71,104 in 72**, 104 KB of it the zeroing programs. **Fixed:** the shape is data, a kept mask
+  (`Session::softmax_mask`, made outside a capture as the gathers' zero row is) read by the gather and applied by the
+  stock `MASK_WHERE`; `SUB_EXP` and `DIV` run their whole-tile programs (the row-limited ones compute the live rows
+  bit for bit the same). Now **66,672 bytes in 66 programs** on that unit (nothing on units 1-7, where the
+  composition keeps 7,088 each); only the reductions' masked columns specialise a program, as the composition's do.
+  Cost: one more tile read a job and, where the tile row has padding (every decode row), a fifth kernel; the
+  element-wise kernels compute 32 rows where the composition computed the live ones.
 - [ ] **Silicon ABBA** (the caller's): one card BFP4 and two cards BFP8, knob on against off.
 
 ### C3. A chunk's rows through the MoE together (prefill)
