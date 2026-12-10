@@ -48,8 +48,15 @@ trace. The exit rule uses it.
 Update this block at every step. It is the first thing a resumed session reads.
 
 - **Phase:** A, step 5: slice 1 (`router`, [slice-1-router.md](inkling-codesign-loop/slice-1-router.md)) **approved
-  2026-12-10**, being built on `opt/slice-router` (worktree `.claude/worktrees/slice-router`). Order of work: L1 the
-  scores' producer, L2 the fan-in, L3 the tail, L0 the fusion pattern, then the micro-harness and the ABBA.
+  2026-12-10**, being built on `opt/slice-router` (worktree `.claude/worktrees/slice-router`). **Built:** L1 (the
+  scores' producer, `Session::sum_products_rows`: the product folded into the in-order column sum, never written) and
+  L0 (`fusion::chain::SUM_PRODUCTS`), `d8b85c7`, `ca90ae3`; ttsim bit for bit the composition (`step324_route`: the
+  op at the router's shape and a ragged one over NaN, infinities, signed zeros, subnormals, overflow; the reordered-sum
+  control caught, 122 of 128 sums; the traced router at 1 and 3 tokens; two cards). A traced router is 3 runs as
+  before (x's column copy on 12 units; scores + sigmoid + bias on 4; top-k + pick on 1), one part fewer a token.
+  **Next:** card 0 (`step324_route::products`, then the ABBA `TT_ROUTE_JOINED=0` / `=1` on both configurations), the
+  early-stop reading (router >110 us a visit after L1), then L3 (top-k and the pick from one job's L1) and L2 (the
+  fan-in). Cards held by C2u's full gate set (started 2026-12-10 on `03f4a22`).
 - **Working branch:** `inkling-loop`. Slices branch from it as `opt/slice-<slug>` and merge back into it.
 - **Baseline:** 64.087 ms one card (`1796920567`), 69.276 ms two cards (`1796919699`). Code at `20d5481`.
 - **Last dossier:** `2026-12-10` (inkling-loop.md 1.7; dossiers.tsv rows 1-2). Gap ratio 7.3x / 7.2x; bucket C
