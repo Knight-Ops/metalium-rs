@@ -1,7 +1,7 @@
 //! C2r of `docs/plans/inkling-loop.md`: **Burn's plain softmax over short rows as one op**
 //! (`tt_kernels::tensor::softmax_short_rows`, `Session::softmax_short`; burn-tt routes to it
-//! eagerly and from `Tt`'s fusion stream, `fusion::chain::SOFTMAX`, behind the temporary knob
-//! `burn_tt::set_softmax_short` / `TT_SOFTMAX_SHORT=1`, off by default). Inkling's attention
+//! eagerly and from `Tt`'s fusion stream, `fusion::chain::SOFTMAX`, on by default; the gates
+//! compare it with the composition through `burn_tt::set_softmax_short`). Inkling's attention
 //! residual mix, `softmax(q S^T) S`, runs its softmax over a decode row of `n` states on one
 //! unit as four ops (the maximum, `SUB_EXP` by it, the sum, `DIV` by it), each a GDDR round trip
 //! inside the mix's entry, and then a refill of `P`'s padding before `P S` (a `fill-pad list`,

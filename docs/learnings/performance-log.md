@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: C2r, the residual mixes' softmax as one op, kept](#inkling-2-mini-c2r-the-residual-mixes-softmax-as-one-op-kept-2026-12-10-cards-0-and-1) | 2026-12-10 | Burn's plain short-row softmax in one job a tile row, its padding zeroed by a mask: one card -3.19% (65.84 ms), two -2.75% (71.01) |
 | [Inkling 2 Mini: C2', a ragged row gather zeroes its padding, kept](#inkling-2-mini-c2-a-ragged-row-gather-zeroes-its-padding-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | The gather writes zero padding rows and claims `Pad::Zero`, so `P S`'s refill entry goes: one card -2.55%, two -2.53% |
 | [Inkling 2 Mini: C8, the short convolution's state shifted in place, kept](#inkling-2-mini-c8-the-short-convolutions-state-shifted-in-place-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | One row-run write over the state's own buffer replaces the repack and copy back: one card -1.88%, two -1.73% |
 | [Inkling 2 Mini: P0, split-phase barriers, kept](#inkling-2-mini-p0-split-phase-barriers-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | B arrives at a barrier at once and runs the next entry's control under the release: one card -2.73% (71.19 ms), two -2.64% (76.32) |
@@ -530,6 +531,22 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: C2r, the residual mixes' softmax as one op, kept (2026-12-10, cards 0 and 1)
+
+Each of the 120 residual mixes a step ran on one unit (no imbalance): the scores (~23 us, issue-bound), then the
+softmax as five one-tile GDDR round trips (~28 us) and `P`'s padding refill (~10-12 us). `Session::softmax_short`
+(`tensor::softmax_short_rows`) runs Burn's plain softmax over rows of at most 256 columns in one job a tile row: the
+same four programs (the maximum, `SUB_EXP`, the sum, `DIV`) on L1 slots, the padding zeroed by `MASK_WHERE` against a
+kept per-shape mask, the output claiming `Pad::Zero` so `P S` refills nothing. Bit for bit (`step321_softmax_short`,
+ttsim, 18 special-value shapes, a negative control). The first build compiled each shape into its zeroing program and
+overflowed a unit's program cache in the chunk's capture (`1796861221`); a step321 check now holds the one op's
+programs to the composition's. Second workload: a router's softmax over its experts. Performance contract, ABBA:
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796862542`, `1796863059` / `1796862714`, `1796862887` | one card, BFP4, on / off | 65.851 / 65.828 against 68.019 / 67.993 ms: **-2.17 ms (-3.19%)** |
+| `1796863231`, `1796864094` / `1796863518`, `1796863806` | two cards, BFP8 | 70.808 / 71.215 against 72.987 / 73.062 ms: **-2.01 ms (-2.75%)** |
 
 ## Inkling 2 Mini: P0, C8 and C2' measured together after the full gate set (2026-12-09, cards 0 and 1)
 

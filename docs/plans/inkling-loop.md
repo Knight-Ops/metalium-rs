@@ -383,7 +383,7 @@ the profile's spans, inside the stop rule's band, so the loop continues only whi
 | Rank | Card | Target | Predicted gain | State |
 |--:|---|---|--:|---|
 | ~~1~~ | ~~C7 Zero blocks: each card reads only its experts' blocks~~ | two cards, decode | predicted -3 to -5 ms | **killed 2026-12-09: -0.32 ms (-0.43%)**, 73.144 / 73.146 against 73.461 / 73.460 (`1796857471`-`1796858336`, BFP8, performance contract); the BFP8 corruption's cause recorded (silicon-operating-notes, "GDDR keeps stale bytes") |
-| 2 | C2r The residual mixes' softmax as one op (C2's remainder) | both, decode | bounded: no imbalance (one unit an entry); -1.5 to -2.6 ms (2.2-3.8% of 67.97, 2.1-3.6% of 73.09) | built, ttsim gated (`step321`), knob `TT_SOFTMAX_SHORT=1` off; silicon ABBA queued |
+| done | ~~C2r The residual mixes' softmax as one op~~ | both, decode | **kept: -3.19% one card, -2.75% two** (65.84 / 71.01 ms) | on by default |
 | 3 | The router (top-k and id remap as one op) | both, decode | 48 entries, 3.2 / 3.6 ms; at most ~0.5 ms if one entry a visit goes | likely under 1% |
 
 If C7 dies and the residual mix's bound is under 1%, the coupled-valley trigger fires: the vertical slice (section 4)
@@ -617,7 +617,13 @@ P5's batch timeline (`1796701824`, `pipeline.tsv`). No card was touched for this
   composition keeps 7,088 each); only the reductions' masked columns specialise a program, as the composition's do.
   Cost: one more tile read a job and, where the tile row has padding (every decode row), a fifth kernel; the
   element-wise kernels compute 32 rows where the composition computed the live ones.
-- [ ] **Silicon ABBA** (the caller's): one card BFP4 and two cards BFP8, knob on against off.
+- [x] **Kept (2026-12-10), on by default**, `TT_SOFTMAX_SHORT` deleted (`burn_tt::set_softmax_short` stays for the
+  gates). Performance contract, ABBA, from `a6516e1` (the mask fix; the first build's ABBA `1796861221` was refused at
+  capture, the program cache full):
+  - one card, BFP4: 65.851 / 68.019 / 67.993 / 65.828 ms (`1796862542`-`1796863059`): **-2.17 ms (-3.19%)**;
+  - two cards, BFP8: 70.808 / 72.987 / 73.062 / 71.215 ms (`1796863231`-`1796864094`): **-2.01 ms (-2.75%)**;
+  - at the bound's middle (-1.5 to -2.6). Gates: step321 7/7 with it on by default (ttsim), step310/311/316/318;
+    conformance with it on (2,975 passed / 50 expected / 0 unexpected); the next full gate set at the owner's cadence.
 
 ### C3. A chunk's rows through the MoE together (prefill)
 

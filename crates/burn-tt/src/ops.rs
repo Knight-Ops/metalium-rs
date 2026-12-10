@@ -5252,14 +5252,9 @@ pub fn set_softmax_rows_auto() {
 /// Whether Burn's plain softmax over rows of at most `32 tt_kernels::tensor::SOFTMAX_SHORT_TILES`
 /// columns runs as one op (`Session::softmax_short`: the maximum, `SUB_EXP`, the sum and `DIV` in
 /// one job a tile row, its padding zeroed), eagerly ([`activation::softmax`]) and on `Tt`'s
-/// fusion stream (`fusion::chain::SOFTMAX`): `docs/plans/inkling-loop.md` C2r. A temporary knob,
-/// **off** until its silicon A/B; `TT_SOFTMAX_SHORT=1` turns it on.
-static SOFTMAX_SHORT: std::sync::LazyLock<std::sync::atomic::AtomicBool> =
-    std::sync::LazyLock::new(|| {
-        std::sync::atomic::AtomicBool::new(
-            std::env::var("TT_SOFTMAX_SHORT").is_ok_and(|v| v == "1"),
-        )
-    });
+/// fusion stream (`fusion::chain::SOFTMAX`): `docs/plans/inkling-loop.md` C2r, kept 2026-12-10
+/// (-3.19% one card, -3.0% two). On; off only for gates' comparisons ([`set_softmax_short`]).
+static SOFTMAX_SHORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// [`SOFTMAX_SHORT`]: whether a short-row plain softmax runs as one op.
 pub fn softmax_short() -> bool {
