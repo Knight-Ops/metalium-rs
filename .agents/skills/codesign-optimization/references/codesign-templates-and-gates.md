@@ -59,7 +59,7 @@ Fill out and obtain approval before implementing a Regime 3 vertical slice:
 
 #### Layer Changes
 - **L0 (`burn-tt`, `tt-models`):**
-  - <trace/graph boundaries, host sync removal, multi-card topology>
+  - <fusion builder / DAG clustering & flush boundaries (`fusion/`), view/residency propagation, trace span, host-sync removal, multi-card topology>
 - **L1 (`tt-kernels::tile_op`):**
   - <tile-generic op / indexing map / `TileFormat` edge attribute>
 - **L2 (`tt-kernels` graph, residency, barriers, channels):**
@@ -104,6 +104,7 @@ Every vertical slice must clear all five checks before full-model cutover:
 - [ ] **L1 Space & Fragmentation:** `TT_SPACE_REPORT=1` confirms peak L1 allocation stays within budget without forcing smaller blocking factors or DRAM spills elsewhere in the graph.
 - [ ] **Numerics & Determinism:** Passes conformance / oracle gate under the declared contract (ADRs 0005 & 0006), including multi-step drift check if touching recurrent/KV/looped state.
 - [ ] **Cross-Regime Non-Regression:** Prefill, batched decode, and single-op microbenchmarks stay within `≤ 0.5%` of baseline.
+- [ ] **L0 Fusion Overhead & Conformance:** Host-side `burn-tt::fusion` DAG/key-hashing time stays negligible on steady-state trace replay; cluster shapes don't explode `program_cache.rs`; and `burn-tt-conformance` fusion suites (`expected-failures-fusion*.toml`) stay green with zero new regressions.
 
 ---
 

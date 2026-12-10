@@ -50,12 +50,13 @@ Pick the **single highest-leverage structural bottleneck** exposed by the Stall 
 - **Standalone small-payload collectives:** Overlapping inter-card `eth_e1` reduction/multicast directly inside producer epilogues instead of barriered collective ops.
 - **Repeated-weight DRAM re-reads:** Pinning hot weights/state (e.g., norms, routers, gates, or looped-block projections) in persistent L1 SRAM across passes (`residency.rs`).
 - **Storage/compute precision mismatch:** Native low-bit edge formats (`TileFormat`, ADR 0004) unpacked on the fly without standalone dequant passes.
+- **Premature L0 fusion flushes:** `burn-tt/src/fusion/` (`dag.rs`, `chain.rs`, `eltwise.rs`, `custom.rs`) cutting clusters at views, norms, matmul epilogues/prologues, custom ops, or multi-card boundaries before L1/L2 ever see the subgraph.
 
 ### Mandatory Human Checkpoint — L0–L3 Contract Spec
 
 Before editing code across crates, write a concise **L0–L3 Contract Spec** (using the template in `references/codesign-templates-and-gates.md`) covering:
 
-- **L0 (`burn-tt`, `tt-models`):** Graph capture/trace span, op routing, shared-state or multi-card topology changes, elimination of host-device readbacks.
+- **L0 (`burn-tt`, `tt-models`):** Op fusion building and cluster/flush rules (`fusion/{mod,dag,chain,eltwise,custom}.rs`), view/residency preservation across cluster boundaries (`views.rs`, `resident.rs`), graph capture/trace span (`trace.rs`, `server.rs`), op routing, multi-card topology (`tp.rs`), and elimination of host-device readbacks.
 - **L1 (`tt-kernels::tile_op`):** Tile-generic op description, indexing maps, iterator kinds, numeric contract, and `TileFormat` edge attributes (never model- or shape-hardcoded).
 - **L2 (`tt-kernels` graph/residency/barriers/channels):** Cross-op L1 lifetimes (`l1::Requirements`), sharding/multicast agreements, credit or local semaphore handoffs, fusion boundaries.
 - **L3 (`tt-kernels::session`, `tt-isa`, `tt-firmware`):** Mover records (`mover.rs`), `code::Code`/fused `.ttinsn`, program-cache budget, `dm_b`/`dm_nc`/`role_t0..2`/`eth_e1` dispatch and code-size budget.
