@@ -1,6 +1,6 @@
 # Slice 1: a MoE visit's router as one joined op with an in-op fan-in (L0-L3 Contract Spec)
 
-Status: **awaiting the owner's approval** (drafted 2026-12-10, loop 2, Phase A step 3). No code written.
+Status: **approved 2026-12-10** (owner), being built on `opt/slice-router`.
 Plan: [inkling-codesign-loop.md](../inkling-codesign-loop.md) section 3. Branch when approved: `opt/slice-router`.
 
 ### L0-L3 Contract Spec: `router`
