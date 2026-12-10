@@ -462,6 +462,57 @@ fn edge_format(a: &Access, of: fn(tt_isa::tile::L1Format) -> Option<u32>) -> Res
     of(f.l1()).ok_or_else(|| TensorError::Shape(format!("no gather reads a {f:?} edge")))
 }
 
+/// A gather's flags and `B` reference for a transposed `B` read a channel's run a request
+/// ([`super::Microkernel::channel_runs`], `tensor::channel_runs`): `op(B)`'s one column is `B`'s
+/// tiles `first..first + count` (`br`, the record's), and an interleaved tensor over `n` channels
+/// is, slot for slot, the same tensor laid by column over a grid `n` tiles wide (`TensorRef`:
+/// tile `t` on channel `t % n` at slot `t / n` either way, column `t % n` row `t / n`). With
+/// `first` on a channel boundary, the record reads that grid's `n` columns, `count / n` rows each
+/// from row `first / n`, by column into L1 (`record::REF_L1_BY_COLUMN`, `record::BSpan`): run
+/// `c` is `K` tiles `c, c + n, ...`, which the body's pairs name there. The tiles land whole, as
+/// the unpacker transposes them (so the record names `B` untransposed); `A` is the packed row's,
+/// read before the gather, never by it.
+fn channel_runs(
+    flags: u32,
+    br: tt_isa::dm::record::TensorRef,
+    n: usize,
+    count: usize,
+    cols: std::ops::Range<usize>,
+) -> Result<(u32, [[u32; 8]; 2])> {
+    let first = br.first as usize;
+    if cols != (0..1)
+        || br.col_tiles != 0
+        || br.n as usize != n
+        || n == 0
+        || count % n != 0
+        || first % n != 0
+        || flags & record::GATHER_A_RESIDENT == 0
+        || flags & 2 == 0
+        || flags & record::GATHER_B_UNPACK_TRANSPOSE == 0
+    {
+        return Err(TensorError::Shape(format!(
+            "a gather of `B` by channel runs takes one column of a transposed, interleaved `B` \
+             whose {count} tiles from tile {first} make whole runs over its {n} channels, beside \
+             a resident `A` (columns {cols:?}, flags {flags:#x})"
+        )));
+    }
+    let run = count / n;
+    let columns = tt_isa::dm::record::TensorRef {
+        ct: n as u32,
+        col_tiles: (first / n + run) as u32,
+        // A reference laid by column names no slot: the gather's format flags size it.
+        slot: 0,
+        ..br
+    };
+    let mut b = columns.encode();
+    b[0][4] |= record::REF_L1_BY_COLUMN;
+    crate::tensor::CHANNEL_RUN_GATHERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // The count of `K` tiles is the run's, `B` untransposed: bits 8-24 and bit 1.
+    let kt_bits = ((1u32 << 25) - 1) & !0xff;
+    let flags = (flags & !kt_bits & !2 & !record::GATHER_B_UNPACK_TRANSPOSE) | (run as u32) << 8;
+    Ok((flags, b))
+}
+
 /// The jobs of a contraction dealt in blocks: a job a block, three steps a chunk of its terms, the
 /// chunks as the reduction's contract says:
 /// - [`Combine::InDst`]: one chunk of every term, staged in alternating halves where the deal is
@@ -502,6 +553,15 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
     if b_by_column && (pair.transposed[1] || rb.col_tiles == 0) {
         return Err(TensorError::Shape(
             "a body takes `B` by column, but `B` is transposed or not laid by column".into(),
+        ));
+    }
+    let b_runs = op.body.channel_runs(pair.b);
+    if b_runs.is_some() && (!pair.transposed[1] || !unpack_b || rb.col_tiles != 0 || row.is_none())
+    {
+        return Err(TensorError::Shape(
+            "a body takes `B` a channel's run after another, but `B` is not a transposed, \
+             interleaved operand beside a packed `A`"
+                .into(),
         ));
     }
     let holds = op.body.holds(pair.a);
@@ -645,6 +705,16 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
             if b_by_column {
                 bre[0][4] |= record::REF_L1_BY_COLUMN;
             }
+            // A body that takes a transposed `B` a channel's run after another has its gather
+            // read the same tiles as a `B` laid by column, a run a request (`channel_runs`).
+            let (flags, cols_word) = match b_runs {
+                Some(n) => {
+                    let (f, b) = channel_runs(flags, br, n, count, cols.clone())?;
+                    bre = b;
+                    (f, [0, n as u32])
+                }
+                None => (flags, [cols.start as u32, cols.len() as u32]),
+            };
             let mut gather = tensor::probe_gather(
                 gather,
                 [
@@ -655,8 +725,8 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
                         b_at as u32,
                         rows.start as u32,
                         rows.len() as u32,
-                        cols.start as u32,
-                        cols.len() as u32,
+                        cols_word[0],
+                        cols_word[1],
                     ],
                     are[0],
                     are[1],

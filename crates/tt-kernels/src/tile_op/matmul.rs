@@ -152,6 +152,7 @@ pub fn matmul(
             b_by_column: !b.transposed
                 && b.at.col_tiles != 0
                 && (packed.is_some() || matches!(schedule, Schedule::BlockStream { .. })),
+            b_runs: b_runs(&b, unpack_b, packed.is_some(), &schedule, [k, n]),
             kt: k.div_ceil(32),
             schedule,
             out,
@@ -164,6 +165,36 @@ pub fn matmul(
         reads: Vec::new(),
         writes: Vec::new(),
     })
+}
+
+/// Whether a product reads its `B` a channel's run a request ([`Mma::b_runs`]), and over how many
+/// channels: with [`tensor::channel_runs`] on, a transposed `B` the unpacker transposes, beside a
+/// packed `A`, `K` whole in `Dst` ([`Schedule::Blocks`]), of one output column (`op(B)`'s
+/// column `j` is `B`'s tile row `j`, so its `K` tiles are consecutive, every `n`th on one channel
+/// in consecutive slots), interleaved, its first tile on a channel boundary and its `K` a whole
+/// number of runs. Decided for the reference the product is built with, so its one gather reads
+/// what its pairs name; the lowering refuses a gather the order does not fit
+/// (`tile_op::lower::channel_runs`).
+fn b_runs(
+    b: &Side,
+    unpack_b: bool,
+    packed: bool,
+    schedule: &Schedule,
+    [k, n]: [usize; 2],
+) -> Option<usize> {
+    let channels = b.at.n as usize;
+    let kt = k.div_ceil(32);
+    (tensor::channel_runs()
+        && unpack_b
+        && b.transposed
+        && packed
+        && matches!(schedule, Schedule::Blocks { .. })
+        && n.div_ceil(32) == 1
+        && b.at.col_tiles == 0
+        && channels > 1
+        && kt % channels == 0
+        && b.at.first as usize % channels == 0)
+        .then_some(channels)
 }
 
 /// The element type of a product's result packed as `out` says.
@@ -186,6 +217,12 @@ struct Mma {
     /// pieces (`tt_isa::dm::record::REF_L1_BY_COLUMN`, which the gathers carry where this does).
     /// The pairs name the same tiles in the same order, so the sum is the same.
     b_by_column: bool,
+    /// A one-row product's transposed `B`, one tile row of a tensor interleaved over this many
+    /// channels ([`b_runs`]), taken into L1 a channel's run after another: `K` tile `kk` at
+    /// `b_at + ((kk % n) * (kt / n) + kk / n) * slot`, each run read a request
+    /// (`tensor::channel_runs`). The pairs name the same tiles in the same order, so the sum is
+    /// the same.
+    b_runs: Option<usize>,
     kt: usize,
     schedule: Schedule,
     /// How the result is packed, in the run of each output's last `K` chunk ([`matmul()`]).
@@ -379,6 +416,17 @@ impl Microkernel for Mma {
                         }
                     }
                 }
+                let runs = self
+                    .b_runs
+                    .filter(|_| !tensor::probing_channel_runs_unpermuted());
+                if let Some(n) = runs {
+                    let run = tiles[1] / n;
+                    for out in outputs.iter_mut() {
+                        for (kk, pair) in out.pairs.iter_mut().enumerate() {
+                            pair.1 = b_at + ((kk % n) * run + kk / n) as u64 * slots.b;
+                        }
+                    }
+                }
                 let outputs = match self.packed {
                     true => matmul::packed_a_pairs(&outputs, a_at, 0, route.packed_row_bytes()),
                     false => outputs,
@@ -387,7 +435,8 @@ impl Microkernel for Mma {
                 // addresses.
                 let variant = half.map_or(0, |h| 1 + u32::from(h))
                     | if self.packed { 0x40 } else { 0 }
-                    | if self.b_by_column { 0x100 } else { 0 };
+                    | if self.b_by_column { 0x100 } else { 0 }
+                    | runs.map_or(0, |n| 0x200 | (n as u32) << 12);
                 let (roles, mop) = matmul::kernel_programs(
                     tiles,
                     variant,
@@ -560,6 +609,10 @@ impl Microkernel for Mma {
 
     fn by_column(&self, o: usize) -> bool {
         o == 1 && self.b_by_column
+    }
+
+    fn channel_runs(&self, o: usize) -> Option<usize> {
+        self.b_runs.filter(|_| o == 1)
     }
 
     fn holds(&self, o: usize) -> bool {

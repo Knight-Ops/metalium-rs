@@ -384,6 +384,7 @@ the profile's spans, inside the stop rule's band, so the loop continues only whi
 |--:|---|---|--:|---|
 | ~~1~~ | ~~C7 Zero blocks: each card reads only its experts' blocks~~ | two cards, decode | predicted -3 to -5 ms | **killed 2026-12-09: -0.32 ms (-0.43%)**, 73.144 / 73.146 against 73.461 / 73.460 (`1796857471`-`1796858336`, BFP8, performance contract); the BFP8 corruption's cause recorded (silicon-operating-notes, "GDDR keeps stale bytes") |
 | done | ~~C2r The residual mixes' softmax as one op~~ | both, decode | **kept: -3.19% one card, -2.75% two** (65.84 / 71.01 ms) | on by default |
+| 2 | C2s The mixes' scores: `S` read a channel's run a request | both, decode | -0.8 to -1.4 ms (1.2-2.2%) | built on ttsim, knob off; ABBA next |
 | 3 | The router (top-k and id remap as one op) | both, decode | 48 entries, 3.2 / 3.6 ms; at most ~0.5 ms if one entry a visit goes | likely under 1% |
 
 If C7 dies and the residual mix's bound is under 1%, the coupled-valley trigger fires: the vertical slice (section 4)
@@ -624,6 +625,53 @@ P5's batch timeline (`1796701824`, `pipeline.tsv`). No card was touched for this
   - two cards, BFP8: 70.808 / 72.987 / 73.062 / 71.215 ms (`1796863231`-`1796864094`): **-2.01 ms (-2.75%)**;
   - at the bound's middle (-1.5 to -2.6). Gates: step321 7/7 with it on by default (ttsim), step310/311/316/318;
     conformance with it on (2,975 passed / 50 expected / 0 unexpected); the next full gate set at the owner's cadence.
+
+### C2s. The residual mixes' scores: `S` read a channel's run a request (2026-12-10)
+
+- **Target:** the scores `q S^T` at the head of each residual mix's entry (120 a step, one unit each): `S` is the
+  stacked states, `[n, 2304]` FP32 (`n` up to 31), 72 tiles, 299,520 bytes read as `op(B)` transposed by the
+  unpacker, beside a packed `q`. The pipeline detail on two cards (P5 `1796763260`, 86 mixes on card 0, medians):
+  the batch is granted at 1.72 us, **its reads issued by 20.46 us and landed 0.40 us later**, T0's pop at 24.87:
+  **18.7 us of issue a mix**, 78 requests (72 of `S`) at ~0.24 us each, ~16 GB/s. P1's one-card entries
+  (`1796856054`: 69-72 us, 324,480 bytes in 78 reads, `b_bytes` 299,520) are the same entry; C2r took ~18 us of its
+  softmax, not the read, so the read is now ~18.7 of ~52 us.
+- **Why so slow:** a packed-`A` product's `B` reads are a weight stream (`record::GATHER_STREAM`), two requests in
+  flight (`dm::STREAM_CAP_DEFAULT`), a tile a request: each pays its own latency, the scoreboard's "~0.33 us an entry
+  at any size or depth". Not GDDR, not the unit's link (16 KiB entries reach 25-45 GB/s a unit,
+  `decode_unit_read_rate`, `1796009645`).
+- **Lever (bit for bit, ADR 0005):** `S` is interleaved, so each of its 8 channels holds every 8th tile of the row in
+  consecutive slots: the row is 8 runs of 9 tiles (37,440 bytes), which the gather can read in 24 requests of up to
+  16 KiB as it reads a weight laid by column (`record::BSpan`), with no mover or firmware change: an interleaved
+  tensor over `n` channels *is*, slot for slot, a tensor laid by column over a grid `n` wide. The runs land
+  channel-major in L1, and the kernel names the same pairs in the same `K` order at the runs' slots (its pairs are
+  explicit addresses), so the sum's order is unchanged. Neither spreading `S`'s reads over units nor a `K` split was
+  needed: the floor is one unit's NoC rate, which several units' deliveries into the same L1 would share anyway.
+- **Bound: -0.8 to -1.4 ms one card (1.2-2.2% of 65.84), about the same two cards.** 300 KB at the unit's 16 KiB
+  rate (25-45 GB/s) is 6.7-12 us against 18.7 (two in flight, as the stream cap keeps it), -6.7 to -12 us a mix, 120
+  mixes. Over the 0.7 ms stop line.
+- **Second workload:** a tied head's `last @ table^T` (SmolLM2-1.7B, Qwen3.5-4B, Gemma 4) reads its BF16 table
+  transposed a tile at a time, each output column `K` consecutive tiles, so the same runs over every unit; it already
+  reads at 453-479 GB/s (scoreboard), so it gains a few percent of its read at most, and needs one record a column
+  (a unit's gather of several columns is not one `BSpan`): not built. Any `A X^T` with `X` an activation of one tile
+  row (attention over a short stack or cache row with a long `K`) takes it as built.
+- [x] **Built (ttsim), knob off until the silicon ABBA.** `TT_CHANNEL_RUNS=1` or `tt_kernels::tensor::set_channel_runs`
+  (`#[doc(hidden)]`). `tile_op::matmul`'s `Mma::b_runs`: with the knob on, a transposed `B` the unpacker transposes,
+  beside a packed `A`, `K` whole in `Dst`, one output column, interleaved, its first tile on a channel boundary and its
+  `K` a whole number of runs; the lowering (`tile_op::lower::channel_runs`) then names `B` as the same tiles laid by
+  column (`REF_L1_BY_COLUMN`, the run's count, `n` columns) and refuses any gather the body's order does not fit.
+  Elsewhere (a ragged or short `K`, whose `A` is not packed; a streamed `K`; `K` not whole runs) nothing changes. Gate
+  `step322_channel_runs` (ttsim, 5 tests): `q S^T` over 1-32 states and `K` of 32 and 72 tiles, NaN, infinities,
+  subnormals, signed zeros and extremes, bit for bit the knob off with its gathers read by runs, and four shapes
+  read a tile as before; the residual mix over 3 and 5 states traced on `Tt` bit for bit `TtBackend` and the knob
+  off, its scores by runs, the same entries; the scores eagerly bit for bit the knob off and within step68's derived
+  TF32 bound of burn-flex (worst 0.028 of it); negative control (`tensor::probe_channel_runs_unpermuted`: runs read,
+  pairs in `K` order): 31 of 31 scores wrong. **Programs:** over 2-32 states the same 6 programs on the unit, one of
+  them 864 -> 1,088 bytes: the unpack steps both bases in runs of evenly spaced pairs (`matmul::even_runs`), a packed
+  `A`'s runs a face's 16 rows, and `B`'s slots now wrap every 8 pairs, so 9 runs for 72 tiles against 5. A constant
+  224 bytes, not a program a shape (the unit that refused C2r's first ABBA now holds ~4 KB less than before C2r).
+- [ ] **ABBA (performance contract)**, A unset, B `TT_CHANNEL_RUNS=1`, `inkling_traced_generation`, the loop's
+  conditions above (pinned blocks, trace digests: B's differ, its programs do): one card (card 0, BFP4) and two
+  (`TT_TOPOLOGY=tp:0,1 TT_INKLING_EXPERTS=bfp8`). Keep at 1% or more.
 
 ### C3. A chunk's rows through the MoE together (prefill)
 

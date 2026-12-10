@@ -327,6 +327,16 @@ pub trait Microkernel {
         let _ = o;
         false
     }
+    /// Over how many channels operand `o`, transposed and one tile row of an interleaved tensor
+    /// whose `K` tiles start on a channel boundary, lies in the body's slots a channel's run after
+    /// another (`K` tile `kk` at slot `(kk % n) * (K / n) + kk / n`), so that its gathers read it a
+    /// run a request (`tensor::channel_runs`); `None`, in `K` order. The lowering reads it so
+    /// where this says so, and only there: the body's kernels and the mover must agree on the
+    /// order.
+    fn channel_runs(&self, o: usize) -> Option<usize> {
+        let _ = o;
+        None
+    }
     /// Whether operand `o`'s slots keep its tiles from a unit's run to its next, so that a run
     /// needing the same tiles in the same slots reads none.
     fn holds(&self, o: usize) -> bool {

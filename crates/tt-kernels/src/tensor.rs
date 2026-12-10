@@ -7734,6 +7734,58 @@ pub fn row_statistic_apply(
     })
 }
 
+/// Whether a one-row product's transposed `B` of one tile row (`A S^T`, `S` an interleaved
+/// activation of at most 32 rows) is read a channel's run a request: each of `S`'s `n` channels
+/// holds every `n`th tile of the row in consecutive slots, so the row is `n` runs, read in pieces
+/// of up to 16 KiB as a weight laid by column is (`record::BSpan`), against one request a tile
+/// today, which a weight stream's two reads in flight hold to ~0.24 us each
+/// (`docs/plans/inkling-loop.md` C2s: Inkling's residual mixes' scores, 72 FP32 tiles in 18.7 us
+/// on one unit). The kernel names the same pairs in the same `K` order at the runs' slots
+/// (`tile_op::matmul`'s `Mma::b_runs`), so the sum is the same. A temporary knob, **off** until its
+/// silicon A/B; `TT_CHANNEL_RUNS=1` turns it on. Read as a product is built.
+static CHANNEL_RUNS: std::sync::LazyLock<std::sync::atomic::AtomicBool> =
+    std::sync::LazyLock::new(|| {
+        std::sync::atomic::AtomicBool::new(std::env::var("TT_CHANNEL_RUNS").is_ok_and(|v| v == "1"))
+    });
+
+/// [`CHANNEL_RUNS`]: whether a transposed one-row `B` is read a channel's run a request.
+pub fn channel_runs() -> bool {
+    CHANNEL_RUNS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Turn [`CHANNEL_RUNS`] on or off, process-wide. For gates' and benches' A/B. Dev-facing.
+#[doc(hidden)]
+pub fn set_channel_runs(on: bool) {
+    CHANNEL_RUNS.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Gathers this process has built to read `B` a channel's run a request ([`CHANNEL_RUNS`]).
+pub(crate) static CHANNEL_RUN_GATHERS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// How many gathers reading `B` a channel's run a request this process has built: what a gate
+/// reads to know a product took [`CHANNEL_RUNS`].
+pub fn channel_run_gathers() -> u64 {
+    CHANNEL_RUN_GATHERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static PROBE_CHANNEL_RUNS_UNPERMUTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control for gates: with [`CHANNEL_RUNS`] on, the gathers still read `B` a channel's
+/// run a request (its slots in run order), but the kernel names `B`'s tiles in `K` order, as
+/// though they lay so. **Results wrong.** Process-wide, read as a product is built; never for
+/// real work.
+#[doc(hidden)]
+pub fn probe_channel_runs_unpermuted(on: bool) {
+    PROBE_CHANNEL_RUNS_UNPERMUTED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`probe_channel_runs_unpermuted`] is on.
+pub(crate) fn probing_channel_runs_unpermuted() -> bool {
+    PROBE_CHANNEL_RUNS_UNPERMUTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The widest row, in tiles, whose plain softmax runs as one op ([`softmax_short_rows`]): a job
 /// holds its tile row three times over in L1 (the row, `e` and the result).
 pub const SOFTMAX_SHORT_TILES: usize = 8;
