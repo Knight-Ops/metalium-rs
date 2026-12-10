@@ -817,6 +817,8 @@ at the bench's 64 positions.
   GDDR on silicon (ttsim starts zeroed); read whole, they landed as datums (silicon-operating-notes, "GDDR keeps stale
   bytes"; ttsim-divergence row 108). A second bug found on the way: the barrier analysis sampled an indexed gather from
   id 0, outside card 1's window, so its joined routed ops were refused at capture (fixed on the branch; moot with it).
+  With the skip on, `silicon_tp_inkling` passed on cards 0 and 1 (BFP4 halves bit for bit, BFP8 against HuggingFace):
+  the datums-only window is correct on silicon, only not faster.
 
 - **Span:** the routed products on two cards: **16.22 ms**, 4.33 GB read, against one card's 9.28 ms (P2). Every card
   reads 8 blocks a visit, the ids it does not hold reading zero blocks (3.25 GB where 1.62 GB are needed).
