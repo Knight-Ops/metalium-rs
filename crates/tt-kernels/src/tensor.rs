@@ -7741,12 +7741,9 @@ pub fn row_statistic_apply(
 /// today, which a weight stream's two reads in flight hold to ~0.24 us each
 /// (`docs/plans/inkling-loop.md` C2s: Inkling's residual mixes' scores, 72 FP32 tiles in 18.7 us
 /// on one unit). The kernel names the same pairs in the same `K` order at the runs' slots
-/// (`tile_op::matmul`'s `Mma::b_runs`), so the sum is the same. A temporary knob, **off** until its
-/// silicon A/B; `TT_CHANNEL_RUNS=1` turns it on. Read as a product is built.
-static CHANNEL_RUNS: std::sync::LazyLock<std::sync::atomic::AtomicBool> =
-    std::sync::LazyLock::new(|| {
-        std::sync::atomic::AtomicBool::new(std::env::var("TT_CHANNEL_RUNS").is_ok_and(|v| v == "1"))
-    });
+/// (`tile_op::matmul`'s `Mma::b_runs`), so the sum is the same. Kept 2026-12-10 (-1.19% one card,
+/// -1.03% two); on, off only for gates' comparisons ([`set_channel_runs`]). Read as a product is built.
+static CHANNEL_RUNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// [`CHANNEL_RUNS`]: whether a transposed one-row `B` is read a channel's run a request.
 pub fn channel_runs() -> bool {

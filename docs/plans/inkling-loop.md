@@ -384,7 +384,7 @@ the profile's spans, inside the stop rule's band, so the loop continues only whi
 |--:|---|---|--:|---|
 | ~~1~~ | ~~C7 Zero blocks: each card reads only its experts' blocks~~ | two cards, decode | predicted -3 to -5 ms | **killed 2026-12-09: -0.32 ms (-0.43%)**, 73.144 / 73.146 against 73.461 / 73.460 (`1796857471`-`1796858336`, BFP8, performance contract); the BFP8 corruption's cause recorded (silicon-operating-notes, "GDDR keeps stale bytes") |
 | done | ~~C2r The residual mixes' softmax as one op~~ | both, decode | **kept: -3.19% one card, -2.75% two** (65.84 / 71.01 ms) | on by default |
-| 2 | C2s The mixes' scores: `S` read a channel's run a request | both, decode | -0.8 to -1.4 ms (1.2-2.2%) | built on ttsim, knob off; ABBA next |
+| done | ~~C2s The mixes' scores: `S` read a channel's run a request~~ | both, decode | **kept: -1.19% one card, -1.03% two** (65.07 / 70.14 ms) | on by default |
 | 3 | The router (top-k and id remap as one op) | both, decode | 48 entries, 3.2 / 3.6 ms; at most ~0.5 ms if one entry a visit goes | likely under 1% |
 
 If C7 dies and the residual mix's bound is under 1%, the coupled-valley trigger fires: the vertical slice (section 4)
@@ -669,9 +669,12 @@ P5's batch timeline (`1796701824`, `pipeline.tsv`). No card was touched for this
   them 864 -> 1,088 bytes: the unpack steps both bases in runs of evenly spaced pairs (`matmul::even_runs`), a packed
   `A`'s runs a face's 16 rows, and `B`'s slots now wrap every 8 pairs, so 9 runs for 72 tiles against 5. A constant
   224 bytes, not a program a shape (the unit that refused C2r's first ABBA now holds ~4 KB less than before C2r).
-- [ ] **ABBA (performance contract)**, A unset, B `TT_CHANNEL_RUNS=1`, `inkling_traced_generation`, the loop's
-  conditions above (pinned blocks, trace digests: B's differ, its programs do): one card (card 0, BFP4) and two
-  (`TT_TOPOLOGY=tp:0,1 TT_INKLING_EXPERTS=bfp8`). Keep at 1% or more.
+- [x] **Kept (2026-12-10), on by default**, `TT_CHANNEL_RUNS` deleted (`tensor::set_channel_runs` stays for the
+  gates). Performance contract, ABBA from `45e300b`:
+  - one card, BFP4: 65.063 / 65.861 / 65.856 / 65.085 ms (`1796866783`-`1796867299`): **-0.78 ms (-1.19%)**;
+  - two cards, BFP8: 70.178 / 70.839 / 70.898 / 70.100 ms (`1796867472`-`1796868330`): **-0.73 ms (-1.03%)**;
+  - at the bound's low end (-0.8 to -1.4). Gates with it on by default: step322 5/5, step321, step310/311/316/318
+    (ttsim), tt-kernels' 421 unit tests (job goldens unchanged); the full gate set with C2r and C2s (below).
 
 ### C3. A chunk's rows through the MoE together (prefill)
 

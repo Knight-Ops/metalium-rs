@@ -17,7 +17,7 @@
 //! the second time from the builders' memos, and requires the same jobs and notes both times.
 //!
 //! The builders read a few process-wide switches (`TT_PAIR_ORDER`, `TT_BF16_PLANS`,
-//! `TT_MATMUL_BLOCK`, `TT_COL_ONCE`, `TT_MATH`, `TT_CHANNEL_RUNS`): the goldens are their defaults, so the test
+//! `TT_MATMUL_BLOCK`, `TT_COL_ONCE`, `TT_MATH`): the goldens are their defaults, so the test
 //! refuses to run with any of them set, and holds [`tensor::SWITCHES`] while it reads them.
 
 use std::fmt::Write as _;
@@ -285,7 +285,6 @@ fn defaults() -> std::sync::MutexGuard<'static, ()> {
         "TT_DST_SUBBLOCKS",
         "TT_COL_ONCE",
         "TT_MATH",
-        "TT_CHANNEL_RUNS",
     ] {
         assert!(
             std::env::var_os(var).is_none(),

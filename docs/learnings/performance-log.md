@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: C2s, the mixes' scores read `S` a channel's run a request, kept](#inkling-2-mini-c2s-the-mixes-scores-read-s-a-channels-run-a-request-kept-2026-12-10-cards-0-and-1) | 2026-12-10 | 16 KiB runs instead of a tile a request for a one-row product's interleaved `B`: one card -1.19% (65.07 ms), two -1.03% (70.14) |
 | [Inkling 2 Mini: C2r, the residual mixes' softmax as one op, kept](#inkling-2-mini-c2r-the-residual-mixes-softmax-as-one-op-kept-2026-12-10-cards-0-and-1) | 2026-12-10 | Burn's plain short-row softmax in one job a tile row, its padding zeroed by a mask: one card -3.19% (65.84 ms), two -2.75% (71.01) |
 | [Inkling 2 Mini: C2', a ragged row gather zeroes its padding, kept](#inkling-2-mini-c2-a-ragged-row-gather-zeroes-its-padding-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | The gather writes zero padding rows and claims `Pad::Zero`, so `P S`'s refill entry goes: one card -2.55%, two -2.53% |
 | [Inkling 2 Mini: C8, the short convolution's state shifted in place, kept](#inkling-2-mini-c8-the-short-convolutions-state-shifted-in-place-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | One row-run write over the state's own buffer replaces the repack and copy back: one card -1.88%, two -1.73% |
@@ -531,6 +532,22 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: C2s, the mixes' scores read `S` a channel's run a request, kept (2026-12-10, cards 0 and 1)
+
+After C2r, a residual mix's entry (~52 us) spent ~18.7 us issuing the scores' reads: `q S^T` reads `S`'s 72 FP32
+tiles (~300 KB) a tile a request, two in flight as a weight stream, ~0.24 us each (P5 `1796763260`). `S` is
+interleaved, so each of its channels holds every 8th tile of the row in consecutive slots: read as a weight laid by
+column, each channel's run comes in pieces of up to 16 KiB (`tile_op::lower`'s `channel_runs`). The kernel names
+the same pairs in the same `K` order at the runs' slots (`Mma::b_runs`), so the sum is the same: bit for bit
+(`step322_channel_runs`, ttsim, special values, a negative control that leaves the pairs unpermuted: 31/31 wrong).
+Same program count over 2-32 states, one program +224 bytes. Second workload: any `A X^T` over a one-tile-row
+activation; tied heads read their tables the same way (not wired: near bandwidth already). Performance contract:
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796866783`, `1796867299` / `1796866957`, `1796867128` | one card, BFP4, on / off | 65.063 / 65.085 against 65.861 / 65.856 ms: **-0.78 ms (-1.19%)** |
+| `1796867472`, `1796868330` / `1796867758`, `1796868044` | two cards, BFP8 | 70.178 / 70.100 against 70.839 / 70.898 ms: **-0.73 ms (-1.03%)** |
 
 ## Inkling 2 Mini: C2r, the residual mixes' softmax as one op, kept (2026-12-10, cards 0 and 1)
 

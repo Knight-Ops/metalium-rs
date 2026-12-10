@@ -1,6 +1,6 @@
 //! C2s of `docs/plans/inkling-loop.md`: **a one-row product's transposed `B` read a channel's
-//! run a request** (`tt_kernels::tensor::channel_runs`, the temporary knob `TT_CHANNEL_RUNS=1` /
-//! `tensor::set_channel_runs`). Inkling's residual mix scores its states as `q S^T`, `q` one row
+//! run a request** (`tt_kernels::tensor::channel_runs`, on by default; the gates compare it with a tile a
+//! request through `tensor::set_channel_runs`). Inkling's residual mix scores its states as `q S^T`, `q` one row
 //! and `S` `[n, 2304]` FP32, on one unit: 72 tiles a request, each held to ~0.24 us by the weight
 //! stream's two reads in flight, 18.7 us of the mix's entry on the card. `S` is interleaved, so
 //! each of its `n` channels holds every `n`th tile of the row in consecutive slots: the row is `n`
