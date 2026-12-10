@@ -9853,9 +9853,10 @@ pub fn sum_rows(
 /// The column sums of `w`'s products with the column `x` broadcast across it, `[1, w.cols]`:
 /// bit for bit `MUL` with `x` broadcast by column ([`crate::sfpu::ops::Broadcast::Col`]) then
 /// [`sum_rows`] in `burn-flex`'s order, without the product in GDDR. One job a run of output
-/// tile columns, each reading its column of `w` and all of `x` into L1
-/// ([`crate::sfpu::reduce::roles_products`]); refused unless [`sum_products_fits`] (the caller
-/// composes the two ops). A router's scores
+/// tile columns; each column's tile rows in chunks ([`products_chunks`]), a chunk's matrix and
+/// column tiles read into one half of L1 while the last chunk's kernel works on the other
+/// ([`crate::sfpu::reduce::roles_products`]), the running sums carried between them in L1.
+/// Refused unless [`sum_products_fits`] (the caller composes the two ops). A router's scores
 /// (`docs/plans/inkling-codesign-loop/slice-1-router.md`).
 pub fn sum_products_rows(
     alloc: &mut DramAlloc,
@@ -9864,8 +9865,8 @@ pub fn sum_products_rows(
     units: usize,
 ) -> Result<Work> {
     use crate::sfpu::reduce::{
-        accumulate_products_in_order, finish, products_requirements, roles_products, Axis, Layout,
-        ReduceOp,
+        accumulate_products_in_order, finish, products_prior, products_requirements,
+        roles_products, Axis, ProductsLayout, ReduceOp,
     };
     w.expect("a sum of products' matrix", Elem::F32)?;
     x.expect("a sum of products' column", Elem::F32)?;
@@ -9875,110 +9876,206 @@ pub fn sum_products_rows(
             w.rows, w.cols, x.rows, x.cols
         )));
     }
+    if !sum_products_fits(w.rows, w.cols) {
+        return Err(TensorError::Shape(format!(
+            "a sum of products of [{}, {}]: a chunk of its column does not fit",
+            w.rows, w.cols
+        )));
+    }
     let [rt, ct] = w.grid();
     let valid = match (w.rows % 32) as u32 {
         0 => 32,
         v => v,
     };
-    let arena = crate::l1::arena();
-    let fits = |len: usize| products_requirements(len, rt).plan(arena).is_ok();
-    if !sum_products_fits(w.rows, w.cols) {
-        return Err(TensorError::Shape(format!(
-            "a sum of products of [{}, {}]: its column does not fit one run",
-            w.rows, w.cols
-        )));
-    }
-    let group = (1..=ct).take_while(|&n| fits(n)).last().unwrap_or(1);
-    let inputs: Vec<Vec<_>> = (0..rt)
-        .map(|n| {
-            let last = n + 1 == rt;
-            accumulate_products_in_order(n == 0, if last { valid } else { 32 }, [true, true])
-        })
-        .collect();
+    let chunks = products_chunks(rt);
+    let kq = chunks.iter().map(|c| c.len()).max().unwrap_or(rt);
+    let req = Arc::new(products_requirements(kq));
+    let plan = req
+        .plan(crate::l1::arena())
+        .map_err(|e| TensorError::Shape(e.to_string()))?;
+    let l1 = crate::l1::Placed::new(req, plan, 0);
+    let layout = ProductsLayout::placed(kq, &l1);
+    let split = PRODUCTS_SPLIT_PROBE.with(|c| c.get());
     let fin = finish(ReduceOp::Sum, Axis::Rows);
     let out = DramTensor::alloc(alloc, 1, w.cols)?;
     let (rw, rx, ro) = (w.tensor_ref(), x.tensor_ref(), out.tensor_ref());
-    let mut jobs = Vec::new();
-    for run in runs(ct, units, group) {
-        let len = run.len();
-        let req = std::sync::Arc::new(products_requirements(len, rt));
-        let plan = match req.plan(arena) {
-            Ok(p) => p,
-            Err(e) => {
-                alloc.free(&out.placement);
-                return Err(TensorError::Shape(e.to_string()));
-            }
-        };
-        let l1 = crate::l1::Placed::new(req, plan, 0);
-        let layout = Layout::placed(len, rt, &l1);
-        let x_at = l1.addr("reduce column");
-        let mut gather = vec![
-            [record::READ_RUN, 0, rt as u32, x_at as u32, 0, 1, 0, 0],
-            rx.encode()[0],
-            rx.encode()[1],
-        ];
-        for k in 0..len {
-            let at = layout.in_at + (k * rt) as u64 * TILE_SLOT;
-            gather.extend([
-                [
-                    record::READ_RUN,
-                    ((run.start + k) * rt) as u32,
-                    rt as u32,
-                    at as u32,
-                    4,
-                    ct as u32,
-                    rt as u32,
-                    0,
-                ],
-                rw.encode()[0],
-                rw.encode()[1],
-            ]);
+    // The roles of chunk `k` of a column in half `h`, by the face columns it sums.
+    let roles = |k: usize, h: usize, faces: [bool; 2]| {
+        let tiles = chunks[k].clone();
+        let last = k + 1 == chunks.len();
+        let mut inputs = Vec::new();
+        if k > 0 {
+            inputs.push(products_prior());
         }
-        let (roles, loops) = roles_products(&layout, x_at, &inputs, &fin);
-        jobs.push(vec![
-            Step::List {
-                what: "products gather",
-                entries: gather,
-            },
-            Step::Kernel {
-                roles: Arc::new(roles),
-                init: layout.init.clone(),
-                mop: Box::new([None; 3]),
-                loops: Arc::new(loops),
-                half: None,
-            },
-            Step::List {
-                what: "products scatter",
-                entries: vec![
+        for n in tiles.clone() {
+            let v = if n + 1 == rt { valid } else { 32 };
+            inputs.push(accumulate_products_in_order(n == 0, n + 1 == rt, v, faces));
+        }
+        let pack_at = if last {
+            layout.out_at
+        } else {
+            layout.prior_at[h ^ 1]
+        };
+        let no_finish: [tt_isa::isa::Instruction; 0] = [];
+        roles_products(
+            &layout,
+            h,
+            k > 0,
+            pack_at,
+            &inputs,
+            if last { &fin } else { &no_finish },
+        )
+    };
+    let pieces: Vec<(std::ops::Range<usize>, [bool; 2])> = if split {
+        (0..ct)
+            .flat_map(|c| [(c..c + 1, [true, false]), (c..c + 1, [false, true])])
+            .collect()
+    } else {
+        runs(ct, units, ct)
+            .into_iter()
+            .map(|r| (r, [true, true]))
+            .collect()
+    };
+    let mut jobs = Vec::new();
+    for (run, faces) in pieces {
+        let mut steps = Vec::new();
+        let mut h = 0;
+        for col in run {
+            for (k, tiles) in chunks.iter().enumerate() {
+                if col > 0 || k > 0 {
+                    h ^= 1;
+                }
+                let skip = PRODUCTS_SKIP_PROBE.with(|c| c.get());
+                let mut gather = vec![
                     [
-                        record::WRITE_RUN,
-                        run.start as u32,
-                        len as u32,
-                        layout.out_at as u32,
+                        record::READ_RUN,
+                        (col * rt + tiles.start) as u32,
+                        tiles.len() as u32,
+                        layout.w_at[h] as u32,
+                        4,
+                        ct as u32,
+                        rt as u32,
                         0,
+                    ],
+                    rw.encode()[0],
+                    rw.encode()[1],
+                    [
+                        record::READ_RUN,
+                        tiles.start as u32,
+                        tiles.len() as u32,
+                        layout.x_at[h] as u32,
                         0,
+                        1,
                         0,
                         0,
                     ],
-                    ro.encode()[0],
-                    ro.encode()[1],
-                ],
-            },
-        ]);
+                    rx.encode()[0],
+                    rx.encode()[1],
+                ];
+                match skip {
+                    1 => drop(gather.drain(3..)),
+                    2 => drop(gather.drain(..3)),
+                    3 => gather.clear(),
+                    _ => {}
+                }
+                let (code, loops) = roles(k, h, faces);
+                let scatter = if k + 1 == chunks.len() {
+                    vec![
+                        [
+                            record::WRITE_RUN,
+                            col as u32,
+                            1,
+                            layout.out_at as u32,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ],
+                        ro.encode()[0],
+                        ro.encode()[1],
+                    ]
+                } else {
+                    Vec::new()
+                };
+                steps.extend([
+                    Step::List {
+                        what: "products gather",
+                        entries: gather,
+                    },
+                    Step::Kernel {
+                        roles: Arc::new(code),
+                        init: layout.init.clone(),
+                        mop: Box::new([None; 3]),
+                        loops: Arc::new(loops),
+                        half: Some(h as u8),
+                    },
+                    Step::List {
+                        what: "products scatter",
+                        entries: scatter,
+                    },
+                ]);
+            }
+        }
+        jobs.push(steps);
     }
     let desc = crate::graph::OpDesc::new("sum_products_rows", [w, x], [&out]);
     Ok(Work { out, jobs, desc })
 }
 
+thread_local! {
+    static PRODUCTS_SPLIT_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PRODUCTS_KQ_PROBE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PRODUCTS_SKIP_PROBE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Probe only: [`sum_products_rows`] skipping its column's reads (`1`) or its matrix's (`2`).
+/// Deleted with the finding.
+#[doc(hidden)]
+pub fn probe_products_skip(which: u8) {
+    PRODUCTS_SKIP_PROBE.with(|c| c.set(which));
+}
+
+/// Probe only (slice 1's debugging pass): [`sum_products_rows`] as one job a face column of each
+/// output tile, each writing its whole tile (the output is wrong; the device times are the
+/// measurement). Deleted with the finding.
+#[doc(hidden)]
+pub fn probe_products_split(on: bool) {
+    PRODUCTS_SPLIT_PROBE.with(|c| c.set(on));
+}
+
+/// Probe only: [`PRODUCTS_CHUNK`] replaced by `kq` (`0`: not). Deleted with the finding.
+#[doc(hidden)]
+pub fn probe_products_chunk(kq: usize) {
+    PRODUCTS_KQ_PROBE.with(|c| c.set(kq));
+}
+
+/// The most tile rows a chunk of [`sum_products_rows`] takes.
+pub const PRODUCTS_CHUNK: usize = 24;
+
+/// A column's `rt` tile rows as [`sum_products_rows`]' chunks: as few as [`PRODUCTS_CHUNK`]
+/// allows, of near-equal size, each at least three (a first input, a middle, a last).
+pub fn products_chunks(rt: usize) -> Vec<std::ops::Range<usize>> {
+    let kq = match PRODUCTS_KQ_PROBE.with(|c| c.get()) {
+        0 => PRODUCTS_CHUNK,
+        k => k,
+    };
+    let n = rt.div_ceil(kq).min(rt / 3).max(1);
+    (0..n).map(|i| i * rt / n..(i + 1) * rt / n).collect()
+}
+
 /// Whether [`sum_products_rows`] takes a `[rows, cols]` matrix: at least three tile rows (a
-/// first, a middle, a last input), and one output's matrix tiles, the column's and the output
-/// in the data arena.
+/// first input, a middle, a last), and a chunk's slots in the data arena.
 pub fn sum_products_fits(rows: usize, cols: usize) -> bool {
     let rt = rows.div_ceil(32);
+    let kq = products_chunks(rt)
+        .iter()
+        .map(|c| c.len())
+        .max()
+        .unwrap_or(0);
     rows > 0
         && cols > 0
         && rt >= 3
-        && crate::sfpu::reduce::products_requirements(1, rt)
+        && crate::sfpu::reduce::products_requirements(kq)
             .plan(crate::l1::arena())
             .is_ok()
 }

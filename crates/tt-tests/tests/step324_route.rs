@@ -252,15 +252,23 @@ mod products {
                 let (composed, joined) = both(s, H, EXPERTS, wp, xp);
                 assert_eq!(joined, composed, "patterns {wp} {xp} at the router's shape");
             }
-            // Ragged: a last tile row of 4, padding columns.
-            for (wp, xp) in [(0, 0), (3, 2)] {
-                let (composed, joined) = both(s, 100, 40, wp, xp);
-                let cols = 40;
-                assert_eq!(
-                    joined[..cols],
-                    composed[..cols],
-                    "patterns {wp} {xp}, ragged"
-                );
+            // Ragged: a last tile row of 4, padding columns (one chunk); a last tile row of 8 in
+            // the third of three chunks, a last tile column of 8; more tile columns than the
+            // grid has units, so a unit's job runs on to a second column (its chunks' halves
+            // alternating across the two).
+            for (rows, cols, patterns) in [
+                (100, 40, [(0, 0), (3, 2)]),
+                (1000, 72, [(0, 0), (2, 3)]),
+                (96, 32 * 150, [(1, 0), (4, 4)]),
+            ] {
+                for (wp, xp) in patterns {
+                    let (composed, joined) = both(s, rows, cols, wp, xp);
+                    assert_eq!(
+                        joined[..cols],
+                        composed[..cols],
+                        "patterns {wp} {xp}, [{rows}, {cols}]"
+                    );
+                }
             }
         });
     }
@@ -285,6 +293,15 @@ mod products {
     #[test]
     fn the_one_op_s_time() {
         with_session(|s| {
+            // On silicon under `--profile` (`TT_PROFILE=<dir>`), each op's device time, by its
+            // units: the device's side of the host times below.
+            #[cfg(feature = "silicon")]
+            let profile = std::env::var_os("TT_PROFILE").map(std::path::PathBuf::from);
+            #[cfg(feature = "silicon")]
+            if profile.is_some() {
+                s.profile_mode(Some(burn_tt::profile::options_from_env()))
+                    .unwrap();
+            }
             let w = s.upload(&values(0, H * EXPERTS, 7), H, EXPERTS).unwrap();
             let x = s.upload(&values(0, H, 31), H, 1).unwrap();
             let mul = Eltwise {
@@ -313,8 +330,34 @@ mod products {
                 t.sort_by(f64::total_cmp);
                 t[t.len() / 2]
             };
-            let (c, j) = (median(s, false), median(s, true));
-            println!("MEASURE scores host us: composed {c:.1} joined {j:.1}");
+            let c = median(s, false);
+            let mut line = format!("MEASURE scores host us: composed {c:.1}");
+            // The chunk sizes, then the face split at 12.
+            for (kq, split, skip) in [
+                (24, false, 0),
+                (24, false, 1),
+                (24, false, 2),
+                (24, false, 3),
+                (24, true, 3),
+            ] {
+                tt_kernels::tensor::probe_products_chunk(kq);
+                tt_kernels::tensor::probe_products_split(split);
+                tt_kernels::tensor::probe_products_skip(skip);
+                let t = median(s, true);
+                line += &format!(", chunk {kq} split {split} skip {skip} {t:.1}");
+            }
+            tt_kernels::tensor::probe_products_skip(0);
+            tt_kernels::tensor::probe_products_chunk(0);
+            tt_kernels::tensor::probe_products_split(false);
+            println!("{line}");
+            #[cfg(feature = "silicon")]
+            if let Some(dir) = profile {
+                let r = s.profile_mode(None).unwrap().unwrap();
+                let name = |id: u64| format!("op{id}");
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("ops.tsv"), r.tsv(&name)).unwrap();
+                std::fs::write(dir.join("skew.tsv"), r.skew_tsv(&name)).unwrap();
+            }
         });
     }
 }
