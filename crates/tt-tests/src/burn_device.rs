@@ -666,6 +666,13 @@ fn sim_chips_factory(
             self.buffers
                 .pick_normalize(&mut self.session, x, ids, eps, scale)
         }
+        fn sum_products(
+            &mut self,
+            w: burn_tt::BufferId,
+            x: burn_tt::BufferId,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.sum_products(&mut self.session, w, x)
+        }
         fn rms_norm(
             &mut self,
             a: burn_tt::BufferId,

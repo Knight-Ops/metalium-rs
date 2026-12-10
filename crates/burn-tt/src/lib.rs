@@ -76,7 +76,10 @@ pub use ops::{
     top_k_ids,
 };
 #[doc(hidden)]
-pub use ops::{kv_write_fused, pick_normalize, set_kv_write_fused, set_pick_normalize};
+pub use ops::{
+    kv_write_fused, pick_normalize, set_kv_write_fused, set_pick_normalize, set_sum_products,
+    sum_products,
+};
 #[doc(hidden)]
 pub use probe::{probe_free, probe_free_count};
 pub use random::Draw;

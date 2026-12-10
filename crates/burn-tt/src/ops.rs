@@ -5344,6 +5344,70 @@ pub(crate) fn pick_normalize_native(
     ))
 }
 
+/// Whether a router's scores -- `(x * w).sum_dim(0)`, `x` a column -- run as one op on `Tt`'s
+/// fusion stream (`fusion::chain::SUM_PRODUCTS`, `Session::sum_products_rows`):
+/// `docs/plans/inkling-codesign-loop/slice-1-router.md` L0. On; off only for gates' comparisons
+/// ([`set_sum_products`]).
+static SUM_PRODUCTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// [`SUM_PRODUCTS`]: whether a router's scores run as one op.
+pub fn sum_products() -> bool {
+    SUM_PRODUCTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Turn a router's scores as one op on or off, process-wide ([`SUM_PRODUCTS`]). For gates' and
+/// benches' A/B. Dev-facing.
+#[doc(hidden)]
+pub fn set_sum_products(on: bool) {
+    SUM_PRODUCTS.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// `(x * w).sum_dim(0)`, `x` a `[rows, 1]` column broadcast across `w` `[rows, cols]`, as one op
+/// (`Session::sum_products_rows`): bit for bit `float_mul` then `float_sum_dim(0)` as the
+/// separate ops run them on plain F32 in the SFPU mode, the product never written. `None` where
+/// those would not run so (not plain F32 on a device that keeps tensors in GDDR, the matrix
+/// mode), or where `tt_kernels::tensor::sum_products_fits` refuses the shape.
+pub(crate) fn sum_products_native(x: &TtTensor, w: &TtTensor) -> Option<TtTensor> {
+    let (xs, ws) = (x.shape().to_vec(), w.shape().to_vec());
+    let plain = |t: &TtTensor| {
+        t.dtype() == DType::F32
+            && t.storage_format() == crate::storage::StorageFormat::F32
+            && t.is_storable()
+    };
+    if xs.len() != 2
+        || ws.len() != 2
+        || xs != [ws[0], 1]
+        || ws[1] < 2
+        || x.device != w.device
+        || !plain(x)
+        || !plain(w)
+        || !crate::server::supports_dram(x.device)
+        || !matches!(
+            crate::server::elementwise_mode(x.device),
+            crate::ElementwiseMode::Sfpu
+        )
+        || !tt_kernels::tensor::sum_products_fits(ws[0], ws[1])
+    {
+        return None;
+    }
+    // Held until the op is queued: a transposed view's copy is freed when dropped.
+    let (dx, dw) = (plain_dram(x), plain_dram(w));
+    if [dx.buffer.rows, dx.buffer.cols] != [ws[0], 1]
+        || [dw.buffer.rows, dw.buffer.cols] != [ws[0], ws[1]]
+    {
+        return None;
+    }
+    let (id, dims) = crate::server::sum_products(x.device, dw.buffer.id, dx.buffer.id);
+    drop((dx, dw));
+    Some(device_result_shaped(
+        x.device,
+        id,
+        dims,
+        [1, ws[1]].into(),
+        DType::F32,
+    ))
+}
+
 pub use exact_matmul::set_chunk_products as set_exact_matmul_chunk_products;
 mod index;
 pub use index::{kv_write_fused, set_kv_write_fused};

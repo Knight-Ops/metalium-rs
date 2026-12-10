@@ -10104,6 +10104,30 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// The column sums of `w`'s products with the column `x` (`[w.rows, 1]`) broadcast across
+    /// it, `[1, w.cols]`, as one op ([`tensor::sum_products_rows`]): bit for bit
+    /// [`Session::eltwise`] `MUL` (`x` broadcast by column) then [`Session::sum_rows`], the
+    /// product never written. Refused unless [`tensor::sum_products_fits`]. Its padding is zero
+    /// where `w` has no padding columns, else undefined (a padding column's products with a
+    /// non-finite `x` are not zero).
+    pub fn sum_products_rows(
+        &mut self,
+        w: &DramTensor,
+        x: &DramTensor,
+    ) -> Result<DramTensor, TensorError> {
+        let [_, ct] = w.grid();
+        let units = self.spread_for(ct).clamp(1, ct);
+        let work = tensor::sum_products_rows(&mut self.dram_state()?.alloc, w, x, units)?;
+        let units = units.min(work.jobs.len());
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        out.set_pad(if w.cols % 32 == 0 {
+            tensor::Pad::Zero
+        } else {
+            tensor::Pad::Undefined
+        });
+        Ok(out)
+    }
+
     /// `a` reduced over `axis` by `op`: `[rows, 1]` over columns, `[1, cols]`
     /// over rows. On the SFPU ([`tensor::sfpu_reduce`]); a sum over rows in
     /// Flex's order ([`Session::sum_rows`]).

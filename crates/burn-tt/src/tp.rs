@@ -4125,6 +4125,16 @@ where
             bf.pick_normalize(s, m.id(x)?, m.id(ids)?, eps, scale)
         })
     }
+    fn sum_products(
+        &mut self,
+        w: BufferId,
+        x: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        // Replicated, as a router's matrix and its token are.
+        self.rep_op("sum_products", |bf, s, m| {
+            bf.sum_products(s, m.id(w)?, m.id(x)?)
+        })
+    }
     fn rms_norm(
         &mut self,
         a: BufferId,

@@ -195,6 +195,7 @@ fn chain_runs(
         // input, which an operation before the chain may make, is looked at in `execute_chain`.
         ChainKind::Softmax => crate::ops::softmax_short(),
         ChainKind::PickNormalize => crate::ops::pick_normalize(),
+        ChainKind::SumProducts => crate::ops::sum_products(),
         _ => true,
     }
 }
@@ -329,6 +330,18 @@ fn execute_chain(
             crate::ops::activation::softmax_short_last(&inputs[0]).expect("checked by `chain_runs`")
         }
         ChainKind::PickNormalize => unreachable!("run above"),
+        // One op where the separate ones would be SFPU ops on plain F32 and the column fits,
+        // else those ops.
+        ChainKind::SumProducts => {
+            let (x, w) = (&inputs[0], &inputs[1]);
+            let fused = {
+                let _op = crate::report::enter(m.kind.name(), true);
+                crate::ops::sum_products_native(x, w)
+            };
+            fused.unwrap_or_else(|| {
+                TtBackend::float_sum_dim(TtBackend::float_mul(x.clone(), w.clone()), 0)
+            })
+        }
         ChainKind::RmsNorm => {
             let x = &inputs[0];
             let eps = bound[0];
@@ -941,6 +954,7 @@ impl FusionRuntime for TtFusionRuntime {
             Box::new(ChainFuser::new(&chain::SOFTMAX)),
             Box::new(ChainFuser::new(&chain::PICK_NORMALIZE)),
             Box::new(ChainFuser::new(&chain::PICK_RENORMALIZE)),
+            Box::new(ChainFuser::new(&chain::SUM_PRODUCTS)),
         ];
         if chain_fusion() {
             fusers.push(Box::new(DagFuser::default()));

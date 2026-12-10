@@ -603,6 +603,15 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// The column sums of `w`'s products with the column `x` broadcast across it, `[1, cols]`,
+    /// left on the device (`tt_kernels::session::Session::sum_products_rows`): a router's scores.
+    fn sum_products(
+        &mut self,
+        _w: BufferId,
+        _x: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// `a / sqrt(mean(a a) + eps)` over each row, left on the device
     /// (`tt_kernels::session::Session::rms_norm`), times `gamma` (`[1, cols]`) if given.
     fn rms_norm(
@@ -2583,6 +2592,17 @@ impl DramBuffers {
         let c = s
             .pick_normalize(&tx, &ti, eps, scale)
             .map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    pub fn sum_products<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        w: BufferId,
+        x: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (tw, tx) = (self.get(w)?.clone(), self.get(x)?.clone());
+        let c = s.sum_products_rows(&tw, &tx).map_err(TtError::from)?;
         Ok(self.insert(c))
     }
 
@@ -4665,6 +4685,18 @@ pub(crate) fn pick_normalize(
     )
 }
 
+/// A router's scores, `[1, w.cols]`, F32 (`Engine::sum_products`), without waiting.
+pub(crate) fn sum_products(device: TtDevice, w: BufferId, x: BufferId) -> (BufferId, [usize; 2]) {
+    let cols = dims_of(w)[1];
+    submit(
+        "sum_products",
+        device,
+        [1, cols],
+        || "a column's products with a matrix summed over rows".to_string(),
+        move |engine, ids| engine.sum_products(ids.get(w)?, ids.get(x)?),
+    )
+}
+
 /// An L2 clip of each row, `a`'s dims, F32 (`Engine::l2_clip`), without waiting.
 pub(crate) fn l2_clip(
     device: TtDevice,
@@ -5552,6 +5584,14 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.pick_normalize(&mut *self.session, x, ids, eps, scale)
+    }
+    fn sum_products(
+        &mut self,
+        w: BufferId,
+        x: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.sum_products(&mut *self.session, w, x)
     }
     fn rms_norm(
         &mut self,
@@ -6897,6 +6937,14 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
         bufs.pick_normalize(self.fabric.chips[0].session(), x, ids, eps, scale)
+    }
+    fn sum_products(
+        &mut self,
+        w: BufferId,
+        x: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.sum_products(self.fabric.chips[0].session(), w, x)
     }
     fn rms_norm(
         &mut self,

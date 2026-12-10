@@ -9645,6 +9645,139 @@ pub fn sum_rows(
     Ok(Work { out, jobs, desc })
 }
 
+/// The column sums of `w`'s products with the column `x` broadcast across it, `[1, w.cols]`:
+/// bit for bit `MUL` with `x` broadcast by column ([`crate::sfpu::ops::Broadcast::Col`]) then
+/// [`sum_rows`] in `burn-flex`'s order, without the product in GDDR. One job a run of output
+/// tile columns, each reading its column of `w` and all of `x` into L1
+/// ([`crate::sfpu::reduce::roles_products`]); refused unless [`sum_products_fits`] (the caller
+/// composes the two ops). A router's scores
+/// (`docs/plans/inkling-codesign-loop/slice-1-router.md`).
+pub fn sum_products_rows(
+    alloc: &mut DramAlloc,
+    w: &DramTensor,
+    x: &DramTensor,
+    units: usize,
+) -> Result<Work> {
+    use crate::sfpu::reduce::{
+        accumulate_products_in_order, finish, products_requirements, roles_products, Axis, Layout,
+        ReduceOp,
+    };
+    w.expect("a sum of products' matrix", Elem::F32)?;
+    x.expect("a sum of products' column", Elem::F32)?;
+    if x.rows != w.rows || x.cols != 1 {
+        return Err(TensorError::Shape(format!(
+            "a sum of products of [{}, {}] by a column [{}, {}]",
+            w.rows, w.cols, x.rows, x.cols
+        )));
+    }
+    let [rt, ct] = w.grid();
+    let valid = match (w.rows % 32) as u32 {
+        0 => 32,
+        v => v,
+    };
+    let arena = crate::l1::arena();
+    let fits = |len: usize| products_requirements(len, rt).plan(arena).is_ok();
+    if !sum_products_fits(w.rows, w.cols) {
+        return Err(TensorError::Shape(format!(
+            "a sum of products of [{}, {}]: its column does not fit one run",
+            w.rows, w.cols
+        )));
+    }
+    let group = (1..=ct).take_while(|&n| fits(n)).last().unwrap_or(1);
+    let inputs: Vec<Vec<_>> = (0..rt)
+        .map(|n| {
+            let last = n + 1 == rt;
+            accumulate_products_in_order(n == 0, if last { valid } else { 32 }, [true, true])
+        })
+        .collect();
+    let fin = finish(ReduceOp::Sum, Axis::Rows);
+    let out = DramTensor::alloc(alloc, 1, w.cols)?;
+    let (rw, rx, ro) = (w.tensor_ref(), x.tensor_ref(), out.tensor_ref());
+    let mut jobs = Vec::new();
+    for run in runs(ct, units, group) {
+        let len = run.len();
+        let req = std::sync::Arc::new(products_requirements(len, rt));
+        let plan = match req.plan(arena) {
+            Ok(p) => p,
+            Err(e) => {
+                alloc.free(&out.placement);
+                return Err(TensorError::Shape(e.to_string()));
+            }
+        };
+        let l1 = crate::l1::Placed::new(req, plan, 0);
+        let layout = Layout::placed(len, rt, &l1);
+        let x_at = l1.addr("reduce column");
+        let mut gather = vec![
+            [record::READ_RUN, 0, rt as u32, x_at as u32, 0, 1, 0, 0],
+            rx.encode()[0],
+            rx.encode()[1],
+        ];
+        for k in 0..len {
+            let at = layout.in_at + (k * rt) as u64 * TILE_SLOT;
+            gather.extend([
+                [
+                    record::READ_RUN,
+                    ((run.start + k) * rt) as u32,
+                    rt as u32,
+                    at as u32,
+                    4,
+                    ct as u32,
+                    rt as u32,
+                    0,
+                ],
+                rw.encode()[0],
+                rw.encode()[1],
+            ]);
+        }
+        let (roles, loops) = roles_products(&layout, x_at, &inputs, &fin);
+        jobs.push(vec![
+            Step::List {
+                what: "products gather",
+                entries: gather,
+            },
+            Step::Kernel {
+                roles: Arc::new(roles),
+                init: layout.init.clone(),
+                mop: Box::new([None; 3]),
+                loops: Arc::new(loops),
+                half: None,
+            },
+            Step::List {
+                what: "products scatter",
+                entries: vec![
+                    [
+                        record::WRITE_RUN,
+                        run.start as u32,
+                        len as u32,
+                        layout.out_at as u32,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                    ro.encode()[0],
+                    ro.encode()[1],
+                ],
+            },
+        ]);
+    }
+    let desc = crate::graph::OpDesc::new("sum_products_rows", [w, x], [&out]);
+    Ok(Work { out, jobs, desc })
+}
+
+/// Whether [`sum_products_rows`] takes a `[rows, cols]` matrix: at least three tile rows (a
+/// first, a middle, a last input), and one output's matrix tiles, the column's and the output
+/// in the data arena.
+pub fn sum_products_fits(rows: usize, cols: usize) -> bool {
+    let rt = rows.div_ceil(32);
+    rows > 0
+        && cols > 0
+        && rt >= 3
+        && crate::sfpu::reduce::products_requirements(1, rt)
+            .plan(crate::l1::arena())
+            .is_ok()
+}
+
 /// Most output tiles one chunk of a long sum over rows may take: by the
 /// arena's slots (a prior, `ROW_CHUNK` inputs and an output each) and by the
 /// role programs' length; `None` if not even one fits.

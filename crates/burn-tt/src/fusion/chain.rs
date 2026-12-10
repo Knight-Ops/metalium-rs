@@ -60,6 +60,8 @@ pub(crate) enum Step {
     MeanLast,
     /// The sum over the last dimension.
     SumLast,
+    /// The sum over the dimension before the last: a matrix's over its rows.
+    SumRows,
     /// The maximum over the last dimension.
     MaxLast,
     Recip,
@@ -95,6 +97,9 @@ pub enum ChainKind {
     /// A router's weights from its picks: `p = x.gather(last, ids)`, `p / (sum(p) [+ eps])
     /// [* scale]` (the bound scalars say which are there).
     PickNormalize,
+    /// `(x * w).sum_dim(0)`, `x` a column broadcast across the matrix `w`: a router's scores
+    /// in Flex's order (`tt_models::moe::sigmoid_routing`).
+    SumProducts,
 }
 
 impl ChainKind {
@@ -109,6 +114,7 @@ impl ChainKind {
             ChainKind::L2Clip => "tt_l2_clip",
             ChainKind::Softmax => "tt_softmax",
             ChainKind::PickNormalize => "tt_pick_normalize",
+            ChainKind::SumProducts => "tt_sum_products",
         }
     }
 }
@@ -265,6 +271,19 @@ pub(crate) const PICK_RENORMALIZE: Pattern = Pattern {
     ends: &[(3, ChainKind::PickNormalize)],
     keep: &[],
     gate: Some(crate::ops::pick_normalize),
+    passes: None,
+};
+
+/// A router's scores as `tt_models::moe::sigmoid_routing` composes them for each token: its
+/// hidden row as a column times the router's matrix, summed over the rows,
+/// `(x.reshape([h, 1]) * w).sum_dim(0)`. One op where the matrix's column fits L1
+/// (`tt_kernels::tensor::sum_products_rows`), bit for bit, the product never written:
+/// `docs/plans/inkling-codesign-loop/slice-1-router.md` L0.
+pub(crate) const SUM_PRODUCTS: Pattern = Pattern {
+    steps: &[Step::Mul(Arg::Input(0), Arg::Input(1)), Step::SumRows],
+    ends: &[(2, ChainKind::SumProducts)],
+    keep: &[],
+    gate: Some(crate::ops::sum_products),
     passes: None,
 };
 
@@ -476,6 +495,20 @@ impl ChainFuser {
                     }),
                 ),
             ) if *axis + 1 == input.shape.rank() => {
+                if !p.read(Arg::Chain, input) {
+                    return false;
+                }
+                out
+            }
+            (
+                Step::SumRows,
+                OperationIr::NumericFloat(
+                    _,
+                    NumericOperationIr::SumDim(ReduceDimOpIr {
+                        input, out, axis, ..
+                    }),
+                ),
+            ) if input.shape.rank() == 2 && *axis == 0 => {
                 if !p.read(Arg::Chain, input) {
                     return false;
                 }

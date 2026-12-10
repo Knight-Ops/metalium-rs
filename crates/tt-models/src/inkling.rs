@@ -1104,36 +1104,16 @@ const INKLING_FILES: (&str, &str) = ("inkling-2-mini", "model-00001-of-00001.saf
 // ---------------------------------------------------------------------------------------------
 // The MoE.
 
-/// The routing of `x` (`[t, hidden]`): the top `top_k` experts by `sigmoid(router) + bias`
-/// ([`top_k_ids`], found once), each weighted by its unbiased score normalised over the `k` (summed
-/// in ascending expert order) and scaled by `route_scale`, as `transformers` gathers and normalises
-/// them.
-///
-/// The router's logits are F32, as the reference's (`mlp.gate` is kept in F32 there): on the card
-/// each a column of F32 products summed on the SFPU, not the Matrix Unit's product, whose TF32
-/// operands move a logit by about `2^-11` of its size, enough to swap the k-th expert for the next
-/// where their scores are that close.
+/// The routing of `x` (`[t, hidden]`): [`crate::moe::sigmoid_routing`] with this layer's router
+/// (`mlp.gate`, F32), its selection bias, `top_k` and `route_scale`.
 pub fn route<B: Backend>(cfg: &InklingConfig, moe: &Moe<B>, x: Tensor<B, 2>) -> Routing<B> {
-    let [t, h] = x.dims();
-    let k = cfg.top_k;
-    let weight = moe.gate.weight.val().cast(DType::F32); // [hidden, experts]
-    let x = x.cast(DType::F32);
-    let logits = Tensor::cat(
-        (0..t)
-            .map(|i| (x.clone().narrow(0, i, 1).reshape([h, 1]) * weight.clone()).sum_dim(0))
-            .collect(),
-        0,
-    );
-    let scores = sigmoid(logits);
-    let chosen = scores.clone() + moe.gate_bias.val().cast(DType::F32).unsqueeze::<2>();
-    let ids = top_k_ids(chosen, k);
-    let picked = scores.gather(1, ids.clone());
-    let sum = picked.clone().sum_dim(1).add_scalar(1e-20);
-    Routing {
-        ids,
-        weights: (picked / sum).mul_scalar(cfg.route_scale),
-        experts: cfg.experts,
-    }
+    crate::moe::sigmoid_routing(
+        x,
+        moe.gate.weight.val(),
+        moe.gate_bias.val(),
+        cfg.top_k,
+        cfg.route_scale,
+    )
 }
 
 /// Whether [`moe_experts`] takes the routed form on the card; on unless turned off.
