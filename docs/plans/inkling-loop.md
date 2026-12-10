@@ -674,7 +674,11 @@ P5's batch timeline (`1796701824`, `pipeline.tsv`). No card was touched for this
   - one card, BFP4: 65.063 / 65.861 / 65.856 / 65.085 ms (`1796866783`-`1796867299`): **-0.78 ms (-1.19%)**;
   - two cards, BFP8: 70.178 / 70.839 / 70.898 / 70.100 ms (`1796867472`-`1796868330`): **-0.73 ms (-1.03%)**;
   - at the bound's low end (-0.8 to -1.4). Gates with it on by default: step322 5/5, step321, step310/311/316/318
-    (ttsim), tt-kernels' 421 unit tests (job goldens unchanged); the full gate set with C2r and C2s (below).
+    (ttsim), tt-kernels' 421 unit tests (job goldens unchanged).
+- [x] **The full gate set with C2r and C2s (2026-12-10, `f3fa0c2`):** step278_inkling 12/12, silicon_tp_inkling 2/2,
+  silicon_serve::inkling_serves_on_two_cards, step12_mnist 8/8, silicon_tp_qwen4's four layers bit for bit,
+  conformance 2,975 / 50 expected / 0 unexpected. Combined, performance contract: **65.11 ms one card** (BFP4,
+  `1796875628`), **70.04 ms two** (BFP8, `1796875798`), from 79.69 / 90.58 (-18.3% / -22.7%).
 
 ### C3. A chunk's rows through the MoE together (prefill)
 
