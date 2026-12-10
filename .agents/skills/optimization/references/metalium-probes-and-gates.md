@@ -122,3 +122,16 @@ Before finalizing a Regime 3 generalization, verify:
 - **ADR 0003:** Cross-op optimizations live as L1/L2 dataflow transforms, not op-specific hacks.
 - **ADR 0004:** Formats stay edge attributes (`TileFormat`), converted only at unpack/pack; no format names inside generic transforms or cost-model passes.
 - **ADR 0005 / 0006:** Deterministic Kahn semantics preserved; numeric contract explicitly named and gated.
+
+---
+
+## Structural & Stall-Dossier Probe Bundle
+
+Run this bundle whenever Regime 1 candidates drop below the kill line while `Roofline Gap Ratio > 1.8×` or `Bucket C ≥ 25%` (required before emitting `STALLED_NEEDS_CODESIGN`):
+
+1. **Roofline baseline:** Run `crates/tt-models/reference/roofline.py` with the exact active precision/quantization config and context length to lock Bucket A.
+2. **Attributed baseline profile:** Capture `TT_PROFILE=<dir>` with `TT_PROFILE_DETAIL=pipeline` (`pipeline.tsv`, `nc.tsv`) to extract op count, barrier share, and stall breakdown.
+3. **Synthetic ablation 1 (Reads free):** Re-run with `TT_PROBE_STREAM=skip` (or `TT_CONTRACT_PIPELINE_SKIP=...`) to isolate the non-DRAM floor.
+4. **Synthetic ablation 2 (Small ops free):** Re-run with `TT_PROBE_FREE_OPS=<labels>` targeting norms, gates, routers, casts, and residual adds to bound fusion headroom.
+5. **Barrier & L1 pressure audit:** Capture `TT_PROBE_BARRIERS=<dir>` and `TT_SPACE_REPORT=1` to confirm whether L1 caps are forcing spills or small blocks.
+6. **Firmware budget check (mandatory for any L3 co-design slice):** Run `cargo xtask fw-size` before and after any change touching `tt-firmware` or fused `.ttinsn` generation.
