@@ -10210,6 +10210,55 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// Whether [`Session::pick_normalize`] takes `x` picked by `ids`: F32 `x`, I32 `ids` of its
+    /// rows, [`tensor::pick_normalize_fits`], and `DIV`, `ADD_SCALAR` and `MUL_SCALAR` on their
+    /// own (precise) programs in this session's math mode, as the separate ops would run them.
+    pub fn pick_normalize_takes(&self, x: &DramTensor, ids: &DramTensor) -> bool {
+        use crate::sfpu::ops::kind_sfpu;
+        let exact = |kind: u32| {
+            let op = tensor::Eltwise {
+                kind,
+                scalar: 0.0,
+                scalar2: 0.0,
+            };
+            op.in_mode(self.math).kind == kind
+        };
+        x.elem == tensor::Elem::F32
+            && ids.elem == tensor::Elem::I32
+            && ids.rows == x.rows
+            && tensor::pick_normalize_fits(x.rows, x.cols, ids.cols)
+            && exact(kind_sfpu::DIV)
+            && exact(crate::kind::ADD_SCALAR)
+            && exact(crate::kind::MUL_SCALAR)
+    }
+
+    /// A router's weights from its picks as one op ([`tensor::pick_normalize_rows`]: one job a
+    /// tile row, the picks, their sum, `+ eps`, the division and `* scale` where the picks lie in
+    /// L1): bit for bit [`Session::pick_columns`], [`Session::reduce`] (`Sum` over columns),
+    /// `ADD_SCALAR` (`eps`, if given), `DIV` by that column and `MUL_SCALAR` (`scale`, if given),
+    /// its padding unclaimed (`Pad::Undefined`, as theirs). Refused unless
+    /// [`Session::pick_normalize_takes`].
+    pub fn pick_normalize(
+        &mut self,
+        x: &DramTensor,
+        ids: &DramTensor,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<DramTensor, TensorError> {
+        if !self.pick_normalize_takes(x, ids) {
+            return Err(TensorError::Shape(format!(
+                "a pick's normalisation of {:?} [{}, {}] by {:?} [{}, {}] in {:?}",
+                x.elem, x.rows, x.cols, ids.elem, ids.rows, ids.cols, self.math
+            )));
+        }
+        let alloc = &mut self.dram_state()?.alloc;
+        let work = tensor::pick_normalize_rows(alloc, x, ids, eps, scale)?;
+        let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
     /// How [`Session::softmax_rows`]' passes reach the output (`crate::softmax::Mode`): `SUB_EXP`
     /// written once and divided ([`Mode::Written`], the default), or computed twice and never
     /// written ([`Mode::Recompute`], as first built). The same bits either way.

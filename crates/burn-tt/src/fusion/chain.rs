@@ -14,8 +14,9 @@
 use burn_backend::DType;
 use burn_fusion::{FuserProperties, FuserStatus, OperationFuser};
 use burn_ir::{
-    BaseOperationIr, BinaryOpIr, CastOpIr, FloatOperationIr, MaskFillOpIr, NumericOperationIr,
-    OperationIr, ReduceDimOpIr, ScalarIr, ScalarOpIr, TensorId, TensorIr, TensorStatus, UnaryOpIr,
+    BaseOperationIr, BinaryOpIr, CastOpIr, FloatOperationIr, GatherOpIr, MaskFillOpIr,
+    NumericOperationIr, OperationIr, ReduceDimOpIr, ScalarIr, ScalarOpIr, TensorId, TensorIr,
+    TensorStatus, UnaryOpIr,
 };
 
 use serde::{Deserialize, Serialize};
@@ -70,6 +71,8 @@ pub(crate) enum Step {
     Add(Arg, Arg),
     Sub(Arg, Arg),
     Div(Arg, Arg),
+    /// `tensor.gather(last, indices)` (`tensor`, `indices`).
+    Gather(Arg, Arg),
 }
 
 /// What a complete match computes.
@@ -89,6 +92,9 @@ pub enum ChainKind {
     L2Clip,
     /// Burn's plain `softmax` over the last dimension (`ActivationOps::softmax`'s default).
     Softmax,
+    /// A router's weights from its picks: `p = x.gather(last, ids)`, `p / (sum(p) [+ eps])
+    /// [* scale]` (the bound scalars say which are there).
+    PickNormalize,
 }
 
 impl ChainKind {
@@ -102,6 +108,7 @@ impl ChainKind {
             ChainKind::MulAdd => "tt_mul_add",
             ChainKind::L2Clip => "tt_l2_clip",
             ChainKind::Softmax => "tt_softmax",
+            ChainKind::PickNormalize => "tt_pick_normalize",
         }
     }
 }
@@ -226,6 +233,39 @@ pub(crate) const SOFTMAX: Pattern = Pattern {
     keep: &[],
     gate: Some(crate::ops::softmax_short),
     passes: Some(scales),
+};
+
+/// A router's weights from its picks as Burn composes them: `x.gather(1, ids)`, its `sum_dim(1)`,
+/// `add_scalar(eps)`, the division of the picks by that column, `mul_scalar(scale)` (Inkling's
+/// `route`; without the scale, a router that only renormalises with an `eps`). One op where the
+/// picks fit (`tt_kernels::tensor::pick_normalize_rows`), bit for bit: `docs/plans/inkling-loop.md`
+/// C2u.
+pub(crate) const PICK_NORMALIZE: Pattern = Pattern {
+    steps: &[
+        Step::Gather(Arg::Input(0), Arg::Input(1)),
+        Step::SumLast,
+        Step::AddScalar(Expect::Bind),
+        Step::Div(Arg::Step(0), Arg::Chain),
+        Step::MulScalar(Expect::Bind),
+    ],
+    ends: &[(4, ChainKind::PickNormalize), (5, ChainKind::PickNormalize)],
+    keep: &[],
+    gate: Some(crate::ops::pick_normalize),
+    passes: None,
+};
+
+/// A softmax router's renormalisation of its picks: `p = probs.gather(1, ids)`, `p / p.sum_dim(1)`
+/// (`tt_models::moe::softmax_routing`), as [`PICK_NORMALIZE`] with neither scalar.
+pub(crate) const PICK_RENORMALIZE: Pattern = Pattern {
+    steps: &[
+        Step::Gather(Arg::Input(0), Arg::Input(1)),
+        Step::SumLast,
+        Step::Div(Arg::Step(0), Arg::Chain),
+    ],
+    ends: &[(3, ChainKind::PickNormalize)],
+    keep: &[],
+    gate: Some(crate::ops::pick_normalize),
+    passes: None,
 };
 
 /// A product by a scalar: attention's `scores * h^-0.5` before its softmax. No fuser takes it
@@ -473,6 +513,20 @@ impl ChainFuser {
                     return false;
                 }
                 p.scalars.push((scalar, expect));
+                out
+            }
+            (
+                Step::Gather(a, b),
+                OperationIr::BaseFloat(BaseOperationIr::Gather(GatherOpIr {
+                    tensor,
+                    dim,
+                    indices,
+                    out,
+                })),
+            ) if *dim + 1 == tensor.shape.rank() => {
+                if !p.read(a, tensor) || !p.read(b, indices) {
+                    return false;
+                }
                 out
             }
             (

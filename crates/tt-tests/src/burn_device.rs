@@ -656,6 +656,16 @@ fn sim_chips_factory(
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             self.buffers.softmax_short(&mut self.session, x)
         }
+        fn pick_normalize(
+            &mut self,
+            x: burn_tt::BufferId,
+            ids: burn_tt::BufferId,
+            eps: Option<f32>,
+            scale: Option<f32>,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers
+                .pick_normalize(&mut self.session, x, ids, eps, scale)
+        }
         fn rms_norm(
             &mut self,
             a: burn_tt::BufferId,

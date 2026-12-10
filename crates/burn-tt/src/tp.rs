@@ -4113,6 +4113,18 @@ where
         // whole tensor on every card.
         self.row_op("softmax_short", |bf, s, m| bf.softmax_short(s, m.id(x)?))
     }
+    fn pick_normalize(
+        &mut self,
+        x: BufferId,
+        ids: BufferId,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        // Replicated, as the pick it begins with.
+        self.rep_op("pick_normalize", |bf, s, m| {
+            bf.pick_normalize(s, m.id(x)?, m.id(ids)?, eps, scale)
+        })
+    }
     fn rms_norm(
         &mut self,
         a: BufferId,

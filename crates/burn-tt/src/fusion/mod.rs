@@ -194,6 +194,7 @@ fn chain_runs(
         // Where its knob is on (a plan explored with it on may run after it is turned off); its
         // input, which an operation before the chain may make, is looked at in `execute_chain`.
         ChainKind::Softmax => crate::ops::softmax_short(),
+        ChainKind::PickNormalize => crate::ops::pick_normalize(),
         _ => true,
     }
 }
@@ -224,6 +225,51 @@ fn execute_chain(
             }
             return;
         }
+    }
+    if matches!(m.kind, ChainKind::PickNormalize) {
+        // Its indices are integers: looked at first, taken only if the one op runs; else the
+        // chain's operations as the stream recorded them.
+        let peek = |context: &mut burn_fusion::stream::Context<TtHandle>, k: usize| {
+            let mut t = global(context, &m.inputs[k]);
+            t.status = burn_ir::TensorStatus::ReadOnly;
+            t
+        };
+        let (x, ids) = (peek(context, 0), peek(context, 1));
+        let x = context.handles.get_float_tensor::<TtBackend>(&x);
+        let ids = context.handles.get_int_tensor::<TtBackend>(&ids);
+        // Converted as `float_add_scalar` and `float_mul_scalar` convert them.
+        let (eps, scale) = (
+            bound.first().map(|&v| v as f32),
+            bound.get(1).map(|&v| v as f32),
+        );
+        let fused = {
+            let _op = crate::report::enter(m.kind.name(), true);
+            crate::ops::pick_normalize_native(&x, &ids, eps, scale)
+        };
+        let Some(result) = fused else {
+            for index in m.lead..m.num_ops {
+                execution
+                    .operation_within_optimization(index)
+                    .execute(&mut context.handles);
+            }
+            return;
+        };
+        count(m.kind.name());
+        // Taken as the stream would take them (a last read frees its handle).
+        let x = global(context, &m.inputs[0]);
+        let _ = context.handles.get_float_tensor::<TtBackend>(&x);
+        let ids = global(context, &m.inputs[1]);
+        let _ = context.handles.get_int_tensor::<TtBackend>(&ids);
+        let out = global(context, &m.out);
+        context
+            .handles
+            .register_float_tensor::<TtBackend>(&out.id, result);
+        for &index in &m.drops {
+            execution
+                .operation_within_optimization(index)
+                .execute(&mut context.handles);
+        }
+        return;
     }
     count(m.kind.name());
     let inputs: Vec<_> = m
@@ -282,6 +328,7 @@ fn execute_chain(
             let _op = crate::report::enter(m.kind.name(), true);
             crate::ops::activation::softmax_short_last(&inputs[0]).expect("checked by `chain_runs`")
         }
+        ChainKind::PickNormalize => unreachable!("run above"),
         ChainKind::RmsNorm => {
             let x = &inputs[0];
             let eps = bound[0];
@@ -892,6 +939,8 @@ impl FusionRuntime for TtFusionRuntime {
             Box::new(ChainFuser::new(&chain::MUL_ADD)),
             Box::new(ChainFuser::new(&chain::L2_CLIP)),
             Box::new(ChainFuser::new(&chain::SOFTMAX)),
+            Box::new(ChainFuser::new(&chain::PICK_NORMALIZE)),
+            Box::new(ChainFuser::new(&chain::PICK_RENORMALIZE)),
         ];
         if chain_fusion() {
             fusers.push(Box::new(DagFuser::default()));

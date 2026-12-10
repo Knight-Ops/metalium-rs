@@ -385,7 +385,8 @@ the profile's spans, inside the stop rule's band, so the loop continues only whi
 | ~~1~~ | ~~C7 Zero blocks: each card reads only its experts' blocks~~ | two cards, decode | predicted -3 to -5 ms | **killed 2026-12-09: -0.32 ms (-0.43%)**, 73.144 / 73.146 against 73.461 / 73.460 (`1796857471`-`1796858336`, BFP8, performance contract); the BFP8 corruption's cause recorded (silicon-operating-notes, "GDDR keeps stale bytes") |
 | done | ~~C2r The residual mixes' softmax as one op~~ | both, decode | **kept: -3.19% one card, -2.75% two** (65.84 / 71.01 ms) | on by default |
 | done | ~~C2s The mixes' scores: `S` read a channel's run a request~~ | both, decode | **kept: -1.19% one card, -1.03% two** (65.07 / 70.14 ms) | on by default |
-| 3 | The router (top-k and id remap as one op) | both, decode | 48 entries, 3.2 / 3.6 ms; at most ~0.5 ms if one entry a visit goes | likely under 1% |
+| stopped | ~~C2t Attention's scale folded into the short softmax~~ | both, decode | bound 0.62 ms (0.95%) with the batch free, ~0.31 ms as a kernel | under the 0.65 ms line (Phase 1) |
+| 3 | C2u A router's picks and their normalisation as one op | both, decode | bound -0.7 to -1.0 ms (1.1-1.5%) | built (ttsim), knob off; the ABBA next. The top-k and id remap as one op: at most ~0.5 ms, not built |
 
 If C7 dies and the residual mix's bound is under 1%, the coupled-valley trigger fires: the vertical slice (section 4)
 is next, with the owner.
@@ -1148,6 +1149,62 @@ P5's batch timeline (`1796701824`, `pipeline.tsv`). No card was touched for this
   breaks the release word's reuse) still only 0.70-0.99. Under the 0.75 ms line, and these are generous: the
   issue interval includes the meter's own stamp, and ops with units missing count as fully exposed.
   Recorded in [failed-approaches](../learnings/failed-approaches.md#firmware).
+
+### C2t. Attention's scale folded into the short softmax (2026-12-10): bound under the line, not built
+
+- **Target:** the `mul_scalar(h^-0.5)` before each residual mix's softmax (`tt_models::inkling::attention_residual`,
+  `fusion::chain::SOFTMAX` passes over it as a lead op). In the decode step only the 120 residual mixes have a plain
+  scaled softmax (the step's attention composes no `mul_scalar` before one). The product is its own batch in the
+  mix's entry: **5.14 us** (P5 `1796763260`, median reserve to reserve, batch 1 to 2, 86 mixes on card 0).
+- **Bound:** the batch gone at no cost, **0.62 ms one card** (0.95% of 65.07), about the same on two (0.88% of
+  70.14). Under the 0.65 ms line before any cost is charged. Realistically, as a kernel in the one op's job (the same
+  `MUL_SCALAR` program on the same F32 tile, bit for bit, ~2.6 us as C2r's kernels): ~0.31 ms.
+- **Folding it into `SUB_EXP`** (the scale inside the exponent's program): a different instruction order, bit for bit
+  only by a monotone-rounding argument (for `s > 0`, `max(round(s x)) = round(s max x)`) and an instruction-for-
+  instruction equivalence; its ceiling is the same 0.62 ms. Not a loop card.
+- **Second workload:** any short scaled softmax; none other in the step. **Stopped (Phase 1).**
+
+### C2u. A router's picks and their normalisation as one op (2026-12-10)
+
+- **Target:** the router's tail in each MoE layer's router entry (48 visits a step): after `top_k_ids`, the gather
+  (`Session::pick_columns`, `index::pick_many_jobs`, one transfer batch) and four one-tile ops (`sum_dim`,
+  `add_scalar(1e-20)`, the division by that column, `mul_scalar(route_scale)`). P1 (`1796754853`, one card): 48 router
+  entries, 65.7 us each, 3.16 ms; two cards 3.6 ms. In the pipeline detail (P5 `1796763260`): the top-k batch ~10 us,
+  the pick's transfer batch ~30-35 us (55 B entries at ~0.3 us for `[1, 128]` and `k` 8, plus a `FILL` of a zero tile
+  and a **1,024-word `COPY_WORDS`** zeroing the output, ~4.6 us at the measured ~4.5 ns a word: performance-log,
+  B copy 1034.6 against 301.2 us / 128), and the four ops ~5.3 us each (~21 us). The reads are 4 tiles: nearly all of
+  the tail is entries and batches.
+- **Lever (bit for bit, ADR 0005):** the pick and the four kernels in one job: the mover picks into a tile where it
+  lies in L1, zeroing its padding with one `FILL` of it (`fill::param(rows, k)`: every datum but the picks, which the
+  column copies write; the same tile the separate op writes), then the reduction's programs, `ADD_SCALAR`, `DIV` by
+  the column and `MUL_SCALAR` (the programs `Session::eltwise` builds, over whole tiles) run on it in L1, each
+  intermediate raw FP32, and the mover writes the result. Five batches become one; the 1,024-word copy and the
+  intermediates' GDDR round trips go.
+- **Bound: -0.7 to -1.0 ms one card (1.1-1.5% of 65.07), about the same two cards (1.0-1.4% of 70.14).** A visit:
+  the copy (~4.6 us) and an entry, plus four batches (~21 us) replaced by four in-L1 kernels (~11 us at C2r's ~2.75 us
+  a kernel) and the pick's own batch boundary: -15 to -20 us, 48 visits. Over the 0.65 ms line.
+- **Not taken:** `INDEX_PICK` straight at an index column (dropping the 16 one-word column copies, ~4.8 us a visit)
+  needs a firmware field: its decode refuses a base not 64-byte aligned (`dm::Entry::decode`). A follow-up if the
+  ABBA keeps C2u near its low end.
+- **Second workload:** a softmax router's renormalisation (`tt_models::moe::softmax_routing`, Qwen3/Qwen4 MoE:
+  `probs.gather(1, ids)`, `/ sum`), the pattern `PICK_RENORMALIZE`; any `k`-index gather normalised over its picks.
+- [x] **Built (ttsim), knob off until the silicon ABBA.** `TT_PICK_NORMALIZE=1` or `burn_tt::set_pick_normalize(true)` (`#[doc(hidden)]`; off
+  by default). `tensor::pick_normalize_rows`, `Session::pick_normalize` (`pick_normalize_takes`: F32 scores, I32
+  indices, 2 to 16 picks, up to 16 tiles a row, `DIV`/`ADD_SCALAR`/`MUL_SCALAR` precise in the session's math mode),
+  `Engine::pick_normalize` (`TpEngine`: replicated, as the pick); burn-tt's fusion stream matches
+  `fusion::chain::PICK_NORMALIZE` (gather, sum, `+ eps`, division, optional `* scale`) and `PICK_RENORMALIZE`
+  (gather, sum, division), new `chain::Step::Gather`; where the shape is not taken, the chain's operations run as
+  recorded. Gate `step323_pick_normalize` (ttsim, 6 tests): `[1, 128]` `k` 8 with and without `eps` and `scale`,
+  2 to 16 picks, ragged columns, 40 rows (two tile rows), NaN, infinities, signed zeros, subnormals, all-zero picks,
+  overflowing sums, negative values and repeated indices, bit for bit the five ops with NaN-primed units; an
+  Inkling-shaped router (`t` 1 and 5) and a softmax router (`t` 1 and 3) traced on `Tt` bit for bit `TtBackend` and
+  the knob off, the pattern ran, **the Inkling router's trace parts 9 -> 5** (the softmax router's 6 -> 4), the same
+  entries; two cards bit for bit; refusals by name; **programs:** over `t` 1-40 the busiest unit keeps 15 programs,
+  5,888 bytes against the composition's 30, 9,216 (all units 30 / 11,776 against 48 / 14,448; a chunk's second tile
+  row puts the op's whole set on a second unit, 656 bytes over the composition's share there); negative control
+  (`tensor::probe_pick_normalize_scale_first`: the scale applied to the picks before the division): 71 of 256 datums
+  differ. Neighbours step322/321/316/310/311/313/315/318 and step237 (column picks), burn-tt's unit tests.
+- [ ] **ABBA** (performance contract), the knob as the A/B: one card BFP4 and two cards BFP8, as C2s.
 
 ### Backlog (under 3% on today's data; each with its promotion condition)
 

@@ -592,6 +592,17 @@ pub trait Engine {
     fn softmax_short(&mut self, _x: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// A router's weights from its picks, `x[r, ids[r, j]] / (sum_j + eps) * scale`, as one op,
+    /// left on the device (`tt_kernels::session::Session::pick_normalize`).
+    fn pick_normalize(
+        &mut self,
+        _x: BufferId,
+        _ids: BufferId,
+        _eps: Option<f32>,
+        _scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// `a / sqrt(mean(a a) + eps)` over each row, left on the device
     /// (`tt_kernels::session::Session::rms_norm`), times `gamma` (`[1, cols]`) if given.
     fn rms_norm(
@@ -2557,6 +2568,21 @@ impl DramBuffers {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let tx = self.get(x)?.clone();
         let c = s.softmax_short(&tx).map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    pub fn pick_normalize<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        x: BufferId,
+        ids: BufferId,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (tx, ti) = (self.get(x)?.clone(), self.get(ids)?.clone());
+        let c = s
+            .pick_normalize(&tx, &ti, eps, scale)
+            .map_err(TtError::from)?;
         Ok(self.insert(c))
     }
 
@@ -4621,6 +4647,24 @@ pub(crate) fn softmax_short(device: TtDevice, x: BufferId) -> (BufferId, [usize;
     )
 }
 
+/// A router's weights from its picks, `ids`' dims, F32 (`Engine::pick_normalize`), without
+/// waiting.
+pub(crate) fn pick_normalize(
+    device: TtDevice,
+    x: BufferId,
+    picks: BufferId,
+    eps: Option<f32>,
+    scale: Option<f32>,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "pick_normalize",
+        device,
+        dims_of(picks),
+        || "a router's picks normalised".to_string(),
+        move |engine, ids| engine.pick_normalize(ids.get(x)?, ids.get(picks)?, eps, scale),
+    )
+}
+
 /// An L2 clip of each row, `a`'s dims, F32 (`Engine::l2_clip`), without waiting.
 pub(crate) fn l2_clip(
     device: TtDevice,
@@ -5498,6 +5542,16 @@ where
     fn softmax_short(&mut self, x: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.softmax_short(&mut *self.session, x)
+    }
+    fn pick_normalize(
+        &mut self,
+        x: BufferId,
+        ids: BufferId,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.pick_normalize(&mut *self.session, x, ids, eps, scale)
     }
     fn rms_norm(
         &mut self,
@@ -6833,6 +6887,16 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     fn softmax_short(&mut self, x: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
         bufs.softmax_short(self.fabric.chips[0].session(), x)
+    }
+    fn pick_normalize(
+        &mut self,
+        x: BufferId,
+        ids: BufferId,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.pick_normalize(self.fabric.chips[0].session(), x, ids, eps, scale)
     }
     fn rms_norm(
         &mut self,

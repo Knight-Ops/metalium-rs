@@ -5268,6 +5268,87 @@ pub fn set_softmax_short(on: bool) {
     SOFTMAX_SHORT.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Whether a router's weights from its picks -- Burn's `x.gather(last, ids)`, its `sum_dim`, an
+/// optional `add_scalar(eps)`, the division by that column and an optional `mul_scalar(scale)` --
+/// run as one op on `Tt`'s fusion stream (`fusion::chain::PICK_NORMALIZE`,
+/// `Session::pick_normalize`: the picks and the four kernels in one job a tile row):
+/// `docs/plans/inkling-loop.md` C2u. A temporary knob, **off** until its silicon A/B:
+/// `TT_PICK_NORMALIZE=1` turns it on, as does [`set_pick_normalize`].
+static PICK_NORMALIZE: std::sync::LazyLock<std::sync::atomic::AtomicBool> =
+    std::sync::LazyLock::new(|| {
+        std::sync::atomic::AtomicBool::new(
+            std::env::var("TT_PICK_NORMALIZE").is_ok_and(|v| v == "1"),
+        )
+    });
+
+/// [`PICK_NORMALIZE`]: whether a router's picks and their normalisation run as one op.
+pub fn pick_normalize() -> bool {
+    PICK_NORMALIZE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Turn a router's picks and their normalisation as one op on or off, process-wide
+/// ([`PICK_NORMALIZE`]). For gates' and benches' A/B. Dev-facing.
+#[doc(hidden)]
+pub fn set_pick_normalize(on: bool) {
+    PICK_NORMALIZE.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// `x.gather(last, ids)` normalised as a router does, as one op (`Session::pick_normalize`):
+/// `p / (sum_last(p) + eps) * scale`, `eps` and `scale` each applied only if given, bit for bit
+/// the pick ([`pick_columns_native`]), the reduction, `ADD_SCALAR`, `DIV` by the column and
+/// `MUL_SCALAR` as the separate ops run them. `None` where those would not run so: not plain F32
+/// rows and I32 indices on a device that keeps tensors in GDDR, the element-wise ops in the
+/// matrix mode, or a shape `tt_kernels::tensor::pick_normalize_fits` or the pick refuses. The
+/// knob is not read here.
+pub(crate) fn pick_normalize_native(
+    x: &TtTensor,
+    ids: &TtTensor,
+    eps: Option<f32>,
+    scale: Option<f32>,
+) -> Option<TtTensor> {
+    let shape = x.shape().to_vec();
+    let (&cols, lead) = shape.split_last()?;
+    let rows: usize = lead.iter().product();
+    let picked = ids.shape().to_vec();
+    let k = *picked.last()?;
+    if picked.len() != shape.len()
+        || picked[..picked.len() - 1] != *lead
+        || rows == 0
+        || cols == 0
+        || x.dtype() != DType::F32
+        || ids.dtype() != DType::I32
+        || x.device != ids.device
+        || !x.is_storable()
+        || !crate::server::supports_dram(x.device)
+        || matches!(
+            crate::server::elementwise_mode(x.device),
+            crate::ElementwiseMode::Matrix { .. }
+        )
+        || !tt_kernels::index::picks_fit(rows, cols, k)
+        || !tt_kernels::tensor::pick_normalize_fits(rows, cols, k)
+    {
+        return None;
+    }
+    let (table, index) = (plain_dram(x), plain_dram(ids));
+    let words = |d: &crate::tensor::DramRef| d.buffer.storage == crate::storage::StorageFormat::F32;
+    if !words(&table)
+        || !words(&index)
+        || [table.buffer.rows, table.buffer.cols] != [rows, cols]
+        || [index.buffer.rows, index.buffer.cols] != [rows, k]
+    {
+        return None;
+    }
+    let (id, dims) =
+        crate::server::pick_normalize(x.device, table.buffer.id, index.buffer.id, eps, scale);
+    Some(device_result_shaped(
+        x.device,
+        id,
+        dims,
+        picked.into(),
+        DType::F32,
+    ))
+}
+
 pub use exact_matmul::set_chunk_products as set_exact_matmul_chunk_products;
 mod index;
 pub use index::{kv_write_fused, set_kv_write_fused};
