@@ -47,16 +47,16 @@ trace. The exit rule uses it.
 
 Update this block at every step. It is the first thing a resumed session reads.
 
-- **Phase:** A, step 5: slice 1 (`router`, [slice-1-router.md](inkling-codesign-loop/slice-1-router.md)) **approved
-  2026-12-10**, being built on `opt/slice-router` (worktree `.claude/worktrees/slice-router`). **Built:** L1 (the
-  scores' producer, `Session::sum_products_rows`: the product folded into the in-order column sum, never written) and
-  L0 (`fusion::chain::SUM_PRODUCTS`), `d8b85c7`, `ca90ae3`; ttsim bit for bit the composition (`step324_route`: the
-  op at the router's shape and a ragged one over NaN, infinities, signed zeros, subnormals, overflow; the reordered-sum
-  control caught, 122 of 128 sums; the traced router at 1 and 3 tokens; two cards). A traced router is 3 runs as
-  before (x's column copy on 12 units; scores + sigmoid + bias on 4; top-k + pick on 1), one part fewer a token.
-  **Next:** card 0 (`step324_route::products`, then the ABBA `TT_ROUTE_JOINED=0` / `=1` on both configurations), the
-  early-stop reading (router >110 us a visit after L1), then L3 (top-k and the pick from one job's L1) and L2 (the
-  fan-in). Cards held by C2u's full gate set (started 2026-12-10 on `03f4a22`).
+- **Phase:** A, step 5: slice 1 (`router`, [slice-1-router.md](inkling-codesign-loop/slice-1-router.md)) **early
+  stop, 2026-12-10; waits on the owner (kill, or focused debugging).** Built on `opt/slice-router` (worktree
+  `.claude/worktrees/slice-router`): L1 (`Session::sum_products_rows`), L0 (`fusion::chain::SUM_PRODUCTS`), L3
+  (`Session::top_k_pick_normalize`, both routers); not L2. ttsim and card 0 bit for bit (`step324_route`,
+  `1796943440`). **Profiled on card 0, same commit (`11465b4`), the router a visit: ~157 us on (`1796943505`) against
+  ~142 off (`1796944004`), over the 110 us early stop.** The joined scores run is 87.7 us on 4 units (kernels 44.1:
+  ~450 SFPU instructions a tile, the multiply and x's broadcast now on 4 units instead of 64-96; data 34.3: W plus
+  x's column tiles, 600 KB a unit) against 16 + 54.1 composed; the joined tail 47.3 against 50.1 (its data still
+  39 us for 29 KB on one unit). What focused debugging could reach is in the spec's build log (~104 us, firmware
+  included); the decision is the owner's.
 - **Working branch:** `inkling-loop`. Slices branch from it as `opt/slice-<slug>` and merge back into it.
 - **Baseline:** 64.087 ms one card (`1796920567`), 69.276 ms two cards (`1796919699`). Code at `20d5481`.
 - **Last dossier:** `2026-12-10` (inkling-loop.md 1.7; dossiers.tsv rows 1-2). Gap ratio 7.3x / 7.2x; bucket C
@@ -84,7 +84,7 @@ Each row needs a bound from measurements before a spec is drafted. Re-rank after
 | # | Ceiling | Evidence | Bound now | Status |
 |---|---|---|---|---|
 | 0 | ~~**Calibrate the per-op cost**~~ | ABBA `barrier-prune-calibration`, B `TT_BARRIER_PRUNE=0` (`1796931234`-`1796932776`): one card 66.678 / 66.712 against 64.073 / 64.130 ms, **+2.59 ms (+4.05%)** for 1,701-1,821 barriers put back a decode trace; two cards 72.456 / 72.327 against 69.229 / 69.398, **+3.08 ms (+4.44%)** for 1,989-2,123. **~1.5 us a kept barrier** (1.42-1.55), the release meter's median latency (1.42 us, P0b), against the census's ~7 us an entry. Unpruned traces were not refused | a run boundary 1.5 us; the ~18 us an op is the op's own work | **done 2026-12-10** |
-| 1 | **Slice 1: the MoE visit's router as one joined op with an in-op fan-in** ([spec](inkling-codesign-loop/slice-1-router.md)) | A visit is 8 runs, ~340 us (16.3 ms a step profiled, 29% of spans). Its router (x's broadcast, `x W` in F32, the column sum + sigmoid + bias on 4 units, top-k + pick on 1 unit) is **138 / 147 us a visit, 6.6 / 7.1 ms a step**, against ~3 us of bytes; the pick's data lands 24 us after its reserve (GDDR round trips). Second workload: Qwen4's softmax router | **-2.0 to -3.6 ms one card (3.1-5.6%), -2.0 to -3.8 two (2.9-5.5%)**; 0.22 ms of it barriers, the rest work removed | **approved 2026-12-10, building** |
+| 1 | **Slice 1: the MoE visit's router as one joined op with an in-op fan-in** ([spec](inkling-codesign-loop/slice-1-router.md)) | A visit is 8 runs, ~340 us (16.3 ms a step profiled, 29% of spans). Its router (x's broadcast, `x W` in F32, the column sum + sigmoid + bias on 4 units, top-k + pick on 1 unit) is **138 / 147 us a visit, 6.6 / 7.1 ms a step**, against ~3 us of bytes; the pick's data lands 24 us after its reserve (GDDR round trips). Second workload: Qwen4's softmax router | **-2.0 to -3.6 ms one card (3.1-5.6%), -2.0 to -3.8 two (2.9-5.5%)**; 0.22 ms of it barriers, the rest work removed | **early stop 2026-12-10** (router ~157 / ~142 us a visit on / off, profiled; waits on the owner) |
 | 1a | ~~The rest of the visit (`down`, the halves' sum) as joined parts~~ | Every kept barrier in a visit holds a cross-unit dependency (`gate`/`up` read one unit's ids, `down` every unit's `h`; the exchange an agent op): the join rule forbids them as parts. Joinable: the glue (killed alone, -0.31%) and the remap, ~1 run a visit | ~1 run x 48 x 1.5 us = 0.07 ms, plus the glue's ~0.3 | under the line; the router (row 1) is the part of (a) with headroom |
 | 2 | **Dispatch density by join, trace-wide** (generic: any decoder) | ~3,050 kept barriers a step; each holds a cross-unit dependency (pruning took the rest) | all barriers at 1.5 us: 4.6 ms, reachable only where a fused op removes the dependency, not by joining | re-bound: only fused work (row 1's mechanism: fan-in / fan-out inside one op) moves it; norms (8.0 ms) the next candidate |
 | 3 | **Sparse barriers as local waits** (A2 of decode-small-ops; S5's what-if, `perfloop.py whatif`, profile time) | 1,556 sparse + 1,492 / 1,588 full kept barriers. What-if one card **-0.74 ms** (no wait latency) / -1.24 (1.4 us a wait); two cards -0.63 / -1.12; every barrier as waits -0.91 to -1.69 / -0.82 to -1.61. The mechanism is H4/X6 edge credits, **killed for decode** (failed-approaches; retry only for a prefill-only rule): its retry condition does not hold | ~1.0-1.9% before the credits' own cost, which exceeded the barriers' at batch 32 | not proposed; the fan-in in row 1 uses it once, inside an op |

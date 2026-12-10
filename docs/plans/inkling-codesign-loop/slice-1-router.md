@@ -169,3 +169,25 @@ kill. Per-commit end-to-end gating suspended until step 5 (codesign skill, Phase
   apart and the same; 1-3 rows; ragged; two cards); negative controls caught (a reordered sum: 122 of 128 sums
   differ; the pick's scale first: 4 of 8 weights). A traced token's router 6 parts against 8 (Inkling), the
   softmax tail 3 against 4. step323 and step279 pass.
+- **Card 0** (`1796943440`): `step324_route::products` and `::tail` bit for bit, both controls caught. Eager host time
+  of the scores op 5,050 us against 85 us composed (host time only: the composition returns before the card is done).
+- **Early stop (2026-12-10).** Profiled one card, same commit `11465b4`, Step(64), medians over 23-24 stamped visits:
+
+  | Router run | Off (`1796944004`) | On (`1796943505`) |
+  |---|--:|--:|
+  | x's column copy (64 units) | 21.6 | 21.6 |
+  | `x W` in F32 (64-96 units) | ~16 (unstamped here; 16.1 in `1796922099`) | joined |
+  | column sum + sigmoid + bias (4 units) | 54.1 (kernels 23.8, data 20.9) | **87.7** (kernels 44.1, data 34.3) |
+  | top-k + pick + normalisation (1 unit) | 50.1 (kernels 9.4, data 31.6) | 47.3 (kernels 0.9, data 39.1) |
+  | **a visit** | **~142** | **~157** |
+
+  The router stays over 110 us after L1: the spec's early stop. Why the estimate missed: it priced the joined
+  scores as the fold's run less the product's round trip, but the multiply and x's broadcast (~100 of ~450 SFPU
+  instructions a tile, with its transposes) moved from 64-96 units onto the fold's 4, doubling its kernels (23.8 to
+  44.1 us), and x's column tiles (32 values in 4 KB) doubled its reads (W 288 KB + x 288 KB a unit). The tail
+  saves 3 us, not ~20: the pick no longer reads GDDR, but the one unit's gather still waits ~39 us for 29 KB.
+- **What focused debugging could reach (not started; needs the owner):** the face-column deal (8 units, each half of
+  W's columns: kernels ~22 us, W 144 KB a unit) and a READ_RUN flag reading only faces 0 and 2 of x's column tiles
+  (a firmware change, step172/173: x 144 KB a unit) bring the scores run to ~30-40 us; the router to ~104 us a
+  visit, -38 us x 48 = ~-1.6 ms a step (~2.5%) if the tail and copy stay as measured. The tail's 39 us of waiting
+  for 29 KB is not understood; it would be diagnosed first.
