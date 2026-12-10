@@ -4125,6 +4125,20 @@ where
             bf.pick_normalize(s, m.id(x)?, m.id(ids)?, eps, scale)
         })
     }
+    fn top_k_pick_normalize(
+        &mut self,
+        select: BufferId,
+        source: BufferId,
+        k: usize,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
+        // Replicated, as the top-k and the pick it joins.
+        let [a, b] = self.each("top_k_pick_normalize", |bf, s, m| {
+            bf.top_k_pick_normalize(s, m.id(select)?, m.id(source)?, k, eps, scale)
+        })?;
+        Ok([self.rep([a[0], b[0]])?, self.rep([a[1], b[1]])?])
+    }
     fn sum_products(
         &mut self,
         w: BufferId,

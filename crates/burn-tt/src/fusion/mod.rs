@@ -195,7 +195,7 @@ fn chain_runs(
         // input, which an operation before the chain may make, is looked at in `execute_chain`.
         ChainKind::Softmax => crate::ops::softmax_short(),
         ChainKind::PickNormalize => crate::ops::pick_normalize(),
-        ChainKind::SumProducts => crate::ops::sum_products(),
+        ChainKind::SumProducts => crate::ops::route_joined(),
         _ => true,
     }
 }

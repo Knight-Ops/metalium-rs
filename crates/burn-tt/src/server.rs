@@ -603,6 +603,18 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// A router's choice of `k` by `select` and the normalised picks of `source` at it,
+    /// `[ids, weights]` (`tt_kernels::session::Session::top_k_pick_normalize`).
+    fn top_k_pick_normalize(
+        &mut self,
+        _select: BufferId,
+        _source: BufferId,
+        _k: usize,
+        _eps: Option<f32>,
+        _scale: Option<f32>,
+    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
+        Err(unsupported())
+    }
     /// The column sums of `w`'s products with the column `x` broadcast across it, `[1, cols]`,
     /// left on the device (`tt_kernels::session::Session::sum_products_rows`): a router's scores.
     fn sum_products(
@@ -2593,6 +2605,22 @@ impl DramBuffers {
             .pick_normalize(&tx, &ti, eps, scale)
             .map_err(TtError::from)?;
         Ok(self.insert(c))
+    }
+
+    pub fn top_k_pick_normalize<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        select: BufferId,
+        source: BufferId,
+        k: usize,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
+        let (ts, tx) = (self.get(select)?.clone(), self.get(source)?.clone());
+        let (ids, w) = s
+            .top_k_pick_normalize(&ts, &tx, k, eps, scale)
+            .map_err(TtError::from)?;
+        Ok([self.insert(ids), self.insert(w)])
     }
 
     pub fn sum_products<T: tt_device::Transport>(
@@ -4685,6 +4713,31 @@ pub(crate) fn pick_normalize(
     )
 }
 
+/// A router's choice and weights, `[rows, k]` I32 and F32 (`Engine::top_k_pick_normalize`),
+/// without waiting.
+pub(crate) fn top_k_pick_normalize(
+    device: TtDevice,
+    select: BufferId,
+    source: BufferId,
+    k: usize,
+    eps: Option<f32>,
+    scale: Option<f32>,
+) -> [(BufferId, [usize; 2]); 2] {
+    let rows = dims_of(select)[0];
+    let made = submit_many(
+        "top_k_pick_normalize",
+        device,
+        vec![[rows, k], [rows, k]],
+        move || format!("a top-{k} of {rows} rows and its picks normalised"),
+        move |engine, ids| {
+            engine
+                .top_k_pick_normalize(ids.get(select)?, ids.get(source)?, k, eps, scale)
+                .map(Vec::from)
+        },
+    );
+    [made[0], made[1]]
+}
+
 /// A router's scores, `[1, w.cols]`, F32 (`Engine::sum_products`), without waiting.
 pub(crate) fn sum_products(device: TtDevice, w: BufferId, x: BufferId) -> (BufferId, [usize; 2]) {
     let cols = dims_of(w)[1];
@@ -5592,6 +5645,17 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.sum_products(&mut *self.session, w, x)
+    }
+    fn top_k_pick_normalize(
+        &mut self,
+        select: BufferId,
+        source: BufferId,
+        k: usize,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.top_k_pick_normalize(&mut *self.session, select, source, k, eps, scale)
     }
     fn rms_norm(
         &mut self,
@@ -6945,6 +7009,24 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
         bufs.sum_products(self.fabric.chips[0].session(), w, x)
+    }
+    fn top_k_pick_normalize(
+        &mut self,
+        select: BufferId,
+        source: BufferId,
+        k: usize,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
+        let bufs = &mut self.buffers;
+        bufs.top_k_pick_normalize(
+            self.fabric.chips[0].session(),
+            select,
+            source,
+            k,
+            eps,
+            scale,
+        )
     }
     fn rms_norm(
         &mut self,

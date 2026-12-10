@@ -666,6 +666,17 @@ fn sim_chips_factory(
             self.buffers
                 .pick_normalize(&mut self.session, x, ids, eps, scale)
         }
+        fn top_k_pick_normalize(
+            &mut self,
+            select: burn_tt::BufferId,
+            source: burn_tt::BufferId,
+            k: usize,
+            eps: Option<f32>,
+            scale: Option<f32>,
+        ) -> Result<[(burn_tt::BufferId, [usize; 2]); 2], TtError> {
+            self.buffers
+                .top_k_pick_normalize(&mut self.session, select, source, k, eps, scale)
+        }
         fn sum_products(
             &mut self,
             w: burn_tt::BufferId,

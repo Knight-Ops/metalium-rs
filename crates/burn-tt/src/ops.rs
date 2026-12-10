@@ -4712,6 +4712,143 @@ pub fn top_k_ids<B: burn_backend::Backend>(
     cast(Tensor::<crate::TtBackend, 2, Int>::from_primitive(ids))
 }
 
+/// A router's choice and its weights as one op, `(ids, weights)`: the ascending indices of each
+/// row's `k` largest elements of `select` ([`top_k_ids`]), and `source`'s elements at them divided
+/// by their sum plus `eps` (if given) and times `scale` (if given) -- bit for bit [`top_k_ids`] then
+/// Burn's `source.gather(1, ids)`, `sum_dim(1)`, `add_scalar(eps)`, the division and
+/// `mul_scalar(scale)` on `Tt` (`fusion::chain::PICK_NORMALIZE`), on one unit, the pick reading the
+/// top-k's indices and `source` from its L1 (`Session::top_k_pick_normalize`,
+/// `docs/plans/inkling-codesign-loop/slice-1-router.md` L3). `select` a sigmoid router's scores
+/// plus its selection bias, `source` its scores; or both a softmax router's probabilities. `None`
+/// on another backend or where the one op does not take the shape (more than four rows, wider
+/// than the top-k or the pick takes, not F32), for the caller to compose; on `Tt` the stream's
+/// op composes them itself where the card refuses (not stored F32, the matrix mode).
+pub fn top_k_pick_normalize<B: burn_backend::Backend>(
+    select: &burn_tensor::Tensor<B, 2>,
+    source: &burn_tensor::Tensor<B, 2>,
+    k: usize,
+    eps: Option<f64>,
+    scale: Option<f64>,
+) -> Option<(
+    burn_tensor::Tensor<B, 2, burn_tensor::Int>,
+    burn_tensor::Tensor<B, 2>,
+)> {
+    use burn_tensor::{Int, Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    let [rows, n] = select.dims();
+    if !route_joined()
+        || source.dims() != [rows, n]
+        || select.dtype() != DType::F32
+        || source.dtype() != DType::F32
+        || !tt_kernels::tensor::top_k_pick_normalize_fits(rows, n, k)
+    {
+        return None;
+    }
+    // In `Tt`'s fusion stream: one custom op, run on `TtBackend` where the stream reaches it.
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        let float = |t: &Tensor<B, 2>| -> Option<_> {
+            let t: Tensor<crate::Tt, 2> = cast(t.clone())?;
+            match t.into_primitive() {
+                TensorPrimitive::Float(f) => Some(f),
+                _ => None,
+            }
+        };
+        let (fs, fx) = (float(select)?, float(source)?);
+        let out = crate::fusion::custom::register(
+            "burn-tt:top_k_pick_normalize",
+            vec![fs, fx],
+            &[
+                (burn_backend::Shape::new([rows, k]), DType::I32),
+                (burn_backend::Shape::new([rows, k]), DType::F32),
+            ],
+            std::sync::Arc::new(move |desc, h| {
+                let ([s, x], [ids_out, w_out]) = desc.as_fixed::<2, 2>();
+                let s = Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(
+                    h.get_float_tensor::<crate::TtBackend>(s),
+                ));
+                let x = Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(
+                    h.get_float_tensor::<crate::TtBackend>(x),
+                ));
+                let (ids, w) = top_k_pick_normalize(&s, &x, k, eps, scale).unwrap_or_else(|| {
+                    // The composition, as the stream would run it.
+                    let ids = top_k_ids(&s, k).expect("a top-k the stream took");
+                    let picked = x.gather(1, ids.clone());
+                    let mut sum = picked.clone().sum_dim(1);
+                    if let Some(e) = eps {
+                        sum = sum.add_scalar(e);
+                    }
+                    let mut w = picked / sum;
+                    if let Some(c) = scale {
+                        w = w.mul_scalar(c);
+                    }
+                    (ids, w)
+                });
+                h.register_int_tensor::<crate::TtBackend>(&ids_out.id, ids.into_primitive());
+                let TensorPrimitive::Float(w) = w.into_primitive() else {
+                    unreachable!("a float tensor");
+                };
+                h.register_float_tensor::<crate::TtBackend>(&w_out.id, w);
+            }),
+        );
+        let mut out = out.into_iter();
+        let ids = Tensor::<crate::Tt, 2, Int>::from_primitive(out.next()?);
+        let w = Tensor::<crate::Tt, 2>::from_primitive(TensorPrimitive::Float(out.next()?));
+        return Some((cast(ids)?, cast(w)?));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
+        return None;
+    }
+    let prim = |t: &Tensor<B, 2>| -> Option<TtTensor> {
+        let t: Tensor<crate::TtBackend, 2> = cast(t.clone())?;
+        match t.into_primitive() {
+            TensorPrimitive::Float(f) => Some(f),
+            _ => None,
+        }
+    };
+    let (ts, tx) = (prim(select)?, prim(source)?);
+    if !ts.is_stored_f32()
+        || !tx.is_stored_f32()
+        || ts.device != tx.device
+        || !crate::server::supports_dram(ts.device)
+        || !matches!(
+            crate::server::elementwise_mode(ts.device),
+            crate::ElementwiseMode::Sfpu
+        )
+    {
+        return None;
+    }
+    let device = ts.device;
+    let _op = crate::report::enter("topk/pick_normalize", true);
+    let (ds, dx) = (plain_dram(&ts), plain_dram(&tx));
+    // Converted as `float_add_scalar` and `float_mul_scalar` convert them.
+    let [(ids, idims), (w, wdims)] = crate::server::top_k_pick_normalize(
+        device,
+        ds.buffer.id,
+        dx.buffer.id,
+        k,
+        eps.map(|v| v as f32),
+        scale.map(|v| v as f32),
+    );
+    drop((ds, dx));
+    crate::report::made(true);
+    let shape = burn_backend::Shape::new([rows, k]);
+    let ids = device_result_shaped(device, ids, idims, shape.clone(), DType::I32);
+    let w = device_result_shaped(device, w, wdims, shape, DType::F32);
+    Some((
+        cast(Tensor::<crate::TtBackend, 2, Int>::from_primitive(ids))?,
+        cast(Tensor::<crate::TtBackend, 2>::from_primitive(
+            TensorPrimitive::Float(w),
+        ))?,
+    ))
+}
+
 /// `x` (`[1, n]`, F32) laid out `[ceil(n / cols), cols]` row-major (`cols` a multiple of 32), the
 /// positions past `n` `fill`, on the card as one op (`Session::fold_row`): a wide row's tiles, which
 /// hold one row of 32 each, folded into tiles that hold 32, with host work a few entries a row
@@ -5344,36 +5481,37 @@ pub(crate) fn pick_normalize_native(
     ))
 }
 
-/// Whether a router's scores -- `(x * w).sum_dim(0)`, `x` a column -- run as one op on `Tt`'s
-/// fusion stream (`fusion::chain::SUM_PRODUCTS`, `Session::sum_products_rows`):
-/// `docs/plans/inkling-codesign-loop/slice-1-router.md` L0. On unless `TT_ROUTE_JOINED=0`, the
+/// Whether a router runs joined (`docs/plans/inkling-codesign-loop/slice-1-router.md`): its scores
+/// -- `(x * w).sum_dim(0)`, `x` a column -- as one op on `Tt`'s fusion stream
+/// (`fusion::chain::SUM_PRODUCTS`, `Session::sum_products_rows`, L0 and L1), and its top-k with the
+/// pick normalised as one ([`top_k_pick_normalize`], L3). On unless `TT_ROUTE_JOINED=0`, the
 /// slice's temporary A/B knob (deleted when the slice lands or is killed, ADR 0002); gates
-/// compare through [`set_sum_products`]. `0` unread, `1` on, `2` off.
-static SUM_PRODUCTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// compare through [`set_route_joined`]. `0` unread, `1` on, `2` off.
+static ROUTE_JOINED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// [`SUM_PRODUCTS`]: whether a router's scores run as one op.
-pub fn sum_products() -> bool {
+/// [`ROUTE_JOINED`]: whether a router runs joined.
+pub fn route_joined() -> bool {
     use std::sync::atomic::Ordering;
-    match SUM_PRODUCTS.load(Ordering::Relaxed) {
+    match ROUTE_JOINED.load(Ordering::Relaxed) {
         0 => {
             let on = std::env::var("TT_ROUTE_JOINED").map_or(true, |v| v != "0");
-            let _ = SUM_PRODUCTS.compare_exchange(
+            let _ = ROUTE_JOINED.compare_exchange(
                 0,
                 if on { 1 } else { 2 },
                 Ordering::SeqCst,
                 Ordering::SeqCst,
             );
-            SUM_PRODUCTS.load(Ordering::Relaxed) == 1
+            ROUTE_JOINED.load(Ordering::Relaxed) == 1
         }
         v => v == 1,
     }
 }
 
-/// Turn a router's scores as one op on or off, process-wide ([`SUM_PRODUCTS`]). For gates' and
-/// benches' A/B. Dev-facing.
+/// Turn a router's joined ops on or off, process-wide ([`ROUTE_JOINED`]). For gates' and benches'
+/// A/B. Dev-facing.
 #[doc(hidden)]
-pub fn set_sum_products(on: bool) {
-    SUM_PRODUCTS.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
+pub fn set_route_joined(on: bool) {
+    ROUTE_JOINED.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// `(x * w).sum_dim(0)`, `x` a `[rows, 1]` column broadcast across `w` `[rows, cols]`, as one op

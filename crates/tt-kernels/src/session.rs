@@ -10283,6 +10283,72 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// Whether [`Session::top_k_pick_normalize`] takes `select` and `source` (`[rows, cols]` F32)
+    /// and `k`: [`tensor::top_k_pick_normalize_fits`], and the pick's kernels exact in this
+    /// session's mode, as [`Session::pick_normalize_takes`] asks.
+    pub fn top_k_pick_normalize_takes(
+        &self,
+        select: &DramTensor,
+        source: &DramTensor,
+        k: usize,
+    ) -> bool {
+        use crate::sfpu::ops::kind_sfpu;
+        let exact = |kind: u32| {
+            let op = tensor::Eltwise {
+                kind,
+                scalar: 0.0,
+                scalar2: 0.0,
+            };
+            op.in_mode(self.math).kind == kind
+        };
+        select.elem == tensor::Elem::F32
+            && source.elem == tensor::Elem::F32
+            && [select.rows, select.cols] == [source.rows, source.cols]
+            && tensor::top_k_pick_normalize_fits(select.rows, select.cols, k)
+            && exact(kind_sfpu::DIV)
+            && exact(crate::kind::ADD_SCALAR)
+            && exact(crate::kind::MUL_SCALAR)
+    }
+
+    /// A router's choice and weights as one op on one unit ([`tensor::top_k_pick_normalize`]),
+    /// `(ids, weights)`: bit for bit [`Session::top_k_ids`] of `select` then
+    /// [`Session::pick_normalize`] of `source` at those ids, the pick reading both from the
+    /// top-k's L1. The ids' padding as [`Session::top_k_ids`]' (`tensor::TopKIds`), the weights'
+    /// unclaimed. Refused unless [`Session::top_k_pick_normalize_takes`].
+    pub fn top_k_pick_normalize(
+        &mut self,
+        select: &DramTensor,
+        source: &DramTensor,
+        k: usize,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<(DramTensor, DramTensor), TensorError> {
+        if !self.top_k_pick_normalize_takes(select, source, k) {
+            return Err(TensorError::Shape(format!(
+                "a top-{k} and its pick of {:?} [{}, {}] from {:?} [{}, {}] in {:?}",
+                select.elem,
+                select.rows,
+                select.cols,
+                source.elem,
+                source.rows,
+                source.cols,
+                self.math
+            )));
+        }
+        let alloc = &mut self.dram_state()?.alloc;
+        let (work, ids) = tensor::top_k_pick_normalize(alloc, select, source, k, eps, scale)?;
+        let out = match self.execute_on(work, 1, RESET_BUDGET) {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = self.free(ids);
+                return Err(e);
+            }
+        };
+        ids.set_pad(tensor::OpPadding::produces(&tensor::TopKIds, &[select]));
+        out.set_pad(tensor::Pad::Undefined);
+        Ok((ids, out))
+    }
+
     /// How [`Session::softmax_rows`]' passes reach the output (`crate::softmax::Mode`): `SUB_EXP`
     /// written once and divided ([`Mode::Written`], the default), or computed twice and never
     /// written ([`Mode::Recompute`], as first built). The same bits either way.

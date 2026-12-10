@@ -283,7 +283,7 @@ pub(crate) const SUM_PRODUCTS: Pattern = Pattern {
     steps: &[Step::Mul(Arg::Input(0), Arg::Input(1)), Step::SumRows],
     ends: &[(2, ChainKind::SumProducts)],
     keep: &[],
-    gate: Some(crate::ops::sum_products),
+    gate: Some(crate::ops::route_joined),
     passes: None,
 };
 

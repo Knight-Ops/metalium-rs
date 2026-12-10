@@ -90,6 +90,16 @@ pub fn sigmoid_routing<B: Backend>(
     );
     let scores = burn::tensor::activation::sigmoid(logits);
     let chosen = scores.clone() + bias.cast(DType::F32).unsqueeze::<2>();
+    // The choice and its weights as one op where the backend has it, bit for bit these.
+    if let Some((ids, weights)) =
+        burn_tt::top_k_pick_normalize(&chosen, &scores, k, Some(1e-20), Some(scale))
+    {
+        return Routing {
+            ids,
+            weights,
+            experts,
+        };
+    }
     let ids = top_k_ids(chosen, k);
     let picked = scores.gather(1, ids.clone());
     let sum = picked.clone().sum_dim(1).add_scalar(1e-20);
@@ -111,6 +121,16 @@ pub fn softmax_routing<B: Backend>(
 ) -> Routing<B> {
     let experts = logits.dims()[1];
     let probs = softmax(logits.cast(DType::F32), 1);
+    if renormalize {
+        // The choice and its renormalised picks as one op where the backend has it.
+        if let Some((ids, weights)) = burn_tt::top_k_pick_normalize(&probs, &probs, k, None, None) {
+            return Routing {
+                ids,
+                weights,
+                experts,
+            };
+        }
+    }
     let ids = top_k_ids(probs.clone(), k);
     let picked = probs.gather(1, ids.clone());
     let weights = match renormalize {

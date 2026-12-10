@@ -73,12 +73,12 @@ pub use ops::{
     attention_sinks, attention_sinks_folded, fold_row, matmul_routed, matmul_routed_pair,
     routed_rows_max, set_accurate_matmul_slicing, set_argmax_row, set_attention_rows,
     set_exact_matmul_chunk_products, set_softmax_rows, set_softmax_rows_auto, set_softmax_short,
-    top_k_ids,
+    top_k_ids, top_k_pick_normalize,
 };
 #[doc(hidden)]
 pub use ops::{
-    kv_write_fused, pick_normalize, set_kv_write_fused, set_pick_normalize, set_sum_products,
-    sum_products,
+    kv_write_fused, pick_normalize, route_joined, set_kv_write_fused, set_pick_normalize,
+    set_route_joined,
 };
 #[doc(hidden)]
 pub use probe::{probe_free, probe_free_count};

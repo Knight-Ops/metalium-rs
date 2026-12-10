@@ -35,17 +35,39 @@ fn param<B: burn::tensor::backend::Backend, const D: usize>(
     Tensor::from_data(TensorData::new(tt_tests::tp::fractions(seed, n), shape), d)
 }
 
+/// Which router: Inkling's (sigmoid scores from `x`, a selection bias) or the second workload's,
+/// a softmax router's renormalised picks (Qwen4's, `x` its logits).
+#[cfg(not(feature = "silicon"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Router {
+    Sigmoid,
+    Softmax,
+}
+
 /// The router's two outputs, ids and weights, as one row of words.
 #[cfg(not(feature = "silicon"))]
-fn route<B: burn::tensor::backend::Backend>(x: Tensor<B, 2>, d: &B::Device) -> Vec<Tensor<B, 2>> {
-    let r = tt_models::moe::sigmoid_routing(
-        x,
-        param::<B, 2>(120, [H, EXPERTS], d),
-        param::<B, 1>(130, [EXPERTS], d),
-        K,
-        SCALE,
-    );
+fn route_as<B: burn::tensor::backend::Backend>(
+    router: Router,
+    x: Tensor<B, 2>,
+    d: &B::Device,
+) -> Vec<Tensor<B, 2>> {
+    let r = match router {
+        Router::Sigmoid => tt_models::moe::sigmoid_routing(
+            x,
+            param::<B, 2>(120, [H, EXPERTS], d),
+            param::<B, 1>(130, [EXPERTS], d),
+            K,
+            SCALE,
+        ),
+        Router::Softmax => tt_models::moe::softmax_routing(x, K, true),
+    };
     vec![r.weights, r.ids.float()]
+}
+
+/// Inkling's router.
+#[cfg(not(feature = "silicon"))]
+fn route<B: burn::tensor::backend::Backend>(x: Tensor<B, 2>, d: &B::Device) -> Vec<Tensor<B, 2>> {
+    route_as(Router::Sigmoid, x, d)
 }
 
 /// The router captured on `Tt` over `t` tokens: each entry's description.
@@ -110,12 +132,12 @@ mod products {
     use tt_ttsim::fork_scope;
 
     #[cfg(not(feature = "silicon"))]
-    type Card<'a> = tt_ttsim::LibTtsim<'a>;
+    pub(super) type Card<'a> = tt_ttsim::LibTtsim<'a>;
     #[cfg(feature = "silicon")]
-    type Card<'a> = tt_kmd::Kmd;
+    pub(super) type Card<'a> = tt_kmd::Kmd;
 
     #[cfg(not(feature = "silicon"))]
-    fn with_session(f: impl FnOnce(&mut Session<Card<'_>>)) {
+    pub(super) fn with_session(f: impl FnOnce(&mut Session<Card<'_>>)) {
         if let Err(e) = fork_scope(|| {
             let mut sim = tt_ttsim::Simulator::open().unwrap();
             let dev = tt_device::Device::open(sim.transport()).unwrap();
@@ -135,7 +157,7 @@ mod products {
     }
 
     #[cfg(feature = "silicon")]
-    fn with_session(f: impl FnOnce(&mut Session<Card<'_>>)) {
+    pub(super) fn with_session(f: impl FnOnce(&mut Session<Card<'_>>)) {
         if let Err(e) = fork_scope(|| {
             let mut s = Session::open_card(
                 tt_tests::backend::device_index(),
@@ -151,7 +173,7 @@ mod products {
         }
     }
 
-    fn lcg(s: &mut u64) -> u64 {
+    pub(super) fn lcg(s: &mut u64) -> u64 {
         *s = s
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
@@ -185,7 +207,7 @@ mod products {
     const H: usize = super::H;
     const EXPERTS: usize = super::EXPERTS;
 
-    fn bits(v: &[f32]) -> Vec<u32> {
+    pub(super) fn bits(v: &[f32]) -> Vec<u32> {
         v.iter().map(|x| x.to_bits()).collect()
     }
 
@@ -307,15 +329,15 @@ fn bits(v: &[f32]) -> Vec<u32> {
 /// The router captured on `Tt` over `t` tokens: its outputs' bits (weights, then ids), and its
 /// trace's parts (kernels and lists: each entry's `what` lists its parts').
 #[cfg(not(feature = "silicon"))]
-fn traced_bits(d: &burn_tt::TtDevice, t: usize) -> (Vec<u32>, usize) {
+fn traced_bits(d: &burn_tt::TtDevice, router: Router, t: usize) -> (Vec<u32>, usize) {
     type B = burn_tt::Tt;
-    let x = param::<B, 2>(150, [t, H], d);
-    for y in route(x.clone(), d) {
+    let x = param::<B, 2>(150, [t, width(router)], d);
+    for y in route_as(router, x.clone(), d) {
         let _ = y.into_data();
     }
     let input = burn_tt::resolve_float_tensor(&x.clone().into_primitive().tensor());
     let (trace, out) = burn_tt::TracedInference::capture(&[&input], || {
-        route(x.clone(), d)
+        route_as(router, x.clone(), d)
             .into_iter()
             .map(|y| burn_tt::resolve_float_tensor(&y.into_primitive().tensor()))
             .collect()
@@ -329,6 +351,15 @@ fn traced_bits(d: &burn_tt::TtDevice, t: usize) -> (Vec<u32>, usize) {
         .map(|o| o.what.matches(" + ").count() + 1)
         .sum();
     (words, parts)
+}
+
+/// The router's input width: the hidden size, or the experts' logits.
+#[cfg(not(feature = "silicon"))]
+fn width(router: Router) -> usize {
+    match router {
+        Router::Sigmoid => H,
+        Router::Softmax => EXPERTS,
+    }
 }
 
 /// A file the forked children write and the test reads, named by the test's own process.
@@ -355,53 +386,65 @@ fn load(name: &str) -> Vec<u32> {
         .collect()
 }
 
-/// The router traced with its scores as one op is the router traced with them as two
-/// (`burn_tt::set_sum_products(false)`) and the eager composition on `TtBackend` (no fusion
-/// stream), bit for bit, its weights and ids, at a decode step's token and a few; the pattern
-/// ran, and the trace has fewer parts.
+/// The router traced joined (its scores one op, its top-k and normalised pick one op) is the
+/// router traced as the separate ops (`burn_tt::set_route_joined(false)`) and the eager
+/// composition on `TtBackend` (no fusion stream), bit for bit, its weights and ids, at a decode
+/// step's token and a few: Inkling's sigmoid router, and a softmax router's renormalised picks
+/// (Qwen4's, the second workload: only the tail is joined). The trace has fewer parts.
 #[cfg(not(feature = "silicon"))]
 #[test]
-fn the_traced_router_s_scores_are_one_op_bit_for_bit() {
+fn the_traced_router_is_joined_bit_for_bit() {
     let _ = saved("");
-    for t in [1, 3] {
+    for (router, t) in [
+        (Router::Sigmoid, 1),
+        (Router::Sigmoid, 3),
+        (Router::Softmax, 1),
+        (Router::Softmax, 3),
+    ] {
         tt_tests::burn_device::with_device(device_config(), |d| {
-            burn_tt::set_sum_products(false);
-            let (got, entries) = traced_bits(&d, t);
-            let mut words = vec![entries as u32];
+            burn_tt::set_route_joined(false);
+            let (got, parts) = traced_bits(&d, router, t);
+            let mut words = vec![parts as u32];
             words.extend(got);
             save("off", &words);
         });
         let off = load("off");
-        let (old_entries, off_bits) = (off[0] as usize, off[1..].to_vec());
+        let (old_parts, off_bits) = (off[0] as usize, off[1..].to_vec());
         tt_tests::burn_device::with_device(device_config(), |d| {
-            burn_tt::set_sum_products(true);
+            burn_tt::set_route_joined(true);
             burn_tt::reset_fusion_counters();
             let want: Vec<u32> = {
                 type B = burn_tt::TtBackend;
-                route(param::<B, 2>(150, [t, H], &d), &d)
+                route_as(router, param::<B, 2>(150, [t, width(router)], &d), &d)
                     .into_iter()
                     .flat_map(|y| bits(&y.into_data().to_vec::<f32>().unwrap()))
                     .collect()
             };
-            let (got, entries) = traced_bits(&d, t);
+            let (got, parts) = traced_bits(&d, router, t);
             let fused = burn_tt::fused_count("tt_sum_products");
             println!(
-                "MEASURE router scores: t {t}: {entries} parts traced ({old_entries} as two \
-                 ops); tt_sum_products ran {fused} times; bit for bit TtBackend and two ops"
+                "MEASURE router: {router:?} t {t}: {parts} parts traced joined ({old_parts} as \
+                 the separate ops); tt_sum_products ran {fused} times; bit for bit TtBackend and \
+                 the separate ops"
             );
-            assert_eq!(got, want, "t {t}: traced against TtBackend");
-            assert_eq!(off_bits, want, "t {t}: traced as two ops");
-            assert!(fused >= t, "t {t}: the pattern ran for each token");
-            assert!(entries < old_entries, "t {t}: fewer parts");
+            assert_eq!(got, want, "{router:?} t {t}: traced against TtBackend");
+            assert_eq!(
+                off_bits, want,
+                "{router:?} t {t}: traced as the separate ops"
+            );
+            if router == Router::Sigmoid {
+                assert!(fused >= t, "t {t}: the scores' pattern ran for each token");
+            }
+            assert!(parts < old_parts, "{router:?} t {t}: fewer parts");
         });
     }
 }
 
-/// On two cards (`burn_tt::tp::TpEngine`, ttsim's two-card mesh): the replicated one op is the
-/// replicated composition, bit for bit.
+/// On two cards (`burn_tt::tp::TpEngine`, ttsim's two-card mesh): the replicated joined ops
+/// (the scores; the top-k with the pick) are the replicated compositions, bit for bit.
 #[cfg(not(feature = "silicon"))]
 #[test]
-fn two_cards_run_the_scores_as_the_composition() {
+fn two_cards_run_the_router_as_the_composition() {
     use burn_tt::Engine;
     use tt_kernels::matmul::{Fidelity, SrcRoute};
     use tt_kernels::session::Session;
@@ -459,7 +502,158 @@ fn two_cards_run_the_scores_as_the_composition() {
         let (wb, gb) = (e.download(want).unwrap(), e.download(got).unwrap());
         assert_eq!(bits(&gb), bits(&wb), "two cards, the composition's bits");
         println!("MEASURE router scores: two cards: bit for bit the composition");
+        // The tail: the top-k of the scores and the normalised pick, against the two ops.
+        let scores = e
+            .upload(&tt_tests::tp::fractions(160, 2 * EXPERTS), 2, EXPERTS)
+            .unwrap();
+        let ids = e.top_k_ids(scores, K).unwrap().0;
+        let w = e
+            .pick_normalize(scores, ids, Some(1e-20), Some(2.5))
+            .unwrap()
+            .0;
+        let [jids, jw] = e
+            .top_k_pick_normalize(scores, scores, K, Some(1e-20), Some(2.5))
+            .unwrap()
+            .map(|r| r.0);
+        assert_eq!(
+            e.download_bits(jids).unwrap(),
+            e.download_bits(ids).unwrap(),
+            "two cards, the top-k's ids"
+        );
+        assert_eq!(
+            bits(&e.download(jw).unwrap()),
+            bits(&e.download(w).unwrap()),
+            "two cards, the weights"
+        );
+        println!("MEASURE router tail: two cards: bit for bit the composition");
     }) {
         panic!("{e}");
+    }
+}
+
+mod tail {
+    //! L3: the router's tail, the top-k of `select` and the pick of `source` at those ids
+    //! normalised, as one op on one unit ([`Session::top_k_pick_normalize`]), held bit for bit to
+    //! `top_k_ids` then `pick_normalize` on ttsim: a sigmoid router's (`select` its scores plus a
+    //! bias) and a softmax router's (`select` is `source`), over ties, NaNs, infinities and signed
+    //! zeros; the pick's reordering (C2u's scale first) caught.
+
+    use super::products::{bits, lcg, with_session, Card};
+    use tt_kernels::session::Session;
+
+    /// `[rows, cols]` scores of `pattern`: fractions (0), ties in steps of 1/8 (1), a NaN and
+    /// both infinities among fractions (2), signed zeros and subnormals among fractions (3).
+    fn scores(pattern: usize, rows: usize, cols: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..rows * cols)
+            .map(|i| {
+                let u = lcg(&mut s) as f32 / (1u64 << 31) as f32;
+                match pattern {
+                    1 => (u * 8.0).floor() / 8.0,
+                    2 if i % 37 == 5 => f32::from_bits(0x7fc0_0001),
+                    2 if i % 41 == 7 => f32::INFINITY,
+                    2 if i % 43 == 9 => f32::NEG_INFINITY,
+                    3 if i % 5 == 1 => -0.0,
+                    3 if i % 5 == 2 => f32::from_bits(0x0000_0100),
+                    _ => u,
+                }
+            })
+            .collect()
+    }
+
+    type Pair = (Vec<u32>, Vec<u32>);
+
+    /// The composition's and the one op's `(ids, weights)` bits.
+    #[allow(clippy::too_many_arguments)]
+    fn both(
+        s: &mut Session<Card<'_>>,
+        rows: usize,
+        cols: usize,
+        k: usize,
+        pattern: usize,
+        biased: bool,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> (Pair, Pair) {
+        let src = scores(pattern, rows, cols, 11 + pattern as u64);
+        let source = s.upload(&src, rows, cols).unwrap();
+        let select = if biased {
+            let bias = scores(0, 1, cols, 5);
+            let sel: Vec<f32> = src
+                .iter()
+                .enumerate()
+                .map(|(i, v)| v + bias[i % cols] * 0.25)
+                .collect();
+            Some(s.upload(&sel, rows, cols).unwrap())
+        } else {
+            None
+        };
+        let sel = select.as_ref().unwrap_or(&source);
+        let ids = s.top_k_ids(sel, k).unwrap();
+        let w = s.pick_normalize(&source, &ids, eps, scale).unwrap();
+        let composed = (
+            s.download_bits(&ids).unwrap(),
+            bits(&s.download(&w).unwrap()),
+        );
+        let (jids, jw) = s.top_k_pick_normalize(sel, &source, k, eps, scale).unwrap();
+        let joined = (
+            s.download_bits(&jids).unwrap(),
+            bits(&s.download(&jw).unwrap()),
+        );
+        for t in [ids, w, jids, jw, source].into_iter().chain(select) {
+            s.free(t).unwrap();
+        }
+        (composed, joined)
+    }
+
+    #[test]
+    fn the_tail_is_the_composition_bit_for_bit() {
+        with_session(|s| {
+            for (rows, cols, k, pattern, biased, eps, scale) in [
+                (1, 128, 8, 0, true, Some(1e-20), Some(8.0)),
+                (1, 128, 8, 1, true, Some(1e-20), Some(8.0)),
+                (1, 128, 8, 2, true, Some(1e-20), Some(8.0)),
+                (1, 128, 8, 3, false, None, None),
+                (3, 128, 8, 0, false, None, None),
+                (3, 100, 4, 1, true, Some(1e-6), None),
+                (1, 64, 2, 2, false, None, Some(2.5)),
+            ] {
+                let (composed, joined) = both(s, rows, cols, k, pattern, biased, eps, scale);
+                let case = (rows, cols, k, pattern, biased, eps, scale);
+                assert_eq!(joined.0, composed.0, "{case:?}: the ids");
+                assert_eq!(joined.1, composed.1, "{case:?}: the weights");
+            }
+        });
+    }
+
+    /// The pick's reordering (`tensor::probe_pick_normalize_scale_first`) in the one op is
+    /// caught against the composition without it (a scale not a power of two: a power of two
+    /// commutes with the division).
+    #[test]
+    fn a_reordered_pick_is_caught() {
+        with_session(|s| {
+            let src = scores(0, 1, 128, 3);
+            let source = s.upload(&src, 1, 128).unwrap();
+            let ids = s.top_k_ids(&source, 8).unwrap();
+            let w = s
+                .pick_normalize(&source, &ids, Some(1e-20), Some(2.5))
+                .unwrap();
+            let want = bits(&s.download(&w).unwrap());
+            tt_kernels::tensor::probe_pick_normalize_scale_first(true);
+            let (jids, jw) = s
+                .top_k_pick_normalize(&source, &source, 8, Some(1e-20), Some(2.5))
+                .unwrap();
+            tt_kernels::tensor::probe_pick_normalize_scale_first(false);
+            let got = bits(&s.download(&jw).unwrap());
+            let differ = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+            println!(
+                "MEASURE reordered pick: {differ} of {} weights differ",
+                want.len()
+            );
+            assert!(differ > 0, "the reordering went unseen");
+            for t in [ids, w, jids, jw, source] {
+                s.free(t).unwrap();
+            }
+        });
     }
 }

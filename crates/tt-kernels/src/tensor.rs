@@ -8156,10 +8156,21 @@ pub fn pick_normalize_rows(
     eps: Option<f32>,
     scale: Option<f32>,
 ) -> Result<Work> {
-    use crate::sfpu::kernel::{self as sk, Formats, Operands};
-    use crate::sfpu::ops::{code_for_rows_as, kind_sfpu, Broadcast};
-    use crate::sfpu::reduce::{self, Axis, ReduceOp};
-    use tt_isa::dm::{face_index, fill, op};
+    pick_normalize_check(x, ids)?;
+    let out = DramTensor::alloc_elem(alloc, x.rows, ids.cols, Elem::F32)?;
+    match pick_normalize_jobs(x, ids, &out, eps, scale, None, crate::l1::arena()) {
+        Ok(jobs) => {
+            let desc = crate::graph::OpDesc::new("pick_normalize_rows", [x, ids], [&out]);
+            Ok(Work { out, jobs, desc })
+        }
+        Err(e) => {
+            alloc.free(&out.placement);
+            Err(e)
+        }
+    }
+}
+
+fn pick_normalize_check(x: &DramTensor, ids: &DramTensor) -> Result<()> {
     x.expect("a pick's normalisation", Elem::F32)?;
     ids.expect("a pick's normalisation indices", Elem::I32)?;
     let k = ids.cols;
@@ -8174,6 +8185,27 @@ pub fn pick_normalize_rows(
             32 * PICK_NORMALIZE_TILES
         )));
     }
+    Ok(())
+}
+
+/// [`pick_normalize_rows`]' jobs, writing `out`, their slots planned in `arena`. With `from`
+/// (`[indices, source]`, L1 slots this unit's job filled before them, one tile row): the indices'
+/// tile and `x`'s tiles (from `source`, consecutive slots) are already in L1, and nothing is read.
+fn pick_normalize_jobs(
+    x: &DramTensor,
+    ids: &DramTensor,
+    out: &DramTensor,
+    eps: Option<f32>,
+    scale: Option<f32>,
+    from: Option<[u64; 2]>,
+    arena: tt_isa::l1::Region,
+) -> Result<Vec<Job>> {
+    use crate::sfpu::kernel::{self as sk, Formats, Operands};
+    use crate::sfpu::ops::{code_for_rows_as, kind_sfpu, Broadcast};
+    use crate::sfpu::reduce::{self, Axis, ReduceOp};
+    use tt_isa::dm::{face_index, fill, op};
+    pick_normalize_check(x, ids)?;
+    let k = ids.cols;
     let scale_first = PROBE_PICK_NORMALIZE_SCALE_FIRST.load(std::sync::atomic::Ordering::Relaxed);
     let [rt, tiles] = x.grid();
     let fp32 = Formats::FP32;
@@ -8212,7 +8244,7 @@ pub fn pick_normalize_rows(
         Arc::new(req)
     };
     let plan = req
-        .plan(crate::l1::arena())
+        .plan(arena)
         .map_err(|e| TensorError::Shape(e.to_string()))?;
     let l1 = crate::l1::Placed::new(req, plan, 0);
     let [idx_at, src_at, picks_at, sum_at, den_at, quo_at, out_at] = [
@@ -8284,7 +8316,13 @@ pub fn pick_normalize_rows(
             0,
         ]
     };
-    let out = DramTensor::alloc_elem(alloc, x.rows, k, Elem::F32)?;
+    if from.is_some() && rt != 1 {
+        return Err(TensorError::Shape(format!(
+            "a pick from L1 of [{}, {}]: one tile row",
+            x.rows, x.cols
+        )));
+    }
+    let idx_at = from.map_or(idx_at, |[i, _]| i);
     let ro = out.tensor_ref();
     let mut jobs = Vec::with_capacity(rt);
     for r in 0..rt {
@@ -8309,8 +8347,11 @@ pub fn pick_normalize_rows(
                 ]
             })
         };
-        let mut gather = vec![
-            read(ids.tile(r, 0), idx_at),
+        let mut gather = Vec::new();
+        if from.is_none() {
+            gather.push(read(ids.tile(r, 0), idx_at));
+        }
+        gather.extend([
             // Every datum but the picks' `[rows, k]`, which the column copies write.
             [
                 op::FILL,
@@ -8322,12 +8363,18 @@ pub fn pick_normalize_rows(
                 0,
                 0,
             ],
-        ];
+        ]);
         for (j, &c) in column_idx.iter().enumerate() {
             gather.extend(column(idx_at, j, c, 0));
         }
         for t in 0..tiles {
-            gather.push(read(x.tile(r, t), src_at));
+            let src_at = match from {
+                Some([_, source]) => source + t as u64 * TILE_SLOT,
+                None => {
+                    gather.push(read(x.tile(r, t), src_at));
+                    src_at
+                }
+            };
             for (&c, &o) in column_idx.iter().zip(&column_out) {
                 gather.push([
                     op::INDEX_PICK,
@@ -8407,8 +8454,7 @@ pub fn pick_normalize_rows(
         share_semaphore_init(&mut job);
         jobs.push(job);
     }
-    let desc = crate::graph::OpDesc::new("pick_normalize_rows", [x, ids], [&out]);
-    Ok(Work { out, jobs, desc })
+    Ok(jobs)
 }
 
 /// The L1 slot names of [`pick_normalize_rows`]' index columns and picked columns.
@@ -8965,6 +9011,23 @@ pub const TOP_K_FAN_IN: usize = 64;
 #[allow(clippy::too_many_arguments)]
 fn top_k_job(
     input: &DramTensor,
+    group: [usize; 3],
+    tiles: std::ops::Range<usize>,
+    parts: [Vec<tt_isa::isa::Instruction>; 2],
+    finish: &crate::code::Code,
+    out: &DramTensor,
+    at: usize,
+    both: bool,
+) -> Result<Job> {
+    let arena = crate::l1::arena();
+    top_k_job_in(input, group, tiles, parts, finish, out, at, both, arena).map(|(job, _)| job)
+}
+
+/// [`top_k_job`] with its slots planned in `arena`, and where they were placed: its input tiles
+/// from `in_at`, its output tile at `out_at` ([`top_k_pick_normalize`] picks from them).
+#[allow(clippy::too_many_arguments)]
+fn top_k_job_in(
+    input: &DramTensor,
     [tr, g, rows]: [usize; 3],
     tiles: std::ops::Range<usize>,
     [prologue, body]: [Vec<tt_isa::isa::Instruction>; 2],
@@ -8972,11 +9035,12 @@ fn top_k_job(
     out: &DramTensor,
     at: usize,
     both: bool,
-) -> Result<Job> {
+    arena: tt_isa::l1::Region,
+) -> Result<(Job, crate::sfpu::reduce::Layout)> {
     use crate::sfpu::{reduce, topk};
     use tt_isa::dm::{op, TILE_DATA};
-    let layout =
-        reduce::plan_layout(1, tiles.len()).map_err(|e| TensorError::Shape(e.to_string()))?;
+    let layout = reduce::plan_layout_in(1, tiles.len(), arena)
+        .map_err(|e| TensorError::Shape(e.to_string()))?;
     let (roles, loops) = topk::roles(&layout, tiles.len(), &prologue, &body, finish);
     let ict = input.grid()[1];
     let ri = input.tensor_ref().encode();
@@ -9030,7 +9094,7 @@ fn top_k_job(
             })
             .collect()
     };
-    Ok(vec![
+    let job = vec![
         Step::List {
             what: "top-k gather",
             entries: gather,
@@ -9046,7 +9110,8 @@ fn top_k_job(
             what: "top-k write",
             entries: write,
         },
-    ])
+    ];
+    Ok((job, layout))
 }
 
 /// Each tile row's rows and their row groups: `(tile row, group, rows in the tile row)`.
@@ -9112,6 +9177,146 @@ pub fn top_k_ids(alloc: &mut DramAlloc, a: &DramTensor, k: usize) -> Result<Work
         }
         Err(e) => {
             alloc.free(&out.placement);
+            Err(e)
+        }
+    }
+}
+
+/// Whether [`top_k_pick_normalize`] takes a router's `[rows, cols]` scores and `k`: one top-k job
+/// (at most four rows) over a row [`top_k_ids`] takes in one op, and a pick
+/// [`pick_normalize_fits`] takes.
+pub fn top_k_pick_normalize_fits(rows: usize, cols: usize, k: usize) -> bool {
+    (1..=4).contains(&rows)
+        && cols.div_ceil(32) <= TOP_K_RUN_MAX
+        && k <= crate::sfpu::topk::MAX_K
+        && k <= cols
+        && pick_normalize_fits(rows, cols, k)
+}
+
+/// A router's choice and its weights as one op on one unit, `(ids, weights)`: the indices of each
+/// row's `k` largest elements of `select` ([`top_k_ids`]), then `source`'s elements at them
+/// normalised ([`pick_normalize_rows`]: `p / (sum p + eps) * scale`) -- bit for bit those two
+/// ops, the pick reading the top-k's indices from the tile its packer wrote and `source`'s tiles
+/// from the slots its gather filled, where the two ops round-trip both through GDDR
+/// (`docs/plans/inkling-codesign-loop/slice-1-router.md` L3). `select` is `source` (one read) for
+/// a softmax router (`tt_models::moe::softmax_routing`), `source` plus the selection bias for a
+/// sigmoid router's (`sigmoid_routing`, Inkling's). The indices are written as [`top_k_ids`]
+/// writes them, for the routed products. Refused unless [`top_k_pick_normalize_fits`].
+pub fn top_k_pick_normalize(
+    alloc: &mut DramAlloc,
+    select: &DramTensor,
+    source: &DramTensor,
+    k: usize,
+    eps: Option<f32>,
+    scale: Option<f32>,
+) -> Result<(Work, DramTensor)> {
+    use crate::sfpu::topk;
+    top_k_check(select, k)?;
+    source.expect("a pick's normalisation", Elem::F32)?;
+    if [source.rows, source.cols] != [select.rows, select.cols]
+        || !top_k_pick_normalize_fits(select.rows, select.cols, k)
+    {
+        return Err(TensorError::Shape(format!(
+            "a top-{k} and its pick of [{}, {}] from [{}, {}]: one to four rows of the same shape, \
+             at most {} columns",
+            select.rows,
+            select.cols,
+            source.rows,
+            source.cols,
+            32 * TOP_K_RUN_MAX.min(PICK_NORMALIZE_TILES)
+        )));
+    }
+    let ct = select.grid()[1];
+    let ids = DramTensor::alloc_elem(alloc, select.rows, k, Elem::I32)?;
+    let out = match DramTensor::alloc_elem(alloc, select.rows, k, Elem::F32) {
+        Ok(o) => o,
+        Err(e) => {
+            alloc.free(&ids.placement);
+            return Err(e);
+        }
+    };
+    let job = (|| {
+        let arena = crate::l1::arena();
+        let parts = [
+            topk::prologue(0, k),
+            topk::accumulate(0, select.cols - 1, k),
+        ];
+        let (mut job, layout) = top_k_job_in(
+            select,
+            [0, 0, select.rows],
+            0..ct,
+            parts,
+            &topk::finish(0, k),
+            &ids,
+            0,
+            false,
+            arena,
+        )?;
+        let after = |a: u64| a.next_multiple_of(tt_isa::dram::ALIGN);
+        let mut end = after((layout.in_at + ct as u64 * TILE_SLOT).max(layout.out_at + TILE_SLOT));
+        let source_at = if source.placement == select.placement {
+            layout.in_at
+        } else {
+            // `source`'s tiles beside `select`'s, read in the top-k's gather.
+            let at = end;
+            end = after(at + ct as u64 * TILE_SLOT);
+            let Some(Step::List { entries, .. }) = job.first_mut() else {
+                unreachable!("a top-k job begins with its gather");
+            };
+            let rs = source.tensor_ref().encode();
+            entries.extend([
+                [
+                    record::READ_RUN,
+                    0,
+                    ct as u32,
+                    at as u32,
+                    0,
+                    ct as u32,
+                    0,
+                    0,
+                ],
+                rs[0],
+                rs[1],
+            ]);
+            at
+        };
+        if end >= arena.end {
+            return Err(TensorError::Shape("a top-k's pick past the arena".into()));
+        }
+        let rest = tt_isa::l1::Region {
+            name: arena.name,
+            base: end,
+            end: arena.end,
+        };
+        let mut pick = pick_normalize_jobs(
+            source,
+            &ids,
+            &out,
+            eps,
+            scale,
+            Some([layout.out_at, source_at]),
+            rest,
+        )?;
+        job.append(&mut pick[0]);
+        share_semaphore_init(&mut job);
+        Ok(job)
+    })();
+    match job {
+        Ok(job) => {
+            let desc =
+                crate::graph::OpDesc::new("top-k pick normalize", [select, source], [&ids, &out]);
+            Ok((
+                Work {
+                    out,
+                    jobs: vec![job],
+                    desc,
+                },
+                ids,
+            ))
+        }
+        Err(e) => {
+            alloc.free(&out.placement);
+            alloc.free(&ids.placement);
             Err(e)
         }
     }
