@@ -343,6 +343,52 @@ one card):
   The combined tree measured for the first time: **75.29 ms one card, 80.48 two** before E1 (against 79.69 / 90.58
   at the loop's start), 73.96 / 79.06 with it, E2' still to add.
 
+### 1.7 Stall dossier (2026-12-10, `20d5481`, after the stop rule)
+
+The optimization skill's probe bundle, run on the stopped loop's tree before the slice is specified. Performance
+contract throughout (BFP4 experts on one card, BFP8 on two over `tp:0,1`), `TT_BLOCK_CHOICES=blocks.tsv`, host-timed
+medians; the ablations are timing only.
+
+| Arm | One card (BFP4) | Two cards (BFP8) |
+|---|--:|--:|
+| Step | **64.087** (`1796920567`) | **69.276** (`1796919699`) |
+| Weights free (`TT_PROBE_STREAM=skip`) | 53.710 (`1796920784`): **-10.38 (-16.2%)** | 55.690 (`1796920039`): **-13.59 (-19.6%)** |
+| Small element-wise ops free (`TT_PROBE_FREE_OPS=float_add,float_mul,float_cast,float_mul_scalar,float_add_scalar,float_div,float_tanh,sigmoid,tt_l2_clip`; `tt_chain`, `rms_norm` and `norm_tail` named but not freeable in decode) | 55.124 (`1796920943`): **-8.96 (-14.0%)** | 61.009 (`1796920294`): **-8.27 (-11.9%)**, 17,415 ops left out |
+| Floor (bucket A, `roofline.py`, 470 GB/s) | 8.83 | 9.67 busiest card (12.21 as read) |
+| Gap ratio | 7.3x | 7.2x (5.7x as read) |
+| The reads' cost above their bytes | 1.55 ms | 3.92 (1.38 as read) |
+| **Not the weight stream** | **53.7 ms (83.8%)** | **55.7 ms (80.4%)** |
+
+What the non-stream time is not (profiles `1796922099` one card, `1796921144` two, `TT_PROFILE_DETAIL=pipeline`,
+`TT_GEN_SAMPLES=12`; stamping inflates the replay, so shares, not times):
+
+- **Host syncs:** none inside the step; its edges are 0.17 / 0.34 ms of input write and 0.05 / 0.06 ms of output read.
+- **Collectives:** 48 exchanges a step, 168-172 us a card (the meter; NoC-in 51, wire 8.5, remote 109 us).
+- **Units starved within an op:** `cargo xtask pipeline-report` puts every class's slowest unit against its ideal at
+  1.17 / 1.18 ms a step (slowest / mean 1.1-1.3 per op).
+- **The MoE alone:** routed, router and exchange are 8.1 / 13.1 ms of 55.4 / 61.5 ms of spans.
+
+What it is: **the op count.** 3,049 / 3,145 ops a step (2,428 / 2,586 stamped), median span 15.3 / 15.2 us, 1,499 /
+1,621 entries under 20 us (33.5% / 32.3% of spans); barrier 19.0% / 17.2% and control 10.7% / 10.6% of spans (29.7% /
+27.8%); 16.2 / 15.3 ms of the profiled replay in no stamped span. The barrier probe (`TT_PROBE_BARRIERS`, run with the
+baselines) finds, in each decode trace's 4,750 lowered ops (one card), 1,492-1,738 full barriers, 1,190-1,556 sparse
+and 1,701-1,821 with no dependence behind them. Over 53.7 / 55.7 ms that is ~17.7 us an op, everywhere in the layer: norms
+8.0 / 8.3 ms, lone products 6.7 / 6.9, products with small ops 6.4 / 6.7, chains 4.9 / 5.0, cats and convolution
+4.3 / 4.1, L2 clips 3.7 / 3.8, tanh gates 3.1 / 3.2.
+
+Not run: the space report (`TT_SPACE_REPORT`): `inkling_traced_generation` does not turn on
+`probe_space_report` (only `traced_generation_stream_ceiling` and `step224` do); a one-line change, not made, since
+the bundle was to run before new code. Firmware budget (`cargo xtask fw-size`, no change made): the `profile` set has
+252-536 bytes left in each Tensix role and 464 in `dm_b` (the safe set 1.9 KiB and 6.9 KiB), so an L3 slice that
+grows firmware is bounded by the profile build.
+
+Escalation triggers: bucket C at or over 25% (barrier and control 27.8-29.7%); small ops paying a full entry
+(a third of spans in entries under 20 us); gap ratio over 1.8x. **The first contract to specify is dispatch
+density (fewer ops and barriers a layer: `OpDesc::join`), not the stream or MoE batching**: the weights free buy
+10-14 ms, unit balance 1.2, collectives and host 0.6, and the rest is ~3,100 ops a step at ~18 us. The section 4
+slice (the MoE visit as one joined op) is that contract's first proof, on its largest single class; its upper bound
+is the visit's entries at the entry floor, not the 8-13 ms the class spans.
+
 ## 2. Regime
 
 | Test (skill, Phase 2) | One card | Two cards | Verdict |
