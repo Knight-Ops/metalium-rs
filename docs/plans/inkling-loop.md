@@ -343,7 +343,10 @@ one card):
   The combined tree measured for the first time: **75.29 ms one card, 80.48 two** before E1 (against 79.69 / 90.58
   at the loop's start), 73.96 / 79.06 with it, E2' still to add.
 
-### 1.7 Stall dossier (2026-12-10, `20d5481`, after the stop rule)
+### 1.7 Stall dossier (2026-12-10, code at `20d5481`, after the stop rule)
+
+The next loop tracks this dossier and its successors in [inkling-codesign-loop.md](inkling-codesign-loop.md)
+(`dossiers.tsv`). The runs' JSONL name `4ed2ab9`, which is `20d5481` plus skill files only.
 
 The optimization skill's probe bundle, run on the stopped loop's tree before the slice is specified. Performance
 contract throughout (BFP4 experts on one card, BFP8 on two over `tp:0,1`), `TT_BLOCK_CHOICES=blocks.tsv`, host-timed
@@ -372,13 +375,14 @@ What it is: **the op count.** 3,049 / 3,145 ops a step (2,428 / 2,586 stamped), 
 1,621 entries under 20 us (33.5% / 32.3% of spans); barrier 19.0% / 17.2% and control 10.7% / 10.6% of spans (29.7% /
 27.8%); 16.2 / 15.3 ms of the profiled replay in no stamped span. The barrier probe (`TT_PROBE_BARRIERS`, run with the
 baselines) finds, in each decode trace's 4,750 lowered ops (one card), 1,492-1,738 full barriers, 1,190-1,556 sparse
-and 1,701-1,821 with no dependence behind them. Over 53.7 / 55.7 ms that is ~17.7 us an op, everywhere in the layer: norms
+and 1,701-1,821 with no dependence behind them, which capture already prunes (`TT_BARRIER_PRUNE`, on by default
+since decode-small-ops A1): the lowered ops between kept barriers merge, so 4,750 lowered ops are the ~3,050 the
+profile counts. Over 53.7 / 55.7 ms that is ~17.7 us an op, everywhere in the layer: norms
 8.0 / 8.3 ms, lone products 6.7 / 6.9, products with small ops 6.4 / 6.7, chains 4.9 / 5.0, cats and convolution
 4.3 / 4.1, L2 clips 3.7 / 3.8, tanh gates 3.1 / 3.2.
 
-Not run: the space report (`TT_SPACE_REPORT`): `inkling_traced_generation` does not turn on
-`probe_space_report` (only `traced_generation_stream_ceiling` and `step224` do); a one-line change, not made, since
-the bundle was to run before new code. Firmware budget (`cargo xtask fw-size`, no change made): the `profile` set has
+Not run: the space report (`TT_SPACE_REPORT`). `inkling_traced_generation` did not turn on `probe_space_report`;
+it does now with `TT_SPACE_REPORT=1` (wired after this dossier, for the next one). Firmware budget (`cargo xtask fw-size`, no change made): the `profile` set has
 252-536 bytes left in each Tensix role and 464 in `dm_b` (the safe set 1.9 KiB and 6.9 KiB), so an L3 slice that
 grows firmware is bounded by the profile build.
 

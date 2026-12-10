@@ -1,0 +1,9 @@
+T	ThinQuestion { m: 24, tiles: [1, 1, 32], transposed: [false, false], route: Tf32FromFp32, fidelity: HiFi4, units: 120 }	none
+T	ThinQuestion { m: 3, tiles: [1, 1, 72], transposed: [false, false], route: Tf32FromFp32, fidelity: HiFi4, units: 120 }	none
+T	ThinQuestion { m: 4, tiles: [1, 1, 72], transposed: [false, false], route: Tf32FromFp32, fidelity: HiFi4, units: 120 }	none
+T	ThinQuestion { m: 8, tiles: [1, 72, 96], transposed: [false, false], route: Edges { a: TileFormat { l1: Fp32 }, b: TileFormat { l1: Bfp8 } }, fidelity: HiFi4, units: 96 }	block:1,32,2
+T	ThinQuestion { m: 8, tiles: [1, 72, 32], transposed: [false, false], route: Edges { a: TileFormat { l1: Fp32 }, b: TileFormat { l1: Bfp8 } }, fidelity: HiFi4, units: 96 }	block:1,64,2
+T	ThinQuestion { m: 8, tiles: [1, 72, 12], transposed: [false, false], route: Edges { a: TileFormat { l1: Fp32 }, b: TileFormat { l1: Bfp8 } }, fidelity: HiFi4, units: 96 }	none
+T	ThinQuestion { m: 8, tiles: [1, 96, 72], transposed: [false, false], route: Edges { a: TileFormat { l1: Fp32 }, b: TileFormat { l1: Bfp8 } }, fidelity: HiFi4, units: 96 }	block:1,64,2
+T	ThinQuestion { m: 8, tiles: [1, 144, 2], transposed: [false, false], route: Edges { a: TileFormat { l1: Fp32 }, b: TileFormat { l1: Bfp8 } }, fidelity: HiFi4, units: 96 }	none
+T	ThinQuestion { m: 8, tiles: [1, 2, 72], transposed: [false, false], route: Edges { a: TileFormat { l1: Fp32 }, b: TileFormat { l1: Bfp8 } }, fidelity: HiFi4, units: 120 }	none

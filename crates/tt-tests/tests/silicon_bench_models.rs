@@ -2606,6 +2606,9 @@ fn qwen35_traced_generation_in<B: tt_models::generate::TracedBackend>(suffix: &s
 /// [`traced_generation_stream_ceiling`]); over two cards one more, untimed run meters each
 /// exchange ([`report_tp_meter`]). The startup report (with `TT_PROBE_TRACE_DIGEST=1`, each
 /// trace's digest, and each mesh trace's exchange list against what it fits) goes to stderr.
+/// `TT_SPACE_REPORT=1` prints each capture's space report too (`SPACE` lines,
+/// [`tt_kernels::session::probe_space_report`]), as `step224` does: the stall dossier's L1 and
+/// program-cache audit.
 #[test]
 #[ignore = "a benchmark: cargo xtask bench --filter silicon_bench_models"]
 fn inkling_traced_generation() {
@@ -2638,6 +2641,9 @@ fn inkling_traced_generation() {
         .unwrap();
         let model = model.place_experts_if_halves().unwrap();
         burn_tt::set_capture_reuse(d, true).unwrap();
+        if std::env::var("TT_SPACE_REPORT").as_deref() == Ok("1") {
+            tt_kernels::session::probe_space_report(true);
+        }
         // `TT_CHAIN_FUSION=0`: element-wise graphs not fused (G2.1's A/B in one build).
         let chains = match std::env::var("TT_CHAIN_FUSION").as_deref() {
             Ok("0") => ", chain fusion off",

@@ -135,3 +135,7 @@ Run this bundle whenever Regime 1 candidates drop below the kill line while `Roo
 4. **Synthetic ablation 2 (Small ops free):** Re-run with `TT_PROBE_FREE_OPS=<labels>` targeting norms, gates, routers, casts, and residual adds to bound fusion headroom.
 5. **Barrier & L1 pressure audit:** Capture `TT_PROBE_BARRIERS=<dir>` and `TT_SPACE_REPORT=1` to confirm whether L1 caps are forcing spills or small blocks.
 6. **Firmware budget check (mandatory for any L3 co-design slice):** Run `cargo xtask fw-size` before and after any change touching `tt-firmware` or fused `.ttinsn` generation.
+
+### Runner and ledger: `scripts/perfloop.py`
+
+`python3 -I .agents/skills/optimization/scripts/perfloop.py --loop <loop dir> <command>` runs this bundle (`dossier`), ABBAs (`abba`, B A A B with the kill-line verdict), single runs, profile reductions, gate sets and `fw-size` for one workload described by `<loop dir>/loop.toml`, and appends every run to `<loop dir>/runs.tsv` and every dossier to `<loop dir>/dossiers.tsv`. It holds the shared card lock and resets the cards around failures. Example workload: `docs/plans/inkling-codesign-loop/` (plan: `docs/plans/inkling-codesign-loop.md`). A new workload is a new directory with its own `loop.toml`; the script stays generic.

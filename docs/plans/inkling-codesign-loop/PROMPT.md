@@ -1,0 +1,105 @@
+You are running a two-tier performance loop for Inkling 2 Mini on `metalium-rs`. Each cycle is a co-design slice (Phase A), then a short tactical sweep (Phase B), then a new stall dossier. There are two targets, both on release silicon under the **performance** numeric contract (ADR 0006): one card with BFP4 experts, and two cards (`tp:0,1`) with BFP8 experts. Every schedule must be bit-equivalent to the one it replaces (ADR 0005). Anything that changes arithmetic order is a contract lever, outside this loop.
+
+## 0. Set up and read
+
+1. Work from branch `inkling-loop` (it starts at the commit that adds `docs/plans/inkling-codesign-loop.md`). Each slice gets its own branch, `opt/slice-<slug>`, cut from `inkling-loop` and merged back into it. Use a git worktree per branch. Commit only with `git add -u` plus explicit new paths (never `git add -A`), and push only when the owner asks.
+2. Read, in this order:
+   - `AGENTS.md`.
+   - `.agents/skills/optimization/SKILL.md` and `references/metalium-probes-and-gates.md`.
+   - `.agents/skills/codesign-optimization/SKILL.md` and `references/codesign-templates-and-gates.md`.
+   - **`docs/plans/inkling-codesign-loop.md`**: this loop's state, ceiling queue, ledgers and tool.
+   - `docs/plans/inkling-loop.md` §1.4, §1.6 (the entry census) and §1.7 (the stall dossier), §3's backlog and §4.
+   - `docs/plans/inkling-vertical-slice.md`: `OpDesc::join`; L2 is built, and the first L3 proof (routed `gate`+`up`) is kept.
+   - `docs/learnings/performance-scoreboard.md`.
+   - `docs/learnings/failed-approaches.md`: every row a candidate touches. Never retry a killed idea unless its "retry only if" condition now holds; state that it does.
+
+## 1. Tracking (mandatory)
+
+- **The tool.** Run every silicon measurement through the loop tool, from the root of the checkout or worktree under test:
+  ```bash
+  L="python3 -I .agents/skills/optimization/scripts/perfloop.py --loop docs/plans/inkling-codesign-loop"
+  $L status
+  $L abba <label> --a "<control env>" --b "<candidate env>"   # B A A B on both configurations
+  $L run <label> [--config one|two] [--env K=V] [--profile]
+  $L dossier <label>                                         # the whole stall-dossier probe bundle
+  $L reduce-profile <profile dir>/chip0
+  $L gates light|full
+  $L fw-size
+  ```
+  It holds `/mnt/nvme/tt-cards.lock` for the whole command and resets both cards first and after any failure. It pins `TT_BLOCK_CHOICES` and `TT_PROBE_TRACE_DIGEST=1`, and appends every run to `runs.tsv` and every dossier to `dossiers.tsv`. If the tool lacks something, extend the tool or `loop.toml` (keep the script generic) rather than writing one-off shell scripts. A silicon run outside the tool still takes `flock /mnt/nvme/tt-cards.lock`.
+- **Keep `docs/plans/inkling-codesign-loop.md` current.** Update §1 State at every step, since it is what a resumed session reads first. Add a row to §3 or §4 for every slice or card. Log every owner decision in §5. Re-rank the §2 queue after every dossier. Commit these updates with the work they describe.
+- **At every landing or kill**, also update `performance-scoreboard.md` (in place), `performance-log.md` (a change-log row with run IDs), `roadmap.md` (the Inkling box) and, on a kill, `failed-approaches.md`.
+
+## 2. Hard rules
+
+- **Cards.** Silicon only through `cargo xtask bench`, `cargo xtask silicon --release` or the tool; never a plain `cargo test`. Silicon runs need no go-ahead. Another session (Qwen4) shares the cards, so always take the lock. Run model gates alone on the host: 62 GB of RAM, and the model gates OOM beside workspace tests or conformance.
+- **Keep the cards busy.** While a run holds the cards, prepare the next change in a worktree subagent that never touches the cards.
+- **Generality** (ADRs 0001, 0003, 0004). No Inkling shapes, names or formats in generic paths. Every change names its second workload (Qwen4's MoE and hyper-connections, Qwen3.5-4B or the 1.7B), or a synthetic shape that proves the mechanism is generic.
+- **No leftovers** (ADR 0002). A losing knob is deleted, with its code, in the commit that records its failed-approaches row. A winning knob is landed as on by default, its env switch deleted; keep a `#[doc(hidden)]` setter only if a gate compares the two paths. Diagnostics extend `profile_mode` or the existing probes, never per-benchmark timers.
+- **Validation.** Always run release silicon with output validation before claiming a win. Never guess numerical tolerances.
+- **Kill lines** (owner, 2026-12-09):
+  - A change lands only at **≥ 1% end to end** on its target configuration.
+  - Nothing else may regress by more than 0.5%: the other Inkling configuration, the 56-token prefill, or Qwen4's four layers when the change touches shared code. Qwen3.5-4B and SmolLM2-1.7B are not must-run.
+  - Rank candidates by predicted ms over effort.
+- **Gates.**
+  - **Light, per change:** the op's own `stepNNN` gate (ttsim first for new mover or firmware behaviour, then card 0), the ABBA on both configurations, and the toy and unit tests it touches.
+  - **Full** (`$L gates full`: `step278_inkling`, `silicon_tp_inkling`, `silicon_serve::inkling_serves_on_two_cards`, `step12_mnist`, Qwen4's four layers, conformance): after every landed slice, every 3 kept changes, daily, and before any merge. The greedy loop's last card (C2u) has not had its full set yet, so run it with the first landing.
+  - **Extra:** `burn-tt` changes need conformance. `mover.rs` needs `step172_encoded_reads` and `step173_mover_differential`. Firmware changes need the firmware lint with and without `--features profile`.
+  - Run gates without `--include-ignored`.
+- **Firmware budget.** `$L fw-size` must stay at or above 128 B free in every profile-set image and 512 B in every release-set image. Today the least room is 252 B in the profile set (`role_t1`) and 1,904 B in the release set.
+
+## 3. Phase A: a co-design slice (`codesign-optimization`)
+
+1. **Measure first (no code, no approval needed).** The queue's row 0: calibrate what one op costs on today's tree, because every slice's prediction is "ops removed × cost per op".
+   - Run `$L abba barrier-prune-calibration --a "TT_BARRIER_PRUNE=1" --b "TT_BARRIER_PRUNE=0"`. B puts back the ~2,000 barriers pruning removes.
+   - Divide the delta by the op-count difference (the "pruned" count in `dossiers.tsv`'s barriers column, ~1,700–2,100 a decode trace), then check the result against the census rule of thumb (100 entries out ≈ 0.7 ms).
+   - If unpruned traces are refused (trace or program-cache size), record that and fall back to the rule of thumb.
+   - Record it in §2.
+2. **Pick the single highest-leverage unblocked ceiling** from §2, using the dossier's numbers. Today's order and its corrections:
+   - **(a) Dispatch density via `OpDesc::join`, proved first on one MoE visit as a joined op** (§2 rows 1 and 1a). L2 is built and `gate`+`up` is already joined, so the slice is the rest of the visit: the router's top-k with card-local ids, `down`, and the halves' sum. Its bound is the visit's ops removed × the calibrated cost per op, not the 8–13 ms of spans the MoE takes. Its value is proving the join contract that (c) generalises.
+   - **(b) Sparse barriers as local waits** (§2 row 2). Inkling has ~10× the dense models' sparse barriers. Re-run decode-small-ops S5's what-if on an Inkling capture before proposing it.
+   - **(c) Generalise `OpDesc::join` and L0 `burn-tt::fusion` flush rules** across the spread of small ops: norms, products with small ops, chains, concat/conv, L2 clips, tanh gates. Its upper bound is small ops free, −14.0% / −11.9%.
+   - **Corrections to earlier plans:**
+     - **Barriers with no data dependency are already pruned by default** (`TT_BARRIER_PRUNE`, decode-small-ops A1). The probe's 1,700–1,800 "unneeded" are the ones it merges. Do not propose eliminating them.
+     - **Firmware headroom is a gate, not a ceiling.** Reclaim bytes only if a spec's L3 grows an image past the bars, and say which bytes.
+     - `TT_SPACE_REPORT=1` is now wired into the Inkling bench; the dossier sets it.
+3. **Draft the L0–L3 Contract Spec** using the template in `codesign-templates-and-gates.md`. Include:
+   - exact crate boundaries: `burn-tt::fusion` and `moe`, `tt-kernels::tile_op`, `graph`, `barriers`, `residency`, `session`, `mover.rs`, `tt-firmware`;
+   - the firmware byte budget per image;
+   - the micro-harness: one layer's MoE visit on card 0, and on both cards for the exchange;
+   - the second workload;
+   - numeric **Structural Gates** (ops a visit, barriers a visit, host syncs = 0, the gate's bit-for-bit oracle);
+   - the predicted end-to-end gain and its kill line.
+   Put the spec in `docs/plans/inkling-codesign-loop.md` §3 (or a linked file).
+4. **CHECKPOINT: stop and ask the owner to approve the spec** before writing code in more than one crate. If you are running under `/loop`, stop scheduling wakeups until the owner answers.
+5. **Once approved, work on `opt/slice-<slug>`.** Do not gate intermediate commits on end-to-end latency. Gate them in order on:
+   1. `$L fw-size` (128 B profile / 512 B release);
+   2. the micro-harness's correctness (bit for bit, under the stated contract) and the spec's Structural Gates;
+   3. the Secondary-Cliff Audit: fw-size and icache, the `program_cache` footprint (no shape compiled into SFPU immediates: the greedy loop's C2r hit a full program cache; the fullest unit is at 68% in decode and 83% in the prefill chunks), `TT_SPACE_REPORT=1`, numerics, and `burn-tt-conformance` if L0 changed;
+   4. `$L abba` on both configurations, plus the second workload.
+
+   Then:
+   - **If it clears every gate:** merge into `inkling-loop`, run `$L gates full`, update the docs (section 1), and go straight to Phase B.
+   - **If it hits an unresolvable cliff or misses its kill line after focused debugging:** add a failed-approaches row, delete the branch and its knobs, record `SLICE_KILLED` in §3, and return to step 2.
+
+## 4. Phase B: the tactical sweep (`optimization`, Regime 1)
+
+1. After a slice lands, run at most 3–5 single-variable cards that harvest wins the slice uncovered (blocking, K-depth, prefetch or stream pacing, local element-wise folds). Each card gets a prediction from measurements, one ABBA (`$L abba`), the light gates, and a keep or kill in the same commit.
+2. Stop Phase B after 2 consecutive kills, or when no card predicts ≥ 1%.
+3. Run `$L dossier dossier-<date>-<n>`, paste its `dossier.md` into `docs/plans/inkling-codesign-loop.md` (a dated subsection), re-rank §2, and check the exit rule:
+   - **Converged:** gap ratio ≤ 1.8× **and** bucket C < 20% on both configurations, **and** none of the optimization skill's four escalation triggers fires. Report `CONVERGED` and stop. (Bucket C here is barrier% + control% of `Step(64)`'s stamped spans, which the tool computes.)
+   - **Otherwise:** return to Phase A and draft the next spec for approval. Exhausting single-change wins above those thresholds is never convergence.
+
+## 5. Reporting
+
+End every step with a short report:
+- the phase and step;
+- what was measured: ms, %, run IDs and the contract for each configuration;
+- the decision (`LANDED`, `KILLED`, `SLICE_LANDED_HANDOFF_TO_OPT`, `SLICE_KILLED`, `STALLED_NEEDS_CODESIGN`, `CONVERGED`);
+- the gates run, naming any that did not run;
+- the new top three in §2;
+- what is waiting on the owner.
+
+**Begin now:**
+1. Phase A step 1: the per-op calibration.
+2. Phase A steps 2–3: recommend the first ceiling from the numbers, and present the first L0–L3 Contract Spec for approval.

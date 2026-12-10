@@ -1,0 +1,2 @@
+date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
+2026-12-10 19:00	1796929004	3baf8895ae37+dirty	one	bench	tool-check		perfloop.py check: lock, reset, parse, ledger, SPACE wiring	TT_SPACE_REPORT=1	64.110	64.069	64.157	93	PASS	target/perfloop/tool-check/one-bench.log
