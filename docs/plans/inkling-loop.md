@@ -679,6 +679,12 @@ P5's batch timeline (`1796701824`, `pipeline.tsv`). No card was touched for this
   silicon_serve::inkling_serves_on_two_cards, step12_mnist 8/8, silicon_tp_qwen4's four layers bit for bit,
   conformance 2,975 / 50 expected / 0 unexpected. Combined, performance contract: **65.11 ms one card** (BFP4,
   `1796875628`), **70.04 ms two** (BFP8, `1796875798`), from 79.69 / 90.58 (-18.3% / -22.7%).
+  Profiles after them (performance contract, `TT_GEN_SAMPLES=12`; the profile image compiles split barriers out):
+  P1 `1796876120`, one card: 3,045 entries, 73.22 ms of spans, barrier 14.27 + control 7.47 = **29.7%**; lone
+  products 420 / 11.81 ms, norms 545 / 9.35, routed 96 / 8.26, router 48 / 3.17. P2 `1796876578`, two cards: 3,141
+  entries, 78.35 ms, barrier 14.21 + control 7.72 = **28.0%**; routed 168 / 13.12, lone products 420 / 11.84, norms
+  545 / 9.36, router 48 / 3.89. The residual mixes no longer form their own class (C2r's one op). Next: C2u (the
+  router, -0.7 to -1.0 ms); nothing else predicts 1%.
 
 ### C3. A chunk's rows through the MoE together (prefill)
 
