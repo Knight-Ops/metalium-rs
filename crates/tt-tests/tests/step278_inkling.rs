@@ -35,13 +35,24 @@ use tt_models::inkling::{Inkling, TOY};
 use tt_models::llama::Precision;
 use tt_tests::burn_device::Config;
 
+/// The seed of the toy's random weights: one model every run. Unseeded, each run drew another, and a
+/// draw whose closest top-1 margin fell under the card's rounding difference from Flex failed the
+/// teacher-forced comparison by chance (`1796936370`: margin 0.0002, difference 1.6e-2).
+const SEED: u64 = 7;
+
+/// `config`'s model with [`SEED`]'s weights, on burn-flex.
+fn seeded(config: &tt_models::inkling::InklingConfig) -> Inkling<Flex> {
+    <Flex as burn::tensor::backend::Backend>::seed(&FlexDevice, SEED);
+    Inkling::<Flex>::new(config, &FlexDevice)
+}
+
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),
     ignore = "model workload, silicon tier: cargo xtask silicon --release --device 1 --filter step278_inkling"
 )]
 fn the_toy_model_runs_eagerly_on_the_card_as_on_flex() {
-    let host = Inkling::<Flex>::new(&TOY, &FlexDevice);
+    let host = seeded(&TOY);
     let prompt = ladder_support::prompt(14, TOY.unpadded_vocab);
     ladder_support::flex_then_device(
         Config::default(),
@@ -66,7 +77,7 @@ fn the_toy_model_runs_eagerly_on_the_card_as_on_flex() {
 fn the_toy_model_traces_as_it_runs_eagerly() {
     use tt_models::generate::{generate_fixed, EagerDecoder, Shapes};
     const STEPS: usize = 6;
-    let host = Inkling::<Flex>::new(&TOY, &FlexDevice);
+    let host = seeded(&TOY);
     let prompts = [
         ladder_support::prompt(14, TOY.unpadded_vocab),
         ladder_support::prompt(5, TOY.unpadded_vocab),
@@ -122,7 +133,7 @@ fn the_toy_model_traces_as_it_runs_eagerly() {
 fn the_toy_model_traces_on_fusion_as_on_tt_backend() {
     use tt_models::generate::{generate_fixed, Shapes, TracedGenerator};
     const STEPS: usize = 6;
-    let host = Inkling::<Flex>::new(&TOY, &FlexDevice);
+    let host = seeded(&TOY);
     let prompts = [
         ladder_support::prompt(14, TOY.unpadded_vocab),
         ladder_support::prompt(5, TOY.unpadded_vocab),
@@ -177,7 +188,7 @@ fn the_routed_experts_are_the_dense_form_bit_for_bit() {
         expert_ff: 64,
         ..TOY
     };
-    let host = Inkling::<Flex>::new(&cfg, &FlexDevice);
+    let host = seeded(&cfg);
     tt_tests::burn_device::with_device(Config::default(), |d| {
         for (numerics, experts) in [
             (burn_tt::Numerics::Reference, Format::F32),

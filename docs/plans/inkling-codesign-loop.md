@@ -66,8 +66,16 @@ Update this block at every step. It is the first thing a resumed session reads.
   corrected by hand, no code had changed); `whatif` added (decode-small-ops S5's barrier what-if, no cards).
 - **Per-op calibration (row 0, done):** a kept barrier costs **~1.5 us** (`1796931234`-`1796932776`).
 - **Open approval:** none.
-- **Kept changes since the last full gate set:** 0 (C2u's full set is outstanding from the greedy loop: run it with
-  the first landing).
+- **Kept changes since the last full gate set:** 0. **C2u's full set (2026-12-10, on `03f4a22`):** passes but for
+  `step278_inkling` (`1796936370`), whose failure was its test's, not C2u's: the toy model's weights were unseeded, a
+  new model each run, and a draw whose top-1 margin (0.0002) fell under the card's rounding difference from Flex
+  (1.6e-2) failed the eager toy test by chance. Seeded (7), the traced toy test met a tie of its own, at `30b06fe`
+  (its last pass) as at `03f4a22`: margin 0.0179 under 3.1e-2 measured, traced and fixed-shape runs bit for bit.
+  `ladder_support::compare` now accepts a differing top-1 only under that measured rule (the host's margin under
+  the largest difference at the agreeing positions before it; a free-running generation is compared up to where it
+  parts). Re-run on card 0: the toy tests 4 / 4 (`1796942608`), `trace_footprint` (`1796942681`), which the failed
+  set had not reached. `silicon_tp_inkling` `1796939387`, `silicon_serve` `1796940508`, `step12_mnist`
+  `1796941613`, Qwen4's four layers `1796941629`, conformance: pass.
 
 ## 2. Ceiling queue (Phase A candidates, ranked)
 
