@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: card B4, a one-query step's position bias from gathered profile rows, kept](#inkling-2-mini-card-b4-a-one-query-steps-position-bias-from-gathered-profile-rows-kept-2026-12-11-cards-0-and-1) | 2026-12-11 | each attention layer's decode bias a gather of its keys' profile rows and one product, not a table, two transposes and a select: one card -2.09% (58.6 ms), two -1.73% (64.1), prefill +0.06% |
 | [Inkling 2 Mini: card B3, a pass's message inputs made once, killed](#inkling-2-mini-card-b3-a-passs-message-inputs-made-once-killed-2026-12-11-cards-0-and-1) | 2026-12-11 | the message queries a parameter made at load, the previous pass's states stacked once a pass: -0.39% one card, -0.35% two, under the 1% line |
 | [Inkling 2 Mini: card B2, head splits as a row move, kept](#inkling-2-mini-card-b2-head-splits-as-a-row-move-kept-2026-12-11-cards-0-and-1) | 2026-12-11 | E3a retried after C4 and E2': the per-element repack before each head's L2 clip and norm a row move joined into its producer; one card -4.28% (59.8 ms), two -4.16% (65.2), prefill -0.66%; card B1 (the pick's normalisation as one kernel) killed, -0.28% |
 | [Inkling 2 Mini: slice 1, the router joined, kept](#inkling-2-mini-slice-1-the-router-joined-kept-2026-12-11-cards-0-and-1) | 2026-12-11 | the scores as one chunked op read in channel spans, top-k with the pick as one, `INDEX_PICK` k columns over many tiles: one card -1.56% (62.49 ms), two -1.16% (67.95), the 56-token prefill -1.77% |
@@ -538,6 +539,29 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: card B4, a one-query step's position bias from gathered profile rows, kept (2026-12-11, cards 0 and 1)
+
+Loop 2's Phase B after B3 ([inkling-codesign-loop.md](../plans/inkling-codesign-loop.md) section 4). Each attention
+layer's position bias was a `[heads, extent]` table (`rs x proj`, 24 x 1,024), transposed to `[extent, heads]` rows,
+row-selected at each key's distance and permuted back to `[heads, len]`: B2's profile (`1796963263`) puts three ops a
+layer on it, the product with its transpose 24 us, the select, permute and mask 35 us (13 units at 2.5 GB/s, a
+per-element row gather list), the next mask and product 12 us. Card B4: the profiles kept once more as `[extent, d_rel]`
+F32 rows (`RelProj::rows`, made at `Inkling::prepared()` like the convolutions' taps, 64 KB a layer); a one-query step
+gathers its keys' rows (`d_rel` = 16 values each) and takes one `[heads, d_rel] x [d_rel, len]` product, reading the
+gathered rows as a transposed view. Each bias is the same sum of 16 products, so the step is bit for bit; prefill keeps
+the table. Performance contract, BAAB against `inkling-loop` (`ebf6373`), no knob (two worktrees):
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796976200`, `1796976851` / `1796976416`, `1796976634` | one card, BFP4, card / base | 58.637 / 58.610 against 59.870 / 59.875 ms: **-1.25 ms (-2.09%)** |
+| `1796977068`, `1796978082` / `1796977405`, `1796977744` | two cards, BFP8 | 64.029 / 64.144 against 65.213 / 65.217 ms: **-1.13 ms (-1.73%)** |
+| `1796978440`, `1796979152` / `1796978676`, `1796978914` | one card, a 56-token prefill (`TT_GEN_PREFILLS=10`) | 2,002.1 / 2,002.1 against 2,000.9 / 2,000.8 ms: +1.2 ms (+0.06%) |
+
+The 32 generated tokens are the same in all four runs of each configuration. The gain beat the ~1 ms predicted from the
+three ops' spans (not profiled since: the profile covers some of each op's replays, and how much of the rest was on the
+step's critical path is not measured). The light gate set on `d0fcde3` passes: step278_inkling 12/12 (`1796979388`), step12_mnist 8/8
+(`1796982949`).
 
 ## Inkling 2 Mini: card B3, a pass's message inputs made once, killed (2026-12-11, cards 0 and 1)
 
