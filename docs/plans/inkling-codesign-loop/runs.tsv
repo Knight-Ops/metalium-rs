@@ -111,3 +111,10 @@ date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
 2026-12-11 11:31	1796988171	f4df2a982f6c	one	dossier	dossier-2026-12-11	profile	dossier profile (shares, not times)	TT_GEN_SAMPLES=12 TT_PROFILE_DETAIL=pipeline	146.182	105.625	165.634	372	PASS	target/perfloop/dossier-2026-12-11/one-profile-dossier.log
 2026-12-11 11:46	1796988674	f4df2a982f6c	two	dossier	dossier-2026-12-11	profile	dossier profile (shares, not times)	TT_GEN_SAMPLES=12 TT_PROFILE_DETAIL=pipeline	223.528	149.617	292.263	372	PASS	target/perfloop/dossier-2026-12-11/two-profile-dossier.log
 2026-12-11 11:55	1796989983	d57ad795c7ec+dirty	one	bench	n1-norms-free		N1 bound: every norm free (timing only)	TT_PROBE_FREE_OPS=rms_norm	50.916	50.868	50.971	93	PASS	target/perfloop/n1-norms-free/one-bench.log
+2026-12-11 16:02	1797004537	86139891345c	one	profile	s2-profile		slice 2 structural gates (profile, shares not times)		170.080	125.960	207.891	93	PASS	target/perfloop/s2-profile/one-profile.log
+2026-12-11 16:11	1797005298	86139891345c	one	bench	s2-part1		slice 2 ABC, arm B (part 1)	TT_ROW_ONE_SPLIT=0	58.194	58.157	58.232	93	PASS	target/perfloop/s2-part1/one-bench.log
+2026-12-11 16:14	1797005514	86139891345c	one	bench	s2-both		slice 2 ABC, arm C (parts 1+2)		58.368	58.335	58.399	93	PASS	target/perfloop/s2-both/one-bench.log
+2026-12-11 16:18	1797005729	86139891345c	one	bench	s2-both		slice 2 ABC, arm C (parts 1+2)		58.394	58.357	58.435	93	PASS	target/perfloop/s2-both/one-bench-2.log
+2026-12-11 16:21	1797005943	86139891345c	one	bench	s2-part1		slice 2 ABC, arm B (part 1)	TT_ROW_ONE_SPLIT=0	58.201	58.153	58.246	93	PASS	target/perfloop/s2-part1/one-bench-2.log
+2026-12-11 16:07	1797005051	4532163b17d6	one	bench	s2-base		slice 2 ABC, arm A (base)		58.638	58.611	58.676	93	PASS	target/perfloop/s2-base/one-bench.log
+2026-12-11 16:25	1797006159	4532163b17d6	one	bench	s2-base		slice 2 ABC, arm A (base)		58.695	58.662	58.733	93	PASS	target/perfloop/s2-base/one-bench-2.log

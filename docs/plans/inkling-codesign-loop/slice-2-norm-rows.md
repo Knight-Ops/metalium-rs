@@ -1,6 +1,6 @@
 # Slice 2: norms read their rows as moved rows, each distinct norm made once (L0-L3 Contract Spec)
 
-Status: **approved by the owner 2026-12-11, in progress** on `opt/slice-norm-rows` (two crates: `tt-models`, `burn-tt`).
+Status: **approved 2026-12-11; stopped at the L1 checkpoint** (part 2 needs `tt-kernels`, below): an amendment waits for the owner.
 Plan: [inkling-codesign-loop.md](../inkling-codesign-loop.md) sections 2 (row N1) and 3. Branch when approved:
 `opt/slice-norm-rows`.
 
@@ -93,3 +93,35 @@ norm ops a step (passes 2 and 3, 12 layers, two of three redundant).
 
 One branch, one worktree; one temporary knob (`TT_ROW_ONE_SPLIT`) for the second change's A/B; the first is timed
 by two worktrees (no knob). The probe hook (`probe/n1-norms`) is never merged and is deleted with the slice.
+
+#### Results so far (2026-12-11) and the L1 checkpoint
+
+Built on `opt/slice-norm-rows`: part 1 (`22531e5`, gates share `unit(h)`) and part 2 (`8613989`, `View::row_split`
+of one row behind `TT_ROW_ONE_SPLIT`). Inkling host tests, step278's toy tests on card 0 and step312 on ttsim (5 of
+5; the one-row cases word for word the repack, the halves-swapped control caught; with `TT_ROW_ONE_SPLIT=0` the
+mix gate fails, so the knob switches the path) pass.
+
+One card, A B C C B A, performance contract, tokens identical in all six (`a9821fbb`):
+
+| Arm | Runs | Step ms | Against the base |
+|---|---|--:|--:|
+| A base (`inkling-loop`, `4532163`) | `1797005051`, `1797006159` | 58.638 / 58.695 | |
+| B part 1 (`TT_ROW_ONE_SPLIT=0`) | `1797005298`, `1797005943` | 58.194 / 58.201 | -0.47 ms (-0.80%) |
+| C parts 1 and 2 | `1797005514`, `1797005729` | 58.368 / 58.394 | -0.29 ms (-0.49%) |
+
+Part 2 as specified is **+0.18 ms worse** than part 1 alone. Profile (`1797004537` against B4's `1796983086`, the
+same profile settings): the 27 lone `native repack`s in front of norms are gone, but each came back as two ops, a
+`split row` and a `packed row` (25 lone `packed row`s, 10 lone split rows, 12 split-plus-pack pairs). The repack
+wrote the one-row result's **packed twin** as it went (`Session::repack_many`, E1's row twins); the norm's
+statistic reads it (`Session::rms`). `Session::split_row` makes no twin, so the norm packs the row itself.
+
+**Proposed amendment (L1, `tt-kernels`, needs approval):** `Session::split_row` of one output row makes the row's
+packed twin in the same op, as `repack_many` does (`new_twin`, `keep_twin`). The twin is the same source row laid
+`[K / 32, 32]`, which a split of `w = 32` already writes bit for bit (step312: `pack_row`'s layout). The twin's
+writes go in the split's own jobs, beside each face row's write to the row. The gates: step312's one-row cases
+check the twin word for word against `pack_row`, with the twin's row-shift probe (`PROBE_TWIN_ROW_SHIFT`) as the
+negative control. step172/173 apply if the mover's lists change. Prediction: the ~37 added `packed row`s go,
+and a one-row move (~5.4 us lone) replaces a repack (~8.7 us): **-0.2 to -0.4 ms beyond part 1**, so the
+slice **-0.7 to -0.9 ms (1.2-1.5%)** one card, near the kill line. Without the amendment, part 1 alone (-0.80%)
+is under the 1% line: the slice is killed, and part 2's row rule goes to failed-approaches ("a row move without
+its twin costs a pack").
