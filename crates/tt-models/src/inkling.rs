@@ -406,10 +406,24 @@ pub struct Scale<B: Backend> {
     scale: Param<Tensor<B, 2>>,
 }
 
-/// The relative position bias's bank of profiles, `[d_rel, extent]`.
+/// The relative position bias's bank of profiles, `[d_rel, extent]`, and once prepared
+/// ([`Inkling::prepared`]) as rows, `[extent, d_rel]` in F32: row `d` the profile at distance `d`,
+/// what a one-query step gathers.
 #[derive(Module, Debug)]
 pub struct RelProj<B: Backend> {
     proj: Param<Tensor<B, 2>>,
+    rows: Option<Param<Tensor<B, 2>>>,
+}
+
+impl<B: Backend> RelProj<B> {
+    fn prepare(&mut self) {
+        if self.rows.is_none() {
+            // Times one (exact, signed zeros too): a tensor of its own, where the transpose alone
+            // would stay a view that every step's row select copies first.
+            let rows = self.proj.val().cast(DType::F32).transpose().mul_scalar(1.0);
+            self.rows = Some(Param::from_tensor(rows));
+        }
+    }
 }
 
 /// A depthwise causal convolution's taps, `[channels, 1, kernel]` (PyTorch `Conv1d`), and once
@@ -637,6 +651,7 @@ impl<B: Backend> Layer<B> {
                 },
                 rel_logits_proj: RelProj {
                     proj: param([cfg.d_rel, extent], device),
+                    rows: None,
                 },
                 k_sconv: kv_conv(),
                 v_sconv: kv_conv(),
@@ -1425,19 +1440,29 @@ impl<B: Backend> Attention<B> {
                 .reshape([1, 1, hs * dr]);
         let rs = l2_clip(rs.reshape([1, t, hs, dr]), cfg.rel_clip);
         let rs = log_scaled(rs).reshape([t * hs, dr]);
-        let proj = self.rel_logits_proj.proj.val().cast(DType::F32);
-        let extent = proj.dims()[1];
-        // `[t, heads, extent]` -> rows `(query, distance)`, a column a head.
-        let table = rs
-            .matmul(proj)
-            .reshape([t, hs, extent])
-            .swap_dims(1, 2)
-            .reshape([t * extent, hs]);
-        let bias = table
-            .select(0, at.index.clone())
-            .reshape([1, t, len, hs])
-            .permute([0, 3, 1, 2])
-            .mask_fill(at.far.clone().expand([1, hs, t, len]), 0.0);
+        let bias = match &self.rel_logits_proj.rows {
+            // One query: each key's profile gathered (its distance's row), then one product per
+            // head and key, `[heads, len]` as the scores lie: the same sums of `d_rel` products
+            // as the table's below, without the table's two transposes.
+            Some(rows) if t == 1 => rs
+                .matmul(rows.val().select(0, at.index.clone()).transpose())
+                .reshape([1, hs, 1, len]),
+            _ => {
+                let proj = self.rel_logits_proj.proj.val().cast(DType::F32);
+                let extent = proj.dims()[1];
+                // `[t, heads, extent]` -> rows `(query, distance)`, a column a head.
+                let table = rs
+                    .matmul(proj)
+                    .reshape([t, hs, extent])
+                    .swap_dims(1, 2)
+                    .reshape([t * extent, hs]);
+                table
+                    .select(0, at.index.clone())
+                    .reshape([1, t, len, hs])
+                    .permute([0, 3, 1, 2])
+            }
+        }
+        .mask_fill(at.far.clone().expand([1, hs, t, len]), 0.0);
         let sink = project(q_in.clone(), &self.attn_sink_proj)
             .cast(DType::F32)
             .reshape([1, t, hs])
@@ -1866,6 +1891,7 @@ impl<B: Backend> Inkling<B> {
             l.mlp_sconv.prepare();
             l.attn.k_sconv.prepare(self.config.kv_heads);
             l.attn.v_sconv.prepare(self.config.kv_heads);
+            l.attn.rel_logits_proj.prepare();
         }
         self
     }
