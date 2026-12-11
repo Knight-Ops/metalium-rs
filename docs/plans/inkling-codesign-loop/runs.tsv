@@ -86,3 +86,9 @@ date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
 2026-12-11 08:55	1796979152	d0fcde381c01+dirty	one	bench	b4-prefill-on		card B4: the 56-token prefill guard, arm B	TT_GEN_PREFILLS=10	58.651	58.625	58.697	93	PASS	target/perfloop/b4-prefill-on/one-bench-2.log
 2026-12-11 09:55	1796979388	d0fcde381c01+dirty		gate	step278_inkling		gate set light						PASS	target/perfloop/gates-light/step278_inkling.log
 2026-12-11 09:56	1796982949	d0fcde381c01+dirty		gate	step12_mnist		gate set light						PASS	target/perfloop/gates-light/step12_mnist.log
+2026-12-11 08:09	1796976416	aece2fdb6542	one	bench	b4-off		card B4 BAAB, arm A		59.870	59.814	59.897	93	PASS	target/perfloop/b4-off/one-bench.log
+2026-12-11 08:13	1796976634	aece2fdb6542	one	bench	b4-off		card B4 BAAB, arm A		59.875	59.832	59.916	93	PASS	target/perfloop/b4-off/one-bench-2.log
+2026-12-11 08:28	1796977405	aece2fdb6542	two	bench	b4-off		card B4 BAAB, arm A		65.213	65.145	65.337	93	PASS	target/perfloop/b4-off/two-bench.log
+2026-12-11 08:33	1796977744	aece2fdb6542	two	bench	b4-off		card B4 BAAB, arm A		65.217	65.140	65.340	93	PASS	target/perfloop/b4-off/two-bench-2.log
+2026-12-11 08:47	1796978676	aece2fdb6542	one	bench	b4-prefill-off		card B4: the 56-token prefill guard, arm A	TT_GEN_PREFILLS=10	59.862	59.825	59.901	93	PASS	target/perfloop/b4-prefill-off/one-bench.log
+2026-12-11 08:51	1796978914	aece2fdb6542	one	bench	b4-prefill-off		card B4: the 56-token prefill guard, arm A	TT_GEN_PREFILLS=10	59.854	59.821	59.898	93	PASS	target/perfloop/b4-prefill-off/one-bench-2.log
