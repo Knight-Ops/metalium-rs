@@ -563,6 +563,12 @@ three ops' spans (not profiled since: the profile covers some of each op's repla
 step's critical path is not measured). The light gate set on `d0fcde3` passes: step278_inkling 12/12 (`1796979388`), step12_mnist 8/8
 (`1796982949`).
 
+Then **card B5**, the one-query sinks reshaped from the projection's row (the op takes a row), measured +0.04% one card
+(`1796983958`-`1796984607`) and +0.07% two (`1796984825`-`1796985838`): killed (failed-approaches). Profiled
+(`1796986226`), the copy before the scores stayed, a native repack in place of the block copy: `attention_sinks`' fold
+makes it. Phase B ended at 5 cards (2 kept). The stall dossier after it (`dossier-2026-12-11`, the plan's section 6):
+58.659 ms one card, 64.013 two; gap ratio 6.64x / 6.62x, bucket C 32.4% / 28.9%, not converged.
+
 ## Inkling 2 Mini: card B3, a pass's message inputs made once, killed (2026-12-11, cards 0 and 1)
 
 Loop 2's Phase B after B2 ([inkling-codesign-loop.md](../plans/inkling-codesign-loop.md) section 4). In passes 2 and 3

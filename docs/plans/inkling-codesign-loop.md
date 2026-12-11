@@ -47,7 +47,12 @@ trace. The exit rule uses it.
 
 Update this block at every step. It is the first thing a resumed session reads.
 
-- **Phase:** A, step 6: slice 1 (`router`, [slice-1-router.md](inkling-codesign-loop/slice-1-router.md)) **kept,
+- **Now:** cycle 2, Phase A, step 1. The stall dossier after slice 1 and its Phase B (`dossier-2026-12-11`, section 6):
+  one card **58.659 ms**, two **64.013** (-8.5% / -7.6% since the last dossier); gap ratio 6.64x / 6.62x, bucket C
+  32.4% / 28.9%: **not converged**. Section 2 re-ranked: norms joined into their neighbours first, the short
+  convolutions' windows without their `cat` second. Next: bound row N1 from the profile, then draft slice 2's spec
+  for the owner's approval (no code in more than one crate before it).
+- **Cycle 1 (slice 1, then Phase B):** Phase A, step 6: slice 1 (`router`, [slice-1-router.md](inkling-codesign-loop/slice-1-router.md)) **kept,
   2026-12-11**, after the early stop (2026-12-10) and the owner's go-ahead for a debugging pass: the scores op chunked
   (24 tile rows, double-buffered), four blocks a transpose, its tiles read as channel spans (`span_reads`); the tail's
   pick one `INDEX_PICK` entry a group of 8 tiles (firmware: k index columns over up to 32 source tiles). ABBA
@@ -70,7 +75,8 @@ Update this block at every step. It is the first thing a resumed session reads.
   +0.04% one card, +0.07% two**: the sinks' copy stayed (a native repack in place of a block copy) and one join was lost
   (§4). Phase B done (5 cards: 2 kept, 3 killed). Next: the stall dossier.
 - **Baseline:** 64.087 ms one card (`1796920567`), 69.276 ms two cards (`1796919699`). Code at `20d5481`.
-- **Last dossier:** `2026-12-10` (inkling-loop.md 1.7; dossiers.tsv rows 1-2). Gap ratio 7.3x / 7.2x; bucket C
+- **Last dossier:** `2026-12-11` (section 6; dossiers.tsv rows 3-4): gap ratio 6.64x / 6.62x, bucket C 32.4% / 28.9%,
+  not converged. **Before it:** `2026-12-10` (inkling-loop.md 1.7; dossiers.tsv rows 1-2). Gap ratio 7.3x / 7.2x; bucket C
   29.7% / 27.8%. Not converged.
 - **Tool check:** `perfloop.py run` on card 0 with `TT_SPACE_REPORT=1`: 64.110 ms (`1796929004`), the baseline unchanged.
   Fixed 2026-12-10: the tool's own ledger appends marked every later run `+dirty` (the calibration's seven rows
@@ -91,6 +97,19 @@ Update this block at every step. It is the first thing a resumed session reads.
 ## 2. Ceiling queue (Phase A candidates, ranked)
 
 Each row needs a bound from measurements before a spec is drafted. Re-rank after every dossier.
+
+**Ranking after `dossier-2026-12-11`** (classes of one card's profiled spans, ms (ops a step); the rows below keep
+their history):
+
+| # | Ceiling | Evidence | Bound now | Status |
+|---|---|---|---|---|
+| N1 | **Norms joined into their neighbours** (row 4's fusion flushes at norms; generic: any decoder) | norms 8.64 ms (475 ops, ~18 us each), the largest class on one card (8.85 / 492 on two). B2: removing the repack before each head's norm (its last boundary) gave ~19 us an op removed | half the norms joined at B2's ~19 us: ~4.5 ms (~7.7%); at B3's ~5 us: ~1.2 ms. To bound from the profile: which norms' producers and consumers could take them | next: bound, then slice 2's spec |
+| N2 | **The short convolutions' windows without their `cat`** (burn-tt's state shift and the conv's chain reading `[state, x]` as two sources) | cats/conv 5.61 ms (426 ops); each conv a `float_cat` row gather list (~9.5 us) before its chain; B5's search (section 4): two crates | ~96 cats a step at 5-10 us: 0.5-1.0 ms (0.8-1.6%) | candidate |
+| 3 | Sparse barriers as local waits (row 3 below) | what-if -0.74 / -1.24 ms (2026-12-10) | unchanged | blocked (edge credits killed for decode) |
+| - | Program cache (gate) | fullest unit 217.7 of 240 KB (88.6%), 13,177 ops | 28 KB left | a gate: slice 2 must not grow it past the cache |
+| - | Firmware headroom (gate) | `fw-size` profile 84 B least room (dm_b), release 1,904 B | - | a gate |
+
+**History (ranked 2026-12-10):**
 
 | # | Ceiling | Evidence | Bound now | Status |
 |---|---|---|---|---|
@@ -139,3 +158,38 @@ At most 3-5 cards after each landed slice. Stop Phase B after 2 consecutive kill
 | 2026-12-09 | Gates | Light per card (the op's own gate, the ABBA on both configurations, toy tests); full set every 3 kept changes, daily, and before merging. Qwen3.5-4B and SmolLM2-1.7B are not must-run |
 | 2026-12-10 | Loop 2 | Two-tier loop (Phase A slices with spec sign-off, Phase B sweeps); this file and perfloop.py track it |
 | 2026-12-10 | Slice 1 spec (the router as one joined op with an in-op fan-in) | Approved ("go ahead"). L0 left to the spec's preference: the `burn-tt::fusion` pattern, a `burn_tt::route` entry point only if the fuser cannot see across `top_k_ids` |
+
+## 6. Dossiers
+
+### Stall dossier `dossier-2026-12-11` (2026-12-11 11:47, `f4df2a982f6c`)
+
+| | one (performance contract, BFP4 experts, card 0) | two (performance contract, BFP8 experts, tp:0,1) |
+|---|--:|--:|
+| Step (ms) | 58.659 | 64.013 |
+| Weights free (ms) | 48.942 | 50.384 |
+| Small ops free (ms) | 53.203 | 59.118 |
+| Small ops free, delta | -9.3% | -7.6% |
+| Floor (ms) | 8.83 | 9.67 |
+| Roofline gap ratio | 6.64x | 6.62x |
+| Not the weight stream | 83.4% | 78.7% |
+| Ops a step (stamped) | 2784 | 2892 |
+| Bucket C: barrier + control of spans | 32.4% | 28.9% |
+| Spans in ops under 20 us | 31.5% | 31.2% |
+| Median op (us) | 15.7 | 15.6 |
+| Profiled time in no stamped span (ms) | 11.16 | 10.56 |
+| Unit imbalance, all classes (ms) | 1.26 | 1.29 |
+| Host edges a step (ms) | 0.23 | 0.40 |
+| Exchanges a step a card (us) | - | 171.3 |
+| Barriers (decode traces) | t0: 4557 ops, pruned 1754, sparse 955, full 1847; t1: 4557 ops, pruned 1773, sparse 1311, full 1472 | t0: 4893 ops, pruned 2001, sparse 955, full 1936; t0: 4941 ops, pruned 2046, sparse 947, full 1947; t1: 4893 ops, pruned 2001, sparse 1319, full 1572; t1: 4941 ops, pruned 2041, sparse 1331, full 1568 |
+| Program cache, fullest unit | 217716/245760 B (13177 ops) | 218488/245760 B (13561 ops) |
+| fw-size least room, profile / release (B) | 84 | 84 |
+
+fw-size least room: profile 84 B, release 1904 B (by image: {"safe": {"dm_b": 6508, "dm_nc": 3336, "role_t0": 1904, "role_t1": 1928, "role_t2": 1916}, "profile": {"dm_b": 84, "dm_nc": 176, "role_t0": 536, "role_t1": 252, "role_t2": 512}})
+
+Classes, one (ms of spans, profiled): norms 8.64 (475), routed 6.45 (80), lone products 6.43 (310), cats/conv 5.61 (426), other eltwise/layout 5.10 (283), residual mix 5.00 (103), l2 clip 4.67 (240), tanh gate 3.32 (88), attention sinks 2.92 (80), kv write 2.17 (80), chains 1.44 (80), router 1.43 (40), products+small 1.30 (86)
+
+Classes, two (ms of spans, profiled): routed 10.76 (141), norms 8.85 (492), lone products 6.74 (320), other eltwise/layout 5.46 (309), residual mix 5.11 (105), cats/conv 5.05 (400), l2 clip 4.77 (246), tanh gate 3.55 (92), attention sinks 2.99 (82), kv write 2.24 (82), router 1.89 (41), chains 1.35 (82), products+small 1.33 (88), exchange 0.69 (41)
+
+Runs: one: 1796986690 1796986920 1796987080 1796988171; two: 1796987250 1796987619 1796987882 1796988674
+
+Exit rule: not converged: gap ratio or bucket C over the bar
