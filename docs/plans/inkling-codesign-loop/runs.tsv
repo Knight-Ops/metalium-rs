@@ -64,3 +64,9 @@ date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
 2026-12-11 04:49	1796964350	f9ab616dc452	one	abba	b2-prefill	A	card B2: the 56-token prefill guard	TT_SPLIT_ROW=0 TT_GEN_PREFILLS=10	62.530	62.472	62.584	93	PASS	target/perfloop/b2-prefill/one-A-abba.log
 2026-12-11 04:52	1796964545	f9ab616dc452	one	abba	b2-prefill	A	card B2: the 56-token prefill guard	TT_SPLIT_ROW=0 TT_GEN_PREFILLS=10	62.525	62.487	62.564	93	PASS	target/perfloop/b2-prefill/one-A-abba-2.log
 2026-12-11 04:55	1796964741	f9ab616dc452	one	abba	b2-prefill	B	card B2: the 56-token prefill guard	TT_SPLIT_ROW=1 TT_GEN_PREFILLS=10	59.869	59.834	59.910	93	PASS	target/perfloop/b2-prefill/one-B-abba-2.log
+2026-12-11 06:17	1796966281	d1fe60cce898		gate	step278_inkling		gate set full						PASS	target/perfloop/gates-full/step278_inkling.log
+2026-12-11 06:37	1796969889	d1fe60cce898		gate	silicon_tp_inkling		gate set full						PASS	target/perfloop/gates-full/silicon_tp_inkling.log
+2026-12-11 06:56	1796971064	d1fe60cce898		gate	silicon_serve_two_cards		gate set full						PASS	target/perfloop/gates-full/silicon_serve_two_cards.log
+2026-12-11 06:56	1796972189	d1fe60cce898		gate	step12_mnist		gate set full						PASS	target/perfloop/gates-full/step12_mnist.log
+2026-12-11 06:59	1796972205	d1fe60cce898		gate	qwen4_four_layers		gate set full						PASS	target/perfloop/gates-full/qwen4_four_layers.log
+2026-12-11 07:08		d1fe60cce898		gate	conformance		gate set full						PASS	target/perfloop/gates-full/conformance.log

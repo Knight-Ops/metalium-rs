@@ -561,6 +561,10 @@ Why four times its 2026-12-09 result: profiled (`1796963263` on, `1796963696` of
 `float_mul + tt_l2_clip`). Since E2' made each head's statistic and apply one op, the repack was the last op between a
 projection and its norm, so removing it removes the boundary too.
 
+The full gate set on the landing (`d1fe60c`) passes: step278_inkling 12/12 (`1796966281`), silicon_tp_inkling 2/2
+(`1796969889`), silicon_serve on two cards (`1796971064`), step12_mnist 8/8 (`1796972189`), Qwen4's four layers on two
+cards (`1796972205`) and Burn conformance (no unexpected result).
+
 ## Inkling 2 Mini: slice 1, the router joined, kept (2026-12-11, cards 0 and 1)
 
 Inkling loop 2's first co-design slice ([spec and build log](../plans/inkling-codesign-loop/slice-1-router.md)). A

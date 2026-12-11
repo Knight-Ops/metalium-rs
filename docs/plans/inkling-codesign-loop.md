@@ -60,7 +60,10 @@ Update this block at every step. It is the first thing a resumed session reads.
   fw-size: dm_b's profile image 80 bytes under its slot. Traced, the joined tail is 35.2 us a visit (24 a step,
   0.85 ms, 2.8%), the scores op 20.0. **Phase B, card B1 killed** (-0.28% one card, -0.16% two; §4). **Card B2** (E3a
   retried) **kept: -4.28% one card (59.8 ms), -4.16% two (65.2)**, prefill -0.66%; landed with the owner's go-ahead,
-  `TT_SPLIT_ROW` retired. Next: the full gate set on the landing, then card B3.
+  `TT_SPLIT_ROW` retired. The full gate set on `d1fe60c` passes (2026-12-11): step278_inkling 12/12 (`1796966281`),
+  silicon_tp_inkling 2/2 (`1796969889`), silicon_serve on two cards (`1796971064`), step12_mnist 8/8 (`1796972189`),
+  Qwen4's four layers on two cards (`1796972205`), Burn conformance (no unexpected result); merged into `inkling-loop`
+  (fast-forward). Next: card B3.
 - **Baseline:** 64.087 ms one card (`1796920567`), 69.276 ms two cards (`1796919699`). Code at `20d5481`.
 - **Last dossier:** `2026-12-10` (inkling-loop.md 1.7; dossiers.tsv rows 1-2). Gap ratio 7.3x / 7.2x; bucket C
   29.7% / 27.8%. Not converged.
@@ -69,7 +72,7 @@ Update this block at every step. It is the first thing a resumed session reads.
   corrected by hand, no code had changed); `whatif` added (decode-small-ops S5's barrier what-if, no cards).
 - **Per-op calibration (row 0, done):** a kept barrier costs **~1.5 us** (`1796931234`-`1796932776`).
 - **Open approval:** none.
-- **Kept changes since the last full gate set:** 0. **Slice 1's full set (2026-12-11, on `5c404aa`):** passes. **C2u's full set (2026-12-10, on `03f4a22`):** passes but for
+- **Kept changes since the last full gate set:** 0. **B2's full set (2026-12-11, on `d1fe60c`):** passes. **Slice 1's full set (2026-12-11, on `5c404aa`):** passes. **C2u's full set (2026-12-10, on `03f4a22`):** passes but for
   `step278_inkling` (`1796936370`), whose failure was its test's, not C2u's: the toy model's weights were unseeded, a
   new model each run, and a draw whose top-1 margin (0.0002) fell under the card's rounding difference from Flex
   (1.6e-2) failed the eager toy test by chance. Seeded (7), the traced toy test met a tie of its own, at `30b06fe`
@@ -111,7 +114,7 @@ At most 3-5 cards after each landed slice. Stop Phase B after 2 consecutive kill
 | Card | After slice | Prediction | ABBA one / two (runs) | Gates | Keep / kill |
 |---|---|---|---|---|---|
 | B1: the pick's normalisation (sum, `+eps`, divide, `x scale`) as one one-tile kernel (an `sfpu::chain`: a `SUM_COLS` link, staged `DIV` linkable; `opt/card-b1`, `5c643ae`, unmerged) | 1 | ~12 us a visit of handshakes; 24 visits a step (the audit), so ~-0.3 ms (~0.5%) | one **-0.18 ms (-0.28%)**, 62.343 / 62.358 against 62.539 / 62.515 (`1796958539`-`1796959203`); two -0.11 ms (-0.16%), 67.801 / 67.917 against 67.868 / 68.063 (`1796959421`-`1796960443`) | ttsim step323, step324, chain unit tests (mutation-checked); card 0 step324 (`1796958472`) | **killed 2026-12-11**: under 1% (~7 us a visit, the handshakes overlap more than predicted) |
-| B2: E3a retried after C4 and E2' (the head split as a spread row move, the vocab narrow as a read view; `98c91f8` cherry-picked, `opt/card-b2` `f9ab616`, `TT_SPLIT_ROW`) | 1 | E3a's -0.70 ms (2026-12-09, 79 ms) as ~-1.1% of today's step | one **-2.68 ms (-4.28%)**, 59.864 / 59.823 against 62.517 / 62.527 (`1796961297`-`1796961821`); two **-2.83 ms (-4.16%)**, 65.271 / 65.171 against 68.030 / 68.073 (`1796961995`-`1796962883`). Profiles (`1796963263` on, `1796963696` off): the trace 2,977 to 2,832 ops, the replay -3.03 ms; the per-element repacks before each head's L2 clip and norm (99 ops, 20-35 us) gone, the split rows joined into their producers' ops (since E2', the repack was the last op between the projection and its norm). Prefill (56 tokens) 2,000.6 / 2,000.8 against 2,014.0 / 2,013.9 ms, -0.66% (`1796964156`-`1796964741`) | ttsim step312, step192, step313, step323; the commit hooks; full set after landing | **kept 2026-12-11** (owner's go-ahead: two crates); `TT_SPLIT_ROW` retired |
+| B2: E3a retried after C4 and E2' (the head split as a spread row move, the vocab narrow as a read view; `98c91f8` cherry-picked, `opt/card-b2` `f9ab616`, `TT_SPLIT_ROW`) | 1 | E3a's -0.70 ms (2026-12-09, 79 ms) as ~-1.1% of today's step | one **-2.68 ms (-4.28%)**, 59.864 / 59.823 against 62.517 / 62.527 (`1796961297`-`1796961821`); two **-2.83 ms (-4.16%)**, 65.271 / 65.171 against 68.030 / 68.073 (`1796961995`-`1796962883`). Profiles (`1796963263` on, `1796963696` off): the trace 2,977 to 2,832 ops, the replay -3.03 ms; the per-element repacks before each head's L2 clip and norm (99 ops, 20-35 us) gone, the split rows joined into their producers' ops (since E2', the repack was the last op between the projection and its norm). Prefill (56 tokens) 2,000.6 / 2,000.8 against 2,014.0 / 2,013.9 ms, -0.66% (`1796964156`-`1796964741`) | ttsim step312, step192, step313, step323; the commit hooks; full set on `d1fe60c` passes (`1796966281`-`1796972205`, conformance) | **kept 2026-12-11** (owner's go-ahead: two crates); `TT_SPLIT_ROW` retired |
 
 ## 5. Approvals and decisions
 
