@@ -338,7 +338,7 @@ mod products {
                 (24, false, 1),
                 (24, false, 2),
                 (24, false, 3),
-                (24, true, 3),
+                (12, false, 0),
             ] {
                 tt_kernels::tensor::probe_products_chunk(kq);
                 tt_kernels::tensor::probe_products_split(split);
