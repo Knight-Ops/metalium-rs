@@ -118,3 +118,23 @@ date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
 2026-12-11 16:21	1797005943	86139891345c	one	bench	s2-part1		slice 2 ABC, arm B (part 1)	TT_ROW_ONE_SPLIT=0	58.201	58.153	58.246	93	PASS	target/perfloop/s2-part1/one-bench-2.log
 2026-12-11 16:07	1797005051	4532163b17d6	one	bench	s2-base		slice 2 ABC, arm A (base)		58.638	58.611	58.676	93	PASS	target/perfloop/s2-base/one-bench.log
 2026-12-11 16:25	1797006159	4532163b17d6	one	bench	s2-base		slice 2 ABC, arm A (base)		58.695	58.662	58.733	93	PASS	target/perfloop/s2-base/one-bench-2.log
+2026-12-11 18:14	1797012692	6eb59de5c06b	one	bench	s2-part1		slice 2 ABC, arm B (part 1)	TT_ROW_ONE_SPLIT=0	58.207	58.177	58.238	93	PASS	target/perfloop/s2-part1/one-bench-3.log
+2026-12-11 18:18	1797012909	6eb59de5c06b	one	bench	s2-both		slice 2 ABC, arm C (parts 1+2)		58.093	58.033	58.140	93	PASS	target/perfloop/s2-both/one-bench-3.log
+2026-12-11 18:21	1797013124	6eb59de5c06b	one	bench	s2-both		slice 2 ABC, arm C (parts 1+2)		58.071	58.033	58.112	93	PASS	target/perfloop/s2-both/one-bench-4.log
+2026-12-11 18:25	1797013340	6eb59de5c06b	one	bench	s2-part1		slice 2 ABC, arm B (part 1)	TT_ROW_ONE_SPLIT=0	58.240	58.194	58.275	93	PASS	target/perfloop/s2-part1/one-bench-4.log
+2026-12-11 18:10	1797012436	4532163b17d6	one	bench	s2-base		slice 2 ABC, arm A (base)		58.659	58.624	58.713	93	PASS	target/perfloop/s2-base/one-bench-3.log
+2026-12-11 18:28	1797013556	4532163b17d6	one	bench	s2-base		slice 2 ABC, arm A (base)		58.679	58.624	58.724	93	PASS	target/perfloop/s2-base/one-bench-4.log
+2026-12-11 18:36	1797013815	6eb59de5c06b	one	profile	s2b-profile		slice 2 with twins: profile (shares, not times)		167.661	129.192	197.961	93	PASS	target/perfloop/s2b-profile/one-profile.log
+2026-12-11 18:41	1797014266	6eb59de5c06b	one	bench	s2-barriers		slice 2: barrier dump (not a timing)	TT_PROBE_BARRIERS=/mnt/nvme/metalium-rs/.claude/worktrees/slice-norm-rows/target/perfloop/s2-barriers	58.066	58.031	58.094	93	PASS	target/perfloop/s2-barriers/one-bench.log
+2026-12-11 18:46	1797014591	6eb59de5c06b	one	bench	s2-one-B		slice 2 one-card BAAB 2, arm B		58.068	58.039	58.107	93	PASS	target/perfloop/s2-one-B/one-bench.log
+2026-12-11 18:56	1797015240	6eb59de5c06b	one	bench	s2-one-B		slice 2 one-card BAAB 2, arm B		58.111	58.069	58.154	93	PASS	target/perfloop/s2-one-B/one-bench-2.log
+2026-12-11 19:02	1797015455	6eb59de5c06b	two	bench	s2-two-B		slice 2 two-card BAAB, arm B		63.466	63.407	63.609	93	PASS	target/perfloop/s2-two-B/two-bench.log
+2026-12-11 19:19	1797016463	6eb59de5c06b	two	bench	s2-two-B		slice 2 two-card BAAB, arm B		63.459	63.399	63.603	93	PASS	target/perfloop/s2-two-B/two-bench-2.log
+2026-12-11 19:23	1797016798	6eb59de5c06b	one	bench	s2-prefill-B		slice 2 56-token prefill guard, arm B	TT_GEN_PREFILLS=10	58.065	58.040	58.105	93	PASS	target/perfloop/s2-prefill-B/one-bench.log
+2026-12-11 19:34	1797017506	6eb59de5c06b	one	bench	s2-prefill-B		slice 2 56-token prefill guard, arm B	TT_GEN_PREFILLS=10	58.128	58.089	58.170	93	PASS	target/perfloop/s2-prefill-B/one-bench-2.log
+2026-12-11 18:49	1797014808	4532163b17d6	one	bench	s2-one-A		slice 2 one-card BAAB 2, arm A		58.673	58.621	58.704	93	PASS	target/perfloop/s2-one-A/one-bench.log
+2026-12-11 18:53	1797015024	4532163b17d6	one	bench	s2-one-A		slice 2 one-card BAAB 2, arm A		58.634	58.601	58.675	93	PASS	target/perfloop/s2-one-A/one-bench-2.log
+2026-12-11 19:08	1797015790	4532163b17d6	two	bench	s2-two-A		slice 2 two-card BAAB, arm A		64.136	63.997	64.211	93	PASS	target/perfloop/s2-two-A/two-bench.log
+2026-12-11 19:13	1797016126	4532163b17d6	two	bench	s2-two-A		slice 2 two-card BAAB, arm A		64.151	64.032	64.221	93	PASS	target/perfloop/s2-two-A/two-bench-2.log
+2026-12-11 19:27	1797017034	4532163b17d6	one	bench	s2-prefill-A		slice 2 56-token prefill guard, arm A	TT_GEN_PREFILLS=10	58.679	58.652	58.712	93	PASS	target/perfloop/s2-prefill-A/one-bench.log
+2026-12-11 19:31	1797017270	4532163b17d6	one	bench	s2-prefill-A		slice 2 56-token prefill guard, arm A	TT_GEN_PREFILLS=10	58.653	58.629	58.688	93	PASS	target/perfloop/s2-prefill-A/one-bench-2.log

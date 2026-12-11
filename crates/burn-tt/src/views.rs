@@ -36,15 +36,6 @@ pub fn set_split_row(on: bool) {
     SPLIT_ROW.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Whether [`Strided::row_split`] takes an output of one row (one row of a multi-row result, as
-/// `mixed.narrow(2, q, 1)`): on unless `TT_ROW_ONE_SPLIT=0`. A temporary knob for slice 2's A/B
-/// (`docs/plans/inkling-codesign-loop/slice-2-norm-rows.md`), deleted at landing or kill (ADR
-/// 0002). Read once.
-fn row_one_split_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TT_ROW_ONE_SPLIT").as_deref() != Ok("0"))
-}
-
 /// A view of `src`'s buffer, which is never itself a transposed view (a
 /// transpose is in the strides).
 #[derive(Clone, Debug)]
@@ -259,7 +250,6 @@ impl Strided {
         let [r0, c0] = self.base;
         let [src_rows, src_cols] = self.src_dims();
         if rows == 0
-            || (rows == 1 && !row_one_split_on())
             || w % 16 != 0
             || c0 % 32 != 0
             || r0 >= src_rows
