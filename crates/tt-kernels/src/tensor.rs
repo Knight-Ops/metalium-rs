@@ -8203,7 +8203,7 @@ fn pick_normalize_jobs(
     use crate::sfpu::kernel::{self as sk, Formats, Operands};
     use crate::sfpu::ops::{code_for_rows_as, kind_sfpu, Broadcast};
     use crate::sfpu::reduce::{self, Axis, ReduceOp};
-    use tt_isa::dm::{face_index, fill, op};
+    use tt_isa::dm::{fill, op};
     pick_normalize_check(x, ids)?;
     let k = ids.cols;
     let scale_first = PROBE_PICK_NORMALIZE_SCALE_FIRST.load(std::sync::atomic::Ordering::Relaxed);
@@ -8227,11 +8227,12 @@ fn pick_normalize_jobs(
         let mut req = crate::l1::Requirements::new(1);
         let align = tt_isa::dram::ALIGN;
         req.scratch("pick indices", TILE_SLOT, align, 0..1);
-        req.scratch("pick source", TILE_SLOT, align, 0..1);
-        for (index_column, picked_column) in &PICK_COLUMN_NAMES[..k] {
-            req.scratch(index_column, TILE_SLOT, align, 0..1);
-            req.scratch(picked_column, TILE_SLOT, align, 0..1);
-        }
+        req.scratch(
+            "pick source",
+            PICK_SOURCE_TILES as u64 * TILE_SLOT,
+            align,
+            0..1,
+        );
         for name in [
             "picks",
             "pick sum",
@@ -8257,8 +8258,6 @@ fn pick_normalize_jobs(
         "pick out",
     ]
     .map(|n| l1.addr(n));
-    let column_idx: Vec<u64> = (0..k).map(|j| l1.addr(PICK_COLUMN_NAMES[j].0)).collect();
-    let column_out: Vec<u64> = (0..k).map(|j| l1.addr(PICK_COLUMN_NAMES[j].1)).collect();
     let planned_reduce =
         reduce::plan_layout(1, 1).map_err(|e| TensorError::Shape(e.to_string()))?;
     let reduction = |from: u64, to: u64| {
@@ -8330,29 +8329,12 @@ fn pick_normalize_jobs(
             (true, v) if v != 0 => v,
             _ => 32,
         };
-        // Column `from` of tile `a`'s rows to column `to` of tile `b`, a face's rows a copy.
-        let column = |a: u64, from: usize, b: u64, to: usize| {
-            (0..rows.div_ceil(16)).map(move |half| {
-                let at =
-                    |t: u64, c: usize| (t + TILE_DATA + 4 * face_index(16 * half, c) as u64) as u32;
-                [
-                    op::COPY_WORDS,
-                    at(a, from),
-                    at(b, to),
-                    (rows - 16 * half).min(16) as u32,
-                    64,
-                    64,
-                    0,
-                    0,
-                ]
-            })
-        };
         let mut gather = Vec::new();
         if from.is_none() {
             gather.push(read(ids.tile(r, 0), idx_at));
         }
         gather.extend([
-            // Every datum but the picks' `[rows, k]`, which the column copies write.
+            // Every datum but the picks' `[rows, k]`, which the picks write.
             [
                 op::FILL,
                 0,
@@ -8364,32 +8346,29 @@ fn pick_normalize_jobs(
                 0,
             ],
         ]);
-        for (j, &c) in column_idx.iter().enumerate() {
-            gather.extend(column(idx_at, j, c, 0));
-        }
-        for t in 0..tiles {
-            let src_at = match from {
-                Some([_, source]) => source + t as u64 * TILE_SLOT,
+        // Each group of up to `PICK_SOURCE_TILES` source tiles, consecutive in L1, one pick of
+        // all `k` index columns into the picks' same columns (`op::INDEX_PICK`).
+        for t0 in (0..tiles).step_by(PICK_SOURCE_TILES) {
+            let n = (tiles - t0).min(PICK_SOURCE_TILES);
+            let at = match from {
+                Some([_, source]) => source + t0 as u64 * TILE_SLOT,
                 None => {
-                    gather.push(read(x.tile(r, t), src_at));
+                    for t in 0..n {
+                        gather.push(read(x.tile(r, t0 + t), src_at + t as u64 * TILE_SLOT));
+                    }
                     src_at
                 }
             };
-            for (&c, &o) in column_idx.iter().zip(&column_out) {
-                gather.push([
-                    op::INDEX_PICK,
-                    c as u32,
-                    src_at as u32,
-                    o as u32,
-                    x.cols as u32,
-                    (t * 32) as u32,
-                    rows as u32,
-                    4,
-                ]);
-            }
-        }
-        for (j, &o) in column_out.iter().enumerate() {
-            gather.extend(column(o, 0, picks_at, j));
+            gather.push([
+                op::INDEX_PICK,
+                idx_at as u32,
+                at as u32,
+                picks_at as u32,
+                x.cols as u32,
+                (t0 * 32) as u32,
+                rows as u32,
+                tt_isa::dm::index_pick_flags(4, k as u32, n as u32),
+            ]);
         }
         let mut job = vec![Step::List {
             what: "pick gather",
@@ -8457,25 +8436,9 @@ fn pick_normalize_jobs(
     Ok(jobs)
 }
 
-/// The L1 slot names of [`pick_normalize_rows`]' index columns and picked columns.
-const PICK_COLUMN_NAMES: [(&str, &str); crate::index::PICK_MANY_MAX] = [
-    ("pick index column 0", "picked column 0"),
-    ("pick index column 1", "picked column 1"),
-    ("pick index column 2", "picked column 2"),
-    ("pick index column 3", "picked column 3"),
-    ("pick index column 4", "picked column 4"),
-    ("pick index column 5", "picked column 5"),
-    ("pick index column 6", "picked column 6"),
-    ("pick index column 7", "picked column 7"),
-    ("pick index column 8", "picked column 8"),
-    ("pick index column 9", "picked column 9"),
-    ("pick index column 10", "picked column 10"),
-    ("pick index column 11", "picked column 11"),
-    ("pick index column 12", "picked column 12"),
-    ("pick index column 13", "picked column 13"),
-    ("pick index column 14", "picked column 14"),
-    ("pick index column 15", "picked column 15"),
-];
+/// The source tiles one of [`pick_normalize_rows`]' picks reads (`op::INDEX_PICK`'s `tiles`):
+/// a `[rows, 256]` row of tiles a pick, its slots 32 KiB of L1.
+const PICK_SOURCE_TILES: usize = 8;
 
 /// Rotary position embedding in the rotate-half layout, as one op: `x cos + rotate(x) sin` over
 /// the `[rows, cols]` block `x`, whose columns are heads of `head` columns each, `cos` and `sin`

@@ -191,6 +191,8 @@ fn cases() -> Vec<Case> {
         (3, 100, 2, Some(1e-6), Some(1.0)),
         (5, 256, 16, both.0, Some(0.37)),
         (2, 33, 4, both.0, both.1),
+        // More source tiles than one pick reads (16, ragged: picks of 8 and 8 tiles).
+        (3, 500, 8, both.0, both.1),
         // Several tile rows, the last ragged (a chunk's tokens).
         (40, 128, 8, both.0, both.1),
         (32, 64, 8, None, None),

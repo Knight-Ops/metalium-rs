@@ -669,6 +669,68 @@ mod tail {
         });
     }
 
+    /// The tail's device time at Inkling's shape (`[1, 128]`, k 8), under `--profile` on silicon:
+    /// the top-k alone, the pick alone, then the one op, 30 of each (MEASURE: host medians).
+    #[test]
+    fn the_tail_s_time() {
+        with_session(|s| {
+            #[cfg(feature = "silicon")]
+            let profile = std::env::var_os("TT_PROFILE").map(std::path::PathBuf::from);
+            #[cfg(feature = "silicon")]
+            if profile.is_some() {
+                s.profile_mode(Some(burn_tt::profile::options_from_env()))
+                    .unwrap();
+            }
+            let source = s.upload(&scores(0, 1, 128, 3), 1, 128).unwrap();
+            let ids = s.top_k_ids(&source, 8).unwrap();
+            let mut times = [Vec::new(), Vec::new(), Vec::new()];
+            for _ in 0..30 {
+                let t = std::time::Instant::now();
+                let i = s.top_k_ids(&source, 8).unwrap();
+                times[0].push(t.elapsed().as_secs_f64() * 1e6);
+                s.free(i).unwrap();
+            }
+            for _ in 0..30 {
+                let t = std::time::Instant::now();
+                let w = s
+                    .pick_normalize(&source, &ids, Some(1e-20), Some(2.5))
+                    .unwrap();
+                times[1].push(t.elapsed().as_secs_f64() * 1e6);
+                s.free(w).unwrap();
+            }
+            for _ in 0..30 {
+                let t = std::time::Instant::now();
+                let (i, w) = s
+                    .top_k_pick_normalize(&source, &source, 8, Some(1e-20), Some(2.5))
+                    .unwrap();
+                times[2].push(t.elapsed().as_secs_f64() * 1e6);
+                s.free(i).unwrap();
+                s.free(w).unwrap();
+            }
+            let median = |v: &mut Vec<f64>| {
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2]
+            };
+            let [a, b, c] = &mut times;
+            println!(
+                "MEASURE tail host us: top-k {:.1} pick {:.1} joined {:.1}",
+                median(a),
+                median(b),
+                median(c)
+            );
+            s.free(ids).unwrap();
+            s.free(source).unwrap();
+            #[cfg(feature = "silicon")]
+            if let Some(dir) = profile {
+                let r = s.profile_mode(None).unwrap().unwrap();
+                let name = |id: u64| format!("op{id}");
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("ops.tsv"), r.tsv(&name)).unwrap();
+                std::fs::write(dir.join("skew.tsv"), r.skew_tsv(&name)).unwrap();
+            }
+        });
+    }
+
     /// The pick's reordering (`tensor::probe_pick_normalize_scale_first`) in the one op is
     /// caught against the composition without it (a scale not a power of two: a power of two
     /// commutes with the division).

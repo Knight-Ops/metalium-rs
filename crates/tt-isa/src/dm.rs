@@ -568,8 +568,12 @@ pub mod op {
     pub const CHECK_FLAGS: u32 = 0x48;
     /// B selects one datum per row using resident I32 indices. All three slots
     /// are in L1: `[INDEX_PICK, indices, source, output, bound, first, rows,
-    /// datum_bytes]`. Source holds a 32-column chunk beginning at `first`.
-    /// Indices outside `0..bound` report DOMAIN before any indexed access.
+    /// flags]`, `flags` built by [`index_pick_flags`]: the datum's bytes (2 or 4),
+    /// the index columns `n` (column `c` of the indices picks into column `c` of
+    /// the output; 0 is 1) and the source's tiles `t` (0 is 1), consecutive slots
+    /// of the datum's tile holding columns `first..first + 32 t`. Indices outside
+    /// `0..bound` report DOMAIN before any indexed access; an index outside the
+    /// source's columns picks nothing.
     pub const INDEX_PICK: u32 = 0x49;
     /// Retired: `READ_ENCODED`, a GDDR read the host encoded and the card trusted on a checksum,
     /// deleted on 2026-11-28 with the fast read mode (`fast-reads`,
@@ -1121,6 +1125,12 @@ pub enum Transform {
     BroadcastCol0,
 }
 
+/// [`op::INDEX_PICK`]'s last word: a datum of `bytes` (2 or 4), `columns` index columns and
+/// `tiles` source tiles (each 1..=32).
+pub const fn index_pick_flags(bytes: u32, columns: u32, tiles: u32) -> u32 {
+    bytes | columns << 8 | tiles << 16
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Entry {
     IndexPick {
@@ -1131,6 +1141,10 @@ pub enum Entry {
         first: u32,
         rows: u32,
         bytes: u32,
+        /// Index columns, each picking into the output's same column (1..=32).
+        columns: u32,
+        /// The source's consecutive tiles (1..=32).
+        tiles: u32,
     },
     CopyWords {
         src: u32,
@@ -1451,21 +1465,30 @@ impl Entry {
             });
         }
         if w[0] == op::INDEX_PICK {
+            let (bytes, columns, tiles) = (
+                w[7] & 0xff,
+                ((w[7] >> 8) & 0xff).max(1),
+                ((w[7] >> 16) & 0xff).max(1),
+            );
             if w[4] == 0
                 || w[4] > i32::MAX as u32
                 || w[5] >= w[4]
                 || w[5] % 32 != 0
                 || w[6] == 0
                 || w[6] > 32
-                || !matches!(w[7], 2 | 4)
+                || !matches!(bytes, 2 | 4)
+                || columns > 32
+                || tiles > 32
+                || w[7] >> 24 != 0
             {
                 return Err(error::LENGTH);
             }
-            for (at, len) in [
-                (w[1], TILE_SLOT),
-                (w[2], if w[7] == 2 { BF16_TILE_SLOT } else { TILE_SLOT }),
-                (w[3], if w[7] == 2 { BF16_TILE_SLOT } else { TILE_SLOT }),
-            ] {
+            let slot = if bytes == 2 {
+                BF16_TILE_SLOT
+            } else {
+                TILE_SLOT
+            };
+            for (at, len) in [(w[1], TILE_SLOT), (w[2], slot * tiles as u64), (w[3], slot)] {
                 if at % 64 != 0
                     || (at as u64) < crate::l1::LISTED.base
                     || at as u64 + len > crate::l1::LISTED.end
@@ -1480,7 +1503,9 @@ impl Entry {
                 bound: w[4],
                 first: w[5],
                 rows: w[6],
-                bytes: w[7],
+                bytes,
+                columns,
+                tiles,
             });
         }
         if w[0] == op::RELEASED {
@@ -2674,6 +2699,9 @@ mod tests {
                 (6, 0),
                 (6, 33),
                 (7, 1),
+                (7, index_pick_flags(bytes, 33, 1)),
+                (7, index_pick_flags(bytes, 1, 33)),
+                (7, bytes | 1 << 24),
             ] {
                 let mut invalid = valid;
                 invalid[field] = value;
