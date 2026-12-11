@@ -158,6 +158,9 @@ At most 3-5 cards after each landed slice. Stop Phase B after 2 consecutive kill
 | 2026-12-11 | Card B3 (the message mixes' inputs made once) | Killed by the 1% line (-0.39% / -0.35%); code unmerged on `opt/card-b3` |
 | 2026-12-11 | Card B4 (a one-query step's position bias from gathered profile rows), one crate | Kept (-2.09% / -1.73%), landed under "Phase B without stops" |
 | 2026-12-11 | Card B5 (the one-query sinks as the projection's row) | Killed (+0.04% / +0.07%); code unmerged on `opt/card-b5`. Phase B ends at 5 cards |
+| 2026-12-11 | Slice 2 (`norm-rows`), two crates | Approved ("go ahead with slice 2") |
+| 2026-12-11 | Slice 2's L1 amendment (a one-row split writes its packed twin, `tt-kernels`) | Approved ("feel free to operate in tt-kernels as well, as long as tests pass afterwards") |
+| 2026-12-11 | `tt-kernels` in the loop's scope | Cards and approved slices may edit `tt-kernels` with its tests, no separate stop; written into `PROMPT.md` section 2 and both skills (`metalium-probes-and-gates.md`) |
 | 2026-12-10 | Slice 1's early stop | A focused debugging pass, more units than 8 and the firmware read worth testing |
 | 2026-12-09 | Gates | Light per card (the op's own gate, the ABBA on both configurations, toy tests); full set every 3 kept changes, daily, and before merging. Qwen3.5-4B and SmolLM2-1.7B are not must-run |
 | 2026-12-10 | Loop 2 | Two-tier loop (Phase A slices with spec sign-off, Phase B sweeps); this file and perfloop.py track it |

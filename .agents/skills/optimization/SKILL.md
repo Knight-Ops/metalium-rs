@@ -78,7 +78,9 @@ Escalate out of this skill when **any** of these is true:
 ### Phase 3A — Regime 1: Greedy Hill-Climbing Loop
 
 1. Isolate the bottleneck in a focused microbenchmark or single-op silicon gate first, then confirm on the end-to-end workload.
-2. Change **one** variable at a time without altering cross-layer L0–L3 contracts.
+2. Change **one** variable at a time without altering cross-layer L0–L3 contracts. A card may reach into
+   `tt-kernels` (an op's jobs, a session method, a tensor helper) beside `burn-tt` or the model, provided it runs
+   the `tt-kernels` tests in `references/metalium-probes-and-gates.md`; `tt-isa` and firmware changes escalate.
 3. Compare before/after using `cargo xtask bench-diff` (non-overlapping `p10..p90` spreads = real movement) or interleaved **ABBA** runs for small deltas (`< 3%`) to rule out thermal/window drift.
 4. Apply the kill line ruthlessly: land if it clears the bar without regressing other regimes (e.g., batch-1 vs. batched vs. prefill); otherwise kill and delete.
 

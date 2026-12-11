@@ -107,6 +107,17 @@ Layer-specific required gates:
 - **Arithmetic, routing, or execution-order changes:**
   - Training regression on card 0: `cargo xtask silicon --release --device 0 --filter step12_mnist`
   - Smoke suite: `cargo xtask silicon --smoke --release --device 0`
+- **`tt-kernels` changes** (in scope for tactical cards and approved slices, owner 2026-12-11; `tt-isa` and
+  `tt-firmware` are not):
+  - `cargo test -p tt-kernels --lib`.
+  - Every ttsim gate in `crates/tt-tests/tests` that exercises what changed, found with Scryer's `find_references` on
+    each changed function (or its name grepped there): `cargo test -p tt-tests --test <gate>`.
+  - New behaviour gets a ttsim gate before it reaches silicon: bit for bit against an independent oracle (the host's
+    layout, or the path it replaces), with a negative control (a `#[doc(hidden)]` probe) the gate is shown to catch.
+  - If `mover.rs` changed: step172/step173 (above). Barrier, graph-join or scheduler changes: the workload's own
+    silicon gate on card 0 as well, before any timing.
+  - The silicon clippy build (`cargo clippy --workspace --all-targets --features tt-tests/silicon -- -D warnings`;
+    the commit hooks run it).
 - **Burn op/routing changes (`crates/burn-tt`):**
   - `cargo xtask conformance --release` (must match `crates/burn-tt-conformance/expected-failures.toml`).
 - **Generated files:** Never hand-edit; regenerate via `cargo xtask gen-cfg|gen-isa|gen-burn-ops|burn-coverage` and verify with `--check`.

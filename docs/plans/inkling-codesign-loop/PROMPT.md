@@ -44,8 +44,18 @@ You are running a two-tier performance loop for Inkling 2 Mini on `metalium-rs`.
 - **Gates.**
   - **Light, per change:** the op's own `stepNNN` gate (ttsim first for new mover or firmware behaviour, then card 0), the ABBA on both configurations, and the toy and unit tests it touches.
   - **Full** (`$L gates full`: `step278_inkling`, `silicon_tp_inkling`, `silicon_serve::inkling_serves_on_two_cards`, `step12_mnist`, Qwen4's four layers, conformance): after every landed slice, every 3 kept changes, daily, and before any merge. The greedy loop's last card (C2u) has not had its full set yet, so run it with the first landing.
-  - **Extra:** `burn-tt` changes need conformance. `mover.rs` needs `step172_encoded_reads` and `step173_mover_differential`. Firmware changes need the firmware lint with and without `--features profile`.
+  - **Extra:** `burn-tt` changes need conformance. `tt-kernels` changes need its tests (below). `mover.rs` needs `step172_encoded_reads` and `step173_mover_differential`. Firmware changes need the firmware lint with and without `--features profile`.
   - Run gates without `--include-ignored`.
+- **`tt-kernels` is in scope** (owner, 2026-12-11). Phase B cards and approved slices may change `tt-kernels` beside
+  `tt-models` and `burn-tt` without stopping for approval: it does not count as an extra crate for Phase A's
+  checkpoint (step 4), and an approved slice may extend into it without an amendment. Its tests, all passing before
+  any timing:
+  - `cargo test -p tt-kernels --lib`;
+  - every ttsim gate in `crates/tt-tests/tests` that exercises the changed functions (Scryer's `find_references`);
+  - new behaviour gated on ttsim first: bit for bit against the path it replaces or the host's layout, with a
+    negative control the gate is shown to catch;
+  - `mover.rs`: step172/step173; barriers, graph joins or the scheduler: step278's toy tests on card 0 too.
+  `tt-isa` and `tt-firmware` changes still stop for approval. List the tests run in the step's report.
 - **Firmware budget.** `$L fw-size` must stay at or above 128 B free in every profile-set image and 512 B in every release-set image. Today the least room is 252 B in the profile set (`role_t1`) and 1,904 B in the release set.
 
 ## 3. Phase A: a co-design slice (`codesign-optimization`)
@@ -71,7 +81,8 @@ You are running a two-tier performance loop for Inkling 2 Mini on `metalium-rs`.
    - numeric **Structural Gates** (ops a visit, barriers a visit, host syncs = 0, the gate's bit-for-bit oracle);
    - the predicted end-to-end gain and its kill line.
    Put the spec in `docs/plans/inkling-codesign-loop.md` §3 (or a linked file).
-4. **CHECKPOINT: stop and ask the owner to approve the spec** before writing code in more than one crate. If you are running under `/loop`, stop scheduling wakeups until the owner answers.
+4. **CHECKPOINT: stop and ask the owner to approve the spec** before writing code in more than one crate (`tt-kernels`
+   does not count, section 2). If you are running under `/loop`, stop scheduling wakeups until the owner answers.
 5. **Once approved, work on `opt/slice-<slug>`.** Do not gate intermediate commits on end-to-end latency. Gate them in order on:
    1. `$L fw-size` (128 B profile / 512 B release);
    2. the micro-harness's correctness (bit for bit, under the stated contract) and the spec's Structural Gates;

@@ -65,6 +65,12 @@ Before editing code across crates, write a concise **L0–L3 Contract Spec** (us
 
 **Pause for explicit user sign-off on the L0–L3 Contract Spec before implementing.**
 
+`tt-kernels` is in scope without a separate sign-off (owner, 2026-12-11): an approved slice may extend into it, and
+it does not count as an extra crate for this checkpoint, provided the change runs the `tt-kernels` tests in
+`../optimization/references/metalium-probes-and-gates.md` (unit tests, the ttsim gates that exercise it, a new ttsim
+gate with a negative control for new behaviour). Name it in the spec's L1–L3 lines when it is foreseen; record it in
+the slice's results when it is not. Changes to `tt-isa` or `tt-firmware` still need the sign-off.
+
 ---
 
 ## Phase 2: Build & Gate One Narrow Vertical Slice
