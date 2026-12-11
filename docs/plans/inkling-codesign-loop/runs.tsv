@@ -42,3 +42,11 @@ date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
 2026-12-11 02:48	1796957131	5c404aaee7d6+dirty		gate	qwen4_four_layers		gate set full						PASS	target/perfloop/gates-full/qwen4_four_layers.log
 2026-12-11 02:57		5c404aaee7d6+dirty		gate	conformance		gate set full						PASS	target/perfloop/gates-full/conformance.log
 2026-12-11 03:05	1796957923	f68ac36aec94	one	profile	slice1-audit		slice 1 secondary-cliff audit: profile and space report	TT_SPACE_REPORT=1	173.735	114.011	196.022	93	PASS	target/perfloop/slice1-audit/one-profile.log
+2026-12-11 03:15	1796958765	5fd7c148b2ce	one	bench	b1-off		card B1 BAAB, arm A		62.539	62.504	62.569	93	PASS	target/perfloop/b1-off/one-bench.log
+2026-12-11 03:19	1796958984	5fd7c148b2ce	one	bench	b1-off		card B1 BAAB, arm A		62.515	62.467	62.549	93	PASS	target/perfloop/b1-off/one-bench-2.log
+2026-12-11 03:34	1796959758	5fd7c148b2ce	two	bench	b1-off		card B1 BAAB, arm A		67.868	67.842	68.078	93	PASS	target/perfloop/b1-off/two-bench.log
+2026-12-11 03:39	1796960101	5fd7c148b2ce	two	bench	b1-off		card B1 BAAB, arm A		68.063	68.025	68.108	93	PASS	target/perfloop/b1-off/two-bench-2.log
+2026-12-11 03:11	1796958539	5c643ae64720	one	bench	b1-on		card B1 BAAB, arm B		62.343	62.296	62.407	93	PASS	target/perfloop/b1-on/one-bench.log
+2026-12-11 03:22	1796959203	5c643ae64720	one	bench	b1-on		card B1 BAAB, arm B		62.358	62.316	62.400	93	PASS	target/perfloop/b1-on/one-bench-2.log
+2026-12-11 03:28	1796959421	5c643ae64720	two	bench	b1-on		card B1 BAAB, arm B		67.801	67.759	67.901	93	PASS	target/perfloop/b1-on/two-bench.log
+2026-12-11 03:45	1796960443	5c643ae64720	two	bench	b1-on		card B1 BAAB, arm B		67.917	67.816	67.968	93	PASS	target/perfloop/b1-on/two-bench-2.log

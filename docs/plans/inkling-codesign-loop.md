@@ -58,7 +58,8 @@ Update this block at every step. It is the first thing a resumed session reads.
   profiled, `TT_SPACE_REPORT=1`): the fullest unit's program cache holds 174.7 of 240 KiB in the decode traces (72.8%,
   was 68%) and 212.6 in the prefill chunks (88.6%, was 83%): 27 KiB left, the watch item for the next joined ops;
   fw-size: dm_b's profile image 80 bytes under its slot. Traced, the joined tail is 35.2 us a visit (24 a step,
-  0.85 ms, 2.8%), the scores op 20.0. Next: Phase B, card B1 (built on `opt/card-b1`).
+  0.85 ms, 2.8%), the scores op 20.0. **Phase B, card B1 killed** (-0.28% one card, -0.16% two; §4). Next: card
+  B2 from the §2 queue.
 - **Baseline:** 64.087 ms one card (`1796920567`), 69.276 ms two cards (`1796919699`). Code at `20d5481`.
 - **Last dossier:** `2026-12-10` (inkling-loop.md 1.7; dossiers.tsv rows 1-2). Gap ratio 7.3x / 7.2x; bucket C
   29.7% / 27.8%. Not converged.
@@ -108,13 +109,14 @@ At most 3-5 cards after each landed slice. Stop Phase B after 2 consecutive kill
 
 | Card | After slice | Prediction | ABBA one / two (runs) | Gates | Keep / kill |
 |---|---|---|---|---|---|
-| B1: the pick's normalisation (sum, `+eps`, divide, `x scale`) as one one-tile kernel | 1 | ~12 us a visit of handshakes, ~-0.6 ms a step (~0.9%) | - | - | next |
+| B1: the pick's normalisation (sum, `+eps`, divide, `x scale`) as one one-tile kernel (an `sfpu::chain`: a `SUM_COLS` link, staged `DIV` linkable; `opt/card-b1`, `5c643ae`, unmerged) | 1 | ~12 us a visit of handshakes; 24 visits a step (the audit), so ~-0.3 ms (~0.5%) | one **-0.18 ms (-0.28%)**, 62.343 / 62.358 against 62.539 / 62.515 (`1796958539`-`1796959203`); two -0.11 ms (-0.16%), 67.801 / 67.917 against 67.868 / 68.063 (`1796959421`-`1796960443`) | ttsim step323, step324, chain unit tests (mutation-checked); card 0 step324 (`1796958472`) | **killed 2026-12-11**: under 1% (~7 us a visit, the handshakes overlap more than predicted) |
 
 ## 5. Approvals and decisions
 
 | Date | What | Decision (owner) |
 |---|---|---|
 | 2026-12-09 | Kill line | 1% end to end, rank cards by ROI (not the skill's 3%) |
+| 2026-12-11 | Card B1 (the pick's normalisation as one kernel) | Killed by the 1% line (-0.28% / -0.16%); code unmerged on `opt/card-b1` |
 | 2026-12-10 | Slice 1's early stop | A focused debugging pass, more units than 8 and the firmware read worth testing |
 | 2026-12-09 | Gates | Light per card (the op's own gate, the ABBA on both configurations, toy tests); full set every 3 kept changes, daily, and before merging. Qwen3.5-4B and SmolLM2-1.7B are not must-run |
 | 2026-12-10 | Loop 2 | Two-tier loop (Phase A slices with spec sign-off, Phase B sweeps); this file and perfloop.py track it |
