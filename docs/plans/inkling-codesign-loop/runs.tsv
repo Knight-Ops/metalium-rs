@@ -41,3 +41,4 @@ date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
 2026-12-11 02:45	1796957115	5c404aaee7d6+dirty		gate	step12_mnist		gate set full						PASS	target/perfloop/gates-full/step12_mnist.log
 2026-12-11 02:48	1796957131	5c404aaee7d6+dirty		gate	qwen4_four_layers		gate set full						PASS	target/perfloop/gates-full/qwen4_four_layers.log
 2026-12-11 02:57		5c404aaee7d6+dirty		gate	conformance		gate set full						PASS	target/perfloop/gates-full/conformance.log
+2026-12-11 03:05	1796957923	f68ac36aec94	one	profile	slice1-audit		slice 1 secondary-cliff audit: profile and space report	TT_SPACE_REPORT=1	173.735	114.011	196.022	93	PASS	target/perfloop/slice1-audit/one-profile.log

@@ -54,8 +54,11 @@ Update this block at every step. It is the first thing a resumed session reads.
   `TT_ROUTE_JOINED` (retired at landing): one card **-0.99 ms (-1.56%)**, 62.49 ms (`1796948158`-`1796948694`); two
   cards **-0.80 ms (-1.16%)**, 67.95 (`1796948963`-`1796949830`); the 56-token prefill -36 ms (-1.77%,
   `1796950219`-`1796950797`). Both arms carry the new `INDEX_PICK`. The full gate set on `5c404aa` passes (2026-12-11):
-  step278_inkling 12/12 (`1796951278`), silicon_tp_inkling 2/2 (`1796954852`), silicon_serve on two cards (`1796955975`), step12_mnist 8/8 (`1796957115`), Qwen4's four layers on two cards (`1796957131`) and Burn conformance (no unexpected result). Merged into `inkling-loop` (fast-forward). Next: the secondary-cliff audit's profile and space report,
-  then Phase B (card B1 built on `opt/card-b1`).
+  step278_inkling 12/12 (`1796951278`), silicon_tp_inkling 2/2 (`1796954852`), silicon_serve on two cards (`1796955975`), step12_mnist 8/8 (`1796957115`), Qwen4's four layers on two cards (`1796957131`) and Burn conformance (no unexpected result). Merged into `inkling-loop` (fast-forward). **Secondary-cliff audit** (`1796957923`, one card,
+  profiled, `TT_SPACE_REPORT=1`): the fullest unit's program cache holds 174.7 of 240 KiB in the decode traces (72.8%,
+  was 68%) and 212.6 in the prefill chunks (88.6%, was 83%): 27 KiB left, the watch item for the next joined ops;
+  fw-size: dm_b's profile image 80 bytes under its slot. Traced, the joined tail is 35.2 us a visit (24 a step,
+  0.85 ms, 2.8%), the scores op 20.0. Next: Phase B, card B1 (built on `opt/card-b1`).
 - **Baseline:** 64.087 ms one card (`1796920567`), 69.276 ms two cards (`1796919699`). Code at `20d5481`.
 - **Last dossier:** `2026-12-10` (inkling-loop.md 1.7; dossiers.tsv rows 1-2). Gap ratio 7.3x / 7.2x; bucket C
   29.7% / 27.8%. Not converged.
