@@ -9914,12 +9914,11 @@ pub fn sum_products_rows(
         .map_err(|e| TensorError::Shape(e.to_string()))?;
     let l1 = crate::l1::Placed::new(req, plan, 0);
     let layout = ProductsLayout::placed(kq, &l1);
-    let split = PRODUCTS_SPLIT_PROBE.with(|c| c.get());
     let fin = finish(ReduceOp::Sum, Axis::Rows);
     let out = DramTensor::alloc(alloc, 1, w.cols)?;
     let ro = out.tensor_ref();
-    // The roles of chunk `k` of a column in half `h`, by the face columns it sums.
-    let roles = |k: usize, h: usize, faces: [bool; 2], at: &[[u64; 2]]| {
+    // The roles of chunk `k` of a column in half `h`, its tiles where `at` says.
+    let roles = |k: usize, h: usize, at: &[[u64; 2]]| {
         let tiles = chunks[k].clone();
         let last = k + 1 == chunks.len();
         let mut inputs = Vec::new();
@@ -9928,7 +9927,7 @@ pub fn sum_products_rows(
         }
         for n in tiles.clone() {
             let v = if n + 1 == rt { valid } else { 32 };
-            inputs.push(accumulate_products_in_order(n == 0, n + 1 == rt, v, faces));
+            inputs.push(accumulate_products_in_order(n == 0, n + 1 == rt, v));
         }
         let pack_at = if last {
             layout.out_at
@@ -9946,18 +9945,8 @@ pub fn sum_products_rows(
             if last { &fin } else { &no_finish },
         )
     };
-    let pieces: Vec<(std::ops::Range<usize>, [bool; 2])> = if split {
-        (0..ct)
-            .flat_map(|c| [(c..c + 1, [true, false]), (c..c + 1, [false, true])])
-            .collect()
-    } else {
-        runs(ct, units, ct)
-            .into_iter()
-            .map(|r| (r, [true, true]))
-            .collect()
-    };
     let mut jobs = Vec::new();
-    for (run, faces) in pieces {
+    for run in runs(ct, units, ct) {
         let mut steps = Vec::new();
         let mut h = 0;
         for col in run {
@@ -9971,14 +9960,9 @@ pub fn sum_products_rows(
                 let x_slots: Vec<_> = tiles.clone().map(|r| x.tile(r, 0)).collect();
                 let (mut gather, w_at) = span_reads(&w_slots, layout.w_at[h])?;
                 let (x_reads, x_at) = span_reads(&x_slots, layout.x_at[h])?;
-                match PRODUCTS_SKIP_PROBE.with(|c| c.get()) {
-                    1 => {}
-                    2 => gather = x_reads,
-                    3 => gather.clear(),
-                    _ => gather.extend(x_reads),
-                }
+                gather.extend(x_reads);
                 let at: Vec<[u64; 2]> = w_at.into_iter().zip(x_at).map(|(w, x)| [w, x]).collect();
-                let (code, loops) = roles(k, h, faces, &at);
+                let (code, loops) = roles(k, h, &at);
                 let scatter = if k + 1 == chunks.len() {
                     vec![
                         [
@@ -10022,44 +10006,13 @@ pub fn sum_products_rows(
     Ok(Work { out, jobs, desc })
 }
 
-thread_local! {
-    static PRODUCTS_SPLIT_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static PRODUCTS_KQ_PROBE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static PRODUCTS_SKIP_PROBE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
-}
-
-/// Probe only: [`sum_products_rows`] skipping its column's reads (`1`) or its matrix's (`2`).
-/// Deleted with the finding.
-#[doc(hidden)]
-pub fn probe_products_skip(which: u8) {
-    PRODUCTS_SKIP_PROBE.with(|c| c.set(which));
-}
-
-/// Probe only (slice 1's debugging pass): [`sum_products_rows`] as one job a face column of each
-/// output tile, each writing its whole tile (the output is wrong; the device times are the
-/// measurement). Deleted with the finding.
-#[doc(hidden)]
-pub fn probe_products_split(on: bool) {
-    PRODUCTS_SPLIT_PROBE.with(|c| c.set(on));
-}
-
-/// Probe only: [`PRODUCTS_CHUNK`] replaced by `kq` (`0`: not). Deleted with the finding.
-#[doc(hidden)]
-pub fn probe_products_chunk(kq: usize) {
-    PRODUCTS_KQ_PROBE.with(|c| c.set(kq));
-}
-
 /// The most tile rows a chunk of [`sum_products_rows`] takes.
 pub const PRODUCTS_CHUNK: usize = 24;
 
 /// A column's `rt` tile rows as [`sum_products_rows`]' chunks: as few as [`PRODUCTS_CHUNK`]
 /// allows, of near-equal size, each at least three (a first input, a middle, a last).
 pub fn products_chunks(rt: usize) -> Vec<std::ops::Range<usize>> {
-    let kq = match PRODUCTS_KQ_PROBE.with(|c| c.get()) {
-        0 => PRODUCTS_CHUNK,
-        k => k,
-    };
-    let n = rt.div_ceil(kq).min(rt / 3).max(1);
+    let n = rt.div_ceil(PRODUCTS_CHUNK).min(rt / 3).max(1);
     (0..n).map(|i| i * rt / n..(i + 1) * rt / n).collect()
 }
 

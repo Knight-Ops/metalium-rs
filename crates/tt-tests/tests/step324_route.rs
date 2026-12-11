@@ -331,25 +331,8 @@ mod products {
                 t[t.len() / 2]
             };
             let c = median(s, false);
-            let mut line = format!("MEASURE scores host us: composed {c:.1}");
-            // The chunk sizes, then the face split at 12.
-            for (kq, split, skip) in [
-                (24, false, 0),
-                (24, false, 1),
-                (24, false, 2),
-                (24, false, 3),
-                (12, false, 0),
-            ] {
-                tt_kernels::tensor::probe_products_chunk(kq);
-                tt_kernels::tensor::probe_products_split(split);
-                tt_kernels::tensor::probe_products_skip(skip);
-                let t = median(s, true);
-                line += &format!(", chunk {kq} split {split} skip {skip} {t:.1}");
-            }
-            tt_kernels::tensor::probe_products_skip(0);
-            tt_kernels::tensor::probe_products_chunk(0);
-            tt_kernels::tensor::probe_products_split(false);
-            println!("{line}");
+            let j = median(s, true);
+            println!("MEASURE scores host us: composed {c:.1}, one op {j:.1}");
             #[cfg(feature = "silicon")]
             if let Some(dir) = profile {
                 let r = s.profile_mode(None).unwrap().unwrap();

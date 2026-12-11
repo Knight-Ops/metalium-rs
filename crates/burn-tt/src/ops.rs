@@ -5481,37 +5481,23 @@ pub(crate) fn pick_normalize_native(
     ))
 }
 
-/// Whether a router runs joined (`docs/plans/inkling-codesign-loop/slice-1-router.md`): its scores
-/// -- `(x * w).sum_dim(0)`, `x` a column -- as one op on `Tt`'s fusion stream
-/// (`fusion::chain::SUM_PRODUCTS`, `Session::sum_products_rows`, L0 and L1), and its top-k with the
-/// pick normalised as one ([`top_k_pick_normalize`], L3). On unless `TT_ROUTE_JOINED=0`, the
-/// slice's temporary A/B knob (deleted when the slice lands or is killed, ADR 0002); gates
-/// compare through [`set_route_joined`]. `0` unread, `1` on, `2` off.
-static ROUTE_JOINED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Whether a router runs joined (`docs/plans/inkling-codesign-loop/slice-1-router.md`, Inkling
+/// loop 2's slice 1, landed 2026-12-11): its scores -- `(x * w).sum_dim(0)`, `x` a column -- as one
+/// op on `Tt`'s fusion stream (`fusion::chain::SUM_PRODUCTS`, `Session::sum_products_rows`), and
+/// its top-k with the pick normalised as one ([`top_k_pick_normalize`]). On; off only for gates'
+/// comparisons ([`set_route_joined`]).
+static ROUTE_JOINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// [`ROUTE_JOINED`]: whether a router runs joined.
 pub fn route_joined() -> bool {
-    use std::sync::atomic::Ordering;
-    match ROUTE_JOINED.load(Ordering::Relaxed) {
-        0 => {
-            let on = std::env::var("TT_ROUTE_JOINED").map_or(true, |v| v != "0");
-            let _ = ROUTE_JOINED.compare_exchange(
-                0,
-                if on { 1 } else { 2 },
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            );
-            ROUTE_JOINED.load(Ordering::Relaxed) == 1
-        }
-        v => v == 1,
-    }
+    ROUTE_JOINED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Turn a router's joined ops on or off, process-wide ([`ROUTE_JOINED`]). For gates' and benches'
 /// A/B. Dev-facing.
 #[doc(hidden)]
 pub fn set_route_joined(on: bool) {
-    ROUTE_JOINED.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
+    ROUTE_JOINED.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// `(x * w).sum_dim(0)`, `x` a `[rows, 1]` column broadcast across `w` `[rows, cols]`, as one op

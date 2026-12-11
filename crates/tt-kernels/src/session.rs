@@ -10116,7 +10116,7 @@ impl<T: Transport> Session<T> {
         x: &DramTensor,
     ) -> Result<DramTensor, TensorError> {
         let [_, ct] = w.grid();
-        let units = self.spread_for(2 * ct).clamp(1, 2 * ct);
+        let units = self.spread_for(ct).clamp(1, ct);
         let work = tensor::sum_products_rows(&mut self.dram_state()?.alloc, w, x, units)?;
         let units = units.min(work.jobs.len());
         let out = self.execute_on(work, units, RESET_BUDGET)?;

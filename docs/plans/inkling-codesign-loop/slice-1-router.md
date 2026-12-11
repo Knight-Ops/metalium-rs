@@ -191,3 +191,29 @@ kill. Per-commit end-to-end gating suspended until step 5 (codesign skill, Phase
   (a firmware change, step172/173: x 144 KB a unit) bring the scores run to ~30-40 us; the router to ~104 us a
   visit, -38 us x 48 = ~-1.6 ms a step (~2.5%) if the tail and copy stay as measured. The tail's 39 us of waiting
   for 29 KB is not understood; it would be diagnosed first.
+- **Debugging pass (2026-12-10/11, the owner's go-ahead).** Card 0, eager micro-harness (`step324_route::products::the_one_op_s_time`,
+  `::tail::the_tail_s_time` under `cargo xtask silicon --profile`: kernels + control + data, medians of 30), then traced:
+  - **The scores op, chunked and batched** (`9df8171`): 24 tile rows a chunk, double-buffered (`Step::Kernel { half }`),
+    the running sums raw in L1; four blocks a transpose. 73 us unchunked to 46.6 (chunks of 24); 12 gives 50.3, 8 gives
+    56.7. With no reads at all it is 33.0 (push 30.3): the math floor is per tile (two unpacks, the handshakes, x's
+    broadcast), not per column, so more units hardly help: the 8-way face split gives 49.6, and a 16-way split cannot
+    write its outputs whole (alternate columns). Traced (`1796946157`): the scores run 61.8 us (from 87.7), the router
+    ~131 us a visit against ~142 off.
+  - **ABBA, one card** (`1796946770`-`1796947319`): -0.814 ms (-1.27%), spreads apart: the first reading over the line.
+  - **The firmware face read is a dead end:** a unit's read rate is its entries' count (~0.33 us an entry), so reading
+    x's faces 0 and 2 as 1 KB entries is slower than whole tiles.
+  - **Span reads** (`span_reads`): a chunk's tiles grouped by channel, each run of consecutive slots one read of up to
+    16 KiB, the unpacker addressed a tile (48 reads a chunk to ~16). 46.6 to 38.9 us; no x reads 35.9, no W 36.1, none
+    32.8: the reads are now nearly hidden.
+  - **The tail's pick:** 49 mover entries (8 index-column copies, 32 `INDEX_PICK`s, 8 picked-column copies), ~30 us of
+    data. `INDEX_PICK` now takes `k` index columns over up to 32 consecutive source tiles in one entry
+    (`dm::index_pick_flags`; old encodings unchanged; dm_b's profile image 80 bytes under its slot): the pick is one
+    entry a group of 8 tiles. Pick alone 29.6 to 18.4 us of data, the joined tail 38.8 to 28.0. step323 (a new 16-tile
+    case: two groups), step324, step237 (old encodings) and the mover gates step172/173 pass; card 0: step324's tail,
+    step237.
+  - **Left in the tail:** the normalisation is four one-tile kernels (sum, + eps, divide, x scale), ~4 us of handshakes
+    each; one kernel would save ~12 us a visit.
+- **ABBA with span reads and the one-entry pick** (`23279fd`; both arms carry the new pick, so the delta understates
+  the slice against the loop's base): one card (BFP4) **-0.989 ms (-1.56%)**, 62.526 / 62.463 against 63.493 / 63.475,
+  `1796948158`-`1796948694`; two cards (BFP8, `tp:0,1`) **-0.796 ms (-1.16%)**, 67.967 / 67.933 against 68.747 / 68.746,
+  `1796948963`-`1796949830`. Spreads apart in both: the slice clears the kill line.

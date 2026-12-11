@@ -309,14 +309,6 @@ pub fn accumulate_squares_in_order(first: bool, valid: u32) -> Vec<Instruction> 
 
 std::thread_local! {
     static PRODUCTS_REVERSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static PRODUCTS_NO_BROADCAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Probe only (slice 1's debugging pass): [`accumulate_products_in_order`] without x's broadcast
-/// (wrong sums; the device time is the measurement). Deleted with the finding.
-#[doc(hidden)]
-pub fn probe_products_no_broadcast(on: bool) {
-    PRODUCTS_NO_BROADCAST.with(|r| r.set(on));
 }
 
 /// Gate-only negative control of [`accumulate_products_in_order`]: each four-row group's rows
@@ -332,8 +324,7 @@ pub fn probe_products_reversed(on: bool) {
 const PRODUCTS_ACC: u32 = 4;
 
 /// The column sums of one tile pair's products, in order: `w` at `A_ROW`, `x` a column at `B_ROW`
-/// (its column 0; the other columns are not read), for the tile's first `valid` rows, over the
-/// face columns `faces` (`[columns 0..16, columns 16..32]`). Bit for bit what `MUL` with `x`
+/// (its column 0; the other columns are not read), for the tile's first `valid` rows. Bit for bit what `MUL` with `x`
 /// broadcast by column ([`super::ops::Broadcast::Col`]) stores, read back by
 /// [`accumulate_in_order`]: column 0 copied across as `broadcast_col0` copies it (raw bits), each
 /// product `w x` by the same `SFPMUL`, stored to `Dst` as FP32 and loaded back as FP32 (the store's
@@ -346,29 +337,18 @@ const PRODUCTS_ACC: u32 = 4;
 /// [`accumulate_in_order`]'s transposes and adds, whose sums use one lane row of four. The sums run
 /// at [`PRODUCTS_ACC`] from the `first` input (which zeroes the accumulator tile) to the `last`,
 /// which moves them to row 0 of their blocks, where [`finish`] and the packer read them, and zeroes
-/// rows 4..8 again. The other face column's sums, when `faces` leaves one out, are left as `first`
-/// zeroed them. `docs/plans/inkling-codesign-loop/slice-1-router.md`.
-pub fn accumulate_products_in_order(
-    first: bool,
-    last: bool,
-    valid: u32,
-    faces: [bool; 2],
-) -> Vec<Instruction> {
+/// rows 4..8 again. `docs/plans/inkling-codesign-loop/slice-1-router.md`.
+pub fn accumulate_products_in_order(first: bool, last: bool, valid: u32) -> Vec<Instruction> {
     use super::kernel::B_ROW;
-    assert!(faces.iter().any(|&f| f), "no face column");
     let mut p = Program::with_policy(LoopPolicy::Unrolled);
     let acc = |r: u32| OUT_ROW + r;
     // The tile's eight-column blocks, by their offset in a four-row group: register `k` of a
     // group's loads holds block `k`.
-    let blocks: Vec<u32> = [(faces[0], [0, 2]), (faces[1], [16, 18])]
-        .into_iter()
-        .filter(|f| f.0)
-        .flat_map(|f| f.1)
-        .collect();
+    let blocks = [0, 2, 16, 18];
     let regs = [LReg::L0, LReg::L1, LReg::L2, LReg::L3];
     // Column 0 of `x` across its rows' lanes: `broadcast_col0`'s loads and rotations, stored once
     // a group (every block's rows meet the same `x`).
-    if !PRODUCTS_NO_BROADCAST.with(|r| r.get()) {
+    {
         let bases: Vec<u32> = row_offsets(32)
             .into_iter()
             .filter(|o| o % 4 == 0 && o % 32 < 16)
