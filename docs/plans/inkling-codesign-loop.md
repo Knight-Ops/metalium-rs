@@ -50,8 +50,11 @@ Update this block at every step. It is the first thing a resumed session reads.
 - **Now:** cycle 2, Phase A, step 1. The stall dossier after slice 1 and its Phase B (`dossier-2026-12-11`, section 6):
   one card **58.659 ms**, two **64.013** (-8.5% / -7.6% since the last dossier); gap ratio 6.64x / 6.62x, bucket C
   32.4% / 28.9%: **not converged**. Section 2 re-ranked: norms joined into their neighbours first, the short
-  convolutions' windows without their `cat` second. Next: bound row N1 from the profile, then draft slice 2's spec
-  for the owner's approval (no code in more than one crate before it).
+  convolutions' windows without their `cat` second. N1 bounded: every norm free **-7.74 ms (-13.2%)** one card
+  (`1796989983`, timing only). **Slice 2 spec drafted, waiting for the owner's approval:**
+  [slice-2-norm-rows.md](inkling-codesign-loop/slice-2-norm-rows.md) (a row of a multi-row result moved as a row, not
+  repacked per element, in front of 75 norms a step; the gates' `unit(h)` made once a visit; `tt-models` and
+  `burn-tt`; predicted -1.5 to -2.9 ms one card).
 - **Cycle 1 (slice 1, then Phase B):** Phase A, step 6: slice 1 (`router`, [slice-1-router.md](inkling-codesign-loop/slice-1-router.md)) **kept,
   2026-12-11**, after the early stop (2026-12-10) and the owner's go-ahead for a debugging pass: the scores op chunked
   (24 tile rows, double-buffered), four blocks a transpose, its tiles read as channel spans (`span_reads`); the tail's
@@ -103,7 +106,7 @@ their history):
 
 | # | Ceiling | Evidence | Bound now | Status |
 |---|---|---|---|---|
-| N1 | **Norms joined into their neighbours** (row 4's fusion flushes at norms; generic: any decoder) | norms 8.64 ms (475 ops, ~18 us each), the largest class on one card (8.85 / 492 on two). B2: removing the repack before each head's norm (its last boundary) gave ~19 us an op removed | half the norms joined at B2's ~19 us: ~4.5 ms (~7.7%); at B3's ~5 us: ~1.2 ms. To bound from the profile: which norms' producers and consumers could take them | next: bound, then slice 2's spec |
+| N1 | **Norms joined into their neighbours** (row 4's fusion flushes at norms; generic: any decoder) | norms 8.64 ms (475 ops, ~18 us each), the largest class on one card (8.85 / 492 on two). B2: removing the repack before each head's norm (its last boundary) gave ~19 us an op removed | **every norm free: 50.916 against 58.659 ms, -7.74 ms (-13.2%)** (`1796989983` against `1796986690`; `TT_PROBE_FREE_OPS=rms_norm` through a hook on `probe/n1-norms`, never merged). The barrier dump: all 225 kept barriers between adjacent norm ops are real dependencies; 88 follow a per-element repack of the norm's input row (`attention_residual`'s per-query `narrow`), 33 a packed row, 48 the head norms' split, 44 a norm of a norm | slice 2 ([spec](inkling-codesign-loop/slice-2-norm-rows.md)): the repacks as row moves and the gates' duplicate norms, -1.5 to -2.9 ms; the rest (norms joined into producers with an in-op fan-in) a later slice | slice 2 drafted, waiting for approval |
 | N2 | **The short convolutions' windows without their `cat`** (burn-tt's state shift and the conv's chain reading `[state, x]` as two sources) | cats/conv 5.61 ms (426 ops); each conv a `float_cat` row gather list (~9.5 us) before its chain; B5's search (section 4): two crates | ~96 cats a step at 5-10 us: 0.5-1.0 ms (0.8-1.6%) | candidate |
 | 3 | Sparse barriers as local waits (row 3 below) | what-if -0.74 / -1.24 ms (2026-12-10) | unchanged | blocked (edge credits killed for decode) |
 | - | Program cache (gate) | fullest unit 217.7 of 240 KB (88.6%), 13,177 ops | 28 KB left | a gate: slice 2 must not grow it past the cache |
@@ -129,6 +132,7 @@ One row per slice. Each slice links its spec, its approval and its structural-ga
 
 | Slice | Spec | Approved | Branch | Structural gates (target / measured) | Secondary-cliff audit | E2E one / two | State |
 |---|---|---|---|---|---|---|---|
+| 2 `norm-rows` | [slice-2-norm-rows.md](inkling-codesign-loop/slice-2-norm-rows.md) | waiting | `opt/slice-norm-rows` | `rms_norm` repacks 75 -> <= 10; norm ops 515 -> <= 420; ops a step 2,784 -> <= 2,680; bit for bit / - | - | predicted -1.5 to -2.9 / -1.4 to -2.8 ms | draft |
 | 1 `router` | [slice-1-router.md](inkling-codesign-loop/slice-1-router.md) | **2026-12-10** | `opt/slice-router` | router runs 4 -> 1 a visit (-144 a step); router span <= 75 / 80 us a visit; router GDDR <= 1.25 MB a visit; host syncs 0; bit for bit / - | - | predicted -2.0 to -3.6 / -2.0 to -3.8 ms; measured -0.99 / -0.80 ms | kept 2026-12-11 (`5c404aa`) |
 
 ## 4. Cards (Phase B)
