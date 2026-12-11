@@ -1,6 +1,7 @@
 # Slice 2: norms read their rows as moved rows, each distinct norm made once (L0-L3 Contract Spec)
 
-Status: **approved 2026-12-11; amendment (L1, `tt-kernels`: a one-row split writes its packed twin) approved the same day**, in progress.
+Status: **kept 2026-12-11** (approved 2026-12-11; amendment (L1, `tt-kernels`: a one-row split writes its packed twin)
+approved the same day). One card -0.98%, two cards -1.06%: the kill line (under 1% on both) not met. Results at the end.
 Plan: [inkling-codesign-loop.md](../inkling-codesign-loop.md) sections 2 (row N1) and 3. Branch when approved:
 `opt/slice-norm-rows`.
 
@@ -125,3 +126,53 @@ and a one-row move (~5.4 us lone) replaces a repack (~8.7 us): **-0.2 to -0.4 ms
 slice **-0.7 to -0.9 ms (1.2-1.5%)** one card, near the kill line. Without the amendment, part 1 alone (-0.80%)
 is under the 1% line: the slice is killed, and part 2's row rule goes to failed-approaches ("a row move without
 its twin costs a pack").
+
+#### Results with the amendment (2026-12-11): kept
+
+Part 2b (`c8e4668` after the rebase, `tt-kernels`): `tensor::split_row` takes an optional twin and writes each face
+row's second copy to it in the same jobs (`face_row_jobs`' `also`, 32 tiles a job with it, 64 without);
+`Session::split_row` makes the twin as `repack_many` does (F32, one row, `w % 32 == 0`, `new_twin` / `keep_twin`).
+step312 (5 of 5 on ttsim): the twin is `pack_row` of the result word for word, made exactly when one row's `w / 32`
+reaches `PACKED_A_K_TILES`, the twin row-shift probe caught, BF16 without a twin; `a_row_of_a_mix_is_a_moved_row`
+traces a mix's rows bit for bit the repack's path, with `nq - 1` split rows and no native repack. `tt-kernels`' unit
+tests (421) and step204 (packed rows, ttsim) pass. The knob is deleted (`6b3650f`).
+
+Profile (`1797013815`, the same settings as B4's `1796983086`): the norms' `packed row`s back to 12, the 28 native
+repacks in front of norms gone, 31 lone split rows (221 us) in place of 27 lone repacks (236 us); entries a step
+1,259 -> 1,266, norm-labelled ops 264 -> 252. **Why the gain is under the prediction:** the barrier dump
+(`1797014266`, `TT_PROBE_BARRIERS`) shows every split row of a mix's rows 1 and up behind a **full** barrier on the
+previous row's `rms divide gather`: the materialised row and its twin are freed after their norm, and the next op's
+output takes the same slots, a write-after-read hazard. The repacks it replaced were held the same way. The fix is
+the capture's allocator delaying reuse (`tt-kernels`, every op), section 2's new row N3, not this slice.
+
+Timing, performance contract, B = the slice (`6eb59de`), A = `inkling-loop` (`4532163`, two worktrees); tokens identical
+in every run of a configuration (`a9821fbb` one card, `aff9739b` two):
+
+| Configuration | Runs (B / A) | Slice / base | Change |
+|---|---|--:|--:|
+| one card, BFP4 (A C C A and B A A B) | `1797012909`, `1797013124`, `1797014591`, `1797015240`, `1797016798`, `1797017506` / `1797012436`, `1797013556`, `1797014808`, `1797015024`, `1797017034`, `1797017270` | 58.089 / 58.663 ms (means of 6) | **-0.57 ms (-0.98%)** |
+| two cards, BFP8 | `1797015455`, `1797016463` / `1797015790`, `1797016126` | 63.463 / 64.144 ms | **-0.68 ms (-1.06%)** |
+| 56-token prefill, one card (`TT_GEN_PREFILLS=10`) | `1797016798`, `1797017506` / `1797017034`, `1797017270` | 1,986.8 / 2,002.1 ms | -15.3 ms (-0.77%) |
+| Qwen3.5-4B decode, 32 / 256-token prompt (card 0) | `1797017699`, `1797018372` / `1797017923`, `1797018139` | 29.243 / 29.688 against 29.255 / 29.683 ms | -0.04% / +0.02%; Step(64) 922 ops both |
+
+Part 1 alone (gates share `unit(h)`, `TT_ROW_ONE_SPLIT=0` in the A B C): 58.207 / 58.240 ms, -0.78%. The one-row split
+with its twin added -0.12 ms beyond it (the predicted -0.2 to -0.4).
+
+The full gate set on `6b3650f` passes: step278_inkling 12/12 (`1797018725`), silicon_tp_inkling 2/2 (`1797022271`, two
+cards bit for bit one card's halves oracle), silicon_serve on two cards (`1797023425`), step12_mnist 8/8
+(`1797024561`), Qwen4's four layers (`1797024576`), Burn conformance (no unexpected result).
+
+Structural gates, against the dossier's profile (`1796988171`, the same settings: `TT_GEN_SAMPLES=12
+TT_PROFILE_DETAIL=pipeline`), the slice's `1797025339` and space report `1797025881`:
+
+| Gate | Target | Measured | |
+|---|---|---|---|
+| 1. lone `native repack`s charged to `rms_norm` | 75 -> <= 10 | **0** | met |
+| 1. norm-labelled ops a step | 515 -> <= 420 | 580 -> 564 by the same count (the statistic's gathers 392 -> 367; split rows 40 -> 124) | not met: each repack became a split row charged to the norm, and the moves did not join their neighbours (full barriers, row N3) |
+| 2. ops a step (stamped profile) | 2,784 -> <= 2,680 | 2,808 (the window holds ~2.5% more of every fixed class: routed 82 against 80, kv write 82 against 80); the lowered decode trace 4,557 -> 4,517, prefill chunk 13,177 -> 13,057 | not met |
+| 3. bit for bit | step312, tokens, two cards' halves oracle | step312 5/5, tokens identical, silicon_tp_inkling 2/2 | met |
+| 4. program cache | fullest unit < 230 KB | 217,716 of 245,760 bytes, unchanged | met |
+| 5. `fw-size` | unchanged | no firmware change | met |
+
+Norms' spans 8.64 -> 8.31 ms (475 -> 516 class ops) and bucket C 32.4% -> 32.8% of spans: the work left the norms,
+but the step's op count and barriers did not fall. Kept on the end-to-end line; the structural misses point at N3.

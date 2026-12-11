@@ -138,3 +138,11 @@ date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
 2026-12-11 19:13	1797016126	4532163b17d6	two	bench	s2-two-A		slice 2 two-card BAAB, arm A		64.151	64.032	64.221	93	PASS	target/perfloop/s2-two-A/two-bench-2.log
 2026-12-11 19:27	1797017034	4532163b17d6	one	bench	s2-prefill-A		slice 2 56-token prefill guard, arm A	TT_GEN_PREFILLS=10	58.679	58.652	58.712	93	PASS	target/perfloop/s2-prefill-A/one-bench.log
 2026-12-11 19:31	1797017270	4532163b17d6	one	bench	s2-prefill-A		slice 2 56-token prefill guard, arm A	TT_GEN_PREFILLS=10	58.653	58.629	58.688	93	PASS	target/perfloop/s2-prefill-A/one-bench-2.log
+2026-12-11 20:51	1797018725	6b3650f986b2+dirty		gate	step278_inkling		gate set full						PASS	target/perfloop/gates-full/step278_inkling.log
+2026-12-11 21:10	1797022271	6b3650f986b2+dirty		gate	silicon_tp_inkling		gate set full						PASS	target/perfloop/gates-full/silicon_tp_inkling.log
+2026-12-11 21:29	1797023425	6b3650f986b2+dirty		gate	silicon_serve_two_cards		gate set full						PASS	target/perfloop/gates-full/silicon_serve_two_cards.log
+2026-12-11 21:29	1797024561	6b3650f986b2+dirty		gate	step12_mnist		gate set full						PASS	target/perfloop/gates-full/step12_mnist.log
+2026-12-11 21:32	1797024576	6b3650f986b2+dirty		gate	qwen4_four_layers		gate set full						PASS	target/perfloop/gates-full/qwen4_four_layers.log
+2026-12-11 21:40		6b3650f986b2+dirty		gate	conformance		gate set full						PASS	target/perfloop/gates-full/conformance.log
+2026-12-11 21:50	1797025339	6b3650f986b2+dirty	one	profile	s2-struct		slice 2 landed: structural gates (dossier profile settings)	TT_GEN_SAMPLES=12 TT_PROFILE_DETAIL=pipeline	140.840	95.986	167.243	372	PASS	target/perfloop/s2-struct/one-profile.log
+2026-12-11 21:54	1797025881	6b3650f986b2+dirty	one	bench	s2-space		slice 2 landed: program cache (space report)	TT_SPACE_REPORT=1	58.131	58.082	58.174	93	PASS	target/perfloop/s2-space/one-bench.log

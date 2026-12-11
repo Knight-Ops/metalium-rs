@@ -450,7 +450,8 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   pick's normalisation as one kernel) killed, -0.28%; ~~card B2, E3a retried after C4 and E2' (head splits as a row move)~~:
   kept 2026-12-11, one card **59.8 ms** (-4.28%), two **65.2** (-4.16%), the prefill -0.66%. Card B3 (a pass's message
   inputs made once) killed, -0.39%; ~~card B4, a one-query step's position bias from gathered profile rows~~: kept
-  2026-12-11, one card **58.6 ms** (-2.09%), two **64.1** (-1.73%), the prefill +0.06%. Top three now: the MoE glue folded into one chain op (C4,
+  2026-12-11, one card **58.6 ms** (-2.09%), two **64.1** (-1.73%), the prefill +0.06%. ~~Slice 2, norm rows moved, not repacked (with their packed twins)~~: kept 2026-12-11, one card **58.1 ms**
+  (-0.98%), two **63.5** (-1.06%), the prefill -0.77%; the moves still wait on full barriers for reused slots (row N3). Top three now: the MoE glue folded into one chain op (C4,
   ~-2.7 ms), zero blocks skipped on two cards (C7, -3 to -5 ms), long-context attention as one op (-10 to -18 ms at
   1,024). Found: the prompt chunk's planned capture refused (a plain trace, 2.8x the entries).
 - [ ] **Qwen4-35B-A3B** ([qwen4-35b-a3b.md](qwen4-35b-a3b.md), 2026-12-04): Gated DeltaNet + QSA attention,

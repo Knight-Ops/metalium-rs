@@ -47,14 +47,21 @@ trace. The exit rule uses it.
 
 Update this block at every step. It is the first thing a resumed session reads.
 
-- **Now:** cycle 2, Phase A, step 1. The stall dossier after slice 1 and its Phase B (`dossier-2026-12-11`, section 6):
+- **Now:** cycle 2, Phase A, step 6: slice 2 (`norm-rows`, [slice-2-norm-rows.md](inkling-codesign-loop/slice-2-norm-rows.md))
+  **kept, 2026-12-11**: the gates' `unit(h)` made once a visit (`tt-models`), one row of a multi-row result moved as a
+  row (`burn-tt`, `View::row_split`), and the move writing the row's packed twin (`tt-kernels`, the approved L1
+  amendment). Performance contract, tokens identical: one card **58.089 ms, -0.98%** (6 runs a side,
+  `1797012436`-`1797017506`), two cards **63.463, -1.06%** (`1797015455`-`1797016463`), the 56-token prefill -0.77%,
+  Qwen3.5-4B -0.04% / +0.02%. Kept by the spec's line (killed only under 1% on both). Under the prediction (-1.5 to
+  -2.9 ms): the row moves stay behind full barriers, their slots reused by the next op's output after the norm
+  (write-after-read, section 2 row N3). `TT_ROW_ONE_SPLIT` deleted. The full gate set on `6b3650f` passes (2026-12-11): step278_inkling 12/12
+  (`1797018725`), silicon_tp_inkling 2/2 (`1797022271`), silicon_serve on two cards (`1797023425`), step12_mnist 8/8
+  (`1797024561`), Qwen4's four layers (`1797024576`), Burn conformance (no unexpected result). Next: Phase B (3-5 cards).
+- **Cycle 2 before the slice:** the stall dossier after slice 1 and its Phase B (`dossier-2026-12-11`, section 6):
   one card **58.659 ms**, two **64.013** (-8.5% / -7.6% since the last dossier); gap ratio 6.64x / 6.62x, bucket C
   32.4% / 28.9%: **not converged**. Section 2 re-ranked: norms joined into their neighbours first, the short
   convolutions' windows without their `cat` second. N1 bounded: every norm free **-7.74 ms (-13.2%)** one card
-  (`1796989983`, timing only). **Slice 2 spec drafted, waiting for the owner's approval:**
-  [slice-2-norm-rows.md](inkling-codesign-loop/slice-2-norm-rows.md) (a row of a multi-row result moved as a row, not
-  repacked per element, in front of 75 norms a step; the gates' `unit(h)` made once a visit; `tt-models` and
-  `burn-tt`; predicted -1.5 to -2.9 ms one card).
+  (`1796989983`, timing only).
 - **Cycle 1 (slice 1, then Phase B):** Phase A, step 6: slice 1 (`router`, [slice-1-router.md](inkling-codesign-loop/slice-1-router.md)) **kept,
   2026-12-11**, after the early stop (2026-12-10) and the owner's go-ahead for a debugging pass: the scores op chunked
   (24 tile rows, double-buffered), four blocks a transpose, its tiles read as channel spans (`span_reads`); the tail's
@@ -86,7 +93,7 @@ Update this block at every step. It is the first thing a resumed session reads.
   corrected by hand, no code had changed); `whatif` added (decode-small-ops S5's barrier what-if, no cards).
 - **Per-op calibration (row 0, done):** a kept barrier costs **~1.5 us** (`1796931234`-`1796932776`).
 - **Open approval:** none.
-- **Kept changes since the last full gate set:** 1 (B4). **B2's full set (2026-12-11, on `d1fe60c`):** passes. **Slice 1's full set (2026-12-11, on `5c404aa`):** passes. **C2u's full set (2026-12-10, on `03f4a22`):** passes but for
+- **Kept changes since the last full gate set:** 0. **Slice 2's full set (2026-12-11, on `6b3650f`):** passes. **B2's full set (2026-12-11, on `d1fe60c`):** passes. **Slice 1's full set (2026-12-11, on `5c404aa`):** passes. **C2u's full set (2026-12-10, on `03f4a22`):** passes but for
   `step278_inkling` (`1796936370`), whose failure was its test's, not C2u's: the toy model's weights were unseeded, a
   new model each run, and a draw whose top-1 margin (0.0002) fell under the card's rounding difference from Flex
   (1.6e-2) failed the eager toy test by chance. Seeded (7), the traced toy test met a tie of its own, at `30b06fe`
@@ -107,6 +114,7 @@ their history):
 | # | Ceiling | Evidence | Bound now | Status |
 |---|---|---|---|---|
 | N1 | **Norms joined into their neighbours** (row 4's fusion flushes at norms; generic: any decoder) | norms 8.64 ms (475 ops, ~18 us each), the largest class on one card (8.85 / 492 on two). B2: removing the repack before each head's norm (its last boundary) gave ~19 us an op removed | **every norm free: 50.916 against 58.659 ms, -7.74 ms (-13.2%)** (`1796989983` against `1796986690`; `TT_PROBE_FREE_OPS=rms_norm` through a hook on `probe/n1-norms`, never merged). The barrier dump: all 225 kept barriers between adjacent norm ops are real dependencies; 88 follow a per-element repack of the norm's input row (`attention_residual`'s per-query `narrow`), 33 a packed row, 48 the head norms' split, 44 a norm of a norm | slice 2 ([spec](inkling-codesign-loop/slice-2-norm-rows.md)): the repacks as row moves and the gates' duplicate norms, -1.5 to -2.9 ms; the rest (norms joined into producers with an in-op fan-in) a later slice | slice 2 drafted, waiting for approval |
+| N3 | **A trace's freed slots not reused by the next op** (`tt-kernels` capture allocation; generic: every traced model) | Slice 2's barrier dump (`1797014266`): each split row of a mix's rows 1 and up waits on a **full** barrier behind the previous row's `rms divide gather`, a write-after-read hazard only: the norm frees the materialised row and its twin, and the next op's output is allocated in the same slots. The repacks before them were held the same way. Not yet counted trace-wide | unbounded: count the kept barriers whose only dependency is a reused slot (the dump's `deps`), times ~1.5 us, plus the joins they block | candidate (from slice 2) |
 | N2 | **The short convolutions' windows without their `cat`** (burn-tt's state shift and the conv's chain reading `[state, x]` as two sources) | cats/conv 5.61 ms (426 ops); each conv a `float_cat` row gather list (~9.5 us) before its chain; B5's search (section 4): two crates | ~96 cats a step at 5-10 us: 0.5-1.0 ms (0.8-1.6%) | candidate |
 | 3 | Sparse barriers as local waits (row 3 below) | what-if -0.74 / -1.24 ms (2026-12-10) | unchanged | blocked (edge credits killed for decode) |
 | - | Program cache (gate) | fullest unit 217.7 of 240 KB (88.6%), 13,177 ops | 28 KB left | a gate: slice 2 must not grow it past the cache |
@@ -132,7 +140,7 @@ One row per slice. Each slice links its spec, its approval and its structural-ga
 
 | Slice | Spec | Approved | Branch | Structural gates (target / measured) | Secondary-cliff audit | E2E one / two | State |
 |---|---|---|---|---|---|---|---|
-| 2 `norm-rows` | [slice-2-norm-rows.md](inkling-codesign-loop/slice-2-norm-rows.md) | waiting | `opt/slice-norm-rows` | `rms_norm` repacks 75 -> <= 10; norm ops 515 -> <= 420; ops a step 2,784 -> <= 2,680; bit for bit / - | - | predicted -1.5 to -2.9 / -1.4 to -2.8 ms | draft |
+| 2 `norm-rows` | [slice-2-norm-rows.md](inkling-codesign-loop/slice-2-norm-rows.md) | **2026-12-11** (L1 amendment the same day) | `opt/slice-norm-rows` | `rms_norm` repacks 75 -> <= 10; norm ops 515 -> <= 420; ops a step 2,784 -> <= 2,680; bit for bit / **75 -> 0** (met); norm-labelled 580 -> 564, the statistic's gathers 392 -> 367 (not met: each repack is now a split row charged to the norm); 2,784 -> 2,808 profiled (not met; this profile's windows hold ~2.5% more of every fixed class, routed 82 against 80); lowered decode trace 4,557 -> 4,517; bit for bit (met) | fullest unit 217,716 of 245,760 bytes, unchanged (`1797025881`) | predicted -1.5 to -2.9 / -1.4 to -2.8 ms; measured -0.57 / -0.68 ms | kept 2026-12-11 |
 | 1 `router` | [slice-1-router.md](inkling-codesign-loop/slice-1-router.md) | **2026-12-10** | `opt/slice-router` | router runs 4 -> 1 a visit (-144 a step); router span <= 75 / 80 us a visit; router GDDR <= 1.25 MB a visit; host syncs 0; bit for bit / - | - | predicted -2.0 to -3.6 / -2.0 to -3.8 ms; measured -0.99 / -0.80 ms | kept 2026-12-11 (`5c404aa`) |
 
 ## 4. Cards (Phase B)
@@ -161,6 +169,7 @@ At most 3-5 cards after each landed slice. Stop Phase B after 2 consecutive kill
 | 2026-12-11 | Slice 2 (`norm-rows`), two crates | Approved ("go ahead with slice 2") |
 | 2026-12-11 | Slice 2's L1 amendment (a one-row split writes its packed twin, `tt-kernels`) | Approved ("feel free to operate in tt-kernels as well, as long as tests pass afterwards") |
 | 2026-12-11 | `tt-kernels` in the loop's scope | Cards and approved slices may edit `tt-kernels` with its tests, no separate stop; written into `PROMPT.md` section 2 and both skills (`metalium-probes-and-gates.md`) |
+| 2026-12-11 | Slice 2 (`norm-rows`) | Kept by the spec's line (killed only under 1% on both): -0.98% one card, -1.06% two; landed under the approved spec, `TT_ROW_ONE_SPLIT` deleted |
 | 2026-12-10 | Slice 1's early stop | A focused debugging pass, more units than 8 and the firmware read worth testing |
 | 2026-12-09 | Gates | Light per card (the op's own gate, the ABBA on both configurations, toy tests); full set every 3 kept changes, daily, and before merging. Qwen3.5-4B and SmolLM2-1.7B are not must-run |
 | 2026-12-10 | Loop 2 | Two-tier loop (Phase A slices with spec sign-off, Phase B sweeps); this file and perfloop.py track it |

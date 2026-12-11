@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: slice 2, norm rows moved, not repacked, kept](#inkling-2-mini-slice-2-norm-rows-moved-not-repacked-kept-2026-12-11-cards-0-and-1) | 2026-12-11 | the gates' norm of their input made once a visit; a row of a multi-row result moved as a row with its packed twin, not repacked: one card -0.98% (58.1 ms), two -1.06% (63.5), prefill -0.77% |
 | [Inkling 2 Mini: card B4, a one-query step's position bias from gathered profile rows, kept](#inkling-2-mini-card-b4-a-one-query-steps-position-bias-from-gathered-profile-rows-kept-2026-12-11-cards-0-and-1) | 2026-12-11 | each attention layer's decode bias a gather of its keys' profile rows and one product, not a table, two transposes and a select: one card -2.09% (58.6 ms), two -1.73% (64.1), prefill +0.06% |
 | [Inkling 2 Mini: card B3, a pass's message inputs made once, killed](#inkling-2-mini-card-b3-a-passs-message-inputs-made-once-killed-2026-12-11-cards-0-and-1) | 2026-12-11 | the message queries a parameter made at load, the previous pass's states stacked once a pass: -0.39% one card, -0.35% two, under the 1% line |
 | [Inkling 2 Mini: card B2, head splits as a row move, kept](#inkling-2-mini-card-b2-head-splits-as-a-row-move-kept-2026-12-11-cards-0-and-1) | 2026-12-11 | E3a retried after C4 and E2': the per-element repack before each head's L2 clip and norm a row move joined into its producer; one card -4.28% (59.8 ms), two -4.16% (65.2), prefill -0.66%; card B1 (the pick's normalisation as one kernel) killed, -0.28% |
@@ -539,6 +540,29 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: slice 2, norm rows moved, not repacked, kept (2026-12-11, cards 0 and 1)
+
+Loop 2's second co-design slice ([slice-2-norm-rows.md](../plans/inkling-codesign-loop/slice-2-norm-rows.md), row N1 of
+[inkling-codesign-loop.md](../plans/inkling-codesign-loop.md)). Three parts: a visit's gates share one `unit(h)`
+(`tt-models`); one row of a multi-row result (`attention_residual`'s per-query `narrow`) materialised as a row move
+(`burn-tt`, `View::row_split` of one row), not a per-element repack; and the move writing the one-row result's packed
+twin in the same jobs (`tt-kernels`, `tensor::split_row`), as the repack did, so the norm's statistic reads it rather
+than packing the row again. Without the twin the move was +0.18 ms worse than part 1 alone (`1797005051`-`1797006159`).
+Performance contract, B = the slice, A = `inkling-loop` (two worktrees):
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1797012909`, `1797013124`, `1797014591`, `1797015240`, `1797016798`, `1797017506` / `1797012436`, `1797013556`, `1797014808`, `1797015024`, `1797017034`, `1797017270` | one card, BFP4, slice / base | 58.089 / 58.663 ms (means of 6): **-0.57 ms (-0.98%)** |
+| `1797015455`, `1797016463` / `1797015790`, `1797016126` | two cards, BFP8 | 63.463 / 64.144 ms: **-0.68 ms (-1.06%)** |
+| `1797016798`, `1797017506` / `1797017034`, `1797017270` | one card, a 56-token prefill (`TT_GEN_PREFILLS=10`) | 1,986.8 / 2,002.1 ms: -15.3 ms (-0.77%) |
+| `1797017699`, `1797018372` / `1797017923`, `1797018139` | Qwen3.5-4B decode, card 0, 32 / 256-token prompt | 29.243 / 29.688 against 29.255 / 29.683 ms: -0.04% / +0.02% |
+
+The 32 tokens are the same in every run of a configuration. Part 1 alone measured -0.78% (`1797012692`, `1797013340`).
+Under the -1.5 to -2.9 ms predicted: the profile (`1797013815`) shows the norms' extra packs and repacks gone but no
+fewer entries (1,259 -> 1,266), and the barrier dump (`1797014266`) shows why: each moved row waits on a full barrier
+behind the previous row's norm, whose freed input slots the move's output reuses (write-after-read). The repacks were
+held the same way; that allocation rule is the loop's new row N3.
 
 ## Inkling 2 Mini: card B4, a one-query step's position bias from gathered profile rows, kept (2026-12-11, cards 0 and 1)
 
