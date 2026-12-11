@@ -2658,6 +2658,7 @@ fn pack_rows_to(
             let f = 2 * (d / 16) + half;
             Some((dst, TILE_DATA + f * face + (d % 16) * row_bytes))
         },
+        None,
         units,
         "packed row",
     )?;
@@ -2688,27 +2689,33 @@ fn face_row_bytes(t: &DramTensor, what: &str) -> Result<u64> {
 
 const SPLIT_ROW: &str = "split row";
 
+/// Where a face row half goes ([`face_row_jobs`]'s `dst`): a slot's range and the byte offset
+/// inside it.
+type FaceRowDst<'a> = dyn Fn(usize, u64) -> Option<(DramRange, u64)> + 'a;
+
 /// The jobs of a move of one row of each of `n` source tiles of `t` ([`pack_rows`],
 /// [`split_row`]): item `q`'s source tile is `t.tile(r / 32, kk)` and its row `r % 32`
 /// (`source(q)` gives `(r, kk)`), read from that row's first face row on (faces `2 (r % 32 / 16)`
 /// and the next) into a slot of its own, then its two face rows written each where `dst(q, half)`
-/// says (a slot's range and the byte offset inside it), or not at all for `None`. Spread over
-/// `units`, at most 64 tiles a job (two writes a tile: a batch's side stays within
+/// says (a slot's range and the byte offset inside it), or not at all for `None`, and again
+/// where `also(q, half)` says (a one-row split's packed twin). Spread over `units`, at most 64
+/// tiles a job, 32 with `also` (two writes a tile each: a batch's side stays within
 /// `TRANSFER_SIDE_MAX`): B reads, NC writes ([`Step::Transfer`]), no kernel, so bit for bit.
 fn face_row_jobs(
     t: &DramTensor,
     n: usize,
     source: impl Fn(usize) -> (usize, usize),
     dst: impl Fn(usize, u64) -> Option<(DramRange, u64)>,
+    also: Option<&FaceRowDst<'_>>,
     units: usize,
     what: &'static str,
 ) -> Result<Vec<Job>> {
     use tt_isa::dm::op;
-    const GROUP: usize = 64;
+    let group: usize = if also.is_some() { 32 } else { 64 };
     let row_bytes = face_row_bytes(t, what)?;
     let face = 16 * row_bytes;
-    let stage = staging("packed row slots", GROUP.min(n))?;
-    Ok(runs(n, units, GROUP)
+    let stage = staging("packed row slots", group.min(n))?;
+    Ok(runs(n, units, group)
         .into_iter()
         .map(|run| {
             let (mut read, mut write) = (Vec::new(), Vec::new());
@@ -2729,8 +2736,12 @@ fn face_row_jobs(
                     0,
                     0,
                 ]);
-                for half in 0..2u64 {
-                    let Some((to, at)) = dst(item, half) else {
+                for (half, to) in (0..2u64)
+                    .flat_map(|half| [Some(dst(item, half)), also.map(|f| f(item, half))])
+                    .enumerate()
+                {
+                    let half = half as u64 / 2;
+                    let Some(Some((to, at))) = to else {
                         continue;
                     };
                     write.push([
@@ -2838,7 +2849,20 @@ impl RowSplit {
 /// movement only, so bit for bit, any 32-bit element or BF16; BFP is refused
 /// ([`face_row_bytes`]). The output's padding (past `w` columns in its last tile column, past
 /// `rows` rows) is not written: [`Pad::Undefined`].
-pub fn split_row(alloc: &mut DramAlloc, t: &DramTensor, s: RowSplit, units: usize) -> Result<Work> {
+///
+/// `twin`, for one output row of F32 whole tiles: the row's packed twin (`[w / 32, 32]`, as
+/// [`pack_row`] lays it out, [`Session::packed_twin`]) written by the same jobs, each face row
+/// also written to its place there, as [`repack_many`]'s twin: a norm or a product after it
+/// reads the row with no packing op.
+///
+/// [`Session::packed_twin`]: crate::session::Session::packed_twin
+pub fn split_row(
+    alloc: &mut DramAlloc,
+    t: &DramTensor,
+    s: RowSplit,
+    units: usize,
+    twin: Option<&DramTensor>,
+) -> Result<Work> {
     let row_bytes = face_row_bytes(t, SPLIT_ROW)?;
     let RowSplit {
         at: [r, c0],
@@ -2863,12 +2887,41 @@ pub fn split_row(alloc: &mut DramAlloc, t: &DramTensor, s: RowSplit, units: usiz
             t.rows, t.cols
         )));
     }
+    if let Some(twin) = twin {
+        if rows != 1
+            || w % 32 != 0
+            || t.elem != Elem::F32
+            || twin.elem != Elem::F32
+            || [twin.rows, twin.cols] != [w / 32, 32]
+        {
+            return Err(TensorError::Shape(format!(
+                "a packed twin [{}, {}] {:?} for a split row of {rows} rows of {w} {:?}: one F32 \
+                 row of whole tiles",
+                twin.rows, twin.cols, twin.elem, t.elem
+            )));
+        }
+    }
     let face = 16 * row_bytes;
     let out = DramTensor::alloc_elem(alloc, rows, w, t.elem)?;
     let probe = PROBE_SPLIT_ROW.load(std::sync::atomic::Ordering::Relaxed);
+    // The twin's control ([`probe_twin_row_shift`]): each face row one twin row on, in its face.
+    let shift = PROBE_TWIN_ROW_SHIFT.load(std::sync::atomic::Ordering::Relaxed) as usize;
     // The source tiles that hold a value it takes (with a stride wider than `w`, a head's other
     // columns may fill whole tiles).
     let tiles = s.tiles();
+    // Output column `y` of the one row at the twin's row `y / 32`, column `y % 32`.
+    let to_twin = twin.map(|twin| {
+        let tiles = &tiles;
+        move |q: usize, half: u64| {
+            let (_, y) = s.place(32 * tiles[q] + 16 * half as usize)?;
+            let (tr, tc) = (y / 32, y % 32);
+            let f = 2 * ((tr % 32) / 16) + tc / 16;
+            Some((
+                twin.tile(tr / 32, 0),
+                TILE_DATA + f as u64 * face + ((tr + shift) % 16) as u64 * row_bytes,
+            ))
+        }
+    });
     let jobs = face_row_jobs(
         t,
         tiles.len(),
@@ -2889,6 +2942,7 @@ pub fn split_row(alloc: &mut DramAlloc, t: &DramTensor, s: RowSplit, units: usiz
                 TILE_DATA + f as u64 * face + (j % 16) as u64 * row_bytes,
             ))
         },
+        to_twin.as_ref().map(|f| f as &FaceRowDst<'_>),
         units,
         SPLIT_ROW,
     );
@@ -2900,7 +2954,10 @@ pub fn split_row(alloc: &mut DramAlloc, t: &DramTensor, s: RowSplit, units: usiz
         }
     };
     out.set_pad(Pad::Undefined);
-    let desc = crate::graph::OpDesc::new("split_row", [t], [&out]);
+    let mut desc = crate::graph::OpDesc::new("split_row", [t], [&out]);
+    if let Some(twin) = twin {
+        desc = desc.writing(twin);
+    }
     Ok(Work { out, jobs, desc })
 }
 

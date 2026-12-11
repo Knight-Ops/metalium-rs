@@ -1,6 +1,6 @@
 # Slice 2: norms read their rows as moved rows, each distinct norm made once (L0-L3 Contract Spec)
 
-Status: **approved 2026-12-11; stopped at the L1 checkpoint** (part 2 needs `tt-kernels`, below): an amendment waits for the owner.
+Status: **approved 2026-12-11; amendment (L1, `tt-kernels`: a one-row split writes its packed twin) approved the same day**, in progress.
 Plan: [inkling-codesign-loop.md](../inkling-codesign-loop.md) sections 2 (row N1) and 3. Branch when approved:
 `opt/slice-norm-rows`.
 

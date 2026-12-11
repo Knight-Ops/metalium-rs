@@ -33,8 +33,11 @@
 
 use burn::tensor::{Tensor, TensorData};
 use tt_device::Device;
+use tt_kernels::session::PACKED_A_K_TILES;
 use tt_kernels::session::{Session, TileChoice};
-use tt_kernels::tensor::{probe_split_row, DramTensor, Elem, Pad, RowSplit, SplitRowProbe};
+use tt_kernels::tensor::{
+    probe_split_row, probe_twin_row_shift, DramTensor, Elem, Pad, RowSplit, SplitRowProbe,
+};
 use tt_tests::tp::fractions;
 use tt_ttsim::{fork_scope, LibTtsim, Simulator};
 
@@ -85,7 +88,7 @@ fn with_session(f: impl FnOnce(&mut Session<LibTtsim<'_>>)) {
 }
 
 /// `(source rows, source cols, row, first column, output rows, w, stride)`.
-const CASES: [(usize, usize, usize, usize, usize, usize, usize); 14] = [
+const CASES: [(usize, usize, usize, usize, usize, usize, usize); 16] = [
     (1, 3072, 0, 0, 24, 128, 128),   // Inkling's queries: 24 heads of 128
     (1, 1024, 0, 0, 8, 128, 128),    // its keys and values: 8 heads
     (1, 384, 0, 0, 24, 16, 16),      // its position state: 24 heads of 16
@@ -100,6 +103,8 @@ const CASES: [(usize, usize, usize, usize, usize, usize, usize); 14] = [
     (4, 2304, 2, 0, 1, 2304, 2304), // one row of a multi-row result: Inkling's mix, row 2 of 4
     (3, 1088, 1, 64, 1, 1008, 1008), // one later row from a later tile, ending half way into one
     (32, 512, 31, 0, 1, 496, 496), // the last row of a tile row (the second face pair)
+    (2, 1024, 1, 0, 1, 1024, 1024), // the narrowest row with a packed twin: 32 tiles
+    (6, 2112, 5, 64, 1, 2048, 2048), // a twin of two tile rows, from a later tile
 ];
 
 fn split(
@@ -149,6 +154,28 @@ fn a_split_row_is_the_repack_bit_for_bit() {
             let ragged = sp.w % 32 != 0 || sp.rows % 32 != 0;
             assert_eq!(got.pad(), if ragged { Pad::Undefined } else { Pad::Zero });
             assert_eq!(s.download_bits(&got).unwrap(), want, "{what}: F32");
+            // One F32 row of at least `PACKED_A_K_TILES` whole tiles carries its packed twin,
+            // `pack_row`'s layout of the row word for word; the twin's row shift is caught, the
+            // row itself untouched by it.
+            let twin = s.packed_twin(&got).cloned();
+            let wants_twin = sp.rows == 1 && sp.w % 32 == 0 && sp.w / 32 >= PACKED_A_K_TILES;
+            assert_eq!(twin.is_some(), wants_twin, "{what}: a twin");
+            if let Some(twin) = twin {
+                let packed = s.pack_row(&got).unwrap();
+                let packed = s.download_bits(&packed).unwrap();
+                assert_eq!(s.download_bits(&twin).unwrap(), packed, "{what}: the twin");
+                probe_twin_row_shift(true);
+                let bad = s.split_row(&t, sp);
+                probe_twin_row_shift(false);
+                let bad = bad.unwrap();
+                assert_eq!(s.download_bits(&bad).unwrap(), want, "{what}: the row");
+                let bad = s.packed_twin(&bad).cloned().unwrap();
+                assert_ne!(
+                    s.download_bits(&bad).unwrap(),
+                    packed,
+                    "{what}: the twin's row shift not caught"
+                );
+            }
             for probe in probes(sp) {
                 probe_split_row(probe);
                 let bad = s.split_row(&t, sp).unwrap();
@@ -169,6 +196,7 @@ fn a_split_row_is_the_repack_bit_for_bit() {
             let wide = DramTensor::from_bf16(tb.clone(), Pad::Undefined);
             let got = s.split_row(&wide, sp).unwrap();
             assert_eq!(got.elem, Elem::BF16, "{what}");
+            assert!(s.packed_twin(&got).is_none(), "{what}: no BF16 twin");
             assert_eq!(
                 s.download_bf16(&got.as_bf16().unwrap()).unwrap(),
                 want,
@@ -603,10 +631,21 @@ fn a_row_of_a_mix_is_a_moved_row() {
             assert_eq!(count(&old, "native repack"), nq, "{what}: {old:#?}");
             assert_eq!(count(&new, "native repack"), 0, "{what}: {new:#?}");
             assert_eq!(count(&new, "split row"), nq - 1, "{what}: {new:#?}");
+            // Each moved row carries its twin, as each repack did: the norms pack no more rows
+            // than with the repacks, but row 0's (a read view, no twin) where the width has one.
+            let row0 = usize::from(mix.1 / 32 >= PACKED_A_K_TILES);
+            assert_eq!(
+                count(&new, "packed row"),
+                count(&old, "packed row") + row0,
+                "{what}: {new:#?} against {old:#?}"
+            );
             println!(
-                "MEASURE mix rows: {what}: {} entries traced with the split on, {} off",
+                "MEASURE mix rows: {what}: {} entries traced with the split on, {} off; packed rows \
+                 {} on, {} off",
                 new.len(),
-                old.len()
+                old.len(),
+                count(&new, "packed row"),
+                count(&old, "packed row")
             );
         });
     }

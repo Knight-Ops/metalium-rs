@@ -9339,17 +9339,36 @@ impl<T: Transport> Session<T> {
 
     /// One row's runs of `t` laid out as the rows of a new tensor ([`tensor::split_row`],
     /// [`tensor::RowSplit`]): a head split of a one-row projection, spread over as many units as it
-    /// has source tiles. Bit for bit; padding undefined.
+    /// has source tiles. Bit for bit; padding undefined. One F32 output row of whole tiles writes
+    /// its packed twin as it moves, as [`Session::repack`]'s does (one row of a multi-row result,
+    /// read by a norm or a product).
     pub fn split_row(
         &mut self,
         t: &DramTensor,
         s: tensor::RowSplit,
     ) -> Result<DramTensor, TensorError> {
+        let twin = match t.elem {
+            tensor::Elem::F32 if s.rows == 1 && s.w % 32 == 0 && tensor::row_twins() => {
+                self.new_twin(1, s.w, tensor::Elem::F32)?
+            }
+            _ => None,
+        };
         // A job a run of source tiles: as many units as tiles, up to every unit.
         let units = self.units.len().max(1);
-        let work = tensor::split_row(&mut self.dram_state()?.alloc, t, s, units)?;
+        let work =
+            match tensor::split_row(&mut self.dram_state()?.alloc, t, s, units, twin.as_ref()) {
+                Ok(work) => work,
+                Err(e) => {
+                    if let Some(twin) = twin {
+                        self.free(twin)?;
+                    }
+                    return Err(e);
+                }
+            };
         let units = work.jobs.len().clamp(1, self.units.len().max(1));
-        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        let out = self.execute_on(work, units, RESET_BUDGET);
+        self.keep_twin(&out, twin)?;
+        let out = out?;
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
     }
