@@ -564,6 +564,11 @@ fewer entries (1,259 -> 1,266), and the barrier dump (`1797014266`) shows why: e
 behind the previous row's norm, whose freed input slots the move's output reuses (write-after-read). The repacks were
 held the same way; that allocation rule is the loop's new row N3.
 
+Then **card B6**, a message gate's gain half computed first (`tanh(z G) m` before `(1 - tanh(z F)) x`, so each graph
+follows its own product), measured +1.15% one card (`1797026591`-`1797027244`) and +1.15% two
+(`1797027462`-`1797028475`): killed (failed-approaches). Profiled (`1797028860`), the gain half fused but the forget
+half lost its chain (four SFPU parts, the gate's joined op 37.4 -> 49.9 us) and the lone add stayed.
+
 ## Inkling 2 Mini: card B4, a one-query step's position bias from gathered profile rows, kept (2026-12-11, cards 0 and 1)
 
 Loop 2's Phase B after B3 ([inkling-codesign-loop.md](../plans/inkling-codesign-loop.md) section 4). Each attention

@@ -146,3 +146,12 @@ date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
 2026-12-11 21:40		6b3650f986b2+dirty		gate	conformance		gate set full						PASS	target/perfloop/gates-full/conformance.log
 2026-12-11 21:50	1797025339	6b3650f986b2+dirty	one	profile	s2-struct		slice 2 landed: structural gates (dossier profile settings)	TT_GEN_SAMPLES=12 TT_PROFILE_DETAIL=pipeline	140.840	95.986	167.243	372	PASS	target/perfloop/s2-struct/one-profile.log
 2026-12-11 21:54	1797025881	6b3650f986b2+dirty	one	bench	s2-space		slice 2 landed: program cache (space report)	TT_SPACE_REPORT=1	58.131	58.082	58.174	93	PASS	target/perfloop/s2-space/one-bench.log
+2026-12-11 22:06	1797026591	28906ce9fc10+dirty	one	bench	b6-one-B		card B6 one-card BAAB, arm B		58.768	58.729	58.803	93	PASS	target/perfloop/b6-one-B/one-bench.log
+2026-12-11 22:09	1797026809	28906ce9fc10	one	bench	b6-one-A		card B6 one-card BAAB, arm A		58.080	58.050	58.116	93	PASS	target/perfloop/b6-one-A/one-bench.log
+2026-12-11 22:13	1797027026	28906ce9fc10	one	bench	b6-one-A		card B6 one-card BAAB, arm A		58.131	58.096	58.176	93	PASS	target/perfloop/b6-one-A/one-bench-2.log
+2026-12-11 22:16	1797027244	28906ce9fc10+dirty	one	bench	b6-one-B		card B6 one-card BAAB, arm B		58.781	58.738	58.826	93	PASS	target/perfloop/b6-one-B/one-bench-2.log
+2026-12-11 22:22	1797027462	28906ce9fc10+dirty	two	bench	b6-two-B		card B6 two-card BAAB, arm B		64.305	64.154	64.393	93	PASS	target/perfloop/b6-two-B/two-bench.log
+2026-12-11 22:28	1797027800	28906ce9fc10	two	bench	b6-two-A		card B6 two-card BAAB, arm A		63.440	63.388	63.548	93	PASS	target/perfloop/b6-two-A/two-bench.log
+2026-12-11 22:33	1797028137	28906ce9fc10	two	bench	b6-two-A		card B6 two-card BAAB, arm A		63.532	63.462	63.580	93	PASS	target/perfloop/b6-two-A/two-bench-2.log
+2026-12-11 22:39	1797028475	28906ce9fc10+dirty	two	bench	b6-two-B		card B6 two-card BAAB, arm B		64.117	64.081	64.317	93	PASS	target/perfloop/b6-two-B/two-bench-2.log
+2026-12-11 22:49	1797028860	28906ce9fc10+dirty	one	profile	b6-profile		card B6: why it is slower (profile)	TT_GEN_SAMPLES=12 TT_PROFILE_DETAIL=pipeline	146.860	99.980	174.501	372	PASS	target/perfloop/b6-profile/one-profile.log
