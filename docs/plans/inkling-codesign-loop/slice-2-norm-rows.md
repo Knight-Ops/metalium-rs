@@ -1,6 +1,6 @@
 # Slice 2: norms read their rows as moved rows, each distinct norm made once (L0-L3 Contract Spec)
 
-Status: **draft 2026-12-11, waiting for the owner's approval** (two crates: `tt-models`, `burn-tt`).
+Status: **approved by the owner 2026-12-11, in progress** on `opt/slice-norm-rows` (two crates: `tt-models`, `burn-tt`).
 Plan: [inkling-codesign-loop.md](../inkling-codesign-loop.md) sections 2 (row N1) and 3. Branch when approved:
 `opt/slice-norm-rows`.
 

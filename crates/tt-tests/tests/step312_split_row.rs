@@ -85,18 +85,21 @@ fn with_session(f: impl FnOnce(&mut Session<LibTtsim<'_>>)) {
 }
 
 /// `(source rows, source cols, row, first column, output rows, w, stride)`.
-const CASES: [(usize, usize, usize, usize, usize, usize, usize); 11] = [
-    (1, 3072, 0, 0, 24, 128, 128), // Inkling's queries: 24 heads of 128
-    (1, 1024, 0, 0, 8, 128, 128),  // its keys and values: 8 heads
-    (1, 384, 0, 0, 24, 16, 16),    // its position state: 24 heads of 16
-    (1, 4096, 0, 0, 128, 32, 32),  // 128 rows of 32: past one tile row, two jobs of 64 tiles
-    (5, 1088, 3, 64, 32, 32, 32),  // row 3 from a later tile
-    (20, 512, 17, 32, 29, 16, 16), // row 17 (the second face pair), ending half way into a tile
-    (1, 960, 0, 0, 20, 48, 48),    // rows of 48: one and a half tiles
-    (2, 2048, 1, 0, 16, 128, 128), // a later row of a one-tile-row source
-    (1, 8192, 0, 0, 16, 256, 512), // Qwen3.5's queries: each head's first half, the gate beside
-    (1, 1024, 0, 32, 30, 16, 32),  // every other face row
-    (1, 1536, 0, 0, 8, 48, 176),   // rows of 48 at a stride of 176: halves of tiles, tiles skipped
+const CASES: [(usize, usize, usize, usize, usize, usize, usize); 14] = [
+    (1, 3072, 0, 0, 24, 128, 128),   // Inkling's queries: 24 heads of 128
+    (1, 1024, 0, 0, 8, 128, 128),    // its keys and values: 8 heads
+    (1, 384, 0, 0, 24, 16, 16),      // its position state: 24 heads of 16
+    (1, 4096, 0, 0, 128, 32, 32),    // 128 rows of 32: past one tile row, two jobs of 64 tiles
+    (5, 1088, 3, 64, 32, 32, 32),    // row 3 from a later tile
+    (20, 512, 17, 32, 29, 16, 16),   // row 17 (the second face pair), ending half way into a tile
+    (1, 960, 0, 0, 20, 48, 48),      // rows of 48: one and a half tiles
+    (2, 2048, 1, 0, 16, 128, 128),   // a later row of a one-tile-row source
+    (1, 8192, 0, 0, 16, 256, 512),   // Qwen3.5's queries: each head's first half, the gate beside
+    (1, 1024, 0, 32, 30, 16, 32),    // every other face row
+    (1, 1536, 0, 0, 8, 48, 176), // rows of 48 at a stride of 176: halves of tiles, tiles skipped
+    (4, 2304, 2, 0, 1, 2304, 2304), // one row of a multi-row result: Inkling's mix, row 2 of 4
+    (3, 1088, 1, 64, 1, 1008, 1008), // one later row from a later tile, ending half way into one
+    (32, 512, 31, 0, 1, 496, 496), // the last row of a tile row (the second face pair)
 ];
 
 fn split(
@@ -115,6 +118,14 @@ fn sources(s: RowSplit) -> Vec<[usize; 2]> {
     (0..s.rows * s.w)
         .map(|f| [s.at[0], s.at[1] + (f / s.w) * s.stride + f % s.w])
         .collect()
+}
+
+/// The negative controls a split can show: a row off by one only where there is another row.
+fn probes(s: RowSplit) -> Vec<SplitRowProbe> {
+    match s.rows {
+        1 => vec![SplitRowProbe::HalvesSwapped],
+        _ => vec![SplitRowProbe::RowShifted, SplitRowProbe::HalvesSwapped],
+    }
 }
 
 #[test]
@@ -138,7 +149,7 @@ fn a_split_row_is_the_repack_bit_for_bit() {
             let ragged = sp.w % 32 != 0 || sp.rows % 32 != 0;
             assert_eq!(got.pad(), if ragged { Pad::Undefined } else { Pad::Zero });
             assert_eq!(s.download_bits(&got).unwrap(), want, "{what}: F32");
-            for probe in [SplitRowProbe::RowShifted, SplitRowProbe::HalvesSwapped] {
+            for probe in probes(sp) {
                 probe_split_row(probe);
                 let bad = s.split_row(&t, sp).unwrap();
                 probe_split_row(SplitRowProbe::Off);
@@ -163,7 +174,7 @@ fn a_split_row_is_the_repack_bit_for_bit() {
                 want,
                 "{what}: BF16"
             );
-            for probe in [SplitRowProbe::RowShifted, SplitRowProbe::HalvesSwapped] {
+            for probe in probes(sp) {
                 probe_split_row(probe);
                 let bad = s.split_row(&wide, sp).unwrap();
                 probe_split_row(SplitRowProbe::Off);
@@ -521,4 +532,82 @@ fn a_prefix_is_a_view_repaired_on_a_copy() {
             &probed[0][100..]
         );
     });
+}
+
+/// `(rows of the result, hidden)`: Inkling's attention residual's four mixes (`mixed`, `[1, t, nq,
+/// h]` at one token) and a toy's three.
+const MIXES: [(usize, usize); 2] = [(4, 2304), (3, 64)];
+
+/// A product's `[nq, h]` result on the card viewed as `[1, 1, nq, h]`, each row narrowed out
+/// (`tt_models::inkling`'s `attention_residual`, `mixed.narrow(2, q, 1).reshape([1, t, h])`) and
+/// normed (`burn_tt::rms_norm`), traced on `Tt`: each norm's bits and the entries.
+fn mix_rows((nq, h): (usize, usize), d: &burn_tt::TtDevice) -> (Vec<Vec<u32>>, Vec<Entry>) {
+    type B = burn_tt::Tt;
+    let k = 32;
+    let a = Tensor::<B, 2>::from_data(TensorData::new(fractions(61, nq * k), [nq, k]), d);
+    let b = Tensor::<B, 2>::from_data(TensorData::new(fractions(62, k * h), [k, h]), d);
+    let ones = Tensor::<B, 1>::ones([h], d);
+    let input = burn_tt::resolve_float_tensor(&a.clone().into_primitive().tensor());
+    let (trace, out) = burn_tt::TracedInference::capture(&[&input], || {
+        let mixed = a.clone().matmul(b.clone()).reshape([1, 1, nq, h]);
+        (0..nq)
+            .map(|q| {
+                let row = mixed.clone().narrow(2, q, 1).reshape([1, 1, h]);
+                let y = burn_tt::rms_norm(&row, &ones, 1e-6).expect("the norm on the card");
+                burn_tt::resolve_float_tensor(&y.into_primitive().tensor())
+            })
+            .collect()
+    })
+    .unwrap();
+    let entries = trace
+        .ops()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            let units = o.entries.iter().filter(|r| !r.is_empty()).count();
+            (o.label.to_string(), o.what.to_string(), units)
+        })
+        .collect();
+    (
+        out.iter().map(|o| bits(o.as_f32().unwrap())).collect(),
+        entries,
+    )
+}
+
+/// Slice 2 (`docs/plans/inkling-codesign-loop/slice-2-norm-rows.md`): each row of a multi-row
+/// result read by a norm is a moved row (`split row`, rows 1..) or a read view (row 0), not a
+/// per-element `native repack`; the norms' bits are the repack's (`set_split_row(false)`, the old
+/// path, in a process of its own), word for word.
+#[test]
+fn a_row_of_a_mix_is_a_moved_row() {
+    let _ = saved("");
+    for mix in MIXES {
+        let (nq, _) = mix;
+        tt_tests::burn_device::with_device(device_config(), |d| {
+            burn_tt::set_split_row(false);
+            let (outs, entries) = mix_rows(mix, &d);
+            let mut rows = outs;
+            rows.push(entries_words(&entries));
+            save("mix_off", &rows);
+        });
+        let off = load("mix_off");
+        tt_tests::burn_device::with_device(device_config(), |d| {
+            let (outs, entries) = mix_rows(mix, &d);
+            let what = format!("{mix:?}");
+            assert_eq!(&off[..nq], &outs[..], "{what}: the norms' bits");
+            let old = entries_of(&off[nq]);
+            let new: Vec<(String, String)> = entries
+                .iter()
+                .map(|(l, w, _)| (l.clone(), w.clone()))
+                .collect();
+            assert_eq!(count(&old, "native repack"), nq, "{what}: {old:#?}");
+            assert_eq!(count(&new, "native repack"), 0, "{what}: {new:#?}");
+            assert_eq!(count(&new, "split row"), nq - 1, "{what}: {new:#?}");
+            println!(
+                "MEASURE mix rows: {what}: {} entries traced with the split on, {} off",
+                new.len(),
+                old.len()
+            );
+        });
+    }
 }

@@ -36,6 +36,15 @@ pub fn set_split_row(on: bool) {
     SPLIT_ROW.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Whether [`Strided::row_split`] takes an output of one row (one row of a multi-row result, as
+/// `mixed.narrow(2, q, 1)`): on unless `TT_ROW_ONE_SPLIT=0`. A temporary knob for slice 2's A/B
+/// (`docs/plans/inkling-codesign-loop/slice-2-norm-rows.md`), deleted at landing or kill (ADR
+/// 0002). Read once.
+fn row_one_split_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TT_ROW_ONE_SPLIT").as_deref() != Ok("0"))
+}
+
 /// A view of `src`'s buffer, which is never itself a transposed view (a
 /// transpose is in the strides).
 #[derive(Clone, Debug)]
@@ -234,11 +243,12 @@ impl Strided {
     /// The view's elements (a tensor of `from`) laid out as a tensor of `to` that is runs of one
     /// source row in rows of `w` (attention's head split of a one-row projection, `[1, h hd]` as
     /// `[h, hd]`, which changes the stored matrix; or each head's first `hd` columns of a row that
-    /// holds more, Qwen3.5's queries beside their gates): the `RowSplit` for `Session::split_row`,
-    /// where element `f` in row-major order is the source's `[at[0], at[1] + (f / w) stride +
-    /// f % w]`, `at[1]` on a tile, `to` stored `[rows, w]` with more than one row, `w` and the
-    /// stride multiples of 16. `to` may be `from` (a view materialised as itself) or a reshape of
-    /// it no strides express. `None` for anything else.
+    /// holds more, Qwen3.5's queries beside their gates; or one row of a multi-row result, as
+    /// one output row, Inkling's `mixed.narrow(2, q, 1)`): the `RowSplit` for
+    /// `Session::split_row`, where element `f` in row-major order is the source's `[at[0], at[1] +
+    /// (f / w) stride + f % w]`, `at[1]` on a tile, `to` stored `[rows, w]`, `w` and the stride
+    /// multiples of 16 (one row: the stride is `w`). `to` may be `from` (a view materialised as
+    /// itself) or a reshape of it no strides express. `None` for anything else.
     pub(crate) fn row_split(
         &self,
         from: &[usize],
@@ -248,7 +258,8 @@ impl Strided {
         let n = rows.checked_mul(w)?;
         let [r0, c0] = self.base;
         let [src_rows, src_cols] = self.src_dims();
-        if rows < 2
+        if rows == 0
+            || (rows == 1 && !row_one_split_on())
             || w % 16 != 0
             || c0 % 32 != 0
             || r0 >= src_rows
@@ -257,9 +268,13 @@ impl Strided {
         {
             return None;
         }
-        // The second row's first element sets the stride; every element is then checked against
-        // it (as many as the source row holds at most: the span is inside it first).
-        let [r1, c1] = self.at(from, w);
+        // The second row's first element sets the stride (one row has none: `w`); every element
+        // is then checked against it (as many as the source row holds at most: the span is inside
+        // it first).
+        let [r1, c1] = match rows {
+            1 => [r0, c0 + w],
+            _ => self.at(from, w),
+        };
         let stride = c1.checked_sub(c0)?;
         let s = tt_kernels::tensor::RowSplit {
             at: [r0, c0],
