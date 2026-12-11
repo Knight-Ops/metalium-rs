@@ -70,3 +70,11 @@ date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
 2026-12-11 06:56	1796972189	d1fe60cce898		gate	step12_mnist		gate set full						PASS	target/perfloop/gates-full/step12_mnist.log
 2026-12-11 06:59	1796972205	d1fe60cce898		gate	qwen4_four_layers		gate set full						PASS	target/perfloop/gates-full/qwen4_four_layers.log
 2026-12-11 07:08		d1fe60cce898		gate	conformance		gate set full						PASS	target/perfloop/gates-full/conformance.log
+2026-12-11 07:19	1796973382	fbe8bc07d880	one	bench	b3-on		card B3 BAAB, arm B		59.601	59.557	59.652	93	PASS	target/perfloop/b3-on/one-bench.log
+2026-12-11 07:23	1796973609	aece2fdb6542	one	bench	b3-off		card B3 BAAB, arm A		59.819	59.788	59.848	93	PASS	target/perfloop/b3-off/one-bench.log
+2026-12-11 07:26	1796973826	aece2fdb6542	one	bench	b3-off		card B3 BAAB, arm A		59.823	59.767	59.886	93	PASS	target/perfloop/b3-off/one-bench-2.log
+2026-12-11 07:30	1796974043	fbe8bc07d880	one	bench	b3-on		card B3 BAAB, arm B		59.579	59.533	59.634	93	PASS	target/perfloop/b3-on/one-bench-2.log
+2026-12-11 07:35	1796974262	fbe8bc07d880	two	bench	b3-on		card B3 BAAB, arm B		65.003	64.867	65.093	93	PASS	target/perfloop/b3-on/two-bench.log
+2026-12-11 07:41	1796974600	aece2fdb6542	two	bench	b3-off		card B3 BAAB, arm A		65.237	65.127	65.276	93	PASS	target/perfloop/b3-off/two-bench.log
+2026-12-11 07:47	1796974938	aece2fdb6542	two	bench	b3-off		card B3 BAAB, arm A		65.295	65.137	65.371	93	PASS	target/perfloop/b3-off/two-bench-2.log
+2026-12-11 07:52	1796975277	fbe8bc07d880	two	bench	b3-on		card B3 BAAB, arm B		65.066	64.963	65.105	93	PASS	target/perfloop/b3-on/two-bench-2.log

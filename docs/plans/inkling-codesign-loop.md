@@ -63,7 +63,8 @@ Update this block at every step. It is the first thing a resumed session reads.
   `TT_SPLIT_ROW` retired. The full gate set on `d1fe60c` passes (2026-12-11): step278_inkling 12/12 (`1796966281`),
   silicon_tp_inkling 2/2 (`1796969889`), silicon_serve on two cards (`1796971064`), step12_mnist 8/8 (`1796972189`),
   Qwen4's four layers on two cards (`1796972205`), Burn conformance (no unexpected result); merged into `inkling-loop`
-  (fast-forward). Next: card B3.
+  (fast-forward). **Card B3** (the message mixes' queries made at load, the previous pass's states stacked once a pass)
+  **killed: -0.39% one card, -0.35% two** (§4). Next: card B4.
 - **Baseline:** 64.087 ms one card (`1796920567`), 69.276 ms two cards (`1796919699`). Code at `20d5481`.
 - **Last dossier:** `2026-12-10` (inkling-loop.md 1.7; dossiers.tsv rows 1-2). Gap ratio 7.3x / 7.2x; bucket C
   29.7% / 27.8%. Not converged.
@@ -115,6 +116,7 @@ At most 3-5 cards after each landed slice. Stop Phase B after 2 consecutive kill
 |---|---|---|---|---|---|
 | B1: the pick's normalisation (sum, `+eps`, divide, `x scale`) as one one-tile kernel (an `sfpu::chain`: a `SUM_COLS` link, staged `DIV` linkable; `opt/card-b1`, `5c643ae`, unmerged) | 1 | ~12 us a visit of handshakes; 24 visits a step (the audit), so ~-0.3 ms (~0.5%) | one **-0.18 ms (-0.28%)**, 62.343 / 62.358 against 62.539 / 62.515 (`1796958539`-`1796959203`); two -0.11 ms (-0.16%), 67.801 / 67.917 against 67.868 / 68.063 (`1796959421`-`1796960443`) | ttsim step323, step324, chain unit tests (mutation-checked); card 0 step324 (`1796958472`) | **killed 2026-12-11**: under 1% (~7 us a visit, the handshakes overlap more than predicted) |
 | B2: E3a retried after C4 and E2' (the head split as a spread row move, the vocab narrow as a read view; `98c91f8` cherry-picked, `opt/card-b2` `f9ab616`, `TT_SPLIT_ROW`) | 1 | E3a's -0.70 ms (2026-12-09, 79 ms) as ~-1.1% of today's step | one **-2.68 ms (-4.28%)**, 59.864 / 59.823 against 62.517 / 62.527 (`1796961297`-`1796961821`); two **-2.83 ms (-4.16%)**, 65.271 / 65.171 against 68.030 / 68.073 (`1796961995`-`1796962883`). Profiles (`1796963263` on, `1796963696` off): the trace 2,977 to 2,832 ops, the replay -3.03 ms; the per-element repacks before each head's L2 clip and norm (99 ops, 20-35 us) gone, the split rows joined into their producers' ops (since E2', the repack was the last op between the projection and its norm). Prefill (56 tokens) 2,000.6 / 2,000.8 against 2,014.0 / 2,013.9 ms, -0.66% (`1796964156`-`1796964741`) | ttsim step312, step192, step313, step323; the commit hooks; full set on `d1fe60c` passes (`1796966281`-`1796972205`, conformance) | **kept 2026-12-11** (owner's go-ahead: two crates); `TT_SPLIT_ROW` retired |
+| B3: what a pass's message mixes read made once (each looped layer's four message queries a `Param` at `prepared()`, not 24 `cat`s a step; the previous pass's states stacked once a pass, not in each of its 12 visits; `opt/card-b3`, `fbe8bc0`, unmerged) | 1 | ~46 standalone `cat`s a step; at B2's ~19 us an op removed, ~-0.9 ms (~1.5%) | one **-0.23 ms (-0.39%)**, 59.601 / 59.579 against 59.819 / 59.823 (`1796973382`-`1796974043`); two -0.23 ms (-0.35%), 65.003 / 65.066 against 65.237 / 65.295 (`1796974262`-`1796975277`) | tt-models' Inkling tests (8); card 0 step278's toy tests (`1796973264`) | **killed 2026-12-11**: under 1% (~5 us a `cat`: small copies off the critical path, not boundaries before a norm as B2's repacks were) |
 
 ## 5. Approvals and decisions
 
@@ -123,6 +125,8 @@ At most 3-5 cards after each landed slice. Stop Phase B after 2 consecutive kill
 | 2026-12-09 | Kill line | 1% end to end, rank cards by ROI (not the skill's 3%) |
 | 2026-12-11 | Card B1 (the pick's normalisation as one kernel) | Killed by the 1% line (-0.28% / -0.16%); code unmerged on `opt/card-b1` |
 | 2026-12-11 | Card B2 (E3a retried: head splits as a row move), two crates | Land it ("go ahead, land B2") |
+| 2026-12-11 | Phase B cards from B3 on | Run them without stopping for approval ("keep going with B3 after the gates pass"); slice specs still need sign-off |
+| 2026-12-11 | Card B3 (the message mixes' inputs made once) | Killed by the 1% line (-0.39% / -0.35%); code unmerged on `opt/card-b3` |
 | 2026-12-10 | Slice 1's early stop | A focused debugging pass, more units than 8 and the firmware read worth testing |
 | 2026-12-09 | Gates | Light per card (the op's own gate, the ABBA on both configurations, toy tests); full set every 3 kept changes, daily, and before merging. Qwen3.5-4B and SmolLM2-1.7B are not must-run |
 | 2026-12-10 | Loop 2 | Two-tier loop (Phase A slices with spec sign-off, Phase B sweeps); this file and perfloop.py track it |

@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: card B3, a pass's message inputs made once, killed](#inkling-2-mini-card-b3-a-passs-message-inputs-made-once-killed-2026-12-11-cards-0-and-1) | 2026-12-11 | the message queries a parameter made at load, the previous pass's states stacked once a pass: -0.39% one card, -0.35% two, under the 1% line |
 | [Inkling 2 Mini: card B2, head splits as a row move, kept](#inkling-2-mini-card-b2-head-splits-as-a-row-move-kept-2026-12-11-cards-0-and-1) | 2026-12-11 | E3a retried after C4 and E2': the per-element repack before each head's L2 clip and norm a row move joined into its producer; one card -4.28% (59.8 ms), two -4.16% (65.2), prefill -0.66%; card B1 (the pick's normalisation as one kernel) killed, -0.28% |
 | [Inkling 2 Mini: slice 1, the router joined, kept](#inkling-2-mini-slice-1-the-router-joined-kept-2026-12-11-cards-0-and-1) | 2026-12-11 | the scores as one chunked op read in channel spans, top-k with the pick as one, `INDEX_PICK` k columns over many tiles: one card -1.56% (62.49 ms), two -1.16% (67.95), the 56-token prefill -1.77% |
 | [Inkling 2 Mini: what a kept barrier costs, and the sparse-wait what-if](#inkling-2-mini-what-a-kept-barrier-costs-and-the-sparse-wait-what-if-2026-12-10-cards-0-and-1) | 2026-12-10 | `TT_BARRIER_PRUNE=0` ABBA: +2.59 ms one card, +3.08 two: ~1.5 us a kept barrier; sparse waits bounded at 0.6-1.2 ms |
@@ -537,6 +538,23 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: card B3, a pass's message inputs made once, killed (2026-12-11, cards 0 and 1)
+
+Loop 2's Phase B after B2 ([inkling-codesign-loop.md](../plans/inkling-codesign-loop.md) section 4). In passes 2 and 3
+each looped layer's visit concatenated its four message queries from two parameters (24 `cat`s a step, the same values
+every step) and stacked the previous pass's states again (the same stack in all 12 visits of a pass). Card B3 made the
+queries one parameter a layer at `Inkling::prepared()` and stacked the states once a pass (`stack_states`,
+`attention_residual_stacked`): ~46 standalone `cat`s a step fewer, bit for bit. Performance contract, BAAB against
+`inkling-loop` (`aece2fd`), no knob (two worktrees):
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796973382`, `1796974043` / `1796973609`, `1796973826` | one card, BFP4, card / base | 59.601 / 59.579 against 59.819 / 59.823 ms: **-0.23 ms (-0.39%)** |
+| `1796974262`, `1796975277` / `1796974600`, `1796974938` | two cards, BFP8 | 65.003 / 65.066 against 65.237 / 65.295 ms: **-0.23 ms (-0.35%)** |
+
+Killed by the 1% line: ~5 us a `cat` removed, against the ~19 us an op of B2's repacks, which were each the last
+boundary before a norm. The code stays on `opt/card-b3` (`fbe8bc0`).
 
 ## Inkling 2 Mini: card B2, head splits as a row move, kept (2026-12-11, cards 0 and 1)
 
