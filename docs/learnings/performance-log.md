@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: card B2, head splits as a row move, kept](#inkling-2-mini-card-b2-head-splits-as-a-row-move-kept-2026-12-11-cards-0-and-1) | 2026-12-11 | E3a retried after C4 and E2': the per-element repack before each head's L2 clip and norm a row move joined into its producer; one card -4.28% (59.8 ms), two -4.16% (65.2), prefill -0.66%; card B1 (the pick's normalisation as one kernel) killed, -0.28% |
 | [Inkling 2 Mini: slice 1, the router joined, kept](#inkling-2-mini-slice-1-the-router-joined-kept-2026-12-11-cards-0-and-1) | 2026-12-11 | the scores as one chunked op read in channel spans, top-k with the pick as one, `INDEX_PICK` k columns over many tiles: one card -1.56% (62.49 ms), two -1.16% (67.95), the 56-token prefill -1.77% |
 | [Inkling 2 Mini: what a kept barrier costs, and the sparse-wait what-if](#inkling-2-mini-what-a-kept-barrier-costs-and-the-sparse-wait-what-if-2026-12-10-cards-0-and-1) | 2026-12-10 | `TT_BARRIER_PRUNE=0` ABBA: +2.59 ms one card, +3.08 two: ~1.5 us a kept barrier; sparse waits bounded at 0.6-1.2 ms |
 | [Inkling 2 Mini: C2u, a router's picks and their normalisation as one op, kept](#inkling-2-mini-c2u-a-routers-picks-and-their-normalisation-as-one-op-kept-2026-12-10-cards-0-and-1) | 2026-12-10 | the pick, the sum, `+eps`, the division and the scale in one job a tile row: one card -1.54% (64.11 ms), two -1.14% (69.29) |
@@ -536,6 +537,29 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: card B2, head splits as a row move, kept (2026-12-11, cards 0 and 1)
+
+Loop 2's Phase B after slice 1 ([inkling-codesign-loop.md](../plans/inkling-codesign-loop.md) section 4). **Card B1**, the
+pick's sum, `+eps`, division and scale as one `sfpu::chain` kernel (a `SUM_COLS` link, the staged `DIV` made linkable),
+bit for bit, measured -0.28% one card (`1796958539`-`1796959203`) and -0.16% two (`1796959421`-`1796960443`): killed
+(failed-approaches; branch `opt/card-b1`). **Card B2** retried E3a (killed 2026-12-09 at -0.88% of a 79 ms step, its
+retry condition "after C4 and E2' land" met): attention's head split of a one-row projection a spread row move
+(`Session::split_row`) instead of a per-element repack, and the vocabulary's narrow a read view
+(`DramTensor::read_view`), both where `burn_tt` materialises a view. Performance contract, ABBA with the knob (now
+retired; `burn_tt::set_split_row` stays for step312):
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796961297`, `1796961821` / `1796961471`, `1796961646` | one card, BFP4, on / off | 59.864 / 59.823 against 62.517 / 62.527 ms: **-2.68 ms (-4.28%)** |
+| `1796961995`, `1796962883` / `1796962290`, `1796962586` | two cards, BFP8 | 65.271 / 65.171 against 68.030 / 68.073 ms: **-2.83 ms (-4.16%)** |
+| `1796964156`, `1796964741` / `1796964350`, `1796964545` | one card, a 56-token prefill (`TT_GEN_PREFILLS=10`) | 2,000.6 / 2,000.8 against 2,014.0 / 2,013.9 ms: **-13 ms (-0.66%)** |
+
+Why four times its 2026-12-09 result: profiled (`1796963263` on, `1796963696` off), the decode trace goes from 2,977 to
+2,832 ops and the replay from 69.50 to 66.47 ms. The per-element repacks before each head's L2 clip and norm (72 ops at
+20-35 us, 27 at 10 us) are gone, and the split rows join their producers' ops (`tt_chain + conv/state shift + rms_norm`,
+`float_mul + tt_l2_clip`). Since E2' made each head's statistic and apply one op, the repack was the last op between a
+projection and its norm, so removing it removes the boundary too.
 
 ## Inkling 2 Mini: slice 1, the router joined, kept (2026-12-11, cards 0 and 1)
 

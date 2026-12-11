@@ -749,7 +749,7 @@ impl TtTensor {
                         transposed: false,
                         generation: 0,
                     };
-                    // E3a (`TT_SPLIT_ROW`): a moved row or a read view where the view is one.
+                    // E3a (`views::split_row_on`): a moved row or a read view where the view is one.
                     let moves_rows = crate::views::split_row_on()
                         && v.src.buffer.storage == crate::storage::StorageFormat::F32;
                     if let Some((first, r, c)) = v.row_prefix(&shape).filter(|_| moves_rows) {

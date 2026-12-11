@@ -17,30 +17,23 @@
 use crate::tensor::{stored_dims, DramRef};
 use crate::{Block, BlockMove};
 
-/// `TT_SPLIT_ROW` as set ([`set_split_row`]): 0 unread, 1 on, 2 off.
-static SPLIT_ROW: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// [`split_row_on`], kept on (`set_split_row` turns it off for a gate's comparison).
+static SPLIT_ROW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Whether a view is materialised as a spread row move or a read view where it is one
-/// ([`Strided::row_split`], [`Strided::row_prefix`]; `docs/plans/inkling-loop.md` E3a): on
-/// unless `TT_SPLIT_ROW=0`, which restores the per-element repack (and the whole-tile copy of a
-/// prefix). A temporary knob, for the silicon A/B. Bit for bit either way: a move is bytes.
+/// ([`Strided::row_split`], [`Strided::row_prefix`]): on, kept on 2026-12-11
+/// (`docs/plans/inkling-codesign-loop.md` card B2, E3a retried: Inkling 2 Mini -4.28% one card,
+/// -4.16% two). Off only through [`set_split_row`], for gates comparing against the per-element
+/// repack (and the whole-tile copy of a prefix). Bit for bit either way: a move is bytes.
 pub(crate) fn split_row_on() -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    match SPLIT_ROW.load(Relaxed) {
-        1 => true,
-        2 => false,
-        _ => {
-            let on = std::env::var("TT_SPLIT_ROW").map_or(true, |v| v != "0");
-            SPLIT_ROW.store(if on { 1 } else { 2 }, Relaxed);
-            on
-        }
-    }
+    SPLIT_ROW.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Set `TT_SPLIT_ROW`'s choice ([`split_row_on`]) for this process: a gate's A/B. Process-wide.
+/// Set [`split_row_on`] for this process: a gate's comparison with the per-element repack.
+/// Process-wide.
 #[doc(hidden)]
 pub fn set_split_row(on: bool) {
-    SPLIT_ROW.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
+    SPLIT_ROW.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// A view of `src`'s buffer, which is never itself a transposed view (a

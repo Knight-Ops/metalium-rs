@@ -3,8 +3,9 @@
 //! (`tt_kernels::tensor::split_row`, `Session::split_row`), and a padded vocabulary's logits
 //! narrowed to the real one (`[1, 201024]` to `[1, 200058]`) as a **read view** of the same slots
 //! (`DramTensor::read_view`), both taken where `burn_tt` materialises a view (`TtTensor::to_dram`),
-//! not in `float_reshape` or a fuser: the ops the fusers see do not change. `TT_SPLIT_ROW=0`
-//! (`burn_tt::set_split_row(false)`) restores the per-element repack (and the prefix's copy).
+//! not in `float_reshape` or a fuser: the ops the fusers see do not change. On by default (kept
+//! 2026-12-11, `docs/plans/inkling-codesign-loop.md` card B2); `burn_tt::set_split_row(false)`
+//! restores the per-element repack (and the prefix's copy) for this gate's comparison.
 //!
 //! The claims, on ttsim:
 //! - **The move.** `Session::split_row` of row `r`'s `k` values from column `c0` into rows of `w`
@@ -401,7 +402,7 @@ fn count(entries: &[(String, String)], what: &str) -> usize {
 fn the_attention_block_traces_the_same_ops_with_split_rows() {
     let _ = saved("");
     for shape in SHAPES {
-        // The old path (`TT_SPLIT_ROW=0`), in a process of its own.
+        // The old path (`set_split_row(false)`), in a process of its own.
         tt_tests::burn_device::with_device(device_config(), |d| {
             burn_tt::set_split_row(false);
             let (outs, entries) = block(shape, &d);
@@ -448,7 +449,7 @@ fn the_attention_block_traces_the_same_ops_with_split_rows() {
             assert_eq!(
                 old_ops,
                 ops_of(&new),
-                "{what}: the ops with TT_SPLIT_ROW off (left, repacks mapped) and on"
+                "{what}: the ops with the split off (left, repacks mapped) and on"
             );
             assert!(new.len() < old.len(), "{what}: fewer entries");
             let splits: Vec<usize> = entries
@@ -457,7 +458,7 @@ fn the_attention_block_traces_the_same_ops_with_split_rows() {
                 .map(|(.., u)| *u)
                 .collect();
             println!(
-                "MEASURE split rows: {what}: {} entries traced with TT_SPLIT_ROW on, {} off; \
+                "MEASURE split rows: {what}: {} entries traced with the split on, {} off; \
                  split rows on {splits:?} units",
                 new.len(),
                 old.len()
