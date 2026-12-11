@@ -47,17 +47,15 @@ trace. The exit rule uses it.
 
 Update this block at every step. It is the first thing a resumed session reads.
 
-- **Phase:** A, step 5: slice 1 (`router`, [slice-1-router.md](inkling-codesign-loop/slice-1-router.md)) **early
-  stop, 2026-12-10; waits on the owner (kill, or focused debugging).** Built on `opt/slice-router` (worktree
-  `.claude/worktrees/slice-router`): L1 (`Session::sum_products_rows`), L0 (`fusion::chain::SUM_PRODUCTS`), L3
-  (`Session::top_k_pick_normalize`, both routers); not L2. ttsim and card 0 bit for bit (`step324_route`,
-  `1796943440`). **Profiled on card 0, same commit (`11465b4`), the router a visit: ~157 us on (`1796943505`) against
-  ~142 off (`1796944004`), over the 110 us early stop.** The joined scores run is 87.7 us on 4 units (kernels 44.1:
-  ~450 SFPU instructions a tile, the multiply and x's broadcast now on 4 units instead of 64-96; data 34.3: W plus
-  x's column tiles, 600 KB a unit) against 16 + 54.1 composed; the joined tail 47.3 against 50.1 (its data still
-  39 us for 29 KB on one unit). What focused debugging could reach is in the spec's build log (~104 us, firmware
-  included); the decision is the owner's.
-- **Working branch:** `inkling-loop`. Slices branch from it as `opt/slice-<slug>` and merge back into it.
+- **Phase:** A, step 6: slice 1 (`router`, [slice-1-router.md](inkling-codesign-loop/slice-1-router.md)) **kept,
+  2026-12-11**, after the early stop (2026-12-10) and the owner's go-ahead for a debugging pass: the scores op chunked
+  (24 tile rows, double-buffered), four blocks a transpose, its tiles read as channel spans (`span_reads`); the tail's
+  pick one `INDEX_PICK` entry a group of 8 tiles (firmware: k index columns over up to 32 source tiles). ABBA
+  `TT_ROUTE_JOINED` (retired at landing): one card **-0.99 ms (-1.56%)**, 62.49 ms (`1796948158`-`1796948694`); two
+  cards **-0.80 ms (-1.16%)**, 67.95 (`1796948963`-`1796949830`); the 56-token prefill -36 ms (-1.77%,
+  `1796950219`-`1796950797`). Both arms carry the new `INDEX_PICK`. The full gate set on `5c404aa` passes (2026-12-11):
+  step278_inkling 12/12 (`1796951278`), silicon_tp_inkling 2/2 (`1796954852`), silicon_serve on two cards (`1796955975`), step12_mnist 8/8 (`1796957115`), Qwen4's four layers on two cards (`1796957131`) and Burn conformance (no unexpected result). Merged into `inkling-loop` (fast-forward). Next: the secondary-cliff audit's profile and space report,
+  then Phase B (card B1 built on `opt/card-b1`).
 - **Baseline:** 64.087 ms one card (`1796920567`), 69.276 ms two cards (`1796919699`). Code at `20d5481`.
 - **Last dossier:** `2026-12-10` (inkling-loop.md 1.7; dossiers.tsv rows 1-2). Gap ratio 7.3x / 7.2x; bucket C
   29.7% / 27.8%. Not converged.
@@ -66,7 +64,7 @@ Update this block at every step. It is the first thing a resumed session reads.
   corrected by hand, no code had changed); `whatif` added (decode-small-ops S5's barrier what-if, no cards).
 - **Per-op calibration (row 0, done):** a kept barrier costs **~1.5 us** (`1796931234`-`1796932776`).
 - **Open approval:** none.
-- **Kept changes since the last full gate set:** 0. **C2u's full set (2026-12-10, on `03f4a22`):** passes but for
+- **Kept changes since the last full gate set:** 0. **Slice 1's full set (2026-12-11, on `5c404aa`):** passes. **C2u's full set (2026-12-10, on `03f4a22`):** passes but for
   `step278_inkling` (`1796936370`), whose failure was its test's, not C2u's: the toy model's weights were unseeded, a
   new model each run, and a draw whose top-1 margin (0.0002) fell under the card's rounding difference from Flex
   (1.6e-2) failed the eager toy test by chance. Seeded (7), the traced toy test met a tie of its own, at `30b06fe`
@@ -84,7 +82,7 @@ Each row needs a bound from measurements before a spec is drafted. Re-rank after
 | # | Ceiling | Evidence | Bound now | Status |
 |---|---|---|---|---|
 | 0 | ~~**Calibrate the per-op cost**~~ | ABBA `barrier-prune-calibration`, B `TT_BARRIER_PRUNE=0` (`1796931234`-`1796932776`): one card 66.678 / 66.712 against 64.073 / 64.130 ms, **+2.59 ms (+4.05%)** for 1,701-1,821 barriers put back a decode trace; two cards 72.456 / 72.327 against 69.229 / 69.398, **+3.08 ms (+4.44%)** for 1,989-2,123. **~1.5 us a kept barrier** (1.42-1.55), the release meter's median latency (1.42 us, P0b), against the census's ~7 us an entry. Unpruned traces were not refused | a run boundary 1.5 us; the ~18 us an op is the op's own work | **done 2026-12-10** |
-| 1 | **Slice 1: the MoE visit's router as one joined op with an in-op fan-in** ([spec](inkling-codesign-loop/slice-1-router.md)) | A visit is 8 runs, ~340 us (16.3 ms a step profiled, 29% of spans). Its router (x's broadcast, `x W` in F32, the column sum + sigmoid + bias on 4 units, top-k + pick on 1 unit) is **138 / 147 us a visit, 6.6 / 7.1 ms a step**, against ~3 us of bytes; the pick's data lands 24 us after its reserve (GDDR round trips). Second workload: Qwen4's softmax router | **-2.0 to -3.6 ms one card (3.1-5.6%), -2.0 to -3.8 two (2.9-5.5%)**; 0.22 ms of it barriers, the rest work removed | **early stop 2026-12-10** (router ~157 / ~142 us a visit on / off, profiled; waits on the owner) |
+| 1 | **Slice 1: the MoE visit's router as one joined op with an in-op fan-in** ([spec](inkling-codesign-loop/slice-1-router.md)) | A visit is 8 runs, ~340 us (16.3 ms a step profiled, 29% of spans). Its router (x's broadcast, `x W` in F32, the column sum + sigmoid + bias on 4 units, top-k + pick on 1 unit) is **138 / 147 us a visit, 6.6 / 7.1 ms a step**, against ~3 us of bytes; the pick's data lands 24 us after its reserve (GDDR round trips). Second workload: Qwen4's softmax router | **-2.0 to -3.6 ms one card (3.1-5.6%), -2.0 to -3.8 two (2.9-5.5%)**; 0.22 ms of it barriers, the rest work removed | **kept 2026-12-11**: -1.56% one card, -1.16% two |
 | 1a | ~~The rest of the visit (`down`, the halves' sum) as joined parts~~ | Every kept barrier in a visit holds a cross-unit dependency (`gate`/`up` read one unit's ids, `down` every unit's `h`; the exchange an agent op): the join rule forbids them as parts. Joinable: the glue (killed alone, -0.31%) and the remap, ~1 run a visit | ~1 run x 48 x 1.5 us = 0.07 ms, plus the glue's ~0.3 | under the line; the router (row 1) is the part of (a) with headroom |
 | 2 | **Dispatch density by join, trace-wide** (generic: any decoder) | ~3,050 kept barriers a step; each holds a cross-unit dependency (pruning took the rest) | all barriers at 1.5 us: 4.6 ms, reachable only where a fused op removes the dependency, not by joining | re-bound: only fused work (row 1's mechanism: fan-in / fan-out inside one op) moves it; norms (8.0 ms) the next candidate |
 | 3 | **Sparse barriers as local waits** (A2 of decode-small-ops; S5's what-if, `perfloop.py whatif`, profile time) | 1,556 sparse + 1,492 / 1,588 full kept barriers. What-if one card **-0.74 ms** (no wait latency) / -1.24 (1.4 us a wait); two cards -0.63 / -1.12; every barrier as waits -0.91 to -1.69 / -0.82 to -1.61. The mechanism is H4/X6 edge credits, **killed for decode** (failed-approaches; retry only for a prefill-only rule): its retry condition does not hold | ~1.0-1.9% before the credits' own cost, which exceeded the barriers' at batch 32 | not proposed; the fan-in in row 1 uses it once, inside an op |
@@ -99,7 +97,7 @@ One row per slice. Each slice links its spec, its approval and its structural-ga
 
 | Slice | Spec | Approved | Branch | Structural gates (target / measured) | Secondary-cliff audit | E2E one / two | State |
 |---|---|---|---|---|---|---|---|
-| 1 `router` | [slice-1-router.md](inkling-codesign-loop/slice-1-router.md) | **2026-12-10** | `opt/slice-router` | router runs 4 -> 1 a visit (-144 a step); router span <= 75 / 80 us a visit; router GDDR <= 1.25 MB a visit; host syncs 0; bit for bit / - | - | predicted -2.0 to -3.6 / -2.0 to -3.8 ms | building |
+| 1 `router` | [slice-1-router.md](inkling-codesign-loop/slice-1-router.md) | **2026-12-10** | `opt/slice-router` | router runs 4 -> 1 a visit (-144 a step); router span <= 75 / 80 us a visit; router GDDR <= 1.25 MB a visit; host syncs 0; bit for bit / - | - | predicted -2.0 to -3.6 / -2.0 to -3.8 ms; measured -0.99 / -0.80 ms | kept 2026-12-11 (`5c404aa`) |
 
 ## 4. Cards (Phase B)
 
@@ -107,12 +105,14 @@ At most 3-5 cards after each landed slice. Stop Phase B after 2 consecutive kill
 
 | Card | After slice | Prediction | ABBA one / two (runs) | Gates | Keep / kill |
 |---|---|---|---|---|---|
+| B1: the pick's normalisation (sum, `+eps`, divide, `x scale`) as one one-tile kernel | 1 | ~12 us a visit of handshakes, ~-0.6 ms a step (~0.9%) | - | - | next |
 
 ## 5. Approvals and decisions
 
 | Date | What | Decision (owner) |
 |---|---|---|
 | 2026-12-09 | Kill line | 1% end to end, rank cards by ROI (not the skill's 3%) |
+| 2026-12-10 | Slice 1's early stop | A focused debugging pass, more units than 8 and the firmware read worth testing |
 | 2026-12-09 | Gates | Light per card (the op's own gate, the ABBA on both configurations, toy tests); full set every 3 kept changes, daily, and before merging. Qwen3.5-4B and SmolLM2-1.7B are not must-run |
 | 2026-12-10 | Loop 2 | Two-tier loop (Phase A slices with spec sign-off, Phase B sweeps); this file and perfloop.py track it |
 | 2026-12-10 | Slice 1 spec (the router as one joined op with an in-op fan-in) | Approved ("go ahead"). L0 left to the spec's preference: the `burn-tt::fusion` pattern, a `burn_tt::route` entry point only if the fuser cannot see across `top_k_ids` |

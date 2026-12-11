@@ -35,3 +35,9 @@ date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
 2026-12-11 00:56	1796950415	23279fdd8df6+dirty	one	abba	router-prefill	A	slice 1: the 56-token prefill guard	TT_ROUTE_JOINED=0 TT_GEN_PREFILLS=10	63.481	63.440	63.532	93	PASS	target/perfloop/router-prefill/one-A-abba.log
 2026-12-11 00:59	1796950606	23279fdd8df6+dirty	one	abba	router-prefill	A	slice 1: the 56-token prefill guard	TT_ROUTE_JOINED=0 TT_GEN_PREFILLS=10	63.481	63.442	63.524	93	PASS	target/perfloop/router-prefill/one-A-abba-2.log
 2026-12-11 01:03	1796950797	23279fdd8df6+dirty	one	abba	router-prefill	B	slice 1: the 56-token prefill guard	TT_ROUTE_JOINED=1 TT_GEN_PREFILLS=10	62.518	62.482	62.548	93	PASS	target/perfloop/router-prefill/one-B-abba-2.log
+2026-12-11 02:07	1796951278	5c404aaee7d6+dirty		gate	step278_inkling		gate set full						PASS	target/perfloop/gates-full/step278_inkling.log
+2026-12-11 02:26	1796954852	5c404aaee7d6+dirty		gate	silicon_tp_inkling		gate set full						PASS	target/perfloop/gates-full/silicon_tp_inkling.log
+2026-12-11 02:45	1796955975	5c404aaee7d6+dirty		gate	silicon_serve_two_cards		gate set full						PASS	target/perfloop/gates-full/silicon_serve_two_cards.log
+2026-12-11 02:45	1796957115	5c404aaee7d6+dirty		gate	step12_mnist		gate set full						PASS	target/perfloop/gates-full/step12_mnist.log
+2026-12-11 02:48	1796957131	5c404aaee7d6+dirty		gate	qwen4_four_layers		gate set full						PASS	target/perfloop/gates-full/qwen4_four_layers.log
+2026-12-11 02:57		5c404aaee7d6+dirty		gate	conformance		gate set full						PASS	target/perfloop/gates-full/conformance.log

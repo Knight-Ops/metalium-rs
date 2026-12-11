@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: slice 1, the router joined, kept](#inkling-2-mini-slice-1-the-router-joined-kept-2026-12-11-cards-0-and-1) | 2026-12-11 | the scores as one chunked op read in channel spans, top-k with the pick as one, `INDEX_PICK` k columns over many tiles: one card -1.56% (62.49 ms), two -1.16% (67.95), the 56-token prefill -1.77% |
 | [Inkling 2 Mini: what a kept barrier costs, and the sparse-wait what-if](#inkling-2-mini-what-a-kept-barrier-costs-and-the-sparse-wait-what-if-2026-12-10-cards-0-and-1) | 2026-12-10 | `TT_BARRIER_PRUNE=0` ABBA: +2.59 ms one card, +3.08 two: ~1.5 us a kept barrier; sparse waits bounded at 0.6-1.2 ms |
 | [Inkling 2 Mini: C2u, a router's picks and their normalisation as one op, kept](#inkling-2-mini-c2u-a-routers-picks-and-their-normalisation-as-one-op-kept-2026-12-10-cards-0-and-1) | 2026-12-10 | the pick, the sum, `+eps`, the division and the scale in one job a tile row: one card -1.54% (64.11 ms), two -1.14% (69.29) |
 | [Inkling 2 Mini: C2s, the mixes' scores read `S` a channel's run a request, kept](#inkling-2-mini-c2s-the-mixes-scores-read-s-a-channels-run-a-request-kept-2026-12-10-cards-0-and-1) | 2026-12-10 | 16 KiB runs instead of a tile a request for a one-row product's interleaved `B`: one card -1.19% (65.07 ms), two -1.03% (70.14) |
@@ -535,6 +536,35 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: slice 1, the router joined, kept (2026-12-11, cards 0 and 1)
+
+Inkling loop 2's first co-design slice ([spec and build log](../plans/inkling-codesign-loop/slice-1-router.md)). A
+visit's router was ~142 us profiled (`1796944004`): x's column copy 21.6, `x W` in F32 ~16 (64-96 units), the column
+sum + sigmoid + bias 54.1 (4 units), top-k + pick + normalisation 50.1 (1 unit). The slice:
+- **The scores as one op** (`Session::sum_products_rows`, burn-tt's `fusion::chain::SUM_PRODUCTS`): each unit sums
+  whole columns of `W x` in chunks of 24 tile rows, double-buffered, the running sums raw in L1; four blocks a
+  transpose (`accumulate_products_in_order`); a chunk's tiles read as channel spans (`tensor::span_reads`: 16 KiB
+  reads, ~16 a chunk instead of 48). The first build (unchunked, a tile a read) was 87.7 us traced, slower than the
+  two ops (the early stop); chunked and batched 61.8 (`1796946157`); eager 46.6 to 38.9 us with span reads.
+- **Top-k with the pick normalised as one op** (`Session::top_k_pick_normalize`), the pick from L1.
+- **`INDEX_PICK` takes k index columns over up to 32 consecutive source tiles in one entry** (`dm::index_pick_flags`,
+  firmware; old encodings unchanged; dm_b's profile image 80 bytes under its slot). The pick was 49 B entries, ~30 us
+  of data; one entry a group of 8 tiles: 18.4 us (also C2u's `pick_normalize`, every router).
+
+Bit for bit (`step324_route`, ttsim and card 0: special values, ragged rows, 1-3 rows, two cards; negative controls a
+reordered sum and the pick's scale first; `step323` a 16-tile case). Performance contract; both arms carry the new
+`INDEX_PICK`, so the deltas understate the slice against the loop's base:
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796948158`, `1796948694` / `1796948348`, `1796948522` | one card, BFP4, on / off | 62.526 / 62.463 against 63.493 / 63.475 ms: **-0.99 ms (-1.56%)** |
+| `1796948963`, `1796949830` / `1796949261`, `1796949546` | two cards, BFP8 | 67.967 / 67.933 against 68.747 / 68.746 ms: **-0.80 ms (-1.16%)** |
+| `1796950219`, `1796950797` / `1796950415`, `1796950606` | one card, a 56-token prefill (`TT_GEN_PREFILLS=10`) | 2,013.2 / 2,013.5 against 2,049.4 / 2,049.4 ms: **-36 ms (-1.77%)** |
+
+What did not help (failed-approaches): a finer split (one job a face column: 49.6 us), smaller chunks, a face-only read
+of x (a read costs its entry, not its bytes). Left: the normalisation's four one-tile kernels (~12 us a visit to
+gain as one). The full gate set on `5c404aa` passes: step278_inkling 12/12 (`1796951278`), silicon_tp_inkling 2/2 (`1796954852`), silicon_serve on two cards (`1796955975`), step12_mnist 8/8 (`1796957115`), Qwen4's four layers on two cards (`1796957131`) and Burn conformance (no unexpected result).
 
 ## Inkling 2 Mini: what a kept barrier costs, and the sparse-wait what-if (2026-12-10, cards 0 and 1)
 

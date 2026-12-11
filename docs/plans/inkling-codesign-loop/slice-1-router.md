@@ -217,3 +217,9 @@ kill. Per-commit end-to-end gating suspended until step 5 (codesign skill, Phase
   the slice against the loop's base): one card (BFP4) **-0.989 ms (-1.56%)**, 62.526 / 62.463 against 63.493 / 63.475,
   `1796948158`-`1796948694`; two cards (BFP8, `tp:0,1`) **-0.796 ms (-1.16%)**, 67.967 / 67.933 against 68.747 / 68.746,
   `1796948963`-`1796949830`. Spreads apart in both: the slice clears the kill line.
+- **The 56-token prefill** (`TT_GEN_PREFILLS=10`, one card, `1796950219`-`1796950797`): 2,013.2 / 2,013.5 against
+  2,049.4 / 2,049.4 ms, -36 ms (-1.77%): no regression.
+- **Landed 2026-12-11** (`5c404aa`): the probes deleted (the gate's `probe_products_reversed` kept),
+  `TT_ROUTE_JOINED` retired (on; `burn_tt::set_route_joined` stays for the gate's comparison, as C2u's). The
+  failed-approaches row records what did not help. Not built: L2 (the barriers between the runs).
+- **The full gate set on `5c404aa` passes** (2026-12-11): step278_inkling 12/12 (`1796951278`), silicon_tp_inkling 2/2 (`1796954852`), silicon_serve on two cards (`1796955975`), step12_mnist 8/8 (`1796957115`), Qwen4's four layers on two cards (`1796957131`) and Burn conformance (no unexpected result).
