@@ -1060,6 +1060,7 @@ pub fn roles_products(
     layout: &ProductsLayout,
     h: usize,
     prior: bool,
+    tiles: &[[u64; 2]],
     pack_at: u64,
     inputs: &[Vec<Instruction>],
     finish: &[Instruction],
@@ -1086,62 +1087,27 @@ pub fn roles_products(
     let mut words = ConfigWords::new();
     tile_unpack_config(&mut words, layout.w_at[h]);
     unpack.extend(config_program(&words));
-    set(&mut unpack, SLOT_GPR, slot);
-    // Each read steps its base on a slot first: a slot back.
-    set(
-        &mut unpack,
-        PRODUCT_W_GPR,
-        tile_base_units(layout.w_at[h]) - slot,
-    );
-    set(
-        &mut unpack,
-        PRODUCT_X_GPR,
-        tile_base_units(layout.x_at[h]) - slot,
-    );
-    let mut unpack_loops = Vec::new();
-    let read = |p: &mut Vec<Instruction>| {
-        p.extend(sync::take(s.consumed, Before::UNPACKER));
-        p.extend(unpack_datums_to_dst_gpr(
-            PRODUCT_W_GPR,
-            Some(SLOT_GPR),
-            TILE_DATUMS,
-            A_ROW,
-        ));
-        p.extend(unpack_datums_to_dst_gpr(
-            PRODUCT_X_GPR,
-            Some(SLOT_GPR),
-            TILE_DATUMS,
-            B_ROW,
-        ));
-        p.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
+    assert_eq!(tiles.len() + prior as usize, per, "an input a tile pair");
+    // Each input's two tiles where its chunk's reads landed them (`tensor::sum_products_rows`
+    // groups a chunk's reads by channel, so a tile's slot is not its row's): one absolute address
+    // a tile, the role unrolled (a few instructions an input).
+    let read = |p: &mut Vec<Instruction>, gpr: u32, at: u64, row: u32| {
+        // The last unpack done with the register before it moves (as a stepped base waits).
+        p.push(backend::wait_for_unpacker0(Before::CONFIG).unwrap());
+        p.extend(set_gpr(gpr, tile_base_units(at)).unwrap());
+        p.extend(unpack_datums_to_dst_gpr(gpr, None, TILE_DATUMS, row));
     };
     if prior {
-        set(
-            &mut unpack,
-            PRODUCT_PRIOR_GPR,
-            tile_base_units(layout.prior_at[h]),
-        );
         unpack.extend(sync::take(s.consumed, Before::UNPACKER));
-        unpack.extend(unpack_datums_to_dst_gpr(
-            PRODUCT_PRIOR_GPR,
-            None,
-            TILE_DATUMS,
-            A_ROW,
-        ));
+        read(&mut unpack, PRODUCT_PRIOR_GPR, layout.prior_at[h], A_ROW);
         unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
-    } else {
-        read(&mut unpack);
     }
-    for count in middle_counts(per) {
-        let middle = unpack.len() as u32;
-        read(&mut unpack);
-        unpack_loops.push(Loop {
-            start: middle,
-            len: unpack.len() as u32 - middle,
-            count,
-        });
+    for &[w, x] in tiles {
+        unpack.extend(sync::take(s.consumed, Before::UNPACKER));
+        read(&mut unpack, PRODUCT_W_GPR, w, A_ROW);
+        read(&mut unpack, PRODUCT_X_GPR, x, B_ROW);
+        unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
     }
-    read(&mut unpack);
     unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
 
     let mut math = vec![state_id()];
@@ -1184,7 +1150,7 @@ pub fn roles_products(
     pack.extend(sync::post_after(Unit::Packer, s.packed));
     pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
     let code = [unpack, math, pack];
-    let loops = [unpack_loops, math_loops, Vec::new()];
+    let loops = [Vec::new(), math_loops, Vec::new()];
     for t in 0..3 {
         crate::code::check(&loops[t], code[t].len() as u32)
             .unwrap_or_else(|e| panic!("role {t} of a product chunk: {e:?}"));

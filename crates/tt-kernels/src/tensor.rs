@@ -9850,6 +9850,62 @@ pub fn sum_rows(
     Ok(Work { out, jobs, desc })
 }
 
+/// Reads of the tiles whose GDDR slots are `slots` into L1 slots from `at` on, in as few reads as
+/// their placement allows: the tiles grouped by channel, each run of consecutive slots on one
+/// channel one span, read as plain `READ`s of up to `MAX_REQUEST_BYTES` (a unit's read rate is set
+/// by its entries, not their bytes: `docs/learnings/performance-log.md`, 2026-11-30), landing in
+/// consecutive L1 slots. Returns the entries and each tile's L1 slot. An interleaved column of
+/// tiles is a few spans (a matrix of 4 tile columns over 8 channels: its even rows on one channel,
+/// its odd on another, each run consecutive); a placement without runs is a read a tile.
+fn span_reads(slots: &[tt_isa::dram::DramRange], at: u64) -> Result<(Vec<[u32; 8]>, Vec<u64>)> {
+    let max = tt_isa::noc::niu::MAX_REQUEST_BYTES as u64;
+    let mut order: Vec<usize> = (0..slots.len()).collect();
+    order.sort_by_key(|&k| (slots[k].channel().index(), slots[k].offset()));
+    let mut addr = vec![0u64; slots.len()];
+    let mut entries = Vec::new();
+    let (mut next, mut i) = (at, 0);
+    while i < order.len() {
+        let first = slots[order[i]];
+        if first.len() != TILE_SLOT || first.offset() % tt_isa::dram::ALIGN != next % 64 {
+            return Err(TensorError::Shape(format!(
+                "a span read of {} bytes at {:#x} into {next:#x}",
+                first.len(),
+                first.offset()
+            )));
+        }
+        let mut j = i + 1;
+        while j < order.len() {
+            let (p, q) = (slots[order[j - 1]], slots[order[j]]);
+            if q.channel() != p.channel() || q.offset() != p.offset() + TILE_SLOT {
+                break;
+            }
+            j += 1;
+        }
+        for (n, &k) in order[i..j].iter().enumerate() {
+            addr[k] = next + n as u64 * TILE_SLOT;
+        }
+        let bytes = (j - i) as u64 * TILE_SLOT;
+        let mut done = 0;
+        while done < bytes {
+            let len = (bytes - done).min(max);
+            entries.push([
+                tt_isa::dm::op::READ,
+                first.channel().index() as u32,
+                (entries.len() % tt_isa::dram::PORTS as usize) as u32,
+                (first.offset() + done) as u32,
+                (next + done) as u32,
+                len as u32,
+                0,
+                0,
+            ]);
+            done += len;
+        }
+        next += bytes;
+        i = j;
+    }
+    Ok((entries, addr))
+}
+
 /// The column sums of `w`'s products with the column `x` broadcast across it, `[1, w.cols]`:
 /// bit for bit `MUL` with `x` broadcast by column ([`crate::sfpu::ops::Broadcast::Col`]) then
 /// [`sum_rows`] in `burn-flex`'s order, without the product in GDDR. One job a run of output
@@ -9898,9 +9954,9 @@ pub fn sum_products_rows(
     let split = PRODUCTS_SPLIT_PROBE.with(|c| c.get());
     let fin = finish(ReduceOp::Sum, Axis::Rows);
     let out = DramTensor::alloc(alloc, 1, w.cols)?;
-    let (rw, rx, ro) = (w.tensor_ref(), x.tensor_ref(), out.tensor_ref());
+    let ro = out.tensor_ref();
     // The roles of chunk `k` of a column in half `h`, by the face columns it sums.
-    let roles = |k: usize, h: usize, faces: [bool; 2]| {
+    let roles = |k: usize, h: usize, faces: [bool; 2], at: &[[u64; 2]]| {
         let tiles = chunks[k].clone();
         let last = k + 1 == chunks.len();
         let mut inputs = Vec::new();
@@ -9921,6 +9977,7 @@ pub fn sum_products_rows(
             &layout,
             h,
             k > 0,
+            at,
             pack_at,
             &inputs,
             if last { &fin } else { &no_finish },
@@ -9945,40 +10002,20 @@ pub fn sum_products_rows(
                 if col > 0 || k > 0 {
                     h ^= 1;
                 }
-                let skip = PRODUCTS_SKIP_PROBE.with(|c| c.get());
-                let mut gather = vec![
-                    [
-                        record::READ_RUN,
-                        (col * rt + tiles.start) as u32,
-                        tiles.len() as u32,
-                        layout.w_at[h] as u32,
-                        4,
-                        ct as u32,
-                        rt as u32,
-                        0,
-                    ],
-                    rw.encode()[0],
-                    rw.encode()[1],
-                    [
-                        record::READ_RUN,
-                        tiles.start as u32,
-                        tiles.len() as u32,
-                        layout.x_at[h] as u32,
-                        0,
-                        1,
-                        0,
-                        0,
-                    ],
-                    rx.encode()[0],
-                    rx.encode()[1],
-                ];
-                match skip {
-                    1 => drop(gather.drain(3..)),
-                    2 => drop(gather.drain(..3)),
+                // The chunk's matrix and column tiles, each in as few reads as their channels
+                // allow ([`span_reads`]); the unpacker takes each where it landed.
+                let w_slots: Vec<_> = tiles.clone().map(|r| w.tile(r, col)).collect();
+                let x_slots: Vec<_> = tiles.clone().map(|r| x.tile(r, 0)).collect();
+                let (mut gather, w_at) = span_reads(&w_slots, layout.w_at[h])?;
+                let (x_reads, x_at) = span_reads(&x_slots, layout.x_at[h])?;
+                match PRODUCTS_SKIP_PROBE.with(|c| c.get()) {
+                    1 => {}
+                    2 => gather = x_reads,
                     3 => gather.clear(),
-                    _ => {}
+                    _ => gather.extend(x_reads),
                 }
-                let (code, loops) = roles(k, h, faces);
+                let at: Vec<[u64; 2]> = w_at.into_iter().zip(x_at).map(|(w, x)| [w, x]).collect();
+                let (code, loops) = roles(k, h, faces, &at);
                 let scatter = if k + 1 == chunks.len() {
                     vec![
                         [
