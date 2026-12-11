@@ -92,3 +92,13 @@ date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
 2026-12-11 08:33	1796977744	aece2fdb6542	two	bench	b4-off		card B4 BAAB, arm A		65.217	65.140	65.340	93	PASS	target/perfloop/b4-off/two-bench-2.log
 2026-12-11 08:47	1796978676	aece2fdb6542	one	bench	b4-prefill-off		card B4: the 56-token prefill guard, arm A	TT_GEN_PREFILLS=10	59.862	59.825	59.901	93	PASS	target/perfloop/b4-prefill-off/one-bench.log
 2026-12-11 08:51	1796978914	aece2fdb6542	one	bench	b4-prefill-off		card B4: the 56-token prefill guard, arm A	TT_GEN_PREFILLS=10	59.854	59.821	59.898	93	PASS	target/perfloop/b4-prefill-off/one-bench-2.log
+2026-12-11 10:04	1796983086	25fa4ca5c6cc	one	profile	b5-profile		after B4: profile for card B5		170.367	130.077	198.450	93	PASS	target/perfloop/b5-profile/one-profile.log
+2026-12-11 10:15	1796983958	557beb145a08	one	bench	b5-on		card B5 BAAB, arm B		58.675	58.633	58.717	93	PASS	target/perfloop/b5-on/one-bench.log
+2026-12-11 10:19	1796984175	25fa4ca5c6cc	one	bench	b5-off		card B5 BAAB, arm A		58.667	58.625	58.705	93	PASS	target/perfloop/b5-off/one-bench.log
+2026-12-11 10:22	1796984391	25fa4ca5c6cc	one	bench	b5-off		card B5 BAAB, arm A		58.682	58.628	58.717	93	PASS	target/perfloop/b5-off/one-bench-2.log
+2026-12-11 10:26	1796984607	557beb145a08	one	bench	b5-on		card B5 BAAB, arm B		58.726	58.683	58.757	93	PASS	target/perfloop/b5-on/one-bench-2.log
+2026-12-11 10:32	1796984825	557beb145a08	two	bench	b5-on		card B5 BAAB, arm B		64.162	64.024	64.233	93	PASS	target/perfloop/b5-on/two-bench.log
+2026-12-11 10:37	1796985165	25fa4ca5c6cc	two	bench	b5-off		card B5 BAAB, arm A		64.087	64.035	64.185	93	PASS	target/perfloop/b5-off/two-bench.log
+2026-12-11 10:43	1796985501	25fa4ca5c6cc	two	bench	b5-off		card B5 BAAB, arm A		64.026	63.990	64.164	93	PASS	target/perfloop/b5-off/two-bench-2.log
+2026-12-11 10:48	1796985838	557beb145a08	two	bench	b5-on		card B5 BAAB, arm B		64.035	63.978	64.088	93	PASS	target/perfloop/b5-on/two-bench-2.log
+2026-12-11 10:56	1796986226	557beb145a08	one	profile	b5-profile-on		card B5: did the sink's copy go		173.387	122.605	196.332	93	PASS	target/perfloop/b5-profile-on/one-profile.log
