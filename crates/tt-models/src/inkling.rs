@@ -1215,15 +1215,17 @@ pub fn attention_residual<B: Backend>(
 }
 
 impl<B: Backend> Gate<B> {
-    /// `(1 - tanh(z F)) x + tanh(z G) m`, `z = [rms(x); rms(m)] D`.
-    fn forward(&self, x: Tensor<B, 3>, m: Tensor<B, 3>, ones: &Ones<B>, eps: f64) -> Tensor<B, 3> {
-        let z = Tensor::cat(
-            vec![
-                unit(x.clone(), &ones.hidden, eps),
-                unit(m.clone(), &ones.hidden, eps),
-            ],
-            2,
-        );
+    /// `(1 - tanh(z F)) x + tanh(z G) m`, `z = [rms(x); rms(m)] D`, `ux` the caller's `rms(x)`
+    /// (gates of one `x` share it: one norm, not one a gate).
+    fn forward(
+        &self,
+        x: Tensor<B, 3>,
+        ux: Tensor<B, 3>,
+        m: Tensor<B, 3>,
+        ones: &Ones<B>,
+        eps: f64,
+    ) -> Tensor<B, 3> {
+        let z = Tensor::cat(vec![ux, unit(m.clone(), &ones.hidden, eps)], 2);
         let z = project(z, &self.down);
         let forget = project(z.clone(), &self.forget).tanh();
         let gain = project(z, &self.gain).tanh();
@@ -1541,6 +1543,7 @@ impl<B: Backend> Inkling<B> {
             s
         };
         let gates = l.controllers.as_ref().filter(|_| messages.is_some());
+        let u = |t: &Tensor<B, 3>| unit(t.clone(), &ones.hidden, eps);
         let (q_in, k_in, v_in) = if full {
             let (q, k, v) = match &l.attn_queries {
                 None => (x.clone(), x.clone(), x.clone()),
@@ -1552,11 +1555,19 @@ impl<B: Backend> Inkling<B> {
                 }
             };
             let (q, k, v) = match (gates, messages) {
-                (Some(g), Some(m)) => (
-                    g.attn.forward(q, m[0].clone(), ones, eps),
-                    g.k.forward(k, m[1].clone(), ones, eps),
-                    g.v.forward(v, m[2].clone(), ones, eps),
-                ),
+                (Some(g), Some(m)) => {
+                    // Without queries the three inputs are `x`: one norm for the three gates.
+                    let uq = u(&q);
+                    let (uk, uv) = match &l.attn_queries {
+                        None => (uq.clone(), uq.clone()),
+                        Some(_) => (u(&k), u(&v)),
+                    };
+                    (
+                        g.attn.forward(q, uq, m[0].clone(), ones, eps),
+                        g.k.forward(k, uk, m[1].clone(), ones, eps),
+                        g.v.forward(v, uv, m[2].clone(), ones, eps),
+                    )
+                }
                 _ => (q, k, v),
             };
             (
@@ -1573,11 +1584,20 @@ impl<B: Backend> Inkling<B> {
             };
             let norm = l.attn_norm.as_ref().unwrap();
             match (gates, messages) {
-                (Some(g), Some(m)) => (
-                    norm.forward(g.attn.forward(h.clone(), m[0].clone(), ones, eps)),
-                    norm.forward(g.k.forward(h.clone(), m[1].clone(), ones, eps)),
-                    norm.forward(g.v.forward(h, m[2].clone(), ones, eps)),
-                ),
+                (Some(g), Some(m)) => {
+                    let uh = u(&h);
+                    (
+                        norm.forward(g.attn.forward(
+                            h.clone(),
+                            uh.clone(),
+                            m[0].clone(),
+                            ones,
+                            eps,
+                        )),
+                        norm.forward(g.k.forward(h.clone(), uh.clone(), m[1].clone(), ones, eps)),
+                        norm.forward(g.v.forward(h, uh, m[2].clone(), ones, eps)),
+                    )
+                }
                 _ => {
                     let h = norm.forward(h);
                     (h.clone(), h.clone(), h)
@@ -1607,7 +1627,10 @@ impl<B: Backend> Inkling<B> {
         };
         let m_in = attention_residual(l.mlp_query.val().unsqueeze::<2>(), &states).remove(0);
         let m_in = match (gates, messages) {
-            (Some(g), Some(m)) => g.mlp.forward(m_in, m[3].clone(), ones, eps),
+            (Some(g), Some(m)) => {
+                let um = u(&m_in);
+                g.mlp.forward(m_in, um, m[3].clone(), ones, eps)
+            }
             _ => m_in,
         };
         let m_in = l.mlp_norm.forward(m_in);
