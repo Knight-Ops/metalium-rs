@@ -1,6 +1,6 @@
 # Slice 3: a message gate's `cat` read by its product (L0-L3 Contract Spec)
 
-Status: **drafted 2026-12-12, waiting for the owner's approval.** Plan: [inkling-codesign-loop.md](../inkling-codesign-loop.md)
+Status: **approved 2026-12-12; killed 2026-12-12** (`SLICE_KILLED`: -0.31% one card, -0.30% two; see Results). Plan: [inkling-codesign-loop.md](../inkling-codesign-loop.md)
 sections 2 (row N6) and 3. Branch when approved: `opt/slice-gate-cat`.
 
 ### L0-L3 Contract Spec: `gate-cat`
@@ -100,3 +100,54 @@ are deleted with the slice.
 N4 (the long-K one-unit products: the mixes' scores, the gate's `z D`) needs its own bound of what is reachable
 bit for bit: the scores op is push-bound (24 us of pushing on one unit), which a K chain does not spread. N5 (the
 router's column) and N3 (reused slots behind full barriers) stay in section 2.
+
+#### Results (2026-12-12): `SLICE_KILLED`
+
+Built as specified on `opt/slice-gate-cat` (`7783a99`, never merged; the code stays there):
+`tensor::packed_pieces_reads` / `Session::matmul_dram_cat_as` (`tt-kernels`), `fusion::cat_product` behind
+`TT_CAT_PRODUCT` (`burn-tt`), gates `step325_cat_product` (ttsim, and BF16 pieces on card 0) and
+`step326_fused_cat_product`. Bit for bit everywhere; Burn conformance unchanged.
+
+| Gate | Target | Measured |
+|---|---|---|
+| Micro-harness, word for word; control caught | yes | met: ttsim, card 0 `1797045005` |
+| Lone `float_cat \| native repack` a step | 92 -> 0 | 92 -> 6 stamped (~8-12 with the unstamped): profile `1797045386` |
+| Ops a step | 2,808 -> <= 2,720 | **2,720** (met) |
+| Toy model on fusion as on `TtBackend` | bit for bit | met, card 0 `1797045239` |
+| End to end, one card (BFP4) | -1.6 to -2.0 ms | **-0.180 ms (-0.31%)**: 57.904 / 57.907 against 58.102 / 58.070 (`1797046482`-`1797047007`) |
+| End to end, two cards (BFP8) | -1.6 to -2.0 ms | **-0.189 ms (-0.30%)**: 63.356 / 63.263 against 63.459 / 63.537 (`1797047183`-`1797048068`) |
+
+Not run (moot once under the line): the 56-token prefill, Qwen3.5-4B, Qwen4's four layers, the program-cache and
+`fw-size` gates.
+
+**Why it missed the bound** (profiles `1797045386` against `1797031326`, Step(64), one card):
+
+- The cats it removed were 92 x 12.35 us = **1.14 ms** of spans; 6 stay.
+- The gate's product became **slower**: `float_matmul` 92 x 32.61 us (3.00 ms) -> `cat_matmul` 86 x 39.39 us (3.39 ms),
+  +6.8 us each, where the spec assumed ~1 us. The second piece begins at packed row 72, mid-tile: every tile after the
+  seam reads face-row runs (~22 reads for the gate's `A` against 5 tiles), on the product's two units' critical path.
+  The `lastcat` bound handed the cat back as one aligned packed row, so it paid none of this.
+- Covered spans 55.31 -> 55.11 ms (-0.19 ms), which is the ABBA's delta.
+
+**Found on the way:**
+
+- A BF16 twin's rows are 32 bytes, so a BF16 piece beginning an odd packed row into the concatenation reads 32 bytes
+  off GDDR's 64-byte alignment. The host's check refused it before the card saw it (`Mover(Invalid(4))`, `ALIGNMENT`,
+  `1797044812`); the branch refuses such pieces (`tensor::pieces_congruent`).
+- About 6-10 gates a step stay unfused. The gates that share `unit(h)` put the cat in the block of the norm that made
+  its other piece (another independent block keeps burn-fusion exploring), and the fuser takes only a block that
+  begins with the cat. Letting it pass over up to two leading ops recovered every gate in a toy, but holding a fuser
+  open on every block's first op changes burn-fusion's exploration stream-wide: ready-when-closed lost another
+  graph's chain (block merges refused), not-ready lost a gate. Reverted (failed-approaches).
+- `step285_element_wise_chains` had failed since C2r (`3d5fc30`): `SOFTMAX` holds a block open on a last-dim
+  `max_dim`, so `exp(x - max)` without the sum ran as three ops. Fixed on `inkling-loop` (`33ffc0d`): the DAG fuser
+  passes over that one op while `SOFTMAX` is on.
+
+**Cleanup:** `TT_CAT_PRODUCT` and its code never reach `inkling-loop`. The `probe-n456` worktree is removed; the branch
+`probe/n456` (never merged) is kept, not deleted as Rollback says, because its hooks also bound rows N4 and N5, which
+are still open.
+
+**Retry when** the pieces' producers can write into one packed row of the concatenation (each norm's twin a slice of
+a joint `[K / 32, 32]` row, allocated before the norms): the product then reads 5 aligned tiles and the cat costs
+nothing, the `lastcat` bound's shape. That moves the work to allocation and to the producers (`tt-kernels` twins,
+`burn-tt` fusion seeing the cat before its pieces' norms run): a new spec.

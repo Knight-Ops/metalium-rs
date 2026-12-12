@@ -541,6 +541,23 @@ All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
 
+## Inkling 2 Mini: slice 3, a gate's cat read by its product from the pieces' twins, killed (2026-12-12, cards 0 and 1)
+
+Loop 2's third co-design slice ([slice-3-gate-cat.md](../plans/inkling-codesign-loop/slice-3-gate-cat.md), row N6 of
+[inkling-codesign-loop.md](../plans/inkling-codesign-loop.md)): a one-row product whose `A` is `cat([a, b], -1)` reads
+its packed `A` from `a`'s and `b`'s packed twins, so the cat is never made. Performance contract, `TT_CAT_PRODUCT` B = 1,
+A = 0, one build (`7783a99`):
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1797046482`, `1797047007` / `1797046659`, `1797046832` | one card, BFP4 | 57.904 / 57.907 against 58.102 / 58.070 ms: **-0.18 ms (-0.31%)** |
+| `1797047183`, `1797048068` / `1797047478`, `1797047773` | two cards, BFP8 | 63.356 / 63.263 against 63.459 / 63.537 ms: **-0.19 ms (-0.30%)** |
+
+Killed (1% line). Profile `1797045386` against the dossier's `1797031326` (Step(64), one card): ops 2,808 -> 2,720; the
+gates' lone cats 92 x 12.35 us gone (6 stay); the gate's product 32.61 -> 39.39 us (+6.8 us: face-row reads after a
+mid-tile seam); covered spans 55.31 -> 55.11 ms. The `lastcat` bound (-2.03 ms) assumed an aligned row. Failed-approaches
+has the retry condition.
+
 ## Inkling 2 Mini: slice 2, norm rows moved, not repacked, kept (2026-12-11, cards 0 and 1)
 
 Loop 2's second co-design slice ([slice-2-norm-rows.md](../plans/inkling-codesign-loop/slice-2-norm-rows.md), row N1 of

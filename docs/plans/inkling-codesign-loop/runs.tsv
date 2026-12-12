@@ -169,3 +169,14 @@ date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
 2026-12-12 00:05	1797033743	07fc561e009e+dirty	one	bench	bound-smallmm		bound: TT_PROBE_CACHE=smallmm (timing only, probe/n456)	TT_PROBE_FREE_OPS=probe_marker TT_PROBE_CACHE=smallmm	54.136	54.096	54.193	93	PASS	target/perfloop/bound-smallmm/one-bench.log
 2026-12-12 00:11	1797034000	07fc561e009e+dirty	two	bench	bound-none		bound: TT_PROBE_CACHE=none (timing only, probe/n456)	TT_PROBE_FREE_OPS=probe_marker TT_PROBE_CACHE=none	63.578	63.526	63.634	93	PASS	target/perfloop/bound-none/two-bench.log
 2026-12-12 00:17	1797034338	07fc561e009e+dirty	two	bench	bound-lastcat		bound: TT_PROBE_CACHE=lastcat (timing only, probe/n456)	TT_PROBE_FREE_OPS=probe_marker TT_PROBE_CACHE=lastcat	61.581	61.437	61.658	93	PASS	target/perfloop/bound-lastcat/two-bench.log
+2026-12-12 03:24	1797045386	7783a99e9c55	one	profile	s3-struct		slice 3: structural gates (dossier profile settings)	TT_GEN_SAMPLES=12 TT_PROFILE_DETAIL=pipeline	139.138	95.482	161.289	372	PASS	target/perfloop/s3-struct/one-profile.log
+2026-12-12 03:37	1797046482	7783a99e9c55	one	abba	s3-abba	B	slice 3 (gate-cat): end to end	TT_CAT_PRODUCT=1	57.904	57.864	57.962	93	PASS	target/perfloop/s3-abba/one-B-abba.log
+2026-12-12 03:40	1797046659	7783a99e9c55	one	abba	s3-abba	A	slice 3 (gate-cat): end to end	TT_CAT_PRODUCT=0	58.102	58.049	58.152	93	PASS	target/perfloop/s3-abba/one-A-abba.log
+2026-12-12 03:43	1797046832	7783a99e9c55	one	abba	s3-abba	A	slice 3 (gate-cat): end to end	TT_CAT_PRODUCT=0	58.070	58.036	58.123	93	PASS	target/perfloop/s3-abba/one-A-abba-2.log
+2026-12-12 03:46	1797047007	7783a99e9c55	one	abba	s3-abba	B	slice 3 (gate-cat): end to end	TT_CAT_PRODUCT=1	57.907	57.871	57.964	93	PASS	target/perfloop/s3-abba/one-B-abba-2.log
+2026-12-12 03:51	1797047183	7783a99e9c55	two	abba	s3-abba	B	slice 3 (gate-cat): end to end	TT_CAT_PRODUCT=1	63.356	63.255	63.398	93	PASS	target/perfloop/s3-abba/two-B-abba.log
+2026-12-12 03:56	1797047478	7783a99e9c55	two	abba	s3-abba	A	slice 3 (gate-cat): end to end	TT_CAT_PRODUCT=0	63.459	63.374	63.607	93	PASS	target/perfloop/s3-abba/two-A-abba.log
+2026-12-12 04:01	1797047773	7783a99e9c55	two	abba	s3-abba	A	slice 3 (gate-cat): end to end	TT_CAT_PRODUCT=0	63.537	63.404	63.601	93	PASS	target/perfloop/s3-abba/two-A-abba-2.log
+2026-12-12 04:06	1797048068	7783a99e9c55	two	abba	s3-abba	B	slice 3 (gate-cat): end to end	TT_CAT_PRODUCT=1	63.263	63.155	63.393	93	PASS	target/perfloop/s3-abba/two-B-abba-2.log
+2026-12-12 05:06	1797048454	33ffc0d34e2e+dirty		gate	step278_inkling		gate set light						PASS	target/perfloop/gates-light/step278_inkling.log
+2026-12-12 05:06	1797052006	33ffc0d34e2e+dirty		gate	step12_mnist		gate set light						PASS	target/perfloop/gates-light/step12_mnist.log
