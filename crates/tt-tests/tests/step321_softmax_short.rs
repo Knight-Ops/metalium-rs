@@ -323,6 +323,97 @@ fn negative_control_unzeroed_padding_breaks_the_product() {
     });
 }
 
+/// Slice 4 (`mix-softmax`) rows: a tile row's live rows 1 to 33 (a ragged last tile row) at
+/// columns 2 to 64, ordinary values and the special patterns.
+const LIVE_ROWS: [(usize, usize, usize); 14] = [
+    (1, 2, 0),
+    (2, 31, 1),
+    (3, 32, 0),
+    (4, 64, 2),
+    (5, 17, 3),
+    (17, 32, 4),
+    (32, 31, 5),
+    (33, 64, 6),
+    (1, 32, 7),
+    (2, 3, 6),
+    (3, 9, 5),
+    (5, 40, 0),
+    (8, 64, 1),
+    (28, 2, 7),
+];
+
+/// Under `TT_MIX_SOFTMAX=rows` (slice 4), the programs built for a tile row's live rows give the
+/// composition's bits and zero padding, as the whole-tile programs do.
+#[test]
+fn row_limited_programs_are_the_composition() {
+    with_session(|s| {
+        tensor::set_short_rows(true);
+        for (case, &(rows, cols, first)) in SHAPES.iter().chain(&LIVE_ROWS).enumerate() {
+            let what = format!("[{rows}, {cols}] from pattern {first}, rows limited");
+            let v = matrix(rows, cols, first, 41 + case as u64);
+            let x = s.upload(&v, rows, cols).unwrap();
+            prime(s, cols);
+            let want = composed(s, &x);
+            let want_v = s.download(&want).unwrap();
+            prime(s, cols);
+            let got = s.softmax_short(&x).unwrap();
+            let got_v = s.download(&got).unwrap();
+            assert_eq!(
+                bits(&got_v),
+                bits(&want_v),
+                "{what}: the composition's bits"
+            );
+            let pad = padding(s, &got);
+            assert!(
+                pad.iter().all(|p| p.to_bits() == 0),
+                "{what}: every padding datum +0.0 ({} of {} not)",
+                pad.iter().filter(|p| p.to_bits() != 0).count(),
+                pad.len()
+            );
+            println!("MEASURE softmax short: {what}: bit for bit the composition, padding zero");
+            for t in [x, want, got] {
+                s.free(t).unwrap();
+            }
+        }
+    });
+}
+
+/// The negative control of the row limit: one 4-row group fewer than the live rows leaves the
+/// last live rows as `Dst` held them (NaN, primed), which the bits must catch; one group (rows 1
+/// to 4) has nothing to drop.
+#[test]
+fn negative_control_one_group_short_is_caught() {
+    with_session(|s| {
+        tensor::set_short_rows(true);
+        tensor::probe_softmax_short_rows_short(true);
+        for &(rows, cols) in &[(5usize, 17usize), (8, 32), (17, 40), (38, 64)] {
+            let v = ordinary(rows, cols, 77 + rows as u64);
+            let x = s.upload(&v, rows, cols).unwrap();
+            prime(s, cols);
+            let want = composed(s, &x);
+            let want_v = s.download(&want).unwrap();
+            prime(s, cols);
+            let got = s.softmax_short(&x).unwrap();
+            let got_v = s.download(&got).unwrap();
+            let wrong = bits(&got_v)
+                .iter()
+                .zip(bits(&want_v))
+                .filter(|(a, b)| **a != *b)
+                .count();
+            assert!(wrong > 0, "[{rows}, {cols}]: one group short must differ");
+            println!(
+                "MEASURE softmax short: negative control [{rows}, {cols}]: one group short, \
+                 {wrong} of {} data wrong",
+                want_v.len()
+            );
+            for t in [x, want, got] {
+                s.free(t).unwrap();
+            }
+        }
+        tensor::probe_softmax_short_rows_short(false);
+    });
+}
+
 // Through Burn: eagerly on `TtBackend`, and traced on `Tt`.
 
 fn device_config() -> tt_tests::burn_device::Config {
