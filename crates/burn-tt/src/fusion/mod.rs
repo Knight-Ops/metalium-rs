@@ -381,8 +381,19 @@ fn execute_dag(
 ) {
     use burn_backend::TensorMetadata;
     use tt_kernels::sfpu::chain::{self as sfpu_chain, Src};
+    // The ops passed over before the graph run first, as themselves: the graph reads their
+    // results.
+    for index in 0..m.lead {
+        execution
+            .operation_within_optimization(index)
+            .execute(&mut context.handles);
+    }
     let unfused = |context: &mut burn_fusion::stream::Context<TtHandle>| {
-        run_unfused(m.num_ops, context, execution)
+        for index in m.lead..m.num_ops {
+            execution
+                .operation_within_optimization(index)
+                .execute(&mut context.handles);
+        }
     };
     // Each operand's and link's real shape: a link of the split view (`[.., k, w]`) computes the
     // graph's matrix (`[.., k w]`) as it lies.

@@ -40,9 +40,13 @@
 //!   block ends at the split as it did without them (taking every split broke the QK L2 clips'
 //!   fusion on the card: failed-approaches).
 //!
-//! No lead: a fuser that stays open past a block's first op it cannot take changes which ops
-//! burn-fusion's other fusers see (G2.2, failed-approaches), so a graph behind a product (a
-//! message gate's second half) is still not found.
+//! No lead, but for one: a fuser that stays open past a block's first op it cannot take changes
+//! which ops burn-fusion's other fusers see (G2.2, failed-approaches), so a graph behind a product
+//! (a message gate's second half) is still not found. The exception is a block's first op that
+//! another fuser already holds the block open on, so the block ends where it ended without the
+//! lead: a `max_dim` over the last dimension, which [`super::chain::SOFTMAX`] begins on
+//! ([`passes`]). It runs as its own op before the graph, which reads its result as a column: a
+//! softmax's numerator `exp(x - max)` whose sum and division are not Burn's `softmax`.
 //!
 //! The fuser reads shapes as burn-fusion's relative ones, where id 0 is a dimension of 1; the real
 //! shapes are checked at execution, where a run that does not hold runs its links as the separate
@@ -119,6 +123,9 @@ pub struct DagMatch {
     /// The operands read as column blocks (`[.., k]`, reshaped to `[.., k, 1]` in the block).
     #[serde(default)]
     pub blocks: Vec<usize>,
+    /// Ops before the graph, run as themselves ([`passes`]): 0 or 1, counted in `num_ops`.
+    #[serde(default)]
+    pub lead: usize,
 }
 
 /// How a tensor meets the graph's (relative) shape.
@@ -171,6 +178,8 @@ struct State {
     full_ir: Option<TensorIr>,
     split: Option<TensorIr>,
     blocks: Vec<usize>,
+    /// The ops passed over before the graph ([`passes`]).
+    lead: usize,
     /// A split taken whose column blocks are not read yet: only the operand's reshape, a link
     /// reading it and drops may follow, and the graph is not recorded (`DagFuser::record`), so a
     /// graph without column blocks ends where it ended without them.
@@ -181,6 +190,19 @@ struct State {
     /// operations as themselves, which would take the operations after the split from the
     /// fusers that begin there (the L2 clip's square, `tt_l2_clip`; G2.2's pattern).
     ready: bool,
+}
+
+/// A block's first op the fuser passes over, to run before the graph: a `max_dim` over the last
+/// dimension of an F32 tensor where [`super::chain::SOFTMAX`] is on, which holds the block open
+/// on it (its first step), so the block ends as without the lead.
+fn passes(operation: &OperationIr) -> bool {
+    matches!(
+        operation,
+        OperationIr::NumericFloat(
+            DType::F32,
+            NumericOperationIr::MaxDim(burn_ir::ReduceDimOpIr { input, axis, .. }),
+        ) if *axis + 1 == input.shape.rank() && input.dtype == DType::F32
+    ) && crate::ops::softmax_short()
 }
 
 /// Fuser for element-wise graphs.
@@ -538,6 +560,7 @@ impl State {
             num_ops: self.ops,
             split: self.full_ir.clone().zip(self.split.clone()),
             blocks: self.blocks.clone(),
+            lead: self.lead,
         })
     }
 }
@@ -641,7 +664,7 @@ impl DagFuser {
         }
         // Past G2.1 it scores 10 an op it removes plus 5: it still loses a tie with a fixed
         // pattern and wins where it removes more (a `sigmoid` and the product after it).
-        let removed = m.num_ops.saturating_sub(runs) * 10;
+        let removed = (m.num_ops - m.lead).saturating_sub(runs) * 10;
         Some(if super::chain_reach() {
             removed + 5
         } else {
@@ -700,6 +723,12 @@ impl OperationFuser<TtOptimization> for DagFuser {
                     self.best = state.complete();
                 }
             }
+            return;
+        }
+        if self.state.ops == 0 && passes(operation) {
+            // Run before the graph; its result is read as an operand from outside.
+            self.state.lead += 1;
+            self.state.ops += 1;
             return;
         }
         if !std::mem::take(&mut self.no_pattern)
