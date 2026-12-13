@@ -8101,9 +8101,9 @@ static PROBE_SOFTMAX_SHORT_ROWS_SHORT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// A negative control for gates: [`softmax_short_rows`]' row-limited programs ([`short_rows_on`])
-/// compute one 4-row group fewer than a tile row's live rows (where it has more than one group),
-/// so its last live rows are left as `Dst` held them. **Results wrong.** Process-wide; never for
-/// real work.
+/// also take a tile row of 5 to 8 live rows, at one 4-row group, one group fewer than its live
+/// rows, so its last live rows are left as `Dst` held them. **Results wrong.** Process-wide; never
+/// for real work.
 #[doc(hidden)]
 pub fn probe_softmax_short_rows_short(on: bool) {
     PROBE_SOFTMAX_SHORT_ROWS_SHORT.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -8290,19 +8290,15 @@ pub fn softmax_short_rows(
     // reductions by `reduce::math_programs_rows` (a reduction over columns moves no value
     // between rows). The padding rows' results are left as `Dst` held them and `MASK_WHERE`,
     // whole-tile, writes them `+0.0` as before: the result's bits are unchanged.
+    //
+    // Only a tile row of one group (1 to 4 live rows: a decode step's 1 to 3 queries) is limited;
+    // more rows run the whole-tile programs. A limit for every group count put a program a kind,
+    // group and column count in a prefill chunk's trace: its fullest unit's program cache went
+    // from 217,716 to 237,488 of 245,760 bytes (runs `1797181578`, `1797181817`).
     let limited = |rows: usize| -> Option<u32> {
-        if rows >= 32 || !short_rows_on() {
-            return None;
-        }
-        let groups = rows.div_ceil(4) as u32;
         let short = PROBE_SOFTMAX_SHORT_ROWS_SHORT.load(std::sync::atomic::Ordering::Relaxed);
-        Some(
-            4 * if short && groups > 1 {
-                groups - 1
-            } else {
-                groups
-            },
-        )
+        let most = if short { 8 } else { 4 };
+        (short_rows_on() && rows <= most).then_some(4)
     };
     type RowPrograms = (
         crate::code::Code,

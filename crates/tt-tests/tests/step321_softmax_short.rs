@@ -384,15 +384,15 @@ fn row_limited_programs_are_the_composition() {
     });
 }
 
-/// The negative control of the row limit: one 4-row group fewer than the live rows leaves the
-/// last live rows as `Dst` held them (NaN, primed), which the bits must catch; one group (rows 1
-/// to 4) has nothing to drop.
+/// The negative control of the row limit: the probe takes tile rows of 5 to 8 live rows at one
+/// 4-row group, one group fewer than their live rows, which leaves the last live rows as `Dst`
+/// held them (NaN, primed); the bits must catch it.
 #[test]
 fn negative_control_one_group_short_is_caught() {
     with_session(|s| {
         tensor::set_short_rows(true);
         tensor::probe_softmax_short_rows_short(true);
-        for &(rows, cols) in &[(5usize, 17usize), (8, 32), (17, 40), (38, 64)] {
+        for &(rows, cols) in &[(5usize, 17usize), (8, 32), (6, 40), (37, 64)] {
             let v = ordinary(rows, cols, 77 + rows as u64);
             let x = s.upload(&v, rows, cols).unwrap();
             prime(s, cols);
