@@ -420,8 +420,9 @@ fn negative_control_one_group_short_is_caught() {
     });
 }
 
-/// Slice 4's scales: Inkling's `h^-0.5` (`h` = 1024), a negative one and a small one.
-const SCALES: [f32; 3] = [0.031_25, -1.75, 3.0e-3];
+/// Slice 4's scales: Inkling 2 Mini's `h^-0.5` (`h` = 2304, as `f64` rounded to `f32`, as
+/// `float_mul_scalar` converts it), 1, `h^-0.5` at `h` = 1024, a negative one and a small one.
+const SCALES: [f32; 5] = [0.020_833_334, 1.0, 0.031_25, -1.75, 3.0e-3];
 
 /// `x * scale` as the separate op (`float_mul_scalar`'s `MUL_SCALAR`), then [`composed`].
 fn scaled_composed(s: &mut Session<LibTtsim<'_>>, x: &DramTensor, scale: f32) -> DramTensor {
