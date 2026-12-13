@@ -8100,62 +8100,12 @@ pub fn probe_softmax_short_unzeroed(on: bool) {
 static PROBE_SOFTMAX_SHORT_ROWS_SHORT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// A negative control for gates: [`softmax_short_rows`]' row-limited programs ([`short_rows_on`])
-/// also take a tile row of 5 to 8 live rows, at one 4-row group, one group fewer than its live
+/// A negative control for gates: [`softmax_short_rows`]' row-limited programs also take a tile row of 5 to 8 live rows, at one 4-row group, one group fewer than its live
 /// rows, so its last live rows are left as `Dst` held them. **Results wrong.** Process-wide; never
 /// for real work.
 #[doc(hidden)]
 pub fn probe_softmax_short_rows_short(on: bool) {
     PROBE_SOFTMAX_SHORT_ROWS_SHORT.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// TEMPORARY knob (slice 4 `mix-softmax`, `docs/plans/inkling-codesign-loop/slice-4-mix-softmax.md`;
-/// deleted at landing or kill, ADR 0002): `TT_MIX_SOFTMAX=rows` builds [`softmax_short_rows`]'
-/// programs for a tile row's live rows only; `TT_MIX_SOFTMAX=scale` does that too and lets
-/// `burn-tt`'s fuser give it attention's scale ([`short_scale_on`]). 0 off, 1 rows, 2 scale,
-/// 3 unread. Read once a process; [`set_short_rows`] and [`set_short_scale`] override it.
-static MIX_SOFTMAX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(3);
-
-fn mix_softmax() -> u8 {
-    use std::sync::atomic::Ordering;
-    match MIX_SOFTMAX.load(Ordering::Relaxed) {
-        3 => {
-            let mode = match std::env::var("TT_MIX_SOFTMAX").as_deref() {
-                Ok("rows") => 1,
-                Ok("scale") => 2,
-                _ => 0,
-            };
-            MIX_SOFTMAX.store(mode, Ordering::Relaxed);
-            mode
-        }
-        mode => mode,
-    }
-}
-
-/// Whether [`softmax_short_rows`] limits its programs to a tile row's live rows
-/// ([`MIX_SOFTMAX`]).
-pub fn short_rows_on() -> bool {
-    mix_softmax() >= 1
-}
-
-/// Whether `burn-tt`'s fuser takes attention's `mul_scalar` into the short softmax
-/// ([`MIX_SOFTMAX`]).
-pub fn short_scale_on() -> bool {
-    mix_softmax() == 2
-}
-
-/// Turn [`short_rows_on`] on or off (and [`short_scale_on`] off), process-wide, for gates'
-/// comparisons. Dev-facing.
-#[doc(hidden)]
-pub fn set_short_rows(on: bool) {
-    MIX_SOFTMAX.store(u8::from(on), std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Turn [`short_scale_on`] (and [`short_rows_on`]) on or off, process-wide, for gates'
-/// comparisons. Dev-facing.
-#[doc(hidden)]
-pub fn set_short_scale(on: bool) {
-    MIX_SOFTMAX.store(2 * u8::from(on), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether rows of `[rows, cols]` take [`softmax_short_rows`]: 2 to `32 SOFTMAX_SHORT_TILES`
@@ -8284,12 +8234,13 @@ pub fn softmax_short_rows(
         .ok_or_else(|| TensorError::Shape("no MUL_SCALAR program for a softmax".into()))
     };
     let scale_code = scale.map(|s| scaled(s, 32)).transpose()?;
-    // Under `TT_MIX_SOFTMAX=rows` (slice 4), a tile row with padding rows (masked) computes its
-    // live rows only, rounded up to the SFPU's 4-row group: `SUB_EXP` and `DIV` by their
-    // row-limited programs (`sfpu::ops::row_limited_programs_keep_the_computed_rows`), the two
-    // reductions by `reduce::math_programs_rows` (a reduction over columns moves no value
-    // between rows). The padding rows' results are left as `Dst` held them and `MASK_WHERE`,
-    // whole-tile, writes them `+0.0` as before: the result's bits are unchanged.
+    // A tile row with padding rows (masked) computes its live rows only (slice 4 `mix-softmax`),
+    // rounded up to the SFPU's 4-row group, in its element-wise kernels: the scale, `SUB_EXP` and
+    // `DIV` by their row-limited programs (`sfpu::ops::row_limited_programs_keep_the_computed_rows`).
+    // The padding rows' results are left as `Dst` held them and `MASK_WHERE`, whole-tile, writes
+    // them `+0.0` as before: the result's bits are unchanged. The reductions keep their
+    // whole-tile programs: theirs depend on the columns, so a row-limited twin is a program a
+    // column count (step321's footprint gate), where the element-wise ones are one a kind.
     //
     // Only a tile row of one group (1 to 4 live rows: a decode step's 1 to 3 queries) is limited;
     // more rows run the whole-tile programs. A limit for every group count put a program a kind,
@@ -8298,15 +8249,11 @@ pub fn softmax_short_rows(
     let limited = |rows: usize| -> Option<u32> {
         let short = PROBE_SOFTMAX_SHORT_ROWS_SHORT.load(std::sync::atomic::Ordering::Relaxed);
         let most = if short { 8 } else { 4 };
-        (short_rows_on() && rows <= most).then_some(4)
+        (rows <= most).then_some(4)
     };
     type RowPrograms = (
         crate::code::Code,
         crate::code::Code,
-        Vec<Vec<Instruction>>,
-        Vec<Instruction>,
-        Vec<Vec<Instruction>>,
-        Vec<Instruction>,
         Option<crate::code::Code>,
     );
     let programs_for = |limit: u32| -> Result<RowPrograms> {
@@ -8322,15 +8269,9 @@ pub fn softmax_short_rows(
             .map(|(_, c)| c)
             .ok_or_else(|| TensorError::Shape("no row-limited program for a softmax".into()))
         };
-        let (in_max, fin_max) = reduce::math_programs_rows(ReduceOp::Max, per, valid, limit);
-        let (in_sum, fin_sum) = reduce::math_programs_rows(ReduceOp::Sum, per, valid, limit);
         Ok((
             rowwise(sub_exp.kind, sub_exp_operands)?,
             rowwise(div.kind, div_operands)?,
-            in_max,
-            fin_max,
-            in_sum,
-            fin_sum,
             scale.map(|s| scaled(s, limit)).transpose()?,
         ))
     };
@@ -8471,19 +8412,10 @@ pub fn softmax_short_rows(
             Some(limit) => Some(programs_for(limit)?),
             None => None,
         };
-        let (sub_exp_code, div_code, inputs_max, fin_max, inputs_sum, fin_sum, scale_code) =
-            match &row_programs {
-                Some((se, d, im, fm, is, fs, sc)) => (se, d, im, fm, is, fs, sc.as_ref()),
-                None => (
-                    &sub_exp_code,
-                    &div_code,
-                    &inputs_max,
-                    &fin_max,
-                    &inputs_sum,
-                    &fin_sum,
-                    scale_code.as_ref(),
-                ),
-            };
+        let (sub_exp_code, div_code, scale_code) = match &row_programs {
+            Some((se, d, sc)) => (se, d, sc.as_ref()),
+            None => (&sub_exp_code, &div_code, scale_code.as_ref()),
+        };
         let mut gather = read_run(&rx, k * per, row_at).to_vec();
         if let Some(m) = &mask {
             gather.extend(read_run(m, 0, mask_at));
@@ -8531,7 +8463,7 @@ pub fn softmax_short_rows(
         let divided_at = if mask.is_some() { x_at } else { out_at };
         then(
             &mut job,
-            reduction(inputs_max, fin_max, x_at, max_at),
+            reduction(&inputs_max, &fin_max, x_at, max_at),
             "softmax maximum",
         );
         then(
@@ -8548,7 +8480,7 @@ pub fn softmax_short_rows(
         );
         then(
             &mut job,
-            reduction(inputs_sum, fin_sum, e_at, sum_at),
+            reduction(&inputs_sum, &fin_sum, e_at, sum_at),
             "softmax sum",
         );
         then(

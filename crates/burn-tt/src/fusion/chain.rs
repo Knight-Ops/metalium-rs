@@ -245,8 +245,8 @@ pub(crate) const SOFTMAX: Pattern = Pattern {
 /// (Inkling's `attention_residual`, `softmax(q S^T * h^-0.5)`), the product dying inside. One op
 /// where the row fits, the scale a kernel on the row in L1 (`tt_kernels::tensor::softmax_short_rows`),
 /// bit for bit the six; one batch and a GDDR round trip fewer than the product run before
-/// [`SOFTMAX`]. Above it (60 to 50) where both match. TEMPORARY gate (slice 4 `mix-softmax`,
-/// `TT_MIX_SOFTMAX=scale`; deleted at landing or kill).
+/// [`SOFTMAX`]. Above it (60 to 50) where both match (slice 4 `mix-softmax`,
+/// `docs/plans/inkling-codesign-loop/slice-4-mix-softmax.md`: -1.44% one card, -1.40% two).
 pub(crate) const SCALED_SOFTMAX: Pattern = Pattern {
     steps: &[
         Step::MulScalar(Expect::Bind),
@@ -258,14 +258,9 @@ pub(crate) const SCALED_SOFTMAX: Pattern = Pattern {
     ],
     ends: &[(6, ChainKind::Softmax)],
     keep: &[],
-    gate: Some(scaled_softmax),
+    gate: Some(crate::ops::softmax_short),
     passes: None,
 };
-
-/// [`SCALED_SOFTMAX`]'s gate: the short softmax on, and the slice's knob.
-fn scaled_softmax() -> bool {
-    crate::ops::softmax_short() && tt_kernels::tensor::short_scale_on()
-}
 
 /// A router's weights from its picks as Burn composes them: `x.gather(1, ids)`, its `sum_dim(1)`,
 /// `add_scalar(eps)`, the division of the picks by that column, `mul_scalar(scale)` (Inkling's
@@ -1071,7 +1066,6 @@ mod tests {
     /// input, or a product read after the chain, is not the pattern.
     #[test]
     fn a_scaled_softmax_takes_its_product() {
-        tt_kernels::tensor::set_short_scale(true);
         let ops = scaled_softmax_ops(2, RW);
         let f = run_pattern(&SCALED_SOFTMAX, &ops);
         let m = f.best.clone().expect("a match");

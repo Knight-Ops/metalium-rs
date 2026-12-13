@@ -26,18 +26,18 @@
 //! - **On two cards** (`burn_tt::tp::TpEngine`, ttsim's two-card mesh): the replicated scores'
 //!   one op is the replicated composition bit for bit.
 //! - **Its programs:** over a step's and a chunk's shapes (44 decode and chunk rows of 2 to 12
-//!   states, two routers), each unit's program cache keeps no more distinct programs, nor bytes,
-//!   for the one op than for the composition (the shape is in a mask, not in a program; a
+//!   states, two routers), the units keep no more distinct programs, nor bytes, for the one op
+//!   than for the composition, and other live rows of the same classes place no new program (the shape is in a mask, not in a program; a
 //!   zeroing program a shape filled a unit's cache on the card, run `1796861221`).
 //! - **Negative control:** the zeros skipped (`tensor::probe_softmax_short_unzeroed`) while the
 //!   claim stays: the padding is not zero, and the product of two short softmaxes along their
 //!   columns is wrong.
-//! - **Slice 4 (`mix-softmax`, `TT_MIX_SOFTMAX`):** the programs limited to a tile row's live rows
+//! - **Slice 4 (`mix-softmax`):** the programs limited to a tile row's live rows
 //!   are the composition bit for bit, and one 4-row group short is caught (the negative control,
 //!   `tensor::probe_softmax_short_rows_short`); the scale (`softmax_short(x, Some(s))`) is the
 //!   separate `MUL_SCALAR` then the composition bit for bit, on one card and on two; traced,
-//!   `fusion::chain::SCALED_SOFTMAX` takes the residual mix's product into the one op, bit for
-//!   bit the knob off, one part fewer.
+//!   `fusion::chain::SCALED_SOFTMAX` takes the residual mix's product into the one op (no
+//!   element-wise part before the softmax's row gather), bit for bit the knob off.
 
 #![cfg(not(feature = "silicon"))]
 
@@ -348,12 +348,11 @@ const LIVE_ROWS: [(usize, usize, usize); 14] = [
     (28, 2, 7),
 ];
 
-/// Under `TT_MIX_SOFTMAX=rows` (slice 4), the programs built for a tile row's live rows give the
-/// composition's bits and zero padding, as the whole-tile programs do.
+/// Slice 4: the programs built for a tile row's live rows (one 4-row group, where it has 1 to 4)
+/// give the composition's bits and zero padding, as the whole-tile programs do.
 #[test]
 fn row_limited_programs_are_the_composition() {
     with_session(|s| {
-        tensor::set_short_rows(true);
         for (case, &(rows, cols, first)) in SHAPES.iter().chain(&LIVE_ROWS).enumerate() {
             let what = format!("[{rows}, {cols}] from pattern {first}, rows limited");
             let v = matrix(rows, cols, first, 41 + case as u64);
@@ -390,7 +389,6 @@ fn row_limited_programs_are_the_composition() {
 #[test]
 fn negative_control_one_group_short_is_caught() {
     with_session(|s| {
-        tensor::set_short_rows(true);
         tensor::probe_softmax_short_rows_short(true);
         for &(rows, cols) in &[(5usize, 17usize), (8, 32), (6, 40), (37, 64)] {
             let v = ordinary(rows, cols, 77 + rows as u64);
@@ -443,57 +441,50 @@ fn scaled_composed(s: &mut Session<LibTtsim<'_>>, x: &DramTensor, scale: f32) ->
 }
 
 /// Slice 4's scale: `softmax_short(x, Some(scale))` is `MUL_SCALAR` then the composition, bit
-/// for bit, its padding zero, over whole tiles and with the row limit; and the scale is applied
+/// for bit, its padding zero, the row limit where it applies; and the scale is applied
 /// (the result differs from the unscaled one's on ordinary rows).
 #[test]
 fn the_scale_is_the_separate_product_then_the_composition() {
     with_session(|s| {
-        for limited in [false, true] {
-            tensor::set_short_rows(limited);
-            for (case, &(rows, cols, first)) in SHAPES.iter().chain(&LIVE_ROWS).enumerate() {
-                let scale = SCALES[case % SCALES.len()];
-                let what = format!(
-                    "[{rows}, {cols}] from pattern {first}, scale {scale:e}, rows limited \
-                     {limited}"
-                );
-                let v = matrix(rows, cols, first, 53 + case as u64);
-                let x = s.upload(&v, rows, cols).unwrap();
-                prime(s, cols);
-                let want = scaled_composed(s, &x, scale);
-                let want_v = s.download(&want).unwrap();
-                prime(s, cols);
-                let got = s.softmax_short(&x, Some(scale)).unwrap();
-                let got_v = s.download(&got).unwrap();
-                assert_eq!(
-                    bits(&got_v),
-                    bits(&want_v),
-                    "{what}: the separate product's and the composition's bits"
-                );
-                assert_eq!(got.pad(), Pad::Zero, "{what}: claims zero padding");
-                let pad = padding(s, &got);
-                assert!(
-                    pad.iter().all(|p| p.to_bits() == 0),
-                    "{what}: every padding datum +0.0 ({} of {} not)",
-                    pad.iter().filter(|p| p.to_bits() != 0).count(),
-                    pad.len()
-                );
-                println!("MEASURE softmax short: {what}: bit for bit, padding zero");
-                for t in [x, want, got] {
-                    s.free(t).unwrap();
-                }
-            }
-            // The scale is there: a missing one would be caught.
-            let (rows, cols) = (3, 17);
-            let x = s.upload(&ordinary(rows, cols, 5), rows, cols).unwrap();
-            let plain = s.softmax_short(&x, None).unwrap();
-            let scaled = s.softmax_short(&x, Some(SCALES[0])).unwrap();
-            let (p, q) = (s.download(&plain).unwrap(), s.download(&scaled).unwrap());
-            assert_ne!(bits(&p), bits(&q), "the scale changes the result");
-            for t in [x, plain, scaled] {
+        for (case, &(rows, cols, first)) in SHAPES.iter().chain(&LIVE_ROWS).enumerate() {
+            let scale = SCALES[case % SCALES.len()];
+            let what = format!("[{rows}, {cols}] from pattern {first}, scale {scale:e}");
+            let v = matrix(rows, cols, first, 53 + case as u64);
+            let x = s.upload(&v, rows, cols).unwrap();
+            prime(s, cols);
+            let want = scaled_composed(s, &x, scale);
+            let want_v = s.download(&want).unwrap();
+            prime(s, cols);
+            let got = s.softmax_short(&x, Some(scale)).unwrap();
+            let got_v = s.download(&got).unwrap();
+            assert_eq!(
+                bits(&got_v),
+                bits(&want_v),
+                "{what}: the separate product's and the composition's bits"
+            );
+            assert_eq!(got.pad(), Pad::Zero, "{what}: claims zero padding");
+            let pad = padding(s, &got);
+            assert!(
+                pad.iter().all(|p| p.to_bits() == 0),
+                "{what}: every padding datum +0.0 ({} of {} not)",
+                pad.iter().filter(|p| p.to_bits() != 0).count(),
+                pad.len()
+            );
+            println!("MEASURE softmax short: {what}: bit for bit, padding zero");
+            for t in [x, want, got] {
                 s.free(t).unwrap();
             }
         }
-        tensor::set_short_rows(false);
+        // The scale is there: a missing one would be caught.
+        let (rows, cols) = (3, 17);
+        let x = s.upload(&ordinary(rows, cols, 5), rows, cols).unwrap();
+        let plain = s.softmax_short(&x, None).unwrap();
+        let scaled = s.softmax_short(&x, Some(SCALES[0])).unwrap();
+        let (p, q) = (s.download(&plain).unwrap(), s.download(&scaled).unwrap());
+        assert_ne!(bits(&p), bits(&q), "the scale changes the result");
+        for t in [x, plain, scaled] {
+            s.free(t).unwrap();
+        }
     });
 }
 
@@ -739,7 +730,13 @@ impl Toy {
 #[test]
 fn traced_softmaxes_fuse_bit_for_bit() {
     let _ = saved("");
-    for toy in [Toy::Mix(3), Toy::Mix(5), Toy::Router(32), Toy::Router(256)] {
+    for toy in [
+        Toy::Mix(2),
+        Toy::Mix(3),
+        Toy::Mix(5),
+        Toy::Router(32),
+        Toy::Router(256),
+    ] {
         tt_tests::burn_device::with_device(device_config(), |d| {
             burn_tt::set_softmax_short(false);
             let (got, entries) = traced(&d, |x| toy.run(x, &d));
@@ -796,65 +793,15 @@ fn traced_softmaxes_fuse_bit_for_bit() {
                     old_refills,
                     "n = {n}: P's refill before P S gone: {entries:?}"
                 );
+                // Slice 4: `SCALED_SOFTMAX` takes the scores' scale into the one op, so no
+                // element-wise part (the scale's gather) precedes the softmax's row gather.
+                assert!(
+                    !entries
+                        .iter()
+                        .any(|w| w.contains("sfpu gather + softmax row gather")),
+                    "n = {n}: the scale joined into the softmax: {entries:?}"
+                );
             }
-        });
-    }
-}
-
-/// Slice 4: under `TT_MIX_SOFTMAX=scale` the fusion stream's `SCALED_SOFTMAX` takes the residual
-/// mix's `mul_scalar` into the one op: bit for bit the knob off (the product a separate part),
-/// with no more entries and fewer parts.
-#[test]
-fn traced_scaled_softmax_fuses_bit_for_bit() {
-    let _ = saved("");
-    for n in [2usize, 3, 5] {
-        let toy = Toy::Mix(n);
-        tt_tests::burn_device::with_device(device_config(), |d| {
-            burn_tt::set_softmax_short(true);
-            tensor::set_short_scale(false);
-            let (got, entries) = traced(&d, |x| toy.run(x, &d));
-            for w in &entries {
-                println!("  off {w}");
-            }
-            save(
-                "traced_scale_off",
-                &[got, vec![entries.len() as u32, parts(&entries) as u32]],
-            );
-        });
-        let off = load("traced_scale_off");
-        tt_tests::burn_device::with_device(device_config(), |d| {
-            burn_tt::set_softmax_short(true);
-            tensor::set_short_scale(true);
-            burn_tt::reset_fusion_counters();
-            let want = {
-                type B = burn_tt::TtBackend;
-                eager_bits(toy.run(param::<B, 3>(150, [1, 1, H], &d), &d))
-            };
-            let (got, entries) = traced(&d, |x| toy.run(x, &d));
-            for w in &entries {
-                println!("  on  {w}");
-            }
-            let fused = burn_tt::fused_count("tt_softmax");
-            let (old_entries, old_parts) = (off[1][0] as usize, off[1][1] as usize);
-            println!(
-                "MEASURE softmax short: scaled {toy:?}: {} entries traced ({old_entries} knob \
-                 off), {} parts ({old_parts}); tt_softmax ran {fused} times; bit for bit the \
-                 knob off and TtBackend",
-                entries.len(),
-                parts(&entries)
-            );
-            assert_eq!(got, off[0], "{toy:?}: scaled, against the knob off");
-            assert_eq!(got, want, "{toy:?}: scaled, against TtBackend");
-            assert!(fused > 0, "{toy:?}: the softmax pattern ran");
-            // The trace joins the product into the scores' entry: the saving is its part (its
-            // gather, a GDDR round trip), not an entry.
-            assert!(entries.len() <= old_entries, "{toy:?}: no more entries");
-            assert!(
-                parts(&entries) < old_parts,
-                "{toy:?}: the product's part gone ({} against {old_parts})",
-                parts(&entries)
-            );
-            tensor::set_short_scale(false);
         });
     }
 }
@@ -1009,25 +956,46 @@ fn programs_placed(
 /// `q` 1 or 2 queries, over 2 to 12 states; and a router's `[t, 256]`. A program built for each
 /// shape would add 46 programs to the one op's count.
 fn footprint_shapes() -> Vec<(usize, usize)> {
+    shapes_of_rows([1, 2, 8, 16])
+}
+
+/// The same columns at other live rows of the same classes (a tile row of one 4-row group, which
+/// slice 4 limits, and one of more rows, which runs whole tiles): a second pass that may place
+/// no program the first did not.
+fn footprint_shapes_again() -> Vec<(usize, usize)> {
+    shapes_of_rows([3, 4, 13, 24])
+}
+
+fn shapes_of_rows(rows: [usize; 4]) -> Vec<(usize, usize)> {
     let mut v = Vec::new();
-    for rows in [1usize, 2, 8, 16] {
+    for r in rows {
         for n in 2..=12 {
-            v.push((rows, n));
+            v.push((r, n));
         }
     }
-    v.extend([(1, 256), (8, 256)]);
+    v.extend([(rows[0], 256), (rows[2], 256)]);
     v
 }
 
+/// No program a shape (a zeroing program a shape filled a unit's program cache on the card, run
+/// `1796861221`): a second pass over other live rows of the same classes and the same columns
+/// places no program the first pass did not; and over the units each runs on, the one op keeps no
+/// more programs, nor bytes, than the composition. (Slice 4's row-limited element-wise programs,
+/// a fixed set a kind and tile width, put more on the one op's unit than the composition puts on
+/// that unit, which spreads over eight: the model's space report is the per-unit gate, the
+/// fullest unit 217,504 of 245,760 bytes at `1797182242`.)
 #[test]
-fn the_one_op_keeps_no_more_programs_than_the_composition() {
+fn the_one_op_keeps_no_program_a_shape() {
     with_session(|s| {
-        let shapes = footprint_shapes();
-        let inputs: Vec<DramTensor> = shapes
-            .iter()
-            .enumerate()
-            .map(|(k, &(r, c))| s.upload(&ordinary(r, c, 500 + k as u64), r, c).unwrap())
-            .collect();
+        let upload = |s: &mut Session<LibTtsim<'_>>, shapes: &[(usize, usize)], seed: u64| {
+            shapes
+                .iter()
+                .enumerate()
+                .map(|(k, &(r, c))| s.upload(&ordinary(r, c, seed + k as u64), r, c).unwrap())
+                .collect::<Vec<DramTensor>>()
+        };
+        let inputs = upload(s, &footprint_shapes(), 500);
+        let again = upload(s, &footprint_shapes_again(), 700);
         let composed_set = programs_placed(s, |s| {
             for x in &inputs {
                 let p = composed(s, x);
@@ -1035,15 +1003,22 @@ fn the_one_op_keeps_no_more_programs_than_the_composition() {
                 s.free(p).unwrap();
             }
         });
-        let one_set = programs_placed(s, |s| {
-            for x in &inputs {
-                let p = s.softmax_short(x, None).unwrap();
-                s.download(&p).unwrap();
-                s.free(p).unwrap();
-            }
-        });
+        let one_pass = |s: &mut Session<LibTtsim<'_>>, xs: &[DramTensor]| {
+            programs_placed(s, |s| {
+                for x in xs {
+                    let p = s.softmax_short(x, None).unwrap();
+                    s.download(&p).unwrap();
+                    s.free(p).unwrap();
+                }
+            })
+        };
+        let one_set = one_pass(s, &inputs);
+        let again_set = one_pass(s, &again);
+        let (mut c_all, mut o_all) = ((0usize, 0u64), (0usize, 0u64));
         for (u, (c, o)) in composed_set.iter().zip(&one_set).enumerate() {
             let (cb, ob): (u64, u64) = (c.values().sum(), o.values().sum());
+            c_all = (c_all.0 + c.len(), c_all.1 + cb);
+            o_all = (o_all.0 + o.len(), o_all.1 + ob);
             if cb + ob == 0 {
                 continue;
             }
@@ -1054,15 +1029,31 @@ fn the_one_op_keeps_no_more_programs_than_the_composition() {
                 c.len(),
                 o.len()
             );
+        }
+        println!(
+            "MEASURE softmax short: all units: the composition {} programs, {} bytes; the one op \
+             {} programs, {} bytes",
+            c_all.0, c_all.1, o_all.0, o_all.1
+        );
+        assert!(
+            o_all.0 <= c_all.0 && o_all.1 <= c_all.1,
+            "the one op keeps {o_all:?} (programs, bytes) against the composition's {c_all:?}"
+        );
+        for (u, (first, second)) in one_set.iter().zip(&again_set).enumerate() {
+            let new: Vec<_> = second.keys().filter(|h| !first.contains_key(h)).collect();
+            println!(
+                "MEASURE softmax short: unit {u}: other live rows placed {} programs, {} new",
+                second.len(),
+                new.len()
+            );
             assert!(
-                o.len() <= c.len() && ob <= cb,
-                "unit {u}: the one op keeps {} programs, {ob} bytes, against the composition's {}, \
-                 {cb}: a program a shape?",
-                o.len(),
-                c.len()
+                new.is_empty(),
+                "unit {u}: other live rows of the same classes placed {} new programs: a program \
+                 a shape?",
+                new.len()
             );
         }
-        for x in inputs {
+        for x in inputs.into_iter().chain(again) {
             s.free(x).unwrap();
         }
     });

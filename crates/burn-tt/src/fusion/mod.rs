@@ -193,11 +193,7 @@ fn chain_runs(
         }
         // Where its knob is on (a plan explored with it on may run after it is turned off); its
         // input, which an operation before the chain may make, is looked at in `execute_chain`.
-        // Scaled (a bound scalar), where the slice's knob is on too.
-        ChainKind::Softmax => {
-            crate::ops::softmax_short()
-                && (bound.is_empty() || tt_kernels::tensor::short_scale_on())
-        }
+        ChainKind::Softmax => crate::ops::softmax_short(),
         ChainKind::PickNormalize => crate::ops::pick_normalize(),
         ChainKind::SumProducts => crate::ops::route_joined(),
         _ => true,
