@@ -607,9 +607,13 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
-    /// Burn's plain softmax over each row of `x`, as one op, its padding zeroed, left on the
-    /// device (`tt_kernels::session::Session::softmax_short`).
-    fn softmax_short(&mut self, _x: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+    /// Burn's plain softmax over each row of `x` (of `x * scale`, where given), as one op, its
+    /// padding zeroed, left on the device (`tt_kernels::session::Session::softmax_short`).
+    fn softmax_short(
+        &mut self,
+        _x: BufferId,
+        _scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
     /// A router's weights from its picks, `x[r, ids[r, j]] / (sum_j + eps) * scale`, as one op,
@@ -2640,9 +2644,10 @@ impl DramBuffers {
         &mut self,
         s: &mut Session<T>,
         x: BufferId,
+        scale: Option<f32>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let tx = self.get(x)?.clone();
-        let c = s.softmax_short(&tx).map_err(TtError::from)?;
+        let c = s.softmax_short(&tx, scale).map_err(TtError::from)?;
         Ok(self.insert(c))
     }
 
@@ -4737,15 +4742,22 @@ pub(crate) fn rms_stat(device: TtDevice, a: BufferId, eps: f32) -> (BufferId, [u
     )
 }
 
-/// Burn's plain softmax over each row of `x`, `x`'s dims, F32, as one op
-/// (`Engine::softmax_short`), without waiting.
-pub(crate) fn softmax_short(device: TtDevice, x: BufferId) -> (BufferId, [usize; 2]) {
+/// Burn's plain softmax over each row of `x` (of `x * scale`, where given), `x`'s dims, F32, as
+/// one op (`Engine::softmax_short`), without waiting.
+pub(crate) fn softmax_short(
+    device: TtDevice,
+    x: BufferId,
+    scale: Option<f32>,
+) -> (BufferId, [usize; 2]) {
     submit(
         "softmax_short",
         device,
         dims_of(x),
-        || "plain softmax over short rows".to_string(),
-        move |engine, ids| engine.softmax_short(ids.get(x)?),
+        move || match scale {
+            Some(s) => format!("plain softmax over short rows, scale {s:e}"),
+            None => "plain softmax over short rows".to_string(),
+        },
+        move |engine, ids| engine.softmax_short(ids.get(x)?, scale),
     )
 }
 
@@ -5712,9 +5724,13 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.softmax_rows(&mut *self.session, x, mask, scale)
     }
-    fn softmax_short(&mut self, x: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+    fn softmax_short(
+        &mut self,
+        x: BufferId,
+        scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.softmax_short(&mut *self.session, x)
+        bufs.softmax_short(&mut *self.session, x, scale)
     }
     fn pick_normalize(
         &mut self,
@@ -7094,9 +7110,13 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         let bufs = &mut self.buffers;
         bufs.softmax_rows(self.fabric.chips[0].session(), x, mask, scale)
     }
-    fn softmax_short(&mut self, x: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+    fn softmax_short(
+        &mut self,
+        x: BufferId,
+        scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
-        bufs.softmax_short(self.fabric.chips[0].session(), x)
+        bufs.softmax_short(self.fabric.chips[0].session(), x, scale)
     }
     fn pick_normalize(
         &mut self,

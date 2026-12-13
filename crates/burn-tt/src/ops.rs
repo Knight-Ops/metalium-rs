@@ -6562,7 +6562,7 @@ pub mod activation {
             return None;
         }
         let _op = crate::report::enter("tt_softmax", true);
-        softmax_short_last(t)
+        softmax_short_last(t, None)
     }
 
     /// Whether `t` (any rank, the softmax over its last dimension) takes the short-row softmax
@@ -6587,15 +6587,16 @@ pub mod activation {
             && tt_kernels::tensor::softmax_short_fits(rows, cols)
     }
 
-    /// The plain softmax over the last dimension of `t` as one op (`Session::softmax_short`, on
-    /// `t` stored as `[rows, last]`), eagerly and for `Tt`'s fusion stream
-    /// (`fusion::chain::SOFTMAX`): `None` where [`softmax_short_applies`] does not hold.
-    pub(crate) fn softmax_short_last(t: &TtTensor) -> Option<TtTensor> {
+    /// The plain softmax over the last dimension of `t` (of `t * scale`, where given: attention's
+    /// scores and their scale) as one op (`Session::softmax_short`, on `t` stored as
+    /// `[rows, last]`), eagerly and for `Tt`'s fusion stream (`fusion::chain::SOFTMAX` and
+    /// `SCALED_SOFTMAX`): `None` where [`softmax_short_applies`] does not hold.
+    pub(crate) fn softmax_short_last(t: &TtTensor, scale: Option<f32>) -> Option<TtTensor> {
         if !softmax_short_applies(t) {
             return None;
         }
         let d = plain_dram(t);
-        let (id, dims) = crate::server::softmax_short(t.device, d.buffer.id);
+        let (id, dims) = crate::server::softmax_short(t.device, d.buffer.id, scale);
         Some(device_result_shaped(
             t.device,
             id,

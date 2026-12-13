@@ -4108,10 +4108,16 @@ where
             bf.softmax_rows(s, m.id(x)?, m.id(mask)?, scale)
         })
     }
-    fn softmax_short(&mut self, x: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+    fn softmax_short(
+        &mut self,
+        x: BufferId,
+        scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
         // Row by row, as the reductions over columns it is made of: each card its rows, or the
         // whole tensor on every card.
-        self.row_op("softmax_short", |bf, s, m| bf.softmax_short(s, m.id(x)?))
+        self.row_op("softmax_short", |bf, s, m| {
+            bf.softmax_short(s, m.id(x)?, scale)
+        })
     }
     fn pick_normalize(
         &mut self,

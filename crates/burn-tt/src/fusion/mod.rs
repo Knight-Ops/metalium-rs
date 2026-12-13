@@ -193,7 +193,11 @@ fn chain_runs(
         }
         // Where its knob is on (a plan explored with it on may run after it is turned off); its
         // input, which an operation before the chain may make, is looked at in `execute_chain`.
-        ChainKind::Softmax => crate::ops::softmax_short(),
+        // Scaled (a bound scalar), where the slice's knob is on too.
+        ChainKind::Softmax => {
+            crate::ops::softmax_short()
+                && (bound.is_empty() || tt_kernels::tensor::short_scale_on())
+        }
         ChainKind::PickNormalize => crate::ops::pick_normalize(),
         ChainKind::SumProducts => crate::ops::route_joined(),
         _ => true,
@@ -324,10 +328,13 @@ fn execute_chain(
             crate::ops::float::float_l2_clip(&inputs[0], eps, scale, cap)
                 .expect("checked by `chain_runs`")
         }
-        // One op, bit for bit the five ([`chain_runs`] has checked it applies).
+        // One op, bit for bit the five, or the six with the scale (a bound scalar, converted as
+        // `float_mul_scalar` converts it); [`chain_runs`] has checked it applies.
         ChainKind::Softmax => {
+            let scale = bound.first().map(|&v| v as f32);
             let _op = crate::report::enter(m.kind.name(), true);
-            crate::ops::activation::softmax_short_last(&inputs[0]).expect("checked by `chain_runs`")
+            crate::ops::activation::softmax_short_last(&inputs[0], scale)
+                .expect("checked by `chain_runs`")
         }
         ChainKind::PickNormalize => unreachable!("run above"),
         // One op where the separate ones would be SFPU ops on plain F32 and the column fits,
@@ -963,6 +970,7 @@ impl FusionRuntime for TtFusionRuntime {
             Box::new(ChainFuser::new(&chain::MUL_ADD)),
             Box::new(ChainFuser::new(&chain::L2_CLIP)),
             Box::new(ChainFuser::new(&chain::SOFTMAX)),
+            Box::new(ChainFuser::new(&chain::SCALED_SOFTMAX)),
             Box::new(ChainFuser::new(&chain::PICK_NORMALIZE)),
             Box::new(ChainFuser::new(&chain::PICK_RENORMALIZE)),
             Box::new(ChainFuser::new(&chain::SUM_PRODUCTS)),

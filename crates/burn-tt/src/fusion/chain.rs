@@ -241,6 +241,32 @@ pub(crate) const SOFTMAX: Pattern = Pattern {
     passes: Some(scales),
 };
 
+/// Attention's scores scaled, then [`SOFTMAX`]: `softmax(x * scale)` over the last dimension
+/// (Inkling's `attention_residual`, `softmax(q S^T * h^-0.5)`), the product dying inside. One op
+/// where the row fits, the scale a kernel on the row in L1 (`tt_kernels::tensor::softmax_short_rows`),
+/// bit for bit the six; one batch and a GDDR round trip fewer than the product run before
+/// [`SOFTMAX`]. Above it (60 to 50) where both match. TEMPORARY gate (slice 4 `mix-softmax`,
+/// `TT_MIX_SOFTMAX=scale`; deleted at landing or kill).
+pub(crate) const SCALED_SOFTMAX: Pattern = Pattern {
+    steps: &[
+        Step::MulScalar(Expect::Bind),
+        Step::MaxLast,
+        Step::Sub(Arg::Step(0), Arg::Chain),
+        Step::Exp,
+        Step::SumLast,
+        Step::Div(Arg::Step(3), Arg::Chain),
+    ],
+    ends: &[(6, ChainKind::Softmax)],
+    keep: &[],
+    gate: Some(scaled_softmax),
+    passes: None,
+};
+
+/// [`SCALED_SOFTMAX`]'s gate: the short softmax on, and the slice's knob.
+fn scaled_softmax() -> bool {
+    crate::ops::softmax_short() && tt_kernels::tensor::short_scale_on()
+}
+
 /// A router's weights from its picks as Burn composes them: `x.gather(1, ids)`, its `sum_dim(1)`,
 /// `add_scalar(eps)`, the division of the picks by that column, `mul_scalar(scale)` (Inkling's
 /// `route`; without the scale, a router that only renormalises with an `eps`). One op where the
@@ -992,6 +1018,89 @@ mod tests {
         let mut ops = sigmoid(RW, F32, false);
         ops.insert(3, OperationIr::Drop(t(7, RW, F32)));
         assert!(!run(&ops).properties().ready);
+    }
+
+    /// Attention's scaled softmax of tensor 1 as burn-fusion records it, ending in tensor 7:
+    /// `mul_scalar`, `max_dim`, the subtraction (of `sub_lhs`, the product unless a near miss),
+    /// `exp`, `sum_dim` and the division; `product_last` is the product's status at the
+    /// subtraction (read again later, it is not `ReadWrite`).
+    fn scaled_softmax_ops(sub_lhs: u64, product_last: TensorStatus) -> Vec<OperationIr> {
+        let numeric = |op| OperationIr::NumericFloat(F32, op);
+        let reduce = |input, out| ReduceDimOpIr {
+            input,
+            out,
+            axis: 1,
+            accumulator_len: 1,
+        };
+        let binary = |lhs, rhs, out| BinaryOpIr { lhs, rhs, out };
+        let lhs_status = if sub_lhs == 2 { product_last } else { RO };
+        vec![
+            scalar(false, t(1, RW, F32), 0, t(2, NEW, F32)),
+            numeric(NumericOperationIr::MaxDim(reduce(
+                t(2, RO, F32),
+                t(3, NEW, F32),
+            ))),
+            numeric(NumericOperationIr::Sub(binary(
+                t(sub_lhs, lhs_status, F32),
+                t(3, RW, F32),
+                t(4, NEW, F32),
+            ))),
+            unary(false, t(4, RW, F32), t(5, NEW, F32)),
+            numeric(NumericOperationIr::SumDim(reduce(
+                t(5, RO, F32),
+                t(6, NEW, F32),
+            ))),
+            numeric(NumericOperationIr::Div(binary(
+                t(5, RW, F32),
+                t(6, RW, F32),
+                t(7, NEW, F32),
+            ))),
+        ]
+    }
+
+    fn run_pattern(pattern: &'static Pattern, ops: &[OperationIr]) -> ChainFuser {
+        let mut f = ChainFuser::new(pattern);
+        for op in ops {
+            f.fuse(op);
+        }
+        f
+    }
+
+    /// Slice 4: the scaled softmax is one match with its scale bound, and outscores
+    /// [`SOFTMAX`], which passes over the product as its lead; a subtraction of the unscaled
+    /// input, or a product read after the chain, is not the pattern.
+    #[test]
+    fn a_scaled_softmax_takes_its_product() {
+        tt_kernels::tensor::set_short_scale(true);
+        let ops = scaled_softmax_ops(2, RW);
+        let f = run_pattern(&SCALED_SOFTMAX, &ops);
+        let m = f.best.clone().expect("a match");
+        assert_eq!((m.kind, m.lead, m.num_ops), (ChainKind::Softmax, 0, 6));
+        assert_eq!(m.scalars, vec![(ScalarRef::Id(0), Expect::Bind)]);
+        assert_eq!(
+            m.inputs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![TensorId::new(1)]
+        );
+        assert_eq!(m.out.id, TensorId::new(7));
+        let plain = run_pattern(&SOFTMAX, &ops);
+        let p = plain
+            .best
+            .clone()
+            .expect("the plain softmax after its lead");
+        assert_eq!((p.lead, p.num_ops), (1, 6));
+        assert!(f.properties().score > plain.properties().score);
+        assert_eq!((f.properties().score, plain.properties().score), (60, 50));
+        // Near misses.
+        assert!(
+            !run_pattern(&SCALED_SOFTMAX, &scaled_softmax_ops(1, RW))
+                .properties()
+                .ready
+        );
+        assert!(
+            !run_pattern(&SCALED_SOFTMAX, &scaled_softmax_ops(2, RO))
+                .properties()
+                .ready
+        );
     }
 
     /// A chain one operation into its block (a residual `Add` whose sum it reads): the `Add`

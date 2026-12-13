@@ -32,6 +32,12 @@
 //! - **Negative control:** the zeros skipped (`tensor::probe_softmax_short_unzeroed`) while the
 //!   claim stays: the padding is not zero, and the product of two short softmaxes along their
 //!   columns is wrong.
+//! - **Slice 4 (`mix-softmax`, `TT_MIX_SOFTMAX`):** the programs limited to a tile row's live rows
+//!   are the composition bit for bit, and one 4-row group short is caught (the negative control,
+//!   `tensor::probe_softmax_short_rows_short`); the scale (`softmax_short(x, Some(s))`) is the
+//!   separate `MUL_SCALAR` then the composition bit for bit, on one card and on two; traced,
+//!   `fusion::chain::SCALED_SOFTMAX` takes the residual mix's product into the one op, bit for
+//!   bit the knob off, one part fewer.
 
 #![cfg(not(feature = "silicon"))]
 
@@ -218,7 +224,7 @@ fn the_one_op_is_the_composition_and_its_padding_is_zero() {
             let want = composed(s, &x);
             let want_v = s.download(&want).unwrap();
             prime(s, cols);
-            let got = s.softmax_short(&x).unwrap();
+            let got = s.softmax_short(&x, None).unwrap();
             let got_v = s.download(&got).unwrap();
             assert_eq!(
                 bits(&got_v),
@@ -263,7 +269,7 @@ fn readers_along_its_columns_refill_nothing() {
             let sv = ordinary(n, w, 100 + n as u64);
             let states = s.upload(&sv, n, w).unwrap();
             let p_old = composed(s, &scores);
-            let p_new = s.softmax_short(&scores).unwrap();
+            let p_new = s.softmax_short(&scores, None).unwrap();
             let (old, old_packets) = product(s, &p_old, &states);
             let (new, packets) = product(s, &p_new, &states);
             assert_eq!(new, old, "n = {n}: P S, the composition's bits");
@@ -274,7 +280,7 @@ fn readers_along_its_columns_refill_nothing() {
             // Two short softmaxes along `K`: `P` `[1, n]` by `Q` `[n, w]` (Q's rows the softmax's).
             let qx = s.upload(&ordinary(n, w, 200 + n as u64), n, w).unwrap();
             let q_old = composed(s, &qx);
-            let q_new = s.softmax_short(&qx).unwrap();
+            let q_new = s.softmax_short(&qx, None).unwrap();
             let (old2, old2_packets) = product(s, &p_old, &q_old);
             let (new2, packets2) = product(s, &p_new, &q_new);
             assert_eq!(new2, old2, "n = {n}: P Q, the composition's bits");
@@ -301,8 +307,8 @@ fn negative_control_unzeroed_padding_breaks_the_product() {
             let (p_old, q_old) = (composed(s, &scores), composed(s, &qx));
             let (want, _) = product(s, &p_old, &q_old);
             tensor::probe_softmax_short_unzeroed(true);
-            let p = s.softmax_short(&scores).unwrap();
-            let q = s.softmax_short(&qx).unwrap();
+            let p = s.softmax_short(&scores, None).unwrap();
+            let q = s.softmax_short(&qx, None).unwrap();
             tensor::probe_softmax_short_unzeroed(false);
             assert_eq!(p.pad(), Pad::Zero, "n = {n}: the probe still claims zero");
             // The data still the composition's: only the padding differs.
@@ -356,7 +362,7 @@ fn row_limited_programs_are_the_composition() {
             let want = composed(s, &x);
             let want_v = s.download(&want).unwrap();
             prime(s, cols);
-            let got = s.softmax_short(&x).unwrap();
+            let got = s.softmax_short(&x, None).unwrap();
             let got_v = s.download(&got).unwrap();
             assert_eq!(
                 bits(&got_v),
@@ -393,7 +399,7 @@ fn negative_control_one_group_short_is_caught() {
             let want = composed(s, &x);
             let want_v = s.download(&want).unwrap();
             prime(s, cols);
-            let got = s.softmax_short(&x).unwrap();
+            let got = s.softmax_short(&x, None).unwrap();
             let got_v = s.download(&got).unwrap();
             let wrong = bits(&got_v)
                 .iter()
@@ -411,6 +417,82 @@ fn negative_control_one_group_short_is_caught() {
             }
         }
         tensor::probe_softmax_short_rows_short(false);
+    });
+}
+
+/// Slice 4's scales: Inkling's `h^-0.5` (`h` = 1024), a negative one and a small one.
+const SCALES: [f32; 3] = [0.031_25, -1.75, 3.0e-3];
+
+/// `x * scale` as the separate op (`float_mul_scalar`'s `MUL_SCALAR`), then [`composed`].
+fn scaled_composed(s: &mut Session<LibTtsim<'_>>, x: &DramTensor, scale: f32) -> DramTensor {
+    let scaled = s
+        .eltwise(
+            Eltwise {
+                kind: tt_kernels::kind::MUL_SCALAR,
+                scalar: scale,
+                scalar2: 0.0,
+            },
+            x,
+            None,
+        )
+        .unwrap();
+    let p = composed(s, &scaled);
+    s.free(scaled).unwrap();
+    p
+}
+
+/// Slice 4's scale: `softmax_short(x, Some(scale))` is `MUL_SCALAR` then the composition, bit
+/// for bit, its padding zero, over whole tiles and with the row limit; and the scale is applied
+/// (the result differs from the unscaled one's on ordinary rows).
+#[test]
+fn the_scale_is_the_separate_product_then_the_composition() {
+    with_session(|s| {
+        for limited in [false, true] {
+            tensor::set_short_rows(limited);
+            for (case, &(rows, cols, first)) in SHAPES.iter().chain(&LIVE_ROWS).enumerate() {
+                let scale = SCALES[case % SCALES.len()];
+                let what = format!(
+                    "[{rows}, {cols}] from pattern {first}, scale {scale:e}, rows limited \
+                     {limited}"
+                );
+                let v = matrix(rows, cols, first, 53 + case as u64);
+                let x = s.upload(&v, rows, cols).unwrap();
+                prime(s, cols);
+                let want = scaled_composed(s, &x, scale);
+                let want_v = s.download(&want).unwrap();
+                prime(s, cols);
+                let got = s.softmax_short(&x, Some(scale)).unwrap();
+                let got_v = s.download(&got).unwrap();
+                assert_eq!(
+                    bits(&got_v),
+                    bits(&want_v),
+                    "{what}: the separate product's and the composition's bits"
+                );
+                assert_eq!(got.pad(), Pad::Zero, "{what}: claims zero padding");
+                let pad = padding(s, &got);
+                assert!(
+                    pad.iter().all(|p| p.to_bits() == 0),
+                    "{what}: every padding datum +0.0 ({} of {} not)",
+                    pad.iter().filter(|p| p.to_bits() != 0).count(),
+                    pad.len()
+                );
+                println!("MEASURE softmax short: {what}: bit for bit, padding zero");
+                for t in [x, want, got] {
+                    s.free(t).unwrap();
+                }
+            }
+            // The scale is there: a missing one would be caught.
+            let (rows, cols) = (3, 17);
+            let x = s.upload(&ordinary(rows, cols, 5), rows, cols).unwrap();
+            let plain = s.softmax_short(&x, None).unwrap();
+            let scaled = s.softmax_short(&x, Some(SCALES[0])).unwrap();
+            let (p, q) = (s.download(&plain).unwrap(), s.download(&scaled).unwrap());
+            assert_ne!(bits(&p), bits(&q), "the scale changes the result");
+            for t in [x, plain, scaled] {
+                s.free(t).unwrap();
+            }
+        }
+        tensor::set_short_rows(false);
     });
 }
 
@@ -718,6 +800,64 @@ fn traced_softmaxes_fuse_bit_for_bit() {
     }
 }
 
+/// Slice 4: under `TT_MIX_SOFTMAX=scale` the fusion stream's `SCALED_SOFTMAX` takes the residual
+/// mix's `mul_scalar` into the one op: bit for bit the knob off (the product a separate part),
+/// with no more entries and fewer parts.
+#[test]
+fn traced_scaled_softmax_fuses_bit_for_bit() {
+    let _ = saved("");
+    for n in [2usize, 3, 5] {
+        let toy = Toy::Mix(n);
+        tt_tests::burn_device::with_device(device_config(), |d| {
+            burn_tt::set_softmax_short(true);
+            tensor::set_short_scale(false);
+            let (got, entries) = traced(&d, |x| toy.run(x, &d));
+            for w in &entries {
+                println!("  off {w}");
+            }
+            save(
+                "traced_scale_off",
+                &[got, vec![entries.len() as u32, parts(&entries) as u32]],
+            );
+        });
+        let off = load("traced_scale_off");
+        tt_tests::burn_device::with_device(device_config(), |d| {
+            burn_tt::set_softmax_short(true);
+            tensor::set_short_scale(true);
+            burn_tt::reset_fusion_counters();
+            let want = {
+                type B = burn_tt::TtBackend;
+                eager_bits(toy.run(param::<B, 3>(150, [1, 1, H], &d), &d))
+            };
+            let (got, entries) = traced(&d, |x| toy.run(x, &d));
+            for w in &entries {
+                println!("  on  {w}");
+            }
+            let fused = burn_tt::fused_count("tt_softmax");
+            let (old_entries, old_parts) = (off[1][0] as usize, off[1][1] as usize);
+            println!(
+                "MEASURE softmax short: scaled {toy:?}: {} entries traced ({old_entries} knob \
+                 off), {} parts ({old_parts}); tt_softmax ran {fused} times; bit for bit the \
+                 knob off and TtBackend",
+                entries.len(),
+                parts(&entries)
+            );
+            assert_eq!(got, off[0], "{toy:?}: scaled, against the knob off");
+            assert_eq!(got, want, "{toy:?}: scaled, against TtBackend");
+            assert!(fused > 0, "{toy:?}: the softmax pattern ran");
+            // The trace joins the product into the scores' entry: the saving is its part (its
+            // gather, a GDDR round trip), not an entry.
+            assert!(entries.len() <= old_entries, "{toy:?}: no more entries");
+            assert!(
+                parts(&entries) < old_parts,
+                "{toy:?}: the product's part gone ({} against {old_parts})",
+                parts(&entries)
+            );
+            tensor::set_short_scale(false);
+        });
+    }
+}
+
 // On two cards: `TpEngine::softmax_short` (a row op; replicated here, as the mix's scores are).
 
 /// `bh_x2`'s two links, card 0 at `a` (`step291`).
@@ -782,7 +922,7 @@ fn two_cards_run_it_as_the_composition() {
                 .eltwise_op(op(kind_sfpu::DIV), ex, Some(sum), None)
                 .unwrap()
                 .0;
-            let got = e.softmax_short(x).unwrap().0;
+            let got = e.softmax_short(x, None).unwrap().0;
             let (w, g) = (e.download(want).unwrap(), e.download(got).unwrap());
             assert_eq!(
                 bits(&g),
@@ -793,6 +933,41 @@ fn two_cards_run_it_as_the_composition() {
                 "MEASURE softmax short: two cards [{rows}, {cols}]: bit for bit the composition"
             );
             for b in [x, max, ex, sum, want, got] {
+                e.free(b);
+            }
+            // Slice 4's scale: `MUL_SCALAR` then the composition.
+            let scale = SCALES[0];
+            let x = e
+                .upload(&matrix(rows, cols, first, 91), rows, cols)
+                .unwrap();
+            let mul = Eltwise {
+                kind: tt_kernels::kind::MUL_SCALAR,
+                scalar: scale,
+                scalar2: 0.0,
+            };
+            let xs = e.eltwise_op(mul, x, None, None).unwrap().0;
+            let max = e.reduce(xs, ReduceOp::Max, Axis::Cols, None).unwrap().0;
+            let ex = e
+                .eltwise_op(op(kind_sfpu::SUB_EXP), xs, Some(max), None)
+                .unwrap()
+                .0;
+            let sum = e.reduce(ex, ReduceOp::Sum, Axis::Cols, None).unwrap().0;
+            let want = e
+                .eltwise_op(op(kind_sfpu::DIV), ex, Some(sum), None)
+                .unwrap()
+                .0;
+            let got = e.softmax_short(x, Some(scale)).unwrap().0;
+            let (w, g) = (e.download(want).unwrap(), e.download(got).unwrap());
+            assert_eq!(
+                bits(&g),
+                bits(&w),
+                "[{rows}, {cols}]: two cards, scaled, the separate ops' bits"
+            );
+            println!(
+                "MEASURE softmax short: two cards [{rows}, {cols}] scaled: bit for bit the \
+                 separate ops"
+            );
+            for b in [x, xs, max, ex, sum, want, got] {
                 e.free(b);
             }
         }
@@ -861,7 +1036,7 @@ fn the_one_op_keeps_no_more_programs_than_the_composition() {
         });
         let one_set = programs_placed(s, |s| {
             for x in &inputs {
-                let p = s.softmax_short(x).unwrap();
+                let p = s.softmax_short(x, None).unwrap();
                 s.download(&p).unwrap();
                 s.free(p).unwrap();
             }

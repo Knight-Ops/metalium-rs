@@ -8111,28 +8111,51 @@ pub fn probe_softmax_short_rows_short(on: bool) {
 
 /// TEMPORARY knob (slice 4 `mix-softmax`, `docs/plans/inkling-codesign-loop/slice-4-mix-softmax.md`;
 /// deleted at landing or kill, ADR 0002): `TT_MIX_SOFTMAX=rows` builds [`softmax_short_rows`]'
-/// programs for a tile row's live rows only. Read once a process; [`set_short_rows`] overrides it.
-static MIX_SOFTMAX_ROWS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+/// programs for a tile row's live rows only; `TT_MIX_SOFTMAX=scale` does that too and lets
+/// `burn-tt`'s fuser give it attention's scale ([`short_scale_on`]). 0 off, 1 rows, 2 scale,
+/// 3 unread. Read once a process; [`set_short_rows`] and [`set_short_scale`] override it.
+static MIX_SOFTMAX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(3);
 
-/// Whether [`softmax_short_rows`] limits its programs to a tile row's live rows
-/// ([`MIX_SOFTMAX_ROWS`]).
-pub fn short_rows_on() -> bool {
+fn mix_softmax() -> u8 {
     use std::sync::atomic::Ordering;
-    match MIX_SOFTMAX_ROWS.load(Ordering::Relaxed) {
-        0 => false,
-        1 => true,
-        _ => {
-            let on = std::env::var("TT_MIX_SOFTMAX").is_ok_and(|v| v == "rows");
-            MIX_SOFTMAX_ROWS.store(u8::from(on), Ordering::Relaxed);
-            on
+    match MIX_SOFTMAX.load(Ordering::Relaxed) {
+        3 => {
+            let mode = match std::env::var("TT_MIX_SOFTMAX").as_deref() {
+                Ok("rows") => 1,
+                Ok("scale") => 2,
+                _ => 0,
+            };
+            MIX_SOFTMAX.store(mode, Ordering::Relaxed);
+            mode
         }
+        mode => mode,
     }
 }
 
-/// Turn [`short_rows_on`] on or off, process-wide, for gates' comparisons. Dev-facing.
+/// Whether [`softmax_short_rows`] limits its programs to a tile row's live rows
+/// ([`MIX_SOFTMAX`]).
+pub fn short_rows_on() -> bool {
+    mix_softmax() >= 1
+}
+
+/// Whether `burn-tt`'s fuser takes attention's `mul_scalar` into the short softmax
+/// ([`MIX_SOFTMAX`]).
+pub fn short_scale_on() -> bool {
+    mix_softmax() == 2
+}
+
+/// Turn [`short_rows_on`] on or off (and [`short_scale_on`] off), process-wide, for gates'
+/// comparisons. Dev-facing.
 #[doc(hidden)]
 pub fn set_short_rows(on: bool) {
-    MIX_SOFTMAX_ROWS.store(u8::from(on), std::sync::atomic::Ordering::Relaxed);
+    MIX_SOFTMAX.store(u8::from(on), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Turn [`short_scale_on`] (and [`short_rows_on`]) on or off, process-wide, for gates'
+/// comparisons. Dev-facing.
+#[doc(hidden)]
+pub fn set_short_scale(on: bool) {
+    MIX_SOFTMAX.store(2 * u8::from(on), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether rows of `[rows, cols]` take [`softmax_short_rows`]: 2 to `32 SOFTMAX_SHORT_TILES`
@@ -8175,6 +8198,10 @@ pub fn softmax_short_mask_words(rows: usize, cols: usize) -> Vec<u32> {
 /// (`step321`'s footprint check; the per-shape zeroing program it replaced filled a unit's
 /// program cache on the card, run `1796861221`).
 ///
+/// `scale`, where given, is attention's `softmax(x * scale)`: a sixth kernel first, `MUL_SCALAR`
+/// on the row in L1 (the program `Session::eltwise` builds for it), bit for bit the separate
+/// `mul_scalar` whose result the separate ops read back from GDDR.
+///
 /// `masks`: `[the mask for 32 rows, the mask for the last tile row's rows]`, each where a tile
 /// row of that height has padding. Refused unless [`softmax_short_fits`], where a needed mask is
 /// missing or of another shape, and where a kernel's programs do not fit.
@@ -8182,6 +8209,7 @@ pub fn softmax_short_rows(
     alloc: &mut DramAlloc,
     x: &DramTensor,
     masks: [Option<&DramTensor>; 2],
+    scale: Option<f32>,
 ) -> Result<Work> {
     use crate::sfpu::kernel::{self as sk, Formats, Operands};
     use crate::sfpu::ops::{code_for_rows_as, kind_sfpu, Broadcast};
@@ -8242,6 +8270,20 @@ pub fn softmax_short_rows(
     };
     let (sub_exp_operands, sub_exp_code) = colwise(sub_exp.kind)?;
     let (div_operands, div_code) = colwise(div.kind)?;
+    // The scale, over whole tiles or a tile row's live rows.
+    let scaled = |s: f32, rows: u32| {
+        code_for_rows_as(
+            crate::kind::MUL_SCALAR,
+            [s, 0.0],
+            Broadcast::None,
+            rows,
+            fp32.out.quantized(),
+        )
+        .filter(|(o, _)| *o == Operands::Unary)
+        .map(|(_, c)| c)
+        .ok_or_else(|| TensorError::Shape("no MUL_SCALAR program for a softmax".into()))
+    };
+    let scale_code = scale.map(|s| scaled(s, 32)).transpose()?;
     // Under `TT_MIX_SOFTMAX=rows` (slice 4), a tile row with padding rows (masked) computes its
     // live rows only, rounded up to the SFPU's 4-row group: `SUB_EXP` and `DIV` by their
     // row-limited programs (`sfpu::ops::row_limited_programs_keep_the_computed_rows`), the two
@@ -8269,6 +8311,7 @@ pub fn softmax_short_rows(
         Vec<Instruction>,
         Vec<Vec<Instruction>>,
         Vec<Instruction>,
+        Option<crate::code::Code>,
     );
     let programs_for = |limit: u32| -> Result<RowPrograms> {
         let rowwise = |kind: u32, operands: Operands| {
@@ -8292,6 +8335,7 @@ pub fn softmax_short_rows(
             fin_max,
             in_sum,
             fin_sum,
+            scale.map(|s| scaled(s, limit)).transpose()?,
         ))
     };
     // The mask's move over whole tiles: every row, the padding's included.
@@ -8304,13 +8348,22 @@ pub fn softmax_short_rows(
     )
     .filter(|(o, _)| *o == Operands::Ternary)
     .ok_or_else(|| TensorError::Shape("no MASK_WHERE program for a softmax".into()))?;
-    let group = sfpu_group(sub_exp, Broadcast::Col, sub_exp_operands, false, fp32).min(sfpu_group(
-        div,
-        Broadcast::Col,
-        div_operands,
-        false,
-        fp32,
-    ));
+    let mut group = sfpu_group(sub_exp, Broadcast::Col, sub_exp_operands, false, fp32)
+        .min(sfpu_group(div, Broadcast::Col, div_operands, false, fp32));
+    if let Some(s) = scale {
+        let mul = Eltwise {
+            kind: crate::kind::MUL_SCALAR,
+            scalar: s,
+            scalar2: 0.0,
+        };
+        group = group.min(sfpu_group(
+            mul,
+            Broadcast::None,
+            Operands::Unary,
+            false,
+            fp32,
+        ));
+    }
     if group < per {
         return Err(TensorError::Shape(format!(
             "a short-row softmax of {per} tiles a row: element-wise runs take {group}"
@@ -8366,7 +8419,7 @@ pub fn softmax_short_rows(
     // An element-wise kernel over the row's tiles.
     let kernel = |operands: Operands,
                   code: &crate::code::Code,
-                  b: (u64, bool),
+                  b: Option<(u64, bool)>,
                   c_at: Option<u64>,
                   a_at: u64,
                   to: u64| {
@@ -8375,8 +8428,8 @@ pub fn softmax_short_rows(
         let layout = sk::Layout {
             tiles: per,
             a_at,
-            b_at: Some(b.0),
-            b_once: b.1,
+            b_at: b.map(|b| b.0),
+            b_once: b.is_some_and(|b| b.1),
             b_per: None,
             c_at,
             out_at: to,
@@ -8422,18 +8475,19 @@ pub fn softmax_short_rows(
             Some(limit) => Some(programs_for(limit)?),
             None => None,
         };
-        let (sub_exp_code, div_code, inputs_max, fin_max, inputs_sum, fin_sum) = match &row_programs
-        {
-            Some((se, d, im, fm, is, fs)) => (se, d, im, fm, is, fs),
-            None => (
-                &sub_exp_code,
-                &div_code,
-                &inputs_max,
-                &fin_max,
-                &inputs_sum,
-                &fin_sum,
-            ),
-        };
+        let (sub_exp_code, div_code, inputs_max, fin_max, inputs_sum, fin_sum, scale_code) =
+            match &row_programs {
+                Some((se, d, im, fm, is, fs, sc)) => (se, d, im, fm, is, fs, sc.as_ref()),
+                None => (
+                    &sub_exp_code,
+                    &div_code,
+                    &inputs_max,
+                    &fin_max,
+                    &inputs_sum,
+                    &fin_sum,
+                    scale_code.as_ref(),
+                ),
+            };
         let mut gather = read_run(&rx, k * per, row_at).to_vec();
         if let Some(m) = &mask {
             gather.extend(read_run(m, 0, mask_at));
@@ -8452,52 +8506,81 @@ pub fn softmax_short_rows(
             ro.encode()[0],
             ro.encode()[1],
         ];
-        // `DIV` writes the result, or (masked) into the row's slot, `x` read by then.
-        let divided_at = if mask.is_some() { row_at } else { out_at };
-        let mut job = vec![
-            Step::List {
-                what: "softmax row gather",
-                entries: gather,
-            },
-            reduction(inputs_max, fin_max, row_at, max_at),
-            // A block is a list, a kernel and a list (`execution_groups`): two empty lists
-            // between kernels, the one closing a block and the one opening the next.
-            empty("softmax maximum"),
-            empty("softmax sub_exp"),
+        let mut job = vec![Step::List {
+            what: "softmax row gather",
+            entries: gather,
+        }];
+        // A block is a list, a kernel and a list (`execution_groups`): two empty lists between
+        // kernels, the one closing a block and the one opening the next.
+        let then = |job: &mut Vec<Step>, step: Step, what: &'static str| {
+            if job.len() > 1 {
+                job.push(empty(what));
+                job.push(empty(what));
+            }
+            job.push(step);
+        };
+        // Scaled, `x * scale` goes to the `e` slot and `e` to the row's: the slots swap.
+        let (x_at, e_at) = match scale_code {
+            Some(code) => {
+                then(
+                    &mut job,
+                    kernel(Operands::Unary, code, None, None, row_at, e_at)?,
+                    "softmax scale",
+                );
+                (e_at, row_at)
+            }
+            None => (row_at, e_at),
+        };
+        // `DIV` writes the result, or (masked) into `x`'s slot, `x` read by then.
+        let divided_at = if mask.is_some() { x_at } else { out_at };
+        then(
+            &mut job,
+            reduction(inputs_max, fin_max, x_at, max_at),
+            "softmax maximum",
+        );
+        then(
+            &mut job,
             kernel(
                 sub_exp_operands,
                 sub_exp_code,
-                (max_at, true),
+                Some((max_at, true)),
                 None,
-                row_at,
+                x_at,
                 e_at,
             )?,
-            empty("softmax e"),
-            empty("softmax sum"),
+            "softmax sub_exp",
+        );
+        then(
+            &mut job,
             reduction(inputs_sum, fin_sum, e_at, sum_at),
-            empty("softmax summed"),
-            empty("softmax div"),
+            "softmax sum",
+        );
+        then(
+            &mut job,
             kernel(
                 div_operands,
                 div_code,
-                (sum_at, true),
+                Some((sum_at, true)),
                 None,
                 e_at,
                 divided_at,
             )?,
-        ];
+            "softmax div",
+        );
         if mask.is_some() {
             // `MASK_WHERE(A, B, C)`: `A`, or `C` where `B` is non-zero; `A` and `B` the mask.
-            job.push(empty("softmax divided"));
-            job.push(empty("softmax masked"));
-            job.push(kernel(
-                where_operands,
-                &where_code,
-                (mask_at, false),
-                Some(divided_at),
-                mask_at,
-                out_at,
-            )?);
+            then(
+                &mut job,
+                kernel(
+                    where_operands,
+                    &where_code,
+                    Some((mask_at, false)),
+                    Some(divided_at),
+                    mask_at,
+                    out_at,
+                )?,
+                "softmax masked",
+            );
         }
         job.push(Step::List {
             what: "softmax row scatter",

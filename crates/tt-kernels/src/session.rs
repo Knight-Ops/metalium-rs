@@ -10236,9 +10236,9 @@ impl<T: Transport> Session<T> {
     }
 
     /// Whether [`Session::softmax_short`] takes `x`: F32 rows that
-    /// [`tensor::softmax_short_fits`], with `SUB_EXP` and `DIV` on their own (precise) programs in
-    /// this session's math mode, as the separate ops would run them.
-    pub fn softmax_short_takes(&self, x: &DramTensor) -> bool {
+    /// [`tensor::softmax_short_fits`], with `SUB_EXP`, `DIV` and (`scaled`) `MUL_SCALAR` on their
+    /// own (precise) programs in this session's math mode, as the separate ops would run them.
+    pub fn softmax_short_takes(&self, x: &DramTensor, scaled: bool) -> bool {
         use crate::sfpu::ops::kind_sfpu;
         let exact = |kind: u32| {
             let op = tensor::Eltwise {
@@ -10252,15 +10252,21 @@ impl<T: Transport> Session<T> {
             && tensor::softmax_short_fits(x.rows, x.cols)
             && exact(kind_sfpu::SUB_EXP)
             && exact(kind_sfpu::DIV)
+            && (!scaled || exact(crate::kind::MUL_SCALAR))
     }
 
-    /// Burn's plain softmax over each row of `x` (`[rows, cols]`, F32) as one op
-    /// ([`tensor::softmax_short_rows`]: one job a tile row, the maximum, `SUB_EXP`, the sum and
-    /// `DIV` on the row where it lies in L1): bit for bit [`Session::reduce`] (`Max`), `SUB_EXP`
-    /// by its column, [`Session::reduce`] (`Sum`) and `DIV` by its column, its padding zeroed and
-    /// claimed so (`Pad::Zero`). Refused unless [`Session::softmax_short_takes`].
-    pub fn softmax_short(&mut self, x: &DramTensor) -> Result<DramTensor, TensorError> {
-        if !self.softmax_short_takes(x) {
+    /// Burn's plain softmax over each row of `x` (`[rows, cols]`, F32), of `x * scale` where
+    /// `scale` is given, as one op ([`tensor::softmax_short_rows`]: one job a tile row, the scale,
+    /// the maximum, `SUB_EXP`, the sum and `DIV` on the row where it lies in L1): bit for bit
+    /// `MUL_SCALAR` (if scaled), [`Session::reduce`] (`Max`), `SUB_EXP` by its column,
+    /// [`Session::reduce`] (`Sum`) and `DIV` by its column, its padding zeroed and claimed so
+    /// (`Pad::Zero`). Refused unless [`Session::softmax_short_takes`].
+    pub fn softmax_short(
+        &mut self,
+        x: &DramTensor,
+        scale: Option<f32>,
+    ) -> Result<DramTensor, TensorError> {
+        if !self.softmax_short_takes(x, scale.is_some()) {
             return Err(TensorError::Shape(format!(
                 "a short-row softmax of {:?} [{}, {}] in {:?}",
                 x.elem, x.rows, x.cols, self.math
@@ -10275,7 +10281,7 @@ impl<T: Transport> Session<T> {
             .then(|| self.softmax_mask(x.rows % 32, x.cols))
             .transpose()?;
         let alloc = &mut self.dram_state()?.alloc;
-        let work = tensor::softmax_short_rows(alloc, x, [full.as_ref(), last.as_ref()])?;
+        let work = tensor::softmax_short_rows(alloc, x, [full.as_ref(), last.as_ref()], scale)?;
         let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
         let out = self.execute_on(work, units, RESET_BUDGET)?;
         out.set_pad(tensor::Pad::Zero);
