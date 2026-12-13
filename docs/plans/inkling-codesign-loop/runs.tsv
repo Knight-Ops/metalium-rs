@@ -190,3 +190,45 @@ date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
 2026-12-12 17:32	1797096555	a61eaf44931d+dirty	one	abba	bound-n3-reuse	A	N3 bound: barriers pruned as if no slot were reused (timing only, results wrong; probe/n4-tail)	TT_PROBE_BARRIERS_RAW=0	58.076	58.038	58.111	93	PASS	target/perfloop/bound-n3-reuse/one-A-abba.log
 2026-12-12 17:35	1797096729	a61eaf44931d+dirty	one	abba	bound-n3-reuse	A	N3 bound: barriers pruned as if no slot were reused (timing only, results wrong; probe/n4-tail)	TT_PROBE_BARRIERS_RAW=0	58.109	58.068	58.153	93	PASS	target/perfloop/bound-n3-reuse/one-A-abba-2.log
 2026-12-12 17:38	1797096904	a61eaf44931d+dirty	one	abba	bound-n3-reuse	B	N3 bound: barriers pruned as if no slot were reused (timing only, results wrong; probe/n4-tail)	TT_PROBE_BARRIERS_RAW=prune	56.768	56.736	56.815	93	PASS	target/perfloop/bound-n3-reuse/one-B-abba-2.log
+2026-12-12 17:55	1797097903	f56a4e5fcebf	one	abba	s4-rows	B	slice 4 step 1: the short softmax's row-limited programs alone	TT_MIX_SOFTMAX=rows	57.615	57.578	57.652	93	PASS	target/perfloop/s4-rows/one-B-abba.log
+2026-12-12 17:57	1797098103	f56a4e5fcebf	one	abba	s4-rows	A	slice 4 step 1: the short softmax's row-limited programs alone	TT_MIX_SOFTMAX=0	58.099	58.050	58.147	93	PASS	target/perfloop/s4-rows/one-A-abba.log
+2026-12-12 18:00	1797098277	f56a4e5fcebf	one	abba	s4-rows	A	slice 4 step 1: the short softmax's row-limited programs alone	TT_MIX_SOFTMAX=0	58.108	58.070	58.142	93	PASS	target/perfloop/s4-rows/one-A-abba-2.log
+2026-12-12 18:04	1797098450	f56a4e5fcebf	one	abba	s4-rows	B	slice 4 step 1: the short softmax's row-limited programs alone	TT_MIX_SOFTMAX=rows	57.562	57.520	57.611	93	PASS	target/perfloop/s4-rows/one-B-abba-2.log
+2026-12-13 16:17	1797178184	b81be8cb2216	one	profile	s4-scale-profile		slice 4 structural gates: the scaled short softmax (rows + scale)	TT_MIX_SOFTMAX=scale	164.074	138.391	205.355	93	PASS	target/perfloop/s4-scale-profile/one-profile.log
+2026-12-13 16:25	1797178731	b81be8cb2216	one	profile	s4-base-profile		slice 4 structural gates: baseline profile, knob off, same build	TT_MIX_SOFTMAX=0	169.000	129.984	198.603	93	PASS	target/perfloop/s4-base-profile/one-profile.log
+2026-12-13 16:30	1797179216	b81be8cb2216	one	bench	s4-space		slice 4 gate 4: program cache with the slice on	TT_MIX_SOFTMAX=scale TT_SPACE_REPORT=1	57.235	57.198	57.270	93	PASS	target/perfloop/s4-space/one-bench.log
+2026-12-13 16:34	1797179488	b81be8cb2216	one	abba	s4-scale	B	slice 4: the scaled short softmax over live rows (rows + scale)	TT_MIX_SOFTMAX=scale	57.276	57.237	57.316	93	PASS	target/perfloop/s4-scale/one-B-abba.log
+2026-12-13 16:37	1797179688	b81be8cb2216	one	abba	s4-scale	A	slice 4: the scaled short softmax over live rows (rows + scale)	TT_MIX_SOFTMAX=0	58.075	58.012	58.118	93	PASS	target/perfloop/s4-scale/one-A-abba.log
+2026-12-13 16:40	1797179861	b81be8cb2216	one	abba	s4-scale	A	slice 4: the scaled short softmax over live rows (rows + scale)	TT_MIX_SOFTMAX=0	58.070	58.040	58.098	93	PASS	target/perfloop/s4-scale/one-A-abba-2.log
+2026-12-13 16:43	1797180034	b81be8cb2216	one	abba	s4-scale	B	slice 4: the scaled short softmax over live rows (rows + scale)	TT_MIX_SOFTMAX=scale	57.295	57.247	57.337	93	PASS	target/perfloop/s4-scale/one-B-abba-2.log
+2026-12-13 16:49	1797180234	b81be8cb2216	two	abba	s4-scale	B	slice 4: the scaled short softmax over live rows (rows + scale)	TT_MIX_SOFTMAX=scale	62.721	62.610	62.781	93	PASS	target/perfloop/s4-scale/two-B-abba.log
+2026-12-13 16:54	1797180575	b81be8cb2216	two	abba	s4-scale	A	slice 4: the scaled short softmax over live rows (rows + scale)	TT_MIX_SOFTMAX=0	63.520	63.412	63.591	93	PASS	target/perfloop/s4-scale/two-A-abba.log
+2026-12-13 16:59	1797180869	b81be8cb2216	two	abba	s4-scale	A	slice 4: the scaled short softmax over live rows (rows + scale)	TT_MIX_SOFTMAX=0	63.563	63.489	63.633	93	PASS	target/perfloop/s4-scale/two-A-abba-2.log
+2026-12-13 17:05	1797181162	b81be8cb2216	two	abba	s4-scale	B	slice 4: the scaled short softmax over live rows (rows + scale)	TT_MIX_SOFTMAX=scale	62.739	62.638	62.779	93	PASS	target/perfloop/s4-scale/two-B-abba-2.log
+2026-12-13 17:09	1797181578	b81be8cb2216	one	bench	s4-space-base		slice 4 gate 4: program cache, knob off, same build	TT_MIX_SOFTMAX=0 TT_SPACE_REPORT=1	58.106	58.042	58.146	93	PASS	target/perfloop/s4-space-base/one-bench.log
+2026-12-13 17:14	1797181817	b81be8cb2216	one	bench	s4-space-rows		slice 4 gate 4: program cache, rows only	TT_MIX_SOFTMAX=rows TT_SPACE_REPORT=1	57.575	57.544	57.614	93	PASS	target/perfloop/s4-space-rows/one-bench.log
+2026-12-13 17:20	1797182242	dfac10ee3010	one	bench	s4-space2		slice 4 gate 4 after the one-group limit	TT_MIX_SOFTMAX=scale TT_SPACE_REPORT=1	57.240	57.214	57.276	93	PASS	target/perfloop/s4-space2/one-bench.log
+2026-12-13 17:24	1797182478	dfac10ee3010	one	abba	s4-final-one	B	slice 4 (dfac10e): one card, with the 56-token prefill	TT_MIX_SOFTMAX=scale TT_GEN_PREFILLS=10	57.268	57.227	57.325	93	PASS	target/perfloop/s4-final-one/one-B-abba.log
+2026-12-13 17:27	1797182671	dfac10ee3010	one	abba	s4-final-one	A	slice 4 (dfac10e): one card, with the 56-token prefill	TT_MIX_SOFTMAX=0 TT_GEN_PREFILLS=10	58.120	58.048	58.161	93	PASS	target/perfloop/s4-final-one/one-A-abba.log
+2026-12-13 17:31	1797182866	dfac10ee3010	one	abba	s4-final-one	A	slice 4 (dfac10e): one card, with the 56-token prefill	TT_MIX_SOFTMAX=0 TT_GEN_PREFILLS=10	58.078	58.047	58.123	93	PASS	target/perfloop/s4-final-one/one-A-abba-2.log
+2026-12-13 17:34	1797183061	dfac10ee3010	one	abba	s4-final-one	B	slice 4 (dfac10e): one card, with the 56-token prefill	TT_MIX_SOFTMAX=scale TT_GEN_PREFILLS=10	57.253	57.223	57.280	93	PASS	target/perfloop/s4-final-one/one-B-abba-2.log
+2026-12-13 17:39	1797183297	dfac10ee3010	two	abba	s4-final-two	B	slice 4 (dfac10e): two cards	TT_MIX_SOFTMAX=scale	62.691	62.573	62.759	93	PASS	target/perfloop/s4-final-two/two-B-abba.log
+2026-12-13 17:44	1797183589	dfac10ee3010	two	abba	s4-final-two	A	slice 4 (dfac10e): two cards	TT_MIX_SOFTMAX=0	63.510	63.394	63.592	93	PASS	target/perfloop/s4-final-two/two-A-abba.log
+2026-12-13 17:49	1797183884	dfac10ee3010	two	abba	s4-final-two	A	slice 4 (dfac10e): two cards	TT_MIX_SOFTMAX=0	63.554	63.498	63.619	93	PASS	target/perfloop/s4-final-two/two-A-abba-2.log
+2026-12-13 17:54	1797184183	dfac10ee3010	two	abba	s4-final-two	B	slice 4 (dfac10e): two cards	TT_MIX_SOFTMAX=scale	62.596	62.560	62.738	93	PASS	target/perfloop/s4-final-two/two-B-abba-2.log
+2026-12-13 18:12	1797185368	dfac10ee3010		gate	qwen4_four_layers		gate set full						PASS	target/perfloop/gates-full/qwen4_four_layers.log
+2026-12-13 18:22	1797185967	61509332f20a	one	bench	s4-land-B		slice 4 landing ABBA (B 6150933)	TT_GEN_PREFILLS=10	57.340	57.307	57.387	93	PASS	target/perfloop/s4-land-B/one-bench.log
+2026-12-13 18:26	1797186212	a35d244e2e76+dirty	one	bench	s4-land-A		slice 4 landing ABBA (A inkling-loop a35d244)	TT_GEN_PREFILLS=10	58.088	58.044	58.131	93	PASS	target/perfloop/s4-land-A/one-bench.log
+2026-12-13 18:30	1797186451	a35d244e2e76+dirty	one	bench	s4-land-A		slice 4 landing ABBA (A inkling-loop a35d244)	TT_GEN_PREFILLS=10	58.097	58.056	58.150	93	PASS	target/perfloop/s4-land-A/one-bench-2.log
+2026-12-13 18:34	1797186687	61509332f20a	one	bench	s4-land-B		slice 4 landing ABBA (B 6150933)	TT_GEN_PREFILLS=10	57.317	57.285	57.343	93	PASS	target/perfloop/s4-land-B/one-bench-2.log
+2026-12-13 18:40	1797186922	61509332f20a	two	bench	s4-land-B		slice 4 landing ABBA (B 6150933)		62.713	62.666	62.837	93	PASS	target/perfloop/s4-land-B/two-bench.log
+2026-12-13 18:45	1797187253	a35d244e2e76+dirty	two	bench	s4-land-A		slice 4 landing ABBA (A inkling-loop a35d244)		63.527	63.420	63.572	93	PASS	target/perfloop/s4-land-A/two-bench.log
+2026-12-13 18:51	1797187588	a35d244e2e76+dirty	two	bench	s4-land-A		slice 4 landing ABBA (A inkling-loop a35d244)		63.522	63.436	63.621	93	PASS	target/perfloop/s4-land-A/two-bench-2.log
+2026-12-13 18:56	1797187923	61509332f20a	two	bench	s4-land-B		slice 4 landing ABBA (B 6150933)		62.754	62.623	62.828	93	PASS	target/perfloop/s4-land-B/two-bench-2.log
+2026-12-13 19:00	1797188255	61509332f20a	one	bench	s4-land-space		slice 4 landing ABBA (space report)	TT_SPACE_REPORT=1	57.375	57.329	57.408	93	PASS	target/perfloop/s4-land-space/one-bench.log
+2026-12-13 20:00	1797188511	61509332f20a		gate	step278_inkling		gate set full						PASS	target/perfloop/gates-full/step278_inkling.log
+2026-12-13 20:19	1797192080	61509332f20a		gate	silicon_tp_inkling		gate set full						PASS	target/perfloop/gates-full/silicon_tp_inkling.log
+2026-12-13 20:38	1797193205	61509332f20a		gate	silicon_serve_two_cards		gate set full						PASS	target/perfloop/gates-full/silicon_serve_two_cards.log
+2026-12-13 20:38	1797194313	61509332f20a		gate	step12_mnist		gate set full						PASS	target/perfloop/gates-full/step12_mnist.log
+2026-12-13 20:41	1797194328	61509332f20a		gate	qwen4_four_layers		gate set full						PASS	target/perfloop/gates-full/qwen4_four_layers.log
+2026-12-13 20:48		61509332f20a		gate	conformance		gate set full						PASS	target/perfloop/gates-full/conformance.log

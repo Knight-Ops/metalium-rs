@@ -47,13 +47,19 @@ trace. The exit rule uses it.
 
 Update this block at every step. It is the first thing a resumed session reads.
 
-- **Now:** cycle 2, Phase A, step 7: section 2 re-ranked (2026-12-12) with two measured bounds on `probe/n4-tail` (never
+- **Now:** cycle 2, Phase A, step 8: slice 4 (`mix-softmax`, [slice-4-mix-softmax.md](inkling-codesign-loop/slice-4-mix-softmax.md),
+  approved 2026-12-12) **kept, 2026-12-13**: the short softmax's element-wise programs over one 4-row group's live rows
+  and attention's scale in L1 (`SCALED_SOFTMAX`, the product's `mul_scalar` joined), `tt-kernels` and `burn-tt`.
+  Performance contract, B A A B against `a35d244`: one card **57.329 ms, -1.32%** (`1797185967`-`1797186687`), two
+  cards **62.734, -1.25%** (`1797186922`-`1797187923`), the 56-token prefill -0.12%; tokens identical. Under the
+  prediction's middle (-0.9 to -1.4 ms): the scores op's span 46.0 -> 38.7 us, not <= 35. `TT_MIX_SOFTMAX` deleted;
+  step321's footprint gate restated as no program a shape (the per-unit check is the model's space report: 217,504 of
+  245,760 B). The full gate set on `6150933` passes (`1797188511`-`1797194328`, conformance). Next: N3's split of the
+  468 reuse-held barriers by space, then the slice 5 spec for the owner.
+- **Before slice 4:** cycle 2, Phase A, step 7: section 2 re-ranked (2026-12-12) with two measured bounds on `probe/n4-tail` (never
   merged, from `fb8c9f4`): the mixes' short softmax left out **-2.10 ms (-3.61%)** one card (`1797095262`-`1797095795`;
   row N4a), and the barriers held only by a reused slot pruned **-1.34 ms (-2.31%)** (`1797096369`-`1797096904`; 468 of a
-  decode step's 2,807 kept barriers, counted by a read-after-write-only analysis, `1797096019`; row N3). Slice 4
-  (`mix-softmax`, [slice-4-mix-softmax.md](inkling-codesign-loop/slice-4-mix-softmax.md)): the short softmax over its
-  live rows with its scale in L1, `tt-kernels` and `burn-tt`, predicted -0.9 to -1.4 ms; **drafted, waiting for the
-  owner's approval.**
+  decode step's 2,807 kept barriers, counted by a read-after-write-only analysis, `1797096019`; row N3).
 - **Slice 3:** cycle 2, Phase A, slice 3 (`gate-cat`, [slice-3-gate-cat.md](inkling-codesign-loop/slice-3-gate-cat.md),
   approved 2026-12-12) **killed, 2026-12-12**: -0.31% one card (`1797046482`-`1797047007`), -0.30% two
   (`1797047183`-`1797048068`), performance contract. The structural gate on ops a step was met (2,808 -> 2,720), but the
@@ -117,8 +123,8 @@ Update this block at every step. It is the first thing a resumed session reads.
   Fixed 2026-12-10: the tool's own ledger appends marked every later run `+dirty` (the calibration's seven rows
   corrected by hand, no code had changed); `whatif` added (decode-small-ops S5's barrier what-if, no cards).
 - **Per-op calibration (row 0, done):** a kept barrier costs **~1.5 us** (`1796931234`-`1796932776`).
-- **Open approval:** slice 3's spec ([slice-3-gate-cat.md](inkling-codesign-loop/slice-3-gate-cat.md)), `burn-tt` and `tt-kernels`.
-- **Kept changes since the last full gate set:** 0. **Slice 2's full set (2026-12-11, on `6b3650f`):** passes. **B2's full set (2026-12-11, on `d1fe60c`):** passes. **Slice 1's full set (2026-12-11, on `5c404aa`):** passes. **C2u's full set (2026-12-10, on `03f4a22`):** passes but for
+- **Open approval:** none (slice 5's spec not yet drafted).
+- **Kept changes since the last full gate set:** 0. **Slice 4's full set (2026-12-13, on `6150933`):** passes. **Slice 2's full set (2026-12-11, on `6b3650f`):** passes. **B2's full set (2026-12-11, on `d1fe60c`):** passes. **Slice 1's full set (2026-12-11, on `5c404aa`):** passes. **C2u's full set (2026-12-10, on `03f4a22`):** passes but for
   `step278_inkling` (`1796936370`), whose failure was its test's, not C2u's: the toy model's weights were unseeded, a
   new model each run, and a draw whose top-1 margin (0.0002) fell under the card's rounding difference from Flex
   (1.6e-2) failed the eager toy test by chance. Seeded (7), the traced toy test met a tie of its own, at `30b06fe`
@@ -133,10 +139,18 @@ Update this block at every step. It is the first thing a resumed session reads.
 
 Each row needs a bound from measurements before a spec is drafted. Re-rank after every dossier.
 
+**Ranking of 2026-12-13** (after slice 4 kept, -1.32% / -1.25%; N4a's rest, the scores op's 38.7 us against the
+bound's free op, is N4b's reads and the five softmax batches' handshakes):
+
+1. **N3** slots reused by the next op (bound -2.31%; `tt-kernels` capture allocation only): next, after a split of the
+   468 barriers by space.
+2. **N4b** the one-tile products' reads (now the larger part of the scores op's 38.7 us; needs a bound).
+3. **N6** as one joint packed row; N1's rest, N5, N2.
+
 **Ranking of 2026-12-12** (after slice 3's kill; by reachable gain over the mechanism's size, rows below):
 
 1. **N4a** the mixes' scaled short softmax over live rows (bound -3.61%, predicted -1.6 to -2.4%; `tt-kernels` +
-   `burn-tt`): slice 4, drafted.
+   `burn-tt`): slice 4, **kept 2026-12-13** (-1.32% / -1.25%).
 2. **N3** slots reused by the next op (bound -2.31%; `tt-kernels` capture allocation only): next, after a split of the
    468 barriers by space (GDDR, where a fresh slot is free, or L1, where it is not).
 3. **N4b** the one-tile products' reads (from stamps ~-1.5 to -2.5 ms, not measured; read helpers or a K chain, a
@@ -152,7 +166,7 @@ their history):
 | N1 | **Norms joined into their neighbours** (row 4's fusion flushes at norms; generic: any decoder) | norms 8.64 ms (475 ops, ~18 us each), the largest class on one card (8.85 / 492 on two). B2: removing the repack before each head's norm (its last boundary) gave ~19 us an op removed | **every norm free: 50.916 against 58.659 ms, -7.74 ms (-13.2%)** (`1796989983` against `1796986690`; `TT_PROBE_FREE_OPS=rms_norm` through a hook on `probe/n1-norms`, never merged). The barrier dump: all 225 kept barriers between adjacent norm ops are real dependencies; 88 follow a per-element repack of the norm's input row (`attention_residual`'s per-query `narrow`), 33 a packed row, 48 the head norms' split, 44 a norm of a norm | slice 2 ([spec](inkling-codesign-loop/slice-2-norm-rows.md)): the repacks as row moves and the gates' duplicate norms, -1.5 to -2.9 ms; the rest (norms joined into producers with an in-op fan-in) a later slice | slice 2 drafted, waiting for approval |
 | N3 | **A trace's freed slots not reused by the next op** (`tt-kernels` capture allocation; generic: every traced model) | Slice 2's barrier dump (`1797014266`): each split row of a mix's rows 1 and up waits on a **full** barrier behind the previous row's `rms divide gather`, a write-after-read hazard only: the norm frees the materialised row and its twin, and the next op's output is allocated in the same slots. The repacks before them were held the same way. Not yet counted trace-wide | **counted and bounded 2026-12-12** (`probe/n4-tail`, never merged): a second analysis with read-after-write dependencies only (`TT_PROBE_BARRIERS_RAW`) finds **468 of the decode step's 2,807 kept barriers held only by a reused slot** (359 sparse, 109 full; `1797096019`): `rms_norm -> rms_norm` 104 full, `float_mul -> float_add` 92, `conv/state shift -> float_add` 67, `float_scatter_nd -> float_matmul`, `float_mul -> tt_l2_clip` and `attention/sinks -> float_matmul` 48 each; the prefill chunk's planned trace none. Pruned as if no slot were reused (timing only, results wrong): one card **56.738 / 56.768 against 58.076 / 58.109 ms, -1.34 ms (-2.31%)** (`1797096369`-`1797096904`), an upper bound | candidate, ranked 2 |
 | N4 | **One-tile products with a long K on one or two units** (generic: any one-row product with few output tiles, routers, low-rank downs, Qwen4's hyper-connections) | Slice 2's profile (`1797025339`): the residual mixes' scores with their scale and softmax, `[nq, h] x [h, n <= 32]` in F32 (K 72 tiles, one output tile), **one unit, 42-48 us**, 106 stamped (5.1 ms of spans), push-bound (24 us of pushing); a message gate's `z D` (`[1, 4,608] x [4,608, 64]`, two output tiles) **two units, ~33 us**, 92 stamped (3.0 ms). Bit for bit only as a K chain (the accumulator handed on in order: the retired `TT_STREAM_HANDOFF`, killed for large products where GDDR bound it; here latency binds), not split-K (another order, failed-approaches) | products as if free (`TT_PROBE_CACHE=smallmm`): **-3.95 ms (-6.8%)** one card (`1797033743` against `1797033090`), an upper bound: the scores op is push-bound, which a K chain does not spread; the reachable part needs its own bound | split 2026-12-12 into N4a and N4b |
-| N4a | **The mixes' scaled short softmax over a tile's live rows** (generic: any short-row softmax of a few rows, scaled or not) | Slice 3's profile (`1797045386`), the scores op's critical unit, mean of 106: product reads 16.0 us, math 4.0, then **25.3 us of scale and softmax** in six batches: the scale's GDDR round trip (~4.5 us) and `softmax_short_rows`' five kernels over all 32 rows (`SUB_EXP` 2.5 us, `DIV` 2.8) where `nq` 1-3 rows hold data | the short softmax left out (`TT_PROBE_CACHE=shortsm`, `probe/n4-tail`): one card **56.008 / 56.023 against 58.106 / 58.121 ms, -2.10 ms (-3.61%)** (`1797095262`-`1797095795`) | **slice 4 drafted** ([spec](inkling-codesign-loop/slice-4-mix-softmax.md)), ranked 1 |
+| N4a | **The mixes' scaled short softmax over a tile's live rows** (generic: any short-row softmax of a few rows, scaled or not) | Slice 3's profile (`1797045386`), the scores op's critical unit, mean of 106: product reads 16.0 us, math 4.0, then **25.3 us of scale and softmax** in six batches: the scale's GDDR round trip (~4.5 us) and `softmax_short_rows`' five kernels over all 32 rows (`SUB_EXP` 2.5 us, `DIV` 2.8) where `nq` 1-3 rows hold data | the short softmax left out (`TT_PROBE_CACHE=shortsm`, `probe/n4-tail`): one card **56.008 / 56.023 against 58.106 / 58.121 ms, -2.10 ms (-3.61%)** (`1797095262`-`1797095795`) | **slice 4 kept 2026-12-13** ([spec](inkling-codesign-loop/slice-4-mix-softmax.md)): -1.32% / -1.25%, the span 46.0 -> 38.7 us |
 | N4b | **One-tile products' reads on one or two units** (generic: any one-row product with few output tiles) | The same profile: the scores' `B` 28 entries of ~11 KB in 16 us on one unit; a gate's `z D` 144 BFP8 tiles a unit in two batches of ~9.6 us on two units (`1797045386`): the per-entry cost (~0.33 us, scoreboard) on too few units | from stamps only: reads spread over 8 units, ~-1 ms (scores) and ~-1.5 ms (`z D`); not measured | candidate, ranked 3 (needs a bound; read helpers into the computing unit's L1, or a K chain) |
 | N5 | **The router's `x` as a row** (`sum_products_native`'s `plain_dram(x)` materialises the transposed row as a `[2304, 1]` column) | a `block copy list` of 64 units, 18-24 us, before each MoE visit's scores op (41 stamped, ~48 a step) | the copy left out (`TT_PROBE_CACHE=column`): **-0.87 ms (-1.49%)** one card (`1797033308`); needs `sum_products_rows` to read the row's tiles (an SFPU row-to-column step: the unpacker's transpose is undefined unpacking to `Dst`) | candidate, ranked 4 |
 | N6 | **A message gate's `cat` read by its product** (`z = [rms(x); rms(m)]`, a `float_cat` of two one-row results on the last dimension: a per-element `native repack`) | 92 stamped, 10-15 us, between the gate's norms and its `z D` | the cats left out (`TT_PROBE_CACHE=lastcat`): **-2.03 ms (-3.49%)** one card (`1797033526` against `1797033090`), **-2.00 (-3.14%)** two (`1797034338` against `1797034000`). Slice 3 (the product's `A` read from the pieces' twins) reached -0.31% / -0.30%: the seam's face-row reads cost the product +6.8 us a gate | **slice 3 killed 2026-12-12**; reachable only with the pieces written into one joint packed row (a new spec) |
@@ -181,7 +195,7 @@ One row per slice. Each slice links its spec, its approval and its structural-ga
 
 | Slice | Spec | Approved | Branch | Structural gates (target / measured) | Secondary-cliff audit | E2E one / two | State |
 |---|---|---|---|---|---|---|---|
-| 4 `mix-softmax` | [slice-4-mix-softmax.md](inkling-codesign-loop/slice-4-mix-softmax.md) | waiting | `opt/slice-mix-softmax` (when approved) | scores op batches 7 -> 6; its span 47.5 -> <= 35 us; lone scale before a short softmax 0; bit for bit; program cache under 230 KB | - | predicted -0.9 to -1.4 / -0.9 to -1.4 ms | drafted 2026-12-12 |
+| 4 `mix-softmax` | [slice-4-mix-softmax.md](inkling-codesign-loop/slice-4-mix-softmax.md) | **2026-12-12** | `opt/slice-mix-softmax` | scores op batches 7 -> 6; its span 47.5 -> <= 35 us; lone scale before a short softmax 0; bit for bit; program cache under 230 KB / **6** (met); **46.0 -> 38.7 us** (missed); **0** (met); bit for bit (met); 237,820 B with the row limit for every group count, **217,504** with it for one group only (met, `dfac10e`) | fullest unit 217,504 of 245,760 B (`1797188255`); no firmware change | predicted -0.9 to -1.4 / -0.9 to -1.4 ms; measured **-0.76 / -0.79 ms** (-1.32% / -1.25%) | **kept 2026-12-13** (`6150933`) |
 | 3 `gate-cat` | [slice-3-gate-cat.md](inkling-codesign-loop/slice-3-gate-cat.md) | **2026-12-12** | `opt/slice-gate-cat` (`7783a99`, unmerged) | lone `float_cat` repacks 92 -> 0; ops a step 2,808 -> <= 2,720; bit for bit / 92 -> 6 stamped (not met: gates sharing `unit(h)` start their block at a norm); **2,720** (met); bit for bit (met) | not run (killed) | predicted -1.6 to -2.0 / -1.6 to -2.0 ms; measured **-0.18 / -0.19 ms** | **killed 2026-12-12** |
 | 2 `norm-rows` | [slice-2-norm-rows.md](inkling-codesign-loop/slice-2-norm-rows.md) | **2026-12-11** (L1 amendment the same day) | `opt/slice-norm-rows` | `rms_norm` repacks 75 -> <= 10; norm ops 515 -> <= 420; ops a step 2,784 -> <= 2,680; bit for bit / **75 -> 0** (met); norm-labelled 580 -> 564, the statistic's gathers 392 -> 367 (not met: each repack is now a split row charged to the norm); 2,784 -> 2,808 profiled (not met; this profile's windows hold ~2.5% more of every fixed class, routed 82 against 80); lowered decode trace 4,557 -> 4,517; bit for bit (met) | fullest unit 217,716 of 245,760 bytes, unchanged (`1797025881`) | predicted -1.5 to -2.9 / -1.4 to -2.8 ms; measured -0.57 / -0.68 ms | kept 2026-12-11 |
 | 1 `router` | [slice-1-router.md](inkling-codesign-loop/slice-1-router.md) | **2026-12-10** | `opt/slice-router` | router runs 4 -> 1 a visit (-144 a step); router span <= 75 / 80 us a visit; router GDDR <= 1.25 MB a visit; host syncs 0; bit for bit / - | - | predicted -2.0 to -3.6 / -2.0 to -3.8 ms; measured -0.99 / -0.80 ms | kept 2026-12-11 (`5c404aa`) |
@@ -216,6 +230,7 @@ At most 3-5 cards after each landed slice. Stop Phase B after 2 consecutive kill
 | 2026-12-11 | Slice 2 (`norm-rows`) | Kept by the spec's line (killed only under 1% on both): -0.98% one card, -1.06% two; landed under the approved spec, `TT_ROW_ONE_SPLIT` deleted |
 | 2026-12-11 | Card B6 (a message gate's gain half first) | Killed (+1.15% / +1.15%); code unmerged on `opt/card-b6` |
 | 2026-12-12 | Slice 3 (`gate-cat`), `burn-tt` and `tt-kernels` | Approved ("go ahead with slice 3") |
+| 2026-12-12 | Slice 4 (`mix-softmax`), `tt-kernels` and `burn-tt` | Approved ("go ahead with slice 4") |
 | 2026-12-12 | Slice 3 (`gate-cat`) | Killed by the spec's line (-0.31% / -0.30%); code unmerged on `opt/slice-gate-cat`. `probe/n456` kept (never merged) for N4/N5's bounds, its worktree removed. The step285 fix found on the way kept (`33ffc0d`) |
 | 2026-12-10 | Slice 1's early stop | A focused debugging pass, more units than 8 and the firmware read worth testing |
 | 2026-12-09 | Gates | Light per card (the op's own gate, the ABBA on both configurations, toy tests); full set every 3 kept changes, daily, and before merging. Qwen3.5-4B and SmolLM2-1.7B are not must-run |

@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: slice 4, the mixes' scaled short softmax over live rows, kept](#inkling-2-mini-slice-4-the-mixes-scaled-short-softmax-over-live-rows-kept-2026-12-13-cards-0-and-1) | 2026-12-13 | attention residual scores' softmax over one 4-row group's live rows, its scale in L1 and joined by `SCALED_SOFTMAX`: one card -1.32% (57.3 ms), two -1.25% (62.7), prefill -0.12% |
 | [Inkling 2 Mini: slice 2, norm rows moved, not repacked, kept](#inkling-2-mini-slice-2-norm-rows-moved-not-repacked-kept-2026-12-11-cards-0-and-1) | 2026-12-11 | the gates' norm of their input made once a visit; a row of a multi-row result moved as a row with its packed twin, not repacked: one card -0.98% (58.1 ms), two -1.06% (63.5), prefill -0.77% |
 | [Inkling 2 Mini: card B4, a one-query step's position bias from gathered profile rows, kept](#inkling-2-mini-card-b4-a-one-query-steps-position-bias-from-gathered-profile-rows-kept-2026-12-11-cards-0-and-1) | 2026-12-11 | each attention layer's decode bias a gather of its keys' profile rows and one product, not a table, two transposes and a select: one card -2.09% (58.6 ms), two -1.73% (64.1), prefill +0.06% |
 | [Inkling 2 Mini: card B3, a pass's message inputs made once, killed](#inkling-2-mini-card-b3-a-passs-message-inputs-made-once-killed-2026-12-11-cards-0-and-1) | 2026-12-11 | the message queries a parameter made at load, the previous pass's states stacked once a pass: -0.39% one card, -0.35% two, under the 1% line |
@@ -540,6 +541,27 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: slice 4, the mixes' scaled short softmax over live rows, kept (2026-12-13, cards 0 and 1)
+
+Loop 2's fourth co-design slice ([slice-4-mix-softmax.md](../plans/inkling-codesign-loop/slice-4-mix-softmax.md), row
+N4a of [inkling-codesign-loop.md](../plans/inkling-codesign-loop.md)): `attention_residual`'s scores,
+`softmax(q S^T h^-0.5)` with 1-3 query rows, as one short softmax that runs its element-wise programs (`SUB_EXP`, `DIV`,
+the scale) over one 4-row group's live rows and takes the scale in L1 (`tt-kernels`), the product's `mul_scalar` joined
+into it by a `SCALED_SOFTMAX` chain pattern (`burn-tt`). The reductions keep whole-tile programs, so no program is
+made a shape. Performance contract, B A A B, B = `6150933`, A = `inkling-loop` (`a35d244`):
+
+| Runs (B / A) | Configuration | Result |
+|---|---|---|
+| `1797185967`, `1797186687` / `1797186212`, `1797186451` | one card, BFP4 | 57.329 / 58.093 ms: **-0.764 ms (-1.32%)** |
+| `1797186922`, `1797187923` / `1797187253`, `1797187588` | two cards, BFP8 | 62.734 / 63.525 ms: **-0.791 ms (-1.25%)** |
+| the one-card runs | 56-token prefill | 1,984.3 / 1,986.7 ms: -0.12% |
+
+Tokens identical in every run. Profiles of one build (`1797178184` against `1797178731`): the scores op's sfpu gather
+gone, its critical unit 46.0 -> 38.7 us. The row limit alone measured -0.89% (`1797097903`-`1797098450`). The row limit
+for every group count first grew the fullest unit's program cache to 237,820 of 245,760 B (the prefill chunks); limited
+to one group, 217,504 B (`1797188255`). Qwen3.5-4B -0.04% / -0.01% (`1797184493`-`1797185129`). The full gate set on
+`6150933` passes (`1797188511`-`1797194328`).
 
 ## Inkling 2 Mini: slice 3, a gate's cat read by its product from the pieces' twins, killed (2026-12-12, cards 0 and 1)
 
