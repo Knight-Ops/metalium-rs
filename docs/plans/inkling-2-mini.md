@@ -170,4 +170,4 @@ On the card, the step's 323.7 ms by op class (the profile mode, `1795650717`; me
 - Device-selected expert reads (a `SELECT_ROWS`-style indexed read of a product's `B` in a trace).
 - Relative bias, sink and gate in the fused decode attention (`tt_kernels::attention`).
 - A native top-k kernel (with roadmap W4).
-- Two cards, the vision tower, the DSpark draft.
+- Two cards, the vision tower. (The DSpark draft is [inkling-dspark.md](inkling-dspark.md).)

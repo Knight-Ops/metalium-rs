@@ -196,6 +196,12 @@ The plan is [batched-decode.md](batched-decode.md) (promoted 2026-11-19): its de
 - [ ] **Gate, mixed lengths** (`step277_batched_decode`, from P2). The shared-position gate passes (2026-11-19, card 0).
 - [ ] **P2-P5 after P1's verdict:** per-sequence positions, a paged pool (if measured worth it), slots, the parity table.
 - [ ] **Later:** bit-exact speculative decode (H12). A draft proposes `k`, the target verifies in one `m = k` step, and greedy acceptance gives plain decode's tokens. Ceiling 2-3x tokens/s.
+  - [x] **Inkling 2 Mini's DSpark draft on the host** ([inkling-dspark.md](inkling-dspark.md), 2026-12-14): `mtp.safetensors`
+        pinned, `tt_models::inkling_dspark` (three dense layers over the target's visit-5/23/41/final features, a
+        recurrent walk), the generic loop `tt_models::speculative`, eager rollback. Speculative greedy reproduces the
+        reference's tokens; acceptance measured on burn-flex (no cards).
+  - [ ] **Inkling on the card** (Phase B of [inkling-dspark.md](inkling-dspark.md)): an 8-row verify trace that keeps every
+        row's argmax and features, a convolution-state rollback, the draft traced, and an 8-row pass near a step's cost.
 
 ### W4. Sampling on the grid
 The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -> 34.1 ms a step (achievements).
