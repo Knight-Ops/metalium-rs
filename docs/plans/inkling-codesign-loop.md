@@ -56,6 +56,7 @@ Update this block at every step. It is the first thing a resumed session reads.
   card, -1.204 (-1.96%) two, bit for bit**. **Slice 6 spec drafted, waiting for the owner's approval:**
   [slice-6-narrow-columns.md](inkling-codesign-loop/slice-6-narrow-columns.md) (a narrow weight laid by column on its
   own `cols` channels, its bytes once; `tt-kernels` only; predicted -1.0 to -1.2 ms one card, -1.1 to -1.2 two).
+  **Approved 2026-12-14**; the remote `inkling-loop` (PR #68, DSpark) merged in first (`3867187`).
 - **Before N4b's bound:** cycle 2, Phase A, step 10: slice 5 (`slot-gap`, [slice-5-slot-gap.md](inkling-codesign-loop/slice-5-slot-gap.md),
   approved 2026-12-14) **kept, 2026-12-14**: residency's repair pass moves a class off the bytes of any class whose
   lifetimes come within 2 ops of its own, where the region has room (`tt-kernels` only, landed `964b759`, no knob).
@@ -143,7 +144,7 @@ Update this block at every step. It is the first thing a resumed session reads.
   Fixed 2026-12-10: the tool's own ledger appends marked every later run `+dirty` (the calibration's seven rows
   corrected by hand, no code had changed); `whatif` added (decode-small-ops S5's barrier what-if, no cards).
 - **Per-op calibration (row 0, done):** a kept barrier costs **~1.5 us** (`1796931234`-`1796932776`).
-- **Open approval:** slice 6 (`narrow-columns`), [slice-6-narrow-columns.md](inkling-codesign-loop/slice-6-narrow-columns.md), `tt-kernels` only.
+- **Open approval:** none (slice 6 approved 2026-12-14; under way on `opt/slice-narrow-columns`).
 - **Kept changes since the last full gate set:** 0. **Slice 5's full set (2026-12-14, on `964b759`):** passes: `step278_inkling` 12/12 (`1797277099`), `silicon_tp_inkling` 2/2 (`1797280635`), serve on two cards 1/1 (`1797281777`), `step12_mnist` 8/8 (`1797282910`), Qwen4's four layers (`1797282926`), conformance (no unexpected failures or passes). **Slice 4's full set (2026-12-13, on `6150933`):** passes. **Slice 2's full set (2026-12-11, on `6b3650f`):** passes. **B2's full set (2026-12-11, on `d1fe60c`):** passes. **Slice 1's full set (2026-12-11, on `5c404aa`):** passes. **C2u's full set (2026-12-10, on `03f4a22`):** passes but for
   `step278_inkling` (`1796936370`), whose failure was its test's, not C2u's: the toy model's weights were unseeded, a
   new model each run, and a draw whose top-1 margin (0.0002) fell under the card's rounding difference from Flex
@@ -230,7 +231,7 @@ One row per slice. Each slice links its spec, its approval and its structural-ga
 
 | Slice | Spec | Approved | Branch | Structural gates (target / measured) | Secondary-cliff audit | E2E one / two | State |
 |---|---|---|---|---|---|---|---|
-| 6 `narrow-columns` | [slice-6-narrow-columns.md](inkling-codesign-loop/slice-6-narrow-columns.md) | waiting | `opt/slice-narrow-columns` (after approval) | `z D` entries 288 -> <= 40 an op, span 32.7 -> <= 20 us; stored weight bytes unchanged; bit for bit; program cache unchanged / - | - | - | drafted |
+| 6 `narrow-columns` | [slice-6-narrow-columns.md](inkling-codesign-loop/slice-6-narrow-columns.md) | **2026-12-14** | `opt/slice-narrow-columns` | `z D` entries 288 -> <= 40 an op, span 32.7 -> <= 20 us; stored weight bytes unchanged; bit for bit; program cache unchanged / - | - | - | drafted |
 | 5 `slot-gap` | [slice-5-slot-gap.md](inkling-codesign-loop/slice-5-slot-gap.md) | **2026-12-14** | `opt/slice-slot-gap` | reuse-held barriers 477 -> <= 100; kept 2,816 -> <= 2,450; region at most the budget, resident bytes equal; bit for bit; program cache under 230 KB / **90**, **2,429** (met, `1797268310`); 95,680 of 98,304 B, none left out (met); bit for bit (met); unchanged, 217,504 B (met, `1797268577`) | no firmware change; the `Rows` stage 1.285 s against 1.258 | predicted -1.1 to -1.2 / -1.2 to -1.3 ms; measured **-1.19 / -1.29 ms** (-2.07% / -2.06%) | **kept 2026-12-14** (`964b759`) |
 | 4 `mix-softmax` | [slice-4-mix-softmax.md](inkling-codesign-loop/slice-4-mix-softmax.md) | **2026-12-12** | `opt/slice-mix-softmax` | scores op batches 7 -> 6; its span 47.5 -> <= 35 us; lone scale before a short softmax 0; bit for bit; program cache under 230 KB / **6** (met); **46.0 -> 38.7 us** (missed); **0** (met); bit for bit (met); 237,820 B with the row limit for every group count, **217,504** with it for one group only (met, `dfac10e`) | fullest unit 217,504 of 245,760 B (`1797188255`); no firmware change | predicted -0.9 to -1.4 / -0.9 to -1.4 ms; measured **-0.76 / -0.79 ms** (-1.32% / -1.25%) | **kept 2026-12-13** (`6150933`) |
 | 3 `gate-cat` | [slice-3-gate-cat.md](inkling-codesign-loop/slice-3-gate-cat.md) | **2026-12-12** | `opt/slice-gate-cat` (`7783a99`, unmerged) | lone `float_cat` repacks 92 -> 0; ops a step 2,808 -> <= 2,720; bit for bit / 92 -> 6 stamped (not met: gates sharing `unit(h)` start their block at a norm); **2,720** (met); bit for bit (met) | not run (killed) | predicted -1.6 to -2.0 / -1.6 to -2.0 ms; measured **-0.18 / -0.19 ms** | **killed 2026-12-12** |
@@ -268,6 +269,7 @@ At most 3-5 cards after each landed slice. Stop Phase B after 2 consecutive kill
 | 2026-12-11 | Card B6 (a message gate's gain half first) | Killed (+1.15% / +1.15%); code unmerged on `opt/card-b6` |
 | 2026-12-12 | Slice 3 (`gate-cat`), `burn-tt` and `tt-kernels` | Approved ("go ahead with slice 3") |
 | 2026-12-12 | Slice 4 (`mix-softmax`), `tt-kernels` and `burn-tt` | Approved ("go ahead with slice 4") |
+| 2026-12-14 | Slice 6 (`narrow-columns`), `tt-kernels` | Approved ("looks good"), after merging the remote `inkling-loop` (PR #68, DSpark speculative decoding) into the loop's branch first (`3867187`) |
 | 2026-12-14 | Slice 5 (`slot-gap`), `tt-kernels` | Approved ("go ahead with slice 5"); kept by the spec's line (-2.07% / -2.06%), landed under it, `TT_SLOT_GAP` deleted |
 | 2026-12-12 | Slice 3 (`gate-cat`) | Killed by the spec's line (-0.31% / -0.30%); code unmerged on `opt/slice-gate-cat`. `probe/n456` kept (never merged) for N4/N5's bounds, its worktree removed. The step285 fix found on the way kept (`33ffc0d`) |
 | 2026-12-10 | Slice 1's early stop | A focused debugging pass, more units than 8 and the firmware read worth testing |

@@ -1,7 +1,7 @@
 # Slice 6: narrow weights laid by column on their own channels (L0-L3 Contract Spec)
 
-Status: **drafted 2026-12-14, waiting for the owner's approval.** Plan:
-[inkling-codesign-loop.md](../inkling-codesign-loop.md) sections 2 (row N4b) and 3. Branch (after approval):
+Status: **approved 2026-12-14** ("looks good", after merging PR #68 into `inkling-loop`, `3867187`). Plan:
+[inkling-codesign-loop.md](../inkling-codesign-loop.md) sections 2 (row N4b) and 3. Branch:
 `opt/slice-narrow-columns`.
 
 ### L0-L3 Contract Spec: `narrow-columns`
