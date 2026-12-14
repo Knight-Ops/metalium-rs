@@ -529,12 +529,16 @@ def cmd_gates(L, a):
     sets = L.cfg.get("gatesets", {})
     if a.set not in sets:
         die(f"no gate set `{a.set}` (have {', '.join(sets)})")
+    only = {n for o in (a.only or []) for n in o.split(",") if n}
+    unknown = only - {g["name"] for g in sets[a.set]}
+    if unknown:
+        die(f"no gate {', '.join(sorted(unknown))} in set `{a.set}`")
     L.lock()
     L.reset("before the gates")
     out = L.out_dir(f"gates-{a.set}")
     failed = []
     for g in sets[a.set]:
-        if a.only and g["name"] not in a.only:
+        if only and g["name"] not in only:
             continue
         if g.get("kind") == "conformance":
             cmd = ["cargo", "xtask", "conformance", "--release"]
