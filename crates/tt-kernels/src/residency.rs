@@ -20,7 +20,9 @@
 //!   at both ends, and one the head makes for the first layer where the last layer made the next's.
 //! - **Addresses** are assigned once, first fit, over lifetimes counted in ops and inclusive of the
 //!   last reader, so an op never writes the slot of a tensor it reads. What does not fit leaves the
-//!   plan largest `bytes x lifetime` first.
+//!   plan largest `bytes x lifetime` first. Then, where the region has room, a class sharing bytes
+//!   with one whose lifetimes come within `NEAR_OPS` ops of its own moves off them (`repair`):
+//!   an op writing a slot read the op before waits for that read on every unit.
 //! - **The check** ([`Plan::check`]) is independent of the assignment: no two resident tensors live
 //!   at once in overlapping bytes, and the ops one period apart see the same addresses.
 
@@ -1223,17 +1225,15 @@ impl Plan {
                 let kept: Vec<usize> = (0..classes.len()).filter(|&c| !left_out[c]).collect();
                 let (mut offsets, mut region) = first_fit(&lives, &bytes, &kept, g.ops.len());
                 if region <= budget || kept.is_empty() {
-                    if let Some(near) = near_ops() {
-                        region = repair(
-                            &lives,
-                            &bytes,
-                            &kept,
-                            g.ops.len(),
-                            near,
-                            &mut offsets,
-                            budget,
-                        );
-                    }
+                    region = repair(
+                        &lives,
+                        &bytes,
+                        &kept,
+                        g.ops.len(),
+                        NEAR_OPS,
+                        &mut offsets,
+                        budget,
+                    );
                     if stats {
                         eprintln!(
                             "RESIDENCY make_inner {leave:?} pinned {}: {} classes, {} kept, {fits} fits, {:.3} s",
@@ -2233,14 +2233,6 @@ fn first_fit(
 /// it (a write-after-read barrier the GDDR round trip used to hide). 2 measured -0.1 ms ahead of 1.
 const NEAR_OPS: usize = 2;
 
-/// SLICE 5 A/B (`TT_SLOT_GAP=0` off; deleted at landing or kill, ADR 0002): [`repair`]'s `near`.
-fn near_ops() -> Option<usize> {
-    match std::env::var("TT_SLOT_GAP").as_deref() {
-        Ok("0") => None,
-        _ => Some(NEAR_OPS),
-    }
-}
-
 /// Whether lifetimes `a` and `b` come within `near` ops of each other (`0`: they overlap).
 fn near(a: &[(usize, usize)], b: &[(usize, usize)], near: usize) -> bool {
     a.iter()
@@ -2484,9 +2476,7 @@ impl Plan {
         loop {
             let (mut offsets, mut region) = assign_reference(g, &classes);
             if region <= budget || classes.is_empty() {
-                if let Some(near) = near_ops() {
-                    region = repair_reference(g, &classes, near, &mut offsets, budget);
-                }
+                region = repair_reference(g, &classes, NEAR_OPS, &mut offsets, budget);
                 let mut place: Vec<Place> = reason
                     .iter()
                     .map(|r| Place::Gddr(r.unwrap_or(Reason::Room)))
@@ -2749,10 +2739,8 @@ impl Plan {
                 (Vec::new(), u64::MAX)
             };
             if region <= budget || classes.is_empty() {
-                if let Some(near) = near_ops() {
-                    region = repair_reference(g, &classes, near, &mut offsets, budget);
-                    assert!(region <= budget, "a repair to {region} past {budget}");
-                }
+                region = repair_reference(g, &classes, NEAR_OPS, &mut offsets, budget);
+                assert!(region <= budget, "a repair to {region} past {budget}");
                 let mut place: Vec<Place> = reason
                     .iter()
                     .map(|r| Place::Gddr(r.unwrap_or(Reason::Room)))
