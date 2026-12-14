@@ -1487,6 +1487,7 @@ impl<B: Backend> Attention<B> {
 
 /// One visit's state: its keys and values (as its [`KvSlot`] keeps them) and four convolution
 /// states (key, value, after the attention, after the MoE), `[1, kernel - 1, channels]`.
+#[derive(Clone)]
 pub struct Convs<B: Backend> {
     pub k: Tensor<B, 3>,
     pub v: Tensor<B, 3>,
@@ -1626,6 +1627,23 @@ impl<B: Backend> Inkling<B> {
         carry: Option<&Tensor<B, 1, Int>>,
         at: &RelativeIndex<B>,
     ) -> Tensor<B, 3> {
+        self.decode_tapped(x, kv, convs, carry, at, &[], &mut Vec::new())
+    }
+
+    /// [`Self::decode`], pushing onto `taps_out` the residual stream entering each visit whose index
+    /// (in [`InklingConfig::visits`] order) is in `taps`, `[1, t, hidden]`, in visit order: the
+    /// target features a draft reads (SGLang's `state.partial` at `layers_to_capture`).
+    #[allow(clippy::too_many_arguments)]
+    fn decode_tapped(
+        &self,
+        x: Tensor<B, 3>,
+        kv: &mut [Box<dyn KvSlot<B> + '_>],
+        convs: &mut [Convs<B>],
+        carry: Option<&Tensor<B, 1, Int>>,
+        at: &RelativeIndex<B>,
+        taps: &[usize],
+        taps_out: &mut Vec<Tensor<B, 3>>,
+    ) -> Tensor<B, 3> {
         let cfg = &self.config;
         let ones = &self.ones();
         let eps = cfg.eps;
@@ -1635,7 +1653,7 @@ impl<B: Backend> Inkling<B> {
         let mut pre: Option<(Tensor<B, 3>, Vec<Tensor<B, 3>>)> = None;
         let mut messages_from: Option<Vec<Tensor<B, 3>>> = None;
         let pre_blocks = cfg.loop_start / cfg.block;
-        for visit in cfg.visits() {
+        for (index, visit) in cfg.visits().into_iter().enumerate() {
             let Visit { layer, pass, slot } = visit;
             if layer == cfg.loop_start && cfg.is_loop(layer) {
                 if pass == 0 {
@@ -1675,6 +1693,9 @@ impl<B: Backend> Inkling<B> {
                 }
                 _ => None,
             };
+            if taps.contains(&index) {
+                taps_out.push(h.clone());
+            }
             let nh = norm(&h);
             let out = self.visit(
                 layer,
@@ -1700,6 +1721,12 @@ impl<B: Backend> Inkling<B> {
 
     /// The logits `[1, unpadded_vocab]` of a normed row `[1, hidden]`, soft-capped.
     fn head(&self, last: Tensor<B, 2>) -> Tensor<B, 2> {
+        softcap(self.unembed_rows(last), self.config.logit_softcap)
+    }
+
+    /// The output projection of rows `[n, hidden]`, `[n, unpadded_vocab]` F32, not soft-capped: the
+    /// head a draft shares (`tt_models::inkling_dspark`).
+    pub fn unembed_rows(&self, last: Tensor<B, 2>) -> Tensor<B, 2> {
         let cfg = &self.config;
         let product = |last: Tensor<B, 2>, weight: Tensor<B, 2>| {
             if weight.dtype() == DType::BF16 {
@@ -1722,12 +1749,11 @@ impl<B: Backend> Inkling<B> {
                 1,
             )
         };
-        let logits = if logits.dims()[1] > cfg.unpadded_vocab {
+        if logits.dims()[1] > cfg.unpadded_vocab {
             logits.narrow(1, 0, cfg.unpadded_vocab)
         } else {
             logits
-        };
-        softcap(logits, cfg.logit_softcap)
+        }
     }
 
     /// The normed embedding rows of `tokens` (`[1, t]`), F32.
@@ -2516,6 +2542,7 @@ fn dense_layer<B: burn_tt::storage::StorageBackend>(
 // Eager decoding: a state that grows.
 
 /// A visit's keys and values, grown by concatenation.
+#[derive(Clone)]
 struct Grown<B: Backend> {
     k: Option<Tensor<B, 4>>,
     v: Option<Tensor<B, 4>>,
@@ -2536,6 +2563,9 @@ impl<B: Backend> KvSlot<B> for Grown<B> {
 }
 
 /// The state of one sequence for eager decoding: each slot's keys, values and convolution states.
+/// A clone is a snapshot to return to (speculative decoding's rollback): the tensors are shared,
+/// never written in place.
+#[derive(Clone)]
 pub struct State<B: Backend> {
     kv: Vec<Grown<B>>,
     convs: Vec<Convs<B>>,
@@ -2581,6 +2611,43 @@ impl<B: Backend> Inkling<B> {
         out
     }
 
+    /// [`Self::hidden`] with the target features a draft reads: `[1, t, taps, hidden]`, one row a
+    /// tap, each the residual stream entering that visit (an index of [`InklingConfig::visits`]),
+    /// or, for the index one past the last visit, the final normed state the head reads.
+    pub fn hidden_with_taps(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        state: &mut State<B>,
+        taps: &[usize],
+    ) -> (Tensor<B, 3>, Tensor<B, 4>) {
+        let [_, t] = tokens.dims();
+        let visits = self.config.visits().len();
+        assert!(
+            taps.windows(2).all(|w| w[0] < w[1]) && taps.iter().all(|&i| i <= visits),
+            "taps must be increasing visit indices up to {visits}, got {taps:?}"
+        );
+        let device = tokens.device();
+        let start = state.len;
+        let len = start + t;
+        let positions = Tensor::<B, 1, Int>::arange(start as i64..len as i64, &device);
+        let at = RelativeIndex::new(&self.config, positions, len, len <= self.config.log_floor);
+        let x = self.embed(tokens);
+        let mut kv: Vec<Box<dyn KvSlot<B> + '_>> = state
+            .kv
+            .iter_mut()
+            .map(|g| Box::new(GrownRef(g)) as Box<dyn KvSlot<B> + '_>)
+            .collect();
+        let mut rows = Vec::new();
+        let out = self.decode_tapped(x, &mut kv, &mut state.convs, None, &at, taps, &mut rows);
+        state.len = len;
+        if taps.last() == Some(&visits) {
+            rows.push(out.clone());
+        }
+        let h = self.config.hidden;
+        let rows = rows.into_iter().map(|r| r.reshape([1, t, 1, h])).collect();
+        (out, Tensor::cat(rows, 2))
+    }
+
     /// The logits `[t, unpadded_vocab]` at every one of `tokens` (`[1, t]`), appended to `state`: a
     /// teacher-forced reference in one pass.
     pub fn logits_all(&self, tokens: Tensor<B, 2, Int>, state: &mut State<B>) -> Tensor<B, 2> {
@@ -2588,6 +2655,13 @@ impl<B: Backend> Inkling<B> {
         let h = self.config.hidden;
         let x = self.hidden(tokens, state);
         self.head(x.reshape([t, h]))
+    }
+
+    /// The soft-capped logits `[t, unpadded_vocab]` of final hidden rows `[1, t, hidden]`
+    /// ([`Self::hidden`]'s).
+    pub fn logits_of(&self, hidden: Tensor<B, 3>) -> Tensor<B, 2> {
+        let [_, t, h] = hidden.dims();
+        self.head(hidden.reshape([t, h]))
     }
 
     /// The logits `[1, unpadded_vocab]` after the last of `tokens` (`[1, t]`), appended to `state`.
