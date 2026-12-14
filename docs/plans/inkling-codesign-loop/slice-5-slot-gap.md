@@ -1,7 +1,7 @@
 # Slice 5: residency classes one op apart in separate bytes (L0-L3 Contract Spec)
 
-Status: **drafted 2026-12-13, waiting for the owner's approval.** Plan: [inkling-codesign-loop.md](../inkling-codesign-loop.md)
-sections 2 (row N3) and 3. Branch (once approved): `opt/slice-slot-gap`.
+Status: **kept 2026-12-14** (approved 2026-12-14, "go ahead with slice 5"; landed `964b759`). Plan:
+[inkling-codesign-loop.md](../inkling-codesign-loop.md) sections 2 (row N3) and 3. Branch: `opt/slice-slot-gap`.
 
 ### L0-L3 Contract Spec: `slot-gap`
 
@@ -127,3 +127,45 @@ gap and repair hooks) are never merged and are not on the slice's branch.
   replayed.
 - **Other traced models:** the pass changes their addresses too. The second workloads and the full gate set are the
   check; the gain there is not predicted.
+
+### Result (2026-12-14): kept
+
+`f97b3d8` (the pass, with the temporary `TT_SLOT_GAP=0` A/B), landed `964b759` (the knob deleted). `tt-kernels`
+only: `residency::repair` after the fit in `make_inner`, `repair_reference` (every pair) in both reference planners,
+`NEAR_OPS = 2`. Unit tests: `classes_one_op_apart_get_their_own_bytes_where_there_is_room`,
+`the_repair_stays_within_the_budget_and_keeps_the_rules` (60 random graphs, five budgets, three row deliveries),
+`a_repair_past_the_budget_is_refused` (the negative control: a repair given no budget is refused by `Plan::check`'s
+region bound, `DoesNotFit`); `the_planner_is_its_reference_plan_for_plan` holds with the pass in both. Two older tests
+restated to the plain fit's budget: with room the repair gives a layer's five classes of the toy residual graph five
+slots, where the fit packs three (`the_residual_stream_alternates_two_slots_the_same_in_every_layer` checks both;
+`what_does_not_fit_leaves_costliest_first` leaves out against three slots).
+
+Structural gates (one card, card 0):
+
+| Gate | Measured | Run | Met |
+|---|---|---|---|
+| 1. Decode trace 1: kept barriers <= 2,450; reuse-held <= 100 | **2,429** (1,048 sparse, 1,381 full), against 2,816; reuse-held **90** (2,429 less the read-after-write-only 2,339 of `probe/n3-space`) | `1797268310` | yes |
+| 2. Region at most the budget, resident bytes equal | the decode trace's digest `6594c24662851d99` is the probe's W = 2 trace's (`1797201801`), whose applied plan printed region 95,680 -> 95,680 B of 98,304; the pass moves classes, never leaves one out (by construction; unit-tested) | `1797268310` | yes |
+| 3. Bit for bit | tokens `a9821fbb` one card, `aff9739b` two, all 8 ABBA runs; `silicon_tp_inkling` 2/2 | `1797275605` | yes |
+| 4. Planning time | the `Rows` stage 1.285 s against 1.258 (two plans; `make_inner` 0.03 s a decode candidate, 0.12 s a prefill one) | `1797268310` | reported |
+| 5. Program cache under 230 KB | unchanged: decode 180,132 B (289 programs), the fullest unit 217,504 B (the plain prefill chunk) | `1797268577` | yes |
+
+Timing, performance contract, B A A B on `f97b3d8` (`TT_SLOT_GAP=1` against `=0`):
+
+| Configuration | Runs (B / A) | Slice / base | Change |
+|---|---|--:|--:|
+| one card, BFP4 experts, card 0 | `1797268809`, `1797269381` / `1797268999`, `1797269191` | 56.140 / 56.166 against 57.342 / 57.335 ms | **-1.185 ms (-2.07%)** |
+| two cards, BFP8 experts, `tp:0,1` | `1797269615`, `1797270475` / `1797269902`, `1797270188` | 61.424 / 61.521 against 62.765 / 62.763 ms | **-1.291 ms (-2.06%)** |
+| 56-token prefill, one card (`TT_GEN_PREFILLS=10`) | the one-card runs | 1,983.8 / 1,983.9 against 1,984.4 / 1,984.2 ms | -0.4 ms (-0.02%) |
+| Qwen3.5-4B decode, 32 / 256-token prompt (card 0) | `1797270972`, `1797271602` / `1797271197`, `1797271411` | 29.152 / 29.640 against 29.234 / 29.673 ms | -0.28% / -0.11%; `Step(64)` 875 ops against 922 |
+| Qwen3.5-4B prefill, 32 / 256 tokens | the same | 358.6 / 2,869.3 against 363.3 / 2,905.0 ms | -1.3% / -1.2% |
+
+Spreads apart on both configurations. Within the prediction (-1.1 to -1.2 / -1.2 to -1.3 ms). Qwen4's four layers on
+two cards pass (`1797276732`); step278_inkling 12/12 (`1797271845`). The prefill chunk's planned capture is still
+refused for one chunk ("op 3772's transfer side grows past a batch's room"), as before the slice (pre-existing,
+[inkling-loop.md](../inkling-loop.md)'s backlog). The remaining 90 reuse-held barriers are classes the region has no
+room to separate.
+
+The full gate set on the landing commit `964b759` passes: `step278_inkling` 12/12 (`1797277099`),
+`silicon_tp_inkling` 2/2 (`1797280635`), serve on two cards 1/1 (`1797281777`), `step12_mnist` 8/8 (`1797282910`),
+Qwen4's four layers (`1797282926`), conformance (no unexpected failures or passes).

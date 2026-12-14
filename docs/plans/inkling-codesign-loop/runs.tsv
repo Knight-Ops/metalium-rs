@@ -262,3 +262,24 @@ date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
 2026-12-13 23:10	1797203121	69dee988af8b	two	abba	n3-repair2-abba	A	N3 bound: residency repair pass W=2 (probe/n3-space, ca400a5+), bit for bit	TT_PROBE_L1_REPAIR=off	62.777	62.692	62.835	93	PASS	target/perfloop/n3-repair2-abba/two-A-abba.log
 2026-12-13 23:15	1797203411	69dee988af8b	two	abba	n3-repair2-abba	A	N3 bound: residency repair pass W=2 (probe/n3-space, ca400a5+), bit for bit	TT_PROBE_L1_REPAIR=off	62.801	62.666	62.880	93	PASS	target/perfloop/n3-repair2-abba/two-A-abba-2.log
 2026-12-13 23:19	1797203700	69dee988af8b	two	abba	n3-repair2-abba	B	N3 bound: residency repair pass W=2 (probe/n3-space, ca400a5+), bit for bit	TT_PROBE_L1_REPAIR=2	61.487	61.390	61.604	93	PASS	target/perfloop/n3-repair2-abba/two-B-abba-2.log
+2026-12-14 17:15	1797268310	f97b3d8cd8aa	one	bench	slot-gap-count		slice 5 gate 1, 2, 4: barriers, region, planning time (opt/slice-slot-gap f97b3d8)	TT_PROBE_BARRIERS=/mnt/nvme/metalium-rs/.claude/worktrees/slice-slot-gap/target/perfloop/slot-gap-count TT_PROBE_RESIDENCY_STATS=1	56.199	56.155	56.232	93	PASS	target/perfloop/slot-gap-count/one-bench.log
+2026-12-14 17:19	1797268577	f97b3d8cd8aa	one	bench	slot-gap-space		slice 5 gates 2, 5: region and program cache (f97b3d8)	TT_SPACE_REPORT=1	56.193	56.153	56.234	93	PASS	target/perfloop/slot-gap-space/one-bench.log
+2026-12-14 17:23	1797268809	f97b3d8cd8aa	one	abba	slot-gap-one	B	slice 5 (f97b3d8): one card, with the 56-token prefill	TT_SLOT_GAP=1 TT_GEN_PREFILLS=10	56.140	56.106	56.173	93	PASS	target/perfloop/slot-gap-one/one-B-abba.log
+2026-12-14 17:26	1797268999	f97b3d8cd8aa	one	abba	slot-gap-one	A	slice 5 (f97b3d8): one card, with the 56-token prefill	TT_SLOT_GAP=0 TT_GEN_PREFILLS=10	57.342	57.302	57.388	93	PASS	target/perfloop/slot-gap-one/one-A-abba.log
+2026-12-14 17:29	1797269191	f97b3d8cd8aa	one	abba	slot-gap-one	A	slice 5 (f97b3d8): one card, with the 56-token prefill	TT_SLOT_GAP=0 TT_GEN_PREFILLS=10	57.335	57.297	57.385	93	PASS	target/perfloop/slot-gap-one/one-A-abba-2.log
+2026-12-14 17:32	1797269381	f97b3d8cd8aa	one	abba	slot-gap-one	B	slice 5 (f97b3d8): one card, with the 56-token prefill	TT_SLOT_GAP=1 TT_GEN_PREFILLS=10	56.166	56.124	56.218	93	PASS	target/perfloop/slot-gap-one/one-B-abba-2.log
+2026-12-14 17:38	1797269615	f97b3d8cd8aa	two	abba	slot-gap-two	B	slice 5 (f97b3d8): two cards	TT_SLOT_GAP=1	61.424	61.379	61.573	93	PASS	target/perfloop/slot-gap-two/two-B-abba.log
+2026-12-14 17:43	1797269902	f97b3d8cd8aa	two	abba	slot-gap-two	A	slice 5 (f97b3d8): two cards	TT_SLOT_GAP=0	62.765	62.640	62.814	93	PASS	target/perfloop/slot-gap-two/two-A-abba.log
+2026-12-14 17:47	1797270188	f97b3d8cd8aa	two	abba	slot-gap-two	A	slice 5 (f97b3d8): two cards	TT_SLOT_GAP=0	62.763	62.640	62.815	93	PASS	target/perfloop/slot-gap-two/two-A-abba-2.log
+2026-12-14 17:52	1797270475	f97b3d8cd8aa	two	abba	slot-gap-two	B	slice 5 (f97b3d8): two cards	TT_SLOT_GAP=1	61.521	61.451	61.558	93	PASS	target/perfloop/slot-gap-two/two-B-abba-2.log
+2026-12-14 19:09	1797271845	38ccd0a17cb0		gate	step278_inkling		gate set full						PASS	target/perfloop/gates-full/step278_inkling.log
+2026-12-14 19:10		38ccd0a17cb0		gate	silicon_tp_inkling		gate set full						FAIL	target/perfloop/gates-full/silicon_tp_inkling.log
+2026-12-14 19:10		38ccd0a17cb0		gate	qwen4_four_layers		gate set full						FAIL	target/perfloop/gates-full/qwen4_four_layers.log
+2026-12-14 19:32	1797275605	38ccd0a17cb0		gate	silicon_tp_inkling		gate set full						PASS	target/perfloop/gates-full/silicon_tp_inkling.log
+2026-12-14 19:35	1797276732	38ccd0a17cb0		gate	qwen4_four_layers		gate set full						PASS	target/perfloop/gates-full/qwen4_four_layers.log
+2026-12-14 20:37	1797277099	964b7596caed		gate	step278_inkling		gate set full						PASS	target/perfloop/gates-full/step278_inkling.log
+2026-12-14 20:56	1797280635	964b7596caed		gate	silicon_tp_inkling		gate set full						PASS	target/perfloop/gates-full/silicon_tp_inkling.log
+2026-12-14 21:15	1797281777	964b7596caed		gate	silicon_serve_two_cards		gate set full						PASS	target/perfloop/gates-full/silicon_serve_two_cards.log
+2026-12-14 21:15	1797282910	964b7596caed		gate	step12_mnist		gate set full						PASS	target/perfloop/gates-full/step12_mnist.log
+2026-12-14 21:18	1797282926	964b7596caed		gate	qwen4_four_layers		gate set full						PASS	target/perfloop/gates-full/qwen4_four_layers.log
+2026-12-14 21:27		964b7596caed		gate	conformance		gate set full						PASS	target/perfloop/gates-full/conformance.log

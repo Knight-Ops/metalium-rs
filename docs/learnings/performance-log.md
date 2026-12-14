@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: slice 5, residency classes near in ops in separate bytes, kept](#inkling-2-mini-slice-5-residency-classes-near-in-ops-in-separate-bytes-kept-2026-12-14-cards-0-and-1) | 2026-12-14 | residency's repair pass after the fit: a class off the bytes of any class within 2 ops of its lifetimes, where the region has room; reuse-held barriers 477 -> 90: one card -2.07% (56.2 ms), two -2.06% (61.5), prefill -0.02%, Qwen3.5-4B decode -0.28% / -0.11% |
 | [Inkling 2 Mini: slice 4, the mixes' scaled short softmax over live rows, kept](#inkling-2-mini-slice-4-the-mixes-scaled-short-softmax-over-live-rows-kept-2026-12-13-cards-0-and-1) | 2026-12-13 | attention residual scores' softmax over one 4-row group's live rows, its scale in L1 and joined by `SCALED_SOFTMAX`: one card -1.32% (57.3 ms), two -1.25% (62.7), prefill -0.12% |
 | [Inkling 2 Mini: slice 2, norm rows moved, not repacked, kept](#inkling-2-mini-slice-2-norm-rows-moved-not-repacked-kept-2026-12-11-cards-0-and-1) | 2026-12-11 | the gates' norm of their input made once a visit; a row of a multi-row result moved as a row with its packed twin, not repacked: one card -0.98% (58.1 ms), two -1.06% (63.5), prefill -0.77% |
 | [Inkling 2 Mini: card B4, a one-query step's position bias from gathered profile rows, kept](#inkling-2-mini-card-b4-a-one-query-steps-position-bias-from-gathered-profile-rows-kept-2026-12-11-cards-0-and-1) | 2026-12-11 | each attention layer's decode bias a gather of its keys' profile rows and one product, not a table, two transposes and a select: one card -2.09% (58.6 ms), two -1.73% (64.1), prefill +0.06% |
@@ -541,6 +542,36 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: slice 5, residency classes near in ops in separate bytes, kept (2026-12-14, cards 0 and 1)
+
+Loop 2's slice 5 (`slot-gap`, [spec and result](../plans/inkling-codesign-loop/slice-5-slot-gap.md), row N3 of
+[inkling-codesign-loop.md](../plans/inkling-codesign-loop.md)). Planned residency's first fit lets two classes share
+bytes when one's lifetime ends just before the other's starts. The op writing the second then waits on a barrier
+for the first one's last readers on other units: a write-after-read hazard that the GDDR round trip used to hide. In the
+decode trace, 463 of the 477 barriers held only by a reused slot were such L1 pairs (1,322 pairs one op apart in the
+applied plan). A gap required in the fit itself needs about 137 KB against the 96 KB budget and falls back to the plain
+fit. **A repair pass after the fit** does fit: each class (earliest first) sharing bytes with a class whose lifetimes
+come within 2 ops of its own moves to the lowest place clear of every class near it, only where that place ends within
+the budget (`tt-kernels::residency::repair`, by `first_fit`'s op buckets; the reference planners run an every-pair
+version and stay equal plan for plan). Nothing leaves L1; only addresses change.
+
+Performance contract, B A A B on `f97b3d8` (the A/B knob, deleted at landing `964b759`); tokens identical in every
+run (`a9821fbb` one card, `aff9739b` two):
+
+| Configuration | Runs (B / A) | Slice / base | Change |
+|---|---|--:|--:|
+| one card, BFP4 experts, card 0 | `1797268809`, `1797269381` / `1797268999`, `1797269191` | 56.140 / 56.166 against 57.342 / 57.335 ms | **-1.185 ms (-2.07%)** |
+| two cards, BFP8 experts, `tp:0,1` | `1797269615`, `1797270475` / `1797269902`, `1797270188` | 61.424 / 61.521 against 62.765 / 62.763 ms | **-1.291 ms (-2.06%)** |
+| 56-token prefill, one card | the one-card runs | 1,983.9 against 1,984.3 ms | -0.02% |
+| Qwen3.5-4B decode, 32 / 256-token prompt, card 0 | `1797270972`, `1797271602` / `1797271197`, `1797271411` | 29.152 / 29.640 against 29.234 / 29.673 ms | -0.28% / -0.11% |
+| Qwen3.5-4B prefill, 32 / 256 tokens | the same | 358.6 / 2,869.3 against 363.3 / 2,905.0 ms | -1.3% / -1.2% |
+
+Decode trace (`1797268310`): kept barriers 2,816 -> 2,429, reuse-held 477 -> 90 (the rest: classes the region has no
+room to separate); the region 95,680 of 98,304 B as before; programs unchanged (217,504 B the fullest unit,
+`1797268577`); the residency plan's stage 1.285 s against 1.258. Qwen3.5-4B's `Step(64)` trace 922 -> 875 ops (fewer
+barriers left to merge across). Gates: step278_inkling 12/12 (`1797271845`), `silicon_tp_inkling` 2/2 (`1797275605`),
+Qwen4's four layers (`1797276732`); the full gate set on `964b759`: passes: `step278_inkling` 12/12 (`1797277099`), `silicon_tp_inkling` 2/2 (`1797280635`), serve on two cards 1/1 (`1797281777`), `step12_mnist` 8/8 (`1797282910`), Qwen4's four layers (`1797282926`), conformance (no unexpected failures or passes).
 
 ## Inkling 2 Mini: slice 4, the mixes' scaled short softmax over live rows, kept (2026-12-13, cards 0 and 1)
 
