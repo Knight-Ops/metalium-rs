@@ -15,8 +15,10 @@
 //!   by one (`probe_column_shift`), each column is read from another's channel, and the products
 //!   differ.
 //! - **Only where it costs no GDDR.** A weight whose columns do not fill every channel's region
-//!   (5 columns over 8 channels) is stored interleaved (`Layout::for_weight`), so each weight here
-//!   has a multiple of 8 columns.
+//!   (9 columns over 8 channels) is stored interleaved (`Layout::for_weight`). A weight of fewer
+//!   columns than channels (Inkling's message gates' `D`, 2 columns; its router, 4) is laid by
+//!   column on a channel a column, its bytes once (`DramAlloc::alloc_laid`): the card reads its
+//!   reference's `n < 8` channels, bit for bit as interleaved.
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
@@ -151,14 +153,29 @@ fn eager<T: tt_device::Transport>(
 /// The schedules: `down`'s (`K` streamed) and `gate|up`'s (`K` whole).
 const SHAPES: [(usize, usize, bool); 2] = [(8192, 256, true), (2048, 256, false)];
 
+/// Narrow weights, fewer columns than channels: a message gate's `D` (`K` streamed) and a
+/// router's (`K` whole), each on a channel a column.
+const NARROW: [(usize, usize, bool); 2] = [(4608, 64, true), (2304, 128, false)];
+
 fn stores() -> [Stored; 2] {
     [Stored::Bf16, Stored::Bfp8]
 }
 
 #[test]
 fn a_one_row_product_over_a_weight_laid_by_column_gives_its_bits() {
+    one_row_products(&SHAPES);
+}
+
+#[test]
+fn a_one_row_product_over_a_narrow_weight_laid_by_column_gives_its_bits() {
+    one_row_products(&NARROW);
+}
+
+/// Each shape's one-row product over the weight laid by column equals it over the weight
+/// interleaved, eager and in every replay of a capture.
+fn one_row_products(shapes: &[(usize, usize, bool)]) {
     with_session(|s| {
-        for (k, n, streamed) in SHAPES {
+        for &(k, n, streamed) in shapes {
             for how in stores() {
                 let what = format!("[1, {k}] @ [{k}, {n}], K streamed {streamed}, {how:?}");
                 s.set_streamed_k(streamed);
@@ -243,7 +260,7 @@ fn a_weight_laid_by_column_holds_what_was_stored() {
 #[test]
 fn a_weight_named_with_its_channels_rotated_gives_other_bits() {
     with_session(|s| {
-        for (k, n, streamed) in SHAPES {
+        for (k, n, streamed) in SHAPES.into_iter().chain([NARROW[0]]) {
             let what = format!("[{k}, {n}], K streamed {streamed}");
             s.set_streamed_k(streamed);
             let how = Stored::Bf16;
@@ -269,15 +286,26 @@ fn a_weight_named_with_its_channels_rotated_gives_other_bits() {
     });
 }
 
-/// A weight of 5 columns over 8 channels would leave 3 channels' regions a column empty, so it
-/// is stored interleaved with the layout on; one of 8 columns is laid by column.
+/// A weight of 9 columns over 8 channels would leave 7 channels' regions a column empty, so it
+/// is stored interleaved with the layout on; one of 8 columns is laid by column, and one of 2 or
+/// 5 columns too, on a channel a column (`rows` slots on each, its bytes once).
 #[test]
 fn a_weight_whose_columns_do_not_fill_the_channels_stays_interleaved() {
     with_session(|s| {
         s.set_column_weights(true).unwrap();
-        for (n, want) in [(160, Layout::Interleaved), (256, Layout::ByColumn)] {
+        for (n, want, channels) in [
+            (288, Layout::Interleaved, 8),
+            (256, Layout::ByColumn, 8),
+            (64, Layout::ByColumn, 2),
+            (160, Layout::ByColumn, 5),
+        ] {
             let w = s.upload_bf16_weight(&vec![0x3f80; 96 * n], 96, n).unwrap();
             assert_eq!(w.placement.layout(), want, "[96, {n}]");
+            assert_eq!(
+                w.tensor_ref().n as usize,
+                channels,
+                "[96, {n}]: its channels"
+            );
             s.free(w).unwrap();
         }
         s.set_column_weights(false).unwrap();

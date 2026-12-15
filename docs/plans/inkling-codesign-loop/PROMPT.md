@@ -19,11 +19,11 @@ You are running a two-tier performance loop for Inkling 2 Mini on `metalium-rs`.
   ```bash
   L="python3 -I .agents/skills/optimization/scripts/perfloop.py --loop docs/plans/inkling-codesign-loop"
   $L status
-  $L abba <label> --a "<control env>" --b "<candidate env>"   # B A A B on both configurations
+  $L abba <label> --a "<control env>" --b "<candidate env>"   # B A, then A B only near a line; two cards by default
   $L run <label> [--config one|two] [--env K=V] [--profile]
   $L dossier <label>                                         # the whole stall-dossier probe bundle
   $L reduce-profile <profile dir>/chip0
-  $L gates light|full
+  $L gates light|slice|full
   $L fw-size
   ```
   It holds `/mnt/nvme/tt-cards.lock` for the whole command and resets both cards first and after any failure. It pins `TT_BLOCK_CHOICES` and `TT_PROBE_TRACE_DIGEST=1`, and appends every run to `runs.tsv` and every dossier to `dossiers.tsv`. If the tool lacks something, extend the tool or `loop.toml` (keep the script generic) rather than writing one-off shell scripts. A silicon run outside the tool still takes `flock /mnt/nvme/tt-cards.lock`.
@@ -42,8 +42,15 @@ You are running a two-tier performance loop for Inkling 2 Mini on `metalium-rs`.
   - Nothing else may regress by more than 0.5%: the other Inkling configuration, the 56-token prefill, or Qwen4's four layers when the change touches shared code. Qwen3.5-4B and SmolLM2-1.7B are not must-run.
   - Rank candidates by predicted ms over effort.
 - **Gates.**
-  - **Light, per change:** the op's own `stepNNN` gate (ttsim first for new mover or firmware behaviour, then card 0), the ABBA on both configurations, and the toy and unit tests it touches.
-  - **Full** (`$L gates full`: `step278_inkling`, `silicon_tp_inkling`, `silicon_serve::inkling_serves_on_two_cards`, `step12_mnist`, Qwen4's four layers, conformance): after every landed slice, every 3 kept changes, daily, and before any merge. The greedy loop's last card (C2u) has not had its full set yet, so run it with the first landing.
+  - **Verification protocol (owner, 2026-12-15).** Verification, not implementation, sets the cycle time:
+    - **Batch.** A slice may carry several items, each behind its own temporary knob with its own structural gate. Read every structural gate from one count or profile run, then run one ABBA with everything on against everything off. Run a leave-one-out ABBA only for an item whose structural gate failed, or when the batch misses its summed prediction or regresses something.
+    - **Two cards decide.** The ABBA runs on `two` (the default configuration). One card (BFP4) is checked for correctness by `step278_inkling`, not timed.
+    - **B A first.** `$L abba` stops after B A when the delta is at least `ab_margin_ms` (0.3 ms) from the kill and regression lines; near a line it runs A B too.
+    - **Prefill in the same runs:** both arms with `TT_GEN_PREFILLS`, no separate prefill ABBA.
+    - **One probe per item at most,** and only where it is much cheaper than building the item; no separate ceiling run once a mechanism probe exists.
+  - **Light, per change:** the op's own `stepNNN` gate (ttsim first for new mover or firmware behaviour, then card 0), the ABBA, and the toy and unit tests it touches.
+  - **Slice** (`$L gates slice`: `step278_inkling`, `silicon_tp_inkling`, Qwen4's four layers): every landed slice. Add, with `$L gates full --only`, conformance when `burn-tt` ops or routing change, `step12_mnist` for arithmetic or execution-order changes, and `silicon_serve_two_cards` when `tt-serve` or the traced generator changes.
+  - **Full** (`$L gates full`: the slice set plus serving, `step12_mnist` and conformance): daily and before any merge.
   - **Extra:** `burn-tt` changes need conformance. `tt-kernels` changes need its tests (below). `mover.rs` needs `step172_encoded_reads` and `step173_mover_differential`. Firmware changes need the firmware lint with and without `--features profile`.
   - Run gates without `--include-ignored`.
 - **`tt-kernels` is in scope** (owner, 2026-12-11). Phase B cards and approved slices may change `tt-kernels` beside
@@ -87,10 +94,10 @@ You are running a two-tier performance loop for Inkling 2 Mini on `metalium-rs`.
    1. `$L fw-size` (128 B profile / 512 B release);
    2. the micro-harness's correctness (bit for bit, under the stated contract) and the spec's Structural Gates;
    3. the Secondary-Cliff Audit: fw-size and icache, the `program_cache` footprint (no shape compiled into SFPU immediates: the greedy loop's C2r hit a full program cache; the fullest unit is at 68% in decode and 83% in the prefill chunks), `TT_SPACE_REPORT=1`, numerics, and `burn-tt-conformance` if L0 changed;
-   4. `$L abba` on both configurations, plus the second workload.
+   4. `$L abba` (two cards, B A first; the prefill in the same runs), then `$L gates slice` (Qwen4's four layers among them).
 
    Then:
-   - **If it clears every gate:** merge into `inkling-loop`, run `$L gates full`, update the docs (section 1), and go straight to Phase B.
+   - **If it clears every gate:** merge into `inkling-loop`, run `$L gates slice` (plus the touched areas' gates), update the docs (section 1), and go straight to Phase B.
    - **If it hits an unresolvable cliff or misses its kill line after focused debugging:** add a failed-approaches row, delete the branch and its knobs, record `SLICE_KILLED` in §3, and return to step 2.
 
 ## 4. Phase B: the tactical sweep (`optimization`, Regime 1)

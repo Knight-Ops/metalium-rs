@@ -1,6 +1,6 @@
 # Slice 6: narrow weights laid by column on their own channels (L0-L3 Contract Spec)
 
-Status: **approved 2026-12-14** ("looks good", after merging PR #68 into `inkling-loop`, `3867187`). Plan:
+Status: **kept 2026-12-15** (approved 2026-12-14, "looks good", after merging PR #68 into `inkling-loop`, `3867187`; landed `f0f1881`). Plan:
 [inkling-codesign-loop.md](../inkling-codesign-loop.md) sections 2 (row N4b) and 3. Branch:
 `opt/slice-narrow-columns`.
 
@@ -83,9 +83,10 @@ Status: **approved 2026-12-14** ("looks good", after merging PR #68 into `inklin
 - **ttsim (one gate, no model):** a one-row product with a narrow by-column BFP8 `B` read by a `GATHER` (and read
   ahead), bit for bit against the same product with the weight interleaved: the card's addressing for `n < 8`.
 - **Model:** the bench's 32 tokens on both configurations; step278 on card 0.
-- **Second workloads:** Qwen3.5-4B decode (its narrow weights, if any, move; not worse than 0.5%); Qwen4's four
+- **Second workloads:** Qwen4's four
   layers (correctness: its router and hyper-connections are narrow); the 56-token Inkling prefill (its products read
-  narrow weights a tile at a time as before; not worse than 0.5%).
+  narrow weights a tile at a time as before; not worse than 0.5%). Qwen3.5-4B dropped (owner, 2026-12-15: Qwen4 and
+  Inkling 2 Mini are the priorities).
 - **Structural gates (before the model ABBA):**
   1. `z D`'s read entries a step, one card (profile, `reads` column): **288 -> <= 40 an op**; its span 32.7 us -> <=
      20 us (mean of 95).
@@ -95,15 +96,15 @@ Status: **approved 2026-12-14** ("looks good", after merging PR #68 into `inklin
   4. Program cache: unchanged (no program changes; only addresses in records).
 - **Predicted end-to-end gain:** the probe's ABBA, **-1.0 to -1.2 ms one card (1.8-2.1% of 56.2); two cards
   -1.1 to -1.2 ms (1.8-2.0% of 61.5)**. The slice's channels differ from the probe's (spread, not all on 0 and 1): no worse expected.
-- **Kill line:** under 1% end to end on both configurations (or the prefill, Qwen4's four layers or Qwen3.5-4B over
-  0.5% worse): `SLICE_KILLED`, a failed-approaches row, the knob and its code deleted.
+- **Kill line:** under 1% end to end on both configurations (or the prefill or Qwen4's four layers over 0.5%
+  worse): `SLICE_KILLED`, a failed-approaches row, the knob and its code deleted.
 
 #### Order of work on `opt/slice-narrow-columns`
 
 1. `tt-kernels`: `for_weight`, `alloc_laid` on `cols` channels, the rotation, the unit tests and negative control;
    `cargo test -p tt-kernels --lib`; the ttsim gate.
 2. Structural gates 1-4 (a profile, the load's high-water mark); the ABBA on both configurations, the prefill,
-   Qwen3.5-4B, Qwen4's four layers.
+   Qwen4's four layers.
 3. Land (knob deleted) or kill; the light set, then the full gate set (slice landed).
 
 #### Rollback and isolation
@@ -122,3 +123,41 @@ branch.
 - **The scores' reads (the other -1.1 ms of N4b's bound) are out of scope:** their `B` is an activation (the mixes'
   stacked states, laid by the `cat` that makes them), not a stored weight. A later row (N4c): the cat's result laid
   for its one reader.
+
+### Result (2026-12-14/15): kept
+
+`d3a2cd2` (with the temporary `TT_NARROW_COLUMNS=0` A/B), landed `f0f1881` (the knob deleted). `tt-kernels` only:
+`Layout::for_weight` keeps `ByColumn` for a weight of fewer columns than channels; `DramAlloc::alloc_narrow` places it
+on `cols` channels, `rows` slots each, from the channel after the last narrow weight's (`narrow_next`). Unit tests:
+the layout table (`[144, 2]`, `[72, 4]`, `[96, 5]` by column, `[96, 9]` interleaved), a narrow grid's slots and
+reference (`n == cols`, each tile in its column's channel), the rotation and a refused grid's rollback, the negative
+control (the same grid on every channel holds 4x its tiles); 427 `tt-kernels` lib tests pass. `step268` (ttsim)
+6/6: one-row products over `D`- and router-shaped weights by column on 2 and 4 channels, bit for bit against
+interleaved, eager and in three replays, `K` streamed and whole, BF16 and BFP8; the rotated-channel control differs.
+
+Structural gates (one card, card 0):
+
+| Gate | Target | Measured | Met |
+|---|---|---|---|
+| 1. `z D`'s read entries; its span (mean of 95) | 288 -> <= 40; 32.7 -> <= 20 us | **24**; **19.25 us** (profile `1797293102`) | yes |
+| 2. stored weight bytes | unchanged | by construction: a narrow weight holds `rows * cols` slots (unit tests); the load's high-water mark not measured | by test |
+| 3. bit for bit | tokens; `silicon_tp_inkling` | `a9821fbb` one card, `aff9739b` two, in every run; `silicon_tp_inkling` in the full set | yes |
+| 4. program cache | unchanged | not measured (no program changes; addresses in records only) | not run |
+
+The router's products (`tt_sum_products`, 196 entries a visit) did not change: their weight is read by the sum
+products path, not a `GATHER` of a stored by-column weight. The gain is `z D`'s.
+
+Performance contract, B A A B on `d3a2cd2`:
+
+| Configuration | Runs (B / A) | Slice / knob off | Change |
+|---|---|--:|--:|
+| one card, BFP4 experts, card 0 | `1797293679`, `1797294220` / `1797293852`, `1797294039` | 55.003 / 54.994 against 56.164 / 56.185 ms | **-1.176 ms (-2.09%)** |
+| two cards, BFP8 experts, `tp:0,1` | `1797294554`, `1797295425` / `1797294843`, `1797295134` | 60.250 / 60.406 against 61.484 / 61.433 ms | **-1.130 ms (-1.84%)** |
+| 56-token prefill, one card (`TT_GEN_PREFILLS=10`) | `1797296250`, `1797296841` / `1797296452`, `1797296647` | 1,988.6 / 1,988.6 against 1,983.9 / 1,984.0 ms | +4.6 ms (+0.23%) |
+
+Spreads apart; within the prediction (-1.0 to -1.2 / -1.1 to -1.2 ms; two cards at its low edge). The prefill's
+products read narrow weights in blocks a tile at a time, now from `cols` channels rather than 8: +0.23%, under the
+0.5% line. The decode in the prefill ABBA: -1.177 ms (-2.10%). Qwen4's four layers pass with the slice
+(`1797297568`). Qwen3.5-4B not run (owner, 2026-12-15: Qwen4 and Inkling 2 Mini are the priorities).
+
+The full gate set on `f0f1881`: all passed (`perfloop gates full`, 2026-12-15): `step278_inkling` 12/12 (`1797297999`), `silicon_tp_inkling` 2/2 (`1797301638`), `silicon_serve::inkling_serves_on_two_cards` (`1797302762`), `step12_mnist` 8/8 (`1797303867`), Qwen4's four layers (`1797303883`), Burn conformance (no unexpected result).

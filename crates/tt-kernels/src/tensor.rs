@@ -122,7 +122,9 @@ pub enum Layout {
     Interleaved,
     /// A weight laid by column (`docs/plans/decode-bytes-in-flight.md` Phase C1,
     /// [`tt_isa::dm::record::REF_BY_COLUMN`]): column `c`'s tiles consecutive on channel `c % n`,
-    /// from slot `(c / n) * rows` there. A decode product reads each of its columns in large
+    /// from slot `(c / n) * rows` there, `n` the placement's channels: the chip's, or for a
+    /// weight of fewer columns than the chip has channels, one channel a column
+    /// ([`DramAlloc::alloc_laid`]). A decode product reads each of its columns in large
     /// pieces; a block reads it a tile at a time, as it reads an interleaved one. Only a
     /// [`tt_isa::dm::record::GATHER`] reads it on the card; host paths address it by
     /// [`Placement::slot`].
@@ -135,14 +137,20 @@ impl Layout {
     /// `cols.div_ceil(n)` columns, so a column count that is not a multiple of `n` leaves up to a
     /// column a channel empty (a weight's bytes held once, plus that, which grows with the
     /// model: the 135M's 18-column weights took 38 MB more); such a weight stays interleaved.
+    ///
+    /// A weight of fewer columns than channels is laid by column too: on one channel a column
+    /// ([`DramAlloc::alloc_laid`]), `rows` slots on each of `cols` channels, its bytes once. A
+    /// one-row product then reads each column in large pieces where it read a tile an entry
+    /// (Inkling's message gates' `[144, 2]`-tile `D`: 288 entries an op, the loop's row N4b).
     pub fn for_weight(wanted: Layout, [rows, cols]: [usize; 2], n: usize) -> Layout {
         let fits = || {
             let by_column = cols.div_ceil(n).checked_mul(rows)?;
             let tiles = rows.checked_mul(cols)?;
             Some(tiles > 0 && by_column <= tiles.div_ceil(n))
         };
+        let narrow = rows > 0 && cols > 0 && cols < n;
         match wanted {
-            Layout::ByColumn if n > 0 && fits() == Some(true) => Layout::ByColumn,
+            Layout::ByColumn if n > 0 && (narrow || fits() == Some(true)) => Layout::ByColumn,
             _ => Layout::Interleaved,
         }
     }
@@ -370,6 +378,9 @@ pub struct DramAlloc {
     serial: u64,
     /// A capture's own freed slots, while it reuses them ([`DramAlloc::start_pool`]).
     pool: Option<Pool>,
+    /// The channel the next narrow weight laid by column starts on ([`DramAlloc::alloc_laid`]):
+    /// each starts where the last ended, so narrow weights spread over every channel.
+    narrow_next: usize,
 }
 
 /// A paused capture's log and pool ([`DramAlloc::suspend`]).
@@ -412,6 +423,7 @@ impl DramAlloc {
             log: None,
             serial: 0,
             pool: None,
+            narrow_next: 0,
         }
     }
 
@@ -562,7 +574,9 @@ impl DramAlloc {
 
     /// Room for a `[rows, cols]`-tile grid in slots of `slot_bytes`, laid as `layout` says. By
     /// column, each channel holds whole columns (`cols.div_ceil(n) * rows` slots): the same
-    /// regions as interleaved but for at most one column a channel's rounding.
+    /// regions as interleaved but for at most one column a channel's rounding. A grid of fewer
+    /// columns than channels takes `cols` of them, a column each (`rows` slots), from the channel
+    /// after the last narrow grid's on: its bytes once, as interleaved.
     pub(crate) fn alloc_laid(
         &mut self,
         [rows, cols]: [usize; 2],
@@ -579,6 +593,9 @@ impl DramAlloc {
                     return Err(TensorError::Shape("an empty grid laid by column".into()));
                 }
                 let n = self.channels.len();
+                if cols < n {
+                    return self.alloc_narrow([rows, cols], slot_bytes);
+                }
                 let mut p = self.alloc_slots(cols.div_ceil(n) * n * rows, slot_bytes)?;
                 debug_assert_eq!(p.slots, (cols.div_ceil(n) * rows) as u64);
                 (p.tiles, p.by_column) = (tiles, Some([rows, cols]));
@@ -590,6 +607,56 @@ impl DramAlloc {
                 Ok(p)
             }
         }
+    }
+
+    /// A narrow grid by column ([`DramAlloc::alloc_laid`]): column `c` on channel
+    /// `(narrow_next + c) % n`, `rows` slots there, from the free lists (as [`DramAlloc::alloc_on`]:
+    /// a capture's pool is for grids on every channel).
+    fn alloc_narrow(&mut self, [rows, cols]: [usize; 2], slot_bytes: u64) -> Result<Placement> {
+        if slot_bytes == 0 || slot_bytes % tt_isa::dram::ALIGN != 0 {
+            return Err(TensorError::Shape("unaligned physical tile slot".into()));
+        }
+        let n = self.channels.len();
+        let (slots, start) = (rows as u64, self.narrow_next % n);
+        let bytes = slots * slot_bytes;
+        let chosen: Vec<usize> = (0..cols).map(|c| (start + c) % n).collect();
+        let mut base = Vec::with_capacity(cols);
+        for &i in &chosen {
+            let Some((&at, &len)) = self.free[i].iter().find(|(_, &len)| len >= bytes) else {
+                let free = self.free[i].values().sum();
+                let largest = self.free[i].values().copied().max().unwrap_or(0);
+                for (&j, &b) in chosen.iter().zip(&base) {
+                    release(&mut self.free[j], b, bytes);
+                }
+                return Err(TensorError::OutOfMemory {
+                    slots,
+                    free,
+                    largest,
+                });
+            };
+            self.free[i].remove(&at);
+            if len > bytes {
+                self.free[i].insert(at + bytes, len - bytes);
+            }
+            base.push(at);
+        }
+        self.narrow_next = (start + cols) % n;
+        self.serial += 1;
+        let p = Placement {
+            channels: chosen.iter().map(|&i| self.channels[i]).collect(),
+            base,
+            slots,
+            slot_bytes,
+            tiles: rows * cols,
+            first: 0,
+            by_column: Some([rows, cols]),
+            owned: true,
+            serial: self.serial - 1,
+        };
+        if let Some(log) = &mut self.log {
+            log.push(p.clone());
+        }
+        Ok(p)
     }
 
     /// Room for `tiles` tile slots, interleaved.
@@ -14290,7 +14357,13 @@ mod by_column_tests {
             ([64, 64], 7, flat), // 10 columns a channel against 586 slots
             ([64, 70], 7, by),   // whole columns on every channel
             ([1, 5], 8, by),     // one row: as many slots as interleaved
+            ([144, 2], 8, by),   // Inkling's message gates' `D`: a channel a column
+            ([72, 4], 8, by),    // its router
+            ([96, 5], 8, by),    // fewer columns than channels
+            ([96, 9], 8, flat),  // more: 2 columns a channel on one, 1 on seven
+            ([64, 6], 7, by),    // a 7-channel chip's narrow weight
             ([0, 8], 8, flat),   // nothing to hold (`alloc_laid` refuses it by column)
+            ([0, 2], 8, flat),   // nothing to hold, narrow
             ([4, 8], 0, flat),   // no channels
             ([usize::MAX, 9], 8, flat),
         ] {
@@ -14301,8 +14374,17 @@ mod by_column_tests {
                 "{grid:?} over {n}, not asked"
             );
             if want == by && n > 0 {
+                // Each channel's region: whole columns, `cols.div_ceil(n)` of them, or a narrow
+                // weight's one on each of `cols` channels: never more slots than interleaved's.
                 let [rows, cols] = grid;
-                assert!(cols.div_ceil(n) * rows <= (rows * cols).div_ceil(n));
+                let (k, per) = match cols < n {
+                    true => (cols, rows),
+                    false => (n, cols.div_ceil(n) * rows),
+                };
+                assert!(
+                    k * per <= (rows * cols).div_ceil(n) * n,
+                    "{grid:?} over {n}"
+                );
             }
         }
     }
@@ -14331,6 +14413,7 @@ mod by_column_tests {
                     "{what}: at most a column a channel more than interleaved"
                 );
                 let mut seen = std::collections::HashSet::new();
+                let n = p.channels.len();
                 for r in 0..rows {
                     for c in 0..cols {
                         let s = p.slot(r * cols + c);
@@ -14344,6 +14427,7 @@ mod by_column_tests {
                 }
                 let x = p.tensor_ref(cols);
                 assert_eq!(x.col_tiles, rows as u32, "{what}");
+                assert_eq!(x.n as usize, p.channels.len(), "{what}");
                 assert_eq!(TensorRef::decode(x.encode()), Ok(x), "{what}");
                 // A view of rows from the second on: the same slots, its reference offset.
                 if rows > 1 {
@@ -14359,6 +14443,123 @@ mod by_column_tests {
                 a.free(&flat);
             }
         }
+    }
+
+    /// Slots a placement holds over all its channels.
+    fn held(p: &Placement) -> u64 {
+        p.slots * p.channels.len() as u64
+    }
+
+    /// A grid of fewer columns than channels, by column: a channel a column, `rows` slots on each,
+    /// its bytes once (`rows * cols` slots, as interleaved rounds to); each tile in its column's
+    /// channel at its row's slot; its reference names those channels alone and decodes back.
+    #[test]
+    fn a_narrow_grid_by_column_takes_a_channel_a_column_and_its_bytes_once() {
+        for mask in [0xFFu8, 0b1011_0110] {
+            let dram = Dram::from_usable_mask(mask);
+            let mut a = DramAlloc::new(&dram);
+            let n = a.channel_count();
+            for (rows, cols, slot) in [
+                (144usize, 2usize, 1088u64),
+                (72, 4, 2112),
+                (5, 1, TILE_SLOT),
+            ] {
+                let cols = cols.min(n - 1);
+                let what = format!("mask {mask:#x}, [{rows}, {cols}] tiles, slot {slot}");
+                let p = a.alloc_laid([rows, cols], slot, Layout::ByColumn).unwrap();
+                assert_eq!(p.layout(), Layout::ByColumn, "{what}");
+                assert_eq!(p.channels.len(), cols, "{what}: a channel a column");
+                assert_eq!(p.slots, rows as u64, "{what}");
+                assert_eq!(held(&p), (rows * cols) as u64, "{what}: its bytes once");
+                let distinct: std::collections::HashSet<_> = p.channels.iter().collect();
+                assert_eq!(distinct.len(), cols, "{what}: no channel twice");
+                for r in 0..rows {
+                    for c in 0..cols {
+                        let s = p.slot(r * cols + c);
+                        assert_eq!(s.channel(), p.channels[c], "{what}: ({r}, {c})");
+                        assert_eq!(
+                            s.offset(),
+                            p.base[c] + r as u64 * slot,
+                            "{what}: ({r}, {c})"
+                        );
+                    }
+                }
+                let x = p.tensor_ref(cols);
+                assert_eq!(x.n as usize, cols, "{what}");
+                assert_eq!(x.col_tiles, rows as u32, "{what}");
+                assert_eq!(TensorRef::decode(x.encode()), Ok(x), "{what}");
+                for (i, ch) in p.channels.iter().enumerate() {
+                    assert_eq!(x.channels[i], ch.index(), "{what}: channel {i}");
+                    assert_eq!(x.base[i] as u64, p.base[i], "{what}: base {i}");
+                }
+                a.free(&p);
+            }
+        }
+    }
+
+    /// The negative control: the same narrow grid on every channel (the layout before narrow
+    /// weights were laid by column) holds `n / cols` times its bytes, so the "bytes once" check
+    /// above refuses it.
+    #[test]
+    fn a_narrow_grid_on_every_channel_would_hold_its_bytes_many_times() {
+        let mut a = DramAlloc::new(&Dram::from_usable_mask(0xFF));
+        let n = a.channel_count();
+        let [rows, cols] = [144usize, 2usize];
+        let wide = a.alloc_slots(cols.div_ceil(n) * n * rows, 1088).unwrap();
+        assert_eq!(held(&wide), (n * rows) as u64);
+        assert_ne!(
+            held(&wide),
+            (rows * cols) as u64,
+            "4x the slots of its tiles"
+        );
+        a.free(&wide);
+    }
+
+    /// Successive narrow grids start where the last ended, so they spread over every channel;
+    /// freeing one gives each of its regions back to its own channel; a grid that does not fit
+    /// gives back what it took.
+    #[test]
+    fn narrow_grids_rotate_over_the_channels_and_come_back_whole() {
+        let mut a = DramAlloc::new(&Dram::from_usable_mask(0xFF));
+        let n = a.channel_count();
+        let before: Vec<u64> = a.free.iter().map(|f| f.values().sum()).collect();
+        let mut taken = Vec::new();
+        let mut used = vec![0usize; n];
+        for cols in [2usize, 2, 3, 4, 1, 5] {
+            let p = a.alloc_laid([10, cols], 1088, Layout::ByColumn).unwrap();
+            for ch in &p.channels {
+                let i = a.channels.iter().position(|k| k == ch).unwrap();
+                used[i] += 1;
+            }
+            taken.push(p);
+        }
+        // 17 columns over 8 channels in turn: every channel two or three.
+        assert!(used.iter().all(|&u| (2..=3).contains(&u)), "{used:?}");
+        assert_eq!(taken[0].channels[0], a.channels[0]);
+        assert_eq!(
+            taken[1].channels[0], a.channels[2],
+            "the next starts after the last"
+        );
+        for p in &taken {
+            a.free(p);
+        }
+        let after: Vec<u64> = a.free.iter().map(|f| f.values().sum()).collect();
+        assert_eq!(after, before, "every region back on its own channel");
+        // Fill one channel: a narrow grid that would take it is refused and keeps nothing.
+        let at = a.narrow_next;
+        let last = (at + 1) % n;
+        let room = a.free[last].values().sum::<u64>();
+        let filler = a.alloc_on(last, room).unwrap();
+        let before: Vec<u64> = a.free.iter().map(|f| f.values().sum()).collect();
+        let refused = a.alloc_laid([10, 2], 1088, Layout::ByColumn);
+        assert!(
+            matches!(refused, Err(TensorError::OutOfMemory { .. })),
+            "{refused:?}"
+        );
+        let after: Vec<u64> = a.free.iter().map(|f| f.values().sum()).collect();
+        assert_eq!(after, before, "the refused grid gave back its first column");
+        assert_eq!(a.narrow_next, at, "a refused grid moves no start");
+        a.free(&filler);
     }
 }
 
