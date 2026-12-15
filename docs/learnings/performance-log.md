@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: slice 7, a prompt started apart, the chunks' resets out, kept](#inkling-2-mini-slice-7-a-prompt-started-apart-the-chunks-resets-out-kept-2026-12-15-cards-0-and-1) | 2026-12-15 | the 56-token prefill -5.48% on two cards (2,082.8 ms), decode unchanged; N6 (cats with a gap) and the planned prefill chunk killed |
 | [Inkling 2 Mini: slice 6, narrow weights laid by column on their own channels, kept](#inkling-2-mini-slice-6-narrow-weights-laid-by-column-on-their-own-channels-kept-2026-12-15-cards-0-and-1) | 2026-12-15 | a weight of fewer columns than channels laid by column on a channel a column, its bytes once; the message gates' `z D` 288 read entries an op -> 24: one card -2.09% (55.0 ms), two -1.84% (60.3), prefill +0.23% |
 | [Inkling 2 Mini: slice 5, residency classes near in ops in separate bytes, kept](#inkling-2-mini-slice-5-residency-classes-near-in-ops-in-separate-bytes-kept-2026-12-14-cards-0-and-1) | 2026-12-14 | residency's repair pass after the fit: a class off the bytes of any class within 2 ops of its lifetimes, where the region has room; reuse-held barriers 477 -> 90: one card -2.07% (56.2 ms), two -2.06% (61.5), prefill -0.02%, Qwen3.5-4B decode -0.28% / -0.11% |
 | [Inkling 2 Mini: slice 4, the mixes' scaled short softmax over live rows, kept](#inkling-2-mini-slice-4-the-mixes-scaled-short-softmax-over-live-rows-kept-2026-12-13-cards-0-and-1) | 2026-12-13 | attention residual scores' softmax over one 4-row group's live rows, its scale in L1 and joined by `SCALED_SOFTMAX`: one card -1.32% (57.3 ms), two -1.25% (62.7), prefill -0.12% |
@@ -543,6 +544,27 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: slice 7, a prompt started apart, the chunks' resets out, kept (2026-12-15, cards 0 and 1)
+
+Loop 2's slice 7 ([record](../plans/inkling-codesign-loop/slice-7-batch.md)), the first batched slice: three items,
+one two-card B A A B with all on against all off, leave-one-out where the batch missed. Performance contract, BFP8
+experts, `tp:0,1`; tokens identical in every run (`aff9739b`).
+
+| Run | Decode | 56-token prefill | Runs |
+|---|--:|--:|---|
+| Batch, all three on against off | -0.526 ms (-0.87%) | -82 ms (-3.74%) | `1797314130`-`1797315003` |
+| Leave-one-out: the chunk plan re-split | +0.11% (overlap) | **+37 ms (+1.8%)** | `1797316071`-`1797316932` |
+| The fresh start alone (landed `bbe91e8`) | +0.14% (overlap) | **2,203.5 -> 2,082.8 ms (-5.48%)** | `1797317561`-`1797318451` |
+
+- **Kept: a prompt started apart.** Inkling's 8-row chunk trace zeroed its 192 convolution states by a mask on the
+  chunk's start in every chunk. A decoder with recurrent state now starts a prompt in its own traced pass
+  (`FixedShapeDecoder::fresh_state`, `Key::Fresh`), and its chunks continue the state. A speculative verify chunk
+  pays nothing for it.
+- **Killed: the prefill chunk's residency plan.** It was refused because two `row gather list` transfers fanned 40
+  writes to 8 holders (320, past `TRANSFER_SIDE_MAX`). Re-split, the plan applies and the chunk is 37 ms slower.
+- **Killed: N6, the message gates' cats** (slice 3's cat product, its second piece a tile on, so no seam):
+  -0.87% decode against a -2.80% bound (the cats left out); the product +1.6 us a gate (profile `1797315378`).
 
 ## Inkling 2 Mini: slice 6, narrow weights laid by column on their own channels, kept (2026-12-15, cards 0 and 1)
 

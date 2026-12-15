@@ -47,7 +47,15 @@ trace. The exit rule uses it.
 
 Update this block at every step. It is the first thing a resumed session reads.
 
-- **Now:** cycle 2, Phase A, step 12: slice 6 (`narrow-columns`,
+- **Now:** cycle 2, Phase A, step 13: slice 7 (batched: N6, N4c, DSpark's chunk path;
+  [slice-7-batch.md](inkling-codesign-loop/slice-7-batch.md); sign-off waived by the owner) **landed in part,
+  2026-12-15**: the **fresh start kept** (`bbe91e8`, `tt-models`): a prompt starts in its own traced pass and
+  Inkling's chunks no longer zero 192 states each; the 56-token prefill **-5.48%** two cards (2,203.5 -> 2,082.8 ms,
+  `1797317561`-`1797318451`), decode unchanged, tokens identical. **Killed:** N6 with its second piece a tile on
+  (-0.87% decode, under the line) and the prefill chunk's plan re-split (the planned chunk +1.8% slower). N4c not
+  built (no cheap mechanism). Gates: see the slice doc. Next: re-rank (section 2) for DSpark: the verify trace
+  (every row's argmax, taps, rollback) and the draft on the card.
+- **Before slice 7:** cycle 2, Phase A, step 12: slice 6 (`narrow-columns`,
   [slice-6-narrow-columns.md](inkling-codesign-loop/slice-6-narrow-columns.md), approved 2026-12-14) **kept,
   2026-12-15**: a weight of fewer columns than channels laid by column on a channel a column, its bytes once
   (`tt-kernels` only, landed `f0f1881`, no knob). Performance contract, B A A B: one card **55.00 ms, -2.09%**
@@ -57,13 +65,29 @@ Update this block at every step. It is the first thing a resumed session reads.
   DSpark's chunk-path priorities** (an 8-row target pass near a step's cost: its planned capture, no mid-sequence
   convolution resets; [inkling-dspark.md](inkling-dspark.md) Phase B) in one spec, each item with its own knob and
   structural gate, verified together (one ABBA a configuration, leave-one-out only on a miss).
-- **Open bug (2026-12-15, found by the Qwen4 session):** C2′'s kept zero row (`Session::zero_row`, a row gather's
+  Groundwork (2026-12-15, host):
+  - *The chunk's refused plan:* `Session::apply_plan` (`session.rs:14422`) refuses a planned capture when the plan's
+    rewrite of a `TransferBatch` side passes `TRANSFER_SIDE_MAX` (240): producers split batches before the rewrite and
+    nothing re-splits after it. The plain chunk trace holds 40.7 M entries against the planned one's 14.5 M
+    (`inkling-loop.md`). Fix: re-split the rewritten sides into paired batches in `apply_plan` (`tt-kernels`).
+  - *The 192 resets* (48 slot visits x 4 states, `Inkling::fixed`, `inkling.rs:2855`): a masked zero by the chunk's
+    `start`, in the one chunk trace, so every chunk pays them (445 entries, 18.9 ms a chunk, 5.2%). Mid-sequence
+    chunks are already correct; zero the states once at a prompt's start, outside the chunk trace.
+  - *Composed multi-row paths* (no `t == 1` fast form): `attention_sinks`, `short_conv::residual`/`silu`,
+    `KvConv`'s dynamic taps, the relative-bias table, `attention_residual`'s expand.
+  - *Measurement:* the bench reports the 56-token prefill only (7 chunks); one chunk's time needs a timer per
+    `run_outputs` in `prefill`, through `profile_mode`.
+  - *N6:* `z = cat[ux, rms(m)]`, `ux = rms(x)` shared by an `x`'s gates; `rms(m)` begins at packed row 72,
+    mid-tile. A joint row means the norm writes at that offset (the seam moves to its writer); padding the
+    seam to a tile would change the in-tile dot product's grouping (check on the specification model first).
+- **Fixed bug (2026-12-15, found by the Qwen4 session; fix `e39ac43`, its `f0e0237`):** C2′'s kept zero row (`Session::zero_row`, a row gather's
   padding) is wrong after traces are captured and dropped. In a capture that cannot pause (planned), the row is made
   by a device op *inside* the trace (`metadata` executes work) yet kept session-wide in `zero_rows`; the trace's
   residency or release then leaves it non-zero (ttsim repro: `step325_delta_rule`'s
   `the_composition_is_right_after_dropped_traces`, on `qwen4-dev`; 2,123 of 18,432 values wrong; correct with
   `set_gather_pad_zero(false)`). `softmax_mask` has the same pattern. The Qwen4 session is fixing it (a capture-local
-  list for rows and masks made in a capture); then merge it here and check the Inkling ABBA and step278.
+  list for rows and masks made in a capture). Checked here: step316 5/5 (ttsim); step278 12/12 (`1797307317`);
+  decode 55.02 ms one card (`1797304838`), 60.37 two (`1797305012`) against slice 6's 55.00 / 60.33, tokens identical.
 - **Before slice 6:** cycle 2, Phase A, step 11: row N4b bounded and its mechanism measured on `e6f4935` (`probe/n4b`, never
   merged; performance contract). N4's whole products free: -3.77 ms (-6.69%) one card, where slices 4 and 5 left it.
   Only their `B` reads free: **-2.23 ms (-3.97%) one card, -2.09 (-3.39%) two**; the mixes' scores alone -1.11
@@ -177,6 +201,15 @@ Update this block at every step. It is the first thing a resumed session reads.
 
 Each row needs a bound from measurements before a spec is drafted. Re-rank after every dossier.
 
+**Ranking of 2026-12-15, after slice 7** (fresh start kept; N6 and the chunk plan killed):
+
+1. **DSpark's verify on the card** (inkling-dspark.md Phase B): a verify trace key (every row's argmax and the 4 tap
+   rows, no mid-sequence reset: now free), convolution-state rollback, then the draft traced (folded `[vocab, 256]`
+   head). The 8-row chunk is ~297 ms host-timed (2,082.8 / 7) against a ~147 ms budget at k = 7: its composed multi-row
+   paths (attention sinks, short convolutions, the dynamic taps, the relative-bias table) are the next chunk lever.
+2. N1's rest, N5 (the router's `x` as a row, -1.49%), N2; N3's last 90.
+3. N4c only with a new mechanism (the scores already read by column runs).
+
 **Ranking of 2026-12-15** (after slice 6 kept, -2.09% / -1.84%):
 
 1. **N6** the gates' cats as one joint packed row written by the producers (bound -3.49%; a new spec, three crates).
@@ -257,6 +290,7 @@ One row per slice. Each slice links its spec, its approval and its structural-ga
 | Slice | Spec | Approved | Branch | Structural gates (target / measured) | Secondary-cliff audit | E2E one / two | State |
 |---|---|---|---|---|---|---|---|
 | 6 `narrow-columns` | [slice-6-narrow-columns.md](inkling-codesign-loop/slice-6-narrow-columns.md) | **2026-12-14** | `opt/slice-narrow-columns` | `z D` entries 288 -> <= 40 an op, span 32.7 -> <= 20 us; stored weight bytes unchanged; bit for bit; program cache unchanged / **24, 19.25 us**; bytes once by test; bit for bit; cache not measured | prefill +0.23%; the router not reached | **-2.09% / -1.84%** | **kept** (`f0f1881`) |
+| 7 `batch` (N6, N4c, chunk path) | [slice-7-batch.md](inkling-codesign-loop/slice-7-batch.md) | waived 2026-12-15 | `opt/slice-7` | prefill chunk plan not refused; N6 cats 95 -> 0; resets out of the chunk / refusal gone; cats 95 -> 4; resets gone | the planned chunk +1.8%; N6 -0.87% decode | **prefill -5.48%** (decode 0) | fresh start **kept** (`bbe91e8`); N6, re-split killed |
 | 5 `slot-gap` | [slice-5-slot-gap.md](inkling-codesign-loop/slice-5-slot-gap.md) | **2026-12-14** | `opt/slice-slot-gap` | reuse-held barriers 477 -> <= 100; kept 2,816 -> <= 2,450; region at most the budget, resident bytes equal; bit for bit; program cache under 230 KB / **90**, **2,429** (met, `1797268310`); 95,680 of 98,304 B, none left out (met); bit for bit (met); unchanged, 217,504 B (met, `1797268577`) | no firmware change; the `Rows` stage 1.285 s against 1.258 | predicted -1.1 to -1.2 / -1.2 to -1.3 ms; measured **-1.19 / -1.29 ms** (-2.07% / -2.06%) | **kept 2026-12-14** (`964b759`) |
 | 4 `mix-softmax` | [slice-4-mix-softmax.md](inkling-codesign-loop/slice-4-mix-softmax.md) | **2026-12-12** | `opt/slice-mix-softmax` | scores op batches 7 -> 6; its span 47.5 -> <= 35 us; lone scale before a short softmax 0; bit for bit; program cache under 230 KB / **6** (met); **46.0 -> 38.7 us** (missed); **0** (met); bit for bit (met); 237,820 B with the row limit for every group count, **217,504** with it for one group only (met, `dfac10e`) | fullest unit 217,504 of 245,760 B (`1797188255`); no firmware change | predicted -0.9 to -1.4 / -0.9 to -1.4 ms; measured **-0.76 / -0.79 ms** (-1.32% / -1.25%) | **kept 2026-12-13** (`6150933`) |
 | 3 `gate-cat` | [slice-3-gate-cat.md](inkling-codesign-loop/slice-3-gate-cat.md) | **2026-12-12** | `opt/slice-gate-cat` (`7783a99`, unmerged) | lone `float_cat` repacks 92 -> 0; ops a step 2,808 -> <= 2,720; bit for bit / 92 -> 6 stamped (not met: gates sharing `unit(h)` start their block at a norm); **2,720** (met); bit for bit (met) | not run (killed) | predicted -1.6 to -2.0 / -1.6 to -2.0 ms; measured **-0.18 / -0.19 ms** | **killed 2026-12-12** |
@@ -294,6 +328,7 @@ At most 3-5 cards after each landed slice. Stop Phase B after 2 consecutive kill
 | 2026-12-11 | Card B6 (a message gate's gain half first) | Killed (+1.15% / +1.15%); code unmerged on `opt/card-b6` |
 | 2026-12-12 | Slice 3 (`gate-cat`), `burn-tt` and `tt-kernels` | Approved ("go ahead with slice 3") |
 | 2026-12-12 | Slice 4 (`mix-softmax`), `tt-kernels` and `burn-tt` | Approved ("go ahead with slice 4") |
+| 2026-12-15 | Slice 7 (N6, N4c, DSpark's chunk path) | No spec sign-off needed: measure, and implement what clears the gates (any crates). Result: the fresh start kept (prefill -5.48%), N6 and the chunk plan re-split killed, N4c not built |
 | 2026-12-15 | Verification protocol | Two cards decide (one card keeps `step278` for correctness, no timing ABBA); `abba` stops after B A when the delta is 0.3 ms from both lines; prefill in the same runs; at most one probe an item; gate set `slice` (`step278`, `silicon_tp_inkling`, Qwen4's four layers) per landed slice, conformance / MNIST / serving only when their area changes, `full` daily and before a merge. In `PROMPT.md`, `loop.toml` and `perfloop.py` |
 | 2026-12-15 | Batching | Verification takes far longer than implementation: batch improvements a slice. Slice 7 = N6 + N4c + DSpark's priorities (the 8-row chunk/verify path); one combined ABBA a configuration, leave-one-out only for an item whose structural gate fails or when the batch misses its summed prediction |
 | 2026-12-15 | Second workloads | Qwen3.5-4B dropped from the loop's checks ("Qwen 4 and Inkling 2 mini are the priorities at this point"); Qwen4's four layers stay |

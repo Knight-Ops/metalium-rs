@@ -335,3 +335,28 @@ date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
 2026-12-15 03:04	1797303867	f0f1881f5fae		gate	step12_mnist		gate set full						PASS	target/perfloop/gates-full/step12_mnist.log
 2026-12-15 03:07	1797303883	f0f1881f5fae		gate	qwen4_four_layers		gate set full						PASS	target/perfloop/gates-full/qwen4_four_layers.log
 2026-12-15 03:16		f0f1881f5fae		gate	conformance		gate set full						PASS	target/perfloop/gates-full/conformance.log
+2026-12-15 03:23	1797304838	2ac5496fb8e4+dirty	one	bench	c2-fix		C2' fix e39ac43: tokens and step against slice 6		55.018	54.972	55.056	93	PASS	target/perfloop/c2-fix/one-bench.log
+2026-12-15 03:28	1797305012	2ac5496fb8e4+dirty	two	bench	c2-fix		C2' fix e39ac43: tokens and step against slice 6		60.369	60.246	60.443	93	PASS	target/perfloop/c2-fix/two-bench.log
+2026-12-15 05:01	1797307317	2ac5496fb8e4+dirty		gate	step278_inkling		gate set full						PASS	target/perfloop/gates-full/step278_inkling.log
+2026-12-15 05:17	1797311537	473a4ebe0553	two	bench	s7-refusal		slice 7: which transfer the chunk's plan refuses	TT_GEN_PREFILLS=2	60.240	60.206	60.416	93	PASS	target/perfloop/s7-refusal/two-bench.log
+2026-12-15 05:24	1797311883	473a4ebe0553	two	abba	s7-n6-bound	B	slice 7: N6 re-bound after slice 6 (the gates' cats left out)	TT_PROBE_CACHE=lastcat	58.667	58.557	58.810	93	PASS	target/perfloop/s7-n6-bound/two-B-abba.log
+2026-12-15 05:29	1797312268	473a4ebe0553	two	abba	s7-n6-bound	A	slice 7: N6 re-bound after slice 6 (the gates' cats left out)	TT_PROBE_CACHE=	60.360	60.277	60.409	93	PASS	target/perfloop/s7-n6-bound/two-A-abba.log
+2026-12-15 05:37	1797312855	f6005946401c+dirty	two	abba	s7-chunk	B	slice 7: chunk path (plan re-split, fresh start apart)	TT_GEN_PREFILLS=3					FAIL	target/perfloop/s7-chunk/two-B-abba.log
+2026-12-15 05:48	1797313538	b752ac243770	two	abba	s7	B	slice 7 (b752ac2): N6 cat product with a gap, plan re-split, fresh start apart	TT_GEN_PREFILLS=3					FAIL	target/perfloop/s7/two-B-abba.log
+2026-12-15 06:00	1797314130	51c78d720a8e	two	abba	s7	B	slice 7 (51c78d7): N6 cat product with a gap, plan re-split, fresh start apart	TT_GEN_PREFILLS=3	59.860	59.744	59.944	93	PASS	target/perfloop/s7/two-B-abba-2.log
+2026-12-15 06:05	1797314411	51c78d720a8e	two	abba	s7	A	slice 7 (51c78d7): N6 cat product with a gap, plan re-split, fresh start apart	TT_SLICE7_RESPLIT=0 TT_SLICE7_FRESH=0 TT_CAT_PRODUCT=0 TT_GEN_PREFILLS=3	60.414	60.284	60.469	93	PASS	target/perfloop/s7/two-A-abba.log
+2026-12-15 06:10	1797314707	51c78d720a8e	two	abba	s7	A	slice 7 (51c78d7): N6 cat product with a gap, plan re-split, fresh start apart	TT_SLICE7_RESPLIT=0 TT_SLICE7_FRESH=0 TT_CAT_PRODUCT=0 TT_GEN_PREFILLS=3	60.367	60.244	60.421	93	PASS	target/perfloop/s7/two-A-abba-2.log
+2026-12-15 06:14	1797315003	51c78d720a8e	two	abba	s7	B	slice 7 (51c78d7): N6 cat product with a gap, plan re-split, fresh start apart	TT_GEN_PREFILLS=3	59.870	59.739	59.952	93	PASS	target/perfloop/s7/two-B-abba-3.log
+2026-12-15 06:27	1797315378	51c78d720a8e	two	profile	s7-profile		slice 7: where N6's cat product spends its time		284.348	228.843	326.791	93	PASS	target/perfloop/s7-profile/two-profile.log
+2026-12-15 06:32	1797316071	51c78d720a8e	two	abba	s7-resplit	B	slice 7 leave-one-out: the planned chunk capture alone (prefill)	TT_GEN_PREFILLS=3	59.918	59.772	59.973	93	PASS	target/perfloop/s7-resplit/two-B-abba.log
+2026-12-15 06:37	1797316354	51c78d720a8e	two	abba	s7-resplit	A	slice 7 leave-one-out: the planned chunk capture alone (prefill)	TT_SLICE7_RESPLIT=0 TT_GEN_PREFILLS=3	59.789	59.736	59.848	93	PASS	target/perfloop/s7-resplit/two-A-abba.log
+2026-12-15 06:42	1797316643	51c78d720a8e	two	abba	s7-resplit	A	slice 7 leave-one-out: the planned chunk capture alone (prefill)	TT_SLICE7_RESPLIT=0 TT_GEN_PREFILLS=3	59.858	59.761	59.914	93	PASS	target/perfloop/s7-resplit/two-A-abba-2.log
+2026-12-15 06:46	1797316932	51c78d720a8e	two	abba	s7-resplit	B	slice 7 leave-one-out: the planned chunk capture alone (prefill)	TT_GEN_PREFILLS=3	59.861	59.743	59.961	93	PASS	target/perfloop/s7-resplit/two-B-abba-2.log
+2026-12-15 06:57	1797317561	1a58c0d4d57f	two	abba	s7-fresh	B	slice 7 landing candidate (1a58c0d): the fresh start alone	TT_GEN_PREFILLS=3	60.407	60.329	60.454	93	PASS	target/perfloop/s7-fresh/two-B-abba.log
+2026-12-15 07:02	1797317853	1a58c0d4d57f	two	abba	s7-fresh	A	slice 7 landing candidate (1a58c0d): the fresh start alone	TT_SLICE7_FRESH=0 TT_GEN_PREFILLS=3	60.392	60.284	60.481	93	PASS	target/perfloop/s7-fresh/two-A-abba.log
+2026-12-15 07:07	1797318152	1a58c0d4d57f	two	abba	s7-fresh	A	slice 7 landing candidate (1a58c0d): the fresh start alone	TT_SLICE7_FRESH=0 TT_GEN_PREFILLS=3	60.242	60.201	60.340	93	PASS	target/perfloop/s7-fresh/two-A-abba-2.log
+2026-12-15 07:12	1797318451	1a58c0d4d57f	two	abba	s7-fresh	B	slice 7 landing candidate (1a58c0d): the fresh start alone	TT_GEN_PREFILLS=3	60.393	60.248	60.483	93	PASS	target/perfloop/s7-fresh/two-B-abba-2.log
+2026-12-15 08:12	1797318861	bbe91e8a323e+dirty		gate	step278_inkling		gate set slice						PASS	target/perfloop/gates-slice/step278_inkling.log
+2026-12-15 08:31	1797322376	bbe91e8a323e+dirty		gate	silicon_tp_inkling		gate set slice						PASS	target/perfloop/gates-slice/silicon_tp_inkling.log
+2026-12-15 08:34	1797323488	bbe91e8a323e+dirty		gate	qwen4_four_layers		gate set slice						PASS	target/perfloop/gates-slice/qwen4_four_layers.log
+2026-12-15 08:53	1797323722	bbe91e8a323e+dirty		gate	silicon_serve_two_cards		gate set full						PASS	target/perfloop/gates-full/silicon_serve_two_cards.log
