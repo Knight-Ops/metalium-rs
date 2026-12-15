@@ -764,6 +764,16 @@ Through the loop tool on `e08d521` (two cards, three 56-token prefills a run; `r
   on the cards).
 - The tool on `e08d521` predated inkling-loop's B-A-first change, so this ABBA ran BAAB on both configurations; merged
   since (`ec2ff8b`).
+- **Landing gates** (`perfloop gates slice`, then `full --only conformance,step12_mnist`, on `baa8e57`):
+  - passed: Qwen4's four layers on two cards bit for bit (`1797347779`), `step263_qwen35_traced` (`1797348000`),
+    `step12_mnist` 8/8 (`1797352340`), Burn conformance (no unexpected result);
+  - failed at first: `step305_qwen4` and `step260_qwen35`, under `assert_native_model`. The models' zero initial
+    states went up inside `delta_rule_tt` before it entered the report, so they were counted as "(outside an op)"
+    (96 MiB on Qwen3.5-4B); the composition had uploaded them inside its first `float_mul`. Fixed (`c56de69`): the op
+    enters the report before its operands move.
+  - A rerun without a card reset failed again, because the card was left stuck: a weights upload's DMA descriptor
+    never finished, then a hang. After a reset, with the fix: `step305_qwen4` 4/4 (`1797358919`), `step260_qwen35`
+    2/2 (`1797359106`).
 
 ### 6.7 The prompt prefetch kept (2026-12-15)
 
