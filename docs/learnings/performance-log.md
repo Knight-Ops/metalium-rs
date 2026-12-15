@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: a prompt's n-gram rows prefetched, kept](#qwen4-35b-a3b-a-prompts-n-gram-rows-prefetched-kept-2026-12-15-cards-0-and-1) | 2026-12-15 | host threads read a cold prompt's n-gram rows when its prefill starts: cold 56-token prefill 1,303.7 -> 1,283.9 ms (-1.52%), two cards; decode unchanged within spread |
 | [Qwen4-35B-A3B: the delta rule as one op, kept (slice A)](#qwen4-35b-a3b-the-delta-rule-as-one-op-kept-slice-a-2026-12-15-cards-0-and-1) | 2026-12-15 | each DeltaNet layer's rule one op, the state in L1 across a step's or a chunk's tokens, bit for bit: two cards 72.52 -> 62.68 ms (-13.57%), prefill -8.9%; Qwen3.5-4B -8.8% decode, -22% prefill; the n-gram lookup's cold rows 4.5 -> 0.18 ms a step; the late input's bound 0.4% (not built) |
 | [Inkling 2 Mini: slice 7, a prompt started apart, the chunks' resets out, kept](#inkling-2-mini-slice-7-a-prompt-started-apart-the-chunks-resets-out-kept-2026-12-15-cards-0-and-1) | 2026-12-15 | the 56-token prefill -5.48% on two cards (2,082.8 ms), decode unchanged; N6 (cats with a gap) and the planned prefill chunk killed |
 | [Inkling 2 Mini: slice 6, narrow weights laid by column on their own channels, kept](#inkling-2-mini-slice-6-narrow-weights-laid-by-column-on-their-own-channels-kept-2026-12-15-cards-0-and-1) | 2026-12-15 | a weight of fewer columns than channels laid by column on a channel a column, its bytes once; the message gates' `z D` 288 read entries an op -> 24: one card -2.09% (55.0 ms), two -1.84% (60.3), prefill +0.23% |
@@ -998,6 +999,26 @@ release, `silicon_bench_models::qwen4_traced_generation` through the loop tool
 - **Found and fixed on the way:** a constant the session kept (C2''s zero row, C2r's mask) made in a capture that
   cannot pause went with its trace (`f0e0237`, cherry-picked onto inkling-loop as `e39ac43`; Inkling unchanged within
   spread).
+
+## Qwen4-35B-A3B: a prompt's n-gram rows prefetched, kept (2026-12-15, cards 0 and 1)
+
+[qwen4-loop.md](../plans/qwen4-loop.md) 6.7, the owner's replacement for the late input (slice B). When a prefill
+starts, the host hashes the prompt's n-gram ids and four detached threads read the rows from the SSD-resident table
+(ADR 0007), so each chunk's lookup finds them in the page cache; the uploaded bytes are unchanged. Performance
+contract, two cards, `qwen4_traced_generation` (three 56-token prefills a run), the rows evicted before each sample
+in both arms (`TT_PROBE_NGRAM_COLD=1`), ABBA through the loop tool on `5bb5363`:
+
+| Run | Arm | Cold prefill | Decode step |
+|---|---|--:|--:|
+| `1797350656` | B, prefetch | 1,283.751 ms | 59.624 ms |
+| `1797351148` | A, none | 1,303.241 ms | 59.378 ms |
+| `1797351528` | A, none | 1,304.095 ms | 59.067 ms |
+| `1797351910` | B, prefetch | 1,283.978 ms | 59.179 ms |
+
+- **Kept:** the cold prefill is -19.8 ms (-1.52%), the arms apart; decode +0.18 ms (+0.30%), spreads overlapping,
+  under the 0.5% line. It recovers ~20 of the cold prompt's ~30 ms.
+- The decode step is ~59.2 ms in both arms against slice A's 62.68 on `e08d521`: inkling-loop's slices 6 and 7 are
+  merged since (`ec2ff8b`); not taken apart.
 
 ## Qwen4-35B-A3B: the loop's baseline profile (2026-12-09, cards 0 and 1)
 

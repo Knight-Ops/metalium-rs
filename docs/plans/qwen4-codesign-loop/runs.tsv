@@ -15,5 +15,11 @@ date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
 2026-12-15 15:19	1797347779	baa8e5738be4		gate	qwen4_four_layers		gate set slice						PASS	target/perfloop/gates-slice/qwen4_four_layers.log
 2026-12-15 15:26	1797348000	baa8e5738be4		gate	step263_qwen35_traced		gate set slice						PASS	target/perfloop/gates-slice/step263_qwen35_traced.log
 2026-12-15 15:29	1797348377	baa8e5738be4		gate	step260_qwen35		gate set slice						FAIL	target/perfloop/gates-slice/step260_qwen35.log
+2026-12-15 16:12	1797350656	5bb536318f3c	two	abba	prompt-prefetch	B	slice B': a cold prompt's n-gram rows prefetched (target: the cold prefill)	TT_PROBE_NGRAM_COLD=1	59.624	59.028	62.005	93	PASS	target/perfloop/prompt-prefetch/two-B-abba.log
+2026-12-15 16:18	1797351148	5bb536318f3c	two	abba	prompt-prefetch	A	slice B': a cold prompt's n-gram rows prefetched (target: the cold prefill)	TT_PROBE_NGRAM_COLD=1 TT_NGRAM_PREFETCH=0	59.378	59.092	61.437	93	PASS	target/perfloop/prompt-prefetch/two-A-abba.log
+2026-12-15 16:25	1797351528	5bb536318f3c	two	abba	prompt-prefetch	A	slice B': a cold prompt's n-gram rows prefetched (target: the cold prefill)	TT_PROBE_NGRAM_COLD=1 TT_NGRAM_PREFETCH=0	59.067	58.960	59.328	93	PASS	target/perfloop/prompt-prefetch/two-A-abba-2.log
+2026-12-15 16:31	1797351910	5bb536318f3c	two	abba	prompt-prefetch	B	slice B': a cold prompt's n-gram rows prefetched (target: the cold prefill)	TT_PROBE_NGRAM_COLD=1	59.179	59.016	59.360	93	PASS	target/perfloop/prompt-prefetch/two-B-abba-2.log
 2026-12-15 16:32	1797352340	baa8e5738be4+dirty		gate	step12_mnist		gate set full						PASS	target/perfloop/gates-full/step12_mnist.log
 2026-12-15 16:40		baa8e5738be4+dirty		gate	conformance		gate set full						PASS	target/perfloop/gates-full/conformance.log
+2026-12-15 18:21	1797358919	baa8e5738be4+dirty		gate	step305_qwen4		slice A landing: rerun after the report fix (delta rule charges its uploads), card reset first						PASS 4/4	target/silicon/1797358919.log
+2026-12-15 18:25	1797359106	baa8e5738be4+dirty		gate	step260_qwen35		slice A landing: rerun after the report fix						PASS 2/2	target/silicon/1797359106.log

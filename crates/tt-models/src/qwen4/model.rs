@@ -898,6 +898,16 @@ impl<B: Backend> FixedShapeDecoder<B> for Qwen4<B> {
         }
     }
 
+    fn prefetch_host_rows(&self, tokens: &[i32]) {
+        if self.host_rows() == 0 {
+            return;
+        }
+        if let Some(table) = &self.table {
+            let ids = self.hash.ids(&mut self.hash.context(), &host_ids(tokens));
+            table.clone().prefetch(ids);
+        }
+    }
+
     fn host_input(&self, history: &[i32], tokens: &[i32]) -> Vec<f32> {
         let table = self.table.as_ref().expect("the n-gram table");
         let mut context = self.hash.context_after(&host_ids(history));

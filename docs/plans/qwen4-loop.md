@@ -764,3 +764,31 @@ Through the loop tool on `e08d521` (two cards, three 56-token prefills a run; `r
   on the cards).
 - The tool on `e08d521` predated inkling-loop's B-A-first change, so this ABBA ran BAAB on both configurations; merged
   since (`ec2ff8b`).
+- **Landing gates** (`perfloop gates slice`, then `full --only conformance,step12_mnist`, on `baa8e57`):
+  - passed: Qwen4's four layers on two cards bit for bit (`1797347779`), `step263_qwen35_traced` (`1797348000`),
+    `step12_mnist` 8/8 (`1797352340`), Burn conformance (no unexpected result);
+  - failed at first: `step305_qwen4` and `step260_qwen35`, under `assert_native_model`. The models' zero initial
+    states went up inside `delta_rule_tt` before it entered the report, so they were counted as "(outside an op)"
+    (96 MiB on Qwen3.5-4B); the composition had uploaded them inside its first `float_mul`. Fixed (`c56de69`): the op
+    enters the report before its operands move.
+  - A rerun without a card reset failed again, because the card was left stuck: a weights upload's DMA descriptor
+    never finished, then a hang. After a reset, with the fix: `step305_qwen4` 4/4 (`1797358919`), `step260_qwen35`
+    2/2 (`1797359106`).
+
+### 6.7 The prompt prefetch kept (2026-12-15)
+
+When a prefill starts, `Qwen4::prefetch_host_rows` hashes the prompt's n-gram ids and four detached host threads read
+those rows (`NgramTable::prefetch`), so each chunk's lookup finds them in the page cache. The bytes uploaded are
+unchanged; only when they are read changes. ABBA on two cards on `5bb5363` (B A first, cold rows in both arms,
+`TT_PROBE_NGRAM_COLD=1`; `runs.tsv`):
+
+| | B (prefetch) | A (none) | delta |
+|---|--:|--:|--:|
+| 56-token prefill, cold rows (`1797350656`-`1797351910`) | 1,283.8 / 1,284.0 ms | 1,303.2 / 1,304.1 ms | **-19.8 ms (-1.52%)**, spreads 1-4 ms, apart |
+| decode step | 59.624 / 59.179 ms | 59.378 / 59.067 ms | +0.18 ms (+0.30%), spreads overlap: under the 0.5% line |
+
+- **Kept**, on by default (`TT_NGRAM_PREFETCH` deleted). It recovers ~20 ms of the cold prompt's ~30 ms; the rest is
+  the first chunk's own rows, which its lookup reads before the threads get ahead.
+- With warm rows the prefetch reads resident pages only (896 rows); not A/B'd separately.
+- The decode step in both arms is ~59.2 ms against slice A's 62.68 on `e08d521`: the tree has inkling-loop's slices 6
+  and 7 since (`ec2ff8b`). The difference was not taken apart.
