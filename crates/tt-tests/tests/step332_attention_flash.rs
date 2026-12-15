@@ -192,7 +192,20 @@ fn flash_attention_is_its_composition_bit_for_bit() {
             // ... and tile rows of them, whole tiles (two a head), BF16 on silicon.
             (4, 2, 128, 512, 64, [0, 400], false),
             (2, 1, 128, 512, 32, [100, 480], bf16),
-        ] {
+        ]
+        .into_iter()
+        // Long caches on silicon (ttsim would take hours): Inkling's 24 heads over 8, a decode
+        // step and a chunk at 4,096 and 8,192 positions, BF16 as its cache is kept.
+        .chain(
+            [
+                (24, 8, 128, 4096, 1, [0, 4000], true),
+                (24, 8, 128, 4096, 32, [0, 4050], true),
+                (24, 8, 128, 8192, 1, [3000, 8100], true),
+                (24, 8, 128, 8192, 32, [0, 8192], false),
+            ]
+            .into_iter()
+            .filter(|_| cfg!(feature = "silicon")),
+        ) {
             seed += 10;
             let c = case(&d, heads, kv, dim, len, t, seen, seed, bf16);
             let (fused, ran) = run(&c, true);

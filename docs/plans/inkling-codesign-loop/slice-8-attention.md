@@ -111,3 +111,42 @@ several times. The 64-position bench may not regress more than 0.5%.
 ## Results
 
 (filled in as items land)
+
+### Progress (2026-12-15)
+
+- [x] **Item 1, the op and the composition** (`opt/slice-8`: 5ea9d99, 49b8181).
+  `tt_models::attention_sinks::attention_sinks_flash` is the specification model. It is the composition above in
+  Burn's ops, within a derived bound of the exact attention on burn-flex
+  (`flash_blocks_are_the_attention_within_their_roundings`).
+  - The block part is one op: `burn_tt::attention_partials` → `Session::attention_partials` →
+    `tt_kernels::attention::attention_partials` (`Softmax::BiasPartials`). Each job covers one key/value head and
+    one block: `q K_b^T`, read untransposed and transposed by the unpacker; scale; bias; mask; `m_b` clamped at
+    `-f32::MAX`; `p_b`; `l_b`; `P V_b`. Its result is one `[rows, dv + 64]` tensor, with `m_b` at column `dv` and
+    `l_b` at `dv + 32`.
+  - On `Tt` it is a custom op in the fusion stream. The single-card, tensor-parallel (replicated) and simulator
+    engines each implement it.
+  - **Deviation from item 1 as written:** the combine runs in Burn's ops (max, exp, products, two sums over the
+    blocks as rows, a division), not as a second job. The sums run over rows, so they are in block order from
+    `+0.0`, as stated. A combine op is the follow-up if the profile shows those ops costing.
+  - Inkling attends through it (`inkling.rs`, `attention_sinks_flash`).
+- [x] **Item 2, chunks through the op** (e72b06d, ad6d8ee). The mask can be:
+  - `[1, 1, t, l]`: a chunk's rows, each with its own causal end;
+  - `[1, 1, groups t, l]`: every query row its own mask, which Qwen4's selected attention needs;
+  - `[1, 1, 1, l]`: one row shared by every row.
+
+  When `t` is a multiple of 32, a job is one tile row of 32 rows, read with `READ_RUN` and written with `WRITE_RUN`
+  as whole tiles. Its list stays short at any `t`; read row by row, a 32-row job would need about 1,360 entries
+  against `LIST_MAX` 512. Smaller `t` keeps face-row reads: a key/value head's rows per job, or each query head's
+  `t` rows when those do not fit one list.
+
+  The compositions mask the scores as they lie (`[.., t, l]`) and only then cut them into blocks with a float
+  swap. A Bool swap would run on the host.
+- Gates passed:
+  - `step332_attention_flash` (ttsim): decode rows (`m` 3 and 24, `d` 32/64/128, 64 to 1,024 positions); a block
+    all masked; nothing seen; chunk rows by face rows and by tile rows; each row its own mask at 16 heads over 2,
+    `d` 256. All bit for bit, and the report shows the op ran. Silicon-only cases at 4,096 and 8,192 positions with
+    a BF16 cache are written but not yet run.
+  - `step281` and `step209` (ttsim) are unchanged.
+  - The negative control: today's attention gives other bits on the same operands.
+- [ ] Silicon: step332, `step278_inkling` against HuggingFace, new digests, and the long bench B A.
+- [ ] Items 3 to 6.
