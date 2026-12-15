@@ -2150,6 +2150,7 @@ mod tests {
         }
         Capture {
             epoch: 0,
+            serial: 0,
             barriers_base: 0,
             barriers: target,
             barrier_ops: total,

@@ -1222,6 +1222,8 @@ pub struct Session<T: Transport> {
     /// Finished traces, by number.
     pub(crate) traces: std::collections::HashMap<u64, trace::Trace>,
     next_trace: u64,
+    /// Captures begun, each its [`trace::Capture::serial`].
+    captures_begun: u64,
     /// Moves on whenever a tile's state is lost -- a reset, a mover restart --
     /// which every trace captured before is [`TraceError::Stale`] against.
     epoch: u64,
@@ -1541,6 +1543,12 @@ struct DramState {
     /// The masks a short-row softmax's padding is zeroed by ([`Session::softmax_mask`]), one per
     /// `[rows, cols]`, kept for as long as GDDR is.
     softmax_masks: Vec<([usize; 2], DramTensor)>,
+    /// The same constants made in a capture that cannot pause, by its serial: each is written by
+    /// one of that trace's ops (and may live in L1 under its plan), so it serves that capture
+    /// alone and goes with it (`step325_delta_rule::the_composition_is_right_after_dropped_traces`,
+    /// 2026-12-15: a gather after the trace read its padding from a freed row).
+    capture_zero_rows: Vec<(u64, usize, tensor::Elem, DramTensor)>,
+    capture_softmax_masks: Vec<(u64, [usize; 2], DramTensor)>,
     /// [`tensor::probe_contiguous_b`]'s scratch: each weight stream's region, by the unit that reads
     /// it and the record's header (its slots zeroed) and `B` reference, as `(channel, offset)`.
     /// Kept, never freed, for as long as GDDR is: an op lowered again reads the same bytes.
@@ -3358,6 +3366,7 @@ impl<T: Transport> Session<T> {
             capture: None,
             traces: Default::default(),
             next_trace: 0,
+            captures_begun: 0,
             epoch: 0,
             recoveries: 0,
             _cleanup: Vec::new(),
@@ -3855,6 +3864,8 @@ impl<T: Transport> Session<T> {
             w4,
             zero_rows: Vec::new(),
             softmax_masks: Vec::new(),
+            capture_zero_rows: Vec::new(),
+            capture_softmax_masks: Vec::new(),
             contiguous_b: std::collections::HashMap::new(),
         });
         // Measured block choices made by earlier processes of the same build, under the same
@@ -7071,8 +7082,10 @@ impl<T: Transport> Session<T> {
             .collect();
         // What was planned before the capture is no captured op's.
         crate::l1::take_planned_top();
+        self.captures_begun += 1;
         self.capture = Some(trace::Capture {
             epoch: self.epoch,
+            serial: self.captures_begun,
             barriers_base: self.barriers,
             barriers: 0,
             barrier_ops: 0,
@@ -12548,12 +12561,24 @@ impl<T: Transport> Session<T> {
     /// (34 us of every replayed SmolLM2 layer's attention, twice:
     /// `docs/completed-plans/replay-fixed-cost.md`). The caller must not free it.
     fn zero_row(&mut self, cols: usize, elem: tensor::Elem) -> Result<DramTensor, TensorError> {
-        let kept = &self.dram_state()?.zero_rows;
-        if let Some((_, _, z)) = kept.iter().find(|(c, e, _)| (*c, *e) == (cols, elem)) {
+        let serial = self.capture.as_ref().map(|c| c.serial);
+        let dram = self.dram_state()?;
+        // A capture's own constants serve it alone: those of a capture no longer in progress go.
+        dram.capture_zero_rows.retain(|r| Some(r.0) == serial);
+        let kept = dram.zero_rows.iter().map(|(c, e, z)| (*c, *e, z));
+        let mine = dram
+            .capture_zero_rows
+            .iter()
+            .map(|(_, c, e, z)| (*c, *e, z));
+        if let Some((_, _, z)) = kept.chain(mine).find(|&(c, e, _)| (c, e) == (cols, elem)) {
             return Ok(z.clone());
         }
         let z = self.metadata(&vec![0; cols], [1, cols], elem)?;
-        self.dram_state()?.zero_rows.push((cols, elem, z.clone()));
+        let dram = self.dram_state()?;
+        match serial {
+            Some(serial) => dram.capture_zero_rows.push((serial, cols, elem, z.clone())),
+            None => dram.zero_rows.push((cols, elem, z.clone())),
+        }
         Ok(z)
     }
 
@@ -12563,10 +12588,14 @@ impl<T: Transport> Session<T> {
     /// writes it again), else in the capture. The caller must not free it.
     fn softmax_mask(&mut self, rows: usize, cols: usize) -> Result<DramTensor, TensorError> {
         let kept = |s: &mut Self| -> Result<Option<DramTensor>, TensorError> {
-            Ok(s.dram_state()?
-                .softmax_masks
-                .iter()
-                .find(|(dims, _)| *dims == [rows, cols])
+            let serial = s.capture.as_ref().map(|c| c.serial);
+            let dram = s.dram_state()?;
+            dram.capture_softmax_masks.retain(|m| Some(m.0) == serial);
+            let kept = dram.softmax_masks.iter().map(|(d, m)| (*d, m));
+            let mine = dram.capture_softmax_masks.iter().map(|(_, d, m)| (*d, m));
+            Ok(kept
+                .chain(mine)
+                .find(|(d, _)| *d == [rows, cols])
                 .map(|(_, m)| m.clone()))
         };
         if let Some(m) = kept(self)? {
@@ -12575,9 +12604,15 @@ impl<T: Transport> Session<T> {
         let make = |s: &mut Self| -> Result<DramTensor, TensorError> {
             let words = tensor::softmax_short_mask_words(rows, cols);
             let m = s.metadata(&words, [rows, cols], tensor::Elem::F32)?;
-            s.dram_state()?
-                .softmax_masks
-                .push(([rows, cols], m.clone()));
+            // As `zero_row`'s: made in a capture, it is that trace's alone.
+            let serial = s.capture.as_ref().map(|c| c.serial);
+            let dram = s.dram_state()?;
+            match serial {
+                Some(serial) => dram
+                    .capture_softmax_masks
+                    .push((serial, [rows, cols], m.clone())),
+                None => dram.softmax_masks.push(([rows, cols], m.clone())),
+            }
             Ok(m)
         };
         match &self.capture {
