@@ -148,5 +148,44 @@ several times. The 64-position bench may not regress more than 0.5%.
     a BF16 cache are written but not yet run.
   - `step281` and `step209` (ttsim) are unchanged.
   - The negative control: today's attention gives other bits on the same operands.
+- [x] **Inkling's arithmetic is decided by the cache length** (58e3f35):
+  `tt_models::attention_sinks::attention_sinks_by_length`.
+  - Up to `FLASH_PAST` = 512 positions it is one softmax, today's bits. The decode step's one op reaches 800
+    positions with a BF16 cache (544 F32), and 512 is the largest step bucket within that.
+  - Past 512 it is flash-style blocks.
+  - Why: combining the blocks in Burn's ops costs about 12 small ops a layer. At 10 to 20 µs an op in the decode
+    trace (profile 1797356496), that is roughly 2.5 ms a step at every length, against one fused op today.
+  - The choice depends only on `l`, so every backend computes the same arithmetic. The 64-position bench keeps its
+    digest.
 - [ ] Silicon: step332, `step278_inkling` against HuggingFace, new digests, and the long bench B A.
 - [ ] Items 3 to 6.
+
+### Findings while measuring (2026-12-15)
+
+- **The 8192 baseline (run 1797359862, two cards, BFP8, before this slice) did not finish.**
+  - Building the traces took 3,152 s; capturing the chunk trace alone took 1,133 s.
+  - The 3,600 s fork timeout then stopped it during the 8,000-token prefill, so there are no prefill or long-decode
+    numbers.
+  - Its short decode step is 60.39 ms, the same as with a 4,096 cache (60.44, run 1797348718). That step does not
+    grow with the allocated cache.
+- **Where the host's build time goes** (profile 1797356496, 4,096 cache):
+  - Job lists written over PCIe: `List` 297 s for 6.38 M lists, and `Enqueue` 419 s.
+  - By Burn op: `float_scatter_nd` 515 s (358 ms a job), `float_cat` 474 s, `float_reshape` 284 s,
+    `float_mask_fill` 115 s.
+  - The cat, reshape and mask fill are mostly the composition attention at the 4,096 bucket, which flash replaces.
+  - The scatter's device time is small (46 µs an op in the chunk trace), so its cost is host-side. Whether item 6
+    is still needed is decided after measuring with this slice.
+- **Item 3 as written needs a mover change.**
+  - `record::GATHER_INDEXED` refuses `GATHER` flag bit 1 (B transposed).
+  - `GATHER_B_UNPACK_TRANSPOSE`, which the key read uses, requires bit 1.
+  - So index-moved keys need the B mover to accept bit 1 together with the unpack transpose. That is a firmware
+    change, with the mover's read gates (`step172`, `step173`).
+  - The alternative, with no firmware change, is a ring cache for the sliding layers, which make up 5 of every 6
+    layers: 1,280 slots (5 blocks of 256, a window of 1,024 plus a chunk of up to 256), position `p` written at
+    slot `p mod 1280`.
+    - Below 1,280 positions the layout is today's.
+    - Past it, the slots' positions, mask and bias distances come from the query positions on the card
+      (`RelativeIndex` with the slots' positions in place of `arange(len)`).
+    - Its cost: keys sit in ring order once it wraps, so the blocks' sums run in slot order. That is a further
+      arithmetic change, deterministic, and only in the flash regime.
+    - **For the owner.**
