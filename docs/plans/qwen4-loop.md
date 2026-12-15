@@ -692,3 +692,11 @@ negative control (one head's decay one ulp off) moves that head alone.
 claims zero from a stale kept zero row (`step325_delta_rule::the_composition_is_right_after_dropped_traces`,
 ignored, reported to inkling-loop): the composition's `k^T d` wrong in 2,123 of 18,432 values. The one op takes no row
 gather.
+
+**The chunk form (2026-12-15, `qwen4-chunk`):** a prompt chunk's tokens run in order inside the one op, each head's
+state in L1 across them (a token's gather waits for the previous token's kernels within a job:
+`Session::execution_groups`, `op::RELEASED`). `GatedDeltaNet::forward` takes it for every chunk (padding rows decay
+1 and write 0, as the composition's). `step325` on ttsim: chunks of 4 and 3 tokens bit for bit the composition; the
+state the exact model's with `k S` the card's plain product (over five tokens the group adder's model, a few ulps off
+`k S`, moved one column of one head by up to 294 ulps); traced, **a 4-token chunk 2 ops against the composition's
+36-48**.

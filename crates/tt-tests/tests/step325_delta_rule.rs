@@ -18,6 +18,11 @@
 //! - **Traced, in place:** the op writes the state the capture owns (no write-back `copy_into`), one
 //!   op a step against the composition's 12-16 (`MEASURE`), its replays the eager op's steps and
 //!   their states the exact model's.
+//! - **A prompt chunk's tokens in one op**, the state in L1 across them: chunks of 4 and 3 tokens
+//!   (the last two rows padding, decay 1 and write strength 0) bit for bit the composition, signed
+//!   zeros and subnormals included, every state the exact model's with `k S` the card's plain
+//!   product (`exact_state_with`) and every output within its bound; traced, a 4-token chunk is
+//!   one op against the composition's 36-48, its replays the eager op's.
 //!
 //! **Negative control:** the op with one head's decay one ulp off leaves that head's state
 //! different from the composition's, so equal bits above say each head took its own decay.
@@ -246,6 +251,47 @@ fn exact_state(case: Case, s: &[f32], x: &Token) -> Vec<f32> {
     next
 }
 
+/// A row times a matrix (`[kd]` by `[kd, vd]`), as some device computes it.
+type Product<'a> = dyn Fn(&[f32], &[f32]) -> Vec<f32> + 'a;
+
+/// [`exact_state`] with each head's `k S` from `product` (the card's own plain product of the same
+/// operands) where the group adder's model is a few ulps off: over a chunk's tokens one such ulp
+/// in `p` can survive `v - k S` and move a column of the state (2026-12-15: 128 values of one
+/// head after five tokens). The element-wise steps and the `K` = 1 update stay the exact model's.
+fn exact_state_with(case: Case, s: &[f32], x: &Token, product: &Product<'_>) -> Vec<f32> {
+    use tt_kernels::kind::{ADD, MUL, SUB};
+    let Case { vh, kh, kd, vd } = case;
+    let mut next = Vec::with_capacity(s.len());
+    for h in 0..vh {
+        let k = &x.k[h / (vh / kh) * kd..][..kd];
+        let state = &s[h * kd * vd..][..kd * vd];
+        let decay = vec![x.decay[h]; kd];
+        let s1 = reference_op(MUL, [0.0; 2], Broadcast::Col, &[state, &decay], kd, vd);
+        let p = product(k, &s1);
+        let d0 = reference_op(
+            SUB,
+            [0.0; 2],
+            Broadcast::None,
+            &[&x.v[h * vd..][..vd], &p],
+            1,
+            vd,
+        );
+        let d = reference_op(MUL, [0.0; 2], Broadcast::Col, &[&d0, &[x.beta[h]]], 1, vd);
+        let outer: Vec<f32> = (0..kd * vd)
+            .map(|i| dot(&[k[i / vd]], &[d[i % vd]], MEASURED).0)
+            .collect();
+        next.extend(reference_op(
+            ADD,
+            [0.0; 2],
+            Broadcast::None,
+            &[&s1, &outer],
+            kd,
+            vd,
+        ));
+    }
+    next
+}
+
 /// `x` with its mantissa cut to `bits` (TF32 in `SrcB`: 10; in `SrcA`, whose bit 13 no fidelity
 /// phase reads: 9).
 fn cut(x: f32, bits: u32) -> f64 {
@@ -328,6 +374,91 @@ fn the_op_is_within_an_exact_model_and_the_composition_bit_for_bit() {
     });
 }
 
+/// The tokens in chunks of `sizes` rows from `init`, each chunk one step, by the one op (`one`)
+/// or the composition: each chunk's outputs (`[t, vh, vd]`) and the state after it.
+fn chunks<B: Backend>(
+    case: Case,
+    d: &B::Device,
+    init: &[f32],
+    xs: &[Token],
+    sizes: &[usize],
+    one: bool,
+) -> Run {
+    let Case { vh, kh, kd, vd } = case;
+    let mut s = upload::<B, 4>(init, [1, vh, kd, vd], d);
+    let mut run = Run::default();
+    let mut at = 0;
+    for &t in sizes {
+        let part = &xs[at..at + t];
+        at += t;
+        let cat = |f: &dyn Fn(&Token) -> &Vec<f32>| -> Vec<f32> {
+            part.iter().flat_map(|x| f(x).iter().copied()).collect()
+        };
+        let q = upload::<B, 4>(&cat(&|x| &x.q), [1, t, kh, kd], d);
+        let k = upload::<B, 4>(&cat(&|x| &x.k), [1, t, kh, kd], d);
+        let v = upload::<B, 4>(&cat(&|x| &x.v), [1, t, vh, vd], d);
+        let decay = upload::<B, 3>(&cat(&|x| &x.decay), [1, t, vh], d);
+        let beta = upload::<B, 3>(&cat(&|x| &x.beta), [1, t, vh], d);
+        let out = if one {
+            let (out, next) = burn_tt::delta_rule(&s, &q, &k, &v, &decay, &beta)
+                .expect("the one op takes a chunk");
+            s = next;
+            out
+        } else {
+            delta_rule_composed(&mut s, q, k, v, decay, beta)
+        };
+        run.outs.push(bits(&host(out)));
+        run.states.push(bits(&host(s.clone())));
+    }
+    run
+}
+
+#[test]
+fn a_chunk_s_tokens_are_the_composition_and_the_exact_model() {
+    with_device(config(), |d| {
+        for (i, &case) in CASES.iter().enumerate() {
+            let mut xs = tokens(case, 71 + i as u64, 7);
+            // The second chunk's last two rows are padding: decay 1, write strength 0.
+            for x in &mut xs[5..] {
+                x.decay.iter_mut().for_each(|v| *v = 1.0);
+                x.beta.iter_mut().for_each(|v| *v = 0.0);
+            }
+            let sizes = [4, 3];
+            for specials in [false, true] {
+                let init = state(case, 41 + i as u64, specials);
+                let one = chunks::<TtBackend>(case, &d, &init, &xs, &sizes, true);
+                let composed = chunks::<TtBackend>(case, &d, &init, &xs, &sizes, false);
+                assert_eq!(one, composed, "{case:?} (specials {specials}): chunks");
+                if specials {
+                    continue;
+                }
+                // The exact model token after token, `k S` the card's plain product; the outputs
+                // within their bound.
+                let product = |k: &[f32], s1: &[f32]| -> Vec<f32> {
+                    let a = upload::<TtBackend, 2>(k, [1, case.kd], &d);
+                    let b = upload::<TtBackend, 2>(s1, [case.kd, case.vd], &d);
+                    host(a.matmul(b))
+                };
+                let mut s = init.clone();
+                let (mut t, row) = (0, case.vh * case.vd);
+                for (c, &size) in sizes.iter().enumerate() {
+                    for r in 0..size {
+                        s = exact_state_with(case, &s, &xs[t], &product);
+                        let card: Vec<f32> = one.outs[c][r * row..][..row]
+                            .iter()
+                            .map(|&b| f32::from_bits(b))
+                            .collect();
+                        outputs_within_bound(case, &s, &xs[t], &card);
+                        t += 1;
+                    }
+                    assert_eq!(one.states[c], bits(&s), "{case:?} chunk {c}: the state");
+                }
+            }
+            eprintln!("{case:?}: chunks of 4 and 3 (2 padding rows) bit for bit");
+        }
+    });
+}
+
 #[test]
 fn on_fusion_the_op_is_tt_backend_s_bit_for_bit() {
     with_device(config(), |d| {
@@ -363,6 +494,19 @@ fn traced<B: TracedBackend>(
     xs: &[Token],
     one: bool,
 ) -> (Run, Vec<OpRecord>) {
+    traced_chunks::<B>(case, d, init, xs, 1, one)
+}
+
+/// [`traced`] with `t` tokens a replay (a prompt chunk's): `xs` in chunks of `t`, each chunk's
+/// outputs `[t, vh, vd]` and the state after it.
+fn traced_chunks<B: TracedBackend>(
+    case: Case,
+    d: &burn_tt::TtDevice,
+    init: &[f32],
+    xs: &[Token],
+    t: usize,
+    one: bool,
+) -> (Run, Vec<OpRecord>) {
     let Case { vh, kh, kd, vd } = case;
     burn_tt::set_delta_rule_one_op(one);
     let shape = [1, vh, kd, vd];
@@ -370,21 +514,38 @@ fn traced<B: TracedBackend>(
     let state = upload::<B, 4>(&zeros, shape, d);
     let st = native(state.clone());
     st.ensure_resident();
-    // The token's operands as one input row: `q`, `k`, `v`, `decay`, `beta`.
-    let width = 2 * kh * kd + vh * vd + 2 * vh;
-    let row = |x: &Token| -> Vec<f32> { [&x.q[..], &x.k, &x.v, &x.decay, &x.beta].concat() };
-    let input = upload::<B, 2>(&row(&xs[0]), [1, width], d);
+    // A chunk's operands as one input row: every token's `q`, then `k`, `v`, `decay`, `beta`.
+    let width = t * (2 * kh * kd + vh * vd + 2 * vh);
+    let row = |part: &[Token]| -> Vec<f32> {
+        let field = |f: &dyn Fn(&Token) -> &Vec<f32>| -> Vec<f32> {
+            part.iter().flat_map(|x| f(x).iter().copied()).collect()
+        };
+        [
+            field(&|x| &x.q),
+            field(&|x| &x.k),
+            field(&|x| &x.v),
+            field(&|x| &x.decay),
+            field(&|x| &x.beta),
+        ]
+        .concat()
+    };
+    let input = upload::<B, 2>(&row(&xs[..t]), [1, width], d);
     let ip = native(input.clone());
     ip.ensure_resident();
     let mut set = SharedStateTraces::<usize>::new(vec![st]).unwrap();
     set.capture(0, &[&ip], || {
         let mut s = state.clone();
-        let part = |from: usize, n: usize| input.clone().slice([0..1, from..from + n]);
-        let q = part(0, kh * kd).reshape([1, 1, kh, kd]);
-        let k = part(kh * kd, kh * kd).reshape([1, 1, kh, kd]);
-        let v = part(2 * kh * kd, vh * vd).reshape([1, 1, vh, vd]);
-        let decay = part(2 * kh * kd + vh * vd, vh).reshape([1, 1, vh]);
-        let beta = part(2 * kh * kd + vh * vd + vh, vh).reshape([1, 1, vh]);
+        let mut at = 0;
+        let mut part = |n: usize| {
+            let x = input.clone().slice([0..1, at..at + n]);
+            at += n;
+            x
+        };
+        let q = part(t * kh * kd).reshape([1, t, kh, kd]);
+        let k = part(t * kh * kd).reshape([1, t, kh, kd]);
+        let v = part(t * vh * vd).reshape([1, t, vh, vd]);
+        let decay = part(t * vh).reshape([1, t, vh]);
+        let beta = part(t * vh).reshape([1, t, vh]);
         let out = match burn_tt::delta_rule(&s, &q, &k, &v, &decay, &beta) {
             Some((out, next)) => {
                 s = next;
@@ -399,11 +560,11 @@ fn traced<B: TracedBackend>(
     init.ensure_resident();
     set.write_state(&[init]).unwrap();
     let mut run = Run::default();
-    for x in xs {
+    for part in xs.chunks(t) {
         let out = set
             .get(0)
             .unwrap()
-            .run(vec![InputPayload::F32(row(x))])
+            .run(vec![InputPayload::F32(row(part))])
             .unwrap();
         run.outs.push(match &out[0] {
             burn_tt::OutputPayload::F32(v) => bits(v),
@@ -459,6 +620,24 @@ fn traced_the_op_writes_its_state_in_place_bit_for_bit() {
                 count(&one_ops, |w| w.starts_with("copy_into")),
                 0,
                 "{case:?}: the state written in place needs no write-back"
+            );
+            // A prompt chunk's trace: four tokens a replay, the last chunk's last two padding.
+            let mut xs8 = tokens(case, 61 + i as u64, 8);
+            for x in &mut xs8[6..] {
+                x.decay.iter_mut().for_each(|v| *v = 1.0);
+                x.beta.iter_mut().for_each(|v| *v = 0.0);
+            }
+            let (one4, one4_ops) = traced_chunks::<TtBackend>(case, &d, &init, &xs8, 4, true);
+            let eager4 = chunks::<TtBackend>(case, &d, &init, &xs8, &[4, 4], true);
+            assert_eq!(
+                one4, eager4,
+                "{case:?}: a chunk's replays against the eager op's"
+            );
+            let (_, composed4_ops) = traced_chunks::<TtBackend>(case, &d, &init, &xs8, 4, false);
+            eprintln!(
+                "MEASURE {case:?}: a 4-token chunk {} ops against the composition's {}",
+                one4_ops.len(),
+                composed4_ops.len()
             );
             eprintln!(
                 "MEASURE {case:?}: {} ops a step against the composition's {}",

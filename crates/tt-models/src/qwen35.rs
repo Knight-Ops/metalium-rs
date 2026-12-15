@@ -761,13 +761,11 @@ impl<B: Backend> GatedDeltaNet<B> {
         );
         let k = Self::unit(split(key_dim, 2 * key_dim, kh, kd), &self.k_scale, 1.0);
         let v = split(2 * key_dim, 2 * key_dim + value_dim, vh, vd);
-        // A decode step's rule as one op on the card, each head's state through L1 once and the
-        // key heads read for their value heads, not widened (`burn_tt::delta_rule`); bit for bit
-        // the composition, which runs wherever it does not apply.
-        let one = (t == 1 && padding.is_none())
-            .then(|| burn_tt::delta_rule(s, &q, &k, &v, &decay, &beta))
-            .flatten();
-        let out = match one {
+        // The rule as one op on the card, each head's state through L1 once for every token (a
+        // chunk's padding rows decay 1 and write 0, as here) and the key heads read for their
+        // value heads, not widened (`burn_tt::delta_rule`); bit for bit the composition, which
+        // runs wherever it does not apply.
+        let out = match burn_tt::delta_rule(s, &q, &k, &v, &decay, &beta) {
             Some((out, next)) => {
                 *s = next;
                 out

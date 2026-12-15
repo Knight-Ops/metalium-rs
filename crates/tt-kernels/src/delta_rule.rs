@@ -1,6 +1,7 @@
-//! The Gated DeltaNet's delta rule for one token, as one op: each value head's recurrent state
-//! read into L1 once, carried through the rule's six steps there, and written back once
-//! (`docs/plans/qwen4-loop.md` section 6.4, slice A).
+//! The Gated DeltaNet's delta rule for a decode step's token or a prompt chunk's tokens, as one
+//! op: each value head's recurrent state read into L1 once, carried through the rule's six steps
+//! for every token in order there, and written back once (`docs/plans/qwen4-loop.md` section
+//! 6.4, slice A).
 //!
 //! For value head `h` with state `S` (`[kd, vd]` F32), its key head's `q` and `k` (`[kd]`), its
 //! `v` (`[vd]`), decay `a` and write strength `b`, the op is the composition
@@ -39,19 +40,26 @@ use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::Broadcast;
 use crate::tensor::{block_ref, DramAlloc, DramTensor, Elem, Result, Step, TensorError, Work};
 
-/// One value head's operands, each the first element of its block or row: `s` its `[kd, vd]`
-/// state (whole tiles, in `s` and in `s_out`), `q` and `k` its key head's rows (`kd` values), `v`
-/// its row (`vd` values), `decay` and `beta` one value each, and `o` where its output row (`vd`
-/// values) goes.
+/// One token's operands of one value head, each the first element of its row: `q` and `k` its
+/// key head's rows (`kd` values), `v` its row (`vd` values), `decay` and `beta` one value each,
+/// and `o` where its output row (`vd` values) goes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Item {
-    pub s: [usize; 2],
+pub struct Rows {
     pub q: [usize; 2],
     pub k: [usize; 2],
     pub v: [usize; 2],
     pub decay: [usize; 2],
     pub beta: [usize; 2],
     pub o: [usize; 2],
+}
+
+/// One value head: `s` the first element of its `[kd, vd]` state (whole tiles, in `s` and in
+/// `s_out`), and each token's rows in order. A chunk's padding rows are tokens whose decay is 1
+/// and write strength 0, as the composition takes them.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Item {
+    pub s: [usize; 2],
+    pub tokens: Vec<Rows>,
 }
 
 /// A job's tile slots in the data arena.
@@ -257,9 +265,113 @@ fn face_row(r: usize, half: usize) -> u64 {
     TILE_DATA + ((2 * (r / 16) + half) * 1024 + (r % 16) * 64) as u64
 }
 
-/// The delta rule's step for one token over the value heads of `items` (see the module
-/// documentation), as one op: each head's output row into a new `[out_rows, out_cols]` F32
-/// tensor (its padding undefined), each head's state into `s_out` where given (`s` itself, in
+/// One token's reads for one head into its job's slots: its `q`, `k` and `v` rows into row 0 of
+/// their slots (the other rows zero), its decay and write strength down column 0 of theirs, and
+/// `k` as a column (the other columns zero).
+fn token_gather(
+    [q, k, v, decay, beta]: [&DramTensor; 5],
+    x: &Rows,
+    at: Slots,
+    [kt, vt]: [usize; 2],
+) -> Vec<[u32; 8]> {
+    let mut gather: Vec<[u32; 8]> = Vec::new();
+    // A row of `n` tiles into row 0 of the slots at `dst`, its other rows zero.
+    let mut row_into = |t: &DramTensor, [r, c]: [usize; 2], n: usize, dst: u64| {
+        let rr = r % 32;
+        for kk in 0..n {
+            let src = t.tile(r / 32, c / 32 + kk);
+            gather.push([
+                op::FILL,
+                0,
+                fill::param(1, 32),
+                slot(dst, kk) as u32,
+                0,
+                0,
+                0,
+                0,
+            ]);
+            for half in 0..2 {
+                gather.push([
+                    op::READ,
+                    src.channel().index() as u32,
+                    ((2 * kk + half) % tt_isa::dram::PORTS as usize) as u32,
+                    (src.offset() + face_row(rr, half)) as u32,
+                    (slot(dst, kk) + face_row(0, half)) as u32,
+                    64,
+                    0,
+                    0,
+                ]);
+            }
+        }
+    };
+    row_into(q, x.q, kt, at.q);
+    row_into(k, x.k, kt, at.k);
+    row_into(v, x.v, vt, at.v);
+    // One value down column 0 of the tile at `dst` (its other columns zero), through the face row
+    // holding it, read into `stage`.
+    let mut column_of = |t: &DramTensor, [r, c]: [usize; 2], stage: u64, dst: u64| {
+        let src = t.tile(r / 32, c / 32);
+        let (rr, cc) = (r % 32, c % 32);
+        gather.extend([
+            [op::FILL, 0, fill::param(32, 1), dst as u32, 0, 0, 0, 0],
+            [
+                op::READ,
+                src.channel().index() as u32,
+                0,
+                (src.offset() + face_row(rr, cc / 16)) as u32,
+                (stage + TILE_DATA) as u32,
+                64,
+                0,
+                0,
+            ],
+        ]);
+        for face in [0u64, 2] {
+            gather.push([
+                op::COPY_WORDS,
+                (stage + TILE_DATA + (cc % 16) as u64 * 4) as u32,
+                (dst + TILE_DATA + face * 1024) as u32,
+                16,
+                0,
+                64,
+                0,
+                0,
+            ]);
+        }
+    };
+    column_of(decay, x.decay, slot(at.p, 0), at.dcol);
+    column_of(beta, x.beta, slot(at.d0, 0), at.bcol);
+    // `k` as a column: tile `kk`'s row 0 (face 0 and face 1's first rows) down column 0 (faces 0
+    // and 2), the other columns zero.
+    for kk in 0..kt {
+        gather.push([
+            op::FILL,
+            0,
+            fill::param(32, 1),
+            slot(at.kcol, kk) as u32,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        for (from, to) in [(0u64, 0u64), (1, 2)] {
+            gather.push([
+                op::COPY_WORDS,
+                (slot(at.k, kk) + TILE_DATA + from * 1024) as u32,
+                (slot(at.kcol, kk) + TILE_DATA + to * 1024) as u32,
+                16,
+                4,
+                64,
+                0,
+                0,
+            ]);
+        }
+    }
+    gather
+}
+
+/// The delta rule over the tokens and value heads of `items` (see the module documentation), as
+/// one op: each head's state through L1 once for all its tokens, in order; each token's output
+/// row into a new `[out_rows, out_cols]` F32 tensor (its padding undefined), each head's state into `s_out` where given (`s` itself, in
 /// place), else into a new tensor of `s`'s shape, returned beside the work. Every operand F32;
 /// `dims` is `[kd, vd]`, [`fits`]. Each head a job.
 #[allow(clippy::too_many_arguments)]
@@ -311,16 +423,23 @@ pub fn delta_rule(
     }
     let row_fits =
         |t: &DramTensor, [r, c]: [usize; 2], n: usize| r < t.rows && c % 32 == 0 && c + n <= t.cols;
+    let one = |t: &DramTensor, [r, c]: [usize; 2]| r < t.rows && c < t.cols;
     for (h, it) in items.iter().enumerate() {
-        let one = |t: &DramTensor, [r, c]: [usize; 2]| r < t.rows && c < t.cols;
-        if !row_fits(q, it.q, kd)
-            || !row_fits(k, it.k, kd)
-            || !row_fits(v, it.v, vd)
-            || !(it.o[0] < out_rows && it.o[1] % 32 == 0 && it.o[1] + vd <= out_cols)
-            || !one(decay, it.decay)
-            || !one(beta, it.beta)
-        {
-            return Err(shape_error(format!("head {h}'s operands {it:?}")));
+        if it.tokens.is_empty() {
+            return Err(shape_error(format!("head {h} has no tokens")));
+        }
+        for (i, x) in it.tokens.iter().enumerate() {
+            if !row_fits(q, x.q, kd)
+                || !row_fits(k, x.k, kd)
+                || !row_fits(v, x.v, vd)
+                || !(x.o[0] < out_rows && x.o[1] % 32 == 0 && x.o[1] + vd <= out_cols)
+                || !one(decay, x.decay)
+                || !one(beta, x.beta)
+            {
+                return Err(shape_error(format!(
+                    "head {h}'s token {i}'s operands {x:?}"
+                )));
+            }
         }
     }
     let at = plan_slots([kt, vt]).ok_or_else(|| shape_error("a job does not fit L1"))?;
@@ -342,165 +461,88 @@ pub fn delta_rule(
         for it in items {
             let rs = block_ref(s, it.s, [kd, vd], "a head's state")?;
             let rso = block_ref(s_out, it.s, [kd, vd], "a head's state written")?;
-            let mut gather: Vec<[u32; 8]> = Vec::new();
-            // The state, a run of whole tiles.
-            gather.extend([
-                [
-                    record::READ_RUN,
-                    0,
-                    (kt * vt) as u32,
-                    at.a as u32,
-                    0,
-                    vt as u32,
-                    0,
-                    0,
-                ],
-                rs.encode()[0],
-                rs.encode()[1],
-            ]);
-            // A row of `n` tiles into row 0 of the slots at `dst`, its other rows zero.
-            let mut row_into = |t: &DramTensor, [r, c]: [usize; 2], n: usize, dst: u64| {
-                let rr = r % 32;
-                for kk in 0..n {
-                    let src = t.tile(r / 32, c / 32 + kk);
-                    gather.push([
-                        op::FILL,
-                        0,
-                        fill::param(1, 32),
-                        slot(dst, kk) as u32,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ]);
+            let tokens = it.tokens.len();
+            let mut job = Vec::with_capacity(3 * steps.len() * tokens);
+            for (i, x) in it.tokens.iter().enumerate() {
+                let mut gather = token_gather([q, k, v, decay, beta], x, at, [kt, vt]);
+                if i == 0 {
+                    // The state, a run of whole tiles, once: it stays in L1 through the tokens.
+                    gather.splice(
+                        0..0,
+                        [
+                            [
+                                record::READ_RUN,
+                                0,
+                                (kt * vt) as u32,
+                                at.a as u32,
+                                0,
+                                vt as u32,
+                                0,
+                                0,
+                            ],
+                            rs.encode()[0],
+                            rs.encode()[1],
+                        ],
+                    );
+                }
+                // The token's output row, two 64-byte face rows a tile; after the last, the state.
+                let mut writes: Vec<[u32; 8]> = Vec::new();
+                let [or, oc] = x.o;
+                for j in 0..vt {
+                    let dst = out.tile(or / 32, oc / 32 + j);
                     for half in 0..2 {
-                        gather.push([
-                            op::READ,
-                            src.channel().index() as u32,
-                            ((2 * kk + half) % tt_isa::dram::PORTS as usize) as u32,
-                            (src.offset() + face_row(rr, half)) as u32,
-                            (slot(dst, kk) + face_row(0, half)) as u32,
+                        writes.push([
+                            op::WRITE,
+                            dst.channel().index() as u32,
+                            0,
+                            (dst.offset() + face_row(or % 32, half)) as u32,
+                            (slot(at.o, j) + face_row(0, half)) as u32,
                             64,
                             0,
                             0,
                         ]);
                     }
                 }
-            };
-            row_into(q, it.q, kt, at.q);
-            row_into(k, it.k, kt, at.k);
-            row_into(v, it.v, vt, at.v);
-            // One value down column 0 of the tile at `dst` (its other columns zero), through the
-            // face row holding it, read into `stage`.
-            let mut column_of = |t: &DramTensor, [r, c]: [usize; 2], stage: u64, dst: u64| {
-                let src = t.tile(r / 32, c / 32);
-                let (rr, cc) = (r % 32, c % 32);
-                gather.extend([
-                    [op::FILL, 0, fill::param(32, 1), dst as u32, 0, 0, 0, 0],
-                    [
-                        op::READ,
-                        src.channel().index() as u32,
-                        0,
-                        (src.offset() + face_row(rr, cc / 16)) as u32,
-                        (stage + TILE_DATA) as u32,
-                        64,
-                        0,
-                        0,
-                    ],
-                ]);
-                for face in [0u64, 2] {
-                    gather.push([
-                        op::COPY_WORDS,
-                        (stage + TILE_DATA + (cc % 16) as u64 * 4) as u32,
-                        (dst + TILE_DATA + face * 1024) as u32,
-                        16,
-                        0,
-                        64,
-                        0,
-                        0,
+                if i + 1 == tokens {
+                    writes.extend([
+                        [
+                            record::WRITE_RUN,
+                            0,
+                            (kt * vt) as u32,
+                            at.a as u32,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ],
+                        rso.encode()[0],
+                        rso.encode()[1],
                     ]);
                 }
-            };
-            column_of(decay, it.decay, slot(at.p, 0), at.dcol);
-            column_of(beta, it.beta, slot(at.d0, 0), at.bcol);
-            // `k` as a column: tile `kk`'s row 0 (face 0 and face 1's first rows) down column 0
-            // (faces 0 and 2), the other columns zero.
-            for kk in 0..kt {
-                gather.push([
-                    op::FILL,
-                    0,
-                    fill::param(32, 1),
-                    slot(at.kcol, kk) as u32,
-                    0,
-                    0,
-                    0,
-                    0,
-                ]);
-                for (from, to) in [(0u64, 0u64), (1, 2)] {
-                    gather.push([
-                        op::COPY_WORDS,
-                        (slot(at.k, kk) + TILE_DATA + from * 1024) as u32,
-                        (slot(at.kcol, kk) + TILE_DATA + to * 1024) as u32,
-                        16,
-                        4,
-                        64,
-                        0,
-                        0,
-                    ]);
+                // A token's gather comes after the previous token's kernels: within a job, a
+                // block's gather waits for the previous block's unpack to retire and its pack
+                // (and, for word copies, its writer's writes) to finish
+                // (`Session::execution_groups`, `op::RELEASED`), so it may refill the row slots.
+                let last = steps.len() - 1;
+                for (s, kernel) in steps.iter().enumerate() {
+                    job.push(Step::List {
+                        what: "delta rule gather",
+                        entries: if s == 0 {
+                            std::mem::take(&mut gather)
+                        } else {
+                            Vec::new()
+                        },
+                    });
+                    job.push(kernel.clone());
+                    job.push(Step::List {
+                        what: "delta rule scatter",
+                        entries: if s == last {
+                            std::mem::take(&mut writes)
+                        } else {
+                            Vec::new()
+                        },
+                    });
                 }
-            }
-            // The head's output row, two 64-byte face rows a tile, then its state.
-            let mut writes: Vec<[u32; 8]> = Vec::new();
-            let [or, oc] = it.o;
-            for j in 0..vt {
-                let dst = out.tile(or / 32, oc / 32 + j);
-                for half in 0..2 {
-                    writes.push([
-                        op::WRITE,
-                        dst.channel().index() as u32,
-                        0,
-                        (dst.offset() + face_row(or % 32, half)) as u32,
-                        (slot(at.o, j) + face_row(0, half)) as u32,
-                        64,
-                        0,
-                        0,
-                    ]);
-                }
-            }
-            writes.extend([
-                [
-                    record::WRITE_RUN,
-                    0,
-                    (kt * vt) as u32,
-                    at.a as u32,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-                rso.encode()[0],
-                rso.encode()[1],
-            ]);
-            let last = steps.len() - 1;
-            let mut job = Vec::with_capacity(3 * steps.len());
-            for (i, kernel) in steps.iter().enumerate() {
-                job.push(Step::List {
-                    what: "delta rule gather",
-                    entries: if i == 0 {
-                        std::mem::take(&mut gather)
-                    } else {
-                        Vec::new()
-                    },
-                });
-                job.push(kernel.clone());
-                job.push(Step::List {
-                    what: "delta rule scatter",
-                    entries: if i == last {
-                        std::mem::take(&mut writes)
-                    } else {
-                        Vec::new()
-                    },
-                });
             }
             crate::tensor::share_semaphore_init(&mut job);
             jobs.push(job);
