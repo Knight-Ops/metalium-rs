@@ -17,9 +17,11 @@ plain `cargo test`). Run it from the repository root of the checkout or worktree
 Commands:
   run <label> [--config C ...] [--env K=V ...] [--profile] [--purpose P]
         one benchmark run per configuration
-  abba <label> --a "K=V ..." --b "K=V ..." [--config C ...] [--purpose P]
-        B A A B per configuration; prints the arms' means, the delta and the kill-line verdict.
-        A is the control (today's default), B the candidate. Stops at the first failed run.
+  abba <label> --a "K=V ..." --b "K=V ..." [--config C ...] [--purpose P] [--full]
+        B A per configuration, then A B only when the delta lies within [gates] ab_margin_ms of the
+        kill or regression line (always with --full); prints the arms' means, the delta and the
+        verdict. A is the control (today's default), B the candidate. Stops at the first failed run.
+        Configurations default to [workload] default_configs, else all of them.
   dossier <label> [--config C ...] [--no-profile]
         the stall-dossier probe bundle: per configuration a baseline (with TT_PROBE_BARRIERS and
         TT_SPACE_REPORT=1), weights free (TT_PROBE_STREAM=skip), small ops free
@@ -125,7 +127,7 @@ class Loop:
         return env
 
     def pick_configs(self, names):
-        names = names or list(self.configs)
+        names = names or self.cfg.get("workload", {}).get("default_configs") or list(self.configs)
         for n in names:
             if n not in self.configs:
                 die(f"no configuration `{n}` (have {', '.join(self.configs)})")
@@ -366,20 +368,38 @@ def cmd_run(L, a):
 
 def cmd_abba(L, a):
     A, B = parse_env([a.a]), parse_env([a.b])
-    kill = L.cfg.get("gates", {}).get("kill_pct", 1.0)
+    gates = L.cfg.get("gates", {})
+    kill = gates.get("kill_pct", 1.0)
+    regress = gates.get("regress_pct", 0.5)
+    margin = gates.get("ab_margin_ms", 0.3)
     L.lock()
     L.reset("before the ABBA")
     lines = []
     for c in L.pick_configs(a.config):
         got = {"A": [], "B": []}
-        for arm, env in [("B", B), ("A", A), ("A", A), ("B", B)]:
-            row = L.bench(a.label, c, env, kind="abba", arm=arm, purpose=a.purpose)
+
+        def arm(name, env):
+            row = L.bench(a.label, c, env, kind="abba", arm=name, purpose=a.purpose)
             if row["verdict"] != "PASS" or not row.get("step_ms"):
-                die(f"{a.label} {c} {arm}: run failed ({row['log']}); the ABBA is void")
-            got[arm].append(row)
-        ma = statistics.mean(float(r["step_ms"]) for r in got["A"])
-        mb = statistics.mean(float(r["step_ms"]) for r in got["B"])
-        d = mb - ma
+                die(f"{a.label} {c} {name}: run failed ({row['log']}); the ABBA is void")
+            got[name].append(row)
+
+        def delta():
+            ma = statistics.mean(float(r["step_ms"]) for r in got["A"])
+            mb = statistics.mean(float(r["step_ms"]) for r in got["B"])
+            return ma, mb - ma
+
+        arm("B", B)
+        arm("A", A)
+        # AB first: a delta at least `ab_margin_ms` from both decision lines (the kill line and
+        # the regression line) is settled; only a close one buys the second half, A then B.
+        ma, d = delta()
+        lines_ms = (-kill * ma / 100, regress * ma / 100)
+        close = min(abs(d - x) for x in lines_ms) < margin
+        if a.full or close:
+            arm("A", A)
+            arm("B", B)
+            ma, d = delta()
         pct = 100 * d / ma
         apart = max(float(r["p90"]) for r in got["B"]) < min(float(r["p10"]) for r in got["A"]) or \
             min(float(r["p10"]) for r in got["B"]) > max(float(r["p90"]) for r in got["A"])
@@ -390,9 +410,10 @@ def cmd_abba(L, a):
             f"| {c} | {L.configs[c].get('contract', '')} | "
             f"{' / '.join(r['step_ms'] for r in got['B'])} | {' / '.join(r['step_ms'] for r in got['A'])} | "
             f"**{d:+.3f} ms ({pct:+.2f}%)** | {'apart' if apart else 'overlap'} | {verdict} | "
-            f"`{min(runs)}`-`{max(runs)}` |")
+            f"{'BAAB' if len(runs) == 4 else 'BA'} `{min(runs)}`-`{max(runs)}` |")
     print()
-    print(f"ABBA `{a.label}`: B = `{a.b}`, A = `{a.a}`; kill line {kill}%")
+    print(f"ABBA `{a.label}`: B = `{a.b}`, A = `{a.a}`; kill line {kill}%, "
+          f"BA settles a delta {margin} ms from the lines")
     print()
     print("| config | contract | B (ms) | A (ms) | delta | spreads | verdict | runs |")
     print("|---|---|--:|--:|--:|---|---|---|")
@@ -702,6 +723,7 @@ def main():
     p.add_argument("--b", required=True, help='candidate arm, e.g. "TT_X=1"')
     p.add_argument("--config", action="append")
     p.add_argument("--purpose", default="")
+    p.add_argument("--full", action="store_true", help="always B A A B, never stop after B A")
     p = sub.add_parser("dossier")
     p.add_argument("label")
     p.add_argument("--config", action="append")

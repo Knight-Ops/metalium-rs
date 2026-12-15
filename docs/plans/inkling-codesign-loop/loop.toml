@@ -9,6 +9,8 @@ step_key = "decode step, traced"   # substring of the step's result key in the b
 trace = "Step(64)"                 # the profiled trace the dossier classes
 barrier_traces = [0, 1]            # TT_PROBE_BARRIERS trace ids of the decode step (2-4 are prefill chunks)
 timeout_secs = 2400
+# Owner 2026-12-15: two cards is the target and decides; one card (BFP4) keeps step278 for correctness.
+default_configs = ["two"]
 
 [workload.env]
 # The measured block choices pinned (the build's fingerprint would otherwise pick its own file):
@@ -35,6 +37,7 @@ reset = ["~/.tenstorrent-venv/bin/tt-smi", "-r", "0000:01:00.0", "0000:02:00.0"]
 [gates]
 kill_pct = 1.0           # owner 2026-12-09: keep at >= 1% end to end (not the skill's 3%)
 regress_pct = 0.5        # nothing else may regress by more
+ab_margin_ms = 0.3       # B A settles a delta this far from both lines (run-to-run spread 0.05-0.15 ms)
 fw_room_profile = 128    # least bytes free a firmware image, profile set
 fw_room_release = 512    # least bytes free a firmware image, release (safe) set
 converged_gap = 1.8      # exit: gap ratio at or under this ...
@@ -97,8 +100,20 @@ label_any = ["tt_chain"]
 [[classes]]
 name = "other eltwise/layout"
 
-# Gate sets (perfloop.py gates <set>). `light`: a kept Phase B card's; `full`: every 3 kept changes,
-# daily, after every landed slice and before any merge. Model gates run alone on the host (memory).
+# Gate sets (perfloop.py gates <set>). Owner 2026-12-15: `light`, a kept Phase B card's; `slice`, every
+# landed slice (add conformance when burn-tt ops or routing change, step12_mnist for arithmetic or execution
+# order, the serving gate for tt-serve or the traced generator: `full --only`); `full`, daily and before any
+# merge. Model gates run alone on the host (memory).
+[[gatesets.slice]]
+name = "step278_inkling"
+filter = "step278_inkling"
+[[gatesets.slice]]
+name = "silicon_tp_inkling"
+filter = "silicon_tp_inkling"
+[[gatesets.slice]]
+name = "qwen4_four_layers"
+filter = "silicon_tp_qwen4::four_layers_on_two_cards_are_the_one_card_oracles_bit_for_bit"
+
 [[gatesets.light]]
 name = "step278_inkling"
 filter = "step278_inkling"
