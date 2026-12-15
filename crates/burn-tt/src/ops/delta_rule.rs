@@ -76,6 +76,8 @@ pub(crate) fn delta_rule_tt(
     {
         return None;
     }
+    // Charged from here on, where a view's copy or an upload is this op's work, not a caller's.
+    let _op = crate::report::enter("delta rule", true);
     let device = s.device;
     let f32_words =
         |d: &DramRef| d.buffer.storage == crate::storage::StorageFormat::F32 && !d.transposed;
@@ -129,7 +131,6 @@ pub(crate) fn delta_rule_tt(
         let t = super::device_view(device, id, dims, None, DType::F32);
         TtTensor::on_device(t.to_dram().clone(), shape, DType::F32, device)
     };
-    let _op = crate::report::enter("delta rule", true);
     // In place where the open capture owns the state: a replay then writes it where it lies.
     let own = d[0].buffer.parent.is_none() && crate::server::donated_since(ids[0]).is_some();
     if own {

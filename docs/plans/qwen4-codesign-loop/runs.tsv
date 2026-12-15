@@ -11,3 +11,9 @@ date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
 2026-12-15 05:09	1797310948	e08d5215a21e	two	bench	ngram-cold		slice B bound: cold n-gram rows	TT_PROBE_NGRAM_COLD=1	62.744	62.587	63.165	93	PASS	target/perfloop/ngram-cold/two-bench.log
 2026-12-15 05:09	1797311346	e08d5215a21e	l4	bench	ngram-cold		slice B bound: cold n-gram rows	TT_PROBE_NGRAM_COLD=1	8.908	8.770	9.086	186	PASS	target/perfloop/ngram-cold/l4-bench.log
 2026-12-15 05:32	1797312659	e08d5215a21e	l4	profile	ngram-profile		slice B bound: host inputs, the window before the PLE		125.666	108.951	155.716	186	PASS	target/perfloop/ngram-profile/l4-profile.log
+2026-12-15 15:15	1797347642	baa8e5738be4		gate	step305_qwen4		gate set slice						FAIL	target/perfloop/gates-slice/step305_qwen4.log
+2026-12-15 15:19	1797347779	baa8e5738be4		gate	qwen4_four_layers		gate set slice						PASS	target/perfloop/gates-slice/qwen4_four_layers.log
+2026-12-15 15:26	1797348000	baa8e5738be4		gate	step263_qwen35_traced		gate set slice						PASS	target/perfloop/gates-slice/step263_qwen35_traced.log
+2026-12-15 15:29	1797348377	baa8e5738be4		gate	step260_qwen35		gate set slice						FAIL	target/perfloop/gates-slice/step260_qwen35.log
+2026-12-15 16:32	1797352340	baa8e5738be4+dirty		gate	step12_mnist		gate set full						PASS	target/perfloop/gates-full/step12_mnist.log
+2026-12-15 16:40		baa8e5738be4+dirty		gate	conformance		gate set full						PASS	target/perfloop/gates-full/conformance.log
