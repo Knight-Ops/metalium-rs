@@ -578,6 +578,11 @@ Scope (owner, 2026-12-15): only what Inkling does not share, so the two loops ne
 
 The tree is `qwen4-loop` merged with `inkling-loop` `3867187` (C4-C8, E1/E2', P0, slices 1-5): `21e9d34`.
 
+**Measurement (2026-12-15):** every silicon run goes through Inkling's loop tool with this loop's workload file,
+[`qwen4-codesign-loop/`](qwen4-codesign-loop/) (`loop.toml`, the pinned `blocks.tsv`, the `runs.tsv` ledger), under
+the same verification protocol ([`PROMPT.md`](qwen4-codesign-loop/PROMPT.md)): two cards decide; B A first, A B only
+within 0.3 ms of a line; the 56-token prefill in the same runs; batched items behind knobs, one ABBA a batch.
+
 ### 6.1 Baselines on `21e9d34`
 
 | Run | What | Decode step ms (p10 / p90) | Run |
