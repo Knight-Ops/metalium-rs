@@ -58,6 +58,35 @@ pub fn attention_sinks<B: Backend>(
     (e / denom.expand([b, h, t, l])).matmul(v)
 }
 
+/// The most positions [`attention_sinks_by_length`] attends as one softmax ([`attention_sinks`]):
+/// the largest power of two the decode step's one op reaches (`tt_kernels::attention::fits_with`
+/// at Inkling's 3 rows a key/value head, `head_dim` 128: 800 positions with a BF16 cache, 544 with
+/// F32), so every step bucket up to it keeps today's arithmetic. Past it, the keys are cut in
+/// [`flash_block`]s ([`attention_sinks_flash`]).
+pub const FLASH_PAST: usize = 512;
+
+/// Attention with sinks as the shape decides (slice 8, ADR 0006's amendment): over at most
+/// [`FLASH_PAST`] positions one softmax, today's arithmetic bit for bit ([`attention_sinks`]);
+/// over more, flash-style blocks ([`attention_sinks_flash`]). Fixed by `l`, never by the backend or
+/// the units, so every backend computes the same arithmetic for a shape. Operands as
+/// [`attention_sinks`]'.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_sinks_by_length<B: Backend>(
+    q: Tensor<B, 4>,
+    k: Tensor<B, 4>,
+    v: Tensor<B, 4>,
+    mask: Tensor<B, 4, Bool>,
+    bias: Tensor<B, 4>,
+    sink: Tensor<B, 4>,
+    scale: f64,
+) -> Tensor<B, 4> {
+    if k.dims()[2] <= FLASH_PAST {
+        attention_sinks(q, k, v, mask, bias, sink, scale)
+    } else {
+        attention_sinks_flash(q, k, v, mask, bias, sink, scale)
+    }
+}
+
 /// The block a flash-style attention with sinks cuts its keys into ([`attention_sinks_flash`]):
 /// 256 positions, or, where the keys are fewer or 256 does not divide them, the largest power of
 /// two that divides them, at most 256. Fixed by the shape, never by the units (ADR 0006).

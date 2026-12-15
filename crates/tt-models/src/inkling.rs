@@ -1475,10 +1475,10 @@ impl<B: Backend> Attention<B> {
         } else {
             &at.sliding_mask
         };
-        // The softmax over the scores and the sink, the sink's column dropped, flash-style: the
-        // keys in blocks, each block's part one op on the card, combined with the sink in order
-        // (`crate::attention_sinks::attention_sinks_flash`, slice 8; ADR 0006's amendment).
-        let o = crate::attention_sinks::attention_sinks_flash(
+        // The softmax over the scores and the sink, the sink's column dropped: over at most 512
+        // positions one softmax (one op a decode step on the card), past them flash-style blocks,
+        // each block's part one op, combined with the sink in order (slice 8; ADR 0006's amendment).
+        let o = crate::attention_sinks::attention_sinks_by_length(
             q,
             k,
             v,
