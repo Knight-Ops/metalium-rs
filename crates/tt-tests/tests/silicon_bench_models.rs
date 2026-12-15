@@ -2744,10 +2744,11 @@ fn inkling_traced_generation() {
         // replays for its windows to stamp a whole chunk (~13 entries a replay). `TT_GEN_DEEP=k`:
         // each prefill then decodes k more tokens, timed as decode steps after the prompt.
         let prefills: usize = std::env::var("TT_GEN_PREFILLS").map_or(0, |v| v.parse().unwrap());
-        let prefill_len: usize =
-            std::env::var("TT_GEN_PREFILL_LEN").map_or(56, |v| v.parse().unwrap());
+        // `TT_GEN_PREFILL_LEN` may list several lengths ("56,120,248"): each its own prefills,
+        // reported by its length (a sweep of the chunk's cost by the length it attends).
+        let prefill_lens = list("TT_GEN_PREFILL_LEN", &[56]);
         let deep: usize = std::env::var("TT_GEN_DEEP").map_or(0, |v| v.parse().unwrap());
-        if prefills > 0 {
+        for &prefill_len in prefill_lens.iter().filter(|_| prefills > 0) {
             let prompt: Vec<i32> = CASES
                 .iter()
                 .flat_map(|c| c.prompt.iter().chain(c.continuation))
