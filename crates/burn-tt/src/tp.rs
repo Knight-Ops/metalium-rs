@@ -4237,6 +4237,25 @@ where
             bf.attention_rows(s, b, items, place, dims, scale, route, fidelity, budget, k)
         })
     }
+    fn attention_partials(
+        &mut self,
+        buffers: [BufferId; 5],
+        items: &[tt_kernels::attention::BlockItem],
+        dims: [usize; 4],
+        layout: [usize; 2],
+        rows: usize,
+        scale: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        // Replicated, as the attention it is part of (each card holds the whole cache).
+        let (fidelity, budget) = (self.fidelity, self.budget);
+        self.rep_op("attention partials", |bf, s, m| {
+            let mut b = [buffers[0]; 5];
+            for (x, &id) in b.iter_mut().zip(&buffers) {
+                *x = m.id(id)?;
+            }
+            bf.attention_partials(s, b, items, dims, layout, rows, scale, fidelity, budget)
+        })
+    }
     fn copy_blocks(
         &mut self,
         a: BufferId,

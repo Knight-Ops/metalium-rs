@@ -1,0 +1,221 @@
+//! Flash-style attention with sinks (slice 8, `docs/plans/inkling-codesign-loop/slice-8-attention.md`):
+//! the keys in blocks of `tt_models::attention_sinks::flash_block` positions, each block's maximum,
+//! exponentials, sum and product with its values as one op on the card (`burn_tt::attention_partials`,
+//! `tt_kernels::attention::Softmax::BiasPartials`), one job a key/value head and block spread over the
+//! grid, then the blocks combined with the sink in Burn's ops.
+//!
+//! **Bit for bit the composition** (`burn_tt::set_attention_rows(false)`): grouped query heads folded
+//! a key/value head, `head_dim` 32 and 128, one block (64 positions), two and four blocks of 256,
+//! keys and values F32 (and BF16, a BF16 cache read as it lies, on silicon: ttsim refuses the BF16
+//! pack that makes them). The data has full mantissas, signed zeros, subnormals and extremes; a
+//! block whose every position is masked (its `m_b` clamped, `w_b` zero, no NaN); masked positions
+//! hold large finite values (a cache's stale rows: a block's `p = 0` times them is `0`); the sinks
+//! include ones that dominate their row and `-inf` (no sink term). Compared as bits.
+//!
+//! **The op is the one that ran:** the report charges `attention/partials` with it on, nothing off.
+//!
+//! **Negative control:** today's attention (one softmax over every key) gives other bits: equal bits
+//! above say the blocks' partials and combine ran, not merely an attention.
+
+use burn::tensor::{Bool, DType, Tensor, TensorData};
+use burn_tt::{TileChoice, TtBackend};
+use tt_models::attention_sinks::attention_sinks_flash;
+use tt_tests::burn_device::{assert_native_model, with_device, Config};
+
+fn values(seed: u64, n: usize, extremes: bool) -> Vec<f32> {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..n)
+        .map(|i| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            match i % 97 {
+                5 => -0.0,
+                11 => 0.0,
+                23 => f32::from_bits(0x0000_1234),
+                41 if extremes => 37.5,
+                67 if extremes => -52.25,
+                _ => ((x >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0,
+            }
+        })
+        .collect()
+}
+
+fn resident<const D: usize>(
+    d: &burn_tt::TtDevice,
+    shape: [usize; D],
+    data: Vec<f32>,
+) -> Tensor<TtBackend, D> {
+    let x = Tensor::<TtBackend, D>::from_data(TensorData::new(data, shape), d);
+    let _ = (x.clone() * 1.0).sum().into_data();
+    x
+}
+
+fn bits(t: Tensor<TtBackend, 4>) -> Vec<u32> {
+    t.into_data()
+        .to_vec::<f32>()
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect()
+}
+
+struct Case {
+    what: String,
+    q: Tensor<TtBackend, 4>,
+    k: Tensor<TtBackend, 4>,
+    v: Tensor<TtBackend, 4>,
+    mask: Tensor<TtBackend, 4, Bool>,
+    bias: Tensor<TtBackend, 4>,
+    sink: Tensor<TtBackend, 4>,
+    scale: f64,
+}
+
+/// `heads` query heads over `kv` key/value heads of `dim`, `len` positions of which `lo..hi` are
+/// attended, one query row a head.
+#[allow(clippy::too_many_arguments)]
+fn case(
+    d: &burn_tt::TtDevice,
+    heads: usize,
+    kv: usize,
+    dim: usize,
+    len: usize,
+    [lo, hi]: [usize; 2],
+    seed: u64,
+    bf16: bool,
+) -> Case {
+    let q = resident(d, [1, heads, 1, dim], values(seed, heads * dim, false));
+    let seen = |p: usize| p >= lo && p < hi;
+    let cache = |s: u64, extremes: bool| {
+        let mut data = values(s, len * kv * dim, extremes);
+        for (i, x) in data.iter_mut().enumerate() {
+            if !seen(i / (kv * dim)) {
+                *x = if i % 2 == 0 { 3.0e38 } else { -2.5e38 };
+            }
+        }
+        let t = resident(d, [1, len, kv * dim], data)
+            .reshape([1, len, kv, dim])
+            .swap_dims(1, 2);
+        if bf16 {
+            t.cast(DType::BF16)
+        } else {
+            t
+        }
+    };
+    let (k, v) = (cache(seed + 1, false), cache(seed + 2, true));
+    let masked: Vec<bool> = (0..len).map(|p| !seen(p)).collect();
+    let mask = Tensor::<TtBackend, 4, Bool>::from_data(TensorData::new(masked, [1, 1, 1, len]), d);
+    let bias = resident(d, [1, heads, 1, len], values(seed + 3, heads * len, true));
+    let sinks: Vec<f32> = (0..heads)
+        .map(|h| match h % 4 {
+            1 => 120.0,
+            3 if hi > lo => f32::NEG_INFINITY,
+            _ => values(seed + 4 + h as u64, 1, false)[0],
+        })
+        .collect();
+    // A projection's output row, viewed `[1, heads, 1, 1]`.
+    let sink = resident(d, [1, 1, heads], sinks).reshape([1, heads, 1, 1]);
+    Case {
+        what: format!(
+            "{heads} heads over {kv}, d {dim}, {len} positions, {lo}..{hi} seen, {} KV",
+            if bf16 { "BF16" } else { "F32" }
+        ),
+        q,
+        k,
+        v,
+        mask,
+        bias,
+        sink,
+        scale: (dim as f64).powf(-0.5),
+    }
+}
+
+/// The attention's bits and the jobs charged to `attention/partials`.
+fn run(c: &Case, one_op: bool) -> (Vec<u32>, u64) {
+    burn_tt::set_attention_rows(one_op);
+    let call = || {
+        attention_sinks_flash(
+            c.q.clone(),
+            c.k.clone(),
+            c.v.clone(),
+            c.mask.clone(),
+            c.bias.clone(),
+            c.sink.clone(),
+            c.scale,
+        )
+    };
+    let _ = bits(call());
+    let (out, report) = burn_tt::with_report(call);
+    burn_tt::set_attention_rows(true);
+    assert_native_model(&report);
+    (
+        bits(out),
+        report.op("attention/partials").map_or(0, |s| s.jobs),
+    )
+}
+
+fn config() -> Config {
+    Config {
+        tiles: Some(TileChoice::Count(8)),
+        ..Config::default()
+    }
+}
+
+#[test]
+fn flash_attention_is_its_composition_bit_for_bit() {
+    with_device(config(), |d| {
+        let bf16 = cfg!(feature = "silicon");
+        let mut seed = 1;
+        for (heads, kv, dim, len, seen, bf16) in [
+            (6, 2, 32, 64, [0, 40], false),
+            (6, 2, 128, 512, [0, 300], false),
+            (6, 2, 128, 512, [0, 300], bf16),
+            // The first block all masked (a sliding window's start), the last partly.
+            (3, 1, 128, 1024, [300, 900], false),
+            (24, 8, 128, 512, [0, 512], false),
+            // Nothing seen: the sink alone.
+            (3, 1, 32, 256, [0, 0], false),
+        ] {
+            seed += 10;
+            let c = case(&d, heads, kv, dim, len, seen, seed, bf16);
+            let (fused, ran) = run(&c, true);
+            let (composed, ran_off) = run(&c, false);
+            assert!(ran > 0, "{}: the op ran", c.what);
+            assert_eq!(ran_off, 0, "{}: turned off", c.what);
+            assert!(
+                fused.iter().all(|&b| f32::from_bits(b).is_finite()),
+                "{}: a non-finite output",
+                c.what
+            );
+            if let Some(i) = fused.iter().zip(&composed).position(|(a, b)| a != b) {
+                panic!(
+                    "{}: element {i}: {:#010x} against the composition's {:#010x}",
+                    c.what, fused[i], composed[i]
+                );
+            }
+        }
+    });
+}
+
+/// The negative control: today's attention (`attention_sinks`, one softmax over every key, no
+/// blocks) gives other bits on the same operands, so the equality above holds the blocks' partials
+/// and their combine, not merely an attention.
+#[test]
+fn the_blocks_change_the_bits() {
+    with_device(config(), |d| {
+        let c = case(&d, 6, 2, 64, 512, [0, 450], 7, false);
+        let (fused, _) = run(&c, true);
+        burn_tt::set_attention_rows(false);
+        let whole = bits(tt_models::attention_sinks::attention_sinks(
+            c.q.clone(),
+            c.k.clone(),
+            c.v.clone(),
+            c.mask.clone(),
+            c.bias.clone(),
+            c.sink.clone(),
+            c.scale,
+        ));
+        burn_tt::set_attention_rows(true);
+        assert_ne!(fused, whole, "the blocks' attention is today's to the bit");
+    });
+}

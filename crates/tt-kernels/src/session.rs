@@ -12241,6 +12241,56 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// A flash-style attention's block part (`attention::attention_partials`): each item a key/value
+    /// head's query rows against one block of keys, its `o_b`, `m_b` and `l_b` written as
+    /// `attention::PARTIALS_EXTRA` documents, the blocks spread over the grid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_partials(
+        &mut self,
+        q: &DramTensor,
+        k: &DramTensor,
+        v: &DramTensor,
+        mask: &DramTensor,
+        bias: &DramTensor,
+        items: &[crate::attention::BlockItem],
+        dims: [usize; 4],
+        layout: [usize; 2],
+        rows: usize,
+        scale: f32,
+        fidelity: Fidelity,
+        budget: u64,
+    ) -> Result<DramTensor, TensorError> {
+        if !self.unpack_transposed_b {
+            return Err(TensorError::Shape(
+                "attention partials read their keys transposed by the unpacker, which is off"
+                    .into(),
+            ));
+        }
+        let [_, d, lb, dv] = dims;
+        let work = items.len() * (d / 32 + dv / 32) * lb.div_ceil(32);
+        let units = self.spread_for(work).min(items.len()).max(1);
+        let work = self.dram_state().and_then(|s| {
+            crate::attention::attention_partials(
+                &mut s.alloc,
+                q,
+                k,
+                v,
+                mask,
+                bias,
+                items,
+                dims,
+                layout,
+                rows,
+                scale,
+                fidelity,
+                units,
+            )
+        });
+        let out = self.execute_on(work?, units, budget)?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
     /// [`Session::attention_rows`] written into `into` (a tensor the caller holds, of
     /// `place.out`'s dims, F32): only the items' output rows are written, the rest left as it is
     /// (`attention::attention_rows_into`). Tensor parallelism runs each card's key/value heads,

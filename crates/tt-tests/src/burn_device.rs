@@ -823,6 +823,28 @@ fn sim_chips_factory(
                 sinks,
             )
         }
+        fn attention_partials(
+            &mut self,
+            buffers: [burn_tt::BufferId; 5],
+            items: &[tt_kernels::attention::BlockItem],
+            dims: [usize; 4],
+            layout: [usize; 2],
+            rows: usize,
+            scale: f32,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            let c = &self.config;
+            self.buffers.attention_partials(
+                &mut self.session,
+                buffers,
+                items,
+                dims,
+                layout,
+                rows,
+                scale,
+                c.fidelity,
+                c.budget,
+            )
+        }
         fn repack(
             &mut self,
             a: burn_tt::BufferId,

@@ -350,6 +350,20 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// A flash-style attention's block part (`Session::attention_partials`): `[q, k, v, mask, bias]`,
+    /// each key/value head's blocks in `items`, the result's rows laid out by `layout`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_partials(
+        &mut self,
+        _buffers: [BufferId; 5],
+        _items: &[tt_kernels::attention::BlockItem],
+        _dims: [usize; 4],
+        _layout: [usize; 2],
+        _rows: usize,
+        _scale: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// A new `dims` buffer assembled from blocks of `a`
     /// (`Session::copy_blocks`).
     /// Bit-preserving native repack from source coordinates in output order.
@@ -2018,6 +2032,34 @@ impl DramBuffers {
                 extra
                     .as_ref()
                     .map(|(bias, sink)| tt_kernels::attention::Sinks { bias, sink }),
+            )
+            .map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_partials<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        [q, k, v, mask, bias]: [BufferId; 5],
+        items: &[tt_kernels::attention::BlockItem],
+        dims: [usize; 4],
+        layout: [usize; 2],
+        rows: usize,
+        scale: f32,
+        fidelity: Fidelity,
+        budget: u64,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (tq, tm, tb) = (
+            self.get(q)?.clone(),
+            self.get(mask)?.clone(),
+            self.get(bias)?.clone(),
+        );
+        // BF16 keys and values (a BF16 KV cache) are read as they lie.
+        let (tk, tv) = (self.operand(k)?, self.operand(v)?);
+        let c = s
+            .attention_partials(
+                &tq, &tk, &tv, &tm, &tb, items, dims, layout, rows, scale, fidelity, budget,
             )
             .map_err(TtError::from)?;
         Ok(self.insert(c))
@@ -5006,6 +5048,33 @@ pub(crate) fn attention_rows(
     )
 }
 
+/// A flash-style attention's block part on the device, without waiting.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attention_partials(
+    device: TtDevice,
+    buffers: [BufferId; 5],
+    items: Vec<tt_kernels::attention::BlockItem>,
+    dims: [usize; 4],
+    layout: [usize; 2],
+    rows: usize,
+    scale: f32,
+) -> (BufferId, [usize; 2]) {
+    let out = [rows, dims[3] + tt_kernels::attention::PARTIALS_EXTRA];
+    submit(
+        "attention_partials",
+        device,
+        out,
+        || "attention partials".into(),
+        move |engine, ids| {
+            let mut b = [buffers[0]; 5];
+            for (x, &id) in b.iter_mut().zip(&buffers) {
+                *x = ids.get(id)?;
+            }
+            engine.attention_partials(b, &items, dims, layout, rows, scale)
+        },
+    )
+}
+
 /// A row gather on the device, without waiting.
 pub(crate) fn gather_rows(
     device: TtDevice,
@@ -5901,6 +5970,28 @@ where
             self.fidelity,
             self.budget,
             sinks,
+        )
+    }
+    fn attention_partials(
+        &mut self,
+        buffers: [BufferId; 5],
+        items: &[tt_kernels::attention::BlockItem],
+        dims: [usize; 4],
+        layout: [usize; 2],
+        rows: usize,
+        scale: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.attention_partials(
+            &mut *self.session,
+            buffers,
+            items,
+            dims,
+            layout,
+            rows,
+            scale,
+            self.fidelity,
+            self.budget,
         )
     }
     fn copy_blocks(
