@@ -241,9 +241,24 @@ is measured.
 - [x] Host model and selection (`qsa.rs` tests against a plain sort with ties; at once against token by token past
   the range; the fixed schedule against eager; negative control: the dense budget's logits differ by 2.4e-2, against
   1.2e-7 agreement).
-- [ ] Against `transformers`: four layers, a 16-token budget (selection from 20 tokens) and the checkpoint's 2,048
-  at 2,100 tokens (`qwen4_reference.py --indexer-budget N --synthetic N`).
-- [ ] On the card: the four layers past the range, eager and traced against Flex; the whole model on two cards at
+- [x] Against `transformers` (`qwen4_host`, `qwen4_reference.py --indexer-budget N --synthetic N`):
+  - four layers, a 16-token budget (selection from token 20): 64 and 300 tokens, top 10 equal, logits within 8.3e-6
+    and 5.0e-6;
+  - the checkpoint's budget at 2,100 tokens: the host's DeltaNet (token by token) and the reference's (chunked)
+    drift ~2e-3 apart there, more than the selection moves the logits (8.2e-4). So the test holds the selection's
+    effect, selected minus dense: off by 2.8e-4, within 4e-4. The cause was dumped and measured: the last query's
+    512 groups are the reference's but one swap at the threshold (its 512th and 513th, 0.02% apart).
+- [ ] **Adopt the flash-style attention when inkling-loop lands it** (owner, 2026-12-15: Inkling's long contexts
+  collapsed; the kernel will serve Qwen4's attention too). QSA needs its arbitrary-mask path: past 2,051 positions the
+  mask is the causal one ORed with each query's unselected groups of 4 keys (requirement sent to the Inkling session).
+  Long-context numbers taken before then are the composed attention's.
+- [x] On the card, card 0 (`step305_qwen4`, a 64-token budget, a 100-token prompt from the prompt set):
+  - eagerly, reference contract: max |Flex − card| 1.5e-2, every teacher-forced top-1 equal, 8 free-running tokens
+    identical (`1797363581`);
+  - traced, performance contract (a 128-position cache, chunks of 16 attending to 64 or 128): 2.3e-2, every top-1
+    equal, 12.6 ms a step selecting (`1797363730`);
+  - for scale, the dense gates on 17 tokens: 1.2e-2 (`1797358919`).
+- [ ] On the card, at length: the whole model on two cards at
   4,096 and 8,192 positions (`qwen4_traced_generation`, `TT_GEN_MAX_LEN`, `TT_GEN_CONTEXTS`).
 
 ### Phase 7 (later): Speed and follow-ons

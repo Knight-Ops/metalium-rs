@@ -2747,7 +2747,8 @@ fn inkling_traced_generation() {
 ///
 /// **Long contexts:** `TT_GEN_MAX_LEN` positions (default 64) in chunks of `TT_GEN_CHUNKS`
 /// (default `8,16`), chunks attending to 64, 128, ... positions as decode steps do (none past 64
-/// at the default); then for each length in `TT_GEN_CONTEXTS` (none by default) one greedy run of
+/// at the default; `TT_GEN_PREFIXES` and `TT_GEN_STEPS` list the lengths below the cache's that
+/// chunks and decode steps attend to, each length a trace); then for each length in `TT_GEN_CONTEXTS` (none by default) one greedy run of
 /// `TT_GEN_NEW` tokens (default 128) from a prompt of that many tokens (the prompt set's tokens end
 /// to end, repeated): its prefill, its decode steps, and the steps of its last 16 tokens (the
 /// deepest). Past 2,051 positions every attention layer's QSA selection runs.
@@ -2824,10 +2825,17 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
         let chunks = list(env("TT_GEN_CHUNKS", "8,16"));
         let contexts = list(env("TT_GEN_CONTEXTS", ""));
         let new: usize = env("TT_GEN_NEW", "128").parse().unwrap();
-        let shapes = match max_len {
+        let mut shapes = match max_len {
             64 => Shapes::new(64, &chunks).with_prefixes(&[]),
             _ => Shapes::new(max_len, &chunks),
         };
+        // Fewer traces for a long cache: the lengths chunks and decode steps attend to below it.
+        if let Ok(v) = std::env::var("TT_GEN_PREFIXES") {
+            shapes = shapes.with_prefixes(&list(v));
+        }
+        if let Ok(v) = std::env::var("TT_GEN_STEPS") {
+            shapes = shapes.with_steps(&list(v));
+        }
         burn_tt::reset_fusion_counters();
         let t0 = Instant::now();
         let g = TracedGenerator::<_, B>::new(&model, &shapes, &d).unwrap();
