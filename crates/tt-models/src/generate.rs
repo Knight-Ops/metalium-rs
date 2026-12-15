@@ -740,9 +740,12 @@ fn host_rows<B: Backend, M: FixedShapeDecoder<B> + ?Sized>(
 ) -> Option<Vec<f32>> {
     let width = model.host_rows();
     (width > 0).then(|| {
+        let t0 = std::time::Instant::now();
         let mut rows = model.host_input(history, tokens);
         assert_eq!(rows.len(), tokens.len() * width, "a row of {width} a token");
         rows.resize(c * width, 0.0);
+        // The profile mode's `host inputs` column for the replay these rows go to.
+        burn_tt::profile::host_inputs_took(t0.elapsed());
         rows
     })
 }

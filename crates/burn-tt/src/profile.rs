@@ -74,10 +74,31 @@ pub struct Profile {
     pub device: ProfileReport,
     /// Traces' names, by the session's trace number.
     pub names: BTreeMap<u64, String>,
-    /// Each replay's input write, replay and output read, by the session's trace number.
-    pub replays: BTreeMap<u64, Vec<[Duration; 3]>>,
+    /// Each replay's host inputs ([`host_inputs_took`]), input write, replay and output read, by
+    /// the session's trace number.
+    pub replays: BTreeMap<u64, Vec<[Duration; 4]>>,
     /// The session's own counters, as text: host stages, dataflow, lists per tile.
     pub host: String,
+}
+
+/// The host's time making the next replay's inputs, in nanoseconds; `u64::MAX` when none was noted.
+static HOST_INPUTS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Note how long the host took to make the next replay's inputs before handing them over: the
+/// work a caller does that the replay waits for, such as Qwen4's n-gram lookups (ADR 0007). The
+/// next replay the profile mode records takes it as its `host inputs` column; unprofiled, it is
+/// one atomic store a replay.
+pub fn host_inputs_took(d: Duration) {
+    let ns = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX - 1);
+    HOST_INPUTS_NS.store(ns, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The time [`host_inputs_took`] noted since the last replay recorded, zero if none; it is cleared.
+pub(crate) fn take_host_inputs() -> Duration {
+    match HOST_INPUTS_NS.swap(u64::MAX, std::sync::atomic::Ordering::Relaxed) {
+        u64::MAX => Duration::ZERO,
+        ns => Duration::from_nanos(ns),
+    }
 }
 
 fn median_ms(mut v: Vec<Duration>) -> f64 {
@@ -104,7 +125,7 @@ impl Profile {
         if !self.replays.is_empty() {
             let _ = writeln!(
                 out,
-                "## Replays\n\nMedians, host-timed, beside the replay's wall time on the card (unit 0's replay list) and the host's time reading the stamps back, which a profiled replay pays and an unprofiled one does not.\n\n| trace | replays | input write ms | replay ms | output read ms | on the card ms | stamps read back ms |\n|---|--:|--:|--:|--:|--:|--:|"
+                "## Replays\n\nMedians, host-timed, beside the replay's wall time on the card (unit 0's replay list) and the host's time reading the stamps back, which a profiled replay pays and an unprofiled one does not.\n\n| trace | replays | host inputs ms | input write ms | replay ms | output read ms | on the card ms | stamps read back ms |\n|---|--:|--:|--:|--:|--:|--:|--:|"
             );
             for (&id, runs) in &self.replays {
                 let col = |k: usize| median_ms(runs.iter().map(|r| r[k]).collect());
@@ -120,12 +141,13 @@ impl Profile {
                 });
                 let _ = writeln!(
                     out,
-                    "| {} | {} | {:.3} | {:.3} | {:.3} | {card} | {drain} |",
+                    "| {} | {} | {:.3} | {:.3} | {:.3} | {:.3} | {card} | {drain} |",
                     self.name(id),
                     runs.len(),
                     col(0),
                     col(1),
-                    col(2)
+                    col(2),
+                    col(3)
                 );
             }
             out.push('\n');

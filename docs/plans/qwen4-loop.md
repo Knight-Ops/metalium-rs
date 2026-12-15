@@ -1,7 +1,8 @@
 # Qwen4-35B-A3B: the improvement loop
 
-Status: **planned** (2026-12-09, branch `qwen4-loop`). Measurements done (A2 unrun: the free-op probe breaks the
-load); no card executed yet.
+Status: **in progress** (2026-12-15, branches `qwen4-loop` / `qwen4-dev`). The owner narrowed the loop to the code
+Inkling does not share: the Gated DeltaNet's recurrence and the PLE n-gram path ([section 6](#6-loop-2-the-recurrence-and-the-n-gram-path-2026-12-15)).
+Sections 1-5 are the 2026-12-09 baseline and its ranked cards, kept for their measurements.
 
 The optimization skill (`.agents/skills/optimization/SKILL.md`) applied to Qwen4-35B-A3B's decode and prefill on two
 cards. It covers floors, a profile split into the skill's three buckets, synthetic ablations, a regime
@@ -567,3 +568,127 @@ another model gate on the 62 GB host.
 
 Then start the [vertical slices](#4-the-vertical-slices). On today's numbers the first condition is far off. The
 second needs Q1-Q5 taken first, because the per-read glue is where the greedy cards are.
+
+## 6. Loop 2: the recurrence and the n-gram path (2026-12-15)
+
+Scope (owner, 2026-12-15): only what Inkling does not share, so the two loops never touch the same code:
+
+- the Gated DeltaNet's recurrence (`qwen35::GatedDeltaNet::forward`; second workload Qwen3.5-4B);
+- the PLE n-gram path (`qwen4::ple`, `Qwen4::host_input`, the generator's host rows; ADR 0007).
+
+The tree is `qwen4-loop` merged with `inkling-loop` `3867187` (C4-C8, E1/E2', P0, slices 1-5): `21e9d34`.
+
+### 6.1 Baselines on `21e9d34`
+
+| Run | What | Decode step ms (p10 / p90) | Run |
+|---|---|--:|---|
+| L4M | four layers, card 0, `TtBackend`, warm rows | **9.946** (9.837 / 10.441), against L4B's 10.687 on `2c1d744`: -6.9% | `1797294458` |
+| B5 | 40 layers, two cards, `TtBackend` | **72.983** (72.712 / 78.053) | `1797295719` |
+| B6 | the same | **73.068** (72.860 / 78.419) | `1797297036` |
+
+**On `21e9d34`: 73.03 ms a step on two cards (13.7 tokens/s), -3.8% against B3/B4's 75.94** (Inkling's C4-C8, E1/E2',
+P0, slices 1-5). Load 134.6 s, build 331.8 s (B5).
+
+### 6.2 The n-gram lookup on the host (`qwen4_host::the_cold_probe_evicts_the_rows_and_times_the_lookups`)
+
+A step's rows depend on the token the step before chose, so the lookup sits between two replays on the critical
+path. The bench repeats one prompt, so its rows were always in the page cache; a served sequence's new n-grams are
+not. The probe `TT_PROBE_NGRAM_COLD=1` (`NgramRows::probe_evict`) drops the table's rows from the page cache (unmapped
+from the process with `MADV_DONTNEED`, then `POSIX_FADV_DONTNEED`; `mincore` shows 1,284 -> 10 resident pages) before
+every generation. Host-timed, release, 64 tokens of the prompt set, 2026-12-15 (other work on the host; medians):
+
+| Lookup | a step's 16 rows, cold | warm | a 16-token chunk's 256 rows, cold |
+|---|--:|--:|--:|
+| As built (readahead, one fault after another) | **4.47-4.94 ms** (p90 4.8-11 ms) | 22 us | 27-68 ms |
+| `MADV_RANDOM` | 1.29-1.38 ms | 22 us | 6-16 ms |
+| `MADV_RANDOM`, 4 threads a step | 0.48 ms | 144 us (spawns) | 8-11 ms |
+| **`MADV_RANDOM`, every row `MADV_WILLNEED` first, then read in order** (kept) | **0.17-0.18 ms** (p90 0.22-0.28) | **31-44 us** | 7.8 ms |
+
+- **N1, the hash made once** (`Qwen4::hash`): `NgramHash::new` is 16 prime searches from 10^7, **97 us**, and ran on
+  every step. Kept; the same ids.
+- **N2, the table read at random with every row's read issued first** (`NgramTable::open` / `lookup`): a cold step
+  **~25x** faster (4.5 -> 0.18 ms, about 6% of a 76 ms step), a warm one +9-22 us. Kept; the same bytes. The card
+  measures it in 6.3.
+- **N0, the meter:** profile mode's replay table has a `host inputs ms` column (`burn_tt::profile::host_inputs_took`,
+  noted by `generate::host_rows`): the host's time making the rows a replay waits for.
+
+### 6.3 Slice B's bound (the rows as a late input)
+
+After N1 and N2 the host's part is ~0.03 ms warm and ~0.2 ms cold a step. What a late input would hide is that plus
+the rows' input write (one `[1, 1, 2048]` F32 upload). The window is the embedding and layer 0 (~1.5-2 ms). Its
+build waits for the profile's `host inputs` and `input write` columns and the cold arm on the card (`l4c`, `p4`):
+under 1% of the step cold, it is reported to the owner and not built (plan rule).
+
+
+### 6.4 Slice A: the delta rule as one op, its state in L1 for the layer's whole recurrence
+
+**Keeping the state in L1 across steps is out (2026-12-15).** Nothing keeps a tensor in L1 from one replay to the
+next:
+
+- `tt_isa::l1::TRACE_ARENA` is per replay;
+- planned residency leaves out tensors read first or read and written (`residency.rs`);
+- `tensor::Placement` is GDDR only.
+
+It would not fit either. 30 layers × 2 MB F32 is 60 MB a card (the DeltaNet is replicated on both cards), about
+512 KiB a unit, against the ~100 KB a unit that products can give up without narrowing (`planned-l1-residency.md`,
+`residency-region.md`). And it would win little: Qwen3.5's state traffic is ~0.2 ms a step (`new-architectures.md`).
+The cost is the recurrence's entries.
+
+**Retry if** a session-wide L1 region, an L1 tensor type and in-place operand reads exist, and the state fits in it
+(fewer recurrent layers a card, or a split of heads over cards).
+
+**The op.** `tt_kernels::delta_rule`, built like `attention::attention_rows` (one job a head, a chain of kernel steps
+over L1 slots, B gathering on NoC0, NC writing on NoC1). Each head's `S` (`[kd, vd]` F32, 64 KB at 128 × 128) is read
+once, kept in an L1 slot through every token of the call, and written once. For each token, in the composition's
+order:
+
+1. `S = S × decay` (SFPU `MUL`, column broadcast);
+2. `p = k S` (`matmul_kernel_with`, `LiveRows::Eight`);
+3. `d = (v - p) × β` (SFPU `SUB`, then `MUL`);
+4. `S = S + kᵀ d` (a `K` = 1 product, then SFPU `ADD`);
+5. `o = q S`.
+
+`o` is written as each token's row.
+
+- **Inputs:**
+  - the state `[vh, kd, vd]`, in place: in the op's reads and writes, as `short_conv`'s state is;
+  - q and k `[t, kh, kd]` **unwidened**: v-head `h` reads k-head `h / (vh / kh)`, so `widen`'s `repeat_dim` copies
+    go;
+  - v `[t, vh, vd]`;
+  - decay and β `[t, vh]`.
+- **Bit for bit with the composition by construction:**
+  - the same kernel builders: products in `MatmulMode::Fast` (`Tf32FromFp32`, HiFi4, F32 Dst, F32 pack), A to SrcB
+    and B to SrcA as `matmul.rs` routes them, `K` ascending; element-wise SFPU `SFPMAD` with the same broadcast
+    kinds;
+  - the same operands, because a widened head and a column broadcast carry the same values;
+  - both contracts compute this identically today (`Numerics` changes no op).
+- **Gate.** `stepNNN_delta_rule` (ttsim, then card 0) compares the op against the composition with the op off, bit
+  for bit, for:
+  - decode (t = 1);
+  - a 16-row chunk with padding rows (decay 1, β 0);
+  - Qwen4's and Qwen3.5-4B's head shapes;
+  - signed zeros and subnormals in `S`.
+
+  Negative control: a decay one ulp off must differ.
+- **Routing.** `burn_tt::delta_rule(..) -> Option<..>` dispatches by backend as `burn_tt::rms_norm` does: `TtBackend`
+  directly, `Tt` through a `CustomOpIr`. Elsewhere it gives `None`, and `GatedDeltaNet::forward` keeps its
+  composition (burn-flex's oracle). No host fallback.
+- **Entries.** A decode layer's ~13 recurrence entries plus the widening's ~5 become one. A `Chunk(16)` loses ~13
+  entries a token a layer (~6,000).
+- **Predicted:** -6 to -9 ms a decode step on two cards, and -25 to -40% a chunk. 6.1's profile (`p4`) re-derives the
+  recurrence's span on `21e9d34` before the build.
+- **Kill line, second workload and guard:** ≥1% on the two-card step; Qwen3.5-4B decode (card 0) not worse than 0.5%;
+  Inkling's guard only if shared `tt-kernels` code changes.
+
+**Status (2026-12-15).** Built on `qwen4-dev`: `tt_kernels::delta_rule`, `Session::delta_rule_with`, the engines'
+`delta_rule` (one card, two cards replicated, the simulator), `burn_tt::delta_rule` (`TtBackend`, `Tt` as a custom op;
+in place where the capture owns the state), called by `GatedDeltaNet::forward` for a decode step, the composition
+extracted as `qwen35::delta_rule_composed`. Gate `step325_delta_rule`, on ttsim and card 0 (`1797297845`): the state
+bit for bit the exact model and the composition, signed zeros and subnormals included; the outputs within the group
+adder's bound; `Tt` equal to `TtBackend`; traced, in place, **2 ops a step against the composition's 12-16**. The
+negative control (one head's decay one ulp off) moves that head alone.
+
+**Found on the way:** after traces are captured and dropped, Inkling C2''s ragged row gather can read padding it
+claims zero from a stale kept zero row (`step325_delta_rule::the_composition_is_right_after_dropped_traces`,
+ignored, reported to inkling-loop): the composition's `k^T d` wrong in 2,123 of 18,432 values. The one op takes no row
+gather.

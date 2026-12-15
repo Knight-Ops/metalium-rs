@@ -754,58 +754,89 @@ impl<B: Backend> GatedDeltaNet<B> {
                 .reshape([n, t, heads, width])
                 .cast(DType::F32)
         };
-        // Each key head repeated for its value heads, `repeat_interleave` order.
-        let groups = vh / kh;
-        let widen = |x: Tensor<B, 4>| {
-            if groups == 1 {
-                x
-            } else {
-                x.reshape([n, t, kh, 1, kd])
-                    .repeat_dim(3, groups)
-                    .reshape([n, t, vh, kd])
-            }
-        };
-        let q = widen(Self::unit(
+        let q = Self::unit(
             split(0, key_dim, kh, kd),
             &self.q_scale,
             (kd as f64).powf(-0.5),
-        ));
-        let k = widen(Self::unit(
-            split(key_dim, 2 * key_dim, kh, kd),
-            &self.k_scale,
-            1.0,
-        ));
+        );
+        let k = Self::unit(split(key_dim, 2 * key_dim, kh, kd), &self.k_scale, 1.0);
         let v = split(2 * key_dim, 2 * key_dim + value_dim, vh, vd);
-        // `[1, v_heads, t, width]`, and the per-token scalars `[1, v_heads, t, 1]`.
-        let (q, k, v) = (q.swap_dims(1, 2), k.swap_dims(1, 2), v.swap_dims(1, 2));
-        // Each token's decay as a column of the state's `[v_heads k_dim, v_dim]` matrix, `[1, t,
-        // v_heads, k_dim]`: the card multiplies the state by a column where it lies, where a
-        // scalar a head would first be expanded to the state's whole size.
-        let decay = decay.unsqueeze_dim::<4>(3).expand([n, t, vh, kd]);
-        let beta = beta.swap_dims(1, 2).unsqueeze_dim::<4>(3);
-
-        let mut outs = Vec::with_capacity(t);
-        for i in 0..t {
-            let row =
-                |x: &Tensor<B, 4>, width: usize| x.clone().slice([0..n, 0..vh, i..i + 1, 0..width]);
-            let (q_i, k_i, v_i) = (row(&q, kd), row(&k, kd), row(&v, vd));
-            let decay_i = decay
-                .clone()
-                .slice([0..n, i..i + 1, 0..vh, 0..kd])
-                .reshape([n, vh, kd, 1]);
-            let state = s.clone() * decay_i;
-            // What the state already predicts for this key, and the correction written for it
-            // (the key as a column: `k^T`, the same values).
-            let predicted = k_i.clone().matmul(state.clone());
-            let delta = (v_i - predicted) * row(&beta, 1);
-            let state = state + k_i.reshape([n, vh, kd, 1]).matmul(delta);
-            outs.push(q_i.matmul(state.clone()));
-            *s = state;
-        }
-        let out = Tensor::cat(outs, 2).swap_dims(1, 2).cast(stream);
-        let out = self.norm.forward(out, z).reshape([n, t, value_dim]);
+        // A decode step's rule as one op on the card, each head's state through L1 once and the
+        // key heads read for their value heads, not widened (`burn_tt::delta_rule`); bit for bit
+        // the composition, which runs wherever it does not apply.
+        let one = (t == 1 && padding.is_none())
+            .then(|| burn_tt::delta_rule(s, &q, &k, &v, &decay, &beta))
+            .flatten();
+        let out = match one {
+            Some((out, next)) => {
+                *s = next;
+                out
+            }
+            None => delta_rule_composed(s, q, k, v, decay, beta),
+        };
+        let out = self
+            .norm
+            .forward(out.cast(stream), z)
+            .reshape([n, t, value_dim]);
         project(out, &self.out_proj)
     }
+}
+
+/// The Gated DeltaNet's delta rule composed of Burn ops, token after token: for each token and
+/// value head `h` (its key head `h / (vh / kh)`), `S = S decay`, `d = (v - k S) beta`,
+/// `S = S + k^T d`, `o = q S`. `s` is `[n, vh, kd, vd]` and advanced past the tokens, `q` and `k`
+/// `[n, t, kh, kd]` (the key heads), `v` `[n, t, vh, vd]`, `decay` and `beta` `[n, t, vh]`. The
+/// outputs `[n, t, vh, vd]`. What `burn_tt::delta_rule` computes as one op, bit for bit, and its
+/// gate's reference (`step325_delta_rule`).
+pub fn delta_rule_composed<B: Backend>(
+    s: &mut Tensor<B, 4>,
+    q: Tensor<B, 4>,
+    k: Tensor<B, 4>,
+    v: Tensor<B, 4>,
+    decay: Tensor<B, 3>,
+    beta: Tensor<B, 3>,
+) -> Tensor<B, 4> {
+    let [n, t, kh, kd] = q.dims();
+    let [_, vh, _, vd] = s.dims();
+    // Each key head repeated for its value heads, `repeat_interleave` order.
+    let groups = vh / kh;
+    let widen = |x: Tensor<B, 4>| {
+        if groups == 1 {
+            x
+        } else {
+            x.reshape([n, t, kh, 1, kd])
+                .repeat_dim(3, groups)
+                .reshape([n, t, vh, kd])
+        }
+    };
+    let (q, k) = (widen(q), widen(k));
+    // `[1, v_heads, t, width]`, and the per-token scalars `[1, v_heads, t, 1]`.
+    let (q, k, v) = (q.swap_dims(1, 2), k.swap_dims(1, 2), v.swap_dims(1, 2));
+    // Each token's decay as a column of the state's `[v_heads k_dim, v_dim]` matrix, `[1, t,
+    // v_heads, k_dim]`: the card multiplies the state by a column where it lies, where a
+    // scalar a head would first be expanded to the state's whole size.
+    let decay = decay.unsqueeze_dim::<4>(3).expand([n, t, vh, kd]);
+    let beta = beta.swap_dims(1, 2).unsqueeze_dim::<4>(3);
+
+    let mut outs = Vec::with_capacity(t);
+    for i in 0..t {
+        let row =
+            |x: &Tensor<B, 4>, width: usize| x.clone().slice([0..n, 0..vh, i..i + 1, 0..width]);
+        let (q_i, k_i, v_i) = (row(&q, kd), row(&k, kd), row(&v, vd));
+        let decay_i = decay
+            .clone()
+            .slice([0..n, i..i + 1, 0..vh, 0..kd])
+            .reshape([n, vh, kd, 1]);
+        let state = s.clone() * decay_i;
+        // What the state already predicts for this key, and the correction written for it
+        // (the key as a column: `k^T`, the same values).
+        let predicted = k_i.clone().matmul(state.clone());
+        let delta = (v_i - predicted) * row(&beta, 1);
+        let state = state + k_i.reshape([n, vh, kd, 1]).matmul(delta);
+        outs.push(q_i.matmul(state.clone()));
+        *s = state;
+    }
+    Tensor::cat(outs, 2).swap_dims(1, 2)
 }
 
 impl<B: Backend> Mlp<B> {

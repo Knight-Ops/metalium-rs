@@ -86,6 +86,9 @@ pub struct Qwen4<B: Backend> {
     /// The n-gram rows: the checkpoint's table, or a synthetic one. Not parameters.
     #[module(skip)]
     table: Option<Arc<dyn NgramRows>>,
+    /// The n-gram hash, made once: its moduli are 16 prime searches from `ngram_vocab_base`.
+    #[module(skip)]
+    hash: NgramHash,
     /// The dense experts are in two halves, each closed by a zero block ([`ExpertLayout`]).
     #[module(skip)]
     halves: bool,
@@ -245,7 +248,7 @@ impl<B: Backend> Qwen4<B> {
     /// table ([`SyntheticTable`]). For gates at toy shapes ([`super::QWEN4_TOY`]).
     pub fn random(config: &Qwen4Config, device: &B::Device) -> Self {
         let mut model = Self::skeleton(config, true, device);
-        let heads = NgramHash::new(config, 0).heads();
+        let heads = model.hash.heads();
         model.table = Some(Arc::new(SyntheticTable {
             dim: config.ple_dim / heads,
             seed: config.seed,
@@ -274,8 +277,18 @@ impl<B: Backend> Qwen4<B> {
             config: *config,
             bank: None,
             table: None,
+            hash: NgramHash::new(config, 0),
             halves: false,
             numerics: None,
+        }
+    }
+
+    /// The cold-lookup probe ([`NgramRows::probe_evict`]): the n-gram table's rows dropped from
+    /// the host's page cache, with its resident pages before and after, of all of them.
+    pub fn probe_evict_ngram_rows(&self) -> std::io::Result<Option<[usize; 3]>> {
+        match &self.table {
+            Some(table) => table.probe_evict(),
+            None => Ok(None),
         }
     }
 
@@ -412,8 +425,7 @@ impl<B: Backend> Qwen4<B> {
             }
         }
         if config.ple_layer < layers {
-            let hash = NgramHash::new(config, 0);
-            let table: Arc<dyn NgramRows> = Arc::new(NgramTable::open(paths, config, &hash)?);
+            let table: Arc<dyn NgramRows> = Arc::new(NgramTable::open(paths, config, &model.hash)?);
             model.table = Some(table);
         }
         Ok((model, loaded))
@@ -496,7 +508,7 @@ impl<B: Backend> Qwen4<B> {
         Ok(State {
             layers,
             ple_conv,
-            ngram: NgramHash::new(&self.config, 0).context(),
+            ngram: self.hash.context(),
             len: 0,
             max_len,
         })
@@ -509,8 +521,7 @@ impl<B: Backend> Qwen4<B> {
             .table
             .as_ref()
             .expect("the n-gram table (Qwen4::pretrained)");
-        let hash = NgramHash::new(&self.config, 0);
-        let ids = hash.ids(&mut state.ngram, tokens);
+        let ids = self.hash.ids(&mut state.ngram, tokens);
         let rows: Vec<f32> = table.lookup(&ids).into_iter().map(bf16).collect();
         Tensor::from_data(
             TensorData::new(rows, [1, tokens.len(), self.config.ple_dim]),
@@ -889,9 +900,8 @@ impl<B: Backend> FixedShapeDecoder<B> for Qwen4<B> {
 
     fn host_input(&self, history: &[i32], tokens: &[i32]) -> Vec<f32> {
         let table = self.table.as_ref().expect("the n-gram table");
-        let hash = NgramHash::new(&self.config, 0);
-        let mut context = hash.context_after(&host_ids(history));
-        let ids = hash.ids(&mut context, &host_ids(tokens));
+        let mut context = self.hash.context_after(&host_ids(history));
+        let ids = self.hash.ids(&mut context, &host_ids(tokens));
         table.lookup(&ids).into_iter().map(bf16).collect()
     }
 

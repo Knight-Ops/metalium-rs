@@ -5130,6 +5130,7 @@ dependencies = [
  "burn-store",
  "burn-tt",
  "image",
+ "libc",
  "memmap2",
  "rayon",
  "safetensors 0.7.0",

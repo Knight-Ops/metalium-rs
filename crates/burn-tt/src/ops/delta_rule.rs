@@ -1,0 +1,251 @@
+//! The Gated DeltaNet's delta rule for one token as one op (`tt_kernels::delta_rule`,
+//! `docs/plans/qwen4-loop.md` section 6.4): each value head's recurrent state through L1 once
+//! instead of the composition's ~13 ops (decay, `k S`, `v - k S`, the write strength, `S + k^T d`,
+//! `q S`) and the key heads' widening. The bits are the composition's (the module documentation
+//! of `tt_kernels::delta_rule` says why). The state is written over its own buffer where the open
+//! capture owns it ([`crate::server::donate`]), else into a new one. Elsewhere (another backend,
+//! a chunk of more than one token, a shape or dtype the op does not take) the caller composes.
+
+use burn_backend::{DType, Shape, TensorMetadata};
+
+use crate::tensor::{DramRef, TtTensor};
+
+/// Whether the delta rule runs as one op ([`set_delta_rule_one_op`]); `TT_DELTA_RULE=0` starts
+/// it off, for the loop's A/B only (deleted with its verdict).
+fn knob() -> &'static std::sync::atomic::AtomicBool {
+    static ON: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+    ON.get_or_init(|| {
+        std::sync::atomic::AtomicBool::new(std::env::var("TT_DELTA_RULE").as_deref() != Ok("0"))
+    })
+}
+
+/// Turn the one-op delta rule off (or back on), process-wide: off, the model composes it. For
+/// gates' comparisons and the loop's A/B only.
+#[doc(hidden)]
+pub fn set_delta_rule_one_op(on: bool) {
+    knob().store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether the one-op delta rule is on ([`set_delta_rule_one_op`]).
+#[doc(hidden)]
+pub fn delta_rule_one_op() -> bool {
+    knob().load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The dims the op takes, `[vh, kh, kd, vd]`, from the model's shapes: `s` `[1, vh, kd, vd]`,
+/// `q` and `k` `[1, 1, kh, kd]`, `v` `[1, 1, vh, vd]`, `decay` and `beta` `[1, 1, vh]`, every
+/// one F32 and `vh` a multiple of `kh`.
+fn dims_of(shapes: [&[usize]; 6], dtypes: [DType; 6]) -> Option<[usize; 4]> {
+    if dtypes.iter().any(|&d| d != DType::F32) {
+        return None;
+    }
+    let [s, q, k, v, decay, beta] = shapes;
+    let [1, vh, kd, vd] = <[usize; 4]>::try_from(s).ok()? else {
+        return None;
+    };
+    let [1, 1, kh, qd] = <[usize; 4]>::try_from(q).ok()? else {
+        return None;
+    };
+    let ok = qd == kd
+        && k == q
+        && v == [1, 1, vh, vd]
+        && decay == [1, 1, vh]
+        && beta == [1, 1, vh]
+        && kh > 0
+        && vh % kh == 0
+        && tt_kernels::delta_rule::fits([kd, vd]);
+    ok.then_some([vh, kh, kd, vd])
+}
+
+/// The op on `TtBackend`'s tensors: the heads' outputs `[1, 1, vh, vd]` and the next state.
+/// `None` where it does not apply (nothing queued).
+pub(crate) fn delta_rule_tt(
+    [s, q, k, v, decay, beta]: [&TtTensor; 6],
+) -> Option<(TtTensor, TtTensor)> {
+    let all = [s, q, k, v, decay, beta];
+    let shapes: Vec<Vec<usize>> = all.iter().map(|t| t.shape().to_vec()).collect();
+    let [vh, kh, kd, vd] = dims_of(
+        [
+            &shapes[0], &shapes[1], &shapes[2], &shapes[3], &shapes[4], &shapes[5],
+        ],
+        all.map(|t| t.dtype()),
+    )?;
+    if !delta_rule_one_op()
+        || all.iter().any(|t| t.device != s.device)
+        || !crate::server::supports_dram(s.device)
+    {
+        return None;
+    }
+    let device = s.device;
+    let f32_words =
+        |d: &DramRef| d.buffer.storage == crate::storage::StorageFormat::F32 && !d.transposed;
+    let d: Vec<DramRef> = all.iter().map(|t| super::plain_dram(t)).collect();
+    if d.iter().any(|d| !f32_words(d)) || [d[0].buffer.rows, d[0].buffer.cols] != [vh * kd, vd] {
+        return None;
+    }
+    // Element `flat` of a row-major tensor in its buffer.
+    let at = |d: &DramRef, flat: usize| [flat / d.buffer.cols, flat % d.buffer.cols];
+    let items: Vec<tt_kernels::delta_rule::Item> = (0..vh)
+        .map(|h| {
+            let g = h / (vh / kh);
+            tt_kernels::delta_rule::Item {
+                s: [h * kd, 0],
+                q: at(&d[1], g * kd),
+                k: at(&d[2], g * kd),
+                v: at(&d[3], h * vd),
+                decay: at(&d[4], h),
+                beta: at(&d[5], h),
+                o: [h, 0],
+            }
+        })
+        .collect();
+    // Every row whole inside its buffer's columns, on a tile's first column.
+    let row_ok = |d: &DramRef, [r, c]: [usize; 2], n: usize| {
+        r < d.buffer.rows && c % 32 == 0 && c + n <= d.buffer.cols
+    };
+    if items
+        .iter()
+        .any(|it| !row_ok(&d[1], it.q, kd) || !row_ok(&d[2], it.k, kd) || !row_ok(&d[3], it.v, vd))
+    {
+        return None;
+    }
+    let ids = [
+        d[0].buffer.id,
+        d[1].buffer.id,
+        d[2].buffer.id,
+        d[3].buffer.id,
+        d[4].buffer.id,
+        d[5].buffer.id,
+    ];
+    let out_shape = Shape::new([1, 1, vh, vd]);
+    let wrap = |(id, dims): (crate::server::BufferId, [usize; 2]), shape: Shape| {
+        let t = super::device_view(device, id, dims, None, DType::F32);
+        TtTensor::on_device(t.to_dram().clone(), shape, DType::F32, device)
+    };
+    let _op = crate::report::enter("delta rule", true);
+    // In place where the open capture owns the state: a replay then writes it where it lies.
+    let own = d[0].buffer.parent.is_none() && crate::server::donated_since(ids[0]).is_some();
+    if own {
+        if let Ok((o, generation)) =
+            crate::server::delta_rule_in_place(device, ids, items.clone(), [vh, vd], [kd, vd])
+        {
+            crate::report::made(true);
+            let state = TtTensor::on_device(
+                DramRef::of(d[0].buffer.clone(), false, generation),
+                s.shape(),
+                DType::F32,
+                device,
+            );
+            return Some((wrap(o, out_shape), state));
+        }
+    }
+    let [o, state] = crate::server::delta_rule(device, ids, items, [vh, vd], [kd, vd]);
+    crate::report::made(true);
+    Some((wrap(o, out_shape), wrap(state, s.shape())))
+}
+
+/// The Gated DeltaNet's delta rule for one token, as one op on `TtBackend` and `Tt`: for each
+/// value head `h` (its key head `h / (vh / kh)`), `S = S decay`, `d = (v - k S) beta`,
+/// `S = S + k^T d`, `o = q S`. `s` is `[1, vh, kd, vd]`, `q` and `k` `[1, 1, kh, kd]` (not
+/// widened to the value heads), `v` `[1, 1, vh, vd]`, `decay` and `beta` `[1, 1, vh]`, all F32.
+/// Returns the heads' outputs `[1, 1, vh, vd]` and the next state, bit for bit the composition
+/// `qwen35::GatedDeltaNet::forward` runs. `None` on another backend, with the op turned off
+/// ([`set_delta_rule_one_op`]) or for shapes or dtypes it does not take: the caller composes.
+pub fn delta_rule<B: burn_backend::Backend>(
+    s: &burn_tensor::Tensor<B, 4>,
+    q: &burn_tensor::Tensor<B, 4>,
+    k: &burn_tensor::Tensor<B, 4>,
+    v: &burn_tensor::Tensor<B, 4>,
+    decay: &burn_tensor::Tensor<B, 3>,
+    beta: &burn_tensor::Tensor<B, 3>,
+) -> Option<(burn_tensor::Tensor<B, 4>, burn_tensor::Tensor<B, 4>)> {
+    use burn_tensor::{Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    let shapes = [
+        s.dims().to_vec(),
+        q.dims().to_vec(),
+        k.dims().to_vec(),
+        v.dims().to_vec(),
+        decay.dims().to_vec(),
+        beta.dims().to_vec(),
+    ];
+    let dtypes = [
+        s.dtype(),
+        q.dtype(),
+        k.dtype(),
+        v.dtype(),
+        decay.dtype(),
+        beta.dtype(),
+    ];
+    let [vh, _, _, vd] = dims_of(
+        [
+            &shapes[0], &shapes[1], &shapes[2], &shapes[3], &shapes[4], &shapes[5],
+        ],
+        dtypes,
+    )?;
+    if !delta_rule_one_op() {
+        return None;
+    }
+    // In `Tt`'s fusion stream: one custom op, run on `TtBackend` where the stream reaches it.
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        type F = burn_fusion::FusionTensor<crate::fusion::TtFusionRuntime>;
+        fn f<B: burn_backend::Backend, const D: usize>(t: &Tensor<B, D>) -> Option<F> {
+            let t: Tensor<crate::Tt, D> = cast(t.clone())?;
+            match t.into_primitive() {
+                TensorPrimitive::Float(x) => Some(x),
+                _ => None,
+            }
+        }
+        let inputs = vec![f(s)?, f(q)?, f(k)?, f(v)?, f(decay)?, f(beta)?];
+        let state = Shape::from(shapes[0].clone());
+        let out = crate::fusion::custom::register(
+            "burn-tt:delta_rule",
+            inputs,
+            &[
+                (Shape::new([1, 1, vh, vd]), DType::F32),
+                (state, DType::F32),
+            ],
+            std::sync::Arc::new(move |desc, h| {
+                let ([s, q, k, v, decay, beta], [o, s_out]) = desc.as_fixed::<6, 2>();
+                let mut get = |x| h.get_float_tensor::<crate::TtBackend>(x);
+                let ops = [get(s), get(q), get(k), get(v), get(decay), get(beta)];
+                let refs = [&ops[0], &ops[1], &ops[2], &ops[3], &ops[4], &ops[5]];
+                // Checked before it was queued: the same shapes on the card.
+                let (y, next) = delta_rule_tt(refs).unwrap_or_else(|| {
+                    crate::unsupported::fail(
+                        "delta rule",
+                        crate::TtError::unsupported("the delta rule's operands on the card"),
+                    )
+                });
+                h.register_float_tensor::<crate::TtBackend>(&o.id, y);
+                h.register_float_tensor::<crate::TtBackend>(&s_out.id, next);
+            }),
+        );
+        let mut out = out.into_iter();
+        let y = Tensor::<crate::Tt, 4>::from_primitive(TensorPrimitive::Float(out.next()?));
+        let next = Tensor::<crate::Tt, 4>::from_primitive(TensorPrimitive::Float(out.next()?));
+        return Some((cast(y)?, cast(next)?));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
+        return None;
+    }
+    fn tt<B: burn_backend::Backend, const D: usize>(t: &Tensor<B, D>) -> Option<TtTensor> {
+        let t: Tensor<crate::TtBackend, D> = cast(t.clone())?;
+        match t.into_primitive() {
+            TensorPrimitive::Float(x) => Some(x),
+            _ => None,
+        }
+    }
+    let ops = [tt(s)?, tt(q)?, tt(k)?, tt(v)?, tt(decay)?, tt(beta)?];
+    let (y, next) = delta_rule_tt([&ops[0], &ops[1], &ops[2], &ops[3], &ops[4], &ops[5]])?;
+    let y = Tensor::<crate::TtBackend, 4>::from_primitive(TensorPrimitive::Float(y));
+    let next = Tensor::<crate::TtBackend, 4>::from_primitive(TensorPrimitive::Float(next));
+    Some((cast(y)?, cast(next)?))
+}

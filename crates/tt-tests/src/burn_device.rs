@@ -800,6 +800,27 @@ fn sim_chips_factory(
                 layout,
             )
         }
+        fn delta_rule(
+            &mut self,
+            operands: [burn_tt::BufferId; 6],
+            in_place: bool,
+            items: &[tt_kernels::delta_rule::Item],
+            out: [usize; 2],
+            dims: [usize; 2],
+        ) -> Result<Vec<(burn_tt::BufferId, [usize; 2])>, TtError> {
+            let c = &self.config;
+            self.buffers.delta_rule(
+                &mut self.session,
+                operands,
+                in_place,
+                items,
+                out,
+                dims,
+                c.route,
+                c.fidelity,
+                c.budget,
+            )
+        }
         fn attention_rows(
             &mut self,
             buffers: [burn_tt::BufferId; 4],

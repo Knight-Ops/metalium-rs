@@ -12241,6 +12241,56 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// The Gated DeltaNet's delta rule for one token over `items`' value heads, as one op
+    /// ([`crate::delta_rule::delta_rule`]): each head's output row into the returned
+    /// `[out_rows, out_cols]` F32 tensor (padding undefined), its state into `s_out` where given
+    /// (`s` itself, in place), else into a new tensor, returned second. One head a job, a unit a
+    /// head while there are units.
+    #[allow(clippy::too_many_arguments)]
+    pub fn delta_rule_with(
+        &mut self,
+        operands: [&DramTensor; 6],
+        s_out: Option<&DramTensor>,
+        items: &[crate::delta_rule::Item],
+        out_dims: [usize; 2],
+        dims: [usize; 2],
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+    ) -> Result<(DramTensor, Option<DramTensor>), TensorError> {
+        let [kd, vd] = dims;
+        let work = items.len() * 3 * (kd / 32) * (vd / 32);
+        let units = self.spread_for(work).min(items.len()).max(1);
+        let (work, fresh) = self.dram_state().and_then(|s| {
+            crate::delta_rule::delta_rule(
+                &mut s.alloc,
+                operands,
+                s_out,
+                items,
+                out_dims,
+                dims,
+                route,
+                fidelity,
+            )
+        })?;
+        let units = units.min(work.jobs.len()).max(1);
+        match self.execute_on(work, units, budget) {
+            Ok(out) => {
+                out.set_pad(tensor::Pad::Undefined);
+                if let Some(t) = &fresh {
+                    t.set_pad(tensor::Pad::Undefined);
+                }
+                Ok((out, fresh))
+            }
+            Err(e) => {
+                if let (Some(t), Ok(s)) = (&fresh, self.dram_state()) {
+                    s.alloc.free(&t.placement);
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// [`Session::attention_rows`] written into `into` (a tensor the caller holds, of
     /// `place.out`'s dims, F32): only the items' output rows are written, the rest left as it is
     /// (`attention::attention_rows_into`). Tensor parallelism runs each card's key/value heads,

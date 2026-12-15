@@ -2792,7 +2792,18 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
             ""
         };
         let cards = if tp { ", two cards" } else { "" };
-        let name = format!("qwen4-35b-a3b, {layers} layers{cards}{backend}{free}{skipped}");
+        // `TT_PROBE_NGRAM_COLD=1`: the n-gram rows dropped from the page cache before every
+        // generation, so each step's lookups read the SSD as a served sequence's new n-grams do.
+        let cold = std::env::var("TT_PROBE_NGRAM_COLD").is_ok_and(|v| v == "1");
+        let evict = || {
+            if cold {
+                let pages = model.probe_evict_ngram_rows().unwrap();
+                eprintln!("n-gram rows evicted: [resident before, after, all] pages {pages:?}");
+            }
+        };
+        let cold_name = if cold { ", n-gram rows cold" } else { "" };
+        let name =
+            format!("qwen4-35b-a3b, {layers} layers{cards}{backend}{free}{skipped}{cold_name}");
         burn_tt::reset_fusion_counters();
         let t0 = Instant::now();
         let g =
@@ -2808,6 +2819,7 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
         eprintln!("fused at build: {:?}", burn_tt::fused_counts());
         let mut steps = Vec::new();
         for i in 0..samples {
+            evict();
             let run = g.generate_tokens(CASES[0].prompt, 32).unwrap();
             if i == 0 {
                 eprintln!("tokens: {:?}", run.tokens);
@@ -2831,7 +2843,10 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
                 .take(56)
                 .collect();
             let first: Vec<f64> = (0..prefills)
-                .map(|_| g.generate_tokens(&prompt, 1).unwrap().times[0].as_secs_f64() * 1e3)
+                .map(|_| {
+                    evict();
+                    g.generate_tokens(&prompt, 1).unwrap().times[0].as_secs_f64() * 1e3
+                })
                 .collect();
             report(
                 &format!("{name}, prefill of 56 tokens, traced"),

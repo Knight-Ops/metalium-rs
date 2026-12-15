@@ -354,3 +354,75 @@ fn the_whole_model_reproduces_the_reference_implementation() {
     eprintln!("the prompt set: largest top-5 logit difference from the reference {worst:e}");
     assert!(worst < 1e-3, "{worst}");
 }
+
+/// The cold-lookup probe (`TT_PROBE_NGRAM_COLD`) drops the table's rows from the page cache, and
+/// a lookup then reads the same bytes back from the SSD. It times what the host does before a
+/// replay can take its rows (ADR 0007): a decode step's 16 rows and a 16-token chunk's 256, cold
+/// and warm, with the hash made once (it was made again every step before 2026-12-15). Other
+/// processes mapping the shards keep their pages, so eviction is asserted only to reduce them.
+#[test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "needs --features tt-models/weights"
+)]
+fn the_cold_probe_evicts_the_rows_and_times_the_lookups() {
+    use std::time::Instant;
+    use tt_models::prompt_sets::qwen4_35b_a3b::CASES;
+    use tt_models::qwen4::ple::NgramRows;
+    let cfg = QWEN4_35B_A3B;
+    let t0 = Instant::now();
+    let hash = NgramHash::new(&cfg, 0);
+    let made = t0.elapsed();
+    let files = weights_files(QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
+    let table = NgramTable::open(&files, &cfg, &hash).unwrap_or_else(|e| panic!("{e}"));
+    let tokens: Vec<u32> = CASES
+        .iter()
+        .flat_map(|c| c.prompt.iter().chain(c.continuation))
+        .map(|&t| t as u32)
+        .take(64)
+        .collect();
+    let us = |t: Instant| t.elapsed().as_secs_f64() * 1e6;
+    // A decode step: one token's 16 rows, the context its predecessors leave.
+    let steps = |label: &str| {
+        let mut context = hash.context();
+        let mut times: Vec<f64> = tokens
+            .iter()
+            .map(|&token| {
+                let t = Instant::now();
+                let ids = hash.ids(&mut context, &[token]);
+                std::hint::black_box(table.lookup(&ids));
+                us(t)
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        eprintln!(
+            "{label}: a step's lookup median {:.1} us, p90 {:.1} us, max {:.1} us",
+            times[times.len() / 2],
+            times[times.len() * 9 / 10],
+            times[times.len() - 1]
+        );
+    };
+    let chunk = |label: &str| {
+        let t = Instant::now();
+        let ids = hash.ids(&mut hash.context(), &tokens[..16]);
+        std::hint::black_box(table.lookup(&ids));
+        eprintln!("{label}: a 16-token chunk's lookup {:.1} us", us(t));
+    };
+    let [before, after, all] = NgramRows::probe_evict(&table).unwrap().unwrap();
+    eprintln!("evicted: {before} -> {after} resident of {all} pages");
+    steps("cold");
+    steps("warm");
+    NgramRows::probe_evict(&table).unwrap();
+    chunk("cold");
+    chunk("warm");
+    eprintln!(
+        "the hash made: {:.1} us (once, at load)",
+        made.as_secs_f64() * 1e6
+    );
+    let [warm, evicted, _] = NgramRows::probe_evict(&table).unwrap().unwrap();
+    assert!(warm > 0, "the lookups left no page resident");
+    assert!(
+        evicted < warm,
+        "{warm} -> {evicted}: the probe evicted nothing"
+    );
+}

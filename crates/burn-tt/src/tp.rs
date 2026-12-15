@@ -823,7 +823,7 @@ pub struct TpEngine<T: Transport> {
     card_names: [std::collections::BTreeMap<u64, String>; 2],
     /// While the profile mode is on: each card's replays' input write, replay and output read,
     /// by its session trace.
-    replay_times: Option<[std::collections::BTreeMap<u64, Vec<[std::time::Duration; 3]>>; 2]>,
+    replay_times: Option<[std::collections::BTreeMap<u64, Vec<[std::time::Duration; 4]>>; 2]>,
     /// While the exchange meter is armed ([`probe_exchange_meter`]): each trace's replays so
     /// far and its last one metered, by name.
     metered: Option<std::collections::BTreeMap<String, (u32, tt_kernels::mesh::MeteredReplay)>>,
@@ -4201,6 +4201,39 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.rep_op("slice", |bf, _, m| bf.slice_rows(m.id(a)?, first, rows))
     }
+    fn delta_rule(
+        &mut self,
+        operands: [BufferId; 6],
+        in_place: bool,
+        items: &[tt_kernels::delta_rule::Item],
+        out: [usize; 2],
+        dims: [usize; 2],
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        // Replicated, as the recurrent layers are: each card its own copy of every head. A state
+        // written in place must be replicated too; one placed in parts is refused.
+        if in_place && !matches!(self.placed.get(&operands[0]), Some(Placed::Rep(_))) {
+            return Err(TtError::unsupported(
+                "tensor parallelism: a delta rule's state written in place that is not replicated",
+            ));
+        }
+        let (route, fidelity, budget) = (self.route, self.fidelity, self.budget);
+        let [a, b] = self.each("delta_rule", |bf, s, m| {
+            let ops = [
+                m.id(operands[0])?,
+                m.id(operands[1])?,
+                m.id(operands[2])?,
+                m.id(operands[3])?,
+                m.id(operands[4])?,
+                m.id(operands[5])?,
+            ];
+            bf.delta_rule(s, ops, in_place, items, out, dims, route, fidelity, budget)
+        })?;
+        let mut made = vec![self.rep([a[0], b[0]])?];
+        if !in_place {
+            made.push(self.rep([a[1], b[1]])?);
+        }
+        Ok(made)
+    }
     fn attention_rows(
         &mut self,
         buffers: [BufferId; 4],
@@ -4818,11 +4851,12 @@ where
         let outputs = self.bufs[0].read_trace_outputs(self.mesh.card(0), &mapped)?;
         let (write, replay, read) = (t1 - t0, t2 - t1, t2.elapsed());
         if let Some(times) = self.replay_times.as_mut() {
+            let host = crate::profile::take_host_inputs();
             for c in 0..2 {
                 times[c]
                     .entry(ids[c].raw())
                     .or_default()
-                    .push([write, replay, read]);
+                    .push([host, write, replay, read]);
             }
         }
         Ok(GenericTraceRun {

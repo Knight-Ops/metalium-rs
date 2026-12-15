@@ -336,6 +336,20 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// The Gated DeltaNet's delta rule for one token, as one op (`Session::delta_rule_with`):
+    /// `[s, q, k, v, decay, beta]`, each value head's operands in `items`. The heads' output rows
+    /// `[out_rows, out_cols]` first; then, unless `in_place` (which writes `s` itself), the new
+    /// state.
+    fn delta_rule(
+        &mut self,
+        _operands: [BufferId; 6],
+        _in_place: bool,
+        _items: &[tt_kernels::delta_rule::Item],
+        _out: [usize; 2],
+        _dims: [usize; 2],
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        Err(unsupported())
+    }
     /// Attention for a few query rows a key/value head, as one op
     /// (`Session::attention_rows_with`): `[q, k, v, mask]`, each head's blocks in `items`, and
     /// `[bias, sink]` where its softmax has them (`attention::Softmax::BiasSink`).
@@ -1144,7 +1158,7 @@ pub struct DramBuffers {
     trace_names: std::collections::BTreeMap<u64, String>,
     /// While the profile mode is on: each replay's input write, replay and output read, by the
     /// session's trace number.
-    replay_times: Option<std::collections::BTreeMap<u64, Vec<[std::time::Duration; 3]>>>,
+    replay_times: Option<std::collections::BTreeMap<u64, Vec<[std::time::Duration; 4]>>>,
     /// Row-parallel weights held as two `K` row blocks (`TT_ROW_PARALLEL=halves`, the Megatron
     /// layout's one-card oracle: [`DramBuffers::place_split`]): each weight's id and its halves'.
     halves: HashMap<BufferId, [BufferId; 2]>,
@@ -1607,10 +1621,12 @@ impl DramBuffers {
             read: t2.elapsed(),
         };
         if let Some(times) = self.replay_times.as_mut() {
-            times
-                .entry(id.raw())
-                .or_default()
-                .push([run.write, run.replay, run.read]);
+            times.entry(id.raw()).or_default().push([
+                crate::profile::take_host_inputs(),
+                run.write,
+                run.replay,
+                run.read,
+            ]);
         }
         Ok(run)
     }
@@ -1979,6 +1995,41 @@ impl DramBuffers {
             .matmul_dram_batched_with(&ta, &tb, items, mkn, route, fidelity, budget, layout)
             .map_err(TtError::from)?;
         Ok(self.insert(c))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn delta_rule<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        operands: [BufferId; 6],
+        in_place: bool,
+        items: &[tt_kernels::delta_rule::Item],
+        out: [usize; 2],
+        dims: [usize; 2],
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let t = operands
+            .iter()
+            .map(|&id| self.get(id).cloned())
+            .collect::<Result<Vec<_>, _>>()?;
+        let refs = [&t[0], &t[1], &t[2], &t[3], &t[4], &t[5]];
+        let (o, fresh) = s
+            .delta_rule_with(
+                refs,
+                in_place.then_some(&t[0]),
+                items,
+                out,
+                dims,
+                route,
+                fidelity,
+                budget,
+            )
+            .map_err(TtError::from)?;
+        let mut made = vec![self.insert(o)];
+        made.extend(fresh.map(|f| self.insert(f)));
+        Ok(made)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5006,6 +5057,62 @@ pub(crate) fn attention_rows(
     )
 }
 
+/// The Gated DeltaNet's delta rule for one token as one op (`Engine::delta_rule`), without
+/// waiting: `[s, q, k, v, decay, beta]`; the heads' output rows `out` and the new state (`s`'s
+/// dims).
+pub(crate) fn delta_rule(
+    device: TtDevice,
+    operands: [BufferId; 6],
+    items: Vec<tt_kernels::delta_rule::Item>,
+    out: [usize; 2],
+    dims: [usize; 2],
+) -> [(BufferId, [usize; 2]); 2] {
+    let state = dims_of(operands[0]);
+    let made = submit_many(
+        "delta_rule",
+        device,
+        vec![out, state],
+        || "the delta rule".to_string(),
+        move |engine, ids| {
+            let o = |i: usize| ids.get(operands[i]);
+            let ops = [o(0)?, o(1)?, o(2)?, o(3)?, o(4)?, o(5)?];
+            engine.delta_rule(ops, false, &items, out, dims)
+        },
+    );
+    [made[0], made[1]]
+}
+
+/// [`delta_rule`] with the state written over `s`'s own buffer, a state of the open capture
+/// ([`donate`]), without waiting: the heads' output rows `out`, and the write's generation of `s`
+/// (as [`write_row_runs_into`]'s).
+pub(crate) fn delta_rule_in_place(
+    device: TtDevice,
+    operands: [BufferId; 6],
+    items: Vec<tt_kernels::delta_rule::Item>,
+    out: [usize; 2],
+    dims: [usize; 2],
+) -> Result<((BufferId, [usize; 2]), u64), TtError> {
+    let s = operands[0];
+    if donated_since(s).is_none() {
+        return Err(TtError::Device(format!(
+            "buffer {s} is not state of the open capture: it is not written in place"
+        )));
+    }
+    let made = submit(
+        "delta_rule",
+        device,
+        out,
+        || "the delta rule, its state in place".to_string(),
+        move |engine, ids| {
+            let o = |i: usize| ids.get(operands[i]);
+            let ops = [o(0)?, o(1)?, o(2)?, o(3)?, o(4)?, o(5)?];
+            let made = engine.delta_rule(ops, true, &items, out, dims)?;
+            Ok(made[0])
+        },
+    );
+    Ok((made, next_generation(s)))
+}
+
 /// A row gather on the device, without waiting.
 pub(crate) fn gather_rows(
     device: TtDevice,
@@ -5878,6 +5985,27 @@ where
             self.fidelity,
             self.budget,
             layout,
+        )
+    }
+    fn delta_rule(
+        &mut self,
+        operands: [BufferId; 6],
+        in_place: bool,
+        items: &[tt_kernels::delta_rule::Item],
+        out: [usize; 2],
+        dims: [usize; 2],
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.delta_rule(
+            &mut *self.session,
+            operands,
+            in_place,
+            items,
+            out,
+            dims,
+            self.route,
+            self.fidelity,
+            self.budget,
         )
     }
     fn attention_rows(
