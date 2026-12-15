@@ -6,6 +6,8 @@
 //!
 //! **Bit for bit the composition** (`burn_tt::set_attention_rows(false)`): grouped query heads folded
 //! a key/value head, `head_dim` 32 and 128, one block (64 positions), two and four blocks of 256,
+//! a decode step's one row a head and a chunk's rows each with its own causal end (a head's rows a
+//! job, and whole tile rows a job, read and written as whole tiles),
 //! keys and values F32 (and BF16, a BF16 cache read as it lies, on silicon: ttsim refuses the BF16
 //! pack that makes them). The data has full mantissas, signed zeros, subnormals and extremes; a
 //! block whose every position is masked (its `m_b` clamped, `w_b` zero, no NaN); masked positions
@@ -72,7 +74,8 @@ struct Case {
 }
 
 /// `heads` query heads over `kv` key/value heads of `dim`, `len` positions of which `lo..hi` are
-/// attended, one query row a head.
+/// attended, `t` query rows a head: row `r` sees `lo..hi - (t - 1 - r)`, a chunk's causal ends
+/// (one row: a decode step).
 #[allow(clippy::too_many_arguments)]
 fn case(
     d: &burn_tt::TtDevice,
@@ -80,11 +83,12 @@ fn case(
     kv: usize,
     dim: usize,
     len: usize,
+    t: usize,
     [lo, hi]: [usize; 2],
     seed: u64,
     bf16: bool,
 ) -> Case {
-    let q = resident(d, [1, heads, 1, dim], values(seed, heads * dim, false));
+    let q = resident(d, [1, heads, t, dim], values(seed, heads * t * dim, false));
     let seen = |p: usize| p >= lo && p < hi;
     let cache = |s: u64, extremes: bool| {
         let mut data = values(s, len * kv * dim, extremes);
@@ -103,21 +107,29 @@ fn case(
         }
     };
     let (k, v) = (cache(seed + 1, false), cache(seed + 2, true));
-    let masked: Vec<bool> = (0..len).map(|p| !seen(p)).collect();
-    let mask = Tensor::<TtBackend, 4, Bool>::from_data(TensorData::new(masked, [1, 1, 1, len]), d);
-    let bias = resident(d, [1, heads, 1, len], values(seed + 3, heads * len, true));
-    let sinks: Vec<f32> = (0..heads)
-        .map(|h| match h % 4 {
-            1 => 120.0,
-            3 if hi > lo => f32::NEG_INFINITY,
-            _ => values(seed + 4 + h as u64, 1, false)[0],
+    let masked: Vec<bool> = (0..t * len)
+        .map(|i| {
+            let (r, p) = (i / len, i % len);
+            !(seen(p) && p + (t - 1 - r) < hi)
         })
         .collect();
-    // A projection's output row, viewed `[1, heads, 1, 1]`.
-    let sink = resident(d, [1, 1, heads], sinks).reshape([1, heads, 1, 1]);
+    let mask = Tensor::<TtBackend, 4, Bool>::from_data(TensorData::new(masked, [1, 1, t, len]), d);
+    let bias = resident(
+        d,
+        [1, heads, t, len],
+        values(seed + 3, heads * t * len, true),
+    );
+    let sinks: Vec<f32> = (0..heads * t)
+        .map(|i| match (i / t) % 4 {
+            1 => 120.0,
+            3 if hi > lo => f32::NEG_INFINITY,
+            _ => values(seed + 4 + i as u64, 1, false)[0],
+        })
+        .collect();
+    let sink = resident(d, [1, heads, t, 1], sinks);
     Case {
         what: format!(
-            "{heads} heads over {kv}, d {dim}, {len} positions, {lo}..{hi} seen, {} KV",
+            "{heads} heads over {kv}, d {dim}, {len} positions, {t} rows, {lo}..{hi} seen, {} KV",
             if bf16 { "BF16" } else { "F32" }
         ),
         q,
@@ -166,18 +178,23 @@ fn flash_attention_is_its_composition_bit_for_bit() {
     with_device(config(), |d| {
         let bf16 = cfg!(feature = "silicon");
         let mut seed = 1;
-        for (heads, kv, dim, len, seen, bf16) in [
-            (6, 2, 32, 64, [0, 40], false),
-            (6, 2, 128, 512, [0, 300], false),
-            (6, 2, 128, 512, [0, 300], bf16),
+        for (heads, kv, dim, len, t, seen, bf16) in [
+            (6, 2, 32, 64, 1, [0, 40], false),
+            (6, 2, 128, 512, 1, [0, 300], false),
+            (6, 2, 128, 512, 1, [0, 300], bf16),
             // The first block all masked (a sliding window's start), the last partly.
-            (3, 1, 128, 1024, [300, 900], false),
-            (24, 8, 128, 512, [0, 512], false),
+            (3, 1, 128, 1024, 1, [300, 900], false),
+            (24, 8, 128, 512, 1, [0, 512], false),
             // Nothing seen: the sink alone.
-            (3, 1, 32, 256, [0, 0], false),
+            (3, 1, 32, 256, 1, [0, 0], false),
+            // A chunk's rows, each its own causal end: a head's rows a job (face rows) ...
+            (4, 2, 64, 256, 3, [0, 200], false),
+            // ... and tile rows of them, whole tiles (two a head), BF16 on silicon.
+            (4, 2, 128, 512, 64, [0, 400], false),
+            (2, 1, 128, 512, 32, [100, 480], bf16),
         ] {
             seed += 10;
-            let c = case(&d, heads, kv, dim, len, seen, seed, bf16);
+            let c = case(&d, heads, kv, dim, len, t, seen, seed, bf16);
             let (fused, ran) = run(&c, true);
             let (composed, ran_off) = run(&c, false);
             assert!(ran > 0, "{}: the op ran", c.what);
@@ -203,7 +220,7 @@ fn flash_attention_is_its_composition_bit_for_bit() {
 #[test]
 fn the_blocks_change_the_bits() {
     with_device(config(), |d| {
-        let c = case(&d, 6, 2, 64, 512, [0, 450], 7, false);
+        let c = case(&d, 6, 2, 64, 512, 1, [0, 450], 7, false);
         let (fused, _) = run(&c, true);
         burn_tt::set_attention_rows(false);
         let whole = bits(tt_models::attention_sinks::attention_sinks(

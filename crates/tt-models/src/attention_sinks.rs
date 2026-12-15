@@ -115,17 +115,12 @@ pub fn attention_sinks_flash<B: Backend>(
         None => {
             let repeat = |x: Tensor<B, 4>| crate::llama::repeat_kv(x.cast(DType::F32), groups);
             let (k, v) = (repeat(k), repeat(v));
-            // Every (sequence, head)'s blocks as a batch: `[b h, nb, rows, cols]`.
-            let kb = k.reshape([bh, nb, block, d]);
+            // The scores masked as they lie, `[b, h, t, l]`, then in blocks: `[b h, nb, t, block]`
+            // (each score the same product of a query row and a key whichever way it is cut).
+            let s = q.matmul(k.swap_dims(2, 3)).mul_scalar(scale) + bias;
+            let s = s.mask_fill(mask.expand([b, h, t, l]), f32::NEG_INFINITY);
+            let s = s.reshape([bh, t, nb, block]).swap_dims(1, 2);
             let vb = v.reshape([bh, nb, block, dv]);
-            let by_block = |x: Tensor<B, 4>, n: usize| x.reshape([n, t, nb, block]).swap_dims(1, 2);
-            let qb = q.reshape([bh, 1, t, d]).expand([bh, nb, t, d]);
-            let s = qb.matmul(kb.swap_dims(2, 3)).mul_scalar(scale) + by_block(bias, bh);
-            let mask = mask
-                .reshape([1, t, nb, block])
-                .swap_dims(1, 2)
-                .expand([bh, nb, t, block]);
-            let s = s.mask_fill(mask, f32::NEG_INFINITY);
             let m = s.clone().max_dim(3).clamp_min(-f32::MAX);
             let p = (s - m.clone().expand([bh, nb, t, block])).exp();
             let lb = p.clone().sum_dim(3);

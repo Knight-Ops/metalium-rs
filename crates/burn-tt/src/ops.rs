@@ -5450,19 +5450,19 @@ pub fn attention_partials_folded<B: burn_backend::Backend>(
     lb: usize,
     t: usize,
 ) -> [burn_tensor::Tensor<B, 4>; 3] {
-    let [b, kv, m, d] = q.dims();
+    let [b, kv, m, _] = q.dims();
     let [l, dv] = [k.dims()[2], v.dims()[3]];
     let (nb, n, groups) = (l / lb, b * kv, m / t);
-    let kb = k.cast(DType::F32).reshape([n, nb, lb, d]);
+    // The scores masked as they lie (each query head's `t` rows against the mask's), then in
+    // blocks, `[b kv, nb, groups t, lb]`.
+    let s = q
+        .matmul(k.cast(DType::F32).swap_dims(2, 3))
+        .mul_scalar(scale)
+        + bias;
+    let s = s.reshape([b, kv * groups, t, l]);
+    let s = s.mask_fill(mask.expand([b, kv * groups, t, l]), f32::NEG_INFINITY);
+    let s = s.reshape([n, m, nb, lb]).swap_dims(1, 2);
     let vb = v.cast(DType::F32).reshape([n, nb, lb, dv]);
-    let qb = q.reshape([n, 1, m, d]).expand([n, nb, m, d]);
-    let bias = bias.reshape([n, m, nb, lb]).swap_dims(1, 2);
-    let s = qb.matmul(kb.swap_dims(2, 3)).mul_scalar(scale) + bias;
-    let mask = mask
-        .reshape([1, 1, nb, lb])
-        .swap_dims(1, 2)
-        .expand([n, nb, m, lb]);
-    let s = s.mask_fill(mask, f32::NEG_INFINITY);
     let mm = s.clone().max_dim(3).clamp_min(-f32::MAX);
     let p = (s - mm.clone().expand([n, nb, m, lb])).exp();
     let ll = p.clone().sum_dim(3);
@@ -6270,19 +6270,31 @@ pub mod module {
         );
         let [b, kv, m, d] = [qs[0], qs[1], qs[2], qs[3]];
         let (l, dv) = (ks[2], vs[3]);
+        let ms = mask.shape().to_vec();
         if ks[..2] != [b, kv]
             || vs[..3] != [b, kv, l]
             || ks[3] != d
-            || mask.shape().to_vec() != [1, 1, 1, l]
+            || (ms != [1, 1, 1, l] && ms != [1, 1, t, l])
             || bias.shape().to_vec() != [b, kv, m, l]
             || t == 0
             || m % t != 0
             || lb == 0
             || l % lb != 0
-            || !fits_with([m, d, lb, dv], 0, kv_elem, Softmax::BiasPartials)
         {
             return None;
         }
+        // A chunk's rows (`t` whole tile rows a head) a tile row a job, read and written whole;
+        // else a key/value head's rows a job where they fit one list, or each query head's `t`.
+        let row_mask = ms[2] > 1;
+        let tiled = t % 32 == 0;
+        let softmax = Softmax::BiasPartials { row_mask, tiled };
+        let per_job = if tiled {
+            fits_with([32, d, lb, dv], 0, kv_elem, softmax).then_some(32)?
+        } else {
+            [m, t]
+                .into_iter()
+                .find(|&r| fits_with([r, d, lb, dv], 0, kv_elem, softmax))?
+        };
         let (groups, nb) = (m / t, l / lb);
         let rows = b * kv * m;
         let (dq, db, dm) = (plain_dram(query), plain_dram(bias), plain_dram(mask));
@@ -6293,7 +6305,7 @@ pub mod module {
         };
         if !words(&dq, rows, d)
             || !words(&db, rows, l)
-            || [dm.buffer.rows, dm.buffer.cols] != [1, l]
+            || [dm.buffer.rows, dm.buffer.cols] != [ms[2], l]
         {
             return None;
         }
@@ -6302,16 +6314,28 @@ pub mod module {
         if key_blocks.iter().chain(&value_blocks).any(|x| x.transposed) {
             return None;
         }
-        let mut items = Vec::with_capacity(b * kv * nb);
+        // A job's rows `per_job` from row `r0` of head `g` (all `m` of a key/value head: `g`, `r0`
+        // zero; one query head's `t`; or a tile row of them).
+        let starts: Vec<(usize, usize)> = if per_job >= t {
+            (0..groups).step_by(per_job / t).map(|g| (g, 0)).collect()
+        } else {
+            (0..groups)
+                .flat_map(|g| (0..t).step_by(per_job).map(move |r0| (g, r0)))
+                .collect()
+        };
+        let mut items = Vec::with_capacity(b * kv * nb * starts.len());
         for (i, (bk, bv)) in key_blocks.iter().zip(&value_blocks).enumerate() {
-            for blk in 0..nb {
-                items.push(BlockItem {
-                    q: [i * m, 0],
-                    k: [bk.at[0] + blk * lb, bk.at[1]],
-                    v: [bv.at[0] + blk * lb, bv.at[1]],
-                    c0: blk * lb,
-                    o: ((i * groups) * nb + blk) * t,
-                });
+            for &(g, r0) in &starts {
+                for blk in 0..nb {
+                    items.push(BlockItem {
+                        q: [i * m + g * t + r0, 0],
+                        k: [bk.at[0] + blk * lb, bk.at[1]],
+                        v: [bv.at[0] + blk * lb, bv.at[1]],
+                        c0: blk * lb,
+                        o: ((i * groups + g) * nb + blk) * t + r0,
+                        row: r0,
+                    });
+                }
             }
         }
         let out_rows = b * kv * groups * nb * t;
@@ -6319,7 +6343,7 @@ pub mod module {
             device,
             [dq.buffer.id, kb, vb, dm.buffer.id, db.buffer.id],
             items,
-            [m, d, lb, dv],
+            [per_job, d, lb, dv],
             [t, nb * t],
             out_rows,
             scale as f32,
