@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: the delta rule as one op, kept (slice A)](#qwen4-35b-a3b-the-delta-rule-as-one-op-kept-slice-a-2026-12-15-cards-0-and-1) | 2026-12-15 | each DeltaNet layer's rule one op, the state in L1 across a step's or a chunk's tokens, bit for bit: two cards 72.52 -> 62.68 ms (-13.57%), prefill -8.9%; Qwen3.5-4B -8.8% decode, -22% prefill; the n-gram lookup's cold rows 4.5 -> 0.18 ms a step; the late input's bound 0.4% (not built) |
 | [Inkling 2 Mini: slice 7, a prompt started apart, the chunks' resets out, kept](#inkling-2-mini-slice-7-a-prompt-started-apart-the-chunks-resets-out-kept-2026-12-15-cards-0-and-1) | 2026-12-15 | the 56-token prefill -5.48% on two cards (2,082.8 ms), decode unchanged; N6 (cats with a gap) and the planned prefill chunk killed |
 | [Inkling 2 Mini: slice 6, narrow weights laid by column on their own channels, kept](#inkling-2-mini-slice-6-narrow-weights-laid-by-column-on-their-own-channels-kept-2026-12-15-cards-0-and-1) | 2026-12-15 | a weight of fewer columns than channels laid by column on a channel a column, its bytes once; the message gates' `z D` 288 read entries an op -> 24: one card -2.09% (55.0 ms), two -1.84% (60.3), prefill +0.23% |
 | [Inkling 2 Mini: slice 5, residency classes near in ops in separate bytes, kept](#inkling-2-mini-slice-5-residency-classes-near-in-ops-in-separate-bytes-kept-2026-12-14-cards-0-and-1) | 2026-12-14 | residency's repair pass after the fit: a class off the bytes of any class within 2 ops of its lifetimes, where the region has room; reuse-held barriers 477 -> 90: one card -2.07% (56.2 ms), two -2.06% (61.5), prefill -0.02%, Qwen3.5-4B decode -0.28% / -0.11% |
@@ -967,6 +968,37 @@ Bit for bit (`step308_moe_glue_chain`, ttsim). Performance contract, release, AB
 | `1796799166`, `1796800045` / `1796799457`, `1796799753` | Two cards, BFP8, on / off | 82.355 / 82.396 against 85.333 / 85.333 ms: **-2.96 ms (-3.46%)** |
 | `1796800331`, `1796802105` / `1796801004`, `1796801553` | SmolLM2-1.7B, card 0 | +0.41% / +0.26% / +0.12% at 32 / 128 / 256 prompts, within its off runs' own 0.5% spread |
 | `1796802652`, `1796803288` / `1796802883`, `1796803085` | Qwen3.5-4B, card 0 | 32.827 / 32.827 against 32.771 / 32.812 ms (+0.11%), 1,082 entries either way |
+## Qwen4-35B-A3B: the delta rule as one op, kept (slice A) (2026-12-15, cards 0 and 1)
+
+[qwen4-loop.md](../plans/qwen4-loop.md) section 6. Performance contract (BFP8 experts dealt by id over cards 0 and 1),
+release, `silicon_bench_models::qwen4_traced_generation` through the loop tool
+([qwen4-codesign-loop](../plans/qwen4-codesign-loop/)), block choices pinned, three 56-token prefills a run. Tree
+`e08d521` (`qwen4-chunk`: `21e9d34` + the C2' constants fix + slice A + the n-gram host path).
+
+| Run | What | Result |
+|---|---|---|
+| `1797295719`, `1797297036` | the baseline on `21e9d34` (inkling-loop `3867187` merged) | 72.983 / 73.068 ms (from 75.94 on `2c1d744`) |
+| `1797304746` | `step325_delta_rule` on card 0 | 5/5: decode and chunks bit for bit the composition, the state the exact model's, traced in place, `Tt` |
+| `1797305357`-`1797306694` | ABBA, B the one op, A `TT_DELTA_RULE=0` (two cards) | **62.689 / 62.664 against 72.471 / 72.568 ms, -9.843 ms (-13.57%)**, apart; prefill 1,273 against 1,397 ms (-8.9%); the same 32 tokens |
+| `1797307068`-`1797307215` | the same, the first four layers on card 0 | 8.775 / 8.800 against 9.758 / 9.858 ms (-10.40%) |
+| `1797310948` | the n-gram rows cold (`TT_PROBE_NGRAM_COLD=1`) | decode 62.744 ms (+0.06), prefill 1,301.8 ms (+28.6) |
+| `1797312659` | profile, four layers, card 0 | a decode replay's host inputs 0.055 ms, input write 0.374; a 16-token chunk's 1.000 / 0.461 |
+| `1797313049` / `1797313235` | Qwen3.5-4B on card 0, one op / composed | decode 26.611 / 29.177 ms (-8.8%); prefill 32 tokens 279.9 / 358.9, 256 tokens 2,238.5 / 2,870.2 ms (-22%); 491 / 851 ops a step |
+
+- **The op** (`tt_kernels::delta_rule`): each value head's `[kd, vd]` F32 state read into L1 once, carried through the
+  decay, `k S`, `(v - k S) beta`, `S + k^T d` and `q S` for every token of the call, and written once (in place where
+  the capture owns it); the key heads read for their value heads, not widened. Traced: 2 ops a step against the
+  composition's 16, a 4-token chunk 2 against 48. Predicted -6 to -9 ms; measured -9.8.
+- **The n-gram host path:** the hash made once (97 us a step), the table read at random with every row's read issued
+  first: a cold step's 16 rows 4.5 -> 0.18 ms on the host, so cold rows cost decode 0.1%; a cold prompt still costs
+  prefill 2.2% (896 rows over four chunks).
+- **The late input (slice B) is not built:** what it could hide in decode is ~0.25 ms (host inputs 0.055 + the rows'
+  share of the input write), 0.4% (failed-approaches). The owner chose a host prefetch of the prompt's rows for the
+  cold prefill instead.
+- **Found and fixed on the way:** a constant the session kept (C2''s zero row, C2r's mask) made in a capture that
+  cannot pause went with its trace (`f0e0237`, cherry-picked onto inkling-loop as `e39ac43`; Inkling unchanged within
+  spread).
+
 ## Qwen4-35B-A3B: the loop's baseline profile (2026-12-09, cards 0 and 1)
 
 [qwen4-loop.md](../plans/qwen4-loop.md) applies the optimization skill to Qwen4's decode and prefill. Performance

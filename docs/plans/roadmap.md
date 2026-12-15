@@ -432,11 +432,11 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
 ## Models: what is left beyond W5
 
 - [ ] **Qwen3.5-4B** ([new-architectures.md](new-architectures.md)):
-  - The delta-rule step in fewer ops: ~25 non-product ops a DeltaNet layer, 776 at 16.8 ms a step; tt-metal ~10. Re-measured 2026-11-16 ([log](../learnings/performance-log.md#qwen35-4bs-prefill-and-decode-by-op-class-2026-11-16-card-0)): a step is 35.5 ms on the card, the weight products 13.2 of it at 404 GB/s and the 945 other ops 22.3.
+  - ~~The delta-rule step in fewer ops~~: one op a layer, the state in L1 across a step's or a chunk's tokens (qwen4-loop slice A, 2026-12-15: decode 29.18 -> 26.61 ms, prefill -22%, 851 -> 491 ops a step; Qwen4 two cards -13.57%). Before: ~25 non-product ops a DeltaNet layer, 776 at 16.8 ms a step; tt-metal ~10. Re-measured 2026-11-16 ([log](../learnings/performance-log.md#qwen35-4bs-prefill-and-decode-by-op-class-2026-11-16-card-0)): a step is 35.5 ms on the card, the weight products 13.2 of it at 404 GB/s and the 945 other ops 22.3.
   - Deal evenly only where the uneven deal is not already at the card's read rate: ≤ 0.2 ms; bracket under the 0.5% rule.
   - ~~The trace build: 644-1,487 s, host-bound, cause not found~~: the residency planner (767 s of a 905 s build on
     card 1); 140 s with it scaled ([residency-scaling.md](residency-scaling.md), 2026-11-26).
-  - Chunked (WY) prefill: 3.7 s for 256 tokens today. Profiled 2026-11-16 (same log): a 16-token chunk is 216 ms, 58% of it the token-at-a-time recurrence's 3,457 small products and 43 ms barriers; the weight products are 24.5 ms. Bound: 2.4x at chunks of 16 with the recurrence gone, more once chunks can grow past 16.
+  - Chunked (WY) prefill: 2.24 s for 256 tokens since slice A's one op (2.87 composed); 3.7 s on 2026-11-16. Profiled 2026-11-16 (same log): a 16-token chunk is 216 ms, 58% of it the token-at-a-time recurrence's 3,457 small products and 43 ms barriers; the weight products are 24.5 ms. Bound: 2.4x at chunks of 16 with the recurrence gone, more once chunks can grow past 16.
 - [ ] **Prefill attention, flash-style over several query rows** (the 2026-11-26 review's #7, deferred by the owner):
   prefill runs attention as a composition (`qk`, the fused softmax, `pv`). First a 2K / 8K prefill profile under the
   performance contract: the one that put attention at half a long chunk is from 2026-10-26. An online softmax is the
@@ -467,7 +467,9 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   1.5e-5); on card 0 the first four layers run eagerly and traced (`step305_qwen4`); all 40 layers decode on two cards
   traced at **82 ms a step**, top-1 94.5% / top-5 100% against HuggingFace (`silicon_tp_qwen4`). Open: QSA past 2,051
   tokens (phase 6), speed (phase 7: op count, ~2 ms a layer), attention split by heads on two cards.
-  **Next: [the improvement loop](qwen4-loop.md)** (2026-12-09): **75.9 ms a step** on two cards today (`2c1d744`:
+  **Loop 2 ([qwen4-loop.md](qwen4-loop.md) section 6, 2026-12-15):** **62.7 ms a step** on two cards (the delta rule
+  as one op, -13.57%; prefill -8.9%); the n-gram lookup's cold rows 4.5 -> 0.18 ms a step; next the prompt's rows
+  prefetched for a cold prefill (+2.2% today). **Next: [the improvement loop](qwen4-loop.md)** (2026-12-09): **75.9 ms a step** on two cards then (`2c1d744`:
   residency planned on mesh traces, Inkling's C6 and joined `gate` / `up`), floor 8.0 ms (10%), a coupled valley (all
   four triggers). A step is 6,336 ops in ~3,120 entries; the four-stream hyper-connection reads and writes are 37% of
   it, small and repeated 81 times, so they are the greedy loop's ground. Top cards by return: Q2 the read's `down` and

@@ -705,3 +705,62 @@ state in L1 across them (a token's gather waits for the previous token's kernels
 state the exact model's with `k S` the card's plain product (over five tokens the group adder's model, a few ulps off
 `k S`, moved one column of one head by up to 294 ulps); traced, **a 4-token chunk 2 ops against the composition's
 36-48**.
+
+### 6.5 Slice B: the n-gram rows as a late input (spec, 2026-12-15; not built, 6.6)
+
+**What it can win.** After N1 and N2 the host's part of a step's rows is ~31 us warm and ~0.18 ms cold; the rest is
+their input write (the host tilizing `[1, 1, 2048]` F32 into the pinned ring, 64 tile slots for 8 KB) and the upload
+landing before the replay's `CALL`. A late input moves all of it after the replay starts, behind the embedding and
+layer 0. **Its bound is read from the `l4` profile's replay table** (`host inputs` + `input write` columns) and the
+cold arm; under 1% of the two-card step it is reported to the owner before it is built.
+
+**The mechanism (no firmware change: every op exists).**
+
+- **On the card, captured once** (`Session::late_input`, a new `tt-kernels` op): one `Step::Transfer` on a unit other
+  than 0, before the PLE's first reader:
+  - B: `WAIT_CREDIT` on `credit_word(7)` with target 1 (word 7 is the mesh's on unit 0 only, and the one
+    `linked_groups` does not treat as a linked op); `HOST_READ` of the rows from a fixed pinned slot into `DATA` (2
+    tile slots in the packed-row form a product's `A` takes, `tensor::pack_row`); `CREDIT` -1 on the word, as the
+    mesh's exchange resets its own.
+  - NC: `WRITE_RUN` of the slots to the rows' GDDR buffer.
+  - The op notes its `DATA` top (`l1::note_planned`, as `mesh::signal_op`), and `barriers` classes its credit as
+    `Agent` and the host read as `Unknown`: full barriers on both sides.
+- **The pinned slot:** a tail of the 1 GiB staging hugepage that `staging_region` never wraps into (the ring is reused
+  by every sync and by trace stores today), one slot a late input, its IOVA baked into the trace's stream.
+- **On the host:** `run_generic_trace` split into `launch` (sync, write the early inputs, replay; no sync) and
+  `finish(late)` (the rows into the pinned slot, `sfence`, `write32_fenced` of 1 into the flag word on each card, then
+  sync and read the outputs), on one card (`DramBuffers`) and two (`TpEngine`, the flag on both cards; `Mesh::replay`
+  already issues both with `defer_sync`). The flag is written only after the previous replay synced (the posted-write
+  hazard, silicon-operating-notes). A finish that never comes is ended by `channel::cancel` (the abort word, read on
+  every poll).
+- **The generator:** `TracedGenerator::decode_token_with` launches with the token and position, then computes the
+  host rows (`Qwen4::host_input`) while the card runs, then finishes. A chunk trace the same.
+
+**Gates.** A new `stepNNN_late_input` on ttsim: a captured trace whose late input arrives after the replay starts (the
+rows the consumer read are the late ones, bit for bit); negative controls: the flag never set (the abort ends it) and
+the flag set before the rows are written (the gate reads the stale rows: the order matters). Then card 0, then two
+cards; `step305_qwen4`, `silicon_tp_qwen4`; the DP pair's MNIST and transformer benches inside 0.5% (the killed "card's
+go" regressed them +15-26%: failed-approaches, replay-start.md).
+
+### 6.6 Slice A kept; slice B replaced by a prompt prefetch (2026-12-15)
+
+Through the loop tool on `e08d521` (two cards, three 56-token prefills a run; `runs.tsv`):
+
+| Run | Result |
+|---|---|
+| `step325_delta_rule`, card 0 (`1797304746`) | 5/5 |
+| ABBA `delta-rule`, two cards (`1797305357`-`1797306694`) | **62.689 / 62.664 against 72.471 / 72.568 ms: -9.843 ms (-13.57%)**, apart; prefill 1,273 against 1,397 ms (-8.9%); the same tokens |
+| the same, four layers, card 0 | 8.775 / 8.800 against 9.758 / 9.858 ms (-10.40%) |
+| cold n-gram rows (`1797310948`) | decode +0.06 ms (62.744), prefill +28.6 ms (1,301.8) |
+| profile, four layers (`1797312659`) | a decode replay's host inputs 0.055 ms, input write 0.374; a 16-token chunk's 1.000 / 0.461 |
+| Qwen3.5-4B, card 0, one op / composed (`1797313049` / `1797313235`) | decode 26.61 / 29.18 ms (-8.8%); prefill -22% (32 and 256 tokens); 491 / 851 ops a step |
+
+- **Slice A is kept**, on by default (`TT_DELTA_RULE` deleted; `burn_tt::set_delta_rule_one_op` stays for gates).
+  Predicted -6 to -9 ms; measured -9.8. The prefill gains less than predicted (-8.9% against -25-40%): a chunk's
+  other per-row loops (the router, Q4) stay.
+- **Slice B is not built** (failed-approaches): its decode bound is ~0.25 ms, 0.4%. The owner's choice (2026-12-15):
+  prefetch the prompt's n-gram rows on the host when a prefill starts, so chunks after the first find them warm (on
+  the host, the prompt's 896 cold rows take 42-62 ms chunk by chunk, 13-20 ms in four threads, and a chunk is ~300 ms
+  on the cards).
+- The tool on `e08d521` predated inkling-loop's B-A-first change, so this ABBA ran BAAB on both configurations; merged
+  since (`ec2ff8b`).

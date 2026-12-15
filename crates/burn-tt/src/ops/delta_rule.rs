@@ -10,17 +10,16 @@ use burn_backend::{DType, Shape, TensorMetadata};
 
 use crate::tensor::{DramRef, TtTensor};
 
-/// Whether the delta rule runs as one op ([`set_delta_rule_one_op`]); `TT_DELTA_RULE=0` starts
-/// it off, for the loop's A/B only (deleted with its verdict).
+/// Whether the delta rule runs as one op ([`set_delta_rule_one_op`]): on (qwen4-loop slice A,
+/// kept 2026-12-15: Qwen4 two cards -13.57% decode, -8.9% prefill; Qwen3.5-4B -8.8% decode, -22%
+/// prefill); off only for gates' comparisons.
 fn knob() -> &'static std::sync::atomic::AtomicBool {
-    static ON: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
-    ON.get_or_init(|| {
-        std::sync::atomic::AtomicBool::new(std::env::var("TT_DELTA_RULE").as_deref() != Ok("0"))
-    })
+    static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    &ON
 }
 
 /// Turn the one-op delta rule off (or back on), process-wide: off, the model composes it. For
-/// gates' comparisons and the loop's A/B only.
+/// gates' comparisons only.
 #[doc(hidden)]
 pub fn set_delta_rule_one_op(on: bool) {
     knob().store(on, std::sync::atomic::Ordering::SeqCst);

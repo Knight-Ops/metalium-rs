@@ -1,0 +1,13 @@
+date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
+2026-12-15 03:19	1797304746	e08d5215a21e		gate	step325_delta_rule		gate set light						PASS	target/perfloop/gates-light/step325_delta_rule.log
+2026-12-15 03:35	1797305357	e08d5215a21e	two	abba	delta-rule	B	slice A: the delta rule as one op, decode and chunks		62.689	62.513	63.083	93	PASS	target/perfloop/delta-rule/two-B-abba.log
+2026-12-15 03:43	1797305756	e08d5215a21e	two	abba	delta-rule	A	slice A: the delta rule as one op, decode and chunks	TT_DELTA_RULE=0	72.471	72.303	72.651	93	PASS	target/perfloop/delta-rule/two-A-abba.log
+2026-12-15 03:51	1797306228	e08d5215a21e	two	abba	delta-rule	A	slice A: the delta rule as one op, decode and chunks	TT_DELTA_RULE=0	72.568	72.335	72.737	93	PASS	target/perfloop/delta-rule/two-A-abba-2.log
+2026-12-15 03:57	1797306694	e08d5215a21e	two	abba	delta-rule	B	slice A: the delta rule as one op, decode and chunks		62.664	62.514	62.783	93	PASS	target/perfloop/delta-rule/two-B-abba-2.log
+2026-12-15 03:58	1797307068	e08d5215a21e	l4	abba	delta-rule	B	slice A: the delta rule as one op, decode and chunks		8.775	8.752	8.978	186	PASS	target/perfloop/delta-rule/l4-B-abba.log
+2026-12-15 03:59	1797307114	e08d5215a21e	l4	abba	delta-rule	A	slice A: the delta rule as one op, decode and chunks	TT_DELTA_RULE=0	9.758	9.709	9.819	186	PASS	target/perfloop/delta-rule/l4-A-abba.log
+2026-12-15 04:00	1797307164	e08d5215a21e	l4	abba	delta-rule	A	slice A: the delta rule as one op, decode and chunks	TT_DELTA_RULE=0	9.858	9.804	9.939	186	PASS	target/perfloop/delta-rule/l4-A-abba-2.log
+2026-12-15 04:01	1797307215	e08d5215a21e	l4	abba	delta-rule	B	slice A: the delta rule as one op, decode and chunks		8.800	8.769	8.861	186	PASS	target/perfloop/delta-rule/l4-B-abba-2.log
+2026-12-15 05:09	1797310948	e08d5215a21e	two	bench	ngram-cold		slice B bound: cold n-gram rows	TT_PROBE_NGRAM_COLD=1	62.744	62.587	63.165	93	PASS	target/perfloop/ngram-cold/two-bench.log
+2026-12-15 05:09	1797311346	e08d5215a21e	l4	bench	ngram-cold		slice B bound: cold n-gram rows	TT_PROBE_NGRAM_COLD=1	8.908	8.770	9.086	186	PASS	target/perfloop/ngram-cold/l4-bench.log
+2026-12-15 05:32	1797312659	e08d5215a21e	l4	profile	ngram-profile		slice B bound: host inputs, the window before the PLE		125.666	108.951	155.716	186	PASS	target/perfloop/ngram-profile/l4-profile.log
