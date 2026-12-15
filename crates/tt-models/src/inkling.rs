@@ -2834,6 +2834,39 @@ impl<B: Backend> Inkling<B> {
         }
     }
 
+    /// [`FixedShapeDecoder::chunk`], its convolution states zeroed at a prompt's start when
+    /// `fresh` (else continued: [`FixedShapeDecoder::chunk_continued_with`]).
+    fn fixed_chunk(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        start: Tensor<B, 1, Int>,
+        last: Tensor<B, 1, Int>,
+        len: usize,
+        cache: &InklingCache<B>,
+        fresh: bool,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        let [_, c] = tokens.dims();
+        let (write, own) = cache.kv.chunk_write_within(start.clone(), c, len);
+        // The convolutions carry the inputs that end at the prompt's last token: rows
+        // `last + 1 ..= last + kernel - 1` of `[state, chunk]`.
+        let past = self.config.conv_kernel - 1;
+        let carry =
+            cache.positions.clone().narrow(0, 0, past) + last.clone().add_scalar(1).expand([past]);
+        let x = self.embed(tokens);
+        self.fixed(
+            x,
+            own,
+            &write,
+            len,
+            cache,
+            FixedAt::Chunk {
+                carry,
+                fresh: fresh.then_some(start),
+                last,
+            },
+        )
+    }
+
     /// One fixed-shape pass: the embedded `x` (`[1, t, hidden]`) at `own` positions (`[t]`), its
     /// keys and values written by `write`. A prompt chunk carries the convolution inputs from
     /// `carry`, zeroes them at `fresh`, and reads its logits from row `last`; a decode step does
@@ -2859,12 +2892,15 @@ impl<B: Backend> Inkling<B> {
                 let flat = |s: &Tensor<B, 4>| {
                     let [_, _, p, w] = s.dims();
                     let s = match &at {
-                        // A prompt's first chunk starts from zeros, whatever the state held.
-                        FixedAt::Chunk { fresh, .. } => {
+                        // A prompt's first chunk starts from zeros, whatever the state held;
+                        // a continued chunk keeps it (the prompt started apart: `fresh_state`).
+                        FixedAt::Chunk {
+                            fresh: Some(fresh), ..
+                        } => {
                             let zero = fresh.clone().equal_elem(0).reshape([1, 1, 1, 1]);
                             s.clone().mask_fill(zero.expand([1, 1, p, w]), 0.0)
                         }
-                        FixedAt::Step => s.clone(),
+                        FixedAt::Chunk { fresh: None, .. } | FixedAt::Step => s.clone(),
                     };
                     s.reshape([1, p, w])
                 };
@@ -2923,11 +2959,12 @@ enum FixedAt<B: Backend> {
     /// One token at its own position.
     Step,
     /// A chunk: carry the convolution inputs ending at the prompt's last token
-    /// (`carry`), zero the states at its first chunk (`fresh`), read logits from
-    /// row `last`.
+    /// (`carry`), zero the states at its first chunk (`fresh`, its start; `None` for a
+    /// chunk that continues the state, the prompt started apart), read logits from row
+    /// `last`.
     Chunk {
         carry: Tensor<B, 1, Int>,
-        fresh: Tensor<B, 1, Int>,
+        fresh: Option<Tensor<B, 1, Int>>,
         last: Tensor<B, 1, Int>,
     },
 }
@@ -2966,26 +3003,33 @@ impl<B: Backend> FixedShapeDecoder<B> for Inkling<B> {
         len: usize,
         cache: &InklingCache<B>,
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
-        let [_, c] = tokens.dims();
-        let (write, own) = cache.kv.chunk_write_within(start.clone(), c, len);
-        // The convolutions carry the inputs that end at the prompt's last token: rows
-        // `last + 1 ..= last + kernel - 1` of `[state, chunk]`.
-        let past = self.config.conv_kernel - 1;
-        let carry =
-            cache.positions.clone().narrow(0, 0, past) + last.clone().add_scalar(1).expand([past]);
-        let x = self.embed(tokens);
-        self.fixed(
-            x,
-            own,
-            &write,
-            len,
-            cache,
-            FixedAt::Chunk {
-                carry,
-                fresh: start,
-                last,
-            },
-        )
+        self.fixed_chunk(tokens, start, last, len, cache, true)
+    }
+
+    /// The convolution states are zeroed apart, once a prompt ([`Self::fresh_state`]), not by a
+    /// mask in every chunk (48 slot visits x 4 states): the 56-token prefill -5.5% on two cards
+    /// (`docs/plans/inkling-codesign-loop/slice-7-batch.md`).
+    fn has_fresh_state(&self) -> bool {
+        true
+    }
+
+    fn fresh_state(&self, cache: &InklingCache<B>) -> Vec<Tensor<B, 4>> {
+        let mut state = cache.kv.state();
+        state.extend(cache.convs.iter().map(|s| s.zeros_like()));
+        state
+    }
+
+    fn chunk_continued_with(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        start: Tensor<B, 1, Int>,
+        last: Tensor<B, 1, Int>,
+        rows: Option<Tensor<B, 3>>,
+        len: usize,
+        cache: &InklingCache<B>,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        assert!(rows.is_none(), "Inkling takes no host rows");
+        self.fixed_chunk(tokens, start, last, len, cache, false)
     }
 
     fn step(
@@ -3282,6 +3326,75 @@ mod tests {
             let w = worst(a, b);
             assert!(w < 1e-3, "{w}");
         }
+    }
+
+    /// A prompt started apart (`fresh_state`, then chunks that continue the state) computes what
+    /// chunks zeroing the convolution states at position 0 do, bit for bit, over a cache another
+    /// prompt left dirty; and continued chunks with no fresh start do not (the control).
+    #[test]
+    fn a_prompt_started_apart_is_the_chunk_that_resets_bit_for_bit() {
+        use crate::generate::{schedule, FixedShapeCache, FixedShapeDecoder, Shapes};
+        let model = Inkling::<Flex>::new(&TOY, &FlexDevice);
+        let shapes = Shapes::new(32, &[8]);
+        let ids = |t: &[i32]| {
+            Tensor::<Flex, 2, Int>::from_data(
+                TensorData::new(t.to_vec(), [1, t.len()]),
+                &FlexDevice,
+            )
+        };
+        let at = |i: usize| {
+            Tensor::<Flex, 1, Int>::from_data(TensorData::new(vec![i as i32], [1]), &FlexDevice)
+        };
+        // Run `prompt` in chunks of 8 over `cache`: the last chunk's logits, the state left.
+        let run = |cache: &mut InklingCache<Flex>, prompt: &[i32], reset: bool| {
+            let mut last = None;
+            for chunk in schedule(prompt.len(), &shapes.chunks) {
+                let mut padded = prompt[chunk.start..chunk.start + chunk.n].to_vec();
+                padded.resize(chunk.c, 0);
+                let len = shapes.chunk_len(chunk);
+                let (l, state) = match reset {
+                    true => model.chunk(ids(&padded), at(chunk.start), at(chunk.n - 1), len, cache),
+                    false => model.chunk_continued_with(
+                        ids(&padded),
+                        at(chunk.start),
+                        at(chunk.n - 1),
+                        None,
+                        len,
+                        cache,
+                    ),
+                };
+                cache.set_state(state);
+                last = Some(l.into_data().to_vec::<f32>().unwrap());
+            }
+            let state: Vec<Vec<f32>> = cache
+                .state()
+                .into_iter()
+                .map(|s| s.cast(DType::F32).into_data().to_vec::<f32>().unwrap())
+                .collect();
+            (last.unwrap(), state)
+        };
+        let first: Vec<i32> = (0..11).map(|i| (i * 13 + 5) % 90).collect();
+        let second: Vec<i32> = (0..14).map(|i| (i * 7 + 3) % 90).collect();
+        let dirty = |model: &Inkling<Flex>| {
+            let mut c = model.new_cache(32, &FlexDevice);
+            let _ = run(&mut c, &first, true);
+            c
+        };
+        let mut resetting = dirty(&model);
+        let want = run(&mut resetting, &second, true);
+        let mut apart = dirty(&model);
+        let fresh = model.fresh_state(&apart);
+        apart.set_state(fresh);
+        let got = run(&mut apart, &second, false);
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got.0), bits(&want.0), "the logits");
+        for (i, (g, w)) in got.1.iter().zip(&want.1).enumerate() {
+            assert_eq!(bits(g), bits(w), "state {i}");
+        }
+        // Control: the continued chunks over the dirty cache, not started apart, differ.
+        let mut stale = dirty(&model);
+        let control = run(&mut stale, &second, false);
+        assert_ne!(bits(&control.0), bits(&want.0), "the control must differ");
     }
 
     /// The tables in pieces (the lookup a masked select a piece, summed; the head a product a

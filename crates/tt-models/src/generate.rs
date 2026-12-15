@@ -712,6 +712,40 @@ pub trait FixedShapeDecoder<B: Backend> {
         self.chunk(tokens, start, last, len, cache)
     }
 
+    /// Whether a prompt's start is a separate pass ([`Self::fresh_state`]) rather than part of its
+    /// first chunk: a decoder with recurrent state its chunks would otherwise reset at position 0
+    /// in every chunk (a traced chunk cannot tell the first from the rest). A traced generator
+    /// then captures that pass once and runs it before a prompt's first chunk, and its chunks
+    /// are [`Self::chunk_continued_with`], which never reset.
+    fn has_fresh_state(&self) -> bool {
+        false
+    }
+
+    /// The state a prompt starts from ([`Self::has_fresh_state`]), one tensor for each of the
+    /// cache's state tensors, in its order and of its shape and dtype: what a chunk from position
+    /// 0 resets, reset; the rest as the cache holds it.
+    fn fresh_state(&self, cache: &Self::Cache) -> Vec<Tensor<B, 4>> {
+        let _ = cache;
+        unreachable!(
+            "{} starts a prompt in its first chunk",
+            std::any::type_name::<Self>()
+        )
+    }
+
+    /// [`Self::chunk_with`] that continues the cache's state whatever `start` is: after
+    /// [`Self::fresh_state`] at a prompt's start, the same as [`Self::chunk_with`] bit for bit.
+    fn chunk_continued_with(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        start: Tensor<B, 1, Int>,
+        last: Tensor<B, 1, Int>,
+        rows: Option<Tensor<B, 3>>,
+        len: usize,
+        cache: &Self::Cache,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        self.chunk_with(tokens, start, last, rows, len, cache)
+    }
+
     /// [`Self::step`] with the host's row of its token (`[1, 1, width]`).
     fn step_with(
         &self,
@@ -1059,10 +1093,20 @@ pub fn generate_fixed<B: Backend, M: FixedShapeDecoder<B>>(
     let mut history = prompt.to_vec();
     out.step_with(|| {
         let mut logits = None;
+        // As the traced generator starts a prompt ([`TracedGenerator::prefill`]).
+        let chunk_fn = match model.has_fresh_state() {
+            true => {
+                let fresh = model.fresh_state(&cache);
+                cache.set_state(fresh);
+                M::chunk_continued_with
+            }
+            false => M::chunk_with,
+        };
         for chunk in schedule(prompt.len(), &shapes.chunks) {
             let fed = &prompt[chunk.start..chunk.start + chunk.n];
             let rows = host_tensor(model, &prompt[..chunk.start], fed, chunk.c, device);
-            let (l, state) = model.chunk_with(
+            let (l, state) = chunk_fn(
+                model,
                 ids(&padded(prompt, chunk), device),
                 index(chunk.start, device),
                 index(chunk.n - 1, device),
@@ -1099,6 +1143,8 @@ pub(crate) enum Key {
     Step(usize),
     /// A chunk of `c` tokens attending to `len` positions.
     Chunk { c: usize, len: usize },
+    /// A prompt's start ([`FixedShapeDecoder::fresh_state`]), before its first chunk.
+    Fresh,
 }
 
 /// A backend whose steps a [`TracedGenerator`] captures: `TtBackend`, and `burn_tt::Tt` (burn-fusion
@@ -1359,11 +1405,20 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
                     })
                 })?;
             }
+            if model.has_fresh_state() {
+                let _warm = span(Stage::WarmUp);
+                cache.set_state(model.fresh_state(cache));
+            }
             for (c, len) in shapes.chunk_keys() {
                 let _warm = span(Stage::WarmUp);
                 noted(format!("warm-up {:?}", Key::Chunk { c, len }), || {
                     let rows = host_tensor(model, &[], &[0], c, device);
-                    let (l, state) = model.chunk_with(
+                    let chunk = match model.has_fresh_state() {
+                        true => M::chunk_continued_with,
+                        false => M::chunk_with,
+                    };
+                    let (l, state) = chunk(
+                        model,
                         ids(&vec![0; c], device),
                         index(0, device),
                         index(0, device),
@@ -1455,6 +1510,19 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         cache: &M::Cache,
         device: &TtDevice,
     ) -> Result<(), GenerateError> {
+        if model.has_fresh_state() {
+            // The pass reads the cache alone; its one input, the prompt's start (0), names the
+            // device (a trace takes at least one). Its first run, the capture's, starts the next
+            // prompt as `prefill` would.
+            let start = index::<B>(0, device);
+            let sp = input(&start);
+            noted(format!("capture {:?}", Key::Fresh), || {
+                set.capture(Key::Fresh, &[&sp], || {
+                    let state = model.fresh_state(cache);
+                    (Vec::new(), state.into_iter().map(float).collect())
+                })
+            })?;
+        }
         for (c, len) in shapes.chunk_keys() {
             let tokens = ids::<B>(&vec![0; c], device);
             let start = index::<B>(0, device);
@@ -1466,7 +1534,12 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             inputs.extend(rp.as_ref());
             noted(format!("capture {:?}", Key::Chunk { c, len }), || {
                 set.capture(Key::Chunk { c, len }, &inputs, || {
-                    let (y, state) = model.chunk_with(
+                    let chunk = match model.has_fresh_state() {
+                        true => M::chunk_continued_with,
+                        false => M::chunk_with,
+                    };
+                    let (y, state) = chunk(
+                        model,
                         tokens.clone(),
                         start.clone(),
                         last.clone(),
@@ -1547,6 +1620,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
     pub fn prefill(&self, prompt: &[i32]) -> Result<Vec<f32>, GenerateError> {
         check_request(prompt, 1, self.shapes.max_len)?;
         let mut out = None;
+        self.start_prompt()?;
         for chunk in schedule(prompt.len(), &self.shapes.chunks) {
             let trace = self.chunk_trace(chunk);
             out = Some(trace.run_outputs(self.chunk_payloads(prompt, chunk), &[0])?);
@@ -1595,6 +1669,18 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             history.push(token);
         }
         Ok(inputs)
+    }
+
+    /// Start a prompt where the model does so apart from its first chunk
+    /// ([`FixedShapeDecoder::has_fresh_state`]): replay [`Key::Fresh`].
+    fn start_prompt(&self) -> Result<(), GenerateError> {
+        if self.model.has_fresh_state() {
+            self.sets[self.prefill]
+                .get(Key::Fresh)
+                .expect("a model that starts prompts apart has its trace")
+                .run_outputs(vec![InputPayload::Bits(vec![0])], &[])?;
+        }
+        Ok(())
     }
 
     /// The trace of `chunk`'s size attending to the length [`Shapes::chunk_len`] chooses for it.
@@ -1695,6 +1781,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         let chunks = schedule(prompt.len(), &self.shapes.chunks);
         let last = chunks.len() - 1;
         *self.history.lock().unwrap() = prompt.to_vec();
+        self.start_prompt()?;
         for (i, chunk) in chunks.into_iter().enumerate() {
             let trace = self.chunk_trace(chunk);
             let inputs = self.chunk_payloads(prompt, chunk);
