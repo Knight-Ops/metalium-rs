@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: slice 6, narrow weights laid by column on their own channels, kept](#inkling-2-mini-slice-6-narrow-weights-laid-by-column-on-their-own-channels-kept-2026-12-15-cards-0-and-1) | 2026-12-15 | a weight of fewer columns than channels laid by column on a channel a column, its bytes once; the message gates' `z D` 288 read entries an op -> 24: one card -2.09% (55.0 ms), two -1.84% (60.3), prefill +0.23% |
 | [Inkling 2 Mini: slice 5, residency classes near in ops in separate bytes, kept](#inkling-2-mini-slice-5-residency-classes-near-in-ops-in-separate-bytes-kept-2026-12-14-cards-0-and-1) | 2026-12-14 | residency's repair pass after the fit: a class off the bytes of any class within 2 ops of its lifetimes, where the region has room; reuse-held barriers 477 -> 90: one card -2.07% (56.2 ms), two -2.06% (61.5), prefill -0.02%, Qwen3.5-4B decode -0.28% / -0.11% |
 | [Inkling 2 Mini: slice 4, the mixes' scaled short softmax over live rows, kept](#inkling-2-mini-slice-4-the-mixes-scaled-short-softmax-over-live-rows-kept-2026-12-13-cards-0-and-1) | 2026-12-13 | attention residual scores' softmax over one 4-row group's live rows, its scale in L1 and joined by `SCALED_SOFTMAX`: one card -1.32% (57.3 ms), two -1.25% (62.7), prefill -0.12% |
 | [Inkling 2 Mini: slice 2, norm rows moved, not repacked, kept](#inkling-2-mini-slice-2-norm-rows-moved-not-repacked-kept-2026-12-11-cards-0-and-1) | 2026-12-11 | the gates' norm of their input made once a visit; a row of a multi-row result moved as a row with its packed twin, not repacked: one card -0.98% (58.1 ms), two -1.06% (63.5), prefill -0.77% |
@@ -542,6 +543,35 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: slice 6, narrow weights laid by column on their own channels, kept (2026-12-15, cards 0 and 1)
+
+Loop 2's slice 6 (`narrow-columns`, [spec and result](../plans/inkling-codesign-loop/slice-6-narrow-columns.md), row
+N4b of [inkling-codesign-loop.md](../plans/inkling-codesign-loop.md)). A unit pays ~0.33 us a GDDR read entry whatever
+its depth, so a product's read rate is its entry size. The message gates' `z D` (`z = [rms(x); rms(m)] D`, 95 a step
+on two units) read their `D`, `[144, 2]` BFP8 tiles, **one 1,152 B tile an entry, 288 an op**: `Layout::for_weight`
+kept a weight of fewer columns than channels interleaved, since by column on all 8 channels it would hold 4x its
+bytes. Bounds first (`probe/n4b`, never merged; one card): the one-tile long-`K` products free -3.77 ms (-6.69%);
+only their `B` reads free -2.23 ms (-3.97%; two cards -2.09, -3.39%); the mixes' scores alone -1.11 (-1.96%). The
+mechanism as a probe (narrow weights by column on every channel, 4x their bytes): -1.155 ms (-2.06%) one card,
+-1.204 (-1.96%) two, bit for bit. **The slice lays a narrow weight by column on `cols` channels**, a column each,
+`rows` slots on each: its bytes once (`DramAlloc::alloc_narrow`, the start rotating over the channels). The card's
+`GATHER` already addresses a reference's `n <= 8` channels: no firmware or ISA change. Splitting `K` over more units
+would change the bits (the streamed product continues its partial in `Dst`); a deeper read queue is a failed approach.
+
+Performance contract, B A A B on `d3a2cd2` (the A/B knob, deleted at landing `f0f1881`); tokens identical in every
+run (`a9821fbb` one card, `aff9739b` two):
+
+| Configuration | Runs (B / A) | Slice / base | Change |
+|---|---|--:|--:|
+| one card, BFP4 experts, card 0 | `1797293679`, `1797294220` / `1797293852`, `1797294039` | 55.003 / 54.994 against 56.164 / 56.185 ms | **-1.176 ms (-2.09%)** |
+| two cards, BFP8 experts, `tp:0,1` | `1797294554`, `1797295425` / `1797294843`, `1797295134` | 60.250 / 60.406 against 61.484 / 61.433 ms | **-1.130 ms (-1.84%)** |
+| 56-token prefill, one card | `1797296250`, `1797296841` / `1797296452`, `1797296647` | 1,988.6 against 1,983.9 ms | +0.23% |
+
+Profile (`1797293102`): `z D` 24 read entries an op (was 288), its span 19.25 us (was 32.7). The MoE router's
+products did not change (their weight is read by the sum-products path). The prefill's blocks read narrow weights a
+tile at a time from `cols` channels rather than 8: +0.23%, under the 0.5% line. Qwen4's four layers pass
+(`1797297568`); Qwen3.5-4B not run (no longer a priority, 2026-12-15). The full gate set on `f0f1881`: all passed (`perfloop gates full`, 2026-12-15): `step278_inkling` 12/12 (`1797297999`), `silicon_tp_inkling` 2/2 (`1797301638`), `silicon_serve::inkling_serves_on_two_cards` (`1797302762`), `step12_mnist` 8/8 (`1797303867`), Qwen4's four layers (`1797303883`), Burn conformance (no unexpected result).
 
 ## Inkling 2 Mini: slice 5, residency classes near in ops in separate bytes, kept (2026-12-14, cards 0 and 1)
 
