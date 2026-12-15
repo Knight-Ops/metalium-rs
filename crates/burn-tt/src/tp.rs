@@ -4241,6 +4241,7 @@ where
         &mut self,
         buffers: [BufferId; 5],
         items: &[tt_kernels::attention::BlockItem],
+        index: Option<(BufferId, usize)>,
         dims: [usize; 4],
         layout: [usize; 2],
         rows: usize,
@@ -4253,7 +4254,11 @@ where
             for (x, &id) in b.iter_mut().zip(&buffers) {
                 *x = m.id(id)?;
             }
-            bf.attention_partials(s, b, items, dims, layout, rows, scale, fidelity, budget)
+            let ix = match index {
+                Some((id, bound)) => Some((m.id(id)?, bound)),
+                None => None,
+            };
+            bf.attention_partials(s, b, items, ix, dims, layout, rows, scale, fidelity, budget)
         })
     }
     fn copy_blocks(

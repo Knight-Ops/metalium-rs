@@ -351,12 +351,14 @@ pub trait Engine {
         Err(unsupported())
     }
     /// A flash-style attention's block part (`Session::attention_partials`): `[q, k, v, mask, bias]`,
-    /// each key/value head's blocks in `items`, the result's rows laid out by `layout`.
+    /// each key/value head's blocks in `items` (those with a `block` read where `index`, an I32
+    /// buffer, and its bound name), the result's rows laid out by `layout`.
     #[allow(clippy::too_many_arguments)]
     fn attention_partials(
         &mut self,
         _buffers: [BufferId; 5],
         _items: &[tt_kernels::attention::BlockItem],
+        _index: Option<(BufferId, usize)>,
         _dims: [usize; 4],
         _layout: [usize; 2],
         _rows: usize,
@@ -2043,6 +2045,7 @@ impl DramBuffers {
         s: &mut Session<T>,
         [q, k, v, mask, bias]: [BufferId; 5],
         items: &[tt_kernels::attention::BlockItem],
+        index: Option<(BufferId, usize)>,
         dims: [usize; 4],
         layout: [usize; 2],
         rows: usize,
@@ -2055,11 +2058,27 @@ impl DramBuffers {
             self.get(mask)?.clone(),
             self.get(bias)?.clone(),
         );
+        let ix = match index {
+            Some((id, bound)) => Some((self.get(id)?.clone(), bound)),
+            None => None,
+        };
         // BF16 keys and values (a BF16 KV cache) are read as they lie.
         let (tk, tv) = (self.operand(k)?, self.operand(v)?);
         let c = s
             .attention_partials(
-                &tq, &tk, &tv, &tm, &tb, items, dims, layout, rows, scale, fidelity, budget,
+                &tq,
+                &tk,
+                &tv,
+                &tm,
+                &tb,
+                items,
+                ix.as_ref().map(|(t, b)| (t, *b)),
+                dims,
+                layout,
+                rows,
+                scale,
+                fidelity,
+                budget,
             )
             .map_err(TtError::from)?;
         Ok(self.insert(c))
@@ -5054,6 +5073,7 @@ pub(crate) fn attention_partials(
     device: TtDevice,
     buffers: [BufferId; 5],
     items: Vec<tt_kernels::attention::BlockItem>,
+    index: Option<(BufferId, usize)>,
     dims: [usize; 4],
     layout: [usize; 2],
     rows: usize,
@@ -5070,7 +5090,11 @@ pub(crate) fn attention_partials(
             for (x, &id) in b.iter_mut().zip(&buffers) {
                 *x = ids.get(id)?;
             }
-            engine.attention_partials(b, &items, dims, layout, rows, scale)
+            let ix = match index {
+                Some((id, bound)) => Some((ids.get(id)?, bound)),
+                None => None,
+            };
+            engine.attention_partials(b, &items, ix, dims, layout, rows, scale)
         },
     )
 }
@@ -5976,6 +6000,7 @@ where
         &mut self,
         buffers: [BufferId; 5],
         items: &[tt_kernels::attention::BlockItem],
+        index: Option<(BufferId, usize)>,
         dims: [usize; 4],
         layout: [usize; 2],
         rows: usize,
@@ -5986,6 +6011,7 @@ where
             &mut *self.session,
             buffers,
             items,
+            index,
             dims,
             layout,
             rows,

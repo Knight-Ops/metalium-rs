@@ -5,7 +5,7 @@
 //! composition in Burn's ops.
 
 use burn::tensor::backend::Backend;
-use burn::tensor::{Bool, DType, Tensor};
+use burn::tensor::{Bool, DType, Int, Tensor};
 
 /// `softmax([scale q K^T + bias, masked; sink]) V`, the sink's column dropped: `q` `[b, h, t, d]`,
 /// `k`/`v` `[b, kv, l, d]`/`[b, kv, l, dv]` (`h` a multiple of `kv`: query head `i` reads key/value
@@ -134,12 +134,102 @@ pub fn attention_sinks_flash<B: Backend>(
     sink: Tensor<B, 4>,
     scale: f64,
 ) -> Tensor<B, 4> {
+    flash(q, k, v, mask, bias, sink, scale, None)
+}
+
+/// The blocks of a sliding window ([`attention_sinks_window`]): `n` blocks of `block` positions,
+/// the first the one holding position `positions[0] - (window - 1)` (at least 0), moved back so
+/// that all `n` lie in the `bound` blocks; `None` where they would be every block. They hold every
+/// position a query at `positions[0]..positions[0] + t` sees. `[1, n]`, I32, made on the device.
+pub fn window_blocks<B: Backend>(
+    positions: &Tensor<B, 1, Int>,
+    window: usize,
+    l: usize,
+) -> Option<Tensor<B, 2, Int>> {
+    let [t] = positions.dims();
+    let block = flash_block(l);
+    let (n, bound) = ((window - 1 + t).div_ceil(block) + 1, l / block);
+    if n >= bound || n > 32 {
+        return None;
+    }
+    let device = positions.device();
+    let first = positions
+        .clone()
+        .narrow(0, 0, 1)
+        .sub_scalar(window as i64 - 1)
+        .clamp_min(0)
+        .div_scalar(block as i64)
+        .clamp_max((bound - n) as i64);
+    Some((first.expand([n]) + Tensor::<B, 1, Int>::arange(0..n as i64, &device)).reshape([1, n]))
+}
+
+/// A sliding window's blocks and their positions where [`attention_sinks_by_length`] runs
+/// flash-style over `l` keys and the window is fewer blocks than all ([`window_blocks`],
+/// [`block_positions`]); `None` otherwise.
+pub fn flash_window<B: Backend>(
+    positions: &Tensor<B, 1, Int>,
+    window: usize,
+    l: usize,
+) -> Option<(Tensor<B, 2, Int>, Tensor<B, 1, Int>)> {
+    if l <= flash_past() {
+        return None;
+    }
+    let blocks = window_blocks(positions, window, l)?;
+    let keys = block_positions(&blocks, flash_block(l));
+    Some((blocks, keys))
+}
+
+/// [`attention_sinks_flash`] over the blocks `blocks` (from [`window_blocks`]) alone: `k` and `v`
+/// as there (every position, `l` of them), `mask` and `bias` `n block` columns wide, block `j`'s at
+/// `j block` (each its own positions'). Every other block must be masked for every row: it would
+/// add exactly zero, so the result is [`attention_sinks_flash`]'s over all `l`, bit for bit.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_sinks_window<B: Backend>(
+    q: Tensor<B, 4>,
+    k: Tensor<B, 4>,
+    v: Tensor<B, 4>,
+    mask: Tensor<B, 4, Bool>,
+    bias: Tensor<B, 4>,
+    sink: Tensor<B, 4>,
+    scale: f64,
+    blocks: Tensor<B, 2, Int>,
+) -> Tensor<B, 4> {
+    flash(q, k, v, mask, bias, sink, scale, Some(blocks))
+}
+
+/// The positions of `blocks`' blocks of `block`, in order: `[n block]`.
+pub fn block_positions<B: Backend>(blocks: &Tensor<B, 2, Int>, block: usize) -> Tensor<B, 1, Int> {
+    let n = blocks.dims()[1];
+    let device = blocks.device();
+    (blocks
+        .clone()
+        .reshape([n, 1])
+        .mul_scalar(block as i64)
+        .expand([n, block])
+        + Tensor::<B, 1, Int>::arange(0..block as i64, &device)
+            .reshape([1, block])
+            .expand([n, block]))
+    .reshape([n * block])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flash<B: Backend>(
+    q: Tensor<B, 4>,
+    k: Tensor<B, 4>,
+    v: Tensor<B, 4>,
+    mask: Tensor<B, 4, Bool>,
+    bias: Tensor<B, 4>,
+    sink: Tensor<B, 4>,
+    scale: f64,
+    blocks: Option<Tensor<B, 2, Int>>,
+) -> Tensor<B, 4> {
     let [b, h, t, d] = q.dims();
-    let [_, kv, l, _] = k.dims();
+    let [_, kv, lk, _] = k.dims();
     let dv = v.dims()[3];
     let groups = h / kv;
-    let block = flash_block(l);
-    let (nb, bh) = (l / block, b * h);
+    let block = flash_block(lk);
+    let nb = blocks.as_ref().map_or(lk / block, |x| x.dims()[1]);
+    let (l, bh) = (nb * block, b * h);
     // The block part: one op on the card (each key/value head's query rows folded), or composed.
     let folded = burn_tt::attention_partials(
         &q.clone().reshape([b, kv, groups * t, d]),
@@ -147,6 +237,7 @@ pub fn attention_sinks_flash<B: Backend>(
         &v,
         &mask,
         &bias.clone().reshape([b, kv, groups * t, l]),
+        blocks.as_ref(),
         scale,
         block,
         t,
@@ -154,6 +245,14 @@ pub fn attention_sinks_flash<B: Backend>(
     let [o, m, lb] = match folded {
         Some(parts) => parts,
         None => {
+            // The chosen blocks' keys and values, in order.
+            let (k, v) = match &blocks {
+                Some(x) => {
+                    let at = block_positions(x, block);
+                    (k.select(2, at.clone()), v.select(2, at))
+                }
+                None => (k, v),
+            };
             let repeat = |x: Tensor<B, 4>| crate::llama::repeat_kv(x.cast(DType::F32), groups);
             let (k, v) = (repeat(k), repeat(v));
             // The scores masked as they lie, `[b, h, t, l]`, then in blocks: `[b h, nb, t, block]`
@@ -405,5 +504,86 @@ mod tests {
         assert_eq!(flash_block(256), 256);
         assert_eq!(flash_block(64), 64);
         assert_eq!(flash_block(4160), 64);
+    }
+
+    /// A sliding window's attention over its blocks alone ([`attention_sinks_window`]) is the
+    /// attention over every block bit for bit, for windows at the start, the middle and the end of
+    /// the keys and queries one or several; and a window wider than the blocks it reads is not (the
+    /// negative control: a block it left out was not masked).
+    #[test]
+    fn a_window_s_blocks_alone_are_every_block_s_attention_bit_for_bit() {
+        let dev = FlexDevice;
+        let (h, kv, d, l, window) = (4, 2, 32, 1024, 300);
+        let f =
+            |x: Vec<f32>, s: [usize; 4]| Tensor::<Flex, 4>::from_data(TensorData::new(x, s), &dev);
+        let run = |t: usize, p0: usize, seen: usize, seed: u64| {
+            let q = f(values(h * t * d, seed), [1, h, t, d]);
+            let k = f(values(kv * l * d, seed + 1), [1, kv, l, d]);
+            let v = f(values(kv * l * d, seed + 2), [1, kv, l, d]);
+            let bias = f(values(h * t * l, seed + 3), [1, h, t, l]).mul_scalar(4.0);
+            let sink = f(values(h * t, seed + 4), [1, h, t, 1]).mul_scalar(3.0);
+            // Row `r` (position `p0 + r`) sees `p0 + r - (seen - 1) ..= p0 + r`.
+            let mask: Vec<bool> = (0..t)
+                .flat_map(|r| (0..l).map(move |j| j > p0 + r || j + seen <= p0 + r))
+                .collect();
+            let mask =
+                Tensor::<Flex, 4, Bool>::from_data(TensorData::new(mask, [1, 1, t, l]), &dev);
+            let positions = Tensor::<Flex, 1, Int>::arange(p0 as i64..(p0 + t) as i64, &dev);
+            let blocks = window_blocks(&positions, window, l).expect("fewer blocks than all");
+            let at = block_positions(&blocks, flash_block(l));
+            let all = attention_sinks_flash(
+                q.clone(),
+                k.clone(),
+                v.clone(),
+                mask.clone(),
+                bias.clone(),
+                sink.clone(),
+                0.125,
+            );
+            let some = attention_sinks_window(
+                q,
+                k,
+                v,
+                mask.select(3, at.clone()),
+                bias.select(3, at),
+                sink,
+                0.125,
+                blocks,
+            );
+            (all.into_data(), some.into_data())
+        };
+        for (t, p0) in [
+            (1, 0),
+            (1, 299),
+            (1, 300),
+            (1, 700),
+            (1, 1023),
+            (3, 0),
+            (3, 511),
+            (3, 1021),
+        ] {
+            let (all, some) = run(t, p0, window, p0 as u64);
+            assert_eq!(all, some, "{t} rows from {p0}");
+        }
+        // Seeing 900 back from 1,000 (from 101) reads block 0 too; the window's blocks are 1..4.
+        let (all, some) = run(1, 1000, 900, 7);
+        assert_ne!(all, some, "a window wider than its blocks");
+    }
+
+    #[test]
+    fn a_window_s_blocks_are_where_its_positions_are() {
+        let dev = FlexDevice;
+        let at = |p0: i64, t: i64, window, l| {
+            let p = Tensor::<Flex, 1, Int>::arange(p0..p0 + t, &dev);
+            window_blocks(&p, window, l).map(|b| b.into_data().to_vec::<i32>().unwrap())
+        };
+        // 1,024 back, 256-position blocks: five, from the block of `p - 1023`.
+        assert_eq!(at(0, 1, 1024, 4096), Some(vec![0, 1, 2, 3, 4]));
+        assert_eq!(at(1500, 1, 1024, 4096), Some(vec![1, 2, 3, 4, 5]));
+        assert_eq!(at(4095, 1, 1024, 4096), Some(vec![11, 12, 13, 14, 15]));
+        // A chunk of 32 from 2,000: `977..2032`, blocks 3..8.
+        assert_eq!(at(2000, 32, 1024, 4096), Some(vec![3, 4, 5, 6, 7, 8]));
+        // Every block: no window.
+        assert_eq!(at(0, 1, 1024, 1024), None);
     }
 }

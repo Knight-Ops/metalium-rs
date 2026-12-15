@@ -5329,8 +5329,11 @@ pub fn attention_sinks_folded<B: burn_backend::Backend>(
 /// folded), `k`/`v` `[b, kv, l, d]`/`[b, kv, l, dv]` (F32, or BF16 read as they lie), `mask`
 /// `[1, 1, 1, l]` (one row for every row), `[1, 1, t, l]` (each head's row `r` its row `r`, a
 /// chunk's causal ends) or `[1, 1, m, l]` (every folded row its own, the same for every key/value
-/// head), `bias` `[b, kv, m, l]`, blocks of `lb` keys. The result `[o_b, m_b, l_b]`, each
-/// `[b kv groups, l / lb, t, _]`. `None` on another backend or with attention as one op turned off:
+/// head), `bias` `[b, kv, m, l]`, blocks of `lb` keys. With `blocks` (`[1, nb]`, I32), the blocks
+/// the card chooses: block `j` is `k`'s and `v`'s block `blocks[j]` (`0..l / lb`), and `mask` and
+/// `bias` are `nb lb` columns wide, block `j`'s at `j lb` (a sliding layer's window). The result
+/// `[o_b, m_b, l_b]`, each `[b kv groups, nb, t, _]` (`nb = l / lb` without `blocks`). `None` on
+/// another backend or with attention as one op turned off:
 /// the caller composes. In `Tt`'s fusion stream one custom op, its composition where the card's op
 /// does not take the layouts it finds.
 #[allow(clippy::too_many_arguments)]
@@ -5340,11 +5343,12 @@ pub fn attention_partials<B: burn_backend::Backend>(
     v: &burn_tensor::Tensor<B, 4>,
     mask: &burn_tensor::Tensor<B, 4, burn_tensor::Bool>,
     bias: &burn_tensor::Tensor<B, 4>,
+    blocks: Option<&burn_tensor::Tensor<B, 2, burn_tensor::Int>>,
     scale: f64,
     lb: usize,
     t: usize,
 ) -> Option<[burn_tensor::Tensor<B, 4>; 3]> {
-    use burn_tensor::{Bool, Tensor, TensorPrimitive};
+    use burn_tensor::{Bool, Int, Tensor, TensorPrimitive};
     use std::any::{Any, TypeId};
     fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
         (Box::new(x) as Box<dyn Any>)
@@ -5360,7 +5364,11 @@ pub fn attention_partials<B: burn_backend::Backend>(
     if t == 0 || m % t != 0 || lb == 0 || l % lb != 0 {
         return None;
     }
-    let shapes = |cols: usize| burn_backend::Shape::new([b * kv * (m / t), l / lb, t, cols]);
+    let nb = blocks.map_or(l / lb, |x| x.dims()[1]);
+    if blocks.is_some_and(|x| x.dims()[0] != 1 || nb == 0 || nb > 32) {
+        return None;
+    }
+    let shapes = |cols: usize| burn_backend::Shape::new([b * kv * (m / t), nb, t, cols]);
     #[cfg(feature = "fusion")]
     if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
         let f = |x: &Tensor<B, 4>| -> Option<burn_fusion::FusionTensor<crate::fusion::TtFusionRuntime>> {
@@ -5372,16 +5380,28 @@ pub fn attention_partials<B: burn_backend::Backend>(
         };
         let (fq, fk, fv, fb) = (f(q)?, f(k)?, f(v)?, f(bias)?);
         let fm: Tensor<crate::Tt, 4, Bool> = cast(mask.clone())?;
+        let mut inputs = vec![fq, fk, fv, fm.into_primitive(), fb];
+        if let Some(x) = blocks {
+            let x: Tensor<crate::Tt, 2, Int> = cast(x.clone())?;
+            inputs.push(x.into_primitive());
+        }
+        let indexed = blocks.is_some();
         let outs = crate::fusion::custom::register(
             "burn-tt:attention_partials",
-            vec![fq, fk, fv, fm.into_primitive(), fb],
+            inputs,
             &[
                 (shapes(dv), DType::F32),
                 (shapes(1), DType::F32),
                 (shapes(1), DType::F32),
             ],
             std::sync::Arc::new(move |desc, h| {
-                let ([q, k, v, mask, bias], outs) = desc.as_fixed::<5, 3>();
+                let (ins, outs) = (&desc.inputs, &desc.outputs);
+                let [q, k, v, mask, bias] = [&ins[0], &ins[1], &ins[2], &ins[3], &ins[4]];
+                let ix = indexed.then(|| {
+                    Tensor::<crate::TtBackend, 2, Int>::from_primitive(
+                        h.get_int_tensor::<crate::TtBackend>(&ins[5]),
+                    )
+                });
                 type T4 = Tensor<crate::TtBackend, 4>;
                 let mut g = |x| {
                     T4::from_primitive(TensorPrimitive::Float(
@@ -5392,9 +5412,10 @@ pub fn attention_partials<B: burn_backend::Backend>(
                 let mask = Tensor::<crate::TtBackend, 4, Bool>::from_primitive(
                     h.get_bool_tensor::<crate::TtBackend>(mask),
                 );
-                let ys = attention_partials(&q, &k, &v, &mask, &bias, scale, lb, t).unwrap_or_else(
-                    || attention_partials_folded(q, k, v, mask, bias, scale, lb, t),
-                );
+                let ys = attention_partials(&q, &k, &v, &mask, &bias, ix.as_ref(), scale, lb, t)
+                    .unwrap_or_else(|| {
+                        attention_partials_folded(q, k, v, mask, bias, ix, scale, lb, t)
+                    });
                 for (y, out) in ys.into_iter().zip(outs) {
                     let TensorPrimitive::Float(y) = y.into_primitive() else {
                         unreachable!("a float partial")
@@ -5422,12 +5443,25 @@ pub fn attention_partials<B: burn_backend::Backend>(
     };
     let (tq, tk, tv, tb) = (f(q)?, f(k)?, f(v)?, f(bias)?);
     let tm: Tensor<crate::TtBackend, 4, Bool> = cast(mask.clone())?;
+    let ti = match blocks {
+        Some(x) => Some(cast::<_, Tensor<crate::TtBackend, 2, Int>>(x.clone())?.into_primitive()),
+        None => None,
+    };
     if !crate::server::supports_dram(tq.device) {
         return None;
     }
     let _op = crate::report::enter("attention/partials", true);
-    let ys =
-        module::attention_partials_rows(&tq, &tk, &tv, &tm.into_primitive(), &tb, scale, lb, t)?;
+    let ys = module::attention_partials_rows(
+        &tq,
+        &tk,
+        &tv,
+        &tm.into_primitive(),
+        &tb,
+        ti.as_ref(),
+        scale,
+        lb,
+        t,
+    )?;
     crate::report::made(true);
     let [o, mm, ll] = ys.map(|y| {
         cast::<_, Tensor<B, 4>>(Tensor::<crate::TtBackend, 4>::from_primitive(
@@ -5440,7 +5474,8 @@ pub fn attention_partials<B: burn_backend::Backend>(
 /// [`attention_partials`]' composition over its folded rows, the block part of
 /// `tt_models::attention_sinks::attention_sinks_flash` row for row: each row's scores over each
 /// block, its maximum clamped below at `-f32::MAX`, `exp(s - m_b)`, their sum and their product
-/// with the block's values (the keys and values widened to F32).
+/// with the block's values (the keys and values widened to F32). With `blocks`, the keys and
+/// values are first those blocks' rows, in order.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_partials_folded<B: burn_backend::Backend>(
     q: burn_tensor::Tensor<B, 4>,
@@ -5448,10 +5483,24 @@ pub fn attention_partials_folded<B: burn_backend::Backend>(
     v: burn_tensor::Tensor<B, 4>,
     mask: burn_tensor::Tensor<B, 4, burn_tensor::Bool>,
     bias: burn_tensor::Tensor<B, 4>,
+    blocks: Option<burn_tensor::Tensor<B, 2, burn_tensor::Int>>,
     scale: f64,
     lb: usize,
     t: usize,
 ) -> [burn_tensor::Tensor<B, 4>; 3] {
+    let (k, v) = match blocks {
+        Some(ix) => {
+            let nb = ix.dims()[1];
+            let device = ix.device();
+            let at = ix.reshape([nb, 1]).mul_scalar(lb as i64).expand([nb, lb])
+                + burn_tensor::Tensor::<B, 1, burn_tensor::Int>::arange(0..lb as i64, &device)
+                    .reshape([1, lb])
+                    .expand([nb, lb]);
+            let at = at.reshape([nb * lb]);
+            (k.select(2, at.clone()), v.select(2, at))
+        }
+        None => (k, v),
+    };
     let [b, kv, m, _] = q.dims();
     let [l, dv] = [k.dims()[2], v.dims()[3]];
     let (nb, n, groups) = (l / lb, b * kv, m / t);
@@ -6250,6 +6299,7 @@ pub mod module {
         value: &TtTensor,
         mask: &TtTensor,
         bias: &TtTensor,
+        blocks: Option<&TtTensor>,
         scale: f64,
         lb: usize,
         t: usize,
@@ -6276,10 +6326,23 @@ pub mod module {
             value.shape().to_vec(),
         );
         let [b, kv, m, d] = [qs[0], qs[1], qs[2], qs[3]];
-        let (l, dv) = (ks[2], vs[3]);
+        let (lk, dv) = (ks[2], vs[3]);
+        if lb == 0 || lk % lb != 0 {
+            return None;
+        }
+        // The blocks read: every one of the keys', or those `blocks` names (`l` the columns of the
+        // mask and bias, `nb lb`).
+        let nb = match blocks {
+            Some(x) if x.shape().to_vec() == [1, x.shape().to_vec()[1]] && x.device == device => {
+                x.shape().to_vec()[1]
+            }
+            Some(_) => return None,
+            None => lk / lb,
+        };
+        let l = nb * lb;
         let ms = mask.shape().to_vec();
         if ks[..2] != [b, kv]
-            || vs[..3] != [b, kv, l]
+            || vs[..3] != [b, kv, lk]
             || ks[3] != d
             || ms[..2] != [1, 1]
             || ms[3] != l
@@ -6287,15 +6350,14 @@ pub mod module {
             || bias.shape().to_vec() != [b, kv, m, l]
             || t == 0
             || m % t != 0
-            || lb == 0
-            || l % lb != 0
+            || nb > 32
         {
             return None;
         }
         // A chunk's rows (`t` whole tile rows a head) a tile row a job, read and written whole;
         // else a key/value head's rows a job where they fit one list, or each query head's `t`.
-        let row_mask = ms[2] > 1;
         let tiled = t % 32 == 0;
+        let row_mask = tt_kernels::attention::partials_row_mask(ms[2], tiled);
         let softmax = Softmax::BiasPartials { row_mask, tiled };
         let per_job = if tiled {
             fits_with([32, d, lb, dv], 0, kv_elem, softmax).then_some(32)?
@@ -6304,8 +6366,15 @@ pub mod module {
                 .into_iter()
                 .find(|&r| fits_with([r, d, lb, dv], 0, kv_elem, softmax))?
         };
-        let (groups, nb) = (m / t, l / lb);
+        let groups = m / t;
         let rows = b * kv * m;
+        let index = match blocks.map(plain_dram) {
+            Some(x) if !x.transposed && [x.buffer.rows, x.buffer.cols] == [1, nb] => {
+                Some((x.buffer.id, lk / lb))
+            }
+            Some(_) => return None,
+            None => None,
+        };
         let (dq, db, dm) = (plain_dram(query), plain_dram(bias), plain_dram(mask));
         let words = |x: &crate::tensor::DramRef, r: usize, c: usize| {
             x.buffer.storage == crate::storage::StorageFormat::F32
@@ -6336,10 +6405,13 @@ pub mod module {
         for (i, (bk, bv)) in key_blocks.iter().zip(&value_blocks).enumerate() {
             for &(g, r0) in &starts {
                 for blk in 0..nb {
+                    // Chosen by the card, block `blk` is the index's register `blk`, read from the
+                    // head's block 0.
+                    let fixed = if index.is_some() { 0 } else { blk * lb };
                     items.push(BlockItem {
                         q: [i * m + g * t + r0, 0],
-                        k: [bk.at[0] + blk * lb, bk.at[1]],
-                        v: [bv.at[0] + blk * lb, bv.at[1]],
+                        k: [bk.at[0] + fixed, bk.at[1]],
+                        v: [bv.at[0] + fixed, bv.at[1]],
                         c0: blk * lb,
                         o: ((i * groups + g) * nb + blk) * t + r0,
                         // One mask row; a head's `t` (a chunk's causal rows); or every row's own.
@@ -6348,6 +6420,7 @@ pub mod module {
                             x if x == m && m > t => g * t + r0,
                             _ => r0,
                         },
+                        block: index.is_some().then_some(blk as u32),
                     });
                 }
             }
@@ -6357,6 +6430,7 @@ pub mod module {
             device,
             [dq.buffer.id, kb, vb, dm.buffer.id, db.buffer.id],
             items,
+            index,
             [per_job, d, lb, dv],
             [t, nb * t],
             out_rows,

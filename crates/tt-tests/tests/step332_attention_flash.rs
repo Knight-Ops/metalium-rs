@@ -16,6 +16,11 @@
 //!
 //! **The op is the one that ran:** the report charges `attention/partials` with it on, nothing off.
 //!
+//! **Blocks the card chooses** (a sliding layer's window, item 3): with an index, each job reads its
+//! keys and values at the block its register names (`tt_isa::dm::record::GATHER_INDEXED`, the keys
+//! transposed by the unpacker), bit for bit the composition over those blocks' rows; another index
+//! gives other bits (the index is read on the card, not ignored).
+//!
 //! **Negative control:** today's attention (one softmax over every key) gives other bits: equal bits
 //! above say the blocks' partials and combine ran, not merely an attention.
 
@@ -290,7 +295,7 @@ fn every_row_its_own_mask_is_the_composition_bit_for_bit() {
             let scale = (dim as f64).powf(-0.5);
             let bits3 = |x: [Tensor<TtBackend, 4>; 3]| x.map(bits);
             let call = || {
-                burn_tt::attention_partials(&q, &k, &v, &mask, &bias, scale, 256, t)
+                burn_tt::attention_partials(&q, &k, &v, &mask, &bias, None, scale, 256, t)
                     .expect("the op takes the shapes")
             };
             let _ = bits3(call());
@@ -303,6 +308,7 @@ fn every_row_its_own_mask_is_the_composition_bit_for_bit() {
                 v.clone(),
                 mask.clone(),
                 bias.clone(),
+                None,
                 scale,
                 256,
                 t,
@@ -316,6 +322,85 @@ fn every_row_its_own_mask_is_the_composition_bit_for_bit() {
                     );
                 }
             }
+        }
+    });
+}
+
+/// Blocks the card chooses (`[1, n]` I32, out of order on purpose): the op's partials are its
+/// composition's over those blocks' rows (`burn_tt::attention_partials_folded`) bit for bit, decode
+/// rows and a chunk's tile rows, F32 keys; another index, other bits.
+#[test]
+fn blocks_the_card_chooses_are_the_composition_bit_for_bit() {
+    with_device(config(), |d| {
+        for (heads, kv, dim, t) in [(6, 2, 128, 1), (4, 2, 64, 32)] {
+            let (len, lb) = (1024, 256);
+            let groups = heads / kv;
+            let m = groups * t;
+            let seed = 120 + t as u64;
+            let pick = [3i32, 1, 2];
+            let w = pick.len() * lb;
+            let q = resident(&d, [1, kv, m, dim], values(seed, kv * m * dim, false));
+            let k = resident(
+                &d,
+                [1, kv, len, dim],
+                values(seed + 1, kv * len * dim, false),
+            );
+            let v = resident(
+                &d,
+                [1, kv, len, dim],
+                values(seed + 2, kv * len * dim, true),
+            );
+            let bias = resident(&d, [1, kv, m, w], values(seed + 3, kv * m * w, true));
+            let mrows = if t == 1 { 1 } else { t };
+            let masked: Vec<bool> = (0..mrows * w)
+                .map(|i| (i % w) % 7 == 3 || (i % w) + (i / w) * 5 >= w - 40)
+                .collect();
+            let mask = Tensor::<TtBackend, 4, Bool>::from_data(
+                TensorData::new(masked, [1, 1, mrows, w]),
+                &d,
+            );
+            let index = |p: &[i32]| {
+                Tensor::<TtBackend, 2, burn::tensor::Int>::from_data(
+                    TensorData::new(p.to_vec(), [1, p.len()]),
+                    &d,
+                )
+            };
+            let scale = (dim as f64).powf(-0.5);
+            let bits3 = |x: [Tensor<TtBackend, 4>; 3]| x.map(bits);
+            let call = |p: &[i32]| {
+                let ix = index(p);
+                burn_tt::attention_partials(&q, &k, &v, &mask, &bias, Some(&ix), scale, lb, t)
+                    .expect("the op takes the shapes")
+            };
+            let _ = bits3(call(&pick));
+            let (fused, report) = burn_tt::with_report(|| call(&pick));
+            assert_native_model(&report);
+            assert!(report.op("attention/partials").is_some_and(|s| s.jobs > 0));
+            let composed = bits3(burn_tt::attention_partials_folded(
+                q.clone(),
+                k.clone(),
+                v.clone(),
+                mask.clone(),
+                bias.clone(),
+                Some(index(&pick)),
+                scale,
+                lb,
+                t,
+            ));
+            let fused = bits3(fused);
+            for (name, (a, b)) in ["o", "m", "l"].iter().zip(fused.iter().zip(&composed)) {
+                if let Some(i) = a.iter().zip(b).position(|(x, y)| x != y) {
+                    panic!(
+                        "{heads} heads, t {t}: {name} element {i}: {:#010x} against {:#010x}",
+                        a[i], b[i]
+                    );
+                }
+            }
+            let other = bits3(call(&[3, 0, 2]));
+            assert_ne!(
+                other[0], fused[0],
+                "{heads} heads, t {t}: the index was not read"
+            );
         }
     });
 }

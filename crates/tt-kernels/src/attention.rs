@@ -1320,7 +1320,11 @@ pub fn attention_rows_into(
 /// (row `r` at `q + [r, 0]`); `k` and `v`, the first of its block's keys and values; `c0`, the
 /// block's first column in the bias and the mask; `o`, where its row `r` goes in the result,
 /// `o + (r / t) stride + r % t` for the [`attention_partials`] call's `[t, stride]`; `row`, its
-/// first row's mask row (row `r`'s is `(row + r) % mask rows`; with one mask row, zero).
+/// first row's mask row (row `r`'s is `(row + r) % mask rows`; with one mask row, zero); `block`,
+/// with the call's `index`, the register (`0..32`) of the index tensor's row 0 naming the block of
+/// `lb` positions the card reads (`record::GATHER_INDEXED`): `k` and `v` are then the head's block
+/// 0 (its keys' and values' first row and column; the index's `bound` blocks from there lie in
+/// them), and the bias and mask columns from `c0` the block's (the model's window coordinates).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BlockItem {
     pub q: [usize; 2],
@@ -1329,11 +1333,70 @@ pub struct BlockItem {
     pub c0: usize,
     pub o: usize,
     pub row: usize,
+    pub block: Option<u32>,
 }
 
 /// The columns of an [`attention_partials`] result past `dv`: the block's maximum `m` at column
 /// `dv`, its sum `l` at `dv + 32` (each the first column of its own tile).
 pub const PARTIALS_EXTRA: usize = 64;
+
+/// Whether a partials job reads each row its own mask row (`Broadcast::None` in its programs): a
+/// mask of more than one row, and in a job of face rows a mask of one too (each row reading row
+/// 0), so that a decode step's jobs and a chunk's run the same programs (one cache's worth for
+/// both: Inkling's chunk capture beside its step traces filled a unit's program cache with two
+/// sets, run `1797364311`). A tile row's job broadcasts a one-row mask.
+pub fn partials_row_mask(mask_rows: usize, tiled: bool) -> bool {
+    mask_rows > 1 || !tiled
+}
+
+/// The rows a partials job's programs compute for its `m`: the matmul's live rows (8, 16 or 32),
+/// so jobs of any `m` in one class share programs ([`partials_row_mask`]). Each row's arithmetic is
+/// its own; rows past `m` are computed on what their slots hold and never written.
+fn partials_rows(m: usize) -> usize {
+    match LiveRows::for_rows(m) {
+        LiveRows::Eight => 8,
+        LiveRows::Sixteen => 16,
+        _ => 32,
+    }
+}
+
+/// The bound of a call's index (blocks), 0 without one.
+fn bound_of(index: Option<(&DramTensor, usize)>) -> usize {
+    index.map_or(0, |(_, bound)| bound)
+}
+
+/// `t`'s reference from `at` (whole tiles; `extent` inside it), its tile row taken into the
+/// channels and bases so that `first` is the column's alone (`< ct`): tile `(i, j)` of the block is
+/// where it is in `t`. A record that moves its `B` by whole blocks ([`record::GATHER_INDEXED`]'s
+/// rows) checks `first` against one block; a head's block 0 is then its start, wherever the head
+/// lies. Interleaved tensors only (tile `x` on channel `x % n` at slot `x / n`).
+fn rebased_ref(
+    t: &DramTensor,
+    at: [usize; 2],
+    extent: [usize; 2],
+    what: &str,
+) -> Result<record::TensorRef> {
+    let x = block_ref(t, at, extent, what)?;
+    if x.col_tiles != 0 {
+        return Err(shape_error(format!("{what}: laid by column")));
+    }
+    let n = x.n as u32;
+    let ct = x.ct;
+    let row_start = x.first - x.first % ct.max(1);
+    let slot = match x.slot {
+        0 => tt_isa::dm::TILE_SLOT as u32,
+        s => s,
+    };
+    let mut y = x;
+    for c in 0..n {
+        let y_c = row_start % n + c;
+        let from = (y_c % n) as usize;
+        y.channels[c as usize] = x.channels[from];
+        y.base[c as usize] = x.base[from] + (row_start / n + y_c / n) * slot;
+    }
+    y.first = x.first - row_start;
+    Ok(y)
+}
 
 /// A flash-style attention's block part, as one op: for each item, a key/value head's `m` query
 /// rows against one block of `lb` keys (`Softmax::BiasPartials`): `s = q K_b^T * scale + bias_b`,
@@ -1355,6 +1418,7 @@ pub fn attention_partials(
     mask: &DramTensor,
     bias: &DramTensor,
     items: &[BlockItem],
+    index: Option<(&DramTensor, usize)>,
     [m, d, lb, dv]: [usize; 4],
     [t, stride]: [usize; 2],
     rows: usize,
@@ -1362,13 +1426,13 @@ pub fn attention_partials(
     fidelity: Fidelity,
     units: usize,
 ) -> Result<Work> {
-    let row_mask = mask.rows > 1;
     // A job a whole tile row: its rows on a tile in the queries, the bias, the mask and the result.
     let tiled = m == 32
         && t % 32 == 0
         && items
             .iter()
-            .all(|i| i.q[0] % 32 == 0 && i.o % 32 == 0 && (!row_mask || i.row % 32 == 0));
+            .all(|i| i.q[0] % 32 == 0 && i.o % 32 == 0 && (mask.rows == 1 || i.row % 32 == 0));
+    let row_mask = partials_row_mask(mask.rows, tiled);
     let softmax = Softmax::BiasPartials { row_mask, tiled };
     q.expect("attention partials' queries", Elem::F32)?;
     bias.expect("attention partials' bias", Elem::F32)?;
@@ -1398,13 +1462,31 @@ pub fn attention_partials(
     }
     let [kt, nt, dvt] = [d / 32, lb / 32, dv / 32];
     let out_row = |item: &BlockItem, r: usize| item.o + (r / t) * stride + r % t;
+    if let Some((ix, _)) = index {
+        ix.expect("an attention's block index", Elem::I32)?;
+    }
     for item in items {
         let bad_q = item.q[1] != 0 || item.q[0] + m > q.rows;
         let bad_c = item.c0 % 32 != 0 || item.c0 + lb > l;
         let bad_o = (0..m).any(|r| out_row(item, r) >= rows);
         // A job of fewer rows than a head's lies inside one head (its result rows one run).
         let bad_r = (m < t && item.o % t + m > t) || item.row >= mask.rows;
-        if bad_q || bad_c || bad_o || bad_r {
+        // A block the card chooses: register `0..32` of an I32 index, from row 0 of a position-major
+        // cache whose `bound` blocks all lie in its tensors.
+        let bad_i = item.block.is_some_and(|r| match index {
+            Some((ix, bound)) => {
+                r >= 32
+                    || r as usize >= ix.cols
+                    || bound == 0
+                    || lb % 32 != 0
+                    || item.k[0] % 32 != 0
+                    || item.v[0] % 32 != 0
+                    || item.k[0] + bound * lb > k.rows
+                    || item.v[0] + bound * lb > v.rows
+            }
+            None => true,
+        });
+        if bad_q || bad_c || bad_o || bad_r || bad_i {
             return Err(shape_error(format!("block {item:?}")));
         }
     }
@@ -1419,7 +1501,16 @@ pub fn attention_partials(
     let out = DramTensor::alloc(alloc, rows, dv + PARTIALS_EXTRA)?;
     let result = (|| {
         let rq = q.tensor_ref().encode();
-        let steps = kernels([kt, nt, dvt], 1, m, scale, route, fidelity, true, softmax)?;
+        let steps = kernels(
+            [kt, nt, dvt],
+            1,
+            partials_rows(m),
+            scale,
+            route,
+            fidelity,
+            true,
+            softmax,
+        )?;
         let at = plan_slots([kt, nt, dvt], 1, route.b_slot(), softmax)
             .ok_or_else(|| shape_error("the job does not fit L1"))?;
         let face_row = |r: u64, half: u64| TILE_DATA + (2 * (r / 16) + half) * 1024 + (r % 16) * 64;
@@ -1523,8 +1614,19 @@ pub fn attention_partials(
                     rmask.encode()[1],
                 ]);
             }
-            let rk = block_ref(k, item.k, [lb, d], "a block's keys")?;
-            let rv = block_ref(v, item.v, [lb, dv], "a block's values")?;
+            // Chosen by the card, the references start at the head's block 0 (its tile row taken
+            // into the bases): the record moves them down by whole blocks from there.
+            let (rk, rv) = match item.block {
+                Some(_) => (
+                    rebased_ref(k, item.k, [bound_of(index) * lb, d], "a head's keys")?,
+                    rebased_ref(v, item.v, [bound_of(index) * lb, dv], "a head's values")?,
+                ),
+                None => (
+                    block_ref(k, item.k, [lb, d], "a block's keys")?,
+                    block_ref(v, item.v, [lb, dv], "a block's values")?,
+                ),
+            };
+            let first_kv = gather.len();
             gather.extend([
                 [
                     record::GATHER,
@@ -1559,6 +1661,43 @@ pub fn attention_partials(
                 rv.encode()[0],
                 rv.encode()[1],
             ]);
+            // The block the card chooses: the index tile read into the sink's slot (unused by the
+            // partials) before the two gathers, each then a `GATHER_INDEXED` moving its `B` down
+            // `v` blocks of `lb / 32` tile rows (the keys transposed by the unpacker).
+            if let (Some(r), Some((ix, bound))) = (item.block, index) {
+                let refs = ix.tensor_ref().encode();
+                let read = [
+                    [
+                        record::READ_RUN,
+                        0,
+                        1,
+                        at.sink as u32,
+                        0,
+                        ix.grid()[1] as u32,
+                        0,
+                        0,
+                    ],
+                    refs[0],
+                    refs[1],
+                ];
+                let tail = gather.split_off(first_kv);
+                gather.extend(read);
+                for rec in tail.chunks(5) {
+                    let mut rec = rec.to_vec();
+                    rec[0][0] = record::GATHER_INDEXED;
+                    rec.push([
+                        at.sink as u32,
+                        r,
+                        (lb / 32) as u32,
+                        bound as u32,
+                        record::GATHER_INDEXED_ROWS,
+                        0,
+                        0,
+                        0,
+                    ]);
+                    gather.extend(rec);
+                }
+            }
             // Each row's `o_b` (`dvt` tiles), then `m_b` and `l_b` (the left face row of their
             // tiles: column 0 is the value, every column of the row holds it).
             let mut writes = Vec::with_capacity(if tiled { 9 } else { 2 * m * (dvt + 2) });
@@ -1623,7 +1762,13 @@ pub fn attention_partials(
     })();
     match result {
         Ok(jobs) => Ok(Work {
-            desc: crate::graph::OpDesc::new("attention_partials", [q, k, v, mask, bias], [&out]),
+            desc: crate::graph::OpDesc::new(
+                "attention_partials",
+                [q, k, v, mask, bias]
+                    .into_iter()
+                    .chain(index.map(|(ix, _)| ix)),
+                [&out],
+            ),
             out,
             jobs,
         }),
