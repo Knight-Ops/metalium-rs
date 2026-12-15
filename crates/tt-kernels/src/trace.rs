@@ -384,6 +384,9 @@ impl UnitCapture {
 pub(crate) struct Capture {
     /// The session's epoch ([`TraceError::Stale`]) when it began.
     pub(crate) epoch: u64,
+    /// Which of the session's captures it is (each begun one a new number): what its own
+    /// constants are kept under (`Session::zero_row`).
+    pub(crate) serial: u64,
     /// The session's barrier count when it began.
     pub(crate) barriers_base: u32,
     /// Arrivals at the barriers captured: each barrier's units, the ones its op ran on.
@@ -798,6 +801,7 @@ mod tests {
         };
         Capture {
             epoch: 0,
+            serial: 0,
             barriers_base: 0,
             barriers: 0,
             barrier_ops: 0,
