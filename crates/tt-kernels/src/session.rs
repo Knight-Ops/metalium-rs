@@ -1735,6 +1735,53 @@ fn fused_form(code: &crate::code::Code) -> Option<Vec<u32>> {
     (pushed >= FUSE_MIN_WORDS as u64).then_some(fused)
 }
 
+/// The program meter: a capture's program bytes on each unit, by the op that first placed or met
+/// each program there in the capture (`Session::op_label`), each program counted once a unit.
+/// Reset when a capture begins; a refusal for room names the unit's largest ([`program_meter`]).
+/// What fills a unit's cache in one trace: the first unit runs a part of every op, so it holds
+/// every distinct program the trace has (`docs/plans/qwen4-loop.md` 6.9).
+#[derive(Default)]
+struct ProgramMeter {
+    seen: std::collections::HashSet<(u8, u8, u64)>,
+    bytes: std::collections::HashMap<(u8, u8, &'static str), u64>,
+}
+
+static PROGRAM_METER: std::sync::Mutex<Option<ProgramMeter>> = std::sync::Mutex::new(None);
+
+/// Start the program meter afresh (a capture begins).
+fn program_meter_reset() {
+    *PROGRAM_METER.lock().unwrap() = Some(ProgramMeter::default());
+}
+
+/// Charge `bytes` of the program `h` on `tile` to `label`, the first time the capture meets it there.
+fn program_meter_charge(tile: NocCoord<Noc0>, h: u64, bytes: u64, label: &'static str) {
+    if let Some(m) = PROGRAM_METER.lock().unwrap().as_mut() {
+        if m.seen.insert((tile.x(), tile.y(), h)) {
+            *m.bytes.entry((tile.x(), tile.y(), label)).or_default() += bytes;
+        }
+    }
+}
+
+/// The program meter's ten largest ops on `tile`, bytes and op, largest first, and the unit's
+/// total: what the capture's programs there are.
+pub fn program_meter(tile: NocCoord<Noc0>) -> (Vec<(u64, &'static str)>, u64) {
+    let guard = PROGRAM_METER.lock().unwrap();
+    let Some(m) = guard.as_ref() else {
+        return (Vec::new(), 0);
+    };
+    let mut ops: Vec<(u64, &'static str)> = m
+        .bytes
+        .iter()
+        .filter(|((x, y, _), _)| (*x, *y) == (tile.x(), tile.y()))
+        .map(|((_, _, label), &b)| (b, *label))
+        .collect();
+    ops.sort_unstable_by(|a, b| b.cmp(a));
+    let total = ops.iter().map(|(b, _)| b).sum();
+    ops.truncate(10);
+    (ops, total)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn place_programs<T: Transport>(
     dev: &mut Device<T>,
     window: &tt_device::Window,
@@ -1743,6 +1790,7 @@ fn place_programs<T: Transport>(
     seg: &Segment,
     in_flight: bool,
     fuse: bool,
+    label: &'static str,
 ) -> Result<Vec<[(u32, u32); 3]>, PlaceError> {
     use crate::program_cache::{CacheError, Placed};
     for attempt in 0..2 {
@@ -1770,7 +1818,16 @@ fn place_programs<T: Transport>(
                     .map_err(PlaceError::Failed)?;
                 // A trace's programs may make room only once nothing queued can run them: a
                 // replay restores them (`Session::replay`).
-                let at = match cache.place_hashed_evicting(&words, h, !in_flight) {
+                let placed_here = cache.place_hashed_evicting(&words, h, !in_flight);
+                if matches!(placed_here, Ok(Placed::Hit(_) | Placed::Upload(_))) {
+                    program_meter_charge(
+                        tile,
+                        h,
+                        (words.len() as u64 * 4).next_multiple_of(16),
+                        label,
+                    );
+                }
+                let at = match placed_here {
                     Ok(Placed::Hit(at)) => at,
                     Ok(Placed::Upload(at)) => {
                         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -1872,15 +1929,19 @@ fn place_programs<T: Transport>(
         }
     }
     let room = cache.room();
+    let (largest, metered) = program_meter(tile);
+    let largest: Vec<String> = largest.iter().map(|(b, op)| format!("{op} {b}")).collect();
     let why = format!(
         "a list's programs do not fit the program cache of the unit at {tile:?}: the list needs \
          {needed} bytes in {} programs; the capture in progress holds {} of its {} bytes, and \
-         the largest run it leaves is {} bytes (traces hold {})",
+         the largest run it leaves is {} bytes (traces hold {}); the capture's programs there, \
+         {metered} bytes, by op (`{label}` refused): {}",
         seen.len(),
         room.protected,
         room.region,
         room.largest,
-        room.held
+        room.held,
+        largest.join(", ")
     );
     // The bytes fit, but not in one run: the capture's own programs went in between programs
     // other traces held, evicted since. Taken again in a cache cleared of those, they pack.
@@ -6557,7 +6618,11 @@ impl<T: Transport> Session<T> {
     ) -> Result<Vec<[(u32, u32); 3]>, TensorError> {
         let placed = {
             let Session {
-                dev, units, ttinsn, ..
+                dev,
+                units,
+                ttinsn,
+                op_label,
+                ..
             } = self;
             let unit = &mut units[u];
             let w = unit.resident.as_ref().unwrap().window();
@@ -6570,6 +6635,7 @@ impl<T: Transport> Session<T> {
                 seg,
                 in_flight,
                 *ttinsn,
+                op_label,
             ) {
                 Ok(p) => Ok(p),
                 Err(PlaceError::Full) => Err(()),
@@ -6583,7 +6649,11 @@ impl<T: Transport> Session<T> {
                 self.drain_unit(u)?;
                 self.stage(HostStage::Drain, d0);
                 let Session {
-                    dev, units, ttinsn, ..
+                    dev,
+                    units,
+                    ttinsn,
+                    op_label,
+                    ..
                 } = self;
                 let unit = &mut units[u];
                 let w = unit.resident.as_ref().unwrap().window();
@@ -6595,6 +6665,7 @@ impl<T: Transport> Session<T> {
                     seg,
                     false,
                     *ttinsn,
+                    op_label,
                 )?)
             }
         }
@@ -7082,6 +7153,7 @@ impl<T: Transport> Session<T> {
             .collect();
         // What was planned before the capture is no captured op's.
         crate::l1::take_planned_top();
+        program_meter_reset();
         self.captures_begun += 1;
         self.capture = Some(trace::Capture {
             epoch: self.epoch,

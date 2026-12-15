@@ -821,3 +821,63 @@ pay.
   1. `step324_route::products` on card 0, `step305_qwen4`, and Qwen4's four layers on two cards.
   2. ABBA on two cards with the temporary `TT_ROW_PRODUCTS=0` A arm, read for decode and the 56-token prefill.
   3. Chunks of 32 or 64 for long prompts, once the router's ops no longer grow with the rows.
+
+### 6.9 Spec (owner sign-off 2026-12-15, built after option (a)): ops dealt from a hashed start unit, not always unit 0
+
+**Problem.**
+- `Session::enqueue_work_inner` deals every op's jobs to the first `spread` units (`queues[j % spread]`).
+- Unit 0 therefore runs a part of every op. It holds every distinct program of a trace in its 245,760-byte cache and
+  carries the most trace entries.
+- Measured refusals on NoC0(1, 2):
+  - Qwen4's two-card `Step(4096)` with QSA (240,512 B held);
+  - the four-layer QSA `Chunk(16, 128)` with the router op (245,504 B);
+  - Inkling's flash `Chunk(8)` at 4,096 (245,616 B; the flash kernel's variants were cut since).
+- It also costs speed. Inkling's flash decode at 64 positions raised the busiest unit's entries from 88.5k to 144.2k,
+  and the step rose 16.5 ms (metalium-rs-77's sweep).
+- `long-context.md:45` already notes "unit 0 holds the most, 232 of 240 KB".
+
+**Change.**
+1. In `enqueue_work_inner`, an op's queue `q` runs on unit `(start + q) % W`:
+   - `start` is a deterministic hash of the op's program set, so every repeat of a layer deals identically, which
+     planned residency's period detection and `holders()` require;
+   - `W` is `weight_units` where the prefetch cap applies, so the prefetch tail stays free; else `n`.
+2. `start = 0`, as today, for:
+   - linked ops, and ops built with reuse or multicast tiles (their entries carry partner tiles' coordinates);
+   - products, prefetching or dealt;
+   - mesh ops (`submit_jobs_on_first`: the E1 ring reads unit 0's words);
+   - ops that span every unit.
+3. Unit-indexed uses mapped through `unit(q)`:
+   - in `enqueue_work_inner`: `behind`, `trace_behind`, `folded`, `per_unit`, `busy_moves`, `prefetch_lists`, and
+     `arriving` (sorted, with unit 0's insert deduplicated);
+   - `shape_of` and `apply_plan` (`touches`, `rewrite`).
+4. `ensure_unit(0)` whenever there are several units: unit 0 stays the barriers' coordinator, and its counter must be
+   initialised even for an op that skips it.
+5. A process-wide switch for the A/B, deleted with the verdict.
+
+**Not changed:** barrier release (counted arrivals; the release rectangles are the session's, fixed), replay and
+`restore_programs`, recovery, the mesh.
+
+**Risks, each measured before judging:**
+- fewer barriers pruned, where a consumer no longer shares its producer's units (`last_barrier_prune()`);
+- planned residency's hits;
+- weight prefetch stalls if a small op lands on the tail.
+
+Mitigation: an element-wise consumer takes its producer's start (`last_runs`).
+
+**Gates:**
+- `step12_mnist` (execution order);
+- the residency and barrier gates (`step310_joined_ops`, the planned-residency and trace gates);
+- `silicon_tp_qwen4` four layers bit for bit, `step305_qwen4`, `step278_inkling`, `silicon_tp_inkling`;
+- conformance.
+
+Bits are unchanged by construction: the same programs on other units.
+
+**Measurement:**
+- B A B A on Qwen4 two cards and Inkling two cards (metalium-rs-77 reviews the branch);
+- per unit: program bytes (the program meter) and trace entries;
+- the long-context traces (Qwen4 4,096 and 8,192, the router's chunk traces) capture where they were refused.
+
+**Kill:**
+- step time worse by 0.5% or more on either model with nothing gained in room;
+- or room gained but a step worse by 1% or more: then option (a), shrinking the culprits' programs, stays the only
+  lever, and the mid-replay restore (c) is next.
