@@ -1320,7 +1320,7 @@ pub fn attention_rows_into(
 /// (row `r` at `q + [r, 0]`); `k` and `v`, the first of its block's keys and values; `c0`, the
 /// block's first column in the bias and the mask; `o`, where its row `r` goes in the result,
 /// `o + (r / t) stride + r % t` for the [`attention_partials`] call's `[t, stride]`; `row`, its
-/// first row's place among its head's `t` rows (row `r`'s mask row is `(row + r) % t`).
+/// first row's mask row (row `r`'s is `(row + r) % mask rows`; with one mask row, zero).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BlockItem {
     pub q: [usize; 2],
@@ -1341,8 +1341,9 @@ pub const PARTIALS_EXTRA: usize = 64;
 /// The result is `[rows, dv + PARTIALS_EXTRA]`: row `r` of item `i` at row
 /// `i.o + (r / t) stride + r % t` ([`BlockItem`]), its `o_b` in columns `0..dv`, `m_b` at column `dv`
 /// and `l_b` at column `dv + 32`; the rest of each row is undefined. `bias` is `[q rows, l]`, row
-/// for row with `q`; `mask` one `[1, l]` row for every query row, or `[t, l]`, a job's row `r` its
-/// row `r % t` (`true` not attended). Each item a
+/// for row with `q`; `mask` one `[1, l]` row for every query row, or `[n t, l]`, a job's row `r`
+/// its row `(item.row + r) % (n t)` (a chunk's causal rows, or every query row's own mask: `true`
+/// not attended). Each item a
 /// job, dealt over `units`. Bit for bit `tt_models::attention_sinks::attention_sinks_flash`'s block
 /// part, under the same refusals as [`attention_rows`]' bias and sinks.
 #[allow(clippy::too_many_arguments)]
@@ -1384,7 +1385,7 @@ pub fn attention_partials(
     if items.is_empty()
         || t == 0
         || (m % t != 0 && t % m != 0)
-        || (mask.rows != 1 && mask.rows != t)
+        || (mask.rows != 1 && mask.rows % t != 0)
         || [bias.rows, bias.cols] != [q.rows, l]
         || !fits_with([m, d, lb, dv], 0, k.elem, softmax)
     {
@@ -1401,12 +1402,8 @@ pub fn attention_partials(
         let bad_q = item.q[1] != 0 || item.q[0] + m > q.rows;
         let bad_c = item.c0 % 32 != 0 || item.c0 + lb > l;
         let bad_o = (0..m).any(|r| out_row(item, r) >= rows);
-        // A job of fewer rows than a head's lies inside one head.
-        let bad_r = if m < t {
-            item.row + m > t
-        } else {
-            item.row != 0
-        };
+        // A job of fewer rows than a head's lies inside one head (its result rows one run).
+        let bad_r = (m < t && item.o % t + m > t) || item.row >= mask.rows;
         if bad_q || bad_c || bad_o || bad_r {
             return Err(shape_error(format!("block {item:?}")));
         }
@@ -1504,7 +1501,7 @@ pub fn attention_partials(
                         for half in 0..2 {
                             let col = item.c0 / 32 + j;
                             let at_j = slot_at(at.mask, j);
-                            let mr = (item.row + r) % t;
+                            let mr = (item.row + r) % mask.rows;
                             gather.push(read_face(mask, mr, col, r as u64, half, at_j));
                         }
                     }

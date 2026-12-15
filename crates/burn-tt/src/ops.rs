@@ -5327,7 +5327,9 @@ pub fn attention_sinks_folded<B: burn_backend::Backend>(
 /// one op on the card (`module::attention_partials_rows`), bit for bit its composition
 /// ([`attention_partials_folded`]): `q` `[b, kv, m, d]` (a key/value head's `m = groups t` query rows
 /// folded), `k`/`v` `[b, kv, l, d]`/`[b, kv, l, dv]` (F32, or BF16 read as they lie), `mask`
-/// `[1, 1, 1, l]`, `bias` `[b, kv, m, l]`, blocks of `lb` keys. The result `[o_b, m_b, l_b]`, each
+/// `[1, 1, 1, l]` (one row for every row), `[1, 1, t, l]` (each head's row `r` its row `r`, a
+/// chunk's causal ends) or `[1, 1, m, l]` (every folded row its own, the same for every key/value
+/// head), `bias` `[b, kv, m, l]`, blocks of `lb` keys. The result `[o_b, m_b, l_b]`, each
 /// `[b kv groups, l / lb, t, _]`. `None` on another backend or with attention as one op turned off:
 /// the caller composes. In `Tt`'s fusion stream one custom op, its composition where the card's op
 /// does not take the layouts it finds.
@@ -5459,8 +5461,13 @@ pub fn attention_partials_folded<B: burn_backend::Backend>(
         .matmul(k.cast(DType::F32).swap_dims(2, 3))
         .mul_scalar(scale)
         + bias;
-    let s = s.reshape([b, kv * groups, t, l]);
-    let s = s.mask_fill(mask.expand([b, kv * groups, t, l]), f32::NEG_INFINITY);
+    let s = if mask.dims()[2] == m && m > t {
+        // Every folded row its own mask row.
+        s.mask_fill(mask.expand([b, kv, m, l]), f32::NEG_INFINITY)
+    } else {
+        s.reshape([b, kv * groups, t, l])
+            .mask_fill(mask.expand([b, kv * groups, t, l]), f32::NEG_INFINITY)
+    };
     let s = s.reshape([n, m, nb, lb]).swap_dims(1, 2);
     let vb = v.cast(DType::F32).reshape([n, nb, lb, dv]);
     let mm = s.clone().max_dim(3).clamp_min(-f32::MAX);
@@ -6233,8 +6240,8 @@ pub mod module {
     /// A flash-style attention's block part as one op (`Session::attention_partials`,
     /// `tt_kernels::attention::Softmax::BiasPartials`): `query` `[b, kv, m, d]` (a key/value head's
     /// `m = groups t` query rows folded), `key`/`value` `[b, kv, l, d]`/`[b, kv, l, dv]`, `mask`
-    /// `[1, 1, 1, l]`, `bias` `[b, kv, m, l]`; blocks of `lb` keys. The result `[o_b, m_b, l_b]`,
-    /// each `[b kv groups, l / lb, t, _]` (`dv`, 1, 1 columns): views of one buffer. `None` where it
+    /// `[1, 1, 1, l]`, `[1, 1, t, l]` or `[1, 1, m, l]` (as [`crate::attention_partials`]'), `bias`
+    /// `[b, kv, m, l]`; blocks of `lb` keys. The result `[o_b, m_b, l_b]`, each `[b kv groups, l / lb, t, _]` (`dv`, 1, 1 columns): views of one buffer. `None` where it
     /// does not apply.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn attention_partials_rows(
@@ -6274,7 +6281,9 @@ pub mod module {
         if ks[..2] != [b, kv]
             || vs[..3] != [b, kv, l]
             || ks[3] != d
-            || (ms != [1, 1, 1, l] && ms != [1, 1, t, l])
+            || ms[..2] != [1, 1]
+            || ms[3] != l
+            || ![1, t, m].contains(&ms[2])
             || bias.shape().to_vec() != [b, kv, m, l]
             || t == 0
             || m % t != 0
@@ -6333,7 +6342,12 @@ pub mod module {
                         v: [bv.at[0] + blk * lb, bv.at[1]],
                         c0: blk * lb,
                         o: ((i * groups + g) * nb + blk) * t + r0,
-                        row: r0,
+                        // One mask row; a head's `t` (a chunk's causal rows); or every row's own.
+                        row: match ms[2] {
+                            1 => 0,
+                            x if x == m && m > t => g * t + r0,
+                            _ => r0,
+                        },
                     });
                 }
             }

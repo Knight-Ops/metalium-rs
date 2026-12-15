@@ -236,3 +236,73 @@ fn the_blocks_change_the_bits() {
         assert_ne!(fused, whole, "the blocks' attention is today's to the bit");
     });
 }
+
+/// Every query row its own mask (`[1, 1, groups t, l]`, the same for each key/value head): the
+/// causal ends ORed with each row's unselected groups of 4 keys, as Qwen4's selected attention
+/// gives (16 query heads over 2, `head_dim` 256). The op's three partials are its composition's
+/// (`burn_tt::attention_partials_folded`) bit for bit, decode rows (face rows) and a chunk's tile
+/// rows.
+#[test]
+fn every_row_its_own_mask_is_the_composition_bit_for_bit() {
+    with_device(config(), |d| {
+        for (heads, kv, dim, len, t) in [(16, 2, 256, 512, 1), (4, 2, 64, 512, 32)] {
+            let groups = heads / kv;
+            let m = groups * t;
+            let seed = 90 + t as u64;
+            let q = resident(&d, [1, kv, m, dim], values(seed, kv * m * dim, false));
+            let k = resident(
+                &d,
+                [1, kv, len, dim],
+                values(seed + 1, kv * len * dim, false),
+            );
+            let v = resident(
+                &d,
+                [1, kv, len, dim],
+                values(seed + 2, kv * len * dim, true),
+            );
+            let bias = resident(&d, [1, kv, m, len], values(seed + 3, kv * m * len, true));
+            let keep = values(seed + 4, m * len / 4, false);
+            let hi = len - 37;
+            let masked: Vec<bool> = (0..m * len)
+                .map(|i| {
+                    let (row, p) = (i / len, i % len);
+                    let end = hi - (t - 1 - row % t);
+                    p >= end || (p + 64 < end && keep[row * len / 4 + p / 4] < 0.0)
+                })
+                .collect();
+            let mask = Tensor::<TtBackend, 4, Bool>::from_data(
+                TensorData::new(masked, [1, 1, m, len]),
+                &d,
+            );
+            let scale = (dim as f64).powf(-0.5);
+            let bits3 = |x: [Tensor<TtBackend, 4>; 3]| x.map(bits);
+            let call = || {
+                burn_tt::attention_partials(&q, &k, &v, &mask, &bias, scale, 256, t)
+                    .expect("the op takes the shapes")
+            };
+            let _ = bits3(call());
+            let (fused, report) = burn_tt::with_report(call);
+            assert_native_model(&report);
+            assert!(report.op("attention/partials").is_some_and(|s| s.jobs > 0));
+            let composed = bits3(burn_tt::attention_partials_folded(
+                q.clone(),
+                k.clone(),
+                v.clone(),
+                mask.clone(),
+                bias.clone(),
+                scale,
+                256,
+                t,
+            ));
+            let fused = bits3(fused);
+            for (name, (a, b)) in ["o", "m", "l"].iter().zip(fused.iter().zip(&composed)) {
+                if let Some(i) = a.iter().zip(b).position(|(x, y)| x != y) {
+                    panic!(
+                        "{heads} heads, t {t}: {name} element {i}: {:#010x} against {:#010x}",
+                        a[i], b[i]
+                    );
+                }
+            }
+        }
+    });
+}
