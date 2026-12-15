@@ -148,19 +148,12 @@ impl Layout {
             let tiles = rows.checked_mul(cols)?;
             Some(tiles > 0 && by_column <= tiles.div_ceil(n))
         };
-        let narrow = rows > 0 && cols > 0 && cols < n && narrow_columns();
+        let narrow = rows > 0 && cols > 0 && cols < n;
         match wanted {
             Layout::ByColumn if n > 0 && (narrow || fits() == Some(true)) => Layout::ByColumn,
             _ => Layout::Interleaved,
         }
     }
-}
-
-/// Slice 6's A/B (`TT_NARROW_COLUMNS=0` turns narrow weights by column off): a temporary knob,
-/// deleted at the slice's landing or kill.
-fn narrow_columns() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TT_NARROW_COLUMNS").as_deref() != Ok("0"))
 }
 
 /// Where one tensor's tiles are: a region of `slots` slots at `base[i]` on
