@@ -1,0 +1,113 @@
+# Slice 8: attention that scales (approved 2026-12-15)
+
+Owner-approved spec (three crates: `tt-kernels`, `burn-tt`, `tt-models`). Proposed bit for bit; the owner
+chose **flash-style** the same day (ADR 0006's performance contract allows it: "flash-style rescaling allowed,
+its block size fixed per op; statistics in FP32"), and amended ADR 0006 so that a change of arithmetic may be made
+for a large gain with approval, researched and written down. This file is that record. The benchmark is long
+context (owner, 2026-12-15: the 56-token prompt in a 64-position cache is a toy).
+
+## Why: what the long runs found
+
+Baseline `1797348718` (cards 0 and 1, BFP8 experts, performance contract, chunks of 8, a 4096-position cache):
+
+| | 64-position cache | 4096-position cache |
+|---|--:|--:|
+| prefill | 56 tokens 2.08 s (37 ms a token) | 4,080 tokens **280.4 s** (69 ms a token) |
+| an 8-row chunk | 297 ms | **550 ms** |
+| decode step, near the start | 60.4 ms | 60.4 ms |
+| decode step, position ~4,080 | - | **104.9 ms** |
+| build (load, warm-up, captures) | ~2.5 min | **22.5 min** |
+
+Profile `1797356496` (same, a short prompt in the 4096 cache so every step and chunk runs the 4096 traces):
+
+- **The fused attention op refuses long caches.** `burn_tt::attention_sinks` (`tt_kernels::attention`,
+  `Softmax::BiasSink`) keeps a head's whole `K`, `V`, scores and bias in L1 and its gather in one list
+  (`fits_with`: `2 m kt + m (2 nt + 2) + 16 <= LIST_MAX` = 512; at 4096, `nt` 128, 814). Past that the model's
+  Burn composition runs, ~12 ops a visit.
+- **Decode, a visit:** attention ~970 us of ~2,110 (46 ms of the step). The composition widens the whole BF16
+  `K` and `V` to F32 every step (34 MB written a visit), passes over `[24, 32, 4096]` scores six times (mask,
+  max, sub-exp, sum, div), gathers the bias a row a position, and the 40 sliding visits work over all 4096
+  positions for their 1024. Floor: ~35 us a full visit (16 MB of cache), ~9 us a sliding one.
+- **Chunk, a visit:** ~14 ms, ~9 of it layout: the mask expanded to `[1, 24, 8, 4096]` (2 ms), the sink's
+  column cat to 4,097 columns (not tile-aligned: everything repacked, ~50 MB, 1.8 ms), the bias table
+  permuted. The routed experts read at ~350 GB/s.
+- **Build:** host list building that grows with the cache: `float_scatter_nd` 358 ms a job, `float_cat`
+  116 ms, `float_reshape` 306 ms, in warm-up and captures alike.
+
+## The new arithmetic: attention with sinks in blocks of 256 positions
+
+Today (the composition, `tt_models::attention_sinks`): `s = q K^T * scale + bias`, masked to `-inf`;
+`top = max_pair(max_dim(s), sink)`; `e = exp(s - top)`; `(e / (sum(e) + exp(sink - top))) V`.
+
+New, with `l` cut into `nb` blocks of `B` = 256 positions (8 tiles; fixed for the op, never by the unit count):
+
+```text
+per block b:   s_b = q K_b^T * scale + bias_b, masked to -inf
+               m_b = max(max_dim(s_b), -f32::MAX)          (clamped: a block all masked gives 0, not NaN)
+               p_b = exp(s_b - m_b);  l_b = sum(p_b);  o_b = p_b V_b
+combine:       top = max_pair(max_dim over b (m_b), sink)
+               w_b = exp(m_b - top)
+               den = sum over b (w_b l_b) + exp(sink - top);  o = sum over b (w_b o_b)
+               out = o / den
+```
+
+The sums over `b` run in block order, `0` first, one at a time (a sum over rows, `sfpu::reduce`'s in-order rule):
+the stated combine order. Statistics are F32. Its specification model is this composition in Burn's ops, each of
+which already has its own (the products' group-adder rule, the SFPU interpreter, the reductions' orders); the
+fused op is bit for bit that composition (ADR 0005 inside the new arithmetic).
+
+**What it buys:** the blocks are independent, so a step's `8 kv heads x nb` blocks spread over the grid (128 jobs at
+4,096) instead of 8 units reading 16 MB; no score row is ever whole; no length limit. **Leaving blocks out is exact
+inside it:** a block all masked has `m_b = -f32::MAX`, `w_b = exp(-f32::MAX - top) = 0`, `l_b = 0`, `o_b = 0`, so a
+block no row can see (past the position; before a sliding layer's window) can be skipped, the rest unchanged.
+
+**What it costs:** the tokens differ from today's (`exp(s - m_b) exp(m_b - top)` is not `exp(s - top)` to the
+bit). Validation: the fused op bit for bit against the composition (negative control: the combine in another order
+differs); the flash composition against today's on burn-flex within a bound derived from `exp`'s and the sums'
+errors; `step278_inkling`'s teacher-forced top-1/top-5 and PCC against HuggingFace at their recorded thresholds;
+new token digests recorded here beside the old.
+
+## Items
+
+1. **Flash-style attention with sinks (tt-models composition, tt-kernels op, burn-tt route).** The composition
+   above replaces today's in `tt_models::attention_sinks`. The op: a block job a `(kv head, block)` (its query rows
+   `m`: 3 a decode step, `3 t` a chunk of `t`): `q K_b^T` (8 key tiles, read as they lie in the BF16 cache), scale,
+   bias, mask, `m_b`, `p_b`, `l_b`, `o_b` written to a GDDR scratch; then a combine job a kv head over its `nb`
+   blocks in order. Both from the kernels today's op uses (products, SFPU kinds, reductions).
+2. **Chunks through the op (tt-models, burn-tt).** A per-row mask (`[1, 1, t, l]`), so a chunk's `t` rows of
+   each key/value head (`3 t` rows: 24 at `t` 8) are one job; no expanded mask or bias, no 4,097-column cat.
+3. **Only the blocks a row can see (tt-kernels, tt-models).** The full layers attend their step bucket
+   (`Shapes::steps`). A sliding layer reads `1024 / 256 + 1` = 5 blocks at a block offset the position decides,
+   through `record::GATHER_INDEXED` in its rows mode (`B`'s first tile moved down `v` blocks of 8 tile rows; the keys
+   are read untransposed and the unpacker transposes them, so the mover needs no change). The bias, mask and
+   values of those blocks the same way.
+4. **The bias over its extent.** The position bias's band (`rel_extent` 1024) gathered once a step as
+   `[heads rows, band]`, its tiles placed where the band lies, every other tile's bias `0` (left out).
+5. **Bigger prefill chunks on two cards.** 8 rows (one card's limit, `inkling-2-mini.md`) to 32, 64 and up,
+   measured: the chunk then reads its experts once for more rows.
+6. **The cache written by its rows only.** `float_scatter_nd` into a 4096-position cache builds lists in
+   proportion to the cache on the host (358 ms a job): the build's minutes.
+
+## Gates
+
+- `tt-models` (burn-flex): the flash composition against today's within the derived bound; one block (`l` 256)
+  and a block all masked (no NaN); the sink alone.
+- `tt-kernels` (ttsim): the block and combine jobs against the composition on burn-tt bit for bit (`l` 256 to
+  2,048; `m` 3 and 24; BF16 and F32 keys); negative control: blocks combined out of order differ. Skipped blocks:
+  bit for bit with them computed.
+- Silicon, card 0: the op against the composition bit for bit at 4,096 and 8,192 positions, decode and chunk rows.
+- `step278_inkling`: teacher-forced top-1/top-5 and PCC against HuggingFace at its thresholds; its tokens' new
+  digest recorded. `silicon_tp_inkling`; the 64- and 4,096-position benches' new digests recorded (old:
+  `aff9739b` two cards, `a9821fbb` one).
+- Slice gate set and `silicon_serve_two_cards`; `full` before the merge; `step12_mnist` (an arithmetic change).
+
+## Measure
+
+Two cards, the long bench (`TT_GEN_MAX_LEN=4096`, `TT_GEN_PREFILL_LEN=4080`, `TT_GEN_DEEP=15`; and 8192),
+B A against `inkling-loop` with one prefill a run (its p10-p90 spread is 0.06%). Expected: decode at 4,096
+105 -> ~61 ms; the 8-row chunk at 4,096 550 -> under 300 ms; with item 5 the prefill's tokens a second up by
+several times. The 64-position bench may not regress more than 0.5%.
+
+## Results
+
+(filled in as items land)
