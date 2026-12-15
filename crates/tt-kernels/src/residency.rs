@@ -20,7 +20,9 @@
 //!   at both ends, and one the head makes for the first layer where the last layer made the next's.
 //! - **Addresses** are assigned once, first fit, over lifetimes counted in ops and inclusive of the
 //!   last reader, so an op never writes the slot of a tensor it reads. What does not fit leaves the
-//!   plan largest `bytes x lifetime` first.
+//!   plan largest `bytes x lifetime` first. Then, where the region has room, a class sharing bytes
+//!   with one whose lifetimes come within `NEAR_OPS` ops of its own moves off them (`repair`):
+//!   an op writing a slot read the op before waits for that read on every unit.
 //! - **The check** ([`Plan::check`]) is independent of the assignment: no two resident tensors live
 //!   at once in overlapping bytes, and the ops one period apart see the same addresses.
 
@@ -1221,8 +1223,17 @@ impl Plan {
             if next == classes.len() || live.max() <= budget as i64 {
                 fits += 1;
                 let kept: Vec<usize> = (0..classes.len()).filter(|&c| !left_out[c]).collect();
-                let (offsets, region) = first_fit(&lives, &bytes, &kept, g.ops.len());
+                let (mut offsets, mut region) = first_fit(&lives, &bytes, &kept, g.ops.len());
                 if region <= budget || kept.is_empty() {
+                    region = repair(
+                        &lives,
+                        &bytes,
+                        &kept,
+                        g.ops.len(),
+                        NEAR_OPS,
+                        &mut offsets,
+                        budget,
+                    );
                     if stats {
                         eprintln!(
                             "RESIDENCY make_inner {leave:?} pinned {}: {} classes, {} kept, {fits} fits, {:.3} s",
@@ -2202,30 +2213,7 @@ fn first_fit(
                 }
             }
         }
-        // The lowest candidate whose range meets no conflict: none of those starting below its
-        // end reaches past its start (their ends' running maximum).
-        conflicts.sort_unstable();
-        let mut reach = Vec::with_capacity(conflicts.len());
-        let mut most = 0;
-        for &(_, e) in &conflicts {
-            most = most.max(e);
-            reach.push(most);
-        }
-        let mut candidates: Vec<u64> = std::iter::once(0)
-            .chain(
-                conflicts
-                    .iter()
-                    .map(|&(_, end)| end.div_ceil(ALIGN) * ALIGN),
-            )
-            .collect();
-        candidates.sort_unstable();
-        let at = candidates
-            .into_iter()
-            .find(|&at| {
-                let below = conflicts.partition_point(|&(s, _)| s < at + bytes[c]);
-                below == 0 || reach[below - 1] <= at
-            })
-            .expect("past every conflict fits");
+        let at = lowest_free(&mut conflicts, bytes[c]);
         offsets[c] = at;
         region = region.max(at + bytes[c]);
         for &(s, e) in &lives[c] {
@@ -2237,6 +2225,109 @@ fn first_fit(
         }
     }
     (offsets, region)
+}
+
+/// Ops within which two classes' lifetimes are near (slice 5, `slot-gap`, row N3 of
+/// `docs/plans/inkling-codesign-loop.md`): a class whose bytes another one's last read left fewer
+/// than this many ops before is written by an op that waits for that read on every unit that made
+/// it (a write-after-read barrier the GDDR round trip used to hide). 2 measured -0.1 ms ahead of 1.
+const NEAR_OPS: usize = 2;
+
+/// Whether lifetimes `a` and `b` come within `near` ops of each other (`0`: they overlap).
+fn near(a: &[(usize, usize)], b: &[(usize, usize)], near: usize) -> bool {
+    a.iter()
+        .any(|&(sa, ea)| b.iter().any(|&(sb, eb)| sa <= eb + near && sb <= ea + near))
+}
+
+/// The repair after a fit that fits (slice 5): the classes `kept`, earliest first (then first), each
+/// sharing bytes with a class whose lifetimes come within `near` ops of its own, move to the lowest
+/// place that shares bytes with none of the classes within `near` ops of it -- those it overlaps in
+/// time among them -- where that place ends within `budget`. A class with no such place stays where
+/// it is, as does every other class: so no class leaves the region, the region stays within
+/// `budget`, and the fit's rule (no two classes live at once in the same bytes) still holds. The
+/// classes near one are found by [`first_fit`]'s buckets of ops. Returns the region's bytes.
+fn repair(
+    lives: &[Vec<(usize, usize)>],
+    bytes: &[u64],
+    kept: &[usize],
+    ops: usize,
+    near_by: usize,
+    offsets: &mut [u64],
+    budget: u64,
+) -> u64 {
+    let mut order: Vec<usize> = kept.to_vec();
+    order.sort_by_key(|&c| (lives[c].iter().map(|l| l.0).min().unwrap_or(0), c));
+    let last = ops / BUCKET_OPS;
+    let bucket = |op: usize| (op / BUCKET_OPS).min(last);
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); last + 1];
+    for &c in &order {
+        for &(s, e) in &lives[c] {
+            for placed in &mut buckets[bucket(s)..=bucket(e)] {
+                if placed.last() != Some(&c) {
+                    placed.push(c);
+                }
+            }
+        }
+    }
+    let mut seen = vec![usize::MAX; lives.len()];
+    let mut conflicts: Vec<(u64, u64)> = Vec::new();
+    for &c in &order {
+        conflicts.clear();
+        let here = (offsets[c], offsets[c] + bytes[c]);
+        let mut shares = false;
+        for &(s, e) in &lives[c] {
+            for placed in &buckets[bucket(s.saturating_sub(near_by))..=bucket(e + near_by)] {
+                for &d in placed {
+                    if d != c && seen[d] != c {
+                        seen[d] = c;
+                        if near(&lives[c], &lives[d], near_by) {
+                            let range = (offsets[d], offsets[d] + bytes[d]);
+                            shares |= here.0 < range.1 && range.0 < here.1;
+                            conflicts.push(range);
+                        }
+                    }
+                }
+            }
+        }
+        if !shares {
+            continue;
+        }
+        let at = lowest_free(&mut conflicts, bytes[c]);
+        if at + bytes[c] <= budget {
+            offsets[c] = at;
+        }
+    }
+    kept.iter()
+        .map(|&c| offsets[c] + bytes[c])
+        .max()
+        .unwrap_or(0)
+}
+
+/// The lowest of `0` and the `conflicts`' aligned ends where `bytes` meet none of them: none of
+/// those starting below its end reaches past its start (their ends' running maximum).
+fn lowest_free(conflicts: &mut [(u64, u64)], bytes: u64) -> u64 {
+    conflicts.sort_unstable();
+    let mut reach = Vec::with_capacity(conflicts.len());
+    let mut most = 0;
+    for &(_, e) in conflicts.iter() {
+        most = most.max(e);
+        reach.push(most);
+    }
+    let mut candidates: Vec<u64> = std::iter::once(0)
+        .chain(
+            conflicts
+                .iter()
+                .map(|&(_, end)| end.div_ceil(ALIGN) * ALIGN),
+        )
+        .collect();
+    candidates.sort_unstable();
+    candidates
+        .into_iter()
+        .find(|&at| {
+            let below = conflicts.partition_point(|&(s, _)| s < at + bytes);
+            below == 0 || reach[below - 1] <= at
+        })
+        .expect("past every conflict fits")
 }
 
 /// The planner as it was before `docs/plans/residency-scaling.md` (one class left out a fit, each
@@ -2383,8 +2474,9 @@ impl Plan {
         classes.retain(|m| reason[m[0]].is_none());
         // Place, and drop the costliest class until the rest fit.
         loop {
-            let (offsets, region) = assign_reference(g, &classes);
+            let (mut offsets, mut region) = assign_reference(g, &classes);
             if region <= budget || classes.is_empty() {
+                region = repair_reference(g, &classes, NEAR_OPS, &mut offsets, budget);
                 let mut place: Vec<Place> = reason
                     .iter()
                     .map(|r| Place::Gddr(r.unwrap_or(Reason::Room)))
@@ -2639,7 +2731,7 @@ impl Plan {
         // Place, and drop the costliest class until the rest fit.
         loop {
             let bound = live.iter().copied().max().unwrap_or(0);
-            let (offsets, region) = if classes.is_empty() || bound <= budget {
+            let (mut offsets, mut region) = if classes.is_empty() || bound <= budget {
                 let fit = assign_reference(g, &classes);
                 assert!(fit.1 >= bound, "a fit of {} under its bound {bound}", fit.1);
                 fit
@@ -2647,6 +2739,8 @@ impl Plan {
                 (Vec::new(), u64::MAX)
             };
             if region <= budget || classes.is_empty() {
+                region = repair_reference(g, &classes, NEAR_OPS, &mut offsets, budget);
+                assert!(region <= budget, "a repair to {region} past {budget}");
                 let mut place: Vec<Place> = reason
                     .iter()
                     .map(|r| Place::Gddr(r.unwrap_or(Reason::Room)))
@@ -2782,6 +2876,51 @@ fn assign_reference(g: &Graph, classes: &[Vec<usize>]) -> (Vec<u64>, u64) {
         placed.push(c);
     }
     (offsets, region)
+}
+
+/// [`repair`] as its rule reads: every class against every other, every candidate against every
+/// conflict.
+#[cfg(test)]
+fn repair_reference(
+    g: &Graph,
+    classes: &[Vec<usize>],
+    near_by: usize,
+    offsets: &mut [u64],
+    budget: u64,
+) -> u64 {
+    let lives: Vec<Vec<(usize, usize)>> = classes
+        .iter()
+        .map(|m| m.iter().filter_map(|&t| g.tensors[t].lifetime()).collect())
+        .collect();
+    let bytes: Vec<u64> = classes.iter().map(|m| class_bytes(g, m)).collect();
+    let mut order: Vec<usize> = (0..classes.len()).collect();
+    order.sort_by_key(|&c| (lives[c].iter().map(|l| l.0).min().unwrap_or(0), c));
+    let disjoint = |a: (u64, u64), b: (u64, u64)| a.1 <= b.0 || b.1 <= a.0;
+    for c in order {
+        let conflicts: Vec<(u64, u64)> = (0..classes.len())
+            .filter(|&d| d != c && near(&lives[c], &lives[d], near_by))
+            .map(|d| (offsets[d], offsets[d] + bytes[d]))
+            .collect();
+        let here = (offsets[c], offsets[c] + bytes[c]);
+        if conflicts.iter().all(|&r| disjoint(here, r)) {
+            continue;
+        }
+        let mut candidates: Vec<u64> = std::iter::once(0)
+            .chain(conflicts.iter().map(|&(_, e)| e.div_ceil(ALIGN) * ALIGN))
+            .collect();
+        candidates.sort_unstable();
+        let at = candidates
+            .into_iter()
+            .find(|&at| conflicts.iter().all(|&r| disjoint((at, at + bytes[c]), r)))
+            .expect("past every conflict fits");
+        if at + bytes[c] <= budget {
+            offsets[c] = at;
+        }
+    }
+    (0..classes.len())
+        .map(|c| offsets[c] + bytes[c])
+        .max()
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -3125,8 +3264,13 @@ mod tests {
             "every layer's h at one address: {hs:?}"
         );
         assert_ne!(xs[0], hs[0]);
-        // At most three live at once (x, y and h at the first add).
-        assert_eq!(p.region, 3 * ONE);
+        // At most three live at once (x, y and h at the first add): the fit takes three slots,
+        // and with room the repair gives each of a layer's five classes its own (slice 5).
+        assert_eq!(p.region, 5 * ONE);
+        let plain = Plan::make_within(&g, 3 * ONE, |_, _| true);
+        plain.check(&g).expect("the plan keeps its rules");
+        assert_eq!(plain.resident().count(), g.tensors.len());
+        assert_eq!(plain.region, 3 * ONE);
     }
 
     #[test]
@@ -3175,20 +3319,154 @@ mod tests {
         );
     }
 
-    /// With room for less than the plan, the costliest address (largest bytes x lifetime) leaves
-    /// first, with every tensor that shares it; what stays still keeps the rules.
+    /// With room for less than the fit (three slots), the costliest address (largest bytes x
+    /// lifetime) leaves first, with every tensor that shares it; what stays still keeps the rules.
     #[test]
     fn what_does_not_fit_leaves_costliest_first() {
         let g = residual(4);
-        let full = Plan::make(&g, tt_isa::l1::DATA.end, |_, _| true);
         let need = tt_isa::l1::DATA.base + 4096;
-        let tight = Plan::make(&g, need + full.region - 1, |_, _| true);
+        let tight = Plan::make(&g, need + 3 * ONE - 1, |_, _| true);
         tight.check(&g).unwrap();
-        assert!(tight.region < full.region);
+        assert!(tight.region < 3 * ONE);
         // The `x` address lives longest: it goes first.
         assert_eq!(tight.place[0], Place::Gddr(Reason::Room));
         assert_eq!(tight.place[5], Place::Gddr(Reason::Room));
         assert!(matches!(tight.place[1], Place::Resident { .. }));
+    }
+
+    /// Pairs of resident tensors of two classes whose lifetimes come within [`NEAR_OPS`] ops of
+    /// each other (not overlapping) and whose bytes overlap: the slots a writer reuses right after
+    /// their last read. (One class's tensors share its address by the period's pinning.)
+    fn near_sharing(p: &Plan, g: &Graph) -> usize {
+        let res: Vec<(u64, u64, (usize, usize), usize)> = p
+            .place
+            .iter()
+            .enumerate()
+            .filter_map(|(t, pl)| match *pl {
+                Place::Resident {
+                    offset,
+                    bytes,
+                    class,
+                } => Some((offset, offset + bytes, g.tensors[t].lifetime()?, class)),
+                Place::Gddr(_) => None,
+            })
+            .collect();
+        let mut n = 0;
+        for (i, a) in res.iter().enumerate() {
+            for b in &res[i + 1..] {
+                let close = near(&[a.2], &[b.2], NEAR_OPS) && !near(&[a.2], &[b.2], 0);
+                if close && a.3 != b.3 && a.0 < b.1 && b.0 < a.1 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// Slice 5: two tensors one op apart (`a` read by op 1, `b` written by op 2) share a slot in the
+    /// fit, beside `c`, which `b`'s last reader writes. With room for three slots the repair moves
+    /// `a` off `b`'s; with room for two (the fit) they stay together, and nothing leaves the region
+    /// for it. Either plan keeps the rules.
+    #[test]
+    fn classes_one_op_apart_get_their_own_bytes_where_there_is_room() {
+        let g = graph(
+            &[1, 1, 1],
+            &[
+                ("p", &[(0, 0, true, &[0])]),
+                ("q", &[(0, 1, false, &[0])]),
+                ("r", &[(1, 1, true, &[0])]),
+                ("s", &[(1, 0, false, &[0]), (2, 0, true, &[0])]),
+                ("t", &[(2, 1, false, &[0])]),
+            ],
+        );
+        let roomy = Plan::make_within(&g, 3 * ONE, |_, _| true);
+        roomy.check(&g).expect("the plan keeps its rules");
+        assert_eq!(roomy.resident().count(), 3);
+        assert_ne!(offset(&roomy, 0), offset(&roomy, 1));
+        assert_eq!(near_sharing(&roomy, &g), 0);
+        assert!(roomy.region <= roomy.budget);
+        let tight = Plan::make_within(&g, 2 * ONE, |_, _| true);
+        tight.check(&g).expect("the plan keeps its rules");
+        assert_eq!(tight.resident().count(), 3, "nothing leaves for the repair");
+        assert_eq!(tight.region, 2 * ONE);
+        assert!(near_sharing(&tight, &g) > 0);
+    }
+
+    /// Slice 5 over random graphs: every plan's region stays within its budget, every plan that
+    /// keeps the fit's classes keeps the rules, and with room no tensor shares bytes with one near
+    /// it in ops.
+    #[test]
+    fn the_repair_stays_within_the_budget_and_keeps_the_rules() {
+        let mut separated = 0;
+        for seed in 0..60u64 {
+            let g = random_graph(
+                seed * 104_729 + 11,
+                2 + seed as usize % 4,
+                3 + seed as usize % 7,
+            );
+            let all: u64 = g.tensors.iter().map(|t| t.bytes_a_unit()).sum();
+            for budget in [SLOT, 3 * SLOT, all / 3, all / 2, 4 * all] {
+                for rows in [Rows::Gddr, Rows::Multicast, Rows::Held(2)] {
+                    let p = Plan::make_rows(&g, budget, rows, |_: &Op, u: &Use| u.plain);
+                    assert!(
+                        p.region <= p.budget,
+                        "seed {seed}: {} > {}",
+                        p.region,
+                        budget
+                    );
+                    if budget == 4 * all {
+                        p.check(&g)
+                            .unwrap_or_else(|e| panic!("seed {seed}, {rows:?}: {e}"));
+                        assert_eq!(near_sharing(&p, &g), 0, "seed {seed}, {rows:?}");
+                        separated += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(separated, 180);
+    }
+
+    /// The negative control: a repair that ignored the budget (`a` moved off `b`'s slot with room
+    /// for one) is refused by the plan's region bound.
+    #[test]
+    fn a_repair_past_the_budget_is_refused() {
+        let g = graph(
+            &[1, 1],
+            &[
+                ("p", &[(0, 0, true, &[0])]),
+                ("q", &[(0, 1, false, &[0])]),
+                ("r", &[(1, 1, true, &[0])]),
+                ("s", &[(1, 0, false, &[0])]),
+            ],
+        );
+        let tight = Plan::make_within(&g, ONE, |_, _| true);
+        tight.check(&g).unwrap();
+        assert_eq!(offset(&tight, 0), offset(&tight, 1));
+        let lives = vec![vec![(0, 1)], vec![(2, 3)]];
+        let (bytes, kept) = (vec![SLOT, SLOT], vec![0, 1]);
+        let mut offsets = vec![0, 0];
+        let region = repair(&lives, &bytes, &kept, 4, NEAR_OPS, &mut offsets, u64::MAX);
+        assert_eq!((offsets[0], offsets[1], region), (ONE, 0, ONE + SLOT));
+        let mut bad = tight.clone();
+        for t in 0..2 {
+            if let Place::Resident { offset, .. } = &mut bad.place[t] {
+                *offset = offsets[t];
+            }
+        }
+        bad.region = region;
+        assert_eq!(
+            bad.check(&g),
+            Err(Hazard::DoesNotFit {
+                region,
+                budget: ONE
+            })
+        );
+        let mut kept_in = vec![0, 0];
+        assert_eq!(
+            repair(&lives, &bytes, &kept, 4, NEAR_OPS, &mut kept_in, ONE),
+            SLOT
+        );
+        assert_eq!(kept_in, [0, 0]);
     }
 
     /// Pinned, an address holds its class's largest member in every repeat: where a layer's large

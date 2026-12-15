@@ -61,6 +61,55 @@ pub fn top_k_ids<B: Backend>(x: Tensor<B, 2>, k: usize) -> Tensor<B, 2, Int> {
     idx.narrow(1, 0, k).sort(1)
 }
 
+/// Sigmoid routing with a selection bias (DeepSeek-V3's, Inkling's): the scores
+/// `sigmoid(x weight)` in F32 (`x` `[t, hidden]`, `weight` `[hidden, experts]`), each token's
+/// top `k` by `score + bias` (the bias chooses experts, it does not weight them; [`top_k_ids`],
+/// found once), each weighted by its unbiased score normalised over the `k` (summed in ascending
+/// expert order, `+ 1e-20`) and scaled by `scale`, as `transformers` gathers and normalises them.
+///
+/// The logits are F32, as the reference's (its gate is kept in F32): on the card each a column of
+/// F32 products summed on the SFPU in Flex's order, not the Matrix Unit's product, whose TF32
+/// operands move a logit by about `2^-11` of its size, enough to swap the k-th expert for the next
+/// where their scores are that close.
+pub fn sigmoid_routing<B: Backend>(
+    x: Tensor<B, 2>,
+    weight: Tensor<B, 2>,
+    bias: Tensor<B, 1>,
+    k: usize,
+    scale: f64,
+) -> Routing<B> {
+    let [t, h] = x.dims();
+    let experts = weight.dims()[1];
+    let weight = weight.cast(DType::F32); // [hidden, experts]
+    let x = x.cast(DType::F32);
+    let logits = Tensor::cat(
+        (0..t)
+            .map(|i| (x.clone().narrow(0, i, 1).reshape([h, 1]) * weight.clone()).sum_dim(0))
+            .collect(),
+        0,
+    );
+    let scores = burn::tensor::activation::sigmoid(logits);
+    let chosen = scores.clone() + bias.cast(DType::F32).unsqueeze::<2>();
+    // The choice and its weights as one op where the backend has it, bit for bit these.
+    if let Some((ids, weights)) =
+        burn_tt::top_k_pick_normalize(&chosen, &scores, k, Some(1e-20), Some(scale))
+    {
+        return Routing {
+            ids,
+            weights,
+            experts,
+        };
+    }
+    let ids = top_k_ids(chosen, k);
+    let picked = scores.gather(1, ids.clone());
+    let sum = picked.clone().sum_dim(1).add_scalar(1e-20);
+    Routing {
+        ids,
+        weights: (picked / sum).mul_scalar(scale),
+        experts,
+    }
+}
+
 /// Softmax routing (`Qwen4MoeTextTopKRouter`, and Qwen3's MoE): the probabilities
 /// `softmax(logits)` over the experts in F32, each token's `k` most probable experts
 /// ([`top_k_ids`]), and their probabilities, renormalised to sum to one when `renormalize`
@@ -72,6 +121,16 @@ pub fn softmax_routing<B: Backend>(
 ) -> Routing<B> {
     let experts = logits.dims()[1];
     let probs = softmax(logits.cast(DType::F32), 1);
+    if renormalize {
+        // The choice and its renormalised picks as one op where the backend has it.
+        if let Some((ids, weights)) = burn_tt::top_k_pick_normalize(&probs, &probs, k, None, None) {
+            return Routing {
+                ids,
+                weights,
+                experts,
+            };
+        }
+    }
     let ids = top_k_ids(probs.clone(), k);
     let picked = probs.gather(1, ids.clone());
     let weights = match renormalize {

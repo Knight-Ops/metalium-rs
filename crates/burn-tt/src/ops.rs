@@ -632,7 +632,7 @@ fn device_result(device: TtDevice, id: crate::server::BufferId, dims: [usize; 2]
 
 /// [`device_result`] for a tensor of `shape`, stored as `dims`
 /// (`crate::tensor::stored_dims`).
-fn device_result_shaped(
+pub(crate) fn device_result_shaped(
     device: TtDevice,
     id: crate::server::BufferId,
     dims: [usize; 2],
@@ -2937,31 +2937,26 @@ pub mod float {
     }
 
     /// An L2 clip, `x min(scale / (|x| + eps), cap)` with `|x|` the L2 norm over the last
-    /// dimension, as two ops: the factor in one kernel (`tt_kernels::sfpu::norm::Statistic::L2Clip`),
-    /// then `float_mul` by it. Bit for bit `float_mul(x, x)`, `float_sum_dim`, `float_sqrt`,
-    /// `float_add_scalar(eps)`, `float_recip`, `float_mul_scalar(scale)`,
-    /// `float_greater_elem(cap)`, `float_mask_fill(cap)` and `float_mul` on this backend (Burn's
-    /// `clamp_max` as burn-fusion lowers it), where those run as SFPU ops on F32 and a row fits
-    /// one job. `None` where they would not: the caller runs the separate ops.
+    /// dimension, as one call (`Session::l2_clip`): the factor in one kernel
+    /// (`tt_kernels::sfpu::norm::Statistic::L2Clip`) and the product by it, one op on a decode
+    /// step's heads (`tt_kernels::tensor::row_statistic_apply`), else two. Bit for bit
+    /// `float_mul(x, x)`, `float_sum_dim`, `float_sqrt`, `float_add_scalar(eps)`, `float_recip`,
+    /// `float_mul_scalar(scale)`, `float_greater_elem(cap)`, `float_mask_fill(cap)` and `float_mul`
+    /// on this backend (Burn's `clamp_max` as burn-fusion lowers it), where those run as SFPU ops
+    /// on F32 and a row fits one job. `None` where they would not: the caller runs the separate
+    /// ops.
     pub fn float_l2_clip(x: &TtTensor, eps: f32, scale: f32, cap: f32) -> Option<TtTensor> {
         if !l2_clip_applies(x, cap) {
             return None;
         }
-        let shape = x.shape().to_vec();
         let d = plain_dram(x);
-        let (id, dims) = crate::server::l2_clip_factor(x.device, d.buffer.id, eps, scale, cap);
-        let mut at = shape;
-        *at.last_mut()? = 1;
-        let factor = device_result_shaped(
+        let (id, dims) = crate::server::l2_clip(x.device, d.buffer.id, eps, scale, cap);
+        Some(device_result_shaped(
             x.device,
             id,
             dims,
-            burn_backend::Shape::from(at),
+            x.shape(),
             DType::F32,
-        );
-        Some(<TtBackend as FloatTensorOps<TtBackend>>::float_mul(
-            x.clone(),
-            factor,
         ))
     }
 
@@ -3434,8 +3429,14 @@ pub mod float {
             ));
         }
         let dims = crate::tensor::stored_dims(&to)?;
+        let split = v.row_split(&from, &to).filter(|_| {
+            crate::views::split_row_on()
+                && v.src.buffer.storage == crate::storage::StorageFormat::F32
+        });
         let (id, dims) = if let Some(moves) = v.tile_moves(&from, &to) {
             crate::server::copy_blocks(tensor.device, v.src.buffer.id, moves, dims)
+        } else if let Some(s) = split {
+            crate::server::split_row(tensor.device, v.src.buffer.id, s)
         } else {
             let sources = (0..from.iter().product()).map(|f| v.at(&from, f)).collect();
             crate::server::repack(tensor.device, v.src.buffer.id, sources, dims)
@@ -4717,6 +4718,143 @@ pub fn top_k_ids<B: burn_backend::Backend>(
     cast(Tensor::<crate::TtBackend, 2, Int>::from_primitive(ids))
 }
 
+/// A router's choice and its weights as one op, `(ids, weights)`: the ascending indices of each
+/// row's `k` largest elements of `select` ([`top_k_ids`]), and `source`'s elements at them divided
+/// by their sum plus `eps` (if given) and times `scale` (if given) -- bit for bit [`top_k_ids`] then
+/// Burn's `source.gather(1, ids)`, `sum_dim(1)`, `add_scalar(eps)`, the division and
+/// `mul_scalar(scale)` on `Tt` (`fusion::chain::PICK_NORMALIZE`), on one unit, the pick reading the
+/// top-k's indices and `source` from its L1 (`Session::top_k_pick_normalize`,
+/// `docs/plans/inkling-codesign-loop/slice-1-router.md` L3). `select` a sigmoid router's scores
+/// plus its selection bias, `source` its scores; or both a softmax router's probabilities. `None`
+/// on another backend or where the one op does not take the shape (more than four rows, wider
+/// than the top-k or the pick takes, not F32), for the caller to compose; on `Tt` the stream's
+/// op composes them itself where the card refuses (not stored F32, the matrix mode).
+pub fn top_k_pick_normalize<B: burn_backend::Backend>(
+    select: &burn_tensor::Tensor<B, 2>,
+    source: &burn_tensor::Tensor<B, 2>,
+    k: usize,
+    eps: Option<f64>,
+    scale: Option<f64>,
+) -> Option<(
+    burn_tensor::Tensor<B, 2, burn_tensor::Int>,
+    burn_tensor::Tensor<B, 2>,
+)> {
+    use burn_tensor::{Int, Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    let [rows, n] = select.dims();
+    if !route_joined()
+        || source.dims() != [rows, n]
+        || select.dtype() != DType::F32
+        || source.dtype() != DType::F32
+        || !tt_kernels::tensor::top_k_pick_normalize_fits(rows, n, k)
+    {
+        return None;
+    }
+    // In `Tt`'s fusion stream: one custom op, run on `TtBackend` where the stream reaches it.
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        let float = |t: &Tensor<B, 2>| -> Option<_> {
+            let t: Tensor<crate::Tt, 2> = cast(t.clone())?;
+            match t.into_primitive() {
+                TensorPrimitive::Float(f) => Some(f),
+                _ => None,
+            }
+        };
+        let (fs, fx) = (float(select)?, float(source)?);
+        let out = crate::fusion::custom::register(
+            "burn-tt:top_k_pick_normalize",
+            vec![fs, fx],
+            &[
+                (burn_backend::Shape::new([rows, k]), DType::I32),
+                (burn_backend::Shape::new([rows, k]), DType::F32),
+            ],
+            std::sync::Arc::new(move |desc, h| {
+                let ([s, x], [ids_out, w_out]) = desc.as_fixed::<2, 2>();
+                let s = Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(
+                    h.get_float_tensor::<crate::TtBackend>(s),
+                ));
+                let x = Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(
+                    h.get_float_tensor::<crate::TtBackend>(x),
+                ));
+                let (ids, w) = top_k_pick_normalize(&s, &x, k, eps, scale).unwrap_or_else(|| {
+                    // The composition, as the stream would run it.
+                    let ids = top_k_ids(&s, k).expect("a top-k the stream took");
+                    let picked = x.gather(1, ids.clone());
+                    let mut sum = picked.clone().sum_dim(1);
+                    if let Some(e) = eps {
+                        sum = sum.add_scalar(e);
+                    }
+                    let mut w = picked / sum;
+                    if let Some(c) = scale {
+                        w = w.mul_scalar(c);
+                    }
+                    (ids, w)
+                });
+                h.register_int_tensor::<crate::TtBackend>(&ids_out.id, ids.into_primitive());
+                let TensorPrimitive::Float(w) = w.into_primitive() else {
+                    unreachable!("a float tensor");
+                };
+                h.register_float_tensor::<crate::TtBackend>(&w_out.id, w);
+            }),
+        );
+        let mut out = out.into_iter();
+        let ids = Tensor::<crate::Tt, 2, Int>::from_primitive(out.next()?);
+        let w = Tensor::<crate::Tt, 2>::from_primitive(TensorPrimitive::Float(out.next()?));
+        return Some((cast(ids)?, cast(w)?));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
+        return None;
+    }
+    let prim = |t: &Tensor<B, 2>| -> Option<TtTensor> {
+        let t: Tensor<crate::TtBackend, 2> = cast(t.clone())?;
+        match t.into_primitive() {
+            TensorPrimitive::Float(f) => Some(f),
+            _ => None,
+        }
+    };
+    let (ts, tx) = (prim(select)?, prim(source)?);
+    if !ts.is_stored_f32()
+        || !tx.is_stored_f32()
+        || ts.device != tx.device
+        || !crate::server::supports_dram(ts.device)
+        || !matches!(
+            crate::server::elementwise_mode(ts.device),
+            crate::ElementwiseMode::Sfpu
+        )
+    {
+        return None;
+    }
+    let device = ts.device;
+    let _op = crate::report::enter("topk/pick_normalize", true);
+    let (ds, dx) = (plain_dram(&ts), plain_dram(&tx));
+    // Converted as `float_add_scalar` and `float_mul_scalar` convert them.
+    let [(ids, idims), (w, wdims)] = crate::server::top_k_pick_normalize(
+        device,
+        ds.buffer.id,
+        dx.buffer.id,
+        k,
+        eps.map(|v| v as f32),
+        scale.map(|v| v as f32),
+    );
+    drop((ds, dx));
+    crate::report::made(true);
+    let shape = burn_backend::Shape::new([rows, k]);
+    let ids = device_result_shaped(device, ids, idims, shape.clone(), DType::I32);
+    let w = device_result_shaped(device, w, wdims, shape, DType::F32);
+    Some((
+        cast(Tensor::<crate::TtBackend, 2, Int>::from_primitive(ids))?,
+        cast(Tensor::<crate::TtBackend, 2>::from_primitive(
+            TensorPrimitive::Float(w),
+        ))?,
+    ))
+}
+
 /// `x` (`[1, n]`, F32) laid out `[ceil(n / cols), cols]` row-major (`cols` a multiple of 32), the
 /// positions past `n` `fill`, on the card as one op (`Session::fold_row`): a wide row's tiles, which
 /// hold one row of 32 each, folded into tiles that hold 32, with host work a few entries a row
@@ -5254,6 +5392,166 @@ pub fn set_softmax_rows(on: bool) {
 pub fn set_softmax_rows_auto() {
     SOFTMAX_ROWS.store(SoftmaxRows::Auto as u8, std::sync::atomic::Ordering::SeqCst);
 }
+/// Whether Burn's plain softmax over rows of at most `32 tt_kernels::tensor::SOFTMAX_SHORT_TILES`
+/// columns runs as one op (`Session::softmax_short`: the maximum, `SUB_EXP`, the sum and `DIV` in
+/// one job a tile row, its padding zeroed), eagerly ([`activation::softmax`]) and on `Tt`'s
+/// fusion stream (`fusion::chain::SOFTMAX`): `docs/plans/inkling-loop.md` C2r, kept 2026-12-10
+/// (-3.19% one card, -3.0% two). On; off only for gates' comparisons ([`set_softmax_short`]).
+static SOFTMAX_SHORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// [`SOFTMAX_SHORT`]: whether a short-row plain softmax runs as one op.
+pub fn softmax_short() -> bool {
+    SOFTMAX_SHORT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Turn the short-row softmax as one op on or off, process-wide ([`SOFTMAX_SHORT`]). For gates'
+/// and benches' A/B. Dev-facing.
+#[doc(hidden)]
+pub fn set_softmax_short(on: bool) {
+    SOFTMAX_SHORT.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether a router's weights from its picks -- Burn's `x.gather(last, ids)`, its `sum_dim`, an
+/// optional `add_scalar(eps)`, the division by that column and an optional `mul_scalar(scale)` --
+/// run as one op on `Tt`'s fusion stream (`fusion::chain::PICK_NORMALIZE`,
+/// `Session::pick_normalize`: the picks and the four kernels in one job a tile row):
+/// `docs/plans/inkling-loop.md` C2u, kept 2026-12-10. On; off only for gates' comparisons
+/// ([`set_pick_normalize`]).
+static PICK_NORMALIZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// [`PICK_NORMALIZE`]: whether a router's picks and their normalisation run as one op.
+pub fn pick_normalize() -> bool {
+    PICK_NORMALIZE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Turn a router's picks and their normalisation as one op on or off, process-wide
+/// ([`PICK_NORMALIZE`]). For gates' and benches' A/B. Dev-facing.
+#[doc(hidden)]
+pub fn set_pick_normalize(on: bool) {
+    PICK_NORMALIZE.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// `x.gather(last, ids)` normalised as a router does, as one op (`Session::pick_normalize`):
+/// `p / (sum_last(p) + eps) * scale`, `eps` and `scale` each applied only if given, bit for bit
+/// the pick ([`pick_columns_native`]), the reduction, `ADD_SCALAR`, `DIV` by the column and
+/// `MUL_SCALAR` as the separate ops run them. `None` where those would not run so: not plain F32
+/// rows and I32 indices on a device that keeps tensors in GDDR, the element-wise ops in the
+/// matrix mode, or a shape `tt_kernels::tensor::pick_normalize_fits` or the pick refuses. The
+/// knob is not read here.
+pub(crate) fn pick_normalize_native(
+    x: &TtTensor,
+    ids: &TtTensor,
+    eps: Option<f32>,
+    scale: Option<f32>,
+) -> Option<TtTensor> {
+    let shape = x.shape().to_vec();
+    let (&cols, lead) = shape.split_last()?;
+    let rows: usize = lead.iter().product();
+    let picked = ids.shape().to_vec();
+    let k = *picked.last()?;
+    if picked.len() != shape.len()
+        || picked[..picked.len() - 1] != *lead
+        || rows == 0
+        || cols == 0
+        || x.dtype() != DType::F32
+        || ids.dtype() != DType::I32
+        || x.device != ids.device
+        || !x.is_storable()
+        || !crate::server::supports_dram(x.device)
+        || matches!(
+            crate::server::elementwise_mode(x.device),
+            crate::ElementwiseMode::Matrix { .. }
+        )
+        || !tt_kernels::index::picks_fit(rows, cols, k)
+        || !tt_kernels::tensor::pick_normalize_fits(rows, cols, k)
+    {
+        return None;
+    }
+    let (table, index) = (plain_dram(x), plain_dram(ids));
+    let words = |d: &crate::tensor::DramRef| d.buffer.storage == crate::storage::StorageFormat::F32;
+    if !words(&table)
+        || !words(&index)
+        || [table.buffer.rows, table.buffer.cols] != [rows, cols]
+        || [index.buffer.rows, index.buffer.cols] != [rows, k]
+    {
+        return None;
+    }
+    let (id, dims) =
+        crate::server::pick_normalize(x.device, table.buffer.id, index.buffer.id, eps, scale);
+    Some(device_result_shaped(
+        x.device,
+        id,
+        dims,
+        picked.into(),
+        DType::F32,
+    ))
+}
+
+/// Whether a router runs joined (`docs/plans/inkling-codesign-loop/slice-1-router.md`, Inkling
+/// loop 2's slice 1, landed 2026-12-11): its scores -- `(x * w).sum_dim(0)`, `x` a column -- as one
+/// op on `Tt`'s fusion stream (`fusion::chain::SUM_PRODUCTS`, `Session::sum_products_rows`), and
+/// its top-k with the pick normalised as one ([`top_k_pick_normalize`]). On; off only for gates'
+/// comparisons ([`set_route_joined`]).
+static ROUTE_JOINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// [`ROUTE_JOINED`]: whether a router runs joined.
+pub fn route_joined() -> bool {
+    ROUTE_JOINED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Turn a router's joined ops on or off, process-wide ([`ROUTE_JOINED`]). For gates' and benches'
+/// A/B. Dev-facing.
+#[doc(hidden)]
+pub fn set_route_joined(on: bool) {
+    ROUTE_JOINED.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// `(x * w).sum_dim(0)`, `x` a `[rows, 1]` column broadcast across `w` `[rows, cols]`, as one op
+/// (`Session::sum_products_rows`): bit for bit `float_mul` then `float_sum_dim(0)` as the
+/// separate ops run them on plain F32 in the SFPU mode, the product never written. `None` where
+/// those would not run so (not plain F32 on a device that keeps tensors in GDDR, the matrix
+/// mode), or where `tt_kernels::tensor::sum_products_fits` refuses the shape.
+pub(crate) fn sum_products_native(x: &TtTensor, w: &TtTensor) -> Option<TtTensor> {
+    let (xs, ws) = (x.shape().to_vec(), w.shape().to_vec());
+    let plain = |t: &TtTensor| {
+        t.dtype() == DType::F32
+            && t.storage_format() == crate::storage::StorageFormat::F32
+            && t.is_storable()
+    };
+    if xs.len() != 2
+        || ws.len() != 2
+        || xs != [ws[0], 1]
+        || ws[1] < 2
+        || x.device != w.device
+        || !plain(x)
+        || !plain(w)
+        || !crate::server::supports_dram(x.device)
+        || !matches!(
+            crate::server::elementwise_mode(x.device),
+            crate::ElementwiseMode::Sfpu
+        )
+        || !tt_kernels::tensor::sum_products_fits(ws[0], ws[1])
+    {
+        return None;
+    }
+    // Held until the op is queued: a transposed view's copy is freed when dropped.
+    let (dx, dw) = (plain_dram(x), plain_dram(w));
+    if [dx.buffer.rows, dx.buffer.cols] != [ws[0], 1]
+        || [dw.buffer.rows, dw.buffer.cols] != [ws[0], ws[1]]
+    {
+        return None;
+    }
+    let (id, dims) = crate::server::sum_products(x.device, dw.buffer.id, dx.buffer.id);
+    drop((dx, dw));
+    Some(device_result_shaped(
+        x.device,
+        id,
+        dims,
+        [1, ws[1]].into(),
+        DType::F32,
+    ))
+}
+
 pub use exact_matmul::set_chunk_products as set_exact_matmul_chunk_products;
 mod index;
 pub use index::{kv_write_fused, set_kv_write_fused};
@@ -5265,6 +5563,7 @@ mod region;
 pub(crate) mod rope;
 pub(crate) mod rounded;
 mod scan;
+pub(crate) mod short_conv;
 mod sort;
 
 pub mod module {
@@ -6235,6 +6534,11 @@ pub mod activation {
         } else {
             t
         };
+        if !log && !negate && dim == 1 {
+            if let Some(p) = softmax_short_rows(t) {
+                return Some(p);
+            }
+        }
         let max = reduce(t, ReduceOp::Max, dim)?;
         if log {
             let shifted = device_eltwise_ungated(kind::SUB, 0.0, t, Some(&max))?;
@@ -6248,6 +6552,58 @@ pub mod activation {
             let sum = reduce(&exp, ReduceOp::Sum, dim)?;
             device_eltwise_ungated(kind_sfpu::DIV, 0.0, &exp, Some(&sum))
         }
+    }
+
+    /// The plain softmax over each row of `t` as one op where [`super::softmax_short`] is on and
+    /// it takes `t` ([`softmax_short_applies`]): bit for bit the composition below, its padding
+    /// zeroed (`Session::softmax_short`).
+    fn softmax_short_rows(t: &TtTensor) -> Option<TtTensor> {
+        if !super::softmax_short() {
+            return None;
+        }
+        let _op = crate::report::enter("tt_softmax", true);
+        softmax_short_last(t, None)
+    }
+
+    /// Whether `t` (any rank, the softmax over its last dimension) takes the short-row softmax
+    /// as one op: plain F32 storage on a device that keeps tensors in GDDR, the element-wise ops
+    /// on the SFPU (not the matrix mode, whose composition differs), and rows of
+    /// `tt_kernels::tensor::softmax_short_fits`. The knob is not read here.
+    pub(crate) fn softmax_short_applies(t: &TtTensor) -> bool {
+        let shape = t.shape().to_vec();
+        let Some(&cols) = shape.last() else {
+            return false;
+        };
+        let rows = shape.iter().product::<usize>() / cols.max(1);
+        t.dtype() == DType::F32
+            && t.storage_format() == crate::storage::StorageFormat::F32
+            && !shape.contains(&0)
+            && t.is_storable()
+            && crate::server::supports_dram(t.device)
+            && !matches!(
+                crate::server::elementwise_mode(t.device),
+                crate::ElementwiseMode::Matrix { .. }
+            )
+            && tt_kernels::tensor::softmax_short_fits(rows, cols)
+    }
+
+    /// The plain softmax over the last dimension of `t` (of `t * scale`, where given: attention's
+    /// scores and their scale) as one op (`Session::softmax_short`, on `t` stored as
+    /// `[rows, last]`), eagerly and for `Tt`'s fusion stream (`fusion::chain::SOFTMAX` and
+    /// `SCALED_SOFTMAX`): `None` where [`softmax_short_applies`] does not hold.
+    pub(crate) fn softmax_short_last(t: &TtTensor, scale: Option<f32>) -> Option<TtTensor> {
+        if !softmax_short_applies(t) {
+            return None;
+        }
+        let d = plain_dram(t);
+        let (id, dims) = crate::server::softmax_short(t.device, d.buffer.id, scale);
+        Some(device_result_shaped(
+            t.device,
+            id,
+            dims,
+            t.shape(),
+            DType::F32,
+        ))
     }
 
     /// Is `t` an F32 matrix on a device that keeps tensors in GDDR, with a

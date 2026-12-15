@@ -265,6 +265,13 @@ const LONG: &[(&str, u64)] = &[
         "step278_inkling::the_model_with_bfp8_experts_agrees_with_transformers_eagerly",
         1500,
     ),
+    // Its trace-footprint probe: 843 s on card 0 (`1796750635`); the default 120 s timed it out
+    // (`1796809477`, 2026-12-09).
+    ("step278_inkling::trace_footprint", 1500),
+    // The two-card context probe builds a generator a cache length (its doc gives 7,200 s); run
+    // without the flag, the default timed it out mid-run and the next run hung (`1796828813`,
+    // 2026-12-09).
+    ("silicon_tp_inkling::probe_context_capacity_on_two_cards", 7200),
     (
         "step263_qwen35_traced::traced_generation_equals_the_eager_one_and_agrees_with_flex",
         1000,
@@ -582,6 +589,12 @@ pub const SMOKE: &[&str] = &[
     // A decode step's keys and values, a head a row, written into a position-major cache's row by
     // one segment scatter, no repack (inkling-loop.md C6).
     "step309_kv_write_segments::",
+    // A short convolution's state advanced in place by one row run write, no write-back
+    // (inkling-loop.md C8); its two-card test is ttsim's only.
+    "step318_short_conv::",
+    // A router's scores as one op (docs/plans/inkling-codesign-loop/slice-1-router.md L1): bit for
+    // bit the product then the sum over rows; a reordered sum caught; each way's time.
+    "step324_route::products::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",
     "step174_trace_footprint::",

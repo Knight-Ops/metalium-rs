@@ -1,0 +1,126 @@
+# The Inkling 2 Mini co-design loop's workload, for `.agents/skills/optimization/scripts/perfloop.py`
+# (plan: docs/plans/inkling-codesign-loop.md). `@/` is the repository root of the checkout the tool
+# runs in. Generic tool, workload-specific file: another workload's loop is another directory.
+
+[workload]
+name = "Inkling 2 Mini"
+filter = "silicon_bench_models::inkling_traced_generation"
+step_key = "decode step, traced"   # substring of the step's result key in the bench JSONL
+trace = "Step(64)"                 # the profiled trace the dossier classes
+barrier_traces = [0, 1]            # TT_PROBE_BARRIERS trace ids of the decode step (2-4 are prefill chunks)
+timeout_secs = 2400
+
+[workload.env]
+# The measured block choices pinned (the build's fingerprint would otherwise pick its own file):
+# an A/B compares schedules on the same blocks. Committed so every worktree has it.
+TT_BLOCK_CHOICES = "@/docs/plans/inkling-codesign-loop/blocks.tsv"
+TT_PROBE_TRACE_DIGEST = "1"
+
+[configs.one]
+contract = "performance contract, BFP4 experts, card 0"
+floor_ms = 8.83          # roofline.py, 470 GB/s
+args = ["--device", "0"]
+env = {}
+
+[configs.two]
+contract = "performance contract, BFP8 experts, tp:0,1"
+floor_ms = 9.67          # busiest card, needed bytes; 12.21 as read (roofline.py)
+args = ["--device", "0"]
+env = { TT_TOPOLOGY = "tp:0,1", TT_INKLING_EXPERTS = "bfp8" }
+
+[cards]
+lock = "/mnt/nvme/tt-cards.lock"   # shared with other sessions on this host (Qwen4)
+reset = ["~/.tenstorrent-venv/bin/tt-smi", "-r", "0000:01:00.0", "0000:02:00.0"]
+
+[gates]
+kill_pct = 1.0           # owner 2026-12-09: keep at >= 1% end to end (not the skill's 3%)
+regress_pct = 0.5        # nothing else may regress by more
+fw_room_profile = 128    # least bytes free a firmware image, profile set
+fw_room_release = 512    # least bytes free a firmware image, release (safe) set
+converged_gap = 1.8      # exit: gap ratio at or under this ...
+converged_bucket_c = 20  # ... and bucket C (barrier + control % of spans) under this
+
+[probes]
+# Small element-wise ops the free-op probe can leave out (tt_chain and rms_norm cannot be freed in
+# decode; index ops are refused by the probe).
+free_ops = "float_add,float_mul,float_cast,float_mul_scalar,float_add_scalar,float_div,float_tanh,sigmoid,tt_l2_clip"
+profile_env = { TT_GEN_SAMPLES = "12", TT_PROFILE_DETAIL = "pipeline" }
+
+# Op classes of the dossier's profile table, first match wins (perfloop.py `classify`).
+[[classes]]
+name = "exchange"
+label_any = ["tp gather"]
+what_any = ["exchange"]
+[[classes]]
+name = "routed"
+label_all = ["matmul_routed"]
+label_none = ["topk"]
+[[classes]]
+name = "router"
+label_any = ["topk"]
+[[classes]]
+name = "router scores"
+label_all = ["sigmoid", "sum_dim"]
+[[classes]]
+name = "attention sinks"
+label_any = ["attention/sinks"]
+[[classes]]
+name = "residual mix"
+label_any = ["float_max_dim", "tt_softmax"]
+[[classes]]
+name = "kv write"
+label_any = ["scatter_nd"]
+[[classes]]
+name = "l2 clip"
+label_any = ["tt_l2_clip"]
+[[classes]]
+name = "tanh gate"
+label_any = ["float_tanh"]
+[[classes]]
+name = "rel bias"
+label_all = ["float_mask_fill", "float_select"]
+[[classes]]
+name = "norms"
+label_any = ["rms_norm"]
+[[classes]]
+name = "cats/conv"
+label_any = ["float_cat", "conv/state shift"]
+[[classes]]
+name = "lone products"
+label_eq = "float_matmul"
+[[classes]]
+name = "products+small"
+label_any = ["float_matmul"]
+[[classes]]
+name = "chains"
+label_any = ["tt_chain"]
+[[classes]]
+name = "other eltwise/layout"
+
+# Gate sets (perfloop.py gates <set>). `light`: a kept Phase B card's; `full`: every 3 kept changes,
+# daily, after every landed slice and before any merge. Model gates run alone on the host (memory).
+[[gatesets.light]]
+name = "step278_inkling"
+filter = "step278_inkling"
+[[gatesets.light]]
+name = "step12_mnist"
+filter = "step12_mnist"
+
+[[gatesets.full]]
+name = "step278_inkling"
+filter = "step278_inkling"
+[[gatesets.full]]
+name = "silicon_tp_inkling"
+filter = "silicon_tp_inkling"
+[[gatesets.full]]
+name = "silicon_serve_two_cards"
+filter = "silicon_serve::inkling_serves_on_two_cards"
+[[gatesets.full]]
+name = "step12_mnist"
+filter = "step12_mnist"
+[[gatesets.full]]
+name = "qwen4_four_layers"
+filter = "silicon_tp_qwen4::four_layers_on_two_cards_are_the_one_card_oracles_bit_for_bit"
+[[gatesets.full]]
+name = "conformance"
+kind = "conformance"

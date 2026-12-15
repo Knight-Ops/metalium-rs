@@ -419,6 +419,43 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// A `[rows, k]` 32-bit buffer laid out as a column-block operand
+    /// (`Session::spread_cols`).
+    fn spread_cols(&mut self, _a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// [`Engine::eltwise_op`] where `b` or `c` is a column-block operand of `spread`'s tiles
+    /// a block (`Session::eltwise3_spread`).
+    fn eltwise_spread(
+        &mut self,
+        _op: tt_kernels::tensor::Eltwise,
+        _a: BufferId,
+        _b: Option<BufferId>,
+        _c: Option<BufferId>,
+        _spread: [usize; 2],
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// One row's runs of `a` as the rows of a new buffer (`Session::split_row`): a head split,
+    /// spread over the source tiles.
+    fn split_row(
+        &mut self,
+        _a: BufferId,
+        _s: tt_kernels::tensor::RowSplit,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// `[rows, cols]` of the one-tile-row buffer `a` from column `first_col`, a view to be read
+    /// (`DramTensor::read_view`): no copy. The caller keeps `a` alive while the view is.
+    fn read_view(
+        &mut self,
+        _a: BufferId,
+        _first_col: usize,
+        _rows: usize,
+        _cols: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// Rows of `sources` gathered into a new buffer
     /// (`Session::gather_rows`): rows a list the host built names (a matmul's
     /// output, a broadcast, a pooling window). A lookup by indices the card
@@ -509,6 +546,17 @@ pub trait Engine {
     ) -> Result<(), TtError> {
         Err(unsupported())
     }
+    /// `table`'s rows written in place from `src`'s, a run `(d, s, n)` its rows `d..d + n` from
+    /// `src`'s `s..s + n` (`Session::write_row_runs`): a short convolution's state advanced by a
+    /// step.
+    fn write_row_runs(
+        &mut self,
+        _table: BufferId,
+        _src: BufferId,
+        _runs: &[(usize, usize, usize)],
+    ) -> Result<(), TtError> {
+        Err(unsupported())
+    }
     /// The sum over rows of `a`, `[1, cols]`, left on the device.
     fn sum_rows(&mut self, _a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
@@ -537,9 +585,10 @@ pub trait Engine {
     fn rms(&mut self, _a: BufferId, _eps: f32) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
-    /// Each row's L2 clip factor, `min(scale / (sqrt(sum(a a)) + eps), cap)`, `[rows, 1]`, left
-    /// on the device (`tt_kernels::session::Session::l2_clip_factor`).
-    fn l2_clip_factor(
+    /// An L2 clip, `a min(scale / (sqrt(sum(a a)) + eps), cap)` over each row, left on the device
+    /// (`tt_kernels::session::Session::l2_clip`: the factor and its product, one op on a decode
+    /// step's heads).
+    fn l2_clip(
         &mut self,
         _a: BufferId,
         _eps: f32,
@@ -555,6 +604,47 @@ pub trait Engine {
         _x: BufferId,
         _mask: BufferId,
         _scale: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// Burn's plain softmax over each row of `x` (of `x * scale`, where given), as one op, its
+    /// padding zeroed, left on the device (`tt_kernels::session::Session::softmax_short`).
+    fn softmax_short(
+        &mut self,
+        _x: BufferId,
+        _scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// A router's weights from its picks, `x[r, ids[r, j]] / (sum_j + eps) * scale`, as one op,
+    /// left on the device (`tt_kernels::session::Session::pick_normalize`).
+    fn pick_normalize(
+        &mut self,
+        _x: BufferId,
+        _ids: BufferId,
+        _eps: Option<f32>,
+        _scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// A router's choice of `k` by `select` and the normalised picks of `source` at it,
+    /// `[ids, weights]` (`tt_kernels::session::Session::top_k_pick_normalize`).
+    fn top_k_pick_normalize(
+        &mut self,
+        _select: BufferId,
+        _source: BufferId,
+        _k: usize,
+        _eps: Option<f32>,
+        _scale: Option<f32>,
+    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
+        Err(unsupported())
+    }
+    /// The column sums of `w`'s products with the column `x` broadcast across it, `[1, cols]`,
+    /// left on the device (`tt_kernels::session::Session::sum_products_rows`): a router's scores.
+    fn sum_products(
+        &mut self,
+        _w: BufferId,
+        _x: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -2051,6 +2141,19 @@ impl DramBuffers {
             .map_err(TtError::from)
     }
 
+    /// [`Session::write_row_runs`]: `dst`'s rows written in place from `src`'s, 32-bit buffers
+    /// both (a short convolution's state, its window).
+    pub fn write_row_runs<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        dst: BufferId,
+        src: BufferId,
+        runs: &[(usize, usize, usize)],
+    ) -> Result<(), TtError> {
+        let (td, ts) = (self.get(dst)?.clone(), self.get(src)?.clone());
+        s.write_row_runs(&td, &ts, runs).map_err(TtError::from)
+    }
+
     /// [`Session::scatter_row_segments_into`]: a 32-bit table, or a BF16 one (a BF16 KV cache);
     /// a BFP one refused.
     pub fn scatter_row_segments_into<T: tt_device::Transport>(
@@ -2215,6 +2318,72 @@ impl DramBuffers {
             .fold_row(self.get(a)?, dims, fill)
             .map_err(TtError::from)?;
         Ok(self.insert(out))
+    }
+
+    pub fn spread_cols<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if self.bf16.contains_key(&a) {
+            return Err(TtError::Device(
+                "a column spread of BF16 storage: 32-bit datums only".into(),
+            ));
+        }
+        let out = s.spread_cols(self.get(a)?).map_err(TtError::from)?;
+        Ok(self.insert(out))
+    }
+
+    pub fn eltwise_spread<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        op: tt_kernels::tensor::Eltwise,
+        a: BufferId,
+        b: Option<BufferId>,
+        c: Option<BufferId>,
+        spread: [usize; 2],
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let ta = self.get(a)?.clone();
+        let tb = b.map(|b| self.get(b).cloned()).transpose()?;
+        let tc = c.map(|c| self.get(c).cloned()).transpose()?;
+        let out = s
+            .eltwise3_spread(op, &ta, tb.as_ref(), tc.as_ref(), spread)
+            .map_err(TtError::from)?;
+        Ok(self.insert(out))
+    }
+
+    /// One row's runs of `a` as the rows of a new buffer (`Session::split_row`): any 32-bit
+    /// buffer or BF16, bit for bit.
+    pub fn split_row<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        split: tt_kernels::tensor::RowSplit,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let t = self.operand(a)?;
+        let out = s.split_row(&t, split).map_err(TtError::from)?;
+        Ok(self.insert_any(out))
+    }
+
+    /// `[rows, cols]` of the one-tile-row buffer `a` from column `first_col`, a view to be read
+    /// (`DramTensor::read_view`): freeing it frees nothing, and `a`'s padding claim stays.
+    pub fn read_view(
+        &mut self,
+        a: BufferId,
+        first_col: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if self.is_bfp(a) {
+            return Err(TtError::Device(
+                "a read view of a BFP buffer: its padding is zero by construction".into(),
+            ));
+        }
+        let v = self
+            .operand(a)?
+            .read_view(first_col, rows, cols)
+            .map_err(TtError::from)?;
+        Ok(self.insert_any(v))
     }
 
     pub fn copy_blocks<T: tt_device::Transport>(
@@ -2446,7 +2615,7 @@ impl DramBuffers {
         Ok(self.insert(c))
     }
 
-    pub fn l2_clip_factor<T: tt_device::Transport>(
+    pub fn l2_clip<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
         a: BufferId,
@@ -2455,9 +2624,7 @@ impl DramBuffers {
         cap: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let ta = self.get(a)?.clone();
-        let c = s
-            .l2_clip_factor(&ta, eps, scale, cap)
-            .map_err(TtError::from)?;
+        let c = s.l2_clip(&ta, eps, scale, cap).map_err(TtError::from)?;
         Ok(self.insert(c))
     }
 
@@ -2470,6 +2637,59 @@ impl DramBuffers {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (tx, tm) = (self.get(x)?.clone(), self.get(mask)?.clone());
         let c = s.softmax_rows(&tx, &tm, scale).map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    pub fn softmax_short<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        x: BufferId,
+        scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let tx = self.get(x)?.clone();
+        let c = s.softmax_short(&tx, scale).map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    pub fn pick_normalize<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        x: BufferId,
+        ids: BufferId,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (tx, ti) = (self.get(x)?.clone(), self.get(ids)?.clone());
+        let c = s
+            .pick_normalize(&tx, &ti, eps, scale)
+            .map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    pub fn top_k_pick_normalize<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        select: BufferId,
+        source: BufferId,
+        k: usize,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
+        let (ts, tx) = (self.get(select)?.clone(), self.get(source)?.clone());
+        let (ids, w) = s
+            .top_k_pick_normalize(&ts, &tx, k, eps, scale)
+            .map_err(TtError::from)?;
+        Ok([self.insert(ids), self.insert(w)])
+    }
+
+    pub fn sum_products<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        w: BufferId,
+        x: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (tw, tx) = (self.get(w)?.clone(), self.get(x)?.clone());
+        let c = s.sum_products_rows(&tw, &tx).map_err(TtError::from)?;
         Ok(self.insert(c))
     }
 
@@ -4522,21 +4742,94 @@ pub(crate) fn rms_stat(device: TtDevice, a: BufferId, eps: f32) -> (BufferId, [u
     )
 }
 
-/// Each row's L2 clip factor, `[rows, 1]` F32 (`Engine::l2_clip_factor`), without waiting.
-pub(crate) fn l2_clip_factor(
+/// Burn's plain softmax over each row of `x` (of `x * scale`, where given), `x`'s dims, F32, as
+/// one op (`Engine::softmax_short`), without waiting.
+pub(crate) fn softmax_short(
+    device: TtDevice,
+    x: BufferId,
+    scale: Option<f32>,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "softmax_short",
+        device,
+        dims_of(x),
+        move || match scale {
+            Some(s) => format!("plain softmax over short rows, scale {s:e}"),
+            None => "plain softmax over short rows".to_string(),
+        },
+        move |engine, ids| engine.softmax_short(ids.get(x)?, scale),
+    )
+}
+
+/// A router's weights from its picks, `ids`' dims, F32 (`Engine::pick_normalize`), without
+/// waiting.
+pub(crate) fn pick_normalize(
+    device: TtDevice,
+    x: BufferId,
+    picks: BufferId,
+    eps: Option<f32>,
+    scale: Option<f32>,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "pick_normalize",
+        device,
+        dims_of(picks),
+        || "a router's picks normalised".to_string(),
+        move |engine, ids| engine.pick_normalize(ids.get(x)?, ids.get(picks)?, eps, scale),
+    )
+}
+
+/// A router's choice and weights, `[rows, k]` I32 and F32 (`Engine::top_k_pick_normalize`),
+/// without waiting.
+pub(crate) fn top_k_pick_normalize(
+    device: TtDevice,
+    select: BufferId,
+    source: BufferId,
+    k: usize,
+    eps: Option<f32>,
+    scale: Option<f32>,
+) -> [(BufferId, [usize; 2]); 2] {
+    let rows = dims_of(select)[0];
+    let made = submit_many(
+        "top_k_pick_normalize",
+        device,
+        vec![[rows, k], [rows, k]],
+        move || format!("a top-{k} of {rows} rows and its picks normalised"),
+        move |engine, ids| {
+            engine
+                .top_k_pick_normalize(ids.get(select)?, ids.get(source)?, k, eps, scale)
+                .map(Vec::from)
+        },
+    );
+    [made[0], made[1]]
+}
+
+/// A router's scores, `[1, w.cols]`, F32 (`Engine::sum_products`), without waiting.
+pub(crate) fn sum_products(device: TtDevice, w: BufferId, x: BufferId) -> (BufferId, [usize; 2]) {
+    let cols = dims_of(w)[1];
+    submit(
+        "sum_products",
+        device,
+        [1, cols],
+        || "a column's products with a matrix summed over rows".to_string(),
+        move |engine, ids| engine.sum_products(ids.get(w)?, ids.get(x)?),
+    )
+}
+
+/// An L2 clip of each row, `a`'s dims, F32 (`Engine::l2_clip`), without waiting.
+pub(crate) fn l2_clip(
     device: TtDevice,
     a: BufferId,
     eps: f32,
     scale: f32,
     cap: f32,
 ) -> (BufferId, [usize; 2]) {
-    let [rows, _] = dims_of(a);
     submit(
-        "l2_clip_factor",
+        "l2_clip",
         device,
-        [rows, 1],
+        dims_of(a),
         move || format!("eps {eps:e}, scale {scale:e}, cap {cap:e}"),
-        move |engine, ids| engine.l2_clip_factor(ids.get(a)?, eps, scale, cap),
+        move |engine, ids| engine.l2_clip(ids.get(a)?, eps, scale, cap),
     )
 }
 
@@ -4934,6 +5227,81 @@ pub(crate) fn fold_row(
         dims,
         || "a resident row".into(),
         move |engine, ids| engine.fold_row(ids.get(a)?, dims, fill),
+    )
+}
+
+/// `a` (`[rows, k]`, 32-bit) laid out as a column-block operand on the card
+/// (`Session::spread_cols`): a new buffer of `dims` (`[ceil(rows / 32) k 32, 32]`), named
+/// before the job runs.
+pub(crate) fn spread_cols(
+    device: TtDevice,
+    a: BufferId,
+    dims: [usize; 2],
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "spread_cols",
+        device,
+        dims,
+        || "a column spread".into(),
+        move |engine, ids| engine.spread_cols(ids.get(a)?),
+    )
+}
+
+/// [`chain_op`] where `b` or `c` is a column-block operand of `spread`'s tiles a block
+/// (`Session::eltwise3_spread`), without waiting: the result is `dims`, `a`'s matrix.
+pub(crate) fn eltwise_spread(
+    device: TtDevice,
+    op: tt_kernels::tensor::Eltwise,
+    a: BufferId,
+    b: Option<BufferId>,
+    c: Option<BufferId>,
+    spread: [usize; 2],
+    dims: [usize; 2],
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "eltwise",
+        device,
+        dims,
+        move || format!("element-wise {:#x} over column blocks", op.kind),
+        move |engine, ids| {
+            let b = b.map(|b| ids.get(b)).transpose()?;
+            let c = c.map(|c| ids.get(c)).transpose()?;
+            engine.eltwise_spread(op, ids.get(a)?, b, c, spread)
+        },
+    )
+}
+
+/// One row's runs of `a` as the rows of a new buffer on the card (`Session::split_row`), without
+/// waiting: a head split, spread over the source tiles.
+pub(crate) fn split_row(
+    device: TtDevice,
+    a: BufferId,
+    s: tt_kernels::tensor::RowSplit,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "split_row",
+        device,
+        [s.rows, s.w],
+        || "split row".into(),
+        move |engine, ids| engine.split_row(ids.get(a)?, s),
+    )
+}
+
+/// `[rows, cols]` of the one-tile-row buffer `a` from column `first_col` as a view to be read
+/// (`DramTensor::read_view`), without waiting: no job.
+pub(crate) fn read_view(
+    device: TtDevice,
+    a: BufferId,
+    first_col: usize,
+    rows: usize,
+    cols: usize,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "read_view",
+        device,
+        [rows, cols],
+        move || format!("read view of columns {first_col}..{}", first_col + cols),
+        move |engine, ids| engine.read_view(ids.get(a)?, first_col, rows, cols),
     )
 }
 
@@ -5337,7 +5705,7 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.rms(&mut *self.session, a, eps)
     }
-    fn l2_clip_factor(
+    fn l2_clip(
         &mut self,
         a: BufferId,
         eps: f32,
@@ -5345,7 +5713,7 @@ where
         cap: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.l2_clip_factor(&mut *self.session, a, eps, scale, cap)
+        bufs.l2_clip(&mut *self.session, a, eps, scale, cap)
     }
     fn softmax_rows(
         &mut self,
@@ -5355,6 +5723,43 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.softmax_rows(&mut *self.session, x, mask, scale)
+    }
+    fn softmax_short(
+        &mut self,
+        x: BufferId,
+        scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.softmax_short(&mut *self.session, x, scale)
+    }
+    fn pick_normalize(
+        &mut self,
+        x: BufferId,
+        ids: BufferId,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.pick_normalize(&mut *self.session, x, ids, eps, scale)
+    }
+    fn sum_products(
+        &mut self,
+        w: BufferId,
+        x: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.sum_products(&mut *self.session, w, x)
+    }
+    fn top_k_pick_normalize(
+        &mut self,
+        select: BufferId,
+        source: BufferId,
+        k: usize,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.top_k_pick_normalize(&mut *self.session, select, source, k, eps, scale)
     }
     fn rms_norm(
         &mut self,
@@ -5579,6 +5984,39 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.fold_row(&mut *self.session, a, dims, fill)
     }
+    fn spread_cols(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.spread_cols(&mut *self.session, a)
+    }
+    fn eltwise_spread(
+        &mut self,
+        op: tt_kernels::tensor::Eltwise,
+        a: BufferId,
+        b: Option<BufferId>,
+        c: Option<BufferId>,
+        spread: [usize; 2],
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.eltwise_spread(&mut *self.session, op, a, b, c, spread)
+    }
+    fn split_row(
+        &mut self,
+        a: BufferId,
+        s: tt_kernels::tensor::RowSplit,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.split_row(&mut *self.session, a, s)
+    }
+    fn read_view(
+        &mut self,
+        a: BufferId,
+        first_col: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.read_view(a, first_col, rows, cols)
+    }
     fn gather_rows(
         &mut self,
         sources: &[BufferId],
@@ -5654,6 +6092,15 @@ where
     ) -> Result<(), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.scatter_row_segments_into(&mut *self.session, table, indices, values)
+    }
+    fn write_row_runs(
+        &mut self,
+        table: BufferId,
+        src: BufferId,
+        runs: &[(usize, usize, usize)],
+    ) -> Result<(), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.write_row_runs(&mut *self.session, table, src, runs)
     }
     fn device_traffic(&mut self) -> Option<tt_device::Traffic> {
         Some(self.session.device().traffic())
@@ -6022,13 +6469,44 @@ fn write_rows_in_place(
             None => engine.scatter_row_segments_into(table, indices, values),
         }
     })?;
+    Ok(next_generation(table))
+}
+
+/// `table`'s write generation after one more write in place.
+fn next_generation(table: BufferId) -> u64 {
     let mut g = locked(&GENERATIONS);
     let n = g
         .get_or_insert_with(Default::default)
         .entry(table)
         .or_insert(0);
     *n += 1;
-    Ok(*n)
+    *n
+}
+
+/// [`Engine::write_row_runs`] into `table`, a state of the open capture ([`donate`]), in place:
+/// a short convolution's state advanced by the step, its window's rows over its own. Returns
+/// the write's generation of `table`, as [`scatter_rows_into`] does. An engine's refusal (a
+/// state placed in parts on two cards) is returned before anything runs.
+pub(crate) fn write_row_runs_into(
+    device: TtDevice,
+    table: BufferId,
+    src: BufferId,
+    runs: Vec<(usize, usize, usize)>,
+) -> Result<u64, TtError> {
+    if donated_since(table).is_none() {
+        return Err(TtError::Device(format!(
+            "buffer {table} is not state of the open capture: it is not written in place"
+        )));
+    }
+    run(device, move |engine, ids| {
+        // As `write_rows_in_place`: a failed capture is refused at its end, the write skipped.
+        if engine.capture_failed() {
+            return Ok(());
+        }
+        ids.healthy()?;
+        engine.write_row_runs(ids.get(table)?, ids.get(src)?, &runs)
+    })?;
+    Ok(next_generation(table))
 }
 
 pub fn copy_into(device: TtDevice, src: BufferId, dst: BufferId) -> Result<(), TtError> {
@@ -6613,7 +7091,7 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         let bufs = &mut self.buffers;
         bufs.rms(self.fabric.chips[0].session(), a, eps)
     }
-    fn l2_clip_factor(
+    fn l2_clip(
         &mut self,
         a: BufferId,
         eps: f32,
@@ -6621,7 +7099,7 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         cap: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
-        bufs.l2_clip_factor(self.fabric.chips[0].session(), a, eps, scale, cap)
+        bufs.l2_clip(self.fabric.chips[0].session(), a, eps, scale, cap)
     }
     fn softmax_rows(
         &mut self,
@@ -6631,6 +7109,50 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
         bufs.softmax_rows(self.fabric.chips[0].session(), x, mask, scale)
+    }
+    fn softmax_short(
+        &mut self,
+        x: BufferId,
+        scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.softmax_short(self.fabric.chips[0].session(), x, scale)
+    }
+    fn pick_normalize(
+        &mut self,
+        x: BufferId,
+        ids: BufferId,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.pick_normalize(self.fabric.chips[0].session(), x, ids, eps, scale)
+    }
+    fn sum_products(
+        &mut self,
+        w: BufferId,
+        x: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.sum_products(self.fabric.chips[0].session(), w, x)
+    }
+    fn top_k_pick_normalize(
+        &mut self,
+        select: BufferId,
+        source: BufferId,
+        k: usize,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
+        let bufs = &mut self.buffers;
+        bufs.top_k_pick_normalize(
+            self.fabric.chips[0].session(),
+            select,
+            source,
+            k,
+            eps,
+            scale,
+        )
     }
     fn rms_norm(
         &mut self,
@@ -6863,6 +7385,40 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
             .fold_row(self.fabric.chips[0].session(), a, dims, fill)
     }
 
+    fn spread_cols(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.buffers.spread_cols(self.fabric.chips[0].session(), a)
+    }
+
+    fn eltwise_spread(
+        &mut self,
+        op: tt_kernels::tensor::Eltwise,
+        a: BufferId,
+        b: Option<BufferId>,
+        c: Option<BufferId>,
+        spread: [usize; 2],
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.buffers
+            .eltwise_spread(self.fabric.chips[0].session(), op, a, b, c, spread)
+    }
+
+    fn split_row(
+        &mut self,
+        a: BufferId,
+        s: tt_kernels::tensor::RowSplit,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.buffers.split_row(self.fabric.chips[0].session(), a, s)
+    }
+
+    fn read_view(
+        &mut self,
+        a: BufferId,
+        first_col: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.buffers.read_view(a, first_col, rows, cols)
+    }
+
     fn gather_rows(
         &mut self,
         sources: &[BufferId],
@@ -6947,6 +7503,15 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     ) -> Result<(), TtError> {
         let bufs = &mut self.buffers;
         bufs.scatter_row_segments_into(self.fabric.chips[0].session(), table, indices, values)
+    }
+    fn write_row_runs(
+        &mut self,
+        table: BufferId,
+        src: BufferId,
+        runs: &[(usize, usize, usize)],
+    ) -> Result<(), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.write_row_runs(self.fabric.chips[0].session(), table, src, runs)
     }
     fn mesh_execution(&mut self) -> Option<tt_kernels::shard::FabricExecution> {
         Some(self.fabric.execution().clone())

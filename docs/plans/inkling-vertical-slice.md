@@ -206,6 +206,9 @@ counted separately, and only where its bytes go away.
     boundary inside a run gives that ordering today; inside one op it is unexercised.
   - Build on C4's chain operand once it lands.
 - [ ] The packed `h` written by the epilogue, so `down` reads it with no pack entry.
+- [x] ~~L1: the routed tile op's epilogue (the MoE glue on the tiles the unit wrote)~~: **built and killed 2026-12-09**,
+  one card -0.31%, two cards +0.06% (failed-approaches; branch `worktree-agent-a14b0b7768a5aa8a6`, never merged). One
+  entry a visit, as predicted; worth retrying only inside a whole visit as one joined op.
 - [ ] The router: top-k and the id remap (two cards) in one op; the scores stay a separate reduction.
 - [ ] The model ABBA of the whole chain against the prediction in section 5. The second workload is Qwen4's MoE visit,
   which uses the same `routed_experts`.

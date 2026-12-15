@@ -735,32 +735,11 @@ impl TtTensor {
                 if let Some(v) = &self.cell.strided {
                     v.src.current();
                     let shape = self.cell.shape.to_vec();
-                    if let Some(moves) = v.tile_moves(&shape, &shape) {
-                        let (id, dims) =
-                            server::copy_blocks(self.device, v.src.buffer.id, moves, [rows, cols]);
-                        return DramRef {
-                            buffer: Arc::new(Buffer {
-                                id,
-                                device: self.device,
-                                rows: dims[0],
-                                cols: dims[1],
-                                parent: None,
-                                storage: crate::storage::StorageFormat::F32,
-                                plain: Default::default(),
-                            }),
-                            transposed: false,
-                            generation: 0,
-                        };
-                    }
-                    let sources = (0..self.cell.shape.num_elements())
-                        .map(|f| v.at(&shape, f))
-                        .collect();
-                    let (id, dims) =
-                        server::repack(self.device, v.src.buffer.id, sources, [rows, cols]);
-                    return DramRef {
+                    let device = self.device;
+                    let owned = |(id, dims): (BufferId, [usize; 2])| DramRef {
                         buffer: Arc::new(Buffer {
                             id,
-                            device: self.device,
+                            device,
                             rows: dims[0],
                             cols: dims[1],
                             parent: None,
@@ -770,6 +749,46 @@ impl TtTensor {
                         transposed: false,
                         generation: 0,
                     };
+                    // E3a (`views::split_row_on`): a moved row or a read view where the view is one.
+                    let moves_rows = crate::views::split_row_on()
+                        && v.src.buffer.storage == crate::storage::StorageFormat::F32;
+                    if let Some((first, r, c)) = v.row_prefix(&shape).filter(|_| moves_rows) {
+                        // The same slots, nothing copied; the source kept alive by the view.
+                        let (id, dims) = server::read_view(device, v.src.buffer.id, first, r, c);
+                        return DramRef {
+                            buffer: Arc::new(Buffer {
+                                id,
+                                device,
+                                rows: dims[0],
+                                cols: dims[1],
+                                parent: Some(v.src.buffer.clone()),
+                                storage: crate::storage::StorageFormat::F32,
+                                plain: Default::default(),
+                            }),
+                            transposed: false,
+                            generation: v.src.generation,
+                        };
+                    }
+                    if let Some(moves) = v.tile_moves(&shape, &shape) {
+                        return owned(server::copy_blocks(
+                            device,
+                            v.src.buffer.id,
+                            moves,
+                            [rows, cols],
+                        ));
+                    }
+                    if let Some(s) = v.row_split(&shape, &shape).filter(|_| moves_rows) {
+                        return owned(server::split_row(device, v.src.buffer.id, s));
+                    }
+                    let sources = (0..self.cell.shape.num_elements())
+                        .map(|f| v.at(&shape, f))
+                        .collect();
+                    return owned(server::repack(
+                        device,
+                        v.src.buffer.id,
+                        sources,
+                        [rows, cols],
+                    ));
                 }
                 // The host's copies of the values on their way up; the upload itself runs on the
                 // device's server thread.

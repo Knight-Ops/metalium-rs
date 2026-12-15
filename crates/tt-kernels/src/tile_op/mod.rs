@@ -39,7 +39,7 @@ mod sfpu;
 
 pub(crate) use matmul::matmul;
 pub use reduce::reduce;
-pub use sfpu::{cast, eltwise, eltwise_as};
+pub use sfpu::{cast, eltwise, eltwise_as, eltwise_spread};
 
 /// Apply a decision of the L2 graph's passes ([`crate::graph::Decision`]). G0 has none to apply.
 fn apply(d: crate::graph::Decision) {
@@ -150,8 +150,21 @@ impl Iter {
 /// none, the operand's one tile along it read for every index (a broadcast).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Dim {
-    Iter { iter: usize, wrap: Option<usize> },
+    Iter {
+        iter: usize,
+        wrap: Option<usize>,
+    },
     Fixed,
+    /// Rows of a **column-block** operand (with `cols: Dim::Fixed`, its one tile column) over an
+    /// element-wise domain of two parallel iterators: the domain's item `(i, j)` reads the
+    /// operand's tile row `i (ct / by) + j / by` (`ct` the domain's tile columns, a multiple of
+    /// `by`): each of its tiles stands beside `by` consecutive tiles of one of the domain's tile
+    /// rows. A per-row value for each block of `by` tile columns (a mixture-of-experts layer's
+    /// weight for each expert's block, `tensor::spread_cols`'s layout), read as the mover's
+    /// column broadcast counts it over a grid `by` tiles wide (`record::READ_RUN_COL_AS_IT_LIES`).
+    Blocks {
+        by: usize,
+    },
 }
 
 impl Dim {
@@ -162,7 +175,7 @@ impl Dim {
     fn iter(self) -> Option<usize> {
         match self {
             Dim::Iter { iter, .. } => Some(iter),
-            Dim::Fixed => None,
+            Dim::Fixed | Dim::Blocks { .. } => None,
         }
     }
 }
@@ -314,6 +327,16 @@ pub trait Microkernel {
         let _ = o;
         false
     }
+    /// Over how many channels operand `o`, transposed and one tile row of an interleaved tensor
+    /// whose `K` tiles start on a channel boundary, lies in the body's slots a channel's run after
+    /// another (`K` tile `kk` at slot `(kk % n) * (K / n) + kk / n`), so that its gathers read it a
+    /// run a request (`tensor::channel_runs`); `None`, in `K` order. The lowering reads it so
+    /// where this says so, and only there: the body's kernels and the mover must agree on the
+    /// order.
+    fn channel_runs(&self, o: usize) -> Option<usize> {
+        let _ = o;
+        None
+    }
     /// Whether operand `o`'s slots keep its tiles from a unit's run to its next, so that a run
     /// needing the same tiles in the same slots reads none.
     fn holds(&self, o: usize) -> bool {
@@ -437,6 +460,9 @@ impl TileOp {
                              domain"
                         )));
                     }
+                }
+                if d == (Dim::Blocks { by: 0 }) {
+                    return Err(TensorError::Shape("column blocks of 0 tiles".into()));
                 }
             }
         }

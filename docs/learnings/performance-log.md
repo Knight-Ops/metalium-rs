@@ -12,6 +12,23 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: slice 5, residency classes near in ops in separate bytes, kept](#inkling-2-mini-slice-5-residency-classes-near-in-ops-in-separate-bytes-kept-2026-12-14-cards-0-and-1) | 2026-12-14 | residency's repair pass after the fit: a class off the bytes of any class within 2 ops of its lifetimes, where the region has room; reuse-held barriers 477 -> 90: one card -2.07% (56.2 ms), two -2.06% (61.5), prefill -0.02%, Qwen3.5-4B decode -0.28% / -0.11% |
+| [Inkling 2 Mini: slice 4, the mixes' scaled short softmax over live rows, kept](#inkling-2-mini-slice-4-the-mixes-scaled-short-softmax-over-live-rows-kept-2026-12-13-cards-0-and-1) | 2026-12-13 | attention residual scores' softmax over one 4-row group's live rows, its scale in L1 and joined by `SCALED_SOFTMAX`: one card -1.32% (57.3 ms), two -1.25% (62.7), prefill -0.12% |
+| [Inkling 2 Mini: slice 2, norm rows moved, not repacked, kept](#inkling-2-mini-slice-2-norm-rows-moved-not-repacked-kept-2026-12-11-cards-0-and-1) | 2026-12-11 | the gates' norm of their input made once a visit; a row of a multi-row result moved as a row with its packed twin, not repacked: one card -0.98% (58.1 ms), two -1.06% (63.5), prefill -0.77% |
+| [Inkling 2 Mini: card B4, a one-query step's position bias from gathered profile rows, kept](#inkling-2-mini-card-b4-a-one-query-steps-position-bias-from-gathered-profile-rows-kept-2026-12-11-cards-0-and-1) | 2026-12-11 | each attention layer's decode bias a gather of its keys' profile rows and one product, not a table, two transposes and a select: one card -2.09% (58.6 ms), two -1.73% (64.1), prefill +0.06% |
+| [Inkling 2 Mini: card B3, a pass's message inputs made once, killed](#inkling-2-mini-card-b3-a-passs-message-inputs-made-once-killed-2026-12-11-cards-0-and-1) | 2026-12-11 | the message queries a parameter made at load, the previous pass's states stacked once a pass: -0.39% one card, -0.35% two, under the 1% line |
+| [Inkling 2 Mini: card B2, head splits as a row move, kept](#inkling-2-mini-card-b2-head-splits-as-a-row-move-kept-2026-12-11-cards-0-and-1) | 2026-12-11 | E3a retried after C4 and E2': the per-element repack before each head's L2 clip and norm a row move joined into its producer; one card -4.28% (59.8 ms), two -4.16% (65.2), prefill -0.66%; card B1 (the pick's normalisation as one kernel) killed, -0.28% |
+| [Inkling 2 Mini: slice 1, the router joined, kept](#inkling-2-mini-slice-1-the-router-joined-kept-2026-12-11-cards-0-and-1) | 2026-12-11 | the scores as one chunked op read in channel spans, top-k with the pick as one, `INDEX_PICK` k columns over many tiles: one card -1.56% (62.49 ms), two -1.16% (67.95), the 56-token prefill -1.77% |
+| [Inkling 2 Mini: what a kept barrier costs, and the sparse-wait what-if](#inkling-2-mini-what-a-kept-barrier-costs-and-the-sparse-wait-what-if-2026-12-10-cards-0-and-1) | 2026-12-10 | `TT_BARRIER_PRUNE=0` ABBA: +2.59 ms one card, +3.08 two: ~1.5 us a kept barrier; sparse waits bounded at 0.6-1.2 ms |
+| [Inkling 2 Mini: C2u, a router's picks and their normalisation as one op, kept](#inkling-2-mini-c2u-a-routers-picks-and-their-normalisation-as-one-op-kept-2026-12-10-cards-0-and-1) | 2026-12-10 | the pick, the sum, `+eps`, the division and the scale in one job a tile row: one card -1.54% (64.11 ms), two -1.14% (69.29) |
+| [Inkling 2 Mini: C2s, the mixes' scores read `S` a channel's run a request, kept](#inkling-2-mini-c2s-the-mixes-scores-read-s-a-channels-run-a-request-kept-2026-12-10-cards-0-and-1) | 2026-12-10 | 16 KiB runs instead of a tile a request for a one-row product's interleaved `B`: one card -1.19% (65.07 ms), two -1.03% (70.14) |
+| [Inkling 2 Mini: C2r, the residual mixes' softmax as one op, kept](#inkling-2-mini-c2r-the-residual-mixes-softmax-as-one-op-kept-2026-12-10-cards-0-and-1) | 2026-12-10 | Burn's plain short-row softmax in one job a tile row, its padding zeroed by a mask: one card -3.19% (65.84 ms), two -2.75% (71.01) |
+| [Inkling 2 Mini: C2', a ragged row gather zeroes its padding, kept](#inkling-2-mini-c2-a-ragged-row-gather-zeroes-its-padding-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | The gather writes zero padding rows and claims `Pad::Zero`, so `P S`'s refill entry goes: one card -2.55%, two -2.53% |
+| [Inkling 2 Mini: C8, the short convolution's state shifted in place, kept](#inkling-2-mini-c8-the-short-convolutions-state-shifted-in-place-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | One row-run write over the state's own buffer replaces the repack and copy back: one card -1.88%, two -1.73% |
+| [Inkling 2 Mini: P0, split-phase barriers, kept](#inkling-2-mini-p0-split-phase-barriers-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | B arrives at a barrier at once and runs the next entry's control under the release: one card -2.73% (71.19 ms), two -2.64% (76.32) |
+| [Inkling 2 Mini: E1, every one-row result writes its packed twin, kept](#inkling-2-mini-e1-every-one-row-result-writes-its-packed-twin-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | one card -1.77% (73.96 ms), two -1.77% (79.06); the combined tree first measured: 75.29 / 80.48 ms before E1 |
+| [Inkling 2 Mini: E2', a small multi-row norm as one op, kept; E3a killed](#inkling-2-mini-e2-a-small-multi-row-norm-as-one-op-kept-e3a-killed-2026-12-09-cards-0-and-1) | 2026-12-09 | the statistic and its apply in one job a tile row: one card -1.22%, two -1.17%, Qwen3.5-4B -1.77% (64 entries); head splits as a spread row move -0.88%, killed |
+| [Inkling 2 Mini: C4, the MoE glue as one element-wise op, kept](#inkling-2-mini-c4-the-moe-glue-as-one-element-wise-op-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | column-block operands, a spread scale and a routed product reading its packed twin: one card -3.18%, two cards -3.46%; the first version's +1.5% traced to the L2 clip's fuser and fixed |
 | [Qwen4-35B-A3B: the loop's baseline profile](#qwen4-35b-a3b-the-loops-baseline-profile-2026-12-09-cards-0-and-1) | 2026-12-09 | 76.8 / 75.9 ms a step on two cards profiled and ablated: floor 10%, ~3,120-3,209 entries, the hyper-connection reads and writes 37%; a read's tail is `inject` on one unit; `Tt` loses 6.2 ms in the q / k widening; a coupled valley; ranked cards in qwen4-loop.md |
 | [Inkling 2 Mini: the vertical slice's first proof, kept](#inkling-2-mini-the-vertical-slices-first-proof-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | a visit's routed gate and up as one joined op, bit for bit: one card -1.67%, two cards 85.42 -> 83.89 ms (-1.79%); on by default |
 | [Inkling 2 Mini: C6, the KV write as one op, kept](#inkling-2-mini-c6-the-kv-write-as-one-op-kept-2026-12-09-cards-0-and-1) | 2026-12-09 | a decode step's keys and values written as a row's segments, no repack: two cards 85.41 -> 83.44 ms (-2.31%), one card -2.47%, Qwen3.5-4B -0.43% (8 entries), the 1.7B inside 0.5%; kept under the 1% line |
@@ -254,6 +271,7 @@ the top). Use each section's own date, and this table for the chronology.
 
 | Date | Run | Change | Scoreboard effect |
 |---|---|---|---|
+| 2026-12-10 | `1796919699`, `1796920039`, `1796920294`, `1796920567`, `1796920784`, `1796920943`; profiles `1796921144`, `1796922099` (cards 0 and 1, `inkling-loop` `20d5481`) | Inkling 2 Mini stall dossier after the loop's stop rule ([plan](../plans/inkling-loop.md) 1.7), performance contract: step 64.087 one card BFP4 / 69.276 two BFP8; weights free -10.38 (-16.2%) / -13.59 (-19.6%); small element-wise ops free -8.96 (-14.0%) / -8.27 (-11.9%); 53.7 / 55.7 ms is not the weight stream, and of it host edges <0.4 ms, exchanges 0.17, unit imbalance 1.2: the rest is ~3,100 ops a step at ~18 us (barrier and control 29.7% / 27.8% of spans). Dispatch density is the first co-design contract | none (probes, timing only) |
 | 2026-12-05 | `1796430918`; `1796433171`, `1796434790`, `1796446713`; `1796436451`; `1796438444` (cards 0 and 1, `qwen4-35b`) | Qwen4-35B-A3B on two cards ([plan](../plans/qwen4-35b-a3b.md) phase 5), performance contract, BFP8 experts dealt by id, traced on `TtBackend`: four layers on two cards bit for bit their one-card oracle (309 s); all 40 layers **81.9-82.0 ms** a decode step (median of 31; `1796446713` the same to the digit), prompts 1.6-1.9 s, top-1 94.53% / top-5 100% against HuggingFace, PCC 0.993082 against burn-flex's emulation; the reference contract's arithmetic on the same stored values 0.992340 (the floor's baseline: routing near-ties, [operating notes](silicon-operating-notes.md#qwen4-35b-a3b-on-two-cards-gddr-the-caches-placement-and-the-distance-from-burn-flex-2026-12-05-cards-0-and-1)). One card, first four layers (`step305_qwen4`): 13.1 ms a step traced, 523 ms a token eager under the reference contract | New row: Qwen4-35B-A3B on two cards |
 | 2026-12-01 | `1796090854`, `1796091605` (profiles); `1796095852`, `1796096354`, `1796096858`, `1796097385` (ABBA); `1796093845`, `1796095055`, `1796098245`, `1796099447` (gates) (cards 0 and 1, `tp-inkling`) | T5's index window in the B mover (experts dealt by expert read only a card's own; `GATHER_INDEXED` windows, zero-filled `B` in L1): profiled first, the step bound by op count (~3,700 ops a card, ~21 us each; routed products 1.32x an op for 1.89x the bytes). ABBA, Inkling BFP8 on two cards, `Tt`, performance contract: **window 92.78 / 92.85 ms against the remap's 91.04 / 90.98 (+1.8 ms)**, predicted -2 to -4, kill below 1.5 ms gain: **killed**, deleted. Multi-slot fills: BFP4 `TtBackend` 106.91 against 105.63, BFP8 `Tt` wrong (not found). `step280` 3/3, `step12_mnist` 8/8 with it ([plan](../plans/tensor-parallelism.md) T5; [failed-approaches](failed-approaches.md)) | None: the T5 row stands at 90.75 |
 | 2026-12-01 | `1796083701`; `1796084511`; `1796082469` (cards 0 and 1, `tp-inkling` `1d68380`) | T5, Inkling 2 Mini on two cards, first form (experts dealt by id as `[E0..63, Z]` / `[E64..127, Z]`, each card's routed `down` a `K` half summed card 0's first, the rest replicated), performance contract, traced: **BFP8 experts on `Tt` 90.75 ms** a step (median of 31) against one card's BFP4 on `Tt` 79.70 (`inkling_traced_generation`, the same day): +13.9%, predicted ~87 (80-95), kill above 110: kept. Quality with BFP8: top-1 99.22%, top-5 100% against HuggingFace, PCC 0.999372 (least 0.9919) against burn-flex's emulated BFP8 model. BFP4 on two cards on `TtBackend` 105.63 ms, its one-card oracle 107.80, every teacher-forced logit row bit for bit. Load ~280 s a run, traces 200-370 s. On `Tt` the oracle differs from two cards (the prelude probe `1796081890`/`1796082099`: a context-dependent sigmoid fusion) ([plan](../plans/tensor-parallelism.md) T5) | New row: Inkling on two cards, BFP8 |
@@ -526,6 +544,377 @@ All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
 
+## Inkling 2 Mini: slice 5, residency classes near in ops in separate bytes, kept (2026-12-14, cards 0 and 1)
+
+Loop 2's slice 5 (`slot-gap`, [spec and result](../plans/inkling-codesign-loop/slice-5-slot-gap.md), row N3 of
+[inkling-codesign-loop.md](../plans/inkling-codesign-loop.md)). Planned residency's first fit lets two classes share
+bytes when one's lifetime ends just before the other's starts. The op writing the second then waits on a barrier
+for the first one's last readers on other units: a write-after-read hazard that the GDDR round trip used to hide. In the
+decode trace, 463 of the 477 barriers held only by a reused slot were such L1 pairs (1,322 pairs one op apart in the
+applied plan). A gap required in the fit itself needs about 137 KB against the 96 KB budget and falls back to the plain
+fit. **A repair pass after the fit** does fit: each class (earliest first) sharing bytes with a class whose lifetimes
+come within 2 ops of its own moves to the lowest place clear of every class near it, only where that place ends within
+the budget (`tt-kernels::residency::repair`, by `first_fit`'s op buckets; the reference planners run an every-pair
+version and stay equal plan for plan). Nothing leaves L1; only addresses change.
+
+Performance contract, B A A B on `f97b3d8` (the A/B knob, deleted at landing `964b759`); tokens identical in every
+run (`a9821fbb` one card, `aff9739b` two):
+
+| Configuration | Runs (B / A) | Slice / base | Change |
+|---|---|--:|--:|
+| one card, BFP4 experts, card 0 | `1797268809`, `1797269381` / `1797268999`, `1797269191` | 56.140 / 56.166 against 57.342 / 57.335 ms | **-1.185 ms (-2.07%)** |
+| two cards, BFP8 experts, `tp:0,1` | `1797269615`, `1797270475` / `1797269902`, `1797270188` | 61.424 / 61.521 against 62.765 / 62.763 ms | **-1.291 ms (-2.06%)** |
+| 56-token prefill, one card | the one-card runs | 1,983.9 against 1,984.3 ms | -0.02% |
+| Qwen3.5-4B decode, 32 / 256-token prompt, card 0 | `1797270972`, `1797271602` / `1797271197`, `1797271411` | 29.152 / 29.640 against 29.234 / 29.673 ms | -0.28% / -0.11% |
+| Qwen3.5-4B prefill, 32 / 256 tokens | the same | 358.6 / 2,869.3 against 363.3 / 2,905.0 ms | -1.3% / -1.2% |
+
+Decode trace (`1797268310`): kept barriers 2,816 -> 2,429, reuse-held 477 -> 90 (the rest: classes the region has no
+room to separate); the region 95,680 of 98,304 B as before; programs unchanged (217,504 B the fullest unit,
+`1797268577`); the residency plan's stage 1.285 s against 1.258. Qwen3.5-4B's `Step(64)` trace 922 -> 875 ops (fewer
+barriers left to merge across). Gates: step278_inkling 12/12 (`1797271845`), `silicon_tp_inkling` 2/2 (`1797275605`),
+Qwen4's four layers (`1797276732`); the full gate set on `964b759`: passes: `step278_inkling` 12/12 (`1797277099`), `silicon_tp_inkling` 2/2 (`1797280635`), serve on two cards 1/1 (`1797281777`), `step12_mnist` 8/8 (`1797282910`), Qwen4's four layers (`1797282926`), conformance (no unexpected failures or passes).
+
+## Inkling 2 Mini: slice 4, the mixes' scaled short softmax over live rows, kept (2026-12-13, cards 0 and 1)
+
+Loop 2's fourth co-design slice ([slice-4-mix-softmax.md](../plans/inkling-codesign-loop/slice-4-mix-softmax.md), row
+N4a of [inkling-codesign-loop.md](../plans/inkling-codesign-loop.md)): `attention_residual`'s scores,
+`softmax(q S^T h^-0.5)` with 1-3 query rows, as one short softmax that runs its element-wise programs (`SUB_EXP`, `DIV`,
+the scale) over one 4-row group's live rows and takes the scale in L1 (`tt-kernels`), the product's `mul_scalar` joined
+into it by a `SCALED_SOFTMAX` chain pattern (`burn-tt`). The reductions keep whole-tile programs, so no program is
+made a shape. Performance contract, B A A B, B = `6150933`, A = `inkling-loop` (`a35d244`):
+
+| Runs (B / A) | Configuration | Result |
+|---|---|---|
+| `1797185967`, `1797186687` / `1797186212`, `1797186451` | one card, BFP4 | 57.329 / 58.093 ms: **-0.764 ms (-1.32%)** |
+| `1797186922`, `1797187923` / `1797187253`, `1797187588` | two cards, BFP8 | 62.734 / 63.525 ms: **-0.791 ms (-1.25%)** |
+| the one-card runs | 56-token prefill | 1,984.3 / 1,986.7 ms: -0.12% |
+
+Tokens identical in every run. Profiles of one build (`1797178184` against `1797178731`): the scores op's sfpu gather
+gone, its critical unit 46.0 -> 38.7 us. The row limit alone measured -0.89% (`1797097903`-`1797098450`). The row limit
+for every group count first grew the fullest unit's program cache to 237,820 of 245,760 B (the prefill chunks); limited
+to one group, 217,504 B (`1797188255`). Qwen3.5-4B -0.04% / -0.01% (`1797184493`-`1797185129`). The full gate set on
+`6150933` passes (`1797188511`-`1797194328`).
+
+## Inkling 2 Mini: slice 3, a gate's cat read by its product from the pieces' twins, killed (2026-12-12, cards 0 and 1)
+
+Loop 2's third co-design slice ([slice-3-gate-cat.md](../plans/inkling-codesign-loop/slice-3-gate-cat.md), row N6 of
+[inkling-codesign-loop.md](../plans/inkling-codesign-loop.md)): a one-row product whose `A` is `cat([a, b], -1)` reads
+its packed `A` from `a`'s and `b`'s packed twins, so the cat is never made. Performance contract, `TT_CAT_PRODUCT` B = 1,
+A = 0, one build (`7783a99`):
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1797046482`, `1797047007` / `1797046659`, `1797046832` | one card, BFP4 | 57.904 / 57.907 against 58.102 / 58.070 ms: **-0.18 ms (-0.31%)** |
+| `1797047183`, `1797048068` / `1797047478`, `1797047773` | two cards, BFP8 | 63.356 / 63.263 against 63.459 / 63.537 ms: **-0.19 ms (-0.30%)** |
+
+Killed (1% line). Profile `1797045386` against the dossier's `1797031326` (Step(64), one card): ops 2,808 -> 2,720; the
+gates' lone cats 92 x 12.35 us gone (6 stay); the gate's product 32.61 -> 39.39 us (+6.8 us: face-row reads after a
+mid-tile seam); covered spans 55.31 -> 55.11 ms. The `lastcat` bound (-2.03 ms) assumed an aligned row. Failed-approaches
+has the retry condition.
+
+## Inkling 2 Mini: slice 2, norm rows moved, not repacked, kept (2026-12-11, cards 0 and 1)
+
+Loop 2's second co-design slice ([slice-2-norm-rows.md](../plans/inkling-codesign-loop/slice-2-norm-rows.md), row N1 of
+[inkling-codesign-loop.md](../plans/inkling-codesign-loop.md)). Three parts: a visit's gates share one `unit(h)`
+(`tt-models`); one row of a multi-row result (`attention_residual`'s per-query `narrow`) materialised as a row move
+(`burn-tt`, `View::row_split` of one row), not a per-element repack; and the move writing the one-row result's packed
+twin in the same jobs (`tt-kernels`, `tensor::split_row`), as the repack did, so the norm's statistic reads it rather
+than packing the row again. Without the twin the move was +0.18 ms worse than part 1 alone (`1797005051`-`1797006159`).
+Performance contract, B = the slice, A = `inkling-loop` (two worktrees):
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1797012909`, `1797013124`, `1797014591`, `1797015240`, `1797016798`, `1797017506` / `1797012436`, `1797013556`, `1797014808`, `1797015024`, `1797017034`, `1797017270` | one card, BFP4, slice / base | 58.089 / 58.663 ms (means of 6): **-0.57 ms (-0.98%)** |
+| `1797015455`, `1797016463` / `1797015790`, `1797016126` | two cards, BFP8 | 63.463 / 64.144 ms: **-0.68 ms (-1.06%)** |
+| `1797016798`, `1797017506` / `1797017034`, `1797017270` | one card, a 56-token prefill (`TT_GEN_PREFILLS=10`) | 1,986.8 / 2,002.1 ms: -15.3 ms (-0.77%) |
+| `1797017699`, `1797018372` / `1797017923`, `1797018139` | Qwen3.5-4B decode, card 0, 32 / 256-token prompt | 29.243 / 29.688 against 29.255 / 29.683 ms: -0.04% / +0.02% |
+
+The 32 tokens are the same in every run of a configuration. Part 1 alone measured -0.78% (`1797012692`, `1797013340`).
+Under the -1.5 to -2.9 ms predicted: the profile (`1797013815`) shows the norms' extra packs and repacks gone but no
+fewer entries (1,259 -> 1,266), and the barrier dump (`1797014266`) shows why: each moved row waits on a full barrier
+behind the previous row's norm, whose freed input slots the move's output reuses (write-after-read). The repacks were
+held the same way; that allocation rule is the loop's new row N3.
+
+Then **card B6**, a message gate's gain half computed first (`tanh(z G) m` before `(1 - tanh(z F)) x`, so each graph
+follows its own product), measured +1.15% one card (`1797026591`-`1797027244`) and +1.15% two
+(`1797027462`-`1797028475`): killed (failed-approaches). Profiled (`1797028860`), the gain half fused but the forget
+half lost its chain (four SFPU parts, the gate's joined op 37.4 -> 49.9 us) and the lone add stayed.
+
+## Inkling 2 Mini: card B4, a one-query step's position bias from gathered profile rows, kept (2026-12-11, cards 0 and 1)
+
+Loop 2's Phase B after B3 ([inkling-codesign-loop.md](../plans/inkling-codesign-loop.md) section 4). Each attention
+layer's position bias was a `[heads, extent]` table (`rs x proj`, 24 x 1,024), transposed to `[extent, heads]` rows,
+row-selected at each key's distance and permuted back to `[heads, len]`: B2's profile (`1796963263`) puts three ops a
+layer on it, the product with its transpose 24 us, the select, permute and mask 35 us (13 units at 2.5 GB/s, a
+per-element row gather list), the next mask and product 12 us. Card B4: the profiles kept once more as `[extent, d_rel]`
+F32 rows (`RelProj::rows`, made at `Inkling::prepared()` like the convolutions' taps, 64 KB a layer); a one-query step
+gathers its keys' rows (`d_rel` = 16 values each) and takes one `[heads, d_rel] x [d_rel, len]` product, reading the
+gathered rows as a transposed view. Each bias is the same sum of 16 products, so the step is bit for bit; prefill keeps
+the table. Performance contract, BAAB against `inkling-loop` (`ebf6373`), no knob (two worktrees):
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796976200`, `1796976851` / `1796976416`, `1796976634` | one card, BFP4, card / base | 58.637 / 58.610 against 59.870 / 59.875 ms: **-1.25 ms (-2.09%)** |
+| `1796977068`, `1796978082` / `1796977405`, `1796977744` | two cards, BFP8 | 64.029 / 64.144 against 65.213 / 65.217 ms: **-1.13 ms (-1.73%)** |
+| `1796978440`, `1796979152` / `1796978676`, `1796978914` | one card, a 56-token prefill (`TT_GEN_PREFILLS=10`) | 2,002.1 / 2,002.1 against 2,000.9 / 2,000.8 ms: +1.2 ms (+0.06%) |
+
+The 32 generated tokens are the same in all four runs of each configuration. The gain beat the ~1 ms predicted from the
+three ops' spans (not profiled since: the profile covers some of each op's replays, and how much of the rest was on the
+step's critical path is not measured). The light gate set on `d0fcde3` passes: step278_inkling 12/12 (`1796979388`), step12_mnist 8/8
+(`1796982949`).
+
+Then **card B5**, the one-query sinks reshaped from the projection's row (the op takes a row), measured +0.04% one card
+(`1796983958`-`1796984607`) and +0.07% two (`1796984825`-`1796985838`): killed (failed-approaches). Profiled
+(`1796986226`), the copy before the scores stayed, a native repack in place of the block copy: `attention_sinks`' fold
+makes it. Phase B ended at 5 cards (2 kept). The stall dossier after it (`dossier-2026-12-11`, the plan's section 6):
+58.659 ms one card, 64.013 two; gap ratio 6.64x / 6.62x, bucket C 32.4% / 28.9%, not converged.
+
+## Inkling 2 Mini: card B3, a pass's message inputs made once, killed (2026-12-11, cards 0 and 1)
+
+Loop 2's Phase B after B2 ([inkling-codesign-loop.md](../plans/inkling-codesign-loop.md) section 4). In passes 2 and 3
+each looped layer's visit concatenated its four message queries from two parameters (24 `cat`s a step, the same values
+every step) and stacked the previous pass's states again (the same stack in all 12 visits of a pass). Card B3 made the
+queries one parameter a layer at `Inkling::prepared()` and stacked the states once a pass (`stack_states`,
+`attention_residual_stacked`): ~46 standalone `cat`s a step fewer, bit for bit. Performance contract, BAAB against
+`inkling-loop` (`aece2fd`), no knob (two worktrees):
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796973382`, `1796974043` / `1796973609`, `1796973826` | one card, BFP4, card / base | 59.601 / 59.579 against 59.819 / 59.823 ms: **-0.23 ms (-0.39%)** |
+| `1796974262`, `1796975277` / `1796974600`, `1796974938` | two cards, BFP8 | 65.003 / 65.066 against 65.237 / 65.295 ms: **-0.23 ms (-0.35%)** |
+
+Killed by the 1% line: ~5 us a `cat` removed, against the ~19 us an op of B2's repacks, which were each the last
+boundary before a norm. The code stays on `opt/card-b3` (`fbe8bc0`).
+
+## Inkling 2 Mini: card B2, head splits as a row move, kept (2026-12-11, cards 0 and 1)
+
+Loop 2's Phase B after slice 1 ([inkling-codesign-loop.md](../plans/inkling-codesign-loop.md) section 4). **Card B1**, the
+pick's sum, `+eps`, division and scale as one `sfpu::chain` kernel (a `SUM_COLS` link, the staged `DIV` made linkable),
+bit for bit, measured -0.28% one card (`1796958539`-`1796959203`) and -0.16% two (`1796959421`-`1796960443`): killed
+(failed-approaches; branch `opt/card-b1`). **Card B2** retried E3a (killed 2026-12-09 at -0.88% of a 79 ms step, its
+retry condition "after C4 and E2' land" met): attention's head split of a one-row projection a spread row move
+(`Session::split_row`) instead of a per-element repack, and the vocabulary's narrow a read view
+(`DramTensor::read_view`), both where `burn_tt` materialises a view. Performance contract, ABBA with the knob (now
+retired; `burn_tt::set_split_row` stays for step312):
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796961297`, `1796961821` / `1796961471`, `1796961646` | one card, BFP4, on / off | 59.864 / 59.823 against 62.517 / 62.527 ms: **-2.68 ms (-4.28%)** |
+| `1796961995`, `1796962883` / `1796962290`, `1796962586` | two cards, BFP8 | 65.271 / 65.171 against 68.030 / 68.073 ms: **-2.83 ms (-4.16%)** |
+| `1796964156`, `1796964741` / `1796964350`, `1796964545` | one card, a 56-token prefill (`TT_GEN_PREFILLS=10`) | 2,000.6 / 2,000.8 against 2,014.0 / 2,013.9 ms: **-13 ms (-0.66%)** |
+
+Why four times its 2026-12-09 result: profiled (`1796963263` on, `1796963696` off), the decode trace goes from 2,977 to
+2,832 ops and the replay from 69.50 to 66.47 ms. The per-element repacks before each head's L2 clip and norm (72 ops at
+20-35 us, 27 at 10 us) are gone, and the split rows join their producers' ops (`tt_chain + conv/state shift + rms_norm`,
+`float_mul + tt_l2_clip`). Since E2' made each head's statistic and apply one op, the repack was the last op between a
+projection and its norm, so removing it removes the boundary too.
+
+The full gate set on the landing (`d1fe60c`) passes: step278_inkling 12/12 (`1796966281`), silicon_tp_inkling 2/2
+(`1796969889`), silicon_serve on two cards (`1796971064`), step12_mnist 8/8 (`1796972189`), Qwen4's four layers on two
+cards (`1796972205`) and Burn conformance (no unexpected result).
+
+## Inkling 2 Mini: slice 1, the router joined, kept (2026-12-11, cards 0 and 1)
+
+Inkling loop 2's first co-design slice ([spec and build log](../plans/inkling-codesign-loop/slice-1-router.md)). A
+visit's router was ~142 us profiled (`1796944004`): x's column copy 21.6, `x W` in F32 ~16 (64-96 units), the column
+sum + sigmoid + bias 54.1 (4 units), top-k + pick + normalisation 50.1 (1 unit). The slice:
+- **The scores as one op** (`Session::sum_products_rows`, burn-tt's `fusion::chain::SUM_PRODUCTS`): each unit sums
+  whole columns of `W x` in chunks of 24 tile rows, double-buffered, the running sums raw in L1; four blocks a
+  transpose (`accumulate_products_in_order`); a chunk's tiles read as channel spans (`tensor::span_reads`: 16 KiB
+  reads, ~16 a chunk instead of 48). The first build (unchunked, a tile a read) was 87.7 us traced, slower than the
+  two ops (the early stop); chunked and batched 61.8 (`1796946157`); eager 46.6 to 38.9 us with span reads.
+- **Top-k with the pick normalised as one op** (`Session::top_k_pick_normalize`), the pick from L1.
+- **`INDEX_PICK` takes k index columns over up to 32 consecutive source tiles in one entry** (`dm::index_pick_flags`,
+  firmware; old encodings unchanged; dm_b's profile image 80 bytes under its slot). The pick was 49 B entries, ~30 us
+  of data; one entry a group of 8 tiles: 18.4 us (also C2u's `pick_normalize`, every router).
+
+Bit for bit (`step324_route`, ttsim and card 0: special values, ragged rows, 1-3 rows, two cards; negative controls a
+reordered sum and the pick's scale first; `step323` a 16-tile case). Performance contract; both arms carry the new
+`INDEX_PICK`, so the deltas understate the slice against the loop's base:
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796948158`, `1796948694` / `1796948348`, `1796948522` | one card, BFP4, on / off | 62.526 / 62.463 against 63.493 / 63.475 ms: **-0.99 ms (-1.56%)** |
+| `1796948963`, `1796949830` / `1796949261`, `1796949546` | two cards, BFP8 | 67.967 / 67.933 against 68.747 / 68.746 ms: **-0.80 ms (-1.16%)** |
+| `1796950219`, `1796950797` / `1796950415`, `1796950606` | one card, a 56-token prefill (`TT_GEN_PREFILLS=10`) | 2,013.2 / 2,013.5 against 2,049.4 / 2,049.4 ms: **-36 ms (-1.77%)** |
+
+What did not help (failed-approaches): a finer split (one job a face column: 49.6 us), smaller chunks, a face-only read
+of x (a read costs its entry, not its bytes). Left: the normalisation's four one-tile kernels (~12 us a visit to
+gain as one). The full gate set on `5c404aa` passes: step278_inkling 12/12 (`1796951278`), silicon_tp_inkling 2/2 (`1796954852`), silicon_serve on two cards (`1796955975`), step12_mnist 8/8 (`1796957115`), Qwen4's four layers on two cards (`1796957131`) and Burn conformance (no unexpected result).
+
+## Inkling 2 Mini: what a kept barrier costs, and the sparse-wait what-if (2026-12-10, cards 0 and 1)
+
+Loop 2's row 0 ([inkling-codesign-loop.md](../plans/inkling-codesign-loop.md)), measured before its first slice: no
+code changed (`0ee7c81`). Barrier pruning (decode-small-ops A1) turned off puts back every barrier with no dependence
+behind it: 1,701-1,821 a decode trace on one card, 1,989-2,123 on two. Performance contract, ABBA
+(`perfloop.py abba barrier-prune-calibration`, `TT_BLOCK_CHOICES` pinned, `TT_PROBE_TRACE_DIGEST=1`):
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796931234`, `1796931748` / `1796931402`, `1796931576` | one card, BFP4, `TT_BARRIER_PRUNE=0` / default | 66.678 / 66.712 against 64.073 / 64.130 ms: **+2.59 ms (+4.05%)** |
+| `1796931915`, `1796932776` / `1796932198`, `1796932487` | two cards, BFP8 | 72.456 / 72.327 against 69.229 / 69.398 ms: **+3.08 ms (+4.44%)** |
+
+**~1.5 us a barrier** (1.42-1.55), the release meter's median latency (1.42 us, inkling-loop P0b), not the census's
+~7 us an entry: joining ops whose barrier is all that separates them is worth ~1.5 us a run. decode-small-ops S5's
+what-if on the dossier's capture (`perfloop.py whatif`, barrier dump of trace 1 against profile `1796922099` /
+`1796921144`, 591 / 507 unstamped runs imputed): sparse barriers as dependency waits -0.74 / -0.63 ms (no wait
+latency) to -1.24 / -1.12 ms (1.4 us a wait), every barrier -0.91 to -1.69 / -0.82 to -1.61 ms, profile time.
+
+## Inkling 2 Mini: C2u, a router's picks and their normalisation as one op, kept (2026-12-10, cards 0 and 1)
+
+Each of a step's 48 router visits (65.7 us, P1 `1796856054`) spent ~30-35 us in the pick's transfer batch (55 B entries,
+a `FILL` and a 1,024-word `COPY_WORDS` to zero the output) and ~21 us in four one-tile ops (the sum, `+eps`, the
+division by the column, `x scale`). `Session::pick_normalize` (`tensor::pick_normalize_rows`) picks into a tile in L1,
+zeroes its padding with one `FILL` and runs the same reduction, `ADD_SCALAR`, column `DIV` and `MUL_SCALAR` programs on
+it, raw FP32 between them: bit for bit (`step323_pick_normalize`, ttsim, special values, repeated indices; negative
+control: the scale before the division, 71/256 datums differ). burn-tt catches it on `Tt`'s fusion stream
+(`fusion::chain::PICK_NORMALIZE`, `PICK_RENORMALIZE`). Fewer programs on the busiest unit (15 / 5,888 B against 30 /
+9,216). Second workload: Qwen3/Qwen4's softmax routers (gather, `/ sum`). Performance contract:
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796877505`, `1796878016` / `1796877676`, `1796877846` | one card, BFP4, on / off | 64.125 / 64.095 against 65.117 / 65.113 ms: **-1.01 ms (-1.54%)** |
+| `1796878187`, `1796879084` / `1796878472`, `1796878793` | two cards, BFP8 | 69.266 / 69.318 against 70.050 / 70.129 ms: **-0.80 ms (-1.14%)** |
+
+## Inkling 2 Mini: C2s, the mixes' scores read `S` a channel's run a request, kept (2026-12-10, cards 0 and 1)
+
+After C2r, a residual mix's entry (~52 us) spent ~18.7 us issuing the scores' reads: `q S^T` reads `S`'s 72 FP32
+tiles (~300 KB) a tile a request, two in flight as a weight stream, ~0.24 us each (P5 `1796763260`). `S` is
+interleaved, so each of its channels holds every 8th tile of the row in consecutive slots: read as a weight laid by
+column, each channel's run comes in pieces of up to 16 KiB (`tile_op::lower`'s `channel_runs`). The kernel names
+the same pairs in the same `K` order at the runs' slots (`Mma::b_runs`), so the sum is the same: bit for bit
+(`step322_channel_runs`, ttsim, special values, a negative control that leaves the pairs unpermuted: 31/31 wrong).
+Same program count over 2-32 states, one program +224 bytes. Second workload: any `A X^T` over a one-tile-row
+activation; tied heads read their tables the same way (not wired: near bandwidth already). Performance contract:
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796866783`, `1796867299` / `1796866957`, `1796867128` | one card, BFP4, on / off | 65.063 / 65.085 against 65.861 / 65.856 ms: **-0.78 ms (-1.19%)** |
+| `1796867472`, `1796868330` / `1796867758`, `1796868044` | two cards, BFP8 | 70.178 / 70.100 against 70.839 / 70.898 ms: **-0.73 ms (-1.03%)** |
+
+## Inkling 2 Mini: C2r, the residual mixes' softmax as one op, kept (2026-12-10, cards 0 and 1)
+
+Each of the 120 residual mixes a step ran on one unit (no imbalance): the scores (~23 us, issue-bound), then the
+softmax as five one-tile GDDR round trips (~28 us) and `P`'s padding refill (~10-12 us). `Session::softmax_short`
+(`tensor::softmax_short_rows`) runs Burn's plain softmax over rows of at most 256 columns in one job a tile row: the
+same four programs (the maximum, `SUB_EXP`, the sum, `DIV`) on L1 slots, the padding zeroed by `MASK_WHERE` against a
+kept per-shape mask, the output claiming `Pad::Zero` so `P S` refills nothing. Bit for bit (`step321_softmax_short`,
+ttsim, 18 special-value shapes, a negative control). The first build compiled each shape into its zeroing program and
+overflowed a unit's program cache in the chunk's capture (`1796861221`); a step321 check now holds the one op's
+programs to the composition's. Second workload: a router's softmax over its experts. Performance contract, ABBA:
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796862542`, `1796863059` / `1796862714`, `1796862887` | one card, BFP4, on / off | 65.851 / 65.828 against 68.019 / 67.993 ms: **-2.17 ms (-3.19%)** |
+| `1796863231`, `1796864094` / `1796863518`, `1796863806` | two cards, BFP8 | 70.808 / 71.215 against 72.987 / 73.062 ms: **-2.01 ms (-2.75%)** |
+
+## Inkling 2 Mini: P0, C8 and C2' measured together after the full gate set (2026-12-09, cards 0 and 1)
+
+`5cdad5c`, performance contract, release, host-timed decode step: **67.969 ms one card** (BFP4, `1796855561`), **73.086
+ms two cards** (BFP8, `1796855732`): from the loop's 79.69 / 90.58, -14.7% / -19.3%. Gates on the same commit: step318,
+step278_inkling, silicon_tp_inkling, silicon_serve, step12_mnist, Qwen4's four layers, conformance: all pass.
+
+## Inkling 2 Mini: C2', a ragged row gather zeroes its padding, kept (2026-12-09, cards 0 and 1)
+
+The residual mix's stacked states (`Session::gather_rows`, a ragged row count) left their padding rows as the slot held
+them (`Pad::Undefined`), so `P S` refilled them first: on the card mostly an entry of its own. C2' reads each edge
+tile's padding rows (two or three contiguous ranges) from the session's kept zero row before the tile's whole-tile
+write and claims `Pad::Zero` where the column padding is zero too. Every gather gets it (Qwen4's hyper-connection
+read, the MoE's `select`/`cat`). The landing fix: the rows are zeroed by shape alone (ragged rows, no hole, not
+packed), so a source whose claim changes between a plan pass and its capture cannot change the gather's layout
+(`step318` caught it). Bit for bit (`step316_gather_pad_zero`, ttsim, 5 tests with a negative control). Performance
+contract, release, ABBA, on a base with P0 and without C8:
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796844350`, `1796844863` / `1796844520`, `1796844692` | one card, BFP4, on / off | 69.287 / 69.405 against 71.167 / 71.161 ms: **-1.82 ms (-2.55%)** |
+| `1796845037`, `1796845923` / `1796845333`, `1796845624` | two cards, BFP8 | 74.426 / 74.330 against 76.302 / 76.311 ms: **-1.93 ms (-2.53%)** |
+
+## Inkling 2 Mini: C8, the short convolution's state shifted in place, kept (2026-12-09, cards 0 and 1)
+
+Every short convolution ended its traced step by writing its new state back (a native repack and a `copy_into` list):
+96 entries, 2.08 ms a step on one card (P1 `1796827025`), 2.07 on two. `Session::write_row_runs` writes the window's
+last k-1 rows over the capture-owned state's own buffer in one op (face-row moves through declared staging), and
+`burn_tt::conv_state_shift` routes it; one helper (`tt_models::short_conv`) serves Inkling's four convolutions, Gated
+DeltaNet's (Qwen3.5-4B, Qwen4) and Qwen4's PLE. Rows only move: bit for bit in both contracts (`step318_short_conv`,
+ttsim and card 0). Performance contract, release, ABBA, measured on a base without P0:
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796839942`, `1796840504` / `1796840160`, `1796840332` | one card, BFP4, on / off | 71.722 / 71.737 against 73.118 / 73.091 ms: **-1.38 ms (-1.88%)** |
+| `1796840675`, `1796841525` / `1796840959`, `1796841242` | two cards, BFP8 | 76.875 / 76.948 against 78.319 / 78.206 ms: **-1.35 ms (-1.73%)** |
+
+## Inkling 2 Mini: P0, split-phase barriers, kept (2026-12-09, cards 0 and 1)
+
+The per-entry floor attacked directly ([inkling-loop.md](../plans/inkling-loop.md) P0). From P1 (`1796827025`):
+barrier 14.19 ms a step (imbalance 9.16; the release's latency, each entry's smallest wait, a median 1.42 us, ~4.2 ms),
+control 7.95. **Split-phase barriers** (`tt_isa::dm::SPLIT_BARRIERS`, `mover.rs`): RISCV B arrives at an
+`op::BARRIER` at once and waits only before the first later entry that is not its own control (pair start, the reader
+chunk's fetch and patch, pokes, launch), so that control runs under the release; a pair started under a pending barrier
+holds NC's `SEQ` until B has waited. The same lists and traces (equal digests), bit for bit (`step315_split_barrier`,
+ttsim, a forged early release as the negative control). Bound 1.99 ms; measured at it. Performance contract, release,
+ABBA, host-timed decode step:
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796834142`, `1796834828` / `1796834339`, `1796834582` | one card, BFP4, on / off | 71.227 / 71.143 against 73.167 / 73.199 ms: **-2.00 ms (-2.73%)** |
+| `1796835016`, `1796835911` / `1796835319`, `1796835613` | two cards, BFP8 | 76.371 / 76.267 against 78.365 / 78.421 ms: **-2.07 ms (-2.64%)** |
+
+The `profile` image compiles it out, so profiles overstate barrier and control by ~2 ms a step from here on. Next on
+the same floor: a cheaper release (~4.2 ms of latency, needs a meter) and the writer's drain off the critical path
+(F3, ~1.5 ms pro rata).
+
+## Inkling 2 Mini: E1, every one-row result writes its packed twin, kept (2026-12-09, cards 0 and 1)
+
+From the entry census ([inkling-loop.md](../plans/inkling-loop.md) 1.6). A product's packed `A` and a norm's statistic
+read a one-row operand's packed twin (C4's registry); four producers wrote none, so a `pack_row` entry stood before
+each such reader. E1 (`tensor::row_twins`): a native repack's one-row result, a reducing chain's (its twin sized by the
+result's rows) and, in a capture, a constant one-row `A` (packed once before the capture, kept as its twin) write it.
+Bit for bit (`step313_row_twins`, ttsim, with a negative control that shifts the twin's face row). Performance
+contract, release, ABBA, host-timed decode step, each tree with C6, the slice and C4 and without E2':
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796808759`, `1796809283` / `1796808934`, `1796809109` | one card, BFP4, on / off | 73.962 / 73.964 against 75.298 / 75.289 ms: **-1.33 ms (-1.77%)** |
+| `1796815307`, `1796816170` / `1796815594`, `1796815882` | two cards, BFP8 | 79.016 / 79.111 against 80.481 / 80.483 ms: **-1.42 ms (-1.77%)** |
+| `1796818798`, `1796819439` / `1796819031`, `1796819235` | Qwen3.5-4B, card 0 | 32.540 / 32.549 against 32.672 / 32.631 ms: -0.32%; 1,050 against 1,074 entries |
+| `1796816456`, `1796818241` / `1796817123`, `1796817692` | SmolLM2-1.7B, card 0 | within ±0.4% at every prompt |
+
+The off runs are the first measurement of the kept cards together: **75.29 ms one card, 80.48 two**, from 79.69 /
+90.58 at the loop's start (-5.5% / -11.1%); with E1 73.96 / 79.06.
+
+## Inkling 2 Mini: E2', a small multi-row norm as one op, kept; E3a killed (2026-12-09, cards 0 and 1)
+
+From the entry census traced to code ([inkling-loop.md](../plans/inkling-loop.md) 1.6). **E2'**
+(`tensor::row_statistic_apply`): a norm or L2 clip of up to 32 rows and 256 columns as one op, a job a tile row
+computing its statistic and applying the divide or multiply, `γ` and an optional BF16 pack, with no barrier between a
+one-unit statistic and a multi-unit apply. Bit for bit (`step311_row_stat_apply`, ttsim). **E3a**
+(`tensor::split_row`, a row prefix as a read view): head splits as a spread row move, the vocab narrow as a view; bit
+for bit (`step312_split_row`) but under the line. Performance contract, release, ABBA, host-timed decode step:
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796789526`, `1796790039` / `1796789696`, `1796789867` | E2', one card, BFP4, on / off | 78.758 / 78.743 against 79.708 / 79.732 ms: **-0.97 ms (-1.22%)** |
+| `1796803490`, `1796804367` / `1796803792`, `1796804081` | E2', two cards, BFP8 | 84.367 / 84.366 against 85.360 / 85.380 ms: **-1.00 ms (-1.17%)** |
+| `1796806980`, `1796807609` / `1796807207`, `1796807407` | E2', Qwen3.5-4B, card 0 | 32.242 / 32.197 against 32.796 / 32.802 ms: **-1.77%**; 1,018 against 1,082 entries |
+| `1796804653`, `1796806427` / `1796805325`, `1796805877` | E2', SmolLM2-1.7B, card 0 | +0.07% / -0.31% / +0.12% at 32 / 128 / 256 prompts |
+| `1796790304`, `1796790819` / `1796790476`, `1796790648` | E3a, one card, BFP4 | 79.050 / 79.011 against 79.753 / 79.713 ms: -0.70 ms (-0.88%), predicted -1.95: killed (failed-approaches) |
+
+## Inkling 2 Mini: C4, the MoE glue as one element-wise op, kept (2026-12-09, cards 0 and 1)
+
+[inkling-loop.md](../plans/inkling-loop.md) C4: the MoE visit's glue (the activation over `[.., k, w]` column blocks,
+the routing weight spread across its block, `down`'s packed row) as one element-wise op over the product's result as
+it lies, and a one-row routed product reading its `A`'s packed twin. The first version regressed (+1.5%): its split
+reshape alias took the query and key L2 clips away from their own fuser (G2.2's pattern; failed-approaches row). The
+fix takes a split only after a ready graph and only when column blocks follow (`step308::other_graphs_fuse_as_without_column_blocks`).
+Bit for bit (`step308_moe_glue_chain`, ttsim). Performance contract, release, ABBA, host-timed decode step:
+
+| Runs | Configuration | Result |
+|---|---|---|
+| `1796788735`, `1796789261` / `1796788915`, `1796789088` | One card, BFP4, on / off | 77.186 / 77.192 against 79.746 / 79.704 ms: **-2.54 ms (-3.18%)** |
+| `1796799166`, `1796800045` / `1796799457`, `1796799753` | Two cards, BFP8, on / off | 82.355 / 82.396 against 85.333 / 85.333 ms: **-2.96 ms (-3.46%)** |
+| `1796800331`, `1796802105` / `1796801004`, `1796801553` | SmolLM2-1.7B, card 0 | +0.41% / +0.26% / +0.12% at 32 / 128 / 256 prompts, within its off runs' own 0.5% spread |
+| `1796802652`, `1796803288` / `1796802883`, `1796803085` | Qwen3.5-4B, card 0 | 32.827 / 32.827 against 32.771 / 32.812 ms (+0.11%), 1,082 entries either way |
 ## Qwen4-35B-A3B: the loop's baseline profile (2026-12-09, cards 0 and 1)
 
 [qwen4-loop.md](../plans/qwen4-loop.md) applies the optimization skill to Qwen4's decode and prefill. Performance

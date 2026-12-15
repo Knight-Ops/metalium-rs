@@ -66,13 +66,20 @@ pub use ops::norm::{rms_norm, rms_norm_count};
 #[doc(hidden)]
 pub use ops::rope::{rope, rope_as, rope_count};
 pub use ops::rounded::{attention_wide, matmul_as, matmul_wide, rms_norm_as, silu_mul_as};
+pub use ops::short_conv::conv_state_shift;
+#[doc(hidden)]
+pub use ops::short_conv::{conv_one_op, set_conv_one_op};
 pub use ops::{
     attention_sinks, attention_sinks_folded, fold_row, matmul_routed, matmul_routed_pair,
     routed_rows_max, set_accurate_matmul_slicing, set_argmax_row, set_attention_rows,
-    set_exact_matmul_chunk_products, set_softmax_rows, set_softmax_rows_auto, top_k_ids,
+    set_exact_matmul_chunk_products, set_softmax_rows, set_softmax_rows_auto, set_softmax_short,
+    top_k_ids, top_k_pick_normalize,
 };
 #[doc(hidden)]
-pub use ops::{kv_write_fused, set_kv_write_fused};
+pub use ops::{
+    kv_write_fused, pick_normalize, route_joined, set_kv_write_fused, set_pick_normalize,
+    set_route_joined,
+};
 #[doc(hidden)]
 pub use probe::{probe_free, probe_free_count};
 pub use random::Draw;
@@ -101,6 +108,8 @@ pub use trace::{
 /// Where a model's startup goes, stage by stage: [`tt_kernels::startup`].
 pub use tt_kernels::startup;
 pub use tt_kernels::tensor::Routed;
+#[doc(hidden)]
+pub use views::set_split_row;
 
 #[cfg(feature = "fusion")]
 pub type Tt = burn_fusion::Fusion<TtBackend>;

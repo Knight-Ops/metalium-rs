@@ -14,8 +14,9 @@
 use burn_backend::DType;
 use burn_fusion::{FuserProperties, FuserStatus, OperationFuser};
 use burn_ir::{
-    BaseOperationIr, BinaryOpIr, CastOpIr, FloatOperationIr, MaskFillOpIr, NumericOperationIr,
-    OperationIr, ReduceDimOpIr, ScalarIr, ScalarOpIr, TensorId, TensorIr, TensorStatus, UnaryOpIr,
+    BaseOperationIr, BinaryOpIr, CastOpIr, FloatOperationIr, GatherOpIr, MaskFillOpIr,
+    NumericOperationIr, OperationIr, ReduceDimOpIr, ScalarIr, ScalarOpIr, TensorId, TensorIr,
+    TensorStatus, UnaryOpIr,
 };
 
 use serde::{Deserialize, Serialize};
@@ -59,6 +60,10 @@ pub(crate) enum Step {
     MeanLast,
     /// The sum over the last dimension.
     SumLast,
+    /// The sum over the dimension before the last: a matrix's over its rows.
+    SumRows,
+    /// The maximum over the last dimension.
+    MaxLast,
     Recip,
     /// `chain > scalar`, a `Bool`.
     GreaterElem(Expect),
@@ -66,7 +71,10 @@ pub(crate) enum Step {
     MaskFill(Arg, Arg, Expect),
     Mul(Arg, Arg),
     Add(Arg, Arg),
+    Sub(Arg, Arg),
     Div(Arg, Arg),
+    /// `tensor.gather(last, indices)` (`tensor`, `indices`).
+    Gather(Arg, Arg),
 }
 
 /// What a complete match computes.
@@ -84,6 +92,14 @@ pub enum ChainKind {
     MulAdd,
     /// `x min(t / (|x| + eps), cap)`, `|x|` the L2 norm over the last dimension: an L2 clip.
     L2Clip,
+    /// Burn's plain `softmax` over the last dimension (`ActivationOps::softmax`'s default).
+    Softmax,
+    /// A router's weights from its picks: `p = x.gather(last, ids)`, `p / (sum(p) [+ eps])
+    /// [* scale]` (the bound scalars say which are there).
+    PickNormalize,
+    /// `(x * w).sum_dim(0)`, `x` a column broadcast across the matrix `w`: a router's scores
+    /// in Flex's order (`tt_models::moe::sigmoid_routing`).
+    SumProducts,
 }
 
 impl ChainKind {
@@ -96,6 +112,9 @@ impl ChainKind {
             ChainKind::RmsNorm => "tt_rms_norm",
             ChainKind::MulAdd => "tt_mul_add",
             ChainKind::L2Clip => "tt_l2_clip",
+            ChainKind::Softmax => "tt_softmax",
+            ChainKind::PickNormalize => "tt_pick_normalize",
+            ChainKind::SumProducts => "tt_sum_products",
         }
     }
 }
@@ -109,6 +128,13 @@ pub(crate) struct Pattern {
     /// Steps whose results may be read after the match: registered with its result
     /// ([`ChainMatch::kept`]). Every other tensor it makes must die inside it.
     pub keep: &'static [usize],
+    /// Whether the pattern is looked for at all (a temporary knob's): `None`, always. Off, its
+    /// fuser closes on a block's first operation, so the stream is fused as without it.
+    pub gate: Option<fn() -> bool>,
+    /// A block's first operation the chain may also pass over ([`MAX_LEAD`]), besides those that
+    /// open another fuser: one that no fuser takes alone, whose block would otherwise run as its
+    /// operations with the chain inside it.
+    pub passes: Option<fn(&OperationIr) -> bool>,
 }
 
 /// Burn's default `sigmoid` (`burn-backend` `ActivationOps::sigmoid`), which burn-fusion 0.21 does
@@ -134,6 +160,8 @@ pub(crate) const SILU_MUL: Pattern = Pattern {
         (10, ChainKind::SiluMul),
     ],
     keep: &[],
+    gate: None,
+    passes: None,
 };
 
 /// Burn's `RmsNorm::forward` (`burn-nn` `norm/rms.rs`) on F32, up to its scale: `x.cast(F32)` and
@@ -151,6 +179,8 @@ pub(crate) const RMS_NORM: Pattern = Pattern {
     ],
     ends: &[(5, ChainKind::RmsNorm)],
     keep: &[],
+    gate: None,
+    passes: None,
 };
 
 /// `a b + c d`, each product read only by the sum: RoPE's `x cos + cat(x2, x1) sin`, which
@@ -165,13 +195,15 @@ pub(crate) const MUL_ADD: Pattern = Pattern {
     ],
     ends: &[(3, ChainKind::MulAdd)],
     keep: &[],
+    gate: None,
+    passes: None,
 };
 
 /// An L2 clip as Burn composes it on `Tt`: `x * (sum(x x) over the last dimension).sqrt()
 /// .add_scalar(eps).recip().mul_scalar(t).clamp_max(cap)`, the `clamp_max` lowered by
 /// burn-fusion to `greater_elem(cap)` and `mask_fill(cap)` (Inkling's `Inkling2LoopL2Clip`, a
-/// QK-clip). The factor as one op (`Session::l2_clip_factor`), then the product: two where nine
-/// were.
+/// QK-clip). The factor and the product as one call (`Session::l2_clip`): one op on a decode
+/// step's heads, two elsewhere, where nine were.
 pub(crate) const L2_CLIP: Pattern = Pattern {
     steps: &[
         Step::Mul(Arg::Input(0), Arg::Input(0)),
@@ -186,7 +218,105 @@ pub(crate) const L2_CLIP: Pattern = Pattern {
     ],
     ends: &[(9, ChainKind::L2Clip)],
     keep: &[],
+    gate: None,
+    passes: None,
 };
+
+/// Burn's plain `softmax` over the last dimension as burn-fusion records it
+/// (`ActivationOps::softmax`'s default; `float_detach` records nothing): `max_dim`, the subtraction
+/// of that column, `exp`, `sum_dim` of `e` and the division of `e` by it, every intermediate dying
+/// inside. Inkling's attention residual mix (`softmax(q S^T) S`); a router's softmax over its
+/// experts. One op where the row fits (`tt_kernels::tensor::softmax_short_rows`), bit for bit.
+pub(crate) const SOFTMAX: Pattern = Pattern {
+    steps: &[
+        Step::MaxLast,
+        Step::Sub(Arg::Input(0), Arg::Chain),
+        Step::Exp,
+        Step::SumLast,
+        Step::Div(Arg::Step(2), Arg::Chain),
+    ],
+    ends: &[(5, ChainKind::Softmax)],
+    keep: &[],
+    gate: Some(crate::ops::softmax_short),
+    passes: Some(scales),
+};
+
+/// Attention's scores scaled, then [`SOFTMAX`]: `softmax(x * scale)` over the last dimension
+/// (Inkling's `attention_residual`, `softmax(q S^T * h^-0.5)`), the product dying inside. One op
+/// where the row fits, the scale a kernel on the row in L1 (`tt_kernels::tensor::softmax_short_rows`),
+/// bit for bit the six; one batch and a GDDR round trip fewer than the product run before
+/// [`SOFTMAX`]. Above it (60 to 50) where both match (slice 4 `mix-softmax`,
+/// `docs/plans/inkling-codesign-loop/slice-4-mix-softmax.md`: -1.44% one card, -1.40% two).
+pub(crate) const SCALED_SOFTMAX: Pattern = Pattern {
+    steps: &[
+        Step::MulScalar(Expect::Bind),
+        Step::MaxLast,
+        Step::Sub(Arg::Step(0), Arg::Chain),
+        Step::Exp,
+        Step::SumLast,
+        Step::Div(Arg::Step(3), Arg::Chain),
+    ],
+    ends: &[(6, ChainKind::Softmax)],
+    keep: &[],
+    gate: Some(crate::ops::softmax_short),
+    passes: None,
+};
+
+/// A router's weights from its picks as Burn composes them: `x.gather(1, ids)`, its `sum_dim(1)`,
+/// `add_scalar(eps)`, the division of the picks by that column, `mul_scalar(scale)` (Inkling's
+/// `route`; without the scale, a router that only renormalises with an `eps`). One op where the
+/// picks fit (`tt_kernels::tensor::pick_normalize_rows`), bit for bit: `docs/plans/inkling-loop.md`
+/// C2u.
+pub(crate) const PICK_NORMALIZE: Pattern = Pattern {
+    steps: &[
+        Step::Gather(Arg::Input(0), Arg::Input(1)),
+        Step::SumLast,
+        Step::AddScalar(Expect::Bind),
+        Step::Div(Arg::Step(0), Arg::Chain),
+        Step::MulScalar(Expect::Bind),
+    ],
+    ends: &[(4, ChainKind::PickNormalize), (5, ChainKind::PickNormalize)],
+    keep: &[],
+    gate: Some(crate::ops::pick_normalize),
+    passes: None,
+};
+
+/// A softmax router's renormalisation of its picks: `p = probs.gather(1, ids)`, `p / p.sum_dim(1)`
+/// (`tt_models::moe::softmax_routing`), as [`PICK_NORMALIZE`] with neither scalar.
+pub(crate) const PICK_RENORMALIZE: Pattern = Pattern {
+    steps: &[
+        Step::Gather(Arg::Input(0), Arg::Input(1)),
+        Step::SumLast,
+        Step::Div(Arg::Step(0), Arg::Chain),
+    ],
+    ends: &[(3, ChainKind::PickNormalize)],
+    keep: &[],
+    gate: Some(crate::ops::pick_normalize),
+    passes: None,
+};
+
+/// A router's scores as `tt_models::moe::sigmoid_routing` composes them for each token: its
+/// hidden row as a column times the router's matrix, summed over the rows,
+/// `(x.reshape([h, 1]) * w).sum_dim(0)`. One op where the matrix's column fits L1
+/// (`tt_kernels::tensor::sum_products_rows`), bit for bit, the product never written:
+/// `docs/plans/inkling-codesign-loop/slice-1-router.md` L0.
+pub(crate) const SUM_PRODUCTS: Pattern = Pattern {
+    steps: &[Step::Mul(Arg::Input(0), Arg::Input(1)), Step::SumRows],
+    ends: &[(2, ChainKind::SumProducts)],
+    keep: &[],
+    gate: Some(crate::ops::route_joined),
+    passes: None,
+};
+
+/// A product by a scalar: attention's `scores * h^-0.5` before its softmax. No fuser takes it
+/// alone, so the block it opens (the softmax's operations with it, graph-connected) would run as
+/// operations.
+fn scales(operation: &OperationIr) -> bool {
+    matches!(
+        operation,
+        OperationIr::NumericFloat(_, NumericOperationIr::MulScalar(_))
+    )
+}
 
 /// Most operations a block may hold before a chain begins. burn-fusion groups an operation
 /// with the block of the tensors it reads, and a block lasts while any fuser is open: a residual
@@ -376,7 +506,30 @@ impl ChainFuser {
                         input, out, axis, ..
                     }),
                 ),
+            )
+            | (
+                Step::MaxLast,
+                OperationIr::NumericFloat(
+                    _,
+                    NumericOperationIr::MaxDim(ReduceDimOpIr {
+                        input, out, axis, ..
+                    }),
+                ),
             ) if *axis + 1 == input.shape.rank() => {
+                if !p.read(Arg::Chain, input) {
+                    return false;
+                }
+                out
+            }
+            (
+                Step::SumRows,
+                OperationIr::NumericFloat(
+                    _,
+                    NumericOperationIr::SumDim(ReduceDimOpIr {
+                        input, out, axis, ..
+                    }),
+                ),
+            ) if input.shape.rank() == 2 && *axis == 0 => {
                 if !p.read(Arg::Chain, input) {
                     return false;
                 }
@@ -417,6 +570,20 @@ impl ChainFuser {
                 out
             }
             (
+                Step::Gather(a, b),
+                OperationIr::BaseFloat(BaseOperationIr::Gather(GatherOpIr {
+                    tensor,
+                    dim,
+                    indices,
+                    out,
+                })),
+            ) if *dim + 1 == tensor.shape.rank() => {
+                if !p.read(a, tensor) || !p.read(b, indices) {
+                    return false;
+                }
+                out
+            }
+            (
                 Step::Recip,
                 OperationIr::Float(_, FloatOperationIr::Recip(UnaryOpIr { input, out })),
             )
@@ -452,6 +619,10 @@ impl ChainFuser {
             | (
                 Step::Add(a, b),
                 OperationIr::NumericFloat(_, NumericOperationIr::Add(BinaryOpIr { lhs, rhs, out })),
+            )
+            | (
+                Step::Sub(a, b),
+                OperationIr::NumericFloat(_, NumericOperationIr::Sub(BinaryOpIr { lhs, rhs, out })),
             )
             | (
                 Step::Div(a, b),
@@ -558,6 +729,10 @@ impl OperationFuser<TtOptimization> for ChainFuser {
         if self.closed {
             return;
         }
+        if self.pattern.gate.is_some_and(|on| !on()) {
+            self.closed = true;
+            return;
+        }
         if self.step(operation) {
             self.record_end();
             if self.progress.steps == self.pattern.steps.len() {
@@ -565,7 +740,7 @@ impl OperationFuser<TtOptimization> for ChainFuser {
             }
         } else if self.progress.steps == 0
             && self.progress.lead < MAX_LEAD
-            && opens_another_fuser(operation)
+            && (opens_another_fuser(operation) || self.pattern.passes.is_some_and(|p| p(operation)))
         {
             // Not begun: the operation runs as itself, before the chain (a step may have bound
             // an operand before refusing, so the progress starts again).
@@ -838,6 +1013,88 @@ mod tests {
         let mut ops = sigmoid(RW, F32, false);
         ops.insert(3, OperationIr::Drop(t(7, RW, F32)));
         assert!(!run(&ops).properties().ready);
+    }
+
+    /// Attention's scaled softmax of tensor 1 as burn-fusion records it, ending in tensor 7:
+    /// `mul_scalar`, `max_dim`, the subtraction (of `sub_lhs`, the product unless a near miss),
+    /// `exp`, `sum_dim` and the division; `product_last` is the product's status at the
+    /// subtraction (read again later, it is not `ReadWrite`).
+    fn scaled_softmax_ops(sub_lhs: u64, product_last: TensorStatus) -> Vec<OperationIr> {
+        let numeric = |op| OperationIr::NumericFloat(F32, op);
+        let reduce = |input, out| ReduceDimOpIr {
+            input,
+            out,
+            axis: 1,
+            accumulator_len: 1,
+        };
+        let binary = |lhs, rhs, out| BinaryOpIr { lhs, rhs, out };
+        let lhs_status = if sub_lhs == 2 { product_last } else { RO };
+        vec![
+            scalar(false, t(1, RW, F32), 0, t(2, NEW, F32)),
+            numeric(NumericOperationIr::MaxDim(reduce(
+                t(2, RO, F32),
+                t(3, NEW, F32),
+            ))),
+            numeric(NumericOperationIr::Sub(binary(
+                t(sub_lhs, lhs_status, F32),
+                t(3, RW, F32),
+                t(4, NEW, F32),
+            ))),
+            unary(false, t(4, RW, F32), t(5, NEW, F32)),
+            numeric(NumericOperationIr::SumDim(reduce(
+                t(5, RO, F32),
+                t(6, NEW, F32),
+            ))),
+            numeric(NumericOperationIr::Div(binary(
+                t(5, RW, F32),
+                t(6, RW, F32),
+                t(7, NEW, F32),
+            ))),
+        ]
+    }
+
+    fn run_pattern(pattern: &'static Pattern, ops: &[OperationIr]) -> ChainFuser {
+        let mut f = ChainFuser::new(pattern);
+        for op in ops {
+            f.fuse(op);
+        }
+        f
+    }
+
+    /// Slice 4: the scaled softmax is one match with its scale bound, and outscores
+    /// [`SOFTMAX`], which passes over the product as its lead; a subtraction of the unscaled
+    /// input, or a product read after the chain, is not the pattern.
+    #[test]
+    fn a_scaled_softmax_takes_its_product() {
+        let ops = scaled_softmax_ops(2, RW);
+        let f = run_pattern(&SCALED_SOFTMAX, &ops);
+        let m = f.best.clone().expect("a match");
+        assert_eq!((m.kind, m.lead, m.num_ops), (ChainKind::Softmax, 0, 6));
+        assert_eq!(m.scalars, vec![(ScalarRef::Id(0), Expect::Bind)]);
+        assert_eq!(
+            m.inputs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![TensorId::new(1)]
+        );
+        assert_eq!(m.out.id, TensorId::new(7));
+        let plain = run_pattern(&SOFTMAX, &ops);
+        let p = plain
+            .best
+            .clone()
+            .expect("the plain softmax after its lead");
+        assert_eq!((p.lead, p.num_ops), (1, 6));
+        assert!(f.properties().score > plain.properties().score);
+        assert_eq!((f.properties().score, plain.properties().score), (60, 50));
+        // Near misses.
+        assert!(
+            !run_pattern(&SCALED_SOFTMAX, &scaled_softmax_ops(1, RW))
+                .properties()
+                .ready
+        );
+        assert!(
+            !run_pattern(&SCALED_SOFTMAX, &scaled_softmax_ops(2, RO))
+                .properties()
+                .ready
+        );
     }
 
     /// A chain one operation into its block (a residual `Add` whose sum it reads): the `Add`

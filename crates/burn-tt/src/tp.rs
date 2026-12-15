@@ -4084,15 +4084,15 @@ where
     fn rms(&mut self, a: BufferId, eps: f32) -> Result<(BufferId, [usize; 2]), TtError> {
         self.rep_op("rms", |bf, s, m| bf.rms(s, m.id(a)?, eps))
     }
-    fn l2_clip_factor(
+    fn l2_clip(
         &mut self,
         a: BufferId,
         eps: f32,
         scale: f32,
         cap: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.rep_op("l2_clip_factor", |bf, s, m| {
-            bf.l2_clip_factor(s, m.id(a)?, eps, scale, cap)
+        self.rep_op("l2_clip", |bf, s, m| {
+            bf.l2_clip(s, m.id(a)?, eps, scale, cap)
         })
     }
     fn softmax_rows(
@@ -4106,6 +4106,53 @@ where
         }
         self.rep_op("softmax", |bf, s, m| {
             bf.softmax_rows(s, m.id(x)?, m.id(mask)?, scale)
+        })
+    }
+    fn softmax_short(
+        &mut self,
+        x: BufferId,
+        scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        // Row by row, as the reductions over columns it is made of: each card its rows, or the
+        // whole tensor on every card.
+        self.row_op("softmax_short", |bf, s, m| {
+            bf.softmax_short(s, m.id(x)?, scale)
+        })
+    }
+    fn pick_normalize(
+        &mut self,
+        x: BufferId,
+        ids: BufferId,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        // Replicated, as the pick it begins with.
+        self.rep_op("pick_normalize", |bf, s, m| {
+            bf.pick_normalize(s, m.id(x)?, m.id(ids)?, eps, scale)
+        })
+    }
+    fn top_k_pick_normalize(
+        &mut self,
+        select: BufferId,
+        source: BufferId,
+        k: usize,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
+        // Replicated, as the top-k and the pick it joins.
+        let [a, b] = self.each("top_k_pick_normalize", |bf, s, m| {
+            bf.top_k_pick_normalize(s, m.id(select)?, m.id(source)?, k, eps, scale)
+        })?;
+        Ok([self.rep([a[0], b[0]])?, self.rep([a[1], b[1]])?])
+    }
+    fn sum_products(
+        &mut self,
+        w: BufferId,
+        x: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        // Replicated, as a router's matrix and its token are.
+        self.rep_op("sum_products", |bf, s, m| {
+            bf.sum_products(s, m.id(w)?, m.id(x)?)
         })
     }
     fn rms_norm(
@@ -4277,6 +4324,54 @@ where
         }
         self.rep_op("fold_row", |bf, s, m| bf.fold_row(s, m.id(a)?, dims, fill))
     }
+    fn spread_cols(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+        if self.any_local(&[Some(a)]) {
+            return self.local_op("spread_cols", |bf, s, m| bf.spread_cols(s, m.id(a)?));
+        }
+        self.rep_op("spread_cols", |bf, s, m| bf.spread_cols(s, m.id(a)?))
+    }
+    fn eltwise_spread(
+        &mut self,
+        op: tt_kernels::tensor::Eltwise,
+        a: BufferId,
+        b: Option<BufferId>,
+        c: Option<BufferId>,
+        spread: [usize; 2],
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let run = move |bf: &mut DramBuffers, s: &mut Session<T>, m: &Map<'_>| {
+            bf.eltwise_spread(s, op, m.id(a)?, m.opt(b)?, m.opt(c)?, spread)
+        };
+        match self.any_local(&[Some(a), b, c]) {
+            true => self.local_op("eltwise", run),
+            false => self.rep_op("eltwise", run),
+        }
+    }
+    fn split_row(
+        &mut self,
+        a: BufferId,
+        split: tt_kernels::tensor::RowSplit,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if self.any_local(&[Some(a)]) {
+            return self.local_op("split_row", |bf, s, m| bf.split_row(s, m.id(a)?, split));
+        }
+        self.rep_op("split_row", |bf, s, m| bf.split_row(s, m.id(a)?, split))
+    }
+    fn read_view(
+        &mut self,
+        a: BufferId,
+        first_col: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if self.any_local(&[Some(a)]) {
+            return self.local_op("read_view", |bf, _, m| {
+                bf.read_view(m.id(a)?, first_col, rows, cols)
+            });
+        }
+        self.rep_op("read_view", |bf, _, m| {
+            bf.read_view(m.id(a)?, first_col, rows, cols)
+        })
+    }
     fn gather_rows(
         &mut self,
         sources: &[BufferId],
@@ -4421,6 +4516,24 @@ where
         }
         self.each("scatter", |bf, s, m| {
             bf.scatter_row_segments_into(s, m.id(table)?, m.id(indices)?, m.blk(values)?)
+        })?;
+        Ok(())
+    }
+    fn write_row_runs(
+        &mut self,
+        table: BufferId,
+        src: BufferId,
+        runs: &[(usize, usize, usize)],
+    ) -> Result<(), TtError> {
+        // A replicated state only (a short convolution's): each card writes its own copy. One
+        // placed in parts is refused before anything runs, and its caller composes.
+        if !matches!(self.placed.get(&table), Some(Placed::Rep(_))) {
+            return Err(TtError::unsupported(
+                "tensor parallelism: row runs written into a state that is not replicated",
+            ));
+        }
+        self.each("row runs", |bf, s, m| {
+            bf.write_row_runs(s, m.id(table)?, m.id(src)?, runs)
         })?;
         Ok(())
     }

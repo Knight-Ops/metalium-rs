@@ -905,6 +905,12 @@ performance, ADR 0006) and its predicted gain on the parity workload ([tt-metal-
   - *Gate:* the `k`-row verify step's rows bit for bit against `k` single-row steps, with the negative control a row's
     `K` order perturbed.
   - *Prior art:* tt-metal's Qwen3.5 demo runs MTP speculative decode by default (`models/demos/blackhole/qwen36`).
+  - *Inkling 2 Mini (2026-12-14, [inkling-dspark.md](../plans/inkling-dspark.md)):* its own draft is DSpark
+    (`mtp.safetensors`), built on the host first. **The row-independence argument does not hold for Inkling as it is:**
+    its one-row step takes special paths a multi-row pass does not (`KvConv` and `short_conv` at `t == 1`, the bias
+    rows, the fused `attention_sinks` op), so a `k`-row verify is not the step's bits. Either those paths gain a
+    row-equal multi-row form, or the owner declares the verify's output the contract's. Its convolution states also
+    move with every token, so a rejected draft cannot be cut from the state: the rollback restores or recomputes it.
 - **H13 A fast-prefill contract** (recorded 2026-10-31; bounded after the small-`m` block choice, roadmap follow-ups
   item 1, so it does not measure idle units).
   - *Claim:* a named, opt-in, deterministic contract for prefill products buys more than its error costs:

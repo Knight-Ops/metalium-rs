@@ -481,11 +481,7 @@ impl<B: Backend> PleLayer<B> {
             .reshape([c, kernel])
             .transpose()
             .unsqueeze::<3>();
-        let padded = Tensor::cat(vec![state.clone().cast(DType::F32), x], 1);
-        *state = match ending {
-            Some(rows) => padded.clone().select(1, rows),
-            None => padded.clone().slice([0..n, t..t + past, 0..c]),
-        };
+        let padded = crate::short_conv::window(&state.clone().cast(DType::F32), x);
         let tap = |j: usize| taps.clone().slice([0..1, j..j + 1, 0..c]);
         let at = |j: usize| {
             padded
@@ -496,7 +492,16 @@ impl<B: Backend> PleLayer<B> {
         for j in 1..kernel {
             out = out + at(j) * tap(j);
         }
-        silu(out)
+        let y = silu(out);
+        // The next state after the window's last reader: in place on the card where it can be.
+        match ending {
+            Some(rows) => *state = padded.select(1, rows),
+            None => {
+                debug_assert_eq!(state.dims()[1], past);
+                crate::short_conv::advance(state, &padded, t)
+            }
+        }
+        y
     }
 }
 

@@ -80,7 +80,7 @@ fn ran(kind: &str) -> u64 {
 
 /// Jobs that materialise a view.
 fn copies() -> u64 {
-    ran("copy_blocks") + ran("repack") + ran("repack_many")
+    ran("copy_blocks") + ran("repack") + ran("repack_many") + ran("split_row")
 }
 
 fn slices(r: &[(usize, usize)]) -> Vec<Slice> {
@@ -314,8 +314,9 @@ fn qk<B: burn::tensor::backend::Backend>(
     [heads(0, h), heads(h * d, kv)]
 }
 
+/// Jobs that move elements into a new matrix: per-element repacks and split rows.
 fn repacks() -> u64 {
-    ran("repack") + ran("repack_many")
+    ran("repack") + ran("repack_many") + ran("split_row")
 }
 
 /// RoPE on the heads of a fused projection, in decode (`t = 1`, the heads along one row) and

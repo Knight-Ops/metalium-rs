@@ -406,10 +406,24 @@ pub struct Scale<B: Backend> {
     scale: Param<Tensor<B, 2>>,
 }
 
-/// The relative position bias's bank of profiles, `[d_rel, extent]`.
+/// The relative position bias's bank of profiles, `[d_rel, extent]`, and once prepared
+/// ([`Inkling::prepared`]) as rows, `[extent, d_rel]` in F32: row `d` the profile at distance `d`,
+/// what a one-query step gathers.
 #[derive(Module, Debug)]
 pub struct RelProj<B: Backend> {
     proj: Param<Tensor<B, 2>>,
+    rows: Option<Param<Tensor<B, 2>>>,
+}
+
+impl<B: Backend> RelProj<B> {
+    fn prepare(&mut self) {
+        if self.rows.is_none() {
+            // Times one (exact, signed zeros too): a tensor of its own, where the transpose alone
+            // would stay a view that every step's row select copies first.
+            let rows = self.proj.val().cast(DType::F32).transpose().mul_scalar(1.0);
+            self.rows = Some(Param::from_tensor(rows));
+        }
+    }
 }
 
 /// A depthwise causal convolution's taps, `[channels, 1, kernel]` (PyTorch `Conv1d`), and once
@@ -637,6 +651,7 @@ impl<B: Backend> Layer<B> {
                 },
                 rel_logits_proj: RelProj {
                     proj: param([cfg.d_rel, extent], device),
+                    rows: None,
                 },
                 k_sconv: kv_conv(),
                 v_sconv: kv_conv(),
@@ -1104,36 +1119,16 @@ const INKLING_FILES: (&str, &str) = ("inkling-2-mini", "model-00001-of-00001.saf
 // ---------------------------------------------------------------------------------------------
 // The MoE.
 
-/// The routing of `x` (`[t, hidden]`): the top `top_k` experts by `sigmoid(router) + bias`
-/// ([`top_k_ids`], found once), each weighted by its unbiased score normalised over the `k` (summed
-/// in ascending expert order) and scaled by `route_scale`, as `transformers` gathers and normalises
-/// them.
-///
-/// The router's logits are F32, as the reference's (`mlp.gate` is kept in F32 there): on the card
-/// each a column of F32 products summed on the SFPU, not the Matrix Unit's product, whose TF32
-/// operands move a logit by about `2^-11` of its size, enough to swap the k-th expert for the next
-/// where their scores are that close.
+/// The routing of `x` (`[t, hidden]`): [`crate::moe::sigmoid_routing`] with this layer's router
+/// (`mlp.gate`, F32), its selection bias, `top_k` and `route_scale`.
 pub fn route<B: Backend>(cfg: &InklingConfig, moe: &Moe<B>, x: Tensor<B, 2>) -> Routing<B> {
-    let [t, h] = x.dims();
-    let k = cfg.top_k;
-    let weight = moe.gate.weight.val().cast(DType::F32); // [hidden, experts]
-    let x = x.cast(DType::F32);
-    let logits = Tensor::cat(
-        (0..t)
-            .map(|i| (x.clone().narrow(0, i, 1).reshape([h, 1]) * weight.clone()).sum_dim(0))
-            .collect(),
-        0,
-    );
-    let scores = sigmoid(logits);
-    let chosen = scores.clone() + moe.gate_bias.val().cast(DType::F32).unsqueeze::<2>();
-    let ids = top_k_ids(chosen, k);
-    let picked = scores.gather(1, ids.clone());
-    let sum = picked.clone().sum_dim(1).add_scalar(1e-20);
-    Routing {
-        ids,
-        weights: (picked / sum).mul_scalar(cfg.route_scale),
-        experts: cfg.experts,
-    }
+    crate::moe::sigmoid_routing(
+        x,
+        moe.gate.weight.val(),
+        moe.gate_bias.val(),
+        cfg.top_k,
+        cfg.route_scale,
+    )
 }
 
 /// Whether [`moe_experts`] takes the routed form on the card; on unless turned off.
@@ -1220,69 +1215,22 @@ pub fn attention_residual<B: Backend>(
 }
 
 impl<B: Backend> Gate<B> {
-    /// `(1 - tanh(z F)) x + tanh(z G) m`, `z = [rms(x); rms(m)] D`.
-    fn forward(&self, x: Tensor<B, 3>, m: Tensor<B, 3>, ones: &Ones<B>, eps: f64) -> Tensor<B, 3> {
-        let z = Tensor::cat(
-            vec![
-                unit(x.clone(), &ones.hidden, eps),
-                unit(m.clone(), &ones.hidden, eps),
-            ],
-            2,
-        );
+    /// `(1 - tanh(z F)) x + tanh(z G) m`, `z = [rms(x); rms(m)] D`, `ux` the caller's `rms(x)`
+    /// (gates of one `x` share it: one norm, not one a gate).
+    fn forward(
+        &self,
+        x: Tensor<B, 3>,
+        ux: Tensor<B, 3>,
+        m: Tensor<B, 3>,
+        ones: &Ones<B>,
+        eps: f64,
+    ) -> Tensor<B, 3> {
+        let z = Tensor::cat(vec![ux, unit(m.clone(), &ones.hidden, eps)], 2);
         let z = project(z, &self.down);
         let forget = project(z.clone(), &self.forget).tanh();
         let gain = project(z, &self.gain).tanh();
         (forget.neg().add_scalar(1.0)) * x + gain * m
     }
-}
-
-/// A depthwise causal convolution of `x` (`[1, t, c]`) after the `kernel - 1` inputs in `state`
-/// (`[1, kernel - 1, c]`), whose taps are `taps` (`[1, kernel, c]`, row `j` the window's `j`th input,
-/// the oldest first) plus, for each token, `extra(j)` (`[1, t, c]`, the dynamic taps), plus `x`,
-/// divided by `scale`; `state` becomes the last `kernel - 1` inputs (or what `carry` selects of
-/// `[state, x]`'s rows: a padded chunk's). One token's window is one product and one sum.
-fn convolve<B: Backend>(
-    x: Tensor<B, 3>,
-    state: &mut Tensor<B, 3>,
-    taps: Tensor<B, 3>,
-    extra: Option<&dyn Fn(usize) -> Tensor<B, 3>>,
-    scale: f64,
-    carry: Option<&Tensor<B, 1, Int>>,
-) -> Tensor<B, 3> {
-    let [n, t, c] = x.dims();
-    let [_, kernel, _] = taps.dims();
-    let past = kernel - 1;
-    let x = x.cast(DType::F32);
-    let padded = Tensor::cat(vec![state.clone(), x.clone()], 1);
-    *state = match carry {
-        None => padded.clone().narrow(1, t, past),
-        Some(rows) => padded
-            .clone()
-            .reshape([past + t, c])
-            .select(0, rows.clone())
-            .reshape([n, past, c]),
-    };
-    let out = if t == 1 {
-        let taps = match extra {
-            None => taps,
-            Some(extra) => taps + Tensor::cat((0..kernel).map(extra).collect(), 1),
-        };
-        (padded * taps).sum_dim(1)
-    } else {
-        let tap = |j: usize| {
-            let row = taps.clone().narrow(1, j, 1);
-            match extra {
-                None => row,
-                Some(extra) => row + extra(j),
-            }
-        };
-        let mut out = padded.clone().narrow(1, 0, t) * tap(0);
-        for j in 1..kernel {
-            out = out + padded.clone().narrow(1, j, t) * tap(j);
-        }
-        out
-    };
-    (out + x).div_scalar(scale)
 }
 
 impl<B: Backend> Conv<B> {
@@ -1298,7 +1246,7 @@ impl<B: Backend> Conv<B> {
             .as_ref()
             .map_or_else(|| taps_of(&self.weight), |t| t.val());
         let kernel = taps.dims()[1];
-        convolve(x, state, taps, None, ((kernel + 1) as f64).sqrt(), carry)
+        crate::short_conv::residual(x, state, taps, None, ((kernel + 1) as f64).sqrt(), carry)
     }
 }
 
@@ -1325,7 +1273,14 @@ impl<B: Backend> KvConv<B> {
         let this = prepared.as_ref().unwrap_or(self);
         let taps = this.taps.as_ref().expect("prepared").val();
         let Some(proj) = &self.weight_proj else {
-            return convolve(x, state, taps, None, ((k + 1) as f64).sqrt(), carry);
+            return crate::short_conv::residual(
+                x,
+                state,
+                taps,
+                None,
+                ((k + 1) as f64).sqrt(),
+                carry,
+            );
         };
         let [_, t, c] = x.dims();
         let kh = cfg.kv_heads;
@@ -1340,7 +1295,7 @@ impl<B: Backend> KvConv<B> {
             let heads = this.heads.as_ref().expect("prepared").val();
             let lags = dynamic.flip([3]).swap_dims(2, 3).reshape([1, k, kh, 1]);
             let taps = (heads + lags).reshape([1, k, c]);
-            return convolve(x, state, taps, None, scale, carry);
+            return crate::short_conv::residual(x, state, taps, None, scale, carry);
         }
         let extra = |j: usize| {
             dynamic
@@ -1349,7 +1304,7 @@ impl<B: Backend> KvConv<B> {
                 .expand([1, t, kh, per_head])
                 .reshape([1, t, c])
         };
-        convolve(x, state, taps, Some(&extra), scale, carry)
+        crate::short_conv::residual(x, state, taps, Some(&extra), scale, carry)
     }
 }
 
@@ -1487,19 +1442,29 @@ impl<B: Backend> Attention<B> {
                 .reshape([1, 1, hs * dr]);
         let rs = l2_clip(rs.reshape([1, t, hs, dr]), cfg.rel_clip);
         let rs = log_scaled(rs).reshape([t * hs, dr]);
-        let proj = self.rel_logits_proj.proj.val().cast(DType::F32);
-        let extent = proj.dims()[1];
-        // `[t, heads, extent]` -> rows `(query, distance)`, a column a head.
-        let table = rs
-            .matmul(proj)
-            .reshape([t, hs, extent])
-            .swap_dims(1, 2)
-            .reshape([t * extent, hs]);
-        let bias = table
-            .select(0, at.index.clone())
-            .reshape([1, t, len, hs])
-            .permute([0, 3, 1, 2])
-            .mask_fill(at.far.clone().expand([1, hs, t, len]), 0.0);
+        let bias = match &self.rel_logits_proj.rows {
+            // One query: each key's profile gathered (its distance's row), then one product per
+            // head and key, `[heads, len]` as the scores lie: the same sums of `d_rel` products
+            // as the table's below, without the table's two transposes.
+            Some(rows) if t == 1 => rs
+                .matmul(rows.val().select(0, at.index.clone()).transpose())
+                .reshape([1, hs, 1, len]),
+            _ => {
+                let proj = self.rel_logits_proj.proj.val().cast(DType::F32);
+                let extent = proj.dims()[1];
+                // `[t, heads, extent]` -> rows `(query, distance)`, a column a head.
+                let table = rs
+                    .matmul(proj)
+                    .reshape([t, hs, extent])
+                    .swap_dims(1, 2)
+                    .reshape([t * extent, hs]);
+                table
+                    .select(0, at.index.clone())
+                    .reshape([1, t, len, hs])
+                    .permute([0, 3, 1, 2])
+            }
+        }
+        .mask_fill(at.far.clone().expand([1, hs, t, len]), 0.0);
         let sink = project(q_in.clone(), &self.attn_sink_proj)
             .cast(DType::F32)
             .reshape([1, t, hs])
@@ -1529,6 +1494,7 @@ impl<B: Backend> Attention<B> {
 
 /// One visit's state: its keys and values (as its [`KvSlot`] keeps them) and four convolution
 /// states (key, value, after the attention, after the MoE), `[1, kernel - 1, channels]`.
+#[derive(Clone)]
 pub struct Convs<B: Backend> {
     pub k: Tensor<B, 3>,
     pub v: Tensor<B, 3>,
@@ -1578,6 +1544,7 @@ impl<B: Backend> Inkling<B> {
             s
         };
         let gates = l.controllers.as_ref().filter(|_| messages.is_some());
+        let u = |t: &Tensor<B, 3>| unit(t.clone(), &ones.hidden, eps);
         let (q_in, k_in, v_in) = if full {
             let (q, k, v) = match &l.attn_queries {
                 None => (x.clone(), x.clone(), x.clone()),
@@ -1589,11 +1556,19 @@ impl<B: Backend> Inkling<B> {
                 }
             };
             let (q, k, v) = match (gates, messages) {
-                (Some(g), Some(m)) => (
-                    g.attn.forward(q, m[0].clone(), ones, eps),
-                    g.k.forward(k, m[1].clone(), ones, eps),
-                    g.v.forward(v, m[2].clone(), ones, eps),
-                ),
+                (Some(g), Some(m)) => {
+                    // Without queries the three inputs are `x`: one norm for the three gates.
+                    let uq = u(&q);
+                    let (uk, uv) = match &l.attn_queries {
+                        None => (uq.clone(), uq.clone()),
+                        Some(_) => (u(&k), u(&v)),
+                    };
+                    (
+                        g.attn.forward(q, uq, m[0].clone(), ones, eps),
+                        g.k.forward(k, uk, m[1].clone(), ones, eps),
+                        g.v.forward(v, uv, m[2].clone(), ones, eps),
+                    )
+                }
                 _ => (q, k, v),
             };
             (
@@ -1610,11 +1585,20 @@ impl<B: Backend> Inkling<B> {
             };
             let norm = l.attn_norm.as_ref().unwrap();
             match (gates, messages) {
-                (Some(g), Some(m)) => (
-                    norm.forward(g.attn.forward(h.clone(), m[0].clone(), ones, eps)),
-                    norm.forward(g.k.forward(h.clone(), m[1].clone(), ones, eps)),
-                    norm.forward(g.v.forward(h, m[2].clone(), ones, eps)),
-                ),
+                (Some(g), Some(m)) => {
+                    let uh = u(&h);
+                    (
+                        norm.forward(g.attn.forward(
+                            h.clone(),
+                            uh.clone(),
+                            m[0].clone(),
+                            ones,
+                            eps,
+                        )),
+                        norm.forward(g.k.forward(h.clone(), uh.clone(), m[1].clone(), ones, eps)),
+                        norm.forward(g.v.forward(h, uh, m[2].clone(), ones, eps)),
+                    )
+                }
                 _ => {
                     let h = norm.forward(h);
                     (h.clone(), h.clone(), h)
@@ -1644,7 +1628,10 @@ impl<B: Backend> Inkling<B> {
         };
         let m_in = attention_residual(l.mlp_query.val().unsqueeze::<2>(), &states).remove(0);
         let m_in = match (gates, messages) {
-            (Some(g), Some(m)) => g.mlp.forward(m_in, m[3].clone(), ones, eps),
+            (Some(g), Some(m)) => {
+                let um = u(&m_in);
+                g.mlp.forward(m_in, um, m[3].clone(), ones, eps)
+            }
             _ => m_in,
         };
         let m_in = l.mlp_norm.forward(m_in);
@@ -1668,6 +1655,23 @@ impl<B: Backend> Inkling<B> {
         carry: Option<&Tensor<B, 1, Int>>,
         at: &RelativeIndex<B>,
     ) -> Tensor<B, 3> {
+        self.decode_tapped(x, kv, convs, carry, at, &[], &mut Vec::new())
+    }
+
+    /// [`Self::decode`], pushing onto `taps_out` the residual stream entering each visit whose index
+    /// (in [`InklingConfig::visits`] order) is in `taps`, `[1, t, hidden]`, in visit order: the
+    /// target features a draft reads (SGLang's `state.partial` at `layers_to_capture`).
+    #[allow(clippy::too_many_arguments)]
+    fn decode_tapped(
+        &self,
+        x: Tensor<B, 3>,
+        kv: &mut [Box<dyn KvSlot<B> + '_>],
+        convs: &mut [Convs<B>],
+        carry: Option<&Tensor<B, 1, Int>>,
+        at: &RelativeIndex<B>,
+        taps: &[usize],
+        taps_out: &mut Vec<Tensor<B, 3>>,
+    ) -> Tensor<B, 3> {
         let cfg = &self.config;
         let ones = &self.ones();
         let eps = cfg.eps;
@@ -1677,7 +1681,7 @@ impl<B: Backend> Inkling<B> {
         let mut pre: Option<(Tensor<B, 3>, Vec<Tensor<B, 3>>)> = None;
         let mut messages_from: Option<Vec<Tensor<B, 3>>> = None;
         let pre_blocks = cfg.loop_start / cfg.block;
-        for visit in cfg.visits() {
+        for (index, visit) in cfg.visits().into_iter().enumerate() {
             let Visit { layer, pass, slot } = visit;
             if layer == cfg.loop_start && cfg.is_loop(layer) {
                 if pass == 0 {
@@ -1717,6 +1721,9 @@ impl<B: Backend> Inkling<B> {
                 }
                 _ => None,
             };
+            if taps.contains(&index) {
+                taps_out.push(h.clone());
+            }
             let nh = norm(&h);
             let out = self.visit(
                 layer,
@@ -1742,6 +1749,12 @@ impl<B: Backend> Inkling<B> {
 
     /// The logits `[1, unpadded_vocab]` of a normed row `[1, hidden]`, soft-capped.
     fn head(&self, last: Tensor<B, 2>) -> Tensor<B, 2> {
+        softcap(self.unembed_rows(last), self.config.logit_softcap)
+    }
+
+    /// The output projection of rows `[n, hidden]`, `[n, unpadded_vocab]` F32, not soft-capped: the
+    /// head a draft shares (`tt_models::inkling_dspark`).
+    pub fn unembed_rows(&self, last: Tensor<B, 2>) -> Tensor<B, 2> {
         let cfg = &self.config;
         let product = |last: Tensor<B, 2>, weight: Tensor<B, 2>| {
             if weight.dtype() == DType::BF16 {
@@ -1764,12 +1777,11 @@ impl<B: Backend> Inkling<B> {
                 1,
             )
         };
-        let logits = if logits.dims()[1] > cfg.unpadded_vocab {
+        if logits.dims()[1] > cfg.unpadded_vocab {
             logits.narrow(1, 0, cfg.unpadded_vocab)
         } else {
             logits
-        };
-        softcap(logits, cfg.logit_softcap)
+        }
     }
 
     /// The normed embedding rows of `tokens` (`[1, t]`), F32.
@@ -1928,6 +1940,7 @@ impl<B: Backend> Inkling<B> {
             l.mlp_sconv.prepare();
             l.attn.k_sconv.prepare(self.config.kv_heads);
             l.attn.v_sconv.prepare(self.config.kv_heads);
+            l.attn.rel_logits_proj.prepare();
         }
         self
     }
@@ -2558,6 +2571,7 @@ fn dense_layer<B: burn_tt::storage::StorageBackend>(
 // Eager decoding: a state that grows.
 
 /// A visit's keys and values, grown by concatenation.
+#[derive(Clone)]
 struct Grown<B: Backend> {
     k: Option<Tensor<B, 4>>,
     v: Option<Tensor<B, 4>>,
@@ -2578,6 +2592,9 @@ impl<B: Backend> KvSlot<B> for Grown<B> {
 }
 
 /// The state of one sequence for eager decoding: each slot's keys, values and convolution states.
+/// A clone is a snapshot to return to (speculative decoding's rollback): the tensors are shared,
+/// never written in place.
+#[derive(Clone)]
 pub struct State<B: Backend> {
     kv: Vec<Grown<B>>,
     convs: Vec<Convs<B>>,
@@ -2623,6 +2640,43 @@ impl<B: Backend> Inkling<B> {
         out
     }
 
+    /// [`Self::hidden`] with the target features a draft reads: `[1, t, taps, hidden]`, one row a
+    /// tap, each the residual stream entering that visit (an index of [`InklingConfig::visits`]),
+    /// or, for the index one past the last visit, the final normed state the head reads.
+    pub fn hidden_with_taps(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        state: &mut State<B>,
+        taps: &[usize],
+    ) -> (Tensor<B, 3>, Tensor<B, 4>) {
+        let [_, t] = tokens.dims();
+        let visits = self.config.visits().len();
+        assert!(
+            taps.windows(2).all(|w| w[0] < w[1]) && taps.iter().all(|&i| i <= visits),
+            "taps must be increasing visit indices up to {visits}, got {taps:?}"
+        );
+        let device = tokens.device();
+        let start = state.len;
+        let len = start + t;
+        let positions = Tensor::<B, 1, Int>::arange(start as i64..len as i64, &device);
+        let at = RelativeIndex::new(&self.config, positions, len, len <= self.config.log_floor);
+        let x = self.embed(tokens);
+        let mut kv: Vec<Box<dyn KvSlot<B> + '_>> = state
+            .kv
+            .iter_mut()
+            .map(|g| Box::new(GrownRef(g)) as Box<dyn KvSlot<B> + '_>)
+            .collect();
+        let mut rows = Vec::new();
+        let out = self.decode_tapped(x, &mut kv, &mut state.convs, None, &at, taps, &mut rows);
+        state.len = len;
+        if taps.last() == Some(&visits) {
+            rows.push(out.clone());
+        }
+        let h = self.config.hidden;
+        let rows = rows.into_iter().map(|r| r.reshape([1, t, 1, h])).collect();
+        (out, Tensor::cat(rows, 2))
+    }
+
     /// The logits `[t, unpadded_vocab]` at every one of `tokens` (`[1, t]`), appended to `state`: a
     /// teacher-forced reference in one pass.
     pub fn logits_all(&self, tokens: Tensor<B, 2, Int>, state: &mut State<B>) -> Tensor<B, 2> {
@@ -2630,6 +2684,13 @@ impl<B: Backend> Inkling<B> {
         let h = self.config.hidden;
         let x = self.hidden(tokens, state);
         self.head(x.reshape([t, h]))
+    }
+
+    /// The soft-capped logits `[t, unpadded_vocab]` of final hidden rows `[1, t, hidden]`
+    /// ([`Self::hidden`]'s).
+    pub fn logits_of(&self, hidden: Tensor<B, 3>) -> Tensor<B, 2> {
+        let [_, t, h] = hidden.dims();
+        self.head(hidden.reshape([t, h]))
     }
 
     /// The logits `[1, unpadded_vocab]` after the last of `tokens` (`[1, t]`), appended to `state`.
