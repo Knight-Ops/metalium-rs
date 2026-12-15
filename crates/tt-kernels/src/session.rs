@@ -1162,6 +1162,12 @@ pub struct Session<T: Transport> {
     /// The caller's name for the ops it queues now ([`Session::set_op_label`]),
     /// kept in a capture's [`trace::OpRecord`]s.
     op_label: &'static str,
+    /// The op being queued must start at unit 0 (`Session::submit_jobs_on_first`: the mesh's
+    /// ring-and-wait reads unit 0's words), whatever [`Session::deal_start`] would choose.
+    pin_first: bool,
+    /// The segment's seed for [`Session::deal_start`]: a hash of the last op kept at unit 0 (a
+    /// product, mostly) in the capture, so the ops between two such ops share one start.
+    deal_seed: Option<u64>,
     /// Where tensors take and lose the tile layout ([`Session::set_tilize`]).
     tilize: Tilize,
     /// The next free byte of `staging`, used as a ring by queued uploads;
@@ -1762,6 +1768,19 @@ fn program_meter_charge(tile: NocCoord<Noc0>, h: u64, bytes: u64, label: &'stati
     }
 }
 
+/// The program meter's busiest unit since the last capture began: its tile and its programs'
+/// bytes (`docs/plans/qwen4-loop.md` 6.9: unit 0 holds them all when every op is dealt from it).
+pub fn program_meter_busiest() -> Option<(NocCoord<Noc0>, u64)> {
+    let guard = PROGRAM_METER.lock().unwrap();
+    let m = guard.as_ref()?;
+    let mut per: std::collections::HashMap<(u8, u8), u64> = std::collections::HashMap::new();
+    for ((x, y, _), b) in &m.bytes {
+        *per.entry((*x, *y)).or_default() += b;
+    }
+    let ((x, y), b) = per.into_iter().max_by_key(|(_, b)| *b)?;
+    Some((NocCoord::new(x, y)?, b))
+}
+
 /// The program meter's ten largest ops on `tile`, bytes and op, largest first, and the unit's
 /// total: what the capture's programs there are.
 pub fn program_meter(tile: NocCoord<Noc0>) -> (Vec<(u64, &'static str)>, u64) {
@@ -1871,7 +1890,12 @@ fn place_programs<T: Transport>(
                 let hash = crate::program_cache::hash(&words);
                 // As the kernels' programs above: another trace's held scripts may make room once
                 // nothing queued can run them (a replay restores them, as it does its programs).
-                let address = match cache.place_hashed_evicting(&words, hash, !in_flight) {
+                let placed_here = cache.place_hashed_evicting(&words, hash, !in_flight);
+                if matches!(placed_here, Ok(Placed::Hit(_) | Placed::Upload(_))) {
+                    let bytes = (words.len() as u64 * 4).next_multiple_of(16);
+                    program_meter_charge(tile, hash, bytes, "(list scripts)");
+                }
+                let address = match placed_here {
                     Ok(Placed::Hit(address)) => address,
                     Ok(Placed::Upload(address)) => {
                         let bytes: Vec<u8> =
@@ -3400,6 +3424,8 @@ impl<T: Transport> Session<T> {
             last_dense_dealt: None,
             probe_scratch: None,
             op_label: "",
+            pin_first: false,
+            deal_seed: None,
             staging_at: 0,
             staging_busy: false,
             tilize: Tilize::Host,
@@ -6114,6 +6140,75 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
+    /// The unit an op's jobs are dealt from (`docs/plans/qwen4-loop.md` 6.9): its queue `q` runs on
+    /// unit `first + q`. Unit 0 everywhere but in a capture with `TT_DEAL_HASHED=1` (the A/B's
+    /// switch, deleted with its verdict). Unit 0 runs a part of every op dealt from it, so it held
+    /// every distinct program of a trace (the program meter: Qwen4's QSA traces were refused there
+    /// for room).
+    ///
+    /// Ops kept at unit 0: linked ops and products (their entries name their partners' tiles, or
+    /// the next product's weights stream past their units), attention, the mesh's
+    /// ([`Session::submit_jobs_on_first`]), and those spanning the units. Each such op seeds a
+    /// segment: the ops after it, up to the next, start at one unit, a hash of it, below the units
+    /// it ran on (the last product's, past which the next one's weights stream). A segment's ops
+    /// so share their units, as dealt from unit 0 they did (a barrier between them is pruned where
+    /// each unit reads what it wrote); every repeat of a layer deals as the last (planned
+    /// residency's periods and holders see the same units); and the segments' programs are spread
+    /// over the units rather than all on unit 0. Before the capture's first such op, unit 0.
+    fn deal_start(
+        &mut self,
+        jobs: &[tensor::Job],
+        desc: &crate::graph::OpDesc,
+        units: usize,
+    ) -> usize {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("TT_DEAL_HASHED").as_deref() == Ok("1")) {
+            return 0;
+        }
+        let n = self.units.len();
+        let spread = units.clamp(1, n);
+        let Some(c) = self.capture.as_ref() else {
+            return 0;
+        };
+        let name = desc.name;
+        let fixed = [
+            "matmul",
+            "product",
+            "attention",
+            "mesh",
+            "exchange",
+            "gather",
+            "rows_to_dense",
+            "rows_from_dense",
+        ]
+        .iter()
+        .any(|k| name.contains(k))
+            || desc.agent.is_some()
+            || !desc.parts.is_empty()
+            || self.pin_first
+            || linked_groups(jobs, spread).is_ok_and(|l| l.is_some());
+        if fixed {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            name.hash(&mut h);
+            spread.hash(&mut h);
+            for job in jobs {
+                job.len().hash(&mut h);
+            }
+            self.deal_seed = Some(h.finish());
+            return 0;
+        }
+        let (Some(seed), w) = (self.deal_seed, c.weight_units) else {
+            return 0;
+        };
+        // Units past the last product's are where the next one's weights stream.
+        let room = if w == 0 { n } else { w.min(n) };
+        if n < 2 || spread >= room {
+            return 0;
+        }
+        (seed % (room - spread + 1) as u64) as usize
+    }
+
     /// Queue an op's jobs ([`Session::execute`] with batching): each unit's
     /// share as few lists as fit, then -- with more than one unit -- a barrier
     /// on every unit, since the next op may read what any unit wrote.
@@ -6129,8 +6224,9 @@ impl<T: Transport> Session<T> {
             .as_ref()
             .map(|c| c.units.iter().map(|u| u.stream.len()).collect());
         let mut what = "";
+        let first = self.deal_start(&jobs, &desc, units);
         let start = self.mark();
-        let result = self.enqueue_work_inner(jobs, units, budget, &mut what);
+        let result = self.enqueue_work_inner(jobs, units, first, budget, &mut what);
         self.host.ops += 1;
         self.stage(HostStage::Enqueue, start);
         if let (Some(c), Some(starts)) = (self.capture.as_mut(), starts) {
@@ -6291,6 +6387,7 @@ impl<T: Transport> Session<T> {
         &mut self,
         jobs: Vec<tensor::Job>,
         units: usize,
+        first: usize,
         budget: u64,
         what: &mut &'static str,
     ) -> Result<(), TensorError> {
@@ -6305,10 +6402,18 @@ impl<T: Transport> Session<T> {
         // ([`linked_groups`]).
         let mut linked = linked_groups(&jobs, spread)?;
         let lens: Vec<usize> = jobs.iter().map(Vec::len).collect();
-        let mut queues: Vec<Vec<Step>> = vec![Vec::new(); spread];
+        // Queue `q` is unit `q`: the op's queues are units `first..first + spread`
+        // ([`Session::deal_start`]), the ones before it empty.
+        let first = if linked.is_some() || first + spread > n {
+            0
+        } else {
+            first
+        };
+        let mut queues: Vec<Vec<Step>> = vec![Vec::new(); first + spread];
         for (j, job) in jobs.into_iter().enumerate() {
-            queues[j % spread].extend(job);
+            queues[first + j % spread].extend(job);
         }
+        let dealt = queues.len();
         if self.capture.is_some() {
             self.pending_shape = shape_of(&queues);
             self.pending_allocs = self.dram.as_ref().map_or(0, |d| d.alloc.logged().len());
@@ -6348,7 +6453,9 @@ impl<T: Transport> Session<T> {
         // replay to count. Nothing below loops over the session's other units: on many
         // tiles that was a host cost every op paid.
         let capturing = self.capture.is_some();
-        let mut arriving: Vec<usize> = (0..spread).filter(|&u| !queues[u].is_empty()).collect();
+        let mut arriving: Vec<usize> = (0..queues.len())
+            .filter(|&u| !queues[u].is_empty())
+            .collect();
         // A released barrier is released by unit 0 once it arrives: it arrives at every one,
         // with a list of its own where the op did not run on it.
         if self.releasing()
@@ -6363,8 +6470,11 @@ impl<T: Transport> Session<T> {
         // barrier is counted, since that target includes the unit's own arrival,
         // which it would wait for in vain. It rides at the front of the unit's first
         // list for the op ([`lead_with`]), not in a list of its own.
-        let mut behind: Vec<Option<u32>> = vec![None; spread];
+        let mut behind: Vec<Option<u32>> = vec![None; queues.len()];
         if n > 1 {
+            // Unit 0 holds the barrier counter, which its mover's start resets: started even for
+            // an op dealt past it ([`Session::deal_start`]).
+            self.ensure_unit(0)?;
             for &u in &arriving {
                 self.ensure_unit(u)?;
             }
@@ -6380,13 +6490,13 @@ impl<T: Transport> Session<T> {
         // profile mode syncs after every op), which catches every unit up on the card but puts
         // no wait in a replay's stream.
         let trace_behind: Vec<Option<u32>> = match &self.capture {
-            Some(c) if n > 1 => (0..spread)
+            Some(c) if n > 1 => (0..queues.len())
                 .map(|u| {
                     (!queues[u].is_empty() && c.units[u].barriers_accounted != c.barrier_ops)
                         .then(|| self.barriers.wrapping_sub(c.barriers_base))
                 })
                 .collect(),
-            _ => vec![None; spread],
+            _ => vec![None; queues.len()],
         };
         let mut trace_behind = trace_behind;
         // In rounds: every unit's first list, then every unit's second, and
@@ -6461,7 +6571,7 @@ impl<T: Transport> Session<T> {
             ]
         });
         let fold = barrier.filter(|_| self.capture.is_none());
-        let mut folded = vec![false; spread];
+        let mut folded = vec![false; dealt];
         // A prefetching product's `PREFETCH` lists (`tile_op::matmul::Plan::push_prefetched_jobs`): in
         // a capture each goes into its unit's stream ahead of the unit's catch-up wait, behind a
         // wait for its anchor -- the last weight-streaming product, or the last the unit took
@@ -7155,6 +7265,7 @@ impl<T: Transport> Session<T> {
         crate::l1::take_planned_top();
         program_meter_reset();
         self.captures_begun += 1;
+        self.deal_seed = None;
         self.capture = Some(trace::Capture {
             epoch: self.epoch,
             serial: self.captures_begun,
@@ -12838,7 +12949,10 @@ impl<T: Transport> Session<T> {
         jobs: Vec<tensor::Job>,
         desc: crate::graph::OpDesc,
     ) -> Result<(), TensorError> {
-        self.submit_jobs_on(jobs, desc, 1, RESET_BUDGET)
+        self.pin_first = true;
+        let queued = self.submit_jobs_on(jobs, desc, 1, RESET_BUDGET);
+        self.pin_first = false;
+        queued
     }
 
     /// [`Session::submit_jobs`] for jobs built for `units` units.
