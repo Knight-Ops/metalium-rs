@@ -764,3 +764,21 @@ Through the loop tool on `e08d521` (two cards, three 56-token prefills a run; `r
   on the cards).
 - The tool on `e08d521` predated inkling-loop's B-A-first change, so this ABBA ran BAAB on both configurations; merged
   since (`ec2ff8b`).
+
+### 6.7 The prompt prefetch kept (2026-12-15)
+
+When a prefill starts, `Qwen4::prefetch_host_rows` hashes the prompt's n-gram ids and four detached host threads read
+those rows (`NgramTable::prefetch`), so each chunk's lookup finds them in the page cache. The bytes uploaded are
+unchanged; only when they are read changes. ABBA on two cards on `5bb5363` (B A first, cold rows in both arms,
+`TT_PROBE_NGRAM_COLD=1`; `runs.tsv`):
+
+| | B (prefetch) | A (none) | delta |
+|---|--:|--:|--:|
+| 56-token prefill, cold rows (`1797350656`-`1797351910`) | 1,283.8 / 1,284.0 ms | 1,303.2 / 1,304.1 ms | **-19.8 ms (-1.52%)**, spreads 1-4 ms, apart |
+| decode step | 59.624 / 59.179 ms | 59.378 / 59.067 ms | +0.18 ms (+0.30%), spreads overlap: under the 0.5% line |
+
+- **Kept**, on by default (`TT_NGRAM_PREFETCH` deleted). It recovers ~20 ms of the cold prompt's ~30 ms; the rest is
+  the first chunk's own rows, which its lookup reads before the threads get ahead.
+- With warm rows the prefetch reads resident pages only (896 rows); not A/B'd separately.
+- The decode step in both arms is ~59.2 ms against slice A's 62.68 on `e08d521`: the tree has inkling-loop's slices 6
+  and 7 since (`ec2ff8b`). The difference was not taken apart.

@@ -899,8 +899,7 @@ impl<B: Backend> FixedShapeDecoder<B> for Qwen4<B> {
     }
 
     fn prefetch_host_rows(&self, tokens: &[i32]) {
-        // `TT_NGRAM_PREFETCH=0`: off, for the loop's A/B only (deleted with its verdict).
-        if std::env::var("TT_NGRAM_PREFETCH").as_deref() == Ok("0") || self.host_rows() == 0 {
+        if self.host_rows() == 0 {
             return;
         }
         if let Some(table) = &self.table {
