@@ -157,8 +157,46 @@ several times. The 64-position bench may not regress more than 0.5%.
     trace (profile 1797356496), that is roughly 2.5 ms a step at every length, against one fused op today.
   - The choice depends only on `l`, so every backend computes the same arithmetic. The 64-position bench keeps its
     digest.
-- [ ] Silicon: step332, `step278_inkling` against HuggingFace, new digests, and the long bench B A.
-- [ ] Items 3 to 6.
+- [x] **Silicon, first pass** (`opt/slice-8` 58e3f35, card 0 and two cards):
+  - `step332` on card 0 passes (run 1797363920), including the 4,096 and 8,192 cases with a BF16 cache.
+  - The 64-position bench (two cards, BFP8): 60.298 ms, its tokens `aff9739b` as before (run 1797363988; the
+    cache is below `FLASH_PAST`, so the arithmetic is today's).
+  - **The 4,096 long bench failed at build** (run 1797364311). The chunk capture beside the step traces
+    (`Step(64)`, `Step(4096)`, `Fresh`) found unit NoC0(1, 2)'s program cache full: 245,616 of 245,760 bytes held.
+    The partials op's programs were built for each job's exact row count and mask broadcast. On ttsim
+    (`probe_s8_programs`) one unit held 13,264 bytes in 25 programs for a decode step (`m` 3) and 15,136 for an
+    8-row chunk, 20,800 for both.
+  - Fixed (1ec2a2e): a face-row job reads a one-row mask row by row
+    (`tt_kernels::attention::partials_row_mask`), and builds its programs for its live-row class (8, 16 or 32).
+    Decode and 8-row chunks now run one set of 15,136 bytes. Bits unchanged (`step332`). The same lesson as
+    failed-approaches' "a traced op's shape as SFPU immediates": count an op's programs over the model's shapes.
+  - Long A (`inkling-loop` 532ecbe, run 1797365467): decode at 4,096 104.80 ms, the 4,080-token prefill
+    280.57 s, the build 1,396 s.
+- [x] **Item 3, the window's blocks** (`opt/slice-8-fw`: 385bc77, 1ec2a2e). The owner chose the firmware change
+  over the ring cache, on condition that the mover does not slow down.
+  - `record::GATHER_INDEXED` in rows mode now takes bit 1 together with `GATHER_B_UNPACK_TRANSPOSE`. Op(B)'s
+    columns are then B's tile rows, so the record's columns must lie in one block
+    (`first / ct + j0 + cols <= block`). Everything else is refused as before. The B image grows 44 bytes, all in
+    `run_record` (`indexed_gather` is inlined there). `run_entries`, `record_entry`, `exec`, `issue` and `credit`
+    are unchanged in size and address (`cargo xtask fw-size`; profile build room 36 bytes). `step172` and
+    `step173` pass.
+  - `BlockItem::block` names an index register. A job with one reads its keys and values with
+    `GATHER_INDEXED` from the head's block 0, through a reference whose tile row is folded into the channel
+    bases (`rebased_ref`): the record checks `first` against one block, wherever the head lies.
+  - Burn: `attention_partials(.., blocks: Option<[1, n] I32>, ..)`. Its composition selects those blocks' rows.
+  - Model: `window_blocks` gives `ceil((window - 1 + t) / 256) + 1` blocks from the one holding
+    `positions[0] - (window - 1)`, moved back so that all lie in the cache (5 at decode, 6 for an 8-row chunk).
+    `attention_sinks_window` is bit for bit the full flash, because every other block is masked for every row.
+    Inkling's sliding layers use it past `FLASH_PAST`, with the pairs and the bias computed over the window's
+    positions alone.
+  - Gates: `step332::blocks_the_card_chooses_are_the_composition_bit_for_bit` (ttsim; another index gives other
+    bits). Flex: `a_window_s_blocks_alone_are_every_block_s_attention_bit_for_bit` (control: a window wider than
+    its blocks), `a_window_s_blocks_are_where_its_positions_are`, and Inkling windowed against the growing state
+    (a block off by one fails it, 5.4e-3 against 1e-3).
+  - Queued: the mover before and after on silicon (`silicon_bench_memory` and the 64-position Inkling bench,
+    B A B A), then the 4,096 long bench of 1ec2a2e against long A.
+- [ ] `step278_inkling` against HuggingFace, new digests at 4,096, the slice gate set.
+- [ ] Items 4 to 6.
 
 ### Findings while measuring (2026-12-15)
 
@@ -188,4 +226,4 @@ several times. The 64-position bench may not regress more than 0.5%.
       (`RelativeIndex` with the slots' positions in place of `arange(len)`).
     - Its cost: keys sit in ring order once it wraps, so the blocks' sums run in slot order. That is a further
       arithmetic change, deterministic, and only in the flash regime.
-    - **For the owner.**
+    - **Decided (owner, 2026-12-15): the firmware change, measured for the mover's speed.** See item 3 above.
