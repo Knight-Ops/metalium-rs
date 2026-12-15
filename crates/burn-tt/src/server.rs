@@ -653,8 +653,9 @@ pub trait Engine {
     ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
         Err(unsupported())
     }
-    /// The column sums of `w`'s products with the column `x` broadcast across it, `[1, cols]`,
-    /// left on the device (`tt_kernels::session::Session::sum_products_rows`): a router's scores.
+    /// The column sums of `w`'s products with each column of `x` (`[rows, n]`) broadcast across
+    /// it, left on the device (`tt_kernels::session::Session::sum_products_columns`): column `j`'s
+    /// in row `32 j` of `[32 n, cols]`, or `[1, cols]` for one column. A router's scores.
     fn sum_products(
         &mut self,
         _w: BufferId,
@@ -2740,7 +2741,7 @@ impl DramBuffers {
         x: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (tw, tx) = (self.get(w)?.clone(), self.get(x)?.clone());
-        let c = s.sum_products_rows(&tw, &tx).map_err(TtError::from)?;
+        let c = s.sum_products_columns(&tw, &tx).map_err(TtError::from)?;
         Ok(self.insert(c))
     }
 
@@ -4855,13 +4856,18 @@ pub(crate) fn top_k_pick_normalize(
     [made[0], made[1]]
 }
 
-/// A router's scores, `[1, w.cols]`, F32 (`Engine::sum_products`), without waiting.
+/// A router's scores, F32 (`Engine::sum_products`), without waiting: `[1, w.cols]` for a column
+/// `x`, else `[32 n, w.cols]` for `n` columns (column `j`'s in row `32 j`).
 pub(crate) fn sum_products(device: TtDevice, w: BufferId, x: BufferId) -> (BufferId, [usize; 2]) {
     let cols = dims_of(w)[1];
+    let rows = match dims_of(x)[1] {
+        1 => 1,
+        n => 32 * n,
+    };
     submit(
         "sum_products",
         device,
-        [1, cols],
+        [rows, cols],
         || "a column's products with a matrix summed over rows".to_string(),
         move |engine, ids| engine.sum_products(ids.get(w)?, ids.get(x)?),
     )

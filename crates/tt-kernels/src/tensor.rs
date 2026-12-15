@@ -10367,18 +10367,41 @@ pub fn sum_products_rows(
     x: &DramTensor,
     units: usize,
 ) -> Result<Work> {
-    use crate::sfpu::reduce::{
-        accumulate_products_in_order, finish, products_prior, products_requirements,
-        roles_products, Axis, ProductsLayout, ReduceOp,
-    };
-    w.expect("a sum of products' matrix", Elem::F32)?;
-    x.expect("a sum of products' column", Elem::F32)?;
-    if x.rows != w.rows || x.cols != 1 {
+    if x.cols != 1 {
         return Err(TensorError::Shape(format!(
             "a sum of products of [{}, {}] by a column [{}, {}]",
             w.rows, w.cols, x.rows, x.cols
         )));
     }
+    sum_products_columns(alloc, w, x, units)
+}
+
+/// [`sum_products_rows`] for each column of `x` (`[w.rows, n]`): column `j`'s sums (its products
+/// with `w`, bit for bit as [`sum_products_rows`] sums column 0's) are row `32 j` of the result,
+/// `[32 n, w.cols]` (`[1, w.cols]` for one column), each other row zero. One job a run of
+/// (column, output tile column) pairs, each the one-column jobs' steps with column `j` broadcast
+/// ([`crate::sfpu::reduce::accumulate_products_of_column`]): a router's `t` rows of logits as one
+/// op, `x` its hidden rows transposed (`docs/plans/qwen4-loop.md` Q4). Refused as
+/// [`sum_products_rows`] is.
+pub fn sum_products_columns(
+    alloc: &mut DramAlloc,
+    w: &DramTensor,
+    x: &DramTensor,
+    units: usize,
+) -> Result<Work> {
+    use crate::sfpu::reduce::{
+        accumulate_products_of_column, finish, products_prior, products_requirements,
+        roles_products, Axis, ProductsLayout, ReduceOp,
+    };
+    w.expect("a sum of products' matrix", Elem::F32)?;
+    x.expect("a sum of products' columns", Elem::F32)?;
+    if x.rows != w.rows || x.cols == 0 {
+        return Err(TensorError::Shape(format!(
+            "a sum of products of [{}, {}] by columns [{}, {}]",
+            w.rows, w.cols, x.rows, x.cols
+        )));
+    }
+    let n = x.cols;
     if !sum_products_fits(w.rows, w.cols) {
         return Err(TensorError::Shape(format!(
             "a sum of products of [{}, {}]: a chunk of its column does not fit",
@@ -10399,10 +10422,11 @@ pub fn sum_products_rows(
     let l1 = crate::l1::Placed::new(req, plan, 0);
     let layout = ProductsLayout::placed(kq, &l1);
     let fin = finish(ReduceOp::Sum, Axis::Rows);
-    let out = DramTensor::alloc(alloc, 1, w.cols)?;
+    let out = DramTensor::alloc(alloc, if n == 1 { 1 } else { 32 * n }, w.cols)?;
     let ro = out.tensor_ref();
-    // The roles of chunk `k` of a column in half `h`, its tiles where `at` says.
-    let roles = |k: usize, h: usize, at: &[[u64; 2]]| {
+    // The roles of chunk `k` of a column in half `h`, `x`'s column `j` broadcast, its tiles where
+    // `at` says.
+    let roles = |k: usize, h: usize, j: usize, at: &[[u64; 2]]| {
         let tiles = chunks[k].clone();
         let last = k + 1 == chunks.len();
         let mut inputs = Vec::new();
@@ -10411,7 +10435,12 @@ pub fn sum_products_rows(
         }
         for n in tiles.clone() {
             let v = if n + 1 == rt { valid } else { 32 };
-            inputs.push(accumulate_products_in_order(n == 0, n + 1 == rt, v));
+            inputs.push(accumulate_products_of_column(
+                n == 0,
+                n + 1 == rt,
+                v,
+                (j % 32) as u32,
+            ));
         }
         let pack_at = if last {
             layout.out_at
@@ -10430,28 +10459,30 @@ pub fn sum_products_rows(
         )
     };
     let mut jobs = Vec::new();
-    for run in runs(ct, units, ct) {
+    for run in runs(n * ct, units, ct) {
         let mut steps = Vec::new();
         let mut h = 0;
-        for col in run {
+        for pair in run {
+            // Column `j` of `x`, output tile column `col`.
+            let (j, col) = (pair / ct, pair % ct);
             for (k, tiles) in chunks.iter().enumerate() {
-                if col > 0 || k > 0 {
+                if pair > 0 || k > 0 {
                     h ^= 1;
                 }
                 // The chunk's matrix and column tiles, each in as few reads as their channels
                 // allow ([`span_reads`]); the unpacker takes each where it landed.
                 let w_slots: Vec<_> = tiles.clone().map(|r| w.tile(r, col)).collect();
-                let x_slots: Vec<_> = tiles.clone().map(|r| x.tile(r, 0)).collect();
+                let x_slots: Vec<_> = tiles.clone().map(|r| x.tile(r, j / 32)).collect();
                 let (mut gather, w_at) = span_reads(&w_slots, layout.w_at[h])?;
                 let (x_reads, x_at) = span_reads(&x_slots, layout.x_at[h])?;
                 gather.extend(x_reads);
                 let at: Vec<[u64; 2]> = w_at.into_iter().zip(x_at).map(|(w, x)| [w, x]).collect();
-                let (code, loops) = roles(k, h, &at);
+                let (code, loops) = roles(k, h, j, &at);
                 let scatter = if k + 1 == chunks.len() {
                     vec![
                         [
                             record::WRITE_RUN,
-                            col as u32,
+                            (j * ct + col) as u32,
                             1,
                             layout.out_at as u32,
                             0,
@@ -10486,7 +10517,12 @@ pub fn sum_products_rows(
         }
         jobs.push(steps);
     }
-    let desc = crate::graph::OpDesc::new("sum_products_rows", [w, x], [&out]);
+    let name = if n == 1 {
+        "sum_products_rows"
+    } else {
+        "sum_products_columns"
+    };
+    let desc = crate::graph::OpDesc::new(name, [w, x], [&out]);
     Ok(Work { out, jobs, desc })
 }
 

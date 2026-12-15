@@ -288,6 +288,116 @@ mod products {
         });
     }
 
+    /// `W [rows, cols]` and `x [rows, n]`, each column of `x` of pattern `j % 5`: for each column
+    /// the composition's sums (`x`'s column alone, `MUL` then `sum_rows`), and the many-column op's
+    /// result whole (`[32 n, cols]`, or `[1, cols]` for one column).
+    fn columns(
+        s: &mut Session<Card<'_>>,
+        rows: usize,
+        cols: usize,
+        n: usize,
+        wp: usize,
+    ) -> (Vec<Vec<u32>>, Vec<u32>) {
+        let w = s
+            .upload(&values(wp, rows * cols, 7 + wp as u64), rows, cols)
+            .unwrap();
+        let xs: Vec<Vec<f32>> = (0..n).map(|j| values(j % 5, rows, 31 + j as u64)).collect();
+        let mul = Eltwise {
+            kind: tt_kernels::kind::MUL,
+            scalar: 0.0,
+            scalar2: 0.0,
+        };
+        let composed: Vec<Vec<u32>> = xs
+            .iter()
+            .map(|xj| {
+                let x = s.upload(xj, rows, 1).unwrap();
+                let p = s.eltwise(mul, &w, Some(&x)).unwrap();
+                let c = s.sum_rows(&p).unwrap();
+                let got = bits(&s.download(&c).unwrap());
+                for t in [x, p, c] {
+                    s.free(t).unwrap();
+                }
+                got
+            })
+            .collect();
+        // `x` as `[rows, n]`, row-major: column `j` holds `xs[j]`.
+        let flat: Vec<f32> = (0..rows)
+            .flat_map(|r| xs.iter().map(move |xj| xj[r]))
+            .collect();
+        let x = s.upload(&flat, rows, n).unwrap();
+        let joined = s.sum_products_columns(&w, &x).unwrap();
+        let got = bits(&s.download(&joined).unwrap());
+        for t in [w, x, joined] {
+            s.free(t).unwrap();
+        }
+        (composed, got)
+    }
+
+    /// Row `32 j` of the many-column result is column `j`'s composition, bit for bit, and every
+    /// other row is zero.
+    fn check_columns(composed: &[Vec<u32>], joined: &[u32], cols: usize, what: &str) {
+        let n = composed.len();
+        let rows = if n == 1 { 1 } else { 32 * n };
+        assert_eq!(joined.len(), rows * cols, "{what}: the result's shape");
+        for (j, want) in composed.iter().enumerate() {
+            let r = if n == 1 { 0 } else { 32 * j };
+            assert_eq!(
+                joined[r * cols..(r + 1) * cols],
+                want[..cols],
+                "{what}: column {j}"
+            );
+        }
+        for r in (0..rows).filter(|r| n > 1 && r % 32 != 0) {
+            assert!(
+                joined[r * cols..(r + 1) * cols].iter().all(|&b| b == 0),
+                "{what}: row {r} is not zero"
+            );
+        }
+    }
+
+    /// Q4 (`docs/plans/qwen4-loop.md`): a router's `t` rows of scores as one op
+    /// ([`Session::sum_products_columns`], `x` the hidden rows transposed), each column's sums bit
+    /// for bit its own composition: Qwen4's router (`[2048, 256]`, a chunk's 16 rows) and
+    /// Inkling's shape, then ragged ones, one column, and more columns than a tile holds (column
+    /// 32 on, `x`'s second tile column).
+    #[test]
+    fn each_column_s_scores_are_the_composition_bit_for_bit() {
+        with_session(|s| {
+            for (rows, cols, n, wp) in [
+                (2048, 256, 16, 0),
+                (H, EXPERTS, 8, 1),
+                (100, 40, 5, 3),
+                (1000, 72, 34, 2),
+                (2048, 256, 1, 4),
+            ] {
+                let (composed, joined) = columns(s, rows, cols, n, wp);
+                check_columns(
+                    &composed,
+                    &joined,
+                    cols,
+                    &format!("[{rows}, {cols}] by {n}"),
+                );
+            }
+        });
+    }
+
+    /// The negative control: lane 0 of the column's load held whatever the column, so the columns
+    /// not at lane 0 broadcast another column's bits.
+    #[test]
+    fn a_lost_lane_is_caught() {
+        with_session(|s| {
+            tt_kernels::sfpu::reduce::probe_products_lane_zero(true);
+            let (composed, joined) = columns(s, 256, 64, 6, 0);
+            tt_kernels::sfpu::reduce::probe_products_lane_zero(false);
+            let wrong = (0..6)
+                .filter(|&j| joined[32 * j * 64..(32 * j + 1) * 64] != composed[j][..64])
+                .count();
+            println!("MEASURE lane 0 held: {wrong} of 6 columns wrong");
+            // Columns 0 and 1 are lane 0 of their loads (even, odd); 2 to 5 are not.
+            assert_eq!(wrong, 4, "the lost lane went unseen");
+        });
+    }
+
     /// Each way's host time at the router's shape, median of 25 after 5 warmups (MEASURE): the
     /// composition (two ops, the product through GDDR) against the one op.
     #[test]
@@ -742,6 +852,49 @@ mod tail {
             for t in [ids, w, jids, jw, source] {
                 s.free(t).unwrap();
             }
+        });
+    }
+}
+
+/// Q4 (`docs/plans/qwen4-loop.md`): a router's `t` rows of logits as one op through Burn
+/// (`burn_tt::row_products`, Qwen4's `moe`), against the composition it replaces, a row at a time
+/// (`(x_i.reshape([h, 1]) * w).sum_dim(0)`, then `cat`) on `TtBackend`, bit for bit: Qwen4's
+/// router shape (`[2048, 256]`), a chunk's 16 rows and a step's one, on `TtBackend` and through
+/// `Tt`'s fusion stream (the op as a custom op), the logits never read back on the way.
+#[cfg(not(feature = "silicon"))]
+#[test]
+fn a_router_s_rows_are_one_op_bit_for_bit() {
+    use burn::tensor::Tensor;
+    const QH: usize = 2048;
+    const QE: usize = 256;
+    fn composed<B: burn::tensor::backend::Backend>(x: Tensor<B, 2>, w: Tensor<B, 2>) -> Vec<u32> {
+        let [t, h] = x.dims();
+        let rows: Vec<Tensor<B, 2>> = (0..t)
+            .map(|i| (x.clone().narrow(0, i, 1).reshape([h, 1]) * w.clone()).sum_dim(0))
+            .collect();
+        bits(&Tensor::cat(rows, 0).into_data().to_vec::<f32>().unwrap())
+    }
+    fn joined<B: burn::tensor::backend::Backend>(x: Tensor<B, 2>, w: Tensor<B, 2>) -> Vec<u32> {
+        let y = burn_tt::row_products(&x, &w).expect("the one op takes a router's rows");
+        assert_eq!(y.dims(), [x.dims()[0], w.dims()[1]]);
+        bits(&y.into_data().to_vec::<f32>().unwrap())
+    }
+    for t in [16, 1] {
+        tt_tests::burn_device::with_device(device_config(), |d| {
+            type B = burn_tt::TtBackend;
+            let x = param::<B, 2>(160 + t as u64, [t, QH], &d);
+            let w = param::<B, 2>(170, [QH, QE], &d);
+            let want = composed(x.clone(), w.clone());
+            let (got, report) = burn_tt::with_report(|| joined(x.clone(), w.clone()));
+            for s in &report.0 {
+                assert_eq!(s.staged, 0, "{} staged", s.op);
+            }
+            assert_eq!(got, want, "TtBackend, {t} rows");
+            type T = burn_tt::Tt;
+            let xt: Tensor<T, 2> = param::<T, 2>(160 + t as u64, [t, QH], &d);
+            let wt: Tensor<T, 2> = param::<T, 2>(170, [QH, QE], &d);
+            assert_eq!(joined(xt, wt), want, "Tt, {t} rows");
+            println!("MEASURE row_products: {t} rows bit for bit on TtBackend and Tt");
         });
     }
 }

@@ -5552,6 +5552,146 @@ pub(crate) fn sum_products_native(x: &TtTensor, w: &TtTensor) -> Option<TtTensor
     ))
 }
 
+/// Each row of `x` (`[t, h]`, F32) times `w` (`[h, e]`, F32), summed over `h`, `[t, e]` F32: a
+/// router's logits, `(x.narrow(0, i, 1).reshape([h, 1]) * w).sum_dim(0)` for every row `i` as
+/// one op on the card (`Session::sum_products_columns`, `docs/plans/qwen4-loop.md` Q4) where that
+/// composition runs as `float_mul` then `float_sum_dim(0)` on plain F32: each sum bit for bit the
+/// composition's (each product rounded once, the rows added in order from `+0.0`), the products
+/// never written. `x` is transposed once (its rows the op's columns), the `t` rows' sums are rows
+/// `32 i` of the op's result, selected back to `[t, e]`. `None` on another backend, with the
+/// router's joined ops off ([`set_route_joined`]), or where the one op does not take the shape
+/// (not F32, the matrix mode, `tt_kernels::tensor::sum_products_fits`): the caller composes.
+pub fn row_products<B: burn_backend::Backend>(
+    x: &burn_tensor::Tensor<B, 2>,
+    w: &burn_tensor::Tensor<B, 2>,
+) -> Option<burn_tensor::Tensor<B, 2>> {
+    use burn_tensor::{Int, Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    // `TT_ROW_PRODUCTS=0`: off, for the Qwen4 loop's A/B only (deleted with its verdict).
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var("TT_ROW_PRODUCTS").as_deref() == Ok("0")) {
+        return None;
+    }
+    let ([t, h], [h2, e]) = (x.dims(), w.dims());
+    if h != h2
+        || t == 0
+        || x.dtype() != DType::F32
+        || w.dtype() != DType::F32
+        || !route_joined()
+        || !tt_kernels::tensor::sum_products_fits(h, e)
+    {
+        return None;
+    }
+    let rows = if t == 1 { 1 } else { 32 * t };
+    let out: Tensor<B, 2> = 'out: {
+        // In `Tt`'s fusion stream: one custom op, run on `TtBackend` where the stream reaches it.
+        #[cfg(feature = "fusion")]
+        if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+            type F = burn_fusion::FusionTensor<crate::fusion::TtFusionRuntime>;
+            let prim = |t: &Tensor<B, 2>| -> Option<F> {
+                let t: Tensor<crate::Tt, 2> = cast(t.clone())?;
+                match t.into_primitive() {
+                    TensorPrimitive::Float(x) => Some(x),
+                    _ => None,
+                }
+            };
+            let out = crate::fusion::custom::register(
+                "burn-tt:row_products",
+                vec![prim(x)?, prim(w)?],
+                &[(burn_backend::Shape::new([rows, e]), DType::F32)],
+                std::sync::Arc::new(move |desc, h| {
+                    let ([x, w], [out]) = desc.as_fixed::<2, 1>();
+                    let x = h.get_float_tensor::<crate::TtBackend>(x);
+                    let w = h.get_float_tensor::<crate::TtBackend>(w);
+                    let y = row_products_tt(&x, &w).unwrap_or_else(|| {
+                        crate::unsupported::fail(
+                            "row_products",
+                            format_args!("{} by {}", context(&x), context(&w)),
+                        )
+                    });
+                    h.register_float_tensor::<crate::TtBackend>(&out.id, y);
+                }),
+            );
+            let y = Tensor::<crate::Tt, 2>::from_primitive(TensorPrimitive::Float(
+                out.into_iter().next()?,
+            ));
+            break 'out cast(y)?;
+        }
+        if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
+            return None;
+        }
+        let prim = |t: &Tensor<B, 2>| -> Option<TtTensor> {
+            let t: Tensor<crate::TtBackend, 2> = cast(t.clone())?;
+            match t.into_primitive() {
+                TensorPrimitive::Float(x) => Some(x),
+                _ => None,
+            }
+        };
+        let y = row_products_tt(&prim(x)?, &prim(w)?)?;
+        cast(Tensor::<crate::TtBackend, 2>::from_primitive(
+            TensorPrimitive::Float(y),
+        ))?
+    };
+    Some(match t {
+        1 => out,
+        _ => out.select(
+            0,
+            Tensor::<B, 1, Int>::arange_step(0..rows as i64, 32, &x.device()),
+        ),
+    })
+}
+
+/// [`row_products`] on `TtBackend`'s tensors: the op's result, `[1, e]` for one row, else
+/// `[32 t, e]` (row `i`'s sums in row `32 i`). `None` where it does not apply (nothing queued).
+pub(crate) fn row_products_tt(x: &TtTensor, w: &TtTensor) -> Option<TtTensor> {
+    let (xs, ws) = (x.shape().to_vec(), w.shape().to_vec());
+    let plain = |t: &TtTensor| {
+        t.dtype() == DType::F32
+            && t.storage_format() == crate::storage::StorageFormat::F32
+            && t.is_storable()
+    };
+    if xs.len() != 2
+        || ws.len() != 2
+        || xs[1] != ws[0]
+        || x.device != w.device
+        || !plain(x)
+        || !plain(w)
+        || !crate::server::supports_dram(x.device)
+        || !matches!(
+            crate::server::elementwise_mode(x.device),
+            crate::ElementwiseMode::Sfpu
+        )
+        || !tt_kernels::tensor::sum_products_fits(ws[0], ws[1])
+    {
+        return None;
+    }
+    let (t, h, e) = (xs[0], ws[0], ws[1]);
+    // Charged from here on: `x`'s transpose is this op's copy.
+    let _op = crate::report::enter("row_products", true);
+    let xt = float::float_transpose(x.clone());
+    // Held until the op is queued: a transposed view's copy is freed when dropped.
+    let (dx, dw) = (plain_dram(&xt), plain_dram(w));
+    if [dx.buffer.rows, dx.buffer.cols] != [h, t] || [dw.buffer.rows, dw.buffer.cols] != [h, e] {
+        return None;
+    }
+    let (id, dims) = crate::server::sum_products(x.device, dw.buffer.id, dx.buffer.id);
+    drop((dx, dw));
+    crate::report::made(true);
+    Some(device_result_shaped(
+        x.device,
+        id,
+        dims,
+        dims.into(),
+        DType::F32,
+    ))
+}
+
 pub use exact_matmul::set_chunk_products as set_exact_matmul_chunk_products;
 mod index;
 pub use index::{kv_write_fused, set_kv_write_fused};

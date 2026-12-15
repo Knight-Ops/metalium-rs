@@ -533,12 +533,18 @@ impl<B: Backend> Qwen4<B> {
         let moe = &self.layers[index].mlp;
         let flat = x.clone().reshape([n * t, h]).cast(DType::F32);
         let weight = moe.gate.weight.val().cast(DType::F32); // [hidden, experts]
-        let logits = Tensor::cat(
-            (0..n * t)
-                .map(|i| (flat.clone().narrow(0, i, 1).reshape([h, 1]) * weight.clone()).sum_dim(0))
-                .collect(),
-            0,
-        );
+                                                             // Every row's logits as one op on the card where it takes them (`burn_tt::row_products`,
+                                                             // bit for bit this composition), else a row at a time.
+        let logits = burn_tt::row_products(&flat, &weight).unwrap_or_else(|| {
+            Tensor::cat(
+                (0..n * t)
+                    .map(|i| {
+                        (flat.clone().narrow(0, i, 1).reshape([h, 1]) * weight.clone()).sum_dim(0)
+                    })
+                    .collect(),
+                0,
+            )
+        });
         let routing = softmax_routing(logits, cfg.top_k, true);
         let routed = match (&self.bank, moe.dense.as_slice()) {
             (Some(bank), _) => bank_experts(

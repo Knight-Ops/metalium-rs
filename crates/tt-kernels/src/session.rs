@@ -10189,6 +10189,31 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// [`Session::sum_products_rows`] for each column of `x` (`[w.rows, n]`) as one op
+    /// ([`tensor::sum_products_columns`]): column `j`'s sums, bit for bit
+    /// [`Session::sum_products_rows`]' of that column alone, are row `32 j` of the result
+    /// (`[32 n, w.cols]`, `[1, w.cols]` for one column; every other row zero, the padding as
+    /// [`Session::sum_products_rows`]'). A router's `t` rows of logits (`x` its hidden rows
+    /// transposed).
+    pub fn sum_products_columns(
+        &mut self,
+        w: &DramTensor,
+        x: &DramTensor,
+    ) -> Result<DramTensor, TensorError> {
+        let [_, ct] = w.grid();
+        let items = x.cols * ct;
+        let units = self.spread_for(items).clamp(1, items);
+        let work = tensor::sum_products_columns(&mut self.dram_state()?.alloc, w, x, units)?;
+        let units = units.min(work.jobs.len());
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        out.set_pad(if w.cols % 32 == 0 {
+            tensor::Pad::Zero
+        } else {
+            tensor::Pad::Undefined
+        });
+        Ok(out)
+    }
+
     /// `a` reduced over `axis` by `op`: `[rows, 1]` over columns, `[1, cols]`
     /// over rows. On the SFPU ([`tensor::sfpu_reduce`]); a sum over rows in
     /// Flex's order ([`Session::sum_rows`]).

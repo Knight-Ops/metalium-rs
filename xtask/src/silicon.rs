@@ -603,7 +603,8 @@ pub const SMOKE: &[&str] = &[
     // (inkling-loop.md C8); its two-card test is ttsim's only.
     "step318_short_conv::",
     // A router's scores as one op (docs/plans/inkling-codesign-loop/slice-1-router.md L1): bit for
-    // bit the product then the sum over rows; a reordered sum caught; each way's time.
+    // bit the product then the sum over rows; a reordered sum caught; each way's time; a router's
+    // `t` rows as one op, a column each (qwen4-loop.md Q4), a lost lane caught.
     "step324_route::products::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",

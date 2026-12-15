@@ -318,6 +318,18 @@ pub fn probe_products_reversed(on: bool) {
     PRODUCTS_REVERSED.with(|r| r.set(on));
 }
 
+std::thread_local! {
+    static PRODUCTS_LANE_ZERO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Gate-only negative control of [`accumulate_products_of_column`]: lane 0 of the column's load
+/// held whatever the column (the lane's selection lost), on this thread; every column but those at
+/// lane 0 then broadcasts another column's bits, which `step324_route` must catch.
+#[doc(hidden)]
+pub fn probe_products_lane_zero(on: bool) {
+    PRODUCTS_LANE_ZERO.with(|r| r.set(on));
+}
+
 /// Where [`accumulate_products_in_order`] keeps its running sums between inputs: one register's
 /// four lane rows (the tile's four eight-column blocks) at rows 4..8 of the accumulator tile, which
 /// the last input zeroes again (the output's padding).
@@ -339,26 +351,54 @@ const PRODUCTS_ACC: u32 = 4;
 /// which moves them to row 0 of their blocks, where [`finish`] and the packer read them, and zeroes
 /// rows 4..8 again. `docs/plans/inkling-codesign-loop/slice-1-router.md`.
 pub fn accumulate_products_in_order(first: bool, last: bool, valid: u32) -> Vec<Instruction> {
+    accumulate_products_of_column(first, last, valid, 0)
+}
+
+/// [`accumulate_products_in_order`] with `x`'s column `col` (0..32) broadcast instead of column 0:
+/// a matrix's sums of products with each column of a `[rows, n]` `x` (a router's `t` hidden rows,
+/// transposed), one column a job ([`crate::tensor::sum_products_columns`]). Column `col` is lane
+/// `col % 16 / 2` of each lane row of face `col / 16`'s even (`col` even) or odd columns' loads;
+/// seven rotations with that lane held carry its raw bits to the lane row's other seven, as
+/// `broadcast_col0` carries lane 0's, and they are stored where column 0's broadcast is. Each
+/// product reads only the broadcast bits, so a column's sums are bit for bit column 0's with
+/// that column moved to 0. Column 0 is [`accumulate_products_in_order`]'s program, word for word.
+pub fn accumulate_products_of_column(
+    first: bool,
+    last: bool,
+    valid: u32,
+    col: u32,
+) -> Vec<Instruction> {
     use super::kernel::B_ROW;
+    assert!(col < 32, "column {col} of a tile");
     let mut p = Program::with_policy(LoopPolicy::Unrolled);
     let acc = |r: u32| OUT_ROW + r;
     // The tile's eight-column blocks, by their offset in a four-row group: register `k` of a
     // group's loads holds block `k`.
     let blocks = [0, 2, 16, 18];
     let regs = [LReg::L0, LReg::L1, LReg::L2, LReg::L3];
-    // Column 0 of `x` across its rows' lanes: `broadcast_col0`'s loads and rotations, stored once
-    // a group (every block's rows meet the same `x`).
+    // Column `col` of `x` across its rows' lanes: `broadcast_col0`'s loads and rotations, its
+    // lane held, stored once a group at column 0's block (every block's rows meet the same `x`).
     {
         let bases: Vec<u32> = row_offsets(32)
             .into_iter()
             .filter(|o| o % 4 == 0 && o % 32 < 16)
             .collect();
+        // The load holding column `col`, and its lane in each lane row.
+        let block = if col >= 16 { 16 } else { 0 } + if col % 2 == 1 { 2 } else { 0 };
+        let lane = match PRODUCTS_LANE_ZERO.with(|r| r.get()) {
+            true => 0,
+            false => (col % 16 / 2) as i32,
+        };
+        // `L7` = `2 (lane & 7) - 2 lane`: zero only in the held lane.
         p.loadi_bits(LReg::L7, 14);
         p.and(LReg::LANE_X2, LReg::L7, LReg::L7);
+        if lane > 0 {
+            p.iadd_imm(LReg::L7, -2 * lane, LReg::L7);
+        }
         for batch in bases.chunks(regs.len()) {
             let regs = &regs[..batch.len()];
             for (&o, &r) in batch.iter().zip(regs) {
-                p.load(r, Format::Int32, B_ROW + o);
+                p.load(r, Format::Int32, B_ROW + o + block);
             }
             p.if_(Cond::Ne0(LReg::L7), |p| {
                 for _ in 0..7 {

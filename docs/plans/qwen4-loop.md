@@ -792,3 +792,32 @@ unchanged; only when they are read changes. ABBA on two cards on `5bb5363` (B A 
 - With warm rows the prefetch reads resident pages only (896 rows); not A/B'd separately.
 - The decode step in both arms is ~59.2 ms against slice A's 62.68 on `e08d521`: the tree has inkling-loop's slices 6
   and 7 since (`ec2ff8b`). The difference was not taken apart.
+
+### 6.8 Q4: the router's rows as one op (2026-12-15; built, not yet measured on the card)
+
+Owner's choice while the cards were busy: the long-prefill lever. After slice A, the router is the last per-row loop in
+a chunk (3 ops a row a visit, about 1,900 a `Chunk(16)`). Its op count grows with chunk rows, so bigger chunks did not
+pay.
+
+- **Found:** the one-row fused op already existed (`Session::sum_products_rows`, Inkling loop 2 slice 1, held bit for
+  bit by `step324_route`). Qwen4 never reached it: it was matched only on `Tt`'s fusion stream, and Qwen4 runs on
+  `TtBackend`.
+- **Built:**
+  - The products kernel takes `x`'s column `j` (`accumulate_products_of_column`): lane `j % 16 / 2` of its load held
+    through the seven rotations. Each product reads only the broadcast bits, so a column's sums are bit for bit column
+    0's. Column 0's program is unchanged word for word.
+  - `tensor::sum_products_columns`: one job a run of (column, output tile column) pairs, `x` the hidden rows
+    transposed; column `j`'s sums are row `32 j` of `[32 n, e]`.
+  - `burn_tt::row_products(x, w)`: on `TtBackend`, and on `Tt` as a custom op. The router's `t` rows are 3 ops a visit
+    (the transpose, the products, a row select) instead of `3 t`. It reuses the existing `sum_products` engine method
+    (no new `Engine` method), and Qwen4's `moe` calls it.
+- **Gates on ttsim (`step324_route`):**
+  - every column's sums against its own composition bit for bit: NaN, infinity, subnormal and overflow patterns,
+    Qwen4's `[2048, 256]` by 16 columns, Inkling's shape, ragged shapes, and 34 columns (`x`'s second tile column);
+  - the Burn-level op against the row-at-a-time composition, 16 rows and 1, on `TtBackend` and `Tt`;
+  - negative control: lane 0 held whatever the column, 4 of 6 columns caught;
+  - the existing router gates, two cards included, unchanged.
+- **Next:**
+  1. `step324_route::products` on card 0, `step305_qwen4`, and Qwen4's four layers on two cards.
+  2. ABBA on two cards with the temporary `TT_ROW_PRODUCTS=0` A arm, read for decode and the 56-token prefill.
+  3. Chunks of 32 or 64 for long prompts, once the router's ops no longer grow with the rows.
