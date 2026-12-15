@@ -686,6 +686,13 @@ pub trait FixedShapeDecoder<B: Backend> {
         0
     }
 
+    /// Start fetching the host's rows of a prompt (`tokens`, from its sequence's start) in the
+    /// background and return at once, for a decoder whose rows are read from storage (ADR 0007):
+    /// each chunk's own [`Self::host_input`] then finds them in memory. Nothing by default.
+    fn prefetch_host_rows(&self, tokens: &[i32]) {
+        let _ = tokens;
+    }
+
     /// The host's rows of `tokens`, which follow `history` in their sequence: `tokens.len()` rows
     /// of [`Self::host_rows`] values, row-major.
     fn host_input(&self, history: &[i32], tokens: &[i32]) -> Vec<f32> {
@@ -1622,6 +1629,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
     /// token. Whatever the cache held is overwritten as it is reached.
     pub fn prefill(&self, prompt: &[i32]) -> Result<Vec<f32>, GenerateError> {
         check_request(prompt, 1, self.shapes.max_len)?;
+        self.model.prefetch_host_rows(prompt);
         let mut out = None;
         self.start_prompt()?;
         for chunk in schedule(prompt.len(), &self.shapes.chunks) {
@@ -1781,6 +1789,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
     ) -> Result<i32, GenerateError> {
         check_sampler(sampler)?;
         check_request(prompt, 1, self.shapes.max_len)?;
+        self.model.prefetch_host_rows(prompt);
         let chunks = schedule(prompt.len(), &self.shapes.chunks);
         let last = chunks.len() - 1;
         *self.history.lock().unwrap() = prompt.to_vec();

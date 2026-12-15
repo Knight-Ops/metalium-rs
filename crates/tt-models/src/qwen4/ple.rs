@@ -411,11 +411,36 @@ pub trait NgramRows: Send + Sync + std::fmt::Debug {
     fn probe_evict(&self) -> std::io::Result<Option<[usize; 3]>> {
         Ok(None)
     }
+
+    /// Start bringing rows `ids` into the host's page cache and return at once: a prompt's rows,
+    /// all known before its first chunk, read while the cards run its chunks, so each chunk's own
+    /// lookup finds them there. Nothing for a table stored nowhere.
+    fn prefetch(self: std::sync::Arc<Self>, ids: Vec<u64>) {
+        let _ = ids;
+    }
 }
 
 impl NgramRows for NgramTable {
     fn lookup(&self, ids: &[u64]) -> Vec<u16> {
         NgramTable::lookup(self, ids)
+    }
+
+    /// In four threads, each a share of the rows (a 56-token prompt's 896 cold rows: 42-62 ms
+    /// chunk by chunk on the host, 13-20 ms in four threads, `qwen4_host`, 2026-12-15).
+    fn prefetch(self: std::sync::Arc<Self>, ids: Vec<u64>) {
+        const THREADS: usize = 4;
+        if ids.is_empty() {
+            return;
+        }
+        let per = ids.len().div_ceil(THREADS);
+        let ids = std::sync::Arc::new(ids);
+        for t in 0..ids.len().div_ceil(per) {
+            let (table, ids) = (self.clone(), ids.clone());
+            std::thread::spawn(move || {
+                let part = &ids[t * per..((t + 1) * per).min(ids.len())];
+                std::hint::black_box(table.lookup(part));
+            });
+        }
     }
 
     fn probe_evict(&self) -> std::io::Result<Option<[usize; 3]>> {
