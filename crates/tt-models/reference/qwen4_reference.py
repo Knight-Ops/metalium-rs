@@ -286,7 +286,16 @@ def main():
     p.add_argument("--generate", type=int, default=0, help="greedy tokens after the last prompt")
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--prompt-set", help="write the prompt set's reference as Rust to this file")
+    p.add_argument("--synthetic", type=int, action="append", default=[],
+                   help="a prompt of N ids, (1000 + 7919 i) mod 150000 (QSA past the dense range)")
+    p.add_argument("--indexer-budget", type=int,
+                   help="the QSA token budget (the checkpoint's 2048): a small one selects in short prompts")
     a = p.parse_args()
+
+    # QSA's group choice among equal scores: `transformers`' deterministic one (a stable descending
+    # sort, the earliest group first), which `tt_models::qwen4::qsa` computes; `topk`'s is unspecified.
+    choose = modeling.select_topk_indices
+    modeling.select_topk_indices = lambda scores, budget, deterministic=True: choose(scores, budget, True)
 
     torch.manual_seed(0)
     torch.set_grad_enabled(False)
@@ -298,6 +307,8 @@ def main():
     raw.pop("model_type", None)
     text = Qwen4MoeTextConfig(**raw)
     text.num_hidden_layers = a.layers
+    if a.indexer_budget:
+        text.indexer_budget = a.indexer_budget
     text.layer_types = text.layer_types[: a.layers]
     text._attn_implementation = "eager"
     assert not text.tie_word_embeddings
@@ -411,13 +422,15 @@ def main():
         return
     prompts = [("prompt", t, tokenizer(t).input_ids) for t in a.prompt]
     prompts += [("ids", s, [int(x) for x in s.split(",")]) for s in a.ids]
+    prompts += [("synthetic", n, [(1000 + 7919 * i) % 150000 for i in range(n)]) for n in a.synthetic]
     last = None
     for kind, t, ids in prompts:
         out = model(torch.tensor([ids]), output_hidden_states=a.hidden, use_cache=False)
         logits = out.logits[0, -1]
         top = torch.topk(logits, 10)
-        print(f"\n// {kind}: {t!r} ({len(ids)} tokens)")
-        print(f"ids: {rust_list(ids)}")
+        print(f"\n// {kind}: {t!r} ({len(ids)} tokens, indexer budget {text.indexer_budget})")
+        if kind != "synthetic":
+            print(f"ids: {rust_list(ids)}")
         # `rows.last_ids` is `[1, t, 16]`: the first token's rows, and its first row's lookup.
         print(f"ngram_rows: {rust_list(rows.last_ids[0, 0].tolist())}")
         r0 = int(rows.last_ids[0, 0, 0])

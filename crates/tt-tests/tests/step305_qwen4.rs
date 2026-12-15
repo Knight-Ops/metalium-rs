@@ -201,6 +201,142 @@ fn the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_t
     });
 }
 
+/// QSA past the dense range on the card (`docs/plans/qwen4-35b-a3b.md` phase 6): the checkpoint's
+/// first four layers with the indexer's budget cut to 64 tokens (dense up to 67), so a prompt of
+/// 100 makes the attention layer (3) choose each query's 16 best groups of 4. The prompt is the
+/// prompt set's tokens end to end. Its tokens at once, then 8 steps (each selecting): the reference
+/// contract on the card, every expert F32, against burn-flex's, under `assert_native_model`.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask fetch-weights --model qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --filter step305_qwen4"
+)]
+fn past_the_dense_range_the_first_four_layers_select_on_the_card_as_on_flex() {
+    let config = sparse_four_layers();
+    let prompt = long_prompt(100);
+    assert!(prompt.len() > config.dense_limit());
+    ladder_support::flex_then_device(
+        Config::default(),
+        Precision::F32,
+        &prompt,
+        8,
+        || {
+            Qwen4::<Flex>::pretrained(
+                &config,
+                tt_models::qwen4::QWEN4_35B_A3B_MODEL,
+                &tt_models::qwen4::QWEN4_35B_A3B_FILES,
+                Precision::F32,
+                &FlexDevice,
+            )
+            .unwrap()
+            .0
+        },
+        |d| {
+            let (model, _) = Qwen4::<TtBackend>::pretrained(
+                &config,
+                tt_models::qwen4::QWEN4_35B_A3B_MODEL,
+                &tt_models::qwen4::QWEN4_35B_A3B_FILES,
+                Precision::F32,
+                d,
+            )
+            .unwrap();
+            model.with_dense_experts(Format::F32, false)
+        },
+    );
+}
+
+/// The same four layers and budget under the performance contract, traced: a 128-position cache in
+/// chunks of 16 (chunks attending to 64 positions compute no selection, to 128 they do; decode
+/// steps attend to 128), the 100-token prompt teacher-forced through 8 steps with burn-flex's
+/// greedy tokens, top-1 equal at every position to burn-flex's model holding the stored values.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask fetch-weights --model qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --filter step305_qwen4"
+)]
+fn past_the_dense_range_the_first_four_layers_trace_their_selection_as_flex_emulates_it() {
+    use tt_models::generate::{EagerDecoder, Generation, Shapes, TracedGenerator};
+    const STEPS: usize = 8;
+    let config = sparse_four_layers();
+    let prompt = long_prompt(100);
+    let numerics = burn_tt::Numerics::Performance;
+    let load = |d| {
+        Qwen4::pretrained(
+            &config,
+            tt_models::qwen4::QWEN4_35B_A3B_MODEL,
+            &tt_models::qwen4::QWEN4_35B_A3B_FILES,
+            Precision::F32,
+            d,
+        )
+    };
+    let want: Generation = tt_ttsim::outside_fork(|| {
+        let (model, _) = load(&FlexDevice).unwrap();
+        let model: Qwen4<Flex> = model.emulating(numerics).unwrap();
+        model.generate(&prompt, STEPS, Precision::F32, &FlexDevice)
+    });
+    eprintln!("burn-flex, emulated: tokens {:?}", want.tokens);
+    let config_tiles = Config {
+        tiles: Some(burn_tt::TileChoice::All),
+        ..Config::default()
+    };
+    tt_tests::burn_device::with_device(config_tiles, |d| {
+        let (model, _) = Qwen4::<TtBackend>::pretrained_for_inference(
+            &config,
+            tt_models::qwen4::QWEN4_35B_A3B_MODEL,
+            &tt_models::qwen4::QWEN4_35B_A3B_FILES,
+            numerics,
+            false,
+            &d,
+        )
+        .unwrap();
+        let t0 = std::time::Instant::now();
+        let g = TracedGenerator::<_, TtBackend>::new(&model, &Shapes::new(128, &[16]), &d).unwrap();
+        eprintln!("traces built in {:.1} s", t0.elapsed().as_secs_f64());
+        let mut got = Generation {
+            times: Vec::new(),
+            tokens: want.tokens.clone(),
+            logits: Vec::new(),
+        };
+        let t0 = std::time::Instant::now();
+        got.logits.push(g.prefill(&prompt).unwrap());
+        got.times.push(t0.elapsed());
+        for (i, &token) in want.tokens[..STEPS - 1].iter().enumerate() {
+            let t0 = std::time::Instant::now();
+            got.logits.push(g.decode(token, prompt.len() + i).unwrap());
+            got.times.push(t0.elapsed());
+        }
+        eprintln!(
+            "traced, teacher-forced: prompt {:.1} ms, then {:.1?} ms",
+            got.times[0].as_secs_f64() * 1e3,
+            got.times[1..]
+                .iter()
+                .map(|t| t.as_secs_f64() * 1e3)
+                .collect::<Vec<_>>()
+        );
+        ladder_support::compare("performance contract, traced, selecting", &want, &got);
+    });
+}
+
+/// The first four layers with a QSA budget of 64 tokens: dense up to 67.
+fn sparse_four_layers() -> tt_models::qwen4::Qwen4Config {
+    tt_models::qwen4::Qwen4Config {
+        indexer_budget: 64,
+        ..QWEN4_35B_A3B.with_layers(4)
+    }
+}
+
+/// The prompt set's tokens end to end, repeated to `n`.
+fn long_prompt(n: usize) -> Vec<i32> {
+    use tt_models::prompt_sets::qwen4_35b_a3b::CASES;
+    CASES
+        .iter()
+        .flat_map(|c| c.prompt.iter().chain(c.continuation))
+        .copied()
+        .cycle()
+        .take(n)
+        .collect()
+}
+
 /// The meter for the whole model's distance from burn-flex's emulation on two cards (PCC mean
 /// 0.993 under either contract's arithmetic: `silicon_tp_qwen4`'s runs `1796434790`,
 /// `1796436451`): the first `TT_QWEN4_PROBE_LAYERS` layers (default 16) with the performance
@@ -225,14 +361,14 @@ fn probe_streams_by_layer_against_the_emulation() {
         ids: &[u32],
         device: &B::Device,
     ) -> Vec<Vec<f32>> {
-        let mut state = model.state(64, burn::tensor::DType::F32, device).unwrap();
+        let mut state = model.state(64, burn::tensor::DType::F32, device);
         let mut seen = Vec::new();
         let last = model.streams_each(ids, &mut state, &mut |_, x| {
             seen.push(x.clone().into_data().to_vec::<f32>().unwrap())
         });
         seen.push(last.into_data().to_vec::<f32>().unwrap());
         // The last position's logits, from a fresh state.
-        let mut state = model.state(64, burn::tensor::DType::F32, device).unwrap();
+        let mut state = model.state(64, burn::tensor::DType::F32, device);
         seen.push(
             model
                 .forward(ids, &mut state)

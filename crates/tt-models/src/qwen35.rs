@@ -197,7 +197,7 @@ pub struct CenteredNorm<B: Backend> {
 }
 
 impl<B: Backend> CenteredNorm<B> {
-    fn new(width: usize, eps: f64, device: &B::Device) -> Self {
+    pub(crate) fn new(width: usize, eps: f64, device: &B::Device) -> Self {
         Self {
             weight: Param::from_tensor(Tensor::zeros([width], device)),
             eps,
@@ -215,7 +215,7 @@ impl<B: Backend> CenteredNorm<B> {
         }
     }
 
-    fn shift(&mut self) {
+    pub(crate) fn shift(&mut self) {
         if !self.shifted {
             self.weight = Param::from_tensor(self.scale());
             self.shifted = true;
@@ -433,7 +433,10 @@ impl<B: Backend> GatedAttention<B> {
     }
 
     /// The mixer's output `[1, t, hidden]` for the normed `x`, the step's keys and values written
-    /// into `k`/`v` at `start..start + t`.
+    /// into `k`/`v` at `start..start + t`. With `unselected` (`[t, start + t]`, a sparse attention's
+    /// keys a query leaves out, Qwen4's QSA), each query also skips those, its other keys summed
+    /// in position order as the dense attention sums them.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward(
         &self,
         cfg: &Qwen35Config,
@@ -442,6 +445,7 @@ impl<B: Backend> GatedAttention<B> {
         start: usize,
         k_cache: &mut Tensor<B, 4>,
         v_cache: &mut Tensor<B, 4>,
+        unselected: Option<Tensor<B, 2, Bool>>,
     ) -> Tensor<B, 3> {
         let [n, t, _] = x.dims();
         let (heads, kv_heads, d) = (cfg.heads, cfg.kv_heads, cfg.head_dim);
@@ -474,16 +478,32 @@ impl<B: Backend> GatedAttention<B> {
             groups,
         );
         // A prompt attends causally to itself; one new token attends to everything cached.
+        let device = q.device();
+        let (mask, is_causal) = match unselected {
+            None => (None, t > 1),
+            Some(skip) => {
+                // Query `i` (position `start + i`) skips every later key, and those it leaves out.
+                let later = Tensor::<B, 1, Int>::arange(0..total as i64, &device)
+                    .reshape([1, total])
+                    .expand([t, total])
+                    .greater(
+                        Tensor::<B, 1, Int>::arange(start as i64..total as i64, &device)
+                            .reshape([t, 1])
+                            .expand([t, total]),
+                    );
+                (Some(later.bool_or(skip).reshape([1, 1, t, total])), false)
+            }
+        };
         let out = attention(
             q,
             keys,
             values,
-            None,
+            mask,
             None,
             AttentionModuleOptions {
                 scale: None,
                 softcap: None,
-                is_causal: t > 1,
+                is_causal,
             },
         );
         let context = out.swap_dims(1, 2).reshape([n, t, heads * d]);
@@ -944,7 +964,7 @@ impl<B: Backend> Layer<B> {
                 net.forward(cfg, h, conv, s, None)
             }
             (LayerState::Attention { k, v }, None, Some(attn)) => {
-                attn.forward(cfg, h, rope, start, k, v)
+                attn.forward(cfg, h, rope, start, k, v, None)
             }
             _ => unreachable!("a layer's state is of its mixer's kind"),
         };
@@ -1514,6 +1534,11 @@ impl<B: Backend> HybridCache<B> {
         };
 
         (at_all, recurrent)
+    }
+
+    /// The rotary table every position's rows are selected from.
+    pub(crate) fn rope(&self) -> &Rope<B> {
+        &self.rope
     }
 
     /// `0..max_len`, as indices.

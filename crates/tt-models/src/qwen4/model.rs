@@ -14,8 +14,10 @@
 //!
 //! The model's last read (`hyper_connection_mixer`) goes to the untied head with no norm.
 //!
-//! The attention is dense. That equals QSA only up to [`Qwen4Config::dense_limit`] tokens, so a
-//! longer state is refused ([`ContextTooLong`]), and the indexer's weights stay in the file.
+//! The attention is QSA ([`super::qsa`]): past [`Qwen4Config::dense_limit`] tokens each query attends
+//! to the keys its layer's indexer selects; up to it, to every key, so a pass attending to no more
+//! positions computes no selection. The indexer's raw keys are cached only for states longer than
+//! that.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,9 +31,11 @@ use burn::tensor::{DType, Distribution, Int, Tensor, TensorData};
 use super::experts::ExpertBank;
 use super::hyper::{write, HyperConnection};
 use super::ple::{NgramContext, NgramHash, NgramRows, NgramTable, PleLayer, SyntheticTable};
+use super::qsa::QsaIndexer;
 use super::{Qwen4Config, QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
 use crate::fp8::bf16;
 use crate::generate::{eager_tokens, EagerDecoder, FixedShapeCache, FixedShapeDecoder, Generation};
+use crate::kv_cache::{CacheLayout, FixedCache};
 use crate::llama::{project, Precision};
 use crate::load::{load_mapped_shards, weights_files, LoadError, Loaded};
 use crate::moe::{
@@ -58,12 +62,13 @@ pub struct SparseMoe<B: Backend> {
     pub(crate) dense: Vec<DenseExperts<B>>,
 }
 
-/// One decoder layer: exactly one of `linear_attn` and `self_attn` is present, and `ple` only on
-/// [`Qwen4Config::ple_layer`].
+/// One decoder layer: exactly one of `linear_attn` and `self_attn` is present, `indexer` with
+/// `self_attn` (the checkpoint's `self_attn.indexer`), and `ple` only on [`Qwen4Config::ple_layer`].
 #[derive(Module, Debug)]
 pub struct Layer<B: Backend> {
     pub(crate) linear_attn: Option<GatedDeltaNet<B>>,
     pub(crate) self_attn: Option<GatedAttention<B>>,
+    pub(crate) indexer: Option<QsaIndexer<B>>,
     pub(crate) ple: Option<PleLayer<B>>,
     pub(crate) attn_hyper_connection: HyperConnection<B>,
     pub(crate) mlp_hyper_connection: HyperConnection<B>,
@@ -97,41 +102,6 @@ pub struct Qwen4<B: Backend> {
     numerics: Option<burn_tt::Numerics>,
 }
 
-/// A state asked for past the dense attention's exact range ([`Qwen4Config::dense_limit`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ContextTooLong {
-    pub asked: usize,
-    pub limit: usize,
-}
-
-impl std::fmt::Display for ContextTooLong {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} positions asked for: Qwen4's attention is computed densely, which equals its sparse \
-             (QSA) selection only up to {} tokens; longer contexts need the indexer \
-             (docs/plans/qwen4-35b-a3b.md, phase 6)",
-            self.asked, self.limit
-        )
-    }
-}
-
-impl std::error::Error for ContextTooLong {}
-
-impl Qwen4Config {
-    /// `max_len` positions, if the dense attention computes them exactly.
-    pub fn check_context(&self, max_len: usize) -> Result<(), ContextTooLong> {
-        let limit = self.dense_limit();
-        if max_len > limit {
-            return Err(ContextTooLong {
-                asked: max_len,
-                limit,
-            });
-        }
-        Ok(())
-    }
-}
-
 /// The format the card stores the routed experts in under `numerics` (ADR 0006): F32 under the
 /// reference contract (an FP8 expert times its block scale is not a BF16 value), BFP8 under the
 /// performance contract. `None` for F32.
@@ -155,6 +125,9 @@ pub fn storage_plan(numerics: burn_tt::Numerics) -> crate::quant::Plan {
         .rule(".mlp.dense.", Format::F32)
         .rule(".mlp.gate.", Format::F32)
         .rule("shared_expert_gate", Format::F32)
+        // The indexer's scores only choose keys, but a rounding that moves one past another
+        // changes the choice: stored BF16, as the checkpoint holds it.
+        .rule(".indexer.", Format::Bf16Stored)
         .rule("embed_tokens", Format::Bf16)
         .rule("", matrices)
 }
@@ -178,6 +151,9 @@ pub struct State<B: Backend> {
     /// The n-gram layer's convolution inputs, and the hash's last tokens.
     ple_conv: Option<Tensor<B, 3>>,
     ngram: NgramContext,
+    /// Each attention layer's indexer keys, `[1, 1, max_len, indexer_dim]` F32: only for a state
+    /// longer than [`Qwen4Config::dense_limit`], where the selection is not every key.
+    index_keys: Vec<Tensor<B, 4>>,
     len: usize,
     max_len: usize,
 }
@@ -210,6 +186,7 @@ impl<B: Backend> Layer<B> {
         Self {
             linear_attn: (!full).then(|| GatedDeltaNet::new(m, device)),
             self_attn: full.then(|| GatedAttention::new(m, device)),
+            indexer: full.then(|| QsaIndexer::new(cfg, device)),
             ple: (index == cfg.ple_layer).then(|| PleLayer::new(cfg, device)),
             attn_hyper_connection: hc(true),
             mlp_hyper_connection: hc(true),
@@ -352,7 +329,6 @@ impl<B: Backend> Qwen4<B> {
     /// The file's other tensors, left by name:
     /// - the routed experts, opened as an [`ExpertBank`];
     /// - the n-gram table, opened as an [`NgramTable`];
-    /// - the QSA indexer (the attention is dense, [`ContextTooLong`]);
     /// - the vision tower and the multi-token-prediction head;
     /// - the dropped layers.
     pub fn pretrained(
@@ -392,7 +368,6 @@ impl<B: Backend> Qwen4<B> {
                 || name.starts_with("mtp.")
                 || name.contains(".mlp.experts.")
                 || name.contains(".ple.ple_embedding.")
-                || name.contains(".self_attn.indexer.")
                 || layer.is_some_and(|i| i >= layers)
         };
         // The module's names are the file's but for the text model's prefix, the head's lack of
@@ -401,6 +376,9 @@ impl<B: Backend> Qwen4<B> {
             if path.starts_with("lm_head.") {
                 return path.to_string();
             }
+            // The indexer is the layer's on the module, its attention's in the file.
+            let path = path.replacen(".indexer.", ".self_attn.indexer.", 1);
+            let path = path.as_str();
             let path = if let Some(stem) = path.strip_suffix(".linear_attn.a_log") {
                 format!("{stem}.linear_attn.A_log")
             } else if path.ends_with(".conv1d") {
@@ -419,6 +397,9 @@ impl<B: Backend> Qwen4<B> {
         for layer in &mut model.layers {
             if let Some(attn) = &mut layer.self_attn {
                 attn.prepare();
+            }
+            if let Some(indexer) = &mut layer.indexer {
+                indexer.prepare();
             }
             if let Some(net) = &mut layer.linear_attn {
                 net.prepare(&m);
@@ -471,14 +452,9 @@ impl<B: Backend> Qwen4<B> {
     }
 
     /// An empty state for `max_len` positions: keys and values in `dtype`, the DeltaNets'
-    /// convolution inputs in their taps' dtype, every recurrent and n-gram state in F32.
-    pub fn state(
-        &self,
-        max_len: usize,
-        dtype: DType,
-        device: &B::Device,
-    ) -> Result<State<B>, ContextTooLong> {
-        self.config.check_context(max_len)?;
+    /// convolution inputs in their taps' dtype, every recurrent and n-gram state and the indexers'
+    /// keys in F32.
+    pub fn state(&self, max_len: usize, dtype: DType, device: &B::Device) -> State<B> {
         let m = &self.config.mixer;
         let layers = self
             .layers
@@ -505,13 +481,28 @@ impl<B: Backend> Qwen4<B> {
             .iter()
             .find_map(|l| l.ple.as_ref())
             .map(|ple| ple.state(1, device));
-        Ok(State {
+        let index_keys = match max_len > self.config.dense_limit() {
+            true => self
+                .layers
+                .iter()
+                .filter(|l| l.indexer.is_some())
+                .map(|_| {
+                    Tensor::zeros(
+                        [1, 1, max_len, self.config.indexer_dim],
+                        (device, DType::F32),
+                    )
+                })
+                .collect(),
+            false => Vec::new(),
+        };
+        State {
             layers,
             ple_conv,
             ngram: self.hash.context(),
+            index_keys,
             len: 0,
             max_len,
-        })
+        }
     }
 
     /// The n-gram rows of `tokens` after `state`'s, `[1, t, ple_dim]` in F32 (the BF16 lookups
@@ -597,6 +588,12 @@ impl<B: Backend> Qwen4<B> {
         let rope = Rope::new(start, t, m.rotary_dim, m.rope_theta, DType::F32, &device);
         let rows =
             (cfg.ple_layer < self.layers.len()).then(|| self.ngram_rows(tokens, state, &device));
+        let total = start + t;
+        let sparse = total > cfg.dense_limit();
+        // The indexers' keys rotate at their groups' first positions: rows of the attention's table.
+        let table = (!state.index_keys.is_empty())
+            .then(|| Rope::new(0, total, m.rotary_dim, m.rope_theta, DType::F32, &device));
+        let mut attention = 0;
         for (i, layer) in self.layers.iter().enumerate() {
             each(i, &x);
             if let Some(ple) = &layer.ple {
@@ -609,7 +606,25 @@ impl<B: Backend> Qwen4<B> {
                     net.forward(m, h, conv, s, None)
                 }
                 (LayerState::Attention { k, v }, None, Some(attn)) => {
-                    attn.forward(m, h, &rope, start, k, v)
+                    let unselected = match (&layer.indexer, &table) {
+                        (Some(indexer), Some(table)) => {
+                            let cached = &mut state.index_keys[attention];
+                            let (keys, q) = indexer.project(cfg, h.clone(), &rope, sparse);
+                            let d = cfg.indexer_dim;
+                            *cached = cached
+                                .clone()
+                                .slice_assign([0..1, 0..1, start..total, 0..d], keys);
+                            q.map(|q| {
+                                let visible =
+                                    Tensor::arange(start as i64 + 1..total as i64 + 1, &device);
+                                let keys = cached.clone().slice([0..1, 0..1, 0..total, 0..d]);
+                                indexer.unselected(cfg, q, keys, table, visible)
+                            })
+                        }
+                        _ => None,
+                    };
+                    attention += 1;
+                    attn.forward(m, h, &rope, start, k, v, unselected)
                 }
                 _ => unreachable!("a layer's state is of its mixer's kind"),
             };
@@ -658,9 +673,7 @@ impl<B: Backend> EagerDecoder<B> for Qwen4<B> {
         precision: Precision,
         device: &B::Device,
     ) -> Generation {
-        let mut state = self
-            .state(prompt.len() + steps, precision.dtype(), device)
-            .unwrap_or_else(|e| panic!("{e}"));
+        let mut state = self.state(prompt.len() + steps, precision.dtype(), device);
         eager_tokens(prompt, steps, None, |ids| {
             self.forward(&host_ids(ids), &mut state)
         })
@@ -673,13 +686,11 @@ impl<B: Backend> EagerDecoder<B> for Qwen4<B> {
         precision: Precision,
         device: &B::Device,
     ) -> Generation {
-        let mut state = self
-            .state(
-                prompt.len() + continuation.len() + 1,
-                precision.dtype(),
-                device,
-            )
-            .unwrap_or_else(|e| panic!("{e}"));
+        let mut state = self.state(
+            prompt.len() + continuation.len() + 1,
+            precision.dtype(),
+            device,
+        );
         eager_tokens(prompt, 0, Some(continuation), |ids| {
             self.forward(&host_ids(ids), &mut state)
         })
@@ -701,6 +712,13 @@ fn host_ids(ids: &[i32]) -> Vec<u32> {
 #[derive(Clone, Debug)]
 pub struct Qwen4Cache<B: Backend> {
     hybrid: HybridCache<B>,
+    /// The attention layers' indexer keys, for a cache longer than [`Qwen4Config::dense_limit`]:
+    /// a [`FixedCache`] of `[1, 1, max_len, indexer_dim]` F32 layers whose keys and values are
+    /// two attention layers' (attention layer `a`'s is state `a`), so a pass writes and attends to
+    /// them as to the keys.
+    index_keys: Option<FixedCache<B>>,
+    /// How many of `index_keys`' tensors are attention layers' (an odd count leaves one spare).
+    index_layers: usize,
     ple: Option<Tensor<B, 4>>,
 }
 
@@ -709,9 +727,10 @@ impl<B: Backend> FixedShapeCache<B> for Qwen4Cache<B> {
         self.hybrid.max_len()
     }
 
-    /// The hybrid cache's state, then the n-gram layer's convolution inputs.
+    /// The hybrid cache's state, the indexers' keys, then the n-gram layer's convolution inputs.
     fn state(&self) -> Vec<Tensor<B, 4>> {
         let mut state = self.hybrid.state();
+        state.extend(self.index_keys.iter().flat_map(|c| c.state()));
         state.extend(self.ple.iter().cloned());
         state
     }
@@ -721,6 +740,11 @@ impl<B: Backend> FixedShapeCache<B> for Qwen4Cache<B> {
             let new = state.pop().expect("the n-gram layer's state");
             assert_eq!(new.dims(), ple.dims(), "the n-gram state's shape");
             *ple = new;
+        }
+        if let Some(keys) = &mut self.index_keys {
+            let n = 2 * keys.layers();
+            let at = state.len().checked_sub(n).expect("the indexers' keys");
+            keys.set_state(state.split_off(at));
         }
         self.hybrid.set_state(state);
     }
@@ -743,7 +767,23 @@ impl<B: Backend> Qwen4<B> {
             assert!(max_len >= ple.past(), "a cache of {max_len} positions");
             ple.state(1, device).unsqueeze_dim::<4>(1)
         });
-        Qwen4Cache { hybrid, ple }
+        let index_layers = self.layers.iter().filter(|l| l.indexer.is_some()).count();
+        let index_keys = (index_layers > 0 && max_len > self.config.dense_limit()).then(|| {
+            let layout = CacheLayout::for_heads(1, self.config.indexer_dim);
+            FixedCache::zeros_whole_in(
+                index_layers.div_ceil(2),
+                layout,
+                max_len,
+                DType::F32,
+                device,
+            )
+        });
+        Qwen4Cache {
+            hybrid,
+            index_keys,
+            index_layers,
+            ple,
+        }
     }
 
     /// One fixed-shape pass over `cache`: `tokens` (`[1, t]`) at `at` with their host rows `rows`
@@ -794,6 +834,17 @@ impl<B: Backend> Qwen4<B> {
 
         let kv = cache.hybrid.kv().map_or_else(Vec::new, |kv| kv.state());
         let (mut kv_new, mut rec_new) = (Vec::with_capacity(kv.len()), Vec::new());
+        // The indexers' keys: written every pass of a long cache, the selection computed only
+        // where the pass attends past the dense range.
+        let sparse = len > cfg.dense_limit();
+        let index = cache.index_keys.as_ref().map(|keys| {
+            let write = match &at {
+                At::Step(position) => keys.step_write_within(position.clone(), len),
+                At::Chunk { start, .. } => keys.chunk_write_within(start.clone(), t, len).0,
+            };
+            (write, keys.state())
+        });
+        let mut index_new = Vec::new();
         let (mut kv_at, mut rec_at) = (0, 0);
         for (i, layer) in self.layers.iter().enumerate() {
             if let Some(ple) = &layer.ple {
@@ -820,6 +871,30 @@ impl<B: Backend> Qwen4<B> {
                         .attend
                         .as_ref()
                         .expect("a write for an attention layer");
+                    let unselected = match (&layer.indexer, &index) {
+                        (Some(indexer), Some((index_write, keys))) => {
+                            let (new, q) = indexer.project(cfg, h.clone(), &at_all.rope, sparse);
+                            let new = index_write.write(keys[index_new.len()].clone(), new);
+                            index_new.push(new.clone());
+                            q.map(|q| {
+                                // Each query's visible positions: those its causal mask leaves.
+                                let later = index_write.later();
+                                let visible = later.bool_not().int().sum_dim(3).reshape([t]);
+                                let keys = index_write.attended(new);
+                                let skip =
+                                    indexer.unselected(cfg, q, keys, cache.hybrid.rope(), visible);
+                                let [_, _, rows, _] = mask.dims();
+                                let skip = skip.reshape([1, 1, t, len]);
+                                let skip = match rows / t {
+                                    1 => skip,
+                                    groups => skip.repeat_dim(2, groups),
+                                };
+                                mask.clone().bool_or(skip)
+                            })
+                        }
+                        _ => None,
+                    };
+                    let mask = unselected.as_ref().unwrap_or(mask);
                     let (y, k, v) = attn.forward_fixed(m, h, &at_all.rope, a, b, write, mask);
                     kv_new.extend([k, v]);
                     y
@@ -842,6 +917,11 @@ impl<B: Backend> Qwen4<B> {
         };
         let logits = row.matmul(self.lm_head.weight.val().cast(DType::F32));
         kv_new.extend(rec_new);
+        if let Some((_, keys)) = index {
+            // A spare layer (an odd count of attention layers) is carried as it is.
+            index_new.extend(keys.into_iter().skip(cache.index_layers));
+            kv_new.extend(index_new);
+        }
         if let Some(state) = ple_state {
             let [_, past, width] = state.dims();
             kv_new.push(state.reshape([1, 1, past, width]));
@@ -859,9 +939,6 @@ impl<B: Backend> FixedShapeDecoder<B> for Qwen4<B> {
 
     /// The keys and values BF16 under the performance contract, else F32.
     fn new_cache(&self, max_len: usize, device: &B::Device) -> Qwen4Cache<B> {
-        self.config
-            .check_context(max_len)
-            .unwrap_or_else(|e| panic!("{e}"));
         let kv = match self.numerics {
             Some(burn_tt::Numerics::Performance) => DType::BF16,
             _ => DType::F32,
@@ -1093,9 +1170,9 @@ mod tests {
         // Longer than the n-gram convolution's reach (three taps of dilation 3 behind a token).
         let prompt = [3, 17, 42, 5, 9, 60, 1, 33, 70, 12, 4];
 
-        let mut whole = model.state(prompt.len(), DType::F32, &FlexDevice).unwrap();
+        let mut whole = model.state(prompt.len(), DType::F32, &FlexDevice);
         let at_once = logits(&model, &mut whole, &prompt);
-        let mut stepped = model.state(prompt.len(), DType::F32, &FlexDevice).unwrap();
+        let mut stepped = model.state(prompt.len(), DType::F32, &FlexDevice);
         let mut one_at_a_time = Vec::new();
         for &token in &prompt {
             one_at_a_time = logits(&model, &mut stepped, &[token]);
@@ -1110,7 +1187,7 @@ mod tests {
         for at in [0, prompt.len() - 2] {
             let mut changed = prompt;
             changed[at] = 44;
-            let mut other = model.state(prompt.len(), DType::F32, &FlexDevice).unwrap();
+            let mut other = model.state(prompt.len(), DType::F32, &FlexDevice);
             let moved = largest_difference(&logits(&model, &mut other, &changed), &at_once);
             assert!(moved > 1e-3, "token {at}: {moved}");
         }
@@ -1178,19 +1255,64 @@ mod tests {
         assert!(worst < 1e-5, "{worst}");
     }
 
-    /// A state is refused past the dense range by name, with both numbers; at it, accepted.
+    /// The toy with a QSA budget of two groups of four: past 11 tokens a query attends to two of
+    /// its complete groups and its tail, so short prompts exercise the selection.
+    const SPARSE_TOY: Qwen4Config = Qwen4Config {
+        indexer_budget: 8,
+        ..QWEN4_TOY
+    };
+
+    fn prompt(len: usize) -> Vec<u32> {
+        let vocab = QWEN4_TOY.mixer.vocab;
+        (0..len)
+            .map(|i| ((7 + 31 * i * i + 13 * i) % vocab) as u32)
+            .collect()
+    }
+
+    /// Past the dense range, a prompt at once and its tokens one at a time agree (the indexer's
+    /// keys cached and each query's selection its own); and the selection is real: the same
+    /// weights with a budget covering every key (dense attention) predict otherwise.
     #[test]
-    fn a_context_past_the_dense_range_is_refused() {
-        let cfg = QWEN4_35B_A3B;
-        assert_eq!(cfg.check_context(2051), Ok(()));
-        let e = cfg.check_context(2052).unwrap_err();
-        assert_eq!(
-            e,
-            ContextTooLong {
-                asked: 2052,
-                limit: 2051
+    fn past_the_dense_range_a_prompt_selects_as_its_tokens_one_at_a_time_do() {
+        let model = Qwen4::<Flex>::random(&SPARSE_TOY, &FlexDevice);
+        let prompt = prompt(40);
+        assert!(prompt.len() > SPARSE_TOY.dense_limit());
+        let mut whole = model.state(prompt.len(), DType::F32, &FlexDevice);
+        let at_once = logits(&model, &mut whole, &prompt);
+        let mut stepped = model.state(prompt.len(), DType::F32, &FlexDevice);
+        let mut one_at_a_time = Vec::new();
+        for &token in &prompt {
+            one_at_a_time = logits(&model, &mut stepped, &[token]);
+        }
+        let worst = largest_difference(&at_once, &one_at_a_time);
+        eprintln!("largest logit difference: {worst:e}");
+        assert!(worst < 1e-4, "{worst}");
+
+        let mut dense = model.clone();
+        dense.config.indexer_budget = QWEN4_TOY.indexer_budget;
+        let mut state = dense.state(prompt.len(), DType::F32, &FlexDevice);
+        let moved = largest_difference(&logits(&dense, &mut state, &prompt), &at_once);
+        eprintln!("dense against selected: {moved:e}");
+        assert!(moved > 1e-3, "{moved}");
+    }
+
+    /// Past the dense range, the fixed-shape schedule computes what the eager model does: chunks of
+    /// 8 attending to 16, 32 or 64 positions (the selection only where more than 11), decode steps
+    /// past the range. Prompts end mid-group and mid-chunk.
+    #[test]
+    fn past_the_dense_range_the_fixed_schedule_selects_as_the_eager_model_does() {
+        use crate::generate::{generate_fixed, Shapes};
+        let model = Qwen4::<Flex>::random(&SPARSE_TOY, &FlexDevice);
+        let shapes = Shapes::new(64, &[8]);
+        for len in [9usize, 21, 38] {
+            let prompt: Vec<i32> = prompt(len).into_iter().map(|x| x as i32).collect();
+            let eager = model.generate(&prompt, 6, Precision::F32, &FlexDevice);
+            let fixed = generate_fixed(&model, &prompt, 6, &shapes, &FlexDevice).unwrap();
+            assert_eq!(fixed.tokens, eager.tokens, "prompt {len}: tokens");
+            for (i, (a, b)) in fixed.logits.iter().zip(&eager.logits).enumerate() {
+                let worst = largest_difference(a, b);
+                assert!(worst < 1e-4, "prompt {len}, prediction {i}: {worst}");
             }
-        );
-        assert!(e.to_string().contains("QSA"), "{e}");
+        }
     }
 }

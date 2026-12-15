@@ -2743,7 +2743,16 @@ fn inkling_traced_generation() {
 /// gate runs it or on `burn_tt::Tt` (`TT_GEN_FUSION=1`). Traces built as the gate builds them
 /// (`Shapes::new(64, &[8, 16])`, capture reuse on); then `TT_GEN_SAMPLES` greedy runs (default 3)
 /// of 32 tokens from the prompt set's first prompt, every step past each run's first timed;
-/// `TT_GEN_PREFILLS` prefills of 56 tokens. `TT_PROBE_STREAM=skip` makes the weight stream free
+/// `TT_GEN_PREFILLS` prefills of 56 tokens.
+///
+/// **Long contexts:** `TT_GEN_MAX_LEN` positions (default 64) in chunks of `TT_GEN_CHUNKS`
+/// (default `8,16`), chunks attending to 64, 128, ... positions as decode steps do (none past 64
+/// at the default); then for each length in `TT_GEN_CONTEXTS` (none by default) one greedy run of
+/// `TT_GEN_NEW` tokens (default 128) from a prompt of that many tokens (the prompt set's tokens end
+/// to end, repeated): its prefill, its decode steps, and the steps of its last 16 tokens (the
+/// deepest). Past 2,051 positions every attention layer's QSA selection runs.
+///
+/// `TT_PROBE_STREAM=skip` makes the weight stream free
 /// and `TT_PROBE_FREE_OPS` leaves ops out (timing only); over two cards one more, untimed run
 /// meters each exchange. The startup report (with `TT_PROBE_TRACE_DIGEST=1`, each trace's
 /// digest) goes to stderr.
@@ -2804,11 +2813,24 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
         let cold_name = if cold { ", n-gram rows cold" } else { "" };
         let name =
             format!("qwen4-35b-a3b, {layers} layers{cards}{backend}{free}{skipped}{cold_name}");
+        let env = |key: &str, default: &str| std::env::var(key).unwrap_or_else(|_| default.into());
+        let list = |v: String| -> Vec<usize> {
+            v.split(',')
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().parse().unwrap())
+                .collect()
+        };
+        let max_len: usize = env("TT_GEN_MAX_LEN", "64").parse().unwrap();
+        let chunks = list(env("TT_GEN_CHUNKS", "8,16"));
+        let contexts = list(env("TT_GEN_CONTEXTS", ""));
+        let new: usize = env("TT_GEN_NEW", "128").parse().unwrap();
+        let shapes = match max_len {
+            64 => Shapes::new(64, &chunks).with_prefixes(&[]),
+            _ => Shapes::new(max_len, &chunks),
+        };
         burn_tt::reset_fusion_counters();
         let t0 = Instant::now();
-        let g =
-            TracedGenerator::<_, B>::new(&model, &Shapes::new(64, &[8, 16]).with_prefixes(&[]), &d)
-                .unwrap();
+        let g = TracedGenerator::<_, B>::new(&model, &shapes, &d).unwrap();
         report(
             &format!("{name}, build"),
             "ms",
@@ -2853,6 +2875,49 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
                 "ms",
                 "host",
                 Stats::of(first),
+            );
+        }
+        // Long contexts: a prompt of each length, then `new` tokens; the prefill, every decode
+        // step, and the last 16 (the deepest positions).
+        for &n in &contexts {
+            assert!(
+                n + new <= max_len,
+                "a {n}-token prompt and {new} tokens in {max_len} positions (TT_GEN_MAX_LEN)"
+            );
+            let prompt: Vec<i32> = CASES
+                .iter()
+                .flat_map(|c| c.prompt.iter().chain(c.continuation))
+                .copied()
+                .cycle()
+                .take(n)
+                .collect();
+            evict();
+            let run = g.generate_tokens(&prompt, new).unwrap();
+            let ms = |t: &std::time::Duration| t.as_secs_f64() * 1e3;
+            report(
+                &format!("{name}, {n}-token prompt in {max_len} positions: prefill"),
+                "ms",
+                "host",
+                Stats::of(vec![ms(&run.times[0])]),
+            );
+            report(
+                &format!(
+                    "{name}, {n}-token prompt in {max_len} positions: decode step, {new} tokens"
+                ),
+                "ms",
+                "host",
+                Stats::of(run.times[1..].iter().map(ms).collect::<Vec<f64>>()),
+            );
+            let deep = run.times.len().saturating_sub(16).max(1);
+            report(
+                &format!("{name}, {n}-token prompt in {max_len} positions: decode step, last 16"),
+                "ms",
+                "host",
+                Stats::of(run.times[deep..].iter().map(ms).collect::<Vec<f64>>()),
+            );
+            eprintln!(
+                "{n}-token prompt: the first tokens {:?}",
+                &run.tokens[..run.tokens.len().min(16)]
             );
         }
         if tp {

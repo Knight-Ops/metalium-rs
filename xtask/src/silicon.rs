@@ -219,6 +219,16 @@ const LONG: &[(&str, u64)] = &[
         "step305_qwen4::the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_them",
         1200,
     ),
+    // Phase 6's QSA past the dense range (a 64-token budget, a 100-token prompt): eagerly, and
+    // traced under the performance contract.
+    (
+        "step305_qwen4::past_the_dense_range_the_first_four_layers_select_on_the_card_as_on_flex",
+        1800,
+    ),
+    (
+        "step305_qwen4::past_the_dense_range_the_first_four_layers_trace_their_selection_as_flex_emulates_it",
+        1800,
+    ),
     // G0's model-scale gate: the 1.7B's traced build (~10 min on card 0, `1795884839`'s first build
     // 635 s) and Qwen3.5-4B's first four layers, each capture's graph checked against its oracle.
     (

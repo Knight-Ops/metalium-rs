@@ -89,7 +89,7 @@ New module `crates/tt-models/src/qwen4/`, split into `mod.rs`, `config.rs`, `hyp
     - A query at valid count `c` sees its complete groups (`c // 4`, top-`min(512, ·)` of them) plus its tail tokens `4·(c//4) .. c-1`.
     - So while `c // 4 ≤ 512`, that is up to **2051 tokens**, every causal token is selected.
     - The eager path applies the selection as a mask over keys in position order, so summation order is unchanged.
-    - We refuse contexts over 2048 by name until Phase 6.
+    - Past it, Phase 6's selection (built 2026-12-15).
   - **N-gram hash.**
     - `shifted[p](t)` is `x[t-p]` when `t-p ≥ 0` and no EOS (248044, which is also BOS) lies in `x[t-p .. t-1]`; otherwise it is EOS. The context starts as two EOS ids. Padded positions become EOS.
     - Multipliers are below `(2^63-1) // 248320`, so each `x·m` is below 2^63. The XOR stays non-negative, and `remainder` equals plain `%`.
@@ -117,7 +117,7 @@ New module `crates/tt-models/src/qwen4/`, split into `mod.rs`, `config.rs`, `hyp
   - Qwen3.5 stays bit-for-bit (`qwen35_host` passes unchanged).
 - [x] Reuse `qwen35::GatedAttention` for dense attention (`qwen4::model`).
   - The indexer's weights stay in the file, ignored by name, until Phase 6.
-  - `Qwen4Config::check_context` refuses a state past `dense_limit()` (2051) with `ContextTooLong`.
+  - ~~`Qwen4Config::check_context` refuses a state past `dense_limit()` (2051) with `ContextTooLong`.~~ Removed with Phase 6.
 - [x] Add `hyper.rs`: `HyperConnection { read, write }` and the final mixer, composed from Burn ops (`burn_tt::rms_norm` over a `[.., 4, 2048]` view, linears, sigmoid and silu, a stream mean, a broadcast multiply-add).
 - [x] Add `ple.rs`:
   - **`NgramHash`:** exact u64 splitmix64 and primes, with token history across chunks.
@@ -209,15 +209,42 @@ New module `crates/tt-models/src/qwen4/`, split into `mod.rs`, `config.rs`, `hyp
 - [ ] Prompt-set agreement for longer continuations, and more prompts, once decode is faster.
 - [x] Record silicon findings in `docs/learnings/silicon-operating-notes.md`. Add a performance-scoreboard row and a performance-log entry, stating the contract and run IDs.
 
-### Phase 6 (later): QSA beyond 2048 tokens
-- Until this phase, contexts over the budget are refused by name with a typed error.
-- Indexer pieces:
-  - the 2048→640 projection;
-  - q: RMSNorm and RoPE over 64 of 128 dims;
-  - k: averaged per group of 4, then `k_layernorm`, then RoPE at the group's first position, kept in a compressed-key cache;
-  - scores: `Σ_h ReLU(q_h·k_g)/√128`.
-- Selection needs a top-512 beyond `top_k_ids`' `MAX_K`, plus attention gathered over the selected groups (via `GATHER_INDEXED`) and the raw tail.
-- Both are new ops: oracle, ttsim gate, silicon. Coordinate with `docs/plans/long-context.md`.
+### Phase 6: QSA beyond 2,051 tokens (owner, 2026-12-15: built before long-context benchmarks)
+
+**Built from native ops, no new kernel** (`crates/tt-models/src/qwen4/qsa.rs`). The pinned `transformers`
+applies the selection as an additive mask over keys in position order, so the dense attention stays and only its
+mask grows. A query's selected keys are summed as the dense attention sums them. Gathered attention would read fewer
+keys, but at 8,192 positions a step's whole KV read is ~160 MB, ~0.4 ms on two cards: not worth a new op before it
+is measured.
+
+- **Weights:** each attention layer's `self_attn.indexer.{index_qk_proj, q_layernorm, k_layernorm}`, held on Qwen4's
+  `Layer` as `indexer` (the shared `GatedAttention` is unchanged). `index_qk_proj` is stored BF16 under both
+  contracts (the scores only choose keys, but a rounding that moves one past another changes the choice).
+- **Keys:** the raw indexer key (`[t, 128]`, the projection's last columns) is cached for every position, F32, in a
+  `FixedCache` whose key and value slots hold two attention layers' keys each (traced writes and attended slices as
+  the KV cache's). Only for a cache longer than `dense_limit()` (2,051): shorter caches carry nothing new.
+- **Selection,** only in a pass attending to more than 2,051 positions (a decode bucket of 4,096 or 8,192; a chunk
+  attending as far). For each query:
+  1. `q`: 4 heads of 128, normed (`1 + w`) and rotated (the attention's partial RoPE, 64 dims) at its position.
+  2. Each group of 4 cached keys: averaged, normed, rotated at its first position (the attention's table rows).
+  3. Scores: `sum_h relu(q_h . k_g) / sqrt(128)`.
+  4. The 512 best complete groups (`g < visible / 4`), plus every key of the query's incomplete group (its tail).
+  5. ORed into the causal mask (`true` means skipped).
+- **Ties:** the threshold is the 512th largest score, which is a function of the values alone, so any sort's tie
+  order gives it. Groups above it are kept; of those equal to it, the earliest, by a running count. This is the
+  pinned `transformers`' `select_topk_indices(deterministic=True)`, which the reference script turns on (its default
+  `topk` choice among equal scores is unspecified). Scores are sums of `relu`s, so ties are mostly whole groups
+  scored 0.
+- **The card's sort takes axes of up to 1,024** (`tt_kernels::sfpu::sort::MAX_AXIS`). At 8,192 positions there are
+  2,048 groups, so the threshold is found by tournament (`kth_largest`): each 1,024-wide part keeps its 512 largest,
+  which together hold the row's 512 largest.
+- [x] Host model and selection (`qsa.rs` tests against a plain sort with ties; at once against token by token past
+  the range; the fixed schedule against eager; negative control: the dense budget's logits differ by 2.4e-2, against
+  1.2e-7 agreement).
+- [ ] Against `transformers`: four layers, a 16-token budget (selection from 20 tokens) and the checkpoint's 2,048
+  at 2,100 tokens (`qwen4_reference.py --indexer-budget N --synthetic N`).
+- [ ] On the card: the four layers past the range, eager and traced against Flex; the whole model on two cards at
+  4,096 and 8,192 positions (`qwen4_traced_generation`, `TT_GEN_MAX_LEN`, `TT_GEN_CONTEXTS`).
 
 ### Phase 7 (later): Speed and follow-ons
 - Profile with `cargo xtask bench --profile`.
