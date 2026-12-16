@@ -12674,6 +12674,7 @@ impl<T: Transport> Session<T> {
     ) -> Result<DramTensor, TensorError> {
         use tensor::OpPadding;
         use tt_isa::format::TileFormat;
+        self.note_flops(2 * items.len() as u64 * mkn[0] as u64 * mkn[1] as u64 * mkn[2] as u64);
         // Each operand read in its own edge format, as [`Session::matmul_dram_as`] reads them: a
         // BF16 `B` (a BF16 KV cache's keys and values) unpacked as BF16, the product of the values
         // it widens to, bit for bit the widened `B`'s (`SrcRoute::Edges`, gate `step270`).
