@@ -16,6 +16,10 @@
 //!   bit: each card sums its own picks in order (the other card's picks its zero row), then the
 //!   cards' sums, card 0's first.
 //!
+//! - **Traced.** On `Tt`, captured as a trace and replayed over other tokens, the grouped layer is
+//!   the eager layer's bits, on one card and on two (the route plan's constants kept for the
+//!   replays).
+//!
 //! Negative control: the oracle with the picks added in reverse order differs, so the order is
 //! what the gate pins.
 
@@ -131,8 +135,12 @@ fn routing<B: burn::tensor::backend::Backend>(d: &B::Device) -> Routing<B> {
 }
 
 fn x_in<B: burn::tensor::backend::Backend>(d: &B::Device) -> Tensor<B, 2> {
+    x_seeded::<B>(35, d)
+}
+
+fn x_seeded<B: burn::tensor::backend::Backend>(seed: u64, d: &B::Device) -> Tensor<B, 2> {
     Tensor::<B, 2>::from_data(
-        TensorData::new(fractions(35, TOKENS * HIDDEN), [TOKENS, HIDDEN]),
+        TensorData::new(fractions(seed, TOKENS * HIDDEN), [TOKENS, HIDDEN]),
         d,
     )
 }
@@ -147,8 +155,18 @@ fn grouped<B: burn::tensor::backend::Backend>(
     halves: bool,
     d: &B::Device,
 ) -> Vec<f32> {
+    grouped_on::<B>(e, halves, x_in::<B>(d), d)
+}
+
+/// The layer grouped by expert over the tokens `x`.
+fn grouped_on<B: burn::tensor::backend::Backend>(
+    e: &DenseExperts<B>,
+    halves: bool,
+    x: Tensor<B, 2>,
+    d: &B::Device,
+) -> Vec<f32> {
     set_grouped_rows(1);
-    let y = routed_experts(layout(halves), e, x_in::<B>(d), &routing::<B>(d), &act::<B>)
+    let y = routed_experts(layout(halves), e, x, &routing::<B>(d), &act::<B>)
         .expect("the card takes the grouped layer");
     set_grouped_rows(usize::MAX);
     y.try_into_data()
@@ -273,6 +291,81 @@ fn on_two_cards_the_grouped_layer_is_one_cards_halves_layer() {
         }
         let got = bits(&grouped::<B>(&e, true, &d));
         assert_eq!(got, oracle, "two cards: one card's halves layer");
+    }) {
+        panic!("{err}");
+    }
+}
+
+/// The grouped layer on `Tt` captured as a trace over its tokens (seed 35), then replayed over
+/// other tokens (seed 36): the capture's bits and the replay's.
+fn traced(e: &DenseExperts<burn_tt::Tt>, halves: bool, d: &burn_tt::TtDevice) -> [Vec<u32>; 2] {
+    type B = burn_tt::Tt;
+    let x = x_seeded::<B>(35, d);
+    let r = routing::<B>(d);
+    let input = burn_tt::resolve_float_tensor(&x.clone().into_primitive().tensor());
+    set_grouped_rows(1);
+    let (trace, out) = burn_tt::TracedInference::capture(&[&input], || {
+        let y = routed_experts(layout(halves), e, x.clone(), &r, &act::<B>)
+            .expect("the card takes the grouped layer");
+        vec![burn_tt::resolve_float_tensor(&y.into_primitive().tensor())]
+    })
+    .unwrap();
+    set_grouped_rows(usize::MAX);
+    let again = trace
+        .run(vec![burn_tt::InputPayload::F32(fractions(
+            36,
+            TOKENS * HIDDEN,
+        ))])
+        .unwrap();
+    [
+        bits(out[0].as_f32().unwrap()),
+        bits(again[0].as_f32().unwrap()),
+    ]
+}
+
+#[test]
+fn traced_the_grouped_layer_is_its_eager_layer() {
+    tt_tests::burn_device::with_device(device_config(), |d| {
+        let plain = experts::<burn_tt::TtBackend>(false, &d);
+        let want = [35, 36].map(|seed| {
+            bits(&grouped_on::<burn_tt::TtBackend>(
+                &plain,
+                false,
+                x_seeded::<burn_tt::TtBackend>(seed, &d),
+                &d,
+            ))
+        });
+        assert_ne!(want[0], want[1], "the replay's tokens are other tokens");
+        let fused = experts::<burn_tt::Tt>(false, &d);
+        let [captured, replayed] = traced(&fused, false, &d);
+        assert_eq!(captured, want[0], "one card: the capture");
+        assert_eq!(replayed, want[1], "one card: a replay over other tokens");
+    });
+}
+
+#[test]
+fn traced_on_two_cards_the_grouped_layer_is_one_cards_halves_layer() {
+    let _ = saved("");
+    tt_tests::burn_device::with_device(device_config(), |d| {
+        type B = burn_tt::TtBackend;
+        let e = experts::<B>(true, &d);
+        for seed in [35, 36] {
+            let y = grouped_on::<B>(&e, true, x_seeded::<B>(seed, &d), &d);
+            save(&format!("halves_{seed}"), &bits(&y));
+        }
+    });
+    let want = [load("halves_35"), load("halves_36")];
+    if let Err(err) = fork_scope(|| {
+        let d = burn_tt::TtDevice::new(0);
+        let _guard = attach_tp();
+        let e = experts::<burn_tt::Tt>(true, &d);
+        for (n, m) in e.matrices().into_iter().enumerate() {
+            burn_tt::tp::place_experts(&m.val(), if n == 2 { 0 } else { 1 }, EXPERTS)
+                .expect("dealt");
+        }
+        let [captured, replayed] = traced(&e, true, &d);
+        assert_eq!(captured, want[0], "two cards: the capture");
+        assert_eq!(replayed, want[1], "two cards: a replay over other tokens");
     }) {
         panic!("{err}");
     }
