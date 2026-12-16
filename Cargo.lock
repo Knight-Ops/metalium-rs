@@ -5072,6 +5072,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tt-dummy"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tt-device",
+ "tt-firmware-images",
+ "tt-isa",
+ "tt-kernels",
+]
+
+[[package]]
 name = "tt-firmware-images"
 version = "0.1.0"
 dependencies = [

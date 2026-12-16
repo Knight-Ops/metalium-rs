@@ -57,6 +57,7 @@ const DEV_ONLY: &[&str] = &[
     "burn-tt-conformance",
     "tt-models",
     "tt-serve",
+    "tt-dummy",
     "xtask",
 ];
 

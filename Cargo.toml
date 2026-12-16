@@ -15,6 +15,7 @@ members = [
     "crates/tt-serve",
     "crates/tt-tests",
     "crates/burn-tt-conformance",
+    "crates/tt-dummy",
     "xtask",
 ]
 # tt-firmware builds for riscv32im and is driven by xtask, not the host workspace.

@@ -1,0 +1,39 @@
+{
+  "source": "development fixture, not dumped from a card: two p150a as docs/learnings/silicon-operating-notes.md and tt_isa::arc::tag record them measured (ENABLED_TENSIX_COL 0xfff, harvested at X 15 and 16; ENABLED_ETH 0x3edf; ENABLED_GDDR 0xff; GDDR_STATUS 0x55555555; GDDR_SPEED 16000), cabled at raw X 3 (E4) and X 13 (E7) as tt-metal-ethernet-review.md names the two links; which endpoint each cable meets on card 1 is a guess",
+  "cards": [
+    {
+      "card": 0,
+      "aiclk_busy": 1350,
+      "aiclk_idle": 800,
+      "tags": {
+        "ENABLED_TENSIX_COL": 4095,
+        "NOC_TRANSLATION": 1,
+        "ENABLED_ETH": 16095,
+        "ENABLED_GDDR": 255,
+        "GDDR_STATUS": 1431655765,
+        "GDDR_SPEED": 16000,
+        "HARVESTING_STATE": 0,
+        "TIMER_HEARTBEAT": 1
+      }
+    },
+    {
+      "card": 1,
+      "aiclk_busy": 1350,
+      "aiclk_idle": 800,
+      "tags": {
+        "ENABLED_TENSIX_COL": 4095,
+        "NOC_TRANSLATION": 1,
+        "ENABLED_ETH": 16095,
+        "ENABLED_GDDR": 255,
+        "GDDR_STATUS": 1431655765,
+        "GDDR_SPEED": 16000,
+        "HARVESTING_STATE": 0,
+        "TIMER_HEARTBEAT": 1
+      }
+    }
+  ],
+  "links": [
+    { "a": [0, 4], "b": [1, 4] },
+    { "a": [0, 7], "b": [1, 7] }
+  ]
+}
