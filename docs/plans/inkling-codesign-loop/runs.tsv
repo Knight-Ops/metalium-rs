@@ -402,3 +402,9 @@ date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
 2026-12-16 08:52	1797411143	4f49f18	two	bench	s8-fwopt	opt-s	profiling firmware at opt-level s, Inkling --profile: decode step 297.617 ms (s against 3: +9.2%). Killed	cargo xtask bench --profile	297.617				KILLED	.claude/worktrees/slice-8-fwopt/target/silicon/out/1797411143-dev0-silicon_bench_models__inkling_traced_generation.txt
 2026-12-16 09:04	1797411878	1ec2a2eda5f6	one	bench	s8-fwopt	opt-3	profiling firmware at opt-level 3, silicon_bench_memory --features profile: unit read (1 unit, cap 1) 24.826 us, copy Serial 1 tile 77.292 us. Killed: s doubles the profiled mover's reads	--features profile					PASS	.claude/worktrees/slice-8-c/target/silicon/1797411878.log
 2026-12-16 09:15	1797412527	1ec2a2eda5f6	two	bench	s8-fwopt	opt-3	profiling firmware at opt-level 3, Inkling --profile: decode step 272.516 ms (s against 3: +9.2%). Killed	cargo xtask bench --profile	272.516				PASS	.claude/worktrees/slice-8-c/target/silicon/out/1797412527-dev0-silicon_bench_models__inkling_traced_generation.txt
+2026-12-16 06:11	1797397977	4f9a236979c0		gate	step278_inkling		gate set full						PASS	target/perfloop/gates-full/step278_inkling.log
+2026-12-16 06:30	1797401518	4f9a236979c0		gate	silicon_tp_inkling		gate set full						PASS	target/perfloop/gates-full/silicon_tp_inkling.log
+2026-12-16 06:48	1797402628	4f9a236979c0		gate	silicon_serve_two_cards		gate set full						PASS	target/perfloop/gates-full/silicon_serve_two_cards.log
+2026-12-16 06:49	1797403738	4f9a236979c0		gate	step12_mnist		gate set full						PASS	target/perfloop/gates-full/step12_mnist.log
+2026-12-16 06:52	1797403754	4f9a236979c0		gate	qwen4_four_layers		gate set full						PASS	target/perfloop/gates-full/qwen4_four_layers.log
+2026-12-16 07:00		4f9a236979c0		gate	conformance		gate set full						PASS	target/perfloop/gates-full/conformance.log
