@@ -103,6 +103,14 @@ per-expert pieces. Two forms:
     under the bit-exact-override rule (ADR 0006 amendment).
   - Decode takes the same form, so a token's bits stay the same whether it was prefilled or decoded. Its decode cost
     is measured in the ABBA, and is part of the decision.
+  - **(A) changes decode's bits too (one row), for both models.** Its specification model keeps today's halves:
+    - within each half of the experts (ids below `experts / 2`, then the rest), the partials are added in ascending id;
+    - then half 0's sum plus half 1's.
+
+    Two cards (one half each, the exchange adding card 0's first) and the one-card oracle (the halves layout) give
+    the same bits. So the two-card gates that compare against the one-card oracle bit for bit (`silicon_tp_inkling`,
+    `silicon_tp_qwen4`'s four layers) change on both sides in the same commit. The whole-model checks against
+    Hugging Face (teacher-forced top-1/top-5, PCC) are re-run and their thresholds re-derived, not carried over.
 - **(B) Today's chain, kept exactly.** A token's `down` must continue from its running sum over the lower-id experts
   (`Reload { prior }`). So `down` runs in **8 dependent waves**, wave `j` taking each token's `j`th pick.
   - Each wave has its own pages: up to `8 × (rows/32 + 64)` page slots against (A)'s `rows/4 + 64`.
