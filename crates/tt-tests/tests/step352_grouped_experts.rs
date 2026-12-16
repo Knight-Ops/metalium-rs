@@ -371,6 +371,79 @@ fn traced_on_two_cards_the_grouped_layer_is_one_cards_halves_layer() {
     }
 }
 
+/// A capture whose exchange is refused (S9.4: a chunk's exchanges past a sender's descriptors,
+/// forced here by `mesh::probe_list_pieces`) is refused as an error naming the exchange, even
+/// with a state written in place after it (a decode cache's scatter), and the device goes on: the
+/// same capture without the probe is the oracle's bits. (Before: the in-place write panicked on
+/// the earlier failure, and burn-fusion's stream after it, "Should have handle for tensor".)
+#[test]
+fn a_capture_refused_by_its_exchange_is_an_error_and_the_device_goes_on() {
+    let _ = saved("");
+    tt_tests::burn_device::with_device(device_config(), |d| {
+        type B = burn_tt::TtBackend;
+        let e = experts::<B>(true, &d);
+        save("refused", &bits(&grouped::<B>(&e, true, &d)));
+    });
+    let want = load("refused");
+    if let Err(err) = fork_scope(|| {
+        type B = burn_tt::Tt;
+        let d = burn_tt::TtDevice::new(0);
+        let _guard = attach_tp();
+        let e = experts::<B>(true, &d);
+        for (n, m) in e.matrices().into_iter().enumerate() {
+            burn_tt::tp::place_experts(&m.val(), if n == 2 { 0 } else { 1 }, EXPERTS)
+                .expect("dealt");
+        }
+        let x = x_in::<B>(&d);
+        let r = routing::<B>(&d);
+        let rows: Vec<i32> = (0..TOKENS as i32).collect();
+        let rows = Tensor::<B, 2, Int>::from_data(TensorData::new(rows, [TOKENS, 1]), &d);
+        let capture = |state: &Tensor<B, 2>| {
+            let input = burn_tt::resolve_float_tensor(&x.clone().into_primitive().tensor());
+            let held = burn_tt::resolve_float_tensor(&state.clone().into_primitive().tensor());
+            set_grouped_rows(1);
+            let got = burn_tt::TracedInference::capture_with_state(&[&input], || {
+                let y = routed_experts(layout(true), &e, x.clone(), &r, &act::<B>)
+                    .expect("the card takes the grouped layer");
+                let new = state.clone().scatter_nd(
+                    rows.clone(),
+                    y.clone(),
+                    burn::tensor::IndexingUpdateOp::Assign,
+                );
+                (
+                    vec![burn_tt::resolve_float_tensor(&y.into_primitive().tensor())],
+                    vec![(
+                        burn_tt::resolve_float_tensor(&new.into_primitive().tensor()),
+                        held.clone(),
+                    )],
+                )
+            });
+            set_grouped_rows(usize::MAX);
+            got
+        };
+        let state = Tensor::<B, 2>::zeros([64, HIDDEN], &d);
+        tt_kernels::mesh::probe_list_pieces(Some(0));
+        let refused = capture(&state);
+        tt_kernels::mesh::probe_list_pieces(None);
+        match refused {
+            Ok(_) => panic!("a capture past its exchange's room was kept"),
+            Err(e) => assert!(
+                e.to_string().contains("outgrow one loaded list"),
+                "refused for the exchange: {e}"
+            ),
+        }
+        let state = Tensor::<B, 2>::zeros([64, HIDDEN], &d);
+        let (_trace, out) = capture(&state).expect("the same capture, the probe off");
+        assert_eq!(
+            bits(out[0].as_f32().unwrap()),
+            want,
+            "after a refusal: the oracle's bits"
+        );
+    }) {
+        panic!("{err}");
+    }
+}
+
 /// The tensor-parallel engine over ttsim's two chips, attached as Burn device 0 (`step302`'s).
 fn attach_tp() -> burn_tt::AttachGuard {
     use burn_tt::tp::TpEngine;

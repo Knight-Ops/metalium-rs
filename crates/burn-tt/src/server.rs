@@ -6796,11 +6796,13 @@ fn write_rows_in_place(
         // An op that failed inside this capture has the capture refused at its end, keeping
         // nothing; a refusal for scattered programs is taken again
         // (`TracedInference::capture_pass_packed`). The write is skipped: failing here failed
-        // the step's own op, a panic past that refusal (Inkling's toy, run `1795988740`).
-        if engine.capture_failed() {
+        // the step's own op, a panic past that refusal (Inkling's toy, run `1795988740`). So is
+        // any failure already recorded (a mesh exchange refused before either card's capture
+        // failed: 128-row chunks, run `1797427479`), which every later wait reports, the
+        // capture's end among them; failing here panicked burn-fusion's stream.
+        if engine.capture_failed() || ids.healthy().is_err() {
             return Ok(());
         }
-        ids.healthy()?;
         let values = BlockArg {
             id: ids.get(values.id)?,
             ..values
@@ -6842,10 +6844,9 @@ pub(crate) fn write_row_runs_into(
     }
     run(device, move |engine, ids| {
         // As `write_rows_in_place`: a failed capture is refused at its end, the write skipped.
-        if engine.capture_failed() {
+        if engine.capture_failed() || ids.healthy().is_err() {
             return Ok(());
         }
-        ids.healthy()?;
         engine.write_row_runs(ids.get(table)?, ids.get(src)?, &runs)
     })?;
     Ok(next_generation(table))
