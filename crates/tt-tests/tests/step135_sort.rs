@@ -361,3 +361,68 @@ mod swap_probe {
         }
     }
 }
+
+/// A sort's layout is memoised, and what it planned in L1 is noted again on every hit: captured
+/// below a persistent region (`Session::set_l1_region`) a second time, the same sort is kept, not
+/// refused as an op that "did not plan its L1 layout while captured" (`TraceError::IntoRegion`).
+/// Qwen4's `Step(4096)` trace, captured after `Step(2048)` with the same QSA top-k, was refused so
+/// (2026-12-16). Each kept trace's replay over new keys is the reference sort.
+#[cfg(not(feature = "silicon"))]
+#[test]
+fn a_sort_captured_again_below_a_region_is_kept() {
+    tt_ttsim::fork_scope(|| {
+        session!(s);
+        s.set_batching(true).unwrap();
+        let (n, spec) = (
+            33,
+            Spec {
+                elem: Elem::F32,
+                n: 33,
+                descending: true,
+                indices: true,
+            },
+        );
+        let first = problems(Elem::F32, 8, n, 7);
+        let (bits, [rows, ncols]) = planes(&first, n, 0);
+        let input = s.upload_bits(&bits, rows, ncols, Elem::F32).unwrap();
+        s.set_l1_region(64 << 10);
+        for pass in 0..2u64 {
+            s.write_bits(&input, &bits).unwrap();
+            s.begin_trace().unwrap();
+            let out = s.sort_planes(&input, spec);
+            let id = s.end_trace();
+            let (out, id) = match (out, id) {
+                (Ok(out), Ok(id)) => (out, id),
+                (out, id) => panic!(
+                    "capture {pass} below a region: op {:?}, trace {:?}",
+                    out.err(),
+                    id.err()
+                ),
+            };
+            let cols = problems(Elem::F32, 8, n, 100 + pass);
+            let (new, _) = planes(&cols, n, 0);
+            s.write_bits(&input, &new).unwrap();
+            s.replay(id).unwrap();
+            s.sync().unwrap();
+            let keys = s.download_bits(&out.keys).unwrap();
+            for (q, col) in cols.iter().enumerate() {
+                let (want, _) = reference(Elem::F32, col, true);
+                let got: Vec<u32> = (0..n)
+                    .map(|e| {
+                        let [r, c] = plane_coord(q, e);
+                        keys[r * ncols + c]
+                    })
+                    .collect();
+                assert_eq!(got, want, "capture {pass}, problem {q}");
+            }
+            s.release_trace(id).unwrap();
+            s.free(out.keys).unwrap();
+            if let Some(i) = out.indices {
+                s.free(i).unwrap();
+            }
+        }
+        s.set_l1_region(0);
+        s.free(input).unwrap();
+    })
+    .unwrap();
+}
