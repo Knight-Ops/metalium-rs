@@ -2757,8 +2757,12 @@ fn inkling_traced_generation() {
                 .take(prefill_len)
                 .collect();
             let (mut first, mut after) = (Vec::new(), Vec::new());
-            for _ in 0..prefills {
+            for i in 0..prefills {
                 let run = g.generate_tokens(&prompt, 1 + deep).unwrap();
+                if i == 0 {
+                    // An A/B that changes the prefill's arithmetic compares these.
+                    eprintln!("tokens after {prefill_len}: {:?}", run.tokens);
+                }
                 first.push(run.times[0].as_secs_f64() * 1e3);
                 after.extend(run.times[1..].iter().map(|t| t.as_secs_f64() * 1e3));
             }
