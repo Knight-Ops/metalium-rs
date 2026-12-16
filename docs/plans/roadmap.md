@@ -467,7 +467,7 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   1.5e-5); on card 0 the first four layers run eagerly and traced (`step305_qwen4`); all 40 layers decode on two cards
   traced at **82 ms a step**, top-1 94.5% / top-5 100% against HuggingFace (`silicon_tp_qwen4`). Open: QSA past 2,051
   tokens (phase 6: built and gated on card 0's first four layers, 2026-12-16; a capture that crowds unit 0's
-  program cache is taken again spread, [qwen4-loop.md](qwen4-loop.md) 6.10; long-context baseline in 6.11: decode 60.7 / 119.4 / 194.4 ms at 1,024 / 3,968 / 8,000 tokens, prefill ~21 ms a token; next the QSA pooled-key cache, the chunkwise delta rule pending the owner, larger chunks once programs shrink), speed (phase 7: op count, ~2 ms a layer), attention split by heads on two cards.
+  program cache is taken again spread, [qwen4-loop.md](qwen4-loop.md) 6.10; long-context baseline in 6.11: decode 60.7 / 119.4 / 194.4 ms at 1,024 / 3,968 / 8,000 tokens, prefill ~21 ms a token; the QSA pooled-key cache kept in 6.12 (decode 94.8 / 159.6 ms at 3,968 / 8,000, -16% / -15%; 16-row chunks fit the 8,192 cache, prefill -31%); next 16-row chunks by default there, a ~6 ms step level seen only with the cache, the chunkwise delta rule pending the owner, larger chunks once programs shrink), speed (phase 7: op count, ~2 ms a layer), attention split by heads on two cards.
   **Loop 2 ([qwen4-loop.md](qwen4-loop.md) section 6, 2026-12-15):** **62.7 ms a step** on two cards (the delta rule
   as one op, -13.57%; prefill -8.9%); the n-gram lookup's cold rows 4.5 -> 0.18 ms a step; the prompt's rows
   prefetched when a prefill starts (cold 56-token prefill -1.52%, 1,304 -> 1,284 ms); ~59.2 ms a step since the

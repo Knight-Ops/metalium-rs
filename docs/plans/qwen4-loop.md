@@ -994,7 +994,7 @@ past QSA's switch ~19 us. Prefill is ~21 ms a token at 16 rows and ~42 at 8: a f
 positions is not checked against HuggingFace (the prompt set's references are short); the long prompts' first tokens
 continue the cycled turns (`<|im_end|>`, then the repeated case's continuation at 8,000).
 
-### 6.12 Card 1 of 6.11: the QSA pooled-key cache (spec, 2026-12-16)
+### 6.12 Card 1 of 6.11: the QSA pooled-key cache (spec and verdict, 2026-12-16: kept, with the guard's fallback)
 
 **What changes.** Each attention layer's indexer keeps its groups' keys (the mean of a group's 4 raw keys, normed by
 `k_layernorm`, rotated at the group's first position) as cache state, `[1, 1, max_len / 4, dim]` F32, kept whole on
@@ -1029,3 +1029,64 @@ the first pass past the switch.
 
 **Measured on:** `TT_GEN_CONTEXTS` at 1,024 / 3,968 (4,096 cache, chunks of 16) and 8,000 (8,192 cache), A = 7e44907,
 B = this card, decode and prefill, tokens equal.
+
+**Measured: kept, with the guard's fallback** (2026-12-16, two cards, performance contract, router op on, 128 new
+tokens, each prompt's first 16 tokens the same in every arm).
+
+The cache as specified (`0fe8d06`: `51ae3f0` plus the refusal fix below), single order B then A:
+
+| | B `0fe8d06` | A `7e44907` | delta |
+|---|--:|--:|--:|
+| decode after 3,968 tokens (ms) | 94.79 | 113.06 | **-16.2%** |
+| decode after 8,000 tokens (ms) | 159.65 | 188.34 | **-15.2%** |
+| prefill 3,968 tokens, chunks of 16 (s) | 83.12 | 84.82 | -2.0% |
+| prefill 8,000 tokens, chunks of 8 (s) | 306.97 | 337.52 | -9.1% |
+| decode after 1,024 tokens (ms) | 61.22 | 60.40 | +1.4% |
+| short step, 4,096 / 8,192 cache (ms) | 60.10 / 60.20 | 59.22 / 59.62 | **+1.5% / +1.0%** |
+
+Runs `1797438293`, `1797439108` (B), `1797439975`, `1797440834` (A). The guard tripped: the dense passes' group writes
+cost ~0.6-0.9 ms a step, and nothing there reads them.
+
+**The fallback** (`a6d2d61`): only a pass past the dense range writes its touched groups; a dense pass carries the
+cache's as they are. `FixedShapeDecoder` gains `catch_up_past` / `caught_up` (default: none). Before the first pass
+past `catch_up_past` after a shorter one (or after the start), `generate_fixed` runs `caught_up` and
+`TracedGenerator` replays its `Key::CatchUp` trace (one per trace set, captured last, 5.2 s). Qwen4's `caught_up` pools
+every group a dense pass can write a row of (`ceil(dense_limit / 4)` = 513 groups) from the raw keys: what selecting
+passes would have left there, bit for bit; it runs once a request, not a step. The flex test
+`unaligned_chunks_leave_the_cached_group_keys_the_prefixs_pool_bit_for_bit` now crosses from dense to selecting passes
+in the prompt (21, 38, 45 tokens: chunks attend to 7, then 14 and 28) and in the decode (5 tokens: steps attend to 8,
+then 28); with the catch-up switched off its group keys differ (watched failing). The earlier 6.12 tests never ran a
+dense pass in a long cache (every length was the cache's 56 or 64).
+
+| | B' `a6d2d61` | A `7e44907` | delta |
+|---|--:|--:|--:|
+| short step, 4,096 cache (ms) | 59.39 | 59.45 | -0.1% (guard holds) |
+| short step, 8,192 cache (ms) | 59.59 | 59.62 (`1797440834`) | -0.05% |
+| decode after 1,024 tokens (ms) | 60.57 | 60.60 | 0 |
+| decode after 3,968 tokens (ms) | **94.75** | 113.21 | **-16.3%** |
+| decode after 8,000 tokens (ms) | **159.58** | 188.34 (`1797440834`) | **-15.3%** |
+| prefill 1,024 / 3,968 tokens (s) | 20.48 / 82.94 | 20.49 / 84.88 | 0 / -2.3% |
+| prefill 8,000 tokens, chunks of 8 (s) | 306.97 | 337.52 (`1797440834`) | -9.1% |
+
+Runs `1797443466`, `1797444257` (B'), `1797445101` (A). Gates on `a6d2d61`: step305 6/6 (`1797443050`, card 0),
+`silicon_tp_qwen4` 4/4 (`1797445957`: four layers bit for bit, the whole model against transformers); on `51ae3f0`,
+`silicon_tp_qwen4` 4/4 (`1797435093`); all 20 Qwen4 flex tests.
+
+**`Chunk{16, 8192}` fits now** (run `1797441802`, `0fe8d06`): the 8,000-token prefill in chunks of 16 takes **211.6 s**
+against 307.0 s in chunks of 8 (**-31%**), decode 153.2 ms.
+
+**Fixed on the way** (`0fe8d06`, `tt-kernels`): a capture refused for room was typed `ProgramsScattered` whenever other
+traces held programs, so `capture_pass_packed` cleared and retried, was refused again with the run it lacked now
+present (step305's `Chunk{16, 128}`: largest run 10,912 B >= 10,864 needed, run `1797434871`), and never tried spread.
+`room_refusal` now calls a refusal scattered only where packing makes the run it lacks (`needed <= region - protected`
+and `largest < needed`), else crowded. Unit test `a_refusal_is_scattered_only_where_packing_makes_the_run`; step305
+6/6 after it (`1797437794`). metalium-rs-77 carries it on `opt/slice-8-fw` as `95e7d6f`.
+
+**Seen, not explained:** a ~6 ms two-level step in the B arms only. Decode after 1,024 tokens has p90 66.8 ms (B and
+B'; both A runs p90 <= 60.7), and after 8,000 tokens p10 153.1 against a median of 159.6 (B and B'). Run C, the same
+code with 16-row chunks captured, decodes at 153.2 ms throughout. The fast level is ~4% of the 8,000-token step, so
+it is the next meter: which trace placement or program restore makes the 159.6 level (profile `Step(8192)` in both
+captures).
+
+**Next:** 16-row chunks as the 8,192 cache's default; the 6 ms level above; QSA's top-k / cumsum at long context; the
+chunkwise (WY) delta rule, pending the owner (ADR 0006 amendment).
