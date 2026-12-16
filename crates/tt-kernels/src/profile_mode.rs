@@ -215,7 +215,7 @@ pub const CARD_READ_GBPS: f64 = 512.0;
 
 /// What one captured op moves through GDDR, summed over its units: counted from its entries when
 /// the trace is stored, with records expanded as the movers expand them. Bytes are requested
-/// lengths; host and L1-only entries are not counted.
+/// lengths; host entries are not counted, and L1-to-L1 entries only in [`OpBytes::l1`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OpBytes {
     /// Bytes read from GDDR.
@@ -240,6 +240,9 @@ pub struct OpBytes {
     pub endpoint: [[u64; PORTS]; CHANNELS],
     /// Of `endpoint`, what lists read ahead of the op (as `ahead` is of `read`).
     pub ahead_endpoint: [[u64; PORTS]; CHANNELS],
+    /// Bytes moved L1 to L1, not through GDDR: `WRITE_L1`, `WRITE_L1_MCAST` (once, however many
+    /// tiles its rectangle reaches) and `READ_L1` entries' lengths. Not in `read` or `write`.
+    pub l1: u64,
 }
 
 /// GDDR channels and the endpoints (ports) a channel has.
@@ -255,6 +258,7 @@ impl OpBytes {
         self.a += o.a;
         self.b += o.b;
         self.ahead += o.ahead;
+        self.l1 += o.l1;
         for c in 0..CHANNELS {
             for p in 0..PORTS {
                 self.endpoint[c][p] += o.endpoint[c][p];
@@ -344,6 +348,10 @@ impl OpBytes {
             op::WRITE => {
                 self.write += e[5] as u64;
                 self.writes += 1;
+                0
+            }
+            op::WRITE_L1 | op::WRITE_L1_MCAST | op::READ_L1 => {
+                self.l1 += e[5] as u64;
                 0
             }
             _ => 0,

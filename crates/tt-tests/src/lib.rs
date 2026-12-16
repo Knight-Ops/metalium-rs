@@ -15,6 +15,7 @@ pub mod matrix_unit;
 pub mod mnist;
 #[cfg(feature = "silicon")]
 pub mod pipeline_meter;
+pub mod plan;
 #[cfg(not(feature = "silicon"))]
 pub mod topology;
 pub mod tp;

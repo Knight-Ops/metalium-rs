@@ -344,6 +344,11 @@ impl TracedInference {
         // cached plan was made so); the session is left unspread for whatever is captured next.
         if crowded_graphs().contains(&key) {
             server::run(device, |e, _| e.set_spread_capture(true))?;
+            crate::startup::note(
+                "capture spread",
+                std::time::Duration::ZERO,
+                "a graph once refused as crowded, captured spread from its first pass",
+            );
         }
         let taken = Self::capture_planned_passes(inputs, state, key, &mut f);
         let unspread = server::run(device, |e, _| match e.set_spread_capture(false) {
@@ -366,7 +371,12 @@ impl TracedInference {
             Ok(Some(cached)) => return Ok(cached),
             Ok(None) => {}
             Err(e) => {
-                eprintln!("burn-tt: the cached residency plan was refused; planning again: {e}")
+                eprintln!("burn-tt: the cached residency plan was refused; planning again: {e}");
+                crate::startup::note(
+                    "capture refused: cached plan",
+                    std::time::Duration::ZERO,
+                    e.to_string(),
+                );
             }
         }
         let (plain, first) = Self::capture_pass_packed(inputs, state, &mut f, Pass::Planning, key)?
@@ -385,6 +395,11 @@ impl TracedInference {
                 if let Err(e) = refused {
                     eprintln!(
                         "burn-tt: the residency-planned capture was refused; capturing plainly: {e}"
+                    );
+                    crate::startup::note(
+                        "capture refused: planned",
+                        std::time::Duration::ZERO,
+                        e.to_string(),
                     );
                 }
                 Ok(
@@ -429,6 +444,11 @@ impl TracedInference {
                     cleared = true;
                     let detail = e.to_string();
                     eprintln!("burn-tt: {detail}; the program caches cleared, capturing again");
+                    crate::startup::note(
+                        "capture refused: scattered",
+                        std::time::Duration::ZERO,
+                        detail.clone(),
+                    );
                     server::run(device, move |e, ids| {
                         ids.forget_failures_since(before);
                         e.clear_unprotected_programs()
@@ -447,6 +467,11 @@ impl TracedInference {
                         Err(other) => return Err(other),
                     }
                     eprintln!("burn-tt: {detail}; capturing again with small ops spread");
+                    crate::startup::note(
+                        "capture refused: crowded, spread",
+                        std::time::Duration::ZERO,
+                        detail,
+                    );
                     crowded_graphs().insert(key);
                 }
                 other => return other,
@@ -622,6 +647,19 @@ impl TracedInference {
             },
             first_outputs,
         )))
+    }
+
+    /// The trace's number on its device (`burn-tt`'s, not its session's).
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The trace's number in its session's startup records: the `trace` of its
+    /// `tt_kernels::startup::TraceRecord`s. On a device of one session (one card); an error on
+    /// others.
+    pub fn record_id(&self) -> Result<u64, TtError> {
+        let id = self.id;
+        server::run(self.device, move |e, _| e.trace_record_id(id))
     }
 
     /// The numeric contract the trace was captured under ([`crate::Numerics`]): every replay

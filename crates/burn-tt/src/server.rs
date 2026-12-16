@@ -937,6 +937,11 @@ pub trait Engine {
     fn trace_ops(&mut self, _trace: u64) -> Result<Vec<tt_kernels::trace::OpRecord>, TtError> {
         Err(no_traces())
     }
+    /// The number `trace` has in its session's startup records (`tt_kernels::trace::TraceId::raw`,
+    /// the `trace` of a `startup::TraceRecord`), on an engine of one session.
+    fn trace_record_id(&mut self, _trace: u64) -> Result<u64, TtError> {
+        Err(no_traces())
+    }
     /// What `trace` costs each unit: its stream's GDDR bytes and the program-cache bytes it
     /// holds, beside what every trace on the unit holds (`Session::trace_footprint`).
     /// Name `trace` for the profile mode's report.
@@ -1541,6 +1546,14 @@ impl DramBuffers {
             replay: t2 - t1,
             read: t2.elapsed(),
         })
+    }
+
+    /// `trace`'s number in the session (`tt_kernels::trace::TraceId::raw`).
+    pub fn trace_record_id(&self, trace: u64) -> Result<u64, TtError> {
+        self.traces
+            .get(&trace)
+            .map(|id| id.raw())
+            .ok_or_else(|| TtError::Device(format!("no trace {trace}")))
     }
 
     pub fn trace_ops<T: tt_device::Transport>(
@@ -6322,6 +6335,12 @@ where
     fn trace_ops(&mut self, trace: u64) -> Result<Vec<tt_kernels::trace::OpRecord>, TtError> {
         let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
         bufs.trace_ops(&*self.session, trace)
+    }
+    fn trace_record_id(&mut self, trace: u64) -> Result<u64, TtError> {
+        self.buffers
+            .as_ref()
+            .ok_or_else(unsupported)?
+            .trace_record_id(trace)
     }
     fn trace_footprint(
         &mut self,

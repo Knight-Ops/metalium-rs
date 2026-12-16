@@ -1052,6 +1052,9 @@ pub struct Session<T: Transport> {
     reuse: tensor::Reuse,
     /// [`Session::probe_block_scores`].
     block_scores: Option<BlockScores>,
+    /// FLOPs the products queued since the last captured op was recorded build
+    /// ([`trace::OpCost::flops`]).
+    pending_flops: u64,
     /// Whether a block-cache miss is measured ([`Session::set_measurement`]); off, it is recorded
     /// as unanswered and runs what a failed measurement runs.
     measurement: bool,
@@ -1762,6 +1765,46 @@ static PROGRAM_METER: std::sync::Mutex<Option<ProgramMeter>> = std::sync::Mutex:
 /// Start the program meter afresh (a capture begins).
 fn program_meter_reset() {
     *PROGRAM_METER.lock().unwrap() = Some(ProgramMeter::default());
+    *OP_PROGRAMS.lock().unwrap() = Some(OpPrograms::default());
+}
+
+/// The programs each captured op adds to the capture ([`trace::OpCost`]): every program placed
+/// (a segment's, a setup's, a held one), counted the first time the capture meets it on a unit
+/// and charged to the op being queued. Apart from the program meter, which counts segments' only
+/// and by label.
+#[derive(Default)]
+struct OpPrograms {
+    seen: std::collections::HashSet<(u8, u8, u64)>,
+    /// Since the last op was recorded: per unit, programs and bytes.
+    pending: std::collections::HashMap<(u8, u8), (u32, u64)>,
+}
+
+static OP_PROGRAMS: std::sync::Mutex<Option<OpPrograms>> = std::sync::Mutex::new(None);
+
+/// Charge the program `h` of `bytes` on `tile` to the op being queued, if the capture has not met
+/// it there.
+fn op_programs_charge(tile: NocCoord<Noc0>, h: u64, bytes: u64) {
+    if let Some(m) = OP_PROGRAMS.lock().unwrap().as_mut() {
+        if m.seen.insert((tile.x(), tile.y(), h)) {
+            let e = m.pending.entry((tile.x(), tile.y())).or_default();
+            e.0 += 1;
+            e.1 += bytes;
+        }
+    }
+}
+
+/// What [`op_programs_charge`] charged since the last call, as an op's cost.
+fn op_programs_take() -> trace::OpCost {
+    let mut cost = trace::OpCost::default();
+    if let Some(m) = OP_PROGRAMS.lock().unwrap().as_mut() {
+        for (_, (n, b)) in m.pending.drain() {
+            cost.programs += n;
+            cost.programs_busiest = cost.programs_busiest.max(n);
+            cost.program_bytes += b;
+            cost.program_bytes_busiest = cost.program_bytes_busiest.max(b);
+        }
+    }
+    cost
 }
 
 /// Charge `bytes` of the program `h` on `tile` to `label`, the first time the capture meets it there.
@@ -1850,6 +1893,7 @@ fn place_programs<T: Transport>(
                         (words.len() as u64 * 4).next_multiple_of(16),
                         label,
                     );
+                    op_programs_charge(tile, h, (words.len() as u64 * 4).next_multiple_of(16));
                 }
                 let at = match placed_here {
                     Ok(Placed::Hit(at)) => at,
@@ -1899,6 +1943,7 @@ fn place_programs<T: Transport>(
                 if matches!(placed_here, Ok(Placed::Hit(_) | Placed::Upload(_))) {
                     let bytes = (words.len() as u64 * 4).next_multiple_of(16);
                     program_meter_charge(tile, hash, bytes, "(list scripts)");
+                    op_programs_charge(tile, hash, bytes);
                 }
                 let address = match placed_here {
                     Ok(Placed::Hit(address)) => address,
@@ -3358,6 +3403,7 @@ impl<T: Transport> Session<T> {
             reuse: tensor::Reuse::Off,
             block_scores: None,
             measurement: true,
+            pending_flops: 0,
             // `TT_STREAM_PREFETCH_UNITS=<n>`: as `TT_PREFETCH_UNITS`.
             stream_prefetch_units: units_from_env("TT_STREAM_PREFETCH_UNITS", PREFETCH_UNITS),
             // `TT_PREFETCH_ANCHOR=last|own-oldest`: a development knob for
@@ -6281,6 +6327,10 @@ impl<T: Transport> Session<T> {
                 allocs: std::mem::take(&mut self.pending_allocs),
                 writes_unread: Vec::new(),
                 desc: std::sync::Arc::new(desc),
+                cost: trace::OpCost {
+                    flops: std::mem::take(&mut self.pending_flops),
+                    ..op_programs_take()
+                },
             });
             if c.planned {
                 crate::graph::op_queued(c.ops.len());
@@ -7170,8 +7220,20 @@ impl<T: Transport> Session<T> {
                 .programs
                 .place_hashed_evicting(&words, hash, attempt == 1)
             {
-                Ok(Placed::Hit(at)) => at,
+                Ok(Placed::Hit(at)) => {
+                    op_programs_charge(
+                        unit.tile,
+                        hash,
+                        (words.len() as u64 * 4).next_multiple_of(16),
+                    );
+                    at
+                }
                 Ok(Placed::Upload(at)) => {
+                    op_programs_charge(
+                        unit.tile,
+                        hash,
+                        (words.len() as u64 * 4).next_multiple_of(16),
+                    );
                     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
                     dev.l1_write(w, unit.tile, at, &bytes)?;
                     at
@@ -7289,6 +7351,7 @@ impl<T: Transport> Session<T> {
         // What was planned before the capture is no captured op's.
         crate::l1::take_planned_top();
         program_meter_reset();
+        self.pending_flops = 0;
         self.captures_begun += 1;
         self.deal_seed = None;
         self.capture = Some(trace::Capture {
@@ -11822,6 +11885,11 @@ impl<T: Transport> Session<T> {
             );
         }
         let m = if a_transposed { a.cols } else { a.rows };
+        {
+            let k = if a_transposed { a.rows } else { a.cols };
+            let n = if b_transposed { b.rows } else { b.cols };
+            self.note_flops(2 * m as u64 * k as u64 * n as u64);
+        }
         // A packed `A` is read as whole tiles of its format.
         let thin = self.thin_matmul_reads
             && route.packed_a().is_none()
@@ -13401,6 +13469,12 @@ impl<T: Transport> Session<T> {
     /// others.
     pub fn set_measurement(&mut self, on: bool) {
         self.measurement = on;
+    }
+
+    /// Count `flops` against the op being queued ([`trace::OpCost::flops`]): what a product path
+    /// calls as it builds a product.
+    pub(crate) fn note_flops(&mut self, flops: u64) {
+        self.pending_flops = self.pending_flops.saturating_add(flops);
     }
 
     pub fn probe_block_scores(&mut self, scores: Option<BlockScores>) {

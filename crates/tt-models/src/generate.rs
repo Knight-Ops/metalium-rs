@@ -1714,6 +1714,21 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             .collect()
     }
 
+    /// Each trace's name, as `footprint` and `trace_ops` name them, and its number in its
+    /// session's startup records (`burn_tt::TracedInference::record_id`; `None` on a device of
+    /// several sessions): what joins a trace to its `startup::TraceRecord`.
+    pub fn trace_ids(&self) -> Vec<(String, Option<u64>)> {
+        let mut out = Vec::new();
+        for set in &self.sets {
+            for key in set.keys() {
+                if let Some(t) = set.get(key) {
+                    out.push((format!("{key:?}"), t.record_id().ok()));
+                }
+            }
+        }
+        out
+    }
+
     /// Each trace's ops as captured (`burn_tt::TracedInference::ops`), named as `footprint` names
     /// the traces (`Step(64)`, `Chunk { c: 32, len: 64 }`): with their GDDR bytes when the capture counted them
     /// (the profile mode, or `burn_tt::set_count_trace_bytes`).

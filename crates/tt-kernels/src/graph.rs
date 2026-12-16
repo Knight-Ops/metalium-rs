@@ -778,6 +778,7 @@ mod tests {
             allocs: 0,
             writes_unread: Vec::new(),
             desc: Arc::new(desc),
+            cost: Default::default(),
         }
     }
 

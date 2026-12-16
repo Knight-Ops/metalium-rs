@@ -223,6 +223,35 @@ pub struct OpRecord {
     /// What it is: a tile op's description or an opaque op's tensors (the L2 graph's node,
     /// [`crate::graph`]). Every captured op has one: its submission takes it.
     pub desc: std::sync::Arc<crate::graph::OpDesc>,
+    /// What it adds to the trace's programs, and the arithmetic its products do ([`OpCost`]).
+    pub cost: OpCost,
+}
+
+/// What one captured op adds to its trace's program caches, and the arithmetic of the products it
+/// builds: for a plan of a model's traces (`tt-dummy`), counted as the op is queued.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpCost {
+    /// Programs it placed that the capture had not met on that unit before, summed over units,
+    /// and on the unit where it placed the most; with their bytes (as cached, whole 16 bytes).
+    pub programs: u32,
+    pub programs_busiest: u32,
+    pub program_bytes: u64,
+    pub program_bytes_busiest: u64,
+    /// Floating-point operations of the products it builds, `2 m k n` each (a product's padding
+    /// to whole tiles not counted). Zero for an op that builds none, and for the product paths
+    /// that do not report theirs (`Session::note_flops`).
+    pub flops: u64,
+}
+
+impl OpCost {
+    /// Add `o`, an op merged into this one: sums, the busiest of the two.
+    pub fn add(&mut self, o: &OpCost) {
+        self.programs += o.programs;
+        self.programs_busiest = self.programs_busiest.max(o.programs_busiest);
+        self.program_bytes += o.program_bytes;
+        self.program_bytes_busiest = self.program_bytes_busiest.max(o.program_bytes_busiest);
+        self.flops += o.flops;
+    }
 }
 
 /// What a stored stream is made of: how many entries it holds, how many of those
@@ -834,6 +863,7 @@ mod tests {
                     allocs: 0,
                     writes_unread: Vec::new(),
                     desc: std::sync::Arc::new(crate::graph::OpDesc::test()),
+                    cost: Default::default(),
                 })
                 .collect(),
             failed: None,

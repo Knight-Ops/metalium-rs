@@ -82,7 +82,7 @@ impl Default for Config {
 }
 
 impl Config {
-    fn matmul_mode(&self) -> burn_tt::MatmulMode {
+    pub(crate) fn matmul_mode(&self) -> burn_tt::MatmulMode {
         assert!(
             !(self.exact_matmul && self.accurate_matmul),
             "exact_matmul and accurate_matmul are both set: choose one matmul mode"

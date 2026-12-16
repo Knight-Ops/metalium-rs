@@ -1,0 +1,418 @@
+//! Plans: a model's traces built on dummy cards (`tt-dummy`), which execute nothing, for their
+//! structure -- the op stream, entries, programs, program-cache refusals and digests a card would
+//! build -- in minutes and without a card (`cargo xtask plan`).
+//!
+//! A plan test attaches its device with [`with_dummy_device`], configured as the silicon bench's
+//! `with_device` configures a card (`TT_TOPOLOGY`, `TT_TILES`, the bench's tiles), builds what the
+//! bench builds, and stops before generating: every value is garbage on a dummy.
+
+use burn_tt::TtDevice;
+
+use crate::burn_device::Config;
+
+/// Is this process a plan (`TT_DUMMY=1`, which `cargo xtask plan` sets)?
+pub fn enabled() -> bool {
+    tt_dummy::enabled()
+}
+
+/// Run `f` with a dummy device attached, as the silicon `with_device` attaches a card: one card
+/// (`TT_SILICON_DEVICE`, default 0) or the cards `TT_TOPOLOGY` names, on `config.tiles` or
+/// `TT_TILES`. The fixture is `TT_DUMMY_FIXTURE`'s, or the development one. In process: a dummy
+/// card has no simulator singleton to fork around.
+#[track_caller]
+pub fn with_dummy_device(config: Config, f: impl FnOnce(TtDevice)) {
+    // A dummy never writes to the shared cache (`~/.cache/metalium-rs`), where its block lines
+    // would sit beside a card's: its own, under the workspace's target, unless one is named.
+    if std::env::var_os("TT_CACHE_DIR").is_none() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/plan/cache");
+        std::env::set_var("TT_CACHE_DIR", dir);
+    }
+    let fixture = tt_dummy::Fixture::from_env().unwrap_or_else(|e| panic!("{e}"));
+    eprintln!(
+        "dummy fixture: {} ({})",
+        fixture
+            .path
+            .as_ref()
+            .map_or_else(|| "development".into(), |p| p.display().to_string()),
+        fixture.source
+    );
+    let card: u16 = std::env::var("TT_SILICON_DEVICE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let device = TtDevice::new(card);
+    let topology = match burn_tt::Topology::from_env() {
+        Some(t) => t.unwrap_or_else(|e| panic!("TT_TOPOLOGY: {e}")),
+        None => {
+            let (x, y) = crate::backend::GATE_TILE;
+            burn_tt::Topology::Single {
+                card,
+                tile: burn_tt::TileChoice::Exactly(x, y),
+            }
+        }
+    };
+    let topology = match config.tiles.map(Ok).or_else(burn_tt::tiles_from_env) {
+        Some(tiles) => topology
+            .on_tiles(tiles.unwrap_or_else(|e| panic!("TT_TILES: {e}")))
+            .unwrap_or_else(|e| panic!("{e}")),
+        None => topology,
+    };
+    eprintln!("topology: {topology:?}");
+    let _guard = burn_tt::attach_with_opener(
+        tt_dummy::DummyOpener::new(fixture),
+        device,
+        burn_tt::TtConfig::default()
+            .topology(topology)
+            .route(config.route)
+            .fidelity(config.fidelity)
+            .elementwise(config.elementwise)
+            .matmul(config.matmul_mode()),
+    )
+    .unwrap_or_else(|e| panic!("could not attach a dummy {device}: {e}"));
+    f(device);
+}
+
+/// The cost model a plan's `est_us` are made with: per op,
+/// `entry * entries_busiest + barrier * [a barrier follows] + max(bytes_busiest_unit / unit_bw,
+/// read / card_read_bw + write / card_write_bw) + flops / peak`. Priors from
+/// `docs/learnings/performance-scoreboard.md`; `cargo xtask plan-fit` fits them to card profiles
+/// and writes a file `TT_PLAN_COST` names.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CostModel {
+    /// us an entry on the op's busiest unit (~0.33, `decode_unit_read_rate`).
+    pub entry_us: f64,
+    /// us a barrier after the op.
+    pub barrier_us: f64,
+    /// One unit's GDDR rate, GB/s (81.4 at 64 KiB entries, one tile).
+    pub unit_gbps: f64,
+    /// The card's read and write rates, GB/s (487 traced reads, 389 writes on NoC #1).
+    pub card_read_gbps: f64,
+    pub card_write_gbps: f64,
+    /// The card's arithmetic peak, TFLOP/s (120 tiles of the vendor's 774 for 140).
+    pub peak_tflops: f64,
+    /// Where the coefficients came from: `prior` or the fit's file.
+    pub source: &'static str,
+}
+
+impl CostModel {
+    pub const PRIOR: CostModel = CostModel {
+        entry_us: 0.33,
+        barrier_us: 1.5,
+        unit_gbps: 81.4,
+        card_read_gbps: 487.0,
+        card_write_gbps: 389.0,
+        peak_tflops: 663.0,
+        source: "prior",
+    };
+
+    /// [`CostModel::PRIOR`], with the coefficients a `plan-fit` file (`TT_PLAN_COST`) sets:
+    /// lines `name value`, `#` comments.
+    pub fn from_env() -> CostModel {
+        let mut m = CostModel::PRIOR;
+        let Ok(path) = std::env::var("TT_PLAN_COST") else {
+            return m;
+        };
+        let text =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("TT_PLAN_COST={path}: {e}"));
+        for line in text.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut f = line.split_whitespace();
+            let (Some(k), Some(v)) = (f.next(), f.next().and_then(|v| v.parse::<f64>().ok()))
+            else {
+                panic!("TT_PLAN_COST={path}: `{line}` is not `name value`");
+            };
+            match k {
+                "entry_us" => m.entry_us = v,
+                "barrier_us" => m.barrier_us = v,
+                "unit_gbps" => m.unit_gbps = v,
+                "card_read_gbps" => m.card_read_gbps = v,
+                "card_write_gbps" => m.card_write_gbps = v,
+                "peak_tflops" => m.peak_tflops = v,
+                _ => panic!("TT_PLAN_COST={path}: no coefficient `{k}`"),
+            }
+        }
+        m.source = "TT_PLAN_COST";
+        m
+    }
+
+    /// An op's estimate, us.
+    pub fn op_us(&self, op: &OpRow) -> f64 {
+        let bytes = (op.unit_bytes_busiest as f64 / (self.unit_gbps * 1e3)).max(
+            op.gddr_read as f64 / (self.card_read_gbps * 1e3)
+                + op.gddr_write as f64 / (self.card_write_gbps * 1e3),
+        );
+        self.entry_us * op.entries_busiest as f64
+            + if op.barrier { self.barrier_us } else { 0.0 }
+            + bytes
+            + op.flops as f64 / (self.peak_tflops * 1e6)
+    }
+}
+
+/// One captured op of a plan, keyed as the profile mode keys its ops (`ops.tsv`): its trace, its
+/// index in the trace, its label and its first list's name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpRow {
+    pub index: usize,
+    pub label: String,
+    pub what: String,
+    /// Units whose streams it has entries in.
+    pub units: usize,
+    /// Its entries on every unit, and on its busiest.
+    pub entries: u64,
+    pub entries_busiest: u64,
+    /// The programs it added to the trace ([`tt_kernels::trace::OpCost`]).
+    pub programs: u32,
+    pub programs_busiest: u32,
+    pub program_bytes: u64,
+    pub program_bytes_busiest: u64,
+    pub barrier: bool,
+    /// What it moves through GDDR on all its units, L1 to L1, and on its busiest unit.
+    pub gddr_read: u64,
+    pub gddr_write: u64,
+    pub l1_bytes: u64,
+    pub unit_bytes_busiest: u64,
+    pub flops: u64,
+    /// The profile mode's stamps it could make at `Detail::Ops` on its busiest unit: what a
+    /// profiled span pays that a plan's entries do not show.
+    pub stamps: u32,
+    pub est_us: f64,
+}
+
+impl OpRow {
+    /// The row of `op`, `index` in its trace.
+    pub fn of(index: usize, op: &burn_tt::OpRecord, cost: &CostModel) -> OpRow {
+        let lens: Vec<u64> = op.entries.iter().map(|r| r.len() as u64).collect();
+        let busiest = op
+            .unit_bytes
+            .iter()
+            .map(|(_, b)| b.read + b.write)
+            .max()
+            .unwrap_or(0);
+        let mut row = OpRow {
+            index,
+            label: op.label.to_string(),
+            what: op.what.to_string(),
+            units: lens.iter().filter(|&&n| n > 0).count(),
+            entries: lens.iter().sum(),
+            entries_busiest: lens.iter().copied().max().unwrap_or(0),
+            programs: op.cost.programs,
+            programs_busiest: op.cost.programs_busiest,
+            program_bytes: op.cost.program_bytes,
+            program_bytes_busiest: op.cost.program_bytes_busiest,
+            barrier: op.barrier,
+            gddr_read: op.bytes.read,
+            gddr_write: op.bytes.write,
+            l1_bytes: op.bytes.l1,
+            unit_bytes_busiest: busiest,
+            flops: op.cost.flops,
+            stamps: op.stamps[0],
+            est_us: 0.0,
+        };
+        row.est_us = cost.op_us(&row);
+        row
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "index": self.index,
+            "label": self.label,
+            "what": self.what,
+            "units": self.units,
+            "entries": self.entries,
+            "entries_busiest": self.entries_busiest,
+            "programs": self.programs,
+            "programs_busiest": self.programs_busiest,
+            "program_bytes": self.program_bytes,
+            "program_bytes_busiest": self.program_bytes_busiest,
+            "barrier": self.barrier,
+            "gddr_read": self.gddr_read,
+            "gddr_write": self.gddr_write,
+            "l1_bytes": self.l1_bytes,
+            "unit_bytes_busiest": self.unit_bytes_busiest,
+            "flops": self.flops,
+            "stamps": self.stamps,
+            "est_us": (self.est_us * 1e3).round() / 1e3,
+        })
+    }
+}
+
+/// One trace of a plan, as a model's generator names it.
+pub struct TracePlan {
+    pub name: String,
+    /// Its number in its session's startup records (`burn_tt::TracedInference::record_id`);
+    /// `None` on a device of several sessions, whose records are not joined.
+    pub id: Option<u64>,
+    pub ops: Vec<burn_tt::OpRecord>,
+    pub footprint: Vec<Option<tt_kernels::trace::UnitFootprint>>,
+}
+
+/// The capture notes of a build (`startup::Note`s whose label begins `capture refused` or is
+/// `capture spread`), each with the trace whose capture met it: the next `capture <name>` note
+/// after it (a generator notes a capture once it is done).
+fn capture_notes(report: &burn_tt::startup::Report) -> Vec<(Option<String>, String, String)> {
+    let mut out = Vec::new();
+    let mut pending: Vec<(String, String)> = Vec::new();
+    for n in &report.notes {
+        if n.label.starts_with("capture refused") || n.label == "capture spread" {
+            pending.push((n.label.clone(), n.detail.clone()));
+        } else if let Some(name) = n.label.strip_prefix("capture ") {
+            for (l, d) in pending.drain(..) {
+                out.push((Some(name.to_string()), l, d));
+            }
+        }
+    }
+    out.extend(pending.into_iter().map(|(l, d)| (None, l, d)));
+    out
+}
+
+/// A file name for a trace name (`Chunk { c: 8, len: 64 }` -> `chunk_c_8_len_64`).
+pub fn trace_file_name(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('_') && !out.is_empty() {
+            out.push('_');
+        }
+    }
+    out.trim_end_matches('_').to_string()
+}
+
+/// The directory a plan's reports go to: `TT_PLAN_DIR` (which `cargo xtask plan` sets to
+/// `target/plan/<run>`), or `target/plan/<seconds>` under the workspace.
+pub fn plan_dir() -> std::path::PathBuf {
+    match std::env::var_os("TT_PLAN_DIR") {
+        Some(d) => d.into(),
+        None => {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/plan")
+                .join(secs.to_string())
+        }
+    }
+}
+
+/// Write a plan: one JSON a trace, `<dir>/<trace>.json`, and `<dir>/plan.json` with the build's
+/// totals, its block choices and the questions it left unanswered. Returns the files written.
+pub fn write_plan(
+    dir: &std::path::Path,
+    bench: &str,
+    traces: &[TracePlan],
+    report: &burn_tt::startup::Report,
+    cost: &CostModel,
+) -> std::io::Result<Vec<std::path::PathBuf>> {
+    use serde_json::json;
+    std::fs::create_dir_all(dir)?;
+    let notes = capture_notes(report);
+    let mut written = Vec::new();
+    let mut totals = Vec::new();
+    for t in traces {
+        let rows: Vec<OpRow> = t
+            .ops
+            .iter()
+            .enumerate()
+            .map(|(i, op)| OpRow::of(i, op, cost))
+            .collect();
+        // The stored record of the trace: its last one (a plan pass is recorded unstored first).
+        let record = report.traces.iter().rfind(|r| Some(r.trace) == t.id);
+        let units: Vec<serde_json::Value> = t
+            .footprint
+            .iter()
+            .enumerate()
+            .filter_map(|(u, f)| f.as_ref().map(|f| (u, f)))
+            .map(|(u, f)| {
+                json!({
+                    "unit": u,
+                    "entries": f.stream.entries,
+                    "padding": f.stream.padding,
+                    "top_level_entries": f.top_level_entries,
+                    "gddr_bytes": f.gddr_bytes,
+                    "program_store_bytes": f.program_store_bytes,
+                    "programs": f.programs,
+                    "program_bytes": f.program_bytes,
+                    "cache_held_bytes": f.cache_held_bytes,
+                    "cache_bytes": f.cache_bytes,
+                })
+            })
+            .collect();
+        let held_max = t
+            .footprint
+            .iter()
+            .flatten()
+            .map(|f| (f.cache_held_bytes, f.cache_bytes))
+            .max()
+            .unwrap_or_default();
+        let est: f64 = rows.iter().map(|r| r.est_us).sum();
+        let sum = |f: fn(&OpRow) -> u64| rows.iter().map(f).sum::<u64>();
+        let my_notes: Vec<serde_json::Value> = notes
+            .iter()
+            .filter(|(n, _, _)| n.as_deref() == Some(t.name.as_str()))
+            .map(|(_, l, d)| json!({ "kind": l, "detail": d }))
+            .collect();
+        let summary = json!({
+            "trace": t.name,
+            "id": t.id,
+            "digest": record.and_then(|r| r.digest).map(|d| format!("{d:016x}")),
+            "pass": record.map(|r| r.pass),
+            "ops": rows.len(),
+            "units": record.map(|r| r.units),
+            "entries": record.map(|r| r.entries),
+            "entries_max": record.map(|r| r.entries_max),
+            "padding": record.map(|r| r.padding),
+            "top_level": record.map(|r| r.top_level),
+            "gddr_bytes": record.map(|r| r.gddr_bytes),
+            "program_store_bytes": record.map(|r| r.program_store_bytes),
+            "programs_max": record.map(|r| r.programs_max),
+            "cache_held_bytes_max": held_max.0,
+            "cache_bytes": held_max.1,
+            "gddr_read": sum(|r| r.gddr_read),
+            "gddr_write": sum(|r| r.gddr_write),
+            "l1_bytes": sum(|r| r.l1_bytes),
+            "flops": sum(|r| r.flops),
+            "barriers": rows.iter().filter(|r| r.barrier).count(),
+            "est_us": (est * 1e3).round() / 1e3,
+            "notes": my_notes,
+        });
+        let mut doc = summary.clone();
+        doc["cost_model"] = json!(format!("{cost:?}"));
+        doc["footprint"] = json!(units);
+        doc["op_rows"] = json!(rows.iter().map(OpRow::json).collect::<Vec<_>>());
+        let path = dir.join(format!("{}.json", trace_file_name(&t.name)));
+        std::fs::write(&path, serde_json::to_string_pretty(&doc)? + "\n")?;
+        written.push(path);
+        totals.push(summary);
+    }
+    let unanswered: Vec<String> = tt_kernels::tensor::unanswered_questions()
+        .iter()
+        .map(|q| format!("{q:?}"))
+        .collect();
+    let orphans: Vec<serde_json::Value> = notes
+        .iter()
+        .filter(|(n, _, _)| n.is_none())
+        .map(|(_, l, d)| json!({ "kind": l, "detail": d }))
+        .collect();
+    let plan = json!({
+        "bench": bench,
+        "git": crate::bench::git_sha(),
+        "fixture": tt_dummy::Fixture::from_env().map(|f| f.source).unwrap_or_default(),
+        "block_cache": report.block_cache.as_ref().map(|c| json!({
+            "fingerprint": c.fingerprint,
+            "pinned": c.pinned,
+            "path": c.path.display().to_string(),
+            "read": c.read,
+            "kept": c.kept,
+        })),
+        "unanswered_questions": unanswered,
+        "notes_without_a_trace": orphans,
+        "cost_model": format!("{cost:?}"),
+        "traces": totals,
+    });
+    let path = dir.join("plan.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&plan)? + "\n")?;
+    written.push(path);
+    Ok(written)
+}

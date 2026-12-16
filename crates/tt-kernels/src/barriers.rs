@@ -1689,6 +1689,7 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
             m.l1_top = m.l1_top.max(o.l1_top);
             m.l1_need = m.l1_need.max(o.l1_need);
             m.allocs = m.allocs.max(o.allocs);
+            m.cost.add(&o.cost);
             for (u, [free, of]) in o.writes_unread {
                 match m.writes_unread.iter_mut().find(|(v, _)| *v == u) {
                     Some((_, c)) => {
@@ -2140,6 +2141,7 @@ mod tests {
                 allocs: 0,
                 writes_unread: Vec::new(),
                 desc: std::sync::Arc::new(crate::graph::OpDesc::test()),
+                cost: Default::default(),
             });
         }
         let total = ops.len() as u32;
