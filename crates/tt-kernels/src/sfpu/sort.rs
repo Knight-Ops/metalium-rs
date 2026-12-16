@@ -77,7 +77,7 @@ use crate::datapath::{
     clear_unpacker0_adcs, config_program, pack_tile_from_dst, state_id, thread_config,
     tile_unpack_config, unpack_tile_to_dst,
 };
-use crate::l1::Requirements;
+use crate::l1::{Planned, Requirements};
 use crate::session::Session;
 use crate::tensor::{DramTensor, Elem, Pad, Step, TensorError};
 
@@ -661,26 +661,36 @@ type Programs = (Layout, Arc<[Vec<Instruction>; 3]>);
 
 /// A kernel's layout and role programs, memoised.
 fn programs(spec: Spec, kernel: Kernel) -> Result<Programs, TensorError> {
-    // By the arena's end too (`crate::l1::arena`), where the layout is planned.
-    type Memo = Mutex<std::collections::HashMap<(Spec, Kernel, u64), Programs>>;
+    // By the arena's end too (`crate::l1::arena`), where the layout is planned. What the layout
+    // reached and needed is noted again on every hit (`crate::l1::note_planned`): a captured
+    // sort that noted nothing did not plan its L1 layout as far as the capture can tell, and a
+    // planned capture refuses it (`TraceError::IntoRegion`; Qwen4's `Step(4096)` with its QSA
+    // top-k, found 2026-12-16).
+    type Memo = Mutex<std::collections::HashMap<(Spec, Kernel, u64), (Programs, Planned)>>;
     static MEMO: OnceLock<Memo> = OnceLock::new();
     let memo = MEMO.get_or_init(Default::default);
     let end = crate::l1::arena().end;
-    if let Some(p) = memo
+    if let Some((p, planned)) = memo
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .get(&(spec, kernel, end))
     {
+        crate::l1::note_planned(*planned);
         return Ok(p.clone());
     }
     let math = program(spec, kernel)?;
     let (inputs, outputs) = tiles_io(&spec, kernel);
-    let layout = plan_layout(inputs, outputs).map_err(|e| TensorError::Shape(e.to_string()))?;
+    let before = crate::l1::take_planned();
+    let layout = plan_layout(inputs, outputs);
+    let planned = crate::l1::take_planned();
+    crate::l1::note_planned(before);
+    crate::l1::note_planned(planned);
+    let layout = layout.map_err(|e| TensorError::Shape(e.to_string()))?;
     let roles = Arc::new(roles(&layout, inputs, outputs, &math));
     let p = (layout, roles);
     memo.lock()
         .unwrap_or_else(|p| p.into_inner())
-        .insert((spec, kernel, end), p.clone());
+        .insert((spec, kernel, end), (p.clone(), planned));
     Ok(p)
 }
 
