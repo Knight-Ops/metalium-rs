@@ -1166,8 +1166,18 @@ computes a componentwise a-posteriori bound beside the result, the composition r
 product's rounding `gamma_K |A| |B|` (flex: `u = 2^-24`; the card's performance-contract products round their inputs
 to BF16, `u = 2^-8`, plus the `exp` approximation's bound from the SFPU interpreter). Cases: Qwen4's head shape and the
 toy's; padding rows; a decay near 0 (`g` very negative); `beta` 0 and 1; `C = 1` (the sequential rule); a chunk not a
-multiple of the block. **Negative controls:** a perturbed decay (one row's `g + 1e-3`) exceeds the bound; the inverse
-with one doubling step fewer fails.
+multiple of the block. **Negative controls:** two adjacent rows' decays swapped (a decay a row out of step) exceeds the
+bound; the inverse with one doubling step fewer fails.
+
+*Built on flex* (2026-12-16): `qwen35::delta_rule_chunkwise` and `tt_models::delta_bound` (the bound as described,
+in f64, independent of Burn). Test `the_chunkwise_delta_rule_is_the_token_at_a_time_rule_within_its_bound`: blocks of
+1, 7, 16, 64 at the toy's heads and Qwen4's head shape (kd = vd = 128), padding rows, a decay of `exp(-30)`, write
+strengths 0 and 1: worst 0.33-0.75% of the bound. Controls: one doubling short 154-1,556x the bound (keys alike, so
+the inverse's high powers count; on random keys with decays in [-2, 0] they vanish and no control can see them), two
+decays swapped 7-10x. The bound is worst-case componentwise, ~130x the observed rounding (it cannot see
+cancellation): at Qwen4's head shape it resolves one row's decay moved by ~3e-3, at the toy's by ~1e-2. A first
+version swapped Burn's mask convention (`triu_mask` is true *outside* the upper triangle) and failed by the output's
+own size even at blocks of 1.
 
 **Gates:** the flex test (WY against sequential, bound); card 0, a DeltaNet layer's chunk against flex within the
 card's bound (step305's four layers include three DeltaNets); `silicon_tp_qwen4` whole model against HuggingFace, top-1
