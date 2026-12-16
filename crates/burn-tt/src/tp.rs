@@ -4979,6 +4979,15 @@ where
             .map_err(TtError::from)?
             .to_vec())
     }
+    /// Card 0's: the trace's ops are card 0's too (`trace_ops`); card 1's records are its own
+    /// thread's in the startup report.
+    fn trace_record_id(&mut self, trace: u64) -> Result<u64, TtError> {
+        let t = self
+            .traces
+            .get(&trace)
+            .ok_or_else(|| TtError::Device(format!("no trace {trace}")))?;
+        Ok(t.traces()[0].raw())
+    }
 }
 
 /// The silicon tensor-parallel engine on `cards` (card 0 first): a session on every tile of each,

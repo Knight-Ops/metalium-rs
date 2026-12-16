@@ -14,6 +14,8 @@
 //!   (`park_quiesced`).
 //! - **Send.** `SEND_SEQ` written while E1 runs is sent and acknowledged: `SENT = ACKED = SEND_SEQ`,
 //!   `ERROR = 0` (`Mover::wait`).
+//! - **Queue.** `ISSUED` reads as far as the loaded list's doorbell reaches ([`derived`]): every
+//!   transfer rung is sent at once (`Mesh::settle`).
 
 use std::collections::HashMap;
 
@@ -107,6 +109,65 @@ pub(crate) fn on_write(m: &mut Sparse, before: u32, addr: u64, src: &[u8], _fx: 
         }
         _ => {}
     }
+}
+
+/// The raw coordinate of the enabled Ethernet tile translated to `tile` (`EthTile::translated`)
+/// on a chip whose `ENABLED_ETH` is `mask`; `None` for any other coordinate.
+pub(crate) fn raw_of(mask: u32, tile: (u8, u8)) -> Option<(u8, u8)> {
+    if tile.1 != grid::ETHERNET_TRANSLATED_ROW {
+        return None;
+    }
+    let e = tt_isa::eth::Ethernet::from_enabled_mask(mask)?;
+    let found = e
+        .tiles()
+        .filter_map(|x| e.tile(x))
+        .find(|t| t.translated() == Some(tile))
+        .map(|t| (t.x(), grid::ETHERNET_ROW));
+    found
+}
+
+/// A word E1 keeps that the host reads, worked out as the host reads it. `ISSUED`: the transfers
+/// its queue has sent, each sent once its doorbell reaches it -- the local `READY`, or the
+/// Tensix word `DOORBELL_X/Y/ADDR` names, which the lists' credits ring -- bounded by the list
+/// loaded (`BASE + LEN`) and a nonzero `LIMIT` (`Mover::load_queue`).
+pub(crate) fn derived(
+    tile: (u8, u8),
+    addr: u64,
+    tiles: &mut HashMap<(u8, u8), Sparse>,
+) -> Option<u32> {
+    if addr != mover::queue::ISSUED {
+        return None;
+    }
+    let m = tiles.get(&tile)?;
+    let (len, base, limit) = (
+        m.r32(mover::queue::LEN),
+        m.r32(mover::queue::BASE),
+        m.r32(mover::queue::LIMIT),
+    );
+    let x = m.r32(mover::queue::DOORBELL_X);
+    let bell = if x == mover::NO_TILE || len == 0 {
+        m.r32(mover::queue::READY)
+    } else {
+        let (y, at) = (
+            m.r32(mover::queue::DOORBELL_Y),
+            m.r32(mover::queue::DOORBELL_ADDR),
+        );
+        tiles
+            .get(&(x as u8, y as u8))
+            .map_or(0, |t| t.r32(u64::from(at)))
+    };
+    let ahead = |a: u32, b: u32| (a.wrapping_sub(b) as i32) > 0;
+    let mut issued = m.r32(mover::queue::ISSUED);
+    let mut top = base.wrapping_add(len);
+    if limit != 0 && ahead(top, limit) {
+        top = limit;
+    }
+    let reach = if ahead(bell, top) { top } else { bell };
+    if ahead(reach, issued) {
+        issued = reach;
+    }
+    tiles.get_mut(&tile)?.w32(mover::queue::ISSUED, issued);
+    Some(issued)
 }
 
 pub(crate) fn describe(addr: u64) -> String {

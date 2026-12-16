@@ -317,8 +317,35 @@ pub fn write_plan(
             .enumerate()
             .map(|(i, op)| OpRow::of(i, op, cost))
             .collect();
-        // The stored record of the trace: its last one (a plan pass is recorded unstored first).
-        let record = report.traces.iter().rfind(|r| Some(r.trace) == t.id);
+        // The stored records of the trace, a card's each (a plan pass is recorded unstored
+        // first): card 0's first, whose thread is the device's (`burn-tt tt:N`); a second card's
+        // is `mesh card 1`'s, under the same number.
+        let stored: Vec<&burn_tt::startup::TraceRecord> = report
+            .traces
+            .iter()
+            .filter(|r| Some(r.trace) == t.id && !r.pass.contains("unstored"))
+            .collect();
+        let record = stored
+            .iter()
+            .find(|r| !r.thread.starts_with("mesh card"))
+            .or(stored.first())
+            .copied();
+        let cards: Vec<serde_json::Value> = stored
+            .iter()
+            .map(|r| {
+                json!({
+                    "thread": r.thread,
+                    "pass": r.pass,
+                    "digest": r.digest.map(|d| format!("{d:016x}")),
+                    "units": r.units,
+                    "entries": r.entries,
+                    "entries_max": r.entries_max,
+                    "top_level": r.top_level,
+                    "gddr_bytes": r.gddr_bytes,
+                    "programs_max": r.programs_max,
+                })
+            })
+            .collect();
         let units: Vec<serde_json::Value> = t
             .footprint
             .iter()
@@ -378,6 +405,7 @@ pub fn write_plan(
             "notes": my_notes,
         });
         let mut doc = summary.clone();
+        doc["cards"] = json!(cards);
         doc["cost_model"] = json!(format!("{cost:?}"));
         doc["footprint"] = json!(units);
         doc["op_rows"] = json!(rows.iter().map(OpRow::json).collect::<Vec<_>>());

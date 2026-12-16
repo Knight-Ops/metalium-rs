@@ -19,7 +19,9 @@
 //!   `DONE = SEQ`, `ERROR = NONE` (`DataMover::wait`).
 //! - **Queue.** A mover's `QUEUE_HEAD` written while it runs finishes every list up to it:
 //!   `QUEUE_DONE = QUEUE_HEAD`, `QUEUE_ERROR = NONE`; `TRACE_PROGRESS` counts the lists
-//!   (`DataMover::refresh`, `wait_for`).
+//!   (`DataMover::refresh`, `wait_for`). The lists it finished have run: each `CREDIT` entry in
+//!   them adds its value to its word, on this tile, another, or an Ethernet tile's ring
+//!   (`tt_kernels::channel`, the mesh's doorbells).
 //!
 //! The ARC's ([`arc`]) and the Ethernet tiles' ([`eth`]) are in their modules.
 
@@ -41,6 +43,7 @@ pub(crate) struct Effects {
     pub descriptors: u64,
     pub arc_messages: u64,
     pub generations: u64,
+    pub credits: u64,
     /// The write asks for something the dummy will not pretend to do.
     pub refused: Option<String>,
 }
@@ -75,6 +78,7 @@ pub(crate) fn on_write(
     before: &[u8],
     src: &[u8],
     tiles: &mut HashMap<(u8, u8), Sparse>,
+    eth_mask: u32,
     fx: &mut Effects,
 ) -> Result<(), tt_device::TransportError> {
     if (tile.0, tile.1) == (tt_isa::arc::ARC_X, tt_isa::arc::ARC_Y) {
@@ -94,6 +98,7 @@ pub(crate) fn on_write(
     // Each aligned dword the write covers, old and new.
     let first = addr & !3;
     let mut at = first;
+    let mut credits = Vec::new();
     while at < addr + src.len() as u64 {
         let word = |bytes: &[u8]| -> Option<u32> {
             let lo = at.checked_sub(addr)? as usize;
@@ -103,10 +108,46 @@ pub(crate) fn on_write(
         };
         if let (Some(old), Some(new)) = (word(before), word(src)) {
             on_tensix_write(m, at, old, new, fx);
+            for mover in [Mover::B, Mover::NC] {
+                if at == mover.at(dm::QUEUE_HEAD) && running(m, mover.core) {
+                    credits.extend(queued_credits(m, mover, old, new));
+                }
+            }
         }
         at += 4;
     }
+    // A finished list's credits have landed: each adds its value to its word.
+    for (x, y, addr, value) in credits {
+        let target = eth::raw_of(eth_mask, (x, y)).unwrap_or((x, y));
+        let t = tiles.entry(target).or_default();
+        t.w32(addr, t.r32(addr).wrapping_add(value));
+        fx.credits += 1;
+    }
     Ok(())
+}
+
+/// The `CREDIT` entries of the lists a mover's queue head moved over, `old` to `new`: each
+/// `(x, y, address, value)`. Records are stepped over whole; a packet's sections are inline, so
+/// their credits are seen too (`dm::op::PAIR`).
+fn queued_credits(m: &Sparse, mover: Mover, old: u32, new: u32) -> Vec<(u8, u8, u64, u32)> {
+    let mut out = Vec::new();
+    let mut h = old;
+    while h != new {
+        let slot = m.r32(mover.at(dm::QUEUE_SLOTS) + u64::from(h % dm::QUEUE_LEN) * 4);
+        let (first, n) = (slot & 0xFFFF, slot >> 16);
+        let mut i = 0;
+        while i < n {
+            let at = mover.list + u64::from((first + i) % dm::LIST_MAX) * dm::ENTRY_BYTES;
+            let op = m.r32(at);
+            if op == dm::op::CREDIT {
+                let w = |k: u64| m.r32(at + 4 * k);
+                out.push((w(1) as u8, w(2) as u8, u64::from(w(3)), w(4)));
+            }
+            i += dm::record::len(op).max(1) as u32;
+        }
+        h = h.wrapping_add(1);
+    }
+    out
 }
 
 fn running(m: &Sparse, core: Core) -> bool {

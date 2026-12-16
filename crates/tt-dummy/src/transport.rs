@@ -100,6 +100,8 @@ pub struct Counters {
     pub arc_messages: u64,
     /// Role generations acknowledged.
     pub generations: u64,
+    /// `CREDIT` entries of finished lists applied.
+    pub credits: u64,
 }
 
 /// One dummy card.
@@ -175,6 +177,13 @@ impl DummyTransport {
             dst.fill(0);
             return Ok(());
         }
+        if dst.len() == 4 && rules::eth::is_eth_tile(tile) {
+            if let Some(v) = rules::eth::derived(tile, addr, &mut self.tiles) {
+                self.polls.clear();
+                dst.copy_from_slice(&v.to_le_bytes());
+                return Ok(());
+            }
+        }
         if dst.len() == 4 {
             let n = self.polls.entry((tile, addr)).or_insert(0);
             *n += 1;
@@ -215,11 +224,18 @@ impl DummyTransport {
         m.write(addr, src);
         if let Some(before) = before {
             let mut fx = Effects::default();
-            rules::on_write(tile, addr, &before, src, &mut self.tiles, &mut fx)?;
+            let eth_mask = self
+                .card
+                .tags
+                .get(&tt_isa::arc::tag::ENABLED_ETH)
+                .copied()
+                .unwrap_or(0);
+            rules::on_write(tile, addr, &before, src, &mut self.tiles, eth_mask, &mut fx)?;
             self.counters.lists += fx.lists;
             self.counters.descriptors += fx.descriptors;
             self.counters.arc_messages += fx.arc_messages;
             self.counters.generations += fx.generations;
+            self.counters.credits += fx.credits;
             if let Some(e) = fx.refused {
                 return Err(TransportError::Io(std::io::Error::other(format!(
                     "dummy card {}: {e}",
