@@ -1081,6 +1081,11 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
         Ok(first)
     }
 
+    /// Take the trace keyed `key` out of the set (dropped, it is released).
+    pub fn remove(&mut self, key: K) -> Option<TracedInference> {
+        self.traces.remove(&key)
+    }
+
     /// The trace keyed `key`.
     pub fn get(&self, key: K) -> Option<&TracedInference> {
         self.traces.get(&key)
