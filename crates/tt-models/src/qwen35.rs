@@ -726,6 +726,9 @@ impl<B: Backend> GatedDeltaNet<B> {
     /// A chunk's padding rows (`padding`) leave `conv` and `s` as the prompt's last row left them:
     /// their decay is 1 and their write strength 0, so the recurrence carries the state through
     /// them unchanged, and the convolution keeps the inputs that end at the prompt's last token.
+    /// `block`: several tokens' rule computed chunkwise in blocks of that many
+    /// ([`delta_rule_chunkwise`], the performance contract's prefill, qwen4-loop 6.13a), else a
+    /// token at a time.
     pub(crate) fn forward(
         &self,
         cfg: &Qwen35Config,
@@ -733,6 +736,7 @@ impl<B: Backend> GatedDeltaNet<B> {
         conv: &mut Tensor<B, 3>,
         s: &mut Tensor<B, 4>,
         padding: Option<&Padding<B>>,
+        block: Option<usize>,
     ) -> Tensor<B, 3> {
         let [n, t, _] = x.dims();
         let stream = x.dtype();
@@ -759,12 +763,12 @@ impl<B: Backend> GatedDeltaNet<B> {
         let g = neg_rate * softplus(a + bias);
         // Per token and head, `[1, t, v_heads]`: the decay factor and the write strength, a
         // padding row's 1 and 0 (exact: `s 1 = s`, and the update it adds is zeros).
-        let (decay, beta) = match padding {
-            None => (g.exp(), beta),
-            Some(p) => (
-                g.exp().mask_fill(p.rows.clone(), 1.0),
-                beta.mask_fill(p.rows.clone(), 0.0),
-            ),
+        // A padding row's log decay 0 for the chunkwise rule, its decay 1 for the token-at-a-time
+        // rule (set after the `exp`, exact whatever `exp(0)` gives).
+        let pad = padding.map(|p| p.rows.clone());
+        let beta = match &pad {
+            None => beta,
+            Some(rows) => beta.mask_fill(rows.clone(), 0.0),
         };
 
         let split = |from: usize, to: usize, heads: usize, width: usize| {
@@ -785,12 +789,27 @@ impl<B: Backend> GatedDeltaNet<B> {
         // chunk's padding rows decay 1 and write 0, as here) and the key heads read for their
         // value heads, not widened (`burn_tt::delta_rule`); bit for bit the composition, which
         // runs wherever it does not apply.
-        let out = match burn_tt::delta_rule(s, &q, &k, &v, &decay, &beta) {
-            Some((out, next)) => {
-                *s = next;
-                out
+        let out = match block {
+            Some(block) if t > 1 => {
+                let g = match &pad {
+                    None => g,
+                    Some(rows) => g.mask_fill(rows.clone(), 0.0),
+                };
+                delta_rule_chunkwise(s, q, k, v, g, beta, block)
             }
-            None => delta_rule_composed(s, q, k, v, decay, beta),
+            _ => {
+                let decay = match &pad {
+                    None => g.exp(),
+                    Some(rows) => g.exp().mask_fill(rows.clone(), 1.0),
+                };
+                match burn_tt::delta_rule(s, &q, &k, &v, &decay, &beta) {
+                    Some((out, next)) => {
+                        *s = next;
+                        out
+                    }
+                    None => delta_rule_composed(s, q, k, v, decay, beta),
+                }
+            }
         };
         let out = self
             .norm
@@ -917,11 +936,16 @@ pub fn delta_rule_chunkwise<B: Backend>(
         // The running log decay `[n, vh, c]`, and `G_i - G_j` `[n, vh, c, c]`.
         let big_g = gb.cumsum(2);
         let diff = big_g.clone().unsqueeze_dim::<4>(3) - big_g.clone().unsqueeze_dim::<4>(2);
+        // Row and column indices `[c, c]`, made on the device (no upload inside a capture).
+        let index = Tensor::<B, 1, Int>::arange(0..c as i64, &device);
+        let row = index.clone().reshape([c, 1]).expand([c, c]);
+        let col = index.reshape([1, c]).expand([c, c]);
         let decays = |offset: i64| {
             // Zero where `j > i - offset` (above the triangle), `exp(G_i - G_j)` on and below it,
-            // the exponent masked first so that every `exp` argument is at most 0 (`tril_mask` is
-            // true outside the lower triangle `j <= i - offset`).
-            let above = Tensor::<B, 2, Bool>::tril_mask([c, c], -offset, &device)
+            // the exponent masked first so that every `exp` argument is at most 0.
+            let above = col
+                .clone()
+                .greater(row.clone().sub_scalar(offset))
                 .unsqueeze::<4>()
                 .expand([n, vh, c, c]);
             diff.clone()
@@ -935,7 +959,8 @@ pub fn delta_rule_chunkwise<B: Backend>(
         let kbeta = kb.clone() * bb.clone();
         // `N = -A`, and `T = (I + N)(I + N^2)...` until the power is past the block (`N^c = 0`).
         let neg = (kbeta.clone().matmul(k_t.clone()) * strict).neg();
-        let eye = Tensor::<B, 2>::eye(c, &device)
+        let eye = Tensor::<B, 2>::zeros([c, c], (&device, DType::F32))
+            .mask_fill(row.clone().equal(col.clone()), 1.0)
             .unsqueeze::<4>()
             .expand([n, vh, c, c]);
         let mut inverse = eye + neg.clone();
@@ -1066,7 +1091,7 @@ impl<B: Backend> Layer<B> {
         let h = self.input_layernorm.forward(x.clone());
         let mixed = match (state, &self.linear_attn, &self.self_attn) {
             (LayerState::Recurrent { conv, s }, Some(net), None) => {
-                net.forward(cfg, h, conv, s, None)
+                net.forward(cfg, h, conv, s, None, None)
             }
             (LayerState::Attention { k, v }, None, Some(attn)) => {
                 attn.forward(cfg, h, rope, start, k, v, None)
@@ -1095,7 +1120,7 @@ impl<B: Backend> Layer<B> {
                 let [_, _, past, c] = a.dims();
                 let mut conv = a.reshape([1, past, c]);
                 let mut s = b;
-                let y = net.forward(cfg, h, &mut conv, &mut s, at.padding.as_ref());
+                let y = net.forward(cfg, h, &mut conv, &mut s, at.padding.as_ref(), None);
                 (y, [conv.reshape([1, 1, past, c]), s])
             }
             (None, Some(attn)) => {
