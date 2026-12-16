@@ -177,6 +177,11 @@ fn build(root: &Path, set: &str, features: &str) -> Result<PathBuf, String> {
             cmd.env_remove(key);
         }
     }
+    // The profiling set is optimized for size, as `tt-firmware-images/build.rs` builds it
+    // (`PROFILE_OPT_LEVEL` there).
+    if features.split(',').any(|f| f == "profile") {
+        cmd.env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "s");
+    }
     let status = cmd
         .status()
         .map_err(|e| format!("could not run cargo for the firmware ({set}): {e}"))?;
