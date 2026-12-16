@@ -74,7 +74,7 @@ pub use ops::{
     fold_row, matmul_grouped, matmul_routed, matmul_routed_pair, routed_rows_max,
     set_accurate_matmul_slicing, set_argmax_row, set_attention_rows,
     set_exact_matmul_chunk_products, set_softmax_rows, set_softmax_rows_auto, set_softmax_short,
-    top_k_ids, top_k_pick_normalize,
+    sum_cards, top_k_ids, top_k_pick_normalize,
 };
 #[doc(hidden)]
 pub use ops::{

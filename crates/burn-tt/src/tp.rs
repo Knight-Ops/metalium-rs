@@ -3880,6 +3880,58 @@ where
         }
         Ok(out)
     }
+    fn sum_cards(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+        let Some(Placed::Local(l)) = self.placed.get(&a).cloned() else {
+            return Err(TtError::unsupported(
+                "tensor parallelism: the cards' sum of a tensor that is not each card's own",
+            ));
+        };
+        let t0 = self.bufs[0].operand(l.ids[0])?;
+        let (m, n) = (t0.rows, t0.cols);
+        if t0.elem != Elem::F32 {
+            return Err(TtError::unsupported(format!(
+                "tensor parallelism: the cards' sum of {:?} partials (F32 only)",
+                t0.elem
+            )));
+        }
+        let np = n.div_ceil(32) * 32;
+        let at = [0, np];
+        // Each card's partial into its column block of a destination the exchange completes,
+        // then each card adds the two blocks, card 0's first (`Session::halves_sum_as`), as a
+        // row-parallel product's partials of more than 16 rows are summed.
+        let made = intern(format!("the cards' {m}x{n} partials"));
+        let (id, whole) = self.destination(m, 2 * np, Elem::F32)?;
+        let result = (|| -> Result<(BufferId, [usize; 2]), TtError> {
+            for c in 0..2 {
+                let src = self.bufs[c].operand(l.ids[c])?;
+                let into = whole[c].run_view(c * np, m, n).map_err(TtError::from)?;
+                self.mesh
+                    .card(c)
+                    .copy_into(&src, &into)
+                    .map_err(TtError::from)?;
+            }
+            let ids = self.rep_ids(id)?;
+            self.placed.insert(
+                id,
+                Placed::Pending(Pending {
+                    ids,
+                    cols: [vec![(0, np)], vec![(np, np)]],
+                    made,
+                }),
+            );
+            self.gather_for(id, "the cards' sum")?;
+            let sums = self.each("the cards' sum", |bf, s, mp| {
+                let t = bf.operand(mp.id(id)?)?;
+                let sum = s
+                    .halves_sum_as(&t, at, n, Elem::F32)
+                    .map_err(TtError::from)?;
+                Ok(bf.insert_any(sum))
+            })?;
+            self.rep(sums)
+        })();
+        self.free(id);
+        result
+    }
     fn matmul_grouped(
         &mut self,
         a: BufferId,
@@ -4348,6 +4400,13 @@ where
         table: BufferId,
         indices: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        // Indices local to each card (slice 9's pages, each card's own experts' tokens): each
+        // card's rows of the table, a result local to each card.
+        if self.any_local(&[Some(table), Some(indices)]) {
+            return self.local_op("select", |bf, s, m| {
+                bf.select_rows(s, m.id(table)?, m.id(indices)?)
+            });
+        }
         self.rep_op("select", |bf, s, m| {
             bf.select_rows(s, m.id(table)?, m.id(indices)?)
         })

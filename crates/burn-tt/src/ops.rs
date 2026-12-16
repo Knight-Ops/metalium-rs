@@ -5069,6 +5069,68 @@ pub fn matmul_routed<B: burn_backend::Backend>(
     ))
 }
 
+/// Each card's own partial `t` (a tensor local to each card: slice 9's experts' combine on
+/// experts dealt by expert) summed over the cards, card 0's first, replicated after. On one card,
+/// `t` itself. `None` where the backend is not the card's.
+pub fn sum_cards<B: burn_backend::Backend>(
+    t: &burn_tensor::Tensor<B, 2>,
+) -> Option<burn_tensor::Tensor<B, 2>> {
+    use burn_tensor::{Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    if crate::tp::cards_of(t) < 2 {
+        return Some(t.clone());
+    }
+    let dims = t.dims();
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() && t.dtype() == DType::F32 {
+        let a: Tensor<crate::Tt, 2> = cast(t.clone())?;
+        let TensorPrimitive::Float(fa) = a.into_primitive() else {
+            return None;
+        };
+        let out = crate::fusion::custom::register(
+            "burn-tt:sum_cards",
+            vec![fa],
+            &[(burn_backend::Shape::new(dims), DType::F32)],
+            std::sync::Arc::new(move |desc, h| {
+                let ([a], [out]) = desc.as_fixed::<1, 1>();
+                let a = Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(
+                    h.get_float_tensor::<crate::TtBackend>(a),
+                ));
+                let y = sum_cards(&a).expect("the cards' sum the stream took");
+                let TensorPrimitive::Float(y) = y.into_primitive() else {
+                    unreachable!("a float sum")
+                };
+                h.register_float_tensor::<crate::TtBackend>(&out.id, y);
+            }),
+        );
+        return cast(Tensor::<crate::Tt, 2>::from_primitive(
+            TensorPrimitive::Float(out.into_iter().next()?),
+        ));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() || t.dtype() != DType::F32 {
+        return None;
+    }
+    let a: Tensor<crate::TtBackend, 2> = cast(t.clone())?;
+    let TensorPrimitive::Float(ta) = a.into_primitive() else {
+        return None;
+    };
+    let device = ta.device;
+    let _op = crate::report::enter("sum_cards", true);
+    let da = plain_dram(&ta);
+    let (id, dims) = crate::server::sum_cards(device, da.buffer.id);
+    crate::report::made(true);
+    let out = device_result(device, id, dims);
+    cast(Tensor::<crate::TtBackend, 2>::from_primitive(
+        TensorPrimitive::Float(out),
+    ))
+}
+
 /// A grouped product on the card as one op (`Session::matmul_grouped`; slice 9,
 /// `docs/plans/inkling-codesign-loop/slice-9-grouped-experts.md`): `a`'s tile rows are pages of up
 /// to 32 tokens routed to one expert, and page `p` is multiplied by the block of `b` that row `p` of

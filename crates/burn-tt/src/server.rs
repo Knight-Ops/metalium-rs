@@ -748,6 +748,12 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// Each card's own partial result (a tensor local to each card, slice 9's experts' combine)
+    /// summed over the cards, card 0's first: a tensor-parallel engine's. Other engines hold no
+    /// card-local tensors.
+    fn sum_cards(&mut self, _a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// Rows `[first, first + rows)` of `a` as a view: no copy. The caller
     /// keeps `a` alive while the view is.
     fn slice_rows(
@@ -4736,6 +4742,18 @@ pub(crate) fn matmul_routed(
                 )
             }
         },
+    )
+}
+
+/// Each card's partial `a` summed over the cards on the device, without waiting
+/// (`Engine::sum_cards`).
+pub(crate) fn sum_cards(device: TtDevice, a: BufferId) -> (BufferId, [usize; 2]) {
+    submit(
+        "sum_cards",
+        device,
+        dims_of(a),
+        move || "the cards' partials summed".to_string(),
+        move |engine, i| engine.sum_cards(i.get(a)?),
     )
 }
 
