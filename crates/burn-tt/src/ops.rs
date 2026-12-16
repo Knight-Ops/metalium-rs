@@ -5069,6 +5069,115 @@ pub fn matmul_routed<B: burn_backend::Backend>(
     ))
 }
 
+/// A grouped product on the card as one op (`Session::matmul_grouped`; slice 9,
+/// `docs/plans/inkling-codesign-loop/slice-9-grouped-experts.md`): `a`'s tile rows are pages of up
+/// to 32 tokens routed to one expert, and page `p` is multiplied by the block of `b` that row `p` of
+/// `pid` (I32 `[pages, 1]`) names on the card: `Columns`, `[pages 32, K] @ [K, block 32]` (a
+/// mixture-of-experts layer's `gate`/`up`); `Rows`, `[pages 32, block 32] @ [block 32, N]` (its
+/// `down`). Each page streams its expert's block once. Under the performance contract (ADR 0008).
+/// `None` where the card does not take it (another backend, `a` not F32, shapes not whole pages
+/// and blocks).
+pub fn matmul_grouped<B: burn_backend::Backend>(
+    a: &burn_tensor::Tensor<B, 2>,
+    b: &burn_tensor::Tensor<B, 2>,
+    pid: &burn_tensor::Tensor<B, 2, burn_tensor::Int>,
+    block: usize,
+    mode: tt_kernels::tensor::Routed,
+) -> Option<burn_tensor::Tensor<B, 2>> {
+    use burn_tensor::{Int, Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    let ([ar, ac], [br, bc], [pr, _]) = (a.dims(), b.dims(), pid.dims());
+    let fits = ar % 32 == 0
+        && ar > 0
+        && pr * 32 >= ar
+        && block > 0
+        && match mode {
+            tt_kernels::tensor::Routed::Columns => br == ac && bc % (32 * block) == 0,
+            tt_kernels::tensor::Routed::Rows => ac == block * 32 && br % (32 * block) == 0,
+        };
+    let n = match mode {
+        tt_kernels::tensor::Routed::Columns => block * 32,
+        tt_kernels::tensor::Routed::Rows => bc,
+    };
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() && a.dtype() == DType::F32 && fits {
+        let a: Tensor<crate::Tt, 2> = cast(a.clone())?;
+        let b: Tensor<crate::Tt, 2> = cast(b.clone())?;
+        let pid: Tensor<crate::Tt, 2, Int> = cast(pid.clone())?;
+        let (TensorPrimitive::Float(fa), TensorPrimitive::Float(fb)) =
+            (a.into_primitive(), b.into_primitive())
+        else {
+            return None;
+        };
+        let out = crate::fusion::custom::register(
+            "burn-tt:matmul_grouped",
+            vec![fa, fb, pid.into_primitive()],
+            &[(burn_backend::Shape::new([ar, n]), DType::F32)],
+            std::sync::Arc::new(move |desc, h| {
+                let ([a, b, pid], [out]) = desc.as_fixed::<3, 1>();
+                let f =
+                    |t| Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(t));
+                let (a, b) = (
+                    f(h.get_float_tensor::<crate::TtBackend>(a)),
+                    f(h.get_float_tensor::<crate::TtBackend>(b)),
+                );
+                let pid = Tensor::<crate::TtBackend, 2, Int>::from_primitive(
+                    h.get_int_tensor::<crate::TtBackend>(pid),
+                );
+                let y = matmul_grouped(&a, &b, &pid, block, mode)
+                    .expect("a grouped product the stream took");
+                let TensorPrimitive::Float(y) = y.into_primitive() else {
+                    unreachable!("a float product")
+                };
+                h.register_float_tensor::<crate::TtBackend>(&out.id, y);
+            }),
+        );
+        return cast(Tensor::<crate::Tt, 2>::from_primitive(
+            TensorPrimitive::Float(out.into_iter().next()?),
+        ));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() || a.dtype() != DType::F32 || !fits {
+        return None;
+    }
+    let a: Tensor<crate::TtBackend, 2> = cast(a.clone())?;
+    let b: Tensor<crate::TtBackend, 2> = cast(b.clone())?;
+    let pid: Tensor<crate::TtBackend, 2, Int> = cast(pid.clone())?;
+    let (TensorPrimitive::Float(ta), TensorPrimitive::Float(tb)) =
+        (a.into_primitive(), b.into_primitive())
+    else {
+        return None;
+    };
+    let tp = pid.into_primitive();
+    if !crate::server::supports_dram(ta.device) {
+        return None;
+    }
+    let device = ta.device;
+    let _op = crate::report::enter("matmul_grouped", true);
+    let (da, db, dp) = (plain_dram(&ta), tb.to_dram(), plain_dram(&tp));
+    if db.transposed {
+        return None;
+    }
+    let (id, dims) = crate::server::matmul_grouped(
+        device,
+        da.buffer.id,
+        db.buffer.id,
+        dp.buffer.id,
+        block,
+        mode,
+    );
+    crate::report::made(true);
+    let out = device_result(device, id, dims);
+    cast(Tensor::<crate::TtBackend, 2>::from_primitive(
+        TensorPrimitive::Float(out),
+    ))
+}
+
 /// [`matmul_routed`] of one `a` against two matrices of one shape (a mixture-of-experts layer's
 /// `gate` and `up`) as **one joined op** (`Session::matmul_routed_many`;
 /// `docs/plans/inkling-vertical-slice.md`): `a` packed once, each product's jobs its own, so each

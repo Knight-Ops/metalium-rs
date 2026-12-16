@@ -733,6 +733,21 @@ pub trait Engine {
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         Err(unsupported())
     }
+    /// A grouped product: `a`'s tile rows are pages, page `p` against the block of `b` that row
+    /// `p` of `pid` names (`tt_kernels::session::Session::matmul_grouped`; slice 9), at
+    /// `fidelity` or the engine's own.
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_grouped(
+        &mut self,
+        _a: BufferId,
+        _b: BufferId,
+        _pid: BufferId,
+        _block: usize,
+        _mode: tt_kernels::tensor::Routed,
+        _fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// Rows `[first, first + rows)` of `a` as a view: no copy. The caller
     /// keeps `a` alive while the view is.
     fn slice_rows(
@@ -2874,6 +2889,28 @@ impl DramBuffers {
         Ok(cs.into_iter().map(|c| self.insert(c)).collect())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_grouped<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        b: BufferId,
+        pid: BufferId,
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Fidelity,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (ta, tb, tp) = (
+            self.get(a)?.clone(),
+            self.get(b)?.clone(),
+            self.get(pid)?.clone(),
+        );
+        let c = s
+            .matmul_grouped(&ta, &tb, &tp, block, mode, fidelity, Elem::F32)
+            .map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
     pub fn scan<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -4702,6 +4739,34 @@ pub(crate) fn matmul_routed(
     )
 }
 
+/// A grouped product on the device, without waiting (`Engine::matmul_grouped`): `a`
+/// (`[pages 32, K]`) page by page against the blocks of `b` that `pid` (`[pages, 1]`) names.
+pub(crate) fn matmul_grouped(
+    device: TtDevice,
+    a: BufferId,
+    b: BufferId,
+    pid: BufferId,
+    block: usize,
+    mode: tt_kernels::tensor::Routed,
+) -> (BufferId, [usize; 2]) {
+    let n = match mode {
+        tt_kernels::tensor::Routed::Columns => block * 32,
+        tt_kernels::tensor::Routed::Rows => dims_of(b)[1],
+    };
+    submit(
+        "matmul_grouped",
+        device,
+        [dims_of(a)[0], n],
+        move || format!("grouped matmul ({mode:?})"),
+        {
+            let fidelity = crate::matmul_mode::fidelity_override();
+            move |engine, i| {
+                engine.matmul_grouped(i.get(a)?, i.get(b)?, i.get(pid)?, block, mode, fidelity)
+            }
+        },
+    )
+}
+
 /// Routed products of `a` against `bs` as one joined op on the device, without waiting
 /// (`Engine::matmul_routed_many`): a result each, as [`matmul_routed`]'s.
 pub(crate) fn matmul_routed_many(
@@ -5917,6 +5982,19 @@ where
         let f = fidelity.unwrap_or(self.fidelity);
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.matmul_routed_many(&mut *self.session, a, bs, ids, row_k, block, mode, f)
+    }
+    fn matmul_grouped(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        pid: BufferId,
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.matmul_grouped(&mut *self.session, a, b, pid, block, mode, f)
     }
     fn scan(
         &mut self,
@@ -7345,6 +7423,19 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
             mode,
             f,
         )
+    }
+    fn matmul_grouped(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        pid: BufferId,
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = &mut self.buffers;
+        bufs.matmul_grouped(self.fabric.chips[0].session(), a, b, pid, block, mode, f)
     }
     fn scan(
         &mut self,

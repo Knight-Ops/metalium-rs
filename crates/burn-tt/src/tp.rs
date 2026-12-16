@@ -3880,6 +3880,46 @@ where
         }
         Ok(out)
     }
+    fn matmul_grouped(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        pid: BufferId,
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        // Experts dealt by expert (slice 9): each card's pages (and their ids, local to its
+        // experts and its zero block) against its own half, a result local to each card; the
+        // combine after the products sums the cards' halves.
+        if let Some(Placed::Experts(x)) = self.placed.get(&b).cloned() {
+            let dim = match mode {
+                tt_kernels::tensor::Routed::Columns => 1,
+                tt_kernels::tensor::Routed::Rows => 0,
+            };
+            let extent = if x.dim == 1 { x.cols } else { x.rows };
+            if x.dim != dim || extent != 2 * (x.held + 1) * block * 32 {
+                return Err(TtError::unsupported(format!(
+                    "tensor parallelism: a grouped product ({mode:?}, blocks of {block} tiles) \
+                     over experts dealt by expert along dimension {} ({} a card and a zero \
+                     block, {extent} in all)",
+                    x.dim, x.held
+                )));
+            }
+            return self.local_op("matmul_grouped", |bf, s, m| {
+                bf.matmul_grouped(s, m.id(a)?, x.ids[m.card], m.id(pid)?, block, mode, f)
+            });
+        }
+        if self.any_local(&[Some(a), Some(pid)]) {
+            return self.local_op("matmul_grouped", |bf, s, m| {
+                bf.matmul_grouped(s, m.id(a)?, m.id(b)?, m.id(pid)?, block, mode, f)
+            });
+        }
+        self.rep_op("matmul_grouped", |bf, s, m| {
+            bf.matmul_grouped(s, m.id(a)?, m.id(b)?, m.id(pid)?, block, mode, f)
+        })
+    }
 
     fn eltwise(
         &mut self,
