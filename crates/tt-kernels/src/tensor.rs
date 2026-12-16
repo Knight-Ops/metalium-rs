@@ -1175,6 +1175,35 @@ impl DramTensor {
         Ok(())
     }
 
+    /// This tensor's slots read as `elem`, a view (nothing copied, nothing freed with it), between
+    /// the 32-bit integer types whose words are the same integers: a `Bool`'s canonical `0`/`1`
+    /// words are the `I32` `0` and `1`, so a comparison's result is counted by the integer ops
+    /// (`Session::route_pages`). Any other pair is refused.
+    pub(crate) fn retyped(&self, elem: Elem) -> Result<Self> {
+        if !matches!(
+            (self.elem, elem),
+            (Elem::Bool, Elem::I32) | (Elem::I32, Elem::I32) | (Elem::Bool, Elem::Bool)
+        ) {
+            return Err(TensorError::Elem {
+                op: format!("a {:?} tensor read as {elem:?}", self.elem),
+                got: self.elem,
+                wants: Elem::Bool,
+            });
+        }
+        let v = DramTensor {
+            rows: self.rows,
+            cols: self.cols,
+            elem,
+            placement: Placement {
+                owned: false,
+                ..self.placement.clone()
+            },
+            pad: self.pad.clone(),
+        };
+        v.set_pad(self.pad());
+        Ok(v)
+    }
+
     /// Rows `[first_row, first_row + rows)` of this tensor, all columns, as a
     /// view of the same slots: nothing is copied. `first_row` must start a tile
     /// row, and the view must end at one or at this tensor's last row. Freeing
