@@ -10,6 +10,7 @@ Which harness a gate runs on, and why. This was audited on 2026-10-29: every fil
 | Validation | ttsim, plain `cargo test -p tt-tests` | Instruction encodings, single kernels and ops, mover and firmware records, residency, and simulator refusals. Also any risky instruction, which runs here before it runs on silicon (a hang on silicon reboots the host). | **Model workloads:** MNIST (training or inference), `tt_mnist` / `tt_models` models, synthetic or pretrained decoders, training loops, multi-step generation, multi-layer stacks. A single layer only when a mechanism needs it. |
 | Oracle | burn-flex (CPU), inside the gates | The reference that model-scale gates compare burn-tt against: forward passes, training curves, top-1. Runs on every core. | Being the thing under test. |
 | Silicon | `cargo xtask silicon --release --device 0` | Everything else: every validation gate again, every model workload, all Burn ops through `--smoke`. | Running the same single-card gate on card 1 as well (it adds nothing). |
+| Plan | dummy cards (`tt-dummy`), `cargo xtask plan` | A model's trace *structure* without a card: op count, entries, programs, program-cache refusals, digests (`crates/tt-dummy/README.md`). Model builds are allowed here: nothing is simulated, a four-layer Qwen4 build takes ~40 s. | Any value: nothing computes, so no correctness, no timing (`est_us` is a model). |
 
 **The mechanism** (`crates/tt-tests/Cargo.toml`):
 - A model-scale test is
