@@ -37,7 +37,7 @@ fn op(kind: u32, scalar: f32) -> Eltwise {
 }
 
 /// What an unused page names.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Unused {
     /// `E`: the card's zero block, which a halves layout keeps past its experts (two cards; a
     /// grouped product's weight then has `E + 1` blocks).
@@ -48,7 +48,7 @@ pub enum Unused {
 }
 
 /// The shapes of a route table, `P` its pages.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RouteShape {
     /// Tokens of the chunk.
     pub tokens: usize,

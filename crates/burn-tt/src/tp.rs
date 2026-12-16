@@ -3880,6 +3880,54 @@ where
         }
         Ok(out)
     }
+    fn route_pages(
+        &mut self,
+        ids: BufferId,
+        experts: usize,
+        halves: bool,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        if !halves || experts % 2 != 0 {
+            return Err(TtError::unsupported(format!(
+                "tensor parallelism: a route table over {experts} experts not dealt by expert \
+                 (their halves layout)"
+            )));
+        }
+        // Each card's table of its own experts: ids local to its half (`E` = `held` a pick on
+        // the other card), unused pages naming its zero block.
+        let held = experts / 2;
+        let local = self.local_ids(ids, held)?;
+        let mut r: [Vec<(BufferId, [usize; 2])>; 2] = [Vec::new(), Vec::new()];
+        for c in 0..2 {
+            let s = self.mesh.card(c);
+            match self.bufs[c].route_pages(
+                s,
+                local[c],
+                held,
+                tt_kernels::route::Unused::ZeroBlock,
+                None,
+            ) {
+                Ok(p) => r[c] = p,
+                Err(e) => {
+                    if c == 1 {
+                        for &(i, _) in &r[0] {
+                            self.bufs[0].free(self.mesh.card(0), i);
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let made = intern(format!("the route table of each card's {held} experts"));
+        let mut out = Vec::with_capacity(4);
+        for (a, b) in r[0].iter().zip(&r[1]) {
+            let id = self.name(Placed::Local(Local {
+                ids: [a.0, b.0],
+                made,
+            }));
+            out.push((id, a.1));
+        }
+        Ok(out)
+    }
     fn sum_cards(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let Some(Placed::Local(l)) = self.placed.get(&a).cloned() else {
             return Err(TtError::unsupported(

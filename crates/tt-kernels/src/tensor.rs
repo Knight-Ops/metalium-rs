@@ -1179,7 +1179,7 @@ impl DramTensor {
     /// the 32-bit integer types whose words are the same integers: a `Bool`'s canonical `0`/`1`
     /// words are the `I32` `0` and `1`, so a comparison's result is counted by the integer ops
     /// (`Session::route_pages`). Any other pair is refused.
-    pub(crate) fn retyped(&self, elem: Elem) -> Result<Self> {
+    pub fn retyped(&self, elem: Elem) -> Result<Self> {
         if !matches!(
             (self.elem, elem),
             (Elem::Bool, Elem::I32) | (Elem::I32, Elem::I32) | (Elem::Bool, Elem::Bool)

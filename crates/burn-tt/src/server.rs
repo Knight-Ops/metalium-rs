@@ -748,6 +748,20 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// A chunk's route table (`tt_kernels::session::Session::route_pages`; slice 9): `ids`
+    /// (`[t, k]` I32, each row's experts distinct) counting-sorted by expert into pages of up to
+    /// 32 picks, over `experts` experts laid out as `halves` says (two halves each closed by a zero
+    /// block, or plain). Four results, I32: the pages' expert blocks `[P, 1]`, the slots' token rows
+    /// and flat picks `[1, 32 P]`, and each pick's slot `[t, k]` (a pick not on this card the last
+    /// slot, never used). On experts dealt by expert, each card's own.
+    fn route_pages(
+        &mut self,
+        _ids: BufferId,
+        _experts: usize,
+        _halves: bool,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        Err(unsupported())
+    }
     /// Each card's own partial result (a tensor local to each card, slice 9's experts' combine)
     /// summed over the cards, card 0's first: a tensor-parallel engine's. Other engines hold no
     /// card-local tensors.
@@ -1193,6 +1207,9 @@ pub struct DramBuffers {
     /// Row-parallel weights held as two `K` row blocks (`TT_ROW_PARALLEL=halves`, the Megatron
     /// layout's one-card oracle: [`DramBuffers::place_split`]): each weight's id and its halves'.
     halves: HashMap<BufferId, [BufferId; 2]>,
+    /// Route tables' constants by shape (`Session::route_plan`; slice 9): uploaded the first time
+    /// a chunk of that shape routes, kept for the traces that read them.
+    route_plans: HashMap<tt_kernels::route::RouteShape, tt_kernels::route::RoutePlan>,
 }
 
 impl DramBuffers {
@@ -2893,6 +2910,66 @@ impl DramBuffers {
             .matmul_routed_many(&ta, &refs, &ti, row_k, block, mode, fidelity, Elem::F32)
             .map_err(TtError::from)?;
         Ok(cs.into_iter().map(|c| self.insert(c)).collect())
+    }
+
+    /// [`Engine::route_pages`] on a session: `ids` local to `experts` experts (`0..E`, `E` a pick
+    /// elsewhere), unused pages naming `unused`'s block, then the pages' ids moved past the first
+    /// half's zero block where `halves_at` (the one-card halves layout: an expert at or past `h`
+    /// is block `e + 1`).
+    pub fn route_pages<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        ids: BufferId,
+        experts: usize,
+        unused: tt_kernels::route::Unused,
+        halves_at: Option<usize>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        use tt_kernels::route::RouteShape;
+        let ti = self.get(ids)?.clone();
+        let shape = RouteShape {
+            tokens: ti.rows,
+            k: ti.cols,
+            experts,
+            unused,
+        };
+        let plan = match self.route_plans.entry(shape) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(s.route_plan(shape).map_err(TtError::from)?)
+            }
+        };
+        let pages = s.route_pages(&ti, plan).map_err(TtError::from)?;
+        let page_ids = match halves_at {
+            None => pages.page_ids,
+            Some(h) => {
+                use tt_kernels::sfpu::ops::kind_sfpu;
+                let int = |v: usize| f32::from_bits(v as i32 as u32);
+                let op = |kind, scalar| tt_kernels::tensor::Eltwise {
+                    kind,
+                    scalar,
+                    scalar2: 0.0,
+                };
+                let past = s
+                    .eltwise(op(kind_sfpu::INT_GE_S, int(h)), &pages.page_ids, None)
+                    .map_err(TtError::from)?;
+                let moved = s
+                    .eltwise(
+                        op(kind_sfpu::INT_ADD, 0.0),
+                        &pages.page_ids,
+                        Some(&past.retyped(Elem::I32).map_err(TtError::from)?),
+                    )
+                    .map_err(TtError::from)?;
+                s.free(past).map_err(TtError::from)?;
+                s.free(pages.page_ids).map_err(TtError::from)?;
+                moved
+            }
+        };
+        Ok(vec![
+            self.insert(page_ids),
+            self.insert(pages.page_rows),
+            self.insert(pages.page_picks),
+            self.insert(pages.slot_of),
+        ])
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4745,6 +4822,30 @@ pub(crate) fn matmul_routed(
     )
 }
 
+/// A chunk's route table on the device, without waiting (`Engine::route_pages`): four results.
+pub(crate) fn route_pages(
+    device: TtDevice,
+    ids: BufferId,
+    experts: usize,
+    halves: bool,
+) -> Vec<(BufferId, [usize; 2])> {
+    let [t, k] = dims_of(ids);
+    let held = if halves { experts / 2 } else { experts };
+    let pages = (t * k).div_ceil(32)
+        + if halves && cards(device) >= 2 {
+            held
+        } else {
+            experts
+        };
+    submit_many(
+        "route_pages",
+        device,
+        vec![[pages, 1], [1, 32 * pages], [1, 32 * pages], [t, k]],
+        move || format!("the route table of {t} tokens' {k} picks"),
+        move |engine, i| engine.route_pages(i.get(ids)?, experts, halves),
+    )
+}
+
 /// Each card's partial `a` summed over the cards on the device, without waiting
 /// (`Engine::sum_cards`).
 pub(crate) fn sum_cards(device: TtDevice, a: BufferId) -> (BufferId, [usize; 2]) {
@@ -6013,6 +6114,22 @@ where
         let f = fidelity.unwrap_or(self.fidelity);
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.matmul_grouped(&mut *self.session, a, b, pid, block, mode, f)
+    }
+    fn route_pages(
+        &mut self,
+        ids: BufferId,
+        experts: usize,
+        halves: bool,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        let at = halves.then_some(experts / 2);
+        bufs.route_pages(
+            &mut *self.session,
+            ids,
+            experts,
+            tt_kernels::route::Unused::LastExpert,
+            at,
+        )
     }
     fn scan(
         &mut self,
@@ -7454,6 +7571,22 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         let f = fidelity.unwrap_or(self.fidelity);
         let bufs = &mut self.buffers;
         bufs.matmul_grouped(self.fabric.chips[0].session(), a, b, pid, block, mode, f)
+    }
+    fn route_pages(
+        &mut self,
+        ids: BufferId,
+        experts: usize,
+        halves: bool,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let bufs = &mut self.buffers;
+        let at = halves.then_some(experts / 2);
+        bufs.route_pages(
+            self.fabric.chips[0].session(),
+            ids,
+            experts,
+            tt_kernels::route::Unused::LastExpert,
+            at,
+        )
     }
     fn scan(
         &mut self,

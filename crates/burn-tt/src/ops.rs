@@ -5069,6 +5069,117 @@ pub fn matmul_routed<B: burn_backend::Backend>(
     ))
 }
 
+/// A chunk's route table on the card (slice 9, `Session::route_pages`): the pages of up to 32
+/// picks each, every page one expert's, that [`matmul_grouped`] reads.
+#[derive(Clone, Debug)]
+pub struct Pages<B: burn_backend::Backend> {
+    /// `[P, 1]`: each page's expert block, a grouped product's `pid`.
+    pub ids: burn_tensor::Tensor<B, 2, burn_tensor::Int>,
+    /// `[32 P]`: each slot's token row (an unused slot's, 0).
+    pub rows: burn_tensor::Tensor<B, 1, burn_tensor::Int>,
+    /// `[32 P]`: each slot's flat pick `token k + j` (an unused slot's, `t k`: the caller's zero
+    /// weight past the picks).
+    pub picks: burn_tensor::Tensor<B, 1, burn_tensor::Int>,
+    /// `[t, k]`: each pick's slot; a pick not on this card the last slot, which no pick takes.
+    pub slots: burn_tensor::Tensor<B, 2, burn_tensor::Int>,
+}
+
+/// The route table of a chunk's picks `ids` (`[t, k]` I32 on the card, each row's experts
+/// distinct) over `experts` experts laid out as `halves` says ([`Pages`]): counting-sorted by
+/// expert on the card, exact. On experts dealt by expert over `cards` cards (2, the expert
+/// matrices' `tp::cards_of`), each card's table of its own. `None` where the backend is not the
+/// card's.
+pub fn route_pages<B: burn_backend::Backend>(
+    ids: &burn_tensor::Tensor<B, 2, burn_tensor::Int>,
+    experts: usize,
+    halves: bool,
+    cards: usize,
+) -> Option<Pages<B>> {
+    use burn_tensor::{Int, Tensor};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    let [t, k] = ids.dims();
+    let held = if halves && cards >= 2 {
+        experts / 2
+    } else {
+        experts
+    };
+    let p = (t * k).div_ceil(32) + held;
+    let shapes = [[p, 1], [1, 32 * p], [1, 32 * p], [t, k]];
+    let wrap = |v: Vec<Tensor<B, 2, Int>>| -> Option<Pages<B>> {
+        let mut it = v.into_iter();
+        let ids = it.next()?;
+        let rows = it.next()?.reshape([32 * p]);
+        let picks = it.next()?.reshape([32 * p]);
+        let slots = it.next()?;
+        Some(Pages {
+            ids,
+            rows,
+            picks,
+            slots,
+        })
+    };
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        let ids: Tensor<crate::Tt, 2, Int> = cast(ids.clone())?;
+        let outs = crate::fusion::custom::register(
+            "burn-tt:route_pages",
+            vec![ids.into_primitive()],
+            &shapes.map(|d| (burn_backend::Shape::new(d), DType::I32)),
+            std::sync::Arc::new(move |desc, h| {
+                let ([ids], outs) = desc.as_fixed::<1, 4>();
+                let ids = Tensor::<crate::TtBackend, 2, Int>::from_primitive(
+                    h.get_int_tensor::<crate::TtBackend>(ids),
+                );
+                let pages = route_pages(&ids, experts, halves, cards)
+                    .expect("a route table the stream took");
+                let made = [
+                    pages.ids,
+                    pages.rows.reshape([1, 32 * p]),
+                    pages.picks.reshape([1, 32 * p]),
+                    pages.slots,
+                ];
+                for (o, y) in outs.iter().zip(made) {
+                    h.register_int_tensor::<crate::TtBackend>(&o.id, y.into_primitive());
+                }
+            }),
+        );
+        let v: Vec<Tensor<B, 2, Int>> = outs
+            .into_iter()
+            .map(|o| cast(Tensor::<crate::Tt, 2, Int>::from_primitive(o)))
+            .collect::<Option<_>>()?;
+        return wrap(v);
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
+        return None;
+    }
+    let ids: Tensor<crate::TtBackend, 2, Int> = cast(ids.clone())?;
+    let ti = ids.into_primitive();
+    if !crate::server::supports_dram(ti.device) {
+        return None;
+    }
+    let device = ti.device;
+    let _op = crate::report::enter("route_pages", true);
+    let di = plain_dram(&ti);
+    let made = crate::server::route_pages(device, di.buffer.id, experts, halves);
+    crate::report::made(true);
+    let v: Vec<Tensor<B, 2, Int>> = made
+        .into_iter()
+        .map(|(id, dims)| {
+            cast(Tensor::<crate::TtBackend, 2, Int>::from_primitive(
+                device_result_shaped(device, id, dims, burn_backend::Shape::new(dims), DType::I32),
+            ))
+        })
+        .collect::<Option<_>>()?;
+    debug_assert!(v.iter().zip(&shapes).all(|(t, d)| t.dims() == *d));
+    wrap(v)
+}
+
 /// Each card's own partial `t` (a tensor local to each card: slice 9's experts' combine on
 /// experts dealt by expert) summed over the cards, card 0's first, replicated after. On one card,
 /// `t` itself. `None` where the backend is not the card's.
