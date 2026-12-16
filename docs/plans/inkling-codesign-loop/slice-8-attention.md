@@ -199,7 +199,19 @@ several times. The 64-position bench may not regress more than 0.5%.
     its own spread (`1797375169`, `1797377201` against `1797376222`, `1797378174`). The Inkling step 60.265 against
     60.310 ms (-0.07%, noise), tokens `aff9739b` in all four (`1797375862`, `1797377850` against `1797376877`,
     `1797378823`).
-  - Queued: the 4,096 long bench of 1ec2a2e against long A.
+  - On silicon (1ec2a2e): `step332` 4/4 on card 0 including the card's chosen blocks (`1797379471`); the
+    64-position bench 60.187 ms, tokens `aff9739b` (`1797379551`).
+  - **The 4,096 long bench refused at build again** (`1797379872`): the 8-row chunk capture's own programs fill
+    unit NoC0(1, 2), the unit that runs a part of every op. The Qwen4 session's meter (`1797382910`, their
+    548d400 applied in a probe worktree) names them, 238,864 bytes: `tt_chain` 36,816, `float_sum_dim` 26,784,
+    `rms_norm` 26,240, `float_matmul` 23,184, `tt_softmax` 21,312, `tt_sum_products` 18,672,
+    `attention/partials` 14,704, `matmul_routed` 14,128, `tt_l2_clip` 13,968, `topk/ids` 6,976. The trace sat near
+    the wall before slice 8; the partials and the combine in Burn ops (sums, chains) tipped it.
+  - **With the Qwen4 session's hashed start unit it fits** (their 7385a4d, `TT_DEAL_HASHED=1`, `1797384041`):
+    decode at 4,096 **90.13 ms** (long A 104.80, -14.0%), the 4,080-token prefill **205.5 s** (280.6, -26.8%),
+    build 1,039 s (1,396), the short step 59.95, tokens `aff9739b`. Confounded by the dealing, which moves every
+    trace; the spec expected ~61 ms, and flash's fixed ~16.5 ms (the sweep) is most of the gap. Their landing
+    design spreads only a capture refused as crowded (qwen4-loop 6.9); measure on it.
 - [x] **The per-bucket sweep** (owner: measure before choosing the switch length). `slice-8-dev` 93e9e84 (items 1-2,
   no windows, no shared programs), two cards, a 1,024 cache, `TT_PROBE_FLASH_PAST` 0 against 512, 0 512 0 512
   (`1797368563`, `1797370147`, `1797371696`, `1797373261`; repeats within 0.2%), tokens `aff9739b` in all:
