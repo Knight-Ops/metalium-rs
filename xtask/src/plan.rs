@@ -384,10 +384,31 @@ fn diff_text(a: &BTreeMap<String, Json>, b: &BTreeMap<String, Json>) -> String {
         } else {
             out += &format!("| index | label | what | changed |\n|--:|---|---|---|\n{rows}");
         }
-        let only_a = ops_a.keys().filter(|k| !ops_b.contains_key(*k)).count();
-        let only_b = ops_b.keys().filter(|k| !ops_a.contains_key(*k)).count();
-        if only_a + only_b > 0 {
-            out += &format!("\nops only before: {only_a}; only after: {only_b}\n");
+        let only_a: Vec<&OpKey> = ops_a.keys().filter(|k| !ops_b.contains_key(*k)).collect();
+        let only_b: Vec<&OpKey> = ops_b.keys().filter(|k| !ops_a.contains_key(*k)).collect();
+        if !only_a.is_empty() || !only_b.is_empty() {
+            out += &format!(
+                "\nops only before: {}; only after: {}\n",
+                only_a.len(),
+                only_b.len()
+            );
+            for (side, keys) in [("before", &only_a), ("after", &only_b)] {
+                for k in keys.iter().take(12) {
+                    let o = if side == "before" {
+                        ops_a[*k]
+                    } else {
+                        ops_b[*k]
+                    };
+                    out += &format!(
+                        "- {side}: {} {} `{}`: entries {}, programs {}\n",
+                        k.0,
+                        k.1,
+                        k.2,
+                        o.get("entries").num(),
+                        o.get("programs").num()
+                    );
+                }
+            }
         }
         out += "\n| total | before | after | change |\n|---|--:|--:|--:|\n";
         for f in TRACE_FIELDS {
