@@ -1295,6 +1295,51 @@ impl DramTensor {
         Ok(v)
     }
 
+    /// This interleaved tensor's tiles, in their order, as a `[rows, cols]` tensor of as many tiles
+    /// (`rows` and `cols` need not be this tensor's, nor whole tiles): a view, nothing copied or
+    /// owned. An element-wise op over whole tiles reads it as it would this tensor, so a
+    /// tensor-parallel engine sends a chunk's `[m, n]` partial as one run of a one-row destination
+    /// (`burn_tt::tp`'s cards' sum). Its claim is [`Pad::Undefined`]: its padding is wherever this
+    /// tensor's ragged tiles put it.
+    pub fn tiles_view(&self, rows: usize, cols: usize) -> Result<Self> {
+        self.tiles_shape(rows, cols)?;
+        Ok(DramTensor {
+            rows,
+            cols,
+            elem: self.elem,
+            placement: self.placement.borrowed_tiles(0, self.placement.tiles),
+            pad: std::cell::Cell::new(Pad::Undefined),
+        })
+    }
+
+    /// [`DramTensor::tiles_view`], this tensor's slots and all: a `[rows, cols]` tensor that owns
+    /// what this one did.
+    pub fn into_tiles(self, rows: usize, cols: usize) -> Result<Self> {
+        self.tiles_shape(rows, cols)?;
+        Ok(DramTensor {
+            rows,
+            cols,
+            elem: self.elem,
+            placement: self.placement,
+            pad: std::cell::Cell::new(Pad::Undefined),
+        })
+    }
+
+    fn tiles_shape(&self, rows: usize, cols: usize) -> Result<()> {
+        if self.placement.by_column.is_some()
+            || rows == 0
+            || cols == 0
+            || rows.div_ceil(32) * cols.div_ceil(32) != self.placement.tiles
+        {
+            return Err(TensorError::Shape(format!(
+                "the {} tiles of [{}, {}] as [{rows}, {cols}] (an interleaved tensor's tiles, as \
+                 many)",
+                self.placement.tiles, self.rows, self.cols
+            )));
+        }
+        Ok(())
+    }
+
     /// `[rows, cols]` (`rows` at most 32) over this one-tile-row tensor's consecutive tiles from
     /// tile column `first_col / 32`: a column view ([`DramTensor::cols_view`]) of any width and
     /// height its tiles hold, ragged last column included. A tensor-parallel engine's gather

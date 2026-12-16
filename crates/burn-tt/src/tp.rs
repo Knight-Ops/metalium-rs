@@ -3942,98 +3942,50 @@ where
                 t0.elem
             )));
         }
-        let np = n.div_ceil(32) * 32;
-        let at = [0, np];
-        // A gather destination is one tile row (`DramTensor::run_view`): the partials cross in
-        // strips of up to 32 rows. Each strip: each card's rows into its column block of a
-        // destination the exchange completes, then each card adds the two blocks, card 0's first
-        // (`Session::halves_sum_as`), as a row-parallel product's partials of more than 16 rows
-        // are summed; a strip's sum is copied into its rows of each card's result.
-        let strips = m.div_ceil(32);
-        let mut out: Option<[DramTensor; 2]> = None;
-        if strips > 1 {
-            let mut made = Vec::new();
+        // Each card's partial crosses as one run of its tiles: viewed as `[32, w]`
+        // (`DramTensor::tiles_view`), copied into its block of a one-row destination the exchange
+        // completes, then each card adds the two blocks, card 0's first
+        // (`Session::halves_sum_as`: F32 on the SFPU, correctly rounded, so element by element
+        // wherever a tile sits), the sum seen again as `[m, n]`. One exchange whatever `m`, its
+        // descriptors the run's bytes'.
+        let w = m.div_ceil(32) * n.div_ceil(32) * 32;
+        let made = intern(format!("the cards' {m}x{n} partials"));
+        let (id, whole) = self.destination(32, 2 * w, Elem::F32)?;
+        let result = (|| -> Result<(BufferId, [usize; 2]), TtError> {
             for c in 0..2 {
-                match self.mesh.card(c).empty(m, n, Elem::F32) {
-                    Ok(t) => made.push(t),
-                    Err(e) => {
-                        for (i, t) in made.into_iter().enumerate() {
-                            let _ = self.mesh.card(i).free(t);
-                        }
-                        return Err(TtError::from(e));
-                    }
-                }
+                let src = self.bufs[c]
+                    .operand(l.ids[c])?
+                    .tiles_view(32, w)
+                    .map_err(TtError::from)?;
+                let into = whole[c].run_view(c * w, 32, w).map_err(TtError::from)?;
+                self.mesh
+                    .card(c)
+                    .copy_into(&src, &into)
+                    .map_err(TtError::from)?;
             }
-            out = Some(made.try_into().map_err(|_| unreachable!()).unwrap());
-        }
-        let result = (|| -> Result<Option<(BufferId, [usize; 2])>, TtError> {
-            for strip in 0..strips {
-                let (r0, rs) = (32 * strip, (m - 32 * strip).min(32));
-                let made = intern(format!("the cards' {m}x{n} partials, rows {r0}.."));
-                let (id, whole) = self.destination(rs, 2 * np, Elem::F32)?;
-                let sums = (|| -> Result<[(BufferId, [usize; 2]); 2], TtError> {
-                    for c in 0..2 {
-                        let src = self.bufs[c]
-                            .operand(l.ids[c])?
-                            .rows_view(r0, rs)
-                            .map_err(TtError::from)?;
-                        let into = whole[c].run_view(c * np, rs, n).map_err(TtError::from)?;
-                        self.mesh
-                            .card(c)
-                            .copy_into(&src, &into)
-                            .map_err(TtError::from)?;
-                    }
-                    let ids = self.rep_ids(id)?;
-                    self.placed.insert(
-                        id,
-                        Placed::Pending(Pending {
-                            ids,
-                            cols: [vec![(0, np)], vec![(np, np)]],
-                            made,
-                        }),
-                    );
-                    self.gather_for(id, "the cards' sum")?;
-                    self.each("the cards' sum", |bf, s, mp| {
-                        let t = bf.operand(mp.id(id)?)?;
-                        let sum = s
-                            .halves_sum_as(&t, at, n, Elem::F32)
-                            .map_err(TtError::from)?;
-                        Ok(bf.insert_any(sum))
-                    })
-                })();
-                // Its readers are issued; free again two exchanges on (module docs).
-                self.free(id);
-                let sums = sums?;
-                let Some(out) = &out else {
-                    return Ok(Some(self.rep(sums)?));
-                };
-                for c in 0..2 {
-                    let sum = self.bufs[c].operand(sums[c].0)?;
-                    let into = out[c].rows_view(r0, rs).map_err(TtError::from)?;
-                    let done = self.mesh.card(c).copy_into(&sum, &into);
-                    self.bufs[c].free(self.mesh.card(c), sums[c].0);
-                    done.map_err(TtError::from)?;
-                }
-            }
-            Ok(None)
+            let ids = self.rep_ids(id)?;
+            self.placed.insert(
+                id,
+                Placed::Pending(Pending {
+                    ids,
+                    cols: [vec![(0, w)], vec![(w, w)]],
+                    made,
+                }),
+            );
+            self.gather_for(id, "the cards' sum")?;
+            let sums = self.each("the cards' sum", |bf, s, mp| {
+                let t = bf.operand(mp.id(id)?)?;
+                let sum = s
+                    .halves_sum_as(&t, [0, w], w, Elem::F32)
+                    .and_then(|sum| sum.into_tiles(m, n))
+                    .map_err(TtError::from)?;
+                Ok(bf.insert_any(sum))
+            })?;
+            self.rep(sums)
         })();
-        match (result, out) {
-            (Ok(Some(one)), _) => Ok(one),
-            (Ok(None), Some(out)) => {
-                let [a, b] = out;
-                let ids = [self.bufs[0].insert_any(a).0, self.bufs[1].insert_any(b).0];
-                Ok((self.name(Placed::Rep(ids)), [m, n]))
-            }
-            (Err(e), out) => {
-                if let Some(out) = out {
-                    for (c, t) in out.into_iter().enumerate() {
-                        let _ = self.mesh.card(c).free(t);
-                    }
-                }
-                Err(e)
-            }
-            (Ok(None), None) => unreachable!("one strip returns its sum"),
-        }
+        // Its readers are issued; free again two exchanges on (module docs).
+        self.free(id);
+        result
     }
     fn matmul_grouped(
         &mut self,
