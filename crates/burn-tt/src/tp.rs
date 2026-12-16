@@ -4648,6 +4648,12 @@ where
         }
         Ok(())
     }
+    fn set_spread_capture(&mut self, on: bool) -> Result<(), TtError> {
+        for c in 0..2 {
+            self.mesh.card(c).set_spread_capture(on);
+        }
+        Ok(())
+    }
     fn probe_captures(&mut self) -> Result<u64, TtError> {
         Ok(self.mesh.card(0).probe_captures())
     }

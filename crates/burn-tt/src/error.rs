@@ -68,6 +68,11 @@ pub enum TtError {
     /// traces' had been, though their bytes fit (`TraceError::ProgramsScattered`): nothing was
     /// kept, and taken again once the cache is cleared it packs (`TracedInference`'s captures do).
     ProgramsScattered { detail: String },
+    /// A capture refused because its own programs fill a unit's program cache
+    /// (`TraceError::ProgramsCrowded`): nothing was kept, and taken again with the session's
+    /// spread capture on (`Session::set_spread_capture`) its programs may fit
+    /// (`TracedInference`'s captures do).
+    ProgramsCrowded { detail: String },
 }
 
 impl TtError {
@@ -115,7 +120,9 @@ impl std::fmt::Display for TtError {
                 write!(f, "{asked} tiles asked for, the chip has {have}")
             }
             TtError::Timeout { detail } => write!(f, "{detail}"),
-            TtError::ProgramsScattered { detail } => f.write_str(detail),
+            TtError::ProgramsScattered { detail } | TtError::ProgramsCrowded { detail } => {
+                f.write_str(detail)
+            }
             TtError::OutOfMemory {
                 slots,
                 free,
@@ -233,6 +240,9 @@ impl From<TensorError> for TtError {
             TensorError::Trace(tt_kernels::trace::TraceError::ProgramsScattered(detail)) => {
                 TtError::ProgramsScattered { detail }
             }
+            TensorError::Trace(tt_kernels::trace::TraceError::ProgramsCrowded(detail)) => {
+                TtError::ProgramsCrowded { detail }
+            }
             other => TtError::Device(other.to_string()),
         }
     }
@@ -345,6 +355,9 @@ mod tests {
         let scattered: TtError =
             TensorError::Trace(tt_kernels::trace::TraceError::ProgramsScattered("x".into())).into();
         assert_eq!(scattered, TtError::ProgramsScattered { detail: "x".into() });
+        let crowded: TtError =
+            TensorError::Trace(tt_kernels::trace::TraceError::ProgramsCrowded("x".into())).into();
+        assert_eq!(crowded, TtError::ProgramsCrowded { detail: "x".into() });
     }
 
     #[test]

@@ -874,6 +874,14 @@ pub trait Engine {
             "this engine keeps no program cache to clear",
         ))
     }
+    /// Whether captures begun from now deal their small ops from a hashed start unit, for a
+    /// capture refused with [`TtError::ProgramsCrowded`] to be taken again
+    /// (`Session::set_spread_capture`).
+    fn set_spread_capture(&mut self, _on: bool) -> Result<(), TtError> {
+        Err(TtError::unsupported(
+            "this engine keeps no program cache to spread",
+        ))
+    }
     /// Start capturing a trace that, with residency on, plans the next and is kept only if it
     /// plans nothing (`Session::begin_trace_planning`: where it makes a plan, its trace is not
     /// stored and can only be released); otherwise [`Engine::begin_trace`].
@@ -6271,6 +6279,10 @@ where
     }
     fn clear_unprotected_programs(&mut self) -> Result<(), TtError> {
         Ok(self.session.clear_unprotected_programs()?)
+    }
+    fn set_spread_capture(&mut self, on: bool) -> Result<(), TtError> {
+        self.session.set_spread_capture(on);
+        Ok(())
     }
     fn run_trace(
         &mut self,
