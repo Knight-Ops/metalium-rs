@@ -78,6 +78,10 @@ pub enum TraceError {
     /// again after `Session::clear_unprotected_programs`, its programs pack from
     /// the cache's base.
     ProgramsScattered(String),
+    /// A list's programs did not fit a unit's program cache because the capture's own programs
+    /// there fill it (`why`). Nothing was kept; taken again with `Session::set_spread_capture`
+    /// on, the ops between products put their programs on other units.
+    ProgramsCrowded(String),
     /// A joined op whose parts race (`crate::barriers::check_parts`): a part reads or writes, on
     /// one unit, what another part wrote on another, with no barrier between them (why). Nothing
     /// was kept.
@@ -121,7 +125,9 @@ impl core::fmt::Display for TraceError {
             ),
             TraceError::Empty => write!(f, "the capture ran no device work"),
             TraceError::Planned(why) => write!(f, "the planned capture is not its plan's: {why}"),
-            TraceError::ProgramsScattered(why) => f.write_str(why),
+            TraceError::ProgramsScattered(why) | TraceError::ProgramsCrowded(why) => {
+                f.write_str(why)
+            }
             TraceError::UnorderedParts(why) => {
                 write!(f, "a joined op's parts are not ordered: {why}")
             }
@@ -401,6 +407,9 @@ pub(crate) struct Capture {
     pub(crate) failed: Option<String>,
     /// That op's programs were refused for scattered room ([`TraceError::ProgramsScattered`]).
     pub(crate) scattered: bool,
+    /// That op's programs were refused because the capture's own fill a unit
+    /// ([`TraceError::ProgramsCrowded`]).
+    pub(crate) crowded: bool,
     /// The last weight-streaming product's barrier target (relative, as every captured target
     /// is) and each unit's stream length after it: a unit whose stream has not grown since ran
     /// nothing after it, so a list appended to it runs as soon as the product is done
@@ -829,6 +838,7 @@ mod tests {
                 .collect(),
             failed: None,
             scattered: false,
+            crowded: false,
             weight_anchor: None,
             weight_units: 0,
             unit_anchors: Vec::new(),

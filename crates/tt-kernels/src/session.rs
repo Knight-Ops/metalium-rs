@@ -1168,6 +1168,8 @@ pub struct Session<T: Transport> {
     /// The segment's seed for [`Session::deal_start`]: a hash of the last op kept at unit 0 (a
     /// product, mostly) in the capture, so the ops between two such ops share one start.
     deal_seed: Option<u64>,
+    /// Captures deal their small ops from a hashed start unit ([`Session::set_spread_capture`]).
+    spread_capture: bool,
     /// Where tensors take and lose the tile layout ([`Session::set_tilize`]).
     tilize: Tilize,
     /// The next free byte of `staging`, used as a ring by queued uploads;
@@ -1969,12 +1971,17 @@ fn place_programs<T: Transport>(
     );
     // The bytes fit, but not in one run: the capture's own programs went in between programs
     // other traces held, evicted since. Taken again in a cache cleared of those, they pack.
+    // Or the capture's own programs fill the unit: dealt from a hashed start unit
+    // (`Session::set_spread_capture`), the ops between products put theirs on other units.
     Err(PlaceError::Failed(
         if room.protected > 0 && needed <= room.region - room.protected {
             TraceError::ProgramsScattered(format!(
                 "{why}: the capture's own programs lie scattered where other traces' were"
             ))
             .into()
+        } else if room.protected > 0 {
+            TraceError::ProgramsCrowded(format!("{why}: the capture's own programs fill the unit"))
+                .into()
         } else {
             TensorError::Shape(why)
         },
@@ -3426,6 +3433,7 @@ impl<T: Transport> Session<T> {
             op_label: "",
             pin_first: false,
             deal_seed: None,
+            spread_capture: false,
             staging_at: 0,
             staging_busy: false,
             tilize: Tilize::Host,
@@ -6141,10 +6149,9 @@ impl<T: Transport> Session<T> {
     }
 
     /// The unit an op's jobs are dealt from (`docs/plans/qwen4-loop.md` 6.9): its queue `q` runs on
-    /// unit `first + q`. Unit 0 everywhere but in a capture with `TT_DEAL_HASHED=1` (the A/B's
-    /// switch, deleted with its verdict). Unit 0 runs a part of every op dealt from it, so it held
-    /// every distinct program of a trace (the program meter: Qwen4's QSA traces were refused there
-    /// for room).
+    /// unit `first + q`. Unit 0 everywhere but in a capture with [`Session::set_spread_capture`] on.
+    /// Unit 0 runs a part of every op dealt from it, so it holds every distinct program of a trace
+    /// (the program meter: Qwen4's QSA traces were refused there for room).
     ///
     /// Ops kept at unit 0: linked ops and products (their entries name their partners' tiles, or
     /// the next product's weights stream past their units), attention, the mesh's
@@ -6161,8 +6168,7 @@ impl<T: Transport> Session<T> {
         desc: &crate::graph::OpDesc,
         units: usize,
     ) -> usize {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("TT_DEAL_HASHED").as_deref() == Ok("1")) {
+        if !self.spread_capture {
             return 0;
         }
         let n = self.units.len();
@@ -6170,6 +6176,8 @@ impl<T: Transport> Session<T> {
         let Some(c) = self.capture.as_ref() else {
             return 0;
         };
+        // The units the op's jobs occupy ([`Session::enqueue_work_inner`]'s width).
+        let width = spread.min(jobs.len().max(1));
         let name = desc.name;
         let fixed = [
             "matmul",
@@ -6203,10 +6211,10 @@ impl<T: Transport> Session<T> {
         };
         // Units past the last product's are where the next one's weights stream.
         let room = if w == 0 { n } else { w.min(n) };
-        if n < 2 || spread >= room {
+        if n < 2 || width >= room {
             return 0;
         }
-        (seed % (room - spread + 1) as u64) as usize
+        (seed % (room - width + 1) as u64) as usize
     }
 
     /// Queue an op's jobs ([`Session::execute`] with batching): each unit's
@@ -6234,6 +6242,7 @@ impl<T: Transport> Session<T> {
             if let Err(e) = &result {
                 if c.failed.is_none() {
                     c.scattered = matches!(e, TensorError::Trace(TraceError::ProgramsScattered(_)));
+                    c.crowded = matches!(e, TensorError::Trace(TraceError::ProgramsCrowded(_)));
                 }
                 c.failed.get_or_insert_with(|| format!("{what}: {e}"));
             }
@@ -6402,16 +6411,19 @@ impl<T: Transport> Session<T> {
         // ([`linked_groups`]).
         let mut linked = linked_groups(&jobs, spread)?;
         let lens: Vec<usize> = jobs.iter().map(Vec::len).collect();
-        // Queue `q` is unit `q`: the op's queues are units `first..first + spread`
-        // ([`Session::deal_start`]), the ones before it empty.
-        let first = if linked.is_some() || first + spread > n {
+        // Queue `q` is unit `q`: the op's queues are units `first..first + width`
+        // ([`Session::deal_start`]), the ones before it empty. Dealt from past unit 0, an op of
+        // fewer jobs than units spans only its jobs' (each job is still on queue `j % spread`).
+        let width = spread.min(jobs.len().max(1));
+        let first = if linked.is_some() || first + width > n {
             0
         } else {
             first
         };
-        let mut queues: Vec<Vec<Step>> = vec![Vec::new(); first + spread];
+        let width = if first > 0 { width } else { spread };
+        let mut queues: Vec<Vec<Step>> = vec![Vec::new(); first + width];
         for (j, job) in jobs.into_iter().enumerate() {
-            queues[first + j % spread].extend(job);
+            queues[first + j % width].extend(job);
         }
         let dealt = queues.len();
         if self.capture.is_some() {
@@ -7277,6 +7289,7 @@ impl<T: Transport> Session<T> {
             ops: Vec::new(),
             failed: None,
             scattered: false,
+            crowded: false,
             weight_anchor: None,
             weight_units: 0,
             unit_anchors: Vec::new(),
@@ -7943,6 +7956,7 @@ impl<T: Transport> Session<T> {
             mut ops,
             failed,
             scattered,
+            crowded,
             region_base,
             pool,
             ..
@@ -8063,6 +8077,14 @@ impl<T: Transport> Session<T> {
                     "an op failed during the trace capture ({why}): nothing was kept; taken again \
                      once other traces' programs are evicted (`Session::clear_unprotected_programs`), \
                      its programs pack"
+                ))
+                .into());
+            }
+            if crowded {
+                return Err(TraceError::ProgramsCrowded(format!(
+                    "an op failed during the trace capture ({why}): nothing was kept; taken again \
+                     with its small ops dealt from other units (`Session::set_spread_capture`), \
+                     its programs may fit"
                 ))
                 .into());
             }
@@ -14222,6 +14244,23 @@ impl<T: Transport> Session<T> {
     /// [`Session::set_ttinsn`].
     pub fn ttinsn(&self) -> bool {
         self.ttinsn
+    }
+
+    /// Whether captures begun from now deal the ops between two products from a hashed start
+    /// unit rather than unit 0 (`Session::deal_start`, `docs/plans/qwen4-loop.md` 6.9). Off by
+    /// default: a capture refused with [`TraceError::ProgramsCrowded`] (its own programs fill a
+    /// unit's program cache, unit 0's in practice) is taken again with it on
+    /// (`burn_tt::TracedInference`'s captures do). On, a trace's programs spread over its units,
+    /// at a cost in step time where they fit anyway: Qwen4 decode on two cards +0.58% (ABBA
+    /// `1797380944`-`1797382409`), its streamed and busy weight prefetch losing units the moved ops
+    /// now sit on. Bits are unchanged either way.
+    pub fn set_spread_capture(&mut self, on: bool) {
+        self.spread_capture = on;
+    }
+
+    /// [`Session::set_spread_capture`].
+    pub fn spread_capture(&self) -> bool {
+        self.spread_capture
     }
 
     /// Wait for everything queued, then evict from every unit's program cache all it holds, the
