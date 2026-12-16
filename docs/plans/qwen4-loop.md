@@ -924,10 +924,72 @@ probe 2 measured).
 - step177, step235, step324, step34 and step205 pass on ttsim (step205 with metalium-rs-77's `f021426`, a stale count).
 - step216 `a_bf16_rows_products_read_their_b_under_the_ops_before_it` and step310
   `the_models_moe_layer_with_gate_and_up_joined_is_the_unjoined_layer_bit_for_bit` fail on ttsim already on `978bb39`
-  (the inkling-loop merge), before the router op and 6.9. They were sent to metalium-rs-77.
+  (the inkling-loop merge), before the router op and 6.9. metalium-rs-77 fixed both as stale claims (test-only,
+  `5540ac9`, cherry-picked as `f47036f`); they pass on ttsim.
 - Card 0, on `7c88784`: step305 6/6 (run `1797393718`). The traced selection was refused as crowded dealt from unit 0 (200,480 B of its own programs there when `argmax/row` was refused), captured again spread, and passed. step324 products 5/5 (run `1797394121`).
 
 **Next:** the two-card long-context baseline (8,192 cache; 1,024 / 3,968 / 8,000 prompts; 128 new). Its `Step(4096)`
 and `Step(8192)` captures should now retry spread instead of failing. If a spread capture still refuses, the meter
 names the fixed ops that fill unit 0, and (a), shrinking those programs, or (c), restoring programs mid-replay, is
 next.
+
+### 6.11 The long-context baseline: where 4,096 and 8,192 positions go (2026-12-16)
+
+The owner's question: prefill and long-context decode, not 56 tokens. Two cards, performance contract, router op on,
+`qwen4_traced_generation` with `TT_GEN_CONTEXTS` (a prompt of each length cycled from the prompt set, then 128 greedy
+tokens), on `qwen4-router` `85e6cc7`.
+
+**Two bugs first** (both met by the first two attempts, both shared code):
+- `b9f5f45`: a sort's memoised layout noted nothing on a memo hit, so the second capture of QSA's top-k below a
+  persistent region was refused (`TraceError::IntoRegion`, top 0; run `1797414185`). Gate: step135
+  `a_sort_captured_again_below_a_region_is_kept`, watched failing without the fix.
+- `85e6cc7`: `From<MeshError>` / `From<MeshTraceError>` made a card's `ProgramsScattered` / `ProgramsCrowded` refusal
+  `TtError::Device` text, so on two cards neither was ever taken again (`Step(4096)`, run `1797415011`). They stay
+  typed now (burn-tt's error test). With it, run `1797417458` captured every trace up to `Step(8192)` and
+  `Chunk{16, 4096}` after a clear, then spread; only `Chunk{16, 8192}` was refused, crowded even spread: its own
+  programs fill NoC0(10, 5) (244,736 of 245,760 B), so spreading cannot help it.
+
+**The numbers** (host-timed medians; `1797418553`: 4,096 cache, chunks of 16; `1797419455`: 8,192 cache, chunks of
+8, where `Chunk{8, 8192}` fits after two spread retries):
+
+| Context | Decode step (128 tokens) | Prefill | Per chunk |
+|---|--:|--:|--:|
+| 32 (the 64-position step) | 59.47 ms | | |
+| 1,024 | 60.71 ms | 20.50 s | 320 ms (16 rows) |
+| 3,968 | 119.36 ms | 84.80 s | 342 ms (16 rows) |
+| 8,000 | 194.35 ms | 337.94 s | 338 ms (8 rows) |
+
+Builds 649 s and 460 s, load ~107 s. Up to 2,048 positions (dense attention) the step grows ~1.2 us a cached position;
+past QSA's switch ~19 us. Prefill is ~21 ms a token at 16 rows and ~42 at 8: a fixed cost per chunk.
+
+**Where it goes** (profile `1797420472`, 4,096 cache, 3,968 prompt; profiled times inflate, and the stamps covered
+1,292 of `Step(4096)`'s 2,862 ops and 825 of `Chunk{16, 4096}`'s 3,691, so shares are of what was covered):
+- **Decode past the switch: QSA's pooled keys.** On the card a `Step(4096)` replay is 123.1 ms against `Step(64)`'s
+  64.2. Per attention layer: the group mean's reduce 1,474 us (6.0 MB read) and its repack 545 us (14.7 MB read), the
+  top-k 258 us, the cumsum 180 us on one unit: ~2.5 ms a layer, ~25 ms of the 59 ms added. `unselected` reshapes the
+  raw keys `[len, d]` to `[groups, 4, d]` and means the 4: each group's 4 rows pad to a 32-row tile (8x the bytes), and
+  every step redoes it over the whole cache, though a group's pooled, normed, rotated key never changes once complete.
+  The rest of the added time lies in ops the stamps did not cover (the attention over 4,096 masked positions, the
+  `[t, len]` masks).
+- **Decode, host:** the profile's `host inputs` (the n-gram hash and row lookup, `host_rows`) is 6.55 ms a
+  `Step(4096)` replay against 0.13 ms a `Step(64)` one (whose 32 tokens repeat each sample, rows warm). After a long
+  prompt each new token's n-grams are new rows. This disagrees with 6.7's cold probe (+0.06 ms a decode step), so
+  it is to be measured unprofiled before it is acted on.
+- **Prefill: the delta rule runs a chunk's tokens in turn.** 3.69 ms a layer a 16-row chunk (~230 us a token, a decode
+  step's), 30 layers: ~110 ms of a 340-386 ms chunk. Larger chunks amortise the products' weight reads, not this.
+  The chunkwise (WY) form is the lever, and it changes the arithmetic: the owner's decision (ADR 0006 amendment).
+- **Prefill: chunk size** is held at 16 (8 at 8,192) by unit 0's program room: QSA's reduces (`float_mean_dim` lists
+  of 57-73 KB in one op), the top-k (24 KB) and list scripts (37 KB).
+
+**Candidate cards, by expected gain at 4,096-8,192:**
+1. *QSA pooled-key cache* (Qwen4 only): keep each attention layer's normed, rotated group keys as state; a step or
+   chunk computes only the groups it completes (gather its 4 raw keys, mean, norm, rotate, scatter). Removes ~2 ms a
+   layer at 4,096 (~4 at 8,192) and the reduce programs that crowd the chunk. A cheaper first step: pool without the
+   padded reshape (`[len, d]` as `[groups, 4 d]`, three adds of column slices), still a pass over the cache a step.
+2. *The delta rule chunkwise* (WY, prefill): ~110 ms of each chunk; needs the owner's arithmetic sign-off.
+3. *Larger prefill chunks* (32/64) once programs shrink: 77's `5fcf953` (narrow reduces loop their outputs) first.
+4. *The host's n-gram lookup at long context:* measure unprofiled first.
+
+**Records:** runs in `qwen4-codesign-loop/runs.tsv`; scoreboard and performance log updated. Quality past 2,051
+positions is not checked against HuggingFace (the prompt set's references are short); the long prompts' first tokens
+continue the cycled turns (`<|im_end|>`, then the repeated case's continuation at 8,000).

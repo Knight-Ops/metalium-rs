@@ -29,3 +29,9 @@ date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
 2026-12-16 01:00	1797382409	7385a4d4520e	two	abba	deal-hashed	B	6.9: ops dealt from a segment's hashed start unit (router branch, row_products on)	TT_DEAL_HASHED=1	59.074	58.959	59.529	93	PASS	target/perfloop/deal-hashed/two-B-abba-2.log
 2026-12-16 04:01	1797393718	7c88784		gate	step305_qwen4		6.10: spread on refusal; traced QSA refused crowded, retried spread						PASS 6/6	target/silicon/1797393718.log
 2026-12-16 04:08	1797394121	7c88784		gate	step324_route::products		6.10: spread on refusal						PASS 5/5	target/silicon/1797394121.log
+2026-12-16 09:43	1797414185	f47036f		bench	long-context		6.11: 8,192 cache, 1,024/3,968/8,000 prompts; Step(4096) refused, IntoRegion (sort memo)						FAIL	target/silicon/1797414185.log
+2026-12-16 09:56	1797415011	b9f5f45		bench	long-context		6.11: after the sort fix; Step(4096) refused scattered on card 1, as text, not retried						FAIL	target/silicon/1797415011.log
+2026-12-16 10:37	1797417458	85e6cc7		bench	long-context		6.11: typed mesh refusals retried; all traces fit but Chunk{16,8192}, crowded spread						FAIL	target/silicon/1797417458.log
+2026-12-16 10:55	1797418553	85e6cc7	two	bench	long-context		6.11: 4,096 cache, chunks of 16, 1,024 and 3,968 prompts, 128 new	TT_GEN_MAX_LEN=4096 TT_GEN_CONTEXTS=1024,3968	59.472	59.321	59.842	62	PASS	target/silicon/1797418553.log
+2026-12-16 11:10	1797419455	85e6cc7	two	bench	long-context		6.11: 8,192 cache, chunks of 8, 8,000 prompt, 128 new	TT_GEN_MAX_LEN=8192 TT_GEN_CHUNKS=8 TT_GEN_CONTEXTS=8000	59.517	59.317	59.623	62	PASS	target/silicon/1797419455.log
+2026-12-16 11:27	1797420472	85e6cc7	two	profile	long-context		6.11: profile, 4,096 cache, 3,968 prompt						PASS	target/silicon/1797420472.log

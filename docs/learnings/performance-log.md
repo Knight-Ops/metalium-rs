@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: the long-context baseline](#qwen4-35b-a3b-the-long-context-baseline-2026-12-16-cards-0-and-1) | 2026-12-16 | decode and prefill at 1,024 / 3,968 / 8,000 tokens; where the added time goes |
 | [Qwen4-35B-A3B: a prompt's n-gram rows prefetched, kept](#qwen4-35b-a3b-a-prompts-n-gram-rows-prefetched-kept-2026-12-15-cards-0-and-1) | 2026-12-15 | host threads read a cold prompt's n-gram rows when its prefill starts: cold 56-token prefill 1,303.7 -> 1,283.9 ms (-1.52%), two cards; decode unchanged within spread |
 | [Qwen4-35B-A3B: the delta rule as one op, kept (slice A)](#qwen4-35b-a3b-the-delta-rule-as-one-op-kept-slice-a-2026-12-15-cards-0-and-1) | 2026-12-15 | each DeltaNet layer's rule one op, the state in L1 across a step's or a chunk's tokens, bit for bit: two cards 72.52 -> 62.68 ms (-13.57%), prefill -8.9%; Qwen3.5-4B -8.8% decode, -22% prefill; the n-gram lookup's cold rows 4.5 -> 0.18 ms a step; the late input's bound 0.4% (not built) |
 | [Inkling 2 Mini: slice 7, a prompt started apart, the chunks' resets out, kept](#inkling-2-mini-slice-7-a-prompt-started-apart-the-chunks-resets-out-kept-2026-12-15-cards-0-and-1) | 2026-12-15 | the 56-token prefill -5.48% on two cards (2,082.8 ms), decode unchanged; N6 (cats with a gap) and the planned prefill chunk killed |
@@ -969,6 +970,24 @@ Bit for bit (`step308_moe_glue_chain`, ttsim). Performance contract, release, AB
 | `1796799166`, `1796800045` / `1796799457`, `1796799753` | Two cards, BFP8, on / off | 82.355 / 82.396 against 85.333 / 85.333 ms: **-2.96 ms (-3.46%)** |
 | `1796800331`, `1796802105` / `1796801004`, `1796801553` | SmolLM2-1.7B, card 0 | +0.41% / +0.26% / +0.12% at 32 / 128 / 256 prompts, within its off runs' own 0.5% spread |
 | `1796802652`, `1796803288` / `1796802883`, `1796803085` | Qwen3.5-4B, card 0 | 32.827 / 32.827 against 32.771 / 32.812 ms (+0.11%), 1,082 entries either way |
+## Qwen4-35B-A3B: the long-context baseline (2026-12-16, cards 0 and 1)
+
+[qwen4-loop.md](../plans/qwen4-loop.md) 6.11. Performance contract, two cards, router op on, `qwen4_traced_generation`
+with a prompt of each length cycled from the prompt set and 128 greedy tokens, `qwen4-router` `85e6cc7`:
+
+| Run | Cache, chunk | Prompt | Prefill | Decode step |
+|---|---|--:|--:|--:|
+| `1797418553` | 4,096, 16 | 32 | | 59.472 ms |
+| `1797418553` | 4,096, 16 | 1,024 | 20,497 ms | 60.714 ms |
+| `1797418553` | 4,096, 16 | 3,968 | 84,796 ms | 119.357 ms |
+| `1797419455` | 8,192, 8 | 8,000 | 337,935 ms | 194.353 ms |
+
+`Chunk{16, 8192}` does not fit unit 0's program cache even spread (`1797417458`), hence chunks of 8 at 8,192. Profile
+`1797420472`: past 2,051 positions each attention layer's QSA pools every group's keys again each step through a
+padded reshape (~2 ms a layer at 4,096 on the card), and a prefill chunk's delta rule runs its 16 tokens in turn
+(~3.7 ms a layer, ~110 ms a chunk). Two bugs fixed on the way: `b9f5f45` (a memoised sort's L1 note) and `85e6cc7` (a
+mesh card's program-room refusal typed, so two cards retry it).
+
 ## Qwen4-35B-A3B: the delta rule as one op, kept (slice A) (2026-12-15, cards 0 and 1)
 
 [qwen4-loop.md](../plans/qwen4-loop.md) section 6. Performance contract (BFP8 experts dealt by id over cards 0 and 1),
