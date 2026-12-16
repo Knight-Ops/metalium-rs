@@ -954,9 +954,11 @@ fn bf16_rows_prefetch_as_fp32_rows_do() {
                 s.set_weight_prefetch(true);
                 s.set_stream_prefetch(true);
                 let ops = s.trace_ops(id).unwrap();
+                // A product joined with the element-wise op before it is named for both
+                // ("sfpu gather + streamed matmul gather"): its own part is what streams.
                 let gathers = ops
                     .iter()
-                    .filter(|op| op.what == "streamed matmul gather")
+                    .filter(|op| op.what.ends_with("streamed matmul gather"))
                     .count();
                 assert_eq!(gathers, if streamed { 3 } else { 0 }, "{what}: streamed K");
                 let used = on_idle_units(s, id).into_iter().filter(|&u| u).count();
