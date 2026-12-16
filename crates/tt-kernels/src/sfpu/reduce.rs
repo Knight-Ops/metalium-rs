@@ -799,8 +799,10 @@ fn roles_looped(
     use tt_isa::backend::set_gpr;
     use tt_isa::isa::generated::encode;
     let (outputs, per) = (layout.outputs, inputs.len());
-    // A first input, a middle of at least one, a last.
-    if per < 3 || inputs[1..per - 1].iter().any(|p| *p != inputs[1]) {
+    // A first input, then a middle (any number, one program) and a last when there are more:
+    // with one or two inputs, only the outputs repeat (a reduction one or two tiles wide, a
+    // flash combine's blocks: its program would otherwise grow with its rows).
+    if per == 0 || per > 2 && inputs[1..per - 1].iter().any(|p| *p != inputs[1]) {
         return None;
     }
     // Each output's inputs after its first are consecutive slots; its first, and its
@@ -820,7 +822,11 @@ fn roles_looped(
         (
             distance(&|k| input(k, 0))?,
             // From the last input read to the next output's first middle one, a slot back.
-            distance(&|k| input(k, 1))?.checked_sub(per as u64 * TILE_SLOT - TILE_SLOT)?,
+            if per > 1 {
+                distance(&|k| input(k, 1))?.checked_sub(per as u64 * TILE_SLOT - TILE_SLOT)?
+            } else {
+                0
+            },
         )
     } else {
         (0, 0)
@@ -842,9 +848,11 @@ fn roles_looped(
     set(&mut unpack, SLOT_GPR, slot);
     set(&mut unpack, FIRST_GPR, units(input(0, 0)));
     set(&mut unpack, FIRST_STRIDE_GPR, units(first_stride));
-    // The middle steps before it reads: a slot back.
-    set(&mut unpack, MID_GPR, units(input(0, 1)) - slot);
-    set(&mut unpack, GAP_GPR, units(gap));
+    if per > 1 {
+        // The middle steps before it reads: a slot back.
+        set(&mut unpack, MID_GPR, units(input(0, 1)) - slot);
+        set(&mut unpack, GAP_GPR, units(gap));
+    }
     let mut unpack_loops = Vec::new();
     let output_block = unpack.len() as u32;
     let read = |p: &mut Vec<Instruction>, gpr: u32, step: Option<u32>| {
@@ -862,10 +870,14 @@ fn roles_looped(
             count,
         });
     }
-    read(&mut unpack, MID_GPR, Some(SLOT_GPR));
+    if per > 1 {
+        read(&mut unpack, MID_GPR, Some(SLOT_GPR));
+    }
     // On to the next output: written, so stepped after.
     unpack.push(add(FIRST_GPR, FIRST_STRIDE_GPR));
-    unpack.push(add(MID_GPR, GAP_GPR));
+    if per > 1 {
+        unpack.push(add(MID_GPR, GAP_GPR));
+    }
     if outputs > 1 {
         unpack_loops.insert(
             0,
@@ -899,7 +911,9 @@ fn roles_looped(
             count,
         });
     }
-    compute(&mut math, per - 1);
+    if per > 1 {
+        compute(&mut math, per - 1);
+    }
     math.extend_from_slice(finish);
     math.extend(sync::post_after(Unit::Sfpu, s.computed));
     if outputs > 1 {
@@ -945,11 +959,11 @@ fn roles_looped(
     fits.then_some((code, loops))
 }
 
-/// The middle inputs of [`roles_looped`]'s output, `per - 2`, as the counts of
-/// sibling loops each within what one loop counts (`mailbox::loops`).
+/// The middle inputs of [`roles_looped`]'s output, `per - 2` (none for one or two), as the
+/// counts of sibling loops each within what one loop counts (`mailbox::loops`).
 fn middle_counts(per: usize) -> Vec<u32> {
     let most = 1 << tt_isa::mailbox::loops::COUNT_BITS;
-    let mut left = per as u32 - 2;
+    let mut left = (per as u32).saturating_sub(2);
     let mut counts = Vec::new();
     while left > 0 {
         let n = left.min(most);
@@ -1392,6 +1406,31 @@ mod tests {
                         "{op:?} {axis:?} {outputs}: stored words {sizes:?}"
                     );
                 }
+            }
+        }
+        // One or two inputs an output (a reduction one or two tiles wide, a flash combine's
+        // blocks): only the outputs repeat, and past two outputs the stored words do not grow
+        // with them (unrolled, watched growing: 6,880 bytes on a unit at 768 rows of 4 columns,
+        // 73,424 at 24,576).
+        for (op, axis) in [
+            (ReduceOp::Sum, Axis::Cols),
+            (ReduceOp::Max, Axis::Cols),
+            (ReduceOp::Sum, Axis::Rows),
+        ] {
+            for per in [1, 2] {
+                let mut sizes = Vec::new();
+                for outputs in [2, 5, 24, 40] {
+                    let layout = plan_layout(outputs, per).unwrap();
+                    let (inputs, fin) = math_programs(op, axis, per, 7);
+                    let what = format!("{op:?} {axis:?}, {outputs} outputs of {per}");
+                    let input =
+                        |k: usize, n: usize| layout.in_at + (k * per + n) as u64 * TILE_SLOT;
+                    sizes.push(compare(&what, &layout, &inputs, &fin, &input));
+                }
+                assert!(
+                    sizes.windows(2).all(|w| w[0] == w[1]),
+                    "{op:?} {axis:?}, {per} an output: stored words {sizes:?}"
+                );
             }
         }
         // A continuation's chunk: the prior's copy first, then its tiles, outputs
