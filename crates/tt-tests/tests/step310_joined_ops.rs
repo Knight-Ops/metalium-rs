@@ -659,9 +659,10 @@ const CHOSEN: [[i32; 2]; 5] = [[0, 3], [5, 6], [1, 6], [2, 4], [0, 3]];
 /// and traced (planned for residency), one token (decode) and five (a prompt chunk), on one card
 /// (the halves' layout: two halves' `gate` and `up`, 4 routed calls a visit against 6) and on two
 /// cards with the experts dealt by expert (each card's half of both as one op, 2 calls against 3),
-/// against the one card's unjoined layer. Its traces take fewer runs between kept barriers (the
-/// profile's entries a replay pays for); their units' stream entries are printed (`MEASURE`): the
-/// joined op may add a routed rows' break (an empty list) where a unit's next job is another row's.
+/// against the one card's unjoined layer. Its decode traces take fewer runs between kept barriers
+/// (the profile's entries a replay pays for), its chunk traces as many; their units' stream entries
+/// are printed (`MEASURE`): the joined op may add a routed rows' break (an empty list) where a
+/// unit's next job is another row's.
 #[cfg(not(feature = "silicon"))]
 #[test]
 fn the_models_moe_layer_with_gate_and_up_joined_is_the_unjoined_layer_bit_for_bit() {
@@ -706,8 +707,12 @@ fn the_models_moe_layer_with_gate_and_up_joined_is_the_unjoined_layer_bit_for_bi
             calls,
             "{what}, {t} tokens: routed calls"
         );
+        // Fewer runs at a decode step; at a prompt chunk no more. Since residency's slot gap
+        // (f97b3d8) the unjoined chunk keeps no barrier the joined op saved (one card 22 -> 18
+        // runs, two cards 14 -> 12, as the joined op's), and the joined chunk's rows' breaks add
+        // entries (one card 581 against 567, two 431 against 405).
         assert!(
-            joined.ops < unjoined.ops,
+            joined.ops < unjoined.ops || t > 1 && joined.ops == unjoined.ops,
             "{what}, {t} tokens: joined {} runs ({} stream entries), unjoined {} runs ({})",
             joined.ops,
             joined.entries,

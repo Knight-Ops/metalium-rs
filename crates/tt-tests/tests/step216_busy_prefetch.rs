@@ -528,7 +528,10 @@ fn what_a_product_reads_ahead_is_counted_as_its_own() {
 /// row does. Three products of uploaded BF16 rows (no op makes a BF16 activation yet), an
 /// element-wise op of each product's result on the same four units after it, the prefetch on idle
 /// units off: with the busy prefetch on, the capture's run and replays are the ops run fresh, bit
-/// for bit, as with it off; and the later products' lists move ahead of the op before each.
+/// for bit, as with it off; and a later product's list moves ahead on every unit. Each one-row `A`
+/// is packed outside the capture as its twin, so each element-wise op is joined with the product
+/// after it ("sfpu gather + matmul gather"): one op on a unit grows by the moved list, and every op
+/// after it keeps its length and starts at least five entries later.
 #[test]
 fn a_bf16_rows_products_read_their_b_under_the_ops_before_it() {
     with_session(|s| {
@@ -618,19 +621,24 @@ fn a_bf16_rows_products_read_their_b_under_the_ops_before_it() {
         let (off_ranges, on_ranges) = (&ranges[0], &ranges[1]);
         assert_eq!(off_ranges.len(), on_ranges.len(), "the same ops");
         let mut moved = 0;
-        for (a, b) in off_ranges.iter().zip(on_ranges) {
-            for u in 0..4 {
-                let (a, b) = (&a[u], &b[u]);
-                if a.start != a.end && b.len() == a.len() && b.start >= a.start + 5 {
-                    moved += 1;
-                }
+        for u in 0..4 {
+            let grew = (0..off_ranges.len())
+                .find(|&o| on_ranges[o][u].len() > off_ranges[o][u].len())
+                .unwrap_or_else(|| panic!("unit {u}: no op took a moved list"));
+            assert!(
+                grew + 1 < off_ranges.len(),
+                "unit {u}: the list moved into the last op"
+            );
+            for o in grew + 1..off_ranges.len() {
+                let (a, b) = (&off_ranges[o][u], &on_ranges[o][u]);
+                assert!(
+                    a.start != a.end && b.len() == a.len() && b.start >= a.start + 5,
+                    "unit {u}, op {o}: not moved down by the list ahead of it ({a:?} -> {b:?})"
+                );
+                moved += 1;
             }
         }
         println!("BF16 rows: ops moved down by a prefetch moved in ahead of them: {moved}");
-        assert!(
-            moved >= 8,
-            "each later product's list moved ahead on four units: {moved}"
-        );
         for t in w.into_iter().chain(xs) {
             s.free(t).unwrap();
         }
