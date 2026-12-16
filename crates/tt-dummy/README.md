@@ -22,6 +22,12 @@ the build: every value on a dummy is garbage, so generating would mean nothing. 
 card, and is not compiled into a silicon build. Qwen4-35B-A3B's four layers plan in ~41 s on one
 card and ~51 s on two, at ~10 GB of host memory.
 
+**Does it fit?** `cargo xtask plan --filter fits_8192_with_chunks_of_1024 --blocks none` (Qwen4's four
+layers, `Shapes::new(8192, &[1024])`) answered in 9 min (the 1,024-row chunks' eager warm-ups are
+~105 s each on the host): the eight steps capture, and the first 1,024-row chunk is refused for
+room even spread -- unit (7, 5)'s program cache full at 245,680 of 245,760 bytes, `float_matmul`'s
+programs 94 KB of it -- with `Auto`'s blocks (unpinned).
+
 **Block choices.** A dummy's times mean nothing, so measurement is off on its sessions
 (`Session::set_measurement(false)`): a product the block cache has no answer for runs what a failed
 measurement runs (`Auto`'s block; a one-tile-row product unshared) and is listed in `plan.json` as
