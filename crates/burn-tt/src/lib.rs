@@ -41,6 +41,7 @@ mod host;
 mod matmul_mode;
 pub mod mesh_pair;
 mod numerics;
+pub mod opener;
 mod ops;
 mod probe;
 pub mod profile;
@@ -128,8 +129,8 @@ pub use fusion::{
 pub type Tt = TtBackend;
 
 pub use registry::{
-    attach_with, detach, init, refuse_default_engine, reset_default_engine, set_default_engine,
-    EngineFactory, TtConfig,
+    attach_with, attach_with_opener, detach, init, refuse_default_engine, reset_default_engine,
+    set_default_engine, EngineFactory, TtConfig,
 };
 pub use topology::{parse_tiles, tiles_from_env, Topology};
 pub use traffic::{

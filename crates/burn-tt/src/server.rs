@@ -6815,7 +6815,11 @@ pub(crate) fn configure_session<T: tt_device::Transport>(
     Ok(())
 }
 
-pub(crate) fn kmd_engine_with_elementwise(
+/// One card's engine ([`Topology::Single`](crate::Topology::Single)), its session opened by
+/// `opener` (the kernel driver's, [`crate::opener::KmdOpener`], unless a development crate
+/// supplies another).
+pub(crate) fn card_engine_with_elementwise<O: crate::opener::CardOpener>(
+    opener: O,
     device: TtDevice,
     tile: TileChoice,
     route: SrcRoute,
@@ -6824,7 +6828,8 @@ pub(crate) fn kmd_engine_with_elementwise(
     matmul: MatmulMode,
 ) -> impl FnOnce(Serve) -> Result<(), TtError> + Send + 'static {
     move |serve| {
-        let mut session = Session::open_card(device.chip, tt_firmware_images::ROLES, tile)
+        let mut session = opener
+            .open(device.chip, tile)
             .map_err(|e| crate::error::open_error(device.chip, e))?;
         // Tensors live in GDDR (Phase 9). Bit-identical to the host-staged path
         // (`step18_dram_matmul`), so on by default.
@@ -6852,7 +6857,7 @@ pub(crate) fn kmd_engine_with_elementwise(
                 .profile_start()
                 .map_err(|e| TtError::Device(format!("TT_PROFILE: {e}")))?;
         }
-        let mut engine = KmdEngine {
+        let mut engine = CardEngine {
             session: SessionBox(session),
             route,
             fidelity,

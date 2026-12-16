@@ -4984,22 +4984,21 @@ where
 /// The silicon tensor-parallel engine on `cards` (card 0 first): a session on every tile of each,
 /// configured as every silicon engine is (`server::configure_session`), both links found (waiting
 /// up to 10 s for them to come up), the E1 mover started on both ends, and a gather reserve
-/// growing by `TT_TP_RESERVE_TILES` tiles ([`RESERVE_TILES`]) at least.
-pub(crate) fn kmd_tp_engine(
+/// growing by `TT_TP_RESERVE_TILES` tiles ([`RESERVE_TILES`]) at least. Each card's session is
+/// opened, and their links found, by `opener` (the kernel driver's, [`crate::opener::KmdOpener`],
+/// unless a development crate supplies another).
+pub(crate) fn card_tp_engine<O: crate::opener::CardOpener>(
+    opener: O,
     cards: [u16; 2],
     route: SrcRoute,
     fidelity: Fidelity,
 ) -> impl FnOnce(crate::server::Serve) -> Result<(), TtError> + Send + 'static {
-    use tt_device::tlb::WindowKind;
     move |serve| {
         let mut sessions = Vec::new();
         for card in cards {
-            let mut s = Session::open_card(
-                card,
-                tt_firmware_images::ROLES,
-                tt_kernels::session::TileChoice::All,
-            )
-            .map_err(|e| crate::error::open_error(card, e))?;
+            let mut s = opener
+                .open(card, tt_kernels::session::TileChoice::All)
+                .map_err(|e| crate::error::open_error(card, e))?;
             s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
                 .map_err(TtError::from)?;
             crate::server::configure_session(&mut s)?;
@@ -5011,33 +5010,9 @@ pub(crate) fn kmd_tp_engine(
             let [a, b] = &mut sessions[..] else {
                 unreachable!()
             };
-            let (da, db) = (a.device(), b.device());
-            let wa = da.alloc_window(WindowKind::TwoMib).map_err(TtError::from)?;
-            let wb = db.alloc_window(WindowKind::TwoMib).map_err(TtError::from)?;
-            let (ga, gb) = (
-                da.ethernet_grid(&wa).map_err(TtError::from)?,
-                db.ethernet_grid(&wb).map_err(TtError::from)?,
-            );
-            let started = std::time::Instant::now();
-            loop {
-                let found = tt_kernels::link::discover(da, &wa, &ga, db, &wb, &gb)
-                    .map_err(TtError::from)?;
-                if found.len() >= 2 {
-                    break [found[0], found[1]];
-                }
-                if started.elapsed() > std::time::Duration::from_secs(10) {
-                    return Err(TtError::Device(format!(
-                        "tensor parallelism: {} of 2 links between cards {} and {} up after 10 s \
-                         (a link that stays down needs a card reset, `tt-smi -r`)",
-                        found.len(),
-                        cards[0],
-                        cards[1]
-                    )));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
+            opener.links(cards, a, b)?
         };
-        let sessions: [Session<tt_kmd::Kmd>; 2] =
+        let sessions: [Session<O::Transport>; 2] =
             sessions.try_into().map_err(|_| unreachable!()).unwrap();
         let mesh = Mesh::new(sessions, links, tt_firmware_images::ETH_E1)?;
         let tiles = match std::env::var("TT_TP_RESERVE_TILES") {

@@ -5052,6 +5052,32 @@ pub(crate) fn note_measured(
     measurements().insert(q, (choice, times));
 }
 
+/// A question a measurement would have answered ([`BlockQuestion`] or [`ThinQuestion`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Question {
+    Block(BlockQuestion),
+    Thin(ThinQuestion),
+}
+
+fn unanswered() -> std::sync::MutexGuard<'static, Vec<Question>> {
+    static UNANSWERED: std::sync::Mutex<Vec<Question>> = std::sync::Mutex::new(Vec::new());
+    UNANSWERED.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Keep `q` as a question this process left unanswered (`Session::set_measurement` off).
+pub(crate) fn note_unanswered(q: Question) {
+    let mut u = unanswered();
+    if !u.contains(&q) {
+        u.push(q);
+    }
+}
+
+/// Every question the block cache had no answer for while measurement was off
+/// (`Session::set_measurement`), in the order met: each ran what a failed measurement runs.
+pub fn unanswered_questions() -> Vec<Question> {
+    unanswered().clone()
+}
+
 /// Every candidate a measurement timed, with its time in us (the first time where it was timed
 /// again), and the candidates that did not capture: what a choice was made from.
 pub type Trials = (Vec<(BlockChoice, f64)>, Vec<BlockChoice>);

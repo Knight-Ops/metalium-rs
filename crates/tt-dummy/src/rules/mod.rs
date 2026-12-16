@@ -84,7 +84,10 @@ pub(crate) fn on_write(
     }
     if eth::is_eth_tile(tile) {
         let m = tiles.entry(tile).or_default();
-        eth::on_write(m, addr, src, fx);
+        let old = before
+            .get(..4)
+            .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+        eth::on_write(m, old, addr, src, fx);
         return Ok(());
     }
     let m = tiles.entry(tile).or_default();

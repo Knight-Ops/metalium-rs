@@ -1052,6 +1052,9 @@ pub struct Session<T: Transport> {
     reuse: tensor::Reuse,
     /// [`Session::probe_block_scores`].
     block_scores: Option<BlockScores>,
+    /// Whether a block-cache miss is measured ([`Session::set_measurement`]); off, it is recorded
+    /// as unanswered and runs what a failed measurement runs.
+    measurement: bool,
     /// [`Session::set_stream_prefetch_units`].
     stream_prefetch_units: usize,
     /// [`Session::set_prefetch_anchor`].
@@ -3354,6 +3357,7 @@ impl<T: Transport> Session<T> {
             block_stream: tensor::BlockStream::from_env(),
             reuse: tensor::Reuse::Off,
             block_scores: None,
+            measurement: true,
             // `TT_STREAM_PREFETCH_UNITS=<n>`: as `TT_PREFETCH_UNITS`.
             stream_prefetch_units: units_from_env("TT_STREAM_PREFETCH_UNITS", PREFETCH_UNITS),
             // `TT_PREFETCH_ANCHOR=last|own-oldest`: a development knob for
@@ -13388,6 +13392,17 @@ impl<T: Transport> Session<T> {
     /// candidate still runs (a capture is still paused for it), and `scores` maps its block,
     /// reuse and measured time to what is compared, least first. With `Some`, candidates are
     /// measured on ttsim too, whose times say nothing. `None`: the times.
+    /// Whether a product the block cache has no answer for is measured
+    /// ([`tensor::BlockStream::Measured`], on by default). Off, nothing is timed: the question is
+    /// kept as unanswered ([`tensor::unanswered_questions`]) and the product runs what a failed
+    /// measurement leaves it (`Auto`'s block; a one-tile-row product unshared), for the process
+    /// and nowhere else. For a transport whose times mean nothing (a card that executes nothing:
+    /// `tt-dummy`), so that a build there takes the choices a pinned block file gives and no
+    /// others.
+    pub fn set_measurement(&mut self, on: bool) {
+        self.measurement = on;
+    }
+
     pub fn probe_block_scores(&mut self, scores: Option<BlockScores>) {
         self.block_scores = scores;
     }
@@ -13592,6 +13607,11 @@ impl<T: Transport> Session<T> {
         {
             return;
         }
+        if !self.measurement {
+            tensor::note_unanswered(tensor::Question::Thin(q));
+            tensor::note_thin_measured(q, None, Vec::new());
+            return;
+        }
         let _span = crate::startup::span(crate::startup::Stage::Measure);
         // Unshared, `A` pulled, and `K` streamed in one-tile-row blocks where one fits (review
         // D1): a block that does not would time the unshared product again.
@@ -13753,6 +13773,11 @@ impl<T: Transport> Session<T> {
             tensor::note_measured(q, None, None);
             return;
         };
+        if !self.measurement {
+            tensor::note_unanswered(tensor::Question::Block(q));
+            tensor::note_measured(q, Some(first), None);
+            return;
+        }
         let scores = self.block_scores;
         // Unprofiled: the profile mode's stamping and syncs would be what is timed.
         let timed = self.paused(|s| {
