@@ -27,6 +27,9 @@ pub struct Units {
     pub elem: f64,
     /// The relative error of `exp`.
     pub exp: f64,
+    /// A product's alignment error relative to the sum of its terms' magnitudes, whatever `K`
+    /// (the Matrix Unit's group quantum; 0 where terms are rounded alone).
+    pub term: f64,
 }
 
 impl Units {
@@ -36,6 +39,26 @@ impl Units {
         acc: f32::EPSILON as f64 / 2.0,
         elem: f32::EPSILON as f64 / 2.0,
         exp: f32::EPSILON as f64,
+        term: 0.0,
+    };
+
+    /// The card under the reference contract (HiFi4, F32 operands, `tt_tests::matrix_unit`'s
+    /// measured group adder, `docs/learnings/silicon-operating-notes.md` "Matmul accumulation"):
+    /// - inputs: `A` read with 10 fraction bits and `B` with 9 (TF32 slices, truncated): `2^-9`;
+    /// - each 8-term group of a phase aligned to `2^(e_max - 10)`, each term rounded to half of
+    ///   it: at most `8 2^(e_max - 11) <= 2^-8 max |ab|` a group in the high-slice phase, and
+    ///   `2^-5`, `2^-7`, `2^-12` of that in the three low-slice phases (their exponents 5, 7 and
+    ///   12 lower): `term = 2^-8 (1 + 2^-4)`, against the group's and so the product's term sum;
+    /// - an ulp of `Dst` an add (`acc = 2^-23`, at most `K` adds);
+    /// - element-wise operations (the SFPU's and the F32 scan's) within an ulp (`2^-23`), `exp`
+    ///   within `tt_kernels::sfpu::ops::EXP_BOUND` (1.3e-7; restated here, tt-models does not
+    ///   depend on tt-kernels).
+    pub const CARD_HIFI4: Units = Units {
+        input: 1.0 / 512.0,
+        acc: f32::EPSILON as f64,
+        elem: f32::EPSILON as f64,
+        exp: 1.3e-7,
+        term: (1.0 + 1.0 / 16.0) / 256.0,
     };
 }
 
@@ -101,7 +124,9 @@ impl Bounded {
     pub fn matmul(&self, b: &Self, u: Units) -> Self {
         assert_eq!(self.cols, b.rows, "a product's inner sizes");
         let k = self.cols;
-        let grow = (1.0 + u.input.max(F64_UNIT)).powi(2) * (1.0 + gamma(k, u.acc.max(F64_UNIT)));
+        let grow = (1.0 + u.input.max(F64_UNIT)).powi(2)
+            * (1.0 + gamma(k, u.acc.max(F64_UNIT)))
+            * (1.0 + u.term);
         let mut out = Self::zeros(self.rows, b.cols);
         for r in 0..self.rows {
             for c in 0..b.cols {

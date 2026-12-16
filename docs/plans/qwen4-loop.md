@@ -1179,6 +1179,17 @@ cancellation): at Qwen4's head shape it resolves one row's decay moved by ~3e-3,
 version swapped Burn's mask convention (`triu_mask` is true *outside* the upper triangle) and failed by the output's
 own size even at blocks of 1.
 
+*Wired and on ttsim* (2026-12-16): `GatedDeltaNet::forward` takes the block; Qwen4 sets 64 with the performance
+contract (the card's model and flex's emulation of it); decode and the reference contract keep the token-at-a-time
+rule. Flex: the toy's eager and fixed-schedule tokens equal the token-at-a-time model's, logits within 3e-7. Gate
+`step341_chunkwise_delta_rule` (ttsim): every op routes (masks and identity from `arange`, no upload in a capture), and
+the card's result lies within the rigorous bound with the card's units (`Units::CARD_HIFI4`, from the measured group
+adder) at 1-3% of it. **That bound has no resolution on the card:** the group adder's worst case (`2^-8` of a
+product's term sum) compounded through ~10 chained products with cancellation puts its median at 1-4x the value,
+while the card's error is ~0.1%, so no perturbation short of a gross one exceeds it. The form is established instead
+by the flex test's tight bound and controls (the algorithm), each op's own gate (ADR 0008, per-op bounds), and the
+whole model against HuggingFace on the card (`silicon_tp_qwen4`). Card timing and that check wait for the cards.
+
 **Gates:** the flex test (WY against sequential, bound); card 0, a DeltaNet layer's chunk against flex within the
 card's bound (step305's four layers include three DeltaNets); `silicon_tp_qwen4` whole model against HuggingFace, top-1
 not below today's 94.53% (its references come from HF's own WY prefill); conformance and step12_mnist only if
