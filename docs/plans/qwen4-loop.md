@@ -881,3 +881,53 @@ Bits are unchanged by construction: the same programs on other units.
 - step time worse by 0.5% or more on either model with nothing gained in room;
 - or room gained but a step worse by 1% or more: then option (a), shrinking the culprits' programs, stays the only
   lever, and the mid-replay restore (c) is next.
+
+### 6.10 6.9 measured: spread kept, but only for a capture refused for room (2026-12-16)
+
+**As built** (`7385a4d`, then `d65279e`): per segment, not per op. Products, attention, mesh, linked, joined and
+dense-packing ops stay at unit 0 and each seeds a segment. The ops up to the next such op start at one unit, a hash of
+the seeding op, inside the last product's units. A segment's ops so share their units, which keeps their barriers
+prunable. Hashing each op separately broke barrier pruning and prefetch on ttsim.
+
+**Room.** The four-layer QSA `Chunk(16, 128)` with the router op, refused at 245,504 B dealt from unit 0, fits dealt
+spread: step305 traced selection PASS (run `1797379190`, card 0). Inkling's flash `Chunk{c:8,len:4096}` beside
+`[Step(64), Step(4096), Fresh]`, refused with 238,864 B of its own programs on NoC0(1, 2) (meter run `1797382910`),
+fits too: run `1797384041`, tokens unchanged, decode at 4,096 90.13 ms, 4,080-token prefill 205.5 s (metalium-rs-77;
+no switch-off arm, since that one cannot build).
+
+**Speed** (ABBA `deal-hashed`, B = spread for every capture, Qwen4 two cards, performance contract, router op on):
+
+| | B (spread) | A (unit 0) | delta |
+|---|--:|--:|--:|
+| decode step (ms) | 59.398 / 59.074 | 58.939 / 58.851 | +0.341 (+0.58%), spreads overlap |
+| prefill of 56 tokens (ms) | 1157.5 / 1155.5 | 1159.5 / 1159.7 | -3.1 (-0.27%) |
+| decode trace, unit 0's entries (max a unit) | 73,742 | 83,184 | -11% |
+| decode trace, programs max | 232 | 334 | -31% |
+
+Runs `1797380944`, `1797381482`, `1797381986`, `1797382409`. By the kill line it survives (room gained, step < 1%
+worse), but it costs where traces fit anyway. The likely cause is the streamed and busy weight prefetch: they assume
+the ops between products sit on the first units, and lose units the moved ops now occupy.
+
+**Kept as:** `Session::set_spread_capture`, off by default (the env switch is deleted). A capture whose own programs
+fill a unit is refused typed (`TraceError::ProgramsCrowded` / `TtError::ProgramsCrowded`).
+`TracedInference::capture_pass_packed` takes it again spread, as it takes a `ProgramsScattered` capture again cleared,
+and remembers the graph's key, so its cached and planned passes start spread. Traces that fit (Qwen4 decode, Inkling's
+56-token and 64-position schedules) keep today's schedule exactly, so no speed ABBA applies to them.
+
+**Fixed on the way:** an op with fewer jobs than its spread, dealt past unit 0, now spans only its jobs' units. Before,
+`first + spread > n` sent it back to unit 0, so the prototype moved fewer ops than intended (and fewer than Inkling's
+probe 2 measured).
+
+**Gates:**
+- `step340_spread_capture` (ttsim, new): unit 0's cache is cut between the two footprints. Dealt from unit 0, the
+  capture is refused as crowded; dealt spread, it is kept, bit for bit. It was watched failing on the width bug.
+- step177, step235, step324, step34 and step205 pass on ttsim (step205 with metalium-rs-77's `f021426`, a stale count).
+- step216 `a_bf16_rows_products_read_their_b_under_the_ops_before_it` and step310
+  `the_models_moe_layer_with_gate_and_up_joined_is_the_unjoined_layer_bit_for_bit` fail on ttsim already on `978bb39`
+  (the inkling-loop merge), before the router op and 6.9. They were sent to metalium-rs-77.
+- Card 0, on `7c88784`: step305 6/6 (run `1797393718`). The traced selection was refused as crowded dealt from unit 0 (200,480 B of its own programs there when `argmax/row` was refused), captured again spread, and passed. step324 products 5/5 (run `1797394121`).
+
+**Next:** the two-card long-context baseline (8,192 cache; 1,024 / 3,968 / 8,000 prompts; 128 new). Its `Step(4096)`
+and `Step(8192)` captures should now retry spread instead of failing. If a spread capture still refuses, the meter
+names the fixed ops that fill unit 0, and (a), shrinking those programs, or (c), restoring programs mid-replay, is
+next.

@@ -23,3 +23,9 @@ date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
 2026-12-15 16:40		baa8e5738be4+dirty		gate	conformance		gate set full						PASS	target/perfloop/gates-full/conformance.log
 2026-12-15 18:21	1797358919	baa8e5738be4+dirty		gate	step305_qwen4		slice A landing: rerun after the report fix (delta rule charges its uploads), card reset first						PASS 4/4	target/silicon/1797358919.log
 2026-12-15 18:25	1797359106	baa8e5738be4+dirty		gate	step260_qwen35		slice A landing: rerun after the report fix						PASS 2/2	target/silicon/1797359106.log
+2026-12-16 00:38	1797380944	7385a4d4520e	two	abba	deal-hashed	B	6.9: ops dealt from a segment's hashed start unit (router branch, row_products on)	TT_DEAL_HASHED=1	59.398	59.162	63.017	93	PASS	target/perfloop/deal-hashed/two-B-abba.log
+2026-12-16 00:46	1797381482	7385a4d4520e	two	abba	deal-hashed	A	6.9: ops dealt from a segment's hashed start unit (router branch, row_products on)	TT_DEAL_HASHED=0	58.939	58.784	59.039	93	PASS	target/perfloop/deal-hashed/two-A-abba.log
+2026-12-16 00:53	1797381986	7385a4d4520e	two	abba	deal-hashed	A	6.9: ops dealt from a segment's hashed start unit (router branch, row_products on)	TT_DEAL_HASHED=0	58.851	58.674	60.726	93	PASS	target/perfloop/deal-hashed/two-A-abba-2.log
+2026-12-16 01:00	1797382409	7385a4d4520e	two	abba	deal-hashed	B	6.9: ops dealt from a segment's hashed start unit (router branch, row_products on)	TT_DEAL_HASHED=1	59.074	58.959	59.529	93	PASS	target/perfloop/deal-hashed/two-B-abba-2.log
+2026-12-16 04:01	1797393718	7c88784		gate	step305_qwen4		6.10: spread on refusal; traced QSA refused crowded, retried spread						PASS 6/6	target/silicon/1797393718.log
+2026-12-16 04:08	1797394121	7c88784		gate	step324_route::products		6.10: spread on refusal						PASS 5/5	target/silicon/1797394121.log

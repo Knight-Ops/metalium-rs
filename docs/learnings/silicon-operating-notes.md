@@ -1896,6 +1896,14 @@ binds the next model this size:
   programs grow with its width: one `[1, 2304] @ [2304, 147456]` product a layer filled it in two
   layers (244 KB). Products of one shape share their programs across layers: chunks of 32 experts
   fit the whole 24-layer model's step and chunk traces.
+- **Unit 0 holds every distinct program of a trace** (2026-12-16, qwen4-loop 6.9): ops are dealt from
+  the first unit, so unit 0 runs a part of every op and fills first. Qwen4's four-layer QSA chunk
+  (245,504 B) and Inkling's flash `Chunk{c:8,len:4096}` (238,864 B of its own programs, run
+  `1797382910`) were refused there. The program meter (`tt_kernels::session::program_meter`, named in
+  every refusal) gives the unit's bytes by op. A capture refused that way is typed
+  `ProgramsCrowded`, and burn-tt captures it again with the ops between products dealt from a hashed
+  start unit (`Session::set_spread_capture`). Both refused captures fit spread (runs `1797393718`,
+  `1797384041`). Spreading every capture costs Qwen4's decode 0.58%, so it is used only on refusal.
 - **A capture holds every intermediate until it ends** unless capture reuse is on
   (`burn_tt::set_capture_reuse`), and a one-row decode tensor is whole 32-row tiles: a `[1, 36864]`
   activation is 4.7 MB. A ~6,600-op step filled GDDR by its 301st op without reuse; with it the

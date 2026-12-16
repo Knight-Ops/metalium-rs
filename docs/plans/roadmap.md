@@ -466,7 +466,8 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   id over two cards. Phases 0-5 done (2026-12-05): the host model holds to `transformers` (40 layers, logits within
   1.5e-5); on card 0 the first four layers run eagerly and traced (`step305_qwen4`); all 40 layers decode on two cards
   traced at **82 ms a step**, top-1 94.5% / top-5 100% against HuggingFace (`silicon_tp_qwen4`). Open: QSA past 2,051
-  tokens (phase 6), speed (phase 7: op count, ~2 ms a layer), attention split by heads on two cards.
+  tokens (phase 6: built and gated on card 0's first four layers, 2026-12-16; a capture that crowds unit 0's
+  program cache is taken again spread, [qwen4-loop.md](qwen4-loop.md) 6.10; the long-context baseline next), speed (phase 7: op count, ~2 ms a layer), attention split by heads on two cards.
   **Loop 2 ([qwen4-loop.md](qwen4-loop.md) section 6, 2026-12-15):** **62.7 ms a step** on two cards (the delta rule
   as one op, -13.57%; prefill -8.9%); the n-gram lookup's cold rows 4.5 -> 0.18 ms a step; the prompt's rows
   prefetched when a prefill starts (cold 56-token prefill -1.52%, 1,304 -> 1,284 ms); ~59.2 ms a step since the
