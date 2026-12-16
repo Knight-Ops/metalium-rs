@@ -1,6 +1,9 @@
 # Slice 9: prefill experts grouped by expert, and chunks of hundreds of rows (spec, 2026-12-16)
 
-Status: **spec, awaiting the owner's sign-off.** The owner asked for it on 2026-12-16 ("until we can have acceptable
+Status: **approved 2026-12-16** (owner: "I approve the spec"). D1 is resolved in favour of (A), and the owner dropped
+bit-for-bit exactness under the performance contract the same day ([ADR 0008](../../adr/0008-the-performance-contract-is-held-to-the-base-model-not-to-bits.md)):
+results are held to the base model (teacher-forced top-1/top-5, PCC) and stay deterministic run to run; (B) is not
+built. Was: spec, awaiting the owner's sign-off. The owner asked for it on 2026-12-16 ("until we can have acceptable
 prefill, the system is totally useless"). Crates: `tt-kernels` (one new op, one mover record, the mesh exchange's
 capacity), `burn-tt` (routing), `tt-models` (`moe.rs`'s prefill path). One numeric decision is the owner's (D1).
 
