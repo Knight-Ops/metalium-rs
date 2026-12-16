@@ -47,11 +47,6 @@ const TTINSN_IMAGE: &str = "ttinsn_t1";
 
 const TARGET: &str = "riscv32im-unknown-none-elf";
 
-/// The opt-level of the profiling firmware set (`profile` feature): `s`, for room. Measured
-/// 2026-12-16 (`cargo xtask fw-size`): `dm_b` 36 bytes free at 3, 7,272 at `s` (6,992 at `z`), every
-/// profiling image at least 696. Shared with `xtask fw-size`, which builds the sets as this does.
-const PROFILE_OPT_LEVEL: &str = "s";
-
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let firmware_dir = manifest.parent().unwrap().join("tt-firmware");
@@ -99,11 +94,6 @@ fn main() {
         {
             cmd.env_remove(key);
         }
-    }
-    // The profiling set is optimized for size (`PROFILE_OPT_LEVEL`): its stamping filled `dm_b`'s
-    // slot to 36 bytes at opt-level 3. The shipped (safe) set keeps the profile's opt-level 3.
-    if features.contains(&"profile") {
-        cmd.env("CARGO_PROFILE_RELEASE_OPT_LEVEL", PROFILE_OPT_LEVEL);
     }
     let status = cmd
         .status()
