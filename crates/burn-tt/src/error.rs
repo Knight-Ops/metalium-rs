@@ -261,15 +261,42 @@ impl From<SessionError> for TtError {
     }
 }
 
+/// A card's refusal inside a mesh, its text led by `at`: a capture refused for program room stays
+/// typed, so `TracedInference` takes it again on every card as it does on one (on two cards the
+/// refusal came as text, and Qwen4's `Step(4096)` failed instead of being taken again,
+/// 2026-12-16); anything else is the device's text.
+fn on_card(at: String, error: TensorError) -> TtError {
+    use tt_kernels::trace::TraceError;
+    match error {
+        TensorError::Trace(TraceError::ProgramsScattered(detail)) => TtError::ProgramsScattered {
+            detail: format!("{at}{detail}"),
+        },
+        TensorError::Trace(TraceError::ProgramsCrowded(detail)) => TtError::ProgramsCrowded {
+            detail: format!("{at}{detail}"),
+        },
+        other => TtError::Device(format!("{at}{other}")),
+    }
+}
+
 impl From<tt_kernels::mesh_trace::MeshTraceError> for TtError {
     fn from(e: tt_kernels::mesh_trace::MeshTraceError) -> Self {
-        TtError::Device(e.to_string())
+        match e {
+            tt_kernels::mesh_trace::MeshTraceError::Session { chip, op, error } => {
+                on_card(format!("mesh trace: chip {chip} {op}: "), error)
+            }
+            other => TtError::Device(other.to_string()),
+        }
     }
 }
 
 impl From<tt_kernels::mesh::MeshError> for TtError {
     fn from(e: tt_kernels::mesh::MeshError) -> Self {
-        TtError::Device(format!("tensor-parallel mesh: {e}"))
+        match e {
+            tt_kernels::mesh::MeshError::Tensor { card, error } => {
+                on_card(format!("tensor-parallel mesh: card {card}: "), error)
+            }
+            other => TtError::Device(format!("tensor-parallel mesh: {other}")),
+        }
     }
 }
 
@@ -358,6 +385,28 @@ mod tests {
         let crowded: TtError =
             TensorError::Trace(tt_kernels::trace::TraceError::ProgramsCrowded("x".into())).into();
         assert_eq!(crowded, TtError::ProgramsCrowded { detail: "x".into() });
+        // A card's refusal inside a mesh stays typed, led by the card.
+        let on_card: TtError = tt_kernels::mesh::MeshError::Tensor {
+            card: 1,
+            error: TensorError::Trace(tt_kernels::trace::TraceError::ProgramsScattered("x".into())),
+        }
+        .into();
+        assert_eq!(
+            on_card,
+            TtError::ProgramsScattered {
+                detail: "tensor-parallel mesh: card 1: x".into()
+            }
+        );
+        let in_trace: TtError = tt_kernels::mesh_trace::MeshTraceError::Session {
+            chip: 0,
+            op: "could not end a capture",
+            error: TensorError::Trace(tt_kernels::trace::TraceError::ProgramsCrowded("x".into())),
+        }
+        .into();
+        assert!(
+            matches!(in_trace, TtError::ProgramsCrowded { .. }),
+            "{in_trace}"
+        );
     }
 
     #[test]
