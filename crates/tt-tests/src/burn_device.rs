@@ -734,6 +734,33 @@ fn sim_chips_factory(
             self.buffers
                 .matmul_routed_many(&mut self.session, a, bs, ids, row_k, block, mode, f)
         }
+        fn matmul_grouped(
+            &mut self,
+            a: burn_tt::BufferId,
+            b: burn_tt::BufferId,
+            pid: burn_tt::BufferId,
+            block: usize,
+            mode: tt_kernels::tensor::Routed,
+            fidelity: Option<tt_kernels::matmul::Fidelity>,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            let f = fidelity.unwrap_or(self.config.fidelity);
+            self.buffers
+                .matmul_grouped(&mut self.session, a, b, pid, block, mode, f)
+        }
+        fn route_pages(
+            &mut self,
+            ids: burn_tt::BufferId,
+            experts: usize,
+            halves: bool,
+        ) -> Result<Vec<(burn_tt::BufferId, [usize; 2])>, TtError> {
+            self.buffers.route_pages(
+                &mut self.session,
+                ids,
+                experts,
+                tt_kernels::route::Unused::LastExpert,
+                halves.then_some(experts / 2),
+            )
+        }
         fn scan(
             &mut self,
             a: burn_tt::BufferId,

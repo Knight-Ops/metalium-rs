@@ -1,0 +1,320 @@
+//! A prompt chunk's routed experts grouped by expert (slice 9, `tt_models::moe::grouped_experts`;
+//! `docs/plans/inkling-codesign-loop/slice-9-grouped-experts.md`, ADR 0008's performance
+//! contract): the route table (`burn_tt::route_pages`), each page's tokens gathered, `gate`, `up`
+//! and `down` streamed once a page (`burn_tt::matmul_grouped`), and each token's picks' partials
+//! added in ascending id.
+//!
+//! The claims, on ttsim:
+//! - **One card.** The grouped layer is, bit for bit, the sum over a token's picks in order
+//!   (ascending id, from the first) of the routed layer of that one pick (`routed_experts` with
+//!   `k` = 1: the pick's `gate`, `up`, activation, weight and `down`, its `K` chain within its
+//!   expert from zero), at 37 tokens (two tile rows of pages' sources, a ragged last), plain
+//!   layout. The routed layer of all `k` picks (one `down` chain over the token's blocks) has
+//!   other bits, which shows the grouped form ran.
+//! - **Two cards.** With the experts dealt by expert over ttsim's two chips (`burn_tt::tp`, the
+//!   halves' layout), the grouped layer is one card's grouped layer over the halves' layout bit for
+//!   bit: each card sums its own picks in order (the other card's picks its zero row), then the
+//!   cards' sums, card 0's first.
+//!
+//! Negative control: the oracle with the picks added in reverse order differs, so the order is
+//! what the gate pins.
+
+#![cfg(not(feature = "silicon"))]
+
+use burn::tensor::activation::silu;
+use burn::tensor::{Int, Tensor, TensorData};
+use tt_kernels::session::{Session, TileChoice};
+use tt_models::moe::{routed_experts, set_grouped_rows, DenseExperts, ExpertLayout, Routing};
+use tt_tests::tp::fractions;
+use tt_ttsim::{fork_scope, LibTtsim, Simulator};
+
+const EXPERTS: usize = 8;
+const K: usize = 4;
+const FF: usize = 64;
+const HIDDEN: usize = 96;
+const TOKENS: usize = 37;
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+/// Each token's `K` distinct experts, ascending, from a fixed pseudo-random draw.
+fn chosen() -> Vec<i32> {
+    let mut s: u64 = 0x9e37_79b9;
+    let mut out = Vec::new();
+    for _ in 0..TOKENS {
+        let mut row: Vec<i32> = Vec::new();
+        while row.len() < K {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let e = ((s >> 33) % EXPERTS as u64) as i32;
+            if !row.contains(&e) {
+                row.push(e);
+            }
+        }
+        row.sort();
+        out.extend(row);
+    }
+    out
+}
+
+/// The experts' matrices, `[HIDDEN, blocks FF]` (`gate`, `up`) and `[blocks FF, HIDDEN]`
+/// (`down`); with `halves` each half closed by a zero block (`[E0..h, Z, Eh..E, Z]`).
+fn matrices(halves: bool) -> [(Vec<f32>, [usize; 2]); 3] {
+    let blocks = EXPERTS + if halves { 2 } else { 0 };
+    let expert_of = |b: usize| -> Option<usize> {
+        if !halves {
+            return Some(b);
+        }
+        let h = EXPERTS / 2;
+        match b {
+            b if b < h => Some(b),
+            b if b == h || b == EXPERTS + 1 => None,
+            b => Some(b - 1),
+        }
+    };
+    let cols = |seed: u64| {
+        let v = fractions(seed, HIDDEN * EXPERTS * FF);
+        let mut out = vec![0.0f32; HIDDEN * blocks * FF];
+        for r in 0..HIDDEN {
+            for b in 0..blocks {
+                if let Some(e) = expert_of(b) {
+                    for c in 0..FF {
+                        out[r * blocks * FF + b * FF + c] = v[r * EXPERTS * FF + e * FF + c];
+                    }
+                }
+            }
+        }
+        (out, [HIDDEN, blocks * FF])
+    };
+    let down = {
+        let v = fractions(33, EXPERTS * FF * HIDDEN);
+        let mut out = vec![0.0f32; blocks * FF * HIDDEN];
+        for b in 0..blocks {
+            if let Some(e) = expert_of(b) {
+                for r in 0..FF {
+                    for c in 0..HIDDEN {
+                        out[(b * FF + r) * HIDDEN + c] = v[(e * FF + r) * HIDDEN + c];
+                    }
+                }
+            }
+        }
+        (out, [blocks * FF, HIDDEN])
+    };
+    [cols(31), cols(32), down]
+}
+
+fn experts<B: burn::tensor::backend::Backend>(halves: bool, d: &B::Device) -> DenseExperts<B> {
+    let [g, u, w] =
+        matrices(halves).map(|(v, dims)| Tensor::<B, 2>::from_data(TensorData::new(v, dims), d));
+    DenseExperts::new(g, u, w)
+}
+
+fn layout(halves: bool) -> ExpertLayout {
+    ExpertLayout {
+        experts: EXPERTS,
+        ff: FF,
+        halves,
+    }
+}
+
+fn routing<B: burn::tensor::backend::Backend>(d: &B::Device) -> Routing<B> {
+    Routing {
+        ids: Tensor::<B, 2, Int>::from_data(TensorData::new(chosen(), [TOKENS, K]), d),
+        weights: Tensor::<B, 2>::from_data(
+            TensorData::new(fractions(34, TOKENS * K), [TOKENS, K]),
+            d,
+        ),
+        experts: EXPERTS,
+    }
+}
+
+fn x_in<B: burn::tensor::backend::Backend>(d: &B::Device) -> Tensor<B, 2> {
+    Tensor::<B, 2>::from_data(
+        TensorData::new(fractions(35, TOKENS * HIDDEN), [TOKENS, HIDDEN]),
+        d,
+    )
+}
+
+fn act<B: burn::tensor::backend::Backend>(g: Tensor<B, 2>, u: Tensor<B, 2>) -> Tensor<B, 2> {
+    silu(g) * u
+}
+
+/// The layer grouped by expert.
+fn grouped<B: burn::tensor::backend::Backend>(
+    e: &DenseExperts<B>,
+    halves: bool,
+    d: &B::Device,
+) -> Vec<f32> {
+    set_grouped_rows(1);
+    let y = routed_experts(layout(halves), e, x_in::<B>(d), &routing::<B>(d), &act::<B>)
+        .expect("the card takes the grouped layer");
+    set_grouped_rows(usize::MAX);
+    y.try_into_data()
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .to_vec::<f32>()
+        .unwrap()
+}
+
+/// The oracle: the routed layer of each pick alone, added in `order`.
+fn per_pick<B: burn::tensor::backend::Backend>(
+    e: &DenseExperts<B>,
+    order: &[usize],
+    d: &B::Device,
+) -> Vec<f32> {
+    set_grouped_rows(usize::MAX);
+    let r = routing::<B>(d);
+    let mut y: Option<Tensor<B, 2>> = None;
+    for &j in order {
+        let one = Routing {
+            ids: r.ids.clone().narrow(1, j, 1),
+            weights: r.weights.clone().narrow(1, j, 1),
+            experts: EXPERTS,
+        };
+        let p = routed_experts(layout(false), e, x_in::<B>(d), &one, &act::<B>)
+            .expect("the routed layer");
+        y = Some(match y {
+            None => p,
+            Some(s) => s + p,
+        });
+    }
+    y.unwrap().into_data().to_vec::<f32>().unwrap()
+}
+
+fn device_config() -> tt_tests::burn_device::Config {
+    tt_tests::burn_device::Config {
+        tiles: Some(TileChoice::Count(12)),
+        budget: 1 << 40,
+        ..Default::default()
+    }
+}
+
+/// A file the forked children hand results back through, named by the parent's process (the
+/// first call, made in the parent, fixes it).
+fn saved(name: &str) -> std::path::PathBuf {
+    static PARENT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let parent = *PARENT.get_or_init(std::process::id);
+    std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("step352_{name}_{parent}.bin"))
+}
+
+fn save(name: &str, v: &[u32]) {
+    let bytes: Vec<u8> = v.iter().flat_map(|w| w.to_le_bytes()).collect();
+    std::fs::write(saved(name), bytes).unwrap();
+}
+
+fn load(name: &str) -> Vec<u32> {
+    let b = std::fs::read(saved(name)).unwrap();
+    let _ = std::fs::remove_file(saved(name));
+    b.chunks(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+#[test]
+fn on_one_card_the_grouped_layer_is_each_picks_routed_layer_added_in_order() {
+    tt_tests::burn_device::with_device(device_config(), |d| {
+        type B = burn_tt::TtBackend;
+        let e = experts::<B>(false, &d);
+        let got = grouped::<B>(&e, false, &d);
+        assert!(got.iter().any(|&v| v != 0.0), "a result");
+        let order: Vec<usize> = (0..K).collect();
+        let want = per_pick::<B>(&e, &order, &d);
+        assert_eq!(
+            bits(&got),
+            bits(&want),
+            "the picks' partials added in order"
+        );
+        // Negative control: the picks added in reverse order differ somewhere.
+        let reversed: Vec<usize> = (0..K).rev().collect();
+        let other = per_pick::<B>(&e, &reversed, &d);
+        assert_ne!(bits(&got), bits(&other), "the order is pinned");
+        // The grouped form ran: the routed layer of all `k` picks (`routed_experts`' other form,
+        // one `down` chain over a token's blocks) has other bits.
+        set_grouped_rows(usize::MAX);
+        let routed = routed_experts(
+            layout(false),
+            &e,
+            x_in::<B>(&d),
+            &routing::<B>(&d),
+            &act::<B>,
+        )
+        .expect("the routed layer")
+        .into_data()
+        .to_vec::<f32>()
+        .unwrap();
+        assert_ne!(bits(&got), bits(&routed), "the grouped form ran");
+        println!("MEASURE grouped experts: {TOKENS} tokens, {K} picks, one card, bit for bit");
+    });
+}
+
+#[test]
+fn on_two_cards_the_grouped_layer_is_one_cards_halves_layer() {
+    let _ = saved("");
+    tt_tests::burn_device::with_device(device_config(), |d| {
+        type B = burn_tt::TtBackend;
+        let e = experts::<B>(true, &d);
+        save("one_card", &bits(&grouped::<B>(&e, true, &d)));
+    });
+    let oracle = load("one_card");
+    if let Err(err) = fork_scope(|| {
+        let d = burn_tt::TtDevice::new(0);
+        let _guard = attach_tp();
+        type B = burn_tt::Tt;
+        let e = experts::<B>(true, &d);
+        for m in e.matrices() {
+            let dim = if std::ptr::eq(m, e.matrices()[2]) {
+                0
+            } else {
+                1
+            };
+            burn_tt::tp::place_experts(&m.val(), dim, EXPERTS).expect("dealt");
+        }
+        let got = bits(&grouped::<B>(&e, true, &d));
+        assert_eq!(got, oracle, "two cards: one card's halves layer");
+    }) {
+        panic!("{err}");
+    }
+}
+
+/// The tensor-parallel engine over ttsim's two chips, attached as Burn device 0 (`step302`'s).
+fn attach_tp() -> burn_tt::AttachGuard {
+    use burn_tt::tp::TpEngine;
+    use tt_device::Device;
+    use tt_isa::eth::Ethernet;
+    use tt_kernels::link::Link;
+    use tt_kernels::matmul::{Fidelity, SrcRoute};
+    use tt_kernels::mesh::Mesh;
+    const LINKS: [(u8, u8); 2] = [(2, 12), (15, 5)];
+    burn_tt::attach(burn_tt::TtDevice::new(0), |serve| {
+        let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path())
+            .map_err(|e| burn_tt::TtError::Device(e.to_string()))?;
+        let sessions: Vec<Session<LibTtsim<'_>>> = sim
+            .transports()
+            .into_iter()
+            .map(|t| {
+                let mut s = Session::open(
+                    Device::open(t).unwrap(),
+                    tt_firmware_images::ROLES,
+                    TileChoice::Count(12),
+                    |_, _| Ok(None),
+                )
+                .unwrap();
+                s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+                    .unwrap();
+                s
+            })
+            .collect();
+        let sessions = sessions.try_into().ok().unwrap();
+        let t = |x| Ethernet::FULL.tile(x).unwrap();
+        let links = LINKS.map(|(a, b)| Link { a: t(a), b: t(b) });
+        let mesh = Mesh::new(sessions, links, tt_firmware_images::ETH_E1)
+            .map_err(|e| burn_tt::TtError::Device(e.to_string()))?;
+        let mut engine =
+            TpEngine::new(mesh, SrcRoute::Tf32FromFp32, Fidelity::HiFi4, 1 << 40, 1024)?;
+        serve.serve(&mut engine);
+        Ok(())
+    })
+    .unwrap()
+}

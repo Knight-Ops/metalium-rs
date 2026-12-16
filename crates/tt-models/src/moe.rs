@@ -356,16 +356,32 @@ pub fn dense_experts<B: Backend>(
 }
 
 /// The fewest rows [`routed_experts`] takes grouped by expert ([`grouped_experts`]); below it, a
-/// row's experts stream once a row. `TT_GROUPED_ROWS` overrides it while slice 9 measures where
-/// the grouped form starts to win (a development knob: deleted, or its value fixed, at landing).
+/// row's experts stream once a row. `TT_GROUPED_ROWS` sets it while slice 9 measures where the
+/// grouped form starts to win (off by default; a development knob, deleted or its value fixed at
+/// landing); [`set_grouped_rows`] for gates.
 fn grouped_rows() -> usize {
-    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *ROWS.get_or_init(|| {
-        std::env::var("TT_GROUPED_ROWS")
+    use std::sync::atomic::Ordering::Relaxed;
+    static FROM_ENV: std::sync::Once = std::sync::Once::new();
+    FROM_ENV.call_once(|| {
+        if let Some(v) = std::env::var("TT_GROUPED_ROWS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(usize::MAX)
-    })
+        {
+            GROUPED_ROWS.store(v, Relaxed);
+        }
+    });
+    GROUPED_ROWS.load(Relaxed)
+}
+
+static GROUPED_ROWS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// Set the fewest rows [`routed_experts`] groups by expert (`usize::MAX`: never), process-wide,
+/// for gates that compare the two forms.
+#[doc(hidden)]
+pub fn set_grouped_rows(rows: usize) {
+    let _ = grouped_rows();
+    GROUPED_ROWS.store(rows, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A prompt chunk's routed experts **grouped by expert** (slice 9,
@@ -414,17 +430,30 @@ pub fn grouped_experts<B: Backend>(
     let d = burn_tt::matmul_grouped(&h, &down, &pages.ids, block, Routed::Rows)?;
     debug_assert_eq!(d.dims()[0], p32);
     // A token's picks in order (ascending ids): each its partial's row, a pick not on this card
-    // its zero row (the last page, always unused).
-    let mut y: Option<Tensor<B, 2>> = None;
-    for j in 0..k {
-        let rows = slots.clone().narrow(1, j, 1).reshape([t]);
-        let r = d.clone().select(0, rows);
-        y = Some(match y {
-            None => r,
-            Some(s) => s + r,
-        });
+    // its zero row (the last slot, always unused).
+    let sum = |slots: Tensor<B, 2, Int>| {
+        let mut y: Option<Tensor<B, 2>> = None;
+        for j in 0..k {
+            let rows = slots.clone().narrow(1, j, 1).reshape([t]);
+            let r = d.clone().select(0, rows);
+            y = Some(match y {
+                None => r,
+                Some(s) => s + r,
+            });
+        }
+        y
+    };
+    if layout.halves && cards < 2 {
+        // The two cards' oracle on one: each half's picks summed as its card sums them (the
+        // other half's picks its zero row), then the halves, the first's first.
+        let held = (layout.experts / 2) as i32;
+        let past = routing.ids.clone().greater_equal_elem(held);
+        let unused = (p32 - 1) as i32;
+        let first = slots.clone().mask_fill(past.clone(), unused);
+        let second = slots.mask_fill(past.bool_not(), unused);
+        return Some(sum(first)? + sum(second)?);
     }
-    burn_tt::sum_cards(&y?)
+    burn_tt::sum_cards(&sum(slots)?)
 }
 
 /// `0`: on (the default); `1`: off; `2`: on ([`probe_moe_joined`]).
