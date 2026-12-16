@@ -1090,3 +1090,75 @@ captures).
 
 **Next:** 16-row chunks as the 8,192 cache's default; the 6 ms level above; QSA's top-k / cumsum at long context; the
 chunkwise (WY) delta rule, pending the owner (ADR 0006 amendment).
+
+### 6.13 Prefill that scales: the per-row costs first, then large chunks (plan, 2026-12-16)
+
+**The owner's ask** (2026-12-16): 211.6 s for 8,000 tokens is unusable; prefill needs much larger chunks. **Owner
+decision, same day:** the chunkwise (WY) delta rule is approved, as long as it roughly matches the burn-flex
+implementation (ADR 0006 amendment: an arithmetic change in the performance contract, approved, researched and
+written up here).
+
+**Why chunk size alone does not do it.** At 8,192 positions a chunk costs 337 ms at 8 rows (`1797440834`-era runs,
+`1797444257`) and 423 ms at 16 (`1797441802`): **~250 ms fixed + ~10.75 ms a row**. With unbounded chunks 8,000
+tokens would still take ~86 s. The per-row cost, from 6.11's profile and the 4,096 / 8,192 chunk times:
+
+| Per-row cost at 8,192 positions | ms a row | Why it is per row | Lever |
+|---|--:|---|---|
+| Delta rule | ~7 | the one-op rule runs a chunk's tokens in turn, ~230 us a token a layer, 30 layers | **6.13a** the chunkwise (WY) form |
+| Attention + QSA | ~2.5 | each row's scores, masks and top-k over the whole cache (+81 ms a 16-row chunk from 4,096 to 8,192) | flash-style attention with QSA's mask (the planned adoption); at 512 rows it also avoids ~270 MB of scores a layer |
+| Routed experts | ~1.3 (est.) | `routed_experts` reads each row's 8 experts' blocks for that row: ~13 MB a card a row a layer | **6.13b** expert-grouped products: an expert's blocks read once a chunk for all its rows, each row's bits unchanged |
+
+Then **program room** (6.13c): a chunk trace must fit 245,760 B a unit; `Chunk{16, 8192}` just fits, Inkling's
+`Chunk{128}` is refused by the mesh exchanges. Eager large chunks are no way round it (an eager step is 3-4 s in the
+warm-ups against 60 ms traced). The meter at 64 / 128 / 256 rows names what grows with rows; shrink those programs,
+or restore programs mid-replay (6.10's (c)).
+
+**Target (estimate):** 256-row chunks at ~0.5 ms a row: ~8 s fixed (32 chunks) + ~4 s, **~12-20 s for 8,000 tokens**.
+
+#### 6.13a The delta rule chunkwise (WY form) (spec)
+
+**Form**, per value head, for a block of `C <= 64` rows of a chunk (a longer chunk runs its blocks in order, the state
+carried between them), with `g` the log decay (`decay = exp(g)`, today's `g` before its `exp`), `G` its running sum in
+the block, `Kb = beta * K` (row-wise):
+1. `A = strictly_lower((Kb K^T) * exp(G_i - G_j))`, the exponent masked to the strictly lower triangle **before** the
+   `exp` (so every `exp` argument is <= 0: no overflow);
+2. `T = (I + A)^-1` by doubling: with `N = -A` (nilpotent), `T = (I + N)(I + N^2)(I + N^4)...`, `log2 C` squarings and
+   products, each `[C, C]` batched over the 32 heads (no per-row loop; forward substitution would be `C` ops);
+3. `W = T (Kb * exp(G))`, `U = T (beta * V)`;
+4. `V' = U - W S`; `O = (Q * exp(G)) S + lower_incl((Q K^T) * exp(G_i - G_j)) V'`;
+5. `S <- exp(G_last) S + (K * exp(G_last - G))^T V'`.
+
+This is `torch_chunk_gated_delta_rule` (HuggingFace's own prefill, blocks of 64) with the inverse by doubling; the
+flex gate decides the signs, not this text. A padding row (`g = 0`, `beta = 0`) adds nothing and leaves `G` flat, so
+padded chunks stay exact.
+
+**Where.** `GatedDeltaNet::forward` for `t > 1` when the model's delta form is chunkwise: set at load under the
+performance contract, Qwen4 first (Qwen3.5-4B keeps its form; not must-run). Decode (`t = 1`) keeps the one-op rule;
+the reference contract keeps the token-at-a-time rule bit for bit. First version composed of existing Burn ops
+(products, `cumsum`, `exp`, `mask_fill`), batched over `[n, heads]`: ~25 + 2 log2 C ops a block a layer, whatever `C`.
+A kernel only if the profile says the composition's op count matters.
+
+**Oracle and bound.** The oracle is flex's `delta_rule_composed` (token at a time, F32). No guessed tolerance: the gate
+computes a componentwise a-posteriori bound beside the result, the composition run again on absolute values with each
+product's rounding `gamma_K |A| |B|` (flex: `u = 2^-24`; the card's performance-contract products round their inputs
+to BF16, `u = 2^-8`, plus the `exp` approximation's bound from the SFPU interpreter). Cases: Qwen4's head shape and the
+toy's; padding rows; a decay near 0 (`g` very negative); `beta` 0 and 1; `C = 1` (the sequential rule); a chunk not a
+multiple of the block. **Negative controls:** a perturbed decay (one row's `g + 1e-3`) exceeds the bound; the inverse
+with one doubling step fewer fails.
+
+**Gates:** the flex test (WY against sequential, bound); card 0, a DeltaNet layer's chunk against flex within the
+card's bound (step305's four layers include three DeltaNets); `silicon_tp_qwen4` whole model against HuggingFace, top-1
+not below today's 94.53% (its references come from HF's own WY prefill); conformance and step12_mnist only if
+`burn-tt` changes.
+
+**Predicted:** the delta rule's ~110 ms of a 16-row chunk becomes ~10-20 ms (op count, not rows): `Chunk{16, 8192}`
+423 -> ~320 ms, the 8,000-token prefill 211.6 -> ~160 s at 16 rows, and the slope ~10.75 -> ~3.8 ms a row, so 6.13b
+and 6.13c then pay. **Kill:** < 1% on the 8,000-token prefill, or top-1 below today's. **Measured on:** 8,000 tokens
+(8,192 cache, chunks of 16) and 3,968 (4,096 cache), A = `c206282`, decode unchanged (the guard).
+
+#### 6.13b Routed experts grouped by expert for chunks (outline; spec after 6.13a)
+
+A chunk's rows grouped by expert on the card (each expert's rows gathered, its `gate` / `up` / `down` blocks read
+once, the outputs scattered back and summed in today's ascending order): each row's products the same `K` order, so
+bit for bit (ADR 0005, a schedule). At 256 rows nearly every expert is touched: ~17 GB a card a chunk (~45 ms) instead
+of ~13 MB a row a layer.
