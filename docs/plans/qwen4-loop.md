@@ -993,3 +993,39 @@ past QSA's switch ~19 us. Prefill is ~21 ms a token at 16 rows and ~42 at 8: a f
 **Records:** runs in `qwen4-codesign-loop/runs.tsv`; scoreboard and performance log updated. Quality past 2,051
 positions is not checked against HuggingFace (the prompt set's references are short); the long prompts' first tokens
 continue the cycled turns (`<|im_end|>`, then the repeated case's continuation at 8,000).
+
+### 6.12 Card 1 of 6.11: the QSA pooled-key cache (spec, 2026-12-16)
+
+**What changes.** Each attention layer's indexer keeps its groups' keys (the mean of a group's 4 raw keys, normed by
+`k_layernorm`, rotated at the group's first position) as cache state, `[1, 1, max_len / 4, dim]` F32, kept whole on
+each card as the raw keys are. A fixed-shape pass of a long cache (`max_len > dense_limit`), dense or sparse, computes
+only the groups whose last row it writes, and writes them over the cache's:
+- of the pass's rows `s .. s + t`, those are at most `ceil(t / 4)` groups from `s / 4` on, at any alignment (1 for a
+  step, 4 for a 16-row chunk), and all lie below the cache's end; the pass gathers their raw keys (`4 ceil(t / 4)` rows
+  from `4 (s / 4)`, after it wrote its own), means each 4, norms and rotates them (rotary rows `4 (s / 4 + j)`), and
+  scatters them at rows `s / 4 + j`;
+- the scores then read the cache's first `len / 4` rows in place of a pool of the whole prefix.
+
+A written group may still be partial (its later rows not yet written): no query of this pass counts it complete
+(`g < visible / 4`), so its score is masked to -1 before the threshold, and the pass that writes its last row writes it
+again whole. The eager model keeps pooling the whole prefix, with the same function: it is the oracle.
+
+**Contract: bit for bit with today.** The same ops on the same values: a group's mean is the same 4-row reduce, the
+norm and the rotation are row-wise, and the scores' product reads the same `[groups, dim]` values. Gates: the flex
+tests `the_fixed_schedule_computes_what_the_eager_model_does` and
+`past_the_dense_range_the_fixed_schedule_selects_as_the_eager_model_does` (fixed against eager, tokens and logits),
+plus the new flex test `unaligned_chunks_leave_the_cached_group_keys_the_prefixs_pool_bit_for_bit` (chunks of 7, so
+starts at every offset in a group, a padded last chunk, then steps: tokens and logits against eager, and every complete
+group's cached key the prefix's pool bit for bit). Its negative control, the first group taken one later
+(`(s + 1) / 4`), fails both it and the sparse schedule test; on the card,
+step305 (card 0, the traced selection against flex) and `silicon_tp_qwen4` (two cards).
+
+**Predicted.** At 4,096 the group mean's reduce and repack (~2.0 ms an attention layer, 10 layers) go: ~-20 ms of
+`Step(4096)`'s 119 ms, more at 8,192, and the same per prefill chunk past the switch. The chunk's reduce programs
+(57-73 KB) go with them, which may let `Chunk{16, 8192}` fit. Cost: ~8 small ops an attention layer in every pass of a
+long cache, dense steps included (~80 entries, est. 0.5-1 ms). **Guard:** the 64-position step in the 8,192 cache. If
+it is more than 0.5% worse, the dense passes stop writing groups and the generator pools the prefix once, eagerly, on
+the first pass past the switch.
+
+**Measured on:** `TT_GEN_CONTEXTS` at 1,024 / 3,968 (4,096 cache, chunks of 16) and 8,000 (8,192 cache), A = 7e44907,
+B = this card, decode and prefill, tokens equal.

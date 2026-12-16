@@ -93,35 +93,63 @@ impl<B: Backend> QsaIndexer<B> {
         (keys, q)
     }
 
+    /// Groups' keys, `[1, 1, n, dim]`: the mean of each 4 rows of `keys` (`[1, 1, 4 n, dim]`, raw
+    /// keys, [`Qwen4Config::indexer_compress`] a group), normed and rotated by `rope` (`n` rows,
+    /// each group's first position). A group's key is its rows' alone: pooled with the whole
+    /// prefix or alone, it is the same bits.
+    pub(crate) fn pool(
+        &self,
+        cfg: &Qwen4Config,
+        keys: Tensor<B, 4>,
+        rope: &Rope<B>,
+    ) -> Tensor<B, 4> {
+        let [_, _, rows, d] = keys.dims();
+        let c = cfg.indexer_compress;
+        assert_eq!(rows % c, 0, "{rows} raw keys in groups of {c}");
+        let n = rows / c;
+        let pooled = keys.reshape([1, n, c, d]).mean_dim(2).reshape([1, 1, n, d]);
+        rotate(cfg, self.k_layernorm.forward(pooled), rope)
+    }
+
+    /// The keys of every complete group of the first `len` positions' raw keys (`keys`,
+    /// `[1, 1, len, dim]`), `[1, 1, len / compress, dim]`, each rotated at its first position by
+    /// rows of `table` (a rotary table of at least `len` positions, the attention's).
+    pub(crate) fn pool_prefix(
+        &self,
+        cfg: &Qwen4Config,
+        keys: Tensor<B, 4>,
+        table: &Rope<B>,
+    ) -> Tensor<B, 4> {
+        let [_, _, len, d] = keys.dims();
+        let c = cfg.indexer_compress;
+        let groups = len / c;
+        let device = keys.device();
+        let starts = Tensor::<B, 1, Int>::arange_step(0..(groups * c) as i64, c, &device);
+        let keys = keys.slice([0..1, 0..1, 0..groups * c, 0..d]);
+        self.pool(cfg, keys, &table.at(starts))
+    }
+
     /// The keys each query leaves out, `[t, len]` (`true`: skipped): `q` (`[1, heads, t, dim]`,
-    /// [`Self::project`]'s) against the raw keys of the first `len` positions (`keys`,
-    /// `[1, 1, len, dim]`), each query seeing its first `visible[i]` positions (`[t]`). `table` is
-    /// a rotary table of at least `len` positions (the attention's, [`Rope::table`]). Keys a query
-    /// does not see are also marked selected; the attention's causal mask leaves them out.
+    /// [`Self::project`]'s) against the keys of the first `len` positions' complete groups
+    /// (`grouped`, `[1, 1, len / compress, dim]`, [`Self::pool`]'s), each query seeing its first
+    /// `visible[i]` positions (`[t]`). Only a query's complete groups are read: a group no query
+    /// has completed may hold anything finite. Keys a query does not see are also marked
+    /// selected; the attention's causal mask leaves them out.
     pub(crate) fn unselected(
         &self,
         cfg: &Qwen4Config,
         q: Tensor<B, 4>,
-        keys: Tensor<B, 4>,
-        table: &Rope<B>,
+        grouped: Tensor<B, 4>,
+        len: usize,
         visible: Tensor<B, 1, Int>,
     ) -> Tensor<B, 2, Bool> {
         let [_, heads, t, d] = q.dims();
-        let [_, _, len, _] = keys.dims();
         let c = cfg.indexer_compress;
         let groups = len / c;
         let budget = cfg.indexer_budget / c;
         let device = q.device();
         assert!(groups > budget, "{len} positions: every group is selected");
-
-        // Each group's key: the mean of its raw keys, normed, rotated at its first position.
-        let pooled = keys
-            .slice([0..1, 0..1, 0..groups * c, 0..d])
-            .reshape([1, groups, c, d])
-            .mean_dim(2)
-            .reshape([1, 1, groups, d]);
-        let starts = Tensor::<B, 1, Int>::arange_step(0..(groups * c) as i64, c, &device);
-        let grouped = rotate(cfg, self.k_layernorm.forward(pooled), &table.at(starts));
+        assert_eq!(grouped.dims(), [1, 1, groups, d], "a key a complete group");
 
         // `sum_h relu(q_h . k_g) / sqrt(dim)`, `[t, groups]`.
         let scores = q

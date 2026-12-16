@@ -26,7 +26,7 @@ use burn::module::{Module, ModuleMapper, ModuleVisitor, Param};
 use burn::nn::{Embedding, EmbeddingConfig, Linear};
 use burn::tensor::activation::sigmoid;
 use burn::tensor::backend::Backend;
-use burn::tensor::{DType, Distribution, Int, Tensor, TensorData};
+use burn::tensor::{DType, Distribution, IndexingUpdateOp, Int, Tensor, TensorData};
 
 use super::experts::ExpertBank;
 use super::hyper::{write, HyperConnection};
@@ -624,7 +624,8 @@ impl<B: Backend> Qwen4<B> {
                                 let visible =
                                     Tensor::arange(start as i64 + 1..total as i64 + 1, &device);
                                 let keys = cached.clone().slice([0..1, 0..1, 0..total, 0..d]);
-                                indexer.unselected(cfg, q, keys, table, visible)
+                                let grouped = indexer.pool_prefix(cfg, keys, table);
+                                indexer.unselected(cfg, q, grouped, total, visible)
                             })
                         }
                         _ => None,
@@ -725,6 +726,11 @@ pub struct Qwen4Cache<B: Backend> {
     index_keys: Option<FixedCache<B>>,
     /// How many of `index_keys`' tensors are attention layers' (an odd count leaves one spare).
     index_layers: usize,
+    /// Each attention layer's indexer group keys, with `index_keys`: `[1, 1, max_len / compress,
+    /// indexer_dim]` F32, group `g`'s at row `g` ([`QsaIndexer::pool`]'s,
+    /// `docs/plans/qwen4-loop.md` 6.12). The pass that writes a group's last row writes the group
+    /// whole; until then it holds a partial or stale key no query reads.
+    pooled: Vec<Tensor<B, 4>>,
     ple: Option<Tensor<B, 4>>,
 }
 
@@ -733,10 +739,12 @@ impl<B: Backend> FixedShapeCache<B> for Qwen4Cache<B> {
         self.hybrid.max_len()
     }
 
-    /// The hybrid cache's state, the indexers' keys, then the n-gram layer's convolution inputs.
+    /// The hybrid cache's state, the indexers' keys and group keys, then the n-gram layer's
+    /// convolution inputs.
     fn state(&self) -> Vec<Tensor<B, 4>> {
         let mut state = self.hybrid.state();
         state.extend(self.index_keys.iter().flat_map(|c| c.state()));
+        state.extend(self.pooled.iter().cloned());
         state.extend(self.ple.iter().cloned());
         state
     }
@@ -746,6 +754,14 @@ impl<B: Backend> FixedShapeCache<B> for Qwen4Cache<B> {
             let new = state.pop().expect("the n-gram layer's state");
             assert_eq!(new.dims(), ple.dims(), "the n-gram state's shape");
             *ple = new;
+        }
+        let at = state
+            .len()
+            .checked_sub(self.pooled.len())
+            .expect("the group keys");
+        for (new, old) in state.split_off(at).into_iter().zip(&mut self.pooled) {
+            assert_eq!(new.dims(), old.dims(), "the group keys' shape");
+            *old = new;
         }
         if let Some(keys) = &mut self.index_keys {
             let n = 2 * keys.layers();
@@ -784,10 +800,26 @@ impl<B: Backend> Qwen4<B> {
                 device,
             )
         });
+        let c = self.config.indexer_compress;
+        let pooled = match index_keys {
+            Some(_) => {
+                assert_eq!(
+                    max_len % c,
+                    0,
+                    "a cache of {max_len} positions in groups of {c}"
+                );
+                let shape = [1, 1, max_len / c, self.config.indexer_dim];
+                (0..index_layers)
+                    .map(|_| Tensor::zeros(shape, (device, DType::F32)))
+                    .collect()
+            }
+            None => Vec::new(),
+        };
         Qwen4Cache {
             hybrid,
             index_keys,
             index_layers,
+            pooled,
             ple,
         }
     }
@@ -850,7 +882,31 @@ impl<B: Backend> Qwen4<B> {
             };
             (write, keys.state())
         });
+        // The groups whose last row the pass writes (6.12): of rows `s .. s + t`, at most
+        // `ceil(t / c)` groups from `s / c` on, whatever the alignment, all below the cache's end.
+        // Their raw keys' rows and rotary rows, made once a pass. A group the pass touches but
+        // does not complete is rewritten by the pass that does.
+        let c = cfg.indexer_compress;
+        let touched = t.div_ceil(c);
+        let groups = index.as_ref().map(|_| {
+            let start = match &at {
+                At::Step(position) => position.clone(),
+                At::Chunk { start, .. } => start.clone(),
+            };
+            let device = start.device();
+            let at = start.div_scalar(c as i64).expand([touched])
+                + Tensor::<B, 1, Int>::arange(0..touched as i64, &device);
+            let first = at.clone().mul_scalar(c as i64);
+            let rows = (first.clone().reshape([touched, 1]).expand([touched, c])
+                + Tensor::<B, 1, Int>::arange(0..c as i64, &device)
+                    .reshape([1, c])
+                    .expand([touched, c]))
+            .reshape([touched * c]);
+            let rope = cache.hybrid.rope().at(first);
+            (at.reshape([touched, 1]), rows, rope)
+        });
         let mut index_new = Vec::new();
+        let mut pooled_new = Vec::new();
         let (mut kv_at, mut rec_at) = (0, 0);
         for (i, layer) in self.layers.iter().enumerate() {
             if let Some(ple) = &layer.ple {
@@ -881,14 +937,29 @@ impl<B: Backend> Qwen4<B> {
                         (Some(indexer), Some((index_write, keys))) => {
                             let (new, q) = indexer.project(cfg, h.clone(), &at_all.rope, sparse);
                             let new = index_write.write(keys[index_new.len()].clone(), new);
-                            index_new.push(new.clone());
+                            // The touched groups' keys, written over the cache's.
+                            let (at, rows, rope) = groups.as_ref().expect("the touched groups");
+                            let d = cfg.indexer_dim;
+                            let raw = new
+                                .clone()
+                                .reshape([max_len, d])
+                                .select(0, rows.clone())
+                                .reshape([1, 1, touched * c, d]);
+                            let fresh = indexer.pool(cfg, raw, rope).reshape([touched, 1, d]);
+                            let old = cache.pooled[pooled_new.len()].clone();
+                            let [_, _, slots, _] = old.dims();
+                            let pooled = old
+                                .reshape([slots, 1, d])
+                                .scatter_nd(at.clone(), fresh, IndexingUpdateOp::Assign)
+                                .reshape([1, 1, slots, d]);
+                            pooled_new.push(pooled.clone());
+                            index_new.push(new);
                             q.map(|q| {
                                 // Each query's visible positions: those its causal mask leaves.
                                 let later = index_write.later();
                                 let visible = later.bool_not().int().sum_dim(3).reshape([t]);
-                                let keys = index_write.attended(new);
-                                let skip =
-                                    indexer.unselected(cfg, q, keys, cache.hybrid.rope(), visible);
+                                let grouped = pooled.slice([0..1, 0..1, 0..len / c, 0..d]);
+                                let skip = indexer.unselected(cfg, q, grouped, len, visible);
                                 let [_, _, rows, _] = mask.dims();
                                 let skip = skip.reshape([1, 1, t, len]);
                                 let skip = match rows / t {
@@ -927,6 +998,7 @@ impl<B: Backend> Qwen4<B> {
             // A spare layer (an odd count of attention layers) is carried as it is.
             index_new.extend(keys.into_iter().skip(cache.index_layers));
             kv_new.extend(index_new);
+            kv_new.extend(pooled_new);
         }
         if let Some(state) = ple_state {
             let [_, past, width] = state.dims();
@@ -1318,6 +1390,56 @@ mod tests {
             for (i, (a, b)) in fixed.logits.iter().zip(&eager.logits).enumerate() {
                 let worst = largest_difference(a, b);
                 assert!(worst < 1e-4, "prompt {len}, prediction {i}: {worst}");
+            }
+        }
+    }
+
+    /// 6.12: chunks that start off a group's boundary (chunks of 7, at every offset in a group, a
+    /// padded last one) and steps select as the eager model does, and leave each attention
+    /// layer's cached group keys, every complete group's, the whole prefix's pool bit for bit.
+    #[test]
+    fn unaligned_chunks_leave_the_cached_group_keys_the_prefixs_pool_bit_for_bit() {
+        use crate::generate::{generate_fixed_cached, Shapes};
+        let model = Qwen4::<Flex>::random(&SPARSE_TOY, &FlexDevice);
+        let shapes = Shapes::new(56, &[7]);
+        let (c, d) = (SPARSE_TOY.indexer_compress, SPARSE_TOY.indexer_dim);
+        let steps = 6;
+        for len in [21usize, 38, 45] {
+            let prompt: Vec<i32> = prompt(len).into_iter().map(|x| x as i32).collect();
+            let eager = model.generate(&prompt, steps, Precision::F32, &FlexDevice);
+            let (fixed, cache) =
+                generate_fixed_cached(&model, &prompt, steps, &shapes, &FlexDevice).unwrap();
+            assert_eq!(fixed.tokens, eager.tokens, "prompt {len}: tokens");
+            for (i, (a, b)) in fixed.logits.iter().zip(&eager.logits).enumerate() {
+                let worst = largest_difference(a, b);
+                assert!(worst < 1e-4, "prompt {len}, prediction {i}: {worst}");
+            }
+            // Every position the generation fed is written; the last step's token is not fed.
+            let total = len + steps - 1;
+            let keys = cache.index_keys.as_ref().expect("a long cache's keys");
+            let indexers = model.layers.iter().filter_map(|l| l.indexer.as_ref());
+            for (a, indexer) in indexers.enumerate() {
+                let (k, v) = keys.layer(a / 2);
+                let raw = if a % 2 == 0 { k } else { v };
+                let raw = raw
+                    .reshape([1, 1, 56, d])
+                    .slice([0..1, 0..1, 0..total, 0..d]);
+                let want = indexer.pool_prefix(&SPARSE_TOY, raw, cache.hybrid.rope());
+                let got = cache.pooled[a]
+                    .clone()
+                    .slice([0..1, 0..1, 0..total / c, 0..d]);
+                let (want, got) = (want.into_data(), got.into_data());
+                let (want, got) = (
+                    want.as_slice::<f32>().unwrap(),
+                    got.as_slice::<f32>().unwrap(),
+                );
+                for (e, (g, w)) in got.iter().zip(want).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "prompt {len}, layer {a}, element {e}"
+                    );
+                }
             }
         }
     }

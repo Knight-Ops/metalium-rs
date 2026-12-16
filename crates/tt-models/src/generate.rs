@@ -1096,6 +1096,17 @@ pub fn generate_fixed<B: Backend, M: FixedShapeDecoder<B>>(
     shapes: &Shapes,
     device: &B::Device,
 ) -> Result<Generation, GenerateError> {
+    generate_fixed_cached(model, prompt, steps, shapes, device).map(|(out, _)| out)
+}
+
+/// [`generate_fixed`], and the cache it leaves.
+pub(crate) fn generate_fixed_cached<B: Backend, M: FixedShapeDecoder<B>>(
+    model: &M,
+    prompt: &[i32],
+    steps: usize,
+    shapes: &Shapes,
+    device: &B::Device,
+) -> Result<(Generation, M::Cache), GenerateError> {
     let shapes = shapes.checked()?;
     check_request(prompt, steps, shapes.max_len)?;
     let mut cache = model.new_cache(shapes.max_len, device);
@@ -1143,7 +1154,7 @@ pub fn generate_fixed<B: Backend, M: FixedShapeDecoder<B>>(
         cache.set_state(state);
         try_read(l)
     })?;
-    Ok(out)
+    Ok((out, cache))
 }
 
 /// Which trace of a [`TracedGenerator`].
