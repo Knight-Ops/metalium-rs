@@ -885,10 +885,13 @@ impl<B: Backend> Qwen4<B> {
         // The groups whose last row the pass writes (6.12): of rows `s .. s + t`, at most
         // `ceil(t / c)` groups from `s / c` on, whatever the alignment, all below the cache's end.
         // Their raw keys' rows and rotary rows, made once a pass. A group the pass touches but
-        // does not complete is rewritten by the pass that does.
+        // does not complete is rewritten by the pass that does. Only a selecting pass writes them:
+        // in the dense range they would cost every step (1% of a short one) and nothing reads
+        // them, so a generator catches the cache up before the first selecting pass after a dense
+        // one ([`FixedShapeDecoder::caught_up`]).
         let c = cfg.indexer_compress;
         let touched = t.div_ceil(c);
-        let groups = index.as_ref().map(|_| {
+        let groups = index.as_ref().filter(|_| sparse).map(|_| {
             let start = match &at {
                 At::Step(position) => position.clone(),
                 At::Chunk { start, .. } => start.clone(),
@@ -937,21 +940,26 @@ impl<B: Backend> Qwen4<B> {
                         (Some(indexer), Some((index_write, keys))) => {
                             let (new, q) = indexer.project(cfg, h.clone(), &at_all.rope, sparse);
                             let new = index_write.write(keys[index_new.len()].clone(), new);
-                            // The touched groups' keys, written over the cache's.
-                            let (at, rows, rope) = groups.as_ref().expect("the touched groups");
-                            let d = cfg.indexer_dim;
-                            let raw = new
-                                .clone()
-                                .reshape([max_len, d])
-                                .select(0, rows.clone())
-                                .reshape([1, 1, touched * c, d]);
-                            let fresh = indexer.pool(cfg, raw, rope).reshape([touched, 1, d]);
+                            // The touched groups' keys, written over the cache's where the pass
+                            // selects; the cache's as they are where it does not.
                             let old = cache.pooled[pooled_new.len()].clone();
-                            let [_, _, slots, _] = old.dims();
-                            let pooled = old
-                                .reshape([slots, 1, d])
-                                .scatter_nd(at.clone(), fresh, IndexingUpdateOp::Assign)
-                                .reshape([1, 1, slots, d]);
+                            let d = cfg.indexer_dim;
+                            let pooled = match &groups {
+                                Some((at, rows, rope)) => {
+                                    let raw = new
+                                        .clone()
+                                        .reshape([max_len, d])
+                                        .select(0, rows.clone())
+                                        .reshape([1, 1, touched * c, d]);
+                                    let fresh =
+                                        indexer.pool(cfg, raw, rope).reshape([touched, 1, d]);
+                                    let [_, _, slots, _] = old.dims();
+                                    old.reshape([slots, 1, d])
+                                        .scatter_nd(at.clone(), fresh, IndexingUpdateOp::Assign)
+                                        .reshape([1, 1, slots, d])
+                                }
+                                None => old,
+                            };
                             pooled_new.push(pooled.clone());
                             index_new.push(new);
                             q.map(|q| {
@@ -1043,6 +1051,57 @@ impl<B: Backend> FixedShapeDecoder<B> for Qwen4<B> {
         cache: &Qwen4Cache<B>,
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
         self.step_with(token, position, None, len, cache)
+    }
+
+    /// Past the dense range, where a pass selects: only such a pass writes the group keys (6.12).
+    fn catch_up_past(&self, max_len: usize) -> Option<usize> {
+        let indexed = self.layers.iter().any(|l| l.indexer.is_some());
+        let limit = self.config.dense_limit();
+        (indexed && max_len > limit).then_some(limit)
+    }
+
+    /// Every group a pass in the dense range can write a row of, its keys pooled from the raw keys
+    /// the passes wrote (a group not yet complete pooled from whatever its rows hold, finite, and
+    /// rewritten by the pass that completes it): what a selecting pass would have left there,
+    /// bit for bit.
+    fn caught_up(&self, cache: &Qwen4Cache<B>) -> Vec<Tensor<B, 4>> {
+        let cfg = &self.config;
+        let (c, d) = (cfg.indexer_compress, cfg.indexer_dim);
+        let max_len = cache.max_len();
+        let groups = cfg.dense_limit().div_ceil(c);
+        let keys = cache
+            .index_keys
+            .as_ref()
+            .expect("a long cache's keys")
+            .state();
+        let indexers = self.layers.iter().filter_map(|l| l.indexer.as_ref());
+        let pooled: Vec<_> = indexers
+            .zip(keys)
+            .zip(&cache.pooled)
+            .map(|((indexer, raw), old)| {
+                let raw = raw
+                    .reshape([1, 1, max_len, d])
+                    .slice([0..1, 0..1, 0..groups * c, 0..d]);
+                let fresh = indexer.pool_prefix(cfg, raw, cache.hybrid.rope());
+                let [_, _, slots, _] = old.dims();
+                match slots - groups {
+                    0 => fresh,
+                    _ => Tensor::cat(
+                        vec![fresh, old.clone().slice([0..1, 0..1, groups..slots, 0..d])],
+                        2,
+                    ),
+                }
+            })
+            .collect();
+        assert_eq!(
+            pooled.len(),
+            cache.pooled.len(),
+            "a group key state a layer"
+        );
+        let mut state = cache.state();
+        let end = state.len() - usize::from(cache.ple.is_some());
+        state.splice(end - pooled.len()..end, pooled);
+        state
     }
 
     /// The n-gram rows, `ple_dim` a token, where the model has its n-gram layer.
@@ -1397,14 +1456,20 @@ mod tests {
     /// 6.12: chunks that start off a group's boundary (chunks of 7, at every offset in a group, a
     /// padded last one) and steps select as the eager model does, and leave each attention
     /// layer's cached group keys, every complete group's, the whole prefix's pool bit for bit.
+    /// The first chunk and the first steps attend to 7 and 8 positions, inside the dense range
+    /// (11), and write no group keys: the generator catches the cache up before the first pass
+    /// that selects, in the prompt (21, 38, 45) or in the decode (5).
     #[test]
     fn unaligned_chunks_leave_the_cached_group_keys_the_prefixs_pool_bit_for_bit() {
         use crate::generate::{generate_fixed_cached, Shapes};
         let model = Qwen4::<Flex>::random(&SPARSE_TOY, &FlexDevice);
-        let shapes = Shapes::new(56, &[7]);
+        let shapes = Shapes::new(56, &[7])
+            .with_steps(&[8, 28])
+            .with_prefixes(&[7, 14, 28]);
+        assert!(SPARSE_TOY.dense_limit() >= 8 && SPARSE_TOY.dense_limit() < 14);
         let (c, d) = (SPARSE_TOY.indexer_compress, SPARSE_TOY.indexer_dim);
-        let steps = 6;
-        for len in [21usize, 38, 45] {
+        let steps = 8;
+        for len in [5usize, 21, 38, 45] {
             let prompt: Vec<i32> = prompt(len).into_iter().map(|x| x as i32).collect();
             let eager = model.generate(&prompt, steps, Precision::F32, &FlexDevice);
             let (fixed, cache) =

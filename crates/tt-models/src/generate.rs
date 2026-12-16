@@ -739,6 +739,26 @@ pub trait FixedShapeDecoder<B: Backend> {
         )
     }
 
+    /// The attended length past which a pass reads state that passes attending to no more leave
+    /// unwritten (Qwen4's grouped indexer keys, 6.12: only a pass that selects writes them), or
+    /// `None`. A generator runs [`Self::caught_up`] once before the first such pass after a
+    /// shorter one.
+    fn catch_up_past(&self, max_len: usize) -> Option<usize> {
+        let _ = max_len;
+        None
+    }
+
+    /// The cache's state with what the shorter passes left unwritten written
+    /// ([`Self::catch_up_past`]), one tensor for each of the cache's state tensors, in its order
+    /// and of its shape and dtype. Run where nothing is left unwritten, it changes nothing.
+    fn caught_up(&self, cache: &Self::Cache) -> Vec<Tensor<B, 4>> {
+        let _ = cache;
+        unreachable!(
+            "{} leaves nothing for a longer pass to catch up",
+            std::any::type_name::<Self>()
+        )
+    }
+
     /// [`Self::chunk_with`] that continues the cache's state whatever `start` is: after
     /// [`Self::fresh_state`] at a prompt's start, the same as [`Self::chunk_with`] bit for bit.
     fn chunk_continued_with(
@@ -1112,6 +1132,14 @@ pub(crate) fn generate_fixed_cached<B: Backend, M: FixedShapeDecoder<B>>(
     let mut cache = model.new_cache(shapes.max_len, device);
     let mut out = Generation::new(steps);
     let mut history = prompt.to_vec();
+    // As the traced generator catches up before a longer pass ([`CatchUp`]).
+    let catch_up = std::cell::RefCell::new(CatchUp::new(model.catch_up_past(shapes.max_len)));
+    let before = |cache: &mut M::Cache, len: usize| {
+        if catch_up.borrow_mut().before(len) {
+            let state = model.caught_up(cache);
+            cache.set_state(state);
+        }
+    };
     out.step_with(|| {
         let mut logits = None;
         // As the traced generator starts a prompt ([`TracedGenerator::prefill`]).
@@ -1126,13 +1154,15 @@ pub(crate) fn generate_fixed_cached<B: Backend, M: FixedShapeDecoder<B>>(
         for chunk in schedule(prompt.len(), &shapes.chunks) {
             let fed = &prompt[chunk.start..chunk.start + chunk.n];
             let rows = host_tensor(model, &prompt[..chunk.start], fed, chunk.c, device);
+            let len = shapes.chunk_len(chunk);
+            before(&mut cache, len);
             let (l, state) = chunk_fn(
                 model,
                 ids(&padded(prompt, chunk), device),
                 index(chunk.start, device),
                 index(chunk.n - 1, device),
                 rows,
-                shapes.chunk_len(chunk),
+                len,
                 &cache,
             );
             cache.set_state(state);
@@ -1144,17 +1174,52 @@ pub(crate) fn generate_fixed_cached<B: Backend, M: FixedShapeDecoder<B>>(
         let position = prompt.len() + step;
         let rows = host_tensor(model, &history, &[token], 1, device);
         history.push(token);
+        let len = shapes.step_len(position);
+        before(&mut cache, len);
         let (l, state) = model.step_with(
             ids(&[token], device),
             index(position, device),
             rows,
-            shapes.step_len(position),
+            len,
             &cache,
         );
         cache.set_state(state);
         try_read(l)
     })?;
     Ok((out, cache))
+}
+
+/// Whether a pass needs [`FixedShapeDecoder::caught_up`] first: the first pass attending past the
+/// model's [`FixedShapeDecoder::catch_up_past`] after one attending to no more (or after the
+/// start, or after the state was set from elsewhere: [`Self::forget`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CatchUp {
+    past: Option<usize>,
+    current: bool,
+}
+
+impl CatchUp {
+    pub(crate) fn new(past: Option<usize>) -> Self {
+        Self {
+            past,
+            current: false,
+        }
+    }
+
+    /// Before a pass attending to `len` positions: whether to catch up first. Each call is taken
+    /// to be followed by that pass.
+    pub(crate) fn before(&mut self, len: usize) -> bool {
+        let Some(past) = self.past else { return false };
+        let longer = len > past;
+        let run = longer && !self.current;
+        self.current = longer;
+        run
+    }
+
+    /// The state changed other than by passes: the next longer pass catches up.
+    pub(crate) fn forget(&mut self) {
+        self.current = false;
+    }
 }
 
 /// Which trace of a [`TracedGenerator`].
@@ -1166,6 +1231,8 @@ pub(crate) enum Key {
     Chunk { c: usize, len: usize },
     /// A prompt's start ([`FixedShapeDecoder::fresh_state`]), before its first chunk.
     Fresh,
+    /// The state caught up for a longer pass ([`FixedShapeDecoder::caught_up`]).
+    CatchUp,
 }
 
 /// A backend whose steps a [`TracedGenerator`] captures: `TtBackend`, and `burn_tt::Tt` (burn-fusion
@@ -1303,6 +1370,9 @@ pub struct TracedGenerator<'m, M: FixedShapeDecoder<B>, B: TracedBackend = Tt> {
     /// The sequence's tokens fed so far, for a decoder that takes host rows
     /// ([`FixedShapeDecoder::host_rows`]): what each one's rows are computed after.
     history: std::sync::Mutex<Vec<i32>>,
+    /// Whether each of `sets`' caches is caught up for a longer pass
+    /// ([`FixedShapeDecoder::catch_up_past`]), whose trace is [`Key::CatchUp`].
+    catch_up: Vec<std::cell::RefCell<CatchUp>>,
 }
 
 /// [`TracedGenerator`]'s sampler traces, by the trace whose logits they read (its address, fixed for
@@ -1455,6 +1525,10 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
                     })
                 })?;
             }
+            if model.catch_up_past(max_len).is_some() {
+                let _warm = span(Stage::WarmUp);
+                cache.set_state(model.caught_up(cache));
+            }
         }
         let mut sets = Vec::with_capacity(caches.len());
         // Plans kept for this model's steps are this model's: another model's steps have the same
@@ -1509,6 +1583,24 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         with_chunk_reuse(device, || {
             Self::capture_chunks(model, &shapes, &mut sets[prefill], cache, device)
         })?;
+        // The catch-up of each cache, last: its one input, a position (0), names the device.
+        let past = model.catch_up_past(max_len);
+        if past.is_some() {
+            for (set, cache) in sets.iter_mut().zip(&caches) {
+                let start = index::<B>(0, device);
+                let sp = input(&start);
+                noted(format!("capture {:?}", Key::CatchUp), || {
+                    set.capture(Key::CatchUp, &[&sp], || {
+                        let state = model.caught_up(cache);
+                        (Vec::new(), state.into_iter().map(float).collect())
+                    })
+                })?;
+            }
+        }
+        let catch_up = sets
+            .iter()
+            .map(|_| std::cell::RefCell::new(CatchUp::new(past)))
+            .collect();
         Ok(Self {
             model,
             shapes,
@@ -1520,6 +1612,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             samplers: Default::default(),
             sampler_capture: std::cell::Cell::new(true),
             history: std::sync::Mutex::new(Vec::new()),
+            catch_up,
         })
     }
 
@@ -1644,7 +1737,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         let mut out = None;
         self.start_prompt()?;
         for chunk in schedule(prompt.len(), &self.shapes.chunks) {
-            let trace = self.chunk_trace(chunk);
+            let trace = self.chunk_trace(chunk)?;
             out = Some(trace.run_outputs(self.chunk_payloads(prompt, chunk), &[0])?);
         }
         *self.history.lock().unwrap() = prompt.to_vec();
@@ -1705,12 +1798,39 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         Ok(())
     }
 
-    /// The trace of `chunk`'s size attending to the length [`Shapes::chunk_len`] chooses for it.
-    fn chunk_trace(&self, chunk: Chunk) -> &burn_tt::TracedInference {
+    /// The trace of `chunk`'s size attending to the length [`Shapes::chunk_len`] chooses for it,
+    /// its cache caught up for it ([`Self::catch_up`]).
+    fn chunk_trace(&self, chunk: Chunk) -> Result<&burn_tt::TracedInference, GenerateError> {
         let len = self.shapes.chunk_len(chunk);
-        self.sets[self.prefill]
+        self.catch_up(self.prefill, len)?;
+        Ok(self.sets[self.prefill]
             .get(Key::Chunk { c: chunk.c, len })
-            .expect("a trace for every chunk size and length")
+            .expect("a trace for every chunk size and length"))
+    }
+
+    /// The step attending to `len` positions, its cache caught up for it ([`Self::catch_up`]).
+    fn step_trace(&self, len: usize) -> Result<&burn_tt::TracedInference, GenerateError> {
+        let trace = self.sets[0]
+            .get(Key::Step(len))
+            .ok_or_else(|| GenerateError::Refused(format!("no step attending to {len}")))?;
+        self.catch_up(0, len)?;
+        Ok(trace)
+    }
+
+    /// Before a pass of `set` attending to `len` positions: replay [`Key::CatchUp`] where the
+    /// pass is the first longer one ([`FixedShapeDecoder::catch_up_past`]) since a shorter one.
+    fn catch_up(&self, set: usize, len: usize) -> Result<(), GenerateError> {
+        if self.catch_up[set].borrow_mut().before(len) {
+            let run = self.sets[set]
+                .get(Key::CatchUp)
+                .expect("a model that catches up has its trace")
+                .run_outputs(vec![InputPayload::Bits(vec![0])], &[]);
+            if let Err(e) = run {
+                self.catch_up[set].borrow_mut().forget();
+                return Err(e.into());
+            }
+        }
+        Ok(())
     }
 
     /// Replay `trace` with `inputs` and choose its next token on the card: greedy, its own
@@ -1806,7 +1926,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         *self.history.lock().unwrap() = prompt.to_vec();
         self.start_prompt()?;
         for (i, chunk) in chunks.into_iter().enumerate() {
-            let trace = self.chunk_trace(chunk);
+            let trace = self.chunk_trace(chunk)?;
             let inputs = self.chunk_payloads(prompt, chunk);
             if i == last {
                 return self.pick(trace, inputs, sampler, draws);
@@ -1845,9 +1965,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             });
         }
         let len = self.shapes.step_len(position);
-        let trace = self.sets[0]
-            .get(Key::Step(len))
-            .ok_or_else(|| GenerateError::Refused(format!("no step attending to {len}")))?;
+        let trace = self.step_trace(len)?;
         let fixed = self.step_payloads(token_in, position)?;
         self.pick(trace, fixed, sampler, draws)
     }
@@ -1899,9 +2017,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         position: usize,
         len: usize,
     ) -> Result<Vec<f32>, GenerateError> {
-        let trace = self.sets[0]
-            .get(Key::Step(len))
-            .ok_or_else(|| GenerateError::Refused(format!("no step attending to {len}")))?;
+        let trace = self.step_trace(len)?;
         let fixed = self.step_payloads(token, position)?;
         logits(trace.run_outputs(fixed, &[0])?.outputs)
     }
