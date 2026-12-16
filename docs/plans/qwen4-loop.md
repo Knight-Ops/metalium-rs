@@ -1113,7 +1113,30 @@ Then **program room** (6.13c): a chunk trace must fit 245,760 B a unit; `Chunk{1
 warm-ups against 60 ms traced). The meter at 64 / 128 / 256 rows names what grows with rows; shrink those programs,
 or restore programs mid-replay (6.10's (c)).
 
-**Target (estimate):** 256-row chunks at ~0.5 ms a row: ~8 s fixed (32 chunks) + ~4 s, **~12-20 s for 8,000 tokens**.
+**Target, revised the same day** (the owner: 20 s before a response is absurd in any use case). The floor is
+compute: ~3B active parameters a token, ~48 TFLOP for 8,000 tokens; at our measured 25-70 TFLOPS a card for prefill
+products (tt-metal-parity.md W1), two cards, ~0.4-1 s. **Milestone: 8,000 tokens in ~2-3 s (>= 3,000 tokens/s, the
+1.7B's prefill rate today), then ~1 s.** That means chunks of 1,024-4,096 rows (a few passes a prompt, so the ~250 ms
+fixed cost a pass counts a few times, not 500), each per-row cost below ~0.1 ms, and products near their compute
+bound.
+
+**Prior art, tt-metal** (2026-12-16):
+- `ttnn.transformer.chunk_gated_delta_rule` is one device op: "chunked Gated Delta Rule forward (flash-linear-attention
+  algorithm)", chunk 32 or 64 ("32 is what the models use"), the WY inverse by Horner or forward substitution, "every
+  path runs HiFi4 with fp32 destination accumulation", q / k / v in BF16, the state F32. 6.13a follows it.
+- Their LLM demos (tt_transformers) prefill a prompt in one pass up to a per-model chunk of thousands of tokens,
+  eagerly with the program cache, and trace only decode. Each op is large, their dispatch runs on the card, and kernel
+  binaries are written to the cores op by op, not held resident (from the demos' design, not re-read this session:
+  the README moved). Our traces hold every program of a pass resident in 245,760 B a unit, which is what caps a chunk;
+  an eager step here costs 3.4-4.0 s (warm-ups, ~0.6 ms an op), too slow to run large chunks eagerly as they do.
+
+**Order, revised:**
+1. 6.13a, the delta rule chunkwise, as one op like ttnn's (the composition first, as its oracle on the card).
+2. 6.13c, programs restored mid-replay from GDDR (6.10's (c), tt-metal's per-op binaries), so a chunk trace of 1,024+
+   rows need not hold its programs at once; the meter first names what grows with rows.
+3. 6.13b, routed experts grouped by expert.
+4. Flash-style attention with QSA's mask: at 2,048 rows against 8,192 positions the scores are ~1 GB a layer.
+5. Products at prefill shapes toward their bound (tt-metal-parity W2: 2-D multicast).
 
 #### 6.13a The delta rule chunkwise (WY form) (spec)
 
