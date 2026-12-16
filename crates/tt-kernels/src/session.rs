@@ -1969,23 +1969,32 @@ fn place_programs<T: Transport>(
         room.held,
         largest.join(", ")
     );
-    // The bytes fit, but not in one run: the capture's own programs went in between programs
-    // other traces held, evicted since. Taken again in a cache cleared of those, they pack.
-    // Or the capture's own programs fill the unit: dealt from a hashed start unit
-    // (`Session::set_spread_capture`), the ops between products put theirs on other units.
-    Err(PlaceError::Failed(
-        if room.protected > 0 && needed <= room.region - room.protected {
-            TraceError::ProgramsScattered(format!(
-                "{why}: the capture's own programs lie scattered where other traces' were"
-            ))
+    Err(PlaceError::Failed(room_refusal(&room, needed, why)))
+}
+
+/// Why a capture's list did not fit a unit's program cache (`room`, the list needing `needed`
+/// bytes), typed for the retry that may fit it:
+/// - **scattered**: packed, the capture's own programs would leave a run of `needed`, but as
+///   placed they leave none (they went in between programs other traces held, evicted since).
+///   Taken again in a cache cleared of those, they pack.
+/// - **crowded**: no packing leaves the run, or the largest run already holds `needed` (what
+///   fills it is the list's own and in-flight programs, which a clear keeps): dealt from a
+///   hashed start unit (`Session::set_spread_capture`), the ops between products put theirs on
+///   other units. Qwen4's `Chunk{16, 128}` was refused after a clear with a 10,912-byte run for
+///   10,864 bytes, typed scattered, and so was never taken spread.
+fn room_refusal(room: &crate::program_cache::Room, needed: u64, why: String) -> TensorError {
+    let packed_fits = needed <= room.region - room.protected;
+    if room.protected == 0 {
+        TensorError::Shape(why)
+    } else if packed_fits && room.largest < needed {
+        TraceError::ProgramsScattered(format!(
+            "{why}: the capture's own programs lie scattered where other traces' were"
+        ))
+        .into()
+    } else {
+        TraceError::ProgramsCrowded(format!("{why}: the capture's own programs fill the unit"))
             .into()
-        } else if room.protected > 0 {
-            TraceError::ProgramsCrowded(format!("{why}: the capture's own programs fill the unit"))
-                .into()
-        } else {
-            TensorError::Shape(why)
-        },
-    ))
+    }
 }
 
 /// Why [`place_programs`] placed nothing.
@@ -15283,6 +15292,41 @@ fn product_time(once: f64, twice: f64, copies: usize) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    /// A list refused for room is scattered only where packing the capture's programs would make
+    /// the run it lacks; a run already as large as the list (step305's `Chunk{16, 128}` after a
+    /// clear: 10,912 bytes for 10,864) or bytes that no packing frees are crowded, so the retry
+    /// spreads the ops rather than clearing again.
+    #[test]
+    fn a_refusal_is_scattered_only_where_packing_makes_the_run() {
+        use super::room_refusal;
+        use crate::program_cache::Room;
+        use crate::tensor::TensorError;
+        use crate::trace::TraceError;
+        let kind = |protected, largest, needed| {
+            let room = Room {
+                region: 245_760,
+                held: protected,
+                protected,
+                largest,
+            };
+            match room_refusal(&room, needed, String::new()) {
+                TensorError::Trace(TraceError::ProgramsScattered(_)) => "scattered",
+                TensorError::Trace(TraceError::ProgramsCrowded(_)) => "crowded",
+                TensorError::Shape(_) => "shape",
+                other => panic!("{other:?}"),
+            }
+        };
+        // step305's two refusals: the first, before a clear; the second, after it.
+        assert_eq!(kind(234_848, 7_120, 10_864), "scattered");
+        assert_eq!(kind(234_848, 10_912, 10_864), "crowded");
+        assert_eq!(
+            kind(240_000, 5_760, 10_864),
+            "crowded",
+            "no packing frees it"
+        );
+        assert_eq!(kind(0, 0, 300_000), "shape", "no capture in progress");
+    }
+
     /// A product's time is the difference of two traces a copy; a difference that does not
     /// resolve (the longer trace no slower, or barely) is no time at all, never a tiny one that a
     /// measured choice would take.
