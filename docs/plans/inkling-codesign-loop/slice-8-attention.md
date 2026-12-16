@@ -193,8 +193,28 @@ several times. The 64-position bench may not regress more than 0.5%.
     bits). Flex: `a_window_s_blocks_alone_are_every_block_s_attention_bit_for_bit` (control: a window wider than
     its blocks), `a_window_s_blocks_are_where_its_positions_are`, and Inkling windowed against the growing state
     (a block off by one fails it, 5.4e-3 against 1e-3).
-  - Queued: the mover before and after on silicon (`silicon_bench_memory` and the 64-position Inkling bench,
-    B A B A), then the 4,096 long bench of 1ec2a2e against long A.
+  - **The mover is no slower** (B 385bc77 against A 93e9e84, B A B A, card 0 for the memory bench with the profile
+    image, two cards for Inkling). `silicon_bench_memory`: `mover_read_sweep` -0.03%, `mover_gather_rate` -0.10%
+    (GATHER at cap 8 214.43 -> 214.16 cycles a 2,112-byte tile), `mover_overhead` -0.13%, every row's pair inside
+    its own spread (`1797375169`, `1797377201` against `1797376222`, `1797378174`). The Inkling step 60.265 against
+    60.310 ms (-0.07%, noise), tokens `aff9739b` in all four (`1797375862`, `1797377850` against `1797376877`,
+    `1797378823`).
+  - Queued: the 4,096 long bench of 1ec2a2e against long A.
+- [x] **The per-bucket sweep** (owner: measure before choosing the switch length). `slice-8-dev` 93e9e84 (items 1-2,
+  no windows, no shared programs), two cards, a 1,024 cache, `TT_PROBE_FLASH_PAST` 0 against 512, 0 512 0 512
+  (`1797368563`, `1797370147`, `1797371696`, `1797373261`; repeats within 0.2%), tokens `aff9739b` in all:
+  - Decode attending 64 / 128 / 256 / 512: flash **76.93 / 77.39 / 78.39 / 81.46** ms against 60.32 / 61.01 /
+    61.98 / 64.53 (**+27%**). At 1,024 both arms run flash (84.75 / 84.65).
+  - Prefill of 56 / 120 / 248 / 504 / 1,016 tokens: +5.2 / +3.8 / +3.7 / +2.9 / +1.4%.
+  - **Flash costs a fixed ~16.5 ms a step**: the step trace's ops 4,737 -> 5,841 and its busiest unit's entries
+    88,478 -> 144,238 (+63%). The combine in Burn's ops (the deviation from item 1) was estimated at ~2.5 ms a step;
+    measured it is most of the 16.5. Both paths grow ~8-9 us a position, so the gap barely closes with length.
+  - The crossover lies past 1,024 and this sweep cannot place it. Queued on 1ec2a2e: a profile at 4,096
+    (flash everywhere, the conditions of `1797356496`) and the curve to 2,048, flash against the composition
+    everywhere.
+- [ ] **Item 5 first** (owner, 2026-12-15: "bucket the prefill chunk sizes"): the 8-row chunk is a quarter tile
+  and reads every expert once for 8 tokens. `generate::schedule` already takes buckets (the 1.7B runs to
+  1,024). Queued on 1ec2a2e: chunks of 32, 128, 16, 64 and 8, each its own run, prompts of 56, 504 and 1,016.
 - [ ] `step278_inkling` against HuggingFace, new digests at 4,096, the slice gate set.
 - [ ] Items 4 to 6.
 
