@@ -658,7 +658,8 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
     before the fix); the eager-join workaround (`burn_tt::gather_whole`) is deleted.
   - [ ] **Inkling's prefill on two cards (~16 tokens/s):** the chunk's experts routed as decode's; larger chunks
     ([serving.md](serving.md) next steps 1). 2026-12-17: loop 2's slice 9 landed (experts grouped by expert,
-    32-row chunks: 1,016 tokens in 28.56 s, -7.1%); slice 10 (trace entries: the bias as a band) is measuring;
+    32-row chunks: 1,016 tokens in 28.56 s, -7.1%); slice 10 landed (the bias as a band, the flash combine and
+    the block residual: 1,016 tokens in 19.03 s, -33.4%);
     the 8K-token target (2-3 s) needs chunks of hundreds of rows, so a trace that does not grow with rows
     ([inkling-codesign-loop.md](inkling-codesign-loop.md)).
   - [ ] **Inkling's decode on two cards (90.9 ms, ~6 ms floor):** op count and fixed costs; a full profile first

@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: slice 10, attention's piecewise work out of the prefill trace, kept](#inkling-2-mini-slice-10-attentions-piecewise-work-out-of-the-prefill-trace-kept-2026-12-17-cards-0-and-1) | 2026-12-17 | the position bias as a band, the flash combine over the blocks as they lie, the block residual without per-position products: prefill -33.4% at 1,016 tokens (19.03 s), decode +0.04%, the build -61% |
 | [Inkling 2 Mini: slice 9, prefill experts grouped by expert, first measure](#inkling-2-mini-slice-9-prefill-experts-grouped-by-expert-first-measure-2026-12-17-cards-0-and-1) | 2026-12-17 | grouped at 32-row chunks: prefill -7.1% at 1,016 tokens, decode unchanged, the build 6.5x |
 | [Inkling 2 Mini: slice 7, a prompt started apart, the chunks' resets out, kept](#inkling-2-mini-slice-7-a-prompt-started-apart-the-chunks-resets-out-kept-2026-12-15-cards-0-and-1) | 2026-12-15 | the 56-token prefill -5.48% on two cards (2,082.8 ms), decode unchanged; N6 (cats with a gap) and the planned prefill chunk killed |
 | [Inkling 2 Mini: slice 6, narrow weights laid by column on their own channels, kept](#inkling-2-mini-slice-6-narrow-weights-laid-by-column-on-their-own-channels-kept-2026-12-15-cards-0-and-1) | 2026-12-15 | a weight of fewer columns than channels laid by column on a channel a column, its bytes once; the message gates' `z D` 288 read entries an op -> 24: one card -2.09% (55.0 ms), two -1.84% (60.3), prefill +0.23% |
@@ -545,6 +546,38 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: slice 10, attention's piecewise work out of the prefill trace, kept (2026-12-17, cards 0 and 1)
+
+Loop 2's slice 10 ([spec](../plans/inkling-codesign-loop/slice-10-trace-entries.md)), `9a641627`, three parts. S10.1
+builds the position bias as a band: a Toeplitz table of the profiles, built once; one product a pass gives every
+distance tile, and one row select reads each key's column. S10.2 folds the flash combine over the blocks as they lie
+(`attention_sinks.rs`, shared with Qwen4). S10.3 computes the block attention residual over a chunk's rows as one
+product a state. The band applies only to chunks starting on a 32-row tile.
+
+Performance contract, BFP8 experts, `tp:0,1`, a 1,024 cache, 32-row chunks, 64 decode steps, 2 warmups and 9 samples
+an arm. B ran first, then A (slice 9's `2bc8c960`).
+
+| | Slice 10 (B) | Slice 9 (A) | |
+|---|--:|--:|--:|
+| 504-token prefill | 9,516.7 ms | 14,391.4 ms | -33.9% |
+| 1,016-token prefill | 19,028.6 ms | 28,562.9 ms | **-33.4%** |
+| Decode step | 60.226 ms | 60.201 ms | +0.04% |
+| Build | 534.2 s | 1,372.0 s | -61% |
+| Runs | `1797531599` | `1797532343` | |
+
+- **Beat the prediction** (≥ 15%, from step 0's shares: bias 22%, combine 6%, residual 5% of a visit). Entries a
+  prompt row on dummy cards (6 layers) fell 655k -> 111k. The trace's per-tile layout work was costing time on the
+  card, not only memory.
+- **Agreement** (`silicon_tp_inkling` `1797537287`, BFP8 on two cards against HuggingFace): top-1 99.22%, top-5
+  100%, PCC mean 0.999259 (least 0.974399). At slice 9's landing (`1797528557`) it was mean 0.999372, least 0.991877.
+  The band and the combine sum in a new order (ADR 0008), each within its derived bound; the worst position's fall
+  is not yet traced to one of them. One-card eager BFP8:
+  mean 0.999278 (least 0.979600).
+- **Gates:** step278 12/12 `1797533995`, silicon_tp_inkling 2/2, Qwen4's four layers bit for bit `1797538344`.
+- **Still to do:** copies are 31.5% of entries (`tt_sum_products`' repacks and the K/V BF16 scatter, D1). Also not
+  yet measured: 128-row chunks on silicon and the 4,080-token prompt. The 8K target needs a trace that does not grow
+  with rows.
 
 ## Inkling 2 Mini: slice 9, prefill experts grouped by expert, first measure (2026-12-17, cards 0 and 1)
 

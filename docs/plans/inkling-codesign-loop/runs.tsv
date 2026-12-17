@@ -418,3 +418,8 @@ date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
 2026-12-17 18:05	1797530737	2bc8c960cc24		gate	step12_mnist		gate set full						PASS	target/perfloop/gates-full/step12_mnist.log
 2026-12-17 18:08	1797530753	2bc8c960cc24		gate	qwen4_four_layers		gate set full						PASS	target/perfloop/gates-full/qwen4_four_layers.log
 2026-12-17 18:17		2bc8c960cc24		gate	conformance		gate set full						PASS	target/perfloop/gates-full/conformance.log
+2026-12-17 18:31	1797531599	9a6416274623	two	bench	s10-ab	B	slice 10 (S10.1-S10.3) at 32-row chunks against slice 9: prefill 9516.7/19028.6 ms (-33.9% / -33.4%); build 534.2 s	TT_GEN_CHUNKS=32 TT_GEN_STEPS=64 TT_GEN_PREFILL_LEN=504,1016	60.226	60.168	60.424	9	KEEP	.claude/worktrees/slice-10-run/target/silicon/bench/1797531599.md
+2026-12-17 18:58	1797532343	2bc8c960cc24	two	bench	s10-ab	A	slice 9 at 32-row chunks (A for slice 10): prefill 14391.4/28562.9 ms; build 1372.0 s	TT_GEN_CHUNKS=32 TT_GEN_STEPS=64 TT_GEN_PREFILL_LEN=504,1016	60.201	60.135	60.282	9	baseline	.claude/worktrees/slice-9-route/target/silicon/bench/1797532343.md
+2026-12-17 19:54	1797533995	9a6416274623		gate	step278_inkling		gate set slice						PASS	.claude/worktrees/slice-10-run/target/perfloop/gates-slice/step278_inkling.log
+2026-12-17 20:12	1797537287	9a6416274623		gate	silicon_tp_inkling		gate set slice						PASS	.claude/worktrees/slice-10-run/target/perfloop/gates-slice/silicon_tp_inkling.log
+2026-12-17 20:15	1797538344	9a6416274623		gate	qwen4_four_layers		gate set slice						PASS	.claude/worktrees/slice-10-run/target/perfloop/gates-slice/qwen4_four_layers.log

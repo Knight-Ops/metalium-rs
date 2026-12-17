@@ -233,5 +233,28 @@ otherwise. Branch `opt/slice-10-trace-entries`:
   6-layer dummy, so about 3 GB. Captured within the host guard (peak 14.1 GB, as at 32 rows).
   - The first band (0ff24d0d) concatenated each query tile's part: 239k entries a row at 128 rows, 153k of them
     that `float_cat`'s repack. 9a641627 stacks the table by query tile with whole-tile swaps and selects once.
-- **Next:** ABBA on two cards, 9a641627 against slice 9's 2bc8c960, at 32-row chunks, then the slice gates; then
-  128-row chunks.
+**Silicon, 2026-12-17** (two cards, BFP8 experts, performance contract, 32-row chunks, 64 decode steps, 2 warmups and
+9 samples an arm, run one after the other: B `9a641627` `1797531599`, then A `2bc8c960` `1797532343`; p10-p90 within
+0.05% in each arm):
+
+| measure | slice 9 (A) | slice 10 (B) | change |
+|---|--:|--:|--:|
+| prefill of 504 tokens | 14,391.4 ms | 9,516.7 ms | -33.9% |
+| prefill of 1,016 tokens | 28,562.9 ms | 19,028.6 ms | **-33.4%** |
+| decode step | 60.201 ms | 60.226 ms | +0.04% |
+| trace build | 1,372 s | 534 s | -61% |
+
+- **Kept:** prefill 33% better (predicted ≥ 15%); decode within the 0.5% line. The batch beat its kill line by a wide
+  margin, so S10.1-S10.3 were not measured leave-one-out.
+- **Gates (slice set, `9a641627`):** step278 12/12 `1797533995`, silicon_tp_inkling 2/2 `1797537287`, Qwen4's four
+  layers `1797538344`; tt-models unit tests 77/77, `clippy -p tt-models` and `fmt` clean. Not run here: two-card
+  serving, step12_mnist and conformance (the change is in `tt-models` only). The Qwen4 session runs the full set on
+  `qwen4-combined` before main.
+- **Agreement** (two cards, BFP8, against HuggingFace): top-1 99.22%, top-5 100%, PCC mean 0.999259 (least
+  0.974399), against slice 9's 0.999372 (least 0.991877, `1797528557`). Top-1 and top-5 are unchanged. The worst
+  position's fall is not yet traced; the band and the combine sum in a new order (ADR 0008).
+- **Landed on inkling-loop 2026-12-17** (`9a641627`). No knobs to delete: the band is chosen by rule (aligned chunk
+  starts).
+- **Not measured yet:** the 4,080-token prompt, 128-row chunks on silicon, and Qwen4's own prefill with S10.2's
+  combine (its four-layer gate is bit for bit). These go with the trace work after the reboot: D1's copies (31.5% of
+  entries) and a trace that does not grow with rows.
