@@ -2060,8 +2060,14 @@ pub struct TraceSamples {
     /// Per unit, its barriers in stream order (empty where unknown).
     unit_barriers: Vec<Vec<UnitBarrier>>,
     pub replays: u32,
-    /// Replays whose stamps outran a unit's buffer: none of their ops were attributed.
+    /// Replays whose stamps outran a unit's buffer. Where unit 0's did not, their ops' spans are
+    /// still attributed from unit 0 (what spans are timed on), and nothing of the other units
+    /// ([`TraceSamples::spans_only`]); where unit 0's did, nothing.
     pub overflowed: u32,
+    /// Of [`TraceSamples::overflowed`], the replays whose spans unit 0 gave: an op of more stamps
+    /// on another unit than a window holds (a top-k's sort on two units) is timed so, and by no
+    /// replay otherwise.
+    pub spans_only: u32,
     /// Each op's stamps on its busiest unit, at most ([`ProfileOptions::stamps`]): what sizes a window.
     stamps: Vec<u32>,
     /// The first op of the next replay's window.
@@ -2316,7 +2322,13 @@ impl Profiler {
                 self.last_replay = Some(trace);
             }
         }
-        if !overflow.is_empty() {
+        // Spans are timed on unit 0 alone (`attribute_replay`): a segmented replay whose other
+        // units overflowed still gives them, and only them.
+        let spans_only = !overflow.is_empty()
+            && !overflow.contains(&0)
+            && matches!(self.pending, Some(Pending::Replay { trace, .. })
+                if self.traces.get(&trace).is_some_and(|t| t.segmented));
+        if !overflow.is_empty() && !spans_only {
             match self.pending.take() {
                 Some(Pending::Eager { label, .. }) => {
                     *self.eager_overflowed.entry(label).or_default() += 1;
@@ -2351,6 +2363,10 @@ impl Profiler {
                     return;
                 };
                 t.replays += 1;
+                if spans_only {
+                    t.overflowed += 1;
+                    t.spans_only += 1;
+                }
                 let unit0 = units.first().map(Vec::as_slice).unwrap_or(&[]);
                 if t.segmented {
                     let (mut ops, mut spans) = (0u32, 0u64);
@@ -2376,6 +2392,9 @@ impl Profiler {
                                 }
                             }
                         }
+                    }
+                    if spans_only {
+                        return;
                     }
                     let marks: Vec<Option<UnitReads>> = units
                         .iter()
@@ -4272,12 +4291,14 @@ impl ProfileReport {
             let sum: u64 = medians.iter().flatten().map(|m| m.span).sum();
             let _ = writeln!(
                 out,
-                "## Trace {}\n\n{} ops, {} replays ({} overflowed), {} ops covered; {:.1} us a \
-                 replay (the covered ops' median spans, summed).\n",
+                "## Trace {}\n\n{} ops, {} replays ({} overflowed, {} of them timed on unit 0 \
+                 alone), {} ops covered; {:.1} us a replay (the covered ops' median spans, \
+                 summed).\n",
                 name(id),
                 t.ops.len(),
                 t.replays,
                 t.overflowed,
+                t.spans_only,
                 t.covered(),
                 self.us(sum)
             );
@@ -5952,30 +5973,29 @@ mod tests {
         );
     }
 
-    /// The negative control: a replay whose stamps outran unit 1's buffer attributes nothing, but
-    /// its wall is kept from unit 0, so its time shows as in no covered span instead of vanishing,
-    /// and its ops are named with the unit that overflowed.
+    /// The negative control: a replay whose stamps outran unit 0's buffer attributes nothing (its
+    /// spans are timed there; its wall too, so only the longest other unit's is kept), and its ops
+    /// are named with the unit that overflowed.
     #[test]
     fn an_overflowed_replays_time_shows_as_uncovered_and_its_ops_are_named() {
         let mut p = three_ops();
         p.next_window(7);
-        p.overflowed(1);
-        p.drained(&[replay(), Vec::new()]);
+        p.overflowed(0);
+        p.drained(&[Vec::new(), replay()]);
         let t = &p.traces[&7];
         assert_eq!((t.replays, t.overflowed, t.covered()), (1, 1, 0));
         let r = &t.replay_records[0];
-        assert_eq!(r.overflowed, vec![1]);
-        assert_eq!((r.wall, r.wall_max, r.ops), (Some(151), Some((0, 151)), 0));
+        assert_eq!(r.overflowed, vec![0]);
+        assert_eq!((r.wall, r.wall_max, r.ops), (None, Some((1, 151)), 0));
         let report = ProfileReport {
             ticks_per_us: 1.0,
             traces: p.traces.clone(),
             ..Default::default()
         };
         let s = report.summary(&|_| "T".into());
-        assert!(s.contains("**151.0 us** is in no covered span"), "{s}");
         assert!(s.contains("Ops no replay stamped (3)"), "{s}");
         assert!(
-            s.contains("0 `x` (y, 9 stamps est., overflowed on unit 1)"),
+            s.contains("0 `x` (y, 9 stamps est., overflowed on unit 0)"),
             "{s}"
         );
         // The next replay starts clean: no overflow carried over.
@@ -5984,5 +6004,37 @@ mod tests {
         let t = &p.traces[&7];
         assert!(t.replay_records[1].overflowed.is_empty());
         assert_eq!(t.covered(), 3);
+    }
+
+    /// A replay whose stamps outran another unit's buffer (an op of more stamps there than a
+    /// window holds, as a top-k's sort on two units) still gives its ops' spans from unit 0, where
+    /// spans are timed, and nothing of the overflowed unit.
+    #[test]
+    fn a_replay_that_overflowed_on_another_unit_is_timed_on_unit_0() {
+        let mut p = three_ops();
+        p.next_window(7);
+        p.overflowed(1);
+        p.drained(&[replay(), Vec::new()]);
+        let t = &p.traces[&7];
+        assert_eq!((t.replays, t.overflowed, t.spans_only), (1, 1, 1));
+        assert_eq!(t.covered(), 3);
+        let r = &t.replay_records[0];
+        assert_eq!(r.overflowed, vec![1]);
+        assert_eq!((r.wall, r.ops), (Some(151), 3));
+        assert!(
+            t.units.iter().all(Vec::is_empty),
+            "no unit's work from a partial replay"
+        );
+        let report = ProfileReport {
+            ticks_per_us: 1.0,
+            traces: p.traces.clone(),
+            ..Default::default()
+        };
+        let s = report.summary(&|_| "T".into());
+        assert!(
+            s.contains("(1 overflowed, 1 of them timed on unit 0 alone)"),
+            "{s}"
+        );
+        assert!(!s.contains("Ops no replay stamped"), "{s}");
     }
 }
