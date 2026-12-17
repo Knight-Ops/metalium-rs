@@ -408,11 +408,28 @@ pub struct Scale<B: Backend> {
 
 /// The relative position bias's bank of profiles, `[d_rel, extent]`, and once prepared
 /// ([`Inkling::prepared`]) as rows, `[extent, d_rel]` in F32: row `d` the profile at distance `d`,
-/// what a one-query step gathers.
+/// what a one-query step gathers; and as a prompt chunk's Toeplitz band (slice 10, S10.1).
 #[derive(Module, Debug)]
 pub struct RelProj<B: Backend> {
     proj: Param<Tensor<B, 2>>,
     rows: Option<Param<Tensor<B, 2>>>,
+    /// The band's table, `[(band_tiles + 1) 32, 32 d_rel]` ([`band_tiles`]): row `(t, j)`
+    /// (distance tile `t`, key column `j`), column `(m, k)` (query row `m` of its tile, component
+    /// `k`), the profile `proj[k, 32 t + m - j]` where that distance lies in `0..extent`, zero
+    /// elsewhere; the last tile's rows all zero ([`band_bias`]).
+    band: Option<Param<Tensor<B, 2>>>,
+    /// `[d_rel, 32 d_rel]`: `[k == k']` at column `(m, k')`, each component repeated for every
+    /// row of a tile.
+    band_spread: Option<Param<Tensor<B, 2>>>,
+    /// `[32, 32 d_rel]`: `[m == m']` at column `(m', k)`, a tile row's own row kept.
+    band_diagonal: Option<Param<Tensor<B, 2>>>,
+}
+
+/// Distance tiles a query tile's band covers for profiles `extent` positions long, when the tile's
+/// first position is a multiple of 32: the key tile `t` tiles back holds distances
+/// `32 t - 31 ..= 32 t + 31`, so tiles `0 ..= ceil(extent / 32)` (33 at Inkling's 1,024).
+pub fn band_tiles(extent: usize) -> usize {
+    extent.div_ceil(32) + 1
 }
 
 impl<B: Backend> RelProj<B> {
@@ -423,7 +440,116 @@ impl<B: Backend> RelProj<B> {
             let rows = self.proj.val().cast(DType::F32).transpose().mul_scalar(1.0);
             self.rows = Some(Param::from_tensor(rows));
         }
+        if self.band.is_none() {
+            let [dr, extent] = self.proj.dims();
+            let device = self.proj.device();
+            let rows = self.rows.as_ref().expect("rows").val();
+            // The profiles' rows with a zero row after them: where a distance lies outside the
+            // extent the band reads it.
+            let padded = Tensor::cat(vec![rows, Tensor::zeros([1, dr], &device)], 0);
+            let tiles = band_tiles(extent);
+            let mut at = Vec::with_capacity((tiles + 1) * 32 * 32);
+            for t in 0..=tiles {
+                for j in 0..32 {
+                    for m in 0..32 {
+                        let d = 32 * t as i64 + m - j;
+                        let inside = t < tiles && (0..extent as i64).contains(&d);
+                        at.push(if inside { d } else { extent as i64 });
+                    }
+                }
+            }
+            let n = at.len();
+            let at = Tensor::<B, 1, Int>::from_data(TensorData::new(at, [n]), &device);
+            let band = padded.select(0, at).reshape([(tiles + 1) * 32, 32 * dr]);
+            let pattern = |rows: usize, f: &dyn Fn(usize, usize, usize) -> bool| {
+                let v: Vec<f32> = (0..rows)
+                    .flat_map(|r| {
+                        (0..32 * dr)
+                            .map(move |c| (c / dr, c % dr))
+                            .map(move |(m, k)| (r, m, k))
+                    })
+                    .map(|(r, m, k)| if f(r, m, k) { 1.0 } else { 0.0 })
+                    .collect();
+                Tensor::<B, 2>::from_data(TensorData::new(v, [rows, 32 * dr]), &device)
+            };
+            self.band = Some(Param::from_tensor(band));
+            self.band_spread = Some(Param::from_tensor(pattern(dr, &|r, _, k| r == k)));
+            self.band_diagonal = Some(Param::from_tensor(pattern(32, &|r, m, _| r == m)));
+        }
     }
+}
+
+/// A prompt chunk's position bias as a band (slice 10, S10.1; Lottolabs' Toeplitz table): for
+/// `rs`, each query row's `d_rel` components (`[t heads, d_rel]`, rows `(query, head)`), the bias
+/// `[1, heads, t, n]` over the keys `at` names ([`RelativeIndex`]'s `band`, one index a query
+/// tile). A query tile's bias at distance tile `t` is `sum_k diag(rs[:, k]) W[t, k]`, every
+/// distance tile at once as one product, `D [t heads, 32 d_rel] x band^T`, `D`'s row `(Q, h, m)`
+/// holding row `m`'s components at columns `(m, k)` (`rs (Q, h, m) x spread`, times `diagonal`).
+/// Each key's column of the result is then a row select of the product's transpose, its index
+/// the pair's distance tile and column, so no op here works on pieces smaller than a tile row
+/// and none grows with `rows x keys`, where the dense table's did (56% of a 32-row visit's
+/// trace entries). Its sums are `d_rel` products each, as the dense table's, and zero where
+/// the distance lies past the extent (the far pairs).
+fn band_bias<B: Backend>(
+    proj: &RelProj<B>,
+    rs: Tensor<B, 2>,
+    at: &[Tensor<B, 1, Int>],
+    [t, hs, n]: [usize; 3],
+) -> Tensor<B, 4> {
+    let dr = rs.dims()[1];
+    let nq = t / 32;
+    let val = |p: &Option<Param<Tensor<B, 2>>>| p.as_ref().expect("prepared").val();
+    let rows = rs
+        .reshape([nq, 32, hs, dr])
+        .swap_dims(1, 2)
+        .reshape([t * hs, dr]);
+    let diagonal = val(&proj.band_diagonal)
+        .reshape([1, 32, 32 * dr])
+        .expand([nq * hs, 32, 32 * dr])
+        .reshape([t * hs, 32 * dr]);
+    let d = rows.matmul(val(&proj.band_spread)) * diagonal;
+    // `[(band_tiles + 1) 32, t heads]`: row `(t, j)`, column `(Q, h, m)`.
+    let band = val(&proj.band).matmul(d.transpose());
+    let parts = at
+        .iter()
+        .enumerate()
+        .map(|(qi, keys)| {
+            band.clone()
+                .narrow(1, qi * hs * 32, hs * 32)
+                .select(0, keys.clone())
+                .transpose()
+                .reshape([hs, 32, n])
+        })
+        .collect();
+    Tensor::cat(parts, 1).reshape([1, hs, t, n])
+}
+
+/// Each query tile's rows of the band ([`band_bias`]) for the keys at `keys` (`[n]`, positions),
+/// the queries' first position `start` (`[1]`, a multiple of 32). Key `p` in tile `kt` at column
+/// `j = p % 32`, from query tile `Q` (position tile `Q'`), lies `Q' - kt` tiles back: its row is
+/// `32 (Q' - kt) + j` while `Q' - kt` is below `tiles` ([`band_tiles`]), else the zero tile's
+/// row `j`. `32 (Q' - kt) = start + 32 Q - p + j`, so no division.
+fn band_rows<B: Backend>(
+    start: Tensor<B, 1, Int>,
+    keys: Tensor<B, 1, Int>,
+    t: usize,
+    tiles: usize,
+) -> Vec<Tensor<B, 1, Int>> {
+    let [n] = keys.dims();
+    let j = keys.clone().remainder_scalar(32);
+    // `32 (Q' - kt)` for query tile 0.
+    let back = start.expand([n]) - keys + j.clone();
+    let zero = j.clone().add_scalar(32 * tiles as i64);
+    (0..t / 32)
+        .map(|q| {
+            let back = back.clone().add_scalar(32 * q as i64);
+            let outside = back
+                .clone()
+                .lower_elem(0)
+                .bool_or(back.clone().greater_elem(32 * (tiles as i64 - 1)));
+            (back + j.clone()).mask_where(outside, zero.clone())
+        })
+        .collect()
 }
 
 /// A depthwise causal convolution's taps, `[channels, 1, kernel]` (PyTorch `Conv1d`), and once
@@ -652,6 +778,9 @@ impl<B: Backend> Layer<B> {
                 rel_logits_proj: RelProj {
                     proj: param([cfg.d_rel, extent], device),
                     rows: None,
+                    band: None,
+                    band_spread: None,
+                    band_diagonal: None,
                 },
                 k_sconv: kv_conv(),
                 v_sconv: kv_conv(),
@@ -1359,10 +1488,15 @@ impl<B: Backend> KvConv<B> {
 /// What every attention of one pass shares, made once from its tokens' positions.
 pub struct RelativeIndex<B: Backend> {
     /// Rows of the per-pass `[t extent, heads]` table each `(query, key)` reads: the query's row
-    /// times `extent`, plus the distance clamped into `0..extent`.
-    index: Tensor<B, 1, Int>,
-    /// `(query, key)` pairs at or past the extent, whose bias is zero: `[1, 1, t, len]`.
-    far: Tensor<B, 4, Bool>,
+    /// times `extent`, plus the distance clamped into `0..extent`. With a band, none.
+    index: Option<Tensor<B, 1, Int>>,
+    /// `(query, key)` pairs at or past the extent, whose bias is zero: `[1, 1, t, len]`. With a
+    /// band, none (its zeros are the far pairs').
+    far: Option<Tensor<B, 4, Bool>>,
+    /// A prompt chunk of whole query tiles: each tile's rows of the band ([`band_rows`]), over
+    /// every position, where the bias is made as a band ([`band_bias`]) and neither `index` nor
+    /// `far` is.
+    band: Option<Vec<Tensor<B, 1, Int>>>,
     /// Keys a full layer's query must not see (later positions), and a sliding layer's (later, or
     /// `window` or more back): `[1, 1, t, len]`.
     full_mask: Tensor<B, 4, Bool>,
@@ -1380,20 +1514,24 @@ pub struct RelativeIndex<B: Backend> {
 /// A sliding layer's blocks and its pairs over their positions ([`RelativeIndex::window`]).
 struct Window<B: Backend> {
     blocks: Tensor<B, 2, Int>,
-    index: Tensor<B, 1, Int>,
-    far: Tensor<B, 4, Bool>,
+    index: Option<Tensor<B, 1, Int>>,
+    far: Option<Tensor<B, 4, Bool>>,
+    band: Option<Vec<Tensor<B, 1, Int>>>,
     sliding_mask: Tensor<B, 4, Bool>,
     len: usize,
 }
 
 impl<B: Backend> RelativeIndex<B> {
-    /// For queries at `positions` (`[t]`) over the first `len` positions; `below_floor` when every
-    /// position is known to be below `log_floor - 1`.
+    /// For queries at `positions` (`[t]`, consecutive) over the first `len` positions;
+    /// `below_floor` when every position is known to be below `log_floor - 1`; `tile_start` when
+    /// the first position is known to be a multiple of 32, where a chunk of whole query tiles
+    /// makes its bias as a band ([`band_bias`]).
     pub fn new(
         cfg: &InklingConfig,
         positions: Tensor<B, 1, Int>,
         len: usize,
         below_floor: bool,
+        tile_start: bool,
     ) -> Self {
         let [t] = positions.dims();
         let device = positions.device();
@@ -1402,33 +1540,42 @@ impl<B: Backend> RelativeIndex<B> {
             "one position table extent for both kinds of layer"
         );
         let extent = cfg.rel_extent as i64;
-        // Each query's pairs with the keys at `keys` (`n` of them): the table rows, the far pairs,
-        // the later keys and the sliding layers' mask.
+        // A chunk of whole query tiles from a tile's start makes its bias as a band (slice 10,
+        // S10.1).
+        let banded = tile_start && t >= 32 && t % 32 == 0;
+        let tiles = band_tiles(cfg.rel_extent);
+        // Each query's pairs with the keys at `keys` (`n` of them): the table rows and the far
+        // pairs (or the band's rows), the later keys and the sliding layers' mask.
         let pairs = |keys: Tensor<B, 1, Int>, n: usize| {
             let d = positions.clone().reshape([t, 1]).expand([t, n])
-                - keys.reshape([1, n]).expand([t, n]);
+                - keys.clone().reshape([1, n]).expand([t, n]);
             let later = d.clone().lower_elem(0);
-            let far = d.clone().greater_equal_elem(extent);
             let sliding_mask = later
                 .clone()
                 .bool_or(d.clone().greater_equal_elem(cfg.window as i64));
+            if banded {
+                let band = band_rows(positions.clone().narrow(0, 0, 1), keys, t, tiles);
+                return (None, None, Some(band), later, sliding_mask);
+            }
+            let far = d.clone().greater_equal_elem(extent);
             let rows = Tensor::<B, 1, Int>::arange(0..t as i64, &device)
                 .mul_scalar(extent)
                 .reshape([t, 1])
                 .expand([t, n]);
             let index = (d.clamp(0, extent - 1) + rows).reshape([t * n]);
-            (index, far, later, sliding_mask)
+            (Some(index), Some(far), None, later, sliding_mask)
         };
-        let (index, far, later, sliding_mask) =
+        let (index, far, band, later, sliding_mask) =
             pairs(Tensor::<B, 1, Int>::arange(0..len as i64, &device), len);
         let window = crate::attention_sinks::flash_window(&positions, cfg.window, len).map(
             |(blocks, keys)| {
                 let n = keys.dims()[0];
-                let (index, far, _, sliding_mask) = pairs(keys, n);
+                let (index, far, band, _, sliding_mask) = pairs(keys, n);
                 Window {
                     blocks,
                     index,
-                    far: far.reshape([1, 1, t, n]),
+                    far: far.map(|f| f.reshape([1, 1, t, n])),
+                    band,
                     sliding_mask: sliding_mask.reshape([1, 1, t, n]),
                     len: n,
                 }
@@ -1447,7 +1594,8 @@ impl<B: Backend> RelativeIndex<B> {
         });
         Self {
             index,
-            far: far.reshape([1, 1, t, len]),
+            far: far.map(|f| f.reshape([1, 1, t, len])),
+            band,
             full_mask: later.reshape([1, 1, t, len]),
             sliding_mask: sliding_mask.reshape([1, 1, t, len]),
             tau,
@@ -1512,9 +1660,9 @@ impl<B: Backend> Attention<B> {
         // A sliding layer whose window is fewer blocks than all reads those alone (bit for bit
         // every block's attention: the rest are masked for every query).
         let window = at.window.as_ref().filter(|_| !full);
-        let (len, index, far) = match window {
-            Some(w) => (w.len, &w.index, &w.far),
-            None => (at.len, &at.index, &at.far),
+        let (len, index, far, band) = match window {
+            Some(w) => (w.len, &w.index, &w.far, &w.band),
+            None => (at.len, &at.index, &at.far, &at.band),
         };
         // The position bias: each head's state times the profiles, read at each pair's distance.
         let rs = project(q_in.clone(), &self.wr_du).cast(DType::F32)
@@ -1526,29 +1674,48 @@ impl<B: Backend> Attention<B> {
                 .reshape([1, 1, hs * dr]);
         let rs = l2_clip(rs.reshape([1, t, hs, dr]), cfg.rel_clip);
         let rs = log_scaled(rs).reshape([t * hs, dr]);
-        let bias = match &self.rel_logits_proj.rows {
-            // One query: each key's profile gathered (its distance's row), then one product per
-            // head and key, `[heads, len]` as the scores lie: the same sums of `d_rel` products
-            // as the table's below, without the table's two transposes.
-            Some(rows) if t == 1 => rs
-                .matmul(rows.val().select(0, index.clone()).transpose())
-                .reshape([1, hs, 1, len]),
-            _ => {
-                let proj = self.rel_logits_proj.proj.val().cast(DType::F32);
-                let extent = proj.dims()[1];
-                // `[t, heads, extent]` -> rows `(query, distance)`, a column a head.
-                let table = rs
-                    .matmul(proj)
-                    .reshape([t, hs, extent])
-                    .swap_dims(1, 2)
-                    .reshape([t * extent, hs]);
-                table
-                    .select(0, index.clone())
-                    .reshape([1, t, len, hs])
-                    .permute([0, 3, 1, 2])
+        let bias = match (band, index, far) {
+            // A prompt chunk of whole query tiles: the band (slice 10, S10.1), its far pairs zero.
+            (Some(band), ..) => {
+                let rel = &self.rel_logits_proj;
+                let prepared;
+                let rel = if rel.band.is_some() {
+                    rel
+                } else {
+                    prepared = {
+                        let mut r = rel.clone();
+                        r.prepare();
+                        r
+                    };
+                    &prepared
+                };
+                band_bias(rel, rs, band, [t, hs, len])
             }
-        }
-        .mask_fill(far.clone().expand([1, hs, t, len]), 0.0);
+            (None, Some(index), Some(far)) => match &self.rel_logits_proj.rows {
+                // One query: each key's profile gathered (its distance's row), then one product
+                // per head and key, `[heads, len]` as the scores lie: the same sums of `d_rel`
+                // products as the table's below, without the table's two transposes.
+                Some(rows) if t == 1 => rs
+                    .matmul(rows.val().select(0, index.clone()).transpose())
+                    .reshape([1, hs, 1, len]),
+                _ => {
+                    let proj = self.rel_logits_proj.proj.val().cast(DType::F32);
+                    let extent = proj.dims()[1];
+                    // `[t, heads, extent]` -> rows `(query, distance)`, a column a head.
+                    let table = rs
+                        .matmul(proj)
+                        .reshape([t, hs, extent])
+                        .swap_dims(1, 2)
+                        .reshape([t * extent, hs]);
+                    table
+                        .select(0, index.clone())
+                        .reshape([1, t, len, hs])
+                        .permute([0, 3, 1, 2])
+                }
+            }
+            .mask_fill(far.clone().expand([1, hs, t, len]), 0.0),
+            _ => unreachable!("a relative index has a band or a table's rows and far pairs"),
+        };
         let sink = project(q_in.clone(), &self.attn_sink_proj)
             .cast(DType::F32)
             .reshape([1, t, hs])
@@ -2726,7 +2893,13 @@ impl<B: Backend> Inkling<B> {
         let start = state.len;
         let len = start + t;
         let positions = Tensor::<B, 1, Int>::arange(start as i64..len as i64, &device);
-        let at = RelativeIndex::new(&self.config, positions, len, len <= self.config.log_floor);
+        let at = RelativeIndex::new(
+            &self.config,
+            positions,
+            len,
+            len <= self.config.log_floor,
+            start % 32 == 0,
+        );
         let x = self.embed(tokens);
         let mut kv: Vec<Box<dyn KvSlot<B> + '_>> = state
             .kv
@@ -2757,7 +2930,13 @@ impl<B: Backend> Inkling<B> {
         let start = state.len;
         let len = start + t;
         let positions = Tensor::<B, 1, Int>::arange(start as i64..len as i64, &device);
-        let at = RelativeIndex::new(&self.config, positions, len, len <= self.config.log_floor);
+        let at = RelativeIndex::new(
+            &self.config,
+            positions,
+            len,
+            len <= self.config.log_floor,
+            start % 32 == 0,
+        );
         let x = self.embed(tokens);
         let mut kv: Vec<Box<dyn KvSlot<B> + '_>> = state
             .kv
@@ -2981,7 +3160,8 @@ impl<B: Backend> Inkling<B> {
         let cfg = &self.config;
         let [_, t, hidden] = x.dims();
         let below_floor = cache.max_len <= cfg.log_floor;
-        let rel = RelativeIndex::new(cfg, own, len, below_floor);
+        // A chunk of whole tiles starts on a tile (`generate::schedule`).
+        let rel = RelativeIndex::new(cfg, own, len, below_floor, true);
         let kv = cache.kv.state();
         let mut convs: Vec<Convs<B>> = cache
             .convs
@@ -3562,6 +3742,100 @@ mod tests {
     /// `(n - 1) u` and the division `u`, so `|p_n - exact| <= (2 eps_max + n u) p_n`. The mix's
     /// products and `n - 1` additions add `(n + 1) u`:
     /// `|out - exact| <= (2 eps_max + (2 n + 1) u) sum_n p_n |s_n|`.
+    /// The banded position bias (slice 10, S10.1) against its definition in F64: for query `q`
+    /// (position `start + q`) and key `p`, `sum_k rs[(q, h), k] proj[k, d]` at distance
+    /// `d = start + q - p` in `0..extent`, zero at or past it. Each is a sum of `d_rel` products
+    /// among the band product's zero ones; a product rounds once and an exact zero adds without
+    /// rounding, so whatever the summation order `|band - exact| <= gamma_{d_rel} sum_k |rs proj|`
+    /// (`gamma_n = n u / (1 - n u)`). Later keys (`d < 0`, masked by every caller) are zero too.
+    /// Starts at the first tile, inside the extent, at its end and past it; every key, and a
+    /// window's keys that start inside tiles (a flash block of 8).
+    #[test]
+    fn the_banded_bias_is_its_definition() {
+        use burn::tensor::TensorData;
+        use burn_flex::{Flex, FlexDevice};
+        type F = Flex;
+        let dev = FlexDevice;
+        let values = |n: usize, seed: u64| -> Vec<f32> {
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+                })
+                .collect()
+        };
+        let u = f64::from(f32::EPSILON) / 2.0;
+        for (extent, t, hs, start, keys) in [
+            (1024, 64, 2, 0, None),
+            (1024, 32, 3, 32, None),
+            (1024, 96, 2, 992, None),
+            (1024, 64, 2, 2080, None),
+            (
+                1024,
+                64,
+                1,
+                1056,
+                Some((1100..1108).chain(40..48).chain(1100..1160).collect()),
+            ),
+            (8, 32, 4, 64, None),
+        ] {
+            let dr = 16;
+            let len = start + t;
+            let keys: Vec<i64> = keys.unwrap_or_else(|| (0..len as i64).collect());
+            let n = keys.len();
+            let proj_v = values(dr * extent, 7 + extent as u64);
+            let rs_v = values(t * hs * dr, 11 + start as u64);
+            let mut rel = RelProj::<F> {
+                proj: Param::from_tensor(Tensor::from_data(
+                    TensorData::new(proj_v.clone(), [dr, extent]),
+                    &dev,
+                )),
+                rows: None,
+                band: None,
+                band_spread: None,
+                band_diagonal: None,
+            };
+            rel.prepare();
+            let rs = Tensor::<F, 2>::from_data(TensorData::new(rs_v.clone(), [t * hs, dr]), &dev);
+            let start_t =
+                Tensor::<F, 1, Int>::from_data(TensorData::new(vec![start as i64], [1]), &dev);
+            let keys_t = Tensor::<F, 1, Int>::from_data(TensorData::new(keys.clone(), [n]), &dev);
+            let rows = band_rows(start_t, keys_t, t, band_tiles(extent));
+            let got = band_bias(&rel, rs, &rows, [t, hs, n])
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap();
+            assert_eq!(got.len(), hs * t * n);
+            for h in 0..hs {
+                for q in 0..t {
+                    for (i, &p) in keys.iter().enumerate() {
+                        let d = (start + q) as i64 - p;
+                        let g = f64::from(got[(h * t + q) * n + i]);
+                        if !(0..extent as i64).contains(&d) {
+                            assert_eq!(g, 0.0, "extent {extent} start {start} h {h} q {q} key {p}");
+                            continue;
+                        }
+                        let (mut exact, mut mag) = (0.0f64, 0.0f64);
+                        for k in 0..dr {
+                            let x = f64::from(rs_v[(q * hs + h) * dr + k])
+                                * f64::from(proj_v[k * extent + d as usize]);
+                            exact += x;
+                            mag += x.abs();
+                        }
+                        let bound = dr as f64 * u / (1.0 - dr as f64 * u) * mag;
+                        assert!(
+                            (g - exact).abs() <= bound,
+                            "extent {extent} start {start} h {h} q {q} key {p}: {g} vs {exact} (bound {bound})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_rows_block_residual_is_within_its_bound() {
         use burn::tensor::TensorData;

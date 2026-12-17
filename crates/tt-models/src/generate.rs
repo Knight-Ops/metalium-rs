@@ -852,8 +852,17 @@ pub fn probe_refuse_chunks_from(rows: Option<usize>) {
 /// How a prompt of `len` tokens is fed with chunks of the sizes `buckets` (ascending): the
 /// smallest that covers it; past the largest, chunks of the largest, then the smallest that
 /// covers the rest.
+///
+/// A chunk of whole tiles (32 rows or more, a multiple of 32) starts at a multiple of 32: a model
+/// may rely on it (Inkling's position bias as a band, `inkling::band_bias`). Every chunk but the
+/// last is the largest, so this holds wherever the largest is a multiple of 32 or one tile row
+/// covers every chunk; other buckets are refused here.
 pub fn schedule(len: usize, buckets: &[usize]) -> Vec<Chunk> {
     let largest = *buckets.last().expect("a bucket");
+    assert!(
+        largest % 32 == 0 || largest < 32 || buckets.iter().all(|&b| b < 32 || b % 32 != 0),
+        "chunk sizes {buckets:?}: a chunk of whole tiles would start inside a tile"
+    );
     let mut out = Vec::new();
     let mut start = 0;
     while start < len {
@@ -1975,6 +1984,12 @@ mod tests {
         assert_eq!(schedule(5, &[4, 8]), [c(0, 5, 8)]);
         assert_eq!(schedule(8, &[4, 8]), [c(0, 8, 8)]);
         assert_eq!(schedule(9, &[4, 8]), [c(0, 8, 8), c(8, 1, 4)]);
+        // Whole-tile chunks start on a tile.
+        for len in [1, 31, 32, 33, 200, 1016] {
+            for chunk in schedule(len, &[8, 32, 128]) {
+                assert!(chunk.c % 32 != 0 || chunk.start % 32 == 0, "{chunk:?}");
+            }
+        }
         assert_eq!(schedule(13, &[4, 8]), [c(0, 8, 8), c(8, 5, 8)]);
         assert_eq!(schedule(16, &[4, 8]), [c(0, 8, 8), c(8, 8, 8)]);
         assert_eq!(schedule(300, &[64, 256]), [c(0, 256, 256), c(256, 44, 64)]);
