@@ -55,11 +55,11 @@ The result goes into this file and sets the predictions below.
 
 - **A 32-row chunk takes 1,035 ms on the card** (median of 51 replays, unit 0), 1,438 ms host-timed with the stamps'
   read-back. Unprofiled it is ~960 ms. The profiled bench reports 22.9 s for 504 tokens, and the build took 34 min.
-- **Coverage is thin.** The stamp windows reached only ops 0-372 of the trace's 9,512, i.e. the first two 16-row
+- **Coverage is thin.** The stamp windows reached only ops 0-372 of the trace's 9,512, i.e. the first two layer
   visits. The routed `gate | up` gather of the first visit (op 160) overflowed its unit and is unstamped; it is taken
-  as op 170's 2.4 ms, its twin in the visit's second half.
-- **One full visit (ops 54-220, 16 rows of one layer): ~20.3 ms, spans summed.** 48 visits of ~20 ms make up the
-  ~1 s chunk, so the visit is representative.
+  as op 170's 2.4 ms, its twin for the visit's other 16 rows (`DENSE_ROWS_MAX`).
+- **One full visit (ops 54-220, the chunk's 32 rows through one layer): ~20.3 ms, spans summed.** A chunk makes 48
+  visits (layers 6-17 run three passes), and 48 x ~20 ms is the ~1 s chunk, so the visit is representative.
 
 | share of a visit | us | % | what |
 |---|--:|--:|---|
@@ -73,6 +73,10 @@ The result goes into this file and sets the predictions below.
 - **Reading.** The routed experts are the largest single share, but a minority (~37%). Attention's glue is nearly as
   large, and it scales with rows x cache length, so it grows at long prompts. The `tt_sum_products` ops (one a row)
   and the native repacks are per-row work that big chunks do not amortise.
+- **The bias is banded.** It is zero at or past `rel_extent` (1,024) and sliding layers see a 1,024 window, yet the
+  bias is built as a dense `[heads, t, len]` table (24 heads), transposed and masked. At a 1,024-row chunk of an
+  8K prompt that is ~200M F32 elements a visit. Building only the band, and no bias for flash blocks outside it, is
+  the next slice's first candidate.
 - **Consequence for this slice.** Grouping can remove at most ~37% of a 32-row chunk's time. At 1,016 tokens that is
   30.7 s -> ~20 s at best, short of the slice's 15 s target. The rest of the target needs bigger chunks (S9.5) plus
   the next slice: attention's repacks and `tt_sum_products`. The direct measure is the grouped A/B (run queued).
