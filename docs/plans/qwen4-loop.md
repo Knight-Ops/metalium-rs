@@ -1224,7 +1224,22 @@ only brings it to 0.04-0.13, at 8 to the token op's. It is the products' accumul
 to 10 bits below its largest) against `T = (I + A)^-1`, whose entries grow with the block for alike keys (flex's F32
 does not see it). So Qwen4's block is 4 (`91db4b1`); a larger block needs `T` and the products of it computed in F32
 (SFPU forward substitution, as tt-metal's Horner/forward substitution may), not the Matrix Unit. Blocks of 4 on the
-card: waiting for the cards.
+card: below.
+
+*Measured, blocks of 4* (2026-12-17, `91db4b1`, two cards, performance contract, chunks of 16): the whole model passes
+its floor, PCC mean against HuggingFace **0.991374** (floor 0.98734; the token op's 0.993082), top-1 96.09% (the
+emulated model's 96.09%), top-5 100%, decode 58.94 ms (`silicon_tp_qwen4`, 1797470365). **But the 8,000-token prefill
+is 247.61 s** against the token op's 211.60 s (**+17.0%**) and blocks of 64's 188.78 s (1797472780); decode 59.58 ms
+(64 cache), 159.6 ms (8,000). A 16-row chunk is four blocks of the ~25-op form, against one op of 161 entries.
+
+**Verdict: killed** (2026-12-17). The composed WY form on the Matrix Unit has no block both within the floor and
+faster than the token op: 16 (blocks of 64 in 16-row chunks) is -10.8% and fails PCC, 4 passes and is +17%. Qwen4's
+prefill is the token op again: `GatedDeltaNet::forward`'s block and Qwen4's `delta_block` are deleted (failed-approaches,
+"Prefill"). `qwen35::delta_rule_chunkwise`, `delta_bound` and `step341` (its gate and the card-error probe) stay: the
+oracle and the evidence for the retry, a WY **op** whose `T = (I + A)^-1` and the products with it are F32 on the SFPU
+(forward substitution), at blocks of 16-64, one op a chunk. Even then blocks of 64's measured gain caps the delta rule's
+share near 11% of the prefill: the per-chunk costs are elsewhere, so 6.13c (larger chunks) and 6.13b (grouped experts,
+slice 9) come first.
 
 *The dummy device's view* (`dummy-device` at `ae3eae8`, Qwen4's four layers, 8,192 cache, `--blocks none`): WY
 **added** entries, +16.9% a 16-row chunk (5.09 -> 5.95 M; ops 434 -> 660), +6.4% a 64-row chunk (16.1 -> 17.1 M),
@@ -1236,7 +1251,8 @@ fitted to a profile (`cargo xtask plan-fit`), with a per-op compute term.
 branch, its roadmap entry):
 - [ ] one profiled card run of the prefill at the plans' commit, and `cargo xtask plan-fit` to it;
 - [ ] a per-op compute term in `est_us` (tiles computed, an op's inner loop such as the delta rule's tokens);
-- [ ] held out: the fitted dummy ranks blocks of 64 and of 4 as the card did, their prefills within ~10%.
+- [ ] held out: the fitted dummy ranks blocks of 64, the token op and blocks of 4 as the card did (188.8 < 211.6 <
+  247.6 s at 8,000 tokens), their prefills within ~10%.
 
 #### 6.13b Routed experts grouped by expert for chunks (outline; spec after 6.13a)
 
