@@ -638,7 +638,15 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
 - [ ] **One target directory a feature set** (`CARGO_TARGET_DIR` per `--profile` / `--feature` in `xtask/src/silicon.rs`): ~2 min rebuilds today.
 - [ ] **Weights loaded once a session** (a 1.7B reload costs 60-90 s a run).
 - [ ] **One command a change:** pick and run the affected gates on card 0, ttsim spikes first.
-- [ ] **Plans on dummy cards** (`crates/tt-dummy`, `cargo xtask plan`, [README](../../crates/tt-dummy/README.md)): a model's traces built without a card in under a minute, op by op; matches card 0's step305 trace table on every structural column (2026-12-16). Open: dump the real fixture (`silicon_dump_dummy_fixture`, read-only) and compare digests with a card run that prints them; fit `est_us` (`cargo xtask plan-fit`) to a profile of the same build; FLOPs for the product paths beyond `matmul_dram_inner`.
+- [ ] **Plans on dummy cards** (`crates/tt-dummy`, `cargo xtask plan`, [README](../../crates/tt-dummy/README.md)): a model's traces built without a card in under a minute, op by op; matches card 0's step305 trace table on every structural column (2026-12-16). Open: dump the real fixture (`silicon_dump_dummy_fixture`, read-only) and compare digests with a card run that prints them; fit `est_us` (`cargo xtask plan-fit`) to a profile of the same build; FLOPs for the product paths beyond `matmul_dram_inner`. **Make it predict time** (owner, 2026-12-17; after Qwen4's 6.13a runs at blocks of 64 and of 4 are in; on 6.13a the
+  dummy counted +17% entries for WY where the card ran 11% faster, because the token-at-a-time op's cost is its in-L1
+  loop, which entries do not price):
+  - [ ] one profiled card run (`--profile`, ~30-60 min) of Qwen4's prefill at the commit the plans are made at, and
+    `cargo xtask plan-fit` to it;
+  - [ ] a per-op compute term in `est_us` (tiles an op computes and its inner loop's length, e.g. a delta rule's
+    tokens), beyond entries, barriers and bytes;
+  - [ ] a held-out check: the fitted dummy ranks 6.13a's blocks of 64 and of 4 as the card did and predicts their
+    prefills within ~10%; then it ranks optimizations before the cards, else it stays a structure tool.
 - [ ] **A single-card silicon filter must not open the other card:** two-chip tests (`with_mesh_device`) open cards `0..chips` whatever `--device` says ([tt-metal-parity.md](tt-metal-parity.md) §6, issue 12).
 - [ ] **F20-F26:**
   - the simulator suite on branch pushes;
