@@ -1259,10 +1259,17 @@ branch, its roadmap entry):
   four layers is 39.46 / 46.37 / 50.02 ms (-14.9% / +7.9%), against the card's -10.8% / +17.0%: each ratio within 8%.
   Refit with every entry slot and in-L1 copy as features (`3959a993`): R^2 0.995, and 46.26 / 50.80 / 57.53 ms
   (-8.9% / +13.2%), each ratio within 3.5%. Details: `crates/tt-dummy/README.md`, "Fitted and held out".
-- [ ] **Found by the fit: the QSA top-k's sort is ~2.15 ms an op, three a four-layer trace** (~6.4 ms of a decode step
-  at an 8,192 cache, 19.1 ms), measured by no profile: its 3,118 stamps overflow every window. Cost derived from the
-  replays' walls (`plan-fit`). Next: make the profile mode measure an op larger than a window (stamp its span only),
-  then attack the sort (two units of 120).
+- [x] **Found by the fit: the QSA top-k's sort is ~2.15 ms an op, three a four-layer trace** (~6.4 ms of a decode step
+  at an 8,192 cache), measured by no profile: its 3,118 stamps overflowed every window. Cost derived from the replays'
+  walls (`plan-fit`). The profile mode now times a replay that overflowed on units other than unit 0 from unit 0's
+  stamps (`103e6472`): the chunk's three sorts measured at 2.51 ms each (`1797524429`). Still blind: an over-window op
+  that runs on unit 0 itself (decode's sorts: one problem, one column block, unit 0).
+- [x] **The sort one op a stage, a stage's passes spread** (`sort-spread` `d8ff868`): decode after 8,000 tokens
+  18.14 -> 11.68 ms (**-35.6%**), prefill 25.07 -> 21.71 s (-13.4%), decode at 64 unchanged; bit for bit (step305's
+  QSA gates, step279, step136 on card 0). Kept. The dummy shows the cost: the 16-row chunk's capture is refused once at
+  unit (1, 2) for program-cache room and captured spread (more units hold sort programs): pressure
+  6.13c must budget for. The dummy could not predict the gain (the sort class was an intercept from walls): refit after
+  structural changes.
 
 #### 6.13b Routed experts grouped by expert for chunks (outline; spec after 6.13a)
 
