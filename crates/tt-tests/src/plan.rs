@@ -104,8 +104,8 @@ pub struct CostModel {
 
 /// One op class's fitted cost (`cargo xtask plan-fit`): us at no work, and us an entry on the
 /// busiest unit's stream, a KB through GDDR on the busiest unit, a KB L1 to L1 on the busiest unit,
-/// a MFLOP of the op's products, and a mover entry (a read or write inside a `PAIR` section) on the
-/// busiest unit.
+/// a MFLOP of the op's products, a mover entry (a read or write inside a `PAIR` section), an entry
+/// slot of any kind and an in-L1 copy entry (a repack's piece), each on the busiest unit.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ClassCost {
     pub intercept_us: f64,
@@ -114,11 +114,13 @@ pub struct ClassCost {
     pub l1_kb_us: f64,
     pub mflop_us: f64,
     pub move_us: f64,
+    pub slot_us: f64,
+    pub copy_us: f64,
 }
 
 impl ClassCost {
     /// The features `plan-fit` fits it on, in its coefficients' order.
-    pub fn features(op: &OpRow) -> [f64; 6] {
+    pub fn features(op: &OpRow) -> [f64; 8] {
         [
             1.0,
             op.entries_busiest as f64,
@@ -126,10 +128,12 @@ impl ClassCost {
             op.l1_bytes_busiest as f64 / 1e3,
             op.flops as f64 / 1e6,
             op.moves_busiest as f64,
+            op.listed_busiest as f64,
+            op.copies_busiest as f64,
         ]
     }
 
-    pub fn coefficients(&self) -> [f64; 6] {
+    pub fn coefficients(&self) -> [f64; 8] {
         [
             self.intercept_us,
             self.entry_us,
@@ -137,6 +141,8 @@ impl ClassCost {
             self.l1_kb_us,
             self.mflop_us,
             self.move_us,
+            self.slot_us,
+            self.copy_us,
         ]
     }
 
@@ -181,7 +187,8 @@ impl CostModel {
     }
 
     /// A `plan-fit` file: lines `name value` (a prior's coefficient), `class <intercept_us>
-    /// <entry_us> <unit_kb_us> <l1_kb_us> <mflop_us> <move_us> <class name>`, `#` comments.
+    /// <entry_us> <unit_kb_us> <l1_kb_us> <mflop_us> <move_us> <slot_us> <copy_us> <class name>`,
+    /// `#` comments.
     pub fn parse(text: &str, source: &str) -> Result<CostModel, String> {
         let mut m = CostModel::prior();
         for line in text.lines().map(str::trim) {
@@ -189,13 +196,13 @@ impl CostModel {
                 continue;
             }
             if let Some(rest) = line.strip_prefix("class ") {
-                let mut f = rest.splitn(7, ' ');
-                let mut c = [0.0; 6];
+                let mut f = rest.splitn(9, ' ');
+                let mut c = [0.0; 8];
                 for v in &mut c {
                     *v = f
                         .next()
                         .and_then(|v| v.parse().ok())
-                        .ok_or_else(|| format!("{source}: `{line}`: six coefficients first"))?;
+                        .ok_or_else(|| format!("{source}: `{line}`: eight coefficients first"))?;
                 }
                 let name = f
                     .next()
@@ -210,6 +217,8 @@ impl CostModel {
                         l1_kb_us: c[3],
                         mflop_us: c[4],
                         move_us: c[5],
+                        slot_us: c[6],
+                        copy_us: c[7],
                     },
                 );
                 continue;
@@ -302,6 +311,13 @@ pub struct OpRow {
     /// units' own streams) does not count.
     pub moves: u64,
     pub moves_busiest: u64,
+    /// Its entry slots of every kind (records, sections), on all its units and on its busiest:
+    /// what it adds to the trace's `entries`. And its in-L1 copy entries (`COPY_WORDS`,
+    /// `COPY_HALFWORDS`): a repack writes one a piece, most of a chunk trace's entries.
+    pub listed: u64,
+    pub listed_busiest: u64,
+    pub copies: u64,
+    pub copies_busiest: u64,
     pub flops: u64,
     /// The profile mode's stamps it could make at `Detail::Ops` on its busiest unit: what a
     /// profiled span pays that a plan's entries do not show.
@@ -321,6 +337,9 @@ impl OpRow {
             .unwrap_or(0);
         let l1_busiest = op.unit_bytes.iter().map(|(_, b)| b.l1).max().unwrap_or(0);
         let moves = |b: &tt_kernels::profile_mode::OpBytes| b.reads + b.writes;
+        let busiest_of = |f: fn(&tt_kernels::profile_mode::OpBytes) -> u64| {
+            op.unit_bytes.iter().map(|(_, b)| f(b)).max().unwrap_or(0)
+        };
         let mut row = OpRow {
             index,
             label: op.label.to_string(),
@@ -339,12 +358,11 @@ impl OpRow {
             unit_bytes_busiest: busiest,
             l1_bytes_busiest: l1_busiest,
             moves: op.unit_bytes.iter().map(|(_, b)| moves(b)).sum(),
-            moves_busiest: op
-                .unit_bytes
-                .iter()
-                .map(|(_, b)| moves(b))
-                .max()
-                .unwrap_or(0),
+            moves_busiest: busiest_of(moves),
+            listed: op.unit_bytes.iter().map(|(_, b)| b.listed).sum(),
+            listed_busiest: busiest_of(|b| b.listed),
+            copies: op.unit_bytes.iter().map(|(_, b)| b.copies).sum(),
+            copies_busiest: busiest_of(|b| b.copies),
             flops: op.cost.flops,
             stamps: op.stamps[0],
             est_us: 0.0,
@@ -373,6 +391,10 @@ impl OpRow {
             "l1_bytes_busiest": self.l1_bytes_busiest,
             "moves": self.moves,
             "moves_busiest": self.moves_busiest,
+            "listed": self.listed,
+            "listed_busiest": self.listed_busiest,
+            "copies": self.copies,
+            "copies_busiest": self.copies_busiest,
             "flops": self.flops,
             "stamps": self.stamps,
             "est_us": (self.est_us * 1e3).round() / 1e3,

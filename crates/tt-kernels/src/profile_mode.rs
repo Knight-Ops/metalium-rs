@@ -243,6 +243,11 @@ pub struct OpBytes {
     /// Bytes moved L1 to L1, not through GDDR: `WRITE_L1`, `WRITE_L1_MCAST` (once, however many
     /// tiles its rectangle reaches) and `READ_L1` entries' lengths. Not in `read` or `write`.
     pub l1: u64,
+    /// Entry slots counted (a record's every slot, a `PAIR` section's entries): what the op adds
+    /// to its trace's `entries`.
+    pub listed: u64,
+    /// Of those, `COPY_WORDS` / `COPY_HALFWORDS` entries: a repack's in-L1 copies, one a piece.
+    pub copies: u64,
 }
 
 /// GDDR channels and the endpoints (ports) a channel has.
@@ -259,6 +264,8 @@ impl OpBytes {
         self.b += o.b;
         self.ahead += o.ahead;
         self.l1 += o.l1;
+        self.listed += o.listed;
+        self.copies += o.copies;
         for c in 0..CHANNELS {
             for p in 0..PORTS {
                 self.endpoint[c][p] += o.endpoint[c][p];
@@ -288,9 +295,13 @@ impl OpBytes {
     /// validated it, so that does not happen.
     pub fn count(&mut self, entries: &[[u32; 8]]) {
         use tt_isa::dm::{record, TILE_SLOT};
+        self.listed += entries.len() as u64;
         let mut i = 0;
         while i < entries.len() {
             let head = entries[i];
+            if head[0] == op::COPY_WORDS || head[0] == op::COPY_HALFWORDS {
+                self.copies += 1;
+            }
             let n = record::len(head[0]).max(1);
             if record::is_record(head[0]) {
                 let Some(rec) = entries.get(i..i + n) else {

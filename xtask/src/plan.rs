@@ -63,7 +63,8 @@ usage: cargo xtask plan-fit --plan <dir> --profile <dir> [--out <file>]
   differently and a profile samples windows of a trace. Each op class (its first
   list's name) is fitted by itself, its median span against 1, its entries on the
   busiest unit's stream, its KB through GDDR and L1 to L1 on the busiest unit,
-  its MFLOPs and its mover entries (PAIR reads and writes) on the busiest unit,
+  its MFLOPs, and its mover entries (PAIR reads and writes), entry slots and
+  in-L1 copy entries on the busiest unit,
   by non-negative least squares; every op pooled is the fallback (class
   `*`). Writes the classes as TT_PLAN_COST reads them (default <plan>/cost.txt)
   and prints the joins, each trace's sums (card, fit, the plan's estimate) and the
@@ -437,6 +438,11 @@ fn diff_text(a: &BTreeMap<String, Json>, b: &BTreeMap<String, Json>) -> String {
 /// forever here on collinear features (a class whose entries and mover entries rise together);
 /// enumeration cannot, and a singular subset is skipped.
 pub fn nnls(a: &[Vec<f64>], b: &[f64], n: usize) -> Vec<f64> {
+    nnls_at_most(a, b, n, n)
+}
+
+/// [`nnls`] with at most `terms` nonzero coefficients: the best subset of that size or less.
+pub fn nnls_at_most(a: &[Vec<f64>], b: &[f64], n: usize, terms: usize) -> Vec<f64> {
     assert!(n <= 12, "nnls enumerates 2^n subsets: n = {n}");
     // The normal equations once: `A^T A` and `A^T b`.
     let mut ata = vec![vec![0.0; n]; n];
@@ -469,6 +475,9 @@ pub fn nnls(a: &[Vec<f64>], b: &[f64], n: usize) -> Vec<f64> {
     let btb: f64 = b.iter().map(|v| v * v).sum();
     let mut best = (vec![0.0; n], btb);
     for mask in 1u32..(1 << n) {
+        if mask.count_ones() as usize > terms {
+            continue;
+        }
         let idx: Vec<usize> = (0..n).filter(|&j| mask >> j & 1 == 1).collect();
         let k = idx.len();
         let mut m: Vec<Vec<f64>> = idx
@@ -541,13 +550,13 @@ fn cost_classes(text: &str) -> Result<BTreeMap<String, [f64; FEATURES]>, String>
         let Some(rest) = line.strip_prefix("class ") else {
             continue;
         };
-        let mut f = rest.splitn(7, ' ');
+        let mut f = rest.splitn(FEATURES + 1, ' ');
         let mut c = [0.0; FEATURES];
         for v in &mut c {
             *v = f
                 .next()
                 .and_then(|v| v.parse().ok())
-                .ok_or_else(|| format!("`{line}`: six coefficients first"))?;
+                .ok_or_else(|| format!("`{line}`: {FEATURES} coefficients first"))?;
         }
         let name = f.next().filter(|n| !n.is_empty());
         out.insert(
@@ -722,6 +731,51 @@ fn profile_ops(dir: &Path) -> Result<BTreeMap<String, Vec<ProfiledOp>>, String> 
         .collect())
 }
 
+/// Every `replays.tsv` under `dir`: each trace's median replay wall time, us, over the replays
+/// that recorded one.
+fn profile_walls(dir: &Path) -> Result<BTreeMap<String, f64>, String> {
+    let mut walls: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.filter_map(|e| e.ok()) {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.file_name().is_some_and(|n| n == "replays.tsv") {
+                let text =
+                    std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+                let mut lines = text.lines();
+                let head: Vec<&str> = lines.next().unwrap_or("").split('\t').collect();
+                let col = |n: &str| head.iter().position(|h| *h == n);
+                let (Some(s), Some(w)) = (col("source"), col("wall_us")) else {
+                    return Err(format!(
+                        "{}: not the profile mode's replays.tsv",
+                        p.display()
+                    ));
+                };
+                for line in lines {
+                    let f: Vec<&str> = line.split('\t').collect();
+                    if let (Some(src), Some(wall)) =
+                        (f.get(s), f.get(w).and_then(|v| v.parse::<f64>().ok()))
+                    {
+                        walls.entry(src.to_string()).or_default().push(wall);
+                    }
+                }
+            }
+        }
+    }
+    Ok(walls
+        .into_iter()
+        .map(|(t, mut w)| {
+            w.sort_by(f64::total_cmp);
+            (t, w[w.len() / 2])
+        })
+        .collect())
+}
+
 /// The longest common subsequence of `a` and `b` (pairs of indices, in order): how a plan's ops
 /// and a profile's are joined. A profiled build is not the plan's op for op (its stamps change
 /// how barriers merge, so a merge one op earlier moves every later index), and a profile samples
@@ -760,10 +814,11 @@ fn op_class(what: &str) -> &str {
 }
 
 /// How many features a class is fitted on.
-const FEATURES: usize = 6;
+const FEATURES: usize = 8;
 
 /// The features a class is fitted on (`tt_tests::plan::ClassCost::features`): 1, entries on the
-/// busiest unit's stream, KB through GDDR on it, KB L1 to L1 on it, MFLOPs, mover entries on it.
+/// busiest unit's stream, KB through GDDR on it, KB L1 to L1 on it, MFLOPs, and on it mover
+/// entries, entry slots of every kind and in-L1 copy entries.
 fn class_features(op: &Json) -> [f64; FEATURES] {
     [
         1.0,
@@ -772,6 +827,8 @@ fn class_features(op: &Json) -> [f64; FEATURES] {
         op.get("l1_bytes_busiest").num() / 1e3,
         op.get("flops").num() / 1e6,
         op.get("moves_busiest").num(),
+        op.get("listed_busiest").num(),
+        op.get("copies_busiest").num(),
     ]
 }
 
@@ -792,9 +849,17 @@ pub fn fit(args: impl Iterator<Item = String>) -> Result<(), String> {
     let plan = PathBuf::from(arg(&args, "--plan").ok_or_else(|| FIT_USAGE.to_string())?);
     let profile = PathBuf::from(arg(&args, "--profile").ok_or_else(|| FIT_USAGE.to_string())?);
     let out = arg(&args, "--out").map_or_else(|| plan.join("cost.txt"), PathBuf::from);
+    let terms: usize = match arg(&args, "--terms") {
+        Some(t) => t.parse().map_err(|_| format!("--terms {t}: a count"))?,
+        None => FEATURES,
+    };
     let profiled = profile_ops(&profile)?;
     let plan_traces = traces(&plan)?;
+    let walls = profile_walls(&profile)?;
     let mut joined: Vec<Joined> = Vec::new();
+    // Each trace's ops no replay measured (an op of more stamps than a window holds overflows
+    // every window it is in: a QSA top-k's sort).
+    let mut unmeasured: BTreeMap<&str, Vec<&Json>> = BTreeMap::new();
     let mut report =
         String::from("| trace | plan ops | profiled ops | joined |\n|---|--:|--:|--:|\n");
     for (name, t) in &plan_traces {
@@ -815,6 +880,18 @@ pub fn fit(args: impl Iterator<Item = String>) -> Result<(), String> {
             ops.len(),
             prof.len(),
             pairs.len()
+        );
+        let mut hit = vec![false; ops.len()];
+        for &(i, _) in &pairs {
+            hit[i] = true;
+        }
+        unmeasured.insert(
+            name,
+            ops.iter()
+                .zip(&hit)
+                .filter(|(_, h)| !**h)
+                .map(|(o, _)| *o)
+                .collect(),
         );
         for (i, j) in pairs {
             joined.push(Joined {
@@ -843,7 +920,7 @@ pub fn fit(args: impl Iterator<Item = String>) -> Result<(), String> {
             .map(|&i| class_features(joined[i].op).to_vec())
             .collect();
         let b: Vec<f64> = ix.iter().map(|&i| joined[i].span_us).collect();
-        nnls(&a, &b, FEATURES)
+        nnls_at_most(&a, &b, FEATURES, terms)
     };
     let predict = |x: &[f64], op: &Json| {
         class_features(op)
@@ -874,7 +951,7 @@ pub fn fit(args: impl Iterator<Item = String>) -> Result<(), String> {
         "# cargo xtask plan-fit --plan {} --profile {}\n\
          # {} ops joined by sequence; {} classes: rms {:.2} us of a mean span {mean:.2} us, \
          R^2 {:.3} (pooled alone: R^2 {:.3})\n\
-         # class <intercept_us> <entry_us> <unit_kb_us> <l1_kb_us> <mflop_us> <move_us> <name>\n",
+         # class <intercept_us> <entry_us> <unit_kb_us> <l1_kb_us> <mflop_us> <move_us> <slot_us> <copy_us> <name>\n",
         plan.display(),
         profile.display(),
         joined.len(),
@@ -885,14 +962,60 @@ pub fn fit(args: impl Iterator<Item = String>) -> Result<(), String> {
     );
     let class_line = |name: &str, x: &[f64]| {
         format!(
-            "class {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {name}\n",
-            x[0], x[1], x[2], x[3], x[4], x[5]
+            "class {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {name}\n",
+            x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]
         )
     };
     text += &class_line("*", &pooled);
     for (c, x, n) in &lines {
         text += &format!("# {n} ops\n");
         text += &class_line(c, x);
+    }
+    // The classes no replay measured an op of: each a cost an op, from what each trace's median
+    // replay took beyond its measured ops' spans and the fit's estimate of its other unmeasured
+    // ops (non-negative least squares over the traces).
+    let fitted: BTreeMap<&str, &Vec<f64>> = lines.iter().map(|(c, x, _)| (*c, x)).collect();
+    let mut unseen: Vec<&str> = unmeasured
+        .values()
+        .flatten()
+        .map(|o| op_class(o.get("what").str()))
+        .filter(|c| !fitted.contains_key(c))
+        .collect();
+    unseen.sort_unstable();
+    unseen.dedup();
+    let mut beyond = String::new();
+    if !unseen.is_empty() {
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for (t, ops) in &unmeasured {
+            let Some(&wall) = walls.get(*t) else {
+                continue;
+            };
+            let spans: f64 = joined
+                .iter()
+                .filter(|j| j.trace == *t)
+                .map(|j| j.span_us)
+                .sum();
+            let mut rest = wall - spans;
+            let mut row = vec![0.0; unseen.len()];
+            for o in ops {
+                let c = op_class(o.get("what").str());
+                match fitted.get(c) {
+                    Some(x) => rest -= predict(x, o),
+                    None => row[unseen.binary_search(&c).unwrap()] += 1.0,
+                }
+            }
+            beyond += &format!(
+                "| {t} | {wall:.0} | {spans:.0} | {} | {rest:.0} |\n",
+                ops.len()
+            );
+            a.push(row);
+            b.push(rest);
+        }
+        let x = nnls(&a, &b, unseen.len());
+        text += "# classes no replay measured: a cost an op from the replays' walls\n";
+        for (c, us) in unseen.iter().zip(&x) {
+            text += &class_line(c, &[*us, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        }
     }
     std::fs::write(&out, &text).map_err(|e| format!("{}: {e}", out.display()))?;
     // Each trace's joined ops: the card's sum, the fit's and the plan's own estimate.
@@ -923,6 +1046,10 @@ pub fn fit(args: impl Iterator<Item = String>) -> Result<(), String> {
     report += "\n| trace | class | ops | card us | fit us |\n|---|---|--:|--:|--:|\n";
     for ((t, c), [card, f, n]) in worst.iter().take(12) {
         report += &format!("| {t} | {c} | {n} | {card:.0} | {f:.0} |\n");
+    }
+    if !beyond.is_empty() {
+        report += "\n| trace | median replay us | measured spans us | unmeasured ops | left for unmeasured classes us |\n|---|--:|--:|--:|--:|\n";
+        report += &beyond;
     }
     print!("{text}\n{report}");
     println!("\nwritten to {} (TT_PLAN_COST={0})", out.display());
