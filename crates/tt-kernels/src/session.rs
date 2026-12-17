@@ -12502,7 +12502,9 @@ impl<T: Transport> Session<T> {
         budget: u64,
         sinks: Option<crate::attention::Sinks<'_>>,
     ) -> Result<DramTensor, TensorError> {
-        let [_, d, l, dv] = dims;
+        let [m, d, l, dv] = dims;
+        // A head's two products, `q k^T` and `p v`: `2 m l (d + dv)`, noted as the op is queued.
+        let flops = 2 * (items.len() * m * l * (d + dv)) as u64;
         let work = items.len() * (d / 32 + dv / 32) * l.div_ceil(32);
         // A unit a head at most: past as many heads as units, a unit's heads are one job
         // (`attention::items_per_job`), so its blocks run once for them all.
@@ -12542,6 +12544,7 @@ impl<T: Transport> Session<T> {
             Ok(work) => {
                 // The units its jobs were built for: each unit's first job reads the mask.
                 let units = crate::attention::job_units(units, work.jobs.len());
+                self.note_flops(flops);
                 self.execute_on(work, units, budget)
             }
             Err(e) => Err(e),
@@ -12585,6 +12588,9 @@ impl<T: Transport> Session<T> {
             )
         })?;
         let units = units.min(work.jobs.len()).max(1);
+        // Three products a token and head, `k S`, `q S` and `k^T d`: `2 kd vd` each.
+        let tokens: usize = items.iter().map(|it| it.tokens.len()).sum();
+        self.note_flops(6 * tokens as u64 * kd as u64 * vd as u64);
         match self.execute_on(work, units, budget) {
             Ok(out) => {
                 out.set_pad(tensor::Pad::Undefined);
@@ -12626,7 +12632,9 @@ impl<T: Transport> Session<T> {
         into: &DramTensor,
     ) -> Result<(), TensorError> {
         self.drop_twin(into)?;
-        let [_, d, l, dv] = dims;
+        let [m, d, l, dv] = dims;
+        // A head's two products, `q k^T` and `p v`: `2 m l (d + dv)`, noted as the op is queued.
+        let flops = 2 * (items.len() * m * l * (d + dv)) as u64;
         let work = items.len() * (d / 32 + dv / 32) * l.div_ceil(32);
         let heads = items.len() * crate::attention::probe_runs(l);
         let units = self.spread_for(work).min(heads).max(1);
@@ -12650,6 +12658,7 @@ impl<T: Transport> Session<T> {
             Some(into),
         )?;
         let units = crate::attention::job_units(units, work.jobs.len());
+        self.note_flops(flops);
         self.execute_on(work, units, budget)?;
         into.set_pad(tensor::Pad::Undefined);
         Ok(())

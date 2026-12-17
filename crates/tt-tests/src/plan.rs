@@ -72,12 +72,18 @@ pub fn with_dummy_device(config: Config, f: impl FnOnce(TtDevice)) {
     f(device);
 }
 
-/// The cost model a plan's `est_us` are made with: per op,
-/// `entry * entries_busiest + barrier * [a barrier follows] + max(bytes_busiest_unit / unit_bw,
-/// read / card_read_bw + write / card_write_bw) + flops / peak`. Priors from
-/// `docs/learnings/performance-scoreboard.md`; `cargo xtask plan-fit` fits them to card profiles
-/// and writes a file `TT_PLAN_COST` names.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The cost model a plan's `est_us` are made with. Fitted (`cargo xtask plan-fit`, a file
+/// `TT_PLAN_COST` names): an op of a class the fit saw costs its class's
+/// `intercept + entry * entries_busiest + unit * unit_kb_busiest + l1 * l1_kb_busiest + flop * mflops`
+/// ([`ClassCost`]); one of a class it did not see costs the pooled fit's (class `*`). Without a fit
+/// (or without a pooled class), the prior: `entry * entries_busiest + barrier * [a barrier
+/// follows] + max(bytes_busiest_unit / unit_bw, read / card_read_bw + write / card_write_bw) +
+/// flops / peak`, from `docs/learnings/performance-scoreboard.md`.
+///
+/// A class is an op's first list's name ([`op_class`]): one kind of kernel, whose cost an entry,
+/// a byte or a FLOP sets as it does across traces (a 16-row chunk's entry moves more rows than a
+/// decode step's, so no one cost an entry fits both).
+#[derive(Clone, Debug, PartialEq)]
 pub struct CostModel {
     /// us an entry on the op's busiest unit (~0.33, `decode_unit_read_rate`).
     pub entry_us: f64,
@@ -90,38 +96,123 @@ pub struct CostModel {
     pub card_write_gbps: f64,
     /// The card's arithmetic peak, TFLOP/s (120 tiles of the vendor's 774 for 140).
     pub peak_tflops: f64,
+    /// Fitted classes by name, the pooled fit as `*`; empty for the prior.
+    pub classes: std::collections::BTreeMap<String, ClassCost>,
     /// Where the coefficients came from: `prior` or the fit's file.
-    pub source: &'static str,
+    pub source: String,
+}
+
+/// One op class's fitted cost (`cargo xtask plan-fit`): us at no work, and us an entry on the
+/// busiest unit, a KB through GDDR on the busiest unit, a KB L1 to L1 on the busiest unit, and a
+/// MFLOP of the op's products.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ClassCost {
+    pub intercept_us: f64,
+    pub entry_us: f64,
+    pub unit_kb_us: f64,
+    pub l1_kb_us: f64,
+    pub mflop_us: f64,
+}
+
+impl ClassCost {
+    /// The features `plan-fit` fits it on, in its coefficients' order.
+    pub fn features(op: &OpRow) -> [f64; 5] {
+        [
+            1.0,
+            op.entries_busiest as f64,
+            op.unit_bytes_busiest as f64 / 1e3,
+            op.l1_bytes_busiest as f64 / 1e3,
+            op.flops as f64 / 1e6,
+        ]
+    }
+
+    pub fn coefficients(&self) -> [f64; 5] {
+        [
+            self.intercept_us,
+            self.entry_us,
+            self.unit_kb_us,
+            self.l1_kb_us,
+            self.mflop_us,
+        ]
+    }
+
+    pub fn op_us(&self, op: &OpRow) -> f64 {
+        Self::features(op)
+            .iter()
+            .zip(self.coefficients())
+            .map(|(f, c)| f * c)
+            .sum()
+    }
+}
+
+/// An op's class: its first list's name (`what`, the first of a merged op's `a + b`).
+pub fn op_class(what: &str) -> &str {
+    what.split(" + ").next().unwrap_or(what)
 }
 
 impl CostModel {
-    pub const PRIOR: CostModel = CostModel {
-        entry_us: 0.33,
-        barrier_us: 1.5,
-        unit_gbps: 81.4,
-        card_read_gbps: 487.0,
-        card_write_gbps: 389.0,
-        peak_tflops: 663.0,
-        source: "prior",
-    };
+    pub fn prior() -> CostModel {
+        CostModel {
+            entry_us: 0.33,
+            barrier_us: 1.5,
+            unit_gbps: 81.4,
+            card_read_gbps: 487.0,
+            card_write_gbps: 389.0,
+            peak_tflops: 663.0,
+            classes: Default::default(),
+            source: "prior".into(),
+        }
+    }
 
-    /// [`CostModel::PRIOR`], with the coefficients a `plan-fit` file (`TT_PLAN_COST`) sets:
-    /// lines `name value`, `#` comments.
+    /// [`CostModel::prior`], with what a `plan-fit` file (`TT_PLAN_COST`) sets.
     pub fn from_env() -> CostModel {
-        let mut m = CostModel::PRIOR;
-        let Ok(path) = std::env::var("TT_PLAN_COST") else {
-            return m;
-        };
-        let text =
-            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("TT_PLAN_COST={path}: {e}"));
+        match std::env::var("TT_PLAN_COST") {
+            Ok(path) => {
+                let text = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|e| panic!("TT_PLAN_COST={path}: {e}"));
+                CostModel::parse(&text, &path).unwrap_or_else(|e| panic!("TT_PLAN_COST={e}"))
+            }
+            Err(_) => CostModel::prior(),
+        }
+    }
+
+    /// A `plan-fit` file: lines `name value` (a prior's coefficient), `class <intercept_us>
+    /// <entry_us> <unit_kb_us> <l1_kb_us> <mflop_us> <class name>`, `#` comments.
+    pub fn parse(text: &str, source: &str) -> Result<CostModel, String> {
+        let mut m = CostModel::prior();
         for line in text.lines().map(str::trim) {
             if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("class ") {
+                let mut f = rest.splitn(6, ' ');
+                let mut c = [0.0; 5];
+                for v in &mut c {
+                    *v = f
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .ok_or_else(|| format!("{source}: `{line}`: five coefficients first"))?;
+                }
+                let name = f
+                    .next()
+                    .filter(|n| !n.is_empty())
+                    .ok_or_else(|| format!("{source}: `{line}` names no class"))?;
+                m.classes.insert(
+                    name.to_string(),
+                    ClassCost {
+                        intercept_us: c[0],
+                        entry_us: c[1],
+                        unit_kb_us: c[2],
+                        l1_kb_us: c[3],
+                        mflop_us: c[4],
+                    },
+                );
                 continue;
             }
             let mut f = line.split_whitespace();
             let (Some(k), Some(v)) = (f.next(), f.next().and_then(|v| v.parse::<f64>().ok()))
             else {
-                panic!("TT_PLAN_COST={path}: `{line}` is not `name value`");
+                return Err(format!("{source}: `{line}` is not `name value`"));
             };
             match k {
                 "entry_us" => m.entry_us = v,
@@ -130,15 +221,41 @@ impl CostModel {
                 "card_read_gbps" => m.card_read_gbps = v,
                 "card_write_gbps" => m.card_write_gbps = v,
                 "peak_tflops" => m.peak_tflops = v,
-                _ => panic!("TT_PLAN_COST={path}: no coefficient `{k}`"),
+                _ => return Err(format!("{source}: no coefficient `{k}`")),
             }
         }
-        m.source = "TT_PLAN_COST";
-        m
+        m.source = source.to_string();
+        Ok(m)
+    }
+
+    /// What a plan records of it: the fit's file and its classes, or the prior's coefficients.
+    pub fn describe(&self) -> String {
+        if self.classes.is_empty() {
+            format!(
+                "{}: entry_us {}, barrier_us {}, unit_gbps {}, card_read_gbps {}, \
+                 card_write_gbps {}, peak_tflops {}",
+                self.source,
+                self.entry_us,
+                self.barrier_us,
+                self.unit_gbps,
+                self.card_read_gbps,
+                self.card_write_gbps,
+                self.peak_tflops
+            )
+        } else {
+            format!("{}: {} classes fitted", self.source, self.classes.len())
+        }
     }
 
     /// An op's estimate, us.
     pub fn op_us(&self, op: &OpRow) -> f64 {
+        if let Some(c) = self
+            .classes
+            .get(op_class(&op.what))
+            .or_else(|| self.classes.get("*"))
+        {
+            return c.op_us(op);
+        }
         let bytes = (op.unit_bytes_busiest as f64 / (self.unit_gbps * 1e3)).max(
             op.gddr_read as f64 / (self.card_read_gbps * 1e3)
                 + op.gddr_write as f64 / (self.card_write_gbps * 1e3),
@@ -173,6 +290,8 @@ pub struct OpRow {
     pub gddr_write: u64,
     pub l1_bytes: u64,
     pub unit_bytes_busiest: u64,
+    /// What it moves L1 to L1 on its busiest unit by that measure (a repack's rows).
+    pub l1_bytes_busiest: u64,
     pub flops: u64,
     /// The profile mode's stamps it could make at `Detail::Ops` on its busiest unit: what a
     /// profiled span pays that a plan's entries do not show.
@@ -190,6 +309,7 @@ impl OpRow {
             .map(|(_, b)| b.read + b.write)
             .max()
             .unwrap_or(0);
+        let l1_busiest = op.unit_bytes.iter().map(|(_, b)| b.l1).max().unwrap_or(0);
         let mut row = OpRow {
             index,
             label: op.label.to_string(),
@@ -206,6 +326,7 @@ impl OpRow {
             gddr_write: op.bytes.write,
             l1_bytes: op.bytes.l1,
             unit_bytes_busiest: busiest,
+            l1_bytes_busiest: l1_busiest,
             flops: op.cost.flops,
             stamps: op.stamps[0],
             est_us: 0.0,
@@ -231,6 +352,7 @@ impl OpRow {
             "gddr_write": self.gddr_write,
             "l1_bytes": self.l1_bytes,
             "unit_bytes_busiest": self.unit_bytes_busiest,
+            "l1_bytes_busiest": self.l1_bytes_busiest,
             "flops": self.flops,
             "stamps": self.stamps,
             "est_us": (self.est_us * 1e3).round() / 1e3,
@@ -406,7 +528,7 @@ pub fn write_plan(
         });
         let mut doc = summary.clone();
         doc["cards"] = json!(cards);
-        doc["cost_model"] = json!(format!("{cost:?}"));
+        doc["cost_model"] = json!(cost.describe());
         doc["footprint"] = json!(units);
         doc["op_rows"] = json!(rows.iter().map(OpRow::json).collect::<Vec<_>>());
         let path = dir.join(format!("{}.json", trace_file_name(&t.name)));
@@ -436,7 +558,7 @@ pub fn write_plan(
         })),
         "unanswered_questions": unanswered,
         "notes_without_a_trace": orphans,
-        "cost_model": format!("{cost:?}"),
+        "cost_model": cost.describe(),
         "traces": totals,
     });
     let path = dir.join("plan.json");

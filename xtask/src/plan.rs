@@ -56,23 +56,18 @@ usage: cargo xtask plan-diff <before-dir> <after-dir>
 pub const FIT_USAGE: &str = "\
 usage: cargo xtask plan-fit --plan <dir> --profile <dir> [--out <file>]
 
-  Fits the plan's cost estimate to a card profile by non-negative least squares:
-  each op of the plan (target/plan/<run>/<trace>.json) joined on (trace, index,
-  label, what) with the profile's ops.tsv rows (target/silicon/profile/<run>/
-  <test>/chip*/ops.tsv), its span_us against its entries on the busiest unit, its
-  barrier, its bytes at the prior rates, its FLOPs at the prior peak, and its
-  profile stamps (which a plan's entries do not show, fitted and dropped). Writes
-  the coefficients as TT_PLAN_COST reads them (default <plan>/cost.txt) and prints
-  the fit. The plan must be of the profiled build (commit, knobs, topology).
-  Reads the profile only.";
-
-/// The priors (`tt_tests::plan::CostModel::PRIOR`), as the fit scales them.
-const PRIOR_ENTRY_US: f64 = 0.33;
-const PRIOR_BARRIER_US: f64 = 1.5;
-const PRIOR_UNIT_GBPS: f64 = 81.4;
-const PRIOR_READ_GBPS: f64 = 487.0;
-const PRIOR_WRITE_GBPS: f64 = 389.0;
-const PRIOR_PEAK_TFLOPS: f64 = 663.0;
+  Fits the plan's cost estimate to a card profile. Each trace's ops in the plan
+  (target/plan/<run>/<trace>.json) are joined with the profile's (target/silicon/
+  profile/<run>/<test>/chip*/ops.tsv) by sequence: the longest common subsequence
+  of their (label, what), since a profiled build merges barriers a little
+  differently and a profile samples windows of a trace. Each op class (its first
+  list's name) is fitted by itself, its median span against 1, its entries on the
+  busiest unit, its KB through GDDR and L1 to L1 on the busiest unit and its
+  MFLOPs, by non-negative least squares; every op pooled is the fallback (class
+  `*`). Writes the classes as TT_PLAN_COST reads them (default <plan>/cost.txt)
+  and prints the joins, each trace's sums (card, fit, the plan's estimate) and the
+  classes the fit misses most. The plan must be of the profiled build (commit,
+  knobs, topology). Reads the profile only.";
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter()
@@ -520,12 +515,20 @@ pub fn nnls(a: &[Vec<f64>], b: &[f64], n: usize) -> Vec<f64> {
     x
 }
 
-/// A profiled op's key: (trace, index, label, what), as `ops.tsv` and a plan key it.
-type ProfileKey = (String, u64, String, String);
+/// A profiled op: its index in its trace, label, first list's name and median span.
+#[derive(Clone, Debug, PartialEq)]
+struct ProfiledOp {
+    index: u64,
+    label: String,
+    what: String,
+    span_us: f64,
+}
 
-/// Every `ops.tsv` under `dir`, its rows by (source, index, label, what) -> span_us.
-fn profile_spans(dir: &Path) -> Result<BTreeMap<ProfileKey, Vec<f64>>, String> {
-    let mut out: BTreeMap<_, Vec<f64>> = BTreeMap::new();
+/// Every `ops.tsv` under `dir`: each trace's (`source`) ops, by index, with the median of their
+/// spans over the replays that sampled them. Eager ops are not a trace's.
+fn profile_ops(dir: &Path) -> Result<BTreeMap<String, Vec<ProfiledOp>>, String> {
+    type Key = (u64, String, String);
+    let mut spans: BTreeMap<String, BTreeMap<Key, Vec<f64>>> = BTreeMap::new();
     let mut stack = vec![dir.to_path_buf()];
     let mut found = 0;
     while let Some(d) = stack.pop() {
@@ -560,14 +563,19 @@ fn profile_spans(dir: &Path) -> Result<BTreeMap<ProfileKey, Vec<f64>>, String> {
                     ) else {
                         continue;
                     };
-                    out.entry((
-                        f[s].to_string(),
-                        idx,
-                        f.get(l).unwrap_or(&"").to_string(),
-                        f.get(w).unwrap_or(&"").to_string(),
-                    ))
-                    .or_default()
-                    .push(span);
+                    if f[s] == "eager" {
+                        continue;
+                    }
+                    spans
+                        .entry(f[s].to_string())
+                        .or_default()
+                        .entry((
+                            idx,
+                            f.get(l).unwrap_or(&"").to_string(),
+                            f.get(w).unwrap_or(&"").to_string(),
+                        ))
+                        .or_default()
+                        .push(span);
                 }
             }
         }
@@ -575,7 +583,81 @@ fn profile_spans(dir: &Path) -> Result<BTreeMap<ProfileKey, Vec<f64>>, String> {
     if found == 0 {
         return Err(format!("no ops.tsv under {}", dir.display()));
     }
-    Ok(out)
+    Ok(spans
+        .into_iter()
+        .map(|(trace, ops)| {
+            let ops = ops
+                .into_iter()
+                .map(|((index, label, what), mut s)| {
+                    s.sort_by(f64::total_cmp);
+                    ProfiledOp {
+                        index,
+                        label,
+                        what,
+                        span_us: s[s.len() / 2],
+                    }
+                })
+                .collect();
+            (trace, ops)
+        })
+        .collect())
+}
+
+/// The longest common subsequence of `a` and `b` (pairs of indices, in order): how a plan's ops
+/// and a profile's are joined. A profiled build is not the plan's op for op (its stamps change
+/// how barriers merge, so a merge one op earlier moves every later index), and a profile samples
+/// windows of a trace's ops; the ops still run in the same order.
+fn align<T: PartialEq>(a: &[T], b: &[T]) -> Vec<(usize, usize)> {
+    let (n, m) = (a.len(), b.len());
+    let w = m + 1;
+    let mut len = vec![0u32; (n + 1) * w];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            len[i * w + j] = if a[i] == b[j] {
+                len[(i + 1) * w + j + 1] + 1
+            } else {
+                len[(i + 1) * w + j].max(len[i * w + j + 1])
+            };
+        }
+    }
+    let (mut i, mut j, mut out) = (0, 0, Vec::new());
+    while i < n && j < m {
+        if a[i] == b[j] {
+            out.push((i, j));
+            i += 1;
+            j += 1;
+        } else if len[(i + 1) * w + j] >= len[i * w + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
+/// An op's class (`tt_tests::plan::op_class`): its first list's name.
+fn op_class(what: &str) -> &str {
+    what.split(" + ").next().unwrap_or(what)
+}
+
+/// The features a class is fitted on (`tt_tests::plan::ClassCost::features`): 1, entries on the
+/// busiest unit, KB through GDDR on it, KB L1 to L1 on it, MFLOPs.
+fn class_features(op: &Json) -> [f64; 5] {
+    [
+        1.0,
+        op.get("entries_busiest").num(),
+        op.get("unit_bytes_busiest").num() / 1e3,
+        op.get("l1_bytes_busiest").num() / 1e3,
+        op.get("flops").num() / 1e6,
+    ]
+}
+
+/// One plan op joined with its profiled span.
+struct Joined<'a> {
+    trace: &'a str,
+    class: &'a str,
+    op: &'a Json,
+    span_us: f64,
 }
 
 /// `cargo xtask plan-fit`.
@@ -587,84 +669,140 @@ pub fn fit(args: impl Iterator<Item = String>) -> Result<(), String> {
     let plan = PathBuf::from(arg(&args, "--plan").ok_or_else(|| FIT_USAGE.to_string())?);
     let profile = PathBuf::from(arg(&args, "--profile").ok_or_else(|| FIT_USAGE.to_string())?);
     let out = arg(&args, "--out").map_or_else(|| plan.join("cost.txt"), PathBuf::from);
-    let spans = profile_spans(&profile)?;
+    let profiled = profile_ops(&profile)?;
     let plan_traces = traces(&plan)?;
-    // Features: entries on the busiest unit, a barrier, bytes in us at the prior rates, FLOPs in
-    // us at the prior peak, profile stamps.
-    let (mut a, mut b) = (Vec::new(), Vec::new());
-    let (mut joined, mut missed) = (0usize, 0usize);
+    let mut joined: Vec<Joined> = Vec::new();
+    let mut report =
+        String::from("| trace | plan ops | profiled ops | joined |\n|---|--:|--:|--:|\n");
     for (name, t) in &plan_traces {
-        for op in t.get("op_rows").arr() {
-            let key = (
-                name.clone(),
-                op.get("index").num() as u64,
-                op.get("label").str().to_string(),
-                op.get("what").str().to_string(),
-            );
-            let Some(s) = spans.get(&key) else {
-                missed += 1;
-                continue;
-            };
-            let mut s = s.clone();
-            s.sort_by(f64::total_cmp);
-            let median = s[s.len() / 2];
-            let bytes_us = (op.get("unit_bytes_busiest").num() / (PRIOR_UNIT_GBPS * 1e3)).max(
-                op.get("gddr_read").num() / (PRIOR_READ_GBPS * 1e3)
-                    + op.get("gddr_write").num() / (PRIOR_WRITE_GBPS * 1e3),
-            );
-            a.push(vec![
-                op.get("entries_busiest").num(),
-                op.get("barrier").num(),
-                bytes_us,
-                op.get("flops").num() / (PRIOR_PEAK_TFLOPS * 1e6),
-                op.get("stamps").num(),
-            ]);
-            b.push(median);
-            joined += 1;
+        let mut ops: Vec<&Json> = t.get("op_rows").arr().iter().collect();
+        ops.sort_by_key(|o| o.get("index").num() as u64);
+        let prof = profiled.get(name).map_or(&[][..], Vec::as_slice);
+        let a: Vec<(&str, &str)> = ops
+            .iter()
+            .map(|o| (o.get("label").str(), o.get("what").str()))
+            .collect();
+        let b: Vec<(&str, &str)> = prof
+            .iter()
+            .map(|p| (p.label.as_str(), p.what.as_str()))
+            .collect();
+        let pairs = align(&a, &b);
+        report += &format!(
+            "| {name} | {} | {} | {} |\n",
+            ops.len(),
+            prof.len(),
+            pairs.len()
+        );
+        for (i, j) in pairs {
+            joined.push(Joined {
+                trace: name,
+                class: op_class(ops[i].get("what").str()),
+                op: ops[i],
+                span_us: prof[j].span_us,
+            });
         }
     }
-    if joined < 5 {
+    if joined.len() < 5 {
         return Err(format!(
-            "{joined} ops of the plan joined the profile ({missed} did not): the plan must be of \
-             the profiled build (its traces named alike, ops keyed (trace, index, label, what))"
+            "{} ops of the plan joined the profile: the plan must be of the profiled build \
+             (its traces named alike, its ops in the same order)\n{report}",
+            joined.len()
         ));
     }
-    let x = nnls(&a, &b, 5);
-    let resid: f64 = a
+    // Each class by itself, and every op pooled (`*`, for the classes the profile did not see).
+    let mut classes: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, j) in joined.iter().enumerate() {
+        classes.entry(j.class).or_default().push(i);
+    }
+    let fit_of = |ix: &[usize]| -> Vec<f64> {
+        let a: Vec<Vec<f64>> = ix
+            .iter()
+            .map(|&i| class_features(joined[i].op).to_vec())
+            .collect();
+        let b: Vec<f64> = ix.iter().map(|&i| joined[i].span_us).collect();
+        nnls(&a, &b, 5)
+    };
+    let predict = |x: &[f64], op: &Json| {
+        class_features(op)
+            .iter()
+            .zip(x)
+            .map(|(f, c)| f * c)
+            .sum::<f64>()
+    };
+    let pooled = fit_of(&(0..joined.len()).collect::<Vec<_>>());
+    let mut pred = vec![0.0; joined.len()];
+    let mut lines = Vec::new();
+    for (c, ix) in &classes {
+        let x = fit_of(ix);
+        for &i in ix {
+            pred[i] = predict(&x, joined[i].op);
+        }
+        lines.push((*c, x, ix.len()));
+    }
+    let y: Vec<f64> = joined.iter().map(|j| j.span_us).collect();
+    let mean = y.iter().sum::<f64>() / y.len() as f64;
+    let rss: f64 = y.iter().zip(&pred).map(|(a, b)| (a - b) * (a - b)).sum();
+    let tss: f64 = y.iter().map(|a| (a - mean) * (a - mean)).sum();
+    let pooled_rss: f64 = joined
         .iter()
-        .zip(&b)
-        .map(|(r, &y)| {
-            let e = y - r.iter().zip(&x).map(|(p, q)| p * q).sum::<f64>();
-            e * e
-        })
-        .sum::<f64>();
-    let total: f64 = b.iter().sum();
-    let scale = |c: f64| if c > 0.0 { 1.0 / c } else { f64::INFINITY };
-    let text = format!(
+        .map(|j| (j.span_us - predict(&pooled, j.op)).powi(2))
+        .sum();
+    let mut text = format!(
         "# cargo xtask plan-fit --plan {} --profile {}\n\
-         # {joined} ops joined, {missed} not; rms residual {:.3} us of a mean span {:.3} us\n\
-         # stamps_us {:.4} (fitted, not used: the profile's own cost)\n\
-         entry_us {:.6}\nbarrier_us {:.6}\nunit_gbps {:.3}\ncard_read_gbps {:.3}\n\
-         card_write_gbps {:.3}\npeak_tflops {:.3}\n",
+         # {} ops joined by sequence; {} classes: rms {:.2} us of a mean span {mean:.2} us, \
+         R^2 {:.3} (pooled alone: R^2 {:.3})\n\
+         # class <intercept_us> <entry_us> <unit_kb_us> <l1_kb_us> <mflop_us> <name>\n",
         plan.display(),
         profile.display(),
-        (resid / joined as f64).sqrt(),
-        total / joined as f64,
-        x[4],
-        x[0],
-        x[1],
-        PRIOR_UNIT_GBPS * scale(x[2]),
-        PRIOR_READ_GBPS * scale(x[2]),
-        PRIOR_WRITE_GBPS * scale(x[2]),
-        PRIOR_PEAK_TFLOPS * scale(x[3]),
+        joined.len(),
+        classes.len(),
+        (rss / y.len() as f64).sqrt(),
+        1.0 - rss / tss,
+        1.0 - pooled_rss / tss,
     );
+    let class_line = |name: &str, x: &[f64]| {
+        format!(
+            "class {:.6} {:.6} {:.6} {:.6} {:.6} {name}\n",
+            x[0], x[1], x[2], x[3], x[4]
+        )
+    };
+    text += &class_line("*", &pooled);
+    for (c, x, n) in &lines {
+        text += &format!("# {n} ops\n");
+        text += &class_line(c, x);
+    }
     std::fs::write(&out, &text).map_err(|e| format!("{}: {e}", out.display()))?;
-    print!("{text}");
-    println!(
-        "\npriors: entry_us {PRIOR_ENTRY_US}, barrier_us {PRIOR_BARRIER_US}; written to {} \
-         (TT_PLAN_COST={0})",
-        out.display()
-    );
+    // Each trace's joined ops: the card's sum, the fit's and the plan's own estimate.
+    let mut by_trace: BTreeMap<&str, [f64; 3]> = BTreeMap::new();
+    for (j, p) in joined.iter().zip(&pred) {
+        let t = by_trace.entry(j.trace).or_default();
+        t[0] += j.span_us;
+        t[1] += p;
+        t[2] += j.op.get("est_us").num();
+    }
+    report += "\n| trace (joined ops) | card us | fit us | plan est_us |\n|---|--:|--:|--:|\n";
+    for (t, [c, f, e]) in &by_trace {
+        report += &format!(
+            "| {t} | {c:.0} | {f:.0} ({:+.1}%) | {e:.0} |\n",
+            (f - c) / c * 100.0
+        );
+    }
+    // The classes whose sums the fit misses most, trace by trace.
+    let mut cells: BTreeMap<(&str, &str), [f64; 3]> = BTreeMap::new();
+    for (j, p) in joined.iter().zip(&pred) {
+        let c = cells.entry((j.trace, j.class)).or_default();
+        c[0] += j.span_us;
+        c[1] += p;
+        c[2] += 1.0;
+    }
+    let mut worst: Vec<_> = cells.into_iter().collect();
+    worst.sort_by(|a, b| (b.1[1] - b.1[0]).abs().total_cmp(&(a.1[1] - a.1[0]).abs()));
+    report += "\n| trace | class | ops | card us | fit us |\n|---|---|--:|--:|--:|\n";
+    for ((t, c), [card, f, n]) in worst.iter().take(12) {
+        report += &format!("| {t} | {c} | {n} | {card:.0} | {f:.0} |\n");
+    }
+    print!("{text}\n{report}");
+    println!("\nwritten to {} (TT_PLAN_COST={0})", out.display());
     Ok(())
 }
 
@@ -690,6 +828,16 @@ mod tests {
         // A negative truth is clamped to zero.
         let b: Vec<f64> = rows.iter().map(|r| r[0] - 5.0 * r[1]).collect();
         assert!(nnls(&rows, &b, 3).iter().all(|&v| v >= 0.0));
+    }
+
+    #[test]
+    fn ops_join_by_sequence_across_a_merge_and_a_sampled_window() {
+        // The profiled build merged `b` into `a` (one op fewer, every later index one less) and
+        // sampled only from `c` on: the common ops still pair in order.
+        let plan = ["a", "b", "c", "d", "c", "e"];
+        let profile = ["a + b", "c", "d", "c", "e"];
+        assert_eq!(align(&plan, &profile), vec![(2, 1), (3, 2), (4, 3), (5, 4)]);
+        assert_eq!(align::<&str>(&[], &profile), vec![]);
     }
 
     #[test]
