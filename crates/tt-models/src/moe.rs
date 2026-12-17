@@ -355,6 +355,98 @@ pub fn dense_experts<B: Backend>(
     out.expect("a chunk")
 }
 
+/// The fewest rows [`routed_experts`] takes grouped by expert ([`grouped_experts`]); below it, a
+/// row's experts stream once a row. 32, a page's picks: at 32-row chunks the grouped form is 7.1%
+/// faster end to end (slice 9, runs `1797473792` / `1797480906`); [`set_grouped_rows`] for gates
+/// that compare the two forms.
+pub const GROUPED_ROWS: usize = 32;
+
+fn grouped_rows() -> usize {
+    GROUPED_ROWS_NOW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static GROUPED_ROWS_NOW: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(GROUPED_ROWS);
+
+/// Set the fewest rows [`routed_experts`] groups by expert (`usize::MAX`: never), process-wide,
+/// for gates that compare the two forms.
+#[doc(hidden)]
+pub fn set_grouped_rows(rows: usize) {
+    GROUPED_ROWS_NOW.store(rows, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A prompt chunk's routed experts **grouped by expert** (slice 9,
+/// `docs/plans/inkling-codesign-loop/slice-9-grouped-experts.md`; ADR 0008's performance contract):
+/// the card counts each expert's picks and lays them in pages of up to 32
+/// (`burn_tt::route_pages`); each page gathers its tokens' rows of `x` and streams its expert's
+/// `gate`, `up` and `down` once for them all (`burn_tt::matmul_grouped`), where the routed form
+/// streams a token's 8 experts once a token. `down` writes each pick's own partial (its weight
+/// applied before, as the routed form's); a token's partials are then added in its picks' order,
+/// ascending expert id, from F32 zero, and on two cards each card's sum of its own experts' picks
+/// is added over the cards, card 0's first (`burn_tt::sum_cards`). Not the routed form's bits: its
+/// `down` is one chain over a token's 8 blocks. `None` where the card does not take it.
+pub fn grouped_experts<B: Backend>(
+    layout: ExpertLayout,
+    experts: &DenseExperts<B>,
+    x: Tensor<B, 2>,
+    routing: &Routing<B>,
+    act: &dyn Fn(Tensor<B, 2>, Tensor<B, 2>) -> Tensor<B, 2>,
+) -> Option<Tensor<B, 2>> {
+    use burn_tt::Routed;
+    let [t, _] = x.dims();
+    let (k, ff) = (routing.k(), layout.ff);
+    if ff % 32 != 0 || x.dtype() != DType::F32 {
+        return None;
+    }
+    let block = ff / 32;
+    let (gate, up, down) = (experts.gate.val(), experts.up.val(), experts.down.val());
+    let cards = burn_tt::tp::cards_of(&gate);
+    let pages = burn_tt::route_pages(&routing.ids, layout.experts, layout.halves, cards)?;
+    let slots = pages.slots.clone();
+    let p32 = pages.rows.dims()[0];
+    // Each page slot's token row of `x`, and its pick's weight (an unused slot's, the zero
+    // appended at `t k`).
+    let xp = x.select(0, pages.rows.clone());
+    let w = Tensor::cat(
+        vec![
+            routing.weights.clone().reshape([t * k, 1]),
+            Tensor::<B, 2>::zeros([1, 1], (&xp.device(), DType::F32)),
+        ],
+        0,
+    );
+    let wp = w.select(0, pages.picks.clone());
+    let g = burn_tt::matmul_grouped(&xp, &gate, &pages.ids, block, Routed::Columns)?;
+    let u = burn_tt::matmul_grouped(&xp, &up, &pages.ids, block, Routed::Columns)?;
+    let h = act(g, u) * wp;
+    let d = burn_tt::matmul_grouped(&h, &down, &pages.ids, block, Routed::Rows)?;
+    debug_assert_eq!(d.dims()[0], p32);
+    // A token's picks in order (ascending ids): each its partial's row, a pick not on this card
+    // its zero row (the last slot, always unused).
+    let sum = |slots: Tensor<B, 2, Int>| {
+        let mut y: Option<Tensor<B, 2>> = None;
+        for j in 0..k {
+            let rows = slots.clone().narrow(1, j, 1).reshape([t]);
+            let r = d.clone().select(0, rows);
+            y = Some(match y {
+                None => r,
+                Some(s) => s + r,
+            });
+        }
+        y
+    };
+    if layout.halves && cards < 2 {
+        // The two cards' oracle on one: each half's picks summed as its card sums them (the
+        // other half's picks its zero row), then the halves, the first's first.
+        let held = (layout.experts / 2) as i32;
+        let past = routing.ids.clone().greater_equal_elem(held);
+        let unused = (p32 - 1) as i32;
+        let first = slots.clone().mask_fill(past.clone(), unused);
+        let second = slots.mask_fill(past.bool_not(), unused);
+        return Some(sum(first)? + sum(second)?);
+    }
+    burn_tt::sum_cards(&sum(slots)?)
+}
+
 /// `0`: on (the default); `1`: off; `2`: on ([`probe_moe_joined`]).
 static JOINED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -401,6 +493,11 @@ pub fn routed_experts<B: Backend>(
         return None;
     }
     let block = ff / 32;
+    if t >= grouped_rows() {
+        if let Some(y) = grouped_experts(layout, experts, x.clone(), routing, act) {
+            return Some(y);
+        }
+    }
     let (gate, up, down) = (experts.gate.val(), experts.up.val(), experts.down.val());
     let (ids, picked) = (&routing.ids, &routing.weights);
     // The halves' layout on one card: the two cards' oracle, each half's experts in turn (its

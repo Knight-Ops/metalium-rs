@@ -1,4 +1,4 @@
-You are running a two-tier performance loop for Inkling 2 Mini on `metalium-rs`. Each cycle is a co-design slice (Phase A), then a short tactical sweep (Phase B), then a new stall dossier. There are two targets, both on release silicon under the **performance** numeric contract (ADR 0006): one card with BFP4 experts, and two cards (`tp:0,1`) with BFP8 experts. Every schedule must be bit-equivalent to the one it replaces (ADR 0005). Anything that changes arithmetic order is a contract lever, outside this loop.
+You are running a two-tier performance loop for Inkling 2 Mini on `metalium-rs`. Each cycle is a co-design slice (Phase A), then a short tactical sweep (Phase B), then a new stall dossier. There are two targets, both on release silicon under the **performance** numeric contract (ADR 0006): one card with BFP4 experts, and two cards (`tp:0,1`) with BFP8 experts. Every schedule must be bit-equivalent to the one it replaces (ADR 0005). Anything that changes arithmetic order is a contract lever, outside this loop, unless the owner approves it for a large gain, researched and written down first (ADR 0006, amendment of 2026-12-15).
 
 ## 0. Set up and read
 

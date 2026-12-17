@@ -734,6 +734,33 @@ fn sim_chips_factory(
             self.buffers
                 .matmul_routed_many(&mut self.session, a, bs, ids, row_k, block, mode, f)
         }
+        fn matmul_grouped(
+            &mut self,
+            a: burn_tt::BufferId,
+            b: burn_tt::BufferId,
+            pid: burn_tt::BufferId,
+            block: usize,
+            mode: tt_kernels::tensor::Routed,
+            fidelity: Option<tt_kernels::matmul::Fidelity>,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            let f = fidelity.unwrap_or(self.config.fidelity);
+            self.buffers
+                .matmul_grouped(&mut self.session, a, b, pid, block, mode, f)
+        }
+        fn route_pages(
+            &mut self,
+            ids: burn_tt::BufferId,
+            experts: usize,
+            halves: bool,
+        ) -> Result<Vec<(burn_tt::BufferId, [usize; 2])>, TtError> {
+            self.buffers.route_pages(
+                &mut self.session,
+                ids,
+                experts,
+                tt_kernels::route::Unused::LastExpert,
+                halves.then_some(experts / 2),
+            )
+        }
         fn scan(
             &mut self,
             a: burn_tt::BufferId,
@@ -821,6 +848,30 @@ fn sim_chips_factory(
                 c.fidelity,
                 c.budget,
                 sinks,
+            )
+        }
+        fn attention_partials(
+            &mut self,
+            buffers: [burn_tt::BufferId; 5],
+            items: &[tt_kernels::attention::BlockItem],
+            index: Option<(burn_tt::BufferId, usize)>,
+            dims: [usize; 4],
+            layout: [usize; 2],
+            rows: usize,
+            scale: f32,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            let c = &self.config;
+            self.buffers.attention_partials(
+                &mut self.session,
+                buffers,
+                items,
+                index,
+                dims,
+                layout,
+                rows,
+                scale,
+                c.fidelity,
+                c.budget,
             )
         }
         fn repack(

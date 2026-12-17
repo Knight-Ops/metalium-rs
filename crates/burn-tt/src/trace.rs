@@ -236,6 +236,16 @@ pub struct TracedInference {
     _held: Vec<TtTensor>,
 }
 
+/// The keys of graphs ([`TracedInference::capture_donating_planned`]) whose capture was refused
+/// with [`TtError::ProgramsCrowded`]: captured spread since, from their first pass.
+fn crowded_graphs() -> std::sync::MutexGuard<'static, std::collections::HashSet<u64>> {
+    static CROWDED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
+        std::sync::LazyLock::new(Default::default);
+    CROWDED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Which capture [`TracedInference::capture_pass`] begins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pass {
@@ -326,14 +336,40 @@ impl TracedInference {
         key: u64,
         mut f: impl FnMut() -> (Vec<TtTensor>, Vec<(TtTensor, TtTensor)>),
     ) -> Result<(Self, Vec<server::OutputPayload>), TtError> {
-        match Self::capture_pass_packed(inputs, state, &mut f, Pass::Cached(key)) {
+        let device = inputs
+            .first()
+            .ok_or_else(|| TtError::Device("a trace needs at least one input tensor".into()))?
+            .device;
+        // A graph once refused for crowded programs is captured spread from its first pass (its
+        // cached plan was made so); the session is left unspread for whatever is captured next.
+        if crowded_graphs().contains(&key) {
+            server::run(device, |e, _| e.set_spread_capture(true))?;
+        }
+        let taken = Self::capture_planned_passes(inputs, state, key, &mut f);
+        let unspread = server::run(device, |e, _| match e.set_spread_capture(false) {
+            Err(TtError::Unsupported { .. }) => Ok(()),
+            other => other,
+        });
+        let taken = taken?;
+        unspread?;
+        Ok(taken)
+    }
+
+    /// The passes of [`TracedInference::capture_donating_planned`].
+    fn capture_planned_passes(
+        inputs: &[&TtTensor],
+        state: &[&TtTensor],
+        key: u64,
+        mut f: impl FnMut() -> (Vec<TtTensor>, Vec<(TtTensor, TtTensor)>),
+    ) -> Result<(Self, Vec<server::OutputPayload>), TtError> {
+        match Self::capture_pass_packed(inputs, state, &mut f, Pass::Cached(key), key) {
             Ok(Some(cached)) => return Ok(cached),
             Ok(None) => {}
             Err(e) => {
                 eprintln!("burn-tt: the cached residency plan was refused; planning again: {e}")
             }
         }
-        let (plain, first) = Self::capture_pass_packed(inputs, state, &mut f, Pass::Planning)?
+        let (plain, first) = Self::capture_pass_packed(inputs, state, &mut f, Pass::Planning, key)?
             .expect("a plan pass always begins");
         if !server::run(plain.device, |e, _| e.has_pending_plan())? {
             return Ok((plain, first));
@@ -343,7 +379,7 @@ impl TracedInference {
         // once filled the program cache of a model on 12 tiles. A refused planned capture is
         // captured plainly again (`f` runs a third time, as it may run twice).
         drop(plain);
-        match Self::capture_pass_packed(inputs, state, &mut f, Pass::Planned(key)) {
+        match Self::capture_pass_packed(inputs, state, &mut f, Pass::Planned(key), key) {
             Ok(Some(planned)) => Ok(planned),
             refused => {
                 if let Err(e) = refused {
@@ -352,48 +388,97 @@ impl TracedInference {
                     );
                 }
                 Ok(
-                    Self::capture_pass_packed(inputs, state, &mut f, Pass::Plain)?
+                    Self::capture_pass_packed(inputs, state, &mut f, Pass::Plain, key)?
                         .expect("a plain capture always begins"),
                 )
             }
         }
     }
 
-    /// [`Self::capture_pass`], taken once more if refused because its programs lay scattered in a
-    /// unit's program cache ([`TtError::ProgramsScattered`]): every unit's cache cleared first,
-    /// so its programs pack from the base; the traces kept put theirs back when replayed. Seen
-    /// building the 1.7B's batch-32 traces: a chunk's capture beside four steps' refused a
-    /// 13 KB list with 95 KB free in runs of at most 11 KB (runs `1795456764`, `1795474286`).
+    /// [`Self::capture_pass`], taken again if refused for room in a unit's program cache:
+    /// - its programs lay scattered there ([`TtError::ProgramsScattered`]): every unit's cache
+    ///   cleared first, so its programs pack from the base; the traces kept put theirs back when
+    ///   replayed. Seen building the 1.7B's batch-32 traces: a chunk's capture beside four steps'
+    ///   refused a 13 KB list with 95 KB free in runs of at most 11 KB (runs `1795456764`,
+    ///   `1795474286`).
+    /// - its own programs fill the unit ([`TtError::ProgramsCrowded`]): with the session's spread
+    ///   capture on (`Session::set_spread_capture`), the ops between products dealt from other
+    ///   units than the first, which held a part of every op; kept on for the graph's later passes
+    ///   and captures ([`crowded_graphs`]). Seen on Qwen4's traced selection past 2,051 tokens:
+    ///   refused at 245,504 of unit 0's 245,760 bytes, it fits spread (`docs/plans/qwen4-loop.md`
+    ///   6.9). Captures that fit stay unspread: spread, Qwen4's decode step is 0.58% slower.
     fn capture_pass_packed(
         inputs: &[&TtTensor],
         state: &[&TtTensor],
         f: &mut impl FnMut() -> (Vec<TtTensor>, Vec<(TtTensor, TtTensor)>),
         pass: Pass,
+        key: u64,
     ) -> Result<Option<(Self, Vec<server::OutputPayload>)>, TtError> {
         let device = inputs
             .first()
             .ok_or_else(|| TtError::Device("a trace needs at least one input tensor".into()))?
             .device;
         // The refused capture's own failures (the op refused, and any after it) are forgotten
-        // with it: the retry takes the whole graph again.
-        let before = server::run(device, |_, ids| ids.first_failure());
-        match Self::capture_pass(inputs, state, &mut *f, pass) {
-            // Typed at the capture's end, or under a later op that read the failure.
-            Err(e) if matches!(e.root(), TtError::ProgramsScattered { .. }) => {
-                let detail = e.to_string();
-                eprintln!("burn-tt: {detail}; the program caches cleared, capturing again");
-                server::run(device, move |e, ids| {
-                    ids.forget_failures_since(before);
-                    e.clear_unprotected_programs()
-                })?;
-                Self::capture_pass(inputs, state, f, pass)
+        // with it (`capture_pass`): the retry takes the whole graph again.
+        let (mut cleared, mut spread) = (false, false);
+        loop {
+            let before = server::run(device, |_, ids| ids.first_failure());
+            match Self::capture_pass(inputs, state, &mut *f, pass) {
+                // Typed at the capture's end, or under a later op that read the failure.
+                Err(e) if !cleared && matches!(e.root(), TtError::ProgramsScattered { .. }) => {
+                    cleared = true;
+                    let detail = e.to_string();
+                    eprintln!("burn-tt: {detail}; the program caches cleared, capturing again");
+                    server::run(device, move |e, ids| {
+                        ids.forget_failures_since(before);
+                        e.clear_unprotected_programs()
+                    })?;
+                }
+                Err(e) if !spread && matches!(e.root(), TtError::ProgramsCrowded { .. }) => {
+                    spread = true;
+                    let detail = e.to_string();
+                    match server::run(device, move |e, ids| {
+                        e.set_spread_capture(true)?;
+                        ids.forget_failures_since(before);
+                        e.clear_unprotected_programs()
+                    }) {
+                        Ok(()) => {}
+                        Err(TtError::Unsupported { .. }) => return Err(e),
+                        Err(other) => return Err(other),
+                    }
+                    eprintln!("burn-tt: {detail}; capturing again with small ops spread");
+                    crowded_graphs().insert(key);
+                }
+                other => return other,
             }
-            other => other,
         }
     }
 
     /// One capture of `f`, as `pass` says. `None` if planned and there is no plan to apply.
+    ///
+    /// A refused capture kept nothing, so the failures recorded while it ran (the op refused, and
+    /// any after it) go with it: the caller has the error and the attachment stays usable (a
+    /// retry, or a generator's smaller chunks, after an exchange past its sender's descriptors).
     fn capture_pass(
+        inputs: &[&TtTensor],
+        state: &[&TtTensor],
+        f: impl FnOnce() -> (Vec<TtTensor>, Vec<(TtTensor, TtTensor)>),
+        pass: Pass,
+    ) -> Result<Option<(Self, Vec<server::OutputPayload>)>, TtError> {
+        let Some(device) = inputs.first().map(|t| t.device) else {
+            return Err(TtError::Device(
+                "a trace needs at least one input tensor".into(),
+            ));
+        };
+        let before = server::run(device, |_, ids| ids.first_failure());
+        let got = Self::capture_pass_once(inputs, state, f, pass);
+        if got.is_err() {
+            server::run(device, move |_, ids| ids.forget_failures_since(before));
+        }
+        got
+    }
+
+    fn capture_pass_once(
         inputs: &[&TtTensor],
         state: &[&TtTensor],
         f: impl FnOnce() -> (Vec<TtTensor>, Vec<(TtTensor, TtTensor)>),
@@ -994,6 +1079,11 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
         trace.set_name(format!("{key:?}"));
         self.traces.insert(key, trace);
         Ok(first)
+    }
+
+    /// Take the trace keyed `key` out of the set (dropped, it is released).
+    pub fn remove(&mut self, key: K) -> Option<TracedInference> {
+        self.traces.remove(&key)
     }
 
     /// The trace keyed `key`.

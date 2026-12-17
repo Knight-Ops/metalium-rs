@@ -1326,6 +1326,19 @@ pub struct RelativeIndex<B: Backend> {
     /// below the floor (the scale is exactly 1).
     tau: Option<Tensor<B, 4>>,
     len: usize,
+    /// Where attention runs flash-style and a sliding layer's window is fewer blocks than every
+    /// one: those blocks (`attention_sinks::window_blocks`) and the pairs over their positions
+    /// alone, as `index`, `far` and `sliding_mask` over every position.
+    window: Option<Window<B>>,
+}
+
+/// A sliding layer's blocks and its pairs over their positions ([`RelativeIndex::window`]).
+struct Window<B: Backend> {
+    blocks: Tensor<B, 2, Int>,
+    index: Tensor<B, 1, Int>,
+    far: Tensor<B, 4, Bool>,
+    sliding_mask: Tensor<B, 4, Bool>,
+    len: usize,
 }
 
 impl<B: Backend> RelativeIndex<B> {
@@ -1344,19 +1357,38 @@ impl<B: Backend> RelativeIndex<B> {
             "one position table extent for both kinds of layer"
         );
         let extent = cfg.rel_extent as i64;
-        let keys = Tensor::<B, 1, Int>::arange(0..len as i64, &device);
-        let d = positions.clone().reshape([t, 1]).expand([t, len])
-            - keys.reshape([1, len]).expand([t, len]);
-        let later = d.clone().lower_elem(0);
-        let far = d.clone().greater_equal_elem(extent);
-        let sliding_mask = later
-            .clone()
-            .bool_or(d.clone().greater_equal_elem(cfg.window as i64));
-        let rows = Tensor::<B, 1, Int>::arange(0..t as i64, &device)
-            .mul_scalar(extent)
-            .reshape([t, 1])
-            .expand([t, len]);
-        let index = (d.clamp(0, extent - 1) + rows).reshape([t * len]);
+        // Each query's pairs with the keys at `keys` (`n` of them): the table rows, the far pairs,
+        // the later keys and the sliding layers' mask.
+        let pairs = |keys: Tensor<B, 1, Int>, n: usize| {
+            let d = positions.clone().reshape([t, 1]).expand([t, n])
+                - keys.reshape([1, n]).expand([t, n]);
+            let later = d.clone().lower_elem(0);
+            let far = d.clone().greater_equal_elem(extent);
+            let sliding_mask = later
+                .clone()
+                .bool_or(d.clone().greater_equal_elem(cfg.window as i64));
+            let rows = Tensor::<B, 1, Int>::arange(0..t as i64, &device)
+                .mul_scalar(extent)
+                .reshape([t, 1])
+                .expand([t, n]);
+            let index = (d.clamp(0, extent - 1) + rows).reshape([t * n]);
+            (index, far, later, sliding_mask)
+        };
+        let (index, far, later, sliding_mask) =
+            pairs(Tensor::<B, 1, Int>::arange(0..len as i64, &device), len);
+        let window = crate::attention_sinks::flash_window(&positions, cfg.window, len).map(
+            |(blocks, keys)| {
+                let n = keys.dims()[0];
+                let (index, far, _, sliding_mask) = pairs(keys, n);
+                Window {
+                    blocks,
+                    index,
+                    far: far.reshape([1, 1, t, n]),
+                    sliding_mask: sliding_mask.reshape([1, 1, t, n]),
+                    len: n,
+                }
+            },
+        );
         let tau = (!below_floor).then(|| {
             let p = positions
                 .float()
@@ -1375,6 +1407,7 @@ impl<B: Backend> RelativeIndex<B> {
             sliding_mask: sliding_mask.reshape([1, 1, t, len]),
             tau,
             len,
+            window,
         }
     }
 }
@@ -1431,7 +1464,13 @@ impl<B: Backend> Attention<B> {
         let v = self.v_sconv.forward(cfg, vp, v_in, v_state, carry);
         let v = unit(v.reshape([1, t, kvh, hd]), &ones.head, cfg.eps).swap_dims(1, 2);
         let (k, v) = kv.store(k, v);
-        let len = at.len;
+        // A sliding layer whose window is fewer blocks than all reads those alone (bit for bit
+        // every block's attention: the rest are masked for every query).
+        let window = at.window.as_ref().filter(|_| !full);
+        let (len, index, far) = match window {
+            Some(w) => (w.len, &w.index, &w.far),
+            None => (at.len, &at.index, &at.far),
+        };
         // The position bias: each head's state times the profiles, read at each pair's distance.
         let rs = project(q_in.clone(), &self.wr_du).cast(DType::F32)
             * self
@@ -1447,7 +1486,7 @@ impl<B: Backend> Attention<B> {
             // head and key, `[heads, len]` as the scores lie: the same sums of `d_rel` products
             // as the table's below, without the table's two transposes.
             Some(rows) if t == 1 => rs
-                .matmul(rows.val().select(0, at.index.clone()).transpose())
+                .matmul(rows.val().select(0, index.clone()).transpose())
                 .reshape([1, hs, 1, len]),
             _ => {
                 let proj = self.rel_logits_proj.proj.val().cast(DType::F32);
@@ -1459,33 +1498,47 @@ impl<B: Backend> Attention<B> {
                     .swap_dims(1, 2)
                     .reshape([t * extent, hs]);
                 table
-                    .select(0, at.index.clone())
+                    .select(0, index.clone())
                     .reshape([1, t, len, hs])
                     .permute([0, 3, 1, 2])
             }
         }
-        .mask_fill(at.far.clone().expand([1, hs, t, len]), 0.0);
+        .mask_fill(far.clone().expand([1, hs, t, len]), 0.0);
         let sink = project(q_in.clone(), &self.attn_sink_proj)
             .cast(DType::F32)
             .reshape([1, t, hs])
             .swap_dims(1, 2)
             .reshape([1, hs, t, 1]);
-        let mask = if full {
-            &at.full_mask
-        } else {
-            &at.sliding_mask
+        let mask = match (full, window) {
+            (true, _) => &at.full_mask,
+            (false, Some(w)) => &w.sliding_mask,
+            (false, None) => &at.sliding_mask,
         };
-        // The softmax over the scores and the sink, the sink's column dropped: one op a decode
-        // step on the card (`crate::attention_sinks`), the composition elsewhere.
-        let o = crate::attention_sinks::attention_sinks(
-            q,
-            k,
-            v,
-            mask.clone(),
-            bias,
-            sink,
-            (hd as f64).powf(-0.5),
-        );
+        // The softmax over the scores and the sink, the sink's column dropped: over at most 512
+        // positions one softmax (one op a decode step on the card), past them flash-style blocks,
+        // each block's part one op, combined with the sink in order (slice 8; ADR 0006's amendment).
+        let scale = (hd as f64).powf(-0.5);
+        let o = match window {
+            Some(w) => crate::attention_sinks::attention_sinks_window(
+                q,
+                k,
+                v,
+                mask.clone(),
+                bias,
+                sink,
+                scale,
+                w.blocks.clone(),
+            ),
+            None => crate::attention_sinks::attention_sinks_by_length(
+                q,
+                k,
+                v,
+                mask.clone(),
+                bias,
+                sink,
+                scale,
+            ),
+        };
         let o = o.swap_dims(1, 2).reshape([1, t, hs * hd]);
         let gate = sigmoid(project(q_in, &self.gate_attn).cast(DType::F32));
         project(o * gate, &self.wo_ud).cast(DType::F32)
@@ -3321,6 +3374,30 @@ mod tests {
         let eager = model.generate(&prompt, 5, Precision::F32, &FlexDevice);
         let shapes = Shapes::new(32, &[8]);
         let fixed = generate_fixed(&model, &prompt, 5, &shapes, &FlexDevice).unwrap();
+        assert_eq!(fixed.tokens, eager.tokens);
+        for (a, b) in fixed.logits.iter().zip(&eager.logits) {
+            let w = worst(a, b);
+            assert!(w < 1e-3, "{w}");
+        }
+    }
+
+    /// Past `attention_sinks::FLASH_PAST` positions, the sliding layers read their window's blocks
+    /// alone (`attention_sinks::flash_window`: two of the 1,024-position cache's four): the steps
+    /// and chunks still compute what the growing state does, its attention one softmax a layer
+    /// (each within its roundings: the tokens the same, the logits close).
+    #[test]
+    fn sliding_layers_on_their_window_s_blocks_compute_what_the_growing_state_does() {
+        use crate::generate::{generate_fixed, Shapes};
+        let model = Inkling::<Flex>::new(&TOY, &FlexDevice);
+        let prompt: Vec<i32> = (0..600).map(|i| (i * 7 + 3) % 90).collect();
+        let positions = Tensor::<Flex, 1, Int>::arange(600..601, &FlexDevice);
+        assert!(
+            crate::attention_sinks::flash_window(&positions, TOY.window, 1024).is_some(),
+            "the window is fewer blocks than all"
+        );
+        let eager = model.generate(&prompt, 4, Precision::F32, &FlexDevice);
+        let shapes = Shapes::new(1024, &[8]);
+        let fixed = generate_fixed(&model, &prompt, 4, &shapes, &FlexDevice).unwrap();
         assert_eq!(fixed.tokens, eager.tokens);
         for (a, b) in fixed.logits.iter().zip(&eager.logits) {
             let w = worst(a, b);

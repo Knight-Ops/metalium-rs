@@ -579,6 +579,10 @@ one A (`TT_GROUPED_ROWS=32` against unset, `ddd75b6`). Tokens identical in both 
   attention residual's per-position products 11%, the MoE 3.5%. The plan's op rows had counted only top-level
   entries, ~1% of the trace's.
 
+**Landed 2026-12-17** at 32-row chunks (`2bc8c960`) after the full gate set (step278 12/12 `1797525096`,
+silicon_tp_inkling `1797528557`, two-card serving `1797529667`, step12_mnist 8/8 `1797530737`, Qwen4's four layers
+`1797530753`, conformance 0 unexpected).
+
 ## Inkling 2 Mini: slice 7, a prompt started apart, the chunks' resets out, kept (2026-12-15, cards 0 and 1)
 
 Loop 2's slice 7 ([record](../plans/inkling-codesign-loop/slice-7-batch.md)), the first batched slice: three items,

@@ -1162,6 +1162,14 @@ pub struct Session<T: Transport> {
     /// The caller's name for the ops it queues now ([`Session::set_op_label`]),
     /// kept in a capture's [`trace::OpRecord`]s.
     op_label: &'static str,
+    /// The op being queued must start at unit 0 (`Session::submit_jobs_on_first`: the mesh's
+    /// ring-and-wait reads unit 0's words), whatever [`Session::deal_start`] would choose.
+    pin_first: bool,
+    /// The segment's seed for [`Session::deal_start`]: a hash of the last op kept at unit 0 (a
+    /// product, mostly) in the capture, so the ops between two such ops share one start.
+    deal_seed: Option<u64>,
+    /// Captures deal their small ops from a hashed start unit ([`Session::set_spread_capture`]).
+    spread_capture: bool,
     /// Where tensors take and lose the tile layout ([`Session::set_tilize`]).
     tilize: Tilize,
     /// The next free byte of `staging`, used as a ring by queued uploads;
@@ -1735,6 +1743,66 @@ fn fused_form(code: &crate::code::Code) -> Option<Vec<u32>> {
     (pushed >= FUSE_MIN_WORDS as u64).then_some(fused)
 }
 
+/// The program meter: a capture's program bytes on each unit, by the op that first placed or met
+/// each program there in the capture (`Session::op_label`), each program counted once a unit.
+/// Reset when a capture begins; a refusal for room names the unit's largest ([`program_meter`]).
+/// What fills a unit's cache in one trace: the first unit runs a part of every op, so it holds
+/// every distinct program the trace has (`docs/plans/qwen4-loop.md` 6.9).
+#[derive(Default)]
+struct ProgramMeter {
+    seen: std::collections::HashSet<(u8, u8, u64)>,
+    bytes: std::collections::HashMap<(u8, u8, &'static str), u64>,
+}
+
+static PROGRAM_METER: std::sync::Mutex<Option<ProgramMeter>> = std::sync::Mutex::new(None);
+
+/// Start the program meter afresh (a capture begins).
+fn program_meter_reset() {
+    *PROGRAM_METER.lock().unwrap() = Some(ProgramMeter::default());
+}
+
+/// Charge `bytes` of the program `h` on `tile` to `label`, the first time the capture meets it there.
+fn program_meter_charge(tile: NocCoord<Noc0>, h: u64, bytes: u64, label: &'static str) {
+    if let Some(m) = PROGRAM_METER.lock().unwrap().as_mut() {
+        if m.seen.insert((tile.x(), tile.y(), h)) {
+            *m.bytes.entry((tile.x(), tile.y(), label)).or_default() += bytes;
+        }
+    }
+}
+
+/// The program meter's busiest unit since the last capture began: its tile and its programs'
+/// bytes (`docs/plans/qwen4-loop.md` 6.9: unit 0 holds them all when every op is dealt from it).
+pub fn program_meter_busiest() -> Option<(NocCoord<Noc0>, u64)> {
+    let guard = PROGRAM_METER.lock().unwrap();
+    let m = guard.as_ref()?;
+    let mut per: std::collections::HashMap<(u8, u8), u64> = std::collections::HashMap::new();
+    for ((x, y, _), b) in &m.bytes {
+        *per.entry((*x, *y)).or_default() += b;
+    }
+    let ((x, y), b) = per.into_iter().max_by_key(|(_, b)| *b)?;
+    Some((NocCoord::new(x, y)?, b))
+}
+
+/// The program meter's ten largest ops on `tile`, bytes and op, largest first, and the unit's
+/// total: what the capture's programs there are.
+pub fn program_meter(tile: NocCoord<Noc0>) -> (Vec<(u64, &'static str)>, u64) {
+    let guard = PROGRAM_METER.lock().unwrap();
+    let Some(m) = guard.as_ref() else {
+        return (Vec::new(), 0);
+    };
+    let mut ops: Vec<(u64, &'static str)> = m
+        .bytes
+        .iter()
+        .filter(|((x, y, _), _)| (*x, *y) == (tile.x(), tile.y()))
+        .map(|((_, _, label), &b)| (b, *label))
+        .collect();
+    ops.sort_unstable_by(|a, b| b.cmp(a));
+    let total = ops.iter().map(|(b, _)| b).sum();
+    ops.truncate(10);
+    (ops, total)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn place_programs<T: Transport>(
     dev: &mut Device<T>,
     window: &tt_device::Window,
@@ -1743,6 +1811,7 @@ fn place_programs<T: Transport>(
     seg: &Segment,
     in_flight: bool,
     fuse: bool,
+    label: &'static str,
 ) -> Result<Vec<[(u32, u32); 3]>, PlaceError> {
     use crate::program_cache::{CacheError, Placed};
     for attempt in 0..2 {
@@ -1770,7 +1839,16 @@ fn place_programs<T: Transport>(
                     .map_err(PlaceError::Failed)?;
                 // A trace's programs may make room only once nothing queued can run them: a
                 // replay restores them (`Session::replay`).
-                let at = match cache.place_hashed_evicting(&words, h, !in_flight) {
+                let placed_here = cache.place_hashed_evicting(&words, h, !in_flight);
+                if matches!(placed_here, Ok(Placed::Hit(_) | Placed::Upload(_))) {
+                    program_meter_charge(
+                        tile,
+                        h,
+                        (words.len() as u64 * 4).next_multiple_of(16),
+                        label,
+                    );
+                }
+                let at = match placed_here {
                     Ok(Placed::Hit(at)) => at,
                     Ok(Placed::Upload(at)) => {
                         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -1814,7 +1892,12 @@ fn place_programs<T: Transport>(
                 let hash = crate::program_cache::hash(&words);
                 // As the kernels' programs above: another trace's held scripts may make room once
                 // nothing queued can run them (a replay restores them, as it does its programs).
-                let address = match cache.place_hashed_evicting(&words, hash, !in_flight) {
+                let placed_here = cache.place_hashed_evicting(&words, hash, !in_flight);
+                if matches!(placed_here, Ok(Placed::Hit(_) | Placed::Upload(_))) {
+                    let bytes = (words.len() as u64 * 4).next_multiple_of(16);
+                    program_meter_charge(tile, hash, bytes, "(list scripts)");
+                }
+                let address = match placed_here {
                     Ok(Placed::Hit(address)) => address,
                     Ok(Placed::Upload(address)) => {
                         let bytes: Vec<u8> =
@@ -1872,28 +1955,46 @@ fn place_programs<T: Transport>(
         }
     }
     let room = cache.room();
+    let (largest, metered) = program_meter(tile);
+    let largest: Vec<String> = largest.iter().map(|(b, op)| format!("{op} {b}")).collect();
     let why = format!(
         "a list's programs do not fit the program cache of the unit at {tile:?}: the list needs \
          {needed} bytes in {} programs; the capture in progress holds {} of its {} bytes, and \
-         the largest run it leaves is {} bytes (traces hold {})",
+         the largest run it leaves is {} bytes (traces hold {}); the capture's programs there, \
+         {metered} bytes, by op (`{label}` refused): {}",
         seen.len(),
         room.protected,
         room.region,
         room.largest,
-        room.held
+        room.held,
+        largest.join(", ")
     );
-    // The bytes fit, but not in one run: the capture's own programs went in between programs
-    // other traces held, evicted since. Taken again in a cache cleared of those, they pack.
-    Err(PlaceError::Failed(
-        if room.protected > 0 && needed <= room.region - room.protected {
-            TraceError::ProgramsScattered(format!(
-                "{why}: the capture's own programs lie scattered where other traces' were"
-            ))
+    Err(PlaceError::Failed(room_refusal(&room, needed, why)))
+}
+
+/// Why a capture's list did not fit a unit's program cache (`room`, the list needing `needed`
+/// bytes), typed for the retry that may fit it:
+/// - **scattered**: packed, the capture's own programs would leave a run of `needed`, but as
+///   placed they leave none (they went in between programs other traces held, evicted since).
+///   Taken again in a cache cleared of those, they pack.
+/// - **crowded**: no packing leaves the run, or the largest run already holds `needed` (what
+///   fills it is the list's own and in-flight programs, which a clear keeps): dealt from a
+///   hashed start unit (`Session::set_spread_capture`), the ops between products put theirs on
+///   other units. Qwen4's `Chunk{16, 128}` was refused after a clear with a 10,912-byte run for
+///   10,864 bytes, typed scattered, and so was never taken spread.
+fn room_refusal(room: &crate::program_cache::Room, needed: u64, why: String) -> TensorError {
+    let packed_fits = needed <= room.region - room.protected;
+    if room.protected == 0 {
+        TensorError::Shape(why)
+    } else if packed_fits && room.largest < needed {
+        TraceError::ProgramsScattered(format!(
+            "{why}: the capture's own programs lie scattered where other traces' were"
+        ))
+        .into()
+    } else {
+        TraceError::ProgramsCrowded(format!("{why}: the capture's own programs fill the unit"))
             .into()
-        } else {
-            TensorError::Shape(why)
-        },
-    ))
+    }
 }
 
 /// Why [`place_programs`] placed nothing.
@@ -3339,6 +3440,9 @@ impl<T: Transport> Session<T> {
             last_dense_dealt: None,
             probe_scratch: None,
             op_label: "",
+            pin_first: false,
+            deal_seed: None,
+            spread_capture: false,
             staging_at: 0,
             staging_busy: false,
             tilize: Tilize::Host,
@@ -6053,6 +6157,75 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
+    /// The unit an op's jobs are dealt from (`docs/plans/qwen4-loop.md` 6.9): its queue `q` runs on
+    /// unit `first + q`. Unit 0 everywhere but in a capture with [`Session::set_spread_capture`] on.
+    /// Unit 0 runs a part of every op dealt from it, so it holds every distinct program of a trace
+    /// (the program meter: Qwen4's QSA traces were refused there for room).
+    ///
+    /// Ops kept at unit 0: linked ops and products (their entries name their partners' tiles, or
+    /// the next product's weights stream past their units), attention, the mesh's
+    /// ([`Session::submit_jobs_on_first`]), and those spanning the units. Each such op seeds a
+    /// segment: the ops after it, up to the next, start at one unit, a hash of it, below the units
+    /// it ran on (the last product's, past which the next one's weights stream). A segment's ops
+    /// so share their units, as dealt from unit 0 they did (a barrier between them is pruned where
+    /// each unit reads what it wrote); every repeat of a layer deals as the last (planned
+    /// residency's periods and holders see the same units); and the segments' programs are spread
+    /// over the units rather than all on unit 0. Before the capture's first such op, unit 0.
+    fn deal_start(
+        &mut self,
+        jobs: &[tensor::Job],
+        desc: &crate::graph::OpDesc,
+        units: usize,
+    ) -> usize {
+        if !self.spread_capture {
+            return 0;
+        }
+        let n = self.units.len();
+        let spread = units.clamp(1, n);
+        let Some(c) = self.capture.as_ref() else {
+            return 0;
+        };
+        // The units the op's jobs occupy ([`Session::enqueue_work_inner`]'s width).
+        let width = spread.min(jobs.len().max(1));
+        let name = desc.name;
+        let fixed = [
+            "matmul",
+            "product",
+            "attention",
+            "mesh",
+            "exchange",
+            "gather",
+            "rows_to_dense",
+            "rows_from_dense",
+        ]
+        .iter()
+        .any(|k| name.contains(k))
+            || desc.agent.is_some()
+            || !desc.parts.is_empty()
+            || self.pin_first
+            || linked_groups(jobs, spread).is_ok_and(|l| l.is_some());
+        if fixed {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            name.hash(&mut h);
+            spread.hash(&mut h);
+            for job in jobs {
+                job.len().hash(&mut h);
+            }
+            self.deal_seed = Some(h.finish());
+            return 0;
+        }
+        let (Some(seed), w) = (self.deal_seed, c.weight_units) else {
+            return 0;
+        };
+        // Units past the last product's are where the next one's weights stream.
+        let room = if w == 0 { n } else { w.min(n) };
+        if n < 2 || width >= room {
+            return 0;
+        }
+        (seed % (room - width + 1) as u64) as usize
+    }
+
     /// Queue an op's jobs ([`Session::execute`] with batching): each unit's
     /// share as few lists as fit, then -- with more than one unit -- a barrier
     /// on every unit, since the next op may read what any unit wrote.
@@ -6068,8 +6241,9 @@ impl<T: Transport> Session<T> {
             .as_ref()
             .map(|c| c.units.iter().map(|u| u.stream.len()).collect());
         let mut what = "";
+        let first = self.deal_start(&jobs, &desc, units);
         let start = self.mark();
-        let result = self.enqueue_work_inner(jobs, units, budget, &mut what);
+        let result = self.enqueue_work_inner(jobs, units, first, budget, &mut what);
         self.host.ops += 1;
         self.stage(HostStage::Enqueue, start);
         if let (Some(c), Some(starts)) = (self.capture.as_mut(), starts) {
@@ -6077,6 +6251,7 @@ impl<T: Transport> Session<T> {
             if let Err(e) = &result {
                 if c.failed.is_none() {
                     c.scattered = matches!(e, TensorError::Trace(TraceError::ProgramsScattered(_)));
+                    c.crowded = matches!(e, TensorError::Trace(TraceError::ProgramsCrowded(_)));
                 }
                 c.failed.get_or_insert_with(|| format!("{what}: {e}"));
             }
@@ -6230,6 +6405,7 @@ impl<T: Transport> Session<T> {
         &mut self,
         jobs: Vec<tensor::Job>,
         units: usize,
+        first: usize,
         budget: u64,
         what: &mut &'static str,
     ) -> Result<(), TensorError> {
@@ -6244,10 +6420,21 @@ impl<T: Transport> Session<T> {
         // ([`linked_groups`]).
         let mut linked = linked_groups(&jobs, spread)?;
         let lens: Vec<usize> = jobs.iter().map(Vec::len).collect();
-        let mut queues: Vec<Vec<Step>> = vec![Vec::new(); spread];
+        // Queue `q` is unit `q`: the op's queues are units `first..first + width`
+        // ([`Session::deal_start`]), the ones before it empty. Dealt from past unit 0, an op of
+        // fewer jobs than units spans only its jobs' (each job is still on queue `j % spread`).
+        let width = spread.min(jobs.len().max(1));
+        let first = if linked.is_some() || first + width > n {
+            0
+        } else {
+            first
+        };
+        let width = if first > 0 { width } else { spread };
+        let mut queues: Vec<Vec<Step>> = vec![Vec::new(); first + width];
         for (j, job) in jobs.into_iter().enumerate() {
-            queues[j % spread].extend(job);
+            queues[first + j % width].extend(job);
         }
+        let dealt = queues.len();
         if self.capture.is_some() {
             self.pending_shape = shape_of(&queues);
             self.pending_allocs = self.dram.as_ref().map_or(0, |d| d.alloc.logged().len());
@@ -6287,7 +6474,9 @@ impl<T: Transport> Session<T> {
         // replay to count. Nothing below loops over the session's other units: on many
         // tiles that was a host cost every op paid.
         let capturing = self.capture.is_some();
-        let mut arriving: Vec<usize> = (0..spread).filter(|&u| !queues[u].is_empty()).collect();
+        let mut arriving: Vec<usize> = (0..queues.len())
+            .filter(|&u| !queues[u].is_empty())
+            .collect();
         // A released barrier is released by unit 0 once it arrives: it arrives at every one,
         // with a list of its own where the op did not run on it.
         if self.releasing()
@@ -6302,8 +6491,11 @@ impl<T: Transport> Session<T> {
         // barrier is counted, since that target includes the unit's own arrival,
         // which it would wait for in vain. It rides at the front of the unit's first
         // list for the op ([`lead_with`]), not in a list of its own.
-        let mut behind: Vec<Option<u32>> = vec![None; spread];
+        let mut behind: Vec<Option<u32>> = vec![None; queues.len()];
         if n > 1 {
+            // Unit 0 holds the barrier counter, which its mover's start resets: started even for
+            // an op dealt past it ([`Session::deal_start`]).
+            self.ensure_unit(0)?;
             for &u in &arriving {
                 self.ensure_unit(u)?;
             }
@@ -6319,13 +6511,13 @@ impl<T: Transport> Session<T> {
         // profile mode syncs after every op), which catches every unit up on the card but puts
         // no wait in a replay's stream.
         let trace_behind: Vec<Option<u32>> = match &self.capture {
-            Some(c) if n > 1 => (0..spread)
+            Some(c) if n > 1 => (0..queues.len())
                 .map(|u| {
                     (!queues[u].is_empty() && c.units[u].barriers_accounted != c.barrier_ops)
                         .then(|| self.barriers.wrapping_sub(c.barriers_base))
                 })
                 .collect(),
-            _ => vec![None; spread],
+            _ => vec![None; queues.len()],
         };
         let mut trace_behind = trace_behind;
         // In rounds: every unit's first list, then every unit's second, and
@@ -6400,7 +6592,7 @@ impl<T: Transport> Session<T> {
             ]
         });
         let fold = barrier.filter(|_| self.capture.is_none());
-        let mut folded = vec![false; spread];
+        let mut folded = vec![false; dealt];
         // A prefetching product's `PREFETCH` lists (`tile_op::matmul::Plan::push_prefetched_jobs`): in
         // a capture each goes into its unit's stream ahead of the unit's catch-up wait, behind a
         // wait for its anchor -- the last weight-streaming product, or the last the unit took
@@ -6557,7 +6749,11 @@ impl<T: Transport> Session<T> {
     ) -> Result<Vec<[(u32, u32); 3]>, TensorError> {
         let placed = {
             let Session {
-                dev, units, ttinsn, ..
+                dev,
+                units,
+                ttinsn,
+                op_label,
+                ..
             } = self;
             let unit = &mut units[u];
             let w = unit.resident.as_ref().unwrap().window();
@@ -6570,6 +6766,7 @@ impl<T: Transport> Session<T> {
                 seg,
                 in_flight,
                 *ttinsn,
+                op_label,
             ) {
                 Ok(p) => Ok(p),
                 Err(PlaceError::Full) => Err(()),
@@ -6583,7 +6780,11 @@ impl<T: Transport> Session<T> {
                 self.drain_unit(u)?;
                 self.stage(HostStage::Drain, d0);
                 let Session {
-                    dev, units, ttinsn, ..
+                    dev,
+                    units,
+                    ttinsn,
+                    op_label,
+                    ..
                 } = self;
                 let unit = &mut units[u];
                 let w = unit.resident.as_ref().unwrap().window();
@@ -6595,6 +6796,7 @@ impl<T: Transport> Session<T> {
                     seg,
                     false,
                     *ttinsn,
+                    op_label,
                 )?)
             }
         }
@@ -7082,7 +7284,9 @@ impl<T: Transport> Session<T> {
             .collect();
         // What was planned before the capture is no captured op's.
         crate::l1::take_planned_top();
+        program_meter_reset();
         self.captures_begun += 1;
+        self.deal_seed = None;
         self.capture = Some(trace::Capture {
             epoch: self.epoch,
             serial: self.captures_begun,
@@ -7094,6 +7298,7 @@ impl<T: Transport> Session<T> {
             ops: Vec::new(),
             failed: None,
             scattered: false,
+            crowded: false,
             weight_anchor: None,
             weight_units: 0,
             unit_anchors: Vec::new(),
@@ -7760,6 +7965,7 @@ impl<T: Transport> Session<T> {
             mut ops,
             failed,
             scattered,
+            crowded,
             region_base,
             pool,
             ..
@@ -7880,6 +8086,14 @@ impl<T: Transport> Session<T> {
                     "an op failed during the trace capture ({why}): nothing was kept; taken again \
                      once other traces' programs are evicted (`Session::clear_unprotected_programs`), \
                      its programs pack"
+                ))
+                .into());
+            }
+            if crowded {
+                return Err(TraceError::ProgramsCrowded(format!(
+                    "an op failed during the trace capture ({why}): nothing was kept; taken again \
+                     with its small ops dealt from other units (`Session::set_spread_capture`), \
+                     its programs may fit"
                 ))
                 .into());
             }
@@ -11940,6 +12154,89 @@ impl<T: Transport> Session<T> {
         self.matmul_routed_inner(a, bs, ids, rk, block, mode, fidelity, out_elem)
     }
 
+    /// A grouped product (`tensor::matmul_grouped`; slice 9): `a`'s tile rows are pages of tokens,
+    /// page `p` multiplied by the block of `b` that row `p` of `pid` (I32 `[pages, 1]`) names on
+    /// the card. `Columns`: a mixture-of-experts layer's `gate` or `up`, `[pages 32, block 32]`;
+    /// `Rows`: its `down`, `[pages 32, N]`. Each page streams its expert's block once for its up
+    /// to 32 tokens. Under the performance contract (ADR 0008); its padding is undefined.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_grouped(
+        &mut self,
+        a: &DramTensor,
+        b: &DramTensor,
+        pid: &DramTensor,
+        block: usize,
+        mode: tensor::Routed,
+        fidelity: Fidelity,
+        out_elem: tensor::Elem,
+    ) -> Result<DramTensor, TensorError> {
+        let out = match out_elem {
+            tensor::Elem::F32 => crate::matmul::Out::Fp32,
+            tensor::Elem::BF16 => tensor::bf16_result(),
+            other => {
+                return Err(TensorError::Elem {
+                    op: "a grouped matmul's result".into(),
+                    got: other,
+                    wants: tensor::Elem::F32,
+                })
+            }
+        };
+        let route = SrcRoute::edges(a.format(), b.format()).ok_or_else(|| {
+            TensorError::Shape(format!(
+                "a grouped product of {:?} and {:?} operands: no gather reads them",
+                a.format(),
+                b.format()
+            ))
+        })?;
+        let fidelity = match fidelity {
+            Fidelity::HiFi4 if self.derived_fidelity => route.full_precision(),
+            other => other,
+        };
+        let units = self.units.len().max(1);
+        // The indices' slot, as a routed product's: the arena's last tile slot.
+        let end = crate::l1::arena().end;
+        let slot = (end - tt_isa::dm::TILE_SLOT) & !(tt_isa::dram::ALIGN - 1);
+        let arena_was = crate::l1::set_arena_end(slot);
+        let ring_was = (crate::l1::ring_end() > slot).then(|| crate::l1::set_ring_end(Some(slot)));
+        let work = self.dram_state().and_then(|d| {
+            tensor::matmul_grouped(
+                &mut d.alloc,
+                a,
+                b,
+                pid,
+                block,
+                mode,
+                route,
+                fidelity,
+                units,
+                slot,
+                out,
+            )
+        });
+        crate::l1::set_arena_end(arena_was);
+        if let Some(was) = ring_was {
+            crate::l1::set_ring_end(was);
+        }
+        let planned = crate::l1::take_planned();
+        crate::l1::note_planned(crate::l1::Planned {
+            top: planned.top.max(end),
+            need: planned.need + tt_isa::dm::TILE_SLOT,
+        });
+        let tensor::Work { out: c, jobs, desc } = work?;
+        match self.submit_jobs_on(jobs, desc, units, RESET_BUDGET) {
+            Ok(()) => {
+                c.set_pad(tensor::Pad::Undefined);
+                Ok(c)
+            }
+            Err(e) => {
+                if let Ok(d) = self.dram_state() {
+                    d.alloc.free(&c.placement);
+                }
+                Err(e)
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn matmul_routed_inner(
         &mut self,
@@ -12237,6 +12534,58 @@ impl<T: Transport> Session<T> {
         };
         self.keep_twin(&out, twin)?;
         let out = out?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
+    /// A flash-style attention's block part (`attention::attention_partials`): each item a key/value
+    /// head's query rows against one block of keys, its `o_b`, `m_b` and `l_b` written as
+    /// `attention::PARTIALS_EXTRA` documents, the blocks spread over the grid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_partials(
+        &mut self,
+        q: &DramTensor,
+        k: &DramTensor,
+        v: &DramTensor,
+        mask: &DramTensor,
+        bias: &DramTensor,
+        items: &[crate::attention::BlockItem],
+        index: Option<(&DramTensor, usize)>,
+        dims: [usize; 4],
+        layout: [usize; 2],
+        rows: usize,
+        scale: f32,
+        fidelity: Fidelity,
+        budget: u64,
+    ) -> Result<DramTensor, TensorError> {
+        if !self.unpack_transposed_b {
+            return Err(TensorError::Shape(
+                "attention partials read their keys transposed by the unpacker, which is off"
+                    .into(),
+            ));
+        }
+        let [_, d, lb, dv] = dims;
+        let work = items.len() * (d / 32 + dv / 32) * lb.div_ceil(32);
+        let units = self.spread_for(work).min(items.len()).max(1);
+        let work = self.dram_state().and_then(|s| {
+            crate::attention::attention_partials(
+                &mut s.alloc,
+                q,
+                k,
+                v,
+                mask,
+                bias,
+                items,
+                index,
+                dims,
+                layout,
+                rows,
+                scale,
+                fidelity,
+                units,
+            )
+        });
+        let out = self.execute_on(work?, units, budget)?;
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
     }
@@ -12691,7 +13040,10 @@ impl<T: Transport> Session<T> {
         jobs: Vec<tensor::Job>,
         desc: crate::graph::OpDesc,
     ) -> Result<(), TensorError> {
-        self.submit_jobs_on(jobs, desc, 1, RESET_BUDGET)
+        self.pin_first = true;
+        let queued = self.submit_jobs_on(jobs, desc, 1, RESET_BUDGET);
+        self.pin_first = false;
+        queued
     }
 
     /// [`Session::submit_jobs`] for jobs built for `units` units.
@@ -13963,6 +14315,23 @@ impl<T: Transport> Session<T> {
         self.ttinsn
     }
 
+    /// Whether captures begun from now deal the ops between two products from a hashed start
+    /// unit rather than unit 0 (`Session::deal_start`, `docs/plans/qwen4-loop.md` 6.9). Off by
+    /// default: a capture refused with [`TraceError::ProgramsCrowded`] (its own programs fill a
+    /// unit's program cache, unit 0's in practice) is taken again with it on
+    /// (`burn_tt::TracedInference`'s captures do). On, a trace's programs spread over its units,
+    /// at a cost in step time where they fit anyway: Qwen4 decode on two cards +0.58% (ABBA
+    /// `1797380944`-`1797382409`), its streamed and busy weight prefetch losing units the moved ops
+    /// now sit on. Bits are unchanged either way.
+    pub fn set_spread_capture(&mut self, on: bool) {
+        self.spread_capture = on;
+    }
+
+    /// [`Session::set_spread_capture`].
+    pub fn spread_capture(&self) -> bool {
+        self.spread_capture
+    }
+
     /// Wait for everything queued, then evict from every unit's program cache all it holds, the
     /// programs live traces hold too: each trace's replay puts its own back where it names them
     /// (`ProgramCache::restore`). What a capture refused with [`TraceError::ProgramsScattered`]
@@ -15006,6 +15375,41 @@ fn product_time(once: f64, twice: f64, copies: usize) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    /// A list refused for room is scattered only where packing the capture's programs would make
+    /// the run it lacks; a run already as large as the list (step305's `Chunk{16, 128}` after a
+    /// clear: 10,912 bytes for 10,864) or bytes that no packing frees are crowded, so the retry
+    /// spreads the ops rather than clearing again.
+    #[test]
+    fn a_refusal_is_scattered_only_where_packing_makes_the_run() {
+        use super::room_refusal;
+        use crate::program_cache::Room;
+        use crate::tensor::TensorError;
+        use crate::trace::TraceError;
+        let kind = |protected, largest, needed| {
+            let room = Room {
+                region: 245_760,
+                held: protected,
+                protected,
+                largest,
+            };
+            match room_refusal(&room, needed, String::new()) {
+                TensorError::Trace(TraceError::ProgramsScattered(_)) => "scattered",
+                TensorError::Trace(TraceError::ProgramsCrowded(_)) => "crowded",
+                TensorError::Shape(_) => "shape",
+                other => panic!("{other:?}"),
+            }
+        };
+        // step305's two refusals: the first, before a clear; the second, after it.
+        assert_eq!(kind(234_848, 7_120, 10_864), "scattered");
+        assert_eq!(kind(234_848, 10_912, 10_864), "crowded");
+        assert_eq!(
+            kind(240_000, 5_760, 10_864),
+            "crowded",
+            "no packing frees it"
+        );
+        assert_eq!(kind(0, 0, 300_000), "shape", "no capture in progress");
+    }
+
     /// A product's time is the difference of two traces a copy; a difference that does not
     /// resolve (the longer trace no slower, or barely) is no time at all, never a tiny one that a
     /// measured choice would take.

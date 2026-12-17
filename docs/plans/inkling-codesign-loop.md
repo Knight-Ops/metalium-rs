@@ -54,7 +54,12 @@ Update this block at every step. It is the first thing a resumed session reads.
   of them attention's piecewise layout work. **Slice 10 approved 2026-12-17**
   ([slice-10-trace-entries.md](inkling-codesign-loop/slice-10-trace-entries.md)): the position bias as a band, the
   flash combine over the blocks as they lie, the block attention residual without per-position products; a looped
-  copy record (D1) deferred. Next: slice 9 lands at 32-row chunks (knob removed, landing gates).
+  copy record (D1) deferred. **Slice 9 landed on inkling-loop 2026-12-17** at 32-row chunks (`2bc8c960`, its
+  knob and probe removed; the full gate set passed: step278 12/12 `1797525096`, silicon_tp_inkling `1797528557`, serve
+  `1797529667`, step12_mnist 8/8 `1797530737`, Qwen4's four layers `1797530753`, conformance 0 unexpected).
+  Slice 10 S10.1-S10.3 built on `opt/slice-10-trace-entries` (`9a641627`): dummy entries a row 655k -> 111k at 32
+  rows, 85k at 128; its ABBA against slice 9 and its gates are next. Then inkling-loop goes to the Qwen4 session's
+  `qwen4-combined` for one full gate set before main (pushed on the owner's OK).
 - **Now:** cycle 2, Phase A, step 13: slice 7 (batched: N6, N4c, DSpark's chunk path;
   [slice-7-batch.md](inkling-codesign-loop/slice-7-batch.md); sign-off waived by the owner) **landed in part,
   2026-12-15**: the **fresh start kept** (`bbe91e8`, `tt-models`): a prompt starts in its own traced pass and

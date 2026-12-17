@@ -212,6 +212,47 @@ fn chunks_over_an_unshared_cache_diverge() {
     });
 }
 
+/// A chunk size whose capture the device refuses is dropped with the larger ones, the build
+/// keeping the rest (`tt_models::generate::probe_refuse_chunks_from` refuses as the device would:
+/// slice 9 S9.4's chunks past a mesh exchange's descriptors): the generator's chunks are the
+/// smaller ones, and it generates as one built with them alone, bit for bit. The smallest refused
+/// fails the build by name.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask silicon --release --filter step187_traced_generation"
+)]
+fn a_refused_chunk_size_is_dropped_and_the_rest_generate() {
+    use tt_models::generate::probe_refuse_chunks_from;
+    with_device(Config::default(), |d| {
+        let (_, config) = synthetic_configs()[0];
+        let model = Llama::<TtBackend>::new(&config, &d);
+        let p = prompt(12, config.vocab);
+        let run = |g: &TracedGenerator<'_, _, _>| {
+            let r = g.generate(&p, STEPS).unwrap();
+            (
+                r.tokens,
+                r.logits.iter().map(|l| bits(l)).collect::<Vec<_>>(),
+            )
+        };
+        let want = run(&TracedGenerator::new(&model, &Shapes::new(MAX_LEN, &[4]), &d).unwrap());
+        probe_refuse_chunks_from(Some(8));
+        let g = TracedGenerator::new(&model, &shapes(), &d);
+        probe_refuse_chunks_from(None);
+        let g = g.expect("built with the chunks that fit");
+        assert_eq!(g.shapes().chunks, vec![4], "the refused size dropped");
+        assert_eq!(run(&g), want, "as built with chunks of 4");
+        drop(g);
+        probe_refuse_chunks_from(Some(4));
+        let refused = TracedGenerator::new(&model, &shapes(), &d);
+        probe_refuse_chunks_from(None);
+        match refused {
+            Ok(_) => panic!("a build whose smallest chunk is refused was kept"),
+            Err(e) => assert!(e.to_string().contains("chunks of 4 rows"), "{e}"),
+        }
+    });
+}
+
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),
