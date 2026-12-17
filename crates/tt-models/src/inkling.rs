@@ -493,7 +493,7 @@ impl<B: Backend> RelProj<B> {
 fn band_bias<B: Backend>(
     proj: &RelProj<B>,
     rs: Tensor<B, 2>,
-    at: &[Tensor<B, 1, Int>],
+    at: &Tensor<B, 1, Int>,
     [t, hs, n]: [usize; 3],
 ) -> Tensor<B, 4> {
     let dr = rs.dims()[1];
@@ -508,48 +508,58 @@ fn band_bias<B: Backend>(
         .expand([nq * hs, 32, 32 * dr])
         .reshape([t * hs, 32 * dr]);
     let d = rows.matmul(val(&proj.band_spread)) * diagonal;
-    // `[(band_tiles + 1) 32, t heads]`: row `(t, j)`, column `(Q, h, m)`.
-    let band = val(&proj.band).matmul(d.transpose());
-    let parts = at
-        .iter()
-        .enumerate()
-        .map(|(qi, keys)| {
-            band.clone()
-                .narrow(1, qi * hs * 32, hs * 32)
-                .select(0, keys.clone())
-                .transpose()
-                .reshape([hs, 32, n])
-        })
-        .collect();
-    Tensor::cat(parts, 1).reshape([1, hs, t, n])
+    // `[(band_tiles + 1) 32, t heads]`: row `(t, j)`, column `(Q, h, m)`; then stacked by query
+    // tile, `[nq (band_tiles + 1) 32, heads 32]` (whole tiles move), for one select of every
+    // tile's rows (`at`, [`band_rows`]): `[nq n, heads 32]`, rows `(Q, key)`.
+    let r = val(&proj.band).dims()[0];
+    let picked = val(&proj.band)
+        .matmul(d.transpose())
+        .reshape([r, nq, hs * 32])
+        .swap_dims(0, 1)
+        .reshape([nq * r, hs * 32])
+        .select(0, at.clone());
+    // `[nq, heads 32, n]` -> `[heads, nq, 32, n]`, whole `[32, n]` slabs.
+    picked
+        .reshape([nq, n, hs * 32])
+        .swap_dims(1, 2)
+        .reshape([nq, hs, 32, n])
+        .swap_dims(0, 1)
+        .reshape([1, hs, t, n])
 }
 
-/// Each query tile's rows of the band ([`band_bias`]) for the keys at `keys` (`[n]`, positions),
-/// the queries' first position `start` (`[1]`, a multiple of 32). Key `p` in tile `kt` at column
-/// `j = p % 32`, from query tile `Q` (position tile `Q'`), lies `Q' - kt` tiles back: its row is
-/// `32 (Q' - kt) + j` while `Q' - kt` is below `tiles` ([`band_tiles`]), else the zero tile's
-/// row `j`. `32 (Q' - kt) = start + 32 Q - p + j`, so no division.
+/// The rows of the band stacked by query tile ([`band_bias`]) for the keys at `keys` (`[n]`,
+/// positions), the queries' first position `start` (`[1]`, a multiple of 32): `[t / 32 n]`, query
+/// tile `Q`'s keys from `Q n`. Key `p` in tile `kt` at column `j = p % 32`, from query tile `Q`
+/// (position tile `Q'`), lies `Q' - kt` tiles back: its row of `Q`'s block is `32 (Q' - kt) + j`
+/// while `Q' - kt` is below `tiles` ([`band_tiles`]), else the zero tile's row `j`.
+/// `32 (Q' - kt) = start + 32 Q - p + j`, so no division.
 fn band_rows<B: Backend>(
     start: Tensor<B, 1, Int>,
     keys: Tensor<B, 1, Int>,
     t: usize,
     tiles: usize,
-) -> Vec<Tensor<B, 1, Int>> {
+) -> Tensor<B, 1, Int> {
     let [n] = keys.dims();
-    let j = keys.clone().remainder_scalar(32);
-    // `32 (Q' - kt)` for query tile 0.
-    let back = start.expand([n]) - keys + j.clone();
+    let nq = t / 32;
+    let device = keys.device();
+    let j = keys
+        .clone()
+        .remainder_scalar(32)
+        .reshape([1, n])
+        .expand([nq, n]);
+    let q = Tensor::<B, 1, Int>::arange(0..nq as i64, &device).reshape([nq, 1]);
+    // `32 (Q' - kt)`, `[nq, n]`.
+    let back = (start.expand([n]) - keys).reshape([1, n]).expand([nq, n])
+        + j.clone()
+        + q.clone().mul_scalar(32).expand([nq, n]);
+    let outside = back
+        .clone()
+        .lower_elem(0)
+        .bool_or(back.clone().greater_elem(32 * (tiles as i64 - 1)));
+    // Query tile `Q`'s block starts at `Q (tiles + 1) 32`.
+    let block = q.mul_scalar(32 * (tiles as i64 + 1)).expand([nq, n]);
     let zero = j.clone().add_scalar(32 * tiles as i64);
-    (0..t / 32)
-        .map(|q| {
-            let back = back.clone().add_scalar(32 * q as i64);
-            let outside = back
-                .clone()
-                .lower_elem(0)
-                .bool_or(back.clone().greater_elem(32 * (tiles as i64 - 1)));
-            (back + j.clone()).mask_where(outside, zero.clone())
-        })
-        .collect()
+    ((back + j).mask_where(outside, zero) + block).reshape([nq * n])
 }
 
 /// A depthwise causal convolution's taps, `[channels, 1, kernel]` (PyTorch `Conv1d`), and once
@@ -1493,10 +1503,9 @@ pub struct RelativeIndex<B: Backend> {
     /// `(query, key)` pairs at or past the extent, whose bias is zero: `[1, 1, t, len]`. With a
     /// band, none (its zeros are the far pairs').
     far: Option<Tensor<B, 4, Bool>>,
-    /// A prompt chunk of whole query tiles: each tile's rows of the band ([`band_rows`]), over
-    /// every position, where the bias is made as a band ([`band_bias`]) and neither `index` nor
-    /// `far` is.
-    band: Option<Vec<Tensor<B, 1, Int>>>,
+    /// A prompt chunk of whole query tiles: the band's rows ([`band_rows`]), over every position,
+    /// where the bias is made as a band ([`band_bias`]) and neither `index` nor `far` is.
+    band: Option<Tensor<B, 1, Int>>,
     /// Keys a full layer's query must not see (later positions), and a sliding layer's (later, or
     /// `window` or more back): `[1, 1, t, len]`.
     full_mask: Tensor<B, 4, Bool>,
@@ -1516,7 +1525,7 @@ struct Window<B: Backend> {
     blocks: Tensor<B, 2, Int>,
     index: Option<Tensor<B, 1, Int>>,
     far: Option<Tensor<B, 4, Bool>>,
-    band: Option<Vec<Tensor<B, 1, Int>>>,
+    band: Option<Tensor<B, 1, Int>>,
     sliding_mask: Tensor<B, 4, Bool>,
     len: usize,
 }
