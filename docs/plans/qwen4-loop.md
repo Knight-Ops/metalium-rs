@@ -1232,6 +1232,12 @@ while the card ran it 11% faster. The token op is one op of 161 entries whose co
 entries do not price it. So the dummy decides structure (fit, entries, programs, bytes) but not time until `est_us` is
 fitted to a profile (`cargo xtask plan-fit`), with a per-op compute term.
 
+**After 6.13a's runs (blocks of 64 and of 4): the dummy device predicts time** (owner, 2026-12-17; `dummy-device`
+branch, its roadmap entry):
+- [ ] one profiled card run of the prefill at the plans' commit, and `cargo xtask plan-fit` to it;
+- [ ] a per-op compute term in `est_us` (tiles computed, an op's inner loop such as the delta rule's tokens);
+- [ ] held out: the fitted dummy ranks blocks of 64 and of 4 as the card did, their prefills within ~10%.
+
 #### 6.13b Routed experts grouped by expert for chunks (outline; spec after 6.13a)
 
 A chunk's rows grouped by expert on the card (each expert's rows gathered, its `gate` / `up` / `down` blocks read
