@@ -77,7 +77,7 @@ use crate::datapath::{
     clear_unpacker0_adcs, config_program, pack_tile_from_dst, state_id, thread_config,
     tile_unpack_config, unpack_tile_to_dst,
 };
-use crate::l1::Requirements;
+use crate::l1::{Planned, Requirements};
 use crate::session::Session;
 use crate::tensor::{DramTensor, Elem, Pad, Step, TensorError};
 
@@ -277,39 +277,52 @@ impl Pass {
 
 /// The passes, in an order every dependence respects.
 pub fn schedule(spec: &Spec) -> Vec<Pass> {
+    stages(spec).concat()
+}
+
+/// [`schedule`]'s passes in stages: the local sorts, then for each merge size each `Cross` stage
+/// and its `Merge` stage. A stage's passes touch disjoint tiles, so they run on as many units as
+/// there are passes, one op a stage (an op's barrier orders the stages: a stage reads what the
+/// one before wrote). One unit running a whole schedule in turn spent ~2.15 ms on a 1,024-wide
+/// top-k (Qwen4's QSA, `crates/tt-dummy/README.md`).
+pub fn stages(spec: &Spec) -> Vec<Vec<Pass>> {
     let tiles = spec.tiles();
-    let mut passes: Vec<Pass> = (0..tiles)
+    let mut stages: Vec<Vec<Pass>> = vec![(0..tiles)
         .map(|tile| Pass::Local {
             tile,
             last: tiles == 1,
         })
-        .collect();
+        .collect()];
     let mut kt = 2;
     while kt <= tiles {
         let mut jt = kt / 2;
         while jt >= 1 {
-            for lo in 0..tiles {
-                let hi = lo ^ jt;
-                if hi > lo {
-                    passes.push(Pass::Cross {
-                        lo,
-                        hi,
-                        ascending: lo & kt == 0,
-                    });
-                }
-            }
+            stages.push(
+                (0..tiles)
+                    .filter_map(|lo| {
+                        let hi = lo ^ jt;
+                        (hi > lo).then_some(Pass::Cross {
+                            lo,
+                            hi,
+                            ascending: lo & kt == 0,
+                        })
+                    })
+                    .collect(),
+            );
             jt /= 2;
         }
-        for tile in 0..tiles {
-            passes.push(Pass::Merge {
-                tile,
-                ascending: tile & kt == 0,
-                last: kt == tiles,
-            });
-        }
+        stages.push(
+            (0..tiles)
+                .map(|tile| Pass::Merge {
+                    tile,
+                    ascending: tile & kt == 0,
+                    last: kt == tiles,
+                })
+                .collect(),
+        );
         kt *= 2;
     }
-    passes
+    stages
 }
 
 /// `(tiles in, tiles out)` of a kernel.
@@ -661,26 +674,36 @@ type Programs = (Layout, Arc<[Vec<Instruction>; 3]>);
 
 /// A kernel's layout and role programs, memoised.
 fn programs(spec: Spec, kernel: Kernel) -> Result<Programs, TensorError> {
-    // By the arena's end too (`crate::l1::arena`), where the layout is planned.
-    type Memo = Mutex<std::collections::HashMap<(Spec, Kernel, u64), Programs>>;
+    // By the arena's end too (`crate::l1::arena`), where the layout is planned. What the layout
+    // reached and needed is noted again on every hit (`crate::l1::note_planned`): a captured
+    // sort that noted nothing did not plan its L1 layout as far as the capture can tell, and a
+    // planned capture refuses it (`TraceError::IntoRegion`; Qwen4's `Step(4096)` with its QSA
+    // top-k, found 2026-12-16).
+    type Memo = Mutex<std::collections::HashMap<(Spec, Kernel, u64), (Programs, Planned)>>;
     static MEMO: OnceLock<Memo> = OnceLock::new();
     let memo = MEMO.get_or_init(Default::default);
     let end = crate::l1::arena().end;
-    if let Some(p) = memo
+    if let Some((p, planned)) = memo
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .get(&(spec, kernel, end))
     {
+        crate::l1::note_planned(*planned);
         return Ok(p.clone());
     }
     let math = program(spec, kernel)?;
     let (inputs, outputs) = tiles_io(&spec, kernel);
-    let layout = plan_layout(inputs, outputs).map_err(|e| TensorError::Shape(e.to_string()))?;
+    let before = crate::l1::take_planned();
+    let layout = plan_layout(inputs, outputs);
+    let planned = crate::l1::take_planned();
+    crate::l1::note_planned(before);
+    crate::l1::note_planned(planned);
+    let layout = layout.map_err(|e| TensorError::Shape(e.to_string()))?;
     let roles = Arc::new(roles(&layout, inputs, outputs, &math));
     let p = (layout, roles);
     memo.lock()
         .unwrap_or_else(|p| p.into_inner())
-        .insert((spec, kernel, end), p.clone());
+        .insert((spec, kernel, end), (p.clone(), planned));
     Ok(p)
 }
 
@@ -711,9 +734,9 @@ impl<T: Transport> Session<T> {
                 32 * tiles
             )));
         }
-        let schedule = schedule(&spec);
+        let stages = stages(&spec);
         let mut kernels = std::collections::HashMap::new();
-        for pass in &schedule {
+        for pass in stages.iter().flatten() {
             let k = pass.kernel();
             if let std::collections::hash_map::Entry::Vacant(v) = kernels.entry(k) {
                 v.insert(programs(spec, k)?);
@@ -754,89 +777,99 @@ impl<T: Transport> Session<T> {
                 r[1],
             ]
         };
-        let mut jobs = Vec::new();
-        for cb in 0..ct {
-            let tile_of = |t: usize| t * ct + cb;
-            let mut steps = Vec::new();
-            for (n, pass) in schedule.iter().enumerate() {
-                let (layout, roles) = &kernels[&pass.kernel()];
-                let slot_in = |i: usize| layout.in_at + i as u64 * TILE_SLOT;
-                let slot_out = |i: usize| layout.out_at + i as u64 * TILE_SLOT;
-                let mut gather = Vec::new();
-                let mut scatter = Vec::new();
-                // The tiles a pass reads and writes: keys, then indices; the
-                // first pass reads the planes, every later one the results.
-                match *pass {
-                    Pass::Local { tile, .. } => {
-                        gather.extend(run(planes, tile_of(tile), slot_in(0), false));
-                        scatter.extend(run(&keys, tile_of(tile), slot_out(0), true));
-                        if let Some(i) = &indices {
-                            scatter.extend(run(i, tile_of(tile), slot_out(1), true));
-                        }
-                    }
-                    Pass::Merge { tile, .. } => {
-                        gather.extend(run(&keys, tile_of(tile), slot_in(0), false));
-                        scatter.extend(run(&keys, tile_of(tile), slot_out(0), true));
-                        if let Some(i) = &indices {
-                            gather.extend(run(i, tile_of(tile), slot_in(1), false));
-                            scatter.extend(run(i, tile_of(tile), slot_out(1), true));
-                        }
-                    }
-                    Pass::Cross { lo, hi, .. } => {
-                        for (i, t) in [lo, hi].into_iter().enumerate() {
-                            gather.extend(run(&keys, tile_of(t), slot_in(i), false));
-                            scatter.extend(run(&keys, tile_of(t), slot_out(i), true));
-                        }
-                        if let Some(x) = &indices {
-                            for (i, t) in [lo, hi].into_iter().enumerate() {
-                                gather.extend(run(x, tile_of(t), slot_in(2 + i), false));
-                                scatter.extend(run(x, tile_of(t), slot_out(2 + i), true));
-                            }
-                        }
-                    }
-                }
-                if n > 0 {
-                    // Every pass after the first reads what an earlier one
-                    // wrote to GDDR: wait for those writes.
-                    gather.insert(0, [tt_isa::dm::op::WAIT, 0, 0, 0, 0, 0, 0, 0]);
-                }
-                steps.push(Step::List {
-                    what: "sort gather",
-                    entries: gather,
-                });
-                steps.push(Step::Kernel {
-                    roles: roles.clone(),
-                    init: layout.init.clone(),
-                    mop: Box::new([None; 3]),
-                    loops: Default::default(),
-                    half: None,
-                });
-                steps.push(Step::List {
-                    what: "sort scatter",
-                    entries: scatter,
-                });
-            }
-            jobs.push(steps);
-        }
         keys.set_pad(Pad::Undefined);
         if let Some(i) = &indices {
             i.set_pad(Pad::Undefined);
         }
         let results: Vec<&DramTensor> = std::iter::once(&keys).chain(&indices).collect();
-        let mut desc = crate::graph::OpDesc::new("sort", [planes], results.iter().copied());
-        // A pass past the local ones reads back what an earlier pass wrote.
-        if schedule.iter().any(|p| !matches!(p, Pass::Local { .. })) {
-            for t in &results {
-                desc = desc.reading(t);
+        for (n, stage) in stages.iter().enumerate() {
+            // Each stage is its own op: what its kernels planned in L1 is noted for it again
+            // (`programs`' memo hit), or a planned capture refuses it as unplanned.
+            for pass in stage {
+                programs(spec, pass.kernel())?;
             }
-        }
-        if let Err(e) = self.submit_jobs(jobs, desc, crate::session::RESET_BUDGET) {
-            let alloc = self.dram_alloc()?;
-            alloc.free(&keys.placement);
-            if let Some(i) = &indices {
-                alloc.free(&i.placement);
+            // A job a pass and column block: a stage's passes are independent.
+            let mut jobs = Vec::new();
+            for cb in 0..ct {
+                let tile_of = |t: usize| t * ct + cb;
+                for pass in stage {
+                    let (layout, roles) = &kernels[&pass.kernel()];
+                    let slot_in = |i: usize| layout.in_at + i as u64 * TILE_SLOT;
+                    let slot_out = |i: usize| layout.out_at + i as u64 * TILE_SLOT;
+                    let mut gather = Vec::new();
+                    let mut scatter = Vec::new();
+                    // The tiles a pass reads and writes: keys, then indices; the
+                    // first stage reads the planes, every later one the results.
+                    match *pass {
+                        Pass::Local { tile, .. } => {
+                            gather.extend(run(planes, tile_of(tile), slot_in(0), false));
+                            scatter.extend(run(&keys, tile_of(tile), slot_out(0), true));
+                            if let Some(i) = &indices {
+                                scatter.extend(run(i, tile_of(tile), slot_out(1), true));
+                            }
+                        }
+                        Pass::Merge { tile, .. } => {
+                            gather.extend(run(&keys, tile_of(tile), slot_in(0), false));
+                            scatter.extend(run(&keys, tile_of(tile), slot_out(0), true));
+                            if let Some(i) = &indices {
+                                gather.extend(run(i, tile_of(tile), slot_in(1), false));
+                                scatter.extend(run(i, tile_of(tile), slot_out(1), true));
+                            }
+                        }
+                        Pass::Cross { lo, hi, .. } => {
+                            for (i, t) in [lo, hi].into_iter().enumerate() {
+                                gather.extend(run(&keys, tile_of(t), slot_in(i), false));
+                                scatter.extend(run(&keys, tile_of(t), slot_out(i), true));
+                            }
+                            if let Some(x) = &indices {
+                                for (i, t) in [lo, hi].into_iter().enumerate() {
+                                    gather.extend(run(x, tile_of(t), slot_in(2 + i), false));
+                                    scatter.extend(run(x, tile_of(t), slot_out(2 + i), true));
+                                }
+                            }
+                        }
+                    }
+                    if n > 0 {
+                        // A later stage reads what an earlier one wrote to GDDR:
+                        // its own unit's writes drained too, should it be the writer.
+                        gather.insert(0, [tt_isa::dm::op::WAIT, 0, 0, 0, 0, 0, 0, 0]);
+                    }
+                    jobs.push(vec![
+                        Step::List {
+                            what: "sort gather",
+                            entries: gather,
+                        },
+                        Step::Kernel {
+                            roles: roles.clone(),
+                            init: layout.init.clone(),
+                            mop: Box::new([None; 3]),
+                            loops: Default::default(),
+                            half: None,
+                        },
+                        Step::List {
+                            what: "sort scatter",
+                            entries: scatter,
+                        },
+                    ]);
+                }
             }
-            return Err(e);
+            let desc = if n == 0 {
+                crate::graph::OpDesc::new("sort", [planes], results.iter().copied())
+            } else {
+                crate::graph::OpDesc::new("sort", results.iter().copied(), results.iter().copied())
+            };
+            if let Err(e) = self.submit_jobs(jobs, desc, crate::session::RESET_BUDGET) {
+                // Only before any stage is queued are the results nobody's: a queued stage still
+                // names them.
+                if n == 0 {
+                    let alloc = self.dram_alloc()?;
+                    alloc.free(&keys.placement);
+                    if let Some(i) = &indices {
+                        alloc.free(&i.placement);
+                    }
+                }
+                return Err(e);
+            }
         }
         Ok(Sorted { keys, indices })
     }

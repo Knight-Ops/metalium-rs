@@ -93,6 +93,9 @@ pub enum Event {
     NcRecord { tag: u32 },
     /// The host's: NC's entry log lost `records` records (`tt_isa::mailbox::trace::NC_LOST`).
     NcLost { records: u32 },
+    /// RISCV B: one phase of a stamped barrier (`tt_isa::mailbox::trace::RELEASE`), with the
+    /// cycles its detail carries (`tt_isa::mailbox::trace::release`).
+    Release { phase: u32, cycles: u64 },
     /// Anything else: a token no firmware of this build writes.
     Unknown(u32),
 }
@@ -160,6 +163,10 @@ impl Event {
             },
             (ev::MOVER, ev::NC_RECORD) => Event::NcRecord { tag: detail },
             (ev::MOVER, ev::NC_LOST) => Event::NcLost { records: detail },
+            (ev::MOVER, ev::RELEASE) => Event::Release {
+                phase: detail & ev::release::MASK,
+                cycles: (detail >> ev::RELEASE_CYCLES_SHIFT) as u64,
+            },
             (ev::MOVER, ev::BATCH_REPEAT) => Event::BatchRepeat,
             (ev::MOVER, ev::KICK | ev::ROLES_DONE) => Event::Kick {
                 done: event == ev::ROLES_DONE,
@@ -364,7 +371,8 @@ impl UnitProfile {
                 | Event::BatchTotal { .. }
                 | Event::BatchRepeat
                 | Event::NcRecord { .. }
-                | Event::NcLost { .. } => {}
+                | Event::NcLost { .. }
+                | Event::Release { .. } => {}
                 Event::Role {
                     thread,
                     what: RoleEvent::Woke,

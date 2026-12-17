@@ -336,6 +336,20 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// The Gated DeltaNet's delta rule for one token, as one op (`Session::delta_rule_with`):
+    /// `[s, q, k, v, decay, beta]`, each value head's operands in `items`. The heads' output rows
+    /// `[out_rows, out_cols]` first; then, unless `in_place` (which writes `s` itself), the new
+    /// state.
+    fn delta_rule(
+        &mut self,
+        _operands: [BufferId; 6],
+        _in_place: bool,
+        _items: &[tt_kernels::delta_rule::Item],
+        _out: [usize; 2],
+        _dims: [usize; 2],
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        Err(unsupported())
+    }
     /// Attention for a few query rows a key/value head, as one op
     /// (`Session::attention_rows_with`): `[q, k, v, mask]`, each head's blocks in `items`, and
     /// `[bias, sink]` where its softmax has them (`attention::Softmax::BiasSink`).
@@ -347,6 +361,22 @@ pub trait Engine {
         _dims: [usize; 4],
         _scale: f32,
         _sinks: Option<[BufferId; 2]>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// A flash-style attention's block part (`Session::attention_partials`): `[q, k, v, mask, bias]`,
+    /// each key/value head's blocks in `items` (those with a `block` read where `index`, an I32
+    /// buffer, and its bound name), the result's rows laid out by `layout`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_partials(
+        &mut self,
+        _buffers: [BufferId; 5],
+        _items: &[tt_kernels::attention::BlockItem],
+        _index: Option<(BufferId, usize)>,
+        _dims: [usize; 4],
+        _layout: [usize; 2],
+        _rows: usize,
+        _scale: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -416,6 +446,43 @@ pub trait Engine {
         _a: BufferId,
         _dims: [usize; 2],
         _fill: u32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// A `[rows, k]` 32-bit buffer laid out as a column-block operand
+    /// (`Session::spread_cols`).
+    fn spread_cols(&mut self, _a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// [`Engine::eltwise_op`] where `b` or `c` is a column-block operand of `spread`'s tiles
+    /// a block (`Session::eltwise3_spread`).
+    fn eltwise_spread(
+        &mut self,
+        _op: tt_kernels::tensor::Eltwise,
+        _a: BufferId,
+        _b: Option<BufferId>,
+        _c: Option<BufferId>,
+        _spread: [usize; 2],
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// One row's runs of `a` as the rows of a new buffer (`Session::split_row`): a head split,
+    /// spread over the source tiles.
+    fn split_row(
+        &mut self,
+        _a: BufferId,
+        _s: tt_kernels::tensor::RowSplit,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// `[rows, cols]` of the one-tile-row buffer `a` from column `first_col`, a view to be read
+    /// (`DramTensor::read_view`): no copy. The caller keeps `a` alive while the view is.
+    fn read_view(
+        &mut self,
+        _a: BufferId,
+        _first_col: usize,
+        _rows: usize,
+        _cols: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -497,6 +564,29 @@ pub trait Engine {
     ) -> Result<(), TtError> {
         Err(unsupported())
     }
+    /// One row of `table` written in place from `values`, a `[g, S]` block whose rows side by
+    /// side are the row, at the one resident index `indices` (`[1, 1]`)
+    /// (`Session::scatter_row_segments_into`): a decode step's keys or values, a head a row, into
+    /// a position-major cache's row with no repack of them first.
+    fn scatter_row_segments_into(
+        &mut self,
+        _table: BufferId,
+        _indices: BufferId,
+        _values: BlockArg,
+    ) -> Result<(), TtError> {
+        Err(unsupported())
+    }
+    /// `table`'s rows written in place from `src`'s, a run `(d, s, n)` its rows `d..d + n` from
+    /// `src`'s `s..s + n` (`Session::write_row_runs`): a short convolution's state advanced by a
+    /// step.
+    fn write_row_runs(
+        &mut self,
+        _table: BufferId,
+        _src: BufferId,
+        _runs: &[(usize, usize, usize)],
+    ) -> Result<(), TtError> {
+        Err(unsupported())
+    }
     /// The sum over rows of `a`, `[1, cols]`, left on the device.
     fn sum_rows(&mut self, _a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
@@ -525,9 +615,10 @@ pub trait Engine {
     fn rms(&mut self, _a: BufferId, _eps: f32) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
-    /// Each row's L2 clip factor, `min(scale / (sqrt(sum(a a)) + eps), cap)`, `[rows, 1]`, left
-    /// on the device (`tt_kernels::session::Session::l2_clip_factor`).
-    fn l2_clip_factor(
+    /// An L2 clip, `a min(scale / (sqrt(sum(a a)) + eps), cap)` over each row, left on the device
+    /// (`tt_kernels::session::Session::l2_clip`: the factor and its product, one op on a decode
+    /// step's heads).
+    fn l2_clip(
         &mut self,
         _a: BufferId,
         _eps: f32,
@@ -543,6 +634,48 @@ pub trait Engine {
         _x: BufferId,
         _mask: BufferId,
         _scale: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// Burn's plain softmax over each row of `x` (of `x * scale`, where given), as one op, its
+    /// padding zeroed, left on the device (`tt_kernels::session::Session::softmax_short`).
+    fn softmax_short(
+        &mut self,
+        _x: BufferId,
+        _scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// A router's weights from its picks, `x[r, ids[r, j]] / (sum_j + eps) * scale`, as one op,
+    /// left on the device (`tt_kernels::session::Session::pick_normalize`).
+    fn pick_normalize(
+        &mut self,
+        _x: BufferId,
+        _ids: BufferId,
+        _eps: Option<f32>,
+        _scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// A router's choice of `k` by `select` and the normalised picks of `source` at it,
+    /// `[ids, weights]` (`tt_kernels::session::Session::top_k_pick_normalize`).
+    fn top_k_pick_normalize(
+        &mut self,
+        _select: BufferId,
+        _source: BufferId,
+        _k: usize,
+        _eps: Option<f32>,
+        _scale: Option<f32>,
+    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
+        Err(unsupported())
+    }
+    /// The column sums of `w`'s products with each column of `x` (`[rows, n]`) broadcast across
+    /// it, left on the device (`tt_kernels::session::Session::sum_products_columns`): column `j`'s
+    /// in row `32 j` of `[32 n, cols]`, or `[1, cols]` for one column. A router's scores.
+    fn sum_products(
+        &mut self,
+        _w: BufferId,
+        _x: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -597,6 +730,57 @@ pub trait Engine {
         _mode: tt_kernels::tensor::Routed,
         _fidelity: Option<Fidelity>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// Routed products of `a` against several matrices `bs` of one shape as one joined op, a
+    /// result each in `bs`' order (`tt_kernels::session::Session::matmul_routed_many`;
+    /// `docs/plans/inkling-vertical-slice.md`), at `fidelity` or the engine's own.
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_routed_many(
+        &mut self,
+        _a: BufferId,
+        _bs: &[BufferId],
+        _ids: BufferId,
+        _row_k: [usize; 2],
+        _block: usize,
+        _mode: tt_kernels::tensor::Routed,
+        _fidelity: Option<Fidelity>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        Err(unsupported())
+    }
+    /// A grouped product: `a`'s tile rows are pages, page `p` against the block of `b` that row
+    /// `p` of `pid` names (`tt_kernels::session::Session::matmul_grouped`; slice 9), at
+    /// `fidelity` or the engine's own.
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_grouped(
+        &mut self,
+        _a: BufferId,
+        _b: BufferId,
+        _pid: BufferId,
+        _block: usize,
+        _mode: tt_kernels::tensor::Routed,
+        _fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// A chunk's route table (`tt_kernels::session::Session::route_pages`; slice 9): `ids`
+    /// (`[t, k]` I32, each row's experts distinct) counting-sorted by expert into pages of up to
+    /// 32 picks, over `experts` experts laid out as `halves` says (two halves each closed by a zero
+    /// block, or plain). Four results, I32: the pages' expert blocks `[P, 1]`, the slots' token rows
+    /// and flat picks `[1, 32 P]`, and each pick's slot `[t, k]` (a pick not on this card the last
+    /// slot, never used). On experts dealt by expert, each card's own.
+    fn route_pages(
+        &mut self,
+        _ids: BufferId,
+        _experts: usize,
+        _halves: bool,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        Err(unsupported())
+    }
+    /// Each card's own partial result (a tensor local to each card, slice 9's experts' combine)
+    /// summed over the cards, card 0's first: a tensor-parallel engine's. Other engines hold no
+    /// card-local tensors.
+    fn sum_cards(&mut self, _a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
     /// Rows `[first, first + rows)` of `a` as a view: no copy. The caller
@@ -740,6 +924,14 @@ pub trait Engine {
             "this engine keeps no program cache to clear",
         ))
     }
+    /// Whether captures begun from now deal their small ops from a hashed start unit, for a
+    /// capture refused with [`TtError::ProgramsCrowded`] to be taken again
+    /// (`Session::set_spread_capture`).
+    fn set_spread_capture(&mut self, _on: bool) -> Result<(), TtError> {
+        Err(TtError::unsupported(
+            "this engine keeps no program cache to spread",
+        ))
+    }
     /// Start capturing a trace that, with residency on, plans the next and is kept only if it
     /// plans nothing (`Session::begin_trace_planning`: where it makes a plan, its trace is not
     /// stored and can only be released); otherwise [`Engine::begin_trace`].
@@ -794,6 +986,11 @@ pub trait Engine {
     /// The ops `trace` captured, in order, each with its label and its share of
     /// every unit's stream (`tt_kernels::trace::OpRecord`).
     fn trace_ops(&mut self, _trace: u64) -> Result<Vec<tt_kernels::trace::OpRecord>, TtError> {
+        Err(no_traces())
+    }
+    /// The number `trace` has in its session's startup records (`tt_kernels::trace::TraceId::raw`,
+    /// the `trace` of a `startup::TraceRecord`), on an engine of one session.
+    fn trace_record_id(&mut self, _trace: u64) -> Result<u64, TtError> {
         Err(no_traces())
     }
     /// What `trace` costs each unit: its stream's GDDR bytes and the program-cache bytes it
@@ -1026,10 +1223,13 @@ pub struct DramBuffers {
     trace_names: std::collections::BTreeMap<u64, String>,
     /// While the profile mode is on: each replay's input write, replay and output read, by the
     /// session's trace number.
-    replay_times: Option<std::collections::BTreeMap<u64, Vec<[std::time::Duration; 3]>>>,
+    replay_times: Option<std::collections::BTreeMap<u64, Vec<[std::time::Duration; 4]>>>,
     /// Row-parallel weights held as two `K` row blocks (`TT_ROW_PARALLEL=halves`, the Megatron
     /// layout's one-card oracle: [`DramBuffers::place_split`]): each weight's id and its halves'.
     halves: HashMap<BufferId, [BufferId; 2]>,
+    /// Route tables' constants by shape (`Session::route_plan`; slice 9): uploaded the first time
+    /// a chunk of that shape routes, kept for the traces that read them.
+    route_plans: HashMap<tt_kernels::route::RouteShape, tt_kernels::route::RoutePlan>,
 }
 
 impl DramBuffers {
@@ -1402,6 +1602,14 @@ impl DramBuffers {
         })
     }
 
+    /// `trace`'s number in the session (`tt_kernels::trace::TraceId::raw`).
+    pub fn trace_record_id(&self, trace: u64) -> Result<u64, TtError> {
+        self.traces
+            .get(&trace)
+            .map(|id| id.raw())
+            .ok_or_else(|| TtError::Device(format!("no trace {trace}")))
+    }
+
     pub fn trace_ops<T: tt_device::Transport>(
         &self,
         s: &Session<T>,
@@ -1489,10 +1697,12 @@ impl DramBuffers {
             read: t2.elapsed(),
         };
         if let Some(times) = self.replay_times.as_mut() {
-            times
-                .entry(id.raw())
-                .or_default()
-                .push([run.write, run.replay, run.read]);
+            times.entry(id.raw()).or_default().push([
+                crate::profile::take_host_inputs(),
+                run.write,
+                run.replay,
+                run.read,
+            ]);
         }
         Ok(run)
     }
@@ -1864,6 +2074,41 @@ impl DramBuffers {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn delta_rule<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        operands: [BufferId; 6],
+        in_place: bool,
+        items: &[tt_kernels::delta_rule::Item],
+        out: [usize; 2],
+        dims: [usize; 2],
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let t = operands
+            .iter()
+            .map(|&id| self.get(id).cloned())
+            .collect::<Result<Vec<_>, _>>()?;
+        let refs = [&t[0], &t[1], &t[2], &t[3], &t[4], &t[5]];
+        let (o, fresh) = s
+            .delta_rule_with(
+                refs,
+                in_place.then_some(&t[0]),
+                items,
+                out,
+                dims,
+                route,
+                fidelity,
+                budget,
+            )
+            .map_err(TtError::from)?;
+        let mut made = vec![self.insert(o)];
+        made.extend(fresh.map(|f| self.insert(f)));
+        Ok(made)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn attention_rows<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -1900,6 +2145,51 @@ impl DramBuffers {
                 extra
                     .as_ref()
                     .map(|(bias, sink)| tt_kernels::attention::Sinks { bias, sink }),
+            )
+            .map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_partials<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        [q, k, v, mask, bias]: [BufferId; 5],
+        items: &[tt_kernels::attention::BlockItem],
+        index: Option<(BufferId, usize)>,
+        dims: [usize; 4],
+        layout: [usize; 2],
+        rows: usize,
+        scale: f32,
+        fidelity: Fidelity,
+        budget: u64,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (tq, tm, tb) = (
+            self.get(q)?.clone(),
+            self.get(mask)?.clone(),
+            self.get(bias)?.clone(),
+        );
+        let ix = match index {
+            Some((id, bound)) => Some((self.get(id)?.clone(), bound)),
+            None => None,
+        };
+        // BF16 keys and values (a BF16 KV cache) are read as they lie.
+        let (tk, tv) = (self.operand(k)?, self.operand(v)?);
+        let c = s
+            .attention_partials(
+                &tq,
+                &tk,
+                &tv,
+                &tm,
+                &tb,
+                items,
+                ix.as_ref().map(|(t, b)| (t, *b)),
+                dims,
+                layout,
+                rows,
+                scale,
+                fidelity,
+                budget,
             )
             .map_err(TtError::from)?;
         Ok(self.insert(c))
@@ -2020,6 +2310,40 @@ impl DramBuffers {
             dims: values.dims,
         };
         s.scatter_rows_into_block(&tt, ti, block, column)
+            .map_err(TtError::from)
+    }
+
+    /// [`Session::write_row_runs`]: `dst`'s rows written in place from `src`'s, 32-bit buffers
+    /// both (a short convolution's state, its window).
+    pub fn write_row_runs<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        dst: BufferId,
+        src: BufferId,
+        runs: &[(usize, usize, usize)],
+    ) -> Result<(), TtError> {
+        let (td, ts) = (self.get(dst)?.clone(), self.get(src)?.clone());
+        s.write_row_runs(&td, &ts, runs).map_err(TtError::from)
+    }
+
+    /// [`Session::scatter_row_segments_into`]: a 32-bit table, or a BF16 one (a BF16 KV cache);
+    /// a BFP one refused.
+    pub fn scatter_row_segments_into<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        table: BufferId,
+        indices: BufferId,
+        values: BlockArg,
+    ) -> Result<(), TtError> {
+        self.refuse_bfp_scatter([table, values.id])?;
+        let (tt, tv) = (self.operand(table)?, self.operand(values.id)?);
+        let ti = self.get(indices)?;
+        let block = tt_kernels::tensor::BlockOperand {
+            tensor: &tv,
+            at: values.at,
+            dims: values.dims,
+        };
+        s.scatter_row_segments_into(&tt, ti, block)
             .map_err(TtError::from)
     }
 
@@ -2166,6 +2490,72 @@ impl DramBuffers {
             .fold_row(self.get(a)?, dims, fill)
             .map_err(TtError::from)?;
         Ok(self.insert(out))
+    }
+
+    pub fn spread_cols<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if self.bf16.contains_key(&a) {
+            return Err(TtError::Device(
+                "a column spread of BF16 storage: 32-bit datums only".into(),
+            ));
+        }
+        let out = s.spread_cols(self.get(a)?).map_err(TtError::from)?;
+        Ok(self.insert(out))
+    }
+
+    pub fn eltwise_spread<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        op: tt_kernels::tensor::Eltwise,
+        a: BufferId,
+        b: Option<BufferId>,
+        c: Option<BufferId>,
+        spread: [usize; 2],
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let ta = self.get(a)?.clone();
+        let tb = b.map(|b| self.get(b).cloned()).transpose()?;
+        let tc = c.map(|c| self.get(c).cloned()).transpose()?;
+        let out = s
+            .eltwise3_spread(op, &ta, tb.as_ref(), tc.as_ref(), spread)
+            .map_err(TtError::from)?;
+        Ok(self.insert(out))
+    }
+
+    /// One row's runs of `a` as the rows of a new buffer (`Session::split_row`): any 32-bit
+    /// buffer or BF16, bit for bit.
+    pub fn split_row<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        split: tt_kernels::tensor::RowSplit,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let t = self.operand(a)?;
+        let out = s.split_row(&t, split).map_err(TtError::from)?;
+        Ok(self.insert_any(out))
+    }
+
+    /// `[rows, cols]` of the one-tile-row buffer `a` from column `first_col`, a view to be read
+    /// (`DramTensor::read_view`): freeing it frees nothing, and `a`'s padding claim stays.
+    pub fn read_view(
+        &mut self,
+        a: BufferId,
+        first_col: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if self.is_bfp(a) {
+            return Err(TtError::Device(
+                "a read view of a BFP buffer: its padding is zero by construction".into(),
+            ));
+        }
+        let v = self
+            .operand(a)?
+            .read_view(first_col, rows, cols)
+            .map_err(TtError::from)?;
+        Ok(self.insert_any(v))
     }
 
     pub fn copy_blocks<T: tt_device::Transport>(
@@ -2397,7 +2787,7 @@ impl DramBuffers {
         Ok(self.insert(c))
     }
 
-    pub fn l2_clip_factor<T: tt_device::Transport>(
+    pub fn l2_clip<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
         a: BufferId,
@@ -2406,9 +2796,7 @@ impl DramBuffers {
         cap: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let ta = self.get(a)?.clone();
-        let c = s
-            .l2_clip_factor(&ta, eps, scale, cap)
-            .map_err(TtError::from)?;
+        let c = s.l2_clip(&ta, eps, scale, cap).map_err(TtError::from)?;
         Ok(self.insert(c))
     }
 
@@ -2421,6 +2809,59 @@ impl DramBuffers {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (tx, tm) = (self.get(x)?.clone(), self.get(mask)?.clone());
         let c = s.softmax_rows(&tx, &tm, scale).map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    pub fn softmax_short<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        x: BufferId,
+        scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let tx = self.get(x)?.clone();
+        let c = s.softmax_short(&tx, scale).map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    pub fn pick_normalize<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        x: BufferId,
+        ids: BufferId,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (tx, ti) = (self.get(x)?.clone(), self.get(ids)?.clone());
+        let c = s
+            .pick_normalize(&tx, &ti, eps, scale)
+            .map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    pub fn top_k_pick_normalize<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        select: BufferId,
+        source: BufferId,
+        k: usize,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
+        let (ts, tx) = (self.get(select)?.clone(), self.get(source)?.clone());
+        let (ids, w) = s
+            .top_k_pick_normalize(&ts, &tx, k, eps, scale)
+            .map_err(TtError::from)?;
+        Ok([self.insert(ids), self.insert(w)])
+    }
+
+    pub fn sum_products<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        w: BufferId,
+        x: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (tw, tx) = (self.get(w)?.clone(), self.get(x)?.clone());
+        let c = s.sum_products_columns(&tw, &tx).map_err(TtError::from)?;
         Ok(self.insert(c))
     }
 
@@ -2508,6 +2949,112 @@ impl DramBuffers {
         );
         let c = s
             .matmul_routed(&ta, &tb, &ti, row_k, block, mode, fidelity, Elem::F32)
+            .map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_routed_many<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        bs: &[BufferId],
+        ids: BufferId,
+        row_k: [usize; 2],
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Fidelity,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let (ta, ti) = (self.get(a)?.clone(), self.get(ids)?.clone());
+        let tbs = bs
+            .iter()
+            .map(|&b| self.get(b).cloned())
+            .collect::<Result<Vec<_>, _>>()?;
+        let refs: Vec<&tt_kernels::tensor::DramTensor> = tbs.iter().collect();
+        let cs = s
+            .matmul_routed_many(&ta, &refs, &ti, row_k, block, mode, fidelity, Elem::F32)
+            .map_err(TtError::from)?;
+        Ok(cs.into_iter().map(|c| self.insert(c)).collect())
+    }
+
+    /// [`Engine::route_pages`] on a session: `ids` local to `experts` experts (`0..E`, `E` a pick
+    /// elsewhere), unused pages naming `unused`'s block, then the pages' ids moved past the first
+    /// half's zero block where `halves_at` (the one-card halves layout: an expert at or past `h`
+    /// is block `e + 1`).
+    pub fn route_pages<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        ids: BufferId,
+        experts: usize,
+        unused: tt_kernels::route::Unused,
+        halves_at: Option<usize>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        use tt_kernels::route::RouteShape;
+        let ti = self.get(ids)?.clone();
+        let shape = RouteShape {
+            tokens: ti.rows,
+            k: ti.cols,
+            experts,
+            unused,
+        };
+        let plan = match self.route_plans.entry(shape) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(s.route_plan(shape).map_err(TtError::from)?)
+            }
+        };
+        let pages = s.route_pages(&ti, plan).map_err(TtError::from)?;
+        let page_ids = match halves_at {
+            None => pages.page_ids,
+            Some(h) => {
+                use tt_kernels::sfpu::ops::kind_sfpu;
+                let int = |v: usize| f32::from_bits(v as i32 as u32);
+                let op = |kind, scalar| tt_kernels::tensor::Eltwise {
+                    kind,
+                    scalar,
+                    scalar2: 0.0,
+                };
+                let past = s
+                    .eltwise(op(kind_sfpu::INT_GE_S, int(h)), &pages.page_ids, None)
+                    .map_err(TtError::from)?;
+                let moved = s
+                    .eltwise(
+                        op(kind_sfpu::INT_ADD, 0.0),
+                        &pages.page_ids,
+                        Some(&past.retyped(Elem::I32).map_err(TtError::from)?),
+                    )
+                    .map_err(TtError::from)?;
+                s.free(past).map_err(TtError::from)?;
+                s.free(pages.page_ids).map_err(TtError::from)?;
+                moved
+            }
+        };
+        Ok(vec![
+            self.insert(page_ids),
+            self.insert(pages.page_rows),
+            self.insert(pages.page_picks),
+            self.insert(pages.slot_of),
+        ])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_grouped<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        b: BufferId,
+        pid: BufferId,
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Fidelity,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (ta, tb, tp) = (
+            self.get(a)?.clone(),
+            self.get(b)?.clone(),
+            self.get(pid)?.clone(),
+        );
+        let c = s
+            .matmul_grouped(&ta, &tb, &tp, block, mode, fidelity, Elem::F32)
             .map_err(TtError::from)?;
         Ok(self.insert(c))
     }
@@ -3581,6 +4128,60 @@ fn submit(
     (id, dims)
 }
 
+/// [`submit`] for an op that makes several buffers (`dims` theirs, in order): each named now; if
+/// the op fails, or makes another count or shape, every one of them reports it.
+fn submit_many(
+    kind: &'static str,
+    device: TtDevice,
+    dims: Vec<[usize; 2]>,
+    what: impl FnOnce() -> String + Send + 'static,
+    op: impl FnOnce(&mut dyn Engine, &Ids) -> Result<Vec<(BufferId, [usize; 2])>, TtError>
+        + Send
+        + 'static,
+) -> Vec<(BufferId, [usize; 2])> {
+    let named: Vec<(BufferId, [usize; 2])> = dims.iter().map(|&d| (name(d), d)).collect();
+    let ids: Vec<BufferId> = named.iter().map(|n| n.0).collect();
+    crate::traffic::timed(kind, || {
+        send(
+            device,
+            Box::new(move |engine, map| {
+                let made = op(engine, map).and_then(|got| {
+                    let shapes: Vec<[usize; 2]> = got.iter().map(|g| g.1).collect();
+                    if shapes == dims {
+                        Ok(got)
+                    } else {
+                        for (e, _) in got {
+                            engine.free(e);
+                        }
+                        Err(TtError::Device(format!(
+                            "made {shapes:?} where {dims:?} was expected"
+                        )))
+                    }
+                });
+                match made {
+                    Ok(got) => {
+                        for (&id, (e, _)) in ids.iter().zip(got) {
+                            map.map.insert(id, Ok(e));
+                        }
+                    }
+                    Err(e) => {
+                        let why = Arc::new(TtError::Op {
+                            what: what(),
+                            device,
+                            cause: Arc::new(e),
+                        });
+                        map.failed.get_or_insert_with(|| why.clone());
+                        for &id in &ids {
+                            map.map.insert(id, Err(why.clone()));
+                        }
+                    }
+                }
+            }),
+        )
+    });
+    named
+}
+
 /// `A[m, k] @ B[k, n]` on `device`, panicking on a device error.
 pub(crate) fn matmul(device: TtDevice, a: &[f32], b: &[f32], mkn: [usize; 3]) -> Vec<f32> {
     crate::report::staged(mkn);
@@ -4248,8 +4849,9 @@ pub(crate) fn top_k_ids(
     )
 }
 
-/// A routed product on the device, without waiting: `a` (`[1, K]` or `[1, k block 32]`) against
-/// the blocks of `b` that row `row` of `ids` names, its first `k` (`Engine::matmul_routed`).
+/// A routed product on the device, without waiting: `a` (`[t, K]` or `[t, k block 32]`, `t` at
+/// most 32) against the blocks of `b` that rows `row..row + t` of `ids` name, their first `k`,
+/// row `i` of the result row `i` of `a`'s (`Engine::matmul_routed`).
 pub(crate) fn matmul_routed(
     device: TtDevice,
     a: BufferId,
@@ -4266,7 +4868,7 @@ pub(crate) fn matmul_routed(
     submit(
         "matmul_routed",
         device,
-        [1, n],
+        [dims_of(a)[0], n],
         move || format!("routed matmul ({mode:?})"),
         {
             let fidelity = crate::matmul_mode::fidelity_override();
@@ -4274,6 +4876,112 @@ pub(crate) fn matmul_routed(
                 engine.matmul_routed(
                     i.get(a)?,
                     i.get(b)?,
+                    i.get(ids)?,
+                    [row, k],
+                    block,
+                    mode,
+                    fidelity,
+                )
+            }
+        },
+    )
+}
+
+/// A chunk's route table on the device, without waiting (`Engine::route_pages`): four results.
+pub(crate) fn route_pages(
+    device: TtDevice,
+    ids: BufferId,
+    experts: usize,
+    halves: bool,
+) -> Vec<(BufferId, [usize; 2])> {
+    let [t, k] = dims_of(ids);
+    let held = if halves { experts / 2 } else { experts };
+    let pages = (t * k).div_ceil(32)
+        + if halves && cards(device) >= 2 {
+            held
+        } else {
+            experts
+        };
+    submit_many(
+        "route_pages",
+        device,
+        vec![[pages, 1], [1, 32 * pages], [1, 32 * pages], [t, k]],
+        move || format!("the route table of {t} tokens' {k} picks"),
+        move |engine, i| engine.route_pages(i.get(ids)?, experts, halves),
+    )
+}
+
+/// Each card's partial `a` summed over the cards on the device, without waiting
+/// (`Engine::sum_cards`).
+pub(crate) fn sum_cards(device: TtDevice, a: BufferId) -> (BufferId, [usize; 2]) {
+    submit(
+        "sum_cards",
+        device,
+        dims_of(a),
+        move || "the cards' partials summed".to_string(),
+        move |engine, i| engine.sum_cards(i.get(a)?),
+    )
+}
+
+/// A grouped product on the device, without waiting (`Engine::matmul_grouped`): `a`
+/// (`[pages 32, K]`) page by page against the blocks of `b` that `pid` (`[pages, 1]`) names.
+pub(crate) fn matmul_grouped(
+    device: TtDevice,
+    a: BufferId,
+    b: BufferId,
+    pid: BufferId,
+    block: usize,
+    mode: tt_kernels::tensor::Routed,
+) -> (BufferId, [usize; 2]) {
+    let n = match mode {
+        tt_kernels::tensor::Routed::Columns => block * 32,
+        tt_kernels::tensor::Routed::Rows => dims_of(b)[1],
+    };
+    submit(
+        "matmul_grouped",
+        device,
+        [dims_of(a)[0], n],
+        move || format!("grouped matmul ({mode:?})"),
+        {
+            let fidelity = crate::matmul_mode::fidelity_override();
+            move |engine, i| {
+                engine.matmul_grouped(i.get(a)?, i.get(b)?, i.get(pid)?, block, mode, fidelity)
+            }
+        },
+    )
+}
+
+/// Routed products of `a` against `bs` as one joined op on the device, without waiting
+/// (`Engine::matmul_routed_many`): a result each, as [`matmul_routed`]'s.
+pub(crate) fn matmul_routed_many(
+    device: TtDevice,
+    a: BufferId,
+    bs: Vec<BufferId>,
+    ids: BufferId,
+    [row, k]: [usize; 2],
+    block: usize,
+    mode: tt_kernels::tensor::Routed,
+) -> Vec<(BufferId, [usize; 2])> {
+    let n = match mode {
+        tt_kernels::tensor::Routed::Columns => k * block * 32,
+        tt_kernels::tensor::Routed::Rows => dims_of(bs[0])[1],
+    };
+    let count = bs.len();
+    submit_many(
+        "matmul_routed",
+        device,
+        vec![[dims_of(a)[0], n]; count],
+        move || format!("{count} routed matmuls ({mode:?}) as one op"),
+        {
+            let fidelity = crate::matmul_mode::fidelity_override();
+            move |engine, i| {
+                let bs = bs
+                    .iter()
+                    .map(|&b| i.get(b))
+                    .collect::<Result<Vec<_>, _>>()?;
+                engine.matmul_routed_many(
+                    i.get(a)?,
+                    &bs,
                     i.get(ids)?,
                     [row, k],
                     block,
@@ -4352,21 +5060,99 @@ pub(crate) fn rms_stat(device: TtDevice, a: BufferId, eps: f32) -> (BufferId, [u
     )
 }
 
-/// Each row's L2 clip factor, `[rows, 1]` F32 (`Engine::l2_clip_factor`), without waiting.
-pub(crate) fn l2_clip_factor(
+/// Burn's plain softmax over each row of `x` (of `x * scale`, where given), `x`'s dims, F32, as
+/// one op (`Engine::softmax_short`), without waiting.
+pub(crate) fn softmax_short(
+    device: TtDevice,
+    x: BufferId,
+    scale: Option<f32>,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "softmax_short",
+        device,
+        dims_of(x),
+        move || match scale {
+            Some(s) => format!("plain softmax over short rows, scale {s:e}"),
+            None => "plain softmax over short rows".to_string(),
+        },
+        move |engine, ids| engine.softmax_short(ids.get(x)?, scale),
+    )
+}
+
+/// A router's weights from its picks, `ids`' dims, F32 (`Engine::pick_normalize`), without
+/// waiting.
+pub(crate) fn pick_normalize(
+    device: TtDevice,
+    x: BufferId,
+    picks: BufferId,
+    eps: Option<f32>,
+    scale: Option<f32>,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "pick_normalize",
+        device,
+        dims_of(picks),
+        || "a router's picks normalised".to_string(),
+        move |engine, ids| engine.pick_normalize(ids.get(x)?, ids.get(picks)?, eps, scale),
+    )
+}
+
+/// A router's choice and weights, `[rows, k]` I32 and F32 (`Engine::top_k_pick_normalize`),
+/// without waiting.
+pub(crate) fn top_k_pick_normalize(
+    device: TtDevice,
+    select: BufferId,
+    source: BufferId,
+    k: usize,
+    eps: Option<f32>,
+    scale: Option<f32>,
+) -> [(BufferId, [usize; 2]); 2] {
+    let rows = dims_of(select)[0];
+    let made = submit_many(
+        "top_k_pick_normalize",
+        device,
+        vec![[rows, k], [rows, k]],
+        move || format!("a top-{k} of {rows} rows and its picks normalised"),
+        move |engine, ids| {
+            engine
+                .top_k_pick_normalize(ids.get(select)?, ids.get(source)?, k, eps, scale)
+                .map(Vec::from)
+        },
+    );
+    [made[0], made[1]]
+}
+
+/// A router's scores, F32 (`Engine::sum_products`), without waiting: `[1, w.cols]` for a column
+/// `x`, else `[32 n, w.cols]` for `n` columns (column `j`'s in row `32 j`).
+pub(crate) fn sum_products(device: TtDevice, w: BufferId, x: BufferId) -> (BufferId, [usize; 2]) {
+    let cols = dims_of(w)[1];
+    let rows = match dims_of(x)[1] {
+        1 => 1,
+        n => 32 * n,
+    };
+    submit(
+        "sum_products",
+        device,
+        [rows, cols],
+        || "a column's products with a matrix summed over rows".to_string(),
+        move |engine, ids| engine.sum_products(ids.get(w)?, ids.get(x)?),
+    )
+}
+
+/// An L2 clip of each row, `a`'s dims, F32 (`Engine::l2_clip`), without waiting.
+pub(crate) fn l2_clip(
     device: TtDevice,
     a: BufferId,
     eps: f32,
     scale: f32,
     cap: f32,
 ) -> (BufferId, [usize; 2]) {
-    let [rows, _] = dims_of(a);
     submit(
-        "l2_clip_factor",
+        "l2_clip",
         device,
-        [rows, 1],
+        dims_of(a),
         move || format!("eps {eps:e}, scale {scale:e}, cap {cap:e}"),
-        move |engine, ids| engine.l2_clip_factor(ids.get(a)?, eps, scale, cap),
+        move |engine, ids| engine.l2_clip(ids.get(a)?, eps, scale, cap),
     )
 }
 
@@ -4539,6 +5325,94 @@ pub(crate) fn attention_rows(
                 None => None,
             };
             engine.attention_rows(buffers, &items, place, dims, scale, sinks)
+        },
+    )
+}
+
+/// The Gated DeltaNet's delta rule for one token as one op (`Engine::delta_rule`), without
+/// waiting: `[s, q, k, v, decay, beta]`; the heads' output rows `out` and the new state (`s`'s
+/// dims).
+pub(crate) fn delta_rule(
+    device: TtDevice,
+    operands: [BufferId; 6],
+    items: Vec<tt_kernels::delta_rule::Item>,
+    out: [usize; 2],
+    dims: [usize; 2],
+) -> [(BufferId, [usize; 2]); 2] {
+    let state = dims_of(operands[0]);
+    let made = submit_many(
+        "delta_rule",
+        device,
+        vec![out, state],
+        || "the delta rule".to_string(),
+        move |engine, ids| {
+            let o = |i: usize| ids.get(operands[i]);
+            let ops = [o(0)?, o(1)?, o(2)?, o(3)?, o(4)?, o(5)?];
+            engine.delta_rule(ops, false, &items, out, dims)
+        },
+    );
+    [made[0], made[1]]
+}
+
+/// [`delta_rule`] with the state written over `s`'s own buffer, a state of the open capture
+/// ([`donate`]), without waiting: the heads' output rows `out`, and the write's generation of `s`
+/// (as [`write_row_runs_into`]'s).
+pub(crate) fn delta_rule_in_place(
+    device: TtDevice,
+    operands: [BufferId; 6],
+    items: Vec<tt_kernels::delta_rule::Item>,
+    out: [usize; 2],
+    dims: [usize; 2],
+) -> Result<((BufferId, [usize; 2]), u64), TtError> {
+    let s = operands[0];
+    if donated_since(s).is_none() {
+        return Err(TtError::Device(format!(
+            "buffer {s} is not state of the open capture: it is not written in place"
+        )));
+    }
+    let made = submit(
+        "delta_rule",
+        device,
+        out,
+        || "the delta rule, its state in place".to_string(),
+        move |engine, ids| {
+            let o = |i: usize| ids.get(operands[i]);
+            let ops = [o(0)?, o(1)?, o(2)?, o(3)?, o(4)?, o(5)?];
+            let made = engine.delta_rule(ops, true, &items, out, dims)?;
+            Ok(made[0])
+        },
+    );
+    Ok((made, next_generation(s)))
+}
+
+/// A flash-style attention's block part on the device, without waiting.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attention_partials(
+    device: TtDevice,
+    buffers: [BufferId; 5],
+    items: Vec<tt_kernels::attention::BlockItem>,
+    index: Option<(BufferId, usize)>,
+    dims: [usize; 4],
+    layout: [usize; 2],
+    rows: usize,
+    scale: f32,
+) -> (BufferId, [usize; 2]) {
+    let out = [rows, dims[3] + tt_kernels::attention::PARTIALS_EXTRA];
+    submit(
+        "attention_partials",
+        device,
+        out,
+        || "attention partials".into(),
+        move |engine, ids| {
+            let mut b = [buffers[0]; 5];
+            for (x, &id) in b.iter_mut().zip(&buffers) {
+                *x = ids.get(id)?;
+            }
+            let ix = match index {
+                Some((id, bound)) => Some((ids.get(id)?, bound)),
+                None => None,
+            };
+            engine.attention_partials(b, &items, ix, dims, layout, rows, scale)
         },
     )
 }
@@ -4764,6 +5638,81 @@ pub(crate) fn fold_row(
         dims,
         || "a resident row".into(),
         move |engine, ids| engine.fold_row(ids.get(a)?, dims, fill),
+    )
+}
+
+/// `a` (`[rows, k]`, 32-bit) laid out as a column-block operand on the card
+/// (`Session::spread_cols`): a new buffer of `dims` (`[ceil(rows / 32) k 32, 32]`), named
+/// before the job runs.
+pub(crate) fn spread_cols(
+    device: TtDevice,
+    a: BufferId,
+    dims: [usize; 2],
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "spread_cols",
+        device,
+        dims,
+        || "a column spread".into(),
+        move |engine, ids| engine.spread_cols(ids.get(a)?),
+    )
+}
+
+/// [`chain_op`] where `b` or `c` is a column-block operand of `spread`'s tiles a block
+/// (`Session::eltwise3_spread`), without waiting: the result is `dims`, `a`'s matrix.
+pub(crate) fn eltwise_spread(
+    device: TtDevice,
+    op: tt_kernels::tensor::Eltwise,
+    a: BufferId,
+    b: Option<BufferId>,
+    c: Option<BufferId>,
+    spread: [usize; 2],
+    dims: [usize; 2],
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "eltwise",
+        device,
+        dims,
+        move || format!("element-wise {:#x} over column blocks", op.kind),
+        move |engine, ids| {
+            let b = b.map(|b| ids.get(b)).transpose()?;
+            let c = c.map(|c| ids.get(c)).transpose()?;
+            engine.eltwise_spread(op, ids.get(a)?, b, c, spread)
+        },
+    )
+}
+
+/// One row's runs of `a` as the rows of a new buffer on the card (`Session::split_row`), without
+/// waiting: a head split, spread over the source tiles.
+pub(crate) fn split_row(
+    device: TtDevice,
+    a: BufferId,
+    s: tt_kernels::tensor::RowSplit,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "split_row",
+        device,
+        [s.rows, s.w],
+        || "split row".into(),
+        move |engine, ids| engine.split_row(ids.get(a)?, s),
+    )
+}
+
+/// `[rows, cols]` of the one-tile-row buffer `a` from column `first_col` as a view to be read
+/// (`DramTensor::read_view`), without waiting: no job.
+pub(crate) fn read_view(
+    device: TtDevice,
+    a: BufferId,
+    first_col: usize,
+    rows: usize,
+    cols: usize,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "read_view",
+        device,
+        [rows, cols],
+        move || format!("read view of columns {first_col}..{}", first_col + cols),
+        move |engine, ids| engine.read_view(ids.get(a)?, first_col, rows, cols),
     )
 }
 
@@ -5167,7 +6116,7 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.rms(&mut *self.session, a, eps)
     }
-    fn l2_clip_factor(
+    fn l2_clip(
         &mut self,
         a: BufferId,
         eps: f32,
@@ -5175,7 +6124,7 @@ where
         cap: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.l2_clip_factor(&mut *self.session, a, eps, scale, cap)
+        bufs.l2_clip(&mut *self.session, a, eps, scale, cap)
     }
     fn softmax_rows(
         &mut self,
@@ -5185,6 +6134,43 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.softmax_rows(&mut *self.session, x, mask, scale)
+    }
+    fn softmax_short(
+        &mut self,
+        x: BufferId,
+        scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.softmax_short(&mut *self.session, x, scale)
+    }
+    fn pick_normalize(
+        &mut self,
+        x: BufferId,
+        ids: BufferId,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.pick_normalize(&mut *self.session, x, ids, eps, scale)
+    }
+    fn sum_products(
+        &mut self,
+        w: BufferId,
+        x: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.sum_products(&mut *self.session, w, x)
+    }
+    fn top_k_pick_normalize(
+        &mut self,
+        select: BufferId,
+        source: BufferId,
+        k: usize,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.top_k_pick_normalize(&mut *self.session, select, source, k, eps, scale)
     }
     fn rms_norm(
         &mut self,
@@ -5227,6 +6213,49 @@ where
         let f = fidelity.unwrap_or(self.fidelity);
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.matmul_routed(&mut *self.session, a, b, ids, row_k, block, mode, f)
+    }
+    fn matmul_routed_many(
+        &mut self,
+        a: BufferId,
+        bs: &[BufferId],
+        ids: BufferId,
+        row_k: [usize; 2],
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.matmul_routed_many(&mut *self.session, a, bs, ids, row_k, block, mode, f)
+    }
+    fn matmul_grouped(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        pid: BufferId,
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.matmul_grouped(&mut *self.session, a, b, pid, block, mode, f)
+    }
+    fn route_pages(
+        &mut self,
+        ids: BufferId,
+        experts: usize,
+        halves: bool,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        let at = halves.then_some(experts / 2);
+        bufs.route_pages(
+            &mut *self.session,
+            ids,
+            experts,
+            tt_kernels::route::Unused::LastExpert,
+            at,
+        )
     }
     fn scan(
         &mut self,
@@ -5291,6 +6320,27 @@ where
             layout,
         )
     }
+    fn delta_rule(
+        &mut self,
+        operands: [BufferId; 6],
+        in_place: bool,
+        items: &[tt_kernels::delta_rule::Item],
+        out: [usize; 2],
+        dims: [usize; 2],
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.delta_rule(
+            &mut *self.session,
+            operands,
+            in_place,
+            items,
+            out,
+            dims,
+            self.route,
+            self.fidelity,
+            self.budget,
+        )
+    }
     fn attention_rows(
         &mut self,
         buffers: [BufferId; 4],
@@ -5312,6 +6362,30 @@ where
             self.fidelity,
             self.budget,
             sinks,
+        )
+    }
+    fn attention_partials(
+        &mut self,
+        buffers: [BufferId; 5],
+        items: &[tt_kernels::attention::BlockItem],
+        index: Option<(BufferId, usize)>,
+        dims: [usize; 4],
+        layout: [usize; 2],
+        rows: usize,
+        scale: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.attention_partials(
+            &mut *self.session,
+            buffers,
+            items,
+            index,
+            dims,
+            layout,
+            rows,
+            scale,
+            self.fidelity,
+            self.budget,
         )
     }
     fn copy_blocks(
@@ -5395,6 +6469,39 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.fold_row(&mut *self.session, a, dims, fill)
     }
+    fn spread_cols(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.spread_cols(&mut *self.session, a)
+    }
+    fn eltwise_spread(
+        &mut self,
+        op: tt_kernels::tensor::Eltwise,
+        a: BufferId,
+        b: Option<BufferId>,
+        c: Option<BufferId>,
+        spread: [usize; 2],
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.eltwise_spread(&mut *self.session, op, a, b, c, spread)
+    }
+    fn split_row(
+        &mut self,
+        a: BufferId,
+        s: tt_kernels::tensor::RowSplit,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.split_row(&mut *self.session, a, s)
+    }
+    fn read_view(
+        &mut self,
+        a: BufferId,
+        first_col: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.read_view(a, first_col, rows, cols)
+    }
     fn gather_rows(
         &mut self,
         sources: &[BufferId],
@@ -5462,6 +6569,24 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.scatter_rows_into(&mut *self.session, table, indices, values, column)
     }
+    fn scatter_row_segments_into(
+        &mut self,
+        table: BufferId,
+        indices: BufferId,
+        values: BlockArg,
+    ) -> Result<(), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.scatter_row_segments_into(&mut *self.session, table, indices, values)
+    }
+    fn write_row_runs(
+        &mut self,
+        table: BufferId,
+        src: BufferId,
+        runs: &[(usize, usize, usize)],
+    ) -> Result<(), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.write_row_runs(&mut *self.session, table, src, runs)
+    }
     fn device_traffic(&mut self) -> Option<tt_device::Traffic> {
         Some(self.session.device().traffic())
     }
@@ -5515,6 +6640,10 @@ where
     fn clear_unprotected_programs(&mut self) -> Result<(), TtError> {
         Ok(self.session.clear_unprotected_programs()?)
     }
+    fn set_spread_capture(&mut self, on: bool) -> Result<(), TtError> {
+        self.session.set_spread_capture(on);
+        Ok(())
+    }
     fn run_trace(
         &mut self,
         trace: u64,
@@ -5536,6 +6665,12 @@ where
     fn trace_ops(&mut self, trace: u64) -> Result<Vec<tt_kernels::trace::OpRecord>, TtError> {
         let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
         bufs.trace_ops(&*self.session, trace)
+    }
+    fn trace_record_id(&mut self, trace: u64) -> Result<u64, TtError> {
+        self.buffers
+            .as_ref()
+            .ok_or_else(unsupported)?
+            .trace_record_id(trace)
     }
     fn trace_footprint(
         &mut self,
@@ -5783,6 +6918,28 @@ pub(crate) fn scatter_rows_into(
     values: BlockArg,
     column: bool,
 ) -> Result<u64, TtError> {
+    // `None` for the column flag: the values' rows are one row's segments.
+    write_rows_in_place(device, table, indices, values, Some(column))
+}
+
+/// [`Engine::scatter_row_segments_into`] into `table`, a state of the open capture, in place, as
+/// [`scatter_rows_into`] writes one: the write's generation of `table`.
+pub(crate) fn scatter_row_segments_into(
+    device: TtDevice,
+    table: BufferId,
+    indices: BufferId,
+    values: BlockArg,
+) -> Result<u64, TtError> {
+    write_rows_in_place(device, table, indices, values, None)
+}
+
+fn write_rows_in_place(
+    device: TtDevice,
+    table: BufferId,
+    indices: BufferId,
+    values: BlockArg,
+    column: Option<bool>,
+) -> Result<u64, TtError> {
     if donated_since(table).is_none() {
         return Err(TtError::Device(format!(
             "buffer {table} is not state of the open capture: it is not written in place"
@@ -5792,24 +6949,60 @@ pub(crate) fn scatter_rows_into(
         // An op that failed inside this capture has the capture refused at its end, keeping
         // nothing; a refusal for scattered programs is taken again
         // (`TracedInference::capture_pass_packed`). The write is skipped: failing here failed
-        // the step's own op, a panic past that refusal (Inkling's toy, run `1795988740`).
-        if engine.capture_failed() {
+        // the step's own op, a panic past that refusal (Inkling's toy, run `1795988740`). So is
+        // any failure already recorded (a mesh exchange refused before either card's capture
+        // failed: 128-row chunks, run `1797427479`), which every later wait reports, the
+        // capture's end among them; failing here panicked burn-fusion's stream.
+        if engine.capture_failed() || ids.healthy().is_err() {
             return Ok(());
         }
-        ids.healthy()?;
         let values = BlockArg {
             id: ids.get(values.id)?,
             ..values
         };
-        engine.scatter_rows_into(ids.get(table)?, ids.get(indices)?, values, column)
+        let (table, indices) = (ids.get(table)?, ids.get(indices)?);
+        match column {
+            Some(column) => engine.scatter_rows_into(table, indices, values, column),
+            None => engine.scatter_row_segments_into(table, indices, values),
+        }
     })?;
+    Ok(next_generation(table))
+}
+
+/// `table`'s write generation after one more write in place.
+fn next_generation(table: BufferId) -> u64 {
     let mut g = locked(&GENERATIONS);
     let n = g
         .get_or_insert_with(Default::default)
         .entry(table)
         .or_insert(0);
     *n += 1;
-    Ok(*n)
+    *n
+}
+
+/// [`Engine::write_row_runs`] into `table`, a state of the open capture ([`donate`]), in place:
+/// a short convolution's state advanced by the step, its window's rows over its own. Returns
+/// the write's generation of `table`, as [`scatter_rows_into`] does. An engine's refusal (a
+/// state placed in parts on two cards) is returned before anything runs.
+pub(crate) fn write_row_runs_into(
+    device: TtDevice,
+    table: BufferId,
+    src: BufferId,
+    runs: Vec<(usize, usize, usize)>,
+) -> Result<u64, TtError> {
+    if donated_since(table).is_none() {
+        return Err(TtError::Device(format!(
+            "buffer {table} is not state of the open capture: it is not written in place"
+        )));
+    }
+    run(device, move |engine, ids| {
+        // As `write_rows_in_place`: a failed capture is refused at its end, the write skipped.
+        if engine.capture_failed() || ids.healthy().is_err() {
+            return Ok(());
+        }
+        engine.write_row_runs(ids.get(table)?, ids.get(src)?, &runs)
+    })?;
+    Ok(next_generation(table))
 }
 
 pub fn copy_into(device: TtDevice, src: BufferId, dst: BufferId) -> Result<(), TtError> {
@@ -5972,7 +7165,11 @@ pub(crate) fn configure_session<T: tt_device::Transport>(
     Ok(())
 }
 
-pub(crate) fn kmd_engine_with_elementwise(
+/// One card's engine ([`Topology::Single`](crate::Topology::Single)), its session opened by
+/// `opener` (the kernel driver's, [`crate::opener::KmdOpener`], unless a development crate
+/// supplies another).
+pub(crate) fn card_engine_with_elementwise<O: crate::opener::CardOpener>(
+    opener: O,
     device: TtDevice,
     tile: TileChoice,
     route: SrcRoute,
@@ -5981,7 +7178,8 @@ pub(crate) fn kmd_engine_with_elementwise(
     matmul: MatmulMode,
 ) -> impl FnOnce(Serve) -> Result<(), TtError> + Send + 'static {
     move |serve| {
-        let mut session = Session::open_card(device.chip, tt_firmware_images::ROLES, tile)
+        let mut session = opener
+            .open(device.chip, tile)
             .map_err(|e| crate::error::open_error(device.chip, e))?;
         // Tensors live in GDDR (Phase 9). Bit-identical to the host-staged path
         // (`step18_dram_matmul`), so on by default.
@@ -6009,7 +7207,7 @@ pub(crate) fn kmd_engine_with_elementwise(
                 .profile_start()
                 .map_err(|e| TtError::Device(format!("TT_PROFILE: {e}")))?;
         }
-        let mut engine = KmdEngine {
+        let mut engine = CardEngine {
             session: SessionBox(session),
             route,
             fidelity,
@@ -6394,7 +7592,7 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         let bufs = &mut self.buffers;
         bufs.rms(self.fabric.chips[0].session(), a, eps)
     }
-    fn l2_clip_factor(
+    fn l2_clip(
         &mut self,
         a: BufferId,
         eps: f32,
@@ -6402,7 +7600,7 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         cap: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
-        bufs.l2_clip_factor(self.fabric.chips[0].session(), a, eps, scale, cap)
+        bufs.l2_clip(self.fabric.chips[0].session(), a, eps, scale, cap)
     }
     fn softmax_rows(
         &mut self,
@@ -6412,6 +7610,50 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
         bufs.softmax_rows(self.fabric.chips[0].session(), x, mask, scale)
+    }
+    fn softmax_short(
+        &mut self,
+        x: BufferId,
+        scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.softmax_short(self.fabric.chips[0].session(), x, scale)
+    }
+    fn pick_normalize(
+        &mut self,
+        x: BufferId,
+        ids: BufferId,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.pick_normalize(self.fabric.chips[0].session(), x, ids, eps, scale)
+    }
+    fn sum_products(
+        &mut self,
+        w: BufferId,
+        x: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.sum_products(self.fabric.chips[0].session(), w, x)
+    }
+    fn top_k_pick_normalize(
+        &mut self,
+        select: BufferId,
+        source: BufferId,
+        k: usize,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
+        let bufs = &mut self.buffers;
+        bufs.top_k_pick_normalize(
+            self.fabric.chips[0].session(),
+            select,
+            source,
+            k,
+            eps,
+            scale,
+        )
     }
     fn rms_norm(
         &mut self,
@@ -6451,6 +7693,58 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
             block,
             mode,
             f,
+        )
+    }
+    fn matmul_routed_many(
+        &mut self,
+        a: BufferId,
+        bs: &[BufferId],
+        ids: BufferId,
+        row_k: [usize; 2],
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = &mut self.buffers;
+        bufs.matmul_routed_many(
+            self.fabric.chips[0].session(),
+            a,
+            bs,
+            ids,
+            row_k,
+            block,
+            mode,
+            f,
+        )
+    }
+    fn matmul_grouped(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        pid: BufferId,
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = &mut self.buffers;
+        bufs.matmul_grouped(self.fabric.chips[0].session(), a, b, pid, block, mode, f)
+    }
+    fn route_pages(
+        &mut self,
+        ids: BufferId,
+        experts: usize,
+        halves: bool,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let bufs = &mut self.buffers;
+        let at = halves.then_some(experts / 2);
+        bufs.route_pages(
+            self.fabric.chips[0].session(),
+            ids,
+            experts,
+            tt_kernels::route::Unused::LastExpert,
+            at,
         )
     }
     fn scan(
@@ -6621,6 +7915,40 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
             .fold_row(self.fabric.chips[0].session(), a, dims, fill)
     }
 
+    fn spread_cols(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.buffers.spread_cols(self.fabric.chips[0].session(), a)
+    }
+
+    fn eltwise_spread(
+        &mut self,
+        op: tt_kernels::tensor::Eltwise,
+        a: BufferId,
+        b: Option<BufferId>,
+        c: Option<BufferId>,
+        spread: [usize; 2],
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.buffers
+            .eltwise_spread(self.fabric.chips[0].session(), op, a, b, c, spread)
+    }
+
+    fn split_row(
+        &mut self,
+        a: BufferId,
+        s: tt_kernels::tensor::RowSplit,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.buffers.split_row(self.fabric.chips[0].session(), a, s)
+    }
+
+    fn read_view(
+        &mut self,
+        a: BufferId,
+        first_col: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.buffers.read_view(a, first_col, rows, cols)
+    }
+
     fn gather_rows(
         &mut self,
         sources: &[BufferId],
@@ -6696,6 +8024,24 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
             values,
             column,
         )
+    }
+    fn scatter_row_segments_into(
+        &mut self,
+        table: BufferId,
+        indices: BufferId,
+        values: BlockArg,
+    ) -> Result<(), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.scatter_row_segments_into(self.fabric.chips[0].session(), table, indices, values)
+    }
+    fn write_row_runs(
+        &mut self,
+        table: BufferId,
+        src: BufferId,
+        runs: &[(usize, usize, usize)],
+    ) -> Result<(), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.write_row_runs(self.fabric.chips[0].session(), table, src, runs)
     }
     fn mesh_execution(&mut self) -> Option<tt_kernels::shard::FabricExecution> {
         Some(self.fabric.execution().clone())

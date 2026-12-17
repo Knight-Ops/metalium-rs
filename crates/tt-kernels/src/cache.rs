@@ -28,8 +28,10 @@ pub const SOURCE: &str = env!("TT_KERNELS_SOURCE");
 /// Knobs that cannot change a product's programs, lists or timing: the caches' own, the test
 /// runner's (which card, which simulator library, its time limits), outputs (re-blessing, the ISA
 /// documents' path) and the trace digest (computed on the host after a capture). Every other
-/// `TT_*` variable is folded into an entry's fingerprint ([`knobs`]).
-const NOT_KNOBS: [&str; 11] = [
+/// `TT_*` variable is folded into an entry's fingerprint ([`knobs`]). The dummy card's
+/// (`tt-dummy`: its switch, its fixture, where its plan goes) are not knobs either: a plan builds
+/// what the card builds, so it must find the card's choices under the card's fingerprint.
+const NOT_KNOBS: [&str; 15] = [
     "TT_CACHE",
     "TT_CACHE_DIR",
     "TT_BLOCK_CHOICES",
@@ -41,6 +43,10 @@ const NOT_KNOBS: [&str; 11] = [
     "TT_TTSIM_LIB_X4",
     "TT_BLESS",
     "TT_ISA_DOCS",
+    "TT_DUMMY",
+    "TT_DUMMY_FIXTURE",
+    "TT_PLAN_DIR",
+    "TT_PLAN_RUN",
 ];
 
 /// Knobs whose value is a path, folded by whether they are set: the profile mode's directory

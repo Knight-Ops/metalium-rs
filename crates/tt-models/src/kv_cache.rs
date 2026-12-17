@@ -429,14 +429,19 @@ impl<B: Backend> FixedWrite<B> {
         match (self, self.layout()) {
             (FixedWrite::Masked { rows, .. }, CacheLayout::PositionMajor { .. }) => {
                 // Each token's row (every head's, as its projection laid them out) written over the
-                // cache's row at its position: nothing else is read, moved or relaid.
+                // cache's row at its position: nothing else is read, moved or relaid. The rows are
+                // named as `[positions, kv_heads, head_dim]`, a view of the cache's, so the new
+                // keys or values go as they lie: one row already (a projection's), or a head a row
+                // as a per-head norm or RoPE leaves them, which a backend may write into the row
+                // without relaying them first (burn-tt's segment scatter).
                 let [_, _, max_len, w] = shape;
                 assert_eq!(rows.dims(), [n * t, 1], "a row a token");
+                debug_assert_eq!(w, kv * d);
                 cache
-                    .reshape([n * max_len, w])
+                    .reshape([n * max_len, kv, d])
                     .scatter_nd(
                         rows.clone(),
-                        new.swap_dims(1, 2).reshape([n * t, w]),
+                        new.swap_dims(1, 2).reshape([n * t, kv, d]),
                         IndexingUpdateOp::Assign,
                     )
                     .reshape(shape)

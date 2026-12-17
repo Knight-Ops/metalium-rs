@@ -698,6 +698,181 @@ pub(crate) fn scatter_rows_jobs(
     Ok(jobs)
 }
 
+/// The tile columns of a segment a [`scatter_row_segments_jobs`] job takes, to deal its jobs by.
+pub(crate) fn scatter_row_segments_work(values: crate::tensor::BlockOperand<'_>) -> usize {
+    values.dims[1].div_ceil(32)
+}
+
+/// One row of `dst` written in place from values that lie as `g` stored rows, side by side:
+/// `values` is a `[g, S]` block, and its row `k` (a *segment*) becomes `dst`'s columns
+/// `k S..(k + 1) S` of row `indices[0]` -- [`scatter_rows_jobs`]'s write of the `[1, g S]` row
+/// those segments make, with no repack of them into that row first. A decode step's keys or
+/// values as a per-head norm or RoPE leaves them (`[kv_heads, head_dim]`, a head a stored row),
+/// written into a position-major cache's row (`[max_len, kv_heads head_dim]`): any model, any
+/// head count up to 32 and any head width that is whole tiles.
+///
+/// `indices` is one resident I32 index (`[1, 1]`), read where it lies, so a trace replays the job
+/// list with the index it finds; one outside `0..dst.rows` stops the mover with `DOMAIN` before a
+/// datum is written. `S` is a multiple of 32 and `g S` is `dst`'s width; the block starts on a tile
+/// column, and its `g` rows lie in one tile row (from any row of it: a card's heads of a cache
+/// placed by heads). `values` and `dst` share an element: 32-bit, or BF16 (32-byte face-rows).
+/// Anything else is refused by name.
+///
+/// Each job takes a group of the block's tile columns, in order over the units (as many as the
+/// block's tile columns, at most), and reads them whole, with the index. B then copies the index into the index slot's first `r + 1` words (`r` the block's
+/// last row in its tile row; `op::COPY_WORDS`, which waits for the reads), and NC writes each
+/// segment by its own [`record::SCATTER_ROWS`]: staged row `r_k` (segment `k`'s) at the index in
+/// word `r_k`, the record's indices `0..=r_k` (each the step's index) and its range `r_k` alone.
+/// No later index of a record names its row, so the record writes it, once (the record's
+/// last-index rule), and no two records or jobs write one address.
+pub(crate) fn scatter_row_segments_jobs(
+    dst: &DramTensor,
+    indices: &DramTensor,
+    values: crate::tensor::BlockOperand<'_>,
+    units: usize,
+) -> Result<Vec<Job>> {
+    let vt = values.tensor;
+    let [g, width] = values.dims;
+    let [a0, a1] = values.at;
+    indices.expect("resident segment scatter index", Elem::I32)?;
+    if !dst.placement.owned() {
+        return Err(TensorError::Shape(
+            "a view's slots are another tensor's: write that one".into(),
+        ));
+    }
+    let r0 = a0 % 32;
+    if [indices.rows, indices.cols] != [1, 1]
+        || g == 0
+        || width == 0
+        || width % 32 != 0
+        || a1 % 32 != 0
+        || r0 + g > 32
+        || a0 + g > vt.rows
+        || a1 + width > vt.cols
+        || g.checked_mul(width) != Some(dst.cols)
+        || dst.rows == 0
+        || dst.rows > i32::MAX as usize
+        || vt.elem != dst.elem
+    {
+        return Err(TensorError::Shape(format!(
+            "a resident segment scatter needs one index ([1, 1]) and a [g, S] block of {:?} \
+             values, S whole tiles and g S = {} (the row's width), its rows in one tile row from \
+             a tile column: got [{}, {}] indices and a [{g}, {width}] {:?} block at {:?} of a \
+             [{}, {}] tensor",
+            dst.elem, dst.cols, indices.rows, indices.cols, vt.elem, values.at, vt.rows, vt.cols,
+        )));
+    }
+    let half = match dst.elem {
+        Elem::BF16 => record::SCATTER_ROWS_BF16,
+        Elem::Packed(_) => {
+            return Err(TensorError::Elem {
+                op: "a resident segment scatter".into(),
+                got: dst.elem,
+                wants: Elem::F32,
+            })
+        }
+        _ => 0,
+    };
+    let mut req = crate::l1::Requirements::new(1);
+    let idx = req.scratch("segment scatter index tile", TILE_SLOT, 64, 0..1);
+    let slots = req.scratch(
+        "segment scatter staged tiles",
+        SCATTER_TILES as u64 * TILE_SLOT,
+        64,
+        0..1,
+    );
+    let layout = req
+        .plan(crate::l1::arena())
+        .map_err(|e| TensorError::Shape(e.to_string()))?;
+    let (idx, stage) = (layout.addr(idx), layout.addr(slots));
+    // As `scatter_rows_jobs`: the mover does not check `SCATTER_ROWS`'s slots are in the data
+    // arena; this plan placed them, and this is the check that says so.
+    if !tt_isa::l1::DATA.contains(idx, TILE_SLOT)
+        || !tt_isa::l1::DATA.contains(stage, SCATTER_TILES as u64 * TILE_SLOT)
+    {
+        return Err(TensorError::Shape(
+            "the segment scatter's slots are outside the data arena".into(),
+        ));
+    }
+    let ct = width / 32;
+    let (tr, c0) = (a0 / 32, a1 / 32);
+    let per_job = ct.div_ceil(units.max(1)).clamp(1, SCATTER_TILES);
+    let dst_ref = dst.tensor_ref().encode();
+    let read = |range: tt_isa::dram::DramRange, at: u64, port: usize| {
+        [
+            op::READ,
+            range.channel().index() as u32,
+            (port % tt_isa::dram::PORTS as usize) as u32,
+            range.offset() as u32,
+            at as u32,
+            range.len() as u32,
+            0,
+            0,
+        ]
+    };
+    // The index: its first face-row (64 bytes, the step's one index in word 0), then copied into
+    // words `1..=r` of the slot as `SCATTER_ROWS` reads them (`(0, r)`: words `0..16`, then
+    // `16..32` a face on).
+    let index_tile = indices.tile(0, 0);
+    let mut index_read = read(index_tile, idx, 0);
+    index_read[3] = (index_tile.offset() + TILE_DATA) as u32;
+    index_read[4] = (idx + TILE_DATA) as u32;
+    index_read[5] = 64;
+    let words = (r0 + g) as u32;
+    let word0 = (idx + TILE_DATA) as u32;
+    let mut index_side = vec![index_read];
+    if words > 1 {
+        index_side.push([
+            op::COPY_WORDS,
+            word0,
+            word0 + 4,
+            words.min(16) - 1,
+            0,
+            4,
+            0,
+            0,
+        ]);
+    }
+    if words > 16 {
+        index_side.push([op::COPY_WORDS, word0, word0 + 1024, words - 16, 0, 4, 0, 0]);
+    }
+    let jobs = (0..ct)
+        .step_by(per_job)
+        .map(|j0| {
+            let j1 = (j0 + per_job).min(ct);
+            let mut read_side = index_side.clone();
+            for j in j0..j1 {
+                let slot = stage + (j - j0) as u64 * TILE_SLOT;
+                read_side.push(read(vt.tile(tr, c0 + j), slot, j - j0 + 1));
+            }
+            let mut write = Vec::new();
+            for k in 0..g {
+                let r = (r0 + k) as u32;
+                write.push([
+                    record::SCATTER_ROWS,
+                    idx as u32,
+                    r + 1,
+                    dst.rows as u32,
+                    (k * ct + j0) as u32,
+                    (j1 - j0) as u32,
+                    stage as u32,
+                    half | record::scatter_rows_range(r..r + 1),
+                ]);
+                write.extend(dst_ref);
+            }
+            vec![Step::Transfer {
+                what: "resident row scatter (segments)",
+                depth: 1,
+                batches: vec![TransferBatch {
+                    read: read_side,
+                    write,
+                }],
+            }]
+        })
+        .collect();
+    Ok(jobs)
+}
+
 /// Tile row `tile_row` of `out` all zeros, padding too: one staged tile made
 /// zero on the card (a `FILL` leaves datum `(0, 0)` and zeroes the rest; a
 /// `COPY_WORDS` spreads datum `(0, 1)` over all of them) and written to each
@@ -757,4 +932,292 @@ pub(crate) fn zero_tile_row_jobs(out: &DramTensor, tile_row: usize) -> Result<Ve
         depth: 1,
         batches,
     }]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tensor::{BlockOperand, DramAlloc};
+    use std::collections::HashMap;
+    use tt_isa::dm::face_index;
+
+    /// GDDR and one unit's L1 as bytes, and the movers' entries a segment scatter's jobs make, run
+    /// over them: B's reads and word copies, then NC's records as `record::expand_writes` expands
+    /// them, each index read from the L1 B left.
+    #[derive(Default)]
+    struct Card {
+        gddr: HashMap<(u32, u64), u8>,
+        l1: HashMap<u32, u8>,
+    }
+
+    impl Card {
+        fn word(&self, at: u32) -> u32 {
+            u32::from_le_bytes(std::array::from_fn(|i| {
+                *self.l1.get(&(at + i as u32)).unwrap_or(&0xA5)
+            }))
+        }
+
+        fn run(&mut self, jobs: &[Job]) -> std::result::Result<(), u32> {
+            for job in jobs {
+                let [Step::Transfer { batches, .. }] = &job[..] else {
+                    panic!("one transfer a job: {job:?}");
+                };
+                for b in batches {
+                    // A fresh unit's L1 for every batch: nothing carried but what B moves.
+                    self.l1.clear();
+                    for e in &b.read {
+                        match e[0] {
+                            op::READ => {
+                                // A tile's header and padding hold nothing the cases set.
+                                for i in 0..e[5] {
+                                    let at = (e[1], e[3] as u64 + i as u64);
+                                    let v = *self.gddr.get(&at).unwrap_or(&0x5a);
+                                    self.l1.insert(e[4] + i, v);
+                                }
+                            }
+                            op::COPY_WORDS => {
+                                for i in 0..e[3] {
+                                    let w = self.word(e[1] + i * e[4]);
+                                    for (k, byte) in w.to_le_bytes().into_iter().enumerate() {
+                                        self.l1.insert(e[2] + i * e[5] + k as u32, byte);
+                                    }
+                                }
+                            }
+                            other => panic!("a read entry {other:#x}"),
+                        }
+                    }
+                    let mut at = 0;
+                    while at < b.write.len() {
+                        let n = record::len(b.write[at][0]);
+                        let rec = &b.write[at..at + n];
+                        let mut writes = Vec::new();
+                        record::expand_writes(
+                            rec,
+                            |a| self.word(a),
+                            |e| {
+                                writes.push(e);
+                                Ok(())
+                            },
+                        )?;
+                        for e in writes {
+                            assert_eq!(e[0], op::WRITE);
+                            for i in 0..e[5] {
+                                let v = self.l1[&(e[4] + i)];
+                                self.gddr.insert((e[1], e[3] as u64 + i as u64), v);
+                            }
+                        }
+                        at += n;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn bytes(t: &DramTensor) -> usize {
+            if t.elem == Elem::BF16 {
+                2
+            } else {
+                4
+            }
+        }
+
+        /// Where element `(r, c)` of `t` lies, as its tile lays it out (`face_index`).
+        fn at(t: &DramTensor, [r, c]: [usize; 2]) -> (u32, u64) {
+            let range = t.tile(r / 32, c / 32);
+            (
+                range.channel().index() as u32,
+                range.offset() + TILE_DATA + (face_index(r % 32, c % 32) * Self::bytes(t)) as u64,
+            )
+        }
+
+        fn put(&mut self, t: &DramTensor, rc: [usize; 2], v: u32) {
+            let (ch, off) = Self::at(t, rc);
+            for (k, byte) in v.to_le_bytes().into_iter().take(Self::bytes(t)).enumerate() {
+                self.gddr.insert((ch, off + k as u64), byte);
+            }
+        }
+
+        fn get(&self, t: &DramTensor, rc: [usize; 2]) -> u32 {
+            let (ch, off) = Self::at(t, rc);
+            (0..Self::bytes(t)).fold(0, |v, k| {
+                v | u32::from(self.gddr[&(ch, off + k as u64)]) << (8 * k)
+            })
+        }
+    }
+
+    fn datum(seed: usize, elem: Elem) -> u32 {
+        let x = (seed as u32).wrapping_mul(2_654_435_761) ^ 0x5bd1_e995;
+        if elem == Elem::BF16 {
+            x >> 16
+        } else {
+            x
+        }
+    }
+
+    /// A segment scatter's case: `[rows, g S]` of `elem` written at `position` from a `[g, S]`
+    /// block at `at` of a `[vr, vc]` tensor, on `units`.
+    struct Case {
+        elem: Elem,
+        shape: [usize; 3],
+        values: [usize; 2],
+        at: [usize; 2],
+        position: u32,
+        units: usize,
+    }
+
+    /// Every element of `dst` after `c`'s jobs ran (as `forge` leaves them), and what the host's
+    /// write of the row leaves.
+    fn written(c: &Case, forge: impl Fn(&mut Vec<Job>)) -> std::result::Result<[Vec<u32>; 2], u32> {
+        let [rows, g, width] = c.shape;
+        let [vr, vc] = c.values;
+        let mut alloc = DramAlloc::new(&tt_isa::dram::Dram::FULL);
+        let dst = DramTensor::alloc_elem(&mut alloc, rows, g * width, c.elem).unwrap();
+        let values = DramTensor::alloc_elem(&mut alloc, vr, vc, c.elem).unwrap();
+        let index = DramTensor::alloc_elem(&mut alloc, 1, 1, Elem::I32).unwrap();
+        let mut card = Card::default();
+        for r in 0..rows.div_ceil(32) * 32 {
+            for col in 0..g * width {
+                card.put(&dst, [r, col], datum(r * 7919 + col, c.elem));
+            }
+        }
+        for r in 0..vr.div_ceil(32) * 32 {
+            for col in 0..vc.div_ceil(32) * 32 {
+                card.put(&values, [r, col], datum(1_000_003 + r * 4099 + col, c.elem));
+            }
+        }
+        // The index, and past it in its face-row indices no row has: only B's copies make the
+        // records' indices the step's.
+        for col in 0..16 {
+            let v = if col == 0 { c.position } else { u32::MAX };
+            card.put(&index, [0, col], v);
+        }
+        let block = BlockOperand {
+            tensor: &values,
+            at: c.at,
+            dims: [g, width],
+        };
+        let mut jobs = scatter_row_segments_jobs(&dst, &index, block, c.units).unwrap();
+        forge(&mut jobs);
+        let all = |card: &Card| -> Vec<u32> {
+            (0..rows * g * width)
+                .map(|i| card.get(&dst, [i / (g * width), i % (g * width)]))
+                .collect()
+        };
+        let mut want = all(&card);
+        for k in 0..g {
+            for col in 0..width {
+                want[c.position as usize * g * width + k * width + col] =
+                    card.get(&values, [c.at[0] + k, c.at[1] + col]);
+            }
+        }
+        card.run(&jobs)?;
+        Ok([all(&card), want])
+    }
+
+    fn case(
+        elem: Elem,
+        shape: [usize; 3],
+        values: [usize; 2],
+        at: [usize; 2],
+        position: u32,
+        units: usize,
+    ) -> Case {
+        Case {
+            elem,
+            shape,
+            values,
+            at,
+            position,
+            units,
+        }
+    }
+
+    /// The segment scatter writes the row its segments make, every other datum as it was: BF16
+    /// and F32, a cache's heads (`[8, 128]`, `[4, 64]`) at positions of both face-row parities and
+    /// both face rows, on any units, a card's heads from inside a tile row, 32 segments.
+    #[test]
+    fn a_segment_scatter_writes_the_row_its_segments_make() {
+        let cases = [
+            case(Elem::BF16, [96, 8, 128], [8, 128], [0, 0], 37, 4),
+            case(Elem::BF16, [64, 8, 128], [8, 128], [0, 0], 16, 1),
+            case(Elem::BF16, [64, 4, 64], [4, 96], [0, 32], 63, 8),
+            case(Elem::F32, [64, 4, 64], [4, 64], [0, 0], 0, 2),
+            case(Elem::F32, [40, 3, 32], [40, 64], [36, 32], 33, 3),
+            case(Elem::BF16, [32, 32, 32], [32, 32], [0, 0], 5, 1),
+            case(Elem::BF16, [32, 2, 32], [32, 32], [16, 0], 31, 1),
+        ];
+        for c in &cases {
+            let [got, want] = written(c, |_| {}).unwrap();
+            let differing = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+            assert_eq!(
+                differing, 0,
+                "{:?} {:?} at {} on {} units",
+                c.elem, c.shape, c.position, c.units
+            );
+        }
+    }
+
+    /// The negative controls: the same jobs with every record counting all the block's indices
+    /// (the record's last-index rule then writes the last segment alone), and with B's index
+    /// copies taken away (the records' indices past the first are out of range: `DOMAIN`).
+    #[test]
+    fn a_segment_scatter_needs_its_counts_and_its_index_copies() {
+        let c = case(Elem::BF16, [64, 8, 128], [8, 128], [0, 0], 37, 4);
+        let all_counts = |jobs: &mut Vec<Job>| {
+            for job in jobs.iter_mut() {
+                let Step::Transfer { batches, .. } = &mut job[0] else {
+                    unreachable!()
+                };
+                for e in batches[0].write.iter_mut() {
+                    if e[0] == record::SCATTER_ROWS {
+                        e[2] = 8;
+                        e[7] &= record::SCATTER_ROWS_BF16;
+                    }
+                }
+            }
+        };
+        let [got, want] = written(&c, all_counts).unwrap();
+        let differing = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+        assert_eq!(differing, 7 * 128, "only the last segment written");
+        let no_copies = |jobs: &mut Vec<Job>| {
+            for job in jobs.iter_mut() {
+                let Step::Transfer { batches, .. } = &mut job[0] else {
+                    unreachable!()
+                };
+                batches[0].read.retain(|e| e[0] != op::COPY_WORDS);
+            }
+        };
+        assert_eq!(
+            written(&c, no_copies).err(),
+            Some(tt_isa::dm::error::DOMAIN)
+        );
+    }
+
+    /// What it does not take is refused by name: more than one index, a segment not whole tiles,
+    /// segments that do not fill the row, rows across a tile row, a block off a tile column,
+    /// mixed elements.
+    #[test]
+    fn a_segment_scatter_refuses_what_it_does_not_take() {
+        let mut alloc = DramAlloc::new(&tt_isa::dram::Dram::FULL);
+        let dst = DramTensor::alloc_elem(&mut alloc, 64, 256, Elem::BF16).unwrap();
+        let one = DramTensor::alloc_elem(&mut alloc, 1, 1, Elem::I32).unwrap();
+        let two = DramTensor::alloc_elem(&mut alloc, 2, 1, Elem::I32).unwrap();
+        let v = DramTensor::alloc_elem(&mut alloc, 64, 160, Elem::BF16).unwrap();
+        let f = DramTensor::alloc_elem(&mut alloc, 8, 32, Elem::F32).unwrap();
+        let cases = [
+            (&two, &v, [0, 0], [2, 128]),
+            (&one, &v, [0, 0], [16, 16]),
+            (&one, &v, [0, 0], [4, 32]),
+            (&one, &v, [31, 0], [2, 128]),
+            (&one, &v, [0, 16], [2, 128]),
+            (&one, &f, [0, 0], [8, 32]),
+        ];
+        for (index, tensor, at, dims) in cases {
+            let values = BlockOperand { tensor, at, dims };
+            assert!(
+                scatter_row_segments_jobs(&dst, index, values, 4).is_err(),
+                "{dims:?} at {at:?}"
+            );
+        }
+    }
 }

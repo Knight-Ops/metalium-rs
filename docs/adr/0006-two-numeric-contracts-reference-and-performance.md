@@ -133,3 +133,19 @@ The inference default. Its per-op rule:
 **Training keeps the reference contract** until a fine-tuning gate (W8) states a BF16 training contract (FP32 master weights and optimizer state) and its loss-curve bound.
 
 **ADR 0005 stays in force for its rule** (schedules choose only among options bit-equivalent under the contract). Its default is now the reference contract, which is the default only outside inference.
+
+## Amendment: changing the performance contract's arithmetic for a large gain (owner, 2026-12-15)
+ADR 0005's rule binds a *schedule*: inside a contract, a schedule chooses only among bit-equivalent options. A change
+to the **arithmetic itself** under the performance contract (a different summation order, flash-style rescaling, a
+split-K with its combine order) is not a schedule and was treated as outside the optimization loops. It may now be
+made **for a large improvement, with the owner's approval**, when the case is researched and written down first:
+- the measurement that shows the gain and what it is (run IDs, the contract, the shapes; not a 64-position toy);
+- what changes in the arithmetic, stated as the op's new specification model, and why it is still within this
+  contract's rules (Decision, Performance: K chunking fixed by shape, attention's block size fixed per op,
+  statistics in FP32);
+- the validation: the op bit for bit against its new specification model with a negative control, and the model's
+  teacher-forced top-1/top-5 and logit PCC against HuggingFace at its recorded thresholds;
+- the new token digests, recorded beside the old ones in the plan that made the change.
+
+Inside the new arithmetic ADR 0005 holds again: every later schedule is bit-equivalent to it. The first use: Inkling
+2 Mini's attention with sinks as flash-style blocks (`docs/plans/inkling-codesign-loop/slice-8-attention.md`).

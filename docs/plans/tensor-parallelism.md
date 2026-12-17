@@ -416,7 +416,7 @@ Gates in the 290s. ttsim's dual-chip build (`libttsim_bh_x2.so`) for every mesh 
      destinations are runs of a per-card reserve (`TT_TP_RESERVE_TILES`, 8,192 tiles of F32 and of BF16) never
      handed to the allocator; a freed run is a destination again only two exchanges on; a capture's runs are its
      trace's until released; a replay starts and ends with both cards idle. `Topology::TensorParallel`
-     (`TT_TOPOLOGY=tp:0,1`), `tp::kmd_tp_engine` (both links found, sessions as every silicon engine's:
+     (`TT_TOPOLOGY=tp:0,1`), `tp::card_tp_engine` (the driver's `KmdOpener`) (both links found, sessions as every silicon engine's:
      `server::configure_session`). Gate `step292_tp_engine` (ttsim dual chip, 5 of 5): split products bit for bit
      the replicated weight's and the host's (1, 7, 32 rows; ragged segments; BFP8 parts); the tied head by row
      views against the whole product; the refusals; a traced chain replayed with new inputs; the two-exchange rule,

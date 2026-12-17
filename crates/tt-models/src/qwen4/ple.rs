@@ -207,6 +207,8 @@ pub struct NgramContext {
 /// plus one per-tensor BF16 `ngram_embedding.weight_scale`.
 pub struct NgramTable {
     maps: Vec<memmap2::Mmap>,
+    /// The mapped files, for [`NgramRows::probe_evict`].
+    files: Vec<PathBuf>,
     /// Each part's file and byte offset in it.
     parts: Vec<(usize, usize)>,
     part_rows: usize,
@@ -307,13 +309,22 @@ impl NgramTable {
         if !problems.is_empty() {
             return Err(LoadError::Mismatch(problems));
         }
-        Ok(Self {
+        let table = Self {
             maps,
+            files: files.to_vec(),
             parts: found.iter().map(|f| (f.1, f.2)).collect(),
             part_rows,
             dim,
             scale,
-        })
+        };
+        // Rows are read at random: a fault reads its own page, not the readahead window around
+        // it (a cold step's 16 rows 4.5 -> 1.3 ms serial, `qwen4_host`, 2026-12-15).
+        for &(file, offset) in &table.parts {
+            table.maps[file]
+                .advise_range(memmap2::Advice::Random, offset, part_rows * dim)
+                .map_err(|e| LoadError::Store(format!("{}: {e}", files[file].display())))?;
+        }
+        Ok(table)
     }
 
     /// The table's rows.
@@ -336,12 +347,55 @@ impl NgramTable {
 
     /// The BF16 bits of rows `ids` (from [`NgramHash::ids`]), concatenated in order: `dim` values
     /// a row, each `e4m3 * scale` rounded to BF16 as `transformers`' `FP8Embedding` computes it.
+    ///
+    /// Every row's read is issued first (`MADV_WILLNEED` starts it without waiting), so rows
+    /// not in the page cache come from the SSD together rather than one fault after another: a
+    /// cold step's 16 rows ~1.3 ms -> ~0.18 ms, a warm one ~22 -> ~31 us (`qwen4_host`,
+    /// 2026-12-15).
     pub fn lookup(&self, ids: &[u64]) -> Vec<u16> {
+        for &id in ids {
+            assert!(id < self.rows(), "row {id} of {}", self.rows());
+            let (part, local) = (id as usize / self.part_rows, id as usize % self.part_rows);
+            let (file, offset) = self.parts[part];
+            // Advice only: a refusal leaves the read below to fault the row in itself.
+            let _ = self.maps[file].advise_range(
+                memmap2::Advice::WillNeed,
+                offset + local * self.dim,
+                self.dim,
+            );
+        }
         let mut out = Vec::with_capacity(ids.len() * self.dim);
         for &id in ids {
             out.extend(self.row(id).iter().map(|&b| scaled_bf16(b, self.scale)));
         }
         out
+    }
+
+    /// The table's pages resident in the page cache, of all its pages (`mincore`).
+    fn resident_pages(&self) -> std::io::Result<(usize, usize)> {
+        let page = 4096;
+        let (mut resident, mut total) = (0, 0);
+        for &(file, offset) in &self.parts {
+            let map = &self.maps[file];
+            let start = offset / page * page;
+            let end = offset + self.part_rows * self.dim;
+            let pages = (end - start).div_ceil(page);
+            let mut v = vec![0u8; pages];
+            // SAFETY: `start..end` lies inside the live mapping and `v` has a byte a page.
+            let rc = unsafe {
+                libc::mincore(
+                    map.as_ptr().add(start) as *mut libc::c_void,
+                    end - start,
+                    v.as_mut_ptr(),
+                )
+            };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            resident += v.iter().filter(|&&b| b & 1 == 1).count();
+            total += pages;
+        }
+        Ok((resident, total))
     }
 }
 
@@ -350,11 +404,80 @@ impl NgramTable {
 pub trait NgramRows: Send + Sync + std::fmt::Debug {
     /// The BF16 bits of rows `ids`, concatenated in order.
     fn lookup(&self, ids: &[u64]) -> Vec<u16>;
+
+    /// A probe for cold lookups (`TT_PROBE_NGRAM_COLD`): drop the rows from the host's page cache
+    /// so the next lookups read the SSD, as a served sequence's new n-grams do. Returns the
+    /// table's resident pages before and after, of its pages; nothing for a table stored nowhere.
+    fn probe_evict(&self) -> std::io::Result<Option<[usize; 3]>> {
+        Ok(None)
+    }
+
+    /// Start bringing rows `ids` into the host's page cache and return at once: a prompt's rows,
+    /// all known before its first chunk, read while the cards run its chunks, so each chunk's own
+    /// lookup finds them there. Nothing for a table stored nowhere.
+    fn prefetch(self: std::sync::Arc<Self>, ids: Vec<u64>) {
+        let _ = ids;
+    }
 }
 
 impl NgramRows for NgramTable {
     fn lookup(&self, ids: &[u64]) -> Vec<u16> {
         NgramTable::lookup(self, ids)
+    }
+
+    /// In four threads, each a share of the rows (a 56-token prompt's 896 cold rows: 42-62 ms
+    /// chunk by chunk on the host, 13-20 ms in four threads, `qwen4_host`, 2026-12-15).
+    fn prefetch(self: std::sync::Arc<Self>, ids: Vec<u64>) {
+        const THREADS: usize = 4;
+        if ids.is_empty() {
+            return;
+        }
+        let per = ids.len().div_ceil(THREADS);
+        let ids = std::sync::Arc::new(ids);
+        for t in 0..ids.len().div_ceil(per) {
+            let (table, ids) = (self.clone(), ids.clone());
+            std::thread::spawn(move || {
+                let part = &ids[t * per..((t + 1) * per).min(ids.len())];
+                std::hint::black_box(table.lookup(part));
+            });
+        }
+    }
+
+    fn probe_evict(&self) -> std::io::Result<Option<[usize; 3]>> {
+        use std::os::fd::AsRawFd;
+        let (before, total) = self.resident_pages()?;
+        let len = self.part_rows * self.dim;
+        // Unmap the pages from this process first: the page cache keeps any page a process maps.
+        for &(file, offset) in &self.parts {
+            // SAFETY: `MADV_DONTNEED` on a read-only file mapping only drops this process's page
+            // table entries; the next access faults the same bytes back in from the file.
+            unsafe {
+                self.maps[file].unchecked_advise_range(
+                    memmap2::UncheckedAdvice::DontNeed,
+                    offset,
+                    len,
+                )
+            }?;
+        }
+        for (file, path) in self.files.iter().enumerate() {
+            let f = std::fs::File::open(path)?;
+            for &(_, offset) in self.parts.iter().filter(|p| p.0 == file) {
+                // SAFETY: a valid descriptor and a range inside the file.
+                let rc = unsafe {
+                    libc::posix_fadvise(
+                        f.as_raw_fd(),
+                        offset as libc::off_t,
+                        len as libc::off_t,
+                        libc::POSIX_FADV_DONTNEED,
+                    )
+                };
+                if rc != 0 {
+                    return Err(std::io::Error::from_raw_os_error(rc));
+                }
+            }
+        }
+        let (after, _) = self.resident_pages()?;
+        Ok(Some([before, after, total]))
     }
 }
 
@@ -481,11 +604,7 @@ impl<B: Backend> PleLayer<B> {
             .reshape([c, kernel])
             .transpose()
             .unsqueeze::<3>();
-        let padded = Tensor::cat(vec![state.clone().cast(DType::F32), x], 1);
-        *state = match ending {
-            Some(rows) => padded.clone().select(1, rows),
-            None => padded.clone().slice([0..n, t..t + past, 0..c]),
-        };
+        let padded = crate::short_conv::window(&state.clone().cast(DType::F32), x);
         let tap = |j: usize| taps.clone().slice([0..1, j..j + 1, 0..c]);
         let at = |j: usize| {
             padded
@@ -496,7 +615,16 @@ impl<B: Backend> PleLayer<B> {
         for j in 1..kernel {
             out = out + at(j) * tap(j);
         }
-        silu(out)
+        let y = silu(out);
+        // The next state after the window's last reader: in place on the card where it can be.
+        match ending {
+            Some(rows) => *state = padded.select(1, rows),
+            None => {
+                debug_assert_eq!(state.dims()[1], past);
+                crate::short_conv::advance(state, &padded, t)
+            }
+        }
+        y
     }
 }
 

@@ -196,6 +196,12 @@ The plan is [batched-decode.md](batched-decode.md) (promoted 2026-11-19): its de
 - [ ] **Gate, mixed lengths** (`step277_batched_decode`, from P2). The shared-position gate passes (2026-11-19, card 0).
 - [ ] **P2-P5 after P1's verdict:** per-sequence positions, a paged pool (if measured worth it), slots, the parity table.
 - [ ] **Later:** bit-exact speculative decode (H12). A draft proposes `k`, the target verifies in one `m = k` step, and greedy acceptance gives plain decode's tokens. Ceiling 2-3x tokens/s.
+  - [x] **Inkling 2 Mini's DSpark draft on the host** ([inkling-dspark.md](inkling-dspark.md), 2026-12-14): `mtp.safetensors`
+        pinned, `tt_models::inkling_dspark` (three dense layers over the target's visit-5/23/41/final features, a
+        recurrent walk), the generic loop `tt_models::speculative`, eager rollback. Speculative greedy reproduces the
+        reference's tokens; acceptance measured on burn-flex (no cards).
+  - [ ] **Inkling on the card** (Phase B of [inkling-dspark.md](inkling-dspark.md)): an 8-row verify trace that keeps every
+        row's argmax and features, a convolution-state rollback, the draft traced, and an 8-row pass near a step's cost.
 
 ### W4. Sampling on the grid
 The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -> 34.1 ms a step (achievements).
@@ -392,7 +398,8 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   barriers on both sides; the mesh exchange declares its tensors, `moved_by("E1")`). `step283` passes under
   `TT_PROBE_L2_GRAPH=1` on silicon, and the 1.7B decode is flat against `main` (ABBA, 7.51 against 7.53 ms). Open:
   **the L1 half** (planned captures' resident
-  tensors are not checked yet, and the plan must refuse agent-moved tensors); ordering inside a joined op (Inkling).
+  tensors are not checked yet; agent-moved tensors now stay in GDDR and a plan that drops one is refused,
+  `residency::Reason::Agent`, 2026-12-08, [inkling-loop.md](inkling-loop.md) C1); ordering inside a joined op (Inkling).
 - [ ] **G1, multicast channels and L1-sharded activations between products** (W2's L2 boxes). 2026-11-26: a strip
   in one NC entry built (the multicast +50%, products +0-1%); rows off the gap and W2's (2) bounded out; the `A`
   senders' gathers bind (+9% / +17% without them). `[7,8,7]` multicast 80.7 / 86.1 TFLOPS, the best HiFi2 H1.
@@ -425,46 +432,54 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
 ## Models: what is left beyond W5
 
 - [ ] **Qwen3.5-4B** ([new-architectures.md](new-architectures.md)):
-  - The delta-rule step in fewer ops: ~25 non-product ops a DeltaNet layer, 776 at 16.8 ms a step; tt-metal ~10. Re-measured 2026-11-16 ([log](../learnings/performance-log.md#qwen35-4bs-prefill-and-decode-by-op-class-2026-11-16-card-0)): a step is 35.5 ms on the card, the weight products 13.2 of it at 404 GB/s and the 945 other ops 22.3.
+  - ~~The delta-rule step in fewer ops~~: one op a layer, the state in L1 across a step's or a chunk's tokens (qwen4-loop slice A, 2026-12-15: decode 29.18 -> 26.61 ms, prefill -22%, 851 -> 491 ops a step; Qwen4 two cards -13.57%). Before: ~25 non-product ops a DeltaNet layer, 776 at 16.8 ms a step; tt-metal ~10. Re-measured 2026-11-16 ([log](../learnings/performance-log.md#qwen35-4bs-prefill-and-decode-by-op-class-2026-11-16-card-0)): a step is 35.5 ms on the card, the weight products 13.2 of it at 404 GB/s and the 945 other ops 22.3.
   - Deal evenly only where the uneven deal is not already at the card's read rate: ≤ 0.2 ms; bracket under the 0.5% rule.
   - ~~The trace build: 644-1,487 s, host-bound, cause not found~~: the residency planner (767 s of a 905 s build on
     card 1); 140 s with it scaled ([residency-scaling.md](residency-scaling.md), 2026-11-26).
-  - Chunked (WY) prefill: 3.7 s for 256 tokens today. Profiled 2026-11-16 (same log): a 16-token chunk is 216 ms, 58% of it the token-at-a-time recurrence's 3,457 small products and 43 ms barriers; the weight products are 24.5 ms. Bound: 2.4x at chunks of 16 with the recurrence gone, more once chunks can grow past 16.
+  - Chunked (WY) prefill: 2.24 s for 256 tokens since slice A's one op (2.87 composed); 3.7 s on 2026-11-16. Profiled 2026-11-16 (same log): a 16-token chunk is 216 ms, 58% of it the token-at-a-time recurrence's 3,457 small products and 43 ms barriers; the weight products are 24.5 ms. Bound: 2.4x at chunks of 16 with the recurrence gone, more once chunks can grow past 16.
 - [ ] **Prefill attention, flash-style over several query rows** (the 2026-11-26 review's #7, deferred by the owner):
   prefill runs attention as a composition (`qk`, the fused softmax, `pv`). First a 2K / 8K prefill profile under the
   performance contract: the one that put attention at half a long chunk is from 2026-10-26. An online softmax is the
   performance contract's.
 - [ ] **Gemma 4 E4B (Nemotron-3.5-Bolt) and MOSS-Image traced.**
-- [ ] **Inkling 2 Mini** ([inkling-2-mini.md](inkling-2-mini.md)), a parallel lane on card 1: a looped
-  mixture-of-experts decoder (24 layers, the middle 12 three times; 128 experts, top 8; NVFP4/MXFP8
-  experts). Correct on burn-flex (identical top-10, logits within 2e-5 of HuggingFace) and on the card,
-  traced: **85.2 ms a step** at batch 1 on `Fusion<TtBackend>` (91.6 on `TtBackend`; 108.5 before phase 4's fusers,
-  embedding fix, row-limited programs and broadcasts left to the kernels) with the routed MoE (the experts chosen on the card once a visit
-  and read alone, bit for bit the dense form) and attention one op a key/value head (139.0 before the router's
-  clean-up and the attention, [inkling-speed.md](inkling-speed.md))
-  and L1 residency in a 96 KiB region above `DATA` (143.1 with no region, 2026-11-27,
-  [residency-region.md](residency-region.md); 146.2 without residency), BFP4 experts, from 312 with every
-  expert computed (2026-11-26,
-  card 1, [log](../learnings/performance-log.md#inkling-2-mini-routed-the-experts-chosen-on-the-card-read-alone-2026-11-26-card-1)).
-  Next, by measured worth (the step on the card: 93.3 ms a replay, 3,625 entries, `1795850562`;
-  [inkling-speed.md](inkling-speed.md) 4e):
-  - the attention residuals as one op (9.3 ms now; ~4-5 ms to gain): `attention::attention_rows` generalised to an
-    unclamped softmax, fewer than 32 keys and values 72 tiles wide over several units;
-  - element-wise chains (the experts' activation 3.1 ms, the message gates 4.4 ms): B13b's generic SFPU chain
-    engine ([kernel-fusion.md](kernel-fusion.md)), ~2-3 ms;
-  - the short convolutions' `cat + mul + sum_dim + add + div_scalar` (4.8 ms) and the router's scores (2.6 ms);
-  - the routed products' `gate`+`up` as one op (-1.0 ms), waiting on planned residency (phase 2);
-  - BFP8 experts run on one card eagerly (top-1 99.22% against HuggingFace, `1795656360`; the
-    tables in 64 pieces); traced they need host-side packing (an upload of packed BFP tiles,
-    `burn_tt::storage` and `Session`: no F32 copy on the card, which fragments GDDR below what the
-    traces need beside 27 GB of experts) or two cards.
+- [ ] **Inkling 2 Mini** ([inkling-2-mini.md](inkling-2-mini.md)): a looped mixture-of-experts decoder (24 layers,
+  the middle 12 three times; 128 experts, top 8). Correct on burn-flex and on the card, traced, performance contract:
+  **79.7 ms a step** on one card with BFP4 experts and **85.4 ms** on two cards with BFP8 experts (T5; top-1 99.22%
+  against HuggingFace), 2026-12-08 (`1796699037`; `1796742967`/`1796743800`, planned residency on the mesh, C1, from 90.6); served over two cards (`tt-serve`), 113.9 ms after
+  1,024 tokens and ~16 tokens/s of prefill. History: 312 ms with every expert computed (2026-11-26), then routing,
+  residency, attention as one op and the G2 fusers ([inkling-speed.md](inkling-speed.md)).
+  **Next: [the improvement loop](inkling-loop.md)**: floors 8.8 / 9.7 ms (11% of each step), a coupled valley
+  with greedy sub-spans; ranked cards. ~~C1, planned residency on mesh traces~~: kept, -5.65% on two cards. C2, the
+  attention residual mix: to the backlog (`P S` already split; the padding refill's bound -3.34%). ~~C6, the KV write as
+  one op~~: kept under the 1% line (2026-12-09): two cards **83.4 ms** (-2.31%), one card -2.47%, Qwen3.5-4B -0.43%. The vertical slice's first proof (a visit's routed gate and up as one joined op): kept, -1.67% one card, -1.79% two. ~~C4, the MoE glue as one element-wise op over column blocks~~: kept, -3.18% one card, -3.46% two. ~~E2', a small multi-row norm and its apply as one op~~: kept, -1.22% one card, -1.17% two, Qwen3.5-4B -1.77%. E3a (head splits as a spread row move): killed, -0.88%. ~~E1, every one-row result writes its packed twin~~: kept, -1.77% one card and two (73.96 / 79.06 ms with C6, the slice and C4). ~~P0, split-phase barriers (the next entry's control under the barrier's release)~~: kept, -2.73% one card, -2.64% two: **71.19 / 76.32 ms** (from 79.69 / 90.58 at the loop's start). ~~C8, the short convolution's state shifted in place (Inkling, Gated DeltaNet, Qwen4's PLE)~~: kept, -1.88% one card, -1.73% two (about 69.8 / 75.0 ms expected together). ~~C2', a ragged row gather zeroes its padding (no refill before `P S`; every gather, Qwen4's hyper-connections)~~: kept, -2.55% one card, -2.53% two Measured together **67.97 / 73.09 ms** (`1796855561` / `1796855732`; -14.7% / -19.3% from the loop's start); the full gate set passed on them (step318, step278_inkling 12/12, silicon_tp_inkling, silicon_serve, step12_mnist 8/8, Qwen4's four layers, conformance 0 unexpected). ~~C2r, the residual mixes' softmax as one op (Burn's plain short-row softmax; a router's softmax the second workload)~~: kept, -3.19% one card, -2.75% two: **65.84 / 71.01 ms**. ~~C2s, the mixes' scores reading `S` a channel's run a request (16 KiB pieces as a weight laid by column, no mover change; any `A X^T` over a one-tile-row activation)~~: bound -0.8 to -1.4 ms, kept, -1.19% one card, -1.03% two: **65.07 / 70.14 ms**. The full gate set with C2r and C2s passed (2026-12-10); together **65.11 / 70.04 ms** (`1796875628`, `1796875798`). C2t, attention's scale folded into the short softmax: stopped, bound 0.62 ms (under 1%). ~~C2u, a router's picks and their normalisation as one op (Qwen3/Qwen4's softmax routers the second workload)~~: bound -0.7 to -1.0 ms, kept, -1.54% one card, -1.14% two: **64.11 / 69.29 ms**. **The greedy loop's stop rule fired after C2u** (barrier+control 29.7% / 28.0%, no card at 1%): the vertical slice (inkling-loop.md section 4) is next, with the owner. The stall dossier (inkling-loop.md 1.7, 2026-12-10): weights free -16.2% / -19.6%, so 53.7 / 55.7 ms of the step is not the stream; host, exchanges and unit balance under 2 ms; the rest is ~3,100 ops a step at ~18 us: dispatch density (`OpDesc::join`) is the first contract. Loop 2 (co-design slices with spec sign-off, then greedy sweeps) is tracked in [inkling-codesign-loop.md](inkling-codesign-loop.md). ~~C3, a chunk's rows through the MoE together~~: kept, a 56-token prefill -12.3% on two
+  cards (2,338.0 ms) and -12.0% on one, decode unchanged. **Loop 2** ([inkling-codesign-loop.md](inkling-codesign-loop.md), co-design slices): ~~slice 1, the router joined~~ (scores as one chunked op in channel spans, top-k with the pick as one, `INDEX_PICK` over many tiles): kept 2026-12-11, one card **62.5 ms** (-1.56%), two **67.9** (-1.16%), the 56-token prefill -1.77%. Phase B: card B1 (the
+  pick's normalisation as one kernel) killed, -0.28%; ~~card B2, E3a retried after C4 and E2' (head splits as a row move)~~:
+  kept 2026-12-11, one card **59.8 ms** (-4.28%), two **65.2** (-4.16%), the prefill -0.66%. Card B3 (a pass's message
+  inputs made once) killed, -0.39%; ~~card B4, a one-query step's position bias from gathered profile rows~~: kept
+  2026-12-11, one card **58.6 ms** (-2.09%), two **64.1** (-1.73%), the prefill +0.06%. ~~Slice 2, norm rows moved, not repacked (with their packed twins)~~: kept 2026-12-11, one card **58.1 ms**
+  (-0.98%), two **63.5** (-1.06%), the prefill -0.77%; the moves still wait on full barriers for reused slots (row N3). Card B6 (a gate's gain half first) killed, +1.15%. Top three now: the MoE glue folded into one chain op (C4,
+  ~-2.7 ms), zero blocks skipped on two cards (C7, -3 to -5 ms), long-context attention as one op (-10 to -18 ms at
+  1,024). Found: the prompt chunk's planned capture refused (a plain trace, 2.8x the entries).
 - [ ] **Qwen4-35B-A3B** ([qwen4-35b-a3b.md](qwen4-35b-a3b.md), 2026-12-04): Gated DeltaNet + QSA attention,
   256-expert MoE with a shared expert, 4-stream hyper-connections and an n-gram table kept on the host SSD
   ([ADR 0007](../adr/0007-ngram-embedding-tables-stay-host-resident.md)); the FP8 checkpoint, BFP8 experts dealt by
   id over two cards. Phases 0-5 done (2026-12-05): the host model holds to `transformers` (40 layers, logits within
   1.5e-5); on card 0 the first four layers run eagerly and traced (`step305_qwen4`); all 40 layers decode on two cards
   traced at **82 ms a step**, top-1 94.5% / top-5 100% against HuggingFace (`silicon_tp_qwen4`). Open: QSA past 2,051
-  tokens (phase 6), speed (phase 7: op count, ~2 ms a layer), attention split by heads on two cards.
+  tokens (phase 6: built and gated on card 0's first four layers, 2026-12-16; a capture that crowds unit 0's
+  program cache is taken again spread, [qwen4-loop.md](qwen4-loop.md) 6.10; long-context baseline in 6.11: decode 60.7 / 119.4 / 194.4 ms at 1,024 / 3,968 / 8,000 tokens, prefill ~21 ms a token; the QSA pooled-key cache kept in 6.12 (decode 94.8 / 159.6 ms at 3,968 / 8,000, -16% / -15%; 16-row chunks fit the 8,192 cache, prefill -31%); the chunkwise (WY) delta rule composed of Burn ops killed in 6.13a (2026-12-17: blocks of 16 -10.8% at 8,000 tokens but under the PCC floor, blocks of 4 +17%; retry as one op with `T` in F32); next 16-row chunks by default there, a ~6 ms step level seen only with the cache, the chunkwise delta rule pending the owner, larger chunks once programs shrink), speed (phase 7: op count, ~2 ms a layer), attention split by heads on two cards.
+  **Loop 2 ([qwen4-loop.md](qwen4-loop.md) section 6, 2026-12-15):** **62.7 ms a step** on two cards (the delta rule
+  as one op, -13.57%; prefill -8.9%); the n-gram lookup's cold rows 4.5 -> 0.18 ms a step; the prompt's rows
+  prefetched when a prefill starts (cold 56-token prefill -1.52%, 1,304 -> 1,284 ms); ~59.2 ms a step since the
+  inkling-loop merge. **Next: [the improvement loop](qwen4-loop.md)** (2026-12-09): **75.9 ms a step** on two cards then (`2c1d744`:
+  residency planned on mesh traces, Inkling's C6 and joined `gate` / `up`), floor 8.0 ms (10%), a coupled valley (all
+  four triggers). A step is 6,336 ops in ~3,120 entries; the four-stream hyper-connection reads and writes are 37% of
+  it, small and repeated 81 times, so they are the greedy loop's ground. Top cards by return: Q2 the read's `down` and
+  `inject` as one product (the read's tail is `inject` on one unit; -5 to -7.5 ms), Q1 a read's `GroupedNorm` as one
+  op with `1 + w` made once (-240 to -330 entries, -5.5 to -7.5 ms), Q5 the DeltaNet's q / k norms and widening (the
+  widening's entries also cost `Tt` 6.2 ms, Q8: `Tt` -4 to -6 ms once gone); Q7 the delta rule as one joined op is
+  the largest and riskiest (-6 to -9 ms, prefill -25 to -40%). Four layers on card 0 (10.7 ms, ~50 s a run) are the
+  loop's fast proxy. Found: the free-op probe frees load-time ops and breaks Qwen4's load.
 - [ ] **Mixture of experts, generic** (Inkling 2 Mini first; Qwen3.6/3.8 and Qwen4-35B-A3B need it too).
   [sparse-moe.md](../completed-plans/sparse-moe.md) (2026-11-26, card 1): built and measured --
   - ~~one top-k op on the grid~~: `Session::top_k_ids` / `burn_tt::top_k_ids`, ids ascending, any width
@@ -623,6 +638,17 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
 - [ ] **One target directory a feature set** (`CARGO_TARGET_DIR` per `--profile` / `--feature` in `xtask/src/silicon.rs`): ~2 min rebuilds today.
 - [ ] **Weights loaded once a session** (a 1.7B reload costs 60-90 s a run).
 - [ ] **One command a change:** pick and run the affected gates on card 0, ttsim spikes first.
+- [ ] **Plans on dummy cards** (`crates/tt-dummy`, `cargo xtask plan`, [README](../../crates/tt-dummy/README.md)): a model's traces built without a card in under a minute, op by op; matches card 0's step305 trace table on every structural column (2026-12-16). Open: dump the real fixture (`silicon_dump_dummy_fixture`, read-only) and compare digests with a card run that prints them; fit `est_us` (`cargo xtask plan-fit`) to a profile of the same build; FLOPs for the product paths beyond `matmul_dram_inner`. **Make it predict time** (owner, 2026-12-17; after Qwen4's 6.13a runs at blocks of 64 and of 4 are in; on 6.13a the
+  dummy counted +17% entries for WY where the card ran 11% faster, because the token-at-a-time op's cost is its in-L1
+  loop, which entries do not price):
+  - [x] one profiled card run of Qwen4's prefill (`1797485680`) and `cargo xtask plan-fit` to it, ops joined by
+    sequence; digests equal on all four traces against card run `1797486194` (2026-12-17);
+  - [x] per-class costs on eight features (entries, GDDR and L1 bytes, FLOPs, mover entries, entry slots, in-L1
+    copies on the busiest unit): R^2 0.995; ops no replay measured costed from the replays' walls
+    (`cargo xtask plan-estimate` costs plans side by side);
+  - [x] held out: 6.13a's blocks of 64 / of 4 ranked as on the card, each ratio within 3.5%. It found the QSA top-k's
+    unmeasured ~2.15 ms sorts; staged across units, decode after 8,000 tokens -35.6% (qwen4-loop 6.13). Limits: a
+    class costed from walls (an intercept) does not extrapolate across a structural change; refit after one.
 - [ ] **A single-card silicon filter must not open the other card:** two-chip tests (`with_mesh_device`) open cards `0..chips` whatever `--device` says ([tt-metal-parity.md](tt-metal-parity.md) §6, issue 12).
 - [ ] **F20-F26:**
   - the simulator suite on branch pushes;
@@ -655,7 +681,11 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
     replay again (gate `step292::a_capture_reading_another_traces_split_result_joins_it_at_each_replay`, failing
     before the fix); the eager-join workaround (`burn_tt::gather_whole`) is deleted.
   - [ ] **Inkling's prefill on two cards (~16 tokens/s):** the chunk's experts routed as decode's; larger chunks
-    ([serving.md](serving.md) next steps 1).
+    ([serving.md](serving.md) next steps 1). 2026-12-17: loop 2's slice 9 landed (experts grouped by expert,
+    32-row chunks: 1,016 tokens in 28.56 s, -7.1%); slice 10 landed (the bias as a band, the flash combine and
+    the block residual: 1,016 tokens in 19.03 s, -33.4%);
+    the 8K-token target (2-3 s) needs chunks of hundreds of rows, so a trace that does not grow with rows
+    ([inkling-codesign-loop.md](inkling-codesign-loop.md)).
   - [ ] **Inkling's decode on two cards (90.9 ms, ~6 ms floor):** op count and fixed costs; a full profile first
     ([serving.md](serving.md) next steps 2, [inkling-speed.md](inkling-speed.md)).
   - [ ] **A mesh trace whose exchanges outgrow one loaded list is refused by a panic cascade** (2026-12-04,
@@ -687,6 +717,8 @@ Not open work. Each has its record and retry condition in [failed-approaches.md]
 | Batch-1 decode, what bounds a product | [decode-bytes-in-flight.md](decode-bytes-in-flight.md) |
 | Prefill operand reuse | [prefill-operand-reuse.md](prefill-operand-reuse.md) |
 | Long context | [long-context.md](long-context.md) |
+| Inkling 2 Mini's measurements and ranked cards | [inkling-loop.md](inkling-loop.md) |
+| Qwen4-35B-A3B's measurements and ranked cards | [qwen4-loop.md](qwen4-loop.md) |
 | New architectures | [new-architectures.md](new-architectures.md) |
 | Traces | [traced-execution.md](traced-execution.md) |
 | Fusion | [kernel-fusion.md](kernel-fusion.md) |

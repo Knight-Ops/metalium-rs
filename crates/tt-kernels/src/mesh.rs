@@ -533,15 +533,45 @@ impl<T: Transport> Mesh<T> {
     /// ring-and-wait op for `lists` (card `s`'s sends in `lists[s]`), card
     /// `c`'s op described by `descs[c]`.
     fn run_exchange(&mut self, lists: &[Vec<Entry>; 2], descs: [OpDesc; 2]) -> Result<()> {
+        // A planned capture whose plan stopped queues no op more (`Session::plan_stopped`), and
+        // its end refuses it: its card would never ring, the other card's transfers would wait
+        // out their deadline, and the other card's op would wait for arrivals that never come. So
+        // neither card exchanges, nothing loaded and nothing rung, where either card's plan has
+        // stopped or would stop at this exchange's op (asked before anything is loaded).
+        if self.fold.is_none() {
+            let mut takes = true;
+            for c in 0..2 {
+                let (k_out, k_in) = (lists[c].len() as u32, lists[1 - c].len() as u32);
+                let entries = exchange_entries(self.cards[c].words, k_out, k_in);
+                if !entries.is_empty() {
+                    let steps = vec![Step::List {
+                        what: "mesh exchange",
+                        entries,
+                    }];
+                    takes &= self.cards[c].session.plan_takes_signal(steps);
+                }
+            }
+            if !takes
+                || self
+                    .cards
+                    .iter()
+                    .any(|c| c.session.plan_stopped().is_some())
+            {
+                return Ok(());
+            }
+        }
         if let Some(c) = self.capture.as_ref() {
             for (s, (held, new)) in c.lists.iter().zip(lists).enumerate() {
                 let (entries, pieces) = list_size(held.iter().chain(new));
-                if !tt_isa::eth::mover::queue::fits(entries.max(1), pieces) {
+                let probe = PROBE_LIST_PIECES.load(std::sync::atomic::Ordering::Relaxed);
+                if !tt_isa::eth::mover::queue::fits(entries.max(1), pieces) || pieces > probe {
                     return Err(MeshError::Refused(format!(
                         "a mesh trace's exchanges outgrow one loaded list: card {s}'s sender \
-                         would hold {entries} entries and {pieces} pieces, past what its \
-                         descriptors hold ({} bytes: {} each an entry, {} a piece; \
-                         tt_isa::eth::mover::queue::fits). Capture fewer exchanges a trace",
+                         would hold {entries} entries and {pieces} pieces at the capture's \
+                         exchange {}, past what its descriptors hold ({} bytes: {} each an \
+                         entry, {} a piece; tt_isa::eth::mover::queue::fits). Capture fewer \
+                         exchanges a trace",
+                        c.exchanges.len() + 1,
                         tt_isa::eth::mover::queue::DESCRIPTORS_END
                             - tt_isa::eth::mover::queue::LIST,
                         tt_isa::eth::mover::queue::ENTRY_BYTES,
@@ -634,15 +664,7 @@ impl<T: Transport> Mesh<T> {
         if entries.is_empty() {
             return Ok(());
         }
-        card.session
-            .submit_jobs_on_first(
-                vec![vec![Step::List {
-                    what: "mesh exchange",
-                    entries,
-                }]],
-                desc,
-            )
-            .map_err(on(c))?;
+        signal_op(&mut card.session, "mesh exchange", entries, desc).map_err(on(c))?;
         card.rung = card.rung.wrapping_add(k_out);
         Ok(())
     }
@@ -685,15 +707,13 @@ impl<T: Transport> Mesh<T> {
                 .take()
                 .unwrap_or_else(|| OpDesc::new("mesh exchanges, folded", [], []).moved_by("E1"));
             let card = &mut m.cards[c];
-            card.session
-                .submit_jobs_on_first(
-                    vec![vec![Step::List {
-                        what: "mesh exchanges, folded",
-                        entries: f.entries[c].clone(),
-                    }]],
-                    desc,
-                )
-                .map_err(on(c))?;
+            signal_op(
+                &mut card.session,
+                "mesh exchanges, folded",
+                f.entries[c].clone(),
+                desc,
+            )
+            .map_err(on(c))?;
             card.rung = card.rung.wrapping_add(f.k_out[c]);
             Ok(())
         })
@@ -710,6 +730,70 @@ impl<T: Transport> Mesh<T> {
         }
         self.capture = Some(Captured::default());
         Ok(())
+    }
+
+    /// [`Mesh::begin_trace`] as a residency plan pass on each card (`Session::begin_trace_planning`):
+    /// each card plans its own capture, the tensors its exchanges send and receive kept in GDDR
+    /// (the E1s read and write them there: `crate::residency::Graph`). Where a card makes a plan,
+    /// its half of the trace is not stored and the mesh trace can only be released.
+    pub fn begin_trace_planning(&mut self) -> Result<()> {
+        self.begin_each(|s| s.begin_trace_planning().map(|()| true))
+            .map(|_| ())
+    }
+
+    /// Whether either card's last plan pass made a plan ([`Session::has_pending_plan`]).
+    pub fn has_pending_plan(&self) -> bool {
+        self.cards.iter().any(|c| c.session.has_pending_plan())
+    }
+
+    /// A capture applying each card's last plan ([`Session::begin_trace_planned_as`], kept under
+    /// `key`); a card without one captures plainly. `false`, beginning nothing, if neither has one.
+    pub fn begin_trace_planned(&mut self, key: u64) -> Result<bool> {
+        if !self.has_pending_plan() {
+            return Ok(false);
+        }
+        self.begin_each(|s| s.begin_trace_planned_as(key))
+    }
+
+    /// A capture applying each card's plan kept under `key` ([`Session::begin_trace_cached`]); a
+    /// card without one captures plainly. `false`, beginning nothing, if neither keeps one.
+    pub fn begin_trace_cached(&mut self, key: u64) -> Result<bool> {
+        if !self.cards.iter().any(|c| c.session.has_plan(key)) {
+            return Ok(false);
+        }
+        self.begin_each(|s| s.begin_trace_cached(key))
+    }
+
+    /// Open a capture on each card by `begin` (`true`: begun), or plainly where it begins nothing;
+    /// `true` if any card's `begin` began. A card that fails ends what the others began.
+    fn begin_each(
+        &mut self,
+        begin: impl Fn(&mut Session<T>) -> std::result::Result<bool, TensorError>,
+    ) -> Result<bool> {
+        if self.capture.is_some() {
+            return Err(MeshError::Refused("a mesh capture is open".into()));
+        }
+        let mut any = false;
+        for c in 0..self.cards.len() {
+            let session = &mut self.cards[c].session;
+            let begun = begin(session).and_then(|b| match b {
+                true => Ok(true),
+                false => session.begin_trace().map(|()| false),
+            });
+            match begun {
+                Ok(b) => any |= b,
+                Err(e) => {
+                    for card in &mut self.cards[..c] {
+                        if let Ok(t) = card.session.end_trace() {
+                            let _ = card.session.release_trace(t);
+                        }
+                    }
+                    return Err(on(c)(e));
+                }
+            }
+        }
+        self.capture = Some(Captured::default());
+        Ok(any)
     }
 }
 
@@ -747,6 +831,25 @@ where
         };
         let id = self.next_trace;
         self.next_trace += 1;
+        // What each sender's loaded list holds against what its descriptors fit, in the startup
+        // report: which trace a larger shape would push past `queue::fits`.
+        let sizes = captured.lists.each_ref().map(|l| list_size(l.iter()));
+        crate::startup::note(
+            "mesh trace exchanges",
+            std::time::Duration::ZERO,
+            format!(
+                "mesh trace {id}: {} exchanges; card 0's sender {} entries, {} pieces ({} B), \
+                 card 1's {} entries, {} pieces ({} B), of {} B",
+                captured.exchanges.len(),
+                sizes[0].0,
+                sizes[0].1,
+                list_bytes(sizes[0]),
+                sizes[1].0,
+                sizes[1].1,
+                list_bytes(sizes[1]),
+                tt_isa::eth::mover::queue::DESCRIPTORS_END - tt_isa::eth::mover::queue::LIST,
+            ),
+        );
         Ok(MeshTrace {
             traces,
             captured,
@@ -935,15 +1038,13 @@ impl<T: Transport> Mesh<T> {
                     0,
                 ],
             ];
-            card.session
-                .submit_jobs_on_first(
-                    vec![vec![Step::List {
-                        what: "mesh exchange, no transfer",
-                        entries,
-                    }]],
-                    OpDesc::new("mesh exchange, no transfer", [], []),
-                )
-                .map_err(on(c))?;
+            signal_op(
+                &mut card.session,
+                "mesh exchange, no transfer",
+                entries,
+                OpDesc::new("mesh exchange, no transfer", [], []),
+            )
+            .map_err(on(c))?;
         }
         self.captured(Default::default(), [0, 0]);
         Ok(())
@@ -1095,6 +1196,28 @@ fn list_size<'a>(list: impl Iterator<Item = &'a Entry>) -> (u32, u32) {
     })
 }
 
+/// The descriptor bytes a sender's list of `(entries, pieces)` takes ([`list_size`]).
+fn list_bytes((entries, pieces): (u32, u32)) -> u64 {
+    u64::from(entries) * tt_isa::eth::mover::queue::ENTRY_BYTES
+        + u64::from(pieces) * tt_isa::eth::mover::queue::PIECE_BYTES
+}
+
+/// The most pieces a mesh trace's sender list may hold, for gates of a capture refused by its
+/// exchanges ([`probe_list_pieces`]); `u32::MAX`: only the descriptors' room.
+static PROBE_LIST_PIECES: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// A probe: refuse a capture's exchange once a sender's list would hold more than `max` pieces,
+/// as the descriptors' room refuses it (`None`: the room alone). Process-wide; for gates of the
+/// refusal's path on the simulator, whose captures are too small to meet the room.
+#[doc(hidden)]
+pub fn probe_list_pieces(max: Option<u32>) {
+    PROBE_LIST_PIECES.store(
+        max.unwrap_or(u32::MAX),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 /// The least a range is cut to fill the rest of a transfer: a shorter tail
 /// starts the next transfer instead (a piece costs a descriptor and a request).
 const CUT_MIN: u64 = 2048;
@@ -1178,6 +1301,24 @@ impl<T: Transport> Drop for Mesh<T> {
 
 /// A card's entries for one exchange: ring its sender by `k_out`, wait for
 /// `k_in` arrivals and take them back off the count.
+/// Submit a card's exchange op: `entries` on its first unit, which only ring and wait on the
+/// card's credit words (fixed L1, `tt_isa::dm::credit_word`), never in `DATA`. Its record says
+/// so (`crate::l1::note_planned`, `DATA.base`): a capture holding it can then be planned for L1
+/// residency and keep a region (`Session::set_residency`), which an op of unknown layout refuses.
+fn signal_op<T: Transport>(
+    session: &mut Session<T>,
+    what: &'static str,
+    entries: Vec<[u32; 8]>,
+    desc: OpDesc,
+) -> std::result::Result<(), TensorError> {
+    let none = tt_isa::l1::DATA.base;
+    crate::l1::note_planned(crate::l1::Planned {
+        top: none,
+        need: none,
+    });
+    session.submit_jobs_on_first(vec![vec![Step::List { what, entries }]], desc)
+}
+
 fn exchange_entries(words: NocCoord<Noc0>, k_out: u32, k_in: u32) -> Vec<[u32; 8]> {
     let (x, y) = (words.x() as u32, words.y() as u32);
     let (bell, arrived) = (

@@ -17,6 +17,25 @@
 use crate::tensor::{stored_dims, DramRef};
 use crate::{Block, BlockMove};
 
+/// [`split_row_on`], kept on (`set_split_row` turns it off for a gate's comparison).
+static SPLIT_ROW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether a view is materialised as a spread row move or a read view where it is one
+/// ([`Strided::row_split`], [`Strided::row_prefix`]): on, kept on 2026-12-11
+/// (`docs/plans/inkling-codesign-loop.md` card B2, E3a retried: Inkling 2 Mini -4.28% one card,
+/// -4.16% two). Off only through [`set_split_row`], for gates comparing against the per-element
+/// repack (and the whole-tile copy of a prefix). Bit for bit either way: a move is bytes.
+pub(crate) fn split_row_on() -> bool {
+    SPLIT_ROW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Set [`split_row_on`] for this process: a gate's comparison with the per-element repack.
+/// Process-wide.
+#[doc(hidden)]
+pub fn set_split_row(on: bool) {
+    SPLIT_ROW.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// A view of `src`'s buffer, which is never itself a transposed view (a
 /// transpose is in the strides).
 #[derive(Clone, Debug)]
@@ -210,6 +229,93 @@ impl Strided {
             base: self.base,
             strides: out,
         })
+    }
+
+    /// The view's elements (a tensor of `from`) laid out as a tensor of `to` that is runs of one
+    /// source row in rows of `w` (attention's head split of a one-row projection, `[1, h hd]` as
+    /// `[h, hd]`, which changes the stored matrix; or each head's first `hd` columns of a row that
+    /// holds more, Qwen3.5's queries beside their gates; or one row of a multi-row result, as
+    /// one output row, Inkling's `mixed.narrow(2, q, 1)`): the `RowSplit` for
+    /// `Session::split_row`, where element `f` in row-major order is the source's `[at[0], at[1] +
+    /// (f / w) stride + f % w]`, `at[1]` on a tile, `to` stored `[rows, w]`, `w` and the stride
+    /// multiples of 16 (one row: the stride is `w`). `to` may be `from` (a view materialised as
+    /// itself) or a reshape of it no strides express. `None` for anything else.
+    pub(crate) fn row_split(
+        &self,
+        from: &[usize],
+        to: &[usize],
+    ) -> Option<tt_kernels::tensor::RowSplit> {
+        let [rows, w] = stored_dims(to)?;
+        let n = rows.checked_mul(w)?;
+        let [r0, c0] = self.base;
+        let [src_rows, src_cols] = self.src_dims();
+        if rows == 0
+            || w % 16 != 0
+            || c0 % 32 != 0
+            || r0 >= src_rows
+            || from.len() != self.strides.len()
+            || from.iter().try_fold(1usize, |n, &d| n.checked_mul(d)) != Some(n)
+        {
+            return None;
+        }
+        // The second row's first element sets the stride (one row has none: `w`); every element
+        // is then checked against it (as many as the source row holds at most: the span is inside
+        // it first).
+        let [r1, c1] = match rows {
+            1 => [r0, c0 + w],
+            _ => self.at(from, w),
+        };
+        let stride = c1.checked_sub(c0)?;
+        let s = tt_kernels::tensor::RowSplit {
+            at: [r0, c0],
+            rows,
+            w,
+            stride,
+        };
+        if r1 != r0
+            || stride < w
+            || stride % 16 != 0
+            || (rows - 1)
+                .checked_mul(stride)
+                .and_then(|x| x.checked_add(w + c0))
+                .is_none_or(|end| end > src_cols)
+        {
+            return None;
+        }
+        (0..n)
+            .all(|f| self.at(from, f) == [r0, c0 + (f / w) * stride + f % w])
+            .then_some(s)
+    }
+
+    /// The view as the first `rows` rows and `cols` columns from column `first` (on a tile) of a
+    /// source one tile row tall, in its own order: `(first, rows, cols)` for a read view of the
+    /// same slots (`DramTensor::read_view`), no copy. A padded vocabulary's logits narrowed to the
+    /// real one (`[1, 201024]` to `[1, 200058]`): a column prefix of one tile row, ragged where the
+    /// source is not, which no whole-tile move takes. `None` for anything else, the whole source
+    /// included ([`Strided::as_plain`]'s).
+    pub(crate) fn row_prefix(&self, shape: &[usize]) -> Option<(usize, usize, usize)> {
+        let [rows, cols] = stored_dims(shape)?;
+        let [r0, c0] = self.base;
+        let [src_rows, src_cols] = self.src_dims();
+        if src_rows > 32
+            || r0 != 0
+            || c0 % 32 != 0
+            || rows > src_rows
+            || c0 + cols > src_cols
+            || [rows, cols] == [src_rows, src_cols]
+            || shape.len() != self.strides.len()
+        {
+            return None;
+        }
+        let plain = plain_strides(shape);
+        // Rows down the source's rows, the last dimension along its columns: the source's
+        // row-major order, each row of the view one of the source's.
+        let ordered = shape
+            .iter()
+            .zip(&self.strides)
+            .zip(&plain)
+            .all(|((&n, s), p)| n == 1 || s == p);
+        ordered.then_some((c0, rows, cols))
     }
 
     /// Is a `[r, c]` block at `at` of the source one the card can read where
@@ -665,6 +771,93 @@ mod tests {
                 None => assert_eq!(to, vec![4, 48], "{from:?} -> {to:?} refused"),
             }
         }
+    }
+
+    #[test]
+    fn a_head_split_of_one_row_is_a_row_split_and_nothing_else_is() {
+        // Inkling's queries: `[1, 1, 24 128]` as `[1, 1, 24, 128]`, element `f` at column `f`.
+        let q = view(1, 3072, &[1, 1, 3072]);
+        let split = q.reshaped(&[1, 1, 3072], &[1, 1, 24, 128]).unwrap();
+        let shape = [1, 1, 24, 128];
+        let run = tt_kernels::tensor::RowSplit::run;
+        assert_eq!(split.row_split(&shape, &shape), Some(run([0, 0], 24, 128)));
+        assert!(elements(&split, &shape)
+            .iter()
+            .enumerate()
+            .all(|(f, &at)| at == [0, f]));
+        // Rows of 16 (the position state's `d_rel`), from a later tile, in a row of a taller source.
+        let mut v = view(4, 1024, &[1, 384]);
+        v.base = [3, 64];
+        let heads = v.reshaped(&[1, 384], &[1, 24, 16]).unwrap();
+        assert_eq!(
+            heads.row_split(&[1, 24, 16], &[1, 24, 16]),
+            Some(run([3, 64], 24, 16))
+        );
+        // Each head's first half of a row of two halves a head (Qwen3.5's queries beside their
+        // gates): rows of 128 at a stride of 256.
+        let qg = view(1, 4096, &[1, 1, 4096])
+            .reshaped(&[1, 1, 4096], &[1, 1, 16, 256])
+            .unwrap();
+        let mut q = qg.clone();
+        q.strides[3] = [0, 1];
+        assert_eq!(
+            q.row_split(&[1, 1, 16, 128], &[1, 1, 16, 128]),
+            Some(tt_kernels::tensor::RowSplit {
+                at: [0, 0],
+                rows: 16,
+                w: 128,
+                stride: 256
+            })
+        );
+        // A reshape no strides express: `[24, 128]`'s view as itself read as `[48, 64]`.
+        assert_eq!(
+            split.row_split(&shape, &[48, 64]),
+            Some(run([0, 0], 48, 64))
+        );
+        // Not: one row (a plain view), rows of 8, a start inside a tile, heads swapped first, a
+        // second source row, more than the source holds.
+        assert!(q.row_split(&[1, 1, 3072], &[1, 1, 3072]).is_none());
+        let narrow = q.reshaped(&[1, 1, 3072], &[1, 1, 384, 8]).unwrap();
+        assert!(narrow.row_split(&[1, 1, 384, 8], &[1, 1, 384, 8]).is_none());
+        let mut inside = split.clone();
+        inside.base = [0, 16];
+        assert!(inside
+            .row_split(&[1, 1, 23, 128], &[1, 1, 23, 128])
+            .is_none());
+        let swapped = split.swapped(2, 3);
+        assert!(swapped
+            .row_split(&[1, 1, 128, 24], &[1, 1, 128, 24])
+            .is_none());
+        let two = view(2, 256, &[2, 256])
+            .reshaped(&[2, 256], &[2, 2, 128])
+            .unwrap();
+        assert!(two.row_split(&[2, 2, 128], &[2, 2, 128]).is_none());
+        let mut late = split.clone();
+        late.base = [0, 32];
+        assert!(late.row_split(&shape, &shape).is_none());
+    }
+
+    #[test]
+    fn a_prefix_of_one_tile_row_is_a_read_view_and_nothing_else_is() {
+        // Inkling's logits: `[1, 201024]` narrowed to `[1, 200058]`.
+        let logits = view(1, 201_024, &[1, 201_024]);
+        assert_eq!(logits.row_prefix(&[1, 200_058]), Some((0, 1, 200_058)));
+        // Columns from a later tile, of the first rows of a source one tile row tall.
+        let mut v = view(5, 300, &[5, 300]);
+        v.base = [0, 64];
+        assert_eq!(v.row_prefix(&[3, 100]), Some((64, 3, 100)));
+        // Not: the whole source, a start inside a tile, rows from the second, a source taller
+        // than a tile row, the columns transposed.
+        assert!(logits.row_prefix(&[1, 201_024]).is_none());
+        let mut inside = logits.clone();
+        inside.base = [0, 7];
+        assert!(inside.row_prefix(&[1, 100]).is_none());
+        let mut second = v.clone();
+        second.base = [1, 0];
+        assert!(second.row_prefix(&[2, 100]).is_none());
+        assert!(view(40, 64, &[40, 64]).row_prefix(&[40, 50]).is_none());
+        let t = view(4, 64, &[4, 64]).swapped(0, 1);
+        assert!(t.row_prefix(&[50, 4]).is_none());
     }
 
     #[test]

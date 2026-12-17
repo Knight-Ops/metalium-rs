@@ -16,8 +16,10 @@ mod fw_size;
 mod gen_burn;
 mod gen_cfg;
 mod gen_isa;
+mod json;
 mod pin;
 mod pipeline_report;
+mod plan;
 mod ship;
 mod silicon;
 mod spec;
@@ -54,6 +56,10 @@ fn main() -> ExitCode {
         Some("conformance") => conformance::run(args),
         Some("bench") => silicon::bench(args),
         Some("bench-diff") => bench_diff::run(args),
+        Some("plan") => plan::run(args),
+        Some("plan-diff") => plan::diff(args),
+        Some("plan-fit") => plan::fit(args),
+        Some("plan-estimate") => plan::estimate(args),
         Some("fw-size") => fw_size::run(args),
         Some("pipeline-report") => pipeline_report::run(args),
         Some(other) => Err(format!("unknown task `{other}`\n\n{USAGE}")),
@@ -124,6 +130,16 @@ tasks:
   bench-diff <before.jsonl> <after.jsonl>
                           two bench collections side by side, each result's
                           ratio and whether it moved past its own spread
+  plan --filter <test> [options]
+                          build a model's traces on dummy cards (tt-dummy), no
+                          card touched, and write each trace's ops, footprint and
+                          digest to target/plan/<run>/; `cargo xtask plan --help`
+  plan-diff <before> <after>
+                          two plans op by op, then each trace's totals
+  plan-fit --plan <dir> --profile <dir>
+                          fit a plan's cost estimate to a card profile's ops.tsv
+  plan-estimate --cost <file> <plan>...
+                          plans' traces estimated with a plan-fit file, side by side
   fw-size [options]       each firmware image's bytes against its slot in every
                           shipped feature set, and the B mover's hot path;
                           `cargo xtask fw-size --help`

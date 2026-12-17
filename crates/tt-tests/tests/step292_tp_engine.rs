@@ -67,6 +67,11 @@
 //!   the oracle on ttsim's one-chip engine. **Negative controls:** a `K` half one tile off, card
 //!   1's rows doubled.
 //!
+//! * planned L1 residency on a mesh capture (`docs/plans/inkling-loop.md` C1): each card plans
+//!   its own capture, and a plan pass, its planned capture and the one applying the kept plan
+//!   replay the host's product bit for bit, what the exchanges move kept in GDDR. **Negative
+//!   control:** card 0's plan with its resident tensors at one offset replays wrong bits.
+//!
 //! The performance contract's BF16 results cannot run here (ttsim packs no BF16): its gate is
 //! silicon's (`silicon_tp_decode`). A BF16 cache by heads is gated here with BF16 rows uploaded.
 
@@ -584,6 +589,149 @@ fn traced_split_products_replay_as_fresh_runs() {
             assert_eq!(bits(&got[1]), bits(&want2), "round {round}: the second");
         }
         e.release_trace(trace);
+    });
+}
+
+/// Planned L1 residency on a mesh capture (`docs/plans/inkling-loop.md` C1): each card plans its
+/// own capture (a plan pass, then a capture applying it, then one applying the plan kept under its
+/// key), and the tensors the exchange moves stay in GDDR, where the E1s read and write them
+/// (`residency::Reason::Agent`): a column-split product, element-wise ops on its result, a
+/// row-parallel product (one exchange of its partials) and a scale, three times over, each replay
+/// the host's product bit for bit. The exchanges move the engine's gather reserve, which a plan
+/// pass that grew it and the capture after it both see outside the capture; a capture's own tensor
+/// an exchange moves is kept in GDDR (`residency::tests::tensors_an_agent_moves_stay_in_gddr`).
+/// Before the reserve was left out of the capture's log, the planned capture found op 0 moving
+/// other tensors than its plan pass, queued nothing more, and its first exchange never sent.
+/// **Control:** card 0's plan with every resident tensor at one offset
+/// (`Session::probe_mutate_plan`) replays wrong bits.
+#[test]
+fn a_planned_mesh_capture_keeps_what_the_exchanges_move_in_gddr() {
+    use tt_kernels::kind;
+    use tt_kernels::residency::{Place, Reason};
+    with_engine(12, 1024, |e| {
+        e.set_residency(tt_kernels::session::RESIDENCY_REGION)
+            .unwrap();
+        let (m, k0, k, n, unit) = (1, 64, 256, 96, 64);
+        let (wc, w) = (integers(71, k0 * k), integers(72, k * n));
+        let x = e.upload(&integers(70, m * k0), m, k0).unwrap();
+        let c = e.upload(&wc, k0, k).unwrap();
+        e.place_split(c, 1, &[(k, unit)]).unwrap();
+        let b = e.upload(&w, k, n).unwrap();
+        e.place_split(b, 0, &[(k, unit)]).unwrap();
+        // Three times over, so the first passes' exchanged buffers are freed inside the capture (a
+        // freed destination waits two exchanges, `a_freed_destination_waits_two_exchanges`), as a
+        // model's are: the last pass's result is the output.
+        let graph = |e: &mut E<'_>| -> BufferId {
+            let mut last: Option<BufferId> = None;
+            for _ in 0..3 {
+                let (y, _) = e.matmul_dram(x, false, c, false).unwrap();
+                // `h` is still to be read when `h2` is written: 1.5 y.
+                let (h, _) = e.eltwise(kind::MUL_SCALAR, 0.5, y, None).unwrap();
+                let (h2, _) = e.eltwise(kind::MUL_SCALAR, 2.0, h, None).unwrap();
+                let (h3, _) = e.eltwise(kind::ADD, 0.0, h2, Some(h)).unwrap();
+                let before = e.exchanges();
+                let (z, _) = e.matmul_dram(h3, false, b, false).unwrap();
+                assert_eq!(e.exchanges() - before, 1, "one exchange, the partials'");
+                let (o, _) = e.eltwise(kind::MUL_SCALAR, 0.25, z, None).unwrap();
+                for id in [y, h, h2, h3, z].into_iter().chain(last) {
+                    e.free(id);
+                }
+                last = Some(o);
+            }
+            last.expect("three passes")
+        };
+        let check = |e: &mut E<'_>, trace: u64, o: BufferId, what: &str| {
+            for round in 0..3u64 {
+                let a = integers(80 + round, m * k0);
+                let run = e
+                    .run_generic_trace(
+                        trace,
+                        &[(x, InputPayload::F32(a.clone()))],
+                        &[(o, OutputKind::F32)],
+                    )
+                    .unwrap();
+                let y: Vec<f32> = host_matmul(&a, &wc, m, k0, k)
+                    .iter()
+                    .map(|v| v * 1.5)
+                    .collect();
+                let want: Vec<f32> = host_matmul(&y, &w, m, k, n)
+                    .iter()
+                    .map(|v| v * 0.25)
+                    .collect();
+                let Some(OutputPayload::F32(got)) = run.outputs.into_iter().next() else {
+                    panic!("an F32 output");
+                };
+                assert_eq!(bits(&got), bits(&want), "{what}, round {round}");
+            }
+        };
+
+        e.begin_trace_planning().unwrap();
+        let o = graph(e);
+        let pass = e.end_trace().unwrap();
+        assert!(e.has_pending_plan().unwrap(), "a card planned its capture");
+        let applied = e
+            .mesh()
+            .card(0)
+            .probe_last_plan()
+            .expect("card 0 planned its capture");
+        let (g, p) = (&applied.graph, &applied.plan);
+        // What the exchanges move is the engine's gather reserve, allocated outside the
+        // capture (`Session::empty_outside_pool`), or else marked and kept in GDDR.
+        for t in (0..g.tensors.len()).filter(|&t| g.tensors[t].agent) {
+            assert_eq!(p.place[t], Place::Gddr(Reason::Agent), "tensor {t}");
+            assert!(!p.dropped.contains(&t), "tensor {t}'s writes kept");
+        }
+        assert!(p.resident().count() > 0, "something else is resident");
+        // Control: card 0's plan with every resident tensor at one offset, each written onto
+        // others still to be read.
+        assert!(e.mesh().card(0).probe_mutate_plan(|g, plan| {
+            for place in plan.place.iter_mut() {
+                if let Place::Resident { offset, .. } = place {
+                    *offset = 0;
+                }
+            }
+            assert!(plan.check(g).is_err(), "the check took the overlaps");
+        }));
+        e.release_trace(pass);
+        e.free(o);
+        assert!(
+            e.begin_trace_planned(0x0c0).unwrap(),
+            "the mutated plan applied"
+        );
+        let o = graph(e);
+        let bad = e.end_trace().unwrap();
+        let caught =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(e, bad, o, "mutated")));
+        assert!(
+            caught.is_err(),
+            "control: resident tensors written onto each other changed nothing"
+        );
+        e.release_trace(bad);
+        e.free(o);
+
+        e.begin_trace_planning().unwrap();
+        let o = graph(e);
+        let pass = e.end_trace().unwrap();
+        assert!(e.has_pending_plan().unwrap());
+        e.release_trace(pass);
+        e.free(o);
+
+        let key = 0x0c1;
+        assert!(e.begin_trace_planned(key).unwrap(), "the plan applied");
+        let o = graph(e);
+        let planned = e.end_trace().unwrap();
+        check(e, planned, o, "planned");
+        e.release_trace(planned);
+        e.free(o);
+
+        assert!(e.begin_trace_cached(key).unwrap(), "the plan kept");
+        let o = graph(e);
+        let cached = e.end_trace().unwrap();
+        check(e, cached, o, "cached");
+        e.release_trace(cached);
+        for id in [o, x, c, b] {
+            e.free(id);
+        }
     });
 }
 

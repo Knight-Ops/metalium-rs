@@ -1,0 +1,59 @@
+date	run	git	config	kind	label	arm	purpose	env	step_ms	p10	p90	n	verdict	log
+2026-12-15 03:19	1797304746	e08d5215a21e		gate	step325_delta_rule		gate set light						PASS	target/perfloop/gates-light/step325_delta_rule.log
+2026-12-15 03:35	1797305357	e08d5215a21e	two	abba	delta-rule	B	slice A: the delta rule as one op, decode and chunks		62.689	62.513	63.083	93	PASS	target/perfloop/delta-rule/two-B-abba.log
+2026-12-15 03:43	1797305756	e08d5215a21e	two	abba	delta-rule	A	slice A: the delta rule as one op, decode and chunks	TT_DELTA_RULE=0	72.471	72.303	72.651	93	PASS	target/perfloop/delta-rule/two-A-abba.log
+2026-12-15 03:51	1797306228	e08d5215a21e	two	abba	delta-rule	A	slice A: the delta rule as one op, decode and chunks	TT_DELTA_RULE=0	72.568	72.335	72.737	93	PASS	target/perfloop/delta-rule/two-A-abba-2.log
+2026-12-15 03:57	1797306694	e08d5215a21e	two	abba	delta-rule	B	slice A: the delta rule as one op, decode and chunks		62.664	62.514	62.783	93	PASS	target/perfloop/delta-rule/two-B-abba-2.log
+2026-12-15 03:58	1797307068	e08d5215a21e	l4	abba	delta-rule	B	slice A: the delta rule as one op, decode and chunks		8.775	8.752	8.978	186	PASS	target/perfloop/delta-rule/l4-B-abba.log
+2026-12-15 03:59	1797307114	e08d5215a21e	l4	abba	delta-rule	A	slice A: the delta rule as one op, decode and chunks	TT_DELTA_RULE=0	9.758	9.709	9.819	186	PASS	target/perfloop/delta-rule/l4-A-abba.log
+2026-12-15 04:00	1797307164	e08d5215a21e	l4	abba	delta-rule	A	slice A: the delta rule as one op, decode and chunks	TT_DELTA_RULE=0	9.858	9.804	9.939	186	PASS	target/perfloop/delta-rule/l4-A-abba-2.log
+2026-12-15 04:01	1797307215	e08d5215a21e	l4	abba	delta-rule	B	slice A: the delta rule as one op, decode and chunks		8.800	8.769	8.861	186	PASS	target/perfloop/delta-rule/l4-B-abba-2.log
+2026-12-15 05:09	1797310948	e08d5215a21e	two	bench	ngram-cold		slice B bound: cold n-gram rows	TT_PROBE_NGRAM_COLD=1	62.744	62.587	63.165	93	PASS	target/perfloop/ngram-cold/two-bench.log
+2026-12-15 05:09	1797311346	e08d5215a21e	l4	bench	ngram-cold		slice B bound: cold n-gram rows	TT_PROBE_NGRAM_COLD=1	8.908	8.770	9.086	186	PASS	target/perfloop/ngram-cold/l4-bench.log
+2026-12-15 05:32	1797312659	e08d5215a21e	l4	profile	ngram-profile		slice B bound: host inputs, the window before the PLE		125.666	108.951	155.716	186	PASS	target/perfloop/ngram-profile/l4-profile.log
+2026-12-15 15:15	1797347642	baa8e5738be4		gate	step305_qwen4		gate set slice						FAIL	target/perfloop/gates-slice/step305_qwen4.log
+2026-12-15 15:19	1797347779	baa8e5738be4		gate	qwen4_four_layers		gate set slice						PASS	target/perfloop/gates-slice/qwen4_four_layers.log
+2026-12-15 15:26	1797348000	baa8e5738be4		gate	step263_qwen35_traced		gate set slice						PASS	target/perfloop/gates-slice/step263_qwen35_traced.log
+2026-12-15 15:29	1797348377	baa8e5738be4		gate	step260_qwen35		gate set slice						FAIL	target/perfloop/gates-slice/step260_qwen35.log
+2026-12-15 16:12	1797350656	5bb536318f3c	two	abba	prompt-prefetch	B	slice B': a cold prompt's n-gram rows prefetched (target: the cold prefill)	TT_PROBE_NGRAM_COLD=1	59.624	59.028	62.005	93	PASS	target/perfloop/prompt-prefetch/two-B-abba.log
+2026-12-15 16:18	1797351148	5bb536318f3c	two	abba	prompt-prefetch	A	slice B': a cold prompt's n-gram rows prefetched (target: the cold prefill)	TT_PROBE_NGRAM_COLD=1 TT_NGRAM_PREFETCH=0	59.378	59.092	61.437	93	PASS	target/perfloop/prompt-prefetch/two-A-abba.log
+2026-12-15 16:25	1797351528	5bb536318f3c	two	abba	prompt-prefetch	A	slice B': a cold prompt's n-gram rows prefetched (target: the cold prefill)	TT_PROBE_NGRAM_COLD=1 TT_NGRAM_PREFETCH=0	59.067	58.960	59.328	93	PASS	target/perfloop/prompt-prefetch/two-A-abba-2.log
+2026-12-15 16:31	1797351910	5bb536318f3c	two	abba	prompt-prefetch	B	slice B': a cold prompt's n-gram rows prefetched (target: the cold prefill)	TT_PROBE_NGRAM_COLD=1	59.179	59.016	59.360	93	PASS	target/perfloop/prompt-prefetch/two-B-abba-2.log
+2026-12-15 16:32	1797352340	baa8e5738be4+dirty		gate	step12_mnist		gate set full						PASS	target/perfloop/gates-full/step12_mnist.log
+2026-12-15 16:40		baa8e5738be4+dirty		gate	conformance		gate set full						PASS	target/perfloop/gates-full/conformance.log
+2026-12-15 18:21	1797358919	baa8e5738be4+dirty		gate	step305_qwen4		slice A landing: rerun after the report fix (delta rule charges its uploads), card reset first						PASS 4/4	target/silicon/1797358919.log
+2026-12-15 18:25	1797359106	baa8e5738be4+dirty		gate	step260_qwen35		slice A landing: rerun after the report fix						PASS 2/2	target/silicon/1797359106.log
+2026-12-16 00:38	1797380944	7385a4d4520e	two	abba	deal-hashed	B	6.9: ops dealt from a segment's hashed start unit (router branch, row_products on)	TT_DEAL_HASHED=1	59.398	59.162	63.017	93	PASS	target/perfloop/deal-hashed/two-B-abba.log
+2026-12-16 00:46	1797381482	7385a4d4520e	two	abba	deal-hashed	A	6.9: ops dealt from a segment's hashed start unit (router branch, row_products on)	TT_DEAL_HASHED=0	58.939	58.784	59.039	93	PASS	target/perfloop/deal-hashed/two-A-abba.log
+2026-12-16 00:53	1797381986	7385a4d4520e	two	abba	deal-hashed	A	6.9: ops dealt from a segment's hashed start unit (router branch, row_products on)	TT_DEAL_HASHED=0	58.851	58.674	60.726	93	PASS	target/perfloop/deal-hashed/two-A-abba-2.log
+2026-12-16 01:00	1797382409	7385a4d4520e	two	abba	deal-hashed	B	6.9: ops dealt from a segment's hashed start unit (router branch, row_products on)	TT_DEAL_HASHED=1	59.074	58.959	59.529	93	PASS	target/perfloop/deal-hashed/two-B-abba-2.log
+2026-12-16 04:01	1797393718	7c88784		gate	step305_qwen4		6.10: spread on refusal; traced QSA refused crowded, retried spread						PASS 6/6	target/silicon/1797393718.log
+2026-12-16 04:08	1797394121	7c88784		gate	step324_route::products		6.10: spread on refusal						PASS 5/5	target/silicon/1797394121.log
+2026-12-16 09:43	1797414185	f47036f		bench	long-context		6.11: 8,192 cache, 1,024/3,968/8,000 prompts; Step(4096) refused, IntoRegion (sort memo)						FAIL	target/silicon/1797414185.log
+2026-12-16 09:56	1797415011	b9f5f45		bench	long-context		6.11: after the sort fix; Step(4096) refused scattered on card 1, as text, not retried						FAIL	target/silicon/1797415011.log
+2026-12-16 10:37	1797417458	85e6cc7		bench	long-context		6.11: typed mesh refusals retried; all traces fit but Chunk{16,8192}, crowded spread						FAIL	target/silicon/1797417458.log
+2026-12-16 10:55	1797418553	85e6cc7	two	bench	long-context		6.11: 4,096 cache, chunks of 16, 1,024 and 3,968 prompts, 128 new	TT_GEN_MAX_LEN=4096 TT_GEN_CONTEXTS=1024,3968	59.472	59.321	59.842	62	PASS	target/silicon/1797418553.log
+2026-12-16 11:10	1797419455	85e6cc7	two	bench	long-context		6.11: 8,192 cache, chunks of 8, 8,000 prompt, 128 new	TT_GEN_MAX_LEN=8192 TT_GEN_CHUNKS=8 TT_GEN_CONTEXTS=8000	59.517	59.317	59.623	62	PASS	target/silicon/1797419455.log
+2026-12-16 11:27	1797420472	85e6cc7	two	profile	long-context		6.11: profile, 4,096 cache, 3,968 prompt						PASS	target/silicon/1797420472.log
+2026-12-16 15:16	1797434216	51ae3f0		gate	step305		6.12: card wedged by a killed run (host DMA descriptor 1 did not finish); cards reset						FAIL	target/silicon/1797434216.log
+2026-12-16 15:22	1797434560	51ae3f0	two	gate	silicon_tp_qwen4		6.12: the same wedge, before the reset						FAIL	target/silicon/1797434560.log
+2026-12-16 15:27	1797434871	51ae3f0		gate	step305		6.12: Chunk{16,128} refused twice as scattered, spread never tried (the refusal's type)						FAIL	target/silicon/1797434871.log
+2026-12-16 15:31	1797435093	51ae3f0	two	gate	silicon_tp_qwen4		6.12: four layers bit for bit, whole model against transformers, 4/4						PASS	target/silicon/1797435093.log
+2026-12-16 16:16	1797437794	0fe8d06		gate	step305		6.12: room_refusal fix, 6/6						PASS	target/silicon/1797437794.log
+2026-12-16 16:24	1797438293	0fe8d06	two	bench	long-context	B	6.12: pooled-key cache in every pass, 4,096 cache	TT_GEN_MAX_LEN=4096 TT_GEN_CHUNKS=16 TT_GEN_PREFIXES=2048 TT_GEN_STEPS=64,2048 TT_GEN_CONTEXTS=1024,3968	60.097	59.905	60.503	62	PASS	target/silicon/1797438293.log
+2026-12-16 16:38	1797439108	0fe8d06	two	bench	long-context	B	6.12: pooled-key cache in every pass, 8,192 cache	TT_GEN_MAX_LEN=8192 TT_GEN_CHUNKS=8 TT_GEN_PREFIXES= TT_GEN_STEPS=64 TT_GEN_CONTEXTS=8000	60.198	60.119	60.290	62	PASS	target/silicon/1797439108.log
+2026-12-16 16:52	1797439975	7e44907	two	bench	long-context	A	6.12: before the cache, 4,096 cache	TT_GEN_MAX_LEN=4096 TT_GEN_CHUNKS=16 TT_GEN_PREFIXES=2048 TT_GEN_STEPS=64,2048 TT_GEN_CONTEXTS=1024,3968	59.224	59.168	59.304	62	PASS	target/silicon/1797439975.log
+2026-12-16 17:07	1797440834	7e44907	two	bench	long-context	A	6.12: before the cache, 8,192 cache	TT_GEN_MAX_LEN=8192 TT_GEN_CHUNKS=8 TT_GEN_PREFIXES= TT_GEN_STEPS=64 TT_GEN_CONTEXTS=8000	59.623	59.514	59.720	62	PASS	target/silicon/1797440834.log
+2026-12-16 17:23	1797441802	0fe8d06	two	bench	long-context	C	6.12: Chunk{16,8192} fits; 8,000 prefill 211.6 s	TT_GEN_MAX_LEN=8192 TT_GEN_CHUNKS=16 TT_GEN_PREFIXES= TT_GEN_STEPS=64 TT_GEN_CONTEXTS=8000	60.089	59.935	60.153	62	PASS	target/silicon/1797441802.log
+2026-12-16 17:44	1797443050	a6d2d61		gate	step305		6.12 fallback: 6/6						PASS	target/silicon/1797443050.log
+2026-12-16 17:51	1797443466	a6d2d61	two	bench	long-context	B'	6.12 fallback: group keys in selecting passes, caught up once, 4,096 cache	TT_GEN_MAX_LEN=4096 TT_GEN_CHUNKS=16 TT_GEN_PREFIXES=2048 TT_GEN_STEPS=64,2048 TT_GEN_CONTEXTS=1024,3968	59.388	59.176	59.545	62	PASS	target/silicon/1797443466.log
+2026-12-16 18:04	1797444257	a6d2d61	two	bench	long-context	B'	6.12 fallback, 8,192 cache	TT_GEN_MAX_LEN=8192 TT_GEN_CHUNKS=8 TT_GEN_PREFIXES= TT_GEN_STEPS=64 TT_GEN_CONTEXTS=8000	59.589	59.396	59.710	62	PASS	target/silicon/1797444257.log
+2026-12-16 18:18	1797445101	7e44907	two	bench	long-context	A	6.12 fallback guard, 4,096 cache	TT_GEN_MAX_LEN=4096 TT_GEN_CHUNKS=16 TT_GEN_PREFIXES=2048 TT_GEN_STEPS=64,2048 TT_GEN_CONTEXTS=1024,3968	59.445	59.344	59.906	62	PASS	target/silicon/1797445101.log
+2026-12-16 18:32	1797445957	a6d2d61	two	gate	silicon_tp_qwen4		6.12 fallback: 4/4						PASS	target/silicon/1797445957.log
+2026-12-16 23:37	1797463477	ae3eae8	two	bench	long-context	B	6.13a WY blocks of 64 (16 in a chunk), 8,192 cache: prefill 8,000 188.78 s	TT_GEN_MAX_LEN=8192 TT_GEN_CHUNKS=16 TT_GEN_PREFIXES= TT_GEN_STEPS=64 TT_GEN_CONTEXTS=8000	59.848	59.367	60.157	62	PASS	target/silicon/1797463477.log
+2026-12-16 23:51	1797464271	ae3eae8	two	bench	long-context	B	6.13a WY blocks of 64, 4,096 cache: prefill 3,968 71.70 s, 1,024 17.57 s	TT_GEN_MAX_LEN=4096 TT_GEN_CHUNKS=16 TT_GEN_PREFIXES=2048 TT_GEN_STEPS=64,2048 TT_GEN_CONTEXTS=1024,3968	59.249	59.151	59.538	62	PASS	target/silicon/1797464271.log
+2026-12-17 00:04	1797465109	e457027	two	bench	long-context	A	6.13a token op, 8,192 cache: prefill 8,000 211.60 s	TT_GEN_MAX_LEN=8192 TT_GEN_CHUNKS=16 TT_GEN_PREFIXES= TT_GEN_STEPS=64 TT_GEN_CONTEXTS=8000	59.444	59.332	59.772	62	PASS	target/silicon/1797465109.log
+2026-12-17 00:17	1797465891	e457027	two	bench	long-context	A	6.13a token op, 4,096 cache: prefill 3,968 82.93 s, 1,024 20.48 s	TT_GEN_MAX_LEN=4096 TT_GEN_CHUNKS=16 TT_GEN_PREFIXES=2048 TT_GEN_STEPS=64,2048 TT_GEN_CONTEXTS=1024,3968	59.441	59.274	59.535	62	PASS	target/silicon/1797465891.log
+2026-12-17 00:39	1797466694	ae3eae8	two	gate	silicon_tp_qwen4		6.13a WY blocks of 64: four layers pass; whole model PCC 0.987045 < 0.98734 floor (top-1 96.88%)						FAIL	target/silicon/1797466694.log
+2026-12-17 01:59	1797470365	91db4b1	two	gate	silicon_tp_qwen4		6.13a WY blocks of 4: whole model PCC 0.991374 >= 0.98734, top-1 96.09%		58.94			31	PASS	target/silicon/1797470365.log
+2026-12-17 02:14	1797472780	91db4b1	two	bench	long-context	B	6.13a WY blocks of 4, 8,192 cache: prefill 8,000 247.61 s (+17.0% on the token op): killed	TT_GEN_MAX_LEN=8192 TT_GEN_CHUNKS=16 TT_GEN_PREFIXES= TT_GEN_STEPS=64 TT_GEN_CONTEXTS=8000	59.584	59.418	59.700	62	PASS	target/silicon/1797472780.log

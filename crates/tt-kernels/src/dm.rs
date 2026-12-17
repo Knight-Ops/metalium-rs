@@ -371,6 +371,15 @@ impl<N: NocId> DataMover<N> {
                 env("TT_STREAM_CAP_BF16", dm::STREAM_CAP_BF16_DEFAULT),
             );
             d.write32(w, tile, mover.at(dm::STREAM_CAP), caps)?;
+            // Split barriers (`dm::SPLIT_BARRIERS`, on by default); a session re-applies its own
+            // setting.
+            d.write32(
+                w,
+                tile,
+                mover.at(dm::SPLIT_BARRIERS),
+                u32::from(SPLIT_BARRIERS_DEFAULT),
+            )?;
+            d.write32(w, tile, mover.at(dm::SPLIT_EARLY), 0)?;
         }
         let status_at = mover.mailbox + offset::STATUS;
         d.write32(w, tile, status_at, 0)?;
@@ -533,6 +542,30 @@ impl<N: NocId> DataMover<N> {
     /// feature): what profiling needs.
     pub fn stamps(&self) -> bool {
         self.caps & dm::caps::STAMPS != 0
+    }
+
+    /// Split each barrier from this mover's next list (`tt_isa::dm::SPLIT_BARRIERS`): arrive at
+    /// once, and wait only before the first later entry that is not its own control. Only RISCV
+    /// B's image without stamps has it; NC's and the `profile` image ignore it.
+    pub fn set_split_barriers<T: Transport>(
+        &self,
+        d: &mut Device<T>,
+        w: &Window,
+        on: bool,
+    ) -> Result<()> {
+        d.write32(
+            w,
+            self.tile,
+            self.mover.at(dm::SPLIT_BARRIERS),
+            u32::from(on),
+        )?;
+        Ok(())
+    }
+
+    /// How many entries this mover has run under a split barrier since it started
+    /// (`tt_isa::dm::SPLIT_EARLY`, wrapping): RISCV B's, for gates.
+    pub fn split_early<T: Transport>(&self, d: &mut Device<T>, w: &Window) -> Result<u32> {
+        Ok(d.read32(w, self.tile, self.mover.at(dm::SPLIT_EARLY))?)
     }
 
     /// Issue this mover's GDDR reads through the fast path from its next list
@@ -1288,6 +1321,11 @@ pub fn check_pair(entries: &[[u32; 8]]) -> std::result::Result<(), u32> {
     each(&entries[1..1 + readers], false)?;
     each(&entries[1 + readers..], true)
 }
+
+/// Split barriers from a mover's start (`tt_isa::dm::SPLIT_BARRIERS`): on (`docs/plans/inkling-loop.md`
+/// P0, kept 2026-12-09: -2.73% one card, -2.64% two). A session turns them off only for gates
+/// comparing the two (`Session::set_split_barriers`).
+pub const SPLIT_BARRIERS_DEFAULT: bool = true;
 
 #[cfg(test)]
 mod l1_writes {

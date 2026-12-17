@@ -182,12 +182,12 @@ fn four_layers_load_completely_and_reproduce_the_reference_implementation() {
     let dev = FlexDevice;
     let (model, loaded) =
         Qwen4::<Flex>::qwen4_35b_a3b(4, Precision::F32, &dev).unwrap_or_else(|e| panic!("{e}"));
-    // Three DeltaNets of 9 tensors and an attention layer of 6; in each layer two reads of 4
+    // Three DeltaNets of 9 tensors and an attention layer of 6 with its indexer's 3; in each layer two reads of 4
     // tensors and the MoE's router, shared expert (3) and its gate; the n-gram layer's 6; the
     // embedding table, the mixer's read (3) and the head.
     assert_eq!(
         loaded.applied,
-        3 * 9 + 6 + 4 * (8 + 5) + 6 + 5,
+        3 * 9 + (6 + 3) + 4 * (8 + 5) + 6 + 5,
         "{loaded:?}"
     );
     let left = |n: &str| {
@@ -195,7 +195,6 @@ fn four_layers_load_completely_and_reproduce_the_reference_implementation() {
             || n.starts_with("mtp.")
             || n.contains(".mlp.experts.")
             || n.contains(".ple.ple_embedding.")
-            || n.contains(".self_attn.indexer.")
             || n.strip_prefix("model.language_model.layers.")
                 .and_then(|r| r.split('.').next()?.parse::<usize>().ok())
                 .is_some_and(|i| i >= 4)
@@ -207,7 +206,7 @@ fn four_layers_load_completely_and_reproduce_the_reference_implementation() {
     );
 
     let ids: Vec<u32> = FRANCE.to_vec();
-    let mut state = model.state(64, DType::F32, &dev).unwrap();
+    let mut state = model.state(64, DType::F32, &dev);
     let h = QWEN4_35B_A3B.mixer.hidden;
     let mut worst = 0f32;
     let streams = model.streams_each(&ids, &mut state, &mut |i, x| {
@@ -234,7 +233,7 @@ fn four_layers_load_completely_and_reproduce_the_reference_implementation() {
     }
     eprintln!("largest stream difference from the reference: {worst:e}");
 
-    let mut state = model.state(64, DType::F32, &dev).unwrap();
+    let mut state = model.state(64, DType::F32, &dev);
     let logits = values(model.forward_all(&ids, &mut state));
     let vocab = QWEN4_35B_A3B.mixer.vocab;
     let last = &logits[(ids.len() - 1) * vocab..];
@@ -294,16 +293,16 @@ fn the_whole_model_reproduces_the_reference_implementation() {
     let (model, loaded) =
         Qwen4::<Flex>::qwen4_35b_a3b(QWEN4_35B_A3B.mixer.layers, Precision::F32, &dev)
             .unwrap_or_else(|e| panic!("{e}"));
-    // 30 DeltaNets of 9 tensors and 10 attention layers of 6; in each layer two reads of 4
+    // 30 DeltaNets of 9 tensors and 10 attention layers of 6 with their indexers' 3; in each layer two reads of 4
     // tensors and the MoE's 5; the n-gram layer's 6; the embedding, the mixer's read and the head.
     assert_eq!(
         loaded.applied,
-        30 * 9 + 10 * 6 + 40 * (8 + 5) + 6 + 5,
+        30 * 9 + 10 * (6 + 3) + 40 * (8 + 5) + 6 + 5,
         "{loaded:?}"
     );
 
     let ids: Vec<u32> = FRANCE.to_vec();
-    let mut state = model.state(64, DType::F32, &dev).unwrap();
+    let mut state = model.state(64, DType::F32, &dev);
     let logits = values(model.forward_all(&ids, &mut state));
     let vocab = QWEN4_35B_A3B.mixer.vocab;
     let last = &logits[(ids.len() - 1) * vocab..];
@@ -336,7 +335,7 @@ fn the_whole_model_reproduces_the_reference_implementation() {
         let n = case.continuation.len();
         let mut ids: Vec<u32> = case.prompt.iter().map(|&t| t as u32).collect();
         ids.extend(case.continuation[..n - 1].iter().map(|&t| t as u32));
-        let mut state = model.state(64, DType::F32, &dev).unwrap();
+        let mut state = model.state(64, DType::F32, &dev);
         let logits = values(model.forward_all(&ids, &mut state));
         let rows = logits.chunks(vocab).skip(case.prompt.len() - 1);
         for (i, ((row, top5), want)) in rows.zip(case.top5).zip(case.logits).enumerate() {
@@ -353,4 +352,210 @@ fn the_whole_model_reproduces_the_reference_implementation() {
     }
     eprintln!("the prompt set: largest top-5 logit difference from the reference {worst:e}");
     assert!(worst < 1e-3, "{worst}");
+}
+
+/// The cold-lookup probe (`TT_PROBE_NGRAM_COLD`) drops the table's rows from the page cache, and
+/// a lookup then reads the same bytes back from the SSD. It times what the host does before a
+/// replay can take its rows (ADR 0007): a decode step's 16 rows and a 16-token chunk's 256, cold
+/// and warm, with the hash made once (it was made again every step before 2026-12-15). Other
+/// processes mapping the shards keep their pages, so eviction is asserted only to reduce them.
+#[test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "needs --features tt-models/weights"
+)]
+fn the_cold_probe_evicts_the_rows_and_times_the_lookups() {
+    use std::time::Instant;
+    use tt_models::prompt_sets::qwen4_35b_a3b::CASES;
+    use tt_models::qwen4::ple::NgramRows;
+    let cfg = QWEN4_35B_A3B;
+    let t0 = Instant::now();
+    let hash = NgramHash::new(&cfg, 0);
+    let made = t0.elapsed();
+    let files = weights_files(QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
+    let table = NgramTable::open(&files, &cfg, &hash).unwrap_or_else(|e| panic!("{e}"));
+    let tokens: Vec<u32> = CASES
+        .iter()
+        .flat_map(|c| c.prompt.iter().chain(c.continuation))
+        .map(|&t| t as u32)
+        .take(64)
+        .collect();
+    let us = |t: Instant| t.elapsed().as_secs_f64() * 1e6;
+    // A decode step: one token's 16 rows, the context its predecessors leave.
+    let steps = |label: &str| {
+        let mut context = hash.context();
+        let mut times: Vec<f64> = tokens
+            .iter()
+            .map(|&token| {
+                let t = Instant::now();
+                let ids = hash.ids(&mut context, &[token]);
+                std::hint::black_box(table.lookup(&ids));
+                us(t)
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        eprintln!(
+            "{label}: a step's lookup median {:.1} us, p90 {:.1} us, max {:.1} us",
+            times[times.len() / 2],
+            times[times.len() * 9 / 10],
+            times[times.len() - 1]
+        );
+    };
+    let chunk = |label: &str| {
+        let t = Instant::now();
+        let ids = hash.ids(&mut hash.context(), &tokens[..16]);
+        std::hint::black_box(table.lookup(&ids));
+        eprintln!("{label}: a 16-token chunk's lookup {:.1} us", us(t));
+    };
+    let [before, after, all] = NgramRows::probe_evict(&table).unwrap().unwrap();
+    eprintln!("evicted: {before} -> {after} resident of {all} pages");
+    steps("cold");
+    steps("warm");
+    NgramRows::probe_evict(&table).unwrap();
+    chunk("cold");
+    chunk("warm");
+    eprintln!(
+        "the hash made: {:.1} us (once, at load)",
+        made.as_secs_f64() * 1e6
+    );
+    let [warm, evicted, _] = NgramRows::probe_evict(&table).unwrap().unwrap();
+    assert!(warm > 0, "the lookups left no page resident");
+    assert!(
+        evicted < warm,
+        "{warm} -> {evicted}: the probe evicted nothing"
+    );
+}
+
+/// `qwen4_reference.py --layers 4 --indexer-budget 16 --synthetic 64 --synthetic 300`: the ten most
+/// likely tokens and their logits after the synthetic prompts of 64 and 300 tokens, with a QSA
+/// budget of four groups (each query past 19 tokens attends to its four best complete groups and
+/// its tail; `transformers`' deterministic group choice, the module's tie rule).
+const QSA16_TOP10: [[usize; 10]; 2] = [
+    [
+        5732, 24590, 226922, 208877, 192763, 62450, 65040, 128419, 25172, 80619,
+    ],
+    [
+        100774, 161090, 1845, 5394, 2018, 116676, 127831, 8317, 122403, 136552,
+    ],
+];
+const QSA16_LOGITS: [[f32; 10]; 2] = [
+    [
+        2.41972, 2.40579, 2.40255, 2.39732, 2.36905, 2.36555, 2.34049, 2.32497, 2.29878, 2.29305,
+    ],
+    [
+        1.71323, 1.65049, 1.58784, 1.56345, 1.54213, 1.53485, 1.50661, 1.50180, 1.50144, 1.50049,
+    ],
+];
+
+/// The reference script's synthetic prompt of `n` ids.
+fn synthetic(n: usize) -> Vec<u32> {
+    (0..n as u32).map(|i| (1000 + 7919 * i) % 150_000).collect()
+}
+
+/// QSA past the dense range: the first four layers with the indexer's budget cut to 16 tokens, so
+/// the attention layer (3) selects from the 20th token, reproduce the reference's next-token
+/// logits after 64 and 300 tokens (a prompt at once, its keys and selections every query's own).
+#[test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "needs --features tt-models/weights"
+)]
+fn four_layers_select_keys_as_the_reference_implementation_does() {
+    let dev = FlexDevice;
+    let config = tt_models::qwen4::Qwen4Config {
+        indexer_budget: 16,
+        ..QWEN4_35B_A3B.with_layers(4)
+    };
+    assert_eq!(config.dense_limit(), 19);
+    let (model, _) = Qwen4::<Flex>::pretrained(
+        &config,
+        QWEN4_35B_A3B_MODEL,
+        &QWEN4_35B_A3B_FILES,
+        Precision::F32,
+        &dev,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let vocab = QWEN4_35B_A3B.mixer.vocab;
+    for (k, n) in [64usize, 300].into_iter().enumerate() {
+        let ids = synthetic(n);
+        let mut state = model.state(n, DType::F32, &dev);
+        let logits = values(model.forward(&ids, &mut state));
+        assert_eq!(logits.len(), vocab);
+        assert_eq!(
+            top10(&logits),
+            QSA16_TOP10[k],
+            "{n} tokens: the ten most likely"
+        );
+        let worst = QSA16_TOP10[k]
+            .iter()
+            .zip(QSA16_LOGITS[k])
+            .map(|(&i, want)| (logits[i] - want).abs())
+            .fold(0f32, f32::max);
+        eprintln!("{n} tokens: largest logit difference from the reference {worst:e}");
+        assert!(worst < 1e-3, "{n} tokens: {worst}");
+    }
+}
+
+/// `qwen4_reference.py --layers 4 --synthetic 2100`, the checkpoint's own budget (2,048 tokens):
+/// the last query attends to 512 of its 525 complete groups. `QSA_2100_DENSE` is the same with
+/// `--indexer-budget 4096` (every key): the selection moves these logits by up to 8.2e-4.
+const QSA_2100_TOP10: [usize; 10] = [
+    117053, 113033, 96041, 205393, 5090, 110092, 194434, 5597, 98187, 50666,
+];
+const QSA_2100_LOGITS: [f32; 10] = [
+    2.45065, 2.33140, 2.30960, 2.29443, 2.16617, 2.15960, 2.12265, 2.10735, 2.10120, 2.09548,
+];
+const QSA_2100_DENSE: [f32; 10] = [
+    2.45064, 2.33180, 2.31042, 2.29418, 2.16680, 2.16033, 2.12330, 2.10713, 2.10125, 2.09541,
+];
+
+/// QSA at the checkpoint's budget, 2,100 tokens. Over 2,100 tokens the host's token-by-token
+/// DeltaNet and the reference's chunked one drift ~2e-3 apart in these logits, more than the
+/// selection moves them, so what is held is the selection's own effect: the logits selected minus
+/// dense, on the host against the reference's. A host that selected nothing would miss it by
+/// 8.2e-4; this one misses by 2.8e-4 (2026-12-15), and the cause was measured: the last query's
+/// 512 groups are the reference's but one swap at the threshold (its 512th and 513th, groups 215
+/// and 413, scored 4.18415 and 4.18335 there, 0.02% apart, reordered by the host's scores'
+/// median 7.7e-4 relative drift). Held within 4e-4.
+#[test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "needs --features tt-models/weights"
+)]
+fn four_layers_select_keys_as_the_reference_does_at_the_checkpoints_budget() {
+    let dev = FlexDevice;
+    let ids = synthetic(2100);
+    let logits = |budget: usize| {
+        let config = tt_models::qwen4::Qwen4Config {
+            indexer_budget: budget,
+            ..QWEN4_35B_A3B.with_layers(4)
+        };
+        let (model, _) = Qwen4::<Flex>::pretrained(
+            &config,
+            QWEN4_35B_A3B_MODEL,
+            &QWEN4_35B_A3B_FILES,
+            Precision::F32,
+            &dev,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let mut state = model.state(ids.len(), DType::F32, &dev);
+        values(model.forward(&ids, &mut state))
+    };
+    let selected = logits(QWEN4_35B_A3B.indexer_budget);
+    let dense = logits(4096);
+    assert_eq!(top10(&selected), QSA_2100_TOP10, "the ten most likely");
+    let mut worst = 0f32;
+    let mut moved = 0f32;
+    for (k, &i) in QSA_2100_TOP10.iter().enumerate() {
+        let want = QSA_2100_LOGITS[k] - QSA_2100_DENSE[k];
+        let got = selected[i] - dense[i];
+        worst = worst.max((got - want).abs());
+        moved = moved.max(want.abs());
+    }
+    eprintln!("the selection's effect: largest {moved:e} (reference), host off by {worst:e}");
+    assert!(
+        moved > 5e-4,
+        "the reference's selection moves the logits: {moved}"
+    );
+    assert!(worst < 4e-4, "{worst}");
 }

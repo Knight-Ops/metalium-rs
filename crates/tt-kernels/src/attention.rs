@@ -108,6 +108,13 @@ pub enum Softmax {
     /// The sink is a softmax term with no value (attention sinks); the bias a per-row, per-position
     /// one (a relative-position bias, ALiBi). One head a job.
     BiasSink,
+    /// One block of a flash-style attention's keys ([`attention_partials`]): `s = q K_b^T * scale +
+    /// bias_b`, masked to `-inf`; `m = max(max_dim(s), -f32::MAX)`; `p = exp(s - m)`; `l = sum(p)`;
+    /// `o = p V_b`, unnormalized, with `m` and `l` written beside it for the combine. One head a job.
+    /// `row_mask`: each row its own mask row (a chunk's rows, each its own causal end), else one
+    /// row for every row. `tiled`: a job's rows one whole tile row (32 rows starting on a tile,
+    /// written to 32 such rows), read and written as whole tiles; else row by row, face rows.
+    BiasPartials { row_mask: bool, tiled: bool },
 }
 
 /// A [`Softmax::BiasSink`] job's extra operands, row for row with the queries: `bias` the
@@ -225,7 +232,7 @@ struct Slots {
 fn bytes_needed([kt, nt, dvt]: [usize; 3], g: usize, kv_slot: u64, softmax: Softmax) -> u64 {
     let extra = match softmax {
         Softmax::Clamped => 0,
-        Softmax::BiasSink => g * (nt + 4),
+        Softmax::BiasSink | Softmax::BiasPartials { .. } => g * (nt + 4),
     };
     (g * (kt + 2 * nt + 2 + dvt) + nt + extra) as u64 * TILE_SLOT
         + (g * (kt * nt + nt * dvt)) as u64 * kv_slot
@@ -243,7 +250,7 @@ fn slot_at(base: u64, n: usize) -> u64 {
 fn plan_slots(tiles: [usize; 3], g: usize, kv_slot: u64, softmax: Softmax) -> Option<Slots> {
     let [kt, nt, dvt] = tiles;
     let arena = crate::l1::arena();
-    let sinks = softmax == Softmax::BiasSink;
+    let sinks = softmax != Softmax::Clamped;
     if g == 0 || (sinks && g != 1) || bytes_needed(tiles, g, kv_slot, softmax) > arena.len() {
         return None;
     }
@@ -313,6 +320,18 @@ pub fn fits_with([m, d, l, dv]: [usize; 4], r0: usize, kv: Elem, softmax: Softma
         return false;
     };
     let tiles = [d / 32, l / 32, dv / 32];
+    // Each row's own mask row: two face rows a row and tile, as its bias.
+    let (row_mask_reads, tiled) = match softmax {
+        Softmax::BiasPartials { row_mask, tiled } => (
+            if row_mask && !tiled {
+                2 * m * tiles[1]
+            } else {
+                0
+            },
+            tiled,
+        ),
+        _ => (0, false),
+    };
     m >= 1
         && r0 + m <= 32
         && d % 32 == 0
@@ -321,11 +340,14 @@ pub fn fits_with([m, d, l, dv]: [usize; 4], r0: usize, kv: Elem, softmax: Softma
         && d > 0
         && l > 0
         && dv > 0
-        && 4 * m * tiles[2] <= MAX_ROW_WRITES
+        // A tile row's job writes whole tiles, a few runs, no rows.
+        && ((tiled && m == 32) || 4 * m * tiles[2] <= MAX_ROW_WRITES)
         && plan_slots(tiles, 1, route.b_slot(), softmax).is_some()
         && reduce::plan_layout(1, tiles[1]).is_ok()
         && (softmax == Softmax::Clamped
-            || 2 * m * tiles[0] + m * (2 * tiles[1] + 2) + 16 <= tt_isa::dm::LIST_MAX as usize)
+            || (tiled && m == 32)
+            || 2 * m * tiles[0] + m * (2 * tiles[1] + 2) + row_mask_reads + 16
+                <= tt_isa::dm::LIST_MAX as usize)
 }
 
 /// Most entries a job's first block may gather: well inside a list (`tt_isa::dm::LIST_MAX`),
@@ -638,6 +660,60 @@ fn build_kernels(
         })
         .collect();
     let pv = matmul_step(pv, [1, nt, g * dvt], false)?;
+    if let Softmax::BiasPartials { row_mask, .. } = softmax {
+        let mask_bcast = if row_mask {
+            Broadcast::None
+        } else {
+            Broadcast::Row
+        };
+        // One head: the steps `tt_models::attention_sinks::attention_sinks_flash`'s block part
+        // runs, on the same values in the same order; `P` is the exponentials, in `s`.
+        let one = |kind, scalars, bcast, a, out| sfpu_on(kind, scalars, bcast, nt, a, out);
+        let none = None;
+        let pv_s = (0..dvt)
+            .map(|j| OutputTile {
+                pairs: (0..nt)
+                    .map(|kk| (slot(at.s, kk), kv(at.v, kk * dvt + j)))
+                    .collect(),
+                out: slot(at.o, j) + TILE_DATA,
+            })
+            .collect();
+        return Ok(vec![
+            qk,
+            one(
+                crate::kind::MUL_SCALAR,
+                [scale, 0.0],
+                Broadcast::None,
+                [Some(at.s), none, none],
+                at.t,
+            )?,
+            one(
+                crate::kind::ADD,
+                [0.0, 0.0],
+                Broadcast::None,
+                [Some(at.t), Some(at.bias), none],
+                at.s,
+            )?,
+            one(
+                kind_sfpu::MASK_FILL,
+                [f32::NEG_INFINITY, 0.0],
+                mask_bcast,
+                [Some(at.s), Some(at.mask), none],
+                at.t,
+            )?,
+            // The block's maximum, clamped below at `-f32::MAX` (a block all masked: `p` 0, not NaN).
+            reduce_step(ReduceOp::Max, Some(-f32::MAX), at.t, at.max)?,
+            one(
+                kind_sfpu::SUB_EXP,
+                [0.0, 0.0],
+                Broadcast::Col,
+                [Some(at.t), Some(at.max), none],
+                at.s,
+            )?,
+            reduce_step(ReduceOp::Sum, None, at.s, at.sum)?,
+            matmul_step(pv_s, [1, nt, dvt], false)?,
+        ]);
+    }
     if softmax == Softmax::BiasSink {
         // One head (`plan_slots`). Each step the op a model's composition runs, on the same
         // values in the same order.
@@ -1229,6 +1305,469 @@ pub fn attention_rows_into(
                 "attention_rows",
                 [q, k, v, mask],
                 [&out].into_iter().chain(twin),
+            ),
+            out,
+            jobs,
+        }),
+        Err(e) => {
+            alloc.free(&out.placement);
+            Err(e)
+        }
+    }
+}
+
+/// One block of one key/value head for [`attention_partials`]: `q`, the first of its query rows
+/// (row `r` at `q + [r, 0]`); `k` and `v`, the first of its block's keys and values; `c0`, the
+/// block's first column in the bias and the mask; `o`, where its row `r` goes in the result,
+/// `o + (r / t) stride + r % t` for the [`attention_partials`] call's `[t, stride]`; `row`, its
+/// first row's mask row (row `r`'s is `(row + r) % mask rows`; with one mask row, zero); `block`,
+/// with the call's `index`, the register (`0..32`) of the index tensor's row 0 naming the block of
+/// `lb` positions the card reads (`record::GATHER_INDEXED`): `k` and `v` are then the head's block
+/// 0 (its keys' and values' first row and column; the index's `bound` blocks from there lie in
+/// them), and the bias and mask columns from `c0` the block's (the model's window coordinates).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BlockItem {
+    pub q: [usize; 2],
+    pub k: [usize; 2],
+    pub v: [usize; 2],
+    pub c0: usize,
+    pub o: usize,
+    pub row: usize,
+    pub block: Option<u32>,
+}
+
+/// The columns of an [`attention_partials`] result past `dv`: the block's maximum `m` at column
+/// `dv`, its sum `l` at `dv + 32` (each the first column of its own tile).
+pub const PARTIALS_EXTRA: usize = 64;
+
+/// Whether a partials job reads each row its own mask row (`Broadcast::None` in its programs): a
+/// mask of more than one row, and in a job of face rows a mask of one too (each row reading row
+/// 0), so that a decode step's jobs and a chunk's run the same programs (one cache's worth for
+/// both: Inkling's chunk capture beside its step traces filled a unit's program cache with two
+/// sets, run `1797364311`). A tile row's job broadcasts a one-row mask.
+pub fn partials_row_mask(mask_rows: usize, tiled: bool) -> bool {
+    mask_rows > 1 || !tiled
+}
+
+/// The rows a partials job's programs compute for its `m`: the matmul's live rows (8, 16 or 32),
+/// so jobs of any `m` in one class share programs ([`partials_row_mask`]). Each row's arithmetic is
+/// its own; rows past `m` are computed on what their slots hold and never written.
+fn partials_rows(m: usize) -> usize {
+    match LiveRows::for_rows(m) {
+        LiveRows::Eight => 8,
+        LiveRows::Sixteen => 16,
+        _ => 32,
+    }
+}
+
+/// The bound of a call's index (blocks), 0 without one.
+fn bound_of(index: Option<(&DramTensor, usize)>) -> usize {
+    index.map_or(0, |(_, bound)| bound)
+}
+
+/// `t`'s reference from `at` (whole tiles; `extent` inside it), its tile row taken into the
+/// channels and bases so that `first` is the column's alone (`< ct`): tile `(i, j)` of the block is
+/// where it is in `t`. A record that moves its `B` by whole blocks ([`record::GATHER_INDEXED`]'s
+/// rows) checks `first` against one block; a head's block 0 is then its start, wherever the head
+/// lies. Interleaved tensors only (tile `x` on channel `x % n` at slot `x / n`).
+fn rebased_ref(
+    t: &DramTensor,
+    at: [usize; 2],
+    extent: [usize; 2],
+    what: &str,
+) -> Result<record::TensorRef> {
+    let x = block_ref(t, at, extent, what)?;
+    if x.col_tiles != 0 {
+        return Err(shape_error(format!("{what}: laid by column")));
+    }
+    let n = x.n as u32;
+    let ct = x.ct;
+    let row_start = x.first - x.first % ct.max(1);
+    let slot = match x.slot {
+        0 => tt_isa::dm::TILE_SLOT as u32,
+        s => s,
+    };
+    let mut y = x;
+    for c in 0..n {
+        let y_c = row_start % n + c;
+        let from = (y_c % n) as usize;
+        y.channels[c as usize] = x.channels[from];
+        y.base[c as usize] = x.base[from] + (row_start / n + y_c / n) * slot;
+    }
+    y.first = x.first - row_start;
+    Ok(y)
+}
+
+/// A flash-style attention's block part, as one op: for each item, a key/value head's `m` query
+/// rows against one block of `lb` keys (`Softmax::BiasPartials`): `s = q K_b^T * scale + bias_b`,
+/// masked; `m_b = max(max_dim(s), -f32::MAX)`; `p = exp(s - m_b)`; `l_b = sum(p)`; `o_b = p V_b`.
+/// The result is `[rows, dv + PARTIALS_EXTRA]`: row `r` of item `i` at row
+/// `i.o + (r / t) stride + r % t` ([`BlockItem`]), its `o_b` in columns `0..dv`, `m_b` at column `dv`
+/// and `l_b` at column `dv + 32`; the rest of each row is undefined. `bias` is `[q rows, l]`, row
+/// for row with `q`; `mask` one `[1, l]` row for every query row, or `[n t, l]`, a job's row `r`
+/// its row `(item.row + r) % (n t)` (a chunk's causal rows, or every query row's own mask: `true`
+/// not attended). Each item a
+/// job, dealt over `units`. Bit for bit `tt_models::attention_sinks::attention_sinks_flash`'s block
+/// part, under the same refusals as [`attention_rows`]' bias and sinks.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_partials(
+    alloc: &mut DramAlloc,
+    q: &DramTensor,
+    k: &DramTensor,
+    v: &DramTensor,
+    mask: &DramTensor,
+    bias: &DramTensor,
+    items: &[BlockItem],
+    index: Option<(&DramTensor, usize)>,
+    [m, d, lb, dv]: [usize; 4],
+    [t, stride]: [usize; 2],
+    rows: usize,
+    scale: f32,
+    fidelity: Fidelity,
+    units: usize,
+) -> Result<Work> {
+    // A job a whole tile row: its rows on a tile in the queries, the bias, the mask and the result.
+    let tiled = m == 32
+        && t % 32 == 0
+        && items
+            .iter()
+            .all(|i| i.q[0] % 32 == 0 && i.o % 32 == 0 && (mask.rows == 1 || i.row % 32 == 0));
+    let row_mask = partials_row_mask(mask.rows, tiled);
+    let softmax = Softmax::BiasPartials { row_mask, tiled };
+    q.expect("attention partials' queries", Elem::F32)?;
+    bias.expect("attention partials' bias", Elem::F32)?;
+    v.expect("attention partials' values", k.elem)?;
+    mask.expect("attention partials' mask", Elem::Bool)?;
+    let route = kv_route(k.elem)
+        .ok_or_else(|| shape_error(format!("keys and values of {:?}: F32 or BF16", k.elem)))?;
+    let b_format = match route.packed_b() {
+        Some(format) => record::gather_b_format(format.l1())
+            .ok_or_else(|| shape_error(format!("no gather reads a {format:?} `B`")))?,
+        None => 0,
+    };
+    let l = mask.cols;
+    if items.is_empty()
+        || t == 0
+        || (m % t != 0 && t % m != 0)
+        || (mask.rows != 1 && mask.rows % t != 0)
+        || [bias.rows, bias.cols] != [q.rows, l]
+        || !fits_with([m, d, lb, dv], 0, k.elem, softmax)
+    {
+        return Err(shape_error(format!(
+            "{} blocks of [{m}, {d}] rows over {lb} of {l} keys ({t} a head), a [{}, {}] bias",
+            items.len(),
+            bias.rows,
+            bias.cols
+        )));
+    }
+    let [kt, nt, dvt] = [d / 32, lb / 32, dv / 32];
+    let out_row = |item: &BlockItem, r: usize| item.o + (r / t) * stride + r % t;
+    if let Some((ix, _)) = index {
+        ix.expect("an attention's block index", Elem::I32)?;
+    }
+    for item in items {
+        let bad_q = item.q[1] != 0 || item.q[0] + m > q.rows;
+        let bad_c = item.c0 % 32 != 0 || item.c0 + lb > l;
+        let bad_o = (0..m).any(|r| out_row(item, r) >= rows);
+        // A job of fewer rows than a head's lies inside one head (its result rows one run).
+        let bad_r = (m < t && item.o % t + m > t) || item.row >= mask.rows;
+        // A block the card chooses: register `0..32` of an I32 index, from row 0 of a position-major
+        // cache whose `bound` blocks all lie in its tensors.
+        let bad_i = item.block.is_some_and(|r| match index {
+            Some((ix, bound)) => {
+                r >= 32
+                    || r as usize >= ix.cols
+                    || bound == 0
+                    || lb % 32 != 0
+                    || item.k[0] % 32 != 0
+                    || item.v[0] % 32 != 0
+                    || item.k[0] + bound * lb > k.rows
+                    || item.v[0] + bound * lb > v.rows
+            }
+            None => true,
+        });
+        if bad_q || bad_c || bad_o || bad_r || bad_i {
+            return Err(shape_error(format!("block {item:?}")));
+        }
+    }
+    let mut written: Vec<usize> = items
+        .iter()
+        .flat_map(|item| (0..m).map(move |r| out_row(item, r)))
+        .collect();
+    written.sort_unstable();
+    if written.windows(2).any(|w| w[0] == w[1]) {
+        return Err(shape_error("two blocks' rows written to one row"));
+    }
+    let out = DramTensor::alloc(alloc, rows, dv + PARTIALS_EXTRA)?;
+    let result = (|| {
+        let rq = q.tensor_ref().encode();
+        let steps = kernels(
+            [kt, nt, dvt],
+            1,
+            partials_rows(m),
+            scale,
+            route,
+            fidelity,
+            true,
+            softmax,
+        )?;
+        let at = plan_slots([kt, nt, dvt], 1, route.b_slot(), softmax)
+            .ok_or_else(|| shape_error("the job does not fit L1"))?;
+        let face_row = |r: u64, half: u64| TILE_DATA + (2 * (r / 16) + half) * 1024 + (r % 16) * 64;
+        // A row's 64-byte face row `half` of tile `(row / 32, col)` of `src` into row `r` of `at`.
+        let read_face = |src: &DramTensor, row: usize, col: usize, r: u64, half: u64, at: u64| {
+            let tile = src.tile(row / 32, col);
+            [
+                op::READ,
+                tile.channel().index() as u32,
+                ((r + half) % tt_isa::dram::PORTS as u64) as u32,
+                (tile.offset() + face_row((row % 32) as u64, half)) as u32,
+                (at + face_row(r, half)) as u32,
+                64,
+                0,
+                0,
+            ]
+        };
+        let mut jobs = Vec::with_capacity(items.len());
+        for item in items {
+            let mut gather = Vec::with_capacity(if tiled { 32 } else { 2 * m * (kt + nt) + 16 });
+            // A tile row: the query tiles, the block's bias and mask tiles, whole.
+            let run = |x: &DramTensor, at_: [usize; 2], extent: [usize; 2], slot: u64, what| {
+                let r = block_ref(x, at_, extent, what)?;
+                let n = (extent[1] / 32) as u32;
+                Ok::<_, TensorError>([
+                    [record::READ_RUN, 0, n, slot as u32, 0, n, 0, 0],
+                    r.encode()[0],
+                    r.encode()[1],
+                ])
+            };
+            if tiled {
+                gather.extend(run(q, item.q, [32, d], at.q, "a tile row of queries")?);
+                gather.extend(run(
+                    bias,
+                    [item.q[0], item.c0],
+                    [32, lb],
+                    at.bias,
+                    "a block's bias",
+                )?);
+                if row_mask {
+                    gather.extend(run(
+                        mask,
+                        [item.row, item.c0],
+                        [32, lb],
+                        at.mask,
+                        "a block's mask",
+                    )?);
+                }
+            }
+            // The query rows and the block's bias rows, into rows `0..m` of their slots.
+            for r in (0..m).filter(|_| !tiled) {
+                let row = item.q[0] + r;
+                for kk in 0..kt {
+                    for half in 0..2 {
+                        gather.push(read_face(q, row, kk, r as u64, half, slot_at(at.q, kk)));
+                    }
+                }
+                for j in 0..nt {
+                    for half in 0..2 {
+                        let col = item.c0 / 32 + j;
+                        gather.push(read_face(
+                            bias,
+                            row,
+                            col,
+                            r as u64,
+                            half,
+                            slot_at(at.bias, j),
+                        ));
+                    }
+                }
+            }
+            // The mask: one row for every row, a run of whole tiles; or each row's own (row `r`
+            // its row `r % t`), as the bias is read.
+            if tiled && row_mask {
+                // Read whole above.
+            } else if row_mask {
+                for r in 0..m {
+                    for j in 0..nt {
+                        for half in 0..2 {
+                            let col = item.c0 / 32 + j;
+                            let at_j = slot_at(at.mask, j);
+                            let mr = (item.row + r) % mask.rows;
+                            gather.push(read_face(mask, mr, col, r as u64, half, at_j));
+                        }
+                    }
+                }
+            } else {
+                let rmask = block_ref(mask, [0, item.c0], [1, lb], "a block's mask")?;
+                gather.extend([
+                    [
+                        record::READ_RUN,
+                        0,
+                        nt as u32,
+                        at.mask as u32,
+                        0,
+                        nt as u32,
+                        0,
+                        0,
+                    ],
+                    rmask.encode()[0],
+                    rmask.encode()[1],
+                ]);
+            }
+            // Chosen by the card, the references start at the head's block 0 (its tile row taken
+            // into the bases): the record moves them down by whole blocks from there.
+            let (rk, rv) = match item.block {
+                Some(_) => (
+                    rebased_ref(k, item.k, [bound_of(index) * lb, d], "a head's keys")?,
+                    rebased_ref(v, item.v, [bound_of(index) * lb, dv], "a head's values")?,
+                ),
+                None => (
+                    block_ref(k, item.k, [lb, d], "a block's keys")?,
+                    block_ref(v, item.v, [lb, dv], "a block's values")?,
+                ),
+            };
+            let first_kv = gather.len();
+            gather.extend([
+                [
+                    record::GATHER,
+                    1 << 1
+                        | (kt as u32) << 8
+                        | record::GATHER_A_RESIDENT
+                        | b_format
+                        | record::GATHER_B_UNPACK_TRANSPOSE,
+                    at.q as u32,
+                    at.k as u32,
+                    0,
+                    1,
+                    0,
+                    nt as u32,
+                ],
+                rq[0],
+                rq[1],
+                rk.encode()[0],
+                rk.encode()[1],
+                [
+                    record::GATHER,
+                    (nt as u32) << 8 | record::GATHER_A_RESIDENT | b_format,
+                    at.s as u32,
+                    at.v as u32,
+                    0,
+                    1,
+                    0,
+                    dvt as u32,
+                ],
+                rq[0],
+                rq[1],
+                rv.encode()[0],
+                rv.encode()[1],
+            ]);
+            // The block the card chooses: the index tile read into the sink's slot (unused by the
+            // partials) before the two gathers, each then a `GATHER_INDEXED` moving its `B` down
+            // `v` blocks of `lb / 32` tile rows (the keys transposed by the unpacker).
+            if let (Some(r), Some((ix, bound))) = (item.block, index) {
+                let refs = ix.tensor_ref().encode();
+                let read = [
+                    [
+                        record::READ_RUN,
+                        0,
+                        1,
+                        at.sink as u32,
+                        0,
+                        ix.grid()[1] as u32,
+                        0,
+                        0,
+                    ],
+                    refs[0],
+                    refs[1],
+                ];
+                let tail = gather.split_off(first_kv);
+                gather.extend(read);
+                for rec in tail.chunks(5) {
+                    let mut rec = rec.to_vec();
+                    rec[0][0] = record::GATHER_INDEXED;
+                    rec.push([
+                        at.sink as u32,
+                        r,
+                        (lb / 32) as u32,
+                        bound as u32,
+                        record::GATHER_INDEXED_ROWS,
+                        0,
+                        0,
+                        0,
+                    ]);
+                    gather.extend(rec);
+                }
+            }
+            // Each row's `o_b` (`dvt` tiles), then `m_b` and `l_b` (the left face row of their
+            // tiles: column 0 is the value, every column of the row holds it).
+            let mut writes = Vec::with_capacity(if tiled { 9 } else { 2 * m * (dvt + 2) });
+            if tiled {
+                // Rows `o..o + 32`, a tile row of the result: `o_b`'s tiles, then `m_b`'s and `l_b`'s.
+                for (src, col, n) in [(at.o, 0, dvt), (at.max, dvt, 1), (at.sum, dvt + 1, 1)] {
+                    let x = block_ref(&out, [item.o, 32 * col], [32, 32 * n], "a tile row out")?;
+                    writes.extend([
+                        [record::WRITE_RUN, 0, n as u32, src as u32, 0, 0, 0, 0],
+                        x.encode()[0],
+                        x.encode()[1],
+                    ]);
+                }
+            }
+            for r in (0..m).filter(|_| !tiled) {
+                let or = out_row(item, r);
+                let sources = (0..dvt)
+                    .map(|j| (slot_at(at.o, j), j, 2))
+                    .chain([(at.max, dvt, 1), (at.sum, dvt + 1, 1)]);
+                for (src, col, halves) in sources {
+                    let dst = out.tile(or / 32, col);
+                    for half in 0..halves {
+                        writes.push([
+                            op::WRITE,
+                            dst.channel().index() as u32,
+                            0,
+                            (dst.offset() + face_row((or % 32) as u64, half)) as u32,
+                            (src + face_row(r as u64, half)) as u32,
+                            64,
+                            0,
+                            0,
+                        ]);
+                    }
+                }
+            }
+            let last = steps.len() - 1;
+            let mut job = Vec::with_capacity(3 * steps.len());
+            for (s, kernel) in steps.iter().enumerate() {
+                job.push(Step::List {
+                    what: "attention partials gather",
+                    entries: if s == 0 {
+                        std::mem::take(&mut gather)
+                    } else {
+                        Vec::new()
+                    },
+                });
+                job.push(kernel.clone());
+                job.push(Step::List {
+                    what: "attention partials scatter",
+                    entries: if s == last {
+                        std::mem::take(&mut writes)
+                    } else {
+                        Vec::new()
+                    },
+                });
+            }
+            crate::tensor::share_semaphore_init(&mut job);
+            jobs.push(job);
+        }
+        let _ = units;
+        Ok(jobs)
+    })();
+    match result {
+        Ok(jobs) => Ok(Work {
+            desc: crate::graph::OpDesc::new(
+                "attention_partials",
+                [q, k, v, mask, bias]
+                    .into_iter()
+                    .chain(index.map(|(ix, _)| ix)),
+                [&out],
             ),
             out,
             jobs,

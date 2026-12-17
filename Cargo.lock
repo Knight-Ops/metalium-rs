@@ -5072,6 +5072,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tt-dummy"
+version = "0.1.0"
+dependencies = [
+ "burn-tensor",
+ "burn-tt",
+ "serde",
+ "serde_json",
+ "tt-device",
+ "tt-firmware-images",
+ "tt-isa",
+ "tt-kernels",
+]
+
+[[package]]
 name = "tt-firmware-images"
 version = "0.1.0"
 dependencies = [
@@ -5130,6 +5144,7 @@ dependencies = [
  "burn-store",
  "burn-tt",
  "image",
+ "libc",
  "memmap2",
  "rayon",
  "safetensors 0.7.0",
@@ -5171,6 +5186,7 @@ dependencies = [
  "tokio",
  "tower",
  "tt-device",
+ "tt-dummy",
  "tt-firmware-images",
  "tt-isa",
  "tt-kernels",

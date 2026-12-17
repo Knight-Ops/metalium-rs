@@ -784,13 +784,16 @@ fn prefetch_cap() -> u32 {
 }
 
 /// What the host may change between lists: the in-flight cap, on B the read
-/// path (`dm::READ_FAST`) and, on NC, the NIU the writes go out on.
+/// path (`dm::READ_FAST`) and split barriers (`dm::SPLIT_BARRIERS`) and, on NC, the NIU the
+/// writes go out on.
 fn list_settings() {
     noc::set_cap(TXN, rd(M.at(dm::IN_FLIGHT_CAP)));
     if !IS_NC {
         // Nothing is in flight on it: the last list's end drained it.
         noc::set_cap(PREFETCH_TXN, prefetch_cap());
         noc::set_read_path(rd(M.at(dm::READ_FAST)) != 0);
+        // SAFETY: one core, no interrupts; no barrier is pending between lists.
+        unsafe { SPLIT = SPLIT_BUILT && rd(M.at(dm::SPLIT_BARRIERS)) == 1 };
         return;
     }
     let mode = rd(M.at(dm::WRITE_NOC));
@@ -1160,6 +1163,11 @@ fn barrier_meets_window(head: [u32; 8]) -> bool {
 /// tile's `dm::BARRIER_RELEASE` ([`release`]); the others read their own. The NoC
 /// writes L1 without invalidating the L0 cache: every check goes through a fence
 /// (`publish`). Signed modulo 2^32, so the counter may wrap.
+///
+/// Split barriers (`dm::SPLIT_BARRIERS`, RISCV B) run it in two phases: [`ARRIVE`] arrives and
+/// leaves the wait pending, made before the first later entry that is not B's own control
+/// ([`before_entry`]), and [`WAIT`] makes it ([`settle`]). The coordinator's own arrival lands
+/// first, and if it was the last it releases at once, as [`WHOLE`] does.
 #[inline(never)]
 fn barrier(
     me: (u8, u8),
@@ -1168,6 +1176,7 @@ fn barrier(
     y: u8,
     arrive: bool,
     release: bool,
+    phase: u32,
 ) -> Result<(), u32> {
     use tt_isa::noc::niu::Endpoint;
     let counter = Endpoint {
@@ -1175,7 +1184,11 @@ fn barrier(
         y,
         addr: dm::BARRIER_COUNTER as u32,
     };
-    if arrive {
+    use tt_isa::mailbox::trace::release as at;
+    let reached = |v: u32| (v.wrapping_sub(target) as i32) >= 0;
+    let coordinator = release && me == (x, y);
+    if arrive && phase != WAIT {
+        release_mark(at::ISSUE, 0);
         noc::issue(
             Niu::Noc0,
             &Command::AtomicIncrement {
@@ -1187,27 +1200,45 @@ fn barrier(
             BARRIER_TXN,
         )
         .map_err(|_| dm::error::ALIGNMENT)?;
-        noc::wait(BARRIER_TXN);
     }
-    let reached = |v: u32| (v.wrapping_sub(target) as i32) >= 0;
-    if release && me == (x, y) {
+    // An arrival lands before its wait; another unit's split arrival before its pending wait.
+    if arrive && (phase != ARRIVE || coordinator) {
+        noc::wait(BARRIER_TXN);
+        release_mark(at::LANDED, 0);
+    }
+    if phase == ARRIVE && !(coordinator && reached(publish_rd(dm::BARRIER_COUNTER))) {
+        *pending_slot() = Some(Pending {
+            target,
+            at: (x, y),
+            arrive,
+            release,
+        });
+        return Ok(());
+    }
+    if coordinator {
         // The coordinator: its counter is in its own L1. It releases only what it arrives at,
         // which the host makes every barrier, so each release is a later target.
+        let mut turn = Turn::new();
         loop {
             publish();
             if reached(rd(dm::BARRIER_COUNTER)) {
+                turn.mark(at::DETECT);
                 break;
             }
+            turn.missed();
             pump(PUMP_TURN);
         }
         return if arrive { self::release(me, target) } else { Ok(()) };
     }
+    let mut turn = Turn::new();
     if release {
         loop {
             publish();
             if reached(rd(M.at(dm::BARRIER_RELEASE))) {
+                turn.mark(at::SEEN);
                 return Ok(());
             }
+            turn.missed();
             pump(PUMP_TURN);
         }
     }
@@ -1227,9 +1258,87 @@ fn barrier(
         noc::wait(BARRIER_TXN);
         publish();
         if (rd(M.at(dm::BARRIER_POLL)).wrapping_sub(target) as i32) >= 0 {
+            turn.mark(at::SEEN);
             return Ok(());
         }
+        turn.missed();
     }
+}
+
+/// Whether this barrier's phases are stamped (`dm::trace_mode::RELEASE`, the profile mode's
+/// release detail): set by its entry, only in an image with stamps, on RISCV B. In local data RAM,
+/// set before the first list.
+#[link_section = ".local"]
+static mut METER: bool = false;
+
+/// Stamp barrier phase `phase` with `cycles` (`mailbox::trace::RELEASE`), when [`METER`] is set.
+/// Nothing in an image without stamps, nor on NC.
+#[inline(always)]
+fn release_mark(phase: u32, cycles: u32) {
+    // SAFETY: one core, no interrupts.
+    if STAMPS && !IS_NC && unsafe { METER } {
+        release_mark_now(phase, cycles);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn release_mark_now(phase: u32, cycles: u32) {
+    use tt_isa::mailbox::trace as ev;
+    let detail = phase | cycles.min(ev::RELEASE_CYCLES_MAX) << ev::RELEASE_CYCLES_SHIFT;
+    trace(true, ev::RELEASE, detail);
+}
+
+/// A barrier wait's checks under [`METER`]: when the last check that had not seen the target was
+/// made, so the one that does can stamp how long it may have lagged. Nothing when not metered.
+struct Turn(Option<u32>);
+
+impl Turn {
+    #[inline(always)]
+    fn new() -> Self {
+        Self(None)
+    }
+
+    #[inline(always)]
+    fn metered() -> bool {
+        // SAFETY: one core, no interrupts.
+        STAMPS && !IS_NC && unsafe { METER }
+    }
+
+    /// A check that has not seen the target.
+    #[inline(always)]
+    fn missed(&mut self) {
+        if Self::metered() {
+            self.0 = Some(wall_clock());
+        }
+    }
+
+    /// The check that has: stamp `phase` with the cycles since the last missed one (0 if none).
+    #[inline(never)]
+    fn mark(&self, phase: u32) {
+        if Self::metered() {
+            let lag = self.0.map_or(0, |t| wall_clock().wrapping_sub(t));
+            release_mark_now(phase, lag);
+        }
+    }
+}
+
+/// [`barrier`]'s phases: arrive and wait, as every barrier without split barriers.
+const WHOLE: u32 = 0;
+/// Arrive and leave the wait pending (unless the coordinator can release at once).
+const ARRIVE: u32 = 1;
+/// The pending wait, after a split arrival.
+const WAIT: u32 = 2;
+
+/// A word of this tile's L1 another agent writes, read through a fence.
+fn publish_rd(addr: u64) -> u32 {
+    publish();
+    rd(addr)
+}
+
+/// Whether the barrier counter `v` has reached `target` (signed modulo 2^32).
+fn reached(v: u32, target: u32) -> bool {
+    (v.wrapping_sub(target) as i32) >= 0
 }
 
 /// The coordinator's release of `target`: once the last release's acknowledgements are in, one
@@ -1240,8 +1349,10 @@ fn barrier(
 #[cold]
 #[inline(never)]
 fn release(me: (u8, u8), target: u32) -> Result<(), u32> {
+    use tt_isa::mailbox::trace::release as at;
     let (before, expected) = *last_release();
     while noc::wr_acks().wrapping_sub(before) < expected {}
+    release_mark(at::ACKS, 0);
     let n = rd(dm::BARRIER_RECTS).min(dm::BARRIER_RECTS_MAX);
     if n == 0 {
         return Ok(());
@@ -1265,8 +1376,136 @@ fn release(me: (u8, u8), target: u32) -> Result<(), u32> {
         .map_err(|_| dm::error::ALIGNMENT)?;
         noc::issue_multicast(&regs);
     }
+    release_mark(at::RELEASED, 0);
     *last_release() = (start, acks);
     Ok(())
+}
+
+/// Whether this image has split barriers (`dm::SPLIT_BARRIERS`): RISCV B's, without stamps. The
+/// profile image leaves them out (its slot had 1,024 bytes free, and a split barrier's stamps would
+/// time the next op's start as the barrier's): there the word is ignored.
+const SPLIT_BUILT: bool = !IS_NC && !STAMPS;
+
+/// Split barriers, this list's setting. In local data RAM, set before the first list.
+#[link_section = ".local"]
+static mut SPLIT: bool = false;
+
+/// A barrier RISCV B has arrived at and not yet waited for ([`barrier`], [`settle`]).
+#[derive(Clone, Copy)]
+struct Pending {
+    /// Its target (patched) and its coordinator's tile.
+    target: u32,
+    at: (u8, u8),
+    /// Whether this unit arrived (not a wait-only entry), and whether it waits for a release.
+    arrive: bool,
+    release: bool,
+}
+
+/// The barrier pending on B, if any. In local data RAM, set before the first list.
+#[link_section = ".local"]
+static mut PENDING: Option<Pending> = None;
+
+/// The `SEQ` of a pair B started while a barrier was pending: NC is told only once B has waited
+/// ([`settle`]), 0 for none. In local data RAM, set before the first list.
+#[link_section = ".local"]
+static mut NC_SEQ: u32 = 0;
+
+fn pending_slot() -> &'static mut Option<Pending> {
+    // SAFETY: one core, no interrupts; no reference outlives its use.
+    unsafe { &mut *core::ptr::addr_of_mut!(PENDING) }
+}
+
+/// Whether a barrier is pending on B. Never in an image without split barriers, where all of
+/// this compiles out.
+#[inline(always)]
+fn is_pending() -> bool {
+    SPLIT_BUILT && pending_slot().is_some()
+}
+
+/// The pending barrier's target, if this unit is the coordinator that releases it.
+fn coordinating(me: (u8, u8)) -> Option<u32> {
+    match *pending_slot() {
+        Some(p) if SPLIT_BUILT && p.release && p.at == me => Some(p.target),
+        _ => None,
+    }
+}
+
+/// Wait for the pending barrier, if any (the coordinator releasing it), then tell NC of the pair
+/// started under it.
+#[inline(never)]
+fn settle(me: (u8, u8)) -> Result<(), u32> {
+    if !SPLIT_BUILT {
+        return Ok(());
+    }
+    let Some(p) = pending_slot().take() else {
+        return Ok(());
+    };
+    let (x, y) = p.at;
+    barrier(me, p.target, x, y, p.arrive, p.release, WAIT)?;
+    // SAFETY: one core, no interrupts.
+    let seq = unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(NC_SEQ), 0) };
+    if seq != 0 {
+        wr(dm::Mover::NC.at(dm::SEQ), seq);
+        publish();
+    }
+    Ok(())
+}
+
+/// Before a trace chunk's fetch with a barrier pending: the coordinator releases it first unless
+/// the chunk was read ahead, so its release waits for no GDDR round trip.
+#[inline(never)]
+fn before_fetch(me: (u8, u8), ahead: bool) -> Result<(), u32> {
+    if !ahead && coordinating(me).is_some() {
+        settle(me)
+    } else {
+        poll_release(me)
+    }
+}
+
+/// The coordinator, with a barrier pending: release it now if every unit has arrived. Nothing
+/// on another unit, which waits only in [`settle`].
+#[inline(never)]
+fn poll_release(me: (u8, u8)) -> Result<(), u32> {
+    if let Some(target) = coordinating(me) {
+        publish();
+        if reached(rd(dm::BARRIER_COUNTER), target) {
+            return settle(me);
+        }
+    }
+    Ok(())
+}
+
+/// Before entry `head` with a barrier pending ([`dm::split_early`]): run it under the barrier,
+/// counted in `dm::SPLIT_EARLY`, or wait first.
+#[inline(never)]
+fn before_entry(me: (u8, u8), head: &[u32; 8]) -> Result<(), u32> {
+    if dm::split_early(head) {
+        wr(M.at(dm::SPLIT_EARLY), rd(M.at(dm::SPLIT_EARLY)).wrapping_add(1));
+        poll_release(me)
+    } else {
+        settle(me)
+    }
+}
+
+/// At a list's end: a barrier still pending is waited for; after a refusal it is forgotten, with
+/// the pair start it kept from NC (the host resets the tile after a failed region).
+#[inline(always)]
+fn settle_end(me: (u8, u8), result: Result<(), u32>) -> Result<(), u32> {
+    if !SPLIT_BUILT {
+        return result;
+    }
+    settle_end_split(me, result)
+}
+
+#[inline(never)]
+fn settle_end_split(me: (u8, u8), result: Result<(), u32>) -> Result<(), u32> {
+    if result.is_err() {
+        *pending_slot() = None;
+        // SAFETY: one core, no interrupts.
+        unsafe { NC_SEQ = 0 };
+        return result;
+    }
+    settle(me)
 }
 
 /// Run one descriptor to completion.
@@ -1387,31 +1626,38 @@ const CAPS: u32 = dm::caps::VALID | if STAMPS { dm::caps::STAMPS } else { 0 };
 #[link_section = ".text.hot"]
 fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
     match Entry::decode(usable, w)? {
-        Entry::IndexPick { indices, source, output, bound, first, rows, bytes } => {
+        Entry::IndexPick { indices, source, output, bound, first, rows, bytes, columns, tiles } => {
             reader_only()?;
             noc::wait(TXN);
             publish();
             // Validate every logical index before copying any datum. Padding
-            // indices are never read, and a chunk miss performs no access.
-            for r in 0..rows {
-                let at = dm::face_index(r as usize, 0) as u64;
-                let index = rd(indices as u64 + dm::TILE_DATA + at * 4);
-                if index >= bound { return Err(dm::error::DOMAIN); }
+            // indices are never read, and an index past the source performs no access.
+            for c in 0..columns {
+                for r in 0..rows {
+                    let at = dm::face_index(r as usize, c as usize) as u64;
+                    let index = rd(indices as u64 + dm::TILE_DATA + at * 4);
+                    if index >= bound { return Err(dm::error::DOMAIN); }
+                }
             }
-            for r in 0..rows {
-                let dst = dm::face_index(r as usize, 0) as u64;
-                let index = rd(indices as u64 + dm::TILE_DATA + dst * 4);
-                if index < first || index - first >= 32 { continue; }
-                let src = dm::face_index(r as usize, (index - first) as usize) as u64;
-                let from = source as u64 + dm::TILE_DATA + src * bytes as u64;
-                let to = output as u64 + dm::TILE_DATA + dst * bytes as u64;
-                // SAFETY: decode bounds/alignment cover whole slots; r<32 and
-                // the checked chunk-relative index<32 bound both face indices.
-                unsafe {
-                    if bytes == 2 {
-                        core::ptr::write_volatile(to as *mut u16, core::ptr::read_volatile(from as *const u16));
-                    } else {
-                        core::ptr::write_volatile(to as *mut u32, core::ptr::read_volatile(from as *const u32));
+            let slot = if bytes == 2 { dm::BF16_TILE_SLOT } else { dm::TILE_SLOT };
+            for c in 0..columns {
+                for r in 0..rows {
+                    let dst = dm::face_index(r as usize, c as usize) as u64;
+                    let index = rd(indices as u64 + dm::TILE_DATA + dst * 4);
+                    if index < first || index - first >= 32 * tiles { continue; }
+                    let (t, j) = ((index - first) / 32, (index - first) % 32);
+                    let src = dm::face_index(r as usize, j as usize) as u64;
+                    let from = source as u64 + t as u64 * slot + dm::TILE_DATA + src * bytes as u64;
+                    let to = output as u64 + dm::TILE_DATA + dst * bytes as u64;
+                    // SAFETY: decode bounds/alignment cover whole slots (the source's `tiles`
+                    // of them); r, c < 32 and the checked tile-relative column < 32 bound both
+                    // face indices.
+                    unsafe {
+                        if bytes == 2 {
+                            core::ptr::write_volatile(to as *mut u16, core::ptr::read_volatile(from as *const u16));
+                        } else {
+                            core::ptr::write_volatile(to as *mut u32, core::ptr::read_volatile(from as *const u32));
+                        }
                     }
                 }
             }
@@ -1591,7 +1837,23 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             // Everything this unit moved before it has landed.
             noc::wait(TXN);
             publish();
-            barrier(me, target, x, y, arrive, release)?;
+            if STAMPS && !IS_NC {
+                // Its phases stamped under the release detail, when the entry itself is.
+                let word = trace_word();
+                // SAFETY: one core, no interrupts.
+                unsafe {
+                    METER = word & dm::trace_mode::RELEASE != 0
+                        && word & dm::trace_mode::MODE != 0
+                        && in_window();
+                }
+            }
+            // SAFETY: one core, no interrupts.
+            let phase = if SPLIT_BUILT && unsafe { SPLIT } {
+                ARRIVE
+            } else {
+                WHOLE
+            };
+            barrier(me, target, x, y, arrive, release, phase)?;
             barrier_mark(w);
         }
         Entry::Poke { address, value } => {
@@ -1886,8 +2148,37 @@ fn begin_pair() -> Result<u32, u32> {
     Ok(rd(dm::Mover::NC.at(dm::DONE)).wrapping_add(1).max(1))
 }
 
-fn finish_pair(sequence: u32, result: Result<(), u32>) -> Result<(), u32> {
+/// [`finish_pair`] of a pair that failed before NC was told of it ([`settle`]): its roles are
+/// aborted, and nothing of NC's is waited for.
+#[cold]
+#[inline(never)]
+fn never_told(result: Result<(), u32>) -> Result<(), u32> {
+    if let Err(code) = result {
+        tt_firmware::dataflow::abort_with(code);
+    }
+    *pending_slot() = None;
+    // SAFETY: one core, no interrupts.
+    unsafe {
+        NC_SEQ = 0;
+        PAIR_ACTIVE = false;
+    }
+    result
+}
+
+#[inline(never)]
+fn finish_pair(me: (u8, u8), sequence: u32, result: Result<(), u32>) -> Result<(), u32> {
     use tt_isa::mailbox::trace as ev;
+    // A pair started under a barrier still pending: B waits for it now, which tells NC. One that
+    // failed before NC was told has nothing of NC's to wait for.
+    let result = if SPLIT_BUILT {
+        result.and_then(|()| settle(me))
+    } else {
+        result
+    };
+    // SAFETY: one core, no interrupts.
+    if SPLIT_BUILT && unsafe { NC_SEQ } != 0 {
+        return never_told(result);
+    }
     let mut poll = tt_firmware::dataflow::Poll::new();
     let stamped = stamps_waits();
     trace(stamped, ev::ENTRY_BEGIN, dm::trace_mode::WRITER_WAIT);
@@ -1941,7 +2232,7 @@ fn pair_shared(
     wr(peer.at(dm::SEQ), sequence);
     publish();
     let result = run_entries(me, usable, reader, reader_count);
-    finish_pair(sequence, result)
+    finish_pair(me, sequence, result)
 }
 
 #[cold]
@@ -1965,8 +2256,15 @@ fn pair_call(
     wr(peer.at(dm::DRAM_OFFSET), writer[1]);
     wr(peer.at(dm::LEN), writer[2]);
     publish();
-    wr(peer.at(dm::SEQ), sequence);
-    publish();
+    if is_pending() {
+        // Under a pending barrier NC starts only once B has waited ([`settle`]): its writes
+        // reach what other units may still use.
+        // SAFETY: one core, no interrupts.
+        unsafe { NC_SEQ = sequence };
+    } else {
+        wr(peer.at(dm::SEQ), sequence);
+        publish();
+    }
     trace(stamped, ev::ENTRY_END, dm::trace_mode::PAIR_START);
     let result = call(
         me,
@@ -1984,7 +2282,7 @@ fn pair_call(
         fetch_ahead(me, usable, Some(reader[1]));
         trace(stamped, ev::ENTRY_END, dm::trace_mode::READ_AHEAD);
     }
-    finish_pair(sequence, result)
+    finish_pair(me, sequence, result)
 }
 
 /// The `count` entries at `base` in L1, in order: a list's, or a trace chunk's
@@ -2024,6 +2322,14 @@ fn run_entries(me: (u8, u8), usable: u32, base: u64, count: u32) -> Result<(), u
             // `trace_mode::LISTS` leaves the reads out, so they keep the untraced paths;
             // `trace_mode::OPS` stamps only what bounds an op's phases; a window
             // (`dm::TRACE_WINDOW`) only the ops within it.
+            // A barrier pending (`dm::SPLIT_BARRIERS`): this entry runs under it, or waits for it
+            // first (its wait stamped as the barrier's).
+            if is_pending() {
+                if let Err(code) = before_entry(me, &head) {
+                    wr(M.mailbox + offset::RESULT, head[0]);
+                    return Err(code);
+                }
+            }
             let entry_traced = traced
                 && head[0] != op::PAIR_CALL
                 && !(mode == dm::trace_mode::LISTS && head[0] == op::READ)
@@ -2083,6 +2389,12 @@ fn run_entries(me: (u8, u8), usable: u32, base: u64, count: u32) -> Result<(), u
             TRACE_DEPTH -= 1;
         }
     }
+    // A stamped list's last barrier waited for inside its scope.
+    let result = if outer {
+        settle_end(me, result)
+    } else {
+        result
+    };
     if result.is_ok() {
         trace(outer, ev::LIST_END, count);
     }
@@ -2266,6 +2578,12 @@ fn call(
         }
     }
     let result = call_chunks(me, usable, channel, offset, count, generation_base, barrier_base);
+    // The replay's last barrier waited for inside its stamped scope.
+    let result = if scope {
+        settle_end(me, result)
+    } else {
+        result
+    };
     if scope {
         unsafe {
             IN_CALL = false;
@@ -2310,6 +2628,11 @@ fn call_chunks(
         } else {
             chunk
         };
+        // Under a pending barrier: the coordinator releases it before a fetch from GDDR, so its
+        // release waits for no round trip.
+        if is_pending() {
+            before_fetch(me, ahead)?;
+        }
         if !ahead {
             let read = [
                 op::READ,
@@ -2360,6 +2683,9 @@ fn call_chunks(
         }
         publish();
         trace(stamped, ev::ENTRY_END, dm::trace_mode::PATCH);
+        if is_pending() {
+            poll_release(me)?;
+        }
         // An outer chunk: its first pair's first reader chunk read ahead now.
         let outer = !IS_NC && !unsafe { PAIR_ACTIVE };
         if outer {
@@ -2413,6 +2739,15 @@ pub extern "Rust" fn firmware_main() -> ! {
     unsafe {
         AHEAD = None;
         OUTER = None;
+        METER = false;
+    }
+    if SPLIT_BUILT {
+        // SAFETY: as above.
+        unsafe {
+            SPLIT = false;
+            PENDING = None;
+            NC_SEQ = 0;
+        }
     }
     set_read_txn(TXN);
     // SAFETY: as `pump_slot`; before the first list.
@@ -2438,7 +2773,7 @@ pub extern "Rust" fn firmware_main() -> ! {
         if done != rd(M.at(dm::QUEUE_HEAD)) && rd(M.at(dm::QUEUE_ERROR)) == dm::error::NONE {
             list_settings();
             let slot = rd(M.at(dm::QUEUE_SLOTS) + (done % dm::QUEUE_LEN) as u64 * 4);
-            let result = run_list_at(me, usable, slot & 0xffff, slot >> 16);
+            let result = settle_end(me, run_list_at(me, usable, slot & 0xffff, slot >> 16));
             // A list is done when everything it read has landed, prefetches too.
             let pumped = finish_prefetch();
             let result = result.and(pumped);
@@ -2501,6 +2836,7 @@ pub extern "Rust" fn firmware_main() -> ! {
             )
             .and_then(|d| run(me, d))
         };
+        let result = settle_end(me, result);
         let pumped = finish_prefetch();
         let result = result.and(pumped);
         publish_stalls(&mut stalls, trace_mode() != 0 && in_window());

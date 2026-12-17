@@ -279,6 +279,85 @@ pub fn probe_norm_tail_count() -> u64 {
     NORM_TAILS_FREED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The widest row, in tiles, whose statistic and its apply run as one op
+/// ([`tensor::row_statistic_apply`], [`row_stat_apply_fits`]): every job of the op reads its tile
+/// row's tiles for the statistic, so a wide row would be read once a job.
+pub const ROW_STAT_APPLY_TILES: usize = 8;
+
+/// Whether rows of `[rows, cols]` take [`tensor::row_statistic_apply`] (with
+/// [`row_stat_apply`] on): one tile row (a decode step's heads, `rows <= 32`) of 2 to
+/// `32 ROW_STAT_APPLY_TILES` columns. A decode row of a packed width takes `tensor::rms_divide`
+/// first.
+pub fn row_stat_apply_fits(rows: usize, cols: usize) -> bool {
+    (1..=32).contains(&rows) && (2..=32 * ROW_STAT_APPLY_TILES).contains(&cols)
+}
+
+/// [`row_stat_apply`]: 0 unread, 1 on, 2 off.
+static ROW_STAT_APPLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether a small multi-row statistic and its apply run as one op
+/// ([`tensor::row_statistic_apply`]: `Session::rms_norm_as`, `Session::l2_clip`): on, kept on
+/// 2026-12-09 (`docs/plans/inkling-loop.md` E2': -1.22% one card, -1.17% two, Qwen3.5-4B -1.7%).
+/// Off only through [`set_row_stat_apply`], for gates comparing against the statistic and the
+/// element-wise ops after its barrier. burn-tt reads it too, to route a multi-row norm to the
+/// session.
+pub fn row_stat_apply() -> bool {
+    ROW_STAT_APPLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Set [`row_stat_apply`] for this process: gates compare the two paths.
+#[doc(hidden)]
+pub fn set_row_stat_apply(on: bool) {
+    ROW_STAT_APPLY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A negative control of [`tensor::row_statistic_apply`] for gates ([`probe_row_stat_apply`]).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowStatProbe {
+    /// The op as built.
+    Off,
+    /// The statistic programmed for the tile row's first row group alone (rows 0 to 3): the
+    /// other rows are divided or multiplied by what `Dst` held there, not their statistic.
+    FirstRows,
+    /// `gamma` left out: the unscaled result.
+    SkipGamma,
+}
+
+static PROBE_ROW_STAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Make [`tensor::row_statistic_apply`] wrong on purpose ([`RowStatProbe`]), for a gate's negative
+/// control. Process-wide; gates only.
+#[doc(hidden)]
+pub fn probe_row_stat_apply(probe: RowStatProbe) {
+    let v = match probe {
+        RowStatProbe::Off => 0,
+        RowStatProbe::FirstRows => 1,
+        RowStatProbe::SkipGamma => 2,
+    };
+    PROBE_ROW_STAT.store(v, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn probing_row_stat() -> RowStatProbe {
+    match PROBE_ROW_STAT.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => RowStatProbe::FirstRows,
+        2 => RowStatProbe::SkipGamma,
+        _ => RowStatProbe::Off,
+    }
+}
+
+static REPAIR_VIEWS_IN_PLACE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The negative control of copy on repair (`step312_split_row`): with it on, a view whose
+/// padding an op needs zero (`Session::meet`) is filled in place like a tensor that owns its
+/// slots, instead of a copy, so a read view's repair writes its parent's datums past the view
+/// (`tensor::DramTensor::read_view`). **Corrupts the parent.** Process-wide; a gate's control.
+#[doc(hidden)]
+pub fn probe_repair_views_in_place(on: bool) {
+    REPAIR_VIEWS_IN_PLACE.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
 static PROBE_ROW_MISROUTE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -926,6 +1005,8 @@ pub struct Session<T: Transport> {
     packed_twins_on: bool,
     /// [`Session::set_barrier_release`].
     barrier_release: bool,
+    /// [`Session::set_split_barriers`].
+    split_barriers: bool,
     /// [`Session::set_barrier_prune`].
     barrier_prune: bool,
     /// What the last capture's pruning did ([`Session::last_barrier_prune`]).
@@ -941,6 +1022,20 @@ pub struct Session<T: Transport> {
     /// One-row element-wise results and their packed twins ([`Session::set_packed_twins`]), by
     /// the result's placement: dropped when the result is freed or written in place.
     twins: Vec<(tensor::Placement, DramTensor)>,
+    /// Constants' packed twins (`tensor::row_twins`): a product's one-row `A` that a capture
+    /// neither made nor wrote, packed once outside it ([`Session::constant_twin`]); each also in
+    /// `twins`. By the operand, then its twin.
+    constant_twins: Vec<(DramTensor, DramTensor)>,
+    /// Constants' twins whose operand was written in place while a trace holds the twin: no
+    /// operand's twin until [`Session::refresh_twins`] packs the new row into it again, before
+    /// the next replay or capture (a replay reads it as the capture did).
+    stale_twins: Vec<(DramTensor, DramTensor)>,
+    /// Constants' twins whose operand a later capture writes in place (a training step's update):
+    /// packed again before every replay, while a trace holds them, and no operand's twin again.
+    volatile_twins: Vec<(DramTensor, DramTensor)>,
+    /// The constants' twins the capture in progress made or read: an in-place write of their
+    /// operand in it fails it ([`Session::drop_twin`]).
+    capture_twins: Vec<tensor::Placement>,
     /// [`Session::set_streamed_k`].
     streamed_k: bool,
     /// [`Session::set_weight_prefetch`].
@@ -957,6 +1052,12 @@ pub struct Session<T: Transport> {
     reuse: tensor::Reuse,
     /// [`Session::probe_block_scores`].
     block_scores: Option<BlockScores>,
+    /// FLOPs the products queued since the last captured op was recorded build
+    /// ([`trace::OpCost::flops`]).
+    pending_flops: u64,
+    /// Whether a block-cache miss is measured ([`Session::set_measurement`]); off, it is recorded
+    /// as unanswered and runs what a failed measurement runs.
+    measurement: bool,
     /// [`Session::set_stream_prefetch_units`].
     stream_prefetch_units: usize,
     /// [`Session::set_prefetch_anchor`].
@@ -1067,6 +1168,14 @@ pub struct Session<T: Transport> {
     /// The caller's name for the ops it queues now ([`Session::set_op_label`]),
     /// kept in a capture's [`trace::OpRecord`]s.
     op_label: &'static str,
+    /// The op being queued must start at unit 0 (`Session::submit_jobs_on_first`: the mesh's
+    /// ring-and-wait reads unit 0's words), whatever [`Session::deal_start`] would choose.
+    pin_first: bool,
+    /// The segment's seed for [`Session::deal_start`]: a hash of the last op kept at unit 0 (a
+    /// product, mostly) in the capture, so the ops between two such ops share one start.
+    deal_seed: Option<u64>,
+    /// Captures deal their small ops from a hashed start unit ([`Session::set_spread_capture`]).
+    spread_capture: bool,
     /// Where tensors take and lose the tile layout ([`Session::set_tilize`]).
     tilize: Tilize,
     /// The next free byte of `staging`, used as a ring by queued uploads;
@@ -1127,6 +1236,8 @@ pub struct Session<T: Transport> {
     /// Finished traces, by number.
     pub(crate) traces: std::collections::HashMap<u64, trace::Trace>,
     next_trace: u64,
+    /// Captures begun, each its [`trace::Capture::serial`].
+    captures_begun: u64,
     /// Moves on whenever a tile's state is lost -- a reset, a mover restart --
     /// which every trace captured before is [`TraceError::Stale`] against.
     epoch: u64,
@@ -1443,6 +1554,15 @@ struct DramState {
     /// The zero rows a row gather's padding reads ([`Session::zero_row`]), one per
     /// width and datum kind, kept for as long as GDDR is.
     zero_rows: Vec<(usize, tensor::Elem, DramTensor)>,
+    /// The masks a short-row softmax's padding is zeroed by ([`Session::softmax_mask`]), one per
+    /// `[rows, cols]`, kept for as long as GDDR is.
+    softmax_masks: Vec<([usize; 2], DramTensor)>,
+    /// The same constants made in a capture that cannot pause, by its serial: each is written by
+    /// one of that trace's ops (and may live in L1 under its plan), so it serves that capture
+    /// alone and goes with it (`step325_delta_rule::the_composition_is_right_after_dropped_traces`,
+    /// 2026-12-15: a gather after the trace read its padding from a freed row).
+    capture_zero_rows: Vec<(u64, usize, tensor::Elem, DramTensor)>,
+    capture_softmax_masks: Vec<(u64, [usize; 2], DramTensor)>,
     /// [`tensor::probe_contiguous_b`]'s scratch: each weight stream's region, by the unit that reads
     /// it and the record's header (its slots zeroed) and `B` reference, as `(channel, offset)`.
     /// Kept, never freed, for as long as GDDR is: an op lowered again reads the same bytes.
@@ -1629,6 +1749,106 @@ fn fused_form(code: &crate::code::Code) -> Option<Vec<u32>> {
     (pushed >= FUSE_MIN_WORDS as u64).then_some(fused)
 }
 
+/// The program meter: a capture's program bytes on each unit, by the op that first placed or met
+/// each program there in the capture (`Session::op_label`), each program counted once a unit.
+/// Reset when a capture begins; a refusal for room names the unit's largest ([`program_meter`]).
+/// What fills a unit's cache in one trace: the first unit runs a part of every op, so it holds
+/// every distinct program the trace has (`docs/plans/qwen4-loop.md` 6.9).
+#[derive(Default)]
+struct ProgramMeter {
+    seen: std::collections::HashSet<(u8, u8, u64)>,
+    bytes: std::collections::HashMap<(u8, u8, &'static str), u64>,
+}
+
+static PROGRAM_METER: std::sync::Mutex<Option<ProgramMeter>> = std::sync::Mutex::new(None);
+
+/// Start the program meter afresh (a capture begins).
+fn program_meter_reset() {
+    *PROGRAM_METER.lock().unwrap() = Some(ProgramMeter::default());
+    *OP_PROGRAMS.lock().unwrap() = Some(OpPrograms::default());
+}
+
+/// The programs each captured op adds to the capture ([`trace::OpCost`]): every program placed
+/// (a segment's, a setup's, a held one), counted the first time the capture meets it on a unit
+/// and charged to the op being queued. Apart from the program meter, which counts segments' only
+/// and by label.
+#[derive(Default)]
+struct OpPrograms {
+    seen: std::collections::HashSet<(u8, u8, u64)>,
+    /// Since the last op was recorded: per unit, programs and bytes.
+    pending: std::collections::HashMap<(u8, u8), (u32, u64)>,
+}
+
+static OP_PROGRAMS: std::sync::Mutex<Option<OpPrograms>> = std::sync::Mutex::new(None);
+
+/// Charge the program `h` of `bytes` on `tile` to the op being queued, if the capture has not met
+/// it there.
+fn op_programs_charge(tile: NocCoord<Noc0>, h: u64, bytes: u64) {
+    if let Some(m) = OP_PROGRAMS.lock().unwrap().as_mut() {
+        if m.seen.insert((tile.x(), tile.y(), h)) {
+            let e = m.pending.entry((tile.x(), tile.y())).or_default();
+            e.0 += 1;
+            e.1 += bytes;
+        }
+    }
+}
+
+/// What [`op_programs_charge`] charged since the last call, as an op's cost.
+fn op_programs_take() -> trace::OpCost {
+    let mut cost = trace::OpCost::default();
+    if let Some(m) = OP_PROGRAMS.lock().unwrap().as_mut() {
+        for (_, (n, b)) in m.pending.drain() {
+            cost.programs += n;
+            cost.programs_busiest = cost.programs_busiest.max(n);
+            cost.program_bytes += b;
+            cost.program_bytes_busiest = cost.program_bytes_busiest.max(b);
+        }
+    }
+    cost
+}
+
+/// Charge `bytes` of the program `h` on `tile` to `label`, the first time the capture meets it there.
+fn program_meter_charge(tile: NocCoord<Noc0>, h: u64, bytes: u64, label: &'static str) {
+    if let Some(m) = PROGRAM_METER.lock().unwrap().as_mut() {
+        if m.seen.insert((tile.x(), tile.y(), h)) {
+            *m.bytes.entry((tile.x(), tile.y(), label)).or_default() += bytes;
+        }
+    }
+}
+
+/// The program meter's busiest unit since the last capture began: its tile and its programs'
+/// bytes (`docs/plans/qwen4-loop.md` 6.9: unit 0 holds them all when every op is dealt from it).
+pub fn program_meter_busiest() -> Option<(NocCoord<Noc0>, u64)> {
+    let guard = PROGRAM_METER.lock().unwrap();
+    let m = guard.as_ref()?;
+    let mut per: std::collections::HashMap<(u8, u8), u64> = std::collections::HashMap::new();
+    for ((x, y, _), b) in &m.bytes {
+        *per.entry((*x, *y)).or_default() += b;
+    }
+    let ((x, y), b) = per.into_iter().max_by_key(|(_, b)| *b)?;
+    Some((NocCoord::new(x, y)?, b))
+}
+
+/// The program meter's ten largest ops on `tile`, bytes and op, largest first, and the unit's
+/// total: what the capture's programs there are.
+pub fn program_meter(tile: NocCoord<Noc0>) -> (Vec<(u64, &'static str)>, u64) {
+    let guard = PROGRAM_METER.lock().unwrap();
+    let Some(m) = guard.as_ref() else {
+        return (Vec::new(), 0);
+    };
+    let mut ops: Vec<(u64, &'static str)> = m
+        .bytes
+        .iter()
+        .filter(|((x, y, _), _)| (*x, *y) == (tile.x(), tile.y()))
+        .map(|((_, _, label), &b)| (b, *label))
+        .collect();
+    ops.sort_unstable_by(|a, b| b.cmp(a));
+    let total = ops.iter().map(|(b, _)| b).sum();
+    ops.truncate(10);
+    (ops, total)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn place_programs<T: Transport>(
     dev: &mut Device<T>,
     window: &tt_device::Window,
@@ -1637,6 +1857,7 @@ fn place_programs<T: Transport>(
     seg: &Segment,
     in_flight: bool,
     fuse: bool,
+    label: &'static str,
 ) -> Result<Vec<[(u32, u32); 3]>, PlaceError> {
     use crate::program_cache::{CacheError, Placed};
     for attempt in 0..2 {
@@ -1664,7 +1885,17 @@ fn place_programs<T: Transport>(
                     .map_err(PlaceError::Failed)?;
                 // A trace's programs may make room only once nothing queued can run them: a
                 // replay restores them (`Session::replay`).
-                let at = match cache.place_hashed_evicting(&words, h, !in_flight) {
+                let placed_here = cache.place_hashed_evicting(&words, h, !in_flight);
+                if matches!(placed_here, Ok(Placed::Hit(_) | Placed::Upload(_))) {
+                    program_meter_charge(
+                        tile,
+                        h,
+                        (words.len() as u64 * 4).next_multiple_of(16),
+                        label,
+                    );
+                    op_programs_charge(tile, h, (words.len() as u64 * 4).next_multiple_of(16));
+                }
+                let at = match placed_here {
                     Ok(Placed::Hit(at)) => at,
                     Ok(Placed::Upload(at)) => {
                         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -1708,7 +1939,13 @@ fn place_programs<T: Transport>(
                 let hash = crate::program_cache::hash(&words);
                 // As the kernels' programs above: another trace's held scripts may make room once
                 // nothing queued can run them (a replay restores them, as it does its programs).
-                let address = match cache.place_hashed_evicting(&words, hash, !in_flight) {
+                let placed_here = cache.place_hashed_evicting(&words, hash, !in_flight);
+                if matches!(placed_here, Ok(Placed::Hit(_) | Placed::Upload(_))) {
+                    let bytes = (words.len() as u64 * 4).next_multiple_of(16);
+                    program_meter_charge(tile, hash, bytes, "(list scripts)");
+                    op_programs_charge(tile, hash, bytes);
+                }
+                let address = match placed_here {
                     Ok(Placed::Hit(address)) => address,
                     Ok(Placed::Upload(address)) => {
                         let bytes: Vec<u8> =
@@ -1766,28 +2003,46 @@ fn place_programs<T: Transport>(
         }
     }
     let room = cache.room();
+    let (largest, metered) = program_meter(tile);
+    let largest: Vec<String> = largest.iter().map(|(b, op)| format!("{op} {b}")).collect();
     let why = format!(
         "a list's programs do not fit the program cache of the unit at {tile:?}: the list needs \
          {needed} bytes in {} programs; the capture in progress holds {} of its {} bytes, and \
-         the largest run it leaves is {} bytes (traces hold {})",
+         the largest run it leaves is {} bytes (traces hold {}); the capture's programs there, \
+         {metered} bytes, by op (`{label}` refused): {}",
         seen.len(),
         room.protected,
         room.region,
         room.largest,
-        room.held
+        room.held,
+        largest.join(", ")
     );
-    // The bytes fit, but not in one run: the capture's own programs went in between programs
-    // other traces held, evicted since. Taken again in a cache cleared of those, they pack.
-    Err(PlaceError::Failed(
-        if room.protected > 0 && needed <= room.region - room.protected {
-            TraceError::ProgramsScattered(format!(
-                "{why}: the capture's own programs lie scattered where other traces' were"
-            ))
+    Err(PlaceError::Failed(room_refusal(&room, needed, why)))
+}
+
+/// Why a capture's list did not fit a unit's program cache (`room`, the list needing `needed`
+/// bytes), typed for the retry that may fit it:
+/// - **scattered**: packed, the capture's own programs would leave a run of `needed`, but as
+///   placed they leave none (they went in between programs other traces held, evicted since).
+///   Taken again in a cache cleared of those, they pack.
+/// - **crowded**: no packing leaves the run, or the largest run already holds `needed` (what
+///   fills it is the list's own and in-flight programs, which a clear keeps): dealt from a
+///   hashed start unit (`Session::set_spread_capture`), the ops between products put theirs on
+///   other units. Qwen4's `Chunk{16, 128}` was refused after a clear with a 10,912-byte run for
+///   10,864 bytes, typed scattered, and so was never taken spread.
+fn room_refusal(room: &crate::program_cache::Room, needed: u64, why: String) -> TensorError {
+    let packed_fits = needed <= room.region - room.protected;
+    if room.protected == 0 {
+        TensorError::Shape(why)
+    } else if packed_fits && room.largest < needed {
+        TraceError::ProgramsScattered(format!(
+            "{why}: the capture's own programs lie scattered where other traces' were"
+        ))
+        .into()
+    } else {
+        TraceError::ProgramsCrowded(format!("{why}: the capture's own programs fill the unit"))
             .into()
-        } else {
-            TensorError::Shape(why)
-        },
-    ))
+    }
 }
 
 /// Why [`place_programs`] placed nothing.
@@ -2824,8 +3079,8 @@ fn op_stamps(
     uc: &trace::UnitCapture,
     calls: &trace::CallIndex,
     range: core::ops::Range<usize>,
-) -> [u32; 3] {
-    use crate::profile_mode::{Detail, ProfileOptions};
+) -> [u32; crate::profile_mode::DETAILS] {
+    use crate::profile_mode::{Detail, ProfileOptions, DETAILS};
     let options = |detail| ProfileOptions {
         detail,
         ..ProfileOptions::default()
@@ -2834,8 +3089,9 @@ fn op_stamps(
         options(Detail::Ops),
         options(Detail::Full),
         options(Detail::Pipeline),
+        options(Detail::Release),
     ];
-    let mut count = [0u32; 3];
+    let mut count = [0u32; DETAILS];
     let mut log_words = 0u32;
     let mut nc_words = 0u32;
     let mut add = |entries: &[[u32; 8]]| {
@@ -2848,6 +3104,7 @@ fn op_stamps(
             if head == tt_isa::dm::op::WAIT && entries[i][1] == tt_isa::dm::WAIT_PREFETCH {
                 count[0] += 2;
                 count[2] += 2;
+                count[3] += 2;
             }
             use tt_isa::dataflow::{Action, Stream};
             if head == tt_isa::dm::op::CB
@@ -3117,8 +3374,14 @@ impl<T: Transport> Session<T> {
             prefetch_keeps_units: true,
             packed_twins_on: true,
             twins: Vec::new(),
+            constant_twins: Vec::new(),
+            stale_twins: Vec::new(),
+            volatile_twins: Vec::new(),
+            capture_twins: Vec::new(),
             // `TT_BARRIER_RELEASE=0`: every unit polls unit 0's counter, as before.
             barrier_release: std::env::var("TT_BARRIER_RELEASE").map_or(true, |v| v != "0"),
+            // B arrives at once and waits later (inkling-loop.md P0, kept).
+            split_barriers: crate::dm::SPLIT_BARRIERS_DEFAULT,
             // `TT_BARRIER_PRUNE=0`: a capture keeps every barrier.
             barrier_prune: std::env::var("TT_BARRIER_PRUNE").map_or(true, |v| v != "0"),
             last_prune: None,
@@ -3139,6 +3402,8 @@ impl<T: Transport> Session<T> {
             block_stream: tensor::BlockStream::from_env(),
             reuse: tensor::Reuse::Off,
             block_scores: None,
+            measurement: true,
+            pending_flops: 0,
             // `TT_STREAM_PREFETCH_UNITS=<n>`: as `TT_PREFETCH_UNITS`.
             stream_prefetch_units: units_from_env("TT_STREAM_PREFETCH_UNITS", PREFETCH_UNITS),
             // `TT_PREFETCH_ANCHOR=last|own-oldest`: a development knob for
@@ -3225,6 +3490,9 @@ impl<T: Transport> Session<T> {
             last_dense_dealt: None,
             probe_scratch: None,
             op_label: "",
+            pin_first: false,
+            deal_seed: None,
+            spread_capture: false,
             staging_at: 0,
             staging_busy: false,
             tilize: Tilize::Host,
@@ -3252,6 +3520,7 @@ impl<T: Transport> Session<T> {
             capture: None,
             traces: Default::default(),
             next_trace: 0,
+            captures_begun: 0,
             epoch: 0,
             recoveries: 0,
             _cleanup: Vec::new(),
@@ -3748,6 +4017,9 @@ impl<T: Transport> Session<T> {
             nc_image,
             w4,
             zero_rows: Vec::new(),
+            softmax_masks: Vec::new(),
+            capture_zero_rows: Vec::new(),
+            capture_softmax_masks: Vec::new(),
             contiguous_b: std::collections::HashMap::new(),
         });
         // Measured block choices made by earlier processes of the same build, under the same
@@ -3823,7 +4095,9 @@ impl<T: Transport> Session<T> {
     /// [`Session::empty`] from the allocator's free space, never a capture's pool of slots its
     /// earlier ops freed (whose readers a replay runs unsynced): a tensor-parallel engine's
     /// gather reserve, written by the other card's E1 (`burn_tt::tp`). Allocated in a capture,
-    /// it stays allocated past the trace's release until freed.
+    /// it stays allocated past the trace's release until freed, and is not the capture's own
+    /// tensor (its log leaves it out): a later capture of the same graph, which finds it
+    /// allocated, sees the same tensors (a residency plan pass and the capture applying its plan).
     pub fn empty_outside_pool(
         &mut self,
         rows: usize,
@@ -3832,7 +4106,7 @@ impl<T: Transport> Session<T> {
     ) -> Result<DramTensor, TensorError> {
         self.dram_state()?
             .alloc
-            .uploading(|a| DramTensor::alloc_elem(a, rows, cols, elem))
+            .uploading(|a| a.unlogged(|a| DramTensor::alloc_elem(a, rows, cols, elem)))
     }
 
     /// Convert resident F32 data to physically packed BF16 using ties-even.
@@ -5423,8 +5697,22 @@ impl<T: Transport> Session<T> {
         if !p.owned() {
             return Ok(());
         }
-        if let Some(i) = self.twins.iter().position(|(q, _)| *q == p) {
+        while let Some(i) = self.twins.iter().position(|(q, _)| *q == p) {
             let (_, twin) = self.twins.swap_remove(i);
+            self.constant_twins
+                .retain(|(_, c)| c.placement != twin.placement);
+            self.free_placement(twin.placement)?;
+        }
+        while let Some(i) = self.stale_twins.iter().position(|(q, _)| q.placement == p) {
+            let (_, twin) = self.stale_twins.swap_remove(i);
+            self.free_placement(twin.placement)?;
+        }
+        while let Some(i) = self
+            .volatile_twins
+            .iter()
+            .position(|(q, _)| q.placement == p)
+        {
+            let (_, twin) = self.volatile_twins.swap_remove(i);
             self.free_placement(twin.placement)?;
         }
         // A trace's: its replays read or write it (`crate::trace`). One the capture made itself
@@ -5651,6 +5939,45 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
+    /// Split each barrier on every unit's B mover (`tt_isa::dm::SPLIT_BARRIERS`; on by default,
+    /// `docs/plans/inkling-loop.md` P0, kept 2026-12-09; off only for gates): B arrives at
+    /// once and waits only before the first later entry that is not its own control
+    /// (`tt_isa::dm::split_early`), so the next op's start runs under the release, and unit 0 checks
+    /// its counter between those entries. The same lists and traces, run bit for bit as without it
+    /// (`step315_split_barrier`). Syncs first; traces captured before stay valid. The `profile`
+    /// image ignores it.
+    #[doc(hidden)]
+    pub fn set_split_barriers(&mut self, on: bool) -> Result<(), TensorError> {
+        if self.capture.is_some() {
+            return Err(TraceError::Capturing.into());
+        }
+        self.sync()?;
+        self.split_barriers = on;
+        let Session { dev, units, .. } = self;
+        for unit in units.iter() {
+            if let (Some(b), Some(r)) = (unit.mover.as_ref(), unit.resident.as_ref()) {
+                b.set_split_barriers(dev, r.window(), on)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every running unit's count of entries its B mover ran under a split barrier
+    /// (`tt_isa::dm::SPLIT_EARLY`, wrapping, since the mover started), `None` for a unit not
+    /// running; syncs first. For gates.
+    #[doc(hidden)]
+    pub fn split_early_counts(&mut self) -> Result<Vec<Option<u32>>, TensorError> {
+        self.sync()?;
+        let Session { dev, units, .. } = self;
+        units
+            .iter()
+            .map(|unit| match (unit.mover.as_ref(), unit.resident.as_ref()) {
+                (Some(b), Some(r)) => Ok(Some(b.split_early(dev, r.window())?)),
+                _ => Ok(None),
+            })
+            .collect()
+    }
+
     /// The barrier counter and the session's count start again at zero, and no
     /// tile has a target to wait for: on a recovery, with nothing queued.
     /// Unit 0's barrier counter and every unit's release word to zero, and unit 0's release
@@ -5795,6 +6122,7 @@ impl<T: Transport> Session<T> {
             l1_writes,
             mover_arena,
             column_weights,
+            split_barriers,
             ..
         } = self;
         let idle = units.iter().all(|u| u.queued.is_empty());
@@ -5844,6 +6172,9 @@ impl<T: Transport> Session<T> {
                 if let Some(cap) = prefetch_cap(*column_weights) {
                     b.set_prefetch_cap(dev, r.window(), cap)?;
                 }
+                b.set_split_barriers(dev, r.window(), *split_barriers)?;
+                // The `profile` image compiles split barriers out: there every barrier waits whole,
+                // so a profile's barrier and control are ~2 ms a step above the bench's.
             }
             unit.nc = Some(nc);
             // The op-level credit words start at zero, as every op that counts in one leaves it
@@ -5876,6 +6207,75 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
+    /// The unit an op's jobs are dealt from (`docs/plans/qwen4-loop.md` 6.9): its queue `q` runs on
+    /// unit `first + q`. Unit 0 everywhere but in a capture with [`Session::set_spread_capture`] on.
+    /// Unit 0 runs a part of every op dealt from it, so it holds every distinct program of a trace
+    /// (the program meter: Qwen4's QSA traces were refused there for room).
+    ///
+    /// Ops kept at unit 0: linked ops and products (their entries name their partners' tiles, or
+    /// the next product's weights stream past their units), attention, the mesh's
+    /// ([`Session::submit_jobs_on_first`]), and those spanning the units. Each such op seeds a
+    /// segment: the ops after it, up to the next, start at one unit, a hash of it, below the units
+    /// it ran on (the last product's, past which the next one's weights stream). A segment's ops
+    /// so share their units, as dealt from unit 0 they did (a barrier between them is pruned where
+    /// each unit reads what it wrote); every repeat of a layer deals as the last (planned
+    /// residency's periods and holders see the same units); and the segments' programs are spread
+    /// over the units rather than all on unit 0. Before the capture's first such op, unit 0.
+    fn deal_start(
+        &mut self,
+        jobs: &[tensor::Job],
+        desc: &crate::graph::OpDesc,
+        units: usize,
+    ) -> usize {
+        if !self.spread_capture {
+            return 0;
+        }
+        let n = self.units.len();
+        let spread = units.clamp(1, n);
+        let Some(c) = self.capture.as_ref() else {
+            return 0;
+        };
+        // The units the op's jobs occupy ([`Session::enqueue_work_inner`]'s width).
+        let width = spread.min(jobs.len().max(1));
+        let name = desc.name;
+        let fixed = [
+            "matmul",
+            "product",
+            "attention",
+            "mesh",
+            "exchange",
+            "gather",
+            "rows_to_dense",
+            "rows_from_dense",
+        ]
+        .iter()
+        .any(|k| name.contains(k))
+            || desc.agent.is_some()
+            || !desc.parts.is_empty()
+            || self.pin_first
+            || linked_groups(jobs, spread).is_ok_and(|l| l.is_some());
+        if fixed {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            name.hash(&mut h);
+            spread.hash(&mut h);
+            for job in jobs {
+                job.len().hash(&mut h);
+            }
+            self.deal_seed = Some(h.finish());
+            return 0;
+        }
+        let (Some(seed), w) = (self.deal_seed, c.weight_units) else {
+            return 0;
+        };
+        // Units past the last product's are where the next one's weights stream.
+        let room = if w == 0 { n } else { w.min(n) };
+        if n < 2 || width >= room {
+            return 0;
+        }
+        (seed % (room - width + 1) as u64) as usize
+    }
+
     /// Queue an op's jobs ([`Session::execute`] with batching): each unit's
     /// share as few lists as fit, then -- with more than one unit -- a barrier
     /// on every unit, since the next op may read what any unit wrote.
@@ -5891,8 +6291,9 @@ impl<T: Transport> Session<T> {
             .as_ref()
             .map(|c| c.units.iter().map(|u| u.stream.len()).collect());
         let mut what = "";
+        let first = self.deal_start(&jobs, &desc, units);
         let start = self.mark();
-        let result = self.enqueue_work_inner(jobs, units, budget, &mut what);
+        let result = self.enqueue_work_inner(jobs, units, first, budget, &mut what);
         self.host.ops += 1;
         self.stage(HostStage::Enqueue, start);
         if let (Some(c), Some(starts)) = (self.capture.as_mut(), starts) {
@@ -5900,6 +6301,7 @@ impl<T: Transport> Session<T> {
             if let Err(e) = &result {
                 if c.failed.is_none() {
                     c.scattered = matches!(e, TensorError::Trace(TraceError::ProgramsScattered(_)));
+                    c.crowded = matches!(e, TensorError::Trace(TraceError::ProgramsCrowded(_)));
                 }
                 c.failed.get_or_insert_with(|| format!("{what}: {e}"));
             }
@@ -5914,7 +6316,7 @@ impl<T: Transport> Session<T> {
                     .map(|(u, s)| s..u.stream.len())
                     .collect(),
                 barrier: self.units.len() > 1,
-                stamps: [0; 3],
+                stamps: [0; crate::profile_mode::DETAILS],
                 bytes: Default::default(),
                 unit_bytes: Vec::new(),
                 ahead: std::mem::take(&mut self.prefetch_lists),
@@ -5925,6 +6327,10 @@ impl<T: Transport> Session<T> {
                 allocs: std::mem::take(&mut self.pending_allocs),
                 writes_unread: Vec::new(),
                 desc: std::sync::Arc::new(desc),
+                cost: trace::OpCost {
+                    flops: std::mem::take(&mut self.pending_flops),
+                    ..op_programs_take()
+                },
             });
             if c.planned {
                 crate::graph::op_queued(c.ops.len());
@@ -6053,6 +6459,7 @@ impl<T: Transport> Session<T> {
         &mut self,
         jobs: Vec<tensor::Job>,
         units: usize,
+        first: usize,
         budget: u64,
         what: &mut &'static str,
     ) -> Result<(), TensorError> {
@@ -6067,10 +6474,21 @@ impl<T: Transport> Session<T> {
         // ([`linked_groups`]).
         let mut linked = linked_groups(&jobs, spread)?;
         let lens: Vec<usize> = jobs.iter().map(Vec::len).collect();
-        let mut queues: Vec<Vec<Step>> = vec![Vec::new(); spread];
+        // Queue `q` is unit `q`: the op's queues are units `first..first + width`
+        // ([`Session::deal_start`]), the ones before it empty. Dealt from past unit 0, an op of
+        // fewer jobs than units spans only its jobs' (each job is still on queue `j % spread`).
+        let width = spread.min(jobs.len().max(1));
+        let first = if linked.is_some() || first + width > n {
+            0
+        } else {
+            first
+        };
+        let width = if first > 0 { width } else { spread };
+        let mut queues: Vec<Vec<Step>> = vec![Vec::new(); first + width];
         for (j, job) in jobs.into_iter().enumerate() {
-            queues[j % spread].extend(job);
+            queues[first + j % width].extend(job);
         }
+        let dealt = queues.len();
         if self.capture.is_some() {
             self.pending_shape = shape_of(&queues);
             self.pending_allocs = self.dram.as_ref().map_or(0, |d| d.alloc.logged().len());
@@ -6110,7 +6528,9 @@ impl<T: Transport> Session<T> {
         // replay to count. Nothing below loops over the session's other units: on many
         // tiles that was a host cost every op paid.
         let capturing = self.capture.is_some();
-        let mut arriving: Vec<usize> = (0..spread).filter(|&u| !queues[u].is_empty()).collect();
+        let mut arriving: Vec<usize> = (0..queues.len())
+            .filter(|&u| !queues[u].is_empty())
+            .collect();
         // A released barrier is released by unit 0 once it arrives: it arrives at every one,
         // with a list of its own where the op did not run on it.
         if self.releasing()
@@ -6125,8 +6545,11 @@ impl<T: Transport> Session<T> {
         // barrier is counted, since that target includes the unit's own arrival,
         // which it would wait for in vain. It rides at the front of the unit's first
         // list for the op ([`lead_with`]), not in a list of its own.
-        let mut behind: Vec<Option<u32>> = vec![None; spread];
+        let mut behind: Vec<Option<u32>> = vec![None; queues.len()];
         if n > 1 {
+            // Unit 0 holds the barrier counter, which its mover's start resets: started even for
+            // an op dealt past it ([`Session::deal_start`]).
+            self.ensure_unit(0)?;
             for &u in &arriving {
                 self.ensure_unit(u)?;
             }
@@ -6142,13 +6565,13 @@ impl<T: Transport> Session<T> {
         // profile mode syncs after every op), which catches every unit up on the card but puts
         // no wait in a replay's stream.
         let trace_behind: Vec<Option<u32>> = match &self.capture {
-            Some(c) if n > 1 => (0..spread)
+            Some(c) if n > 1 => (0..queues.len())
                 .map(|u| {
                     (!queues[u].is_empty() && c.units[u].barriers_accounted != c.barrier_ops)
                         .then(|| self.barriers.wrapping_sub(c.barriers_base))
                 })
                 .collect(),
-            _ => vec![None; spread],
+            _ => vec![None; queues.len()],
         };
         let mut trace_behind = trace_behind;
         // In rounds: every unit's first list, then every unit's second, and
@@ -6223,7 +6646,7 @@ impl<T: Transport> Session<T> {
             ]
         });
         let fold = barrier.filter(|_| self.capture.is_none());
-        let mut folded = vec![false; spread];
+        let mut folded = vec![false; dealt];
         // A prefetching product's `PREFETCH` lists (`tile_op::matmul::Plan::push_prefetched_jobs`): in
         // a capture each goes into its unit's stream ahead of the unit's catch-up wait, behind a
         // wait for its anchor -- the last weight-streaming product, or the last the unit took
@@ -6380,7 +6803,11 @@ impl<T: Transport> Session<T> {
     ) -> Result<Vec<[(u32, u32); 3]>, TensorError> {
         let placed = {
             let Session {
-                dev, units, ttinsn, ..
+                dev,
+                units,
+                ttinsn,
+                op_label,
+                ..
             } = self;
             let unit = &mut units[u];
             let w = unit.resident.as_ref().unwrap().window();
@@ -6393,6 +6820,7 @@ impl<T: Transport> Session<T> {
                 seg,
                 in_flight,
                 *ttinsn,
+                op_label,
             ) {
                 Ok(p) => Ok(p),
                 Err(PlaceError::Full) => Err(()),
@@ -6406,7 +6834,11 @@ impl<T: Transport> Session<T> {
                 self.drain_unit(u)?;
                 self.stage(HostStage::Drain, d0);
                 let Session {
-                    dev, units, ttinsn, ..
+                    dev,
+                    units,
+                    ttinsn,
+                    op_label,
+                    ..
                 } = self;
                 let unit = &mut units[u];
                 let w = unit.resident.as_ref().unwrap().window();
@@ -6418,6 +6850,7 @@ impl<T: Transport> Session<T> {
                     seg,
                     false,
                     *ttinsn,
+                    op_label,
                 )?)
             }
         }
@@ -6787,8 +7220,20 @@ impl<T: Transport> Session<T> {
                 .programs
                 .place_hashed_evicting(&words, hash, attempt == 1)
             {
-                Ok(Placed::Hit(at)) => at,
+                Ok(Placed::Hit(at)) => {
+                    op_programs_charge(
+                        unit.tile,
+                        hash,
+                        (words.len() as u64 * 4).next_multiple_of(16),
+                    );
+                    at
+                }
                 Ok(Placed::Upload(at)) => {
+                    op_programs_charge(
+                        unit.tile,
+                        hash,
+                        (words.len() as u64 * 4).next_multiple_of(16),
+                    );
                     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
                     dev.l1_write(w, unit.tile, at, &bytes)?;
                     at
@@ -6871,6 +7316,9 @@ impl<T: Transport> Session<T> {
             return Err(TraceError::NotBatching.into());
         }
         self.dram_state()?;
+        // A constant's twin written since is its operand's again before the capture reads it.
+        self.refresh_twins()?;
+        self.capture_twins.clear();
         self.sync()?;
         for u in 0..self.units.len() {
             self.ensure_unit(u)?;
@@ -6902,8 +7350,13 @@ impl<T: Transport> Session<T> {
             .collect();
         // What was planned before the capture is no captured op's.
         crate::l1::take_planned_top();
+        program_meter_reset();
+        self.pending_flops = 0;
+        self.captures_begun += 1;
+        self.deal_seed = None;
         self.capture = Some(trace::Capture {
             epoch: self.epoch,
+            serial: self.captures_begun,
             barriers_base: self.barriers,
             barriers: 0,
             barrier_ops: 0,
@@ -6912,6 +7365,7 @@ impl<T: Transport> Session<T> {
             ops: Vec::new(),
             failed: None,
             scattered: false,
+            crowded: false,
             weight_anchor: None,
             weight_units: 0,
             unit_anchors: Vec::new(),
@@ -7328,6 +7782,20 @@ impl<T: Transport> Session<T> {
                 None
             }
         };
+        // A joined op's parts held to its moves: parts that race across units refuse the trace
+        // (`crate::barriers::check_parts`).
+        let coords_parts: Vec<(u8, u8)> = self
+            .units
+            .iter()
+            .map(|u| (u.tile.x(), u.tile.y()))
+            .collect();
+        let unordered = match capture.failed.is_none() && refused.is_none() {
+            true => {
+                let found = crate::barriers::check_parts(&capture, &coords_parts);
+                (!found.is_empty()).then(|| found.join("\n"))
+            }
+            false => None,
+        };
         if capture.planned {
             // Its write window ends with it; what the session's movers may read (operand reuse)
             // does not.
@@ -7341,9 +7809,15 @@ impl<T: Transport> Session<T> {
             .then(|| capture.applied.as_ref().map(|a| a.region_base))
             .flatten();
         // A planned capture's plan, cached under its key while its captures are its own.
-        let cached = capture
-            .plan_key
-            .map(|key| (key, capture.applied.clone().filter(|_| refused.is_none())));
+        let cached = capture.plan_key.map(|key| {
+            (
+                key,
+                capture
+                    .applied
+                    .clone()
+                    .filter(|_| refused.is_none() && unordered.is_none()),
+            )
+        });
         // A plan pass whose trace is wanted only if it plans nothing, its plan made: neither
         // analysed nor stored ([`Session::begin_trace_planning`]).
         let park = capture.discard_if_planned
@@ -7477,6 +7951,10 @@ impl<T: Transport> Session<T> {
             self.release_trace(*id)?;
             return Err(TraceError::Planned(why.clone()).into());
         }
+        if let (Some(why), Ok(id)) = (&unordered, &result) {
+            self.release_trace(*id)?;
+            return Err(TraceError::UnorderedParts(why.clone()).into());
+        }
         if result.is_err() {
             for (u, held) in held.iter().enumerate() {
                 for &(generation, at) in held {
@@ -7554,6 +8032,7 @@ impl<T: Transport> Session<T> {
             mut ops,
             failed,
             scattered,
+            crowded,
             region_base,
             pool,
             ..
@@ -7566,7 +8045,7 @@ impl<T: Transport> Session<T> {
         // Each op's alone, so in parallel.
         if !park {
             let stamps = crate::barriers::parallel_map(&ops, |op| {
-                let mut most = [0u32; 3];
+                let mut most = [0u32; crate::profile_mode::DETAILS];
                 for ((uc, calls), range) in units.iter().zip(&calls).zip(&op.entries) {
                     let s = op_stamps(uc, calls, range.clone());
                     most = core::array::from_fn(|d| most[d].max(s[d]));
@@ -7674,6 +8153,14 @@ impl<T: Transport> Session<T> {
                     "an op failed during the trace capture ({why}): nothing was kept; taken again \
                      once other traces' programs are evicted (`Session::clear_unprotected_programs`), \
                      its programs pack"
+                ))
+                .into());
+            }
+            if crowded {
+                return Err(TraceError::ProgramsCrowded(format!(
+                    "an op failed during the trace capture ({why}): nothing was kept; taken again \
+                     with its small ops dealt from other units (`Session::set_spread_capture`), \
+                     its programs may fit"
                 ))
                 .into());
             }
@@ -7958,6 +8445,8 @@ impl<T: Transport> Session<T> {
             }
             Some(_) => {}
         }
+        // A constant's twin written since (an input the host wrote): its new row packed first.
+        self.refresh_twins()?;
         // A mover stopped since (a failed list) starts here, which moves the
         // epoch on as well.
         let check = self.mark();
@@ -8646,7 +9135,14 @@ impl<T: Transport> Session<T> {
         let (kind, bcast) = tensor::broadcast_of(op, a, b)?;
         let operands: Vec<&DramTensor> = [Some(a), b, c].into_iter().flatten().collect();
         let out_elem = tensor::result_elem(kind, tensor::eltwise_formats_as(kind, &operands, out)?);
-        let twin = self.new_twin(a.rows, a.cols, out_elem)?;
+        let reduces = crate::sfpu::chain::get(kind).is_some_and(|ch| ch.reduces().is_some());
+        // A reducing chain's result is one row whatever its operands' (its tile row's row 0): its
+        // twin is that row's (`tensor::row_twins`).
+        let rows = match reduces && a.rows <= 32 && tensor::row_twins() {
+            true => 1,
+            false => a.rows,
+        };
+        let twin = self.new_twin(rows, a.cols, out_elem)?;
         let alloc = &mut self.dram_state()?.alloc;
         // The SFPU's, or refused: the mover only moves data.
         let work =
@@ -8666,7 +9162,6 @@ impl<T: Transport> Session<T> {
         self.keep_twin(&out, twin)?;
         let out = out?;
         self.last_runs = Some((out.placement.clone(), tiles_of(&out), units));
-        let reduces = crate::sfpu::chain::get(kind).is_some_and(|ch| ch.reduces().is_some());
         out.set_pad(match tensor::eltwise_rows(kind, a.rows) {
             // A row sum's result is its row 0; the links after it compute the others too.
             _ if reduces => tensor::Pad::Undefined,
@@ -9119,14 +9614,55 @@ impl<T: Transport> Session<T> {
 
     /// Repack logical source coordinates into a new matrix on the card.
     /// Preserves bits and leaves ragged output padding undefined.
+    ///
+    /// A one-row F32 result over a long row writes its packed twin as it is assembled
+    /// (`tensor::row_twins`, [`Session::set_packed_twins`]): a product or a norm after it reads
+    /// the row with no packing op.
     pub fn repack(
         &mut self,
         t: &DramTensor,
         sources: &[[usize; 2]],
         dims: [usize; 2],
     ) -> Result<DramTensor, TensorError> {
-        let work = tensor::repack(&mut self.dram_state()?.alloc, t, sources, dims)?;
-        let out = self.execute(work, RESET_BUDGET)?;
+        self.repack_many(
+            &[t],
+            &sources.iter().map(|&at| (0, at)).collect::<Vec<_>>(),
+            dims,
+        )
+    }
+
+    /// One row's runs of `t` laid out as the rows of a new tensor ([`tensor::split_row`],
+    /// [`tensor::RowSplit`]): a head split of a one-row projection, spread over as many units as it
+    /// has source tiles. Bit for bit; padding undefined. One F32 output row of whole tiles writes
+    /// its packed twin as it moves, as [`Session::repack`]'s does (one row of a multi-row result,
+    /// read by a norm or a product).
+    pub fn split_row(
+        &mut self,
+        t: &DramTensor,
+        s: tensor::RowSplit,
+    ) -> Result<DramTensor, TensorError> {
+        let twin = match t.elem {
+            tensor::Elem::F32 if s.rows == 1 && s.w % 32 == 0 && tensor::row_twins() => {
+                self.new_twin(1, s.w, tensor::Elem::F32)?
+            }
+            _ => None,
+        };
+        // A job a run of source tiles: as many units as tiles, up to every unit.
+        let units = self.units.len().max(1);
+        let work =
+            match tensor::split_row(&mut self.dram_state()?.alloc, t, s, units, twin.as_ref()) {
+                Ok(work) => work,
+                Err(e) => {
+                    if let Some(twin) = twin {
+                        self.free(twin)?;
+                    }
+                    return Err(e);
+                }
+            };
+        let units = work.jobs.len().clamp(1, self.units.len().max(1));
+        let out = self.execute_on(work, units, RESET_BUDGET);
+        self.keep_twin(&out, twin)?;
+        let out = out?;
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
     }
@@ -9149,15 +9685,99 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// `t` (`[rows, k]`) laid out as a column-block operand ([`tensor::spread_cols`]): a job an
+    /// output tile, on as many units as jobs. Its rows past `t`'s are undefined.
+    pub fn spread_cols(&mut self, t: &DramTensor) -> Result<DramTensor, TensorError> {
+        let work = tensor::spread_cols(&mut self.dram_state()?.alloc, t)?;
+        let units = work.jobs.len().clamp(1, self.units.len().max(1));
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
+    /// [`Session::eltwise3`] where `b` or `c` is a column-block operand (`spread`: its blocks'
+    /// tiles, `0` for an operand of `a`'s shape; [`crate::tile_op::eltwise_spread`]), made by
+    /// [`Session::spread_cols`]: bit for bit the op over that operand spread to `a`'s shape. A
+    /// one-row result writes its packed twin as [`Session::eltwise3`]'s does. Its padding is
+    /// undefined.
+    pub fn eltwise3_spread(
+        &mut self,
+        op: tensor::Eltwise,
+        a: &DramTensor,
+        b: Option<&DramTensor>,
+        c: Option<&DramTensor>,
+        spread: [usize; 2],
+    ) -> Result<DramTensor, TensorError> {
+        let op = op.in_mode(self.math);
+        let units = self.spread_for(tiles_of(a));
+        let units = self.follow_runs(a, units);
+        let overlap = self.overlap();
+        let twin = self.new_twin(a.rows, a.cols, tensor::output_elem(op.kind))?;
+        let alloc = &mut self.dram_state()?.alloc;
+        let whole = tensor::BlockOperand::whole;
+        let work = match crate::tile_op::eltwise_spread(
+            op,
+            whole(a),
+            b.map(whole),
+            c.map(whole),
+            spread,
+            twin.as_ref(),
+            None,
+        )
+        .and_then(|o| o.map(|mut o| o.build(alloc, units, overlap)).transpose())
+        {
+            Ok(Some(work)) => work,
+            other => {
+                if let Some(twin) = twin {
+                    self.free(twin)?;
+                }
+                other?;
+                return Err(TensorError::Shape(format!(
+                    "element-wise {:#x} with a column-block operand: no SFPU program computes it",
+                    op.kind
+                )));
+            }
+        };
+        let out = self.execute_on(work, units, RESET_BUDGET);
+        self.keep_twin(&out, twin)?;
+        let out = out?;
+        self.last_runs = Some((out.placement.clone(), tiles_of(&out), units));
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
     /// Copy raw datums from multiple resident inputs using logical geometry.
+    /// A one-row result writes its packed twin as [`Session::repack`]'s does.
     pub fn repack_many(
         &mut self,
         inputs: &[&DramTensor],
         sources: &[(usize, [usize; 2])],
         dims: [usize; 2],
     ) -> Result<DramTensor, TensorError> {
-        let work = tensor::repack_many(&mut self.dram_state()?.alloc, inputs, sources, dims)?;
-        let out = self.execute(work, RESET_BUDGET)?;
+        let twin = match inputs.first() {
+            Some(t) if t.elem == tensor::Elem::F32 && tensor::row_twins() => {
+                self.new_twin(dims[0], dims[1], tensor::Elem::F32)?
+            }
+            _ => None,
+        };
+        let work = match tensor::repack_many(
+            &mut self.dram_state()?.alloc,
+            inputs,
+            sources,
+            dims,
+            twin.as_ref(),
+        ) {
+            Ok(work) => work,
+            Err(e) => {
+                if let Some(twin) = twin {
+                    self.free(twin)?;
+                }
+                return Err(e);
+            }
+        };
+        let out = self.execute(work, RESET_BUDGET);
+        self.keep_twin(&out, twin)?;
+        let out = out?;
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
     }
@@ -9488,8 +10108,12 @@ impl<T: Transport> Session<T> {
     }
 
     /// Rows of `sources` gathered into a new tensor ([`tensor::gather_rows`]):
-    /// an embedding's lookup on the card. Its padding is zero only where every
-    /// source's is and the rows fill whole tiles.
+    /// an embedding's lookup on the card. With [`tensor::gather_pad_zero`], a ragged gather with
+    /// no hole reads its padding rows from the kept zero row ([`Session::zero_row`]) whatever its
+    /// sources' padding claims, so it is laid out by its shape alone. Its padding is claimed zero
+    /// where no row is a hole, its padding rows are (none, or zeroed) and its columns' padding,
+    /// moved with each row, is (every source's is, or the columns fill whole tiles), so a product
+    /// whose `K` is the gathered rows refills nothing (`docs/plans/inkling-loop.md` C2').
     pub fn gather_rows(
         &mut self,
         sources: &[&DramTensor],
@@ -9505,11 +10129,37 @@ impl<T: Transport> Session<T> {
             * cols.div_ceil(32)
             / tensor::GATHER_DEAL_ROWS;
         let units = self.spread_for(tiles.max(dealt));
-        let work = tensor::gather_rows(&mut self.dram_state()?.alloc, sources, rows, cols, units)?;
+        let holes = rows.iter().any(|&(k, _)| k == tensor::GATHER_HOLE);
+        let cols_zero = cols % 32 == 0
+            || rows
+                .iter()
+                .all(|&(k, _)| k == tensor::GATHER_HOLE || sources[k].pad() == tensor::Pad::Zero);
+        // The padding rows zeroed by the shape alone, whatever the sources' claims: the gather is
+        // laid out alike in every run of a step, as a planned capture needs of its second run (a
+        // step's state, a source here, may be claimed zero when its plan pass begins and not
+        // after the pass wrote it: `step318_short_conv`, a ragged width). The output is claimed
+        // zero only where its columns' padding is too (below).
+        let zero_row = match sources.first() {
+            Some(t)
+                if tensor::gather_pad_zero()
+                    && rows.len() % 32 != 0
+                    && !holes
+                    && !matches!(t.elem, tensor::Elem::Packed(_)) =>
+            {
+                Some(self.zero_row_uncaptured(cols, t.elem)?)
+            }
+            _ => None,
+        };
+        let work = tensor::gather_rows(
+            &mut self.dram_state()?.alloc,
+            sources,
+            rows,
+            cols,
+            units,
+            zero_row.as_ref(),
+        )?;
         let out = self.execute_on(work, units, RESET_BUDGET)?;
-        let zero = rows.len() % 32 == 0
-            && sources.iter().all(|t| t.pad() == tensor::Pad::Zero)
-            && rows.iter().all(|&(k, _)| k != tensor::GATHER_HOLE);
+        let zero = (rows.len() % 32 == 0 || zero_row.is_some()) && !holes && cols_zero;
         out.set_pad(if zero {
             tensor::Pad::Zero
         } else {
@@ -9534,6 +10184,33 @@ impl<T: Transport> Session<T> {
         if src.pad() != tensor::Pad::Zero {
             dst.set_pad(tensor::Pad::Undefined);
         }
+        Ok(())
+    }
+
+    /// Runs of rows of `src` over rows of `dst`, in place ([`tensor::write_row_runs`]): `(d, s,
+    /// n)` makes `dst` rows `d..d + n` `src` rows `s..s + n`. A short convolution's state
+    /// advanced by a step, its window's last rows over the state's own, a face band's rows one
+    /// read and one write a face column. Nothing queued for what it refuses.
+    pub fn write_row_runs(
+        &mut self,
+        dst: &DramTensor,
+        src: &DramTensor,
+        runs: &[(usize, usize, usize)],
+    ) -> Result<(), TensorError> {
+        use tensor::OpPadding;
+        let mut tile_rows: Vec<usize> = runs
+            .iter()
+            .flat_map(|&(_, s, n)| s / 32..(s + n.max(1) - 1) / 32 + 1)
+            .collect();
+        tile_rows.sort_unstable();
+        tile_rows.dedup();
+        let units = self.spread_for(tile_rows.len() * dst.grid()[1]);
+        let jobs = tensor::write_row_runs(dst, src, runs, units)?;
+        self.drop_twin(dst)?;
+        // In place, but `dst`'s rows are only written: the rest of it is not moved.
+        let desc = crate::graph::OpDesc::new("write_row_runs", [src], [dst]);
+        self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
+        dst.set_pad(tensor::RowRunWrite.produces(&[dst, src]));
         Ok(())
     }
 
@@ -9593,6 +10270,28 @@ impl<T: Transport> Session<T> {
             dst.set_pad(tensor::Pad::Undefined);
         }
         Ok(())
+    }
+
+    /// One row of `dst` written in place, `dst` row `indices[0]` becoming the `[1, g S]` row that
+    /// `values`' `[g, S]` block makes with its rows side by side
+    /// ([`crate::index::scatter_row_segments_jobs`]): a decode step's keys or values as a per-head
+    /// norm or RoPE leaves them, a head a row, written into a position-major cache's row with no
+    /// repack of them first. The same bytes in the same addresses as
+    /// [`Session::scatter_rows_into_block`] of that row; no host address, so a trace replays it
+    /// with the index it finds. Shapes it does not take are refused by name, nothing queued.
+    pub fn scatter_row_segments_into(
+        &mut self,
+        dst: &DramTensor,
+        indices: &DramTensor,
+        values: tensor::BlockOperand<'_>,
+    ) -> Result<(), TensorError> {
+        self.drop_twin(dst)?;
+        let units = self.spread_for(crate::index::scatter_row_segments_work(values));
+        let jobs = crate::index::scatter_row_segments_jobs(dst, indices, values, units)?;
+        // In place, but `dst`'s row is only written (`record::SCATTER_ROWS`), never read. Whole
+        // tiles of columns at a row below `dst.rows`: none of `dst`'s padding is written.
+        let desc = crate::graph::OpDesc::new("scatter_rows", [indices, values.tensor], [dst]);
+        self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)
     }
 
     /// A copy of `table` with `values`' row `i` at its row `indices[i]`
@@ -9747,6 +10446,55 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// The column sums of `w`'s products with the column `x` (`[w.rows, 1]`) broadcast across
+    /// it, `[1, w.cols]`, as one op ([`tensor::sum_products_rows`]): bit for bit
+    /// [`Session::eltwise`] `MUL` (`x` broadcast by column) then [`Session::sum_rows`], the
+    /// product never written. Refused unless [`tensor::sum_products_fits`]. Its padding is zero
+    /// where `w` has no padding columns, else undefined (a padding column's products with a
+    /// non-finite `x` are not zero).
+    pub fn sum_products_rows(
+        &mut self,
+        w: &DramTensor,
+        x: &DramTensor,
+    ) -> Result<DramTensor, TensorError> {
+        let [_, ct] = w.grid();
+        let units = self.spread_for(ct).clamp(1, ct);
+        let work = tensor::sum_products_rows(&mut self.dram_state()?.alloc, w, x, units)?;
+        let units = units.min(work.jobs.len());
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        out.set_pad(if w.cols % 32 == 0 {
+            tensor::Pad::Zero
+        } else {
+            tensor::Pad::Undefined
+        });
+        Ok(out)
+    }
+
+    /// [`Session::sum_products_rows`] for each column of `x` (`[w.rows, n]`) as one op
+    /// ([`tensor::sum_products_columns`]): column `j`'s sums, bit for bit
+    /// [`Session::sum_products_rows`]' of that column alone, are row `32 j` of the result
+    /// (`[32 n, w.cols]`, `[1, w.cols]` for one column; every other row zero, the padding as
+    /// [`Session::sum_products_rows`]'). A router's `t` rows of logits (`x` its hidden rows
+    /// transposed).
+    pub fn sum_products_columns(
+        &mut self,
+        w: &DramTensor,
+        x: &DramTensor,
+    ) -> Result<DramTensor, TensorError> {
+        let [_, ct] = w.grid();
+        let items = x.cols * ct;
+        let units = self.spread_for(items).clamp(1, items);
+        let work = tensor::sum_products_columns(&mut self.dram_state()?.alloc, w, x, units)?;
+        let units = units.min(work.jobs.len());
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        out.set_pad(if w.cols % 32 == 0 {
+            tensor::Pad::Zero
+        } else {
+            tensor::Pad::Undefined
+        });
+        Ok(out)
+    }
+
     /// `a` reduced over `axis` by `op`: `[rows, 1]` over columns, `[1, cols]`
     /// over rows. On the SFPU ([`tensor::sfpu_reduce`]); a sum over rows in
     /// Flex's order ([`Session::sum_rows`]).
@@ -9804,6 +10552,174 @@ impl<T: Transport> Session<T> {
         let alloc = &mut self.dram_state()?.alloc;
         let work = crate::softmax::softmax_rows(alloc, x, mask, scale, mode)?;
         self.execute_on(work, units, RESET_BUDGET)
+    }
+
+    /// Whether [`Session::softmax_short`] takes `x`: F32 rows that
+    /// [`tensor::softmax_short_fits`], with `SUB_EXP`, `DIV` and (`scaled`) `MUL_SCALAR` on their
+    /// own (precise) programs in this session's math mode, as the separate ops would run them.
+    pub fn softmax_short_takes(&self, x: &DramTensor, scaled: bool) -> bool {
+        use crate::sfpu::ops::kind_sfpu;
+        let exact = |kind: u32| {
+            let op = tensor::Eltwise {
+                kind,
+                scalar: 0.0,
+                scalar2: 0.0,
+            };
+            op.in_mode(self.math).kind == kind
+        };
+        x.elem == tensor::Elem::F32
+            && tensor::softmax_short_fits(x.rows, x.cols)
+            && exact(kind_sfpu::SUB_EXP)
+            && exact(kind_sfpu::DIV)
+            && (!scaled || exact(crate::kind::MUL_SCALAR))
+    }
+
+    /// Burn's plain softmax over each row of `x` (`[rows, cols]`, F32), of `x * scale` where
+    /// `scale` is given, as one op ([`tensor::softmax_short_rows`]: one job a tile row, the scale,
+    /// the maximum, `SUB_EXP`, the sum and `DIV` on the row where it lies in L1): bit for bit
+    /// `MUL_SCALAR` (if scaled), [`Session::reduce`] (`Max`), `SUB_EXP` by its column,
+    /// [`Session::reduce`] (`Sum`) and `DIV` by its column, its padding zeroed and claimed so
+    /// (`Pad::Zero`). Refused unless [`Session::softmax_short_takes`].
+    pub fn softmax_short(
+        &mut self,
+        x: &DramTensor,
+        scale: Option<f32>,
+    ) -> Result<DramTensor, TensorError> {
+        if !self.softmax_short_takes(x, scale.is_some()) {
+            return Err(TensorError::Shape(format!(
+                "a short-row softmax of {:?} [{}, {}] in {:?}",
+                x.elem, x.rows, x.cols, self.math
+            )));
+        }
+        // The masks for the tile rows with padding: data, so every shape runs the same programs.
+        let ragged = x.cols % 32 != 0;
+        let full = (ragged && x.rows >= 32)
+            .then(|| self.softmax_mask(32, x.cols))
+            .transpose()?;
+        let last = (x.rows % 32 != 0)
+            .then(|| self.softmax_mask(x.rows % 32, x.cols))
+            .transpose()?;
+        let alloc = &mut self.dram_state()?.alloc;
+        let work = tensor::softmax_short_rows(alloc, x, [full.as_ref(), last.as_ref()], scale)?;
+        let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        out.set_pad(tensor::Pad::Zero);
+        Ok(out)
+    }
+
+    /// Whether [`Session::pick_normalize`] takes `x` picked by `ids`: F32 `x`, I32 `ids` of its
+    /// rows, [`tensor::pick_normalize_fits`], and `DIV`, `ADD_SCALAR` and `MUL_SCALAR` on their
+    /// own (precise) programs in this session's math mode, as the separate ops would run them.
+    pub fn pick_normalize_takes(&self, x: &DramTensor, ids: &DramTensor) -> bool {
+        use crate::sfpu::ops::kind_sfpu;
+        let exact = |kind: u32| {
+            let op = tensor::Eltwise {
+                kind,
+                scalar: 0.0,
+                scalar2: 0.0,
+            };
+            op.in_mode(self.math).kind == kind
+        };
+        x.elem == tensor::Elem::F32
+            && ids.elem == tensor::Elem::I32
+            && ids.rows == x.rows
+            && tensor::pick_normalize_fits(x.rows, x.cols, ids.cols)
+            && exact(kind_sfpu::DIV)
+            && exact(crate::kind::ADD_SCALAR)
+            && exact(crate::kind::MUL_SCALAR)
+    }
+
+    /// A router's weights from its picks as one op ([`tensor::pick_normalize_rows`]: one job a
+    /// tile row, the picks, their sum, `+ eps`, the division and `* scale` where the picks lie in
+    /// L1): bit for bit [`Session::pick_columns`], [`Session::reduce`] (`Sum` over columns),
+    /// `ADD_SCALAR` (`eps`, if given), `DIV` by that column and `MUL_SCALAR` (`scale`, if given),
+    /// its padding unclaimed (`Pad::Undefined`, as theirs). Refused unless
+    /// [`Session::pick_normalize_takes`].
+    pub fn pick_normalize(
+        &mut self,
+        x: &DramTensor,
+        ids: &DramTensor,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<DramTensor, TensorError> {
+        if !self.pick_normalize_takes(x, ids) {
+            return Err(TensorError::Shape(format!(
+                "a pick's normalisation of {:?} [{}, {}] by {:?} [{}, {}] in {:?}",
+                x.elem, x.rows, x.cols, ids.elem, ids.rows, ids.cols, self.math
+            )));
+        }
+        let alloc = &mut self.dram_state()?.alloc;
+        let work = tensor::pick_normalize_rows(alloc, x, ids, eps, scale)?;
+        let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
+    /// Whether [`Session::top_k_pick_normalize`] takes `select` and `source` (`[rows, cols]` F32)
+    /// and `k`: [`tensor::top_k_pick_normalize_fits`], and the pick's kernels exact in this
+    /// session's mode, as [`Session::pick_normalize_takes`] asks.
+    pub fn top_k_pick_normalize_takes(
+        &self,
+        select: &DramTensor,
+        source: &DramTensor,
+        k: usize,
+    ) -> bool {
+        use crate::sfpu::ops::kind_sfpu;
+        let exact = |kind: u32| {
+            let op = tensor::Eltwise {
+                kind,
+                scalar: 0.0,
+                scalar2: 0.0,
+            };
+            op.in_mode(self.math).kind == kind
+        };
+        select.elem == tensor::Elem::F32
+            && source.elem == tensor::Elem::F32
+            && [select.rows, select.cols] == [source.rows, source.cols]
+            && tensor::top_k_pick_normalize_fits(select.rows, select.cols, k)
+            && exact(kind_sfpu::DIV)
+            && exact(crate::kind::ADD_SCALAR)
+            && exact(crate::kind::MUL_SCALAR)
+    }
+
+    /// A router's choice and weights as one op on one unit ([`tensor::top_k_pick_normalize`]),
+    /// `(ids, weights)`: bit for bit [`Session::top_k_ids`] of `select` then
+    /// [`Session::pick_normalize`] of `source` at those ids, the pick reading both from the
+    /// top-k's L1. The ids' padding as [`Session::top_k_ids`]' (`tensor::TopKIds`), the weights'
+    /// unclaimed. Refused unless [`Session::top_k_pick_normalize_takes`].
+    pub fn top_k_pick_normalize(
+        &mut self,
+        select: &DramTensor,
+        source: &DramTensor,
+        k: usize,
+        eps: Option<f32>,
+        scale: Option<f32>,
+    ) -> Result<(DramTensor, DramTensor), TensorError> {
+        if !self.top_k_pick_normalize_takes(select, source, k) {
+            return Err(TensorError::Shape(format!(
+                "a top-{k} and its pick of {:?} [{}, {}] from {:?} [{}, {}] in {:?}",
+                select.elem,
+                select.rows,
+                select.cols,
+                source.elem,
+                source.rows,
+                source.cols,
+                self.math
+            )));
+        }
+        let alloc = &mut self.dram_state()?.alloc;
+        let (work, ids) = tensor::top_k_pick_normalize(alloc, select, source, k, eps, scale)?;
+        let out = match self.execute_on(work, 1, RESET_BUDGET) {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = self.free(ids);
+                return Err(e);
+            }
+        };
+        ids.set_pad(tensor::OpPadding::produces(&tensor::TopKIds, &[select]));
+        out.set_pad(tensor::Pad::Undefined);
+        Ok((ids, out))
     }
 
     /// How [`Session::softmax_rows`]' passes reach the output (`crate::softmax::Mode`): `SUB_EXP`
@@ -9877,13 +10793,92 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// An L2 clip, `a min(scale / (sqrt(sum(a a)) + eps), cap)` over each row: bit for bit
+    /// [`Session::l2_clip_factor`] then `kind::MUL` by its column, the two ops `Tt` ran. Rows that
+    /// [`row_stat_apply_fits`] (a decode step's heads) run as one op
+    /// ([`tensor::row_statistic_apply`], with [`row_stat_apply`] on): the factor and the product
+    /// with no barrier between them; others as the two ops.
+    pub fn l2_clip(
+        &mut self,
+        a: &DramTensor,
+        eps: f32,
+        scale: f32,
+        cap: f32,
+    ) -> Result<DramTensor, TensorError> {
+        if cap.is_nan() {
+            return Err(TensorError::Shape("an L2 clip's bound is a NaN".into()));
+        }
+        let stat = crate::sfpu::norm::Statistic::L2Clip { eps, scale, cap };
+        if self.row_stat_apply_takes(a, None) {
+            return self.row_stat_apply(a, stat, None, tensor::Elem::F32);
+        }
+        let factor = self.l2_clip_factor(a, eps, scale, cap)?;
+        let mul = tensor::Eltwise {
+            kind: crate::kind::MUL,
+            scalar: 0.0,
+            scalar2: 0.0,
+        };
+        let out = self.eltwise3_as(mul, a, Some(&factor), None, None);
+        self.free(factor)?;
+        out
+    }
+
+    /// Whether `a` (and `gamma`) take [`tensor::row_statistic_apply`]: [`row_stat_apply`] on, F32
+    /// rows that [`row_stat_apply_fits`], a `gamma` of one row as wide, and the element-wise ops
+    /// on the SFPU's precise programs.
+    fn row_stat_apply_takes(&self, a: &DramTensor, gamma: Option<&DramTensor>) -> bool {
+        let div = tensor::Eltwise {
+            kind: crate::sfpu::ops::kind_sfpu::DIV,
+            scalar: 0.0,
+            scalar2: 0.0,
+        };
+        row_stat_apply()
+            && row_stat_apply_fits(a.rows, a.cols)
+            && a.elem == tensor::Elem::F32
+            && gamma.is_none_or(|g| (g.rows, g.cols, g.elem) == (1, a.cols, tensor::Elem::F32))
+            && div.in_mode(self.math).kind == div.kind
+    }
+
+    /// [`tensor::row_statistic_apply`] run: each tile row's runs spread as a decode row's
+    /// [`tensor::rms_divide`] spreads its tiles, at least [`RMS_DIVIDE_TILES`] a job (every job
+    /// reads its tile row whole).
+    fn row_stat_apply(
+        &mut self,
+        a: &DramTensor,
+        stat: crate::sfpu::norm::Statistic,
+        gamma: Option<&DramTensor>,
+        out: tensor::Elem,
+    ) -> Result<DramTensor, TensorError> {
+        let per = a.grid()[1];
+        let per_row = self
+            .spread_for(tiles_of(a))
+            .min(per.div_ceil(RMS_DIVIDE_TILES))
+            .max(1);
+        let work = tensor::row_statistic_apply(
+            &mut self.dram_state()?.alloc,
+            a,
+            stat,
+            gamma,
+            per_row,
+            out,
+        )?;
+        let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        self.last_runs = Some((out.placement.clone(), tiles_of(&out), units));
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
     /// `a / sqrt(mean(a a) + eps)` over each row, RMSNorm up to its scale: bit for bit
     /// [`Session::rms`] then `kind_sfpu::DIV` by its column. A decode row with a packed row
     /// ([`Session::set_packed_rms`]) runs as one op ([`tensor::rms_divide`]): every unit computes
     /// the statistic from the packed row and divides its own tiles, so no unit waits on one that
     /// computed the statistic alone ([`Session::set_rms_divide`] turns it off). With `gamma`
     /// (`[1, cols]`), the result is then multiplied by it, a row broadcast down `a`'s rows: bit for
-    /// bit the norm then `kind::MUL` by `gamma`, inside the same op on a decode row.
+    /// bit the norm then `kind::MUL` by `gamma`, inside the same op on a decode row. Rows that
+    /// [`row_stat_apply_fits`] (a decode step's heads, up to 32 rows of up to 256 columns) run as
+    /// one op too ([`tensor::row_statistic_apply`], with [`row_stat_apply`] on): the statistic,
+    /// the division and the scale with no barrier between them.
     pub fn rms_norm(
         &mut self,
         a: &DramTensor,
@@ -9918,6 +10913,13 @@ impl<T: Transport> Session<T> {
             && a.elem == tensor::Elem::F32
             && div.in_mode(self.math).kind == div.kind;
         if !fused {
+            // A decode step's heads: the statistic, the division and the scale as one op.
+            if !PROBE_NORM_TAIL.load(std::sync::atomic::Ordering::Relaxed)
+                && self.row_stat_apply_takes(a, gamma)
+            {
+                let stat = crate::sfpu::norm::Statistic::Rms { eps };
+                return self.row_stat_apply(a, stat, gamma, out);
+            }
             let stat = self.rms(a, eps)?;
             if a.rows > 1 && PROBE_NORM_TAIL.load(std::sync::atomic::Ordering::Relaxed) {
                 self.free(stat)?;
@@ -10297,7 +11299,7 @@ impl<T: Transport> Session<T> {
             return self.zero_packed_padding(t, format).map(Some);
         }
         let units = self.spread_for(tiles_of(t));
-        if t.placement.owned() {
+        if t.placement.owned() || REPAIR_VIEWS_IN_PLACE.load(std::sync::atomic::Ordering::Relaxed) {
             // A write in place like any other: a packed twin is dropped.
             self.drop_twin(t)?;
             let jobs = tensor::fill_pad(t, 0.0, units)?;
@@ -10883,6 +11885,11 @@ impl<T: Transport> Session<T> {
             );
         }
         let m = if a_transposed { a.cols } else { a.rows };
+        {
+            let k = if a_transposed { a.rows } else { a.cols };
+            let n = if b_transposed { b.rows } else { b.cols };
+            self.note_flops(2 * m as u64 * k as u64 * n as u64);
+        }
         // A packed `A` is read as whole tiles of its format.
         let thin = self.thin_matmul_reads
             && route.packed_a().is_none()
@@ -10907,6 +11914,29 @@ impl<T: Transport> Session<T> {
             .then(|| self.packed_twin(a).cloned())
             .flatten()
             .filter(|t| t.elem == a.elem);
+        // A constant's (an operand the capture neither made nor wrote): packed once, outside the
+        // capture, and kept as its twin, so no replay packs it again (`tensor::row_twins`).
+        let twin = match twin {
+            None if packs && ca.is_none() => match self.constant_twin(a, units, budget) {
+                Ok(t) => t,
+                Err(e) => {
+                    if let Some(c) = cb {
+                        let _ = self.free(c);
+                    }
+                    return Err(e);
+                }
+            },
+            t => t,
+        };
+        if let Some(t) = twin.as_ref().filter(|_| self.capture.is_some()) {
+            if self
+                .constant_twins
+                .iter()
+                .any(|(_, c)| c.placement == t.placement)
+            {
+                self.capture_twins.push(t.placement.clone());
+            }
+        }
         let packed = if packs && twin.is_none() {
             // On the product's own units: the rest stay out of the op (a unit that sits out ops
             // is free for other work, `decode-to-bandwidth.md` Phase 5).
@@ -11176,18 +12206,149 @@ impl<T: Transport> Session<T> {
     /// product's where the unchosen blocks add exact zeros. An index at or past `b`'s blocks stops
     /// the mover (`DOMAIN`) before it reads. `a`'s row is packed first (`tensor::pack_row`); each
     /// job reads the indices' tile into a slot kept out of the arena while it is planned.
+    ///
+    /// **Several rows** (`a` of `t` rows, `2..=tensor::ROUTED_ROWS_MAX`): row `i` of the `[t, N]`
+    /// result is row `i` of `a` against the blocks of `ids`' row `row + i`, by the jobs the one-row
+    /// product of that row makes, so bit for bit `t` one-row products; one op (and one op packing
+    /// the rows, `tensor::pack_rows`) rather than `t` (`tensor::matmul_routed_rows`;
+    /// `docs/plans/inkling-loop.md` C3).
     #[allow(clippy::too_many_arguments)]
     pub fn matmul_routed(
         &mut self,
         a: &DramTensor,
         b: &DramTensor,
         ids: &DramTensor,
-        [row, k]: [usize; 2],
+        rk: [usize; 2],
         block: usize,
         mode: tensor::Routed,
         fidelity: Fidelity,
         out_elem: tensor::Elem,
     ) -> Result<DramTensor, TensorError> {
+        let mut outs =
+            self.matmul_routed_inner(a, &[b], ids, rk, block, mode, fidelity, out_elem)?;
+        Ok(outs.pop().expect("one product's result"))
+    }
+
+    /// [`Session::matmul_routed`] of one `a` against several matrices `bs` of one shape and format
+    /// (a mixture-of-experts layer's `gate` and `up`), as **one joined op**
+    /// (`docs/plans/inkling-vertical-slice.md`): `a` packed once, each product's jobs its own
+    /// (`tensor::matmul_routed_joined`), so each result is bit for bit the product alone; one
+    /// result a matrix, in `bs`' order. The products are the op's ordered parts
+    /// (`graph::OpDesc::parts`): none touches another's result, so they share one launch and one
+    /// barrier, and one read of `a`'s packed row. Several rows as [`Session::matmul_routed`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_routed_many(
+        &mut self,
+        a: &DramTensor,
+        bs: &[&DramTensor],
+        ids: &DramTensor,
+        rk: [usize; 2],
+        block: usize,
+        mode: tensor::Routed,
+        fidelity: Fidelity,
+        out_elem: tensor::Elem,
+    ) -> Result<Vec<DramTensor>, TensorError> {
+        self.matmul_routed_inner(a, bs, ids, rk, block, mode, fidelity, out_elem)
+    }
+
+    /// A grouped product (`tensor::matmul_grouped`; slice 9): `a`'s tile rows are pages of tokens,
+    /// page `p` multiplied by the block of `b` that row `p` of `pid` (I32 `[pages, 1]`) names on
+    /// the card. `Columns`: a mixture-of-experts layer's `gate` or `up`, `[pages 32, block 32]`;
+    /// `Rows`: its `down`, `[pages 32, N]`. Each page streams its expert's block once for its up
+    /// to 32 tokens. Under the performance contract (ADR 0008); its padding is undefined.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_grouped(
+        &mut self,
+        a: &DramTensor,
+        b: &DramTensor,
+        pid: &DramTensor,
+        block: usize,
+        mode: tensor::Routed,
+        fidelity: Fidelity,
+        out_elem: tensor::Elem,
+    ) -> Result<DramTensor, TensorError> {
+        let out = match out_elem {
+            tensor::Elem::F32 => crate::matmul::Out::Fp32,
+            tensor::Elem::BF16 => tensor::bf16_result(),
+            other => {
+                return Err(TensorError::Elem {
+                    op: "a grouped matmul's result".into(),
+                    got: other,
+                    wants: tensor::Elem::F32,
+                })
+            }
+        };
+        let route = SrcRoute::edges(a.format(), b.format()).ok_or_else(|| {
+            TensorError::Shape(format!(
+                "a grouped product of {:?} and {:?} operands: no gather reads them",
+                a.format(),
+                b.format()
+            ))
+        })?;
+        let fidelity = match fidelity {
+            Fidelity::HiFi4 if self.derived_fidelity => route.full_precision(),
+            other => other,
+        };
+        let units = self.units.len().max(1);
+        // The indices' slot, as a routed product's: the arena's last tile slot.
+        let end = crate::l1::arena().end;
+        let slot = (end - tt_isa::dm::TILE_SLOT) & !(tt_isa::dram::ALIGN - 1);
+        let arena_was = crate::l1::set_arena_end(slot);
+        let ring_was = (crate::l1::ring_end() > slot).then(|| crate::l1::set_ring_end(Some(slot)));
+        let work = self.dram_state().and_then(|d| {
+            tensor::matmul_grouped(
+                &mut d.alloc,
+                a,
+                b,
+                pid,
+                block,
+                mode,
+                route,
+                fidelity,
+                units,
+                slot,
+                out,
+            )
+        });
+        crate::l1::set_arena_end(arena_was);
+        if let Some(was) = ring_was {
+            crate::l1::set_ring_end(was);
+        }
+        let planned = crate::l1::take_planned();
+        crate::l1::note_planned(crate::l1::Planned {
+            top: planned.top.max(end),
+            need: planned.need + tt_isa::dm::TILE_SLOT,
+        });
+        let tensor::Work { out: c, jobs, desc } = work?;
+        match self.submit_jobs_on(jobs, desc, units, RESET_BUDGET) {
+            Ok(()) => {
+                c.set_pad(tensor::Pad::Undefined);
+                Ok(c)
+            }
+            Err(e) => {
+                if let Ok(d) = self.dram_state() {
+                    d.alloc.free(&c.placement);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_routed_inner(
+        &mut self,
+        a: &DramTensor,
+        bs: &[&DramTensor],
+        ids: &DramTensor,
+        [row, k]: [usize; 2],
+        block: usize,
+        mode: tensor::Routed,
+        fidelity: Fidelity,
+        out_elem: tensor::Elem,
+    ) -> Result<Vec<DramTensor>, TensorError> {
+        let b = *bs
+            .first()
+            .ok_or_else(|| TensorError::Shape("a routed op of no products".into()))?;
         let out = match out_elem {
             tensor::Elem::F32 => crate::matmul::Out::Fp32,
             tensor::Elem::BF16 => tensor::bf16_result(),
@@ -11231,17 +12392,34 @@ impl<T: Transport> Session<T> {
                 self.thin_stream_count
             });
         let units = units.max(1);
-        let packed = self
-            .dram_state()
-            .and_then(|d| tensor::pack_row(&mut d.alloc, a, units))
-            .and_then(|work| self.execute_on(work, units, RESET_BUDGET))?;
+        // One row packed as it always was -- or its packed twin read, where the element-wise op
+        // that made it wrote one ([`Session::set_packed_twins`]; an alias, which frees nothing);
+        // several rows each packed in one op.
+        let twin = match a.rows == 1 && tensor::column_blocks() {
+            true => self
+                .packed_twin(a)
+                .filter(|t| t.elem == a.elem)
+                .map(DramTensor::alias),
+            false => None,
+        };
+        let packed = match twin {
+            Some(twin) => twin,
+            None => self
+                .dram_state()
+                .and_then(|d| match a.rows {
+                    1 => tensor::pack_row(&mut d.alloc, a, units),
+                    _ => tensor::pack_rows(&mut d.alloc, a, units),
+                })
+                .and_then(|work| self.execute_on(work, units, RESET_BUDGET))?,
+        };
         // The indices' slot: the arena's last tile slot, out of every layout the jobs plan.
         let end = crate::l1::arena().end;
         let slot = (end - tt_isa::dm::TILE_SLOT) & !(tt_isa::dram::ALIGN - 1);
         let arena_was = crate::l1::set_arena_end(slot);
         let ring_was = (crate::l1::ring_end() > slot).then(|| crate::l1::set_ring_end(Some(slot)));
-        let work = self.dram_state().and_then(|d| {
-            tensor::matmul_routed(
+        let work = self.dram_state().and_then(|d| match (bs.len(), a.rows) {
+            // One product of one row as it always was.
+            (1, 1) => tensor::matmul_routed(
                 &mut d.alloc,
                 a,
                 &packed,
@@ -11256,6 +12434,38 @@ impl<T: Transport> Session<T> {
                 slot,
                 out,
             )
+            .map(tensor::JoinedWork::of),
+            (1, _) => tensor::matmul_routed_rows(
+                &mut d.alloc,
+                a,
+                &packed,
+                b,
+                ids,
+                [row, k],
+                block,
+                mode,
+                route,
+                fidelity,
+                units,
+                slot,
+                out,
+            )
+            .map(tensor::JoinedWork::of),
+            _ => tensor::matmul_routed_joined(
+                &mut d.alloc,
+                a,
+                &packed,
+                bs,
+                ids,
+                [row, k],
+                block,
+                mode,
+                route,
+                fidelity,
+                units,
+                slot,
+                out,
+            ),
         });
         crate::l1::set_arena_end(arena_was);
         if let Some(was) = ring_was {
@@ -11269,11 +12479,26 @@ impl<T: Transport> Session<T> {
             top: planned.top.max(end),
             need: planned.need + tt_isa::dm::TILE_SLOT,
         });
-        let result = work.and_then(|work| self.execute_on(work, units, RESET_BUDGET));
+        let result = work.and_then(|work| {
+            let tensor::JoinedWork { outs, jobs, desc } = work;
+            match self.submit_jobs_on(jobs, desc, units, RESET_BUDGET) {
+                Ok(()) => Ok(outs),
+                Err(e) => {
+                    if let Ok(d) = self.dram_state() {
+                        for c in &outs {
+                            d.alloc.free(&c.placement);
+                        }
+                    }
+                    Err(e)
+                }
+            }
+        });
         self.free(packed)?;
-        let out = result?;
-        out.set_pad(tensor::Pad::Undefined);
-        Ok(out)
+        let outs = result?;
+        for c in &outs {
+            c.set_pad(tensor::Pad::Undefined);
+        }
+        Ok(outs)
     }
 
     /// `op(A_i) @ op(B_i)` for each pair of blocks in `items`, every product
@@ -11360,7 +12585,9 @@ impl<T: Transport> Session<T> {
         budget: u64,
         sinks: Option<crate::attention::Sinks<'_>>,
     ) -> Result<DramTensor, TensorError> {
-        let [_, d, l, dv] = dims;
+        let [m, d, l, dv] = dims;
+        // A head's two products, `q k^T` and `p v`: `2 m l (d + dv)`, noted as the op is queued.
+        let flops = 2 * (items.len() * m * l * (d + dv)) as u64;
         let work = items.len() * (d / 32 + dv / 32) * l.div_ceil(32);
         // A unit a head at most: past as many heads as units, a unit's heads are one job
         // (`attention::items_per_job`), so its blocks run once for them all.
@@ -11400,12 +12627,118 @@ impl<T: Transport> Session<T> {
             Ok(work) => {
                 // The units its jobs were built for: each unit's first job reads the mask.
                 let units = crate::attention::job_units(units, work.jobs.len());
+                self.note_flops(flops);
                 self.execute_on(work, units, budget)
             }
             Err(e) => Err(e),
         };
         self.keep_twin(&out, twin)?;
         let out = out?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
+    /// The Gated DeltaNet's delta rule for one token over `items`' value heads, as one op
+    /// ([`crate::delta_rule::delta_rule`]): each head's output row into the returned
+    /// `[out_rows, out_cols]` F32 tensor (padding undefined), its state into `s_out` where given
+    /// (`s` itself, in place), else into a new tensor, returned second. One head a job, a unit a
+    /// head while there are units.
+    #[allow(clippy::too_many_arguments)]
+    pub fn delta_rule_with(
+        &mut self,
+        operands: [&DramTensor; 6],
+        s_out: Option<&DramTensor>,
+        items: &[crate::delta_rule::Item],
+        out_dims: [usize; 2],
+        dims: [usize; 2],
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+    ) -> Result<(DramTensor, Option<DramTensor>), TensorError> {
+        let [kd, vd] = dims;
+        let work = items.len() * 3 * (kd / 32) * (vd / 32);
+        let units = self.spread_for(work).min(items.len()).max(1);
+        let (work, fresh) = self.dram_state().and_then(|s| {
+            crate::delta_rule::delta_rule(
+                &mut s.alloc,
+                operands,
+                s_out,
+                items,
+                out_dims,
+                dims,
+                route,
+                fidelity,
+            )
+        })?;
+        let units = units.min(work.jobs.len()).max(1);
+        // Three products a token and head, `k S`, `q S` and `k^T d`: `2 kd vd` each.
+        let tokens: usize = items.iter().map(|it| it.tokens.len()).sum();
+        self.note_flops(6 * tokens as u64 * kd as u64 * vd as u64);
+        match self.execute_on(work, units, budget) {
+            Ok(out) => {
+                out.set_pad(tensor::Pad::Undefined);
+                if let Some(t) = &fresh {
+                    t.set_pad(tensor::Pad::Undefined);
+                }
+                Ok((out, fresh))
+            }
+            Err(e) => {
+                if let (Some(t), Ok(s)) = (&fresh, self.dram_state()) {
+                    s.alloc.free(&t.placement);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// A flash-style attention's block part (`attention::attention_partials`): each item a key/value
+    /// head's query rows against one block of keys, its `o_b`, `m_b` and `l_b` written as
+    /// `attention::PARTIALS_EXTRA` documents, the blocks spread over the grid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_partials(
+        &mut self,
+        q: &DramTensor,
+        k: &DramTensor,
+        v: &DramTensor,
+        mask: &DramTensor,
+        bias: &DramTensor,
+        items: &[crate::attention::BlockItem],
+        index: Option<(&DramTensor, usize)>,
+        dims: [usize; 4],
+        layout: [usize; 2],
+        rows: usize,
+        scale: f32,
+        fidelity: Fidelity,
+        budget: u64,
+    ) -> Result<DramTensor, TensorError> {
+        if !self.unpack_transposed_b {
+            return Err(TensorError::Shape(
+                "attention partials read their keys transposed by the unpacker, which is off"
+                    .into(),
+            ));
+        }
+        let [_, d, lb, dv] = dims;
+        let work = items.len() * (d / 32 + dv / 32) * lb.div_ceil(32);
+        let units = self.spread_for(work).min(items.len()).max(1);
+        let work = self.dram_state().and_then(|s| {
+            crate::attention::attention_partials(
+                &mut s.alloc,
+                q,
+                k,
+                v,
+                mask,
+                bias,
+                items,
+                index,
+                dims,
+                layout,
+                rows,
+                scale,
+                fidelity,
+                units,
+            )
+        });
+        let out = self.execute_on(work?, units, budget)?;
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
     }
@@ -11434,7 +12767,9 @@ impl<T: Transport> Session<T> {
         into: &DramTensor,
     ) -> Result<(), TensorError> {
         self.drop_twin(into)?;
-        let [_, d, l, dv] = dims;
+        let [m, d, l, dv] = dims;
+        // A head's two products, `q k^T` and `p v`: `2 m l (d + dv)`, noted as the op is queued.
+        let flops = 2 * (items.len() * m * l * (d + dv)) as u64;
         let work = items.len() * (d / 32 + dv / 32) * l.div_ceil(32);
         let heads = items.len() * crate::attention::probe_runs(l);
         let units = self.spread_for(work).min(heads).max(1);
@@ -11458,6 +12793,7 @@ impl<T: Transport> Session<T> {
             Some(into),
         )?;
         let units = crate::attention::job_units(units, work.jobs.len());
+        self.note_flops(flops);
         self.execute_on(work, units, budget)?;
         into.set_pad(tensor::Pad::Undefined);
         Ok(())
@@ -11482,6 +12818,7 @@ impl<T: Transport> Session<T> {
     ) -> Result<DramTensor, TensorError> {
         use tensor::OpPadding;
         use tt_isa::format::TileFormat;
+        self.note_flops(2 * items.len() as u64 * mkn[0] as u64 * mkn[1] as u64 * mkn[2] as u64);
         // Each operand read in its own edge format, as [`Session::matmul_dram_as`] reads them: a
         // BF16 `B` (a BF16 KV cache's keys and values) unpacked as BF16, the product of the values
         // it widens to, bit for bit the widened `B`'s (`SrcRoute::Edges`, gate `step270`).
@@ -11730,13 +13067,84 @@ impl<T: Transport> Session<T> {
     /// (34 us of every replayed SmolLM2 layer's attention, twice:
     /// `docs/completed-plans/replay-fixed-cost.md`). The caller must not free it.
     fn zero_row(&mut self, cols: usize, elem: tensor::Elem) -> Result<DramTensor, TensorError> {
-        let kept = &self.dram_state()?.zero_rows;
-        if let Some((_, _, z)) = kept.iter().find(|(c, e, _)| (*c, *e) == (cols, elem)) {
+        let serial = self.capture.as_ref().map(|c| c.serial);
+        let dram = self.dram_state()?;
+        // A capture's own constants serve it alone: those of a capture no longer in progress go.
+        dram.capture_zero_rows.retain(|r| Some(r.0) == serial);
+        let kept = dram.zero_rows.iter().map(|(c, e, z)| (*c, *e, z));
+        let mine = dram
+            .capture_zero_rows
+            .iter()
+            .map(|(_, c, e, z)| (*c, *e, z));
+        if let Some((_, _, z)) = kept.chain(mine).find(|&(c, e, _)| (c, e) == (cols, elem)) {
             return Ok(z.clone());
         }
         let z = self.metadata(&vec![0; cols], [1, cols], elem)?;
-        self.dram_state()?.zero_rows.push((cols, elem, z.clone()));
+        let dram = self.dram_state()?;
+        match serial {
+            Some(serial) => dram.capture_zero_rows.push((serial, cols, elem, z.clone())),
+            None => dram.zero_rows.push((cols, elem, z.clone())),
+        }
         Ok(z)
+    }
+
+    /// The `[rows, cols]` F32 mask of `1.0` with zero padding that [`Session::softmax_short`]
+    /// zeroes a tile row's padding by (`tensor::softmax_short_mask_words`): made once a shape, as
+    /// [`Session::zero_row`] is, outside a capture in progress where one can pause (so no replay
+    /// writes it again), else in the capture. The caller must not free it.
+    fn softmax_mask(&mut self, rows: usize, cols: usize) -> Result<DramTensor, TensorError> {
+        let kept = |s: &mut Self| -> Result<Option<DramTensor>, TensorError> {
+            let serial = s.capture.as_ref().map(|c| c.serial);
+            let dram = s.dram_state()?;
+            dram.capture_softmax_masks.retain(|m| Some(m.0) == serial);
+            let kept = dram.softmax_masks.iter().map(|(d, m)| (*d, m));
+            let mine = dram.capture_softmax_masks.iter().map(|(_, d, m)| (*d, m));
+            Ok(kept
+                .chain(mine)
+                .find(|(d, _)| *d == [rows, cols])
+                .map(|(_, m)| m.clone()))
+        };
+        if let Some(m) = kept(self)? {
+            return Ok(m);
+        }
+        let make = |s: &mut Self| -> Result<DramTensor, TensorError> {
+            let words = tensor::softmax_short_mask_words(rows, cols);
+            let m = s.metadata(&words, [rows, cols], tensor::Elem::F32)?;
+            // As `zero_row`'s: made in a capture, it is that trace's alone.
+            let serial = s.capture.as_ref().map(|c| c.serial);
+            let dram = s.dram_state()?;
+            match serial {
+                Some(serial) => dram
+                    .capture_softmax_masks
+                    .push((serial, [rows, cols], m.clone())),
+                None => dram.softmax_masks.push(([rows, cols], m.clone())),
+            }
+            Ok(m)
+        };
+        match &self.capture {
+            Some(c) if !c.planned => self.paused_as(true, make)?,
+            _ => make(self),
+        }
+    }
+
+    /// [`Session::zero_row`], made outside a capture in progress ([`Session::paused_as`], data
+    /// movement alone) when it is not kept yet, so no replay writes it again: a row gather's
+    /// zeroed padding ([`Session::gather_rows`]) adds no entry to a trace. In a capture applying a
+    /// plan, which cannot pause, made in the capture as [`Session::rows_padded`]'s is.
+    fn zero_row_uncaptured(
+        &mut self,
+        cols: usize,
+        elem: tensor::Elem,
+    ) -> Result<DramTensor, TensorError> {
+        let kept = self
+            .dram_state()?
+            .zero_rows
+            .iter()
+            .any(|(c, e, _)| (*c, *e) == (cols, elem));
+        match &self.capture {
+            Some(c) if !kept && !c.planned => self.paused_as(true, |s| s.zero_row(cols, elem))?,
+            _ => self.zero_row(cols, elem),
+        }
     }
 
     /// Run an op's jobs over the units (see the module documentation) and
@@ -11789,7 +13197,10 @@ impl<T: Transport> Session<T> {
         jobs: Vec<tensor::Job>,
         desc: crate::graph::OpDesc,
     ) -> Result<(), TensorError> {
-        self.submit_jobs_on(jobs, desc, 1, RESET_BUDGET)
+        self.pin_first = true;
+        let queued = self.submit_jobs_on(jobs, desc, 1, RESET_BUDGET);
+        self.pin_first = false;
+        queued
     }
 
     /// [`Session::submit_jobs`] for jobs built for `units` units.
@@ -11800,6 +13211,15 @@ impl<T: Transport> Session<T> {
         units: usize,
         budget: u64,
     ) -> Result<(), TensorError> {
+        // A joined op's parts must not depend on each other across units: no barrier is inside
+        // an op (`graph::OpDesc::parts`).
+        if let Some(c) = crate::graph::submitted_conflict(&desc) {
+            return Err(TensorError::Shape(format!(
+                "a joined op ({}) of {} parts: {c}",
+                desc.name,
+                desc.parts.len()
+            )));
+        }
         if self.profiler.is_some() {
             // The profile mode times this submission alone, under its label.
             self.profile_collect();
@@ -12035,8 +13455,86 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
+    /// In a capture that applies no plan, `a`'s packed row (a product's one-row `A`, F32 or BF16,
+    /// whole tiles, an allocation of its own) made once outside the capture and kept as `a`'s
+    /// twin ([`Session::paused`]: no replay packs it), where the capture neither made `a` nor wrote
+    /// it so far: a constant (a weight-like row, the Inkling residual mix's query), or an input
+    /// the host writes between replays (its twin is then packed again before the next replay,
+    /// [`Session::refresh_twins`]). A later in-place write of `a` in the same capture fails the
+    /// capture ([`Session::drop_twin`]). `None` where the knob, twins or the capture say no.
+    fn constant_twin(
+        &mut self,
+        a: &DramTensor,
+        units: usize,
+        budget: u64,
+    ) -> Result<Option<DramTensor>, TensorError> {
+        let Some(c) = self.capture.as_ref() else {
+            return Ok(None);
+        };
+        let made_or_written = c
+            .written
+            .iter()
+            .chain(self.dram.as_ref().map_or(&[][..], |d| d.alloc.logged()))
+            .any(|p| p.same_allocation(&a.placement));
+        if !(tensor::row_twins()
+            && self.packed_twins_on
+            && !c.planned
+            && !made_or_written
+            && a.placement.owned()
+            && a.rows == 1
+            && a.cols % 32 == 0
+            && a.cols / 32 >= PACKED_A_K_TILES
+            && matches!(a.elem, tensor::Elem::F32 | tensor::Elem::BF16))
+        {
+            return Ok(None);
+        }
+        // Data movement alone (`tensor::pack_row`): no tile state to set again after it.
+        let packed = self.paused_as(true, |s| {
+            let work = tensor::pack_row(&mut s.dram_state()?.alloc, a, units)?;
+            s.execute_on(work, units, budget)
+        })??;
+        self.twins.push((a.placement.clone(), packed.clone()));
+        self.constant_twins.push((a.clone(), packed.clone()));
+        Ok(Some(packed))
+    }
+
+    /// Each constant's twin left stale by an in-place write ([`Session::drop_twin`]) packed again
+    /// from its operand's new row, into the same tensor a trace reads, and kept as its twin once
+    /// more: queued before a replay or a capture, after the write.
+    fn refresh_twins(&mut self) -> Result<(), TensorError> {
+        // Those a capture writes: each replay may have written the operand.
+        let mut volatile = std::mem::take(&mut self.volatile_twins);
+        volatile.retain(|(_, twin)| self.traces.values().any(|tr| tr.holds(&twin.placement)));
+        for (src, twin) in &volatile {
+            let units = self.spread_for(src.cols / 32).max(1);
+            let work = tensor::pack_row_into(src, twin, units)?;
+            let refreshed = self.submit_jobs_on(work.jobs, work.desc, units, RESET_BUDGET);
+            if let Err(e) = refreshed {
+                self.volatile_twins.append(&mut volatile);
+                return Err(e);
+            }
+        }
+        self.volatile_twins.append(&mut volatile);
+        while let Some((src, twin)) = self.stale_twins.pop() {
+            let units = self.spread_for(src.cols / 32).max(1);
+            let work = tensor::pack_row_into(&src, &twin, units)?;
+            let refreshed = self.submit_jobs_on(work.jobs, work.desc, units, RESET_BUDGET);
+            if let Err(e) = refreshed {
+                self.stale_twins.push((src, twin));
+                return Err(e);
+            }
+            self.twins.push((src.placement.clone(), twin.clone()));
+            self.constant_twins.push((src, twin));
+        }
+        Ok(())
+    }
+
     /// `t` is about to be written in place: its twin no longer holds its row, and a capture
-    /// reads it ahead of no product ([`trace::Capture::written`]).
+    /// reads it ahead of no product ([`trace::Capture::written`]). A constant's twin
+    /// ([`Session::constant_twin`]) that a trace holds is kept, stale, until
+    /// [`Session::refresh_twins`] packs the new row into it; one a capture writes is packed again
+    /// before every replay, unless that capture read it itself, which fails it (its replays would
+    /// read the row as it was before the write).
     pub(crate) fn drop_twin(&mut self, t: &DramTensor) -> Result<(), TensorError> {
         self.note_written(t);
         // A write through a view ([`DramTensor::cols_view`]) changes its parent's row too.
@@ -12044,6 +13542,35 @@ impl<T: Transport> Session<T> {
             *p == t.placement || (p.same_allocation(&t.placement) && p.same_serial(&t.placement))
         }) {
             let (_, twin) = self.twins.swap_remove(i);
+            if let Some(k) = self
+                .constant_twins
+                .iter()
+                .position(|(_, c)| c.placement == twin.placement)
+            {
+                let (src, twin) = self.constant_twins.swap_remove(k);
+                let read_here = self.capture_twins.contains(&twin.placement);
+                if self.capture.is_some() && !read_here {
+                    // An earlier trace's constant that this capture writes: each replay may write
+                    // it, so the twin is packed again before every replay.
+                    self.volatile_twins.push((src, twin));
+                    continue;
+                }
+                if let Some(c) = self.capture.as_mut() {
+                    c.failed.get_or_insert_with(|| {
+                        format!(
+                            "a [{}, {}] operand whose packed twin was made once as a constant's \
+                             is written in place in the capture (the old path packs it at \
+                             each product)",
+                            src.rows, src.cols
+                        )
+                    });
+                } else if self.traces.values().any(|tr| tr.holds(&twin.placement)) {
+                    self.stale_twins.push((src, twin));
+                    continue;
+                }
+                self.free(twin)?;
+                continue;
+            }
             self.free(twin)?;
         }
         Ok(())
@@ -12078,6 +13605,23 @@ impl<T: Transport> Session<T> {
     /// candidate still runs (a capture is still paused for it), and `scores` maps its block,
     /// reuse and measured time to what is compared, least first. With `Some`, candidates are
     /// measured on ttsim too, whose times say nothing. `None`: the times.
+    /// Whether a product the block cache has no answer for is measured
+    /// ([`tensor::BlockStream::Measured`], on by default). Off, nothing is timed: the question is
+    /// kept as unanswered ([`tensor::unanswered_questions`]) and the product runs what a failed
+    /// measurement leaves it (`Auto`'s block; a one-tile-row product unshared), for the process
+    /// and nowhere else. For a transport whose times mean nothing (a card that executes nothing:
+    /// `tt-dummy`), so that a build there takes the choices a pinned block file gives and no
+    /// others.
+    pub fn set_measurement(&mut self, on: bool) {
+        self.measurement = on;
+    }
+
+    /// Count `flops` against the op being queued ([`trace::OpCost::flops`]): what a product path
+    /// calls as it builds a product.
+    pub(crate) fn note_flops(&mut self, flops: u64) {
+        self.pending_flops = self.pending_flops.saturating_add(flops);
+    }
+
     pub fn probe_block_scores(&mut self, scores: Option<BlockScores>) {
         self.block_scores = scores;
     }
@@ -12282,6 +13826,11 @@ impl<T: Transport> Session<T> {
         {
             return;
         }
+        if !self.measurement {
+            tensor::note_unanswered(tensor::Question::Thin(q));
+            tensor::note_thin_measured(q, None, Vec::new());
+            return;
+        }
         let _span = crate::startup::span(crate::startup::Stage::Measure);
         // Unshared, `A` pulled, and `K` streamed in one-tile-row blocks where one fits (review
         // D1): a block that does not would time the unshared product again.
@@ -12443,6 +13992,11 @@ impl<T: Transport> Session<T> {
             tensor::note_measured(q, None, None);
             return;
         };
+        if !self.measurement {
+            tensor::note_unanswered(tensor::Question::Block(q));
+            tensor::note_measured(q, Some(first), None);
+            return;
+        }
         let scores = self.block_scores;
         // Unprofiled: the profile mode's stamping and syncs would be what is timed.
         let timed = self.paused(|s| {
@@ -12945,6 +14499,23 @@ impl<T: Transport> Session<T> {
         self.ttinsn
     }
 
+    /// Whether captures begun from now deal the ops between two products from a hashed start
+    /// unit rather than unit 0 (`Session::deal_start`, `docs/plans/qwen4-loop.md` 6.9). Off by
+    /// default: a capture refused with [`TraceError::ProgramsCrowded`] (its own programs fill a
+    /// unit's program cache, unit 0's in practice) is taken again with it on
+    /// (`burn_tt::TracedInference`'s captures do). On, a trace's programs spread over its units,
+    /// at a cost in step time where they fit anyway: Qwen4 decode on two cards +0.58% (ABBA
+    /// `1797380944`-`1797382409`), its streamed and busy weight prefetch losing units the moved ops
+    /// now sit on. Bits are unchanged either way.
+    pub fn set_spread_capture(&mut self, on: bool) {
+        self.spread_capture = on;
+    }
+
+    /// [`Session::set_spread_capture`].
+    pub fn spread_capture(&self) -> bool {
+        self.spread_capture
+    }
+
     /// Wait for everything queued, then evict from every unit's program cache all it holds, the
     /// programs live traces hold too: each trace's replay puts its own back where it names them
     /// (`ProgramCache::restore`). What a capture refused with [`TraceError::ProgramsScattered`]
@@ -13138,6 +14709,45 @@ impl<T: Transport> Session<T> {
             return Ok(false);
         };
         self.begin_applied(applied, Some(key))
+    }
+
+    /// Why the planned capture open stopped applying its plan, if it did: it queues no op more,
+    /// and its [`Session::end_trace`] refuses it ([`TraceError::Planned`]).
+    pub fn plan_stopped(&self) -> Option<&str> {
+        self.capture
+            .as_ref()
+            .filter(|c| c.planned)
+            .and_then(|c| c.plan_mismatch.as_deref())
+    }
+
+    /// In a planned capture, whether an op of `steps` on the first unit that moves no tensor (a
+    /// mesh exchange's signals) is its plan's next op. Where it is not, the plan stops here, as it
+    /// would were the op queued ([`Session::plan_stopped`]): for a caller that must know before it
+    /// does what cannot be taken back (the mesh, before loading its senders). `true` outside one.
+    pub(crate) fn plan_takes_signal(&mut self, steps: Vec<Step>) -> bool {
+        let Some(c) = self.capture.as_mut().filter(|c| c.planned) else {
+            return true;
+        };
+        let Some(applied) = c.applied.as_ref() else {
+            return c.plan_mismatch.is_none();
+        };
+        let k = c.ops.len();
+        let takes = applied.shapes.get(k) == Some(&shape_of(&[steps]))
+            && applied
+                .graph
+                .ops
+                .get(k)
+                .is_some_and(|o| o.tensors.is_empty());
+        if !takes {
+            c.plan_mismatch = Some(format!("op {k} is laid out unlike the plan pass's"));
+            c.applied = None;
+        }
+        takes
+    }
+
+    /// Whether [`Session::begin_trace_cached`] would apply a plan kept under `key`.
+    pub fn has_plan(&self, key: u64) -> bool {
+        self.residency_region != 0 && self.plans.contains_key(&key)
     }
 
     /// Begin a capture applying `applied`, cached under `key` if it holds.
@@ -13949,6 +15559,41 @@ fn product_time(once: f64, twice: f64, copies: usize) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    /// A list refused for room is scattered only where packing the capture's programs would make
+    /// the run it lacks; a run already as large as the list (step305's `Chunk{16, 128}` after a
+    /// clear: 10,912 bytes for 10,864) or bytes that no packing frees are crowded, so the retry
+    /// spreads the ops rather than clearing again.
+    #[test]
+    fn a_refusal_is_scattered_only_where_packing_makes_the_run() {
+        use super::room_refusal;
+        use crate::program_cache::Room;
+        use crate::tensor::TensorError;
+        use crate::trace::TraceError;
+        let kind = |protected, largest, needed| {
+            let room = Room {
+                region: 245_760,
+                held: protected,
+                protected,
+                largest,
+            };
+            match room_refusal(&room, needed, String::new()) {
+                TensorError::Trace(TraceError::ProgramsScattered(_)) => "scattered",
+                TensorError::Trace(TraceError::ProgramsCrowded(_)) => "crowded",
+                TensorError::Shape(_) => "shape",
+                other => panic!("{other:?}"),
+            }
+        };
+        // step305's two refusals: the first, before a clear; the second, after it.
+        assert_eq!(kind(234_848, 7_120, 10_864), "scattered");
+        assert_eq!(kind(234_848, 10_912, 10_864), "crowded");
+        assert_eq!(
+            kind(240_000, 5_760, 10_864),
+            "crowded",
+            "no packing frees it"
+        );
+        assert_eq!(kind(0, 0, 300_000), "shape", "no capture in progress");
+    }
+
     /// A product's time is the difference of two traces a copy; a difference that does not
     /// resolve (the longer trace no slower, or barely) is no time at all, never a tiny one that a
     /// measured choice would take.

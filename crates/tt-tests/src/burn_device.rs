@@ -82,7 +82,7 @@ impl Default for Config {
 }
 
 impl Config {
-    fn matmul_mode(&self) -> burn_tt::MatmulMode {
+    pub(crate) fn matmul_mode(&self) -> burn_tt::MatmulMode {
         assert!(
             !(self.exact_matmul && self.accurate_matmul),
             "exact_matmul and accurate_matmul are both set: choose one matmul mode"
@@ -633,15 +633,14 @@ fn sim_chips_factory(
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             self.buffers.rms(&mut self.session, a, eps)
         }
-        fn l2_clip_factor(
+        fn l2_clip(
             &mut self,
             a: burn_tt::BufferId,
             eps: f32,
             scale: f32,
             cap: f32,
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers
-                .l2_clip_factor(&mut self.session, a, eps, scale, cap)
+            self.buffers.l2_clip(&mut self.session, a, eps, scale, cap)
         }
         fn softmax_rows(
             &mut self,
@@ -650,6 +649,41 @@ fn sim_chips_factory(
             scale: f32,
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             self.buffers.softmax_rows(&mut self.session, x, mask, scale)
+        }
+        fn softmax_short(
+            &mut self,
+            x: burn_tt::BufferId,
+            scale: Option<f32>,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.softmax_short(&mut self.session, x, scale)
+        }
+        fn pick_normalize(
+            &mut self,
+            x: burn_tt::BufferId,
+            ids: burn_tt::BufferId,
+            eps: Option<f32>,
+            scale: Option<f32>,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers
+                .pick_normalize(&mut self.session, x, ids, eps, scale)
+        }
+        fn top_k_pick_normalize(
+            &mut self,
+            select: burn_tt::BufferId,
+            source: burn_tt::BufferId,
+            k: usize,
+            eps: Option<f32>,
+            scale: Option<f32>,
+        ) -> Result<[(burn_tt::BufferId, [usize; 2]); 2], TtError> {
+            self.buffers
+                .top_k_pick_normalize(&mut self.session, select, source, k, eps, scale)
+        }
+        fn sum_products(
+            &mut self,
+            w: burn_tt::BufferId,
+            x: burn_tt::BufferId,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.sum_products(&mut self.session, w, x)
         }
         fn rms_norm(
             &mut self,
@@ -685,6 +719,47 @@ fn sim_chips_factory(
             let f = fidelity.unwrap_or(self.config.fidelity);
             self.buffers
                 .matmul_routed(&mut self.session, a, b, ids, row_k, block, mode, f)
+        }
+        fn matmul_routed_many(
+            &mut self,
+            a: burn_tt::BufferId,
+            bs: &[burn_tt::BufferId],
+            ids: burn_tt::BufferId,
+            row_k: [usize; 2],
+            block: usize,
+            mode: tt_kernels::tensor::Routed,
+            fidelity: Option<tt_kernels::matmul::Fidelity>,
+        ) -> Result<Vec<(burn_tt::BufferId, [usize; 2])>, TtError> {
+            let f = fidelity.unwrap_or(self.config.fidelity);
+            self.buffers
+                .matmul_routed_many(&mut self.session, a, bs, ids, row_k, block, mode, f)
+        }
+        fn matmul_grouped(
+            &mut self,
+            a: burn_tt::BufferId,
+            b: burn_tt::BufferId,
+            pid: burn_tt::BufferId,
+            block: usize,
+            mode: tt_kernels::tensor::Routed,
+            fidelity: Option<tt_kernels::matmul::Fidelity>,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            let f = fidelity.unwrap_or(self.config.fidelity);
+            self.buffers
+                .matmul_grouped(&mut self.session, a, b, pid, block, mode, f)
+        }
+        fn route_pages(
+            &mut self,
+            ids: burn_tt::BufferId,
+            experts: usize,
+            halves: bool,
+        ) -> Result<Vec<(burn_tt::BufferId, [usize; 2])>, TtError> {
+            self.buffers.route_pages(
+                &mut self.session,
+                ids,
+                experts,
+                tt_kernels::route::Unused::LastExpert,
+                halves.then_some(experts / 2),
+            )
         }
         fn scan(
             &mut self,
@@ -752,6 +827,27 @@ fn sim_chips_factory(
                 layout,
             )
         }
+        fn delta_rule(
+            &mut self,
+            operands: [burn_tt::BufferId; 6],
+            in_place: bool,
+            items: &[tt_kernels::delta_rule::Item],
+            out: [usize; 2],
+            dims: [usize; 2],
+        ) -> Result<Vec<(burn_tt::BufferId, [usize; 2])>, TtError> {
+            let c = &self.config;
+            self.buffers.delta_rule(
+                &mut self.session,
+                operands,
+                in_place,
+                items,
+                out,
+                dims,
+                c.route,
+                c.fidelity,
+                c.budget,
+            )
+        }
         fn attention_rows(
             &mut self,
             buffers: [burn_tt::BufferId; 4],
@@ -773,6 +869,30 @@ fn sim_chips_factory(
                 c.fidelity,
                 c.budget,
                 sinks,
+            )
+        }
+        fn attention_partials(
+            &mut self,
+            buffers: [burn_tt::BufferId; 5],
+            items: &[tt_kernels::attention::BlockItem],
+            index: Option<(burn_tt::BufferId, usize)>,
+            dims: [usize; 4],
+            layout: [usize; 2],
+            rows: usize,
+            scale: f32,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            let c = &self.config;
+            self.buffers.attention_partials(
+                &mut self.session,
+                buffers,
+                items,
+                index,
+                dims,
+                layout,
+                rows,
+                scale,
+                c.fidelity,
+                c.budget,
             )
         }
         fn repack(
@@ -848,6 +968,39 @@ fn sim_chips_factory(
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             self.buffers.fold_row(&mut self.session, a, dims, fill)
         }
+        fn spread_cols(
+            &mut self,
+            a: burn_tt::BufferId,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.spread_cols(&mut self.session, a)
+        }
+        fn eltwise_spread(
+            &mut self,
+            op: tt_kernels::tensor::Eltwise,
+            a: burn_tt::BufferId,
+            b: Option<burn_tt::BufferId>,
+            c: Option<burn_tt::BufferId>,
+            spread: [usize; 2],
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers
+                .eltwise_spread(&mut self.session, op, a, b, c, spread)
+        }
+        fn split_row(
+            &mut self,
+            a: burn_tt::BufferId,
+            s: tt_kernels::tensor::RowSplit,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.split_row(&mut self.session, a, s)
+        }
+        fn read_view(
+            &mut self,
+            a: burn_tt::BufferId,
+            first_col: usize,
+            rows: usize,
+            cols: usize,
+        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
+            self.buffers.read_view(a, first_col, rows, cols)
+        }
         fn gather_rows(
             &mut self,
             sources: &[burn_tt::BufferId],
@@ -908,6 +1061,24 @@ fn sim_chips_factory(
         ) -> Result<(), TtError> {
             self.buffers
                 .scatter_rows_into(&mut self.session, table, indices, values, column)
+        }
+        fn scatter_row_segments_into(
+            &mut self,
+            table: burn_tt::BufferId,
+            indices: burn_tt::BufferId,
+            values: burn_tt::BlockArg,
+        ) -> Result<(), TtError> {
+            self.buffers
+                .scatter_row_segments_into(&mut self.session, table, indices, values)
+        }
+        fn write_row_runs(
+            &mut self,
+            table: burn_tt::BufferId,
+            src: burn_tt::BufferId,
+            runs: &[(usize, usize, usize)],
+        ) -> Result<(), TtError> {
+            self.buffers
+                .write_row_runs(&mut self.session, table, src, runs)
         }
         fn device_traffic(&mut self) -> Option<tt_device::Traffic> {
             Some(self.session.device().traffic())

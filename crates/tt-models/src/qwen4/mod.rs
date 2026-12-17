@@ -8,9 +8,9 @@
 //! - **Hyper-connections.** The residual is four streams of the hidden width
 //!   ([`Qwen4Config::hc_count`]). A block reads a gated mean of the normalised streams, and its
 //!   output is added back to each stream with a per-stream weight in `(0, 2)`.
-//! - **QSA.** The attention layers carry an indexer that selects the top 512 groups of 4 keys. Up
-//!   to 2,051 tokens it selects every causal key, so the attention is exactly dense; longer contexts
-//!   are refused until the indexer is built (Phase 6 of the plan).
+//! - **QSA.** The attention layers carry an indexer that selects the top 512 groups of 4 keys
+//!   ([`qsa`]). Up to 2,051 tokens it selects every causal key, so the attention is exactly dense
+//!   and no selection is computed.
 //! - **PLE.** One layer ([`Qwen4Config::ple_layer`]) adds hashed n-gram embeddings. Their table
 //!   stays on the host SSD (ADR 0007; [`ple`]).
 //!
@@ -27,6 +27,7 @@ pub mod experts;
 pub mod hyper;
 pub mod model;
 pub mod ple;
+pub mod qsa;
 
 use crate::qwen35::{GateActivation, Qwen35Config};
 

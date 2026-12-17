@@ -328,6 +328,17 @@ pub const WEIGHT_FILES: &[WeightFile] = &[
         sha256: "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1",
         on_request: true,
     },
+    // Its DSpark draft (`tt_models::inkling_dspark`): three dense layers reading the target's states,
+    // for speculative decoding. docs/plans/inkling-dspark.md.
+    WeightFile {
+        model: "inkling-2-mini",
+        repo: "thinkingmachines/Inkling-2-Mini",
+        revision: "c9d028302cd0f035fdf8e7e91f089a4ce94d2195",
+        file: "mtp.safetensors",
+        bytes: 635_801_416,
+        sha256: "7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2",
+        on_request: true,
+    },
     // inkling-2-mini's tokenizer, chat template and generation config, for serving (`crates/tt-serve`).
     WeightFile {
         model: "inkling-2-mini",

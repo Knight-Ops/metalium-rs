@@ -122,7 +122,9 @@ pub enum Layout {
     Interleaved,
     /// A weight laid by column (`docs/plans/decode-bytes-in-flight.md` Phase C1,
     /// [`tt_isa::dm::record::REF_BY_COLUMN`]): column `c`'s tiles consecutive on channel `c % n`,
-    /// from slot `(c / n) * rows` there. A decode product reads each of its columns in large
+    /// from slot `(c / n) * rows` there, `n` the placement's channels: the chip's, or for a
+    /// weight of fewer columns than the chip has channels, one channel a column
+    /// ([`DramAlloc::alloc_laid`]). A decode product reads each of its columns in large
     /// pieces; a block reads it a tile at a time, as it reads an interleaved one. Only a
     /// [`tt_isa::dm::record::GATHER`] reads it on the card; host paths address it by
     /// [`Placement::slot`].
@@ -135,14 +137,20 @@ impl Layout {
     /// `cols.div_ceil(n)` columns, so a column count that is not a multiple of `n` leaves up to a
     /// column a channel empty (a weight's bytes held once, plus that, which grows with the
     /// model: the 135M's 18-column weights took 38 MB more); such a weight stays interleaved.
+    ///
+    /// A weight of fewer columns than channels is laid by column too: on one channel a column
+    /// ([`DramAlloc::alloc_laid`]), `rows` slots on each of `cols` channels, its bytes once. A
+    /// one-row product then reads each column in large pieces where it read a tile an entry
+    /// (Inkling's message gates' `[144, 2]`-tile `D`: 288 entries an op, the loop's row N4b).
     pub fn for_weight(wanted: Layout, [rows, cols]: [usize; 2], n: usize) -> Layout {
         let fits = || {
             let by_column = cols.div_ceil(n).checked_mul(rows)?;
             let tiles = rows.checked_mul(cols)?;
             Some(tiles > 0 && by_column <= tiles.div_ceil(n))
         };
+        let narrow = rows > 0 && cols > 0 && cols < n;
         match wanted {
-            Layout::ByColumn if n > 0 && fits() == Some(true) => Layout::ByColumn,
+            Layout::ByColumn if n > 0 && (narrow || fits() == Some(true)) => Layout::ByColumn,
             _ => Layout::Interleaved,
         }
     }
@@ -370,6 +378,9 @@ pub struct DramAlloc {
     serial: u64,
     /// A capture's own freed slots, while it reuses them ([`DramAlloc::start_pool`]).
     pool: Option<Pool>,
+    /// The channel the next narrow weight laid by column starts on ([`DramAlloc::alloc_laid`]):
+    /// each starts where the last ended, so narrow weights spread over every channel.
+    narrow_next: usize,
 }
 
 /// A paused capture's log and pool ([`DramAlloc::suspend`]).
@@ -412,6 +423,7 @@ impl DramAlloc {
             log: None,
             serial: 0,
             pool: None,
+            narrow_next: 0,
         }
     }
 
@@ -438,6 +450,15 @@ impl DramAlloc {
         let pool = self.pool.as_mut().expect("kept above");
         pool.bypass = false;
         pool.uploads.extend(first..self.serial);
+        out
+    }
+
+    /// `f`'s allocations kept out of the capture's log ([`DramAlloc::logged`]): not the capture's
+    /// tensors, as if allocated before it began.
+    pub(crate) fn unlogged<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let log = self.log.take();
+        let out = f(self);
+        self.log = log;
         out
     }
 
@@ -553,7 +574,9 @@ impl DramAlloc {
 
     /// Room for a `[rows, cols]`-tile grid in slots of `slot_bytes`, laid as `layout` says. By
     /// column, each channel holds whole columns (`cols.div_ceil(n) * rows` slots): the same
-    /// regions as interleaved but for at most one column a channel's rounding.
+    /// regions as interleaved but for at most one column a channel's rounding. A grid of fewer
+    /// columns than channels takes `cols` of them, a column each (`rows` slots), from the channel
+    /// after the last narrow grid's on: its bytes once, as interleaved.
     pub(crate) fn alloc_laid(
         &mut self,
         [rows, cols]: [usize; 2],
@@ -570,6 +593,9 @@ impl DramAlloc {
                     return Err(TensorError::Shape("an empty grid laid by column".into()));
                 }
                 let n = self.channels.len();
+                if cols < n {
+                    return self.alloc_narrow([rows, cols], slot_bytes);
+                }
                 let mut p = self.alloc_slots(cols.div_ceil(n) * n * rows, slot_bytes)?;
                 debug_assert_eq!(p.slots, (cols.div_ceil(n) * rows) as u64);
                 (p.tiles, p.by_column) = (tiles, Some([rows, cols]));
@@ -581,6 +607,56 @@ impl DramAlloc {
                 Ok(p)
             }
         }
+    }
+
+    /// A narrow grid by column ([`DramAlloc::alloc_laid`]): column `c` on channel
+    /// `(narrow_next + c) % n`, `rows` slots there, from the free lists (as [`DramAlloc::alloc_on`]:
+    /// a capture's pool is for grids on every channel).
+    fn alloc_narrow(&mut self, [rows, cols]: [usize; 2], slot_bytes: u64) -> Result<Placement> {
+        if slot_bytes == 0 || slot_bytes % tt_isa::dram::ALIGN != 0 {
+            return Err(TensorError::Shape("unaligned physical tile slot".into()));
+        }
+        let n = self.channels.len();
+        let (slots, start) = (rows as u64, self.narrow_next % n);
+        let bytes = slots * slot_bytes;
+        let chosen: Vec<usize> = (0..cols).map(|c| (start + c) % n).collect();
+        let mut base = Vec::with_capacity(cols);
+        for &i in &chosen {
+            let Some((&at, &len)) = self.free[i].iter().find(|(_, &len)| len >= bytes) else {
+                let free = self.free[i].values().sum();
+                let largest = self.free[i].values().copied().max().unwrap_or(0);
+                for (&j, &b) in chosen.iter().zip(&base) {
+                    release(&mut self.free[j], b, bytes);
+                }
+                return Err(TensorError::OutOfMemory {
+                    slots,
+                    free,
+                    largest,
+                });
+            };
+            self.free[i].remove(&at);
+            if len > bytes {
+                self.free[i].insert(at + bytes, len - bytes);
+            }
+            base.push(at);
+        }
+        self.narrow_next = (start + cols) % n;
+        self.serial += 1;
+        let p = Placement {
+            channels: chosen.iter().map(|&i| self.channels[i]).collect(),
+            base,
+            slots,
+            slot_bytes,
+            tiles: rows * cols,
+            first: 0,
+            by_column: Some([rows, cols]),
+            owned: true,
+            serial: self.serial - 1,
+        };
+        if let Some(log) = &mut self.log {
+            log.push(p.clone());
+        }
+        Ok(p)
     }
 
     /// Room for `tiles` tile slots, interleaved.
@@ -1099,6 +1175,35 @@ impl DramTensor {
         Ok(())
     }
 
+    /// This tensor's slots read as `elem`, a view (nothing copied, nothing freed with it), between
+    /// the 32-bit integer types whose words are the same integers: a `Bool`'s canonical `0`/`1`
+    /// words are the `I32` `0` and `1`, so a comparison's result is counted by the integer ops
+    /// (`Session::route_pages`). Any other pair is refused.
+    pub fn retyped(&self, elem: Elem) -> Result<Self> {
+        if !matches!(
+            (self.elem, elem),
+            (Elem::Bool, Elem::I32) | (Elem::I32, Elem::I32) | (Elem::Bool, Elem::Bool)
+        ) {
+            return Err(TensorError::Elem {
+                op: format!("a {:?} tensor read as {elem:?}", self.elem),
+                got: self.elem,
+                wants: Elem::Bool,
+            });
+        }
+        let v = DramTensor {
+            rows: self.rows,
+            cols: self.cols,
+            elem,
+            placement: Placement {
+                owned: false,
+                ..self.placement.clone()
+            },
+            pad: self.pad.clone(),
+        };
+        v.set_pad(self.pad());
+        Ok(v)
+    }
+
     /// Rows `[first_row, first_row + rows)` of this tensor, all columns, as a
     /// view of the same slots: nothing is copied. `first_row` must start a tile
     /// row, and the view must end at one or at this tensor's last row. Freeing
@@ -1190,6 +1295,51 @@ impl DramTensor {
         Ok(v)
     }
 
+    /// This interleaved tensor's tiles, in their order, as a `[rows, cols]` tensor of as many tiles
+    /// (`rows` and `cols` need not be this tensor's, nor whole tiles): a view, nothing copied or
+    /// owned. An element-wise op over whole tiles reads it as it would this tensor, so a
+    /// tensor-parallel engine sends a chunk's `[m, n]` partial as one run of a one-row destination
+    /// (`burn_tt::tp`'s cards' sum). Its claim is [`Pad::Undefined`]: its padding is wherever this
+    /// tensor's ragged tiles put it.
+    pub fn tiles_view(&self, rows: usize, cols: usize) -> Result<Self> {
+        self.tiles_shape(rows, cols)?;
+        Ok(DramTensor {
+            rows,
+            cols,
+            elem: self.elem,
+            placement: self.placement.borrowed_tiles(0, self.placement.tiles),
+            pad: std::cell::Cell::new(Pad::Undefined),
+        })
+    }
+
+    /// [`DramTensor::tiles_view`], this tensor's slots and all: a `[rows, cols]` tensor that owns
+    /// what this one did.
+    pub fn into_tiles(self, rows: usize, cols: usize) -> Result<Self> {
+        self.tiles_shape(rows, cols)?;
+        Ok(DramTensor {
+            rows,
+            cols,
+            elem: self.elem,
+            placement: self.placement,
+            pad: std::cell::Cell::new(Pad::Undefined),
+        })
+    }
+
+    fn tiles_shape(&self, rows: usize, cols: usize) -> Result<()> {
+        if self.placement.by_column.is_some()
+            || rows == 0
+            || cols == 0
+            || rows.div_ceil(32) * cols.div_ceil(32) != self.placement.tiles
+        {
+            return Err(TensorError::Shape(format!(
+                "the {} tiles of [{}, {}] as [{rows}, {cols}] (an interleaved tensor's tiles, as \
+                 many)",
+                self.placement.tiles, self.rows, self.cols
+            )));
+        }
+        Ok(())
+    }
+
     /// `[rows, cols]` (`rows` at most 32) over this one-tile-row tensor's consecutive tiles from
     /// tile column `first_col / 32`: a column view ([`DramTensor::cols_view`]) of any width and
     /// height its tiles hold, ragged last column included. A tensor-parallel engine's gather
@@ -1225,6 +1375,52 @@ impl DramTensor {
         };
         v.set_pad(Pad::Undefined);
         self.set_pad(Pad::Undefined);
+        Ok(v)
+    }
+
+    /// `[rows, cols]` (`rows` at most this tensor's) over this one-tile-row tensor's consecutive
+    /// tiles from tile column `first_col / 32`, **to be read**: a prefix of a row (a padded
+    /// vocabulary's logits narrowed to the real one, `[1, 201024]` to `[1, 200058]`) with nothing
+    /// copied. Where [`DramTensor::run_view`] is made to be written, this one leaves its parent's
+    /// claim as it is, and claims [`Pad::Undefined`] itself unless it ends where its parent does
+    /// (then its parent's claim): the datums past its last column or row are its parent's real
+    /// ones. Since it owns no slots, an op that needs zero padding repairs a copy of it, never its
+    /// tiles (`Session::meet`), so no repair writes the parent's columns. Freeing it frees nothing;
+    /// the caller keeps this tensor alive meanwhile.
+    pub fn read_view(&self, first_col: usize, rows: usize, cols: usize) -> Result<Self> {
+        let [rt, ct] = self.grid();
+        if rt != 1
+            || !(1..=self.rows).contains(&rows)
+            || first_col % 32 != 0
+            || cols == 0
+            || first_col + cols > self.cols
+        {
+            return Err(TensorError::Shape(format!(
+                "a [{rows}, {cols}] read view from column {first_col} of [{}, {}]",
+                self.rows, self.cols
+            )));
+        }
+        debug_assert!(first_col / 32 + cols.div_ceil(32) <= ct);
+        if self.placement.by_column.is_some() {
+            return Err(TensorError::Shape(
+                "a read view of a tensor laid by column: its tiles are named by its own grid"
+                    .into(),
+            ));
+        }
+        let claim = match rows == self.rows && first_col + cols == self.cols {
+            true => self.pad(),
+            false => Pad::Undefined,
+        };
+        let v = DramTensor {
+            rows,
+            cols,
+            elem: self.elem,
+            placement: self
+                .placement
+                .borrowed_tiles(first_col / 32, cols.div_ceil(32)),
+            pad: std::cell::Cell::new(claim),
+        };
+        v.set_pad(claim);
         Ok(v)
     }
 
@@ -2528,56 +2724,173 @@ pub(crate) fn packed_row_tensor(
 }
 
 pub fn pack_row(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result<Work> {
-    use tt_isa::dm::op;
-    let row_bytes = match t.elem {
-        Elem::F32 | Elem::BF16 => packed_row_bytes(t.format()),
-        other => {
-            return Err(TensorError::Elem {
-                op: "a packed row".into(),
-                got: other,
-                wants: Elem::F32,
-            })
-        }
-    };
     if t.rows != 1 || t.cols % 32 != 0 {
         return Err(TensorError::Shape(format!(
             "a packed row is [1, K] with K whole tiles, not [{}, {}]",
             t.rows, t.cols
         )));
     }
-    // Two writes a tile: a batch's side stays within `TRANSFER_SIDE_MAX`.
-    const GROUP: usize = 64;
+    pack_rows(alloc, t, units)
+}
+
+/// [`pack_row`] of each of `t`'s rows (`[rows, K]`, one tile row, `K` whole tiles) in one op: row
+/// `r`'s packed row is the `ceil(K / 1024)` tiles from tile `r ceil(K / 1024)` of the result (laid
+/// as [`packed_row_tensor`] lays one), a product's packed `A` for that row alone (a routed product
+/// of several rows, [`matmul_routed_rows`]). Row `r` of each of `t`'s tiles is read from its first
+/// face-row on (faces `2 (r / 16)` and the next) and its two face rows written into place, as
+/// [`pack_row`] moves row 0's: for one row, [`pack_row`]'s jobs exactly.
+pub fn pack_rows(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result<Work> {
+    pack_rows_to(Some(alloc), t, None, units)
+}
+
+/// [`pack_row`] of `t` into `out`, a packed row already made for it ([`packed_row_tensor`] of
+/// `t`'s tiles and element type): a constant's packed twin refreshed after it was written in
+/// place (`Session::replay`). The same jobs, so the same bytes.
+pub(crate) fn pack_row_into(t: &DramTensor, out: &DramTensor, units: usize) -> Result<Work> {
+    if t.rows != 1
+        || t.cols % 32 != 0
+        || out.elem != t.elem
+        || [out.rows, out.cols] != [t.cols / 32, 32]
+    {
+        return Err(TensorError::Shape(format!(
+            "a packed row of [{}, {}] {:?} into [{}, {}] {:?}",
+            t.rows, t.cols, t.elem, out.rows, out.cols, out.elem
+        )));
+    }
+    pack_rows_to(None, t, Some(out), units)
+}
+
+fn pack_rows_to(
+    alloc: Option<&mut DramAlloc>,
+    t: &DramTensor,
+    into: Option<&DramTensor>,
+    units: usize,
+) -> Result<Work> {
+    let row_bytes = face_row_bytes(t, "a packed row")?;
+    if !(1..=32).contains(&t.rows) || t.cols % 32 != 0 {
+        return Err(TensorError::Shape(format!(
+            "packed rows are [1 to 32, K] with K whole tiles, not [{}, {}]",
+            t.rows, t.cols
+        )));
+    }
     // A face is 16 face rows.
     let face = 16 * row_bytes;
-    let kt = t.cols / 32;
-    let stage = staging("packed row slots", GROUP.min(kt))?;
-    let out = packed_row_tensor(alloc, kt, t.elem)?;
-    let jobs = runs(kt, units, GROUP)
+    let (kt, rows) = (t.cols / 32, t.rows);
+    let s = kt.div_ceil(32);
+    let out = match (into, alloc) {
+        (Some(out), _) => out.clone(),
+        (None, Some(alloc)) if rows == 1 => packed_row_tensor(alloc, kt, t.elem)?,
+        (None, Some(alloc)) => DramTensor {
+            rows: rows * s * 32,
+            cols: 32,
+            elem: t.elem,
+            placement: alloc.alloc_slots(rows * s, TILE_SLOT)?,
+            pad: std::cell::Cell::new(Pad::Undefined),
+        },
+        (None, None) => unreachable!("a packed row is made or given"),
+    };
+    let jobs = face_row_jobs(
+        t,
+        rows * kt,
+        |item| (item / kt, item % kt),
+        |item, half| {
+            let (r, kk) = (item / kt, item % kt);
+            let (dst, d) = (out.tile(r * s + kk / 32, 0), (kk % 32) as u64);
+            let f = 2 * (d / 16) + half;
+            Some((dst, TILE_DATA + f * face + (d % 16) * row_bytes))
+        },
+        None,
+        units,
+        "packed row",
+    )?;
+    out.set_pad(Pad::Undefined);
+    let desc = crate::graph::OpDesc::new("pack_row", [t], [&out]);
+    Ok(Work { out, jobs, desc })
+}
+
+/// Bytes of one face row of `t`'s tiles ([`packed_row_bytes`]) for a move of whole face rows
+/// ([`pack_rows`], [`split_row`]): FP32 or BF16 for a packed row, any 32-bit element or BF16 for a
+/// split. A BFP tensor is refused: its exponents are shared along 16 datums of a face row, which
+/// one row's move cannot carry alone.
+fn face_row_bytes(t: &DramTensor, what: &str) -> Result<u64> {
+    let ok = match t.elem {
+        Elem::F32 | Elem::BF16 => true,
+        Elem::I32 | Elem::Bool => what == SPLIT_ROW,
+        _ => false,
+    };
+    if !ok {
+        return Err(TensorError::Elem {
+            op: what.into(),
+            got: t.elem,
+            wants: Elem::F32,
+        });
+    }
+    Ok(packed_row_bytes(t.format()))
+}
+
+const SPLIT_ROW: &str = "split row";
+
+/// Where a face row half goes ([`face_row_jobs`]'s `dst`): a slot's range and the byte offset
+/// inside it.
+type FaceRowDst<'a> = dyn Fn(usize, u64) -> Option<(DramRange, u64)> + 'a;
+
+/// The jobs of a move of one row of each of `n` source tiles of `t` ([`pack_rows`],
+/// [`split_row`]): item `q`'s source tile is `t.tile(r / 32, kk)` and its row `r % 32`
+/// (`source(q)` gives `(r, kk)`), read from that row's first face row on (faces `2 (r % 32 / 16)`
+/// and the next) into a slot of its own, then its two face rows written each where `dst(q, half)`
+/// says (a slot's range and the byte offset inside it), or not at all for `None`, and again
+/// where `also(q, half)` says (a one-row split's packed twin). Spread over `units`, at most 64
+/// tiles a job, 32 with `also` (two writes a tile each: a batch's side stays within
+/// `TRANSFER_SIDE_MAX`): B reads, NC writes ([`Step::Transfer`]), no kernel, so bit for bit.
+fn face_row_jobs(
+    t: &DramTensor,
+    n: usize,
+    source: impl Fn(usize) -> (usize, usize),
+    dst: impl Fn(usize, u64) -> Option<(DramRange, u64)>,
+    also: Option<&FaceRowDst<'_>>,
+    units: usize,
+    what: &'static str,
+) -> Result<Vec<Job>> {
+    use tt_isa::dm::op;
+    let group: usize = if also.is_some() { 32 } else { 64 };
+    let row_bytes = face_row_bytes(t, what)?;
+    let face = 16 * row_bytes;
+    let stage = staging("packed row slots", group.min(n))?;
+    Ok(runs(n, units, group)
         .into_iter()
         .map(|run| {
             let (mut read, mut write) = (Vec::new(), Vec::new());
-            for (q, kk) in run.enumerate() {
-                let (src, slot) = (t.tile(0, kk), stage + q as u64 * TILE_SLOT);
-                // Row 0 of faces 0 and 1: face 0 whole, then face 1's first row.
+            for (q, item) in run.enumerate() {
+                let (r, kk) = source(item);
+                let (src, slot) = (t.tile(r / 32, kk), stage + q as u64 * TILE_SLOT);
+                let r = (r % 32) as u64;
+                // Row `r` of faces `2 (r / 16)` and the next: the first's rows from `r` on, then
+                // the second's row `r` (row 0: face 0 whole, then face 1's first row).
+                let from = TILE_DATA + 2 * (r / 16) * face + (r % 16) * row_bytes;
                 read.push([
                     op::READ,
                     src.channel().index() as u32,
                     (kk % tt_isa::dram::PORTS as usize) as u32,
-                    (src.offset() + TILE_DATA) as u32,
-                    (slot + TILE_DATA) as u32,
+                    (src.offset() + from) as u32,
+                    (slot + from) as u32,
                     (face + row_bytes) as u32,
                     0,
                     0,
                 ]);
-                let (dst, r) = (out.tile(kk / 32, 0), (kk % 32) as u64);
-                for half in 0..2u64 {
-                    let f = 2 * (r / 16) + half;
+                for (half, to) in (0..2u64)
+                    .flat_map(|half| [Some(dst(item, half)), also.map(|f| f(item, half))])
+                    .enumerate()
+                {
+                    let half = half as u64 / 2;
+                    let Some(Some((to, at))) = to else {
+                        continue;
+                    };
                     write.push([
                         op::WRITE,
-                        dst.channel().index() as u32,
+                        to.channel().index() as u32,
                         0,
-                        (dst.offset() + TILE_DATA + f * face + (r % 16) * row_bytes) as u32,
-                        (slot + TILE_DATA + half * face) as u32,
+                        (to.offset() + at) as u32,
+                        (slot + from + half * face) as u32,
                         row_bytes as u32,
                         0,
                         0,
@@ -2585,14 +2898,207 @@ pub fn pack_row(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result<W
                 }
             }
             vec![Step::Transfer {
-                what: "packed row",
+                what,
                 depth: 1,
                 batches: vec![TransferBatch { read, write }],
             }]
         })
-        .collect();
+        .collect())
+}
+
+/// [`split_row`]'s negative controls (`step312_split_row`). Process-wide; a gate's control,
+/// never a result.
+static PROBE_SPLIT_ROW: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// A [`split_row`] control ([`probe_split_row`]).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitRowProbe {
+    /// The move as built.
+    Off = 0,
+    /// Each face row lands one output row further on (a head off by one), the last row's in the
+    /// first.
+    RowShifted = 1,
+    /// Each source tile's two face rows land in each other's place.
+    HalvesSwapped = 2,
+}
+
+/// Turn a [`split_row`] control on, or off with [`SplitRowProbe::Off`].
+#[doc(hidden)]
+pub fn probe_split_row(p: SplitRowProbe) {
+    PROBE_SPLIT_ROW.store(p as u8, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// One source row's runs of `w` values laid out as the rows of a `[rows, w]` tensor
+/// ([`split_row`]): output row `j` is row `at[0]`'s columns `at[1] + j stride..at[1] + j stride +
+/// w`. `stride == w` is one run of `rows w` consecutive values (attention's heads split out of a
+/// one-row projection, `[1, h hd]` as `[h, hd]`); a wider stride takes every head's first `w`
+/// columns (Qwen3.5's queries, each head's `hd` beside its gate's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowSplit {
+    pub at: [usize; 2],
+    pub rows: usize,
+    pub w: usize,
+    pub stride: usize,
+}
+
+impl RowSplit {
+    /// One run of `rows w` values from `at`, in rows of `w`.
+    pub fn run(at: [usize; 2], rows: usize, w: usize) -> Self {
+        RowSplit {
+            at,
+            rows,
+            w,
+            stride: w,
+        }
+    }
+
+    /// The source columns it reads past `at[1]`: up to the last row's end.
+    fn span(&self) -> usize {
+        self.rows
+            .saturating_sub(1)
+            .saturating_mul(self.stride)
+            .saturating_add(self.w)
+    }
+
+    /// The source tiles [`split_row`] reads, counted from `at[1]`'s: those that hold a value it
+    /// takes, an entry each, which its units are spread over.
+    fn tiles(&self) -> Vec<usize> {
+        (0..self.span().div_ceil(32))
+            .filter(|kk| (0..2).any(|half| self.place(32 * kk + 16 * half).is_some()))
+            .collect()
+    }
+
+    /// Where source column `at[1] + x` goes, if anywhere: its output row and column.
+    fn place(&self, x: usize) -> Option<(usize, usize)> {
+        let (j, y) = (x / self.stride, x % self.stride);
+        (j < self.rows && y < self.w).then_some((j, y))
+    }
+}
+
+/// Row `s.at[0]`'s runs of `t` from column `s.at[1]` (a multiple of 32) laid out `[s.rows, s.w]`
+/// ([`RowSplit`]): attention's head split of a one-row projection, which changes the stored
+/// matrix, so no view in tiles holds it. `w` and the stride are multiples of 16, so every 16 datums
+/// of a source tile's face row land as one face row of the output, or nowhere; `w = 32` of a whole
+/// row is [`pack_row`]'s layout, in a tensor of `t`'s own slot size.
+///
+/// Spread over the source tiles that hold a value it takes, one entry a tile on `units`: each reads
+/// its row (one read) and writes its face rows into place (up to two `WRITE`s), B reading and NC
+/// writing ([`Step::Transfer`]), no kernel, as [`pack_rows`] moves. Where the per-element
+/// [`repack`] builds a job an output tile (a 24-head row's 4 tiles: 4 units, each reading 24
+/// source tiles), this spreads the same bytes over as many units as there are source tiles. Data
+/// movement only, so bit for bit, any 32-bit element or BF16; BFP is refused
+/// ([`face_row_bytes`]). The output's padding (past `w` columns in its last tile column, past
+/// `rows` rows) is not written: [`Pad::Undefined`].
+///
+/// `twin`, for one output row of F32 whole tiles: the row's packed twin (`[w / 32, 32]`, as
+/// [`pack_row`] lays it out, [`Session::packed_twin`]) written by the same jobs, each face row
+/// also written to its place there, as [`repack_many`]'s twin: a norm or a product after it
+/// reads the row with no packing op.
+///
+/// [`Session::packed_twin`]: crate::session::Session::packed_twin
+pub fn split_row(
+    alloc: &mut DramAlloc,
+    t: &DramTensor,
+    s: RowSplit,
+    units: usize,
+    twin: Option<&DramTensor>,
+) -> Result<Work> {
+    let row_bytes = face_row_bytes(t, SPLIT_ROW)?;
+    let RowSplit {
+        at: [r, c0],
+        rows,
+        w,
+        stride,
+    } = s;
+    if r >= t.rows
+        || c0 % 32 != 0
+        || rows == 0
+        || w == 0
+        || w % 16 != 0
+        || stride < w
+        || stride % 16 != 0
+        || c0 + s.span() > t.cols
+        || t.placement.by_column.is_some()
+    {
+        return Err(TensorError::Shape(format!(
+            "a split row: row {r} of [{}, {}] from column {c0} as {rows} rows of {w} a stride of \
+             {stride} apart (columns from a tile, w and the stride multiples of 16, the stride at \
+             least w, inside an interleaved tensor)",
+            t.rows, t.cols
+        )));
+    }
+    if let Some(twin) = twin {
+        if rows != 1
+            || w % 32 != 0
+            || t.elem != Elem::F32
+            || twin.elem != Elem::F32
+            || [twin.rows, twin.cols] != [w / 32, 32]
+        {
+            return Err(TensorError::Shape(format!(
+                "a packed twin [{}, {}] {:?} for a split row of {rows} rows of {w} {:?}: one F32 \
+                 row of whole tiles",
+                twin.rows, twin.cols, twin.elem, t.elem
+            )));
+        }
+    }
+    let face = 16 * row_bytes;
+    let out = DramTensor::alloc_elem(alloc, rows, w, t.elem)?;
+    let probe = PROBE_SPLIT_ROW.load(std::sync::atomic::Ordering::Relaxed);
+    // The twin's control ([`probe_twin_row_shift`]): each face row one twin row on, in its face.
+    let shift = PROBE_TWIN_ROW_SHIFT.load(std::sync::atomic::Ordering::Relaxed) as usize;
+    // The source tiles that hold a value it takes (with a stride wider than `w`, a head's other
+    // columns may fill whole tiles).
+    let tiles = s.tiles();
+    // Output column `y` of the one row at the twin's row `y / 32`, column `y % 32`.
+    let to_twin = twin.map(|twin| {
+        let tiles = &tiles;
+        move |q: usize, half: u64| {
+            let (_, y) = s.place(32 * tiles[q] + 16 * half as usize)?;
+            let (tr, tc) = (y / 32, y % 32);
+            let f = 2 * ((tr % 32) / 16) + tc / 16;
+            Some((
+                twin.tile(tr / 32, 0),
+                TILE_DATA + f as u64 * face + ((tr + shift) % 16) as u64 * row_bytes,
+            ))
+        }
+    });
+    let jobs = face_row_jobs(
+        t,
+        tiles.len(),
+        |q| (r, c0 / 32 + tiles[q]),
+        |q, half| {
+            let half = match probe == SplitRowProbe::HalvesSwapped as u8 {
+                true => 1 - half,
+                false => half,
+            };
+            // The source face row's first datum, counted from `c0`: its output row and column.
+            let (mut j, y) = s.place(32 * tiles[q] + 16 * half as usize)?;
+            if probe == SplitRowProbe::RowShifted as u8 {
+                j = (j + 1) % rows;
+            }
+            let f = 2 * ((j % 32) / 16) + (y % 32) / 16;
+            Some((
+                out.tile(j / 32, y / 32),
+                TILE_DATA + f as u64 * face + (j % 16) as u64 * row_bytes,
+            ))
+        },
+        to_twin.as_ref().map(|f| f as &FaceRowDst<'_>),
+        units,
+        SPLIT_ROW,
+    );
+    let jobs = match jobs {
+        Ok(j) => j,
+        Err(e) => {
+            alloc.free(&out.placement);
+            return Err(e);
+        }
+    };
     out.set_pad(Pad::Undefined);
-    let desc = crate::graph::OpDesc::new("pack_row", [t], [&out]);
+    let mut desc = crate::graph::OpDesc::new("split_row", [t], [&out]);
+    if let Some(twin) = twin {
+        desc = desc.writing(twin);
+    }
     Ok(Work { out, jobs, desc })
 }
 
@@ -3708,16 +4214,493 @@ pub(crate) fn matmul_routed(
     idx_slot: u64,
     out: matmul::Out,
 ) -> Result<Work> {
-    use crate::tile_op::matmul::{Schedule, Side};
+    routed_checks(a, b, ids, [row, k], block, mode, route)?;
+    if a.rows != 1 {
+        return Err(TensorError::Shape(format!(
+            "a routed matmul: [{}, {}] @ [{}, {}]: one row, whole tiles",
+            a.rows, a.cols, b.rows, b.cols
+        )));
+    }
+    let n = routed_n(b, k, block, mode);
+    let c = DramTensor::alloc_elem(alloc, 1, n, crate::tile_op::matmul::result_elem(out))?;
+    let jobs = routed_row_jobs(
+        a,
+        packed,
+        b,
+        ids,
+        [row, k],
+        block,
+        mode,
+        route,
+        fidelity,
+        units,
+        idx_slot,
+        out,
+        &c,
+        0,
+    );
+    match jobs {
+        // `A` is read from its packed row, and itself not at all; each job reads its index tile.
+        Ok((jobs, tile)) => {
+            let desc =
+                crate::graph::OpDesc::new("routed matmul", [packed, b, ids], [&c]).with_tile(tile);
+            Ok(Work { out: c, jobs, desc })
+        }
+        Err(e) => {
+            alloc.free(&c.placement);
+            Err(e)
+        }
+    }
+}
+
+/// The most rows [`matmul_routed_rows`] takes: one tile row of `A` and of the result.
+pub const ROUTED_ROWS_MAX: usize = 32;
+
+/// [`matmul_routed`] over `t` rows at once (`2..=`[`ROUTED_ROWS_MAX`]), one op: row `i` of the
+/// `[t, N]` result is row `i` of `a` against the blocks `ids[row0 + i, 0..k]`, by the jobs the
+/// one-row product of that row alone makes (the same tile op, schedule, `K` chains and fidelity:
+/// bit for bit its result), each row's `A` its own packed row of `packed` ([`pack_rows`]). The
+/// rows' jobs follow one another over the units, each row's continuing a unit's halves from the
+/// jobs before (`TileOp::jobs_described`'s `first`). Each row's output lands in its own row of the
+/// shared output tiles: its scatters, which would write whole tiles over the other rows', become
+/// two face-row writes a tile from row 0 of its output slots ([`scatter_one_row_to_row`]). Rows
+/// `t..32` of the result are not written (its padding undefined).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn matmul_routed_rows(
+    alloc: &mut DramAlloc,
+    a: &DramTensor,
+    packed: &DramTensor,
+    b: &DramTensor,
+    ids: &DramTensor,
+    [row0, k]: [usize; 2],
+    block: usize,
+    mode: Routed,
+    route: SrcRoute,
+    fidelity: Fidelity,
+    units: usize,
+    idx_slot: u64,
+    out: matmul::Out,
+) -> Result<Work> {
+    let t = a.rows;
+    if !(2..=ROUTED_ROWS_MAX).contains(&t) {
+        return Err(TensorError::Shape(format!(
+            "a routed matmul of rows: {t} rows of `A` (2 to {ROUTED_ROWS_MAX}) with indices \
+             {row0}..{} of {}",
+            row0 + t,
+            ids.rows
+        )));
+    }
+    let mut joined = matmul_routed_joined(
+        alloc,
+        a,
+        packed,
+        &[b],
+        ids,
+        [row0, k],
+        block,
+        mode,
+        route,
+        fidelity,
+        units,
+        idx_slot,
+        out,
+    )?;
+    let c = joined.outs.pop().expect("one product's result");
+    Ok(Work {
+        out: c,
+        jobs: joined.jobs,
+        desc: joined.desc,
+    })
+}
+
+/// What [`matmul_routed_joined`] built: each product's result, in the order of its matrices, and
+/// the one op's jobs and description.
+pub(crate) struct JoinedWork {
+    pub outs: Vec<DramTensor>,
+    pub jobs: Vec<Job>,
+    pub desc: crate::graph::OpDesc,
+}
+
+impl JoinedWork {
+    /// One product's work.
+    pub(crate) fn of(w: Work) -> JoinedWork {
+        JoinedWork {
+            outs: vec![w.out],
+            jobs: w.jobs,
+            desc: w.desc,
+        }
+    }
+}
+
+/// Several routed products of one `a` (`t` rows, `1..=`[`ROUTED_ROWS_MAX`]) against matrices `bs`
+/// of one shape and format, as **one op** (`docs/plans/inkling-vertical-slice.md`): a
+/// mixture-of-experts layer's `gate` and `up`. Product `p`'s result is the one a routed product of
+/// `a` and `bs[p]` alone makes ([`matmul_routed`], [`matmul_routed_rows`]), by its own jobs (the
+/// same tile op, schedule, `K` chains and fidelity: bit for bit, ADR 0005), each product's jobs
+/// following the one before over the same units and continuing a unit's halves. `a` is read from
+/// `packed`, packed once for all of them.
+///
+/// The products are the op's **ordered parts** (`graph::OpDesc::parts`): none reads or writes what
+/// another writes, which their declarations say and the capture holds the moves to
+/// (`barriers::check_parts`), so nothing inside the op needs a barrier.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn matmul_routed_joined(
+    alloc: &mut DramAlloc,
+    a: &DramTensor,
+    packed: &DramTensor,
+    bs: &[&DramTensor],
+    ids: &DramTensor,
+    [row0, k]: [usize; 2],
+    block: usize,
+    mode: Routed,
+    route: SrcRoute,
+    fidelity: Fidelity,
+    units: usize,
+    idx_slot: u64,
+    out: matmul::Out,
+) -> Result<JoinedWork> {
+    let t = a.rows;
+    let first_b = *bs
+        .first()
+        .ok_or_else(|| TensorError::Shape("a routed op of no products".into()))?;
+    if bs.iter().any(|b| {
+        [b.rows, b.cols] != [first_b.rows, first_b.cols]
+            || b.format() != first_b.format()
+            || b.elem != first_b.elem
+    }) {
+        return Err(TensorError::Shape(
+            "routed products in one op: every matrix of one shape and format".into(),
+        ));
+    }
+    if !(1..=ROUTED_ROWS_MAX).contains(&t) || row0 + t > ids.rows {
+        return Err(TensorError::Shape(format!(
+            "a routed matmul of rows: {t} rows of `A` (1 to {ROUTED_ROWS_MAX}) with indices \
+             {row0}..{} of {}",
+            row0 + t,
+            ids.rows
+        )));
+    }
+    for i in 0..t {
+        routed_checks(a, first_b, ids, [row0 + i, k], block, mode, route)?;
+    }
+    let kt = a.cols / 32;
+    let rows_of = packed_rows_slots(kt);
+    if t > 1 && packed.placement.tiles() < t * rows_of {
+        return Err(TensorError::Shape(format!(
+            "a routed matmul of {t} rows: their packed rows take {} tiles, not {}",
+            t * rows_of,
+            packed.placement.tiles()
+        )));
+    }
+    let n = routed_n(first_b, k, block, mode);
+    let elem = crate::tile_op::matmul::result_elem(out);
+    let mut outs: Vec<DramTensor> = Vec::with_capacity(bs.len());
+    let free_all = |alloc: &mut DramAlloc, outs: &[DramTensor]| {
+        for c in outs {
+            alloc.free(&c.placement);
+        }
+    };
+    for _ in bs {
+        match DramTensor::alloc_elem(alloc, t, n, elem) {
+            Ok(c) => outs.push(c),
+            Err(e) => {
+                free_all(alloc, &outs);
+                return Err(e);
+            }
+        }
+    }
+    let swapped = ROWS_SWAPPED.load(std::sync::atomic::Ordering::Relaxed);
+    let aliased = PARTS_ALIASED.load(std::sync::atomic::Ordering::Relaxed);
+    let mut all: Vec<Job> = Vec::new();
+    // The row of `A` each job reads.
+    let mut rows = Vec::new();
+    let mut parts = Vec::with_capacity(bs.len());
+    let built = bs
+        .iter()
+        .zip(&outs)
+        .enumerate()
+        .try_for_each(|(p, (b, c))| {
+            // The negative control: every product after the first writes the first one's result.
+            let c = match aliased && p > 0 {
+                true => &outs[0],
+                false => c,
+            };
+            let mut tile0 = None;
+            for i in 0..t {
+                let row = match t {
+                    1 => packed.clone(),
+                    _ => packed_row_of(packed, i, kt),
+                };
+                let (mut jobs, tile) = routed_row_jobs(
+                    a,
+                    &row,
+                    b,
+                    ids,
+                    [row0 + i, k],
+                    block,
+                    mode,
+                    route,
+                    fidelity,
+                    units,
+                    idx_slot,
+                    out,
+                    c,
+                    all.len(),
+                )?;
+                if t > 1 {
+                    let at = if swapped { t - 1 - i } else { i };
+                    scatter_one_row_to_row(&mut jobs, c, at)?;
+                }
+                tile0.get_or_insert(tile);
+                rows.extend(std::iter::repeat_n(i, jobs.len()));
+                all.extend(jobs);
+            }
+            // `A` is read from its packed rows, and itself not at all; each job reads its index tile.
+            let mut part = crate::graph::OpDesc::new("routed matmul", [packed, *b, ids], [c]);
+            if let Some(tile) = tile0 {
+                part = part.with_tile(tile);
+            }
+            parts.push(part);
+            Ok(())
+        });
+    if let Err(e) = built {
+        free_all(alloc, &outs);
+        return Err(e);
+    }
+    // Job `g` runs on unit `g % units` after job `g - units`. A job holding its row's `A` in one
+    // slot for all its blocks (a streamed product's `GATHER_A_RESIDENT`) first reads it there,
+    // while the job before on the unit may still be computing from that slot (the run's slot-reuse
+    // waits keep a gather off the two halves' slots only): harmless when that job's row is the
+    // same (the same bytes, as a one-row product's jobs all are, and each product's of one row),
+    // a race when it is another row's (seen on ttsim: the earlier row's result wrong). There, an
+    // empty list ends the unit's run of blocks (`Session`'s ownership regions: a run's reader
+    // waits for its kernels), and the next row's run starts once the last's kernels are done.
+    let units = units.max(1);
+    for g in (units..all.len()).rev() {
+        if rows[g] != rows[g - units] && holds_a(&all[g]) {
+            all[g].insert(
+                0,
+                Step::List {
+                    what: "routed rows' break",
+                    entries: Vec::new(),
+                },
+            );
+        }
+    }
+    let desc = match parts.len() {
+        1 => parts.pop().expect("one part"),
+        _ => crate::graph::OpDesc::ordered("routed matmul", parts),
+    };
+    Ok(JoinedWork {
+        outs,
+        jobs: all,
+        desc,
+    })
+}
+
+/// A **grouped** product (slice 9, `docs/plans/inkling-codesign-loop/slice-9-grouped-experts.md`):
+/// `a`'s tile rows are pages, each up to 32 tokens routed to one expert, and page `p` is multiplied
+/// by the block of `b` that `pid`'s row `p` names on the card (an `[P, 1]` I32 tensor). `Columns`:
+/// `[32, K] @ [K, block 32]`, a mixture-of-experts layer's `gate` or `up` for the page's expert,
+/// into tile row `p` of a `[P 32, block 32]` result. `Rows`: `[32, block 32] @ [block 32, N]`, its
+/// `down`, into tile row `p` of a `[P 32, N]` result. Each page is the plain product of its tile
+/// row against block 0, its jobs' gathers then read the page's block
+/// ([`record::GATHER_INDEXED`], [`route_gathers`]), so a page streams its expert's weights once
+/// for all its tokens, where [`matmul_routed_rows`] streams a token's experts once a token. An
+/// index at or past `b`'s blocks stops the mover (`DOMAIN`) before it reads: a page of no tokens
+/// names a block the caller keeps zero, or any valid one (its rows are never read).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn matmul_grouped(
+    alloc: &mut DramAlloc,
+    a: &DramTensor,
+    b: &DramTensor,
+    pid: &DramTensor,
+    block: usize,
+    mode: Routed,
+    route: SrcRoute,
+    fidelity: Fidelity,
+    units: usize,
+    idx_slot: u64,
+    out: matmul::Out,
+) -> Result<Work> {
+    let edge = |packed: Option<TileFormat>| packed.map_or(Elem::F32, Elem::Packed);
+    a.expect("a grouped matmul", edge(route.packed_a()))?;
+    b.expect("a grouped matmul", edge(route.packed_b()))?;
+    let [br, bc] = b.grid();
+    let pages = a.rows / 32;
+    let (k, n, bound) = match mode {
+        Routed::Columns => (a.cols, block * 32, bc / block.max(1)),
+        Routed::Rows => (block * 32, b.cols, br / block.max(1)),
+    };
+    if block == 0
+        || a.rows % 32 != 0
+        || pages == 0
+        || a.cols % 32 != 0
+        || b.cols % 32 != 0
+        || b.rows % 32 != 0
+        || bound == 0
+        || match mode {
+            Routed::Columns => a.cols != b.rows || bc % block != 0,
+            Routed::Rows => a.cols != block * 32 || br % block != 0,
+        }
+    {
+        return Err(TensorError::Shape(format!(
+            "a grouped matmul: pages [{}, {}] against [{}, {}] in blocks of {block} tiles ({mode:?}): \
+             whole tile rows of `A`, whole blocks of `B`",
+            a.rows, a.cols, b.rows, b.cols
+        )));
+    }
+    if pid.elem != Elem::I32 || pid.rows < pages {
+        return Err(TensorError::Shape(format!(
+            "a grouped matmul of {pages} pages: their ids an I32 [pages, 1] tensor, not {:?} [{}, {}]",
+            pid.elem, pid.rows, pid.cols
+        )));
+    }
+    let [mt, kt, nt] = [1, k / 32, n / 32];
+    let shape = matmul::plan_in([32, k, n], route, fidelity, Staging::Slots)
+        .ok_or_else(|| TensorError::Shape(format!("[32, {k}] @ [{k}, {n}] fits no chunk")))?;
+    let [mc, kc, nc] = shape.tiles;
+    // `K` blocks that never cross one of `B`'s row blocks (`Rows`: `K` is one block, so any cut of
+    // it from 0 does not).
+    let kc = if kc < kt {
+        k_block_size(kc, route, fidelity)?
+    } else {
+        kc
+    };
+    // Pages are dealt over the units, a page to a unit where there are as many pages: each
+    // page's product on one unit reads its `A` and its block once.
+    let per_page = units.div_ceil(pages).max(1);
+    let plan = crate::tile_op::matmul::Plan {
+        tiles: [mt, kt, nt],
+        m: 32,
+        block: blocks([mt, nt], [mc, nc], per_page),
+        k_block: kc,
+        staging: Staging::Slots,
+        units,
+        route,
+        fidelity,
+        allow_mop: false,
+        thin: 0,
+        resident_a: false,
+        col_runs: None,
+        unpack_b: false,
+        packed_a: None,
+        stream_k: false,
+        busy: Vec::new(),
+        deal: None,
+        out,
+        share: None,
+    };
+    let c = DramTensor::alloc_elem(
+        alloc,
+        pages * 32,
+        n,
+        crate::tile_op::matmul::result_elem(out),
+    )?;
+    let mut jobs: Vec<Job> = Vec::new();
+    let mut page_of: Vec<usize> = Vec::new();
+    let mut desc = crate::graph::OpDesc::new("grouped matmul", [a, b, pid], [&c]);
+    for p in 0..pages {
+        let mut ra = a.tensor_ref();
+        ra.first += (p * a.grid()[1]) as u32;
+        let mut rc = c.tensor_ref();
+        rc.first += (p * nt) as u32;
+        // `push_jobs` deals its jobs on from `jobs.len()` (a unit's halves continue), and the
+        // page's are then routed to its block.
+        let start = jobs.len();
+        let built = plan
+            .push_jobs(&mut jobs, [ra, b.tensor_ref(), rc], [false, false])
+            .and_then(|tile| {
+                let page = jobs.split_off(start);
+                let page = route_gathers(page, pid, [p, block, bound], mode, idx_slot)?;
+                page_of.extend(std::iter::repeat_n(p, page.len()));
+                jobs.extend(page);
+                Ok(tile)
+            });
+        match built {
+            Ok(tile) => desc = desc.with_tile(tile),
+            Err(e) => {
+                alloc.free(&c.placement);
+                return Err(e);
+            }
+        }
+    }
+    // As in [`matmul_routed_joined`]: a job holding its `A` resident while the job before on its
+    // unit, another page's, may still compute from that slot waits for it.
+    let units = units.max(1);
+    for g in (units..jobs.len()).rev() {
+        if page_of[g] != page_of[g - units] && holds_a(&jobs[g]) {
+            jobs[g].insert(
+                0,
+                Step::List {
+                    what: "grouped pages' break",
+                    entries: Vec::new(),
+                },
+            );
+        }
+    }
+    Ok(Work { out: c, jobs, desc })
+}
+
+static PARTS_ALIASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control for a joined routed op ([`matmul_routed_joined`]): every product after the
+/// first writes the first one's result, and says so, so its parts write one tensor from different
+/// units with no barrier between them. Refused at submission (`graph::OpDesc::part_conflict`), or,
+/// with that check off (`graph::probe_parts_undeclared`), at the capture's end
+/// (`barriers::check_parts`). **Results wrong.** Process-wide; never for real work.
+#[doc(hidden)]
+pub fn probe_joined_parts_aliased(on: bool) {
+    PARTS_ALIASED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether any of `job`'s gathers holds its `A` resident ([`record::GATHER_A_RESIDENT`]): read
+/// into its slot once, before the blocks that use it.
+fn holds_a(job: &Job) -> bool {
+    job.iter().any(|step| match step {
+        Step::List { entries, .. } => {
+            let mut i = 0;
+            let mut held = false;
+            while i < entries.len() {
+                let h = entries[i];
+                held |= matches!(h[0], record::GATHER | record::GATHER_INDEXED)
+                    && h[1] & record::GATHER_A_RESIDENT != 0;
+                i += record::len(h[0]).max(1);
+            }
+            held
+        }
+        Step::Kernel { .. } | Step::Transfer { .. } => false,
+    })
+}
+
+static ROWS_SWAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control for [`matmul_routed_rows`]: each row's output written to the mirrored row's
+/// place (row `i` of `t` to row `t - 1 - i`). **Results wrong.** Process-wide; never for real work.
+#[doc(hidden)]
+pub fn probe_routed_rows_swapped(on: bool) {
+    ROWS_SWAPPED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The checks every routed product makes of its operands, for row `row` of `ids`.
+fn routed_checks(
+    a: &DramTensor,
+    b: &DramTensor,
+    ids: &DramTensor,
+    [row, k]: [usize; 2],
+    block: usize,
+    mode: Routed,
+    route: SrcRoute,
+) -> Result<()> {
     let edge = |packed: Option<TileFormat>| packed.map_or(Elem::F32, Elem::Packed);
     a.expect("a routed matmul", edge(route.packed_a()))?;
     b.expect("a routed matmul", edge(route.packed_b()))?;
     ids.expect("a routed matmul's indices", Elem::I32)?;
     let [br, bc] = b.grid();
     let refuse = |why: String| Err(TensorError::Shape(format!("a routed matmul: {why}")));
-    if a.rows != 1 || a.cols % 32 != 0 || b.rows % 32 != 0 || b.cols % 32 != 0 {
+    if a.rows > ROUTED_ROWS_MAX || a.cols % 32 != 0 || b.rows % 32 != 0 || b.cols % 32 != 0 {
         return refuse(format!(
-            "[{}, {}] @ [{}, {}]: one row, whole tiles",
+            "[{}, {}] @ [{}, {}]: one tile row, whole tiles",
             a.rows, a.cols, b.rows, b.cols
         ));
     }
@@ -3727,11 +4710,9 @@ pub(crate) fn matmul_routed(
             ids.rows, ids.cols
         ));
     }
-    let (kt, nt, bound) = match mode {
-        Routed::Columns if b.rows == a.cols && bc % block == 0 => {
-            (a.cols / 32, k * block, bc / block)
-        }
-        Routed::Rows if a.cols == k * block * 32 && br % block == 0 => (k * block, bc, br / block),
+    let bound = match mode {
+        Routed::Columns if b.rows == a.cols && bc % block == 0 => bc / block,
+        Routed::Rows if a.cols == k * block * 32 && br % block == 0 => br / block,
         _ => {
             return refuse(format!(
                 "{mode:?} of [{}, {}] @ [{}, {}], {k} blocks of {block} tiles",
@@ -3742,6 +4723,44 @@ pub(crate) fn matmul_routed(
     if k > bound {
         return refuse(format!("{k} of {bound} blocks"));
     }
+    Ok(())
+}
+
+/// A routed product's result columns: `k` blocks of `block` tiles (columns), or `b`'s (rows).
+fn routed_n(b: &DramTensor, k: usize, block: usize, mode: Routed) -> usize {
+    match mode {
+        Routed::Columns => k * block * 32,
+        Routed::Rows => b.cols,
+    }
+}
+
+/// The jobs of one row's routed product ([`routed_checks`] passed), `a`'s row read from `packed`,
+/// writing `c`'s first tile row (as its `[1, N]` result), its jobs the `first`-th on of their op
+/// (`TileOp::jobs_described`).
+#[allow(clippy::too_many_arguments)]
+fn routed_row_jobs(
+    a: &DramTensor,
+    packed: &DramTensor,
+    b: &DramTensor,
+    ids: &DramTensor,
+    [row, k]: [usize; 2],
+    block: usize,
+    mode: Routed,
+    route: SrcRoute,
+    fidelity: Fidelity,
+    units: usize,
+    idx_slot: u64,
+    out: matmul::Out,
+    c: &DramTensor,
+    first: usize,
+) -> Result<(Vec<Job>, crate::graph::TileDesc)> {
+    use crate::tile_op::matmul::{Schedule, Side};
+    let edge = |packed: Option<TileFormat>| packed.map_or(Elem::F32, Elem::Packed);
+    let [br, bc] = b.grid();
+    let (kt, nt, bound) = match mode {
+        Routed::Columns => (a.cols / 32, k * block, bc / block),
+        Routed::Rows => (k * block, bc, br / block),
+    };
     let [m, kk, n] = [1, kt * 32, nt * 32];
     let (staging, _, [_, kc, nc]) = chunk_plan([m, kk, n], route, fidelity, units, false, None)?;
     let schedule = match mode {
@@ -3817,26 +4836,90 @@ pub(crate) fn matmul_routed(
         schedule,
         out,
     )?;
-    let c = DramTensor::alloc_elem(alloc, 1, n, crate::tile_op::matmul::result_elem(out))?;
     op.results[0].layout = crate::tile_op::Layout::Tiles(c.tensor_ref());
-    let jobs = op
-        .jobs_described(units, Overlap::Off, 0)
-        .and_then(|(jobs, tile)| {
-            let jobs = route_gathers(jobs, ids, [row, block, bound], mode, idx_slot)?;
-            Ok((jobs, tile))
-        });
-    match jobs {
-        // `A` is read from its packed row, and itself not at all; each job reads its index tile.
-        Ok((jobs, tile)) => {
-            let desc =
-                crate::graph::OpDesc::new("routed matmul", [packed, b, ids], [&c]).with_tile(tile);
-            Ok(Work { out: c, jobs, desc })
-        }
-        Err(e) => {
-            alloc.free(&c.placement);
-            Err(e)
+    let (jobs, tile) = op.jobs_described(units, Overlap::Off, first)?;
+    let jobs = route_gathers(jobs, ids, [row, block, bound], mode, idx_slot)?;
+    Ok((jobs, tile))
+}
+
+/// The tiles one packed row of `kt` tiles takes ([`packed_row_tensor`]).
+fn packed_rows_slots(kt: usize) -> usize {
+    kt.div_ceil(32)
+}
+
+/// Row `i`'s packed row in `packed`, a [`pack_rows`] result of `kt`-tile rows: a view of its tiles.
+fn packed_row_of(packed: &DramTensor, i: usize, kt: usize) -> DramTensor {
+    let s = packed_rows_slots(kt);
+    DramTensor {
+        rows: kt,
+        cols: 32,
+        elem: packed.elem,
+        placement: packed.placement.borrowed_tiles(i * s, s),
+        pad: std::cell::Cell::new(Pad::Undefined),
+    }
+}
+
+/// A one-row product's jobs, built to write `c`'s first tile row whole (each [`record::SCATTER`]
+/// of `c` one tile row from slots `stride` apart, the product's row in row 0 of each), made to
+/// write only row `r` of `c` (`r < 32`): each scatter becomes, a tile column, two writes of row 0's
+/// face-rows (faces 0 and 1) to row `r`'s (faces `2 (r / 16)` and `2 (r / 16) + 1`, row `r % 16`),
+/// from the same slots on the same writer, so the other rows' outputs in the same tiles are left
+/// as they are. Refused by name where a record names `c` in any other way (a partial's reload), or
+/// a scatter is not one tile row.
+fn scatter_one_row_to_row(jobs: &mut [Job], c: &DramTensor, r: usize) -> Result<()> {
+    use tt_isa::dm::op;
+    let enc = c.tensor_ref().encode();
+    let nt = c.grid()[1];
+    let row_bytes = packed_row_bytes(c.format());
+    let face = 16 * row_bytes;
+    let (r, ports) = (r as u64, tt_isa::dram::PORTS as u64);
+    let names_c =
+        |e: &[[u32; 8]], i: usize| e.get(i + 1) == Some(&enc[0]) && e.get(i + 2) == Some(&enc[1]);
+    for job in jobs.iter_mut() {
+        for step in job.iter_mut() {
+            let Step::List { entries, .. } = step else {
+                continue;
+            };
+            let mut out = Vec::with_capacity(entries.len());
+            let mut i = 0;
+            while i < entries.len() {
+                let h = entries[i];
+                let n = record::len(h[0]).max(1);
+                if !(record::is_record(h[0]) && names_c(entries, i)) {
+                    out.extend_from_slice(&entries[i..(i + n).min(entries.len())]);
+                    i += n;
+                    continue;
+                }
+                let [_, at, stride, i0, rows, j0, cols, _] = h.map(u64::from);
+                if h[0] != record::SCATTER || i0 != 0 || rows != 1 || (j0 + cols) as usize > nt {
+                    return Err(TensorError::Shape(format!(
+                        "a routed matmul of rows: its record {:#x} names its result other than \
+                         as one tile row's scatter",
+                        h[0]
+                    )));
+                }
+                for j in 0..cols {
+                    let dst = c.tile(0, (j0 + j) as usize);
+                    for half in 0..2 {
+                        let f = 2 * (r / 16) + half;
+                        out.push([
+                            op::WRITE,
+                            dst.channel().index() as u32,
+                            ((j0 + j + half) % ports) as u32,
+                            (dst.offset() + TILE_DATA + f * face + (r % 16) * row_bytes) as u32,
+                            (at + j * stride + half * face) as u32,
+                            row_bytes as u32,
+                            0,
+                            0,
+                        ]);
+                    }
+                }
+                i += 3;
+            }
+            *entries = out;
         }
     }
+    Ok(())
 }
 
 /// Each of `jobs`' `GATHER`s as a [`record::GATHER_INDEXED`] of the block it reads (`B`'s first
@@ -4185,6 +5268,32 @@ pub(crate) fn note_measured(
         );
     }
     measurements().insert(q, (choice, times));
+}
+
+/// A question a measurement would have answered ([`BlockQuestion`] or [`ThinQuestion`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Question {
+    Block(BlockQuestion),
+    Thin(ThinQuestion),
+}
+
+fn unanswered() -> std::sync::MutexGuard<'static, Vec<Question>> {
+    static UNANSWERED: std::sync::Mutex<Vec<Question>> = std::sync::Mutex::new(Vec::new());
+    UNANSWERED.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Keep `q` as a question this process left unanswered (`Session::set_measurement` off).
+pub(crate) fn note_unanswered(q: Question) {
+    let mut u = unanswered();
+    if !u.contains(&q) {
+        u.push(q);
+    }
+}
+
+/// Every question the block cache had no answer for while measurement was off
+/// (`Session::set_measurement`), in the order met: each ran what a failed measurement runs.
+pub fn unanswered_questions() -> Vec<Question> {
+    unanswered().clone()
 }
 
 /// Every candidate a measurement timed, with its time in us (the first time where it was timed
@@ -5676,9 +6785,14 @@ pub fn packed_twin_writes(twin: &DramTensor, first: usize, count: usize, at: u64
     use tt_isa::dm::op;
     let row = packed_row_bytes(twin.format());
     let face = 16 * row;
+    // The negative control's shift: the face row after the data row.
+    let shift = match PROBE_TWIN_ROW_SHIFT.load(std::sync::atomic::Ordering::Relaxed) {
+        true => row,
+        false => 0,
+    };
     (0..count)
         .flat_map(|n| {
-            let (kk, slot) = (first + n, at + n as u64 * TILE_SLOT);
+            let (kk, slot) = (first + n, at + shift + n as u64 * TILE_SLOT);
             let (dst, r) = (twin.tile(kk / 32, 0), (kk % 32) as u64);
             (0..2u64).map(move |half| {
                 [
@@ -6275,37 +7389,8 @@ pub fn sfpu_row_statistic(
         )));
     }
     let [rt, per] = a.grid();
-    let valid = match a.cols % 32 {
-        0 => 32,
-        v => v as u32,
-    };
     let layout = reduce::plan_layout(1, per).map_err(|e| TensorError::Shape(e.to_string()))?;
-    // A tile row's programs run over the row groups its rows occupy: a ragged last tile row (a
-    // decode step's one row) has its own.
-    let roles_for = |rows: usize| {
-        let (squares, fin) = norm::math_of(per, valid, stat, rows as u32);
-        Arc::new(reduce::roles(&layout, &squares, &fin))
-    };
-    let whole = (a.rows >= 32).then(|| roles_for(32));
-    // Unrolled over the row groups a ragged tile row occupies, its programs can outgrow a
-    // program slot (2048 columns at 18 to 31 rows; the mover refuses the kernel with
-    // `PROGRAM`): there the whole tile row's, which compute each row the same way.
-    let fits = |roles: &[Vec<_>; 3]| {
-        roles
-            .iter()
-            .all(|p| p.len() <= tt_isa::mailbox::PROGRAM_MAX as usize)
-    };
-    let last = match a.rows % 32 {
-        0 => whole.clone().expect("a whole tile row"),
-        r => {
-            let limited = roles_for(r);
-            if fits(&limited) {
-                limited
-            } else {
-                whole.clone().unwrap_or_else(|| roles_for(32))
-            }
-        }
-    };
+    let (whole, last) = row_statistic_roles(a, stat, &layout);
     let out = DramTensor::alloc_elem(alloc, a.rows, 1, Elem::F32)?;
     let (ra, ro) = (a.tensor_ref(), out.tensor_ref());
     let jobs = (0..rt)
@@ -6365,6 +7450,50 @@ pub fn sfpu_row_statistic(
         .collect();
     let desc = crate::graph::OpDesc::new("rms", [a], [&out]);
     Ok(Work { out, jobs, desc })
+}
+
+/// A row statistic's role programs, as a kernel step holds them.
+type StatRoles = Arc<[Vec<Instruction>; 3]>;
+
+/// The role programs of a row statistic of `a` over `layout` (`sfpu::norm::math_of`): a whole tile
+/// row's (`None` under 32 rows), and the last tile row's. A tile row's programs run over the row
+/// groups its rows occupy: a ragged last tile row (a decode step's one row) has its own. Unrolled
+/// over those row groups, its programs can outgrow a program slot (2048 columns at 18 to 31 rows;
+/// the mover refuses the kernel with `PROGRAM`): there the whole tile row's, which compute each row
+/// the same way.
+fn row_statistic_roles(
+    a: &DramTensor,
+    stat: crate::sfpu::norm::Statistic,
+    layout: &crate::sfpu::reduce::Layout,
+) -> (Option<StatRoles>, StatRoles) {
+    use crate::sfpu::{norm, reduce};
+    let per = a.grid()[1];
+    let valid = match a.cols % 32 {
+        0 => 32,
+        v => v as u32,
+    };
+    let roles_for = |rows: usize| -> StatRoles {
+        let (squares, fin) = norm::math_of(per, valid, stat, rows as u32);
+        Arc::new(reduce::roles(layout, &squares, &fin))
+    };
+    let whole = (a.rows >= 32).then(|| roles_for(32));
+    let fits = |roles: &[Vec<Instruction>; 3]| {
+        roles
+            .iter()
+            .all(|p| p.len() <= tt_isa::mailbox::PROGRAM_MAX as usize)
+    };
+    let last = match a.rows % 32 {
+        0 => whole.clone().expect("a whole tile row"),
+        r => {
+            let limited = roles_for(r);
+            if fits(&limited) {
+                limited
+            } else {
+                whole.clone().unwrap_or_else(|| roles_for(32))
+            }
+        }
+    };
+    (whole, last)
 }
 
 /// [`sfpu_rms`] of one row of `cols` columns (whole tiles) from its packed layout (`packed`,
@@ -6890,6 +8019,1154 @@ pub fn rms_divide(
     );
     Ok(Work { out, jobs, desc })
 }
+
+/// `a` (F32 `[rows, cols]`) with each row's statistic of its sum of squares applied to it, as one
+/// op: RMSNorm up to its scale (`Statistic::Rms`, the row divided by its statistic,
+/// `kind_sfpu::DIV`) or an L2 clip (`Statistic::L2Clip`, the row times its factor, `kind::MUL`).
+/// With `gamma` (`[1, cols]`), the result is then multiplied by it (`kind::MUL`, a row broadcast
+/// down `a`'s rows). `out` is the result's type: `Elem::BF16` rounds the last kernel's result once
+/// in `Dst` before a BF16 pack; every value before it stays FP32.
+///
+/// Each job takes a tile row and a run of its tiles (`runs(cols / 32, units, ..)`): it reads the
+/// tile row's tiles once, computes every row's statistic from them ([`sfpu_row_statistic`]'s
+/// kernel, its programs for the tile row's rows), divides or multiplies its run of those same tiles
+/// by it (the column broadcast's kernel, its operand the statistic's tile where the statistic's
+/// packer left it), then multiplies by `gamma`'s tiles, and writes its run. Bit for bit
+/// [`sfpu_row_statistic`], the element-wise op by its column, the product by `gamma` and a BF16
+/// result's narrowing as separate ops (`Session::rms_norm_as` and `Session::l2_clip` off this
+/// path): the same programs on the same tiles, the statistic's tile packed and unpacked in L1 as
+/// the separate ops pack and read it in GDDR. A job that shares a tile row with others computes
+/// the same statistic again, so no unit waits on another's: no barrier inside the op.
+///
+/// Its slots (the tile row's tiles, the statistic, the run's results, `gamma`'s and the product's
+/// tiles) are declared as one set of `l1::Requirements`. Refused for a row that does not fit one
+/// statistic job (`sfpu::norm::fits`), for one column (whose divisor is no broadcast), and where
+/// the tile row leaves no slots for a run.
+pub fn row_statistic_apply(
+    alloc: &mut DramAlloc,
+    a: &DramTensor,
+    stat: crate::sfpu::norm::Statistic,
+    gamma: Option<&DramTensor>,
+    units: usize,
+    out: Elem,
+) -> Result<Work> {
+    use crate::session::RowStatProbe;
+    use crate::sfpu::kernel::{self as sk, Formats};
+    use crate::sfpu::norm::{self, Statistic};
+    use crate::sfpu::ops::{code_for_rows_as, kind_sfpu, Broadcast};
+    use crate::sfpu::reduce;
+    let probe = crate::session::probing_row_stat();
+    let gamma = gamma.filter(|_| probe != RowStatProbe::SkipGamma);
+    a.expect("a row statistic's apply", Elem::F32)?;
+    if !norm::fits(a.cols) || a.cols < 2 {
+        return Err(TensorError::Shape(format!(
+            "a row statistic applied to rows of {} columns: one job takes 2 to {}",
+            a.cols,
+            32 * norm::MAX_TILES
+        )));
+    }
+    let last = match out {
+        Elem::F32 => Formats::FP32,
+        Elem::BF16 => Formats {
+            bf16_in: false,
+            out: bf16_result(),
+        },
+        other => {
+            return Err(TensorError::Elem {
+                op: "a row statistic's apply".into(),
+                got: other,
+                wants: Elem::F32,
+            })
+        }
+    };
+    let apply = Eltwise {
+        kind: match stat {
+            Statistic::Rms { .. } => kind_sfpu::DIV,
+            Statistic::L2Clip { .. } => crate::kind::MUL,
+        },
+        scalar: 0.0,
+        scalar2: 0.0,
+    };
+    // The applied op's formats: the last kernel's without a scale, else FP32.
+    let applied = if gamma.is_some() { Formats::FP32 } else { last };
+    if let Some(g) = gamma {
+        g.expect("a row statistic's scale", Elem::F32)?;
+        if (g.rows, g.cols) != (1, a.cols) {
+            return Err(TensorError::Shape(format!(
+                "a row statistic of [{}, {}] scaled by [{}, {}]",
+                a.rows, a.cols, g.rows, g.cols
+            )));
+        }
+    }
+    let [rt, per] = a.grid();
+    // The programs the separate ops run (`tile_op::eltwise_as`): the column broadcast of the
+    // statistic, then `gamma` as `broadcast_of` meets it -- the same shape for one row, a row
+    // broadcast for more -- each over the rows `eltwise_rows` gives `a`'s.
+    let (apply_operands, apply_code) = code_for_rows_as(
+        apply.kind,
+        [0.0, 0.0],
+        Broadcast::Col,
+        eltwise_rows(apply.kind, a.rows),
+        applied.out.quantized(),
+    )
+    .ok_or_else(|| TensorError::Shape("no column-broadcast program to apply".into()))?;
+    let mul = Eltwise {
+        kind: crate::kind::MUL,
+        scalar: 0.0,
+        scalar2: 0.0,
+    };
+    let scale_bcast = if a.rows == 1 {
+        Broadcast::None
+    } else {
+        Broadcast::Row
+    };
+    let scale = match gamma {
+        Some(_) => Some(
+            code_for_rows_as(
+                mul.kind,
+                [0.0, 0.0],
+                scale_bcast,
+                eltwise_rows(mul.kind, a.rows),
+                last.out.quantized(),
+            )
+            .ok_or_else(|| TensorError::Shape("no MUL program for a scale".into()))?,
+        ),
+        None => None,
+    };
+    // A run's slots beside the tile row's and the statistic's: its results, and with a scale its
+    // tiles of `gamma` and of the product.
+    let per_tile = if gamma.is_some() { 3 } else { 1 };
+    let by_slots =
+        ((crate::l1::arena().len() / TILE_SLOT) as usize).saturating_sub(per + 1) / per_tile;
+    let mut group = sfpu_group(apply, Broadcast::Col, apply_operands, false, applied).min(by_slots);
+    if let Some((operands, _)) = &scale {
+        group = group.min(sfpu_group(mul, scale_bcast, *operands, false, last));
+    }
+    if group == 0 {
+        return Err(TensorError::Shape(format!(
+            "a row statistic's tile row of {per} tiles leaves no slots"
+        )));
+    }
+    let runs = runs(per, units, group);
+    let longest = runs.iter().map(|r| r.len()).max().unwrap_or(1);
+    let req = {
+        let mut req = crate::l1::Requirements::new(1);
+        let align = tt_isa::dram::ALIGN;
+        let slots = |n: usize| n as u64 * TILE_SLOT;
+        req.scratch("row tiles", slots(per), align, 0..1);
+        req.scratch("row statistic", slots(1), align, 0..1);
+        req.scratch("row applied", slots(longest), align, 0..1);
+        if gamma.is_some() {
+            req.scratch("row scale", slots(longest), align, 0..1);
+            req.scratch("row scaled", slots(longest), align, 0..1);
+        }
+        Arc::new(req)
+    };
+    let plan = req
+        .plan(crate::l1::arena())
+        .map_err(|e| TensorError::Shape(e.to_string()))?;
+    let l1 = crate::l1::Placed::new(req, plan, 0);
+    let (tiles_at, stat_at, applied_at) = (
+        l1.addr("row tiles"),
+        l1.addr("row statistic"),
+        l1.addr("row applied"),
+    );
+    let scale_at = gamma.map(|_| (l1.addr("row scale"), l1.addr("row scaled")));
+    // The statistic's kernel reads the tile row where the gather put it, and packs where the
+    // applied kernel reads its column.
+    let stat_layout = reduce::Layout {
+        in_at: tiles_at,
+        out_at: stat_at,
+        ..reduce::plan_layout(1, per).map_err(|e| TensorError::Shape(e.to_string()))?
+    };
+    let (whole, last_roles) = match probe {
+        RowStatProbe::FirstRows => {
+            let valid = match a.cols % 32 {
+                0 => 32,
+                v => v as u32,
+            };
+            let (squares, fin) = norm::math_of(per, valid, stat, 1);
+            let roles: StatRoles = Arc::new(reduce::roles(&stat_layout, &squares, &fin));
+            (Some(roles.clone()), roles)
+        }
+        _ => row_statistic_roles(a, stat, &stat_layout),
+    };
+    let result = DramTensor::alloc_elem(alloc, a.rows, a.cols, result_elem(apply.kind, last))?;
+    let (ra, ro) = (a.tensor_ref(), result.tensor_ref());
+    let rg = gamma.map(|g| g.tensor_ref());
+    let read = |x: &TensorRef, start: usize, n: usize, at: u64, grid_ct: usize| {
+        [
+            [
+                record::READ_RUN,
+                start as u32,
+                n as u32,
+                at as u32,
+                0,
+                grid_ct as u32,
+                0,
+                0,
+            ],
+            x.encode()[0],
+            x.encode()[1],
+        ]
+    };
+    let gather_what = match stat {
+        Statistic::Rms { .. } => "rms apply gather",
+        Statistic::L2Clip { .. } => "l2 clip gather",
+    };
+    let mut jobs = Vec::new();
+    for k in 0..rt {
+        let stat_roles = match &whole {
+            Some(w) if k + 1 < rt => w.clone(),
+            _ => last_roles.clone(),
+        };
+        for run in &runs {
+            let len = run.len();
+            let planned = sk::plan_layout(len, apply_operands)
+                .map_err(|e| TensorError::Shape(e.to_string()))?;
+            let layout = sk::Layout {
+                tiles: len,
+                a_at: tiles_at + run.start as u64 * TILE_SLOT,
+                b_at: Some(stat_at),
+                b_once: true,
+                b_per: None,
+                c_at: None,
+                out_at: applied_at,
+                sems: planned.sems,
+                init: planned.init,
+            };
+            let (roles, loops) = sk::roles_code_as(&layout, apply_operands, &apply_code, applied);
+            let scaled = match (&scale, scale_at) {
+                (Some((operands, code)), Some((g_at, p_at))) => {
+                    let planned = sk::plan_layout(len, *operands)
+                        .map_err(|e| TensorError::Shape(e.to_string()))?;
+                    let product = sk::Layout {
+                        tiles: len,
+                        a_at: applied_at,
+                        b_at: Some(g_at),
+                        b_once: false,
+                        b_per: None,
+                        c_at: None,
+                        out_at: p_at,
+                        sems: planned.sems,
+                        init: planned.init,
+                    };
+                    let (roles, loops) = sk::roles_code_as(&product, *operands, code, last);
+                    Some((product, roles, loops))
+                }
+                _ => None,
+            };
+            let result_at = scaled
+                .as_ref()
+                .map_or(applied_at, |(product, _, _)| product.out_at);
+            let mut gather = read(&ra, k * per, per, tiles_at, per).to_vec();
+            if let (Some(rg), Some((g_at, _))) = (&rg, scale_at) {
+                gather.extend(read(rg, run.start, len, g_at, per));
+            }
+            let scatter = vec![
+                [
+                    record::WRITE_RUN,
+                    (k * per + run.start) as u32,
+                    len as u32,
+                    result_at as u32,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                ro.encode()[0],
+                ro.encode()[1],
+            ];
+            let mut job = vec![
+                Step::List {
+                    what: gather_what,
+                    entries: gather,
+                },
+                Step::Kernel {
+                    roles: stat_roles.clone(),
+                    init: stat_layout.init.clone(),
+                    mop: Box::new([None; 3]),
+                    loops: Default::default(),
+                    half: None,
+                },
+                Step::List {
+                    what: "row statistic",
+                    entries: Vec::new(),
+                },
+                Step::List {
+                    what: "row statistic apply",
+                    entries: Vec::new(),
+                },
+                Step::Kernel {
+                    roles: Arc::new(roles),
+                    init: layout.init.clone(),
+                    mop: Box::new([None; 3]),
+                    loops: Arc::new(loops),
+                    half: None,
+                },
+            ];
+            if let Some((product, roles, loops)) = scaled {
+                job.extend([
+                    Step::List {
+                        what: "row statistic applied",
+                        entries: Vec::new(),
+                    },
+                    Step::List {
+                        what: "row statistic scale",
+                        entries: Vec::new(),
+                    },
+                    Step::Kernel {
+                        roles: Arc::new(roles),
+                        init: product.init,
+                        mop: Box::new([None; 3]),
+                        loops: Arc::new(loops),
+                        half: None,
+                    },
+                ]);
+            }
+            job.push(Step::List {
+                what: "row statistic scatter",
+                entries: scatter,
+            });
+            share_semaphore_init(&mut job);
+            jobs.push(job);
+        }
+    }
+    let desc = crate::graph::OpDesc::new(
+        "row_statistic_apply",
+        [a].into_iter().chain(gamma),
+        [&result],
+    );
+    Ok(Work {
+        out: result,
+        jobs,
+        desc,
+    })
+}
+
+/// Whether a one-row product's transposed `B` of one tile row (`A S^T`, `S` an interleaved
+/// activation of at most 32 rows) is read a channel's run a request: each of `S`'s `n` channels
+/// holds every `n`th tile of the row in consecutive slots, so the row is `n` runs, read in pieces
+/// of up to 16 KiB as a weight laid by column is (`record::BSpan`), against one request a tile
+/// today, which a weight stream's two reads in flight hold to ~0.24 us each
+/// (`docs/plans/inkling-loop.md` C2s: Inkling's residual mixes' scores, 72 FP32 tiles in 18.7 us
+/// on one unit). The kernel names the same pairs in the same `K` order at the runs' slots
+/// (`tile_op::matmul`'s `Mma::b_runs`), so the sum is the same. Kept 2026-12-10 (-1.19% one card,
+/// -1.03% two); on, off only for gates' comparisons ([`set_channel_runs`]). Read as a product is built.
+static CHANNEL_RUNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// [`CHANNEL_RUNS`]: whether a transposed one-row `B` is read a channel's run a request.
+pub fn channel_runs() -> bool {
+    CHANNEL_RUNS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Turn [`CHANNEL_RUNS`] on or off, process-wide. For gates' and benches' A/B. Dev-facing.
+#[doc(hidden)]
+pub fn set_channel_runs(on: bool) {
+    CHANNEL_RUNS.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Gathers this process has built to read `B` a channel's run a request ([`CHANNEL_RUNS`]).
+pub(crate) static CHANNEL_RUN_GATHERS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// How many gathers reading `B` a channel's run a request this process has built: what a gate
+/// reads to know a product took [`CHANNEL_RUNS`].
+pub fn channel_run_gathers() -> u64 {
+    CHANNEL_RUN_GATHERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static PROBE_CHANNEL_RUNS_UNPERMUTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control for gates: with [`CHANNEL_RUNS`] on, the gathers still read `B` a channel's
+/// run a request (its slots in run order), but the kernel names `B`'s tiles in `K` order, as
+/// though they lay so. **Results wrong.** Process-wide, read as a product is built; never for
+/// real work.
+#[doc(hidden)]
+pub fn probe_channel_runs_unpermuted(on: bool) {
+    PROBE_CHANNEL_RUNS_UNPERMUTED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`probe_channel_runs_unpermuted`] is on.
+pub(crate) fn probing_channel_runs_unpermuted() -> bool {
+    PROBE_CHANNEL_RUNS_UNPERMUTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The widest row, in tiles, whose plain softmax runs as one op ([`softmax_short_rows`]): a job
+/// holds its tile row three times over in L1 (the row, `e` and the result).
+pub const SOFTMAX_SHORT_TILES: usize = 8;
+
+static PROBE_SOFTMAX_SHORT_UNZEROED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control for gates: [`softmax_short_rows`] leaves its padding as `DIV` left it,
+/// though the session still declares it zero (`Session::softmax_short`), so a product along the
+/// softmax's columns sums it. **Results wrong.** Process-wide; never for real work.
+#[doc(hidden)]
+pub fn probe_softmax_short_unzeroed(on: bool) {
+    PROBE_SOFTMAX_SHORT_UNZEROED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+static PROBE_SOFTMAX_SHORT_ROWS_SHORT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control for gates: [`softmax_short_rows`]' row-limited programs also take a tile row of 5 to 8 live rows, at one 4-row group, one group fewer than its live
+/// rows, so its last live rows are left as `Dst` held them. **Results wrong.** Process-wide; never
+/// for real work.
+#[doc(hidden)]
+pub fn probe_softmax_short_rows_short(on: bool) {
+    PROBE_SOFTMAX_SHORT_ROWS_SHORT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether rows of `[rows, cols]` take [`softmax_short_rows`]: 2 to `32 SOFTMAX_SHORT_TILES`
+/// columns, any rows.
+pub fn softmax_short_fits(rows: usize, cols: usize) -> bool {
+    rows > 0 && (2..=32 * SOFTMAX_SHORT_TILES).contains(&cols)
+}
+
+/// The zero mask [`softmax_short_rows`] reads for a tile row of `rows` rows of `cols` columns:
+/// `[rows, cols]` of `1.0`, its padding zero. Made with zero padding (`Session::metadata`) and kept
+/// by the session, one a shape: data, so the programs are every shape's.
+pub fn softmax_short_mask_words(rows: usize, cols: usize) -> Vec<u32> {
+    vec![1.0f32.to_bits(); rows * cols]
+}
+
+/// Burn's plain softmax over each row of `x` (F32 `[rows, cols]`, `ActivationOps::softmax`'s
+/// default: the row maximum, `exp(x - max)`, its row sum, the division), as one op, its padding
+/// written as zeros (the result claims `Pad::Zero`; `docs/plans/inkling-loop.md` C2r).
+///
+/// One job a tile row, on one unit: the mover reads the tile row once, then four kernels run on
+/// it where it lies in L1 -- the maximum over columns (the reduction's own programs,
+/// `sfpu::reduce::math_programs`, its padding columns masked), `SUB_EXP` by that column, the sum
+/// over columns of `e`, and `DIV` of `e` by the sum (the column broadcast's programs,
+/// `sfpu::ops::code_for_rows_as`, as `Session::eltwise3_as` builds them) -- and the mover writes
+/// the result. Bit for bit [`Session::reduce`], the element-wise ops by their columns, the
+/// second reduction and the division as separate ops, with each statistic's tile and `e`
+/// packed and unpacked in L1 where the separate ops pack and read them in GDDR (raw FP32, as
+/// [`row_statistic_apply`] carries its statistic).
+///
+/// The only addition: where the tile row has padding (fewer than 32 rows, or a ragged last
+/// column tile), a fifth kernel, the stock `MASK_WHERE` (a predicated move of raw words), takes
+/// each datum of `DIV`'s result where `masks`' tile row for its rows (`[rows, cols]` of `1.0`,
+/// zero padding: [`softmax_short_mask_words`]) is non-zero, and the mask's own `+0.0` elsewhere.
+/// The data's bits are `DIV`'s; every padding datum is `+0.0`, where the separate ops left
+/// whatever `Dst` held, so a product whose `K` is the columns (a residual mix's `P S`) needs no
+/// refill of `P`'s padding. The shape is in the mask, not in a program: every shape of `per` tiles
+/// a row runs the same element-wise programs (over whole tiles, the live rows' bits the
+/// row-limited programs'), and only the reductions' masked columns specialise a program, as the
+/// separate ops' own do; a trace of many shapes keeps fewer programs a unit than the separate ops
+/// (`step321`'s footprint check; the per-shape zeroing program it replaced filled a unit's
+/// program cache on the card, run `1796861221`).
+///
+/// `scale`, where given, is attention's `softmax(x * scale)`: a sixth kernel first, `MUL_SCALAR`
+/// on the row in L1 (the program `Session::eltwise` builds for it), bit for bit the separate
+/// `mul_scalar` whose result the separate ops read back from GDDR.
+///
+/// `masks`: `[the mask for 32 rows, the mask for the last tile row's rows]`, each where a tile
+/// row of that height has padding. Refused unless [`softmax_short_fits`], where a needed mask is
+/// missing or of another shape, and where a kernel's programs do not fit.
+pub fn softmax_short_rows(
+    alloc: &mut DramAlloc,
+    x: &DramTensor,
+    masks: [Option<&DramTensor>; 2],
+    scale: Option<f32>,
+) -> Result<Work> {
+    use crate::sfpu::kernel::{self as sk, Formats, Operands};
+    use crate::sfpu::ops::{code_for_rows_as, kind_sfpu, Broadcast};
+    use crate::sfpu::reduce::{self, Axis, ReduceOp};
+    x.expect("a short-row softmax", Elem::F32)?;
+    if !softmax_short_fits(x.rows, x.cols) {
+        return Err(TensorError::Shape(format!(
+            "a short-row softmax of [{}, {}]: 2 to {} columns",
+            x.rows,
+            x.cols,
+            32 * SOFTMAX_SHORT_TILES
+        )));
+    }
+    let [rt, per] = x.grid();
+    let valid = match x.cols % 32 {
+        0 => 32,
+        v => v as u32,
+    };
+    let rows_of = |k: usize| match (k + 1 == rt, x.rows % 32) {
+        (true, r) if r != 0 => r,
+        _ => 32,
+    };
+    let unzeroed = PROBE_SOFTMAX_SHORT_UNZEROED.load(std::sync::atomic::Ordering::Relaxed);
+    // The mask a tile row of `rows` rows reads, where it has padding.
+    let mask_for = |rows: usize| -> Result<Option<TensorRef>> {
+        if rows == 32 && valid == 32 {
+            return Ok(None);
+        }
+        let m = masks[usize::from(rows < 32)].ok_or_else(|| {
+            TensorError::Shape(format!("a short-row softmax's [{rows}, {}] mask", x.cols))
+        })?;
+        if [m.rows, m.cols] != [rows, x.cols] || m.elem != Elem::F32 {
+            return Err(TensorError::Shape(format!(
+                "a short-row softmax's mask is [{}, {}] {:?}, not [{rows}, {}] F32",
+                m.rows, m.cols, m.elem, x.cols
+            )));
+        }
+        Ok(Some(m.tensor_ref()))
+    };
+    let fp32 = Formats::FP32;
+    // Whole tiles, whatever the rows: a row-limited program computes its rows bit for bit as the
+    // whole-tile one does (`sfpu::ops::row_limited_programs_keep_the_computed_rows`), and the
+    // mask writes the padding rows. One program a kind for every shape, where the separate ops
+    // build one for each count of live rows (and a joined list's script names each).
+    let colwise = |kind: u32| {
+        code_for_rows_as(kind, [0.0, 0.0], Broadcast::Col, 32, fp32.out.quantized())
+            .ok_or_else(|| TensorError::Shape("no column-broadcast program for a softmax".into()))
+    };
+    // Every run of an element-wise kernel here is at most the row's tiles.
+    let sub_exp = Eltwise {
+        kind: kind_sfpu::SUB_EXP,
+        scalar: 0.0,
+        scalar2: 0.0,
+    };
+    let div = Eltwise {
+        kind: kind_sfpu::DIV,
+        ..sub_exp
+    };
+    let (sub_exp_operands, sub_exp_code) = colwise(sub_exp.kind)?;
+    let (div_operands, div_code) = colwise(div.kind)?;
+    // The scale, over whole tiles or a tile row's live rows.
+    let scaled = |s: f32, rows: u32| {
+        code_for_rows_as(
+            crate::kind::MUL_SCALAR,
+            [s, 0.0],
+            Broadcast::None,
+            rows,
+            fp32.out.quantized(),
+        )
+        .filter(|(o, _)| *o == Operands::Unary)
+        .map(|(_, c)| c)
+        .ok_or_else(|| TensorError::Shape("no MUL_SCALAR program for a softmax".into()))
+    };
+    let scale_code = scale.map(|s| scaled(s, 32)).transpose()?;
+    // A tile row with padding rows (masked) computes its live rows only (slice 4 `mix-softmax`),
+    // rounded up to the SFPU's 4-row group, in its element-wise kernels: the scale, `SUB_EXP` and
+    // `DIV` by their row-limited programs (`sfpu::ops::row_limited_programs_keep_the_computed_rows`).
+    // The padding rows' results are left as `Dst` held them and `MASK_WHERE`, whole-tile, writes
+    // them `+0.0` as before: the result's bits are unchanged. The reductions keep their
+    // whole-tile programs: theirs depend on the columns, so a row-limited twin is a program a
+    // column count (step321's footprint gate), where the element-wise ones are one a kind.
+    //
+    // Only a tile row of one group (1 to 4 live rows: a decode step's 1 to 3 queries) is limited;
+    // more rows run the whole-tile programs. A limit for every group count put a program a kind,
+    // group and column count in a prefill chunk's trace: its fullest unit's program cache went
+    // from 217,716 to 237,488 of 245,760 bytes (runs `1797181578`, `1797181817`).
+    let limited = |rows: usize| -> Option<u32> {
+        let short = PROBE_SOFTMAX_SHORT_ROWS_SHORT.load(std::sync::atomic::Ordering::Relaxed);
+        let most = if short { 8 } else { 4 };
+        (rows <= most).then_some(4)
+    };
+    type RowPrograms = (
+        crate::code::Code,
+        crate::code::Code,
+        Option<crate::code::Code>,
+    );
+    let programs_for = |limit: u32| -> Result<RowPrograms> {
+        let rowwise = |kind: u32, operands: Operands| {
+            code_for_rows_as(
+                kind,
+                [0.0, 0.0],
+                Broadcast::Col,
+                limit,
+                fp32.out.quantized(),
+            )
+            .filter(|(o, _)| *o == operands)
+            .map(|(_, c)| c)
+            .ok_or_else(|| TensorError::Shape("no row-limited program for a softmax".into()))
+        };
+        Ok((
+            rowwise(sub_exp.kind, sub_exp_operands)?,
+            rowwise(div.kind, div_operands)?,
+            scale.map(|s| scaled(s, limit)).transpose()?,
+        ))
+    };
+    // The mask's move over whole tiles: every row, the padding's included.
+    let (where_operands, where_code) = code_for_rows_as(
+        kind_sfpu::MASK_WHERE,
+        [0.0, 0.0],
+        Broadcast::None,
+        32,
+        fp32.out.quantized(),
+    )
+    .filter(|(o, _)| *o == Operands::Ternary)
+    .ok_or_else(|| TensorError::Shape("no MASK_WHERE program for a softmax".into()))?;
+    let mut group = sfpu_group(sub_exp, Broadcast::Col, sub_exp_operands, false, fp32)
+        .min(sfpu_group(div, Broadcast::Col, div_operands, false, fp32));
+    if let Some(s) = scale {
+        let mul = Eltwise {
+            kind: crate::kind::MUL_SCALAR,
+            scalar: s,
+            scalar2: 0.0,
+        };
+        group = group.min(sfpu_group(
+            mul,
+            Broadcast::None,
+            Operands::Unary,
+            false,
+            fp32,
+        ));
+    }
+    if group < per {
+        return Err(TensorError::Shape(format!(
+            "a short-row softmax of {per} tiles a row: element-wise runs take {group}"
+        )));
+    }
+    let (inputs_max, _) = reduce::math_programs(ReduceOp::Max, Axis::Cols, per, valid);
+    let (inputs_sum, _) = reduce::math_programs(ReduceOp::Sum, Axis::Cols, per, valid);
+    let fin_max = finishing(ReduceOp::Max, Axis::Cols, None).expect("a plain fold");
+    let fin_sum = finishing(ReduceOp::Sum, Axis::Cols, None).expect("a plain fold");
+    // The slots: the same for every shape of `per` tiles a row.
+    let req = {
+        let mut req = crate::l1::Requirements::new(1);
+        let align = tt_isa::dram::ALIGN;
+        let slots = |n: usize| n as u64 * TILE_SLOT;
+        req.scratch("softmax row", slots(per), align, 0..1);
+        req.scratch("softmax maximum", slots(1), align, 0..1);
+        req.scratch("softmax e", slots(per), align, 0..1);
+        req.scratch("softmax sum", slots(1), align, 0..1);
+        req.scratch("softmax mask", slots(per), align, 0..1);
+        req.scratch("softmax out", slots(per), align, 0..1);
+        Arc::new(req)
+    };
+    let plan = req
+        .plan(crate::l1::arena())
+        .map_err(|e| TensorError::Shape(e.to_string()))?;
+    let l1 = crate::l1::Placed::new(req, plan, 0);
+    let [row_at, max_at, e_at, sum_at, mask_at, out_at] = [
+        "softmax row",
+        "softmax maximum",
+        "softmax e",
+        "softmax sum",
+        "softmax mask",
+        "softmax out",
+    ]
+    .map(|n| l1.addr(n));
+    let planned_reduce =
+        reduce::plan_layout(1, per).map_err(|e| TensorError::Shape(e.to_string()))?;
+    let reduction = |inputs: &[Vec<Instruction>], fin: &[Instruction], from: u64, to: u64| {
+        let layout = reduce::Layout {
+            in_at: from,
+            out_at: to,
+            ..planned_reduce.clone()
+        };
+        let (roles, loops) = reduce::roles_code(&layout, inputs, fin);
+        Step::Kernel {
+            roles: Arc::new(roles),
+            init: layout.init.clone(),
+            mop: Box::new([None; 3]),
+            loops: Arc::new(loops),
+            half: None,
+        }
+    };
+    // An element-wise kernel over the row's tiles.
+    let kernel = |operands: Operands,
+                  code: &crate::code::Code,
+                  b: Option<(u64, bool)>,
+                  c_at: Option<u64>,
+                  a_at: u64,
+                  to: u64| {
+        let planned =
+            sk::plan_layout(per, operands).map_err(|e| TensorError::Shape(e.to_string()))?;
+        let layout = sk::Layout {
+            tiles: per,
+            a_at,
+            b_at: b.map(|b| b.0),
+            b_once: b.is_some_and(|b| b.1),
+            b_per: None,
+            c_at,
+            out_at: to,
+            sems: planned.sems,
+            init: planned.init,
+        };
+        let (roles, loops) = sk::roles_code_as(&layout, operands, code, fp32);
+        Ok::<_, TensorError>(Step::Kernel {
+            roles: Arc::new(roles),
+            init: layout.init.clone(),
+            mop: Box::new([None; 3]),
+            loops: Arc::new(loops),
+            half: None,
+        })
+    };
+    let out = DramTensor::alloc_elem(alloc, x.rows, x.cols, Elem::F32)?;
+    let (rx, ro) = (x.tensor_ref(), out.tensor_ref());
+    let empty = |what: &'static str| Step::List {
+        what,
+        entries: Vec::new(),
+    };
+    let read_run = |r: &TensorRef, first: usize, at: u64| {
+        [
+            [
+                record::READ_RUN,
+                first as u32,
+                per as u32,
+                at as u32,
+                0,
+                per as u32,
+                0,
+                0,
+            ],
+            r.encode()[0],
+            r.encode()[1],
+        ]
+    };
+    let mut jobs = Vec::with_capacity(rt);
+    for k in 0..rt {
+        let mask = mask_for(rows_of(k))?.filter(|_| !unzeroed);
+        // Row-limited programs only where the mask writes the padding rows.
+        let row_programs = match limited(rows_of(k)).filter(|_| mask.is_some()) {
+            Some(limit) => Some(programs_for(limit)?),
+            None => None,
+        };
+        let (sub_exp_code, div_code, scale_code) = match &row_programs {
+            Some((se, d, sc)) => (se, d, sc.as_ref()),
+            None => (&sub_exp_code, &div_code, scale_code.as_ref()),
+        };
+        let mut gather = read_run(&rx, k * per, row_at).to_vec();
+        if let Some(m) = &mask {
+            gather.extend(read_run(m, 0, mask_at));
+        }
+        let scatter = vec![
+            [
+                record::WRITE_RUN,
+                (k * per) as u32,
+                per as u32,
+                out_at as u32,
+                0,
+                0,
+                0,
+                0,
+            ],
+            ro.encode()[0],
+            ro.encode()[1],
+        ];
+        let mut job = vec![Step::List {
+            what: "softmax row gather",
+            entries: gather,
+        }];
+        // A block is a list, a kernel and a list (`execution_groups`): two empty lists between
+        // kernels, the one closing a block and the one opening the next.
+        let then = |job: &mut Vec<Step>, step: Step, what: &'static str| {
+            if job.len() > 1 {
+                job.push(empty(what));
+                job.push(empty(what));
+            }
+            job.push(step);
+        };
+        // Scaled, `x * scale` goes to the `e` slot and `e` to the row's: the slots swap.
+        let (x_at, e_at) = match scale_code {
+            Some(code) => {
+                then(
+                    &mut job,
+                    kernel(Operands::Unary, code, None, None, row_at, e_at)?,
+                    "softmax scale",
+                );
+                (e_at, row_at)
+            }
+            None => (row_at, e_at),
+        };
+        // `DIV` writes the result, or (masked) into `x`'s slot, `x` read by then.
+        let divided_at = if mask.is_some() { x_at } else { out_at };
+        then(
+            &mut job,
+            reduction(&inputs_max, &fin_max, x_at, max_at),
+            "softmax maximum",
+        );
+        then(
+            &mut job,
+            kernel(
+                sub_exp_operands,
+                sub_exp_code,
+                Some((max_at, true)),
+                None,
+                x_at,
+                e_at,
+            )?,
+            "softmax sub_exp",
+        );
+        then(
+            &mut job,
+            reduction(&inputs_sum, &fin_sum, e_at, sum_at),
+            "softmax sum",
+        );
+        then(
+            &mut job,
+            kernel(
+                div_operands,
+                div_code,
+                Some((sum_at, true)),
+                None,
+                e_at,
+                divided_at,
+            )?,
+            "softmax div",
+        );
+        if mask.is_some() {
+            // `MASK_WHERE(A, B, C)`: `A`, or `C` where `B` is non-zero; `A` and `B` the mask.
+            then(
+                &mut job,
+                kernel(
+                    where_operands,
+                    &where_code,
+                    Some((mask_at, false)),
+                    Some(divided_at),
+                    mask_at,
+                    out_at,
+                )?,
+                "softmax masked",
+            );
+        }
+        job.push(Step::List {
+            what: "softmax row scatter",
+            entries: scatter,
+        });
+        share_semaphore_init(&mut job);
+        jobs.push(job);
+    }
+    let desc = crate::graph::OpDesc::new(
+        "softmax_short_rows",
+        [x].into_iter().chain(masks.into_iter().flatten()),
+        [&out],
+    );
+    Ok(Work { out, jobs, desc })
+}
+
+/// Most source tiles a row [`pick_normalize_rows`] takes: a router's scores over its experts
+/// (Inkling's 128, four tiles), its list a few entries a tile and an index.
+pub const PICK_NORMALIZE_TILES: usize = 16;
+
+/// Whether [`pick_normalize_rows`] takes `k` picks a row of a `[rows, cols]` input: 2 to
+/// `index::PICK_MANY_MAX` picks, up to [`PICK_NORMALIZE_TILES`] tiles a row, any rows.
+pub fn pick_normalize_fits(rows: usize, cols: usize, k: usize) -> bool {
+    rows > 0
+        && (1..=32 * PICK_NORMALIZE_TILES).contains(&cols)
+        && (2..=crate::index::PICK_MANY_MAX).contains(&k)
+}
+
+/// For the gate's negative control: the scale applied to the picks before the division
+/// (`(p s) / sum`, a reordering a contract lever might make), not to the quotient.
+#[doc(hidden)]
+static PROBE_PICK_NORMALIZE_SCALE_FIRST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// For `step323`'s negative control only: [`PROBE_PICK_NORMALIZE_SCALE_FIRST`].
+#[doc(hidden)]
+pub fn probe_pick_normalize_scale_first(on: bool) {
+    PROBE_PICK_NORMALIZE_SCALE_FIRST.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A router's weights from its picks (`docs/plans/inkling-loop.md` C2u): `p = x[r, ids[r, j]]`,
+/// then `p / (sum_j p + eps)`, then that times `scale` -- Burn's `x.gather(1, ids)`, `sum_dim(1)`,
+/// `add_scalar(eps)`, the division by that column and `mul_scalar(scale)`, each step optional but
+/// the pick, the sum and the division -- as one op. Inkling's router (`tt_models::inkling::route`,
+/// both); a softmax router's renormalisation (`tt_models::moe::softmax_routing`, neither).
+///
+/// One job a tile row, on one unit: the mover picks into one tile where it lies in L1, as
+/// [`crate::index::pick_many_jobs`] does but zeroing the output's padding with one `FILL` of it
+/// (the separate op's output initialization is a `FILL` and a 1,024-word copy), then the
+/// reduction's own programs (`sfpu::reduce::math_programs`, columns past `k` masked), `ADD_SCALAR`,
+/// `DIV` by that column and `MUL_SCALAR` run on it in L1 (the programs `Session::eltwise` builds,
+/// over whole tiles), and the mover writes the result. Bit for bit the separate ops, each
+/// intermediate tile packed and unpacked raw FP32 in L1 where they pack and read it in GDDR. The
+/// result's padding is what the kernels left (`Pad::Undefined`, as the separate ops leave it).
+///
+/// Refused unless [`pick_normalize_fits`] with `ids` `[rows, k]` I32 and `x` F32, and where a
+/// kernel's program does not exist.
+pub fn pick_normalize_rows(
+    alloc: &mut DramAlloc,
+    x: &DramTensor,
+    ids: &DramTensor,
+    eps: Option<f32>,
+    scale: Option<f32>,
+) -> Result<Work> {
+    pick_normalize_check(x, ids)?;
+    let out = DramTensor::alloc_elem(alloc, x.rows, ids.cols, Elem::F32)?;
+    match pick_normalize_jobs(x, ids, &out, eps, scale, None, crate::l1::arena()) {
+        Ok(jobs) => {
+            let desc = crate::graph::OpDesc::new("pick_normalize_rows", [x, ids], [&out]);
+            Ok(Work { out, jobs, desc })
+        }
+        Err(e) => {
+            alloc.free(&out.placement);
+            Err(e)
+        }
+    }
+}
+
+fn pick_normalize_check(x: &DramTensor, ids: &DramTensor) -> Result<()> {
+    x.expect("a pick's normalisation", Elem::F32)?;
+    ids.expect("a pick's normalisation indices", Elem::I32)?;
+    let k = ids.cols;
+    if !pick_normalize_fits(x.rows, x.cols, k) || ids.rows != x.rows {
+        return Err(TensorError::Shape(format!(
+            "a pick's normalisation of [{}, {}] by [{}, {k}] indices: 2 to {} picks a row, up to \
+             {} columns",
+            x.rows,
+            x.cols,
+            ids.rows,
+            crate::index::PICK_MANY_MAX,
+            32 * PICK_NORMALIZE_TILES
+        )));
+    }
+    Ok(())
+}
+
+/// [`pick_normalize_rows`]' jobs, writing `out`, their slots planned in `arena`. With `from`
+/// (`[indices, source]`, L1 slots this unit's job filled before them, one tile row): the indices'
+/// tile and `x`'s tiles (from `source`, consecutive slots) are already in L1, and nothing is read.
+fn pick_normalize_jobs(
+    x: &DramTensor,
+    ids: &DramTensor,
+    out: &DramTensor,
+    eps: Option<f32>,
+    scale: Option<f32>,
+    from: Option<[u64; 2]>,
+    arena: tt_isa::l1::Region,
+) -> Result<Vec<Job>> {
+    use crate::sfpu::kernel::{self as sk, Formats, Operands};
+    use crate::sfpu::ops::{code_for_rows_as, kind_sfpu, Broadcast};
+    use crate::sfpu::reduce::{self, Axis, ReduceOp};
+    use tt_isa::dm::{fill, op};
+    pick_normalize_check(x, ids)?;
+    let k = ids.cols;
+    let scale_first = PROBE_PICK_NORMALIZE_SCALE_FIRST.load(std::sync::atomic::Ordering::Relaxed);
+    let [rt, tiles] = x.grid();
+    let fp32 = Formats::FP32;
+    let program = |kind: u32, s: f32, bcast: Broadcast| {
+        code_for_rows_as(kind, [s, 0.0], bcast, 32, fp32.out.quantized())
+            .ok_or_else(|| TensorError::Shape(format!("no program for a pick's {kind:#x}")))
+    };
+    let (div_operands, div_code) = program(kind_sfpu::DIV, 0.0, Broadcast::Col)?;
+    let add = eps
+        .map(|s| program(crate::kind::ADD_SCALAR, s, Broadcast::None))
+        .transpose()?;
+    let mul = scale
+        .map(|s| program(crate::kind::MUL_SCALAR, s, Broadcast::None))
+        .transpose()?;
+    let valid = k as u32;
+    let (inputs_sum, _) = reduce::math_programs(ReduceOp::Sum, Axis::Cols, 1, valid);
+    let fin_sum = finishing(ReduceOp::Sum, Axis::Cols, None).expect("a plain fold");
+    let req = {
+        let mut req = crate::l1::Requirements::new(1);
+        let align = tt_isa::dram::ALIGN;
+        req.scratch("pick indices", TILE_SLOT, align, 0..1);
+        req.scratch(
+            "pick source",
+            PICK_SOURCE_TILES as u64 * TILE_SLOT,
+            align,
+            0..1,
+        );
+        for name in [
+            "picks",
+            "pick sum",
+            "pick denominator",
+            "pick quotient",
+            "pick out",
+        ] {
+            req.scratch(name, TILE_SLOT, align, 0..1);
+        }
+        Arc::new(req)
+    };
+    let plan = req
+        .plan(arena)
+        .map_err(|e| TensorError::Shape(e.to_string()))?;
+    let l1 = crate::l1::Placed::new(req, plan, 0);
+    let [idx_at, src_at, picks_at, sum_at, den_at, quo_at, out_at] = [
+        "pick indices",
+        "pick source",
+        "picks",
+        "pick sum",
+        "pick denominator",
+        "pick quotient",
+        "pick out",
+    ]
+    .map(|n| l1.addr(n));
+    let planned_reduce =
+        reduce::plan_layout(1, 1).map_err(|e| TensorError::Shape(e.to_string()))?;
+    let reduction = |from: u64, to: u64| {
+        let layout = reduce::Layout {
+            in_at: from,
+            out_at: to,
+            ..planned_reduce.clone()
+        };
+        let (roles, loops) = reduce::roles_code(&layout, &inputs_sum, &fin_sum);
+        Step::Kernel {
+            roles: Arc::new(roles),
+            init: layout.init.clone(),
+            mop: Box::new([None; 3]),
+            loops: Arc::new(loops),
+            half: None,
+        }
+    };
+    // An element-wise kernel over one tile: `b` a column held once, for a binary one.
+    let kernel = |operands: Operands, code: &crate::code::Code, b: Option<u64>, a_at, to| {
+        let planned =
+            sk::plan_layout(1, operands).map_err(|e| TensorError::Shape(e.to_string()))?;
+        let layout = sk::Layout {
+            tiles: 1,
+            a_at,
+            b_at: b,
+            b_once: b.is_some(),
+            b_per: None,
+            c_at: None,
+            out_at: to,
+            sems: planned.sems,
+            init: planned.init,
+        };
+        let (roles, loops) = sk::roles_code_as(&layout, operands, code, fp32);
+        Ok::<_, TensorError>(Step::Kernel {
+            roles: Arc::new(roles),
+            init: layout.init.clone(),
+            mop: Box::new([None; 3]),
+            loops: Arc::new(loops),
+            half: None,
+        })
+    };
+    let empty = |what: &'static str| Step::List {
+        what,
+        entries: Vec::new(),
+    };
+    let read = |range: tt_isa::dram::DramRange, at: u64| {
+        [
+            op::READ,
+            range.channel().index() as u32,
+            0,
+            range.offset() as u32,
+            at as u32,
+            range.len() as u32,
+            0,
+            0,
+        ]
+    };
+    if from.is_some() && rt != 1 {
+        return Err(TensorError::Shape(format!(
+            "a pick from L1 of [{}, {}]: one tile row",
+            x.rows, x.cols
+        )));
+    }
+    let idx_at = from.map_or(idx_at, |[i, _]| i);
+    let ro = out.tensor_ref();
+    let mut jobs = Vec::with_capacity(rt);
+    for r in 0..rt {
+        let rows = match (r + 1 == rt, x.rows % 32) {
+            (true, v) if v != 0 => v,
+            _ => 32,
+        };
+        let mut gather = Vec::new();
+        if from.is_none() {
+            gather.push(read(ids.tile(r, 0), idx_at));
+        }
+        gather.extend([
+            // Every datum but the picks' `[rows, k]`, which the picks write.
+            [
+                op::FILL,
+                0,
+                fill::param(rows as u32, k as u32),
+                picks_at as u32,
+                0,
+                0,
+                0,
+                0,
+            ],
+        ]);
+        // Each group of up to `PICK_SOURCE_TILES` source tiles, consecutive in L1, one pick of
+        // all `k` index columns into the picks' same columns (`op::INDEX_PICK`).
+        for t0 in (0..tiles).step_by(PICK_SOURCE_TILES) {
+            let n = (tiles - t0).min(PICK_SOURCE_TILES);
+            let at = match from {
+                Some([_, source]) => source + t0 as u64 * TILE_SLOT,
+                None => {
+                    for t in 0..n {
+                        gather.push(read(x.tile(r, t0 + t), src_at + t as u64 * TILE_SLOT));
+                    }
+                    src_at
+                }
+            };
+            gather.push([
+                op::INDEX_PICK,
+                idx_at as u32,
+                at as u32,
+                picks_at as u32,
+                x.cols as u32,
+                (t0 * 32) as u32,
+                rows as u32,
+                tt_isa::dm::index_pick_flags(4, k as u32, n as u32),
+            ]);
+        }
+        let mut job = vec![Step::List {
+            what: "pick gather",
+            entries: gather,
+        }];
+        // A block is a list, a kernel and a list (`execution_groups`): two empty lists between
+        // kernels, the one closing a block and the one opening the next.
+        let then = |job: &mut Vec<Step>, step: Step, what: &'static str| {
+            if job.len() > 1 {
+                job.push(empty(what));
+                job.push(empty(what));
+            }
+            job.push(step);
+        };
+        // The probe's reordering scales the picks first (into the quotient's slot).
+        let num_at = match (&mul, scale_first) {
+            (Some((o, code)), true) => {
+                then(
+                    &mut job,
+                    kernel(*o, code, None, picks_at, quo_at)?,
+                    "pick scaled",
+                );
+                quo_at
+            }
+            _ => picks_at,
+        };
+        then(&mut job, reduction(picks_at, sum_at), "pick sum");
+        let den = match &add {
+            Some((o, code)) => {
+                then(
+                    &mut job,
+                    kernel(*o, code, None, sum_at, den_at)?,
+                    "pick eps",
+                );
+                den_at
+            }
+            None => sum_at,
+        };
+        match (&mul, scale_first) {
+            (Some((o, code)), false) => {
+                let div = kernel(div_operands, &div_code, Some(den), num_at, quo_at)?;
+                then(&mut job, div, "pick div");
+                then(
+                    &mut job,
+                    kernel(*o, code, None, quo_at, out_at)?,
+                    "pick scale",
+                );
+            }
+            _ => {
+                let div = kernel(div_operands, &div_code, Some(den), num_at, out_at)?;
+                then(&mut job, div, "pick div");
+            }
+        }
+        job.push(Step::List {
+            what: "pick scatter",
+            entries: vec![
+                [record::WRITE_RUN, r as u32, 1, out_at as u32, 0, 0, 0, 0],
+                ro.encode()[0],
+                ro.encode()[1],
+            ],
+        });
+        share_semaphore_init(&mut job);
+        jobs.push(job);
+    }
+    Ok(jobs)
+}
+
+/// The source tiles one of [`pick_normalize_rows`]' picks reads (`op::INDEX_PICK`'s `tiles`):
+/// a `[rows, 256]` row of tiles a pick, its slots 32 KiB of L1.
+const PICK_SOURCE_TILES: usize = 8;
 
 /// Rotary position embedding in the rotate-half layout, as one op: `x cos + rotate(x) sin` over
 /// the `[rows, cols]` block `x`, whose columns are heads of `head` columns each, `cos` and `sin`
@@ -7425,6 +9702,23 @@ pub const TOP_K_FAN_IN: usize = 64;
 #[allow(clippy::too_many_arguments)]
 fn top_k_job(
     input: &DramTensor,
+    group: [usize; 3],
+    tiles: std::ops::Range<usize>,
+    parts: [Vec<tt_isa::isa::Instruction>; 2],
+    finish: &crate::code::Code,
+    out: &DramTensor,
+    at: usize,
+    both: bool,
+) -> Result<Job> {
+    let arena = crate::l1::arena();
+    top_k_job_in(input, group, tiles, parts, finish, out, at, both, arena).map(|(job, _)| job)
+}
+
+/// [`top_k_job`] with its slots planned in `arena`, and where they were placed: its input tiles
+/// from `in_at`, its output tile at `out_at` ([`top_k_pick_normalize`] picks from them).
+#[allow(clippy::too_many_arguments)]
+fn top_k_job_in(
+    input: &DramTensor,
     [tr, g, rows]: [usize; 3],
     tiles: std::ops::Range<usize>,
     [prologue, body]: [Vec<tt_isa::isa::Instruction>; 2],
@@ -7432,11 +9726,12 @@ fn top_k_job(
     out: &DramTensor,
     at: usize,
     both: bool,
-) -> Result<Job> {
+    arena: tt_isa::l1::Region,
+) -> Result<(Job, crate::sfpu::reduce::Layout)> {
     use crate::sfpu::{reduce, topk};
     use tt_isa::dm::{op, TILE_DATA};
-    let layout =
-        reduce::plan_layout(1, tiles.len()).map_err(|e| TensorError::Shape(e.to_string()))?;
+    let layout = reduce::plan_layout_in(1, tiles.len(), arena)
+        .map_err(|e| TensorError::Shape(e.to_string()))?;
     let (roles, loops) = topk::roles(&layout, tiles.len(), &prologue, &body, finish);
     let ict = input.grid()[1];
     let ri = input.tensor_ref().encode();
@@ -7490,7 +9785,7 @@ fn top_k_job(
             })
             .collect()
     };
-    Ok(vec![
+    let job = vec![
         Step::List {
             what: "top-k gather",
             entries: gather,
@@ -7506,7 +9801,8 @@ fn top_k_job(
             what: "top-k write",
             entries: write,
         },
-    ])
+    ];
+    Ok((job, layout))
 }
 
 /// Each tile row's rows and their row groups: `(tile row, group, rows in the tile row)`.
@@ -7572,6 +9868,146 @@ pub fn top_k_ids(alloc: &mut DramAlloc, a: &DramTensor, k: usize) -> Result<Work
         }
         Err(e) => {
             alloc.free(&out.placement);
+            Err(e)
+        }
+    }
+}
+
+/// Whether [`top_k_pick_normalize`] takes a router's `[rows, cols]` scores and `k`: one top-k job
+/// (at most four rows) over a row [`top_k_ids`] takes in one op, and a pick
+/// [`pick_normalize_fits`] takes.
+pub fn top_k_pick_normalize_fits(rows: usize, cols: usize, k: usize) -> bool {
+    (1..=4).contains(&rows)
+        && cols.div_ceil(32) <= TOP_K_RUN_MAX
+        && k <= crate::sfpu::topk::MAX_K
+        && k <= cols
+        && pick_normalize_fits(rows, cols, k)
+}
+
+/// A router's choice and its weights as one op on one unit, `(ids, weights)`: the indices of each
+/// row's `k` largest elements of `select` ([`top_k_ids`]), then `source`'s elements at them
+/// normalised ([`pick_normalize_rows`]: `p / (sum p + eps) * scale`) -- bit for bit those two
+/// ops, the pick reading the top-k's indices from the tile its packer wrote and `source`'s tiles
+/// from the slots its gather filled, where the two ops round-trip both through GDDR
+/// (`docs/plans/inkling-codesign-loop/slice-1-router.md` L3). `select` is `source` (one read) for
+/// a softmax router (`tt_models::moe::softmax_routing`), `source` plus the selection bias for a
+/// sigmoid router's (`sigmoid_routing`, Inkling's). The indices are written as [`top_k_ids`]
+/// writes them, for the routed products. Refused unless [`top_k_pick_normalize_fits`].
+pub fn top_k_pick_normalize(
+    alloc: &mut DramAlloc,
+    select: &DramTensor,
+    source: &DramTensor,
+    k: usize,
+    eps: Option<f32>,
+    scale: Option<f32>,
+) -> Result<(Work, DramTensor)> {
+    use crate::sfpu::topk;
+    top_k_check(select, k)?;
+    source.expect("a pick's normalisation", Elem::F32)?;
+    if [source.rows, source.cols] != [select.rows, select.cols]
+        || !top_k_pick_normalize_fits(select.rows, select.cols, k)
+    {
+        return Err(TensorError::Shape(format!(
+            "a top-{k} and its pick of [{}, {}] from [{}, {}]: one to four rows of the same shape, \
+             at most {} columns",
+            select.rows,
+            select.cols,
+            source.rows,
+            source.cols,
+            32 * TOP_K_RUN_MAX.min(PICK_NORMALIZE_TILES)
+        )));
+    }
+    let ct = select.grid()[1];
+    let ids = DramTensor::alloc_elem(alloc, select.rows, k, Elem::I32)?;
+    let out = match DramTensor::alloc_elem(alloc, select.rows, k, Elem::F32) {
+        Ok(o) => o,
+        Err(e) => {
+            alloc.free(&ids.placement);
+            return Err(e);
+        }
+    };
+    let job = (|| {
+        let arena = crate::l1::arena();
+        let parts = [
+            topk::prologue(0, k),
+            topk::accumulate(0, select.cols - 1, k),
+        ];
+        let (mut job, layout) = top_k_job_in(
+            select,
+            [0, 0, select.rows],
+            0..ct,
+            parts,
+            &topk::finish(0, k),
+            &ids,
+            0,
+            false,
+            arena,
+        )?;
+        let after = |a: u64| a.next_multiple_of(tt_isa::dram::ALIGN);
+        let mut end = after((layout.in_at + ct as u64 * TILE_SLOT).max(layout.out_at + TILE_SLOT));
+        let source_at = if source.placement == select.placement {
+            layout.in_at
+        } else {
+            // `source`'s tiles beside `select`'s, read in the top-k's gather.
+            let at = end;
+            end = after(at + ct as u64 * TILE_SLOT);
+            let Some(Step::List { entries, .. }) = job.first_mut() else {
+                unreachable!("a top-k job begins with its gather");
+            };
+            let rs = source.tensor_ref().encode();
+            entries.extend([
+                [
+                    record::READ_RUN,
+                    0,
+                    ct as u32,
+                    at as u32,
+                    0,
+                    ct as u32,
+                    0,
+                    0,
+                ],
+                rs[0],
+                rs[1],
+            ]);
+            at
+        };
+        if end >= arena.end {
+            return Err(TensorError::Shape("a top-k's pick past the arena".into()));
+        }
+        let rest = tt_isa::l1::Region {
+            name: arena.name,
+            base: end,
+            end: arena.end,
+        };
+        let mut pick = pick_normalize_jobs(
+            source,
+            &ids,
+            &out,
+            eps,
+            scale,
+            Some([layout.out_at, source_at]),
+            rest,
+        )?;
+        job.append(&mut pick[0]);
+        share_semaphore_init(&mut job);
+        Ok(job)
+    })();
+    match job {
+        Ok(job) => {
+            let desc =
+                crate::graph::OpDesc::new("top-k pick normalize", [select, source], [&ids, &out]);
+            Ok((
+                Work {
+                    out,
+                    jobs: vec![job],
+                    desc,
+                },
+                ids,
+            ))
+        }
+        Err(e) => {
+            alloc.free(&out.placement);
+            alloc.free(&ids.placement);
             Err(e)
         }
     }
@@ -8105,6 +10541,262 @@ pub fn sum_rows(
     Ok(Work { out, jobs, desc })
 }
 
+/// Reads of the tiles whose GDDR slots are `slots` into L1 slots from `at` on, in as few reads as
+/// their placement allows: the tiles grouped by channel, each run of consecutive slots on one
+/// channel one span, read as plain `READ`s of up to `MAX_REQUEST_BYTES` (a unit's read rate is set
+/// by its entries, not their bytes: `docs/learnings/performance-log.md`, 2026-11-30), landing in
+/// consecutive L1 slots. Returns the entries and each tile's L1 slot. An interleaved column of
+/// tiles is a few spans (a matrix of 4 tile columns over 8 channels: its even rows on one channel,
+/// its odd on another, each run consecutive); a placement without runs is a read a tile.
+fn span_reads(slots: &[tt_isa::dram::DramRange], at: u64) -> Result<(Vec<[u32; 8]>, Vec<u64>)> {
+    let max = tt_isa::noc::niu::MAX_REQUEST_BYTES as u64;
+    let mut order: Vec<usize> = (0..slots.len()).collect();
+    order.sort_by_key(|&k| (slots[k].channel().index(), slots[k].offset()));
+    let mut addr = vec![0u64; slots.len()];
+    let mut entries = Vec::new();
+    let (mut next, mut i) = (at, 0);
+    while i < order.len() {
+        let first = slots[order[i]];
+        if first.len() != TILE_SLOT || first.offset() % tt_isa::dram::ALIGN != next % 64 {
+            return Err(TensorError::Shape(format!(
+                "a span read of {} bytes at {:#x} into {next:#x}",
+                first.len(),
+                first.offset()
+            )));
+        }
+        let mut j = i + 1;
+        while j < order.len() {
+            let (p, q) = (slots[order[j - 1]], slots[order[j]]);
+            if q.channel() != p.channel() || q.offset() != p.offset() + TILE_SLOT {
+                break;
+            }
+            j += 1;
+        }
+        for (n, &k) in order[i..j].iter().enumerate() {
+            addr[k] = next + n as u64 * TILE_SLOT;
+        }
+        let bytes = (j - i) as u64 * TILE_SLOT;
+        let mut done = 0;
+        while done < bytes {
+            let len = (bytes - done).min(max);
+            entries.push([
+                tt_isa::dm::op::READ,
+                first.channel().index() as u32,
+                (entries.len() % tt_isa::dram::PORTS as usize) as u32,
+                (first.offset() + done) as u32,
+                (next + done) as u32,
+                len as u32,
+                0,
+                0,
+            ]);
+            done += len;
+        }
+        next += bytes;
+        i = j;
+    }
+    Ok((entries, addr))
+}
+
+/// The column sums of `w`'s products with the column `x` broadcast across it, `[1, w.cols]`:
+/// bit for bit `MUL` with `x` broadcast by column ([`crate::sfpu::ops::Broadcast::Col`]) then
+/// [`sum_rows`] in `burn-flex`'s order, without the product in GDDR. One job a run of output
+/// tile columns; each column's tile rows in chunks ([`products_chunks`]), a chunk's matrix and
+/// column tiles read into one half of L1 while the last chunk's kernel works on the other
+/// ([`crate::sfpu::reduce::roles_products`]), the running sums carried between them in L1.
+/// Refused unless [`sum_products_fits`] (the caller composes the two ops). A router's scores
+/// (`docs/plans/inkling-codesign-loop/slice-1-router.md`).
+pub fn sum_products_rows(
+    alloc: &mut DramAlloc,
+    w: &DramTensor,
+    x: &DramTensor,
+    units: usize,
+) -> Result<Work> {
+    if x.cols != 1 {
+        return Err(TensorError::Shape(format!(
+            "a sum of products of [{}, {}] by a column [{}, {}]",
+            w.rows, w.cols, x.rows, x.cols
+        )));
+    }
+    sum_products_columns(alloc, w, x, units)
+}
+
+/// [`sum_products_rows`] for each column of `x` (`[w.rows, n]`): column `j`'s sums (its products
+/// with `w`, bit for bit as [`sum_products_rows`] sums column 0's) are row `32 j` of the result,
+/// `[32 n, w.cols]` (`[1, w.cols]` for one column), each other row zero. One job a run of
+/// (column, output tile column) pairs, each the one-column jobs' steps with column `j` broadcast
+/// ([`crate::sfpu::reduce::accumulate_products_of_column`]): a router's `t` rows of logits as one
+/// op, `x` its hidden rows transposed (`docs/plans/qwen4-loop.md` Q4). Refused as
+/// [`sum_products_rows`] is.
+pub fn sum_products_columns(
+    alloc: &mut DramAlloc,
+    w: &DramTensor,
+    x: &DramTensor,
+    units: usize,
+) -> Result<Work> {
+    use crate::sfpu::reduce::{
+        accumulate_products_of_column, finish, products_prior, products_requirements,
+        roles_products, Axis, ProductsLayout, ReduceOp,
+    };
+    w.expect("a sum of products' matrix", Elem::F32)?;
+    x.expect("a sum of products' columns", Elem::F32)?;
+    if x.rows != w.rows || x.cols == 0 {
+        return Err(TensorError::Shape(format!(
+            "a sum of products of [{}, {}] by columns [{}, {}]",
+            w.rows, w.cols, x.rows, x.cols
+        )));
+    }
+    let n = x.cols;
+    if !sum_products_fits(w.rows, w.cols) {
+        return Err(TensorError::Shape(format!(
+            "a sum of products of [{}, {}]: a chunk of its column does not fit",
+            w.rows, w.cols
+        )));
+    }
+    let [rt, ct] = w.grid();
+    let valid = match (w.rows % 32) as u32 {
+        0 => 32,
+        v => v,
+    };
+    let chunks = products_chunks(rt);
+    let kq = chunks.iter().map(|c| c.len()).max().unwrap_or(rt);
+    let req = Arc::new(products_requirements(kq));
+    let plan = req
+        .plan(crate::l1::arena())
+        .map_err(|e| TensorError::Shape(e.to_string()))?;
+    let l1 = crate::l1::Placed::new(req, plan, 0);
+    let layout = ProductsLayout::placed(kq, &l1);
+    let fin = finish(ReduceOp::Sum, Axis::Rows);
+    let out = DramTensor::alloc(alloc, if n == 1 { 1 } else { 32 * n }, w.cols)?;
+    let ro = out.tensor_ref();
+    // The roles of chunk `k` of a column in half `h`, `x`'s column `j` broadcast, its tiles where
+    // `at` says.
+    let roles = |k: usize, h: usize, j: usize, at: &[[u64; 2]]| {
+        let tiles = chunks[k].clone();
+        let last = k + 1 == chunks.len();
+        let mut inputs = Vec::new();
+        if k > 0 {
+            inputs.push(products_prior());
+        }
+        for n in tiles.clone() {
+            let v = if n + 1 == rt { valid } else { 32 };
+            inputs.push(accumulate_products_of_column(
+                n == 0,
+                n + 1 == rt,
+                v,
+                (j % 32) as u32,
+            ));
+        }
+        let pack_at = if last {
+            layout.out_at
+        } else {
+            layout.prior_at[h ^ 1]
+        };
+        let no_finish: [tt_isa::isa::Instruction; 0] = [];
+        roles_products(
+            &layout,
+            h,
+            k > 0,
+            at,
+            pack_at,
+            &inputs,
+            if last { &fin } else { &no_finish },
+        )
+    };
+    let mut jobs = Vec::new();
+    for run in runs(n * ct, units, ct) {
+        let mut steps = Vec::new();
+        let mut h = 0;
+        for pair in run {
+            // Column `j` of `x`, output tile column `col`.
+            let (j, col) = (pair / ct, pair % ct);
+            for (k, tiles) in chunks.iter().enumerate() {
+                if pair > 0 || k > 0 {
+                    h ^= 1;
+                }
+                // The chunk's matrix and column tiles, each in as few reads as their channels
+                // allow ([`span_reads`]); the unpacker takes each where it landed.
+                let w_slots: Vec<_> = tiles.clone().map(|r| w.tile(r, col)).collect();
+                let x_slots: Vec<_> = tiles.clone().map(|r| x.tile(r, j / 32)).collect();
+                let (mut gather, w_at) = span_reads(&w_slots, layout.w_at[h])?;
+                let (x_reads, x_at) = span_reads(&x_slots, layout.x_at[h])?;
+                gather.extend(x_reads);
+                let at: Vec<[u64; 2]> = w_at.into_iter().zip(x_at).map(|(w, x)| [w, x]).collect();
+                let (code, loops) = roles(k, h, j, &at);
+                let scatter = if k + 1 == chunks.len() {
+                    vec![
+                        [
+                            record::WRITE_RUN,
+                            (j * ct + col) as u32,
+                            1,
+                            layout.out_at as u32,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ],
+                        ro.encode()[0],
+                        ro.encode()[1],
+                    ]
+                } else {
+                    Vec::new()
+                };
+                steps.extend([
+                    Step::List {
+                        what: "products gather",
+                        entries: gather,
+                    },
+                    Step::Kernel {
+                        roles: Arc::new(code),
+                        init: layout.init.clone(),
+                        mop: Box::new([None; 3]),
+                        loops: Arc::new(loops),
+                        half: Some(h as u8),
+                    },
+                    Step::List {
+                        what: "products scatter",
+                        entries: scatter,
+                    },
+                ]);
+            }
+        }
+        jobs.push(steps);
+    }
+    let name = if n == 1 {
+        "sum_products_rows"
+    } else {
+        "sum_products_columns"
+    };
+    let desc = crate::graph::OpDesc::new(name, [w, x], [&out]);
+    Ok(Work { out, jobs, desc })
+}
+
+/// The most tile rows a chunk of [`sum_products_rows`] takes.
+pub const PRODUCTS_CHUNK: usize = 24;
+
+/// A column's `rt` tile rows as [`sum_products_rows`]' chunks: as few as [`PRODUCTS_CHUNK`]
+/// allows, of near-equal size, each at least three (a first input, a middle, a last).
+pub fn products_chunks(rt: usize) -> Vec<std::ops::Range<usize>> {
+    let n = rt.div_ceil(PRODUCTS_CHUNK).min(rt / 3).max(1);
+    (0..n).map(|i| i * rt / n..(i + 1) * rt / n).collect()
+}
+
+/// Whether [`sum_products_rows`] takes a `[rows, cols]` matrix: at least three tile rows (a
+/// first input, a middle, a last), and a chunk's slots in the data arena.
+pub fn sum_products_fits(rows: usize, cols: usize) -> bool {
+    let rt = rows.div_ceil(32);
+    let kq = products_chunks(rt)
+        .iter()
+        .map(|c| c.len())
+        .max()
+        .unwrap_or(0);
+    rows > 0
+        && cols > 0
+        && rt >= 3
+        && crate::sfpu::reduce::products_requirements(kq)
+            .plan(crate::l1::arena())
+            .is_ok()
+}
+
 /// Most output tiles one chunk of a long sum over rows may take: by the
 /// arena's slots (a prior, `ROW_CHUNK` inputs and an output each) and by the
 /// role programs' length; `None` if not even one fits.
@@ -8583,19 +11275,162 @@ pub fn copy_blocks_with(
 /// Only address metadata is built on the host; B copies words after aligned
 /// tile reads and NC writes complete output tiles. Large maps are split into
 /// ordered transfer batches, reloading the partially assembled output tile.
+///
+/// With `twin` (a one-row result's packed twin, [`packed_row_tensor`]'s `[cols / 32, 32]` F32),
+/// each output tile's last batch also writes the tile's data row into it, from the slot its own
+/// `WRITE_RUN` writes out ([`packed_twin_writes`]): a product's packed `A` then reads the row with
+/// no packing op (`docs/plans/inkling-loop.md` E1).
 pub fn repack(
     alloc: &mut DramAlloc,
     t: &DramTensor,
     sources: &[[usize; 2]],
     [rows, cols]: [usize; 2],
+    twin: Option<&DramTensor>,
 ) -> Result<Work> {
     let mapping: Vec<_> = sources.iter().copied().map(|at| (0, at)).collect();
-    repack_many(alloc, &[t], &mapping, [rows, cols])
+    repack_many(alloc, &[t], &mapping, [rows, cols], twin)
 }
 
 /// The source tiles a [`repack_many`] batch reads before it copies: their reads are in flight
 /// together.
 const REPACK_SLOTS: usize = 32;
+
+/// Whether element-wise ops take column-block operands (`docs/plans/inkling-loop.md` C4): an
+/// element-wise graph reads `x.reshape([.., k, w]) (op) s.reshape([.., k, 1])` as one op over `x`
+/// as it lies, `s` spread ([`spread_cols`]), and a one-row routed product reads its `A`'s packed
+/// twin where it has one. On, kept on 2026-12-09 (-3.18% one card, -3.46% two); off only through
+/// [`set_column_blocks`], for gates comparing against the old path (the reshapes copy, the product
+/// packs its `A`).
+pub fn column_blocks() -> bool {
+    COLUMN_BLOCKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`column_blocks`] set for this process: gates comparing the two paths. Dev-facing.
+#[doc(hidden)]
+pub fn set_column_blocks(on: bool) {
+    COLUMN_BLOCKS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+static COLUMN_BLOCKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether every one-row result writes its packed twin (`docs/plans/inkling-loop.md` E1, kept
+/// 2026-12-09): a native repack's one-row result ([`repack_many`]), a reducing chain's one-row
+/// result (its twin sized by the result's rows, not its operand's), and, in a capture, a product's
+/// one-row `A` that the capture neither made nor wrote (a constant: its pack made once, outside the
+/// capture, and kept as the operand's twin). On; [`set_row_twins`] turns it off for gates
+/// comparing the old path (a `pack_row` before each such product).
+pub fn row_twins() -> bool {
+    ROW_TWINS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`row_twins`] set for this process: gates comparing the two paths. Dev-facing.
+#[doc(hidden)]
+pub fn set_row_twins(on: bool) {
+    ROW_TWINS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+static ROW_TWINS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+static PROBE_TWIN_ROW_SHIFT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control for gates: every [`packed_twin_writes`] takes its tile's data from the face
+/// row after the one that holds it (row 1, not row 0), so a twin's reader reads another row.
+/// **Results wrong.** Process-wide; never for real work.
+#[doc(hidden)]
+pub fn probe_twin_row_shift(on: bool) {
+    PROBE_TWIN_ROW_SHIFT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+static PROBE_SPREAD_ROTATED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control for gates: [`spread_cols`] gives block `j` the column of block
+/// `(j + 1) % k`. Dev-facing.
+#[doc(hidden)]
+pub fn probe_spread_rotated(on: bool) {
+    PROBE_SPREAD_ROTATED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `t` (`[rows, k]`, 32-bit) laid out as a column-block operand (`tile_op::Dim::Blocks`,
+/// `tile_op::eltwise_spread`): `[ceil(rows / 32) k 32, 32]`, its tile `i k + j` holding, in every
+/// datum of its row `r`, `t`'s datum `(32 i + r, j)` -- the value row `32 i + r` takes over block
+/// `j` of a `[rows, k by 32]` tensor, a tile of it beside each of that block's `by` tiles. Rows
+/// past `t`'s are left undefined. A job an output tile: the source tile read, then two copies a
+/// row (`op::COPY_WORDS` with a source stride of 0: a face row of 16 datums from one), the tile
+/// written. Data movement only, bit for bit.
+pub fn spread_cols(alloc: &mut DramAlloc, t: &DramTensor) -> Result<Work> {
+    use tt_isa::dm::{face_index, op, TILE_DATA};
+    if t.rows == 0 || t.cols == 0 || !matches!(t.elem, Elem::F32 | Elem::I32) {
+        return Err(TensorError::Shape(format!(
+            "a column spread of [{}, {}] {:?}: 32-bit datums",
+            t.rows, t.cols, t.elem
+        )));
+    }
+    let mut req = crate::l1::Requirements::new(1);
+    let input = req.scratch("column spread source tile", TILE_SLOT, 64, 0..1);
+    let output = req.scratch("column spread destination tile", TILE_SLOT, 64, 0..1);
+    let layout = req
+        .plan(crate::l1::arena())
+        .map_err(|e| TensorError::Shape(e.to_string()))?;
+    let (input, output) = (layout.addr(input), layout.addr(output));
+    let (k, rt) = (t.cols, t.rows.div_ceil(32));
+    let out = DramTensor::alloc_elem(alloc, rt * k * 32, 32, t.elem)?;
+    let rotated = PROBE_SPREAD_ROTATED.load(std::sync::atomic::Ordering::Relaxed);
+    let mut jobs = Vec::new();
+    for i in 0..rt {
+        for j in 0..k {
+            let col = if rotated { (j + 1) % k } else { j };
+            let src = t.tile(i, col / 32);
+            let mut read = vec![[
+                op::READ,
+                src.channel().index() as u32,
+                0,
+                src.offset() as u32,
+                input as u32,
+                TILE_SLOT as u32,
+                0,
+                0,
+            ]];
+            for r in 0..32.min(t.rows - i * 32) {
+                let from = input + TILE_DATA + 4 * face_index(r, col % 32) as u64;
+                for half in 0..2 {
+                    read.push([
+                        op::COPY_WORDS,
+                        from as u32,
+                        (output + TILE_DATA + 4 * face_index(r, 16 * half) as u64) as u32,
+                        16,
+                        0,
+                        4,
+                        0,
+                        0,
+                    ]);
+                }
+            }
+            let write = vec![
+                [
+                    record::WRITE_RUN,
+                    (i * k + j) as u32,
+                    1,
+                    output as u32,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                out.tensor_ref().encode()[0],
+                out.tensor_ref().encode()[1],
+            ];
+            jobs.push(vec![Step::Transfer {
+                what: "column spread",
+                depth: 1,
+                batches: vec![TransferBatch { read, write }],
+            }]);
+        }
+    }
+    let desc = crate::graph::OpDesc::new("spread_cols", [t], [&out]);
+    Ok(Work { out, jobs, desc })
+}
 
 /// A `[1, n]` row of 32-bit datums `t` laid out `[rows, cols]` row-major (`cols` a multiple of 32,
 /// `rows` the fewest that hold `n`), the positions past `n` set to `fill`'s bits: a wide row's
@@ -8737,11 +11572,14 @@ pub fn fold_row(
 }
 
 /// Assemble raw datums from multiple resident tensors using static geometry.
+///
+/// With `twin`, a one-row F32 result's packed twin is written as [`repack`] describes.
 pub fn repack_many(
     alloc: &mut DramAlloc,
     inputs: &[&DramTensor],
     sources: &[(usize, [usize; 2])],
     [rows, cols]: [usize; 2],
+    twin: Option<&DramTensor>,
 ) -> Result<Work> {
     use tt_isa::dm::{face_index, op, TILE_DATA};
     let t = inputs
@@ -8756,6 +11594,20 @@ pub fn repack_many(
             .any(|&(i, [r, c])| inputs.get(i).is_none_or(|x| r >= x.rows || c >= x.cols))
     {
         return Err(TensorError::Shape("invalid native repack mapping".into()));
+    }
+    if let Some(twin) = twin {
+        if rows != 1
+            || cols % 32 != 0
+            || t.elem != Elem::F32
+            || twin.elem != Elem::F32
+            || [twin.rows, twin.cols] != [cols / 32, 32]
+        {
+            return Err(TensorError::Shape(format!(
+                "a packed twin [{}, {}] {:?} for a [{rows}, {cols}] {:?} repack: one F32 row of \
+                 whole tiles",
+                twin.rows, twin.cols, twin.elem, t.elem
+            )));
+        }
     }
     let mut req = crate::l1::Requirements::new(1);
     let input = req.scratch(
@@ -8897,6 +11749,11 @@ pub fn repack_many(
                 }
             }
             flush(&mut reads, &mut copies, &mut batches);
+            // The tile is whole after its last batch: its data row (row 0, the result one row)
+            // goes to the twin from the slot that batch writes out.
+            if let (Some(twin), Some(last)) = (twin, batches.last_mut()) {
+                last.write.extend(packed_twin_writes(twin, j, 1, output));
+            }
             jobs.push(vec![Step::Transfer {
                 what: "native repack",
                 depth: 1,
@@ -8910,11 +11767,61 @@ pub fn repack_many(
     if rereads {
         desc = desc.reading(&out);
     }
+    if let Some(twin) = twin {
+        desc = desc.writing(twin);
+    }
     Ok(Work { out, jobs, desc })
 }
 
 /// [`gather_rows`]'s source for a row it leaves as its slot held it (nothing read).
 pub const GATHER_HOLE: usize = usize::MAX;
+
+/// Whether a row gather zeroes its output's padding rows and declares them zero
+/// (`docs/plans/inkling-loop.md` C2'): each edge tile's rows past the last read, as two or three
+/// contiguous ranges, from a kept all-zero row ([`gather_rows`]'s `zero`), so a product whose `K`
+/// is the gathered rows (attention over a stack of states, `softmax(q S^T) S`) or a reduction
+/// over them finds nothing to refill (`Session::meet`'s `fill-pad list`). On (kept 2026-12-09:
+/// -2.55% one card, -2.4% two); off only for gates comparing the two paths.
+pub fn gather_pad_zero() -> bool {
+    GATHER_PAD_ZERO.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`gather_pad_zero`] set for this process: gates comparing the two paths. Dev-facing.
+#[doc(hidden)]
+pub fn set_gather_pad_zero(on: bool) {
+    GATHER_PAD_ZERO.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+static GATHER_PAD_ZERO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+static PROBE_GATHER_PAD_SKIP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control for gates: [`gather_rows`] reads no zeros into its padding rows, though the
+/// session still declares them zero ([`gather_pad_zero`]), so a product over the gathered rows
+/// sums what the slot held. **Results wrong.** Process-wide; never for real work.
+#[doc(hidden)]
+pub fn probe_gather_pad_skip(on: bool) {
+    PROBE_GATHER_PAD_SKIP.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The padding of a tile whose first `rows` rows are data (`0 < rows < 32`), as byte ranges
+/// `(offset from TILE_DATA, length)`: a row is two 64-byte face-rows, 1,024 bytes apart, and a
+/// face's rows are contiguous, so rows `rows..32` are the tails of two faces and, below row 16,
+/// the whole of the lower two (one range: faces 2 and 3 are adjacent).
+fn pad_row_ranges(rows: usize) -> Vec<(u64, u32)> {
+    debug_assert!(rows > 0 && rows < 32);
+    let (face, r) = if rows < 16 { (0, rows) } else { (2, rows - 16) };
+    let tail = (1024 - r * 64) as u32;
+    let mut ranges = vec![
+        ((face * 1024 + r * 64) as u64, tail),
+        (((face + 1) * 1024 + r * 64) as u64, tail),
+    ];
+    if face == 0 {
+        ranges.push((2048, 2048));
+    }
+    ranges
+}
 
 /// The `sources` a row gather's `rows` read from, each once (a [`GATHER_HOLE`] reads none).
 fn row_sources<'a>(sources: &[&'a DramTensor], rows: &[(usize, usize)]) -> Vec<&'a DramTensor> {
@@ -8946,12 +11853,20 @@ pub const GATHER_DEAL_ROWS: usize = 4;
 /// [`GATHER_HOLE`]: nothing is read for it. With fewer output tiles than `units`, rows are dealt
 /// instead (at least [`GATHER_DEAL_ROWS`] a unit), and only the rows gathered are written: the
 /// others keep what GDDR held, as undefined.
+///
+/// With `zero` (a `[1, cols]` tensor of `sources`' datum kind whose tiles are zero throughout,
+/// padding included: `Session`'s kept zero row), the padding rows of the last tile row are zeros
+/// instead ([`gather_pad_zero`]): read from `zero`'s tile in the same column as two or three
+/// contiguous ranges ([`pad_row_ranges`]) -- into each edge tile's slot before it is written out,
+/// or, rows dealt, into one slot a unit and written into place. Its columns' padding is still the
+/// sources' (each row moved whole).
 pub fn gather_rows(
     alloc: &mut DramAlloc,
     sources: &[&DramTensor],
     rows: &[(usize, usize)],
     cols: usize,
     units: usize,
+    zero: Option<&DramTensor>,
 ) -> Result<Work> {
     use tt_isa::dm::{op, TILE_DATA};
     const GROUP: usize = 64;
@@ -8979,6 +11894,27 @@ pub fn gather_rows(
             "a row gather's row {i} names row {r} of source {k}, which has none"
         )));
     }
+    if let Some(z) = zero {
+        if z.cols != cols || z.elem != elem || z.rows != 1 || matches!(elem, Elem::Packed(_)) {
+            return Err(TensorError::Shape(format!(
+                "a row gather's zero row is [{}, {}] {:?}, not [1, {cols}] {elem:?}",
+                z.rows, z.cols, z.elem
+            )));
+        }
+    }
+    // The padding rows' ranges in an edge tile, read from `zero` (none: whole tiles, or no `zero`,
+    // or the negative control's skip).
+    let pad = match zero {
+        Some(_)
+            if rows.len() % 32 != 0
+                && !PROBE_GATHER_PAD_SKIP.load(std::sync::atomic::Ordering::Relaxed) =>
+        {
+            pad_row_ranges(rows.len() % 32)
+        }
+        _ => Vec::new(),
+    };
+    // What the padding is read from: only where there are ranges to read.
+    let zero = zero.filter(|_| !pad.is_empty());
     let stage = staging("row gather slots", GROUP)?;
     if stage % tt_isa::dram::ALIGN != 0 {
         return Err(TensorError::Shape(
@@ -8994,12 +11930,15 @@ pub fn gather_rows(
         // one unit would cost it 64 entries. Dealt by rows instead, each a read of its two face
         // rows (1,024 bytes apart in any tile, so one 1,088-byte read lands both where the
         // output row's go) into a slot of its own, and two 64-byte writes into place.
+        // An item `(i, oj, k, sr)`; `k` `GATHER_HOLE` with `i` past the rows: the padding of
+        // column `oj`'s edge tile, zeroed after the column's rows.
         let items: Vec<(usize, usize, usize, usize)> = (0..oct)
             .flat_map(|oj| {
                 rows.iter()
                     .enumerate()
                     .filter(|(_, &(k, _))| k != GATHER_HOLE)
                     .map(move |(i, &(k, sr))| (i, oj, k, sr))
+                    .chain(zero.map(|_| (rows.len(), oj, GATHER_HOLE, 0)))
             })
             .collect();
         let per = items.len().div_ceil(units).clamp(GATHER_DEAL_ROWS, GROUP);
@@ -9007,7 +11946,41 @@ pub fn gather_rows(
             .chunks(per)
             .map(|chunk| {
                 let (mut read, mut write) = (Vec::new(), Vec::new());
+                // The slot the unit's zeros are read into, once: every column's are alike.
+                let mut zeros: Option<u64> = None;
                 for (q, &(i, oj, k, sr)) in chunk.iter().enumerate() {
+                    if let (GATHER_HOLE, Some(zero)) = (k, zero) {
+                        let to = out.tile(ort - 1, oj);
+                        let slot = *zeros.get_or_insert_with(|| {
+                            let (from, slot) = (zero.tile(0, oj), stage + q as u64 * TILE_SLOT);
+                            for (z, &(off, len)) in pad.iter().enumerate() {
+                                read.push([
+                                    op::READ,
+                                    from.channel().index() as u32,
+                                    (z % tt_isa::dram::PORTS as usize) as u32,
+                                    (from.offset() + TILE_DATA + off) as u32,
+                                    (slot + TILE_DATA + off) as u32,
+                                    len,
+                                    0,
+                                    0,
+                                ]);
+                            }
+                            slot
+                        });
+                        for &(off, len) in &pad {
+                            write.push([
+                                op::WRITE,
+                                to.channel().index() as u32,
+                                0,
+                                (to.offset() + TILE_DATA + off) as u32,
+                                (slot + TILE_DATA + off) as u32,
+                                len,
+                                0,
+                                0,
+                            ]);
+                        }
+                        continue;
+                    }
                     let (from, slot) = (sources[k].tile(sr / 32, oj), stage + q as u64 * TILE_SLOT);
                     let r = i % 32;
                     read.push([
@@ -9041,7 +12014,7 @@ pub fn gather_rows(
                 }]
             })
             .collect();
-        let desc = crate::graph::OpDesc::new("gather_rows", row_sources(sources, rows), [&out]);
+        let desc = gather_desc(sources, rows, zero, &out);
         return Ok(Work { out, jobs, desc });
     }
     // Output tiles go in batches of `PER_BATCH`: its 64 face-row reads a tile
@@ -9083,6 +12056,25 @@ pub fn gather_rows(
                             n += 1;
                         }
                     }
+                    if oi == ort - 1 {
+                        if let Some(zero) = zero {
+                            // The edge tile's padding rows, zeros from the kept row.
+                            let from = zero.tile(0, oj);
+                            for &(off, len) in &pad {
+                                read.push([
+                                    op::READ,
+                                    from.channel().index() as u32,
+                                    n % tt_isa::dram::PORTS as u32,
+                                    (from.offset() + TILE_DATA + off) as u32,
+                                    (slot + TILE_DATA + off) as u32,
+                                    len,
+                                    0,
+                                    0,
+                                ]);
+                                n += 1;
+                            }
+                        }
+                    }
                     let to = out.tile(oi, oj);
                     write.push([
                         op::WRITE,
@@ -9104,8 +12096,24 @@ pub fn gather_rows(
             batches,
         }]);
     }
-    let desc = crate::graph::OpDesc::new("gather_rows", row_sources(sources, rows), [&out]);
+    let desc = gather_desc(sources, rows, zero, &out);
     Ok(Work { out, jobs, desc })
+}
+
+/// A row gather's node: the sources its rows read, and the zero row its padding is read from.
+fn gather_desc(
+    sources: &[&DramTensor],
+    rows: &[(usize, usize)],
+    zero: Option<&DramTensor>,
+    out: &DramTensor,
+) -> crate::graph::OpDesc {
+    let mut inputs = row_sources(sources, rows);
+    if let Some(z) = zero {
+        if !inputs.iter().any(|t| t.placement == z.placement) {
+            inputs.push(z);
+        }
+    }
+    crate::graph::OpDesc::new("gather_rows", inputs, [out])
 }
 
 /// Rows of `src` written over rows of `dst` in place: `dst` row `d` becomes
@@ -9211,6 +12219,172 @@ pub fn write_rows(
         }]);
     }
     Ok(jobs)
+}
+
+/// The pieces of a run of rows `(d, s, n)` (`dst` rows `d..d + n` from `src` rows `s..s + n`)
+/// that stay inside one face band (16 rows) of both tensors, where a face column's rows lie
+/// contiguous: `(d, s, rows)` each.
+fn row_run_pieces(runs: &[(usize, usize, usize)]) -> Vec<(usize, usize, usize)> {
+    let mut pieces = Vec::new();
+    for &(mut d, mut s, mut n) in runs {
+        while n > 0 {
+            let take = n.min(16 - d % 16).min(16 - s % 16);
+            pieces.push((d, s, take));
+            (d, s, n) = (d + take, s + take, n - take);
+        }
+    }
+    pieces
+}
+
+/// Runs of rows of `src` written over rows of `dst` in place: `(d, s, n)` makes `dst` rows
+/// `d..d + n` `src` rows `s..s + n`, every other row of `dst` untouched. A short (causal
+/// depthwise) convolution's state advanced by a step: `[state, x]`'s last `kernel - 1` rows over
+/// the state's own, with no copy of them and no write-back after the step
+/// (`docs/plans/inkling-loop.md`, the short convolution with its state in place).
+///
+/// As [`write_rows`], each face-row is read into a staging slot at its own offset in a tile
+/// (B) and written from there to its place in `dst` (NC), a batch to a credit
+/// ([`Step::Transfer`]); but the rows of a run that share a face band in both tensors lie
+/// contiguous in each face column and move as **one** read and **one** write, so a three-row
+/// shift is two reads and two writes a tile column, not six and six. A unit takes whole tile
+/// columns: one staging slot for each (source tile row, tile column) a run reads. `dst` and
+/// `src` must be different tensors (a shift of a tensor over itself would read rows another
+/// piece has already written); each `dst` row is written at most once. 32-bit datums only. The
+/// jobs only: the session runs them on `dst` itself ([`RowRunWrite`] is its padding).
+pub fn write_row_runs(
+    dst: &DramTensor,
+    src: &DramTensor,
+    runs: &[(usize, usize, usize)],
+    units: usize,
+) -> Result<Vec<Job>> {
+    use tt_isa::dm::{op, TILE_DATA};
+    const GROUP: usize = 64;
+    if !dst.placement.owned {
+        return Err(TensorError::Shape(
+            "a view's slots are another tensor's: write that one".into(),
+        ));
+    }
+    if dst.cols != src.cols || dst.elem != src.elem || matches!(dst.elem, Elem::Packed(_)) {
+        return Err(TensorError::Shape(format!(
+            "row runs of a [{}, {}] {:?} over a [{}, {}] {:?}: 32-bit datums of one width only",
+            src.rows, src.cols, src.elem, dst.rows, dst.cols, dst.elem
+        )));
+    }
+    if dst.placement == src.placement {
+        return Err(TensorError::Shape(
+            "row runs of a tensor over itself: write them from a copy".into(),
+        ));
+    }
+    let mut written = vec![false; dst.rows];
+    for &(d, s, n) in runs {
+        if n == 0 || d + n > dst.rows || s + n > src.rows {
+            return Err(TensorError::Shape(format!(
+                "a run of {n} rows from row {s} of {} over row {d} of {}",
+                src.rows, dst.rows
+            )));
+        }
+        for w in &mut written[d..d + n] {
+            if std::mem::replace(w, true) {
+                return Err(TensorError::Shape(format!(
+                    "a run of {n} rows over row {d} writes a row twice"
+                )));
+            }
+        }
+    }
+    let pieces = row_run_pieces(runs);
+    // One work item a (source tile row, tile column): its pieces staged in one slot, each at its
+    // own rows' offsets (distinct source rows never overlap there).
+    let mut tile_rows: Vec<usize> = pieces.iter().map(|&(_, s, _)| s / 32).collect();
+    tile_rows.sort_unstable();
+    tile_rows.dedup();
+    let ct = dst.grid()[1];
+    let items: Vec<(usize, usize)> = tile_rows
+        .iter()
+        .flat_map(|&st| (0..ct).map(move |j| (st, j)))
+        .collect();
+    let most = tile_rows
+        .iter()
+        .map(|&st| pieces.iter().filter(|p| p.1 / 32 == st).count())
+        .max()
+        .unwrap_or(0);
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stage = staging("row run slots", GROUP)?;
+    let face_row =
+        |r: usize, h: usize| TILE_DATA + (((r / 16) * 2 + h) * 1024 + (r % 16) * 64) as u64;
+    // Items a batch: half the staging, and two entries a piece a face column either side.
+    let per_batch = (GROUP / 2).min((TRANSFER_SIDE_MAX - 2) / (2 * most)).max(1);
+    let mut jobs = Vec::new();
+    for run in self::runs(items.len(), units, GROUP * per_batch) {
+        let batches = items[run]
+            .chunks(per_batch)
+            .enumerate()
+            .map(|(b, batch)| {
+                let half = stage + (b % 2 * per_batch) as u64 * TILE_SLOT;
+                let mut read = Vec::new();
+                let mut write = Vec::new();
+                for (k, &(st, j)) in batch.iter().enumerate() {
+                    let slot = half + k as u64 * TILE_SLOT;
+                    let from = src.tile(st, j);
+                    for &(d, s, n) in pieces.iter().filter(|p| p.1 / 32 == st) {
+                        let to = dst.tile(d / 32, j);
+                        // Both offsets are `TILE_DATA` mod 64, where the read's and the
+                        // write's congruences hold.
+                        for h in 0..2 {
+                            let port = (read.len() as u32) % tt_isa::dram::PORTS as u32;
+                            read.push([
+                                op::READ,
+                                from.channel().index() as u32,
+                                port,
+                                (from.offset() + face_row(s % 32, h)) as u32,
+                                (slot + face_row(s % 32, h)) as u32,
+                                (64 * n) as u32,
+                                0,
+                                0,
+                            ]);
+                            write.push([
+                                op::WRITE,
+                                to.channel().index() as u32,
+                                port,
+                                (to.offset() + face_row(d % 32, h)) as u32,
+                                (slot + face_row(s % 32, h)) as u32,
+                                (64 * n) as u32,
+                                0,
+                                0,
+                            ]);
+                        }
+                    }
+                }
+                TransferBatch { read, write }
+            })
+            .collect();
+        jobs.push(vec![Step::Transfer {
+            what: "row run write list",
+            depth: 2,
+            batches,
+        }]);
+    }
+    Ok(jobs)
+}
+
+/// [`write_row_runs`]' padding, its inputs `[dst, src]`: only valid rows of `dst` are written,
+/// so its row padding is untouched; a ragged column edge's padding columns of a written row are
+/// `src`'s, so `dst` keeps its claim where the two agree or there is no such edge.
+pub struct RowRunWrite;
+
+impl OpPadding for RowRunWrite {
+    fn requires(&self, _input: usize) -> PadNeed {
+        PadNeed::Any
+    }
+    fn produces(&self, inputs: &[&DramTensor]) -> Pad {
+        let (dst, src) = (inputs[0], inputs[1]);
+        if dst.cols % 32 == 0 || src.pad() == dst.pad() {
+            dst.pad()
+        } else {
+            Pad::Undefined
+        }
+    }
 }
 
 /// Set `t`'s padding to `value` in place: a [`record::FILL_PAD`] over its edge
@@ -11463,7 +14637,13 @@ mod by_column_tests {
             ([64, 64], 7, flat), // 10 columns a channel against 586 slots
             ([64, 70], 7, by),   // whole columns on every channel
             ([1, 5], 8, by),     // one row: as many slots as interleaved
+            ([144, 2], 8, by),   // Inkling's message gates' `D`: a channel a column
+            ([72, 4], 8, by),    // its router
+            ([96, 5], 8, by),    // fewer columns than channels
+            ([96, 9], 8, flat),  // more: 2 columns a channel on one, 1 on seven
+            ([64, 6], 7, by),    // a 7-channel chip's narrow weight
             ([0, 8], 8, flat),   // nothing to hold (`alloc_laid` refuses it by column)
+            ([0, 2], 8, flat),   // nothing to hold, narrow
             ([4, 8], 0, flat),   // no channels
             ([usize::MAX, 9], 8, flat),
         ] {
@@ -11474,8 +14654,17 @@ mod by_column_tests {
                 "{grid:?} over {n}, not asked"
             );
             if want == by && n > 0 {
+                // Each channel's region: whole columns, `cols.div_ceil(n)` of them, or a narrow
+                // weight's one on each of `cols` channels: never more slots than interleaved's.
                 let [rows, cols] = grid;
-                assert!(cols.div_ceil(n) * rows <= (rows * cols).div_ceil(n));
+                let (k, per) = match cols < n {
+                    true => (cols, rows),
+                    false => (n, cols.div_ceil(n) * rows),
+                };
+                assert!(
+                    k * per <= (rows * cols).div_ceil(n) * n,
+                    "{grid:?} over {n}"
+                );
             }
         }
     }
@@ -11504,6 +14693,7 @@ mod by_column_tests {
                     "{what}: at most a column a channel more than interleaved"
                 );
                 let mut seen = std::collections::HashSet::new();
+                let n = p.channels.len();
                 for r in 0..rows {
                     for c in 0..cols {
                         let s = p.slot(r * cols + c);
@@ -11517,6 +14707,7 @@ mod by_column_tests {
                 }
                 let x = p.tensor_ref(cols);
                 assert_eq!(x.col_tiles, rows as u32, "{what}");
+                assert_eq!(x.n as usize, p.channels.len(), "{what}");
                 assert_eq!(TensorRef::decode(x.encode()), Ok(x), "{what}");
                 // A view of rows from the second on: the same slots, its reference offset.
                 if rows > 1 {
@@ -11532,6 +14723,123 @@ mod by_column_tests {
                 a.free(&flat);
             }
         }
+    }
+
+    /// Slots a placement holds over all its channels.
+    fn held(p: &Placement) -> u64 {
+        p.slots * p.channels.len() as u64
+    }
+
+    /// A grid of fewer columns than channels, by column: a channel a column, `rows` slots on each,
+    /// its bytes once (`rows * cols` slots, as interleaved rounds to); each tile in its column's
+    /// channel at its row's slot; its reference names those channels alone and decodes back.
+    #[test]
+    fn a_narrow_grid_by_column_takes_a_channel_a_column_and_its_bytes_once() {
+        for mask in [0xFFu8, 0b1011_0110] {
+            let dram = Dram::from_usable_mask(mask);
+            let mut a = DramAlloc::new(&dram);
+            let n = a.channel_count();
+            for (rows, cols, slot) in [
+                (144usize, 2usize, 1088u64),
+                (72, 4, 2112),
+                (5, 1, TILE_SLOT),
+            ] {
+                let cols = cols.min(n - 1);
+                let what = format!("mask {mask:#x}, [{rows}, {cols}] tiles, slot {slot}");
+                let p = a.alloc_laid([rows, cols], slot, Layout::ByColumn).unwrap();
+                assert_eq!(p.layout(), Layout::ByColumn, "{what}");
+                assert_eq!(p.channels.len(), cols, "{what}: a channel a column");
+                assert_eq!(p.slots, rows as u64, "{what}");
+                assert_eq!(held(&p), (rows * cols) as u64, "{what}: its bytes once");
+                let distinct: std::collections::HashSet<_> = p.channels.iter().collect();
+                assert_eq!(distinct.len(), cols, "{what}: no channel twice");
+                for r in 0..rows {
+                    for c in 0..cols {
+                        let s = p.slot(r * cols + c);
+                        assert_eq!(s.channel(), p.channels[c], "{what}: ({r}, {c})");
+                        assert_eq!(
+                            s.offset(),
+                            p.base[c] + r as u64 * slot,
+                            "{what}: ({r}, {c})"
+                        );
+                    }
+                }
+                let x = p.tensor_ref(cols);
+                assert_eq!(x.n as usize, cols, "{what}");
+                assert_eq!(x.col_tiles, rows as u32, "{what}");
+                assert_eq!(TensorRef::decode(x.encode()), Ok(x), "{what}");
+                for (i, ch) in p.channels.iter().enumerate() {
+                    assert_eq!(x.channels[i], ch.index(), "{what}: channel {i}");
+                    assert_eq!(x.base[i] as u64, p.base[i], "{what}: base {i}");
+                }
+                a.free(&p);
+            }
+        }
+    }
+
+    /// The negative control: the same narrow grid on every channel (the layout before narrow
+    /// weights were laid by column) holds `n / cols` times its bytes, so the "bytes once" check
+    /// above refuses it.
+    #[test]
+    fn a_narrow_grid_on_every_channel_would_hold_its_bytes_many_times() {
+        let mut a = DramAlloc::new(&Dram::from_usable_mask(0xFF));
+        let n = a.channel_count();
+        let [rows, cols] = [144usize, 2usize];
+        let wide = a.alloc_slots(cols.div_ceil(n) * n * rows, 1088).unwrap();
+        assert_eq!(held(&wide), (n * rows) as u64);
+        assert_ne!(
+            held(&wide),
+            (rows * cols) as u64,
+            "4x the slots of its tiles"
+        );
+        a.free(&wide);
+    }
+
+    /// Successive narrow grids start where the last ended, so they spread over every channel;
+    /// freeing one gives each of its regions back to its own channel; a grid that does not fit
+    /// gives back what it took.
+    #[test]
+    fn narrow_grids_rotate_over_the_channels_and_come_back_whole() {
+        let mut a = DramAlloc::new(&Dram::from_usable_mask(0xFF));
+        let n = a.channel_count();
+        let before: Vec<u64> = a.free.iter().map(|f| f.values().sum()).collect();
+        let mut taken = Vec::new();
+        let mut used = vec![0usize; n];
+        for cols in [2usize, 2, 3, 4, 1, 5] {
+            let p = a.alloc_laid([10, cols], 1088, Layout::ByColumn).unwrap();
+            for ch in &p.channels {
+                let i = a.channels.iter().position(|k| k == ch).unwrap();
+                used[i] += 1;
+            }
+            taken.push(p);
+        }
+        // 17 columns over 8 channels in turn: every channel two or three.
+        assert!(used.iter().all(|&u| (2..=3).contains(&u)), "{used:?}");
+        assert_eq!(taken[0].channels[0], a.channels[0]);
+        assert_eq!(
+            taken[1].channels[0], a.channels[2],
+            "the next starts after the last"
+        );
+        for p in &taken {
+            a.free(p);
+        }
+        let after: Vec<u64> = a.free.iter().map(|f| f.values().sum()).collect();
+        assert_eq!(after, before, "every region back on its own channel");
+        // Fill one channel: a narrow grid that would take it is refused and keeps nothing.
+        let at = a.narrow_next;
+        let last = (at + 1) % n;
+        let room = a.free[last].values().sum::<u64>();
+        let filler = a.alloc_on(last, room).unwrap();
+        let before: Vec<u64> = a.free.iter().map(|f| f.values().sum()).collect();
+        let refused = a.alloc_laid([10, 2], 1088, Layout::ByColumn);
+        assert!(
+            matches!(refused, Err(TensorError::OutOfMemory { .. })),
+            "{refused:?}"
+        );
+        let after: Vec<u64> = a.free.iter().map(|f| f.values().sum()).collect();
+        assert_eq!(after, before, "the refused grid gave back its first column");
+        assert_eq!(a.narrow_next, at, "a refused grid moves no start");
+        a.free(&filler);
     }
 }
 

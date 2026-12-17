@@ -4,11 +4,13 @@
 
 pub mod attention_sinks;
 pub mod batched;
+pub mod delta_bound;
 pub mod fp8;
 pub mod gemma4;
 pub mod generate;
 pub mod image_input;
 pub mod inkling;
+pub mod inkling_dspark;
 pub mod kv_cache;
 pub mod llama;
 pub mod load;
@@ -20,4 +22,6 @@ pub mod qwen35;
 pub mod qwen4;
 pub mod resnet;
 pub mod rope;
+pub mod short_conv;
+pub mod speculative;
 pub mod vit;

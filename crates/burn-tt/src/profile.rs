@@ -42,6 +42,12 @@
 //! * `nc.tsv` (`TT_PROFILE_DETAIL=pipeline` only): every trace op's units, one per line: whether it
 //!   sent strips on (a multicast sender), B's sent batches and credits, and where its NC's time went,
 //!   from NC's entry log (`tt_kernels::profile_mode::NcStats`; `summary.md` has a table by label).
+//! * `release.tsv` (`TT_PROFILE_DETAIL=release` only): every trace op's barrier release taken
+//!   apart on the last unit to arrive and on unit 0, each on its own clock: the last unit's moves
+//!   landing, its arrival's round trip, its sight of the release and its lag, unit 0's sight of
+//!   the count, acknowledgement wait and multicast, and the multicast's flight estimated
+//!   (`tt_kernels::profile_mode::ReleaseSample`; `summary.md` has the sums). The profile image
+//!   has no split barriers, so its barriers wait whole.
 //!
 //! `TT_PROFILE_DETAIL=full` stamps every data entry too (fewer ops per replay window);
 //! `TT_PROFILE_DETAIL=pipeline` adds each streamed batch's steps on every unit. A
@@ -68,10 +74,31 @@ pub struct Profile {
     pub device: ProfileReport,
     /// Traces' names, by the session's trace number.
     pub names: BTreeMap<u64, String>,
-    /// Each replay's input write, replay and output read, by the session's trace number.
-    pub replays: BTreeMap<u64, Vec<[Duration; 3]>>,
+    /// Each replay's host inputs ([`host_inputs_took`]), input write, replay and output read, by
+    /// the session's trace number.
+    pub replays: BTreeMap<u64, Vec<[Duration; 4]>>,
     /// The session's own counters, as text: host stages, dataflow, lists per tile.
     pub host: String,
+}
+
+/// The host's time making the next replay's inputs, in nanoseconds; `u64::MAX` when none was noted.
+static HOST_INPUTS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Note how long the host took to make the next replay's inputs before handing them over: the
+/// work a caller does that the replay waits for, such as Qwen4's n-gram lookups (ADR 0007). The
+/// next replay the profile mode records takes it as its `host inputs` column; unprofiled, it is
+/// one atomic store a replay.
+pub fn host_inputs_took(d: Duration) {
+    let ns = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX - 1);
+    HOST_INPUTS_NS.store(ns, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The time [`host_inputs_took`] noted since the last replay recorded, zero if none; it is cleared.
+pub(crate) fn take_host_inputs() -> Duration {
+    match HOST_INPUTS_NS.swap(u64::MAX, std::sync::atomic::Ordering::Relaxed) {
+        u64::MAX => Duration::ZERO,
+        ns => Duration::from_nanos(ns),
+    }
 }
 
 fn median_ms(mut v: Vec<Duration>) -> f64 {
@@ -98,7 +125,7 @@ impl Profile {
         if !self.replays.is_empty() {
             let _ = writeln!(
                 out,
-                "## Replays\n\nMedians, host-timed, beside the replay's wall time on the card (unit 0's replay list) and the host's time reading the stamps back, which a profiled replay pays and an unprofiled one does not.\n\n| trace | replays | input write ms | replay ms | output read ms | on the card ms | stamps read back ms |\n|---|--:|--:|--:|--:|--:|--:|"
+                "## Replays\n\nMedians, host-timed, beside the replay's wall time on the card (unit 0's replay list) and the host's time reading the stamps back, which a profiled replay pays and an unprofiled one does not.\n\n| trace | replays | host inputs ms | input write ms | replay ms | output read ms | on the card ms | stamps read back ms |\n|---|--:|--:|--:|--:|--:|--:|--:|"
             );
             for (&id, runs) in &self.replays {
                 let col = |k: usize| median_ms(runs.iter().map(|r| r[k]).collect());
@@ -114,12 +141,13 @@ impl Profile {
                 });
                 let _ = writeln!(
                     out,
-                    "| {} | {} | {:.3} | {:.3} | {:.3} | {card} | {drain} |",
+                    "| {} | {} | {:.3} | {:.3} | {:.3} | {:.3} | {card} | {drain} |",
                     self.name(id),
                     runs.len(),
                     col(0),
                     col(1),
-                    col(2)
+                    col(2),
+                    col(3)
                 );
             }
             out.push('\n');
@@ -161,7 +189,7 @@ impl Profile {
     }
 
     /// Write `summary.md`, `ops.tsv`, `skew.tsv`, `channels.tsv`, `tails.tsv`, `replays.tsv` and `trace.json` into
-    /// `dir`, creating it, and `entries.tsv`, `pipeline.tsv` and `nc.tsv` when their detail recorded
+    /// `dir`, creating it, and `entries.tsv`, `pipeline.tsv`, `nc.tsv` and `release.tsv` when their detail recorded
     /// them.
     pub fn write(&self, dir: &Path) -> std::io::Result<()> {
         let name = |id: u64| self.name(id);
@@ -188,6 +216,14 @@ impl Profile {
         {
             std::fs::write(dir.join("pipeline.tsv"), self.device.pipeline_tsv(&name))?;
             std::fs::write(dir.join("nc.tsv"), self.device.nc_tsv(&name))?;
+        }
+        if self
+            .device
+            .traces
+            .values()
+            .any(|t| t.releases.iter().any(|r| !r.is_empty()))
+        {
+            std::fs::write(dir.join("release.tsv"), self.device.release_tsv(&name))?;
         }
         std::fs::write(dir.join("trace.json"), self.device.chrome_trace(&name))
     }
@@ -235,13 +271,14 @@ pub(crate) fn session_text<T: tt_device::Transport>(s: &tt_kernels::session::Ses
 }
 
 /// The profile mode's settings from the environment: `TT_PROFILE_DETAIL=full` for every entry,
-/// `pipeline` for each streamed batch's steps, `TT_PROFILE_PUSH=0` for no math-role push totals
+/// `pipeline` for each streamed batch's steps, `release` for each barrier's release taken apart, `TT_PROFILE_PUSH=0` for no math-role push totals
 /// (`ProfileOptions::push`).
 pub fn options_from_env() -> ProfileOptions {
     ProfileOptions {
         detail: match std::env::var("TT_PROFILE_DETAIL").as_deref() {
             Ok("full") => Detail::Full,
             Ok("pipeline") => Detail::Pipeline,
+            Ok("release") => Detail::Release,
             _ => Detail::Ops,
         },
         push: std::env::var("TT_PROFILE_PUSH").as_deref() != Ok("0"),

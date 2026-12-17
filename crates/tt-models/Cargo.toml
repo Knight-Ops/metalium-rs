@@ -29,6 +29,8 @@ burn-flex.workspace = true
 # Inkling 2 Mini's experts stay packed in the memory-mapped checkpoint (98 GB as F32) and are
 # dequantised when routed to (`inkling::ExpertBank`); rayon dequantises a layer's experts at once.
 memmap2 = "0.9"
+# `mincore` and `posix_fadvise` for the n-gram table's cold-lookup probe (`NgramRows::probe_evict`).
+libc.workspace = true
 safetensors = "0.7"
 rayon = "1.12"
 

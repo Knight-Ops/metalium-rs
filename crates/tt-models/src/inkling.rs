@@ -406,10 +406,160 @@ pub struct Scale<B: Backend> {
     scale: Param<Tensor<B, 2>>,
 }
 
-/// The relative position bias's bank of profiles, `[d_rel, extent]`.
+/// The relative position bias's bank of profiles, `[d_rel, extent]`, and once prepared
+/// ([`Inkling::prepared`]) as rows, `[extent, d_rel]` in F32: row `d` the profile at distance `d`,
+/// what a one-query step gathers; and as a prompt chunk's Toeplitz band (slice 10, S10.1).
 #[derive(Module, Debug)]
 pub struct RelProj<B: Backend> {
     proj: Param<Tensor<B, 2>>,
+    rows: Option<Param<Tensor<B, 2>>>,
+    /// The band's table, `[(band_tiles + 1) 32, 32 d_rel]` ([`band_tiles`]): row `(t, j)`
+    /// (distance tile `t`, key column `j`), column `(m, k)` (query row `m` of its tile, component
+    /// `k`), the profile `proj[k, 32 t + m - j]` where that distance lies in `0..extent`, zero
+    /// elsewhere; the last tile's rows all zero ([`band_bias`]).
+    band: Option<Param<Tensor<B, 2>>>,
+    /// `[d_rel, 32 d_rel]`: `[k == k']` at column `(m, k')`, each component repeated for every
+    /// row of a tile.
+    band_spread: Option<Param<Tensor<B, 2>>>,
+    /// `[32, 32 d_rel]`: `[m == m']` at column `(m', k)`, a tile row's own row kept.
+    band_diagonal: Option<Param<Tensor<B, 2>>>,
+}
+
+/// Distance tiles a query tile's band covers for profiles `extent` positions long, when the tile's
+/// first position is a multiple of 32: the key tile `t` tiles back holds distances
+/// `32 t - 31 ..= 32 t + 31`, so tiles `0 ..= ceil(extent / 32)` (33 at Inkling's 1,024).
+pub fn band_tiles(extent: usize) -> usize {
+    extent.div_ceil(32) + 1
+}
+
+impl<B: Backend> RelProj<B> {
+    fn prepare(&mut self) {
+        if self.rows.is_none() {
+            // Times one (exact, signed zeros too): a tensor of its own, where the transpose alone
+            // would stay a view that every step's row select copies first.
+            let rows = self.proj.val().cast(DType::F32).transpose().mul_scalar(1.0);
+            self.rows = Some(Param::from_tensor(rows));
+        }
+        if self.band.is_none() {
+            let [dr, extent] = self.proj.dims();
+            let device = self.proj.device();
+            let rows = self.rows.as_ref().expect("rows").val();
+            // The profiles' rows with a zero row after them: where a distance lies outside the
+            // extent the band reads it.
+            let padded = Tensor::cat(vec![rows, Tensor::zeros([1, dr], &device)], 0);
+            let tiles = band_tiles(extent);
+            let mut at = Vec::with_capacity((tiles + 1) * 32 * 32);
+            for t in 0..=tiles {
+                for j in 0..32 {
+                    for m in 0..32 {
+                        let d = 32 * t as i64 + m - j;
+                        let inside = t < tiles && (0..extent as i64).contains(&d);
+                        at.push(if inside { d } else { extent as i64 });
+                    }
+                }
+            }
+            let n = at.len();
+            let at = Tensor::<B, 1, Int>::from_data(TensorData::new(at, [n]), &device);
+            let band = padded.select(0, at).reshape([(tiles + 1) * 32, 32 * dr]);
+            let pattern = |rows: usize, f: &dyn Fn(usize, usize, usize) -> bool| {
+                let v: Vec<f32> = (0..rows)
+                    .flat_map(|r| {
+                        (0..32 * dr)
+                            .map(move |c| (c / dr, c % dr))
+                            .map(move |(m, k)| (r, m, k))
+                    })
+                    .map(|(r, m, k)| if f(r, m, k) { 1.0 } else { 0.0 })
+                    .collect();
+                Tensor::<B, 2>::from_data(TensorData::new(v, [rows, 32 * dr]), &device)
+            };
+            self.band = Some(Param::from_tensor(band));
+            self.band_spread = Some(Param::from_tensor(pattern(dr, &|r, _, k| r == k)));
+            self.band_diagonal = Some(Param::from_tensor(pattern(32, &|r, m, _| r == m)));
+        }
+    }
+}
+
+/// A prompt chunk's position bias as a band (slice 10, S10.1; Lottolabs' Toeplitz table): for
+/// `rs`, each query row's `d_rel` components (`[t heads, d_rel]`, rows `(query, head)`), the bias
+/// `[1, heads, t, n]` over the keys `at` names ([`RelativeIndex`]'s `band`, one index a query
+/// tile). A query tile's bias at distance tile `t` is `sum_k diag(rs[:, k]) W[t, k]`, every
+/// distance tile at once as one product, `D [t heads, 32 d_rel] x band^T`, `D`'s row `(Q, h, m)`
+/// holding row `m`'s components at columns `(m, k)` (`rs (Q, h, m) x spread`, times `diagonal`).
+/// Each key's column of the result is then a row select of the product's transpose, its index
+/// the pair's distance tile and column, so no op here works on pieces smaller than a tile row
+/// and none grows with `rows x keys`, where the dense table's did (56% of a 32-row visit's
+/// trace entries). Its sums are `d_rel` products each, as the dense table's, and zero where
+/// the distance lies past the extent (the far pairs).
+fn band_bias<B: Backend>(
+    proj: &RelProj<B>,
+    rs: Tensor<B, 2>,
+    at: &Tensor<B, 1, Int>,
+    [t, hs, n]: [usize; 3],
+) -> Tensor<B, 4> {
+    let dr = rs.dims()[1];
+    let nq = t / 32;
+    let val = |p: &Option<Param<Tensor<B, 2>>>| p.as_ref().expect("prepared").val();
+    let rows = rs
+        .reshape([nq, 32, hs, dr])
+        .swap_dims(1, 2)
+        .reshape([t * hs, dr]);
+    let diagonal = val(&proj.band_diagonal)
+        .reshape([1, 32, 32 * dr])
+        .expand([nq * hs, 32, 32 * dr])
+        .reshape([t * hs, 32 * dr]);
+    let d = rows.matmul(val(&proj.band_spread)) * diagonal;
+    // `[(band_tiles + 1) 32, t heads]`: row `(t, j)`, column `(Q, h, m)`; then stacked by query
+    // tile, `[nq (band_tiles + 1) 32, heads 32]` (whole tiles move), for one select of every
+    // tile's rows (`at`, [`band_rows`]): `[nq n, heads 32]`, rows `(Q, key)`.
+    let r = val(&proj.band).dims()[0];
+    let picked = val(&proj.band)
+        .matmul(d.transpose())
+        .reshape([r, nq, hs * 32])
+        .swap_dims(0, 1)
+        .reshape([nq * r, hs * 32])
+        .select(0, at.clone());
+    // `[nq, heads 32, n]` -> `[heads, nq, 32, n]`, whole `[32, n]` slabs.
+    picked
+        .reshape([nq, n, hs * 32])
+        .swap_dims(1, 2)
+        .reshape([nq, hs, 32, n])
+        .swap_dims(0, 1)
+        .reshape([1, hs, t, n])
+}
+
+/// The rows of the band stacked by query tile ([`band_bias`]) for the keys at `keys` (`[n]`,
+/// positions), the queries' first position `start` (`[1]`, a multiple of 32): `[t / 32 n]`, query
+/// tile `Q`'s keys from `Q n`. Key `p` in tile `kt` at column `j = p % 32`, from query tile `Q`
+/// (position tile `Q'`), lies `Q' - kt` tiles back: its row of `Q`'s block is `32 (Q' - kt) + j`
+/// while `Q' - kt` is below `tiles` ([`band_tiles`]), else the zero tile's row `j`.
+/// `32 (Q' - kt) = start + 32 Q - p + j`, so no division.
+fn band_rows<B: Backend>(
+    start: Tensor<B, 1, Int>,
+    keys: Tensor<B, 1, Int>,
+    t: usize,
+    tiles: usize,
+) -> Tensor<B, 1, Int> {
+    let [n] = keys.dims();
+    let nq = t / 32;
+    let device = keys.device();
+    let j = keys
+        .clone()
+        .remainder_scalar(32)
+        .reshape([1, n])
+        .expand([nq, n]);
+    let q = Tensor::<B, 1, Int>::arange(0..nq as i64, &device).reshape([nq, 1]);
+    // `32 (Q' - kt)`, `[nq, n]`.
+    let back = (start.expand([n]) - keys).reshape([1, n]).expand([nq, n])
+        + j.clone()
+        + q.clone().mul_scalar(32).expand([nq, n]);
+    let outside = back
+        .clone()
+        .lower_elem(0)
+        .bool_or(back.clone().greater_elem(32 * (tiles as i64 - 1)));
+    // Query tile `Q`'s block starts at `Q (tiles + 1) 32`.
+    let block = q.mul_scalar(32 * (tiles as i64 + 1)).expand([nq, n]);
+    let zero = j.clone().add_scalar(32 * tiles as i64);
+    ((back + j).mask_where(outside, zero) + block).reshape([nq * n])
 }
 
 /// A depthwise causal convolution's taps, `[channels, 1, kernel]` (PyTorch `Conv1d`), and once
@@ -637,6 +787,10 @@ impl<B: Backend> Layer<B> {
                 },
                 rel_logits_proj: RelProj {
                     proj: param([cfg.d_rel, extent], device),
+                    rows: None,
+                    band: None,
+                    band_spread: None,
+                    band_diagonal: None,
                 },
                 k_sconv: kv_conv(),
                 v_sconv: kv_conv(),
@@ -1104,36 +1258,16 @@ const INKLING_FILES: (&str, &str) = ("inkling-2-mini", "model-00001-of-00001.saf
 // ---------------------------------------------------------------------------------------------
 // The MoE.
 
-/// The routing of `x` (`[t, hidden]`): the top `top_k` experts by `sigmoid(router) + bias`
-/// ([`top_k_ids`], found once), each weighted by its unbiased score normalised over the `k` (summed
-/// in ascending expert order) and scaled by `route_scale`, as `transformers` gathers and normalises
-/// them.
-///
-/// The router's logits are F32, as the reference's (`mlp.gate` is kept in F32 there): on the card
-/// each a column of F32 products summed on the SFPU, not the Matrix Unit's product, whose TF32
-/// operands move a logit by about `2^-11` of its size, enough to swap the k-th expert for the next
-/// where their scores are that close.
+/// The routing of `x` (`[t, hidden]`): [`crate::moe::sigmoid_routing`] with this layer's router
+/// (`mlp.gate`, F32), its selection bias, `top_k` and `route_scale`.
 pub fn route<B: Backend>(cfg: &InklingConfig, moe: &Moe<B>, x: Tensor<B, 2>) -> Routing<B> {
-    let [t, h] = x.dims();
-    let k = cfg.top_k;
-    let weight = moe.gate.weight.val().cast(DType::F32); // [hidden, experts]
-    let x = x.cast(DType::F32);
-    let logits = Tensor::cat(
-        (0..t)
-            .map(|i| (x.clone().narrow(0, i, 1).reshape([h, 1]) * weight.clone()).sum_dim(0))
-            .collect(),
-        0,
-    );
-    let scores = sigmoid(logits);
-    let chosen = scores.clone() + moe.gate_bias.val().cast(DType::F32).unsqueeze::<2>();
-    let ids = top_k_ids(chosen, k);
-    let picked = scores.gather(1, ids.clone());
-    let sum = picked.clone().sum_dim(1).add_scalar(1e-20);
-    Routing {
-        ids,
-        weights: (picked / sum).mul_scalar(cfg.route_scale),
-        experts: cfg.experts,
-    }
+    crate::moe::sigmoid_routing(
+        x,
+        moe.gate.weight.val(),
+        moe.gate_bias.val(),
+        cfg.top_k,
+        cfg.route_scale,
+    )
 }
 
 /// Whether [`moe_experts`] takes the routed form on the card; on unless turned off.
@@ -1199,6 +1333,9 @@ pub fn attention_residual<B: Backend>(
 ) -> Vec<Tensor<B, 3>> {
     let [nq, h] = queries.dims();
     let [_, t, _] = normed[0].dims();
+    if t > 1 {
+        return attention_residual_rows(queries, normed);
+    }
     // `[1, t, n, h]`: the position as the batch, the states as the keys and values, as the
     // reference's `eager_attention_forward` takes them.
     let stacked = Tensor::cat(
@@ -1219,70 +1356,65 @@ pub fn attention_residual<B: Backend>(
         .collect()
 }
 
+/// [`attention_residual`] over `t > 1` rows without a product a position (slice 10, S10.3): each
+/// state's scores for every row at once, `normed_n [t, h] x queries^T [h, nq]`, the softmax over the
+/// `n` states element by element, and each query's mix `sum_n p_n[:, q] * normed_n`. The same dot
+/// products over `h` as the per-position form; the softmax's sums run over the states in order
+/// (ADR 0008: held to the base model, not to the per-position form's bits). Every op works on whole
+/// tiles, where the per-position form's batched products read rows in pieces of ~62 bytes
+/// (11% of a full-attention visit's trace entries at 32-row chunks).
+fn attention_residual_rows<B: Backend>(
+    queries: Tensor<B, 2>,
+    normed: &[Tensor<B, 3>],
+) -> Vec<Tensor<B, 3>> {
+    let [nq, h] = queries.dims();
+    let [_, t, _] = normed[0].dims();
+    let states: Vec<Tensor<B, 2>> = normed.iter().map(|s| s.clone().reshape([t, h])).collect();
+    let qt = queries.cast(DType::F32).transpose();
+    let scale = (h as f64).powf(-0.5);
+    let scores: Vec<Tensor<B, 2>> = states
+        .iter()
+        .map(|s| s.clone().matmul(qt.clone()).mul_scalar(scale))
+        .collect();
+    let top = scores[1..]
+        .iter()
+        .fold(scores[0].clone(), |m, s| m.max_pair(s.clone()));
+    let e: Vec<Tensor<B, 2>> = scores
+        .into_iter()
+        .map(|s| (s - top.clone()).exp())
+        .collect();
+    let den = e[1..].iter().fold(e[0].clone(), |d, x| d + x.clone());
+    let p: Vec<Tensor<B, 2>> = e.into_iter().map(|x| x / den.clone()).collect();
+    (0..nq)
+        .map(|q| {
+            let mixed = states
+                .iter()
+                .zip(&p)
+                .map(|(s, p)| p.clone().narrow(1, q, 1).expand([t, h]) * s.clone())
+                .reduce(|a, b| a + b)
+                .expect("a state");
+            mixed.reshape([1, t, h])
+        })
+        .collect()
+}
+
 impl<B: Backend> Gate<B> {
-    /// `(1 - tanh(z F)) x + tanh(z G) m`, `z = [rms(x); rms(m)] D`.
-    fn forward(&self, x: Tensor<B, 3>, m: Tensor<B, 3>, ones: &Ones<B>, eps: f64) -> Tensor<B, 3> {
-        let z = Tensor::cat(
-            vec![
-                unit(x.clone(), &ones.hidden, eps),
-                unit(m.clone(), &ones.hidden, eps),
-            ],
-            2,
-        );
+    /// `(1 - tanh(z F)) x + tanh(z G) m`, `z = [rms(x); rms(m)] D`, `ux` the caller's `rms(x)`
+    /// (gates of one `x` share it: one norm, not one a gate).
+    fn forward(
+        &self,
+        x: Tensor<B, 3>,
+        ux: Tensor<B, 3>,
+        m: Tensor<B, 3>,
+        ones: &Ones<B>,
+        eps: f64,
+    ) -> Tensor<B, 3> {
+        let z = Tensor::cat(vec![ux, unit(m.clone(), &ones.hidden, eps)], 2);
         let z = project(z, &self.down);
         let forget = project(z.clone(), &self.forget).tanh();
         let gain = project(z, &self.gain).tanh();
         (forget.neg().add_scalar(1.0)) * x + gain * m
     }
-}
-
-/// A depthwise causal convolution of `x` (`[1, t, c]`) after the `kernel - 1` inputs in `state`
-/// (`[1, kernel - 1, c]`), whose taps are `taps` (`[1, kernel, c]`, row `j` the window's `j`th input,
-/// the oldest first) plus, for each token, `extra(j)` (`[1, t, c]`, the dynamic taps), plus `x`,
-/// divided by `scale`; `state` becomes the last `kernel - 1` inputs (or what `carry` selects of
-/// `[state, x]`'s rows: a padded chunk's). One token's window is one product and one sum.
-fn convolve<B: Backend>(
-    x: Tensor<B, 3>,
-    state: &mut Tensor<B, 3>,
-    taps: Tensor<B, 3>,
-    extra: Option<&dyn Fn(usize) -> Tensor<B, 3>>,
-    scale: f64,
-    carry: Option<&Tensor<B, 1, Int>>,
-) -> Tensor<B, 3> {
-    let [n, t, c] = x.dims();
-    let [_, kernel, _] = taps.dims();
-    let past = kernel - 1;
-    let x = x.cast(DType::F32);
-    let padded = Tensor::cat(vec![state.clone(), x.clone()], 1);
-    *state = match carry {
-        None => padded.clone().narrow(1, t, past),
-        Some(rows) => padded
-            .clone()
-            .reshape([past + t, c])
-            .select(0, rows.clone())
-            .reshape([n, past, c]),
-    };
-    let out = if t == 1 {
-        let taps = match extra {
-            None => taps,
-            Some(extra) => taps + Tensor::cat((0..kernel).map(extra).collect(), 1),
-        };
-        (padded * taps).sum_dim(1)
-    } else {
-        let tap = |j: usize| {
-            let row = taps.clone().narrow(1, j, 1);
-            match extra {
-                None => row,
-                Some(extra) => row + extra(j),
-            }
-        };
-        let mut out = padded.clone().narrow(1, 0, t) * tap(0);
-        for j in 1..kernel {
-            out = out + padded.clone().narrow(1, j, t) * tap(j);
-        }
-        out
-    };
-    (out + x).div_scalar(scale)
 }
 
 impl<B: Backend> Conv<B> {
@@ -1298,7 +1430,7 @@ impl<B: Backend> Conv<B> {
             .as_ref()
             .map_or_else(|| taps_of(&self.weight), |t| t.val());
         let kernel = taps.dims()[1];
-        convolve(x, state, taps, None, ((kernel + 1) as f64).sqrt(), carry)
+        crate::short_conv::residual(x, state, taps, None, ((kernel + 1) as f64).sqrt(), carry)
     }
 }
 
@@ -1325,7 +1457,14 @@ impl<B: Backend> KvConv<B> {
         let this = prepared.as_ref().unwrap_or(self);
         let taps = this.taps.as_ref().expect("prepared").val();
         let Some(proj) = &self.weight_proj else {
-            return convolve(x, state, taps, None, ((k + 1) as f64).sqrt(), carry);
+            return crate::short_conv::residual(
+                x,
+                state,
+                taps,
+                None,
+                ((k + 1) as f64).sqrt(),
+                carry,
+            );
         };
         let [_, t, c] = x.dims();
         let kh = cfg.kv_heads;
@@ -1340,7 +1479,7 @@ impl<B: Backend> KvConv<B> {
             let heads = this.heads.as_ref().expect("prepared").val();
             let lags = dynamic.flip([3]).swap_dims(2, 3).reshape([1, k, kh, 1]);
             let taps = (heads + lags).reshape([1, k, c]);
-            return convolve(x, state, taps, None, scale, carry);
+            return crate::short_conv::residual(x, state, taps, None, scale, carry);
         }
         let extra = |j: usize| {
             dynamic
@@ -1349,7 +1488,7 @@ impl<B: Backend> KvConv<B> {
                 .expand([1, t, kh, per_head])
                 .reshape([1, t, c])
         };
-        convolve(x, state, taps, Some(&extra), scale, carry)
+        crate::short_conv::residual(x, state, taps, Some(&extra), scale, carry)
     }
 }
 
@@ -1359,10 +1498,14 @@ impl<B: Backend> KvConv<B> {
 /// What every attention of one pass shares, made once from its tokens' positions.
 pub struct RelativeIndex<B: Backend> {
     /// Rows of the per-pass `[t extent, heads]` table each `(query, key)` reads: the query's row
-    /// times `extent`, plus the distance clamped into `0..extent`.
-    index: Tensor<B, 1, Int>,
-    /// `(query, key)` pairs at or past the extent, whose bias is zero: `[1, 1, t, len]`.
-    far: Tensor<B, 4, Bool>,
+    /// times `extent`, plus the distance clamped into `0..extent`. With a band, none.
+    index: Option<Tensor<B, 1, Int>>,
+    /// `(query, key)` pairs at or past the extent, whose bias is zero: `[1, 1, t, len]`. With a
+    /// band, none (its zeros are the far pairs').
+    far: Option<Tensor<B, 4, Bool>>,
+    /// A prompt chunk of whole query tiles: the band's rows ([`band_rows`]), over every position,
+    /// where the bias is made as a band ([`band_bias`]) and neither `index` nor `far` is.
+    band: Option<Tensor<B, 1, Int>>,
     /// Keys a full layer's query must not see (later positions), and a sliding layer's (later, or
     /// `window` or more back): `[1, 1, t, len]`.
     full_mask: Tensor<B, 4, Bool>,
@@ -1371,16 +1514,33 @@ pub struct RelativeIndex<B: Backend> {
     /// below the floor (the scale is exactly 1).
     tau: Option<Tensor<B, 4>>,
     len: usize,
+    /// Where attention runs flash-style and a sliding layer's window is fewer blocks than every
+    /// one: those blocks (`attention_sinks::window_blocks`) and the pairs over their positions
+    /// alone, as `index`, `far` and `sliding_mask` over every position.
+    window: Option<Window<B>>,
+}
+
+/// A sliding layer's blocks and its pairs over their positions ([`RelativeIndex::window`]).
+struct Window<B: Backend> {
+    blocks: Tensor<B, 2, Int>,
+    index: Option<Tensor<B, 1, Int>>,
+    far: Option<Tensor<B, 4, Bool>>,
+    band: Option<Tensor<B, 1, Int>>,
+    sliding_mask: Tensor<B, 4, Bool>,
+    len: usize,
 }
 
 impl<B: Backend> RelativeIndex<B> {
-    /// For queries at `positions` (`[t]`) over the first `len` positions; `below_floor` when every
-    /// position is known to be below `log_floor - 1`.
+    /// For queries at `positions` (`[t]`, consecutive) over the first `len` positions;
+    /// `below_floor` when every position is known to be below `log_floor - 1`; `tile_start` when
+    /// the first position is known to be a multiple of 32, where a chunk of whole query tiles
+    /// makes its bias as a band ([`band_bias`]).
     pub fn new(
         cfg: &InklingConfig,
         positions: Tensor<B, 1, Int>,
         len: usize,
         below_floor: bool,
+        tile_start: bool,
     ) -> Self {
         let [t] = positions.dims();
         let device = positions.device();
@@ -1389,19 +1549,47 @@ impl<B: Backend> RelativeIndex<B> {
             "one position table extent for both kinds of layer"
         );
         let extent = cfg.rel_extent as i64;
-        let keys = Tensor::<B, 1, Int>::arange(0..len as i64, &device);
-        let d = positions.clone().reshape([t, 1]).expand([t, len])
-            - keys.reshape([1, len]).expand([t, len]);
-        let later = d.clone().lower_elem(0);
-        let far = d.clone().greater_equal_elem(extent);
-        let sliding_mask = later
-            .clone()
-            .bool_or(d.clone().greater_equal_elem(cfg.window as i64));
-        let rows = Tensor::<B, 1, Int>::arange(0..t as i64, &device)
-            .mul_scalar(extent)
-            .reshape([t, 1])
-            .expand([t, len]);
-        let index = (d.clamp(0, extent - 1) + rows).reshape([t * len]);
+        // A chunk of whole query tiles from a tile's start makes its bias as a band (slice 10,
+        // S10.1).
+        let banded = tile_start && t >= 32 && t % 32 == 0;
+        let tiles = band_tiles(cfg.rel_extent);
+        // Each query's pairs with the keys at `keys` (`n` of them): the table rows and the far
+        // pairs (or the band's rows), the later keys and the sliding layers' mask.
+        let pairs = |keys: Tensor<B, 1, Int>, n: usize| {
+            let d = positions.clone().reshape([t, 1]).expand([t, n])
+                - keys.clone().reshape([1, n]).expand([t, n]);
+            let later = d.clone().lower_elem(0);
+            let sliding_mask = later
+                .clone()
+                .bool_or(d.clone().greater_equal_elem(cfg.window as i64));
+            if banded {
+                let band = band_rows(positions.clone().narrow(0, 0, 1), keys, t, tiles);
+                return (None, None, Some(band), later, sliding_mask);
+            }
+            let far = d.clone().greater_equal_elem(extent);
+            let rows = Tensor::<B, 1, Int>::arange(0..t as i64, &device)
+                .mul_scalar(extent)
+                .reshape([t, 1])
+                .expand([t, n]);
+            let index = (d.clamp(0, extent - 1) + rows).reshape([t * n]);
+            (Some(index), Some(far), None, later, sliding_mask)
+        };
+        let (index, far, band, later, sliding_mask) =
+            pairs(Tensor::<B, 1, Int>::arange(0..len as i64, &device), len);
+        let window = crate::attention_sinks::flash_window(&positions, cfg.window, len).map(
+            |(blocks, keys)| {
+                let n = keys.dims()[0];
+                let (index, far, band, _, sliding_mask) = pairs(keys, n);
+                Window {
+                    blocks,
+                    index,
+                    far: far.map(|f| f.reshape([1, 1, t, n])),
+                    band,
+                    sliding_mask: sliding_mask.reshape([1, 1, t, n]),
+                    len: n,
+                }
+            },
+        );
         let tau = (!below_floor).then(|| {
             let p = positions
                 .float()
@@ -1415,11 +1603,13 @@ impl<B: Backend> RelativeIndex<B> {
         });
         Self {
             index,
-            far: far.reshape([1, 1, t, len]),
+            far: far.map(|f| f.reshape([1, 1, t, len])),
+            band,
             full_mask: later.reshape([1, 1, t, len]),
             sliding_mask: sliding_mask.reshape([1, 1, t, len]),
             tau,
             len,
+            window,
         }
     }
 }
@@ -1476,7 +1666,13 @@ impl<B: Backend> Attention<B> {
         let v = self.v_sconv.forward(cfg, vp, v_in, v_state, carry);
         let v = unit(v.reshape([1, t, kvh, hd]), &ones.head, cfg.eps).swap_dims(1, 2);
         let (k, v) = kv.store(k, v);
-        let len = at.len;
+        // A sliding layer whose window is fewer blocks than all reads those alone (bit for bit
+        // every block's attention: the rest are masked for every query).
+        let window = at.window.as_ref().filter(|_| !full);
+        let (len, index, far, band) = match window {
+            Some(w) => (w.len, &w.index, &w.far, &w.band),
+            None => (at.len, &at.index, &at.far, &at.band),
+        };
         // The position bias: each head's state times the profiles, read at each pair's distance.
         let rs = project(q_in.clone(), &self.wr_du).cast(DType::F32)
             * self
@@ -1487,40 +1683,83 @@ impl<B: Backend> Attention<B> {
                 .reshape([1, 1, hs * dr]);
         let rs = l2_clip(rs.reshape([1, t, hs, dr]), cfg.rel_clip);
         let rs = log_scaled(rs).reshape([t * hs, dr]);
-        let proj = self.rel_logits_proj.proj.val().cast(DType::F32);
-        let extent = proj.dims()[1];
-        // `[t, heads, extent]` -> rows `(query, distance)`, a column a head.
-        let table = rs
-            .matmul(proj)
-            .reshape([t, hs, extent])
-            .swap_dims(1, 2)
-            .reshape([t * extent, hs]);
-        let bias = table
-            .select(0, at.index.clone())
-            .reshape([1, t, len, hs])
-            .permute([0, 3, 1, 2])
-            .mask_fill(at.far.clone().expand([1, hs, t, len]), 0.0);
+        let bias = match (band, index, far) {
+            // A prompt chunk of whole query tiles: the band (slice 10, S10.1), its far pairs zero.
+            (Some(band), ..) => {
+                let rel = &self.rel_logits_proj;
+                let prepared;
+                let rel = if rel.band.is_some() {
+                    rel
+                } else {
+                    prepared = {
+                        let mut r = rel.clone();
+                        r.prepare();
+                        r
+                    };
+                    &prepared
+                };
+                band_bias(rel, rs, band, [t, hs, len])
+            }
+            (None, Some(index), Some(far)) => match &self.rel_logits_proj.rows {
+                // One query: each key's profile gathered (its distance's row), then one product
+                // per head and key, `[heads, len]` as the scores lie: the same sums of `d_rel`
+                // products as the table's below, without the table's two transposes.
+                Some(rows) if t == 1 => rs
+                    .matmul(rows.val().select(0, index.clone()).transpose())
+                    .reshape([1, hs, 1, len]),
+                _ => {
+                    let proj = self.rel_logits_proj.proj.val().cast(DType::F32);
+                    let extent = proj.dims()[1];
+                    // `[t, heads, extent]` -> rows `(query, distance)`, a column a head.
+                    let table = rs
+                        .matmul(proj)
+                        .reshape([t, hs, extent])
+                        .swap_dims(1, 2)
+                        .reshape([t * extent, hs]);
+                    table
+                        .select(0, index.clone())
+                        .reshape([1, t, len, hs])
+                        .permute([0, 3, 1, 2])
+                }
+            }
+            .mask_fill(far.clone().expand([1, hs, t, len]), 0.0),
+            _ => unreachable!("a relative index has a band or a table's rows and far pairs"),
+        };
         let sink = project(q_in.clone(), &self.attn_sink_proj)
             .cast(DType::F32)
             .reshape([1, t, hs])
             .swap_dims(1, 2)
             .reshape([1, hs, t, 1]);
-        let mask = if full {
-            &at.full_mask
-        } else {
-            &at.sliding_mask
+        let mask = match (full, window) {
+            (true, _) => &at.full_mask,
+            (false, Some(w)) => &w.sliding_mask,
+            (false, None) => &at.sliding_mask,
         };
-        // The softmax over the scores and the sink, the sink's column dropped: one op a decode
-        // step on the card (`crate::attention_sinks`), the composition elsewhere.
-        let o = crate::attention_sinks::attention_sinks(
-            q,
-            k,
-            v,
-            mask.clone(),
-            bias,
-            sink,
-            (hd as f64).powf(-0.5),
-        );
+        // The softmax over the scores and the sink, the sink's column dropped: over at most 512
+        // positions one softmax (one op a decode step on the card), past them flash-style blocks,
+        // each block's part one op, combined with the sink in order (slice 8; ADR 0006's amendment).
+        let scale = (hd as f64).powf(-0.5);
+        let o = match window {
+            Some(w) => crate::attention_sinks::attention_sinks_window(
+                q,
+                k,
+                v,
+                mask.clone(),
+                bias,
+                sink,
+                scale,
+                w.blocks.clone(),
+            ),
+            None => crate::attention_sinks::attention_sinks_by_length(
+                q,
+                k,
+                v,
+                mask.clone(),
+                bias,
+                sink,
+                scale,
+            ),
+        };
         let o = o.swap_dims(1, 2).reshape([1, t, hs * hd]);
         let gate = sigmoid(project(q_in, &self.gate_attn).cast(DType::F32));
         project(o * gate, &self.wo_ud).cast(DType::F32)
@@ -1529,6 +1768,7 @@ impl<B: Backend> Attention<B> {
 
 /// One visit's state: its keys and values (as its [`KvSlot`] keeps them) and four convolution
 /// states (key, value, after the attention, after the MoE), `[1, kernel - 1, channels]`.
+#[derive(Clone)]
 pub struct Convs<B: Backend> {
     pub k: Tensor<B, 3>,
     pub v: Tensor<B, 3>,
@@ -1578,6 +1818,7 @@ impl<B: Backend> Inkling<B> {
             s
         };
         let gates = l.controllers.as_ref().filter(|_| messages.is_some());
+        let u = |t: &Tensor<B, 3>| unit(t.clone(), &ones.hidden, eps);
         let (q_in, k_in, v_in) = if full {
             let (q, k, v) = match &l.attn_queries {
                 None => (x.clone(), x.clone(), x.clone()),
@@ -1589,11 +1830,19 @@ impl<B: Backend> Inkling<B> {
                 }
             };
             let (q, k, v) = match (gates, messages) {
-                (Some(g), Some(m)) => (
-                    g.attn.forward(q, m[0].clone(), ones, eps),
-                    g.k.forward(k, m[1].clone(), ones, eps),
-                    g.v.forward(v, m[2].clone(), ones, eps),
-                ),
+                (Some(g), Some(m)) => {
+                    // Without queries the three inputs are `x`: one norm for the three gates.
+                    let uq = u(&q);
+                    let (uk, uv) = match &l.attn_queries {
+                        None => (uq.clone(), uq.clone()),
+                        Some(_) => (u(&k), u(&v)),
+                    };
+                    (
+                        g.attn.forward(q, uq, m[0].clone(), ones, eps),
+                        g.k.forward(k, uk, m[1].clone(), ones, eps),
+                        g.v.forward(v, uv, m[2].clone(), ones, eps),
+                    )
+                }
                 _ => (q, k, v),
             };
             (
@@ -1610,11 +1859,20 @@ impl<B: Backend> Inkling<B> {
             };
             let norm = l.attn_norm.as_ref().unwrap();
             match (gates, messages) {
-                (Some(g), Some(m)) => (
-                    norm.forward(g.attn.forward(h.clone(), m[0].clone(), ones, eps)),
-                    norm.forward(g.k.forward(h.clone(), m[1].clone(), ones, eps)),
-                    norm.forward(g.v.forward(h, m[2].clone(), ones, eps)),
-                ),
+                (Some(g), Some(m)) => {
+                    let uh = u(&h);
+                    (
+                        norm.forward(g.attn.forward(
+                            h.clone(),
+                            uh.clone(),
+                            m[0].clone(),
+                            ones,
+                            eps,
+                        )),
+                        norm.forward(g.k.forward(h.clone(), uh.clone(), m[1].clone(), ones, eps)),
+                        norm.forward(g.v.forward(h, uh, m[2].clone(), ones, eps)),
+                    )
+                }
                 _ => {
                     let h = norm.forward(h);
                     (h.clone(), h.clone(), h)
@@ -1644,7 +1902,10 @@ impl<B: Backend> Inkling<B> {
         };
         let m_in = attention_residual(l.mlp_query.val().unsqueeze::<2>(), &states).remove(0);
         let m_in = match (gates, messages) {
-            (Some(g), Some(m)) => g.mlp.forward(m_in, m[3].clone(), ones, eps),
+            (Some(g), Some(m)) => {
+                let um = u(&m_in);
+                g.mlp.forward(m_in, um, m[3].clone(), ones, eps)
+            }
             _ => m_in,
         };
         let m_in = l.mlp_norm.forward(m_in);
@@ -1668,6 +1929,23 @@ impl<B: Backend> Inkling<B> {
         carry: Option<&Tensor<B, 1, Int>>,
         at: &RelativeIndex<B>,
     ) -> Tensor<B, 3> {
+        self.decode_tapped(x, kv, convs, carry, at, &[], &mut Vec::new())
+    }
+
+    /// [`Self::decode`], pushing onto `taps_out` the residual stream entering each visit whose index
+    /// (in [`InklingConfig::visits`] order) is in `taps`, `[1, t, hidden]`, in visit order: the
+    /// target features a draft reads (SGLang's `state.partial` at `layers_to_capture`).
+    #[allow(clippy::too_many_arguments)]
+    fn decode_tapped(
+        &self,
+        x: Tensor<B, 3>,
+        kv: &mut [Box<dyn KvSlot<B> + '_>],
+        convs: &mut [Convs<B>],
+        carry: Option<&Tensor<B, 1, Int>>,
+        at: &RelativeIndex<B>,
+        taps: &[usize],
+        taps_out: &mut Vec<Tensor<B, 3>>,
+    ) -> Tensor<B, 3> {
         let cfg = &self.config;
         let ones = &self.ones();
         let eps = cfg.eps;
@@ -1677,7 +1955,7 @@ impl<B: Backend> Inkling<B> {
         let mut pre: Option<(Tensor<B, 3>, Vec<Tensor<B, 3>>)> = None;
         let mut messages_from: Option<Vec<Tensor<B, 3>>> = None;
         let pre_blocks = cfg.loop_start / cfg.block;
-        for visit in cfg.visits() {
+        for (index, visit) in cfg.visits().into_iter().enumerate() {
             let Visit { layer, pass, slot } = visit;
             if layer == cfg.loop_start && cfg.is_loop(layer) {
                 if pass == 0 {
@@ -1717,6 +1995,9 @@ impl<B: Backend> Inkling<B> {
                 }
                 _ => None,
             };
+            if taps.contains(&index) {
+                taps_out.push(h.clone());
+            }
             let nh = norm(&h);
             let out = self.visit(
                 layer,
@@ -1742,6 +2023,12 @@ impl<B: Backend> Inkling<B> {
 
     /// The logits `[1, unpadded_vocab]` of a normed row `[1, hidden]`, soft-capped.
     fn head(&self, last: Tensor<B, 2>) -> Tensor<B, 2> {
+        softcap(self.unembed_rows(last), self.config.logit_softcap)
+    }
+
+    /// The output projection of rows `[n, hidden]`, `[n, unpadded_vocab]` F32, not soft-capped: the
+    /// head a draft shares (`tt_models::inkling_dspark`).
+    pub fn unembed_rows(&self, last: Tensor<B, 2>) -> Tensor<B, 2> {
         let cfg = &self.config;
         let product = |last: Tensor<B, 2>, weight: Tensor<B, 2>| {
             if weight.dtype() == DType::BF16 {
@@ -1764,12 +2051,11 @@ impl<B: Backend> Inkling<B> {
                 1,
             )
         };
-        let logits = if logits.dims()[1] > cfg.unpadded_vocab {
+        if logits.dims()[1] > cfg.unpadded_vocab {
             logits.narrow(1, 0, cfg.unpadded_vocab)
         } else {
             logits
-        };
-        softcap(logits, cfg.logit_softcap)
+        }
     }
 
     /// The normed embedding rows of `tokens` (`[1, t]`), F32.
@@ -1928,6 +2214,7 @@ impl<B: Backend> Inkling<B> {
             l.mlp_sconv.prepare();
             l.attn.k_sconv.prepare(self.config.kv_heads);
             l.attn.v_sconv.prepare(self.config.kv_heads);
+            l.attn.rel_logits_proj.prepare();
         }
         self
     }
@@ -2558,6 +2845,7 @@ fn dense_layer<B: burn_tt::storage::StorageBackend>(
 // Eager decoding: a state that grows.
 
 /// A visit's keys and values, grown by concatenation.
+#[derive(Clone)]
 struct Grown<B: Backend> {
     k: Option<Tensor<B, 4>>,
     v: Option<Tensor<B, 4>>,
@@ -2578,6 +2866,9 @@ impl<B: Backend> KvSlot<B> for Grown<B> {
 }
 
 /// The state of one sequence for eager decoding: each slot's keys, values and convolution states.
+/// A clone is a snapshot to return to (speculative decoding's rollback): the tensors are shared,
+/// never written in place.
+#[derive(Clone)]
 pub struct State<B: Backend> {
     kv: Vec<Grown<B>>,
     convs: Vec<Convs<B>>,
@@ -2611,7 +2902,13 @@ impl<B: Backend> Inkling<B> {
         let start = state.len;
         let len = start + t;
         let positions = Tensor::<B, 1, Int>::arange(start as i64..len as i64, &device);
-        let at = RelativeIndex::new(&self.config, positions, len, len <= self.config.log_floor);
+        let at = RelativeIndex::new(
+            &self.config,
+            positions,
+            len,
+            len <= self.config.log_floor,
+            start % 32 == 0,
+        );
         let x = self.embed(tokens);
         let mut kv: Vec<Box<dyn KvSlot<B> + '_>> = state
             .kv
@@ -2623,6 +2920,49 @@ impl<B: Backend> Inkling<B> {
         out
     }
 
+    /// [`Self::hidden`] with the target features a draft reads: `[1, t, taps, hidden]`, one row a
+    /// tap, each the residual stream entering that visit (an index of [`InklingConfig::visits`]),
+    /// or, for the index one past the last visit, the final normed state the head reads.
+    pub fn hidden_with_taps(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        state: &mut State<B>,
+        taps: &[usize],
+    ) -> (Tensor<B, 3>, Tensor<B, 4>) {
+        let [_, t] = tokens.dims();
+        let visits = self.config.visits().len();
+        assert!(
+            taps.windows(2).all(|w| w[0] < w[1]) && taps.iter().all(|&i| i <= visits),
+            "taps must be increasing visit indices up to {visits}, got {taps:?}"
+        );
+        let device = tokens.device();
+        let start = state.len;
+        let len = start + t;
+        let positions = Tensor::<B, 1, Int>::arange(start as i64..len as i64, &device);
+        let at = RelativeIndex::new(
+            &self.config,
+            positions,
+            len,
+            len <= self.config.log_floor,
+            start % 32 == 0,
+        );
+        let x = self.embed(tokens);
+        let mut kv: Vec<Box<dyn KvSlot<B> + '_>> = state
+            .kv
+            .iter_mut()
+            .map(|g| Box::new(GrownRef(g)) as Box<dyn KvSlot<B> + '_>)
+            .collect();
+        let mut rows = Vec::new();
+        let out = self.decode_tapped(x, &mut kv, &mut state.convs, None, &at, taps, &mut rows);
+        state.len = len;
+        if taps.last() == Some(&visits) {
+            rows.push(out.clone());
+        }
+        let h = self.config.hidden;
+        let rows = rows.into_iter().map(|r| r.reshape([1, t, 1, h])).collect();
+        (out, Tensor::cat(rows, 2))
+    }
+
     /// The logits `[t, unpadded_vocab]` at every one of `tokens` (`[1, t]`), appended to `state`: a
     /// teacher-forced reference in one pass.
     pub fn logits_all(&self, tokens: Tensor<B, 2, Int>, state: &mut State<B>) -> Tensor<B, 2> {
@@ -2630,6 +2970,13 @@ impl<B: Backend> Inkling<B> {
         let h = self.config.hidden;
         let x = self.hidden(tokens, state);
         self.head(x.reshape([t, h]))
+    }
+
+    /// The soft-capped logits `[t, unpadded_vocab]` of final hidden rows `[1, t, hidden]`
+    /// ([`Self::hidden`]'s).
+    pub fn logits_of(&self, hidden: Tensor<B, 3>) -> Tensor<B, 2> {
+        let [_, t, h] = hidden.dims();
+        self.head(hidden.reshape([t, h]))
     }
 
     /// The logits `[1, unpadded_vocab]` after the last of `tokens` (`[1, t]`), appended to `state`.
@@ -2773,6 +3120,39 @@ impl<B: Backend> Inkling<B> {
         }
     }
 
+    /// [`FixedShapeDecoder::chunk`], its convolution states zeroed at a prompt's start when
+    /// `fresh` (else continued: [`FixedShapeDecoder::chunk_continued_with`]).
+    fn fixed_chunk(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        start: Tensor<B, 1, Int>,
+        last: Tensor<B, 1, Int>,
+        len: usize,
+        cache: &InklingCache<B>,
+        fresh: bool,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        let [_, c] = tokens.dims();
+        let (write, own) = cache.kv.chunk_write_within(start.clone(), c, len);
+        // The convolutions carry the inputs that end at the prompt's last token: rows
+        // `last + 1 ..= last + kernel - 1` of `[state, chunk]`.
+        let past = self.config.conv_kernel - 1;
+        let carry =
+            cache.positions.clone().narrow(0, 0, past) + last.clone().add_scalar(1).expand([past]);
+        let x = self.embed(tokens);
+        self.fixed(
+            x,
+            own,
+            &write,
+            len,
+            cache,
+            FixedAt::Chunk {
+                carry,
+                fresh: fresh.then_some(start),
+                last,
+            },
+        )
+    }
+
     /// One fixed-shape pass: the embedded `x` (`[1, t, hidden]`) at `own` positions (`[t]`), its
     /// keys and values written by `write`. A prompt chunk carries the convolution inputs from
     /// `carry`, zeroes them at `fresh`, and reads its logits from row `last`; a decode step does
@@ -2789,7 +3169,8 @@ impl<B: Backend> Inkling<B> {
         let cfg = &self.config;
         let [_, t, hidden] = x.dims();
         let below_floor = cache.max_len <= cfg.log_floor;
-        let rel = RelativeIndex::new(cfg, own, len, below_floor);
+        // A chunk of whole tiles starts on a tile (`generate::schedule`).
+        let rel = RelativeIndex::new(cfg, own, len, below_floor, true);
         let kv = cache.kv.state();
         let mut convs: Vec<Convs<B>> = cache
             .convs
@@ -2798,12 +3179,15 @@ impl<B: Backend> Inkling<B> {
                 let flat = |s: &Tensor<B, 4>| {
                     let [_, _, p, w] = s.dims();
                     let s = match &at {
-                        // A prompt's first chunk starts from zeros, whatever the state held.
-                        FixedAt::Chunk { fresh, .. } => {
+                        // A prompt's first chunk starts from zeros, whatever the state held;
+                        // a continued chunk keeps it (the prompt started apart: `fresh_state`).
+                        FixedAt::Chunk {
+                            fresh: Some(fresh), ..
+                        } => {
                             let zero = fresh.clone().equal_elem(0).reshape([1, 1, 1, 1]);
                             s.clone().mask_fill(zero.expand([1, 1, p, w]), 0.0)
                         }
-                        FixedAt::Step => s.clone(),
+                        FixedAt::Chunk { fresh: None, .. } | FixedAt::Step => s.clone(),
                     };
                     s.reshape([1, p, w])
                 };
@@ -2862,11 +3246,12 @@ enum FixedAt<B: Backend> {
     /// One token at its own position.
     Step,
     /// A chunk: carry the convolution inputs ending at the prompt's last token
-    /// (`carry`), zero the states at its first chunk (`fresh`), read logits from
-    /// row `last`.
+    /// (`carry`), zero the states at its first chunk (`fresh`, its start; `None` for a
+    /// chunk that continues the state, the prompt started apart), read logits from row
+    /// `last`.
     Chunk {
         carry: Tensor<B, 1, Int>,
-        fresh: Tensor<B, 1, Int>,
+        fresh: Option<Tensor<B, 1, Int>>,
         last: Tensor<B, 1, Int>,
     },
 }
@@ -2905,26 +3290,33 @@ impl<B: Backend> FixedShapeDecoder<B> for Inkling<B> {
         len: usize,
         cache: &InklingCache<B>,
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
-        let [_, c] = tokens.dims();
-        let (write, own) = cache.kv.chunk_write_within(start.clone(), c, len);
-        // The convolutions carry the inputs that end at the prompt's last token: rows
-        // `last + 1 ..= last + kernel - 1` of `[state, chunk]`.
-        let past = self.config.conv_kernel - 1;
-        let carry =
-            cache.positions.clone().narrow(0, 0, past) + last.clone().add_scalar(1).expand([past]);
-        let x = self.embed(tokens);
-        self.fixed(
-            x,
-            own,
-            &write,
-            len,
-            cache,
-            FixedAt::Chunk {
-                carry,
-                fresh: start,
-                last,
-            },
-        )
+        self.fixed_chunk(tokens, start, last, len, cache, true)
+    }
+
+    /// The convolution states are zeroed apart, once a prompt ([`Self::fresh_state`]), not by a
+    /// mask in every chunk (48 slot visits x 4 states): the 56-token prefill -5.5% on two cards
+    /// (`docs/plans/inkling-codesign-loop/slice-7-batch.md`).
+    fn has_fresh_state(&self) -> bool {
+        true
+    }
+
+    fn fresh_state(&self, cache: &InklingCache<B>) -> Vec<Tensor<B, 4>> {
+        let mut state = cache.kv.state();
+        state.extend(cache.convs.iter().map(|s| s.zeros_like()));
+        state
+    }
+
+    fn chunk_continued_with(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        start: Tensor<B, 1, Int>,
+        last: Tensor<B, 1, Int>,
+        rows: Option<Tensor<B, 3>>,
+        len: usize,
+        cache: &InklingCache<B>,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        assert!(rows.is_none(), "Inkling takes no host rows");
+        self.fixed_chunk(tokens, start, last, len, cache, false)
     }
 
     fn step(
@@ -3223,6 +3615,99 @@ mod tests {
         }
     }
 
+    /// Past `attention_sinks::FLASH_PAST` positions, the sliding layers read their window's blocks
+    /// alone (`attention_sinks::flash_window`: two of the 1,024-position cache's four): the steps
+    /// and chunks still compute what the growing state does, its attention one softmax a layer
+    /// (each within its roundings: the tokens the same, the logits close).
+    #[test]
+    fn sliding_layers_on_their_window_s_blocks_compute_what_the_growing_state_does() {
+        use crate::generate::{generate_fixed, Shapes};
+        let model = Inkling::<Flex>::new(&TOY, &FlexDevice);
+        let prompt: Vec<i32> = (0..600).map(|i| (i * 7 + 3) % 90).collect();
+        let positions = Tensor::<Flex, 1, Int>::arange(600..601, &FlexDevice);
+        assert!(
+            crate::attention_sinks::flash_window(&positions, TOY.window, 1024).is_some(),
+            "the window is fewer blocks than all"
+        );
+        let eager = model.generate(&prompt, 4, Precision::F32, &FlexDevice);
+        let shapes = Shapes::new(1024, &[8]);
+        let fixed = generate_fixed(&model, &prompt, 4, &shapes, &FlexDevice).unwrap();
+        assert_eq!(fixed.tokens, eager.tokens);
+        for (a, b) in fixed.logits.iter().zip(&eager.logits) {
+            let w = worst(a, b);
+            assert!(w < 1e-3, "{w}");
+        }
+    }
+
+    /// A prompt started apart (`fresh_state`, then chunks that continue the state) computes what
+    /// chunks zeroing the convolution states at position 0 do, bit for bit, over a cache another
+    /// prompt left dirty; and continued chunks with no fresh start do not (the control).
+    #[test]
+    fn a_prompt_started_apart_is_the_chunk_that_resets_bit_for_bit() {
+        use crate::generate::{schedule, FixedShapeCache, FixedShapeDecoder, Shapes};
+        let model = Inkling::<Flex>::new(&TOY, &FlexDevice);
+        let shapes = Shapes::new(32, &[8]);
+        let ids = |t: &[i32]| {
+            Tensor::<Flex, 2, Int>::from_data(
+                TensorData::new(t.to_vec(), [1, t.len()]),
+                &FlexDevice,
+            )
+        };
+        let at = |i: usize| {
+            Tensor::<Flex, 1, Int>::from_data(TensorData::new(vec![i as i32], [1]), &FlexDevice)
+        };
+        // Run `prompt` in chunks of 8 over `cache`: the last chunk's logits, the state left.
+        let run = |cache: &mut InklingCache<Flex>, prompt: &[i32], reset: bool| {
+            let mut last = None;
+            for chunk in schedule(prompt.len(), &shapes.chunks) {
+                let mut padded = prompt[chunk.start..chunk.start + chunk.n].to_vec();
+                padded.resize(chunk.c, 0);
+                let len = shapes.chunk_len(chunk);
+                let (l, state) = match reset {
+                    true => model.chunk(ids(&padded), at(chunk.start), at(chunk.n - 1), len, cache),
+                    false => model.chunk_continued_with(
+                        ids(&padded),
+                        at(chunk.start),
+                        at(chunk.n - 1),
+                        None,
+                        len,
+                        cache,
+                    ),
+                };
+                cache.set_state(state);
+                last = Some(l.into_data().to_vec::<f32>().unwrap());
+            }
+            let state: Vec<Vec<f32>> = cache
+                .state()
+                .into_iter()
+                .map(|s| s.cast(DType::F32).into_data().to_vec::<f32>().unwrap())
+                .collect();
+            (last.unwrap(), state)
+        };
+        let first: Vec<i32> = (0..11).map(|i| (i * 13 + 5) % 90).collect();
+        let second: Vec<i32> = (0..14).map(|i| (i * 7 + 3) % 90).collect();
+        let dirty = |model: &Inkling<Flex>| {
+            let mut c = model.new_cache(32, &FlexDevice);
+            let _ = run(&mut c, &first, true);
+            c
+        };
+        let mut resetting = dirty(&model);
+        let want = run(&mut resetting, &second, true);
+        let mut apart = dirty(&model);
+        let fresh = model.fresh_state(&apart);
+        apart.set_state(fresh);
+        let got = run(&mut apart, &second, false);
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got.0), bits(&want.0), "the logits");
+        for (i, (g, w)) in got.1.iter().zip(&want.1).enumerate() {
+            assert_eq!(bits(g), bits(w), "state {i}");
+        }
+        // Control: the continued chunks over the dirty cache, not started apart, differ.
+        let mut stale = dirty(&model);
+        let control = run(&mut stale, &second, false);
+        assert_ne!(bits(&control.0), bits(&want.0), "the control must differ");
+    }
+
     /// The tables in pieces (the lookup a masked select a piece, summed; the head a product a
     /// piece, concatenated) compute what the whole tables do.
     #[test]
@@ -3255,5 +3740,190 @@ mod tests {
         let l = logits(&model, &mut s, &[1, 2, 3]);
         assert_eq!(l.len(), cfg.unpadded_vocab);
         assert!(l.iter().all(|v| v.is_finite() && v.abs() <= 30.0));
+    }
+
+    /// S10.3: the per-row block residual ([`attention_residual_rows`]) against an F64 reference,
+    /// within a derived bound. With `u = 2^-24`, a state `n`'s score is a dot product over `h`
+    /// times the scale: its error is at most `sigma_n = (h + 1) u scale sum_i |s_ni q_i|` (the dot
+    /// product's `gamma_h`, the scale's rounding). The top is one of the scores, so each
+    /// `s_n - top` errs by at most `sigma_n + sigma_max + u |s_n - top|`, and its `exp` (1 ulp,
+    /// `2u`) carries that as a relative error `eps_n`. The denominator's `n - 1` additions add
+    /// `(n - 1) u` and the division `u`, so `|p_n - exact| <= (2 eps_max + n u) p_n`. The mix's
+    /// products and `n - 1` additions add `(n + 1) u`:
+    /// `|out - exact| <= (2 eps_max + (2 n + 1) u) sum_n p_n |s_n|`.
+    /// The banded position bias (slice 10, S10.1) against its definition in F64: for query `q`
+    /// (position `start + q`) and key `p`, `sum_k rs[(q, h), k] proj[k, d]` at distance
+    /// `d = start + q - p` in `0..extent`, zero at or past it. Each is a sum of `d_rel` products
+    /// among the band product's zero ones; a product rounds once and an exact zero adds without
+    /// rounding, so whatever the summation order `|band - exact| <= gamma_{d_rel} sum_k |rs proj|`
+    /// (`gamma_n = n u / (1 - n u)`). Later keys (`d < 0`, masked by every caller) are zero too.
+    /// Starts at the first tile, inside the extent, at its end and past it; every key, and a
+    /// window's keys that start inside tiles (a flash block of 8).
+    #[test]
+    fn the_banded_bias_is_its_definition() {
+        use burn::tensor::TensorData;
+        use burn_flex::{Flex, FlexDevice};
+        type F = Flex;
+        let dev = FlexDevice;
+        let values = |n: usize, seed: u64| -> Vec<f32> {
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+                })
+                .collect()
+        };
+        let u = f64::from(f32::EPSILON) / 2.0;
+        for (extent, t, hs, start, keys) in [
+            (1024, 64, 2, 0, None),
+            (1024, 32, 3, 32, None),
+            (1024, 96, 2, 992, None),
+            (1024, 64, 2, 2080, None),
+            (
+                1024,
+                64,
+                1,
+                1056,
+                Some((1100..1108).chain(40..48).chain(1100..1160).collect()),
+            ),
+            (8, 32, 4, 64, None),
+        ] {
+            let dr = 16;
+            let len = start + t;
+            let keys: Vec<i64> = keys.unwrap_or_else(|| (0..len as i64).collect());
+            let n = keys.len();
+            let proj_v = values(dr * extent, 7 + extent as u64);
+            let rs_v = values(t * hs * dr, 11 + start as u64);
+            let mut rel = RelProj::<F> {
+                proj: Param::from_tensor(Tensor::from_data(
+                    TensorData::new(proj_v.clone(), [dr, extent]),
+                    &dev,
+                )),
+                rows: None,
+                band: None,
+                band_spread: None,
+                band_diagonal: None,
+            };
+            rel.prepare();
+            let rs = Tensor::<F, 2>::from_data(TensorData::new(rs_v.clone(), [t * hs, dr]), &dev);
+            let start_t =
+                Tensor::<F, 1, Int>::from_data(TensorData::new(vec![start as i64], [1]), &dev);
+            let keys_t = Tensor::<F, 1, Int>::from_data(TensorData::new(keys.clone(), [n]), &dev);
+            let rows = band_rows(start_t, keys_t, t, band_tiles(extent));
+            let got = band_bias(&rel, rs, &rows, [t, hs, n])
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap();
+            assert_eq!(got.len(), hs * t * n);
+            for h in 0..hs {
+                for q in 0..t {
+                    for (i, &p) in keys.iter().enumerate() {
+                        let d = (start + q) as i64 - p;
+                        let g = f64::from(got[(h * t + q) * n + i]);
+                        if !(0..extent as i64).contains(&d) {
+                            assert_eq!(g, 0.0, "extent {extent} start {start} h {h} q {q} key {p}");
+                            continue;
+                        }
+                        let (mut exact, mut mag) = (0.0f64, 0.0f64);
+                        for k in 0..dr {
+                            let x = f64::from(rs_v[(q * hs + h) * dr + k])
+                                * f64::from(proj_v[k * extent + d as usize]);
+                            exact += x;
+                            mag += x.abs();
+                        }
+                        let bound = dr as f64 * u / (1.0 - dr as f64 * u) * mag;
+                        assert!(
+                            (g - exact).abs() <= bound,
+                            "extent {extent} start {start} h {h} q {q} key {p}: {g} vs {exact} (bound {bound})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_rows_block_residual_is_within_its_bound() {
+        use burn::tensor::TensorData;
+        use burn_flex::{Flex, FlexDevice};
+        let dev = FlexDevice;
+        let values = |n: usize, seed: u64| -> Vec<f32> {
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+                })
+                .collect()
+        };
+        let u = f64::from(f32::EPSILON) / 2.0;
+        for (t, h, n, nq, seed) in [
+            (32, 256, 3, 1, 1u64),
+            (64, 2304, 5, 2, 7),
+            (33, 96, 1, 4, 11),
+        ] {
+            // Scores of a few units: inputs scaled so the softmax is neither flat nor one-hot.
+            let q = values(nq * h, seed);
+            let states: Vec<Vec<f32>> = (0..n)
+                .map(|k| {
+                    values(t * h, seed + 1 + k as u64)
+                        .iter()
+                        .map(|x| 2.0 * x)
+                        .collect()
+                })
+                .collect();
+            let qt = Tensor::<Flex, 2>::from_data(TensorData::new(q.clone(), [nq, h]), &dev);
+            let normed: Vec<Tensor<Flex, 3>> = states
+                .iter()
+                .map(|s| Tensor::from_data(TensorData::new(s.clone(), [1, t, h]), &dev))
+                .collect();
+            let got = attention_residual_rows(qt, &normed);
+            let scale = (h as f64).powf(-0.5);
+            for (qi, out) in got.into_iter().enumerate() {
+                let out: Vec<f32> = out.into_data().to_vec().unwrap();
+                for r in 0..t {
+                    let dot = |s: &[f32]| -> (f64, f64) {
+                        (0..h).fold((0.0, 0.0), |(v, a), i| {
+                            let p = f64::from(s[r * h + i]) * f64::from(q[qi * h + i]);
+                            (v + p, a + p.abs())
+                        })
+                    };
+                    let (sc, sig): (Vec<f64>, Vec<f64>) = states
+                        .iter()
+                        .map(|s| {
+                            let (v, a) = dot(s);
+                            (v * scale, (h + 1) as f64 * u * scale * a)
+                        })
+                        .unzip();
+                    let top = sc.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let sig_max = sig.iter().copied().fold(0.0, f64::max);
+                    let eps = (0..n)
+                        .map(|k| {
+                            let x = sig[k] + sig_max + u * (sc[k] - top).abs();
+                            x.exp_m1() + 2.0 * u * x.exp()
+                        })
+                        .fold(0.0, f64::max);
+                    let e: Vec<f64> = sc.iter().map(|x| (x - top).exp()).collect();
+                    let den: f64 = e.iter().sum();
+                    for c in 0..h {
+                        let (want, mag) = (0..n).fold((0.0, 0.0), |(w, m), k| {
+                            let v = f64::from(states[k][r * h + c]);
+                            (w + e[k] / den * v, m + e[k] / den * v.abs())
+                        });
+                        let bound = (2.0 * eps + (2 * n + 1) as f64 * u) * mag;
+                        let have = f64::from(out[r * h + c]);
+                        assert!(
+                            (have - want).abs() <= bound,
+                            "t {t} h {h} n {n} q {qi} row {r} col {c}: {have} against {want}, bound {bound}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

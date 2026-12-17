@@ -61,6 +61,55 @@ pub fn top_k_ids<B: Backend>(x: Tensor<B, 2>, k: usize) -> Tensor<B, 2, Int> {
     idx.narrow(1, 0, k).sort(1)
 }
 
+/// Sigmoid routing with a selection bias (DeepSeek-V3's, Inkling's): the scores
+/// `sigmoid(x weight)` in F32 (`x` `[t, hidden]`, `weight` `[hidden, experts]`), each token's
+/// top `k` by `score + bias` (the bias chooses experts, it does not weight them; [`top_k_ids`],
+/// found once), each weighted by its unbiased score normalised over the `k` (summed in ascending
+/// expert order, `+ 1e-20`) and scaled by `scale`, as `transformers` gathers and normalises them.
+///
+/// The logits are F32, as the reference's (its gate is kept in F32): on the card each a column of
+/// F32 products summed on the SFPU in Flex's order, not the Matrix Unit's product, whose TF32
+/// operands move a logit by about `2^-11` of its size, enough to swap the k-th expert for the next
+/// where their scores are that close.
+pub fn sigmoid_routing<B: Backend>(
+    x: Tensor<B, 2>,
+    weight: Tensor<B, 2>,
+    bias: Tensor<B, 1>,
+    k: usize,
+    scale: f64,
+) -> Routing<B> {
+    let [t, h] = x.dims();
+    let experts = weight.dims()[1];
+    let weight = weight.cast(DType::F32); // [hidden, experts]
+    let x = x.cast(DType::F32);
+    let logits = Tensor::cat(
+        (0..t)
+            .map(|i| (x.clone().narrow(0, i, 1).reshape([h, 1]) * weight.clone()).sum_dim(0))
+            .collect(),
+        0,
+    );
+    let scores = burn::tensor::activation::sigmoid(logits);
+    let chosen = scores.clone() + bias.cast(DType::F32).unsqueeze::<2>();
+    // The choice and its weights as one op where the backend has it, bit for bit these.
+    if let Some((ids, weights)) =
+        burn_tt::top_k_pick_normalize(&chosen, &scores, k, Some(1e-20), Some(scale))
+    {
+        return Routing {
+            ids,
+            weights,
+            experts,
+        };
+    }
+    let ids = top_k_ids(chosen, k);
+    let picked = scores.gather(1, ids.clone());
+    let sum = picked.clone().sum_dim(1).add_scalar(1e-20);
+    Routing {
+        ids,
+        weights: (picked / sum).mul_scalar(scale),
+        experts,
+    }
+}
+
 /// Softmax routing (`Qwen4MoeTextTopKRouter`, and Qwen3's MoE): the probabilities
 /// `softmax(logits)` over the experts in F32, each token's `k` most probable experts
 /// ([`top_k_ids`]), and their probabilities, renormalised to sum to one when `renormalize`
@@ -72,6 +121,16 @@ pub fn softmax_routing<B: Backend>(
 ) -> Routing<B> {
     let experts = logits.dims()[1];
     let probs = softmax(logits.cast(DType::F32), 1);
+    if renormalize {
+        // The choice and its renormalised picks as one op where the backend has it.
+        if let Some((ids, weights)) = burn_tt::top_k_pick_normalize(&probs, &probs, k, None, None) {
+            return Routing {
+                ids,
+                weights,
+                experts,
+            };
+        }
+    }
     let ids = top_k_ids(probs.clone(), k);
     let picked = probs.gather(1, ids.clone());
     let weights = match renormalize {
@@ -296,6 +355,121 @@ pub fn dense_experts<B: Backend>(
     out.expect("a chunk")
 }
 
+/// The fewest rows [`routed_experts`] takes grouped by expert ([`grouped_experts`]); below it, a
+/// row's experts stream once a row. 32, a page's picks: at 32-row chunks the grouped form is 7.1%
+/// faster end to end (slice 9, runs `1797473792` / `1797480906`); [`set_grouped_rows`] for gates
+/// that compare the two forms.
+pub const GROUPED_ROWS: usize = 32;
+
+fn grouped_rows() -> usize {
+    GROUPED_ROWS_NOW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static GROUPED_ROWS_NOW: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(GROUPED_ROWS);
+
+/// Set the fewest rows [`routed_experts`] groups by expert (`usize::MAX`: never), process-wide,
+/// for gates that compare the two forms.
+#[doc(hidden)]
+pub fn set_grouped_rows(rows: usize) {
+    GROUPED_ROWS_NOW.store(rows, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A prompt chunk's routed experts **grouped by expert** (slice 9,
+/// `docs/plans/inkling-codesign-loop/slice-9-grouped-experts.md`; ADR 0008's performance contract):
+/// the card counts each expert's picks and lays them in pages of up to 32
+/// (`burn_tt::route_pages`); each page gathers its tokens' rows of `x` and streams its expert's
+/// `gate`, `up` and `down` once for them all (`burn_tt::matmul_grouped`), where the routed form
+/// streams a token's 8 experts once a token. `down` writes each pick's own partial (its weight
+/// applied before, as the routed form's); a token's partials are then added in its picks' order,
+/// ascending expert id, from F32 zero, and on two cards each card's sum of its own experts' picks
+/// is added over the cards, card 0's first (`burn_tt::sum_cards`). Not the routed form's bits: its
+/// `down` is one chain over a token's 8 blocks. `None` where the card does not take it.
+pub fn grouped_experts<B: Backend>(
+    layout: ExpertLayout,
+    experts: &DenseExperts<B>,
+    x: Tensor<B, 2>,
+    routing: &Routing<B>,
+    act: &dyn Fn(Tensor<B, 2>, Tensor<B, 2>) -> Tensor<B, 2>,
+) -> Option<Tensor<B, 2>> {
+    use burn_tt::Routed;
+    let [t, _] = x.dims();
+    let (k, ff) = (routing.k(), layout.ff);
+    if ff % 32 != 0 || x.dtype() != DType::F32 {
+        return None;
+    }
+    let block = ff / 32;
+    let (gate, up, down) = (experts.gate.val(), experts.up.val(), experts.down.val());
+    let cards = burn_tt::tp::cards_of(&gate);
+    let pages = burn_tt::route_pages(&routing.ids, layout.experts, layout.halves, cards)?;
+    let slots = pages.slots.clone();
+    let p32 = pages.rows.dims()[0];
+    // Each page slot's token row of `x`, and its pick's weight (an unused slot's, the zero
+    // appended at `t k`).
+    let xp = x.select(0, pages.rows.clone());
+    let w = Tensor::cat(
+        vec![
+            routing.weights.clone().reshape([t * k, 1]),
+            Tensor::<B, 2>::zeros([1, 1], (&xp.device(), DType::F32)),
+        ],
+        0,
+    );
+    let wp = w.select(0, pages.picks.clone());
+    let g = burn_tt::matmul_grouped(&xp, &gate, &pages.ids, block, Routed::Columns)?;
+    let u = burn_tt::matmul_grouped(&xp, &up, &pages.ids, block, Routed::Columns)?;
+    let h = act(g, u) * wp;
+    let d = burn_tt::matmul_grouped(&h, &down, &pages.ids, block, Routed::Rows)?;
+    debug_assert_eq!(d.dims()[0], p32);
+    // A token's picks in order (ascending ids): each its partial's row, a pick not on this card
+    // its zero row (the last slot, always unused).
+    let sum = |slots: Tensor<B, 2, Int>| {
+        let mut y: Option<Tensor<B, 2>> = None;
+        for j in 0..k {
+            let rows = slots.clone().narrow(1, j, 1).reshape([t]);
+            let r = d.clone().select(0, rows);
+            y = Some(match y {
+                None => r,
+                Some(s) => s + r,
+            });
+        }
+        y
+    };
+    if layout.halves && cards < 2 {
+        // The two cards' oracle on one: each half's picks summed as its card sums them (the
+        // other half's picks its zero row), then the halves, the first's first.
+        let held = (layout.experts / 2) as i32;
+        let past = routing.ids.clone().greater_equal_elem(held);
+        let unused = (p32 - 1) as i32;
+        let first = slots.clone().mask_fill(past.clone(), unused);
+        let second = slots.mask_fill(past.bool_not(), unused);
+        return Some(sum(first)? + sum(second)?);
+    }
+    burn_tt::sum_cards(&sum(slots)?)
+}
+
+/// `0`: on (the default); `1`: off; `2`: on ([`probe_moe_joined`]).
+static JOINED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether [`routed_experts`] runs a visit's routed `gate` and `up` as one joined op
+/// (`burn_tt::matmul_routed_pair`), bit for bit the two products alone: on, kept on 2026-12-09
+/// (`docs/plans/inkling-vertical-slice.md` 7: -1.67% one card, -1.79% two). Off only through
+/// [`probe_moe_joined`], for gates that compare the two forms.
+pub fn moe_joined() -> bool {
+    JOINED.load(std::sync::atomic::Ordering::Relaxed) != 1
+}
+
+/// Set [`moe_joined`] for this process (`None`: the default, on), for gates that compare the two
+/// forms in one process. Process-wide.
+#[doc(hidden)]
+pub fn probe_moe_joined(on: Option<bool>) {
+    let v = match on {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    JOINED.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The routed form of [`dense_experts`] on the card, or `None` where the card does not take it
 /// (another backend, `ff` not whole tiles, `x` not F32): for each token its routed experts' blocks
 /// (`routing`'s ids) of `experts`' whole matrices read by routed products
@@ -303,7 +477,8 @@ pub fn dense_experts<B: Backend>(
 /// scaled by its weight, `down` over the `k` blocks in ascending expert order. The dense form's
 /// operations on the chosen experts' columns, so the same bits: its unchosen columns are computed
 /// apart and weighted zero, and their zero rows of `down` add exact zeros to the same ascending
-/// chain.
+/// chain. Several tokens (a prompt chunk, a batch) go through each routed product together, up to
+/// `burn_tt::routed_rows_max` at once, each row's bits its own product's.
 pub fn routed_experts<B: Backend>(
     layout: ExpertLayout,
     experts: &DenseExperts<B>,
@@ -318,6 +493,11 @@ pub fn routed_experts<B: Backend>(
         return None;
     }
     let block = ff / 32;
+    if t >= grouped_rows() {
+        if let Some(y) = grouped_experts(layout, experts, x.clone(), routing, act) {
+            return Some(y);
+        }
+    }
     let (gate, up, down) = (experts.gate.val(), experts.up.val(), experts.down.val());
     let (ids, picked) = (&routing.ids, &routing.weights);
     // The halves' layout on one card: the two cards' oracle, each half's experts in turn (its
@@ -339,24 +519,55 @@ pub fn routed_experts<B: Backend>(
         }
         false => vec![ids.clone()],
     };
-    let rows = (0..t)
-        .map(|i| {
-            let xi = if t == 1 {
+    // A chunk's (or a batch's) rows through each routed product at once, as many as one takes
+    // (`burn_tt::routed_rows_max`): row `i` of each is the one-row product of row `i`, bit for bit,
+    // and the activation and weights act element by element, so the same bits as a row at a time
+    // with one op a product (and on two cards one exchange of `down`'s halves) for the rows, not
+    // one a row. One row (decode) is the same ops either way.
+    let at_once = match t > 1 {
+        true => burn_tt::routed_rows_max(&gate),
+        false => 1,
+    };
+    let groups: Vec<(usize, usize)> = (0..t)
+        .step_by(at_once)
+        .map(|r| (r, at_once.min(t - r)))
+        .collect();
+    let rows = groups
+        .iter()
+        .map(|&(r, n)| {
+            let xi = if n == t {
                 x.clone()
             } else {
-                x.clone().narrow(0, i, 1)
+                x.clone().narrow(0, r, n)
             };
-            let wi = picked.clone().narrow(0, i, 1);
+            let wi = picked.clone().narrow(0, r, n);
             let mut sum: Option<Tensor<B, 2>> = None;
             for ids in &halves {
-                let g = burn_tt::matmul_routed(&xi, &gate, ids, [i, k], block, Routed::Columns)?;
-                let u = burn_tt::matmul_routed(&xi, &up, ids, [i, k], block, Routed::Columns)?;
-                let scaled = act(g, u).reshape([1, k, ff]) * wi.clone().reshape([1, k, 1]);
+                let (g, u) = match moe_joined() {
+                    // One joined op: the same bits as the two products.
+                    true => {
+                        let [g, u] = burn_tt::matmul_routed_pair(
+                            &xi,
+                            &gate,
+                            &up,
+                            ids,
+                            [r, k],
+                            block,
+                            Routed::Columns,
+                        )?;
+                        (g, u)
+                    }
+                    false => (
+                        burn_tt::matmul_routed(&xi, &gate, ids, [r, k], block, Routed::Columns)?,
+                        burn_tt::matmul_routed(&xi, &up, ids, [r, k], block, Routed::Columns)?,
+                    ),
+                };
+                let scaled = act(g, u).reshape([n, k, ff]) * wi.clone().reshape([n, k, 1]);
                 let y = burn_tt::matmul_routed(
-                    &scaled.reshape([1, k * ff]),
+                    &scaled.reshape([n, k * ff]),
                     &down,
                     ids,
-                    [i, k],
+                    [r, k],
                     block,
                     Routed::Rows,
                 )?;
@@ -368,7 +579,7 @@ pub fn routed_experts<B: Backend>(
             sum
         })
         .collect::<Option<Vec<_>>>()?;
-    Some(if t == 1 {
+    Some(if rows.len() == 1 {
         rows.into_iter().next().expect("a row")
     } else {
         Tensor::cat(rows, 0)

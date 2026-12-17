@@ -60,6 +60,10 @@ tt-firmware-images.workspace = true
 burn-tt.workspace = true
 tt-ttsim.workspace = true
 tt-kmd.workspace = true
+# The dummy card (`src/plan.rs`): models' traces built without a card. Dev-only, as this crate.
+tt-dummy.workspace = true
+# A plan's reports (`src/plan.rs`).
+serde_json = "1"
 
 [dev-dependencies]
 burn-flex.workspace = true

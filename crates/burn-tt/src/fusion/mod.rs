@@ -191,6 +191,11 @@ fn chain_runs(
             let x = context.handles.get_float_tensor::<TtBackend>(&x);
             cap.to_bits() == fill.to_bits() && crate::ops::float::l2_clip_applies(&x, cap as f32)
         }
+        // Where its knob is on (a plan explored with it on may run after it is turned off); its
+        // input, which an operation before the chain may make, is looked at in `execute_chain`.
+        ChainKind::Softmax => crate::ops::softmax_short(),
+        ChainKind::PickNormalize => crate::ops::pick_normalize(),
+        ChainKind::SumProducts => crate::ops::route_joined(),
         _ => true,
     }
 }
@@ -203,12 +208,71 @@ fn execute_chain(
     context: &mut burn_fusion::stream::Context<TtHandle>,
     execution: &burn_fusion::stream::OrderedExecution<TtFusionRuntime>,
 ) {
-    count(m.kind.name());
     for index in 0..m.lead {
         execution
             .operation_within_optimization(index)
             .execute(&mut context.handles);
     }
+    if matches!(m.kind, ChainKind::Softmax) {
+        // The row must take the one op; else the chain's operations as the stream recorded them.
+        let mut x = global(context, &m.inputs[0]);
+        x.status = burn_ir::TensorStatus::ReadOnly;
+        let x = context.handles.get_float_tensor::<TtBackend>(&x);
+        if !crate::ops::activation::softmax_short_applies(&x) {
+            for index in m.lead..m.num_ops {
+                execution
+                    .operation_within_optimization(index)
+                    .execute(&mut context.handles);
+            }
+            return;
+        }
+    }
+    if matches!(m.kind, ChainKind::PickNormalize) {
+        // Its indices are integers: looked at first, taken only if the one op runs; else the
+        // chain's operations as the stream recorded them.
+        let peek = |context: &mut burn_fusion::stream::Context<TtHandle>, k: usize| {
+            let mut t = global(context, &m.inputs[k]);
+            t.status = burn_ir::TensorStatus::ReadOnly;
+            t
+        };
+        let (x, ids) = (peek(context, 0), peek(context, 1));
+        let x = context.handles.get_float_tensor::<TtBackend>(&x);
+        let ids = context.handles.get_int_tensor::<TtBackend>(&ids);
+        // Converted as `float_add_scalar` and `float_mul_scalar` convert them.
+        let (eps, scale) = (
+            bound.first().map(|&v| v as f32),
+            bound.get(1).map(|&v| v as f32),
+        );
+        let fused = {
+            let _op = crate::report::enter(m.kind.name(), true);
+            crate::ops::pick_normalize_native(&x, &ids, eps, scale)
+        };
+        let Some(result) = fused else {
+            for index in m.lead..m.num_ops {
+                execution
+                    .operation_within_optimization(index)
+                    .execute(&mut context.handles);
+            }
+            return;
+        };
+        count(m.kind.name());
+        // Taken as the stream would take them (a last read frees its handle).
+        let x = global(context, &m.inputs[0]);
+        let _ = context.handles.get_float_tensor::<TtBackend>(&x);
+        let ids = global(context, &m.inputs[1]);
+        let _ = context.handles.get_int_tensor::<TtBackend>(&ids);
+        let out = global(context, &m.out);
+        context
+            .handles
+            .register_float_tensor::<TtBackend>(&out.id, result);
+        for &index in &m.drops {
+            execution
+                .operation_within_optimization(index)
+                .execute(&mut context.handles);
+        }
+        return;
+    }
+    count(m.kind.name());
     let inputs: Vec<_> = m
         .inputs
         .iter()
@@ -260,6 +324,27 @@ fn execute_chain(
             crate::ops::float::float_l2_clip(&inputs[0], eps, scale, cap)
                 .expect("checked by `chain_runs`")
         }
+        // One op, bit for bit the five, or the six with the scale (a bound scalar, converted as
+        // `float_mul_scalar` converts it); [`chain_runs`] has checked it applies.
+        ChainKind::Softmax => {
+            let scale = bound.first().map(|&v| v as f32);
+            let _op = crate::report::enter(m.kind.name(), true);
+            crate::ops::activation::softmax_short_last(&inputs[0], scale)
+                .expect("checked by `chain_runs`")
+        }
+        ChainKind::PickNormalize => unreachable!("run above"),
+        // One op where the separate ones would be SFPU ops on plain F32 and the column fits,
+        // else those ops.
+        ChainKind::SumProducts => {
+            let (x, w) = (&inputs[0], &inputs[1]);
+            let fused = {
+                let _op = crate::report::enter(m.kind.name(), true);
+                crate::ops::sum_products_native(x, w)
+            };
+            fused.unwrap_or_else(|| {
+                TtBackend::float_sum_dim(TtBackend::float_mul(x.clone(), w.clone()), 0)
+            })
+        }
         ChainKind::RmsNorm => {
             let x = &inputs[0];
             let eps = bound[0];
@@ -299,13 +384,51 @@ fn execute_dag(
 ) {
     use burn_backend::TensorMetadata;
     use tt_kernels::sfpu::chain::{self as sfpu_chain, Src};
+    // The ops passed over before the graph run first, as themselves: the graph reads their
+    // results.
+    for index in 0..m.lead {
+        execution
+            .operation_within_optimization(index)
+            .execute(&mut context.handles);
+    }
     let unfused = |context: &mut burn_fusion::stream::Context<TtHandle>| {
-        run_unfused(m.num_ops, context, execution)
+        for index in m.lead..m.num_ops {
+            execution
+                .operation_within_optimization(index)
+                .execute(&mut context.handles);
+        }
     };
-    // Each operand's and link's real shape.
+    // Each operand's and link's real shape: a link of the split view (`[.., k, w]`) computes the
+    // graph's matrix (`[.., k w]`) as it lies.
     let real = |t: &burn_ir::TensorIr| global(context, t).shape.to_vec();
     let input_shapes: Vec<Vec<usize>> = m.inputs.iter().map(real).collect();
-    let link_shapes: Vec<Vec<usize>> = m.links.iter().map(|l| real(&l.out)).collect();
+    let split = m.split.as_ref().map(|(f, v)| (real(f), real(v)));
+    let link_shapes: Vec<Vec<usize>> = m
+        .links
+        .iter()
+        .map(|l| match &split {
+            Some((f, v)) if real(&l.out) == *v => f.clone(),
+            _ => real(&l.out),
+        })
+        .collect();
+    // Column blocks: the split view `[.., k, w]` of `[.., k w]`, `w` whole tiles, each such
+    // operand `[.., k]`. Their tiles a block, else the ops run as themselves.
+    let by = match &split {
+        Some((f, v)) if !m.blocks.is_empty() => {
+            let r = f.len();
+            let ok = r >= 1
+                && v.len() == r + 1
+                && v[..r - 1] == f[..r - 1]
+                && v[r - 1] * v[r] == f[r - 1]
+                && v[r] % 32 == 0
+                && m.blocks.iter().all(|&k| input_shapes[k] == v[..r]);
+            if !ok {
+                return unfused(context);
+            }
+            v[r] / 32
+        }
+        _ => 0,
+    };
     let shape_of = |a: DagSrc| match a {
         DagSrc::Input(k) => &input_shapes[k],
         DagSrc::Link(k) => &link_shapes[k],
@@ -390,9 +513,18 @@ fn execute_dag(
             let out_shape = burn_backend::Shape::from(link_shapes[seg.links.end - 1].clone());
             let args: Vec<crate::TtTensor> = seg.args.iter().map(|&a| value(&values, a)).collect();
             let refs: Vec<&crate::TtTensor> = args.iter().collect();
-            let fused = match seg.links.len() {
-                1 => None,
-                _ => chain_op(seg.kind, &refs, out_shape, &fits),
+            let block_at: Vec<usize> = seg
+                .args
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| matches!(a, Src::Input(k) if m.blocks.contains(k)))
+                .map(|(p, _)| p)
+                .collect();
+            let fused = match (seg.links.len(), block_at.as_slice()) {
+                (1, _) => None,
+                (_, []) => chain_op(seg.kind, &refs, out_shape, &fits),
+                (_, &[p]) => chain_spread_op(seg.kind, &refs, p, by, out_shape, &fits),
+                _ => None,
             };
             match fused {
                 Some(out) => {
@@ -406,7 +538,14 @@ fn execute_dag(
                         let args: Vec<crate::TtTensor> =
                             l.args.iter().map(|&a| value(&values, a)).collect();
                         let refs: Vec<&crate::TtTensor> = args.iter().collect();
-                        values[k] = Some(link_op(l, &refs));
+                        let block = l
+                            .args
+                            .iter()
+                            .position(|a| matches!(a, Src::Input(i) if m.blocks.contains(i)));
+                        values[k] = Some(match (block, &split) {
+                            (Some(p), Some((f, v))) => block_link_op(l, &refs, p, f, v),
+                            _ => link_op(l, &refs),
+                        });
                         count("tt_chain_ops");
                     }
                 }
@@ -419,6 +558,13 @@ fn execute_dag(
             DagSrc::Link(k) => values[k].clone().expect("an output ends a run"),
         };
         let g = global(context, t);
+        // An alias of another shape (the split view's, a column block's) is the value reshaped.
+        let tensor = match burn_backend::TensorMetadata::shape(&tensor) == g.shape {
+            true => tensor,
+            false => {
+                <TtBackend as FloatTensorOps<TtBackend>>::float_reshape(tensor, g.shape.clone())
+            }
+        };
         context
             .handles
             .register_float_tensor::<TtBackend>(&g.id, tensor);
@@ -476,6 +622,150 @@ fn chain_op(
         return None;
     }
     crate::ops::float::float_chain_f32(swapped, &[args[1], args[0]], out)
+}
+
+/// A run of several links as one op on `args` (its result `out`, the graph's matrix) where
+/// `args[p]` is a column-block operand (`[.., k]`, each of its columns a block of `by` tiles of
+/// the others' last dimension): `args[p]` spread on the card
+/// ([`crate::server::spread_cols`]), then the run's chain with it last
+/// ([`crate::server::eltwise_spread`]), bit for bit the run's links over `args[p]` broadcast.
+/// `None` where that does not hold: the caller runs the links.
+fn chain_spread_op(
+    kind: u32,
+    args: &[&crate::TtTensor],
+    p: usize,
+    by: usize,
+    out: burn_backend::Shape,
+    fits: &dyn Fn(u32) -> bool,
+) -> Option<crate::TtTensor> {
+    use burn_backend::TensorMetadata;
+    use tt_kernels::sfpu::chain::{self as sfpu_chain, Chain, Link, Src};
+    let chain = sfpu_chain::get(kind)?;
+    let n = args.len();
+    if !(2..=3).contains(&n) || chain.inputs() != n || chain.reduces().is_some() || by == 0 {
+        return None;
+    }
+    // The column blocks last: the chain with its operands renumbered.
+    let order: Vec<usize> = (0..n).filter(|&k| k != p).chain([p]).collect();
+    let kind = match p == n - 1 {
+        true => kind,
+        false => {
+            let to = |k: usize| order.iter().position(|&o| o == k).expect("an operand");
+            let links = chain
+                .links()
+                .iter()
+                .map(|l| {
+                    let args = l
+                        .args
+                        .iter()
+                        .map(|&a| match a {
+                            Src::Input(k) => Src::Input(to(k)),
+                            a => a,
+                        })
+                        .collect();
+                    Link::new(l.kind, l.scalars(), args)
+                })
+                .collect();
+            sfpu_chain::intern(Chain::new(n, links).ok()?)?
+        }
+    };
+    if !fits(kind) {
+        return None;
+    }
+    let args: Vec<&crate::TtTensor> = order.iter().map(|&k| args[k]).collect();
+    let (whole, blocks) = args.split_at(n - 1);
+    let device = whole[0].device;
+    let plain = |t: &&crate::TtTensor| {
+        t.dtype() == DType::F32
+            && t.storage_format() == crate::storage::StorageFormat::F32
+            && t.device == device
+            && t.is_storable()
+    };
+    let stored = |t: &crate::TtTensor| crate::tensor::stored_dims(&t.shape().to_vec());
+    let dims = stored(whole[0])?;
+    let w = stored(blocks[0])?;
+    let tiles = dims[1] / 32;
+    if !args.iter().all(plain)
+        || !whole.iter().all(|t| t.shape() == out)
+        || dims[1] % 32 != 0
+        || tiles != w[1] * by
+        || w[0] != dims[0]
+        || !crate::server::supports_dram(device)
+        || !matches!(
+            crate::server::elementwise_mode(device),
+            crate::ElementwiseMode::Sfpu
+        )
+    {
+        return None;
+    }
+    let spread_dims = [dims[0].div_ceil(32) * w[1] * 32, 32];
+    let source = crate::ops::plain_dram(blocks[0]);
+    let (spread, _) = crate::server::spread_cols(device, source.buffer.id, spread_dims);
+    drop(source);
+    let drams: Vec<_> = whole.iter().map(|t| crate::ops::plain_dram(t)).collect();
+    let ids: Vec<_> = drams.iter().map(|d| d.buffer.id).collect();
+    let op = tt_kernels::tensor::Eltwise {
+        kind,
+        scalar: 0.0,
+        scalar2: 0.0,
+    };
+    let (id, got) = match n {
+        2 => crate::server::eltwise_spread(device, op, ids[0], Some(spread), None, [by, 0], dims),
+        _ => crate::server::eltwise_spread(
+            device,
+            op,
+            ids[0],
+            Some(ids[1]),
+            Some(spread),
+            [0, by],
+            dims,
+        ),
+    };
+    drop(drams);
+    crate::server::free(device, spread);
+    count("tt_chain_blocks");
+    Some(crate::ops::device_result_shaped(
+        device,
+        id,
+        got,
+        out,
+        DType::F32,
+    ))
+}
+
+/// A column-block link (`args[p]` an operand `[.., k]`) as the ops it stands for: the other
+/// operand (the graph's matrix `f`) reshaped to the split view `v`, `args[p]` to `[.., k, 1]`,
+/// the backend's broadcast op in the link's operand order, and its result reshaped back.
+fn block_link_op(
+    l: &tt_kernels::sfpu::chain::Link,
+    args: &[&crate::TtTensor],
+    p: usize,
+    f: &[usize],
+    v: &[usize],
+) -> crate::TtTensor {
+    let ops = |t: crate::TtTensor, s: &[usize]| {
+        <TtBackend as FloatTensorOps<TtBackend>>::float_reshape(
+            t,
+            burn_backend::Shape::from(s.to_vec()),
+        )
+    };
+    let column: Vec<usize> = v[..v.len() - 1].iter().copied().chain([1]).collect();
+    let shaped: Vec<crate::TtTensor> = args
+        .iter()
+        .enumerate()
+        .map(|(k, &t)| match k == p {
+            true => ops(t.clone(), &column),
+            false => ops(t.clone(), v),
+        })
+        .collect();
+    let (a, b) = (shaped[0].clone(), shaped[1].clone());
+    let y = match l.kind {
+        tt_kernels::kind::ADD => <TtBackend as FloatTensorOps<TtBackend>>::float_add(a, b),
+        tt_kernels::kind::SUB => <TtBackend as FloatTensorOps<TtBackend>>::float_sub(a, b),
+        tt_kernels::kind::MUL => <TtBackend as FloatTensorOps<TtBackend>>::float_mul(a, b),
+        k => panic!("element-wise kind {k:#x} given a column-block operand"),
+    };
+    ops(y, f)
 }
 
 /// One link as the separate op it stands for: a row sum as `sum_dim` over its rows, a broadcast
@@ -675,6 +965,11 @@ impl FusionRuntime for TtFusionRuntime {
             Box::new(ChainFuser::new(&chain::RMS_NORM)),
             Box::new(ChainFuser::new(&chain::MUL_ADD)),
             Box::new(ChainFuser::new(&chain::L2_CLIP)),
+            Box::new(ChainFuser::new(&chain::SOFTMAX)),
+            Box::new(ChainFuser::new(&chain::SCALED_SOFTMAX)),
+            Box::new(ChainFuser::new(&chain::PICK_NORMALIZE)),
+            Box::new(ChainFuser::new(&chain::PICK_RENORMALIZE)),
+            Box::new(ChainFuser::new(&chain::SUM_PRODUCTS)),
         ];
         if chain_fusion() {
             fusers.push(Box::new(DagFuser::default()));

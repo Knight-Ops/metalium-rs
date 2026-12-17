@@ -307,6 +307,155 @@ pub fn accumulate_squares_in_order(first: bool, valid: u32) -> Vec<Instruction> 
     in_order(first, valid, true)
 }
 
+std::thread_local! {
+    static PRODUCTS_REVERSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Gate-only negative control of [`accumulate_products_in_order`]: each four-row group's rows
+/// added last to first on this thread, a reordering the bits must catch (`step324_route`).
+#[doc(hidden)]
+pub fn probe_products_reversed(on: bool) {
+    PRODUCTS_REVERSED.with(|r| r.set(on));
+}
+
+std::thread_local! {
+    static PRODUCTS_LANE_ZERO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Gate-only negative control of [`accumulate_products_of_column`]: lane 0 of the column's load
+/// held whatever the column (the lane's selection lost), on this thread; every column but those at
+/// lane 0 then broadcasts another column's bits, which `step324_route` must catch.
+#[doc(hidden)]
+pub fn probe_products_lane_zero(on: bool) {
+    PRODUCTS_LANE_ZERO.with(|r| r.set(on));
+}
+
+/// Where [`accumulate_products_in_order`] keeps its running sums between inputs: one register's
+/// four lane rows (the tile's four eight-column blocks) at rows 4..8 of the accumulator tile, which
+/// the last input zeroes again (the output's padding).
+const PRODUCTS_ACC: u32 = 4;
+
+/// The column sums of one tile pair's products, in order: `w` at `A_ROW`, `x` a column at `B_ROW`
+/// (its column 0; the other columns are not read), for the tile's first `valid` rows. Bit for bit what `MUL` with `x`
+/// broadcast by column ([`super::ops::Broadcast::Col`]) stores, read back by
+/// [`accumulate_in_order`]: column 0 copied across as `broadcast_col0` copies it (raw bits), each
+/// product `w x` by the same `SFPMUL`, stored to `Dst` as FP32 and loaded back as FP32 (the store's
+/// rounding of a subnormal is the composition's), then added to its column's running sum in the
+/// same order, rows top to bottom.
+///
+/// A four-row group's blocks (each face column's even and odd columns) are multiplied, then
+/// transposed together (`SFPTRANSP`), so one register's lane row `k` holds block `k`'s row `i`
+/// in `L[i]`, and one add a row extends all of the tile's column sums at once: a quarter of
+/// [`accumulate_in_order`]'s transposes and adds, whose sums use one lane row of four. The sums run
+/// at [`PRODUCTS_ACC`] from the `first` input (which zeroes the accumulator tile) to the `last`,
+/// which moves them to row 0 of their blocks, where [`finish`] and the packer read them, and zeroes
+/// rows 4..8 again. `docs/plans/inkling-codesign-loop/slice-1-router.md`.
+pub fn accumulate_products_in_order(first: bool, last: bool, valid: u32) -> Vec<Instruction> {
+    accumulate_products_of_column(first, last, valid, 0)
+}
+
+/// [`accumulate_products_in_order`] with `x`'s column `col` (0..32) broadcast instead of column 0:
+/// a matrix's sums of products with each column of a `[rows, n]` `x` (a router's `t` hidden rows,
+/// transposed), one column a job ([`crate::tensor::sum_products_columns`]). Column `col` is lane
+/// `col % 16 / 2` of each lane row of face `col / 16`'s even (`col` even) or odd columns' loads;
+/// seven rotations with that lane held carry its raw bits to the lane row's other seven, as
+/// `broadcast_col0` carries lane 0's, and they are stored where column 0's broadcast is. Each
+/// product reads only the broadcast bits, so a column's sums are bit for bit column 0's with
+/// that column moved to 0. Column 0 is [`accumulate_products_in_order`]'s program, word for word.
+pub fn accumulate_products_of_column(
+    first: bool,
+    last: bool,
+    valid: u32,
+    col: u32,
+) -> Vec<Instruction> {
+    use super::kernel::B_ROW;
+    assert!(col < 32, "column {col} of a tile");
+    let mut p = Program::with_policy(LoopPolicy::Unrolled);
+    let acc = |r: u32| OUT_ROW + r;
+    // The tile's eight-column blocks, by their offset in a four-row group: register `k` of a
+    // group's loads holds block `k`.
+    let blocks = [0, 2, 16, 18];
+    let regs = [LReg::L0, LReg::L1, LReg::L2, LReg::L3];
+    // Column `col` of `x` across its rows' lanes: `broadcast_col0`'s loads and rotations, its
+    // lane held, stored once a group at column 0's block (every block's rows meet the same `x`).
+    {
+        let bases: Vec<u32> = row_offsets(32)
+            .into_iter()
+            .filter(|o| o % 4 == 0 && o % 32 < 16)
+            .collect();
+        // The load holding column `col`, and its lane in each lane row.
+        let block = if col >= 16 { 16 } else { 0 } + if col % 2 == 1 { 2 } else { 0 };
+        let lane = match PRODUCTS_LANE_ZERO.with(|r| r.get()) {
+            true => 0,
+            false => (col % 16 / 2) as i32,
+        };
+        // `L7` = `2 (lane & 7) - 2 lane`: zero only in the held lane.
+        p.loadi_bits(LReg::L7, 14);
+        p.and(LReg::LANE_X2, LReg::L7, LReg::L7);
+        if lane > 0 {
+            p.iadd_imm(LReg::L7, -2 * lane, LReg::L7);
+        }
+        for batch in bases.chunks(regs.len()) {
+            let regs = &regs[..batch.len()];
+            for (&o, &r) in batch.iter().zip(regs) {
+                p.load(r, Format::Int32, B_ROW + o + block);
+            }
+            p.if_(Cond::Ne0(LReg::L7), |p| {
+                for _ in 0..7 {
+                    for &r in regs {
+                        p.rotate_row(r, r);
+                    }
+                }
+            });
+            for (&o, &r) in batch.iter().zip(regs) {
+                p.store(r, Format::Int32, B_ROW + o);
+            }
+        }
+    }
+    if first {
+        p.for_each_row_group(64, |p, o| p.store(LReg::ZERO, Format::Fp32, acc(o)));
+    }
+    let reversed = PRODUCTS_REVERSED.with(|r| r.get());
+    for g in 0..8u32 {
+        let rows = valid.saturating_sub(4 * g).min(4);
+        if rows == 0 {
+            break;
+        }
+        // The group's rows: tile rows 4g.. in faces 0 and 1 (g < 4), else in faces 2 and 3.
+        let r0 = if g < 4 { 4 * g } else { 32 + 4 * (g - 4) };
+        // `MUL`'s body (`ops::binary_body`), a block at a time: `w` then `x`, FP32 loads, the
+        // product stored; then `accumulate_in_order`'s load of it.
+        p.load(LReg::L4, Format::Fp32, B_ROW + r0);
+        for (&b, &r) in blocks.iter().zip(&regs) {
+            p.load(r, Format::Fp32, A_ROW + r0 + b);
+            p.mul(r, LReg::L4, r);
+            p.store(r, Format::Fp32, A_ROW + r0 + b);
+            p.load(r, Format::Fp32, A_ROW + r0 + b);
+        }
+        p.transpose4();
+        p.load(LReg::L4, Format::Fp32, acc(PRODUCTS_ACC));
+        for i in 0..rows {
+            let i = if reversed { rows - 1 - i } else { i };
+            p.add(LReg::L4, regs[i as usize], LReg::L4);
+        }
+        p.store(LReg::L4, Format::Fp32, acc(PRODUCTS_ACC));
+    }
+    if last {
+        // Block `k`'s sums from lane row `k` to lane row 0 of `L[k]`, the other lane rows zero:
+        // the layout `accumulate_in_order` leaves, which the output's padding rows show.
+        p.load(LReg::L0, Format::Fp32, acc(PRODUCTS_ACC));
+        for &r in &regs[1..] {
+            p.mov(LReg::ZERO, r);
+        }
+        p.transpose4();
+        for (&b, &r) in blocks.iter().zip(&regs) {
+            p.store(r, Format::Fp32, acc(b));
+        }
+        p.store(LReg::ZERO, Format::Fp32, acc(PRODUCTS_ACC));
+    }
+    p.finish()
+}
+
 fn in_order(first: bool, valid: u32, square: bool) -> Vec<Instruction> {
     let mut p = Program::with_policy(LoopPolicy::Unrolled);
     let acc = |r: u32| OUT_ROW + r;
@@ -690,8 +839,10 @@ fn roles_looped(
     use tt_isa::backend::set_gpr;
     use tt_isa::isa::generated::encode;
     let (outputs, per) = (layout.outputs, inputs.len());
-    // A first input, a middle of at least one, a last.
-    if per < 3 || inputs[1..per - 1].iter().any(|p| *p != inputs[1]) {
+    // A first input, then a middle (any number, one program) and a last when there are more:
+    // with one or two inputs, only the outputs repeat (a reduction one or two tiles wide, a
+    // flash combine's blocks: its program would otherwise grow with its rows).
+    if per == 0 || per > 2 && inputs[1..per - 1].iter().any(|p| *p != inputs[1]) {
         return None;
     }
     // Each output's inputs after its first are consecutive slots; its first, and its
@@ -711,7 +862,11 @@ fn roles_looped(
         (
             distance(&|k| input(k, 0))?,
             // From the last input read to the next output's first middle one, a slot back.
-            distance(&|k| input(k, 1))?.checked_sub(per as u64 * TILE_SLOT - TILE_SLOT)?,
+            if per > 1 {
+                distance(&|k| input(k, 1))?.checked_sub(per as u64 * TILE_SLOT - TILE_SLOT)?
+            } else {
+                0
+            },
         )
     } else {
         (0, 0)
@@ -733,9 +888,11 @@ fn roles_looped(
     set(&mut unpack, SLOT_GPR, slot);
     set(&mut unpack, FIRST_GPR, units(input(0, 0)));
     set(&mut unpack, FIRST_STRIDE_GPR, units(first_stride));
-    // The middle steps before it reads: a slot back.
-    set(&mut unpack, MID_GPR, units(input(0, 1)) - slot);
-    set(&mut unpack, GAP_GPR, units(gap));
+    if per > 1 {
+        // The middle steps before it reads: a slot back.
+        set(&mut unpack, MID_GPR, units(input(0, 1)) - slot);
+        set(&mut unpack, GAP_GPR, units(gap));
+    }
     let mut unpack_loops = Vec::new();
     let output_block = unpack.len() as u32;
     let read = |p: &mut Vec<Instruction>, gpr: u32, step: Option<u32>| {
@@ -753,10 +910,14 @@ fn roles_looped(
             count,
         });
     }
-    read(&mut unpack, MID_GPR, Some(SLOT_GPR));
+    if per > 1 {
+        read(&mut unpack, MID_GPR, Some(SLOT_GPR));
+    }
     // On to the next output: written, so stepped after.
     unpack.push(add(FIRST_GPR, FIRST_STRIDE_GPR));
-    unpack.push(add(MID_GPR, GAP_GPR));
+    if per > 1 {
+        unpack.push(add(MID_GPR, GAP_GPR));
+    }
     if outputs > 1 {
         unpack_loops.insert(
             0,
@@ -790,7 +951,9 @@ fn roles_looped(
             count,
         });
     }
-    compute(&mut math, per - 1);
+    if per > 1 {
+        compute(&mut math, per - 1);
+    }
     math.extend_from_slice(finish);
     math.extend(sync::post_after(Unit::Sfpu, s.computed));
     if outputs > 1 {
@@ -836,11 +999,11 @@ fn roles_looped(
     fits.then_some((code, loops))
 }
 
-/// The middle inputs of [`roles_looped`]'s output, `per - 2`, as the counts of
-/// sibling loops each within what one loop counts (`mailbox::loops`).
+/// The middle inputs of [`roles_looped`]'s output, `per - 2` (none for one or two), as the
+/// counts of sibling loops each within what one loop counts (`mailbox::loops`).
 fn middle_counts(per: usize) -> Vec<u32> {
     let most = 1 << tt_isa::mailbox::loops::COUNT_BITS;
-    let mut left = per as u32 - 2;
+    let mut left = (per as u32).saturating_sub(2);
     let mut counts = Vec::new();
     while left > 0 {
         let n = left.min(most);
@@ -848,6 +1011,185 @@ fn middle_counts(per: usize) -> Vec<u32> {
         left -= n;
     }
     counts
+}
+
+/// What a chunked column sum of products needs ([`roles_products`]): two halves of `kq` slots
+/// each for the matrix's tiles and for the column `x`'s, a slot a half for the accumulator the
+/// last chunk packed, and the output's slot. A chunk reads into one half while the last one's
+/// kernel works on the other (`Step::Kernel::half`).
+pub fn products_requirements(kq: usize) -> Requirements {
+    let mut req = Requirements::new(1);
+    let align = tt_isa::dram::ALIGN;
+    req.scratch("products matrix", 2 * kq as u64 * TILE_SLOT, align, 0..1);
+    req.scratch("products column", 2 * kq as u64 * TILE_SLOT, align, 0..1);
+    req.scratch("products prior", 2 * TILE_SLOT, align, 0..1);
+    req.scratch("reduce outputs", TILE_SLOT, align, 0..1);
+    declare_semaphores(&mut req);
+    req
+}
+
+/// Where [`products_requirements`] were placed: half `h`'s matrix and column slots and its prior
+/// accumulator, the output's slot, the semaphores.
+#[derive(Clone, Debug)]
+pub struct ProductsLayout {
+    pub kq: usize,
+    pub w_at: [u64; 2],
+    pub x_at: [u64; 2],
+    pub prior_at: [u64; 2],
+    pub out_at: u64,
+    pub sems: ReduceSemaphores,
+    pub init: Vec<SemaphoreInit>,
+}
+
+impl ProductsLayout {
+    pub fn placed(kq: usize, l1: &crate::l1::Placed) -> ProductsLayout {
+        let half = kq as u64 * TILE_SLOT;
+        let (w, x, prior) = (
+            l1.addr("products matrix"),
+            l1.addr("products column"),
+            l1.addr("products prior"),
+        );
+        ProductsLayout {
+            kq,
+            w_at: [w, w + half],
+            x_at: [x, x + half],
+            prior_at: [prior, prior + TILE_SLOT],
+            out_at: l1.addr("reduce outputs"),
+            sems: ReduceSemaphores {
+                unpacked: l1.semaphore("reduce unpacked"),
+                consumed: l1.semaphore("reduce consumed"),
+                computed: l1.semaphore("reduce computed"),
+                packed: l1.semaphore("reduce packed"),
+            },
+            init: l1.semaphore_init(),
+        }
+    }
+}
+
+/// The program of a chunk's first input when it continues a sum: the accumulator the last chunk
+/// packed raw, unpacked to `A_ROW`, copied to `OUT_ROW` as it lies (`continuation_roles`'s).
+pub fn products_prior() -> Vec<Instruction> {
+    let mut p = Program::new();
+    p.for_each_row_group(64, |p, o| {
+        p.load(LReg::L0, Format::Int32, A_ROW + o);
+        p.store(LReg::L0, Format::Int32, OUT_ROW + o);
+    });
+    p.finish()
+}
+
+/// GPRs [`roles_products`] keeps its addresses in, clear of [`roles_looped`]'s.
+const PRODUCT_W_GPR: u32 = 40;
+const PRODUCT_X_GPR: u32 = 41;
+const PRODUCT_PRIOR_GPR: u32 = 42;
+
+/// The three role programs, and their block repeats, of one chunk of a column sum of products
+/// ([`accumulate_products_in_order`]) staged in half `h` of `layout`: input `n` is the matrix's
+/// tile at slot `n` of the half (unpacked to `A_ROW`) and the column's tile `n` (to `B_ROW`),
+/// both unpacked before the math takes it; with `prior`, a first input before them, the
+/// accumulator at `layout.prior_at[h]` ([`products_prior`]'s program, which is `inputs[0]`). The
+/// accumulator goes to `pack_at`: the output's slot after the last chunk (`finish` run first),
+/// the other half's prior slot after any other (`finish` empty: the accumulator as it lies).
+/// `inputs` as [`roles_code`]'s: a first, a middle repeated, a last.
+pub fn roles_products(
+    layout: &ProductsLayout,
+    h: usize,
+    prior: bool,
+    tiles: &[[u64; 2]],
+    pack_at: u64,
+    inputs: &[Vec<Instruction>],
+    finish: &[Instruction],
+) -> ([Vec<Instruction>; 3], [Vec<crate::code::Loop>; 3]) {
+    use super::kernel::B_ROW;
+    use crate::code::Loop;
+    use crate::datapath::{
+        pack_dest_units, pack_tile_from_dst_gpr, tile_base_units, unpack_datums_to_dst_gpr,
+        TILE_DATUMS,
+    };
+    use tt_isa::backend::set_gpr;
+    let per = inputs.len();
+    assert!(
+        per >= 3 && inputs[1..per - 1].iter().all(|p| *p == inputs[1]),
+        "a first input, a repeated middle, a last"
+    );
+    assert!(layout.w_at[h] % 16 == 0 && layout.x_at[h] % 16 == 0);
+    let slot = tile_base_units(TILE_SLOT);
+    let set = |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(set_gpr(gpr, v).unwrap());
+    let s = layout.sems;
+
+    let mut unpack = thread_config();
+    unpack.extend(clear_unpacker0_adcs());
+    let mut words = ConfigWords::new();
+    tile_unpack_config(&mut words, layout.w_at[h]);
+    unpack.extend(config_program(&words));
+    assert_eq!(tiles.len() + prior as usize, per, "an input a tile pair");
+    // Each input's two tiles where its chunk's reads landed them (`tensor::sum_products_rows`
+    // groups a chunk's reads by channel, so a tile's slot is not its row's): one absolute address
+    // a tile, the role unrolled (a few instructions an input).
+    let read = |p: &mut Vec<Instruction>, gpr: u32, at: u64, row: u32| {
+        // The last unpack done with the register before it moves (as a stepped base waits).
+        p.push(backend::wait_for_unpacker0(Before::CONFIG).unwrap());
+        p.extend(set_gpr(gpr, tile_base_units(at)).unwrap());
+        p.extend(unpack_datums_to_dst_gpr(gpr, None, TILE_DATUMS, row));
+    };
+    if prior {
+        unpack.extend(sync::take(s.consumed, Before::UNPACKER));
+        read(&mut unpack, PRODUCT_PRIOR_GPR, layout.prior_at[h], A_ROW);
+        unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
+    }
+    for &[w, x] in tiles {
+        unpack.extend(sync::take(s.consumed, Before::UNPACKER));
+        read(&mut unpack, PRODUCT_W_GPR, w, A_ROW);
+        read(&mut unpack, PRODUCT_X_GPR, x, B_ROW);
+        unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
+    }
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+
+    let mut math = vec![state_id()];
+    let mut math_loops = Vec::new();
+    let compute = |m: &mut Vec<Instruction>, n: usize| {
+        m.extend(sync::take(s.unpacked, Before::SFPU));
+        if n == 0 {
+            m.extend(sync::take(s.packed, Before::SFPU));
+        }
+        m.extend_from_slice(&inputs[n]);
+        m.extend(sync::post_after(Unit::Sfpu, s.consumed));
+    };
+    compute(&mut math, 0);
+    for count in middle_counts(per) {
+        let middle = math.len() as u32;
+        compute(&mut math, 1);
+        math_loops.push(Loop {
+            start: middle,
+            len: math.len() as u32 - middle,
+            count,
+        });
+    }
+    compute(&mut math, per - 1);
+    math.extend_from_slice(finish);
+    math.extend(sync::post_after(Unit::Sfpu, s.computed));
+
+    let mut pack = vec![state_id()];
+    set(&mut pack, PACK_SLOT_GPR, slot);
+    set(
+        &mut pack,
+        OUT_GPR,
+        pack_dest_units(pack_at + tt_isa::dm::TILE_DATA) - slot,
+    );
+    pack.extend(sync::take(s.computed, Before::PACKER));
+    pack.extend(pack_tile_from_dst_gpr(
+        OUT_GPR,
+        Some(PACK_SLOT_GPR),
+        OUT_ROW,
+    ));
+    pack.extend(sync::post_after(Unit::Packer, s.packed));
+    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    let code = [unpack, math, pack];
+    let loops = [Vec::new(), math_loops, Vec::new()];
+    for t in 0..3 {
+        crate::code::check(&loops[t], code[t].len() as u32)
+            .unwrap_or_else(|e| panic!("role {t} of a product chunk: {e:?}"));
+    }
+    (code, loops)
 }
 
 /// A sum over rows too long for one run, in chunks of [`ROW_CHUNK`] row
@@ -1104,6 +1446,31 @@ mod tests {
                         "{op:?} {axis:?} {outputs}: stored words {sizes:?}"
                     );
                 }
+            }
+        }
+        // One or two inputs an output (a reduction one or two tiles wide, a flash combine's
+        // blocks): only the outputs repeat, and past two outputs the stored words do not grow
+        // with them (unrolled, watched growing: 6,880 bytes on a unit at 768 rows of 4 columns,
+        // 73,424 at 24,576).
+        for (op, axis) in [
+            (ReduceOp::Sum, Axis::Cols),
+            (ReduceOp::Max, Axis::Cols),
+            (ReduceOp::Sum, Axis::Rows),
+        ] {
+            for per in [1, 2] {
+                let mut sizes = Vec::new();
+                for outputs in [2, 5, 24, 40] {
+                    let layout = plan_layout(outputs, per).unwrap();
+                    let (inputs, fin) = math_programs(op, axis, per, 7);
+                    let what = format!("{op:?} {axis:?}, {outputs} outputs of {per}");
+                    let input =
+                        |k: usize, n: usize| layout.in_at + (k * per + n) as u64 * TILE_SLOT;
+                    sizes.push(compare(&what, &layout, &inputs, &fin, &input));
+                }
+                assert!(
+                    sizes.windows(2).all(|w| w[0] == w[1]),
+                    "{op:?} {axis:?}, {per} an output: stored words {sizes:?}"
+                );
             }
         }
         // A continuation's chunk: the prior's copy first, then its tiles, outputs

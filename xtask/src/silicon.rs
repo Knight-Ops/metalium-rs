@@ -189,6 +189,13 @@ const LONG: &[(&str, u64)] = &[
         1800,
     ),
     ("silicon_serve::inkling_serves_on_two_cards", 9000),
+    // Inkling 2 Mini's decode bench (docs/plans/inkling-loop.md): on two cards under `--profile`,
+    // a plan pass and a planned capture a trace, 1,007 s (`1796757350`); a run killed at its limit
+    // mid-capture wedges both cards' uploads until a reset.
+    ("silicon_bench_models::inkling_traced_generation", 1800),
+    // Qwen4-35B-A3B's decode bench (docs/plans/qwen4-loop.md): a load of ~110 s and a build of
+    // ~215 s on two cards, more under `--profile`.
+    ("silicon_bench_models::qwen4_traced_generation", 3600),
     // T5 (cards 0 and 1): Inkling 2 Mini loaded and traced twice (BFP4 on card 0, then on both),
     // or with BFP8 experts on both after burn-flex's emulated teacher-forced run.
     (
@@ -211,6 +218,16 @@ const LONG: &[(&str, u64)] = &[
     (
         "step305_qwen4::the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_them",
         1200,
+    ),
+    // Phase 6's QSA past the dense range (a 64-token budget, a 100-token prompt): eagerly, and
+    // traced under the performance contract.
+    (
+        "step305_qwen4::past_the_dense_range_the_first_four_layers_select_on_the_card_as_on_flex",
+        1800,
+    ),
+    (
+        "step305_qwen4::past_the_dense_range_the_first_four_layers_trace_their_selection_as_flex_emulates_it",
+        1800,
     ),
     // G0's model-scale gate: the 1.7B's traced build (~10 min on card 0, `1795884839`'s first build
     // 635 s) and Qwen3.5-4B's first four layers, each capture's graph checked against its oracle.
@@ -238,10 +255,33 @@ const LONG: &[(&str, u64)] = &[
         1200,
     ),
     ("step278_inkling::the_pretrained_prelude_runs_on_the_card_as_on_flex", 300),
+    // Inkling's timed decode, eager and on fusion: 199.8 s and 173.3 s on card 0 (`1796750635`);
+    // the default 120 s timed the first out with gates run without `--include-ignored`
+    // (`1796767647`, 2026-12-08).
+    ("step278_inkling::decode_timed", 600),
+    ("step278_inkling::decode_timed_fusion", 600),
+    // Its model traced on fusion against HuggingFace: 681 s on card 0 (`1796751952`).
+    (
+        "step278_inkling::the_model_traced_on_fusion_agrees_with_transformers",
+        1200,
+    ),
     (
         "step278_inkling::the_model_traced_under_the_performance_contract_agrees_with_transformers",
         2400,
     ),
+    // Its BFP8 experts eagerly against HuggingFace: 714 s on card 0 (`1796753374`); the default
+    // 120 s timed it out (`1796793341`, 2026-12-09).
+    (
+        "step278_inkling::the_model_with_bfp8_experts_agrees_with_transformers_eagerly",
+        1500,
+    ),
+    // Its trace-footprint probe: 843 s on card 0 (`1796750635`); the default 120 s timed it out
+    // (`1796809477`, 2026-12-09).
+    ("step278_inkling::trace_footprint", 1500),
+    // The two-card context probe builds a generator a cache length (its doc gives 7,200 s); run
+    // without the flag, the default timed it out mid-run and the next run hung (`1796828813`,
+    // 2026-12-09).
+    ("silicon_tp_inkling::probe_context_capacity_on_two_cards", 7200),
     (
         "step263_qwen35_traced::traced_generation_equals_the_eager_one_and_agrees_with_flex",
         1000,
@@ -508,6 +548,8 @@ pub const SMOKE: &[&str] = &[
     "step280_routed_matmul::",
     // Attention with a bias and sinks as one op (inkling-speed.md phase 3).
     "step281_attention_sinks::",
+    // Flash-style attention's block part as one op, decode and chunk rows (slice-8-attention.md).
+    "step332_attention_flash::",
     // An L2 clip as one op on `Tt` (inkling-speed.md phase 4b).
     "step282_l2_clip::",
     // Element-wise chains as single ops on `Tt` (kernel-ceiling-and-l2-graph.md G2.1).
@@ -556,6 +598,16 @@ pub const SMOKE: &[&str] = &[
     "step296_dp_ethernet::",
     // A batch selected on the card from a resident dataset (`burn_tt::resident`).
     "step300_resident_batch::",
+    // A decode step's keys and values, a head a row, written into a position-major cache's row by
+    // one segment scatter, no repack (inkling-loop.md C6).
+    "step309_kv_write_segments::",
+    // A short convolution's state advanced in place by one row run write, no write-back
+    // (inkling-loop.md C8); its two-card test is ttsim's only.
+    "step318_short_conv::",
+    // A router's scores as one op (docs/plans/inkling-codesign-loop/slice-1-router.md L1): bit for
+    // bit the product then the sum over rows; a reordered sum caught; each way's time; a router's
+    // `t` rows as one op, a column each (qwen4-loop.md Q4), a lost lane caught.
+    "step324_route::products::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",
     "step174_trace_footprint::",

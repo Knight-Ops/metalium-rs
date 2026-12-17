@@ -129,6 +129,11 @@ pub mod trace_mode {
     /// runs inside the window, and disarms it for the others, through NC's own [`super::TRACE`]
     /// word (`Mover::NC.at(TRACE)`), whose mode bits stay zero: NC never stamps.
     pub const NC_LOG: u32 = 1 << 9;
+    /// Flag, with `OPS`: B also stamps each stamped barrier's phases
+    /// (`crate::mailbox::trace::RELEASE`): its arrival issued and landed, and the release, from
+    /// unit 0's sight of the count through its multicast to each unit's sight of the release.
+    /// The profile mode's release detail (`tt_kernels::profile_mode::Detail::Release`).
+    pub const RELEASE: u32 = 1 << 10;
 
     /// Is an entry headed by `op` stamped in `OPS` mode?
     pub const fn ops_stamped(op: u32) -> bool {
@@ -310,8 +315,8 @@ pub const BARRIER_RECTS_MAX: u32 = 8;
 const _: () = assert!(BARRIER_RECTS + 4 + BARRIER_RECTS_MAX as u64 * 8 <= RESERVED_ENDPOINTS);
 /// Reserved: 512 bytes of B's mailbox page that held the endpoint bitmap of the host-encoded reads'
 /// card-side guard, retired on 2026-11-28 with the fast read mode (`fast-reads`,
-/// `docs/learnings/failed-approaches.md`). Left in place so that nothing after it moves; free for
-/// a new use.
+/// `docs/learnings/failed-approaches.md`). Left in place so that nothing after it moves; its first
+/// word is [`SPLIT_EARLY`], the rest free for a new use.
 pub const RESERVED_ENDPOINTS: u64 = MAILBOX_BASE + 0x200;
 /// The end of [`RESERVED_ENDPOINTS`].
 pub const RESERVED_ENDPOINTS_END: u64 = RESERVED_ENDPOINTS + 0x200;
@@ -412,9 +417,35 @@ const _: () = assert!(TRACE_PROGRESS + 4 <= READ_FAST);
 pub const CAPS: u64 = MAILBOX_BASE + 0xEC;
 const _: () = assert!(READ_FAST + 4 <= CAPS);
 
-// `MAILBOX_BASE + 0xF0` is reserved: the key of the host-encoded reads' checksum, retired on
-// 2026-11-28 with the fast read mode (`fast-reads`). Nothing writes or reads it.
-const _: () = assert!(CAPS + 4 <= MAILBOX_BASE + 0xF0);
+/// Host -> RISCV B: 1 splits each barrier in two (on by default, kept 2026-12-09,
+/// `docs/plans/inkling-loop.md` P0): B arrives at an `op::BARRIER` at once and waits for it only
+/// before the first later entry that is not its own control ([`split_early`]), so the next op's
+/// start (a pair's start, its reader chunk's fetch and patch, the roles' descriptors and launch)
+/// runs under the barrier's release. The coordinator checks its counter between those entries and
+/// releases as soon as it can. Anything else is off. Read at the start of every list; NC and the
+/// `profile` image ignore it (its stamps would time the next op's start as the barrier's). (Until
+/// 2026-11-28 the word was the key of the host-encoded reads' checksum.)
+pub const SPLIT_BARRIERS: u64 = MAILBOX_BASE + 0xF0;
+const _: () = assert!(CAPS + 4 <= SPLIT_BARRIERS);
+
+/// Mover -> host, RISCV B with [`SPLIT_BARRIERS`] on: how many entries it ran between arriving at
+/// a barrier and waiting for it (wrapping; the host zeroes it as the mover starts). For gates.
+pub const SPLIT_EARLY: u64 = RESERVED_ENDPOINTS;
+
+/// Whether an entry headed by `w` may run on RISCV B between its arrival at a barrier and its wait
+/// for it ([`SPLIT_BARRIERS`]): it touches nothing another unit can see or still uses. A role
+/// mailbox word (`POKE`, `POKE_RUN`), the roles' generation (`LAUNCH`: a kernel reads only what B
+/// moved before the barrier or pushes after the wait, and writes L1 only once an input pushed after
+/// the wait has reached it: every kernel has one), a pad (`WAIT` without the prefetch), and a
+/// pair's start (`PAIR_CALL`: its dataflow words, its reader chunk fetched from the stream and
+/// patched, NC told only once B has waited). Everything else waits first.
+pub const fn split_early(w: &[u32; 8]) -> bool {
+    matches!(
+        w[0],
+        op::LAUNCH | op::POKE | op::PAIR_CALL | record::POKE_RUN
+    ) || (w[0] == op::WAIT && w[1] == 0)
+}
+
 /// Host -> mover: which ops of a list are stamped while [`TRACE`] is on, `lo | hi << 16`: only the entries
 /// run while `lo <= barriers < hi`, `barriers` counting the `BARRIER` entries the outermost list has run
 /// so far (each op of a multi-unit list ends in one, so it is the op's index). `hi == 0` stamps every
@@ -537,8 +568,12 @@ pub mod op {
     pub const CHECK_FLAGS: u32 = 0x48;
     /// B selects one datum per row using resident I32 indices. All three slots
     /// are in L1: `[INDEX_PICK, indices, source, output, bound, first, rows,
-    /// datum_bytes]`. Source holds a 32-column chunk beginning at `first`.
-    /// Indices outside `0..bound` report DOMAIN before any indexed access.
+    /// flags]`, `flags` built by [`index_pick_flags`]: the datum's bytes (2 or 4),
+    /// the index columns `n` (column `c` of the indices picks into column `c` of
+    /// the output; 0 is 1) and the source's tiles `t` (0 is 1), consecutive slots
+    /// of the datum's tile holding columns `first..first + 32 t`. Indices outside
+    /// `0..bound` report DOMAIN before any indexed access; an index outside the
+    /// source's columns picks nothing.
     pub const INDEX_PICK: u32 = 0x49;
     /// Retired: `READ_ENCODED`, a GDDR read the host encoded and the card trusted on a checksum,
     /// deleted on 2026-11-28 with the fast read mode (`fast-reads`,
@@ -1090,6 +1125,12 @@ pub enum Transform {
     BroadcastCol0,
 }
 
+/// [`op::INDEX_PICK`]'s last word: a datum of `bytes` (2 or 4), `columns` index columns and
+/// `tiles` source tiles (each 1..=32).
+pub const fn index_pick_flags(bytes: u32, columns: u32, tiles: u32) -> u32 {
+    bytes | columns << 8 | tiles << 16
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Entry {
     IndexPick {
@@ -1100,6 +1141,10 @@ pub enum Entry {
         first: u32,
         rows: u32,
         bytes: u32,
+        /// Index columns, each picking into the output's same column (1..=32).
+        columns: u32,
+        /// The source's consecutive tiles (1..=32).
+        tiles: u32,
     },
     CopyWords {
         src: u32,
@@ -1420,21 +1465,30 @@ impl Entry {
             });
         }
         if w[0] == op::INDEX_PICK {
+            let (bytes, columns, tiles) = (
+                w[7] & 0xff,
+                ((w[7] >> 8) & 0xff).max(1),
+                ((w[7] >> 16) & 0xff).max(1),
+            );
             if w[4] == 0
                 || w[4] > i32::MAX as u32
                 || w[5] >= w[4]
                 || w[5] % 32 != 0
                 || w[6] == 0
                 || w[6] > 32
-                || !matches!(w[7], 2 | 4)
+                || !matches!(bytes, 2 | 4)
+                || columns > 32
+                || tiles > 32
+                || w[7] >> 24 != 0
             {
                 return Err(error::LENGTH);
             }
-            for (at, len) in [
-                (w[1], TILE_SLOT),
-                (w[2], if w[7] == 2 { BF16_TILE_SLOT } else { TILE_SLOT }),
-                (w[3], if w[7] == 2 { BF16_TILE_SLOT } else { TILE_SLOT }),
-            ] {
+            let slot = if bytes == 2 {
+                BF16_TILE_SLOT
+            } else {
+                TILE_SLOT
+            };
+            for (at, len) in [(w[1], TILE_SLOT), (w[2], slot * tiles as u64), (w[3], slot)] {
                 if at % 64 != 0
                     || (at as u64) < crate::l1::LISTED.base
                     || at as u64 + len > crate::l1::LISTED.end
@@ -1449,7 +1503,9 @@ impl Entry {
                 bound: w[4],
                 first: w[5],
                 rows: w[6],
-                bytes: w[7],
+                bytes,
+                columns,
+                tiles,
             });
         }
         if w[0] == op::RELEASED {
@@ -2643,6 +2699,9 @@ mod tests {
                 (6, 0),
                 (6, 33),
                 (7, 1),
+                (7, index_pick_flags(bytes, 33, 1)),
+                (7, index_pick_flags(bytes, 1, 33)),
+                (7, bytes | 1 << 24),
             ] {
                 let mut invalid = valid;
                 invalid[field] = value;
