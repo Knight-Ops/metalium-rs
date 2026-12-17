@@ -62,8 +62,9 @@ usage: cargo xtask plan-fit --plan <dir> --profile <dir> [--out <file>]
   of their (label, what), since a profiled build merges barriers a little
   differently and a profile samples windows of a trace. Each op class (its first
   list's name) is fitted by itself, its median span against 1, its entries on the
-  busiest unit, its KB through GDDR and L1 to L1 on the busiest unit and its
-  MFLOPs, by non-negative least squares; every op pooled is the fallback (class
+  busiest unit's stream, its KB through GDDR and L1 to L1 on the busiest unit,
+  its MFLOPs and its mover entries (PAIR reads and writes) on the busiest unit,
+  by non-negative least squares; every op pooled is the fallback (class
   `*`). Writes the classes as TT_PLAN_COST reads them (default <plan>/cost.txt)
   and prints the joins, each trace's sums (card, fit, the plan's estimate) and the
   classes the fit misses most. The plan must be of the profiled build (commit,
@@ -524,19 +525,19 @@ usage: cargo xtask plan-estimate --cost <file> <plan dir>...
   ops of classes the fit did not see are counted per plan.";
 
 /// A `plan-fit` file's classes (`tt_tests::plan::CostModel::parse`'s `class` lines).
-fn cost_classes(text: &str) -> Result<BTreeMap<String, [f64; 5]>, String> {
+fn cost_classes(text: &str) -> Result<BTreeMap<String, [f64; FEATURES]>, String> {
     let mut out = BTreeMap::new();
     for line in text.lines().map(str::trim) {
         let Some(rest) = line.strip_prefix("class ") else {
             continue;
         };
-        let mut f = rest.splitn(6, ' ');
-        let mut c = [0.0; 5];
+        let mut f = rest.splitn(7, ' ');
+        let mut c = [0.0; FEATURES];
         for v in &mut c {
             *v = f
                 .next()
                 .and_then(|v| v.parse().ok())
-                .ok_or_else(|| format!("`{line}`: five coefficients first"))?;
+                .ok_or_else(|| format!("`{line}`: six coefficients first"))?;
         }
         let name = f.next().filter(|n| !n.is_empty());
         out.insert(
@@ -748,15 +749,19 @@ fn op_class(what: &str) -> &str {
     what.split(" + ").next().unwrap_or(what)
 }
 
+/// How many features a class is fitted on.
+const FEATURES: usize = 6;
+
 /// The features a class is fitted on (`tt_tests::plan::ClassCost::features`): 1, entries on the
-/// busiest unit, KB through GDDR on it, KB L1 to L1 on it, MFLOPs.
-fn class_features(op: &Json) -> [f64; 5] {
+/// busiest unit's stream, KB through GDDR on it, KB L1 to L1 on it, MFLOPs, mover entries on it.
+fn class_features(op: &Json) -> [f64; FEATURES] {
     [
         1.0,
         op.get("entries_busiest").num(),
         op.get("unit_bytes_busiest").num() / 1e3,
         op.get("l1_bytes_busiest").num() / 1e3,
         op.get("flops").num() / 1e6,
+        op.get("moves_busiest").num(),
     ]
 }
 
@@ -828,7 +833,7 @@ pub fn fit(args: impl Iterator<Item = String>) -> Result<(), String> {
             .map(|&i| class_features(joined[i].op).to_vec())
             .collect();
         let b: Vec<f64> = ix.iter().map(|&i| joined[i].span_us).collect();
-        nnls(&a, &b, 5)
+        nnls(&a, &b, FEATURES)
     };
     let predict = |x: &[f64], op: &Json| {
         class_features(op)
@@ -859,7 +864,7 @@ pub fn fit(args: impl Iterator<Item = String>) -> Result<(), String> {
         "# cargo xtask plan-fit --plan {} --profile {}\n\
          # {} ops joined by sequence; {} classes: rms {:.2} us of a mean span {mean:.2} us, \
          R^2 {:.3} (pooled alone: R^2 {:.3})\n\
-         # class <intercept_us> <entry_us> <unit_kb_us> <l1_kb_us> <mflop_us> <name>\n",
+         # class <intercept_us> <entry_us> <unit_kb_us> <l1_kb_us> <mflop_us> <move_us> <name>\n",
         plan.display(),
         profile.display(),
         joined.len(),
@@ -870,8 +875,8 @@ pub fn fit(args: impl Iterator<Item = String>) -> Result<(), String> {
     );
     let class_line = |name: &str, x: &[f64]| {
         format!(
-            "class {:.6} {:.6} {:.6} {:.6} {:.6} {name}\n",
-            x[0], x[1], x[2], x[3], x[4]
+            "class {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {name}\n",
+            x[0], x[1], x[2], x[3], x[4], x[5]
         )
     };
     text += &class_line("*", &pooled);
