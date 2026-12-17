@@ -59,6 +59,7 @@ fn main() -> ExitCode {
         Some("plan") => plan::run(args),
         Some("plan-diff") => plan::diff(args),
         Some("plan-fit") => plan::fit(args),
+        Some("plan-estimate") => plan::estimate(args),
         Some("fw-size") => fw_size::run(args),
         Some("pipeline-report") => pipeline_report::run(args),
         Some(other) => Err(format!("unknown task `{other}`\n\n{USAGE}")),
@@ -137,6 +138,8 @@ tasks:
                           two plans op by op, then each trace's totals
   plan-fit --plan <dir> --profile <dir>
                           fit a plan's cost estimate to a card profile's ops.tsv
+  plan-estimate --cost <file> <plan>...
+                          plans' traces estimated with a plan-fit file, side by side
   fw-size [options]       each firmware image's bytes against its slot in every
                           shipped feature set, and the B mover's hot path;
                           `cargo xtask fw-size --help`
