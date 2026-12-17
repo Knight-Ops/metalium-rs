@@ -1,9 +1,11 @@
 # Slice 10: attention's piecewise work out of the prefill trace (spec, 2026-12-17)
 
-Status: **spec, awaiting the owner's sign-off.** The owner asked for it on 2026-12-17 ("yes, write the slice-10 spec"),
-after slice 9's chunks of 128-512 rows failed to build because their traces were too large. Crates: `tt-models` (the
-position bias, the flash combine, the block attention residual), `tt-kernels` (the attention ops' banded bias operand;
-in scope under the 2026-12-11 rule), and, only if D1 says so, `tt-isa` and `tt-firmware` (a looped copy record).
+Status: **approved 2026-12-17** (owner: "Go ahead, defer D1 for now, prefill chunks at tile size is fine (which is
+32) we can always pad if needed"). D1 deferred: no new mover record in this slice. D2: the band applies to prefill
+chunks starting at multiples of 32; a chunk that does not is padded to the tile rather than given a second path where
+that is simpler. Asked for on 2026-12-17 after slice 9's chunks of 128-512 rows failed to build because their traces
+were too large. Crates: `tt-models` (the position bias, the flash combine, the block attention residual) and
+`tt-kernels` (the attention ops' banded bias operand; in scope under the 2026-12-11 rule).
 
 ## Why
 

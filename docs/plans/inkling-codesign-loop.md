@@ -51,7 +51,7 @@ Update this block at every step. It is the first thing a resumed session reads.
   approved 2026-12-16) measured at 32-row chunks: prefill **-7.1%** (1,016 tokens 28.56 s against 30.74 s,
   `1797473792` / `1797480906`), decode unchanged, agreement held; the grouped build's barrier analysis fixed
   (`627d925`). Chunks of 128-512 rows do not fit: a trace's entries grow with rows (5.76 GB a card at 32 rows), most
-  of them attention's piecewise layout work. **Slice 10 spec written, awaiting sign-off**
+  of them attention's piecewise layout work. **Slice 10 approved 2026-12-17**
   ([slice-10-trace-entries.md](inkling-codesign-loop/slice-10-trace-entries.md)): the position bias as a band, the
   flash combine over the blocks as they lie, the block attention residual without per-position products; a looped
   copy record (D1) deferred. Next: slice 9 lands at 32-row chunks (knob removed, landing gates).
@@ -337,6 +337,8 @@ At most 3-5 cards after each landed slice. Stop Phase B after 2 consecutive kill
 | 2026-12-12 | Slice 3 (`gate-cat`), `burn-tt` and `tt-kernels` | Approved ("go ahead with slice 3") |
 | 2026-12-12 | Slice 4 (`mix-softmax`), `tt-kernels` and `burn-tt` | Approved ("go ahead with slice 4") |
 | 2026-12-15 | Slice 7 (N6, N4c, DSpark's chunk path) | No spec sign-off needed: measure, and implement what clears the gates (any crates). Result: the fresh start kept (prefill -5.48%), N6 and the chunk plan re-split killed, N4c not built |
+| 2026-12-16 | Slice 9 (`grouped-experts`): prefill experts grouped by expert, big chunks; D1 (A) | Approved ("I approve the spec"); bit for bit dropped for the performance contract (ADR 0008) |
+| 2026-12-17 | Slice 10 (`trace-entries`): the bias as a band, the flash combine, the block residual | Approved ("Go ahead, defer D1 for now, prefill chunks at tile size is fine (which is 32) we can always pad if needed"): no new mover record; the band for chunks at multiples of 32, padding otherwise |
 | 2026-12-15 | Verification protocol | Two cards decide (one card keeps `step278` for correctness, no timing ABBA); `abba` stops after B A when the delta is 0.3 ms from both lines; prefill in the same runs; at most one probe an item; gate set `slice` (`step278`, `silicon_tp_inkling`, Qwen4's four layers) per landed slice, conformance / MNIST / serving only when their area changes, `full` daily and before a merge. In `PROMPT.md`, `loop.toml` and `perfloop.py` |
 | 2026-12-15 | Batching | Verification takes far longer than implementation: batch improvements a slice. Slice 7 = N6 + N4c + DSpark's priorities (the 8-row chunk/verify path); one combined ABBA a configuration, leave-one-out only for an item whose structural gate fails or when the batch misses its summed prediction |
 | 2026-12-15 | Second workloads | Qwen3.5-4B dropped from the loop's checks ("Qwen 4 and Inkling 2 mini are the priorities at this point"); Qwen4's four layers stay |
