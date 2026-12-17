@@ -434,7 +434,7 @@ impl TracedInference {
             .ok_or_else(|| TtError::Device("a trace needs at least one input tensor".into()))?
             .device;
         // The refused capture's own failures (the op refused, and any after it) are forgotten
-        // with it: the retry takes the whole graph again.
+        // with it (`capture_pass`): the retry takes the whole graph again.
         let (mut cleared, mut spread) = (false, false);
         loop {
             let before = server::run(device, |_, ids| ids.first_failure());
@@ -480,7 +480,30 @@ impl TracedInference {
     }
 
     /// One capture of `f`, as `pass` says. `None` if planned and there is no plan to apply.
+    ///
+    /// A refused capture kept nothing, so the failures recorded while it ran (the op refused, and
+    /// any after it) go with it: the caller has the error and the attachment stays usable (a
+    /// retry, or a generator's smaller chunks, after an exchange past its sender's descriptors).
     fn capture_pass(
+        inputs: &[&TtTensor],
+        state: &[&TtTensor],
+        f: impl FnOnce() -> (Vec<TtTensor>, Vec<(TtTensor, TtTensor)>),
+        pass: Pass,
+    ) -> Result<Option<(Self, Vec<server::OutputPayload>)>, TtError> {
+        let Some(device) = inputs.first().map(|t| t.device) else {
+            return Err(TtError::Device(
+                "a trace needs at least one input tensor".into(),
+            ));
+        };
+        let before = server::run(device, |_, ids| ids.first_failure());
+        let got = Self::capture_pass_once(inputs, state, f, pass);
+        if got.is_err() {
+            server::run(device, move |_, ids| ids.forget_failures_since(before));
+        }
+        got
+    }
+
+    fn capture_pass_once(
         inputs: &[&TtTensor],
         state: &[&TtTensor],
         f: impl FnOnce() -> (Vec<TtTensor>, Vec<(TtTensor, TtTensor)>),
@@ -1094,6 +1117,11 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
         trace.set_name(format!("{key:?}"));
         self.traces.insert(key, trace);
         Ok(first)
+    }
+
+    /// Take the trace keyed `key` out of the set (dropped, it is released).
+    pub fn remove(&mut self, key: K) -> Option<TracedInference> {
+        self.traces.remove(&key)
     }
 
     /// The trace keyed `key`.

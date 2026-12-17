@@ -3880,6 +3880,153 @@ where
         }
         Ok(out)
     }
+    fn route_pages(
+        &mut self,
+        ids: BufferId,
+        experts: usize,
+        halves: bool,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        if !halves || experts % 2 != 0 {
+            return Err(TtError::unsupported(format!(
+                "tensor parallelism: a route table over {experts} experts not dealt by expert \
+                 (their halves layout)"
+            )));
+        }
+        // Each card's table of its own experts: ids local to its half (`E` = `held` a pick on
+        // the other card), unused pages naming its zero block.
+        let held = experts / 2;
+        let local = self.local_ids(ids, held)?;
+        let mut r: [Vec<(BufferId, [usize; 2])>; 2] = [Vec::new(), Vec::new()];
+        for c in 0..2 {
+            let s = self.mesh.card(c);
+            match self.bufs[c].route_pages(
+                s,
+                local[c],
+                held,
+                tt_kernels::route::Unused::ZeroBlock,
+                None,
+            ) {
+                Ok(p) => r[c] = p,
+                Err(e) => {
+                    if c == 1 {
+                        for &(i, _) in &r[0] {
+                            self.bufs[0].free(self.mesh.card(0), i);
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let made = intern(format!("the route table of each card's {held} experts"));
+        let mut out = Vec::with_capacity(4);
+        for (a, b) in r[0].iter().zip(&r[1]) {
+            let id = self.name(Placed::Local(Local {
+                ids: [a.0, b.0],
+                made,
+            }));
+            out.push((id, a.1));
+        }
+        Ok(out)
+    }
+    fn sum_cards(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+        let Some(Placed::Local(l)) = self.placed.get(&a).cloned() else {
+            return Err(TtError::unsupported(
+                "tensor parallelism: the cards' sum of a tensor that is not each card's own",
+            ));
+        };
+        let t0 = self.bufs[0].operand(l.ids[0])?;
+        let (m, n) = (t0.rows, t0.cols);
+        if t0.elem != Elem::F32 {
+            return Err(TtError::unsupported(format!(
+                "tensor parallelism: the cards' sum of {:?} partials (F32 only)",
+                t0.elem
+            )));
+        }
+        // Each card's partial crosses as one run of its tiles: viewed as `[32, w]`
+        // (`DramTensor::tiles_view`), copied into its block of a one-row destination the exchange
+        // completes, then each card adds the two blocks, card 0's first
+        // (`Session::halves_sum_as`: F32 on the SFPU, correctly rounded, so element by element
+        // wherever a tile sits), the sum seen again as `[m, n]`. One exchange whatever `m`, its
+        // descriptors the run's bytes'.
+        let w = m.div_ceil(32) * n.div_ceil(32) * 32;
+        let made = intern(format!("the cards' {m}x{n} partials"));
+        let (id, whole) = self.destination(32, 2 * w, Elem::F32)?;
+        let result = (|| -> Result<(BufferId, [usize; 2]), TtError> {
+            for c in 0..2 {
+                let src = self.bufs[c]
+                    .operand(l.ids[c])?
+                    .tiles_view(32, w)
+                    .map_err(TtError::from)?;
+                let into = whole[c].run_view(c * w, 32, w).map_err(TtError::from)?;
+                self.mesh
+                    .card(c)
+                    .copy_into(&src, &into)
+                    .map_err(TtError::from)?;
+            }
+            let ids = self.rep_ids(id)?;
+            self.placed.insert(
+                id,
+                Placed::Pending(Pending {
+                    ids,
+                    cols: [vec![(0, w)], vec![(w, w)]],
+                    made,
+                }),
+            );
+            self.gather_for(id, "the cards' sum")?;
+            let sums = self.each("the cards' sum", |bf, s, mp| {
+                let t = bf.operand(mp.id(id)?)?;
+                let sum = s
+                    .halves_sum_as(&t, [0, w], w, Elem::F32)
+                    .and_then(|sum| sum.into_tiles(m, n))
+                    .map_err(TtError::from)?;
+                Ok(bf.insert_any(sum))
+            })?;
+            self.rep(sums)
+        })();
+        // Its readers are issued; free again two exchanges on (module docs).
+        self.free(id);
+        result
+    }
+    fn matmul_grouped(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        pid: BufferId,
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        // Experts dealt by expert (slice 9): each card's pages (and their ids, local to its
+        // experts and its zero block) against its own half, a result local to each card; the
+        // combine after the products sums the cards' halves.
+        if let Some(Placed::Experts(x)) = self.placed.get(&b).cloned() {
+            let dim = match mode {
+                tt_kernels::tensor::Routed::Columns => 1,
+                tt_kernels::tensor::Routed::Rows => 0,
+            };
+            let extent = if x.dim == 1 { x.cols } else { x.rows };
+            if x.dim != dim || extent != 2 * (x.held + 1) * block * 32 {
+                return Err(TtError::unsupported(format!(
+                    "tensor parallelism: a grouped product ({mode:?}, blocks of {block} tiles) \
+                     over experts dealt by expert along dimension {} ({} a card and a zero \
+                     block, {extent} in all)",
+                    x.dim, x.held
+                )));
+            }
+            return self.local_op("matmul_grouped", |bf, s, m| {
+                bf.matmul_grouped(s, m.id(a)?, x.ids[m.card], m.id(pid)?, block, mode, f)
+            });
+        }
+        if self.any_local(&[Some(a), Some(pid)]) {
+            return self.local_op("matmul_grouped", |bf, s, m| {
+                bf.matmul_grouped(s, m.id(a)?, m.id(b)?, m.id(pid)?, block, mode, f)
+            });
+        }
+        self.rep_op("matmul_grouped", |bf, s, m| {
+            bf.matmul_grouped(s, m.id(a)?, m.id(b)?, m.id(pid)?, block, mode, f)
+        })
+    }
 
     fn eltwise(
         &mut self,
@@ -4270,6 +4417,30 @@ where
             bf.attention_rows(s, b, items, place, dims, scale, route, fidelity, budget, k)
         })
     }
+    fn attention_partials(
+        &mut self,
+        buffers: [BufferId; 5],
+        items: &[tt_kernels::attention::BlockItem],
+        index: Option<(BufferId, usize)>,
+        dims: [usize; 4],
+        layout: [usize; 2],
+        rows: usize,
+        scale: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        // Replicated, as the attention it is part of (each card holds the whole cache).
+        let (fidelity, budget) = (self.fidelity, self.budget);
+        self.rep_op("attention partials", |bf, s, m| {
+            let mut b = [buffers[0]; 5];
+            for (x, &id) in b.iter_mut().zip(&buffers) {
+                *x = m.id(id)?;
+            }
+            let ix = match index {
+                Some((id, bound)) => Some((m.id(id)?, bound)),
+                None => None,
+            };
+            bf.attention_partials(s, b, items, ix, dims, layout, rows, scale, fidelity, budget)
+        })
+    }
     fn copy_blocks(
         &mut self,
         a: BufferId,
@@ -4317,6 +4488,13 @@ where
         table: BufferId,
         indices: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        // Indices local to each card (slice 9's pages, each card's own experts' tokens): each
+        // card's rows of the table, a result local to each card.
+        if self.any_local(&[Some(table), Some(indices)]) {
+            return self.local_op("select", |bf, s, m| {
+                bf.select_rows(s, m.id(table)?, m.id(indices)?)
+            });
+        }
         self.rep_op("select", |bf, s, m| {
             bf.select_rows(s, m.id(table)?, m.id(indices)?)
         })

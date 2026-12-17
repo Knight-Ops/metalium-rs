@@ -548,6 +548,8 @@ pub const SMOKE: &[&str] = &[
     "step280_routed_matmul::",
     // Attention with a bias and sinks as one op (inkling-speed.md phase 3).
     "step281_attention_sinks::",
+    // Flash-style attention's block part as one op, decode and chunk rows (slice-8-attention.md).
+    "step332_attention_flash::",
     // An L2 clip as one op on `Tt` (inkling-speed.md phase 4b).
     "step282_l2_clip::",
     // Element-wise chains as single ops on `Tt` (kernel-ceiling-and-l2-graph.md G2.1).

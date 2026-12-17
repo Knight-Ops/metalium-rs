@@ -830,8 +830,8 @@ pub enum GenerateError {
     Capacity { needed: usize, max_len: usize },
     /// A request this driver does not take, named.
     Refused(String),
-    /// The device failed (a capture that did not fit the program cache, say: an attachment's
-    /// error is sticky, so reattach before retrying).
+    /// The device failed (an op's error is sticky, so reattach before retrying; a refused
+    /// capture's is not: it goes with the capture).
     Device(TtError),
 }
 
@@ -864,11 +864,35 @@ pub struct Chunk {
     pub c: usize,
 }
 
+/// The smallest chunk whose capture [`TracedGenerator`]'s build refuses ([`probe_refuse_chunks_from`]).
+static PROBE_REFUSE_CHUNKS_FROM: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// A probe: refuse the capture of every chunk of `rows` rows or more, as the device refuses one
+/// that does not fit (`None`: none), for gates of a build that drops refused chunk sizes.
+/// Process-wide.
+#[doc(hidden)]
+pub fn probe_refuse_chunks_from(rows: Option<usize>) {
+    PROBE_REFUSE_CHUNKS_FROM.store(
+        rows.unwrap_or(usize::MAX),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 /// How a prompt of `len` tokens is fed with chunks of the sizes `buckets` (ascending): the
 /// smallest that covers it; past the largest, chunks of the largest, then the smallest that
 /// covers the rest.
+///
+/// A chunk of whole tiles (32 rows or more, a multiple of 32) starts at a multiple of 32: a model
+/// may rely on it (Inkling's position bias as a band, `inkling::band_bias`). Every chunk but the
+/// last is the largest, so this holds wherever the largest is a multiple of 32 or one tile row
+/// covers every chunk; other buckets are refused here.
 pub fn schedule(len: usize, buckets: &[usize]) -> Vec<Chunk> {
     let largest = *buckets.last().expect("a bucket");
+    assert!(
+        largest % 32 == 0 || largest < 32 || buckets.iter().all(|&b| b < 32 || b % 32 != 0),
+        "chunk sizes {buckets:?}: a chunk of whole tiles would start inside a tile"
+    );
     let mut out = Vec::new();
     let mut start = 0;
     while start < len {
@@ -1456,7 +1480,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         use burn_tt::startup::{span, Stage};
         let _build = span(Stage::Build);
         let numerics = burn_tt::numerics(*device)?;
-        let shapes = shapes.checked()?;
+        let mut shapes = shapes.checked()?;
         let max_len = shapes.max_len;
         let mut caches = vec![model.new_cache(max_len, device)];
         if private {
@@ -1580,7 +1604,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
 
         let prefill = caches.len() - 1;
         let cache = &caches[prefill];
-        with_chunk_reuse(device, || {
+        shapes.chunks = with_chunk_reuse(device, || {
             Self::capture_chunks(model, &shapes, &mut sets[prefill], cache, device)
         })?;
         // The catch-up of each cache, last: its one input, a position (0), names the device.
@@ -1616,14 +1640,18 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         })
     }
 
-    /// Capture a chunk trace for each size and length `shapes` names, over `cache`.
+    /// Capture a chunk trace for each size and length `shapes` names, over `cache`: the sizes
+    /// captured, ascending. A size whose capture the device refuses (a chunk's exchanges past a
+    /// sender's descriptors, its programs past the cache) is dropped with every larger one, named
+    /// on stderr, its traces released: prompts take the largest that fit ([`schedule`]). The
+    /// smallest refused is the build's error.
     fn capture_chunks(
         model: &M,
         shapes: &Shapes,
         set: &mut SharedStateTraces<Key>,
         cache: &M::Cache,
         device: &TtDevice,
-    ) -> Result<(), GenerateError> {
+    ) -> Result<Vec<usize>, GenerateError> {
         if model.has_fresh_state() {
             // The pass reads the cache alone; its one input, the prompt's start (0), names the
             // device (a trace takes at least one). Its first run, the capture's, starts the next
@@ -1637,7 +1665,11 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
                 })
             })?;
         }
+        let mut kept = shapes.chunks.clone();
         for (c, len) in shapes.chunk_keys() {
+            if !kept.contains(&c) {
+                break;
+            }
             let tokens = ids::<B>(&vec![0; c], device);
             let start = index::<B>(0, device);
             let last = index::<B>(0, device);
@@ -1646,7 +1678,13 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             let rp = rows.as_ref().map(float_input);
             let mut inputs = vec![&tp, &sp, &lp];
             inputs.extend(rp.as_ref());
-            noted(format!("capture {:?}", Key::Chunk { c, len }), || {
+            let probe = PROBE_REFUSE_CHUNKS_FROM.load(std::sync::atomic::Ordering::Relaxed);
+            let got = noted(format!("capture {:?}", Key::Chunk { c, len }), || {
+                if c >= probe {
+                    return Err(burn_tt::TtError::Device(format!(
+                        "chunks of {c} rows (probe_refuse_chunks_from)"
+                    )));
+                }
                 set.capture(Key::Chunk { c, len }, &inputs, || {
                     let chunk = match model.has_fresh_state() {
                         true => M::chunk_continued_with,
@@ -1667,9 +1705,28 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
                         state.into_iter().map(float).collect(),
                     )
                 })
-            })?;
+            });
+            if let Err(e) = got {
+                let smaller: Vec<usize> = kept.iter().copied().filter(|&k| k < c).collect();
+                // The cache must stay a multiple of the largest chunk (`Shapes::checked`).
+                match smaller.last() {
+                    Some(&largest) if shapes.max_len % largest == 0 => {
+                        eprintln!(
+                            "tt-models: chunks of {c} rows refused ({e}); prompts take chunks of \
+                             up to {largest}"
+                        );
+                        for key in set.keys() {
+                            if matches!(key, Key::Chunk { c: k, .. } if k >= c) {
+                                set.remove(key);
+                            }
+                        }
+                        kept = smaller;
+                    }
+                    _ => return Err(e.into()),
+                }
+            }
         }
-        Ok(())
+        Ok(kept)
     }
 
     pub fn max_len(&self) -> usize {
@@ -2081,6 +2138,12 @@ mod tests {
         assert_eq!(schedule(5, &[4, 8]), [c(0, 5, 8)]);
         assert_eq!(schedule(8, &[4, 8]), [c(0, 8, 8)]);
         assert_eq!(schedule(9, &[4, 8]), [c(0, 8, 8), c(8, 1, 4)]);
+        // Whole-tile chunks start on a tile.
+        for len in [1, 31, 32, 33, 200, 1016] {
+            for chunk in schedule(len, &[8, 32, 128]) {
+                assert!(chunk.c % 32 != 0 || chunk.start % 32 == 0, "{chunk:?}");
+            }
+        }
         assert_eq!(schedule(13, &[4, 8]), [c(0, 8, 8), c(8, 5, 8)]);
         assert_eq!(schedule(16, &[4, 8]), [c(0, 8, 8), c(8, 8, 8)]);
         assert_eq!(schedule(300, &[64, 256]), [c(0, 256, 256), c(256, 44, 64)]);

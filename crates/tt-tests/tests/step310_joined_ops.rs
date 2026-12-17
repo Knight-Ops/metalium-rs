@@ -533,19 +533,43 @@ fn a_joined_op_whose_parts_depend_is_refused_or_caught() {
         for c in outs {
             s.free(c).unwrap();
         }
-        // 3. Neither check: kept, and wrong (the first part's result is the second's).
+        // 3. Neither check: kept, and wrong. The second part writes the first one's result, so
+        // its own is never written. Which part's bytes the first result ends with is a race
+        // (whichever unit writes last: it moved with the mover's timing, 385bc77), so the
+        // control reads the second result, against `up`'s product computed only now (no earlier
+        // run left it where the second result lies).
         tt_kernels::barriers::probe_unchecked_parts(true);
         s.begin_trace().unwrap();
         let outs = joined(s).unwrap();
         let id = s.end_trace().unwrap();
         s.replay(id).unwrap();
         s.sync().unwrap();
-        let got = s.download_bits(&outs[0]).unwrap();
-        assert_ne!(got, gate_alone, "the racing parts' result went unseen");
+        let second = s.download_bits(&outs[1]).unwrap();
         s.release_trace(id).unwrap();
         for c in outs {
             s.free(c).unwrap();
         }
+        let up_alone = {
+            let c = s
+                .matmul_routed(
+                    &x,
+                    &up,
+                    &di,
+                    [0, 3],
+                    block,
+                    Routed::Columns,
+                    Fidelity::HiFi4,
+                    Elem::F32,
+                )
+                .unwrap();
+            let v = s.download_bits(&c).unwrap();
+            s.free(c).unwrap();
+            v
+        };
+        assert_ne!(
+            second, up_alone,
+            "the kept trace's second result is its product's"
+        );
         // Off again: each part its product alone.
         for off in [
             tt_kernels::tensor::probe_joined_parts_aliased,

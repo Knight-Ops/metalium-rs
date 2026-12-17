@@ -129,6 +129,11 @@ The result goes into this file and sets the predictions below.
   ([spec](slice-10-trace-entries.md)) takes these on. Even then, a chunk past ~128 rows needs a trace that does not
   grow with rows (a chunk trace replayed at a row offset, or a layer's trace replayed per layer); that is a design
   change for the owner, not part of S9.4 as approved.
+- **Landed 2026-12-17 at 32-row chunks** (`2bc8c960`): `TT_GROUPED_ROWS` became `moe::GROUPED_ROWS` (32; gates set
+  it with `set_grouped_rows`), `TT_PROBE_FLASH_PAST` deleted. Gates: host suite, firmware lint with and without
+  `profile`, step187 (`1797524353`), and the full set (step278 12/12 `1797525096`, silicon_tp_inkling 2/2
+  `1797528557`, silicon_serve two cards `1797529667`, step12_mnist 8/8 `1797530737`, Qwen4's four layers
+  `1797530753`, conformance 0 unexpected). Bigger chunks wait for slice 10.
 
 ## Design
 

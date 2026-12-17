@@ -480,14 +480,19 @@ pub const SCATTER_ROWS: u32 = 0x1A;
 /// - [`GATHER_INDEXED_COLUMNS`]: `B`'s first column `j0` becomes `v block + j0`. The record's columns
 ///   lie in one block (`j0 + cols <= block`), and the moved ones in `B` (`<= B`'s `ct`).
 /// - [`GATHER_INDEXED_ROWS`]: `B`'s first tile (its reference's `first`) moves down `v block`
-///   tile rows. The record's `K` tiles lie in one block (`first / ct + kt <= block`).
+///   tile rows. The record's `K` tiles lie in one block (`first / ct + kt <= block`); with `B`
+///   transposed, its columns do (`first / ct + j0 + cols <= block`): op(B)'s tile `(kk, j)` is
+///   `B`'s `(j0 + j, kk)`.
 ///
 /// A mixture-of-experts layer's routed products (`docs/completed-plans/sparse-moe.md`): `[1, hidden] @
 /// [hidden, experts ff]`'s column blocks, or `[experts ff, hidden]`'s row blocks, at the experts a
-/// top-k on the card chose. Everything else is the [`GATHER`]'s: its flags, checks, reads and L1
-/// slots. `B` is read untransposed, from GDDR, and not by a prefetch (its reads are issued here,
-/// after the index is read): bit 1, [`GATHER_B_RESIDENT`] and [`GATHER_PREFETCH`] are
-/// [`super::error::RANGE`]. As [`SELECT_ROWS`], the host's [`expand`] reads the index as `0`, and
+/// top-k on the card chose; and attention's keys and values at a block of positions the card
+/// chose (a sliding layer's window, `docs/plans/inkling-codesign-loop/slice-8-attention.md` item 3),
+/// the keys `B` transposed by the unpacker. Everything else is the [`GATHER`]'s: its flags, checks,
+/// reads and L1 slots. `B` is read from GDDR, and not by a prefetch (its reads are issued here,
+/// after the index is read): [`GATHER_B_RESIDENT`] and [`GATHER_PREFETCH`] are
+/// [`super::error::RANGE`], and so is bit 1 (`B` transposed) but with
+/// [`GATHER_B_UNPACK_TRANSPOSE`] (its tiles read as they lie) in [`GATHER_INDEXED_ROWS`]. As [`SELECT_ROWS`], the host's [`expand`] reads the index as `0`, and
 /// [`expand_reads`] reads it with the caller's reader.
 pub const GATHER_INDEXED: u32 = 0x1B;
 /// [`GATHER_INDEXED`]'s mode: the index moves `B`'s columns.
@@ -514,7 +519,13 @@ pub fn indexed_gather(
         return Err(super::error::LENGTH);
     }
     let flags = rec[0][1];
-    if flags & (2 | GATHER_B_RESIDENT | GATHER_PREFETCH) != 0 {
+    // A transposed `B` only as the unpacker transposes it (its tiles read as they lie) and moved by
+    // rows: its tile rows are op(B)'s columns, `j0..j0 + cols` (attention's keys, a block of
+    // positions at the offset the index names).
+    let b_t = flags & 2 != 0;
+    if flags & (GATHER_B_RESIDENT | GATHER_PREFETCH) != 0
+        || b_t && (flags & GATHER_B_UNPACK_TRANSPOSE == 0 || mode != GATHER_INDEXED_ROWS)
+    {
         return Err(super::error::RANGE);
     }
     let v = index(idx_at + TILE_DATA as u32 + (r / 16 * 256 + r % 16) * 4);
@@ -539,8 +550,12 @@ pub fn indexed_gather(
         }
         g[0][6] = j0 + shift;
     } else {
-        let kt = gather_kt(flags);
-        if ct == 0 || (first / ct).checked_add(kt).is_none_or(|end| end > block) {
+        let rows = if b_t {
+            g[0][6].checked_add(g[0][7]).ok_or(super::error::RANGE)?
+        } else {
+            gather_kt(flags)
+        };
+        if ct == 0 || (first / ct).checked_add(rows).is_none_or(|end| end > block) {
             return Err(super::error::RANGE);
         }
         g[3][2] = shift
@@ -4311,6 +4326,34 @@ mod tests {
         }
     }
 
+    /// Rows, `B` transposed by the unpacker (attention's keys, `[positions, head_dim]`: op(B)'s
+    /// columns are its tile rows): the reads of a [`GATHER`] whose `B` starts `v block` tile rows
+    /// down, for each index and each place of the record's columns in its block.
+    #[test]
+    fn an_indexed_gather_reads_the_chosen_block_s_rows_of_a_transposed_b() {
+        let (block, bound, ct) = (4u32, 5u32, 2u32);
+        let flags = 2 | GATHER_B_UNPACK_TRANSPOSE;
+        for (j0, cols) in [(0, 4), (1, 3), (2, 2), (3, 1), (0, 1)] {
+            let b = t(2, ct);
+            let gather = b_gather(flags, ct, j0, cols, &b, false);
+            for v in 0..bound {
+                let mut ids = vec![0; 32];
+                ids[7] = v;
+                let rec = indexed(&gather, 7, block, bound, GATHER_INDEXED_ROWS);
+                let mut moved_b = b;
+                moved_b.first = v * block * ct;
+                let moved = b_gather(flags, ct, j0, cols, &moved_b, false);
+                let got = reads_with(&rec, &ids);
+                assert_eq!(
+                    got,
+                    expanded_reads(&moved),
+                    "columns {j0}+{cols}, index {v}"
+                );
+                assert!(!got.unwrap().is_empty());
+            }
+        }
+    }
+
     /// The host's expansion has no L1: it reads the index as 0, so it checks the geometry.
     #[test]
     fn the_host_reads_an_indexed_gather_s_index_as_zero() {
@@ -4371,6 +4414,45 @@ mod tests {
             let rec = indexed(&b_gather(flag, 2, 0, 3, &b, false), 2, block, bound, 0);
             assert_eq!(refused(&rec, &with(0)), RANGE, "flag {flag:#x}");
         }
+        // Transposed: only with the unpacker's transpose and moved by rows, its columns (`B`'s
+        // tile rows) inside one block.
+        let keys = t(2, 2);
+        let unpacked = 2 | GATHER_B_UNPACK_TRANSPOSE;
+        let fine = indexed(
+            &b_gather(unpacked, 2, 0, 3, &keys, false),
+            2,
+            block,
+            bound,
+            1,
+        );
+        assert!(reads_with(&fine, &with(bound - 1)).is_ok());
+        assert_eq!(refused(&fine, &with(bound)), DOMAIN);
+        let moved = indexed(&b_gather(2, 2, 0, 3, &keys, false), 2, block, bound, 1);
+        assert_eq!(refused(&moved, &with(0)), RANGE, "transposed by the mover");
+        let by_cols = indexed(
+            &b_gather(unpacked, 2, 0, 3, &keys, false),
+            2,
+            block,
+            bound,
+            0,
+        );
+        assert_eq!(
+            refused(&by_cols, &with(0)),
+            RANGE,
+            "transposed, moved by columns"
+        );
+        let past = indexed(
+            &b_gather(unpacked, 2, 1, 3, &keys, false),
+            2,
+            block,
+            bound,
+            1,
+        );
+        assert_eq!(
+            refused(&past, &with(0)),
+            RANGE,
+            "columns 1..4 of a 3-row block"
+        );
         let mut odd = ok.clone();
         odd[5][4] = 2;
         assert_eq!(refused(&odd, &with(0)), RANGE);

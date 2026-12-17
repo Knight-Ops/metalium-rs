@@ -563,7 +563,8 @@ impl<T: Transport> Mesh<T> {
         if let Some(c) = self.capture.as_ref() {
             for (s, (held, new)) in c.lists.iter().zip(lists).enumerate() {
                 let (entries, pieces) = list_size(held.iter().chain(new));
-                if !tt_isa::eth::mover::queue::fits(entries.max(1), pieces) {
+                let probe = PROBE_LIST_PIECES.load(std::sync::atomic::Ordering::Relaxed);
+                if !tt_isa::eth::mover::queue::fits(entries.max(1), pieces) || pieces > probe {
                     return Err(MeshError::Refused(format!(
                         "a mesh trace's exchanges outgrow one loaded list: card {s}'s sender \
                          would hold {entries} entries and {pieces} pieces at the capture's \
@@ -1199,6 +1200,22 @@ fn list_size<'a>(list: impl Iterator<Item = &'a Entry>) -> (u32, u32) {
 fn list_bytes((entries, pieces): (u32, u32)) -> u64 {
     u64::from(entries) * tt_isa::eth::mover::queue::ENTRY_BYTES
         + u64::from(pieces) * tt_isa::eth::mover::queue::PIECE_BYTES
+}
+
+/// The most pieces a mesh trace's sender list may hold, for gates of a capture refused by its
+/// exchanges ([`probe_list_pieces`]); `u32::MAX`: only the descriptors' room.
+static PROBE_LIST_PIECES: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// A probe: refuse a capture's exchange once a sender's list would hold more than `max` pieces,
+/// as the descriptors' room refuses it (`None`: the room alone). Process-wide; for gates of the
+/// refusal's path on the simulator, whose captures are too small to meet the room.
+#[doc(hidden)]
+pub fn probe_list_pieces(max: Option<u32>) {
+    PROBE_LIST_PIECES.store(
+        max.unwrap_or(u32::MAX),
+        std::sync::atomic::Ordering::Relaxed,
+    );
 }
 
 /// The least a range is cut to fill the rest of a transfer: a shorter tail

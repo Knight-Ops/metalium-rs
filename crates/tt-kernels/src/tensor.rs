@@ -1175,6 +1175,35 @@ impl DramTensor {
         Ok(())
     }
 
+    /// This tensor's slots read as `elem`, a view (nothing copied, nothing freed with it), between
+    /// the 32-bit integer types whose words are the same integers: a `Bool`'s canonical `0`/`1`
+    /// words are the `I32` `0` and `1`, so a comparison's result is counted by the integer ops
+    /// (`Session::route_pages`). Any other pair is refused.
+    pub fn retyped(&self, elem: Elem) -> Result<Self> {
+        if !matches!(
+            (self.elem, elem),
+            (Elem::Bool, Elem::I32) | (Elem::I32, Elem::I32) | (Elem::Bool, Elem::Bool)
+        ) {
+            return Err(TensorError::Elem {
+                op: format!("a {:?} tensor read as {elem:?}", self.elem),
+                got: self.elem,
+                wants: Elem::Bool,
+            });
+        }
+        let v = DramTensor {
+            rows: self.rows,
+            cols: self.cols,
+            elem,
+            placement: Placement {
+                owned: false,
+                ..self.placement.clone()
+            },
+            pad: self.pad.clone(),
+        };
+        v.set_pad(self.pad());
+        Ok(v)
+    }
+
     /// Rows `[first_row, first_row + rows)` of this tensor, all columns, as a
     /// view of the same slots: nothing is copied. `first_row` must start a tile
     /// row, and the view must end at one or at this tensor's last row. Freeing
@@ -1264,6 +1293,51 @@ impl DramTensor {
         v.set_pad(claim);
         self.set_pad(Pad::Undefined);
         Ok(v)
+    }
+
+    /// This interleaved tensor's tiles, in their order, as a `[rows, cols]` tensor of as many tiles
+    /// (`rows` and `cols` need not be this tensor's, nor whole tiles): a view, nothing copied or
+    /// owned. An element-wise op over whole tiles reads it as it would this tensor, so a
+    /// tensor-parallel engine sends a chunk's `[m, n]` partial as one run of a one-row destination
+    /// (`burn_tt::tp`'s cards' sum). Its claim is [`Pad::Undefined`]: its padding is wherever this
+    /// tensor's ragged tiles put it.
+    pub fn tiles_view(&self, rows: usize, cols: usize) -> Result<Self> {
+        self.tiles_shape(rows, cols)?;
+        Ok(DramTensor {
+            rows,
+            cols,
+            elem: self.elem,
+            placement: self.placement.borrowed_tiles(0, self.placement.tiles),
+            pad: std::cell::Cell::new(Pad::Undefined),
+        })
+    }
+
+    /// [`DramTensor::tiles_view`], this tensor's slots and all: a `[rows, cols]` tensor that owns
+    /// what this one did.
+    pub fn into_tiles(self, rows: usize, cols: usize) -> Result<Self> {
+        self.tiles_shape(rows, cols)?;
+        Ok(DramTensor {
+            rows,
+            cols,
+            elem: self.elem,
+            placement: self.placement,
+            pad: std::cell::Cell::new(Pad::Undefined),
+        })
+    }
+
+    fn tiles_shape(&self, rows: usize, cols: usize) -> Result<()> {
+        if self.placement.by_column.is_some()
+            || rows == 0
+            || cols == 0
+            || rows.div_ceil(32) * cols.div_ceil(32) != self.placement.tiles
+        {
+            return Err(TensorError::Shape(format!(
+                "the {} tiles of [{}, {}] as [{rows}, {cols}] (an interleaved tensor's tiles, as \
+                 many)",
+                self.placement.tiles, self.rows, self.cols
+            )));
+        }
+        Ok(())
     }
 
     /// `[rows, cols]` (`rows` at most 32) over this one-tile-row tensor's consecutive tiles from
@@ -4422,6 +4496,150 @@ pub(crate) fn matmul_routed_joined(
         jobs: all,
         desc,
     })
+}
+
+/// A **grouped** product (slice 9, `docs/plans/inkling-codesign-loop/slice-9-grouped-experts.md`):
+/// `a`'s tile rows are pages, each up to 32 tokens routed to one expert, and page `p` is multiplied
+/// by the block of `b` that `pid`'s row `p` names on the card (an `[P, 1]` I32 tensor). `Columns`:
+/// `[32, K] @ [K, block 32]`, a mixture-of-experts layer's `gate` or `up` for the page's expert,
+/// into tile row `p` of a `[P 32, block 32]` result. `Rows`: `[32, block 32] @ [block 32, N]`, its
+/// `down`, into tile row `p` of a `[P 32, N]` result. Each page is the plain product of its tile
+/// row against block 0, its jobs' gathers then read the page's block
+/// ([`record::GATHER_INDEXED`], [`route_gathers`]), so a page streams its expert's weights once
+/// for all its tokens, where [`matmul_routed_rows`] streams a token's experts once a token. An
+/// index at or past `b`'s blocks stops the mover (`DOMAIN`) before it reads: a page of no tokens
+/// names a block the caller keeps zero, or any valid one (its rows are never read).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn matmul_grouped(
+    alloc: &mut DramAlloc,
+    a: &DramTensor,
+    b: &DramTensor,
+    pid: &DramTensor,
+    block: usize,
+    mode: Routed,
+    route: SrcRoute,
+    fidelity: Fidelity,
+    units: usize,
+    idx_slot: u64,
+    out: matmul::Out,
+) -> Result<Work> {
+    let edge = |packed: Option<TileFormat>| packed.map_or(Elem::F32, Elem::Packed);
+    a.expect("a grouped matmul", edge(route.packed_a()))?;
+    b.expect("a grouped matmul", edge(route.packed_b()))?;
+    let [br, bc] = b.grid();
+    let pages = a.rows / 32;
+    let (k, n, bound) = match mode {
+        Routed::Columns => (a.cols, block * 32, bc / block.max(1)),
+        Routed::Rows => (block * 32, b.cols, br / block.max(1)),
+    };
+    if block == 0
+        || a.rows % 32 != 0
+        || pages == 0
+        || a.cols % 32 != 0
+        || b.cols % 32 != 0
+        || b.rows % 32 != 0
+        || bound == 0
+        || match mode {
+            Routed::Columns => a.cols != b.rows || bc % block != 0,
+            Routed::Rows => a.cols != block * 32 || br % block != 0,
+        }
+    {
+        return Err(TensorError::Shape(format!(
+            "a grouped matmul: pages [{}, {}] against [{}, {}] in blocks of {block} tiles ({mode:?}): \
+             whole tile rows of `A`, whole blocks of `B`",
+            a.rows, a.cols, b.rows, b.cols
+        )));
+    }
+    if pid.elem != Elem::I32 || pid.rows < pages {
+        return Err(TensorError::Shape(format!(
+            "a grouped matmul of {pages} pages: their ids an I32 [pages, 1] tensor, not {:?} [{}, {}]",
+            pid.elem, pid.rows, pid.cols
+        )));
+    }
+    let [mt, kt, nt] = [1, k / 32, n / 32];
+    let shape = matmul::plan_in([32, k, n], route, fidelity, Staging::Slots)
+        .ok_or_else(|| TensorError::Shape(format!("[32, {k}] @ [{k}, {n}] fits no chunk")))?;
+    let [mc, kc, nc] = shape.tiles;
+    // `K` blocks that never cross one of `B`'s row blocks (`Rows`: `K` is one block, so any cut of
+    // it from 0 does not).
+    let kc = if kc < kt {
+        k_block_size(kc, route, fidelity)?
+    } else {
+        kc
+    };
+    // Pages are dealt over the units, a page to a unit where there are as many pages: each
+    // page's product on one unit reads its `A` and its block once.
+    let per_page = units.div_ceil(pages).max(1);
+    let plan = crate::tile_op::matmul::Plan {
+        tiles: [mt, kt, nt],
+        m: 32,
+        block: blocks([mt, nt], [mc, nc], per_page),
+        k_block: kc,
+        staging: Staging::Slots,
+        units,
+        route,
+        fidelity,
+        allow_mop: false,
+        thin: 0,
+        resident_a: false,
+        col_runs: None,
+        unpack_b: false,
+        packed_a: None,
+        stream_k: false,
+        busy: Vec::new(),
+        deal: None,
+        out,
+        share: None,
+    };
+    let c = DramTensor::alloc_elem(
+        alloc,
+        pages * 32,
+        n,
+        crate::tile_op::matmul::result_elem(out),
+    )?;
+    let mut jobs: Vec<Job> = Vec::new();
+    let mut page_of: Vec<usize> = Vec::new();
+    let mut desc = crate::graph::OpDesc::new("grouped matmul", [a, b, pid], [&c]);
+    for p in 0..pages {
+        let mut ra = a.tensor_ref();
+        ra.first += (p * a.grid()[1]) as u32;
+        let mut rc = c.tensor_ref();
+        rc.first += (p * nt) as u32;
+        // `push_jobs` deals its jobs on from `jobs.len()` (a unit's halves continue), and the
+        // page's are then routed to its block.
+        let start = jobs.len();
+        let built = plan
+            .push_jobs(&mut jobs, [ra, b.tensor_ref(), rc], [false, false])
+            .and_then(|tile| {
+                let page = jobs.split_off(start);
+                let page = route_gathers(page, pid, [p, block, bound], mode, idx_slot)?;
+                page_of.extend(std::iter::repeat_n(p, page.len()));
+                jobs.extend(page);
+                Ok(tile)
+            });
+        match built {
+            Ok(tile) => desc = desc.with_tile(tile),
+            Err(e) => {
+                alloc.free(&c.placement);
+                return Err(e);
+            }
+        }
+    }
+    // As in [`matmul_routed_joined`]: a job holding its `A` resident while the job before on its
+    // unit, another page's, may still compute from that slot waits for it.
+    let units = units.max(1);
+    for g in (units..jobs.len()).rev() {
+        if page_of[g] != page_of[g - units] && holds_a(&jobs[g]) {
+            jobs[g].insert(
+                0,
+                Step::List {
+                    what: "grouped pages' break",
+                    entries: Vec::new(),
+                },
+            );
+        }
+    }
+    Ok(Work { out: c, jobs, desc })
 }
 
 static PARTS_ALIASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

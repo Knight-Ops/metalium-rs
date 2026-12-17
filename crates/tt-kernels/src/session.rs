@@ -12251,6 +12251,89 @@ impl<T: Transport> Session<T> {
         self.matmul_routed_inner(a, bs, ids, rk, block, mode, fidelity, out_elem)
     }
 
+    /// A grouped product (`tensor::matmul_grouped`; slice 9): `a`'s tile rows are pages of tokens,
+    /// page `p` multiplied by the block of `b` that row `p` of `pid` (I32 `[pages, 1]`) names on
+    /// the card. `Columns`: a mixture-of-experts layer's `gate` or `up`, `[pages 32, block 32]`;
+    /// `Rows`: its `down`, `[pages 32, N]`. Each page streams its expert's block once for its up
+    /// to 32 tokens. Under the performance contract (ADR 0008); its padding is undefined.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_grouped(
+        &mut self,
+        a: &DramTensor,
+        b: &DramTensor,
+        pid: &DramTensor,
+        block: usize,
+        mode: tensor::Routed,
+        fidelity: Fidelity,
+        out_elem: tensor::Elem,
+    ) -> Result<DramTensor, TensorError> {
+        let out = match out_elem {
+            tensor::Elem::F32 => crate::matmul::Out::Fp32,
+            tensor::Elem::BF16 => tensor::bf16_result(),
+            other => {
+                return Err(TensorError::Elem {
+                    op: "a grouped matmul's result".into(),
+                    got: other,
+                    wants: tensor::Elem::F32,
+                })
+            }
+        };
+        let route = SrcRoute::edges(a.format(), b.format()).ok_or_else(|| {
+            TensorError::Shape(format!(
+                "a grouped product of {:?} and {:?} operands: no gather reads them",
+                a.format(),
+                b.format()
+            ))
+        })?;
+        let fidelity = match fidelity {
+            Fidelity::HiFi4 if self.derived_fidelity => route.full_precision(),
+            other => other,
+        };
+        let units = self.units.len().max(1);
+        // The indices' slot, as a routed product's: the arena's last tile slot.
+        let end = crate::l1::arena().end;
+        let slot = (end - tt_isa::dm::TILE_SLOT) & !(tt_isa::dram::ALIGN - 1);
+        let arena_was = crate::l1::set_arena_end(slot);
+        let ring_was = (crate::l1::ring_end() > slot).then(|| crate::l1::set_ring_end(Some(slot)));
+        let work = self.dram_state().and_then(|d| {
+            tensor::matmul_grouped(
+                &mut d.alloc,
+                a,
+                b,
+                pid,
+                block,
+                mode,
+                route,
+                fidelity,
+                units,
+                slot,
+                out,
+            )
+        });
+        crate::l1::set_arena_end(arena_was);
+        if let Some(was) = ring_was {
+            crate::l1::set_ring_end(was);
+        }
+        let planned = crate::l1::take_planned();
+        crate::l1::note_planned(crate::l1::Planned {
+            top: planned.top.max(end),
+            need: planned.need + tt_isa::dm::TILE_SLOT,
+        });
+        let tensor::Work { out: c, jobs, desc } = work?;
+        match self.submit_jobs_on(jobs, desc, units, RESET_BUDGET) {
+            Ok(()) => {
+                c.set_pad(tensor::Pad::Undefined);
+                Ok(c)
+            }
+            Err(e) => {
+                if let Ok(d) = self.dram_state() {
+                    d.alloc.free(&c.placement);
+                }
+                Err(e)
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn matmul_routed_inner(
         &mut self,
@@ -12606,6 +12689,58 @@ impl<T: Transport> Session<T> {
                 Err(e)
             }
         }
+    }
+
+    /// A flash-style attention's block part (`attention::attention_partials`): each item a key/value
+    /// head's query rows against one block of keys, its `o_b`, `m_b` and `l_b` written as
+    /// `attention::PARTIALS_EXTRA` documents, the blocks spread over the grid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_partials(
+        &mut self,
+        q: &DramTensor,
+        k: &DramTensor,
+        v: &DramTensor,
+        mask: &DramTensor,
+        bias: &DramTensor,
+        items: &[crate::attention::BlockItem],
+        index: Option<(&DramTensor, usize)>,
+        dims: [usize; 4],
+        layout: [usize; 2],
+        rows: usize,
+        scale: f32,
+        fidelity: Fidelity,
+        budget: u64,
+    ) -> Result<DramTensor, TensorError> {
+        if !self.unpack_transposed_b {
+            return Err(TensorError::Shape(
+                "attention partials read their keys transposed by the unpacker, which is off"
+                    .into(),
+            ));
+        }
+        let [_, d, lb, dv] = dims;
+        let work = items.len() * (d / 32 + dv / 32) * lb.div_ceil(32);
+        let units = self.spread_for(work).min(items.len()).max(1);
+        let work = self.dram_state().and_then(|s| {
+            crate::attention::attention_partials(
+                &mut s.alloc,
+                q,
+                k,
+                v,
+                mask,
+                bias,
+                items,
+                index,
+                dims,
+                layout,
+                rows,
+                scale,
+                fidelity,
+                units,
+            )
+        });
+        let out = self.execute_on(work?, units, budget)?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
     }
 
     /// [`Session::attention_rows`] written into `into` (a tensor the caller holds, of

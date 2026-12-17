@@ -830,6 +830,9 @@ fn footprint(
         .flatten()
         .filter(|a| !matches!(a, Access::Range { .. }))
         .count() as u64;
+    for accs in per.values_mut() {
+        coalesce(accs);
+    }
     // A tensor it declares that none of its moves reaches: something the streams do not show
     // moves it, so the op orders against every unit, both ways.
     let mut missed = Vec::new();
@@ -842,6 +845,61 @@ fn footprint(
         }
     }
     (per, units, unknown, missed)
+}
+
+/// One unit's accesses in one op, each kind's ranges merged where they overlap or meet, in
+/// (space, start) order; `Unknown` kept once. What the dependency walk finds and records is the
+/// same: an op's accesses on a unit all carry the same `(unit, op)`, so a range met twice adds
+/// nothing, nor does the seam between two that meet, and their order within the op does not
+/// matter (a write's `(unit, op)` already orders whatever a read of it by the same would). A
+/// gather whose rows are chosen on the card (`matmul_grouped`'s pages) reads its whole source a
+/// page: unmerged, each of those reads walked every segment of it again (slice 9's 87x build).
+fn coalesce(accs: &mut Vec<Access>) {
+    if accs.len() < 2 {
+        return;
+    }
+    let unknown = accs.iter().any(|a| matches!(a, Access::Unknown));
+    let mut ranges: Vec<(bool, Space, u64, u64)> = accs
+        .iter()
+        .filter_map(|a| match *a {
+            Access::Range {
+                space,
+                lo,
+                hi,
+                write,
+            } if lo < hi => Some((write, space, lo, hi)),
+            _ => None,
+        })
+        .collect();
+    ranges.sort_unstable_by_key(|&(w, s, lo, _)| (w, s, lo));
+    accs.clear();
+    let mut last: Option<(bool, Space, u64, u64)> = None;
+    for r in ranges {
+        match &mut last {
+            Some((w, s, _, hi)) if *w == r.0 && *s == r.1 && r.2 <= *hi => *hi = (*hi).max(r.3),
+            _ => {
+                if let Some((write, space, lo, hi)) = last.replace(r) {
+                    accs.push(Access::Range {
+                        space,
+                        lo,
+                        hi,
+                        write,
+                    });
+                }
+            }
+        }
+    }
+    if let Some((write, space, lo, hi)) = last {
+        accs.push(Access::Range {
+            space,
+            lo,
+            hi,
+            write,
+        });
+    }
+    if unknown {
+        accs.push(Access::Unknown);
+    }
 }
 
 /// `f` over `items`, in order, on up to the host's threads, each a contiguous share.
