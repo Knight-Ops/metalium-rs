@@ -567,6 +567,15 @@ one A (`TT_GROUPED_ROWS=32` against unset, `ddd75b6`). Tokens identical in both 
   `1797401518`); floor 0.995. BFP4's two cards equal its one-card oracle bit for bit.
 - **The build's barrier analysis grows 87x**: what grows is being found on dummy cards before chunks of 128-512 rows
   are measured (their build would not finish within the run's limit).
+- **Found and fixed** (`627d925`): `matmul_grouped`'s pages each recorded their whole source on every unit, ~1,650
+  accesses a unit an op, and `Dependencies` walked each. Merged per unit and kind before the walk: 77.8 s to 5.8 s
+  (dummy, 6 layers; per row 4.8 s).
+- **Chunks of 128, 256 and 512 rows did not build** (`1797488434`, `1797491022`, `1797493909`, `627d925`): the host
+  fell to ~5.5 GB free while capturing and the guard stopped each. A trace holds one 32-byte entry a tile move, and
+  entries a prompt row do not fall with the chunk (dummy, 6 layers: 656k at 32 rows, 616k at 512; silicon's 32-row
+  chunk at 24 layers: 178.7M entries, 5.76 GB a card). A 128-row chunk would be ~23 GB a card; the capture holds it on
+  the host until stored. Half of a 512-row chunk's moves (51%, ~155 B each) are the position bias's table rows
+  gathered one a (query, key) pair. The plan's op rows had counted only top-level entries, ~1% of the trace's.
 
 ## Inkling 2 Mini: slice 7, a prompt started apart, the chunks' resets out, kept (2026-12-15, cards 0 and 1)
 

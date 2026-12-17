@@ -91,6 +91,38 @@ The result goes into this file and sets the predictions below.
 - **The grouped build takes 6.5x as long** (114 min), almost all of it the barrier analysis's `Dependencies`
   (5,792 s against 67 s). Chunks of 128-512 rows (S9.4) would not build within a run's limit, so their runs wait
   for this to be found and fixed; it is being reproduced on dummy cards (`tt-dummy`).
+- **Fixed** (`627d925`): every page of `matmul_grouped` recorded its whole source again on each unit (~1,650
+  accesses a unit an op), and `Dependencies` walked each copy. `barriers::footprint` now merges a unit's ranges of
+  one kind within an op before the walk; `the_analysis_is_the_reference_field_by_field` (400 random captures against
+  the unmerged walk) passes, and fails when reads are merged into writes. On dummy cards at 6 layers, `Dependencies`
+  takes 5.8 s instead of 77.8 s (per row: 4.8 s), and a 512-row chunk builds.
+- **Chunks of 128-512 rows do not fit as one trace each** (runs `1797488434`, `1797491022`, `1797493909` at
+  `627d925`: each stopped by the host-memory guard at ~5.5 GB free while capturing). A trace holds one 32-byte entry
+  a tile move, and the entries per prompt row do not fall with the chunk:
+
+  | where | chunk | entries | GDDR a card | per prompt row |
+  |---|--:|--:|--:|--:|
+  | dummy, 6 layers | 32 | 21.0M | 0.68 GB | 656k |
+  | dummy, 6 layers | 512 | 315.5M | 10.1 GB | 616k |
+  | silicon, 24 layers (`1797473792`) | 32 | 178.7M | 5.76 GB | 5.6M |
+
+  At 24 layers a 128-row chunk would take ~23 GB a card and 256 or 512 rows more than a card's GDDR. The capture
+  keeps a card's entries on the host until it is stored (`UnitCapture::stream`, `pending_sections`), so the build
+  process peaks at 14.1 GB with 32-row chunks and 34.8 GB with 32 and 512 (dummy, 6 layers, two cards). Bytes per row
+  do fall (483 MB to 138 MB): bigger chunks pay in bytes, not in entries.
+- **What the entries are** (read and write entries in each op's sections, dummy, 6 layers):
+
+  | op | 32 rows | 512 rows | a move |
+  |---|--:|--:|--:|
+  | position bias: the `[t * extent, heads]` table's rows gathered, one a (query, key) pair | 115k a row, 27% | 115k a row, 51% | ~155 B |
+  | `matmul_grouped` | 151k a row, 35% | 17.7k a row, 8% | ~2 KB |
+  | resident row selects (`float_select`) | ~16k a row | ~27k a row | ~140 B |
+
+  The bias builds `t * len` rows one move each. Built as a relative shift of `table` (each query's row a contiguous
+  run of its `extent` profile, reversed once in `proj`), it would move `t * heads` runs instead. That is the banded
+  bias of step 0, and it now also decides whether chunks can grow. Even without it, a chunk past ~128 rows needs a
+  trace that does not grow with rows (a chunk trace replayed at a row offset, or a layer's trace replayed per layer);
+  that is a design change for the owner, not part of S9.4 as approved.
 
 ## Design
 
