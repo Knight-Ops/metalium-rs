@@ -109,8 +109,17 @@ traced gate's build (`step305_four_layers_traced`), the dummy's trace table equa
 (`target/silicon/out/1797443050-dev0-step305_qwen4__the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_them.txt`)
 on every structural column of all six records: ops 580/761/761, units, entries
 569,049/2,660,700/4,333,868, max a unit 10,516/36,968/55,029, padding, top level, GDDR MB, programs
-MB and programs max 332/380/381. That card run printed no digests (`TT_PROBE_TRACE_DIGEST` was not
-set), so digests are not yet compared. To compare them, at one commit:
+MB and programs max 332/380/381. That card run printed no digests.
+
+**Digests compared** (2026-12-17, `615b3ce`, Qwen4's four layers, `qwen4_traced_generation` with
+`TT_QWEN4_LAYERS=4 TT_GEN_MAX_LEN=8192 TT_GEN_CHUNKS=16 TT_GEN_PREFIXES= TT_GEN_STEPS=64`): card 0's
+run `1797486194` (`TT_PROBE_TRACE_DIGEST=1`, the blocks pinned to the plan's `blocks.tsv`) and the
+plan `target/plan/fit1-token` agree on every trace's digest and entries: `Step(64)` 52c579937d0a14fc
+(605,606), `Step(8192)` 84c06354e0257117 (815,798), `Chunk { c: 16, len: 8192 }` 84145af6df4112de
+(5,085,517), `CatchUp` fff6f78f37c14e05 (371,483). A **profiled** card build differs: its stamps
+change one barrier run (`Step(64)` op 57, `float_add` and `float_matmul` merged on the dummy and in
+the unprofiled build, not in the profiled one; 605,672 entries), so `plan-fit` aligns a trace's ops
+by sequence, not by index. To compare at another commit:
 
 ```bash
 # On the card (another session, holding the cards): step305's gate with digests and the blocks pinned.
