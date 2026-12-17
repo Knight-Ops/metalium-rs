@@ -356,32 +356,23 @@ pub fn dense_experts<B: Backend>(
 }
 
 /// The fewest rows [`routed_experts`] takes grouped by expert ([`grouped_experts`]); below it, a
-/// row's experts stream once a row. `TT_GROUPED_ROWS` sets it while slice 9 measures where the
-/// grouped form starts to win (off by default; a development knob, deleted or its value fixed at
-/// landing); [`set_grouped_rows`] for gates.
+/// row's experts stream once a row. 32, a page's picks: at 32-row chunks the grouped form is 7.1%
+/// faster end to end (slice 9, runs `1797473792` / `1797480906`); [`set_grouped_rows`] for gates
+/// that compare the two forms.
+pub const GROUPED_ROWS: usize = 32;
+
 fn grouped_rows() -> usize {
-    use std::sync::atomic::Ordering::Relaxed;
-    static FROM_ENV: std::sync::Once = std::sync::Once::new();
-    FROM_ENV.call_once(|| {
-        if let Some(v) = std::env::var("TT_GROUPED_ROWS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-        {
-            GROUPED_ROWS.store(v, Relaxed);
-        }
-    });
-    GROUPED_ROWS.load(Relaxed)
+    GROUPED_ROWS_NOW.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-static GROUPED_ROWS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(usize::MAX);
+static GROUPED_ROWS_NOW: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(GROUPED_ROWS);
 
 /// Set the fewest rows [`routed_experts`] groups by expert (`usize::MAX`: never), process-wide,
 /// for gates that compare the two forms.
 #[doc(hidden)]
 pub fn set_grouped_rows(rows: usize) {
-    let _ = grouped_rows();
-    GROUPED_ROWS.store(rows, std::sync::atomic::Ordering::Relaxed);
+    GROUPED_ROWS_NOW.store(rows, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A prompt chunk's routed experts **grouped by expert** (slice 9,

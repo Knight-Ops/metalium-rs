@@ -65,18 +65,6 @@ pub fn attention_sinks<B: Backend>(
 /// [`flash_block`]s ([`attention_sinks_flash`]).
 pub const FLASH_PAST: usize = 512;
 
-/// [`FLASH_PAST`], or `TT_PROBE_FLASH_PAST` (a measurement probe for the per-bucket sweep, slice 8:
-/// deleted once the threshold is chosen).
-fn flash_past() -> usize {
-    static PAST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *PAST.get_or_init(|| {
-        std::env::var("TT_PROBE_FLASH_PAST").map_or(FLASH_PAST, |v| {
-            v.parse()
-                .expect("TT_PROBE_FLASH_PAST: positions, a whole number")
-        })
-    })
-}
-
 /// Attention with sinks as the shape decides (slice 8, ADR 0006's amendment): over at most
 /// [`FLASH_PAST`] positions one softmax, today's arithmetic bit for bit ([`attention_sinks`]);
 /// over more, flash-style blocks ([`attention_sinks_flash`]). Fixed by `l`, never by the backend or
@@ -92,7 +80,7 @@ pub fn attention_sinks_by_length<B: Backend>(
     sink: Tensor<B, 4>,
     scale: f64,
 ) -> Tensor<B, 4> {
-    if k.dims()[2] <= flash_past() {
+    if k.dims()[2] <= FLASH_PAST {
         attention_sinks(q, k, v, mask, bias, sink, scale)
     } else {
         attention_sinks_flash(q, k, v, mask, bias, sink, scale)
@@ -171,7 +159,7 @@ pub fn flash_window<B: Backend>(
     window: usize,
     l: usize,
 ) -> Option<(Tensor<B, 2, Int>, Tensor<B, 1, Int>)> {
-    if l <= flash_past() {
+    if l <= FLASH_PAST {
         return None;
     }
     let blocks = window_blocks(positions, window, l)?;
