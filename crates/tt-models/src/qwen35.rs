@@ -899,6 +899,22 @@ pub fn delta_rule_chunkwise<B: Backend>(
     beta: Tensor<B, 3>,
     block: usize,
 ) -> Tensor<B, 4> {
+    delta_rule_chunkwise_with(s, q, k, v, g, beta, block, |a, b| a.matmul(b))
+}
+
+/// [`delta_rule_chunkwise`] with each of its products `a b` computed as `product(a, b)`.
+#[allow(clippy::too_many_arguments)]
+pub fn delta_rule_chunkwise_with<B: Backend>(
+    s: &mut Tensor<B, 4>,
+    q: Tensor<B, 4>,
+    k: Tensor<B, 4>,
+    v: Tensor<B, 4>,
+    g: Tensor<B, 3>,
+    beta: Tensor<B, 3>,
+    block: usize,
+    product: impl Fn(Tensor<B, 4>, Tensor<B, 4>) -> Tensor<B, 4>,
+) -> Tensor<B, 4> {
+    let mm = product;
     let [n, t, kh, kd] = q.dims();
     let [_, vh, _, vd] = s.dims();
     assert!(block > 0, "a block of at least one token");
@@ -958,7 +974,7 @@ pub fn delta_rule_chunkwise<B: Backend>(
         let k_t = kb.clone().swap_dims(2, 3);
         let kbeta = kb.clone() * bb.clone();
         // `N = -A`, and `T = (I + N)(I + N^2)...` until the power is past the block (`N^c = 0`).
-        let neg = (kbeta.clone().matmul(k_t.clone()) * strict).neg();
+        let neg = (mm(kbeta.clone(), k_t.clone()) * strict).neg();
         let eye = Tensor::<B, 2>::zeros([c, c], (&device, DType::F32))
             .mask_fill(row.clone().equal(col.clone()), 1.0)
             .unsqueeze::<4>()
@@ -967,22 +983,22 @@ pub fn delta_rule_chunkwise<B: Backend>(
         let mut power = neg;
         let mut reach = 2;
         while reach < c {
-            power = power.clone().matmul(power);
-            inverse = inverse.clone() + inverse.matmul(power.clone());
+            power = mm(power.clone(), power);
+            inverse = inverse.clone() + mm(inverse, power.clone());
             reach *= 2;
         }
         let grow = big_g.clone().exp().unsqueeze_dim::<4>(3);
-        let w = inverse.clone().matmul(kbeta * grow.clone());
-        let u = inverse.matmul(vb * bb);
-        let fresh = u - w.matmul(s.clone());
-        let attn = qb.clone().matmul(k_t) * lower;
-        outs.push((qb * grow).matmul(s.clone()) + attn.matmul(fresh.clone()));
+        let w = mm(inverse.clone(), kbeta * grow.clone());
+        let u = mm(inverse, vb * bb);
+        let fresh = u - mm(w, s.clone());
+        let attn = mm(qb.clone(), k_t) * lower;
+        outs.push(mm(qb * grow, s.clone()) + mm(attn, fresh.clone()));
         let last = big_g.clone().slice([0..n, 0..vh, c - 1..c]);
         let carry = last.clone().exp().unsqueeze_dim::<4>(3);
         let tail = (last.expand([n, vh, c]) - big_g)
             .exp()
             .unsqueeze_dim::<4>(3);
-        *s = s.clone() * carry + (kb * tail).swap_dims(2, 3).matmul(fresh);
+        *s = s.clone() * carry + mm((kb * tail).swap_dims(2, 3), fresh);
     }
     Tensor::cat(outs, 2).swap_dims(1, 2)
 }

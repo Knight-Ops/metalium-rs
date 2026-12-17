@@ -107,8 +107,15 @@ pub struct Qwen4<B: Backend> {
     delta_block: Option<usize>,
 }
 
-/// The chunkwise delta rule's block under the performance contract: HuggingFace's own prefill's.
-const DELTA_BLOCK: usize = 64;
+/// The chunkwise delta rule's block under the performance contract. Not HuggingFace's 64: on the
+/// card, whose products align each group of 8 terms to 10 bits below its largest, `T = (I + A)^-1`
+/// of alike keys (entries growing with the block) loses the rule. Measured on ttsim
+/// (`step341_chunkwise_delta_rule::probe_the_card_error_of_each_form`, Qwen4's head shape, 16
+/// tokens, keys alike to cos 0.5-0.95): error over the largest exact value, outputs and state,
+/// 1.4-2.3e-3 for the token-at-a-time op, 1.9-4.5e-3 at blocks of 4, 0.9-2.7e-2 at 8, 0.3-0.7 at 16.
+/// At 64 (16-row chunks: blocks of 16), the whole model's PCC against HuggingFace fell from 0.9931
+/// to 0.9870, under its floor (`silicon_tp_qwen4`, run 1797466694).
+const DELTA_BLOCK: usize = 4;
 
 fn delta_block(numerics: burn_tt::Numerics) -> Option<usize> {
     (numerics == burn_tt::Numerics::Performance).then_some(DELTA_BLOCK)
