@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: slice 9, prefill experts grouped by expert, first measure](#inkling-2-mini-slice-9-prefill-experts-grouped-by-expert-first-measure-2026-12-17-cards-0-and-1) | 2026-12-17 | grouped at 32-row chunks: prefill -7.1% at 1,016 tokens, decode unchanged, the build 6.5x |
 | [Qwen4-35B-A3B: the long-context baseline](#qwen4-35b-a3b-the-long-context-baseline-2026-12-16-cards-0-and-1) | 2026-12-16 | decode and prefill at 1,024 / 3,968 / 8,000 tokens; where the added time goes |
 | [Qwen4-35B-A3B: a prompt's n-gram rows prefetched, kept](#qwen4-35b-a3b-a-prompts-n-gram-rows-prefetched-kept-2026-12-15-cards-0-and-1) | 2026-12-15 | host threads read a cold prompt's n-gram rows when its prefill starts: cold 56-token prefill 1,303.7 -> 1,283.9 ms (-1.52%), two cards; decode unchanged within spread |
 | [Qwen4-35B-A3B: the delta rule as one op, kept (slice A)](#qwen4-35b-a3b-the-delta-rule-as-one-op-kept-slice-a-2026-12-15-cards-0-and-1) | 2026-12-15 | each DeltaNet layer's rule one op, the state in L1 across a step's or a chunk's tokens, bit for bit: two cards 72.52 -> 62.68 ms (-13.57%), prefill -8.9%; Qwen3.5-4B -8.8% decode, -22% prefill; the n-gram lookup's cold rows 4.5 -> 0.18 ms a step; the late input's bound 0.4% (not built) |
@@ -550,6 +551,39 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: slice 9, prefill experts grouped by expert, first measure (2026-12-17, cards 0 and 1)
+
+Loop 2's slice 9 ([spec](../plans/inkling-codesign-loop/slice-9-grouped-experts.md)): a prompt chunk's routed experts
+grouped by expert in pages of up to 32 picks (`burn_tt::route_pages`, `matmul_grouped`, per-expert F32 partials summed
+in a fixed order; ADR 0008). Performance contract, BFP8 experts, `tp:0,1`, a 1,024 cache, 32-row chunks, one B then
+one A (`TT_GROUPED_ROWS=32` against unset, `ddd75b6`). Tokens identical in both (504: `154554`; 1,016: `200001`).
+
+| | Grouped (B) | Per row (A) | |
+|---|--:|--:|--:|
+| 504-token prefill | 14,392.7 ms | 15,482.3 ms | -7.0% |
+| 1,016-token prefill | 28,563.2 ms | 30,735.6 ms | **-7.1%** |
+| Decode step | 60.30 ms | 60.34 ms | (decode is not grouped) |
+| Build | 6,853.5 s | 1,053.8 s | 6.5x (`Dependencies` 5,791.6 s against 66.6 s) |
+| Runs | `1797473792` | `1797480906` | |
+
+- **Short of the prediction** (≥18%, from the step-0 profile's 37% expert share, `1797468048`): a third of it.
+- **Agreement** (`silicon_tp_inkling`, `TT_GROUPED_ROWS=8`, `1797482214`): BFP8 on two cards against HuggingFace
+  top-1 99.22%, top-5 100%, PCC mean 0.999235 (least 0.979368), against the known-good 0.999372 (least 0.991877,
+  `1797401518`); floor 0.995. BFP4's two cards equal its one-card oracle bit for bit.
+- **The build's barrier analysis grows 87x**: what grows is being found on dummy cards before chunks of 128-512 rows
+  are measured (their build would not finish within the run's limit).
+- **Found and fixed** (`627d925`): `matmul_grouped`'s pages each recorded their whole source on every unit, ~1,650
+  accesses a unit an op, and `Dependencies` walked each. Merged per unit and kind before the walk: 77.8 s to 5.8 s
+  (dummy, 6 layers; per row 4.8 s).
+- **Chunks of 128, 256 and 512 rows did not build** (`1797488434`, `1797491022`, `1797493909`, `627d925`): the host
+  fell to ~5.5 GB free while capturing and the guard stopped each. A trace holds one 32-byte entry a tile move, and
+  entries a prompt row do not fall with the chunk (dummy, 6 layers: 656k at 32 rows, 616k at 512; silicon's 32-row
+  chunk at 24 layers: 178.7M entries, 5.76 GB a card). A 128-row chunk would be ~23 GB a card; the capture holds it on
+  the host until stored. A full-attention visit's 3.09M entries at 32 rows: the position bias's build 56% (its table
+  repacked to `[t * extent, heads]` and masked, `COPY_WORDS` of ~48 B), the flash combine's repacks 20.5%, the block
+  attention residual's per-position products 11%, the MoE 3.5%. The plan's op rows had counted only top-level
+  entries, ~1% of the trace's.
 
 ## Inkling 2 Mini: slice 7, a prompt started apart, the chunks' resets out, kept (2026-12-15, cards 0 and 1)
 

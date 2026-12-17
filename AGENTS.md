@@ -194,8 +194,12 @@ Wormhole-only documentation does not establish Blackhole behavior or encoding.
   reductions/matmul. Repairing a view must not alter its parent's padding claims.
 - Two numeric contracts ([ADR 0006](docs/adr/0006-two-numeric-contracts-reference-and-performance.md)): the bit-exact
   *reference* contract is the default for conformance and training gates; a deterministic *performance* contract
-  (BF16 activations, BFP8 weights, HiFi2/LoFi, packer L1 accumulation) is the inference default. Inside each contract a
-  schedule chooses only among bit-equivalent options (ADR 0005); state the contract with every performance number.
+  (BF16 activations, BFP8 weights, HiFi2/LoFi, packer L1 accumulation) is the inference default. Under the reference
+  contract a schedule chooses only among bit-equivalent options (ADR 0005). The performance contract is not bit for bit
+  ([ADR 0008](docs/adr/0008-the-performance-contract-is-held-to-the-base-model-not-to-bits.md), owner 2026-12-16):
+  arithmetic, schedules, chunk size and card count may change results. Results stay deterministic run to run, and each
+  model stays within its recorded agreement thresholds against the base model (teacher-forced top-1/top-5, logit PCC),
+  each op within a derived error bound of its oracle. State the contract with every performance number.
 - When a hypothesis is killed or an opt-in knob loses, add its row to
   [failed-approaches.md](docs/learnings/failed-approaches.md) and delete the knob and its code in the same change.
 - Never guess numerical tolerances. Use specification models/SFPU interpreter
