@@ -81,6 +81,17 @@ The result goes into this file and sets the predictions below.
   30.7 s -> ~20 s at best, short of the slice's 15 s target. The rest of the target needs bigger chunks (S9.5) plus
   the next slice: attention's repacks and `tt_sum_products`. The direct measure is the grouped A/B (run queued).
 
+## Progress (2026-12-17)
+
+- **S9.1-S9.3 and S9.4's refusal handling built** on `opt/slice-9-grouped` (`357d1c3`); ttsim gates `step350`-`step352`
+  pass, eager and traced, one card and two.
+- **First measure, 32-row chunks** ([log](../../learnings/performance-log.md#inkling-2-mini-slice-9-prefill-experts-grouped-by-expert-first-measure-2026-12-17-cards-0-and-1)):
+  prefill -7.1% at 1,016 tokens (28.56 s against 30.74 s), decode unchanged, tokens identical; agreement within the
+  floor. A third of the predicted ≥18%.
+- **The grouped build takes 6.5x as long** (114 min), almost all of it the barrier analysis's `Dependencies`
+  (5,792 s against 67 s). Chunks of 128-512 rows (S9.4) would not build within a run's limit, so their runs wait
+  for this to be found and fixed; it is being reproduced on dummy cards (`tt-dummy`).
+
 ## Design
 
 ### S9.1 The route table: a new op, exact integer work

@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: slice 9, prefill experts grouped by expert, first measure](#inkling-2-mini-slice-9-prefill-experts-grouped-by-expert-first-measure-2026-12-17-cards-0-and-1) | 2026-12-17 | grouped at 32-row chunks: prefill -7.1% at 1,016 tokens, decode unchanged, the build 6.5x |
 | [Inkling 2 Mini: slice 7, a prompt started apart, the chunks' resets out, kept](#inkling-2-mini-slice-7-a-prompt-started-apart-the-chunks-resets-out-kept-2026-12-15-cards-0-and-1) | 2026-12-15 | the 56-token prefill -5.48% on two cards (2,082.8 ms), decode unchanged; N6 (cats with a gap) and the planned prefill chunk killed |
 | [Inkling 2 Mini: slice 6, narrow weights laid by column on their own channels, kept](#inkling-2-mini-slice-6-narrow-weights-laid-by-column-on-their-own-channels-kept-2026-12-15-cards-0-and-1) | 2026-12-15 | a weight of fewer columns than channels laid by column on a channel a column, its bytes once; the message gates' `z D` 288 read entries an op -> 24: one card -2.09% (55.0 ms), two -1.84% (60.3), prefill +0.23% |
 | [Inkling 2 Mini: slice 5, residency classes near in ops in separate bytes, kept](#inkling-2-mini-slice-5-residency-classes-near-in-ops-in-separate-bytes-kept-2026-12-14-cards-0-and-1) | 2026-12-14 | residency's repair pass after the fit: a class off the bytes of any class within 2 ops of its lifetimes, where the region has room; reuse-held barriers 477 -> 90: one card -2.07% (56.2 ms), two -2.06% (61.5), prefill -0.02%, Qwen3.5-4B decode -0.28% / -0.11% |
@@ -544,6 +545,28 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: slice 9, prefill experts grouped by expert, first measure (2026-12-17, cards 0 and 1)
+
+Loop 2's slice 9 ([spec](../plans/inkling-codesign-loop/slice-9-grouped-experts.md)): a prompt chunk's routed experts
+grouped by expert in pages of up to 32 picks (`burn_tt::route_pages`, `matmul_grouped`, per-expert F32 partials summed
+in a fixed order; ADR 0008). Performance contract, BFP8 experts, `tp:0,1`, a 1,024 cache, 32-row chunks, one B then
+one A (`TT_GROUPED_ROWS=32` against unset, `ddd75b6`). Tokens identical in both (504: `154554`; 1,016: `200001`).
+
+| | Grouped (B) | Per row (A) | |
+|---|--:|--:|--:|
+| 504-token prefill | 14,392.7 ms | 15,482.3 ms | -7.0% |
+| 1,016-token prefill | 28,563.2 ms | 30,735.6 ms | **-7.1%** |
+| Decode step | 60.30 ms | 60.34 ms | (decode is not grouped) |
+| Build | 6,853.5 s | 1,053.8 s | 6.5x (`Dependencies` 5,791.6 s against 66.6 s) |
+| Runs | `1797473792` | `1797480906` | |
+
+- **Short of the prediction** (≥18%, from the step-0 profile's 37% expert share, `1797468048`): a third of it.
+- **Agreement** (`silicon_tp_inkling`, `TT_GROUPED_ROWS=8`, `1797482214`): BFP8 on two cards against HuggingFace
+  top-1 99.22%, top-5 100%, PCC mean 0.999235 (least 0.979368), against the known-good 0.999372 (least 0.991877,
+  `1797401518`); floor 0.995. BFP4's two cards equal its one-card oracle bit for bit.
+- **The build's barrier analysis grows 87x**: what grows is being found on dummy cards before chunks of 128-512 rows
+  are measured (their build would not finish within the run's limit).
 
 ## Inkling 2 Mini: slice 7, a prompt started apart, the chunks' resets out, kept (2026-12-15, cards 0 and 1)
 
