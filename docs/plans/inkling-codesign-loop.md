@@ -47,6 +47,14 @@ trace. The exit rule uses it.
 
 Update this block at every step. It is the first thing a resumed session reads.
 
+- **Now (2026-12-17):** slice 9 ([slice-9-grouped-experts.md](inkling-codesign-loop/slice-9-grouped-experts.md),
+  approved 2026-12-16) measured at 32-row chunks: prefill **-7.1%** (1,016 tokens 28.56 s against 30.74 s,
+  `1797473792` / `1797480906`), decode unchanged, agreement held; the grouped build's barrier analysis fixed
+  (`627d925`). Chunks of 128-512 rows do not fit: a trace's entries grow with rows (5.76 GB a card at 32 rows), most
+  of them attention's piecewise layout work. **Slice 10 spec written, awaiting sign-off**
+  ([slice-10-trace-entries.md](inkling-codesign-loop/slice-10-trace-entries.md)): the position bias as a band, the
+  flash combine over the blocks as they lie, the block attention residual without per-position products; a looped
+  copy record (D1) deferred. Next: slice 9 lands at 32-row chunks (knob removed, landing gates).
 - **Now:** cycle 2, Phase A, step 13: slice 7 (batched: N6, N4c, DSpark's chunk path;
   [slice-7-batch.md](inkling-codesign-loop/slice-7-batch.md); sign-off waived by the owner) **landed in part,
   2026-12-15**: the **fresh start kept** (`bbe91e8`, `tt-models`): a prompt starts in its own traced pass and

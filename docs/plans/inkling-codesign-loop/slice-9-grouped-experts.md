@@ -110,19 +110,25 @@ The result goes into this file and sets the predictions below.
   keeps a card's entries on the host until it is stored (`UnitCapture::stream`, `pending_sections`), so the build
   process peaks at 14.1 GB with 32-row chunks and 34.8 GB with 32 and 512 (dummy, 6 layers, two cards). Bytes per row
   do fall (483 MB to 138 MB): bigger chunks pay in bytes, not in entries.
-- **What the entries are** (read and write entries in each op's sections, dummy, 6 layers):
+- **What the entries are** (each op's section entries counted, dummy, 6 layers, a 32-row chunk; corrected the same
+  day: a first count by moves alone credited the block attention residual's gathers to the position bias). One visit
+  of a full-attention layer, 3.09M entries:
 
-  | op | 32 rows | 512 rows | a move |
-  |---|--:|--:|--:|
-  | position bias: the `[t * extent, heads]` table's rows gathered, one a (query, key) pair | 115k a row, 27% | 115k a row, 51% | ~155 B |
-  | `matmul_grouped` | 151k a row, 35% | 17.7k a row, 8% | ~2 KB |
-  | resident row selects (`float_select`) | ~16k a row | ~27k a row | ~140 B |
+  | part | entries | share | what they are |
+  |---|--:|--:|---|
+  | position bias: the `[t, heads, extent]` table reshaped to `[t * extent, heads]`, rows selected, the far mask | 1,729k | 56% | `COPY_WORDS`, one a ~48-byte piece (12 heads a card, F32) |
+  | flash combine (`sum_dim` over the blocks, swaps) | 632k | 20.5% | `COPY_WORDS` |
+  | block attention residual (`attention_residual`: a `[nq, h] x [h, n]` product a position) | 339k | 11% | row-gather reads of ~62 bytes |
+  | MoE (`route_pages`, `matmul_grouped`, combine) | 108k | 3.5% | `GATHER` records, many tiles each |
+  | K/V scatter (BF16 bit repacks) | 69k | 2.2% | `COPY_WORDS` |
 
-  The bias builds `t * len` rows one move each. Built as a relative shift of `table` (each query's row a contiguous
-  run of its `extent` profile, reversed once in `proj`), it would move `t * heads` runs instead. That is the banded
-  bias of step 0, and it now also decides whether chunks can grow. Even without it, a chunk past ~128 rows needs a
-  trace that does not grow with rows (a chunk trace replayed at a row offset, or a layer's trace replayed per layer);
-  that is a design change for the owner, not part of S9.4 as approved.
+  Over the whole trace, `COPY_WORDS` from native repacks are 63% of the entries. By moves (tile reads and writes),
+  the residual's per-position products are 27% at 32 rows and 51% at 512 (115k a row either way); the grouped
+  experts fall from 151k to 17.7k a row. The bias, the flash combine and the residual all do work per (row, key)
+  or per row in pieces smaller than a tile; the experts' and projections' `GATHER` records do not. Slice 10
+  ([spec](slice-10-trace-entries.md)) takes these on. Even then, a chunk past ~128 rows needs a trace that does not
+  grow with rows (a chunk trace replayed at a row offset, or a layer's trace replayed per layer); that is a design
+  change for the owner, not part of S9.4 as approved.
 
 ## Design
 
