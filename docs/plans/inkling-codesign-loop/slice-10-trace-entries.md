@@ -190,3 +190,48 @@ therefore needs the owner's sign-off. It applies to every model's repacks.
   until S10.1-S10.3 are measured, then decide from what repacks remain.
 - **D2:** where the band applies. Recommended: aligned prefill chunks only, with decode and unaligned chunks on today's
   paths. The alternative is an on-card shifted table for every chunk.
+
+## Progress (2026-12-17)
+
+Approved 2026-12-17 (D0). D1 deferred. D2: the band for prefill chunks of whole tiles (multiples of 32), padding
+otherwise. Branch `opt/slice-10-trace-entries`:
+
+- **7daea3bb: S10.2 and S10.3.** The flash combine folds the blocks as they lie (`attention_sinks.rs`, shared with
+  Qwen4). The block attention residual makes its mix with whole-row ops (`attention_residual_rows`). Its test bounds
+  the result against an F64 reference, and a mutated denominator (`* 1.001`) fails it.
+- **0ff24d0d, 9a641627: S10.1.** The bias as a band (`band_bias`, `band_rows` in `inkling.rs`). A Toeplitz table of
+  the profiles, `[(tiles + 1) 32, 32 d_rel]`, built once at `prepare`, with a zero tile for distances outside the
+  extent. Per pass, one product `D x table^T` gives every distance tile, stacked by query tile; one row select then
+  reads each key's column. The key's column `j` comes from its position (`p % 32`), so windows whose blocks start
+  inside a tile read correctly.
+  - The band applies only when the chunk's first position is known to be a multiple of 32: `fixed` (the schedule
+    guarantees it, and `generate::schedule` now asserts it) and `hidden` when `start % 32 == 0`. Decode and other
+    chunks keep the dense table.
+  - Test `the_banded_bias_is_its_definition` checks the band against an F64 definition within `gamma_{d_rel}` of the
+    products' magnitudes. Exact zeros do not round, so the bound holds whatever the summation order. It covers
+    starts 0, 32, 992, 1,056 and 2,080, 1 to 3 query tiles, extents 1,024 and 8, and window keys starting mid-tile.
+  - Three mutations fail it: the band's edge off by one tile, the key column from list order, and the stacked
+    block's offset.
+
+**Structural gates (dummy cards, 6 layers, `cargo xtask plan`, scratch merge `scratch/plan-s9`):**
+
+| plan | entries a row | copies | GDDR a card | pass |
+|---|--:|--:|--:|---|
+| slice 9, 32 rows | 655k | 65% | 0.68 GB | plain |
+| + S10.2, S10.3 | 428k | 77% | 0.44 GB | planned |
+| + S10.1, 32 rows | 111k | 31.5% | 0.12 GB | planned |
+| + S10.1, 128 rows | 85k | 40% | 0.35 GB | planned |
+| + S10.1, 32 rows, 2,048 cache | 121k | 30% | 0.13 GB | planned |
+
+- **≤ 200k entries a row at 32 rows: met** (111k, -83%).
+- **`COPY_WORDS` ≤ 20%: not met** (31.5%). The copies fell from 13.6M to 1.1M; what remains is `tt_sum_products`'
+  repacks (0.43M) and the K/V BF16 scatter (0.39M), both D1's.
+- **Bias flat in `len`: not shown.** The band reads one row a key for each query tile, so it grows with the keys, not
+  with rows x keys. The whole chunk grows 9% a row from a 1,024 to a 2,048 cache, but the plans' op lists differ
+  (1,137 / 1,191 rows) and the bias's share cannot be isolated from their labels.
+- **128-row chunk at ≤ 8 GB a card: met by estimate.** 0.35 GB at 6 layers; 24-layer silicon has run 8.5 times the
+  6-layer dummy, so about 3 GB. Captured within the host guard (peak 14.1 GB, as at 32 rows).
+  - The first band (0ff24d0d) concatenated each query tile's part: 239k entries a row at 128 rows, 153k of them
+    that `float_cat`'s repack. 9a641627 stacks the table by query tile with whole-tile swaps and selects once.
+- **Next:** ABBA on two cards, 9a641627 against slice 9's 2bc8c960, at 32-row chunks, then the slice gates; then
+  128-row chunks.
