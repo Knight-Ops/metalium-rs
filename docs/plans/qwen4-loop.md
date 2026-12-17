@@ -1257,8 +1257,12 @@ branch, its roadmap entry):
   R^2 0.978 against 0.18 for one pooled fit; a 16-row chunk 43.1 ms fitted against 44.0 ms on the card;
 - [x] held out (2026-12-17, `dummy-device` `51f6afa`): the fitted dummy ranks them as the card did. A 16-row chunk at
   four layers is 39.46 / 46.37 / 50.02 ms (-14.9% / +7.9%), against the card's -10.8% / +17.0%: each ratio within 8%.
-  Blocks of 4 (1,144 ops against 441) are underpriced by about half their added cost: small ops cost more on the card
-  than the fit gives them. Details: `crates/tt-dummy/README.md`, "Fitted and held out".
+  Refit with every entry slot and in-L1 copy as features (`3959a993`): R^2 0.995, and 46.26 / 50.80 / 57.53 ms
+  (-8.9% / +13.2%), each ratio within 3.5%. Details: `crates/tt-dummy/README.md`, "Fitted and held out".
+- [ ] **Found by the fit: the QSA top-k's sort is ~2.15 ms an op, three a four-layer trace** (~6.4 ms of a decode step
+  at an 8,192 cache, 19.1 ms), measured by no profile: its 3,118 stamps overflow every window. Cost derived from the
+  replays' walls (`plan-fit`). Next: make the profile mode measure an op larger than a window (stamp its span only),
+  then attack the sort (two units of 120).
 
 #### 6.13b Routed experts grouped by expert for chunks (outline; spec after 6.13a)
 

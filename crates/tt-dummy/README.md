@@ -69,27 +69,39 @@ are fitted apart. The delta rule and attention report their products' FLOPs, whi
 loops. `cargo xtask plan-estimate --cost <file> <plan>...` costs plans side by side with a fit, no
 rebuild.
 
-**Fitted and held out** (2026-12-17, `51f6afa`, Qwen4's four layers, card 0, 8,192 cache, chunks of
-16, the token op): the plan `fit2-token` against profile `1797485680`, 918 ops joined by sequence,
-27 classes: R^2 0.978 (rms 36 us of a mean span 68 us; one pooled fit alone: 0.18). Joined ops' sums,
-card / fit / prior: a 16-row chunk 44.0 / 43.1 / 10.1 ms, `Step(64)` 9.1 / 11.3 / 3.2 ms,
-`Step(8192)` 7.7 / 9.1 / 1.6 ms. The whole chunk trace is 46.4 ms fitted against 50.1 ms a chunk timed
-on the host (25.07 s for 8,000 tokens, run `1797486194`). Decode stays ~20% high, most of it
-`native repack` (decode's 35 repacks 0.48 ms on the card, 2.0 ms fitted). Held out, the WY delta rule (qwen4-loop 6.13a), planned from its
-commits' model files and costed with that fit:
+**Fitted and held out** (2026-12-17, `3959a993`, Qwen4's four layers, card 0, 8,192 cache, chunks of
+16, the token op): the plan `fit4-token` against profile `1797485680`, 918 ops joined by sequence,
+27 classes on eight features: R^2 0.995 (rms 17 us of a mean span 68 us; one pooled fit alone: 0.53).
+The features that made it fit are a plan row's every entry slot and its in-L1 copy entries
+(`listed`, `copies`, found by the Inkling session's memory probe): 99% of a chunk trace's entries sit in
+`PAIR` sections and repacks' `COPY_WORDS`, which the units' own stream entries (`entries`) do not
+count. With stream entries, GDDR/L1 bytes and FLOPs only (`51f6afa`), R^2 was 0.978 and decode ~20%
+high, most of it `native repack` priced by bytes. Joined ops' sums, card / fit / prior: a 16-row
+chunk 44.0 / 44.0 / 10.1 ms, `Step(64)` 9.1 / 9.5 / 3.2 ms, `Step(8192)` 7.7 / 7.9 / 1.6 ms.
+
+**What no replay measures.** An op of more stamps than a profile window holds (928) overflows every
+window it is in: the QSA top-k's sort (3,118 stamps, two units) has no row in any profile. `plan-fit`
+costs such a class from each trace's median replay wall less its measured spans and the fit's other
+unmeasured ops: **2.15 ms a sort**, three a four-layer trace. That is ~6.4 ms of a decode step at an
+8,192 cache (19.1 ms median replay) and of a 16-row chunk (51.6 ms), invisible to every profile so far.
+Whole traces, fitted against the card's median replay: a 16-row chunk 50.8 / 51.6 ms, `Step(8192)`
+20.0 / 19.1 ms, `Step(64)` 9.5 / 9.1 ms.
+
+Held out, the WY delta rule (qwen4-loop 6.13a), planned from its commits' model files and costed with
+that fit:
 
 | 16-row chunk | dummy, 4 layers | card, 40 layers, two cards (8,000 tokens) |
 |---|--:|--:|
-| WY, blocks of 64 (`ae3eae8`) | 39.46 ms (-14.9%) | 188.78 s (-10.8%) |
-| token op | 46.37 ms | 211.60 s |
-| WY, blocks of 4 (`91db4b1`) | 50.02 ms (+7.9%) | 247.61 s (+17.0%) |
+| WY, blocks of 64 (`ae3eae8`) | 46.26 ms (-8.9%) | 188.78 s (-10.8%) |
+| token op | 50.80 ms | 211.60 s |
+| WY, blocks of 4 (`91db4b1`) | 57.53 ms (+13.2%) | 247.61 s (+17.0%) |
 
-The ranking is the card's, and each ratio to the token op is within 8% of the card's (0.851 against
-0.892; 1.079 against 1.170). The prior ranks blocks of 4 the slowest too, but only from its entries:
-it put the whole chunk at 10 ms. The dummy still underprices many small ops: blocks of 4 are 1,144
-ops against 441, and the fit adds about half of what the card added. The comparison spans 4 layers
-on one card against 40 layers on two. The DeltaNet share matches (3 of 4 layers, 30 of 40), but the
-exchanges do not.
+The ranking is the card's, and each ratio to the token op is within 3.5% of the card's (0.911
+against 0.892; 1.132 against 1.170). With the first fit (`51f6afa`) they were within 8% (0.851, 1.079):
+blocks of 4's many small ops were priced at half their cost. Capping a class at two terms
+(`--terms 2`) fits as well in sample and worse held out (0.875, 1.073), so the default keeps all eight.
+The comparison spans 4 layers on one card against 40 layers on two. The DeltaNet share matches (3 of 4
+layers, 30 of 40), but the exchanges do not.
 
 ## The card it pretends to be
 
