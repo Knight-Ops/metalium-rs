@@ -100,18 +100,6 @@ pub struct Qwen4<B: Backend> {
     /// The numeric contract the model was stored for ([`Qwen4::pretrained_for_inference`]).
     #[module(skip)]
     numerics: Option<burn_tt::Numerics>,
-    /// The DeltaNets' rule for several tokens chunkwise in blocks of this many (the performance
-    /// contract's, qwen4-loop 6.13a: set with it, on the card's model and on flex's emulation of
-    /// it), else a token at a time.
-    #[module(skip)]
-    delta_block: Option<usize>,
-}
-
-/// The chunkwise delta rule's block under the performance contract: HuggingFace's own prefill's.
-const DELTA_BLOCK: usize = 64;
-
-fn delta_block(numerics: burn_tt::Numerics) -> Option<usize> {
-    (numerics == burn_tt::Numerics::Performance).then_some(DELTA_BLOCK)
 }
 
 /// The format the card stores the routed experts in under `numerics` (ADR 0006): F32 under the
@@ -269,7 +257,6 @@ impl<B: Backend> Qwen4<B> {
             hash: NgramHash::new(config, 0),
             halves: false,
             numerics: None,
-            delta_block: None,
         }
     }
 
@@ -330,7 +317,6 @@ impl<B: Backend> Qwen4<B> {
         target.table = self.table.clone();
         target.halves = self.halves;
         target.numerics = self.numerics;
-        target.delta_block = self.delta_block;
         let mut fill = Fill(collect.0.into_iter());
         let target = target.map(&mut fill);
         assert!(fill.0.next().is_none(), "as many parameters");
@@ -432,7 +418,6 @@ impl<B: Backend> Qwen4<B> {
     /// arithmetic costs on values another contract stored (`silicon_tp_qwen4`).
     pub fn computing_under(mut self, numerics: burn_tt::Numerics) -> Self {
         self.numerics = Some(numerics);
-        self.delta_block = delta_block(numerics);
         self
     }
 
@@ -443,7 +428,6 @@ impl<B: Backend> Qwen4<B> {
     /// rounding is the card's alone).
     pub fn emulating(self, numerics: burn_tt::Numerics) -> Result<Self, LoadError> {
         let mut model = crate::quant::apply(self, &storage_plan(numerics), &crate::quant::Emulated);
-        model.delta_block = delta_block(numerics);
         if let Some(format) = experts_format(numerics) {
             let bank = model.bank.as_ref().expect("a bank");
             model.bank = Some(Arc::new(bank.rounded(format)?));
@@ -625,7 +609,7 @@ impl<B: Backend> Qwen4<B> {
             let (h, w) = layer.attn_hyper_connection.read(x.clone());
             let y = match (&mut state.layers[i], &layer.linear_attn, &layer.self_attn) {
                 (LayerState::Recurrent { conv, s }, Some(net), None) => {
-                    net.forward(m, h, conv, s, None, self.delta_block)
+                    net.forward(m, h, conv, s, None)
                 }
                 (LayerState::Attention { k, v }, None, Some(attn)) => {
                     let unselected = match (&layer.indexer, &table) {
@@ -941,14 +925,7 @@ impl<B: Backend> Qwen4<B> {
                     let [_, _, past, c] = a.dims();
                     let mut conv = a.reshape([1, past, c]);
                     let mut s = b;
-                    let y = net.forward(
-                        m,
-                        h,
-                        &mut conv,
-                        &mut s,
-                        at_all.padding.as_ref(),
-                        self.delta_block,
-                    );
+                    let y = net.forward(m, h, &mut conv, &mut s, at_all.padding.as_ref());
                     rec_new.extend([conv.reshape([1, 1, past, c]), s]);
                     y
                 }
@@ -1242,7 +1219,6 @@ impl<B: burn_tt::storage::StorageBackend> Qwen4<B> {
         }
         model.halves = halves;
         model.numerics = Some(numerics);
-        model.delta_block = delta_block(numerics);
         Ok((model, loaded))
     }
 
@@ -1474,37 +1450,6 @@ mod tests {
                 let worst = largest_difference(a, b);
                 assert!(worst < 1e-4, "prompt {len}, prediction {i}: {worst}");
             }
-        }
-    }
-
-    /// 6.13a: with the DeltaNets' rule chunkwise (blocks of 4, so a chunk of 7 spans two and a
-    /// prompt at once many), the fixed schedule's and the eager model's tokens are the
-    /// token-at-a-time model's. The rule itself is checked against its derived bound in
-    /// `qwen35`; here the model's greedy tokens agree, the logits' largest difference printed.
-    #[test]
-    fn the_chunkwise_delta_rule_generates_the_token_at_a_time_tokens() {
-        use crate::generate::{generate_fixed, Shapes};
-        // One model, its rule switched between runs (a clone of a random model not yet read is
-        // another model: its parameters are made when first read).
-        let mut model = Qwen4::<Flex>::random(&SPARSE_TOY, &FlexDevice);
-        let shapes = Shapes::new(56, &[7]);
-        for len in [5usize, 21, 38] {
-            let prompt: Vec<i32> = prompt(len).into_iter().map(|x| x as i32).collect();
-            model.delta_block = None;
-            let want = model.generate(&prompt, 6, Precision::F32, &FlexDevice);
-            model.delta_block = Some(4);
-            let eager = model.generate(&prompt, 6, Precision::F32, &FlexDevice);
-            let fixed = generate_fixed(&model, &prompt, 6, &shapes, &FlexDevice).unwrap();
-            assert_eq!(eager.tokens, want.tokens, "prompt {len}: eager tokens");
-            assert_eq!(fixed.tokens, want.tokens, "prompt {len}: fixed tokens");
-            let worst = fixed
-                .logits
-                .iter()
-                .zip(&want.logits)
-                .chain(eager.logits.iter().zip(&want.logits))
-                .map(|(a, b)| largest_difference(a, b))
-                .fold(0.0f32, f32::max);
-            eprintln!("prompt {len}: logits within {worst:e} of the token-at-a-time model's");
         }
     }
 

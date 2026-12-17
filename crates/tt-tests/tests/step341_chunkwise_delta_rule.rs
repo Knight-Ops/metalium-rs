@@ -205,3 +205,141 @@ fn the_chunkwise_rule_on_the_card_is_within_its_bound() {
         }
     });
 }
+
+/// Keys alike to `cos` (each the unit sum of a shared direction and its own), write strengths
+/// in `[0.5, 1)`, log decays in `[-0.1, 0]`: where the WY form's `T` is least well conditioned.
+fn alike_inputs(c: Case, seed: u64, mix: f32) -> [Vec<f32>; 6] {
+    let [s, q, k, v, _, _] = inputs(c, seed);
+    let Case { vh, kh, kd, t, .. } = c;
+    let shared = uniform(seed + 9, kh * kd, -1.0, 1.0);
+    let k: Vec<f32> = k
+        .chunks(kd)
+        .enumerate()
+        .flat_map(|(i, row)| {
+            let h = i % kh;
+            row.iter()
+                .zip(&shared[h * kd..(h + 1) * kd])
+                .map(|(a, b)| (1.0 - mix) * a + mix * b)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let k = unit_rows(k, kd, 1.0);
+    let g = uniform(seed + 5, t * vh, -0.1, 0.0);
+    let beta = uniform(seed + 6, t * vh, 0.5, 1.0);
+    [s, q, k, v, g, beta]
+}
+
+/// The card's largest error over the largest exact magnitude, outputs and state, per head's worst.
+fn relative_error(c: Case, x: &[Vec<f32>; 6], card: &(Vec<f32>, Vec<f32>)) -> (f64, f64) {
+    let Case {
+        vh, kh, kd, vd, t, ..
+    } = c;
+    let [s, q, k, v, g, beta] = x;
+    let f = |x: &[f32]| x.iter().map(|&v| f64::from(v)).collect::<Vec<_>>();
+    let (mut eo, mut es) = (0f64, 0f64);
+    for h in 0..vh {
+        let kh_of = h / (vh / kh);
+        let rows = |all: &[f32], heads: usize, which: usize, width: usize| -> Vec<f64> {
+            (0..t)
+                .flat_map(|r| f(&all[(r * heads + which) * width..(r * heads + which + 1) * width]))
+                .collect()
+        };
+        let (o, s_after) = tt_models::delta_bound::sequential_head(
+            &f(&s[h * kd * vd..(h + 1) * kd * vd]),
+            &rows(q, kh, kh_of, kd),
+            &rows(k, kh, kh_of, kd),
+            &rows(v, vh, h, vd),
+            &rows(g, vh, h, 1),
+            &rows(beta, vh, h, 1),
+            kd,
+            vd,
+        );
+        let got_o: Vec<f64> = (0..t)
+            .flat_map(|r| f(&card.0[(r * vh + h) * vd..(r * vh + h + 1) * vd]))
+            .collect();
+        let got_s = f(&card.1[h * kd * vd..(h + 1) * kd * vd]);
+        let rel = |exact: &[f64], got: &[f64]| {
+            let top = exact.iter().fold(0f64, |m, x| m.max(x.abs()));
+            exact
+                .iter()
+                .zip(got)
+                .fold(0f64, |m, (e, g)| m.max((e - g).abs()))
+                / top
+        };
+        eo = eo.max(rel(&o, &got_o));
+        es = es.max(rel(&s_after, &got_s));
+    }
+    (eo, es)
+}
+
+/// A measurement, not a gate: the card's error against the exact rule for the token-at-a-time op,
+/// the WY form at blocks of 16, 8, 4 and 2, and at 8 with each product split (`a = hi + lo`, `hi`
+/// 8 significant bits, `a b ~ hi_a hi_b + lo_a hi_b + hi_a lo_b`), keys alike to several degrees.
+/// On ttsim (2026-12-17), error over the largest exact value at keys alike to cos 0.5-0.95,
+/// outputs / state: token op 1.4-1.7e-3 / 1.9-2.3e-3; blocks of 2 1.9-2.4e-3 / 2.3-2.5e-3; 4
+/// 1.9-2.6e-3 / 3.2-4.5e-3; 8 0.9-1.2e-2 / 2.2-2.7e-2; 8 split 1.3-2.3e-3 / 3.3-5.2e-3; 16
+/// 0.30-0.32 / 0.69-0.72. With unrelated keys every form is within 1-3e-3. The card's products
+/// align each group of 8 terms to 10 bits below its largest, and `T = (I + A)^-1` of alike keys
+/// grows with the block: hence Qwen4's block of 4 (`qwen4::model::DELTA_BLOCK`).
+#[test]
+#[ignore = "measurement probe: cargo test -p tt-tests --test step341_chunkwise_delta_rule -- --ignored --nocapture"]
+fn probe_the_card_error_of_each_form() {
+    // Veltkamp's split: `hi` keeps the top 8 bits of `x`'s significand (exact in a product's
+    // operand format), `lo = x - hi` exactly.
+    fn split(x: Tensor<TtBackend, 4>) -> (Tensor<TtBackend, 4>, Tensor<TtBackend, 4>) {
+        let c = x.clone() * 65537.0;
+        let hi = c.clone() - (c - x.clone());
+        (hi.clone(), x - hi)
+    }
+    with_device(config(), |d| {
+        let c = CASES[1];
+        let Case {
+            vh, kh, kd, vd, t, ..
+        } = c;
+        for mix in [0.0f32, 0.5, 0.8, 0.95] {
+            let x = alike_inputs(c, 77, mix);
+            let [s, q, k, v, g, beta] = &x;
+            let up = |s: &[f32]| upload(s, [1, vh, kd, vd], &d);
+            let (q4, k4, v4) = (
+                upload(q, [1, t, kh, kd], &d),
+                upload(k, [1, t, kh, kd], &d),
+                upload(v, [1, t, vh, vd], &d),
+            );
+            let (g3, b3) = (upload(g, [1, t, vh], &d), upload(beta, [1, t, vh], &d));
+            let decay = g3.clone().exp();
+            let (o, st) = burn_tt::delta_rule(&up(s), &q4, &k4, &v4, &decay, &b3)
+                .expect("the one-op rule takes Qwen4's head shape");
+            let token = relative_error(c, &x, &(host(o), host(st)));
+            println!(
+                "MEASURE keys alike {mix}: token op: outputs {:.2e}, state {:.2e}",
+                token.0, token.1
+            );
+            let mut forms = vec![];
+            for block in [16usize, 8, 4, 2] {
+                let e = relative_error(c, &x, &on_card(c, &x, block, &d));
+                println!(
+                    "MEASURE keys alike {mix}: WY {block}: outputs {:.2e}, state {:.2e}",
+                    e.0, e.1
+                );
+            }
+            let mut st = up(s);
+            let o = tt_models::qwen35::delta_rule_chunkwise_with(
+                &mut st,
+                q4.clone(),
+                k4.clone(),
+                v4.clone(),
+                g3.clone(),
+                b3.clone(),
+                8,
+                |a, b| {
+                    let ((ah, al), (bh, bl)) = (split(a), split(b));
+                    ah.clone().matmul(bh.clone()) + (al.matmul(bh) + ah.matmul(bl))
+                },
+            );
+            forms.push(("WY 8 split", relative_error(c, &x, &(host(o), host(st)))));
+            for (name, (eo, es)) in forms {
+                println!("MEASURE keys alike {mix}: {name}: outputs {eo:.2e}, state {es:.2e}");
+            }
+        }
+    });
+}
