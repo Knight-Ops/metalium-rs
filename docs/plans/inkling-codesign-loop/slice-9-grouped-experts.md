@@ -51,6 +51,32 @@ It splits a chunk's 960 ms into:
 
 The result goes into this file and sets the predictions below.
 
+### Step 0 result (run 1797468048, 2026-12-17; two cards, BFP8 experts, performance contract, profile build)
+
+- **A 32-row chunk takes 1,035 ms on the card** (median of 51 replays, unit 0), 1,438 ms host-timed with the stamps'
+  read-back. Unprofiled it is ~960 ms. The profiled bench reports 22.9 s for 504 tokens, and the build took 34 min.
+- **Coverage is thin.** The stamp windows reached only ops 0-372 of the trace's 9,512, i.e. the first two 16-row
+  visits. The routed `gate | up` gather of the first visit (op 160) overflowed its unit and is unstamped; it is taken
+  as op 170's 2.4 ms, its twin in the visit's second half.
+- **One full visit (ops 54-220, 16 rows of one layer): ~20.3 ms, spans summed.** 48 visits of ~20 ms make up the
+  ~1 s chunk, so the visit is representative.
+
+| share of a visit | us | % | what |
+|---|--:|--:|---|
+| routed experts | ~7,550 | 37 | `gate \| up` gathers 2 x 2.4 ms, `down` streamed 2 x 1.0 ms, the halves' exchange 0.25 ms, glue |
+| attention glue | 6,491 | 32 | `float_mask_fill` 1.9 ms, `float_reshape` 1.76 ms, `float_select` 0.78 ms, `float_sum_dim` 0.87 + 0.29 ms: native repacks over rows x cache |
+| dense matmuls | 2,591 | 13 | the projections' row-gather pairs (0.5 ms each) |
+| `tt_sum_products` | 1,838 | 9 | 64 ops of ~43 us, a row each |
+| other | 1,176 | 6 | element-wise chains, norms |
+| K/V scatter | 604 | 3 | two BF16 bit repacks a visit |
+
+- **Reading.** The routed experts are the largest single share, but a minority (~37%). Attention's glue is nearly as
+  large, and it scales with rows x cache length, so it grows at long prompts. The `tt_sum_products` ops (one a row)
+  and the native repacks are per-row work that big chunks do not amortise.
+- **Consequence for this slice.** Grouping can remove at most ~37% of a 32-row chunk's time. At 1,016 tokens that is
+  30.7 s -> ~20 s at best, short of the slice's 15 s target. The rest of the target needs bigger chunks (S9.5) plus
+  the next slice: attention's repacks and `tt_sum_products`. The direct measure is the grouped A/B (run queued).
+
 ## Design
 
 ### S9.1 The route table: a new op, exact integer work
@@ -196,8 +222,8 @@ is a fixed rule, not a knob, once measured.
 
 - **ABBA on two cards, BFP8, performance contract.** At 56 / 504 / 1,016 / 4,080 tokens, plus the 8,000-token target
   once chunks of 512 or more fit. Decode in the same runs.
-- **Prediction:** set from step 0's profile. Provisionally, the routed experts' per-row cost falls ~10x, and prefill
-  at 1,016 tokens falls by at least half of the experts' measured share.
+- **Prediction (from step 0):** the routed experts are ~37% of a 32-row chunk. Grouped at 32 rows, prefill at 1,016
+  tokens falls by at least half of that share, i.e. ≥18% (30.7 s -> ≤25 s); bigger chunks are measured separately.
 - **Kill:** prefill not ≥1% better end to end, or decode worse by more than 0.5%.
 - **Target for the slice:** 1,016 tokens in ≤ 15 s (today 30.7 s), and 512-row chunks fitting.
 - **Beyond this slice:** a usable 8K prefill (≤ 10 s) needs later slices: attention's per-row work and the glue's op
