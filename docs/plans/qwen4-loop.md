@@ -1249,10 +1249,16 @@ fitted to a profile (`cargo xtask plan-fit`), with a per-op compute term.
 
 **After 6.13a's runs (blocks of 64 and of 4): the dummy device predicts time** (owner, 2026-12-17; `dummy-device`
 branch, its roadmap entry):
-- [ ] one profiled card run of the prefill at the plans' commit, and `cargo xtask plan-fit` to it;
-- [ ] a per-op compute term in `est_us` (tiles computed, an op's inner loop such as the delta rule's tokens);
-- [ ] held out: the fitted dummy ranks blocks of 64, the token op and blocks of 4 as the card did (188.8 < 211.6 <
-  247.6 s at 8,000 tokens), their prefills within ~10%.
+- [x] one profiled card run of the prefill at the plans' commit, and `cargo xtask plan-fit` to it (profile
+  `1797485680`; digests equal on all four traces against the unprofiled run `1797486194`; `plan-fit` joins ops by
+  sequence, since a profiled build merges one barrier run differently);
+- [x] a per-op compute term in `est_us`: each op class fitted by itself (intercept, entries, GDDR and L1 KB on the
+  busiest unit, MFLOPs), the delta rule and attention reporting their products' FLOPs, which carry their inner loops.
+  R^2 0.978 against 0.18 for one pooled fit; a 16-row chunk 43.1 ms fitted against 44.0 ms on the card;
+- [x] held out (2026-12-17, `dummy-device` `51f6afa`): the fitted dummy ranks them as the card did. A 16-row chunk at
+  four layers is 39.46 / 46.37 / 50.02 ms (-14.9% / +7.9%), against the card's -10.8% / +17.0%: each ratio within 8%.
+  Blocks of 4 (1,144 ops against 441) are underpriced by about half their added cost: small ops cost more on the card
+  than the fit gives them. Details: `crates/tt-dummy/README.md`, "Fitted and held out".
 
 #### 6.13b Routed experts grouped by expert for chunks (outline; spec after 6.13a)
 

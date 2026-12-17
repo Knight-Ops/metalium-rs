@@ -14,6 +14,7 @@ TT_QWEN4_LAYERS=4 TT_TOPOLOGY=tp:0,1 cargo xtask plan --filter qwen4_traced_gene
 cargo xtask plan --filter step305_four_layers_traced --blocks <file>
 cargo xtask plan-diff target/plan/<before> target/plan/<after>
 cargo xtask plan-fit --plan target/plan/<run> --profile target/silicon/profile/<run>
+cargo xtask plan-estimate --cost target/plan/<run>/cost.txt target/plan/<a> target/plan/<b>
 ```
 
 `cargo xtask plan --help` has the options. A plan test lives in
@@ -55,12 +56,40 @@ its `BENCH` records' `block_cache`) and pins the copy, so nothing reaches the ca
 
 `plan.json`: the bench, commit, fixture, block file, unanswered questions and each trace's totals.
 
-`est_us = entry_us * entries_busiest + barrier_us * barrier + max(unit_bytes_busiest / unit_gbps,
-read / card_read_gbps + write / card_write_gbps) + flops / peak`, with priors from the scoreboard
-(0.33 us an entry, 1.5 us a barrier, 81.4 GB/s a unit, 487/389 GB/s the card, 663 TFLOP/s).
-`cargo xtask plan-fit` fits them by non-negative least squares to a profile of the same build and
-writes a file `TT_PLAN_COST` reads. An estimate, not a measurement: it has never been fitted (see
-below).
+`est_us`: without a fit, `entry_us * entries_busiest + barrier_us * barrier + max(unit_bytes_busiest /
+unit_gbps, read / card_read_gbps + write / card_write_gbps) + flops / peak`, with priors from the
+scoreboard (0.33 us an entry, 1.5 us a barrier, 81.4 GB/s a unit, 487/389 GB/s the card, 663 TFLOP/s).
+The priors are 3-6x low on a card (below). With `TT_PLAN_COST=<file>` from `cargo xtask plan-fit`: each
+op class (its first list's name: `matmul gather`, `native repack`, `delta rule gather`...) costs
+`intercept + entry * entries_busiest + unit * unit_KB_busiest + l1 * l1_KB_busiest + flop * MFLOPs`,
+fitted to a profile of the same build by non-negative least squares; a class the profile did not show
+costs the pooled fit's (`*`). One cost an entry cannot fit a decode step and a 16-row chunk together (a
+chunk's entry moves 16 rows; the delta rule's 5 entries loop over the tokens in L1), so the classes
+are fitted apart. The delta rule and attention report their products' FLOPs, which carry those
+loops. `cargo xtask plan-estimate --cost <file> <plan>...` costs plans side by side with a fit, no
+rebuild.
+
+**Fitted and held out** (2026-12-17, `51f6afa`, Qwen4's four layers, card 0, 8,192 cache, chunks of
+16, the token op): the plan `fit2-token` against profile `1797485680`, 918 ops joined by sequence,
+27 classes: R^2 0.978 (rms 36 us of a mean span 68 us; one pooled fit alone: 0.18). Joined ops' sums,
+card / fit / prior: a 16-row chunk 44.0 / 43.1 / 10.1 ms, `Step(64)` 9.1 / 11.3 / 3.2 ms,
+`Step(8192)` 7.7 / 9.1 / 1.6 ms. The whole chunk trace is 46.4 ms fitted against 50.1 ms a chunk timed
+on the host (25.07 s for 8,000 tokens, run `1797486194`). Decode stays ~20% high, most of it
+`native repack` (decode's 35 repacks 0.48 ms on the card, 2.0 ms fitted). Held out, the WY delta rule (qwen4-loop 6.13a), planned from its
+commits' model files and costed with that fit:
+
+| 16-row chunk | dummy, 4 layers | card, 40 layers, two cards (8,000 tokens) |
+|---|--:|--:|
+| WY, blocks of 64 (`ae3eae8`) | 39.46 ms (-14.9%) | 188.78 s (-10.8%) |
+| token op | 46.37 ms | 211.60 s |
+| WY, blocks of 4 (`91db4b1`) | 50.02 ms (+7.9%) | 247.61 s (+17.0%) |
+
+The ranking is the card's, and each ratio to the token op is within 8% of the card's (0.851 against
+0.892; 1.079 against 1.170). The prior ranks blocks of 4 the slowest too, but only from its entries:
+it put the whole chunk at 10 ms. The dummy still underprices many small ops: blocks of 4 are 1,144
+ops against 441, and the fit adds about half of what the card added. The comparison spans 4 layers
+on one card against 40 layers on two. The DeltaNet share matches (3 of 4 layers, 30 of 40), but the
+exchanges do not.
 
 ## The card it pretends to be
 
