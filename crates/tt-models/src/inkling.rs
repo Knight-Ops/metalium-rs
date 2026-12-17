@@ -1194,6 +1194,9 @@ pub fn attention_residual<B: Backend>(
 ) -> Vec<Tensor<B, 3>> {
     let [nq, h] = queries.dims();
     let [_, t, _] = normed[0].dims();
+    if t > 1 {
+        return attention_residual_rows(queries, normed);
+    }
     // `[1, t, n, h]`: the position as the batch, the states as the keys and values, as the
     // reference's `eager_attention_forward` takes them.
     let stacked = Tensor::cat(
@@ -1211,6 +1214,48 @@ pub fn attention_residual<B: Backend>(
     let mixed = burn::tensor::activation::softmax(scores, 3).matmul(stacked); // [1, t, nq, h]
     (0..nq)
         .map(|q| mixed.clone().narrow(2, q, 1).reshape([1, t, h]))
+        .collect()
+}
+
+/// [`attention_residual`] over `t > 1` rows without a product a position (slice 10, S10.3): each
+/// state's scores for every row at once, `normed_n [t, h] x queries^T [h, nq]`, the softmax over the
+/// `n` states element by element, and each query's mix `sum_n p_n[:, q] * normed_n`. The same dot
+/// products over `h` as the per-position form; the softmax's sums run over the states in order
+/// (ADR 0008: held to the base model, not to the per-position form's bits). Every op works on whole
+/// tiles, where the per-position form's batched products read rows in pieces of ~62 bytes
+/// (11% of a full-attention visit's trace entries at 32-row chunks).
+fn attention_residual_rows<B: Backend>(
+    queries: Tensor<B, 2>,
+    normed: &[Tensor<B, 3>],
+) -> Vec<Tensor<B, 3>> {
+    let [nq, h] = queries.dims();
+    let [_, t, _] = normed[0].dims();
+    let states: Vec<Tensor<B, 2>> = normed.iter().map(|s| s.clone().reshape([t, h])).collect();
+    let qt = queries.cast(DType::F32).transpose();
+    let scale = (h as f64).powf(-0.5);
+    let scores: Vec<Tensor<B, 2>> = states
+        .iter()
+        .map(|s| s.clone().matmul(qt.clone()).mul_scalar(scale))
+        .collect();
+    let top = scores[1..]
+        .iter()
+        .fold(scores[0].clone(), |m, s| m.max_pair(s.clone()));
+    let e: Vec<Tensor<B, 2>> = scores
+        .into_iter()
+        .map(|s| (s - top.clone()).exp())
+        .collect();
+    let den = e[1..].iter().fold(e[0].clone(), |d, x| d + x.clone());
+    let p: Vec<Tensor<B, 2>> = e.into_iter().map(|x| x / den.clone()).collect();
+    (0..nq)
+        .map(|q| {
+            let mixed = states
+                .iter()
+                .zip(&p)
+                .map(|(s, p)| p.clone().narrow(1, q, 1).expand([t, h]) * s.clone())
+                .reduce(|a, b| a + b)
+                .expect("a state");
+            mixed.reshape([1, t, h])
+        })
         .collect()
 }
 
@@ -3506,5 +3551,96 @@ mod tests {
         let l = logits(&model, &mut s, &[1, 2, 3]);
         assert_eq!(l.len(), cfg.unpadded_vocab);
         assert!(l.iter().all(|v| v.is_finite() && v.abs() <= 30.0));
+    }
+
+    /// S10.3: the per-row block residual ([`attention_residual_rows`]) against an F64 reference,
+    /// within a derived bound. With `u = 2^-24`, a state `n`'s score is a dot product over `h`
+    /// times the scale: its error is at most `sigma_n = (h + 1) u scale sum_i |s_ni q_i|` (the dot
+    /// product's `gamma_h`, the scale's rounding). The top is one of the scores, so each
+    /// `s_n - top` errs by at most `sigma_n + sigma_max + u |s_n - top|`, and its `exp` (1 ulp,
+    /// `2u`) carries that as a relative error `eps_n`. The denominator's `n - 1` additions add
+    /// `(n - 1) u` and the division `u`, so `|p_n - exact| <= (2 eps_max + n u) p_n`. The mix's
+    /// products and `n - 1` additions add `(n + 1) u`:
+    /// `|out - exact| <= (2 eps_max + (2 n + 1) u) sum_n p_n |s_n|`.
+    #[test]
+    fn the_rows_block_residual_is_within_its_bound() {
+        use burn::tensor::TensorData;
+        use burn_flex::{Flex, FlexDevice};
+        let dev = FlexDevice;
+        let values = |n: usize, seed: u64| -> Vec<f32> {
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+                })
+                .collect()
+        };
+        let u = f64::from(f32::EPSILON) / 2.0;
+        for (t, h, n, nq, seed) in [
+            (32, 256, 3, 1, 1u64),
+            (64, 2304, 5, 2, 7),
+            (33, 96, 1, 4, 11),
+        ] {
+            // Scores of a few units: inputs scaled so the softmax is neither flat nor one-hot.
+            let q = values(nq * h, seed);
+            let states: Vec<Vec<f32>> = (0..n)
+                .map(|k| {
+                    values(t * h, seed + 1 + k as u64)
+                        .iter()
+                        .map(|x| 2.0 * x)
+                        .collect()
+                })
+                .collect();
+            let qt = Tensor::<Flex, 2>::from_data(TensorData::new(q.clone(), [nq, h]), &dev);
+            let normed: Vec<Tensor<Flex, 3>> = states
+                .iter()
+                .map(|s| Tensor::from_data(TensorData::new(s.clone(), [1, t, h]), &dev))
+                .collect();
+            let got = attention_residual_rows(qt, &normed);
+            let scale = (h as f64).powf(-0.5);
+            for (qi, out) in got.into_iter().enumerate() {
+                let out: Vec<f32> = out.into_data().to_vec().unwrap();
+                for r in 0..t {
+                    let dot = |s: &[f32]| -> (f64, f64) {
+                        (0..h).fold((0.0, 0.0), |(v, a), i| {
+                            let p = f64::from(s[r * h + i]) * f64::from(q[qi * h + i]);
+                            (v + p, a + p.abs())
+                        })
+                    };
+                    let (sc, sig): (Vec<f64>, Vec<f64>) = states
+                        .iter()
+                        .map(|s| {
+                            let (v, a) = dot(s);
+                            (v * scale, (h + 1) as f64 * u * scale * a)
+                        })
+                        .unzip();
+                    let top = sc.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let sig_max = sig.iter().copied().fold(0.0, f64::max);
+                    let eps = (0..n)
+                        .map(|k| {
+                            let x = sig[k] + sig_max + u * (sc[k] - top).abs();
+                            x.exp_m1() + 2.0 * u * x.exp()
+                        })
+                        .fold(0.0, f64::max);
+                    let e: Vec<f64> = sc.iter().map(|x| (x - top).exp()).collect();
+                    let den: f64 = e.iter().sum();
+                    for c in 0..h {
+                        let (want, mag) = (0..n).fold((0.0, 0.0), |(w, m), k| {
+                            let v = f64::from(states[k][r * h + c]);
+                            (w + e[k] / den * v, m + e[k] / den * v.abs())
+                        });
+                        let bound = (2.0 * eps + (2 * n + 1) as f64 * u) * mag;
+                        let have = f64::from(out[r * h + c]);
+                        assert!(
+                            (have - want).abs() <= bound,
+                            "t {t} h {h} n {n} q {qi} row {r} col {c}: {have} against {want}, bound {bound}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

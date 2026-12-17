@@ -255,14 +255,25 @@ fn flash<B: Backend>(
             [p.matmul(vb), m, lb]
         }
     };
-    // The combine: the blocks a tensor's rows, `[b h, t, nb, _]`.
-    let sink = sink.reshape([bh, t, 1, 1]);
-    let m = m.swap_dims(1, 2);
-    let top = m.clone().max_dim(2).max_pair(sink.clone());
-    let w = (m - top.clone().expand([bh, t, nb, 1])).exp();
-    let den = (w.clone() * lb.swap_dims(1, 2)).sum_dim(2) + (sink - top).exp();
-    let o = (w.expand([bh, t, nb, dv]) * o.swap_dims(1, 2)).sum_dim(2);
-    (o / den.expand([bh, t, 1, dv])).reshape([b, h, t, dv])
+    // The combine over the blocks as they lie, `[b h, nb, t, _]` (slice 10, S10.2): block `j`'s
+    // slice `[b h, 1, t, _]` of each part, folded in block order. Every op works on whole tiles;
+    // swapping the blocks into rows first (`[b h, t, nb, _]`) made each part a native repack, a
+    // fifth of a full-attention visit's trace entries at 32-row chunks. The same running maximum,
+    // weights and sums, block by block in order.
+    let sink = sink.reshape([bh, 1, t, 1]);
+    let slice = |x: &Tensor<B, 4>, j: usize| x.clone().narrow(1, j, 1);
+    let top = (1..nb)
+        .fold(slice(&m, 0), |a, j| a.max_pair(slice(&m, j)))
+        .max_pair(sink.clone());
+    let w: Vec<Tensor<B, 4>> = (0..nb)
+        .map(|j| (slice(&m, j) - top.clone()).exp())
+        .collect();
+    let den = (1..nb).fold(w[0].clone() * slice(&lb, 0), |a, j| {
+        a + w[j].clone() * slice(&lb, j)
+    }) + (sink - top.clone()).exp();
+    let part = |j: usize| w[j].clone().expand([bh, 1, t, dv]) * slice(&o, j);
+    let o = (1..nb).fold(part(0), |a, j| a + part(j));
+    (o / den.expand([bh, 1, t, dv])).reshape([b, h, t, dv])
 }
 
 #[cfg(test)]
