@@ -472,8 +472,14 @@ mod tests {
         assert_eq!((load.count, decode.count, decode.bytes), (1, 1, 1000));
         assert!(decode.exclusive >= Duration::from_millis(6));
         assert!(load.exclusive >= Duration::from_millis(4));
-        assert!(load.exclusive < Duration::from_millis(6), "{load:?}");
+        // The outer span's own time leaves out the inner span's: exact, whatever the host's load
+        // (a wall-clock bound such as `< 6 ms` failed on a busy host when the thread was descheduled).
         assert_eq!(load.exclusive + decode.inclusive, load.inclusive);
+        assert!(decode.inclusive >= Duration::from_millis(6), "{decode:?}");
+        assert!(
+            load.exclusive <= load.inclusive - Duration::from_millis(6),
+            "{load:?}"
+        );
         assert!(r.to_string().contains("| Decode | 1 |"));
     }
 
