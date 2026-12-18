@@ -128,8 +128,11 @@ pub(crate) fn raw_of(mask: u32, tile: (u8, u8)) -> Option<(u8, u8)> {
 
 /// A word E1 keeps that the host reads, worked out as the host reads it. `ISSUED`: the transfers
 /// its queue has sent, each sent once its doorbell reaches it -- the local `READY`, or the
-/// Tensix word `DOORBELL_X/Y/ADDR` names, which the lists' credits ring -- bounded by the list
-/// loaded (`BASE + LEN`) and a nonzero `LIMIT` (`Mover::load_queue`).
+/// Tensix word `DOORBELL_X/Y/ADDR` names, which the lists' credits ring -- bounded by a nonzero
+/// `LIMIT`, or with none by the list loaded (`BASE + LEN`, `Mover::load_queue`). A streamed list
+/// (`tt_kernels::link::QueueStream`) runs through its ring of `LEN` slots past `BASE + LEN`, as
+/// far as the host has refilled it and advanced `LIMIT`: E1 itself wraps its list and stops only
+/// at `LIMIT`.
 pub(crate) fn derived(
     tile: (u8, u8),
     addr: u64,
@@ -158,10 +161,11 @@ pub(crate) fn derived(
     };
     let ahead = |a: u32, b: u32| (a.wrapping_sub(b) as i32) > 0;
     let mut issued = m.r32(mover::queue::ISSUED);
-    let mut top = base.wrapping_add(len);
-    if limit != 0 && ahead(top, limit) {
-        top = limit;
-    }
+    let top = if limit != 0 {
+        limit
+    } else {
+        base.wrapping_add(len)
+    };
     let reach = if ahead(bell, top) { top } else { bell };
     if ahead(reach, issued) {
         issued = reach;

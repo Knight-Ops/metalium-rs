@@ -1245,3 +1245,267 @@ fn a_running_e1_quiesces_before_it_is_parked() {
             .unwrap();
     });
 }
+
+/// What one streamed run did ([`stream_through`]).
+#[derive(Debug)]
+struct Streamed {
+    /// The host's refill refused a count past the bound (E1 sent an unwritten slot).
+    refused: Option<String>,
+    /// The host's loop gave up: the stream stopped short of written.
+    stalled: bool,
+    /// Signals the receiver made, and the entries whose bytes did not arrive whole.
+    signals: u32,
+    wrong: Vec<usize>,
+    stats: tt_kernels::link::StreamStats,
+}
+
+/// How a streamed run's doorbell is rung.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum Bell {
+    /// Every transfer at once: E1 runs as far as the bound lets it.
+    All,
+    /// One more every fourth poll: E1 lags the host, which refills as far as it may.
+    Stepped,
+}
+
+/// `n` entries the shape of a prefill chunk's exchanges (one 64-byte transfer, two of one
+/// 32-byte piece and two of two pieces in every five: 1.2 pieces an entry, ~51 bytes of
+/// descriptors an entry), each its own bytes from chip 0's L1 to chip 1's and a signal, streamed
+/// from `start` (`ISSUED` and `READY` set there first) through `ring` (the list's own if `None`),
+/// the host polling every `delay` more cycles.
+#[allow(clippy::too_many_arguments)]
+fn stream_through(
+    a: &mut Dev<'_>,
+    wa: &Window,
+    b: &mut Dev<'_>,
+    wb: &Window,
+    n: usize,
+    ring: Option<tt_kernels::link::RingShape>,
+    start: u32,
+    fault: Option<tt_kernels::link::StreamFault>,
+    delay: u32,
+    bell: Bell,
+) -> Streamed {
+    use tt_device::core_control::CYCLES_PER_POLL;
+    use tt_kernels::link::{Entry, Piece, RingShape};
+    let (src, dst, sink) = (tensix(3, 4), tensix(6, 7), tensix(2, 3));
+    const AT: u32 = 0x8_0000;
+    // Entry `k`'s bytes: `(offset, lengths of its pieces, or one transfer's)`.
+    let mut spans = Vec::new();
+    let mut off = 0u32;
+    for k in 0..n {
+        let lens: &[u32] = match k % 5 {
+            0 => &[64],
+            1 | 2 => &[32],
+            _ => &[32, 32],
+        };
+        spans.push((off, lens));
+        off += lens.iter().sum::<u32>();
+    }
+    let total = off as usize;
+    let data = pattern(total, 0x5A);
+    a.write_fenced(wa, src, u64::from(AT), &data).unwrap();
+    b.write_fenced(wb, dst, u64::from(AT), &vec![0xEE; total])
+        .unwrap();
+    b.write_fenced(wb, sink, u64::from(CREDIT), &[0; 16])
+        .unwrap();
+    let signal = Signal::Tensix(sink, CREDIT);
+    let entries: Vec<Entry> = spans
+        .iter()
+        .enumerate()
+        .map(|(k, &(off, lens))| match k % 5 {
+            0 => Entry::One(Transfer {
+                src: Source::Tensix(src, AT + off),
+                dst: Dest::Tensix(dst, AT + off),
+                len: lens[0],
+                signal,
+            }),
+            _ => Entry::Pieces {
+                // Gathered in reverse: a piece's slot in the stage is not its order in L1.
+                pieces: lens
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .map(|(i, &len)| Piece {
+                        src: Source::Tensix(src, AT + off + 32 * i as u32),
+                        dst: Dest::Tensix(dst, AT + off + 32 * i as u32),
+                        len,
+                    })
+                    .collect(),
+                signal,
+            },
+        })
+        .collect();
+    let mut m = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
+    let end = link(0).a.coord();
+    if start != 0 {
+        a.write32(wa, end, mover::queue::ISSUED, start).unwrap();
+        a.write32(wa, end, mover::queue::READY, start).unwrap();
+    }
+    let list = m.encode(&entries).unwrap();
+    let ring = ring.unwrap_or_else(|| RingShape::for_list(&list).unwrap());
+    let mut st = m
+        .stream_start(a, wa, Dir::AToB, Doorbell::Ready, list, ring)
+        .unwrap();
+    assert_eq!(st.base(), start);
+    st.set_fault(fault);
+    let last = start.wrapping_add(n as u32);
+    let mut rung = start;
+    let mut refused = None;
+    let mut stalled = false;
+    let mut quiet = 0u32;
+    for poll in 0u32.. {
+        rung = match bell {
+            Bell::All => last,
+            Bell::Stepped if poll % 4 == 0 && rung != last => rung.wrapping_add(1),
+            Bell::Stepped => rung,
+        };
+        m.ring(a, wa, Dir::AToB, rung).unwrap();
+        let before = st.sent();
+        if let Err(e) = m.stream_refill(a, wa, &mut st) {
+            refused = Some(e.to_string());
+            break;
+        }
+        quiet = if st.sent() == before { quiet + 1 } else { 0 };
+        if st.written_all() && rung == last {
+            break;
+        }
+        if quiet > 2_000 {
+            stalled = true;
+            break;
+        }
+        a.tick(CYCLES_PER_POLL + delay);
+    }
+    if refused.is_none() && !stalled {
+        if let Err(e) = m.wait_word(b, wb, link(0).b, sink, u64::from(CREDIT), n as u32) {
+            refused = Some(format!("the receiver's signals: {e}"));
+        }
+    }
+    a.tick(300_000);
+    let got = read(b, wb, dst, u64::from(AT), total);
+    let wrong = spans
+        .iter()
+        .enumerate()
+        .filter(|(_, &(off, lens))| {
+            let r = off as usize..(off + lens.iter().sum::<u32>()) as usize;
+            got[r.clone()] != data[r]
+        })
+        .map(|(k, _)| k)
+        .collect();
+    Streamed {
+        refused,
+        stalled,
+        signals: b.read32(wb, sink, u64::from(CREDIT)).unwrap(),
+        wrong,
+        stats: st.stats(),
+    }
+}
+
+/// A sender list several times its descriptors' region, streamed through a ring
+/// (`tt_kernels::link::QueueStream`): 3,000 entries of a prefill chunk's shape (1.2 pieces an
+/// entry, ~153 KB of descriptors against 48 KB) arrive byte for byte, each signalled once,
+/// whether the host refills at once or slowly enough that E1 waits at its bound, and across the
+/// count's u32 wrap (the bound held one back at 0).
+#[test]
+fn a_list_several_times_the_region_streams_through_its_ring() {
+    use tt_isa::eth::mover::queue;
+    use tt_kernels::link::RingShape;
+    const N: usize = 3_000;
+    let descriptors = N as u64 * queue::ENTRY_BYTES + (N as u64 * 6 / 5) * queue::PIECE_BYTES;
+    assert!(descriptors >= 3 * (queue::DESCRIPTORS_END - queue::LIST));
+    in_two_chips(|a, wa, b, wb| {
+        let r = stream_through(a, wa, b, wb, N, None, 0, None, 0, Bell::All);
+        let ring = r.stats.ring.unwrap();
+        eprintln!("prompt refill: {ring:?}, {:?}", r.stats);
+        assert!(r.refused.is_none() && !r.stalled, "{r:?}");
+        assert!(
+            r.wrong.is_empty(),
+            "entries short: {:?}",
+            &r.wrong[..r.wrong.len().min(8)]
+        );
+        assert_eq!(r.signals, N as u32, "one signal an entry");
+        assert!(ring.slots < N as u32 / 3, "{ring:?}: several laps");
+    });
+    // A slow refill through a small ring (its piece area wrapping every few entries), from
+    // just short of the count's wrap: E1 waits at its bound, and nothing is lost or sent twice.
+    in_two_chips(|a, wa, b, wb| {
+        let ring = RingShape {
+            slots: 8,
+            pieces: 9,
+        };
+        let r = stream_through(
+            a,
+            wa,
+            b,
+            wb,
+            120,
+            Some(ring),
+            u32::MAX - 30,
+            None,
+            400_000,
+            Bell::All,
+        );
+        eprintln!("slow refill: {:?}", r.stats);
+        assert!(r.refused.is_none() && !r.stalled, "{r:?}");
+        assert!(r.wrong.is_empty(), "entries short: {:?}", r.wrong);
+        assert_eq!(r.signals, 120);
+        assert_eq!(r.stats.min_ahead, 0, "E1 reached its bound");
+        assert!(
+            r.stats.stalled > std::time::Duration::ZERO,
+            "and waited there"
+        );
+    });
+}
+
+/// The stream's hazard rule, each part mutated (`StreamFault`), is caught: LIMIT one past what
+/// is written (E1 sends a slot the host has not written: the host's refill refuses its count),
+/// a slot rewritten one send early (an entry overwritten before E1 sent it: its bytes never
+/// arrive), LIMIT never advanced (E1 stops at the first window). Each against the same run
+/// unmutated, which is whole.
+#[test]
+fn each_mutation_of_the_streams_hazard_rule_is_caught() {
+    use tt_kernels::link::{RingShape, StreamFault};
+    const N: usize = 60;
+    // A piece area that fills before the slots (pieces wrap), and one that never does (the
+    // slots alone hold E1 back, as the slot mutation needs).
+    let tight = RingShape {
+        slots: 8,
+        pieces: 9,
+    };
+    let slotted = RingShape {
+        slots: 8,
+        pieces: 100,
+    };
+    for (fault, ring, delay, bell) in [
+        (None, tight, 400_000, Bell::All),
+        (None, slotted, 0, Bell::Stepped),
+        (Some(StreamFault::LimitEarly), tight, 400_000, Bell::All),
+        (Some(StreamFault::SlotEarly), slotted, 0, Bell::Stepped),
+        (Some(StreamFault::NoAdvance), tight, 0, Bell::All),
+    ] {
+        in_two_chips(|a, wa, b, wb| {
+            let r = stream_through(a, wa, b, wb, N, Some(ring), 0, fault, delay, bell);
+            eprintln!("{fault:?} ({bell:?}): {r:?}");
+            match fault {
+                None => {
+                    assert!(
+                        r.refused.is_none() && !r.stalled && r.wrong.is_empty(),
+                        "{r:?}"
+                    );
+                    assert_eq!(r.signals, N as u32);
+                }
+                Some(StreamFault::LimitEarly) => {
+                    let why = r.refused.as_deref().unwrap_or("");
+                    assert!(why.contains("past its stream's bound"), "not caught: {r:?}");
+                }
+                Some(StreamFault::SlotEarly) => {
+                    assert!(!r.wrong.is_empty(), "not caught: {r:?}");
+                }
+                Some(StreamFault::NoAdvance) => {
+                    assert!(r.stalled, "{r:?}");
+                    assert!((r.signals as usize) < N && !r.wrong.is_empty(), "{r:?}");
+                }
+            }
+        });
+    }
+}

@@ -693,6 +693,14 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
     entries and 1845 pieces`, 49,200 of 49,152 bytes) reached burn-fusion's thread as 421 panics, not as an error
     `TracedGenerator::new` returns. Return it by name; then split such a trace's exchanges over several lists, which
     lifts Inkling's two-card context.
+    **2026-12-18, built on ttsim, silicon not run (branch `inkling/e1-ring`):** a trace's sender list the region does
+    not hold is no longer refused but **streamed** through it as a ring (`link::QueueStream`, `Mesh::replay`; the
+    hazard rule in `link/stream.rs`): 512-row two-card Inkling (~90 KB against 48 KB, refused at exchange 27 on
+    5858a801). Gates `step290::a_list_several_times_the_region_streams_through_its_ring` (3,000 entries, 3.1x the
+    region), `step290::each_mutation_of_the_streams_hazard_rule_is_caught`,
+    `step291::a_streamed_trace_replays_and_a_stalled_stream_fails_by_name`. Next: the first silicon run, isolated,
+    on both cards, with `Mesh::stream_stats` (min LIMIT-ahead, E1's wait at its bound); then the
+    silicon-operating-notes entry.
 
 ## Parked or decided against
 

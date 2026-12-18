@@ -126,3 +126,55 @@ fn the_arc_answers_the_power_messages_and_refuses_others() {
         .arc_message(&w, 0x99, &[], std::time::Duration::from_millis(100))
         .is_err());
 }
+
+/// A streamed list (`tt_kernels::link::QueueStream`): E1 sends past the ring's `BASE + LEN` as
+/// far as `LIMIT`, which the host advances as it refills; without a `LIMIT`, the list loaded.
+#[test]
+fn a_streamed_queue_sends_to_its_limit_past_its_ring() {
+    use tt_isa::eth::mover::{self, queue};
+    let mut d = device();
+    let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+    let e1 = NocCoord::<Noc0>::new(
+        *tt_isa::noc::grid::ETHERNET_TRANSLATED_X.start(),
+        tt_isa::noc::grid::ETHERNET_TRANSLATED_ROW,
+    )
+    .unwrap();
+    for (addr, v) in [
+        (queue::DOORBELL_X, mover::NO_TILE),
+        (queue::BASE, 100),
+        (queue::READY, 120),
+        (queue::LIMIT, 110),
+        (queue::LEN, 4),
+    ] {
+        d.write32(&w, e1, addr, v).unwrap();
+    }
+    assert_eq!(
+        d.read32(&w, e1, queue::ISSUED).unwrap(),
+        110,
+        "to LIMIT, past BASE + LEN"
+    );
+    d.write32(&w, e1, queue::LIMIT, 130).unwrap();
+    assert_eq!(
+        d.read32(&w, e1, queue::ISSUED).unwrap(),
+        120,
+        "to the doorbell"
+    );
+    // Wrapping: a LIMIT held one back at the u32 wrap.
+    for (addr, v) in [
+        (queue::LEN, 0),
+        (queue::BASE, u32::MAX - 5),
+        (queue::READY, 3),
+        (queue::LIMIT, u32::MAX),
+    ] {
+        d.write32(&w, e1, addr, v).unwrap();
+    }
+    d.write32(&w, e1, queue::ISSUED, u32::MAX - 5).unwrap();
+    d.write32(&w, e1, queue::LEN, 4).unwrap();
+    assert_eq!(d.read32(&w, e1, queue::ISSUED).unwrap(), u32::MAX);
+    d.write32(&w, e1, queue::LIMIT, 2).unwrap();
+    assert_eq!(d.read32(&w, e1, queue::ISSUED).unwrap(), 2);
+    // No LIMIT: the list loaded, `BASE + LEN`, which `ISSUED` is already past: it stays.
+    d.write32(&w, e1, queue::LIMIT, 0).unwrap();
+    d.write32(&w, e1, queue::READY, 40).unwrap();
+    assert_eq!(d.read32(&w, e1, queue::ISSUED).unwrap(), 2);
+}

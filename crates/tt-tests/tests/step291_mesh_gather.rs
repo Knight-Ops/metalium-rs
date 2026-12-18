@@ -796,3 +796,64 @@ fn a_traced_chain_of_gathers_keeps_its_barriers_with_a_card_behind() {
         "the exchange's barriers pruned, and the chain still matched: the gate cannot see it"
     );
 }
+
+/// A mesh trace whose sender lists are streamed ([`Mesh::replay`], `link::QueueStream`; forced
+/// here through rings of 4 slots, since the simulator's captures are far smaller than the
+/// region): the chain of exchanges replays bit for bit, refilled at once and refilled slowly.
+/// Negative control: LIMIT never advanced past the first window, the replay fails by name
+/// (`MeshError::Stream`) and both cards' exchange waits are cancelled by their abort words, so
+/// each card's sync reports it rather than waiting out its deadline.
+#[test]
+fn a_streamed_trace_replays_and_a_stalled_stream_fails_by_name() {
+    use tt_kernels::link::StreamFault;
+    use tt_kernels::mesh::{probe_stream, MeshError};
+    const CHAIN: usize = 6;
+    const COLS: usize = 2048;
+    let run = |delay: u32| {
+        with_mesh(|mesh| {
+            let x = [fractions(60, COLS), fractions(61, COLS)];
+            let start: Vec<DramTensor> = (0..2)
+                .map(|c| mesh.card(c).upload(&x[c], 1, COLS).unwrap())
+                .collect();
+            mesh.sync().unwrap();
+            mesh.begin_trace().unwrap();
+            let mut cur = [start[0].clone(), start[1].clone()];
+            for _ in 0..CHAIN {
+                cur = mesh.exchange([&cur[0], &cur[1]]).unwrap();
+            }
+            let trace = mesh.end_trace().unwrap();
+            probe_stream(Some(4), None, delay);
+            for _ in 0..2 {
+                mesh.replay(&trace).unwrap();
+                mesh.sync().unwrap();
+            }
+            let stats = mesh.stream_stats();
+            eprintln!("delay {delay}: {stats:?}");
+            for (c, s) in stats.iter().enumerate() {
+                let s = s.expect("streamed");
+                assert!(s.entries > 4, "card {c}: {s:?}: more entries than slots");
+            }
+            for c in 0..2 {
+                let got = mesh.card(c).download(&cur[c]).unwrap();
+                assert_eq!(bits(&got), bits(&x[c]), "card {c}");
+            }
+            probe_stream(Some(4), Some(StreamFault::NoAdvance), 0);
+            match mesh.replay(&trace) {
+                Err(MeshError::Stream { card, why }) => {
+                    eprintln!("stalled: card {card}: {why}");
+                    assert!(why.contains("sent nothing"), "{why}");
+                }
+                other => panic!("a stream that never advanced: {other:?}"),
+            }
+            for c in 0..2 {
+                assert!(
+                    mesh.card(c).sync().is_err(),
+                    "card {c}'s cancelled exchange said nothing"
+                );
+            }
+            probe_stream(None, None, 0);
+        })
+    };
+    run(0);
+    run(200_000);
+}
