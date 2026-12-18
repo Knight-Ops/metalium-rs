@@ -567,7 +567,8 @@ up to 448 patched registers, 64 words of patches a 64-entry chunk. Decode stayed
 Every kind folded (none refused for registers, layout or a call): a 48-layer chunk trace keeps ~2.7M of its ~3.6M
 layered entries in bodies, about 825 to 404 MB of chunk traces a card. Performance contract, BFP8 experts,
 `tp:0,1`, a 1,024 cache, 32-row chunks, 64 decode steps, 2 warmups and 9 samples an arm, both arms reading the same
-18 block choices. Tokens identical.
+18 block choices. Tokens identical. The branch is stacked on D1 level 2 (`428ee95b`) and carries the Qwen4 session's
+item 4 and program segments, so its flat arm is not main's (19,027 ms with the same 18 choices pinned, `1797606144`).
 
 | | Flat | Folded | Folded against flat |
 |---|--:|--:|--:|
