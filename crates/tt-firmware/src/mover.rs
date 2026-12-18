@@ -1625,6 +1625,11 @@ const CAPS: u32 = dm::caps::VALID | if STAMPS { dm::caps::STAMPS } else { 0 };
 /// first waits for everything before it.
 #[link_section = ".text.hot"]
 fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
+    // NC runs no copy (B's, `reader_only`): refused before decode, which is inlined here, so
+    // NC's image carries none of a copy's checks.
+    if IS_NC && matches!(w[0], dm::op::COPY_WORDS | dm::op::COPY_HALFWORDS) {
+        return Err(dm::error::DIRECTION);
+    }
     match Entry::decode(usable, w)? {
         Entry::IndexPick { indices, source, output, bound, first, rows, bytes, columns, tiles } => {
             reader_only()?;
@@ -1663,21 +1668,27 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             }
             publish();
         }
-        Entry::CopyWords { src, dst, count, src_stride, dst_stride, halfwords } => {
+        Entry::CopyWords { src, dst, count, src_stride, dst_stride, reps, src_rep, dst_rep, halfwords } => {
             reader_only()?;
             noc::wait(TXN);
             publish();
-            for n in 0..count {
-                // SAFETY: decode checks every word lies inside the data arena.
-                unsafe {
-                    if halfwords {
-                        let value = core::ptr::read_volatile((src + n * src_stride) as *const u16);
-                        core::ptr::write_volatile((dst + n * dst_stride) as *mut u16, value);
-                    } else {
-                        let value = core::ptr::read_volatile((src + n * src_stride) as *const u32);
-                        core::ptr::write_volatile((dst + n * dst_stride) as *mut u32, value);
+            let (mut src, mut dst) = (src, dst);
+            for _ in 0..reps {
+                for n in 0..count {
+                    // SAFETY: decode checks every word of every repetition lies inside the data
+                    // arena.
+                    unsafe {
+                        if halfwords {
+                            let value = core::ptr::read_volatile((src + n * src_stride) as *const u16);
+                            core::ptr::write_volatile((dst + n * dst_stride) as *mut u16, value);
+                        } else {
+                            let value = core::ptr::read_volatile((src + n * src_stride) as *const u32);
+                            core::ptr::write_volatile((dst + n * dst_stride) as *mut u32, value);
+                        }
                     }
                 }
+                src += src_rep;
+                dst += dst_rep;
             }
             publish();
         }

@@ -554,12 +554,24 @@ pub mod op {
     /// DRAM -> L1.
     pub const READ: u32 = 1;
     /// Copy aligned words inside the data arena: [COPY_WORDS, src, dst,
-    /// count, src_stride, dst_stride, 0, 0]. Strides are in bytes. B waits
+    /// count, src_stride, dst_stride, reps, rep_strides]. Strides are in bytes. B waits
     /// for preceding reads before copying; this performs no arithmetic.
+    ///
+    /// `reps` 0 copies once (then `rep_strides` is 0); 2 to [`COPY_REPS_MAX`] repeats the
+    /// `count` copies that many times, the `r`th from `src + r * src_rep` to
+    /// `dst + r * dst_rep`, `rep_strides` holding the two unsigned 16-bit byte steps
+    /// ([`copy_rep_strides`]). 1 is refused: one form a copy.
     pub const COPY_WORDS: u32 = 0x45;
     /// Copy aligned 16-bit datums in the data arena, with byte strides.
     /// Same descriptor as COPY_WORDS. Used for bit-preserving BF16 views.
     pub const COPY_HALFWORDS: u32 = 0x46;
+    /// The most repetitions one [`COPY_WORDS`] or [`COPY_HALFWORDS`] runs.
+    pub const COPY_REPS_MAX: u32 = 1024;
+
+    /// A copy's word 7: the source's and the destination's byte steps between repetitions.
+    pub const fn copy_rep_strides(src_rep: u16, dst_rep: u16) -> u32 {
+        src_rep as u32 | (dst_rep as u32) << 16
+    }
     /// BF16 tile padding fill, same descriptor/region convention as FILL.
     pub const FILL_HALFWORDS: u32 = 0x47;
     /// Validate a packed tile of canonical device status flags before NC
@@ -1152,6 +1164,11 @@ pub enum Entry {
         count: u32,
         src_stride: u32,
         dst_stride: u32,
+        /// Times the `count` copies run (1 for a plain copy), each from `src_rep` and
+        /// `dst_rep` bytes past the one before.
+        reps: u32,
+        src_rep: u32,
+        dst_rep: u32,
         halfwords: bool,
     },
     Released {
@@ -1269,6 +1286,7 @@ pub enum Entry {
 impl Entry {
     /// Decode entry words against the `usable` mask. A transposed read must be
     /// exactly one slot into a 16-aligned L1 slot inside L1.
+    #[inline(always)]
     pub fn decode(usable: u32, w: [u32; 8]) -> Result<Self, u32> {
         if w[0] == op::CHECK_FLAGS {
             let (slot, rows, cols) = (w[1], w[2], w[3]);
@@ -1297,14 +1315,24 @@ impl Entry {
             );
         }
         if matches!(w[0], op::COPY_WORDS | op::COPY_HALFWORDS) {
-            if w[3] == 0 || w[3] > 1024 || w[6] != 0 || w[7] != 0 {
+            let reps = match w[6] {
+                0 if w[7] == 0 => 1,
+                2..=op::COPY_REPS_MAX => w[6],
+                _ => return Err(error::LENGTH),
+            };
+            if w[3] == 0 || w[3] > 1024 {
                 return Err(error::LENGTH);
             }
+            let (src_rep, dst_rep) = (w[7] & 0xffff, w[7] >> 16);
             let width = if w[0] == op::COPY_HALFWORDS { 2 } else { 4 };
-            for (at, stride) in [(w[1], w[4]), (w[2], w[5])] {
-                let end = at as u64 + (w[3] - 1) as u64 * stride as u64 + width as u64;
-                if at % width != 0
-                    || stride % width != 0
+            for (at, stride, step) in [(w[1], w[4], src_rep), (w[2], w[5], dst_rep)] {
+                // Every copy of every repetition: the last repetition's last word (steps are at
+                // most 65,535 bytes and repetitions 1,024, so 32 bits hold their span).
+                let end = at as u64
+                    + ((reps - 1) * step) as u64
+                    + (w[3] - 1) as u64 * stride as u64
+                    + width as u64;
+                if (at | stride | step) % width != 0
                     || (at as u64) < crate::l1::LISTED.base
                     || end > crate::l1::LISTED.end
                 {
@@ -1317,6 +1345,9 @@ impl Entry {
                 count: w[3],
                 src_stride: w[4],
                 dst_stride: w[5],
+                reps,
+                src_rep,
+                dst_rep,
                 halfwords: width == 2,
             });
         }
@@ -2738,11 +2769,116 @@ mod tests {
             (4, 3),
             (5, u32::MAX),
             (6, 1),
+            (7, op::copy_rep_strides(64, 64)),
         ] {
             let mut bad = entry;
             bad[index] = value;
             assert!(Entry::decode(0xff, bad).is_err());
         }
+    }
+
+    /// A copy repeated: every repetition's words are checked, the last as well as the first.
+    #[test]
+    fn repeated_copies_are_checked_over_every_repetition() {
+        use super::*;
+        let (base, end) = (crate::l1::LISTED.base as u32, crate::l1::LISTED.end as u32);
+        let at = crate::l1::DATA.base as u32 + 8192;
+        let looped = |src, dst, count, reps, sr: u16, dr: u16| {
+            [
+                op::COPY_WORDS,
+                src,
+                dst,
+                count,
+                4,
+                4,
+                reps,
+                op::copy_rep_strides(sr, dr),
+            ]
+        };
+        assert_eq!(op::copy_rep_strides(0xfffc, 64), 0x40_fffc);
+        assert_eq!(
+            Entry::decode(0xff, looped(at, at + 4096, 16, 32, 128, 64)),
+            Ok(Entry::CopyWords {
+                src: at,
+                dst: at + 4096,
+                count: 16,
+                src_stride: 4,
+                dst_stride: 4,
+                reps: 32,
+                src_rep: 128,
+                dst_rep: 64,
+                halfwords: false,
+            })
+        );
+        // A plain copy is one repetition.
+        assert!(matches!(
+            Entry::decode(0xff, [op::COPY_WORDS, at, at + 64, 16, 4, 4, 0, 0]),
+            Ok(Entry::CopyWords {
+                reps: 1,
+                src_rep: 0,
+                dst_rep: 0,
+                ..
+            })
+        ));
+        // The last repetition's last word ends exactly at the arena's end: accepted; a word more
+        // is refused, on either side, and the first word below the arena is refused.
+        let last = end - 64;
+        assert!(Entry::decode(0xff, looped(last - 31 * 64, at, 16, 32, 64, 0)).is_ok());
+        assert!(Entry::decode(0xff, looped(at, last - 31 * 64, 16, 32, 0, 64)).is_ok());
+        assert_eq!(
+            Entry::decode(0xff, looped(last - 31 * 64 + 4, at, 16, 32, 64, 0)),
+            Err(error::ALIGNMENT)
+        );
+        assert_eq!(
+            Entry::decode(0xff, looped(at, last - 31 * 64 + 4, 16, 32, 0, 64)),
+            Err(error::ALIGNMENT)
+        );
+        assert_eq!(
+            Entry::decode(0xff, looped(base - 4, at, 16, 32, 0, 0)),
+            Err(error::ALIGNMENT)
+        );
+        // The largest steps and repetitions stay inside 32 bits: refused by the arena, not wrapped.
+        assert_eq!(
+            Entry::decode(
+                0xff,
+                looped(at, at + 4096, 1, op::COPY_REPS_MAX, u16::MAX - 3, 0)
+            ),
+            Err(error::ALIGNMENT)
+        );
+        // Steps a datum apart; counts and repetitions in range.
+        assert_eq!(
+            Entry::decode(0xff, looped(at, at + 4096, 16, 2, 2, 64)),
+            Err(error::ALIGNMENT)
+        );
+        assert_eq!(
+            Entry::decode(0xff, looped(at, at + 4096, 16, 1, 64, 64)),
+            Err(error::LENGTH)
+        );
+        assert_eq!(
+            Entry::decode(0xff, looped(at, at + 4096, 1, op::COPY_REPS_MAX + 1, 0, 0)),
+            Err(error::LENGTH)
+        );
+        assert!(Entry::decode(0xff, looped(at, at + 4096, 1, op::COPY_REPS_MAX, 0, 0)).is_ok());
+        let half = [
+            op::COPY_HALFWORDS,
+            at + 2,
+            at + 4098,
+            8,
+            2,
+            2,
+            4,
+            op::copy_rep_strides(2, 6),
+        ];
+        assert!(matches!(
+            Entry::decode(0xff, half),
+            Ok(Entry::CopyWords {
+                reps: 4,
+                src_rep: 2,
+                dst_rep: 6,
+                halfwords: true,
+                ..
+            })
+        ));
     }
 
     #[test]

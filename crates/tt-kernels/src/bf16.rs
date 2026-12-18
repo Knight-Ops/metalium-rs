@@ -540,7 +540,17 @@ fn repack_tiles(
         for ((source, source_tile), pairs) in by_tile {
             let input = inputs[source];
             used.insert(source);
-            for chunk in pairs.chunks(200) {
+            // Consecutive datums on both sides as one run, and runs folded into strided and
+            // repeated copies (`crate::tensor::fold_copies`), the datums' order kept.
+            let mut runs = Vec::<(usize, usize, usize)>::new();
+            for &(from, to) in &pairs {
+                match runs.last_mut() {
+                    Some((f, t, n)) if (*f + *n, *t + *n) == (from, to) => *n += 1,
+                    _ => runs.push((from, to, 1)),
+                }
+            }
+            let copies = crate::tensor::fold_copies(&runs, 2, crate::tensor::copy_fold());
+            for chunk in copies.chunks(200) {
                 let mut read = Vec::new();
                 if !batches.is_empty() {
                     read.push(transfer(out_range, true, dst, TILE_SLOT as u32));
@@ -554,18 +564,11 @@ fn repack_tiles(
                     src,
                     TILE_SLOT as u32,
                 ));
-                read.extend(chunk.iter().map(|&(from, to)| {
-                    [
-                        op::COPY_HALFWORDS,
-                        (src + TILE_DATA + from as u64 * 2) as u32,
-                        (dst + TILE_DATA + to as u64 * 2) as u32,
-                        1,
-                        2,
-                        2,
-                        0,
-                        0,
-                    ]
-                }));
+                read.extend(
+                    chunk
+                        .iter()
+                        .map(|c| c.entry((src + TILE_DATA) as u32, (dst + TILE_DATA) as u32)),
+                );
                 batches.push(TransferBatch {
                     read,
                     write: vec![transfer(out_range, false, dst, 2048)],
