@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: the router's logits as one op, kept](#inkling-2-mini-the-routers-logits-as-one-op-kept-2026-12-18-cards-0-and-1) | 2026-12-18 | `burn_tt::row_products` for the router's logits: prefill -22.5% at 1,016 tokens (6.55 s, 128-row chunks), decode +0.07%, tokens identical; chunks above 128 rows wait for Q9's kernel (program restores) |
 | [Inkling 2 Mini: slice 10, attention's piecewise work out of the prefill trace, kept](#inkling-2-mini-slice-10-attentions-piecewise-work-out-of-the-prefill-trace-kept-2026-12-17-cards-0-and-1) | 2026-12-17 | the position bias as a band, the flash combine over the blocks as they lie, the block residual without per-position products: prefill -33.4% at 1,016 tokens (19.03 s), decode +0.04%, the build -61% |
 | [Inkling 2 Mini: slice 9, prefill experts grouped by expert, first measure](#inkling-2-mini-slice-9-prefill-experts-grouped-by-expert-first-measure-2026-12-17-cards-0-and-1) | 2026-12-17 | grouped at 32-row chunks: prefill -7.1% at 1,016 tokens, decode unchanged, the build 6.5x |
 | [Qwen4-35B-A3B: the long-context baseline](#qwen4-35b-a3b-the-long-context-baseline-2026-12-16-cards-0-and-1) | 2026-12-16 | decode and prefill at 1,024 / 3,968 / 8,000 tokens; where the added time goes |
@@ -553,6 +554,32 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: the router's logits as one op, kept (2026-12-18, cards 0 and 1)
+
+[compute-bound-prefill.md](../plans/compute-bound-prefill.md) Q9a. `moe::sigmoid_routing` took one product and sum a
+row a layer visit for the router's logits; it now calls `burn_tt::row_products`, bit for bit the composition it
+replaces (the row loop stays where `row_products` declines). On the dummy (two cards, BFP8, 128-row chunks) a chunk's
+ops fall 22,035 -> 9,839.
+
+Performance contract, BFP8 experts, `tp:0,1`, a 1,024 cache, 128-row chunks (`TT_GEN_CHUNKS=128`), 64 decode steps,
+block choices pinned, B A A B on card 0 leading. A is D1's tree `5858a801` (main `422cf512` with D1, not on main), B the
+same with the change (`49f4865f`). Means of each arm's two runs; same-arm runs agree within 0.4% at 1,016 tokens.
+
+| | Router as one op (B) | Base (A) | |
+|---|--:|--:|--:|
+| 504-token prefill | 3,329.5 ms | 4,256.7 ms | -21.8% |
+| 1,016-token prefill | 6,551.8 ms | 8,449.0 ms | **-22.5%** |
+| Decode step | 56.89 ms | 56.85 ms | +0.07% |
+| Runs | `1797618499`, `1797622503` | `1797619613`, `1797621041` | |
+
+The generated tokens (64 decode steps and the token after each prefill) are identical in all four runs.
+
+**Not above 128 rows yet.** Today's `sum_products_lanes` builds programs per lane, so a job's programs grow with the
+chunk's rows. On one card (BFP4, dummy, cache 1,024) the change takes a chunk's program restores from 8 to 70,044
+(56 MB) at 128 rows and from 30,507 (20 MB) to 2,130,038 (2.41 GB, all 120 units) at 512, while ops fall
+21,984 -> 9,741 and 60,301 -> 11,187. The dummy's estimate (-13.6%, -23.6%) leaves restores out, so it cannot rank a
+change that trades ops for restores. Larger chunks wait for Q9's kernel (lane and pack slot as run-time arguments).
 
 ## Inkling 2 Mini: slice 10, attention's piecewise work out of the prefill trace, kept (2026-12-17, cards 0 and 1)
 
