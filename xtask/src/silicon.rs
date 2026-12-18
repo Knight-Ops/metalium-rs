@@ -42,6 +42,10 @@ struct Opts {
     timeout_given: bool,
     /// Run each test in burn-tt's profile mode (`TT_PROFILE`), each into a directory of its own.
     profile: bool,
+    /// `--device all` was given.
+    device_all: bool,
+    /// `--dry-run`: select and check against the card lock, then stop before any card is touched.
+    dry_run: bool,
 }
 
 fn parse(args: impl Iterator<Item = String>) -> Result<Opts, String> {
@@ -56,6 +60,8 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         timeout: Duration::from_secs(120),
         timeout_given: false,
         profile: false,
+        device_all: false,
+        dry_run: false,
     };
     let mut smoke = false;
     let mut args = args.peekable();
@@ -67,6 +73,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         match a.as_str() {
             "--device" => {
                 let v = value("--device")?;
+                o.device_all = v == "all";
                 o.devices = if v == "all" {
                     all_devices()?
                 } else {
@@ -89,6 +96,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Opts, String> {
             "--include-ignored" => o.include_ignored = true,
             "--keep-going" => o.keep_going = true,
             "--list" => o.list_only = true,
+            "--dry-run" => o.dry_run = true,
             "--release" => o.release = true,
             "--profile" => {
                 // The profile mode needs firmware that can stamp (`tt-tests`'s `profile`).
@@ -744,6 +752,13 @@ pub const SMOKE: &[&str] = &[
 pub const USAGE: &str = "\
 usage: cargo xtask silicon [options]
 
+  Runs only under the shared hosts' card lock (tt-lock.sh 0|1|all, which sets
+  TT_LOCK_CARD); a listing (--list) needs none. Under a single card's lock it
+  refuses another --device, --device all, a TT_TOPOLOGY naming another card, and
+  any selected test that opens both cards (by its binary or name: mesh, two
+  cards, Ethernet, tensor- and data-parallel); `cargo xtask card-reset` resets
+  only the lock's cards.
+
   --device N|all        which /dev/tenstorrent/N to run against (default 0);
                         `all` runs the whole selection on each card in turn
   --filter S            run only tests whose `binary::test` name contains S;
@@ -765,6 +780,8 @@ usage: cargo xtask silicon [options]
   --profile             run each test in burn-tt's profile mode (`TT_PROFILE`): where the
                         device's and the host's time goes, by Burn op, eager and traced,
                         written to target/silicon/profile/<stamp>/<test>/chip<N>/
+  --dry-run             build and select, check the card lock covers the job,
+                        and stop before any card is touched
   --list                print the selection and exit without touching a card";
 
 /// Every card the driver has enumerated.
@@ -838,7 +855,7 @@ pub fn bench(args: impl Iterator<Item = String>) -> Result<(), String> {
         o.filters.extend(BENCH.iter().map(|s| s.to_string()));
     }
     let (stamp, results) = run_opts(&o)?;
-    if o.list_only {
+    if o.list_only || o.dry_run {
         return Ok(());
     }
     let dir = workspace_root().join("target/silicon/bench");
@@ -913,6 +930,17 @@ type Results = Vec<(u16, String, Verdict, PathBuf)>;
 
 fn run_opts(o: &Opts) -> Result<(u64, Results), String> {
     let root = workspace_root();
+    // Refuse a job its card lock does not cover before building anything (a listing needs no lock).
+    let lock = std::env::var("TT_LOCK_CARD").ok();
+    let topology = std::env::var("TT_TOPOLOGY").ok();
+    if !o.list_only {
+        lock_guard(
+            lock.as_deref(),
+            &o.devices,
+            o.device_all,
+            topology.as_deref(),
+        )?;
+    }
     let binaries = build(
         &root,
         o.release,
@@ -960,6 +988,18 @@ fn run_opts(o: &Opts) -> Result<(u64, Results), String> {
         return Ok((0, Vec::new()));
     }
 
+    let names: Vec<String> = selection.iter().map(|s| s.0.clone()).collect();
+    lock_guard_tests(lock.as_deref(), &names)?;
+    if o.dry_run {
+        for full in &names {
+            println!("would run on {:?}: {full}", o.devices);
+        }
+        println!(
+            "dry run: the card lock (TT_LOCK_CARD={}) covers the job",
+            lock.as_deref().unwrap_or("-")
+        );
+        return Ok((0, Vec::new()));
+    }
     preflight(&o.devices)?;
 
     let dir = root.join("target/silicon");
@@ -1089,6 +1129,178 @@ fn targets(root: &Path, filters: &[String]) -> Option<Vec<String>> {
     Some(want.into_iter().collect())
 }
 
+/// Test binaries every test of which opens both cards: the mesh's, Ethernet's, and the tensor- and
+/// data-parallel engines'.
+const TWO_CARD_BINARIES: &[&str] = &[
+    "step2_multichip",
+    "step291_mesh_gather",
+    "step292_tp_engine",
+    "step293_dp_all_reduce",
+    "step294_dp_mnist",
+    "step296_dp_ethernet",
+    "silicon_two_cards",
+    "silicon_eth_link",
+    "silicon_eth_clock",
+    "silicon_bench_eth",
+    "silicon_bench_eth_hop",
+    "silicon_bench_eth_ring",
+    "silicon_bench_mesh_exchange",
+    "silicon_tp_decode",
+    "silicon_tp_gather",
+    "silicon_tp_inkling",
+    "silicon_tp_qwen4",
+];
+
+/// Words in a test's name that say it opens both cards, in any binary.
+const TWO_CARD_WORDS: &[&str] = &[
+    "two_card",
+    "both_card",
+    "on_cards",
+    "mesh",
+    "multichip",
+    "data_parallel",
+    "tensor_parallel",
+];
+
+/// Whether test `full` (`binary::path::name`) opens both cards, as far as its name says. A test this
+/// misses is still refused where it opens the other card (`tt_kmd`'s `TT_LOCK_CARD` check).
+fn two_card(full: &str) -> bool {
+    let bin = full.split("::").next().unwrap_or("");
+    TWO_CARD_BINARIES.contains(&bin) || TWO_CARD_WORDS.iter().any(|w| full.contains(w))
+}
+
+/// The shared hosts' card lock (`tt-lock.sh 0|1|all`, which exports `TT_LOCK_CARD`) must cover the
+/// job: a single-card lock lets the other card run another job at the same time, so a job under it
+/// may touch no other card. Refused: no lock; under `0` or `1`, `--device all` or another card, or a
+/// `TT_TOPOLOGY` naming another card. Under `all`, anything.
+fn lock_guard(
+    lock: Option<&str>,
+    devices: &[u16],
+    device_all: bool,
+    topology: Option<&str>,
+) -> Result<(), String> {
+    let Some(lock) = lock else {
+        return Err(
+            "no card lock: run card jobs under tt-lock.sh 0|1|all, which sets \
+                    TT_LOCK_CARD (a listing, --list, needs none)"
+                .into(),
+        );
+    };
+    if lock == "all" {
+        return Ok(());
+    }
+    let card: u16 = lock
+        .parse()
+        .map_err(|_| format!("TT_LOCK_CARD={lock}: expected 0, 1 or all"))?;
+    let all = "the lock of every card (tt-lock.sh all)";
+    if device_all {
+        return Err(format!(
+            "--device all under a lock of card {card} only: a job on every card needs {all}"
+        ));
+    }
+    if let Some(&d) = devices.iter().find(|&&d| d != card) {
+        return Err(format!(
+            "--device {d} under a lock of card {card} only: take card {d}'s lock"
+        ));
+    }
+    if let Some(t) = topology {
+        let others: Vec<u16> = t
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|n| n.parse().ok())
+            .filter(|&n| n != card)
+            .collect();
+        if !others.is_empty() {
+            return Err(format!(
+                "TT_TOPOLOGY={t} names card(s) {others:?} under a lock of card {card} only: \
+                 a job on two cards needs {all}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// [`lock_guard`] for the selected tests: under a single-card lock, none that opens both cards.
+fn lock_guard_tests(lock: Option<&str>, tests: &[String]) -> Result<(), String> {
+    if matches!(lock, None | Some("all")) {
+        return Ok(());
+    }
+    let two: Vec<&String> = tests.iter().filter(|t| two_card(t)).collect();
+    if two.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "under a lock of card {} only, these tests open both cards: {two:?}; run them under \
+         tt-lock.sh all, or narrow the filter",
+        lock.unwrap_or("?")
+    ))
+}
+
+/// `cargo xtask card-reset [--dry-run]`: reset the cards the job's lock holds (`TT_LOCK_PCI`, set by
+/// tt-lock.sh) and no other, with tt-smi (`TT_SMI`, else `~/.tenstorrent-venv/bin/tt-smi`, else
+/// `tt-smi` on the path). Refused without a lock: a reset of a card another job holds kills that job.
+pub fn card_reset(args: impl Iterator<Item = String>) -> Result<(), String> {
+    let args: Vec<String> = args.collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") || args.iter().any(|a| a != "--dry-run") {
+        return Err(
+            "usage: cargo xtask card-reset [--dry-run]\n\n  Resets the cards the \
+                    job's card lock holds (TT_LOCK_PCI, set by tt-lock.sh 0|1|all), and no other."
+                .into(),
+        );
+    }
+    let cmd = reset_command(
+        std::env::var("TT_LOCK_CARD").ok().as_deref(),
+        std::env::var("TT_LOCK_PCI").ok().as_deref(),
+    )?;
+    let smi = std::env::var("TT_SMI").ok().unwrap_or_else(|| {
+        let venv = std::env::var("HOME").unwrap_or_default() + "/.tenstorrent-venv/bin/tt-smi";
+        if Path::new(&venv).exists() {
+            venv
+        } else {
+            "tt-smi".into()
+        }
+    });
+    println!("card-reset: {smi} {}", cmd.join(" "));
+    if args.iter().any(|a| a == "--dry-run") {
+        return Ok(());
+    }
+    let status = std::process::Command::new(&smi)
+        .args(&cmd)
+        .status()
+        .map_err(|e| format!("{smi}: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{smi} {}: {status}", cmd.join(" ")))
+    }
+}
+
+/// tt-smi's arguments resetting the PCI functions `pci` names, which must be the lock's cards.
+fn reset_command(lock: Option<&str>, pci: Option<&str>) -> Result<Vec<String>, String> {
+    let (Some(lock), Some(pci)) = (lock, pci) else {
+        return Err(
+            "no card lock (TT_LOCK_CARD, TT_LOCK_PCI unset): reset only under \
+                    tt-lock.sh 0|1|all, and only its cards"
+                .into(),
+        );
+    };
+    let functions: Vec<&str> = pci.split_whitespace().collect();
+    let want = if lock == "all" { 2 } else { 1 };
+    if functions.len() != want
+        || !functions.iter().all(|f| {
+            f.len() == 12
+                && f.chars()
+                    .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        })
+    {
+        return Err(format!(
+            "TT_LOCK_PCI={pci:?} does not name the {want} PCI function(s) of TT_LOCK_CARD={lock}"
+        ));
+    }
+    let mut out = vec!["-r".to_string()];
+    out.extend(functions.iter().map(|f| f.to_string()));
+    Ok(out)
+}
+
 /// Binaries whose tests always run on card 0 (`TtDevice::default()`), whatever
 /// `--device` says: running them on another card would test card 0 again.
 fn card0_only(bin: &Built) -> bool {
@@ -1165,4 +1377,67 @@ pub(crate) fn unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    /// The card lock refuses what it does not cover, and lets through what it does.
+    #[test]
+    fn the_card_lock_refuses_what_it_does_not_cover() {
+        // No lock: refused.
+        assert!(lock_guard(None, &[0], false, None)
+            .unwrap_err()
+            .contains("no card lock"));
+        // Card 0's lock: card 0 runs, card 1, `--device all` and a two-card topology do not.
+        assert!(lock_guard(Some("0"), &[0], false, None).is_ok());
+        assert!(lock_guard(Some("0"), &[0], false, Some("tp:0")).is_ok());
+        assert!(lock_guard(Some("0"), &[1], false, None)
+            .unwrap_err()
+            .contains("--device 1"));
+        assert!(lock_guard(Some("1"), &[0], false, None).is_err());
+        assert!(lock_guard(Some("0"), &[0, 1], true, None)
+            .unwrap_err()
+            .contains("--device all"));
+        assert!(lock_guard(Some("0"), &[0], false, Some("tp:0,1"))
+            .unwrap_err()
+            .contains("TT_TOPOLOGY"));
+        assert!(lock_guard(Some("1"), &[1], false, Some("tp:1,0")).is_err());
+        assert!(
+            lock_guard(Some("2"), &[0], false, None).is_err()
+                && lock_guard(Some("x"), &[0], false, None).is_err()
+        );
+        // Every card's lock: anything.
+        assert!(lock_guard(Some("all"), &[0, 1], true, Some("tp:0,1")).is_ok());
+        // Two-card tests under a single-card lock: refused by binary or by name.
+        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let one = t(&["step324_route::products::a_lost_lane_is_caught"]);
+        assert!(lock_guard_tests(Some("0"), &one).is_ok());
+        for two in [
+            "step324_route::two_cards_run_the_router_as_the_composition",
+            "step291_mesh_gather::anything",
+            "silicon_tp_qwen4::four_layers_on_two_cards_are_the_one_card_oracles_bit_for_bit",
+            "step147_mesh_trace::x",
+            "silicon_bench_eth::y",
+        ] {
+            let e = lock_guard_tests(Some("0"), &t(&[two])).unwrap_err();
+            assert!(e.contains(two), "{e}");
+            assert!(lock_guard_tests(Some("all"), &t(&[two])).is_ok());
+        }
+        // A reset names the lock's own cards and nothing else.
+        assert_eq!(
+            reset_command(Some("0"), Some("0000:01:00.0")).unwrap(),
+            ["-r", "0000:01:00.0"]
+        );
+        assert_eq!(
+            reset_command(Some("all"), Some("0000:01:00.0 0000:02:00.0"))
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(reset_command(None, None).is_err());
+        assert!(reset_command(Some("0"), Some("0000:01:00.0 0000:02:00.0")).is_err());
+        assert!(reset_command(Some("0"), Some("0")).is_err());
+    }
 }

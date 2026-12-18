@@ -300,6 +300,15 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
   in their own L1 slots. Each chunk is then read once per 32 tokens, and each token's kernel and chunk order stay as
   they are, so the result is bit for bit today's (the same gate, `step` of `sum_products_columns`). Make the kernel's
   program independent of where the reads land, so one op stops building a program per (token, column, chunk).
+- [x] **Q9a. Inkling's router logits as one op (I, 2026-12-18).** `moe::sigmoid_routing` took one product and sum a
+  row a layer visit (~55% of a 128-row chunk's ops); it now calls `burn_tt::row_products` (Q9's kernel,
+  `sum_products_lanes`), bit for bit the same. Two cards, BFP8, performance contract, 128-row chunks: prefill of 1,016
+  tokens 8,449 -> **6,552 ms (-22.5%)**, 504 tokens -21.8%, decode +0.07%, the generated tokens identical in all four
+  runs (B A A B, `1797618499` / `1797619613` / `1797621041` / `1797622503`, measured on D1's tree `5858a801`, which is
+  main `422cf512` with D1). **Chunks above 128 rows wait for Q9's kernel:** today's `sum_products_lanes` builds programs
+  per lane, and at 512 rows one card (BFP4, dummy) restores 2,130,038 programs (2.41 GB) a chunk on all 120 units,
+  against 30,507 (20 MB) without the change; the dummy's estimate (-24%) leaves restores out. Their gate is restores a
+  chunk at or under the budget line, not a time.
 
 Decode work continues beside it: trace item 4 (read-ahead cursor, no patch pass: kept, two-card decode −2.8%), 6b (step
 n+1 queued behind step n), and Q7's fusion. Item 6a (one upload a replay) was a wash on the card (−0.1% to +0.2%,

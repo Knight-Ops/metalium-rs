@@ -82,12 +82,16 @@ pub fn sigmoid_routing<B: Backend>(
     let experts = weight.dims()[1];
     let weight = weight.cast(DType::F32); // [hidden, experts]
     let x = x.cast(DType::F32);
-    let logits = Tensor::cat(
-        (0..t)
-            .map(|i| (x.clone().narrow(0, i, 1).reshape([h, 1]) * weight.clone()).sum_dim(0))
-            .collect(),
-        0,
-    );
+    // Every row's logits as one op on the card where it takes them (`burn_tt::row_products`, bit
+    // for bit this composition), else a row at a time: an op a row a layer visit otherwise.
+    let logits = burn_tt::row_products(&x, &weight).unwrap_or_else(|| {
+        Tensor::cat(
+            (0..t)
+                .map(|i| (x.clone().narrow(0, i, 1).reshape([h, 1]) * weight.clone()).sum_dim(0))
+                .collect(),
+            0,
+        )
+    });
     let scores = burn::tensor::activation::sigmoid(logits);
     let chosen = scores.clone() + bias.cast(DType::F32).unsqueeze::<2>();
     // The choice and its weights as one op where the backend has it, bit for bit these.
