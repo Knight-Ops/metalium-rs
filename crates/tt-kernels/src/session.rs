@@ -457,6 +457,18 @@ pub fn probe_corrupt_program_store(on: bool) {
     PROBE_CORRUPT_STORE.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
+static PROBE_SKIP_STREAM_RESTORE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A gate's negative control (`step354_program_segments`, the simulator only): captures from here
+/// on that begin program segments ([`Session::set_program_segments`]) put no program copy in their
+/// streams, so a replay runs whatever an earlier segment's programs left at the addresses.
+/// Process-wide; never on silicon, where a wrong program can hang a core.
+#[doc(hidden)]
+pub fn probe_skip_stream_restore(on: bool) {
+    PROBE_SKIP_STREAM_RESTORE.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
 static PROBE_FLIP_STAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A gate's negative control (`step307_trace_store_dma`, the simulator only): traces stored from
@@ -1096,6 +1108,8 @@ pub struct Session<T: Transport> {
     capture_reuse: bool,
     /// [`Session::set_mover_restore`].
     mover_restore: bool,
+    /// [`Session::set_program_segments`].
+    program_segments: bool,
     /// Per paused capture ([`Session::paused`]), outermost first, each unit's program addresses it
     /// protects: a capture run while it is paused (a measurement's) ends with
     /// [`ProgramCache::unprotect_all`], and these are protected again, so nothing the paused capture
@@ -3454,6 +3468,7 @@ impl<T: Transport> Session<T> {
             residency_fixed: residency_region_from_env().is_some(),
             capture_reuse: std::env::var("TT_CAPTURE_REUSE").is_ok_and(|v| v == "1"),
             mover_restore: !std::env::var("TT_MOVER_RESTORE").is_ok_and(|v| v == "0"),
+            program_segments: true,
             paused_protected: Vec::new(),
             mover_restored_bytes: 0,
             probe_planned_region: None,
@@ -6823,13 +6838,13 @@ impl<T: Transport> Session<T> {
                 op_label,
             ) {
                 Ok(p) => Ok(p),
-                Err(PlaceError::Full) => Err(()),
-                Err(PlaceError::Failed(e)) => return Err(e),
+                Err(PlaceError::Full) => Err(None),
+                Err(PlaceError::Failed(e)) => Err(Some(e)),
             }
         };
-        match placed {
-            Ok(p) => Ok(p),
-            Err(()) => {
+        let refused = match placed {
+            Ok(p) => return Ok(p),
+            Err(None) => {
                 let d0 = self.mark();
                 self.drain_unit(u)?;
                 self.stage(HostStage::Drain, d0);
@@ -6842,7 +6857,7 @@ impl<T: Transport> Session<T> {
                 } = self;
                 let unit = &mut units[u];
                 let w = unit.resident.as_ref().unwrap().window();
-                Ok(place_programs(
+                match place_programs(
                     dev,
                     w,
                     unit.tile,
@@ -6851,9 +6866,86 @@ impl<T: Transport> Session<T> {
                     false,
                     *ttinsn,
                     op_label,
-                )?)
+                ) {
+                    Ok(p) => return Ok(p),
+                    Err(e) => TensorError::from(e),
+                }
+            }
+            Err(Some(e)) => e,
+        };
+        // Refused with the unit drained, for the capture's own programs: a new program segment
+        // makes them evictable, and the list is placed again.
+        if !self.segment_break(u, &refused) {
+            return Err(refused);
+        }
+        let Session {
+            dev,
+            units,
+            ttinsn,
+            op_label,
+            ..
+        } = self;
+        let unit = &mut units[u];
+        let w = unit.resident.as_ref().unwrap().window();
+        Ok(place_programs(
+            dev,
+            w,
+            unit.tile,
+            &mut unit.programs,
+            seg,
+            false,
+            *ttinsn,
+            op_label,
+        )?)
+    }
+
+    /// Begin a program segment on unit `u` for the capture in progress, which `refused` says
+    /// its own programs crowd out of the unit's cache ([`TraceError::ProgramsCrowded`], or
+    /// [`TraceError::ProgramsScattered`] on a unit that has begun one already): what the capture
+    /// protects there is unprotected -- held as any trace's programs are, evictable now that the
+    /// unit is drained -- and, the first time, the programs it holds there are kept as the ones a
+    /// replay restores before it begins (`trace::UnitCapture::program_segments`). False, and
+    /// nothing done, outside a capture, with segments off ([`Session::set_program_segments`]) or
+    /// for any other refusal.
+    fn segment_break(&mut self, u: usize, refused: &TensorError) -> bool {
+        if !self.program_segments || !self.units[u].queued.is_empty() {
+            return false;
+        }
+        let Some(c) = self.capture.as_mut() else {
+            return false;
+        };
+        let uc = &mut c.units[u];
+        match refused {
+            TensorError::Trace(TraceError::ProgramsCrowded(_)) => {}
+            TensorError::Trace(TraceError::ProgramsScattered(_)) if uc.program_segments > 0 => {}
+            _ => return false,
+        }
+        let cache = &mut self.units[u].programs;
+        if uc.program_segments == 0 {
+            // Every program it holds is resident (protected since it was taken): the first
+            // segment's, which a replay restores before it begins and its copies start from.
+            let generation = cache.generation();
+            let mut seen = std::collections::HashSet::new();
+            for &(g, at) in &uc.held_programs {
+                if g != generation || !seen.insert(at) {
+                    continue;
+                }
+                if let Some((words, hash)) = cache.resident_at(at) {
+                    let end = at + (words.len() as u64 * 4).next_multiple_of(16);
+                    uc.live_programs.insert(at, (end, hash));
+                    uc.start_programs.push((at, words, hash));
+                }
             }
         }
+        uc.program_segments += 1;
+        cache.unprotect_all();
+        // A paused capture's programs stay protected (`Session::end_trace` does the same).
+        for frame in &self.paused_protected {
+            for &at in frame.get(u).into_iter().flatten() {
+                cache.protect(at);
+            }
+        }
+        true
     }
 
     /// An op whose units hand each other data by credits (`linked`): every unit's lists' programs
@@ -7087,20 +7179,31 @@ impl<T: Transport> Session<T> {
             setup = r.take_setup_run();
         }
         let mut held = Vec::new();
+        // The setup's program placed before the unit's capture is taken out below: placing it may
+        // begin a program segment (`Session::segment_break`), which the capture records.
+        let setup_at = match (&setup, &kernel_descriptors) {
+            (Some((_, program)), Some(_)) => {
+                let at = self.place_held(u, program)?;
+                held.push((self.units[u].programs.generation(), at));
+                Some(at)
+            }
+            _ => None,
+        };
         let mut out = std::mem::take(&mut self.capture.as_mut().unwrap().units[u]);
         let base = out.generation_base;
+        // Where this segment's entries begin: a program segment's copies go there.
+        let first = out.stream.len();
         let push_window = if self.dev.transport().is_simulated() {
             tt_isa::mailbox::SIM_PUSH_WINDOW
         } else {
             0
         };
         let result = (|| {
-            if let (Some((generation, program)), Some((_, dst_fmt))) = (&setup, &kernel_descriptors)
+            if let (Some((generation, program)), Some((_, dst_fmt)), Some(at)) =
+                (&setup, &kernel_descriptors, setup_at)
             {
                 // As the host staged it (`Resident::begin`): thread 0 alone,
                 // the others given nothing to run.
-                let at = self.place_held(u, program)?;
-                held.push((self.units[u].programs.generation(), at));
                 out.poke_descriptor(
                     0,
                     &tt_isa::mailbox::Descriptor {
@@ -7187,6 +7290,9 @@ impl<T: Transport> Session<T> {
             }
             Ok(())
         })();
+        if result.is_ok() && out.program_segments > 0 {
+            self.copy_programs(u, &mut out, first, &held);
+        }
         if probing_space() {
             let (label, what) = (self.op_label, seg.what);
             out.program_owners
@@ -7195,6 +7301,74 @@ impl<T: Transport> Session<T> {
         out.held_programs.extend(held);
         self.capture.as_mut().unwrap().units[u] = out;
         result
+    }
+
+    /// A program-segmented capture's copies for the segment just captured on unit `u` into
+    /// `out` from entry `first` on, which runs the programs at the addresses `held` names: each
+    /// that a replay will not have left there by this point of the stream (not in
+    /// `trace::UnitCapture::live_programs`, as that address's program) is copied back by a `READ`
+    /// from the trace's program store ([`trace::PROGRAM_STORE`], its GDDR address filled in when
+    /// the trace is stored), put before the segment's first entry. Every kernel before it in the
+    /// stream has finished there: a list's last kernel is a `KERNEL`, or a streamed region's
+    /// `KERNEL_WAIT`, both of which wait for the roles; and the B mover's `KERNEL` and `LAUNCH` wait
+    /// for its reads, so the copy has landed before the segment's first kernel runs.
+    fn copy_programs(
+        &mut self,
+        u: usize,
+        out: &mut trace::UnitCapture,
+        first: usize,
+        held: &[(u64, u64)],
+    ) {
+        let cache = &self.units[u].programs;
+        let generation = cache.generation();
+        let mut seen = std::collections::HashSet::new();
+        let mut copies = Vec::new();
+        for &(g, at) in held {
+            if g != generation || !seen.insert(at) {
+                continue;
+            }
+            let Some((words, hash)) = cache.resident_at(at) else {
+                continue;
+            };
+            let end = at + (words.len() as u64 * 4).next_multiple_of(16);
+            if out.live_programs.get(&at) == Some(&(end, hash)) {
+                continue;
+            }
+            // What the copy lands on is no longer there in a replay.
+            let over: Vec<u64> = out
+                .live_programs
+                .range(..end)
+                .filter(|(_, &(e, _))| e > at)
+                .map(|(&a, _)| a)
+                .collect();
+            for a in over {
+                out.live_programs.remove(&a);
+            }
+            out.live_programs.insert(at, (end, hash));
+            let next = out.stream_programs.len() as u32;
+            let index = *out.stream_index.entry((at, hash)).or_insert(next);
+            if index == next {
+                out.stream_programs.push((at, words.clone(), hash));
+            }
+            copies.push([
+                tt_isa::dm::op::READ,
+                trace::PROGRAM_STORE,
+                0,
+                index,
+                at as u32,
+                4 * words.len() as u32,
+                0,
+                0,
+            ]);
+        }
+        if copies.is_empty() || PROBE_SKIP_STREAM_RESTORE.load(Ordering::Relaxed) {
+            return;
+        }
+        let n = copies.len();
+        out.stream.splice(first..first, copies);
+        for p in out.pair_calls.iter_mut().filter(|p| **p >= first) {
+            *p += n;
+        }
     }
 
     /// Put `program` in unit `u`'s program cache and hold it there for a
@@ -7211,14 +7385,15 @@ impl<T: Transport> Session<T> {
         use crate::program_cache::{CacheError, Placed};
         let words: Arc<[u32]> = program.iter().map(|i| i.word()).collect();
         let hash = crate::program_cache::hash(&words);
-        for attempt in 0..2 {
+        let mut segmented = false;
+        for attempt in 0..3 {
             let Session { dev, units, .. } = self;
             let unit = &mut units[u];
             let w = unit.resident.as_ref().unwrap().window();
             // Drained, a trace's programs may make room (a replay restores them).
             let at = match unit
                 .programs
-                .place_hashed_evicting(&words, hash, attempt == 1)
+                .place_hashed_evicting(&words, hash, attempt >= 1)
             {
                 Ok(Placed::Hit(at)) => {
                     op_programs_charge(
@@ -7244,6 +7419,18 @@ impl<T: Transport> Session<T> {
                     self.drain_unit(u)?;
                     continue;
                 }
+                // What the capture in progress protects fills the unit: a program segment.
+                Err(CacheError::Full { .. })
+                    if !segmented
+                        && unit.programs.room().protected > 0
+                        && self.segment_break(
+                            u,
+                            &TraceError::ProgramsCrowded(String::new()).into(),
+                        ) =>
+                {
+                    segmented = true;
+                    continue;
+                }
                 Err(CacheError::Full { bytes }) => {
                     return Err(TensorError::Shape(format!(
                         "no {bytes} bytes in the program cache beside what traces hold"
@@ -7252,7 +7439,7 @@ impl<T: Transport> Session<T> {
             };
             return Ok(at);
         }
-        unreachable!("the second attempt returns")
+        unreachable!("the last attempt returns")
     }
 
     fn refuse_while_capturing(&self, what: &'static str) -> Result<(), TensorError> {
@@ -8005,7 +8192,7 @@ impl<T: Transport> Session<T> {
                 for (u, ut) in t.units.iter().enumerate() {
                     let Some(ut) = ut else { continue };
                     d.word(u as u32);
-                    for (at, words, _) in &ut.programs {
+                    for (at, words, _) in ut.programs.iter().chain(&ut.stream_programs) {
                         d.word(*at as u32);
                         d.words(words);
                     }
@@ -8225,9 +8412,19 @@ impl<T: Transport> Session<T> {
             })
             .collect();
         let mut pending = PendingStore::default();
-        for (u, uc) in units.into_iter().enumerate() {
+        for (u, mut uc) in units.into_iter().enumerate() {
             if uc.stream.is_empty() {
                 stored.push(None);
+                continue;
+            }
+            if uc.program_segments > 0 {
+                match self.store_segmented(u, &mut uc, generations[u], &mut pending) {
+                    Ok(t) => stored.push(Some(t)),
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                }
                 continue;
             }
             match self.store_stream(u, &uc, generations[u], &mut pending) {
@@ -8387,6 +8584,8 @@ impl<T: Transport> Session<T> {
             program_store: None,
             restore_reads: Vec::new(),
             restored: None,
+            stream_programs: Vec::new(),
+            stream_copies: Vec::new(),
             sections: uc.sections.clone(),
             composition,
             top_level_entries: top as u32,
@@ -8491,7 +8690,10 @@ impl<T: Transport> Session<T> {
         };
         let barrier_base = self.barriers;
         let ran: Vec<bool> = calls.iter().map(Option::is_some).collect();
-        let Session { dev, units, .. } = self;
+        let Session {
+            dev, units, traces, ..
+        } = self;
+        let t = &traces[&id.0];
         if let Some(w) = window {
             for unit in units.iter() {
                 if let (Some(r), Some(_)) = (unit.resident.as_ref(), unit.mover.as_ref()) {
@@ -8527,6 +8729,25 @@ impl<T: Transport> Session<T> {
             // The replay sets the roles' descriptors and semaphores without
             // the host.
             r.forget_tile_state();
+        }
+        // A segmented trace's copies, in the order its stream makes them: what the unit's cache
+        // holds once it has run, what it evicts fenced while it may still run. Host bookkeeping
+        // only, done once every unit's `CALL` is queued: between the `CALL`s it held each later
+        // unit's start back by its own copies' accounting (about 2 ms a segmented unit at 512-row
+        // chunks, the replay's first barrier waiting a staircase of them, profile 1797605275).
+        for (unit, ut) in units.iter_mut().zip(&t.units) {
+            if let Some(ut) = ut.as_ref().filter(|ut| !ut.stream_copies.is_empty()) {
+                for &k in &ut.stream_copies {
+                    let (at, words, hash) = &ut.stream_programs[k as usize];
+                    unit.programs
+                        .restore_queued(words, *hash, *at)
+                        .map_err(|_| {
+                            TensorError::Shape(format!(
+                                "a segmented trace's program at {at:#x} lies over a protected one"
+                            ))
+                        })?;
+                }
+            }
         }
         self.stage(HostStage::ReplayCall, start_calls);
         // The arrivals the capture counted: each captured barrier's units.
@@ -8606,10 +8827,24 @@ impl<T: Transport> Session<T> {
         if t.programs.is_empty() || !self.mover_restore {
             return Ok(());
         }
+        let (region, reads) = self.store_program_words(u, &t.programs)?;
+        t.restore_reads = reads;
+        t.program_store = Some(region);
+        Ok(())
+    }
+
+    /// `programs`' words in GDDR on unit `u`'s channel, each at an offset whose 64-byte residue is
+    /// its L1 address's, in one region: the region and, for each program, the B mover's `READ`
+    /// that puts it back at its address ([`Session::store_programs`]).
+    fn store_program_words(
+        &mut self,
+        u: usize,
+        programs: &[(u64, Arc<[u32]>, u64)],
+    ) -> Result<(tensor::Placement, Vec<[u32; 8]>), TensorError> {
         let align = tt_isa::dram::ALIGN;
-        let mut offsets = Vec::with_capacity(t.programs.len());
+        let mut offsets = Vec::with_capacity(programs.len());
         let mut end = 0u64;
-        for (at, words, _) in &t.programs {
+        for (at, words, _) in programs {
             let start = end.next_multiple_of(align) + at % align;
             offsets.push(start);
             end = start + 4 * words.len() as u64;
@@ -8622,7 +8857,7 @@ impl<T: Transport> Session<T> {
         let range = region.region().expect("a one-channel placement");
         let mut bytes = vec![0u8; range.len() as usize];
         let corrupt = PROBE_CORRUPT_STORE.load(std::sync::atomic::Ordering::Relaxed);
-        for ((_, words, _), &at) in t.programs.iter().zip(&offsets).filter(|_| !corrupt) {
+        for ((_, words, _), &at) in programs.iter().zip(&offsets).filter(|_| !corrupt) {
             for (i, word) in words.iter().enumerate() {
                 let at = at as usize + 4 * i;
                 bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
@@ -8637,8 +8872,7 @@ impl<T: Transport> Session<T> {
             return Err(e.into());
         }
         let (channel, base) = (range.channel().index() as u32, range.offset());
-        t.restore_reads = t
-            .programs
+        let reads = programs
             .iter()
             .zip(&offsets)
             .enumerate()
@@ -8655,8 +8889,73 @@ impl<T: Transport> Session<T> {
                 ]
             })
             .collect();
+        Ok((region, reads))
+    }
+
+    /// Unit `u`'s share of a program-segmented capture (`trace::UnitCapture::program_segments`)
+    /// stored: its first segment's programs and every program its stream copies back, in one
+    /// program store whatever [`Session::set_mover_restore`] says (the copies in the stream read
+    /// it), each copy's `READ` given its program's GDDR address and checked as a program restore
+    /// is ([`crate::dm::check_program_restore`]), then the stream ([`Session::store_stream`]).
+    fn store_segmented(
+        &mut self,
+        u: usize,
+        uc: &mut trace::UnitCapture,
+        generations: u32,
+        pending: &mut PendingStore,
+    ) -> Result<trace::UnitTrace, TensorError> {
+        let start = std::mem::take(&mut uc.start_programs);
+        let copied = std::mem::take(&mut uc.stream_programs);
+        let all: Vec<(u64, Arc<[u32]>, u64)> = start.iter().chain(&copied).cloned().collect();
+        let (region, reads) = self.store_program_words(u, &all)?;
+        let (start_reads, copy_reads) = reads.split_at(start.len());
+        // The copies in stream order, each `READ` given its program's address in the store.
+        let mut copies = Vec::new();
+        let mut i = 0;
+        while i < uc.stream.len() {
+            let e = &mut uc.stream[i];
+            let n = tt_isa::dm::record::len(e[0]).max(1);
+            if trace::is_program_copy(e) {
+                let k = e[3] as usize;
+                *e = copy_reads[k];
+                copies.push(k as u32);
+            }
+            i += n;
+        }
+        let checked: Vec<[u32; 8]> = copies.iter().map(|&k| copy_reads[k as usize]).collect();
+        let check = match checked.is_empty() {
+            true => Ok(()),
+            false => checked
+                .chunks(tt_isa::dm::LIST_MAX as usize)
+                .try_for_each(|list| {
+                    self.units[u]
+                        .mover
+                        .as_ref()
+                        .expect("a captured unit's mover")
+                        .check_program_restore(list)
+                })
+                .map_err(TensorError::from),
+        };
+        let stored = check.and_then(|()| self.store_stream(u, uc, generations, pending));
+        let mut t = match stored {
+            Ok(t) => t,
+            Err(e) => {
+                if let Ok(d) = self.dram_state() {
+                    d.alloc.free(&region);
+                }
+                return Err(e);
+            }
+        };
+        t.programs = start;
+        if self.mover_restore {
+            t.restore_reads = start_reads.to_vec();
+        }
+        t.stream_programs = copied;
+        t.stream_copies = copies;
         t.program_store = Some(region);
-        Ok(())
+        // The cache holds the last segment's programs now: the first replay restores.
+        t.restored = None;
+        Ok(t)
     }
 
     /// Put trace `id`'s programs back in unit `u`'s cache where its stream names them, unless
@@ -8671,6 +8970,25 @@ impl<T: Transport> Session<T> {
         let Some(ut) = self.traces[&id.0].units[u].as_ref() else {
             return Ok(());
         };
+        // A segmented trace's stream copies programs over what lies at their addresses: never
+        // over what a paused capture protects (`Session::paused`), which it still runs.
+        let segmented = !ut.stream_programs.is_empty();
+        if segmented {
+            let cache = &self.units[u].programs;
+            let crossed = ut
+                .programs
+                .iter()
+                .chain(&ut.stream_programs)
+                .find(|(at, words, _)| {
+                    cache.protected_across(*at, (words.len() as u64 * 4).next_multiple_of(16))
+                });
+            if let Some((at, ..)) = crossed {
+                return Err(TensorError::Shape(format!(
+                    "a segmented trace's program at {at:#x} would be copied over a program a \
+                     paused capture protects"
+                )));
+            }
+        }
         if ut.restored == Some((generation, changes))
             || PROBE_SKIP_RESTORE.load(std::sync::atomic::Ordering::Relaxed)
         {
@@ -8687,7 +9005,14 @@ impl<T: Transport> Session<T> {
                 let Session { dev, units, .. } = self;
                 let unit = &mut units[u];
                 let idle = unit.queued.is_empty();
-                match unit.programs.restore(words, *hash, *at, idle) {
+                // A segmented trace's B mover copies are queued behind everything queued, as the
+                // copies in its stream are: what they evict needs no drain
+                // (`ProgramCache::restore_queued`).
+                let placed = match segmented && !reads.is_empty() {
+                    true => unit.programs.restore_queued(words, *hash, *at),
+                    false => unit.programs.restore(words, *hash, *at, idle),
+                };
+                match placed {
                     Ok(Placed::Hit(_)) => break,
                     Ok(Placed::Upload(_)) if !reads.is_empty() => {
                         copies.push(reads[i]);
@@ -8923,6 +9248,15 @@ impl<T: Transport> Session<T> {
                 // Its own programs, as it restores them: another trace's may lie at their
                 // addresses now.
                 let region = unit.programs.region();
+                // A segmented trace's programs: its first segment's and those its stream copies,
+                // each once.
+                let distinct: std::collections::HashSet<(u64, u64)> = ut
+                    .programs
+                    .iter()
+                    .chain(&ut.stream_programs)
+                    .map(|(at, _, hash)| (*at, *hash))
+                    .collect();
+                let copied = |k: &u32| 4 * ut.stream_programs[*k as usize].1.len() as u64;
                 Some(trace::UnitFootprint {
                     stream: ut.composition.clone(),
                     top_level_entries: ut.top_level_entries,
@@ -8932,12 +9266,20 @@ impl<T: Transport> Session<T> {
                         .as_ref()
                         .and_then(|p| p.region())
                         .map_or(0, |r| r.len()),
-                    programs: ut.programs.len() as u32,
+                    programs: match ut.stream_programs.is_empty() {
+                        true => ut.programs.len() as u32,
+                        false => distinct.len() as u32,
+                    },
                     program_bytes: ut
                         .programs
                         .iter()
+                        .chain(ut.stream_programs.iter().filter(|(at, _, hash)| {
+                            !ut.programs.iter().any(|(a, _, h)| a == at && h == hash)
+                        }))
                         .map(|(_, words, _)| words.len() as u64 * 4)
                         .sum(),
+                    stream_restores: ut.stream_copies.len() as u32,
+                    stream_restore_bytes: ut.stream_copies.iter().map(copied).sum(),
                     cache_held_bytes: unit.programs.held_bytes(),
                     cache_bytes: region.end - region.base,
                 })
@@ -12691,6 +13033,62 @@ impl<T: Transport> Session<T> {
         }
     }
 
+    /// The chunkwise delta rule's in-order part over `items`' value heads and blocks, as one op
+    /// ([`crate::delta_blocks::delta_blocks`]): each block's outputs into whole tiles of the returned
+    /// `[out_rows, out_cols]` F32 tensor (padding undefined), each head's state into `s_out` where
+    /// given (`s` itself, in place), else into a new tensor, returned second. One head a job, a unit
+    /// a head while there are units.
+    #[allow(clippy::too_many_arguments)]
+    pub fn delta_blocks_with(
+        &mut self,
+        operands: [&DramTensor; 7],
+        s_out: Option<&DramTensor>,
+        items: &[crate::delta_blocks::Item],
+        out_dims: [usize; 2],
+        dims: [usize; 2],
+        route: SrcRoute,
+        fidelity: Fidelity,
+        budget: u64,
+    ) -> Result<(DramTensor, Option<DramTensor>), TensorError> {
+        let [kd, vd] = dims;
+        let work = items.len() * 3 * (kd / 32) * (vd / 32);
+        let units = self.spread_for(work).min(items.len()).max(1);
+        let (work, fresh) = self.dram_state().and_then(|s| {
+            crate::delta_blocks::delta_blocks(
+                &mut s.alloc,
+                operands,
+                s_out,
+                items,
+                out_dims,
+                dims,
+                route,
+                fidelity,
+            )
+        })?;
+        let units = units.min(work.jobs.len()).max(1);
+        // Four products a block and head, `W S`, `Qg S`, `P V'` and `Kd^T V'`: `2 32 kd vd` each
+        // but `P V'`'s `2 32 32 vd`.
+        let blocks: usize = items.iter().map(|it| it.blocks.len()).sum();
+        let b = crate::delta_blocks::BLOCK as u64;
+        let per = 2 * b * vd as u64 * (3 * kd as u64 + b);
+        self.note_flops(blocks as u64 * per);
+        match self.execute_on(work, units, budget) {
+            Ok(out) => {
+                out.set_pad(tensor::Pad::Undefined);
+                if let Some(t) = &fresh {
+                    t.set_pad(tensor::Pad::Undefined);
+                }
+                Ok((out, fresh))
+            }
+            Err(e) => {
+                if let (Some(t), Ok(s)) = (&fresh, self.dram_state()) {
+                    s.alloc.free(&t.placement);
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// A flash-style attention's block part (`attention::attention_partials`): each item a key/value
     /// head's query rows against one block of keys, its `o_b`, `m_b` and `l_b` written as
     /// `attention::PARTIALS_EXTRA` documents, the blocks spread over the grid.
@@ -14612,6 +15010,23 @@ impl<T: Transport> Session<T> {
     /// [`Session::set_mover_restore`].
     pub fn mover_restore(&self) -> bool {
         self.mover_restore
+    }
+
+    /// Whether a capture whose own programs fill a unit's program cache begins a program segment
+    /// there instead of being refused with [`TraceError::ProgramsCrowded`] (on by default;
+    /// `docs/plans/compute-bound-prefill.md` Q2). The programs it held on the unit become
+    /// evictable, and its stream copies back, by the unit's B mover from the trace's program
+    /// store in GDDR, each program it runs from there on that a replay will not have left in the
+    /// cache (`trace::UnitCapture::program_segments`). A trace whose programs fit is captured as
+    /// before, entry for entry. Off, such a capture is refused as before, and burn-tt takes it
+    /// again with its small ops spread (`Session::set_spread_capture`).
+    pub fn set_program_segments(&mut self, on: bool) {
+        self.program_segments = on;
+    }
+
+    /// [`Session::set_program_segments`].
+    pub fn program_segments(&self) -> bool {
+        self.program_segments
     }
 
     pub fn set_capture_reuse(&mut self, on: bool) {

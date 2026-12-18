@@ -24,7 +24,10 @@
 //!   lands in slots it reads or writes. (Precise without tracking each op's
 //!   tensors: frees during the capture are deferred too, so anything
 //!   allocated after it lies in what was free then -- [`FreeSnapshot`].)
-//! * the programs its kernels name stay in the program cache while it lives;
+//! * the programs its kernels name stay in the program cache while it lives, or, where they
+//!   do not fit a unit's cache together, are copied back into it by the unit's B mover inside
+//!   the stream, after the kernels that ran what they replace (a program segment,
+//!   [`UnitCapture::program_segments`]);
 //! * a tile reset or a mover restart since the capture makes it
 //!   [`TraceError::Stale`];
 //! * a download, a [`Session::write`] or a host-run kernel during a capture is
@@ -320,6 +323,11 @@ pub struct UnitFootprint {
     /// Distinct programs this trace holds in the unit's program cache, and their bytes.
     pub programs: u32,
     pub program_bytes: u64,
+    /// Program copies in the unit's stream (a trace whose programs outgrow the unit's cache,
+    /// `UnitCapture::program_segments`), and the bytes a replay copies by them: 0 for a trace
+    /// whose programs fit.
+    pub stream_restores: u32,
+    pub stream_restore_bytes: u64,
     /// Bytes held in the cache by every trace on the unit, and the cache's size.
     pub cache_held_bytes: u64,
     pub cache_bytes: u64,
@@ -361,6 +369,39 @@ pub(crate) struct UnitCapture {
     /// Each program-cache hold's address and the op that took it (`OpRecord::label` and
     /// `what`), for the space report (`Session`'s `probe_space_report`).
     pub(crate) program_owners: Vec<(u64, &'static str, &'static str)>,
+    /// Program segments begun on the unit: 0 while every program the capture names fits its
+    /// cache together (each protected from when it is taken until the capture ends, all restored
+    /// before a replay). Where the capture's own programs fill the cache, the capture begins a
+    /// segment instead of refusing (`Session`'s `segment_break`): the programs it holds become
+    /// evictable, and from there on a program the stream runs that a replay will not have left
+    /// in the cache at that point is copied back by a `READ` in the stream itself
+    /// ([`PROGRAM_STORE`]), between the kernels that ran what it replaces and the first that
+    /// runs it.
+    pub(crate) program_segments: u32,
+    /// From the first segment on: what a replay will have put in the unit's cache by this point
+    /// of the stream (the restore before it, then each copy in it), by address: the program's
+    /// end and hash. Only a replay's own writes change it.
+    pub(crate) live_programs: std::collections::BTreeMap<u64, (u64, u64)>,
+    /// The programs of the first segment, address, words and hash: what a replay restores before
+    /// it begins (`UnitTrace::programs`).
+    pub(crate) start_programs: Vec<(u64, std::sync::Arc<[u32]>, u64)>,
+    /// Every program a copy in the stream puts back, once each: address, words and hash. A copy's
+    /// `READ` names its index here until the program store is laid out.
+    pub(crate) stream_programs: Vec<(u64, std::sync::Arc<[u32]>, u64)>,
+    /// [`UnitCapture::stream_programs`]'s index of each `(address, hash)`.
+    pub(crate) stream_index: std::collections::HashMap<(u64, u64), u32>,
+}
+
+/// The channel word of a program copy's `READ` in a segmented trace's stream until the trace
+/// is stored ([`UnitCapture::program_segments`]): its offset word is then the index of the
+/// program in [`UnitCapture::stream_programs`], and storing fills in the program store's channel
+/// and offset. No channel is this one, so nothing that reads the captured stream (the barrier
+/// analysis, the residency plan, the profile's byte counts) takes it for a tensor's.
+pub(crate) const PROGRAM_STORE: u32 = u32::MAX;
+
+/// Is `e` a program copy's `READ` a segmented capture put in its stream, not yet stored?
+pub(crate) fn is_program_copy(e: &[u32; 8]) -> bool {
+    e[0] == op::READ && e[1] == PROGRAM_STORE
 }
 
 impl UnitCapture {
@@ -602,6 +643,15 @@ pub(crate) struct UnitTrace {
     /// The program cache's generation and change count when the programs were last known
     /// resident, so a replay that finds them unchanged restores nothing.
     pub(crate) restored: Option<(u64, u64)>,
+    /// A segmented trace's ([`UnitCapture::program_segments`]): every program its stream copies
+    /// back, once each (address, words, hash), [`UnitTrace::programs`] holding only those of
+    /// its first segment, which a replay restores before it begins. Empty for a trace whose
+    /// programs fit.
+    pub(crate) stream_programs: Vec<(u64, std::sync::Arc<[u32]>, u64)>,
+    /// The stream's copies in the order it makes them, as indices of
+    /// [`UnitTrace::stream_programs`]: what the host's cache model takes on after a replay is
+    /// queued (`Session::replay`).
+    pub(crate) stream_copies: Vec<u32>,
     /// As [`UnitCapture::sections`].
     pub(crate) sections: Vec<u32>,
     /// What the unit's stream and its sections are made of, and their GDDR bytes.

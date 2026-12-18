@@ -726,6 +726,8 @@ impl<B: Backend> GatedDeltaNet<B> {
     /// A chunk's padding rows (`padding`) leave `conv` and `s` as the prompt's last row left them:
     /// their decay is 1 and their write strength 0, so the recurrence carries the state through
     /// them unchanged, and the convolution keeps the inputs that end at the prompt's last token.
+    /// `blocks`: from [`DELTA_BLOCK_ROWS`] rows, the rule chunkwise ([`delta_rule_blocks`]: the
+    /// performance contract's prefill, compute-bound-prefill.md Q3), else a token at a time.
     pub(crate) fn forward(
         &self,
         cfg: &Qwen35Config,
@@ -733,6 +735,7 @@ impl<B: Backend> GatedDeltaNet<B> {
         conv: &mut Tensor<B, 3>,
         s: &mut Tensor<B, 4>,
         padding: Option<&Padding<B>>,
+        blocks: bool,
     ) -> Tensor<B, 3> {
         let [n, t, _] = x.dims();
         let stream = x.dtype();
@@ -758,10 +761,18 @@ impl<B: Backend> GatedDeltaNet<B> {
         // the rate (the same bits).
         let g = neg_rate * softplus(a + bias);
         // Per token and head, `[1, t, v_heads]`: the decay factor and the write strength, a
-        // padding row's 1 and 0 (exact: `s 1 = s`, and the update it adds is zeros).
-        let (decay, beta) = match padding {
-            None => (g.exp(), beta),
-            Some(p) => (
+        // padding row's 1 and 0 (exact: `s 1 = s`, and the update it adds is zeros). The chunkwise
+        // rule takes the log decay, a padding row's 0 (its decay `exp(0)`, its update zeros all
+        // the same).
+        let chunkwise = blocks && n * t >= DELTA_BLOCK_ROWS;
+        let (rate, beta) = match (padding, chunkwise) {
+            (None, true) => (g, beta),
+            (None, false) => (g.exp(), beta),
+            (Some(p), true) => (
+                g.mask_fill(p.rows.clone(), 0.0),
+                beta.mask_fill(p.rows.clone(), 0.0),
+            ),
+            (Some(p), false) => (
                 g.exp().mask_fill(p.rows.clone(), 1.0),
                 beta.mask_fill(p.rows.clone(), 0.0),
             ),
@@ -785,12 +796,17 @@ impl<B: Backend> GatedDeltaNet<B> {
         // chunk's padding rows decay 1 and write 0, as here) and the key heads read for their
         // value heads, not widened (`burn_tt::delta_rule`); bit for bit the composition, which
         // runs wherever it does not apply.
-        let out = match burn_tt::delta_rule(s, &q, &k, &v, &decay, &beta) {
-            Some((out, next)) => {
-                *s = next;
-                out
+        let out = if chunkwise {
+            delta_rule_blocks(s, q, k, v, rate, beta)
+        } else {
+            let decay = rate;
+            match burn_tt::delta_rule(s, &q, &k, &v, &decay, &beta) {
+                Some((out, next)) => {
+                    *s = next;
+                    out
+                }
+                None => delta_rule_composed(s, q, k, v, decay, beta),
             }
-            None => delta_rule_composed(s, q, k, v, decay, beta),
         };
         let out = self
             .norm
@@ -874,8 +890,13 @@ pub fn delta_rule_composed<B: Backend>(
 ///
 /// No model runs it (qwen4-loop 6.13a, killed 2026-12-17): composed of Burn ops on the card it has
 /// no block both within Qwen4's quality floor and faster than `burn_tt::delta_rule` (the Matrix
-/// Unit's products lose `T` of alike keys at blocks of 8 or more; blocks of 4 are 17% slower). It is
-/// the oracle of a WY op whose `T` is F32 on the SFPU, with `step341`'s card-error probe.
+/// Unit's products lose `T` of alike keys at blocks of 8 or more; blocks of 4 are 17% slower).
+/// Retried 2026-12-18 (compute-bound-prefill.md, Q3) at blocks of 64 with `MatmulMode::Accurate`
+/// products and `T` merged from blocks of 16 ([`unit_lower_inverse`]): numerically it holds (ttsim,
+/// step341's `probe_accurate_products_at_large_blocks`), but composed it multiplies a 32-row chunk's
+/// ops tenfold (four layers on the dummy: 500 to 4,796 ops, 2.9M to 29M entries, estimate +77%).
+/// It is the oracle of [`delta_rule_blocks`], the same form at blocks of 32 as a wide part of
+/// batched ops and one op for the recurrence, which the model runs.
 pub fn delta_rule_chunkwise<B: Backend>(
     s: &mut Tensor<B, 4>,
     q: Tensor<B, 4>,
@@ -886,6 +907,75 @@ pub fn delta_rule_chunkwise<B: Backend>(
     block: usize,
 ) -> Tensor<B, 4> {
     delta_rule_chunkwise_with(s, q, k, v, g, beta, block, |a, b| a.matmul(b))
+}
+
+/// The largest diagonal block [`delta_rule_chunkwise`]'s [`unit_lower_inverse`] inverts by its
+/// power product.
+pub const POWER_BLOCK: usize = 16;
+
+/// `(I + A)^-1` for each strictly lower triangular `[c, c]` matrix `A` of `a` (`[n, h, c, c]`, F32),
+/// each product `mm`.
+///
+/// Blocks of up to `leaf` rows are the power product `(I + N)(I + N^2)(I + N^4)...` of `N = -A`,
+/// which ends once the power passes the block (`N^c = 0`). Larger blocks are split in two and
+/// merged as `[[T11, 0], [-T22 A21 T11, T22]]` (FLA's `solve_tril`), the two halves' inverses one
+/// batch where they are the same size. The power product alone is unstable past 16 rows
+/// ([`POWER_BLOCK`]): when keys are alike its powers grow like `|N|^k` and cancel, and the error on
+/// the card went from the token op's 1e-3 to 1e5-1e10 at 32 and 64 rows (step341's
+/// `probe_accurate_products_at_large_blocks`, 2026-12-18).
+pub fn unit_lower_inverse<B: Backend>(
+    a: Tensor<B, 4>,
+    leaf: usize,
+    mm: &dyn Fn(Tensor<B, 4>, Tensor<B, 4>) -> Tensor<B, 4>,
+) -> Tensor<B, 4> {
+    let [n, h, c, _] = a.dims();
+    let device = a.device();
+    if c > leaf {
+        let half = (c / 2).div_ceil(leaf) * leaf;
+        let (a11, a22) = (
+            a.clone().slice([0..n, 0..h, 0..half, 0..half]),
+            a.clone().slice([0..n, 0..h, half..c, half..c]),
+        );
+        let (t11, t22) = if c - half == half {
+            let both = unit_lower_inverse(Tensor::cat(vec![a11, a22], 1), leaf, mm);
+            (
+                both.clone().slice([0..n, 0..h, 0..half, 0..half]),
+                both.slice([0..n, h..2 * h, 0..half, 0..half]),
+            )
+        } else {
+            (
+                unit_lower_inverse(a11, leaf, mm),
+                unit_lower_inverse(a22, leaf, mm),
+            )
+        };
+        let a21 = a.slice([0..n, 0..h, half..c, 0..half]);
+        let t21 = mm(t22.clone(), mm(a21, t11.clone())).neg();
+        let zeros = Tensor::<B, 4>::zeros([n, h, half, c - half], (&device, DType::F32));
+        return Tensor::cat(
+            vec![
+                Tensor::cat(vec![t11, zeros], 3),
+                Tensor::cat(vec![t21, t22], 3),
+            ],
+            2,
+        );
+    }
+    let index = Tensor::<B, 1, Int>::arange(0..c as i64, &device);
+    let row = index.clone().reshape([c, 1]).expand([c, c]);
+    let col = index.reshape([1, c]).expand([c, c]);
+    let eye = Tensor::<B, 2>::zeros([c, c], (&device, DType::F32))
+        .mask_fill(row.equal(col), 1.0)
+        .unsqueeze::<4>()
+        .expand([n, h, c, c]);
+    let neg = a.neg();
+    let mut inverse = eye + neg.clone();
+    let mut power = neg;
+    let mut reach = 2;
+    while reach < c {
+        power = mm(power.clone(), power);
+        inverse = inverse.clone() + mm(inverse, power.clone());
+        reach *= 2;
+    }
+    inverse
 }
 
 /// [`delta_rule_chunkwise`] with each of its products `a b` computed as `product(a, b)`.
@@ -959,20 +1049,7 @@ pub fn delta_rule_chunkwise_with<B: Backend>(
         let lower = decays(0);
         let k_t = kb.clone().swap_dims(2, 3);
         let kbeta = kb.clone() * bb.clone();
-        // `N = -A`, and `T = (I + N)(I + N^2)...` until the power is past the block (`N^c = 0`).
-        let neg = (mm(kbeta.clone(), k_t.clone()) * strict).neg();
-        let eye = Tensor::<B, 2>::zeros([c, c], (&device, DType::F32))
-            .mask_fill(row.clone().equal(col.clone()), 1.0)
-            .unsqueeze::<4>()
-            .expand([n, vh, c, c]);
-        let mut inverse = eye + neg.clone();
-        let mut power = neg;
-        let mut reach = 2;
-        while reach < c {
-            power = mm(power.clone(), power);
-            inverse = inverse.clone() + mm(inverse, power.clone());
-            reach *= 2;
-        }
+        let inverse = unit_lower_inverse(mm(kbeta.clone(), k_t.clone()) * strict, POWER_BLOCK, &mm);
         let grow = big_g.clone().exp().unsqueeze_dim::<4>(3);
         let w = mm(inverse.clone(), kbeta * grow.clone());
         let u = mm(inverse, vb * bb);
@@ -987,6 +1064,211 @@ pub fn delta_rule_chunkwise_with<B: Backend>(
         *s = s.clone() * carry + mm((kb * tail).swap_dims(2, 3), fresh);
     }
     Tensor::cat(outs, 2).swap_dims(1, 2)
+}
+
+/// The rows of a block of [`delta_rule_blocks`]: one tile, the step of the card's recurrence
+/// (`tt_kernels::delta_blocks`).
+pub const DELTA_BLOCK_ROWS: usize = 32;
+
+/// The chunkwise delta rule's wide part ([`delta_blocks_wide`]): what its in-order part reads for
+/// every value head and block of [`DELTA_BLOCK_ROWS`] rows, `nb` blocks over `tp = nb 32` rows
+/// (the chunk's rows, padded with zero rows), all F32. Block `b` of head `h` is rows
+/// `b 32 .. b 32 + 32` of `[n, vh, tp, _]`, `kd` rows from `b kd` of `kdt`.
+#[derive(Clone, Debug)]
+pub struct DeltaBlocks<B: Backend> {
+    /// `T (beta K exp(G))`, `[n, vh, tp, kd]`.
+    pub w: Tensor<B, 4>,
+    /// `T (beta V)`, `[n, vh, tp, vd]`.
+    pub u: Tensor<B, 4>,
+    /// `Q exp(G)`, `[n, vh, tp, kd]`.
+    pub qg: Tensor<B, 4>,
+    /// `lower_incl(Q K^T exp(G_i - G_j))`, `[n, vh, tp, 32]`.
+    pub p: Tensor<B, 4>,
+    /// `(K exp(G_last - G))^T`, each block's `[kd, 32]` stacked: `[n, vh, nb kd, 32]`.
+    pub kdt: Tensor<B, 4>,
+    /// `exp(G_last)`, each block's value on its 32 rows: `[n, vh, tp, 1]`.
+    pub gamma: Tensor<B, 4>,
+}
+
+/// The wide part of the chunkwise delta rule ([`delta_rule_chunkwise`] at blocks of
+/// [`DELTA_BLOCK_ROWS`]): everything that does not read the state, for every value head and block
+/// at once, as batched Burn ops whose count does not grow with the rows (the blocks are a tensor
+/// axis, `[n, vh nb, 32, _]`). `q`, `k` `[n, t, kh, kd]`, `v` `[n, t, vh, vd]`, `g` (log decay)
+/// and `beta` `[n, t, vh]`, a padding row's `g` and `beta` 0; the rows are padded to whole blocks
+/// with zero rows (which, with `beta` 0, write nothing and, with `g` 0, decay nothing).
+///
+/// The products of `A`, `T`, `W` and `U` are the backend's own (on the card the fast ones;
+/// `MatmulMode::Accurate` was slower than the token recurrence and still missed the agreement
+/// floor: failed-approaches.md), `T` from [`unit_lower_inverse`]. Every `exp` argument is at
+/// most 0, the triangle's masked before it.
+pub fn delta_blocks_wide<B: Backend>(
+    q: Tensor<B, 4>,
+    k: Tensor<B, 4>,
+    v: Tensor<B, 4>,
+    g: Tensor<B, 3>,
+    beta: Tensor<B, 3>,
+) -> DeltaBlocks<B> {
+    // Card candidate (compute-bound-prefill Q3): fast products, `T`'s power products on blocks
+    // of 4 (ttsim: 1.1-1.8x the token op's error for alike keys; Accurate products cost +41%
+    // on the dummy's estimate).
+    delta_blocks_wide_with(q, k, v, g, beta, 4, &|a, b| a.matmul(b))
+}
+
+/// [`delta_blocks_wide`] with `T`'s power products on blocks of up to `leaf` rows
+/// ([`unit_lower_inverse`]) and the products of `A`, `T`, `W` and `U` computed as `product(a, b)`
+/// (`W` and `U` one product, of `T` by `[beta K exp(G) | beta V]`).
+pub fn delta_blocks_wide_with<B: Backend>(
+    q: Tensor<B, 4>,
+    k: Tensor<B, 4>,
+    v: Tensor<B, 4>,
+    g: Tensor<B, 3>,
+    beta: Tensor<B, 3>,
+    leaf: usize,
+    product: &dyn Fn(Tensor<B, 4>, Tensor<B, 4>) -> Tensor<B, 4>,
+) -> DeltaBlocks<B> {
+    const C: usize = DELTA_BLOCK_ROWS;
+    let [n, t, kh, kd] = q.dims();
+    let [_, _, vh, vd] = v.dims();
+    let device = q.device();
+    let nb = t.div_ceil(C);
+    let (tp, h) = (nb * C, vh * nb);
+    // Zero rows to whole blocks.
+    let pad4 = |x: Tensor<B, 4>| {
+        if tp == t {
+            return x;
+        }
+        let [a, _, b, c] = x.dims();
+        let zeros = Tensor::<B, 4>::zeros([a, tp - t, b, c], (&device, DType::F32));
+        Tensor::cat(vec![x, zeros], 1)
+    };
+    let pad3 = |x: Tensor<B, 3>| {
+        if tp == t {
+            return x;
+        }
+        let zeros = Tensor::<B, 3>::zeros([n, tp - t, vh], (&device, DType::F32));
+        Tensor::cat(vec![x, zeros], 1)
+    };
+    let groups = vh / kh;
+    let widen = |x: Tensor<B, 4>| {
+        if groups == 1 {
+            x
+        } else {
+            x.reshape([n, tp, kh, 1, kd])
+                .repeat_dim(3, groups)
+                .reshape([n, tp, vh, kd])
+        }
+    };
+    // `[n, vh nb, 32, width]`, and the per-row scalars `[n, vh nb, 32]`.
+    let blocks4 = |x: Tensor<B, 4>, width: usize| x.swap_dims(1, 2).reshape([n, h, C, width]);
+    let (q, k) = (blocks4(widen(pad4(q)), kd), blocks4(widen(pad4(k)), kd));
+    let v = blocks4(pad4(v), vd);
+    let blocks3 = |x: Tensor<B, 3>| x.swap_dims(1, 2).reshape([n, h, C]);
+    let (g, beta) = (blocks3(pad3(g)), blocks3(pad3(beta)));
+    // The running log decay in each block, and `G_i - G_j` `[n, h, 32, 32]`.
+    let big_g = g.cumsum(2);
+    let diff = big_g.clone().unsqueeze_dim::<4>(3) - big_g.clone().unsqueeze_dim::<4>(2);
+    let index = Tensor::<B, 1, Int>::arange(0..C as i64, &device);
+    let row = index.clone().reshape([C, 1]).expand([C, C]);
+    let col = index.reshape([1, C]).expand([C, C]);
+    let decays = |offset: i64| {
+        let above = col
+            .clone()
+            .greater(row.clone().sub_scalar(offset))
+            .unsqueeze::<4>()
+            .expand([n, h, C, C]);
+        diff.clone()
+            .mask_fill(above.clone(), 0.0)
+            .exp()
+            .mask_fill(above, 0.0)
+    };
+    let (strict, lower) = (decays(1), decays(0));
+    let bb = beta.unsqueeze_dim::<4>(3);
+    let k_t = k.clone().swap_dims(2, 3);
+    let kbeta = k.clone() * bb.clone();
+    let grow = big_g.clone().exp().unsqueeze_dim::<4>(3);
+    let inverse = unit_lower_inverse(product(kbeta.clone(), k_t.clone()) * strict, leaf, product);
+    let wu = product(inverse, Tensor::cat(vec![kbeta * grow.clone(), v * bb], 3));
+    let (w, u) = (
+        wu.clone().slice([0..n, 0..h, 0..C, 0..kd]),
+        wu.slice([0..n, 0..h, 0..C, kd..kd + vd]),
+    );
+    let p = q.clone().matmul(k_t) * lower;
+    let qg = q * grow;
+    let last = big_g.clone().slice([0..n, 0..h, C - 1..C]);
+    let gamma = last.clone().exp().expand([n, h, C]).reshape([n, vh, tp, 1]);
+    let tail = (last.expand([n, h, C]) - big_g).exp().unsqueeze_dim::<4>(3);
+    let kdt = (k * tail).swap_dims(2, 3).reshape([n, vh, nb * kd, C]);
+    DeltaBlocks {
+        w: w.reshape([n, vh, tp, kd]),
+        u: u.reshape([n, vh, tp, vd]),
+        qg: qg.reshape([n, vh, tp, kd]),
+        p: p.reshape([n, vh, tp, C]),
+        kdt,
+        gamma,
+    }
+}
+
+/// The chunkwise delta rule's in-order part composed of Burn ops, block after block: for each
+/// block `b`, `V' = U - W S`, `O = Qg S + P V'`, `S = gamma S + Kd^T V'`. `s` `[n, vh, kd, vd]` is
+/// advanced past the blocks; the outputs `[n, vh, tp, vd]`. What `burn_tt::delta_blocks` computes
+/// as one op, and its stand-in where that does not apply (another backend).
+pub fn delta_blocks_composed<B: Backend>(s: &mut Tensor<B, 4>, x: &DeltaBlocks<B>) -> Tensor<B, 4> {
+    const C: usize = DELTA_BLOCK_ROWS;
+    let [n, vh, kd, vd] = s.dims();
+    let tp = x.w.dims()[2];
+    let mut outs = Vec::with_capacity(tp / C);
+    for b in 0..tp / C {
+        let rows = |t: &Tensor<B, 4>, width: usize| {
+            t.clone().slice([0..n, 0..vh, b * C..(b + 1) * C, 0..width])
+        };
+        let (w, u, qg, p) = (
+            rows(&x.w, kd),
+            rows(&x.u, vd),
+            rows(&x.qg, kd),
+            rows(&x.p, C),
+        );
+        let kdt = x
+            .kdt
+            .clone()
+            .slice([0..n, 0..vh, b * kd..(b + 1) * kd, 0..C]);
+        let gamma = x.gamma.clone().slice([0..n, 0..vh, b * C..b * C + 1, 0..1]);
+        let fresh = u - w.matmul(s.clone());
+        outs.push(qg.matmul(s.clone()) + p.matmul(fresh.clone()));
+        *s = s.clone() * gamma + kdt.matmul(fresh);
+    }
+    Tensor::cat(outs, 2)
+}
+
+/// The delta rule of [`delta_rule_composed`] chunkwise in blocks of [`DELTA_BLOCK_ROWS`] (the
+/// performance contract's prefill, compute-bound-prefill.md Q3): the wide part
+/// ([`delta_blocks_wide`]) as batched ops, then the in-order part as one op on the card
+/// (`burn_tt::delta_blocks`, each head's state through L1 once), else composed
+/// ([`delta_blocks_composed`]). The same function as [`delta_rule_chunkwise`] at blocks of 32, its
+/// sums in another order. `g` is the log decay (a padding row's 0, its `beta` 0), the other shapes
+/// [`delta_rule_composed`]'s; the outputs `[n, t, vh, vd]`.
+pub fn delta_rule_blocks<B: Backend>(
+    s: &mut Tensor<B, 4>,
+    q: Tensor<B, 4>,
+    k: Tensor<B, 4>,
+    v: Tensor<B, 4>,
+    g: Tensor<B, 3>,
+    beta: Tensor<B, 3>,
+) -> Tensor<B, 4> {
+    let [n, t, vh, vd] = v.dims();
+    let x = delta_blocks_wide(q, k, v, g, beta);
+    let out = match burn_tt::delta_blocks(s, &x.w, &x.u, &x.qg, &x.p, &x.kdt, &x.gamma) {
+        Some((out, next)) => {
+            *s = next;
+            out
+        }
+        None => delta_blocks_composed(s, &x),
+    }
+    .swap_dims(1, 2);
+    if out.dims()[1] == t {
+        out
+    } else {
+        out.slice([0..n, 0..t, 0..vh, 0..vd])
+    }
 }
 
 impl<B: Backend> Mlp<B> {
@@ -1093,7 +1375,7 @@ impl<B: Backend> Layer<B> {
         let h = self.input_layernorm.forward(x.clone());
         let mixed = match (state, &self.linear_attn, &self.self_attn) {
             (LayerState::Recurrent { conv, s }, Some(net), None) => {
-                net.forward(cfg, h, conv, s, None)
+                net.forward(cfg, h, conv, s, None, false)
             }
             (LayerState::Attention { k, v }, None, Some(attn)) => {
                 attn.forward(cfg, h, rope, start, k, v, None)
@@ -1122,7 +1404,7 @@ impl<B: Backend> Layer<B> {
                 let [_, _, past, c] = a.dims();
                 let mut conv = a.reshape([1, past, c]);
                 let mut s = b;
-                let y = net.forward(cfg, h, &mut conv, &mut s, at.padding.as_ref());
+                let y = net.forward(cfg, h, &mut conv, &mut s, at.padding.as_ref(), false);
                 (y, [conv.reshape([1, 1, past, c]), s])
             }
             (None, Some(attn)) => {
@@ -2136,13 +2418,34 @@ mod chunkwise_tests {
     /// high powers count (the doubling's negative control).
     fn inputs(c: &Case, seed: u64, alike: bool) -> [Tensor<Flex, 4>; 6] {
         let d = FlexDevice;
-        <Flex as Backend>::seed(&d, seed);
+        // A stream of its own (splitmix64), not flex's process-wide one, which tests running
+        // beside this one draw from too.
+        let state = std::cell::Cell::new(seed);
+        let next = || {
+            let x = state.get().wrapping_add(0x9E37_79B9_7F4A_7C15);
+            state.set(x);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let uniform = |n: usize, lo: f64, hi: f64| -> Vec<f32> {
+            (0..n).map(|_| (lo + (hi - lo) * next()) as f32).collect()
+        };
         let unit = |x: Tensor<Flex, 4>| {
             let n = (x.clone() * x.clone()).sum_dim(3).sqrt();
             x / n
         };
+        // Box-Muller.
         let normal = |shape: [usize; 4]| {
-            Tensor::<Flex, 4>::random(shape, Distribution::Normal(0.0, 1.0), &d)
+            let n = shape.iter().product::<usize>();
+            let x: Vec<f32> = (0..n)
+                .map(|_| {
+                    let (a, b) = (1.0 - next(), next());
+                    ((-2.0 * a.ln()).sqrt() * (std::f64::consts::TAU * b).cos()) as f32
+                })
+                .collect();
+            Tensor::<Flex, 4>::from_data(TensorData::new(x, shape), &d)
         };
         let q = unit(normal([1, c.t, c.kh, c.kd])).mul_scalar((c.kd as f64).powf(-0.5));
         let k = match alike {
@@ -2154,16 +2457,8 @@ mod chunkwise_tests {
         };
         let v = normal([1, c.t, c.vh, c.vd]);
         let s = normal([1, c.vh, c.kd, c.vd]).mul_scalar(0.3);
-        let mut g: Vec<f32> =
-            Tensor::<Flex, 2>::random([c.t, c.vh], Distribution::Uniform(-0.3, 0.0), &d)
-                .to_data()
-                .to_vec()
-                .unwrap();
-        let mut beta: Vec<f32> =
-            Tensor::<Flex, 2>::random([c.t, c.vh], Distribution::Uniform(0.0, 1.0), &d)
-                .to_data()
-                .to_vec()
-                .unwrap();
+        let mut g = uniform(c.t * c.vh, -0.3, 0.0);
+        let mut beta = uniform(c.t * c.vh, 0.0, 1.0);
         for h in 0..c.vh {
             g[3 * c.vh + h] = -30.0;
             beta[5 * c.vh + h] = 0.0;
@@ -2246,6 +2541,215 @@ mod chunkwise_tests {
         let beta = beta.reshape([1, c.t, c.vh]);
         let o = delta_rule_chunkwise(&mut s, q, k, v, g, beta, block);
         (values(&o), values(&s))
+    }
+
+    fn run_blocks(x: &[Tensor<Flex, 4>; 6], c: &Case) -> (Vec<f32>, Vec<f32>) {
+        let [s, q, k, v, g, beta] = x.clone();
+        let mut s = s;
+        let g = g.reshape([1, c.t, c.vh]);
+        let beta = beta.reshape([1, c.t, c.vh]);
+        let o = delta_rule_blocks(&mut s, q, k, v, g, beta);
+        (values(&o), values(&s))
+    }
+
+    /// The worst `|a - b|` over the bound `2 e` of the chunkwise rule at blocks of 32, outputs and
+    /// state over every head (at most 1 where both are evaluations within the bound).
+    fn apart(
+        c: &Case,
+        x: &[Tensor<Flex, 4>; 6],
+        a: &(Vec<f32>, Vec<f32>),
+        b: &(Vec<f32>, Vec<f32>),
+    ) -> f64 {
+        let mut worst = 0f64;
+        for h in 0..c.vh {
+            let [s, q, k, v, g, beta] = head(c, x, h);
+            let (o, s_after) = chunkwise_head(
+                &s,
+                &q,
+                &k,
+                &v,
+                &g,
+                &beta,
+                DELTA_BLOCK_ROWS,
+                0,
+                Units::FLEX_F32,
+            );
+            let outs = |all: &[f32]| -> Vec<f64> {
+                (0..c.t)
+                    .flat_map(|r| {
+                        all[(r * c.vh + h) * c.vd..(r * c.vh + h + 1) * c.vd]
+                            .iter()
+                            .map(|&x| x as f64)
+                    })
+                    .collect()
+            };
+            let state = |all: &[f32]| -> Vec<f64> {
+                all[h * c.kd * c.vd..(h + 1) * c.kd * c.vd]
+                    .iter()
+                    .map(|&x| x as f64)
+                    .collect()
+            };
+            for (bound, x, y) in [
+                (&o, outs(&a.0), outs(&b.0)),
+                (&s_after, state(&a.1), state(&b.1)),
+            ] {
+                for i in 0..x.len() {
+                    let d = (x[i] - y[i]).abs();
+                    if d > 0.0 {
+                        worst = worst.max(d / (2.0 * bound.e[i]));
+                    }
+                }
+            }
+        }
+        worst
+    }
+
+    /// Q3: the chunkwise rule as a wide part and an in-order part ([`delta_rule_blocks`], on flex
+    /// its in-order part composed) lies within the derived bound of the exact value at blocks of
+    /// 32, and within the bound's `2 e` of the oracle ([`delta_rule_chunkwise`] at 32) and of the
+    /// token-at-a-time composition ([`delta_rule_composed`]): the toy's heads and Qwen4's head
+    /// shape, a chunk not a multiple of 32 (its rows padded), padding rows, a decay near `exp`'s
+    /// floor, write strengths 0 and 1, keys unrelated and alike. Negative controls, each outside
+    /// the bound: a head's `gamma` 1 (not decayed), two blocks run out of order, and two adjacent
+    /// rows' decays swapped.
+    #[test]
+    fn the_blocked_delta_rule_is_the_chunkwise_rule_within_its_bound() {
+        let cases = [
+            Case {
+                kh: 2,
+                kd: 8,
+                vh: 4,
+                vd: 4,
+                t: 37,
+                fed: 33,
+            },
+            Case {
+                kh: 1,
+                kd: 128,
+                vh: 2,
+                vd: 128,
+                t: 70,
+                fed: 66,
+            },
+        ];
+        for (n, c) in cases.iter().enumerate() {
+            for alike in [false, true] {
+                let x = inputs(c, 17 + n as u64, alike);
+                let blocks = run_blocks(&x, c);
+                let w = worst(c, &x, &blocks.0, &blocks.1, DELTA_BLOCK_ROWS, 0);
+                let oracle = run(&x, c, DELTA_BLOCK_ROWS);
+                let composed = {
+                    let [s, q, k, v, g, beta] = x.clone();
+                    let mut s = s;
+                    let decay = g.reshape([1, c.t, c.vh]).exp();
+                    let o =
+                        delta_rule_composed(&mut s, q, k, v, decay, beta.reshape([1, c.t, c.vh]));
+                    (values(&o), values(&s))
+                };
+                let (wo, wc) = (
+                    apart(c, &x, &blocks, &oracle),
+                    apart(c, &x, &blocks, &composed),
+                );
+                eprintln!(
+                    "kd {} alike {alike}: {w:.3e} of the bound; {wo:.3e} from the oracle, {wc:.3e} \
+                     from the composition",
+                    c.kd
+                );
+                assert!(w <= 1.0, "kd {} alike {alike}: {w} of the bound", c.kd);
+                assert!(wo <= 1.0, "kd {} alike {alike}: {wo} from the oracle", c.kd);
+                assert!(
+                    wc <= 1.0,
+                    "kd {} alike {alike}: {wc} from the composition",
+                    c.kd
+                );
+            }
+            // The in-order part fed wrong: one block's `gamma`, and blocks 0 and 1
+            // swapped (every operand of theirs).
+            let x = inputs(c, 17 + n as u64, false);
+            let [s, q, k, v, g, beta] = x.clone();
+            let parts = delta_blocks_wide(
+                q,
+                k,
+                v,
+                g.reshape([1, c.t, c.vh]),
+                beta.reshape([1, c.t, c.vh]),
+            );
+            let fed = |parts: &DeltaBlocks<Flex>| {
+                let mut s = s.clone();
+                let o = delta_blocks_composed(&mut s, parts).swap_dims(1, 2).slice([
+                    0..1,
+                    0..c.t,
+                    0..c.vh,
+                    0..c.vd,
+                ]);
+                (values(&o), values(&s))
+            };
+            let good = fed(&parts);
+            let w = worst(c, &x, &good.0, &good.1, DELTA_BLOCK_ROWS, 0);
+            assert!(
+                w <= 1.0,
+                "kd {}: the parts composed, {w} of the bound",
+                c.kd
+            );
+            let tp = parts.w.dims()[2];
+            // Head 0's blocks not decayed (`gamma` 1: the state carried whole), and block 1's
+            // `gamma` moved by a relative `d` (the resolution: printed, not asserted).
+            let with_gamma =
+                |b: std::ops::Range<usize>, f: &dyn Fn(Tensor<Flex, 4>) -> Tensor<Flex, 4>| {
+                    let at = [0..1, 0..1, b.start * 32..b.end * 32, 0..1];
+                    let moved = DeltaBlocks {
+                        gamma: parts
+                            .gamma
+                            .clone()
+                            .slice_assign(at.clone(), f(parts.gamma.clone().slice(at))),
+                        ..parts.clone()
+                    };
+                    let bad = fed(&moved);
+                    worst(c, &x, &bad.0, &bad.1, DELTA_BLOCK_ROWS, 0)
+                };
+            let w = with_gamma(0..tp / 32, &|g| g.ones_like());
+            eprintln!("kd {}: head 0's gamma 1 {w:.3e} of the bound", c.kd);
+            assert!(w > 1.0, "kd {}: head 0's gamma 1 passes ({w})", c.kd);
+            for d in [1e-3f64, 1e-2, 1e-1] {
+                let w = with_gamma(1..2, &|g| g.mul_scalar(1.0 + d));
+                eprintln!(
+                    "kd {}: a block's gamma moved by {d} {w:.3e} of the bound",
+                    c.kd
+                );
+            }
+            let swap = |t: &Tensor<Flex, 4>, rows: usize| {
+                let [a, b, _, d] = t.dims();
+                let mut parts = vec![
+                    t.clone().slice([0..a, 0..b, rows..2 * rows, 0..d]),
+                    t.clone().slice([0..a, 0..b, 0..rows, 0..d]),
+                ];
+                if t.dims()[2] > 2 * rows {
+                    parts.push(t.clone().slice([0..a, 0..b, 2 * rows..t.dims()[2], 0..d]));
+                }
+                Tensor::cat(parts, 2)
+            };
+            assert!(tp >= 64, "two blocks to swap");
+            let swapped = DeltaBlocks {
+                w: swap(&parts.w, 32),
+                u: swap(&parts.u, 32),
+                qg: swap(&parts.qg, 32),
+                p: swap(&parts.p, 32),
+                kdt: swap(&parts.kdt, c.kd),
+                gamma: swap(&parts.gamma, 32),
+            };
+            let bad = fed(&swapped);
+            let w = worst(c, &x, &bad.0, &bad.1, DELTA_BLOCK_ROWS, 0);
+            eprintln!("kd {}: two blocks out of order {w:.3e} of the bound", c.kd);
+            assert!(w > 1.0, "kd {}: blocks out of order pass ({w})", c.kd);
+            let mut gs = values(&x[4]);
+            gs.swap(10 * c.vh, 11 * c.vh);
+            let mut moved = x.clone();
+            moved[4] = Tensor::from_data(TensorData::new(gs, [1, c.t, c.vh, 1]), &FlexDevice);
+            let bad = run_blocks(&moved, c);
+            let w = worst(c, &x, &bad.0, &bad.1, DELTA_BLOCK_ROWS, 0);
+            eprintln!("kd {}: two decays swapped {w:.3e} of the bound", c.kd);
+            assert!(w > 1.0, "kd {}: two swapped decays pass ({w})", c.kd);
+        }
     }
 
     /// 6.13a: the chunkwise rule on flex lies within its derived bound of the exact value (the

@@ -10652,6 +10652,11 @@ pub fn sum_products_columns(
             w.rows, w.cols
         )));
     }
+    if n > 1 {
+        if let Some(work) = sum_products_lanes(alloc, w, x, units)? {
+            return Ok(work);
+        }
+    }
     let [rt, ct] = w.grid();
     let valid = match (w.rows % 32) as u32 {
         0 => 32,
@@ -10695,7 +10700,7 @@ pub fn sum_products_columns(
         roles_products(
             &layout,
             h,
-            k > 0,
+            (k > 0).then_some(layout.prior_at[h]),
             at,
             pack_at,
             &inputs,
@@ -10768,6 +10773,164 @@ pub fn sum_products_columns(
     };
     let desc = crate::graph::OpDesc::new(name, [w, x], [&out]);
     Ok(Work { out, jobs, desc })
+}
+
+/// Columns of `x` one job of [`sum_products_lanes`] carries at most: a half of an `x` tile's 32, so
+/// a unit's math roles (one a column and chunk kind, ~2.5 KB each) fit its program cache.
+pub const PRODUCTS_LANES: usize = 16;
+
+/// [`sum_products_columns`] at many columns, the same result bit for bit: each job a run of up to
+/// [`PRODUCTS_LANES`] columns of one `x` tile column against one output tile column, chunk by
+/// chunk, each chunk's matrix and column tiles read once for all of the job's columns (not once a
+/// column: 2.18 GB at Qwen4's 512-row router, compute-bound-prefill.md Q9) and each column's
+/// running sum carried in its own L1 slot. Each column's kernels are the one-column jobs' (the
+/// same inputs in the same order), so only the order of the work changes. The tiles land in their
+/// rows' order, so a kernel's program depends on its chunk and column alone. `None` where the
+/// slots do not fit (the caller takes the one-column jobs).
+fn sum_products_lanes(
+    alloc: &mut DramAlloc,
+    w: &DramTensor,
+    x: &DramTensor,
+    units: usize,
+) -> Result<Option<Work>> {
+    use crate::sfpu::reduce::{
+        accumulate_products_of_column, finish, products_lanes_requirements, products_prior,
+        roles_products, Axis, ProductsLayout, ReduceOp,
+    };
+    let n = x.cols;
+    let [rt, ct] = w.grid();
+    let valid = match (w.rows % 32) as u32 {
+        0 => 32,
+        v => v,
+    };
+    let chunks = products_chunks(rt);
+    let kq = chunks.iter().map(|c| c.len()).max().unwrap_or(rt);
+    let groups = n.div_ceil(32);
+    // Columns a job: the most (up to `PRODUCTS_LANES`, dividing 32) that still give every unit a job.
+    let mut lanes = PRODUCTS_LANES;
+    while lanes > 1 && ct * groups * (32 / lanes) < units {
+        lanes /= 2;
+    }
+    // Two sets of `lanes` slots, a queue's jobs alternating: a job's first kernels pack where the
+    // queue's last job but one scattered from, which the output credits (two batches) have released.
+    let req = Arc::new(products_lanes_requirements(kq, 2 * lanes));
+    let Ok(plan) = req.plan(crate::l1::arena()) else {
+        return Ok(None);
+    };
+    let l1 = crate::l1::Placed::new(req, plan, 0);
+    let layout = ProductsLayout::placed(kq, &l1);
+    let prior_base = l1.addr("products prior");
+    let fin = finish(ReduceOp::Sum, Axis::Rows);
+    let no_finish: [tt_isa::isa::Instruction; 0] = [];
+    let out = DramTensor::alloc(alloc, 32 * n, w.cols)?;
+    let ro = out.tensor_ref();
+    let subsets = 32 / lanes;
+    // Job `p subsets + s`: subset `s` of the columns of pair `p` (`x` tile column `p / ct`, output
+    // tile column `p % ct`). A unit takes every `width`-th job, so with `width` a multiple of
+    // `subsets` each unit keeps one subset (one set of math roles).
+    let jobs_n = groups * ct * subsets;
+    let width = units.clamp(1, jobs_n);
+    // Each queue's last half: a chunk's tiles go to the other half from the one the queue's last
+    // kernel read, whichever job that was (a queue's jobs run as one stream).
+    let mut last_half = vec![1usize; width];
+    let mut last_set = vec![1usize; width];
+    let mut jobs = Vec::with_capacity(jobs_n);
+    for job in 0..jobs_n {
+        let (p, s) = (job / subsets, job % subsets);
+        let (g, col) = (p / ct, p % ct);
+        let cols: Vec<usize> = (32 * g + s * lanes..(32 * g + (s + 1) * lanes).min(n)).collect();
+        let mut steps = Vec::new();
+        if cols.is_empty() {
+            jobs.push(steps);
+            continue;
+        }
+        let q = job % width;
+        last_set[q] ^= 1;
+        let set = last_set[q] * lanes;
+        for (k, tiles) in chunks.iter().enumerate() {
+            let h = last_half[q] ^ 1;
+            last_half[q] = h;
+            let last = k + 1 == chunks.len();
+            // The chunk's tiles, each in its own read, slot `i` of the half row `tiles.start + i`.
+            let mut gather = Vec::with_capacity(2 * tiles.len());
+            let mut at = Vec::with_capacity(tiles.len());
+            for (i, r) in tiles.clone().enumerate() {
+                let (wa, xa) = (
+                    layout.w_at[h] + i as u64 * TILE_SLOT,
+                    layout.x_at[h] + i as u64 * TILE_SLOT,
+                );
+                gather.extend(span_reads(&[w.tile(r, col)], wa)?.0);
+                gather.extend(span_reads(&[x.tile(r, g)], xa)?.0);
+                at.push([wa, xa]);
+            }
+            for (c, &j) in cols.iter().enumerate() {
+                let slot = prior_base + (set + c) as u64 * TILE_SLOT;
+                let mut inputs = Vec::with_capacity(tiles.len() + 1);
+                if k > 0 {
+                    inputs.push(products_prior());
+                }
+                for r in tiles.clone() {
+                    let v = if r + 1 == rt { valid } else { 32 };
+                    inputs.push(accumulate_products_of_column(
+                        r == 0,
+                        r + 1 == rt,
+                        v,
+                        (j % 32) as u32,
+                    ));
+                }
+                let (code, loops) = roles_products(
+                    &layout,
+                    h,
+                    (k > 0).then_some(slot),
+                    &at,
+                    slot,
+                    &inputs,
+                    if last { &fin } else { &no_finish },
+                );
+                let scatter = if last {
+                    vec![
+                        [
+                            record::WRITE_RUN,
+                            (j * ct + col) as u32,
+                            1,
+                            slot as u32,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ],
+                        ro.encode()[0],
+                        ro.encode()[1],
+                    ]
+                } else {
+                    Vec::new()
+                };
+                // The chunk's reads before its first column's kernel; its other columns' kernels
+                // read what is there. Blocks alternate their halves as a group's must; the reads'
+                // half is the chunk's, which the last chunk's kernels did not read.
+                steps.extend([
+                    Step::List {
+                        what: "products gather",
+                        entries: if c == 0 { gather.clone() } else { Vec::new() },
+                    },
+                    Step::Kernel {
+                        roles: Arc::new(code),
+                        init: layout.init.clone(),
+                        mop: Box::new([None; 3]),
+                        loops: Arc::new(loops),
+                        half: Some(((steps.len() / 3) % 2) as u8),
+                    },
+                    Step::List {
+                        what: "products scatter",
+                        entries: scatter,
+                    },
+                ]);
+            }
+        }
+        jobs.push(steps);
+    }
+    let desc = crate::graph::OpDesc::new("sum_products_columns", [w, x], [&out]);
+    Ok(Some(Work { out, jobs, desc }))
 }
 
 /// The most tile rows a chunk of [`sum_products_rows`] takes.

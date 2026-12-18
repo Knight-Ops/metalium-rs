@@ -2160,3 +2160,25 @@ Z0 (d) of `docs/proposals/zero-copy.md`, gate `step297_eth_push` (runs `17959719
   by writing `0x21` over the zero tiles' headers and pads (C7, `docs/plans/inkling-loop.md`).
 - **Rule:** never copy bytes no writer defines. C7's window reads the zero tiles' datums only, laid end to end
   (`record::ZERO_BYTES`); `step320_zero_block_skip` soils the headers and pads before checking it bit for bit.
+
+## The host SSD sleeps between decode steps: an n-gram lookup pays its wake (2026-12-18, host, card 0)
+
+- **A cold lookup's cost is mostly the drive waking up.** Qwen4's n-gram table stays on the host's NVMe (ADR 0007).
+  This host's drive (TEAM TM8FPW001T) runs autonomous power states. Linux allows states up to
+  `nvme_core.default_ps_max_latency_us` = 100,000 µs to leave, and that is the default.
+- **Measured on the host, 16 cold 4 KiB reads:** 1.75 ms back to back, 5.0 ms after a 10 ms idle gap, 7.9 ms after
+  120 ms.
+- **In the model:** the profiled "host inputs" were 6.4 ms a step at an 8,192-token context, against 0.08 ms with
+  warm rows (profiles `1797559068`, `1797559458`, `1797559702`). Profiled steps are ~120 ms apart.
+  - Unprofiled, four layers, with cold rows: decode was 9.86 ms median (p90 12.98) against 8.68 warm at 64
+    positions, and 12.01 against 11.61 after 8,000 tokens (`1797564394` against `1797559348`).
+  - The standard bench hides it: its samples repeat the same tokens, so their rows stay warm. A served sequence's new
+    n-grams don't.
+  - It is not O(history) work, and not memory pressure: the same 6.4 ms appears on the 62 GB and 128 GB hosts.
+- **The fix in the reader:** `NgramTable` holds a keep-awake (`qwen4::ple::KeepAwake`). While a lookup happened in
+  the last 2 s, a thread reads one 4 KiB table page with `O_DIRECT` every 5 ms. Then it waits, and the drive returns
+  to power saving.
+- **The root-only alternative:** writing `0` to `/sys/class/nvme/nvme0/power/pm_qos_latency_tolerance_us` turns the
+  power states off at run time, and `100000` restores them.
+- **Rule:** time a host input that reads storage with gaps between reads, as a server's steps have. Back-to-back
+  reads measure the drive awake.

@@ -118,6 +118,39 @@ fn four_layers_on_two_cards_are_the_one_card_oracles_bit_for_bit() {
 /// the reference contract's 0.995 floor of Inkling (`silicon_tp_inkling`) is not this model's.
 const REFERENCE_ARITHMETIC_PCC_MEAN: f64 = 0.992340;
 
+/// The key of [`teacher`]'s rows for the emulated model (`tt_tests::reference_cache`): the prompt
+/// set, the layers and contract, the source of every workspace crate the host model runs
+/// (`tt-models`, and `burn-tt`, `tt-isa`, `tt-layout` that it calls; `tt-kernels` and the firmware
+/// run only on the card, and the spot check covers what the key misses), this gate and the shared
+/// test code, the lock file and the pinned toolchain, and the weights' stamps.
+fn emulated_key(layers: usize, numerics: burn_tt::Numerics) -> tt_tests::reference_cache::Key {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut k = tt_tests::reference_cache::Key::new("qwen4-emulated")
+        .bytes(format!("{layers} {numerics:?}").as_bytes());
+    for c in CASES.iter() {
+        let words = |t: &[i32]| t.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        k = k.bytes(&words(c.prompt)).bytes(&words(c.continuation));
+    }
+    k.sources(
+        &root,
+        &[
+            "Cargo.lock",
+            "rust-toolchain.toml",
+            "crates/tt-models",
+            "crates/burn-tt",
+            "crates/tt-isa",
+            "crates/tt-layout",
+            "crates/tt-tests/src",
+            "crates/tt-tests/tests/silicon_tp_qwen4.rs",
+        ],
+    )
+    .file_stamps(
+        &root
+            .join("vendor/weights")
+            .join(tt_models::qwen4::QWEN4_35B_A3B_MODEL),
+    )
+}
+
 /// burn-flex's teacher-forced logits over the prompt set: after each prompt, then after each of
 /// its continuation's tokens but the last ([`tt_models::prompt_sets::Case::top5`]'s positions).
 fn teacher(model: &Qwen4<Flex>) -> Vec<Vec<Vec<f32>>> {
@@ -149,7 +182,19 @@ fn the_whole_model_on_two_cards_agrees_with_transformers() {
     let emulated = tt_ttsim::outside_fork(|| {
         let t0 = std::time::Instant::now();
         let (model, _) = Qwen4::<Flex>::qwen4_35b_a3b(layers, Precision::F32, &FlexDevice).unwrap();
-        let rows = teacher(&model.emulating(numerics).unwrap());
+        let model = model.emulating(numerics).unwrap();
+        let rows = tt_tests::reference_cache::rows(
+            &emulated_key(layers, numerics),
+            "qwen4-emulated",
+            || teacher(&model),
+            // The first prompt's first row afresh, bit for bit the stored one.
+            |stored| {
+                let fresh = model.forced(CASES[0].prompt, &[], Precision::F32, &FlexDevice);
+                let bits = |r: &[f32]| r.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                stored.first().and_then(|c| c.first()).map(|r| bits(r))
+                    == fresh.logits.first().map(|r| bits(r))
+            },
+        );
         eprintln!(
             "burn-flex, emulated: the prompt set in {:.1} s",
             t0.elapsed().as_secs_f64()
@@ -202,12 +247,18 @@ fn the_whole_model_on_two_cards_agrees_with_transformers() {
                 .zip(want)
                 .map(|(g, w)| format!("{:.4}", tt_models::prompt_sets::pearson(g, w)))
                 .collect();
-            let parted: Vec<usize> = got
+            // Each parting as (position, the emulated model's lead of its top-1 over the card's,
+            // the card's lead of its top-1 over the emulated model's), in logits: near ties part
+            // with small leads on both sides.
+            let parted: Vec<String> = got
                 .iter()
                 .zip(want)
                 .enumerate()
                 .filter(|(_, (g, w))| ladder_support::argmax(g) != ladder_support::argmax(w))
-                .map(|(i, _)| i)
+                .map(|(i, (g, w))| {
+                    let (gi, wi) = (ladder_support::argmax(g), ladder_support::argmax(w));
+                    format!("{i} ({:.3}, {:.3})", w[wi] - w[gi], g[gi] - g[wi])
+                })
                 .collect();
             eprintln!(
                 "{:?} ({} prompt tokens): PCC by position {pcc:?}; top-1 parts from the emulated \

@@ -58,6 +58,7 @@ fn main() -> ExitCode {
         Some("bench-diff") => bench_diff::run(args),
         Some("plan") => plan::run(args),
         Some("plan-diff") => plan::diff(args),
+        Some("plan-budget") => plan::budget(args),
         Some("plan-fit") => plan::fit(args),
         Some("plan-estimate") => plan::estimate(args),
         Some("fw-size") => fw_size::run(args),
@@ -136,6 +137,9 @@ tasks:
                           digest to target/plan/<run>/; `cargo xtask plan --help`
   plan-diff <before> <after>
                           two plans op by op, then each trace's totals
+  plan-budget [--config <name>]...
+                          plan each configuration of xtask/trace-budgets.tsv and
+                          check its traces' size against the limits there
   plan-fit --plan <dir> --profile <dir>
                           fit a plan's cost estimate to a card profile's ops.tsv
   plan-estimate --cost <file> <plan>...

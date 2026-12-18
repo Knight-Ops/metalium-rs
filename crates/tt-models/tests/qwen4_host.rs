@@ -10,7 +10,7 @@ use tt_models::generate::EagerDecoder;
 use tt_models::llama::Precision;
 use tt_models::load::weights_files;
 use tt_models::qwen4::model::Qwen4;
-use tt_models::qwen4::ple::{NgramHash, NgramTable};
+use tt_models::qwen4::ple::{NgramHash, NgramTable, TablePlacement};
 use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
 
 /// The n-gram table's 128 parts are found in the shards, and they hold exactly the rows the hash
@@ -38,6 +38,43 @@ fn the_ngram_table_is_the_one_the_hash_addresses() {
     assert!(rows[..128].iter().any(|&b| b & 0x7fff != 0));
     let scale = f32::from_bits((table.scale() as u32) << 16);
     assert!(scale.is_finite() && scale != 0.0, "{scale}");
+}
+
+/// The table read into host memory (`TT_NGRAM_TABLE=ram`) answers every lookup with the bytes the
+/// mapped files hold: across every part, the first and last rows of each, and a step's hashed rows.
+/// Needs ~29 GB of available memory (the table's 20.5 GB plus the headroom it keeps); refused,
+/// it reports why, and the test says so instead of failing.
+#[test]
+#[cfg_attr(
+    not(feature = "weights"),
+    ignore = "needs --features tt-models/weights"
+)]
+fn the_table_in_ram_is_the_mapped_table() {
+    let cfg = QWEN4_35B_A3B;
+    let hash = NgramHash::new(&cfg, 0);
+    let files = weights_files(QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
+    let mapped = NgramTable::open_in(&files, &cfg, &hash, TablePlacement::Storage)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let t = std::time::Instant::now();
+    let ram = match NgramTable::open_in(&files, &cfg, &hash, TablePlacement::Ram) {
+        Ok(ram) => ram,
+        Err(e) if e.to_string().contains("available") => {
+            eprintln!("skipped: {e}");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    eprintln!("read into RAM in {:.1} s", t.elapsed().as_secs_f64());
+    assert!(ram.in_ram() && !mapped.in_ram());
+    assert_eq!(ram.rows(), mapped.rows());
+    let part_rows = mapped.rows() / 128;
+    for part in 0..128 {
+        for id in [part * part_rows, (part + 1) * part_rows - 1] {
+            assert_eq!(ram.row(id), mapped.row(id), "row {id}");
+        }
+    }
+    let ids = hash.ids(&mut hash.context(), &[760, 6511, 314, 11, 9906]);
+    assert_eq!(ram.lookup(&ids), mapped.lookup(&ids));
 }
 
 /// The hash's multipliers, moduli and offsets are the ones the checkpoint stores as buffers

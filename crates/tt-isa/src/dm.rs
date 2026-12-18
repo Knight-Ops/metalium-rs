@@ -108,13 +108,14 @@ pub mod trace_mode {
     /// dataflow initialized, and the writer section posted to NC. [`WRITER_WAIT`] is the same op
     /// with argument 0; no `PAIR_CALL` entry is stamped as itself.
     pub const PAIR_START: u32 = super::op::PAIR_CALL | 1 << 8;
-    /// What B stamps, in `OPS` mode, as an entry headed by `CALL` with argument 1 around a trace
-    /// chunk's patch pass once it has landed (a replay's generation and barrier bases added),
-    /// and the chunk's progress word. [`FETCH`] is the same op with argument 0.
+    /// What B stamped, in `OPS` mode, as an entry headed by `CALL` with argument 1 around a trace
+    /// chunk's patch pass (a replay's generation and barrier bases written into the chunk).
+    /// No firmware stamps it since 2026-12-18: the mover adds the bases to each entry as it runs
+    /// it, and the pass is gone. Kept so the profile mode still reads older dumps.
     pub const PATCH: u32 = super::op::CALL | 1 << 8;
     /// What B stamps, in `OPS` mode, as an entry headed by `CALL` with argument 2 around issuing
-    /// the next pair's first reader chunk ahead of it (the mover's `fetch_ahead`): after an outer
-    /// chunk's patch, and after a pair's reader section, before its wait for its writer.
+    /// the next pair's first reader chunk ahead of it (the mover's `fetch_ahead`): once an outer
+    /// chunk has landed, and after a pair's reader section, before its wait for its writer.
     pub const READ_AHEAD: u32 = super::op::CALL | 2 << 8;
 
     /// The bits of [`super::TRACE`] that hold the mode (`FULL`, `LISTS`, `OPS`); the bits above

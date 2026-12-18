@@ -827,6 +827,27 @@ fn sim_chips_factory(
                 layout,
             )
         }
+        fn delta_blocks(
+            &mut self,
+            operands: [burn_tt::BufferId; 7],
+            in_place: bool,
+            items: &[tt_kernels::delta_blocks::Item],
+            out: [usize; 2],
+            dims: [usize; 2],
+        ) -> Result<Vec<(burn_tt::BufferId, [usize; 2])>, TtError> {
+            let c = &self.config;
+            self.buffers.delta_blocks(
+                &mut self.session,
+                operands,
+                in_place,
+                items,
+                out,
+                dims,
+                c.route,
+                c.fidelity,
+                c.budget,
+            )
+        }
         fn delta_rule(
             &mut self,
             operands: [burn_tt::BufferId; 6],

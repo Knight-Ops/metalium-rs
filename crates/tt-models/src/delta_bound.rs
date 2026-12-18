@@ -255,6 +255,40 @@ impl Bounded {
         }
     }
 
+    /// The `[rows, cols]` block at `[r0, c0]`.
+    pub fn block(&self, [r0, c0]: [usize; 2], [rows, cols]: [usize; 2]) -> Self {
+        let mut out = Self::zeros(rows, cols);
+        for r in 0..rows {
+            for c in 0..cols {
+                let (a, b) = (self.at(r0 + r, c0 + c), out.at(r, c));
+                out.v[b] = self.v[a];
+                out.e[b] = self.e[a];
+            }
+        }
+        out
+    }
+
+    /// `[[a, b], [c, d]]`, the blocks' shapes agreeing.
+    fn quad([a, b, c, d]: [&Self; 4]) -> Self {
+        assert!(a.rows == b.rows && c.rows == d.rows && a.cols == c.cols && b.cols == d.cols);
+        let mut out = Self::zeros(a.rows + c.rows, a.cols + b.cols);
+        for (x, [r0, c0]) in [
+            (a, [0, 0]),
+            (b, [0, a.cols]),
+            (c, [a.rows, 0]),
+            (d, [a.rows, a.cols]),
+        ] {
+            for r in 0..x.rows {
+                for col in 0..x.cols {
+                    let (i, o) = (x.at(r, col), out.at(r0 + r, c0 + col));
+                    out.v[o] = x.v[i];
+                    out.e[o] = x.e[i];
+                }
+            }
+        }
+        out
+    }
+
     /// The largest `|self - other|` over the bound `2 e` (both evaluations of the same value:
     /// at most 1 where the bound holds), and the element where it is reached.
     pub fn worst_against(&self, other: &[f64]) -> (f64, usize) {
@@ -271,7 +305,61 @@ impl Bounded {
     }
 }
 
-/// One value head's chunkwise rule: `s` `[kd, vd]`, `q`, `k` `[t, kd]` (its key head's), `v`
+/// The largest diagonal block `qwen35::delta_rule_chunkwise`'s inverse takes by its power
+/// product (`qwen35::POWER_BLOCK`, restated for the bound).
+pub const POWER_BLOCK: usize = 16;
+
+/// `(I + A)^-1` of a strictly lower triangular `a` (`[c, c]`), step for step as
+/// `qwen35::unit_lower_inverse` computes it: up to `leaf` rows the power product
+/// `(I + N)(I + N^2)...` of `N = -A` (`doublings_less` doubling steps fewer than it needs: the
+/// negative control), larger blocks split in two and merged as `[[T11, 0], [-T22 A21 T11, T22]]`.
+pub fn unit_lower_inverse(a: &Bounded, leaf: usize, doublings_less: usize, u: Units) -> Bounded {
+    let c = a.rows;
+    if c > leaf {
+        let half = (c / 2).div_ceil(leaf) * leaf;
+        let t11 = unit_lower_inverse(&a.block([0, 0], [half, half]), leaf, doublings_less, u);
+        let t22 = unit_lower_inverse(
+            &a.block([half, half], [c - half, c - half]),
+            leaf,
+            doublings_less,
+            u,
+        );
+        let a21 = a.block([half, 0], [c - half, half]);
+        let t21 = t22.matmul(&a21.matmul(&t11, u), u).neg();
+        let zeros = Bounded::zeros(half, c - half);
+        return Bounded::quad([&t11, &zeros, &t21, &t22]);
+    }
+    let neg = a.neg();
+    let eye = Bounded::exact(
+        c,
+        c,
+        (0..c * c)
+            .map(|x| if x / c == x % c { 1.0 } else { 0.0 })
+            .collect(),
+    );
+    let mut inverse = eye.add(&neg, u);
+    let mut power = neg;
+    let mut reach = 2;
+    let mut steps = 0;
+    let mut needed = 0;
+    {
+        let mut r = 2;
+        while r < c {
+            needed += 1;
+            r *= 2;
+        }
+    }
+    while reach < c && steps + doublings_less < needed {
+        power = power.matmul(&power, u);
+        inverse = inverse.add(&inverse.matmul(&power, u), u);
+        reach *= 2;
+        steps += 1;
+    }
+    inverse
+}
+
+/// One value head's chunkwise rule with `T`'s power products on blocks of up to [`POWER_BLOCK`]
+/// rows ([`chunkwise_head_with`]): `s` `[kd, vd]`, `q`, `k` `[t, kd]` (its key head's), `v`
 /// `[t, vd]`, `g`, `beta` `[t, 1]` (the log decay and write strength), blocks of `block` rows,
 /// `doublings_less` doubling steps fewer than the block needs (0; more is the negative control).
 /// The outputs `[t, vd]` and the state after.
@@ -284,6 +372,24 @@ pub fn chunkwise_head(
     g: &Bounded,
     beta: &Bounded,
     block: usize,
+    doublings_less: usize,
+    u: Units,
+) -> (Bounded, Bounded) {
+    chunkwise_head_with(s, q, k, v, g, beta, block, POWER_BLOCK, doublings_less, u)
+}
+
+/// [`chunkwise_head`] with `T`'s power products on blocks of up to `leaf` rows
+/// ([`unit_lower_inverse`]).
+#[allow(clippy::too_many_arguments)]
+pub fn chunkwise_head_with(
+    s: &Bounded,
+    q: &Bounded,
+    k: &Bounded,
+    v: &Bounded,
+    g: &Bounded,
+    beta: &Bounded,
+    block: usize,
+    leaf: usize,
     doublings_less: usize,
     u: Units,
 ) -> (Bounded, Bounded) {
@@ -328,32 +434,12 @@ pub fn chunkwise_head(
         let lower = diff.keep(|i, j| i >= j).exp(u).keep(|i, j| i >= j);
         let kt = kb.t();
         let kbeta = kb.scale_rows(&bb, u);
-        let neg = kbeta.matmul(&kt, u).mul(&strict, u).neg();
-        let eye = Bounded::exact(
-            c,
-            c,
-            (0..c * c)
-                .map(|x| if x / c == x % c { 1.0 } else { 0.0 })
-                .collect(),
+        let inverse = unit_lower_inverse(
+            &kbeta.matmul(&kt, u).mul(&strict, u),
+            leaf,
+            doublings_less,
+            u,
         );
-        let mut inverse = eye.add(&neg, u);
-        let mut power = neg;
-        let mut reach = 2;
-        let mut steps = 0;
-        let mut needed = 0;
-        {
-            let mut r = 2;
-            while r < c {
-                needed += 1;
-                r *= 2;
-            }
-        }
-        while reach < c && steps + doublings_less < needed {
-            power = power.matmul(&power, u);
-            inverse = inverse.add(&inverse.matmul(&power, u), u);
-            reach *= 2;
-            steps += 1;
-        }
         let grow = big_g.exp(u);
         let w = inverse.matmul(&kbeta.scale_rows(&grow, u), u);
         let up = inverse.matmul(&vb.scale_rows(&bb, u), u);
