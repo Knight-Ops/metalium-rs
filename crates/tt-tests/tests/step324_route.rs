@@ -468,7 +468,10 @@ fn bits(v: &[f32]) -> Vec<u32> {
 /// The router captured on `Tt` over `t` tokens: its outputs' bits (weights, then ids), and its
 /// trace's parts (kernels and lists: each entry's `what` lists its parts').
 #[cfg(not(feature = "silicon"))]
-fn traced_bits(d: &burn_tt::TtDevice, router: Router, t: usize) -> (Vec<u32>, usize) {
+/// The router traced on `Tt`: its outputs' bits, the trace's parts (each joined op's parts
+/// counted) and its row products (parts `row_products` that gather products: the scores of all
+/// `t` rows in one op, `burn_tt::row_products`).
+fn traced_bits(d: &burn_tt::TtDevice, router: Router, t: usize) -> (Vec<u32>, usize, usize) {
     type B = burn_tt::Tt;
     let x = param::<B, 2>(150, [t, width(router)], d);
     for y in route_as(router, x.clone(), d) {
@@ -483,13 +486,14 @@ fn traced_bits(d: &burn_tt::TtDevice, router: Router, t: usize) -> (Vec<u32>, us
     })
     .unwrap();
     let words = out.iter().flat_map(|o| bits(o.as_f32().unwrap())).collect();
-    let parts = trace
-        .ops()
-        .unwrap()
+    let ops = trace.ops().unwrap();
+    let parts = ops.iter().map(|o| o.what.matches(" + ").count() + 1).sum();
+    let products = ops
         .iter()
-        .map(|o| o.what.matches(" + ").count() + 1)
-        .sum();
-    (words, parts)
+        .flat_map(|o| o.label.split(" + ").zip(o.what.split(" + ")))
+        .filter(|&(label, what)| label == "row_products" && what == "products gather")
+        .count();
+    (words, parts, products)
 }
 
 /// The router's input width: the hidden size, or the experts' logits.
@@ -529,7 +533,8 @@ fn load(name: &str) -> Vec<u32> {
 /// router traced as the separate ops (`burn_tt::set_route_joined(false)`) and the eager
 /// composition on `TtBackend` (no fusion stream), bit for bit, its weights and ids, at a decode
 /// step's token and a few: Inkling's sigmoid router, and a softmax router's renormalised picks
-/// (Qwen4's, the second workload: only the tail is joined). The trace has fewer parts.
+/// (Qwen4's, the second workload: only the tail is joined). The trace has fewer parts, and the
+/// sigmoid router's scores are one op for all its rows (`burn_tt::row_products`), none apart.
 #[cfg(not(feature = "silicon"))]
 #[test]
 fn the_traced_router_is_joined_bit_for_bit() {
@@ -542,7 +547,8 @@ fn the_traced_router_is_joined_bit_for_bit() {
     ] {
         tt_tests::burn_device::with_device(device_config(), |d| {
             burn_tt::set_route_joined(false);
-            let (got, parts) = traced_bits(&d, router, t);
+            let (got, parts, products) = traced_bits(&d, router, t);
+            assert_eq!(products, 0, "{router:?} t {t}: row products apart");
             let mut words = vec![parts as u32];
             words.extend(got);
             save("off", &words);
@@ -551,7 +557,6 @@ fn the_traced_router_is_joined_bit_for_bit() {
         let (old_parts, off_bits) = (off[0] as usize, off[1..].to_vec());
         tt_tests::burn_device::with_device(device_config(), |d| {
             burn_tt::set_route_joined(true);
-            burn_tt::reset_fusion_counters();
             let want: Vec<u32> = {
                 type B = burn_tt::TtBackend;
                 route_as(router, param::<B, 2>(150, [t, width(router)], &d), &d)
@@ -559,21 +564,24 @@ fn the_traced_router_is_joined_bit_for_bit() {
                     .flat_map(|y| bits(&y.into_data().to_vec::<f32>().unwrap()))
                     .collect()
             };
-            let (got, parts) = traced_bits(&d, router, t);
-            let fused = burn_tt::fused_count("tt_sum_products");
+            let (got, parts, products) = traced_bits(&d, router, t);
             println!(
                 "MEASURE router: {router:?} t {t}: {parts} parts traced joined ({old_parts} as \
-                 the separate ops); tt_sum_products ran {fused} times; bit for bit TtBackend and \
-                 the separate ops"
+                 the separate ops); {products} row-products op(s); bit for bit TtBackend and the \
+                 separate ops"
             );
             assert_eq!(got, want, "{router:?} t {t}: traced against TtBackend");
             assert_eq!(
                 off_bits, want,
                 "{router:?} t {t}: traced as the separate ops"
             );
-            if router == Router::Sigmoid {
-                assert!(fused >= t, "t {t}: the scores' pattern ran for each token");
-            }
+            // The scores of all `t` rows in one op (`burn_tt::row_products`, PR #72): not one a
+            // token, as the fused chain it replaced ran.
+            let want_products = usize::from(router == Router::Sigmoid);
+            assert_eq!(
+                products, want_products,
+                "{router:?} t {t}: the scores as one op"
+            );
             assert!(parts < old_parts, "{router:?} t {t}: fewer parts");
         });
     }
