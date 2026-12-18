@@ -27,11 +27,17 @@
 //!   fit the cache together, only each alone (`docs/plans/long-context.md`).
 //! * **Protected** while the capture in progress holds it
 //!   ([`ProgramCache::protect`]): a trace's own programs must all be resident at
-//!   once, so a capture never evicts one it took.
+//!   once, so a capture never evicts one it took -- within a program segment: where
+//!   they fill the region, the capture unprotects them and begins another, and its
+//!   stream copies back what the later segments need (`Session::set_program_segments`).
 //! * **Admission**: a program larger than half the region is not cached
 //!   ([`Placed::Bypass`]); it runs from the fixed slot, as before, so one huge
 //!   kernel cannot flush everything else.
 //! * **Invalidated** whenever the tile is reset ([`ProgramCache::clear`]).
+//! * **Fenced** where a copy queued behind what is in flight took a program's place
+//!   ([`ProgramCache::restore_queued`]: a segmented trace's B-mover copies): the bytes of what it
+//!   evicted that it does not cover are given to nothing until [`ProgramCache::unpin_all`], since a
+//!   list queued before the copy may still run from them.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -91,6 +97,13 @@ pub enum Event {
         evict: bool,
         result: Outcome,
     },
+    /// [`ProgramCache::restore_queued`].
+    RestoreQueued {
+        hash: u64,
+        words: u32,
+        at: u64,
+        result: Outcome,
+    },
     Hold {
         hash: u64,
         at: u64,
@@ -147,6 +160,12 @@ impl Event {
                 *evict as u8,
                 o(result)
             ),
+            Event::RestoreQueued {
+                hash,
+                words,
+                at,
+                result,
+            } => format!("restore_queued\t{hash}\t{words}\t{at}\t{}", o(result)),
             Event::Hold { hash, at } => format!("hold\t{hash}\t{at}"),
             Event::Release { hash, at } => format!("release\t{hash}\t{at}"),
             Event::Protect { hash, at } => format!("protect\t{hash}\t{at}"),
@@ -197,6 +216,12 @@ impl Event {
                 at: n(3)?,
                 evict: b(4)?,
                 result: o(5)?,
+            },
+            "restore_queued" => Event::RestoreQueued {
+                hash: n(1)?,
+                words: n(2)? as u32,
+                at: n(3)?,
+                result: o(4)?,
             },
             "hold" => Event::Hold {
                 hash: n(1)?,
@@ -276,6 +301,10 @@ pub struct ProgramCache {
     changes: u64,
     /// Every call, while logging ([`ProgramCache::set_log`]).
     log: Option<Vec<Event>>,
+    /// Byte ranges `(offset, bytes)` taken out of `free` though nothing resident covers them: what
+    /// a queued copy evicted that a list queued before it may still run from
+    /// ([`ProgramCache::restore_queued`]). Free again at [`ProgramCache::unpin_all`].
+    fenced: Vec<(u64, u64)>,
 }
 
 /// Is a role program of `words` words cached on a tile, rather than run from
@@ -311,6 +340,7 @@ impl ProgramCache {
             clears: 0,
             changes: 0,
             log: None,
+            fenced: Vec::new(),
         }
     }
 
@@ -664,11 +694,13 @@ impl ProgramCache {
             .resident
             .iter()
             .any(|r| across(r) && (r.pinned || r.protected || !evict))
+            || (!evict && self.fenced_across(at, bytes))
         {
             return Err(CacheError::Full { bytes });
         }
         // Every byte across it is free then, in one coalesced range.
         self.evict_across(at, bytes);
+        self.unfence(at, bytes);
         self.carve(at, bytes);
         self.resident.push(Resident {
             words: words.clone(),
@@ -688,11 +720,154 @@ impl ProgramCache {
         Ok(Placed::Upload(at))
     }
 
-    /// Nothing in flight names any program any more.
+    /// [`ProgramCache::restore`] by a copy queued behind everything in flight -- a B mover's
+    /// `READ` before a replay or inside a segmented trace's stream -- which lands only once the
+    /// lists queued before it have run: whatever lies across `at` is evicted, pinned or not, and
+    /// the bytes so evicted that the program does not cover are fenced until
+    /// [`ProgramCache::unpin_all`] (a list queued before the copy may still run from them, so no
+    /// placement may give them to a program the host writes now). The program is pinned and held,
+    /// as [`ProgramCache::restore`] leaves it. [`CacheError::Full`] only if a program the capture
+    /// in progress protects lies across.
+    pub fn restore_queued(
+        &mut self,
+        words: &Arc<[u32]>,
+        h: u64,
+        at: u64,
+    ) -> Result<Placed, CacheError> {
+        let r = self.restore_queued_inner(words, h, at);
+        self.note(|_| Event::RestoreQueued {
+            hash: h,
+            words: words.len() as u32,
+            at,
+            result: Outcome::of(&r),
+        });
+        r
+    }
+
+    fn restore_queued_inner(
+        &mut self,
+        words: &Arc<[u32]>,
+        h: u64,
+        at: u64,
+    ) -> Result<Placed, CacheError> {
+        let bytes = (words.len() as u64 * 4).next_multiple_of(ALIGN);
+        self.clock += 1;
+        let hit = self.by_hash.get(&h).and_then(|v| {
+            v.iter().copied().find(|&i| {
+                let r = &self.resident[i];
+                r.at == at && (Arc::ptr_eq(&r.words, words) || *r.words == **words)
+            })
+        });
+        if let Some(i) = hit {
+            let r = &mut self.resident[i];
+            r.last_use = self.clock;
+            r.pinned = true;
+            r.held = r.held.max(1);
+            self.stats.hits += 1;
+            return Ok(Placed::Hit(at));
+        }
+        assert!(
+            at % ALIGN == 0 && self.region.contains(at, bytes),
+            "a program restored where none could have been placed"
+        );
+        let len_of = |r: &Resident| (r.words.len() as u64 * 4).next_multiple_of(ALIGN);
+        let across = |r: &Resident| r.at < at + bytes && at < r.at + len_of(r);
+        if self.resident.iter().any(|r| across(r) && r.protected) {
+            return Err(CacheError::Full { bytes });
+        }
+        let evicted: Vec<(u64, u64)> = self
+            .resident
+            .iter()
+            .filter(|r| across(r))
+            .map(|r| (r.at, len_of(r)))
+            .collect();
+        self.evict_across(at, bytes);
+        self.unfence(at, bytes);
+        self.carve(at, bytes);
+        self.resident.push(Resident {
+            words: words.clone(),
+            hash: h,
+            at,
+            last_use: self.clock,
+            pinned: true,
+            held: 1,
+            protected: false,
+        });
+        self.by_hash
+            .entry(h)
+            .or_default()
+            .push(self.resident.len() - 1);
+        // What the evicted programs covered beyond this one is free now: fenced.
+        for (start, len) in evicted {
+            let free: Vec<(u64, u64)> = self
+                .free
+                .range(..start + len)
+                .filter(|(&s, &l)| s + l > start)
+                .map(|(&s, &l)| (s.max(start), (s + l).min(start + len)))
+                .collect();
+            for (lo, hi) in free {
+                self.carve(lo, hi - lo);
+                self.fenced.push((lo, hi - lo));
+            }
+        }
+        self.stats.misses += 1;
+        self.stats.bytes_uploaded += words.len() as u64 * 4;
+        Ok(Placed::Upload(at))
+    }
+
+    /// Does a fenced byte lie in `[at, at + bytes)`?
+    fn fenced_across(&self, at: u64, bytes: u64) -> bool {
+        self.fenced
+            .iter()
+            .any(|&(s, l)| s < at + bytes && at < s + l)
+    }
+
+    /// Give the fenced bytes in `[at, at + bytes)` back to the free ranges (a program is about to
+    /// be carved over them).
+    fn unfence(&mut self, at: u64, bytes: u64) {
+        if !self.fenced_across(at, bytes) {
+            return;
+        }
+        let end = at + bytes;
+        let mut kept = Vec::with_capacity(self.fenced.len() + 1);
+        for (s, l) in std::mem::take(&mut self.fenced) {
+            if s >= end || at >= s + l {
+                kept.push((s, l));
+                continue;
+            }
+            let (lo, hi) = (s.max(at), (s + l).min(end));
+            release(&mut self.free, lo, hi - lo);
+            if s < lo {
+                kept.push((s, lo - s));
+            }
+            if hi < s + l {
+                kept.push((hi, s + l - hi));
+            }
+        }
+        self.fenced = kept;
+    }
+
+    /// Does a program the capture in progress protects lie in `[at, at + bytes)`?
+    pub fn protected_across(&self, at: u64, bytes: u64) -> bool {
+        self.resident.iter().any(|r| {
+            let len = (r.words.len() as u64 * 4).next_multiple_of(ALIGN);
+            r.protected && r.at < at + bytes && at < r.at + len
+        })
+    }
+
+    /// Bytes fenced ([`ProgramCache::restore_queued`]) until nothing queued runs.
+    pub fn fenced_bytes(&self) -> u64 {
+        self.fenced.iter().map(|&(_, l)| l).sum()
+    }
+
+    /// Nothing in flight names any program any more: the fenced bytes are free again too.
     pub fn unpin_all(&mut self) {
         self.note(|_| Event::UnpinAll);
         for r in &mut self.resident {
             r.pinned = false;
+        }
+        for (at, len) in std::mem::take(&mut self.fenced) {
+            release(&mut self.free, at, len);
         }
     }
 
@@ -1191,6 +1366,72 @@ mod tests {
             panic!("room after it")
         };
         assert!(other >= at + 256 || other + 256 <= at);
+    }
+
+    /// A copy queued behind what is in flight (a segmented trace's B-mover copy): it evicts a
+    /// pinned program across its address, the evicted bytes it does not cover are fenced -- no
+    /// placement takes them and a host restore over them is refused -- until nothing is in
+    /// flight, and a program the capture in progress protects refuses it.
+    #[test]
+    fn a_queued_copy_evicts_what_is_pinned_and_fences_the_rest() {
+        let mut c = ProgramCache::new(region(0x400));
+        // `a` 512 bytes at the base, pinned (a list in flight runs it); 512 bytes free after it.
+        let a: Arc<[u32]> = prog(1, 128).into();
+        let Ok(Placed::Upload(base)) = c.place_hashed(&a, hash(&a)) else {
+            panic!("a is uploaded")
+        };
+        let b: Arc<[u32]> = prog(2, 64).into();
+        assert_eq!(
+            c.restore_queued(&b, hash(&b), base),
+            Ok(Placed::Upload(base))
+        );
+        assert!(c.resident_at(base).is_some_and(|(w, _)| w == b));
+        assert_eq!(c.fenced_bytes(), 256, "a's bytes past b's are fenced");
+        // A placement now finds only the 512 bytes past `a`: none of the fenced ones.
+        let Ok(Placed::Upload(at)) = c.place(&prog(3, 128)) else {
+            panic!("room past a")
+        };
+        assert_eq!(at, base + 512);
+        // A host restore into the fence waits (the caller drains); a queued copy may go there.
+        let d: Arc<[u32]> = prog(4, 32).into();
+        assert_eq!(
+            c.restore(&d, hash(&d), base + 256, false),
+            Err(CacheError::Full { bytes: 128 })
+        );
+        assert_eq!(
+            c.restore_queued(&d, hash(&d), base + 256),
+            Ok(Placed::Upload(base + 256))
+        );
+        assert_eq!(c.fenced_bytes(), 128);
+        // Nothing in flight: the fence is free again, and first fit finds it.
+        c.unpin_all();
+        assert_eq!(c.fenced_bytes(), 0);
+        let Ok(Placed::Upload(at)) = c.place(&prog(5, 32)) else {
+            panic!("the fence is free")
+        };
+        assert_eq!(at, base + 384);
+        // Protected: refused.
+        c.protect(base);
+        let e: Arc<[u32]> = prog(6, 16).into();
+        assert_eq!(
+            c.restore_queued(&e, hash(&e), base),
+            Err(CacheError::Full { bytes: 64 })
+        );
+        // Every resident and fenced byte apart, inside the region.
+        let mut spans: Vec<(u64, u64)> = c
+            .resident
+            .iter()
+            .map(|r| (r.at, (r.words.len() as u64 * 4).next_multiple_of(ALIGN)))
+            .chain(c.fenced.iter().copied())
+            .chain(c.free.iter().map(|(&s, &l)| (s, l)))
+            .collect();
+        spans.sort_unstable();
+        let mut end = c.region.base;
+        for (s, l) in spans {
+            assert_eq!(s, end, "a gap or an overlap at {s:#x}");
+            end = s + l;
+        }
+        assert_eq!(end, c.region.end);
     }
 
     /// A 4 KiB cache whose even 256-byte slots another trace holds and whose odd ones are free,

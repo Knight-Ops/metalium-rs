@@ -527,6 +527,8 @@ pub fn write_plan(
                     "program_bytes": f.program_bytes,
                     "cache_held_bytes": f.cache_held_bytes,
                     "cache_bytes": f.cache_bytes,
+                    "stream_restores": f.stream_restores,
+                    "stream_restore_bytes": f.stream_restore_bytes,
                 })
             })
             .collect();
@@ -560,6 +562,10 @@ pub fn write_plan(
             "programs_max": record.map(|r| r.programs_max),
             "cache_held_bytes_max": held_max.0,
             "cache_bytes": held_max.1,
+            // Program copies in the streams of a trace whose programs outgrow a unit's cache
+            // (`Session::set_program_segments`): summed over units.
+            "stream_restores": t.footprint.iter().flatten().map(|f| u64::from(f.stream_restores)).sum::<u64>(),
+            "stream_restore_bytes": t.footprint.iter().flatten().map(|f| f.stream_restore_bytes).sum::<u64>(),
             "gddr_read": sum(|r| r.gddr_read),
             "gddr_write": sum(|r| r.gddr_write),
             "l1_bytes": sum(|r| r.l1_bytes),

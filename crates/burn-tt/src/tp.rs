@@ -4348,6 +4348,39 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.rep_op("slice", |bf, _, m| bf.slice_rows(m.id(a)?, first, rows))
     }
+    fn delta_blocks(
+        &mut self,
+        operands: [BufferId; 7],
+        in_place: bool,
+        items: &[tt_kernels::delta_blocks::Item],
+        out: [usize; 2],
+        dims: [usize; 2],
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        // Replicated, as the delta rule's token op: each card its own copy of every head.
+        if in_place && !matches!(self.placed.get(&operands[0]), Some(Placed::Rep(_))) {
+            return Err(TtError::unsupported(
+                "tensor parallelism: a delta rule's state written in place that is not replicated",
+            ));
+        }
+        let (route, fidelity, budget) = (self.route, self.fidelity, self.budget);
+        let [a, b] = self.each("delta_blocks", |bf, s, m| {
+            let ops = [
+                m.id(operands[0])?,
+                m.id(operands[1])?,
+                m.id(operands[2])?,
+                m.id(operands[3])?,
+                m.id(operands[4])?,
+                m.id(operands[5])?,
+                m.id(operands[6])?,
+            ];
+            bf.delta_blocks(s, ops, in_place, items, out, dims, route, fidelity, budget)
+        })?;
+        let mut made = vec![self.rep([a[0], b[0]])?];
+        if !in_place {
+            made.push(self.rep([a[1], b[1]])?);
+        }
+        Ok(made)
+    }
     fn delta_rule(
         &mut self,
         operands: [BufferId; 6],

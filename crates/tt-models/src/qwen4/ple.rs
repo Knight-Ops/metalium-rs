@@ -2,7 +2,8 @@
 //! ([`NgramHash`]) and the table itself ([`NgramTable`]). The layer that consumes the rows
 //! ([`PleLayer`]) is ordinary Burn and runs on the card. The table stays in the memory-mapped
 //! checkpoint on the SSD and is never uploaded whole: 160 million rows of 128 FP8 values, 20.5 GB
-//! (ADR 0007).
+//! (ADR 0007). `TT_NGRAM_TABLE=ram` reads it into host memory at load instead, for a checkpoint on
+//! a slow disk ([`TablePlacement`]); on the host either way, never on the card.
 //!
 //! A token's lookup reads 16 rows, one per hash head, decodes them to BF16, and concatenates them
 //! to 2048 values ([`NgramTable::lookup`]). That is the only host computation the model has. The
@@ -214,6 +215,42 @@ pub struct NgramTable {
     part_rows: usize,
     dim: usize,
     scale: u16,
+    /// Each part's bytes, read into host memory at load ([`TablePlacement::Ram`]); none when rows
+    /// are read from the mapped files.
+    resident: Option<Vec<Box<[u8]>>>,
+    /// Keeps the SSD out of its deep power states while the table is in use ([`KeepAwake`]); none
+    /// in RAM.
+    awake: Option<KeepAwake>,
+}
+
+/// Where [`NgramTable`]'s rows are read from (`TT_NGRAM_TABLE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TablePlacement {
+    /// `storage`: memory-mapped from the checkpoint, each row read from storage the first time a
+    /// lookup touches it and kept by the page cache while memory allows. Costs no memory up front;
+    /// a cold row costs a storage read (~0.1 ms on NVMe, 5-10 ms on a spinning disk).
+    Storage,
+    /// `ram`: the whole table read into host memory at load (20.5 GB for Qwen4-35B-A3B; ~10 s from
+    /// NVMe, a few minutes from a spinning disk), every lookup then answered from memory. Refused
+    /// at load if the host doesn't have the memory available.
+    Ram,
+    /// Unset: [`Self::Storage`], except on a rotational disk, where [`Self::Ram`] if the memory is
+    /// available (logged either way).
+    Auto,
+}
+
+impl TablePlacement {
+    /// The placement `TT_NGRAM_TABLE` names: `storage`, `ram`, or unset for [`Self::Auto`].
+    pub fn from_env() -> Result<Self, LoadError> {
+        match std::env::var("TT_NGRAM_TABLE").as_deref() {
+            Err(_) | Ok("") => Ok(Self::Auto),
+            Ok("storage") => Ok(Self::Storage),
+            Ok("ram") => Ok(Self::Ram),
+            Ok(other) => Err(LoadError::Store(format!(
+                "TT_NGRAM_TABLE={other}: expected `storage` or `ram` (or unset to choose by the disk)"
+            ))),
+        }
+    }
 }
 
 impl std::fmt::Debug for NgramTable {
@@ -230,7 +267,18 @@ impl std::fmt::Debug for NgramTable {
 impl NgramTable {
     /// The table of PLE layer `cfg.ple_layer` in `files`, every part's shape checked against
     /// `hash` (`rows` and `dim = ple_dim / heads`).
+    /// Its rows are read from where `TT_NGRAM_TABLE` says ([`TablePlacement::from_env`]).
     pub fn open(files: &[PathBuf], cfg: &Qwen4Config, hash: &NgramHash) -> Result<Self, LoadError> {
+        Self::open_in(files, cfg, hash, TablePlacement::from_env()?)
+    }
+
+    /// [`Self::open`], its rows read from `placement`.
+    pub fn open_in(
+        files: &[PathBuf],
+        cfg: &Qwen4Config,
+        hash: &NgramHash,
+        placement: TablePlacement,
+    ) -> Result<Self, LoadError> {
         let prefix = format!(
             "model.language_model.layers.{}.ple.ple_embedding.ngram_embedding.",
             cfg.ple_layer
@@ -309,22 +357,78 @@ impl NgramTable {
         if !problems.is_empty() {
             return Err(LoadError::Mismatch(problems));
         }
-        let table = Self {
+        let parts: Vec<(usize, usize)> = found.iter().map(|f| (f.1, f.2)).collect();
+        let bytes = (parts.len() * part_rows * dim) as u64;
+        let ram = match placement {
+            TablePlacement::Storage => false,
+            TablePlacement::Ram => match available_memory() {
+                Some(free) if free < bytes + RAM_HEADROOM => {
+                    return Err(LoadError::Store(format!(
+                        "TT_NGRAM_TABLE=ram: the n-gram table is {:.1} GB, but the host has {:.1} GB \
+                         available (keeping {:.0} GB free); use TT_NGRAM_TABLE=storage",
+                        bytes as f64 / 1e9,
+                        free as f64 / 1e9,
+                        RAM_HEADROOM as f64 / 1e9
+                    )));
+                }
+                _ => true,
+            },
+            TablePlacement::Auto => {
+                let rotational = files.iter().any(|f| on_rotational_disk(f) == Some(true));
+                let free = available_memory();
+                let fits = free.is_some_and(|free| free >= bytes + RAM_HEADROOM);
+                if rotational {
+                    eprintln!(
+                        "n-gram table: on a rotational disk; {} ({:.1} GB, {:.1} GB available; \
+                         TT_NGRAM_TABLE=storage|ram chooses)",
+                        if fits {
+                            "reading it into RAM"
+                        } else {
+                            "too large for the available memory, so read from the disk: each cold \
+                             row costs a seek"
+                        },
+                        bytes as f64 / 1e9,
+                        free.unwrap_or(0) as f64 / 1e9
+                    );
+                }
+                rotational && fits
+            }
+        };
+        let (resident, awake) = if ram {
+            (Some(read_parts(files, &parts, part_rows * dim)?), None)
+        } else {
+            // Rows are read at random: a fault reads its own page, not the readahead window around
+            // it (a cold step's 16 rows 4.5 -> 1.3 ms serial, `qwen4_host`, 2026-12-15).
+            for &(file, offset) in &parts {
+                maps[file]
+                    .advise_range(memmap2::Advice::Random, offset, part_rows * dim)
+                    .map_err(|e| LoadError::Store(format!("{}: {e}", files[file].display())))?;
+            }
+            let (file, offset) = parts[0];
+            let awake = KeepAwake::new(
+                files[file].clone(),
+                offset as u64,
+                (part_rows * dim) as u64,
+                KeepAwake::PERIOD,
+                KeepAwake::WINDOW,
+            );
+            (None, Some(awake))
+        };
+        Ok(Self {
             maps,
             files: files.to_vec(),
-            parts: found.iter().map(|f| (f.1, f.2)).collect(),
+            parts,
             part_rows,
             dim,
             scale,
-        };
-        // Rows are read at random: a fault reads its own page, not the readahead window around
-        // it (a cold step's 16 rows 4.5 -> 1.3 ms serial, `qwen4_host`, 2026-12-15).
-        for &(file, offset) in &table.parts {
-            table.maps[file]
-                .advise_range(memmap2::Advice::Random, offset, part_rows * dim)
-                .map_err(|e| LoadError::Store(format!("{}: {e}", files[file].display())))?;
-        }
-        Ok(table)
+            resident,
+            awake,
+        })
+    }
+
+    /// Whether the rows are in host memory ([`TablePlacement::Ram`]).
+    pub fn in_ram(&self) -> bool {
+        self.resident.is_some()
     }
 
     /// The table's rows.
@@ -341,6 +445,9 @@ impl NgramTable {
     pub fn row(&self, id: u64) -> &[u8] {
         assert!(id < self.rows(), "row {id} of {}", self.rows());
         let (part, local) = (id as usize / self.part_rows, id as usize % self.part_rows);
+        if let Some(resident) = &self.resident {
+            return &resident[part][local * self.dim..][..self.dim];
+        }
         let (file, offset) = self.parts[part];
         &self.maps[file][offset + local * self.dim..][..self.dim]
     }
@@ -353,7 +460,12 @@ impl NgramTable {
     /// cold step's 16 rows ~1.3 ms -> ~0.18 ms, a warm one ~22 -> ~31 us (`qwen4_host`,
     /// 2026-12-15).
     pub fn lookup(&self, ids: &[u64]) -> Vec<u16> {
-        for &id in ids {
+        if let Some(awake) = &self.awake {
+            awake.touch();
+        }
+        // In RAM there is nothing to start: the rows are read below from memory.
+        let mapped = if self.resident.is_none() { ids } else { &[] };
+        for &id in mapped {
             assert!(id < self.rows(), "row {id} of {}", self.rows());
             let (part, local) = (id as usize / self.part_rows, id as usize % self.part_rows);
             let (file, offset) = self.parts[part];
@@ -429,7 +541,7 @@ impl NgramRows for NgramTable {
     /// chunk by chunk on the host, 13-20 ms in four threads, `qwen4_host`, 2026-12-15).
     fn prefetch(self: std::sync::Arc<Self>, ids: Vec<u64>) {
         const THREADS: usize = 4;
-        if ids.is_empty() {
+        if ids.is_empty() || self.in_ram() {
             return;
         }
         let per = ids.len().div_ceil(THREADS);
@@ -445,6 +557,9 @@ impl NgramRows for NgramTable {
 
     fn probe_evict(&self) -> std::io::Result<Option<[usize; 3]>> {
         use std::os::fd::AsRawFd;
+        if self.in_ram() {
+            return Ok(None);
+        }
         let (before, total) = self.resident_pages()?;
         let len = self.part_rows * self.dim;
         // Unmap the pages from this process first: the page cache keeps any page a process maps.
@@ -478,6 +593,244 @@ impl NgramRows for NgramTable {
         }
         let (after, _) = self.resident_pages()?;
         Ok(Some([before, after, total]))
+    }
+}
+
+/// Memory [`TablePlacement::Ram`] leaves the host beyond the table: the model's other host
+/// buffers, the build, and the rest of the machine.
+const RAM_HEADROOM: u64 = 8 << 30;
+
+/// The host's available memory (`MemAvailable`), if `/proc/meminfo` says.
+fn available_memory() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib * 1024)
+}
+
+/// Whether `path` lies on a rotational disk (`/sys/dev/block/<dev>/queue/rotational`, or its
+/// parent's for a partition); nothing where sysfs doesn't say (a network or virtual filesystem).
+fn on_rotational_disk(path: &Path) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let dev = std::fs::metadata(path).ok()?.dev();
+    let (major, minor) = (libc::major(dev), libc::minor(dev));
+    let block = PathBuf::from(format!("/sys/dev/block/{major}:{minor}"));
+    let flag = std::fs::read_to_string(block.join("queue/rotational"))
+        .or_else(|_| std::fs::read_to_string(block.join("../queue/rotational")))
+        .ok()?;
+    Some(flag.trim() == "1")
+}
+
+/// Each part's `len` bytes from its file, in host memory: in eight threads, each a share of the
+/// parts, every part's pages then dropped from the page cache so the table isn't held twice.
+fn read_parts(
+    files: &[PathBuf],
+    parts: &[(usize, usize)],
+    len: usize,
+) -> Result<Vec<Box<[u8]>>, LoadError> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileExt;
+    const THREADS: usize = 8;
+    let per = parts.len().div_ceil(THREADS).max(1);
+    let read = |&(file, offset): &(usize, usize)| -> Result<Box<[u8]>, String> {
+        let path = &files[file];
+        let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut bytes = vec![0u8; len].into_boxed_slice();
+        f.read_exact_at(&mut bytes, offset as u64)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        // Advice only: a refusal leaves the pages to the page cache's own eviction.
+        // SAFETY: a valid descriptor and a range inside the file.
+        unsafe {
+            libc::posix_fadvise(
+                f.as_raw_fd(),
+                offset as libc::off_t,
+                len as libc::off_t,
+                libc::POSIX_FADV_DONTNEED,
+            )
+        };
+        Ok(bytes)
+    };
+    let chunks: Vec<Result<Vec<Box<[u8]>>, String>> = std::thread::scope(|scope| {
+        let threads: Vec<_> = parts
+            .chunks(per)
+            .map(|share| scope.spawn(move || share.iter().map(read).collect()))
+            .collect();
+        threads
+            .into_iter()
+            .map(|t| {
+                t.join()
+                    .unwrap_or_else(|_| Err("a reading thread panicked".into()))
+            })
+            .collect()
+    });
+    let mut out = Vec::with_capacity(parts.len());
+    for chunk in chunks {
+        out.extend(chunk.map_err(LoadError::Store)?);
+    }
+    Ok(out)
+}
+
+/// Keeps the SSD holding the table awake while the table is in use, so a step's cold rows don't
+/// wait for the drive to leave a power-saving state.
+///
+/// An idle NVMe drive drops into its autonomous power states (APST). Linux allows states up to
+/// `nvme_core.default_ps_max_latency_us` (100 ms by default) to leave. Decode steps come tens to
+/// hundreds of milliseconds apart, so each step's 16 cold rows paid the wake. On this host's drive,
+/// 16 cold 4 KiB reads take 1.75 ms back to back but 7.9 ms after 120 ms idle, and the profiled
+/// "host inputs" at an 8,192-token context were 6.4 ms against 0.09 ms with warm rows (profiles
+/// 1797559068, 1797559458; `docs/learnings/silicon-operating-notes.md`).
+///
+/// Each [`touch`](Self::touch) (each lookup) marks the table in use. While the last touch is within
+/// `window`, a thread reads one 4 KiB page of the table from the drive every `period`, with
+/// `O_DIRECT` so the page cache can't answer it. That keeps the drive in its active state. Once the
+/// window passes with no lookup, the thread waits, and the drive returns to power saving on its
+/// own. Lowering the drive's latency tolerance instead (`/sys/class/nvme/*/power/
+/// pm_qos_latency_tolerance_us`) needs root, and this works for any user.
+///
+/// It is best effort. If the file can't be opened with `O_DIRECT` (a filesystem without it, such
+/// as tmpfs) or a read fails, the thread ends and lookups run as before.
+pub(crate) struct KeepAwake {
+    shared: std::sync::Arc<Awake>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct Awake {
+    state: std::sync::Mutex<AwakeState>,
+    wake: std::sync::Condvar,
+    /// Pages read from the drive, for tests.
+    reads: std::sync::atomic::AtomicU64,
+}
+
+struct AwakeState {
+    last: Option<std::time::Instant>,
+    stop: bool,
+}
+
+impl KeepAwake {
+    /// The read interval while in use: well under the shortest gap after which the drive was
+    /// measured slower (10 ms).
+    pub(crate) const PERIOD: std::time::Duration = std::time::Duration::from_millis(5);
+    /// How long after the last lookup the drive is kept awake: covers the host's pauses between
+    /// a sequence's steps and between a prompt's chunks, and lets the drive sleep between requests.
+    pub(crate) const WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// A keep-awake over `len` bytes of `path` from `offset`.
+    pub(crate) fn new(
+        path: PathBuf,
+        offset: u64,
+        len: u64,
+        period: std::time::Duration,
+        window: std::time::Duration,
+    ) -> Self {
+        let shared = std::sync::Arc::new(Awake {
+            state: std::sync::Mutex::new(AwakeState {
+                last: None,
+                stop: false,
+            }),
+            wake: std::sync::Condvar::new(),
+            reads: std::sync::atomic::AtomicU64::new(0),
+        });
+        let inner = shared.clone();
+        let thread = std::thread::Builder::new()
+            .name("ngram-keep-awake".into())
+            .spawn(move || inner.run(&path, offset, len, period, window))
+            .ok();
+        Self { shared, thread }
+    }
+
+    /// Mark the table in use now.
+    pub(crate) fn touch(&self) {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last = Some(std::time::Instant::now());
+        // Wakes the thread if it waits; nothing if it is already reading.
+        self.shared.wake.notify_one();
+    }
+
+    /// Pages read from the drive so far.
+    #[cfg(test)]
+    fn reads(&self) -> u64 {
+        self.shared.reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Awake {
+    fn run(
+        &self,
+        path: &Path,
+        offset: u64,
+        len: u64,
+        period: std::time::Duration,
+        window: std::time::Duration,
+    ) {
+        use std::os::unix::fs::{FileExt, OpenOptionsExt};
+        const PAGE: u64 = 4096;
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(path)
+        else {
+            return;
+        };
+        // `O_DIRECT` needs a buffer, offset and length aligned to the block size.
+        let layout = std::alloc::Layout::from_size_align(PAGE as usize, PAGE as usize)
+            .expect("a page layout");
+        // SAFETY: a non-zero size; freed below with the same layout.
+        let buf = unsafe { std::alloc::alloc_zeroed(layout) };
+        if buf.is_null() {
+            return;
+        }
+        // SAFETY: `buf` is `PAGE` bytes, live until the dealloc below, and only this thread uses it.
+        let page = unsafe { std::slice::from_raw_parts_mut(buf, PAGE as usize) };
+        let first = offset.div_ceil(PAGE) * PAGE;
+        let pages = ((offset + len).saturating_sub(first) / PAGE).max(1);
+        let mut i = 0u64;
+        loop {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if state.stop {
+                    break;
+                }
+                match state.last {
+                    Some(t) if t.elapsed() < window => break,
+                    _ => state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner()),
+                }
+            }
+            if state.stop {
+                break;
+            }
+            drop(state);
+            // A different page each time (a stride prime to most counts), so the drive's own
+            // cache doesn't hold it either.
+            if file
+                .read_exact_at(page, first + (i * 7919 % pages) * PAGE)
+                .is_err()
+            {
+                break;
+            }
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            i += 1;
+            std::thread::sleep(period);
+        }
+        // SAFETY: allocated above with `layout` and not used after this.
+        unsafe { std::alloc::dealloc(buf, layout) };
+    }
+}
+
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stop = true;
+        self.shared.wake.notify_one();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -640,6 +993,39 @@ fn map(path: &Path) -> Result<memmap2::Mmap, LoadError> {
 #[cfg(test)]
 mod tests {
     use super::super::QWEN4_35B_A3B;
+
+    /// The keep-awake reads while the table is in use, stops once `window` passes with no lookup,
+    /// resumes on the next one, and its thread ends when it is dropped.
+    #[test]
+    fn the_keep_awake_reads_only_while_the_table_is_in_use() {
+        use std::time::Duration;
+        // On the target directory's filesystem: tmpfs (often `/tmp`) refuses `O_DIRECT`.
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("keep-awake-{}.bin", std::process::id()));
+        std::fs::write(&path, vec![7u8; 64 * 4096]).unwrap();
+        let (period, window) = (Duration::from_millis(2), Duration::from_millis(150));
+        let awake = KeepAwake::new(path.clone(), 100, 60 * 4096, period, window);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(awake.reads(), 0, "it reads before any lookup");
+        awake.touch();
+        std::thread::sleep(Duration::from_millis(60));
+        let busy = awake.reads();
+        // Reaching this needs `O_DIRECT` on the target's filesystem, as on this host's ext4.
+        assert!(busy >= 5, "{busy} reads in 60 ms at a 2 ms period");
+        std::thread::sleep(window + Duration::from_millis(100));
+        let idle = awake.reads();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(awake.reads(), idle, "it reads after the window passed");
+        awake.touch();
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            awake.reads() > idle,
+            "a lookup after the window does not wake it"
+        );
+        drop(awake);
+        std::fs::remove_file(&path).unwrap();
+    }
     use super::*;
 
     #[test]

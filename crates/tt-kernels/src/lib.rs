@@ -26,6 +26,7 @@ pub mod cache;
 pub mod channel;
 pub mod code;
 pub mod datapath;
+pub mod delta_blocks;
 pub mod delta_rule;
 pub mod dm;
 pub mod fp16;

@@ -40,17 +40,36 @@ impl<B: Backend> GroupedNorm<B> {
     }
 
     /// `x` (`[n, t, width]`) normalised per group and scaled, in F32.
+    ///
+    /// From [`SLICED_ROWS`] rows each group is a column slice of `x`, not a reshape to
+    /// `[n, t, groups, group]`: that reshape puts the groups down the rows, so a device stores
+    /// it as a repacked copy that grows with the rows (compute-bound-prefill.md, Q2: 59% of a
+    /// 128-row chunk's trace entries on four layers). Below it the reshape is the cheaper.
     pub(crate) fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
         let [n, t, width] = x.dims();
-        let x = x
-            .cast(DType::F32)
-            .reshape([n, t, width / self.group, self.group]);
-        let mean_square = (x.clone() * x.clone()).mean_dim(3);
-        let normed = x * mean_square.add_scalar(self.eps).sqrt().recip();
+        let x = x.cast(DType::F32);
         let scale = self.weight.val().cast(DType::F32).add_scalar(1.0);
-        normed.reshape([n, t, width]) * scale.unsqueeze::<3>()
+        if n * t < SLICED_ROWS {
+            let x = x.reshape([n, t, width / self.group, self.group]);
+            let mean_square = (x.clone() * x.clone()).mean_dim(3);
+            let normed = x * mean_square.add_scalar(self.eps).sqrt().recip();
+            return normed.reshape([n, t, width]) * scale.unsqueeze::<3>();
+        }
+        let normed = (0..width / self.group)
+            .map(|g| {
+                let part = x.clone().narrow(2, g * self.group, self.group);
+                let mean_square = (part.clone() * part.clone()).mean_dim(2);
+                part * mean_square.add_scalar(self.eps).sqrt().recip()
+            })
+            .collect();
+        Tensor::cat(normed, 2) * scale.unsqueeze::<3>()
     }
 }
+
+/// The rows from which the stream norms and the streams' mean read column slices rather than
+/// reshaping (a tile's rows): below it the reshape's copy is small and the slices' extra ops
+/// cost more (the dummy's Qwen4 decode step, four layers: 258 ops reshaped, 304 sliced).
+const SLICED_ROWS: usize = 32;
 
 fn linear<B: Backend>(inp: usize, out: usize, device: &B::Device) -> Linear<B> {
     LinearConfig::new(inp, out).with_bias(false).init(device)
@@ -100,10 +119,23 @@ impl<B: Backend> HyperConnection<B> {
                 .div_scalar(s as f64),
         );
         let m = sigmoid(self.input_mix_weight_up.forward(m));
-        let mixed = (m * xn.clone())
-            .reshape([n, t, s, width / s])
-            .mean_dim(2)
-            .reshape([n, t, width / s]);
+        // From `SLICED_ROWS` rows, the mean over the streams as a sum of their column slices:
+        // `mean_dim` over the stream axis of `[n, t, s, hidden]` moves that axis into the
+        // columns first, a copy padded from `s` to a tile's 32 columns.
+        let gated = m * xn.clone();
+        let hidden = width / s;
+        let mixed = if n * t < SLICED_ROWS {
+            gated
+                .reshape([n, t, s, hidden])
+                .mean_dim(2)
+                .reshape([n, t, hidden])
+        } else {
+            (1..s)
+                .fold(gated.clone().narrow(2, 0, hidden), |sum, i| {
+                    sum + gated.clone().narrow(2, i * hidden, hidden)
+                })
+                .div_scalar(s as f64)
+        };
         let w = self
             .block_inject_weight
             .as_ref()
@@ -122,8 +154,18 @@ pub fn write<B: Backend>(x: Tensor<B, 3>, y: Tensor<B, 3>, w: Tensor<B, 3>) -> T
         "{width} features over {} streams",
         w.dims()[2]
     );
-    let injection = y.cast(DType::F32).unsqueeze_dim::<4>(2) * w.unsqueeze_dim::<4>(3);
-    x.cast(DType::F32) + injection.reshape([n, t, width])
+    let y = y.cast(DType::F32);
+    let streams = w.dims()[2];
+    if n * t < SLICED_ROWS {
+        let injection = y.unsqueeze_dim::<4>(2) * w.unsqueeze_dim::<4>(3);
+        return x.cast(DType::F32) + injection.reshape([n, t, width]);
+    }
+    // From `SLICED_ROWS` rows, each stream's product with its weight column, side by side: the
+    // broadcast to `[n, t, streams, hidden]` above is a copy that grows with the rows.
+    let injection = (0..streams)
+        .map(|i| y.clone() * w.clone().narrow(2, i, 1))
+        .collect();
+    x.cast(DType::F32) + Tensor::cat(injection, 2)
 }
 
 #[cfg(test)]
@@ -138,6 +180,56 @@ mod tests {
 
     fn sig(x: f64) -> f64 {
         1.0 / (1.0 + (-x).exp())
+    }
+
+    /// From `SLICED_ROWS` rows the norm, the streams' mean and the write work on column slices:
+    /// a read and a write of 40 tokens are each token's own (one row, reshaped), value for value.
+    #[test]
+    fn a_read_of_many_rows_is_each_rows_read() {
+        let dev = FlexDevice;
+        let (s, h, r, t) = (4, 64, 16, 40);
+        assert!(t >= SLICED_ROWS);
+        let mut hc = HyperConnection::<Flex>::new(s, h, r, 1e-6, true, &dev);
+        let rand = |shape: [usize; 2]| {
+            Tensor::<Flex, 2>::random(shape, Distribution::Normal(0.0, 0.5), &dev)
+        };
+        hc.hc_norm.weight = Param::from_tensor(Tensor::random(
+            [s * h],
+            Distribution::Normal(0.0, 0.3),
+            &dev,
+        ));
+        hc.input_mix_weight_down.weight = Param::from_tensor(rand([s * h, r]));
+        hc.input_mix_weight_up.weight = Param::from_tensor(rand([r, s * h]));
+        hc.block_inject_weight.as_mut().unwrap().weight = Param::from_tensor(rand([s * h, s]));
+        let x = Tensor::<Flex, 3>::random([1, t, s * h], Distribution::Normal(0.0, 1.0), &dev);
+        let (mixed, w) = hc.read(x.clone());
+        let (mixed, w) = (values(mixed), values(w.unwrap()));
+        for tok in 0..t {
+            let (one, one_w) = hc.read(x.clone().narrow(1, tok, 1));
+            assert_eq!(values(one), mixed[tok * h..][..h], "token {tok}'s mix");
+            assert_eq!(
+                values(one_w.unwrap()),
+                w[tok * s..][..s],
+                "token {tok}'s weights"
+            );
+        }
+        let (y, wt) = (
+            Tensor::<Flex, 3>::random([1, t, h], Distribution::Normal(0.0, 1.0), &dev),
+            Tensor::<Flex, 3>::random([1, t, s], Distribution::Normal(0.0, 1.0), &dev),
+        );
+        let written = values(write(x.clone(), y.clone(), wt.clone()));
+        for tok in 0..t {
+            let one = write(
+                x.clone().narrow(1, tok, 1),
+                y.clone().narrow(1, tok, 1),
+                wt.clone().narrow(1, tok, 1),
+            );
+            assert_eq!(
+                values(one),
+                written[tok * s * h..][..s * h],
+                "token {tok}'s write"
+            );
+        }
     }
 
     /// The read and write against the reference's formula computed directly in f64, on random

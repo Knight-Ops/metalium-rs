@@ -57,6 +57,10 @@ static mut AHEAD: Option<[u32; 3]> = None;
 /// through for the next `PAIR_CALL`. In local data RAM, set before the first list.
 #[link_section = ".local"]
 static mut OUTER: Option<(u64, u32)> = None;
+/// The entry of [`OUTER`] that [`fetch_ahead`]'s last look stopped past: each look starts there,
+/// so a chunk is read through once, not once a pair. Zeroed with each outer chunk.
+#[link_section = ".local"]
+static mut SCANNED: u32 = 0;
 
 /// The ID RISCV B's reads go out on: `TXN`, or `PREFETCH_TXN` while a prefetch record expands
 /// ([`run_record`]). In local data RAM, set before the first list.
@@ -215,13 +219,17 @@ fn fetch_ahead(me: (u8, u8), usable: u32, after: Option<u32>) {
     let (Some((at, n)), None) = (unsafe { OUTER }, unsafe { AHEAD }) else {
         return;
     };
-    let mut i = 0u32;
+    let mut i = unsafe { SCANNED };
     while i < n {
         let a = at + i as u64 * dm::ENTRY_BYTES;
         let head = rd(a);
+        i += record::len(head) as u32;
         if head == op::PAIR_CALL {
             let (channel, offset, count) = (rd(a + 4), rd(a + 8), rd(a + 12));
             if after.is_none_or(|after| offset > after) {
+                // The next look starts past this pair: the pairs before it have run, and its own
+                // reader section starts at `offset`, which no later look's `after` lies below.
+                unsafe { SCANNED = i };
                 let entries = count.min(dm::TRACE_CHUNK_ENTRIES);
                 let issued = Descriptor::decode(
                     usable,
@@ -250,8 +258,9 @@ fn fetch_ahead(me: (u8, u8), usable: u32, after: Option<u32>) {
                 return;
             }
         }
-        i += record::len(head) as u32;
     }
+    // No pair left in this chunk to read ahead.
+    unsafe { SCANNED = n };
 }
 
 /// Whether the chunk read ahead is `[channel, offset, entries]`, waiting for it to land; any other
@@ -2292,9 +2301,24 @@ fn pair_call(
 
 /// The `count` entries at `base` in L1, in order: a list's, or a trace chunk's
 /// ([`call`]).
+#[inline(always)]
+fn run_entries(me: (u8, u8), usable: u32, base: u64, count: u32) -> Result<(), u32> {
+    run_entries_based(me, usable, base, count, [0, 0])
+}
+
+/// [`run_entries`] for a trace chunk ([`call`]): `bases`, the call's `[generation_base,
+/// barrier_base]`, added to each top-level `KERNEL`, `LAUNCH` and `KERNEL_WAIT`'s generation and
+/// each top-level `BARRIER`'s target as it runs (the chunk in L1 keeps its relative words). A
+/// record's own entries, such as a `PAIR` trailer's `BARRIER`, take no base.
 #[link_section = ".text.hot"]
 #[inline(never)]
-fn run_entries(me: (u8, u8), usable: u32, base: u64, count: u32) -> Result<(), u32> {
+fn run_entries_based(
+    me: (u8, u8),
+    usable: u32,
+    base: u64,
+    count: u32,
+    bases: [u32; 2],
+) -> Result<(), u32> {
     use tt_isa::mailbox::trace as ev;
     let word = trace_word();
     let mode = word & dm::trace_mode::MODE;
@@ -2322,7 +2346,14 @@ fn run_entries(me: (u8, u8), usable: u32, base: u64, count: u32) -> Result<(), u
         let at = |i: u64| entry_at(base + i * dm::ENTRY_BYTES);
         let mut i = 0u64;
         while i < count as u64 {
-            let head = at(i);
+            let mut head = at(i);
+            match head[0] {
+                op::KERNEL | op::LAUNCH | op::KERNEL_WAIT => {
+                    head[1] = head[1].wrapping_add(bases[0])
+                }
+                op::BARRIER => head[1] = head[1].wrapping_add(bases[1]),
+                _ => {}
+            }
             let n = record::len(head[0]) as u64;
             // `trace_mode::LISTS` leaves the reads out, so they keep the untraced paths;
             // `trace_mode::OPS` stamps only what bounds an op's phases; a window
@@ -2665,36 +2696,20 @@ fn call_chunks(
         }
         nc_waited(tt_isa::dataflow::NcWait::Fetch, since);
         trace(stamped, ev::ENTRY_END, dm::trace_mode::FETCH);
-        // The chunk is in L1, written by the NoC past the L0 cache.
+        // The chunk is in L1, written by the NoC past the L0 cache. Its relative generations and
+        // barrier targets are not rewritten here: [`run_entries_based`] adds the bases to each
+        // top-level entry as it runs it.
         publish();
-        trace(stamped, ev::ENTRY_BEGIN, dm::trace_mode::PATCH);
-        let mut i = 0u32;
-        while i < n {
-            let a = chunk + i as u64 * dm::ENTRY_BYTES;
-            let head = rd(a);
-            let base = match head {
-                op::KERNEL | op::LAUNCH | op::KERNEL_WAIT => generation_base,
-                op::BARRIER => barrier_base,
-                op::CALL => return Err(dm::error::OP),
-                _ => 0,
-            };
-            if base != 0 {
-                wr(a + 4, rd(a + 4).wrapping_add(base));
-            }
-            i += record::len(head) as u32;
-        }
-        if i != n {
-            return Err(dm::error::LENGTH);
-        }
-        publish();
-        trace(stamped, ev::ENTRY_END, dm::trace_mode::PATCH);
         if is_pending() {
             poll_release(me)?;
         }
         // An outer chunk: its first pair's first reader chunk read ahead now.
         let outer = !IS_NC && !unsafe { PAIR_ACTIVE };
         if outer {
-            unsafe { OUTER = Some((chunk, n)) };
+            unsafe {
+                OUTER = Some((chunk, n));
+                SCANNED = 0;
+            }
             trace(stamped, ev::ENTRY_BEGIN, dm::trace_mode::READ_AHEAD);
             fetch_ahead(me, usable, None);
             trace(stamped, ev::ENTRY_END, dm::trace_mode::READ_AHEAD);
@@ -2703,7 +2718,7 @@ fn call_chunks(
         unsafe {
             CALL_BASE = generation_base;
         }
-        let result = run_entries(me, usable, chunk, n);
+        let result = run_entries_based(me, usable, chunk, n, [generation_base, barrier_base]);
         if outer {
             unsafe { OUTER = None };
         }
