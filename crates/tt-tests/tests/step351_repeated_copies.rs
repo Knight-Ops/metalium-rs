@@ -1,4 +1,4 @@
-//! Step 350: a copy repeated (`tt_isa::dm::op::COPY_WORDS` and `COPY_HALFWORDS`, words 6 and 7:
+//! Step 351: a copy repeated (`tt_isa::dm::op::COPY_WORDS` and `COPY_HALFWORDS`, words 6 and 7:
 //! `reps` and the two steps between repetitions; slice 10's D1,
 //! `docs/plans/inkling-codesign-loop/slice-10-trace-entries.md`).
 //!
