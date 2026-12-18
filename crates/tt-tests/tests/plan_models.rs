@@ -177,3 +177,64 @@ fn fits_8192_with_chunks_of_1024() {
         finish_plan("fits_8192_with_chunks_of_1024", &g);
     });
 }
+
+/// `silicon_bench_models::inkling_traced_generation`'s build on dummy cards:
+/// Inkling 2 Mini under the performance contract (`TT_INKLING_EXPERTS=bfp8`, halves on two
+/// cards), its traces built as the benchmark builds them. No generation.
+#[test]
+#[ignore = "a plan: cargo xtask plan --filter inkling_traced_generation"]
+fn inkling_traced_generation() {
+    use tt_models::generate::Shapes;
+    use tt_models::inkling::{Inkling, INKLING_2_MINI};
+    use tt_models::quant::Format;
+    let experts = match std::env::var("TT_INKLING_EXPERTS").as_deref() {
+        Ok("bfp8") => Format::Bfp8,
+        _ => Format::Bfp4,
+    };
+    with_dummy_device(bench_config(), |d| {
+        let tp = burn_tt::tp::cards_of(&burn_tensor::Tensor::<burn_tt::Tt, 1>::zeros([1], &d)) > 1;
+        let mut config = tt_models::inkling::InklingConfig {
+            expert_halves: tp,
+            ..INKLING_2_MINI
+        };
+        // `TT_INKLING_LAYERS=n`: the first n layers, no loop (host memory beside other runs).
+        if let Ok(n) = std::env::var("TT_INKLING_LAYERS") {
+            // At most `loop_start` (6): a model stops before the loop or contains it.
+            config.layers = n.parse().unwrap();
+        }
+        let t0 = Instant::now();
+        let (model, _) = Inkling::<burn_tt::Tt>::pretrained_for_inference(
+            &config,
+            burn_tt::Numerics::Performance,
+            experts,
+            &d,
+        )
+        .unwrap();
+        let model = model.place_experts_if_halves().unwrap();
+        eprintln!("load: {:.1} s", t0.elapsed().as_secs_f64());
+        burn_tt::set_capture_reuse(d, true).unwrap();
+        let list = |k: &str, default: &[usize]| -> Vec<usize> {
+            std::env::var(k).map_or(default.to_vec(), |v| {
+                v.split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.parse().unwrap())
+                    .collect()
+            })
+        };
+        let max_len: usize = std::env::var("TT_GEN_MAX_LEN").map_or(64, |v| v.parse().unwrap());
+        let mut shapes = Shapes::new(max_len, &list("TT_GEN_CHUNKS", &[8]))
+            .with_prefixes(&list("TT_GEN_PREFIXES", &[]));
+        if std::env::var("TT_GEN_STEPS").is_ok() {
+            shapes = shapes.with_steps(&list("TT_GEN_STEPS", &[]));
+        }
+        eprintln!("shapes: {shapes:?}");
+        burn_tt::reset_fusion_counters();
+        burn_tt::set_count_trace_bytes(d, true).unwrap();
+        let t0 = Instant::now();
+        let g = TracedGenerator::new(&model, &shapes, &d);
+        eprintln!("build: {:.1} s", t0.elapsed().as_secs_f64());
+        eprintln!("{}", burn_tt::startup::report());
+        let g = g.unwrap();
+        finish_plan("inkling_traced_generation", &g);
+    });
+}
