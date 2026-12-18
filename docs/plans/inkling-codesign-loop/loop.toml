@@ -9,7 +9,8 @@ step_key = "decode step, traced"   # substring of the step's result key in the b
 trace = "Step(64)"                 # the profiled trace the dossier classes
 barrier_traces = [0, 1]            # TT_PROBE_BARRIERS trace ids of the decode step (2-4 are prefill chunks)
 timeout_secs = 2400
-# Owner 2026-12-15: two cards is the target and decides; one card (BFP4) keeps step278 for correctness.
+# Owner 2026-12-18: screen on one card (`screen`, BFP4, card 1, beside the Qwen4 session's card-0 runs),
+# confirm on two (`two`, BFP8), which is the target and decides a landing (PROMPT.md, verification protocol).
 default_configs = ["two"]
 
 [workload.env]
@@ -22,6 +23,14 @@ TT_PROBE_TRACE_DIGEST = "1"
 contract = "performance contract, BFP4 experts, card 0"
 floor_ms = 8.83          # roofline.py, 470 GB/s
 args = ["--device", "0"]
+cards = [0]
+env = {}
+
+[configs.screen]
+contract = "performance contract, BFP4 experts, card 1 (screen)"
+floor_ms = 8.83          # as `one`
+args = ["--device", "1"]
+cards = [1]
 env = {}
 
 [configs.two]
@@ -32,7 +41,11 @@ env = { TT_TOPOLOGY = "tp:0,1", TT_INKLING_EXPERTS = "bfp8" }
 
 [cards]
 lock = "/mnt/nvme/tt-cards.lock"   # shared with other sessions on this host (Qwen4)
-reset = ["~/.tenstorrent-venv/bin/tt-smi", "-r", "0000:01:00.0", "0000:02:00.0"]
+# Per-card locks (owner 2026-12-18, /mnt/nvme/tt-lock.sh): a run whose configurations all name `cards`
+# holds `lock` shared and these exclusive, and resets only its cards; anything else holds `lock` alone.
+card_lock = "/mnt/nvme/tt-card{}.lock"
+pci = ["0000:01:00.0", "0000:02:00.0"]  # card 0, card 1 (/sys/class/tenstorrent)
+reset = ["~/.tenstorrent-venv/bin/tt-smi", "-r"]  # the held cards' pci appended
 
 [gates]
 kill_pct = 1.0           # owner 2026-12-09: keep at >= 1% end to end (not the skill's 3%)
