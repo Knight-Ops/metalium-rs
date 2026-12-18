@@ -2260,3 +2260,18 @@ Z0 (d) of `docs/proposals/zero-copy.md`, gate `step297_eth_push` (runs `17959719
   power states off at run time, and `100000` restores them.
 - **Rule:** time a host input that reads storage with gaps between reads, as a server's steps have. Back-to-back
   reads measure the drive awake.
+
+## Dst row 256 survives the unpacker and the packer across a kernel's columns (2026-12-18, card 1)
+
+The router's lanes kernel (`sfpu::reduce::roles_products_lanes`, compute-bound-prefill Q9b) runs every column of
+a job chunk in one kernel. It keeps its lane counter in Dst row `kernel::SPILL_ROW` (256): stored once a run,
+loaded, stepped by 2 and stored again each column. Between those, the unpacker fills Src and the packer reads
+Dst rows 0-255 for every column. If either touched row 256, a column would broadcast another column's lane.
+`transpose4` scrambles SFPU registers L4-L7, and L0-L3 are in use, so the counter cannot live in a register.
+
+On silicon the row is untouched, as on ttsim. `cargo xtask silicon --release --device 1 --filter
+step324_route::products`, run `1797623716` (worktree `trace-run-n`, main `6f5d147e` plus the lanes kernel): 5 of 5
+passed, bit for bit against the composition. ttsim's negative control (`probe_products_lane_zero`, which never
+steps the counter) catches 4 of 6 columns. A kernel that keeps state in Dst beyond the packer's rows may rely on
+this for a kernel's columns. Nothing here covers the row across programs or ops, so establish it each kernel, as
+the lanes kernel does.
