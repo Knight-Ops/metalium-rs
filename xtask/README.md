@@ -45,6 +45,7 @@ directly, one test per process, single-threaded.
 | `--timeout-secs N` | Per-test wall-clock limit (default 120). The gates in `LONG` (`src/silicon.rs`), such as the 1.7B at its native context, get at least their own limit unless this is given. |
 | `--release` | Optimised build. Quote timings only from this. |
 | `--list` | Print the selection without touching a card. |
+| `--dry-run` | Build, select and check the card lock covers the job; stop before any card is touched. |
 
 The log, `target/silicon/<timestamp>.log`, is fsync'd after every line and stamped
 with `boot_id`; each test's output goes to `target/silicon/out/`. After a host
@@ -52,6 +53,17 @@ crash, the last `START` without an `END` names the test that took it down, and a
 changed `boot_id` proves a reboot. A run stops at the first failure by default,
 because a failed gate may leave the card in a bad state.
 Background: [`docs/learnings/silicon-operating-notes.md`](../docs/learnings/silicon-operating-notes.md).
+
+**The card lock.** On a host whose cards are shared, `silicon` and `bench` run only under its card
+lock, which exports `TT_LOCK_CARD` (`0`, `1` or `all`) and `TT_LOCK_PCI` (the shared hosts'
+`tt-lock.sh 0|1|all cmd...`). Unset, they refuse any card job (a `--list` needs none). Under `0` or
+`1`, where the other card may be running another job, they refuse another `--device`, `--device all`,
+a `TT_TOPOLOGY` naming another card, and any selected test that opens both cards (by its binary or
+name: `TWO_CARD_BINARIES` and `TWO_CARD_WORDS` in `src/silicon.rs`). A test the names miss is still
+refused where it opens the other card: `tt-kmd`, built with its dev-only `dev-lock` feature (tt-tests
+enables it; `check-no-sim-in-ship` refuses it in a shippable crate), will not open another `/dev/tenstorrent/N` under a
+single-card lock. `cargo xtask card-reset [--dry-run]` resets the lock's cards (`TT_LOCK_PCI`) and
+no other.
 
 ## `cargo xtask bench`
 
