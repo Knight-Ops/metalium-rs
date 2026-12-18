@@ -554,6 +554,38 @@ All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
 
+## Inkling 2 Mini: D1, a repack's single-word copies folded into strided copies, kept; repeated copies killed (2026-12-18, cards 0 and 1)
+
+D1 (trace item 3, owner 2026-12-18: "build now", no spec; S10.4 of the
+[slice 10 spec](../plans/inkling-codesign-loop/slice-10-trace-entries.md)). A repack's copies (`tensor::repack_many`,
+`bf16::repack_tiles`) are folded by `tensor::fold_copies`: single datums a constant step apart on both sides become
+one strided `COPY_WORDS` / `COPY_HALFWORDS`, which B already ran (level 1, host only). Level 2 also repeated a copy
+by a further step (`reps` and `rep_strides` in words 6 and 7, a new loop in B). The probe `TT_PROBE_COPY_FOLD`
+chose the level. B's entry decode is now inlined into `exec`, and NC refuses a copy before decoding it (the same
+`DIRECTION` error `reader_only` gave): that leaves NC's image without a copy's checks and frees B's code room.
+
+Performance contract, BFP8 experts, `tp:0,1`, a 1,024 cache, 32-row chunks, 64 decode steps, 2 warmups and 9
+samples an arm, B C A A C B: level 2 and level 1 on `428ee95b`, main `e566690e`. Tokens identical in all six runs.
+
+| | Level 2 | Level 1 | Main | Level 1 against main |
+|---|--:|--:|--:|--:|
+| 504-token prefill | 8,750.5 / 8,748.5 ms | 8,777.9 / 8,784.5 | 9,524.1 / 9,516.1 | -7.8% |
+| 1,016-token prefill | 17,464.5 / 17,460.1 ms | 17,552.2 / 17,534.4 | 19,016.9 / 18,994.2 | **-7.7%** |
+| Decode step | 58.600 / 58.468 ms | 58.622 / 58.538 | 60.227 / 60.395 | **-2.9%** |
+| Runs | `1797590229`, `1797594002` | `1797590953`, `1797593278` | `1797591561`, `1797592420` | |
+
+- **Level 1 kept.** It takes almost all the gain: level 2 adds -0.46% to prefill and -0.08% to decode on top, under
+  the 1% line, so its record, its firmware loop and the probe are deleted
+  ([failed-approaches](failed-approaches.md)).
+- **Firmware room** (`cargo xtask fw-size`, profile build): B 36 -> 1,464 bytes, NC 172 -> 1,556 bytes. Main's B
+  room was below the loop's 128-byte rule. The role slots stay at main's `0x1C00`.
+- **Gates (level 1 as landed):** on ttsim, step360_strided_copies (now a strided-copy gate: its negative control is
+  the contiguous expansion, and B ignoring the source stride fails it), step101, step172, step173, step202, step215
+  and step242 pass. `fold_copies`' unit test fails when a strided copy is extended at any step. The level-2 build
+  passed the full set on the cards (step278_inkling `1797569297`, silicon_tp_inkling `1797572778`,
+  silicon_serve_two_cards `1797574022`, step12_mnist `1797574686`, qwen4_four_layers `1797574703`, conformance with
+  no unexpected results). The landed level-1 build's silicon gates are queued.
+
 ## Inkling 2 Mini: slice 10, attention's piecewise work out of the prefill trace, kept (2026-12-17, cards 0 and 1)
 
 Loop 2's slice 10 ([spec](../plans/inkling-codesign-loop/slice-10-trace-entries.md)), `9a641627`, three parts. S10.1

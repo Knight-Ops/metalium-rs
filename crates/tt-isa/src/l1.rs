@@ -57,7 +57,7 @@ pub mod roles {
     use crate::tensix::Core;
 
     /// One role image's slot.
-    pub const SLOT: u64 = 0x1BC0;
+    pub const SLOT: u64 = 0x1C00;
     /// The end of the last slot: NC's default reset PC, where its stub lives.
     pub const END: u64 = Core::NC.default_reset_pc() as u64;
     /// The load address (and link address) of the T0, T1 and T2 role images.

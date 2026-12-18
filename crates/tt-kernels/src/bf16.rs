@@ -540,8 +540,8 @@ fn repack_tiles(
         for ((source, source_tile), pairs) in by_tile {
             let input = inputs[source];
             used.insert(source);
-            // Consecutive datums on both sides as one run, and runs folded into strided and
-            // repeated copies (`crate::tensor::fold_copies`), the datums' order kept.
+            // Consecutive datums on both sides as one run, and single datums a constant step apart
+            // one strided copy (`crate::tensor::fold_copies`), the datums' order kept.
             let mut runs = Vec::<(usize, usize, usize)>::new();
             for &(from, to) in &pairs {
                 match runs.last_mut() {
@@ -549,7 +549,7 @@ fn repack_tiles(
                     _ => runs.push((from, to, 1)),
                 }
             }
-            let copies = crate::tensor::fold_copies(&runs, 2, crate::tensor::copy_fold());
+            let copies = crate::tensor::fold_copies(&runs, 2);
             for chunk in copies.chunks(200) {
                 let mut read = Vec::new();
                 if !batches.is_empty() {

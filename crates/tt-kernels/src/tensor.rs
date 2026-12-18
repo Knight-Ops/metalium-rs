@@ -11573,8 +11573,7 @@ pub fn fold_row(
 
 /// One `COPY_WORDS` (`width` 4) or `COPY_HALFWORDS` (2) of a repack, its addresses in bytes
 /// from the source slot's and the output slot's data: `count` datums `src_stride` /
-/// `dst_stride` apart, repeated `reps` times, each `src_rep` / `dst_rep` past the one before
-/// (`tt_isa::dm::op::COPY_WORDS`).
+/// `dst_stride` apart (`tt_isa::dm::op::COPY_WORDS`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WordCopy {
     width: u32,
@@ -11583,30 +11582,18 @@ pub(crate) struct WordCopy {
     count: u32,
     src_stride: u32,
     dst_stride: u32,
-    reps: u32,
-    src_rep: u32,
-    dst_rep: u32,
 }
 
 impl WordCopy {
     /// The source bytes it reads, as a range from the slot's data.
     pub(crate) fn src_span(&self) -> [u64; 2] {
-        let last = (self.reps - 1) as u64 * self.src_rep as u64
-            + (self.count - 1) as u64 * self.src_stride as u64;
+        let last = (self.count - 1) as u64 * self.src_stride as u64;
         [self.src as u64, self.src as u64 + last + self.width as u64]
     }
 
     /// Its entry, from the source slot's data at `src` to the output slot's at `dst`.
     pub(crate) fn entry(&self, src: u32, dst: u32) -> [u32; 8] {
         use tt_isa::dm::op;
-        let (reps, steps) = if self.reps == 1 {
-            (0, 0)
-        } else {
-            (
-                self.reps,
-                op::copy_rep_strides(self.src_rep as u16, self.dst_rep as u16),
-            )
-        };
         [
             if self.width == 2 {
                 op::COPY_HALFWORDS
@@ -11618,46 +11605,29 @@ impl WordCopy {
             self.count,
             self.src_stride,
             self.dst_stride,
-            reps,
-            steps,
+            0,
+            0,
         ]
     }
 
     /// The `(source datum, destination datum)` pairs it copies, in order.
     #[cfg(test)]
     fn words(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        (0..self.reps).flat_map(move |r| {
-            (0..self.count).map(move |n| {
-                (
-                    (self.src + r * self.src_rep + n * self.src_stride) / self.width,
-                    (self.dst + r * self.dst_rep + n * self.dst_stride) / self.width,
-                )
-            })
+        (0..self.count).map(move |n| {
+            (
+                (self.src + n * self.src_stride) / self.width,
+                (self.dst + n * self.dst_stride) / self.width,
+            )
         })
     }
 }
 
-/// PROBE (scratch, deleted at landing): how far [`fold_copies`] folds. 0 one copy a run, 1 runs
-/// of single words a constant step apart as one strided copy, 2 also equal copies a constant
-/// step apart as one repeated copy. `TT_PROBE_COPY_FOLD`, default 2.
-pub(crate) fn copy_fold() -> u8 {
-    static FOLD: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *FOLD.get_or_init(|| {
-        std::env::var("TT_PROBE_COPY_FOLD")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(2)
-    })
-}
-
 /// A repack's runs of consecutive datums of `width` bytes, `(source datum, destination datum,
 /// count)` in the order they are copied, as the fewest copies a greedy pass finds, the datums and
-/// their order kept:
-/// single words a constant step apart on both sides become one strided copy (`fold` ≥ 1), and
-/// copies of one shape a constant step apart one repeated copy (`fold` ≥ 2; steps under 64 KiB,
-/// the destination's moving forward).
-pub(crate) fn fold_copies(runs: &[(usize, usize, usize)], width: u32, fold: u8) -> Vec<WordCopy> {
-    use tt_isa::dm::op::COPY_REPS_MAX;
+/// their order kept: single words a constant step apart on both sides become one strided copy.
+/// (Repeating such copies by a further step in the mover was measured and killed: under 0.5%
+/// beyond this, `docs/learnings/failed-approaches.md`.)
+pub(crate) fn fold_copies(runs: &[(usize, usize, usize)], width: u32) -> Vec<WordCopy> {
     let plain = |(src, dst, count): (usize, usize, usize)| WordCopy {
         width,
         src: width * src as u32,
@@ -11665,16 +11635,13 @@ pub(crate) fn fold_copies(runs: &[(usize, usize, usize)], width: u32, fold: u8) 
         count: count as u32,
         src_stride: width,
         dst_stride: width,
-        reps: 1,
-        src_rep: 0,
-        dst_rep: 0,
     };
     // Whether the last copy is single words gathered by step (so a next word may extend it).
     let mut strided: Vec<WordCopy> = Vec::with_capacity(runs.len());
     let mut open = false;
     for &run in runs {
         let c = plain(run);
-        if fold >= 1 && c.count == 1 {
+        if c.count == 1 {
             let step = |a: u32, b: u32| b.checked_sub(a).filter(|&d| d > 0);
             if let Some(last) = strided.last_mut() {
                 let end = (
@@ -11702,34 +11669,7 @@ pub(crate) fn fold_copies(runs: &[(usize, usize, usize)], width: u32, fold: u8) 
         open = false;
         strided.push(c);
     }
-    if fold < 2 {
-        return strided;
-    }
-    let mut out: Vec<WordCopy> = Vec::with_capacity(strided.len());
-    for c in strided {
-        if let Some(last) = out.last_mut() {
-            let shape = |w: &WordCopy| (w.count, w.src_stride, w.dst_stride);
-            if shape(last) == shape(&c) && last.reps < COPY_REPS_MAX {
-                let at = (
-                    last.src + (last.reps - 1) * last.src_rep,
-                    last.dst + (last.reps - 1) * last.dst_rep,
-                );
-                let (ds, dd) = (c.src.wrapping_sub(at.0), c.dst.wrapping_sub(at.1));
-                let fits = c.src >= at.0 && c.dst > at.1 && ds <= 0xffff && dd <= 0xffff;
-                if fits && (last.reps == 1 || (ds, dd) == (last.src_rep, last.dst_rep)) {
-                    *last = WordCopy {
-                        reps: last.reps + 1,
-                        src_rep: ds,
-                        dst_rep: dd,
-                        ..*last
-                    };
-                    continue;
-                }
-            }
-        }
-        out.push(c);
-    }
-    out
+    strided
 }
 
 /// Assemble raw datums from multiple resident tensors using static geometry.
@@ -11860,7 +11800,7 @@ pub fn repack_many(
                     merged.push((sr, dst, count));
                     n += count;
                 }
-                let folded = fold_copies(&merged, 4, copy_fold());
+                let folded = fold_copies(&merged, 4);
                 // A tile whose copies do not fit one batch is read again for each part.
                 for part in folded.chunks(TRANSFER_SIDE_MAX - 2) {
                     if reads.len() == REPACK_SLOTS
@@ -12657,13 +12597,10 @@ mod tests {
     use tt_isa::dm::{fill, op, record};
     use tt_isa::dram::Dram;
 
-    /// A repack's folded copies move the words its runs name, in their order, at every fold;
-    /// each folded copy is an entry B decodes; and the shapes a repack meets fold: a column of a
-    /// tile picked (single words a face row apart), a row block moved (equal runs a row apart),
-    /// a transpose. A fold that drops, adds or reorders a word fails the first check: each of
-    /// these mutations of [`fold_copies`] fails it (2026-12-18): repetitions' steps not compared,
-    /// a strided copy extended at any step, copies' shapes compared without the destination's
-    /// stride, the last repetition's start one repetition late.
+    /// A repack's folded copies move the words its runs name, in their order; each folded copy
+    /// is an entry B decodes; and the shapes a repack meets fold: a column of a tile picked
+    /// (single words a face row apart), a transpose. A fold that drops, adds or reorders a word
+    /// fails the first check: a strided copy extended at any step fails it (2026-12-18).
     #[test]
     fn folded_repack_copies_move_the_same_words_in_order() {
         use tt_isa::dm::{face_index, Entry, TILE_SLOT};
@@ -12686,8 +12623,8 @@ mod tests {
             p.sort_unstable();
             p
         };
-        // (name, pairs, copies expected at folds 0, 1, 2)
-        type Case = (&'static str, Vec<(usize, usize)>, [usize; 3]);
+        // (name, pairs, copies expected)
+        type Case = (&'static str, Vec<(usize, usize)>, usize);
         let cases: Vec<Case> = vec![
             (
                 "column 5 of a tile to column 0",
@@ -12696,7 +12633,7 @@ mod tests {
                         .map(|r| (face_index(r, 5), face_index(r, 0)))
                         .collect(),
                 ),
-                [32, 2, 1],
+                2,
             ),
             (
                 "rows 0..16, columns 0..8 to rows 16..32",
@@ -12707,7 +12644,7 @@ mod tests {
                         })
                         .collect(),
                 ),
-                [16, 16, 1],
+                16,
             ),
             (
                 "a whole row's 32 columns, row 3 to row 0",
@@ -12716,7 +12653,7 @@ mod tests {
                         .map(|c| (face_index(3, c), face_index(0, c)))
                         .collect(),
                 ),
-                [2, 2, 1],
+                2,
             ),
             (
                 "a transpose",
@@ -12725,27 +12662,24 @@ mod tests {
                         .flat_map(|r| (0..32).map(move |c| (face_index(r, c), face_index(c, r))))
                         .collect(),
                 ),
-                [1024, 64, 4],
+                64,
             ),
-            ("a lone word", vec![(7, 9)], [1, 1, 1]),
+            ("a lone word", vec![(7, 9)], 1),
             (
                 "two strided copies alike but for the destination's stride",
                 (0..4)
                     .map(|k| (16 * k, 16 * k))
                     .chain((0..4).map(|k| (100 + 16 * k, 200 + 32 * k)))
                     .collect(),
-                [8, 2, 2],
+                2,
             ),
         ];
         let slot = crate::l1::arena().base as u32;
         let out = slot + TILE_SLOT as u32;
         for (name, pairs, expect) in cases {
             let runs = runs_of(&pairs);
-            for (width, fold) in [4, 2]
-                .into_iter()
-                .flat_map(|w| (0..=2u8).map(move |f| (w, f)))
-            {
-                let copies = super::fold_copies(&runs, width, fold);
+            for width in [4, 2] {
+                let copies = super::fold_copies(&runs, width);
                 let moved: Vec<_> = copies
                     .iter()
                     .flat_map(|c| c.words().collect::<Vec<_>>())
@@ -12753,12 +12687,12 @@ mod tests {
                 assert_eq!(
                     moved,
                     words(&runs),
-                    "{name}, {width}-byte datums, fold {fold}: the datums and their order"
+                    "{name}, {width}-byte datums: the datums and their order"
                 );
                 assert_eq!(
                     copies.len(),
-                    expect[fold as usize],
-                    "{name}, {width}-byte datums, fold {fold}: {copies:?}"
+                    expect,
+                    "{name}, {width}-byte datums: {copies:?}"
                 );
                 for c in &copies {
                     let e = c.entry(slot + TILE_DATA as u32, out + TILE_DATA as u32);

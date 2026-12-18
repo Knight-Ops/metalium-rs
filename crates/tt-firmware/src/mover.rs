@@ -1668,27 +1668,21 @@ fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             }
             publish();
         }
-        Entry::CopyWords { src, dst, count, src_stride, dst_stride, reps, src_rep, dst_rep, halfwords } => {
+        Entry::CopyWords { src, dst, count, src_stride, dst_stride, halfwords } => {
             reader_only()?;
             noc::wait(TXN);
             publish();
-            let (mut src, mut dst) = (src, dst);
-            for _ in 0..reps {
-                for n in 0..count {
-                    // SAFETY: decode checks every word of every repetition lies inside the data
-                    // arena.
-                    unsafe {
-                        if halfwords {
-                            let value = core::ptr::read_volatile((src + n * src_stride) as *const u16);
-                            core::ptr::write_volatile((dst + n * dst_stride) as *mut u16, value);
-                        } else {
-                            let value = core::ptr::read_volatile((src + n * src_stride) as *const u32);
-                            core::ptr::write_volatile((dst + n * dst_stride) as *mut u32, value);
-                        }
+            for n in 0..count {
+                // SAFETY: decode checks every word lies inside the data arena.
+                unsafe {
+                    if halfwords {
+                        let value = core::ptr::read_volatile((src + n * src_stride) as *const u16);
+                        core::ptr::write_volatile((dst + n * dst_stride) as *mut u16, value);
+                    } else {
+                        let value = core::ptr::read_volatile((src + n * src_stride) as *const u32);
+                        core::ptr::write_volatile((dst + n * dst_stride) as *mut u32, value);
                     }
                 }
-                src += src_rep;
-                dst += dst_rep;
             }
             publish();
         }
