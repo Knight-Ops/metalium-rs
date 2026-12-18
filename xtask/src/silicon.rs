@@ -1145,6 +1145,7 @@ const TWO_CARD_BINARIES: &[&str] = &[
     "silicon_bench_eth_hop",
     "silicon_bench_eth_ring",
     "silicon_bench_mesh_exchange",
+    "silicon_mesh_stream",
     "silicon_tp_decode",
     "silicon_tp_gather",
     "silicon_tp_inkling",

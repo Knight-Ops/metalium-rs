@@ -17,6 +17,9 @@ use tt_isa::mailbox::status;
 use tt_isa::noc::niu::Niu;
 use tt_isa::noc::{Noc0, NocCoord};
 
+mod stream;
+pub use stream::{QueueStream, RingShape, StreamFault, StreamStats};
+
 /// Why a link operation did not complete.
 #[derive(Debug)]
 pub enum LinkError {
@@ -256,6 +259,45 @@ fn stage_offsets(pieces: &[Piece]) -> (Vec<u32>, u32) {
 /// The bytes a vectored entry stages: its data and its pieces.
 pub fn vectored_bytes(pieces: &[Piece]) -> u64 {
     u64::from(stage_offsets(pieces).1) + pieces.len() as u64 * mover::queue::PIECE_BYTES
+}
+
+/// One list entry checked and encoded ([`Mover::encode`]): its eight words
+/// and, for a vectored entry, its pieces' words. Where the pieces are laid
+/// is set when the entry is written ([`Encoded::entry_bytes`]).
+#[derive(Clone, Debug)]
+pub struct Encoded {
+    words: [u32; 8],
+    pieces: Vec<[u32; 4]>,
+}
+
+impl Encoded {
+    /// Its pieces (0 for a single transfer).
+    pub fn pieces(&self) -> u32 {
+        self.pieces.len() as u32
+    }
+
+    /// The entry's 32 bytes, its pieces laid from piece `first`
+    /// (counted from [`mover::queue::PIECES_AT`]).
+    fn entry_bytes(&self, first: u32) -> [u8; mover::queue::ENTRY_BYTES as usize] {
+        let mut words = self.words;
+        if !self.pieces.is_empty() {
+            words[1] = first;
+        }
+        let mut out = [0u8; mover::queue::ENTRY_BYTES as usize];
+        for (o, v) in out.chunks_exact_mut(4).zip(words) {
+            o.copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    /// Its pieces' bytes, in order.
+    fn piece_bytes(&self) -> Vec<u8> {
+        self.pieces
+            .iter()
+            .flatten()
+            .flat_map(|v| v.to_le_bytes())
+            .collect()
+    }
 }
 
 /// What one end of a mover reports in its mailbox, read in one go: for
@@ -1187,6 +1229,7 @@ impl Mover {
     /// [`Mover::load_queue`] for a list that may hold vectored entries
     /// ([`Entry::Pieces`]), whose pieces are laid from the first of
     /// `mover::queue::PIECES_AT`, right after the entries (`mover::queue::fits`).
+    /// A list the region does not hold is streamed instead ([`Mover::stream_start`]).
     pub fn load_entries<T: Transport>(
         &mut self,
         d: &mut Device<T>,
@@ -1196,7 +1239,7 @@ impl Mover {
         list: &[Entry],
         limit: u32,
     ) -> Result<u32> {
-        let (tile, i) = self.end(dir);
+        let (_, i) = self.end(dir);
         if self.seq[i] != 0 {
             return Err(LinkError::Invalid(
                 "a queue never follows a host-posted send in its direction",
@@ -1205,17 +1248,49 @@ impl Mover {
         if list.is_empty() || list.len() > mover::queue::MAX as usize {
             return Err(LinkError::Invalid("a queue holds 1..=queue::MAX transfers"));
         }
+        let encoded = self.encode(list)?;
         let mut bytes = Vec::with_capacity(list.len() * mover::queue::ENTRY_BYTES as usize);
         let mut pieces: Vec<u8> = Vec::new();
         let mut n_pieces = 0u32;
-        for e in list {
-            let words = match e {
-                Entry::One(t) => {
-                    let (sx, sy, sa) = source_words(t.src, t.len, self.niu)?;
-                    let (dx, dy, da) = dest_words(t.dst, t.len, self.niu)?;
-                    check_lengths(t.len, sa, da)?;
-                    let (sig, sig_addr) = signal_words(t.signal, self.niu)?;
-                    [
+        for e in &encoded {
+            bytes.extend_from_slice(&e.entry_bytes(n_pieces));
+            pieces.extend_from_slice(&e.piece_bytes());
+            n_pieces += e.pieces();
+        }
+        if !mover::queue::fits(list.len() as u32, n_pieces) {
+            return Err(LinkError::Invalid(
+                "a queue's entries and pieces exceed its descriptors (queue::fits)",
+            ));
+        }
+        self.configure(
+            d,
+            w,
+            dir,
+            doorbell,
+            list.len() as u32,
+            (&bytes, &pieces),
+            |_| limit,
+        )
+    }
+
+    /// Check and encode each entry of a list, as the mover would read it
+    /// ([`Mover::load_entries`] and [`Mover::stream_start`] alike): every
+    /// coordinate, length and alignment the mover checks, and no piece naming
+    /// the staging or landing buffer, so the mover is never handed an entry it
+    /// would refuse.
+    pub fn encode(&self, list: &[Entry]) -> Result<Vec<Encoded>> {
+        list.iter().map(|e| self.encode_one(e)).collect()
+    }
+
+    fn encode_one(&self, e: &Entry) -> Result<Encoded> {
+        Ok(match e {
+            Entry::One(t) => {
+                let (sx, sy, sa) = source_words(t.src, t.len, self.niu)?;
+                let (dx, dy, da) = dest_words(t.dst, t.len, self.niu)?;
+                check_lengths(t.len, sa, da)?;
+                let (sig, sig_addr) = signal_words(t.signal, self.niu)?;
+                Encoded {
+                    words: [
                         mover::queue::xy(sx as u8, sy as u8),
                         sa,
                         mover::queue::xy(dx as u8, dy as u8),
@@ -1224,54 +1299,67 @@ impl Mover {
                         sig,
                         sig_addr,
                         0,
-                    ]
+                    ],
+                    pieces: Vec::new(),
                 }
-                Entry::Pieces { pieces: ps, signal } => {
-                    if ps.is_empty() {
-                        return Err(LinkError::Invalid("a vectored entry with no pieces"));
-                    }
-                    if vectored_bytes(ps) > u64::from(mover::MAX_LEN) {
+            }
+            Entry::Pieces { pieces: ps, signal } => {
+                if ps.is_empty() {
+                    return Err(LinkError::Invalid("a vectored entry with no pieces"));
+                }
+                if vectored_bytes(ps) > u64::from(mover::MAX_LEN) {
+                    return Err(LinkError::Invalid(
+                        "a vectored entry's data and pieces exceed one transfer",
+                    ));
+                }
+                let (offs, data) = stage_offsets(ps);
+                let mut pieces = Vec::with_capacity(ps.len());
+                for (p, off) in ps.iter().zip(offs) {
+                    if matches!(p.src, Source::Staged) || matches!(p.dst, Dest::Landed) {
                         return Err(LinkError::Invalid(
-                            "a vectored entry's data and pieces exceed one transfer",
+                            "a piece names the staging or landing buffer",
                         ));
                     }
-                    let (offs, data) = stage_offsets(ps);
-                    let first = n_pieces;
-                    for (p, off) in ps.iter().zip(offs) {
-                        if matches!(p.src, Source::Staged) || matches!(p.dst, Dest::Landed) {
-                            return Err(LinkError::Invalid(
-                                "a piece names the staging or landing buffer",
-                            ));
-                        }
-                        let (sx, sy, sa) = source_words(p.src, p.len, self.niu)?;
-                        let (dx, dy, da) = dest_words(p.dst, p.len, self.niu)?;
-                        check_lengths(p.len, sa, da)?;
-                        for v in mover::queue::piece_words(
-                            mover::queue::xy(sx as u8, sy as u8),
-                            sa,
-                            mover::queue::xy(dx as u8, dy as u8),
-                            da,
-                            off,
-                            p.len,
-                        ) {
-                            pieces.extend_from_slice(&v.to_le_bytes());
-                        }
-                        n_pieces += 1;
-                    }
-                    let (sig, sig_addr) = signal_words(*signal, self.niu)?;
-                    let v = mover::queue::xy(mover::queue::VECTORED as u8, 0);
-                    [v, first, v, ps.len() as u32, data, sig, sig_addr, 0]
+                    let (sx, sy, sa) = source_words(p.src, p.len, self.niu)?;
+                    let (dx, dy, da) = dest_words(p.dst, p.len, self.niu)?;
+                    check_lengths(p.len, sa, da)?;
+                    pieces.push(mover::queue::piece_words(
+                        mover::queue::xy(sx as u8, sy as u8),
+                        sa,
+                        mover::queue::xy(dx as u8, dy as u8),
+                        da,
+                        off,
+                        p.len,
+                    ));
                 }
-            };
-            for v in words {
-                bytes.extend_from_slice(&v.to_le_bytes());
+                let (sig, sig_addr) = signal_words(*signal, self.niu)?;
+                let v = mover::queue::xy(mover::queue::VECTORED as u8, 0);
+                // `words[1]`, the first piece, is set where the pieces are laid.
+                Encoded {
+                    words: [v, 0, v, ps.len() as u32, data, sig, sig_addr, 0],
+                    pieces,
+                }
             }
-        }
-        if !mover::queue::fits(list.len() as u32, n_pieces) {
-            return Err(LinkError::Invalid(
-                "a queue's entries and pieces exceed its descriptors (queue::fits)",
-            ));
-        }
+        })
+    }
+
+    /// Turn the end of `dir`'s queue on with `slots` entries: the end idle
+    /// (a reload's rule), `entries` (from [`mover::queue::LIST`]) and
+    /// `pieces` (from [`mover::queue::pieces_at`]`(slots)`) written and
+    /// fenced, the doorbell, `limit(issued)`, `READY` and `BASE` written and
+    /// fenced, then `LEN`. Returns `ISSUED`, the count the list starts after.
+    #[allow(clippy::too_many_arguments)]
+    fn configure<T: Transport>(
+        &mut self,
+        d: &mut Device<T>,
+        w: &Window,
+        dir: Dir,
+        doorbell: Doorbell,
+        slots: u32,
+        (entries, pieces): (&[u8], &[u8]),
+        limit: impl FnOnce(u32) -> u32,
+    ) -> Result<u32> {
+        let (tile, i) = self.end(dir);
         let (bx, by, baddr) = match doorbell {
             Doorbell::Ready => (mover::NO_TILE, 0, 0),
             Doorbell::Tensix(c, addr) => {
@@ -1303,15 +1391,23 @@ impl Mover {
                 issued
             }
         };
-        let pieces_at = mover::queue::pieces_at(list.len() as u32);
-        bytes.extend_from_slice(&pieces);
-        d.eth_write_fenced(w, tile, mover::queue::LIST, &bytes)?;
+        let pieces_at = mover::queue::pieces_at(slots);
+        if mover::queue::LIST + entries.len() as u64 == pieces_at {
+            // One write when the pieces follow the entries (a loaded list).
+            let bytes = [entries, pieces].concat();
+            d.eth_write_fenced(w, tile, mover::queue::LIST, &bytes)?;
+        } else {
+            d.eth_write_fenced(w, tile, mover::queue::LIST, entries)?;
+            if !pieces.is_empty() {
+                d.eth_write_fenced(w, tile, pieces_at, pieces)?;
+            }
+        }
         for (addr, v) in [
             (mover::queue::PIECES_AT, pieces_at as u32),
             (mover::queue::DOORBELL_X, bx),
             (mover::queue::DOORBELL_Y, by),
             (mover::queue::DOORBELL_ADDR, baddr),
-            (mover::queue::LIMIT, limit),
+            (mover::queue::LIMIT, limit(issued)),
             (mover::queue::READY, ready),
             (mover::queue::BASE, issued),
         ] {
@@ -1319,7 +1415,7 @@ impl Mover {
         }
         // Posted: every word above must have landed before E1 sees `LEN`.
         let _ = d.read32(w, c, mover::queue::BASE)?;
-        d.write32(w, c, mover::queue::LEN, list.len() as u32)?;
+        d.write32(w, c, mover::queue::LEN, slots)?;
         let _ = d.read32(w, c, mover::queue::LEN)?;
         self.queued[i] = true;
         Ok(issued)
