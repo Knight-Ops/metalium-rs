@@ -154,5 +154,10 @@ fn a_stalled_stream_fails_by_name() {
                 "card {c}'s cancelled exchange said nothing"
             );
         }
+        // The senders stopped: a later replay is refused by name at once, not waited out.
+        match mesh.replay(&trace) {
+            Err(MeshError::Stopped { why }) => assert!(why.contains("sent nothing"), "{why}"),
+            other => panic!("a replay after a failed stream: {other:?}"),
+        }
     });
 }

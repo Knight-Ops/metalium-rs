@@ -25,13 +25,12 @@
 //!   2^32). The host writes LIMIT only after the entries and pieces up to it
 //!   are written and fenced (posted writes, then a read back of the last one),
 //!   so E1 never reads an entry the host has not finished writing.
-//! * LIMIT `0` is "no bound", so the host never writes it while a slot ahead
-//!   of the bound is unwritten: where `BASE + written` is 0 modulo 2^32, the
-//!   bound holds one back (`u32::MAX`) until the next advance moves past it.
-//!   The one exception is a stream's last advance, every entry written: then
-//!   no bound and a bound at its last transfer allow the same sends, since
-//!   the doorbell is never rung past it while this list is in place (the next
-//!   load waits for the end to be idle, then rewrites LIMIT).
+//! * LIMIT `0` is "no bound", so the host never writes it: where `BASE +
+//!   written` is 0 modulo 2^32, the bound holds one back (`u32::MAX`) until
+//!   the next advance moves past it, and a stream whose last transfer would be
+//!   count 0 is refused before anything is written ([`Mover::stream_start`]),
+//!   so its last bound is never 0 either. `BASE` cannot move instead: it is
+//!   the count E1 has sent, which the doorbells count against.
 //! * `LEN` and `PIECES_AT` (E1 reads both at every send) are written once, at
 //!   the start, while the end is idle (a reload's rule, [`Mover::load_entries`]).
 //!
@@ -197,14 +196,15 @@ impl QueueStream {
     }
 
     /// The bound for `written` entries: their last transfer, held one back
-    /// where that is 0 modulo 2^32 (LIMIT 0 is no bound), except a stream's
-    /// last bound (see the module).
+    /// where that is 0 modulo 2^32 (LIMIT 0 is no bound). A stream's last
+    /// transfer is never count 0 ([`ends_at_zero`], refused at its start), so
+    /// a bound held back is never its last.
     fn bound(&self) -> u32 {
         let mut n = self.base.wrapping_add(self.written);
         if self.fault == Some(StreamFault::LimitEarly) && !self.written_all() {
             n = n.wrapping_add(1);
         }
-        if n == 0 && !self.written_all() {
+        if n == 0 {
             n = u32::MAX;
         }
         n
@@ -275,6 +275,12 @@ impl QueueStream {
     }
 }
 
+/// Does a stream of `len` transfers after `issued` end at count 0 modulo 2^32,
+/// where its last bound would be LIMIT 0, no bound? Such a stream is refused.
+pub(crate) fn ends_at_zero(issued: u32, len: usize) -> bool {
+    issued.wrapping_add(len as u32) == 0
+}
+
 impl Mover {
     /// Start streaming `list` (checked, [`Mover::encode`]) from the sending
     /// end of `dir` through `ring`: as [`Mover::load_entries`] (the end idle,
@@ -309,6 +315,17 @@ impl Mover {
                 "a streamed entry has more pieces than its ring holds",
             ));
         }
+        // LIMIT is never 0 (no bound): a stream whose last transfer would be
+        // count 0 is refused here, before anything is written. The end is idle
+        // (a reload's rule, checked again as the queue is configured), so
+        // `ISSUED` is where the list will start.
+        let issued = d.read32(w, self.end(dir).0.coord(), queue::ISSUED)?;
+        if ends_at_zero(issued, list.len()) {
+            return Err(LinkError::Invalid(
+                "a stream whose last transfer would be count 0 modulo 2^32: its last \
+                 LIMIT would be 0, no bound; send one transfer outside it first",
+            ));
+        }
         let mut s = QueueStream {
             dir,
             stats: StreamStats {
@@ -335,7 +352,6 @@ impl Mover {
             .map(|(_, b)| b)
             .unwrap_or_default();
         let written = s.written;
-        let last = written == s.len();
         s.base = self.configure(
             d,
             w,
@@ -343,13 +359,9 @@ impl Mover {
             doorbell,
             ring.slots,
             (&entries, &pieces),
-            |issued| {
-                let n = issued.wrapping_add(written);
-                if n == 0 && !last {
-                    u32::MAX
-                } else {
-                    n
-                }
+            |issued| match issued.wrapping_add(written) {
+                0 => u32::MAX,
+                n => n,
             },
         )?;
         Ok(s)
@@ -531,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn the_bound_is_never_zero_until_the_last_entry_is_written() {
+    fn the_bound_is_never_zero() {
         let ring = RingShape::with_slots(4).unwrap();
         let mut s = stream(&[0; 6], ring);
         s.base = u32::MAX - 3;
@@ -542,14 +554,11 @@ mod tests {
         s.lay();
         assert!(s.written_all());
         assert_eq!(s.bound(), 2);
-        let mut s = stream(&[0; 4], ring);
-        s.base = u32::MAX - 3;
-        s.lay();
-        assert!(s.written_all());
-        assert_eq!(
-            s.bound(),
-            0,
-            "the last bound may be 0: no slot is unwritten"
-        );
+        // A stream ending at count 0 is refused at its start; one short of it
+        // and one past it are not.
+        assert!(ends_at_zero(u32::MAX - 3, 4));
+        assert!(!ends_at_zero(u32::MAX - 3, 3));
+        assert!(!ends_at_zero(u32::MAX - 3, 5));
+        assert!(!ends_at_zero(0, 0x1_0000));
     }
 }

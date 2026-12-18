@@ -1509,3 +1509,75 @@ fn each_mutation_of_the_streams_hazard_rule_is_caught() {
         });
     }
 }
+
+/// LIMIT is never written 0 (the firmware's "no bound"): a stream whose last transfer would be
+/// count 0 modulo 2^32 is refused before anything is written (LIMIT and LEN as they were), and
+/// one ending a transfer short of it, or crossing it, streams whole. Negative control: the
+/// refused list one entry shorter is accepted from the same count.
+#[test]
+fn a_stream_ending_at_count_zero_is_refused() {
+    use tt_isa::eth::mover::queue;
+    use tt_kernels::link::{Entry, RingShape};
+    in_two_chips(|a, wa, b, wb| {
+        let (src, dst, sink) = (tensix(3, 4), tensix(6, 7), tensix(2, 3));
+        let entry = |k: u32| {
+            Entry::One(Transfer {
+                src: Source::Tensix(src, 0x8_0000 + 64 * k),
+                dst: Dest::Tensix(dst, 0x8_0000 + 64 * k),
+                len: 64,
+                signal: Signal::Tensix(sink, CREDIT),
+            })
+        };
+        let mut m = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
+        let end = link(0).a.coord();
+        let start = u32::MAX - 3;
+        a.write32(wa, end, queue::ISSUED, start).unwrap();
+        a.write32(wa, end, queue::READY, start).unwrap();
+        let before = (
+            a.read32(wa, end, queue::LIMIT).unwrap(),
+            a.read32(wa, end, queue::LEN).unwrap(),
+        );
+        let ring = RingShape::with_slots(2).unwrap();
+        let four: Vec<Entry> = (0..4).map(entry).collect();
+        let list = m.encode(&four).unwrap();
+        match m.stream_start(a, wa, Dir::AToB, Doorbell::Ready, list, ring) {
+            Err(LinkError::Invalid(why)) => assert!(why.contains("count 0"), "{why}"),
+            other => panic!("a stream ending at count 0: {:?}", other.map(|s| s.len())),
+        }
+        let after = (
+            a.read32(wa, end, queue::LIMIT).unwrap(),
+            a.read32(wa, end, queue::LEN).unwrap(),
+        );
+        assert_eq!(after, before, "nothing written");
+        // The control: three entries from the same count end at u32::MAX, and stream.
+        let three: Vec<Entry> = (0..3).map(entry).collect();
+        let list = m.encode(&three).unwrap();
+        let st = m
+            .stream_start(a, wa, Dir::AToB, Doorbell::Ready, list, ring)
+            .unwrap();
+        assert_eq!(st.base(), start);
+        assert_ne!(a.read32(wa, end, queue::LIMIT).unwrap(), 0);
+    });
+    // Crossing count 0 (not ending at it) streams whole, the bound held back at the wrap.
+    in_two_chips(|a, wa, b, wb| {
+        let ring = tt_kernels::link::RingShape {
+            slots: 4,
+            pieces: 6,
+        };
+        let r = stream_through(
+            a,
+            wa,
+            b,
+            wb,
+            9,
+            Some(ring),
+            u32::MAX - 3,
+            None,
+            0,
+            Bell::All,
+        );
+        assert!(r.refused.is_none() && !r.stalled, "{r:?}");
+        assert!(r.wrong.is_empty(), "entries short: {:?}", r.wrong);
+        assert_eq!(r.signals, 9);
+    });
+}

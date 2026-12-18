@@ -700,7 +700,14 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
     region), `step290::each_mutation_of_the_streams_hazard_rule_is_caught`,
     `step291::a_streamed_trace_replays_and_a_stalled_stream_fails_by_name`. Next: the first silicon run, isolated,
     on both cards, with `Mesh::stream_stats` (min LIMIT-ahead, E1's wait at its bound); then the
-    silicon-operating-notes entry.
+    silicon-operating-notes entry. Gate `silicon_mesh_stream` (`--device all`). LIMIT is never written 0 (the
+    firmware's "no bound"): a stream whose last transfer would be count 0 is refused before anything is written
+    (`step290::a_stream_ending_at_count_zero_is_refused`; `BASE` cannot move instead, it is E1's sent count, which
+    the doorbells count against). After a failed stream the mesh refuses every exchange and replay by name
+    (`MeshError::Stopped`: open a new mesh), not by a deadline. **The ring's cost:** a streamed replay returns only
+    once its whole list is written, the host polling both senders meanwhile instead of overlapping other work, and
+    each sender's refills cost ~1 ms of host writes a replay (estimate, ttsim). Prefill chunks replay often, so the
+    first silicon run measures both against the replay's time.
 
 ## Parked or decided against
 

@@ -852,6 +852,11 @@ fn a_streamed_trace_replays_and_a_stalled_stream_fails_by_name() {
                 );
             }
             probe_stream(None, None, 0);
+            // The senders stopped: a later replay is refused by name at once, not waited out.
+            match mesh.replay(&trace) {
+                Err(MeshError::Stopped { why }) => assert!(why.contains("sent nothing"), "{why}"),
+                other => panic!("a replay after a failed stream: {other:?}"),
+            }
         })
     };
     run(0);

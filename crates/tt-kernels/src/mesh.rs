@@ -67,9 +67,17 @@ pub enum MeshError {
     /// its cards ran: card `card`'s sender stopped short of its transfers
     /// (`why`). Both cards' exchange waits were cancelled ([`STREAM_ABORT`]),
     /// so their syncs report it rather than wait out their deadlines; the
-    /// mesh's senders are not usable after it.
+    /// mesh's senders are not usable after it ([`MeshError::Stopped`]).
     Stream {
         card: usize,
+        why: String,
+    },
+    /// The mesh's senders stopped at a failed streamed replay (`why`, its
+    /// [`MeshError::Stream`]): an E1 was left with its doorbell ahead of what
+    /// it sent, so every exchange, replay and settle is refused at once rather
+    /// than wait out a deadline. Open a new mesh ([`Mesh::new`]) to exchange
+    /// again.
+    Stopped {
         why: String,
     },
 }
@@ -93,6 +101,11 @@ impl std::fmt::Display for MeshError {
             MeshError::Stream { card, why } => {
                 write!(f, "card {card}'s streamed sender list: {why}")
             }
+            MeshError::Stopped { why } => write!(
+                f,
+                "the mesh's senders stopped at a failed streamed replay ({why}): open a new \
+                 mesh (Mesh::new) to exchange again"
+            ),
         }
     }
 }
@@ -170,6 +183,9 @@ pub struct Mesh<T: Transport> {
     /// What each sender's stream saw in the last replay that streamed its
     /// list ([`Mesh::stream_stats`]).
     streamed: [Option<StreamStats>; 2],
+    /// Why the senders stopped, after a streamed replay failed
+    /// ([`MeshError::Stopped`]): `None` while they are usable.
+    stopped: Option<String>,
     /// The thread that runs card 1's half of [`Mesh::each_card`], started
     /// on its first use on silicon and kept for the mesh's life: a thread
     /// spawned a call cost ~0.07-0.1 ms (run `1795972743`).
@@ -370,6 +386,7 @@ impl<T: Transport> Mesh<T> {
             loaded: [None, None],
             next_trace: 0,
             streamed: [None, None],
+            stopped: None,
             worker: None,
         })
     }
@@ -383,6 +400,7 @@ impl<T: Transport> Mesh<T> {
     /// (its E1 has read every source), so its list may be reloaded and the
     /// sources freed.
     fn settle_sender(&mut self, s: usize) -> Result<()> {
+        self.usable()?;
         let (c, m) = (&mut self.cards[s], &self.movers[s]);
         let link = m.link();
         let end = if s == 0 { link.a } else { link.b };
@@ -395,6 +413,15 @@ impl<T: Transport> Mesh<T> {
             c.rung,
         )?;
         Ok(())
+    }
+
+    /// Refused once the senders stopped at a failed streamed replay
+    /// ([`MeshError::Stopped`]).
+    fn usable(&self) -> Result<()> {
+        match &self.stopped {
+            Some(why) => Err(MeshError::Stopped { why: why.clone() }),
+            None => Ok(()),
+        }
     }
 
     /// Wait until both senders have sent everything rung so far: then every
@@ -556,6 +583,7 @@ impl<T: Transport> Mesh<T> {
     /// ring-and-wait op for `lists` (card `s`'s sends in `lists[s]`), card
     /// `c`'s op described by `descs[c]`.
     fn run_exchange(&mut self, lists: &[Vec<Entry>; 2], descs: [OpDesc; 2]) -> Result<()> {
+        self.usable()?;
         // A planned capture whose plan stopped queues no op more (`Session::plan_stopped`), and
         // its end refuses it: its card would never ring, the other card's transfers would wait
         // out their deadline, and the other card's op would wait for arrivals that never come. So
@@ -916,6 +944,7 @@ where
     /// after card 0 and every exchange waited for it (the data-parallel
     /// lane's meter, MNIST's 0.435-ms replay issue).
     pub fn replay(&mut self, t: &MeshTrace) -> Result<()> {
+        self.usable()?;
         let mut streams: [Option<QueueStream>; 2] = [None, None];
         for s in 0..2 {
             let list = &t.captured.lists[s];
@@ -952,6 +981,7 @@ where
         let streamed = match streamed {
             Err(e) if streams.iter().any(Option::is_some) => {
                 self.abort_exchanges();
+                self.stopped = Some(e.to_string());
                 Err(e)
             }
             _ => Ok(()),
