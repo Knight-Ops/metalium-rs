@@ -50,7 +50,12 @@ You are running a two-tier performance loop for Inkling 2 Mini on `metalium-rs`.
       - **A screen cannot measure** the exchange between the cards; how the experts are split (placement, `down`'s halves, balance); BFP8 expert products (another format's unpacking, block choices and fidelity: grouped experts, expert reads); memory fit (one card holds every expert and its traces, so a different shape fits or binds); and shares (each card does twice the expert work, so a gain outside the experts reads smaller as a percentage than on two cards).
       - **Confirm on `two`** (BFP8, `tp:0,1`): every kept screen, batched (one ABBA, everything on against everything off); and, with no screen first, anything that touches the experts, a weight format, the cards' exchange or memory fit. A screen within 0.5 points of the 1% kill line or of the 0.5% regression line is confirmed on `two` before it is killed or kept. A screen clearly under the line (below +0.5%) and outside that list is killed on the screen alone.
       - **Two cards decide** a landing and the scoreboard: their rows come from `two` with no other job on either card. `step278_inkling` still checks one card's correctness.
-      - **Fit** (dummy cards, before relying on a screen shape): the plan of `inkling_traced_generation` with `TT_TOPOLOGY=0`, BFP4 experts, the shape's chunk rows and cache, no capture refused. Record the shapes checked here.
+      - **Fit** (dummy cards, before relying on a screen shape): the plan of `inkling_traced_generation` with `TT_TOPOLOGY=0`, BFP4 experts, the shape's chunk rows and cache, no capture refused (a "capture refused: scattered" note is the capture's retry after clearing
+        unprotected programs, and the trace is kept). Record the shapes checked here. Checked 2026-12-18 on 5858a801
+        (dummy, one card, BFP4 experts, cache 1,024, decode traces Step(64) and Step(1024)): 32-row chunks (chunk
+        trace 0.96 GB of GDDR, programs max 370), 128 rows (2.42 GB, 432) and 512 rows (7.27 GB, programs max 8,344:
+        that chunk's programs overflow the busiest units' program cache, so a 512-row screen measures their restores
+        too). All three fit; one card needs no E1 list, so 512 rows screens before the streamed ring lands.
     - **B A first.** `$L abba` stops after B A when the delta is at least `ab_margin_ms` (0.3 ms) from the kill and regression lines; near a line it runs A B too.
     - **Prefill in the same runs:** both arms with `TT_GEN_PREFILLS`, no separate prefill ABBA.
     - **One probe per item at most,** and only where it is much cheaper than building the item; no separate ceiling run once a mechanism probe exists.
