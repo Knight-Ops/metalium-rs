@@ -1113,6 +1113,20 @@ Then **program room** (6.13c): a chunk trace must fit 245,760 B a unit; `Chunk{1
 warm-ups against 60 ms traced). The meter at 64 / 128 / 256 rows names what grows with rows; shrink those programs,
 or restore programs mid-replay (6.10's (c)).
 
+**6.13c (c) built, 2026-12-18 (tt-kernels only, unmerged worktree; ttsim and dummy plans, no card run yet):**
+program segments (`Session::set_program_segments`, on by default). Where a capture's own programs fill a unit, the
+capture unprotects them and begins a segment instead of refusing; from there on, each program a kernel runs that a
+replay will not have left in the cache at that point is copied back by a B-mover `READ` in the unit's stream, from
+the trace's program store, before the list that runs it (every earlier kernel there has finished: a list ends with
+a `KERNEL` or a region's `KERNEL_WAIT`; `LAUNCH`/`KERNEL` wait for B's reads). A replay restores the first segment's
+programs before it begins, and the host's cache model then takes the stream's copies in order
+(`ProgramCache::restore_queued`: what they evict is fenced until the unit drains). Traces that fit are entry for
+entry as before (digests of step39 and of Qwen4 `Step(64)`, `Step(2048)`, `Chunk{32}` unchanged). Qwen4 four
+layers, `Chunk{128, 2048}` on the dummy cards: kept unspread after one scattered retake, 64 copies of 55,032 B a
+replay on units 0-3 (15-19 copies, 13-16 KB a unit), `entries_max` 262,484. Gate: `step354_program_segments`.
+Open: silicon (card 0), the copies' cost a replay, and whether crowded captures that fit spread (6.9) should still
+be taken spread first (with segments on they are kept segmented instead).
+
 **Target, revised the same day** (the owner: 20 s before a response is absurd in any use case). The floor is
 compute: ~3B active parameters a token, ~48 TFLOP for 8,000 tokens; at our measured 25-70 TFLOPS a card for prefill
 products (tt-metal-parity.md W1), two cards, ~0.4-1 s. **Milestone: 8,000 tokens in ~2-3 s (>= 3,000 tokens/s, the

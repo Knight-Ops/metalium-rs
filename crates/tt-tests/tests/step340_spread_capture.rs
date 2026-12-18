@@ -10,7 +10,11 @@
 //! - **Spread moves programs off unit 0.** With the full cache, the trace dealt spread holds fewer
 //!   program bytes on unit 0 than dealt from unit 0.
 //! - **Refused typed, then fits.** With unit 0's cache cut to between the two, the capture dealt
-//!   from unit 0 is refused as crowded (the control), and dealt spread it is kept.
+//!   from unit 0 is refused as crowded (the control) with program segments off
+//!   (`Session::set_program_segments(false)`), and dealt spread it is kept.
+//! - **Or kept segmented.** With program segments on (the default), the same capture dealt from
+//!   unit 0 is kept: unit 0's stream copies back the programs its later segments run
+//!   (`step354_program_segments`), its run and replays the ops run fresh, bit for bit.
 //! - **Same bits.** Both kept traces, their capture's own run and replays over new inputs, are the
 //!   ops run fresh, bit for bit.
 
@@ -186,12 +190,18 @@ fn a_capture_crowding_unit_0_is_refused_typed_and_fits_spread_bit_for_bit() {
         // crowded, and spread it is kept.
         let limit = (spread + from_0) / 2;
         s.limit_unit_program_cache(0, limit).unwrap();
+        s.set_program_segments(false);
         match captured(s, &w, &x, &z, false, &inputs) {
             Err(TensorError::Trace(TraceError::ProgramsCrowded(why))) => {
                 println!("dealt from unit 0 in {limit} bytes: refused, {why}")
             }
             other => panic!("dealt from unit 0 in {limit} bytes, expected crowded: {other:?}"),
         }
+        s.set_program_segments(true);
+        let segmented = captured(s, &w, &x, &z, false, &inputs).unwrap();
+        println!(
+            "dealt from unit 0 in {limit} bytes with program segments: kept, holds {segmented}"
+        );
         let kept = captured(s, &w, &x, &z, true, &inputs).unwrap();
         println!("dealt spread in {limit} bytes: kept, unit 0 holds {kept}");
         assert!(kept <= limit, "unit 0 holds what fits its cut cache");

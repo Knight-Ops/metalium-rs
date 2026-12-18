@@ -272,6 +272,69 @@ fn relative_error(c: Case, x: &[Vec<f32>; 6], card: &(Vec<f32>, Vec<f32>)) -> (f
     (eo, es)
 }
 
+/// A measurement, not a gate (compute-bound-prefill Q3): the WY form with every product in
+/// `MatmulMode::Accurate` (integer slices on the Matrix Unit, no group-adder rounding), at blocks of
+/// 16, 32 and 64 over 64 tokens at Qwen4's head shape, keys alike to several degrees, beside the
+/// token-at-a-time op and the fast products at 16. Does a block of 64 come within the token op's
+/// error once the products don't round each group of 8 to 10 bits?
+#[test]
+#[ignore = "measurement probe: cargo test -p tt-tests --test step341_chunkwise_delta_rule probe_accurate -- --ignored --nocapture"]
+fn probe_accurate_products_at_large_blocks() {
+    with_device(config(), |d| {
+        let c = Case {
+            t: 64,
+            fed: 61,
+            ..CASES[1]
+        };
+        let Case {
+            vh, kh, kd, vd, t, ..
+        } = c;
+        for mix in [0.0f32, 0.5, 0.8, 0.95] {
+            let x = alike_inputs(c, 78, mix);
+            let [s, q, k, v, g, beta] = &x;
+            let up = |s: &[f32]| upload(s, [1, vh, kd, vd], &d);
+            let (q4, k4, v4) = (
+                upload(q, [1, t, kh, kd], &d),
+                upload(k, [1, t, kh, kd], &d),
+                upload(v, [1, t, vh, vd], &d),
+            );
+            let (g3, b3) = (upload(g, [1, t, vh], &d), upload(beta, [1, t, vh], &d));
+            let decay = g3.clone().exp();
+            let (o, st) = burn_tt::delta_rule(&up(s), &q4, &k4, &v4, &decay, &b3)
+                .expect("the one-op rule takes Qwen4's head shape");
+            let token = relative_error(c, &x, &(host(o), host(st)));
+            println!(
+                "MEASURE keys alike {mix}: token op: outputs {:.2e}, state {:.2e}",
+                token.0, token.1
+            );
+            let fast = relative_error(c, &x, &on_card(c, &x, 16, &d));
+            println!(
+                "MEASURE keys alike {mix}: WY 16 fast: outputs {:.2e}, state {:.2e}",
+                fast.0, fast.1
+            );
+            for block in [16usize, 32, 64] {
+                let mut st = up(s);
+                let o = burn_tt::accurate_matmul(|| {
+                    tt_models::qwen35::delta_rule_chunkwise(
+                        &mut st,
+                        q4.clone(),
+                        k4.clone(),
+                        v4.clone(),
+                        g3.clone(),
+                        b3.clone(),
+                        block,
+                    )
+                });
+                let e = relative_error(c, &x, &(host(o), host(st)));
+                println!(
+                    "MEASURE keys alike {mix}: WY {block} accurate: outputs {:.2e}, state {:.2e}",
+                    e.0, e.1
+                );
+            }
+        }
+    });
+}
+
 /// A measurement, not a gate: the card's error against the exact rule for the token-at-a-time op,
 /// the WY form at blocks of 16, 8, 4 and 2, and at 8 with each product split (`a = hi + lo`, `hi`
 /// 8 significant bits, `a b ~ hi_a hi_b + lo_a hi_b + hi_a lo_b`), keys alike to several degrees.

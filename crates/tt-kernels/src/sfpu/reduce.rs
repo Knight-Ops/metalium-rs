@@ -1028,6 +1028,25 @@ pub fn products_requirements(kq: usize) -> Requirements {
     req
 }
 
+/// [`products_requirements`] with a running-sum slot for each of `lanes` columns of `x` a job
+/// carries between its chunks ([`crate::tensor::sum_products_columns`] at many columns): the
+/// matrix's and column's halves as there, `lanes` accumulator slots in place of the two.
+pub fn products_lanes_requirements(kq: usize, lanes: usize) -> Requirements {
+    let mut req = Requirements::new(1);
+    let align = tt_isa::dram::ALIGN;
+    req.scratch("products matrix", 2 * kq as u64 * TILE_SLOT, align, 0..1);
+    req.scratch("products column", 2 * kq as u64 * TILE_SLOT, align, 0..1);
+    req.scratch(
+        "products prior",
+        lanes.max(2) as u64 * TILE_SLOT,
+        align,
+        0..1,
+    );
+    req.scratch("reduce outputs", TILE_SLOT, align, 0..1);
+    declare_semaphores(&mut req);
+    req
+}
+
 /// Where [`products_requirements`] were placed: half `h`'s matrix and column slots and its prior
 /// accumulator, the output's slot, the semaphores.
 #[derive(Clone, Debug)]
@@ -1086,14 +1105,15 @@ const PRODUCT_PRIOR_GPR: u32 = 42;
 /// ([`accumulate_products_in_order`]) staged in half `h` of `layout`: input `n` is the matrix's
 /// tile at slot `n` of the half (unpacked to `A_ROW`) and the column's tile `n` (to `B_ROW`),
 /// both unpacked before the math takes it; with `prior`, a first input before them, the
-/// accumulator at `layout.prior_at[h]` ([`products_prior`]'s program, which is `inputs[0]`). The
+/// accumulator at that address ([`products_prior`]'s program, which is `inputs[0]`). The
 /// accumulator goes to `pack_at`: the output's slot after the last chunk (`finish` run first),
-/// the other half's prior slot after any other (`finish` empty: the accumulator as it lies).
+/// the next chunk's prior slot after any other (`finish` empty: the accumulator as it lies),
+/// which may be the prior's own slot (the prior is unpacked before the math packs).
 /// `inputs` as [`roles_code`]'s: a first, a middle repeated, a last.
 pub fn roles_products(
     layout: &ProductsLayout,
     h: usize,
-    prior: bool,
+    prior: Option<u64>,
     tiles: &[[u64; 2]],
     pack_at: u64,
     inputs: &[Vec<Instruction>],
@@ -1121,7 +1141,11 @@ pub fn roles_products(
     let mut words = ConfigWords::new();
     tile_unpack_config(&mut words, layout.w_at[h]);
     unpack.extend(config_program(&words));
-    assert_eq!(tiles.len() + prior as usize, per, "an input a tile pair");
+    assert_eq!(
+        tiles.len() + prior.is_some() as usize,
+        per,
+        "an input a tile pair"
+    );
     // Each input's two tiles where its chunk's reads landed them (`tensor::sum_products_rows`
     // groups a chunk's reads by channel, so a tile's slot is not its row's): one absolute address
     // a tile, the role unrolled (a few instructions an input).
@@ -1131,9 +1155,9 @@ pub fn roles_products(
         p.extend(set_gpr(gpr, tile_base_units(at)).unwrap());
         p.extend(unpack_datums_to_dst_gpr(gpr, None, TILE_DATUMS, row));
     };
-    if prior {
+    if let Some(prior_at) = prior {
         unpack.extend(sync::take(s.consumed, Before::UNPACKER));
-        read(&mut unpack, PRODUCT_PRIOR_GPR, layout.prior_at[h], A_ROW);
+        read(&mut unpack, PRODUCT_PRIOR_GPR, prior_at, A_ROW);
         unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
     }
     for &[w, x] in tiles {

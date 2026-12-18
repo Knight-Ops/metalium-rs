@@ -2828,7 +2828,8 @@ fn inkling_traced_generation() {
 /// gate runs it or on `burn_tt::Tt` (`TT_GEN_FUSION=1`). Traces built as the gate builds them
 /// (`Shapes::new(64, &[8, 16])`, capture reuse on); then `TT_GEN_SAMPLES` greedy runs (default 3)
 /// of 32 tokens from the prompt set's first prompt, every step past each run's first timed;
-/// `TT_GEN_PREFILLS` prefills of 56 tokens.
+/// `TT_GEN_PREFILLS` prefills of `TT_GEN_PREFILL_LEN` tokens (default 56; a comma list for
+/// several lengths).
 ///
 /// **Long contexts:** `TT_GEN_MAX_LEN` positions (default 64) in chunks of `TT_GEN_CHUNKS`
 /// (default `8,16`), chunks attending to 64, 128, ... positions as decode steps do (none past 64
@@ -2947,15 +2948,24 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
             "host",
             Stats::of(steps),
         );
-        // `TT_GEN_PREFILLS=n`: n prefills of a 56-token prompt (the prompt set's tokens end to
-        // end; chunks of 16 and 8 in the 64-position cache), each timed to its first token.
+        // `TT_GEN_PREFILLS=n`: n prefills of a `TT_GEN_PREFILL_LEN`-token prompt (default 56: the
+        // prompt set's tokens end to end, repeated; chunks of 16 and 8 in the 64-position cache),
+        // each timed to its first token. Several lengths ("56,1016") are each their own prefills.
         let prefills: usize = std::env::var("TT_GEN_PREFILLS").map_or(0, |v| v.parse().unwrap());
-        if prefills > 0 {
+        for &prefill_len in list(env("TT_GEN_PREFILL_LEN", "56"))
+            .iter()
+            .filter(|_| prefills > 0)
+        {
+            assert!(
+                prefill_len < max_len,
+                "a {prefill_len}-token prompt and its token in {max_len} positions (TT_GEN_MAX_LEN)"
+            );
             let prompt: Vec<i32> = CASES
                 .iter()
                 .flat_map(|c| c.prompt.iter().chain(c.continuation))
                 .copied()
-                .take(56)
+                .cycle()
+                .take(prefill_len)
                 .collect();
             let first: Vec<f64> = (0..prefills)
                 .map(|_| {
@@ -2964,7 +2974,7 @@ fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &s
                 })
                 .collect();
             report(
-                &format!("{name}, prefill of 56 tokens, traced"),
+                &format!("{name}, prefill of {prefill_len} tokens, traced"),
                 "ms",
                 "host",
                 Stats::of(first),

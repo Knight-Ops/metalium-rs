@@ -359,7 +359,9 @@ mod products {
     /// ([`Session::sum_products_columns`], `x` the hidden rows transposed), each column's sums bit
     /// for bit its own composition: Qwen4's router (`[2048, 256]`, a chunk's 16 rows) and
     /// Inkling's shape, then ragged ones, one column, and more columns than a tile holds (column
-    /// 32 on, `x`'s second tile column).
+    /// 32 on, `x`'s second tile column). `[800, 40]` by 70 takes the many-column jobs
+    /// (`tensor::sum_products_lanes`) with two chunks, three `x` tile columns (the last ragged) and
+    /// more jobs than units, so a unit's queue runs several of them in one stream.
     #[test]
     fn each_column_s_scores_are_the_composition_bit_for_bit() {
         with_session(|s| {
@@ -368,6 +370,7 @@ mod products {
                 (H, EXPERTS, 8, 1),
                 (100, 40, 5, 3),
                 (1000, 72, 34, 2),
+                (800, 40, 70, 1),
                 (2048, 256, 1, 4),
             ] {
                 let (composed, joined) = columns(s, rows, cols, n, wp);
