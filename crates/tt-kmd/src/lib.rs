@@ -102,6 +102,8 @@ pub struct TlbReservation {
 /// Open a device node read-write and refuse a driver whose ioctl ABI is not the
 /// one `abi` describes.
 fn open_checked(path: &Path) -> Result<File, TransportError> {
+    #[cfg(feature = "dev-lock")]
+    held_card_only(path, std::env::var("TT_LOCK_CARD").ok().as_deref())?;
     let fd = File::options().read(true).write(true).open(path)?;
     let info = ioctl::get_driver_info(fd.as_fd())?;
     if info.driver_version != PINNED_API_VERSION {
@@ -115,6 +117,27 @@ fn open_checked(path: &Path) -> Result<File, TransportError> {
         ))));
     }
     Ok(fd)
+}
+
+/// Dev-only (`dev-lock`, which tt-tests enables and no shipped crate does): refuse a device node
+/// other than the one card a single-card lock holds: the shared hosts' card
+/// lock (`tt-lock.sh 0|1|all`) exports `TT_LOCK_CARD`, and a job holding one card while another job
+/// holds the other must never open it (a two-card bench, a mesh test that ignores `--device`). Unset
+/// or `all`, every node opens as before.
+#[cfg(any(feature = "dev-lock", test))]
+fn held_card_only(path: &Path, lock: Option<&str>) -> Result<(), TransportError> {
+    let Some(card) = lock.filter(|l| *l != "all") else {
+        return Ok(());
+    };
+    let node = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if node == card {
+        return Ok(());
+    }
+    Err(TransportError::Io(std::io::Error::other(format!(
+        "{} refused: this job holds card {card} only (TT_LOCK_CARD={card}); a job that opens \
+         another card runs under the lock of every card (tt-lock.sh all)",
+        path.display()
+    ))))
 }
 
 /// A driver file descriptor held only for its crash-cleanup write.
@@ -490,5 +513,26 @@ impl Transport for Kmd {
 
     fn chip(&self) -> ChipId {
         self.chip
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    /// A single-card lock opens its own card's node only; `all` and no lock open any.
+    #[test]
+    fn a_single_card_lock_opens_only_its_card() {
+        let n = |i: u16| Path::new(DEV_DIR).join(i.to_string());
+        assert!(held_card_only(&n(0), Some("0")).is_ok());
+        assert!(held_card_only(&n(1), Some("1")).is_ok());
+        let e = held_card_only(&n(1), Some("0")).unwrap_err().to_string();
+        assert!(
+            e.contains("/dev/tenstorrent/1 refused") && e.contains("card 0 only"),
+            "{e}"
+        );
+        assert!(held_card_only(&n(0), Some("1")).is_err());
+        assert!(held_card_only(&n(1), Some("all")).is_ok());
+        assert!(held_card_only(&n(1), None).is_ok());
     }
 }

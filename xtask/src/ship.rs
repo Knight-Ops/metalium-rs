@@ -141,14 +141,37 @@ pub fn check_no_sim_in_ship() -> Result<(), String> {
                 violations.push(format!("{crate_name} depends on {name}"));
             }
         }
+        // tt-kmd's `dev-lock` (a shared lab host's card lock, read from the environment) is tt-tests'
+        // alone: a shipped build must not refuse a device for a lab's convention.
+        let features = Command::new("cargo")
+            .args([
+                "tree",
+                "--package",
+                crate_name,
+                "--edges",
+                "normal,features",
+                "--prefix",
+                "none",
+            ])
+            .current_dir(&root)
+            .output()
+            .map_err(|e| format!("could not run cargo tree: {e}"))?;
+        if String::from_utf8_lossy(&features.stdout)
+            .lines()
+            .any(|l| l.starts_with("tt-kmd feature \"dev-lock\""))
+        {
+            violations.push(format!("{crate_name} enables tt-kmd's dev-lock"));
+        }
     }
 
     if violations.is_empty() {
-        println!("ok: no shippable crate depends on the simulator binding");
+        println!(
+            "ok: no shippable crate depends on the simulator binding or enables tt-kmd's dev-lock"
+        );
         Ok(())
     } else {
         Err(format!(
-            "the simulator binding leaked into a shippable crate:\n  {}",
+            "a dev-only dependency or feature leaked into a shippable crate:\n  {}",
             violations.join("\n  ")
         ))
     }

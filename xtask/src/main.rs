@@ -55,6 +55,7 @@ fn main() -> ExitCode {
         Some("silicon") => silicon::run(args),
         Some("conformance") => conformance::run(args),
         Some("bench") => silicon::bench(args),
+        Some("card-reset") => silicon::card_reset(args),
         Some("bench-diff") => bench_diff::run(args),
         Some("plan") => plan::run(args),
         Some("plan-diff") => plan::diff(args),
@@ -128,6 +129,8 @@ tasks:
   bench [options]         the firmware benchmarks on silicon (release, ignored
                           tests included), collected into target/silicon/bench/;
                           `cargo xtask bench --help`
+  card-reset [--dry-run]  reset the cards the job's card lock holds (TT_LOCK_PCI,
+                          set by tt-lock.sh 0|1|all) and no other
   bench-diff <before.jsonl> <after.jsonl>
                           two bench collections side by side, each result's
                           ratio and whether it moved past its own spread
