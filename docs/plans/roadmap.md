@@ -693,14 +693,17 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
     entries and 1845 pieces`, 49,200 of 49,152 bytes) reached burn-fusion's thread as 421 panics, not as an error
     `TracedGenerator::new` returns. Return it by name; then split such a trace's exchanges over several lists, which
     lifts Inkling's two-card context.
-    **2026-12-18, built on ttsim, silicon not run (branch `inkling/e1-ring`):** a trace's sender list the region does
+    **2026-12-18, done on cards 0 and 1 (branch `inkling/e1-ring-main`):** a trace's sender list the region does
     not hold is no longer refused but **streamed** through it as a ring (`link::QueueStream`, `Mesh::replay`; the
     hazard rule in `link/stream.rs`): 512-row two-card Inkling (~90 KB against 48 KB, refused at exchange 27 on
     5858a801). Gates `step290::a_list_several_times_the_region_streams_through_its_ring` (3,000 entries, 3.1x the
     region), `step290::each_mutation_of_the_streams_hazard_rule_is_caught`,
-    `step291::a_streamed_trace_replays_and_a_stalled_stream_fails_by_name`. Next: the first silicon run, isolated,
-    on both cards, with `Mesh::stream_stats` (min LIMIT-ahead, E1's wait at its bound); then the
-    silicon-operating-notes entry. Gate `silicon_mesh_stream` (`--device all`). LIMIT is never written 0 (the
+    `step291::a_streamed_trace_replays_and_a_stalled_stream_fails_by_name`. **On silicon** (`silicon_mesh_stream`,
+    `--device all`, runs `1797634396`, `1797634447`): bit for bit on both cards through a 4-slot ring (E1 dry at
+    most 18.3 us a list) and a 2,000-exchange list's 307-slot ring (50 entries ahead, no stall); a stalled stream
+    fails by name after 10 s ([silicon-operating-notes.md](../learnings/silicon-operating-notes.md), "E1's sender
+    list streamed through its region as a ring"). Still to measure: the ring's host cost against a 512-row two-card
+    replay (held until the 512-row card hang is understood). LIMIT is never written 0 (the
     firmware's "no bound"): a stream whose last transfer would be count 0 is refused before anything is written
     (`step290::a_stream_ending_at_count_zero_is_refused`; `BASE` cannot move instead, it is E1's sent count, which
     the doorbells count against). After a failed stream the mesh refuses every exchange and replay by name
