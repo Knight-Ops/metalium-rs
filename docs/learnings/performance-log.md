@@ -12,6 +12,8 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: prefill chunk traces folded by layer, killed](#inkling-2-mini-prefill-chunk-traces-folded-by-layer-killed-2026-12-18-cards-0-and-1) | 2026-12-18 | trace item 2: one body a layer kind, called with patched registers; prefill +1.6%, decode +3.1% at 32-row chunks; killed |
+| [Inkling 2 Mini: D1, a repack's single-word copies folded into strided copies, kept; repeated copies killed](#inkling-2-mini-d1-a-repacks-single-word-copies-folded-into-strided-copies-kept-repeated-copies-killed-2026-12-18-cards-0-and-1) | 2026-12-18 | trace item 3: strided repack copies (host only), prefill -7.7%, decode -2.9%; the repeated copy record killed |
 | [Inkling 2 Mini: slice 10, attention's piecewise work out of the prefill trace, kept](#inkling-2-mini-slice-10-attentions-piecewise-work-out-of-the-prefill-trace-kept-2026-12-17-cards-0-and-1) | 2026-12-17 | the position bias as a band, the flash combine over the blocks as they lie, the block residual without per-position products: prefill -33.4% at 1,016 tokens (19.03 s), decode +0.04%, the build -61% |
 | [Inkling 2 Mini: slice 9, prefill experts grouped by expert, first measure](#inkling-2-mini-slice-9-prefill-experts-grouped-by-expert-first-measure-2026-12-17-cards-0-and-1) | 2026-12-17 | grouped at 32-row chunks: prefill -7.1% at 1,016 tokens, decode unchanged, the build 6.5x |
 | [Qwen4-35B-A3B: the long-context baseline](#qwen4-35b-a3b-the-long-context-baseline-2026-12-16-cards-0-and-1) | 2026-12-16 | decode and prefill at 1,024 / 3,968 / 8,000 tokens; where the added time goes |
@@ -553,6 +555,39 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: prefill chunk traces folded by layer, killed (2026-12-18, cards 0 and 1)
+
+Trace item 2 (owner 2026-12-18: "build now", no spec). A prefill chunk trace's layers were cut at `layer_starts`,
+grouped by kind, and stored as one body a kind; the chunk called each layer's body (`CALL_LAYER`, op `0x4F`) with
+up to 448 patched registers, 64 words of patches a 64-entry chunk. Decode stayed flat (failed-approaches row
+"Layer sub-traces"). Branch `trace/chunk-layers` (`3964cb6a`, never merged; its plan
+`docs/plans/inkling-codesign-loop/trace-chunk-layers.md` there), probe `TT_PROBE_FOLD_LAYERS`.
+
+Every kind folded (none refused for registers, layout or a call): a 48-layer chunk trace keeps ~2.7M of its ~3.6M
+layered entries in bodies, about 825 to 404 MB of chunk traces a card. Performance contract, BFP8 experts,
+`tp:0,1`, a 1,024 cache, 32-row chunks, 64 decode steps, 2 warmups and 9 samples an arm, both arms reading the same
+18 block choices. Tokens identical.
+
+| | Flat | Folded | Folded against flat |
+|---|--:|--:|--:|
+| fold-ab2 (`fdd8b717`), 1,016-token prefill | 17,155 / 17,152 ms | 17,702 / 17,705 | +3.2% |
+| fold-ab2, decode step | 57.01 / 57.16 ms | 59.96 / 60.07 | +5.2% |
+| fold-ab3 (`3964cb6a`), 504-token prefill | 8,567.4 / 8,564.6 ms | 8,702.0 / 8,701.1 | +1.6% |
+| fold-ab3, 1,016-token prefill | 17,128.3 / 17,125.2 ms | 17,399.6 / 17,398.0 | **+1.6%** |
+| fold-ab3, decode step | 56.978 / 56.815 ms | 58.635 / 58.637 | **+3.1%** |
+
+Runs: fold-ab2 B A A B `1797582424`-`1797584158`; fold-ab3 B A A B `1797598818`, `1797599408`, `1797599981`,
+`1797600560`.
+
+- **Why it costs:** a body's entries are fetched once a layer as before, and each 64-entry chunk adds its patch
+  block. fold-ab2 also lost B's read-ahead: the first chunk of each pair was read ahead, but its patch block was then
+  fetched in a blocking round trip. `3964cb6a` reads the block ahead beside the chunk (`LAYER_BLOCK_AHEAD`), which
+  halved the cost but left it above the 0.5% line. Decode pays as well (+3.1%), though both arms run one build and
+  the decode trace is flat in both: what of the folded prefill slows the next decode steps was not found.
+- **Killed.** The size saving is real, but nothing is bound by chunk-trace size at 32-row chunks today. Retry only if
+  GDDR trace size or the host's capture limits the chunk or the cache, and only with patches that cost B no fetch of
+  their own (registers resolved at store time, or patches inside the chunk's own entries).
 
 ## Inkling 2 Mini: D1, a repack's single-word copies folded into strided copies, kept; repeated copies killed (2026-12-18, cards 0 and 1)
 
