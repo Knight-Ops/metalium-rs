@@ -12,3 +12,8 @@ license.workspace = true
 tt-isa.workspace = true
 tt-device.workspace = true
 libc.workspace = true
+
+[features]
+# Dev-only: refuse to open another card's node under a shared host's single-card lock
+# (`TT_LOCK_CARD`, set by its tt-lock.sh). Enabled by tt-tests, never by a shipped crate.
+dev-lock = []

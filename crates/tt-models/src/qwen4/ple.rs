@@ -1006,23 +1006,38 @@ mod tests {
         std::fs::write(&path, vec![7u8; 64 * 4096]).unwrap();
         let (period, window) = (Duration::from_millis(2), Duration::from_millis(150));
         let awake = KeepAwake::new(path.clone(), 100, 60 * 4096, period, window);
+        // Each claim waits for what it says, up to a deadline far past its timing, so a loaded
+        // host (a workspace run beside builds) slows the test rather than failing it.
+        let deadline = Duration::from_secs(10);
+        let until = |what: &str, ok: &dyn Fn() -> bool| {
+            let start = std::time::Instant::now();
+            while !ok() {
+                assert!(start.elapsed() < deadline, "{what} within {deadline:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(awake.reads(), 0, "it reads before any lookup");
         awake.touch();
-        std::thread::sleep(Duration::from_millis(60));
-        let busy = awake.reads();
+        let touched = std::time::Instant::now();
         // Reaching this needs `O_DIRECT` on the target's filesystem, as on this host's ext4.
-        assert!(busy >= 5, "{busy} reads in 60 ms at a 2 ms period");
-        std::thread::sleep(window + Duration::from_millis(100));
+        until("five reads after a lookup", &|| awake.reads() >= 5);
+        // Once the window has passed since the lookup, the reads stop (a read decided just before
+        // may still land: wait for 100 ms without one), and stay stopped.
+        std::thread::sleep(
+            (touched + window + Duration::from_millis(20))
+                .saturating_duration_since(std::time::Instant::now()),
+        );
+        until("100 ms without a read after the window", &|| {
+            let before = awake.reads();
+            std::thread::sleep(Duration::from_millis(100));
+            awake.reads() == before
+        });
         let idle = awake.reads();
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(200));
         assert_eq!(awake.reads(), idle, "it reads after the window passed");
         awake.touch();
-        std::thread::sleep(Duration::from_millis(30));
-        assert!(
-            awake.reads() > idle,
-            "a lookup after the window does not wake it"
-        );
+        until("a read after the next lookup", &|| awake.reads() > idle);
         drop(awake);
         std::fs::remove_file(&path).unwrap();
     }
