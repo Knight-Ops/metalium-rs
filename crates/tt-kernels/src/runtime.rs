@@ -380,6 +380,14 @@ pub(crate) fn word_bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
+/// The setup run's program for `kernel` whatever the tile holds: what
+/// [`Resident::pending_setup`] gives where the tile holds none of its semaphores. For a linked op's
+/// placement ahead of its queueing (`Session::place_linked`), which cannot know what the tile will
+/// hold by then.
+pub fn setup_program(kernel: &Kernel<'_>) -> Result<Option<Vec<Instruction>>, RunError> {
+    Ok(assemble(kernel)?.0)
+}
+
 /// The setup program (for a concurrent schedule) and thread 0's program, with
 /// the `Dst` clear in front of whichever runs first.
 #[allow(clippy::type_complexity)]
