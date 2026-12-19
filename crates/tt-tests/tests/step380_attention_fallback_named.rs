@@ -1,6 +1,6 @@
 //! No silent attention fallback (`docs/plans/operand-reuse.md`, R0's first step): where
 //! `burn_tt::attention_partials`' one op refuses a shape for one of its own limits (more than
-//! `burn_tt::ATTENTION_MAX_BLOCKS` key blocks an item, or a job that does not fit L1), it says so
+//! `burn_tt::ATTENTION_MAX_BLOCKS` blocks the card chooses, or a job that does not fit L1), it says so
 //! once on standard error (`burn_tt::attention_fallbacks_named`), and on `burn_tt::Tt` the composition
 //! run in its place is charged to `burn_tt::ATTENTION_COMPOSED` in the report (and so in a capture's
 //! records and the profile), not to its parts' Burn ops.
@@ -8,10 +8,10 @@
 //! The result is the composition's, bit for bit (`burn_tt::attention_partials_folded`), so this
 //! changes no arithmetic.
 //!
-//! **Negative control:** one block fewer (`ATTENTION_MAX_BLOCKS` blocks) runs the one op: nothing is
-//! named, nothing is charged to the composition, and `attention/partials` has the jobs.
+//! **Negative control:** one block fewer (`ATTENTION_MAX_BLOCKS` chosen blocks) runs the one op:
+//! nothing is named, nothing is charged to the composition, and `attention/partials` has the jobs.
 
-use burn::tensor::{Bool, Tensor, TensorData};
+use burn::tensor::{Bool, Int, Tensor, TensorData};
 use burn_tt::{TileChoice, Tt};
 use tt_tests::burn_device::{with_device, Config};
 
@@ -28,9 +28,9 @@ fn values(seed: u64, n: usize) -> Vec<f32> {
 }
 
 /// `attention_partials` on `Tt` over `nb` blocks of 64 keys (one key/value head, 32 query rows,
-/// head dims 32), its three results as bits, and the report's jobs charged to the composition and
-/// to the one op.
-fn run(d: &burn_tt::TtDevice, nb: usize) -> (Vec<Vec<u32>>, u64, u64) {
+/// head dims 32), the card choosing them (every block, in order) where `chosen`: its three results
+/// as bits, and the report's jobs charged to the composition and to the one op.
+pub fn run(d: &burn_tt::TtDevice, nb: usize, chosen: bool) -> (Vec<Vec<u32>>, u64, u64) {
     let (lb, t, dim) = (64, 32, 32);
     let len = nb * lb;
     let tensor = |shape: [usize; 4], seed| {
@@ -49,8 +49,14 @@ fn run(d: &burn_tt::TtDevice, nb: usize) -> (Vec<Vec<u32>>, u64, u64) {
         .collect();
     let mask = Tensor::<Tt, 4, Bool>::from_data(TensorData::new(masked, [1, 1, t, len]), d);
     let scale = (dim as f64).powf(-0.5);
+    let blocks = chosen.then(|| {
+        Tensor::<Tt, 2, Int>::from_data(
+            TensorData::new((0..nb as i32).collect::<Vec<_>>(), [1, nb]),
+            d,
+        )
+    });
     burn_tt::report_reset();
-    let ys = burn_tt::attention_partials(&q, &k, &v, &mask, &bias, None, scale, lb, t)
+    let ys = burn_tt::attention_partials(&q, &k, &v, &mask, &bias, blocks.as_ref(), scale, lb, t)
         .expect("on Tt the op is always one custom op");
     let bits: Vec<Vec<u32>> = ys
         .into_iter()
@@ -65,7 +71,7 @@ fn run(d: &burn_tt::TtDevice, nb: usize) -> (Vec<Vec<u32>>, u64, u64) {
         .collect();
     let report = burn_tt::report();
     let jobs = |op| report.op(op).map_or(0, |s| s.jobs);
-    let composed = burn_tt::attention_partials_folded(q, k, v, mask, bias, None, scale, lb, t);
+    let composed = burn_tt::attention_partials_folded(q, k, v, mask, bias, blocks, scale, lb, t);
     let composed: Vec<Vec<u32>> = composed
         .into_iter()
         .map(|y| {
@@ -94,7 +100,7 @@ fn a_refused_attention_is_named_and_its_composition_charged() {
     with_device(config, |d| {
         let max = burn_tt::ATTENTION_MAX_BLOCKS;
         // The negative control first: at the limit the one op runs and nothing is named.
-        let (_, composed, one_op) = run(&d, max);
+        let (_, composed, one_op) = run(&d, max, true);
         let named = burn_tt::attention_fallbacks_named();
         println!("MEASURE {max} blocks: composed jobs {composed}, one-op jobs {one_op}");
         assert!(named.is_empty(), "{max} blocks named: {named:?}");
@@ -104,7 +110,7 @@ fn a_refused_attention_is_named_and_its_composition_charged() {
         );
         assert!(one_op > 0, "{max} blocks: the one op ran");
         // One block over: named once, its composition charged as one row.
-        let (_, composed, one_op) = run(&d, max + 1);
+        let (_, composed, one_op) = run(&d, max + 1, true);
         let named = burn_tt::attention_fallbacks_named();
         println!(
             "MEASURE {} blocks: composed jobs {composed}, one-op jobs {one_op}, named {named:?}",
@@ -112,7 +118,7 @@ fn a_refused_attention_is_named_and_its_composition_charged() {
         );
         assert_eq!(named.len(), 1, "named once: {named:?}");
         assert!(
-            named[0].contains(&format!("{} key blocks", max + 1)),
+            named[0].contains(&format!("{} chosen key blocks", max + 1)),
             "the reason: {named:?}"
         );
         assert!(
@@ -121,7 +127,7 @@ fn a_refused_attention_is_named_and_its_composition_charged() {
             burn_tt::ATTENTION_COMPOSED
         );
         // Again: the same refusal is not said twice.
-        let _ = run(&d, max + 1);
+        let _ = run(&d, max + 1, true);
         assert_eq!(burn_tt::attention_fallbacks_named().len(), 1);
     });
 }
