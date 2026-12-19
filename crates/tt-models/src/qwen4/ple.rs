@@ -1018,14 +1018,22 @@ mod tests {
         };
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(awake.reads(), 0, "it reads before any lookup");
-        awake.touch();
-        let touched = std::time::Instant::now();
+        // Lookups go on while it reads, as a model in use makes them: the window counts from the
+        // last, so reads slowed by a loaded host (each a disk read, `O_DIRECT`, and a thread woken
+        // every `period`) still reach five. One lookup alone would allow only those that fit one
+        // window, and a read slower than `window / 5` would leave the claim unmet however long it
+        // waited (a workspace run beside builds, 2026-12-18).
+        let touched = std::cell::Cell::new(std::time::Instant::now());
         // Reaching this needs `O_DIRECT` on the target's filesystem, as on this host's ext4.
-        until("five reads after a lookup", &|| awake.reads() >= 5);
-        // Once the window has passed since the lookup, the reads stop (a read decided just before
-        // may still land: wait for 100 ms without one), and stay stopped.
+        until("five reads while the table is in use", &|| {
+            awake.touch();
+            touched.set(std::time::Instant::now());
+            awake.reads() >= 5
+        });
+        // Once the window has passed since the last lookup, the reads stop (a read decided just
+        // before may still land: wait for 100 ms without one), and stay stopped.
         std::thread::sleep(
-            (touched + window + Duration::from_millis(20))
+            (touched.get() + window + Duration::from_millis(20))
                 .saturating_duration_since(std::time::Instant::now()),
         );
         until("100 ms without a read after the window", &|| {
