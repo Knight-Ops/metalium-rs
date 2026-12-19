@@ -1653,7 +1653,7 @@ fn native_random(
 
 /// Broadcast bytes on the device using row gathers and whole-matrix transposes.
 /// No arithmetic or host readback is involved, including for scalar tensors.
-fn expanded(tensor: &TtTensor, shape: burn_backend::Shape, op: &str) -> TtTensor {
+pub(crate) fn expanded(tensor: &TtTensor, shape: burn_backend::Shape, op: &str) -> TtTensor {
     let from = tensor.shape().to_vec();
     let to = shape.to_vec();
     if from == to {
@@ -1775,6 +1775,45 @@ fn expanded(tensor: &TtTensor, shape: burn_backend::Shape, op: &str) -> TtTensor
 /// `tt_isa::dm::record::MAX_EXTENT` (65,536) tiles wide; a power of two well inside it.
 const EXPAND_CHUNK_ROWS: usize = 1 << 20;
 
+/// `tensor` broadcast to `shape` as a view that moves nothing (`Strided::broadcast`, read-in-place
+/// R1): an F32 tensor already on the device. A consumer that reads a broadcast where it lies takes
+/// the tensor it repeats (`TtTensor::as_broadcast`); any other makes it a matrix by [`expanded`]'s
+/// copy, as before. `None` where the shapes do not broadcast or the tensor is not such a tensor.
+fn broadcast_view(tensor: &TtTensor, shape: &burn_backend::Shape) -> Option<TtTensor> {
+    let from = tensor.shape().to_vec();
+    let to = shape.to_vec();
+    if from == to || to.len() < from.len() || to.contains(&0) || tensor.dtype() != DType::F32 {
+        return None;
+    }
+    let pad = to.len() - from.len();
+    if !from.iter().zip(&to[pad..]).all(|(&a, &b)| a == b || a == 1) {
+        return None;
+    }
+    if !tensor.is_storable() || !crate::server::supports_dram(tensor.device) {
+        return None;
+    }
+    if from.is_empty() {
+        return None;
+    }
+    // A host tensor is uploaded, as `expanded`'s copy would upload it.
+    let v = match tensor.as_view_unmade() {
+        Some(v) => v,
+        None => {
+            tensor.to_dram();
+            tensor.as_view_unmade()?
+        }
+    };
+    if v.src.buffer.storage != crate::storage::StorageFormat::F32 {
+        return None;
+    }
+    Some(TtTensor::view(
+        v.broadcast(&from, &to),
+        shape.clone(),
+        DType::F32,
+        tensor.device,
+    ))
+}
+
 /// A device result that reads `parent`'s slots, keeping it alive: a view of the contents
 /// `parent` names ([`crate::tensor::DramRef::generation`]).
 fn device_view(
@@ -1816,6 +1855,44 @@ fn broadcast_pair(op: &str, a: &TtTensor, b: &TtTensor) -> Option<(TtTensor, TtT
     let shape =
         burn_backend::Shape::from(broadcast_shape(&a.shape().to_vec(), &b.shape().to_vec())?);
     Some((expanded(a, shape.clone(), op), expanded(b, shape, op)))
+}
+
+/// Read-in-place R1: [`device_op_as`] with each operand that is a broadcast view
+/// (`TtTensor::as_broadcast`) taken as the tensor it repeats, where the op's result keeps its
+/// shape: the op then broadcasts it itself (a row, a column or a block of the other's matrix) or
+/// copies it as before. The same values either way. `None` if no operand is one, or if the op
+/// does not take them so (the caller then makes the views matrices).
+fn unbroadcast_operands(
+    op: tt_kernels::tensor::Eltwise,
+    a: &TtTensor,
+    b: Option<&TtTensor>,
+    c: Option<&TtTensor>,
+    out: Option<DType>,
+) -> Option<TtTensor> {
+    let b = b?;
+    // A third operand must have the first's shape: leave the first as it is then.
+    let ua = if c.is_none() { a.as_broadcast() } else { None };
+    let ub = b.as_broadcast();
+    if ua.is_none() && ub.is_none() {
+        return None;
+    }
+    let (sa, sb) = (a.shape().to_vec(), b.shape().to_vec());
+    let shape = broadcast_shape(&sa, &sb)?;
+    let keeps = |x: &TtTensor, other: &[usize]| {
+        broadcast_shape(&x.shape().to_vec(), other).is_some_and(|s| s == shape)
+    };
+    let ub = ub.filter(|u| keeps(u, &sa));
+    let ua = ua.filter(|u| keeps(u, &ub.as_ref().map_or(sb.clone(), |u| u.shape().to_vec())));
+    if ua.is_none() && ub.is_none() {
+        return None;
+    }
+    device_op_as(
+        op,
+        ua.as_ref().unwrap_or(a),
+        Some(ub.as_ref().unwrap_or(b)),
+        c,
+        out,
+    )
 }
 
 fn broadcast_shape(a: &[usize], b: &[usize]) -> Option<Vec<usize>> {
@@ -1888,6 +1965,9 @@ pub(crate) fn device_op_as(
     use tt_kernels::kind as k;
     let kind = op.kind;
     let device = a.device;
+    if let Some(t) = unbroadcast_operands(op, a, b, c, out) {
+        return Some(t);
+    }
     // Any rank: each operand as the matrix it is stored as
     // (`crate::tensor::stored_dims`), of the element type the kind computes on.
     let sig = tt_kernels::sfpu::ops::elems(kind);
@@ -2683,7 +2763,7 @@ pub mod float {
     }
 
     pub fn float_expand(tensor: TtTensor, shape: burn_backend::Shape) -> TtTensor {
-        expanded(&tensor, shape, "float_expand")
+        broadcast_view(&tensor, &shape).unwrap_or_else(|| expanded(&tensor, shape, "float_expand"))
     }
 
     macro_rules! binary {

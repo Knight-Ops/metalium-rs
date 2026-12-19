@@ -785,7 +785,10 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
        - **R1, no firmware: zero strides and tile-aligned views at every consumer.** `Strided` takes stride 0 on a
          broadcast axis, and `expanded` returns a view. Element-wise reads it through `READ_RUN`'s broadcasts and
          products through the batched path's block re-read. Inkling's S1 (broadcast as an operand) is this step, not
-         a separate mechanism. 2-D `float_matmul`, rms_norm and the fused chains take tile-aligned views as
+         a separate mechanism. **Landed for element-wise consumers (2026-12-19):** Inkling's 8k prefill 81.34 -> 71.02 s
+         (-12.7%), `Chunk{128,8320}` entries -18.6%, tokens identical ([performance-log](../learnings/performance-log.md#read-in-place-r1-an-f32-expand-is-a-zero-stride-view-read-as-the-ops-broadcast-kept-2026-12-19-cards-0-and-1)).
+         S1's model edits overlap it at the same sites (S1 and S1 + R1 plan identically). Products and norms reading
+         tile-aligned views as `Block`s are not done yet. 2-D `float_matmul`, rms_norm and the fused chains take tile-aligned views as
          `Block`s, the batched path's reader.
        - **R2, one mover record, under the standing firmware approval: a tile assembled from rows.** One entry names
          a source base, a row stride or an index list in L1, and the destination slot. B expands it into the face-row
@@ -825,6 +828,15 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
      the trace's GDDR budget (Q0), which matters at 1,024 rows.
   Generic: any model's constant masks and index tables. The model-side alternative (hoisting the masks per chunk
   size at prepare) is cheaper but Qwen-specific.
+- [ ] **Q14. Trace records: a trace whose size scales with ops, not rows (T; spec 2026-12-19,
+  [trace-records.md](trace-records.md)).** Today 630 k entries a chunk row on Inkling at 8k (253 k on Qwen4), so the
+  busiest unit's stream outgrows a channel-0 hole at ~266 rows (Qwen4 ~518). Phases:
+  - T-S: segmented streams, host only;
+  - T2: 2-D copies and strided gathers;
+  - T3: section loops, taking entries to ~10-20 k a row.
+
+  It compares eager prefill (A, A.5) against this, measured warm on the dummy: 11.1 ms an op today; A.5 matches only
+  at 2,048-row chunks and 25 us an op. Recommends B. Gates step390-399.
 - [ ] **Q7. Glue fused (T and I).** The element-wise and norm chains of a chunk as fused ops (`burn-tt/src/fusion/`),
   26% + 11% of an 8-row chunk today. The same fusion is decode's main lever.
 - [ ] **Q8. The router's top-k and sort at large chunks (T).** At 512 rows `route_pages` (slice 9's counting sort) runs on
