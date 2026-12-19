@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: traced lengths in whole flash blocks, kept](#inkling-2-mini-traced-lengths-in-whole-flash-blocks-kept-2026-12-19-cards-0-and-1) | 2026-12-19 | an 8,320 cache cut keys in blocks of 128; rounded to 8,448, blocks of 256: prefill at 8,192 tokens 81.12 -> 73.32 s (-9.6%) |
 | [Inkling 2 Mini: the router's logits as one op, kept](#inkling-2-mini-the-routers-logits-as-one-op-kept-2026-12-18-cards-0-and-1) | 2026-12-18 | `burn_tt::row_products` for the router's logits: prefill -22.5% at 1,016 tokens (6.55 s, 128-row chunks), decode +0.07%, tokens identical; chunks above 128 rows wait for Q9's kernel (program restores) |
 | [Inkling 2 Mini: prefill chunk traces folded by layer, killed](#inkling-2-mini-prefill-chunk-traces-folded-by-layer-killed-2026-12-18-cards-0-and-1) | 2026-12-18 | trace item 2: one body a layer kind, called with patched registers; prefill +1.6%, decode +3.1% at 32-row chunks; killed |
 | [Inkling 2 Mini: D1, a repack's single-word copies folded into strided copies, kept; repeated copies killed](#inkling-2-mini-d1-a-repacks-single-word-copies-folded-into-strided-copies-kept-repeated-copies-killed-2026-12-18-cards-0-and-1) | 2026-12-18 | trace item 3: strided repack copies (host only), prefill -7.7%, decode -2.9%; the repeated copy record killed |
@@ -281,6 +282,7 @@ the top). Use each section's own date, and this table for the chronology.
 
 | Date | Run | Change | Scoreboard effect |
 |---|---|---|---|
+| 2026-12-19 | `1797692455` against `1797665929` (two cards); profile `1797668322`; gates silicon_tp_inkling BFP8 (both), step332 (ttsim) | Inkling 2 Mini's traced lengths rounded to whole flash blocks of 256 (`18e2c882`; cache 8,320 -> 8,448), BFP8, 128-row chunks, performance contract: prefill 8,192 tokens 81.12 -> 73.32 s (-9.6%), 1,016 -9.9%; decode -0.5% | Inkling prefill at 8k |
 | 2026-12-17 | `1797524959` against `1797486194` (card 0, `sort-spread`); profile `1797524429`; gates `1797524716` (step305 QSA), step279 / step136 on card 0 | Qwen4's QSA top-k sort one op a stage, a stage's passes on as many units as it has (`d8ff868`), four layers, 8,192 cache, chunks of 16, performance contract: decode after 8,000 tokens 18.14 -> 11.68 ms (-35.6%), prefill 25.07 -> 21.71 s (-13.4%), decode at 64 unchanged (8.81 / 8.78). Found by the dummy device's fit (`plan-fit` costing ops no replay measured from the replays' walls: ~2.15 ms a sort) and the profile mode's unit-0 spans (`103e6472`: the chunk's three sorts measured at 2.51 ms each). A/B, single prefill sample; same bits. | Qwen4 row |
 | 2026-12-17 | `1797463477`, `1797464271`, `1797465109`, `1797465891`, `1797472780`; gates `1797466694`, `1797470365` (cards 0 and 1, `qwen4-router`) | Qwen4 chunkwise (WY) delta rule composed of Burn ops ([plan](../plans/qwen4-loop.md) 6.13a), performance contract, two cards, 16-row chunks, A = the token op (`e457027`): blocks of 16 prefill 8,000 / 3,968 / 1,024 tokens -10.8% / -13.5% / -14.2% (188.78 / 71.70 / 17.57 s) but PCC 0.987045 under its 0.98734 floor; blocks of 4 (`91db4b1`) PCC 0.991374, prefill 247.61 s (+17.0%). Killed; the token op stays (211.60 s). Cause on ttsim: the Matrix Unit's group adder against `T = (I + A)^-1` of alike keys at blocks of 8 or more. | None (the token op's numbers stand) |
 | 2026-12-16 | `1797438293`, `1797439108`, `1797439975`, `1797440834`, `1797441802`; `1797443466`, `1797444257`, `1797445101`; gates `1797435093`, `1797437794`, `1797443050`, `1797445957` (cards 0 and 1, `qwen4-router`) | Qwen4 QSA pooled-key cache ([plan](../plans/qwen4-loop.md) 6.12), performance contract, two cards: each attention layer keeps its group keys as cache state, written by the pass that completes them, in place of a pool of the whole prefix each pass. As specified (`0fe8d06`) decode -16.2% / -15.2% after 3,968 / 8,000 tokens, but the short step +1.0-1.5% (the guard, 0.5%); kept as the fallback (`a6d2d61`): only selecting passes write groups, the generator catches the cache up once before the first. Decode **94.75 / 159.58 ms** (from 113.21 / 188.34), short step 59.39 against 59.45, prefill -2.3% / -9.1%; `Chunk{16, 8192}` now fits: 8,000-token prefill 211.6 s against 307.0 s (-31%). Fixed on the way: a capture refused for room retried spread when packing cannot make the run (`0fe8d06`). | Qwen4 long-context decode and prefill |
@@ -556,6 +558,34 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: traced lengths in whole flash blocks, kept (2026-12-19, cards 0 and 1)
+
+`flash_block` takes the largest power of two dividing the attended length, at most 256. The 8k bench's cache of 8,320
+positions (8,192 + a 128-row chunk, `8,320 = 2^7 x 65`) therefore cut the keys in blocks of 128: 920 blocks a
+128-row chunk over the full and sliding visits. Each block's combine is composed Burn ops: in profile `1797668322` the
+`w` expands, exponentials and multiply-adds took ~150 ms of `attn.scores`' 248 ms a chunk. The block size depended on
+the prompt's length.
+
+`FixedShapeDecoder::length_block(len)` (default 1) names what a length is best a multiple of; `Shapes::rounded` rounds
+the cache up to it and to the largest chunk, and each step and chunk length to its own block, in the traced generator
+and in `generate_fixed`, its eager oracle. The added positions are past every request and masked as every unwritten
+position is. Inkling asks for `FLASH_BLOCK` (256) past `FLASH_PAST`: 8,320 becomes 8,448, 504 blocks a chunk.
+
+Performance contract, BFP8 experts, `tp:0,1`, 128-row chunks, `TT_GEN_MAX_LEN=8320` (8,448 after rounding), 64
+decode steps, card 0's host timing, median of 3. A is main `88a53ca0` (`1797665929`); B is `18e2c882` on main
+`65a6345c` (`1797692455`).
+
+| | B | A | |
+|---|--:|--:|--:|
+| 1,016-token prefill | 9,141 ms | 10,151 ms | -9.9% |
+| 4,088-token prefill | 36,446 ms | 40,571 ms | -10.2% |
+| 8,192-token prefill | **73,316 ms** | 81,124 ms | **-9.6%** |
+| Decode step | 57.44 ms | 57.75 ms | -0.5% |
+
+Independent of the grouped product's `A` held (same date, `gate`/`up`), which takes a like share of the same chunk.
+Gates on B: `silicon_tp_inkling`'s BFP8 agreement (both cards), `step332_attention_flash` on ttsim (4), unit test
+`shapes_round_up_to_a_decoders_length_block`.
 
 ## Inkling 2 Mini: the router's logits as one op, kept (2026-12-18, cards 0 and 1)
 
