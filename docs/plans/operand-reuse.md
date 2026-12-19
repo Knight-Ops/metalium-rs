@@ -306,21 +306,34 @@ without R2, 128 uniform experts, with the page counts of the R1 build (#113):
 today, against ~0.5 s of traffic left after R3. So compute is close to binding there too at large chunks. At 128 rows
 these products run on 24-48 units, and no rate is claimed.
 
-### 4.3 What §4.2 gets wrong: these products run at HiFi4
+### 4.3 A page measured: its reads bind, not its arithmetic
 
-§4.2's best guess, 0.43 ms a page, was measured at HiFi2 and LoFi with a BF16 `A`. The grouped products run at HiFi4 with
-an F32 `A`. The nearest measurement at HiFi4 is 0.14-0.23 us a tile pair (kernel alone, gathers left out, the comment on
-`BLOCK_PAIR_US`, run `1793037314`): **~1.1-1.8 ms a page**, against a floor of 0.37 at 1.35 GHz. Still modelled;
-`step382` (#113) measures it.
+`step382` on card 0 (`1797717840`, #113), one unit, a page = `gate` + `up` + `down`:
 
-| 2,048-row chunk, busiest unit reads 3 pages and computes 5 | ms a visit | Added at 8k |
-|---|--:|--:|
-| Card traffic | 6.4 | |
-| Unit at 0.43 ms a page (§4.2) | 6.3 | 0 |
-| **Unit at 1.1-1.8 ms a page** | **9.6-13.1** | **0.6-1.3 s** |
+| ms a page | F32 `A`, HiFi4 (today) | F32, HiFi2 | BF16, HiFi4 | BF16, HiFi2 |
+|---|--:|--:|--:|--:|
+| Compute, no reads | 0.544 | 0.525 | 0.543 | 0.433 |
+| Skipped, as R1 runs it | 0.681 | 0.663 | | |
+| **Whole, with its reads** | **2.292** | 2.274 | | |
 
-So compute binds at 2,048 rows, and 8k after R0-R5 without R2 is ~4.2 s of traffic plus 0.6-1.3 s: **~4.8-5.5 s**
-(estimate). R6 is the phase that acts on it.
+- **Compute is small.** §4.2's fitted 1.69 ms, and the 1.1-1.8 ms this section first took from the kernel's pair time, are both
+  wrong for these products.
+- **The reads are most of a page: ~0.20 us each,** (2.292 - 0.544 - 0.137 for the ids) ms over 7,956 tiles of `A` and `B`. The time
+  follows the count, not the bytes: a BF16 `A` reads less and takes the same 0.779 ms (`Columns`).
+- **Reads and compute add up.** The whole page less its compute is 1.748-1.749 ms in all four arms, whatever the compute
+  (0.433-0.544). So on this unit they run in series, ~0.07 us of compute a weight tile beside each 0.20 us read.
+
+§4.2's table with the measured page (read pages at 2.292 ms, skipped ones at 0.681):
+
+| Chunk | Busiest unit's pages, read / skipped | Card traffic, ms a visit | Busiest unit, ms a visit | Added at 8k |
+|--:|--:|--:|--:|--:|
+| 128 | 1 / 0 | 1.41 | 2.29 | 2.7 s |
+| 256 | 1 / 1 | 1.41 | 2.97 | 2.4 s |
+| 1,024 | 2 / 1 | 3.37 | 5.26 | 0.7 s |
+| 2,048 | 3 / 2 | 6.37 | 8.24 | **0.36 s** |
+
+A page was timed alone on the card; beside 119 others its reads can only be slower. Entries of several tiles for the
+grouped `B` are the fix (the roofline session's agent has it).
 
 ### 4.4 From the card's baseline (R0 measured, 42.34 s)
 
@@ -339,6 +352,7 @@ second chunk size would measure it.
 | R3 | 1.14-1.63 | 2.52-2.63 | 38-39 s | 23-24 s | 22-23 s |
 | R4, with the experts' chains and dispatch kept | 2.5-3 | 1.36-1.66 | 29-31 s | 13-16 s | **12-15 s** |
 
+- **§4.5 explains the ratio,** and says which work closes it.
 - **M2 is further away than §4 says.** §4's 3.6-4.6 s at 2,048 rows needs the card to meet the estimate. If it stays 2.4x
   over, the same phases leave 12-15 s. §4.1's own range, 3.9-11 s, used an older profile's split.
 - **So the gap to the estimate is worth more than any phase after R4.** §4.1 names its parts: movement (3.3x, entries),
@@ -346,6 +360,70 @@ second chunk size would measure it.
 - **Ops under 1 MB, ranked.** They were 151 ms of a 128-row chunk (`1797668322`, before #98-#102), ~9.7 s at 8k. That is as
   much as R4 and more than R1 and R3 together. It is a cost a chunk if the op count does not grow with rows: ~0.6 s at
   2,048 rows. So larger chunks remove most of it, and it needs its own work only if chunks stay small.
+
+### 4.5 Why the card is 2.4x the estimate: reads one by one, and a fixed cost an op
+
+The estimate priced a unit's reads by bytes (81.4 GB/s) and counted only the entries of its own stream. A grouped product
+is 2 of those on its busiest unit, and thousands of reads inside them. Two terms were missing, and are now in
+`CostModel::prior`:
+
+- **0.19 us a read** inside an entry on the op's busiest unit, plus its bytes (`step382`, §4.3), a tile or a face row alike;
+- **~23.5 us an op.**
+
+Tested on the one card profile with a plan of its own tree (`1797668322`, 12,695 of 12,802 ops joined). The read cost is
+measured, not fitted; the cost an op is fitted on a random half, and these are the other half's times:
+
+| Class | Card ms | Old estimate | With both terms | Card / new |
+|---|--:|--:|--:|--:|
+| Movement over 1 MB | 166.3 | 25.5 | 124.6 | **1.34** |
+| Grouped products | 112.6 | 99.0 | 100.1 | 1.12 |
+| Element-wise over 1 MB | 98.5 | 42.7 | 89.6 | 1.10 |
+| Other products over 1 MB | 83.5 | 28.4 | 48.4 | **1.72** |
+| Ops under 1 MB | 53.3 | 6.3 | 57.3 | 0.93 |
+| Flash | 8.7 | 5.6 | 6.1 | 1.44 |
+| **All** | **522.9** | **207.6** | **426.0** | **1.23** |
+
+- **The read cost has a second witness.** Where a unit's reads do bind, the profile implies 0.18 us a face row (728 movement
+  ops, 637k reads) and 0.16 a tile (470 element-wise ops). The products outside the experts imply 0.48: something else is in them.
+- **0.295 us a read gives a closer total, and is wrong.** It is the whole page over its weight tiles, so it holds compute
+  and the id reads. The sum comes to 458.7 ms (1.14x), but the error an op grows from 34% to 40%: it overprices the ops
+  reads bind 1.6x (face rows), which hides what the others lack.
+- **The grouped products do not test the read cost here.** All 101 wait for the card's traffic in this profile, not for their
+  unit. Their compute in series (§4.3) is measured on one unit only, and is not in the prior.
+- **On another tree,** nothing refitted: `64b37a96`'s 128-row chunk is 690 ms, against 782 on the card (`5918d67b`). The old
+  estimate said 329.
+- **Qwen4 is further off, ~1.6-1.7x low** (440 ms from an older tree's plan at a smaller cache, against 746 on the card). Not explained.
+- **So ~1.1-1.2x is still missing on Inkling.** Use sums, not single ops. Every other estimate in this document is from the old
+  prior.
+
+**What it says about chunk size** (`64b37a96`, before R0, from the 128- and 256-row plans; the last column adds the grouped
+products' compute in series):
+
+| | Old estimate | New | With grouped compute |
+|---|--:|--:|--:|
+| Fixed a chunk | 114 ms | 318 ms | 279 ms |
+| A prompt row | 1.68 ms | 2.91 ms | 3.27 ms |
+| 8k at 128 / 1,024 / 2,048 rows | 21.0 / 14.7 / 14.2 s | 44.2 / 26.4 / 25.1 s | 44.7 / 29.1 / 27.9 s |
+
+The card took 50.06 s at 128 rows. **Most of the gap is per row,** so larger chunks alone do not close it; `chunk-ladder.sh`
+measures it on the cards.
+
+**About a third of a row's time is units working while the card's GDDR waits** (us a prompt row over the card's traffic time,
+from the same two plans):
+
+| What the unit does | us a row | What it reads |
+|---|--:|---|
+| Grouped products, reads and compute in series | 570 (205 without the compute) | one weight tile at a time |
+| Row selects (`float_select`: expert dispatch, combine) | 474 | 64-byte face rows |
+| Row gathers (`broadcast/expand` of attention's scores, `float_cat`) | 290 | 64-byte face rows |
+
+- **Face rows wait by count, grouped products by the deal.** Dealt evenly over the same units, the selects and gathers of a 256-row
+  chunk would still wait 208 of 240 ms; the grouped products 0 of 81. There the busiest unit reads 1.87x the mean: 128 pages
+  over 120 units leave eight units with two. At 128 rows they are even and wait 8 ms.
+- **So two fixes, not one.** Face rows need fewer or cheaper reads ([row-layout.md](row-layout.md) stores rows as rows). Grouped products need their
+  pages dealt more finely, or a page's reads and compute overlapped (R1b), or several weight tiles an entry.
+- **The size:** selects and gathers wait 0.76 ms a row, **~6 s at 8k**, before R0. R0 removed part of the row gathers; its own plan will say
+  how much.
 
 ## 5. Phases
 
@@ -513,9 +591,13 @@ changes. If neither counts well, R2 has failed and the right column stands.
 
 ### R6: the experts' products at BF16 `A` and HiFi2
 
-Spec only. Nothing is built until `step382` has timed a page at HiFi4 and at HiFi2.
+**Parked 2026-12-19 by its own kill line.** `step382` (§4.3): HiFi2 saves 3% of a page's compute with an F32 `A` and 20%
+with a BF16 one, and reads are three quarters of a page. A smaller `A` does not shorten them: they cost by count. What is left
+is ~0.15 s of card traffic at 8k. **Retry when** the grouped `B` is read several tiles an entry and a page's compute is then what its unit waits
+for. BF16 with HiFi2 is worth 0.11 ms a page, 5% of a whole one today. The dense products' F32 `A` (last bullet) stands apart: those are read many times over, so it belongs
+with R3's measurements. The spec as written before the measurement:
 
-- **Why.** §4.3: at 2,048 rows the busiest unit's arithmetic binds, 0.6-1.3 s at 8k.
+- **Why.** At 2,048 rows the busiest unit's arithmetic was modelled to bind, 0.6-1.3 s at 8k.
 - **What changes.** `A` of `gate`, `up` and `down` is stored BF16, and the three products run at HiFi2 under the performance
   contract. The reference contract keeps F32 and HiFi4.
   - The page gather (`x.select(0, pages.rows)`) writes BF16, rounded once there.
