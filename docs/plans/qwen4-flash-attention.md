@@ -39,9 +39,12 @@ chunks, the first included:
 - the `[1024, 8320]` mask built from them.
 
 At a 2,048 cache the indexer doesn't run (no rows in `cs-c256-l2048`'s `attn.index`), so no plan has priced it at 8k.
-The c256/l4096 plan priced it at ~+10 ms for ten layers. But it put topk at 1.85 ms in all, while sorts measured
-2.15–2.5 ms **each** on the card before `d8ff868`. Unpriced, the sorts are the prime suspect for the part of the
-~1.15 s that the core doesn't explain.
+The c256/l4096 plan priced it at ~+10 ms for ten layers (topk 1.85 ms in all). The sorts measured 2.15–2.5 ms
+**each** on the card *before* `d8ff868` (2026-12-17, on main). That commit made a sort one op a stage, and decode after
+8,000 tokens went from 18.14 to 11.68 ms for one layer's three sorts (`1797524959`). So a 1,024-wide sort costs about
+**0.35 ms** now. Four a visit is ~1.4 ms, ~0.9 s over an 8k prefill's 640 visits: real, but less than the core's
+traffic (~1.2 GB a visit on each card; attention is replicated on both cards, so the wall is one card's, ~2.7 ms at
+450 GB/s, ~1.7 s at 8k). Neither explains the ~18 ms a visit, so the screen (§2.1) measures it.
 
 ## 2. The change
 
@@ -86,3 +89,38 @@ Against 47.76 s, that is −3% to −13%. The indexer's share is not in it, and 
 
 This is ahead of #122's (d) (−12 to −14 ms a 256-row chunk), because at 8k the attention layers are ~40% of the
 prefill.
+
+## 5. On paper: two levers the screen will rank
+
+**(a) The `k`-th value without a full sort.**
+- **What it needs:** `chosen` needs each row's `budget/compress` = 512th largest group score, of 2,080 groups
+  (`kth_largest`, `qsa.rs` ~238). That is the value only: ties are resolved after it, by position (`tied`, `cumsum`,
+  `earliest`). The 512th largest *value* is unique, so any exact selection returns the same bits as the sort.
+- **Today:** parts of 1,024 each keep their top 512 by sort (`topk`), and the survivors are sorted again. That is
+  three 1,024-wide sorts and one 544-wide a visit, ~1.4 ms.
+- **A threshold search:** the scores are ≥ 0 or −1 (incomplete groups), so their F32 bit patterns order like
+  integers. Bisect the 32 bits of the threshold: each step is one fused op, `count(x >= candidate)` per row over
+  `[128, 2080]`. That is 32 small ops, ~0.7 ms at 21 µs an op: about half today's cost, bit for bit.
+- **One selection op,** if the screen says it matters: a row tile's 2,080 scores (32 rows × 2,080 × 4 B = 266 KB)
+  fit a unit's L1, so the bisection runs inside one kernel. That is ~0.05–0.1 ms a visit, saving ~1.3 ms, ~0.85 s at
+  8k.
+- No new op is needed for the threshold form. The single op is a new op with its gate.
+
+**(b) Keys past the current position.**
+- **Today:** one trace, `Chunk{128, 8320}`, attends to all 8,320 positions on every chunk. On average about half are
+  past the chunk's last row and fully masked, but the composition computes and reads them all: scores, mask, softmax
+  and `pv`.
+- **The composition can't skip them:** each op spans the row.
+- **The flash form can.** Its key blocks are independent until the combine, so a block whose first position is past
+  the chunk's last query row contributes nothing.
+  - Skipping it at run time needs the chunk's position as a run-time value the mover reads: a "live blocks" count
+    written with the chunk's inputs.
+  - A block past it is skipped by the mover (no K/V reads) and by the kernel (no partial). That is the same mechanism
+    as Inkling's unused expert pages (R1's predication), which needs a mover-side skip and a kernel skip.
+  - No extra traces are needed.
+- **Saves:** about half the core: ~1.5–3 ms a visit if the core is ~3–6 ms, ~1–2 s at 8k.
+- **The indexer gains little:** its scores over groups past the position could skip in the same way (a K-limited
+  product, ~0.1–0.3 ms a visit), but the sorts or the selection run over a fixed width.
+
+**Order** (decided by the screen): if `attn.core` dominates, flash first, then (b) on top of it, which roughly halves
+what remains. If `attn.index` dominates, (a)'s threshold form first: cheap, no new op.
