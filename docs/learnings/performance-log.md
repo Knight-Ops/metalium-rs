@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [A face row's cost: the 64-byte read, not the list entry; R2's record not built](#a-face-rows-cost-the-64-byte-read-not-the-list-entry-r2s-record-not-built-2026-12-19-card-0) | 2026-12-19 | step357: a gathered face row costs ~400 cycles a unit (25-35 GB/s) whether it is one list entry or expanded by `SELECT_ROWS` from 200x fewer; entries count only above ~512k face rows (gather 2x) and eager; R2's record not built |
 | [Inkling 2 Mini: the router's logits as one op, kept](#inkling-2-mini-the-routers-logits-as-one-op-kept-2026-12-18-cards-0-and-1) | 2026-12-18 | `burn_tt::row_products` for the router's logits: prefill -22.5% at 1,016 tokens (6.55 s, 128-row chunks), decode +0.07%, tokens identical; chunks above 128 rows wait for Q9's kernel (program restores) |
 | [Inkling 2 Mini: prefill chunk traces folded by layer, killed](#inkling-2-mini-prefill-chunk-traces-folded-by-layer-killed-2026-12-18-cards-0-and-1) | 2026-12-18 | trace item 2: one body a layer kind, called with patched registers; prefill +1.6%, decode +3.1% at 32-row chunks; killed |
 | [Inkling 2 Mini: D1, a repack's single-word copies folded into strided copies, kept; repeated copies killed](#inkling-2-mini-d1-a-repacks-single-word-copies-folded-into-strided-copies-kept-repeated-copies-killed-2026-12-18-cards-0-and-1) | 2026-12-18 | trace item 3: strided repack copies (host only), prefill -7.7%, decode -2.9%; the repeated copy record killed |
@@ -557,6 +558,56 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## A face row's cost: the 64-byte read, not the list entry; R2's record not built (2026-12-19, card 0)
+
+[compute-bound-prefill.md](../plans/compute-bound-prefill.md) Q12, R2 (a tile assembled from rows as one mover
+record). Its first question was whether the B mover's per-entry work or the 64-byte NoC read bounds a gathered
+face row. Gate `step357_face_row_issue` moves the same rows three ways:
+
+- **gather:** `Session::gather_rows`, one `READ` entry per face row;
+- **select:** `Session::select_rows`, one `SELECT_ROWS` record per group of up to 24 output tiles, which B expands
+  into the same 64-byte reads, its indices in L1. This is R2's record for an index list, and it already exists;
+- **copy:** `copy_blocks` of whole tile rows (`READ_RUN`, 4 KiB tiles), the bandwidth reference.
+
+Every output is validated bit for bit. Each figure is the slope of a trace of repeated ops against a trace of one,
+release, F32, 120 units (96 for select's smallest case), main `3ffaa689` plus the gate, run `1797679154`.
+
+| Rows x cols | Face rows | gather | select | copy |
+|---|--:|--:|--:|--:|
+| 1,024 x 1,024, tile rows permuted | 65,536 | 410 cycles a face row a unit | 239 | 13 |
+| 2,048 x 1,024 | 131,072 | 413 | 422 | 32 |
+| 4,096 x 1,024 | 262,144 | 401 | 394 | 48 |
+| 4,096 x 1,024, single rows scattered | 262,144 | 402 | 396 | |
+| 8,192 x 1,024 | 524,288 | **766** | 325 | 52 |
+| 4,096 x 2,048 | 524,288 | **760** | 328 | 51 |
+| Entries a face row | | 1.005 | 0.005-0.007 | 0.004-0.008 |
+| Bandwidth | | 25 GB/s (12 at the largest) | 25-35 GB/s | 160-790 GB/s |
+
+The findings:
+
+- **The 64-byte read bounds a face row.** Up to 262,144 face rows, a list ~200x shorter costs the same: ~400 cycles
+  a face row a unit, 25-35 GB/s over 120 units, 6-8x the cost of the same bytes as whole tiles. B's issue and checks
+  per entry are not the limit.
+- **Entries count once the list is large.** At 524,288 face rows (a ~33 MB list), gather's cost doubles: the list's
+  own GDDR reads compete with the rows. select holds at ~325 cycles. Gather's least-squares slope over the sizes
+  (5.3 ns a face row against select's 1.9) reflects that step, not a per-entry cost at small sizes.
+- **Eager, the entries are the cost.** gather takes ~227 ns a face row when host-built (0.28 GB/s at every size),
+  against select's 11-15 ns and copy's 4-8 ns. The host's list building and the queue dominate.
+
+**R2 as a new record is not built.** A record that assembles a tile from rows would issue the same 64-byte reads and
+meet the same ~25-35 GB/s, and `SELECT_ROWS` already gives the short list for an index. What R2 was for splits
+three ways:
+
+1. **Large host-named gathers move to the card's expansion.** `gather_rows` with ~512k face rows or more, and every
+   eager gather, would gain from `SELECT_ROWS` (2.3x traced and 15-20x eager at that size, and lists ~200x shorter
+   for Q11's channel wall). The rows need an index on the card, which in a trace is a constant. This is ranked by
+   the sectioned profiles' gather ms, not built yet.
+2. **A row-stride form of `SELECT_ROWS`** (no index list) is the only new firmware it would need, and only if a
+   consumer needs it.
+3. **Bandwidth comes from not reading face rows at all:** tile-aligned views (R1), producers writing their consumer's
+   layout, or one copy for a view read many times (the plan's "still copied" rule). A view assembled from face rows
+   reads at 6-8x a tile-aligned read's cost.
 
 ## Inkling 2 Mini: the router's logits as one op, kept (2026-12-18, cards 0 and 1)
 
