@@ -103,6 +103,10 @@ A BF16 `A` is now no slower than an FP32 one at any `m`, so native BF16 arithmet
 - [ ] **The BFP4 `gate|up` option** misses tt-metal's floors on the 1.7B (top-1 86.6%, PCC 0.93); it is recorded only. Judge it again on the W5 model.
 
 ### W2. Prefill: sharded activations and 2-D operand multicast
+- [ ] **Operand reuse: a prefill chunk's per-row traffic** ([operand-reuse.md](operand-reuse.md), spec 2026-12-19, host
+  only until approved). A chunk costs ~114 ms + 1.68 ms a prompt row (Inkling, estimate): 750 MB of traffic a row,
+  4.6x M2's budget at any chunk size. R0 first: full-attention layers fall back silently to composed attention above
+  32 key blocks (0.52 ms a row, ~4.2 s at 8k).
 - [ ] **Row layout for row-routed activations** ([row-layout.md](row-layout.md), spec 2026-12-19, awaiting the
   owner's approval; no card time until approved). Movement-only ops are 37% of Inkling's 128-row chunk and 49% of
   Qwen4's, read as 64 B face rows at ~30 GB/s. Row-indexed steps (MoE dispatch and combine, band bias) cost 0.73-0.91 ms
