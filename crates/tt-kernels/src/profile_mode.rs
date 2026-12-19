@@ -1821,6 +1821,13 @@ pub struct EagerSample {
 pub struct OpInfo {
     pub label: &'static str,
     pub what: &'static str,
+    /// The model code's section (`trace::OpRecord::section`); empty where none was open.
+    pub section: &'static str,
+    /// Ops merged into it from another section (`trace::OpRecord::sections_crossed`).
+    pub sections_crossed: u32,
+    /// Its entries on all its units: its streams' (barriers included) and the lists' they name
+    /// (`OpBytes::listed`, counted in the profile mode).
+    pub entries: u64,
     /// Units that ran a share of it.
     pub units: usize,
     /// What it moves through GDDR.
@@ -2736,6 +2743,100 @@ impl ProfileReport {
                 pct(t.time.data),
                 pct(t.time.other),
             );
+        }
+    }
+
+    /// A trace's ops charged to the model code's sections (`burn_tt::profile::section`), then its
+    /// costliest call sites (a section and an op's label) by time and by entries. Written only
+    /// where some op was queued inside a section. Time is the covered ops' median spans; entries
+    /// and bytes count every op, covered or not.
+    fn section_tables(&self, out: &mut String, t: &TraceSamples, medians: &[Option<OpTime>]) {
+        if t.ops.iter().all(|o| o.section.is_empty()) {
+            return;
+        }
+        #[derive(Default)]
+        struct Row {
+            ops: u64,
+            covered: u64,
+            span: u64,
+            entries: u64,
+            read: u64,
+            write: u64,
+            crossed: u64,
+        }
+        let name = |s: &'static str| if s.is_empty() { "(no section)" } else { s };
+        let mut sections: BTreeMap<&str, Row> = BTreeMap::new();
+        let mut sites: BTreeMap<(&str, &str), Row> = BTreeMap::new();
+        for (o, m) in t.ops.iter().zip(medians) {
+            for r in [
+                sections.entry(name(o.section)).or_default(),
+                sites.entry((name(o.section), o.label)).or_default(),
+            ] {
+                r.ops += 1;
+                r.entries += o.entries;
+                r.read += o.bytes.read;
+                r.write += o.bytes.write;
+                r.crossed += u64::from(o.sections_crossed);
+                if let Some(m) = m {
+                    r.covered += 1;
+                    r.span += m.span;
+                }
+            }
+        }
+        let span: u64 = sections.values().map(|r| r.span).sum::<u64>().max(1);
+        let entries: u64 = sections.values().map(|r| r.entries).sum::<u64>().max(1);
+        let crossed: u64 = sections.values().map(|r| r.crossed).sum();
+        let _ = writeln!(
+            out,
+            "\nBy the model's sections (`burn_tt::profile::section`; time over covered ops, the rest \
+             over all; {crossed} ops merged across a section boundary, charged to the first):\n\n\
+             | section | ops | covered | us | % of us | entries | % of entries | GDDR read MB | GDDR \
+             write MB | crossed |\n|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|"
+        );
+        let mut rows: Vec<_> = sections.iter().collect();
+        rows.sort_by_key(|(_, r)| std::cmp::Reverse((r.span, r.entries)));
+        for (section, r) in rows {
+            let _ = writeln!(
+                out,
+                "| {section} | {} | {} | {:.1} | {:.1} | {} | {:.1} | {:.1} | {:.1} | {} |",
+                r.ops,
+                r.covered,
+                self.us(r.span),
+                100.0 * r.span as f64 / span as f64,
+                r.entries,
+                100.0 * r.entries as f64 / entries as f64,
+                r.read as f64 / 1e6,
+                r.write as f64 / 1e6,
+                r.crossed,
+            );
+        }
+        let mut sites: Vec<_> = sites.into_iter().collect();
+        for by_entries in [false, true] {
+            sites.sort_by_key(|(_, r)| {
+                std::cmp::Reverse(if by_entries { r.entries } else { r.span })
+            });
+            let _ = writeln!(
+                out,
+                "\nCall sites by {}:\n\n| section | label | ops | us | entries | GDDR read MB | GDDR \
+                 write MB |\n|---|---|--:|--:|--:|--:|--:|",
+                if by_entries { "entries" } else { "time" }
+            );
+            for ((section, label), r) in sites.iter().take(20) {
+                let _ = writeln!(
+                    out,
+                    "| {section} | {} | {} | {:.1} | {} | {:.1} | {:.1} |",
+                    if label.is_empty() {
+                        "(unlabelled)"
+                    } else {
+                        label
+                    },
+                    r.ops,
+                    self.us(r.span),
+                    r.entries,
+                    r.read as f64 / 1e6,
+                    r.write as f64 / 1e6,
+                );
+            }
         }
     }
 
@@ -4319,6 +4420,7 @@ impl ProfileReport {
                     .filter_map(|(o, m)| m.as_ref().map(|m| (o.label, m))),
             );
             self.label_table(&mut out, &rows, "ops");
+            self.section_tables(&mut out, t, &medians);
             self.bytes_tables(&mut out, t, &medians);
             self.floor_table(&mut out, t, &medians);
             self.reads_table(&mut out, t, &medians);
@@ -5638,6 +5740,9 @@ mod tests {
             (
                 (0..n)
                     .map(|_| OpInfo {
+                        section: "",
+                        sections_crossed: 0,
+                        entries: 0,
                         label: "x",
                         what: "y",
                         units: 1,
@@ -5684,6 +5789,9 @@ mod tests {
     #[test]
     fn f3s_ceiling_counts_the_writer_waits_the_next_op_need_not_wait_for() {
         let info = |unread: Vec<(u16, [u16; 2])>| OpInfo {
+            section: "",
+            sections_crossed: 0,
+            entries: 0,
             label: "x",
             what: "y",
             units: 2,
@@ -5761,6 +5869,9 @@ mod tests {
             ..OpBytes::default()
         };
         let op = |what, b: u64, ahead: u64, per_unit: Vec<(u16, OpBytes)>| OpInfo {
+            section: "",
+            sections_crossed: 0,
+            entries: 0,
             label: "float_matmul",
             what,
             units: 2,
@@ -5802,6 +5913,9 @@ mod tests {
                 ),
                 // A product whose reads were skipped: still a product, nothing read ahead.
                 OpInfo {
+                    section: "",
+                    sections_crossed: 0,
+                    entries: 0,
                     label: "float_matmul",
                     what: "matmul gather",
                     units: 2,
@@ -5811,6 +5925,9 @@ mod tests {
                 },
                 // No `B`: not a product.
                 OpInfo {
+                    section: "",
+                    sections_crossed: 0,
+                    entries: 0,
                     label: "float_add",
                     what: "eltwise",
                     units: 2,
@@ -5894,6 +6011,9 @@ mod tests {
             (
                 (0..3)
                     .map(|_| OpInfo {
+                        section: "",
+                        sections_crossed: 0,
+                        entries: 0,
                         label: "x",
                         what: "y",
                         units: 2,

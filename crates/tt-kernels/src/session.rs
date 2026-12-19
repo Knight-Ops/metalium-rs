@@ -1182,6 +1182,9 @@ pub struct Session<T: Transport> {
     /// The caller's name for the ops it queues now ([`Session::set_op_label`]),
     /// kept in a capture's [`trace::OpRecord`]s.
     op_label: &'static str,
+    /// The model code's section for the ops queued now ([`Session::set_op_section`]), kept in a
+    /// capture's [`trace::OpRecord`]s.
+    op_section: &'static str,
     /// The op being queued must start at unit 0 (`Session::submit_jobs_on_first`: the mesh's
     /// ring-and-wait reads unit 0's words), whatever [`Session::deal_start`] would choose.
     pin_first: bool,
@@ -3505,6 +3508,7 @@ impl<T: Transport> Session<T> {
             last_dense_dealt: None,
             probe_scratch: None,
             op_label: "",
+            op_section: "",
             pin_first: false,
             deal_seed: None,
             spread_capture: false,
@@ -6324,6 +6328,8 @@ impl<T: Transport> Session<T> {
             c.ops.push(trace::OpRecord {
                 what,
                 label: self.op_label,
+                section: self.op_section,
+                sections_crossed: 0,
                 entries: c
                     .units
                     .iter()
@@ -9089,6 +9095,9 @@ impl<T: Transport> Session<T> {
                 .map(|o| crate::profile_mode::OpInfo {
                     label: o.label,
                     what: o.what,
+                    section: o.section,
+                    sections_crossed: o.sections_crossed,
+                    entries: o.entries.iter().map(|r| r.len() as u64).sum::<u64>() + o.bytes.listed,
                     units: o
                         .entries
                         .iter()
@@ -9149,6 +9158,19 @@ impl<T: Transport> Session<T> {
     /// charged back to it. Nothing else reads it.
     pub fn set_op_label(&mut self, label: &'static str) {
         self.op_label = label;
+    }
+
+    /// Name the model code's section the ops queued from here on belong to, for a capture's
+    /// records ([`trace::OpRecord::section`]): `burn_tt::profile::section`'s scope, so a
+    /// replay's device time, entries and GDDR bytes can be charged to the code that asked for
+    /// them. Nothing else reads it.
+    pub fn set_op_section(&mut self, section: &'static str) {
+        self.op_section = section;
+    }
+
+    /// The section [`Session::set_op_section`] last set (`""` before any).
+    pub fn op_section(&self) -> &'static str {
+        self.op_section
     }
 
     /// The label [`Session::set_op_label`] last set (`""` before any).

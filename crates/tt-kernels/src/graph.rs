@@ -765,6 +765,8 @@ mod tests {
         OpRecord {
             what: "w",
             label: "l",
+            section: "",
+            sections_crossed: 0,
             entries: Vec::new(),
             barrier: true,
             stamps: [0; crate::profile_mode::DETAILS],

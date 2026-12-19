@@ -281,13 +281,94 @@ impl CostModel {
     }
 }
 
+/// A trace's op rows charged to the model code's sections (`burn_tt::profile::section`), costliest
+/// estimate first, then its top 20 call sites (a section and an op's label) by estimate and by
+/// entries: what the profile's section tables give, from the plan's own counts and cost model.
+pub fn sections_json(rows: &[OpRow]) -> serde_json::Value {
+    #[derive(Default)]
+    struct Sum {
+        ops: u64,
+        entries: u64,
+        listed: u64,
+        gddr_read: u64,
+        gddr_write: u64,
+        est_us: f64,
+        crossed: u64,
+    }
+    impl Sum {
+        fn add(&mut self, r: &OpRow) {
+            self.ops += 1;
+            self.entries += r.entries;
+            self.listed += r.listed;
+            self.gddr_read += r.gddr_read;
+            self.gddr_write += r.gddr_write;
+            self.est_us += r.est_us;
+            self.crossed += u64::from(r.sections_crossed);
+        }
+        fn json(&self, keys: serde_json::Value) -> serde_json::Value {
+            let mut v = keys;
+            v["ops"] = serde_json::json!(self.ops);
+            v["entries"] = serde_json::json!(self.entries);
+            v["listed"] = serde_json::json!(self.listed);
+            v["gddr_read"] = serde_json::json!(self.gddr_read);
+            v["gddr_write"] = serde_json::json!(self.gddr_write);
+            v["est_us"] = serde_json::json!((self.est_us * 1e3).round() / 1e3);
+            v["crossed"] = serde_json::json!(self.crossed);
+            v
+        }
+    }
+    let name = |s: &str| {
+        if s.is_empty() {
+            "(no section)".to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    let mut sections: std::collections::BTreeMap<String, Sum> = Default::default();
+    let mut sites: std::collections::BTreeMap<(String, String), Sum> = Default::default();
+    for r in rows {
+        sections.entry(name(&r.section)).or_default().add(r);
+        sites
+            .entry((name(&r.section), r.label.clone()))
+            .or_default()
+            .add(r);
+    }
+    let mut by_section: Vec<_> = sections.into_iter().collect();
+    by_section.sort_by(|a, b| b.1.est_us.total_cmp(&a.1.est_us));
+    let mut sites: Vec<_> = sites.into_iter().collect();
+    let top = |sites: &[((String, String), Sum)]| {
+        sites
+            .iter()
+            .take(20)
+            .map(|((s, l), v)| v.json(serde_json::json!({ "section": s, "label": l })))
+            .collect::<Vec<_>>()
+    };
+    sites.sort_by(|a, b| b.1.est_us.total_cmp(&a.1.est_us));
+    let by_est = top(&sites);
+    sites.sort_by_key(|(_, v)| std::cmp::Reverse(v.entries + v.listed));
+    let by_entries = top(&sites);
+    serde_json::json!({
+        "by_section": by_section
+            .iter()
+            .map(|(s, v)| v.json(serde_json::json!({ "section": s })))
+            .collect::<Vec<_>>(),
+        "sites_by_est_us": by_est,
+        "sites_by_entries": by_entries,
+    })
+}
+
 /// One captured op of a plan, keyed as the profile mode keys its ops (`ops.tsv`): its trace, its
 /// index in the trace, its label and its first list's name.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct OpRow {
     pub index: usize,
     pub label: String,
     pub what: String,
+    /// The model code's section it was queued in (`burn_tt::profile::section`, `TT_SECTIONS=1`);
+    /// empty where none was open.
+    pub section: String,
+    /// Ops merged into it from another section (`OpRecord::sections_crossed`).
+    pub sections_crossed: u32,
     /// Units whose streams it has entries in.
     pub units: usize,
     /// Its entries on every unit, and on its busiest.
@@ -344,6 +425,8 @@ impl OpRow {
             index,
             label: op.label.to_string(),
             what: op.what.to_string(),
+            section: op.section.to_string(),
+            sections_crossed: op.sections_crossed,
             units: lens.iter().filter(|&&n| n > 0).count(),
             entries: lens.iter().sum(),
             entries_busiest: lens.iter().copied().max().unwrap_or(0),
@@ -372,7 +455,7 @@ impl OpRow {
     }
 
     fn json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut v = serde_json::json!({
             "index": self.index,
             "label": self.label,
             "what": self.what,
@@ -398,7 +481,12 @@ impl OpRow {
             "flops": self.flops,
             "stamps": self.stamps,
             "est_us": (self.est_us * 1e3).round() / 1e3,
-        })
+        });
+        if !self.section.is_empty() {
+            v["section"] = serde_json::json!(self.section);
+            v["sections_crossed"] = serde_json::json!(self.sections_crossed);
+        }
+        v
     }
 }
 
@@ -579,6 +667,9 @@ pub fn write_plan(
         doc["cost_model"] = json!(cost.describe());
         doc["footprint"] = json!(units);
         doc["op_rows"] = json!(rows.iter().map(OpRow::json).collect::<Vec<_>>());
+        if rows.iter().any(|r| !r.section.is_empty()) {
+            doc["sections"] = sections_json(&rows);
+        }
         let path = dir.join(format!("{}.json", trace_file_name(&t.name)));
         std::fs::write(&path, serde_json::to_string_pretty(&doc)? + "\n")?;
         written.push(path);
@@ -613,4 +704,57 @@ pub fn write_plan(
     std::fs::write(&path, serde_json::to_string_pretty(&plan)? + "\n")?;
     written.push(path);
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rows charged to their sections and call sites: sums by section (costliest estimate first),
+    /// the crossings counted, no section named `(no section)`.
+    #[test]
+    fn sections_sum_their_rows_and_rank_the_call_sites() {
+        let row = |section: &str, label: &str, entries: u64, est_us: f64, crossed: u32| OpRow {
+            section: section.into(),
+            label: label.into(),
+            entries,
+            listed: 10 * entries,
+            gddr_read: 100,
+            gddr_write: 1,
+            est_us,
+            sections_crossed: crossed,
+            ..Default::default()
+        };
+        let rows = [
+            row("attn.qkv", "float_matmul", 4, 30.0, 0),
+            row("router", "row_products", 1, 50.0, 0),
+            row("attn.qkv", "float_mul", 2, 5.0, 1),
+            row("", "float_add", 1, 1.0, 0),
+        ];
+        let v = sections_json(&rows);
+        let by = v["by_section"].as_array().unwrap();
+        let names: Vec<&str> = by.iter().map(|r| r["section"].as_str().unwrap()).collect();
+        assert_eq!(names, ["router", "attn.qkv", "(no section)"]);
+        assert_eq!(by[1]["ops"], 2);
+        assert_eq!(by[1]["entries"], 6);
+        assert_eq!(by[1]["listed"], 60);
+        assert_eq!(by[1]["est_us"], 35.0);
+        assert_eq!(by[1]["crossed"], 1);
+        assert_eq!(by[1]["gddr_read"], 200);
+        let first = |k: &str| {
+            let s = &v[k][0];
+            (
+                s["section"].as_str().unwrap().to_string(),
+                s["label"].as_str().unwrap().to_string(),
+            )
+        };
+        assert_eq!(
+            first("sites_by_est_us"),
+            ("router".into(), "row_products".into())
+        );
+        assert_eq!(
+            first("sites_by_entries"),
+            ("attn.qkv".into(), "float_matmul".into())
+        );
+    }
 }

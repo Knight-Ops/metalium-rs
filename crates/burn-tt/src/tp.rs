@@ -4827,6 +4827,11 @@ where
             self.mesh.card(c).set_op_label(label);
         }
     }
+    fn set_op_section(&mut self, section: &'static str) {
+        for c in 0..2 {
+            self.mesh.card(c).set_op_section(section);
+        }
+    }
     fn gddr_free_bytes(&mut self) -> Result<(u64, u64), TtError> {
         self.mesh.card(0).sync().map_err(TtError::from)?;
         self.mesh

@@ -1178,6 +1178,9 @@ fn sim_chips_factory(
         fn set_op_label(&mut self, label: &'static str) {
             self.session.set_op_label(label);
         }
+        fn set_op_section(&mut self, section: &'static str) {
+            self.session.set_op_section(section);
+        }
         fn trace_ops(&mut self, trace: u64) -> Result<Vec<tt_kernels::trace::OpRecord>, TtError> {
             self.buffers.trace_ops(&self.session, trace)
         }
