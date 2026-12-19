@@ -892,6 +892,50 @@ tensor route changed; no performance claim accompanies diagnostic adoption.
   bytes clear 12 bytes past the argument, on the caller's stack. The first version of `ioctl::lock_ctl` (never
   called before this) did that and the process died with SIGSEGV (exit 139) at its first `open_card`.
 
+## Another process's window: `tt-smi -r` on one card retargets the other card's windows (2026-12-18/19, cards 0 and 1)
+
+Every process on a card configures its TLB windows through the same configuration array in BAR0, and the driver
+arbitrates which process owns which index (`ALLOCATE_TLB`). Until 2026-12-19 `Device` never asked it: its pool handed
+out indices 0..209 from a local list (`tt-kmd`'s `TlbReservation` and its crate docs described claiming, but nothing
+called `Kmd::allocate_tlb`). `tt-smi -r` on one card opens the other too, the driver hands it the lowest index it
+thinks is free, and `tt-smi` retargets that index: a window this process holds. `Device::retarget` trusts its shadow,
+so every later read through the window returns the new target's words (zeros, in each case seen) until something
+forces a retarget.
+
+- **Symptom:** a list "did not finish (last finished: 0)" on a unit that had finished it. Four 512-row Qwen4 runs
+  (1797636752, 1797638118 on card 0; 1797638813, 1797639701 on card 1), each failing 25-56 s (dump and teardown
+  included) after the other card's `tt-smi -r`, which several times ended in `Bus error (core dumped)`. The stall dump
+  read QUEUE_DONE equal to the descriptor the host gave up on (51,746 / 63,300 / 355 / 53,394), every unit's queue
+  drained and its coordinates intact, while its first reads of (1, 2)'s mailboxes were garbage and later ones right.
+  The earlier 512-row "hangs" (1797627474, 1797631294, Inkling's router-b 1797630573) fit the same timing. A
+  `[DEBUG-hang]` loop hung with the block search on (2 of 3 runs, card 0) and off (2 of 7, card 1): not the search,
+  not the program cache, not the card. The card-side hypotheses cleared on the way are in
+  [failed-approaches.md](failed-approaches.md#firmware).
+- **Measured** (`probe_window_shadow`, 2026-12-19 01:11-01:18 UTC under `all`: one window held on the read card, a
+  known word read through it every ms for 60 s, the window's own configuration words in BAR0 read beside each read, a
+  fresh window reading the same word as a check; the other card reset by `tt-smi -r` during the read):
+
+  | Arm | Code | Read | `tt-smi -r` | Reads | Differed | Window configuration |
+  |---|---|---|---|---|---|---|
+  | A | main | card 0 | none | 56,494 | 0 | unchanged |
+  | B | main | card 0 | card 1 | 56,325 | **34,009**, all 0 | **moved** to `[fffffff8, 17ff, 40]` at 23.78 s; the fresh window read the word |
+  | C | main | card 1 | card 0 | 56,575 | 0 | unchanged |
+  | D | windows claimed | card 0 | card 1 | 56,300 | 0 | unchanged |
+  | E | windows claimed | card 1 | card 0 | 56,314 | 0 | unchanged |
+
+  Arm C did not collide in its one sample, probably because the driver gave `tt-smi` an index the reading process
+  did not hold (not checked); a collision needs the index handed out to be one in use. One sample per arm; the gate below does not depend on
+  `tt-smi`.
+- **Fix:** an arbitrating transport (`Transport::arbitrates_windows`, `claim_window`; `Kmd` claims through
+  `ALLOCATE_TLB`) gives `Device` only windows the driver gave it, each claimed once and kept for the `Device`'s life.
+  Gate `step356_window_claims` (silicon): a held window is never handed to a second driver handle, and its reads stay
+  right while that handle retargets its own (card 0, 1.42 s). The negative control, the same `Kmd` behind a transport
+  that does not arbitrate, collides: the second handle is given the held index, retargets it, and the read returns the
+  other tile's word (1.39 s). Both PASS, run 1797647419; `step12_mnist`'s single-card tests on the fix 7/7
+  (1797647426, 1797647431, 1797647437).
+- **Until a build has the fix:** never `tt-smi -r` one card while the other runs a job (`/mnt/nvme/tt-lock.sh`'s
+  rules: reset only under `all`).
+
 ## Matmul accumulation: the Matrix Unit's group adder (2026-10-11, card 0 and ttsim)
 
 Found by two of Burn's `conv3d` tests (`test_conv3d_groups`, `test_conv3d_complex`: `arange` operands, outputs of
