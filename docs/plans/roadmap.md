@@ -202,6 +202,9 @@ The plan is [batched-decode.md](batched-decode.md) (promoted 2026-11-19): its de
         reference's tokens; acceptance measured on burn-flex (no cards).
   - [ ] **Inkling on the card** (Phase B of [inkling-dspark.md](inkling-dspark.md)): an 8-row verify trace that keeps every
         row's argmax and features, a convolution-state rollback, the draft traced, and an 8-row pass near a step's cost.
+- [ ] **Muse Glimmer 1.5 (30B dense, text)** ([muse-glimmer.md](muse-glimmer.md), a host-first lane started 2026-12-19):
+  phase 1 (pins, `tt_models::glimmer`, the transformers reference, host gates) on burn-flex, no cards; phase 2 on two
+  cards (BFP8, ~15.4 GB a card) after the plan's backend gaps (GQA without copying K/V, a windowed KV cache).
 
 ### W4. Sampling on the grid
 The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -> 34.1 ms a step (achievements).
@@ -329,6 +332,7 @@ The full text is in `git show 3e4cefd:docs/plans/roadmap.md`, "Track 3".
 - [ ] **Tensor placement:** one card, replicated, split (T4).
 - [ ] **Per-card submission;** cross-card send/wait entries in trace streams.
 - [ ] **Tensor parallelism** for models past one card (`N`-split products and all-gather; [tensor-parallelism.md](tensor-parallelism.md) T4-T5): the 1.7B's decode first, then Inkling 2 Mini by experts. Qwen3.8-27B is local, out of scope for now. The 1.7B's batch-1 decode is built (Megatron, 7.19 ms against one card's 7.55, -4.2 to -4.8% across windows, bit for bit its one-card oracle); what a model past one card still needs is listed in the plan's status ("What a model past one card still needs").
+  - [ ] **Inkling 2 Mini's attention by head over the two cards** ([inkling-attention-tp.md](inkling-attention-tp.md), spec 2026-12-19): `q`/`gate_attn`/`k`/`v` dealt by head, `wo` row-parallel, the KV cache and conv states placed by heads; −0.69 GB a card a decode step (floor 8.71 -> 7.30 ms), the KV cache halved, per-head prefill work halved. After routed-only reads; closes the >32-row row-parallel item for every model.
 - [ ] **Data-parallel training,** B14 `DistributedBackend`: a host all-reduce (the oracle), then the Ethernet ring. Plan, contract, predictions and gates: [data-parallel-training.md](data-parallel-training.md).
   - [x] The fixed-order all-reduce (`burn_tt::distributed`, host-staged behind a `Transport` seam; the fold on the cards) and `DistributedBackend for TtBackend` (feature `distributed`, composing with `Fusion<TtBackend>`), 2026-11-29: `burn-tt/tests/distributed.rs`, `step293_dp_all_reduce` (ttsim `bh_x2`/`bh_x4`) pass.
   - [x] `tt-mnist --data-parallel 0,1` (MLP and transformer; traced by default as two traces a card, `--eager`), `tt_mnist::dp` with the burn-flex DP oracle; `step295_dp_traced` (ttsim: traced equals eager bit for bit) passes.
@@ -612,6 +616,10 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
 
 ## Device-side backlog
 
+- [ ] **The fixed cost of a decode run** ([per-run-overhead.md](per-run-overhead.md), draft 2026-12-19): ~10.7 us a
+  run outside data, 2,450 runs a step on Inkling 2 Mini. Levers: NC arriving at the barrier itself (A, 0.5-0.9 ms),
+  pair overlap inside a run (H, 0.5-1.3 ms, after the role runner's runtime arguments), the precomputed release
+  (P0b again, 0.46-0.58 ms). Meter A and H on card 0 first (the plan's §6).
 - [ ] **I-cache:**
   - hot reload of running cores;
   - `load_and_start_staged` (`SuppressZeroing`/`WaitOutZeroing`, the silicon pair);

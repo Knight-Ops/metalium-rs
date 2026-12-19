@@ -8,6 +8,7 @@ pub mod delta_bound;
 pub mod fp8;
 pub mod gemma4;
 pub mod generate;
+pub mod glimmer;
 pub mod image_input;
 pub mod inkling;
 pub mod inkling_dspark;

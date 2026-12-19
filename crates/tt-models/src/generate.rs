@@ -624,6 +624,18 @@ pub trait FixedShapeDecoder<B: Backend> {
     /// An empty cache of `max_len` positions, in the model's dtype.
     fn new_cache(&self, max_len: usize, device: &B::Device) -> Self::Cache;
 
+    /// The positions a length `len` the decoder attends to is best a multiple of (1: any): a
+    /// [`TracedGenerator`] rounds its cache and the lengths its steps and chunks attend to up to it
+    /// ([`Shapes::rounded`]). The positions it adds are past every request's, masked as every
+    /// position not yet written is. Inkling's flash-style attention cuts its keys in blocks of
+    /// `attention_sinks::FLASH_BLOCK` only where the length is a multiple of it: 8,320 positions
+    /// cut in 65 blocks of 128, 920 blocks a 128-row chunk where 8,448 cut in 504 (profile
+    /// `1797668322`, card 0).
+    fn length_block(&self, len: usize) -> usize {
+        let _ = len;
+        1
+    }
+
     /// An empty cache of `max_len` positions for each of `batch` sequences, whose [`Self::step`]
     /// takes a token of each (`[batch, 1]`) at one shared position and gives each one's logits
     /// (`[batch, vocab]`), each row its own step's alone bit for bit (`crate::batched`,
@@ -1007,6 +1019,44 @@ impl Shapes {
         self
     }
 
+    /// The same with each length rounded up to a multiple of `block(length)` (a decoder's
+    /// [`FixedShapeDecoder::length_block`]): the cache to one of that block and of the largest
+    /// chunk alike ([`Self::checked`] needs the latter), each step's and chunk's length to one of
+    /// its own block, at most the cache's. Unchanged where every block is 1.
+    pub fn rounded(&self, block: impl Fn(usize) -> usize) -> Shapes {
+        fn gcd(a: usize, b: usize) -> usize {
+            if b == 0 {
+                a
+            } else {
+                gcd(b, a % b)
+            }
+        }
+        let b = block(self.max_len).max(1);
+        let max_len = if b == 1 {
+            self.max_len
+        } else {
+            let largest = self.chunks.iter().copied().max().unwrap_or(1).max(1);
+            self.max_len.next_multiple_of(b / gcd(b, largest) * largest)
+        };
+        let up = |lens: &[usize]| -> Vec<usize> {
+            lens.iter()
+                .map(|&l| {
+                    if l == self.max_len {
+                        max_len
+                    } else {
+                        l.next_multiple_of(block(l).max(1)).min(max_len)
+                    }
+                })
+                .collect()
+        };
+        Shapes {
+            max_len,
+            chunks: self.chunks.clone(),
+            steps: up(&self.steps),
+            prefixes: up(&self.prefixes),
+        }
+    }
+
     /// Sorted and checked: every chunk and step length a shape the cache can take.
     fn checked(&self) -> Result<Shapes, GenerateError> {
         let sorted = |v: &[usize]| {
@@ -1151,7 +1201,8 @@ pub(crate) fn generate_fixed_cached<B: Backend, M: FixedShapeDecoder<B>>(
     shapes: &Shapes,
     device: &B::Device,
 ) -> Result<(Generation, M::Cache), GenerateError> {
-    let shapes = shapes.checked()?;
+    // Rounded as a traced generation's ([`TracedGenerator::new`]), so it computes the same shapes.
+    let shapes = shapes.rounded(|l| model.length_block(l)).checked()?;
     check_request(prompt, steps, shapes.max_len)?;
     let mut cache = model.new_cache(shapes.max_len, device);
     let mut out = Generation::new(steps);
@@ -1480,7 +1531,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         use burn_tt::startup::{span, Stage};
         let _build = span(Stage::Build);
         let numerics = burn_tt::numerics(*device)?;
-        let mut shapes = shapes.checked()?;
+        let mut shapes = shapes.rounded(|l| model.length_block(l)).checked()?;
         let max_len = shapes.max_len;
         let mut caches = vec![model.new_cache(max_len, device)];
         if private {
@@ -2353,6 +2404,32 @@ mod tests {
             let e = check_sampler(&bad).unwrap_err().to_string();
             assert!(e.contains(why), "{bad:?}: {e}");
         }
+    }
+
+    /// A decoder's length block rounds the cache to it and to the largest chunk, and each length
+    /// attended to its own block; a block of 1 changes nothing.
+    #[test]
+    fn shapes_round_up_to_a_decoders_length_block() {
+        let flash = |l: usize| if l > 512 { 256 } else { 1 };
+        let s = Shapes::new(8320, &[64, 128]).rounded(flash);
+        assert_eq!(s.max_len, 8448);
+        assert_eq!(s.steps, [64, 128, 256, 512, 1024, 2048, 4096, 8192, 8448]);
+        assert_eq!(s.prefixes, s.steps);
+        assert!(s.checked().is_ok());
+        let s = Shapes::new(8320, &[64, 128])
+            .with_steps(&[700, 3000])
+            .with_prefixes(&[])
+            .rounded(flash);
+        assert_eq!(s.steps, [768, 3072, 8448]);
+        assert_eq!(s.prefixes, [8448]);
+        // A largest chunk past the block: the cache a multiple of both.
+        assert_eq!(Shapes::new(8320, &[1024]).rounded(flash).max_len, 9216);
+        let plain = Shapes::new(8320, &[64, 128]);
+        assert_eq!(plain.rounded(|_| 1), plain);
+        assert_eq!(
+            Shapes::new(320, &[64]).rounded(flash),
+            Shapes::new(320, &[64])
+        );
     }
 
     #[test]

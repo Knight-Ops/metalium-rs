@@ -550,8 +550,36 @@ impl DramAlloc {
         let slots = bytes.div_ceil(TILE_SLOT).max(1);
         let len = slots * TILE_SLOT;
         let Some((&at, &free)) = self.free[channel].iter().find(|(_, &l)| l >= len) else {
+            // Name what is free, so a refusal says whether the channel is full or only cut up:
+            // its free map (runs of 1 MiB or more, by offset), and every channel's free bytes and
+            // largest run, for whether another channel had room.
+            let total: u64 = self.free[channel].values().sum();
+            let largest = self.free[channel].values().max().copied().unwrap_or(0);
+            let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+            let (big, small): (Vec<_>, Vec<_>) =
+                self.free[channel].iter().partition(|(_, &l)| l >= 1 << 20);
+            let runs: Vec<String> = big
+                .iter()
+                .map(|(&at, &l)| format!("{:.1}+{:.1}", mib(at), mib(l)))
+                .collect();
+            let channels: Vec<String> = self
+                .free
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let free: u64 = f.values().sum();
+                    let largest = f.values().max().copied().unwrap_or(0);
+                    format!("{i}: {:.1}/{:.1}", mib(free), mib(largest))
+                })
+                .collect();
             return Err(TensorError::Shape(format!(
-                "no {len} contiguous bytes left on channel {channel}"
+                "no {len} contiguous bytes left on channel {channel}: {total} free, largest block {largest}; \
+                 its free runs of 1 MiB or more (offset+length MiB): [{}], and {} smaller ({:.1} MiB); \
+                 by channel (free/largest MiB): [{}]",
+                runs.join(", "),
+                small.len(),
+                mib(small.iter().map(|(_, &l)| l).sum()),
+                channels.join(", ")
             )));
         };
         self.free[channel].remove(&at);
@@ -4567,21 +4595,23 @@ pub(crate) fn matmul_grouped(
     } else {
         kc
     };
-    // Pages are dealt over the units, a page to a unit where there are as many pages: each
-    // page's product on one unit reads its `A` and its block once.
-    let per_page = units.div_ceil(pages).max(1);
+    // A page's blocks all on one unit, in a row, its `A` held across them
+    // (`record::GATHER_A_RESIDENT`, `K` whole): the page reads its `A` once and its block once.
+    // Its blocks dealt over the units instead read its `A` once a block (slice 9's first form:
+    // 18 times a page at Inkling 2 Mini's `gate`, 518 of a product's 811 MB, profile
+    // `1797668322`). Pages go to units in turn, a unit's pages one after another.
     let plan = crate::tile_op::matmul::Plan {
         tiles: [mt, kt, nt],
         m: 32,
-        block: blocks([mt, nt], [mc, nc], per_page),
+        block: blocks([mt, nt], [mc, nc], 1),
         k_block: kc,
         staging: Staging::Slots,
-        units,
+        units: 1,
         route,
         fidelity,
         allow_mop: false,
         thin: 0,
-        resident_a: false,
+        resident_a: true,
         col_runs: None,
         unpack_b: false,
         packed_a: None,
@@ -4597,24 +4627,24 @@ pub(crate) fn matmul_grouped(
         n,
         crate::tile_op::matmul::result_elem(out),
     )?;
-    let mut jobs: Vec<Job> = Vec::new();
-    let mut page_of: Vec<usize> = Vec::new();
+    let units = units.max(1);
+    // Each unit's jobs in order; job `r` of unit `u` is laid at `r units + u` (job `j` runs on
+    // unit `j % units`), a unit with fewer jobs given empty ones.
+    let mut per_unit: Vec<Vec<(usize, Job)>> = vec![Vec::new(); units.min(pages)];
     let mut desc = crate::graph::OpDesc::new("grouped matmul", [a, b, pid], [&c]);
     for p in 0..pages {
         let mut ra = a.tensor_ref();
         ra.first += (p * a.grid()[1]) as u32;
         let mut rc = c.tensor_ref();
         rc.first += (p * nt) as u32;
-        // `push_jobs` deals its jobs on from `jobs.len()` (a unit's halves continue), and the
-        // page's are then routed to its block.
-        let start = jobs.len();
+        // The page's jobs as one unit's (the plan's one unit: its later blocks hold `A`), then
+        // routed to its block.
+        let mut page = Vec::new();
         let built = plan
-            .push_jobs(&mut jobs, [ra, b.tensor_ref(), rc], [false, false])
+            .push_jobs(&mut page, [ra, b.tensor_ref(), rc], [false, false])
             .and_then(|tile| {
-                let page = jobs.split_off(start);
                 let page = route_gathers(page, pid, [p, block, bound], mode, idx_slot)?;
-                page_of.extend(std::iter::repeat_n(p, page.len()));
-                jobs.extend(page);
+                per_unit[p % units].extend(page.into_iter().map(|job| (p, job)));
                 Ok(tile)
             });
         match built {
@@ -4625,9 +4655,17 @@ pub(crate) fn matmul_grouped(
             }
         }
     }
+    let rounds = per_unit.iter().map(Vec::len).max().unwrap_or(0);
+    let mut jobs: Vec<Job> = vec![Vec::new(); rounds * units];
+    let mut page_of: Vec<usize> = vec![usize::MAX; rounds * units];
+    for (u, js) in per_unit.into_iter().enumerate() {
+        for (r, (p, job)) in js.into_iter().enumerate() {
+            jobs[r * units + u] = job;
+            page_of[r * units + u] = p;
+        }
+    }
     // As in [`matmul_routed_joined`]: a job holding its `A` resident while the job before on its
     // unit, another page's, may still compute from that slot waits for it.
-    let units = units.max(1);
     for g in (units..jobs.len()).rev() {
         if page_of[g] != page_of[g - units] && holds_a(&jobs[g]) {
             jobs[g].insert(
@@ -10794,8 +10832,8 @@ fn sum_products_lanes(
     units: usize,
 ) -> Result<Option<Work>> {
     use crate::sfpu::reduce::{
-        accumulate_products_of_column, finish, products_lanes_requirements, products_prior,
-        roles_products, Axis, ProductsLayout, ReduceOp,
+        finish, lane_runs, products_lanes_requirements, roles_products_lanes, Axis, ProductsLayout,
+        ReduceOp,
     };
     let n = x.cols;
     let [rt, ct] = w.grid();
@@ -10846,7 +10884,9 @@ fn sum_products_lanes(
         }
         let q = job % width;
         last_set[q] ^= 1;
-        let set = last_set[q] * lanes;
+        let slots = prior_base + (last_set[q] * lanes) as u64 * TILE_SLOT;
+        let tile_cols: Vec<u32> = cols.iter().map(|&j| (j % 32) as u32).collect();
+        let (runs, order) = lane_runs(&tile_cols);
         for (k, tiles) in chunks.iter().enumerate() {
             let h = last_half[q] ^ 1;
             last_half[q] = h;
@@ -10863,69 +10903,63 @@ fn sum_products_lanes(
                 gather.extend(span_reads(&[x.tile(r, g)], xa)?.0);
                 at.push([wa, xa]);
             }
-            for (c, &j) in cols.iter().enumerate() {
-                let slot = prior_base + (set + c) as u64 * TILE_SLOT;
-                let mut inputs = Vec::with_capacity(tiles.len() + 1);
-                if k > 0 {
-                    inputs.push(products_prior());
-                }
-                for r in tiles.clone() {
-                    let v = if r + 1 == rt { valid } else { 32 };
-                    inputs.push(accumulate_products_of_column(
-                        r == 0,
-                        r + 1 == rt,
-                        v,
-                        (j % 32) as u32,
-                    ));
-                }
-                let (code, loops) = roles_products(
-                    &layout,
-                    h,
-                    (k > 0).then_some(slot),
-                    &at,
-                    slot,
-                    &inputs,
-                    if last { &fin } else { &no_finish },
-                );
-                let scatter = if last {
-                    vec![
+            // One kernel takes all the job's columns, each from its own slot.
+            let (code, loops) = roles_products_lanes(
+                &layout,
+                h,
+                k > 0,
+                &at,
+                tiles.clone(),
+                rt,
+                valid,
+                &runs,
+                slots,
+                if last { &fin } else { &no_finish },
+            );
+            let scatter = if last {
+                order
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, &c)| {
+                        let j = 32 * g + c as usize;
                         [
-                            record::WRITE_RUN,
-                            (j * ct + col) as u32,
-                            1,
-                            slot as u32,
-                            0,
-                            0,
-                            0,
-                            0,
-                        ],
-                        ro.encode()[0],
-                        ro.encode()[1],
-                    ]
-                } else {
-                    Vec::new()
-                };
-                // The chunk's reads before its first column's kernel; its other columns' kernels
-                // read what is there. Blocks alternate their halves as a group's must; the reads'
-                // half is the chunk's, which the last chunk's kernels did not read.
-                steps.extend([
-                    Step::List {
-                        what: "products gather",
-                        entries: if c == 0 { gather.clone() } else { Vec::new() },
-                    },
-                    Step::Kernel {
-                        roles: Arc::new(code),
-                        init: layout.init.clone(),
-                        mop: Box::new([None; 3]),
-                        loops: Arc::new(loops),
-                        half: Some(((steps.len() / 3) % 2) as u8),
-                    },
-                    Step::List {
-                        what: "products scatter",
-                        entries: scatter,
-                    },
-                ]);
-            }
+                            [
+                                record::WRITE_RUN,
+                                (j * ct + col) as u32,
+                                1,
+                                (slots + i as u64 * TILE_SLOT) as u32,
+                                0,
+                                0,
+                                0,
+                                0,
+                            ],
+                            ro.encode()[0],
+                            ro.encode()[1],
+                        ]
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // Blocks alternate their halves as a group's must; the reads' half is the chunk's,
+            // which the last chunk's kernel did not read.
+            steps.extend([
+                Step::List {
+                    what: "products gather",
+                    entries: gather,
+                },
+                Step::Kernel {
+                    roles: Arc::new(code),
+                    init: layout.init.clone(),
+                    mop: Box::new([None; 3]),
+                    loops: Arc::new(loops),
+                    half: Some(((steps.len() / 3) % 2) as u8),
+                },
+                Step::List {
+                    what: "products scatter",
+                    entries: scatter,
+                },
+            ]);
         }
         jobs.push(steps);
     }
@@ -13785,6 +13819,169 @@ mod tests {
         }
     }
 
+    /// What a grouped product (slice 9) reads, by unit, at Inkling 2 Mini's shapes on one of two
+    /// cards (64 experts and the zero block, `ff` 1152, hidden 2304, a 128-token chunk's 96
+    /// pages): each page's `A` once a unit, `B` its block once. `cargo test -p tt-kernels
+    /// grouped_products_read -- --nocapture` prints the table.
+    #[test]
+    fn grouped_products_read_a_page_once_a_unit() {
+        use crate::matmul::{Fidelity, SrcRoute};
+        use tt_isa::dm::record;
+        use tt_isa::format::TileFormat;
+        let units = 120;
+        let (hidden, ff, blocks, pages) = (2304, 1152, 65, 96);
+        let bfp8 = Elem::Packed(TileFormat::BFP8);
+        for mode in [super::Routed::Columns, super::Routed::Rows] {
+            let mut alloc = DramAlloc::new(&tt_isa::dram::Dram::FULL);
+            let (k, b) = match mode {
+                super::Routed::Columns => (
+                    hidden,
+                    DramTensor::alloc_elem(&mut alloc, hidden, blocks * ff, bfp8).unwrap(),
+                ),
+                super::Routed::Rows => (
+                    ff,
+                    DramTensor::alloc_elem(&mut alloc, blocks * ff, hidden, bfp8).unwrap(),
+                ),
+            };
+            let a = DramTensor::alloc(&mut alloc, pages * 32, k).unwrap();
+            let pid = DramTensor::alloc_elem(&mut alloc, pages, 1, Elem::I32).unwrap();
+            let route = SrcRoute::edges(a.format(), b.format()).unwrap();
+            let work = super::matmul_grouped(
+                &mut alloc,
+                &a,
+                &b,
+                &pid,
+                ff / 32,
+                mode,
+                route,
+                Fidelity::HiFi2,
+                units,
+                0,
+                crate::matmul::Out::Fp32,
+            )
+            .unwrap();
+            // Each indexed gather as the gather its index (any valid block) makes.
+            let mut per_unit = vec![crate::profile_mode::OpBytes::default(); units];
+            for (j, job) in work.jobs.iter().enumerate() {
+                for step in job {
+                    let Step::List { entries, .. } = step else {
+                        continue;
+                    };
+                    let mut plain = Vec::with_capacity(entries.len());
+                    let mut i = 0;
+                    while i < entries.len() {
+                        let n = record::len(entries[i][0]).max(1);
+                        if entries[i][0] == record::GATHER_INDEXED {
+                            let g = record::indexed_gather(&entries[i..i + n], &mut |_| 0).unwrap();
+                            plain.extend_from_slice(&g);
+                        } else {
+                            plain.extend_from_slice(&entries[i..(i + n).min(entries.len())]);
+                        }
+                        i += n;
+                    }
+                    per_unit[j % units].count(&plain);
+                }
+            }
+            let total =
+                per_unit
+                    .iter()
+                    .fold(crate::profile_mode::OpBytes::default(), |mut t, u| {
+                        t.read += u.read;
+                        t.reads += u.reads;
+                        t.a += u.a;
+                        t.b += u.b;
+                        t
+                    });
+            // `B`: each page its expert's block once, a BFP8 slot a tile. `A`: a page's tile row
+            // of F32 tiles once, on the one unit it is dealt to.
+            let b_tiles = (hidden / 32) * (ff / 32);
+            let b_once = (pages * b_tiles) as u64 * TileFormat::BFP8.slot_bytes();
+            let a_once = (pages * (k / 32)) as u64 * TileFormat::FP32.slot_bytes();
+            println!(
+                "{mode:?}: {} jobs, read {:.1} MB in {} reads: A {:.1} MB (once a page {:.1}), B {:.1} MB (a block a page {:.1})",
+                work.jobs.len(),
+                total.read as f64 / 1e6,
+                total.reads,
+                total.a as f64 / 1e6,
+                a_once as f64 / 1e6,
+                total.b as f64 / 1e6,
+                b_once as f64 / 1e6,
+            );
+            assert_eq!(total.b, b_once, "{mode:?}: B once a page");
+            assert_eq!(total.a, a_once, "{mode:?}: A once a page");
+            // A page's jobs on one unit, the pages over the units in turn.
+            for (j, job) in work.jobs.iter().enumerate() {
+                assert!(
+                    job.is_empty() || j % units < pages,
+                    "{mode:?}: job {j} on an idle unit"
+                );
+            }
+        }
+    }
+
+    /// `step350`'s many-page shapes (12 pages on 8 units): each page's later blocks hold its `A`,
+    /// some units run two pages one after the other, and no page's first block holds `A` (it
+    /// reads its own, so no pages' break is needed): what its bits check is that layout.
+    #[test]
+    fn step350s_many_pages_hold_a_a_page() {
+        use crate::matmul::{Fidelity, SrcRoute};
+        use tt_isa::format::TileFormat;
+        let bfp8 = Elem::Packed(TileFormat::BFP8);
+        for (mode, [block, k, n]) in [
+            (super::Routed::Columns, [16, 768, 64]),
+            (super::Routed::Rows, [24, 96, 768]),
+        ] {
+            let mut alloc = DramAlloc::new(&tt_isa::dram::Dram::FULL);
+            let (acols, [wr, wc]) = match mode {
+                super::Routed::Columns => (k, [k, 4 * block * 32]),
+                super::Routed::Rows => (block * 32, [4 * block * 32, n]),
+            };
+            let a = DramTensor::alloc(&mut alloc, 12 * 32, acols).unwrap();
+            let b = DramTensor::alloc_elem(&mut alloc, wr, wc, bfp8).unwrap();
+            let pid = DramTensor::alloc_elem(&mut alloc, 12, 1, Elem::I32).unwrap();
+            let route = SrcRoute::edges(a.format(), b.format()).unwrap();
+            let work = super::matmul_grouped(
+                &mut alloc,
+                &a,
+                &b,
+                &pid,
+                block,
+                mode,
+                route,
+                Fidelity::HiFi4,
+                8,
+                0,
+                crate::matmul::Out::Fp32,
+            )
+            .unwrap();
+            let held = work.jobs.iter().filter(|j| super::holds_a(j)).count();
+            let breaks = work
+                .jobs
+                .iter()
+                .filter(|j| {
+                    j.iter().any(
+                        |s| matches!(s, Step::List { what, .. } if *what == "grouped pages' break"),
+                    )
+                })
+                .count();
+            let per_page = held / 12 + 1;
+            println!(
+                "{mode:?}: {} jobs, {held} holding A ({per_page} blocks a page), {breaks} breaks",
+                work.jobs.len()
+            );
+            assert!(
+                per_page > 1 && held % 12 == 0,
+                "{mode:?}: a page's later blocks hold A"
+            );
+            assert_eq!(
+                work.jobs.len(),
+                8 * 2 * per_page,
+                "{mode:?}: two pages on some units"
+            );
+            assert_eq!(breaks, 0, "{mode:?}: a page's first block reads its own A");
+        }
+    }
+
     /// A packed `A` ([`super::pack_row`]) is read as its `K / 1024` packed tiles on a unit's first
     /// block, and not at all on its later ones; `B` is read as before. Without it, each block
     /// reads `K / 32` thin `A` tiles (once a unit with `resident_a`).
@@ -15203,6 +15400,42 @@ mod by_column_tests {
         assert_eq!(after, before, "the refused grid gave back its first column");
         assert_eq!(a.narrow_next, at, "a refused grid moves no start");
         a.free(&filler);
+    }
+
+    /// A trace stream refused its one contiguous block names the channel's free total and its
+    /// largest block, so a refusal says whether the channel is full or only cut up (Inkling's
+    /// 1,024-row chunk, 2026-12-19: "no 153699520 contiguous bytes left on channel 0" said neither).
+    #[test]
+    fn a_refused_stream_block_names_what_the_channel_has_free() {
+        let mut a = DramAlloc::new(&Dram::FULL);
+        let total = a.free[0].values().sum::<u64>();
+        let first = a.alloc_on(0, 4 * TILE_SLOT).unwrap();
+        let _middle = a.alloc_on(0, 4 * TILE_SLOT).unwrap();
+        a.free(&first);
+        // Free: the first 4 slots, then everything after the middle block. Ask for more than the
+        // larger run but less than both together: cut up, not full.
+        let largest = total - 8 * TILE_SLOT;
+        let free = total - 4 * TILE_SLOT;
+        let ask = largest + TILE_SLOT;
+        let e = a.alloc_on(0, ask).unwrap_err().to_string();
+        assert!(
+            e.contains(&format!("{free} free, largest block {largest}")),
+            "{e}"
+        );
+        // Its free map: the 4 slots before the middle block are under 1 MiB, the tail after it a
+        // run of its own; and every channel's free bytes and largest run.
+        let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+        let tail = format!("{:.1}+{:.1}", mib(8 * TILE_SLOT), mib(largest));
+        assert!(e.contains(&format!("[{tail}], and 1 smaller")), "{e}");
+        let channels = (0..a.free.len())
+            .filter(|i| e.contains(&format!("{i}: ")))
+            .count();
+        assert_eq!(channels, a.free.len(), "every channel named: {e}");
+        assert_eq!(
+            a.free[0].values().sum::<u64>(),
+            free,
+            "a refusal takes nothing"
+        );
     }
 }
 
