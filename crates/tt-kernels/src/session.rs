@@ -1586,6 +1586,19 @@ struct DramState {
     contiguous_b: std::collections::HashMap<ContiguousKey, (u32, u64)>,
 }
 
+/// The kernel a segment's lists run: its first `KERNEL` entry's roles (`Session::enqueue_segment`).
+fn segment_kernel(seg: &Segment) -> Option<Kernel<'_>> {
+    seg.kernel_roles.first().map(|roles| {
+        let [unpack, math, pack] = &**roles;
+        Kernel {
+            restores_semaphores: true,
+            mop: seg.mop,
+            loops: [&seg.loops[0], &seg.loops[1], &seg.loops[2]],
+            ..Kernel::new([unpack, math, pack], Schedule::Concurrent(&seg.init))
+        }
+    })
+}
+
 /// One mover list for one unit: list entries, the `KERNEL` entries among
 /// them (whose generation is filled in when the list is started), and the
 /// matmul programs those kernels run.
@@ -6313,6 +6326,10 @@ impl<T: Transport> Session<T> {
         let first = self.deal_start(&jobs, &desc, units);
         let start = self.mark();
         let result = self.enqueue_work_inner(jobs, units, first, budget, &mut what);
+        // A linked op's programs, reserved until all its lists were queued (`place_linked`).
+        for unit in &mut self.units {
+            unit.programs.unreserve_all();
+        }
         self.host.ops += 1;
         self.stage(HostStage::Enqueue, start);
         if let (Some(c), Some(starts)) = (self.capture.as_mut(), starts) {
@@ -6693,6 +6710,8 @@ impl<T: Transport> Session<T> {
                 }
             }
         }
+        // Lists of a linked op queued so far (`place_linked`).
+        let mut linked_queued = 0usize;
         while per_unit.iter().any(|q| !q.is_empty()) {
             for (u, q) in per_unit.iter_mut().enumerate() {
                 if let Some(Some(mut seg)) = q.pop_front() {
@@ -6743,7 +6762,21 @@ impl<T: Transport> Session<T> {
                         && self.busy_anchor.is_some()
                         && seg.what == tensor::BUSY_PREFETCH;
                     let at = self.capture.as_ref().map_or(0, |c| c.units[u].stream.len());
-                    self.enqueue_segment(u, &seg, budget)?;
+                    if let Err(e) = self.enqueue_segment(u, &seg, budget) {
+                        if is_linked && linked_queued > 0 {
+                            // Its partners' lists, queued, wait on this unit's credits: the run
+                            // stalls until its sync times out. `place_linked` reserves every
+                            // list's programs so that this cannot come from the program cache;
+                            // named here so that whatever else does is not an anonymous timeout.
+                            eprintln!(
+                                "session: a linked op ({}) refused on unit {u} after {linked_queued} of \
+                                 its lists were queued, which wait on its credits: {e}",
+                                *what
+                            );
+                        }
+                        return Err(e);
+                    }
+                    linked_queued += 1;
                     if busy {
                         let end = self.capture.as_ref().map_or(0, |c| c.units[u].stream.len());
                         self.busy_moves.push((u, at..end));
@@ -6964,12 +6997,40 @@ impl<T: Transport> Session<T> {
         &mut self,
         per_unit: &[std::collections::VecDeque<Option<Segment>>],
     ) -> Result<(), TensorError> {
+        // Reserved, not only pinned: placing a later list, and the queueing's drains, unpin
+        // everything, and an earlier list's programs of this op could then be evicted to make
+        // room, its placement at queueing refused after its partners' lists were queued (which
+        // then wait on its credits until the run times out: `1797680788`, a measured pulled
+        // candidate on 120 units). Reserved, a unit whose lists cannot all be resident together
+        // is refused here, with nothing of the op on the card. `Session::enqueue_work` releases
+        // them once the op is queued or refused.
         for (u, q) in per_unit.iter().enumerate() {
+            let mut reserving = false;
             for seg in q.iter().flatten() {
                 if seg.resident && !seg.kernels.is_empty() {
                     self.ensure_unit(u)?;
-                    self.place_segment(u, seg)?;
+                    if !reserving {
+                        self.units[u].programs.set_reserving(true);
+                        reserving = true;
+                    }
+                    let mut placed = self.place_segment(u, seg).map(|_| ());
+                    // A capture's setup runs from the program cache as well (`enqueue_segment`):
+                    // its program reserved too, whether or not the tile will need it then.
+                    if placed.is_ok() && self.capture.is_some() {
+                        placed = match segment_kernel(seg).map(|k| runtime::setup_program(&k)) {
+                            Some(Ok(Some(setup))) => self.place_program(u, &setup).map(|_| ()),
+                            Some(Err(e)) => Err(e.into()),
+                            _ => Ok(()),
+                        };
+                    }
+                    if let Err(e) = placed {
+                        self.units[u].programs.set_reserving(false);
+                        return Err(e);
+                    }
                 }
+            }
+            if reserving {
+                self.units[u].programs.set_reserving(false);
             }
         }
         Ok(())
@@ -6989,15 +7050,7 @@ impl<T: Transport> Session<T> {
         // a drain unpins every program, and those placed for this list must
         // stay pinned until it has run -- the next placement would otherwise
         // be free to evict them under it.
-        let kernel = seg.kernel_roles.first().map(|roles| {
-            let [unpack, math, pack] = &**roles;
-            Kernel {
-                restores_semaphores: true,
-                mop: seg.mop,
-                loops: [&seg.loops[0], &seg.loops[1], &seg.loops[2]],
-                ..Kernel::new([unpack, math, pack], Schedule::Concurrent(&seg.init))
-            }
-        });
+        let kernel = segment_kernel(seg);
         let start = self.mark();
         if let Some(kernel) = &kernel {
             let idle = {
