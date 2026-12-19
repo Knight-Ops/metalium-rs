@@ -5732,6 +5732,40 @@ pub fn attention_sinks_folded<B: burn_backend::Backend>(
     (e / denom.expand([b, h, m, l])).matmul(v)
 }
 
+/// The most key blocks [`attention_partials`]' one op combines an item: more are composed
+/// ([`ATTENTION_COMPOSED`]), and said so ([`fallback_named`]).
+pub const ATTENTION_MAX_BLOCKS: usize = 32;
+
+/// The report's, a capture's and the profile's name for the jobs of [`attention_partials`]'
+/// composition run in its place on `Tt` (`docs/plans/operand-reuse.md` R0): every op of the
+/// composed path is charged to it, not to its own Burn op.
+pub const ATTENTION_COMPOSED: &str = "attention/partials composed";
+
+/// How many distinct refusals [`fallback_named`] has reported.
+static FALLBACKS_NAMED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Say once (on standard error, `burn-tt:`) why [`attention_partials`]' one op refused a shape it
+/// otherwise takes: a limit of the op, not a choice, so the composed path that runs instead is
+/// slower without anything else saying so. Each distinct reason and shape is said once.
+fn fallback_named(why: String) {
+    let mut named = FALLBACKS_NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    if !named.contains(&why) {
+        eprintln!(
+            "burn-tt: attention as one op refused: {why}; composing it ({ATTENTION_COMPOSED})"
+        );
+        named.push(why);
+    }
+}
+
+/// Every refusal [`fallback_named`] has reported, in order. Dev-facing, for gates.
+#[doc(hidden)]
+pub fn attention_fallbacks_named() -> Vec<String> {
+    FALLBACKS_NAMED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// A flash-style attention's block part (`tt_models::attention_sinks::attention_sinks_flash`) as
 /// one op on the card (`module::attention_partials_rows`), bit for bit its composition
 /// ([`attention_partials_folded`]): `q` `[b, kv, m, d]` (a key/value head's `m = groups t` query rows
@@ -5774,7 +5808,14 @@ pub fn attention_partials<B: burn_backend::Backend>(
         return None;
     }
     let nb = blocks.map_or(l / lb, |x| x.dims()[1]);
-    if blocks.is_some_and(|x| x.dims()[0] != 1 || nb == 0 || nb > 32) {
+    if blocks.is_some_and(|x| x.dims()[0] != 1 || nb == 0) {
+        return None;
+    }
+    if blocks.is_some() && nb > ATTENTION_MAX_BLOCKS {
+        fallback_named(format!(
+            "{nb} chosen key blocks of {lb} (more than {ATTENTION_MAX_BLOCKS}), queries {:?}",
+            q.dims()
+        ));
         return None;
     }
     let shapes = |cols: usize| burn_backend::Shape::new([b * kv * (m / t), nb, t, cols]);
@@ -5823,6 +5864,7 @@ pub fn attention_partials<B: burn_backend::Backend>(
                 );
                 let ys = attention_partials(&q, &k, &v, &mask, &bias, ix.as_ref(), scale, lb, t)
                     .unwrap_or_else(|| {
+                        let _charged = crate::report::charge(ATTENTION_COMPOSED);
                         attention_partials_folded(q, k, v, mask, bias, ix, scale, lb, t)
                     });
                 for (y, out) in ys.into_iter().zip(outs) {
@@ -6900,8 +6942,13 @@ pub mod module {
             || bias.shape().to_vec() != [b, kv, m, l]
             || t == 0
             || m % t != 0
-            || nb > 32
         {
+            return None;
+        }
+        if nb > ATTENTION_MAX_BLOCKS {
+            fallback_named(format!(
+                "{nb} key blocks of {lb} (more than {ATTENTION_MAX_BLOCKS}), queries {qs:?}, keys {ks:?}"
+            ));
             return None;
         }
         // A chunk's rows (`t` whole tile rows a head) a tile row a job, read and written whole;
@@ -6910,11 +6957,17 @@ pub mod module {
         let row_mask = tt_kernels::attention::partials_row_mask(ms[2], tiled);
         let softmax = Softmax::BiasPartials { row_mask, tiled };
         let per_job = if tiled {
-            fits_with([32, d, lb, dv], 0, kv_elem, softmax).then_some(32)?
+            fits_with([32, d, lb, dv], 0, kv_elem, softmax).then_some(32)
         } else {
             [m, t]
                 .into_iter()
-                .find(|&r| fits_with([r, d, lb, dv], 0, kv_elem, softmax))?
+                .find(|&r| fits_with([r, d, lb, dv], 0, kv_elem, softmax))
+        };
+        let Some(per_job) = per_job else {
+            fallback_named(format!(
+                "a job's rows and a block of {lb} keys do not fit L1 (head dims {d}, {dv}), queries {qs:?}"
+            ));
+            return None;
         };
         let groups = m / t;
         let rows = b * kv * m;

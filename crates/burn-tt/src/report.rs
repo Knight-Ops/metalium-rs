@@ -305,12 +305,44 @@ impl Drop for PartGuard {
     }
 }
 
+thread_local! {
+    /// What every job queued on this thread is charged to while set ([`charge`]), whichever op
+    /// queues it.
+    static CHARGED: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+/// Charges every job queued on this thread to `name` until dropped, whichever ops queue them: a
+/// composed path run in place of one op (`"attention/partials composed"`), named as one row in the
+/// report, in a capture's records and in the profile instead of as its parts' ops. Calls and where
+/// results were made stay each op's.
+pub(crate) fn charge(name: &'static str) -> ChargeGuard {
+    ChargeGuard {
+        previous: CHARGED.with(|c| c.replace(Some(name))),
+    }
+}
+
+/// Restores the enclosing charge ([`charge`]) when dropped.
+#[must_use]
+pub(crate) struct ChargeGuard {
+    previous: Option<&'static str>,
+}
+
+impl Drop for ChargeGuard {
+    fn drop(&mut self) {
+        CHARGED.with(|c| c.set(self.previous));
+    }
+}
+
 /// A job is being queued on a server thread: charge it to the innermost op
 /// on this thread (or the part of it running, [`part`]), and return that name
 /// for [`served`]. A job queued outside every op (a trace's capture, a
 /// caller's own `burn-tt` API) is timed under [`OUTSIDE`] and counted in no
 /// op's row.
 pub(crate) fn queued() -> &'static str {
+    if let Some(name) = CHARGED.with(Cell::get) {
+        bump(name, Some(true), |s| s.jobs += 1);
+        return name;
+    }
     let charged = STACK.with(|s| s.borrow().last().map(|f| (f.part, f.op)));
     match charged {
         Some((Some(part), _)) => {

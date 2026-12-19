@@ -558,6 +558,8 @@ pub const SMOKE: &[&str] = &[
     "step281_attention_sinks::",
     // Flash-style attention's block part as one op, decode and chunk rows (slice-8-attention.md).
     "step332_attention_flash::",
+    // A refused attention is named and its composition charged as one row (operand-reuse.md R0).
+    "step380_attention_fallback_named::",
     // An L2 clip as one op on `Tt` (inkling-speed.md phase 4b).
     "step282_l2_clip::",
     // Element-wise chains as single ops on `Tt` (kernel-ceiling-and-l2-graph.md G2.1).
