@@ -550,8 +550,11 @@ impl DramAlloc {
         let slots = bytes.div_ceil(TILE_SLOT).max(1);
         let len = slots * TILE_SLOT;
         let Some((&at, &free)) = self.free[channel].iter().find(|(_, &l)| l >= len) else {
+            // Name what is free, so a refusal says whether the channel is full or only cut up.
+            let total: u64 = self.free[channel].values().sum();
+            let largest = self.free[channel].values().max().copied().unwrap_or(0);
             return Err(TensorError::Shape(format!(
-                "no {len} contiguous bytes left on channel {channel}"
+                "no {len} contiguous bytes left on channel {channel}: {total} free, largest block {largest}"
             )));
         };
         self.free[channel].remove(&at);
@@ -15203,6 +15206,33 @@ mod by_column_tests {
         assert_eq!(after, before, "the refused grid gave back its first column");
         assert_eq!(a.narrow_next, at, "a refused grid moves no start");
         a.free(&filler);
+    }
+
+    /// A trace stream refused its one contiguous block names the channel's free total and its
+    /// largest block, so a refusal says whether the channel is full or only cut up (Inkling's
+    /// 1,024-row chunk, 2026-12-19: "no 153699520 contiguous bytes left on channel 0" said neither).
+    #[test]
+    fn a_refused_stream_block_names_what_the_channel_has_free() {
+        let mut a = DramAlloc::new(&Dram::FULL);
+        let total = a.free[0].values().sum::<u64>();
+        let first = a.alloc_on(0, 4 * TILE_SLOT).unwrap();
+        let _middle = a.alloc_on(0, 4 * TILE_SLOT).unwrap();
+        a.free(&first);
+        // Free: the first 4 slots, then everything after the middle block. Ask for more than the
+        // larger run but less than both together: cut up, not full.
+        let largest = total - 8 * TILE_SLOT;
+        let free = total - 4 * TILE_SLOT;
+        let ask = largest + TILE_SLOT;
+        let e = a.alloc_on(0, ask).unwrap_err().to_string();
+        assert!(
+            e.contains(&format!("{free} free, largest block {largest}")),
+            "{e}"
+        );
+        assert_eq!(
+            a.free[0].values().sum::<u64>(),
+            free,
+            "a refusal takes nothing"
+        );
     }
 }
 
