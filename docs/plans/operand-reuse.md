@@ -527,7 +527,8 @@ is laid by column and `gate`/`up` on two cards (65 x 36 = 2,340) are not, as 2,3
 
 ### R1b: a page's `B` read a column a request
 
-**Design and prediction, not built (2026-12-19).** A grouped product reads its expert's `B` one 1,152 B tile a request.
+**Design and prediction (2026-12-19). Approved for `step382` alone;** defaults and the stored layout stay as they are.
+A grouped product reads its expert's `B` one 1,152 B tile a request, and computes nothing while it reads.
 Once R1 leaves fewer units reading, the busiest unit's reads set a visit's time, not the card's GDDR rate.
 
 **Measured: a page on one unit** (`step382`, run `1797717840`, card 0, HiFi4, F32 `A`, the only unit reading):
@@ -540,13 +541,13 @@ Once R1 leaves fewer units reading, the busiest unit's reads set a visit's time,
 
 - A request costs **~0.20 us** (1.611 ms over 7,776 `B` and 180 `A` tiles; ~270 cycles, W2's 248-284 a tile). That is
   5.6 GB/s. The whole page over its tiles gives ~0.295 us, but that counts the compute and the ids too.
-- Reads and compute add: a job has one set of slots.
+- Reads and compute add: a job has one set of slots (why: below).
 - These replace §4.2's modelled 0.43 ms of compute and 1.37 ms of reads.
 
 **Does R1 gain little at 128-row chunks? Yes, as far as one unit's time goes.** With 128 experts the busiest unit reads
 one page before and after, 2.29 ms, and all 96 pages were only 2.08 ms of card traffic. What R1 can still gain there is
-less contention: 0 to 33 ms of a 662 ms chunk in the model below. At 256 rows its busiest unit goes from two pages read
-to one, so R1 does gain there (77-148 ms a chunk).
+less contention: 0 to 33 ms of a 662 ms chunk in the in-step model below. At 256 rows its busiest unit goes from two
+pages read to one, so R1 does gain there (77-148 ms a chunk).
 
 **How `B` lies in GDDR.** A by-column weight (`Layout::ByColumn`) holds each tile column in one run on channel
 `column % 8`.
@@ -559,6 +560,27 @@ to one, so R1 does gain there (77-148 ms a chunk).
 | Qwen4 `down` | 64 | by column | 16 tiles, 18,432 B | 1,024 / 128 |
 
 A column is the largest run worth having, since a request carries at most 16 KiB.
+
+**Why a page's reads and compute do not overlap (read from the code, 2026-12-19).** They are serial by construction, and
+the four arms of `step382` show it: whole less compute is 1.748, 1.749, 1.749 and 1.749 ms, whatever the compute takes.
+- **One set of slots.** `matmul_grouped` plans `Staging::Slots`, so its kernels carry no half and `streaming_segments`
+  gives the stream a capacity of one batch. A batch is a whole job: two columns of `gate`/`up` (144 tiles), four of
+  `down` (144).
+- **The next job's reads wait for this job's results to be written to GDDR.** Before job `i`'s gather, B waits on
+  `RELEASED i`. Where the gather's slots are known to miss the results' slots it waits only for the pack. But
+  `l1_footprint` does not model `GATHER_INDEXED`, so it waits for NC's writes too. Decode's routed products have the same
+  wait where they reuse a slot.
+- **The compute waits for all of a job's reads.** The batch is pushed once every read has landed, not a tile at a time.
+- **Between pages the unit drains:** an empty list ends the group, since the next page's `A` lands on this one's.
+- So nothing of job `i + 1` is read during job `i`. No barrier stands between a page's jobs.
+
+**Overlapping them is small and host only.** `SlotsHalf` does this for other products, but it stages `A` in each half,
+and two such halves (474 KB each) do not fit. Here both sets share the held `A`:
+- two sets of `B` and result slots, jobs alternating; the same pairs in the same order, so bit for bit;
+- **L1 a unit: 474 -> 648 KB for `gate`/`up`, 332 -> 515 KB for `down`,** of a 918 KB arena. The plan already needs
+  907 KB of it (it sizes the block with F32 slots for `B`), so no smaller arena would have done before;
+- two programs a kernel instead of one, at most 192 KB of the 240 KB program cache;
+- pages still drain between each other.
 
 **What has to change:**
 1. **The reader (host only).** `Mma::b_by_column` is set only for a packed `A` or `BlockStream`. Set it for a grouped
@@ -578,55 +600,64 @@ A column is the largest run worth having, since a request carries at most 16 KiB
    reordered before they are lowered, not the finished jobs.
 6. **The ids read once a page, not once a job:** 0.137 ms a page becomes ~0.01. The slot is outside the arena, and a page
    stays on its unit.
+7. **Two sets of `B` and result slots beside one `A`,** so a job is read while the one before computes (above).
 
 **Decode gains from 4 alone.** A routed one-row product has a packed `A`, so it already reads a by-column `B` in large
 requests. Inkling's routed `gate`/`up` reads one tile a request today ([per-run-overhead.md](per-run-overhead.md) §10.2:
 1.23 KB an entry, 355 GB/s, 7.4 ms a step), as an interleaved weight would. At the 427-432 GB/s of its streamed products,
 **~1.2 ms of a 62.5 ms step (2%)**, not measured. Qwen4's weights do not move.
 
-**Predicted.** A page by column on one unit is 0.92-1.08 ms (16 KiB requests at 25-45 GB/s a unit, `1796009645`), and
-**0.79-0.95 with the ids read once**. A visit then takes a time between two estimates:
-- **Bound:** the larger of the card's traffic at 447 GB/s and the busiest unit alone. Units overlap perfectly.
+**Predicted.** One page on one unit, ms (16 KiB requests at 25-45 GB/s a unit, `1796009645`):
+
+| Today | By column | And ids once | Overlap, today's requests | All |
+|--:|--:|--:|--:|--:|
+| 2.29 (measured) | 0.92-1.08 | 0.79-0.95 | ~1.78 | ~0.60 |
+
+With overlap a page takes the longer of its reads and its compute, plus a job at each product's ends. A visit lies between
+two estimates:
+- **Bound:** the larger of the card's traffic at 447 GB/s and the busiest unit alone. Today's unit is serial in it (2.29 ms
+  a page read, 0.68 a page skipped). Where traffic is the larger, it assumes that *different* units take turns at GDDR.
 - **In step:** a fluid model of eight channels where all units start together and stay together, so GDDR idles while they
-  all compute. It is pessimistic, and not calibrated against a card.
+  all compute. It is pessimistic, and not calibrated against a card beyond the one-unit page.
 
-Two cards, R1 in both columns, uniform picks, ms a visit. Inkling's chunk times assume #118's split (278 ms fixed and
-3.0 ms a row). Qwen4's scale that split to its 47.76 s at 8k (`1797715424`).
+Two cards, R1 in every column, uniform picks, ms a visit, bound / in step. Inkling's chunk times assume #118's split (278
+ms fixed and 3.0 ms a row). Qwen4's scale that split to its 47.76 s at 8k (`1797715424`).
 
-| Model | Chunk | Pages read / computed, busiest unit | Card traffic | R1: bound / in step | With R1b: bound / in step | Saved a chunk | Of the chunk |
+| Model | Chunk | Card traffic | Today | Rotated + overlap | All changes | Saved of the chunk: rotated + overlap | All |
 |---|--:|--:|--:|--:|--:|--:|--:|
-| Inkling, 128 experts, 48 visits | 128 | 1 / 1 | 1.41 | 2.29 / 2.75 | 1.41 / 1.98 | 37-42 ms | **5.5-6.4%** |
-| | 256 | 1 / 2 | 1.41 | 2.97 / 3.42 | 1.50 / 2.50 | 44-71 ms | **4.2-6.8%** |
-| | 1,024 | 2 / 3 | 3.39 | 5.26 / 7.20 | 3.39 / 5.05 | 90-103 ms | 2.7-3.1% |
-| | 2,048 | 3 / 5 | 6.36 | 8.24 / 12.19 | 6.36 / 10.34 | 89-90 ms | 1.4% |
-| Qwen4, 256 experts, 40 visits | 128 | 2 / 2 | 1.18 | 1.81 / 2.57 | 1.18 / 1.66 | 25-36 ms | 3.4-4.9% |
-| | 256 | 2 / 2 | 1.19 | 1.81 / 2.57 | 1.19 / 1.66 | 25-36 ms | 2.1-3.1% |
-| | 1,024 | 2 / 4 | 1.84 | 2.35 / 3.33 | 1.84 / 2.71 | 20-25 ms | 0.5-0.7% |
-| | 2,048 | 3 / 6 | 2.93 | 3.52 / 5.21 | 2.93 / 3.84 | 24-55 ms | 0.3-0.8% |
+| Inkling, 128 experts, 48 visits | 128 | 1.41 | 2.29 / 2.66 | 1.78 / 1.78 | 1.41 / 1.63 | 3.7 / 6.4% | **6.4 / 7.5%** |
+| | 256 | 1.41 | 2.97 / 3.34 | 2.33 / 2.33 | 1.41 / 2.05 | 2.9 / 4.6% | **7.2 / 5.9%** |
+| | 1,024 | 3.39 | 5.26 / 7.06 | 4.11 / 5.10 | 3.39 / 4.34 | 1.6 / 2.8% | 2.7 / 3.9% |
+| | 2,048 | 6.36 | 8.24 / 12.04 | 6.44 / 8.43 | 6.36 / 8.84 | 1.3 / 2.7% | 1.4 / 2.4% |
+| Qwen4, 256 experts, 40 visits | 128 | 1.18 | 1.81 / 2.52 | 1.41 / 1.80 | 1.18 / 1.34 | 2.1 / 3.9% | 3.4 / **6.3%** |
+| | 256 | 1.19 | 1.81 / 2.52 | 1.41 / 1.80 | 1.19 / 1.34 | 1.4 / 2.5% | 2.1 / 4.0% |
+| | 1,024 | 1.84 | 2.35 / 3.30 | 1.84 / 2.27 | 1.84 / 2.31 | 0.5 / 1.1% | 0.5 / 1.1% |
+| | 2,048 | 2.93 | 3.52 / 5.15 | 2.93 / 3.58 | 2.93 / 3.55 | 0.3 / 0.9% | 0.3 / 0.9% |
 
-- **Over an 8k prompt, Inkling:** 2.4-2.7 s at 128-row chunks, 1.4-2.3 s at 256, 0.7-0.8 s at 1,024, 0.36 s at 2,048.
-- **The card's limit takes most of it.** A page gets 2.4-2.9x faster on one unit; a visit at 128 rows 1.4-1.6x.
-- **Change 5 is not optional.** In step, change 1 without it is **slower than today**: 3.53 against 2.75 ms at 128 rows,
-  16.1 against 12.2 at 2,048.
-- **At 2,048 rows in step, change 5 alone gives all of it** (10.32 ms), and the larger requests add nothing.
+- **From 1,024 rows on, rotation and overlap give nearly all of it,** with no layout change and no larger requests. Larger
+  requests and the new layout matter at 128 and 256 rows.
+- **Rotation is not optional with larger requests.** In step, by column without it is **slower than today**: 3.42 against
+  2.66 ms at 128 rows, 15.65 against 12.04 at 2,048.
 - As R3 and R4 shorten the chunk, the same ms are a larger share.
 
-**Kill line: under 5% of a chunk at every size.** It is **on the line, not clear of it.** Inkling passes at 128 rows by
-half a point in the worse estimate, and at 256 only in the better one. Qwen4 never passes. So the card decides before the
-layout or a default changes.
+**Kill line: under 5% of a chunk at every size.** Inkling at 128 and 256 rows passes it in both estimates with every
+change, and with rotation and overlap alone only in the in-step one. Qwen4 passes only at 128 rows, in step. The card
+decides before the layout or a default changes.
 
-**First on the card: step382 with 1, 64 and 120 units reading at once,** a page each, of different experts. Arms: today's
-reads; jobs rotated; by column; by column and rotated; that with the ids read once. One unit gives the unit's limit, 120
-the card's, and 64 is a 128-row chunk after R1. It prints ms a page, GB/s a unit and GB/s for the card.
+**First on the card: step382 with 1, 64 and 120 units reading at once,** a page each, of different experts. One unit
+gives the unit's limit, 120 the card's, and 64 is a 128-row chunk after R1. It prints ms a page, GB/s a unit and GB/s for
+the card. Predicted ms a page (one unit: the measured page or the model; 64 and 120: in step):
 
-| Units | Card traffic, ms | Today's reads, ms | All changes, ms |
-|--:|--:|--:|--:|
-| 1 | 0.02 | 2.29 (measured) | 0.79-0.95 |
-| 64 | 1.39 | 2.3-2.75 | 1.4-2.0 |
-| 120 | 2.61 | not predicted | not under 2.61 |
+| Units | Traffic | Today | Rotated | By column | + rotated | + ids once | + overlap (all) | Rotated + overlap |
+|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 1 | 0.02 | 2.29 | 2.29 | 1.07 | 1.07 | 0.94 | 0.60 | 1.78 |
+| 64 | 1.39 | 2.65 | 2.29 | 3.35 | 2.03 | 1.93 | 1.49 | 1.78 |
+| 120 | 2.61 | 4.09 | 3.29 | 5.69 | 3.20 | 3.15 | 2.83 | 2.77 |
 
-- **Kill:** at 64 units the best arm saves under 0.69 ms a page (5% of 662 ms over 48 visits). If rotation alone gives
-  most of it, keep only that.
+- **Kill:** at 64 units the best arm saves under 0.69 ms a page (5% of 662 ms over 48 visits).
+- If rotation, or rotation and overlap, gives most of the best arm's gain, keep only that.
+- If 64 units by column without rotation are no slower than today, the units do not stay in step, and the bound is the
+  better estimate.
 
 **Gates.** The grouped product over a by-column weight equals the interleaved one bit for bit, in both modes, each job
 order, with and without a skip; the host counts the same bytes in fewer requests. Negative controls: the ids moved by
