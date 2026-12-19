@@ -615,6 +615,10 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
 
 ## Device-side backlog
 
+- [ ] **The fixed cost of a decode run** ([per-run-overhead.md](per-run-overhead.md), draft 2026-12-19): ~10.7 us a
+  run outside data, 2,450 runs a step on Inkling 2 Mini. Levers: NC arriving at the barrier itself (A, 0.5-0.9 ms),
+  pair overlap inside a run (H, 0.5-1.3 ms, after the role runner's runtime arguments), the precomputed release
+  (P0b again, 0.46-0.58 ms). Meter A and H on card 0 first (the plan's §6).
 - [ ] **I-cache:**
   - hot reload of running cores;
   - `load_and_start_staged` (`SuppressZeroing`/`WaitOutZeroing`, the silicon pair);
