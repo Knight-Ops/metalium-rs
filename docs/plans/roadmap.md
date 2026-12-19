@@ -713,6 +713,9 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
     Open: the smoke gates on card 0 (`step382` among them: an expert page's compute against the 0.45 ms that decides what
     binds 2,048-row chunks), then both models' prefill sections before and after. Next: R2 as held runs (counted,
     not built), and skipping the unused pages' math.
+  - [ ] **A grouped product's `B` read a column a request** ([operand-reuse.md](operand-reuse.md) R1b; designed, not
+    built): predicted 4-7% of Inkling's 128- and 256-row chunks, under 5% elsewhere. `step382` with 1, 64 and 120 units
+    reading decides it.
   - [ ] **Inkling's decode on two cards (90.9 ms, ~6 ms floor):** op count and fixed costs; a full profile first
     ([serving.md](serving.md) next steps 2, [inkling-speed.md](inkling-speed.md)).
   - [ ] **A mesh trace whose exchanges outgrow one loaded list is refused by a panic cascade** (2026-12-04,
