@@ -1653,7 +1653,7 @@ fn native_random(
 
 /// Broadcast bytes on the device using row gathers and whole-matrix transposes.
 /// No arithmetic or host readback is involved, including for scalar tensors.
-fn expanded(tensor: &TtTensor, shape: burn_backend::Shape, op: &str) -> TtTensor {
+pub(crate) fn expanded(tensor: &TtTensor, shape: burn_backend::Shape, op: &str) -> TtTensor {
     let from = tensor.shape().to_vec();
     let to = shape.to_vec();
     if from == to {
@@ -1775,6 +1775,45 @@ fn expanded(tensor: &TtTensor, shape: burn_backend::Shape, op: &str) -> TtTensor
 /// `tt_isa::dm::record::MAX_EXTENT` (65,536) tiles wide; a power of two well inside it.
 const EXPAND_CHUNK_ROWS: usize = 1 << 20;
 
+/// `tensor` broadcast to `shape` as a view that moves nothing (`Strided::broadcast`, read-in-place
+/// R1): an F32 tensor already on the device. A consumer that reads a broadcast where it lies takes
+/// the tensor it repeats (`TtTensor::as_broadcast`); any other makes it a matrix by [`expanded`]'s
+/// copy, as before. `None` where the shapes do not broadcast or the tensor is not such a tensor.
+fn broadcast_view(tensor: &TtTensor, shape: &burn_backend::Shape) -> Option<TtTensor> {
+    let from = tensor.shape().to_vec();
+    let to = shape.to_vec();
+    if from == to || to.len() < from.len() || to.contains(&0) || tensor.dtype() != DType::F32 {
+        return None;
+    }
+    let pad = to.len() - from.len();
+    if !from.iter().zip(&to[pad..]).all(|(&a, &b)| a == b || a == 1) {
+        return None;
+    }
+    if !tensor.is_storable() || !crate::server::supports_dram(tensor.device) {
+        return None;
+    }
+    if from.is_empty() {
+        return None;
+    }
+    // A host tensor is uploaded, as `expanded`'s copy would upload it.
+    let v = match tensor.as_view_unmade() {
+        Some(v) => v,
+        None => {
+            tensor.to_dram();
+            tensor.as_view_unmade()?
+        }
+    };
+    if v.src.buffer.storage != crate::storage::StorageFormat::F32 {
+        return None;
+    }
+    Some(TtTensor::view(
+        v.broadcast(&from, &to),
+        shape.clone(),
+        DType::F32,
+        tensor.device,
+    ))
+}
+
 /// A device result that reads `parent`'s slots, keeping it alive: a view of the contents
 /// `parent` names ([`crate::tensor::DramRef::generation`]).
 fn device_view(
@@ -1816,6 +1855,44 @@ fn broadcast_pair(op: &str, a: &TtTensor, b: &TtTensor) -> Option<(TtTensor, TtT
     let shape =
         burn_backend::Shape::from(broadcast_shape(&a.shape().to_vec(), &b.shape().to_vec())?);
     Some((expanded(a, shape.clone(), op), expanded(b, shape, op)))
+}
+
+/// Read-in-place R1: [`device_op_as`] with each operand that is a broadcast view
+/// (`TtTensor::as_broadcast`) taken as the tensor it repeats, where the op's result keeps its
+/// shape: the op then broadcasts it itself (a row, a column or a block of the other's matrix) or
+/// copies it as before. The same values either way. `None` if no operand is one, or if the op
+/// does not take them so (the caller then makes the views matrices).
+fn unbroadcast_operands(
+    op: tt_kernels::tensor::Eltwise,
+    a: &TtTensor,
+    b: Option<&TtTensor>,
+    c: Option<&TtTensor>,
+    out: Option<DType>,
+) -> Option<TtTensor> {
+    let b = b?;
+    // A third operand must have the first's shape: leave the first as it is then.
+    let ua = if c.is_none() { a.as_broadcast() } else { None };
+    let ub = b.as_broadcast();
+    if ua.is_none() && ub.is_none() {
+        return None;
+    }
+    let (sa, sb) = (a.shape().to_vec(), b.shape().to_vec());
+    let shape = broadcast_shape(&sa, &sb)?;
+    let keeps = |x: &TtTensor, other: &[usize]| {
+        broadcast_shape(&x.shape().to_vec(), other).is_some_and(|s| s == shape)
+    };
+    let ub = ub.filter(|u| keeps(u, &sa));
+    let ua = ua.filter(|u| keeps(u, &ub.as_ref().map_or(sb.clone(), |u| u.shape().to_vec())));
+    if ua.is_none() && ub.is_none() {
+        return None;
+    }
+    device_op_as(
+        op,
+        ua.as_ref().unwrap_or(a),
+        Some(ub.as_ref().unwrap_or(b)),
+        c,
+        out,
+    )
 }
 
 fn broadcast_shape(a: &[usize], b: &[usize]) -> Option<Vec<usize>> {
@@ -1888,6 +1965,9 @@ pub(crate) fn device_op_as(
     use tt_kernels::kind as k;
     let kind = op.kind;
     let device = a.device;
+    if let Some(t) = unbroadcast_operands(op, a, b, c, out) {
+        return Some(t);
+    }
     // Any rank: each operand as the matrix it is stored as
     // (`crate::tensor::stored_dims`), of the element type the kind computes on.
     let sig = tt_kernels::sfpu::ops::elems(kind);
@@ -2683,7 +2763,7 @@ pub mod float {
     }
 
     pub fn float_expand(tensor: TtTensor, shape: burn_backend::Shape) -> TtTensor {
-        expanded(&tensor, shape, "float_expand")
+        broadcast_view(&tensor, &shape).unwrap_or_else(|| expanded(&tensor, shape, "float_expand"))
     }
 
     macro_rules! binary {
@@ -5605,6 +5685,40 @@ pub fn attention_sinks_folded<B: burn_backend::Backend>(
     (e / denom.expand([b, h, m, l])).matmul(v)
 }
 
+/// The most key blocks [`attention_partials`]' one op combines an item: more are composed
+/// ([`ATTENTION_COMPOSED`]), and said so ([`fallback_named`]).
+pub const ATTENTION_MAX_BLOCKS: usize = 32;
+
+/// The report's, a capture's and the profile's name for the jobs of [`attention_partials`]'
+/// composition run in its place on `Tt` (`docs/plans/operand-reuse.md` R0): every op of the
+/// composed path is charged to it, not to its own Burn op.
+pub const ATTENTION_COMPOSED: &str = "attention/partials composed";
+
+/// How many distinct refusals [`fallback_named`] has reported.
+static FALLBACKS_NAMED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Say once (on standard error, `burn-tt:`) why [`attention_partials`]' one op refused a shape it
+/// otherwise takes: a limit of the op, not a choice, so the composed path that runs instead is
+/// slower without anything else saying so. Each distinct reason and shape is said once.
+fn fallback_named(why: String) {
+    let mut named = FALLBACKS_NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    if !named.contains(&why) {
+        eprintln!(
+            "burn-tt: attention as one op refused: {why}; composing it ({ATTENTION_COMPOSED})"
+        );
+        named.push(why);
+    }
+}
+
+/// Every refusal [`fallback_named`] has reported, in order. Dev-facing, for gates.
+#[doc(hidden)]
+pub fn attention_fallbacks_named() -> Vec<String> {
+    FALLBACKS_NAMED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// A flash-style attention's block part (`tt_models::attention_sinks::attention_sinks_flash`) as
 /// one op on the card (`module::attention_partials_rows`), bit for bit its composition
 /// ([`attention_partials_folded`]): `q` `[b, kv, m, d]` (a key/value head's `m = groups t` query rows
@@ -5647,7 +5761,14 @@ pub fn attention_partials<B: burn_backend::Backend>(
         return None;
     }
     let nb = blocks.map_or(l / lb, |x| x.dims()[1]);
-    if blocks.is_some_and(|x| x.dims()[0] != 1 || nb == 0 || nb > 32) {
+    if blocks.is_some_and(|x| x.dims()[0] != 1 || nb == 0) {
+        return None;
+    }
+    if blocks.is_some() && nb > ATTENTION_MAX_BLOCKS {
+        fallback_named(format!(
+            "{nb} chosen key blocks of {lb} (more than {ATTENTION_MAX_BLOCKS}), queries {:?}",
+            q.dims()
+        ));
         return None;
     }
     let shapes = |cols: usize| burn_backend::Shape::new([b * kv * (m / t), nb, t, cols]);
@@ -5696,6 +5817,7 @@ pub fn attention_partials<B: burn_backend::Backend>(
                 );
                 let ys = attention_partials(&q, &k, &v, &mask, &bias, ix.as_ref(), scale, lb, t)
                     .unwrap_or_else(|| {
+                        let _charged = crate::report::charge(ATTENTION_COMPOSED);
                         attention_partials_folded(q, k, v, mask, bias, ix, scale, lb, t)
                     });
                 for (y, out) in ys.into_iter().zip(outs) {
@@ -6773,8 +6895,13 @@ pub mod module {
             || bias.shape().to_vec() != [b, kv, m, l]
             || t == 0
             || m % t != 0
-            || nb > 32
         {
+            return None;
+        }
+        if nb > ATTENTION_MAX_BLOCKS {
+            fallback_named(format!(
+                "{nb} key blocks of {lb} (more than {ATTENTION_MAX_BLOCKS}), queries {qs:?}, keys {ks:?}"
+            ));
             return None;
         }
         // A chunk's rows (`t` whole tile rows a head) a tile row a job, read and written whole;
@@ -6783,11 +6910,17 @@ pub mod module {
         let row_mask = tt_kernels::attention::partials_row_mask(ms[2], tiled);
         let softmax = Softmax::BiasPartials { row_mask, tiled };
         let per_job = if tiled {
-            fits_with([32, d, lb, dv], 0, kv_elem, softmax).then_some(32)?
+            fits_with([32, d, lb, dv], 0, kv_elem, softmax).then_some(32)
         } else {
             [m, t]
                 .into_iter()
-                .find(|&r| fits_with([r, d, lb, dv], 0, kv_elem, softmax))?
+                .find(|&r| fits_with([r, d, lb, dv], 0, kv_elem, softmax))
+        };
+        let Some(per_job) = per_job else {
+            fallback_named(format!(
+                "a job's rows and a block of {lb} keys do not fit L1 (head dims {d}, {dv}), queries {qs:?}"
+            ));
+            return None;
         };
         let groups = m / t;
         let rows = b * kv * m;

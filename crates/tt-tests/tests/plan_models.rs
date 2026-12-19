@@ -238,3 +238,93 @@ fn inkling_traced_generation() {
         finish_plan("inkling_traced_generation", &g);
     });
 }
+
+/// What an eager prefill chunk costs the host, by stage (`docs/plans/trace-records.md` §6, option A):
+/// Inkling 2 Mini as `inkling_traced_generation` loads it, then `TT_EAGER_PASSES` (default 3) eager
+/// chunks of `TT_GEN_CHUNKS`'s first size (default 512) over a `TT_GEN_MAX_LEN` cache (default
+/// 1,024), each synced. Prints each pass's wall time and the session's host stages
+/// (`burn_tt::host_stage_times`, card 0) over the last pass alone: a warm pass, not a warm-up's.
+/// A dummy card moves nothing and its writes are memory, so this is the host's own work; the PCIe
+/// writes it would make on a card are priced apart, from the stages' write calls. No plan written.
+#[test]
+#[ignore = "a measurement: cargo test -p tt-tests --release --test plan_models -- --ignored inkling_eager_chunk_host_stages"]
+fn inkling_eager_chunk_host_stages() {
+    use burn_tensor::{Int, Tensor, TensorData};
+    use tt_models::generate::FixedShapeDecoder;
+    use tt_models::inkling::{Inkling, INKLING_2_MINI};
+    use tt_models::quant::Format;
+    let experts = match std::env::var("TT_INKLING_EXPERTS").as_deref() {
+        Ok("bfp4") => Format::Bfp4,
+        _ => Format::Bfp8,
+    };
+    let env = |k: &str, d: usize| std::env::var(k).map_or(d, |v| v.parse().unwrap());
+    let c = std::env::var("TT_GEN_CHUNKS")
+        .ok()
+        .and_then(|v| v.split(',').next().map(|s| s.parse().unwrap()))
+        .unwrap_or(512);
+    let max_len = env("TT_GEN_MAX_LEN", 1024);
+    let passes = env("TT_EAGER_PASSES", 3);
+    with_dummy_device(bench_config(), |d| {
+        let tp = burn_tt::tp::cards_of(&Tensor::<burn_tt::Tt, 1>::zeros([1], &d)) > 1;
+        let mut config = tt_models::inkling::InklingConfig {
+            expert_halves: tp,
+            ..INKLING_2_MINI
+        };
+        if let Ok(n) = std::env::var("TT_INKLING_LAYERS") {
+            config.layers = n.parse().unwrap();
+        }
+        let t0 = Instant::now();
+        let (model, _) = Inkling::<burn_tt::Tt>::pretrained_for_inference(
+            &config,
+            burn_tt::Numerics::Performance,
+            experts,
+            &d,
+        )
+        .unwrap();
+        let model = model.place_experts_if_halves().unwrap();
+        eprintln!(
+            "load: {:.1} s; tensor parallel: {tp}",
+            t0.elapsed().as_secs_f64()
+        );
+        let cache = model.new_cache(max_len, &d);
+        let stages = || burn_tt::host_stage_times(d).unwrap();
+        let mut before = Vec::new();
+        for pass in 0..passes {
+            if pass + 1 == passes {
+                before = stages();
+            }
+            let t = Instant::now();
+            let tokens = Tensor::<burn_tt::Tt, 2, Int>::from_data(
+                TensorData::new((0..c as i32).map(|i| 1 + i % 1000).collect(), [1, c]),
+                &d,
+            );
+            let start =
+                Tensor::<burn_tt::Tt, 1, Int>::from_data(TensorData::new(vec![0i32], [1]), &d);
+            let last = Tensor::<burn_tt::Tt, 1, Int>::from_data(
+                TensorData::new(vec![c as i32 - 1], [1]),
+                &d,
+            );
+            let (logits, _) = burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
+                model.chunk(tokens, start, last, max_len, &cache)
+            });
+            let _ = logits.into_data();
+            eprintln!(
+                "EAGER pass {pass}: chunk {c} rows over {max_len}: {:.1} ms",
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        let after = stages();
+        for (name, ms, count, writes) in &after {
+            let (b_ms, b_count, b_writes) = before
+                .iter()
+                .find(|s| &s.0 == name)
+                .map_or((0.0, 0, 0), |s| (s.1, s.2, s.3));
+            eprintln!(
+                "EAGER stage {name}: {:.1} ms x{} writes {}",
+                ms - b_ms,
+                count - b_count,
+                writes - b_writes
+            );
+        }
+    });
+}

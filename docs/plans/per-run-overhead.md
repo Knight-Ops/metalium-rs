@@ -1055,3 +1055,64 @@ streaming scheduler.
 - **At model scale:** today's trace pays 21.4 µs a hop on this chain, and the structure's compute floor is
   3.8-14 µs a hop. **§12's decode floor stands only if the handoff gets to a few µs.** At ~25 hops a visit, every
   µs of handoff adds ~1.2 ms to an Inkling step.
+
+### 12.7 The retry: gather to root (2026-12-19, card 0, runs `1797704693`, `1797704771`, `1797704822`)
+
+Controls pass for designs 1, 2 and 2b: held, cancelled and recovered on silicon. Every form's bits equal today's.
+
+| Form | µs a chain | Handoff µs a hop (chain − compute) ÷ 8 | Of it: gather | Of it: row multicast and release | Kill line |
+|---|--:|--:|--:|--:|---|
+| Today's trace (8 runs) | 171.0 | — | — | — | — |
+| Compute only, up front / streamed | 30.0 / 112.0 | — | — | — | — |
+| Design 1, up front / streamed (reference) | 1,687 / 1,799 | 207 / 211 | — | — | KILL |
+| **Design 2, up front** | **85.9** | **6.99** | 4.73 | 2.26 | chain holds (≤ 138); **handoff > 5: KILL** |
+| **Design 2, streamed** | **124.9** | 1.62 | 2.48 | −0.86 | **holds both** |
+| Design 2b, up front | 91.2 | 7.65 | 5.79 | 1.86 | chain holds; handoff KILL |
+| Design 2b, streamed | 127.7 | 1.96 | 1.72 | 0.25 | holds both |
+
+**The serialisation hypothesis is confirmed.**
+
+| Senders multicasting at once | µs a round | Against one sender |
+|--:|--:|--:|
+| 1 | 2.96 | x1.0 |
+| 8 | 14.8 | x5.0 |
+| 24 | 51.6 | x17.4 |
+| 72 | 233.4 | x78.7 |
+
+It is linear at ~3 µs a sender. Design 1 is in failed-approaches.
+
+**What it means:**
+
+- **The handoff's latency is ~7 µs a hop** (design 2, weights up front, where nothing hides it).
+  - The gather's incast takes 4.7 µs: 72 unicasts and credits into one tile.
+  - The whole-row multicast and its release take 2.3 µs.
+  - The two-level gather (2b) does not help: 5.8 µs of gather. The extra level costs more than the incast it
+    splits.
+  - Against §12.4's 5 µs line this fires. §12's floor assumed 2-3 µs a hop.
+- **With weights streamed, the form a real layer needs, the chain is bytes-bound and both terms hold.**
+  - 124.9 µs against the 106 µs bytes term and the 112 µs compute-only stream (382 GB/s of weights on 72 units).
+  - The handoff left past the stream is 1.6 µs a hop.
+  - That is 1.37x faster than today's trace of the same 8 products. Today's trace already reads ahead, and this
+    toy has only 8 runs.
+- **At model scale.** The chain term with a 7 µs hop is ~25 hops × (7 + 2-4 µs K loop) ≈ 225-275 µs a visit,
+  10.8-13.2 ms a step on Inkling (48 visits). The bytes term is 16.3 ms a card (7.33 GB at 450 GB/s), or ~10 ms
+  if the cards split the weights.
+  - The structure's floor is therefore **~11-16 ms on Inkling and ~8-10 ms on Qwen4**: still 3.5-5x below
+    today's ~57 ms, and below the incremental path's ~40.
+  - With split weights, Inkling is chain-bound at ~11-13 ms until a hop gets to a few µs.
+- **Verdict under the agreed rule:**
+  - The streamed variants (2 and 2b) hold both kill criteria.
+  - The up-front variants hold the chain line and fail the 5 µs handoff line (7.0 / 7.65 µs).
+  - The structure is not killed. Its handoff is measured at ~7 µs, not 2-3.
+  - No third handoff design: design 2's probes name the incast (4.7 µs) as the cost, and 2b already tried the
+    obvious split.
+
+**Paused (2026-12-19, owner direction: Inkling on hold, prefill first).** Record: PRs #103 (docs) and #104 (draft,
+the experiment). The floor stands at **~11-16 ms on Inkling and ~8-10 ms on Qwen4**.
+
+**Next step when resumed:**
+- Build the ungated Inkling attention half (mix, norm, q|k|v|r, clips, `o`) as a persistent chain. It needs:
+  - hops other than products (norms, attention);
+  - per-hop layouts;
+  - K split across units.
+- Bring the handoff's incast from 4.7 µs to a few µs a hop. Design 2's gather into one tile sets today's ~7 µs.

@@ -80,6 +80,39 @@ impl Strided {
         }
     }
 
+    /// A broadcast of `src`'s tensor of `from` to `to` (Burn's `expand`: `from` padded with
+    /// leading ones, each one of them repeated `to`'s count) that moves nothing: a repeated
+    /// dimension's stride is zero, so its every index names the one element.
+    pub(crate) fn broadcast(&self, from: &[usize], to: &[usize]) -> Strided {
+        let pad = to.len() - from.len();
+        let strides = (0..to.len())
+            .map(|k| match k.checked_sub(pad) {
+                Some(j) if from[j] == to[k] => self.strides[j],
+                _ => [0, 0],
+            })
+            .collect();
+        Strided {
+            src: self.src.clone(),
+            base: self.base,
+            strides,
+        }
+    }
+
+    /// If this view of a tensor of `shape` repeats any dimension (a zero stride on a
+    /// dimension longer than one, [`Strided::broadcast`]): the view of the tensor it repeats,
+    /// each such dimension one long, and that tensor's shape. The view is that tensor
+    /// broadcast to `shape`, whatever reshapes and swaps came between.
+    pub(crate) fn unbroadcast(&self, shape: &[usize]) -> Option<(Strided, Vec<usize>)> {
+        let repeated = |k: usize| shape[k] > 1 && self.strides[k] == [0, 0];
+        if !(0..shape.len()).any(repeated) {
+            return None;
+        }
+        let from = (0..shape.len())
+            .map(|k| if repeated(k) { 1 } else { shape[k] })
+            .collect();
+        Some((self.clone(), from))
+    }
+
     fn src_dims(&self) -> [usize; 2] {
         [self.src.buffer.rows, self.src.buffer.cols]
     }
