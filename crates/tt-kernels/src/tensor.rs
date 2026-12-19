@@ -11734,6 +11734,107 @@ pub fn fold_row(
     Ok(Work { out, jobs, desc })
 }
 
+/// One `COPY_WORDS` (`width` 4) or `COPY_HALFWORDS` (2) of a repack, its addresses in bytes
+/// from the source slot's and the output slot's data: `count` datums `src_stride` /
+/// `dst_stride` apart (`tt_isa::dm::op::COPY_WORDS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WordCopy {
+    width: u32,
+    src: u32,
+    dst: u32,
+    count: u32,
+    src_stride: u32,
+    dst_stride: u32,
+}
+
+impl WordCopy {
+    /// The source bytes it reads, as a range from the slot's data.
+    pub(crate) fn src_span(&self) -> [u64; 2] {
+        let last = (self.count - 1) as u64 * self.src_stride as u64;
+        [self.src as u64, self.src as u64 + last + self.width as u64]
+    }
+
+    /// Its entry, from the source slot's data at `src` to the output slot's at `dst`.
+    pub(crate) fn entry(&self, src: u32, dst: u32) -> [u32; 8] {
+        use tt_isa::dm::op;
+        [
+            if self.width == 2 {
+                op::COPY_HALFWORDS
+            } else {
+                op::COPY_WORDS
+            },
+            src + self.src,
+            dst + self.dst,
+            self.count,
+            self.src_stride,
+            self.dst_stride,
+            0,
+            0,
+        ]
+    }
+
+    /// The `(source datum, destination datum)` pairs it copies, in order.
+    #[cfg(test)]
+    fn words(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        (0..self.count).map(move |n| {
+            (
+                (self.src + n * self.src_stride) / self.width,
+                (self.dst + n * self.dst_stride) / self.width,
+            )
+        })
+    }
+}
+
+/// A repack's runs of consecutive datums of `width` bytes, `(source datum, destination datum,
+/// count)` in the order they are copied, as the fewest copies a greedy pass finds, the datums and
+/// their order kept: single words a constant step apart on both sides become one strided copy.
+/// (Repeating such copies by a further step in the mover was measured and killed: under 0.5%
+/// beyond this, `docs/learnings/failed-approaches.md`.)
+pub(crate) fn fold_copies(runs: &[(usize, usize, usize)], width: u32) -> Vec<WordCopy> {
+    let plain = |(src, dst, count): (usize, usize, usize)| WordCopy {
+        width,
+        src: width * src as u32,
+        dst: width * dst as u32,
+        count: count as u32,
+        src_stride: width,
+        dst_stride: width,
+    };
+    // Whether the last copy is single words gathered by step (so a next word may extend it).
+    let mut strided: Vec<WordCopy> = Vec::with_capacity(runs.len());
+    let mut open = false;
+    for &run in runs {
+        let c = plain(run);
+        if c.count == 1 {
+            let step = |a: u32, b: u32| b.checked_sub(a).filter(|&d| d > 0);
+            if let Some(last) = strided.last_mut() {
+                let end = (
+                    last.src + (last.count - 1) * last.src_stride,
+                    last.dst + (last.count - 1) * last.dst_stride,
+                );
+                if let (Some(ds), Some(dd)) = (step(end.0, c.src), step(end.1, c.dst)) {
+                    if last.count == 1 {
+                        *last = WordCopy {
+                            count: 2,
+                            src_stride: ds,
+                            dst_stride: dd,
+                            ..*last
+                        };
+                        open = true;
+                        continue;
+                    }
+                    if open && last.count < 1024 && (ds, dd) == (last.src_stride, last.dst_stride) {
+                        last.count += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        open = false;
+        strided.push(c);
+    }
+    strided
+}
+
 /// Assemble raw datums from multiple resident tensors using static geometry.
 ///
 /// With `twin`, a one-row F32 result's packed twin is written as [`repack`] describes.
@@ -11862,8 +11963,9 @@ pub fn repack_many(
                     merged.push((sr, dst, count));
                     n += count;
                 }
+                let folded = fold_copies(&merged, 4);
                 // A tile whose copies do not fit one batch is read again for each part.
-                for part in merged.chunks(TRANSFER_SIDE_MAX - 2) {
+                for part in folded.chunks(TRANSFER_SIDE_MAX - 2) {
                     if reads.len() == REPACK_SLOTS
                         || 1 + reads.len() + 1 + copies.len() + part.len() > TRANSFER_SIDE_MAX
                     {
@@ -11878,14 +11980,10 @@ pub fn repack_many(
                     // two face rows are 1,152 bytes of 4,160): a unit's reads are bound by its own
                     // stream (~7 GB/s), not by their count. Slot offsets on both sides, so the read
                     // keeps the C64 congruence.
-                    let (lo, hi) = part
-                        .iter()
-                        .fold((u64::MAX, 0), |(lo, hi), &(sr, _, count)| {
-                            (
-                                lo.min(TILE_DATA + 4 * sr as u64),
-                                hi.max(TILE_DATA + 4 * (sr + count) as u64),
-                            )
-                        });
+                    let (lo, hi) = part.iter().fold((u64::MAX, 0), |(lo, hi), c| {
+                        let [from, to] = c.src_span();
+                        (lo.min(TILE_DATA + from), hi.max(TILE_DATA + to))
+                    });
                     let (lo, hi) = (lo / 64 * 64, hi.next_multiple_of(64).min(TILE_SLOT));
                     reads.push([
                         op::READ,
@@ -11897,18 +11995,11 @@ pub fn repack_many(
                         0,
                         0,
                     ]);
-                    copies.extend(part.iter().map(|&(sr, dst, count)| {
-                        [
-                            op::COPY_WORDS,
-                            (slot + TILE_DATA + sr as u64 * 4) as u32,
-                            (output + TILE_DATA + dst as u64 * 4) as u32,
-                            count as u32,
-                            4,
-                            4,
-                            0,
-                            0,
-                        ]
-                    }));
+                    copies.extend(
+                        part.iter().map(|c| {
+                            c.entry((slot + TILE_DATA) as u32, (output + TILE_DATA) as u32)
+                        }),
+                    );
                 }
             }
             flush(&mut reads, &mut copies, &mut batches);
@@ -12668,6 +12759,115 @@ mod tests {
     use tt_isa::dm::TILE_DATA;
     use tt_isa::dm::{fill, op, record};
     use tt_isa::dram::Dram;
+
+    /// A repack's folded copies move the words its runs name, in their order; each folded copy
+    /// is an entry B decodes; and the shapes a repack meets fold: a column of a tile picked
+    /// (single words a face row apart), a transpose. A fold that drops, adds or reorders a word
+    /// fails the first check: a strided copy extended at any step fails it (2026-12-18).
+    #[test]
+    fn folded_repack_copies_move_the_same_words_in_order() {
+        use tt_isa::dm::{face_index, Entry, TILE_SLOT};
+        let runs_of = |pairs: &[(usize, usize)]| {
+            let mut runs = Vec::<(usize, usize, usize)>::new();
+            for &(s, d) in pairs {
+                match runs.last_mut() {
+                    Some((rs, rd, n)) if (*rs + *n, *rd + *n) == (s, d) => *n += 1,
+                    _ => runs.push((s, d, 1)),
+                }
+            }
+            runs
+        };
+        let words = |runs: &[(usize, usize, usize)]| -> Vec<(u32, u32)> {
+            runs.iter()
+                .flat_map(|&(s, d, n)| (0..n).map(move |k| ((s + k) as u32, (d + k) as u32)))
+                .collect()
+        };
+        let sorted = |mut p: Vec<(usize, usize)>| {
+            p.sort_unstable();
+            p
+        };
+        // (name, pairs, copies expected)
+        type Case = (&'static str, Vec<(usize, usize)>, usize);
+        let cases: Vec<Case> = vec![
+            (
+                "column 5 of a tile to column 0",
+                sorted(
+                    (0..32)
+                        .map(|r| (face_index(r, 5), face_index(r, 0)))
+                        .collect(),
+                ),
+                2,
+            ),
+            (
+                "rows 0..16, columns 0..8 to rows 16..32",
+                sorted(
+                    (0..16)
+                        .flat_map(|r| {
+                            (0..8).map(move |c| (face_index(r, c), face_index(r + 16, c)))
+                        })
+                        .collect(),
+                ),
+                16,
+            ),
+            (
+                "a whole row's 32 columns, row 3 to row 0",
+                sorted(
+                    (0..32)
+                        .map(|c| (face_index(3, c), face_index(0, c)))
+                        .collect(),
+                ),
+                2,
+            ),
+            (
+                "a transpose",
+                sorted(
+                    (0..32)
+                        .flat_map(|r| (0..32).map(move |c| (face_index(r, c), face_index(c, r))))
+                        .collect(),
+                ),
+                64,
+            ),
+            ("a lone word", vec![(7, 9)], 1),
+            (
+                "two strided copies alike but for the destination's stride",
+                (0..4)
+                    .map(|k| (16 * k, 16 * k))
+                    .chain((0..4).map(|k| (100 + 16 * k, 200 + 32 * k)))
+                    .collect(),
+                2,
+            ),
+        ];
+        let slot = crate::l1::arena().base as u32;
+        let out = slot + TILE_SLOT as u32;
+        for (name, pairs, expect) in cases {
+            let runs = runs_of(&pairs);
+            for width in [4, 2] {
+                let copies = super::fold_copies(&runs, width);
+                let moved: Vec<_> = copies
+                    .iter()
+                    .flat_map(|c| c.words().collect::<Vec<_>>())
+                    .collect();
+                assert_eq!(
+                    moved,
+                    words(&runs),
+                    "{name}, {width}-byte datums: the datums and their order"
+                );
+                assert_eq!(
+                    copies.len(),
+                    expect,
+                    "{name}, {width}-byte datums: {copies:?}"
+                );
+                for c in &copies {
+                    let e = c.entry(slot + TILE_DATA as u32, out + TILE_DATA as u32);
+                    assert!(Entry::decode(0xff, e).is_ok(), "{name}: {e:x?} decodes");
+                    assert!(
+                        c.src_span()[1] <= TILE_SLOT - TILE_DATA,
+                        "{name}: inside the slot"
+                    );
+                }
+            }
+        }
+    }
 
     /// The transfer batches of `metadata` for one `rows x cols` of `bits`, and how many words
     /// (single-word copies) they move.

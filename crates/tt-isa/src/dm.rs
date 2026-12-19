@@ -1270,6 +1270,7 @@ pub enum Entry {
 impl Entry {
     /// Decode entry words against the `usable` mask. A transposed read must be
     /// exactly one slot into a 16-aligned L1 slot inside L1.
+    #[inline(always)]
     pub fn decode(usable: u32, w: [u32; 8]) -> Result<Self, u32> {
         if w[0] == op::CHECK_FLAGS {
             let (slot, rows, cols) = (w[1], w[2], w[3]);

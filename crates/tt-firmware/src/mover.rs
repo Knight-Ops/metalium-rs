@@ -1634,6 +1634,11 @@ const CAPS: u32 = dm::caps::VALID | if STAMPS { dm::caps::STAMPS } else { 0 };
 /// first waits for everything before it.
 #[link_section = ".text.hot"]
 fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
+    // NC runs no copy (B's, `reader_only`): refused before decode, which is inlined here, so
+    // NC's image carries none of a copy's checks.
+    if IS_NC && matches!(w[0], dm::op::COPY_WORDS | dm::op::COPY_HALFWORDS) {
+        return Err(dm::error::DIRECTION);
+    }
     match Entry::decode(usable, w)? {
         Entry::IndexPick { indices, source, output, bound, first, rows, bytes, columns, tiles } => {
             reader_only()?;

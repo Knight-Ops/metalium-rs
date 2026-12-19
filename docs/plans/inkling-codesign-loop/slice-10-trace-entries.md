@@ -120,6 +120,11 @@ A record of two loops would fold a tile's or a job's pieces into one entry:
 This changes `tt-isa` (the record), `tt-firmware` (B's decoder) and `tt-kernels` (the repack's list builder). It
 therefore needs the owner's sign-off. It applies to every model's repacks.
 
+**Result (2026-12-18, owner: "build now", no spec).** Built as words 6 and 7 of `COPY_WORDS` rather than a new
+record, in two levels. Level 1 (host only: single words a constant step apart as one strided copy) was kept: the
+1,016-token prefill -7.7%, decode -2.9%. Level 2 (the repetition loop in B) added -0.46% and was killed
+([log](../../learnings/performance-log.md#inkling-2-mini-d1-a-repacks-single-word-copies-folded-into-strided-copies-kept-repeated-copies-killed-2026-12-18-cards-0-and-1)).
+
 ### Not in this slice
 
 - **A trace that does not grow with rows or layers.** Examples: one layer's trace replayed per layer with that layer's
