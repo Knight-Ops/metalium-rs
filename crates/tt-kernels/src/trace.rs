@@ -337,6 +337,13 @@ pub struct UnitFootprint {
     /// whose programs fit.
     pub stream_restores: u32,
     pub stream_restore_bytes: u64,
+    /// What the program store would hold were it keyed otherwise than by `(address, hash)`: its
+    /// programs' bytes once each by `(hash, address % 64)` (a store offset keeps a program's
+    /// 64-byte residue, so one stored copy serves every address with that residue), and once
+    /// each by hash; and each distinct hash with its bytes, for the same count across units.
+    pub store_by_residue_bytes: u64,
+    pub store_by_hash_bytes: u64,
+    pub store_hashes: Vec<(u64, u32)>,
     /// Bytes held in the cache by every trace on the unit, and the cache's size.
     pub cache_held_bytes: u64,
     pub cache_bytes: u64,

@@ -9332,6 +9332,15 @@ impl<T: Transport> Session<T> {
                     .map(|(at, _, hash)| (*at, *hash))
                     .collect();
                 let copied = |k: &u32| 4 * ut.stream_programs[*k as usize].1.len() as u64;
+                let by_hash: Vec<(u64, u32)> = {
+                    let mut seen = std::collections::HashSet::new();
+                    ut.programs
+                        .iter()
+                        .chain(&ut.stream_programs)
+                        .filter(|(_, _, hash)| seen.insert(*hash))
+                        .map(|(_, words, hash)| (*hash, words.len() as u32 * 4))
+                        .collect()
+                };
                 Some(trace::UnitFootprint {
                     stream: ut.composition.clone(),
                     top_level_entries: ut.top_level_entries,
@@ -9355,6 +9364,17 @@ impl<T: Transport> Session<T> {
                         .sum(),
                     stream_restores: ut.stream_copies.len() as u32,
                     stream_restore_bytes: ut.stream_copies.iter().map(copied).sum(),
+                    store_by_residue_bytes: {
+                        let mut seen = std::collections::HashSet::new();
+                        ut.programs
+                            .iter()
+                            .chain(&ut.stream_programs)
+                            .filter(|(at, _, hash)| seen.insert((*hash, at % 64)))
+                            .map(|(_, words, _)| words.len() as u64 * 4)
+                            .sum()
+                    },
+                    store_by_hash_bytes: by_hash.iter().map(|&(_, b)| b as u64).sum(),
+                    store_hashes: by_hash,
                     cache_held_bytes: unit.programs.held_bytes(),
                     cache_bytes: region.end - region.base,
                 })
