@@ -102,9 +102,10 @@ differencing. "Sized by the cache length" means over 50 KB a row per op; a 2,304
 
 ### 2.2 The composed fallback: silent, and a third of P
 
-The refusal is **silent**. `attention_partials` returns `None` (ops.rs:6776, `nb > 32`), and `flash` takes the
-composed path (attention_sinks.rs:236-262) with no log, no profile label and no error. That is a sharp edge: a
-model's slow path must at least be named.
+The refusal was **silent** when this was measured (R0 names it). `attention_partials`' op returned `None` at
+`nb > 32`, and the attention was composed with no log, no profile label and no error: inside the custom op on `Tt`,
+where the models run, or in `flash` (attention_sinks.rs) on plain `TtBackend`. That is a sharp edge: a model's slow
+path must at least be named.
 
 It is not new with #102. Before #102 the 8,320 cache had blocks of 128, so 65 blocks. #102 took it to 33. Either way,
 Inkling's full layers have run composed at every 8k measurement.
@@ -252,24 +253,26 @@ predicted gain and a kill line. Gates are step380-step389 (assigned by the roofl
 
 ### R0: no silent fallback; flash at any length
 
-- **Build.**
-  - Now: `flash` names its fallback when `attention_partials` refuses. A `log::warn!` once per shape with the reason
-    (`nb > 32`, shape, mask), and the composed ops' profile label `attention/composed fallback (nb N > 32)`, so a
-    plan or profile shows it.
-  - Then: lift the cap. Combine more than 32 blocks per item on the card. The candidate is the online combine on
-    branch `perf/flash-online-combine` (ttsim-gated, held with Inkling), which combines blocks as they come. Its own
-    limit (segments of `ONLINE_CHAINS`, ~128) is to be confirmed against nb = 33-65. The fallback is two-level
-    partials, 32 blocks a level.
-- **Oracle.** step332's composition, bit for bit under the reference contract.
-- **ttsim gate.** nb = 33 and nb = 65 equal the composition. Negative control: the cap restored must make
-  `attention_partials` refuse, and the gate must see the composed label.
-- **Predicted.** Inkling at 8k: -0.45 ms a row, -200 MB a row (estimate), ~-3.7 s; on the card ~-1.3 ms a row, ~-10 s
-  (§4.1, derived). Qwen4's 10 full-attention
-  layers at 8k (cache 8,192+ at blocks of 256 is 33+ blocks) take the same fallback; their share comes from the
-  chunk-scale plans.
-- **Standalone first change.** The warn and the profile label are small and can land on their own now, without the
-  rest of this spec: no arithmetic change, one gate (step380: nb = 33 must log and carry the label; nb = 32 must not).
-- **Kill.** None for the log. For the lift: less than half the bytes removed in the plan, or a gate change.
+Built 2026-12-19 and gated on ttsim only. **The card gain is unmeasured.**
+
+- **The warn and the label** (step380, PR #109). Each distinct refusal is said once on standard error (`burn-tt:`). On
+  `Tt` the composition's jobs are charged to `attention/partials composed` in the report, a capture's records and the
+  profile. On plain `TtBackend` the model composes, so only the warn appears.
+- **The lift** (step385, branch `perf/flash-any-length`). The 32-block limit is the 32 registers of a chosen-block
+  index; blocks read in order never needed it. It now applies to chosen blocks alone. The online combine
+  (`perf/flash-online-combine`) and two-level partials are not needed for it.
+- **What still refuses,** named by the warn: more than 32 blocks the card chooses (a sliding window's index), and a job
+  that does not fit L1. step380 gates the first, at 33 chosen blocks.
+- **Numerics.** None new: the op is its composition bit for bit (the reference contract).
+- **ttsim gates.** step385: 33 and 65 blocks equal the composition, with the one op charged and nothing named; the
+  model path over 33 blocks of 256 has equal bits with the op on and off. Negative control: changing the last block's
+  keys gives other bits. step380's control: 32 chosen blocks run the one op and name nothing.
+- **Predicted.** Inkling at 8k: -0.45 ms a row and -200 MB a row, ~-3.7 s (estimate); ~-1.3 ms a row, ~-10 s on the
+  card (derived from §4.1's class ratios, not measured).
+- **Qwen4.** No gain today: on main only Inkling calls `attention_partials`. An earlier version of this spec said
+  Qwen4's 10 full-attention layers take the same fallback, which was wrong. R0 and R4 reach Qwen4 only once it adopts
+  flash attention.
+- **Kill.** A card gain under half the prediction stops the phase for a report before anything else is tried.
 
 ### R1: skip unused expert pages
 
@@ -336,7 +339,7 @@ After R0 (full layers on flash), the two remaining parts land in this order:
 | R1 | 128 routed experts, two cards | 256 routed experts, two cards (P = 192 at c256) |
 | R2 | same | same |
 | R3 | q/kv/o projections, messages, router, `row_products` | attention and DeltaNet projections, shared expert, router, hyper-connection products |
-| R4 | full and sliding layers, band bias | 10 full-attention layers (no band bias; QSA's mask path). DeltaNet is its own lane |
+| R0, R4 | full and sliding layers, band bias | nothing until its 10 full-attention layers adopt flash attention (no band bias; QSA's mask path). DeltaNet is its own lane |
 
 The Qwen4 per-row table waits for the Qwen4 session's chunk-scale plans (c256 and c1k, caches 2,048 and 4,096, one
 tree, main `64b37a96`). It will be added from them.
@@ -344,7 +347,8 @@ tree, main `64b37a96`). It will be added from them.
 ## 6. Open
 
 - **Qwen4's per-row decomposition,** from the chunk-scale plans.
-- **The estimate's 2.5x gap to the card,** to be compared section by section. R1-R4's card gains are judged against
+- **R0's card gain,** unmeasured: the A/B awaits the owner's go-ahead.
+- **The estimate's gap to the card,** compared class by class in §4.1 but not yet by model section. R0-R4's card gains are judged against
   measured time, not the estimate.
 - **Unused pages' `B`.** That they are actually read is inferred from the code; R1's host count settles it before any
   build.
