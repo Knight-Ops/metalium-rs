@@ -6,36 +6,51 @@
 //! Unit `u` owns output column tile `u` of every hop. Each hop is one batch of the unit's single
 //! `PAIR` (one `LAUNCH`): B gathers the hop's weight slice (or finds it in L1), waits on a credit
 //! word that says every row of `x_i` has landed, the roles compute the column tile (`K` whole in
-//! `Dst`, ascending, as the decode product's), and NC multicasts the row's two face rows into every
-//! other unit's next packed row and credits a coordinator, which releases the next hop.
+//! `Dst`, ascending, as the decode product's), and NC hands the row on, by one of three designs
+//! ([`Handoff`]): design 1 multicasts the row's two face rows into every other unit's next packed
+//! row and credits a coordinator, which releases the next hop with a one-word multicast; design 2
+//! (gather to root) writes the row into the coordinator's next packed row and credits it, and the
+//! coordinator multicasts the whole row ahead of the release word; design 2b gathers each grid
+//! row's rows on its first unit, which forwards them to the coordinator.
 //!
 //! The claims, on ttsim:
 //! - **Bit for bit today's products.** `x_8` of the persistent chain equals the traced products'
 //!   `x_8` in every form: weights read up front ([`Form::UpFront`], one op loading them, then the
 //!   chain), streamed through a two-slot ring a hop ahead ([`Form::Streamed`]), and each hop its own
-//!   packet ([`Form::Pairs`], H4's shape). A chain traced twice over replays to the same bits (its
+//!   packet ([`Form::Pairs`], H4's shape), in every design. A chain traced twice over replays to the same bits (its
 //!   start handshake keeps a chain off the rows the one before still reads). Over 33 units the packed
-//!   rows cross a tile and a face's sixteen rows. Negative control: the result is not `x_7`.
+//!   rows cross a tile and a face's sixteen rows; at the silicon shape (72 units) every form and
+//!   design fits L1 and the program cache in one packet a unit. Negative controls: the result is
+//!   not `x_7`; the chain without its handoffs, and design 2 without its release's rows, do not
+//!   reach `x_8`.
 //! - **A withheld arrival stalls; it never races.** One unit withholds its arrival after hop 2: the
-//!   coordinator's NC is held at its credit wait one arrival short, every unit's B at its wait for
+//!   NC that counts it (the coordinator's; in design 2b over two grid rows, the second row's
+//!   gatherer's) is held at its credit wait one arrival short, every unit's B at its wait for
 //!   release 4, read by the host as typed stalls (`channel::stalled`); a while later they still are,
 //!   and the result was never written. Cancelled (`channel::cancel`), the lists fail, the session
-//!   recovers, and the chain then runs to the same bits.
+//!   recovers (silicon; ttsim cannot finish a wedged tile's recovery, divergence row 69, and refuses
+//!   further work on the tiles by name), and the chain then runs to the same bits.
 //! - **Its entries are what the movers take, and their faults are refused.** Every entry of every
 //!   unit's lists decodes and is its mover's; every write or credit to another tile is inside the
 //!   window of the chain's tiles. Moved outside the window, onto a tile not the chain's, or
 //!   misaligned, a credit of nothing, a multicast on B: refused. On the card, sent raw past the host,
-//!   a row multicast whose rectangle holds its sender and a copy past the listed L1 are refused by
-//!   the tile.
+//!   a row multicast (or a whole packed row's) whose rectangle holds its sender, a copy past the
+//!   listed L1, and a row write to the non-memory column, not congruent, or longer than a request
+//!   are refused by the tile; a row write to a peer and to the writer's own tile (design 2's
+//!   loopback), and a whole packed row's multicast, are taken and land. The serialisation probe's
+//!   lists run at 72 units.
 //!
-//! Silicon (`persistent_chain_against_todays_trace`, a measurement, card 0 under the `all` lock:
-//! hand-made lists' first silicon): 8 hops of 2304 x 2304 over 72 units, each form against the trace,
-//! with warmups and medians, and the kill line of §12.4.
+//! Silicon (card 0 under the `all` lock: hand-made lists' first silicon), with warmups and medians:
+//! `persistent_chain_against_todays_trace`, 8 hops of 2304 x 2304 over 72 units in each form and
+//! design against the trace, designs 2 and 2b split into their gather phase and their release's
+//! multicast, and the kill line of §12.4 decided by designs 2 and 2b;
+//! `row_multicasts_against_concurrency`, design 1's row multicast on 1, 8, 24 and 72 units at
+//! once; `a_withheld_arrival_is_cancelled_and_the_session_recovers`, in each design.
 
 #[cfg(not(feature = "silicon"))]
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::matmul::SrcRoute;
-use tt_kernels::persistent::{Chain, Form, Layout};
+use tt_kernels::persistent::{Chain, Form, Handoff, Layout};
 use tt_kernels::session::Session;
 use tt_kernels::tensor::{DramTensor, Elem, Pad};
 use tt_tests::harness::BUDGET;
@@ -201,8 +216,13 @@ fn chain<'a>(
         fidelity: fidelity(),
         withhold: None,
         handoff: true,
+        design: Handoff::Mesh,
+        release_rows: true,
     }
 }
+
+/// Every handoff design.
+const DESIGNS: [Handoff; 3] = [Handoff::Mesh, Handoff::Root, Handoff::Tree];
 
 /// Queue chain `c` (its up-front weights' load first when `load`), reading `o` and writing `out`.
 fn queue<T: tt_device::Transport>(
@@ -243,12 +263,18 @@ fn traced_products<T: tt_device::Transport>(
     got
 }
 
-/// The persistent chain in `form`, run once: `x_n`'s bits.
-fn persistent<T: tt_device::Transport>(s: &mut Session<T>, o: &Operands, form: Form) -> Vec<u32> {
+/// The persistent chain in `form` and `design`, run once: `x_n`'s bits.
+fn persistent<T: tt_device::Transport>(
+    s: &mut Session<T>,
+    o: &Operands,
+    form: Form,
+    design: Handoff,
+) -> Vec<u32> {
     let layout = Layout::plan(o.kt, o.weights.len(), form, route()).unwrap();
     let units = s.probe_chain_prepare(&layout).unwrap();
     let out = poisoned(s, o.kt * 32);
-    let c = chain(&layout, &units, o, &out);
+    let mut c = chain(&layout, &units, o, &out);
+    c.design = design;
     if form == Form::UpFront {
         let weights: Vec<&DramTensor> = o.weights.iter().collect();
         s.probe_chain(&c, true, &weights, &[], BUDGET)
@@ -257,7 +283,8 @@ fn persistent<T: tt_device::Transport>(s: &mut Session<T>, o: &Operands, form: F
     }
     let before = s.dataflow_stats().clone();
     queue(s, &c, o, &out, false);
-    s.sync().unwrap_or_else(|e| panic!("{form:?}: {e}"));
+    s.sync()
+        .unwrap_or_else(|e| panic!("{form:?} {design:?}: {e}"));
     // One launch: a packet (one `PAIR`, one `LAUNCH`) a unit holding every hop's batch; pairs with
     // credits: a packet a hop.
     let after = s.dataflow_stats();
@@ -272,7 +299,7 @@ fn persistent<T: tt_device::Transport>(s: &mut Session<T>, o: &Operands, form: F
             after.batches - before.batches
         ),
         (packets, o.kt as u64 * hops),
-        "{form:?}: packets and batches"
+        "{form:?} {design:?}: packets and batches"
     );
     let got = bits(s, &out);
     s.free(out).unwrap();
@@ -288,35 +315,42 @@ fn first_difference(a: &[u32], b: &[u32]) -> Option<(usize, u32, u32)> {
         .map(|(i, (x, y))| (i, *x, *y))
 }
 
-/// The negative control: unit 3 withholds its arrival after hop 2 of 8 (`kt` units). Polled
+/// The negative control: unit `unit` withholds its arrival after hop 2 of 8 (`kt` units), handed
+/// off by `design`: the NC that counts it (the coordinator's, or in design 2b the unit's
+/// gatherer's) is held one arrival short ([`Chain::held`]), every B one release short. Polled
 /// through `advance` (ttsim: cycles; silicon: wall time). `recovers`: after the cancel, the
 /// session restores the tiles and the chain runs to today's bits (silicon); else (ttsim, which
 /// cannot finish a wedged tile's recovery: ttsim-divergence row 69) the next chain is refused
 /// with the tile named, never run on it.
 fn withheld<T: tt_device::Transport>(
     s: &mut Session<T>,
+    design: Handoff,
+    kt: usize,
+    unit: usize,
     mut advance: impl FnMut(&mut Session<T>, u64),
     recovers: bool,
-) {
+) -> tt_kernels::persistent::Held {
     use tt_isa::dm::{self, Mover};
     use tt_kernels::channel::Stall;
-    let kt = s.tiles().len().min(8);
     let hops = 8;
-    let (unit, hop) = (3, 2);
+    let hop = 2;
     let o = operands(s, kt, hops, 3703);
     let (want, _) = traced_products(s, &o);
     let layout = Layout::plan(kt, hops, Form::Streamed, route()).unwrap();
     let units = s.probe_chain_prepare(&layout).unwrap();
     let out = poisoned(s, kt * 32);
     let mut c = chain(&layout, &units, &o, &out);
+    c.design = design;
     c.withhold = Some((unit, hop));
+    let held = c.held().expect("an arrival withheld");
     queue(s, &c, &o, &out, false);
     // Release `hop + 2` (hop 2's outputs) waits for every unit's arrival: one is never sent.
     let release = hop + 2;
-    let coordinator = layout.arrival_wait(kt, release);
     let reader = layout.ready_wait(release);
     let stalls = |s: &mut Session<T>| {
-        let nc = s.probe_unit_stalled(0, Mover::NC, coordinator).unwrap();
+        let nc = s
+            .probe_unit_stalled(held.unit, Mover::NC, held.wait)
+            .unwrap();
         let b: Vec<Option<Stall>> = (0..kt)
             .map(|u| s.probe_unit_stalled(u, Mover::B, reader).unwrap())
             .collect();
@@ -326,7 +360,7 @@ fn withheld<T: tt_device::Transport>(
     // the first poll finds the coordinator at an earlier release, arrivals still landing): poll
     // until the counts stop at the withheld wait, keeping the last seen for the assertions.
     let at_withheld = |nc: &Option<Stall>, b: &[Option<Stall>]| {
-        nc.is_some_and(|w| w.have == (kt * release - 1) as u32)
+        nc.is_some_and(|w| w.have == held.have)
             && b.iter()
                 .all(|w| w.is_some_and(|w| w.have == (release - 1) as u32))
     };
@@ -348,11 +382,12 @@ fn withheld<T: tt_device::Transport>(
     assert_eq!(
         nc,
         Some(Stall {
-            word: layout.arrived as u32,
-            have: (kt * release - 1) as u32,
-            want: (kt * release) as u32,
+            word: held.word,
+            have: held.have,
+            want: held.want,
         }),
-        "the coordinator one arrival short"
+        "{design:?}: unit {}'s NC one arrival short",
+        held.unit
     );
     for (u, stall) in b.iter().enumerate() {
         assert_eq!(
@@ -381,8 +416,12 @@ fn withheld<T: tt_device::Transport>(
             "the stalled chain wrote its result"
         );
         // The session recovered: the chain then runs to today's bits.
-        let got = persistent(s, &o, Form::Streamed);
-        assert_eq!(first_difference(&got, &want), None, "after the cancel");
+        let got = persistent(s, &o, Form::Streamed, design);
+        assert_eq!(
+            first_difference(&got, &want),
+            None,
+            "{design:?} after the cancel"
+        );
     } else {
         // Nothing more runs on the tiles: a download (which syncs) and the next chain are refused
         // with a chain tile named.
@@ -399,6 +438,7 @@ fn withheld<T: tt_device::Transport>(
             "the next chain",
         );
     }
+    held
 }
 
 #[cfg(not(feature = "silicon"))]
@@ -443,20 +483,22 @@ mod sim {
                 "the products are not degenerate"
             );
             assert_ne!(want, before, "negative control: x_8 is not x_7");
-            for form in [Form::UpFront, Form::Streamed, Form::Pairs] {
-                let got = persistent(s, &o, form);
-                assert_eq!(
-                    first_difference(&got, &want),
-                    None,
-                    "{form:?} differs from today's products"
-                );
-                assert_ne!(got, before, "{form:?}: the result is not x_7");
+            for design in DESIGNS {
+                for form in [Form::UpFront, Form::Streamed, Form::Pairs] {
+                    let got = persistent(s, &o, form, design);
+                    assert_eq!(
+                        first_difference(&got, &want),
+                        None,
+                        "{form:?} {design:?} differs from today's products"
+                    );
+                    assert_ne!(got, before, "{form:?} {design:?}: the result is not x_7");
+                }
             }
             // Negative control: the handoffs carry the rows. Another chain's rows left in the packed
             // buffers, the same chain with no handoffs (each hop reads what its buffer holds) does
             // not reach x_8.
             let other = operands(s, kt, HOPS, 3709);
-            assert_ne!(persistent(s, &other, Form::Streamed), want);
+            assert_ne!(persistent(s, &other, Form::Streamed, Handoff::Mesh), want);
             let layout = Layout::plan(kt, HOPS, Form::Streamed, route()).unwrap();
             let units = s.probe_chain_prepare(&layout).unwrap();
             let out = poisoned(s, kt * 32);
@@ -469,6 +511,22 @@ mod sim {
                 want,
                 "negative control: the chain without its handoffs reached x_8"
             );
+            // And in design 2, the release without its rows (the gather-phase probe) does not:
+            // the rows travel in the coordinator's multicast.
+            assert_ne!(persistent(s, &other, Form::Streamed, Handoff::Root), want);
+            let units = s.probe_chain_prepare(&layout).unwrap();
+            let mut c = chain(&layout, &units, &o, &out);
+            c.design = Handoff::Root;
+            c.release_rows = false;
+            queue(s, &c, &o, &out, false);
+            s.sync().unwrap();
+            assert_ne!(
+                bits(s, &out),
+                want,
+                "negative control: design 2's release without its rows reached x_8"
+            );
+            c.release_rows = true;
+            c.design = Handoff::Mesh;
             // Two chains back to back in one trace, replayed twice: each run the same bits.
             c.handoff = true;
             s.begin_trace().unwrap();
@@ -496,9 +554,11 @@ mod sim {
         with_session(kt, |s| {
             let o = operands(s, kt, 3, 3702);
             let (want, _) = traced_products(s, &o);
-            for form in [Form::Streamed, Form::UpFront] {
-                let got = persistent(s, &o, form);
-                assert_eq!(first_difference(&got, &want), None, "{form:?}");
+            for design in DESIGNS {
+                for form in [Form::Streamed, Form::UpFront] {
+                    let got = persistent(s, &o, form, design);
+                    assert_eq!(first_difference(&got, &want), None, "{form:?} {design:?}");
+                }
             }
         });
     }
@@ -511,16 +571,79 @@ mod sim {
         with_session(kt, |s| {
             let o = operands(s, kt, HOPS, 3704);
             let (want, _) = traced_products(s, &o);
-            for form in [Form::UpFront, Form::Streamed, Form::Pairs] {
-                let got = persistent(s, &o, form);
-                assert_eq!(first_difference(&got, &want), None, "{form:?}");
+            for design in DESIGNS {
+                for form in [Form::UpFront, Form::Streamed, Form::Pairs] {
+                    let got = persistent(s, &o, form, design);
+                    assert_eq!(first_difference(&got, &want), None, "{form:?} {design:?}");
+                }
             }
         });
     }
 
+    /// Designs 1 and 2 over 8 units (one grid row: design 2b is then design 2), and design 2b over
+    /// 16, two grid rows (14 and 2 units): unit 15 withholds its arrival from its row's gatherer,
+    /// unit 14, whose NC is then held one arrival short.
     #[test]
     fn a_withheld_arrival_stalls_at_its_credit_wait_and_is_cancelled() {
-        with_session(8, |s| withheld(s, |s, n| s.device().tick(n as u32), false));
+        for (design, kt, unit) in [
+            (Handoff::Mesh, 8, 3),
+            (Handoff::Root, 8, 3),
+            (Handoff::Tree, 16, 15),
+        ] {
+            with_session(kt, |s| {
+                let held = withheld(s, design, kt, unit, |s, n| s.device().tick(n as u32), false);
+                // Design 2b: ttsim's grid rows are 14 units, so unit 15's gatherer is unit 14.
+                let waiter = if design == Handoff::Tree { 14 } else { 0 };
+                assert_eq!(held.unit, waiter, "{design:?}: the NC held");
+            });
+        }
+    }
+
+    /// Design 2b's withheld arrival is held by a gatherer that is not the coordinator.
+    #[test]
+    fn a_tree_over_two_grid_rows_has_a_second_gatherer() {
+        let units = grid_units(12);
+        let layout = Layout::plan(12, HOPS, Form::Streamed, route()).unwrap();
+        let mut c = entries_chain(&layout, &units);
+        c.design = Handoff::Tree;
+        let groups = c.groups();
+        assert_eq!(groups, vec![(0..7).collect::<Vec<_>>(), (7..12).collect()]);
+        c.withhold = Some((9, 2));
+        let held = c.held().unwrap();
+        assert_eq!((held.unit, held.word), (7, layout.gathered as u32));
+        assert_eq!((held.have, held.want), (5 * 3 - 1, 5 * 3));
+        c.withhold = Some((3, 2));
+        let held = c.held().unwrap();
+        // The coordinator's group's own 7 and one for the other group, a hop; every unit at the
+        // start handshake.
+        assert_eq!((held.unit, held.word), (0, layout.arrived as u32));
+        assert_eq!(held.want as usize, 12 + 8 * 3);
+    }
+
+    /// The serialisation probe's lists run: every sender's rounds of row multicasts at once, at
+    /// the silicon shape's 72 units, with as many rounds as the silicon gate's longest trace.
+    #[test]
+    fn the_serialisation_probe_runs() {
+        let kt = 72;
+        with_session(kt, |s| {
+            let o = operands(s, kt, 2, 3706);
+            let layout = Layout::plan(kt, 2, Form::Streamed, route()).unwrap();
+            let units = s.probe_chain_prepare(&layout).unwrap();
+            let out = poisoned(s, kt * 32);
+            let c = chain(&layout, &units, &o, &out);
+            for (senders, rounds) in [(1, 2), (8, 2), (kt, 32)] {
+                let before = s.dataflow_stats().clone();
+                s.probe_chain_mcast(&c, senders, rounds, &[&o.packed, &o.weights[0]], BUDGET)
+                    .unwrap_or_else(|e| panic!("{senders} senders: {e}"));
+                s.sync().unwrap();
+                let after = s.dataflow_stats();
+                assert_eq!(
+                    after.regions - before.regions,
+                    senders as u64,
+                    "a packet a sender"
+                );
+            }
+        });
     }
 
     /// The units of a ttsim grid row and the next, as a session might name them.
@@ -542,40 +665,54 @@ mod sim {
         }
     }
 
-    /// Every entry of every unit's lists: decoded as the tiles decode it, each on its own mover,
-    /// every write or credit to a tile inside the chain's window; and the faults the checks exist for.
+    /// A chain over made-up tensors, for its lists alone.
+    fn entries_chain<'a>(layout: &'a Layout, units: &'a [(u8, u8)]) -> Chain<'a> {
+        let kt = layout.kt;
+        let weight = |h: u32| {
+            let mut r = tref(2 + h);
+            r.slot = TileFormat::BFP8.slot_bytes() as u32;
+            r.ct = kt as u32;
+            r
+        };
+        let mut x0 = tref(1);
+        x0.slot = ACT.slot_bytes() as u32;
+        x0.ct = kt as u32;
+        Chain {
+            layout,
+            units,
+            x0,
+            packed: {
+                let mut p = tref(20);
+                p.slot = tt_isa::dm::TILE_SLOT as u32;
+                p
+            },
+            weights: (0..layout.hops as u32).map(weight).collect(),
+            weight_format: TileFormat::BFP8,
+            out: x0,
+            route: route(),
+            fidelity: Fidelity::HiFi2,
+            withhold: None,
+            handoff: true,
+            design: Handoff::Mesh,
+            release_rows: true,
+        }
+    }
+
+    /// Every entry of every unit's lists, in every design and form, and the serialisation probe's:
+    /// decoded as the tiles decode it, each on its own mover, every write or credit to a tile
+    /// inside the chain's window; and the faults the checks exist for.
     #[test]
     fn the_chains_entries_are_admitted_and_their_faults_refused() {
         let kt = 12;
         let units = grid_units(kt);
-        for form in [Form::UpFront, Form::Streamed, Form::Pairs] {
+        for (design, form) in DESIGNS.into_iter().flat_map(|d| {
+            [Form::UpFront, Form::Streamed, Form::Pairs]
+                .into_iter()
+                .map(move |f| (d, f))
+        }) {
             let layout = Layout::plan(kt, HOPS, form, route()).unwrap();
-            let mut weight = |h: u32| {
-                let mut r = tref(2 + h);
-                r.slot = TileFormat::BFP8.slot_bytes() as u32;
-                r.ct = kt as u32;
-                r
-            };
-            let mut x0 = tref(1);
-            x0.slot = ACT.slot_bytes() as u32;
-            x0.ct = kt as u32;
-            let c = Chain {
-                layout: &layout,
-                units: &units,
-                x0,
-                packed: {
-                    let mut p = tref(20);
-                    p.slot = tt_isa::dm::TILE_SLOT as u32;
-                    p
-                },
-                weights: (0..HOPS as u32).map(&mut weight).collect(),
-                weight_format: TileFormat::BFP8,
-                out: x0,
-                route: route(),
-                fidelity: Fidelity::HiFi2,
-                withhold: None,
-                handoff: true,
-            };
+            let mut c = entries_chain(&layout, &units);
+            c.design = design;
             let writes = L1Writes {
                 tiles: units.clone(),
                 window: layout.window(),
@@ -589,16 +726,24 @@ mod sim {
                 if !mover.permits(e[0]) {
                     return Err("not its mover's".into());
                 }
-                if matches!(e[0], op::WRITE_L1_MCAST | op::CREDIT) && !writes.admits(e) {
+                if matches!(e[0], op::WRITE_L1_MCAST | op::WRITE_L1 | op::CREDIT)
+                    && !writes.admits(e)
+                {
                     return Err("outside the window".into());
                 }
                 Ok(())
             };
             let mut lists = Vec::new();
-            for job in c.jobs().unwrap().into_iter().chain(match form {
-                Form::UpFront => c.load_jobs().unwrap(),
-                _ => Vec::new(),
-            }) {
+            for job in c
+                .jobs()
+                .unwrap()
+                .into_iter()
+                .chain(match form {
+                    Form::UpFront => c.load_jobs().unwrap(),
+                    _ => Vec::new(),
+                })
+                .chain(c.mcast_rounds_jobs(kt, 3).unwrap())
+            {
                 // A job's lists alternate gather (B) and scatter (NC) around its kernels; a load
                 // is B's alone.
                 let mut after_kernel = false;
@@ -623,21 +768,39 @@ mod sim {
                 let mut i = 0;
                 while i < list.len() {
                     let e = list[i];
-                    check(e, *mover).unwrap_or_else(|why| panic!("{form:?}: {e:x?}: {why}"));
+                    check(e, *mover)
+                        .unwrap_or_else(|why| panic!("{form:?} {design:?}: {e:x?}: {why}"));
                     *counts.entry(e[0]).or_insert(0) += 1;
                     i += tt_isa::dm::record::len(e[0]).max(1);
                 }
             }
+            let handed = match design {
+                Handoff::Mesh => op::COPY_WORDS,
+                _ => op::WRITE_L1,
+            };
             for kind in [
                 op::WRITE_L1_MCAST,
                 op::CREDIT,
                 op::WAIT_CREDIT,
-                op::COPY_WORDS,
+                handed,
                 tt_isa::dm::record::READ_RUN,
                 tt_isa::dm::record::SCATTER,
                 tt_isa::dm::record::GATHER,
             ] {
-                assert!(counts.contains_key(&kind), "{form:?}: no {kind:#x}");
+                assert!(
+                    counts.contains_key(&kind),
+                    "{form:?} {design:?}: no {kind:#x}"
+                );
+            }
+            // Design 2b over two grid rows: the second row's gatherer forwards to the coordinator.
+            if design == Handoff::Tree {
+                let forwards = lists
+                    .iter()
+                    .flat_map(|(_, l)| l.iter())
+                    .filter(|e| e[0] == op::WRITE_L1 && (e[1], e[2]) == (1, 2) && e[3] == e[4])
+                    .count();
+                // Units 7..12 (rows 7..12 of the first sixteen): one write a face a hop.
+                assert_eq!(forwards, 2 * (HOPS - 1), "{form:?}: the forwards");
             }
             // The faults, each on a real entry of the chain.
             let find = |kind: u32| {
@@ -657,26 +820,59 @@ mod sim {
             let (_, credit) = find(op::CREDIT);
             let mut nothing = credit;
             nothing[4] = 0;
-            let (b, copy) = find(op::COPY_WORDS);
-            let mut past = copy;
-            past[2] = tt_isa::l1::LISTED.end as u32;
-            for (what, e, mover) in [
+            let mut faults = vec![
                 ("a row outside the window", outside, nc),
                 ("a row onto a tile not the chain's", stranger, nc),
                 ("a misaligned row", misaligned, nc),
                 ("a credit of nothing", nothing, nc),
                 ("a row multicast on B", row, Mover::B),
-                ("a copy past the listed L1", past, b),
-            ] {
-                assert!(check(e, mover).is_err(), "{form:?}: {what} taken");
+            ];
+            if design == Handoff::Mesh {
+                let (b, copy) = find(op::COPY_WORDS);
+                let mut past = copy;
+                past[2] = tt_isa::l1::LISTED.end as u32;
+                faults.push(("a copy past the listed L1", past, b));
+            } else {
+                let (nc, write) = find(op::WRITE_L1);
+                let mut stranger = write;
+                (stranger[1], stranger[2]) = (14, 9);
+                let mut outside = write;
+                outside[3] = layout.window().end as u32;
+                let mut skewed = write;
+                skewed[3] += 8;
+                faults.extend([
+                    ("a row write onto a tile not the chain's", stranger, nc),
+                    ("a row write outside the window", outside, nc),
+                    ("a row write not congruent", skewed, nc),
+                    ("a row write on B", write, Mover::B),
+                ]);
+                // The release's whole-row multicast: past the window by a byte's worth of rows.
+                let whole = lists
+                    .iter()
+                    .flat_map(|(_, l)| l.iter())
+                    .find(|e| e[0] == op::WRITE_L1_MCAST && e[5] as u64 > 2 * layout.row_bytes)
+                    .copied()
+                    .expect("the release's rows");
+                assert!(layout.packed.iter().any(|&p| p + 16 == whole[3] as u64));
+                let mut long = whole;
+                long[5] = (layout.window().end - whole[3] as u64 + 16) as u32;
+                faults.push(("a whole-row multicast past the window", long, nc));
+            }
+            for (what, e, mover) in faults {
+                assert!(
+                    check(e, mover).is_err(),
+                    "{form:?} {design:?}: {what} taken"
+                );
             }
         }
     }
 
     /// The tile's own refusals, sent raw past the host (a fresh mover each: a refused list stops
-    /// the mover it was sent to): a row multicast whose rectangle holds its sender, a copy past
-    /// the listed L1. And the chain's own shapes taken: a 32-byte row multicast in a run, a
-    /// credit of minus a count to its own tile.
+    /// the mover it was sent to): a row multicast (and a whole packed row's) whose rectangle holds
+    /// its sender, row writes to the non-memory column, not congruent or longer than a request, a
+    /// copy past the listed L1. And the chain's own shapes taken: a 32-byte row multicast in a
+    /// run, a credit of minus a count to its own tile, a row write to a peer and to its own tile, a
+    /// whole packed row's multicast.
     #[test]
     fn the_tile_refuses_a_chains_faults_sent_raw() {
         use tt_device::tlb::WindowKind;
@@ -701,7 +897,7 @@ mod sim {
                 if mover == Mover::NC {
                     m.set_l1_writes(L1Writes {
                         tiles: std::iter::once(me).chain(peers).collect(),
-                        window: (top - 0x4000) as u64..top as u64,
+                        window: (top - 0x10000) as u64..top as u64,
                         reads: 0..0,
                     })
                     .unwrap();
@@ -770,14 +966,122 @@ mod sim {
                 0,
                 "the word back to zero"
             );
+            // Designs 2 and 2b, taken: a row written to a peer and to the writer's own tile (the
+            // gatherer's loopback), the credit after them, and a whole packed row (72 units' rows
+            // in BF16: two tiles and a part, 8,912 bytes) multicast to the peers.
+            let ones = |n: usize, salt: u8| -> Vec<u8> {
+                (0..n).map(|i| (i as u8).wrapping_mul(29) ^ salt).collect()
+            };
+            let (long_from, long_to, long) = (top - 0x10000, top - 0x8000, 8912u32);
+            let whole = ones(long as usize, 0x3C);
+            d.l1_write(&w, t, long_from as u64, &whole).unwrap();
+            d.write32(&w, t, word as u64, 0).unwrap();
+            for p in std::iter::once(me).chain(peers) {
+                let pt = tile(d, p.0, p.1);
+                d.l1_write(&w, pt, row_to as u64, &[0u8; 64]).unwrap();
+            }
+            let mut nc = start(d, Mover::NC);
+            nc.run_list(
+                d,
+                &w,
+                &[
+                    [
+                        op::WRITE_L1,
+                        peers[0].0 as u32,
+                        peers[0].1 as u32,
+                        row_to,
+                        row_from,
+                        32,
+                        0,
+                        0,
+                    ],
+                    [
+                        op::WRITE_L1,
+                        me.0 as u32,
+                        me.1 as u32,
+                        row_to + 32,
+                        row_from,
+                        32,
+                        0,
+                        0,
+                    ],
+                    [op::CREDIT, me.0 as u32, me.1 as u32, word, 1, 0, 0, 0],
+                    [
+                        op::WRITE_L1_MCAST,
+                        corners,
+                        0,
+                        long_to,
+                        long_from,
+                        long,
+                        0,
+                        0,
+                    ],
+                ],
+            )
+            .unwrap();
+            nc.stop(d, &w).unwrap();
+            let read = |d: &mut tt_tests::harness::Dev<'_>, p: (u8, u8), at: u32, n: usize| {
+                let pt = tile(d, p.0, p.1);
+                let mut got = vec![0u8; n];
+                d.l1_read(&w, pt, at as u64, &mut got).unwrap();
+                got
+            };
+            assert_eq!(read(d, peers[0], row_to, 32), pattern, "the row to a peer");
+            assert_eq!(
+                read(d, me, row_to + 32, 32),
+                pattern,
+                "the row to its own tile"
+            );
+            assert_eq!(d.read32(&w, t, word as u64).unwrap(), 1, "the credit");
+            for p in peers {
+                assert_eq!(
+                    read(d, p, long_to, long as usize),
+                    whole,
+                    "{p:?}'s whole row"
+                );
+            }
             // Refused by the tile.
             let holding = dm::mcast_corners(me, peers[1]);
+            let (px, py) = (peers[0].0 as u32, peers[0].1 as u32);
             for (what, e, mover, code) in [
                 (
                     "a row multicast holding its sender",
                     [op::WRITE_L1_MCAST, holding, 0, row_to, row_from, 32, 0, 0],
                     Mover::NC,
                     dm::error::RANGE,
+                ),
+                (
+                    "a whole row multicast holding its sender",
+                    [
+                        op::WRITE_L1_MCAST,
+                        holding,
+                        0,
+                        long_to,
+                        long_from,
+                        long,
+                        0,
+                        0,
+                    ],
+                    Mover::NC,
+                    dm::error::RANGE,
+                ),
+                (
+                    "a row write to the non-memory column",
+                    [op::WRITE_L1, 8, py, row_to, row_from, 32, 0, 0],
+                    Mover::NC,
+                    dm::error::RANGE,
+                ),
+                (
+                    "a row write not congruent",
+                    [op::WRITE_L1, px, py, row_to + 8, row_from, 32, 0, 0],
+                    Mover::NC,
+                    dm::error::ALIGNMENT,
+                ),
+                (
+                    "a row write longer than a request",
+                    [op::WRITE_L1, px, py, long_to, long_from, 16400, 0, 0],
+                    Mover::NC,
+                    dm::error::LENGTH,
                 ),
                 (
                     "a copy past the listed L1",
@@ -894,6 +1198,25 @@ mod card {
         {
             stuck.push(format!("coordinator NC arrivals {}", w.have));
         }
+        // A gatherer's NC (design 2b), or a unit's at the start handshake: its gathered count.
+        for u in 1..KT {
+            let wait = [
+                dm::op::WAIT_CREDIT,
+                layout.gathered as u32,
+                u32::MAX >> 1,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ];
+            if let Some(w) = s.probe_unit_stalled(u, Mover::NC, wait).unwrap() {
+                stuck.push(format!(
+                    "unit {u} NC at a credit wait (gathered {})",
+                    w.have
+                ));
+            }
+        }
         for u in 0..KT {
             if let Some(w) = s
                 .probe_unit_stalled(u, Mover::B, layout.ready_wait(past))
@@ -923,12 +1246,99 @@ mod card {
     fn a_withheld_arrival_is_cancelled_and_the_session_recovers() {
         if let Err(e) = fork_scope(|| {
             let mut s = open();
-            // `n` simulator cycles' worth of waiting: a microsecond per 1,000.
-            withheld(
-                &mut s,
-                |_, n| std::thread::sleep(std::time::Duration::from_micros(n / 1_000 + 1)),
-                true,
+            // Design 2b over 16 units: two grid rows on a 12-column card, unit 15 in the second.
+            for (design, kt, unit) in [
+                (Handoff::Mesh, 8, 3),
+                (Handoff::Root, 8, 3),
+                (Handoff::Tree, 16, 15),
+            ] {
+                println!("withheld arrival, {design:?} over {kt} units, unit {unit}");
+                // `n` simulator cycles' worth of waiting: a microsecond per 1,000.
+                let held = withheld(
+                    &mut s,
+                    design,
+                    kt,
+                    unit,
+                    |_, n| std::thread::sleep(std::time::Duration::from_micros(n / 1_000 + 1)),
+                    true,
+                );
+                println!(
+                    "  held: unit {}'s NC at {} of {}",
+                    held.unit, held.have, held.want
+                );
+            }
+        }) {
+            panic!("{e}");
+        }
+    }
+
+    /// The serialisation probe: design 1's row multicast (its two face rows over the rectangles of
+    /// every other unit, an acknowledgement run), `rounds` rounds back to back on 1, 8, 24 and 72
+    /// units at once. A round's time is the slope between a trace of few rounds and one of many.
+    #[test]
+    fn row_multicasts_against_concurrency() {
+        if let Err(e) = fork_scope(|| {
+            let mut s = open();
+            let o = operands(&mut s, KT, 2, 3705);
+            let layout = Layout::plan(KT, 2, Form::Streamed, route()).unwrap();
+            let units = s.probe_chain_prepare(&layout).unwrap();
+            let out = poisoned(&mut s, KT * 32);
+            let c = chain(&layout, &units, &o, &out);
+            // The most rectangles any sender's multicast takes: two entries a face each round.
+            let rects = (0..KT)
+                .map(|u| {
+                    let others: Vec<(u8, u8)> =
+                        (0..KT).filter(|&v| v != u).map(|v| units[v]).collect();
+                    tt_kernels::residency::rectangles(&others).len()
+                })
+                .max()
+                .unwrap();
+            let many = (400 / (2 * rects)).min(32);
+            let few = 2;
+            assert!(
+                many > few,
+                "{rects} rectangles a multicast leave no room for rounds"
             );
+            let reads = [&o.packed, &o.weights[0]];
+            let mut first = None;
+            println!(
+                "row multicasts: {} bytes a face row, {rects} rectangles at most, {few} and {many} \
+                 rounds",
+                layout.row_bytes
+            );
+            for senders in [1, 8, 24, KT] {
+                let mut time = |rounds: usize| {
+                    let id = traced(&mut s, 1, |s| {
+                        s.probe_chain_mcast(&c, senders, rounds, &reads, BUDGET)
+                            .unwrap_or_else(|e| panic!("{e}"))
+                    });
+                    let us = replay_us(&mut s, id, WARMUPS, SAMPLES);
+                    s.release_trace(id).unwrap();
+                    us
+                };
+                let (t_few, t_many) = (time(few), time(many));
+                let round = (t_many - t_few) / (many - few) as f64;
+                let base = *first.get_or_insert(round);
+                let ratio = round / base;
+                let shape = if senders == 1 {
+                    "the single sender".to_string()
+                } else if (ratio / senders as f64 - 1.0).abs() <= 0.3 {
+                    format!(
+                        "linear in senders ({:.2} of {senders}x)",
+                        ratio / senders as f64
+                    )
+                } else if ratio < 1.3 {
+                    "concurrent (flat)".to_string()
+                } else {
+                    format!("sublinear ({ratio:.1}x for {senders}x)")
+                };
+                println!(
+                    "row multicasts, {senders} senders at once: {round:.2} us a round \
+                     ({:.3} us a sender), x{ratio:.1} one sender's: {shape}",
+                    round / senders as f64
+                );
+            }
+            s.free(out).unwrap();
         }) {
             panic!("{e}");
         }
@@ -990,19 +1400,48 @@ mod card {
                 }
             }
 
+            // Every form: (form, design, probe). Probe 0 the chain; 1 compute only (no handoff:
+            // the design does not matter); 2 the gather phase (designs 2 and 2b's release without
+            // its rows).
+            let mut cases = Vec::new();
+            for design in DESIGNS {
+                for form in [Form::UpFront, Form::Streamed] {
+                    cases.push((form, design, 0));
+                    if design != Handoff::Mesh {
+                        cases.push((form, design, 2));
+                    }
+                }
+            }
+            cases.push((Form::Pairs, Handoff::Mesh, 0));
+            cases.push((Form::UpFront, Handoff::Mesh, 1));
+            cases.push((Form::Streamed, Handoff::Mesh, 1));
+            let label = |form: Form, design: Handoff, probe: u8| {
+                let design = match design {
+                    Handoff::Mesh => "design 1 (a multicast a unit)",
+                    Handoff::Root => "design 2 (gather to root)",
+                    Handoff::Tree => "design 2b (gather by grid row, then root)",
+                };
+                let form = match form {
+                    Form::UpFront => "one launch, weights up front",
+                    Form::Streamed => "one launch, weights streamed (2-slot ring)",
+                    Form::Pairs => "pairs with credits (streamed)",
+                };
+                match probe {
+                    1 => format!("{form}, no handoff (compute only)"),
+                    2 => format!("{form}, {design}, gather phase only (release without rows)"),
+                    _ => format!("{form}, {design}"),
+                }
+            };
             let mut rows = Vec::new();
-            for (form, handoff) in [
-                (Form::UpFront, true),
-                (Form::Streamed, true),
-                (Form::Pairs, true),
-                (Form::UpFront, false),
-                (Form::Streamed, false),
-            ] {
+            for &(form, design, probe) in &cases {
+                let name = label(form, design, probe);
                 let layout = Layout::plan(KT, HOPS, form, route()).unwrap();
                 let units = s.probe_chain_prepare(&layout).unwrap();
                 let out = poisoned(&mut s, d);
                 let mut c = chain(&layout, &units, &o, &out);
-                c.handoff = handoff;
+                c.design = design;
+                c.handoff = probe != 1;
+                c.release_rows = probe != 2;
                 let load = (form == Form::UpFront).then(|| {
                     let weights: Vec<&DramTensor> = o.weights.iter().collect();
                     traced(&mut s, 1, |s| {
@@ -1014,22 +1453,15 @@ mod card {
                 let many = traced(&mut s, REPS, |s| queue(s, &c, &o, &out, false));
                 // The load's own time, then the weights it leaves for every chain after it.
                 let load_us = load.map(|id| replay_us(&mut s, id, WARMUPS, SAMPLES));
-                bounded_first_run(&mut s, one, &layout, &format!("{form:?} handoff {handoff}"));
+                bounded_first_run(&mut s, one, &layout, &name);
                 let (us, us_one) = slope(&mut s, one, many);
-                if handoff {
+                if probe == 0 {
                     // After the timing: the weights still where the load left them.
                     s.replay(one).unwrap();
                     s.sync().unwrap();
                     let got = bits(&mut s, &out);
-                    assert_eq!(got, want, "{form:?}: x_8 differs from today's products");
+                    assert_eq!(got, want, "{name}: x_8 differs from today's products");
                 }
-                let name = match (form, handoff) {
-                    (Form::UpFront, true) => "one launch, weights up front",
-                    (Form::Streamed, true) => "one launch, weights streamed (2-slot ring)",
-                    (Form::Pairs, true) => "pairs with credits (streamed)",
-                    (Form::UpFront, false) => "one launch, up front, no handoff (compute only)",
-                    _ => "one launch, streamed, no handoff (compute only)",
-                };
                 println!(
                     "{name}: {us:.1} us a chain (a replay of one {us_one:.1} us), {:.2} us a hop{}",
                     us / HOPS as f64,
@@ -1038,43 +1470,49 @@ mod card {
                         bytes / (l * 1e3)
                     ))
                 );
-                rows.push(((form, handoff), us));
+                rows.push(((form, design, probe), us));
                 for id in [one, many].into_iter().chain(load) {
                     s.release_trace(id).unwrap();
                 }
                 s.free(out).unwrap();
             }
-            let at = |k: (Form, bool)| rows.iter().find(|r| r.0 == k).map(|r| r.1).unwrap();
+            let at = |k: (Form, Handoff, u8)| rows.iter().find(|r| r.0 == k).map(|r| r.1);
             let floor = bytes_us.max(predicted(1));
-            // The kill line (§12.4) on the one-launch forms; pairs with credits reported beside them,
-            // never deciding it. The handoff is the chain less its compute-only probe.
-            for (form, label) in [
-                (Form::UpFront, "one launch, up front"),
-                (Form::Streamed, "one launch, streamed"),
-                (Form::Pairs, "pairs with credits"),
-            ] {
-                let chain_us = at((form, true));
-                let compute = at((
-                    if form == Form::Pairs {
-                        Form::Streamed
-                    } else {
-                        form
-                    },
-                    false,
-                ));
+            // The kill line (§12.4), decided by designs 2 and 2b in both one-launch forms; design 1
+            // and pairs with credits reported beside them for reference. A hop's handoff is the
+            // chain less its compute-only probe, over the hops; designs 2 and 2b split it into the
+            // gather phase (the release without its rows, less compute) and the rows' multicast.
+            for &(form, design, probe) in cases.iter().filter(|c| c.2 == 0) {
+                let chain_us = at((form, design, 0)).unwrap();
+                let compute_form = if form == Form::Pairs {
+                    Form::Streamed
+                } else {
+                    form
+                };
+                let compute = at((compute_form, Handoff::Mesh, 1)).unwrap();
                 let hop = chain_us / HOPS as f64;
                 let handoff = (chain_us - compute) / HOPS as f64;
+                let split = at((form, design, 2)).map_or(String::new(), |gather| {
+                    format!(
+                        " (gather phase {:.2} us, rows' multicast and release {:.2} us)",
+                        (gather - compute) / HOPS as f64,
+                        (chain_us - gather) / HOPS as f64
+                    )
+                });
+                let decides = design != Handoff::Mesh && form != Form::Pairs;
                 println!(
-                    "kill line, {label}: chain {chain_us:.1} us against 1.3 x max(bytes {bytes_us:.1}, \
-                     predicted {:.1}) = {:.1} us: {}; a hop (the handoff, chain less compute) \
-                     {handoff:.2} us against 5: {}; {hop:.2} us a hop with its K loop; {:.0} GB/s of weights; x{:.2} today's trace{}",
+                    "kill line, {}: chain {chain_us:.1} us against 1.3 x max(bytes {bytes_us:.1}, \
+                     predicted {:.1}) = {:.1} us: {}; a hop's handoff (chain less compute) \
+                     {handoff:.2} us{split} against 5: {}; {hop:.2} us a hop with its K loop; {:.0} \
+                     GB/s of weights; x{:.2} today's trace{}",
+                    label(form, design, probe),
                     predicted(1),
                     1.3 * floor,
                     if chain_us > 1.3 * floor { "KILL" } else { "holds" },
                     if handoff > 5.0 { "KILL" } else { "holds" },
                     bytes / (chain_us * 1e3),
                     base / chain_us,
-                    if form == Form::Pairs { " (does not decide)" } else { "" }
+                    if decides { " (decides)" } else { " (reference)" }
                 );
             }
         }) {

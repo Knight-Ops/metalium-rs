@@ -28,6 +28,13 @@
 //!   zero by a credit of minus their count (the coordinator's `arrived` may already hold the next
 //!   chain's first arrivals: a decrement keeps them).
 //!
+//! Three handoffs ([`Handoff`]): the above, every unit multicasting its row ([`Handoff::Mesh`],
+//! design 1); every unit writing its row into the coordinator's next packed row, which the
+//! coordinator then multicasts whole with the release ([`Handoff::Root`], design 2); and the
+//! same through a gatherer a grid row ([`Handoff::Tree`], design 2b), each gatherer forwarding its
+//! row's rows to the coordinator. In designs 2 and 2b no unit copies its own row: the release's
+//! multicast carries every row, and a writer's row to its own tile is a loopback `WRITE_L1`.
+//!
 //! Weights: [`Form::UpFront`] reads every hop's slice into its own slots first ([`Chain::load_jobs`],
 //! an op of its own, timed apart); [`Form::Streamed`] and [`Form::Pairs`] read hop `i`'s slice in
 //! hop `i`'s gather into a ring of two slots, B a batch ahead of the roles.
@@ -56,6 +63,33 @@ pub enum Form {
     Pairs,
 }
 
+/// How a hop's rows reach every unit.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Handoff {
+    /// Design 1: each unit multicasts its row into every other unit's next packed row, then
+    /// credits the coordinator, whose release is a multicast of one word.
+    Mesh,
+    /// Design 2, gather to root: each unit writes its row into the coordinator's next packed row
+    /// (`WRITE_L1`, NoC #1) and credits it; the coordinator multicasts the whole row, then the
+    /// release word.
+    Root,
+    /// Design 2b, a two-level gather: each unit writes its row to its grid row's gatherer (its
+    /// lowest-numbered unit) and credits it; each gatherer forwards its units' rows to the
+    /// coordinator and credits it once; the coordinator releases as [`Handoff::Root`]'s.
+    Tree,
+}
+
+/// A credit wait a withheld arrival holds, and the count it is held at.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Held {
+    /// The unit whose NC waits.
+    pub unit: usize,
+    pub wait: [u32; 8],
+    pub word: u32,
+    pub have: u32,
+    pub want: u32,
+}
+
 /// A chain's L1 on every unit (the same addresses on each).
 #[derive(Clone, Debug)]
 pub struct Layout {
@@ -76,6 +110,8 @@ pub struct Layout {
     /// The release word on every unit, and the arrivals' word on the coordinator.
     pub ready: u64,
     pub arrived: u64,
+    /// A gatherer's count of its grid row's arrivals ([`Handoff::Tree`]).
+    pub gathered: u64,
     sems: MatmulSemaphores,
     init: Vec<SemaphoreInit>,
 }
@@ -125,6 +161,7 @@ impl Layout {
         };
         let ready = word(&mut req, "chain ready");
         let arrived = word(&mut req, "chain arrived");
+        let gathered = word(&mut req, "chain gathered");
         let sems = MatmulSemaphores::declare(&mut req, 0..1);
         let plan = req
             .plan(crate::l1::arena())
@@ -140,6 +177,7 @@ impl Layout {
             out: out.map(|b| plan.addr(b)),
             ready: plan.addr(ready),
             arrived: plan.addr(arrived),
+            gathered: plan.addr(gathered),
             sems: MatmulSemaphores::planned(&plan, sems),
             init: plan.semaphore_init(),
         })
@@ -158,6 +196,7 @@ impl Layout {
             (self.packed[1], rows),
             (self.ready, 16),
             (self.arrived, 16),
+            (self.gathered, 16),
         ];
         let lo = spans.iter().map(|s| s.0).min().unwrap();
         let hi = spans.iter().map(|s| s.0 + s.1).max().unwrap();
@@ -181,8 +220,21 @@ impl Layout {
         16 * self.row_bytes
     }
 
+    /// The words the session zeroes before a chain: `ready`, `arrived`, `gathered`.
+    pub fn words(&self) -> [u32; 3] {
+        [self.ready as u32, self.arrived as u32, self.gathered as u32]
+    }
+
+    /// The span of packed buffer `buffer` the rows of `units` units occupy, from the first's face
+    /// row past its header to the end of the last's second face row: what
+    /// [`Handoff::Root`]'s release multicasts.
+    pub fn rows_span(&self, buffer: usize, units: usize) -> Range<u64> {
+        self.packed[buffer] + TILE_DATA..self.row_at(buffer, units - 1, 1) + self.row_bytes
+    }
+
     /// The coordinator's wait for every arrival before release `k` (1: the start handshake;
-    /// `i + 2`: hop `i`'s outputs), `units` arriving each time.
+    /// `i + 2`: hop `i`'s outputs), `units` arriving each time ([`Handoff::Mesh`]; for every
+    /// design, [`Chain::release_wait`]).
     pub fn arrival_wait(&self, units: usize, release: usize) -> [u32; 8] {
         [
             op::WAIT_CREDIT,
@@ -238,9 +290,98 @@ pub struct Chain<'a> {
     /// each unit runs its products on whatever its packed rows hold. **The result is wrong**; only
     /// its time means anything: the chain's compute without its handoffs.
     pub handoff: bool,
+    /// The handoff's design.
+    pub design: Handoff,
+    /// `false`, a timing probe of designs 2 and 2b: the coordinator's release carries no rows
+    /// (only the word), so the chain times its gathers and releases without the data multicast.
+    /// **The result is wrong.**
+    pub release_rows: bool,
 }
 
 impl Chain<'_> {
+    /// The units' groups and each group's gatherer (its first, the lowest-numbered): one group
+    /// gathered by the coordinator ([`Handoff::Root`]), or a group a grid row ([`Handoff::Tree`]).
+    /// [`Handoff::Mesh`] gathers nothing: each unit its own group.
+    pub fn groups(&self) -> Vec<Vec<usize>> {
+        let units = self.layout.kt;
+        match self.design {
+            Handoff::Mesh => (0..units).map(|u| vec![u]).collect(),
+            Handoff::Root => vec![(0..units).collect()],
+            Handoff::Tree => {
+                let mut rows: Vec<(u8, Vec<usize>)> = Vec::new();
+                for (u, &(_, y)) in self.units.iter().enumerate().take(units) {
+                    match rows.iter_mut().find(|r| r.0 == y) {
+                        Some(r) => r.1.push(u),
+                        None => rows.push((y, vec![u])),
+                    }
+                }
+                rows.into_iter().map(|r| r.1).collect()
+            }
+        }
+    }
+
+    /// Arrivals the coordinator counts a hop: every unit ([`Handoff::Mesh`]); its own group's
+    /// units and one a further group (designs 2 and 2b).
+    fn per_hop(&self) -> usize {
+        match self.design {
+            Handoff::Mesh => self.layout.kt,
+            _ => {
+                let groups = self.groups();
+                groups[0].len() + groups.len() - 1
+            }
+        }
+    }
+
+    /// The coordinator's wait before release `k` (1: the start handshake, every unit arriving;
+    /// `i + 2`: hop `i`'s outputs).
+    pub fn release_wait(&self, k: usize) -> [u32; 8] {
+        let target = self.layout.kt + self.per_hop() * (k - 1);
+        [
+            op::WAIT_CREDIT,
+            self.layout.arrived as u32,
+            target as u32,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+    }
+
+    /// Where [`Chain::withhold`]'s missing arrival holds the chain: the waiting NC (the
+    /// coordinator's, or the withholding unit's gatherer's) one arrival short. Every unit's B
+    /// then waits at `layout.ready_wait(hop + 2)`, one release short.
+    pub fn held(&self) -> Option<Held> {
+        let (u, hop) = self.withhold?;
+        let l = self.layout;
+        let group = self.groups().into_iter().find(|g| g.contains(&u))?;
+        let (unit, wait) = if group[0] == 0 || self.design == Handoff::Mesh {
+            (0, self.release_wait(hop + 2))
+        } else {
+            let want = group.len() * (hop + 1);
+            (
+                group[0],
+                [
+                    op::WAIT_CREDIT,
+                    l.gathered as u32,
+                    want as u32,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            )
+        };
+        Some(Held {
+            unit,
+            wait,
+            word: wait[1],
+            have: wait[2] - 1,
+            want: wait[2],
+        })
+    }
+
     fn check(&self) -> Result<()> {
         let l = self.layout;
         if self.units.len() != l.kt || self.weights.len() != l.hops {
@@ -385,10 +526,53 @@ impl Chain<'_> {
                     })
                     .collect::<Vec<_>>()
             };
-            // The coordinator's release `k`: every arrival, its own word raised, the word sent.
+            // The coordinator's release `k`: every arrival, (designs 2 and 2b, from hop `k - 2`'s
+            // outputs) the next packed row's rows sent, its own word raised, the word sent.
             let release = |k: usize| {
-                let mut out = vec![l.arrival_wait(units, k), credit(coordinator, l.ready, 1)];
+                let mut out = vec![self.release_wait(k)];
+                if k >= 2 && self.design != Handoff::Mesh && self.release_rows {
+                    let span = l.rows_span((k - 1) % 2, units);
+                    out.extend(mcast(span.start, span.start, span.end - span.start, false));
+                }
+                out.push(credit(coordinator, l.ready, 1));
                 out.extend(mcast(l.ready, l.ready, 16, false));
+                out
+            };
+            let groups = self.groups();
+            let group = groups
+                .iter()
+                .find(|g| g.contains(&u))
+                .expect("every unit's");
+            let gatherer = group[0];
+            let to_gatherer = xy(self.units[gatherer]);
+            let gather_word = if gatherer == 0 { l.arrived } else { l.gathered };
+            // A row's rows of buffer `next` from this (gatherer's) tile to the coordinator's: one
+            // write a face of each run of units within sixteen rows of a tile.
+            let forward = |next: usize| {
+                let mut runs: Vec<(usize, usize)> = Vec::new();
+                for &v in group {
+                    match runs.last_mut() {
+                        Some(r) if r.1 + 1 == v && r.0 / 16 == v / 16 => r.1 = v,
+                        _ => runs.push((v, v)),
+                    }
+                }
+                let mut out = Vec::new();
+                for (a, b) in runs {
+                    for face in 0..2 {
+                        let at = l.row_at(next, a, face) as u32;
+                        let len = ((b - a + 1) as u64 * l.row_bytes) as u32;
+                        out.push([
+                            op::WRITE_L1,
+                            coordinator.0,
+                            coordinator.1,
+                            at,
+                            at,
+                            len,
+                            0,
+                            0,
+                        ]);
+                    }
+                }
                 out
             };
             let mut job = Vec::with_capacity(4 * l.hops);
@@ -415,9 +599,10 @@ impl Chain<'_> {
                     gather.extend(self.weight_gather(hop, u, l.weight_slot(hop))?);
                 }
                 if hop > 0 && self.handoff {
-                    // Every row of `x_hop` has landed, this unit's own too: its row copied in.
+                    // Every row of `x_hop` has landed, this unit's own too: its row copied in
+                    // (design 1; in 2 and 2b the release's multicast carried it).
                     gather.push(l.ready_wait(hop + 1));
-                    for face in 0..2 {
+                    for face in (0..2).filter(|_| self.design == Handoff::Mesh) {
                         gather.push([
                             op::COPY_WORDS,
                             (l.out[(hop - 1) % 2] + TILE_DATA + face * l.face_bytes()) as u32,
@@ -445,15 +630,51 @@ impl Chain<'_> {
                     }
                     let next = (hop + 1) % 2;
                     let from = l.out[hop % 2] + TILE_DATA;
-                    scatter.extend(mcast(l.row_at(next, u, 0), from, l.row_bytes, true));
-                    scatter.extend(mcast(
-                        l.row_at(next, u, 1),
-                        from + l.face_bytes(),
-                        l.row_bytes,
-                        false,
-                    ));
-                    if self.withhold != Some((u, hop)) {
-                        scatter.push(credit(coordinator, l.arrived, 1));
+                    let arrives = self.withhold != Some((u, hop));
+                    if self.design == Handoff::Mesh {
+                        scatter.extend(mcast(l.row_at(next, u, 0), from, l.row_bytes, true));
+                        scatter.extend(mcast(
+                            l.row_at(next, u, 1),
+                            from + l.face_bytes(),
+                            l.row_bytes,
+                            false,
+                        ));
+                        if arrives {
+                            scatter.push(credit(coordinator, l.arrived, 1));
+                        }
+                    } else {
+                        // The row to the gatherer (a loopback on the gatherer itself), then
+                        // the credit, which waits for the writes' acknowledgements.
+                        for face in 0..2 {
+                            scatter.push([
+                                op::WRITE_L1,
+                                to_gatherer.0,
+                                to_gatherer.1,
+                                l.row_at(next, u, face) as u32,
+                                (from + face * l.face_bytes()) as u32,
+                                l.row_bytes as u32,
+                                0,
+                                0,
+                            ]);
+                        }
+                        if arrives {
+                            scatter.push(credit(to_gatherer, gather_word, 1));
+                        }
+                        if u == gatherer && u != 0 {
+                            // The row's rows gathered: forwarded, and one arrival for them all.
+                            scatter.push([
+                                op::WAIT_CREDIT,
+                                l.gathered as u32,
+                                (group.len() * (hop + 1)) as u32,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                            ]);
+                            scatter.extend(forward(next));
+                            scatter.push(credit(coordinator, l.arrived, 1));
+                        }
                     }
                     if u == 0 {
                         scatter.extend(release(hop + 2));
@@ -479,11 +700,12 @@ impl Chain<'_> {
                         scatter.push(credit(me, l.ready, (l.hops as u32).wrapping_neg()));
                     }
                     if u == 0 && self.handoff {
-                        scatter.push(credit(
-                            me,
-                            l.arrived,
-                            ((units * l.hops) as u32).wrapping_neg(),
-                        ));
+                        let total = units + self.per_hop() * (l.hops - 1);
+                        scatter.push(credit(me, l.arrived, (total as u32).wrapping_neg()));
+                    }
+                    if u == gatherer && u != 0 && self.handoff && self.design == Handoff::Tree {
+                        let total = group.len() * (l.hops - 1);
+                        scatter.push(credit(me, l.gathered, (total as u32).wrapping_neg()));
                     }
                 }
                 if l.form == Form::Pairs && hop > 0 {
@@ -527,6 +749,82 @@ impl Chain<'_> {
                     what: "chain weights",
                     entries,
                 }])
+            })
+            .collect()
+    }
+
+    /// The serialisation probe: on each of the first `senders` units, one batch (the chain's
+    /// first hop's gather and kernel) whose scatter is `rounds` rounds of design 1's row
+    /// multicast (its two face rows over the rectangles of every other unit of the chain, an
+    /// acknowledgement run) into its row of packed buffer 1. Data movement only: the rows land
+    /// where a chain's next hop would read them, and nothing reads them. The time a round is the
+    /// slope over `rounds`.
+    pub fn mcast_rounds_jobs(&self, senders: usize, rounds: usize) -> Result<Vec<Job>> {
+        self.check()?;
+        let l = self.layout;
+        if senders == 0 || senders > l.kt || rounds == 0 {
+            return Err(TensorError::Shape(format!(
+                "{rounds} rounds of {senders} senders over {} units",
+                l.kt
+            )));
+        }
+        let kernel = self.kernel(0);
+        (0..senders)
+            .map(|u| {
+                let others: Vec<(u8, u8)> = (0..l.kt)
+                    .filter(|&v| v != u)
+                    .map(|v| self.units[v])
+                    .collect();
+                let rects = crate::residency::rectangles(&others);
+                let from = l.out[0] + TILE_DATA;
+                let mut scatter = Vec::new();
+                for _ in 0..rounds {
+                    for face in 0..2u64 {
+                        for (k, &(a, b)) in rects.iter().enumerate() {
+                            let last = face == 1 && k + 1 == rects.len();
+                            scatter.push([
+                                op::WRITE_L1_MCAST,
+                                mcast_corners(a, b),
+                                0,
+                                l.row_at(1, u, face) as u32,
+                                (from + face * l.face_bytes()) as u32,
+                                l.row_bytes as u32,
+                                if last { 0 } else { MCAST_RUN_ACKS },
+                                0,
+                            ]);
+                        }
+                    }
+                }
+                let mut gather = Vec::new();
+                let packed = self.packed.encode();
+                gather.extend([
+                    [
+                        record::READ_RUN,
+                        0,
+                        l.kt.div_ceil(32) as u32,
+                        l.packed[0] as u32,
+                        0,
+                        1,
+                        0,
+                        0,
+                    ],
+                    packed[0],
+                    packed[1],
+                ]);
+                if l.form != Form::UpFront {
+                    gather.extend(self.weight_gather(0, u, l.weight_slot(0))?);
+                }
+                Ok(vec![
+                    Step::List {
+                        what: "chain gather",
+                        entries: gather,
+                    },
+                    kernel.clone(),
+                    Step::List {
+                        what: "chain scatter",
+                        entries: scatter,
+                    },
+                ])
             })
             .collect()
     }

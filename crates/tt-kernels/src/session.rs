@@ -5654,12 +5654,7 @@ impl<T: Transport> Session<T> {
         for u in 0..units {
             let unit = &self.units[u];
             let w = unit.resident.as_ref().expect("started above");
-            crate::channel::prepare(
-                &mut self.dev,
-                w.window(),
-                unit.tile,
-                &[layout.ready as u32, layout.arrived as u32],
-            )?;
+            crate::channel::prepare(&mut self.dev, w.window(), unit.tile, &layout.words())?;
         }
         Ok(tiles)
     }
@@ -5694,6 +5689,33 @@ impl<T: Transport> Session<T> {
         let name = if load { "chain weights" } else { "chain" };
         let desc = crate::graph::OpDesc::new(name, reads.iter().copied(), writes.iter().copied());
         self.submit_jobs_on(jobs, desc, units, budget)
+    }
+
+    /// Queue `chain`'s serialisation probe (`persistent::Chain::mcast_rounds_jobs`): `rounds`
+    /// rounds of design 1's row multicast on each of its first `senders` units at once, as one op
+    /// reading `reads`. After [`Session::probe_chain_prepare`]. Dev-facing.
+    #[doc(hidden)]
+    pub fn probe_chain_mcast(
+        &mut self,
+        chain: &crate::persistent::Chain<'_>,
+        senders: usize,
+        rounds: usize,
+        reads: &[&DramTensor],
+        budget: u64,
+    ) -> Result<(), TensorError> {
+        let ours = chain.layout.kt <= self.units.len()
+            && (0..chain.layout.kt).all(|u| {
+                let t = self.units[u].tile;
+                chain.units.get(u) == Some(&(t.x(), t.y()))
+            });
+        if !ours {
+            return Err(TensorError::Shape(
+                "probe_chain_mcast: a chain's units are the session's first units, in order".into(),
+            ));
+        }
+        let jobs = chain.mcast_rounds_jobs(senders, rounds)?;
+        let desc = crate::graph::OpDesc::new("chain multicasts", reads.iter().copied(), []);
+        self.submit_jobs_on(jobs, desc, senders, budget)
     }
 
     /// Whether unit `unit`'s `mover` is held at the credit wait `wait` (`channel::stalled`): a
