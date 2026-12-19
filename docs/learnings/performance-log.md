@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: flash attention at any block count, kept](#inkling-2-mini-flash-attention-at-any-block-count-kept-2026-12-19-cards-0-and-1) | 2026-12-19 | full-attention layers no longer composed above 32 key blocks: 8k prefill 50.06 -> 42.34 s (-15.4%), chunk entries -44.5% |
 | [Read-in-place R1: an F32 expand is a zero-stride view, read as the op's broadcast, kept](#read-in-place-r1-an-f32-expand-is-a-zero-stride-view-read-as-the-ops-broadcast-kept-2026-12-19-cards-0-and-1) | 2026-12-19 | broadcast operands read in place: Inkling prefill at 8,192 tokens 81.34 -> 71.02 s (-12.7%), entries -18.6%; the same as S1's model edits, for any model |
 | [Inkling 2 Mini: traced lengths in whole flash blocks, kept](#inkling-2-mini-traced-lengths-in-whole-flash-blocks-kept-2026-12-19-cards-0-and-1) | 2026-12-19 | an 8,320 cache cut keys in blocks of 128; rounded to 8,448, blocks of 256: prefill at 8,192 tokens 81.12 -> 73.32 s (-9.6%) |
 | [Inkling 2 Mini: the BF16 tables kept BF16 on the device, kept](#inkling-2-mini-the-bf16-tables-kept-bf16-on-the-device-kept-2026-12-19-cards-0-and-1) | 2026-12-19 | embedding table and head had reached the card as F32: decode 57.75 -> 56.00 ms (-3.0%), each table's GDDR halved |
@@ -566,6 +567,34 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: flash attention at any block count, kept (2026-12-19, cards 0 and 1)
+
+`attention_partials` refused more than 32 key blocks, so at an 8k cache (33 blocks of 256) the full-attention layers ran the
+composed path. The limit is the 32 registers of a chosen-block index and now applies to chosen blocks alone
+([operand-reuse.md](../plans/operand-reuse.md) R0; #111).
+
+Performance contract, BFP8 experts, `tp:0,1`, 128-row chunks, cache 8,320 (8,448 after rounding), card 0's host timing, one
+run an arm, 2 prefills each. A is main `5918d67b` (`1797712380`); B is `6dc43c01`, the same plus R0 (`1797714040`).
+
+| | B | A | |
+|---|--:|--:|--:|
+| 8,192-token prefill | **42,338 ms** | 50,060 ms | **-15.4%** |
+| Decode step | 55.66 ms | 55.71 ms | -0.1% |
+| Chunk trace entries (card 0) | 42.30M | 76.28M | -44.5% |
+| Chunk trace stream (card 0) | 1,398 MB | 2,490 MB | -43.9% |
+| Busiest unit's stream | 21.1 MB | 30.9 MB | -31.7% |
+| Capture of the chunk | 446 s | 718 s | -37.9% |
+| Whole build | 1,034 s | 1,366 s | -24.3% |
+
+- **Tokens are identical** in both arms: the first after the prompt and the 32 generated.
+- **The fallback is gone:** A named it twice ("33 key blocks of 256"), B not at all.
+- **73% of the ~10.6 s predicted.** No profile was taken, so the full layers' time by section is not measured.
+- **Each arm measured its own block choices.** Five of the 12 shared questions got another choice. The four with timings
+  differ by under 1% between the arms; the fifth (a thin product, none against `pull:32`) has none. The gain is credited
+  to R0, without a run that pins the choices.
+- **The 50.06 s baseline is far below the same day's earlier 71.0-81.3 s** (below): other merged work, not R0.
+- Gates: `step385`, `step380` (ttsim and card 0), `step332` (card 0).
 
 ## Read-in-place R1: an F32 expand is a zero-stride view, read as the op's broadcast, kept (2026-12-19, cards 0 and 1)
 
