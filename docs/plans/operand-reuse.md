@@ -26,9 +26,8 @@ The per-row cost is traffic, not math: 750 MB a row over 1.677 ms is the estimat
 
 - **M2** (8k tokens in 3 s) allows 0.366 ms a token. An infinite chunk would still cost 1.677 ms a token, 4.6x over.
 - **A bigger chunk** only amortizes the fixed 114 ms.
-- **The estimate's own error.** It ran ~2.5x under the card on main's 128-row chunk (1.27 s measured against 0.51 s
-  estimated). The comparison of card time against the estimate, section by section, is a separate item. All times
-  here are estimate-model times.
+- **The estimate's own error.** The card took ~2x the estimate on main's 128-row chunk (1,016 ms of ops against
+  465 ms estimated; §4.1 compares them class by class). Times are estimate-model times unless marked card.
 
 ## 2. Per-row traffic, by what causes it
 
@@ -39,17 +38,17 @@ differencing. "Sized by the cache length" means over 50 KB a row per op; a 2,304
 |---|--:|--:|---|--:|
 | Grouped expert products (`matmul_grouped*`) | 119.8 | 10.1 | Each 32-row page reads its expert's whole `B` (tensor.rs:4541-4670; `units: 1`, `resident_a: true`) | ~12 |
 | Dense weight products (`float_matmul`, fused norm or clip prologues) | 106.6 | ~20 | `B` re-read once a row block of `mb` tiles, `A` once a column block | ~10 |
-| Attention-shaped products (`reshape + matmul (+ reshape, cast)`, `sum_dim + matmul`) | 51.2 | ~20 | `[heads, t, len]` operands: scores and bias, sized by the cache length | 0 with attention fused |
 | Flash partials (`attention/partials`) | 40.4 | 4.4 | K/V and an F32 bias tile re-read once a (KV head, 32-row query tile) | ~6 (bias) / ~0 |
-| Composed attention, scores materialized (full layers) | 46.4 | 26.8 | Full layers fall back to the composed path (below) | 0 |
-| Other ops sized by the cache length (band-bias reshape pairs, expands, flash combine element-wise) | 153.0 | ~80 | `[h, t, len]` intermediates written and read again | 0 with attention fused |
+| Composed full-layer visits: all their ops (§2.2) | 162.9 | 69.6 | Full layers fall back to the composed path and materialize `[h, t, len]` scores | 0 after R0 (flash: ~33 MB, in the flash row) |
+| Attention-shaped products outside the full visits | 16.1 | ~1 | `[h, t, len]` operands | 0 after R4 |
+| Other ops sized by the cache length (§2.3) | 71.6 | 57.6 | Expands, row selects, SFPU gather chains, repacks | Unattributed until the sectioned plan |
 | Ops sized by the hidden row (element-wise, norms, small movement) | 63.5 | 7.7 | Activations' own round trips | 63.5 / 7.7 |
 | **Total** | **580.9** | **169.0** | | **~95 / ~40** |
 
 **The hypothesis holds, in part.**
 - **Operand re-reads** (rows 1, 2 and the flash K/V) are ~230 MB a row: 39% of per-row reads.
-- **Attention intermediates sized by the cache length** are as large: ~250 MB a row read and ~125 written, 44% of
-  per-row reads. Operand reuse does not touch them; attention fusion does. Both are specified here, because the flash
+- **Attention intermediates sized by the cache length** are as large: ~250 MB a row read and ~127 written, 44% of
+  per-row reads. Two thirds of them (163 / 70 MB) are the full layers' composed fallback (§2.2). Operand reuse does not touch them; attention fusion does. Both are specified here, because the flash
   K/V re-read is the same item.
 
 ### 2.1 How each class deals its jobs (verified on main)
@@ -66,7 +65,9 @@ differencing. "Sized by the cache length" means over 50 KB a row per op; a 2,304
   row a card x 48 layer visits is 107.5 MB a row, of 119.8 measured. **Half of it, ~54 MB a row, is unused pages.**
 - **Read rate.** The plan has `staging: Slots`, `packed_a: None` (tensor.rs:4603-4625), and by-column `B` is chosen
   only for a packed `A` or `BlockStream`. So expert `B` is read one 1,152 B tile a NoC request (~214-330 ns a tile),
-  not as by-column spans. This sets the experts' rate separately from the re-read count (roofline session).
+  not as by-column spans (roofline session). It did not limit the card on main: there the expert products read
+  107.3 GB in 238 ms on all 120 units, 451 GB/s, 1.07x their estimate (§4.1). With all units reading, 1 KB requests
+  still reach the GDDR rate. It would matter once fewer units read `B`, as in R2's deal.
 
 **Dense products** (`matmul_dram_prefetching_into`, tensor.rs:3600-3870; `Schedule::BlockStream {[mb, kq, nb]}`):
 - **Deal.** The output is split both ways into `[mb, nb]` blocks, one a job, job `j` to unit `j % units`
@@ -124,6 +125,28 @@ That is ~4.2 s of 8k in the estimate. The same visits on flash would read K/V on
 24 x 8,448 x 256 x 2 B / 32 + 24 x 8,448 x 4 B ≈ 4 MB a row a visit, 33 MB a row in all. **Lifting the cap alone
 saves ~200 MB and ~0.45 ms a row, ~3.7 s at 8k.** That makes it R0, ahead of the operand-reuse phases.
 
+### 2.3 The other ops sized by the cache length
+
+Ops that run neither once a full visit nor in a product, over 50 KB a row an op, differenced like §1:
+
+| Op (what it is lowered to) | Ops at c256 | Read MB/row | Written MB/row | Est ms/row |
+|---|--:|--:|--:|--:|
+| `broadcast/expand` (block copy lists; with a row gather list, 10 ops) | 316 | 23.2 | 23.3 | 0.109 |
+| `float_select` (resident row select; with a repack, 48 ops) | 483 | 19.6 | 15.9 | 0.081 |
+| `tt_chain` x4 (SFPU gathers; and a `mul`, 48 ops) | 77 | 17.7 | 12.5 | 0.072 |
+| `float_reshape` (native repack) | 120 | 10.8 | 5.5 | 0.037 |
+| **Total** | | **71.6** | **57.6** | **0.30** |
+
+The dummy plans carry no sections, so these are not yet tied to a layer or a model step. The sectioned census plan
+(`rowcensus-c128-l8448`, queued behind the Qwen4 session's plan) names them. The candidates, by shape:
+- **SFPU gather chains:** the flash combine's element-wise (the online combine, R0's branch, folds them into the
+  kernel).
+- **Row selects:** the sliding layers' K/V block selection, or the band bias's rows.
+- **Expands:** the mask and bias, which R4's bias in the kernel removes; otherwise row-layout.md (R) and its Phase 5.
+
+**Whatever the sectioned plan leaves unclaimed is the next item of this spec,** not assumed into R0-R4. §4's R4 row
+assumes all 129 MB go; the row "R4, §2.3 unclaimed" keeps them all.
+
 ## 3. The minimum, and what is in the way
 
 | Class | Today | With reuse | How |
@@ -165,6 +188,7 @@ reduction is trace-records.md's. Times at 8k are `8,192 × (per row + 114 ms / c
 | R2 expert `B` once a job | 443 | 0.990 | 11.8 s | 9.0 s | 8.6 s |
 | R3 dense `B` once a chunk | 347 | 0.775 | 10.0 s | 7.3 s | 6.8 s |
 | R4 attention fused (K/V once, bias in kernel) | ~136 | ~0.30 | 6.1 s | 3.4 s | **2.9 s** |
+| R4, §2.3 unclaimed | ~265 | ~0.59 | 8.5 s | 5.8 s | 5.3 s |
 | M2 | | 0.366 a token | 3 s | 3 s | 3 s |
 
 - **R0** is the cheapest and largest single step: ~3.7 s at 8k for a cap that already has a candidate fix.
@@ -173,11 +197,58 @@ reduction is trace-records.md's. Times at 8k are `8,192 × (per row + 114 ms / c
   estimate. That chunk size needs trace-records.md and the channel-0 fix, and the card has to meet the estimate.
 - **Writes left after R4:** ~40 MB a row (products' outputs 30, hidden-row element-wise 8), against 169 today.
 
+### 4.1 Card against estimate
+
+The estimate moves bytes at the plan's GDDR rate. Where the card is slower than that, a phase's card gain is larger
+than the table above, and what remains after R0-R4 costs more.
+
+Main `88a53ca0`'s card profile (`1797668322`, Chunk{128, 8320}) is joined op by op to the same tree's plan
+(`p8k-c128`): 12,703 of 12,802 ops, matched by label in order. Classes:
+
+| Class | Ops | Est ms | Card ms | Card / est | Card GB/s | Bound by |
+|---|--:|--:|--:|--:|--:|---|
+| Grouped expert products | 101 | 218.9 | 234.2 | **1.07** | 451 | GDDR traffic |
+| Flash partials | 40 | 12.5 | 18.2 | 1.45 | 309 | traffic, mostly |
+| All products over 1 MB | 1,105 | 63.3 | 184.3 | 2.91 | 140 | |
+| of which, on 120 units: weight products alone (`float_matmul`, `sum_dim + matmul`) | 64 | | 15.1 | | 274-393 | traffic, mostly |
+| of which, on 120 units: joined with movement or norms (`reshape + matmul + reshape`, `rms_norm + mul + matmul`, `reshape + expand + matmul`) | 177 | | 68.4 | | 44-109 | the joined movement |
+| Element-wise and norms over 1 MB | 3,637 | 82.6 | 180.7 | 2.19 | 176 | per-tile SFPU work and entries |
+| Movement over 1 MB | 3,685 | 74.5 | 247.4 | **3.32** | 117 | entries (96.2M) |
+| Ops under 1 MB | 4,135 | 12.7 | 151.1 | **11.9** | 5 | ~37 µs an op: fixed, not traffic |
+| **All** | 12,703 | 464.5 | 1,016.0 | 2.19 | | |
+
+Applying these ratios to §2's per-row classes gives ~4.0 ms a row on the card today, against 1.68 estimated. That
+leaves ~0.5 s of the 1.03 s chunk fixed, against 114 ms estimated. Both are derived (one chunk size was profiled), and
+measured on main before #98-#102.
+
+**Which phases are traffic-bound:**
+- **R1, R2 (experts): traffic-bound.** The card gain ≈ the estimate's.
+- **R3 (dense `B`): mostly.** Weight products alone run at 274-393 GB/s. The rate risk is delivering `A` (the W2
+  lesson), so its kill line is measured per product.
+- **R0 and R4 (attention): not traffic-bound.** They remove element-wise (2.2x) and movement (3.3x) ops, and the
+  products joined with movement (44-109 GB/s). Their card gain is ~2.5-3x the estimate's. R0 by itself: the
+  composed visits at ~2.7x is ~1.4 ms a row on the card. Flash would read ~33 MB a row at ~300 GB/s, ~0.11 ms, so R0
+  saves **~1.3 ms a row on the card, ~10 s at 8k**, against ~0.45 ms estimated.
+- **Not traffic-bound, and not this spec's:**
+  - ops under 1 MB (fixed ~37 µs each) and the fixed half of the chunk belong to trace-records.md;
+  - movement's entries belong to row-layout.md.
+
+**Card range for 8k at c2k after R0-R4:**
+- **Per row:** 0.30 ms a row estimated. On the card that is 0.32 ms if what remains is traffic-bound like the expert
+  products, up to 0.87 ms if it keeps main's product and element-wise ratio (2.9x). With §2.3 unclaimed, 0.63-1.7 ms.
+- **Fixed:** 4 chunks at 114-500 ms each.
+- **Total: ~3.1-9.2 s with §2.3 claimed,** 5.6-16 s without.
+- **The lower end, which is M2,** needs three things:
+  1. the hidden-row element-wise traffic and the products to run at the GDDR rate;
+  2. trace-records.md to bring the fixed cost to its estimate;
+  3. §2.3 claimed.
+- **Arithmetic floor:** 11 GFLOP a row at 70-100 TFLOPS (H1's measured default) is 0.11-0.16 ms a row, 0.9-1.3 s at
+  8k. It is under M2, but a third of it.
+
 ## 5. Phases
 
 Each phase has an oracle, a ttsim gate with a negative control, a host byte count first (dummy plan, no card), a
-predicted gain and a kill line. Gate numbers are to be assigned: my 360-369 range is used up by row-layout.md and
-attention TP.
+predicted gain and a kill line. Gates are step380-step389 (assigned by the roofline session, 2026-12-19).
 
 ### R0: no silent fallback; flash at any length
 
@@ -192,9 +263,12 @@ attention TP.
 - **Oracle.** step332's composition, bit for bit under the reference contract.
 - **ttsim gate.** nb = 33 and nb = 65 equal the composition. Negative control: the cap restored must make
   `attention_partials` refuse, and the gate must see the composed label.
-- **Predicted.** Inkling at 8k: -0.45 ms a row, -200 MB a row (estimate), ~-3.7 s at c128. Qwen4's 10 full-attention
+- **Predicted.** Inkling at 8k: -0.45 ms a row, -200 MB a row (estimate), ~-3.7 s; on the card ~-1.3 ms a row, ~-10 s
+  (§4.1, derived). Qwen4's 10 full-attention
   layers at 8k (cache 8,192+ at blocks of 256 is 33+ blocks) take the same fallback; their share comes from the
   chunk-scale plans.
+- **Standalone first change.** The warn and the profile label are small and can land on their own now, without the
+  rest of this spec: no arithmetic change, one gate (step380: nb = 33 must log and carry the label; nb = 32 must not).
 - **Kill.** None for the log. For the lift: less than half the bytes removed in the plan, or a gate change.
 
 ### R1: skip unused expert pages
@@ -223,8 +297,8 @@ attention TP.
 - **Oracle.** step350.
 - **ttsim gate.** Several pages of one expert in one job, bit for bit. Negative control: a permuted page order must
   mismatch.
-- **Predicted.** -54 MB a row more (`B` once a job), and the expert products' read rate from ~4-5 GB/s a unit (1 KB
-  requests) toward the span rate.
+- **Predicted.** -54 MB a row more (`B` once a job). Fewer units read `B` here than today, so the by-column spans
+  are needed to keep the rate (§2.1).
 - **Kill.** Less than half of the predicted bytes, or the products' card time does not fall.
 
 ### R3: dense `B` once a chunk
