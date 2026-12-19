@@ -34,6 +34,18 @@ of bandwidth is a step of ~9.3-9.8 ms (10.2-10.8 on the busiest card). At 8k con
 Today every card reads all 8 blocks a visit (an id it does not hold reads its zero block): 3.25 GB, 12.17 ms as read.
 **Measured: 56.7 ms a step** (D1's B arm, host-timed on `Tt`, runs 1797643352-1797646457; Step(64) 62.5 ms on the card
 in profile `1797651069`): **6.4x the floor** (5.8x the busiest card's).
+**Decode's factor split (profile `1797655780`'s Step(64), card 0, 2,450 runs a step; times from the 795 covered runs,
+the embedding and the first ~15 visits; bytes and entries from every run):** floor 8.84 ms x **1.95 excess bytes**
+(8.27 GB read a step against 4.24 needed: the experts' routed products 3.16 GB against 1.62, the head's product 1.88
+GB against 0.93 of BF16, the rest ~3.2 against 1.7) = 17.0 ms at 487 GB/s; x **2.2 slow movement** (the covered runs'
+data phases move 2.43 GB in 10.8 ms, 225 GB/s) = 36.7 ms; **+ 26 ms of run-count fixed cost** (10.7 us a run outside
+its data phase: barrier 2.6, control 2.1, kernels 1.9, writer 1.7 of 8.5 ms over 795 runs) = ~63 ms, against 62.5 ms
+on the card. By run size: 512 of the 795 runs take under 20 us (6.5 ms, 32%, at 68 GB/s), 283 take 20-500 us (13.5
+ms, 68%, at 151 GB/s), none 500 us or more. The levers: fewer runs a step (fusion, Q7's decode side) for the fixed
+cost, the reads for the bytes and the rate. **Reading only a card's routed blocks** (today an id it does not hold reads
+its zero block from GDDR): the busiest card's 5.06 of 8 blocks saves ~1.16 GB a step, ~5.2 ms at today's data rate
+(~8%), 2.4 ms at 487 GB/s; B's indexed read would test the id and supply a local zero tile instead (sized, not built).
+The head's 1.88 GB for a 0.93 GB BF16 table is unexplained (an F32 copy or a second read): check before sizing.
 
 Results against the table:
 - **Qwen4 40 layers, two cards, 256-row chunks, prefill-q6 against main (dummy plans, 2026-12-18; no card; `plan40q6`
