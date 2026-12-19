@@ -613,6 +613,29 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
     - Qwen4 at 512 rows: ops that do no arithmetic are ~72 ms of 177.5 (41%): `float_select` 15.9, `route_pages` 13.9 (6.8 GB/s), row gathers in `float_matmul` 13+, cat 11.7, expand 7.7, reshape 7.7. Inkling at 128 rows: movement-only ops 244.6 ms of 852.4 (28.7%) at 43 GB/s.
     - **Row gathers are entry-bound.** `tensor::gather_rows` moves one 64-byte face-row per mover read entry (~316 cycles), ~30-35 GB/s across 120 units. Ops with a row gather list: Qwen4 512 rows 38.5 ms (22%, 1.14 GB; 27 ms of it `float_matmul` operand relayouts), Inkling 128 rows 106 ms (12.4%, 3.76 GB; 71.8 ms of it `broadcast/expand` over 1,549 ops).
     - **Levers, sized by the `[DEBUG-rg]` counts** (looped-blocks, riding on the lever-2 plans: each tile row of a gather as whole aligned tile row, fixed stride, or irregular, with its dtype and source count): (a) whole tile rows move as tiles, ~32x fewer entries; (b) fixed strides as D1's strided copy records; (c) the rest as views the product reads (materialize nothing). Gathers that stack per-batch products (many sources) route to `Session::matmul_dram_batched` or `_into` at an offset instead, no gather. Inkling's expands: its S1 (broadcast as an operand mode) is the direct lever. Relayouts carrying F32 into a BF16 product round at the producer's pack first (half the bytes), unless they are the delta rule's F32 state path.
+  - **Inkling by section (2026-12-19, profile `1797655780`, prof/sections on main `88a53ca0`, `TT_SECTIONS=1`; two
+    cards BFP8, 128-row chunks, cache 1,024, blocks pinned, card 0).** The chunk is 848.1 ms on the card (sections off:
+    847.6 ms, `1797651069`); flushing fusion at the sections costs 50 ops (9,796 -> 9,846) and no measurable time. 426
+    merged runs cross a section, charged to the first. Share of the chunk's covered span (850.1 ms), then of its entries (62.5 M):
+    | section | ms | % time | % entries | GDDR read GB |
+    |---|--:|--:|--:|--:|
+    | experts.gate_up | 219.0 | 25.8 | 5.4 | 82.7 |
+    | attn.bias (the position bias) | 78.8 | 9.3 | 13.7 | 5.8 |
+    | experts.dispatch (`route_pages`, the rows' gather) | 76.1 | 9.0 | 1.9 | 1.5 |
+    | attn.in (block residual mix, message gates, norms) | 70.4 | 8.3 | 11.8 | 3.1 |
+    | experts.down | 69.3 | 8.2 | 2.3 | 26.5 |
+    | attn.scores | 65.4 | 7.7 | 20.0 | 5.6 |
+    | mlp.in | 55.7 | 6.6 | 8.4 | 1.6 |
+    | attn.qkv | 54.6 | 6.4 | 12.7 | 3.9 |
+    | messages | 35.6 | 4.2 | 7.5 | 0.6 |
+    | router | 28.1 | 3.3 | 2.4 | 3.8 |
+    | experts.combine, attn.kv_write, mlp.out, attn.conv, attn.out, norm, head, the rest | 97.0 | 11.4 | 14.1 | |
+
+    The experts are 46.1% of the time (gate_up and down read 109 GB at ~380 GB/s); attention and its inputs
+    36.5%. `broadcast/expand` is spread over five sections: attn.scores 24.1 ms (6.9 M entries), attn.in 23.2 (4.3 M),
+    messages 21.3 (3.9 M), mlp.in 17.7 (3.3 M), attn.qkv 8.5 (0.9 M), plus 14.7 ms in attn.bias's fused
+    `reshape + expand + matmul` (5.2 M): S1's targets, by call site. `experts.dispatch`'s `float_select + float_reshape`
+    (39.4 ms, the pages' row gather of `x`) is the largest single movement site after the products.
   - **Firmware boundary:** views need none. Strided copies use the copy record already on main
     (`[COPY_WORDS 0x45 | COPY_HALFWORDS 0x46, src, dst, count, src_stride, dst_stride, 0, 0]`, `tt_isa::dm`; D1 adds
     the host's folding, `tensor::fold_copies`): one dimension, `count` <= 1,024 datums of 4 or 2 B at constant strides

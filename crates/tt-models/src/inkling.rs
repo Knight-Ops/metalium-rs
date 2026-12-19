@@ -1260,6 +1260,12 @@ const INKLING_FILES: (&str, &str) = ("inkling-2-mini", "model-00001-of-00001.saf
 
 /// The routing of `x` (`[t, hidden]`): [`crate::moe::sigmoid_routing`] with this layer's router
 /// (`mlp.gate`, F32), its selection bias, `top_k` and `route_scale`.
+/// The model code's section on `device` for the ops queued until it is dropped
+/// ([`burn_tt::profile::section`], `TT_SECTIONS=1`; nothing otherwise).
+fn section<B: Backend>(device: &B::Device, name: &'static str) -> burn_tt::profile::Section {
+    burn_tt::profile::section::<B>(device, name)
+}
+
 pub fn route<B: Backend>(cfg: &InklingConfig, moe: &Moe<B>, x: Tensor<B, 2>) -> Routing<B> {
     crate::moe::sigmoid_routing(
         x,
@@ -1641,6 +1647,8 @@ impl<B: Backend> Attention<B> {
         let [_, t, _] = q_in.dims();
         let (hs, kvh, hd, dr) = (cfg.heads, cfg.kv_heads, cfg.head_dim, cfg.d_rel);
         let [k_state, v_state] = conv;
+        let dev = q_in.device();
+        let s = section::<B>(&dev, "attn.qkv");
         let log_scaled = |x: Tensor<B, 4>| match (&at.tau, full) {
             (Some(tau), true) => {
                 let [a, b, c, d] = x.dims();
@@ -1665,7 +1673,11 @@ impl<B: Backend> Attention<B> {
         let vp = project(v_in.clone(), &self.wv_dv);
         let v = self.v_sconv.forward(cfg, vp, v_in, v_state, carry);
         let v = unit(v.reshape([1, t, kvh, hd]), &ones.head, cfg.eps).swap_dims(1, 2);
+        drop(s);
+        let s = section::<B>(&dev, "attn.kv_write");
         let (k, v) = kv.store(k, v);
+        drop(s);
+        let s = section::<B>(&dev, "attn.bias");
         // A sliding layer whose window is fewer blocks than all reads those alone (bit for bit
         // every block's attention: the rest are masked for every query).
         let window = at.window.as_ref().filter(|_| !full);
@@ -1725,6 +1737,8 @@ impl<B: Backend> Attention<B> {
             .mask_fill(far.clone().expand([1, hs, t, len]), 0.0),
             _ => unreachable!("a relative index has a band or a table's rows and far pairs"),
         };
+        drop(s);
+        let s = section::<B>(&dev, "attn.scores");
         let sink = project(q_in.clone(), &self.attn_sink_proj)
             .cast(DType::F32)
             .reshape([1, t, hs])
@@ -1760,6 +1774,8 @@ impl<B: Backend> Attention<B> {
                 scale,
             ),
         };
+        drop(s);
+        let _s = section::<B>(&dev, "attn.out");
         let o = o.swap_dims(1, 2).reshape([1, t, hs * hd]);
         let gate = sigmoid(project(q_in, &self.gate_attn).cast(DType::F32));
         project(o * gate, &self.wo_ud).cast(DType::F32)
@@ -1819,6 +1835,9 @@ impl<B: Backend> Inkling<B> {
         };
         let gates = l.controllers.as_ref().filter(|_| messages.is_some());
         let u = |t: &Tensor<B, 3>| unit(t.clone(), &ones.hidden, eps);
+        let dev = x.device();
+        // The attention's inputs: the block residual's mix, the message gates and the norms.
+        let s = section::<B>(&dev, "attn.in");
         let (q_in, k_in, v_in) = if full {
             let (q, k, v) = match &l.attn_queries {
                 None => (x.clone(), x.clone(), x.clone()),
@@ -1879,6 +1898,7 @@ impl<B: Backend> Inkling<B> {
                 }
             }
         };
+        drop(s);
         let a = l.attn.forward(
             cfg,
             full,
@@ -1891,7 +1911,11 @@ impl<B: Backend> Inkling<B> {
             at,
             ones,
         );
+        let s = section::<B>(&dev, "attn.conv");
         let a = l.attn_sconv.forward(a, &mut convs.attn, carry);
+        drop(s);
+        // The MoE's input: the residual, the block residual's mix, the message gate and the norm.
+        let s = section::<B>(&dev, "mlp.in");
         let boundary = layer % cfg.block == 0;
         let residual = if boundary { a } else { x.cast(DType::F32) + a };
         let nr = unit(residual.clone(), &ones.hidden, eps);
@@ -1911,9 +1935,15 @@ impl<B: Backend> Inkling<B> {
         let m_in = l.mlp_norm.forward(m_in);
         let [_, t, h] = m_in.dims();
         let flat = m_in.reshape([t, h]);
+        drop(s);
+        let s = section::<B>(&dev, "router");
         let routing = route(cfg, &l.mlp, flat.clone());
+        drop(s);
+        let s = section::<B>(&dev, "experts");
         let bank = self.bank.as_deref().map(|b| (b, layer));
         let y = moe_experts(cfg, &l.mlp, bank, flat, &routing).reshape([1, t, h]);
+        drop(s);
+        let _s = section::<B>(&dev, "mlp.out");
         let y = l.mlp_sconv.forward(y, &mut convs.mlp, carry);
         residual + y
     }
@@ -1990,6 +2020,7 @@ impl<B: Backend> Inkling<B> {
                         ],
                         0,
                     );
+                    let _s = section::<B>(&h.device(), "messages");
                     let m = attention_residual(queries, from);
                     Some([m[0].clone(), m[1].clone(), m[2].clone(), m[3].clone()])
                 }
@@ -1998,7 +2029,10 @@ impl<B: Backend> Inkling<B> {
             if taps.contains(&index) {
                 taps_out.push(h.clone());
             }
-            let nh = norm(&h);
+            let nh = {
+                let _s = section::<B>(&h.device(), "norm");
+                norm(&h)
+            };
             let out = self.visit(
                 layer,
                 h,
@@ -2015,6 +2049,7 @@ impl<B: Backend> Inkling<B> {
             }
             h = out;
         }
+        let _s = section::<B>(&h.device(), "final");
         let mut states = blocks;
         states.push(norm(&h));
         let mixed = attention_residual(self.output_query.val().unsqueeze::<2>(), &states).remove(0);
@@ -3138,7 +3173,10 @@ impl<B: Backend> Inkling<B> {
         let past = self.config.conv_kernel - 1;
         let carry =
             cache.positions.clone().narrow(0, 0, past) + last.clone().add_scalar(1).expand([past]);
-        let x = self.embed(tokens);
+        let x = {
+            let _s = section::<B>(&tokens.device(), "embed");
+            self.embed(tokens)
+        };
         self.fixed(
             x,
             own,
@@ -3236,6 +3274,7 @@ impl<B: Backend> Inkling<B> {
                 state.push(s.reshape([1, 1, p, w]));
             }
         }
+        let _s = section::<B>(&row.device(), "head");
         (self.head(row), state)
     }
 }

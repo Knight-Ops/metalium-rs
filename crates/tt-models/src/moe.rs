@@ -405,6 +405,9 @@ pub fn grouped_experts<B: Backend>(
     let block = ff / 32;
     let (gate, up, down) = (experts.gate.val(), experts.up.val(), experts.down.val());
     let cards = burn_tt::tp::cards_of(&gate);
+    let dev = x.device();
+    let section = |name| burn_tt::profile::section::<B>(&dev, name);
+    let s = section("dispatch");
     let pages = burn_tt::route_pages(&routing.ids, layout.experts, layout.halves, cards)?;
     let slots = pages.slots.clone();
     let p32 = pages.rows.dims()[0];
@@ -419,10 +422,16 @@ pub fn grouped_experts<B: Backend>(
         0,
     );
     let wp = w.select(0, pages.picks.clone());
+    drop(s);
+    let s = section("gate_up");
     let g = burn_tt::matmul_grouped(&xp, &gate, &pages.ids, block, Routed::Columns)?;
     let u = burn_tt::matmul_grouped(&xp, &up, &pages.ids, block, Routed::Columns)?;
     let h = act(g, u) * wp;
+    drop(s);
+    let s = section("down");
     let d = burn_tt::matmul_grouped(&h, &down, &pages.ids, block, Routed::Rows)?;
+    drop(s);
+    let _s = section("combine");
     debug_assert_eq!(d.dims()[0], p32);
     // A token's picks in order (ascending ids): each its partial's row, a pick not on this card
     // its zero row (the last slot, always unused).
