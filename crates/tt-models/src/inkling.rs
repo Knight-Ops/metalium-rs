@@ -3321,6 +3321,16 @@ impl<B: Backend> FixedShapeDecoder<B> for Inkling<B> {
         self.cache(max_len, kv, device)
     }
 
+    /// Past `attention_sinks::FLASH_PAST` positions, `attention_sinks::FLASH_BLOCK`: its
+    /// flash-style attention's whole blocks.
+    fn length_block(&self, len: usize) -> usize {
+        if len > crate::attention_sinks::FLASH_PAST {
+            crate::attention_sinks::FLASH_BLOCK
+        } else {
+            1
+        }
+    }
+
     fn chunk(
         &self,
         tokens: Tensor<B, 2, Int>,

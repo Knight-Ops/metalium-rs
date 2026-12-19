@@ -87,12 +87,20 @@ pub fn attention_sinks_by_length<B: Backend>(
     }
 }
 
+/// The block a flash-style attention with sinks cuts its keys into where they allow it:
+/// [`flash_block`]'s largest.
+pub const FLASH_BLOCK: usize = 256;
+
 /// The block a flash-style attention with sinks cuts its keys into ([`attention_sinks_flash`]):
-/// 256 positions, or, where the keys are fewer or 256 does not divide them, the largest power of
-/// two that divides them, at most 256. Fixed by the shape, never by the units (ADR 0006).
+/// [`FLASH_BLOCK`] positions, or, where the keys are fewer or it does not divide them, the largest
+/// power of two that divides them, at most [`FLASH_BLOCK`]. Fixed by the shape, never by the units
+/// (ADR 0006). A length it does not divide cuts in smaller blocks (8,320 positions in 65 of 128):
+/// a decoder that attends so says [`FLASH_BLOCK`] in
+/// `generate::FixedShapeDecoder::length_block`, and a traced generation's lengths are rounded up
+/// to it.
 pub fn flash_block(l: usize) -> usize {
     assert!(l > 0, "attention over no keys");
-    (1usize << l.trailing_zeros()).min(256)
+    (1usize << l.trailing_zeros()).min(FLASH_BLOCK)
 }
 
 /// [`attention_sinks`]' attention in flash-style blocks (ADR 0006's performance contract; the
