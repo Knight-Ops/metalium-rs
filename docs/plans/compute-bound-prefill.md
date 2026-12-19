@@ -45,7 +45,7 @@ ms, 68%, at 151 GB/s), none 500 us or more. The levers: fewer runs a step (fusio
 cost, the reads for the bytes and the rate. **Reading only a card's routed blocks** (today an id it does not hold reads
 its zero block from GDDR): the busiest card's 5.06 of 8 blocks saves ~1.16 GB a step, ~5.2 ms at today's data rate
 (~8%), 2.4 ms at 487 GB/s; B's indexed read would test the id and supply a local zero tile instead (sized, not built).
-The head's 1.88 GB for a 0.93 GB BF16 table is unexplained: not an F32 copy (the plan's `unembed` rule keeps the loaded BF16 table, `quant::Apply` skips F32 rules), so a second read or the gather's own overhead; check before sizing.
+The head's 1.88 GB for a 0.93 GB BF16 table: the model loads it BF16 and the storage plan keeps it, and a BF16 `B` reads 2 B an element (ttsim probe 2026-12-19, one card: `matmul_wide` with a BF16 `B` direct and as a transposed view 1.08 MB for 1.05 MB of elements, F32 2.13 MB), so the widening is on the two-card path (`matmul_wide` declining there, or the tensor-parallel engine holding the replicated table as F32): ~0.95 GB a step, 2-4 ms, and ~1.85 GB of GDDR a card if a widened copy is kept. Not a general BF16 lever. The fix makes any such decline visible (logged, or refused by name under the performance contract).
 
 Results against the table:
 - **Qwen4 40 layers, two cards, 256-row chunks, prefill-q6 against main (dummy plans, 2026-12-18; no card; `plan40q6`
