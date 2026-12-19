@@ -10902,6 +10902,8 @@ impl<T: Transport> Session<T> {
         let items = x.cols * ct;
         let units = self.spread_for(items).clamp(1, items);
         let work = tensor::sum_products_columns(&mut self.dram_state()?.alloc, w, x, units)?;
+        // A product and an add for each of `x`'s columns, `w`'s rows and `w`'s columns (on the SFPU).
+        self.note_flops(2 * x.cols as u64 * w.rows as u64 * w.cols as u64);
         let units = units.min(work.jobs.len());
         let out = self.execute_on(work, units, RESET_BUDGET)?;
         out.set_pad(if w.cols % 32 == 0 {
@@ -12737,6 +12739,9 @@ impl<T: Transport> Session<T> {
             need: planned.need + tt_isa::dm::TILE_SLOT,
         });
         let tensor::Work { out: c, jobs, desc } = work?;
+        // Every page as run, padding tokens included: `[32, K] @ [K, N]` a page, `K` `A`'s columns
+        // and `N` the result's in both modes.
+        self.note_flops(2 * a.rows as u64 * a.cols as u64 * c.cols as u64);
         match self.submit_jobs_on(jobs, desc, units, RESET_BUDGET) {
             Ok(()) => {
                 c.set_pad(tensor::Pad::Undefined);
