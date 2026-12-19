@@ -1106,3 +1106,13 @@ It is linear at ~3 µs a sender. Design 1 is in failed-approaches.
   - The structure is not killed. Its handoff is measured at ~7 µs, not 2-3.
   - No third handoff design: design 2's probes name the incast (4.7 µs) as the cost, and 2b already tried the
     obvious split.
+
+**Paused (2026-12-19, owner direction: Inkling on hold, prefill first).** Record: PRs #103 (docs) and #104 (draft,
+the experiment). The floor stands at **~11-16 ms on Inkling and ~8-10 ms on Qwen4**.
+
+**Next step when resumed:**
+- Build the ungated Inkling attention half (mix, norm, q|k|v|r, clips, `o`) as a persistent chain. It needs:
+  - hops other than products (norms, attention);
+  - per-hop layouts;
+  - K split across units.
+- Bring the handoff's incast from 4.7 µs to a few µs a hop. Design 2's gather into one tile sets today's ~7 µs.
