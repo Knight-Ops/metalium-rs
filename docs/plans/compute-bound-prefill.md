@@ -274,6 +274,36 @@ inputs take 17.1 ms a chunk, and the input write 2.3 ms.
 | Selects, repacks, cats, reshapes | ~35 | 14% | Q7 glue. |
 | The delta rule's blocks op | 2.1 | 1% | Q3 done. |
 
+### Card results, 2026-12-19 (Inkling 2 Mini at 8k, two cards, performance contract)
+
+**Timing** (run `1797665929`, main `88a53ca0`, `TT_TOPOLOGY=tp:0,1`, BFP8 experts, 128-row chunks over an 8,320-position
+cache, card 0's host timing, median of 3): prefill of 1,016 / 4,088 / 8,192 tokens 10.15 / 40.57 / **81.12 s**, decode
+57.7 ms a step. That is 27x over M2. Every chunk replays the one `Chunk { c: 128, len: 8320 }` trace, so a chunk costs
+~1.27 s early or late in the prompt.
+
+**Sectioned profile** (run `1797668322`, the same shapes, `TT_SECTIONS=1`). One chunk replay is 1,332 ms on the card,
+1,078 ms of it in stamped ops (the rest is mostly ops whose stamps overflowed: reported, not attributed). It reads
+~180 GB of GDDR.
+
+| Section | ms a chunk | GDDR read | What it is |
+|---|--:|--:|---|
+| `attn.scores` | 248 | 44.2 GB | flash's combine as composed Burn ops (976 `w` expands, 872 exp + expand, 872 multiply-adds; the partials op itself 19 ms); 122.8M entries, 70% of the chunk's |
+| `experts.gate_up` | 218 | 82.7 GB | grouped products reading each page's F32 `A` once a column block (18x), plus 32 unused pages a card reading the zero block |
+| `attn.bias` | 113 | 7.3 GB | the band's transposing reshapes (their stamps overflowed) and its row select |
+| `attn.in`, `experts.dispatch`, `experts.down`, `mlp.in`, `attn.qkv` | 78, 76, 69, 58, 54 | | |
+
+**Fixes built** (ttsim and host gated, card A/Bs queued):
+- The grouped product's page on one unit with its `A` held (`perf/grouped-resident-a`): one card's `gate` op reads
+  322.6 MB instead of 811.4.
+- Inkling's traced lengths rounded to whole 256-position flash blocks (`perf/flash-length-block`): 8,320 positions cut
+  into 65 blocks of 128, 920 blocks a chunk; at 8,448 they cut into 504.
+- In progress: the combine inside the partials op, online over blocks.
+
+**M2 at 128-row chunks is out of reach for Inkling.** The expert weights alone are 26 GB a card a chunk (64 experts x
+gate/up/down BFP8 x 48 visits). At 488 GB/s that is 54 ms, more than M2's 47 ms a chunk (3 s / 64 chunks). M2 needs
+512+ row chunks. Attention's entries cap the chunk size: today ~1.03M of the 1.36M a row, against ~0.65M for 512 rows
+and ~0.16M for 1,024. Only the online combine together with the bias in the kernel gets there.
+
 ## Milestones
 
 | | 8,000 tokens | Rate | What it takes |
