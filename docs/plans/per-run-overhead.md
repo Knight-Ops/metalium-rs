@@ -1,0 +1,445 @@
+# The fixed cost of a trace run in decode
+
+**Status: draft** (2026-12-19, branch `perrun/plan` from main `65a6345c`). Phase 1: analysis and plan only.
+No card time, no code. Owner approved the lane on 2026-12-19. Each lever below has its own gate before it is built.
+
+A traced decode step is a chain of **runs**. A run is the ops between two kept barriers (`barriers.rs` prunes the
+rest). On each unit a run is one or more PAIRs:
+- B runs the reader section: `LAUNCH`, `RELEASED`, CB reserve, gathers, CB push, `KERNEL_WAIT`.
+- T0/T1/T2 unpack, compute and pack.
+- NC runs the writer section: CB wait, scatters, CB pop.
+- The run ends in a `BARRIER`: an atomic increment to unit 0's counter, then unit 0's multicast release.
+
+This plan breaks down what a run costs outside moving its bytes and ranks the levers that would cut it.
+
+**Contract.** Every number here is from the performance contract
+([ADR 0006](../adr/0006-two-numeric-contracts-reference-and-performance.md)). None of the levers changes arithmetic
+or order, so each one holds bit for bit under both contracts.
+
+## 1. Inputs
+
+| Model | Profile | Configuration | Step |
+|---|---|---|---|
+| Inkling 2 Mini decode | `1797655780` (main `3ffaa689`) | Two cards, BFP8, `Step(64)`, card 0 | 2,450 runs a step (4,737 captured ops). 62.5 ms on the card profiled; **56.7 ms host-timed unprofiled**. Floor ~8.84 ms |
+| Qwen4 decode, 4-layer proxy | `1797630001` (`TT_QWEN4_LAYERS=4`) | One card (card 0), `Step(64)` | 258 runs, 8.57 ms on the card. Whole model on two cards: 57.5-58.7 ms against a 6.61 ms floor |
+
+- **Inkling coverage.** The profile window covers 795 Inkling runs. Their mean span is 25.1 µs; the whole step's is
+  25.5 µs. Inkling figures for a whole step are the covered sums × 2,450 / 795 = ×3.08.
+- **No whole-model Qwen4 profile exists.** `prof40` was queued but never ran (`prof40.out`: "Terminated").
+- **Qwen4 runs a step, estimated at 2,460 a card.** The proxy has 13 runs that happen once a step: the select/cast
+  and masks at the start; the final norm, the head (one 1,449 µs product) and argmax at the end. That leaves
+  245 runs for 4 layers (3 DeltaNet + 1 attention). Forty layers scale that by 10: 2,450 + 13 = 2,460.
+  - The last whole-model count was 3,209 entries a card, on `c68c980` (qwen4-loop §1.4). Fusion has merged runs
+    since then.
+- **Copies.** Data copied to `/mnt/nvme/metalium-rs/target/session-2026-12-19-perrun/`. The scripts are in its
+  `scripts/`:
+
+  | Script | What it computes |
+  |---|---|
+  | `phases.py`, `mdtables.py` | Phase tables |
+  | `medians.py` | Smallest runs |
+  | `skew.py` | Release latency and imbalance |
+  | `lastunit.py` | How the last unit's work ends |
+  | `exposed.py` | What split barriers leave exposed |
+  | `pairs.py` | Pairs a run |
+  | `levera.py` | Lever A what-if |
+  | `whatif.py` | perfloop's barrier what-if |
+
+**Caveats that apply to every table.**
+- **The profile image has no split barriers.** `SPLIT_BUILT = !IS_NC && !STAMPS`. It also pays for its stamps.
+  - 62.5 − 56.7 = 5.8 ms a step: ~2.0 ms is split barriers (measured −2.0 ms, 2026-12-09) and ~3.8 ms is stamp cost.
+  - A profile's barrier and control phases therefore overstate the shipped image.
+- **About 1,454 stamps a replay are unmatched** and land in "data". Stamped phases are lower bounds; "data" is an
+  upper bound.
+- **Only unit 0 stamps phases.** The per-unit work and wait figures come from `skew.tsv`.
+
+## 2. The decomposition
+
+### 2.1 What each phase is
+
+Each phase below is described from code (`mover.rs`, `dataflow.rs`, `corpus.rs`, `profile_mode::Classes::see`).
+"Critical" means on the chain that sets the run's span on the last unit to arrive.
+
+| Phase (`ops.tsv`) | Core | What it covers | Critical? |
+|---|---|---|---|
+| barrier | B | `BARRIER` entry: `noc::wait(TXN)` + fence, atomic increment on NoC0 to unit 0's counter, the wait for the release. On unit 0: counting arrivals, ack wait, the multicast `release()`. | Yes. The release latency (§2.3) and the last unit's own prologue |
+| pair start | B | `begin_pair`: NC's mailbox checked idle, `dataflow::initialize`, NC's OP/LEN/OFFSET/SEQ posted with fences | Hidden under the split barrier for a run's first pair. Exposed for each later pair (§2.5) |
+| fetch | B | The reader chunk's wait (usually the read-ahead landing) | As pair start |
+| launch, poke | B | Roles' generation word and pokes (`launch`); roles then poll, read the descriptor, write config, load the MOP (`run_once`) | As pair start. The role prelude overlaps B's first reads |
+| CB | B | CB reserve (a slot free), and push/pop, each after `noc::wait(TXN)` (reads landed) | Mostly data latency and back-pressure, not fixed control |
+| kernels | B waits on T0/T1/T2 | `KERNEL_WAIT` / `await_roles`: three acks polled with a fence and a pump each turn | No (§2.4): NC's drain outlasts it in 97-100% of runs |
+| read-ahead | B | `fetch_ahead`: the next pair's first reader chunk issued | No: under NC's drain |
+| writer | B waits on NC | `finish_pair`: B polls NC's DONE (`poll.tick`, `pump(PUMP_TURN)`). NC sees T2's pushes, issues writes on NoC1, waits for their acks, pops, then writes ERROR and DONE with fences | **Yes**: the last unit's work ends here in 97% (Inkling) / 100% (Qwen4) of runs |
+| data | — | The span minus every stamped phase: gather/scatter issue entries (~0.33 µs each), read and write latency, the run loop, unmatched stamps | Partly |
+
+### 2.2 Per phase, µs a run (unit 0, profile image)
+
+**Inkling, 795 covered runs, means**
+
+| Runs | n | Span | Barrier | Kernels | CB | Writer | Launch | Pair start | Fetch | Read-ahead | Data | Outside data | Pairs a run | GB/s |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| span < 10 µs | 174 | 8.95 | 2.72 | 0.36 | 0.70 | 1.60 | 0.12 | 0.14 | 0.16 | 0.37 | 2.78 | 6.18 | 1.17 | 36 |
+| 10-20 µs | 338 | 14.58 | 2.56 | 1.34 | 1.22 | 1.97 | 0.31 | 0.18 | 0.26 | 0.49 | 6.19 | 8.39 | 1.75 | 65 |
+| 20-50 µs | 199 | 32.00 | 4.39 | 3.97 | 2.57 | 2.64 | 0.56 | 0.29 | 0.41 | 0.79 | 16.34 | 15.66 | 2.54 | 52 |
+| 50-100 µs | 64 | 62.93 | 2.53 | 7.75 | 11.19 | 2.93 | 0.92 | 0.27 | 0.89 | 0.71 | 35.69 | 27.23 | 2.23 | 183 |
+| ≥ 100 µs | 20 | 153.98 | 11.94 | 3.13 | 2.76 | 1.31 | 0.27 | 0.23 | 0.35 | 0.64 | 133.33 | 20.64 | 1.95 | 325 |
+| 1 unit | 104 | 28.16 | 0.98 | 2.62 | 2.34 | 0.89 | 0.41 | 0.19 | 0.26 | 0.52 | 19.95 | 8.20 | 1.82 | 5 |
+| 2-16 units | 147 | 23.38 | 1.92 | 3.42 | 1.66 | 4.02 | 0.42 | 0.26 | 0.34 | 0.67 | 10.66 | 12.72 | 2.48 | 23 |
+| 17-64 units | 298 | 17.17 | 4.16 | 1.99 | 1.42 | 1.66 | 0.33 | 0.21 | 0.29 | 0.56 | 6.52 | 10.64 | 1.83 | 52 |
+| 65-120 units | 246 | 34.47 | 4.03 | 2.01 | 3.68 | 2.05 | 0.40 | 0.18 | 0.40 | 0.50 | 21.10 | 13.37 | 1.56 | 246 |
+| **all** | 795 | 25.11 | 3.29 | 2.34 | 2.28 | 2.12 | 0.38 | 0.21 | 0.33 | 0.56 | 13.56 | **11.55** | 1.86 | 123 |
+
+**Inkling, ms a step** (×3.08). Span 61.5:
+
+| Phase | ms a step |
+|---|--:|
+| barrier | 8.06 |
+| kernels | 5.74 |
+| CB | 5.60 |
+| writer | 5.19 |
+| read-ahead | 1.37 |
+| launch | 0.92 |
+| fetch | 0.81 |
+| pair start | 0.51 |
+| prefetch | 0.09 |
+| data | 33.2 |
+
+- Outside data is 11.55 µs a run in the profile image.
+- Less ~0.8 µs a run that split barriers hide, that is **~10.7 µs a run shipped**, the figure this lane started from.
+- Of that, the stamp cost (~1.5 µs a run) is spread across phases and "data".
+
+**The smallest Inkling runs** (span < 10 µs, one read a unit), medians in µs. Span 9.3:
+
+| Phase | µs |
+|---|--:|
+| barrier | 1.80 |
+| kernels | 0.83 |
+| launch | 0.30 |
+| CB | 1.08 |
+| pair start | 0.12 |
+| fetch | 0.14 |
+| read-ahead | 0.33 |
+| writer | 1.23 |
+| data | 3.35 |
+
+- **Transfer-only runs (196)** take 9.6 µs: barrier 3.2, writer 1.07, CB 0.35, data 3.0.
+- **On other units** (`skew.tsv`):
+  - A unit with **zero bytes** in the run still works **5.8 µs** (an SFPU gather) or **10.9 µs** (a matmul gather)
+    from release seen to arrival.
+  - Units with 1-5 KB work a median **6.6 µs** (p10 4.0).
+- **That is the per-run floor on a unit: ~4-6 µs of pair mechanics plus ~1.4 µs of release.**
+
+**Qwen4 proxy, 258 runs, means (µs)**
+
+| Runs | n | Span | Barrier | Kernels | CB | Writer | Launch | Pair start | Fetch | Read-ahead | Data | Outside data | Pairs a run | GB/s |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| span < 10 µs | 51 | 7.50 | 2.32 | 0.31 | 0.70 | 1.31 | 0.08 | 0.14 | 0.16 | 0.32 | 2.17 | 5.33 | 1.08 | 4 |
+| 10-20 µs | 107 | 13.45 | 3.48 | 1.06 | 1.54 | 1.39 | 0.30 | 0.17 | 0.26 | 0.42 | 4.85 | 8.59 | 1.35 | 35 |
+| 20-50 µs | 54 | 33.25 | 3.90 | 4.44 | 3.66 | 2.93 | 1.02 | 0.36 | 0.46 | 0.86 | 15.09 | 18.16 | 2.81 | 112 |
+| 50-100 µs | 41 | 66.73 | 4.35 | 10.84 | 6.45 | 3.74 | 2.29 | 0.69 | 1.26 | 1.67 | 33.60 | 33.13 | 5.54 | 101 |
+| ≥ 100 µs | 5 | 455.13 | 70.02 | 2.82 | 64.10 | 7.28 | 0.60 | 0.18 | 8.46 | 0.58 | 300.45 | 154.68 | 1.20 | 272 |
+| 1 unit | 12 | 33.09 | 0.99 | 4.82 | 2.57 | 1.95 | 0.64 | 0.26 | 0.27 | 0.58 | 18.48 | 14.61 | 2.00 | 2 |
+| 2-16 units | 34 | 25.22 | 1.72 | 4.66 | 2.68 | 2.04 | 1.02 | 0.28 | 0.37 | 0.68 | 11.81 | 13.40 | 2.26 | 50 |
+| 17-64 units | 60 | 41.80 | 4.82 | 3.01 | 3.55 | 2.88 | 1.07 | 0.32 | 0.62 | 0.82 | 24.57 | 17.24 | 2.55 | 63 |
+| 65-120 units | 152 | 32.01 | 5.73 | 2.84 | 4.26 | 1.96 | 0.53 | 0.28 | 0.66 | 0.65 | 14.65 | 17.36 | 2.17 | 195 |
+| **all** | 258 | 33.44 | 4.77 | 3.21 | 3.81 | 2.19 | 0.73 | 0.29 | 0.60 | 0.69 | 16.76 | 16.68 | 2.26 | 133 |
+
+- **Proxy totals, ms:** span 8.63, barrier 1.23, kernels 0.83, CB 0.98, writer 0.56, launch 0.19, fetch 0.15
+  (0.04 of it the head's 39 µs), read-ahead 0.18, pair start 0.07, data 4.33.
+- **Medians, µs:** span 15.4, barrier 2.78, kernels 1.37, CB 1.99, writer 1.43.
+- **Whole-model estimate:** ×~9.5 a step for everything but the head.
+
+### 2.3 The barrier: release latency and imbalance
+
+From `skew.tsv`, per run on every unit:
+
+- **Release latency.** Taken as the shortest wait over the run's units: the time from the last arrival to the
+  release being seen.
+  - Inkling: median **1.41 µs** (p10 0.97, p90 1.57). About 0.99 µs for single-unit runs, ~1.5 µs for runs on more
+    than 16 units. 1.09 ms over the covered runs, **~3.4 ms a step**.
+  - Qwen4: median **1.40 µs**.
+  - The 2026-12-09 release meter (P0b, one card, BFP4, 2,979 runs) splits it per run as follows. Only the first
+    three parts are the firmware's to cut; the flight is the NoC's.
+
+    | Part | µs a run |
+    |---|--:|
+    | Multicast issue | ~0.36 |
+    | Ack wait | ~0.08 |
+    | Poll lags | ~0.07 |
+    | Flight | ~0.38 |
+    | The last unit's arrival round trip | ~0.27 |
+
+- **Imbalance:** the slowest unit's work minus the median unit's, **2.96 ms covered (~9.1 ms a step on Inkling)**.
+  - The span is about the slowest unit's work plus 1.4 µs.
+  - Imbalance is work, not fixed cost. Sparse sync for prefill was bounded on that ground, and decode is the same
+    (§4).
+
+### 2.4 The critical path of a run (shipped image)
+
+The run's span follows this chain on the last unit to arrive. Each step names its core and its measured µs.
+
+| # | Step | Core | µs |
+|---|---|---|---|
+| 1 | Release seen | B | — |
+| 2 | Pair start, fetch, launch, role prelude | B, roles | **Off the path**: run under the previous barrier by split barriers (`dm::split_early`). `exposed.py` leaves 0.022 ms covered (0.07 ms a step, Inkling) and 0.045 ms on the Qwen4 proxy (0.039 of it the head) exposed past the release |
+| 3 | CB reserve, gather issue | B | ~0.33 an entry |
+| 4 | First reads land (GDDR read latency, or L1 for resident operands) | — | ~1 |
+| 5 | Unpack, compute and pack the last batch | T0 → T1 → T2 | ~0.8 for tiny runs |
+| 6 | NC sees T2's push, issues its writes on NoC1, waits for their acks, pops, writes ERROR and DONE with fences | NC | — |
+| 7 | B sees DONE in `finish_pair`, after up to one `pump` and a `poll.tick` | B | — |
+| 8 | B returns from `pair_call`, dispatches the `BARRIER` entry (`noc::wait(TXN)`, `publish`), issues its atomic | B | — |
+| 9 | Unit 0 sees the count, waits for the last release's acks, issues the multicast; the multicast flies; the unit sees it | — | ~1.4 |
+
+- **Steps 7-8 are the handoff from NC's last ack to B's arrival.** The 2026-12-09 meter put the last unit's "drain"
+  (`BARRIER` entry to arrival issued) at **0.345 µs a run** in the profile image: 0.777 ms over 2,252 runs.
+  - The DONE poll lag before it is not metered.
+  - In the shipped image the arrival does not wait for its own acknowledgement: split `ARRIVE` skips
+    `noc::wait(BARRIER_TXN)` except on unit 0.
+- **The kernels' tail is not on the path (`lastunit.py`).** On the last unit the run's work ended in a writer wait in
+  **97% of Inkling runs** (median 1.52 µs, 1.86 ms covered) and **100% of Qwen4 runs** (median 1.91 µs, 0.67 ms).
+  So the roles' acks, `await_roles` and the read-ahead all finish before NC's drain does.
+
+### 2.5 Inside a run: pairs after the first
+
+- A run of several ops is several pairs on a unit. **Pairs a run (`pairs.py`): Inkling 1.86, Qwen4 2.26.**
+  - That is 0.86 × 2,450 ≈ **2,120 pair boundaries a step after a run's first** on Inkling, and
+    1.26 × 2,460 ≈ **3,100** on Qwen4.
+  - The per-pair pair-start stamps (~0.115 µs each) match the kernel-list counts, so unit 0 runs them all.
+- **At each boundary B waits for NC's DONE before the next `begin_pair`.** `begin_pair` refuses a busy NC, and
+  `dataflow::initialize` zeroes the counters that NC's pops still use. B then runs the next pair's start, fetch and
+  launch on the path, because no barrier is pending to hide them under.
+- **Per boundary, from the runs' aggregates.** The writer phase grows with pairs:
+  - Inkling: (1,684 − 795 × 1.30) / 687 = **0.95 µs a boundary**. The next pair's control (start + fetch + launch)
+    is **0.49 µs**.
+  - Qwen4: **0.42 µs** of writer a boundary against **0.65 µs** of control.
+  - These are regressions on per-run sums. The pipeline detail (§6) measures them per boundary.
+
+## 3. Levers, ranked
+
+Each per-run saving δ is worth δ × runs a step, because every run pays its critical path once. The what-if confirms
+that near-ties between units do not reduce it: `levera.py` lowers every unit that ended in a writer wait by δ, and
+the slowest unit's saving equals δ in all but a handful of runs.
+
+**The 1% line** (owner, 2026-12-09) is 0.57 ms on Inkling (56.7 ms) and 0.58 ms on Qwen4.
+
+| # | Lever | µs a run (evidence) | Inkling ms a step | Qwen4 ms a step | Conflicts with |
+|---|---|---|--:|--:|---|
+| **A** | **NC arrives at the barrier itself** | δ = DONE handoff + B's `BARRIER` dispatch. Profile image ≥ 0.345 (meter) + poll lag; shipped estimated 0.20-0.35 | **0.48-0.83** (0.9-1.5%); 1.2-1.6 at the profile-image δ | **0.49-0.86** (0.9-1.5%) | None of the other lanes' files but `mover.rs` |
+| **H** | **Pair overlap inside a run**: B starts pair k+1 (start, fetch, launch, CB reserve) while NC drains pair k | min(writer a boundary, next control) = 0.49 (Inkling), 0.42 (Qwen4) | ceiling 1.04, est. **0.5-1.0** | ceiling 1.31, est. **0.65-1.3** | `dataflow.rs` counters (roles), the Qwen4 session's role-runner change |
+| **B** | **P0b again: the release multicast's registers precomputed once a list** | Net 0.19-0.235 (P0b's 0.56-0.70 ms over 2,979 runs, calibrated to split's hiding) | **0.46-0.58** (0.8-1.0%) | **0.46-0.58** (0.8-1.0%) | None |
+| — | F3 (writers' drain off the path where the next op reads none of it) | Already bounded: 9-27% of decode ops; Qwen4 dump 130 of 584 | 0.45-0.59 pro rata (2026-12-09) | similar | Overlaps A: where F3 applies, A saves nothing |
+| — | Split barrier leftovers | 0.03 a run exposed | 0.07 | ~0.1 | — (not a lever) |
+
+**Expected stack:** A + B + H ≈ **1.4-2.4 ms a step** (2.5-4.2%) on Inkling and **1.6-2.7 ms** on Qwen4.
+
+- All three are generic: per run, per pair, per barrier. None depends on a model.
+- Read-in-place (§5) removes up to 14% of runs, which scales each lever down by as much.
+
+### A. NC arrives at the barrier itself
+
+- **What changes.** The unit's arrival comes from NC, issued on NoC1, as soon as NC's last write acks are in.
+  - NC already waits for them before DONE: a write then an atomic is not ordered on the NoC, so the ack wait stays.
+  - B stops arriving at that barrier. It publishes "reader done" in its own L1 after `KERNEL_WAIT`.
+  - NC arrives once it has seen that flag (a local L1 poll through a fence) and its own acks.
+  - Steps 7-8 of §2.4 leave the critical path: the DONE poll lag, the pair's return and the `BARRIER` entry's
+    dispatch.
+  - B, freed earlier, still waits for NC's DONE before `begin_pair`, and runs the next run's early entries under
+    the release as today. The window between DONE and the release shrinks by about the DONE lag, so split barriers
+    hide about what they hide today.
+- **Firmware:**
+  - NC's main loop (`firmware_main`, the NC path): after a pair's writer section marked "arrives" and its acks,
+    poll B's reader-done word, then `AtomicIncrement` on NoC1 under NC's own ID, then ERROR and DONE.
+  - B:
+    - `exec`'s `Barrier`: a marked barrier skips the arrival and only waits (the `arrive = false` form already
+      exists: the wait-only `BARRIER`).
+    - `pair_call` / `finish_pair`: publish reader-done; split `ARRIVE` handling.
+    - Unit 0 still coordinates. It counts NC arrivals into its own counter: NC's atomic to its own tile's L1 over
+      NoC1.
+    - The arrival target is unchanged: one arrival a unit.
+- **Host (`tt-kernels`).** Capture marks each kept barrier whose preceding pair ends the unit's run:
+  - the `PAIR_CALL` gets an "NC arrives" bit;
+  - the `BARRIER` becomes `arrive = false` on B;
+  - units without a pair in the run (a transfer-free or reader-only unit) keep B's arrival.
+  - Replay, catch-up and wait-only barriers do not change.
+- **Rules:**
+  - NC stays write-only on NoC1. Its atomics already exist (F2 credits; `op::CREDIT` from NC goes out on the NIU its
+    writes use).
+  - The SYS-1419 endpoint ownership is per GDDR channel and is not touched: the counter is L1.
+  - The order "acks, then atomic" is the credit rule (operating notes, "What orders a credit after its data").
+  - Error path: NC must not arrive after an error or abort. A failed pair keeps today's path, so the host resets the
+    tile and the barrier is never reached.
+- **Image room:**
+  - `dm_nc`: about +150-250 bytes, from 1,520 bytes free in the profile image.
+  - `dm_b`: about neutral (it trades an arrival for a flag).
+  - Check with `cargo xtask fw-size`.
+- **Risks:**
+  - NC's L0 cache needs a fence on its poll of B's flag (L1 polls need fences).
+  - The release meter must stay valid: the arrival is now stamped on NC.
+  - The pipeline/NC log must learn the arrival record.
+- **Kill line.** The meter (§6) must show, on the last unit, a median NC-ack → B-arrival of at least **0.23 µs**
+  in the shipped-equivalent (0.57 ms / 2,450 runs). Otherwise stop before building.
+
+### H. Pair overlap inside a run
+
+- **What changes.** At a pair boundary with no barrier, B starts the next pair without waiting for NC's DONE:
+  - `begin_pair` stops refusing a busy NC;
+  - the NC post is held, as split barriers already hold NC's SEQ (`NC_SEQ`, `settle`);
+  - the next pair's fetch, launch and CB reserve run;
+  - B waits for DONE only before its first gather, and before releasing NC's post.
+  - Where the next pair reads none of what this pair wrote on the unit (the `unread` analysis that F3 uses,
+    `barriers::Analysis::unread`), the gathers may also run under the drain. That part is later and optional.
+- **Firmware:**
+  - `dataflow::initialize` splits: zero the reader-side (B → T0) counters at the pair start, and the output-side
+    (T2 → NC) counters when NC is posted.
+  - T2 must not reserve output before that reset. It cannot anyway, as long as B's gathers wait for DONE: T0 has no
+    input.
+  - `begin_pair`, `finish_pair` (a deferred wait), `pair_call`, and the split `settle` logic (two deferred things to
+    order).
+- **Host:**
+  - Check that consecutive pairs' CBs do not alias in L1 while NC still reads them. Today they may, since nothing
+    needs them not to.
+  - Otherwise plan the output CB of pair k and the input CB of pair k+1 apart (`l1::Requirements`).
+  - A capture bit says which boundaries may overlap.
+- **Risks:**
+  - The counters are shared with the role runner, which the Qwen4 session is changing (runtime shape arguments in
+    `corpus.rs`, `mailbox::loops`).
+  - The role images have 252-536 bytes of room in the profile build.
+  - **Sequence H after that change lands.**
+  - The per-boundary numbers are regressions (§2.5): meter first.
+- **Relation to F3.** F3's "full design" put the next entry's control under the drain at *barriers* and was bounded
+  at 0.45-0.59 ms pro rata on Inkling. H applies the same idea at the **pair boundaries inside runs**, which F3 did
+  not count and where no split barrier hides anything today.
+
+### B. P0b again: a cheaper release
+
+- **Why reopen it.** Killed on its bound on 2026-12-09, at 0.56-0.70 ms against a 0.75 ms line. Since then the owner
+  lowered the line to 1%, and Inkling's step fell to 56.7 ms.
+  - Per run the net is unchanged: 0.19-0.235 µs. Over 2,450 runs that is 0.46-0.58 ms, **0.81-1.02%**: at the line,
+    not over it.
+  - It re-qualifies only with A or H. Under split barriers, the release that A shortens is still what hides the next
+    run's first pair, so A does not shrink B's share.
+- **Changes:**
+  - `release()` (`mover.rs`): the rectangles' NIU register words computed once a list (or once a session: the
+    session's rectangles are fixed) into a small table, then written straight to the command buffer.
+  - The failed-approaches row's retry condition says: rerun the release meter first (§6).
+  - `dm_b`: +100-200 bytes, from 7,768 bytes free (safe) and 1,496 (profile).
+
+### Considered and not proposed
+
+| Idea | Why not |
+|---|---|
+| **The last arriver releases** (the atomic's return value names the last unit, which multicasts itself) | Replaces a one-way flight plus unit 0's detect lag (~0.06 µs) with the arrival's round trip (~0.27): slower by construction |
+| **Faster role acks / deferred `KERNEL_WAIT`** | Off the critical path in 97-100% of runs (§2.4) |
+| **Read-ahead / fetch** | Under NC's drain. Fetch beyond the read-ahead is 0.81 ms a step on Inkling, mostly the first pair's (hidden by split). The Qwen4 head's single 39 µs fetch is once a step |
+| **Sparse sync / edge credits in decode** (perfloop's barrier what-if on the Qwen4 proxy, dump `barriers-1.tsv` of `probe2-qwen4-barriers`, 258 runs, 173 sparse / 84 full kept) | Modelled 8.555 ms against 8.566 measured. Sparse barriers as waits −0.163 ms (1.9%) only if a wait cost what a release does (1.4 µs). A credited handoff measures 1.81 µs, which leaves ~0.06 ms (0.7%). H4/X6 lost on decode in 2026-11 already |
+| **Write-ack and read latency** (steps 4 and 6) | The largest fixed parts of a run's path. They belong to residency: activations that stay in L1 turn GDDR round trips into L1 ones, the residency lane's work, not this plan's |
+| **Fewer runs** | Fusion and read-in-place: other lanes' work |
+
+## 4. What the measurements say about the ~10.7 µs
+
+- **Truly fixed control, shipped, ~1-1.5 µs a run:** the first pair's start, fetch and launch (~0.8 µs, hidden by
+  split), and the DONE handoff plus `BARRIER` dispatch (~0.2-0.35 µs, lever A).
+- **Release latency, ~1.4 µs a run:** about 0.5 µs of it firmware (lever B), the rest NoC flight and the arrival.
+- **Data latency counted as control, ~1.1-2.3 µs a run:** CB waits for reads landing and for back-pressure. It is not
+  fixed. L1 residency and fewer GDDR round trips cut it.
+- **NC's drain, ~1.2-1.9 µs a run on the last unit:** write issue, the GDDR write ack and the pop. The ack wait
+  stays: a write is not ordered before an atomic. F3 removes it only where the next op does not read the output
+  (9-27% of decode ops).
+- **Pairs after the first, ~0.9-1.3 µs each:** a serial drain-then-start (lever H).
+- **Imbalance, ~3.7 µs a run on Inkling:** the slowest unit's work. Not fixed cost; no sync scheme recovers it,
+  because decode's dependencies are real (§3).
+
+So the levers this plan can build reach about **1.4-2.7 ms a step** on each model. The rest of the gap to the floors
+(Inkling 56.7 vs 8.84; Qwen4 57.5-58.7 vs 6.61) is data latency, imbalance and run count. That is residency's,
+read-in-place's and fusion's work.
+
+## 5. Interactions with the other sessions
+
+**Qwen4 ("deltanet-state-l1-ngram-hiding"): runtime shape arguments in the role runner and `mailbox::loops`.**
+- A and B touch neither the role runner nor the mailbox loop format.
+- H touches `dataflow.rs`'s counters, which the roles share. **Sequence H after that change lands.** Its role-image
+  room is the binding constraint.
+- If runtime arguments add work to `run_once` at launch, it hides under the split barrier like the rest of the
+  prelude. But at pair boundaries inside a run it is on the path, which adds to H's value.
+
+**Inkling ("Inkling 2 Mini performance loop"): "test before read" in `dm_b`** (dead attention blocks predicated by a
+per-replay word; routed-only expert reads via a zero tile).
+- Both lanes edit `mover.rs`. Theirs is in the entry/gather path, A's and B's in `pair_call`, `finish_pair`, `exec`'s
+  `Barrier` and `release`. Merges should be mechanical.
+- **Image room** is the shared budget: `dm_b` profile 1,496 bytes free. A is about neutral on `dm_b`, B costs
+  +100-200, and their predication will cost something. Measure `fw-size` on the merged tree before each lands.
+- Predication skips reads and leaves runs and pairs in place. A predicated-empty unit still pays the 4-6 µs pair
+  floor (§2.2). So predication raises the share of fixed cost and leaves the ms these levers save unchanged.
+
+**Read-in-place (owner, 2026-12-19, "make read-in-place general"; design in compute-bound-prefill.md on
+`qwen4-sections`).**
+- Runs made only of copies: **14%** of decode runs on both models (108 of 795 Inkling, 36 of 258 Qwen4; 1.15 and
+  0.48 ms of span).
+- Movement pairs: 203 of 1,482 and 62 of 584.
+- Those may become views. A and B lose up to 14% of their value, H up to ~11-14%.
+- Nothing conflicts in code.
+
+**Messages sent:** none. Every fact used here came from code, docs or the copied profiles.
+
+## 6. The first card experiment: meter A before building it
+
+**No code change: the meters exist.** Run on card 0, one card, the Qwen4 4-layer proxy (the cheapest whole-decode
+profile at hand):
+
+```bash
+/mnt/nvme/tt-lock.sh 0
+TT_QWEN4_LAYERS=4 TT_PROFILE_DETAIL=release  cargo xtask silicon --release --profile --device 0 \
+  --filter silicon_bench_models::qwen4_traced_generation
+TT_QWEN4_LAYERS=4 TT_PROFILE_DETAIL=pipeline cargo xtask silicon --release --profile --device 0 \
+  --filter silicon_bench_models::qwen4_traced_generation
+```
+
+1. **Release detail** (`release.tsv`): on the last unit, per run, the drain (`BARRIER` entry to arrival issued) and
+   the arrival. With the ops stamps, B's `WRITER_WAIT` end to its arrival issue: δ_B.
+   - It also re-measures B's parts: unit 0's multicast issue, ack wait and detect lag, a run at today's step.
+2. **Pipeline detail** (`nc.tsv`, `pipeline.tsv`): NC's last record (its pop after the drain) on the last unit,
+   against B's `WRITER_WAIT` end, on the tile clock both share: the DONE handoff lag.
+   - The same run gives H's numbers: each pair boundary's NC drain and B's next-pair control, per boundary instead
+     of the §2.5 regressions.
+3. **Shipped-equivalent δ** = handoff lag + δ_B − the stamps inside that interval: WRITER_WAIT end, the `BARRIER`
+   entry stamps, `release_mark(ISSUE)`, ~4-5 stamps. Cost one stamp from `fw-size`'s inlined stamp size, or from
+   two Qwen4 proxy runs with and without `--profile`: their difference ÷ stamps a replay.
+4. **Decision.** Build A if the median shipped-equivalent δ on the last unit is ≥ 0.23 µs (≥ 1% of a step at 2,450
+   runs). Build H if the median per-boundary min(drain, next control) × boundaries ≥ 1%. Otherwise record the kill in
+   failed-approaches with the meter's runs.
+
+Card time: two runs of about 20 min each. The 4-layer proxy took 1,223 s with the profile. Inkling's two-card
+profile is not needed for the decision: the per-run δ is a firmware path, the same on both models.
+
+## 7. Gates per lever
+
+All levers:
+- `cargo xtask fw-size` on the merged tree.
+- The firmware lint, with and without `--features profile`:
+
+  ```bash
+  cargo clippy --manifest-path crates/tt-firmware/Cargo.toml \
+    --target riscv32im-unknown-none-elf --bins --lib -- -D warnings
+  ```
+
+- Host `cargo fmt`, clippy, and `cargo test -p tt-kernels`.
+
+| Lever | ttsim first | Card 0 |
+|---|---|---|
+| **A** | A new gate: a two-pair run with an NC arrival, NC's atomic counted, B's wait-only barrier released, the next run's reads seeing the previous run's writes byte for byte. Negative control: NC arriving before its acks (a forged entry through `enqueue_raw`) must not pass the read check | step172 and step173 (`mover.rs` changed); step218 (NC's L1 writes and NoC1 multicasts; reads of peers' windows); step274 (many senders' NoC1 multicasts); step208 (barrier release); step242 (credits from NC, the same ordering rule); step12_mnist, single-card tests; the profile gates `silicon_profile_mode::*` (the release meter's arrival moves to NC); the Inkling and Qwen4 decode benches A/B with output validation. Two cards for Inkling's bench only |
+| **H** | A gate with a two-pair run whose second pair reads the first's output on the same unit (the RAW case must wait), one where it does not (it may overlap), and aliasing CBs refused by the host | As A, plus the role-runner gates the Qwen4 session names for its change |
+| **B** | The existing release gates on ttsim (step208's 8 units) | step208, step172/173, the profile release gate, decode benches |
+
+**Bench conditions** for every A/B: release, output validated, warmups and medians, ABBA per the optimization skill,
+the performance contract stated. Inkling on two cards (BFP8), Qwen4 on two cards.
+
+## 8. What this plan could not determine
+
+| Unknown | Why | How to get it |
+|---|---|---|
+| The **shipped-image δ for A** | The profile image has no split barriers and stamps on the path, and the DONE poll lag was never metered | §6 |
+| **H's per-boundary drain and control** | Taken from regressions on per-run sums (`ops.tsv` aggregates a run's pairs) | §6's pipeline run |
+| **Qwen4's whole-model run count and per-run figures** | `prof40` never ran. Scaled from the 4-layer proxy, one card; the shipped decode runs on two | A `prof40` |
+| **P0b's parts today** | The release meter is from 2026-12-09 (one card, BFP4, 2,979 runs) | §6's release run refreshes them |
+| **Whether consecutive pairs' CBs alias in L1** | Matters for H. Not checked against the L1 planner's placement | Read at implementation |
+| **How much of "data" is stamps** | 1,454 unmatched stamps a replay land there | — |
