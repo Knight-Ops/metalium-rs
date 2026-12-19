@@ -4351,6 +4351,7 @@ where
     fn delta_blocks(
         &mut self,
         operands: [BufferId; 7],
+        a: Option<BufferId>,
         in_place: bool,
         items: &[tt_kernels::delta_blocks::Item],
         out: [usize; 2],
@@ -4373,7 +4374,10 @@ where
                 m.id(operands[5])?,
                 m.id(operands[6])?,
             ];
-            bf.delta_blocks(s, ops, in_place, items, out, dims, route, fidelity, budget)
+            let a = a.map(|a| m.id(a)).transpose()?;
+            bf.delta_blocks(
+                s, ops, a, in_place, items, out, dims, route, fidelity, budget,
+            )
         })?;
         let mut made = vec![self.rep([a[0], b[0]])?];
         if !in_place {

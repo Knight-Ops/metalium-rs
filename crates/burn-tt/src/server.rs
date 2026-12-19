@@ -351,12 +351,13 @@ pub trait Engine {
         Err(unsupported())
     }
     /// The chunkwise delta rule's in-order part, as one op (`Session::delta_blocks_with`):
-    /// `[s, w, u, qg, p, kdt, gamma]`, each value head's blocks in `items`. The blocks' outputs
-    /// `[out_rows, out_cols]` first; then, unless `in_place` (which writes `s` itself), the new
-    /// state.
+    /// `[s, w, u, qg, p, kdt, gamma]`, each value head's blocks in `items`, and `a` where the op
+    /// solves `W` and `U` itself (the fused WY form). The blocks' outputs `[out_rows, out_cols]`
+    /// first; then, unless `in_place` (which writes `s` itself), the new state.
     fn delta_blocks(
         &mut self,
         _operands: [BufferId; 7],
+        _a: Option<BufferId>,
         _in_place: bool,
         _items: &[tt_kernels::delta_blocks::Item],
         _out: [usize; 2],
@@ -2130,6 +2131,7 @@ impl DramBuffers {
         &mut self,
         s: &mut Session<T>,
         operands: [BufferId; 7],
+        a: Option<BufferId>,
         in_place: bool,
         items: &[tt_kernels::delta_blocks::Item],
         out: [usize; 2],
@@ -2143,9 +2145,11 @@ impl DramBuffers {
             .map(|&id| self.get(id).cloned())
             .collect::<Result<Vec<_>, _>>()?;
         let refs = [&t[0], &t[1], &t[2], &t[3], &t[4], &t[5], &t[6]];
+        let a = a.map(|id| self.get(id).cloned()).transpose()?;
         let (o, fresh) = s
             .delta_blocks_with(
                 refs,
+                a.as_ref(),
                 in_place.then_some(&t[0]),
                 items,
                 out,
@@ -5444,10 +5448,12 @@ pub(crate) fn delta_rule_in_place(
 }
 
 /// The chunkwise delta rule's in-order part as one op (`Engine::delta_blocks`), without waiting:
-/// `[s, w, u, qg, p, kdt, gamma]`; the blocks' outputs `out` and the new state (`s`'s dims).
+/// `[s, w, u, qg, p, kdt, gamma]` (and `a`, solving); the blocks' outputs `out` and the new state
+/// (`s`'s dims).
 pub(crate) fn delta_blocks(
     device: TtDevice,
     operands: [BufferId; 7],
+    a: Option<BufferId>,
     items: Vec<tt_kernels::delta_blocks::Item>,
     out: [usize; 2],
     dims: [usize; 2],
@@ -5461,7 +5467,8 @@ pub(crate) fn delta_blocks(
         move |engine, ids| {
             let o = |i: usize| ids.get(operands[i]);
             let ops = [o(0)?, o(1)?, o(2)?, o(3)?, o(4)?, o(5)?, o(6)?];
-            engine.delta_blocks(ops, false, &items, out, dims)
+            let a = a.map(|a| ids.get(a)).transpose()?;
+            engine.delta_blocks(ops, a, false, &items, out, dims)
         },
     );
     [made[0], made[1]]
@@ -5473,6 +5480,7 @@ pub(crate) fn delta_blocks(
 pub(crate) fn delta_blocks_in_place(
     device: TtDevice,
     operands: [BufferId; 7],
+    a: Option<BufferId>,
     items: Vec<tt_kernels::delta_blocks::Item>,
     out: [usize; 2],
     dims: [usize; 2],
@@ -5491,7 +5499,8 @@ pub(crate) fn delta_blocks_in_place(
         move |engine, ids| {
             let o = |i: usize| ids.get(operands[i]);
             let ops = [o(0)?, o(1)?, o(2)?, o(3)?, o(4)?, o(5)?, o(6)?];
-            let made = engine.delta_blocks(ops, true, &items, out, dims)?;
+            let a = a.map(|a| ids.get(a)).transpose()?;
+            let made = engine.delta_blocks(ops, a, true, &items, out, dims)?;
             Ok(made[0])
         },
     );
@@ -6436,6 +6445,7 @@ where
     fn delta_blocks(
         &mut self,
         operands: [BufferId; 7],
+        a: Option<BufferId>,
         in_place: bool,
         items: &[tt_kernels::delta_blocks::Item],
         out: [usize; 2],
@@ -6445,6 +6455,7 @@ where
         bufs.delta_blocks(
             &mut *self.session,
             operands,
+            a,
             in_place,
             items,
             out,

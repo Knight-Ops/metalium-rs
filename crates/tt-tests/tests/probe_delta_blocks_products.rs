@@ -34,6 +34,9 @@ struct Arm {
     leaf: usize,
     /// One refinement step on `T`: `T += T (I - (I + A) T)`.
     refine: bool,
+    /// The fused op (`burn_tt::delta_wy`): no `T`, `W` and `U` by forward substitution in F32
+    /// (`tt_kernels::sfpu::solve`'s arithmetic); the `T` and `Wu` classes are not used.
+    solve: bool,
 }
 
 impl Arm {
@@ -136,6 +139,27 @@ impl Ctx {
             }
         }
         o
+    }
+
+    /// `(I + a)^-1 rhs` as `tt_kernels::sfpu::solve` computes it: one `SFPMAD` a term.
+    fn solve(&self, a: &Mat, rhs: &Mat) -> Mat {
+        use tt_isa::numerics::fma_bh;
+        let bits = |x: f64| (x as f32).to_bits();
+        let mut y: Vec<u32> = rhs.v.iter().map(|&x| bits(x)).collect();
+        let w = rhs.c;
+        for j in 0..a.r {
+            for i in j + 1..a.r {
+                let neg = bits(-a.at(i, j));
+                for c in 0..w {
+                    y[i * w + c] = fma_bh(neg, y[j * w + c], y[i * w + c]);
+                }
+            }
+        }
+        Mat {
+            r: rhs.r,
+            c: w,
+            v: y.iter().map(|&b| f64::from(f32::from_bits(b))).collect(),
+        }
     }
 
     /// `(I + a)^-1` of a strictly lower `a`, as `qwen35::unit_lower_inverse` computes it.
@@ -267,7 +291,11 @@ fn blocked(h: &Head, arm: Arm) -> (Mat, Mat) {
         let kbeta = x.map(&k, |i, _, v| v * beta[i]);
         let kt = k.t();
         let a = x.zip(&x.mm(Class::A, &kbeta, &kt), &strict, |p, m| p * m);
-        let mut tm = x.inverse(&a, arm.leaf);
+        let mut tm = if arm.solve {
+            Mat::zeros(c, c)
+        } else {
+            x.inverse(&a, arm.leaf)
+        };
         if arm.refine {
             let at = x.mm(Class::T, &a, &tm);
             let resid = x.map(&x.zip(&tm, &at, |p, q| p + q), |i, j, v| {
@@ -280,7 +308,11 @@ fn blocked(h: &Head, arm: Arm) -> (Mat, Mat) {
         let mut rhs = Mat::zeros(c, kd + vd);
         rhs.put(0, 0, &x.map(&kbeta, |i, _, v| v * grow[i]));
         rhs.put(0, kd, &x.map(&v, |i, _, v| v * beta[i]));
-        let wu = x.mm(Class::Wu, &tm, &rhs);
+        let wu = if arm.solve {
+            x.solve(&a, &rhs)
+        } else {
+            x.mm(Class::Wu, &tm, &rhs)
+        };
         let (w, u) = (wu.sub(0, c, 0, kd), wu.sub(0, c, kd, vd));
         let p = x.zip(&x.mm(Class::P, &q, &kt), &lower, |p, m| p * m);
         let qg = x.map(&q, |i, _, v| v * grow[i]);
@@ -392,6 +424,11 @@ fn probe_which_product_loses_the_wide_part() {
         block,
         leaf,
         refine,
+        solve: false,
+    };
+    let fused = |name, card| Arm {
+        solve: true,
+        ..arm(name, card, 32, 4, false)
     };
     let arms = [
         arm("all f64", [false; 5], 32, 4, false),
@@ -408,6 +445,12 @@ fn probe_which_product_loses_the_wide_part() {
         arm("card, leaf 2", card, 32, 2, false),
         arm("card, leaf 8", card, 32, 8, false),
         arm("card, leaf 1", card, 32, 1, false),
+        fused("fused (solve F32)", card),
+        fused("fused, exact A", except(&[0])),
+        fused("fused, exact P", except(&[3])),
+        fused("fused, exact A+P", except(&[0, 3])),
+        fused("fused, exact rec", except(&[4])),
+        fused("fused, only the solve in F32", except(&[0, 3, 4])),
     ];
     // (family, mix, beta's floor, log decay's floor)
     let families = [
@@ -464,6 +507,129 @@ fn probe_which_product_loses_the_wide_part() {
                 median(st.clone()),
                 st.iter().copied().fold(0.0, f64::max),
             );
+        }
+    }
+}
+
+/// The fused op's derived bound (`tt_models::delta_bound::wy_head`) at the same heads, and each
+/// part's share of it (the others exact), beside the modelled card's error: medians and largest of
+/// the bound over the value's RMS, and the largest ratio of the error to the bound (at most 1).
+#[test]
+#[ignore = "host measurement probe: cargo test --release -p tt-tests --test probe_delta_blocks_products -- --ignored --nocapture"]
+fn probe_the_fused_op_s_bound_by_part() {
+    use tt_models::delta_bound::{wy_head, Bounded, Units, WyUnits};
+    let parts = [
+        ("all", WyUnits::CARD),
+        (
+            "A's product",
+            WyUnits {
+                a: Units::CARD_HIFI4,
+                ..WyUnits::F64
+            },
+        ),
+        (
+            "P's product",
+            WyUnits {
+                p: Units::CARD_HIFI4,
+                ..WyUnits::F64
+            },
+        ),
+        (
+            "the solve",
+            WyUnits {
+                solve: WyUnits::CARD.solve,
+                ..WyUnits::F64
+            },
+        ),
+        (
+            "the recurrence",
+            WyUnits {
+                rec: Units::CARD_HIFI4,
+                ..WyUnits::F64
+            },
+        ),
+        (
+            "element-wise",
+            WyUnits {
+                elem: Units::CARD_HIFI4,
+                ..WyUnits::F64
+            },
+        ),
+        (
+            "all, A on the SFPU",
+            WyUnits {
+                a: Units::CARD_SFPU,
+                ..WyUnits::CARD
+            },
+        ),
+        (
+            "all, A and P on the SFPU",
+            WyUnits {
+                a: Units::CARD_SFPU,
+                p: Units::CARD_SFPU,
+                ..WyUnits::CARD
+            },
+        ),
+    ];
+    for (family, mix, beta_lo, g_lo) in [
+        ("random", 0.0, 0.0, -0.3),
+        ("alike 0.95", 0.95, 0.9, -0.02),
+        ("alike 0.95, no decay, beta 1", 0.95, 0.9999, -1e-6),
+    ] {
+        for t in [32, 256] {
+            let h = head(11, t, mix, beta_lo, g_lo);
+            let b = |m: &Mat| Bounded::exact(m.r, m.c, m.v.clone());
+            let col = |v: &Vec<f64>| Bounded::exact(v.len(), 1, v.clone());
+            let card = blocked(
+                &h,
+                Arm {
+                    name: "",
+                    card: [true; 5],
+                    block: 32,
+                    leaf: 4,
+                    refine: false,
+                    solve: true,
+                },
+            );
+            for (name, u) in &parts {
+                let (o, s) = wy_head(
+                    &b(&h.s),
+                    &b(&h.q),
+                    &b(&h.k),
+                    &b(&h.v),
+                    &col(&h.g),
+                    &col(&h.beta),
+                    32,
+                    u,
+                );
+                let shape = |x: &Bounded| {
+                    let rms = (x.v.iter().map(|v| v * v).sum::<f64>() / x.v.len() as f64).sqrt();
+                    (
+                        median(x.e.clone()) / rms,
+                        x.e.iter().copied().fold(0f64, f64::max) / rms,
+                    )
+                };
+                let (oo, ss) = (shape(&o), shape(&s));
+                print!(
+                    "{family}, {t} rows, {name}: outputs median {:.2e} max {:.2e}, state \
+                     median {:.2e} max {:.2e}",
+                    oo.0, oo.1, ss.0, ss.1
+                );
+                if *name == "all" {
+                    let ratio = |x: &Bounded, y: &Mat| {
+                        x.v.iter()
+                            .zip(&x.e)
+                            .zip(&y.v)
+                            .fold(0f64, |m, ((v, e), y)| m.max((v - y).abs() / e))
+                    };
+                    print!(
+                        "; the modelled card at most {:.3} and {:.3} of it",
+                        ratio(&o, &card.0),
+                        ratio(&s, &card.1)
+                    );
+                }
+                println!();
+            }
         }
     }
 }

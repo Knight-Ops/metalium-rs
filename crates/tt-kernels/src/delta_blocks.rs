@@ -28,6 +28,22 @@
 //! `h rows + b 32`). A job is one head: its state, its blocks' reads, six kernels a block,
 //! its output tiles, and its state written back where `s_out` says (`s` itself, in place, a state
 //! the open capture owns, or another tensor of its shape).
+//!
+//! **Solved in the op (the fused WY form).** Given `A` (`[32, 32]` a block, `strictly_lower(beta
+//! K K^T exp(G_i - G_j))`, what lies on and above the diagonal not read), each block's `w` and `u` name the
+//! right-hand sides `beta K exp(G)` and `beta V` instead, and a seventh kernel first solves
+//! `(I + A) [W | U] = [beta K exp(G) | beta V]` in FP32 on the SFPU by forward substitution
+//! ([`crate::sfpu::solve`]: no `T`, no product with it, nothing on the Matrix Unit), into the slots
+//! the six read `W` and `U` from. Its arithmetic is `SFPMAD`'s, each row's terms in ascending
+//! order. A job may then be a slice of a head's value columns: the state's `vd` columns never
+//! mix (`V'`, `U`, the outputs and the state are each column for column), so a job of columns
+//! `c .. c + vd` of `[kd, VD]` states reads its state's, `U`'s and writes the outputs' and the
+//! state's columns there, and solves all of `W` (every slice needs it) beside its `U` columns.
+//!
+//! Special values: a subnormal operand or result of the solve is a signed zero, as everywhere on
+//! the SFPU. An infinity or NaN in a right-hand side reaches the block's later rows through every
+//! term, `0 inf` included, and from there the state, as it does through the token op's own
+//! recurrence (`step400_unit_lower_solve`, `sfpu::solve`'s tests).
 
 use std::sync::Arc;
 
@@ -44,9 +60,12 @@ pub const BLOCK: usize = 32;
 
 /// One block's operands of one value head, each the first element of its whole-tile block: `w`
 /// and `qg` `[32, kd]`, `u` `[32, vd]`, `p` `[32, 32]`, `kdt` `[kd, 32]`, `gamma` `[32, 1]` (its
-/// value down the column), and `o` where its `[32, vd]` outputs go.
+/// value down the column), and `o` where its `[32, vd]` outputs go. Where the op solves
+/// ([`delta_blocks`]'s `a` given), `a` is the block's `A` (`[32, 32]`) and `w` and `u` the
+/// right-hand sides `beta K exp(G)` and `beta V`; otherwise `a` is not read.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Block {
+    pub a: [usize; 2],
     pub w: [usize; 2],
     pub u: [usize; 2],
     pub qg: [usize; 2],
@@ -74,7 +93,7 @@ struct Slots {
     s2: u64,
     outer: u64,
     /// A block's `W`, `Qg` (`kt` each, a row of tiles), `Kd^T` (`kt`, a column of tiles), `U`
-    /// (`vt`), `P` and `gamma` (one each).
+    /// (`vt`, right after `W`'s, so a solve writes both as one run), `P` and `gamma` (one each).
     w: u64,
     qg: u64,
     kdt: u64,
@@ -85,16 +104,19 @@ struct Slots {
     ws: u64,
     vp: u64,
     o: u64,
+    /// Where the op solves: the right-hand sides (`kt + vt`, `W`'s then `U`'s) and `A`.
+    r: u64,
+    a: u64,
 }
 
-/// A job's tiles for a `[kt, vt]`-tile state.
-fn tiles_needed([kt, vt]: [usize; 2]) -> usize {
-    3 * kt * vt + 3 * kt + 4 * vt + 2
+/// A job's tiles for a `[kt, vt]`-tile state, with the solve's slots if `solve`.
+fn tiles_needed([kt, vt]: [usize; 2], solve: bool) -> usize {
+    3 * kt * vt + 3 * kt + 4 * vt + 2 + if solve { kt + vt + 1 } else { 0 }
 }
 
-fn plan_slots([kt, vt]: [usize; 2]) -> Option<Slots> {
+fn plan_slots([kt, vt]: [usize; 2], solve: bool) -> Option<Slots> {
     let arena = crate::l1::arena();
-    if kt == 0 || vt == 0 || tiles_needed([kt, vt]) as u64 * TILE_SLOT > arena.len() {
+    if kt == 0 || vt == 0 || tiles_needed([kt, vt], solve) as u64 * TILE_SLOT > arena.len() {
         return None;
     }
     let mut at = arena.base;
@@ -103,19 +125,23 @@ fn plan_slots([kt, vt]: [usize; 2]) -> Option<Slots> {
         at += n as u64 * TILE_SLOT;
         here
     };
+    let (s, s2, outer) = (take(kt * vt), take(kt * vt), take(kt * vt));
+    let w = take(kt + vt);
     Some(Slots {
-        s: take(kt * vt),
-        s2: take(kt * vt),
-        outer: take(kt * vt),
-        w: take(kt),
+        s,
+        s2,
+        outer,
+        w,
+        u: w + (kt as u64) * TILE_SLOT,
         qg: take(kt),
         kdt: take(kt),
-        u: take(vt),
         p: take(1),
         gamma: take(1),
         ws: take(vt),
         vp: take(vt),
         o: take(vt),
+        r: if solve { take(kt + vt) } else { 0 },
+        a: if solve { take(1) } else { 0 },
     })
 }
 
@@ -127,36 +153,43 @@ fn shape_error(what: impl std::fmt::Display) -> TensorError {
     TensorError::Shape(format!("delta rule blocks: {what}"))
 }
 
-/// Whether [`delta_blocks`] takes a state of `[kd, vd]`: whole tiles, a job's slots inside the
-/// data arena, and each kernel's plan placed.
-pub fn fits([kd, vd]: [usize; 2]) -> bool {
+/// Whether [`delta_blocks`] takes a state of `[kd, vd]` (`vd` a job's columns): whole tiles, a
+/// job's slots inside the data arena, and each kernel's plan placed; with the solve's if `solve`.
+pub fn fits([kd, vd]: [usize; 2], solve: bool) -> bool {
     let [kt, vt] = [kd / 32, vd / 32];
     kd > 0
         && vd > 0
         && kd % 32 == 0
         && vd % 32 == 0
-        && plan_slots([kt, vt]).is_some()
+        && plan_slots([kt, vt], solve).is_some()
         && sk::plan_layout(kt * vt, sk::Operands::Binary).is_ok()
+        && (!solve || sk::plan_layout(kt + vt, sk::Operands::Binary).is_ok())
         && matmul::plan_layout_in([1, kt + 1, vt], L1Format::Fp32, Staging::Slots).is_ok()
         && matmul::plan_layout_in([kt, 1, vt], L1Format::Fp32, Staging::Slots).is_ok()
 }
 
 /// A job's kernels, memoised: they name only L1 addresses, so every head of every call with the
 /// same tiles, route and fidelity shares them.
-fn kernels(tiles: [usize; 2], route: SrcRoute, fidelity: Fidelity) -> Result<Arc<Vec<Step>>> {
+fn kernels(
+    tiles: [usize; 2],
+    route: SrcRoute,
+    fidelity: Fidelity,
+    solve: bool,
+) -> Result<Arc<Vec<Step>>> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    type Key = ([usize; 2], SrcRoute, Fidelity, u64);
+    type Key = ([usize; 2], SrcRoute, Fidelity, u64, bool, bool);
     type Built = (Arc<Vec<Step>>, crate::l1::Planned);
     static MEMO: OnceLock<Mutex<HashMap<Key, Built>>> = OnceLock::new();
-    let key = (tiles, route, fidelity, crate::l1::arena().end);
+    let probe = crate::sfpu::solve::probing();
+    let key = (tiles, route, fidelity, crate::l1::arena().end, solve, probe);
     let memo = MEMO.get_or_init(Default::default);
     if let Some((k, p)) = memo.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
         crate::l1::note_planned(*p);
         return Ok(k.clone());
     }
     let before = crate::l1::take_planned();
-    let built = build_kernels(tiles, route, fidelity);
+    let built = build_kernels(tiles, route, fidelity, solve);
     let p = crate::l1::take_planned();
     crate::l1::note_planned(before);
     crate::l1::note_planned(p);
@@ -167,12 +200,17 @@ fn kernels(tiles: [usize; 2], route: SrcRoute, fidelity: Fidelity) -> Result<Arc
     Ok(built)
 }
 
-fn build_kernels([kt, vt]: [usize; 2], route: SrcRoute, fidelity: Fidelity) -> Result<Vec<Step>> {
-    let at = plan_slots([kt, vt]).ok_or_else(|| shape_error("a job does not fit L1"))?;
+fn build_kernels(
+    [kt, vt]: [usize; 2],
+    route: SrcRoute,
+    fidelity: Fidelity,
+    solve: bool,
+) -> Result<Vec<Step>> {
+    let at = plan_slots([kt, vt], solve).ok_or_else(|| shape_error("a job does not fit L1"))?;
     // The job's slots, up to its last: what the op reaches in `DATA` (as `delta_rule` notes its
     // own, so a busy unit's weight prefetch lands above them).
     crate::l1::note_planned_top(
-        crate::l1::arena().base + tiles_needed([kt, vt]) as u64 * TILE_SLOT,
+        crate::l1::arena().base + tiles_needed([kt, vt], solve) as u64 * TILE_SLOT,
     );
     let fmts = route.src_formats();
     let matmul_step = |outputs: Vec<OutputTile>, shape: [usize; 3]| {
@@ -273,7 +311,76 @@ fn build_kernels([kt, vt]: [usize; 2], route: SrcRoute, fidelity: Fidelity) -> R
         at.outer,
         at.s,
     )?;
-    Ok(vec![ws, sub, o, decay, outer, add])
+    let mut steps = vec![ws, sub, o, decay, outer, add];
+    if solve {
+        // `(I + A) [W | U] = R`: each of the `kt + vt` right-hand side tiles solved against the
+        // one `A` tile, into `W`'s and `U`'s slots (one run).
+        let tiles = kt + vt;
+        let planned = sk::plan_layout(tiles, sk::Operands::Binary).map_err(shape_error)?;
+        let layout = sk::Layout {
+            tiles,
+            a_at: at.r,
+            b_at: Some(at.a),
+            b_once: true,
+            b_per: None,
+            c_at: None,
+            out_at: at.w,
+            sems: planned.sems,
+            init: planned.init,
+        };
+        let code = crate::code::Code::plain(crate::sfpu::solve::program());
+        let (roles, loops) = sk::roles_code(&layout, sk::Operands::Binary, &code);
+        steps.insert(
+            0,
+            Step::Kernel {
+                roles: Arc::new(roles),
+                init: layout.init,
+                mop: Box::new([None; 3]),
+                loops: Arc::new(loops),
+                half: None,
+            },
+        );
+    }
+    Ok(steps)
+}
+
+/// How many jobs a head's value columns are split over where the op solves: the most, a power of
+/// two dividing `vd`'s tiles, with `heads` heads' jobs within `units` units (at least one).
+pub fn slices(heads: usize, [_, vd]: [usize; 2], units: usize) -> usize {
+    let vt = vd / 32;
+    let mut n = 1;
+    while vt % (2 * n) == 0 && heads * 2 * n <= units {
+        n *= 2;
+    }
+    n
+}
+
+/// `items` (each a head's `vd` columns) as `n` jobs a head, each `vd / n` columns: its state's,
+/// `U`'s and its outputs' first column moved to its slice's. A block's other operands are the
+/// head's.
+pub fn sliced(items: &[Item], vd: usize, n: usize) -> Vec<Item> {
+    assert!(
+        n > 0 && vd % (32 * n) == 0,
+        "{vd} columns in {n} slices of whole tiles"
+    );
+    let w = vd / n;
+    items
+        .iter()
+        .flat_map(|it| {
+            (0..n).map(move |j| Item {
+                s: [it.s[0], it.s[1] + j * w],
+                blocks: it
+                    .blocks
+                    .iter()
+                    .map(|b| Block {
+                        u: [b.u[0], b.u[1] + j * w],
+                        o: [b.o[0], b.o[1] + j * w],
+                        ..*b
+                    })
+                    .collect(),
+            })
+        })
+        .collect()
 }
 
 /// A run of `count` whole tiles of `t`'s block at `at` (`extent` elements, `ct` tiles wide) into
@@ -305,7 +412,8 @@ fn read_run(
 }
 
 /// A run of `count` whole tiles from the slots at `src` to `t`'s block at `at` (`extent`
-/// elements, one tile row or a run of whole tile rows as wide as `t`).
+/// elements, one tile row or a run of whole tile rows as wide as `t`). A block of several tile
+/// rows narrower than `t` is [`write_rows`].
 fn write_run(
     t: &DramTensor,
     at: [usize; 2],
@@ -322,16 +430,41 @@ fn write_run(
     ])
 }
 
+/// [`write_run`] of a `[rows, cols]` block of whole tile rows, one run a tile row (`src`'s slots
+/// row-major, `cols / 32` a row).
+fn write_rows(
+    t: &DramTensor,
+    [r0, c0]: [usize; 2],
+    [rows, cols]: [usize; 2],
+    src: u64,
+    what: &str,
+) -> Result<Vec<[u32; 8]>> {
+    let ct = cols / 32;
+    let mut out = Vec::with_capacity(3 * rows / 32);
+    for i in 0..rows / 32 {
+        out.extend(write_run(
+            t,
+            [r0 + 32 * i, c0],
+            [32, cols],
+            slot(src, i * ct),
+            what,
+        )?);
+    }
+    Ok(out)
+}
+
 /// The in-order part of the chunkwise delta rule over the blocks and value heads of `items` (see
 /// the module documentation), as one op: each head's state through L1 once for all its blocks, in
 /// order; each block's outputs into whole tiles of a new `[out_rows, out_cols]` F32 tensor, each
 /// head's state into `s_out` where given (`s` itself, in place), else into a new tensor of `s`'s
-/// shape, returned beside the work. Every operand F32 (`[s, w, u, qg, p, kdt, gamma]`); `dims` is
-/// `[kd, vd]`, [`fits`]. Each head a job.
+/// shape, returned beside the work. Every operand F32 (`[s, w, u, qg, p, kdt, gamma]`, and `a`
+/// where given: then the op solves, see the module documentation); `dims` is `[kd, vd]`, `vd` a
+/// job's columns (the state's own width, or a slice of it), [`fits`]. Each item a job.
 #[allow(clippy::too_many_arguments)]
 pub fn delta_blocks(
     alloc: &mut DramAlloc,
     [s, w, u, qg, p, kdt, gamma]: [&DramTensor; 7],
+    a: Option<&DramTensor>,
     s_out: Option<&DramTensor>,
     items: &[Item],
     [out_rows, out_cols]: [usize; 2],
@@ -359,17 +492,22 @@ pub fn delta_blocks(
     ] {
         t.expect(&format!("the delta rule's {what}"), Elem::F32)?;
     }
+    if let Some(a) = a {
+        a.expect("the delta rule's A", Elem::F32)?;
+    }
+    let solve = a.is_some();
     if route != SrcRoute::Tf32FromFp32 {
         return Err(shape_error(format!("route {route:?}")));
     }
-    if !fits([kd, vd]) {
+    if !fits([kd, vd], solve) {
         return Err(shape_error(format!("a [{kd}, {vd}] state")));
     }
     let [kt, vt] = [kd / 32, vd / 32];
-    // A head's state is a run of whole tiles: the state's width is one head's.
-    if s.cols != vd {
+    // A job's state is whole tiles of a head's: the state's width is one head's, of which a job
+    // takes all or (solving) a slice.
+    if s.cols != vd && !(solve && s.cols % vd == 0) {
         return Err(shape_error(format!(
-            "a [{}, {}] state, for heads {vd} wide",
+            "a [{}, {}] state, for jobs {vd} wide",
             s.rows, s.cols
         )));
     }
@@ -388,7 +526,7 @@ pub fn delta_blocks(
     {
         return Err(shape_error(format!("head {h}'s block {x:?}: its outputs")));
     }
-    let at = plan_slots([kt, vt]).ok_or_else(|| shape_error("a job does not fit L1"))?;
+    let at = plan_slots([kt, vt], solve).ok_or_else(|| shape_error("a job does not fit L1"))?;
     let out = DramTensor::alloc(alloc, out_rows, out_cols)?;
     let fresh = match s_out {
         Some(_) => None,
@@ -402,7 +540,7 @@ pub fn delta_blocks(
     };
     let s_out = s_out.or(fresh.as_ref()).expect("a state to write");
     let result = (|| {
-        let steps = kernels([kt, vt], route, fidelity)?;
+        let steps = kernels([kt, vt], route, fidelity, solve)?;
         let mut jobs = Vec::with_capacity(items.len());
         for it in items {
             let blocks = it.blocks.len();
@@ -413,7 +551,20 @@ pub fn delta_blocks(
                     // The state, a run of whole tiles, once: it stays in L1 through the blocks.
                     gather.extend(read_run(s, it.s, [kd, vd], vt, at.s, "a head's state")?);
                 }
-                gather.extend(read_run(w, x.w, [BLOCK, kd], kt, at.w, "a block's W")?);
+                // `W` and `U`, or (solving) their right-hand sides and `A`.
+                let rhs = if solve { at.r } else { at.w };
+                gather.extend(read_run(w, x.w, [BLOCK, kd], kt, rhs, "a block's W")?);
+                gather.extend(read_run(
+                    u,
+                    x.u,
+                    [BLOCK, vd],
+                    vt,
+                    rhs + (kt as u64) * TILE_SLOT,
+                    "a block's U",
+                )?);
+                if let Some(a) = a {
+                    gather.extend(read_run(a, x.a, [BLOCK, BLOCK], 1, at.a, "a block's A")?);
+                }
                 gather.extend(read_run(qg, x.qg, [BLOCK, kd], kt, at.qg, "a block's Qg")?);
                 gather.extend(read_run(
                     kdt,
@@ -423,7 +574,6 @@ pub fn delta_blocks(
                     at.kdt,
                     "a block's Kd^T",
                 )?);
-                gather.extend(read_run(u, x.u, [BLOCK, vd], vt, at.u, "a block's U")?);
                 gather.extend(read_run(p, x.p, [BLOCK, BLOCK], 1, at.p, "a block's P")?);
                 gather.extend(read_run(
                     gamma,
@@ -443,7 +593,7 @@ pub fn delta_blocks(
                     "a block's outputs",
                 )?);
                 if i + 1 == blocks {
-                    writes.extend(write_run(
+                    writes.extend(write_rows(
                         s_out,
                         it.s,
                         [kd, vd],
@@ -482,11 +632,18 @@ pub fn delta_blocks(
     })();
     match result {
         Ok(jobs) => {
-            let desc = crate::graph::OpDesc::new(
-                "delta_blocks",
-                [s, w, u, qg, p, kdt, gamma],
-                [&out, s_out],
-            );
+            let desc = match a {
+                Some(a) => crate::graph::OpDesc::new(
+                    "delta_wy",
+                    [s, w, u, qg, p, kdt, gamma, a],
+                    [&out, s_out],
+                ),
+                None => crate::graph::OpDesc::new(
+                    "delta_blocks",
+                    [s, w, u, qg, p, kdt, gamma],
+                    [&out, s_out],
+                ),
+            };
             Ok((Work { desc, out, jobs }, fresh))
         }
         Err(e) => {

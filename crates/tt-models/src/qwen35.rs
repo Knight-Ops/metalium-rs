@@ -1138,6 +1138,78 @@ pub fn delta_blocks_wide_with<B: Backend>(
     leaf: usize,
     product: &dyn Fn(Tensor<B, 4>, Tensor<B, 4>) -> Tensor<B, 4>,
 ) -> DeltaBlocks<B> {
+    blocks_from(wy_wide_with(q, k, v, g, beta, product), leaf, product)
+}
+
+/// [`DeltaBlocks`] from the wide part's tensors before `T`: `T` from [`unit_lower_inverse`] (power
+/// products on blocks of up to `leaf` rows), `W` and `U` one product of it.
+fn blocks_from<B: Backend>(
+    x: Wide<B>,
+    leaf: usize,
+    product: &dyn Fn(Tensor<B, 4>, Tensor<B, 4>) -> Tensor<B, 4>,
+) -> DeltaBlocks<B> {
+    let [n, h, c, kd] = x.rw.dims();
+    let vd = x.ru.dims()[3];
+    let vh = x.vh;
+    let tp = h / vh * c;
+    let inverse = unit_lower_inverse(x.a, leaf, product);
+    let wu = product(inverse, Tensor::cat(vec![x.rw, x.ru], 3));
+    let (w, u) = (
+        wu.clone().slice([0..n, 0..h, 0..c, 0..kd]),
+        wu.slice([0..n, 0..h, 0..c, kd..kd + vd]),
+    );
+    DeltaBlocks {
+        w: w.reshape([n, vh, tp, kd]),
+        u: u.reshape([n, vh, tp, vd]),
+        qg: x.qg,
+        p: x.p,
+        kdt: x.kdt,
+        gamma: x.gamma,
+    }
+}
+
+/// The chunkwise delta rule's wide part for the fused op ([`delta_wy_wide`]): [`DeltaBlocks`]'s
+/// `qg`, `p`, `kdt` and `gamma`, and instead of `W` and `U` what the op solves them from, all F32
+/// in the same layouts (block `b` of head `h` is rows `b 32 .. b 32 + 32` of `[n, vh, tp, _]`).
+#[derive(Clone, Debug)]
+pub struct DeltaWy<B: Backend> {
+    /// `strictly_lower(beta K K^T exp(G_i - G_j))`, `[n, vh, tp, 32]`: zero on and above each
+    /// block's diagonal.
+    pub a: Tensor<B, 4>,
+    /// `beta K exp(G)`, `[n, vh, tp, kd]`: `W`'s right-hand side.
+    pub rw: Tensor<B, 4>,
+    /// `beta V`, `[n, vh, tp, vd]`: `U`'s right-hand side.
+    pub ru: Tensor<B, 4>,
+    pub qg: Tensor<B, 4>,
+    pub p: Tensor<B, 4>,
+    pub kdt: Tensor<B, 4>,
+    pub gamma: Tensor<B, 4>,
+}
+
+/// The wide part's tensors before `T`: `a`, `rw` and `ru` per block (`[n, vh nb, 32, _]`), the
+/// rest in [`DeltaBlocks`]' layouts, and the value heads.
+#[derive(Clone)]
+struct Wide<B: Backend> {
+    a: Tensor<B, 4>,
+    rw: Tensor<B, 4>,
+    ru: Tensor<B, 4>,
+    qg: Tensor<B, 4>,
+    p: Tensor<B, 4>,
+    kdt: Tensor<B, 4>,
+    gamma: Tensor<B, 4>,
+    vh: usize,
+}
+
+/// Everything of the wide part but `T` and its products: [`delta_blocks_wide_with`]'s, `A`'s
+/// product `product(beta K, K^T)`.
+fn wy_wide_with<B: Backend>(
+    q: Tensor<B, 4>,
+    k: Tensor<B, 4>,
+    v: Tensor<B, 4>,
+    g: Tensor<B, 3>,
+    beta: Tensor<B, 3>,
+    product: &dyn Fn(Tensor<B, 4>, Tensor<B, 4>) -> Tensor<B, 4>,
+) -> Wide<B> {
     const C: usize = DELTA_BLOCK_ROWS;
     let [n, t, kh, kd] = q.dims();
     let [_, _, vh, vd] = v.dims();
@@ -1198,25 +1270,52 @@ pub fn delta_blocks_wide_with<B: Backend>(
     let k_t = k.clone().swap_dims(2, 3);
     let kbeta = k.clone() * bb.clone();
     let grow = big_g.clone().exp().unsqueeze_dim::<4>(3);
-    let inverse = unit_lower_inverse(product(kbeta.clone(), k_t.clone()) * strict, leaf, product);
-    let wu = product(inverse, Tensor::cat(vec![kbeta * grow.clone(), v * bb], 3));
-    let (w, u) = (
-        wu.clone().slice([0..n, 0..h, 0..C, 0..kd]),
-        wu.slice([0..n, 0..h, 0..C, kd..kd + vd]),
-    );
+    let a = product(kbeta.clone(), k_t.clone()) * strict;
     let p = q.clone().matmul(k_t) * lower;
-    let qg = q * grow;
+    let qg = q * grow.clone();
     let last = big_g.clone().slice([0..n, 0..h, C - 1..C]);
     let gamma = last.clone().exp().expand([n, h, C]).reshape([n, vh, tp, 1]);
     let tail = (last.expand([n, h, C]) - big_g).exp().unsqueeze_dim::<4>(3);
     let kdt = (k * tail).swap_dims(2, 3).reshape([n, vh, nb * kd, C]);
-    DeltaBlocks {
-        w: w.reshape([n, vh, tp, kd]),
-        u: u.reshape([n, vh, tp, vd]),
+    Wide {
+        a,
+        rw: kbeta * grow,
+        ru: v * bb,
         qg: qg.reshape([n, vh, tp, kd]),
         p: p.reshape([n, vh, tp, C]),
         kdt,
         gamma,
+        vh,
+    }
+}
+
+/// The wide part of the chunkwise delta rule for the fused op (`burn_tt::delta_wy`): what
+/// [`delta_blocks_wide`] computes but `T` and its products, which the op solves in F32 on the card
+/// (`A` and the right-hand sides instead of `W` and `U`). The same inputs; `A`'s product is the
+/// backend's own.
+pub fn delta_wy_wide<B: Backend>(
+    q: Tensor<B, 4>,
+    k: Tensor<B, 4>,
+    v: Tensor<B, 4>,
+    g: Tensor<B, 3>,
+    beta: Tensor<B, 3>,
+) -> DeltaWy<B> {
+    wy_from(wy_wide_with(q, k, v, g, beta, &|a, b| a.matmul(b)))
+}
+
+/// [`DeltaWy`] from the wide part's tensors before `T`.
+fn wy_from<B: Backend>(x: Wide<B>) -> DeltaWy<B> {
+    let [n, h, c, kd] = x.rw.dims();
+    let vd = x.ru.dims()[3];
+    let tp = h / x.vh * c;
+    DeltaWy {
+        a: x.a.reshape([n, x.vh, tp, c]),
+        rw: x.rw.reshape([n, x.vh, tp, kd]),
+        ru: x.ru.reshape([n, x.vh, tp, vd]),
+        qg: x.qg,
+        p: x.p,
+        kdt: x.kdt,
+        gamma: x.gamma,
     }
 }
 
@@ -1251,13 +1350,25 @@ pub fn delta_blocks_composed<B: Backend>(s: &mut Tensor<B, 4>, x: &DeltaBlocks<B
     Tensor::cat(outs, 2)
 }
 
+/// Whether the chunkwise rule runs as the fused op (`burn_tt::delta_wy`: `T` and its products
+/// solved in F32 on the SFPU inside the recurrence's op; compute-bound-prefill.md Q3) or as the
+/// wide part's products then the recurrence's op (`burn_tt::delta_blocks`). On unless
+/// `TT_DELTA_WY=0`: the card A/B against the products' form, until it decides.
+pub fn delta_wy_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TT_DELTA_WY").map_or(true, |v| v != "0"))
+}
+
 /// The delta rule of [`delta_rule_composed`] chunkwise in blocks of [`DELTA_BLOCK_ROWS`] (the
-/// performance contract's prefill, compute-bound-prefill.md Q3): the wide part
-/// ([`delta_blocks_wide`]) as batched ops, then the in-order part as one op on the card
-/// (`burn_tt::delta_blocks`, each head's state through L1 once), else composed
-/// ([`delta_blocks_composed`]). The same function as [`delta_rule_chunkwise`] at blocks of 32, its
-/// sums in another order. `g` is the log decay (a padding row's 0, its `beta` 0), the other shapes
-/// [`delta_rule_composed`]'s; the outputs `[n, t, vh, vd]`.
+/// performance contract's prefill, compute-bound-prefill.md Q3). On the card one fused op a chunk
+/// ([`delta_wy_on`]): the wide part's element-wise work and `A`, `P` as batched ops
+/// ([`delta_wy_wide`]), then `burn_tt::delta_wy`, which solves each block's `W` and `U` in F32 and
+/// runs the recurrence, each head's state through L1 once. Where it does not apply (another
+/// backend, a shape it does not take; each said once by name) or is turned off, the wide part with `T`'s
+/// products ([`delta_blocks_wide`]) and the recurrence's op (`burn_tt::delta_blocks`), else
+/// composed ([`delta_blocks_composed`]). The same function as [`delta_rule_chunkwise`] at blocks of
+/// 32, its sums in another order. `g` is the log decay (a padding row's 0, its `beta` 0), the
+/// other shapes [`delta_rule_composed`]'s; the outputs `[n, t, vh, vd]`.
 pub fn delta_rule_blocks<B: Backend>(
     s: &mut Tensor<B, 4>,
     q: Tensor<B, 4>,
@@ -1267,13 +1378,44 @@ pub fn delta_rule_blocks<B: Backend>(
     beta: Tensor<B, 3>,
 ) -> Tensor<B, 4> {
     let [n, t, vh, vd] = v.dims();
-    let x = delta_blocks_wide(q, k, v, g, beta);
-    let out = match burn_tt::delta_blocks(s, &x.w, &x.u, &x.qg, &x.p, &x.kdt, &x.gamma) {
+    let product = |a: Tensor<B, 4>, b: Tensor<B, 4>| a.matmul(b);
+    let wide = wy_wide_with(q, k, v, g, beta, &product);
+    let fused = if delta_wy_on() {
+        let x = wy_from(wide.clone());
+        let out = burn_tt::delta_wy(s, &x.a, &x.rw, &x.ru, &x.qg, &x.p, &x.kdt, &x.gamma);
+        if out.is_none() {
+            // Each refused shape said once.
+            static SAID: std::sync::Mutex<Vec<Vec<usize>>> = std::sync::Mutex::new(Vec::new());
+            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+            let shape = s.dims().to_vec();
+            if !said.contains(&shape) {
+                eprintln!(
+                    "delta rule WY: the fused op does not take a state of {shape:?} on this \
+                     backend; the wide part's products and the recurrence's op run instead"
+                );
+                said.push(shape);
+            }
+        }
+        out
+    } else {
+        None
+    };
+    let out = match fused {
         Some((out, next)) => {
             *s = next;
             out
         }
-        None => delta_blocks_composed(s, &x),
+        None => {
+            // [`delta_blocks_wide`]'s `T` and products.
+            let x = blocks_from(wide, 4, &product);
+            match burn_tt::delta_blocks(s, &x.w, &x.u, &x.qg, &x.p, &x.kdt, &x.gamma) {
+                Some((out, next)) => {
+                    *s = next;
+                    out
+                }
+                None => delta_blocks_composed(s, &x),
+            }
+        }
     }
     .swap_dims(1, 2);
     if out.dims()[1] == t {
