@@ -322,16 +322,29 @@ fn withheld<T: tt_device::Transport>(
             .collect();
         (nc, b)
     };
-    let mut seen = None;
+    // Every mover reaches a credit wait long before the chain reaches the withheld one (on silicon
+    // the first poll finds the coordinator at an earlier release, arrivals still landing): poll
+    // until the counts stop at the withheld wait, keeping the last seen for the assertions.
+    let at_withheld = |nc: &Option<Stall>, b: &[Option<Stall>]| {
+        nc.is_some_and(|w| w.have == (kt * release - 1) as u32)
+            && b.iter()
+                .all(|w| w.is_some_and(|w| w.have == (release - 1) as u32))
+    };
+    let mut last = None;
     for _ in 0..4000 {
         let (nc, b) = stalls(s);
-        if nc.is_some() && b.iter().all(Option::is_some) {
-            seen = Some((nc, b));
+        let done = at_withheld(&nc, &b);
+        last = Some((nc, b));
+        if done {
             break;
         }
         advance(s, 10_000);
     }
-    let (nc, b) = seen.expect("the chain never stalled at its withheld arrival");
+    let (nc, b) = last.expect("polled");
+    assert!(
+        nc.is_some() && b.iter().all(Option::is_some),
+        "the chain never stalled at its withheld arrival: {nc:?} {b:?}"
+    );
     assert_eq!(
         nc,
         Some(Stall {
