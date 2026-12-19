@@ -63,6 +63,18 @@ traffic (~1.2 GB a visit on each card; attention is replicated on both cards, so
    - **A switch by length** in `forward_fixed` (shared with Qwen3.5, which keeps the composition). The gated output
      needs nothing: it applies after.
    - **L1 fit at `head_dim` = 256:** checked on ttsim. A refusal is named (#111).
+   - **A run-time live-block count, part of the design from the start** (§5 (b)). A chunk's key blocks past its last
+     query row contribute nothing. The op takes a count, written with the chunk's inputs from its position, and blocks
+     at or past it are skipped by the mover (no K/V reads) and by the kernel (no partial; the combine sees a −∞ max).
+     That halves the core on average, with no extra traces.
+     - **It goes in the shared op, not in Qwen4's call:** `attention_partials` already takes an optional list of block
+       indices (`blocks`, Inkling's sliding-window visits).
+     - **Inkling gains too:** its full-attention layers pass `None`, so they also attend to every block of the cache
+       on every chunk.
+     - **For an index list,** entries past the count are skipped the same way.
+     - **Gate:** the count at 0, 1, a middle block and every block, against the op without it, bit for bit (a skipped
+       block's partial is exactly the masked one's contribution: none). Negative control: a count one block short must
+       fail.
 3. **Gates:**
    - the op against the composition on ttsim, within its derived bound (flash reorders the sum), with QSA's mask;
    - negative control: the mask's rows shifted by one must fail;
