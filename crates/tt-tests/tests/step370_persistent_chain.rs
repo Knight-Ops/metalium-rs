@@ -872,6 +872,51 @@ mod card {
         ((tn - t1) / (REPS - 1) as f64, t1)
     }
 
+    /// The chain's first replay in a form, bounded: a chain runs in well under a millisecond, so a
+    /// mover still at one of its credit waits 200 ms later is stuck (an arrival or a release lost).
+    /// Then every stuck mover's counts are printed, the units cancelled, and the test fails by
+    /// name, rather than waiting out the list's deadline in the timing loop.
+    fn bounded_first_run(
+        s: &mut Card,
+        trace: tt_kernels::trace::TraceId,
+        layout: &Layout,
+        label: &str,
+    ) {
+        use tt_isa::dm::{self, Mover};
+        s.replay(trace).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // A target past every release: any credit wait not yet passed reports its count.
+        let past = HOPS + 4;
+        let mut stuck = Vec::new();
+        if let Some(w) = s
+            .probe_unit_stalled(0, Mover::NC, layout.arrival_wait(KT, past))
+            .unwrap()
+        {
+            stuck.push(format!("coordinator NC arrivals {}", w.have));
+        }
+        for u in 0..KT {
+            if let Some(w) = s
+                .probe_unit_stalled(u, Mover::B, layout.ready_wait(past))
+                .unwrap()
+            {
+                stuck.push(format!("unit {u} B ready {}", w.have));
+            }
+        }
+        if !stuck.is_empty() {
+            println!(
+                "{label}: stuck 200 ms after its replay: {}",
+                stuck.join(", ")
+            );
+            s.probe_cancel_units(0..KT, dm::error::PEER).unwrap();
+            let _ = s.sync();
+            panic!(
+                "{label}: the chain stalled at a credit wait ({} movers)",
+                stuck.len()
+            );
+        }
+        s.sync().unwrap_or_else(|e| panic!("{label}: {e}"));
+    }
+
     /// The negative control on the card: the stall read and cancelled as on ttsim, then the
     /// session's recovery (the wedged roles fed and pulsed, row AH) and the chain run to the bits.
     #[test]
@@ -969,6 +1014,7 @@ mod card {
                 let many = traced(&mut s, REPS, |s| queue(s, &c, &o, &out, false));
                 // The load's own time, then the weights it leaves for every chain after it.
                 let load_us = load.map(|id| replay_us(&mut s, id, WARMUPS, SAMPLES));
+                bounded_first_run(&mut s, one, &layout, &format!("{form:?} handoff {handoff}"));
                 let (us, us_one) = slope(&mut s, one, many);
                 if handoff {
                     // After the timing: the weights still where the load left them.
