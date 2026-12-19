@@ -396,34 +396,46 @@ measured, not fitted; the cost an op is fitted on a random half, and these are t
 - **So ~1.1-1.2x is still missing on Inkling.** Use sums, not single ops. Every other estimate in this document is from the old
   prior.
 
-**What it says about chunk size** (`64b37a96`, before R0, from the 128- and 256-row plans; the last column adds the grouped
-products' compute in series):
+**What it says about chunk size** (`64b37a96`, before R0): a line through the 128- and 256-row plans, with the grouped products' waiting counted by
+whole pages instead (below), as a line overstates it:
 
-| | Old estimate | New | With grouped compute |
-|---|--:|--:|--:|
-| Fixed a chunk | 114 ms | 318 ms | 279 ms |
-| A prompt row | 1.68 ms | 2.91 ms | 3.27 ms |
-| 8k at 128 / 1,024 / 2,048 rows | 21.0 / 14.7 / 14.2 s | 44.2 / 26.4 / 25.1 s | 44.7 / 29.1 / 27.9 s |
+| | Old estimate | New |
+|---|--:|--:|
+| 8k at 128 rows (the card: 50.06 s) | 21.0 s | 44.8 s |
+| 1,024 rows | 14.7 s | **24.9 s** |
+| 2,048 rows | 14.2 s | **23.5 s** |
 
-The card took 50.06 s at 128 rows. **Most of the gap is per row,** so larger chunks alone do not close it; `chunk-ladder.sh`
-measures it on the cards.
+**Most of the gap is per row,** so larger chunks alone do not close it. `chunk-ladder.sh` measures it on the cards.
 
-**About a third of a row's time is units working while the card's GDDR waits** (us a prompt row over the card's traffic time,
-from the same two plans):
+**Where units work while the card's GDDR waits:**
 
-| What the unit does | us a row | What it reads |
+| What the unit does | Waiting | What it reads |
 |---|--:|---|
-| Grouped products, reads and compute in series | 570 (205 without the compute) | one weight tile at a time |
-| Row selects (`float_select`: expert dispatch, combine) | 474 | 64-byte face rows |
-| Row gathers (`broadcast/expand` of attention's scores, `float_cat`) | 290 | 64-byte face rows |
+| Row selects (`float_select`: expert dispatch, combine) | 474 us a prompt row | 64-byte face rows |
+| Row gathers (`broadcast/expand` of attention's scores, `float_cat`) | 290 us a prompt row | 64-byte face rows |
+| Grouped products, without R1 | 0.6 / 2.8 / 0.3 / 0 / 0 s at 8k, at 128 / 256 / 512 / 1,024 / 2,048 rows | one weight tile at a time |
 
-- **Face rows wait by count, grouped products by the deal.** Dealt evenly over the same units, the selects and gathers of a 256-row
-  chunk would still wait 208 of 240 ms; the grouped products 0 of 81. There the busiest unit reads 1.87x the mean: 128 pages
-  over 120 units leave eight units with two. At 128 rows they are even and wait 8 ms.
-- **So two fixes, not one.** Face rows need fewer or cheaper reads ([row-layout.md](row-layout.md) stores rows as rows). Grouped products need their
-  pages dealt more finely, or a page's reads and compute overlapped (R1b), or several weight tiles an entry.
-- **The size:** selects and gathers wait 0.76 ms a row, **~6 s at 8k**, before R0. R0 removed part of the row gathers; its own plan will say
-  how much.
+- **Face rows wait by count.** Dealt evenly over the same units, the selects and gathers of a 256-row chunk would still wait 208 of 240 ms. They
+  need fewer or cheaper reads: [row-layout.md](row-layout.md) stores rows as rows. They are **~6 s at 8k**, before R0, which removed part of the
+  row gathers.
+- **Grouped products wait by the page.** A page goes whole to one unit. At 256 rows 128 pages meet 120 units, so eight units get two: that is the
+  worst case, not a trend. From 1,024 rows every unit has enough pages that the card's traffic binds.
+
+**With R1 (#113)** unused pages read nothing and the used ones are dealt first, in turn. So the deal is already as even as whole pages allow, whatever
+the routing. Simulated, two cards, 128 experts, top-8, `step382`'s page times, 447 GB/s; seconds of grouped products at 8k, uniform / 10% of the experts
+taking 30% of the picks:
+
+| Rows | Pages used of dealt, a card | R1 | Pages split evenly (ideal) | Reads and compute overlapped | Both |
+|--:|--:|--:|--:|--:|--:|
+| 128 | 64 / 64 of 96 | 7.0 / 7.0 | 4.3 / 4.3 | 5.4 / 5.4 | 4.3 / 4.3 |
+| 256 | 64 / 72 of 128 | 4.6 / 4.6 | 2.4 / 2.6 | 2.9 / 2.9 | 2.1 / 2.4 |
+| 512 | 95 / 86 of 192 | 2.3 / 2.3 | 1.8 / 1.7 | 1.6 / 1.5 | 1.6 / 1.4 |
+| 1,024 | 160 / 161 of 320 | 2.0 / 2.0 | 1.5 / 1.5 | 1.4 / 1.4 | 1.3 / 1.3 |
+| 2,048 | 289 / 302 of 576 | 1.6 / 1.6 | 1.4 / 1.4 | 1.2 / 1.3 | 1.2 / 1.3 |
+
+- **Overlap gives nearly all of it from 512 rows.** Splitting pages is worth more only at 128 and 256 rows (1.1 and 0.5 s over overlap alone).
+- **Skew hardly matters** while pages are dealt this way.
+- Not in it: units slowing each other at GDDR, which makes the first three columns worse on a card.
 
 ## 5. Phases
 
