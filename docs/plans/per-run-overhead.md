@@ -1011,3 +1011,32 @@ streaming scheduler.
 ~80-122 µs, against §12.4's 24-32. The gate prints both. ~10 tiles a unit needs K split plus a reduction hop.
 
 **Silicon:** card 0, an `all` job (first-silicon hand-made lists). Results follow here.
+
+### 12.6 First card measure (2026-12-19, card 0, runs `1797692193`, `1797692246`)
+
+- **Control passed on silicon:** 31/32 at the coordinator, 3/4 at every B. The run was held, cancelled and
+  recovered, and the next chain ran to today's bits.
+- **Timing.** Every form's x_8 is bit for bit today's.
+
+  | Form | µs a chain | µs a hop |
+  |---|--:|--:|
+  | Today's trace (8 runs, nothing pruned) | 171.1 | 21.4 |
+  | One launch, weights up front | 1,701 | 213 |
+  | One launch, weights streamed (2-slot ring) | 1,706 | 213 |
+  | Pairs with credits (does not decide) | 1,724 | 215 |
+  | Up front, no handoff (compute only) | **30.5** | **3.8** |
+  | Streamed, no handoff (compute only) | **112.4** | 14.1 |
+
+  The up-front load alone takes 180 µs (265 GB/s).
+- **The bytes and compute terms hold:**
+  - With weights streamed, the compute-only chain runs at the bytes term: 112 µs against 106, about 425 GB/s on
+    72 units.
+  - With weights in L1, a hop's 72-tile K loop takes 3.8 µs (~0.053 µs a tile, under §11's 0.11-0.17).
+- **The handoff as built does not hold:** ~200 µs a hop.
+  - Every unit multicasts its row slice to the whole grid: 72 path-reserved multicasts over overlapping
+    rectangles a hop.
+  - They appear to serialise at ~2.8 µs each. This is a hypothesis, not yet measured directly.
+- **The kill line fires on this handoff, not yet on the structure.**
+- **Next:** an all-gather through the coordinator. Each unit sends one unicast `WRITE_L1` of its slice plus a
+  credit; the coordinator sends one multicast of the whole row with the release. Predicted ~4-6 µs a hop. The
+  kill line is unchanged.
