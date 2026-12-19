@@ -550,11 +550,36 @@ impl DramAlloc {
         let slots = bytes.div_ceil(TILE_SLOT).max(1);
         let len = slots * TILE_SLOT;
         let Some((&at, &free)) = self.free[channel].iter().find(|(_, &l)| l >= len) else {
-            // Name what is free, so a refusal says whether the channel is full or only cut up.
+            // Name what is free, so a refusal says whether the channel is full or only cut up:
+            // its free map (runs of 1 MiB or more, by offset), and every channel's free bytes and
+            // largest run, for whether another channel had room.
             let total: u64 = self.free[channel].values().sum();
             let largest = self.free[channel].values().max().copied().unwrap_or(0);
+            let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+            let (big, small): (Vec<_>, Vec<_>) =
+                self.free[channel].iter().partition(|(_, &l)| l >= 1 << 20);
+            let runs: Vec<String> = big
+                .iter()
+                .map(|(&at, &l)| format!("{:.1}+{:.1}", mib(at), mib(l)))
+                .collect();
+            let channels: Vec<String> = self
+                .free
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let free: u64 = f.values().sum();
+                    let largest = f.values().max().copied().unwrap_or(0);
+                    format!("{i}: {:.1}/{:.1}", mib(free), mib(largest))
+                })
+                .collect();
             return Err(TensorError::Shape(format!(
-                "no {len} contiguous bytes left on channel {channel}: {total} free, largest block {largest}"
+                "no {len} contiguous bytes left on channel {channel}: {total} free, largest block {largest}; \
+                 its free runs of 1 MiB or more (offset+length MiB): [{}], and {} smaller ({:.1} MiB); \
+                 by channel (free/largest MiB): [{}]",
+                runs.join(", "),
+                small.len(),
+                mib(small.iter().map(|(_, &l)| l).sum()),
+                channels.join(", ")
             )));
         };
         self.free[channel].remove(&at);
@@ -15228,6 +15253,15 @@ mod by_column_tests {
             e.contains(&format!("{free} free, largest block {largest}")),
             "{e}"
         );
+        // Its free map: the 4 slots before the middle block are under 1 MiB, the tail after it a
+        // run of its own; and every channel's free bytes and largest run.
+        let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+        let tail = format!("{:.1}+{:.1}", mib(8 * TILE_SLOT), mib(largest));
+        assert!(e.contains(&format!("[{tail}], and 1 smaller")), "{e}");
+        let channels = (0..a.free.len())
+            .filter(|i| e.contains(&format!("{i}: ")))
+            .count();
+        assert_eq!(channels, a.free.len(), "every channel named: {e}");
         assert_eq!(
             a.free[0].values().sum::<u64>(),
             free,
