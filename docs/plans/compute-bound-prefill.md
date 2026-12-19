@@ -45,7 +45,18 @@ ms, 68%, at 151 GB/s), none 500 us or more. The levers: fewer runs a step (fusio
 cost, the reads for the bytes and the rate. **Reading only a card's routed blocks** (today an id it does not hold reads
 its zero block from GDDR): the busiest card's 5.06 of 8 blocks saves ~1.16 GB a step, ~5.2 ms at today's data rate
 (~8%), 2.4 ms at 487 GB/s; B's indexed read would test the id and supply a local zero tile instead (sized, not built).
-The head's 1.88 GB for a 0.93 GB BF16 table: the model loads it BF16 and the storage plan keeps it, and a BF16 `B` reads 2 B an element (ttsim probe 2026-12-19, one card: `matmul_wide` with a BF16 `B` direct and as a transposed view 1.08 MB for 1.05 MB of elements, F32 2.13 MB), so the widening is on the two-card path (`matmul_wide` declining there, or the tensor-parallel engine holding the replicated table as F32): ~0.95 GB a step, 2-4 ms, and ~1.85 GB of GDDR a card if a widened copy is kept. Not a general BF16 lever. The fix makes any such decline visible (logged, or refused by name under the performance contract).
+The head's 1.88 GB for a 0.93 GB BF16 table: Inkling's loader made both tables with `Tensor::from_data(data, &device)`, which converts to the default F32, so both tables have been F32 on every card (1.85 GB of GDDR each, not 0.93). A BF16 `B` reads 2 B an element, on one card and on the two-card engine (ttsim probes 2026-12-19), so the products were never the cause and this is not a general BF16 lever. Fix: `fix/inkling-bf16-tables` (the dtype named; loading refuses a widened table by name), ~0.95 GB a step and 1.85 GB of GDDR a card; silicon gates queued.
+
+**Decode's byte list, a card a step at 1k context (2026-12-19; 8.27 GB read today, ~3.8 GB after all six):**
+
+| Lever | GB saved a card | Floor effect at 487 GB/s | State |
+|---|--:|--:|---|
+| Read only a card's routed blocks (local zero tile for an id it does not hold) | 1.62 | (read side) | sized, not built |
+| The BF16 tables kept BF16 | 0.95 | (read side) | built, gates queued |
+| Attention by head over the cards ([inkling-attention-tp.md](inkling-attention-tp.md)) | 0.69 (+0.22 KV at 8k) | 8.71 -> 7.30 ms | spec |
+| Bigger entries in the routed gather (1.23 KB today a 1,088 B BFP8 tile; streamed 11 KB entries reach 430 GB/s) | ~0.5 | (read side) | with routed-only reads |
+| The head split by vocabulary | 0.46 | -0.95 ms | after attention |
+| The head BFP8 (ADR 0008, held to the agreement thresholds) | ~0.2 after the split | small | last |
 
 Results against the table:
 - **Qwen4 40 layers, two cards, 256-row chunks, prefill-q6 against main (dummy plans, 2026-12-18; no card; `plan40q6`
@@ -262,6 +273,36 @@ inputs take 17.1 ms a chunk, and the input write 2.3 ms.
 | `route_pages` (the route table's counting sort, row scatter + row write lists) | 13.4 | 5% | **On one unit**: 258 reads and writes, 2.7 ms of its 2.9 ms waiting in control, per layer. A per-unit count and a prefix over units would spread it (Q8). |
 | Selects, repacks, cats, reshapes | ~35 | 14% | Q7 glue. |
 | The delta rule's blocks op | 2.1 | 1% | Q3 done. |
+
+### Card results, 2026-12-19 (Inkling 2 Mini at 8k, two cards, performance contract)
+
+**Timing** (run `1797665929`, main `88a53ca0`, `TT_TOPOLOGY=tp:0,1`, BFP8 experts, 128-row chunks over an 8,320-position
+cache, card 0's host timing, median of 3): prefill of 1,016 / 4,088 / 8,192 tokens 10.15 / 40.57 / **81.12 s**, decode
+57.7 ms a step. That is 27x over M2. Every chunk replays the one `Chunk { c: 128, len: 8320 }` trace, so a chunk costs
+~1.27 s early or late in the prompt.
+
+**Sectioned profile** (run `1797668322`, the same shapes, `TT_SECTIONS=1`). One chunk replay is 1,332 ms on the card,
+1,078 ms of it in stamped ops (the rest is mostly ops whose stamps overflowed: reported, not attributed). It reads
+~180 GB of GDDR.
+
+| Section | ms a chunk | GDDR read | What it is |
+|---|--:|--:|---|
+| `attn.scores` | 248 | 44.2 GB | flash's combine as composed Burn ops (976 `w` expands, 872 exp + expand, 872 multiply-adds; the partials op itself 19 ms); 122.8M entries, 70% of the chunk's |
+| `experts.gate_up` | 218 | 82.7 GB | grouped products reading each page's F32 `A` once a column block (18x), plus 32 unused pages a card reading the zero block |
+| `attn.bias` | 113 | 7.3 GB | the band's transposing reshapes (their stamps overflowed) and its row select |
+| `attn.in`, `experts.dispatch`, `experts.down`, `mlp.in`, `attn.qkv` | 78, 76, 69, 58, 54 | | |
+
+**Fixes built** (ttsim and host gated, card A/Bs queued):
+- The grouped product's page on one unit with its `A` held (`perf/grouped-resident-a`): one card's `gate` op reads
+  322.6 MB instead of 811.4.
+- Inkling's traced lengths rounded to whole 256-position flash blocks (`perf/flash-length-block`): 8,320 positions cut
+  into 65 blocks of 128, 920 blocks a chunk; at 8,448 they cut into 504.
+- In progress: the combine inside the partials op, online over blocks.
+
+**M2 at 128-row chunks is out of reach for Inkling.** The expert weights alone are 26 GB a card a chunk (64 experts x
+gate/up/down BFP8 x 48 visits). At 488 GB/s that is 54 ms, more than M2's 47 ms a chunk (3 s / 64 chunks). M2 needs
+512+ row chunks. Attention's entries cap the chunk size: today ~1.03M of the 1.36M a row, against ~0.65M for 512 rows
+and ~0.16M for 1,024. Only the online combine together with the bias in the kernel gets there.
 
 ## Milestones
 
