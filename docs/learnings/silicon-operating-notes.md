@@ -2075,6 +2075,30 @@ The E1 image's queue mode (`tt_isa::eth::mover::queue`, `docs/plans/tensor-paral
 - **No `pc` for Ethernet cores, and ttsim does not model their NIU counters:** a host read of an Ethernet tile's
   `NIU_BASE + 0x20C` or `+ 0x210` ends a ttsim process (divergence row 106); on silicon the host reads them.
 
+## E1's sender list streamed through its region as a ring (2026-12-18, cards 0 and 1)
+
+A mesh trace's sender list that the 48 KB descriptor region does not hold (two-card Inkling at 512 rows: 1,776 entries
+and 2,112 pieces, 90,624 B a card, 1.84x the region) is streamed (`tt_kernels::link::stream`): the host writes the
+first window, issues both cards, then refills each sender as it sends (reads E1's `ISSUED`, rewrites the sent slots and
+pieces, fences with a readback, advances `LIMIT`). Gates `silicon_mesh_stream`, cards 0 and 1 under one `all` lock:
+
+- **Bit for bit, both cards** (`streamed_sender_lists_replay_bit_for_bit`, run `1797634396`): a 48-entry list through
+  a 4-slot ring (3,064 pieces), with no delay and with a 2 ms host delay a refill, and a 2,000-exchange list through
+  its own 307-slot ring. `Mesh::stream_stats`, card 0 / card 1:
+  | case | refills | min ahead | E1 stalled at its bound |
+  |---|--:|--:|--:|
+  | 4 slots, no delay | 15 / 15 | 0 / 0 | 18.3 us / 0 |
+  | 4 slots, 2 ms delay | 12 / 12 | 0 / 0 | 4.8 / 4.4 us |
+  | 2,000 exchanges, 307 slots | 11 / 11 | 50 / 50 | 0 / 0 |
+  A ring of a few slots runs E1 dry (`min_ahead` 0) and costs it microseconds a list, not a failure; a ring sized to
+  the region stays 50 entries ahead and never stalls E1.
+- **A stalled stream fails by name** (`a_stalled_stream_fails_by_name`, run `1797634447`): the host stops refilling;
+  after 10 s the replay returns `stalled: card 0: its sender sent nothing for 10s with 8 of 48 transfers written and 4
+  sent (E1's error code 0)` (`MeshError::Stream`), both cards' exchange waits are cancelled through their abort
+  words, and the mesh refuses later use (`MeshError::Stopped`).
+- **`LIMIT` is never written 0** while a slot ahead is unwritten (held one back at the u32 wrap): E1 reads `LIMIT` 0 as
+  "nothing loaded".
+
 ## A Tensix writes an Ethernet tile's L1 on NoC #1 (2026-11-29, card 0)
 
 Z0 (d) of `docs/proposals/zero-copy.md`, gate `step297_eth_push` (runs `1795971933`, `-934`, `-936`, 6 of 6).

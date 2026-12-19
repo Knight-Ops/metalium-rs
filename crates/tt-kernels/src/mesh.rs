@@ -34,7 +34,10 @@ use tt_device::{Transport, Window};
 use tt_isa::noc::{Noc0, NocCoord};
 
 use crate::graph::OpDesc;
-use crate::link::{Dest, Dir, Doorbell, Entry, Link, LinkError, Mover, Piece, Signal, Source};
+use crate::link::{
+    Dest, Dir, Doorbell, Entry, Link, LinkError, Mover, Piece, QueueStream, RingShape, Signal,
+    Source, StreamFault, StreamStats,
+};
 use crate::session::Session;
 use crate::tensor::{DramTensor, Step, TensorError};
 use crate::trace::TraceId;
@@ -60,7 +63,28 @@ pub enum MeshError {
     },
     /// A request this mesh refuses (`why`).
     Refused(String),
+    /// A replay whose sender list was streamed ([`Mesh::replay`]) failed while
+    /// its cards ran: card `card`'s sender stopped short of its transfers
+    /// (`why`). Both cards' exchange waits were cancelled ([`STREAM_ABORT`]),
+    /// so their syncs report it rather than wait out their deadlines; the
+    /// mesh's senders are not usable after it ([`MeshError::Stopped`]).
+    Stream {
+        card: usize,
+        why: String,
+    },
+    /// The mesh's senders stopped at a failed streamed replay (`why`, its
+    /// [`MeshError::Stream`]): an E1 was left with its doorbell ahead of what
+    /// it sent, so every exchange, replay and settle is refused at once rather
+    /// than wait out a deadline. Open a new mesh ([`Mesh::new`]) to exchange
+    /// again.
+    Stopped {
+        why: String,
+    },
 }
+
+/// The code a failed streamed replay cancels both cards' exchange waits with
+/// (`crate::channel::cancel`, `tt_isa::dataflow::ABORT`).
+pub const STREAM_ABORT: u32 = 0x5E_E1_57;
 
 impl From<LinkError> for MeshError {
     fn from(e: LinkError) -> Self {
@@ -74,6 +98,14 @@ impl std::fmt::Display for MeshError {
             MeshError::Link(e) => write!(f, "{e}"),
             MeshError::Tensor { card, error } => write!(f, "card {card}: {error}"),
             MeshError::Refused(why) => write!(f, "{why}"),
+            MeshError::Stream { card, why } => {
+                write!(f, "card {card}'s streamed sender list: {why}")
+            }
+            MeshError::Stopped { why } => write!(
+                f,
+                "the mesh's senders stopped at a failed streamed replay ({why}): open a new \
+                 mesh (Mesh::new) to exchange again"
+            ),
         }
     }
 }
@@ -148,6 +180,12 @@ pub struct Mesh<T: Transport> {
     loaded: [Option<u64>; 2],
     /// The next [`MeshTrace`] number.
     next_trace: u64,
+    /// What each sender's stream saw in the last replay that streamed its
+    /// list ([`Mesh::stream_stats`]).
+    streamed: [Option<StreamStats>; 2],
+    /// Why the senders stopped, after a streamed replay failed
+    /// ([`MeshError::Stopped`]): `None` while they are usable.
+    stopped: Option<String>,
     /// The thread that runs card 1's half of [`Mesh::each_card`], started
     /// on its first use on silicon and kept for the mesh's life: a thread
     /// spawned a call cost ~0.07-0.1 ms (run `1795972743`).
@@ -347,6 +385,8 @@ impl<T: Transport> Mesh<T> {
             fold: None,
             loaded: [None, None],
             next_trace: 0,
+            streamed: [None, None],
+            stopped: None,
             worker: None,
         })
     }
@@ -360,6 +400,7 @@ impl<T: Transport> Mesh<T> {
     /// (its E1 has read every source), so its list may be reloaded and the
     /// sources freed.
     fn settle_sender(&mut self, s: usize) -> Result<()> {
+        self.usable()?;
         let (c, m) = (&mut self.cards[s], &self.movers[s]);
         let link = m.link();
         let end = if s == 0 { link.a } else { link.b };
@@ -372,6 +413,15 @@ impl<T: Transport> Mesh<T> {
             c.rung,
         )?;
         Ok(())
+    }
+
+    /// Refused once the senders stopped at a failed streamed replay
+    /// ([`MeshError::Stopped`]).
+    fn usable(&self) -> Result<()> {
+        match &self.stopped {
+            Some(why) => Err(MeshError::Stopped { why: why.clone() }),
+            None => Ok(()),
+        }
     }
 
     /// Wait until both senders have sent everything rung so far: then every
@@ -533,6 +583,7 @@ impl<T: Transport> Mesh<T> {
     /// ring-and-wait op for `lists` (card `s`'s sends in `lists[s]`), card
     /// `c`'s op described by `descs[c]`.
     fn run_exchange(&mut self, lists: &[Vec<Entry>; 2], descs: [OpDesc; 2]) -> Result<()> {
+        self.usable()?;
         // A planned capture whose plan stopped queues no op more (`Session::plan_stopped`), and
         // its end refuses it: its card would never ring, the other card's transfers would wait
         // out their deadline, and the other card's op would wait for arrivals that never come. So
@@ -561,21 +612,26 @@ impl<T: Transport> Mesh<T> {
             }
         }
         if let Some(c) = self.capture.as_ref() {
+            // A trace's list that the region does not hold whole is streamed at its replay
+            // ([`Mesh::replay`]); only an entry no ring holds is refused, and the probe's room.
+            let most = RingShape::with_slots(2).map_or(0, |r| r.pieces);
             for (s, (held, new)) in c.lists.iter().zip(lists).enumerate() {
+                if let Some(n) = new.iter().map(|e| list_size(std::iter::once(e)).1).max() {
+                    if n > most {
+                        return Err(MeshError::Refused(format!(
+                            "card {s}'s exchange has a transfer of {n} pieces, more than a \
+                             streamed sender list's ring holds ({most})"
+                        )));
+                    }
+                }
                 let (entries, pieces) = list_size(held.iter().chain(new));
                 let probe = PROBE_LIST_PIECES.load(std::sync::atomic::Ordering::Relaxed);
-                if !tt_isa::eth::mover::queue::fits(entries.max(1), pieces) || pieces > probe {
+                if pieces > probe {
                     return Err(MeshError::Refused(format!(
-                        "a mesh trace's exchanges outgrow one loaded list: card {s}'s sender \
-                         would hold {entries} entries and {pieces} pieces at the capture's \
-                         exchange {}, past what its descriptors hold ({} bytes: {} each an \
-                         entry, {} a piece; tt_isa::eth::mover::queue::fits). Capture fewer \
-                         exchanges a trace",
+                        "a mesh trace's exchanges outgrow one loaded list (the probe's {probe} \
+                         pieces): card {s}'s sender would hold {entries} entries and {pieces} \
+                         pieces at the capture's exchange {}",
                         c.exchanges.len() + 1,
-                        tt_isa::eth::mover::queue::DESCRIPTORS_END
-                            - tt_isa::eth::mover::queue::LIST,
-                        tt_isa::eth::mover::queue::ENTRY_BYTES,
-                        tt_isa::eth::mover::queue::PIECE_BYTES,
                     )));
                 }
             }
@@ -839,7 +895,7 @@ where
             std::time::Duration::ZERO,
             format!(
                 "mesh trace {id}: {} exchanges; card 0's sender {} entries, {} pieces ({} B), \
-                 card 1's {} entries, {} pieces ({} B), of {} B",
+                 card 1's {} entries, {} pieces ({} B), of {} B (a list past it is streamed)",
                 captured.exchanges.len(),
                 sizes[0].0,
                 sizes[0].1,
@@ -871,21 +927,41 @@ where
     /// exchange at `[1, 512]`, ~0.76 ms of MNIST's data-parallel step).
     /// The sender is still settled first (its last replay's sources read).
     ///
+    /// **A list the region does not hold whole is streamed** (`link::QueueStream`;
+    /// `tt_isa::eth::mover::queue::fits`): a long prefill chunk's exchanges (two-card
+    /// Inkling at 512 rows, ~90 KB of entries and pieces against 48 KB). Its first window is
+    /// written before the cards start; while they run, the host reads each sender's
+    /// `ISSUED`, rewrites the slots and pieces E1 has sent with the next entries, fences them
+    /// and advances `LIMIT` (the hazard rule is `link::stream`'s). This replay then returns
+    /// only once every entry is written, the host polling meanwhile. A refill that fails, or
+    /// a stall ([`STREAM_STALL`]), fails the replay ([`MeshError::Stream`]) and cancels both
+    /// cards' exchange waits ([`STREAM_ABORT`]). [`Mesh::stream_stats`] says how near each E1
+    /// came to its bound.
+    ///
     /// **Both cards' replays are issued at once** ([`Mesh::each_card`]): a
     /// replay's start is a few uncached writes a unit (~1.8 us; 120 units a
     /// card), so issued one card after the other, card 1 started ~0.22 ms
     /// after card 0 and every exchange waited for it (the data-parallel
     /// lane's meter, MNIST's 0.435-ms replay issue).
     pub fn replay(&mut self, t: &MeshTrace) -> Result<()> {
+        self.usable()?;
+        let mut streams: [Option<QueueStream>; 2] = [None, None];
         for s in 0..2 {
-            if t.captured.lists[s].is_empty() {
+            let list = &t.captured.lists[s];
+            if list.is_empty() {
                 continue;
             }
-            if self.loaded[s] == Some(t.id) {
-                self.settle_sender(s)?;
+            let (entries, pieces) = list_size(list.iter());
+            let probe = PROBE_STREAM_SLOTS.load(std::sync::atomic::Ordering::Relaxed);
+            if probe == 0 && tt_isa::eth::mover::queue::fits(entries, pieces) {
+                if self.loaded[s] == Some(t.id) {
+                    self.settle_sender(s)?;
+                } else {
+                    self.load(s, list)?;
+                    self.loaded[s] = Some(t.id);
+                }
             } else {
-                self.load(s, &t.captured.lists[s])?;
-                self.loaded[s] = Some(t.id);
+                streams[s] = Some(self.stream_start(s, list, probe)?);
             }
         }
         for c in &mut self.cards {
@@ -893,6 +969,28 @@ where
         }
         let traces = t.traces;
         let issued = self.each_card(|c, s| s.replay(traces[c]));
+        // Refilled while both cards run, before any sync a card's session deferred: a sync
+        // would wait for exchanges whose transfers are not yet written.
+        let all_issued = issued.iter().all(|r| r.is_ok());
+        let streamed = match all_issued {
+            true => self.stream(&mut streams),
+            false => Err(MeshError::Refused(
+                "a card's replay was not issued: its streamed sender list stopped".into(),
+            )),
+        };
+        let streamed = match streamed {
+            Err(e) if streams.iter().any(Option::is_some) => {
+                self.abort_exchanges();
+                self.stopped = Some(e.to_string());
+                Err(e)
+            }
+            _ => Ok(()),
+        };
+        for (s, st) in streams.iter().enumerate() {
+            if let Some(st) = st {
+                self.streamed[s] = Some(st.stats());
+            }
+        }
         let mut first = Ok(());
         for (c, (card, r)) in self.cards.iter_mut().zip(issued).enumerate() {
             card.session.defer_sync(false);
@@ -903,7 +1001,142 @@ where
             let sent = t.captured.lists[c].len() as u32;
             card.rung = card.rung.wrapping_add(sent);
         }
-        first
+        // A card whose replay was not issued says why; otherwise a failed stream does.
+        match all_issued {
+            true => streamed.and(first),
+            false => first.and(streamed),
+        }
+    }
+
+    /// What each sender's stream saw in the last replay that streamed its list: how near E1
+    /// came to its bound (`min_ahead`) and how long it waited there (`stalled`). `None` for a
+    /// sender whose lists were all loaded whole.
+    pub fn stream_stats(&self) -> [Option<StreamStats>; 2] {
+        self.streamed
+    }
+
+    /// Start streaming card `s`'s sends through its sender's ring (`link::QueueStream`): the
+    /// sender settled, every entry checked, the first window written. `probe`: a ring of that
+    /// many slots ([`probe_stream`]), 0 the list's own ([`RingShape::for_list`]).
+    fn stream_start(&mut self, s: usize, list: &[Entry], probe: u32) -> Result<QueueStream> {
+        self.loaded[s] = None;
+        self.settle_sender(s)?;
+        let (c, m) = (&mut self.cards[s], &mut self.movers[s]);
+        let encoded = m.encode(list)?;
+        let ring = match probe {
+            0 => RingShape::for_list(&encoded),
+            n => RingShape::with_slots(n),
+        }
+        .ok_or_else(|| {
+            MeshError::Refused(format!("card {s}'s sender list has an entry no ring holds"))
+        })?;
+        let mut st = m.stream_start(
+            c.session.device(),
+            &c.window,
+            dir(s),
+            Doorbell::Tensix(c.words, tt_isa::dm::credit_word(BELL)),
+            encoded,
+            ring,
+        )?;
+        if st.base() != c.rung {
+            return Err(MeshError::Refused(format!(
+                "card {s}'s sender has sent {} transfers, its ops rang {}",
+                st.base(),
+                c.rung
+            )));
+        }
+        st.set_fault(
+            match PROBE_STREAM_FAULT.load(std::sync::atomic::Ordering::Relaxed) {
+                1 => Some(StreamFault::LimitEarly),
+                2 => Some(StreamFault::SlotEarly),
+                3 => Some(StreamFault::NoAdvance),
+                _ => None,
+            },
+        );
+        Ok(st)
+    }
+
+    /// Refill each stream as its sender sends, until every entry is written: E1 sends the rest
+    /// with no host. Fails, naming the card, on a refill's error or a stall: no stream's
+    /// sender has sent anything for [`STREAM_STALL`] (on the simulator, that many polls' cycles).
+    fn stream(&mut self, streams: &mut [Option<QueueStream>; 2]) -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let simulated = self
+            .cards
+            .iter_mut()
+            .any(|c| c.session.device().transport().is_simulated());
+        let delay = PROBE_STREAM_DELAY.load(Relaxed);
+        let mut quiet = std::time::Instant::now();
+        let mut quiet_ticks = 0u64;
+        loop {
+            let mut pending = None;
+            let mut moved = false;
+            for (s, st) in streams.iter_mut().enumerate() {
+                let Some(st) = st.as_mut().filter(|st| !st.written_all()) else {
+                    continue;
+                };
+                pending.get_or_insert(s);
+                let (c, m) = (&mut self.cards[s], &self.movers[s]);
+                let before = st.sent();
+                m.stream_refill(c.session.device(), &c.window, st)
+                    .map_err(|e| MeshError::Stream {
+                        card: s,
+                        why: e.to_string(),
+                    })?;
+                moved |= st.sent() != before;
+            }
+            let Some(s) = pending else {
+                return Ok(());
+            };
+            if moved {
+                quiet = std::time::Instant::now();
+                quiet_ticks = 0;
+            }
+            let stalled = match simulated {
+                true => quiet_ticks > STREAM_STALL_TICKS,
+                false => quiet.elapsed() > STREAM_STALL,
+            };
+            if stalled {
+                let st = streams[s].as_ref().expect("pending");
+                let (c, m) = (&mut self.cards[s], &self.movers[s]);
+                let end = m.link();
+                let end = if s == 0 { end.a } else { end.b };
+                let code = c
+                    .session
+                    .device()
+                    .read32(&c.window, end.coord(), tt_isa::eth::mover::ERROR)
+                    .map_err(LinkError::from)?;
+                return Err(MeshError::Stream {
+                    card: s,
+                    why: format!(
+                        "its sender sent nothing for {} with {} of {} transfers written and {} \
+                         sent (E1's error code {code})",
+                        match simulated {
+                            true => format!("{STREAM_STALL_TICKS} cycles"),
+                            false => format!("{STREAM_STALL:?}"),
+                        },
+                        st.written(),
+                        st.len(),
+                        st.sent(),
+                    ),
+                });
+            }
+            if simulated {
+                let ticks = tt_device::core_control::CYCLES_PER_POLL + delay;
+                self.cards[0].session.device().tick(ticks);
+                quiet_ticks += u64::from(ticks);
+            } else if delay != 0 {
+                std::thread::sleep(std::time::Duration::from_micros(u64::from(delay)));
+            }
+        }
+    }
+
+    /// Cancel both cards' exchange waits ([`STREAM_ABORT`]): each card's exchange op waits on
+    /// its unit 0's [`ARRIVED`] word, and every credit poll reads that tile's abort word.
+    fn abort_exchanges(&mut self) {
+        for c in &mut self.cards {
+            let _ = crate::channel::cancel(c.session.device(), &c.window, c.words, STREAM_ABORT);
+        }
     }
 
     /// [`Mesh::replay`] once with every E1's trace ring on ([`meter`]): both cards idle and
@@ -1216,6 +1449,40 @@ pub fn probe_list_pieces(max: Option<u32>) {
         max.unwrap_or(u32::MAX),
         std::sync::atomic::Ordering::Relaxed,
     );
+}
+
+/// A streamed replay fails when no stream's sender has sent anything for this long, its cards
+/// running: longer than any op between two exchanges.
+const STREAM_STALL: std::time::Duration = std::time::Duration::from_secs(10);
+/// [`STREAM_STALL`] on the simulator, in cycles.
+const STREAM_STALL_TICKS: u64 = 10_000_000;
+
+/// A probe: stream every mesh trace's sender list through a ring of this many slots (0: only a
+/// list the region does not hold whole, through its own ring).
+static PROBE_STREAM_SLOTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// A probe: the streams' hazard-rule mutation (1 `LimitEarly`, 2 `SlotEarly`, 3 `NoAdvance`).
+static PROBE_STREAM_FAULT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// A probe: a slower refill, this many more cycles between polls on the simulator (µs on a card).
+static PROBE_STREAM_DELAY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A probe: stream every mesh trace's sender lists through rings of `slots` slots (`None`: only
+/// lists the region does not hold, through their own), with `fault` mutating the hazard rule and
+/// `delay` more cycles between refills. Process-wide; for gates on the simulator, whose captures
+/// are too small to outgrow the region.
+#[doc(hidden)]
+pub fn probe_stream(slots: Option<u32>, fault: Option<StreamFault>, delay: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    PROBE_STREAM_SLOTS.store(slots.unwrap_or(0), Relaxed);
+    PROBE_STREAM_FAULT.store(
+        match fault {
+            None => 0,
+            Some(StreamFault::LimitEarly) => 1,
+            Some(StreamFault::SlotEarly) => 2,
+            Some(StreamFault::NoAdvance) => 3,
+        },
+        Relaxed,
+    );
+    PROBE_STREAM_DELAY.store(delay, Relaxed);
 }
 
 /// The least a range is cut to fill the rest of a transfer: a shorter tail
