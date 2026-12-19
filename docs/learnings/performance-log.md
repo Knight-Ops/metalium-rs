@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: a grouped product's page on one unit, its `A` held, kept](#inkling-2-mini-a-grouped-products-page-on-one-unit-its-a-held-kept-2026-12-19-cards-0-and-1) | 2026-12-19 | the grouped product read each page's `A` once a column block: prefill at 8,192 tokens 81.12 -> 73.22 s (-9.7%) |
 | [A face row's cost: the 64-byte read, not the list entry; R2's record not built](#a-face-rows-cost-the-64-byte-read-not-the-list-entry-r2s-record-not-built-2026-12-19-card-0) | 2026-12-19 | step357: a gathered face row costs ~400 cycles a unit (25-35 GB/s) whether it is one list entry or expanded by `SELECT_ROWS` from 200x fewer; entries count only above ~512k face rows (gather 2x) and eager; R2's record not built |
 | [Inkling 2 Mini: the router's logits as one op, kept](#inkling-2-mini-the-routers-logits-as-one-op-kept-2026-12-18-cards-0-and-1) | 2026-12-18 | `burn_tt::row_products` for the router's logits: prefill -22.5% at 1,016 tokens (6.55 s, 128-row chunks), decode +0.07%, tokens identical; chunks above 128 rows wait for Q9's kernel (program restores) |
 | [Inkling 2 Mini: prefill chunk traces folded by layer, killed](#inkling-2-mini-prefill-chunk-traces-folded-by-layer-killed-2026-12-18-cards-0-and-1) | 2026-12-18 | trace item 2: one body a layer kind, called with patched registers; prefill +1.6%, decode +3.1% at 32-row chunks; killed |
@@ -282,6 +283,7 @@ the top). Use each section's own date, and this table for the chronology.
 
 | Date | Run | Change | Scoreboard effect |
 |---|---|---|---|
+| 2026-12-19 | `1797682641` against `1797665929` (two cards); profile `1797668322`; gates step350 / step278 (card 0), silicon_tp_inkling (both) | A grouped product's page on one unit with its `A` held (`9e9849a0`), Inkling 2 Mini, BFP8, 128-row chunks at cache 8,320, performance contract: prefill 8,192 tokens 81.12 -> 73.22 s (-9.7%), 1,016 -9.6%; decode -0.2% | Inkling prefill at 8k |
 | 2026-12-19 | `1797692246` (timing), `1797692193` (control) (card 0, `all` job, `perrun/chain` `67f16ca3`) | Persistent weight-stream chain, first measure ([per-run-overhead.md](../plans/per-run-overhead.md) §12.4-12.6): 8 dependent one-row products, 2304², BF16 x BFP8, HiFi2, 72 units, performance contract, bits equal to today's trace in every form. Today's trace 171.1 us a chain (21.4 a hop, 8 runs); one launch up front 1,701 / streamed 1,706; pairs with credits 1,724; compute only up front **30.5** (3.8 a hop), streamed **112.4** (bytes term 106: ~425 GB/s); the up-front load 180 us (265 GB/s). The multicast-per-unit handoff costs ~200 us a hop (72 overlapping path-reserved multicasts a hop); a gather-to-root handoff follows before any verdict | None (experiment) |
 | 2026-12-17 | `1797524959` against `1797486194` (card 0, `sort-spread`); profile `1797524429`; gates `1797524716` (step305 QSA), step279 / step136 on card 0 | Qwen4's QSA top-k sort one op a stage, a stage's passes on as many units as it has (`d8ff868`), four layers, 8,192 cache, chunks of 16, performance contract: decode after 8,000 tokens 18.14 -> 11.68 ms (-35.6%), prefill 25.07 -> 21.71 s (-13.4%), decode at 64 unchanged (8.81 / 8.78). Found by the dummy device's fit (`plan-fit` costing ops no replay measured from the replays' walls: ~2.15 ms a sort) and the profile mode's unit-0 spans (`103e6472`: the chunk's three sorts measured at 2.51 ms each). A/B, single prefill sample; same bits. | Qwen4 row |
 | 2026-12-17 | `1797463477`, `1797464271`, `1797465109`, `1797465891`, `1797472780`; gates `1797466694`, `1797470365` (cards 0 and 1, `qwen4-router`) | Qwen4 chunkwise (WY) delta rule composed of Burn ops ([plan](../plans/qwen4-loop.md) 6.13a), performance contract, two cards, 16-row chunks, A = the token op (`e457027`): blocks of 16 prefill 8,000 / 3,968 / 1,024 tokens -10.8% / -13.5% / -14.2% (188.78 / 71.70 / 17.57 s) but PCC 0.987045 under its 0.98734 floor; blocks of 4 (`91db4b1`) PCC 0.991374, prefill 247.61 s (+17.0%). Killed; the token op stays (211.60 s). Cause on ttsim: the Matrix Unit's group adder against `T = (I + A)^-1` of alike keys at blocks of 8 or more. | None (the token op's numbers stand) |
@@ -558,6 +560,32 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: a grouped product's page on one unit, its `A` held, kept (2026-12-19, cards 0 and 1)
+
+Slice 9's grouped product (`tt_kernels::tensor::matmul_grouped`) dealt a page's column blocks over the units, so each
+block read the page's F32 `A` again: 18 times a page at Inkling's `gate`/`up` (`K` 2,304, `N` 1,152 in blocks of 2
+tiles). Profile `1797668322` (two cards, BFP8, a 128-row chunk at cache 8,320) put a `gate` op at 0.81 GB read, 518 MB
+of it `A`, against 287 MB of weights. The two expert sections took 288 ms of the chunk's 1,332.
+
+A page's blocks now run in a row on one unit with `A` held (`record::GATHER_A_RESIDENT`). Pages are dealt to units in
+turn. At Inkling's shapes one card's `gate` op reads 322.6 MB (host count,
+`grouped_products_read_a_page_once_a_unit`). Qwen4's gate/up pages (`A` `[32, 2,048]`) take the same path.
+
+Performance contract, BFP8 experts, `tp:0,1`, 128-row chunks over an 8,320-position cache, 64 decode steps, card 0's
+host timing, median of 3. A is main `88a53ca0` (`1797665929`); B is `9e9849a0` on main `65a6345c`, which adds only
+host-side Glimmer code (`1797682641`).
+
+| | B | A | |
+|---|--:|--:|--:|
+| 1,016-token prefill | 9,181 ms | 10,151 ms | -9.6% |
+| 4,088-token prefill | 36,609 ms | 40,571 ms | -9.8% |
+| 8,192-token prefill | **73,216 ms** | 81,124 ms | **-9.7%** |
+| Decode step | 57.64 ms | 57.75 ms | -0.2% |
+
+The prediction was ~220 ms a chunk; the measured saving is ~124 ms a chunk. Gates on B: `step350` (card 0, 6 cases,
+including more pages than units), `step278`'s performance-contract agreement (card 0), and `silicon_tp_inkling`'s BFP8
+agreement and BFP4 two cards against one card bit for bit (both cards).
 
 ## A face row's cost: the 64-byte read, not the list entry; R2's record not built (2026-12-19, card 0)
 
