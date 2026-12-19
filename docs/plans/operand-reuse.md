@@ -396,16 +396,43 @@ measured, not fitted; the cost an op is fitted on a random half, and these are t
 - **So ~1.1-1.2x is still missing on Inkling.** Use sums, not single ops. Every other estimate in this document is from the old
   prior.
 
-**What it says about chunk size** (`64b37a96`, before R0): a line through the 128- and 256-row plans, with the grouped products' waiting counted by
-whole pages instead (below), as a line overstates it:
+**Chunk size, measured** (2026-12-19, R0, Inkling's first six layers, 8,192 tokens, cache 9,216, two cards, one run a size: `1797720142`,
+`1797720631`, `1797721289`). The whole model is projected from the six layers, which read 8-10% low against two whole-model runs:
 
-| | Old estimate | New |
-|---|--:|--:|
-| 8k at 128 rows (the card: 50.06 s) | 21.0 s | 44.8 s |
-| 1,024 rows | 14.7 s | **24.9 s** |
-| 2,048 rows | 14.2 s | **23.5 s** |
+| Rows a chunk | Sliding layer, 8k (a chunk) | Full layer, 8k | Whole model, projected |
+|--:|--:|--:|--:|
+| 128 | 687 ms (10.7) | 1,302 ms | 38.4 s |
+| 512 | 469 ms (29.3) | 985 ms | **26.9 s** |
+| 1,024 | 459 ms (57.4) | 1,042 ms | 26.9 s |
 
-**Most of the gap is per row,** so larger chunks alone do not close it. `chunk-ladder.sh` measures it on the cards.
+- **One line fits all three sizes within 3.5%:** 215 ms a chunk and 2.98 ms a row for the whole model (a sliding layer 4.2 ms and 51 us a row). Two
+  costs and three sizes leave one point of check. Counting the grouped products by whole pages does not fit better.
+- **From 512 rows up the cost is per row.** 2,048 rows would give ~25 s (the line, not measured).
+- **This section's model is too low at large chunks.** It prices 8k at 24.9 s at 1,024 rows *before* R0 (44.8 s at 128, the card 50.06). For a sliding layer
+  it gives 9.8 ms against 10.7 at 128 rows and 21.3 against 29.3 at 512. Do not take a chunk-size gain from it.
+
+**Where a sliding layer's row goes at 512 rows,** 57 us on the card. The plan is an older tree's (`stack-c512`, cache 1,024):
+
+| | us a row |
+|---|--:|
+| GDDR traffic, 10.3 MB a row | 22 |
+| Units' reads beyond that traffic, nearly all face rows | 10 |
+| Fixed cost of 179 ops, their entries and barriers | 9 |
+| Ops the model underprices, at their ratios in the 128-row profile (`1797668322`) | ~12 |
+| Not explained | ~4 |
+
+**The underpriced ops run once a layer, and their cost is not reads:** a read costs the same in large ops as in small ones in that profile. Card against
+model at 128 rows:
+
+| Op | Card | Model | Note |
+|---|--:|--:|---|
+| `route_pages`' scatter of the picks | 446 us | 54 us | **on one unit**; ~0.44 us a pick, so ~1.4 s of 8k at any chunk size |
+| `float_reshape + float_matmul + float_reshape`, a small batched product | 523 us | ~160-200 us | ~1.6 s of 8k in all |
+| The activation, five `tt_chain`s | 707 us | 392 us | SFPU work is not priced |
+| `row_products` | 443 us | 203 us | |
+
+- With those ratios, and the first two ops growing with rows, the 512-row layer comes to ~27.3 ms of 29.3. The same ratios give 11.8 at 128 rows, 10% too
+  much: the profile is of an older tree. The two ops were picked after seeing the result, so a profile at 512 rows has to confirm them.
 
 **Where units work while the card's GDDR waits:**
 
