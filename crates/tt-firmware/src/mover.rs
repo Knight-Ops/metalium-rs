@@ -378,14 +378,46 @@ fn mcast_run() -> &'static mut McastRun {
 }
 
 /// Count a run's acknowledgements, if one is under way: before any entry not of it, and at a
-/// list's end, so its writes have landed where a lone multicast's would have.
+/// list's end, so its writes have landed where a lone multicast's would have ([`wait_acks`]).
 #[inline(always)]
-fn settle_multicasts() {
+fn settle_multicasts() -> Result<(), u32> {
     let r = mcast_run();
     if IS_NC && r.acks != 0 {
-        while noc::wr_acks_on(Niu::Noc1).wrapping_sub(r.before) < r.acks {}
+        let (before, acks) = (r.before, r.acks);
         r.acks = 0;
+        if noc::wr_acks_on(Niu::Noc1).wrapping_sub(before) < acks {
+            wait_acks(Niu::Noc1, before, acks)?;
+        }
     }
+    Ok(())
+}
+
+/// Wait until `niu`'s write-acknowledgement counter has counted `expected` since `before`: NC's run
+/// of multicasts ([`settle_multicasts`]), or B's last barrier release ([`release`]). An
+/// acknowledgement that never comes must not leave the mover spinning where nothing names it, so
+/// it polls the streams' abort word through a fence, as a credit wait does (the host's cancel,
+/// `tt_kernels::channel`); a role's panic cannot hold an acknowledgement back, so unlike a credit
+/// wait it does not look for one. The mover's wait reason is `dataflow::ACK_WAIT` and
+/// `dm::ACK_WAIT` holds `[before, expected]` while it waits, and a cancelled wait is
+/// `error::ACKS`. Called once the counter is found short, so a run whose acknowledgements are in
+/// pays only the one read.
+#[cold]
+#[inline(never)]
+fn wait_acks(niu: Niu, before: u32, expected: u32) -> Result<(), u32> {
+    let reason = tt_isa::dataflow::WAIT_REASON + if IS_NC { 16 } else { 0 };
+    wr(M.at(dm::ACK_WAIT), before);
+    wr(M.at(dm::ACK_WAIT) + 4, expected);
+    wr(reason, tt_isa::dataflow::ACK_WAIT);
+    publish();
+    while noc::wr_acks_on(niu).wrapping_sub(before) < expected {
+        // The host's cancel lands in L1 over the NoC: fenced, as every L1 poll.
+        publish();
+        if rd(tt_isa::dataflow::ABORT) != 0 {
+            return Err(dm::error::ACKS);
+        }
+    }
+    wr(reason, 0);
+    Ok(())
 }
 
 /// Issue one descriptor's bytes as NIU requests of at most 16 KiB, without
@@ -560,7 +592,7 @@ fn multicast_l1(
         off += piece;
     }
     if !run {
-        settle_multicasts();
+        settle_multicasts()?;
     }
     Ok(())
 }
@@ -1360,7 +1392,9 @@ fn reached(v: u32, target: u32) -> bool {
 fn release(me: (u8, u8), target: u32) -> Result<(), u32> {
     use tt_isa::mailbox::trace::release as at;
     let (before, expected) = *last_release();
-    while noc::wr_acks().wrapping_sub(before) < expected {}
+    if noc::wr_acks().wrapping_sub(before) < expected {
+        wait_acks(Niu::Noc0, before, expected)?;
+    }
     release_mark(at::ACKS, 0);
     let n = rd(dm::BARRIER_RECTS).min(dm::BARRIER_RECTS_MAX);
     if n == 0 {
@@ -2376,7 +2410,7 @@ fn run_entries_based(
                 if logged && mcast_run().acks != 0 {
                     nc_log(dm::nc_log::tag(dm::nc_log::SETTLE, 0));
                 }
-                settle_multicasts();
+                settle_multicasts()?;
             }
             if logged {
                 nc_log(dm::nc_log::tag_for(&head));
@@ -2413,7 +2447,7 @@ fn run_entries_based(
         if logged && mcast_run().acks != 0 {
             nc_log(dm::nc_log::tag(dm::nc_log::SETTLE, 0));
         }
-        settle_multicasts();
+        settle_multicasts()?;
         noc::wait(TXN);
         if logged {
             nc_log(dm::nc_log::tag(dm::nc_log::END, 0));

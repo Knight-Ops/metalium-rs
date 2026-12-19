@@ -996,6 +996,15 @@ Image sizes after the change (`cargo xtask fw-size`): `dm_b` safe 43,140 bytes o
 
 ## RISCV B's image budget (2026-10-13, ttsim and card 0)
 
+**Update 2026-12-19: the bounded acknowledgement waits** (NC's run of multicasts and B's barrier release,
+`wait_acks`, `dm::error::ACKS`) cost, on main `d0f7a265` (`cargo xtask fw-size`): `dm_b` 44,276 -> 44,456 bytes
+(safe, 7,768 left) and 50,664 -> 50,728 (`profile`, 1,496 left of 52,224); `dm_nc` 19,884 -> 20,104 (safe) and
+22,984 -> 23,056 (`profile`, 1,520 left). A first draft, polling through `dataflow::Poll` (the roles' panics too),
+was larger. B's slot cannot grow: it ends at T0's image, and the role images end at NC's reset PC (`0x12000`), the
+`profile` ones within 252-536 bytes of their slots. Moving code between `.text.hot` and `.text.warm` reorders it and
+frees nothing; where a `profile` image's bytes are, `llvm-nm --size-sort` against the safe image's (the `profile`
+stamps inlined into `run_record` are the largest difference).
+
 **Update 2026-11-06: the firmware diet; B's slot is 52,224 bytes, the role slots 7,168 (`0x1C00`).** Measured with
 `cargo xtask fw-size` (new: every shipped feature set, each image's bytes to the end of its last L1 section, its slot
 from the link script, the room left; and B's hot path by address). The role images carried the guarded-run machinery
