@@ -384,6 +384,10 @@ impl TtTensor {
     /// This tensor's device copy as a view, without materialising anything:
     /// its own view, or a plain view of its device copy. `None` if it has
     /// neither.
+    ///
+    /// A broadcast view ([`Strided::broadcast`]) is made a matrix first: a consumer that reads
+    /// one where it lies asks for it by [`TtTensor::as_broadcast`], and every other one sees the
+    /// copy it always saw.
     #[track_caller]
     pub(crate) fn as_strided(&self) -> Option<Strided> {
         if let Some(d) = self.cell.dram.get() {
@@ -392,8 +396,40 @@ impl TtTensor {
         let v = self.cell.strided.clone();
         if let Some(v) = &v {
             v.src.current();
+            if v.unbroadcast(&self.cell.shape.to_vec()).is_some() {
+                let d = self.to_dram();
+                return Some(Strided::of(d.current(), &self.cell.shape.to_vec()));
+            }
         }
         v
+    }
+
+    /// This tensor's view as it is, a broadcast view included, without making anything a
+    /// matrix: its own view, or a plain view of its device copy. `None` if it has neither.
+    pub(crate) fn as_view_unmade(&self) -> Option<Strided> {
+        if let Some(d) = self.cell.dram.get() {
+            return Some(Strided::of(d.current(), &self.cell.shape.to_vec()));
+        }
+        let v = self.cell.strided.clone()?;
+        v.src.current();
+        Some(v)
+    }
+
+    /// If this tensor is a broadcast view not yet made a matrix: the tensor it repeats (a view,
+    /// nothing copied), whose broadcast to this tensor's shape this tensor is.
+    pub(crate) fn as_broadcast(&self) -> Option<TtTensor> {
+        if self.cell.dram.get().is_some() {
+            return None;
+        }
+        let v = self.cell.strided.as_ref()?;
+        let (u, from) = v.unbroadcast(&self.cell.shape.to_vec())?;
+        v.src.current();
+        Some(TtTensor::view(
+            u,
+            Shape::from(from),
+            self.cell.dtype,
+            self.device,
+        ))
     }
 
     /// Does this tensor have device storage and, so far, no host copy?
@@ -736,6 +772,11 @@ impl TtTensor {
                     v.src.current();
                     let shape = self.cell.shape.to_vec();
                     let device = self.device;
+                    // A broadcast view: the tensor it repeats copied out as `expand` always did.
+                    if let Some(source) = self.as_broadcast() {
+                        let full = crate::ops::expanded(&source, self.cell.shape.clone(), "expand");
+                        return crate::ops::plain_dram(&full);
+                    }
                     let owned = |(id, dims): (BufferId, [usize; 2])| DramRef {
                         buffer: Arc::new(Buffer {
                             id,
