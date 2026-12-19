@@ -580,3 +580,94 @@ experts). That figure is from the coordinator's brief, not measured here. Per la
 - Every run removed also removes its share of A and B. After R and M2, A and B on Qwen4 shrink to ~43% of §3's
   figures (1,060 runs), and on Inkling to ~75% (1,834).
 - H is about pairs, not runs, and keeps most of its value where fusion leaves the pairs inside runs.
+
+## 10. Decode's bytes: how fast the product runs move them (phase 2, 2026-12-19)
+
+**The question.** Inkling's step reads 8.27 GB a card (the sectioned plan's `gddr_read`), about 225 GB/s over its
+data phases against the card's 487. Is the movement itself 2x slow, and what would ~400 GB/s save?
+
+**Method** (`bw.py`, `bw2.py` in the session's `scripts/`):
+- **Bytes:** a run's own reads are `read_bytes − ahead_bytes` (what it moves in its own span).
+- **Steady rate:** the median of its own-units' GB/s over the middle eighths 1-5 of its span (`tails.tsv`).
+- **Stream time:** the bytes at that steady rate.
+- **Fixed:** the rest of the span (latency, ramp, kernels, barrier).
+- **Tail:** eighths 6-7 under the steady rate.
+- **Scaling to a step:**
+  - Inkling: each covered run counts for its kind's runs in the plan (39 runs of kinds never covered are left
+    out, the head among them).
+  - Qwen4: the proxy's layer runs ×10.
+
+### 10.1 Product runs, ms a step
+
+**Inkling (card 0)**
+
+| Product runs | Runs | GB | Span ms | Stream ms | Steady GB/s | Fixed ms | Gap to 400 GB/s, ms | Gap to 450, ms | Tail ms |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| ≥ 4 MB own reads | 118 | 3.97 | 11.86 | 10.61 | **374** | 1.26 | **0.91** | 1.79 | 0.42 |
+| < 4 MB | 1,094 | 0.55 | 29.06 | — | (28: latency, not rate) | — | — | — | — |
+
+**Qwen4 (proxy ×10, one card)**
+
+| Product runs | Runs | GB | Span ms | Stream ms | Steady GB/s | Fixed ms | Gap to 400 GB/s, ms | Gap to 450, ms | Tail ms |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| ≥ 4 MB | 211 | 2.85 | 14.41 | 9.83 | **290** | 4.59 | **2.92** | 3.55 | 2.24 |
+| < 4 MB | 520 | 0.81 | 22.35 | — | (33: latency) | — | — | — | — |
+
+**By own reads a run** (covered runs, span-based GB/s):
+
+| Own MB a run | Inkling GB/s | Inkling KB a unit | Qwen4 GB/s | Qwen4 KB a unit |
+|---|--:|--:|--:|--:|
+| < 0.25 | 2 | 4 | 3 | 1 |
+| 0.25-1 | 15 | 13 | 12 | 11 |
+| 1-4 | 35 | 19 | 52 | 40 |
+| 4-16 | 175 | 78 | 158 | 149 |
+| ≥ 16 | 352 (450 over the data phase) | 458 | 235-385 | 197-5,800 |
+
+**A fit over the runs on ≥ 64 units with ≥ 1 MB:**
+- Inkling: span = 39 µs + 2.00 µs/MB, a steady **500 GB/s**.
+- Qwen4: span = 26 µs + 2.56 µs/MB, **390 GB/s**.
+
+So the streaming rate is near the card's. What is slow is everything around the stream.
+
+### 10.2 What limits each case
+
+| Case | Steady | Limit | Evidence |
+|---|--:|---|---|
+| **Inkling's routed experts**, `matmul_routed + tt_chain` (column spread), 96 units, 52.6 MB, 48 runs a step, 7.4 ms | 355 GB/s, flat in every eighth | **B's per-entry cost.** 1.23 KB an entry (one BFP8 tile), 444 entries a unit × ~0.33 µs ≈ the 155 µs span | The scoreboard's unit read rate (`1796009645`): ~0.33 µs an entry at any size or depth. A 1,152 B entry holds a unit to 3.0-3.5 GB/s, 335-409 card-wide on 120 units; 4,608 B gives 420-484 on 64 units |
+| Inkling's streamed experts (`streamed matmul gather`, 72 units) | 427-432 | At the ceiling | 11.2 KB an entry, 33 a unit |
+| **The Inkling head**: one `float_matmul` on 88 units, **1.88 GB** a card, not covered by the profile | — | **The bytes.** 4.06 B a weight on 201,024 × 2,304: F32 (`inkling::precision_plan`'s `unembed` rule; its comment says the checkpoint's BF16 table is read with an F32 result) | The plan's row 2445. At ~430 GB/s it is ~4.4 ms of the step. Replicated on both cards |
+| Qwen4's routed experts on 64 units (`streamed matmul gather` + two products) | 240 | **The deal's tail**: units at work fall 64 → 48 → 16 over the last half of the span | `tails.tsv` working units |
+| Qwen4 `float_matmul` on 96 units | 365 (474 in the first half) | The tail: 96 → 42 units in the last two eighths | Same |
+| **Qwen4's router**, `row_products` on **8 units** | 115 | **Unit count**: 8 units × ~14 GB/s | 40 runs a step, 1.5 ms |
+| Channels | — | **Not binding.** The busiest channel against the mean over runs ≥ 4 MB: Qwen4 1.00, Inkling 1.13-1.15 | `channels.tsv`. The SYS-1419 ownership (NoC0 reads, port by channel) shows in the port split, not in channel load |
+| NC/B handoffs inside big runs | — | **Small.** Kernels 2-5 µs and writer 0.2-1.6 µs against 70-155 µs spans | `ops.tsv` |
+
+### 10.3 What reaching ~400 GB/s would save
+
+| Lever | Inkling ms a step | Qwen4 ms a step | Change |
+|---|--:|--:|---|
+| **Inkling's head as the BF16 table it was loaded from** (or BFP8, under ADR 0008's agreement thresholds) | **~2.2** (0.94 GB less); BFP8 ~3.2 | — (Qwen4's head is BFP8 already, 0.56 GB at 385 GB/s) | Check first that the card run reads F32: the head run is outside the profile's window. The `unembed` rule is `Format::F32` |
+| The head split across the two cards (vocabulary halves; tables are cut in pieces already, `unembed_parts`) | ~half the head's time again (1.1-2.2) | Per card, if replicated | A TP gather of the logits halves |
+| **Larger entries for the routed experts' column-spread gather** (one entry for several tiles of a unit's column, R2's row-tile record serves it, or a contiguous column-block layout) | **0.8 (to 400) - 1.5 (to 450)** | — | Bit for bit (same bytes into the same slots) |
+| Tails: deals that end together (routed experts by units' loads, the column deal) | 0.4 | **2.2** | Schedule only |
+| Qwen4's router products on more than 8 units | — | **~1.1** | Bit for bit if the sum order per column stays (`sum_products_lanes`) |
+| Rate to 400 on the rest of the big runs | ~0.1 | ~1.5 | — |
+| **Total, the big runs to ~400 GB/s** | **~1.3** (+2.2-3.2 with the head) | **~5.2** | |
+
+**Small product runs are not a bandwidth problem.**
+- Inkling has 1,094 a step reading 0.55 GB in 29 ms; Qwen4 has 520 reading 0.81 GB in 22 ms. At 400 GB/s those
+  bytes take 1.4 / 2.0 ms.
+- The rest, ~25 µs a run, is fixed cost, read latency, entry issue (7-25 entries a unit) and the pairs inside the
+  run. That is §3 (A, B, H) and §9 (fewer runs), and L1 residency for the activations they read.
+
+**The best this stack has done before:**
+- Products over their own spans reached **462 GB/s** (90% of 512) on the 1.7B decode (F32/BF16 weights,
+  2026-11-07) and **402 GB/s** at BFP8 (D0, 2026-11-26).
+- A weight's consecutive tiles as `READ_RUN` records reached **487-489 GB/s** (`silicon_probe_decode_stream`,
+  `1792261878`).
+- Inkling's streamed experts already run at 427-432.
+- The config that got there: large entries (≥ 4.6 KB), one column block a unit, every unit to the end of the span.
+
+So the 2x is mostly not movement. On Inkling the movement levers are the head's format (~2-3 ms) and the experts'
+entry size (~1-1.5 ms). On Qwen4 they are tails and the router's unit count (~3-5 ms). The rest of decode's
+"slow bytes" is the fixed cost of small runs.
