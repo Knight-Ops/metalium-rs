@@ -30,8 +30,14 @@ pub const SOURCE: &str = env!("TT_KERNELS_SOURCE");
 /// documents' path) and the trace digest (computed on the host after a capture). Every other
 /// `TT_*` variable is folded into an entry's fingerprint ([`knobs`]). The dummy card's
 /// (`tt-dummy`: its switch, its fixture, where its plan goes) are not knobs either: a plan builds
-/// what the card builds, so it must find the card's choices under the card's fingerprint.
-const NOT_KNOBS: [&str; 15] = [
+/// what the card builds, so it must find the card's choices under the card's fingerprint. Nor are
+/// the card lock's (`tt-lock.sh` sets which cards a job holds: a run under one card's lock and one
+/// under both build the same products), a stall's dump (stderr, read only when a run has stalled),
+/// or a benchmark's counts of repetitions (samples, prefills, new tokens: how many times traces
+/// already built are run). What changes the traces built beside a measured one (the cache's
+/// length, its chunks, the decode steps' lengths, the topology) stays a knob: whether a candidate
+/// fits a unit's program cache depends on them.
+const NOT_KNOBS: [&str; 21] = [
     "TT_CACHE",
     "TT_CACHE_DIR",
     "TT_BLOCK_CHOICES",
@@ -47,6 +53,12 @@ const NOT_KNOBS: [&str; 15] = [
     "TT_DUMMY_FIXTURE",
     "TT_PLAN_DIR",
     "TT_PLAN_RUN",
+    "TT_LOCK_CARD",
+    "TT_LOCK_PCI",
+    "TT_STALL_DUMP",
+    "TT_GEN_SAMPLES",
+    "TT_GEN_PREFILLS",
+    "TT_GEN_NEW",
 ];
 
 /// Knobs whose value is a path, folded by whether they are set: the profile mode's directory
@@ -197,6 +209,25 @@ mod tests {
         assert_eq!(with(&[("TT_SILICON_DEVICE", "1")]), base);
         assert_eq!(with(&[("TT_CACHE_DIR", "/elsewhere")]), base);
         assert_eq!(with(&[("TT_PROBE_TRACE_DIGEST", "1")]), base);
+        // The card lock's, a stall's dump and a benchmark's repetition counts.
+        let runner = [
+            ("TT_LOCK_CARD", "all"),
+            ("TT_LOCK_PCI", "0000:01:00.0 0000:02:00.0"),
+            ("TT_STALL_DUMP", "1"),
+            ("TT_GEN_SAMPLES", "1"),
+            ("TT_GEN_PREFILLS", "3"),
+            ("TT_GEN_NEW", "32"),
+        ];
+        assert_eq!(with(&runner), base);
+        // What changes the traces built beside a measured one does change it.
+        for shape in [
+            "TT_GEN_MAX_LEN",
+            "TT_GEN_CHUNKS",
+            "TT_GEN_STEPS",
+            "TT_TOPOLOGY",
+        ] {
+            assert_ne!(with(&[(shape, "256")]), base, "{shape}");
+        }
         assert_eq!(with(&[("TT_PROFILE", "/a")]), with(&[("TT_PROFILE", "/b")]));
         assert_ne!(with(&[("TT_PROFILE", "/a")]), base);
         assert_ne!(SOURCE, "");

@@ -368,8 +368,62 @@ pub fn accumulate_products_of_column(
     valid: u32,
     col: u32,
 ) -> Vec<Instruction> {
-    use super::kernel::B_ROW;
     assert!(col < 32, "column {col} of a tile");
+    products_of(first, last, valid, ColumnOf::Fixed(col))
+}
+
+/// Which column of `x` a sum of products broadcasts.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ColumnOf {
+    /// Column `0..32`, its lane an immediate.
+    Fixed(u32),
+    /// The column of face `face`'s even (`odd` false) or odd columns whose lane
+    /// [`LANE_COUNTER`] holds, twice over: one program for every column of a run
+    /// ([`roles_products_lanes`]).
+    Counted { face: u32, odd: bool },
+}
+
+/// The `Dst` row a run of columns keeps twice its current column's lane in, as an integer in
+/// every lane ([`roles_products_lanes`]): `SPILL_ROW`, which no unpacker writes and no packer
+/// reads.
+const LANE_COUNTER: u32 = super::kernel::SPILL_ROW;
+
+/// [`accumulate_products_of_column`] for the column whose lane [`LANE_COUNTER`] holds, of face
+/// `face`'s even or odd columns: the same products and adds in the same order as that column's
+/// program, which differs only in where its lane comes from.
+fn accumulate_products_counted(
+    first: bool,
+    last: bool,
+    valid: u32,
+    face: u32,
+    odd: bool,
+) -> Vec<Instruction> {
+    products_of(first, last, valid, ColumnOf::Counted { face, odd })
+}
+
+/// A run's lane counter set to twice `lane`, before its first column.
+fn lane_counter_set(lane: u32) -> Vec<Instruction> {
+    assert!(lane < 8);
+    let mut p = Program::with_policy(LoopPolicy::Unrolled);
+    p.loadi_bits(LReg::L7, 2 * lane);
+    p.store(LReg::L7, Format::Int32, LANE_COUNTER);
+    p.finish()
+}
+
+/// A run's lane counter moved to its next column's lane, after a column. Unmoved with
+/// [`probe_products_lane_zero`] on: every column then broadcasts its run's first.
+fn lane_counter_step() -> Vec<Instruction> {
+    let mut p = Program::with_policy(LoopPolicy::Unrolled);
+    if !PRODUCTS_LANE_ZERO.with(|r| r.get()) {
+        p.load(LReg::L7, Format::Int32, LANE_COUNTER);
+        p.iadd_imm(LReg::L7, 2, LReg::L7);
+        p.store(LReg::L7, Format::Int32, LANE_COUNTER);
+    }
+    p.finish()
+}
+
+fn products_of(first: bool, last: bool, valid: u32, column: ColumnOf) -> Vec<Instruction> {
+    use super::kernel::B_ROW;
     let mut p = Program::with_policy(LoopPolicy::Unrolled);
     let acc = |r: u32| OUT_ROW + r;
     // The tile's eight-column blocks, by their offset in a four-row group: register `k` of a
@@ -383,24 +437,41 @@ pub fn accumulate_products_of_column(
             .into_iter()
             .filter(|o| o % 4 == 0 && o % 32 < 16)
             .collect();
-        // The load holding column `col`, and its lane in each lane row.
-        let block = if col >= 16 { 16 } else { 0 } + if col % 2 == 1 { 2 } else { 0 };
-        let lane = match PRODUCTS_LANE_ZERO.with(|r| r.get()) {
-            true => 0,
-            false => (col % 16 / 2) as i32,
+        // The load holding the column, and its lane in each lane row.
+        let (face, odd) = match column {
+            ColumnOf::Fixed(col) => (col / 16, col % 2 == 1),
+            ColumnOf::Counted { face, odd } => (face, odd),
         };
-        // `L7` = `2 (lane & 7) - 2 lane`: zero only in the held lane.
-        p.loadi_bits(LReg::L7, 14);
-        p.and(LReg::LANE_X2, LReg::L7, LReg::L7);
-        if lane > 0 {
-            p.iadd_imm(LReg::L7, -2 * lane, LReg::L7);
-        }
+        let block = 16 * face + if odd { 2 } else { 0 };
+        // `held` = `2 (lane & 7) - 2 lane` (or its negation): zero only in the held lane.
+        let held = match column {
+            ColumnOf::Fixed(col) => {
+                let lane = match PRODUCTS_LANE_ZERO.with(|r| r.get()) {
+                    true => 0,
+                    false => (col % 16 / 2) as i32,
+                };
+                p.loadi_bits(LReg::L7, 14);
+                p.and(LReg::LANE_X2, LReg::L7, LReg::L7);
+                if lane > 0 {
+                    p.iadd_imm(LReg::L7, -2 * lane, LReg::L7);
+                }
+                LReg::L7
+            }
+            ColumnOf::Counted { .. } => {
+                p.loadi_bits(LReg::L6, 14);
+                p.and(LReg::LANE_X2, LReg::L6, LReg::L6);
+                p.load(LReg::L7, Format::Int32, LANE_COUNTER);
+                // `L6` = `2 lane - 2 (lane & 7)`.
+                p.isub_from(LReg::L7, LReg::L6);
+                LReg::L6
+            }
+        };
         for batch in bases.chunks(regs.len()) {
             let regs = &regs[..batch.len()];
             for (&o, &r) in batch.iter().zip(regs) {
                 p.load(r, Format::Int32, B_ROW + o + block);
             }
-            p.if_(Cond::Ne0(LReg::L7), |p| {
+            p.if_(Cond::Ne0(held), |p| {
                 for _ in 0..7 {
                     for &r in regs {
                         p.rotate_row(r, r);
@@ -997,6 +1068,215 @@ fn roles_looped(
     let loops = [unpack_loops, math_loops, pack_loops];
     let fits = (0..3).all(|t| crate::code::check(&loops[t], code[t].len() as u32).is_ok());
     fits.then_some((code, loops))
+}
+
+/// A run of a job's columns of `x` one program takes ([`roles_products_lanes`]): `count`
+/// columns of face `face`'s even (`odd` false) or odd columns, from lane `lane`, a lane apart
+/// (two columns apart).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LaneRun {
+    pub face: u32,
+    pub odd: bool,
+    pub lane: u32,
+    pub count: u32,
+}
+
+/// Consecutive tile columns `cols` (`0..32`, within one face) as [`roles_products_lanes`] runs
+/// them: the even ones, then the odd ones. Column `order[i]` is the `i`th it takes, and packs to
+/// the `i`th slot.
+pub fn lane_runs(cols: &[u32]) -> (Vec<LaneRun>, Vec<u32>) {
+    assert!(
+        !cols.is_empty() && cols.windows(2).all(|w| w[1] == w[0] + 1) && cols[cols.len() - 1] < 32,
+        "consecutive columns of a tile: {cols:?}"
+    );
+    let face = cols[0] / 16;
+    assert!(cols.iter().all(|c| c / 16 == face), "one face: {cols:?}");
+    let mut runs = Vec::new();
+    let mut order = Vec::new();
+    for odd in [false, true] {
+        let run: Vec<u32> = cols
+            .iter()
+            .copied()
+            .filter(|c| (c % 2 == 1) == odd)
+            .collect();
+        if let Some(&c) = run.first() {
+            runs.push(LaneRun {
+                face,
+                odd,
+                lane: c % 16 / 2,
+                count: run.len() as u32,
+            });
+            order.extend(run);
+        }
+    }
+    (runs, order)
+}
+
+/// GPR [`roles_products_lanes`]' unpacker steps its prior slots by.
+const PRODUCT_STEP_GPR: u32 = SLOT_GPR;
+
+/// [`roles_products`] for several columns of `x` in one kernel: each of `runs`' columns in turn
+/// takes the chunk's tile pairs (rows `rows` of the matrix's `rt`, the last of which holds
+/// `valid` rows) and, with `prior`, first the accumulator its last chunk packed. Column `i` (in
+/// the runs' order) reads its prior from, and packs to, slot `i` from `slots`. A role's work for
+/// one column is stored once and repeated (`code::Loop`), its addresses stepped from registers and
+/// its lane from [`LANE_COUNTER`], so a job's kernels are a few programs whatever its columns:
+/// a program a column, as [`roles_products`] makes them, filled the program cache (Qwen4's
+/// router, 158 programs on a unit an op at 512 rows, `docs/plans/compute-bound-prefill.md` Q9).
+/// Each column's products, adds and roundings are [`accumulate_products_of_column`]'s, in its
+/// order: bit for bit `roles_products` a column at a time.
+#[allow(clippy::too_many_arguments)]
+pub fn roles_products_lanes(
+    layout: &ProductsLayout,
+    h: usize,
+    prior: bool,
+    tiles: &[[u64; 2]],
+    rows: std::ops::Range<usize>,
+    rt: usize,
+    valid: u32,
+    runs: &[LaneRun],
+    slots: u64,
+    finish: &[Instruction],
+) -> crate::code::LoopedRoles {
+    use super::kernel::B_ROW;
+    use crate::code::Loop;
+    use crate::datapath::{
+        pack_dest_units, pack_tile_from_dst_gpr, tile_base_units, unpack_datums_to_dst_gpr,
+        TILE_DATUMS,
+    };
+    use tt_isa::backend::set_gpr;
+    assert_eq!(tiles.len(), rows.len(), "a tile pair a row");
+    assert!(!runs.is_empty() && runs.len() <= 2);
+    let per = rows.len() + prior as usize;
+    assert!(per >= 3, "a first input, a repeated middle, a last");
+    assert!(layout.w_at[h] % 16 == 0 && layout.x_at[h] % 16 == 0);
+    let columns: u32 = runs.iter().map(|r| r.count).sum();
+    let slot = tile_base_units(TILE_SLOT);
+    let set = |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(set_gpr(gpr, v).unwrap());
+    let s = layout.sems;
+
+    // Unpack: a column's prior (stepped a slot each column) and the chunk's tiles, repeated.
+    let mut unpack = thread_config();
+    unpack.extend(clear_unpacker0_adcs());
+    let mut words = ConfigWords::new();
+    tile_unpack_config(&mut words, layout.w_at[h]);
+    unpack.extend(config_program(&words));
+    if prior {
+        set(&mut unpack, PRODUCT_STEP_GPR, slot);
+        set(
+            &mut unpack,
+            PRODUCT_PRIOR_GPR,
+            tile_base_units(slots) - slot,
+        );
+    }
+    let read = |p: &mut Vec<Instruction>, gpr: u32, at: u64, row: u32| {
+        p.push(backend::wait_for_unpacker0(Before::CONFIG).unwrap());
+        p.extend(set_gpr(gpr, tile_base_units(at)).unwrap());
+        p.extend(unpack_datums_to_dst_gpr(gpr, None, TILE_DATUMS, row));
+    };
+    let column = unpack.len() as u32;
+    if prior {
+        unpack.extend(sync::take(s.consumed, Before::UNPACKER));
+        unpack.extend(unpack_datums_to_dst_gpr(
+            PRODUCT_PRIOR_GPR,
+            Some(PRODUCT_STEP_GPR),
+            TILE_DATUMS,
+            A_ROW,
+        ));
+        unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
+    }
+    for &[w, x] in tiles {
+        unpack.extend(sync::take(s.consumed, Before::UNPACKER));
+        read(&mut unpack, PRODUCT_W_GPR, w, A_ROW);
+        read(&mut unpack, PRODUCT_X_GPR, x, B_ROW);
+        unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
+    }
+    let unpack_loops = vec![Loop {
+        start: column,
+        len: unpack.len() as u32 - column,
+        count: columns,
+    }];
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+
+    // Math: each run's columns, its lane counter stepped after each.
+    let mut math = vec![state_id()];
+    let mut math_loops = Vec::new();
+    for run in runs {
+        let input = |r: usize| {
+            let v = if r + 1 == rt { valid } else { 32 };
+            accumulate_products_counted(r == 0, r + 1 == rt, v, run.face, run.odd)
+        };
+        let mut inputs: Vec<Vec<Instruction>> = Vec::with_capacity(per);
+        if prior {
+            inputs.push(products_prior());
+        }
+        inputs.extend(rows.clone().map(input));
+        assert!(
+            inputs[1..per - 1].iter().all(|p| *p == inputs[1]),
+            "a first input, a repeated middle, a last"
+        );
+        math.extend(lane_counter_set(run.lane));
+        let column = math.len() as u32;
+        let compute = |m: &mut Vec<Instruction>, n: usize| {
+            m.extend(sync::take(s.unpacked, Before::SFPU));
+            if n == 0 {
+                m.extend(sync::take(s.packed, Before::SFPU));
+            }
+            m.extend_from_slice(&inputs[n]);
+            m.extend(sync::post_after(Unit::Sfpu, s.consumed));
+        };
+        compute(&mut math, 0);
+        for count in middle_counts(per) {
+            let middle = math.len() as u32;
+            compute(&mut math, 1);
+            math_loops.push(Loop {
+                start: middle,
+                len: math.len() as u32 - middle,
+                count,
+            });
+        }
+        compute(&mut math, per - 1);
+        math.extend_from_slice(finish);
+        math.extend(sync::post_after(Unit::Sfpu, s.computed));
+        math.extend(lane_counter_step());
+        math_loops.push(Loop {
+            start: column,
+            len: math.len() as u32 - column,
+            count: run.count,
+        });
+    }
+
+    // Pack: each column's accumulator to its slot, stepped a slot each column.
+    let mut pack = vec![state_id()];
+    set(&mut pack, PACK_SLOT_GPR, slot);
+    set(
+        &mut pack,
+        OUT_GPR,
+        pack_dest_units(slots + tt_isa::dm::TILE_DATA) - slot,
+    );
+    let column = pack.len() as u32;
+    pack.extend(sync::take(s.computed, Before::PACKER));
+    pack.extend(pack_tile_from_dst_gpr(
+        OUT_GPR,
+        Some(PACK_SLOT_GPR),
+        OUT_ROW,
+    ));
+    pack.extend(sync::post_after(Unit::Packer, s.packed));
+    let pack_loops = vec![Loop {
+        start: column,
+        len: pack.len() as u32 - column,
+        count: columns,
+    }];
+    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+
+    let code = [unpack, math, pack];
+    let loops = [unpack_loops, math_loops, pack_loops];
+    for t in 0..3 {
+        if let Err(e) = crate::code::check(&loops[t], code[t].len() as u32) {
+            panic!("role {t} of a products kernel of {columns} columns: {e:?}");
+        }
+    }
+    (code, loops)
 }
 
 /// The middle inputs of [`roles_looped`]'s output, `per - 2` (none for one or two), as the
