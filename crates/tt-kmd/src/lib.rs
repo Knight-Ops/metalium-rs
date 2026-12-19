@@ -444,6 +444,23 @@ impl tt_device::HostMemory for host::HostBuffer {
 }
 
 impl Transport for Kmd {
+    /// The driver hands out windows: `tt-smi` and every other process on this card claim theirs
+    /// from it, so a window this process did not claim can be another's.
+    fn arbitrates_windows(&self) -> bool {
+        true
+    }
+
+    /// One window from the driver ([`Kmd::allocate_tlb`]), kept until this fd closes: its id is the
+    /// window's index into the configuration array.
+    fn claim_window(&mut self, kind: tt_device::tlb::WindowKind) -> tt_device::Result<u16> {
+        let r = self.allocate_tlb(kind.size())?;
+        u16::try_from(r.index).map_err(|_| tt_device::TransportError::OutOfBounds {
+            bar: kind.bar(),
+            offset: r.index as u64,
+            len: kind.size(),
+        })
+    }
+
     fn host_memory(&mut self, len: usize) -> tt_device::Result<Box<dyn tt_device::HostMemory>> {
         Ok(Box::new(self.pin_host(len)?))
     }

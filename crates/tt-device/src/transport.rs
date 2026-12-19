@@ -245,6 +245,29 @@ pub trait Transport {
         )))
     }
 
+    /// Does something outside this process hand out TLB windows -- the driver, on silicon -- so that a
+    /// [`crate::Device`] must claim each one ([`Transport::claim_window`]) rather than take any index?
+    ///
+    /// Another process's windows on the same card (`tt-smi`, which opens every card, even to reset
+    /// another) are configured through the same array. A window this process took without the
+    /// driver's knowledge can be handed to that process and retargeted under this one's shadow: every
+    /// read through it then returns another address's words until something forces a retarget
+    /// (silicon-operating-notes, 2026-12-19: four false 512-row timeouts, each just after the other
+    /// card's `tt-smi -r`). Off where nothing else exists: the simulator and the dummy.
+    fn arbitrates_windows(&self) -> bool {
+        false
+    }
+
+    /// Claim a window of `kind` from the arbiter ([`Transport::arbitrates_windows`]), for the life of
+    /// the transport: its index into the configuration array. Never called where nothing arbitrates.
+    fn claim_window(&mut self, kind: crate::tlb::WindowKind) -> Result<u16> {
+        let _ = kind;
+        Err(TransportError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "this transport does not arbitrate TLB windows",
+        )))
+    }
+
     /// Read a single dword from a BAR.
     fn bar_read32(&mut self, bar: Bar, offset: u64) -> Result<u32> {
         let mut buf = [0u8; 4];
