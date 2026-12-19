@@ -10797,8 +10797,8 @@ fn sum_products_lanes(
     units: usize,
 ) -> Result<Option<Work>> {
     use crate::sfpu::reduce::{
-        accumulate_products_of_column, finish, products_lanes_requirements, products_prior,
-        roles_products, Axis, ProductsLayout, ReduceOp,
+        finish, lane_runs, products_lanes_requirements, roles_products_lanes, Axis, ProductsLayout,
+        ReduceOp,
     };
     let n = x.cols;
     let [rt, ct] = w.grid();
@@ -10849,7 +10849,9 @@ fn sum_products_lanes(
         }
         let q = job % width;
         last_set[q] ^= 1;
-        let set = last_set[q] * lanes;
+        let slots = prior_base + (last_set[q] * lanes) as u64 * TILE_SLOT;
+        let tile_cols: Vec<u32> = cols.iter().map(|&j| (j % 32) as u32).collect();
+        let (runs, order) = lane_runs(&tile_cols);
         for (k, tiles) in chunks.iter().enumerate() {
             let h = last_half[q] ^ 1;
             last_half[q] = h;
@@ -10866,69 +10868,63 @@ fn sum_products_lanes(
                 gather.extend(span_reads(&[x.tile(r, g)], xa)?.0);
                 at.push([wa, xa]);
             }
-            for (c, &j) in cols.iter().enumerate() {
-                let slot = prior_base + (set + c) as u64 * TILE_SLOT;
-                let mut inputs = Vec::with_capacity(tiles.len() + 1);
-                if k > 0 {
-                    inputs.push(products_prior());
-                }
-                for r in tiles.clone() {
-                    let v = if r + 1 == rt { valid } else { 32 };
-                    inputs.push(accumulate_products_of_column(
-                        r == 0,
-                        r + 1 == rt,
-                        v,
-                        (j % 32) as u32,
-                    ));
-                }
-                let (code, loops) = roles_products(
-                    &layout,
-                    h,
-                    (k > 0).then_some(slot),
-                    &at,
-                    slot,
-                    &inputs,
-                    if last { &fin } else { &no_finish },
-                );
-                let scatter = if last {
-                    vec![
+            // One kernel takes all the job's columns, each from its own slot.
+            let (code, loops) = roles_products_lanes(
+                &layout,
+                h,
+                k > 0,
+                &at,
+                tiles.clone(),
+                rt,
+                valid,
+                &runs,
+                slots,
+                if last { &fin } else { &no_finish },
+            );
+            let scatter = if last {
+                order
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, &c)| {
+                        let j = 32 * g + c as usize;
                         [
-                            record::WRITE_RUN,
-                            (j * ct + col) as u32,
-                            1,
-                            slot as u32,
-                            0,
-                            0,
-                            0,
-                            0,
-                        ],
-                        ro.encode()[0],
-                        ro.encode()[1],
-                    ]
-                } else {
-                    Vec::new()
-                };
-                // The chunk's reads before its first column's kernel; its other columns' kernels
-                // read what is there. Blocks alternate their halves as a group's must; the reads'
-                // half is the chunk's, which the last chunk's kernels did not read.
-                steps.extend([
-                    Step::List {
-                        what: "products gather",
-                        entries: if c == 0 { gather.clone() } else { Vec::new() },
-                    },
-                    Step::Kernel {
-                        roles: Arc::new(code),
-                        init: layout.init.clone(),
-                        mop: Box::new([None; 3]),
-                        loops: Arc::new(loops),
-                        half: Some(((steps.len() / 3) % 2) as u8),
-                    },
-                    Step::List {
-                        what: "products scatter",
-                        entries: scatter,
-                    },
-                ]);
-            }
+                            [
+                                record::WRITE_RUN,
+                                (j * ct + col) as u32,
+                                1,
+                                (slots + i as u64 * TILE_SLOT) as u32,
+                                0,
+                                0,
+                                0,
+                                0,
+                            ],
+                            ro.encode()[0],
+                            ro.encode()[1],
+                        ]
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // Blocks alternate their halves as a group's must; the reads' half is the chunk's,
+            // which the last chunk's kernel did not read.
+            steps.extend([
+                Step::List {
+                    what: "products gather",
+                    entries: gather,
+                },
+                Step::Kernel {
+                    roles: Arc::new(code),
+                    init: layout.init.clone(),
+                    mop: Box::new([None; 3]),
+                    loops: Arc::new(loops),
+                    half: Some(((steps.len() / 3) % 2) as u8),
+                },
+                Step::List {
+                    what: "products scatter",
+                    entries: scatter,
+                },
+            ]);
         }
         jobs.push(steps);
     }
