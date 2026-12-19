@@ -550,8 +550,36 @@ impl DramAlloc {
         let slots = bytes.div_ceil(TILE_SLOT).max(1);
         let len = slots * TILE_SLOT;
         let Some((&at, &free)) = self.free[channel].iter().find(|(_, &l)| l >= len) else {
+            // Name what is free, so a refusal says whether the channel is full or only cut up:
+            // its free map (runs of 1 MiB or more, by offset), and every channel's free bytes and
+            // largest run, for whether another channel had room.
+            let total: u64 = self.free[channel].values().sum();
+            let largest = self.free[channel].values().max().copied().unwrap_or(0);
+            let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+            let (big, small): (Vec<_>, Vec<_>) =
+                self.free[channel].iter().partition(|(_, &l)| l >= 1 << 20);
+            let runs: Vec<String> = big
+                .iter()
+                .map(|(&at, &l)| format!("{:.1}+{:.1}", mib(at), mib(l)))
+                .collect();
+            let channels: Vec<String> = self
+                .free
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let free: u64 = f.values().sum();
+                    let largest = f.values().max().copied().unwrap_or(0);
+                    format!("{i}: {:.1}/{:.1}", mib(free), mib(largest))
+                })
+                .collect();
             return Err(TensorError::Shape(format!(
-                "no {len} contiguous bytes left on channel {channel}"
+                "no {len} contiguous bytes left on channel {channel}: {total} free, largest block {largest}; \
+                 its free runs of 1 MiB or more (offset+length MiB): [{}], and {} smaller ({:.1} MiB); \
+                 by channel (free/largest MiB): [{}]",
+                runs.join(", "),
+                small.len(),
+                mib(small.iter().map(|(_, &l)| l).sum()),
+                channels.join(", ")
             )));
         };
         self.free[channel].remove(&at);
@@ -10804,8 +10832,8 @@ fn sum_products_lanes(
     units: usize,
 ) -> Result<Option<Work>> {
     use crate::sfpu::reduce::{
-        accumulate_products_of_column, finish, products_lanes_requirements, products_prior,
-        roles_products, Axis, ProductsLayout, ReduceOp,
+        finish, lane_runs, products_lanes_requirements, roles_products_lanes, Axis, ProductsLayout,
+        ReduceOp,
     };
     let n = x.cols;
     let [rt, ct] = w.grid();
@@ -10856,7 +10884,9 @@ fn sum_products_lanes(
         }
         let q = job % width;
         last_set[q] ^= 1;
-        let set = last_set[q] * lanes;
+        let slots = prior_base + (last_set[q] * lanes) as u64 * TILE_SLOT;
+        let tile_cols: Vec<u32> = cols.iter().map(|&j| (j % 32) as u32).collect();
+        let (runs, order) = lane_runs(&tile_cols);
         for (k, tiles) in chunks.iter().enumerate() {
             let h = last_half[q] ^ 1;
             last_half[q] = h;
@@ -10873,69 +10903,63 @@ fn sum_products_lanes(
                 gather.extend(span_reads(&[x.tile(r, g)], xa)?.0);
                 at.push([wa, xa]);
             }
-            for (c, &j) in cols.iter().enumerate() {
-                let slot = prior_base + (set + c) as u64 * TILE_SLOT;
-                let mut inputs = Vec::with_capacity(tiles.len() + 1);
-                if k > 0 {
-                    inputs.push(products_prior());
-                }
-                for r in tiles.clone() {
-                    let v = if r + 1 == rt { valid } else { 32 };
-                    inputs.push(accumulate_products_of_column(
-                        r == 0,
-                        r + 1 == rt,
-                        v,
-                        (j % 32) as u32,
-                    ));
-                }
-                let (code, loops) = roles_products(
-                    &layout,
-                    h,
-                    (k > 0).then_some(slot),
-                    &at,
-                    slot,
-                    &inputs,
-                    if last { &fin } else { &no_finish },
-                );
-                let scatter = if last {
-                    vec![
+            // One kernel takes all the job's columns, each from its own slot.
+            let (code, loops) = roles_products_lanes(
+                &layout,
+                h,
+                k > 0,
+                &at,
+                tiles.clone(),
+                rt,
+                valid,
+                &runs,
+                slots,
+                if last { &fin } else { &no_finish },
+            );
+            let scatter = if last {
+                order
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, &c)| {
+                        let j = 32 * g + c as usize;
                         [
-                            record::WRITE_RUN,
-                            (j * ct + col) as u32,
-                            1,
-                            slot as u32,
-                            0,
-                            0,
-                            0,
-                            0,
-                        ],
-                        ro.encode()[0],
-                        ro.encode()[1],
-                    ]
-                } else {
-                    Vec::new()
-                };
-                // The chunk's reads before its first column's kernel; its other columns' kernels
-                // read what is there. Blocks alternate their halves as a group's must; the reads'
-                // half is the chunk's, which the last chunk's kernels did not read.
-                steps.extend([
-                    Step::List {
-                        what: "products gather",
-                        entries: if c == 0 { gather.clone() } else { Vec::new() },
-                    },
-                    Step::Kernel {
-                        roles: Arc::new(code),
-                        init: layout.init.clone(),
-                        mop: Box::new([None; 3]),
-                        loops: Arc::new(loops),
-                        half: Some(((steps.len() / 3) % 2) as u8),
-                    },
-                    Step::List {
-                        what: "products scatter",
-                        entries: scatter,
-                    },
-                ]);
-            }
+                            [
+                                record::WRITE_RUN,
+                                (j * ct + col) as u32,
+                                1,
+                                (slots + i as u64 * TILE_SLOT) as u32,
+                                0,
+                                0,
+                                0,
+                                0,
+                            ],
+                            ro.encode()[0],
+                            ro.encode()[1],
+                        ]
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // Blocks alternate their halves as a group's must; the reads' half is the chunk's,
+            // which the last chunk's kernel did not read.
+            steps.extend([
+                Step::List {
+                    what: "products gather",
+                    entries: gather,
+                },
+                Step::Kernel {
+                    roles: Arc::new(code),
+                    init: layout.init.clone(),
+                    mop: Box::new([None; 3]),
+                    loops: Arc::new(loops),
+                    half: Some(((steps.len() / 3) % 2) as u8),
+                },
+                Step::List {
+                    what: "products scatter",
+                    entries: scatter,
+                },
+            ]);
         }
         jobs.push(steps);
     }
@@ -15376,6 +15400,42 @@ mod by_column_tests {
         assert_eq!(after, before, "the refused grid gave back its first column");
         assert_eq!(a.narrow_next, at, "a refused grid moves no start");
         a.free(&filler);
+    }
+
+    /// A trace stream refused its one contiguous block names the channel's free total and its
+    /// largest block, so a refusal says whether the channel is full or only cut up (Inkling's
+    /// 1,024-row chunk, 2026-12-19: "no 153699520 contiguous bytes left on channel 0" said neither).
+    #[test]
+    fn a_refused_stream_block_names_what_the_channel_has_free() {
+        let mut a = DramAlloc::new(&Dram::FULL);
+        let total = a.free[0].values().sum::<u64>();
+        let first = a.alloc_on(0, 4 * TILE_SLOT).unwrap();
+        let _middle = a.alloc_on(0, 4 * TILE_SLOT).unwrap();
+        a.free(&first);
+        // Free: the first 4 slots, then everything after the middle block. Ask for more than the
+        // larger run but less than both together: cut up, not full.
+        let largest = total - 8 * TILE_SLOT;
+        let free = total - 4 * TILE_SLOT;
+        let ask = largest + TILE_SLOT;
+        let e = a.alloc_on(0, ask).unwrap_err().to_string();
+        assert!(
+            e.contains(&format!("{free} free, largest block {largest}")),
+            "{e}"
+        );
+        // Its free map: the 4 slots before the middle block are under 1 MiB, the tail after it a
+        // run of its own; and every channel's free bytes and largest run.
+        let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+        let tail = format!("{:.1}+{:.1}", mib(8 * TILE_SLOT), mib(largest));
+        assert!(e.contains(&format!("[{tail}], and 1 smaller")), "{e}");
+        let channels = (0..a.free.len())
+            .filter(|i| e.contains(&format!("{i}: ")))
+            .count();
+        assert_eq!(channels, a.free.len(), "every channel named: {e}");
+        assert_eq!(
+            a.free[0].values().sum::<u64>(),
+            free,
+            "a refusal takes nothing"
+        );
     }
 }
 
