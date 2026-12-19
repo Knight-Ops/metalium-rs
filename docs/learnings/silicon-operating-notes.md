@@ -933,6 +933,7 @@ forces a retarget.
   that does not arbitrate, collides: the second handle is given the held index, retargets it, and the read returns the
   other tile's word (1.39 s). Both PASS, run 1797647419; `step12_mnist`'s single-card tests on the fix 7/7
   (1797647426, 1797647431, 1797647437).
+- **After the fix (main `88a53ca0`, card 0, 2026-12-19):** 512-row Qwen4 chunks (4 layers) ran clean twice: prefills of 1,016 and 2,040 tokens (bench `1797648979`, 0 did-not-finish) and a profiled 504-token run (`1797649586`, 177.5 ms chunk, PASS). The 512-row hold is lifted.
 - **Until a build has the fix:** never `tt-smi -r` one card while the other runs a job (`/mnt/nvme/tt-lock.sh`'s
   rules: reset only under `all`).
 
