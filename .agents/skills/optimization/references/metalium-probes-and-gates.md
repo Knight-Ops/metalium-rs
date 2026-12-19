@@ -75,6 +75,18 @@ cargo xtask bench-diff target/silicon/bench/<before>.jsonl target/silicon/bench/
 
 ---
 
+### Screening on a few layers (`TT_GEN_LAYERS=n`)
+
+`inkling_traced_generation` and `qwen4_traced_generation` take `TT_GEN_LAYERS=n`: the model's first `n` layers at the
+real cache and chunk (`TT_GEN_MAX_LEN`, `TT_GEN_CHUNKS`), where a whole-model run takes half an hour or more.
+
+- It runs the fewest prefixes that tell the kinds of layer apart (Inkling `6`: 1, 5 and 6 layers, the sixth a
+  full-attention one; Qwen4 `4`: 1, 2, 3 and 4) and solves for ms a layer by kind and the ms outside the layers
+  (`tt_tests::layer_screen`). Inkling runs 1 to 6 layers so: a model stops before its loop or contains it.
+- **It screens a change and never replaces the whole model's number.** A few layers' programs fit a unit's program cache
+  where the whole model's are paged or refused, and they leave L1 and GDDR the whole model does not. Inkling's looped
+  layers also take messages that its first six do not.
+
 ## 5. Mandatory Verification Gates Before Landing
 
 Choose every gate touched by your change:

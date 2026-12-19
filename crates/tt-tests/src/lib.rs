@@ -11,6 +11,7 @@ pub mod burn_device;
 pub mod data;
 pub mod flash_oracle;
 pub mod harness;
+pub mod layer_screen;
 pub mod matrix_unit;
 pub mod mnist;
 #[cfg(feature = "silicon")]
