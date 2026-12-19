@@ -109,6 +109,9 @@ A BF16 `A` is now no slower than an FP32 one at any `m`, so native BF16 arithmet
   (0.52 ms a row, ~4.2 s at 8k, estimate). R0 is merged and measured: 8k in 42.34 s against 50.06 (-15.4%, 2026-12-19).
   The card runs 2.4x over the estimate, so R1-R4 leave 12-15 s at 2,048 rows unless that gap closes (§4.4). R6, the
   experts' products at BF16 `A` and HiFi2, is a spec and waits for `step382`.
+- [ ] **What one read costs the mover** ([mover-read-cost.md](mover-read-cost.md), spec 2026-12-19). B spends ~250 cycles of software on
+  each 64-byte face row or tile; a bare loop issues one in ~100. Modelled worth: 4.7-6.5 s at 8k on row selects and gathers, time that row
+  layout also attacks. Phase 0, a card-0 microbenchmark, is written and waits for approval: it says whether the card's GDDR can serve that rate.
 - [ ] **Row layout for row-routed activations** ([row-layout.md](row-layout.md), spec 2026-12-19, awaiting the
   owner's approval; no card time until approved). Movement-only ops are 37% of Inkling's 128-row chunk and 49% of
   Qwen4's, read as 64 B face rows at ~30 GB/s. Row-indexed steps (MoE dispatch and combine, band bias) cost 0.73-0.91 ms

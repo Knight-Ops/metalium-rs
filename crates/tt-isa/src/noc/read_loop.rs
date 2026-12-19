@@ -45,6 +45,8 @@ pub const STALLS: u64 = CONTROL + 0x40;
 pub const USABLE: u64 = CONTROL + 0x44;
 pub const ME_X: u64 = CONTROL + 0x48;
 pub const ME_Y: u64 = CONTROL + 0x4C;
+/// Host -> image, for [`mode::TABLE_LOOP`]: times each repetition issues the table. Not 0.
+pub const PASSES: u64 = CONTROL + 0x50;
 /// Image -> host: cycles per repetition, one word each.
 pub const CYCLES: u64 = CONTROL + 0x100;
 /// Image -> host: the wrapping sum of the destination window's words after each
@@ -74,6 +76,9 @@ pub mod mode {
     /// `noc::issue_dram_on` with each request loaded from [`super::TABLE`]: the
     /// thinnest possible interpreter, a replay of encoded requests.
     pub const TABLE: u32 = 2;
+    /// [`TABLE`] issued [`super::PASSES`] times a repetition: long enough that many tiles started
+    /// one after another by the host read at once (`silicon_probe_read_cost`).
+    pub const TABLE_LOOP: u32 = 4;
     /// The mover's own per-entry work, without its list loop or `exec`: each
     /// request is `Entry::decode`d from a list entry in [`super::TABLE`] (the
     /// shipped format, `op::READ`), checked once as a `DramMove`, and issued as

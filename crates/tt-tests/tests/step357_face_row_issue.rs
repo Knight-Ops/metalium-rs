@@ -423,6 +423,31 @@ fn measure<T: tt_device::Transport>(s: &mut Session<T>, path: Path, c: &Case) ->
     [median(queued), median(total), traced]
 }
 
+/// The same two paths with one unit reading: whether a face row costs its mover's work (the same
+/// here as over the grid) or the card's GDDR under 120 units of 64-byte reads (dearer there).
+/// `docs/plans/mover-read-cost.md`, phase 0.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "measurement, silicon only: the simulator's time is not the card's"
+)]
+fn face_row_cost_on_one_unit() {
+    with_session(TileChoice::Count(1), |s| {
+        assert_eq!(s.tiles().len(), 1);
+        for pick in [Pick::TileRows, Pick::Scattered] {
+            let c = case(s, 1024, 1024, pick);
+            for path in [Path::Gather, Path::Select] {
+                let [_, _, traced] = measure(s, path, &c);
+                println!(
+                    "MEASURE step357 one unit {}",
+                    line(path, "traced", &c, traced, 1)
+                );
+            }
+            free_case(s, c);
+        }
+    });
+}
+
 fn line(path: Path, mode: &str, c: &Case, us: f64, units: usize) -> String {
     let fr = c.face_rows() as f64;
     format!(

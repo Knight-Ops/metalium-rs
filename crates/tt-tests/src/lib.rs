@@ -16,6 +16,7 @@ pub mod mnist;
 #[cfg(feature = "silicon")]
 pub mod pipeline_meter;
 pub mod plan;
+pub mod read_loop;
 pub mod reference_cache;
 #[cfg(not(feature = "silicon"))]
 pub mod topology;
