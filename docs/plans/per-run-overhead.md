@@ -234,6 +234,7 @@ the slowest unit's saving equals δ in all but a handful of runs.
 
 - All three are generic: per run, per pair, per barrier. None depends on a model.
 - Read-in-place (§5) removes up to 14% of runs, which scales each lever down by as much.
+- How many runs a step needs at all, and the run-count levers ranked against these, is §9.
 
 ### A. NC arrives at the barrier itself
 
@@ -443,3 +444,139 @@ the performance contract stated. Inkling on two cards (BFP8), Qwen4 on two cards
 | **P0b's parts today** | The release meter is from 2026-12-09 (one card, BFP4, 2,979 runs) | §6's release run refreshes them |
 | **Whether consecutive pairs' CBs alias in L1** | Matters for H. Not checked against the L1 planner's placement | Read at implementation |
 | **How much of "data" is stamps** | 1,454 unmatched stamps a replay land there | — |
+
+## 9. Run count by cause (phase 2, 2026-12-19)
+
+The levers in §3 cut what each run costs. This section asks how many runs a step needs at all. It ranks the
+run-count levers (read-in-place, glue fusion) against A, B and H.
+
+### 9.1 Sources
+
+| Model | Source | Runs | Spans |
+|---|---|---|---|
+| Inkling 2 Mini | `cargo xtask plan` on dummy cards, `TT_SECTIONS=1`, at the profile's configuration (main `65a6345c`, `TT_TOPOLOGY=tp:0,1`, BFP8, `Step(64)`, `--blocks none`) | **2,450**: one for one with profile `1797655780`'s runs (labels and lists all equal on the 795 covered) | Covered runs: the profile's own. The rest: the median of the same op's covered spans, scaled so the step sums to the card's 62.5 ms (×0.79) |
+| Qwen4 | The 4-layer proxy `1797630001` (all 258 runs covered). Per-layer figures use its 245 layer runs (runs 7-251) | — | ×10 for 40 layers. Qwen4 on main has no sections, so this table is by kind and by pattern |
+
+Each op has a kind:
+- **Product:** a product of any kind, attention's products, the delta rule.
+- **Norm:** `rms_norm`, `tt_l2_clip`.
+- **Reduce:** mean or sum over a dimension, softmax, top-k, argmax.
+- **Gather:** select, scatter, mask fill.
+- **Copy:** expand, reshape, cat, repeat, flip, the conv state shift.
+- **Element-wise:** everything else.
+
+A run takes the kind of its highest-ranked op, in this order: exchange, product, norm, reduce, gather, element-wise,
+copy. "Copy" therefore means a run made only of copies. The scripts are `allruns.py` and `runkinds.py` in the
+session's `scripts/`.
+
+### 9.2 Inkling 2 Mini: 2,450 runs a step, 48 layer visits (51 a visit)
+
+| Kind | Runs | % | A visit | Ops | Span ms | Removed by read-in-place | Left |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| Product | 1,225 | 50% | 25.5 | 2,775 (1,505 of them products) | 47.4 | 0 | 1,225 |
+| Exchange (TP) | 48 | 2% | 1.0 | 48 | 0.7 | 0 | 48 |
+| Norm (`rms_norm`, `tt_l2_clip`) | 604 | 25% | 12.6 | 1,118 | 8.3 | 0 | 604 |
+| Element-wise | 202 | 8% | 4.2 | 406 | 2.8 | 0 | 202 |
+| Reduce | 3 | 0% | — | 3 | 0.2 | 0 | 3 |
+| Copy only | 368 | 15% | 7.7 | 387 | 3.1 | R1: 6. **R3 (`cat` as views): 362** | 0 |
+| **All** | 2,450 | | 51 | 4,737 | 62.5 | 368 | 2,082 |
+
+**By section:**
+
+| Section | Runs | Product | Norm | Element-wise | Copy | Exchange |
+|---|--:|--:|--:|--:|--:|--:|
+| attn.in | 572 | 266 | 187 | 0 | 119 | 0 |
+| attn.qkv | 435 | 116 | 191 | 32 | 96 | 0 |
+| mlp.in | 360 | 144 | 144 | 0 | 72 | 0 |
+| experts | 264 | 168 | 0 | 48 | 0 | 48 |
+| attn.bias | 192 | 144 | 48 | 0 | 0 | 0 |
+| router | 144 | 144 | 0 | 0 | 0 | 0 |
+| attn.conv | 96 | 0 | 0 | 48 | 48 | 0 |
+| attn.out | 96 | 48 | 0 | 48 | 0 | 0 |
+| attn.scores | 96 | 96 | 0 | 0 | 0 | 0 |
+| messages, kv_write, mlp.out, norm, head, final, none | 195 | 99 | 34 | 26 | 34 | 0 |
+
+**A looped visit** (runs 523-560 of the plan), 38 runs:
+
+| Section | Runs | What they are |
+|---|--:|---|
+| attn.in | 4 | The attention residual over earlier layers: a `cat` of the layer outputs, the query product with its softmax on one unit, the mix product, an `rms_norm` |
+| attn.qkv | 9 | q, k and v each their own product, l2 clip, conv shift and `cat`; then the norm and the cache scatter |
+| attn.kv_write | 1 | |
+| attn.bias | 4 | Products on 2-13 units |
+| attn.scores | 2 | |
+| attn.out | 2 | |
+| attn.conv | 2 | |
+| mlp.in | 5 | The same residual mix as attn.in, plus a second norm |
+| router | 3 | |
+| experts | 6 | Including the TP exchange |
+
+Earlier visits carry more `attn.in` products (`float_matmul + tt_chain + float_matmul + float_tanh + ...`).
+
+### 9.3 Qwen4: ~61 runs a layer (245 in 4 layers; 3 DeltaNet + 1 attention)
+
+| Kind | Runs (4 layers) | A layer | Span ms (4 layers) | Removed by read-in-place | Left |
+|---|--:|--:|--:|--:|--:|
+| Product | 68 | 17 | 3.49 | 0 | 68 |
+| Reduce | 44 | 11 | 1.33 | 0 | 44 |
+| Element-wise | 88 | 22 | 1.35 | 0 | 88 |
+| Norm | 13 | 3.3 | 0.21 | 0 | 13 |
+| Copy only | 32 | 8 | 0.37 | **R1: 29** (reshape, expand), R3: 3 | 0 |
+| **All** | 245 | 61 | 6.76 | 32 | 213 |
+
+- **Most labels are glue, from the hyper-connections** (`qwen4/hyper.rs`).
+- Every block read is a grouped RMSNorm composed from Burn primitives (`GroupedNorm::forward` below 32 rows):
+  a reshape, `x·x`, `mean_dim`, `add_scalar`, `sqrt`, `recip`, `mul`, a reshape back, `mul` by `1 + w`.
+- The mix that follows adds `silu`/`sigmoid` around two small products, a `mean_dim` over the streams, and the
+  injection weights.
+- In the trace that is runs of `float_mean_dim` alone (19 in 4 layers), the norm chain (12), `float_mul` alone (44)
+  and `float_reshape` alone (27). They are separate runs because each reshape or reduction moves data between units.
+
+### 9.4 Which runs go, and what is left
+
+Per removed run, a step saves that run's fixed cost but not its work. The smallest runs' outside-data cost is 6.2 µs
+on Inkling and 5.3 on Qwen4 (§2.2, profile image), so about **5-6 µs shipped**. The removed runs' own spans cap
+it.
+
+| Lever | Inkling runs | Inkling ms a step | Qwen4 runs a step (×10) | Qwen4 ms a step |
+|---|--:|--:|--:|--:|
+| R1, zero strides and tile-aligned views | 6 | ~0.03 | **~290** | **1.5-1.7** (spans cap 3.5) |
+| R2, row-tile records (select by index, non-aligned relayouts) | 0 whole runs; entries inside runs only | ~0 for run count | 0 | ~0 for run count |
+| R3, `cat` as a list of views | **362** | **1.8-2.2** (spans cap 3.1) | ~30 | 0.15-0.18 |
+| Copy ops inside runs that stay (pairs, not runs) | 222 | 0.1-0.2 (H's per-pair cost) | ~180 | 0.1-0.2 |
+| M1, adjacent element-wise/norm runs on the same units | 12 | 0.06 | ~80 | 0.4-0.5 |
+| **M2, each chain of glue runs between two products fused into one run** (Q7's chain fusion with the reductions and broadcasts inside one op, on as few units as decode's `[1, hidden]` needs) | **−248** (809 glue runs in 561 chains, 1.44 a chain) | **1.2-1.5** | **~−1,080** (145 glue in 37 chains a 4-layer block, 3.9 a chain) | **5.4-6.5** |
+| What is left after R1-R3 and M2 | **1,834** (38 a visit): 1,273 product/exchange + 561 glue | | **~1,060** (26 a layer): 17 product + 9 glue a layer | |
+
+- **R1 and R2 do little for Inkling's decode.** Its copies are `cat`s (R3); its expands are already folded into
+  products' lists.
+- **For Qwen4, R1 plus the hyper-connection glue are the run-count levers.** A native grouped `rms_norm` would turn
+  each composed norm's ~5 runs (`mean_dim`, the chain, `mul`, reshape, `mul`) into one or two. Inkling's
+  `rms_norm` already is that op.
+- **M2 is an upper bound.** It assumes a fuser takes reductions and broadcasts inside one op, which today's chain
+  fuser does only for row sums (`chain::SUM_ROWS`). The barriers between glue runs exist because their data crosses
+  units.
+
+### 9.5 Against a GPU decoder
+
+A GPU decoder runs about 10-20 kernels a layer (fused QKV, norm in the residual add, fused activations, grouped
+experts). That figure is from the coordinator's brief, not measured here. Per layer visit, the gap comes from:
+
+| Cause | Inkling runs a visit | Qwen4 runs a layer | A GPU stack's answer | Here |
+|---|--:|--:|---|---|
+| Products, one per weight read, dependent chains | 25.5 (31 products) | 17 | About the same count, but q/k/v and gate/up as one GEMM each, and experts grouped | Products sharing an input as one op is a fuser's job (Inkling's q/k/v chain: 9 runs a visit, ~3 as one product with a per-head epilogue: −6 a visit, −290 a step, ~1.5 ms) |
+| Norms as their own runs | 12.6 | 3.3 (+ the composed ones in reduce/element-wise) | Fused into the residual add or the next GEMM's prologue | A norm's row reduction spans units, so it ends in a barrier. Folding `1/rms` into the next product's epilogue (gamma into the weights) is an order change: performance contract only (ADR 0008) |
+| Copies | 7.7 | 8 | None: strided views | R1-R3 |
+| Element-wise and reduce glue | 4.2 | 33 | Epilogues and fused kernels | M2 (Q7) |
+| TP exchange | 1 | 1 | All-reduce kernel | Same |
+
+**Ranking against §3** (ms a step, estimates):
+
+| Model | 1st | 2nd | 3rd | Then |
+|---|---|---|---|---|
+| **Inkling** | R3 1.8-2.2 | A + B + H 1.4-2.4 | M2 1.2-1.5 | Fused q/k/v ~1.5 |
+| **Qwen4** | **M2 (hyper-connection glue fused, or a native grouped norm) 5.4-6.5** | R1 1.5-1.7 | A + B + H 1.6-2.7 | — |
+
+- Every run removed also removes its share of A and B. After R and M2, A and B on Qwen4 shrink to ~43% of §3's
+  figures (1,060 runs), and on Inkling to ~75% (1,834).
+- H is about pairs, not runs, and keeps most of its value where fusion leaves the pairs inside runs.
