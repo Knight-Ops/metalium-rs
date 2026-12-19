@@ -1040,3 +1040,18 @@ streaming scheduler.
 - **Next:** an all-gather through the coordinator. Each unit sends one unicast `WRITE_L1` of its slice plus a
   credit; the coordinator sends one multicast of the whole row with the release. Predicted ~4-6 µs a hop. The
   kill line is unchanged.
+
+**Verdict on design 1, and the one retry (coordinator, 2026-12-19):**
+- **The kill line fired on handoff design 1:** 72 concurrent grid multicasts, ~200 µs a hop.
+- **The structure's terms held:** streamed compute 112 µs against the 106 µs bytes term, and 3.8 µs a hop with
+  the weights in L1.
+- **One retry, design 2, under the same kill line and decided by that run.** No third design unless design 2's
+  own probes point at a specific new cause.
+- **The card job also measures:**
+  - one unit's grid multicast alone, then 8, 24 and 72 at once: is design 1's cost linear in concurrency, as
+    the serialisation hypothesis says?
+  - design 2's gather (72 unicasts converging on the coordinator, its incast) apart from its release multicast;
+  - design 2b, a two-level gather (per-row gatherers, then the coordinator), in case the incast serialises too.
+- **At model scale:** today's trace pays 21.4 µs a hop on this chain, and the structure's compute floor is
+  3.8-14 µs a hop. **§12's decode floor stands only if the handoff gets to a few µs.** At ~25 hops a visit, every
+  µs of handoff adds ~1.2 ms to an Inkling step.
