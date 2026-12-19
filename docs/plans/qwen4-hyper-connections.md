@@ -16,8 +16,9 @@ The source is the dummy plan `cs-c256-l2048`: main `64b37a96`, `tp:0,1`, 40 laye
 | **Together** | 1,920 | **61.1 ms (20.1%)** | 19.0 GB | 6.4 GB |
 
 The residual is 4 streams of 2,048 features. At 256 rows a stream set `x` is `[256, 8192]` F32, 8.4 MB. The
-low-rank width `R` is 256 (`QWEN4_35B_A3B.hc_lowrank`), and the weights are F32 (`hyper.rs`: "computed in F32, as the
-reference's F32 model does").
+low-rank width `R` is 256 (`QWEN4_35B_A3B.hc_lowrank`). The arithmetic is F32 (`hyper.rs`: "computed in F32, as the
+reference's F32 model does"): the activations `x`, `xn`, `m` are F32. The products' weights are BFP8 in the plan
+(its block questions' route is `Fp32 x Bfp8`), so `down`'s 8192 × 256 weight is 2.2 MB.
 
 **One read, as planned** (`attn.in`, 15 ops, ~625 µs):
 
@@ -26,7 +27,7 @@ reference's F32 model does").
 | `GroupedNorm::forward`, sliced: per stream `x²`, mean, `rsqrt`, scale | 9 | ~139 µs | 36 MB | four column slices, each a pass |
 | `Tensor::cat(normed, 2)` | 1 | 37 µs | 6.4 MB | a repack that grows with rows |
 | `* (1 + w)` (the `add_scalar(1.0)` runs on every call) | 1 | 59 µs | 17 MB | |
-| `down(xn) / S`, `silu` (K-block product, 64 units) | 1 | **189 µs** | **88 MB** | `B` (8192×256 F32, 8.4 MB) re-read per 32-row block |
+| `down(xn) / S`, `silu` (K-block product, 64 units) | 1 | **189 µs** | **88 MB** | `A` (`xn`, 8.4 MB F32) read once per output column tile (×8), `B` (2.2 MB BFP8) once per row tile (×8) |
 | `up(m)` (R → 8192) | 1 | 51 µs | 12 MB | writes 8.4 MB |
 | `sigmoid(up) * xn` | 1 | 98 µs | 26 MB | writes 16.8 MB |
 | Mean of the 4 slices, `/S`, `inject(xn)`, `sigmoid`, `*2` | 1 | 51 µs | 19 MB | `inject` is fused here, across 120 units |
@@ -34,8 +35,8 @@ reference's F32 model does").
 **One write** (`attn.out`, 9 ops, ~133 µs): `y * w_s` for each of 4 streams (4 SFPU ops plus 4 tiny repacks of
 `w`'s column), `Tensor::cat(injection, 2)` (28 µs, 8.4 MB written) and `x + …` (59 µs).
 
-A floor for the pair, at about 300 GB/s a card: one read moves `x` once (8.4 MB) and the weights once (~17 MB F32,
-~8.5 MB BF16), and writes 2.1 MB, so about 60–90 µs. One write reads `x` and `y` and writes `x`, about 19 MB, so about
+A floor for the pair, at about 300 GB/s a card: one read moves `x` once (8.4 MB) and the weights once (~4.5 MB BFP8),
+and writes 2.1 MB, so about 50–60 µs. One write reads `x` and `y` and writes `x`, about 19 MB, so about
 65 µs. That is ~12 ms a chunk for all 160, against 61 ms today.
 
 ## The steps: two batches by contract
@@ -45,20 +46,16 @@ batch is then checked by one sectioned dummy plan at the same conditions.
 
 ### Batch 1: today's arithmetic as far as it goes
 
-1. **(b0) `down` reads its weight once a chunk. This is the architectural step.**
-   - **Today:** `down` is `[rows, 8192] × [8192, 256]` F32. `K` does not fit one chunk, so with no block answer (the
-     dummy plans' `--blocks none`, the bench's `TT_MATMUL_BLOCK=auto`) it takes `Schedule::KBlocks`: one output tile a
-     job, `K` in blocks, partials through GDDR. On 64 units each job reads its tile row of `A` and its tile column of
-     `B`. So `A` is read once per output column tile (×8), and `B`, 8.4 MB, once per output row tile (×rows / 32).
-   - **The problem:** that is per row, so a bigger chunk does not shrink it. At 256 rows it is 88.1 MB against 16.8 MB
-     ideal (5.2×). At 1,024 rows it is ~540 MB against ~42 MB.
-   - **The fix:** a split-`K` job over the whole output. A unit holds `B[K-slice, all 256 columns]` (8192 / 64 = 128
-     rows × 256 F32, 128 KB of L1) and `A[all rows, K-slice]`; the partials combine (16 `K` blocks: 16 × the output).
-     Alternatively a `BlockStream` answer with `B` pulled (`Reuse::Pull`). Either is a matmul-schedule change, and
-     the same pattern re-reads `deltanet.in`'s and `deltanet.out`'s weights ~6–10× (a separate item: dense products
-     at prefill shapes read each operand once).
-   - **Predicted:** ~189 → ~55 µs a read at 256 rows (−11 ms a chunk). At 1,024 rows ~1.16 → ~0.16 ms a read
-     (−80 ms a chunk).
+1. **(b0), replaced by R3 (`docs/plans/operand-reuse.md`, dense products read each operand once).**
+   - **Today:** `down` is `[rows, 8192] × [8192, 256]`, `A` F32 and `B` BFP8. `K` does not fit one chunk, so with no
+     block answer (the dummy plans' `--blocks none`, the bench's `TT_MATMUL_BLOCK=auto`) it takes `Schedule::KBlocks`:
+     one output tile a job, `K` in blocks, partials through GDDR. `A` (8.4 MB) is read once per output column tile
+     (×8), and `B` (2.2 MB) once per output row tile (×rows / 32). Modelled: 8.4 × 8 + 2.2 × 8 = 85 MB against the
+     plan's 88.1.
+   - **The excess is `A`'s, and it is not hyper's alone:** `deltanet.in` (A × ~65 column groups) and `deltanet.out`
+     (A × ~22) re-read `A` the same way. That is the R3 item, whose options are a BF16 `A` (ADR 0006's inference
+     default), `A` read once and shared across its column groups, and split-`K` for `K ≫ N` like `down`. It is
+     priced there, not here.
 2. **(a) The norm as one op, its scale computed at load.**
    - Grouped RMSNorm (branch `grouped-norm`, `115e73e3`, gate `step359`) on the prefill path, with `1 + w` computed
      once at load. That removes the 9 slice ops, the `cat` and the scale's pass, for one pass.
@@ -75,9 +72,9 @@ batch is then checked by one sectioned dummy plan at the same conditions.
 
 ### Batch 2: a rounding change, with its agreement run
 
-5. **(b) `xn` and the weights in BF16 for the products.** This halves `A` and the weights. It is gated by Qwen4's
-   agreement thresholds on two cards (shared with #114's agreement run) and by the op's derived bound against
-   burn-flex in F32. **Predicted:** a further −4 to −6 ms at 256 rows, after (b0).
+5. **(b) `xn` in BF16 for the products** (the weights are BFP8 already). This halves `A`, the operand the products
+   re-read. It is gated by Qwen4's agreement thresholds on two cards (shared with #114's agreement run) and by the
+   op's derived bound against burn-flex in F32. It folds into R3's option (1), a BF16 `A` for every dense projection.
 
 ### Held: (e)
 
@@ -90,11 +87,12 @@ batch is then checked by one sectioned dummy plan at the same conditions.
 | | ms a row, 256-row chunks | ms a row, 1,024-row chunks | an 8,192-token prefill at 1,024 rows |
 |---|--:|--:|--:|
 | Today | 0.239 (61.1 ms a chunk) | ~0.25 (`down`'s re-read grows with rows) | ~2.0 s |
-| After batch 1 | ~0.11 | ~0.085 | ~0.7 s |
-| Floor (one pass a read, one op a write) | ~0.047 | ~0.04 | ~0.33 s |
+| After batch 1 (a, c, d) | ~0.15 | ~0.16 | ~1.3 s |
+| After batch 1 and R3's fix for `down`'s `A` | ~0.11 | ~0.085 | ~0.7 s |
+| Floor (one pass a read, one op a write) | ~0.045 | ~0.04 | ~0.33 s |
 
-Hyper-connections alone are therefore about 2.0 s of an 8k prefill today, two thirds of M2's 3 s, and batch 1 brings
-them to ~0.7 s.
+Hyper-connections alone are therefore about 2.0 s of an 8k prefill today, two thirds of M2's 3 s. Batch 1 brings them
+to ~1.3 s, and R3's `down` to ~0.7 s.
 
 ## Gates
 
