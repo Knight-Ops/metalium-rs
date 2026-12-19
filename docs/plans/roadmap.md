@@ -202,6 +202,9 @@ The plan is [batched-decode.md](batched-decode.md) (promoted 2026-11-19): its de
         reference's tokens; acceptance measured on burn-flex (no cards).
   - [ ] **Inkling on the card** (Phase B of [inkling-dspark.md](inkling-dspark.md)): an 8-row verify trace that keeps every
         row's argmax and features, a convolution-state rollback, the draft traced, and an 8-row pass near a step's cost.
+- [ ] **Muse Glimmer 1.5 (30B dense, text)** ([muse-glimmer.md](muse-glimmer.md), a host-first lane started 2026-12-19):
+  phase 1 (pins, `tt_models::glimmer`, the transformers reference, host gates) on burn-flex, no cards; phase 2 on two
+  cards (BFP8, ~15.4 GB a card) after the plan's backend gaps (GQA without copying K/V, a windowed KV cache).
 
 ### W4. Sampling on the grid
 The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -> 34.1 ms a step (achievements).

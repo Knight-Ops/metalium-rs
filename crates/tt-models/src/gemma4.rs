@@ -173,18 +173,18 @@ pub struct Norm<B: Backend> {
 }
 
 impl<B: Backend> Norm<B> {
-    fn new(width: usize, eps: f64, device: &B::Device) -> Self {
+    pub(crate) fn new(width: usize, eps: f64, device: &B::Device) -> Self {
         Self {
             weight: Some(Param::from_tensor(Tensor::ones([width], device))),
             eps,
         }
     }
 
-    fn unscaled(eps: f64) -> Self {
+    pub(crate) fn unscaled(eps: f64) -> Self {
         Self { weight: None, eps }
     }
 
-    fn forward<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
+    pub(crate) fn forward<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
         let dtype = x.dtype();
         let normed = rms(x, self.eps);
         match &self.weight {
@@ -266,7 +266,7 @@ impl<B: Backend> Cache<B> {
 /// Where the queries `start..start + t` may not look among keys `0..start + t`: later positions,
 /// and, with a window, positions `window` or more before. `None` when nothing is masked (one
 /// query that sees everything).
-fn mask<B: Backend>(
+pub(crate) fn mask<B: Backend>(
     start: usize,
     t: usize,
     window: Option<usize>,
@@ -439,7 +439,7 @@ pub struct Gemma4<B: Backend> {
 /// `cast` would widen on the host too since 2026-11-12, roadmap W1's defect 4, but uploads its
 /// result at once, every matrix in F32 queued for the card: `step261_gemma4` was killed at its 40 GB
 /// host cap that way, 2026-11-12.)
-struct ToF32;
+pub(crate) struct ToF32;
 
 fn widen<B: Backend, const D: usize>(t: Tensor<B, D>) -> Tensor<B, D> {
     if t.dtype() == DType::F32 {
