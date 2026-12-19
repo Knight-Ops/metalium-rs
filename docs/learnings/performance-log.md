@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Inkling 2 Mini: traced lengths in whole flash blocks, kept](#inkling-2-mini-traced-lengths-in-whole-flash-blocks-kept-2026-12-19-cards-0-and-1) | 2026-12-19 | an 8,320 cache cut keys in blocks of 128; rounded to 8,448, blocks of 256: prefill at 8,192 tokens 81.12 -> 73.32 s (-9.6%) |
 | [Inkling 2 Mini: the BF16 tables kept BF16 on the device, kept](#inkling-2-mini-the-bf16-tables-kept-bf16-on-the-device-kept-2026-12-19-cards-0-and-1) | 2026-12-19 | embedding table and head had reached the card as F32: decode 57.75 -> 56.00 ms (-3.0%), each table's GDDR halved |
 | [Inkling 2 Mini: a grouped product's page on one unit, its `A` held, kept](#inkling-2-mini-a-grouped-products-page-on-one-unit-its-a-held-kept-2026-12-19-cards-0-and-1) | 2026-12-19 | the grouped product read each page's `A` once a column block: prefill at 8,192 tokens 81.12 -> 73.22 s (-9.7%) |
 | [A face row's cost: the 64-byte read, not the list entry; R2's record not built](#a-face-rows-cost-the-64-byte-read-not-the-list-entry-r2s-record-not-built-2026-12-19-card-0) | 2026-12-19 | step357: a gathered face row costs ~400 cycles a unit (25-35 GB/s) whether it is one list entry or expanded by `SELECT_ROWS` from 200x fewer; entries count only above ~512k face rows (gather 2x) and eager; R2's record not built |
@@ -284,6 +285,7 @@ the top). Use each section's own date, and this table for the chronology.
 
 | Date | Run | Change | Scoreboard effect |
 |---|---|---|---|
+| 2026-12-19 | `1797692455` against `1797665929` (two cards); profile `1797668322`; gates silicon_tp_inkling BFP8 (both), step332 (ttsim) | Inkling 2 Mini's traced lengths rounded to whole flash blocks of 256 (`18e2c882`; cache 8,320 -> 8,448), BFP8, 128-row chunks, performance contract: prefill 8,192 tokens 81.12 -> 73.32 s (-9.6%), 1,016 -9.9%; decode -0.5% | Inkling prefill at 8k |
 | 2026-12-19 | `1797687268` against `1797665929` (two cards); profile `1797655780`; gates step278 + trace_footprint (card 0), silicon_tp_inkling (both) | Inkling 2 Mini's BF16 embedding table and head kept BF16 on the device (`f1987b3e`), BFP8, 128-row chunks at cache 8,320, performance contract: decode 57.75 -> 56.00 ms (-3.0%), prefill flat | Inkling decode over two cards |
 | 2026-12-19 | `1797682641` against `1797665929` (two cards); profile `1797668322`; gates step350 / step278 (card 0), silicon_tp_inkling (both) | A grouped product's page on one unit with its `A` held (`9e9849a0`), Inkling 2 Mini, BFP8, 128-row chunks at cache 8,320, performance contract: prefill 8,192 tokens 81.12 -> 73.22 s (-9.7%), 1,016 -9.6%; decode -0.2% | Inkling prefill at 8k |
 | 2026-12-19 | `1797692246` (timing), `1797692193` (control) (card 0, `all` job, `perrun/chain` `67f16ca3`) | Persistent weight-stream chain, first measure ([per-run-overhead.md](../plans/per-run-overhead.md) §12.4-12.6): 8 dependent one-row products, 2304², BF16 x BFP8, HiFi2, 72 units, performance contract, bits equal to today's trace in every form. Today's trace 171.1 us a chain (21.4 a hop, 8 runs); one launch up front 1,701 / streamed 1,706; pairs with credits 1,724; compute only up front **30.5** (3.8 a hop), streamed **112.4** (bytes term 106: ~425 GB/s); the up-front load 180 us (265 GB/s). The multicast-per-unit handoff costs ~200 us a hop (72 overlapping path-reserved multicasts a hop); a gather-to-root handoff follows before any verdict | None (experiment) |
@@ -562,6 +564,34 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Inkling 2 Mini: traced lengths in whole flash blocks, kept (2026-12-19, cards 0 and 1)
+
+`flash_block` takes the largest power of two dividing the attended length, at most 256. The 8k bench's cache of 8,320
+positions (8,192 + a 128-row chunk, `8,320 = 2^7 x 65`) therefore cut the keys in blocks of 128: 920 blocks a
+128-row chunk over the full and sliding visits. Each block's combine is composed Burn ops: in profile `1797668322` the
+`w` expands, exponentials and multiply-adds took ~150 ms of `attn.scores`' 248 ms a chunk. The block size depended on
+the prompt's length.
+
+`FixedShapeDecoder::length_block(len)` (default 1) names what a length is best a multiple of; `Shapes::rounded` rounds
+the cache up to it and to the largest chunk, and each step and chunk length to its own block, in the traced generator
+and in `generate_fixed`, its eager oracle. The added positions are past every request and masked as every unwritten
+position is. Inkling asks for `FLASH_BLOCK` (256) past `FLASH_PAST`: 8,320 becomes 8,448, 504 blocks a chunk.
+
+Performance contract, BFP8 experts, `tp:0,1`, 128-row chunks, `TT_GEN_MAX_LEN=8320` (8,448 after rounding), 64
+decode steps, card 0's host timing, median of 3. A is main `88a53ca0` (`1797665929`); B is `18e2c882` on main
+`65a6345c` (`1797692455`).
+
+| | B | A | |
+|---|--:|--:|--:|
+| 1,016-token prefill | 9,141 ms | 10,151 ms | -9.9% |
+| 4,088-token prefill | 36,446 ms | 40,571 ms | -10.2% |
+| 8,192-token prefill | **73,316 ms** | 81,124 ms | **-9.6%** |
+| Decode step | 57.44 ms | 57.75 ms | -0.5% |
+
+Independent of the grouped product's `A` held (same date, `gate`/`up`), which takes a like share of the same chunk.
+Gates on B: `silicon_tp_inkling`'s BFP8 agreement (both cards), `step332_attention_flash` on ttsim (4), unit test
+`shapes_round_up_to_a_decoders_length_block`.
 
 ## Inkling 2 Mini: the BF16 tables kept BF16 on the device, kept (2026-12-19, cards 0 and 1)
 
