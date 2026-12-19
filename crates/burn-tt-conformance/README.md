@@ -32,6 +32,8 @@ What the listed tests are, and why they are not gaps in the backend:
   upstream's `#[might_panic]` macro deadlocks when the panic message differs.
 - **`timeout` (23 default, 31 in the accurate and exact lists).** The simulator is too slow; each passes on silicon, which is why the
   silicon lists have none.
+- **`slow` (2 default).** `test_ctc_loss_long_sequence` in F32 and F16: about 90 s alone on ttsim, so a full run at several jobs can
+  push it past 120 s. Accepted either way, so a loaded host neither fails nor flags the run.
 - **BF16 resolution (63).** The tolerance is as fine as one BF16 step (about 4e-3); they also miss under `--accurate`, and burn-flex run in
   BF16 on the host fails them too (`--reference-flex`).
 - **3 `bug` under `--fusion`.** burn-fusion 0.21.0 has a `todo!()` for Bool scalars (`ScalarIr::to_relative`); the same tests pass on
@@ -110,6 +112,7 @@ Each group in `expected-failures.toml` has a category and one reason for all its
 | `bug` | an unintended failure (an opaque error, a wrong claim in the docs); each is on the roadmap |
 | `sim-divergence` | ttsim differs from silicon; each has a `docs/learnings/ttsim-divergence.md` entry |
 | `timeout` | too slow for the limit |
+| `slow` | passes near the limit and times out on a loaded host: a pass or a timeout is accepted, any other failure is not (it never makes an unexpected pass) |
 | `todo` | not triaged; a run fails until it is |
 
 The goal is an empty file. Tests upstream marks `#[ignore]` are not run.

@@ -218,8 +218,25 @@ const CATEGORIES: &[&str] = &[
     "bug",
     "sim-divergence",
     "timeout",
+    "slow",
     "todo",
 ];
+
+/// A test that passes on the simulator but near the limit (`slow`): its timeout under a loaded
+/// host is expected, its pass is a pass, and any other failure is unexpected.
+const SLOW: &str = "slow";
+
+/// A test's outcome from its verdict and its entry's category, if it is listed.
+fn outcome(verdict: Verdict, listed: Option<&str>) -> Outcome {
+    match (verdict, listed) {
+        (Verdict::Pass, None) | (Verdict::Pass, Some(SLOW)) => Outcome::Pass,
+        (Verdict::Pass, Some(_)) => Outcome::UnexpectedPass,
+        (Verdict::Timeout, Some(SLOW)) => Outcome::ExpectedFailure,
+        (Verdict::Fail, Some(SLOW)) => Outcome::UnexpectedFailure,
+        (_, Some(_)) => Outcome::ExpectedFailure,
+        (_, None) => Outcome::UnexpectedFailure,
+    }
+}
 
 /// One reason and the tests it explains.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -614,13 +631,8 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
 
     let mut outcomes = Vec::new();
     for r in &ran {
-        let listed = reasons.contains_key(&r.full);
-        outcomes.push(match (r.verdict == Verdict::Pass, listed) {
-            (true, false) => Outcome::Pass,
-            (true, true) => Outcome::UnexpectedPass,
-            (false, true) => Outcome::ExpectedFailure,
-            (false, false) => Outcome::UnexpectedFailure,
-        });
+        let listed = reasons.get(&r.full).map(|(category, _)| category.as_str());
+        outcomes.push(outcome(r.verdict, listed));
     }
     let count = |want: Outcome| outcomes.iter().filter(|o| **o == want).count();
 
@@ -858,6 +870,32 @@ mod tests {
 
     fn parse_args(args: &[&str]) -> Result<Opts, String> {
         parse(args.iter().map(|s| s.to_string()))
+    }
+
+    /// A `slow` entry takes a pass or a timeout and nothing else; every other category is a
+    /// failure that passing contradicts.
+    #[test]
+    fn a_slow_test_may_pass_or_time_out() {
+        use Verdict::{Fail, Pass, Timeout};
+        assert!(CATEGORIES.contains(&SLOW));
+        let cases = [
+            (Pass, None, Outcome::Pass),
+            (Fail, None, Outcome::UnexpectedFailure),
+            (Timeout, None, Outcome::UnexpectedFailure),
+            (Pass, Some(SLOW), Outcome::Pass),
+            (Timeout, Some(SLOW), Outcome::ExpectedFailure),
+            (Fail, Some(SLOW), Outcome::UnexpectedFailure),
+            (Pass, Some("timeout"), Outcome::UnexpectedPass),
+            (Timeout, Some("timeout"), Outcome::ExpectedFailure),
+            (Fail, Some("precision"), Outcome::ExpectedFailure),
+            (Pass, Some("precision"), Outcome::UnexpectedPass),
+        ];
+        for (verdict, listed, want) in cases {
+            assert!(
+                outcome(verdict, listed) == want,
+                "{verdict} listed {listed:?}"
+            );
+        }
     }
 
     #[test]
