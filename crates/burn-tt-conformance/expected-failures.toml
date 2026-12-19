@@ -113,3 +113,12 @@ tests = [
     "tensor_f16::f16::module::ctc::test_ctc_loss_long_mixed_input_lengths",
     "tensor_f16::f16::ops::transaction::should_support_transaction",
 ]
+
+[[group]]
+category = "slow"
+reason = "Pass on the simulator near the 120 s limit, and time out when the run shares the host: the F32 one took 89.3 to 89.6 s alone on main and on a branch (2026-12-19, twice each), 94.7 and 105.0 s in full runs (2026-12-18, 2026-12-15), and 120 s (timed out) in full runs on main at six jobs (1797673030, with the F16 one) and on a branch (1797672199, 1797666909). Thousands of small device launches over a 400-step recursion, as the `timeout` CTC losses above; not a defect: ttsim speed. They run under 600 s and must pass in it (the F16 one took 289.8 s beside a loaded host, 2026-12-19): a timeout still fails the run."
+timeout_secs = 600
+tests = [
+    "tensor::tensor::float::module::ctc::test_ctc_loss_long_sequence",
+    "tensor_f16::f16::module::ctc::test_ctc_loss_long_sequence",
+]
