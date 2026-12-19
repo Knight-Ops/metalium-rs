@@ -825,6 +825,15 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
      the trace's GDDR budget (Q0), which matters at 1,024 rows.
   Generic: any model's constant masks and index tables. The model-side alternative (hoisting the masks per chunk
   size at prepare) is cheaper but Qwen-specific.
+- [ ] **Q14. Trace records: a trace whose size scales with ops, not rows (T; spec 2026-12-19,
+  [trace-records.md](trace-records.md)).** Today 630 k entries a chunk row on Inkling at 8k (253 k on Qwen4), so the
+  busiest unit's stream outgrows a channel-0 hole at ~266 rows (Qwen4 ~518). Phases:
+  - T-S: segmented streams, host only;
+  - T2: 2-D copies and strided gathers;
+  - T3: section loops, taking entries to ~10-20 k a row.
+
+  It compares eager prefill (A, A.5) against this, measured warm on the dummy: 11.1 ms an op today; A.5 matches only
+  at 2,048-row chunks and 25 us an op. Recommends B. Gates step390-399.
 - [ ] **Q7. Glue fused (T and I).** The element-wise and norm chains of a chunk as fused ops (`burn-tt/src/fusion/`),
   26% + 11% of an 8-row chunk today. The same fusion is decode's main lever.
 - [ ] **Q8. The router's top-k and sort at large chunks (T).** At 512 rows `route_pages` (slice 9's counting sort) runs on
