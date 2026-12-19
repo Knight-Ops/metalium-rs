@@ -978,3 +978,36 @@ second form with a norm between each (one more reduction hop).
 
 **Next if it holds.** One Inkling ungated sliding visit's attention half (mix, norm, q|k|v|r, clips, `o`) in the
 same form.
+
+### 12.5 Status of the experiment (2026-12-19)
+
+**Built:** gate `step370_persistent_chain`, branch `perrun/chain` (`25629f03`), `tt_kernels::persistent`
+(`#[doc(hidden)]`). No firmware, `mover.rs` or kernel-code change.
+
+**The "one launch" form:** each unit's 8 hops are one PAIR packet, one LAUNCH, 8 kernel batches of the existing
+streaming scheduler.
+- B gathers the hop's weight slice, waits on a release word (`WAIT_CREDIT`), and copies its own output row into the
+  next packed activation row.
+- The kernel is the decode product's (K whole in Dst, ascending).
+- NC multicasts its row to the other units (`WRITE_L1_MCAST`, NoC #1, rectangles from the session's units) and
+  credits the coordinator.
+- The coordinator counts the arrivals and multicasts the release.
+
+**Variants:**
+- Weights loaded up front, the load timed apart from the chain.
+- Weights streamed one hop ahead into a 2-slot L1 ring: this is the form a real layer needs, and the bytes term is
+  measured on it. The existing records suffice.
+- Pairs with credits (H4's form): reported, never deciding.
+- A no-handoff probe for each one-launch form, so the per-hop kill is on the handoff alone.
+
+**ttsim (6 of 6 pass):**
+- x_8 equals today's traced products bit for bit at 8 units, at 33 units, and at the silicon shape (2,304², 72
+  units, 8 hops).
+- Withheld arrival: typed stalls on the coordinator (31 of 32) and on every B (3 of 4), then a clean cancel.
+- Raw faults refused on the tile (RANGE, ALIGNMENT).
+- ttsim cannot pack BF16 results, so it runs F32 activations. Silicon asserts BF16 bit equality.
+
+**Not as planned:** each unit runs a whole column (K = 72 tiles), not ~10 tiles. This form's predicted chain is
+~80-122 µs, against §12.4's 24-32. The gate prints both. ~10 tiles a unit needs K split plus a reduction hop.
+
+**Silicon:** card 0, an `all` job (first-silicon hand-made lists). Results follow here.
