@@ -409,17 +409,28 @@ measured, not fitted; the cost an op is fitted on a random half, and these are t
   costs and three sizes leave one point of check. Counting the grouped products by whole pages does not fit better.
 - **From 512 rows up the cost is per row.** 2,048 rows would give ~25 s (the line, not measured).
 - **This section's model is too low at large chunks.** It prices 8k at 24.9 s at 1,024 rows *before* R0 (44.8 s at 128, the card 50.06). For a sliding layer
-  it gives 9.8 ms against 10.7 at 128 rows and 21.3 against 29.3 at 512. Do not take a chunk-size gain from it.
+  it gives 9.8 ms against 10.7 at 128 rows and 23.3 against 29.3 at 512. Do not take a chunk-size gain from it.
 
-**Where a sliding layer's row goes at 512 rows,** 57 us on the card. The plan is an older tree's (`stack-c512`, cache 1,024):
+**Where a sliding layer's row goes at 512 rows,** 57 us on the card. The plan is an older tree's (`stack-c512`) at a 1,024 cache, so its attention reads
+1,024 keys; the ladder's reads 1,792 (`attention_sinks::window_blocks`), and the attention ops that follow the key count are scaled to that:
 
 | | us a row |
 |---|--:|
-| GDDR traffic, 10.3 MB a row | 22 |
-| Units' reads beyond that traffic, nearly all face rows | 10 |
+| GDDR traffic, 11.3 MB a row | 24 |
+| Units' reads beyond that traffic, nearly all face rows | 12 |
 | Fixed cost of 179 ops, their entries and barriers | 9 |
 | Ops the model underprices, at their ratios in the 128-row profile (`1797668322`) | ~12 |
-| Not explained | ~4 |
+
+| Its bytes | MB a row | Modelled ms a layer |
+|---|--:|--:|
+| Expert products | 3.95 | 4.6 |
+| Attention partials (K, V and the bias read) | 1.28 | 1.4 |
+| **The position bias, built before them** | **1.92** | **5.2** |
+| Expert pages: gather, activation, weights | 0.95 | 2.4 |
+| Dense products | 1.08 | 1.6 |
+| The rest: norms, element-wise, expands, repacks, combine | 2.14 | 8.1 |
+
+- **The key count grows with the chunk:** 1,536 / 1,792 / 2,304 at 128 / 512 / 1,024 rows. That is one reason 1,024 rows gain nothing over 512.
 
 **The underpriced ops run once a layer, and their cost is not reads:** a read costs the same in large ops as in small ones in that profile. Card against
 model at 128 rows:
@@ -427,12 +438,13 @@ model at 128 rows:
 | Op | Card | Model | Note |
 |---|--:|--:|---|
 | `route_pages`' scatter of the picks | 446 us | 54 us | **on one unit**; ~0.44 us a pick, so ~1.4 s of 8k at any chunk size |
-| `float_reshape + float_matmul + float_reshape`, a small batched product | 523 us | ~160-200 us | ~1.6 s of 8k in all |
+| `float_reshape + float_matmul + float_reshape`, in attention | 523 us | ~160-200 us | three merged ops: the bias's last tile move, the sink's projection and its repack. ~1.6 s of 8k in all; cause not found |
 | The activation, five `tt_chain`s | 707 us | 392 us | SFPU work is not priced |
 | `row_products` | 443 us | 203 us | |
 
-- With those ratios, and the first two ops growing with rows, the 512-row layer comes to ~27.3 ms of 29.3. The same ratios give 11.8 at 128 rows, 10% too
-  much: the profile is of an older tree. The two ops were picked after seeing the result, so a profile at 512 rows has to confirm them.
+- With those ratios, and the first two ops growing with rows, the 512-row layer comes to the measured 29.3 ms. Part of that is luck: the same ratios give 11.8
+  ms at 128 rows, 10% too much, as the profile is of an older tree. The two ops were picked after seeing the result, so a profile at 512 rows has to
+  confirm them.
 
 **Where units work while the card's GDDR waits:**
 
