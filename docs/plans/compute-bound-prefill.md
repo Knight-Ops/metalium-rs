@@ -74,6 +74,20 @@ Results against the table:
        B runs 1797643352-1797646457 on 221d8d72), so <= ~17.7 GB a card (an upper bound: `Upload` counts non-weight
        uploads too). At D1's ~478 k entries a row (15.44 MB): (34.2 - 17.7 - 0.3) / 15.44 MB = **~1,050 rows**; 2,048
        rows needs `e` <= ~245 k a card.
+      - **`e` depends on the context length: quote it at the target context (8k), not at 1,024 (2026-12-19).** Inkling
+        two cards BFP8, 128 rows, main `88a53ca0` (dummy plan `p8k-c128`): at cache 8,320 the chunk trace is 172.2 M
+        entries (4.35 M top level + 169.5 M listed), **`e` ~1.36 M a row** (44 MB), against ~488 k at cache 1,024 (the
+        profile's 62.5 M, `1797655780`): 2.78x for 8.1x the length. Trace GDDR 5.60 GB (32.5 B an entry), 12,923 ops,
+        est 509.5 ms against 249 ms at 1,024. The growth is layout moves of tensors shaped by the keys: by label,
+        `broadcast/expand` 37.9% (66.0 M) and `tt_chain + broadcast/expand` 5.9%, `float_reshape` runs 24.0% (41.8 M).
+        So at 8k: (34.2 - 17.7 - 0.3) / 44 MB = **~370 rows**; 512-row chunks need `e` <= ~980 k (-28%), 2,048 rows
+        `e` <= ~245 k (-82%). A plan's chunk-size verdict names its cache length.
+        Inkling's prefill attends the whole cache (no prefixes): every chunk of an 8k prompt replays the one
+        `Chunk { c, len: 8,320 }` trace, early chunks paying the full context. Sized by the Inkling session's ladder of
+        sectioned plans (len 1,024 / 2,048 / 4,096 / 8,320) against length buckets and a runtime attended length.
+      - **Replicated weights are not worth splitting (Inkling, two cards, 2026-12-19).** Each card holds ~2.4 GB of
+        replicated weights (embedding and unembedding BF16 0.93 GB each, ~0.5 GB of per-layer BFP8 weights) beside ~13 GB
+        of experts. Splitting them frees <= ~60-80 rows at cache 1,024 (fewer at 8k), not worth it beside Q12.
 - **Inkling's chunk at 128 and 512 rows, one card, BFP4 (dummy plans on 5858a801, 2026-12-18; no card):** the 512-row
   chunk's first capture is scattered and retaken from the cache's base (`clear_unprotected_programs`; the row's
   numbers are the retaken capture's). Ops 21,984 -> 60,301, but 12,288 -> 49,152 of them are the old router's per-row
