@@ -1,0 +1,240 @@
+# Muse Glimmer 1.5 (text decoder)
+
+Status: **phase 1 (host) done** 2026-12-19 (results at the end). A host-first lane, started the
+same day beside the Qwen4 and Inkling prefill sessions, which hold the cards. Phase 1 uses no card:
+pins, the model on burn-flex, the `transformers` reference, host gates. Phase 2 (the cards) waits for
+the owner and for the backend gaps below.
+
+Meta's Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B`, Apache 2.0, not gated; card dated
+December 2026, the repository created 2026-12-10 and last changed 2026-12-18): a dense 30B decoder
+with a perception encoder. This lane covers the **text decoder only**. The vision tower, its adapter and
+its projection share the last shard and are left unread, by name.
+
+## The architecture
+
+Sources: [C] the revision's `config.json`; [M] the model card (`README.md`) and `GETTING_STARTED.md`;
+[T] `transformers` 5.24.1 `models/muse_glimmer/modeling_muse_glimmer.py` and
+`configuration_muse_glimmer.py`. The text arithmetic is identical in 5.27.0.dev0; that version differs
+only in the vision code. [I] the revision's `model.safetensors.index.json`. Every item below is also
+checked by `glimmer_reference.py` or `tests/glimmer_host.rs`.
+
+| | value | source |
+|---|---|---|
+| layers | 52 | C, M |
+| hidden | 6,656 | C, M |
+| heads (query / key-value) | 32 / 2 (GQA 16:1) | C, M |
+| **head_dim** | **128**, explicit in the config, not `6656 / 32 = 208`: `q_proj` is `[6656 -> 4096]`, `o_proj` `[4096 -> 6656]`. Every width is a multiple of 32, so nothing needs padding | C, M, I |
+| layer pattern | `[sliding, sliding, sliding, full]` x 13: global layers 3, 7, ..., 51 (13 global, 39 local) | C (`layer_types`), M |
+| sliding window | 2,048 positions, the query's own included (`kv_idx > q_idx - 2048`) | C, T (`sliding_window_overlay`) |
+| position encoding | RoPE, default type (no scaling), theta 500,000, rotate-half over all 128 dims, **sliding layers only**. Global layers are **NoPE** (`layer_rope_theta` 0). A non-zero entry only switches rotation on; the frequencies come from the global `rope_parameters` | C, M, T |
+| context | `max_position_embeddings` 1,048,576. No rope scaling: the 1M context rests on NoPE global layers and windowed RoPE layers | C, M |
+| attention scale | queries and keys unit-RMS normed per head **without a weight** (eps 1e-5), queries then x `qk_scale_factor` 3.87, scores x `head_dim^-0.5`. Values not normed. No attention sinks, no bias, no softcap on scores | C, T |
+| gated attention | `context * sigmoid(gate_proj(x))`, `gate_proj` `[6656 -> 4096]` (one gate an element), `x` the layer's normed input, before `o_proj` | M ("Gated attention: Yes"), T, I |
+| norms | sandwich: `input_layernorm`, `post_attention_layernorm`, `pre_feedforward_layernorm`, `post_feedforward_layernorm`, all **zero-centred** (`rms(x) (1 + w)`, F32). Input/pre norms eps 1e-5, post norms eps **1e-8** (`post_norm_eps`). The final norm scales by `w` (not centred), eps 1e-5 | C, T, I |
+| embedding | normed without a weight (`rms(table[id])`, eps 1e-5), no `sqrt(hidden)` scale | T |
+| MLP | SwiGLU (silu), inner 19,968 | C, M |
+| head | **untied** `lm_head` `[202048, 6656]`. Logits `20 tanh(logits x 0.19611613513818404 / 20)`; the multiplier is `1/sqrt(6656/256)` | C, T |
+| vocabulary | 202,048 (200,000 BPE + 2,048 special); bos 200000, eos 200001 and 200008 (generation config), pad 200018 | C, M |
+| parameters | text: 27.85B (52 x 483.9M + table 1.34B + head 1.34B); vision tower, adapter and projection: 1.92B; file total 29.78B BF16 | I, computed |
+| tensors | 52 x 12 + 3 = 627 text tensors; 809 vision (`model.vision_tower.*`, `model.vision_adapter.*`, `model.vision_projection.*`) | I |
+| shards | 12 BF16 safetensors, 59.55 GB. The vision tower is in shard 12 with layers 50-51, so every shard is fetched | I |
+
+Chat template: the template renders a long default system turn, and its `reasoning_effort` (`low`,
+`medium`, `high`, `xhigh`, default `xhigh`) becomes `Reasoning strength: 8/32/256/512`. It stamps
+`current_date` from the clock unless one is passed, so the reference fixes `current_date="2026-12-19"`
+and `reasoning_effort="low"`. Sampling advice: temperature 1.0, top-p 0.95, top-k 64 [M].
+
+Corrections to the brief: head_dim is 128, not 208 (so no padding gap). Global layers have no RoPE at
+all. Rope has no scaling and no per-layer theta. The model adds an attention output gate, unweighted
+q/k norms with a 3.87 query scale, an `output_multiplier` before the softcap of 20, and an untied head.
+
+## Pins
+
+`PINS.toml` and `xtask/src/pin.rs`: model `muse-glimmer-1.5`, `on_request`, revision
+`4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa`. The 12 shards (SHA-256 = the LFS oid) and, for serving,
+`tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`, `generation_config.json` (hashed
+locally from the pinned revision). As `PINS.toml` says of every model, `config.json` is not pinned. The
+reference script reads it and the shard index from the Hub at the revision.
+
+## Mapping onto the code
+
+`crates/tt-models/src/glimmer.rs` (`Glimmer`, `GlimmerConfig`, `MUSE_GLIMMER_1_5`) reuses:
+`qwen35::CenteredNorm` (the four zero-centred norms; on the card `burn_tt::rms_norm` with the
+`1 + w` scale made once), `gemma4::Norm` (the unweighted embedding and q/k norms, the final norm),
+`gemma4::mask` (the window convention), `gemma4::ToF32` (lazy widening), `llama::project`,
+`llama::repeat_kv`, `rope::Rope`, `load::load_safetensors_shards` (mmap'd, strict) and
+`generate::EagerDecoder`. Gemma 4's `Norm`, `mask` and `ToF32` became `pub(crate)`; nothing else
+changed outside the new module.
+
+- A model may hold its **first `depth` layers** (`Glimmer::muse_glimmer_1_5(depth, ..)`): the truncated
+  model, the cheap host check.
+- `Glimmer::streamed_logits` runs the **whole depth** reading one layer at a time
+  (`Glimmer::muse_glimmer_1_5_layer(i, ..)`). The host holds the table (BF16), the head (F32 5.4 GB)
+  and one F32 layer (1.9 GB), never the 111 GB F32 model.
+- **Attention path and K/V expansion (owner's question, 2026-12-19).** The host module calls Burn's
+  `burn::tensor::module::attention`, whose contract requires as many key/value heads as query heads.
+  So it **expands K/V in model code** with `llama::repeat_kv`, a 16x copy of the 2 KV heads, as
+  Gemma 4's module and Llama's eager (`Write::At`) path do. On burn-flex that is the oracle's
+  simplicity. On the card it would be a 16x copy of every attended key and value. At 131k positions
+  that is 0.91 -> 14.6 GB moved a decode step a card. The repo already has a path that does not
+  expand: each KV head's query group **folded into rows** (`q` reshaped `[n, kv_heads, groups t,
+  head_dim]`, the mask repeated over the groups, keys and values as cached). Llama's fixed-shape
+  path (`Write::Fixed`) uses it through Burn's `attention`, as do `burn_tt::attention_sinks` (decode
+  rows) and `burn_tt::attention_partials` (flash blocks). Only their host fallbacks call
+  `repeat_kv`. Phase 2's fixed-shape decoder must use the fold (gap G1). The host module was left
+  as it is by instruction. Switching it to the fold is a small, bit-for-bit change on burn-flex.
+- Everything else (NoPE layers, the gate, the logit scale and cap) is model-level composition of
+  ops the backend has. No `burn-tt`, `tt-kernels`, `tt-isa` or firmware change is needed for phase 1.
+
+## Host correctness (phase 1)
+
+The reference is `crates/tt-models/reference/glimmer_reference.py` (uv, `transformers` 5.24.1,
+torch 2.14.1+cpu, F32, eager). It never builds the whole model either. It streams each
+`MuseGlimmerTextDecoderLayer` from the mmap'd shards through `transformers`' own modules. At depth
+8 or less it first asserts its loop equals `MuseGlimmerTextModel.forward` on a model of that depth,
+**bit for bit** (passed at depth 4).
+
+`crates/tt-models/tests/glimmer_host.rs` (weights-gated, `--release`):
+
+- `the_preset_is_the_checkpoints_shape`: the preset equals the script's printed `text_config`.
+- `the_first_four_layers_load_and_reproduce_the_reference_implementation`: layers 0-2 sliding, layer
+  3 global and unrotated. Raw prompt, 2,201 tokens (past the window), chat prompt (159 tokens):
+  top-10 equal, logits close.
+- `the_whole_model_streamed_reproduces_the_reference_implementation`: 52 layers streamed. Raw prompt
+  top-10, and the chat prompt's greedy answer teacher-forced in one pass (each position's argmax is
+  the reference's next token).
+
+Unit tests in `glimmer.rs` (no weights): a prompt at once leaves the cache its tokens one at a time
+do (window shorter than the prompt), with a control that a token past the window still moves the
+logits through the global layers; one unrotated global layer is blind to the order of earlier tokens
+(control: rotated, it is not); streaming the layers computes the resident model bit for bit; the
+preset's global layers are the card's 3, 7, ..., 51.
+
+Results: "Phase 1 results" below.
+
+## Precision plan and memory
+
+Under the performance contract (ADR 0006/0008: BF16 activations, BFP8 weights, HiFi2, deterministic,
+held to recorded agreement thresholds against the base model):
+
+| part | format | GB |
+|---|---|--:|
+| 52 layers' matrices (25.16B) | BFP8 (1,088 B a 1,024-value tile) | 26.74 |
+| head (1.34B) | BFP8 | 1.43 |
+| token table (1.34B) | BF16 (rows looked up) | 2.69 |
+| norms | F32 | ~0.001 |
+| **total** | | **30.86** |
+
+One p150 (32 GB GDDR) cannot hold 30.9 GB of weights beside programs, traces and activations, so the
+default is **two cards, tensor parallel** (the Megatron layout of
+[tensor-parallelism.md](tensor-parallelism.md)). 32 query heads -> 16 a card, 2 KV heads -> 1 a card;
+`q|k|v|gate` column-parallel by heads; `gate|up` column-parallel (9,984 = 312 tiles a card); `o` and
+`down` row-parallel (`K` halves of 2,048 and 9,984). The head is split by vocabulary columns (101,024 a
+card) with the greedy pick on halves.
+
+| per card | GB |
+|---|--:|
+| layers (half) | 13.37 |
+| head (half) | 0.71 |
+| table: replicated / split | 2.69 / 1.34 |
+| **weights** | **16.77 / 15.43** |
+| KV, BF16, every layer's cache full length (today's `FixedCache`): 8k / 128k / 1M | 0.22 / 3.49 / 27.9 |
+| KV, BF16, sliding layers a 2,048 ring + global full (gap G2): 8k / 128k / 1M | 0.10 / 0.91 / 7.02 |
+
+So two cards fit to ~128k context with today's cache and to ~1M with a windowed cache (BFP8 KV would
+halve it). A one-card fallback would need BFP4 matrices (14.15 + 0.76 + 2.69 = 17.6 GB). That is
+outside the performance contract's default and would need its own quality record. It is not planned.
+
+The reference contract on the card (F32, 111 GB) fits nowhere. As with Inkling's prelude, it is checked on the
+truncated model (4 layers F32: 7.7 GB + head 5.4 + table) against burn-flex. The whole model is held
+to the base model under the performance contract.
+
+## Floors (two cards, batch 1)
+
+Bandwidth 487 GB/s a card, compute 332 TFLOPS HiFi2 a card (owner's figures).
+
+- **Decode:** each card reads 14.08 GB of weights a token (its halves; the table one row) -> **28.9 ms
+  a step, 34.6 tokens/s**. Add the KV read: +0.20 ms at 8k, +1.9 ms at 128k (ring + global), +14.4 ms at
+  1M; the cross-card exchanges (two a layer, 104 a step, ~3 us each on the E1s today) ~0.3 ms.
+- **Prefill** (FLOPs a token: 50.3 G in the projections; attention 4 x 32 x 128 x keys, sliding layers
+  at most 2,048 keys, global layers the whole prefix):
+
+| prompt | GFLOP / token | floor tokens/s (2 cards) | whole prompt |
+|--:|--:|--:|--:|
+| 1,024 | 50.8 | 13,080 | 0.08 s |
+| 8,192 | 52.3 | 12,685 | 0.65 s |
+| 32,768 | 55.1 | 12,054 | 2.72 s |
+| 131,072 | 65.6 | 10,124 | 12.9 s |
+| 1,048,576 | 163.3 | 4,066 | 258 s |
+
+Today's lanes are far from these (Inkling's 1,016-token prefill 19.03 s on one card;
+[compute-bound-prefill.md](compute-bound-prefill.md)). Glimmer inherits that work rather than
+starting its own.
+
+## Gaps needing backend work (not done in this lane)
+
+| # | gap | why | size |
+|---|---|---|---|
+| G1 | **GQA without copying K/V** in Glimmer's device decoder: fold each KV head's 16 query heads into rows (`[1, kv, 16 t, 128]`) as Llama's `Write::Fixed`, `attention_sinks`, `attention_partials` do. Check that the fused decode attention and the flash blocks take 16 groups a KV head (16 rows a decode step, 16 x chunk rows a prefill chunk) within their L1 budgets; Inkling has 3, Qwen4 and the Llamas fewer | a `repeat_kv` on the card copies K/V 16x | small (model code) + a measurement; medium if a kernel's row budget must grow |
+| G2 | **Windowed (ring) KV cache for sliding layers**: `FixedCache` keeps `max_len` positions for every layer; the window only selects flash blocks | per card 27.9 GB of KV at 1M, 3.5 GB at 128k, against 7.0 / 0.9 GB with a 2,048 ring | medium: a cache layout of `window` rows a sliding layer, writes at `position mod window`, masks by absolute position, trace-stable shapes; ring keys keep their rotation (applied before caching) |
+| G3 | **Long traces and chunked prefill past 32k positions**: `long-context.md` built traces to 32,768 | 1M context | medium-large, shared with Qwen4/Inkling |
+| G4 | **RoPE angles at large positions**: `Rope` makes `position x freq` and `sin`/`cos` on the device in F32; at position 1e6 an F32 angle's ulp is 0.06 rad. `transformers` makes the same F32 product, so the oracle has the same rounding, but the device's `sin`/`cos` range reduction at `|x|` up to 1.05e6 must be checked against an F32 reference (SFPU specification model) | sliding layers rotate at absolute positions | small (a gate), larger if the SFPU's reduction is not exact there (host-made tables then) |
+| G5 | **Post-norms under row parallelism**: `o` and `down` outputs are normed (`post_*_layernorm`) before the residual add, so the two cards' partials must be summed before the norm; TP item 16 (b) fuses the sum into the residual add, which does not apply | sandwich norms | small (compose sum -> norm -> add); a fused `sum + centred norm + add` later if it measures |
+| G6 | **Unweighted per-head q/k RMS norm** on the card: `burn_tt::rms_norm` takes a scale; pass ones (or the 3.87 query scale as the scale, exactly the product order) or add an unweighted form | 2 norms a layer over 34 heads x 128 | small |
+| G7 | **Tensor-parallel placement for Glimmer** (`place_split`-style list: `q|k|v|gate` by heads, `gate|up` by columns, `o|down` by `K`), the head by vocabulary, the table placement choice | the model needs two cards | small-medium (generic Llama-family placement exists) |
+| G8 | Optional: **`q|k|v|gate` as one product** (8,704 wide) and the logit multiplier folded into the cap's scale | fewer ops a layer | small, model code, perf only |
+
+Not gaps: head_dim padding (128), NoPE (skip the rotation), the sigmoid gate (Qwen3.5, Inkling),
+zero-centred norms (Qwen3.5), the logit soft cap (Gemma 4, Inkling), the 202k head split and pick
+(Qwen4, Inkling), a 2,048 window (Inkling's 1,024 already runs flash-style).
+
+## Phase 2: the cards (planned, not run)
+
+Prerequisites on the host (no card): G1 in model code; a `--prompt-set` mode in the reference script
+for the performance contract's agreement record (four chat prompts, 32 greedy tokens each, top-5 at
+every position, as `prompt_sets/inkling_2_mini.rs`). The streamed reference costs ~1 min a greedy
+token at full depth, so that is ~2 h of host time in the background.
+
+| gate | cards | what | card time (estimate) |
+|---|---|---|---|
+| `stepNNN_glimmer` (truncated, `SMOKE`) | card 0 | first 4 layers: reference contract against burn-flex (F32), performance contract against burn-flex's emulation of the stored values; eager then traced decode equal; a prompt past the window | ~15 min a run (load ~2 min) |
+| `silicon_tp_glimmer` (whole model, `SMOKE`) | cards 0 and 1 | BFP8 two-card TP; the prompt set's teacher-forced top-1/top-5 and PCC against HF recorded as the model's thresholds (ADR 0008); greedy chat answer; decode step and prefill at 1k / 8k timed (`cargo xtask bench`) | load ~2-3 min (Qwen4's 60 GB: 109 s), traces ~4 min, gates ~10 min: ~20 min a run |
+| long context | cards 0 and 1 | after G2/G3: 32k, 128k prefill and decode | ~1 h |
+
+First bring-up (G1, G5-G7, placement, the first agreement record), including fixes: **~4-6 h of
+two-card time**, then ~20 min a run. `step12_mnist` is not needed unless backend arithmetic changes.
+
+## Open questions for the owner
+
+1. Two cards as the default (BFP8, ~15.4-16.8 GB a card), or a one-card BFP4 variant with its own
+   quality record?
+2. Is the 1M context in scope for phase 2, or is 128k with today's cache enough until G2/G3 land?
+3. The DFlash-2 drafter (`Muse-Glimmer-1.5-30B-assistant`, a 5-layer Qwen3-architecture model) for
+   speculative decoding: a later lane, as Inkling's DSpark?
+4. Which prompt set and `reasoning_effort` the agreement record should use (`low` keeps answers
+   short).
+
+## Phase 1 results (2026-12-19, host only, no card)
+
+- **Pinned and fetched:** `meta-models/Muse-Glimmer-1.5-30B` at `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa`, 12
+  shards (59,553,432,752 bytes) and the 4 serving files, every digest verified by
+  `cargo xtask fetch-weights --model muse-glimmer-1.5` into the shared `vendor/weights/muse-glimmer-1.5/`.
+- **Reference** (`glimmer_reference.py`): depth 4 in 49 s; depth 52, two prompts and 12 greedy tokens, in
+  15.6 min (13 GB anonymous memory, the rest of its RSS the mapped shards' page cache). Its streamed loop
+  equals `MuseGlimmerTextModel.forward` bit for bit at depth 4. The whole model answers "The capital of
+  France is" with " Paris" (17.38, 3.27 above the next), and the chat prompt (`low`) greedily with
+  " to=self<|message|>We need answer: Paris. Probably simple." (narrowest margins 0.26 and 0.32).
+- **burn-flex against it** (`tests/glimmer_host.rs`, `--release --features weights`), largest of the top-10
+  logits' differences, top-10 equal everywhere:
+
+| check | positions | difference | time | peak memory |
+|---|--:|--:|--:|--:|
+| 4 layers, raw prompt | 6 | 2.7e-5 | 77 s, all three | 18.1 GB |
+| 4 layers, past the window | 2,201 | 2.4e-5 | | |
+| 4 layers, chat | 159 | 3.3e-5 | | |
+| 52 layers streamed, raw prompt | 6 | 1.5e-5 | 12.3 min, both | 10.5 GB |
+| 52 layers streamed, chat + answer teacher-forced | 170 | 2.7e-5; all 12 greedy tokens equal | | |
+
+The guard (1e-3) catches a wrong layer or constant, not an error bound (as Gemma 4's and Inkling's host
+gates). A streamed pass is ~6 min, mostly one core loading and widening each layer, which matters only
+to the host gate.
