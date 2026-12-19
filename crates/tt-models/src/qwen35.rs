@@ -746,8 +746,16 @@ impl<B: Backend> GatedDeltaNet<B> {
             cfg.linear_v_dim,
         );
         let (key_dim, value_dim) = (cfg.key_dim(), cfg.value_dim());
+        // The model's sections (`burn_tt::profile::section`, `TT_SECTIONS=1`; nothing otherwise).
+        let dev = x.device();
+        let section = |name| burn_tt::profile::section::<B>(&dev, name);
+        let in_section = section("deltanet.in");
         let [qkv, z, b, a] = self.project_in(cfg, x);
+        drop(in_section);
+        let conv_section = section("deltanet.conv");
         let mixed = self.convolve(qkv, conv, padding);
+        drop(conv_section);
+        let prep = section("deltanet.prep");
         let z = z.reshape([n, t, vh, vd]);
         let beta = sigmoid(b).cast(DType::F32);
         let a = a.cast(DType::F32);
@@ -792,6 +800,8 @@ impl<B: Backend> GatedDeltaNet<B> {
         );
         let k = Self::unit(split(key_dim, 2 * key_dim, kh, kd), &self.k_scale, 1.0);
         let v = split(2 * key_dim, 2 * key_dim + value_dim, vh, vd);
+        drop(prep);
+        let rule = section("deltanet.rule");
         // The rule as one op on the card, each head's state through L1 once for every token (a
         // chunk's padding rows decay 1 and write 0, as here) and the key heads read for their
         // value heads, not widened (`burn_tt::delta_rule`); bit for bit the composition, which
@@ -808,6 +818,8 @@ impl<B: Backend> GatedDeltaNet<B> {
                 None => delta_rule_composed(s, q, k, v, decay, beta),
             }
         };
+        drop(rule);
+        let _out = section("deltanet.out");
         let out = self
             .norm
             .forward(out.cast(stream), z)

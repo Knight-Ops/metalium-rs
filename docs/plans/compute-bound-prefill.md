@@ -22,6 +22,17 @@ the "four layers x10" estimates. Factors multiply: today's time is the floor x f
 | 4. The floor: weights once a visit a chunk at 487 GB/s, or FLOPs at 332 TFLOPS (HiFi2), whichever is larger | two cards, BFP8: 19.1 GB a card, 39.2 ms a chunk; 8,192 tokens 0.63 s at 512 rows, 0.16 s at 2,048 (13,000-52,000 tokens/s) | two cards, BFP8 (the profile's): 27.5 GB a card, 56.4 ms a chunk; 8,192 tokens 3.61 s at 128 rows, 0.90 s at 512 (2,300-9,100 tokens/s). One card, BFP4: 29.0 GB, 3.81 / 0.95 s | `roofline.py`'s `prefill_floors` (derived, not measured) |
 | 5. L1-resident intermediates: a fused op's intermediate kept in L1, not written to GDDR and read back | <= ~15% of a chunk (6.15 GB written, ~27 ms at 128 rows) | <= ~8% (15.4 GB written a card, ~68 ms) | sized by probe 1, the host edge census of the dummy plan; ranked by its result. Dependency-only sync was measured and killed: 1.3-1.6% (Qwen4) and 1.5-1.6% (Inkling), runs `1797650470` and `1797651069` ([streaming-prefill.md](../completed-plans/streaming-prefill.md), closed) |
 
+**The bar (owner, 2026-12-19):** M2, an 8k-token prefill in ≤ 3 s, is the bare minimum for acceptable prefill on both
+models. Decode is held to the standing target, 90-95% of GDDR bandwidth at batch 1. New models wait until both models
+meet both. Every result below is reported against M2 as well as the factor table.
+
+**Decode, Qwen4-35B-A3B (two cards, BFP8 experts dealt by id, performance contract):** the floor is the bytes a card
+reads a token at 487 GB/s, `roofline.py`'s `moe_decode`. That is 3.17 GB needed (0.54 GB of routed experts, the card's
+share, and 2.64 GB of the rest), **6.51 ms**, plus 0.11 ms of Ethernet exchange, **6.61 ms** at a 64-token context
+(6.65 at 1,024). As read today every card reads all 8 blocks a visit (an expert it does not hold reads its zero
+block), 3.70 GB, 7.71 ms. Measured: **57.5-58.7 ms** a step (the table below, 2026-12-18), so **~8.8x the floor**,
+~55 GB/s or ~11% of 487. The target, 90-95%, is a step of ~7.0-7.3 ms. Derived, not a new run.
+
 Results against the table:
 - **Qwen4 40 layers, two cards, 256-row chunks, prefill-q6 against main (dummy plans, 2026-12-18; no card; `plan40q6`
   ae5639c1 + prefill-q6 against `plan40` 422cf512):** the chunk trace's program restores 1.57 M (1.60 GB) -> 37,490
@@ -507,6 +518,11 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
     tiles (`[4, 8, 9]`: 886 / 826 / 615 words a role), so the subblocked form unrolls over its tile counts. The fix is
     the agreed one: the tile counts (and parity) as runner arguments of one looped kernel a (block, role), not new
     kernels a shape.
+    **Extension (roofline review, 2026-12-19): an op's scalars as runner arguments too.** The element-wise programs
+    take their scalars as code (`code_for_rows_as(kind, [scalar, scalar2], ..)`), so each divisor or factor is a
+    program of its own times its row-count variants: on Qwen4's busiest unit at 1,024 rows `int_div_scalar` holds
+    19.9 KB and `route_pages` 14.6 KB (`plan40ring-c1024`, 2026-12-19). The runner's arguments carry the scalars as well
+    as the tile counts and parity, so `x / 4` and `x / 16` (and every `mul_scalar`, `add_scalar`) share one program.
     Those build counts are process-wide. The cache shares identical words on a tile, so the number to set against
     240 KiB is distinct bytes a unit (`q11-units.py`). Busiest unit: Qwen4 two cards 292 / 338 / 320 KiB at 128 /
     256 / 512 rows (4 / 42 / 41 units over); Inkling one card 282 / 310 KiB at 512 / 1,024 (16 / 40 over). On (1, 2)
@@ -559,6 +575,16 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
     4.28 GB (`dram::CHANNEL_BYTES`). 13 GB over 120 units is ~110 MB a unit, so ~153 MB on the largest fits. The
     allocator's refusal is to name the channel's free total and largest block (in the next Q11 branch, no separate
     run); the next 1,024-row capture after Q11's changes then says which.
+  - **Both walls on the card, whole model at 256 rows (2026-12-19, `1797659433`, main `88a53ca0` + the router lanes
+    kernel, Qwen4 40 layers, `tp:0,1`, `TT_GEN_MAX_LEN=2048`, 256-row chunks, blocks measured fresh).** The program
+    cache first: 118 block candidates "did not capture" on NoC0(1, 2), the busiest unit the plans name (a capture
+    holding 212-243 KiB of 240 there). Then three captures "lie scattered where other traces' were" and cleared the
+    caches, and the residency-planned capture was refused. The plain capture of `Chunk { c: 256, len: 1024 }`, beside
+    `Step(64..2048)` (six) and `Chunk` 256 and 512, then failed: "no 24,385,920 contiguous bytes left on channel 0",
+    after 79 min. So at 256 rows the whole model fails where the plans said; with several traces resident the channel
+    wall bites at 24 MB, not only at 153 MB at 1,024 rows. Fragmentation or capacity is again not known: `88a53ca0`'s
+    refusal still names neither (the message naming the channel's free total and largest block is in `looped-blocks`,
+    uncommitted, and should land first, on its own).
   - **Candidate, not started: a unit's trace stream in pieces across blocks or channels**, if the stream wall stays
     after Q12. Checked (main `d0f7a265`, `trace::encode_region`): each call into a section already carries its own
     channel and address words (1-2 and 4-5 of the call entry), filled from one `(channel, base)` today. So sections
@@ -649,6 +675,80 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
     already removes; the same entries-by-kind table for Inkling two cards BFP8 at 128 and 512 rows (Inkling session),
     so one design serves both.
   - **Factor 2 on Qwen4 (2026-12-19, probe 2, [streaming-prefill.md](../completed-plans/streaming-prefill.md) §1.8).** The dense weight products run at ~400 GB/s and 25-32 TFLOPS at 128 rows: read-bound near peak. The "dense `float_matmul + float_matmul` pair at 31 GB/s" of `1797628779` was not a product. Its `what` is `row gather list + row gather list`, with 0 FLOPs: the matmul re-laying out its operands before the product (2.2 ms and 52 MB each at 512 rows). So Q6's dense side has no compute-bound question left. The loss is movement, under Q12.
+  - **Design: general read-in-place (owner, 2026-12-19, "make read-in-place general"; replaces "movement ops largest
+    first"; after Q11's lever 2, before runtime arguments; design first, no code until reviewed).** A view stops being a
+    copy: its consumer reads it where it lies. Generic over models; the arithmetic is unchanged, because a consumer
+    reading a view gets the bytes the copy would have held, so every step is held bit for bit to today's (both
+    contracts).
+    1. **View kinds by measured cost** (Inkling: sections `1797655780`, 128 rows, 850 ms chunk; Qwen4: `1797605275`,
+       512 rows, 177 ms chunk, ops by label; entries: Qwen4's 256-row plan. Qwen4's section table comes with `prof40`,
+       and the `[DEBUG-rg]` classes with the lever-2 plans, both pending):
+       | kind | Inkling | Qwen4 | today's path |
+       |---|--:|--:|---|
+       | broadcast / expand | 71.8 ms (8.4%) + 14.7 in attn.bias's fused expand | 7.7 ms; `bool_expand` and `broadcast/expand` 17% of entries | always copied: `gather_rows`, a trailing 1 by gather-transpose-gather-transpose (`ops.rs` `expanded`) |
+       | 2-D relayouts for a product's operand (head-major <-> 2-D, reshape not tile-aligned) | in the 106 ms of row gathers | 27 ms (15%) of `float_matmul`'s row gather lists | 2-D `float_matmul` takes only `transposed` (`to_dram`) |
+       | select by a routing index (a permutation) | 39.4 ms (4.6%), experts.dispatch | `float_select` 15.9 ms | never a view: `select_rows` (`SELECT_ROWS`, face rows) |
+       | reshape, other | in attn.* | 7.7 ms; `float_reshape` 11.4% of entries | view when `Strided::reshaped` holds, else `copy_blocks` / `split_row` / `repack` |
+       | cat | | 11.7 ms | `copy_blocks` into one buffer, else `gather_rows`, else `repack_many` |
+       | transpose / permute | | | already a view (stride swap); copied only by a consumer that needs a plain matrix |
+    2. **Consumers and what their readers express today** (`tt_isa::dm::record`, `tt-kernels` `tensor.rs`):
+       - *Products* read through `GATHER` (a `TensorRef`: a tile-aligned block with its parent's row stride, A or B
+         transposed, a ragged last row). The batched product already takes any tile-aligned `Strided` view as
+         `Block`s, and a batch of 1 re-reads its block (a broadcast for free). B reads by an index in L1
+         (`GATHER_INDEXED`, whole-tile blocks; routed, grouped, attention windows); A has no indexed mode. 2-D
+         `float_matmul` copies every view but a transpose.
+       - *Element-wise and SFPU chains* read through `READ_RUN`: row or column broadcast, column-major order,
+         transposed tiles, period-based block reads. `view_op` takes a view that fills a tile-aligned block one to
+         one. The fused chains (`fusion/mod.rs`) and rms_norm copy (`plain_dram`).
+       - *Reductions*: a whole reduction reads its source as it lies; a middle-dim one repacks first.
+       - *Missing*: (a) a zero-stride view (`Strided` cannot hold a broadcast; `expanded` copies at once); (b) A by
+         index; (c) a tile assembled from 32 rows at a row stride or by an index, one entry (today 64 face-row
+         entries, ~316 cycles each, `gather_rows`); (d) a view of several sources (`cat`).
+    3. **The descriptor and what still copies.** The descriptor exists: `views::Strided { src, base, strides }`
+       (`burn-tt/src/views.rs`). The work is to keep it alive to the consumer, in three steps by what each needs:
+       - **R1, no firmware: zero strides and tile-aligned views at every consumer.** `Strided` takes stride 0 on a
+         broadcast axis, and `expanded` returns a view. Element-wise reads it through `READ_RUN`'s broadcasts and
+         products through the batched path's block re-read. Inkling's S1 (broadcast as an operand) is this step, not
+         a separate mechanism. 2-D `float_matmul`, rms_norm and the fused chains take tile-aligned views as
+         `Block`s, the batched path's reader.
+       - **R2, one mover record, under the standing firmware approval: a tile assembled from rows.** One entry names
+         a source base, a row stride or an index list in L1, and the destination slot. B expands it into the face-row
+         reads itself, so entries drop ~64x (trace GDDR, Q11's channel wall) and B stops decoding an entry a face
+         row. It serves products' A and B, `READ_RUN` operands and `gather_rows` itself (its fallback becomes
+         this record). The face-row reads stay 64 B (32 B in BF16): whether B's issue rate or the NoC then bounds
+         them is the step's first measurement, on ttsim then one card, before any consumer uses it. Head-major
+         relayouts that are not tile-aligned, and selects by a routing index (experts.dispatch: A read by the pages'
+         token rows), are its first users.
+       - **R3: several sources.** `cat` as a list of views, each consumer reading its pieces in turn (the products'
+         `K` already runs over blocks). Only if R1-R2 leave it on the list.
+       - **Still copied:** reshapes with element-level moves (rows not whole, columns not in 16s), negative steps,
+         views whose consumer reads them many times (more reads than one copy and one read cost, decided by the
+         consumer's read count, not a size), and anything smaller than one tile. The copy paths stay as fallbacks,
+         and the tile-row gather becomes R2's record.
+    4. **Order and gates.** Ranked by ms saved from the section tables. Provisionally: R1 (Inkling ~86 ms, 10%;
+       Qwen4's share and the 2-D product's tile-aligned share wait on `prof40` and `[DEBUG-rg]`), then R2 (Inkling
+       39.4 ms dispatch + the non-aligned relayouts; Qwen4 15.9 + the rest of the 27), then R3. Each step:
+       - bit for bit against today's copies on the dummy device (digests), and on one card;
+       - a negative control per view kind (a wrong stride or index must fail);
+       - conformance (`burn-tt` routing changes), step12 on card 0, and step172 / step173 plus a new ttsim gate for
+         R2's record;
+       - entries a row and chunk ms beside the factor table and M2;
+       - decode unchanged or better, by digest and step time on two cards.
+    5. **Not in this item:** in-tile transposes beyond the existing paths (`READ_TRANSPOSED` per datum; B's unpacker
+       transpose, unverified on silicon), and producers writing their consumer's layout (a later, separate lever).
+- [ ] **Q13. Constant folding at capture (T; roofline review 2026-12-19, design).** Ops whose result is the same at every
+  replay run at every replay: Qwen4's DeltaNet block masks (`row.div_scalar(s).equal(col.div_scalar(s))` on an arange,
+  qwen35.rs:1019), a few ops a layer a chunk across 30 layers, and their programs (part of `int_div_scalar`'s 19.9 KB on
+  the busiest unit). Capture evaluates such an op once and the trace holds its result as a constant: fewer runs and
+  fewer programs. Guards:
+  1. Fold only an op whose whole input cone is shape-only (arange, constants, and ops of those), decided from the
+     graph, never by op name. Position-dependent ops stay live (QSA's `visible.div_scalar(c)`, the sparse groups'
+     `start.div_scalar(c)`). The gate's negative control feeds a position-dependent input and checks it is not folded.
+  2. The folded op runs on the device once, at capture, and its result is held in GDDR as a trace constant: no host
+     evaluation (model gates reject staged host compute; this must not look like one). The constants' bytes count in
+     the trace's GDDR budget (Q0), which matters at 1,024 rows.
+  Generic: any model's constant masks and index tables. The model-side alternative (hoisting the masks per chunk
+  size at prepare) is cheaper but Qwen-specific.
 - [ ] **Q7. Glue fused (T and I).** The element-wise and norm chains of a chunk as fused ops (`burn-tt/src/fusion/`),
   26% + 11% of an 8-row chunk today. The same fusion is decode's main lever.
 - [ ] **Q8. The router's top-k and sort at large chunks (T).** At 512 rows `route_pages` (slice 9's counting sort) runs on
