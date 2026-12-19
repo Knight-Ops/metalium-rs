@@ -274,6 +274,7 @@ measured on main before #98-#102.
 §4's table is traffic only. A unit also has to do the arithmetic, and the expert products are dealt by page, so the
 busiest unit sets their time. **Every number here is modelled**; a page's compute has not been measured on a card.
 `step382` measures it (built, not run): `cargo xtask silicon --release --device 0 --filter step382_page_compute`.
+It times an F32 and a BF16 `A`, each at HiFi4 and HiFi2, so it also bounds R6's products before they are built.
 
 **A page's compute** is `gate`, `up` and `down` over one tile row, 7,776 tile pairs. Values for it:
 
