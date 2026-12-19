@@ -33,6 +33,12 @@
 //! * **Admission**: a program larger than half the region is not cached
 //!   ([`Placed::Bypass`]); it runs from the fixed slot, as before, so one huge
 //!   kernel cannot flush everything else.
+//! * **Reserved** while an op whose units wait on each other's credits is queued
+//!   ([`ProgramCache::set_reserving`]): every program its lists name is placed before any unit's
+//!   list is queued (`Session::place_linked`), and kept through the drains its queueing makes,
+//!   which unpin everything ([`ProgramCache::unreserve_all`] once the op is queued). Unreserved,
+//!   a later list's placement could evict an earlier list's programs of the same op, and its
+//!   own placement be refused after partners' lists were queued, which then wait forever.
 //! * **Invalidated** whenever the tile is reset ([`ProgramCache::clear`]).
 //! * **Fenced** where a copy queued behind what is in flight took a program's place
 //!   ([`ProgramCache::restore_queued`]: a segmented trace's B-mover copies): the bytes of what it
@@ -118,6 +124,10 @@ pub enum Event {
     },
     UnprotectAll,
     UnpinAll,
+    /// [`ProgramCache::set_reserving`].
+    Reserving(bool),
+    /// [`ProgramCache::unreserve_all`].
+    UnreserveAll,
     ClearUnheld,
     ClearUnprotected,
     Clear,
@@ -171,6 +181,8 @@ impl Event {
             Event::Protect { hash, at } => format!("protect\t{hash}\t{at}"),
             Event::UnprotectAll => "unprotect_all".into(),
             Event::UnpinAll => "unpin_all".into(),
+            Event::Reserving(on) => format!("reserving\t{}", *on as u8),
+            Event::UnreserveAll => "unreserve_all".into(),
             Event::ClearUnheld => "clear_unheld".into(),
             Event::ClearUnprotected => "clear_unprotected".into(),
             Event::Clear => "clear".into(),
@@ -237,6 +249,8 @@ impl Event {
             },
             "unprotect_all" => Event::UnprotectAll,
             "unpin_all" => Event::UnpinAll,
+            "reserving" => Event::Reserving(b(1)?),
+            "unreserve_all" => Event::UnreserveAll,
             "clear_unheld" => Event::ClearUnheld,
             "clear_unprotected" => Event::ClearUnprotected,
             "clear" => Event::Clear,
@@ -282,6 +296,9 @@ struct Resident {
     held: u32,
     /// Held by the capture in progress: never evicted until it ends.
     protected: bool,
+    /// Named by a list of the op being queued ([`ProgramCache::set_reserving`]): never evicted,
+    /// whatever unpins it, until [`ProgramCache::unreserve_all`].
+    reserved: bool,
 }
 
 /// One tile's program cache: see the module documentation.
@@ -305,6 +322,11 @@ pub struct ProgramCache {
     /// a queued copy evicted that a list queued before it may still run from
     /// ([`ProgramCache::restore_queued`]). Free again at [`ProgramCache::unpin_all`].
     fenced: Vec<(u64, u64)>,
+    /// Whether what is placed now is reserved ([`ProgramCache::set_reserving`]).
+    reserving: bool,
+    /// Whether anything was reserved since [`ProgramCache::unreserve_all`]: every op calls it, so
+    /// it costs nothing where none was.
+    any_reserved: bool,
 }
 
 /// Is a role program of `words` words cached on a tile, rather than run from
@@ -341,6 +363,8 @@ impl ProgramCache {
             changes: 0,
             log: None,
             fenced: Vec::new(),
+            reserving: false,
+            any_reserved: false,
         }
     }
 
@@ -451,6 +475,7 @@ impl ProgramCache {
             let r = &mut self.resident[i];
             r.last_use = self.clock;
             r.pinned = true;
+            r.reserved |= self.reserving;
             self.stats.hits += 1;
             return Ok(Placed::Hit(r.at));
         }
@@ -465,6 +490,7 @@ impl ProgramCache {
             pinned: true,
             held: 0,
             protected: false,
+            reserved: self.reserving,
         });
         self.by_hash
             .entry(h)
@@ -487,7 +513,9 @@ impl ProgramCache {
                 .resident
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| !r.pinned && !r.protected && (r.held == 0 || held_too))
+                .filter(|(_, r)| {
+                    !r.pinned && !r.protected && !r.reserved && (r.held == 0 || held_too)
+                })
                 .min_by_key(|(_, r)| (r.held > 0, r.last_use))
                 .map(|(i, _)| i)
                 .ok_or(CacheError::Full { bytes })?;
@@ -693,7 +721,7 @@ impl ProgramCache {
         if self
             .resident
             .iter()
-            .any(|r| across(r) && (r.pinned || r.protected || !evict))
+            .any(|r| across(r) && (r.pinned || r.protected || r.reserved || !evict))
             || (!evict && self.fenced_across(at, bytes))
         {
             return Err(CacheError::Full { bytes });
@@ -710,6 +738,7 @@ impl ProgramCache {
             pinned: true,
             held: 1,
             protected: false,
+            reserved: false,
         });
         self.by_hash
             .entry(h)
@@ -772,7 +801,11 @@ impl ProgramCache {
         );
         let len_of = |r: &Resident| (r.words.len() as u64 * 4).next_multiple_of(ALIGN);
         let across = |r: &Resident| r.at < at + bytes && at < r.at + len_of(r);
-        if self.resident.iter().any(|r| across(r) && r.protected) {
+        if self
+            .resident
+            .iter()
+            .any(|r| across(r) && (r.protected || r.reserved))
+        {
             return Err(CacheError::Full { bytes });
         }
         let evicted: Vec<(u64, u64)> = self
@@ -792,6 +825,7 @@ impl ProgramCache {
             pinned: true,
             held: 1,
             protected: false,
+            reserved: false,
         });
         self.by_hash
             .entry(h)
@@ -871,11 +905,46 @@ impl ProgramCache {
         }
     }
 
+    /// From now until `set_reserving(false)`, every program placed or hit is reserved: kept
+    /// whatever unpins or clears, until [`ProgramCache::unreserve_all`]. For an op whose units
+    /// wait on each other's credits (`Session::place_linked`): all its lists' programs must stay
+    /// resident together until every unit's lists are queued.
+    pub fn set_reserving(&mut self, on: bool) {
+        self.note(|_| Event::Reserving(on));
+        self.reserving = on;
+        self.any_reserved |= on;
+    }
+
+    /// The op whose programs were reserved is queued: they are pinned or held as any are.
+    pub fn unreserve_all(&mut self) {
+        if !self.any_reserved {
+            return;
+        }
+        self.note(|_| Event::UnreserveAll);
+        (self.reserving, self.any_reserved) = (false, false);
+        for r in &mut self.resident {
+            r.reserved = false;
+        }
+    }
+
+    /// Bytes reserved ([`ProgramCache::set_reserving`]).
+    pub fn reserved_bytes(&self) -> u64 {
+        self.resident
+            .iter()
+            .filter(|r| r.reserved)
+            .map(|r| (r.words.len() as u64 * 4).next_multiple_of(ALIGN))
+            .sum()
+    }
+
     /// Evict everything no trace holds: room made at once, as
     /// [`ProgramCache::clear`] would, but for the programs a trace names.
     pub fn clear_unheld(&mut self) {
         self.note(|_| Event::ClearUnheld);
-        while let Some(i) = self.resident.iter().position(|r| r.held == 0) {
+        while let Some(i) = self
+            .resident
+            .iter()
+            .position(|r| r.held == 0 && !r.reserved)
+        {
             self.evict(i);
         }
     }
@@ -886,7 +955,11 @@ impl ProgramCache {
     /// in, so first fit packs its programs from the region's base.
     pub fn clear_unprotected(&mut self) {
         self.note(|_| Event::ClearUnprotected);
-        while let Some(i) = self.resident.iter().position(|r| !r.pinned && !r.protected) {
+        while let Some(i) = self
+            .resident
+            .iter()
+            .position(|r| !r.pinned && !r.protected && !r.reserved)
+        {
             self.evict(i);
         }
     }
@@ -1522,6 +1595,77 @@ mod tests {
             assert_eq!(Event::parse(&e.line()).as_ref(), Some(e), "{}", e.line());
         }
         assert_eq!(Event::parse("bogus\t1"), None);
+    }
+
+    /// A linked op's programs, reserved while its lists are queued (`Session::place_linked`):
+    /// whatever unpins or clears the cache, no placement, restore or clear evicts them, so a
+    /// later list of the op is refused while nothing of it is queued, never after. Unreserved,
+    /// they are evictable as any.
+    #[test]
+    fn reserved_programs_stay_until_unreserved() {
+        // Four 256-byte programs fill a 1 KiB cache; the third alone is not reserved.
+        let mut c = ProgramCache::new(region(0x400));
+        let (a, b, f, g) = (prog(1, 64), prog(2, 64), prog(3, 64), prog(4, 64));
+        c.set_reserving(true);
+        let Placed::Upload(at_a) = c.place(&a).unwrap() else {
+            panic!("a placed")
+        };
+        let Placed::Upload(at_b) = c.place(&b).unwrap() else {
+            panic!("b placed")
+        };
+        c.set_reserving(false);
+        let Placed::Upload(at_f) = c.place(&f).unwrap() else {
+            panic!("f placed")
+        };
+        c.set_reserving(true);
+        let Placed::Upload(at_g) = c.place(&g).unwrap() else {
+            panic!("g placed")
+        };
+        c.set_reserving(false);
+        assert_eq!(c.reserved_bytes(), 3 * 256);
+        // What a queueing's drains and a full placement's retry do.
+        c.unpin_all();
+        c.clear_unheld();
+        c.clear_unprotected();
+        for at in [at_a, at_b, at_g] {
+            assert!(c.resident_at(at).is_some(), "reserved at {at:#x} evicted");
+        }
+        assert!(
+            c.resident_at(at_f).is_none(),
+            "the unreserved one is evictable"
+        );
+        // A 512-byte program fits only over a reserved one: refused, even evicting held ones.
+        let e: Arc<[u32]> = prog(5, 128).into();
+        assert!(matches!(
+            c.place_hashed_evicting(&e, hash(&e), true),
+            Err(CacheError::Full { .. })
+        ));
+        // Nor can a trace's restore, or a queued copy, put a program over one.
+        let r: Arc<[u32]> = prog(6, 64).into();
+        assert!(matches!(
+            c.restore(&r, hash(&r), at_b, true),
+            Err(CacheError::Full { .. })
+        ));
+        assert!(matches!(
+            c.restore_queued(&r, hash(&r), at_g),
+            Err(CacheError::Full { .. })
+        ));
+        // Once the op is queued, they go as any unpinned program does.
+        c.unreserve_all();
+        assert_eq!(c.reserved_bytes(), 0);
+        assert!(matches!(
+            c.place_hashed_evicting(&e, hash(&e), true),
+            Ok(Placed::Upload(_))
+        ));
+    }
+
+    /// Unreserving where nothing was reserved logs and changes nothing: every op calls it.
+    #[test]
+    fn unreserving_nothing_is_free() {
+        let mut c = ProgramCache::new(region(0x400));
+        c.set_log(true);
+        c.unreserve_all();
+        assert!(c.take_log().is_empty());
     }
 }
 
