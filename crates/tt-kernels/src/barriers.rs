@@ -2222,8 +2222,6 @@ mod tests {
             freed: Vec::new(),
             ops: records,
             failed: None,
-            scattered: false,
-            crowded: false,
             weight_anchor: None,
             weight_units: 0,
             unit_anchors: Vec::new(),
