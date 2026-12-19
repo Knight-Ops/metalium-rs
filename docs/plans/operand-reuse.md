@@ -194,6 +194,8 @@ measured rate.
 
 ## 4. Projection
 
+**Traffic only.** §4.2 adds the compute term.
+
 Per-row estimate ≈ per-row bytes / 447 GB/s (the plans' own rate). The fixed cost stays 114 ms; the fixed-cost
 reduction is trace-records.md's. Times at 8k are `8,192 × (per row + 114 ms / c)`.
 
@@ -266,6 +268,46 @@ measured on main before #98-#102.
   3. the experts' chains and dispatch removed (§2.3), which R0-R4 do not do.
 - **Arithmetic floor:** 11 GFLOP a row at 70-100 TFLOPS (H1's measured default) is 0.11-0.16 ms a row, 0.9-1.3 s at
   8k. It is under M2, but a third of it.
+
+### 4.2 The compute term (modelled)
+
+§4's table is traffic only. A unit also has to do the arithmetic, and the expert products are dealt by page, so the
+busiest unit sets their time. **Every number here is modelled**; a page's compute has not been measured on a card.
+
+**A page's compute** is `gate`, `up` and `down` over one tile row, 7,776 tile pairs. Three values for it:
+
+| Source | ms a page |
+|---|--:|
+| Peak arithmetic at HiFi2 | 0.18 |
+| **Measured on other products:** kernels with every gather skipped, BF16 `A`, HiFi2 or LoFi, 52-60 ns a pair (`1794535991`) | **~0.43** |
+| The blocked product's fitted constants, HiFi4 (`BLOCK_PAIR_US` 0.2) | 1.69 |
+
+The middle one is the best guess. It is not these products: their `A` is F32 and their blocks are narrower.
+
+**Where it binds.** A visit takes the longer of the card's traffic (447 GB/s) and the busiest unit's time, where a
+page's reads (1.37 ms at 7 GB/s a unit) and its compute add, as they share one set of slots. This is after R1 and
+without R2, 128 uniform experts, with the page counts of the R1 build (#113):
+
+| Chunk | Busiest unit's pages, read / computed | Card traffic, ms a visit | Busiest unit, ms a visit at 0.18 / 0.43 / 1.69 | Unit binds above | Added to 8k at 0.18 / 0.43 / 1.69 |
+|--:|--:|--:|--:|--:|--:|
+| 128 | 1 / 1 | 1.41 | 1.6 / 1.8 / 3.1 | 0.05 ms a page | 0.4 / 1.2 / 5.1 s |
+| 256 | 2 / 2 | 1.41 | 3.1 / 3.6 / 6.1 | always (its reads alone) | 2.6 / 3.4 / 7.2 s |
+| 1,024 | 2 / 3 | 3.37 | 3.3 / 4.0 / 7.8 | 0.21 ms | 0 / 0.3 / 1.7 s |
+| 2,048 | 3 / 5 | 6.37 | 5.0 / 6.3 / 12.6 | 0.45 ms | 0 / 0 / 1.2 s |
+
+- **At 128 and 256 rows the busiest unit binds,** at any of the three values. At 256 that is the deal more than the
+  arithmetic: two pages' reads alone outlast the card's traffic.
+- **At 1,024 rows it binds** at the measured value, slightly.
+- **At 2,048 rows it is a tie** at the measured value (6.3 against 6.4 ms), so nothing is added, and nothing is spare.
+- **So 8k at 2,048 rows after R0-R5, without R2, is ~4.2 s of traffic plus 0-1.2 s: ~4.2-5.4 s** (estimate).
+- **Cutting the products' traffic further moves the bound to compute.** Any later saving of expert `B` at 2,048 rows
+  gains little in time unless the pages' reads or arithmetic on the busiest unit fall too.
+- **Skipping the math on unused pages** saves nothing at 2,048 rows at the measured value, and 0.65 s at the fitted one.
+  Measuring a page's compute decides whether it is worth firmware.
+
+**The other products** do 4.9 GFLOP a row, 40 TFLOP at 8k: 0.4-0.6 s at the 70-100 TFLOPS the large product runs at
+today, against ~0.5 s of traffic left after R3. So compute is close to binding there too at large chunks. At 128 rows
+these products run on 24-48 units, and no rate is claimed.
 
 ## 5. Phases
 
