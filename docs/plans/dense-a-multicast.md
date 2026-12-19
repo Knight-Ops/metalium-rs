@@ -16,12 +16,12 @@ estimates, so bytes are the firmer figure.
 
 | | Qwen4, 256 rows (plan) | Qwen4, 1,024 rows (model) | Inkling, 128 rows (plan) | Inkling, 1,024 rows (model) |
 |---|--:|--:|--:|--:|
-| Dense products' reads, a chunk | 26.8 GB | 62–70 GB | 15.1 GB | 73–74 GB |
+| Dense products' reads, a chunk | 26.8 GB | 62–70 GB | 15.1 GB | ~51 GB |
 | Each operand once (ideal) | 4.5 GB | 10.6 GB | 3.5 GB | 7.8 GB |
 | `A` term (`A` × column groups) | ~16 GB | 39–47 GB | | 34–36 GB |
 | `B` term (`B` × row groups) | ~6 GB | 12 GB | | 8–9 GB |
-| Excess a row | 82 MB | 50–58 MB | 97 MB | 64–65 MB |
-| Excess, an 8k prefill | ~0.7 TB, ~1.5 s | 0.41–0.48 TB, 0.85–0.98 s | ~0.74 TB, ~1.5 s | 0.52–0.53 TB, ~1.1 s |
+| Excess a row | 82 MB | 50–58 MB | 97 MB | ~43 MB |
+| Excess, an 8k prefill | ~0.7 TB, ~1.5 s | 0.41–0.48 TB, 0.85–0.98 s | ~0.74 TB, ~1.5 s | ~0.35 TB, ~0.7 s (~44 GB a chunk) |
 
 **Why it doesn't amortize.** A unit's share of a dense product is a block of output columns over the chunk's rows.
 Every column group re-reads the same rows of `A`, so `A` is read once per column group: deltanet in_proj 65×, qkv 58×,
@@ -129,6 +129,26 @@ Is it still worth over 1% after (2)? No.
 It is left out. **`B`'s own growth with rows** is a different matter: `BLOCK_SIDE_MAX` = 16 caps row blocks at 512
 rows, ~5 GB of excess a 1,024-row chunk over all products. Raising the cap, or multicasting `B` too (2-D, W2's
 retry once senders keep up), is the next item if (2) holds.
+
+## 8. The routers' `row_products`: parked
+
+The census first assumed the routers' `row_products` read linearly in rows, which made Inkling's ~29 GB of a 1,024-row
+chunk. Checked against the planner (`census/router-row-products.md`), it is not:
+- It is an SFPU sum of products (`burn_tt::row_products` → `Session::sum_products_lanes`, tensor.rs ~10828), not a
+  Matrix Unit product. A job is (an `xᵀ` tile column, an output tile column, a lane subset); `lanes` starts at 16 and
+  halves until every unit has work. So `W` is read `groups·32/lanes` times and `xᵀ` `ct·32/lanes` times, and the output
+  is written 32× (31 of every 32 rows zero).
+- Reads, modelled exactly against both plans: Inkling 76.7 MB at 128 and 256 rows, 153 MB at 1,024; Qwen4 68.2 MB at
+  256, 273 MB at 1,024. Inkling's router is **~7 GB of a 1,024-row chunk**, worth ~0.1 s an 8k prefill by bytes.
+
+Three fixes, **parked** (roofline, 2026-12-19), none built:
+1. **As an ordinary F32 × F32 product:** 3–8× fewer bytes, no transpose and no 32× output. But it changes the sum
+   order that top-k sees, so it needs a routing-agreement gate (ADR 0008). The callers decide (qwen4/model.rs ~555,
+   moe.rs ~87).
+2. **32 lanes a job:** this halves both repeats, but it presses on the op that already has the largest programs
+   (35–37 KB at the busiest unit).
+3. **`W` held in L1 across a unit's jobs** (1.2–2.1 MB): the one to revisit if the routers show up in a card
+   profile.
 
 ## 8. Sharing with Inkling
 
