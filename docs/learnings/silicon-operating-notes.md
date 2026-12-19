@@ -892,6 +892,51 @@ tensor route changed; no performance claim accompanies diagnostic adoption.
   bytes clear 12 bytes past the argument, on the caller's stack. The first version of `ioctl::lock_ctl` (never
   called before this) did that and the process died with SIGSEGV (exit 139) at its first `open_card`.
 
+## Another process's window: `tt-smi -r` on one card retargets the other card's windows (2026-12-18/19, cards 0 and 1)
+
+Every process on a card configures its TLB windows through the same configuration array in BAR0, and the driver
+arbitrates which process owns which index (`ALLOCATE_TLB`). Until 2026-12-19 `Device` never asked it: its pool handed
+out indices 0..209 from a local list (`tt-kmd`'s `TlbReservation` and its crate docs described claiming, but nothing
+called `Kmd::allocate_tlb`). `tt-smi -r` on one card opens the other too, the driver hands it the lowest index it
+thinks is free, and `tt-smi` retargets that index: a window this process holds. `Device::retarget` trusts its shadow,
+so every later read through the window returns the new target's words (zeros, in each case seen) until something
+forces a retarget.
+
+- **Symptom:** a list "did not finish (last finished: 0)" on a unit that had finished it. Four 512-row Qwen4 runs
+  (1797636752, 1797638118 on card 0; 1797638813, 1797639701 on card 1), each failing 25-56 s (dump and teardown
+  included) after the other card's `tt-smi -r`, which several times ended in `Bus error (core dumped)`. The stall dump
+  read QUEUE_DONE equal to the descriptor the host gave up on (51,746 / 63,300 / 355 / 53,394), every unit's queue
+  drained and its coordinates intact, while its first reads of (1, 2)'s mailboxes were garbage and later ones right.
+  The earlier 512-row "hangs" (1797627474, 1797631294, Inkling's router-b 1797630573) fit the same timing. A
+  `[DEBUG-hang]` loop hung with the block search on (2 of 3 runs, card 0) and off (2 of 7, card 1): not the search,
+  not the program cache, not the card. The card-side hypotheses cleared on the way are in
+  [failed-approaches.md](failed-approaches.md#firmware).
+- **Measured** (`probe_window_shadow`, 2026-12-19 01:11-01:18 UTC under `all`: one window held on the read card, a
+  known word read through it every ms for 60 s, the window's own configuration words in BAR0 read beside each read, a
+  fresh window reading the same word as a check; the other card reset by `tt-smi -r` during the read):
+
+  | Arm | Code | Read | `tt-smi -r` | Reads | Differed | Window configuration |
+  |---|---|---|---|---|---|---|
+  | A | main | card 0 | none | 56,494 | 0 | unchanged |
+  | B | main | card 0 | card 1 | 56,325 | **34,009**, all 0 | **moved** to `[fffffff8, 17ff, 40]` at 23.78 s; the fresh window read the word |
+  | C | main | card 1 | card 0 | 56,575 | 0 | unchanged |
+  | D | windows claimed | card 0 | card 1 | 56,300 | 0 | unchanged |
+  | E | windows claimed | card 1 | card 0 | 56,314 | 0 | unchanged |
+
+  Arm C did not collide in its one sample, probably because the driver gave `tt-smi` an index the reading process
+  did not hold (not checked); a collision needs the index handed out to be one in use. One sample per arm; the gate below does not depend on
+  `tt-smi`.
+- **Fix:** an arbitrating transport (`Transport::arbitrates_windows`, `claim_window`; `Kmd` claims through
+  `ALLOCATE_TLB`) gives `Device` only windows the driver gave it, each claimed once and kept for the `Device`'s life.
+  Gate `step356_window_claims` (silicon): a held window is never handed to a second driver handle, and its reads stay
+  right while that handle retargets its own (card 0, 1.42 s). The negative control, the same `Kmd` behind a transport
+  that does not arbitrate, collides: the second handle is given the held index, retargets it, and the read returns the
+  other tile's word (1.39 s). Both PASS, run 1797647419; `step12_mnist`'s single-card tests on the fix 7/7
+  (1797647426, 1797647431, 1797647437).
+- **After the fix (main `88a53ca0`, card 0, 2026-12-19):** 512-row Qwen4 chunks (4 layers) ran clean twice: prefills of 1,016 and 2,040 tokens (bench `1797648979`, 0 did-not-finish) and a profiled 504-token run (`1797649586`, 177.5 ms chunk, PASS). The 512-row hold is lifted.
+- **Until a build has the fix:** never `tt-smi -r` one card while the other runs a job (`/mnt/nvme/tt-lock.sh`'s
+  rules: reset only under `all`).
+
 ## Matmul accumulation: the Matrix Unit's group adder (2026-10-11, card 0 and ttsim)
 
 Found by two of Burn's `conv3d` tests (`test_conv3d_groups`, `test_conv3d_complex`: `arange` operands, outputs of
@@ -995,6 +1040,15 @@ Image sizes after the change (`cargo xtask fw-size`): `dm_b` safe 43,140 bytes o
 47,800 (room 4,424); `run_record` 10,524 bytes at `0x27cc`.
 
 ## RISCV B's image budget (2026-10-13, ttsim and card 0)
+
+**Update 2026-12-19: the bounded acknowledgement waits** (NC's run of multicasts and B's barrier release,
+`wait_acks`, `dm::error::ACKS`) cost, on main `d0f7a265` (`cargo xtask fw-size`): `dm_b` 44,276 -> 44,456 bytes
+(safe, 7,768 left) and 50,664 -> 50,728 (`profile`, 1,496 left of 52,224); `dm_nc` 19,884 -> 20,104 (safe) and
+22,984 -> 23,056 (`profile`, 1,520 left). A first draft, polling through `dataflow::Poll` (the roles' panics too),
+was larger. B's slot cannot grow: it ends at T0's image, and the role images end at NC's reset PC (`0x12000`), the
+`profile` ones within 252-536 bytes of their slots. Moving code between `.text.hot` and `.text.warm` reorders it and
+frees nothing; where a `profile` image's bytes are, `llvm-nm --size-sort` against the safe image's (the `profile`
+stamps inlined into `run_record` are the largest difference).
 
 **Update 2026-11-06: the firmware diet; B's slot is 52,224 bytes, the role slots 7,168 (`0x1C00`).** Measured with
 `cargo xtask fw-size` (new: every shipped feature set, each image's bytes to the end of its last L1 section, its slot
@@ -2074,6 +2128,30 @@ The E1 image's queue mode (`tt_isa::eth::mover::queue`, `docs/plans/tensor-paral
   both links (`tt_tests::bench::wait_for_links`) and then say to reset the cards, instead of failing their setup.
 - **No `pc` for Ethernet cores, and ttsim does not model their NIU counters:** a host read of an Ethernet tile's
   `NIU_BASE + 0x20C` or `+ 0x210` ends a ttsim process (divergence row 106); on silicon the host reads them.
+
+## E1's sender list streamed through its region as a ring (2026-12-18, cards 0 and 1)
+
+A mesh trace's sender list that the 48 KB descriptor region does not hold (two-card Inkling at 512 rows: 1,776 entries
+and 2,112 pieces, 90,624 B a card, 1.84x the region) is streamed (`tt_kernels::link::stream`): the host writes the
+first window, issues both cards, then refills each sender as it sends (reads E1's `ISSUED`, rewrites the sent slots and
+pieces, fences with a readback, advances `LIMIT`). Gates `silicon_mesh_stream`, cards 0 and 1 under one `all` lock:
+
+- **Bit for bit, both cards** (`streamed_sender_lists_replay_bit_for_bit`, run `1797634396`): a 48-entry list through
+  a 4-slot ring (3,064 pieces), with no delay and with a 2 ms host delay a refill, and a 2,000-exchange list through
+  its own 307-slot ring. `Mesh::stream_stats`, card 0 / card 1:
+  | case | refills | min ahead | E1 stalled at its bound |
+  |---|--:|--:|--:|
+  | 4 slots, no delay | 15 / 15 | 0 / 0 | 18.3 us / 0 |
+  | 4 slots, 2 ms delay | 12 / 12 | 0 / 0 | 4.8 / 4.4 us |
+  | 2,000 exchanges, 307 slots | 11 / 11 | 50 / 50 | 0 / 0 |
+  A ring of a few slots runs E1 dry (`min_ahead` 0) and costs it microseconds a list, not a failure; a ring sized to
+  the region stays 50 entries ahead and never stalls E1.
+- **A stalled stream fails by name** (`a_stalled_stream_fails_by_name`, run `1797634447`): the host stops refilling;
+  after 10 s the replay returns `stalled: card 0: its sender sent nothing for 10s with 8 of 48 transfers written and 4
+  sent (E1's error code 0)` (`MeshError::Stream`), both cards' exchange waits are cancelled through their abort
+  words, and the mesh refuses later use (`MeshError::Stopped`).
+- **`LIMIT` is never written 0** while a slot ahead is unwritten (held one back at the u32 wrap): E1 reads `LIMIT` 0 as
+  "nothing loaded".
 
 ## A Tensix writes an Ethernet tile's L1 on NoC #1 (2026-11-29, card 0)
 

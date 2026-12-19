@@ -54,6 +54,15 @@
 //! `TT_PROFILE` ending in `.json` keeps the raw timestamp trace of every entry instead
 //! (`tt_kernels::profile`). Programs can turn the mode on and read it without the environment:
 //! [`profile_mode`], [`profile_report`].
+//!
+//! **Sections** (`TT_SECTIONS=1`, opt-in on top of a profile or a plan): model code names its
+//! parts with [`section`] (`"attn.qkv"`, nested scopes joined by `.`), and every op queued inside
+//! one carries the name into a capture's records (`tt_kernels::trace::OpRecord::section`).
+//! `summary.md` then charges each trace's time, entries and GDDR bytes to the sections and lists
+//! the costliest call sites; a plan's `op_rows` carry it too. Under `Fusion` a section's ends
+//! drain the fusion stream (its queued ops run before the name changes), so no fusion crosses a
+//! section: a run with sections can fuse less than one without. Off (the default), a section is
+//! one cached flag read and nothing else.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -313,4 +322,142 @@ pub fn profile_mode_cards(
 /// [`profile_report`] of every card `device` computes on, in card order.
 pub fn profile_reports(device: TtDevice) -> Result<Vec<Profile>, TtError> {
     server::run(device, |e, _| e.profile_reports())
+}
+
+/// Whether [`section`] names anything: `TT_SECTIONS` set (and not `0`), read once.
+pub fn sections_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match SECTIONS_PROBE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => *ON.get_or_init(|| std::env::var_os("TT_SECTIONS").is_some_and(|v| v != "0")),
+    }
+}
+
+/// [`probe_sections`]'s override: 0 the environment's, 1 off, 2 on.
+static SECTIONS_PROBE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Turn sections off or on whatever `TT_SECTIONS` says (`None`: the environment's again), for a
+/// gate's negative control. Change it only with no section open. Dev-facing.
+#[doc(hidden)]
+pub fn probe_sections(on: Option<bool>) {
+    let v = match on {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    SECTIONS_PROBE.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The section the ops queued now belong to: set where their jobs are queued (the fusion stream's
+/// thread under `Fusion`, the caller's otherwise), in order with them.
+static CURRENT: std::sync::Mutex<&'static str> = std::sync::Mutex::new("");
+
+thread_local! {
+    /// The caller's open sections, outermost first.
+    static OPEN: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The section a job queued now is charged to (`""` with sections off or none open).
+pub(crate) fn current_section() -> &'static str {
+    if !sections_on() {
+        return "";
+    }
+    *CURRENT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `parts` joined by `.`, kept for the process's life (a section's name is a record's label).
+fn intern(parts: &[&'static str]) -> &'static str {
+    static NAMES: std::sync::Mutex<BTreeMap<String, &'static str>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    let name = parts.join(".");
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&n) = names.get(&name) {
+        return n;
+    }
+    let n: &'static str = Box::leak(name.clone().into_boxed_str());
+    names.insert(name, n);
+    n
+}
+
+/// Make `name` the section of the ops `B` queues from here on, in order with them: under
+/// `Fusion<TtBackend>`, drain the device's fusion stream and set it on the stream's thread; on
+/// `TtBackend`, set it here; on any other backend, nothing (no burn-tt records to name).
+fn publish<B: burn_backend::Backend>(device: &B::Device, name: &'static str) {
+    use std::any::{Any, TypeId};
+    let set = move || *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = name;
+    let Some(device) = (device as &dyn Any).downcast_ref::<TtDevice>() else {
+        return;
+    };
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<burn_fusion::Fusion<crate::TtBackend>>() {
+        burn_fusion::get_client::<crate::TtBackend>(device).sync(set);
+        return;
+    }
+    if TypeId::of::<B>() == TypeId::of::<crate::TtBackend>() {
+        let _ = device;
+        set();
+    }
+}
+
+/// An open [`section`]: closing it (dropping it) gives the ops queued after it the enclosing
+/// section's name again.
+#[must_use = "a section names the ops queued while it is open: keep it until they are"]
+pub struct Section {
+    close: Option<Box<dyn FnOnce()>>,
+}
+
+impl Drop for Section {
+    fn drop(&mut self) {
+        if let Some(close) = self.close.take() {
+            close();
+        }
+    }
+}
+
+/// Name the model code's part that queues the ops from here on until the returned [`Section`] is
+/// dropped: `"embed"`, `"norm"`, `"attn.qkv"`, `"router"`, `"experts.gate_up"`, `"head"`, ...
+/// Nested sections join their names with `.`. With `TT_SECTIONS` unset this does nothing; set, it
+/// drains a fusion stream at both ends (see the module documentation).
+pub fn section<B: burn_backend::Backend>(device: &B::Device, name: &'static str) -> Section
+where
+    B::Device: 'static,
+{
+    if !sections_on() {
+        return Section { close: None };
+    }
+    let opened = OPEN.with(|o| {
+        let mut o = o.borrow_mut();
+        o.push(name);
+        intern(&o)
+    });
+    publish::<B>(device, opened);
+    let device = device.clone();
+    Section {
+        close: Some(Box::new(move || {
+            let outer = OPEN.with(|o| {
+                let mut o = o.borrow_mut();
+                o.pop();
+                if o.is_empty() {
+                    ""
+                } else {
+                    intern(&o)
+                }
+            });
+            publish::<B>(&device, outer);
+        })),
+    }
+}
+
+/// [`section`] around `f`: `f`'s ops are charged to `name`.
+pub fn in_section<B: burn_backend::Backend, R>(
+    device: &B::Device,
+    name: &'static str,
+    f: impl FnOnce() -> R,
+) -> R
+where
+    B::Device: 'static,
+{
+    let _section = section::<B>(device, name);
+    f()
 }

@@ -177,6 +177,15 @@ pub struct OpRecord {
     ///
     /// [`Session::set_op_label`]: crate::session::Session::set_op_label
     pub label: &'static str,
+    /// The model code's section it was queued in ([`Session::set_op_section`]: a
+    /// `burn_tt::profile::section` scope, `"attn.qkv"`), its first op's where `prune` merged ops
+    /// from several; empty where none was open.
+    ///
+    /// [`Session::set_op_section`]: crate::session::Session::set_op_section
+    pub section: &'static str,
+    /// Of the ops merged into it (`crate::barriers::prune`), how many came from a section other
+    /// than the one before them: how often one op crosses a section boundary.
+    pub sections_crossed: u32,
     /// Per unit, the range of that unit's stream its lists took.
     pub entries: Vec<core::ops::Range<usize>>,
     /// Whether a barrier followed it, on the units it ran on.
@@ -900,6 +909,8 @@ mod tests {
                 .map(|r| OpRecord {
                     what: "",
                     label: "",
+                    section: "",
+                    sections_crossed: 0,
                     entries: vec![r.clone()],
                     barrier: true,
                     stamps: [0; crate::profile_mode::DETAILS],

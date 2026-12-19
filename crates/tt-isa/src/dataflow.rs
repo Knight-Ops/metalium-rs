@@ -89,6 +89,12 @@ const _: () = assert!(NC_WAITS + NC_WAIT_WORDS * 4 <= mailbox::PROBE_SCRATCH);
 /// retirement 32.
 pub const CREDIT_WAIT: u32 = 40;
 
+/// A mover's wait reason ([`WAIT_REASON`]) while it waits for its multicasts' write
+/// acknowledgements: NC's run of multicasts, or B's last barrier release (`dm::ACK_WAIT` holds what
+/// it waits for). It polls the streams' abort word as a credit wait does, so the host can cancel
+/// it ([`crate::dm::error::ACKS`]).
+pub const ACK_WAIT: u32 = 41;
+
 /// Which credit channel a `CB` entry names (`dm::op::CB` word 1).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Stream {

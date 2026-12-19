@@ -432,6 +432,13 @@ const _: () = assert!(CAPS + 4 <= SPLIT_BARRIERS);
 /// Mover -> host, RISCV B with [`SPLIT_BARRIERS`] on: how many entries it ran between arriving at
 /// a barrier and waiting for it (wrapping; the host zeroes it as the mover starts). For gates.
 pub const SPLIT_EARLY: u64 = RESERVED_ENDPOINTS;
+/// What a mover waits for while its wait reason is [`crate::dataflow::ACK_WAIT`]: `[before,
+/// expected]`, the NIU's `NIU_MST_WR_ACK_RECEIVED` when the multicasts began and how many
+/// acknowledgements they are owed (NoC #1's on NC, NoC #0's on B). Written as such a wait starts, so
+/// a mover that stalls or is cancelled in one names it; the counter itself the host reads from the
+/// NIU. In [`RESERVED_ENDPOINTS`]' free words.
+pub const ACK_WAIT: u64 = RESERVED_ENDPOINTS + 0x10;
+const _: () = assert!(ACK_WAIT > SPLIT_EARLY && ACK_WAIT + 8 <= RESERVED_ENDPOINTS_END);
 
 /// Whether an entry headed by `w` may run on RISCV B between its arrival at a barrier and its wait
 /// for it ([`SPLIT_BARRIERS`]): it touches nothing another unit can see or still uses. A role
@@ -1270,6 +1277,7 @@ pub enum Entry {
 impl Entry {
     /// Decode entry words against the `usable` mask. A transposed read must be
     /// exactly one slot into a 16-aligned L1 slot inside L1.
+    #[inline(always)]
     pub fn decode(usable: u32, w: [u32; 8]) -> Result<Self, u32> {
         if w[0] == op::CHECK_FLAGS {
             let (slot, rows, cols) = (w[1], w[2], w[3]);
@@ -1794,6 +1802,10 @@ pub mod error {
     /// ([`super::record::REF_BY_COLUMN`]) anywhere but a [`super::record::GATHER`], or a reader's
     /// L1 order by column ([`super::record::REF_L1_BY_COLUMN`]) on what cannot take it.
     pub const LAYOUT: u32 = 13;
+    /// A wait for the mover's own multicasts' write acknowledgements (NC's run of
+    /// [`super::op::WRITE_L1_MCAST`]s, B's last barrier release) cancelled through the streams'
+    /// abort word before they all arrived: `super::ACK_WAIT` names what it waited for.
+    pub const ACKS: u32 = 14;
 
     /// A code's name, for reports.
     pub const fn name(code: u32) -> &'static str {
@@ -1811,6 +1823,7 @@ pub mod error {
             DIRECTION => "DIRECTION",
             DOMAIN => "DOMAIN",
             LAYOUT => "LAYOUT",
+            ACKS => "ACKS",
             _ => "unknown",
         }
     }

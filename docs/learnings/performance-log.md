@@ -13,6 +13,8 @@ The chronology is the [Change log](#change-log).
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Inkling 2 Mini: the router's logits as one op, kept](#inkling-2-mini-the-routers-logits-as-one-op-kept-2026-12-18-cards-0-and-1) | 2026-12-18 | `burn_tt::row_products` for the router's logits: prefill -22.5% at 1,016 tokens (6.55 s, 128-row chunks), decode +0.07%, tokens identical; chunks above 128 rows wait for Q9's kernel (program restores) |
+| [Inkling 2 Mini: prefill chunk traces folded by layer, killed](#inkling-2-mini-prefill-chunk-traces-folded-by-layer-killed-2026-12-18-cards-0-and-1) | 2026-12-18 | trace item 2: one body a layer kind, called with patched registers; prefill +1.6%, decode +3.1% at 32-row chunks; killed |
+| [Inkling 2 Mini: D1, a repack's single-word copies folded into strided copies, kept; repeated copies killed](#inkling-2-mini-d1-a-repacks-single-word-copies-folded-into-strided-copies-kept-repeated-copies-killed-2026-12-18-cards-0-and-1) | 2026-12-18 | trace item 3: strided repack copies (host only), prefill -7.7%, decode -2.9%; the repeated copy record killed |
 | [Inkling 2 Mini: slice 10, attention's piecewise work out of the prefill trace, kept](#inkling-2-mini-slice-10-attentions-piecewise-work-out-of-the-prefill-trace-kept-2026-12-17-cards-0-and-1) | 2026-12-17 | the position bias as a band, the flash combine over the blocks as they lie, the block residual without per-position products: prefill -33.4% at 1,016 tokens (19.03 s), decode +0.04%, the build -61% |
 | [Inkling 2 Mini: slice 9, prefill experts grouped by expert, first measure](#inkling-2-mini-slice-9-prefill-experts-grouped-by-expert-first-measure-2026-12-17-cards-0-and-1) | 2026-12-17 | grouped at 32-row chunks: prefill -7.1% at 1,016 tokens, decode unchanged, the build 6.5x |
 | [Qwen4-35B-A3B: the long-context baseline](#qwen4-35b-a3b-the-long-context-baseline-2026-12-16-cards-0-and-1) | 2026-12-16 | decode and prefill at 1,024 / 3,968 / 8,000 tokens; where the added time goes |
@@ -580,6 +582,89 @@ chunk's rows. On one card (BFP4, dummy, cache 1,024) the change takes a chunk's 
 (56 MB) at 128 rows and from 30,507 (20 MB) to 2,130,038 (2.41 GB, all 120 units) at 512, while ops fall
 21,984 -> 9,741 and 60,301 -> 11,187. The dummy's estimate (-13.6%, -23.6%) leaves restores out, so it cannot rank a
 change that trades ops for restores. Larger chunks wait for Q9's kernel (lane and pack slot as run-time arguments).
+## Inkling 2 Mini: prefill chunk traces folded by layer, killed (2026-12-18, cards 0 and 1)
+
+Trace item 2 (owner 2026-12-18: "build now", no spec). A prefill chunk trace's layers were cut at `layer_starts`,
+grouped by kind, and stored as one body a kind; the chunk called each layer's body (`CALL_LAYER`, op `0x4F`) with
+up to 448 patched registers, 64 words of patches a 64-entry chunk. Decode stayed flat (failed-approaches row
+"Layer sub-traces"). Branch `trace/chunk-layers` (`3964cb6a`, never merged; its plan
+`docs/plans/inkling-codesign-loop/trace-chunk-layers.md` there), probe `TT_PROBE_FOLD_LAYERS`.
+
+Every kind folded (none refused for registers, layout or a call): a 48-layer chunk trace keeps ~2.7M of its ~3.6M
+layered entries in bodies, about 825 to 404 MB of chunk traces a card. Performance contract, BFP8 experts,
+`tp:0,1`, a 1,024 cache, 32-row chunks, 64 decode steps, 2 warmups and 9 samples an arm, both arms reading the same
+18 block choices. Tokens identical. The branch is stacked on D1 level 2 (`428ee95b`) and carries the Qwen4 session's
+item 4 and program segments, so its flat arm is not main's (19,027 ms with the same 18 choices pinned, `1797606144`).
+
+| | Flat | Folded | Folded against flat |
+|---|--:|--:|--:|
+| fold-ab2 (`fdd8b717`), 1,016-token prefill | 17,155 / 17,152 ms | 17,702 / 17,705 | +3.2% |
+| fold-ab2, decode step | 57.01 / 57.16 ms | 59.96 / 60.07 | +5.2% |
+| fold-ab3 (`3964cb6a`), 504-token prefill | 8,567.4 / 8,564.6 ms | 8,702.0 / 8,701.1 | +1.6% |
+| fold-ab3, 1,016-token prefill | 17,128.3 / 17,125.2 ms | 17,399.6 / 17,398.0 | **+1.6%** |
+| fold-ab3, decode step | 56.978 / 56.815 ms | 58.635 / 58.637 | **+3.1%** |
+
+Runs: fold-ab2 B A A B `1797582424`-`1797584158`; fold-ab3 B A A B `1797598818`, `1797599408`, `1797599981`,
+`1797600560`.
+
+- **Why it costs:** a body's entries are fetched once a layer as before, and each 64-entry chunk adds its patch
+  block. fold-ab2 also lost B's read-ahead: the first chunk of each pair was read ahead, but its patch block was then
+  fetched in a blocking round trip. `3964cb6a` reads the block ahead beside the chunk (`LAYER_BLOCK_AHEAD`), which
+  halved the cost but left it above the 0.5% line. Decode pays as well (+3.1%), though both arms run one build and
+  the decode trace is flat in both: what of the folded prefill slows the next decode steps was not found.
+- **Killed.** The size saving is real, but nothing is bound by chunk-trace size at 32-row chunks today. Retry only if
+  GDDR trace size or the host's capture limits the chunk or the cache, and only with patches that cost B no fetch of
+  their own (registers resolved at store time, or patches inside the chunk's own entries).
+
+## Inkling 2 Mini: D1, a repack's single-word copies folded into strided copies, kept; repeated copies killed (2026-12-18, cards 0 and 1)
+
+D1 (trace item 3, owner 2026-12-18: "build now", no spec; S10.4 of the
+[slice 10 spec](../plans/inkling-codesign-loop/slice-10-trace-entries.md)). A repack's copies (`tensor::repack_many`,
+`bf16::repack_tiles`) are folded by `tensor::fold_copies`: single datums a constant step apart on both sides become
+one strided `COPY_WORDS` / `COPY_HALFWORDS`, which B already ran (level 1, host only). Level 2 also repeated a copy
+by a further step (`reps` and `rep_strides` in words 6 and 7, a new loop in B). The probe `TT_PROBE_COPY_FOLD`
+chose the level. B's entry decode is now inlined into `exec`, and NC refuses a copy before decoding it (the same
+`DIRECTION` error `reader_only` gave): that leaves NC's image without a copy's checks and frees B's code room.
+
+Performance contract, BFP8 experts, `tp:0,1`, a 1,024 cache, 32-row chunks, 64 decode steps, 2 warmups and 9
+samples an arm, B C A A C B: level 2 and level 1 on `428ee95b`, main `e566690e`. Tokens identical in all six runs.
+
+| | Level 2 | Level 1 | Main | Level 1 against main |
+|---|--:|--:|--:|--:|
+| 504-token prefill | 8,750.5 / 8,748.5 ms | 8,777.9 / 8,784.5 | 9,524.1 / 9,516.1 | -7.8% |
+| 1,016-token prefill | 17,464.5 / 17,460.1 ms | 17,552.2 / 17,534.4 | 19,016.9 / 18,994.2 | **-7.7%** |
+| Decode step | 58.600 / 58.468 ms | 58.622 / 58.538 | 60.227 / 60.395 | **-2.9%** |
+| Runs | `1797590229`, `1797594002` | `1797590953`, `1797593278` | `1797591561`, `1797592420` | |
+
+- **Level 1 kept.** It takes almost all the gain: level 2 adds -0.46% to prefill and -0.08% to decode on top, under
+  the 1% line, so its record, its firmware loop and the probe are deleted
+  ([failed-approaches](failed-approaches.md)).
+- **Firmware room** (`cargo xtask fw-size`, profile build): B 36 -> 1,464 bytes, NC 172 -> 1,556 bytes. Main's B
+  room was below the loop's 128-byte rule. The role slots stay at main's `0x1C00`.
+- **Gates (level 1 as landed):** on ttsim, step360_strided_copies (now a strided-copy gate: its negative control is
+  the contiguous expansion, and B ignoring the source stride fails it), step101, step172, step173, step202, step215
+  and step242 pass. `fold_copies`' unit test fails when a strided copy is extended at any step. The level-2 build
+  passed the full set on the cards (step278_inkling `1797569297`, silicon_tp_inkling `1797572778`,
+  silicon_serve_two_cards `1797574022`, step12_mnist `1797574686`, qwen4_four_layers `1797574703`, conformance with
+  no unexpected results). The landed level-1 build's silicon gates are queued.
+- **On main at 128-row chunks (2026-12-19, cards 0 and 1).** D1 at `221d8d72` (main `0e057299` with D1) against main
+  `0e057299`, which has the router's logits as one op. Performance contract, BFP8 experts, `tp:0,1`, a 1,024 cache,
+  128-row chunks, block choices pinned (`TT_BLOCK_CHOICES`), 64 decode steps, 2 warmups and 9 samples an arm, B A A B.
+  Tokens identical in all four runs; step360 4/4 on both cards (`1797643290`).
+
+  | | D1 (B) | Main (A) | |
+  |---|--:|--:|--:|
+  | 504-token prefill | 3,291.2 / 3,301.7 ms | 3,567.8 / 3,566.6 | -7.6% |
+  | 1,016-token prefill | 6,628.1 / 6,544.9 ms | 7,114.8 / 7,070.2 | **-7.1%** |
+  | Decode step | 56.666 / 56.821 ms | 58.797 / 58.580 | **-3.3%** |
+  | Build | 719.7 / 747.6 s | 896.4 / 883.1 | -17.5% |
+  | Runs | `1797643352`, `1797646457` | `1797644304`, `1797645377` | |
+
+  Card 0's chunk trace (`Chunk { c: 128, len: 1024 }`): entries 75.27M -> 61.24M (-18.6%), GDDR 2,454 -> 2,005 MB.
+  On the dummy's count (listed plus top-level entries, the Q12 row's definition) main is 597k a prompt row and D1
+  ~488k, against Q12's 150k. Elasticity: prefill fell 0.38 of the entries' fall, so a layout move's entries cost
+  ~0.38 of their share of time at 128 rows. The router's B arms (`1797618499`, `1797622503`, 6,552 ms) ran on D1's
+  tree `5858a801`, so they already had D1: main without it is the 7.09 s here, not 6.55 s.
 
 ## Inkling 2 Mini: slice 10, attention's piecewise work out of the prefill trace, kept (2026-12-17, cards 0 and 1)
 

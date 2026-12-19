@@ -8,6 +8,91 @@ Qwen4 items' specs stay in [qwen4-loop.md](qwen4-loop.md) §6.13; Inkling's slic
 
 ## Where we are
 
+### The factor table (owner, 2026-12-18): every result is reported against it
+
+Every card result in this plan, the performance log or a message names the factor it moved and by how much, beside its
+ms and its 8,192-token projection. A covering profile updates factors 1 and 2; the whole-model run (`bench40`) replaces
+the "four layers x10" estimates. Factors multiply: today's time is the floor x factor 3 x factor 1 x factor 2, roughly.
+
+| Factor | Qwen4-35B-A3B | Inkling 2 Mini | How it is measured |
+|---|---|---|---|
+| 1. Excess bytes: card GB moved a chunk / GB needed (weights once, input once, output once) | ~10x: 40.6 / ~4 GB, four layers, 512 rows (`1797605275`) | 5.3x: 146.1 GB moved (131.45 read, 14.66 written, each card) / 27.6 needed (48 visits x 541.6 MB of experts, ~30 MB a visit of the rest, ~0.2 GB KV; the embedding and head left out), two cards BFP8, 128 rows (`1797609245`, main `e566690e`). Read a card a chunk, by class (need): grouped experts 89.4 (26.0), its `A` ~56 (Q6) and `B` ~33.3 (96 pages over 64 experts; pages aligned to experts, later); router 13.0 (gone with #72); dense products 11.6 (~1.4), `B` 5.05 (one read a 32-row tile) and `A` 4.80 (a read a column block), Q6's dense side; glue 14.3 read and 8.8 written (Q7); attention 3.2 (KV ~0.2) | a covering profile's card reads and writes over the needed bytes |
+| 2. Moving them slowly: chunk card ms / (GB moved at ~450 GB/s) | ~3x: 258 / 90 ms | 2.4x: 852.4 / 354 ms (159.2 GB, 143.8 read and 15.4 written, at 450 GB/s), main `88a53ca0` (`1797651069`, card 0; was 3.9x, 1,253.6 ms, in `1797609245`). Ops that only move data are 28.7% of the chunk at 43 GB/s, against 245 GB/s for the rest | the same profile |
+| 3. Chunk size: the floor a token at today's chunk / at the target chunk | ~2-4x: 512 -> 2,048 rows | ~4x: 128 -> 512 rows | factor 4's table |
+| 4. The floor: weights once a visit a chunk at 487 GB/s, or FLOPs at 332 TFLOPS (HiFi2), whichever is larger | two cards, BFP8: 19.1 GB a card, 39.2 ms a chunk; 8,192 tokens 0.63 s at 512 rows, 0.16 s at 2,048 (13,000-52,000 tokens/s) | two cards, BFP8 (the profile's): 27.5 GB a card, 56.4 ms a chunk; 8,192 tokens 3.61 s at 128 rows, 0.90 s at 512 (2,300-9,100 tokens/s). One card, BFP4: 29.0 GB, 3.81 / 0.95 s | `roofline.py`'s `prefill_floors` (derived, not measured) |
+| 5. L1-resident intermediates: a fused op's intermediate kept in L1, not written to GDDR and read back | <= ~15% of a chunk (6.15 GB written, ~27 ms at 128 rows) | <= ~8% (15.4 GB written a card, ~68 ms) | sized by probe 1, the host edge census of the dummy plan; ranked by its result. Dependency-only sync was measured and killed: 1.3-1.6% (Qwen4) and 1.5-1.6% (Inkling), runs `1797650470` and `1797651069` ([streaming-prefill.md](../completed-plans/streaming-prefill.md), closed) |
+
+Results against the table:
+- **Qwen4 40 layers, two cards, 256-row chunks, prefill-q6 against main (dummy plans, 2026-12-18; no card; `plan40q6`
+  ae5639c1 + prefill-q6 against `plan40` 422cf512):** the chunk trace's program restores 1.57 M (1.60 GB) -> 37,490
+  (22.5 MB), programs max a unit 25,005 -> 5,889, entries 112.3 M -> 84.9 M, trace GDDR 3.64 -> 2.76 GB, ops 8,125 ->
+  7,399, `est_us` 405.8 -> 317.6 ms a chunk (-22%, restores unpriced, so the card should gain more). Factor 3's wall
+  at 256 rows is mostly gone on paper; the whole-model card run (`bench40`) is its measure. Decode traces unchanged in
+  kind (Step(64) and Step(4096): no restores).
+  **The next wall is the trace's GDDR, and it is entries, not placement.** The channels are even: after load the fullest
+  channel's free bytes x 8 equal the total exactly (1.653 x 8 = 13.223 GB a card), after the traces to within 15 MB
+  (0.948 x 8 vs 7.597 GB); the allocator interleaves every tensor over all eight, so balancing at load buys nothing. A
+  chunk trace's GDDR is its mover entries at ~32.5 B each (2.758 GB / 84.9 M entries; main 3.641 GB / 112.3 M), so
+  7.6 GB free a card holds roughly 230 M more entries: 512 rows fits, 1,024 likely not (the 512 and 1,024 plans in
+  `q11b-plans.sh` give the slope). The lever is entries a row: larger transfers an entry (D1's copy records),
+  multicast instead of per-unit reads, fewer ops a row (Q7).
+  **Factor-3 budget line: entries a row.** prefill-q6 at 256 rows: 85.8 M entries a card (listed + top level),
+  ~335 k a row, ~10.7 MB a row. A card has ~10.4 GB for a chunk trace (7.6 free + 2.76 in use), so ~950 rows if entries
+  stay linear; **2,048-row chunks need <= ~150 k entries a row (2.2x denser)**, reported beside every chunk plan with
+  the scale rule. By op kind (`entries-by-op-c256.txt`, the plan's `op_rows`): layout moves are two thirds of them,
+  and they move little an entry:
+  - native repacks 44.0% (`float_reshape` 11.4% at 389 B an entry, `rms_norm`'s repack 6.9%, `float_cat` 5.6%,
+    `bool_expand` and `bool_reshape` 7.4% at 95-131 B, `float_topk`'s 2.4% at 46 B);
+  - row gather lists 22.3% (`broadcast/expand` 9.9% at 173 B, growing 5.6x from 128 to 256 rows on main;
+    `float_repeat_dim` 3.6% at 120 B);
+  - against them the products: grouped `matmul gather` 2.3% at 10.9 KB an entry, dense 1-2% at 1.4-3 KB.
+  So the next structural item is the layout moves (my "layout copies"): views instead of copies where the consumer can
+  read the producer's layout, and D1's copy records (one entry a strided block, not one a row) where it cannot.
+  Removing the repacks and row gathers alone leaves ~114 k a row, under the 2,048-row budget. D1's tree is planned at
+  the same shape (`q11c-plans.sh`) for how much of the two thirds it already removes.
+- **The trace stream is a term of its own: two formulas (2026-12-19, with the roofline session).** A chunk trace's
+  stream is read by the movers every chunk, and its size goes with rows, not with the model's weights. Bytes an entry,
+  measured: 32 B (`dm::ENTRY_BYTES`) plus the WAIT padding at `TRACE_CHUNK_ENTRIES` boundaries, **32.2-32.6 B**
+  (Qwen4 prefill-q6 256 rows 2.758 GB / 84.9 M = 32.5; Inkling one card BFP4 on main `0e057299`, 512 rows, 8,247.6
+  MB / 255.8 M = 32.2; 128 rows on 5858a801 32.6). Let `e` be entries a row a card and `b` ~32.4 B.
+  1. **Read floor:** `t_trace = e x b / 487 GB/s` a row, whatever the chunk. Bigger chunks shrink the weight floor
+     (factor 4); only fewer entries a row (Q12) shrink this one.
+     - Qwen4 (prefill-q6, `e` ~335 k): 10.9 MB a row, **22 us a row, 0.18 s for 8,192 tokens a card**, above the
+       2,048-row weight floor (0.16 s) and 29% of the 512-row one (0.63 s).
+     - Inkling, one card BFP4 (main `0e057299`, 512 rows: 255.8 M / 512 = `e` ~500 k): 16.1 MB a row, **33 us a row,
+       0.27 s for 8,192 tokens**, against a weight floor of 0.95 s at 512 rows. Two cards BFP8 after D1: 61.24 M entries a
+       card at 128 rows (~478 k a row; the Inkling session's D1 runs), 15.4 MB a row, 0.26 s.
+  2. **Capacity:** `largest chunk ~ (card GDDR - weights - decode traces - other buffers) / (e x b)`. A card's GDDR
+     is 8 x 4.28 GB (`dram::CHANNEL_BYTES`) = 34.2 GB.
+     - Qwen4: ~10.4 GB for a chunk trace (measured above) / 10.9 MB = **~955 rows**. That is where the "~950 rows" of
+       factor 3's budget line comes from (Qwen4's, not Inkling's). 2,048 rows needs `e` <= ~156 k: the Q12 target of
+       <= 150 k.
+     - Inkling one card BFP4: 34.2 - 18.25 (uploaded) - 0.27 (`Step` traces) = <= 15.7 GB / 16.1 MB = **<= ~975 rows**
+       (an upper bound: other buffers left out). 1,024 rows did not capture (Q11, "a second chunk-size wall"), as this
+       predicts. 2,048 rows needs `e` <= ~237 k.
+     - Inkling two cards BFP8: 35.368 GB uploaded across both cards (burn-tt tt:0's `Upload`, the same in D1's B A A
+       B runs 1797643352-1797646457 on 221d8d72), so <= ~17.7 GB a card (an upper bound: `Upload` counts non-weight
+       uploads too). At D1's ~478 k entries a row (15.44 MB): (34.2 - 17.7 - 0.3) / 15.44 MB = **~1,050 rows**; 2,048
+       rows needs `e` <= ~245 k a card.
+- **Inkling's chunk at 128 and 512 rows, one card, BFP4 (dummy plans on 5858a801, 2026-12-18; no card):** the 512-row
+  chunk's first capture is scattered and retaken from the cache's base (`clear_unprotected_programs`; the row's
+  numbers are the retaken capture's). Ops 21,984 -> 60,301, but 12,288 -> 49,152 of them are the old router's per-row
+  ops (`tt_sum_products`, gone with #72): the rest stay 9,696 -> 11,149 runs. Those per-row ops also hold nearly all
+  the full barriers and their GDDR write-after-read growth; without them, full barriers are 743 -> 582 and GDDR
+  write-after-read 1,090 -> 1,329 (`TT_PROBE_BARRIERS`'s `why`). Programs max a unit 432 -> 8,344: Q11.
+- **Inkling's router as one op (PR #72):** -22.5% at 1,016 tokens. Moved factor 2 mostly (ops a chunk 22,035 -> 9,839)
+  and factor 1 by -13 GB a card (13.0 GB of `tt_sum_products` reads gone; the plan said -13.3).
+
+Factor 4 by chunk (`python3 -I -c "import sys; sys.path.insert(0, 'crates/tt-models/reference'); import roofline;
+roofline.prefill_floors()"`): weight-bound through 2,048 rows on both models on two cards (a chunk reads every expert
+once a visit); Inkling on one card turns FLOP-bound near 2,048. Bytes and FLOPs count visits alike: Inkling's layers
+6-17 three times (a chunk runs the passes in turn, and a layer's experts do not stay in L1 between them), so its
+weights a chunk are about twice its weights a card, and its 8.84 GFLOP a token are 48 visits' products (4.42 B
+parameters: 48 x 8 experts of 7.96 M, 1.29 B of projections, router and controllers). Qwen4: 5.69 GFLOP a token. The
+floor counts every expert (a chunk of hundreds of rows routes to nearly all), the products' and attention's FLOPs and
+the DeltaNet state products; it leaves out the head (one row's logits a prompt) and element-wise work (the SFPU's, not
+the matrix unit's).
+
 Measured with the performance contract (ADR 0008), on two cards:
 
 | | Qwen4-35B-A3B | Inkling 2 Mini |
@@ -37,7 +122,7 @@ family):
 | Router top-k and sort | 6% | |
 
 By phase, 57% of the chunk is barrier wait (units idle while a few finish serial or tiny work), 31% data and about 8%
-the trace's control (fetch, read-ahead, credits, launch). A chunk costs ~250 ms fixed plus ~10.75 ms a row at 8,192
+the trace's control (fetch, read-ahead, credits, launch). *(Footnote, 2026-12-19: this 57% is the profile's `barrier` column of op spans for an **8-row** chunk of the old structure (`1797559702`, the delta rule run token by token on a few units), not a property of today's chunks. At 512 rows with the delta rule in blocks the same column is 6.5% (`1797628779`), and per-unit time splits into 19.1% waiting at a run's slowest unit and 12.8% on units the op does not use ([streaming-prefill.md](../completed-plans/streaming-prefill.md) §1.2). Do not quote 57% for current chunks.)* A chunk costs ~250 ms fixed plus ~10.75 ms a row at 8,192
 positions (qwen4-loop §6.13), so neither more rows alone nor fewer ops alone gets there. Both are needed:
 
 1. **Chunks of 512-4,096 rows**, so a prompt is a few passes and each pass's weights are read once for hundreds of
@@ -163,6 +248,12 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
 - [ ] **Q1. Folded layers and D1 (I, in progress).** Per-layer bodies called from the chunk trace (item 2,
   `trace/chunk-layers`: -69.6% entries on Inkling's 24-layer 32-row chunk on the dummy) and the looped copy record
   (D1, `trace/copy-record`: -27%). Qwen4 adopts both.
+  - **D1 level 1 on main (factor 2, moving slowly; 2026-12-19):** two cards, BFP8, 128-row chunks, blocks pinned, B A A
+    B against main `0e057299`: prefill of 1,016 tokens 7,092 -> **6,587 ms (-7.1%)**, 504 tokens -7.6%, decode -3.3%,
+    tokens identical; the chunk trace's entries 75.27M -> 61.24M (-18.6%), 597k -> ~488k a row on Q12's count
+    ([log](../learnings/performance-log.md#inkling-2-mini-d1-a-repacks-single-word-copies-folded-into-strided-copies-kept-repeated-copies-killed-2026-12-18-cards-0-and-1)).
+    Layout-move entries cost ~0.38 of their share of time at 128 rows: the rest of Q12 is worth about a quarter of
+    prefill time by entries alone; its larger payoff is the chunk-size ceiling.
 - [ ] **Q2. What stops a large Qwen4 chunk (T).** Plan Qwen4's four layers at 32-512 rows on the dummy and name each
   refusal: program-cache room, the Ethernet sender list, L1, entries. Then fix them in order. Programs restored
   mid-replay from GDDR (qwen4-loop 6.13c) is the known candidate for program room.
@@ -290,6 +381,274 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
   kernel: no `[rows, cache]` score matrix (~1 GB a layer at 2,048 rows against 8,192 positions).
 - [ ] **Q6. Products at prefill shapes near their compute bound (T).** prefill-operand-reuse P5: each operand out of
   GDDR about once (2-D multicast, or strips held), the gathers ahead of consumption.
+  **Measured (profile 1797605275, 512 rows, four layers; with the roofline session, 2026-12-18):** both product families
+  re-read an operand, and Q4's lever is this item.
+  - **Grouped:** each `matmul_grouped` runs a static 384 pages (t·k/32 + one partial page an expert; ~270 used) and reads 3.34 MB a page
+    (gate/up) and 1.60 MB (down) against a 1.11 MB BFP8 expert block. Its `A` is F32 and is re-read by each output-column
+    chunk (`per_page` 1, `resident_a: false`, `share: None`), ~8×. That makes 3.18 GB a layer against ~0.86 GB of weights.
+  - **Dense:** 3.84 GB read, 14.1 ms of span. Op 50 (DeltaNet input projection) reads 131 MB for ~27 MB of weights, 4.2 MB
+    of `A` and 25 MB out, mostly `B` re-read per row block.
+  - **Lever:** `tensor::Reuse` (`Pull`, W2 `Multicast`) exists, but the default `Auto` shares nothing at these shapes.
+    Grouped: `A` once a page (resident or BF16) and skip unused pages. Dense: `B` shared down a column.
+  - **Metric (the ledger's):** bytes read ÷ (weights + `A` once + output once), per family, before and after. Check
+    failed-approaches' W2 rows' retry conditions first.
+  - **Inkling too (roofline, 2026-12-18; `1797609245`, two cards, BFP8, 128 rows):** of the chunk's 146.1 GB against
+    27.6 needed (5.3x), grouped `A` is ~55 GB and grouped `B` pages ~7 GB. Another ~26 GB is "other products and
+    attention", unclaimed until the Inkling session splits it. Whatever of it is dense products re-reading `B` per row
+    block is Q6's dense side, so Q6's dense lever is measured on Inkling's dense shapes as well as Qwen4's (the
+    attention projections `wq_du`/`wk_dv`/`wv_dv`/`wo_ud` at 128 and 512 rows, the loop's controllers), and its gate set
+    includes both models.
+  - **Grouped, built (2026-12-18, card A/B pending):** `matmul_grouped` deals each page's blocks over `per_page` units with
+    `resident_a`, and every page's job starts a run on its unit. ttsim: step350's `grouped_wide_pages_hold_their_a` (12 and
+    5 pages on 8 units, 2-3 blocks a page), bit for bit the per-page products; step352 passes. Inkling's case at 128 rows
+    (profile 1797609245): 89.4 GB a chunk, ~56 GB of it `A` (~19× a page), 218 ms of 1,254.
+- **The 512-row chunk by bucket** (profile 1797605275, run-h before the staircase fix, four layers, ops deduplicated; with the
+  roofline session, 2026-12-18): glue 653 ops 112.6 ms, router logits 40.0, grouped products 32.6, op 0's staircase wait 32.1
+  (fixed), route_pages 14.7, dense products 14.1, delta rule 2.1, attention 0.5; 248.7 ms. **Glue is mostly data movement:**
+  - Q3's merge products as row gather lists: 24.7 ms, 24 ops, 64-byte reads (ops 91-119; the span halves a merge level).
+    Q3's fix, not a fuser's: tile-shaped blocks instead of row gathers.
+  - Layout copies, ~30 ms: select + repack (MoE scatter) 10.5, cat 8.9, reshape 6.3, row selects 4.2, rms_norm repack 3.0,
+    repeat_dim 2.5. Fix: views and producers writing in place, not fusers.
+  - Element-wise and norm chains, ~15-20 ms: what Q7's fusers reach.
+  - Order: Q3's gathers, Q9 measured, layout copies, Q4/Q6 operand reuse, then element-wise fusion.
+  - Glue by kind (the same 653 ops): movement only 258 ops 51.6 ms, element-wise only 249 ops 21.2 ms, Q3's merge
+    products 36 ops 26.3 ms, mixed movement and element-wise 90 ops 12.8 ms, other 20 ops 0.6 ms. Movement is ~52 ms
+    (the named layout copies above are its largest ~35).
+  - **Projection if every item meets its estimate** (four layers, one card, 512 rows): Q3's gathers 26 → ~2 (whole
+    tiles, bit for bit: `step355::the_whole_tile_inverse_is_the_split_one_bit_for_bit`), router 40 → ~5, staircase
+    32 → 0 (landed), products 47 → ~20, movement 52 → ~25 (D1's strided copies plus tile-granular cat/reshape/select),
+    element-wise and mixed 34 → ~15, route_pages 15 → ~3, the rest ~3: **~73 ms**, about 3.4× today. ×10 for 40 layers
+    gives ~0.73 s a 512-token chunk, ~12 s for 8k tokens. That meets M1 but not M2 (≤3 s for 8k needs ~19 ms here).
+    After this queue the lever is per-op fixed cost × op count, and chunk size against trace GDDR, not another op.
+- **The E1 list wall (2026-12-18).** Qwen4's 40-layer two-card plan at 512 rows (dummy, main 422cf512) refuses: "card 0's
+  sender would hold 957 entries and 1160 pieces at the capture's exchange 29, past ... 49152 bytes"
+  (`tt_isa::eth::mover::queue::fits`). That's ~33 entries and ~40 pieces an exchange at 512 rows, 40 exchanges a trace, ~68 KB
+  needed: one list holds ~370 rows. Inkling refuses at 512 too. Fix: the Inkling session's host-refilled E1 ring (tt-kernels
+  mesh.rs/link.rs; gate in step290_eth_queue). This session verifies it on Qwen4. Until it lands, two-card chunks stay ≤ ~256 rows.
+- [ ] **Q9b. The router's programs (T, built 2026-12-18, card pending).** Q9's lanes kernel made a kernel a column,
+  its lane, prior slot and pack slot baked into its role programs: on the dummy (four layers, router-l4) the busiest
+  unit ran 158 distinct programs a router op at 512 rows, 42 MB of them a trace; the chunk's stream restores went
+  from 6,595 (4.1 MB, before Q9) to 213,690 (270 MB), and the 128-row capture was refused once for program room.
+  Now one kernel a job's chunk takes all its columns: each role's column work stored once and repeated, slots stepped
+  from GPRs, the lane from a counter in `Dst`'s SPILL_ROW (`sfpu::reduce::roles_products_lanes`). step324 passes on
+  ttsim, bit for bit, its lost-lane control catching 4 of 6 columns. `plan-budget` gained `scale` rules (a metric's
+  growth over the work's, 128 to 512 rows) so a resource that grows with rows fails before a card.
+  - **Silicon (2026-12-18, card 1):** step324's products tests 5 of 5, run `1797623716`: Dst's SPILL_ROW survives the
+    unpacker and packer across a kernel's columns (silicon-operating-notes).
+  - **Inkling, one card BFP4, dummy (Inkling session; router 49f4865f + the lanes kernel against router alone and base
+    5858a801):** at 512 rows restores a chunk 2,130,038 (2,414 MB, 120 units restoring) -> 91,435 (57.9 MB, 16 units;
+    base 30,507, 19.7 MB, the same 16), programs max 27,812 -> 12,947, `est_us` 965.7 -> 938.2 ms; at 128 rows 70,044
+    (56.3 MB) -> 11,204 (6.9 MB). Qwen4 40 layers two cards at 256 rows on prefill-q6: 1.57 M (1.60 GB) -> 37,490
+    (22.5 MB), above. What is left, ~3x base's bytes on the same units, is Q11's. Card time: the Inkling session's
+    base / router / router+lanes arms at 512 rows on card 1.
+- [ ] **Q10. Per-op balance and placement (T).** Every op deals from unit 0, so each op's remainder (`jobs % units`) and
+  every narrow op lands on the low units. Per-unit totals in the 512-row chunk (profile 1797605275, skew.tsv): units 0-3
+  work ~196 ms, unit 100 114 ms, max/mean **1.40**. With a barrier after each op, though, the ceiling is per op: the sum
+  over ops of (busiest unit − mean over the op's units) is **48.2 ms** (69.7 if every op spread over all 120 units).
+  Of that, row_products 14.3, float_matmul 9.6 (mostly Q3's merge pairs) and matmul_grouped 9.3 are in ops Q9, Q3 and Q6
+  already replace; ~11 ms of element-wise and movement ops and the narrow ops' widening (up to ~21) are left. So:
+  per-op balance (job counts that divide the units, or finer jobs), narrow ops over more units, and program placement:
+  Inkling's units 0-3 hold 242 of 245.8 KB of program cache, and its router's programs there cost ~12,570 restores a
+  chunk (Inkling session, dummy). A start unit chosen by program bytes (`Session::deal_start`, today a hashed ProgramsCrowded
+  fallback, off: decode +0.58%, 1797380944-1797382409) fixes that. A decode loss need not hold prefill back: chunk and step
+  traces may take different policies. Report max/mean per-unit work and the per-op ceiling for every covering profile.
+- [ ] **Q11. Address-stable traces: the program cache stops moving kernels (T; measured 2026-12-18, dummy plans).**
+  Factor 3's wall (programs a unit, restores) is the program cache, not addresses of operands.
+  - **Measured** (Inkling one card BFP4 on 5858a801, `TT_PROBE_OP_PROGRAMS`, the busiest unit (1,2), router rows left
+    out): at 128 -> 512 rows the unit's distinct kernels go 247 -> 276 (216 -> 265 KiB) and its streamed list scripts
+    182 -> 3,310 (23 -> 471 KiB), against a 240 KiB program cache (`tt_isa::l1::PROGRAM_CACHE`). A script is
+    `[VERSION, entries, capacity, role]` then `[program address, length, 0, 0]` an entry (`Session` segment placing):
+    it names its kernels by cache address. Ignoring those addresses, the unit's 3,223 scripts are 150 (role and kernel
+    lengths alike; 149 without role); 103 of its 137 kernel lengths sit at more than one address, one at 336. So at 512
+    rows the kernels alone overflow the cache, each eviction re-places a kernel elsewhere, and every script naming it
+    is new, which crowds the cache further. At 128 rows the kernels fit (216 KiB) and scripts barely churn.
+  - **Not operand addresses, and not scratch.** The varying words are program addresses, so address-stable scratch
+    (rotating slots) changes no script, and the barrier side it would fix is the old router's (above). Drop it.
+  - **Levers, all in `tt-kernels`** (`program_cache.rs`, `session.rs`'s segment placing):
+    1. Planned placement: a trace is known whole before it runs, so place a segment's kernels by its use order
+       (furthest-next-use eviction, addresses kept while a kernel is live), not as they are met; repeated passes and
+       row blocks then reuse scripts. Bound: 3,223 -> ~150 scripts a unit, 471 -> ~25 KiB.
+    2. Fewer kernel bytes a unit: 265 KiB over 276 kernels is every op kind on one unit. Dealing op kinds so a unit
+       needs a subset (Q10's start unit by program bytes) fits the kernels outright. Today `Session::deal_start` does
+       not look at bytes: spreading is off unless a capture is retaken after `ProgramsCrowded`, and then the start
+       is a hash of the last fixed op; products, attention, mesh, gather and linked ops start at unit 0, and so does
+       every narrow op (Qwen4 at 512 rows: `int_div_scalar`'s 20 KB sits on (1, 2), the fullest unit). The lever
+       chooses a narrow op's start from the units' resident program bytes, work breaking ties.
+    3. Scripts naming kernels by slot, not address: the role firmware would resolve a slot, a firmware/record change
+       needing the owner's spec. Only if 1 and 2 fall short.
+  - **Per unit** (`q11-units.py`): at 512 rows exactly four units hold more than 240 KiB of kernels, (1-4, 2), the
+    first four a deal starts from (265, 262, 262, 259 KiB); the median unit holds 159, the least 104. At 128 rows the
+    most is 216. So it is Q10's remainder-from-unit-0 skew: lever 2 (a deal start chosen by program bytes, Q10's
+    `deal_start`) may close it alone, and lever 1 covers whatever still overflows. One placement change serves Q10 and
+    Q11.
+  - **Whole models** (dummy plans 2026-12-18, `q11-plans.sh`, prefill-q6's code, `--blocks none`): the four-unit
+    picture holds only for short chunks. Qwen4, 40 layers on two cards: at 128 rows 4 units over 240 KiB ((1-4, 2):
+    292, 276, 273, 273), median 150; at 256 rows **42** units over (top (1, 2) 338, then 322, 322, 321, 315, 315),
+    median 165. Inkling, one card BFP4, at 512 rows: 16 units over (282, 279, 279, 276, 275, ...), median 185. The
+    excess is no longer the deal start alone. A unit's kernel bytes grow with chunk rows at every unit, and the first
+    row of units, y = 2, leads throughout. So lever 2 can level the 128-row case, but at 256 rows and beyond the
+    median approaches the cache: lever 1 (planned placement by use order), not a better start, is what makes long
+    chunks fit. List scripts on the busiest unit: 312 KiB (Qwen4 128), 466 (Qwen4 256), 652 (Inkling 512).
+  - **The 512-row card "hangs" were not this** (2026-12-19). They were the host reading through a TLB window that
+    `tt-smi -r` on the other card had retargeted (silicon-operating-notes, "Another process's window"; fix: windows
+    claimed from the driver, gate `step356_window_claims`). Every unit had finished its list. The (1, 2) cache pressure
+    above is real (scattered and crowded refusals, restores), but it did not stop a card. The hold on 512-row card runs
+    lifts once the fix is on main and the m-b / prof-m-a configs pass with it.
+  - **What grows with rows** (128 -> 256, Qwen4 40 layers, unit (1, 2)): kernels +46 KiB, all blocked matmul (59 kernels /
+    48 KiB -> 80 / 95; eleven of 2-5.5 KiB appear, several one body repeated 2-6x: loops lowered as code); scripts
+    +154 KiB, float_matmul +108 of it. Order agreed with the roofline: a blocked product's kernel count flat in rows
+    first (loop counts and parity as runner arguments, not new kernels), checked for step cost at 128 rows and decode;
+    then lever 2; scripts again; lever 1 only if still needed. Probe: `[DEBUG-blk]` on branch `looped-blocks`.
+    **Probe result (2026-12-19, `blk-c128` / `blk-c256` dummy plans, Qwen4 4 layers two cards, main `41179187`):**
+    every blocked-product kernel built is the subblocked form (172 at 128 rows, 231 at 256; none looped, none
+    unrolled), 702 KB -> 1,050 KB of kernels. They are keyed by the chunk's tile counts per unit: 42 -> 59 distinct
+    `tiles`, 92 -> 129 distinct (tiles, block, K parity, continuation), and the same key still builds kernels a few
+    words apart (326 / 330 words for `[4, 4, 5]`), so something beyond the key is compiled in. Words grow with the
+    tiles (`[4, 8, 9]`: 886 / 826 / 615 words a role), so the subblocked form unrolls over its tile counts. The fix is
+    the agreed one: the tile counts (and parity) as runner arguments of one looped kernel a (block, role), not new
+    kernels a shape.
+    Those build counts are process-wide. The cache shares identical words on a tile, so the number to set against
+    240 KiB is distinct bytes a unit (`q11-units.py`). Busiest unit: Qwen4 two cards 292 / 338 / 320 KiB at 128 /
+    256 / 512 rows (4 / 42 / 41 units over); Inkling one card 282 / 310 KiB at 512 / 1,024 (16 / 40 over). On (1, 2)
+    Qwen4 from 128 to 256 rows, blocked matmul is all the growth (72 -> 93 programs, 69 -> 113 KiB); the rest is flat.
+    The runner's loop header (`mailbox::loops`: at most four loops, two deep, counts compiled in) and the `set_gpr`
+    immediates are why counts and slot bases cannot become arguments without a role firmware change.
+  - **List scripts are churn, not growth (2026-12-19, same plans, busiest unit).** A script is 16 B plus 16 B a batch,
+    and each batch names its kernel by cache address. Masking those addresses out:
+
+    | Plan | Scripts | KiB | Without addresses: scripts | Without addresses: KiB |
+    |---|--:|--:|--:|--:|
+    | Qwen4 128 | 3,474 | 312 | 186 | 26.3 |
+    | Qwen4 256 | 4,492 | 466 | 202 | 26.8 |
+    | Qwen4 512 | 6,744 | 804 | 205 | 31.4 |
+    | Inkling 512 | 5,125 | 652 | 147 | 21.2 |
+    | Inkling 1,024 | 5,827 | 700 | 139 | 19.3 |
+
+    90-97% of script bytes are copies that differ only in where a kernel sat. The intrinsic part is about 20-30 KiB
+    and almost flat in rows (Qwen4 +5 KiB from 128 to 512). Scripts multiply the kernels' overflow; they are not a
+    wall of their own. Once a unit's kernels fit, they stop churning. Streaming scripts from GDDR would be firmware in
+    two images (role and B mover; the role reads its script twice, a validation pass then a sequential run) and
+    would save about 30 KiB. It is a fallback only if the masked total grows past ~60 KiB a unit.
+  - **Runtime shape arguments (owner approved the design 2026-12-19, via the roofline session; firmware commit
+    still needs the owner's word).** The role runner reads tile counts, parity and L1 slot bases from the run, not
+    compiled immediates, with the matching `mailbox::loops` change. Block shapes then stay free for product
+    efficiency; no block menu. Host-only estimate: blocked matmul goes from 114 / 75 KiB (Qwen4 / Inkling, busiest
+    unit, 512 rows) to ~15-25 KiB, flat in rows (the class count is an estimate until the probe records route,
+    fidelity and out). The busiest unit still holds ~230 KiB of kernels, because every op kind sits on it, so
+    lever 2 (deal op kinds) is needed as well.
+    **Gate:** kernels + scripts <= ~200 KiB on the busiest unit at 512 rows for both models, zero program restores in
+    the chunk trace, decode unchanged; step218, step274, step172/173 if `mover.rs` changes, step12 single-card, the
+    firmware lint with and without `profile`, and a Qwen4 128-row prefill pass.
+  - **Inkling, one card BFP4, 1,024 rows: the program cache** (dummy plan 2026-12-19, `q11-inkling-c1024/plan.log`,
+    main `0e057299` in worktree q11; one card BFP4 is the Inkling loop's screening configuration, chosen to reach the
+    walls quickly, **not a two-card ceiling**: Inkling ships on two cards, each holding half the layers). The
+    scattered capture is refused at unit (5, 2): 206,992 of 245,760 bytes held, an 18,240-byte largest run against a
+    27,008-byte list; the capture's own programs there 228,800 bytes (`float_matmul` 99,120, `rms_norm` 28,576,
+    `row_products` 21,856, attention partials 16,464). The same blocked-matmul growth as above.
+  - **A second chunk-size wall, separate from the cache: one unit's trace stream on one channel** (same run). The
+    planned retake and the final capture beside `Step(64)`, `Step(2048)` and `Fresh` fail with "no 153,112,960 /
+    153,699,520 contiguous bytes left on channel 0". The request is `DramAlloc::alloc_on(u % channels, ..)`: a unit's
+    whole trace stream (or its contiguous gather region), one contiguous block on the unit's channel. ~153 MB for one
+    unit, against at most 5.6 MB a unit for the stored `Step(2048)` trace (2.9 MB for `Step(64)`). **Fragmentation or
+    capacity is not known:** the run logged neither channel 0's free total nor its largest free block, and the error
+    names neither. Either way a 153 MB stream for one unit is the trace's size per unit (entries; Q12's lever), and a
+    stream that must sit contiguous on one channel is a placement limit (split a unit's stream across channels or
+    slots). **Capacity is the likely trigger** (the run's startup table, not a free-space count): it uploaded 18.25 GB
+    (2.28 GB a channel over 8) and wrote 13.28 GB of trace streams (`StreamWrite`; the stored `Step` traces are 0.28
+    GB of it, the rest the 1,024-row attempts, whether the refused ones' were freed not logged), 31.5 GB against 8 x
+    4.28 GB (`dram::CHANNEL_BYTES`). 13 GB over 120 units is ~110 MB a unit, so ~153 MB on the largest fits. The
+    allocator's refusal is to name the channel's free total and largest block (in the next Q11 branch, no separate
+    run); the next 1,024-row capture after Q11's changes then says which.
+  - **Candidate, not started: a unit's trace stream in pieces across blocks or channels**, if the stream wall stays
+    after Q12. Checked (main `d0f7a265`, `trace::encode_region`): each call into a section already carries its own
+    channel and address words (1-2 and 4-5 of the call entry), filled from one `(channel, base)` today. So sections
+    could sit in separate blocks, even on other channels, with no firmware change; only the top-level stream, read in
+    `TRACE_CHUNK_ENTRIES` chunks from its base, needs one contiguous run. A unit's need would fall to its top level
+    plus its largest section. The trace's existing "segments" are program segments (cache refills mid-stream,
+    `UnitCapture::program_segments`), not stream pieces.
+  - **Ranking needs restores priced.** The dummy's `est_us` leaves stream restores out (it called a 2.41 GB-restore
+    router plan -24%). Until a measured restore rate exists (the Inkling session's base / router / router+lanes A/B at
+    512 rows on card 1), levers are ranked on restore bytes and programs a unit, not on `est_us`.
+  - **Decode guard:** decode's traces fit today; a placement change leaves decode's scripts and restores unchanged,
+    checked by a plan diff of `Step(64)` and `Step(1024)`.
+  - **Pending:** with both probes, in worktree q11 (`q11-plans.sh`, `q11b-plans.sh`): Qwen4 40 layers two cards at 128,
+    256 and 512 rows, Inkling one card at 512 (main, #72's router) and 1,024, for whether Qwen4's 516 -> 7,117 is the
+    same churn and on which units; then a card A/B of the placement change on Qwen4 at 256 rows and Inkling at 512.
+  - **Qwen4 40 layers, two cards, prefill-q6, 512 and 1,024 rows do not capture (dummy plans, 2026-12-18,
+    `plan40q6-c512.log`, `-c1024.log`):** two walls, neither a speed question.
+    - The program cache on unit (1, 2), the deal's busiest: the chunk's own programs there are 261,712 bytes at 512
+      rows and 264,112 at 1,024, against 245,760 (`float_matmul` 61-70 KB, list scripts 44-50 KB, `row_products` 35
+      KB, `int_div_scalar` 20 KB). The capture is retaken scattered and refused again. This is Q11's cause, on the unit
+      every 512-row card hang named (not shown to be the hangs' cause).
+    - The mesh exchange list: "a mesh trace's exchanges outgrow one loaded list", card 0's Ethernet sender at 957
+      entries and 1,160 pieces (512 rows) and 990 and 1,095 (1,024), past the 49,152 bytes of its descriptors
+      (`tt_isa::eth::mover::queue::fits`). **Resolved by the E1 ring** (PR #75, main `41179187`, 2026-12-18: the
+      sender list streamed through the region; it captured Inkling's two-card 512-row chunk at 1.84x the region); a re-plan of Qwen4 on prefill-q6 with the ring isolates the cache as the one wall.
+- [ ] **Q12. Layout moves as views or strided records (T; measured 2026-12-18, dummy plans; top of the queue after
+  the card work in flight).** Target: **<= 150 k entries a row** (factor 3's budget line; 335 k today), with the glue
+  bytes and ops below gone. Why entries a row: the trace stream's read floor and the chunk capacity both go as `e`
+  (the two formulas under "The factor table").
+  - **Measured** (Qwen4 40 layers, card 0 of 2, 256-row chunk, prefill-q6, `plan40q6` `q6-c256` op_rows): ops made
+    only of layout moves (native repacks, row gather lists, block copies, split rows, resident row selects) are 52.9 M
+    of 85.8 M entries (62%), 23.2 GB of 135.7 GB GDDR moved a chunk (17%), 2,352 of 7,399 ops and barriers (32%), and
+    57.6 of 317.6 ms `est_us` (18%); joined ops with a layout part add 16.2 M entries, 21.0 GB, 1,105 ops and 49.1 ms.
+    Their entries move 46-670 B each (a tile is 2-4 KiB): one entry a row, or less. One item, all three factors.
+  - **Split** (the roofline session, 2026-12-18): mine, repacks and row gathers become views (the consumer reads the
+    producer's layout) or strided records (one entry a strided block): `float_reshape`, `float_cat`, `rms_norm`'s
+    repack, `float_repeat_dim`, `float_topk`'s repack, `bool_reshape`/`bool_expand`. The Inkling session's element-wise
+    fusion: `broadcast/expand` feeding element-wise ops becomes an operand mode of the fused op (row or column broadcast
+    read in place, stride 0); the Inkling session designs it against both models' shapes and circulates it first.
+    `expand` feeding a product (its `A` or `B`) is a stride-0 dimension of Q6's operand reads: mine, in Q6.
+  - **Inkling** (two cards BFP8, the Inkling session's plans; `entries-by-kind.py`, listed + top-level entries, a
+    joined op's split evenly over its parts): router as one op (49f4865f) at 128 rows, 66.5 M entries a card, **519 k
+    a row**, layout only 43% and mixed 30%; `broadcast/expand`'s row gather lists alone are **33% (22.1 M) at 93 B an
+    entry**, then `float_reshape` 4.5%, `float_cat` 4.5%, `tt_l2_clip`'s repack 3.1%. At 512 rows (05d523ae, old
+    router) 226.7 M, 443 k a row, expand 38% (86.2 M, 3.9x for 4x rows). So on Inkling the single largest kind is
+    expand feeding element-wise ops: the Inkling session's operand mode is most of Inkling's budget, my views most of
+    Qwen4's. By class (the Inkling session's count, the same): with the router as one op, expand 36.2% of entries and
+    2.0% of bytes, other layout 23.2% and 13.7%, compute 40.7% and 84.3% (163.5 GB a chunk). Layout is ~59% of the
+    entries at ~16% of the bytes: on both models the cost is entries, not bytes. (Counting top-level entries alone, as a first table did, shows expand at 5 KB an entry and barely growing:
+    the streamed lists are the bulk.)
+  - **Measured as time (probe 2, 2026-12-19; profiles `1797649586` Qwen4 4 layers one card 512 rows, `1797651069` Inkling two cards 128 rows).** Movement is the largest lever left on both models, and time joins entries as its metric:
+    - Qwen4 at 512 rows: ops that do no arithmetic are ~72 ms of 177.5 (41%): `float_select` 15.9, `route_pages` 13.9 (6.8 GB/s), row gathers in `float_matmul` 13+, cat 11.7, expand 7.7, reshape 7.7. Inkling at 128 rows: movement-only ops 244.6 ms of 852.4 (28.7%) at 43 GB/s.
+    - **Row gathers are entry-bound.** `tensor::gather_rows` moves one 64-byte face-row per mover read entry (~316 cycles), ~30-35 GB/s across 120 units. Ops with a row gather list: Qwen4 512 rows 38.5 ms (22%, 1.14 GB; 27 ms of it `float_matmul` operand relayouts), Inkling 128 rows 106 ms (12.4%, 3.76 GB; 71.8 ms of it `broadcast/expand` over 1,549 ops).
+    - **Levers, sized by the `[DEBUG-rg]` counts** (looped-blocks, riding on the lever-2 plans: each tile row of a gather as whole aligned tile row, fixed stride, or irregular, with its dtype and source count): (a) whole tile rows move as tiles, ~32x fewer entries; (b) fixed strides as D1's strided copy records; (c) the rest as views the product reads (materialize nothing). Gathers that stack per-batch products (many sources) route to `Session::matmul_dram_batched` or `_into` at an offset instead, no gather. Inkling's expands: its S1 (broadcast as an operand mode) is the direct lever. Relayouts carrying F32 into a BF16 product round at the producer's pack first (half the bytes), unless they are the delta rule's F32 state path.
+  - **Inkling by section (2026-12-19, profile `1797655780`, prof/sections on main `88a53ca0`, `TT_SECTIONS=1`; two
+    cards BFP8, 128-row chunks, cache 1,024, blocks pinned, card 0).** The chunk is 848.1 ms on the card (sections off:
+    847.6 ms, `1797651069`); flushing fusion at the sections costs 50 ops (9,796 -> 9,846) and no measurable time. 426
+    merged runs cross a section, charged to the first. Share of the chunk's covered span (850.1 ms), then of its entries (62.5 M):
+    | section | ms | % time | % entries | GDDR read GB |
+    |---|--:|--:|--:|--:|
+    | experts.gate_up | 219.0 | 25.8 | 5.4 | 82.7 |
+    | attn.bias (the position bias) | 78.8 | 9.3 | 13.7 | 5.8 |
+    | experts.dispatch (`route_pages`, the rows' gather) | 76.1 | 9.0 | 1.9 | 1.5 |
+    | attn.in (block residual mix, message gates, norms) | 70.4 | 8.3 | 11.8 | 3.1 |
+    | experts.down | 69.3 | 8.2 | 2.3 | 26.5 |
+    | attn.scores | 65.4 | 7.7 | 20.0 | 5.6 |
+    | mlp.in | 55.7 | 6.6 | 8.4 | 1.6 |
+    | attn.qkv | 54.6 | 6.4 | 12.7 | 3.9 |
+    | messages | 35.6 | 4.2 | 7.5 | 0.6 |
+    | router | 28.1 | 3.3 | 2.4 | 3.8 |
+    | experts.combine, attn.kv_write, mlp.out, attn.conv, attn.out, norm, head, the rest | 97.0 | 11.4 | 14.1 | |
+
+    The experts are 46.1% of the time (gate_up and down read 109 GB at ~380 GB/s); attention and its inputs
+    36.5%. `broadcast/expand` is spread over five sections: attn.scores 24.1 ms (6.9 M entries), attn.in 23.2 (4.3 M),
+    messages 21.3 (3.9 M), mlp.in 17.7 (3.3 M), attn.qkv 8.5 (0.9 M), plus 14.7 ms in attn.bias's fused
+    `reshape + expand + matmul` (5.2 M): S1's targets, by call site. `experts.dispatch`'s `float_select + float_reshape`
+    (39.4 ms, the pages' row gather of `x`) is the largest single movement site after the products.
+  - **Firmware boundary:** views need none. Strided copies use the copy record already on main
+    (`[COPY_WORDS 0x45 | COPY_HALFWORDS 0x46, src, dst, count, src_stride, dst_stride, 0, 0]`, `tt_isa::dm`; D1 adds
+    the host's folding, `tensor::fold_copies`): one dimension, `count` <= 1,024 datums of 4 or 2 B at constant strides
+    (stride 0 allowed, so a broadcast datum is one record), L1 to L1 inside `l1::LISTED` after the reads, copied by B
+    datum by datum. A rows x cols block is one record a row, and a tilized row of 32 is two (face runs 512 B apart).
+    So views cover what they can; where a block must be copied, records cut entries a row but not B's cycles a datum.
+    Beyond that the firmware options, each needing the owner's spec, are a second dimension (D1's level 2 loop, killed
+    at -0.46% on decode and deleted; failed-approaches' retry condition is a layout item, which this is; ~1.4 KB of B
+    room) and a NoC-local DMA copy for long runs (B's cycles off the copy).
+  - **Before building:** D1's tree planned at the same shape (`q11c-plans.sh`, against main's plan40-c256) for what D1
+    already removes; the same entries-by-kind table for Inkling two cards BFP8 at 128 and 512 rows (Inkling session),
+    so one design serves both.
+  - **Factor 2 on Qwen4 (2026-12-19, probe 2, [streaming-prefill.md](../completed-plans/streaming-prefill.md) §1.8).** The dense weight products run at ~400 GB/s and 25-32 TFLOPS at 128 rows: read-bound near peak. The "dense `float_matmul + float_matmul` pair at 31 GB/s" of `1797628779` was not a product. Its `what` is `row gather list + row gather list`, with 0 FLOPs: the matmul re-laying out its operands before the product (2.2 ms and 52 MB each at 512 rows). So Q6's dense side has no compute-bound question left. The loss is movement, under Q12.
 - [ ] **Q7. Glue fused (T and I).** The element-wise and norm chains of a chunk as fused ops (`burn-tt/src/fusion/`),
   26% + 11% of an 8-row chunk today. The same fusion is decode's main lever.
 - [ ] **Q8. The router's top-k and sort at large chunks (T).** At 512 rows `route_pages` (slice 9's counting sort) runs on

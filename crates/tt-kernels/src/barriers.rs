@@ -1735,6 +1735,8 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
         if k > 0 && run[k] == run[k - 1] {
             let m = merged.last_mut().expect("a run's first op");
             (m.label, m.what) = names[run[k]];
+            // The run keeps its first op's section; each op from another one is a crossing.
+            m.sections_crossed += o.sections_crossed + u32::from(o.section != c.ops[k - 1].section);
             for (r, s) in m.entries.iter_mut().zip(&o.entries) {
                 if r.start >= r.end {
                     *r = s.clone();
@@ -2182,6 +2184,8 @@ mod tests {
             records.push(OpRecord {
                 what: "w",
                 label: "l",
+                section: "",
+                sections_crossed: 0,
                 entries: units
                     .iter()
                     .zip(starts)

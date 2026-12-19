@@ -997,6 +997,9 @@ pub trait Engine {
     /// Name the device work queued from here on: the Burn op (or part) whose job
     /// runs next, kept in a capture's records (`Session::set_op_label`).
     fn set_op_label(&mut self, _label: &'static str) {}
+    /// Name the model code's section of the device work queued from here on
+    /// ([`crate::profile::section`]), kept in a capture's records (`Session::set_op_section`).
+    fn set_op_section(&mut self, _section: &'static str) {}
     /// The ops `trace` captured, in order, each with its label and its share of
     /// every unit's stream (`tt_kernels::trace::OpRecord`).
     fn trace_ops(&mut self, _trace: u64) -> Result<Vec<tt_kernels::trace::OpRecord>, TtError> {
@@ -3357,10 +3360,11 @@ pub(crate) fn cast_f16(
 type Job = Box<dyn FnOnce(&mut dyn Engine, &mut Ids) + Send>;
 
 /// `job`, charged to `op` on the server thread for the time it takes
-/// (`report::server_report`).
-fn timed_job(op: &'static str, job: Job) -> Job {
+/// (`report::server_report`), and to the model code's `section` in a capture's records.
+fn timed_job(op: &'static str, section: &'static str, job: Job) -> Job {
     Box::new(move |engine, ids| {
         engine.set_op_label(op);
+        engine.set_op_section(section);
         let t0 = std::time::Instant::now();
         job(engine, ids);
         crate::report::served(op, t0.elapsed());
@@ -3370,7 +3374,11 @@ fn timed_job(op: &'static str, job: Job) -> Job {
 /// `job`, counted against the innermost op on this thread (`OpStat::jobs`)
 /// and timed on the server thread under that op.
 fn tagged(job: Job) -> Job {
-    timed_job(crate::report::queued(), job)
+    timed_job(
+        crate::report::queued(),
+        crate::profile::current_section(),
+        job,
+    )
 }
 
 /// Each buffer the callers have named, as the engine numbers it -- or why it
@@ -4667,6 +4675,7 @@ pub(crate) fn free(device: TtDevice, id: BufferId) {
     {
         let _ = sender.send(timed_job(
             crate::report::FREE,
+            crate::profile::current_section(),
             Box::new(move |engine, ids| {
                 // A buffer this attachment never made (a stale tensor's) is not
                 // anyone's here: nothing to free.
@@ -6786,6 +6795,9 @@ where
     }
     fn set_op_label(&mut self, label: &'static str) {
         self.session.set_op_label(label);
+    }
+    fn set_op_section(&mut self, section: &'static str) {
+        self.session.set_op_section(section);
     }
     fn trace_ops(&mut self, trace: u64) -> Result<Vec<tt_kernels::trace::OpRecord>, TtError> {
         let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;

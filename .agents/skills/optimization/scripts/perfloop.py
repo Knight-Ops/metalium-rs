@@ -9,8 +9,11 @@ probes, op classes and gate sets) and the ledgers this tool appends to:
 
 Every command that touches a card holds the shared card lock (`[cards] lock`, `fcntl.flock`, the
 same lock `flock(1)` takes) for its whole duration, resets the cards first and after any failed
-run, and runs silicon only through `cargo xtask bench` / `cargo xtask silicon --release` (never a
-plain `cargo test`). Run it from the repository root of the checkout or worktree under test:
+run. A command whose configurations all name their `cards` (and `[cards] card_lock` and `pci` set)
+holds that lock shared and each named card's own lock exclusive, and resets only those cards: a
+one-card run beside another session's run on the other card (`/mnt/nvme/tt-lock.sh 0|1`). Gate
+sets always hold every card. It runs silicon only through `cargo xtask bench` / `cargo xtask
+silicon --release` (never a plain `cargo test`). Run it from the repository root of the checkout or worktree under test:
 
     python3 -I .agents/skills/optimization/scripts/perfloop.py --loop <dir> <command> ...
 
@@ -90,6 +93,8 @@ class Loop:
         self.w = self.cfg["workload"]
         self.configs = self.cfg["configs"]
         self.lock_fd = None
+        self.card_fds = []
+        self.held = None  # the cards held alone, or None: every card
 
     # --- paths, environment, git ---------------------------------------------------------
     def resolve(self, v):
@@ -134,20 +139,51 @@ class Loop:
         return names
 
     # --- cards ----------------------------------------------------------------------------
-    def lock(self):
+    def cards_of(self, configs):
+        """The cards `configs` run on, when every one names them and the loop has per-card locks
+        (`[cards] card_lock`, `pci`); else None: every card."""
+        cards = self.cfg["cards"]
+        if "card_lock" not in cards or "pci" not in cards:
+            return None
+        named = [self.configs[c].get("cards") for c in configs]
+        if not named or any(n is None for n in named):
+            return None
+        held = sorted({int(x) for n in named for x in n})
+        if len(held) >= len(cards["pci"]):
+            return None
+        return held
+
+    def lock(self, cards=None):
+        """The card lock for the whole command: exclusive (every card), or shared with `cards`'
+        own locks exclusive. The first call decides; later calls return."""
         if self.lock_fd is not None:
             return
+        def take(fd, path, mode):
+            try:
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print(f"waiting for the card lock {path} ...", flush=True)
+                fcntl.flock(fd, mode)
         path = self.resolve(self.cfg["cards"]["lock"])
         self.lock_fd = open(path, "a")
-        try:
-            fcntl.flock(self.lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print(f"waiting for the card lock {path} ...", flush=True)
-            fcntl.flock(self.lock_fd, fcntl.LOCK_EX)
-        print(f"card lock held ({path})", flush=True)
+        if cards is None:
+            take(self.lock_fd, path, fcntl.LOCK_EX)
+            print(f"card lock held ({path})", flush=True)
+            return
+        take(self.lock_fd, path, fcntl.LOCK_SH)
+        for c in cards:
+            own = self.resolve(self.cfg["cards"]["card_lock"].format(c))
+            fd = open(own, "a")
+            take(fd, own, fcntl.LOCK_EX)
+            self.card_fds.append(fd)
+        self.held = list(cards)
+        print(f"card lock held shared ({path}), card {', '.join(map(str, cards))} alone", flush=True)
 
     def reset(self, why):
         cmd = [self.resolve(a) for a in self.cfg["cards"]["reset"]]
+        pci = self.cfg["cards"].get("pci")
+        if pci:
+            cmd += [pci[c] for c in (self.held if self.held is not None else range(len(pci)))]
         r = subprocess.run(cmd, capture_output=True, text=True)
         print(f"cards reset ({why}): exit {r.returncode}", flush=True)
         return r.returncode == 0
@@ -359,9 +395,10 @@ def parse_env(items):
 
 
 def cmd_run(L, a):
-    L.lock()
+    configs = L.pick_configs(a.config)
+    L.lock(L.cards_of(configs))
     L.reset("before the runs")
-    for c in L.pick_configs(a.config):
+    for c in configs:
         L.bench(a.label, c, parse_env(a.env), profile=a.profile,
                 kind="profile" if a.profile else "bench", purpose=a.purpose)
 
@@ -372,10 +409,11 @@ def cmd_abba(L, a):
     kill = gates.get("kill_pct", 1.0)
     regress = gates.get("regress_pct", 0.5)
     margin = gates.get("ab_margin_ms", 0.3)
-    L.lock()
+    configs = L.pick_configs(a.config)
+    L.lock(L.cards_of(configs))
     L.reset("before the ABBA")
     lines = []
-    for c in L.pick_configs(a.config):
+    for c in configs:
         got = {"A": [], "B": []}
 
         def arm(name, env):
@@ -426,7 +464,7 @@ def cmd_dossier(L, a):
     trace = L.w.get("trace", "Step(64)")
     out = L.out_dir(a.label)
     configs = L.pick_configs(a.config)
-    L.lock()
+    L.lock(L.cards_of(configs))
     L.reset("before the dossier")
     arms = {}
     for c in configs:

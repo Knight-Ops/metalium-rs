@@ -97,6 +97,30 @@ impl Config {
     }
 }
 
+/// Refuse, before any card opens, a test of `cards` cards under a single-card lock
+/// (`tt-lock.sh 0|1` exports `TT_LOCK_CARD`): on a shared host the other card may be running
+/// another job. `cargo xtask silicon` refuses such a test by name first; this catches one its names
+/// miss as a refusal, not a failure part way (tt-kmd's own check, `dev-lock`, refuses the open).
+/// Nothing on the simulator.
+#[track_caller]
+pub fn need_cards(cards: usize) {
+    let lock = std::env::var("TT_LOCK_CARD").ok();
+    if let Some(refusal) = cards_refusal(cfg!(feature = "silicon"), cards, lock.as_deref()) {
+        panic!("{refusal}");
+    }
+}
+
+/// [`need_cards`]' decision: on silicon, more than one card under a lock of `0` or `1`.
+fn cards_refusal(silicon: bool, cards: usize, lock: Option<&str>) -> Option<String> {
+    match lock {
+        Some(lock @ ("0" | "1")) if silicon && cards > 1 => Some(format!(
+            "this test opens {cards} cards, but TT_LOCK_CARD={lock} holds card {lock} only: run it \
+             under `tt-lock.sh all` (and name it in xtask's TWO_CARD_WORDS or TWO_CARD_BINARIES)"
+        )),
+        _ => None,
+    }
+}
+
 /// Run `f` in a fork with a device attached, as `f`'s argument.
 ///
 /// Panics in `f` fail the calling test, with the child's message above.
@@ -126,6 +150,7 @@ pub fn with_mesh_device(config: Config, chips: usize, f: impl FnOnce(TtDevice)) 
         !config.exact_matmul && !config.accurate_matmul,
         "exact and accurate matmul modes are unsupported on mesh engines"
     );
+    need_cards(chips);
     if let Err(e) = tt_ttsim::fork_scope(|| {
         let device = TtDevice::new(0);
         let _guard = attach_mesh(device, config, chips)
@@ -142,6 +167,7 @@ pub fn with_mesh_device(config: Config, chips: usize, f: impl FnOnce(TtDevice)) 
 /// `0..chips`, each attached as [`with_device`] attaches one.
 #[track_caller]
 pub fn with_devices(config: Config, chips: usize, f: impl FnOnce(&[TtDevice])) {
+    need_cards(chips);
     if let Err(e) = tt_ttsim::fork_scope(|| {
         let devices: Vec<TtDevice> = (0..chips as u16).map(TtDevice::new).collect();
         let _guards = attach_devices(&devices, config)
@@ -158,6 +184,7 @@ pub fn with_devices(config: Config, chips: usize, f: impl FnOnce(&[TtDevice])) {
 /// on the gate tile (or `config.tiles`); on silicon cards 0 and 1, their links discovered.
 #[track_caller]
 pub fn with_mesh_pair(config: Config, f: impl FnOnce([TtDevice; 2])) {
+    need_cards(2);
     if let Err(e) = tt_ttsim::fork_scope(|| {
         let devices = [TtDevice::new(0), TtDevice::new(1)];
         let _guards = attach_mesh_pair(devices, config)
@@ -1151,6 +1178,9 @@ fn sim_chips_factory(
         fn set_op_label(&mut self, label: &'static str) {
             self.session.set_op_label(label);
         }
+        fn set_op_section(&mut self, section: &'static str) {
+            self.session.set_op_section(section);
+        }
         fn trace_ops(&mut self, trace: u64) -> Result<Vec<tt_kernels::trace::OpRecord>, TtError> {
             self.buffers.trace_ops(&self.session, trace)
         }
@@ -1287,4 +1317,21 @@ fn attach_engine(
             .elementwise(config.elementwise)
             .matmul(config.matmul_mode()),
     )
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::cards_refusal;
+
+    /// Two cards under a single-card lock are refused on silicon; one card, `all`, no lock or the
+    /// simulator are not.
+    #[test]
+    fn a_two_card_test_is_refused_under_a_single_card_lock() {
+        assert!(cards_refusal(true, 2, Some("1")).is_some_and(|r| r.contains("tt-lock.sh all")));
+        assert!(cards_refusal(true, 4, Some("0")).is_some());
+        assert_eq!(cards_refusal(true, 1, Some("0")), None);
+        assert_eq!(cards_refusal(true, 2, Some("all")), None);
+        assert_eq!(cards_refusal(true, 2, None), None);
+        assert_eq!(cards_refusal(false, 2, Some("1")), None);
+    }
 }

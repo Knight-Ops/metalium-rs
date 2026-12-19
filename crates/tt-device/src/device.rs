@@ -289,9 +289,15 @@ impl<T: Transport> Device<T> {
         // Window 201 belongs to the kernel driver and must never be handed out --
         // honoured on the simulator too, where there is no driver to collide with,
         // so that allocation behaviour is identical on silicon.
-        let free: Vec<u16> = (0..NUM_WINDOWS)
-            .filter(|&i| i != KERNEL_RESERVED_WINDOW)
-            .collect();
+        // Where a driver arbitrates windows between processes, each one is claimed from it as first
+        // needed and kept for the life of the `Device` ([`Transport::claim_window`]): the free list
+        // starts empty and holds only claimed windows.
+        let free: Vec<u16> = match transport.arbitrates_windows() {
+            true => Vec::new(),
+            false => (0..NUM_WINDOWS)
+                .filter(|&i| i != KERNEL_RESERVED_WINDOW)
+                .collect(),
+        };
 
         // Taken from the transport rather than assumed: a transport is one chip,
         // and it is the only thing that knows which. Asserting it here instead
@@ -364,6 +370,27 @@ impl<T: Transport> Device<T> {
 
     /// Reserve a window of the requested geometry.
     pub fn alloc_window(&mut self, kind: WindowKind) -> Result<Window> {
+        if self.transport.arbitrates_windows() {
+            let claimed = {
+                let pool = self.pool();
+                pool.free.iter().any(|&i| tlb::window_kind(i) == Some(kind))
+            };
+            if !claimed {
+                let index = self.transport.claim_window(kind)?;
+                if tlb::window_kind(index) != Some(kind) || index == KERNEL_RESERVED_WINDOW {
+                    return Err(TransportError::OutOfBounds {
+                        bar: kind.bar(),
+                        offset: index as u64,
+                        len: kind.size(),
+                    });
+                }
+                let mut pool = self.pool();
+                // A claimed window has no shadow yet: nothing this process wrote says where it points.
+                pool.shadow.remove(&index);
+                let at = pool.free.partition_point(|&i| i < index);
+                pool.free.insert(at, index);
+            }
+        }
         let mut pool = self.pool();
         let position = pool
             .free
@@ -752,6 +779,11 @@ mod tests {
         tlb_cfg: BTreeMap<u16, [u32; 3]>,
         /// Tile memory, keyed by (packed coordinate, device address).
         pub(super) mem: BTreeMap<(u16, u64), u8>,
+        /// A driver arbitrating windows ([`Transport::arbitrates_windows`]): the indices it has
+        /// handed out, to this process or another. `None`: nothing arbitrates.
+        pub(super) arbiter: Option<std::collections::BTreeSet<u16>>,
+        /// Windows this process claimed, in order.
+        pub(super) claims: Vec<u16>,
     }
 
     impl FakeTransport {
@@ -773,6 +805,28 @@ mod tests {
     }
 
     impl Transport for FakeTransport {
+        fn arbitrates_windows(&self) -> bool {
+            self.arbiter.is_some()
+        }
+
+        fn claim_window(&mut self, kind: WindowKind) -> Result<u16> {
+            let taken = self.arbiter.as_mut().expect("claimed without an arbiter");
+            let index = (0..NUM_WINDOWS)
+                .find(|&i| {
+                    tlb::window_kind(i) == Some(kind)
+                        && i != KERNEL_RESERVED_WINDOW
+                        && !taken.contains(&i)
+                })
+                .ok_or(TransportError::OutOfBounds {
+                    bar: kind.bar(),
+                    offset: 0,
+                    len: 0,
+                })?;
+            taken.insert(index);
+            self.claims.push(index);
+            Ok(index)
+        }
+
         fn bar_read(&mut self, bar: Bar, offset: u64, dst: &mut [u8]) -> Result<()> {
             self.reads.push((bar, offset, dst.len()));
             assert!(
@@ -914,6 +968,41 @@ mod tests {
         // And the pool is now empty for that geometry, but not for the other.
         assert!(d.alloc_window(WindowKind::TwoMib).is_err());
         assert!(d.alloc_window(WindowKind::FourGib).is_ok());
+    }
+
+    #[test]
+    fn under_a_driver_only_claimed_windows_are_used_and_each_is_claimed_once() {
+        // Another process (`tt-smi`) already holds windows 0 and 1 from the driver.
+        let mut d = Device::open(FakeTransport {
+            arbiter: Some([0, 1].into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        assert_eq!(
+            w.index(),
+            2,
+            "a window the driver gave another process is never used"
+        );
+        let second = d.alloc_window(WindowKind::TwoMib).unwrap();
+        assert_eq!(second.index(), 3);
+        let big = d.alloc_window(WindowKind::FourGib).unwrap();
+        assert!(big.index() >= NUM_2MIB_WINDOWS);
+        // A freed window stays this process's: the next allocation reuses it without a claim.
+        let index = w.index();
+        d.free_window(w);
+        let again = d.alloc_window(WindowKind::TwoMib).unwrap();
+        assert_eq!(again.index(), index);
+        assert_eq!(d.transport().claims, vec![2, 3, big.index()]);
+    }
+
+    #[test]
+    fn without_a_driver_windows_come_from_the_whole_array() {
+        // The negative control: nothing arbitrates, so the lowest index is taken whoever else
+        // might hold it -- the collision silicon had before windows were claimed.
+        let mut d = device();
+        assert_eq!(d.alloc_window(WindowKind::TwoMib).unwrap().index(), 0);
+        assert!(d.transport().claims.is_empty());
     }
 
     #[test]

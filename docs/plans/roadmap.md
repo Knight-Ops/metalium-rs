@@ -202,6 +202,9 @@ The plan is [batched-decode.md](batched-decode.md) (promoted 2026-11-19): its de
         reference's tokens; acceptance measured on burn-flex (no cards).
   - [ ] **Inkling on the card** (Phase B of [inkling-dspark.md](inkling-dspark.md)): an 8-row verify trace that keeps every
         row's argmax and features, a convolution-state rollback, the draft traced, and an 8-row pass near a step's cost.
+- [ ] **Muse Glimmer 1.5 (30B dense, text)** ([muse-glimmer.md](muse-glimmer.md), a host-first lane started 2026-12-19):
+  phase 1 (pins, `tt_models::glimmer`, the transformers reference, host gates) on burn-flex, no cards; phase 2 on two
+  cards (BFP8, ~15.4 GB a card) after the plan's backend gaps (GQA without copying K/V, a windowed KV cache).
 
 ### W4. Sampling on the grid
 The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -> 34.1 ms a step (achievements).
@@ -270,6 +273,10 @@ The greedy pick is one op for any vocabulary since 2026-11-12: Qwen3.5-4B 54.7 -
 ### W9. Firmware and dispatch
 - [x] **Decide the shipped read mode:** safe, or `fast-reads` + `encoded-guard`, measured on the parity workload. **Safe stays** (2026-11-27, D2 ABBA on the 1.7B at batch 1 and 32 and Qwen3.5-4B: `fast-reads` at most -1.4%, the 1.7B's batch-1 step +0.3%; [log](../learnings/performance-log.md#d2-the-shipped-read-mode-safe-against-fast-reads-against-the-guard-2026-11-27-card-0)). **`fast-reads` deleted 2026-11-28** (owner), with `encoded-guard`, `dm::encoded` and the fast-mode P4 (sealed static read records) and P5 (`fast-writes`); the safe image byte-identical before and after ([failed-approaches](../learnings/failed-approaches.md)).
 - [ ] **Reclaim B's mailbox bytes the encoded reads left** (`dm::RESERVED_ENDPOINTS`, 512 bytes, and the word at `MAILBOX_BASE + 0xF0`): kept as holes on deletion so no fixed region moved.
+- [ ] **Watch the `profile` B image before a large change to B** (`cargo xtask fw-size`; 1,496 bytes left on
+  2026-12-19 after D1 and the bounded acknowledgement waits; a Q12 mover record may not fit, and profiling is how
+  every change is measured). The largest candidate is the `profile` stamps inlined into `run_record`, behind one
+  `#[inline(never)]` helper ([silicon operating notes](../learnings/silicon-operating-notes.md#riscv-bs-image-budget-2026-10-13-ttsim-and-card-0)).
 - [ ] **When W2/W3 need B code past its room:** load cold op families as validated L1 code through T1's `.ttinsn` path, not another diet.
 - [x] **The replay's start** (2026-11-29, [replay-start.md](replay-start.md)): metered (card 0, `1795976190`): 0.89 us a unit-start, 107 us at 120 units, 97% `CALL` stores; the sync after it 2.8 us a unit, five uncached reads a drained queue. **The sync's read landed** (one read a drained queue): MNIST training 1.31-1.34 -> 1.14-1.15 ms (-13%), DP MNIST 2.26 -> 1.74-1.80 ms, the 1.7B batch-1 decode 7.81-7.82 -> 7.54-7.58 ms (-3.2%). **The card's go killed** (issue 100 -> 10 us, but flat on one card and +15% / +26% on the DP pair; failed-approaches). Left: catch-ups in the start (Phase 1), no consumer while burn-tt syncs before every replay.
 - [ ] **Host restore residue:** 2.2 / 5.5 ms a generation (~55 us a unit restore).
@@ -693,6 +700,24 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
     entries and 1845 pieces`, 49,200 of 49,152 bytes) reached burn-fusion's thread as 421 panics, not as an error
     `TracedGenerator::new` returns. Return it by name; then split such a trace's exchanges over several lists, which
     lifts Inkling's two-card context.
+    **2026-12-18, done on cards 0 and 1 (branch `inkling/e1-ring-main`):** a trace's sender list the region does
+    not hold is no longer refused but **streamed** through it as a ring (`link::QueueStream`, `Mesh::replay`; the
+    hazard rule in `link/stream.rs`): 512-row two-card Inkling (~90 KB against 48 KB, refused at exchange 27 on
+    5858a801). Gates `step290::a_list_several_times_the_region_streams_through_its_ring` (3,000 entries, 3.1x the
+    region), `step290::each_mutation_of_the_streams_hazard_rule_is_caught`,
+    `step291::a_streamed_trace_replays_and_a_stalled_stream_fails_by_name`. **On silicon** (`silicon_mesh_stream`,
+    `--device all`, runs `1797634396`, `1797634447`): bit for bit on both cards through a 4-slot ring (E1 dry at
+    most 18.3 us a list) and a 2,000-exchange list's 307-slot ring (50 entries ahead, no stall); a stalled stream
+    fails by name after 10 s ([silicon-operating-notes.md](../learnings/silicon-operating-notes.md), "E1's sender
+    list streamed through its region as a ring"). Still to measure: the ring's host cost against a 512-row two-card
+    replay (held until the 512-row card hang is understood). LIMIT is never written 0 (the
+    firmware's "no bound"): a stream whose last transfer would be count 0 is refused before anything is written
+    (`step290::a_stream_ending_at_count_zero_is_refused`; `BASE` cannot move instead, it is E1's sent count, which
+    the doorbells count against). After a failed stream the mesh refuses every exchange and replay by name
+    (`MeshError::Stopped`: open a new mesh), not by a deadline. **The ring's cost:** a streamed replay returns only
+    once its whole list is written, the host polling both senders meanwhile instead of overlapping other work, and
+    each sender's refills cost ~1 ms of host writes a replay (estimate, ttsim). Prefill chunks replay often, so the
+    first silicon run measures both against the replay's time.
 
 ## Parked or decided against
 

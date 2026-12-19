@@ -238,6 +238,34 @@ cargo xtask silicon --release --include-ignored --filter step60_streaming::strea
 cargo xtask silicon --release --include-ignored --timeout-secs 600 --filter step60_streaming::streaming_stress
 ```
 
+## Prefill chunks: what barriers and data movement cost (measured 2026-12-19)
+
+Measured on main `88a53ca0`, performance contract, from a profile and the barrier dump (`TT_PROBE_BARRIERS`) of the
+same run, replayed by `perfloop.py whatif` with each unit's measured work
+([streaming-prefill.md](../completed-plans/streaming-prefill.md) §1.8):
+
+| Workload | Runs | Kept barriers: sparse / full | Modelled / measured chunk | Sparse barriers as waits | Every barrier as a wait |
+|---|--:|--:|--:|--:|--:|
+| Qwen4 4 layers, one card, 128 rows (bench `1797650470`) | 799 | 709 / 89 | 83.8 / 83.4 ms | -1.3 to -1.4% | -1.5 to -1.6% |
+| Inkling 2 Mini, two cards, BFP8, 128 rows (bench `1797651069`, card 0) | 9,796 | 8,816 / 979 | 857.7 / 852.4 ms | -1.5 to -1.6% | -1.5 to -1.7% |
+
+- **Most kept barriers are sparse, but the skew they expose is dependent work.** A chunk's per-unit skew (19% of
+  Qwen4's unit time) is units waiting on work other units must finish first, not waiting a sparser sync could
+  recover. Sync on real dependencies is worth ~1.5% on both models; it was killed
+  ([failed-approaches.md](failed-approaches.md)). Retry only if a profile shows skew that is waiting.
+- **Mechanics:** a barrier costs 2.66 us and a credit handoff 1.81 us (run `1793200301`); the what-if was run at both.
+- **The larger cost is data movement.** Ops whose every kernel only moves data (gathers, copies, repacks, selects,
+  fill-pad) are 28.7% of Inkling's 128-row chunk at 43 GB/s, against 245 GB/s for the ops that compute. On Qwen4 at
+  512 rows (bench `1797649586`, 4 layers, one card, a 177.5 ms chunk), select, `route_pages`, cat, expand, reshape,
+  repeat and the row gathers are ~72 ms (41%).
+- **Row gathers are entry-bound.** `tensor::gather_rows` moves one 64-byte face-row per mover read entry (~316 cycles
+  each), ~30-35 GB/s across 120 units whatever the op. At 512 rows on Qwen4, ops with a row gather list are 38.5 ms
+  (22%, 1.14 GB at 29.7 GB/s; 27 ms of it `float_matmul` re-laying out its operands). On Inkling at 128 rows they are
+  106 ms (12.4%, 3.76 GB at 35.5 GB/s; 71.8 ms of it `broadcast/expand` over 1,549 ops).
+- **Reading `ops.tsv`:** `label` is the Burn op that asked, `what` the kernels that ran. A `float_matmul` whose `what`
+  is `row gather list` is that matmul's operand movement, not a product: group by both before calling an op slow
+  arithmetic.
+
 ## Historical (pre-consolidation)
 
 The legacy executor's measurements against streaming are in

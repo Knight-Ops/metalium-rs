@@ -75,6 +75,12 @@ libm = "0.2"
 burn-tensor-testgen = "=0.21.0"
 ctor = "=0.10.1"
 
+# Host dev builds keep file and line for backtraces, not full debug info: `cargo test --workspace --no-run`'s
+# target/debug was 107 GB with full debug info, 41 GB without (2026-12-18). The firmware workspace (crates/tt-firmware)
+# keeps its own profile.
+[profile.dev]
+debug = "line-tables-only"
+
 # `tt-mnist`'s build script deflates 55 MB of MNIST; unoptimised, that is
 # most of a minute.
 [profile.dev.build-override]
