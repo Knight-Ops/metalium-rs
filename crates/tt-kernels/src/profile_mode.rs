@@ -2750,96 +2750,6 @@ impl ProfileReport {
     /// costliest call sites (a section and an op's label) by time and by entries. Written only
     /// where some op was queued inside a section. Time is the covered ops' median spans; entries
     /// and bytes count every op, covered or not.
-    fn section_tables(&self, out: &mut String, t: &TraceSamples, medians: &[Option<OpTime>]) {
-        if t.ops.iter().all(|o| o.section.is_empty()) {
-            return;
-        }
-        #[derive(Default)]
-        struct Row {
-            ops: u64,
-            covered: u64,
-            span: u64,
-            entries: u64,
-            read: u64,
-            write: u64,
-            crossed: u64,
-        }
-        let name = |s: &'static str| if s.is_empty() { "(no section)" } else { s };
-        let mut sections: BTreeMap<&str, Row> = BTreeMap::new();
-        let mut sites: BTreeMap<(&str, &str), Row> = BTreeMap::new();
-        for (o, m) in t.ops.iter().zip(medians) {
-            for r in [
-                sections.entry(name(o.section)).or_default(),
-                sites.entry((name(o.section), o.label)).or_default(),
-            ] {
-                r.ops += 1;
-                r.entries += o.entries;
-                r.read += o.bytes.read;
-                r.write += o.bytes.write;
-                r.crossed += u64::from(o.sections_crossed);
-                if let Some(m) = m {
-                    r.covered += 1;
-                    r.span += m.span;
-                }
-            }
-        }
-        let span: u64 = sections.values().map(|r| r.span).sum::<u64>().max(1);
-        let entries: u64 = sections.values().map(|r| r.entries).sum::<u64>().max(1);
-        let crossed: u64 = sections.values().map(|r| r.crossed).sum();
-        let _ = writeln!(
-            out,
-            "\nBy the model's sections (`burn_tt::profile::section`; time over covered ops, the rest \
-             over all; {crossed} ops merged across a section boundary, charged to the first):\n\n\
-             | section | ops | covered | us | % of us | entries | % of entries | GDDR read MB | GDDR \
-             write MB | crossed |\n|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|"
-        );
-        let mut rows: Vec<_> = sections.iter().collect();
-        rows.sort_by_key(|(_, r)| std::cmp::Reverse((r.span, r.entries)));
-        for (section, r) in rows {
-            let _ = writeln!(
-                out,
-                "| {section} | {} | {} | {:.1} | {:.1} | {} | {:.1} | {:.1} | {:.1} | {} |",
-                r.ops,
-                r.covered,
-                self.us(r.span),
-                100.0 * r.span as f64 / span as f64,
-                r.entries,
-                100.0 * r.entries as f64 / entries as f64,
-                r.read as f64 / 1e6,
-                r.write as f64 / 1e6,
-                r.crossed,
-            );
-        }
-        let mut sites: Vec<_> = sites.into_iter().collect();
-        for by_entries in [false, true] {
-            sites.sort_by_key(|(_, r)| {
-                std::cmp::Reverse(if by_entries { r.entries } else { r.span })
-            });
-            let _ = writeln!(
-                out,
-                "\nCall sites by {}:\n\n| section | label | ops | us | entries | GDDR read MB | GDDR \
-                 write MB |\n|---|---|--:|--:|--:|--:|--:|",
-                if by_entries { "entries" } else { "time" }
-            );
-            for ((section, label), r) in sites.iter().take(20) {
-                let _ = writeln!(
-                    out,
-                    "| {section} | {} | {} | {:.1} | {} | {:.1} | {:.1} |",
-                    if label.is_empty() {
-                        "(unlabelled)"
-                    } else {
-                        label
-                    },
-                    r.ops,
-                    self.us(r.span),
-                    r.entries,
-                    r.read as f64 / 1e6,
-                    r.write as f64 / 1e6,
-                );
-            }
-        }
-    }
-
     /// A trace's GDDR traffic (counted when it was stored, in the profile mode) against its covered
     /// ops' median spans: by label, then the step budget -- its bytes at [`CARD_READ_GBPS`] against
     /// its time, the products (ops that gathered a `B` operand) apart from everything else.
@@ -4420,7 +4330,9 @@ impl ProfileReport {
                     .filter_map(|(o, m)| m.as_ref().map(|m| (o.label, m))),
             );
             self.label_table(&mut out, &rows, "ops");
-            self.section_tables(&mut out, t, &medians);
+            let spans: Vec<Option<u64>> =
+                medians.iter().map(|m| m.as_ref().map(|m| m.span)).collect();
+            section_tables(&mut out, &t.ops, &spans, |c| self.us(c));
             self.bytes_tables(&mut out, t, &medians);
             self.floor_table(&mut out, t, &medians);
             self.reads_table(&mut out, t, &medians);
@@ -4615,6 +4527,103 @@ impl ProfileReport {
             "{{\"displayTimeUnit\":\"ns\",\"traceEvents\":[{}]}}",
             events.join(",")
         )
+    }
+}
+
+/// The profile's tables by the model code's sections (`OpInfo::section`): each section's ops, the
+/// covered ones' median spans (`spans`, cycles, `None` where an op was never timed), entries and
+/// GDDR bytes, then the call sites (section and label) costliest by time and by entries. Nothing
+/// where no op names a section.
+fn section_tables(
+    out: &mut String,
+    ops: &[OpInfo],
+    spans: &[Option<u64>],
+    us: impl Fn(u64) -> f64,
+) {
+    if ops.iter().all(|o| o.section.is_empty()) {
+        return;
+    }
+    #[derive(Default)]
+    struct Row {
+        ops: u64,
+        covered: u64,
+        span: u64,
+        entries: u64,
+        read: u64,
+        write: u64,
+        crossed: u64,
+    }
+    let name = |s: &'static str| if s.is_empty() { "(no section)" } else { s };
+    let mut sections: BTreeMap<&str, Row> = BTreeMap::new();
+    let mut sites: BTreeMap<(&str, &str), Row> = BTreeMap::new();
+    for (o, m) in ops.iter().zip(spans) {
+        for r in [
+            sections.entry(name(o.section)).or_default(),
+            sites.entry((name(o.section), o.label)).or_default(),
+        ] {
+            r.ops += 1;
+            r.entries += o.entries;
+            r.read += o.bytes.read;
+            r.write += o.bytes.write;
+            r.crossed += u64::from(o.sections_crossed);
+            if let Some(m) = m {
+                r.covered += 1;
+                r.span += m;
+            }
+        }
+    }
+    let span: u64 = sections.values().map(|r| r.span).sum::<u64>().max(1);
+    let entries: u64 = sections.values().map(|r| r.entries).sum::<u64>().max(1);
+    let crossed: u64 = sections.values().map(|r| r.crossed).sum();
+    let _ = writeln!(
+        out,
+        "\nBy the model's sections (`burn_tt::profile::section`; time over covered ops, the rest \
+         over all; {crossed} ops merged across a section boundary, charged to the first):\n\n\
+         | section | ops | covered | us | % of us | entries | % of entries | GDDR read MB | GDDR \
+         write MB | crossed |\n|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|"
+    );
+    let mut rows: Vec<_> = sections.iter().collect();
+    rows.sort_by_key(|(_, r)| std::cmp::Reverse((r.span, r.entries)));
+    for (section, r) in rows {
+        let _ = writeln!(
+            out,
+            "| {section} | {} | {} | {:.1} | {:.1} | {} | {:.1} | {:.1} | {:.1} | {} |",
+            r.ops,
+            r.covered,
+            us(r.span),
+            100.0 * r.span as f64 / span as f64,
+            r.entries,
+            100.0 * r.entries as f64 / entries as f64,
+            r.read as f64 / 1e6,
+            r.write as f64 / 1e6,
+            r.crossed,
+        );
+    }
+    let mut sites: Vec<_> = sites.into_iter().collect();
+    for by_entries in [false, true] {
+        sites.sort_by_key(|(_, r)| std::cmp::Reverse(if by_entries { r.entries } else { r.span }));
+        let _ = writeln!(
+            out,
+            "\nCall sites by {}:\n\n| section | label | ops | us | entries | GDDR read MB | GDDR \
+             write MB |\n|---|---|--:|--:|--:|--:|--:|",
+            if by_entries { "entries" } else { "time" }
+        );
+        for ((section, label), r) in sites.iter().take(20) {
+            let _ = writeln!(
+                out,
+                "| {section} | {} | {} | {:.1} | {} | {:.1} | {:.1} |",
+                if label.is_empty() {
+                    "(unlabelled)"
+                } else {
+                    label
+                },
+                r.ops,
+                us(r.span),
+                r.entries,
+                r.read as f64 / 1e6,
+                r.write as f64 / 1e6,
+            );
+        }
     }
 }
 
@@ -5730,6 +5739,74 @@ mod tests {
         assert_eq!((t.span, t.data, t.kernels, t.other), (60, 20, 30, 10));
         let t = attribute_eager(&v, Detail::Ops).unwrap();
         assert_eq!(t.data, 30, "Ops detail charges the unstamped rest to data");
+    }
+
+    /// The sections' table: sums by section, costliest span first, untimed ops counted but not
+    /// timed, crossings summed, no section named `(no section)`; nothing when no op names one.
+    #[test]
+    fn section_tables_sum_by_section_and_rank_call_sites() {
+        let op = |section, label, entries, crossed| OpInfo {
+            section,
+            sections_crossed: crossed,
+            entries,
+            label,
+            what: "",
+            units: 1,
+            bytes: OpBytes {
+                read: 2_000_000,
+                ..OpBytes::default()
+            },
+            unit_bytes: Vec::new(),
+            writes_unread: Vec::new(),
+        };
+        let ops = [
+            op("attn.qkv", "float_matmul", 10, 0),
+            op("router", "row_products", 1, 0),
+            op("attn.qkv", "float_mul", 5, 2),
+            op("", "float_add", 100, 0),
+        ];
+        let spans = [Some(300), Some(500), None, Some(100)];
+        let mut out = String::new();
+        section_tables(&mut out, &ops, &spans, |c| c as f64 / 10.0);
+        let row = |name: &str| {
+            out.lines()
+                .find(|l| l.starts_with(&format!("| {name} |")))
+                .unwrap_or_else(|| panic!("{name}: {out}"))
+                .to_string()
+        };
+        assert_eq!(
+            row("attn.qkv"),
+            "| attn.qkv | 2 | 1 | 30.0 | 33.3 | 15 | 12.9 | 4.0 | 0.0 | 2 |"
+        );
+        assert!(row("(no section)").starts_with("| (no section) | 1 | 1 | 10.0 |"));
+        let order: Vec<usize> = ["router", "attn.qkv", "(no section)"]
+            .iter()
+            .map(|n| out.find(&format!("| {n} | ")).unwrap())
+            .collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "by time: {out}");
+        assert!(
+            out.contains("2 ops merged across a section boundary"),
+            "{out}"
+        );
+        let by_entries = out.split("Call sites by entries").nth(1).unwrap();
+        assert!(
+            by_entries
+                .lines()
+                .nth(4)
+                .unwrap()
+                .starts_with("| (no section) | float_add |"),
+            "{by_entries}"
+        );
+        let mut none = String::new();
+        let plain: Vec<OpInfo> = ops
+            .iter()
+            .map(|o| OpInfo {
+                section: "",
+                ..o.clone()
+            })
+            .collect();
+        section_tables(&mut none, &plain, &spans, |c| c as f64);
+        assert!(none.is_empty(), "no section, no table: {none}");
     }
 
     #[test]
