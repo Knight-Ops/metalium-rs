@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Read-in-place R1: an F32 expand is a zero-stride view, read as the op's broadcast, kept](#read-in-place-r1-an-f32-expand-is-a-zero-stride-view-read-as-the-ops-broadcast-kept-2026-12-19-cards-0-and-1) | 2026-12-19 | broadcast operands read in place: Inkling prefill at 8,192 tokens 81.34 -> 71.02 s (-12.7%), entries -18.6%; the same as S1's model edits, for any model |
 | [Inkling 2 Mini: traced lengths in whole flash blocks, kept](#inkling-2-mini-traced-lengths-in-whole-flash-blocks-kept-2026-12-19-cards-0-and-1) | 2026-12-19 | an 8,320 cache cut keys in blocks of 128; rounded to 8,448, blocks of 256: prefill at 8,192 tokens 81.12 -> 73.32 s (-9.6%) |
 | [Inkling 2 Mini: the BF16 tables kept BF16 on the device, kept](#inkling-2-mini-the-bf16-tables-kept-bf16-on-the-device-kept-2026-12-19-cards-0-and-1) | 2026-12-19 | embedding table and head had reached the card as F32: decode 57.75 -> 56.00 ms (-3.0%), each table's GDDR halved |
 | [Inkling 2 Mini: a grouped product's page on one unit, its `A` held, kept](#inkling-2-mini-a-grouped-products-page-on-one-unit-its-a-held-kept-2026-12-19-cards-0-and-1) | 2026-12-19 | the grouped product read each page's `A` once a column block: prefill at 8,192 tokens 81.12 -> 73.22 s (-9.7%) |
@@ -564,6 +565,31 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Read-in-place R1: an F32 expand is a zero-stride view, read as the op's broadcast, kept (2026-12-19, cards 0 and 1)
+
+`expand` of an F32 device tensor became a copy: every broadcast operand was materialized (a row gather, then a block
+copy) before an element-wise op read it. R1 (`docs/plans/compute-bound-prefill.md` Q12) makes it a `Strided` view with
+a zero stride on each repeated dimension (`Strided::broadcast`). An element-wise op whose operand is such a view reads
+the tensor it repeats as the kernel's own row, column or block broadcast (`unbroadcast_operands`); every other consumer
+materializes the view with the copy `expand` always made (`expanded`, cached in the cell).
+
+Performance contract, BFP8 experts, `tp:0,1`, 128-row chunks, `TT_GEN_MAX_LEN=8320`, 64 decode steps, blocks pinned
+(`docs/plans/inkling-codesign-loop/blocks.tsv`), card 0's host timing, B A A B. A is main `65a6345c` + #85 (diagnostics
+only; `1797698440`, `1797700504`); B is `65a6345c` + R1 (`1797696214`, `1797702483`).
+
+| | B | A | |
+|---|--:|--:|--:|
+| 1,016-token prefill | 8,903 ms | 10,183 ms | -12.6% |
+| 8,192-token prefill | **71,022 ms** | 81,338 ms | **-12.7%** |
+| Decode step | 57.38 ms | 57.74 ms | -0.6% |
+| `Chunk{128,8320}` entries (card 0) | 140,202,560 | 172,266,561 | -18.6% |
+
+Every run's tokens are identical. Inkling's S1 (#98) dropped the explicit expands at the same sites by model edits:
+dummy plans of S1 and of S1 + R1 are identical (`Chunk{128,1024}` digest `d771fe467e59363c`), so on Inkling R1 adds
+nothing over S1, and it does the same for any model without edits. Gates: `step358_broadcast_views` (ttsim, watched
+failing with the source's stride kept), conformance on the merged tree (no unexpected), step12 on card 0
+(`1797704565`).
 
 ## Inkling 2 Mini: traced lengths in whole flash blocks, kept (2026-12-19, cards 0 and 1)
 
