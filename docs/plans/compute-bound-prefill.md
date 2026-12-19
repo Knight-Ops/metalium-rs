@@ -45,7 +45,18 @@ ms, 68%, at 151 GB/s), none 500 us or more. The levers: fewer runs a step (fusio
 cost, the reads for the bytes and the rate. **Reading only a card's routed blocks** (today an id it does not hold reads
 its zero block from GDDR): the busiest card's 5.06 of 8 blocks saves ~1.16 GB a step, ~5.2 ms at today's data rate
 (~8%), 2.4 ms at 487 GB/s; B's indexed read would test the id and supply a local zero tile instead (sized, not built).
-The head's 1.88 GB for a 0.93 GB BF16 table: the model loads it BF16 and the storage plan keeps it, and a BF16 `B` reads 2 B an element (ttsim probe 2026-12-19, one card: `matmul_wide` with a BF16 `B` direct and as a transposed view 1.08 MB for 1.05 MB of elements, F32 2.13 MB), so the widening is on the two-card path (`matmul_wide` declining there, or the tensor-parallel engine holding the replicated table as F32): ~0.95 GB a step, 2-4 ms, and ~1.85 GB of GDDR a card if a widened copy is kept. Not a general BF16 lever. The fix makes any such decline visible (logged, or refused by name under the performance contract).
+The head's 1.88 GB for a 0.93 GB BF16 table: Inkling's loader made both tables with `Tensor::from_data(data, &device)`, which converts to the default F32, so both tables have been F32 on every card (1.85 GB of GDDR each, not 0.93). A BF16 `B` reads 2 B an element, on one card and on the two-card engine (ttsim probes 2026-12-19), so the products were never the cause and this is not a general BF16 lever. Fix: `fix/inkling-bf16-tables` (the dtype named; loading refuses a widened table by name), ~0.95 GB a step and 1.85 GB of GDDR a card; silicon gates queued.
+
+**Decode's byte list, a card a step at 1k context (2026-12-19; 8.27 GB read today, ~3.8 GB after all six):**
+
+| Lever | GB saved a card | Floor effect at 487 GB/s | State |
+|---|--:|--:|---|
+| Read only a card's routed blocks (local zero tile for an id it does not hold) | 1.62 | (read side) | sized, not built |
+| The BF16 tables kept BF16 | 0.95 | (read side) | built, gates queued |
+| Attention by head over the cards ([inkling-attention-tp.md](inkling-attention-tp.md)) | 0.69 (+0.22 KV at 8k) | 8.71 -> 7.30 ms | spec |
+| Bigger entries in the routed gather (1.23 KB today a 1,088 B BFP8 tile; streamed 11 KB entries reach 430 GB/s) | ~0.5 | (read side) | with routed-only reads |
+| The head split by vocabulary | 0.46 | -0.95 ms | after attention |
+| The head BFP8 (ADR 0008, held to the agreement thresholds) | ~0.2 after the split | small | last |
 
 Results against the table:
 - **Qwen4 40 layers, two cards, 256-row chunks, prefill-q6 against main (dummy plans, 2026-12-18; no card; `plan40q6`
