@@ -163,6 +163,12 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
 - [ ] **Q1. Folded layers and D1 (I, in progress).** Per-layer bodies called from the chunk trace (item 2,
   `trace/chunk-layers`: -69.6% entries on Inkling's 24-layer 32-row chunk on the dummy) and the looped copy record
   (D1, `trace/copy-record`: -27%). Qwen4 adopts both.
+  - **D1 level 1 on main (factor 2, moving slowly; 2026-12-19):** two cards, BFP8, 128-row chunks, blocks pinned, B A A
+    B against main `0e057299`: prefill of 1,016 tokens 7,092 -> **6,587 ms (-7.1%)**, 504 tokens -7.6%, decode -3.3%,
+    tokens identical; the chunk trace's entries 75.27M -> 61.24M (-18.6%), 597k -> ~488k a row on Q12's count
+    ([log](../learnings/performance-log.md#inkling-2-mini-d1-a-repacks-single-word-copies-folded-into-strided-copies-kept-repeated-copies-killed-2026-12-18-cards-0-and-1)).
+    Layout-move entries cost ~0.38 of their share of time at 128 rows: the rest of Q12 is worth about a quarter of
+    prefill time by entries alone; its larger payoff is the chunk-size ceiling.
 - [ ] **Q2. What stops a large Qwen4 chunk (T).** Plan Qwen4's four layers at 32-512 rows on the dummy and name each
   refusal: program-cache room, the Ethernet sender list, L1, entries. Then fix them in order. Programs restored
   mid-replay from GDDR (qwen4-loop 6.13c) is the known candidate for program room.

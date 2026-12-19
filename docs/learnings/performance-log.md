@@ -647,6 +647,24 @@ samples an arm, B C A A C B: level 2 and level 1 on `428ee95b`, main `e566690e`.
   passed the full set on the cards (step278_inkling `1797569297`, silicon_tp_inkling `1797572778`,
   silicon_serve_two_cards `1797574022`, step12_mnist `1797574686`, qwen4_four_layers `1797574703`, conformance with
   no unexpected results). The landed level-1 build's silicon gates are queued.
+- **On main at 128-row chunks (2026-12-19, cards 0 and 1).** D1 at `221d8d72` (main `0e057299` with D1) against main
+  `0e057299`, which has the router's logits as one op. Performance contract, BFP8 experts, `tp:0,1`, a 1,024 cache,
+  128-row chunks, block choices pinned (`TT_BLOCK_CHOICES`), 64 decode steps, 2 warmups and 9 samples an arm, B A A B.
+  Tokens identical in all four runs; step360 4/4 on both cards (`1797643290`).
+
+  | | D1 (B) | Main (A) | |
+  |---|--:|--:|--:|
+  | 504-token prefill | 3,291.2 / 3,301.7 ms | 3,567.8 / 3,566.6 | -7.6% |
+  | 1,016-token prefill | 6,628.1 / 6,544.9 ms | 7,114.8 / 7,070.2 | **-7.1%** |
+  | Decode step | 56.666 / 56.821 ms | 58.797 / 58.580 | **-3.3%** |
+  | Build | 719.7 / 747.6 s | 896.4 / 883.1 | -17.5% |
+  | Runs | `1797643352`, `1797646457` | `1797644304`, `1797645377` | |
+
+  Card 0's chunk trace (`Chunk { c: 128, len: 1024 }`): entries 75.27M -> 61.24M (-18.6%), GDDR 2,454 -> 2,005 MB.
+  On the dummy's count (listed plus top-level entries, the Q12 row's definition) main is 597k a prompt row and D1
+  ~488k, against Q12's 150k. Elasticity: prefill fell 0.38 of the entries' fall, so a layout move's entries cost
+  ~0.38 of their share of time at 128 rows. The router's B arms (`1797618499`, `1797622503`, 6,552 ms) ran on D1's
+  tree `5858a801`, so they already had D1: main without it is the 7.09 s here, not 6.55 s.
 
 ## Inkling 2 Mini: slice 10, attention's piecewise work out of the prefill trace, kept (2026-12-17, cards 0 and 1)
 
