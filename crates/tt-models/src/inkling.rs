@@ -503,11 +503,14 @@ fn band_bias<B: Backend>(
         .reshape([nq, 32, hs, dr])
         .swap_dims(1, 2)
         .reshape([t * hs, dr]);
-    let diagonal = val(&proj.band_diagonal)
-        .reshape([1, 32, 32 * dr])
-        .expand([nq * hs, 32, 32 * dr])
+    // The diagonal, one `[32, 32 d_rel]` block, read again down every query tile's rows as it lies
+    // (a block broadcast), where an `expand` copied it `nq heads` times on the card.
+    let diagonal = val(&proj.band_diagonal).reshape([1, 32, 32 * dr]);
+    let d = (rows
+        .matmul(val(&proj.band_spread))
+        .reshape([nq * hs, 32, 32 * dr])
+        * diagonal)
         .reshape([t * hs, 32 * dr]);
-    let d = rows.matmul(val(&proj.band_spread)) * diagonal;
     // `[(band_tiles + 1) 32, t heads]`: row `(t, j)`, column `(Q, h, m)`; then stacked by query
     // tile, `[nq (band_tiles + 1) 32, heads 32]` (whole tiles move), for one select of every
     // tile's rows (`at`, [`band_rows`]): `[nq n, heads 32]`, rows `(Q, key)`.
@@ -1396,7 +1399,7 @@ fn attention_residual_rows<B: Backend>(
             let mixed = states
                 .iter()
                 .zip(&p)
-                .map(|(s, p)| p.clone().narrow(1, q, 1).expand([t, h]) * s.clone())
+                .map(|(s, p)| s.clone() * p.clone().narrow(1, q, 1))
                 .reduce(|a, b| a + b)
                 .expect("a state");
             mixed.reshape([1, t, h])
@@ -1516,8 +1519,10 @@ pub struct RelativeIndex<B: Backend> {
     /// `window` or more back): `[1, 1, t, len]`.
     full_mask: Tensor<B, 4, Bool>,
     sliding_mask: Tensor<B, 4, Bool>,
-    /// The full layers' log scale of each query, `[1, t, 1, 1]`; `None` where every position is
-    /// below the floor (the scale is exactly 1).
+    /// The full layers' log scale of each query, one a head, `[1, t, heads, 1]`: a column of the
+    /// `[1, t, heads, d]` queries and position states, read as it lies by their product (made once a
+    /// chunk; an `expand` to their width at each full layer was a copy on the card). `None` where
+    /// every position is below the floor (the scale is exactly 1).
     tau: Option<Tensor<B, 4>>,
     len: usize,
     /// Where attention runs flash-style and a sliding layer's window is fewer blocks than every
@@ -1606,6 +1611,7 @@ impl<B: Backend> RelativeIndex<B> {
                 .mul_scalar(cfg.log_alpha)
                 .add_scalar(1.0)
                 .reshape([1, t, 1, 1])
+                .expand([1, t, cfg.heads, 1])
         });
         Self {
             index,
@@ -1650,10 +1656,7 @@ impl<B: Backend> Attention<B> {
         let dev = q_in.device();
         let s = section::<B>(&dev, "attn.qkv");
         let log_scaled = |x: Tensor<B, 4>| match (&at.tau, full) {
-            (Some(tau), true) => {
-                let [a, b, c, d] = x.dims();
-                x * tau.clone().expand([a, b, c, d])
-            }
+            (Some(tau), true) => x * tau.clone(),
             _ => x,
         };
         // Queries: `[1, heads, t, hd]`, clipped after their learned scale.

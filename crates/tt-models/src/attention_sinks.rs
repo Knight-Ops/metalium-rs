@@ -258,7 +258,7 @@ fn flash<B: Backend>(
             let s = s.reshape([bh, t, nb, block]).swap_dims(1, 2);
             let vb = v.reshape([bh, nb, block, dv]);
             let m = s.clone().max_dim(3).clamp_min(-f32::MAX);
-            let p = (s - m.clone().expand([bh, nb, t, block])).exp();
+            let p = (s - m.clone()).exp();
             let lb = p.clone().sum_dim(3);
             [p.matmul(vb), m, lb]
         }
@@ -279,9 +279,9 @@ fn flash<B: Backend>(
     let den = (1..nb).fold(w[0].clone() * slice(&lb, 0), |a, j| {
         a + w[j].clone() * slice(&lb, j)
     }) + (sink - top.clone()).exp();
-    let part = |j: usize| w[j].clone().expand([bh, 1, t, dv]) * slice(&o, j);
+    let part = |j: usize| slice(&o, j) * w[j].clone();
     let o = (1..nb).fold(part(0), |a, j| a + part(j));
-    (o / den.expand([bh, 1, t, dv])).reshape([b, h, t, dv])
+    (o / den).reshape([b, h, t, dv])
 }
 
 #[cfg(test)]
