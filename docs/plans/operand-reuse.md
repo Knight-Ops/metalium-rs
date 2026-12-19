@@ -1,7 +1,7 @@
 # Operand reuse: a prefill chunk's per-row traffic
 
 Status: **R1 built, ttsim-gated (step381, step384), not yet run on a card** (2026-12-19; [as
-built](#r1-as-built-2026-12-19)). **R2's first form lost on host counts and is deleted; its [next
+built](#r1-as-built-2026-12-19)); `step382`, a page's compute, is ready to run there. **R2's first form lost on host counts and is deleted; its [next
 design](#r2-merged-pages-lost-held-runs-are-the-next-design-2026-12-19) is counted, not built.** R0's state is in its
 section. The rest is a spec (owner via the roofline session, 2026-12-19). The row-layout card probe (row-layout.md
 Phase 0) is held behind this.
@@ -273,16 +273,21 @@ measured on main before #98-#102.
 
 §4's table is traffic only. A unit also has to do the arithmetic, and the expert products are dealt by page, so the
 busiest unit sets their time. **Every number here is modelled**; a page's compute has not been measured on a card.
+`step382` measures it (built, not run): `cargo xtask silicon --release --device 0 --filter step382_page_compute`.
 
-**A page's compute** is `gate`, `up` and `down` over one tile row, 7,776 tile pairs. Three values for it:
+**A page's compute** is `gate`, `up` and `down` over one tile row, 7,776 tile pairs. Values for it:
 
 | Source | ms a page |
 |---|--:|
 | Peak arithmetic at HiFi2 | 0.18 |
+| **Peak arithmetic at HiFi4, what these products run at** | **0.37** |
 | **Measured on other products:** kernels with every gather skipped, BF16 `A`, HiFi2 or LoFi, 52-60 ns a pair (`1794535991`) | **~0.43** |
 | The blocked product's fitted constants, HiFi4 (`BLOCK_PAIR_US` 0.2) | 1.69 |
 
-The middle one is the best guess. It is not these products: their `A` is F32 and their blocks are narrower.
+The measured one is the best guess, and probably low. It is not these products: their `A` is F32, their blocks are
+narrower, and **they run at HiFi4**, not HiFi2. `TtConfig`'s default is HiFi4, no model changes it, and the performance
+contract does not either (`burn_tt::numerics`). So 0.18 is out of reach, 0.37 is the floor (16 `MVMUL`s a pair a phase at
+1.35 GHz), and only 0.08 ms is left under the 0.45 line that decides 2,048-row chunks.
 
 **Where it binds.** A visit takes the longer of the card's traffic (447 GB/s) and the busiest unit's time, where a
 page's reads (1.37 ms at 7 GB/s a unit) and its compute add, as they share one set of slots. This is after R1 and
@@ -291,12 +296,13 @@ without R2, 128 uniform experts, with the page counts of the R1 build (#113):
 | Chunk | Busiest unit's pages, read / computed | Card traffic, ms a visit | Busiest unit, ms a visit at 0.18 / 0.43 / 1.69 | Unit binds above | Added to 8k at 0.18 / 0.43 / 1.69 |
 |--:|--:|--:|--:|--:|--:|
 | 128 | 1 / 1 | 1.41 | 1.6 / 1.8 / 3.1 | 0.05 ms a page | 0.4 / 1.2 / 5.1 s |
-| 256 | 2 / 2 | 1.41 | 3.1 / 3.6 / 6.1 | always (its reads alone) | 2.6 / 3.4 / 7.2 s |
+| 256 | 1 / 2 | 1.41 | 1.7 / 2.2 / 4.8 | 0.02 ms | 0.5 / 1.3 / 5.1 s |
 | 1,024 | 2 / 3 | 3.37 | 3.3 / 4.0 / 7.8 | 0.21 ms | 0 / 0.3 / 1.7 s |
 | 2,048 | 3 / 5 | 6.37 | 5.0 / 6.3 / 12.6 | 0.45 ms | 0 / 0 / 1.2 s |
 
-- **At 128 and 256 rows the busiest unit binds,** at any of the three values. At 256 that is the deal more than the
-  arithmetic: two pages' reads alone outlast the card's traffic.
+- **At 128 and 256 rows the busiest unit binds,** at any of the three values. At 256 the last page first shared a unit
+  with a used one, and two pages' reads alone outlasted the card's traffic (2.6 / 3.4 / 7.2 s). It is now dealt to a unit
+  with none ([R1 as built](#r1-as-built-2026-12-19)); that unit still computes two.
 - **At 1,024 rows it binds** at the measured value, slightly.
 - **At 2,048 rows it is a tie** at the measured value (6.3 against 6.4 ms), so nothing is added, and nothing is spare.
 - **So 8k at 2,048 rows after R0-R5, without R2, is ~4.2 s of traffic plus 0-1.2 s: ~4.2-5.4 s** (estimate).
@@ -391,38 +397,54 @@ its experts, on one of two cards, each gather resolved by its page's id). MB a t
 | Experts | Chunk | `B` before | `B` after, uniform / skewed | `A` before | `A` after, uniform / skewed | Bytes a unit, max / mean after |
 |---|--:|--:|--:|--:|--:|--:|
 | 128 | 128 | 6.72 | 4.55 / 4.76 | 0.56 | 0.38 / 0.40 | 1.85 / 1.76 |
-| 128 | 256 | 4.48 | 2.27 / 2.90 | 0.37 | 0.19 / 0.24 | 3.69 / 2.89 |
+| 128 | 256 | 4.48 | 2.27 / 2.90 | 0.37 | 0.19 / 0.24 | 1.85 / 1.45 |
 | 128 | 1,024 | 2.80 | 1.36 / 1.56 | 0.23 | 0.11 / 0.13 | 1.54 / 1.35 |
-| 128 | 2,048 | 2.52 | 1.28 / 1.48 | 0.21 | 0.11 / 0.12 | 1.23 / 1.42 |
-| 256 | 128 | 11.20 | 8.96 / 7.70 | 0.94 | 0.75 / 0.64 | 1.87 / 2.18 |
+| 128 | 2,048 | 2.52 | 1.28 / 1.48 | 0.21 | 0.11 / 0.12 | 1.23 / 1.07 |
+| 256 | 128 | 11.20 | 8.96 / 7.70 | 0.94 | 0.75 / 0.64 | 1.87 / 1.09 |
 | 256 | 256 | 6.72 | 4.51 / 4.79 | 0.56 | 0.38 / 0.40 | 1.86 / 1.75 |
-| 256 | 1,024 | 3.36 | 1.74 / 1.98 | 0.28 | 0.15 / 0.17 | 1.81 / 1.59 |
-| 256 | 2,048 | 2.80 | 1.38 / 1.57 | 0.23 | 0.12 / 0.13 | 1.52 / 1.34 |
+| 256 | 1,024 | 3.36 | 1.74 / 1.98 | 0.28 | 0.15 / 0.17 | 1.21 / 1.06 |
+| 256 | 2,048 | 2.80 | 1.38 / 1.57 | 0.23 | 0.12 / 0.13 | 1.14 / 1.01 |
 
 - **The spread** is mostly units with no used page (64 used pages on 120 units). Used pages come first and are dealt in
-  turn, so no unit has more than `ceil(used / units)`, plus the last page. At 128 experts and 256 tokens the last page
-  falls on a unit that has a used one, hence 3.69.
+  turn, so no unit has more than `ceil(used / units)` of them.
+- **The last page** goes to the unit least likely to have a used one (`tensor::page_unit`): of the units with the fewest
+  pages, the one whose latest page is furthest on. That is fixed by the page and unit counts. Dealt in turn like the
+  rest, it landed on a unit that had a used page. Max / mean bytes a unit, and the most pages read on one, uniform /
+  skewed (the most pages **computed** on a unit never changes):
+
+  | Experts | Chunk | Max / mean, in turn | Max / mean, as dealt | Read, in turn | Read, as dealt | Computed |
+  |---|--:|--:|--:|--:|--:|--:|
+  | 128 | 128 | 1.85 / 1.76 | 1.85 / 1.76 | 1 / 1 | 1 / 1 | 1 |
+  | 128 | 256 | 3.69 / 2.89 | **1.85 / 1.45** | 2 / 2 | **1 / 1** | 2 |
+  | 128 | 1,024 | 1.54 / 1.35 | 1.54 / 1.35 | 2 / 2 | 2 / 2 | 3 |
+  | 128 | 2,048 | 1.23 / 1.42 | 1.23 / **1.07** | 3 / 4 | 3 / **3** | 5 |
+  | 256 | 128 | 1.87 / 2.18 | 1.87 / **1.09** | 2 / 2 | 2 / **1** | 2 |
+  | 256 | 256 | 1.86 / 1.75 | 1.86 / 1.75 | 2 / 2 | 2 / 2 | 2 |
+  | 256 | 1,024 | 1.81 / 1.59 | **1.21 / 1.06** | 3 / 3 | **2 / 2** | 4 |
+  | 256 | 2,048 | 1.52 / 1.34 | **1.14 / 1.01** | 4 / 4 | **3 / 3** | 6 |
 - **A plan does not show R1.** A capture's count reads every page id as 0 (`profile_mode::OpBytes`), so plans keep the
   old bytes. `Session::matmul_grouped_bytes` takes the ids and is the count to use.
 
 #### What skipping the math would add
 
 A page's three products compute for ~1.69 ms on a unit by the blocked product's fitted constants. **That is a model**,
-fitted at HiFi4; these products run at HiFi2, so it is likely high. What counts is the busiest unit's pages:
+fitted at HiFi4, the fidelity these products run at, on a wider blocked product; `step382` measures it. What counts is
+the busiest unit's pages:
 
 | Experts | Chunk | Unused pages computed, uniform / skewed | Busiest unit's pages, now | With no math on unused | Saved a visit |
 |---|--:|--:|--:|--:|--:|
 | 128 | 128 | 31 / 28 of 96 | 1 | 1 / 1 | 0 |
-| 128 | 256 | 63 / 45 of 128 | 2 | 2 / 2 | 0 (one page if the last page gets a unit of its own) |
+| 128 | 256 | 63 / 45 of 128 | 2 | 1 / 1 | 1.7 ms |
 | 128 | 1,024 | 164 / 142 of 320 | 3 | 2 / 2 | 1.7 ms |
-| 128 | 2,048 | 283 / 238 of 576 | 5 | 3 / 4 | 3.4 / 1.7 ms |
-| 256 | 128 | 32 / 50 of 160 | 2 | 2 / 2 | 0 |
+| 128 | 2,048 | 283 / 238 of 576 | 5 | 3 / 3 | 3.4 ms |
+| 256 | 128 | 32 / 50 of 160 | 2 | 2 / 1 | 0 / 1.7 ms |
 | 256 | 256 | 63 / 55 of 192 | 2 | 2 / 2 | 0 |
-| 256 | 1,024 | 185 / 158 of 384 | 4 | 3 / 3 | 1.7 ms |
-| 256 | 2,048 | 324 / 282 of 640 | 6 | 4 / 4 | 3.4 ms |
+| 256 | 1,024 | 185 / 158 of 384 | 4 | 2 / 2 | 3.4 ms |
+| 256 | 2,048 | 324 / 282 of 640 | 6 | 3 / 3 | 5.1 ms |
 
-For Inkling's 48 visits that is ~0.65 s of an 8k prompt at 1,024 rows and 0.3-0.65 s at 2,048. So it is worth a
-firmware phase if prefill runs at those chunks, and worth nothing at 128. Measure a page's compute on the card first.
+For Inkling's 48 visits that is ~2.6 s of an 8k prompt at 256 rows and ~0.65 s at 1,024 and 2,048, if compute binds the
+busiest unit ([§4.2](#42-the-compute-term-modelled)). So it may be worth a firmware phase at those chunks, and is worth
+nothing at 128. Measure a page's compute on the card first (`step382`).
 
 ### R2: merged pages lost, held runs are the next design (2026-12-19)
 
@@ -475,7 +497,7 @@ both** (0.76 / 0.92 and 0.60 / 0.76); `W` 3 does for 128 experts (0.65 / 0.80) a
 
 **The bytes clear the bar; the time may not.** Runs are dealt whole, so the busiest unit gets more pages. With the fitted
 constants, 128 uniform experts at 2,048 rows take 12.6 ms a visit at `W` 1, 13.0 at `W` 3 and 17.9 at `W` 4; 256 take
-15.7, 13.0 and 17.9. Compute, not reads, is most of it.
+14.3, 13.0 and 17.9. Compute, not reads, is most of it.
 
 Checked against the code (read, not run):
 - **L1.** `gate` and `up` hold 72 `A` tiles a page, 300 KB in F32, beside a 166 KB `B` column block, in a 918 KB arena.

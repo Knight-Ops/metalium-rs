@@ -2251,8 +2251,9 @@ pub fn probe_skip_a_reads(on: bool) {
 
 /// A development probe (`docs/plans/prefill-operand-reuse.md` P4, `silicon_probe_pair_cost`): a
 /// blocked product's chunks gather nothing (a `WAIT` stands in), so its kernels compute on whatever
-/// the slots hold. What is left is the kernels and their handshakes. **The products are wrong**;
-/// only their time means anything.
+/// the slots hold. What is left is the kernels and their handshakes. A routed or grouped product's
+/// gathers go too, their index's read with them ([`route_gathers`], `step382`). **The products are
+/// wrong**; only their time means anything.
 static PROBE_SKIP_BLOCK_GATHERS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -4613,7 +4614,8 @@ pub(crate) fn matmul_grouped(
     // (`record::GATHER_A_RESIDENT`, `K` whole): the page reads its `A` once and its block once.
     // Its blocks dealt over the units instead read its `A` once a block (slice 9's first form:
     // 18 times a page at Inkling 2 Mini's `gate`, 518 of a product's 811 MB, profile
-    // `1797668322`). Pages go to units in turn, a unit's pages one after another.
+    // `1797668322`). Pages go to units in turn but the last ([`page_unit`]), a unit's pages one
+    // after another.
     let plan = crate::tile_op::matmul::Plan {
         tiles: [mt, kt, nt],
         m: 32,
@@ -4659,7 +4661,7 @@ pub(crate) fn matmul_grouped(
             .and_then(|tile| {
                 let skip = skip.filter(|_| p + 1 < pages);
                 let page = route_gathers(page, pid, [p, block, bound], mode, idx_slot, skip)?;
-                per_unit[p % units].extend(page.into_iter().map(|job| (p, job)));
+                per_unit[page_unit(p, pages, units)].extend(page.into_iter().map(|job| (p, job)));
                 Ok(tile)
             });
         match built {
@@ -4693,6 +4695,19 @@ pub(crate) fn matmul_grouped(
         }
     }
     Ok(Work { out: c, jobs, desc })
+}
+
+/// The unit that runs page `p` of a grouped product's `pages` ([`matmul_grouped`]): the pages in
+/// turn, but the last to the unit least likely to hold a page that is read. A route table's used
+/// pages come first and the last page is always read (it is never skipped), so that is, of the
+/// units with the fewest pages, the one whose latest page is furthest on: the first idle unit, or
+/// the last unit once every unit has one. No unit gets more pages than in turn, and no more of
+/// them used, however many are (`the_last_page_goes_where_no_used_one_is`).
+fn page_unit(p: usize, pages: usize, units: usize) -> usize {
+    match p + 1 == pages {
+        true => p.min(units - 1),
+        false => p % units,
+    }
 }
 
 /// What a grouped product's jobs ([`matmul_grouped`]) read and write, unit by unit, with the
@@ -5075,6 +5090,10 @@ fn route_gathers(
                 i += n;
                 if rec[0][0] != record::GATHER {
                     out.extend(rec);
+                    continue;
+                }
+                if probing_skip_block_gathers() {
+                    out.push([tt_isa::dm::op::WAIT, 0, 0, 0, 0, 0, 0, 0]);
                     continue;
                 }
                 let flags = rec[0][1];
@@ -13978,7 +13997,7 @@ mod tests {
             );
             assert_eq!(total.b, b_once, "{mode:?}: B once a page");
             assert_eq!(total.a, a_once, "{mode:?}: A once a page");
-            // A page's jobs on one unit, the pages over the units in turn.
+            // A page's jobs on one unit, and 96 pages on 96 units.
             for (j, job) in work.jobs.iter().enumerate() {
                 assert!(
                     job.is_empty() || j % units < pages,
@@ -14016,6 +14035,21 @@ mod tests {
                 .collect();
             let used = pid.len();
             assert!(used < pages, "the last page is unused");
+            // The most pages on a unit and the most of them read, with the last page dealt in turn
+            // as the rest are, and as `page_unit` deals it.
+            let read_by = |unit: &dyn Fn(usize) -> usize| {
+                let mut n = vec![[0u64; 2]; units];
+                for p in 0..pages {
+                    n[unit(p)][0] += 1;
+                    n[unit(p)][1] += u64::from(p < used || p + 1 == pages);
+                }
+                n
+            };
+            let in_turn = read_by(&|p| p % units);
+            let dealt = read_by(&|p| super::page_unit(p, pages, units));
+            let top = |n: &[[u64; 2]], i: usize| n.iter().map(|u| u[i]).max().unwrap();
+            assert!(top(&dealt, 0) <= top(&in_turn, 0), "{held} {skewed} {t}");
+            assert!(top(&dealt, 1) <= top(&in_turn, 1), "{held} {skewed} {t}");
             pid.resize(pages, held as u32);
             for skip in [None, Some(held)] {
                 let mut per_unit = vec![[0u64; 2]; units];
@@ -14053,6 +14087,23 @@ mod tests {
                     .fold([0; 2], |t, u| [t[0] + u[0], t[1] + u[1]]);
                 let read = if skip.is_some() { used + 1 } else { pages } as u64;
                 assert_eq!(sum, [read * a_page, read * b_page], "once a page read");
+                if skip.is_some() {
+                    // The built jobs read what the deal says, unit by unit.
+                    let model = |n: &[u64; 2]| [n[1] * a_page, n[1] * b_page];
+                    assert_eq!(per_unit, dealt.iter().map(model).collect::<Vec<_>>());
+                    let mean = (used + 1) as f64 / units as f64;
+                    println!(
+                        "{held} experts a card, skewed {skewed}, {t} tokens, {used} used of \
+                         {pages}: the last page in turn, then as dealt: max / mean {:.2} -> {:.2}, \
+                         pages a unit {} -> {}, read {} -> {}",
+                        top(&in_turn, 1) as f64 / mean,
+                        top(&dealt, 1) as f64 / mean,
+                        top(&in_turn, 0),
+                        top(&dealt, 0),
+                        top(&in_turn, 1),
+                        top(&dealt, 1),
+                    );
+                }
                 let of = |u: &[u64; 2]| (u[0] + u[1]) as f64;
                 let most = per_unit.iter().map(of).fold(0.0, f64::max);
                 let mb = |v: u64| v as f64 / 1e6 / t as f64;
@@ -14067,13 +14118,13 @@ mod tests {
             }
             for w in 1..=4 {
                 // A run ends at a tile of ids: its pages compare ids in one index slot.
-                let runs = pid.chunks(32).flat_map(|tile| tile.chunks(w));
+                let runs: Vec<_> = pid.chunks(32).flat_map(|tile| tile.chunks(w)).collect();
                 let (mut at, mut loads) = (0, 0);
                 let mut per_unit = vec![[0usize; 3]; units];
-                for (r, run) in runs.enumerate() {
+                for (r, run) in runs.iter().enumerate() {
                     let mut held_id = None;
-                    for &id in run {
-                        let unit = &mut per_unit[r % units];
+                    for &id in *run {
+                        let unit = &mut per_unit[super::page_unit(r, runs.len(), units)];
                         unit[0] += 1;
                         // A skipped page leaves `B` as it was and never counts as holding its id.
                         if at < used || at + 1 == pages {
@@ -14099,6 +14150,46 @@ mod tests {
                     most(1),
                     most(2),
                 );
+            }
+        }
+    }
+
+    /// [`super::page_unit`] against dealing every page in turn, at any number of used pages (a
+    /// prefix) with the last one read: every page on a unit there is, never more pages on a unit
+    /// nor more of them read, and the last page beside a used one only where every unit has one.
+    #[test]
+    fn the_last_page_goes_where_no_used_one_is() {
+        for units in [1usize, 2, 7, 8, 64, 120] {
+            for pages in 1..=3 * units + 2 {
+                let unit = |p| super::page_unit(p, pages, units);
+                let last = unit(pages - 1);
+                let (mut turn, mut dealt) = (vec![0; units], vec![0; units]);
+                for p in 0..pages {
+                    turn[p % units] += 1;
+                    dealt[unit(p)] += 1;
+                }
+                assert!(
+                    dealt.iter().max() <= turn.iter().max(),
+                    "{pages} on {units}"
+                );
+                let (mut turn, mut dealt) = (vec![0; units], vec![0; units]);
+                turn[(pages - 1) % units] += 1;
+                dealt[last] += 1;
+                for used in 0..pages {
+                    assert!(
+                        dealt.iter().max() <= turn.iter().max(),
+                        "{used} of {pages} on {units}"
+                    );
+                    let full = dealt
+                        .iter()
+                        .enumerate()
+                        .all(|(u, &n)| n > usize::from(u == last));
+                    assert!(dealt[last] == 1 || full, "{used} of {pages} on {units}");
+                    if used + 1 < pages {
+                        turn[used % units] += 1;
+                        dealt[unit(used)] += 1;
+                    }
+                }
             }
         }
     }

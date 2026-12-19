@@ -32,7 +32,8 @@ fn check(mode: Routed, block: usize, other: usize) {
     with_session(TileChoice::Count(8), |s| {
         s.set_batching(true).unwrap();
         // A route table's ids: used pages in ascending expert, then unused. 13 pages on 8 units, so
-        // a unit runs a skipped page after a used one, and the last page after a used one.
+        // units run a skipped page after a used one, and the last page goes after a skipped one
+        // (unit 7's, the last of the units with one page).
         let pid: Vec<u32> = [0, 0, 1, 2, 2, 3].into_iter().chain([ZERO; 7]).collect();
         let (pages, used) = (pid.len(), 6);
         let (ac, n) = (shape.a_cols(), shape.out_cols());

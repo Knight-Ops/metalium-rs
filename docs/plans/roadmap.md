@@ -709,7 +709,8 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
   - [ ] **Grouped experts' unused pages skipped, on a card** ([operand-reuse.md](operand-reuse.md) R1; built and
     ttsim-gated 2026-12-19, `step381`, `step384`): pages that hold no tokens read nothing (128 experts, two cards,
     uniform picks: expert `B` a token a layer visit 4.5 -> 2.3 MB at 256 tokens, 2.5 -> 1.3 at 2,048, host count).
-    Open: the smoke gates on card 0, then both models' prefill sections before and after. Next: R2 as held runs (counted,
+    Open: the smoke gates on card 0 (`step382` among them: an expert page's compute against the 0.45 ms that decides what
+    binds 2,048-row chunks), then both models' prefill sections before and after. Next: R2 as held runs (counted,
     not built), and skipping the unused pages' math.
   - [ ] **Inkling's decode on two cards (90.9 ms, ~6 ms floor):** op count and fixed costs; a full profile first
     ([serving.md](serving.md) next steps 2, [inkling-speed.md](inkling-speed.md)).
