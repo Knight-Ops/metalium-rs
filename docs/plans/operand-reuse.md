@@ -205,6 +205,8 @@ reduction is trace-records.md's. Times at 8k are `8,192 × (per row + 114 ms / c
 | R4, with the experts' chains and dispatch kept (§2.3) | ~173 | ~0.39 | 6.8 s | 4.1 s | 3.6 s |
 | M2 | | 0.366 a token | 3 s | 3 s | 3 s |
 
+- **From R2 down, every row assumes R2's 54 MB a row,** which its build does not show up to 1,024-row chunks. Without it,
+  add ~0.12 ms a row, ~1.0 s at 8k (R5 has the range).
 - **R0** is the cheapest and largest single step: ~3.7 s at 8k for a cap that already has a candidate fix.
 - **Operand reuse (R1-R3)** takes a further ~3.7 s at c2k in the estimate.
 - **Attention fusion (R4)** is the larger remaining term. **R0-R4 as specified miss M2 even in the
@@ -405,9 +407,18 @@ the whole visit as one job, is R5c. **So R5c is gated on R5a's card result.**
 - **Qwen4.** The same structure: `silu(g) · u · w`, 80 ops, 2.9 GB read and 1.9 written in a 256-row chunk, 11.3 of 312
   ms estimated. It runs as two or three ops, so R5a saves it less; R5b applies in full.
 
-**What it does to the target (estimate, c2k).** R0-R4 leave 3.6 s. The whole activation gone is ~3.2 s, and the page
-build too ~3.1 s: **still over 3 s.** These figures also assume R2's predicted 54 MB a row. The R1 and R2 build's own
-counts show merged pages losing up to 1,024-row chunks, so most of that is not there; without it, add ~1.0 s.
+**What it does to the target** (estimate, 8k at c2k). Every figure is over 3 s:
+
+| After | With R2's 54 MB a row | Without it |
+|---|--:|--:|
+| R0-R4 | 3.6 s | ~4.6 s |
+| R0-R5 | ~3.2 s | ~4.2 s |
+| R0-R5, and the page build gone (row-layout.md) | ~3.1 s | ~4.1 s |
+
+**R2 decides which column.** The R1 and R2 build's counts show merged pages losing up to 1,024-row chunks: the larger
+page computes more padding and re-reads `A` once a column block. Two counts are open there: 2,048-row chunks, and pages
+of one tile row with each unit holding the `A` of several consecutive pages and re-reading `B` only when the expert
+changes. If neither counts well, R2 has failed and the right column stands.
 
 ### Coverage
 
