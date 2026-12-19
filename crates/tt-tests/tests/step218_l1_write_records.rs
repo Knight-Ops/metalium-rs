@@ -23,6 +23,14 @@
 //!   multicasts marked as one run, between unicasts, two runs split by an unmarked multicast, and a
 //!   run ending the list, each leave every tile of the rectangle holding the bytes when the list
 //!   ends, and the unicasts after a run land too.
+//! - **A multicast's acknowledgement wait is cancellable and named** (`dataflow::ACK_WAIT`,
+//!   `dm::error::ACKS`): with the streams' abort word set, NC's wait for a 64 KiB multicast's
+//!   acknowledgements ends in `ACKS` instead of spinning, its wait reason `ACK_WAIT` and
+//!   `dm::ACK_WAIT` holding the sixteen a 2x2 rectangle owes four requests (a case that never
+//!   enters the wait fails as "wait not reached", never passes); the same list with the
+//!   word clear lands in every tile (the negative control: the abort word alone ends it). An
+//!   acknowledgement that never comes no longer leaves NC spinning where nothing names it. Silicon
+//!   only: ttsim counts the acknowledgements before NC looks (ttsim-divergence row 109).
 //! - **B reads a peer's L1** (`op::READ_L1`, 2f): 64 B to 16 KiB from two peers' windows and the
 //!   gate tile's own, at three skews, land byte for byte in the gate tile's L1 and nothing past them.
 //!   The host refuses a read from a tile not the session's, a harvested column's, outside the window
@@ -458,6 +466,82 @@ fn a_multicast_lands_in_every_tile_of_its_rectangle() {
                 "the host took {what}: {r:?}"
             );
         }
+        nc.stop(d, &w).unwrap();
+    });
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "ttsim counts a multicast's acknowledgements before NC reads its counter, so the wait is never \
+              entered (ttsim-divergence row 109): silicon only"
+)]
+fn a_multicasts_acknowledgement_wait_is_cancelled_by_the_abort_word_and_named() {
+    use tt_isa::dataflow::{ABORT, ACK_WAIT, WAIT_REASON};
+    in_device(|d| {
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        let mut nc = start(d, &w, Mover::NC);
+        nc.set_l1_writes(L1Writes {
+            tiles: rect_tiles(),
+            window: window(),
+            ..Default::default()
+        })
+        .unwrap();
+        nc.set_write_noc(d, &w, Niu::Noc1).unwrap();
+        // The whole window in one multicast: four 16 KiB requests, sixteen acknowledgements owed, the
+        // last request's still on the NoC when NC reaches its wait right after issuing it.
+        let len = WINDOW_LEN as u32;
+        let requests = len.div_ceil(tt_isa::noc::niu::MAX_REQUEST_BYTES);
+        let owed = requests * rect_tiles().len() as u32;
+        let src = pattern(len as usize, 0x2182);
+        d.l1_write(&w, nc.tile(), SRC as u64, &src).unwrap();
+        let to = window().start as u32;
+        let corners = dm::mcast_corners(RECT.0, RECT.1);
+        let list = [[op::WRITE_L1_MCAST, corners, 0, to, SRC, len, 0, 0]];
+        let reason = WAIT_REASON + 16;
+        let ack_wait = Mover::NC.at(dm::ACK_WAIT);
+        let me = nc.tile();
+        let clear_words = |d: &mut Dev<'_>| {
+            for a in [ack_wait, ack_wait + 4, reason] {
+                d.write32(&w, me, a, 0).unwrap();
+            }
+        };
+        // The control: the abort word clear, the wait ends as the acknowledgements arrive and the
+        // bytes land.
+        d.write32(&w, nc.tile(), ABORT, 0).unwrap();
+        clear_words(d);
+        poison(d, &w, &rect_tiles());
+        nc.run_list(d, &w, &list).unwrap();
+        for t in rect_tiles() {
+            let got = read_back(d, &w, t);
+            assert_eq!(
+                &got[GUARD as usize..],
+                &src[..],
+                "control: {t:?} did not take the bytes"
+            );
+        }
+        assert_eq!(
+            d.read32(&w, nc.tile(), reason).unwrap(),
+            0,
+            "a finished wait leaves no reason"
+        );
+        // The abort word set before the list: the wait must be entered, then cancelled by name.
+        clear_words(d);
+        d.write32(&w, nc.tile(), ABORT, 0xAB).unwrap();
+        let r = nc.run_list(d, &w, &list);
+        let expected = d.read32(&w, nc.tile(), ack_wait + 4).unwrap();
+        assert_ne!(
+            expected, 0,
+            "wait not reached: NC found all {owed} acknowledgements in before it looked ({r:?}), so this \
+             case does not test the wait"
+        );
+        assert_eq!(expected, owed, "dm::ACK_WAIT's expected count");
+        assert!(
+            matches!(r, Err(DmError::Mover(code)) if code == dm::error::ACKS),
+            "the abort word did not end the wait as ACKS: {r:?}"
+        );
+        assert_eq!(d.read32(&w, nc.tile(), reason).unwrap(), ACK_WAIT);
+        d.write32(&w, nc.tile(), ABORT, 0).unwrap();
         nc.stop(d, &w).unwrap();
     });
 }
