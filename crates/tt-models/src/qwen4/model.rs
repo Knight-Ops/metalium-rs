@@ -546,6 +546,8 @@ impl<B: Backend> Qwen4<B> {
         let [n, t, h] = x.dims();
         let cfg = &self.config;
         let moe = &self.layers[index].mlp;
+        let dev = x.device();
+        let router = section::<B>(&dev, "router");
         let flat = x.clone().reshape([n * t, h]).cast(DType::F32);
         let weight = moe.gate.weight.val().cast(DType::F32); // [hidden, experts]
                                                              // Every row's logits as one op on the card where it takes them (`burn_tt::row_products`,
@@ -561,6 +563,8 @@ impl<B: Backend> Qwen4<B> {
             )
         });
         let routing = softmax_routing(logits, cfg.top_k, true);
+        drop(router);
+        let _experts = section::<B>(&dev, "experts");
         let routed = match (&self.bank, moe.dense.as_slice()) {
             (Some(bank), _) => bank_experts(
                 flat,
@@ -578,6 +582,7 @@ impl<B: Backend> Qwen4<B> {
             (None, []) => panic!("layer {index}'s experts: a bank (Qwen4::pretrained) or dense"),
             (None, chunks) => dense_experts(self.layout(), chunks, flat, &routing, &swiglu),
         };
+        let _shared = section::<B>(&dev, "shared");
         let shared = moe.shared_expert.forward(x.clone()).cast(DType::F32);
         let gate = sigmoid(project(x, &moe.shared_expert_gate).cast(DType::F32));
         routed.reshape([n, t, h]) + gate * shared
@@ -859,8 +864,12 @@ impl<B: Backend> Qwen4<B> {
             n == 1 && t <= len && len <= max_len,
             "{t} tokens attending to {len} of {max_len} positions"
         );
+        let dev = tokens.device();
+        let embed = section::<B>(&dev, "embed");
         let embedded = self.embed_tokens.forward(tokens).cast(DType::F32);
         let mut x = embedded.repeat_dim(2, cfg.hc_count);
+        drop(embed);
+        let positions = section::<B>(&dev, "positions");
         let (at_all, recurrent) = cache.hybrid.fixed_at(m, &at, t, len);
 
         // The n-gram layer's state: zeros for a chunk from position 0; a padded chunk's ends at
@@ -923,16 +932,20 @@ impl<B: Backend> Qwen4<B> {
             let rope = cache.hybrid.rope().at(first);
             (at.reshape([touched, 1]), rows, rope)
         });
+        drop(positions);
         let mut index_new = Vec::new();
         let mut pooled_new = Vec::new();
         let (mut kv_at, mut rec_at) = (0, 0);
         for (i, layer) in self.layers.iter().enumerate() {
             if let Some(ple) = &layer.ple {
+                let _s = section::<B>(&dev, "ple");
                 let state = ple_state.as_mut().expect("an n-gram state");
                 let rows = rows.clone().expect("the host's n-gram rows");
                 x = x.clone() + ple.forward(x, rows, state, ending.clone());
             }
+            let attn_in = section::<B>(&dev, "attn.in");
             let (h, w) = layer.attn_hyper_connection.read(x.clone());
+            drop(attn_in);
             let y = match (&layer.linear_attn, &layer.self_attn) {
                 (Some(net), None) => {
                     rec_at += 2;
@@ -953,6 +966,7 @@ impl<B: Backend> Qwen4<B> {
                 }
                 (None, Some(attn)) => {
                     kv_at += 2;
+                    let index_section = section::<B>(&dev, "attn.index");
                     let (a, b) = (kv[kv_at - 2].clone(), kv[kv_at - 1].clone());
                     let (write, mask) = at_all
                         .attend
@@ -1002,18 +1016,26 @@ impl<B: Backend> Qwen4<B> {
                         _ => None,
                     };
                     let mask = unselected.as_ref().unwrap_or(mask);
+                    drop(index_section);
+                    let _s = section::<B>(&dev, "attn.core");
                     let (y, k, v) = attn.forward_fixed(m, h, &at_all.rope, a, b, write, mask);
                     kv_new.extend([k, v]);
                     y
                 }
                 _ => unreachable!("a layer has one mixer"),
             };
+            let attn_out = section::<B>(&dev, "attn.out");
             x = write(x, y, w.expect("a block's read"));
+            drop(attn_out);
+            let mlp_in = section::<B>(&dev, "mlp.in");
             let (h, w) = layer.mlp_hyper_connection.read(x.clone());
+            drop(mlp_in);
             let y = self.moe(i, h);
+            let _s = section::<B>(&dev, "mlp.out");
             x = write(x, y, w.expect("a block's read"));
         }
         let hidden = m.hidden;
+        let last_section = section::<B>(&dev, "final");
         let mixed = self.mixed(x);
         let row = match at {
             At::Step(_) => mixed.reshape([1, hidden]),
@@ -1022,7 +1044,10 @@ impl<B: Backend> Qwen4<B> {
                 .select(0, last)
                 .reshape([1, hidden]),
         };
+        drop(last_section);
+        let head = section::<B>(&dev, "head");
         let logits = row.matmul(self.lm_head.weight.val().cast(DType::F32));
+        drop(head);
         kv_new.extend(rec_new);
         if let Some((_, keys)) = index {
             // A spare layer (an odd count of attention layers) is carried as it is.
@@ -1268,6 +1293,12 @@ impl<B: burn_tt::storage::StorageBackend> Qwen4<B> {
 /// layout each is dealt by expert as soon as it is on the card (on two cards a layer's matrices
 /// whole on both would not fit beside the others'; on one card nothing), before its stored format
 /// lays it out for the products: each card's half is then stored on its own.
+/// The model code's section on `device` for the ops queued until it is dropped
+/// ([`burn_tt::profile::section`], `TT_SECTIONS=1`; nothing otherwise).
+fn section<B: Backend>(device: &B::Device, name: &'static str) -> burn_tt::profile::Section {
+    burn_tt::profile::section::<B>(device, name)
+}
+
 fn dense_layer<B: burn_tt::storage::StorageBackend>(
     bank: &ExpertBank,
     layer: usize,
