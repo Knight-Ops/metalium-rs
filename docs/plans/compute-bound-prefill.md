@@ -518,6 +518,11 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
     tiles (`[4, 8, 9]`: 886 / 826 / 615 words a role), so the subblocked form unrolls over its tile counts. The fix is
     the agreed one: the tile counts (and parity) as runner arguments of one looped kernel a (block, role), not new
     kernels a shape.
+    **Extension (roofline review, 2026-12-19): an op's scalars as runner arguments too.** The element-wise programs
+    take their scalars as code (`code_for_rows_as(kind, [scalar, scalar2], ..)`), so each divisor or factor is a
+    program of its own times its row-count variants: on Qwen4's busiest unit at 1,024 rows `int_div_scalar` holds
+    19.9 KB and `route_pages` 14.6 KB (`plan40ring-c1024`, 2026-12-19). The runner's arguments carry the scalars as well
+    as the tile counts and parity, so `x / 4` and `x / 16` (and every `mul_scalar`, `add_scalar`) share one program.
     Those build counts are process-wide. The cache shares identical words on a tile, so the number to set against
     240 KiB is distinct bytes a unit (`q11-units.py`). Busiest unit: Qwen4 two cards 292 / 338 / 320 KiB at 128 /
     256 / 512 rows (4 / 42 / 41 units over); Inkling one card 282 / 310 KiB at 512 / 1,024 (16 / 40 over). On (1, 2)
@@ -731,6 +736,19 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
        - decode unchanged or better, by digest and step time on two cards.
     5. **Not in this item:** in-tile transposes beyond the existing paths (`READ_TRANSPOSED` per datum; B's unpacker
        transpose, unverified on silicon), and producers writing their consumer's layout (a later, separate lever).
+- [ ] **Q13. Constant folding at capture (T; roofline review 2026-12-19, design).** Ops whose result is the same at every
+  replay run at every replay: Qwen4's DeltaNet block masks (`row.div_scalar(s).equal(col.div_scalar(s))` on an arange,
+  qwen35.rs:1019), a few ops a layer a chunk across 30 layers, and their programs (part of `int_div_scalar`'s 19.9 KB on
+  the busiest unit). Capture evaluates such an op once and the trace holds its result as a constant: fewer runs and
+  fewer programs. Guards:
+  1. Fold only an op whose whole input cone is shape-only (arange, constants, and ops of those), decided from the
+     graph, never by op name. Position-dependent ops stay live (QSA's `visible.div_scalar(c)`, the sparse groups'
+     `start.div_scalar(c)`). The gate's negative control feeds a position-dependent input and checks it is not folded.
+  2. The folded op runs on the device once, at capture, and its result is held in GDDR as a trace constant: no host
+     evaluation (model gates reject staged host compute; this must not look like one). The constants' bytes count in
+     the trace's GDDR budget (Q0), which matters at 1,024 rows.
+  Generic: any model's constant masks and index tables. The model-side alternative (hoisting the masks per chunk
+  size at prepare) is cheaper but Qwen-specific.
 - [ ] **Q7. Glue fused (T and I).** The element-wise and norm chains of a chunk as fused ops (`burn-tt/src/fusion/`),
   26% + 11% of an 8-row chunk today. The same fusion is decode's main lever.
 - [ ] **Q8. The router's top-k and sort at large chunks (T).** At 512 rows `route_pages` (slice 9's counting sort) runs on
