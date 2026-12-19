@@ -33,10 +33,9 @@
 //! rest of the depth reading each layer from the checkpoint in turn, so the whole model is computed
 //! on a host that cannot hold it.
 //!
-//! Attention here is Burn's `attention` over keys and values repeated to the query heads
-//! (`repeat_kv`, 16 copies of each of the 2 key/value heads): the host oracle's simplicity. A
-//! decoder for the card must not copy them; it folds each key/value head's query heads into rows,
-//! as Llama's fixed-shape step does (docs/plans/muse-glimmer.md, gap G1).
+//! Attention never copies the keys and values to the query heads (16 query heads share each of the
+//! 2 key/value heads): each key/value head's query heads are folded into its rows
+//! ([`grouped_attention`]), as Llama's fixed-shape step does (docs/plans/muse-glimmer.md, G1).
 
 use burn::module::Module;
 use burn::nn::{Embedding, EmbeddingConfig, Linear};
@@ -44,11 +43,11 @@ use burn::tensor::activation::{sigmoid, silu};
 use burn::tensor::backend::Backend;
 use burn::tensor::module::attention;
 use burn::tensor::ops::AttentionModuleOptions;
-use burn::tensor::{DType, Int, Tensor, TensorData};
+use burn::tensor::{Bool, DType, Int, Tensor, TensorData};
 
 use crate::gemma4::{mask, Norm, ToF32};
 use crate::generate::{eager, EagerDecoder, Generation};
-use crate::llama::{project, repeat_kv, Precision};
+use crate::llama::{project, Precision};
 use crate::load::{load_safetensors_shards, weights_files, Layout, LoadError, Loaded};
 use crate::qwen35::{linear, CenteredNorm};
 use crate::rope::Rope;
@@ -218,6 +217,52 @@ impl<B: Backend> Cache<B> {
     }
 }
 
+/// Grouped-query attention without copying the keys and values: `q` (`[n, heads, t, d]`) over
+/// `k` and `v` (`[n, kv_heads, l, d]`), query head `h` reading key/value head `h / (heads /
+/// kv_heads)` (`repeat_kv`'s order), `mask` (`[1, 1, t, l]`, `true` hidden) shared by every head.
+/// Each key/value head's query heads are folded into its rows (`[n, kv_heads, groups t, d]`, row
+/// `g t + i` query head `kv groups + g`'s position `i`) and the mask repeated over the groups, as
+/// Llama's fixed-shape step and `burn_tt::attention_sinks` / `attention_partials` fold them, so
+/// attention reads the cache's own heads. Each score, softmax and sum is the one attention over
+/// the repeated keys and values computes (`a_grouped_fold_is_the_repeated_attention`).
+pub fn grouped_attention<B: Backend>(
+    q: Tensor<B, 4>,
+    k: Tensor<B, 4>,
+    v: Tensor<B, 4>,
+    mask: Option<Tensor<B, 4, Bool>>,
+    scale: f64,
+) -> Tensor<B, 4> {
+    let [n, heads, t, d] = q.dims();
+    let kv_heads = k.dims()[1];
+    assert!(
+        kv_heads >= 1 && heads % kv_heads == 0,
+        "{heads} query heads over {kv_heads} key/value heads"
+    );
+    let groups = heads / kv_heads;
+    let q = q.reshape([n, kv_heads, groups * t, d]);
+    let mask = mask.map(|m| {
+        if groups == 1 {
+            m
+        } else {
+            m.repeat_dim(2, groups)
+        }
+    });
+    let out = attention(
+        q,
+        k,
+        v,
+        mask,
+        None,
+        AttentionModuleOptions {
+            scale: Some(scale),
+            softcap: None,
+            is_causal: false,
+        },
+    );
+    let dv = out.dims()[3];
+    out.reshape([n, heads, t, dv])
+}
+
 impl<B: Backend> Attention<B> {
     fn new(cfg: &GlimmerConfig, device: &B::Device) -> Self {
         let (q, kv) = (cfg.heads * cfg.head_dim, cfg.kv_heads * cfg.head_dim);
@@ -258,21 +303,13 @@ impl<B: Backend> Attention<B> {
         cache.k = cache.k.clone().slice_assign(at.clone(), k);
         cache.v = cache.v.clone().slice_assign(at, v.swap_dims(1, 2));
         let seen = [0..n, 0..kv_heads, 0..total, 0..d];
-        let groups = heads / kv_heads;
-        let keys = repeat_kv(cache.k.clone().slice(seen.clone()), groups);
-        let values = repeat_kv(cache.v.clone().slice(seen), groups);
         let window = (!cfg.is_global(index)).then_some(cfg.sliding_window);
-        let out = attention(
+        let out = grouped_attention(
             q,
-            keys,
-            values,
+            cache.k.clone().slice(seen.clone()),
+            cache.v.clone().slice(seen),
             mask(start, t, window, &x.device()),
-            None,
-            AttentionModuleOptions {
-                scale: Some((d as f64).powf(-0.5)),
-                softcap: None,
-                is_causal: false,
-            },
+            (d as f64).powf(-0.5),
         );
         let context = out.swap_dims(1, 2).reshape([n, t, heads * d]);
         let gate = sigmoid(project(x, &self.gate_proj));
@@ -768,6 +805,151 @@ mod tests {
         );
         eprintln!("reordered, rotated: {moved:e}");
         assert!(moved > 1e-2, "{moved}");
+    }
+
+    /// `n u / (1 - n u)`, the relative error bound of `n` F32 roundings (`u = 2^-24`).
+    fn gamma(n: usize) -> f64 {
+        let nu = n as f64 * f64::powi(2.0, -24);
+        nu / (1.0 - nu)
+    }
+
+    /// How far two computations of one attention on burn-flex's naive path (`attention_naive`:
+    /// the scores and `P V` as two `block_gemm`s, the scale, the row's max, `exp`, the sum and the
+    /// division per element) can differ when only the two products' accumulation orders differ (a
+    /// fold's taller product against `repeat_kv`'s), for each output `[heads, t, d]`. Derived, in
+    /// f64, from the operands:
+    ///
+    /// * a score `s_j = sum_c q_c k_jc` of `d` terms is within `gamma(d) S_j` of exact in any order,
+    ///   `S_j = sum_c |q_c k_jc|`, so two orders within `2 gamma(d) S_j`; scaled (one rounding each),
+    ///   within `D = scale max_j S_j (2 gamma(d) + 2u (1 + gamma(d)))`, `j` over the unmasked keys;
+    /// * `val_j - max` then differs by at most `E = 2 D + 2u R` (its subtraction rounded, `R` the
+    ///   largest `|val_j - max|`, at most `2 scale max_j S_j (1 + gamma(d))(1 + u)`); a softmax
+    ///   moves by a factor within `exp(2E)` for arguments within `E`;
+    /// * each `p_j` is its own exact softmax within `gamma(l + 4)` (an `exp` within 1 ulp, as
+    ///   glibc's `expf`, two roundings' worth; `l` additions; the reciprocal; the product), so two
+    ///   differ by `p_j ((exp(2E) - 1)(1 + gamma(l + 4)) + 2 gamma(l + 4))`;
+    /// * `sum_j p_j v_jc` of `l` terms in two orders adds `2 gamma(l) sum_j p_j |v_jc|`; with
+    ///   `sum_j p_j <= 1 + gamma(l + 4)` and `A_c = max_j |v_jc|`, the output differs by at most
+    ///   `A_c ((exp(2E) - 1)(1 + g) + 2g + 2 gamma(l)) (1 + gamma(l)) (1 + g)`, `g = gamma(l + 4)`.
+    #[allow(clippy::too_many_arguments)]
+    fn reordered_bound(
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        hidden: &[bool],
+        [heads, kv_heads, t, l, d]: [usize; 5],
+        scale: f64,
+    ) -> Vec<f64> {
+        let u = f64::powi(2.0, -24);
+        let groups = heads / kv_heads;
+        let g = gamma(l + 4);
+        let mut bound = vec![0f64; heads * t * d];
+        for h in 0..heads {
+            let kh = h / groups;
+            for i in 0..t {
+                let seen: Vec<usize> = (0..l).filter(|&j| !hidden[i * l + j]).collect();
+                let s_abs = |j: usize| -> f64 {
+                    (0..d)
+                        .map(|c| {
+                            (q[(h * t + i) * d + c] as f64 * k[(kh * l + j) * d + c] as f64).abs()
+                        })
+                        .sum()
+                };
+                let s_max = seen.iter().map(|&j| s_abs(j)).fold(0f64, f64::max);
+                let gd = gamma(d);
+                let dd = scale * s_max * (2.0 * gd + 2.0 * u * (1.0 + gd));
+                let r = 2.0 * scale * s_max * (1.0 + gd) * (1.0 + u);
+                let e = 2.0 * dd + 2.0 * u * r;
+                let spread = (2.0 * e).exp() - 1.0;
+                for c in 0..d {
+                    let a = seen
+                        .iter()
+                        .map(|&j| (v[(kh * l + j) * d + c] as f64).abs())
+                        .fold(0f64, f64::max);
+                    bound[(h * t + i) * d + c] = a
+                        * (spread * (1.0 + g) + 2.0 * g + 2.0 * gamma(l))
+                        * (1.0 + gamma(l))
+                        * (1.0 + g);
+                }
+            }
+        }
+        bound
+    }
+
+    /// The fold computes what Burn's attention over `repeat_kv`'s copies computes, at 16, 4 and 1
+    /// query heads a key/value head, with a causal window mask: within [`reordered_bound`]
+    /// element by element (the products' accumulation orders differ with the fold's taller rows;
+    /// measured 2.4e-7 to 3.6e-7 at 16, 1.5% of the bound; bit for bit at 4 and 1). The control
+    /// folds the heads in the other order (query head `h` reading key/value head `h % kv_heads`, a
+    /// plausible wrong reshape): it moves the output by units, far past the bound.
+    #[test]
+    fn a_grouped_fold_is_the_repeated_attention() {
+        use crate::llama::repeat_kv;
+        let device = FlexDevice;
+        <Flex as burn::tensor::backend::Backend>::seed(&device, 11);
+        let (t, l, d) = (5, 9, 8);
+        for (heads, kv_heads) in [(32, 2), (8, 2), (4, 4)] {
+            let normal = Distribution::Normal(0.0, 1.0);
+            let q = Tensor::<Flex, 4>::random([1, heads, t, d], normal, &device);
+            let k = Tensor::<Flex, 4>::random([1, kv_heads, l, d], normal, &device);
+            let v = Tensor::<Flex, 4>::random([1, kv_heads, l, d], normal, &device);
+            let m = mask::<Flex>(l - t, t, Some(3), &device);
+            let scale = (d as f64).powf(-0.5);
+            let groups = heads / kv_heads;
+            let repeated = attention(
+                q.clone(),
+                repeat_kv(k.clone(), groups),
+                repeat_kv(v.clone(), groups),
+                m.clone(),
+                None,
+                AttentionModuleOptions {
+                    scale: Some(scale),
+                    softcap: None,
+                    is_causal: false,
+                },
+            );
+            let folded = grouped_attention(q.clone(), k.clone(), v.clone(), m.clone(), scale);
+            let want = repeated.into_data().to_vec::<f32>().unwrap();
+            let got = folded.into_data().to_vec::<f32>().unwrap();
+            let hidden = m.clone().map_or(vec![false; t * l], |m| {
+                m.into_data().to_vec::<bool>().unwrap()
+            });
+            let bound = reordered_bound(
+                &q.clone().into_data().to_vec::<f32>().unwrap(),
+                &k.clone().into_data().to_vec::<f32>().unwrap(),
+                &v.clone().into_data().to_vec::<f32>().unwrap(),
+                &hidden,
+                [heads, kv_heads, t, l, d],
+                scale,
+            );
+            let mut worst = (0f64, 0f64);
+            for ((&a, &b), &limit) in got.iter().zip(&want).zip(&bound) {
+                let diff = (a as f64 - b as f64).abs();
+                assert!(diff <= limit, "{heads} over {kv_heads}: {diff} > {limit}");
+                worst = (worst.0.max(diff), worst.1.max(diff / limit));
+            }
+            eprintln!(
+                "{heads} over {kv_heads}, folded against repeated: {:e} ({:.3} of the bound)",
+                worst.0, worst.1
+            );
+            if groups > 1 {
+                // Query head `h = g kv_heads + j` to key/value head `j`: the groups interleaved.
+                let swapped = q
+                    .reshape([1, groups, kv_heads, t, d])
+                    .swap_dims(1, 2)
+                    .reshape([1, heads, t, d]);
+                let wrong = grouped_attention(swapped, k, v, m, scale)
+                    .reshape([1, kv_heads, groups, t, d])
+                    .swap_dims(1, 2)
+                    .reshape([1, heads, t, d]);
+                let moved = largest_difference(&wrong.into_data().to_vec::<f32>().unwrap(), &want);
+                let largest = bound.iter().copied().fold(0f64, f64::max);
+                eprintln!(
+                    "{heads} over {kv_heads}, groups interleaved: {moved:e} (bound at most {largest:e})"
+                );
+                assert!(moved as f64 > 100.0 * largest, "{moved}");
+            }
+        }
     }
 
     /// [`Glimmer::streamed_logits`], given the resident model's layers one at a time, computes the

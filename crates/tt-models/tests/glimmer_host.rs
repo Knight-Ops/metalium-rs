@@ -151,8 +151,9 @@ fn last_logits(model: &Glimmer<Flex>, ids: &[i32]) -> Vec<f32> {
 }
 
 /// The ten most likely next tokens equal the reference's, in order, and their logits are close.
-/// Measured (2026-12-19, burn-flex, `--release`): four layers 2.7e-5, 2.4e-5 (2,201 positions) and
-/// 3.3e-5; the whole model 1.5e-5 and 2.7e-5. The guard is far looser than that, because summation order differs between
+/// Measured (2026-12-19, burn-flex, `--release`, attention's query heads folded by key/value
+/// head): four layers 2.3e-5, 2.4e-5 (2,201 positions) and 3.3e-5; the whole model 1.1e-5 and
+/// 2.8e-5. The guard is far looser than that, because summation order differs between
 /// CPUs and libraries; it exists to catch a wrong layer or a wrong constant, which moves a logit by
 /// tenths, not to state an error bound.
 fn reproduces(logits: &[f32], want_top: [usize; 10], want_logits: [f32; 10], what: &str) {
