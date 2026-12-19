@@ -32,6 +32,11 @@ What the listed tests are, and why they are not gaps in the backend:
   upstream's `#[might_panic]` macro deadlocks when the panic message differs.
 - **`timeout` (23 default, 31 in the accurate and exact lists).** The simulator is too slow; each passes on silicon, which is why the
   silicon lists have none.
+- **`slow` (2 default).** `test_ctc_loss_long_sequence` in F32 and F16: about 90 s alone on ttsim, so a full run at several jobs can
+  push it past 120 s. They run under 600 s (the F16 one took 289.8 s on a loaded host) and must pass. Why they take that long: Burn's CTC is a loop over the input's steps
+  (400 here), each about 40 small eager ops (two `log_sum_exp`s of 14 each, the `mask_where`s, the shifts' slices and `cat`s, a `slice_assign`), so
+  thousands of device launches, each a full simulated op; on silicon the listed long CTC losses take 4 to 8 s (run 1791725576), the
+  same per-op launch cost the element-wise fusion work removes (`docs/plans/compute-bound-prefill.md`, Q7). Not a defect of the op.
 - **BF16 resolution (63).** The tolerance is as fine as one BF16 step (about 4e-3); they also miss under `--accurate`, and burn-flex run in
   BF16 on the host fails them too (`--reference-flex`).
 - **3 `bug` under `--fusion`.** burn-fusion 0.21.0 has a `todo!()` for Bool scalars (`ScalarIr::to_relative`); the same tests pass on
@@ -110,6 +115,7 @@ Each group in `expected-failures.toml` has a category and one reason for all its
 | `bug` | an unintended failure (an opaque error, a wrong claim in the docs); each is on the roadmap |
 | `sim-divergence` | ttsim differs from silicon; each has a `docs/learnings/ttsim-divergence.md` entry |
 | `timeout` | too slow for the limit |
+| `slow` | passes, but near the limit: its group's `timeout_secs` is its limit, and it must pass within it (a timeout, a hang, still fails the run) |
 | `todo` | not triaged; a run fails until it is |
 
 The goal is an empty file. Tests upstream marks `#[ignore]` are not run.

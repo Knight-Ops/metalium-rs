@@ -218,14 +218,32 @@ const CATEGORIES: &[&str] = &[
     "bug",
     "sim-divergence",
     "timeout",
+    "slow",
     "todo",
 ];
+
+/// A test that passes on the simulator, but in more than the run's limit on a loaded host
+/// (`slow`): its group names its own limit (`timeout_secs`), and within it the test must pass. It
+/// is not an expected failure: a timeout (a hang) or a failure fails the run.
+const SLOW: &str = "slow";
+
+/// A test's outcome from its verdict and its entry's category, if it is listed.
+fn outcome(verdict: Verdict, listed: Option<&str>) -> Outcome {
+    match (verdict, listed) {
+        (Verdict::Pass, None) | (Verdict::Pass, Some(SLOW)) => Outcome::Pass,
+        (_, Some(SLOW)) | (_, None) => Outcome::UnexpectedFailure,
+        (Verdict::Pass, Some(_)) => Outcome::UnexpectedPass,
+        (_, Some(_)) => Outcome::ExpectedFailure,
+    }
+}
 
 /// One reason and the tests it explains.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Group {
     category: String,
     reason: String,
+    /// A `slow` group's limit for its tests, in seconds (the run's own if that is longer).
+    timeout_secs: Option<u64>,
     tests: BTreeSet<String>,
 }
 
@@ -299,6 +317,7 @@ fn read_expected(path: &Path) -> Result<Vec<Group>, String> {
             groups.push(Group {
                 category: String::new(),
                 reason: String::new(),
+                timeout_secs: None,
                 tests: BTreeSet::new(),
             });
             continue;
@@ -324,6 +343,14 @@ fn read_expected(path: &Path) -> Result<Vec<Group>, String> {
             "reason" => {
                 group.reason = unquote(value).ok_or_else(|| bad(n, "expected a quoted string"))?
             }
+            "timeout_secs" => {
+                let secs = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&s| s > 0)
+                    .ok_or_else(|| bad(n, "expected a whole number of seconds"))?;
+                group.timeout_secs = Some(secs);
+            }
             "tests" if value == "[" => state = LineState::Tests,
             _ => return Err(bad(n, &format!("unexpected `{key}`"))),
         }
@@ -335,6 +362,16 @@ fn read_expected(path: &Path) -> Result<Vec<Group>, String> {
         if g.category.is_empty() || g.reason.trim().is_empty() {
             return Err(format!(
                 "{}: a group needs a category and a reason (tests: {:?})",
+                path.display(),
+                g.tests.iter().next()
+            ));
+        }
+    }
+    // A limit belongs to a `slow` group, and a `slow` group has one.
+    for g in &groups {
+        if (g.category == SLOW) != g.timeout_secs.is_some() {
+            return Err(format!(
+                "{}: `timeout_secs` is a `slow` group's, and a `slow` group needs it (tests: {:?})",
                 path.display(),
                 g.tests.iter().next()
             ));
@@ -407,10 +444,14 @@ fn write_expected(path: &Path, groups: &[Group]) -> Result<(), String> {
     let mut out = String::from(HEADER);
     for g in groups.iter().filter(|g| !g.tests.is_empty()) {
         out.push_str(&format!(
-            "\n[[group]]\ncategory = {}\nreason = {}\ntests = [\n",
+            "\n[[group]]\ncategory = {}\nreason = {}\n",
             quote(&g.category),
             quote(&g.reason)
         ));
+        if let Some(secs) = g.timeout_secs {
+            out.push_str(&format!("timeout_secs = {secs}\n"));
+        }
+        out.push_str("tests = [\n");
         for t in &g.tests {
             out.push_str(&format!("    {},\n", quote(t)));
         }
@@ -588,7 +629,20 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     let order = slowest_first(&selection, &read_times(&times_path));
 
     let started = Instant::now();
-    let ran = run_all(&o, &selection, &order, &dir.join("out"), log.as_ref());
+    // A `slow` test's own limit, where it is longer than the run's.
+    let limits: BTreeMap<String, Duration> = groups
+        .iter()
+        .filter_map(|g| g.timeout_secs.map(|s| (g, Duration::from_secs(s))))
+        .flat_map(|(g, d)| g.tests.iter().map(move |t| (t.clone(), d.max(o.timeout))))
+        .collect();
+    let ran = run_all(
+        &o,
+        &selection,
+        &order,
+        &limits,
+        &dir.join("out"),
+        log.as_ref(),
+    );
     let elapsed = started.elapsed();
     write_times(&times_path, &ran);
 
@@ -614,13 +668,8 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
 
     let mut outcomes = Vec::new();
     for r in &ran {
-        let listed = reasons.contains_key(&r.full);
-        outcomes.push(match (r.verdict == Verdict::Pass, listed) {
-            (true, false) => Outcome::Pass,
-            (true, true) => Outcome::UnexpectedPass,
-            (false, true) => Outcome::ExpectedFailure,
-            (false, false) => Outcome::UnexpectedFailure,
-        });
+        let listed = reasons.get(&r.full).map(|(category, _)| category.as_str());
+        outcomes.push(outcome(r.verdict, listed));
     }
     let count = |want: Outcome| outcomes.iter().filter(|o| **o == want).count();
 
@@ -704,7 +753,8 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         let new: BTreeSet<String> = ran
             .iter()
             .zip(&outcomes)
-            .filter(|(_, oc)| **oc == Outcome::UnexpectedFailure)
+            // A `slow` test that failed stays in its group, for a person to look at.
+            .filter(|(r, oc)| **oc == Outcome::UnexpectedFailure && !reasons.contains_key(&r.full))
             .map(|(r, _)| r.full.clone())
             .collect();
         if !new.is_empty() {
@@ -713,6 +763,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                 None => groups.push(Group {
                     category: "todo".into(),
                     reason: "TODO: not triaged yet".into(),
+                    timeout_secs: None,
                     tests: new,
                 }),
             }
@@ -774,6 +825,7 @@ fn run_all(
     o: &Opts,
     selection: &[(String, Built, String)],
     order: &[usize],
+    limits: &BTreeMap<String, Duration>,
     out_dir: &Path,
     log: Option<&Mutex<Log>>,
 ) -> Vec<Ran> {
@@ -811,7 +863,8 @@ fn run_all(
                         .unwrap()
                         .line(&format!("{} START {full}", unix_secs()));
                 }
-                let verdict = run_one(&bin.exe, test, &bin.dir, &env, o.timeout, &out)
+                let limit = limits.get(full).copied().unwrap_or(o.timeout);
+                let verdict = run_one(&bin.exe, test, &bin.dir, &env, limit, &out)
                     // A harness failure is not a pass.
                     .unwrap_or(Verdict::Fail);
                 if let Some(log) = log {
@@ -858,6 +911,66 @@ mod tests {
 
     fn parse_args(args: &[&str]) -> Result<Opts, String> {
         parse(args.iter().map(|s| s.to_string()))
+    }
+
+    /// A `slow` entry must pass (within its own limit): a timeout, a hang, fails the run as any
+    /// failure does. Every other category is a failure that passing contradicts.
+    #[test]
+    fn a_slow_test_must_still_pass() {
+        use Verdict::{Fail, Pass, Timeout};
+        assert!(CATEGORIES.contains(&SLOW));
+        let cases = [
+            (Pass, None, Outcome::Pass),
+            (Fail, None, Outcome::UnexpectedFailure),
+            (Timeout, None, Outcome::UnexpectedFailure),
+            (Pass, Some(SLOW), Outcome::Pass),
+            (Timeout, Some(SLOW), Outcome::UnexpectedFailure),
+            (Fail, Some(SLOW), Outcome::UnexpectedFailure),
+            (Pass, Some("timeout"), Outcome::UnexpectedPass),
+            (Timeout, Some("timeout"), Outcome::ExpectedFailure),
+            (Fail, Some("precision"), Outcome::ExpectedFailure),
+            (Pass, Some("precision"), Outcome::UnexpectedPass),
+        ];
+        for (verdict, listed, want) in cases {
+            assert!(
+                outcome(verdict, listed) == want,
+                "{verdict} listed {listed:?}"
+            );
+        }
+    }
+
+    /// A limit belongs to a `slow` group and a `slow` group has one; `--update`'s rewrite keeps it.
+    #[test]
+    fn a_slow_groups_limit_is_read_checked_and_kept() {
+        let dir = std::env::temp_dir().join(format!("conformance-slow-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, text: &str| {
+            let path = dir.join(name);
+            fs::write(&path, text).unwrap();
+            path
+        };
+        let group = |category: &str, limit: &str| {
+            format!(
+                "[[group]]\ncategory = \"{category}\"\nreason = \"r\"\n{limit}tests = [\n    \"a::b\",\n]\n"
+            )
+        };
+        let ok = file("ok.toml", &group(SLOW, "timeout_secs = 240\n"));
+        let groups = read_expected(&ok).unwrap();
+        assert_eq!(groups[0].timeout_secs, Some(240));
+        write_expected(&ok, &groups).unwrap();
+        assert_eq!(read_expected(&ok).unwrap(), groups, "rewritten");
+        for (name, text) in [
+            ("no-limit.toml", group(SLOW, "")),
+            (
+                "limit-elsewhere.toml",
+                group("timeout", "timeout_secs = 240\n"),
+            ),
+            ("zero.toml", group(SLOW, "timeout_secs = 0\n")),
+            ("words.toml", group(SLOW, "timeout_secs = \"240\"\n")),
+        ] {
+            assert!(read_expected(&file(name, &text)).is_err(), "{name} read");
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
