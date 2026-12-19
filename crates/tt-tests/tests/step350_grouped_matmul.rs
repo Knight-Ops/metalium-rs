@@ -114,10 +114,11 @@ fn oracle<T: tt_device::Transport>(
     w: &[f32],
     [wr, wc]: [usize; 2],
     pid: &[u32],
+    block: usize,
     mode: Routed,
     format: TileFormat,
 ) -> Vec<f32> {
-    let width = BLOCK * 32;
+    let width = block * 32;
     let mut out = Vec::new();
     for (p, &e) in pid.iter().enumerate() {
         let e = e as usize;
@@ -153,12 +154,18 @@ fn route(format: TileFormat) -> SrcRoute {
 }
 
 fn check(mode: Routed, format: TileFormat) {
+    check_shape(mode, format, &[2, 0, 2, 3], [BLOCK, K, N]);
+}
+
+/// `pid`'s pages against blocks of `block` tiles, `A` `K` wide (`Columns`) and the result `N`
+/// wide (`Rows`).
+fn check_shape(mode: Routed, format: TileFormat, pid: &[u32], [block, k, n]: [usize; 3]) {
     with_session(|s| {
-        let pid: Vec<u32> = vec![2, 0, 2, 3];
+        let pid = pid.to_vec();
         let pages = pid.len();
         let (acols, [wr, wc]) = match mode {
-            Routed::Columns => (K, [K, EXPERTS * BLOCK * 32]),
-            Routed::Rows => (BLOCK * 32, [EXPERTS * BLOCK * 32, N]),
+            Routed::Columns => (k, [k, EXPERTS * block * 32]),
+            Routed::Rows => (block * 32, [EXPERTS * block * 32, n]),
         };
         let a = values(11, pages * 32 * acols);
         let w = values(23, wr * wc);
@@ -166,17 +173,27 @@ fn check(mode: Routed, format: TileFormat) {
         let wt = stored(s, &w, [wr, wc], format);
         let ids = s.upload_bits(&pid, pages, 1, Elem::I32).unwrap();
         let got = s
-            .matmul_grouped(&at, &wt, &ids, BLOCK, mode, Fidelity::HiFi4, Elem::F32)
+            .matmul_grouped(&at, &wt, &ids, block, mode, Fidelity::HiFi4, Elem::F32)
             .unwrap();
         let got = s.download(&got).unwrap();
-        let want = oracle(s, &a, acols, &w, [wr, wc], &pid, mode, format);
+        let want = oracle(s, &a, acols, &w, [wr, wc], &pid, block, mode, format);
         assert_eq!(
             bits(&got),
             bits(&want),
             "{mode:?} {format:?}: each page its block's product"
         );
         // Negative control: every page against block 0 differs, so the ids were read.
-        let zero = oracle(s, &a, acols, &w, [wr, wc], &vec![0; pages], mode, format);
+        let zero = oracle(
+            s,
+            &a,
+            acols,
+            &w,
+            [wr, wc],
+            &vec![0; pages],
+            block,
+            mode,
+            format,
+        );
         assert_ne!(
             bits(&got),
             bits(&zero),
@@ -184,9 +201,16 @@ fn check(mode: Routed, format: TileFormat) {
         );
         // An id at the block count stops the mover before it reads.
         let bad = s
-            .upload_bits(&[0, EXPERTS as u32, 1, 1], pages, 1, Elem::I32)
+            .upload_bits(
+                &(0..pages)
+                    .map(|p| if p == 1 { EXPERTS as u32 } else { 0 })
+                    .collect::<Vec<_>>(),
+                pages,
+                1,
+                Elem::I32,
+            )
             .unwrap();
-        let refused = s.matmul_grouped(&at, &wt, &bad, BLOCK, mode, Fidelity::HiFi4, Elem::F32);
+        let refused = s.matmul_grouped(&at, &wt, &bad, block, mode, Fidelity::HiFi4, Elem::F32);
         let refused = refused.and_then(|c| s.download(&c).map(|_| ()));
         assert!(
             refused.is_err(),
@@ -213,4 +237,19 @@ fn grouped_rows_fp32() {
 #[test]
 fn grouped_rows_bfp8() {
     check(Routed::Rows, TileFormat::BFP8);
+}
+
+/// More pages than the session's 8 units (a unit's pages one after another, each but its first
+/// page's first block waiting for the page before), and several blocks a page (its `A` held
+/// across them, `record::GATHER_A_RESIDENT`): the layout Inkling 2 Mini's chunks take.
+const MANY: [u32; 12] = [3, 0, 0, 1, 2, 2, 2, 3, 1, 0, 3, 3];
+
+#[test]
+fn grouped_columns_bfp8_pages_over_units() {
+    check_shape(Routed::Columns, TileFormat::BFP8, &MANY, [16, 768, N]);
+}
+
+#[test]
+fn grouped_rows_bfp8_pages_over_units() {
+    check_shape(Routed::Rows, TileFormat::BFP8, &MANY, [24, K, 768]);
 }
