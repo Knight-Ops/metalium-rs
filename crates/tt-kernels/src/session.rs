@@ -5614,6 +5614,135 @@ impl<T: Transport> Session<T> {
         Ok(took)
     }
 
+    /// The persistent chain's experiment (`crate::persistent`, gate `step370_persistent_chain`):
+    /// ready its first `layout.kt` units after a sync. Each is started if it is not, its movers'
+    /// L1 writes are admitted into `layout`'s window on those units, and its chain words and
+    /// abort word are zeroed (`channel::prepare`: silicon keeps L1 between programs). Returns the
+    /// units' tiles, as the chain's jobs name them. Nothing else may use these units' `DATA` while
+    /// a chain's weights are to stay in L1. Dev-facing.
+    #[doc(hidden)]
+    pub fn probe_chain_prepare(
+        &mut self,
+        layout: &crate::persistent::Layout,
+    ) -> Result<Vec<(u8, u8)>, TensorError> {
+        let units = layout.kt;
+        if units > self.units.len() {
+            return Err(TensorError::Shape(format!(
+                "probe_chain_prepare: a chain over {units} units, of {}",
+                self.units.len()
+            )));
+        }
+        if self.l1_region_base().is_some() {
+            return Err(TensorError::Shape(
+                "probe_chain_prepare: this session keeps a region of `DATA`: turn it off".into(),
+            ));
+        }
+        self.sync()?;
+        for u in 0..units {
+            if self.units[u].resident.is_none() {
+                self.prepare_unit(u)?;
+            }
+        }
+        let tiles: Vec<(u8, u8)> = (0..units)
+            .map(|u| (self.units[u].tile.x(), self.units[u].tile.y()))
+            .collect();
+        self.set_l1_writes(crate::dm::L1Writes {
+            tiles: tiles.clone(),
+            window: layout.window(),
+            reads: self.l1_writes.reads.clone(),
+        })?;
+        for u in 0..units {
+            let unit = &self.units[u];
+            let w = unit.resident.as_ref().expect("started above");
+            crate::channel::prepare(
+                &mut self.dev,
+                w.window(),
+                unit.tile,
+                &[layout.ready as u32, layout.arrived as u32],
+            )?;
+        }
+        Ok(tiles)
+    }
+
+    /// Queue `chain`'s jobs (or, with `load`, its up-front weights' loads) on its units as one op
+    /// reading `reads` and writing `writes` (`crate::persistent`). After
+    /// [`Session::probe_chain_prepare`]. Dev-facing.
+    #[doc(hidden)]
+    pub fn probe_chain(
+        &mut self,
+        chain: &crate::persistent::Chain<'_>,
+        load: bool,
+        reads: &[&DramTensor],
+        writes: &[&DramTensor],
+        budget: u64,
+    ) -> Result<(), TensorError> {
+        let units = chain.layout.kt;
+        let ours = units <= self.units.len()
+            && (0..units).all(|u| {
+                let t = self.units[u].tile;
+                chain.units.get(u) == Some(&(t.x(), t.y()))
+            });
+        if !ours {
+            return Err(TensorError::Shape(
+                "probe_chain: a chain's units are the session's first units, in order".into(),
+            ));
+        }
+        let jobs = match load {
+            true => chain.load_jobs()?,
+            false => chain.jobs()?,
+        };
+        let name = if load { "chain weights" } else { "chain" };
+        let desc = crate::graph::OpDesc::new(name, reads.iter().copied(), writes.iter().copied());
+        self.submit_jobs_on(jobs, desc, units, budget)
+    }
+
+    /// Whether unit `unit`'s `mover` is held at the credit wait `wait` (`channel::stalled`): a
+    /// gate's typed stall. Dev-facing.
+    #[doc(hidden)]
+    pub fn probe_unit_stalled(
+        &mut self,
+        unit: usize,
+        mover: tt_isa::dm::Mover,
+        wait: [u32; 8],
+    ) -> Result<Option<crate::channel::Stall>, TensorError> {
+        let u = self
+            .units
+            .get(unit)
+            .ok_or_else(|| TensorError::Shape(format!("probe_unit_stalled: no unit {unit}")))?;
+        let w = u
+            .resident
+            .as_ref()
+            .ok_or_else(|| TensorError::Shape("probe_unit_stalled: a unit not started".into()))?;
+        Ok(crate::channel::stalled(
+            &mut self.dev,
+            w.window(),
+            u.tile,
+            mover,
+            wait,
+        )?)
+    }
+
+    /// Cancel what waits on units `units`' credits (`channel::cancel`, abort `code`): the lists
+    /// fail, and the next sync recovers the session. Dev-facing.
+    #[doc(hidden)]
+    pub fn probe_cancel_units(
+        &mut self,
+        units: std::ops::Range<usize>,
+        code: u32,
+    ) -> Result<(), TensorError> {
+        for u in units {
+            let unit = self
+                .units
+                .get(u)
+                .ok_or_else(|| TensorError::Shape(format!("probe_cancel_units: no unit {u}")))?;
+            let w = unit.resident.as_ref().ok_or_else(|| {
+                TensorError::Shape("probe_cancel_units: a unit not started".into())
+            })?;
+            crate::channel::cancel(&mut self.dev, w.window(), unit.tile, code)?;
+        }
+        Ok(())
+    }
+
     /// Run a transfer's jobs to their end, without a barrier (nothing is
     /// queued behind them before the sync).
     fn submit_dma(

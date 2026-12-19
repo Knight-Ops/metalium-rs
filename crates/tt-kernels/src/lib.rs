@@ -41,6 +41,9 @@ pub mod matmul;
 pub mod matrix_eltwise;
 pub mod mesh;
 pub mod mesh_trace;
+/// A development experiment (`step370_persistent_chain`): not a shipped path.
+#[doc(hidden)]
+pub mod persistent;
 pub mod prng;
 pub mod profile;
 pub mod profile_mode;
