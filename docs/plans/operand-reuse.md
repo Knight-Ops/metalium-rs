@@ -553,6 +553,10 @@ Spec only. Nothing is built until `step382` has timed a page at HiFi4 and at HiF
     its bytes, or a fix to the kernel.
   - HiFi4 is already under 0.45 ms: compute does not bind, and the phase is worth its ~0.15 s of traffic only.
   - Either model outside its thresholds: that model keeps F32.
+- **The dense products have the same `A`.** Every dense product of Inkling's reads an F32 `A` beside its BFP8 weight, 6-14
+  times over at 128 rows, so a BF16 `A` halves that share too. The form exists: `rms_norm_as` rounds a norm's output once and
+  `matmul_as` reads it (the 1.7B's performance contract, and Qwen4's on `perf/qwen4-bf16-operand`). It is a second step
+  of this phase, with its own agreement run, at HiFi4 unless that run also covers HiFi2.
 - **It reopens R2.** Held runs of 3-4 pages (#113) did not fit L1 with an F32 `A`; a BF16 `A` is R2's retry condition.
 
 ### Coverage
