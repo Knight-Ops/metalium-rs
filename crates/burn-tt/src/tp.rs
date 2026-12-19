@@ -3885,6 +3885,7 @@ where
         ids: BufferId,
         experts: usize,
         halves: bool,
+        page_tiles: usize,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         if !halves || experts % 2 != 0 {
             return Err(TtError::unsupported(format!(
@@ -3905,6 +3906,7 @@ where
                 held,
                 tt_kernels::route::Unused::ZeroBlock,
                 None,
+                page_tiles,
             ) {
                 Ok(p) => r[c] = p,
                 Err(e) => {
@@ -3995,6 +3997,7 @@ where
         block: usize,
         mode: tt_kernels::tensor::Routed,
         fidelity: Option<Fidelity>,
+        skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let f = fidelity.unwrap_or(self.fidelity);
         // Experts dealt by expert (slice 9): each card's pages (and their ids, local to its
@@ -4015,16 +4018,16 @@ where
                 )));
             }
             return self.local_op("matmul_grouped", |bf, s, m| {
-                bf.matmul_grouped(s, m.id(a)?, x.ids[m.card], m.id(pid)?, block, mode, f)
+                bf.matmul_grouped(s, m.id(a)?, x.ids[m.card], m.id(pid)?, block, mode, f, skip)
             });
         }
         if self.any_local(&[Some(a), Some(pid)]) {
             return self.local_op("matmul_grouped", |bf, s, m| {
-                bf.matmul_grouped(s, m.id(a)?, m.id(b)?, m.id(pid)?, block, mode, f)
+                bf.matmul_grouped(s, m.id(a)?, m.id(b)?, m.id(pid)?, block, mode, f, skip)
             });
         }
         self.rep_op("matmul_grouped", |bf, s, m| {
-            bf.matmul_grouped(s, m.id(a)?, m.id(b)?, m.id(pid)?, block, mode, f)
+            bf.matmul_grouped(s, m.id(a)?, m.id(b)?, m.id(pid)?, block, mode, f, skip)
         })
     }
 

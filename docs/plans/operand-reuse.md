@@ -1,6 +1,7 @@
 # Operand reuse: a prefill chunk's per-row traffic
 
-Status: **spec, host only** (owner via the roofline session, 2026-12-19). No card time until it is approved. The
+Status: **R1 and R2 built, ttsim-gated (step381-step384), not yet run on a card** (2026-12-19; [what was built
+and counted](#r1-and-r2-as-built-2026-12-19)). The rest is a spec (owner via the roofline session, 2026-12-19). The
 row-layout card probe (row-layout.md Phase 0) is held behind this.
 
 Companion specs:
@@ -227,6 +228,64 @@ attention TP.
   requests) toward the span rate.
 - **Kill.** Less than half of the predicted bytes, or the products' card time does not fall.
 
+### R1 and R2 as built (2026-12-19)
+
+Generic: the route table, the grouped product and the cost rule know experts, picks and shapes, no model by name.
+
+**R1, built as a read skip.** An indexed gather's sixth row holds a skip index (`record::GATHER_INDEXED` word 5). A
+page whose id is at or past it reads neither `A` nor `B`. It differs from the plan above in three ways:
+- **No math is skipped.** The compute roles have no predication, and the design does not need it for correctness. The
+  kernels run on what the slots hold and the page's rows are undefined. So a chunk's compute is unchanged; only its
+  reads fall. Skipping the math too is compute-role firmware, not built.
+- **The last page is still read and computed.** Its last row is the slot every pick not on the card reads, so it must
+  be a real zero. The table never fills that page.
+- **Nothing reads the undefined rows** (`step381`, `step384`): the used picks' slots, the sentinel, the activation and
+  the combine are bit for bit those of the layer that reads every page, with 1e30 left in the L1 slots, `Dst` and
+  freed GDDR beforehand. Poison must be finite: a NaN stored as BFP8 is zero, so a NaN control proves nothing.
+
+Experts with no zero block (one card, plain layout) name a real expert in unused pages and get no skip.
+
+**R2, built as pages of `G` tile rows.** A job over "all of an expert's pages" has a size that depends on the data,
+which a captured trace cannot hold. So the table pads pages of `32 G` slots (`RouteShape::page_tiles`, 1, 2, 4 or 8),
+and a page of several tile rows runs as one `BlockStream` product. `B` laid by column is read in spans in both forms.
+
+**Host counts** (`grouped_page_sizes_read_what_the_cost_rule_counts`: the jobs built at Inkling 2 Mini's and Qwen4's
+shapes on one of two cards, each gather resolved by its page's real id; MB a token a layer visit, `gate`, `up` and
+`down`; skewed picks weighted `1 / rank`):
+
+| Experts, picks | Chunk | `B` before (G 1, no skip) | `B` skipping, G 1 / 2 / 4 / 8 | `A` skipping, G 1 / 2 / 4 / 8 | Rows computed, G 1 / 2 / 4 / 8 |
+|---|--:|--:|---|---|---|
+| 128, uniform | 128 | 6.7 | 4.5 / 4.5 / 4.5 / 9.1 | 0.4 / 2.7 / 7.3 / 14.6 | 3,072 / 5,120 / 9,216 / 17,408 |
+| 128, uniform | 256 | 4.5 | 2.3 / 2.3 / 2.3 / 4.5 | 0.2 / 1.4 / 3.7 / 7.3 | 4,096 / 6,144 / 10,240 / 18,432 |
+| 128, uniform | 1,024 | 2.8 | 1.4 / 0.8 / 0.6 / 1.1 | 0.1 / 0.5 / 0.9 / 1.8 | 10,240 / 12,288 / 16,384 / 24,576 |
+| 128, skewed | 128 | 6.7 | 4.8 / 4.4 / 4.3 / 8.5 | 0.4 / 2.7 / 6.9 / 13.7 | as uniform |
+| 128, skewed | 256 | 4.5 | 2.9 / 2.5 / 2.3 / 4.5 | 0.2 / 1.5 / 3.8 / 7.3 | |
+| 128, skewed | 1,024 | 2.8 | 1.6 / 1.0 / 0.7 / 1.3 | 0.1 / 0.6 / 1.2 / 2.0 | |
+| 256, uniform | 128 | 11.2 | 9.0 / 9.0 / 9.0 / 17.9 | 0.7 / 5.4 / 14.4 / 28.8 | 5,120 / 9,216 / 17,408 / 33,792 |
+| 256, uniform | 256 | 6.7 | 4.5 / 4.5 / 4.5 / 9.0 | 0.4 / 2.7 / 7.2 / 14.5 | 6,144 / 10,240 / 18,432 / 34,816 |
+| 256, uniform | 1,024 | 3.4 | 1.7 / 1.1 / 1.1 / 2.3 | 0.1 / 0.7 / 1.8 / 3.6 | 12,288 / 16,384 / 24,576 / 40,960 |
+| 256, skewed | 1,024 | 3.4 | 2.0 / 1.5 / 1.3 / 2.3 | 0.2 / 0.9 / 2.0 / 3.8 | |
+
+- **R1 takes the gain at the chunks a prompt runs in.** At 128 and 256 tokens an expert's picks fill about one page,
+  so almost every repeated read was an unused page's, and nothing is left for R2 to merge.
+- **R2's larger pages lose there.** A page of several tile rows reads its `A` once a column block and computes the
+  padding; pages of 8 split in two row blocks and read `B` twice. By this spec's own kill line (half the predicted
+  bytes) R2's page merging fails at 128 and 256 tokens.
+- **`G` is a cost rule** (`tensor::grouped_page_tiles`): the cheapest of the four by modelled time, the slower of the
+  card's reads and the units' pages, with the blocked product's fitted constants. It takes 1 for both models at
+  every chunk to 1,024 tokens, and larger pages only where an expert has many picks (32 experts at 1,024 tokens: 4).
+  **That second half is modelled, not measured.** If no model comes to run there, delete the larger pages.
+- **Spread over 120 units, bytes a unit, max / mean.** At `G` 1 skipping: 1.83 / 3.61 / 1.52 (128 experts, uniform, 128
+  / 256 / 1,024 tokens), 1.75 / 2.86 / 1.34 skewed; 1.86 / 1.84 / 1.79 and 2.16 / 1.74 / 1.58 for 256 experts. Used
+  pages come first and are dealt in turn, so no unit has more than `ceil(used / units)` of them, plus the last page;
+  the ratio is mostly units with no used page (64 pages on 120 units). At 128 experts and 256 tokens the last page
+  lands on a unit that has a used one, hence 3.61.
+- **By column.** Reads fall 822 to 150 (`down`) and 870 to 198 (`gate`) at `step383`'s shapes, the same bytes.
+  `Layout::for_weight` lays a weight by column only where its tile columns fill the 8 channels evenly: by its rule
+  `down` (72) is, and `gate`/`up` on two cards (65 x 36 = 2,340) are not. Not checked on a loaded model.
+- **A plan does not show R1.** A capture's count reads every page id as 0 (`profile_mode::OpBytes`), so plans keep the
+  old `B` bytes. `Session::matmul_grouped_bytes` takes the ids and is the count to use.
+
 ### R3: dense `B` once a chunk
 
 - **Build.**
@@ -272,5 +331,6 @@ tree, main `64b37a96`). It will be added from them.
 - **Qwen4's per-row decomposition,** from the chunk-scale plans.
 - **The estimate's 2.5x gap to the card,** to be compared section by section. R1-R4's card gains are judged against
   measured time, not the estimate.
-- **Unused pages' `B`.** That they are actually read is inferred from the code; R1's host count settles it before any
-  build.
+- ~~**Unused pages' `B`.**~~ They were read: R1's host count ([as built](#r1-and-r2-as-built-2026-12-19)).
+- **R1 and R2 on a card:** `step381`-`step384` in the smoke tier, then Inkling's and Qwen4's prefill sections before and
+  after.

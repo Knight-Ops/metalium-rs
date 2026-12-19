@@ -119,7 +119,9 @@ struct Table {
 fn model(ids: &[u32], shape: RouteShape, reversed: bool, short: bool) -> Table {
     let (t, k, e) = (shape.tokens, shape.k, shape.experts);
     let n = t * k;
-    let p = n.div_ceil(32) + e - usize::from(short);
+    // Slots a page, `32 G`.
+    let w = 32 * shape.page_tiles;
+    let p = n.div_ceil(w) + e - usize::from(short);
     let mut bucket = vec![Vec::new(); e];
     for (r, &id) in ids.iter().enumerate() {
         if (id as usize) < e {
@@ -132,19 +134,19 @@ fn model(ids: &[u32], shape: RouteShape, reversed: bool, short: bool) -> Table {
     } as u32;
     let mut table = Table {
         page_ids: vec![unused; p],
-        page_rows: vec![0; 32 * p],
-        page_picks: vec![n as u32; 32 * p],
-        slot_of: vec![(32 * p - 1) as u32; n],
+        page_rows: vec![0; w * p],
+        page_picks: vec![n as u32; w * p],
+        slot_of: vec![(w * p - 1) as u32; n],
     };
     let mut page = 0;
     for (x, picks) in bucket.iter_mut().enumerate() {
         if reversed {
             picks.reverse();
         }
-        for chunk in picks.chunks(32) {
+        for chunk in picks.chunks(w) {
             table.page_ids[page] = x as u32;
             for (i, &r) in chunk.iter().enumerate() {
-                let slot = 32 * page + i;
+                let slot = w * page + i;
                 table.page_rows[slot] = (r / k) as u32;
                 table.page_picks[slot] = r as u32;
                 table.slot_of[r] = slot as u32;
@@ -176,6 +178,7 @@ fn two_cards(t: usize) -> RouteShape {
         k: 8,
         experts: 64,
         unused: Unused::ZeroBlock,
+        page_tiles: 1,
     }
 }
 
@@ -185,6 +188,7 @@ fn one_card(t: usize) -> RouteShape {
         k: 8,
         experts: 128,
         unused: Unused::LastExpert,
+        page_tiles: 1,
     }
 }
 
@@ -205,11 +209,26 @@ fn check(cases: &[(&str, RouteShape, Vec<u32>)]) {
             assert_eq!(got.slot_of, want.slot_of, "{what}: slots");
             // The capacity's last page is unused: the sentinel slot is no pick's.
             let last = shape.pages() - 1;
+            let w = 32 * shape.page_tiles;
             assert_eq!(
-                want.page_rows[32 * last..],
-                [0; 32],
+                want.page_rows[w * last..],
+                vec![0; w],
                 "{what}: last page unused"
             );
+            // Used pages first: what `GroupedPages::skip` spares lies evenly over the units.
+            let used = got
+                .page_ids
+                .iter()
+                .position(|&id| id >= shape.experts as u32);
+            if shape.unused == Unused::ZeroBlock {
+                let used = used.expect("an unused page");
+                assert!(
+                    got.page_ids[used..]
+                        .iter()
+                        .all(|&id| id == shape.experts as u32),
+                    "{what}: unused pages last"
+                );
+            }
             // Negative controls, where they can tell (an expert with two picks; a short table
             // differs in length always).
             let reversed = model(ids, *shape, true, false);
@@ -249,6 +268,41 @@ fn random_routings_on_two_cards_and_one() {
             "one card, 64 tokens",
             one_card(64),
             routing(3, 64, 8, 128, &global(128)),
+        ),
+    ]);
+}
+
+/// Pages of 2, 4 and 8 tile rows (`docs/plans/operand-reuse.md` R2): an expert's picks filling
+/// several, one, and part of one.
+#[test]
+fn pages_of_several_tile_rows() {
+    let of = |shape: RouteShape, page_tiles| RouteShape {
+        page_tiles,
+        ..shape
+    };
+    let one_expert: Vec<u32> = (0..96)
+        .flat_map(|_| [5, 64, 64, 64, 64, 64, 64, 64])
+        .collect();
+    check(&[
+        (
+            "two rows a page",
+            of(two_cards(128), 2),
+            routing(21, 128, 8, 64, &global(128)),
+        ),
+        (
+            "four rows a page, few experts",
+            of(two_cards(96), 4),
+            routing(22, 96, 8, 64, &global(16)),
+        ),
+        (
+            "eight rows a page, one card",
+            of(one_card(37), 8),
+            routing(23, 37, 8, 128, &global(128)),
+        ),
+        (
+            "one expert, two rows a page",
+            of(two_cards(96), 2),
+            one_expert,
         ),
     ]);
 }
@@ -352,6 +406,7 @@ fn it_composes_with_the_gather_and_the_grouped_product() {
             k: 2,
             experts: 4,
             unused: Unused::ZeroBlock,
+            page_tiles: 1,
         };
         let (t, e, p) = (shape.tokens, shape.experts, shape.pages());
         let ids = routing(11, t, 2, e, &global(8));
@@ -449,6 +504,7 @@ fn route_pages_cost() {
                 k: 8,
                 experts: e,
                 unused: Unused::ZeroBlock,
+                page_tiles: 1,
             };
             let plan = s.route_plan(shape).unwrap();
             let ids = routing(t as u64, t, 8, e, &global(2 * e as u32));

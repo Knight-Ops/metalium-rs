@@ -379,10 +379,32 @@ pub fn set_grouped_rows(rows: usize) {
     GROUPED_ROWS_NOW.store(rows, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// `0`: the cost rule's (`burn_tt::grouped_page_tiles`).
+static PAGE_TILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Set the tile rows a page of [`grouped_experts`] holds (`None`: the cost rule's), process-wide,
+/// for gates that compare sizes.
+#[doc(hidden)]
+pub fn probe_page_tiles(tiles: Option<usize>) {
+    PAGE_TILES.store(tiles.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `0`: the layout's zero block; `usize::MAX`: none.
+static SKIP_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The block from which [`grouped_experts`]' pages read nothing (`docs/plans/operand-reuse.md`
+/// R1), process-wide, for gates: `None`, the layout's zero block (the default); `usize::MAX`,
+/// every page read, as slice 9 first did; any other block, a negative control (**results wrong**:
+/// the pages of every expert from it on are taken as unused).
+#[doc(hidden)]
+pub fn probe_skip_from(block: Option<usize>) {
+    SKIP_FROM.store(block.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+}
+
 /// A prompt chunk's routed experts **grouped by expert** (slice 9,
 /// `docs/plans/inkling-codesign-loop/slice-9-grouped-experts.md`; ADR 0008's performance contract):
-/// the card counts each expert's picks and lays them in pages of up to 32
-/// (`burn_tt::route_pages`); each page gathers its tokens' rows of `x` and streams its expert's
+/// the card counts each expert's picks and lays them in pages of up to `32 G`
+/// (`burn_tt::route_pages`, `G` by `burn_tt::grouped_page_tiles`); each page gathers its tokens' rows of `x` and streams its expert's
 /// `gate`, `up` and `down` once for them all (`burn_tt::matmul_grouped`), where the routed form
 /// streams a token's 8 experts once a token. `down` writes each pick's own partial (its weight
 /// applied before, as the routed form's); a token's partials are then added in its picks' order,
@@ -397,7 +419,7 @@ pub fn grouped_experts<B: Backend>(
     act: &dyn Fn(Tensor<B, 2>, Tensor<B, 2>) -> Tensor<B, 2>,
 ) -> Option<Tensor<B, 2>> {
     use burn_tt::Routed;
-    let [t, _] = x.dims();
+    let [t, hidden] = x.dims();
     let (k, ff) = (routing.k(), layout.ff);
     if ff % 32 != 0 || x.dtype() != DType::F32 {
         return None;
@@ -408,7 +430,26 @@ pub fn grouped_experts<B: Backend>(
     let dev = x.device();
     let section = |name| burn_tt::profile::section::<B>(&dev, name);
     let s = section("dispatch");
-    let pages = burn_tt::route_pages(&routing.ids, layout.experts, layout.halves, cards)?;
+    let page_tiles = match PAGE_TILES.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => {
+            let (e, halves) = (layout.experts, layout.halves);
+            burn_tt::grouped_page_tiles(t * k, e, halves, cards, [hidden, ff])
+        }
+        g => g,
+    };
+    let pages = burn_tt::route_pages(
+        &routing.ids,
+        layout.experts,
+        layout.halves,
+        cards,
+        page_tiles,
+    )?;
+    // Pages that hold no picks read nothing, where the layout has a zero block to tell them by.
+    let unused = match SKIP_FROM.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => pages.unused,
+        usize::MAX => None,
+        block => Some(block),
+    };
     let slots = pages.slots.clone();
     let p32 = pages.rows.dims()[0];
     // Each page slot's token row of `x`, and its pick's weight (an unused slot's, the zero
@@ -424,12 +465,12 @@ pub fn grouped_experts<B: Backend>(
     let wp = w.select(0, pages.picks.clone());
     drop(s);
     let s = section("gate_up");
-    let g = burn_tt::matmul_grouped(&xp, &gate, &pages.ids, block, Routed::Columns)?;
-    let u = burn_tt::matmul_grouped(&xp, &up, &pages.ids, block, Routed::Columns)?;
+    let g = burn_tt::matmul_grouped(&xp, &gate, &pages.ids, block, Routed::Columns, unused)?;
+    let u = burn_tt::matmul_grouped(&xp, &up, &pages.ids, block, Routed::Columns, unused)?;
     let h = act(g, u) * wp;
     drop(s);
     let s = section("down");
-    let d = burn_tt::matmul_grouped(&h, &down, &pages.ids, block, Routed::Rows)?;
+    let d = burn_tt::matmul_grouped(&h, &down, &pages.ids, block, Routed::Rows, unused)?;
     drop(s);
     let _s = section("combine");
     debug_assert_eq!(d.dims()[0], p32);

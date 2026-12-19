@@ -769,23 +769,26 @@ fn sim_chips_factory(
             block: usize,
             mode: tt_kernels::tensor::Routed,
             fidelity: Option<tt_kernels::matmul::Fidelity>,
+            skip: Option<usize>,
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
             let f = fidelity.unwrap_or(self.config.fidelity);
             self.buffers
-                .matmul_grouped(&mut self.session, a, b, pid, block, mode, f)
+                .matmul_grouped(&mut self.session, a, b, pid, block, mode, f, skip)
         }
         fn route_pages(
             &mut self,
             ids: burn_tt::BufferId,
             experts: usize,
             halves: bool,
+            page_tiles: usize,
         ) -> Result<Vec<(burn_tt::BufferId, [usize; 2])>, TtError> {
             self.buffers.route_pages(
                 &mut self.session,
                 ids,
                 experts,
-                tt_kernels::route::Unused::LastExpert,
+                burn_tt::one_card_unused(halves),
                 halves.then_some(experts / 2),
+                page_tiles,
             )
         }
         fn scan(

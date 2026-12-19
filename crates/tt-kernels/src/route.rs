@@ -12,7 +12,13 @@
 //! **Capacity.** `P = ceil(t k / 32) + E` pages, fixed by the shapes and never by the data, so a
 //! captured trace replays it with whatever ids it finds. The pages used are at most
 //! `ceil(t k / 32) + E - ceil(E / 32)` (each nonempty expert wastes at most 31 slots), so the last
-//! page is always unused: the slot of a pick not on the card.
+//! page is always unused: the slot of a pick not on the card. Used pages come first, in ascending
+//! expert; every page past them names [`Unused`]'s block.
+//!
+//! **Pages of several tile rows** ([`RouteShape::page_tiles`] `G`, `docs/plans/operand-reuse.md`
+//! R2): a page is `32 G` slots of one expert, an expert with `c` picks taking `ceil(c / 32 G)`
+//! pages, so a grouped product reads its expert's block once for up to `32 G` picks. `P = ceil(t k
+//! / 32 G) + E` pages of `32 G` slots, the last again always unused.
 
 use crate::session::Session;
 use crate::sfpu::ops::kind_sfpu;
@@ -57,12 +63,19 @@ pub struct RouteShape {
     /// Experts on the card, `E`: local ids `0..E`, and `E` for a pick on another card.
     pub experts: usize,
     pub unused: Unused,
+    /// Tile rows a page, `G`: 1, 2, 4 or 8 (`tensor::GroupedPages::tiles`).
+    pub page_tiles: usize,
 }
 
 impl RouteShape {
-    /// Pages: `ceil(t k / 32) + E`.
+    /// Pages: `ceil(t k / 32 G) + E`.
     pub fn pages(&self) -> usize {
-        (self.tokens * self.k).div_ceil(32) + self.experts
+        (self.tokens * self.k).div_ceil(32 * self.page_tiles.max(1)) + self.experts
+    }
+
+    /// Slots: `32 G` a page.
+    pub fn slots(&self) -> usize {
+        32 * self.page_tiles * self.pages()
     }
 
     /// The one-hot's columns: the experts and the sentinel `E`, whole tiles.
@@ -72,7 +85,7 @@ impl RouteShape {
 
     /// The slot of a pick not on the card: the last slot of the last page, always unused.
     pub fn sentinel(&self) -> usize {
-        self.pages() * 32 - 1
+        self.slots() - 1
     }
 
     fn check(&self) -> Result<()> {
@@ -80,16 +93,21 @@ impl RouteShape {
         if self.tokens == 0
             || !(1..=crate::index::PICK_MANY_MAX).contains(&self.k)
             || self.experts == 0
+            || !self.page_tiles.is_power_of_two()
+            || self.page_tiles > crate::tensor::GROUPED_PAGE_TILES_MAX
             || picks.is_none_or(|n| n >= 1 << 24)
             || !crate::index::picks_fit(self.tokens, self.width(), self.k)
         {
             return Err(TensorError::Shape(format!(
-                "a route table of {} tokens, {} picks a token and {} experts: tokens and experts \
-                 at least 1, 1 to {} picks a token, a token's picks fitting one batch",
+                "a route table of {} tokens, {} picks a token and {} experts in pages of {} tile \
+                 rows: tokens and experts at least 1, 1 to {} picks a token, a token's picks \
+                 fitting one batch, pages of a power of two up to {} tile rows",
                 self.tokens,
                 self.k,
                 self.experts,
-                crate::index::PICK_MANY_MAX
+                self.page_tiles,
+                crate::index::PICK_MANY_MAX,
+                crate::tensor::GROUPED_PAGE_TILES_MAX,
             )));
         }
         Ok(())
@@ -111,11 +129,11 @@ pub struct RoutePlan {
     /// Bool `[1, w]`: the columns whose first page does **not** end an expert an unused page
     /// counts past (all but `1..=E`, or `1..E` for [`Unused::LastExpert`]).
     uncounted: DramTensor,
-    /// I32 `[P, w]`: `p` in every column of row `p`.
+    /// I32 `[P, w]`: `p G` (page `p`'s first tile row) in every column of row `p`.
     page_iota: DramTensor,
     /// I32 `[t k, 2]`: row `r` is `(r / k, r)`, a pick's token and its flat index.
     picks: DramTensor,
-    /// I32 `[P 32, 2]`: every row `(0, t k)`, what an unused slot holds.
+    /// I32 `[32 G P, 2]`: every row `(0, t k)`, what an unused slot holds.
     empty: DramTensor,
     /// I32 `[1, 2]`: `(0, t k)`.
     empty_row: DramTensor,
@@ -139,18 +157,18 @@ impl RoutePlan {
 #[derive(Debug)]
 pub struct RoutePages {
     /// `[P, 1]`: page `p`'s expert, a grouped product's `pid`. Pages are in ascending expert, an
-    /// expert with `c` picks taking `ceil(c / 32)` consecutive pages; an unused page names
-    /// [`Unused`]'s block.
+    /// expert with `c` picks taking `ceil(c / 32 G)` consecutive pages; an unused page names
+    /// [`Unused`]'s block. Used pages come first.
     pub page_ids: DramTensor,
-    /// `[1, P 32]`: slot `32 p + i`'s token, whose row of `x` it takes (a `[1, n]` index row, as
-    /// `Session::select_rows` reads one); `0` in an unused slot. Within a page, picks ascend in
+    /// `[1, 32 G P]`: slot `32 G p + i`'s token, whose row of `x` it takes (a `[1, n]` index row,
+    /// as `Session::select_rows` reads one); `0` in an unused slot. Within a page, picks ascend in
     /// flat order `r = token k + j`.
     pub page_rows: DramTensor,
-    /// `[1, P 32]`: slot `32 p + i`'s flat pick `r`, to gather its routing weight; `t k` in an
-    /// unused slot (the caller's one zero weight past the picks).
+    /// `[1, 32 G P]`: slot `32 G p + i`'s flat pick `r`, to gather its routing weight; `t k` in
+    /// an unused slot (the caller's one zero weight past the picks).
     pub page_picks: DramTensor,
-    /// `[t, k]`: each pick's slot `32 p + i`; a pick not on the card (id `E`) gets
-    /// [`RouteShape::sentinel`], `32 P - 1`, a slot no pick takes.
+    /// `[t, k]`: each pick's slot `32 G p + i`; a pick not on the card (id `E`) gets
+    /// [`RouteShape::sentinel`], `32 G P - 1`, a slot no pick takes.
     pub slot_of: DramTensor,
 }
 
@@ -169,13 +187,15 @@ impl<T: Transport> Session<T> {
     /// replay's), so a plan may be made where its first table is.
     pub fn route_plan(&mut self, shape: RouteShape) -> Result<RoutePlan> {
         shape.check()?;
-        let (t, k, e, w, p) = (
+        let (t, k, e, w, p, slots) = (
             shape.tokens,
             shape.k,
             shape.experts,
             shape.width(),
             shape.pages(),
+            shape.slots(),
         );
+        let g = shape.page_tiles;
         let n = t * k;
         let iota_row: Vec<f32> = (0..k * w)
             .map(|c| match c % w {
@@ -190,9 +210,11 @@ impl<T: Transport> Session<T> {
         };
         let sentinel: Vec<u32> = (0..w).map(|c| u32::from(c >= e)).collect();
         let uncounted: Vec<u32> = (0..w).map(|c| u32::from(!counted(c))).collect();
-        let page_iota: Vec<u32> = (0..p).flat_map(|r| (0..w).map(move |_| r as u32)).collect();
+        let page_iota: Vec<u32> = (0..p)
+            .flat_map(|r| (0..w).map(move |_| (r * g) as u32))
+            .collect();
         let picks: Vec<u32> = (0..n).flat_map(|r| [(r / k) as u32, r as u32]).collect();
-        let empty: Vec<u32> = (0..32 * p).flat_map(|_| [0, n as u32]).collect();
+        let empty: Vec<u32> = (0..slots).flat_map(|_| [0, n as u32]).collect();
         let mut made: Vec<DramTensor> = Vec::new();
         let result = (|| {
             made.push(self.upload(&iota, t, k * w)?);
@@ -200,7 +222,7 @@ impl<T: Transport> Session<T> {
             made.push(self.upload_bits(&uncounted, 1, w, Elem::Bool)?);
             made.push(self.upload_bits(&page_iota, p, w, Elem::I32)?);
             made.push(self.upload_bits(&picks, n, 2, Elem::I32)?);
-            made.push(self.upload_bits(&empty, 32 * p, 2, Elem::I32)?);
+            made.push(self.upload_bits(&empty, slots, 2, Elem::I32)?);
             made.push(self.upload_bits(&[0, n as u32], 1, 2, Elem::I32)?);
             Ok::<_, TensorError>(())
         })();
@@ -295,8 +317,11 @@ impl<T: Transport> Session<T> {
         outs: &mut Vec<DramTensor>,
     ) -> Result<()> {
         let shape = plan.shape;
-        let (t, k, w, p) = (shape.tokens, shape.k, shape.width(), shape.pages());
+        let (t, k, w, n_slots) = (shape.tokens, shape.k, shape.width(), shape.slots());
         let n = t * k;
+        // `G` tile rows a page: `32 G = 1 << shift` slots.
+        let g = shape.page_tiles;
+        let shift = 5 + g.trailing_zeros() as i64;
         // The one-hot of each token's picks, a block a pick: `[t, k w]`, column `j w + e` true
         // where pick `j` is expert `e` (`e < E`; the plan's -1 never matches).
         let ids_f = self.eltwise(op(kind_sfpu::I32_TO_F32, 0.0), ids, None)?;
@@ -345,13 +370,25 @@ impl<T: Transport> Session<T> {
         // Each pick's rank within its expert, plus one: the inclusive sum down the tokens.
         let ranks = self.scan(&counts, ScanOp::ISum)?;
         tmp.push(ranks.clone());
-        // Each expert's picks, then pages: `ceil(c / 32)`.
+        // Each expert's picks, then pages: `ceil(c / 32 G)`, counted in tile rows (`G` a page).
         let total = self.reduce(&counts, ReduceOp::SumI32, Axis::Rows)?;
         tmp.push(total.clone());
-        let plus = self.eltwise(op(kind_sfpu::INT_ADD_S, int(31)), &total, None)?;
+        let plus = self.eltwise(
+            op(kind_sfpu::INT_ADD_S, int((1 << shift) - 1)),
+            &total,
+            None,
+        )?;
         tmp.push(plus.clone());
-        let pages = self.eltwise(op(kind_sfpu::INT_SHR_S, int(5)), &plus, None)?;
+        let mut pages = self.eltwise(op(kind_sfpu::INT_SHR_S, int(shift)), &plus, None)?;
         tmp.push(pages.clone());
+        if g > 1 {
+            pages = self.eltwise(
+                op(kind_sfpu::INT_SHL_S, int(g.trailing_zeros() as i64)),
+                &pages,
+                None,
+            )?;
+            tmp.push(pages.clone());
+        }
         // Each expert's first page: the exclusive sum of the pages, along the row. The row as a
         // column shifted down by one (its first datum the last column's, an empty one: `w > E`),
         // summed down, and laid back as a row.
@@ -378,8 +415,8 @@ impl<T: Transport> Session<T> {
         tmp.push(slots.clone());
         let slot_of = self.pick_columns(&slots, ids)?;
         outs.push(slot_of.clone());
-        // A page's expert: how many experts' pages end at or before it (expert `e`'s end is
-        // expert `e + 1`'s first page), up to `E`; an unused page counts them all.
+        // A page's expert: how many experts' pages end at or before its first tile row (expert
+        // `e`'s end is expert `e + 1`'s first), up to `E`; an unused page counts them all.
         let ends = self.eltwise(
             op(kind_sfpu::INT_MASK_FILL, int(i32::MAX as i64)),
             &starts,
@@ -398,11 +435,11 @@ impl<T: Transport> Session<T> {
         let table = self.copy(&plan.empty)?;
         tmp.push(table.clone());
         self.scatter_rows_into(&table, &flat, &plan.picks, false)?;
-        self.write_rows(&table, &plan.empty_row, &[(32 * p - 1, 0)])?;
-        // Each column as a `[1, P 32]` index row.
+        self.write_rows(&table, &plan.empty_row, &[(n_slots - 1, 0)])?;
+        // Each column as a `[1, 32 G P]` index row.
         for c in 0..2 {
-            let sources: Vec<[usize; 2]> = (0..32 * p).map(|s| [s, c]).collect();
-            let row = self.repack(&table, &sources, [1, 32 * p])?;
+            let sources: Vec<[usize; 2]> = (0..n_slots).map(|s| [s, c]).collect();
+            let row = self.repack(&table, &sources, [1, n_slots])?;
             outs.push(row);
         }
         Ok(())
