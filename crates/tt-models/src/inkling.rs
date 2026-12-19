@@ -2345,7 +2345,11 @@ impl<B: Backend> Inkling<B> {
                     .into_iter()
                     .map(|b| burn::tensor::bf16::from_bits(b as u16))
                     .collect();
-                Param::from_tensor(Tensor::<B, 2>::from_data(TensorData::new(v, shape), device))
+                // BF16 named: `from_data` with a bare device converts to the default float dtype.
+                Param::from_tensor(Tensor::<B, 2>::from_data(
+                    TensorData::new(v, shape),
+                    (device, DType::BF16),
+                ))
             };
             let (r, c) = (shape[0], shape[1]);
             if name.ends_with(".unembed.weight") {
@@ -2373,7 +2377,44 @@ impl<B: Backend> Inkling<B> {
             }
         }
         model.bank = Some(Arc::new(bank));
+        if bf16_tables {
+            model.tables_are_bf16()?;
+        }
         Ok((model, loaded))
+    }
+
+    /// Refuses, by name, a table that reached the device as anything but the BF16 asked for: a
+    /// widened table costs its bytes twice in GDDR on every card and in every head read.
+    fn tables_are_bf16(&self) -> Result<(), LoadError> {
+        // Only the tables in use: a whole table beside its pieces is a skeleton parameter never
+        // made, and its `val` would make it.
+        let mut tables = Vec::new();
+        if self.embed_parts.is_empty() {
+            tables.push(("embed", self.embed.weight.val().dtype()));
+        }
+        if self.unembed_parts.is_empty() {
+            tables.push(("unembed", self.unembed.weight.val().dtype()));
+        }
+        tables.extend(
+            self.embed_parts
+                .iter()
+                .map(|p| ("an embed piece", p.val().dtype())),
+        );
+        tables.extend(
+            self.unembed_parts
+                .iter()
+                .map(|p| ("an unembed piece", p.val().dtype())),
+        );
+        let wrong: Vec<String> = tables
+            .into_iter()
+            .filter(|&(_, d)| d != DType::BF16)
+            .map(|(name, d)| format!("{name} is {d:?} on the device, not the BF16 table asked for"))
+            .collect();
+        if wrong.is_empty() {
+            Ok(())
+        } else {
+            Err(LoadError::Mismatch(wrong))
+        }
     }
 
     /// The same model on another backend's `device`: every parameter's values copied (in the
@@ -2708,7 +2749,10 @@ impl<B: Backend> ModuleMapper<B> for FromCheckpoint<'_> {
             TensorData::new(v, want)
         };
         self.consumed.push(name);
-        Param::from_tensor(Tensor::from_data(data, &device))
+        // The data's own dtype (a kept table BF16): `from_data` with a bare device would convert
+        // to the default float dtype, holding (and reading) the table at twice its bytes.
+        let dtype = data.dtype;
+        Param::from_tensor(Tensor::from_data(data, (&device, dtype)))
     }
 }
 
@@ -3772,6 +3816,30 @@ mod tests {
             &logits(&parts, &mut b, &prompt),
         );
         assert_eq!(w, 0.0, "{w}");
+    }
+
+    /// A table that reaches the device as anything but BF16 is refused by name (the F32 tables of
+    /// `new` are the negative control); BF16 tables, whole or in pieces, pass.
+    #[test]
+    fn a_widened_table_is_refused() {
+        let mut model = Inkling::<Flex>::new(&TOY, &FlexDevice);
+        let e = model.tables_are_bf16().unwrap_err().to_string();
+        assert!(
+            e.contains("embed is F32") && e.contains("unembed is F32"),
+            "{e}"
+        );
+        let half = |p: Param<Tensor<Flex, 2>>| p.map(|t| t.cast(DType::BF16));
+        model.embed.weight = half(model.embed.weight.clone());
+        model.unembed.weight = half(model.unembed.weight.clone());
+        model.tables_are_bf16().unwrap();
+        let u = model.unembed.weight.val();
+        model.unembed_parts = (0..3)
+            .map(|i| Param::from_tensor(u.clone().narrow(1, i * 32, 32)))
+            .collect();
+        model.tables_are_bf16().unwrap();
+        model.unembed_parts[1] = Param::from_tensor(u.narrow(1, 32, 32).cast(DType::F32));
+        let e = model.tables_are_bf16().unwrap_err().to_string();
+        assert!(e.contains("an unembed piece is F32"), "{e}");
     }
 
     #[test]
