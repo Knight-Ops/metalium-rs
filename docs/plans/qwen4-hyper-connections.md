@@ -1,8 +1,8 @@
 # Qwen4's hyper-connections in a prefill chunk: one pass a read, one op a write
 
-**Status:** spec, not built (2026-12-19). It targets the four hyper-connection sections as a whole, not step by
-step. **Contract:** performance (ADR 0006/0008). Steps (b) and (e) change roundings and are held to Qwen4's recorded
-agreement thresholds against the base model.
+**Status:** spec, batch 1 to be built (2026-12-19). It targets the four hyper-connection sections as a whole, not
+step by step. **Contract:** performance (ADR 0006/0008). Batch 1 keeps today's arithmetic as far as it goes (one
+exception, (a)'s division, see there). Batch 2 changes roundings and is held to Qwen4's agreement thresholds.
 
 ## What it costs today
 
@@ -38,49 +38,63 @@ A floor for the pair, at about 300 GB/s a card: one read moves `x` once (8.4 MB)
 ~8.5 MB BF16), and writes 2.1 MB, so about 60–90 µs. One write reads `x` and `y` and writes `x`, about 19 MB, so about
 65 µs. That is ~12 ms a chunk for all 160, against 61 ms today.
 
-## The steps, each priced by its own dummy plan once built
+## The steps: two batches by contract
 
-Each step's prediction comes from the op rows above. Each is then checked by a sectioned dummy plan at the same
-conditions, after the T-S plans in the queue. Step (e) is the big one, and the steps are built together, not landed
-one by one.
+Each step's prediction comes from the op rows above, scaled per row to 1,024-row chunks, where prefill is heading. Each
+batch is then checked by one sectioned dummy plan at the same conditions.
 
-1. **(a) The norm as one op, its scale computed at load.**
-   - Grouped RMSNorm (branch `grouped-norm`, `115e73e3`, gate `step359`: one op normalising each group of a row and
-     scaling it) on the prefill path as well as decode.
-   - `1 + w` is computed once at load, not by an `add_scalar` every call.
-   - Removes 11 ops (the slices, the `cat` and the scale's separate pass) for one pass that reads 8.4 MB and writes
-     8.4 MB.
-   - **Predicted:** ~235 → ~55 µs a read, **−14 ms** a chunk. Card checks for `115e73e3` are held under the owner's
-     direction on small wins (step359, step12, step305); they come back with this batch.
-2. **(b) `xn` rounded once to BF16 for the products.**
-   - `down`, `up`'s gate and `inject` read `xn` as `A`. Rounded once at the norm's pack, `A` halves.
-   - The weights go to BF16 at load, which also halves the 8.4 MB `B` that `down` re-reads per block.
-   - **Predicted:** `down` 189 → ~60 µs with (c), **−10 ms**.
-   - **Contract:** a rounding change. Gated by Qwen4's agreement thresholds (`silicon_tp_qwen4`'s whole-model check
-     against HuggingFace) and by the op's derived error bound against an F32 oracle (burn-flex).
-3. **(c) `down` and `inject` as one product.**
-   - Both read `xn` with K = 8192. As one product of N = 256 + 4 columns, `xn` is read once.
-   - The review's claim that `inject` runs on one unit does not hold in this plan: it is fused into the 120-unit mean
-     op.
-   - The gain is the second read of `xn` and the separate epilogue. **Predicted: −2 to −3 ms.**
-   - `B` held resident a unit, as #99 holds a page's `A`, is the alternative to (b)'s BF16 weights for the
-     re-read. Take whichever the contract allows.
-4. **(d) The write as one op, with no `cat`.**
-   - `x[:, s·H:(s+1)·H] += w[:, s] · y` for the 4 streams as one element-wise op.
-   - `y` is read as a row broadcast and `w`'s column `s` as a column broadcast, which R1's broadcast views (#107)
-     already give an element-wise op. `x` is written in place, or once.
-   - Removes 8 ops and the 8.4 MB `cat`. **Predicted:** ~133 → ~65 µs a write, **−5.5 ms**.
-5. **(e) `up` with its epilogue: `sigmoid`, the gate by `xn` and the streams' mean in the product's pack.**
-   - `mixed = Σ_s sigmoid(up(m))_s · xn_s / S` is written straight from the product, `[256, 2048]`.
-   - This drops the 8.4 MB `up` output, the 16.8 MB `sigmoid·xn` pair and the mean's pass.
-   - It needs a product epilogue that reads a second operand (`xn`) by the output's own tile and sums across N-blocks
-     of 2,048 columns into one output block. That is a new epilogue kind, so it needs an L1–L3 sign-off before it is
-     built.
-   - **Predicted:** ~200 → ~70 µs a read, **−10 ms**.
+### Batch 1: today's arithmetic as far as it goes
 
-**Together:** about −40 ms of the 61 (to ~21 ms). That is ~13% of the chunk's 303.6 ms and roughly half the floor
-gap. The rest is (e)'s epilogue cost and the norm pass, which only a fused read op (norm, `down`/`inject`, `up`, mean in
-one op) would remove. That one stays out of scope until (a)–(e) are measured.
+1. **(b0) `down` reads its weight once a chunk. This is the architectural step.**
+   - **Today:** `down` is `[rows, 8192] × [8192, 256]` F32. `K` does not fit one chunk, so with no block answer (the
+     dummy plans' `--blocks none`, the bench's `TT_MATMUL_BLOCK=auto`) it takes `Schedule::KBlocks`: one output tile a
+     job, `K` in blocks, partials through GDDR. On 64 units each job reads its tile row of `A` and its tile column of
+     `B`. So `A` is read once per output column tile (×8), and `B`, 8.4 MB, once per output row tile (×rows / 32).
+   - **The problem:** that is per row, so a bigger chunk does not shrink it. At 256 rows it is 88.1 MB against 16.8 MB
+     ideal (5.2×). At 1,024 rows it is ~540 MB against ~42 MB.
+   - **The fix:** a split-`K` job over the whole output. A unit holds `B[K-slice, all 256 columns]` (8192 / 64 = 128
+     rows × 256 F32, 128 KB of L1) and `A[all rows, K-slice]`; the partials combine (16 `K` blocks: 16 × the output).
+     Alternatively a `BlockStream` answer with `B` pulled (`Reuse::Pull`). Either is a matmul-schedule change, and
+     the same pattern re-reads `deltanet.in`'s and `deltanet.out`'s weights ~6–10× (a separate item: dense products
+     at prefill shapes read each operand once).
+   - **Predicted:** ~189 → ~55 µs a read at 256 rows (−11 ms a chunk). At 1,024 rows ~1.16 → ~0.16 ms a read
+     (−80 ms a chunk).
+2. **(a) The norm as one op, its scale computed at load.**
+   - Grouped RMSNorm (branch `grouped-norm`, `115e73e3`, gate `step359`) on the prefill path, with `1 + w` computed
+     once at load. That removes the 9 slice ops, the `cat` and the scale's pass, for one pass.
+   - **Bits:** the grouped norm divides by the root, where main multiplies by the reciprocal (`sqrt().recip()`). So
+     it is bit for bit only against the branch's composition, not main's, and its gate says so. Against main it is
+     held to its derived bound.
+   - **Predicted:** ~235 → ~55 µs a read at 256 rows (−14 ms). Per row, unchanged at 1,024.
+3. **(c) `down` and `inject` as one product.** Both read `xn` with `K` = 8192, so one product of N = 256 + 4 reads it
+   once. The review's claim that `inject` runs on one unit does not hold: it is fused into the 120-unit mean op.
+   **Predicted:** −2 to −3 ms at 256 rows.
+4. **(d) The write as one op, with no `cat`.** `x[:, s·H:(s+1)·H] += w[:, s] · y` for the 4 streams in one
+   element-wise op: `y` as a row broadcast and `w`'s column `s` as a column broadcast (R1's views, #107), `x` written
+   once. **Predicted:** ~133 → ~65 µs a write (−5.5 ms at 256 rows).
+
+### Batch 2: a rounding change, with its agreement run
+
+5. **(b) `xn` and the weights in BF16 for the products.** This halves `A` and the weights. It is gated by Qwen4's
+   agreement thresholds on two cards (shared with #114's agreement run) and by the op's derived bound against
+   burn-flex in F32. **Predicted:** a further −4 to −6 ms at 256 rows, after (b0).
+
+### Held: (e)
+
+6. **(e) `up` with `sigmoid`, the gate by `xn` and the streams' mean in its epilogue.** This is a new epilogue kind
+   (a second operand read by the output's tile, a sum across N-blocks), predicted at about −10 ms at 256 rows. It is
+   decided from batch 1's measured numbers.
+
+### Per row
+
+| | ms a row, 256-row chunks | ms a row, 1,024-row chunks | an 8,192-token prefill at 1,024 rows |
+|---|--:|--:|--:|
+| Today | 0.239 (61.1 ms a chunk) | ~0.25 (`down`'s re-read grows with rows) | ~2.0 s |
+| After batch 1 | ~0.11 | ~0.085 | ~0.7 s |
+| Floor (one pass a read, one op a write) | ~0.047 | ~0.04 | ~0.33 s |
+
+Hyper-connections alone are therefore about 2.0 s of an 8k prefill today, two thirds of M2's 3 s, and batch 1 brings
+them to ~0.7 s.
 
 ## Gates
 
