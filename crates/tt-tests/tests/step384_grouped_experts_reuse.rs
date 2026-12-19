@@ -1,14 +1,11 @@
 //! A prompt chunk's grouped experts (`tt_models::moe::grouped_experts`) with their unused pages'
-//! reads skipped and their pages of several tile rows (`docs/plans/operand-reuse.md` R1, R2), from
-//! the route table to the layer's result.
+//! reads skipped (`docs/plans/operand-reuse.md` R1), from the route table to the layer's result.
 //!
 //! The claims, on one card over the halves' layout (a zero block for unused pages to name):
 //! - **Nothing reads a skipped page's rows.** With 1e30 run through the same layer first, so every
 //!   L1 slot, `Dst` and freed result holds values far past the layer's, the layer is bit for bit the
 //!   one that reads every page: the used picks' slots, the sentinel slot of the picks a half does
 //!   not hold, the activation, the weights' product and the combine's gathers all stay off them.
-//! - **Any page size is the same layer**, `G` of 1, 2, 4, 8 and the cost rule's: a pick's row is its
-//!   `K` chain alone, and the combine adds picks in their order.
 //! - **Traced**, a capture over the 1e30 tokens replayed over others is the eager layer.
 //!
 //! Negative control: the skip started at expert 1 (every later expert's pages wrongly skipped)
@@ -18,8 +15,7 @@ use burn::tensor::activation::silu;
 use burn::tensor::{Int, Tensor, TensorData};
 use tt_kernels::session::TileChoice;
 use tt_models::moe::{
-    probe_page_tiles, probe_skip_from, routed_experts, set_grouped_rows, DenseExperts,
-    ExpertLayout, Routing,
+    probe_skip_from, routed_experts, set_grouped_rows, DenseExperts, ExpertLayout, Routing,
 };
 use tt_tests::grouped::{values, POISON};
 
@@ -34,8 +30,7 @@ const LAYOUT: ExpertLayout = ExpertLayout {
     halves: true,
 };
 
-/// Distinct experts a token, ascending, uneven: expert 0 in every row (70 picks, several pages of
-/// one tile row), expert 7 in none.
+/// Distinct experts a token, ascending, uneven: expert 0 in every row (70 picks, several pages), expert 7 in none.
 fn routing<B: burn::tensor::backend::Backend>(d: &B::Device) -> Routing<B> {
     let ids: Vec<i32> = (0..TOKENS as i32)
         .flat_map(|t| {
@@ -97,7 +92,7 @@ fn device(f: impl FnOnce(burn_tt::TtDevice)) {
 }
 
 #[test]
-fn nothing_reads_a_skipped_page_whatever_the_page_size() {
+fn nothing_reads_a_skipped_page() {
     device(|d| {
         type B = burn_tt::TtBackend;
         let (e, r) = (experts::<B>(&d), routing::<B>(&d));
@@ -114,23 +109,17 @@ fn nothing_reads_a_skipped_page_whatever_the_page_size() {
             );
         };
         let x = values(35, TOKENS * HIDDEN);
-        // Slice 9's form: pages of one tile row, every one read.
-        probe_page_tiles(Some(1));
+        // Slice 9's form: every page read.
         probe_skip_from(Some(usize::MAX));
         let want = bits(&run(x.clone()));
         assert!(want.iter().any(|&b| b << 1 != 0));
         probe_skip_from(None);
-        for size in [Some(1), Some(2), Some(4), Some(8), None] {
-            probe_page_tiles(size);
-            poison();
-            assert_eq!(bits(&run(x.clone())), want, "pages of {size:?} tile rows");
-        }
-        probe_page_tiles(Some(1));
+        poison();
+        assert_eq!(bits(&run(x.clone())), want, "unused pages skipped");
         poison();
         probe_skip_from(Some(1));
         assert_ne!(bits(&run(x)), want, "used pages skipped are caught");
         probe_skip_from(None);
-        probe_page_tiles(None);
         set_grouped_rows(usize::MAX);
     });
 }
@@ -141,33 +130,25 @@ fn a_replay_after_poisoned_tokens_is_the_eager_layer() {
         type B = burn_tt::Tt;
         let x = values(36, TOKENS * HIDDEN);
         set_grouped_rows(1);
-        for size in [1, 2] {
-            probe_page_tiles(Some(size));
-            probe_skip_from(Some(usize::MAX));
-            let want = {
-                type P = burn_tt::TtBackend;
-                let y = layer::<P>(&experts::<P>(&d), tokens::<P>(x.clone(), &d), &routing(&d));
-                bits(&y.into_data().to_vec::<f32>().unwrap())
-            };
-            probe_skip_from(None);
-            let (e, r) = (experts::<B>(&d), routing::<B>(&d));
-            let poison = tokens::<B>(vec![POISON; TOKENS * HIDDEN], &d);
-            let input = burn_tt::resolve_float_tensor(&poison.clone().into_primitive().tensor());
-            let (trace, _) = burn_tt::TracedInference::capture(&[&input], || {
-                let y = layer::<B>(&e, poison.clone(), &r);
-                vec![burn_tt::resolve_float_tensor(&y.into_primitive().tensor())]
-            })
+        probe_skip_from(Some(usize::MAX));
+        let want = {
+            type P = burn_tt::TtBackend;
+            let y = layer::<P>(&experts::<P>(&d), tokens::<P>(x.clone(), &d), &routing(&d));
+            bits(&y.into_data().to_vec::<f32>().unwrap())
+        };
+        probe_skip_from(None);
+        let (e, r) = (experts::<B>(&d), routing::<B>(&d));
+        let poison = tokens::<B>(vec![POISON; TOKENS * HIDDEN], &d);
+        let input = burn_tt::resolve_float_tensor(&poison.clone().into_primitive().tensor());
+        let (trace, _) = burn_tt::TracedInference::capture(&[&input], || {
+            let y = layer::<B>(&e, poison.clone(), &r);
+            vec![burn_tt::resolve_float_tensor(&y.into_primitive().tensor())]
+        })
+        .unwrap();
+        let got = trace
+            .run(vec![burn_tt::InputPayload::F32(x.clone())])
             .unwrap();
-            let got = trace
-                .run(vec![burn_tt::InputPayload::F32(x.clone())])
-                .unwrap();
-            assert_eq!(
-                bits(got[0].as_f32().unwrap()),
-                want,
-                "pages of {size} tile rows"
-            );
-        }
-        probe_page_tiles(None);
+        assert_eq!(bits(got[0].as_f32().unwrap()), want, "the replay");
         set_grouped_rows(usize::MAX);
     });
 }

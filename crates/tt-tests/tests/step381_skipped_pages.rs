@@ -1,5 +1,5 @@
 //! A grouped product's pages that hold no tokens read nothing (`docs/plans/operand-reuse.md` R1;
-//! `tensor::GroupedPages::skip`, `record::GATHER_INDEXED`'s skip word): the mover drops both
+//! `Session::matmul_grouped_skipping`, `record::GATHER_INDEXED`'s skip word): the mover drops both
 //! operands of a page whose id is the zero block, and only the table's last page, whose last row is
 //! the slot of every pick not on the card, is still read.
 //!
@@ -15,7 +15,7 @@
 //! Negative control: a used page wrongly skipped (the skip one expert early) is not its product.
 
 use tt_kernels::session::TileChoice;
-use tt_kernels::tensor::{GroupedPages, Layout, Routed};
+use tt_kernels::tensor::Routed;
 use tt_tests::backend::with_session;
 use tt_tests::grouped::{bfp8_slot, bytes, poison, product, values, weight, Shape, POISON};
 
@@ -37,13 +37,9 @@ fn check(mode: Routed, block: usize, other: usize) {
         let (pages, used) = (pid.len(), 6);
         let (ac, n) = (shape.a_cols(), shape.out_cols());
         let mut a = values(11, pages * 32 * ac);
-        let b = weight(s, &shape.b_values(23), shape.b_dims(), Layout::Interleaved);
+        let b = weight(s, &shape.b_values(23), shape.b_dims());
         let at = s.upload(&a, pages * 32, ac).unwrap();
-        let all = GroupedPages::ONE_TILE_ROW;
-        let skip = GroupedPages {
-            skip: Some(EXPERTS),
-            ..all
-        };
+        let (all, skip) = (None, Some(EXPERTS));
         let want = product(s, shape, &at, &b, &pid, all).unwrap();
         // The skipped pages' tokens, poisoned.
         a[used * 32 * ac..(pages - 1) * 32 * ac].fill(POISON);
@@ -51,7 +47,7 @@ fn check(mode: Routed, block: usize, other: usize) {
         let page = 32 * n;
         let defined = |v: &[u32]| [&v[..used * page], &v[(pages - 1) * page..]].concat();
 
-        poison(s, shape, pages, 1);
+        poison(s, shape, pages);
         let got = product(s, shape, &poisoned, &b, &pid, skip).unwrap();
         assert_eq!(
             defined(&got),
@@ -90,11 +86,8 @@ fn check(mode: Routed, block: usize, other: usize) {
         println!("MEASURE skipped pages {mode:?}: [A, B] bytes {before:?} -> {after:?}");
 
         // Negative control: expert 3's page taken as unused.
-        poison(s, shape, pages, 1);
-        let early = GroupedPages {
-            skip: Some(EXPERTS - 1),
-            ..all
-        };
+        poison(s, shape, pages);
+        let early = Some(EXPERTS - 1);
         let got = product(s, shape, &poisoned, &b, &pid, early).unwrap();
         assert_eq!(
             got[..5 * page],

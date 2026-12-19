@@ -4526,176 +4526,23 @@ pub(crate) fn matmul_routed_joined(
     })
 }
 
-/// How a grouped product's pages lie, and which of them hold work
-/// (`docs/plans/operand-reuse.md` R1 and R2; [`matmul_grouped`]).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct GroupedPages {
-    /// Tile rows a page: up to `32 tiles` picks of one expert (`route::RouteShape::page_tiles`).
-    /// Its block of `B` is read once for them all.
-    pub tiles: usize,
-    /// Pages whose id is this block or past it hold no tokens (`route::Unused::ZeroBlock`'s id, or
-    /// past it): they read nothing, neither `A` nor `B` (`record::GATHER_INDEXED`'s `skip`), and
-    /// their rows of the result are undefined. The last page, always unused, is still read and
-    /// computed as named: its last row is the slot every pick not on the card reads (a zero row
-    /// against a zero weight). `None`: every page read.
-    pub skip: Option<usize>,
-}
-
-impl GroupedPages {
-    /// Pages of one tile row, every page read: slice 9's form.
-    pub const ONE_TILE_ROW: GroupedPages = GroupedPages {
-        tiles: 1,
-        skip: None,
-    };
-}
-
-/// The most tile rows a grouped product's page takes ([`GroupedPages::tiles`]).
-pub const GROUPED_PAGE_TILES_MAX: usize = 8;
-
-/// The modelled cost of a mixture-of-experts layer's three grouped products ([`matmul_grouped`]:
-/// `gate`, `up`, `down`) on one card with pages of `tiles` tile rows ([`grouped_cost`]).
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct GroupedCost {
-    pub tiles: usize,
-    /// The table's pages, and those that hold picks were the picks spread evenly over the experts.
-    pub pages: usize,
-    pub used: usize,
-    /// GDDR bytes read: `A` and `B` of the pages read.
-    pub a_bytes: f64,
-    pub b_bytes: f64,
-    /// Modelled time of the three products, us: the slower of the card's reads and the units'
-    /// pages, every page computed, the skipped ones too.
-    pub us: f64,
-}
-
-/// Units the choice of a page's size counts on: a constant, so the cards of a mesh, each with its
-/// own harvesting, lay one table. It only weighs the sizes; any size's bits are right.
-const GROUPED_COST_UNITS: usize = 120;
-
-/// [`GroupedCost`] of `picks` picks over `experts` experts, `held` of them on this card, of
-/// `[hidden, ff]` tiles, weights `route`'s `B`, in pages of `g` tile rows: every unused page read
-/// but for `skips`. `None` where a page of that size fits no schedule.
-///
-/// The picks are taken as spread evenly: an expert's `m = picks / experts` fill `m / 32g + 1/2`
-/// pages on average (a uniform remainder), at least one. Skew fills fewer, fuller pages.
-#[allow(clippy::too_many_arguments)]
-pub fn grouped_cost(
-    picks: usize,
-    experts: usize,
-    held: usize,
-    [hidden, ff]: [usize; 2],
-    route: SrcRoute,
-    fidelity: Fidelity,
-    skips: bool,
-    g: usize,
-) -> Option<GroupedCost> {
-    let slot = |f: Option<TileFormat>| f.unwrap_or(TileFormat::FP32).slot_bytes() as f64;
-    let (a_slot, b_slot) = (slot(route.packed_a()), slot(route.packed_b()));
-    let pages = picks.div_ceil(32 * g) + held;
-    let m = picks as f64 / experts.max(1) as f64;
-    let here = (m * held as f64).ceil() as usize;
-    let used = (held as f64 * (m / (32 * g) as f64 + 0.5).max(1.0)).ceil() as usize;
-    let used = used.min(here).min(pages);
-    let read = if skips { (used + 1).min(pages) } else { pages } as f64;
-    let rounds = pages.div_ceil(GROUPED_COST_UNITS) as f64;
-    let mut cost = GroupedCost {
-        tiles: g,
-        pages,
-        used,
-        a_bytes: 0.0,
-        b_bytes: 0.0,
-        us: 0.0,
-    };
-    for ([kt, nt], times) in [([hidden, ff], 2.0), ([ff, hidden], 1.0)] {
-        // The page's schedule, as [`matmul_grouped`] takes it: its `K` chunks, and how often it
-        // reads its `A` (a column block) and its `B` (a row block).
-        let (chunks, a_reads, b_reads) = match grouped_block([g, kt, nt], route, fidelity) {
-            Some([mb, kq, nb]) => (kt.div_ceil(kq), nt.div_ceil(nb), g.div_ceil(mb)),
-            None => {
-                let [mc, kc, nc] =
-                    matmul::plan_in([g, kt, nt].map(|t| 32 * t), route, fidelity, Staging::Slots)?
-                        .tiles;
-                match kc < kt {
-                    true => (kt.div_ceil(kc), nt, g),
-                    false => (1, if mc >= g { 1 } else { nt.div_ceil(nc) }, g.div_ceil(mc)),
-                }
-            }
-        };
-        let a = (g * kt * a_reads) as f64 * a_slot;
-        let b = (kt * nt * b_reads) as f64 * b_slot;
-        let compute = chunks as f64 * BLOCK_BATCH_US
-            + (g * nt) as f64 * (kt as f64 * BLOCK_PAIR_US + chunks as f64 * BLOCK_OUTPUT_US);
-        let page = compute.max((a + b) / UNIT_READ_BYTES_PER_US);
-        cost.a_bytes += times * read * a;
-        cost.b_bytes += times * read * b;
-        cost.us += times * (read * (a + b) / CARD_READ_BYTES_PER_US).max(rounds * page);
-    }
-    Some(cost)
-}
-
-/// The tile rows a page of a chunk's route table should hold (1, 2, 4 or 8): the cheapest by
-/// [`grouped_cost`], the smaller of equals. Larger pages read an expert's weights fewer times and
-/// compute more padding; which wins depends on the picks an expert has, so on the chunk, the
-/// experts and the cards, not on the model by name (`docs/plans/operand-reuse.md` R2).
-#[allow(clippy::too_many_arguments)]
-pub fn grouped_page_tiles(
-    picks: usize,
-    experts: usize,
-    held: usize,
-    tiles: [usize; 2],
-    route: SrcRoute,
-    fidelity: Fidelity,
-    skips: bool,
-) -> usize {
-    [1, 2, 4, GROUPED_PAGE_TILES_MAX]
-        .into_iter()
-        .filter_map(|g| grouped_cost(picks, experts, held, tiles, route, fidelity, skips, g))
-        .reduce(|best, c| if c.us < best.us { c } else { best })
-        .map_or(1, |c| c.tiles)
-}
-
-/// The `[G, kq, nb]` blocks a grouped product's page of several tile rows runs in, `K` streamed on
-/// one unit ([`matmul_grouped`]); `None` for a page of one, or where none fits.
-fn grouped_block(
-    [g, kt, nt]: [usize; 3],
-    route: SrcRoute,
-    fidelity: Fidelity,
-) -> Option<[usize; 3]> {
-    if g < 2 {
-        return None;
-    }
-    block_stream_plan(
-        BlockStream::Auto,
-        [g, kt, nt],
-        1,
-        f64::INFINITY,
-        route,
-        fidelity,
-    )
-    .map(|(_, layout)| layout.tiles)
-}
-
 /// A **grouped** product (slice 9, `docs/plans/inkling-codesign-loop/slice-9-grouped-experts.md`):
-/// `a`'s rows are pages of `32 pages.tiles` rows (tokens), each routed to one expert, and page `p`
-/// is multiplied by the block of `b` that `pid`'s row `p` names on the card (an `[P, 1]` I32
-/// tensor). `Columns`: `[32 G, K] @ [K, block 32]`, a mixture-of-experts layer's `gate` or `up`
-/// for the page's expert, into page `p`'s rows of a `[P 32 G, block 32]` result. `Rows`:
-/// `[32 G, block 32] @ [block 32, N]`, its `down`, into page `p`'s rows of a `[P 32 G, N]` result.
-/// Each page is the plain product of its rows against block 0, its jobs' gathers then read the
-/// page's block ([`record::GATHER_INDEXED`], [`route_gathers`]), so a page streams its expert's
-/// weights once for all its tokens, where [`matmul_routed_rows`] streams a token's experts once a
-/// token. An index at or past `b`'s blocks stops the mover (`DOMAIN`) before it reads: a page of
-/// no tokens names a block the caller keeps zero, or any valid one (its rows are never read) --
-/// or, with [`GroupedPages::skip`], a block at or past it, and reads nothing at all
-/// (`docs/plans/operand-reuse.md` R1).
+/// `a`'s tile rows are pages, each up to 32 tokens routed to one expert, and page `p` is multiplied
+/// by the block of `b` that `pid`'s row `p` names on the card (an `[P, 1]` I32 tensor). `Columns`:
+/// `[32, K] @ [K, block 32]`, a mixture-of-experts layer's `gate` or `up` for the page's expert,
+/// into tile row `p` of a `[P 32, block 32]` result. `Rows`: `[32, block 32] @ [block 32, N]`, its
+/// `down`, into tile row `p` of a `[P 32, N]` result. Each page is the plain product of its tile
+/// row against block 0, its jobs' gathers then read the page's block
+/// ([`record::GATHER_INDEXED`], [`route_gathers`]), so a page streams its expert's weights once
+/// for all its tokens, where [`matmul_routed_rows`] streams a token's experts once a token. An
+/// index at or past `b`'s blocks stops the mover (`DOMAIN`) before it reads: a page of no tokens
+/// names a block the caller keeps zero, or any valid one (its rows are never read).
 ///
-/// A page of one tile row: its blocks `K` whole in `Dst`, `A` held across them on one unit.
-/// Of several (R2): `[G, kq, nb]` blocks with `K` streamed through L1 halves
-/// ([`crate::tile_op::matmul::Schedule::BlockStream`], one unit a page), so each of the page's
-/// column blocks reads its `B` once for all `G` tile rows. Every output tile's `K` chain is the
-/// plain product's in either form (ADR 0005), so each row of the result is its row's product
-/// whatever the page's size. `B` laid by column (`Layout::ByColumn`) is read by column in spans
-/// (`record::REF_L1_BY_COLUMN`) in both.
+/// With `skip` (`docs/plans/operand-reuse.md` R1), a page whose id is that block or past it holds
+/// no tokens (`route::Unused::ZeroBlock`'s id): it reads neither `A` nor `B`
+/// ([`record::GATHER_INDEXED`]'s skip word) and its rows of the result are undefined, its kernels
+/// run on what their slots hold. The last page, always unused, is still read and computed as named:
+/// its last row is the slot every pick not on the card reads (a zero row against a zero weight).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn matmul_grouped(
     alloc: &mut DramAlloc,
@@ -4709,25 +4556,20 @@ pub(crate) fn matmul_grouped(
     units: usize,
     idx_slot: u64,
     out: matmul::Out,
-    grouped: GroupedPages,
+    skip: Option<usize>,
 ) -> Result<Work> {
-    use crate::tile_op::matmul::{Schedule, Side};
     let edge = |packed: Option<TileFormat>| packed.map_or(Elem::F32, Elem::Packed);
     a.expect("a grouped matmul", edge(route.packed_a()))?;
     b.expect("a grouped matmul", edge(route.packed_b()))?;
     let [br, bc] = b.grid();
-    let g = grouped.tiles;
-    let pages = match g {
-        1..=GROUPED_PAGE_TILES_MAX => a.rows / (32 * g),
-        _ => 0,
-    };
+    let pages = a.rows / 32;
     let (k, n, bound) = match mode {
         Routed::Columns => (a.cols, block * 32, bc / block.max(1)),
         Routed::Rows => (block * 32, b.cols, br / block.max(1)),
     };
     if block == 0
+        || a.rows % 32 != 0
         || pages == 0
-        || a.rows % (32 * g) != 0
         || a.cols % 32 != 0
         || b.cols % 32 != 0
         || b.rows % 32 != 0
@@ -4738,9 +4580,8 @@ pub(crate) fn matmul_grouped(
         }
     {
         return Err(TensorError::Shape(format!(
-            "a grouped matmul: pages of {g} tile rows ([{}, {}]) against [{}, {}] in blocks of \
-             {block} tiles ({mode:?}): 1 to {GROUPED_PAGE_TILES_MAX} tile rows a page, whole \
-             pages of `A`, whole blocks of `B`",
+            "a grouped matmul: pages [{}, {}] against [{}, {}] in blocks of {block} tiles ({mode:?}): \
+             whole tile rows of `A`, whole blocks of `B`",
             a.rows, a.cols, b.rows, b.cols
         )));
     }
@@ -4750,55 +4591,53 @@ pub(crate) fn matmul_grouped(
             pid.elem, pid.rows, pid.cols
         )));
     }
-    if let Some(skip) = grouped.skip {
+    if let Some(skip) = skip {
         if skip == 0 || skip > bound {
             return Err(TensorError::Shape(format!(
                 "a grouped matmul skipping pages that name block {skip} or past: 1 to {bound}"
             )));
         }
     }
-    let [kt, nt] = [k / 32, n / 32];
-    // `B` laid by column is read by column (`record::REF_L1_BY_COLUMN`): each column of a block's
-    // `K` one run in GDDR and in L1, read in large pieces, where a tile a request read it before
-    // (`docs/plans/operand-reuse.md` R2).
-    let b_by_column = b.placement.layout() == Layout::ByColumn;
-    // A page of several tile rows: `[G, kq, nb]` blocks on one unit, `K` streamed.
-    let streamed = grouped_block([g, kt, nt], route, fidelity);
+    let [mt, kt, nt] = [1, k / 32, n / 32];
+    let shape = matmul::plan_in([32, k, n], route, fidelity, Staging::Slots)
+        .ok_or_else(|| TensorError::Shape(format!("[32, {k}] @ [{k}, {n}] fits no chunk")))?;
+    let [mc, kc, nc] = shape.tiles;
+    // `K` blocks that never cross one of `B`'s row blocks (`Rows`: `K` is one block, so any cut of
+    // it from 0 does not).
+    let kc = if kc < kt {
+        k_block_size(kc, route, fidelity)?
+    } else {
+        kc
+    };
     // A page's blocks all on one unit, in a row, its `A` held across them
     // (`record::GATHER_A_RESIDENT`, `K` whole): the page reads its `A` once and its block once.
     // Its blocks dealt over the units instead read its `A` once a block (slice 9's first form:
     // 18 times a page at Inkling 2 Mini's `gate`, 518 of a product's 811 MB, profile
     // `1797668322`). Pages go to units in turn, a unit's pages one after another.
-    let schedule = || -> Result<Schedule> {
-        if let Some(tiles) = streamed {
-            return Ok(Schedule::BlockStream { tiles });
-        }
-        let shape =
-            matmul::plan_in([32 * g, k, n], route, fidelity, Staging::Slots).ok_or_else(|| {
-                TensorError::Shape(format!("[{}, {k}] @ [{k}, {n}] fits no chunk", 32 * g))
-            })?;
-        let [mc, kc, nc] = shape.tiles;
-        Ok(match kc < kt {
-            // `K` blocks that never cross one of `B`'s row blocks (`Rows`: `K` is one block, so any
-            // cut of it from 0 does not).
-            true => Schedule::KBlocks {
-                k_block: k_block_size(kc, route, fidelity)?,
-            },
-            false => Schedule::Blocks {
-                block: blocks([g, nt], [mc, nc], 1),
-                cols: None,
-                staging: Staging::Slots,
-                resident_a: true,
-                allow_mop: false,
-                b_by_column,
-            },
-        })
+    let plan = crate::tile_op::matmul::Plan {
+        tiles: [mt, kt, nt],
+        m: 32,
+        block: blocks([mt, nt], [mc, nc], 1),
+        k_block: kc,
+        staging: Staging::Slots,
+        units: 1,
+        route,
+        fidelity,
+        allow_mop: false,
+        thin: 0,
+        resident_a: true,
+        col_runs: None,
+        unpack_b: false,
+        packed_a: None,
+        stream_k: false,
+        busy: Vec::new(),
+        deal: None,
+        out,
+        share: None,
     };
-    // Refused before the result is allocated; planned once a process (`matmul::plan_in`).
-    schedule()?;
     let c = DramTensor::alloc_elem(
         alloc,
-        pages * 32 * g,
+        pages * 32,
         n,
         crate::tile_op::matmul::result_elem(out),
     )?;
@@ -4809,40 +4648,20 @@ pub(crate) fn matmul_grouped(
     let mut desc = crate::graph::OpDesc::new("grouped matmul", [a, b, pid], [&c]);
     for p in 0..pages {
         let mut ra = a.tensor_ref();
-        ra.first += (p * g * a.grid()[1]) as u32;
+        ra.first += (p * a.grid()[1]) as u32;
         let mut rc = c.tensor_ref();
-        rc.first += (p * g * nt) as u32;
-        // The last page holds no tokens, and is read as it names: its last row is the slot a pick
-        // not on the card reads.
-        let skip = grouped.skip.filter(|_| p + 1 < pages);
+        rc.first += (p * nt) as u32;
         // The page's jobs as one unit's (the plan's one unit: its later blocks hold `A`), then
         // routed to its block.
-        let built = (|| {
-            let side = |at, elem| Side {
-                at,
-                transposed: false,
-                elem,
-                live_rows: false,
-            };
-            let mut op = crate::tile_op::matmul(
-                side(ra, edge(route.packed_a())),
-                side(b.tensor_ref(), edge(route.packed_b())),
-                [32 * g, k, n],
-                route,
-                fidelity,
-                false,
-                None,
-                schedule()?,
-                out,
-            )?;
-            op.results[0].layout = crate::tile_op::Layout::Tiles(rc);
-            op.jobs_described(1, Overlap::Off, 0)
-        })()
-        .and_then(|(page, tile)| {
-            let page = route_gathers(page, pid, [p, block, bound], mode, idx_slot, skip)?;
-            per_unit[p % units].extend(page.into_iter().map(|job| (p, job)));
-            Ok(tile)
-        });
+        let mut page = Vec::new();
+        let built = plan
+            .push_jobs(&mut page, [ra, b.tensor_ref(), rc], [false, false])
+            .and_then(|tile| {
+                let skip = skip.filter(|_| p + 1 < pages);
+                let page = route_gathers(page, pid, [p, block, bound], mode, idx_slot, skip)?;
+                per_unit[p % units].extend(page.into_iter().map(|job| (p, job)));
+                Ok(tile)
+            });
         match built {
             Ok(tile) => desc = desc.with_tile(tile),
             Err(e) => {
@@ -4879,8 +4698,7 @@ pub(crate) fn matmul_grouped(
 /// What a grouped product's jobs ([`matmul_grouped`]) read and write, unit by unit, with the
 /// pages' ids `pid` as the card would find them: each [`record::GATHER_INDEXED`] resolved by its
 /// index (a skipped page's to nothing), each list counted as the movers expand it
-/// ([`crate::profile_mode::OpBytes`]). The host's count of `docs/plans/operand-reuse.md` R1 and
-/// R2: a capture's own count reads every index as 0.
+/// ([`crate::profile_mode::OpBytes`]). The host's count of `docs/plans/operand-reuse.md` R1: a capture's own count reads every index as 0.
 pub(crate) fn grouped_bytes(
     jobs: &[Job],
     units: usize,
@@ -5079,7 +4897,6 @@ fn routed_row_jobs(
                 staging,
                 resident_a: false,
                 allow_mop: false,
-                b_by_column: false,
             }
         }
         Routed::Columns => {
@@ -5212,7 +5029,7 @@ fn scatter_one_row_to_row(jobs: &mut [Job], c: &DramTensor, r: usize) -> Result<
 /// Each of `jobs`' `GATHER`s as a [`record::GATHER_INDEXED`] of the block it reads (`B`'s first
 /// `k` blocks stand for the chosen ones), each job reading the index's tile into `idx_slot` before
 /// its first: see [`matmul_routed`]. With `skip`, an index at or past it reads nothing
-/// ([`GroupedPages::skip`]).
+/// ([`matmul_grouped`]).
 fn route_gathers(
     mut jobs: Vec<Job>,
     ids: &DramTensor,
@@ -14109,7 +13926,7 @@ mod tests {
                 units,
                 0,
                 crate::matmul::Out::Fp32,
-                super::GroupedPages::ONE_TILE_ROW,
+                None,
             )
             .unwrap();
             // Each indexed gather as the gather its index (any valid block) makes.
@@ -14171,181 +13988,152 @@ mod tests {
         }
     }
 
-    /// What pages of 1, 2, 4 and 8 tile rows read and compute (`docs/plans/operand-reuse.md` R1,
-    /// R2): the three products' jobs built at Inkling 2 Mini's and Qwen4's shapes on one of two
-    /// cards, each page's id as a route table of uniform and of skewed picks names it, unit by
-    /// unit (`grouped_bytes`). Run with `--nocapture` for the table.
+    /// What skipping the pages that hold no picks saves (`docs/plans/operand-reuse.md` R1): the three
+    /// products' jobs built at Inkling 2 Mini's shapes, and at twice its experts, on one of two
+    /// cards, each page's id as a route table of uniform and of skewed picks names it, counted unit
+    /// by unit (`grouped_bytes`). Beside it, R2's next design, counted and not built: runs of `W`
+    /// consecutive pages a unit, `B` read where a run's id changes. `--nocapture` prints the table.
     #[test]
-    fn grouped_page_sizes_read_what_the_cost_rule_counts() {
+    fn skipped_pages_read_no_weights() {
         use crate::matmul::{Fidelity, SrcRoute};
         use tt_isa::format::TileFormat;
         let units = 120;
         let bfp8 = Elem::Packed(TileFormat::BFP8);
         let route = SrcRoute::edges(TileFormat::FP32, TileFormat::BFP8).unwrap();
         let (hidden, ff, k) = (2304, 1152, 8);
-        for experts in [128usize, 256] {
-            let held = experts / 2;
-            for skewed in [false, true] {
-                for t in [128usize, 256, 1024] {
-                    // Each token's distinct experts; skewed, expert `e` weighted `1 / (e + 1)`, in
-                    // a shuffled order so both cards hold popular ones.
-                    let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ t as u64;
-                    let mut next = move || {
-                        x ^= x << 13;
-                        x ^= x >> 7;
-                        x ^= x << 17;
-                        (x >> 11) as f64 / (1u64 << 53) as f64
+        // A page's weights and tokens over `gate`, `up` and `down`.
+        let b_page = 3 * (hidden / 32 * ff / 32) as u64 * TileFormat::BFP8.slot_bytes();
+        let a_page = ((2 * hidden + ff) / 32) as u64 * TileFormat::FP32.slot_bytes();
+        for (held, skewed, t) in [64usize, 128]
+            .into_iter()
+            .flat_map(|h| [false, true].map(|s| (h, s)))
+            .flat_map(|(h, s)| [128usize, 256, 1024, 2048].map(|t| (h, s, t)))
+        {
+            let count = expert_picks(t, k, 2 * held, skewed);
+            let pages = (t * k).div_ceil(32) + held;
+            let mut pid: Vec<u32> = (0..held)
+                .flat_map(|e| vec![e as u32; count[e].div_ceil(32)])
+                .collect();
+            let used = pid.len();
+            assert!(used < pages, "the last page is unused");
+            pid.resize(pages, held as u32);
+            for skip in [None, Some(held)] {
+                let mut per_unit = vec![[0u64; 2]; units];
+                for (mode, times) in [(super::Routed::Columns, 2), (super::Routed::Rows, 1)] {
+                    let mut alloc = DramAlloc::new(&tt_isa::dram::Dram::FULL);
+                    let (kk, [br, bc]) = match mode {
+                        super::Routed::Columns => (hidden, [hidden, (held + 1) * ff]),
+                        super::Routed::Rows => (ff, [(held + 1) * ff, hidden]),
                     };
-                    let mut count = vec![0usize; experts];
-                    for _ in 0..t {
-                        let mut left: Vec<f64> = (0..experts)
-                            .map(|e| match skewed {
-                                false => 1.0,
-                                true => 1.0 / ((e * 37 % experts) + 1) as f64,
-                            })
-                            .collect();
-                        for _ in 0..k {
-                            let mut at = next() * left.iter().sum::<f64>();
-                            let e = (0..experts)
-                                .find(|&e| {
-                                    at -= left[e];
-                                    at < 0.0 && left[e] > 0.0
-                                })
-                                .unwrap_or_else(|| left.iter().position(|&w| w > 0.0).unwrap());
-                            count[e] += 1;
-                            left[e] = 0.0;
-                        }
+                    let b = DramTensor::alloc_elem(&mut alloc, br, bc, bfp8).unwrap();
+                    let a = DramTensor::alloc(&mut alloc, pages * 32, kk).unwrap();
+                    let ids = DramTensor::alloc_elem(&mut alloc, pages, 1, Elem::I32).unwrap();
+                    let work = super::matmul_grouped(
+                        &mut alloc,
+                        &a,
+                        &b,
+                        &ids,
+                        ff / 32,
+                        mode,
+                        route,
+                        Fidelity::HiFi2,
+                        units,
+                        0,
+                        crate::matmul::Out::Fp32,
+                        skip,
+                    )
+                    .unwrap();
+                    let counted = super::grouped_bytes(&work.jobs, units, &pid, 0);
+                    for (u, n) in per_unit.iter_mut().zip(counted) {
+                        *u = [u[0] + times * n.a, u[1] + times * n.b];
                     }
-                    let mut before = 0;
-                    for (g, skip) in [
-                        (1, None),
-                        (1, Some(held)),
-                        (2, Some(held)),
-                        (4, Some(held)),
-                        (8, Some(held)),
-                    ] {
-                        let pages = (t * k).div_ceil(32 * g) + held;
-                        let mut pid: Vec<u32> = (0..held)
-                            .flat_map(|e| vec![e as u32; count[e].div_ceil(32 * g)])
-                            .collect();
-                        let used = pid.len();
-                        assert!(used < pages, "the last page is unused");
-                        pid.resize(pages, held as u32);
-                        let mut per_unit = vec![crate::profile_mode::OpBytes::default(); units];
-                        for (mode, times) in [(super::Routed::Columns, 2), (super::Routed::Rows, 1)]
-                        {
-                            let mut alloc = DramAlloc::new(&tt_isa::dram::Dram::FULL);
-                            let (kk, [br, bc]) = match mode {
-                                super::Routed::Columns => (hidden, [hidden, (held + 1) * ff]),
-                                super::Routed::Rows => (ff, [(held + 1) * ff, hidden]),
-                            };
-                            let b = DramTensor::alloc_elem(&mut alloc, br, bc, bfp8).unwrap();
-                            let a = DramTensor::alloc(&mut alloc, pages * 32 * g, kk).unwrap();
-                            let ids =
-                                DramTensor::alloc_elem(&mut alloc, pages, 1, Elem::I32).unwrap();
-                            let work = super::matmul_grouped(
-                                &mut alloc,
-                                &a,
-                                &b,
-                                &ids,
-                                ff / 32,
-                                mode,
-                                route,
-                                Fidelity::HiFi2,
-                                units,
-                                0,
-                                crate::matmul::Out::Fp32,
-                                super::GroupedPages { tiles: g, skip },
-                            )
-                            .unwrap();
-                            for (u, n) in super::grouped_bytes(&work.jobs, units, &pid, 0)
-                                .into_iter()
-                                .enumerate()
-                            {
-                                per_unit[u].read += times * n.read;
-                                per_unit[u].a += times * n.a;
-                                per_unit[u].b += times * n.b;
-                            }
-                        }
-                        let b: u64 = per_unit.iter().map(|u| u.b).sum();
-                        let a: u64 = per_unit.iter().map(|u| u.a).sum();
-                        let max = per_unit.iter().map(|u| u.read).max().unwrap() as f64;
-                        let mean =
-                            per_unit.iter().map(|u| u.read).sum::<u64>() as f64 / units as f64;
-                        let cost = super::grouped_cost(
-                            t * k,
-                            experts,
-                            held,
-                            [hidden / 32, ff / 32],
-                            route,
-                            Fidelity::HiFi2,
-                            skip.is_some(),
-                            g,
-                        )
-                        .unwrap();
-                        if g == 1 && skip.is_none() {
-                            before = b;
-                        }
-                        println!(
-                            "experts {experts} {} c{t} G {g} skip {}: pages {pages} used {used} rows {} | MB a token: B {:.1} A {:.1} | unit max/mean {:.2} | model B {:.1} A {:.1}, {:.0} us",
-                            if skewed { "skewed " } else { "uniform" },
-                            skip.is_some(),
-                            pages * 32 * g,
-                            b as f64 / 1e6 / t as f64,
-                            a as f64 / 1e6 / t as f64,
-                            max / mean,
-                            cost.b_bytes / 1e6 / t as f64,
-                            cost.a_bytes / 1e6 / t as f64,
-                            cost.us,
-                        );
-                        // `B` once a page read (the used ones and the last, or all), twice where a page's
-                        // rows take two blocks.
-                        let reads = if skip.is_some() { used + 1 } else { pages };
-                        let block =
-                            (hidden / 32 * (ff / 32)) as u64 * TileFormat::BFP8.slot_bytes();
-                        assert_eq!(b % (reads as u64 * block), 0);
-                        if g <= 4 {
-                            assert_eq!(b, 3 * reads as u64 * block);
-                            assert!(b <= before);
-                        }
-                    }
-                    println!(
-                        "experts {experts} c{t}: the rule takes {}",
-                        super::grouped_page_tiles(
-                            t * k,
-                            experts,
-                            held,
-                            [hidden / 32, ff / 32],
-                            route,
-                            Fidelity::HiFi2,
-                            true,
-                        )
-                    );
                 }
+                let sum = per_unit
+                    .iter()
+                    .fold([0; 2], |t, u| [t[0] + u[0], t[1] + u[1]]);
+                let read = if skip.is_some() { used + 1 } else { pages } as u64;
+                assert_eq!(sum, [read * a_page, read * b_page], "once a page read");
+                let of = |u: &[u64; 2]| (u[0] + u[1]) as f64;
+                let most = per_unit.iter().map(of).fold(0.0, f64::max);
+                let mb = |v: u64| v as f64 / 1e6 / t as f64;
+                println!(
+                    "{held} experts a card, skewed {skewed}, {t} tokens, skip {}: {used} used of \
+                     {pages} pages; MB a token B {:.2} A {:.2}; a unit max / mean {:.2}",
+                    skip.is_some(),
+                    mb(sum[1]),
+                    mb(sum[0]),
+                    most / (of(&sum) / units as f64),
+                );
+            }
+            for w in 1..=4 {
+                // A run ends at a tile of ids: its pages compare ids in one index slot.
+                let runs = pid.chunks(32).flat_map(|tile| tile.chunks(w));
+                let (mut at, mut loads) = (0, 0);
+                let mut per_unit = vec![[0usize; 3]; units];
+                for (r, run) in runs.enumerate() {
+                    let mut held_id = None;
+                    for &id in run {
+                        let unit = &mut per_unit[r % units];
+                        unit[0] += 1;
+                        // A skipped page leaves `B` as it was and never counts as holding its id.
+                        if at < used || at + 1 == pages {
+                            unit[1] += 1;
+                            if held_id != Some(id) {
+                                loads += 1;
+                                unit[2] += 1;
+                            }
+                            held_id = Some(id);
+                        }
+                        at += 1;
+                    }
+                }
+                let most = |i: usize| per_unit.iter().map(|u| u[i]).max().unwrap();
+                if w == 1 {
+                    assert_eq!(loads, used + 1, "R1's own count");
+                }
+                println!(
+                    "    runs of {w}: B {:.2} MB a token; on a unit at most {} pages, {} read, {} \
+                     loads of B",
+                    (loads as u64 * b_page) as f64 / 1e6 / t as f64,
+                    most(0),
+                    most(1),
+                    most(2),
+                );
             }
         }
     }
 
-    /// The cost rule ([`super::grouped_page_tiles`]) at the chunks a prompt runs in today keeps
-    /// pages of one tile row (an expert's picks fill about one, and a larger page only computes
-    /// more padding and reads its `A` once a column block), and takes larger ones where each
-    /// expert has many picks.
-    #[test]
-    fn the_page_size_rule_follows_the_picks_an_expert_has() {
-        use crate::matmul::{Fidelity, SrcRoute};
-        use tt_isa::format::TileFormat;
-        let route = SrcRoute::edges(TileFormat::FP32, TileFormat::BFP8).unwrap();
-        let rule = |t: usize, experts: usize, held: usize| {
-            let f = Fidelity::HiFi2;
-            super::grouped_page_tiles(t * 8, experts, held, [72, 36], route, f, true)
+    /// How many of `t` tokens' `k` distinct picks each of `experts` takes, from a fixed draw:
+    /// uniform, or weighted `1 / rank` with the ranks spread over the experts.
+    fn expert_picks(t: usize, k: usize, experts: usize, skewed: bool) -> Vec<usize> {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ t as u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as f64 / (1u64 << 53) as f64
         };
-        for (experts, held) in [(128, 64), (256, 128)] {
-            for t in [128, 256, 512, 1024] {
-                assert_eq!(rule(t, experts, held), 1, "{experts} experts, {t} tokens");
+        let mut count = vec![0usize; experts];
+        for _ in 0..t {
+            let mut left: Vec<f64> = (0..experts)
+                .map(|e| match skewed {
+                    false => 1.0,
+                    true => 1.0 / ((e * 37 % experts) + 1) as f64,
+                })
+                .collect();
+            for _ in 0..k {
+                let mut at = next() * left.iter().sum::<f64>();
+                let e = (0..experts)
+                    .find(|&e| {
+                        at -= left[e];
+                        at < 0.0 && left[e] > 0.0
+                    })
+                    .unwrap_or_else(|| left.iter().position(|&w| w > 0.0).unwrap());
+                count[e] += 1;
+                left[e] = 0.0;
             }
         }
-        assert!(rule(8192, 32, 32) > 1);
-        assert!(rule(8192, 128, 128) > 1);
+        count
     }
 
     /// `step350`'s many-page shapes (12 pages on 8 units): each page's later blocks hold its `A`,
@@ -14381,7 +14169,7 @@ mod tests {
                 8,
                 0,
                 crate::matmul::Out::Fp32,
-                super::GroupedPages::ONE_TILE_ROW,
+                None,
             )
             .unwrap();
             let held = work.jobs.iter().filter(|j| super::holds_a(j)).count();

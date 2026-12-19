@@ -762,11 +762,10 @@ pub trait Engine {
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         Err(unsupported())
     }
-    /// A grouped product: `a`'s rows are pages of `a.rows / pid.rows` rows (a multiple of 32),
-    /// page `p` against the block of `b` that row `p` of `pid` names
-    /// (`tt_kernels::session::Session::matmul_grouped_pages`; slice 9), at `fidelity` or the
-    /// engine's own; pages naming `skip` or past it hold no tokens and read nothing
-    /// (`docs/plans/operand-reuse.md` R1).
+    /// A grouped product: `a`'s tile rows are pages, page `p` against the block of `b` that row
+    /// `p` of `pid` names (`tt_kernels::session::Session::matmul_grouped_skipping`; slice 9), at
+    /// `fidelity` or the engine's own; pages naming `skip` or past it hold no tokens and read
+    /// nothing (`docs/plans/operand-reuse.md` R1).
     #[allow(clippy::too_many_arguments)]
     fn matmul_grouped(
         &mut self,
@@ -782,9 +781,9 @@ pub trait Engine {
     }
     /// A chunk's route table (`tt_kernels::session::Session::route_pages`; slice 9): `ids`
     /// (`[t, k]` I32, each row's experts distinct) counting-sorted by expert into pages of up to
-    /// `32 page_tiles` picks, over `experts` experts laid out as `halves` says (two halves each
+    /// 32 picks, over `experts` experts laid out as `halves` says (two halves each
     /// closed by a zero block, which unused pages name, or plain). Four results, I32: the pages'
-    /// expert blocks `[P, 1]`, the slots' token rows and flat picks `[1, 32 G P]`, and each pick's
+    /// expert blocks `[P, 1]`, the slots' token rows and flat picks `[1, 32 P]`, and each pick's
     /// slot `[t, k]` (a pick not on this card the last slot, never used). On experts dealt by
     /// expert, each card's own.
     fn route_pages(
@@ -792,7 +791,6 @@ pub trait Engine {
         _ids: BufferId,
         _experts: usize,
         _halves: bool,
-        _page_tiles: usize,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         Err(unsupported())
     }
@@ -3035,7 +3033,7 @@ impl DramBuffers {
     }
 
     /// [`Engine::route_pages`] on a session: `ids` local to `experts` experts (`0..E`, `E` a pick
-    /// elsewhere), pages of `page_tiles` tile rows, unused pages naming `unused`'s block, then the
+    /// elsewhere), unused pages naming `unused`'s block, then the
     /// pages' ids moved past the first half's zero block where `halves_at` (the one-card halves
     /// layout: an expert at or past `h` is block `e + 1`).
     pub fn route_pages<T: tt_device::Transport>(
@@ -3045,7 +3043,6 @@ impl DramBuffers {
         experts: usize,
         unused: tt_kernels::route::Unused,
         halves_at: Option<usize>,
-        page_tiles: usize,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         use tt_kernels::route::RouteShape;
         let ti = self.get(ids)?.clone();
@@ -3054,7 +3051,6 @@ impl DramBuffers {
             k: ti.cols,
             experts,
             unused,
-            page_tiles,
         };
         let plan = match self.route_plans.entry(shape) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -3113,13 +3109,8 @@ impl DramBuffers {
             self.get(b)?.clone(),
             self.get(pid)?.clone(),
         );
-        // Pages of `a.rows / pid.rows` rows: a route table's (`route::RouteShape::page_tiles`).
-        // Anything else is refused by the product (0 tile rows a page is none of its sizes).
-        let whole = tp.rows > 0 && ta.rows % (32 * tp.rows) == 0;
-        let tiles = if whole { ta.rows / (32 * tp.rows) } else { 0 };
-        let grouped = tt_kernels::tensor::GroupedPages { tiles, skip };
         let c = s
-            .matmul_grouped_pages(&ta, &tb, &tp, block, mode, fidelity, Elem::F32, grouped)
+            .matmul_grouped_skipping(&ta, &tb, &tp, block, mode, fidelity, Elem::F32, skip)
             .map_err(TtError::from)?;
         Ok(self.insert(c))
     }
@@ -4969,30 +4960,27 @@ pub fn one_card_unused(halves: bool) -> tt_kernels::route::Unused {
     }
 }
 
-/// A chunk's route table on the device, without waiting (`Engine::route_pages`): four results,
-/// in pages of `page_tiles` tile rows.
+/// A chunk's route table on the device, without waiting (`Engine::route_pages`): four results.
 pub(crate) fn route_pages(
     device: TtDevice,
     ids: BufferId,
     experts: usize,
     halves: bool,
-    page_tiles: usize,
 ) -> Vec<(BufferId, [usize; 2])> {
     let [t, k] = dims_of(ids);
     let held = if halves { experts / 2 } else { experts };
-    let pages = (t * k).div_ceil(32 * page_tiles)
+    let pages = (t * k).div_ceil(32)
         + if halves && cards(device) >= 2 {
             held
         } else {
             experts
         };
-    let slots = 32 * page_tiles * pages;
     submit_many(
         "route_pages",
         device,
-        vec![[pages, 1], [1, slots], [1, slots], [t, k]],
+        vec![[pages, 1], [1, 32 * pages], [1, 32 * pages], [t, k]],
         move || format!("the route table of {t} tokens' {k} picks"),
-        move |engine, i| engine.route_pages(i.get(ids)?, experts, halves, page_tiles),
+        move |engine, i| engine.route_pages(i.get(ids)?, experts, halves),
     )
 }
 
@@ -5009,7 +4997,7 @@ pub(crate) fn sum_cards(device: TtDevice, a: BufferId) -> (BufferId, [usize; 2])
 }
 
 /// A grouped product on the device, without waiting (`Engine::matmul_grouped`): `a`
-/// (`[pages 32 G, K]`) page by page against the blocks of `b` that `pid` (`[pages, 1]`) names,
+/// (`[pages 32, K]`) page by page against the blocks of `b` that `pid` (`[pages, 1]`) names,
 /// pages naming `skip` or past it read nothing.
 pub(crate) fn matmul_grouped(
     device: TtDevice,
@@ -6397,7 +6385,6 @@ where
         ids: BufferId,
         experts: usize,
         halves: bool,
-        page_tiles: usize,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         let at = halves.then_some(experts / 2);
@@ -6407,7 +6394,6 @@ where
             experts,
             one_card_unused(halves),
             at,
-            page_tiles,
         )
     }
     fn scan(
@@ -7923,7 +7909,6 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         ids: BufferId,
         experts: usize,
         halves: bool,
-        page_tiles: usize,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         let bufs = &mut self.buffers;
         let at = halves.then_some(experts / 2);
@@ -7933,7 +7918,6 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
             experts,
             one_card_unused(halves),
             at,
-            page_tiles,
         )
     }
     fn scan(

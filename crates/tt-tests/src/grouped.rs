@@ -1,5 +1,5 @@
-//! What the gates of a grouped product's operand reuse share (`docs/plans/operand-reuse.md` R1 and
-//! R2; `step381`, `step382`, `step383`): its operands, its runs, and the poison that shows a skipped
+//! What the gates of a grouped product's operand reuse share (`docs/plans/operand-reuse.md`;
+//! `step381`, `step384`): its operands, its runs, and the poison that shows a skipped
 //! page's undefined rows where something reads them.
 
 use tt_device::Transport;
@@ -8,7 +8,7 @@ use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::profile_mode::OpBytes;
 use tt_kernels::session::Session;
-use tt_kernels::tensor::{DramTensor, Elem, GroupedPages, Layout, Routed};
+use tt_kernels::tensor::{DramTensor, Elem, Routed};
 
 /// `n` reproducible values in `[-1, 1)`.
 pub fn values(seed: u64, n: usize) -> Vec<f32> {
@@ -83,19 +83,11 @@ impl Shape {
     }
 }
 
-/// `v` stored as BFP8, laid as `layout`.
-pub fn weight<T: Transport>(
-    s: &mut Session<T>,
-    v: &[f32],
-    [rows, cols]: [usize; 2],
-    layout: Layout,
-) -> DramTensor {
-    s.set_column_weights(layout == Layout::ByColumn).unwrap();
+/// `v` stored as BFP8.
+pub fn weight<T: Transport>(s: &mut Session<T>, v: &[f32], [rows, cols]: [usize; 2]) -> DramTensor {
     let f = s.upload(v, rows, cols).unwrap();
     let w = s.store_bfp(&f, BfpFormat::Bfp8).unwrap();
     s.free(f).unwrap();
-    s.set_column_weights(false).unwrap();
-    assert_eq!(w.placement.layout(), layout, "stored as asked");
     w
 }
 
@@ -106,13 +98,13 @@ pub fn product<T: Transport>(
     a: &DramTensor,
     b: &DramTensor,
     pid: &[u32],
-    pages: GroupedPages,
+    skip: Option<usize>,
 ) -> Result<Vec<u32>, String> {
     let ids = s.upload_bits(pid, pid.len(), 1, Elem::I32).unwrap();
     let (block, mode) = (shape.block, shape.mode);
     let f = Fidelity::HiFi2;
     let c = s
-        .matmul_grouped_pages(a, b, &ids, block, mode, f, Elem::F32, pages)
+        .matmul_grouped_skipping(a, b, &ids, block, mode, f, Elem::F32, skip)
         .map_err(|e| e.to_string())?;
     let got = s.download(&c).map_err(|e| e.to_string())?;
     s.free(c).unwrap();
@@ -127,13 +119,13 @@ pub fn bytes<T: Transport>(
     a: &DramTensor,
     b: &DramTensor,
     pid: &[u32],
-    pages: GroupedPages,
+    skip: Option<usize>,
 ) -> Vec<OpBytes> {
     let ids = s.upload_bits(pid, pid.len(), 1, Elem::I32).unwrap();
     let (block, mode) = (shape.block, shape.mode);
     let f = Fidelity::HiFi2;
     let n = s
-        .matmul_grouped_bytes(a, b, &ids, block, mode, f, pages, pid)
+        .matmul_grouped_bytes(a, b, &ids, block, mode, f, skip, pid)
         .unwrap();
     s.free(ids).unwrap();
     n
@@ -146,16 +138,15 @@ pub const POISON: f32 = 1e30;
 /// Leave [`POISON`] or more where a skipped page's rows could come from: in every unit's operand,
 /// `Dst` and result slots (a product of the same shape over it, every page read), and in the GDDR
 /// the next result takes (a tensor of its size, freed).
-pub fn poison<T: Transport>(s: &mut Session<T>, shape: Shape, pages: usize, tiles: usize) {
+pub fn poison<T: Transport>(s: &mut Session<T>, shape: Shape, pages: usize) {
     let [rows, cols] = shape.b_dims();
-    let (a_rows, a_cols) = (pages * 32 * tiles, shape.a_cols());
+    let (a_rows, a_cols) = (pages * 32, shape.a_cols());
     let a = s
         .upload(&vec![POISON; a_rows * a_cols], a_rows, a_cols)
         .unwrap();
     let ones = vec![1.0; rows * cols];
-    let b = weight(s, &ones, [rows, cols], Layout::Interleaved);
-    let all = GroupedPages { tiles, skip: None };
-    let out = product(s, shape, &a, &b, &vec![0; pages], all).unwrap();
+    let b = weight(s, &ones, [rows, cols]);
+    let out = product(s, shape, &a, &b, &vec![0; pages], None).unwrap();
     assert!(
         out.iter().all(|&x| f32::from_bits(x) >= POISON),
         "the poison took"

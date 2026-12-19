@@ -780,7 +780,6 @@ fn sim_chips_factory(
             ids: burn_tt::BufferId,
             experts: usize,
             halves: bool,
-            page_tiles: usize,
         ) -> Result<Vec<(burn_tt::BufferId, [usize; 2])>, TtError> {
             self.buffers.route_pages(
                 &mut self.session,
@@ -788,7 +787,6 @@ fn sim_chips_factory(
                 experts,
                 burn_tt::one_card_unused(halves),
                 halves.then_some(experts / 2),
-                page_tiles,
             )
         }
         fn scan(

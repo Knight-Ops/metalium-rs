@@ -51,10 +51,6 @@ pub enum Schedule {
         staging: Staging,
         resident_a: bool,
         allow_mop: bool,
-        /// `B` laid by column taken into L1 by column ([`Mma::b_by_column`]) though `A` is not
-        /// packed: a grouped product's pages (`tensor::matmul_grouped`,
-        /// `docs/plans/operand-reuse.md` R2).
-        b_by_column: bool,
     },
     /// One output tile a job, `K` in blocks of `k_block`, each block's partial through the
     /// result in GDDR ([`Combine::GddrPartials`]).
@@ -155,15 +151,7 @@ pub fn matmul(
             packed: packed.is_some(),
             b_by_column: !b.transposed
                 && b.at.col_tiles != 0
-                && (packed.is_some()
-                    || matches!(
-                        schedule,
-                        Schedule::BlockStream { .. }
-                            | Schedule::Blocks {
-                                b_by_column: true,
-                                ..
-                            }
-                    )),
+                && (packed.is_some() || matches!(schedule, Schedule::BlockStream { .. })),
             b_runs: b_runs(&b, unpack_b, packed.is_some(), &schedule, [k, n]),
             kt: k.div_ceil(32),
             schedule,
@@ -730,7 +718,6 @@ impl Plan {
                 staging: self.staging,
                 resident_a: self.resident_a,
                 allow_mop: self.allow_mop,
-                b_by_column: false,
             }
         };
         let elem = |f: Option<TileFormat>| f.map_or(Elem::F32, Elem::Packed);

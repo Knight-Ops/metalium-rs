@@ -379,16 +379,6 @@ pub fn set_grouped_rows(rows: usize) {
     GROUPED_ROWS_NOW.store(rows, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// `0`: the cost rule's (`burn_tt::grouped_page_tiles`).
-static PAGE_TILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Set the tile rows a page of [`grouped_experts`] holds (`None`: the cost rule's), process-wide,
-/// for gates that compare sizes.
-#[doc(hidden)]
-pub fn probe_page_tiles(tiles: Option<usize>) {
-    PAGE_TILES.store(tiles.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
-}
-
 /// `0`: the layout's zero block; `usize::MAX`: none.
 static SKIP_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -403,8 +393,8 @@ pub fn probe_skip_from(block: Option<usize>) {
 
 /// A prompt chunk's routed experts **grouped by expert** (slice 9,
 /// `docs/plans/inkling-codesign-loop/slice-9-grouped-experts.md`; ADR 0008's performance contract):
-/// the card counts each expert's picks and lays them in pages of up to `32 G`
-/// (`burn_tt::route_pages`, `G` by `burn_tt::grouped_page_tiles`); each page gathers its tokens' rows of `x` and streams its expert's
+/// the card counts each expert's picks and lays them in pages of up to 32
+/// (`burn_tt::route_pages`); each page gathers its tokens' rows of `x` and streams its expert's
 /// `gate`, `up` and `down` once for them all (`burn_tt::matmul_grouped`), where the routed form
 /// streams a token's 8 experts once a token. `down` writes each pick's own partial (its weight
 /// applied before, as the routed form's); a token's partials are then added in its picks' order,
@@ -419,7 +409,7 @@ pub fn grouped_experts<B: Backend>(
     act: &dyn Fn(Tensor<B, 2>, Tensor<B, 2>) -> Tensor<B, 2>,
 ) -> Option<Tensor<B, 2>> {
     use burn_tt::Routed;
-    let [t, hidden] = x.dims();
+    let [t, _] = x.dims();
     let (k, ff) = (routing.k(), layout.ff);
     if ff % 32 != 0 || x.dtype() != DType::F32 {
         return None;
@@ -430,20 +420,7 @@ pub fn grouped_experts<B: Backend>(
     let dev = x.device();
     let section = |name| burn_tt::profile::section::<B>(&dev, name);
     let s = section("dispatch");
-    let page_tiles = match PAGE_TILES.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => {
-            let (e, halves) = (layout.experts, layout.halves);
-            burn_tt::grouped_page_tiles(t * k, e, halves, cards, [hidden, ff])
-        }
-        g => g,
-    };
-    let pages = burn_tt::route_pages(
-        &routing.ids,
-        layout.experts,
-        layout.halves,
-        cards,
-        page_tiles,
-    )?;
+    let pages = burn_tt::route_pages(&routing.ids, layout.experts, layout.halves, cards)?;
     // Pages that hold no picks read nothing, where the layout has a zero block to tell them by.
     let unused = match SKIP_FROM.load(std::sync::atomic::Ordering::Relaxed) {
         0 => pages.unused,

@@ -5149,15 +5149,15 @@ pub fn matmul_routed<B: burn_backend::Backend>(
     ))
 }
 
-/// A chunk's route table on the card (slice 9, `Session::route_pages`): the pages of up to
-/// `32 page_tiles` picks each, every page one expert's, that [`matmul_grouped`] reads.
+/// A chunk's route table on the card (slice 9, `Session::route_pages`): the pages of up to 32
+/// picks each, every page one expert's, that [`matmul_grouped`] reads.
 #[derive(Clone, Debug)]
 pub struct Pages<B: burn_backend::Backend> {
     /// `[P, 1]`: each page's expert block, a grouped product's `pid`.
     pub ids: burn_tensor::Tensor<B, 2, burn_tensor::Int>,
-    /// `[32 G P]`, `G` the tile rows a page: each slot's token row (an unused slot's, 0).
+    /// `[32 P]`: each slot's token row (an unused slot's, 0).
     pub rows: burn_tensor::Tensor<B, 1, burn_tensor::Int>,
-    /// `[32 G P]`: each slot's flat pick `token k + j` (an unused slot's, `t k`: the caller's zero
+    /// `[32 P]`: each slot's flat pick `token k + j` (an unused slot's, `t k`: the caller's zero
     /// weight past the picks).
     pub picks: burn_tensor::Tensor<B, 1, burn_tensor::Int>,
     /// `[t, k]`: each pick's slot; a pick not on this card the last slot, which no pick takes.
@@ -5167,50 +5167,16 @@ pub struct Pages<B: burn_backend::Backend> {
     pub unused: Option<usize>,
 }
 
-/// The tile rows a page of [`route_pages`]' table should hold for `picks` picks over `experts`
-/// experts of `[hidden, ff]` elements, laid out as `halves` says over `cards` cards: the cheapest
-/// of 1, 2, 4 and 8 by bytes read and tiles computed (`tt_kernels::tensor::grouped_page_tiles`),
-/// weighed at the performance contract's BFP8 weights and HiFi2. Any size is right; this one is
-/// chosen before the products' operands exist, from shapes alone, so every card lays one table.
-pub fn grouped_page_tiles(
-    picks: usize,
-    experts: usize,
-    halves: bool,
-    cards: usize,
-    dims: [usize; 2],
-) -> usize {
-    use tt_isa::format::TileFormat;
-    let held = if halves && cards >= 2 {
-        experts / 2
-    } else {
-        experts
-    };
-    let Some(route) = tt_kernels::matmul::SrcRoute::edges(TileFormat::FP32, TileFormat::BFP8)
-    else {
-        return 1;
-    };
-    tt_kernels::tensor::grouped_page_tiles(
-        picks,
-        experts,
-        held,
-        dims.map(|d| d.div_ceil(32)),
-        route,
-        tt_kernels::matmul::Fidelity::HiFi2,
-        halves,
-    )
-}
-
 /// The route table of a chunk's picks `ids` (`[t, k]` I32 on the card, each row's experts
 /// distinct) over `experts` experts laid out as `halves` says ([`Pages`]): counting-sorted by
 /// expert on the card, exact. On experts dealt by expert over `cards` cards (2, the expert
-/// matrices' `tp::cards_of`), each card's table of its own. Pages of `page_tiles` tile rows
-/// (1, 2, 4 or 8). `None` where the backend is not the card's.
+/// matrices' `tp::cards_of`), each card's table of its own. `None` where the backend is not the
+/// card's.
 pub fn route_pages<B: burn_backend::Backend>(
     ids: &burn_tensor::Tensor<B, 2, burn_tensor::Int>,
     experts: usize,
     halves: bool,
     cards: usize,
-    page_tiles: usize,
 ) -> Option<Pages<B>> {
     use burn_tensor::{Int, Tensor};
     use std::any::{Any, TypeId};
@@ -5226,8 +5192,8 @@ pub fn route_pages<B: burn_backend::Backend>(
     } else {
         experts
     };
-    let p = (t * k).div_ceil(32 * page_tiles) + held;
-    let n = 32 * page_tiles * p;
+    let p = (t * k).div_ceil(32) + held;
+    let n = 32 * p;
     let shapes = [[p, 1], [1, n], [1, n], [t, k]];
     // The zero block past a card's own half, or on one card the second half's.
     let unused = halves.then_some(if cards >= 2 { held } else { experts + 1 });
@@ -5257,7 +5223,7 @@ pub fn route_pages<B: burn_backend::Backend>(
                 let ids = Tensor::<crate::TtBackend, 2, Int>::from_primitive(
                     h.get_int_tensor::<crate::TtBackend>(ids),
                 );
-                let pages = route_pages(&ids, experts, halves, cards, page_tiles)
+                let pages = route_pages(&ids, experts, halves, cards)
                     .expect("a route table the stream took");
                 let made = [
                     pages.ids,
@@ -5287,7 +5253,7 @@ pub fn route_pages<B: burn_backend::Backend>(
     let device = ti.device;
     let _op = crate::report::enter("route_pages", true);
     let di = plain_dram(&ti);
-    let made = crate::server::route_pages(device, di.buffer.id, experts, halves, page_tiles);
+    let made = crate::server::route_pages(device, di.buffer.id, experts, halves);
     crate::report::made(true);
     let v: Vec<Tensor<B, 2, Int>> = made
         .into_iter()
@@ -5364,10 +5330,10 @@ pub fn sum_cards<B: burn_backend::Backend>(
 }
 
 /// A grouped product on the card as one op (`Session::matmul_grouped`; slice 9,
-/// `docs/plans/inkling-codesign-loop/slice-9-grouped-experts.md`): `a`'s rows are pages of `32 G`
-/// tokens (`a`'s rows over `pid`'s) routed to one expert, and page `p` is multiplied by the block of
-/// `b` that row `p` of `pid` (I32 `[pages, 1]`) names on the card: `Columns`, `[pages 32 G, K] @
-/// [K, block 32]` (a mixture-of-experts layer's `gate`/`up`); `Rows`, `[pages 32 G, block 32] @
+/// `docs/plans/inkling-codesign-loop/slice-9-grouped-experts.md`): `a`'s tile rows are pages of up
+/// to 32 tokens routed to one expert, and page `p` is multiplied by the block of
+/// `b` that row `p` of `pid` (I32 `[pages, 1]`) names on the card: `Columns`, `[pages 32, K] @
+/// [K, block 32]` (a mixture-of-experts layer's `gate`/`up`); `Rows`, `[pages 32, block 32] @
 /// [block 32, N]` (its `down`). Each page streams its expert's block once. Pages naming `skip`
 /// ([`Pages::unused`]) hold no tokens: they read nothing and their rows are undefined, but the last
 /// page's, which are computed (`docs/plans/operand-reuse.md` R1). Under the performance contract
@@ -5393,8 +5359,7 @@ pub fn matmul_grouped<B: burn_backend::Backend>(
     let ([ar, ac], [br, bc], [pr, _]) = (a.dims(), b.dims(), pid.dims());
     let fits = ar % 32 == 0
         && ar > 0
-        && pr > 0
-        && ar % (32 * pr) == 0
+        && pr * 32 >= ar
         && block > 0
         && match mode {
             tt_kernels::tensor::Routed::Columns => br == ac && bc % (32 * block) == 0,

@@ -3885,7 +3885,6 @@ where
         ids: BufferId,
         experts: usize,
         halves: bool,
-        page_tiles: usize,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         if !halves || experts % 2 != 0 {
             return Err(TtError::unsupported(format!(
@@ -3906,7 +3905,6 @@ where
                 held,
                 tt_kernels::route::Unused::ZeroBlock,
                 None,
-                page_tiles,
             ) {
                 Ok(p) => r[c] = p,
                 Err(e) => {
