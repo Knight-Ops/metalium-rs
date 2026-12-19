@@ -45,7 +45,7 @@ ms, 68%, at 151 GB/s), none 500 us or more. The levers: fewer runs a step (fusio
 cost, the reads for the bytes and the rate. **Reading only a card's routed blocks** (today an id it does not hold reads
 its zero block from GDDR): the busiest card's 5.06 of 8 blocks saves ~1.16 GB a step, ~5.2 ms at today's data rate
 (~8%), 2.4 ms at 487 GB/s; B's indexed read would test the id and supply a local zero tile instead (sized, not built).
-The head's 1.88 GB for a 0.93 GB BF16 table is unexplained (an F32 copy or a second read): check before sizing.
+The head's 1.88 GB for a 0.93 GB BF16 table is unexplained: not an F32 copy (the plan's `unembed` rule keeps the loaded BF16 table, `quant::Apply` skips F32 rules), so a second read or the gather's own overhead; check before sizing.
 
 Results against the table:
 - **Qwen4 40 layers, two cards, 256-row chunks, prefill-q6 against main (dummy plans, 2026-12-18; no card; `plan40q6`
