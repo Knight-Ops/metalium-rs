@@ -671,3 +671,147 @@ So the streaming rate is near the card's. What is slow is everything around the 
 So the 2x is mostly not movement. On Inkling the movement levers are the head's format (~2-3 ms) and the experts'
 entry size (~1-1.5 ms). On Qwen4 they are tails and the router's unit count (~3-5 ms). The rest of decode's
 "slow bytes" is the fixed cost of small runs.
+
+## 11. Small product runs: where the 25-39 µs goes (phase 2, 2026-12-19)
+
+§10's headline: product runs under 4 MB take ~29 ms of Inkling's step (1,094 runs, 0.55 GB) and ~22 ms of Qwen4's
+(520 runs, 0.81 GB). That is ~25-39 µs a run, against §3's ~11 µs of run overhead.
+
+**Sources:**
+- Profiles `1797655780` and `1797630001`, `ops.tsv`: Ops detail, each run's slowest unit, medians over samples.
+- The summaries' products and push tables.
+- `ops.tsv`'s phases partition the span: barrier, control (launch, CB, poke), B's pair start, fetch and
+  read-ahead, data, kernels and writer. In Ops detail, data is the span less the rest: B's reads and gathers,
+  including waits for credit.
+- T1's push time lies inside data and kernels.
+
+### 11.1 The span by phase
+
+Small weight-product runs (no attention or delta rule), mean µs a run:
+
+| Runs | n | Pairs | Units | Entries a unit | Span | Barrier | Control | B start (pair start, fetch, read-ahead) | Data | Kernels (drain after B's last entry) | Writer (NC's write and acks) | T1 pushing (inside data + kernels) |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| Inkling, one pair | 95 | 1.0 | 71 | 4.3 | **15.5** | 5.7 | 1.1 | 0.8 | 5.4 | 1.6 | 1.0 | 4.1 |
+| Inkling, 2+ pairs | 235 | 2.7 | 21 | 26.6 | **28.8** | 3.0 | 2.9 | 1.5 | 14.8 | 4.1 | 2.4 | 12.9 |
+| Qwen4, one pair | 9 | 1.0 | 120 | 1.1 | **19.8** | 4.8 | 1.4 | 0.6 | 11.1 | 1.3 | 0.7 | 13.9 |
+| Qwen4, 2+ pairs | 26 | 4.5 | 36 | 6.3 | **42.9** | 2.1 | 7.1 | 2.9 | 20.8 | 6.4 | 2.8 | 19.4 |
+
+**Fit over Inkling's 330 runs:** span = 12.0 µs + 0.16 µs × entries a unit + **5.4 µs × pairs**.
+
+**What the parts are:**
+
+| Part | Size | Evidence |
+|---|---|---|
+| **Run overhead** (barrier, control, B start) | ~7.5 µs (one pair); §3's levers | The barrier includes waiting for the slowest unit |
+| **First-read latency** | **~2 µs** | 72-unit runs reading 4 entries a unit (4.2 KB, nothing read ahead): data 3.4 µs, span 9.8 |
+| **K loop** | **0.11-0.17 µs a BFP8 tile a unit** (6-10 GB/s a unit) even with the weights in L1 | Read-ahead runs: `tt_l2_clip + float_matmul` on 32 units, 76 tiles a unit, the slowest unit pushes 8.5 µs; `float_matmul` on 96 units, 13.3 µs. T1 pushes at 90-340 cycles a word against the runner's 3.3, so it is not push-bound: it waits on a full FIFO behind unpack and math. On few units the K loop is the span |
+| **Pipeline drain** (kernels after B's last entry) | 1.3-6.4 µs | Grows with pairs |
+| **Writer** | 0.7-2.8 µs | — |
+| **Each extra pair** | **~5.4 µs** | The fit. These are the glue ops already fused into the product's run (M2's and H's ground) |
+| **Profile image cost** | ~2.3 µs a run of the above | Stamps ~1.5 µs a run and no split barriers ~0.8 µs a run (§2): shipped spans are that much shorter |
+
+**The largest single class is products on few units**, whose output is one to four column tiles:
+
+| Model | Runs on ≤ 8 units a step | Time | Share of small-product time |
+|---|--:|--:|---|
+| Inkling | **456** | **13.5 ms** | Almost half of the 29 ms |
+| Qwen4 | **240** | **7.0 ms** | — |
+
+Inkling's few-unit runs:
+
+| Run | Units | Runs a step | µs a run | ms a step | What it is |
+|---|--:|--:|--:|--:|---|
+| `float_matmul + tt_softmax` | 1 | 120 | 36.8 | 4.4 | `attention_residual`'s scores: the query against the block states, K = 2,304 on one unit, 72 F32 tiles (0.32 MB) |
+| `row_products + sigmoid + float_add` (the router) | 4 | 48 | 50.7 | 2.4 | 128 experts = 4 column tiles, 2.41 MB F32 |
+| `topk/pick_normalize + matmul_routed ×2` | 1 | 48 | 42.3 | 2.0 | — |
+| Controller down products | 2-3 | 96 | 18 | 1.7 | — |
+| `tt_l2_clip + float_select + float_matmul` (bias) | 2 | 48 | 35.4 | 1.7 | — |
+
+Qwen4's few-unit runs:
+
+| Run | Units | Runs a step | µs a run | ms a step | What it is |
+|---|--:|--:|--:|--:|---|
+| Hyper-connection `input_mix_weight_down` | 8 | 90 | 43 | 3.9 | Width 8,192 to the low rank, 2.63 MB |
+| Router `row_products` | 8 | 40 | 38.5 | 1.5 | — |
+| `shared_expert_gate` | 1 | 40 | 26 | 1.05 | One F32 column |
+
+**Lever S, skinny products spread over units (split K).**
+- It reads the reduction dimension on many units and sums the partials.
+- That sum crosses units. Today it costs a run (about 12 µs), unless the partials are reduced inside the run.
+- Estimate, each few-unit run held to a many-unit run's span (15 µs + 5 µs a further pair + bytes at 400 GB/s):
+  - Inkling: **1.1-4.5 ms**.
+  - Qwen4: **0-1.2 ms**.
+  - The low ends charge the extra reduction run.
+- Overlap: Qwen4's router is also §10's 1.1 ms. Count it once.
+- Contract: a split K changes the sum order, so it is performance contract only (ADR 0008). The exception is a
+  fixed partial order that reproduces today's, which `row_products`'s F32 router sums would need under the
+  reference contract.
+
+### 11.2 Horizontal merges: products that could share a run
+
+**Qwen already merges.** Qwen3.5/Qwen4 concatenate at load (`Qwen35::prepared`): `q|k|v`; the linear attention's
+`in_proj` (qkv, z, b, a); and the MLPs' `gate|up`.
+
+**Inkling does not merge.** Its products per visit, with their A operand:
+
+| Visit kind (visits a step) | Products and their A | Runs today | Merge |
+|---|---|---|---|
+| Sliding, ungated (19) | `wq_du`, `wk_dv`, `wv_dv`, `wr_du`, `gate_attn`, all from **the same normed h** (`q_in = k_in = v_in`) | q 24.8 µs (96 units), k 23.0 (32 units), v 19.2 (32), r 12.3 (13). `gate_attn` already rides the attention's run | **Concatenate q\|k\|v\|r at load**: one product on 96 units. −3 runs a visit, and k\|v's K loop spread from 32 units to 96 |
+| Gated (24) and full (8; 4 of them gated) | q, k, v from different inputs (message gates; `attn_queries` mixes). `wr_du` and `gate_attn` still from `q_in` | As above | **q\|r concatenated** (same A) in every visit. k and v **issued together** with q (below) |
+| Gated (24): the four message gates | Each gate is: `z = [rms(x); rms(m_i)]`, then `down`, then `forget\|gain` from z. The three attention gates take **different A** (each `m_i`) and are independent chains | 5 runs a gate: rms+rms 19.5 µs, rms 14.1, cat 8.7, down 17.9 (3 units), F\|G + tanh chain 37.0 (72 units). So 15 runs for three gates | **Issue the three chains together**: 5 runs instead of 15 |
+| Every visit: the router | `gate` from `flat` (F32 `row_products`) | 4 units, 50.7 µs | Nothing shares its A: lever S |
+
+**Issuing independent chains together needs no concatenation.**
+- A run already holds independent products on the same units as successive pairs. The F|G pair of each gate is
+  one run today.
+- Today's runs follow program order: the q clip, which needs a barrier, sits before the k product.
+- Reordering the model code (all of a level's products first, then their epilogues), or a capture-time list
+  scheduler that hoists ops by dependency level, puts k and v in q's run and the three gates' chains in step.
+- A removed run saves its overhead: ~7.5 µs in the profile image, ~5-6 µs shipped. The pairs stay.
+- Concatenation saves the same runs, and also spreads the smaller matrices over the large one's units.
+
+**Estimates, ms a step** (5-8 µs a removed run, pairs kept):
+
+| Merge | Runs a step | Inkling ms | Qwen4 ms | Blocks and notes |
+|---|--:|--:|--:|---|
+| Inkling q\|k\|v\|r concatenated (19 ungated sliding visits) | −57 | 0.3-0.5 (+0.3-0.4 from k\|v on 96 units) | — | Formats: all four are `stored`, so none blocks. **Dtypes:** q and r are cast to F32 after the product, k and v are not. A merged product emits one dtype, so emit F32 and cast k\|v down. Check that the packer's rounding equals the cast's, else performance contract only. Epilogues differ by column range (q: scale and per-head clip; k: conv and clip; v: conv and unit norm; r: scale and the rel clip); after a column split they stay separate ops, as today |
+| Inkling q\|r (the other 29 visits) and k, v issued with q | −29 −58 | 0.4-0.7 | — | As above |
+| Inkling: the three attention gates' chains issued together | −240 (−168 net of R3's `cat` runs) | **0.8-1.3** | — | None: no weight changes. The mlp gate has no partner |
+| Qwen4: `shared_expert_gate` (one F32 column, 1 unit, 26 µs, A = x) issued with the router or the shared expert | −40 | — | **0.8-1.0** | Concatenating it into the shared `gate\|up` is blocked by format (F32 against the shared expert's BFP8). Merging into the router's `row_products` (both F32, A = h, `[hidden, experts + 1]`) changes its arithmetic from the Matrix Unit's F32 to the SFPU's: performance contract. Issuing it earlier needs neither |
+| Qwen4: the hyper-connection `inject` with `down` (both A = xn) | 0 | — | ~0.1 (a pair) | `inject` already shares a run with the streams' mean |
+| **Total** | | **~1.5-2.9** | **~0.8-1.1** | |
+
+### 11.3 All levers, ms a step
+
+Estimates. Overlapping rows are noted; do not add them blindly.
+
+| Lever | § | Inkling | Qwen4 | Contract | Overlaps |
+|---|---|--:|--:|---|---|
+| M2: glue chains between products as one run | 9 | 1.2-1.5 | **5.4-6.5** | Bit for bit (Q7's chain fuser) | Removes pairs H and S would count |
+| S: skinny products over many units (split K) | 11.1 | **1.1-4.5** | 0-1.2 | Performance, unless the order is kept | Qwen4's router with §10 |
+| Head stored as loaded (BF16, not F32) | 10 | **~2.2** | — | Bit for bit | **In flight** (`fix/inkling-bf16-tables`) |
+| Merges: issue independent chains together, concatenate same-A weights | 11.2 | **1.5-2.9** | 0.8-1.1 | Bit for bit (issue order); concatenation per the dtype note | The gates' `cat` runs with R3 |
+| R3: `cat` as a list of views | 9 | 1.8-2.2 | 0.15-0.18 | Bit for bit | Above |
+| A + B + H: run and pair overhead in firmware | 3 | 1.4-2.4 | 1.6-2.7 | Bit for bit | Shrinks as runs go (§9) |
+| Qwen4's tails: deals that end together | 10 | 0.4 | **2.2** | Schedule only | — |
+| R1: zero strides and tile-aligned views | 9 | 0.03 | 1.5-1.7 | Bit for bit | — |
+| Big runs' rate to 400 GB/s | 10 | ~0.1 | 1.5 | — | — |
+| Routed experts' larger read entries | 10 | 0.8-1.5 | — | Bit for bit | R2's row-tile record |
+| Qwen4's router on more units | 10 | — | 1.1 | As S | S |
+
+**The order this suggests:**
+- **Inkling:**
+  1. The head (in flight).
+  2. Merges and issue order, and R3, together: ~3-4 ms, bit for bit, mostly model code and the capture.
+  3. S on `attention_residual`'s one-unit scores (120 runs, 4.4 ms).
+  4. A + B + H.
+  5. M2.
+  6. The experts' entries.
+- **Qwen4:**
+  1. M2 (the hyper-connection glue).
+  2. Tails.
+  3. A + B + H.
+  4. R1.
+  5. The rate to 400.
+  6. S on the hyper-connection's `down` and the router.
+  7. The shared gate's issue order.
