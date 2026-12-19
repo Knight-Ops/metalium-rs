@@ -103,6 +103,10 @@ A BF16 `A` is now no slower than an FP32 one at any `m`, so native BF16 arithmet
 - [ ] **The BFP4 `gate|up` option** misses tt-metal's floors on the 1.7B (top-1 86.6%, PCC 0.93); it is recorded only. Judge it again on the W5 model.
 
 ### W2. Prefill: sharded activations and 2-D operand multicast
+- [ ] **Row layout for row-routed activations** ([row-layout.md](row-layout.md), spec 2026-12-19, awaiting the
+  owner's approval; no card time until approved). Movement-only ops are 37% of Inkling's 128-row chunk and 49% of
+  Qwen4's, read as 64 B face rows at ~30 GB/s. Row-indexed steps (MoE dispatch and combine, band bias) cost 0.73-0.91 ms
+  a token, more than M2's whole budget. Phase 0 (tiles from rows on the core) goes first.
 - [ ] **A probe.** `[2048,2048]@[2048,16384]` and `[2048,8192]@[8192,2048]` on a grid rectangle (8x8, 8x12, 10x12), BF16-HiFi2 and BF16 x BFP8 LoFi:
   - `A` multicast along rows and `B` down columns from one sender per strip (`WRITE_L1_MCAST`, credit-gated);
   - uniform blocks, a unit running one job fewer where they do not divide the grid;
