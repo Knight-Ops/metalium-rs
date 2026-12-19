@@ -815,3 +815,166 @@ Estimates. Overlapping rows are noted; do not add them blindly.
   5. The rate to 400.
   6. S on the hyper-connection's `down` and the router.
   7. The shared gate's issue order.
+
+## 12. A structural floor for decode: weights streamed, activations handed on (phase 2, 2026-12-19)
+
+**The idea.** In decode, weights do not depend on activations. Only the activation rows (a few KB) form the
+dependency chain. The structure:
+- Every unit streams the weights of its next several ops into L1 continuously.
+- The activation hops between units on credits.
+- Its floor is max(bytes ÷ ~450 GB/s, the chain's hops × the handoff + the compute that must follow each hop).
+
+All figures are host estimates from the profiles and plans above.
+
+### 12.1 The two terms
+
+**The chain today is the run count.**
+- In the Qwen4 dump (`levels.py` over `barriers-1.tsv`), the longest chain of dependent runs equals the kept runs:
+  258 levels for 258 runs. Every kept barrier is on the critical path under today's per-unit program order.
+- Today's chain is therefore **~61 hops a Qwen4 layer and ~51 an Inkling visit**.
+- After M2 and R3 (§9) it is ~26 a layer and ~38 a visit.
+- The plan has no op-level dependency graph (`step_64.json` rows carry no inputs). The dump has only cross-unit
+  edges, so an order-free chain cannot be computed from the data at hand.
+
+**The irreducible chain, counted from the model code.** One hop is a reduction or an all-gather that crosses units.
+
+| Inkling visit (gated) | Hops |
+|---|--:|
+| Block-residual mix: scores, then softmax and mix | 2 |
+| Three message gates in parallel: rms, `down`, `forget\|gain` | 3 |
+| Input norm | 1 |
+| q\|k\|v\|r product | 1 |
+| Clips | 1 |
+| K/V write | 1 |
+| Bias | 2 |
+| Attention: QK, softmax, PV | 3 |
+| `o` | 1 |
+| Residual norm | 1 |
+| MLP mix | 2 |
+| MLP gate | 3 |
+| MLP norm | 1 |
+| Router and top-k | 2 |
+| Experts: `gate\|up`, `down`, combine | 3 |
+| The cards' exchange | 1 |
+| **Total** | **~28** (~22 ungated) |
+
+| Qwen4 layer | Hops |
+|---|--:|
+| Hyper read: norm, `down`, `up`, mean | 4 |
+| Mixer: `in_proj`, conv/norm, delta rule (or attention's 3), `o` | ~5 |
+| MLP hyper read | 4 |
+| Router | 2 |
+| Experts | 3 |
+| Exchange | 1 |
+| **Total** | **~19** |
+
+**What a hop costs.**
+- A credited handoff: **1.81 µs** (H8, `1793200301`, 64-byte page).
+- A barrier on the same units: **2.66 µs**.
+- An activation row is 4.6 KB (Inkling BF16 `[1, 2,304]`), written by NC into the consumer's L1: 2-3 µs a hop.
+- §3's NC→B pair handoff inside a run (writer wait 1.0-2.4 µs) is the same order.
+
+**Compute that must follow each hop.**
+- A product cannot start its K loop before its activation lands, even with the weights in L1.
+- A unit's slice costs ~90 cycles a tile (T8, dataflow-compiler.md) to 0.11-0.17 µs a BFP8 tile (§11, the push
+  stamps), so 0.07-0.17 µs a tile.
+- **Inkling:** ~132 MB a visit a card over 120 units ≈ 1,000 tiles a unit, so 70-170 µs a visit is on the chain.
+- **Qwen4:** ~84 MB a layer a card, 46-112 µs a layer.
+
+**The floors, ms a step.** The two terms overlap, so the floor is the larger.
+
+| Model | Bytes a card | Bytes ÷ 450 GB/s | Chain: hops × 2-3 µs | Chain: K loops after arrival | Chain total | **Floor** |
+|---|---|--:|--:|--:|--:|--:|
+| Inkling, today's bytes | 8.27 GB (plan) | 18.4 | 48 visits × ~25 → 2.4-3.6 | 3.4-8.2 | 5.8-11.8 | **18.4** |
+| Inkling, head as BF16 (in flight) | 7.33 GB | 16.3 | same | same | 5.8-11.8 | **16.3** |
+| Inkling, the cards splitting the weights rather than each reading them (the step's quoted floor 8.84 ms at 512 GB/s ≈ 4.5 GB) | ~4.5 GB | 10.0 | 2.4-3.6 | 1.9-4.5 | 4.3-8.1 | **~10** |
+| Qwen4, whole model, two cards (floor 6.61 ms at 512 ≈ 3.4 GB a card) | ~3.4 GB | 7.5 | 40 × 19 → 1.5-2.3 | 1.8-4.5 | 3.3-6.8 | **~7.5** |
+
+- **On these numbers the structure is bytes-bound, not latency-bound,** even at 3 µs a hop and the slow K loop.
+- **Open question this raises for Inkling.** Card 0 reads full-size `wq` (9.16 MB a visit) and 79 MB of experts a
+  visit, more than the eight selected experts' 67.7 MB at BFP8. So the two cards appear to read the same weights.
+  Splitting them is worth up to ~6 ms of floor. To check in the TP plan before a structural build.
+
+### 12.2 What exists today: cross-run weight prefetch
+
+**It exists, one pair deep.**
+- B issues the next pair's first reader chunk ahead (`READ_AHEAD`, `ahead_bytes`).
+- Busy units prefetch the next job's `B` (the "busy-unit prefetch", fixed and adopted 2026-10-21).
+- Capacity is not the limit: the second ring and the trace arena gave nothing (`TT_PREFETCH_SECOND`, failed-approaches).
+
+**How much of the weights it already covers:**
+- **Inkling:** 556 of the covered window's 613 MB of products' `B` is read ahead (91%). Routed experts are not
+  counted as `B`, and their ids come from the router, so they cannot be read ahead today.
+- **Qwen4:** 95 of 800 MB (12%; the 558 MB head is not read ahead).
+
+**What more prefetch would hide in small product runs:**
+
+| Model | Small product runs a step | Time | Weights already read ahead | Weights read in their own spans | Upper bound on what more prefetch hides | T1 pushing (the K loop) inside them |
+|---|--:|--:|--:|--:|--:|--:|
+| Inkling | 1,046 | 28.5 ms | **1.30 GB (70%)** | 0.55 GB | **≤ 6.1 ms** | 11.7 ms |
+| Qwen4 | 350 | 12.9 ms | 0.05 GB | 0.74 GB | **≤ 3.0 ms** | 6.3 ms |
+
+- The bound counts each read at first-read latency (2 µs) plus bytes at 10 GB/s a unit, capped by the data phase.
+- It is an upper bound: the first chunk is often read ahead already.
+- **Prefetch is not what small products wait on.** Inkling's small products already have 70% of their weights in
+  L1 and still take 28.5 ms. They wait on the K loop after the activation arrives, and on per-run and per-pair
+  fixed costs (§11).
+
+### 12.3 The gap
+
+| Step | Inkling (two cards) | Qwen4 (two cards) |
+|---|--:|--:|
+| Today, host-timed | 56.7 ms | 57.5-58.7 ms |
+| Every incremental lever in §3 and §9-§11 (~15-20 ms each, overlaps removed roughly) | **~37-42 ms** | **~38-43 ms** |
+| Structural floor, today's bytes | 16-18 ms | ~7.5 ms |
+| Structural floor, weights split across the cards | **~10 ms** | ~7.5 ms |
+
+**Plainly: the incremental path stalls near ~40 ms.** The structural floor is ~8-10 ms per model (16-18 ms on
+Inkling if both cards keep reading the same weights). The 4-5x between them is per-op fixed cost and the
+activation chain serialised behind whole runs:
+- ~2,450 runs × (7.5 µs overhead + ~5 µs a further pair);
+- few-unit K loops.
+
+It is not bandwidth.
+
+**Earlier attempts and why they stopped. None tested this structure:**
+- **H4 / X6, edge credits instead of barriers** (deleted 2026-11-28):
+  - 1.7B +0.03-0.06 ms; 1.7B batch 32 +10%; Qwen3.5-4B decode +0.5%.
+  - Credits replaced barriers but kept every op's pairs, launches and CB setup. Per-op fixed cost stayed, and a
+    credit costs 0.7x a barrier.
+- **Megakernels row** (dataflow-compiler.md, external research): "our traces already have no launch gaps, so
+  their gains are mostly ours already (H4)". That verdict, and H4/H5/H10's "barriers, small ops and idle units do
+  not bind", is **scoped to the 1.7B** (tile-sized entries, 64-96 units, few ops a layer; the review's own words).
+  Inkling and Qwen4 run 2,450 runs a step where the 1.7B ran a few hundred. The retry condition holds.
+- **H5, spatial pipelining** (F6.4): +0.17-0.23 ms at batch 1, because reads beside the slowest units slowed them.
+  It moved ops to units, not weights ahead of activations.
+- **K-chain handoff between two units** (`TT_STREAM_HANDOFF`): GDDR-bound.
+- **Layer sub-traces and folded layers:** trace size, not structure.
+
+### 12.4 The smallest experiment
+
+**A chain of dependent M = 1 products as one persistent list a unit, against today's trace of the same chain.**
+
+**Setup.** N = 8 products of 2,304 × 2,304 BFP8, each A the previous output: 45 MB, 0.1 ms at 450 GB/s. Then a
+second form with a norm between each (one more reduction hop).
+
+**The persistent form, per unit:**
+- **B streams** every product's weight slice into an L1 ring, independent of activations.
+- **The math waits** on an activation credit, runs its slice (N split: each unit owns columns), and NC multicasts
+  its output columns to every unit.
+- **A counter** (a barrier-shaped arrival count, 2.66 µs measured) gates the next product.
+- **Predicted:** max(0.1 ms bytes, 8 × (2-3 µs hop + ~1 µs K loop at 10 tiles a unit)) ≈ 24-32 µs chain.
+  Bytes-bound at ~100 µs.
+- **Today's trace:** 8 runs × ~25-40 µs ≈ 0.2-0.3 ms.
+
+**Gates:**
+1. ttsim for correctness. Same bits as the trace, with each unit's sum order unchanged. A negative control:
+   withhold one credit and the chain must stall, refused by name.
+2. Card 0 for time, as an `all` job: hand-made lists are first-silicon entries under the lock rules.
+
+**Kill:**
+- The chain takes more than 1.3x the larger term.
+- Or a hop costs more than 5 µs. Then 25 hops a visit would put Inkling's chain above its bytes.
+
+**Next if it holds.** One Inkling ungated sliding visit's attention half (mix, norm, q|k|v|r, clips, `o`) in the
+same form.
