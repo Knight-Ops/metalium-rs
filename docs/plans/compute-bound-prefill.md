@@ -22,6 +22,19 @@ the "four layers x10" estimates. Factors multiply: today's time is the floor x f
 | 4. The floor: weights once a visit a chunk at 487 GB/s, or FLOPs at 332 TFLOPS (HiFi2), whichever is larger | two cards, BFP8: 19.1 GB a card, 39.2 ms a chunk; 8,192 tokens 0.63 s at 512 rows, 0.16 s at 2,048 (13,000-52,000 tokens/s) | two cards, BFP8 (the profile's): 27.5 GB a card, 56.4 ms a chunk; 8,192 tokens 3.61 s at 128 rows, 0.90 s at 512 (2,300-9,100 tokens/s). One card, BFP4: 29.0 GB, 3.81 / 0.95 s | `roofline.py`'s `prefill_floors` (derived, not measured) |
 | 5. L1-resident intermediates: a fused op's intermediate kept in L1, not written to GDDR and read back | <= ~15% of a chunk (6.15 GB written, ~27 ms at 128 rows) | <= ~8% (15.4 GB written a card, ~68 ms) | sized by probe 1, the host edge census of the dummy plan; ranked by its result. Dependency-only sync was measured and killed: 1.3-1.6% (Qwen4) and 1.5-1.6% (Inkling), runs `1797650470` and `1797651069` ([streaming-prefill.md](../completed-plans/streaming-prefill.md), closed) |
 
+**The bar (owner, 2026-12-19): M2, an 8,192-token prefill in <= 3 s, is "the bare minimum"** for Qwen4 and Inkling;
+decode is held to 90-95% of GDDR bandwidth at batch 1. New models wait until both models meet both. Every result is
+reported against M2 as well as the factors; the real 8k run is the first honest M2 reading.
+
+**Inkling's decode line (two cards, BFP8 experts dealt by id, performance contract; `roofline.py`'s `moe_decode` at
+487 GB/s, ~1k context):** a step must read 1.62 GB of experts (a card's mean share of 48 visits x 8 blocks; 2.06 GB on
+the busiest card, 5.06 of a visit's 8) plus 2.62 GB of the rest (projections and controllers BFP8, the router F32, the
+head BF16, KV 0.20 GB), and 48 Ethernet rounds (0.13 ms): **floor 8.84 ms a step (busiest card 9.72 ms)**, so 90-95%
+of bandwidth is a step of ~9.3-9.8 ms (10.2-10.8 on the busiest card). At 8k context the floor is 9.32 ms (KV 0.44 GB).
+Today every card reads all 8 blocks a visit (an id it does not hold reads its zero block): 3.25 GB, 12.17 ms as read.
+**Measured: 56.7 ms a step** (D1's B arm, host-timed on `Tt`, runs 1797643352-1797646457; Step(64) 62.5 ms on the card
+in profile `1797651069`): **6.4x the floor** (5.8x the busiest card's).
+
 Results against the table:
 - **Qwen4 40 layers, two cards, 256-row chunks, prefill-q6 against main (dummy plans, 2026-12-18; no card; `plan40q6`
   ae5639c1 + prefill-q6 against `plan40` 422cf512):** the chunk trace's program restores 1.57 M (1.60 GB) -> 37,490
