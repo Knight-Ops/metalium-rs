@@ -220,21 +220,42 @@ Refusals:
 - **Inkling `Chunk{256,8448}`** on `88a53ca0`: needs 60.2 MB on channel 0. Main captures it, with 60 MB on its
   busiest unit: at the edge.
 
-**T-S, segmented streams (host only, first).** A replay already queues one `CALL` a unit:
+**The program store has the same wall.** `Session::store_program_words` also takes one contiguous block on channel
+`u % 8` (`alloc_on`). Qwen4 c256's unit 0 holds 26.6 MB of program store beside its 33.7 MB stream (the Qwen4
+session's review of #108).
+
+**T-S, segmented streams and program stores (host only, first).** A replay queues one `CALL` a unit today:
 `[CALL, channel, offset, count, generation_base, barrier_base]`. T-S changes the storage:
-- A unit's stream is stored as segments of at most a fixed size (say 8 MB, a whole number of 64-entry chunks), each
-  on any channel with room.
-- The replay queues the unit's segments' `CALL`s as one list of several entries, in order. The firmware already runs
-  a list of `CALL`s.
-- The host carries the generation base across segments, counting each segment's launches at capture.
-- A segment ends between ops, so no `PAIR_CALL` section is split. Sections are encoded relative to their own segment
-  (`trace::encode_region`).
+- **Segment size.** A unit's stream is stored as segments of at most a fixed size: say 8 MB, a whole number of
+  64-entry chunks.
+- **Program store.** It is segmented the same way. A restore names its source in each entry (a plain `READ` on B,
+  `enqueue_program_restore`), so the restore lists just point into the right segment. No firmware change.
+- **Placement.** Segments start on channel `u % 8` and walk the channels round-robin. Largest-hole-first is only the
+  fallback when the round-robin channel has no room. The capture reports each channel's segment count, beside the
+  free map PR #101 prints.
+- **No NoC constraint.** B reads the segments on NoC0. SYS-1419's rule (each GDDR endpoint owned by one NoC, for NC's
+  writes on NoC1) does not constrain where they go.
+- **One list a segment.** B runs a `CALL` only as a list of its own: `run_list_at` takes it when `count == 1`, and a
+  `CALL` anywhere else is refused (`tt-firmware` `mover.rs` ~2125). So the replay queues each segment's `CALL` as its
+  own list, in order. Each `CALL` takes its generation base and barrier base from its own entry (`call(..., head[4],
+  head[5])`), so B needs no change.
+- **Generation base.** The host carries it across segments, counting each segment's launches at capture.
+- **Segment boundaries.** A segment ends between ops, so no `PAIR_CALL` section is split. Sections are encoded
+  relative to their own segment (`trace::encode_region`).
+- **Verify first** (step391, before anything relies on it): B runs several `CALL` lists for a unit back to back,
+  each with its own generation base. That includes a 3-segment case whose segment 2 starts with a `PAIR_CALL`
+  section (NC's peer `CALL` follows B's per segment).
 
 Effects:
-- **The contiguity wall goes.** The cap becomes §1's total-GDDR line.
-- **Cost.** At 8 MB segments and 60 MB a unit, a replay's list grows by 7 entries a unit: ~0.2 us each over the BAR,
-  in one enqueue. A replay's issue is 100.4 us today for 120 units (scoreboard, `replay_start`).
-- **Channel 0.** Segments spread over all channels, so channel 0 no longer holds 15 whole streams, and its
+- **The contiguity wall goes,** for streams and program stores both. The cap becomes the card's total free GDDR
+  (§1, and §9's open question for Qwen4 at 8k).
+- **Cost.**
+  - Each segment is one more list a unit a replay: one entry plus 3 posted writes, ~1.1 us over the BAR.
+  - At 8 MB segments and 60 MB a unit that is 7 more lists, ~8 us a unit. Issued unit by unit as today, ~1 ms more
+    for 120 units against today's 100.4 us replay issue (scoreboard, `replay_start`). That is ~0.1% of a 1,024-row
+    chunk.
+  - Lists use 8 of a unit's 16 queue slots (`QUEUE_LEN`). A replay already waits for slots as a list does.
+- **Channel 0.** Segments spread over every channel. Channel 0 no longer holds 15 whole streams, so its
   fragmentation stops mattering.
 
 ## 5. Predictions
@@ -400,7 +421,7 @@ Each total is `chunks x max(card, host)`. The card's time a chunk is 114 ms + ro
 | 256 | 6.1 s | ~6,500 s | ~300 s | 32 x max(0.19, 0.46 + 0.05 DMA) = **16.3 s** | ~166 s |
 | 1,024 | 3.4 s | ~1,630 s | ~74 s | 8 x max(0.42, 0.46 + 0.10 DMA) = **4.5 s** | ~65 s |
 | 2,048 | **2.9 s** | ~820 s | ~37 s | 4 x max(0.73, 0.46 + 0.13 DMA) = **2.9 s** | ~48 s (list bytes) |
-| Host a chunk | ~100 us (one replay) | 204 s | 9.2 s | 0.46 s + DMA | 0.46 s + 0.45 s + list bytes |
+| Host a chunk | ~0.1-1 ms (one replay, a list a segment) | 204 s | 9.2 s | 0.46 s + DMA | 0.46 s + 0.45 s + list bytes |
 | Needs the records? | yes | yes | yes | **yes**: without them c1k is 21 GB of lists a chunk (~2 s of DMA) | yes |
 
 What the table says:
@@ -422,7 +443,7 @@ Qwen4 has the same shape: an 85 ms fixed part, and ~7.4 k traced ops (eager not 
 | 10-90 min trace builds | removed | removed | shrink with entries; build time is not a target (owner) |
 | Dynamic MoE pages | yes | yes | with a count read at run time (PR #106) |
 | **Entries a row** | **kept**: eager sends the same lists every chunk | **kept** | removed |
-| Host time a chunk | 204 s today; >= 0.9 s at 25 us an op | 204 s today; 0.46 s at 25 us an op | ~100 us |
+| Host time a chunk | 204 s today; >= 0.9 s at 25 us an op | 204 s today; 0.46 s at 25 us an op | ~0.1-1 ms |
 | Drains and program misses | in the loop (42 k drains a chunk today) | in the loop unless planned | planned away at capture |
 
 ### 6.6 Recommendation: option B
@@ -430,7 +451,7 @@ Qwen4 has the same shape: an 85 ms fixed part, and ~7.4 k traced ops (eager not 
 1. **Records come first under every option.** Eager and A.5 send the same lists the trace stores. Without records,
    a 1,024-row chunk is 21 GB of lists a chunk.
 2. **B's fixed part is the card's alone.** With PR #106's `P` it gives 3.4 s at c1k and **2.9 s at c2k for 8k tokens
-   on Inkling**. The host's cost is ~100 us a chunk.
+   on Inkling**. The host's cost is ~0.1-1 ms a chunk.
 3. **A.5 reaches the same 2.9 s only at c2k, and only if every op builds in ~25 us.**
    - That is 440x under today's measured 11.1 ms. It means a template cache for every op kind, `Place` planned ahead,
      and no drains.
@@ -478,6 +499,9 @@ numbers from step390-step399 (the Inkling session has step380-389): T0 `step390_
 
 ### T0. The exact census, and what can be looped (host only, no firmware)
 
+Run before T2 as well as before T3, on current main. #99 and R1 change the mix of list kinds, so T2's targets are
+taken from T0's numbers, not from §2's.
+
 - **Build.**
   - `OpBytes::count` gains a histogram by entry op word: plain entries and record headers.
   - A loopability pass over each unit's stream, like `space_report_layers`. It finds the longest runs of
@@ -493,12 +517,14 @@ numbers from step390-step399 (the Inkling session has step380-389): T0 `step390_
 ### T-S. Segmented streams (host only)
 
 - **Build.**
-  - `store_stream` places a unit's stream as segments of <= 8 MB, on channels with room.
-  - The replay queues one `CALL` a segment in one list.
-  - The generation base carries across segments.
+  - `store_stream` and `store_program_words` place a unit's stream and its program store as segments of <= 8 MB,
+    starting on `u % 8` and walking the channels round-robin. Largest hole first is only the fallback.
+  - Per-channel segment counts are reported.
+  - The replay queues one `CALL` list a segment, in order, and the generation base carries across segments.
 - **Oracle.** The trace digest, and every word the movers run, equal the unsegmented trace's. Tokens are identical.
-- **ttsim gate.** A trace forced into 3 segments on 3 channels replays bit for bit against one segment. Negative
-  control: a wrong generation base on segment 2 must fail its kernel generation check.
+- **ttsim gate (step391).** A trace forced into 3 segments on 3 channels replays bit for bit against one segment,
+  with segment 2 starting with a `PAIR_CALL` section and the program store split too. Negative control: a wrong
+  generation base on segment 2 must fail its kernel generation check.
 - **Predicted.**
   - Qwen4 `Chunk{1024,4096}` and Inkling `Chunk{512,8448}` capture on the dummy device.
   - Replay time is unchanged within 0.5%.
@@ -541,9 +567,11 @@ numbers from step390-step399 (the Inkling session has step380-389): T0 `step390_
   - Inkling at 8,448: 630 k entries a row become ~118 k after row-layout's phases, or ~150 k without them.
   - Qwen4: 253 k become ~32 k (its repacks are 62% of its slope).
   - Qwen4 `Chunk{2048,4096}` fits, at 1.7 GB a card.
-- **Kill line.** Either is a kill:
+- **Kill line.** It is judged at the largest chunk each side fits, not at a fixed chunk: D1 level 2 was killed on
+  time at a fixed chunk. Any one of these is a kill:
   - under 50% of the predicted entries removed on the dummy plan;
-  - prefill slower at the same chunk.
+  - prefill at T2's largest chunk no faster than today's best chunk;
+  - more than 1% slower than today at the same chunk.
 
 ### T3. Section loops in tile ops (the host emits `LOOP`)
 
@@ -568,6 +596,11 @@ Report beside the factor table and M2:
 Q0's budget gate takes the new numbers as its budget.
 
 ## 9. Open questions
+
+- **Qwen4's free GDDR at 8,192 context.** With T-S the cap is the card's total free GDDR, not channel 0's largest
+  hole. Not yet measured: what is free for a chunk trace after the weights, the KV and QSA caches and both cards'
+  `Step` traces. The 10.4 GB in §1 is at cache 4,096. A dummy plan at 8,192 with the free map printed answers it
+  (T-S's report).
 
 - **Qwen4 at 8,192 context.** The plans are at 4,096. QSA's entries a key at 8k are not measured.
 - **Inkling's room at 8k.** The 16.2 GB is an upper bound that leaves other buffers out (row-layout §2.3).
