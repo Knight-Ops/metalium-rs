@@ -33,11 +33,12 @@ pub const SOURCE: &str = env!("TT_KERNELS_SOURCE");
 /// what the card builds, so it must find the card's choices under the card's fingerprint. Nor are
 /// the card lock's (`tt-lock.sh` sets which cards a job holds: a run under one card's lock and one
 /// under both build the same products), a stall's dump (stderr, read only when a run has stalled),
+/// how the host records a segmented trace's replay (`ProgramCache::settle`: the same trace either way),
 /// or a benchmark's counts of repetitions (samples, prefills, new tokens: how many times traces
 /// already built are run). What changes the traces built beside a measured one (the cache's
 /// length, its chunks, the decode steps' lengths, the topology) stays a knob: whether a candidate
 /// fits a unit's program cache depends on them.
-const NOT_KNOBS: [&str; 21] = [
+const NOT_KNOBS: [&str; 23] = [
     "TT_CACHE",
     "TT_CACHE_DIR",
     "TT_BLOCK_CHOICES",
@@ -56,6 +57,8 @@ const NOT_KNOBS: [&str; 21] = [
     "TT_LOCK_CARD",
     "TT_LOCK_PCI",
     "TT_STALL_DUMP",
+    "TT_PROBE_REPLAY_WALK",
+    "TT_CHECK_REPLAY_RECORDS",
     "TT_GEN_SAMPLES",
     "TT_GEN_PREFILLS",
     "TT_GEN_NEW",
@@ -209,11 +212,13 @@ mod tests {
         assert_eq!(with(&[("TT_SILICON_DEVICE", "1")]), base);
         assert_eq!(with(&[("TT_CACHE_DIR", "/elsewhere")]), base);
         assert_eq!(with(&[("TT_PROBE_TRACE_DIGEST", "1")]), base);
-        // The card lock's, a stall's dump and a benchmark's repetition counts.
+        // The card lock's, a stall's dump, how replays are recorded and a benchmark's repetition counts.
         let runner = [
             ("TT_LOCK_CARD", "all"),
             ("TT_LOCK_PCI", "0000:01:00.0 0000:02:00.0"),
             ("TT_STALL_DUMP", "1"),
+            ("TT_PROBE_REPLAY_WALK", "1"),
+            ("TT_CHECK_REPLAY_RECORDS", "1"),
             ("TT_GEN_SAMPLES", "1"),
             ("TT_GEN_PREFILLS", "3"),
             ("TT_GEN_NEW", "32"),
