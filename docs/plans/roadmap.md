@@ -713,6 +713,8 @@ Plan, verdicts and gates: [kernel-ceiling-and-l2-graph.md](kernel-ceiling-and-l2
     the block residual: 1,016 tokens in 19.03 s, -33.4%);
     the 8K-token target (2-3 s) needs chunks of hundreds of rows, so a trace that does not grow with rows
     ([inkling-codesign-loop.md](inkling-codesign-loop.md)).
+  - [ ] **Grouped experts' unused pages skipped: the prefill gain** ([operand-reuse.md](operand-reuse.md) R1; built, its
+    gates passed on card 0, `1797717840`): time both models' prefill before and after.
   - [ ] **Inkling's decode on two cards (90.9 ms, ~6 ms floor):** op count and fixed costs; a full profile first
     ([serving.md](serving.md) next steps 2, [inkling-speed.md](inkling-speed.md)).
   - [ ] **A mesh trace whose exchanges outgrow one loaded list is refused by a panic cascade** (2026-12-04,

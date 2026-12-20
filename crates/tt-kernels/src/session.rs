@@ -12706,6 +12706,80 @@ impl<T: Transport> Session<T> {
         fidelity: Fidelity,
         out_elem: tensor::Elem,
     ) -> Result<DramTensor, TensorError> {
+        self.matmul_grouped_skipping(a, b, pid, block, mode, fidelity, out_elem, None)
+    }
+
+    /// [`Session::matmul_grouped`] with the pages that name block `skip` or past it taken to hold
+    /// no tokens (`docs/plans/operand-reuse.md` R1): they read nothing and their rows are
+    /// undefined, but the last page's (the slot a pick not on the card reads).
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_grouped_skipping(
+        &mut self,
+        a: &DramTensor,
+        b: &DramTensor,
+        pid: &DramTensor,
+        block: usize,
+        mode: tensor::Routed,
+        fidelity: Fidelity,
+        out_elem: tensor::Elem,
+        skip: Option<usize>,
+    ) -> Result<DramTensor, TensorError> {
+        let (tensor::Work { out: c, jobs, desc }, units, _) =
+            self.grouped_work(a, b, pid, block, mode, fidelity, out_elem, skip)?;
+        // Every page as run, padding tokens included: `[32, K] @ [K, N]` a page, `K` `A`'s columns
+        // and `N` the result's in both modes.
+        self.note_flops(2 * a.rows as u64 * a.cols as u64 * c.cols as u64);
+        match self.submit_jobs_on(jobs, desc, units, RESET_BUDGET) {
+            Ok(()) => {
+                c.set_pad(tensor::Pad::Undefined);
+                Ok(c)
+            }
+            Err(e) => {
+                if let Ok(d) = self.dram_state() {
+                    d.alloc.free(&c.placement);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// What [`Session::matmul_grouped_skipping`] would read and write, unit by unit, were the pages'
+    /// ids `pid_values` (one a page, as the card finds them): its jobs built and not run, each
+    /// indexed gather resolved by its page's id (`tensor::grouped_bytes`). The host's count of
+    /// `docs/plans/operand-reuse.md` R1; a capture's own (`profile_mode::OpBytes`) reads
+    /// every id as 0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_grouped_bytes(
+        &mut self,
+        a: &DramTensor,
+        b: &DramTensor,
+        pid: &DramTensor,
+        block: usize,
+        mode: tensor::Routed,
+        fidelity: Fidelity,
+        skip: Option<usize>,
+        pid_values: &[u32],
+    ) -> Result<Vec<crate::profile_mode::OpBytes>, TensorError> {
+        let (work, units, slot) =
+            self.grouped_work(a, b, pid, block, mode, fidelity, tensor::Elem::F32, skip)?;
+        let bytes = tensor::grouped_bytes(&work.jobs, units, pid_values, slot);
+        self.dram_state()?.alloc.free(&work.out.placement);
+        Ok(bytes)
+    }
+
+    /// A grouped product's work, its units and the indices' slot, not submitted.
+    #[allow(clippy::too_many_arguments)]
+    fn grouped_work(
+        &mut self,
+        a: &DramTensor,
+        b: &DramTensor,
+        pid: &DramTensor,
+        block: usize,
+        mode: tensor::Routed,
+        fidelity: Fidelity,
+        out_elem: tensor::Elem,
+        skip: Option<usize>,
+    ) -> Result<(tensor::Work, usize, u64), TensorError> {
         let out = match out_elem {
             tensor::Elem::F32 => crate::matmul::Out::Fp32,
             tensor::Elem::BF16 => tensor::bf16_result(),
@@ -12747,6 +12821,7 @@ impl<T: Transport> Session<T> {
                 units,
                 slot,
                 out,
+                skip,
             )
         });
         crate::l1::set_arena_end(arena_was);
@@ -12758,22 +12833,7 @@ impl<T: Transport> Session<T> {
             top: planned.top.max(end),
             need: planned.need + tt_isa::dm::TILE_SLOT,
         });
-        let tensor::Work { out: c, jobs, desc } = work?;
-        // Every page as run, padding tokens included: `[32, K] @ [K, N]` a page, `K` `A`'s columns
-        // and `N` the result's in both modes.
-        self.note_flops(2 * a.rows as u64 * a.cols as u64 * c.cols as u64);
-        match self.submit_jobs_on(jobs, desc, units, RESET_BUDGET) {
-            Ok(()) => {
-                c.set_pad(tensor::Pad::Undefined);
-                Ok(c)
-            }
-            Err(e) => {
-                if let Ok(d) = self.dram_state() {
-                    d.alloc.free(&c.placement);
-                }
-                Err(e)
-            }
-        }
+        Ok((work?, units, slot))
     }
 
     #[allow(clippy::too_many_arguments)]
