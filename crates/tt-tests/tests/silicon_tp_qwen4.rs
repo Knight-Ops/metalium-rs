@@ -389,8 +389,8 @@ fn the_whole_model_as_two_stages_agrees_with_transformers() {
 /// Fills the reference cache with the rows the whole-model gates read, ~17 minutes of every core
 /// (2026-12-20), so that a card run does not compute them while it holds the cards. Opens no card.
 #[test]
-#[ignore = "host only, pretrained weights: cargo test -p tt-tests --release --features tt-tests/silicon \
-            --test silicon_tp_qwen4 the_reference_rows_are_cached -- --ignored"]
+#[ignore = "host only, pretrained weights: cargo test -p tt-tests --release --test silicon_tp_qwen4 \
+            the_reference_rows_are_cached -- --ignored --exact"]
 fn the_reference_rows_are_cached() {
     let layers = QWEN4_35B_A3B.mixer.layers;
     let rows = emulated_rows(layers, burn_tt::Numerics::Performance);
