@@ -8258,6 +8258,19 @@ impl<T: Transport> Session<T> {
             r.program_store_bytes += f.program_store_bytes;
             r.programs_max = r.programs_max.max(f.programs);
         }
+        if let Some(t) = self.traces.get(&id.0) {
+            for ut in t.units.iter().flatten() {
+                let channels = ut
+                    .calls
+                    .iter()
+                    .map(|c| c[0])
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len();
+                r.pieced_units += usize::from(channels > 1);
+                r.channels_max = r.channels_max.max(channels);
+                r.store_pieces_max = r.store_pieces_max.max(ut.program_store.len());
+            }
+        }
         r.digest = streams.map(|mut d| {
             let _span = crate::startup::span(crate::startup::Stage::Digest);
             if let Some(t) = self.traces.get(&id.0) {
