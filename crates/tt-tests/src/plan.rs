@@ -298,6 +298,55 @@ impl CostModel {
     }
 }
 
+/// The trace's GDDR bytes by who wrote them (`read`, each [first read in an op, read again]) and by
+/// who reads them after.
+fn traffic_json(rows: &[OpRow]) -> serde_json::Value {
+    use serde_json::json;
+    use tt_kernels::profile_mode::traffic::{Source, Traffic};
+    let mut all = Traffic::default();
+    rows.iter().for_each(|r| all.add(&r.traffic));
+    let parts = |p: &[(&str, u64)]| -> Vec<serde_json::Value> {
+        p.iter()
+            .map(|(what, bytes)| json!({"what": what, "bytes": bytes}))
+            .collect()
+    };
+    let read: Vec<serde_json::Value> = Source::ALL
+        .iter()
+        .map(|&s| json!({"from": s.name(), "bytes": all.read[s as usize]}))
+        .collect();
+    json!({
+        "read": read,
+        "picked_made": all.picked_made,
+        "picked_constant": all.picked_constant,
+        "summary": parts(&all.summary()),
+        "again": parts(&all.again_parts()),
+        "written": parts(&all.written_parts()),
+    })
+}
+
+/// The trace's ops, estimate and GDDR bytes by kind of layer (`burn_tt::profile::layer`), with how
+/// many of that kind this run and the whole model have. Empty where no op names its layer.
+fn layers_json(rows: &[OpRow]) -> serde_json::Value {
+    use tt_kernels::profile_mode::layers;
+    if rows.iter().all(|r| layers::of(&r.section).is_none()) {
+        return serde_json::json!([]);
+    }
+    type Sum = (usize, usize, u64, f64, u64);
+    let mut by: std::collections::BTreeMap<&str, Sum> = Default::default();
+    for r in rows {
+        let (kind, here, of) = layers::of(&r.section).unwrap_or(("once a replay", 1, 1));
+        let s = by.entry(kind).or_insert((here, of, 0, 0.0, 0));
+        s.2 += 1;
+        s.3 += r.est_us;
+        s.4 += r.gddr_read + r.gddr_write;
+    }
+    by.iter()
+        .map(|(kind, (here, of, ops, est_us, gddr))| {
+            serde_json::json!({"kind": kind, "here": here, "of": of, "ops": ops, "est_us": est_us, "gddr": gddr})
+        })
+        .collect()
+}
+
 /// A trace's op rows charged to the model code's sections (`burn_tt::profile::section`), costliest
 /// estimate first, then its top 20 call sites (a section and an op's label) by estimate and by
 /// entries: what the profile's section tables give, from the plan's own counts and cost model.
@@ -408,6 +457,8 @@ pub struct OpRow {
     pub reuse: tt_kernels::profile_mode::Reuse,
     /// What it moves at rows an index on the card chooses: counted at most, addresses not known.
     pub hidden: tt_kernels::profile_mode::Hidden,
+    /// Its bytes by who wrote them and who reads them after.
+    pub traffic: tt_kernels::profile_mode::traffic::Traffic,
     /// How its products were cut into work.
     pub products: Vec<tt_kernels::tensor::ProductPlan>,
     /// GDDR reads and bytes (read and written) by channel.
@@ -482,6 +533,7 @@ impl OpRow {
             gddr_write_distinct: op.distinct[1],
             reuse: op.reuse,
             hidden: op.bytes.hidden,
+            traffic: op.traffic,
             products: op.products.clone(),
             channels: core::array::from_fn(|c| {
                 let bytes: u64 = op.bytes.endpoint[c].iter().sum();
@@ -590,6 +642,14 @@ impl OpRow {
             "write": self.hidden.write,
         });
         v["read_back"] = serde_json::json!(self.reuse.read_back);
+        // By source, in `traffic::Source::ALL`'s order: [first read in the op, read again].
+        v["read_from"] = serde_json::json!(self.traffic.read);
+        v["written_unread"] = serde_json::json!(self.traffic.unread);
+        // Second reads: products on other units, on the same unit, everything else.
+        v["read_again"] = serde_json::json!(self.traffic.again_parts().map(|p| p.1));
+        // By `Traffic::written_parts`.
+        v["written_to"] = serde_json::json!(self.traffic.written_parts().map(|p| p.1));
+        v["picked_made"] = serde_json::json!(self.traffic.picked_made);
         v["channel_reads"] = serde_json::json!(self.channels.map(|c| c.0));
         v["channel_bytes"] = serde_json::json!(self.channels.map(|c| c.1));
         v["launches"] = serde_json::json!(self.pieces[0]);
@@ -856,6 +916,8 @@ pub fn write_plan(
             "gddr_read_distinct": sum(|r| r.gddr_read_distinct),
             "gddr_write_distinct": sum(|r| r.gddr_write_distinct),
             "gddr_write": sum(|r| r.gddr_write),
+            "traffic": traffic_json(&rows),
+            "layers": layers_json(&rows),
             "l1_bytes": sum(|r| r.l1_bytes),
             "flops": sum(|r| r.flops),
             "barriers": rows.iter().filter(|r| r.barrier).count(),

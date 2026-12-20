@@ -49,10 +49,14 @@ use tt_isa::mailbox::trace as ev;
 use crate::profile::{Event, RoleTotal};
 
 pub mod breakdown;
+pub mod copies;
 pub mod entries;
+pub mod layers;
 pub mod limits;
+pub mod mover;
 pub mod products;
 pub mod replays;
+pub mod traffic;
 pub mod units;
 
 /// The `READ_BYTES` marks a prefetch `GATHER` (`tt_isa::dm::record::GATHER_PREFETCH`) stamps: when
@@ -301,6 +305,8 @@ pub struct OpBytes {
     pub batches: u32,
     /// Tile products: each `GATHER`'s rows by terms by columns, in whole tiles.
     pub products: u64,
+    /// The moves core B makes, by what each costs it ([`mover::Move`]).
+    pub moves: mover::Moves,
 }
 
 /// What [`OpBytes`] knows the size of and not the place ([`OpBytes::hidden`]). An upper bound: an
@@ -326,6 +332,12 @@ const PORTS: usize = tt_isa::dram::PORTS as usize;
 pub struct Touched {
     read: Vec<(u64, u64)>,
     write: Vec<(u64, u64)>,
+    /// Of `read`, those a product's operands are read by, with the unit that reads.
+    products: Vec<(usize, u64, u64)>,
+    /// Reads of rows an index on the card chooses: where row 0 of the tensor lies, and the bytes.
+    picked: Vec<(u64, u64)>,
+    /// The unit whose entries are counted now.
+    pub(crate) unit: usize,
 }
 
 /// How an op goes back to the same memory.
@@ -345,8 +357,8 @@ pub struct Reuse {
 impl Touched {
     /// Its ranges by address. Before [`Self::distinct`], which merges them.
     pub fn reuse(&mut self) -> Reuse {
-        let mut written = self.write.clone();
-        replays::covered(&mut written);
+        // One range a place: an address written twice is still read back once.
+        let written = replays::merged(self.write.clone());
         self.read.sort_unstable();
         let mut out = Reuse::default();
         for same in self.read.chunk_by(|a, b| a.0 == b.0) {
@@ -369,7 +381,18 @@ impl Touched {
         out
     }
 
-    fn see(&mut self, e: &[u32; 8]) {
+    /// A read of `e`'s tensor at a row not known (the host expands its index as 0).
+    fn pick(&mut self, e: &[u32; 8]) {
+        if matches!(
+            e[0],
+            op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL
+        ) {
+            let at = u64::from(e[1]) << 40 | u64::from(e[3]);
+            self.picked.push((at, u64::from(e[5])));
+        }
+    }
+
+    fn see(&mut self, e: &[u32; 8], product: bool) {
         if crate::trace::is_program_copy(e) {
             return;
         }
@@ -380,6 +403,9 @@ impl Touched {
         };
         let at = u64::from(e[1]) << 40 | u64::from(e[3]);
         ranges.push((at, at + u64::from(e[5])));
+        if product && e[0] != op::WRITE {
+            self.products.push((self.unit, at, at + u64::from(e[5])));
+        }
     }
 
     /// The bytes read and the bytes written, each byte once.
@@ -412,6 +438,9 @@ impl OpBytes {
         self.launches += o.launches;
         self.batches += o.batches;
         self.products += o.products;
+        for (s, o) in self.moves.iter_mut().zip(o.moves) {
+            *s += o;
+        }
         self.program_bytes += o.program_bytes;
         for (s, o) in self
             .slots
@@ -546,14 +575,23 @@ impl OpBytes {
                         record::gather_a_tile_format(head[1]).map_or(TILE_SLOT, |f| f.slot_bytes());
                     a_at..a_at + rows * kt * slot
                 });
+                let read = match head[0] {
+                    record::SELECT_ROWS => mover::Move::Select,
+                    record::GATHER_INDEXED => mover::Move::Indexed,
+                    _ => mover::Move::Gather,
+                };
                 let emit = |e: [u32; 8]| {
                     self.steps[core as usize] += 1;
+                    self.moved(&e, core, read);
                     let of_a = a_slots.as_ref().is_some_and(|a| a.contains(&(e[4] as u64)));
                     // An indexed gather's index moves its `B` alone.
                     let placed = !by_index || of_a;
                     let len = self.entry(e, on, placed);
-                    if let (Some(t), true) = (touched.as_deref_mut(), placed) {
-                        t.see(&e);
+                    if let Some(t) = touched.as_deref_mut() {
+                        match placed {
+                            true => t.see(&e, gathers),
+                            false => t.pick(&e),
+                        }
                     }
                     if len > 0 && head[0] == record::GATHER {
                         match of_a {
@@ -580,12 +618,28 @@ impl OpBytes {
                 };
             } else {
                 self.steps[core as usize] += 1;
+                self.moved(&head, core, mover::Move::Read);
                 self.entry(head, on, true);
                 if let Some(t) = touched.as_deref_mut() {
-                    t.see(&head);
+                    t.see(&head, false);
                 }
             }
             i += n;
+        }
+    }
+
+    /// Count `e` among core B's moves; a read is a `read`, unless its tile is rearranged on the way.
+    fn moved(&mut self, e: &[u32; 8], core: entries::Core, read: mover::Move) {
+        use mover::Move;
+        let what = match e[0] {
+            op::READ => read,
+            op::READ_TRANSPOSED | op::READ_BROADCAST_COL => Move::Rearrange,
+            op::COPY_WORDS | op::COPY_HALFWORDS => Move::Copy,
+            op::READ_L1 | op::WRITE_L1 | op::WRITE_L1_MCAST => Move::L1,
+            _ => return,
+        };
+        if core == entries::Core::B {
+            self.moves[what as usize] += 1;
         }
     }
 
@@ -2149,6 +2203,8 @@ pub struct OpInfo {
     pub distinct_write: u64,
     /// How its reads go back to the same memory (`trace::OpRecord::reuse`).
     pub reuse: Reuse,
+    /// Its bytes by who wrote them and whether they are read again (`trace::OpRecord::traffic`).
+    pub traffic: traffic::Traffic,
     /// How its products were cut into work (`trace::OpRecord::products`).
     pub products: Vec<crate::tensor::ProductPlan>,
     /// The programs it was the first to place on some unit, by hash.
@@ -4717,7 +4773,10 @@ impl ProfileReport {
             if let Some(thin) = thin.iter().find(|c| c.trace == id) {
                 let _ = writeln!(out, "**Warning: {thin}**\n");
             }
+            self.traffic_line(&mut out, t);
+            self.reads_line(&mut out, t);
             self.wall_lines(&mut out, t, sum);
+            self.layers_table(&mut out, t);
             let parts = t.breakdowns();
             self.breakdown_table(
                 &mut out,
@@ -4733,9 +4792,12 @@ impl ProfileReport {
             self.reloads_table(&mut out, t, name);
             self.phases_table(&mut out, t);
             self.entries_table(&mut out, t);
+            self.traffic_table(&mut out, t);
             self.limits_table(&mut out, t);
+            self.mover_table(&mut out, t);
             self.channels_table(&mut out, t);
             self.hot_table(&mut out, t);
+            self.copies_table(&mut out, t);
             self.rereads_table(&mut out, t);
             self.hidden_table(&mut out, t);
             self.sizes_table(&mut out, t);
@@ -4828,6 +4890,10 @@ impl ProfileReport {
         out.push_str("\tslowest_best_us\tslowest_best_limit\tslowest_pieces\tslowest_products");
         out.push_str("\tproducts_modelled_us\tproducts");
         out.push_str("\thidden_reads\thidden_read_bytes\thidden_writes\thidden_write_bytes");
+        out.push_str("\tmover_us\tread_before_bytes\tread_earlier_bytes\tread_itself_bytes");
+        out.push_str(
+            "\tread_carried_bytes\tread_constant_bytes\tread_again_bytes\twritten_unread_bytes",
+        );
         out.push('\n');
         // The math role's totals: an eager op's on its longest unit, a trace op's on its slowest.
         let mut row = |source: &str,
@@ -4963,6 +5029,15 @@ impl ProfileReport {
             let _ = write!(out, "\t{modelled}\t{}", products::names(o));
             let h = &b.hidden;
             let _ = write!(out, "\t{}\t{}\t{}\t{}", h.reads, h.read, h.writes, h.write);
+            let _ = write!(out, "\t{:.3}", self.us(mover::cycles(&mover::busiest(o))));
+            {
+                use traffic::Source as S;
+                for s in [S::Before, S::Earlier, S::Itself, S::Carried, S::Constant] {
+                    let _ = write!(out, "\t{}", o.traffic.read[s as usize].iter().sum::<u64>());
+                }
+                let again: u64 = o.traffic.read.iter().map(|r| r[1]).sum();
+                let _ = write!(out, "\t{again}\t{}", o.traffic.unread);
+            }
             out.push('\n');
         };
         for (i, s) in self.eager.iter().enumerate() {
@@ -5179,6 +5254,17 @@ mod tests {
     /// port rotation place them: a `[4, 16]`-tile weight over eight channels puts its column `j`
     /// on channel `j % 8`, two columns a channel, each read on the port its rotation names, or
     /// CMFW's where that is NoC #1's (the rule written out here, not `port_for`).
+    /// What an op reads back is counted once a read, however often the place was written.
+    #[test]
+    fn an_address_written_twice_is_read_back_once() {
+        let mut t = Touched {
+            read: vec![(100, 164)],
+            write: vec![(100, 164), (64, 132), (100, 164), (0, 500)],
+            ..Touched::default()
+        };
+        assert_eq!(t.reuse().read_back, 64);
+    }
+
     #[test]
     fn a_gathers_reads_are_counted_by_channel_and_endpoint() {
         let (kt, ct) = (4u32, 16u32);

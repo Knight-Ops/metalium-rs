@@ -15,6 +15,7 @@ use crate::util::workspace_root;
 pub const USAGE: &str = "\
 usage: cargo xtask plan --filter <test> [--run <name>] [--blocks <file>|none]
                         [--card-runs <dir>] [--fixture <file>] [--debug]
+       cargo xtask plan --show <dir>
 
   Builds a model's traces on dummy cards (tt-dummy), which execute nothing, as the
   silicon benchmark <test> builds them on a card, and writes the plan:
@@ -42,6 +43,7 @@ usage: cargo xtask plan --filter <test> [--run <name>] [--blocks <file>|none]
   --fixture <file> the cards' ARC telemetry (TT_DUMMY_FIXTURE); default the
                    development fixture (crates/tt-dummy/fixtures/p150-dev.json).
   --debug          a debug build.
+  --show <dir>     only print the summary of a plan made before.
 
   Profile mode is refused (TT_PROFILE): a dummy's stamps read back as zeros.";
 
@@ -106,7 +108,13 @@ fn last_card_blocks(dir: &Path, test: &str) -> Option<(PathBuf, String)> {
 
 /// `cargo xtask plan`.
 pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
-    run_with(args.collect(), &[])
+    let args: Vec<String> = args.collect();
+    if let Some(dir) = arg(&args, "--show") {
+        let dir = Path::new(&dir);
+        println!("{}", summary(&read_plan(dir)?, &traces(dir)?));
+        return Ok(());
+    }
+    run_with(args, &[])
 }
 
 /// [`run`] with `env` set for the plan's process on top of this one's.
@@ -219,7 +227,7 @@ fn run_with(args: Vec<String>, env: &[(String, String)]) -> Result<(), String> {
     println!(
         "plan: done in {:.0} s\n\n{}",
         started.elapsed().as_secs_f64(),
-        summary(&plan)
+        summary(&plan, &traces(&dir)?)
     );
     Ok(())
 }
@@ -465,8 +473,9 @@ pub(crate) fn read_plan(dir: &Path) -> Result<Json, String> {
     json::parse(&text).map_err(|e| format!("{}: {e}", p.display()))
 }
 
-/// Each trace's totals, as a Markdown table.
-fn summary(plan: &Json) -> String {
+/// Each trace's totals, as a Markdown table, and what its ops say (`whole`: the trace files, by
+/// name, which alone hold the ops).
+fn summary(plan: &Json, whole: &BTreeMap<String, Json>) -> String {
     let mut s = String::from(
         "| trace | digest | ops | entries | max a unit | programs max | GDDR read MB | est us | notes |\n\
          |---|---|--:|--:|--:|--:|--:|--:|---|\n",
@@ -493,8 +502,12 @@ fn summary(plan: &Json) -> String {
     }
     for t in plan.get("traces").arr() {
         s += &entry_path(t);
+        s += &traffic(t);
+        s += &layers(t);
+        let whole = whole.get(t.get("trace").str()).unwrap_or(t);
+        s += &copies(whole);
         let mut by = std::collections::BTreeMap::<&str, usize>::new();
-        for p in t
+        for p in whole
             .get("op_rows")
             .arr()
             .iter()
@@ -537,6 +550,163 @@ fn summary(plan: &Json) -> String {
             ),
         }
     );
+    s
+}
+
+/// `tt_kernels::profile_mode::CARD_READ_GBPS`.
+const CARD_GBPS: f64 = 512.0;
+
+/// The trace's estimate and traffic scaled from this run's layers to the whole model's.
+fn layers(t: &Json) -> String {
+    let rows = t.get("layers").arr();
+    if rows.is_empty() {
+        return String::new();
+    }
+    let mut s = format!(
+        "\n{}: scaled to the whole model (an op inside a layer runs once for each, any other once a \
+         replay; all of it one card's time):\n\n| layer | here | whole model | ops | est ms here | est ms, whole model | traffic at \
+         full speed, ms here | whole model |\n|---|--:|--:|--:|--:|--:|--:|--:|\n",
+        t.get("trace").str()
+    );
+    let mut all = [0.0; 4];
+    for r in rows {
+        let (here, of) = (r.get("here").num(), r.get("of").num());
+        let est = r.get("est_us").num() / 1e3;
+        let moved = r.get("gddr").num() / CARD_GBPS / 1e6;
+        let row = [est, est * of / here, moved, moved * of / here];
+        for (a, x) in all.iter_mut().zip(row) {
+            *a += x;
+        }
+        s += &format!(
+            "| {} | {here} | {of} | {} | {:.1} | {:.1} | {:.1} | {:.1} |\n",
+            r.get("kind").str(),
+            r.get("ops").num(),
+            row[0],
+            row[1],
+            row[2],
+            row[3]
+        );
+    }
+    s + &format!(
+        "| all | | | | {:.1} | {:.1} | {:.1} | {:.1} |\n",
+        all[0], all[1], all[2], all[3]
+    )
+}
+
+/// The ops that only move data and read it more than four times over
+/// (`tt_kernels::profile_mode::copies`), and how many moves cannot be judged.
+fn copies(t: &Json) -> String {
+    let ops = t.get("op_rows").arr();
+    // `launches`: on every unit, and on the busiest.
+    let launches = |o: &Json| o.get("launches").arr().first().map_or(0.0, Json::num);
+    let moves = || ops.iter().filter(|o| launches(o) == 0.0);
+    let hidden = |o: &Json| o.get("addresses_not_known").get("read").num();
+    let placed =
+        |o: &Json| o.get("gddr_read").num() - o.get("program_read_bytes").num() - hidden(o);
+    let distinct = |o: &Json| o.get("gddr_read_distinct").num();
+    let mut rows: Vec<&Json> = moves()
+        .filter(|o| distinct(o) > 0.0 && placed(o) > 4.0 * distinct(o))
+        .collect();
+    let mut s = String::new();
+    if !rows.is_empty() {
+        rows.sort_by(|a, b| (placed(b) - distinct(b)).total_cmp(&(placed(a) - distinct(a))));
+        s += &format!(
+            "\n**Warning: {}: {} ops only move data and read it more than 4 times over, {:.1} MB more than \
+             they need.**\n\n| op | label | what | section | read MB | distinct MB | times over |\n\
+             |--:|---|---|---|--:|--:|--:|\n",
+            t.get("trace").str(),
+            rows.len(),
+            rows.iter().map(|o| placed(o) - distinct(o)).sum::<f64>() / 1e6
+        );
+        for o in rows.iter().take(20) {
+            s += &format!(
+                "| {} | {} | {} | {} | {:.2} | {:.2} | {:.1} |\n",
+                o.get("index").num(),
+                o.get("label").str(),
+                o.get("what").str(),
+                o.get("section").str(),
+                placed(o) / 1e6,
+                distinct(o) / 1e6,
+                placed(o) / distinct(o)
+            );
+        }
+    }
+    let unknown = moves().filter(|o| hidden(o) > 0.0).count();
+    if unknown > 0 {
+        s += &format!(
+            "\n{}: {unknown} more ops only move data and read rows that an index on the card chooses: how \
+             often they read the same row is not known.\n",
+            t.get("trace").str()
+        );
+    }
+    s
+}
+
+/// The trace's GDDR traffic at the card's full rate, and where its bytes come from.
+fn traffic(t: &Json) -> String {
+    let bytes = t.get("gddr_read").num() + t.get("gddr_write").num();
+    if bytes == 0.0 || t.get("traffic").get("read").arr().is_empty() {
+        return String::new();
+    }
+    let ms = |b: f64| b / CARD_GBPS / 1e6;
+    let w = t.get("traffic");
+    let parts: Vec<String> = w
+        .get("summary")
+        .arr()
+        .iter()
+        .map(|p| (p.get("what").str(), p.get("bytes").num()))
+        .filter(|p| p.1 > 0.0)
+        .map(|(what, b)| format!("{what} {:.2} GB ({:.0}%)", b / 1e9, 100.0 * b / bytes))
+        .collect();
+    let mut s = format!(
+        "\n{}: traffic at full speed {:.1} ms ({:.1} MB read, {:.1} MB written, at {CARD_GBPS} GB/s, counted \
+         and not measured): {}.\n\n| bytes | MB | read again, MB | ms at full speed |\n\
+         |---|--:|--:|--:|\n",
+        t.get("trace").str(),
+        ms(bytes),
+        t.get("gddr_read").num() / 1e6,
+        t.get("gddr_write").num() / 1e6,
+        parts.join(", "),
+    );
+    for r in w.get("read").arr() {
+        let b: Vec<f64> = r.get("bytes").arr().iter().map(|b| b.num()).collect();
+        let (first, again) = (b.first().unwrap_or(&0.0), b.get(1).unwrap_or(&0.0));
+        if first + again > 0.0 {
+            s += &format!(
+                "| read: {} | {:.1} | {:.1} | {:.1} |\n",
+                r.get("from").str(),
+                (first + again) / 1e6,
+                again / 1e6,
+                ms(first + again)
+            );
+        }
+    }
+    for (what, key) in [
+        ("of values the trace made", "picked_made"),
+        ("of weights and inputs", "picked_constant"),
+    ] {
+        let b = w.get(key).num();
+        if b > 0.0 {
+            s += &format!(
+                "| address not known: rows {what} | {:.1} | | {:.1} |\n",
+                b / 1e6,
+                ms(b)
+            );
+        }
+    }
+    for (how, key) in [("read again", "again"), ("written", "written")] {
+        for p in w.get(key).arr() {
+            let b = p.get("bytes").num();
+            if b > 0.0 {
+                s += &format!(
+                    "| {how}: {} | {:.1} | | {:.1} |\n",
+                    p.get("what").str(),
+                    b / 1e6,
+                    ms(b)
+                );
+            }
+        }
+    }
     s
 }
 
@@ -1372,6 +1542,46 @@ pub fn fit(args: impl Iterator<Item = String>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the summary says of a trace's ops comes from the trace's own file: `plan.json` has
+    /// none. An op with kernels is not warned about, nor rows an index on the card picks.
+    #[test]
+    fn the_summary_reads_the_ops_from_the_trace_files() {
+        let op = |index: u32, launches: u32, read: u32, hidden: u32| {
+            format!(
+                r#"{{"index": {index}, "label": "float_reshape", "what": "native repack",
+                    "launches": [{launches}, {launches}], "gddr_read": {read},
+                    "program_read_bytes": 0, "gddr_read_distinct": 1000000,
+                    "addresses_not_known": {{"read": {hidden}}},
+                    "products": [{{"by": "planner"}}]}}"#
+            )
+        };
+        let ops = [
+            op(1, 0, 9_000_000, 0),
+            op(2, 5, 9_000_000, 0),
+            op(3, 0, 9_000_000, 8_500_000),
+            op(4, 0, 4_000_000, 0),
+        ];
+        let plan = json::parse(r#"{"traces": [{"trace": "Chunk"}]}"#).unwrap();
+        let file = format!(r#"{{"trace": "Chunk", "op_rows": [{}]}}"#, ops.join(","));
+        let whole = [("Chunk".to_string(), json::parse(&file).unwrap())].into();
+        let out = summary(&plan, &whole);
+        assert!(
+            out.contains("Chunk: 1 ops only move data and read it more than 4 times over, 8.0 MB"),
+            "{out}"
+        );
+        assert!(
+            out.contains("| 1 | float_reshape |") && !out.contains("| 2 | float"),
+            "{out}"
+        );
+        assert!(out.contains("Chunk: 1 more ops only move data"), "{out}");
+        assert!(
+            out.contains("who chose each product's block: planner 4"),
+            "{out}"
+        );
+        // The negative control: without the files there is nothing to say of the ops.
+        assert!(!summary(&plan, &BTreeMap::new()).contains("only move data"));
+    }
 
     /// The budget file parses; a limit holds or names what is over; a missing metric fails; the
     /// notes that refuse a capture are counted; a growth rule compares two configurations.

@@ -332,7 +332,7 @@ impl ProfileReport {
         let _ = writeln!(
             out,
             "\nWhat the slowest units had more of than the mean, over the last of these. `neither`: as \
-             much to do, and slower at it.\n\n| cause | ops | % of the units' time |\n|---|--:|--:|"
+             much to do, and slower at it. Read from counts, not tested.\n\n| cause | ops | % of the units' time |\n|---|--:|--:|"
         );
         for c in Cause::ALL {
             let of = |u: &Use| u.cause == c && u.other_card == 0.0;
@@ -347,7 +347,7 @@ impl ProfileReport {
         let _ = writeln!(
             out,
             "\n| op | label | what | span us | units with work | worth units | idle % | of all idle % \
-             | replays | the slowest had |\n|--:|---|---|--:|--:|--:|--:|--:|--:|---|"
+             | replays | the slowest had (from counts) |\n|--:|---|---|--:|--:|--:|--:|--:|--:|---|"
         );
         let idle = sum(&|u| u.idle).max(1.0);
         for (i, u) in by.into_iter().take(25) {

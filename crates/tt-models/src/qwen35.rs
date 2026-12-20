@@ -71,6 +71,9 @@ pub struct Qwen35Config {
     pub ff: usize,
     pub vocab: usize,
     pub layers: usize,
+    /// The layers of the checkpoint, which [`Self::with_layers`] leaves as they are: what a run of
+    /// a few layers is scaled to (`burn_tt::profile::layer`).
+    pub model_layers: usize,
     /// Every RMSNorm's epsilon.
     pub eps: f64,
     /// The output projection is the embedding table (`tie_word_embeddings`).
@@ -108,6 +111,7 @@ pub const QWEN3_5_4B: Qwen35Config = Qwen35Config {
     ff: 9216,
     vocab: 248_320,
     layers: 32,
+    model_layers: 32,
     eps: 1e-6,
     tied_head: true,
     output_gate: GateActivation::Silu,
@@ -129,6 +133,15 @@ impl Qwen35Config {
     /// The same architecture with its first `layers` layers.
     pub fn with_layers(self, layers: usize) -> Self {
         Self { layers, ..self }
+    }
+
+    /// Layer `index`'s kind for the profile, the layers of that kind in this configuration and in
+    /// the whole model.
+    pub fn layer_kind(&self, index: usize) -> (&'static str, usize, usize) {
+        let full = self.is_full(index);
+        let count = |layers: usize| (0..layers).filter(|&i| self.is_full(i) == full).count();
+        let name = if full { "attention" } else { "deltanet" };
+        (name, count(self.layers), count(self.model_layers))
     }
 
     /// Whether layer `index` is full attention (else a Gated DeltaNet).
@@ -2321,6 +2334,7 @@ mod tests {
         ff: 48,
         vocab: 64,
         layers: 4,
+        model_layers: 4,
         eps: 1e-6,
         tied_head: true,
         output_gate: GateActivation::Silu,

@@ -42,6 +42,7 @@ const CHECKPOINT: Qwen35Config = Qwen35Config {
     ff: 9216,
     vocab: 248320,
     layers: 32,
+    model_layers: 32,
     eps: 1e-06,
     tied_head: true,
     output_gate: GateActivation::Silu,

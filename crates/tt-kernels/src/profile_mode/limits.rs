@@ -557,8 +557,8 @@ impl ProfileReport {
              an index on the card chooses. How much they move is counted, at most (an index that \
              repeats is written once, an empty page is not read). Where is not known here, so these \
              moves are in no table by channel, by address or of the same bytes moved again.\n\n\
-             | op | label | what | reads | read MB | bytes a read | writes | write MB |\n\
-             |--:|---|---|--:|--:|--:|--:|--:|",
+             | op | label | what | reads | read MB | bytes a read | writes | write MB | all it writes, MB |\n\
+             |--:|---|---|--:|--:|--:|--:|--:|--:|",
             ops.len(),
             t.ops.len(),
         );
@@ -566,7 +566,7 @@ impl ProfileReport {
             let h = &o.bytes.hidden;
             let _ = writeln!(
                 out,
-                "| {i} | {} | {} | {} | {:.2} | {:.0} | {} | {:.2} |",
+                "| {i} | {} | {} | {} | {:.2} | {:.0} | {} | {:.2} | {:.2} |",
                 named(o.label),
                 o.what,
                 h.reads,
@@ -574,6 +574,7 @@ impl ProfileReport {
                 h.read as f64 / h.reads.max(1) as f64,
                 h.writes,
                 h.write as f64 / 1e6,
+                o.bytes.write as f64 / 1e6,
             );
         }
     }

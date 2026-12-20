@@ -244,6 +244,8 @@ pub struct OpRecord {
     pub distinct: [u64; 2],
     /// How its reads go back to the same memory. Counted with `bytes`.
     pub reuse: crate::profile_mode::Reuse,
+    /// Its GDDR bytes by who wrote them and who reads them after. Counted with `bytes`.
+    pub traffic: crate::profile_mode::traffic::Traffic,
     /// How its products were cut into work. Recorded while `bytes` is counted.
     pub products: Vec<crate::tensor::ProductPlan>,
 }
@@ -959,6 +961,7 @@ mod tests {
                     programs: Vec::new(),
                     distinct: [0; 2],
                     reuse: Default::default(),
+                    traffic: Default::default(),
                     products: Vec::new(),
                     desc: std::sync::Arc::new(crate::graph::OpDesc::test()),
                     cost: Default::default(),

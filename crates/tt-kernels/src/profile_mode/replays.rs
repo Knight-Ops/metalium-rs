@@ -162,6 +162,19 @@ pub fn covered(ranges: &mut [(u64, u64)]) -> u64 {
     bytes
 }
 
+/// `ranges` by address, those that touch or overlap made one.
+pub fn merged(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, last| {
+        let joins = next.0 <= last.1;
+        if joins {
+            last.1 = last.1.max(next.1);
+        }
+        joins
+    });
+    ranges
+}
+
 fn kb(bytes: f64) -> f64 {
     bytes / 1e3
 }
@@ -369,6 +382,10 @@ mod tests {
         assert_eq!(covered(&mut [(0, 64), (64, 128)]), 128);
         assert_eq!(covered(&mut [(64, 128), (0, 100), (0, 100), (90, 95)]), 128);
         assert_eq!(covered(&mut [(0, 10), (20, 30), (5, 25)]), 30);
+        assert_eq!(
+            merged(vec![(20, 30), (0, 10), (5, 12), (6, 8), (30, 31)]),
+            [(0, 12), (20, 31)]
+        );
     }
 
     fn record(reloads: u32, lead: u64, restore_us: f64) -> ReplayRecord {

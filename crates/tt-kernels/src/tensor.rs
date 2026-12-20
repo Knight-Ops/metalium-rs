@@ -502,6 +502,11 @@ impl DramAlloc {
             .collect()
     }
 
+    /// The chip's channel indices, by the channel numbers [`DramAlloc::take_pool`] gives.
+    pub(crate) fn channel_indices(&self) -> impl Iterator<Item = u8> + '_ {
+        self.channels.iter().map(|c| c.index())
+    }
+
     /// Give back ranges [`DramAlloc::take_pool`] returned.
     pub(crate) fn free_ranges(&mut self, ranges: &[(usize, u64, u64)]) {
         for &(i, at, len) in ranges {

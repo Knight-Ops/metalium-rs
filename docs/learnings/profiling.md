@@ -20,6 +20,7 @@ compute, with an estimate of its time. Counts are exact; times are estimates.
 
 ```bash
 cargo xtask plan --filter <benchmark> --run <name>
+cargo xtask plan --show target/plan/<name>        # print its summary again
 ```
 
 A few words used below:
@@ -34,20 +35,75 @@ A few words used below:
 report says how many ops were covered. Shares are of the covered time. Never compare the totals of two
 profiles that covered different ops; run more replays, or use the comparison below.
 
+**A profile slows the run down.** Recording and reading the stamps back nearly doubled the wall time of the prefill used as
+the example here. The times of single ops are still the card's own. To say how fast something is, or how much faster it
+became, use a run without `--profile`.
+
+## An example: one chunk of a prefill
+
+The examples below come from one model unless they say otherwise: four layers of Qwen4 reading a prompt of 8,192 tokens, 256
+at a time (a chunk). Without a profile a chunk takes 151 ms. It divides like this:
+
+| part of a chunk | ms |
+|---|--:|
+| the 846 ops the profile timed | 108.8 |
+| the rest of the trace: 3 ops never recorded, and gaps | 7.3 |
+| the host preparing the next replay while the card is idle | 26.7 |
+| left over | 8.0 |
+
+The first three come from the profile and the total from a run without it, so this is a sum that fits and not a measurement.
+With chunks of 512 it fits as well. The 108.8 ms divide again:
+
+| what the ops spent it on | ms | section below |
+|---|--:|---|
+| waiting for data from memory | 38.5 | What takes the time? |
+| moving data in ops that compute nothing | 32.7 | Is it doing its work in pieces that are too small? |
+| no known cause, in ops that compute | 14.7 | What none of this can see |
+| waiting for the kernels to finish | 7.7 | |
+| waiting for slower units | 6.1 | Is the whole chip working? |
+| everything else | 9.1 | |
+
 ## What takes the time?
 
 `summary.md` splits every op's time into named parts: kernels computing, data moving, waiting for the other units, starting
 work, reading its own instructions, and so on. Whatever it cannot name is printed as its own line and never spread over the
 others.
 
-Two parts are easy to misread:
+Three parts are easy to misread:
 
+- **Issuing reads is mostly waiting for memory.** The mover can have only so many reads in flight, so it waits while it issues
+  them. In the example this part was 34.2 ms. It follows the bytes an op reads very closely (correlation 0.97) and the number of
+  entries hardly at all (0.13). To make it shorter, read less.
 - **Pushing is not computing.** The math processor pushes instructions into a queue. When the queue is full the push waits,
   and that wait counts as pushing. A long push time can mean heavy arithmetic or a stalled engine, and the profile cannot
   tell which. `not counted` in the words column means the instructions ran in a form that skips the counter. It does not
   mean there were none.
 - **Data time is the mover's whole stay in a stretch of moves.** It includes waiting for memory and the mover's own work of
   reading its list, which are not separated.
+
+## What does a run of four layers say about forty?
+
+Less than it seems. Some ops run once for every layer and others once a chunk, such as building the positions or the final
+norm. In a short run both look equally important, but only the first kind grows with the model.
+
+A model says where a layer begins by opening its section, with the kind of layer and how many of that kind the run and the
+whole model have. Run with `TT_SECTIONS=1`, and the report then scales each op by its own kind in the table "scaled to the
+whole model". Without those sections the table is left out: the tool does not guess from how often an op appears. An op
+that appears once may well belong to a layer, if the run has only one layer of that kind.
+
+A plan scales the same way. For the example, with 1 of the model's 10 attention layers and 3 of its 30 others:
+
+| | here, ms at full speed | whole model |
+|---|--:|--:|
+| attention layers | 12.7 | 126.9 |
+| the other layers | 22.0 | 219.6 |
+| once a chunk | 5.1 | 5.1 |
+| **all** | **39.8** | **351.7** |
+
+So moving the bytes of one chunk of 256 tokens takes the whole model 352 ms on one card, before any other cost. A prompt of 8,192
+tokens is 32 chunks: about 11.3 s on one card. With half the layers on each of two cards, working on different chunks at once, it is
+about 5.8 s: 33 turns of half that time, since the second card starts one turn late. Work done once a chunk is an eighth of the short
+run and 1.5% of the whole model.
 
 ## How fast could this op be?
 
@@ -70,12 +126,28 @@ causes apart, because each has a different cure:
 For the third, the report also says whether the slowest units had more entries, more bytes, both or neither. `neither` means
 they did the same work more slowly, so dealing it differently will not help.
 
-*Example open: it will come from a card run of the current code.*
+In the example a third of the units' time was idle: the 120 units did the work of 80. One running sum used 8 units and took 377
+us, with 93% of the chip idle. It took 379 us with twice the rows, on 16 units.
 
 ## Is it doing its work in pieces that are too small?
 
 Each piece of work costs a fixed amount to hand over, whatever its size. An op cut into many small pieces can be slow while
 no limit is near.
+
+**Small moves.** The report opens with the number of reads and how small they are. In the example: 14.7 million reads a chunk, half
+of them of 64 bytes, and 70% of those from just four ops, which gather the inputs of the routed experts. Two different limits can
+then apply, and they need different cures:
+
+- **The memory.** Those four ops read 655 times a microsecond, close to the most the card has been seen to serve. A faster mover
+  would not help them. Fewer or larger reads would.
+- **The mover.** The table "the mover's own work" multiplies each kind of move by its cost. In the 274 ops that only move data it
+  explains about 26 of 39 ms, while their bytes need 6. One reshape made 4,864 small copies within each unit's own memory: 1.3 ms
+  for bytes worth 0.1.
+
+The same table shows tiles that the mover **rearranges value by value**, to transpose them or to repeat one column across them.
+One tile takes about 8 us, as long as 26 plain reads. Two ops that expand a tensor spent 4.2 ms a chunk this way.
+
+**Small jobs.**
 
 The "slowest unit" table shows, for the unit everyone waits for, how many pieces it was handed, how many tile products each
 held and how long each took, beside the least time its own bytes, reads and products need. It marks an op `few units`,
@@ -97,7 +169,8 @@ An example from a plan of Qwen4's first four layers. One product is 8 by 256 by 
 | 1x3x1 | 86 | 299.6 | 16 | 1x64x1, 4 chunks, 299.6 us |
 
 Sixteen blocks have the same modelled time, because the model charges only for bytes. The planner took one of 86 chunks where
-another needs 4. *The measured time beside it is open until the card run.*
+another needs 4. Each of those products took about 400 us on the card, with the work joined to it. *What 4 chunks would take is
+open: it has not been run.*
 
 What it cannot tell: how long the product alone took when other work was joined to it. The measured time is the whole op's.
 
@@ -115,8 +188,6 @@ read at a time at a fixed speed, units with equal reads would have finished toge
 anywhere from 399 to 1,066 us, so something they shared was serving them unequally. (Those times are from a build before the
 cause was removed.)
 
-*Example open: it will come from a card run of the current code.*
-
 ## Is it reading the same thing again and again?
 
 The report sets the bytes an op moves beside the different bytes it touches. `times over 8` means each byte was fetched
@@ -124,8 +195,51 @@ eight times on average. Some repetition belongs to the algorithm: a product's ro
 listed because it costs time, not because it is wrong.
 
 A plan shows the same figures, so this can be found without a card. In a plan of Qwen4's first four layers, one
-attention product reads 219 MB, but only 13 MB of it is different: 16 times over. *What that costs in time is open until
-the card run.*
+attention product reads 219 MB, but only 13 MB of it is different: 16 times over. On the card it took 959 us, and moving 219 MB
+at full speed takes 429 of them.
+
+Two terms are easy to mix up:
+
+- A **second read** is a byte that one op fetches more than once.
+- Traffic **beyond need** is every byte moved that is not an input, a weight, carried state or a result.
+
+A value that one op writes and the next reads back, once, is beyond need but is not a second read.
+
+**Repetition in an op that only moves data is different.** Nothing in its result needs a second read, so the report and the plan both
+print a warning when such an op reads its source more than four times over. The plan of the example names 38 ops, which together
+read 694 MB more than they need. Fifteen of them split or join the DeltaNets' heads: each reads 37.7 MB to move 4.3 MB, about nine
+times over, and together they took 4.2 ms on the card. The cause is the order of the steps
+in the model's code. Reshape, then swap, is a view as long as nothing computes in between: each head is a block of the tiles
+already there, and nothing is copied. Put the swap before the first op that computes (a cast, a norm), because that op stores
+whatever order it is given. Here a cast and a norm came first, so one head's rows were spread over many tiles and the swap
+had to gather them one by one. (This is read from the code. What moving the swap saves has not been measured.)
+
+**Where does the traffic come from?** The table "traffic at full speed" gives the time all of a trace's bytes need with nothing else
+in the way. In the example that is 38.6 ms of the 108.8. If a target is below that line, no faster kernel or mover can reach
+it: the trace has to move less. The table then says where the bytes come from: weights, state carried from chunk to chunk, values
+made earlier in the same trace, and how much is a second read of the same bytes. A plan has the same table. From a plan of the example:
+
+| read from | GB | of that, a second read | ms at full speed |
+|---|--:|--:|--:|
+| rows picked on the card, places not known | 4.96 | not known | 9.7 |
+| what the op right before wrote | 4.76 | 2.74 | 9.3 |
+| what an earlier op wrote | 2.86 | 1.01 | 5.6 |
+| weights and inputs | 1.96 | 0.94 | 3.8 |
+| what the same op wrote | 1.06 | 0.25 | 2.1 |
+
+A value written by one op and read by the next is the kind that joining two ops can save.
+
+Two smaller tables say how much of this could go away at all:
+
+- **Read again.** Of the 4.94 GB of second reads, 2.56 GB are products whose rows several units need, so each has to get its copy.
+  Only the other 2.4 GB may be called avoidable.
+- **Written.** Of what the trace writes, 1.43 GB is read by no op at a known place. The table sets apart what the trace keeps as its result
+  or state, and what a later op may pick rows from on the card. The rest stays "not known why": a place to look, not proven waste.
+
+Rows picked on the card are split by what is known about them: 4.54 GB come from weights, nearly all of them the experts', and 0.42 GB
+from values the trace made itself.
+
+It cannot say how much is padding. A row of padding has an address like any other.
 
 **What it cannot tell: rows chosen on the card.** Some ops read or write rows whose numbers the card itself works out,
 such as the experts a token is sent to. Neither a plan nor a profile sees those numbers. It can count how many reads
@@ -141,7 +255,22 @@ are unused.
 ## What happens between two replays?
 
 Before a replay, the host may have to put programs back that another trace pushed out of the units' small program store. The
-report lists the host's time by step, and for every program put back, which op needed it and what had displaced it.
+report lists the host's time by step and says for each whether the card was idle or running. It also lists, for every program put
+back, which op needed it and what had displaced it.
+
+In the example every one of the 385 replays began this way, and the card sat idle for 26.7 ms each time:
+
+| step of the host | ms | the card |
+|---|--:|---|
+| checking that nothing would be written over a paused capture | 4.4 | idle |
+| working out which programs had left, and making room | 21.6 | idle |
+| queueing the copies | 0.5 | idle |
+
+The steps add up to 26.4 ms and the card measured 26.7, so nothing is missing between the two. Copying the programs was
+not the cost. The host's own bookkeeping was, about a sixth of the whole prefill, and no table of ops would have shown it.
+
+Work the host does after it has started the last unit is listed too, with the card `running`. It costs nothing while a replay takes
+longer than that work, and becomes the limit once the replay is faster.
 
 ## Why did one bigger op lose to several small ones?
 

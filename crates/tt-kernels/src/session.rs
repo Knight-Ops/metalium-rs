@@ -6475,6 +6475,7 @@ impl<T: Transport> Session<T> {
                 programs,
                 distinct: [0; 2],
                 reuse: Default::default(),
+                traffic: Default::default(),
             });
             if c.planned {
                 crate::graph::op_queued(c.ops.len());
@@ -8444,12 +8445,14 @@ impl<T: Transport> Session<T> {
                         .map(move |(u, r)| (k, *u, r.clone()))
                 })
                 .collect();
+            let mut sources = crate::profile_mode::traffic::Sources::default();
             for (k, op) in ops.iter_mut().enumerate() {
                 let mut per_unit = vec![crate::profile_mode::OpBytes::default(); units.len()];
                 let mut touched = crate::profile_mode::Touched::default();
                 for (u, ((uc, range), own)) in
                     units.iter().zip(&op.entries).zip(&mut per_unit).enumerate()
                 {
+                    touched.unit = u;
                     let mut holes: Vec<&core::ops::Range<usize>> = moved
                         .iter()
                         .filter(|(j, v, r)| {
@@ -8469,16 +8472,20 @@ impl<T: Transport> Session<T> {
                 // lies outside its entries (moved to before the ops it runs under).
                 for (u, r) in &op.ahead {
                     let mut ahead = crate::profile_mode::OpBytes::default();
+                    // A list inside its entries has been seen with them.
+                    let own = &op.entries[*u];
+                    let inside = own.start <= r.start && r.end <= own.end;
+                    let mut seen = crate::profile_mode::Touched::default();
+                    touched.unit = *u;
                     op_bytes(
                         &units[*u],
                         &calls[*u],
                         r.clone(),
                         tiles[*u],
-                        &mut touched,
+                        if inside { &mut seen } else { &mut touched },
                         &mut ahead,
                     );
-                    let own = &op.entries[*u];
-                    if !(own.start <= r.start && r.end <= own.end) {
+                    if !inside {
                         per_unit[*u].add(&ahead);
                     }
                     per_unit[*u].ahead += ahead.read;
@@ -8497,14 +8504,33 @@ impl<T: Transport> Session<T> {
                         }
                     }
                 }
-                op.reuse = touched.reuse();
-                op.distinct = touched.distinct();
                 for (u, b) in per_unit.into_iter().enumerate() {
                     op.bytes.add(&b);
                     if b != crate::profile_mode::OpBytes::default() {
                         op.unit_bytes.push((u as u16, b));
                     }
                 }
+                op.reuse = touched.reuse();
+                sources.op(&touched, &op.bytes);
+                op.distinct = touched.distinct();
+            }
+            // What was given back by the end of the capture: freed, or in its pool.
+            let channels: Vec<u64> = match self.dram_state() {
+                Ok(d) => d.alloc.channel_indices().map(u64::from).collect(),
+                Err(_) => Vec::new(),
+            };
+            let given_back = freed
+                .iter()
+                .flat_map(|p| p.extents())
+                .map(|(c, at, len)| (u64::from(c) << 40 | at, len))
+                .chain(
+                    pool.iter()
+                        .map(|&(i, at, len)| (channels[i] << 40 | at, len)),
+                )
+                .map(|(at, len)| (at, at + len))
+                .collect();
+            for (op, traffic) in ops.iter_mut().zip(sources.finish(given_back)) {
+                op.traffic = traffic;
             }
         }
         // What the capture deferred is the session's to give back now.
@@ -9436,6 +9462,7 @@ impl<T: Transport> Session<T> {
                     distinct_read: o.distinct[0],
                     distinct_write: o.distinct[1],
                     reuse: o.reuse,
+                    traffic: o.traffic,
                     products: o.products.clone(),
                     programs: o.programs.clone(),
                     other_card: o.desc.agent.is_some(),

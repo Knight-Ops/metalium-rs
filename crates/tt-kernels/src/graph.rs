@@ -789,6 +789,7 @@ mod tests {
             programs: Vec::new(),
             distinct: [0; 2],
             reuse: Default::default(),
+            traffic: Default::default(),
             products: Vec::new(),
             desc: Arc::new(desc),
             cost: Default::default(),
