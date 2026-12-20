@@ -135,13 +135,19 @@ impl Qwen35Config {
         Self { layers, ..self }
     }
 
-    /// Layer `index`'s kind for the profile, the layers of that kind in this configuration and in
-    /// the whole model.
-    pub fn layer_kind(&self, index: usize) -> (&'static str, usize, usize) {
+    /// The model's layer `index`'s kind for the profile, and the layers of that kind among `here`
+    /// (those this card runs: all of this configuration's, or a pipeline stage's) and in the whole
+    /// model.
+    pub fn layer_kind(
+        &self,
+        index: usize,
+        here: std::ops::Range<usize>,
+    ) -> (&'static str, usize, usize) {
         let full = self.is_full(index);
-        let count = |layers: usize| (0..layers).filter(|&i| self.is_full(i) == full).count();
+        let count =
+            |layers: std::ops::Range<usize>| layers.filter(|&i| self.is_full(i) == full).count();
         let name = if full { "attention" } else { "deltanet" };
-        (name, count(self.layers), count(self.model_layers))
+        (name, count(here), count(0..self.model_layers))
     }
 
     /// Whether layer `index` is full attention (else a Gated DeltaNet).
@@ -2349,6 +2355,21 @@ mod tests {
         tied_head: true,
         output_gate: GateActivation::Silu,
     };
+
+    /// A pipeline's stage names its layers by the model's numbers and counts only its own, so each
+    /// card's profile scales to the whole model.
+    #[test]
+    fn a_stages_layers_are_the_models() {
+        // Every fourth of 32 layers is attention; the stage holds layers 2 to 6, so only its
+        // second (the model's layer 3) is.
+        let kinds: Vec<_> = (2..7).map(|i| QWEN3_5_4B.layer_kind(i, 2..7)).collect();
+        let linear = ("deltanet", 4, 24);
+        assert_eq!(kinds, [linear, ("attention", 1, 8), linear, linear, linear]);
+        // A run of the first four layers is scaled to all 32.
+        let run = QWEN3_5_4B.with_layers(4);
+        assert_eq!(run.layer_kind(3, 0..run.layers), ("attention", 1, 8));
+        assert_eq!(run.layer_kind(0, 0..run.layers), ("deltanet", 3, 24));
+    }
 
     fn logits(model: &Qwen35<Flex>, state: &mut State<Flex>, ids: &[i32]) -> Vec<f32> {
         model
