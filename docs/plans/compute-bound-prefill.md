@@ -459,6 +459,64 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
     1.7k listed entries against 110k. The estimate charges listed entries little, while the card profile at 8-row
     chunks put the delta rule at 21%. So the card decides. Fast leaf 4 is the candidate on run-g: step355 on card 0,
     the agreement gate at 32-row chunks, and an l4 prefill ABBA against main+hyper (chain block 3).
+  - **Fused: `W` and `U` solved in F32 in the recurrence's op (built 2026-12-19; -12.8% on four layers on card 0;
+    whole-model agreement passed 2026-12-20).**
+    Before it, a Qwen4 chunk of 32 rows or more under the performance contract ran the form above (the wide
+    part's fast products, `T` merged from leaves of 4, then `burn_tt::delta_blocks`, since deleted); the token op runs only for
+    decode, shorter chunks and the reference contract. `burn_tt::delta_wy` takes `A` and the right-hand sides instead
+    of `W` and `U` and solves `(I + A) [W | U] = [beta K exp(G) | beta V]` by forward substitution on the SFPU
+    (`tt_kernels::sfpu::solve`, one `SFPMAD` a term, 3,690 instructions a tile): no `T`, no merge products, no row
+    gathers for them. A head's value columns split over 2 or 4 jobs where there are units, bit for bit the whole.
+    - **Error, host probe** (`probe_delta_blocks_products`, 128 rows, 4 heads, median output error / worst row / state,
+      relative to the f64 token rule):
+
+      | Keys | Token op | Main (products, leaf 4) | Fused | Fused, exact `A` | Fused, exact `P` | Fused, exact recurrence |
+      |---|--:|--:|--:|--:|--:|--:|
+      | unrelated | 1.14e-3 / 2.30e-3 / 1.12e-4 | 2.66e-3 / 4.41e-3 / 1.94e-3 | 2.04e-3 / 3.69e-3 / 1.18e-3 | 2.04e-3 | 1.23e-3 | 1.04e-3 |
+      | alike 0.95, `beta` >= 0.9 | 1.23e-3 / 1.59e-3 / 7.28e-4 | 2.93e-3 / 7.74e-3 / 5.49e-3 | 2.27e-3 / 5.10e-3 / 3.06e-3 | 2.29e-3 | 1.87e-3 | 1.23e-3 |
+
+      The solve alone is 1.5e-7. What is left is the recurrence's products and `P = Q K^T` on the Matrix Unit. `A`'s
+      error doesn't show: it acts on `V'`, a residual.
+    - **Derived bound** (`tt_models::delta_bound::{unit_lower_solve, WyState, wy_head}`; every product's worst case, growth
+      through the true `(I + A)^-1` and across blocks by the rule's own linear map). The largest part is `P` for
+      unrelated keys' outputs and **`A` for alike keys** (32 rows: 17 times the outputs' RMS, against 2.7 for `P`,
+      0.3 for the recurrence and 0.003 for the solve). With alike keys the whole bound exceeds the values from one block
+      on and compounds over a chunk, so it proves no gross error there and no more; the modelled card stays under 5%
+      of it. With `A` and `P` in F32 it would be 0.1-0.4 of the RMS at 32 rows.
+    - **Size of an F32 `A` and `P`** (not built): `K K^T` and `Q K^T` per key head and block are 4 tile products each on
+      the SFPU, about 24,000 instructions a block (4,096 `SFPMAD`s and their lane broadcasts; an estimate from the
+      solve's own ratio, not measured), ~18 us of a unit; 16 key heads x 8 blocks of a 256-row chunk are 128 such jobs.
+      `P` first: it is the one the measured error shows.
+    - **Plan** (dummy, four layers, three of them DeltaNet, one card, 256-row chunk, cache 2,048, block choices unpinned,
+      runs `wy0` and `wy1`; the prior cost model):
+
+      | `deltanet.rule` a chunk | Ops | Listed entries | GDDR moved | Estimate |
+      |---|--:|--:|--:|--:|
+      | Main (products) | 225 | 4.30M | 1.50 GB | 3.97 ms |
+      | Fused | 97 | 1.45M | 0.73 GB | 1.86 ms |
+
+      The whole chunk: 822 to 691 ops, 41.9 to 39.8 ms (-5%). The estimate does not price the solve's instructions: a
+      unit's 8 blocks of 6 tiles (64 jobs, each half a head's columns) are 177,000 words, at least 0.13 ms a layer at
+      one a cycle, so about 2.3 ms against 3.97 is the fairer reading. The estimate has been wrong about this op
+      before (above), so the card decides.
+    - **Card 0 (2026-12-19):** four layers, 2,040 tokens in 256-row chunks, cache 2,048, Auto blocks, B A A B, two runs an
+      arm: products 1,030.8 / 1,027.8 ms, fused 890.4 / 905.3 ms, **-12.8%**, decode flat, the same tokens
+      (`1797717957`, `1797718049`, `1797718153`, `1797718256`). All 14 gates pass (`1797717933`). That is 16.4 ms a chunk
+      against the 2.1 planned. The planner had the entries right (10.80M to 7.92M, planned and stored) and their time
+      wrong. A fixed cost an entry and an op explains about 40% of it; the rest is open, with no profile of these runs
+      ([log](../learnings/performance-log.md#qwen4-35b-a3b-the-chunkwise-delta-rule-as-one-fused-op-its-solve-on-the-sfpu-four-layers-2026-12-19-card-0)).
+    - **The whole model, two cards (2026-12-20, `ab9ebef3`):** agreement in 32-row chunks passes
+      (`silicon_tp_qwen4::the_whole_model_in_chunks_of_32_rows_agrees_with_transformers`, `1797734515`): top-1 95.31% (floor
+      94.09%), top-5 100%, PCC 0.992758 (floor 0.98734); the token rule had 95.31% / 0.991420, the products 93.75% / 0.992586.
+      An 8,192-token prefill in 128-row chunks takes 41.88 s against 47.76, decode 84.09 ms against 85.49 (`1797736069`
+      against `1797715424`). That difference includes main's other changes, of which #107's zero-stride expand can matter; the rule's
+      own share is the A/B above ([log](../learnings/performance-log.md#the-whole-model-on-two-cards-2026-12-20)).
+    - **Not covered by the agreement:** each of its prompts is one 32-row block, so state carried between a chunk's blocks rests
+      on `step401` and the bounds. `step401` over four blocks on ttsim, alike keys (outputs / state error over the largest
+      value): fused 2.29e-3 / 6.18e-3, products 3.09e-3 / 6.77e-3, token op 1.81e-3 / 4.26e-3.
+    - Gates: `step400_unit_lower_solve`, `step401_delta_wy`. The products' route on the card (`burn_tt::delta_blocks`, its gate
+      `step355`) and the A/B's knob `TT_DELTA_WY` are deleted (failed-approaches). `T`'s products stay only in the rule
+      composed of Burn ops, which Flex runs, and a state shape the op refuses.
   - The composed form failed PCC at blocks of 16 and gained nothing at 4 (failed-approaches, "Prefill"). The oracle is
     `qwen35::delta_rule_chunkwise` with `delta_bound`; `step341` is the start of its gate. tt-metal's op takes 1.28 ms
     for 2,048 tokens and 32 heads on one device, so ~38 ms for Qwen4's 30 layers a 2,048-token chunk.
@@ -502,7 +560,7 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
     products 36 ops 26.3 ms, mixed movement and element-wise 90 ops 12.8 ms, other 20 ops 0.6 ms. Movement is ~52 ms
     (the named layout copies above are its largest ~35).
   - **Projection if every item meets its estimate** (four layers, one card, 512 rows): Q3's gathers 26 → ~2 (whole
-    tiles, bit for bit: `step355::the_whole_tile_inverse_is_the_split_one_bit_for_bit`), router 40 → ~5, staircase
+    tiles, bit for bit: `step355::the_whole_tile_inverse_is_the_split_one_bit_for_bit`, a gate since deleted), router 40 → ~5, staircase
     32 → 0 (landed), products 47 → ~20, movement 52 → ~25 (D1's strided copies plus tile-granular cat/reshape/select),
     element-wise and mixed 34 → ~15, route_pages 15 → ~3, the rest ~3: **~73 ms**, about 3.4× today. ×10 for 40 layers
     gives ~0.73 s a 512-token chunk, ~12 s for 8k tokens. That meets M1 but not M2 (≤3 s for 8k needs ~19 ms here).
