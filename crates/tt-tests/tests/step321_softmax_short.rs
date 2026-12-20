@@ -860,12 +860,18 @@ fn two_cards_run_it_as_the_composition() {
             let x = e
                 .upload(&matrix(rows, cols, first, 90), rows, cols)
                 .unwrap();
-            let max = e.reduce(x, ReduceOp::Max, Axis::Cols, None).unwrap().0;
+            let max = e
+                .reduce(x, ReduceOp::Max, Axis::Cols, None, false)
+                .unwrap()
+                .0;
             let ex = e
                 .eltwise_op(op(kind_sfpu::SUB_EXP), x, Some(max), None)
                 .unwrap()
                 .0;
-            let sum = e.reduce(ex, ReduceOp::Sum, Axis::Cols, None).unwrap().0;
+            let sum = e
+                .reduce(ex, ReduceOp::Sum, Axis::Cols, None, false)
+                .unwrap()
+                .0;
             let want = e
                 .eltwise_op(op(kind_sfpu::DIV), ex, Some(sum), None)
                 .unwrap()
@@ -894,12 +900,18 @@ fn two_cards_run_it_as_the_composition() {
                 scalar2: 0.0,
             };
             let xs = e.eltwise_op(mul, x, None, None).unwrap().0;
-            let max = e.reduce(xs, ReduceOp::Max, Axis::Cols, None).unwrap().0;
+            let max = e
+                .reduce(xs, ReduceOp::Max, Axis::Cols, None, false)
+                .unwrap()
+                .0;
             let ex = e
                 .eltwise_op(op(kind_sfpu::SUB_EXP), xs, Some(max), None)
                 .unwrap()
                 .0;
-            let sum = e.reduce(ex, ReduceOp::Sum, Axis::Cols, None).unwrap().0;
+            let sum = e
+                .reduce(ex, ReduceOp::Sum, Axis::Cols, None, false)
+                .unwrap()
+                .0;
             let want = e
                 .eltwise_op(op(kind_sfpu::DIV), ex, Some(sum), None)
                 .unwrap()

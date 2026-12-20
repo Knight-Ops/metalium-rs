@@ -650,8 +650,10 @@ fn sim_chips_factory(
             op: tt_kernels::sfpu::reduce::ReduceOp,
             axis: tt_kernels::sfpu::reduce::Axis,
             then: tt_kernels::tensor::ReduceThen,
+            reorder: bool,
         ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.reduce(&mut self.session, a, op, axis, then)
+            self.buffers
+                .reduce(&mut self.session, a, op, axis, then, reorder)
         }
         fn rms(
             &mut self,

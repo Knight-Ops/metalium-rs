@@ -4219,9 +4219,10 @@ where
         op: tt_kernels::sfpu::reduce::ReduceOp,
         axis: tt_kernels::sfpu::reduce::Axis,
         then: tt_kernels::tensor::ReduceThen,
+        reorder: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let run = |bf: &mut DramBuffers, s: &mut Session<T>, m: &Map<'_>| {
-            bf.reduce(s, m.id(a)?, op, axis, then)
+            bf.reduce(s, m.id(a)?, op, axis, then, reorder)
         };
         // Along a row only: a reduction over rows would mix the cards' rows.
         match axis {

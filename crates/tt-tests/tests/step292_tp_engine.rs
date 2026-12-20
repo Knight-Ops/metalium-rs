@@ -1462,6 +1462,7 @@ fn a_cache_by_heads_is_read_by_its_ops_alone() {
                 tt_kernels::sfpu::reduce::ReduceOp::Sum,
                 tt_kernels::sfpu::reduce::Axis::Rows,
                 None,
+                false,
             ),
             "a reduction over a chunk's rows a card",
             "rows of attention by head",

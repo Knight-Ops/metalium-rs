@@ -10950,7 +10950,8 @@ impl<T: Transport> Session<T> {
 
     /// [`Session::reduce`] with `then`'s exact unary kind applied to the result before its pack
     /// ([`tensor::sfpu_reduce_then`]): one op where there were two, bit for bit. Refused for a
-    /// sum over rows (Flex's order, its own kernel) and a reduction too long for one tile.
+    /// sum over rows (Flex's order, its own kernel) and a reduction too long for one tile that is
+    /// not split ([`Session::reduce_in`]).
     pub fn reduce_then(
         &mut self,
         a: &DramTensor,
@@ -10958,7 +10959,38 @@ impl<T: Transport> Session<T> {
         axis: crate::sfpu::reduce::Axis,
         then: tensor::ReduceThen,
     ) -> Result<DramTensor, TensorError> {
+        self.reduce_in(a, op, axis, then, false)
+    }
+
+    /// [`Session::reduce_then`], a few rows too long for one run ([`tensor::reduce_splits`]) split
+    /// over units: every chunk of a row accumulated at once, then the chunks' accumulators
+    /// reduced, two ops where one unit a tile row carried its partial from chunk to chunk. Bit for
+    /// bit the same for an op any order gives the bits of
+    /// ([`ReduceOp::any_order`](crate::sfpu::reduce::ReduceOp::any_order)). A sum or product is
+    /// another order's, fixed by the shape (`sfpu::reduce::reference_split`), so only with
+    /// `reorder`: the performance contract's (ADR 0008).
+    pub fn reduce_in(
+        &mut self,
+        a: &DramTensor,
+        op: crate::sfpu::reduce::ReduceOp,
+        axis: crate::sfpu::reduce::Axis,
+        then: tensor::ReduceThen,
+        reorder: bool,
+    ) -> Result<DramTensor, TensorError> {
         use crate::sfpu::reduce::{Axis, ReduceOp};
+        if axis == Axis::Cols
+            && (reorder || op.any_order())
+            && tensor::reduce_splits(op, [a.rows, a.cols], then)
+        {
+            let alloc = &mut self.dram_state()?.alloc;
+            let work = tensor::reduce_split_partials(alloc, a, op)?;
+            let units = self.spread_for(tiles_of(a)).clamp(1, work.jobs.len());
+            let partials = self.execute_on(work, units, RESET_BUDGET)?;
+            partials.set_pad(tensor::Pad::Undefined);
+            let out = self.reduce_in(&partials, op, axis, then, reorder);
+            self.free(partials)?;
+            return out;
+        }
         if (op, axis) == (ReduceOp::Sum, Axis::Rows) {
             if then.is_some() {
                 return Err(TensorError::Shape(
