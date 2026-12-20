@@ -491,6 +491,8 @@ pub(crate) struct Capture {
     pub(crate) ops: Vec<OpRecord>,
     /// An op failed part-way through being captured: the first, named, with its error.
     pub(crate) failed: Option<String>,
+    /// What measuring inside it did ([`crate::startup::Measured`]).
+    pub(crate) measured: crate::startup::Measured,
     /// That op's programs were refused for scattered room ([`TraceError::ProgramsScattered`]).
     pub(crate) scattered: bool,
     /// That op's programs were refused because the capture's own fill a unit
@@ -669,6 +671,8 @@ pub(crate) struct UnitTrace {
     /// [`UnitTrace::stream_programs`]: what the host's cache model takes on after a replay is
     /// queued (`Session::replay`).
     pub(crate) stream_copies: Vec<u32>,
+    /// The program segments its capture began ([`UnitCapture::program_segments`]).
+    pub(crate) program_segments: u32,
     /// As [`UnitCapture::sections`].
     pub(crate) sections: Vec<u32>,
     /// What the unit's stream and its sections are made of, and their GDDR bytes.
@@ -938,6 +942,7 @@ mod tests {
                 })
                 .collect(),
             failed: None,
+            measured: Default::default(),
             scattered: false,
             crowded: false,
             weight_anchor: None,

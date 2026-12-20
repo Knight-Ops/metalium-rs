@@ -301,6 +301,16 @@ struct Resident {
     reserved: bool,
 }
 
+/// A resident program as [`ProgramCache::programs`] lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kept {
+    pub at: u64,
+    pub words: Arc<[u32]>,
+    pub hash: u64,
+    pub held: u32,
+    pub protected: bool,
+}
+
 /// One tile's program cache: see the module documentation.
 pub struct ProgramCache {
     region: Region,
@@ -662,6 +672,48 @@ impl ProgramCache {
             .iter()
             .find(|r| r.at == at)
             .map(|r| (r.words.clone(), r.hash))
+    }
+
+    /// Every program resident, the least recently used first: what
+    /// `Session::programs_aside` takes out for a measurement and puts back.
+    pub fn programs(&self) -> Vec<Kept> {
+        let mut all: Vec<&Resident> = self.resident.iter().collect();
+        all.sort_by_key(|r| r.last_use);
+        all.into_iter()
+            .map(|r| Kept {
+                at: r.at,
+                words: r.words.clone(),
+                hash: r.hash,
+                held: r.held,
+                protected: r.protected,
+            })
+            .collect()
+    }
+
+    /// Evict every program, the ones the capture in progress protects too: the caller has kept
+    /// them ([`ProgramCache::programs`]) and waited for whatever could run them.
+    pub fn take_out(&mut self) {
+        self.unprotect_all();
+        self.unpin_all();
+        self.clear_unprotected();
+    }
+
+    /// Put a program [`ProgramCache::programs`] kept back where it was, as it was held and
+    /// protected, unpinned once [`ProgramCache::unpin_all`] says so: [`Placed::Upload`] if the
+    /// caller must write it.
+    pub fn put_back(&mut self, p: &Kept) -> Result<Placed, CacheError> {
+        let placed = self.restore(&p.words, p.hash, p.at, true)?;
+        // Restored, it is held once.
+        match p.held {
+            0 => self.release(p.at),
+            n => (1..n).for_each(|_| {
+                self.hold(p.at);
+            }),
+        }
+        if p.protected {
+            self.protect(p.at);
+        }
+        Ok(placed)
     }
 
     /// Put `words` (of [`hash`] `h`) back at `at`, where a trace names it, pinned and held:
@@ -1212,6 +1264,47 @@ mod tests {
             }
         }
         assert!(c.stats().hits > 0 && c.stats().evictions > 0);
+    }
+
+    #[test]
+    fn programs_taken_out_come_back_where_and_as_they_were() {
+        let mut c = ProgramCache::new(region(4096));
+        for tag in 0..6 {
+            let words: Arc<[u32]> = prog(tag, 40 + 8 * tag as usize).into();
+            let at = match c.place_hashed(&words, hash(&words)).unwrap() {
+                Placed::Upload(at) => at,
+                other => panic!("{other:?}"),
+            };
+            for _ in 0..tag % 3 {
+                c.hold(at);
+            }
+            if tag % 2 == 1 {
+                c.protect(at);
+            }
+        }
+        c.unpin_all();
+        let before = c.programs();
+        let (room, generation) = (c.room(), c.generation());
+        c.take_out();
+        assert_eq!(c.resident_bytes(), 0);
+        // Another program in their place, then evicted.
+        assert!(matches!(c.place(&prog(99, 200)), Ok(Placed::Upload(_))));
+        c.unpin_all();
+        c.take_out();
+        for p in &before {
+            assert_eq!(c.put_back(p), Ok(Placed::Upload(p.at)));
+        }
+        c.unpin_all();
+        assert_eq!(c.programs(), before);
+        assert_eq!((c.room(), c.generation()), (room, generation));
+        // Evicted in the order they would have been.
+        let kept: Vec<u64> = before
+            .iter()
+            .filter(|p| p.protected)
+            .map(|p| p.at)
+            .collect();
+        c.clear_unprotected();
+        assert_eq!(c.programs().iter().map(|p| p.at).collect::<Vec<_>>(), kept);
     }
 
     #[test]

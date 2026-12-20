@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Block choices are measured with the capture's programs set aside](#block-choices-are-measured-with-the-captures-programs-set-aside-2026-12-20-card-0) | 2026-12-20 | measuring inside a chunk capture had the few KB its own programs left: 93 to 97 candidates skipped and 5 products unmeasured a build |
 | [Qwen4-35B-A3B: grouped products read a by-column weight by column, four layers, kept](#qwen4-35b-a3b-grouped-products-read-a-by-column-weight-by-column-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | expert weights read in pieces of up to 16 KiB, not a tile a request: a 2,040-token prefill 1,012.7 -> 972.9 ms (-3.9%, the size uncertain), decode +0.33% |
 | [What one read costs the mover, and what 120 units can read: a cheaper face-row read killed](#what-one-read-costs-the-mover-and-what-120-units-can-read-a-cheaper-face-row-read-killed-2026-12-20-card-0) | 2026-12-20 | 120 units reading 64 bytes each together get ~45 GB/s whatever the software does (a bare loop 45.1, `SELECT_ROWS` 46.2); on 32 units or fewer the mover's software binds, 217 cycles against 100; no mover change |
 | [The router's row scatter dealt over the units, kept](#the-routers-row-scatter-dealt-over-the-units-kept-2026-12-20-cards-0-and-1) | 2026-12-20 | `route_pages`' scatter and restore: 426 -> 19 us at 128 tokens, 1,697 -> 34 us at 512; no whole-model run yet |
@@ -574,6 +575,36 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Block choices are measured with the capture's programs set aside (2026-12-20, card 0)
+
+With `TT_MATMUL_BLOCK` unset, a product's block is chosen by timing its candidates inside the capture that first plans it.
+A Qwen4 chunk's own programs are more than a unit's cache holds (240 KB), and the capture protects the ones of its current
+segment, so the candidates had the last few KB. On main (87c3c709, card 0, four layers, 256-row chunks, three builds:
+`1797782856`, `1797783009`, `1797783162`) 97, 93 and 93 candidates did not capture, five products kept `Auto`'s block
+unmeasured in each build, and each build had one capture refused as scattered and taken again. Once, in
+`1797782485`, a capture was refused for good and the build failed. Which candidates fitted depended on what the
+capture held at that moment.
+
+Three repairs:
+
+- **The programs are set aside.** Everything queued is waited for, every unit's cache is emptied for the measurement
+  (`Session::programs_aside`), and each program is written back where it was, held and protected as it was. The words
+  written back are the cache's own, so fused code returns as the words that were validated. A unit with a list still
+  queued is refused by name, and a capture whose programs cannot be put back fails by name.
+- **A candidate begins no segments.** A candidate that began one was timed with its program copies, and in `1797782485` a
+  replay was refused for copying over the paused capture's programs. One larger than the whole cache is
+  skipped by name.
+- **A capture still scattered in a cleared cache begins a segment.** A second clear would not have packed it.
+
+A capture refused for good now names the op and what to do, and the startup report has each trace's segments, the bytes it
+copies back a replay, and its products and candidates measured and skipped. Each product measured prints its fastest five.
+
+Gates: `step245_measured_block` (`a_measurement_in_a_full_cache_times_every_candidate`,
+`a_measurement_in_a_segmented_capture_times_every_candidate`), `step354_program_segments`
+(`a_capture_scattered_in_a_cleared_cache_begins_a_segment`), each with the repair taken out as its control.
+
+The refusal for copying over the capture is closed by the second repair, but it was seen once and no gate reproduces it.
 
 ## Qwen4-35B-A3B: grouped products read a by-column weight by column, four layers, kept (2026-12-20, card 0)
 

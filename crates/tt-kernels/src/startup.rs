@@ -137,6 +137,22 @@ pub struct TraceRecord {
     pub pieced_units: usize,
     pub channels_max: usize,
     pub store_pieces_max: usize,
+    /// The most program segments a unit's capture began (0: its programs fit the cache), and the
+    /// program bytes the units' streams copy back every replay: summed and on the fullest unit.
+    pub segments_max: u32,
+    pub copy_bytes: u64,
+    pub copy_bytes_max: u64,
+    pub measured: Measured,
+}
+
+/// What a capture paused to measure did: the products timed and those left on `Auto`'s block
+/// because their measurement failed, the candidates timed and those that did not capture.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Measured {
+    pub products: u32,
+    pub unmeasured: u32,
+    pub candidates: u32,
+    pub skipped: u32,
 }
 
 /// A named event of a build: a warm-up run, a capture, with what it made.
@@ -239,13 +255,14 @@ impl fmt::Display for Report {
                 f,
                 "\n### Traces stored\n\n| thread | trace | pass | ops | units | entries | max a unit | \
                  padding | top level | GDDR MB | max a unit MB | programs MB | programs max | \
-                 analyse s | store s | digest | pieced units | channels max | store pieces max |\n\
-                 |---|--:|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|---|--:|--:|--:|"
+                 analyse s | store s | digest | pieced units | channels max | store pieces max | segments max | \
+                 copied back MB a replay | max a unit KB | products measured / unmeasured | candidates timed / skipped |\n\
+                 |---|--:|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|---|--:|--:|--:|--:|--:|--:|--:|--:|"
             )?;
             for t in &self.traces {
                 writeln!(
                     f,
-                    "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {:.3} | {:.3} | {:.3} | {} | {:.3} | {:.3} | {} | {} | {} | {} |",
+                    "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {:.3} | {:.3} | {:.3} | {} | {:.3} | {:.3} | {} | {} | {} | {} | {} | {:.3} | {:.1} | {} / {} | {} / {} |",
                     t.thread,
                     t.trace,
                     t.pass,
@@ -265,6 +282,13 @@ impl fmt::Display for Report {
                     t.pieced_units,
                     t.channels_max,
                     t.store_pieces_max,
+                    t.segments_max,
+                    t.copy_bytes as f64 / 1e6,
+                    t.copy_bytes_max as f64 / 1e3,
+                    t.measured.products,
+                    t.measured.unmeasured,
+                    t.measured.candidates,
+                    t.measured.skipped,
                 )?;
             }
         }

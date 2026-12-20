@@ -325,3 +325,128 @@ fn in_pieces_the_trace_still_replays_as_the_eager_ops() {
     })
     .unwrap_or_else(|e| panic!("{e}"));
 }
+
+/// [`SPREAD`]'s ops on `x`, each its own programs, `filler` words no trace names placed after
+/// each one's; the last op's output, or the first refusal.
+fn spread<T: tt_device::Transport>(
+    s: &mut Session<T>,
+    x: &DramTensor,
+    kinds: &[u32],
+    filler: usize,
+) -> Result<DramTensor, TensorError> {
+    let mut y = s.eltwise(op(kind_sfpu::ABS), x, None)?;
+    for (i, &k) in kinds.iter().enumerate() {
+        if filler > 0 {
+            s.probe_place_filler(0, 0xf111_0000 + i as u32, filler)?;
+        }
+        let next = s.eltwise(op(k), &y, None)?;
+        s.free(std::mem::replace(&mut y, next))?;
+    }
+    Ok(y)
+}
+
+const SPREAD: [u32; 7] = [
+    kind_sfpu::SQRT,
+    kind_sfpu::TANH,
+    kind_sfpu::SIGMOID,
+    kind_sfpu::SIN,
+    kind_sfpu::COS,
+    kind_sfpu::ATAN,
+    kind_sfpu::EXP,
+];
+
+/// A capture whose programs lie apart (evictable words between them) with room for the next op's
+/// in all but in no one place is refused as scattered, so that it is taken again in cleared
+/// caches. Scattered there too, another clear would not pack it: it begins a program segment
+/// (`Session::clear_unprotected_programs`), and its replays are the eager ops. The control: without
+/// that, it is refused for good, as a Qwen4 chunk was (`1797782485`).
+#[test]
+fn a_capture_scattered_in_a_cleared_cache_begins_a_segment() {
+    use tt_kernels::session::{probe_unrepaired, UNREPAIRED_SCATTERED};
+    const FILLER: usize = 128;
+    open(|s| {
+        let want: Vec<Vec<u32>> = [2u64, 3]
+            .iter()
+            .map(|&seed| {
+                let x = s.upload(&values(seed, N), 1, N).unwrap();
+                let y = spread(s, &x, &SPREAD, 0).unwrap();
+                bits(&s.download(&y).unwrap())
+            })
+            .collect();
+        // What all but the last op's programs take, and a filler after each.
+        let x = s.upload(&values(1, N), 1, N).unwrap();
+        let bytes = |s: &mut Session<_>, kinds: &[u32]| {
+            s.begin_trace().unwrap();
+            spread(s, &x, kinds, 0).unwrap();
+            let id = s.end_trace().unwrap();
+            let f = s.trace_footprint(id).unwrap()[0].clone().unwrap();
+            s.release_trace(id).unwrap();
+            f.program_bytes
+        };
+        let most = bytes(s, &SPREAD[..SPREAD.len() - 1]);
+        let all = bytes(s, &SPREAD);
+        let room = (4 * FILLER * SPREAD.len()) as u64;
+        eprintln!("{most} bytes but for the last op, {all} with it, {room} between them");
+        assert!(
+            all - most <= room,
+            "the last op's programs have no room at all"
+        );
+        s.limit_program_cache((most + room).next_multiple_of(16))
+            .unwrap();
+        let capture = |s: &mut Session<_>| {
+            s.begin_trace().unwrap();
+            let y = spread(s, &x, &SPREAD, FILLER);
+            (y, s.end_trace())
+        };
+        let scattered = |r: &Result<_, TensorError>| {
+            matches!(r, Err(TensorError::Trace(TraceError::ProgramsScattered(_))))
+        };
+        let (_, first) = capture(s);
+        assert!(
+            scattered(&first),
+            "not scattered: {:?}",
+            first.map(|id| id.raw())
+        );
+
+        probe_unrepaired(UNREPAIRED_SCATTERED);
+        s.clear_unprotected_programs().unwrap();
+        let (_, again) = capture(s);
+        assert!(
+            scattered(&again),
+            "the control passed: {:?}",
+            again.map(|id| id.raw())
+        );
+        probe_unrepaired(0);
+
+        s.clear_unprotected_programs().unwrap();
+        let (y, id) = capture(s);
+        let (y, id) = (y.unwrap(), id.unwrap());
+        let f = s.trace_footprint(id).unwrap()[0].clone().unwrap();
+        assert!(f.stream_restores > 0, "no segment was begun");
+        for (seed, want) in [2u64, 3].iter().zip(&want) {
+            let new = s.upload(&values(*seed, N), 1, N).unwrap();
+            s.copy_into(&new, &x).unwrap();
+            for i in 0..2 {
+                s.replay(id).unwrap();
+                assert_eq!(
+                    &bits(&s.download(&y).unwrap()),
+                    want,
+                    "seed {seed}, replay {i}"
+                );
+            }
+        }
+        s.release_trace(id).unwrap();
+
+        // Only for the capture after the clear.
+        let (_, next) = capture(s);
+        eprintln!(
+            "a capture after that one: {}",
+            if scattered(&next) {
+                "scattered"
+            } else {
+                "kept"
+            }
+        );
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+}
