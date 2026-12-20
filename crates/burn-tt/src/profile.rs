@@ -15,6 +15,9 @@
 //!   - every trace's ops the same way, by name (`SharedStateTraces` keys, `TracedInference::set_name`),
 //!     with how many replays covered them;
 //!   - each trace's replays (input write, replay, output read);
+//!   - each trace's memory traffic at the card's full rate, by who wrote each byte, why it is read
+//!     again and what becomes of what is written; the mover's own work by kind of move; and, where
+//!     a model names its layers ([`layer`]), time and traffic scaled to the whole model;
 //!   - each trace's GDDR reads card-wide, from every unit's marks of what it issued: how long the
 //!     card read at what share of its rate, and by label the rate in eighths of the ops' spans;
 //!   - the host's side: server-thread time and calls per Burn op, the session's host stages,
@@ -241,25 +244,50 @@ impl Profile {
     }
 }
 
+/// Every host stage after the one it is part of, with how deep it lies.
+fn stage_tree() -> Vec<(tt_kernels::session::HostStage, usize)> {
+    use tt_kernels::session::HostStage;
+    fn below(of: Option<HostStage>, depth: usize, out: &mut Vec<(HostStage, usize)>) {
+        for stage in HostStage::ALL.into_iter().filter(|s| s.parent() == of) {
+            out.push((stage, depth));
+            below(Some(stage), depth + 1, out);
+        }
+    }
+    let mut out = Vec::new();
+    below(None, 0, &mut out);
+    out
+}
+
 /// The session's counters as text: where the server thread's time went queueing ops, the
 /// dataflow counts, and how many lists each tile took.
 pub(crate) fn session_text<T: tt_device::Transport>(s: &tt_kernels::session::Session<T>) -> String {
     let mut out = String::new();
     let h = s.host_times();
-    let total: Duration = h.stages.iter().map(|(_, t)| t.time).sum();
+    // A stage's parts are in its own time: only the stages that are part of no other add up.
+    let total: Duration = h
+        .stages
+        .iter()
+        .filter(|(s, _)| s.parent().is_none())
+        .map(|(_, t)| t.time)
+        .sum();
     let _ = writeln!(
         out,
-        "host stages: {} ops queued in {:.1} ms",
-        h.ops,
-        total.as_secs_f64() * 1e3
+        "host stages: {:.1} ms, {} ops queued (an indented stage is part of the one above it)",
+        total.as_secs_f64() * 1e3,
+        h.ops
     );
-    for (stage, t) in h.stages.iter().filter(|(_, t)| t.count > 0) {
+    for (stage, depth) in stage_tree() {
+        let t = h.of(stage);
+        if t.count == 0 {
+            continue;
+        }
         let _ = writeln!(
             out,
-            "  {:<10} {:>9.1} ms  x{:<8} reads {:<8} writes {}",
-            format!("{stage:?}"),
+            "  {:<20} {:>9.1} ms  x{:<8} {:>9.1} us each  reads {:<8} writes {}",
+            format!("{}{stage:?}", "  ".repeat(depth)),
             t.time.as_secs_f64() * 1e3,
             t.count,
+            t.time.as_secs_f64() * 1e6 / t.count as f64,
             t.traffic.read_calls,
             t.traffic.write_calls
         );
@@ -369,11 +397,10 @@ pub(crate) fn current_section() -> &'static str {
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `parts` joined by `.`, kept for the process's life (a section's name is a record's label).
-fn intern(parts: &[&'static str]) -> &'static str {
+/// `name`, kept for the process's life (a section's name is a record's label).
+fn intern(name: String) -> &'static str {
     static NAMES: std::sync::Mutex<BTreeMap<String, &'static str>> =
         std::sync::Mutex::new(BTreeMap::new());
-    let name = parts.join(".");
     let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&n) = names.get(&name) {
         return n;
@@ -432,7 +459,7 @@ where
     let opened = OPEN.with(|o| {
         let mut o = o.borrow_mut();
         o.push(name);
-        intern(&o)
+        intern(o.join("."))
     });
     publish::<B>(device, opened);
     let device = device.clone();
@@ -444,12 +471,33 @@ where
                 if o.is_empty() {
                     ""
                 } else {
-                    intern(&o)
+                    intern(o.join("."))
                 }
             });
             publish::<B>(&device, outer);
         })),
     }
+}
+
+/// The [`section`] of one layer: of `kind` (`"attention"`, `"linear"`, ...), of which this run has
+/// `here` and the whole model `of`. Open it around all the layer's ops, outside its other
+/// sections: the report and the plan then tell the ops that run once a layer from those that run
+/// once a replay, and scale a run of a few layers to the whole model
+/// (`tt_kernels::profile_mode::layers`). With `TT_SECTIONS` unset this does nothing.
+pub fn layer<B: burn_backend::Backend>(
+    device: &B::Device,
+    kind: &str,
+    here: usize,
+    of: usize,
+) -> Section
+where
+    B::Device: 'static,
+{
+    if !sections_on() {
+        return Section { close: None };
+    }
+    let name = intern(tt_kernels::profile_mode::layers::name(kind, here, of));
+    section::<B>(device, name)
 }
 
 /// [`section`] around `f`: `f`'s ops are charged to `name`.

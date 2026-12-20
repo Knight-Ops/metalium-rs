@@ -237,6 +237,17 @@ pub struct OpRecord {
     pub desc: std::sync::Arc<crate::graph::OpDesc>,
     /// What it adds to the trace's programs, and the arithmetic its products do ([`OpCost`]).
     pub cost: OpCost,
+    /// The programs it was the first to place on some unit, by hash, in the profile mode only.
+    pub programs: Vec<u64>,
+    /// The GDDR bytes it reads, and those it writes, each byte once however often it is moved:
+    /// `bytes` over these is how many times over it goes. Counted with `bytes`.
+    pub distinct: [u64; 2],
+    /// How its reads go back to the same memory. Counted with `bytes`.
+    pub reuse: crate::profile_mode::Reuse,
+    /// Its GDDR bytes by who wrote them and who reads them after. Counted with `bytes`.
+    pub traffic: crate::profile_mode::traffic::Traffic,
+    /// How its products were cut into work. Recorded while `bytes` is counted.
+    pub products: Vec<crate::tensor::ProductPlan>,
 }
 
 /// What one captured op adds to its trace's program caches, and the arithmetic of the products it
@@ -253,6 +264,9 @@ pub struct OpCost {
     /// to whole tiles not counted). Zero for an op that builds none, and for the product paths
     /// that do not report theirs (`Session::note_flops`).
     pub flops: u64,
+    /// `flops`, each product's times the fidelity phases it runs: what the matrix unit's time is
+    /// held against (a phase is one pass over the same operands). An SFPU op's are not in it.
+    pub flop_phases: u64,
 }
 
 impl OpCost {
@@ -263,6 +277,7 @@ impl OpCost {
         self.program_bytes += o.program_bytes;
         self.program_bytes_busiest = self.program_bytes_busiest.max(o.program_bytes_busiest);
         self.flops += o.flops;
+        self.flop_phases += o.flop_phases;
     }
 }
 
@@ -324,6 +339,12 @@ pub struct UnitFootprint {
     pub stream: Composition,
     /// Entries in the unit's own stream, padding included.
     pub top_level_entries: u32,
+    /// Those of them after the last op's, no op's either: a unit that sat the last ops out waits for
+    /// the trace's last barrier.
+    pub closing_entries: u32,
+    /// Those of them that are padding. A `PAIR_CALL`'s sections are padded as they are captured, so
+    /// an op's counts hold theirs; these are no op's.
+    pub top_level_padding: u32,
     /// GDDR bytes of the stream and the sections, as allocated (whole slots).
     pub gddr_bytes: u64,
     /// GDDR bytes of the copy of its programs a replay's B mover restores from, as allocated (whole
@@ -376,6 +397,8 @@ pub(crate) struct UnitCapture {
     /// generation when taken ([`crate::program_cache::ProgramCache::generation`])
     /// and the address.
     pub(crate) held_programs: Vec<(u64, u64)>,
+    /// Entries after the last op's: the wait of a unit that sat the last ops out.
+    pub(crate) closing: u32,
     /// Entries in each reader and writer section stored for the stream's
     /// `PAIR_CALL`s, chunk padding included: reader, then writer, per packet.
     pub(crate) sections: Vec<u32>,
@@ -414,6 +437,16 @@ pub(crate) struct UnitCapture {
 /// and offset. No channel is this one, so nothing that reads the captured stream (the barrier
 /// analysis, the residency plan, the profile's byte counts) takes it for a tensor's.
 pub(crate) const PROGRAM_STORE: u32 = u32::MAX;
+
+/// Does a record of `op` move rows or a block that an index on the card chooses? The host's
+/// expansion reads every index as 0: how much such a record moves is known (a scatter's as if no
+/// index repeats), and where is not.
+pub(crate) fn placed_by_index(op: u32) -> bool {
+    matches!(
+        op,
+        record::SELECT_ROWS | record::SCATTER_ROWS | record::GATHER_INDEXED
+    )
+}
 
 /// Is `e` a program copy's `READ` a segmented capture put in its stream, not yet stored?
 pub(crate) fn is_program_copy(e: &[u32; 8]) -> bool {
@@ -680,6 +713,8 @@ pub(crate) struct UnitTrace {
     /// What the unit's stream and its sections are made of, and their GDDR bytes.
     pub(crate) composition: Composition,
     pub(crate) top_level_entries: u32,
+    pub(crate) top_level_padding: u32,
+    pub(crate) closing_entries: u32,
     pub(crate) gddr_bytes: u64,
     /// Its stream's `BARRIER` entries: `[arrivals, wait-only, the barriers both stand for]`.
     pub(crate) barriers: [u32; 3],
@@ -946,6 +981,11 @@ mod tests {
                     shape: 0,
                     allocs: 0,
                     writes_unread: Vec::new(),
+                    programs: Vec::new(),
+                    distinct: [0; 2],
+                    reuse: Default::default(),
+                    traffic: Default::default(),
+                    products: Vec::new(),
                     desc: std::sync::Arc::new(crate::graph::OpDesc::test()),
                     cost: Default::default(),
                 })

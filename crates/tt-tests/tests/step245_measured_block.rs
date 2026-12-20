@@ -35,7 +35,7 @@ use std::sync::Mutex;
 
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, MEASURE_MOST, MEASURE_ROUNDS, MEASURE_STARTS};
-use tt_kernels::tensor::{self, BlockChoice, BlockStream, DramTensor, Reuse};
+use tt_kernels::tensor::{self, BlockChoice, BlockSource, BlockStream, DramTensor, Reuse};
 use tt_kernels::tile_op::reuse::AUTO_HOLDERS;
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
@@ -222,6 +222,68 @@ const SHAPES: [[usize; 3]; 4] = [
 /// [`chain`]'s product: blocked with four candidates on eight units, and the residency planner
 /// keeps some of the chain in L1 (it keeps nothing of `SHAPES[0]`'s).
 const CHAIN: [usize; 3] = [128, 768, 512];
+
+/// Who a capture of `a @ b` says chose its block.
+fn source<T: tt_device::Transport>(
+    s: &mut Session<T>,
+    a: &DramTensor,
+    b: &DramTensor,
+) -> BlockSource {
+    s.set_count_trace_bytes(true);
+    s.begin_trace().unwrap();
+    let out = s
+        .matmul_dram(
+            a,
+            false,
+            b,
+            false,
+            SrcRoute::Tf32FromFp32,
+            Fidelity::HiFi4,
+            BUDGET * 40,
+        )
+        .unwrap();
+    let id = s.end_trace().unwrap();
+    let products: Vec<_> = s
+        .trace_ops(id)
+        .unwrap()
+        .iter()
+        .flat_map(|op| op.products.clone())
+        .collect();
+    s.set_count_trace_bytes(false);
+    s.free(out).unwrap();
+    s.release_trace(id).unwrap();
+    assert_eq!(products.len(), 1, "one product: {products:?}");
+    products[0].by
+}
+
+/// With measuring off a product set to be measured runs the planner's block, and its record says
+/// nothing was timed. **Controls:** the same product measured, modelled and forced, each named so.
+#[test]
+fn a_product_says_who_chose_its_block() {
+    with_session(|s| {
+        let [m, k, n] = SHAPES[0];
+        let a = s.upload(&values(m * k, m), m, k).unwrap();
+        let b = s.upload(&values(k * n, n), k, n).unwrap();
+        measuring(s, &a, &b).expect("a blocked product");
+        s.set_measurement(false);
+        let before = scored().len();
+        assert_eq!(source(s, &a, &b), BlockSource::Unmeasured);
+        assert_eq!(scored().len(), before, "nothing is timed");
+        assert_eq!(tensor::measured().len(), 1, "the planner's pick was kept");
+        // Asked again, the kept pick is still nobody's measurement.
+        assert_eq!(source(s, &a, &b), BlockSource::Unmeasured);
+
+        s.set_measurement(true);
+        let (_, listed) = measuring(s, &a, &b).expect("a blocked product");
+        assert_eq!(source(s, &a, &b), BlockSource::Measured);
+        modelled(s);
+        assert_eq!(source(s, &a, &b), BlockSource::Planner);
+        s.set_block_stream(BlockStream::Fixed(listed[0].block));
+        assert_eq!(source(s, &a, &b), BlockSource::Forced);
+        s.free(a).unwrap();
+        s.free(b).unwrap();
+    });
+}
 
 #[test]
 fn a_measured_product_runs_its_chosen_candidate_bit_for_bit_and_times_once() {

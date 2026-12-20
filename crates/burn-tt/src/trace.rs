@@ -581,7 +581,7 @@ impl TracedInference {
         }
         let mut guard = Capturing::new(device, pass == Pass::Training);
         // A graph is captured under one contract (ADR 0006): `f` may not switch to another.
-        let contract = crate::numerics::Capture::open(numerics);
+        let contract = crate::numerics::Capture::open(device, numerics);
         let (outs, updates) = f();
         drop(contract);
         // From here nothing reads the state as the step's: the write-back below reads it as
