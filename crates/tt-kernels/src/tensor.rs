@@ -2876,7 +2876,7 @@ type FaceRowDst<'a> = dyn Fn(usize, u64) -> Option<(DramRange, u64)> + 'a;
 /// where `also(q, half)` says (a one-row split's packed twin). Spread over `units`, at most 64
 /// tiles a job, 32 with `also` (two writes a tile each: a batch's side stays within
 /// `TRANSFER_SIDE_MAX`): B reads, NC writes ([`Step::Transfer`]), no kernel, so bit for bit.
-fn face_row_jobs(
+pub(crate) fn face_row_jobs(
     t: &DramTensor,
     n: usize,
     source: impl Fn(usize) -> (usize, usize),

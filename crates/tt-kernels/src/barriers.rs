@@ -293,7 +293,10 @@ fn indexed(rec: &[[u32; 8]], out: &mut Vec<Access>) {
     };
     let mut extent: BTreeMap<u8, (u64, u64, bool)> = BTreeMap::new();
     let mut ok = true;
-    let tile_rows = bound.div_ceil(32);
+    // A dense table's row is a tile row of its own: each sampled one is an index.
+    let dense = rec[0][0] == record::SELECT_ROWS && rec[0][7] == record::SELECT_ROWS_DENSE;
+    let a_row = if dense { 1 } else { 32 };
+    let tile_rows = bound.div_ceil(a_row);
     let edge = EDGE_TILE_ROWS;
     let sampled = match rec[0][0] {
         record::GATHER_INDEXED => 0..tile_rows,
@@ -306,7 +309,7 @@ fn indexed(rec: &[[u32; 8]], out: &mut Vec<Access>) {
     };
     let rows = sampled
         .map(tile_row)
-        .flat_map(|r| [32 * r, (32 * r + 31).min(bound - 1)]);
+        .flat_map(|r| [a_row * r, (a_row * r + a_row - 1).min(bound - 1)]);
     for v in rows {
         let mut emit = |w: [u32; 8]| {
             if matches!(w[0], op::READ | op::WRITE) {
@@ -2891,9 +2894,13 @@ mod tests {
                             slot: 0,
                         }
                         .encode();
-                        for head in [record::SELECT_ROWS, record::SCATTER_ROWS] {
+                        for (head, flags) in [
+                            (record::SELECT_ROWS, 0),
+                            (record::SELECT_ROWS, record::SELECT_ROWS_DENSE),
+                            (record::SCATTER_ROWS, 0),
+                        ] {
                             let rec = [
-                                [head, 0x2_0000, 3, rows, 1, 3, 0x3_0000, 0],
+                                [head, 0x2_0000, 3, rows, 1, 3, 0x3_0000, flags],
                                 table[0],
                                 table[1],
                             ];
@@ -2932,7 +2939,7 @@ mod tests {
                                 .collect();
                             assert_eq!(
                                 sampled, every,
-                                "{head:#x}, {n} channels, {ct} columns, {rows} rows, from tile \
+                                "{head:#x} {flags}, {n} channels, {ct} columns, {rows} rows, from tile \
                                  {first}"
                             );
                         }

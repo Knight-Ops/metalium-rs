@@ -117,7 +117,9 @@ pub struct RoutePlan {
     page_iota: DramTensor,
     /// I32 `[t k, 2]`: row `r` is `(r / k, r)`, a pick's token and its flat index.
     picks: DramTensor,
-    /// I32 `[P 32, 2]`: every row `(0, t k)`, what an unused slot holds.
+    /// I32 `[P 32, 2]`: row `s` is `(s mod t, t k)`, what an unused slot `s` holds. The tokens in
+    /// turn, not one: most slots are unused, and naming one token reads that row's few places
+    /// from one or two channels.
     empty: DramTensor,
     /// I32 `[1, 2]`: `(0, t k)`.
     empty_row: DramTensor,
@@ -145,7 +147,8 @@ pub struct RoutePages {
     /// [`Unused`]'s block.
     pub page_ids: DramTensor,
     /// `[1, P 32]`: slot `32 p + i`'s token, whose row of `x` it takes (a `[1, n]` index row, as
-    /// `Session::select_rows` reads one); `0` in an unused slot. Within a page, picks ascend in
+    /// `Session::select_rows` reads one); any token in an unused slot, and
+    /// token 0 in the last ([`RouteShape::sentinel`]). Within a page, picks ascend in
     /// flat order `r = token k + j`.
     pub page_rows: DramTensor,
     /// `[1, P 32]`: slot `32 p + i`'s flat pick `r`, to gather its routing weight; `t k` in an
@@ -194,7 +197,9 @@ impl<T: Transport> Session<T> {
         let uncounted: Vec<u32> = (0..w).map(|c| u32::from(!counted(c))).collect();
         let page_iota: Vec<u32> = (0..p).flat_map(|r| (0..w).map(move |_| r as u32)).collect();
         let picks: Vec<u32> = (0..n).flat_map(|r| [(r / k) as u32, r as u32]).collect();
-        let empty: Vec<u32> = (0..32 * p).flat_map(|_| [0, n as u32]).collect();
+        let empty: Vec<u32> = (0..32 * p)
+            .flat_map(|s| [(s % t) as u32, n as u32])
+            .collect();
         let mut made: Vec<DramTensor> = Vec::new();
         let result = (|| {
             made.push(self.upload(&iota, t, k * w)?);

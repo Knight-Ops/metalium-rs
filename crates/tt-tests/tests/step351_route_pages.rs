@@ -132,7 +132,10 @@ fn model(ids: &[u32], shape: RouteShape, reversed: bool, short: bool) -> Table {
     } as u32;
     let mut table = Table {
         page_ids: vec![unused; p],
-        page_rows: vec![0; 32 * p],
+        // An unused slot names the tokens in turn, and the last slot token 0.
+        page_rows: (0..32 * p)
+            .map(|s| if s == 32 * p - 1 { 0 } else { (s % t) as u32 })
+            .collect(),
         page_picks: vec![n as u32; 32 * p],
         slot_of: vec![(32 * p - 1) as u32; n],
     };
@@ -206,8 +209,8 @@ fn check(cases: &[(&str, RouteShape, Vec<u32>)]) {
             // The capacity's last page is unused: the sentinel slot is no pick's.
             let last = shape.pages() - 1;
             assert_eq!(
-                want.page_rows[32 * last..],
-                [0; 32],
+                got.page_picks[32 * last..],
+                [(shape.tokens * shape.k) as u32; 32],
                 "{what}: last page unused"
             );
             // Negative controls, where they can tell (an expert with two picks; a short table
