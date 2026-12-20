@@ -498,7 +498,16 @@ fn without_the_window_a_long_trace_overflows() {
         let (_, t) = p.device.traces.iter().next().unwrap();
         assert_eq!((t.replays, t.overflowed), (3, 3), "every replay overflowed");
         assert_eq!(t.covered(), 0, "and none was attributed");
-        assert!(p.summary().contains("(3 overflowed)"));
+        // Unit 0 overflowed too, so no replay's spans were timed from it alone (that would have
+        // covered its ops).
+        assert_eq!(t.spans_only, 0, "unit 0's stamps outran the buffer as well");
+        assert!(
+            p.summary().contains(
+                "3 replays (3 overflowed, 0 of them timed on unit 0 alone), 0 ops covered"
+            ),
+            "{}",
+            p.summary()
+        );
         // Each is still recorded, with the units that overflowed, and its ops are named as never
         // stamped (a trace stored unwindowed is still segmented).
         assert_eq!(t.replay_records.len(), 3);
