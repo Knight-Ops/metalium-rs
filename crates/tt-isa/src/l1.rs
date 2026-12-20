@@ -56,8 +56,15 @@ pub const IMAGES: Region = Region {
 pub mod roles {
     use crate::tensix::Core;
 
-    /// One role image's slot.
-    pub const SLOT: u64 = 0x1C00;
+    /// One role image's slot. In a `profile` build 64 bytes less, which gives B's mover the 192 its
+    /// stamping needs; the largest role image there is T1's, 6,916 bytes of the 7,104, so 188 are
+    /// left. Host and firmware take it from here, so an image's load address is always the one it was
+    /// linked at, and an image that outgrows its slot does not link.
+    pub const SLOT: u64 = if cfg!(feature = "profile") {
+        0x1BC0
+    } else {
+        0x1C00
+    };
     /// The end of the last slot: NC's default reset PC, where its stub lives.
     pub const END: u64 = Core::NC.default_reset_pc() as u64;
     /// The load address (and link address) of the T0, T1 and T2 role images.

@@ -1737,6 +1737,16 @@ fn room() -> u32 {
     0
 }
 
+/// B's waits for a busy command register with its own reads, since the last barrier. The few in a
+/// fetch of the trace are here and in the fetch's stamps both.
+#[inline(always)]
+fn register() -> u32 {
+    #[cfg(feature = "profile")]
+    return *noc::register(TXN);
+    #[cfg(not(feature = "profile"))]
+    0
+}
+
 /// [`run_record`], its time less what the other sums count inside it added to
 /// `dm::b_totals::What::Records`. A `POKE_RUN` is stamped, so it is in none.
 #[inline(always)]
@@ -1755,7 +1765,7 @@ fn record_counted(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u3
         let sums = totals().sums;
         sums[..dm::b_totals::CYCLES]
             .iter()
-            .fold(room(), |a, &b| a.wrapping_add(b))
+            .fold(room().wrapping_add(register()), |a, &b| a.wrapping_add(b))
     };
     let (since, before) = (wall_clock(), inside());
     let result = run_record(me, usable, at, n);
@@ -1773,6 +1783,10 @@ fn totals_begin() {
         room: room(),
         released: wall_clock(),
     };
+    #[cfg(feature = "profile")]
+    {
+        *noc::register(TXN) = 0;
+    }
 }
 
 /// B reached the `BARRIER` entry `head`: its row, if the host asked for rows and the barrier meets the
@@ -1793,6 +1807,7 @@ fn totals_row(head: [u32; 8]) {
     } else {
         let t = totals();
         t.sums[bt::What::Room as usize] = room().wrapping_sub(t.room);
+        t.sums[bt::What::Register as usize] = register();
         let sat_out = if head[4] == 1 { bt::SAT_OUT } else { 0 };
         let at = bt::row(used);
         wr(at, unsafe { TRACE_BARRIERS } | sat_out);

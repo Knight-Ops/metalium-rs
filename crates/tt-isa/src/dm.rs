@@ -1035,14 +1035,18 @@ pub mod b_totals {
         Rearrange = 4,
         /// Its other loops over a tile: fills, picks, tilizing.
         Loops = 5,
+        /// Finding the NoC's command register still busy with its last request, before it could
+        /// issue the next: the network is behind, under the cap of reads in flight. Not the
+        /// read-back after a request, which only a clock around every one would tell.
+        Register = 6,
         /// Expanding records and issuing their moves, less what the sums above count inside them.
-        Records = 6,
+        Records = 7,
         /// Not cycles: the words [`What::Copy`] copied.
-        Words = 7,
+        Words = 8,
     }
     /// How many sums a row has, and how many of them are cycles.
-    pub const COUNT: usize = 8;
-    pub const CYCLES: usize = 7;
+    pub const COUNT: usize = 9;
+    pub const CYCLES: usize = 8;
     pub const HEADER_WORDS: u32 = 2;
     /// The barriers the replay had passed (with [`SAT_OUT`]), the clock when the last one released B,
     /// the clock when it reached this one, then the sums.

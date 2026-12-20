@@ -17,7 +17,7 @@ build = "build.rs"
 [features]
 ttinsn-experiment = []
 # Images that can stamp their work for the profile mode (`tt-firmware`'s `profile`).
-profile = []
+profile = ["tt-isa/profile"]
 
 [dependencies]
 tt-isa.workspace = true

@@ -299,7 +299,55 @@ impl OpWork {
     }
 }
 
+/// What ops that do the same spent launching ([`TraceSamples::launching`]), and which of them are
+/// unlike the rest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Twins {
+    /// Over every op and replay: the least, 10%, the median, 90% and the most.
+    pub at: [u64; 5],
+    /// Ops beyond the 90% (or the 10%) point in every one of their replays.
+    pub unlike: Vec<usize>,
+}
+
+impl Twins {
+    /// Of each op's replays. With `n` replays an op that is like its twins has all of them beyond
+    /// one of the two points with a chance of 0.1^n.
+    pub fn of(launching: &[(usize, Vec<u64>)]) -> Option<Self> {
+        let mut all: Vec<u64> = launching.iter().flat_map(|(_, v)| v.clone()).collect();
+        all.sort_unstable();
+        let last = all.len().checked_sub(1)?;
+        let at = [0, 10, 50, 90, 100].map(|q| all[last * q / 100]);
+        let unlike = launching
+            .iter()
+            .filter(|(_, v)| v.iter().all(|&c| c > at[3]) || v.iter().all(|&c| c < at[1]))
+            .map(|&(k, _)| k)
+            .collect();
+        Some(Twins { at, unlike })
+    }
+}
+
 impl TraceSamples {
+    /// The cycles unit 0 spent launching in op `k`, for each replay that stamped it whole: what
+    /// the stamps hold as [`Stamped::Control`], less the fetches of the trace, which the other
+    /// reader tells apart in the same replay (known by the op's work to the cycle). Every op of a
+    /// trace fetches its own reader chunk, and some a piece of the stream besides.
+    pub fn launching(&self, k: usize) -> Vec<u64> {
+        let told = |u: &UnitWork| {
+            let (apart, s) = (u.clocks.apart()?, u.stamped?);
+            let work = u.busy - u64::from(apart);
+            let mut fetched = self.samples[k]
+                .iter()
+                .filter(|o| o.span.saturating_sub(o.barrier) == work)
+                .map(|o| o.fetch + o.read_ahead + o.patch);
+            let first = fetched.next()?;
+            // Two replays of the same work that fetched for longer and shorter tell neither.
+            fetched
+                .all(|f| f == first)
+                .then(|| s[Stamped::Control as usize].checked_sub(first))?
+        };
+        self.waits[k].unit0.iter().filter_map(told).collect()
+    }
+
     /// Each op's whole time, the median over the replays that stamped it.
     fn op_spans(&self) -> Vec<Option<u64>> {
         self.samples
@@ -437,8 +485,13 @@ const PARTS: [(&str, &str, bt::What); bt::CYCLES] = [
     ),
     ("loops", "fills, picks and tilizing", bt::What::Loops),
     (
+        "register",
+        "finding the NoC's command register busy",
+        bt::What::Register,
+    ),
+    (
         "records",
-        "expanding records and issuing them, with each request's read-back and any wait for the NoC to take it",
+        "expanding records and issuing them, each request's read-back included",
         bt::What::Records,
     ),
 ];
@@ -496,7 +549,7 @@ impl ProfileReport {
     /// microseconds. `compute_us` to `rest_us` are empty where the unit's stamps were lost. `span_us` is the
     /// op's whole time, to the next op's start.
     pub fn waits_tsv(&self, name: &dyn Fn(u64) -> String) -> String {
-        let mut out = String::from("source\tindex\tlabel\twhat\treplays\tunit\tbusy_us");
+        let mut out = String::from("source\tindex\tsection\tlabel\twhat\treplays\tunit\tbusy_us");
         for (p, ..) in PARTS {
             let _ = write!(out, "\t{p}_us");
         }
@@ -515,7 +568,8 @@ impl ProfileReport {
                 let Some(m) = w.middle() else { continue };
                 let _ = write!(
                     out,
-                    "{source}\t{i}\t{}\t{}\t{}\t{}\t{:.3}",
+                    "{source}\t{i}\t{}\t{}\t{}\t{}\t{}\t{:.3}",
+                    o.section,
                     o.label,
                     o.what,
                     w.slowest.len(),
@@ -596,7 +650,7 @@ impl ProfileReport {
                 line(what, all.stamped[p as usize]);
             }
             line(
-                "single moves, with each request's read-back and any wait for the NoC to take it, and stepping through the list",
+                "single moves, each request's read-back included, and stepping through the list",
                 all.rest,
             );
             if all.blind != 0 {
@@ -608,17 +662,18 @@ impl ProfileReport {
             v.sort_by_key(|(_, p)| std::cmp::Reverse(p.span));
             out.push_str(
                 "\nThe classes of ops that took the most, in ms a replay:\n\n\
-                 | ops | how many | whole time | waiting for memory | other units | copying and \
-                 rearranging | issuing moves | compute | launch and writer | barrier | not told |\n\
-                 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|\n",
+                 | ops | how many | whole time | waiting for memory | command register busy | other \
+                 units | copying and rearranging | issuing moves | compute | launch and writer | \
+                 barrier | not told |\n|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|\n",
             );
             for ((label, what), p) in v.into_iter().take(10) {
                 let _ = writeln!(
                     out,
-                    "| {label} ({what}) | {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} |",
+                    "| {label} ({what}) | {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} |",
                     p.ops,
                     ms(p.span),
                     ms(p.sum(&[bt::What::Land, bt::What::Room]) + p.stamped[Stamped::Ahead as usize]),
+                    ms(p.sum(&[bt::What::Register])),
                     ms(p.sum(&[bt::What::Credits])),
                     ms(p.sum(&[bt::What::Copy, bt::What::Rearrange, bt::What::Loops])),
                     ms(p.sum(&[bt::What::Records]) + p.rest),
@@ -709,6 +764,7 @@ impl ProfileReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile_mode::Detail;
     use tt_isa::mailbox::trace as ev;
 
     fn arrive(k: u32) -> UnitBarrier {
@@ -734,6 +790,90 @@ mod tests {
         super::super::tests::e(event, op, t)
     }
 
+    /// A chain of 40 ops that do the same, on unit 0, in 8 replays, as both readers take it. In op
+    /// `odd` the stamps go through `fault`.
+    fn chain(odd: usize, fault: fn(&mut Vec<(u32, u32, u64)>)) -> TraceSamples {
+        use ev::{ENTRY_BEGIN as BEGIN, ENTRY_END as END};
+        const OPS: usize = 40;
+        let seq: Vec<_> = (0..OPS as u32).map(arrive).collect();
+        let mut t = TraceSamples {
+            samples: vec![Vec::new(); OPS],
+            waits: vec![OpWork::default(); OPS],
+            ..Default::default()
+        };
+        for replay in 0..8 {
+            let mut now = 1000u64;
+            let (mut events, mut rows) = (vec![entry(ev::LIST_BEGIN, 0, now)], Vec::new());
+            for k in 0..OPS {
+                let from = now;
+                let late = ((k * 7 + replay * 13) % 40) as u64;
+                // Every op fetches its chunk, one in ten a piece of the stream too.
+                let fetch = 300 + 11 * late + if k % 10 == 3 { 900 } else { 0 };
+                let mut op = Vec::new();
+                for (kind, gap, takes) in [
+                    (trace_mode::FETCH, 20, fetch),
+                    (op::LAUNCH, 30, 400 + late),
+                    (op::KERNEL_WAIT, 50, 1100 + 3 * late),
+                ] {
+                    op.push((BEGIN, kind, now + gap));
+                    now += gap + takes;
+                    op.push((END, kind, now));
+                }
+                if k == odd {
+                    fault(&mut op);
+                }
+                now += 25;
+                op.push((BEGIN, op::BARRIER, now));
+                rows.push(row(k as u32, from as u32 - 5, now as u32 + 7, 0));
+                now += 90;
+                op.push((END, op::BARRIER, now));
+                events.extend(op.into_iter().map(|(v, o, at)| entry(v, o, at)));
+            }
+            events.push(entry(ev::LIST_END, 0, now + 10));
+            for (k, o) in super::super::attribute_replay(&events, 0, Detail::Ops)
+                .into_iter()
+                .enumerate()
+            {
+                t.samples[k].push(o);
+            }
+            for (k, w) in unit_work(0, &rows, &seq, Some(&events)).unwrap() {
+                t.waits[k].add(&[w]);
+            }
+        }
+        t
+    }
+
+    /// The comparison of ops that do the same has every op to compare, though each fetches a piece
+    /// of the trace, and finds the one whose launch lost a stamp for good.
+    #[test]
+    fn an_op_that_lost_a_stamp_is_unlike_its_twins() {
+        let twins = |t: &TraceSamples| {
+            let launching: Vec<_> = (2..38).map(|k| (k, t.launching(k))).collect();
+            assert!(launching.iter().all(|(_, v)| v.len() == 8), "{launching:?}");
+            Twins::of(&launching).unwrap()
+        };
+        let sound = chain(usize::MAX, |_| {});
+        assert!(sound.samples[2..38].iter().flatten().all(|o| o.fetch > 0));
+        assert_eq!(twins(&sound).unlike, []);
+        assert_eq!((twins(&sound).at[0], twins(&sound).at[4]), (400, 439));
+        assert_eq!(sound.cross_check().differ, 0);
+        // Either stamp of the launch lost: its time is in no part.
+        for fault in [
+            (|e| _ = e.remove(2)) as fn(&mut Vec<(u32, u32, u64)>),
+            |e| _ = e.remove(3),
+        ] {
+            assert_eq!(twins(&chain(17, fault)).unlike, [17]);
+        }
+        // Its end lost and the next entry's taken for it: the wait for the cores is in the launch.
+        let runs_on = |e: &mut Vec<(u32, u32, u64)>| {
+            e.remove(3);
+            e.remove(3);
+            e[3].1 = op::LAUNCH;
+        };
+        assert_eq!(twins(&chain(17, runs_on)).unlike, [17]);
+        assert_eq!(Twins::of(&[]), None);
+    }
+
     #[test]
     fn a_row_is_read_back_as_written() {
         let mut words = vec![5 | bt::SAT_OUT, 100, 250];
@@ -744,7 +884,7 @@ mod tests {
             (rows[0].barrier, rows[0].sat_out, rows[0].busy()),
             (5, true, 150)
         );
-        assert_eq!(rows[0].sums[bt::What::Words as usize], 17);
+        assert_eq!(rows[0].sums[bt::What::Words as usize], 18);
         // Half a row is none.
         assert!(Row::parse(&words[..5]).is_empty());
     }

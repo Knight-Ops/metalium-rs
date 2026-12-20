@@ -274,15 +274,6 @@ const ROW_CLOCKS_APART: u32 = (145 + 48) + (10 * 7 + 2 * 6 + 30) + 33 * 4 + 62 *
 /// them beyond the twins' 90% (or 10%) point with a chance of 0.1^8: 1 in 10^6 for the chain.
 const TWIN_REPLAYS: usize = 8;
 
-/// The cycles unit 0 spent launching in an op, for each replay that stamped it whole.
-fn stamped_on_unit0(w: &OpWork) -> impl Iterator<Item = u64> + '_ {
-    w.unit0
-        .iter()
-        .filter(|u| u.clocks.apart().is_some())
-        .filter_map(|u| u.stamped)
-        .map(|s| s[Stamped::Control as usize])
-}
-
 #[test]
 fn the_movers_own_sums_fit_what_its_stamps_say() {
     keep_barriers();
@@ -299,7 +290,7 @@ fn the_movers_own_sums_fit_what_its_stamps_say() {
                 trace.run(inputs()).unwrap();
                 let p = report(&d);
                 let (_, t) = p.device.traces.iter().next().expect("the trace is known");
-                let told = t.waits.iter().map(|w| stamped_on_unit0(w).count()).min();
+                let told = (0..ops).map(|k| t.launching(k).len()).min();
                 if t.covered() == ops && (!totals || told >= Some(TWIN_REPLAYS)) {
                     break;
                 }
@@ -385,34 +376,29 @@ fn the_movers_own_sums_fit_what_its_stamps_say() {
         assert_eq!(check.differ, 0, "{check:?}");
 
         // Ops that do the same split alike. Launching is the part that waits least; a lost stamp
-        // left open charges it with the rest of its op. Left out: the trace's ends, and ops in
-        // which a piece of the trace is fetched.
+        // left open charges it with the rest of its op. Every op fetches a piece of the trace, so
+        // the fetch is taken out of its launching. Left out: the trace's ends.
         for twin in 0..2 {
             let launching: Vec<(usize, Vec<u64>)> = (2..ops - 2)
                 .filter(|k| k % 2 == twin)
-                .filter(|&k| t.samples[k].iter().all(|s| s.fetch + s.patch == 0))
-                .map(|k| (k, stamped_on_unit0(&t.waits[k]).collect()))
+                .map(|k| (k, t.launching(k)))
                 .collect();
             assert!(launching.len() >= 20, "{} ops alike", launching.len());
-            let mut all: Vec<u64> = launching.iter().flat_map(|(_, v)| v.clone()).collect();
-            all.sort_unstable();
-            let at = |q: usize| all[(all.len() - 1) * q / 100];
+            let twins = Twins::of(&launching).expect("replays to compare");
+            let [least, low, median, high, worst] = twins.at;
             eprintln!(
-                "launching in {} ops alike: least {} 10% {} median {} 90% {} worst {} cycles",
-                launching.len(),
-                at(0),
-                at(10),
-                at(50),
-                at(90),
-                at(100)
+                "launching in {} ops alike: least {least} 10% {low} median {median} 90% {high} \
+                 worst {worst} cycles",
+                launching.len()
             );
-            for (k, v) in &launching {
-                let (least, most) = (v.iter().min().unwrap(), v.iter().max().unwrap());
-                assert!(
-                    *least <= at(90) && *most >= at(10),
-                    "op {k} launches unlike its twins in every replay: {v:?}"
-                );
-            }
+            let unlike: Vec<_> = launching
+                .iter()
+                .filter(|(k, _)| twins.unlike.contains(k))
+                .collect();
+            assert!(
+                unlike.is_empty(),
+                "ops that launch unlike their twins in every replay: {unlike:?}"
+            );
         }
 
         // The negative control.
@@ -605,7 +591,7 @@ fn a_measured_block_choice_times_what_an_unprofiled_build_runs() {
 
 /// How far a role's time and one of B's may stand out of the protocol's order though the events
 /// were in order (B stamps a credit's end after publishing it).
-use tt_kernels::profile_mode::waits::{OpWork, Stamped};
+use tt_kernels::profile_mode::waits::Twins;
 use tt_kernels::profile_mode::CROSS_CORE_SLACK;
 
 /// A streamed pair's batches on every unit, against the credit protocol's own order.

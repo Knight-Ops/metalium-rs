@@ -192,6 +192,7 @@ report has one table that adds up to the ops' whole time, then the ten classes o
 | waiting for its reads, or for room for more reads | the memory is behind: fewer bytes, or fewer and larger reads | a faster mover |
 | copying words, rearranging tiles | the op's plan makes the mover do work the memory or the compute cores could do: read straight into place, or transpose while computing | more bandwidth |
 | issuing moves | too many small moves: merge them | more bandwidth |
+| finding the command register busy | the network has not taken the last request yet | fewer instructions in the mover |
 | waiting for other units | the work is handed from unit to unit, and the one before is late | a change to this unit's list |
 | waiting for the compute cores | the mover is not the cause: look at the product's block and its launches | any change to the mover |
 | the barrier | the slowest unit is done and the others are told | anything inside the op |
@@ -201,8 +202,8 @@ a line, with the mean over all units beside the slowest one. If the slowest unit
 that is the first thing to fix.
 
 **Single moves are not timed one by one.** Timing each would slow the mover's tightest loop. They are what is left when everything else
-is taken away, together with the time the mover needs to step through its list, to read back each request it sends, and to wait until the
-network has taken the one before. If that line is large, count the moves
+is taken away, together with the time the mover needs to step through its list and to read back each request it sends. If that line is
+large, count the moves
 ("the mover's own work") before drawing a conclusion.
 
 Two separate readers turn the stamps into times, and the report says how often they disagree. It should be never. The folder also

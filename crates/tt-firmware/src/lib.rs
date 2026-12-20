@@ -745,7 +745,7 @@ pub mod noc {
         }
         // SAFETY: as `issue_on`.
         unsafe {
-            while read_volatile(reg(niu, CMD_CTRL)) & 1 != 0 {}
+            until_free(reg(niu, CMD_CTRL), txn);
             write_volatile(reg(niu, TARG_ADDR_LO), targ);
             write_volatile(reg(niu, TARG_ADDR_MID), 0);
             write_volatile(reg(niu, TARG_ADDR_HI), targ_hi);
@@ -860,7 +860,7 @@ pub mod noc {
         // SAFETY: initiator 1's registers, MMIO in every Tensix and Ethernet tile,
         // written once it reads free.
         unsafe {
-            while read_volatile(reg(niu, INITIATOR_1 + CMD_CTRL)) & 1 != 0 {}
+            until_free(reg(niu, INITIATOR_1 + CMD_CTRL), txn);
             if p.key != key {
                 if p.key == UNKNOWN {
                     write_volatile(reg(niu, INITIATOR_1 + TARG_ADDR_MID), 0);
@@ -959,7 +959,7 @@ pub mod noc {
             let key = targ_hi | len << 12;
             // SAFETY: initiator 1's registers, as `issue_read`.
             unsafe {
-                while read_volatile(reg(niu, INITIATOR_1 + CMD_CTRL)) & 1 != 0 {}
+                until_free(reg(niu, INITIATOR_1 + CMD_CTRL), self.txn);
                 if self.key != key {
                     if self.key == UNKNOWN {
                         write_volatile(reg(niu, INITIATOR_1 + TARG_ADDR_MID), 0);
@@ -1120,5 +1120,78 @@ pub mod noc {
     fn drain(niu: Niu, txn: TxnId) {
         // SAFETY: a read-only NIU counter.
         unsafe { while read_volatile(reg(niu, niu::reqs_outstanding(txn))) & 0xFF != 0 {} }
+    }
+
+    /// Wait for the initiator whose command register is `command` to be free for a read of `txn`'s.
+    /// In a `profile` image a wait is clocked ([`register`]), but only where the first look finds the
+    /// register busy: a free one costs what it does without.
+    ///
+    /// # Safety
+    ///
+    /// `command` is an initiator's `CMD_CTRL` on this tile.
+    #[inline(always)]
+    unsafe fn until_free(command: *mut u32, txn: TxnId) {
+        #[cfg(not(feature = "profile"))]
+        {
+            let _ = txn;
+            while read_volatile(command) & 1 != 0 {}
+        }
+        #[cfg(feature = "profile")]
+        if read_volatile(command) & 1 != 0 {
+            // Not a Rust call: though rarely made, one would have every path that reads inlined
+            // save its registers around it, in an image that has no room for that.
+            core::arch::asm!(
+                "jal t0, {wait}",
+                wait = sym wait_free,
+                inout("t1") command => _,
+                inout("t2") txn.index() => _,
+                out("t0") _,
+                out("t3") _,
+                out("t4") _,
+                options(nostack),
+            );
+        }
+    }
+
+    /// [`until_free`] where the first look found the register busy: adds the wait to [`REGISTER`].
+    /// Returns through `t0`, takes the register's address in `t1` and the transaction ID in `t2`,
+    /// and changes nothing but these, `t3` and `t4`.
+    #[cfg(feature = "profile")]
+    #[unsafe(naked)]
+    unsafe extern "C" fn wait_free() {
+        core::arch::naked_asm!(
+            "lui t3, %hi({clock})",
+            "lw t3, %lo({clock})(t3)",
+            "1:",
+            "lw t4, 0(t1)",
+            "andi t4, t4, 1",
+            "bnez t4, 1b",
+            "lui t4, %hi({clock})",
+            "lw t4, %lo({clock})(t4)",
+            "sub t3, t4, t3",
+            "slli t2, t2, 2",
+            "lui t4, %hi({waited})",
+            "add t4, t4, t2",
+            "lw t2, %lo({waited})(t4)",
+            "add t2, t2, t3",
+            "sw t2, %lo({waited})(t4)",
+            "jr t0",
+            clock = const tt_isa::tensix::timestamper::WALL_CLOCK_L as u32,
+            waited = sym REGISTER,
+        )
+    }
+
+    /// The cycles reads of each transaction ID waited for a busy command register.
+    #[cfg(feature = "profile")]
+    #[link_section = ".local"]
+    static mut REGISTER: [u32; 16] = [0; 16];
+
+    /// The cycles `txn`'s reads have waited for a busy command register since the caller last set
+    /// this to 0.
+    #[cfg(feature = "profile")]
+    #[inline(always)]
+    pub fn register(txn: TxnId) -> &'static mut u32 {
+        // SAFETY: as `in_flight`.
+        unsafe { &mut *core::ptr::addr_of_mut!(REGISTER[txn.index()]) }
     }
 }
