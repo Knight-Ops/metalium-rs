@@ -40,12 +40,49 @@
 use std::time::{Duration, Instant};
 
 use tt_device::tlb::WindowKind;
+use tt_device::{Device, PowerPolicy};
+use tt_kernels::link::Link;
 use tt_kernels::mesh::{Mesh, MeshError};
 use tt_kernels::session::{Session, TileChoice};
 use tt_ttsim::fork_scope;
 
-/// What `Mesh::new` returned and how long it took, on sessions of two tiles a card.
-fn mesh_new(f: impl FnOnce(Result<Mesh<tt_kmd::Kmd>, MeshError>, Duration)) {
+type Dev = Device<tt_kmd::Kmd>;
+
+/// Card `c`'s two ends' TT-link receive state (RX queue 2's `LOCAL_RX_SEQ_NUM`,
+/// `REMOTE_RX_SEQ_NUM`, `PACKET_DROP_CNT`), printed under `when`: reads only, through a window of
+/// the device's own.
+fn print_card_ends(when: &str, c: usize, d: &mut Dev, links: [Link; 2]) {
+    let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+    for (l, link) in links.iter().enumerate() {
+        let t = if c == 0 { link.a } else { link.b };
+        let role = if c == l { "sender" } else { "receiver" };
+        let q = d
+            .eth_data_queue_seq(&w, t)
+            .map_or_else(|e| format!("not read ({e})"), |q| q.to_string());
+        eprintln!("ends {when}: link {l} card {c} ({role}): {q}");
+    }
+    d.free_window(w);
+}
+
+/// The four ends ([`print_card_ends`]), card 0's then card 1's.
+fn print_ends(when: &str, a: &mut Dev, b: &mut Dev, links: [Link; 2]) {
+    print_card_ends(when, 0, a, links);
+    print_card_ends(when, 1, b, links);
+}
+
+/// [`print_ends`] once the sessions are gone (a refused `Mesh::new` dropped them): each card
+/// opened minimally, under `PowerPolicy::Manual` (no power message), no session.
+fn print_ends_unopened(when: &str, links: [Link; 2]) {
+    let open = |c: u16| {
+        Device::open_with_power(tt_kmd::Kmd::open(c).unwrap(), PowerPolicy::Manual).unwrap()
+    };
+    let (mut a, mut b) = (open(0), open(1));
+    print_ends(when, &mut a, &mut b, links);
+}
+
+/// What `Mesh::new` returned, how long it took and the links, on sessions of two tiles a card;
+/// the four ends printed before it.
+fn mesh_new(f: impl FnOnce(Result<Mesh<tt_kmd::Kmd>, MeshError>, Duration, [Link; 2])) {
     if let Err(e) = fork_scope(|| {
         let mut sessions = Vec::new();
         for card in [0u16, 1] {
@@ -68,10 +105,17 @@ fn mesh_new(f: impl FnOnce(Result<Mesh<tt_kmd::Kmd>, MeshError>, Duration)) {
             db.free_window(wb);
             links
         };
+        let links = [links[0], links[1]];
+        {
+            let [a, b] = &mut sessions[..] else {
+                unreachable!()
+            };
+            print_ends("before Mesh::new", a.device(), b.device(), links);
+        }
         let sessions: [Session<tt_kmd::Kmd>; 2] = sessions.try_into().ok().unwrap();
         let started = Instant::now();
-        let mesh = Mesh::new(sessions, [links[0], links[1]], tt_firmware_images::ETH_E1);
-        f(mesh, started.elapsed());
+        let mesh = Mesh::new(sessions, links, tt_firmware_images::ETH_E1);
+        f(mesh, started.elapsed(), links);
     }) {
         panic!("{e}");
     }
@@ -87,7 +131,7 @@ fn values(seed: u32, n: usize) -> Vec<f32> {
 fn mesh_new_proves_the_links_or_refuses_them_by_name() {
     let mode = std::env::var("TT_LINK_BRINGUP").unwrap_or_else(|_| "fresh".into());
     match mode.as_str() {
-        "fresh" => mesh_new(|mesh, took| {
+        "fresh" => mesh_new(|mesh, took, links| {
             let mut mesh = mesh.unwrap_or_else(|e| {
                 panic!("Mesh::new refused links reset in one call (or not reset): {e}")
             });
@@ -114,6 +158,9 @@ fn mesh_new_proves_the_links_or_refuses_them_by_name() {
                     );
                 }
             }
+            for c in 0..2 {
+                print_card_ends("after the exchanges", c, mesh.card(c).device(), links);
+            }
         }),
         // Card 0 then card 1 a call each: card 0 takes card 1's old resends, then drops card 1's
         // new sends.
@@ -126,7 +173,7 @@ fn mesh_new_proves_the_links_or_refuses_them_by_name() {
 
 /// `Mesh::new` refused by name, within 5 s, naming `direction` if given.
 fn refused(direction: Option<&str>) {
-    mesh_new(|mesh, took| {
+    mesh_new(|mesh, took, links| {
         let err = match mesh {
             Ok(mut m) => panic!(
                 "Mesh::new passed links reset card by card ({took:?}); the cards: {}",
@@ -136,6 +183,7 @@ fn refused(direction: Option<&str>) {
         };
         let why = err.to_string();
         eprintln!("Mesh::new refused after {took:?}: {why}");
+        print_ends_unopened("after the refusal", links);
         assert!(matches!(err, MeshError::LinkProof { .. }), "{why}");
         assert!(why.contains("link "), "{why}");
         if let Some(d) = direction {

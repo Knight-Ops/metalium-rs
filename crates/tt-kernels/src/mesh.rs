@@ -554,6 +554,7 @@ impl<T: Transport> Mesh<T> {
     /// it, so nothing is resent and the first exchange would wait forever.
     fn prove_links(&mut self) -> Result<()> {
         let fault = proof_fault();
+        let begun = std::time::Instant::now();
         let mut nonces = [[0u8; LINK_PROOF_BYTES]; 2];
         if let Some(ProofFault::LoseData(n)) = fault {
             let r = 1 - n;
@@ -582,8 +583,15 @@ impl<T: Transport> Mesh<T> {
         let started = std::time::Instant::now();
         let mut ticks = 0u64;
         let mut ack_lost = false;
+        // When the host first saw each link's round trip done.
+        let mut passed: [Option<std::time::Duration>; 2] = [None; 2];
         let reads = loop {
             let reads = [self.proof_read(0)?, self.proof_read(1)?];
+            for (p, r) in passed.iter_mut().zip(&reads) {
+                if p.is_none() && r.done() {
+                    *p = Some(begun.elapsed());
+                }
+            }
             if let Some(ProofFault::LoseAck(n)) = fault {
                 if !ack_lost && reads[n].sent != 0 && reads[n].received == reads[n].sent {
                     ack_lost = true;
@@ -680,6 +688,15 @@ impl<T: Transport> Mesh<T> {
         for s in 0..2 {
             self.proofs[s] = LinkProof { nonce: nonces[s] };
         }
+        // The proof's cost, one line a mesh (host clock: staging and posting both sends, then
+        // polling until both round trips are seen done).
+        let ms = |d: Option<std::time::Duration>| d.unwrap_or_default().as_secs_f64() * 1e3;
+        eprintln!(
+            "mesh: link proof passed in {:.2} ms (link 0 {:.2} ms, link 1 {:.2} ms)",
+            begun.elapsed().as_secs_f64() * 1e3,
+            ms(passed[0]),
+            ms(passed[1])
+        );
         Ok(())
     }
 

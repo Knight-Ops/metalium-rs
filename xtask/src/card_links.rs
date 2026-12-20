@@ -155,16 +155,17 @@ pub fn verdict(r: &Read) -> Result<String, String> {
 }
 
 /// Reset (`reset(attempt)`, 1-based) and check, up to [`ATTEMPTS`] times, until a check passes:
-/// its summary, or the last check's failure named with the attempts made.
+/// its summary and the retries it took (0: the first reset), or the last check's failure named
+/// with the attempts made.
 pub fn reset_until_fresh(
     mut reset: impl FnMut(u32) -> Result<(), String>,
     mut check: impl FnMut() -> Result<String, String>,
-) -> Result<String, String> {
+) -> Result<(String, u32), String> {
     let mut last = String::new();
     for attempt in 1..=ATTEMPTS {
         reset(attempt)?;
         match check() {
-            Ok(summary) => return Ok(summary),
+            Ok(summary) => return Ok((summary, attempt - 1)),
             Err(why) => {
                 println!("card-reset: after reset {attempt} of {ATTEMPTS}: {why}");
                 last = why;
@@ -278,7 +279,8 @@ end 1 1 13 25 0 0 0
                 }
             },
         );
-        assert_eq!((r.unwrap().as_str(), resets), ("fresh", 2));
+        assert_eq!(r.unwrap(), ("fresh".to_string(), 1));
+        assert_eq!(resets, 2);
 
         // A failed reset is not retried: tt-smi's own failure is reported as it is.
         let r = reset_until_fresh(|_| Err("tt-smi: exit 1".into()), || Ok("x".into()));

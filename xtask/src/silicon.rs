@@ -1363,7 +1363,12 @@ pub fn card_reset(args: impl Iterator<Item = String>) -> Result<(), String> {
         Ok(())
     };
     if !both {
-        return reset(1);
+        reset(1)?;
+        println!(
+            "card-reset: one card reset alone: the other card may now hold old packets; the next \
+             two-card job must run cargo xtask card-reset under tt-lock.sh all"
+        );
+        return Ok(());
     }
     let check = || {
         let out = std::process::Command::new("cargo")
@@ -1388,8 +1393,8 @@ pub fn card_reset(args: impl Iterator<Item = String>) -> Result<(), String> {
         );
         crate::card_links::verdict(&read)
     };
-    let summary = crate::card_links::reset_until_fresh(reset, check)?;
-    println!("card-reset: both cards reset in one call; the links' four ends: {summary}");
+    let (summary, retries) = crate::card_links::reset_until_fresh(reset, check)?;
+    println!("card-reset: all four ends at 0 after {retries} retries ({summary})");
     Ok(())
 }
 

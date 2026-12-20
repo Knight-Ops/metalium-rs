@@ -974,7 +974,9 @@ TX Queues and `ETH_RXQ_LOCAL_RX_SEQ_NUM`/`PACKET_DROP_CNT`). A card reset restar
   issued, each sender sends a payload no earlier proof carried to the other card's landing buffer as a host-posted
   send, the receiver acknowledges it back over the same link, and the host checks the record arrived, the
   acknowledgement came back and the landing buffer holds the payload, both links within `LINK_PROOF_BOUND` (250 ms).
-  No firmware change: the exchanges' queues number their sends on from the proof's. A failed direction is refused
+  No firmware change: the exchanges' queues number their sends on from the proof's. Each pass prints its cost on
+  stderr: `mesh: link proof passed in X.XX ms (link 0 X.XX ms, link 1 X.XX ms)` (host clock, from staging to both
+  round trips seen). A failed direction is refused
   (`MeshError::LinkProof`), e.g. `link 1, card 1 -> card 0: packets dropped as duplicates (receiver expects S,
   dropped D); the proof did not arrive within 250 ms (...); reset both cards in one call (cargo xtask card-reset); the
   four ends: ...`. Gates: `step396_link_bringup` (ttsim: order, and forged lost directions, since ttsim models neither
