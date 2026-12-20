@@ -633,7 +633,7 @@ owner's sign-off on a contract spec first (codesign skill); `tt-kernels` doesn't
     firmware lint with and without `profile`, and a Qwen4 128-row prefill pass.
   - **Inkling, one card BFP4, 1,024 rows: the program cache** (dummy plan 2026-12-19, `q11-inkling-c1024/plan.log`,
     main `0e057299` in worktree q11; one card BFP4 is the Inkling loop's screening configuration, chosen to reach the
-    walls quickly, **not a two-card ceiling**: Inkling ships on two cards, each holding half the layers). The
+    walls quickly, **not a two-card ceiling**: Inkling ships on two cards, each running every layer with half the experts). The
     scattered capture is refused at unit (5, 2): 206,992 of 245,760 bytes held, an 18,240-byte largest run against a
     27,008-byte list; the capture's own programs there 228,800 bytes (`float_matmul` 99,120, `rms_norm` 28,576,
     `row_products` 21,856, attention partials 16,464). The same blocked-matmul growth as above.
