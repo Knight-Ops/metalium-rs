@@ -822,9 +822,12 @@ fn a_measurement_in_a_segmented_capture_times_every_candidate() {
         let cache = (largest_candidate(s, (&a, &b), &listed) + 1024).next_multiple_of(16);
         s.limit_program_cache(cache).unwrap();
 
-        // A segmented trace of its own, replayed until its program records are kept: the
-        // measurement must end them.
+        // A segmented trace of its own (in the block the measurement will choose), replayed until
+        // its program records are kept: the measurement must end them.
+        let chosen = *listed.last().unwrap();
         modelled(s);
+        s.set_block_stream(BlockStream::Fixed(chosen.block));
+        s.set_operand_reuse(chosen.reuse).unwrap();
         s.begin_trace().unwrap();
         long_prefix(s, &x);
         let own = chain(s, &a, &b);
