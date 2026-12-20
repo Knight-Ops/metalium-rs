@@ -35,6 +35,13 @@ A few words used below:
 report says how many ops were covered. Shares are of the covered time. Never compare the totals of two
 profiles that covered different ops; run more replays, or use the comparison below.
 
+An op can be too big to record at all: it has more stamps than the buffer holds, and the op after it goes missing with it. Such
+ops tend to be the worst ones, because thousands of tiny moves are what fills the buffer. In the example below, three ops
+out of 850 were missing, and one of them was the longest op of the chunk. It belongs to a step that widens a mask. A
+fix for that step was expected to save 5.5 ms, from profiles that could not show this op. On the card it saved 9.4 ms. The
+mover's own counts (see "What is the data mover doing while an op runs?") need no stamps, so that table includes
+these ops and says how many there are.
+
 **A profile slows the run down.** Recording and reading the stamps back nearly doubled the wall time of the prefill used as
 the example here. The times of single ops are still the card's own. To say how fast something is, or how much faster it
 became, use a run without `--profile`.
@@ -173,6 +180,61 @@ another needs 4. Each of those products took about 400 us on the card, with the 
 open: it has not been run.*
 
 What it cannot tell: how long the product alone took when other work was joined to it. The measured time is the whole op's.
+
+## What is the data mover doing while an op runs?
+
+Many ops compute little or nothing: they cut, join and reorder tensors. Their time is the mover's, and knowing only when
+the op began and ended does not say what the mover was busy with. So the mover keeps count itself, on every unit, and the
+report has one table that adds up to the ops' whole time, then the ten classes of ops that took the most.
+
+| if most of the time is | then | and not |
+|---|---|---|
+| waiting for its reads, or for room for more reads | the memory is behind: fewer bytes, or fewer and larger reads | a faster mover |
+| copying words, rearranging tiles | the op's plan makes the mover do work the memory or the compute cores could do: read straight into place, or transpose while computing | more bandwidth |
+| issuing moves | too many small moves: merge them | more bandwidth |
+| finding the command register busy | the network has not taken the last request yet | fewer instructions in the mover |
+| waiting for other units | the work is handed from unit to unit, and the one before is late | a change to this unit's list |
+| waiting for the compute cores, or for a result slot they have not packed yet | the mover is not the cause: look at the product's block and its launches | any change to the mover |
+| waiting for a result slot that is not written back yet | writing back is behind: fewer bytes out, or more slots | any change to the reads |
+| the barrier | the slowest unit is done and the others are told | anything inside the op |
+
+The table follows the unit that finished last in each op, because the op is over when that unit is. `waits.tsv` has every op on
+a line, with the mean over all units beside the slowest one. If the slowest unit is far above the mean, the work is uneven, and
+that is the first thing to fix.
+
+**Single moves are not timed one by one.** Timing each would slow the mover's tightest loop. They are what is left when everything else
+is taken away, together with the time the mover needs to step through its list and to read back each request it sends. If that line is
+large, count the moves
+("the mover's own work") before drawing a conclusion. `step403_mover_totals::what_an_entry_costs_alone` measures what each kind
+of move costs the mover on a card where nothing else runs. Times the count, that is the part that is work. The rest is
+waiting, however much it looks like work.
+
+**Launching includes a wait for memory.** The mover starts the compute cores only once their operands have landed, so a long launch
+means that the reads are late.
+
+**An example, from Qwen4's prefill.** Four layers were profiled at 256 and at 512 rows, and each kind of layer was scaled to the twenty
+that one card holds. The sum is 217 ms for every further 256 rows. The whole model, run without these sums, took 210, so the
+parts add up to within 3%. Then the questions, in order:
+
+1. *Where is most of the time?* In a chunk of 256 rows, about 400 ms, the mover spends 201 issuing moves.
+2. *Is the network holding it up?* No: the command register was found busy for 0.6 ms.
+3. *Is it work or waiting?* The single moves are 109 ms of the 201. Their count, times what each costs on an idle card, is 69. So at
+   least 40 ms of that line are waiting, most of it in softmax and the products.
+4. *Why does one move cost so much?* A plain read takes the mover about 400 cycles in a profiled run, whatever its size. Counting the
+   instructions of the mover's image (326 a read, without profiling) shows why: about 130 only pass values through memory
+   from one function to the next, and about 50 repeat a check or a lookup already done. That is the mover's code and can be changed.
+
+The count in step 4 gives the measured cycles only if the processor guesses nearly every branch right. That was assumed after seeing
+the profiled mover's numbers. The same assumption then gave 360 cycles for the mover without profiling, where 359 to 361 had been measured.
+
+Two separate readers turn the stamps into times, and the report says how often they disagree. It should be never. The folder also
+keeps one stretch of raw stamps per trace in `stamps.tsv`, so a mistake in reading them can be corrected without a new run.
+
+The checks of the profile itself need a card: `cargo xtask silicon --release --feature profile --device 0 --filter
+silicon_profile_mode`.
+
+The counting costs the mover some time of its own. `TT_PROFILE_TOTALS=0` turns it off, so the same run with and without it shows
+how much.
 
 ## Is everything coming from one memory channel?
 
@@ -341,8 +403,8 @@ about 6.3 us for one with a barrier of its own (a point where every unit waits f
 
 ## What none of this can see
 
-The profile knows when each step began and ended. It does not see inside a step: whether the math engine was computing or
-stalled, or whether the mover was waiting for memory or working through its list.
+The profile knows when each step began and ended, and what the mover did meanwhile. It does not see inside the compute cores:
+whether the math engine was computing or stalled.
 
 The chip has hardware counters that can answer part of this, and they are not used yet. They have a limit that matters here. Many
 of our waits are loops in which a processor keeps asking "is it done?". To the hardware that processor is busy, so a counter of
