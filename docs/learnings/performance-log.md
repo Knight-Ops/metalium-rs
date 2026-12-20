@@ -12,6 +12,7 @@ The chronology is the [Change log](#change-log).
 | Section | Date | Note |
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
+| [Qwen4-35B-A3B: one card's unused expert pages read no weights, four layers, kept](#qwen4-35b-a3b-one-cards-unused-expert-pages-read-no-weights-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | a page without picks names a block past the last and is skipped: 8k prefill 4,790 -> 4,638 ms (-3.2%), decode flat; one-card layers with no zero block only |
 | [Qwen4-35B-A3B: short reductions over a long row split over the units, four layers, kept](#qwen4-35b-a3b-short-reductions-over-a-long-row-split-over-the-units-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | a decode step's softmax over an 8,704 cache folded by many units, not one: decode 11.21 -> 10.76 ms (-4.05%), prefill +0.24% |
 | [Qwen4-35B-A3B: a layer pipeline over the two cards](#qwen4-35b-a3b-a-layer-pipeline-over-the-two-cards-2026-12-20-cards-0-and-1) | 2026-12-20 | twenty layers a card, chunks overlapped: 8k prefill 27.56 -> 16.21 s (-41%), decode +0.2%; off by default |
 | [Qwen4-35B-A3B: grouped products read a by-column weight by column, four layers, kept](#qwen4-35b-a3b-grouped-products-read-a-by-column-weight-by-column-four-layers-kept-2026-12-20-card-0) | 2026-12-20 | expert weights read in pieces of up to 16 KiB, not a tile a request: a 2,040-token prefill 1,012.7 -> 972.9 ms (-3.9%, the size uncertain), decode +0.33% |
@@ -578,6 +579,29 @@ establish held-out accuracy or convergence. The F32 golden remains unchanged.
 All masters changed, tested gradients/master updates stayed F32, training had
 no intermediate downloads, and changed-image traces matched fresh execution
 bit-for-bit. Named precision boundaries are shared model code, not a Burn fork.
+
+## Qwen4-35B-A3B: one card's unused expert pages read no weights, four layers, kept (2026-12-20, card 0)
+
+A chunk's picks are laid in pages of one expert each, and most layouts leave pages without picks. Such a page skips its weights only
+where the layout has a zero block for it to name. A layer whole on one card with no zero block named the last expert there and read
+its weights. Now it names a block past the last, and the product skips from it (`route::Unused::Skipped`, no firmware change).
+
+Four layers, card 0, performance contract, cache 8,704, 256-row chunks, Auto blocks, A B B A on main `5bade089`:
+
+| | read | skipped | change |
+|---|---|---|---|
+| prefill of 8,192 tokens, ms | 4,777.5, 4,801.8 | 4,636.4, 4,639.4 | **-3.2%** |
+| decode step, ms | 11.171, 11.142 | 11.114, 11.193 | 0.0% |
+
+Runs `1797771986`, `1797773207` (read), `1797772395`, `1797772799` (skipped), all four with the same tokens. The prompt's first 8 chunks used
+198 of a layer's 320 pages on average (177 to 218); the busiest unit of 120 holds 3 pages, 2 of them used.
+
+**Who it is for:** layers whole on one card with no zero block. Two cards' halves and the layer pipeline's stages (`Zeros::Last`)
+already have a zero block and skipped these pages before, so it does nothing for them.
+
+**Not run:** the timing on a main later than `5bade089`, the whole model, agreement with burn-flex on a card.
+
+Gates (ttsim): `step410_one_card_skipped_pages`, `step351_route_pages`, `step352_grouped_experts`, `step381`, `step384`.
 
 ## Qwen4-35B-A3B: short reductions over a long row split over the units, four layers, kept (2026-12-20, card 0)
 

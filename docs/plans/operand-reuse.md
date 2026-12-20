@@ -605,10 +605,10 @@ reads neither `A` nor `B`.
 - **Nothing reads the undefined rows** (`step381`, `step384`): the used picks' slots, the sentinel, the activation and
   the combine are bit for bit those of the layer that reads every page, with 1e30 left in the L1 slots, `Dst` and
   freed GDDR beforehand. The poison must be finite: a NaN stored as BFP8 is zero, so a NaN control proves nothing.
-- **Experts with no zero block** (one card, plain layout; the pipeline's cards) are skipped too, since 2026-12-20
+- **Experts with no zero block** (one card, plain layout) are skipped too, since 2026-12-20
   (`route::Unused::Skipped`, `step410`). Unused pages name `E`, past the weight's `E` blocks, and the product skips
   from `E`: the last page as well, as no pick is off the card. Before, they named the last expert and read its
-  weights. Not yet timed on a card. Pages are dealt in turn (`page_unit`), so the busiest unit's pages read fall by
+  weights. Four layers, 8k prefill -3.2% ([log](../learnings/performance-log.md#qwen4-35b-a3b-one-cards-unused-expert-pages-read-no-weights-four-layers-kept-2026-12-20-card-0)). Pages are dealt in turn (`page_unit`), so the busiest unit's pages read fall by
   whole rounds: 3 to 2 at 256 rows while a layer uses at most 240 of its 320 pages (real prose: 137-217).
 
 **Host counts** (`tensor::tests::skipped_pages_read_no_weights`: the jobs built at Inkling 2 Mini's shapes and at twice
